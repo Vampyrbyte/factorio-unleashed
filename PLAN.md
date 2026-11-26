@@ -1,0 +1,443 @@
+# Factorio Unleashed — Plan
+
+Re-render Factorio's world in a separate native client, decoupled from the 60 UPS
+simulation, so it can run at the display's refresh rate (target: 240 Hz @ 2560×1440)
+while looking like the stock 2D renderer.
+
+License: **GPL-3.0** for the whole project (both repos).
+
+## Constraints (verified against Factorio 2.1.25, API v6)
+
+- Mods can't touch the renderer, and FPS is capped at UPS (60). The world has to be
+  re-rendered outside the game.
+- **Transport:** `--enable-lua-udp <port>` + `helpers.send_udp` / `helpers.recv_udp` /
+  `on_udp_packet_received`.
+  - It is **localhost only**, so the client must run on the same machine as a
+    Factorio instance, or behind a relay.
+- **Graphics definitions:**
+  - The runtime API exposes no sprite or file paths.
+  - They're only available in the data stage, or offline via `factorio --dump-data`
+    (the complete `data.raw` as JSON for the active mod set).
+- **Reference screenshots:** `game.take_screenshot` does nothing when headless, so
+  they need a graphical instance.
+- **What the API exposes for visual state:**
+  - Not exposed: animation frame/phase. Per-entity counters can't be read.
+  - Not exposed: the game's RNG state for visual effects.
+  - Exposed: `status`, `crafting_progress`, `orientation`, `graphics_variation`,
+    `tree_stage_index`/`tree_color_index`/`tree_gray_stage_index`,
+    `cliff_orientation`, `draw_data`.
+- **Bridge cost:** the bridge's Lua runs inside the deterministic sim, so its cost
+  directly reduces UPS.
+- **Wube assets:** read from the user's install at runtime and never redistributed.
+  GPL covers our code, not their art.
+
+## Repositories
+
+Both repos are owned by the user's personal GitHub account and public, which the
+GPL requires for anything distributed.
+
+| Repo | Contents | Local path |
+|---|---|---|
+| `factorio-unleashed` | Rust client, scenes mod, reference/diff tooling, tester agent, this plan | `~/repos/Factorio-Unleashed` |
+| `unleashed-bridge` | Our fork of Zenith's bridge mod + its tests/protocol docs | `~/repos/Unleashed-Bridge` |
+
+The repos are linked through the **protocol version**:
+- **Bridge repo:** owns `docs/PROTOCOL.md`, our extensions included, and tags its
+  releases.
+- **Client repo:** its `protocol` crate states the bridge version range it supports,
+  and the handshake rejects anything outside it.
+- **Dev setup:** the bridge repo is symlinked into `~/factorio/mods/`
+  (Factorio loads unpacked mod folders).
+- **CI:** fetches a tagged bridge release.
+
+## The bridge fork
+
+**Basis:** `Zenith-3D-Team/Zenith`, `mod/factorio-3d-bridge` (v0.3.0 @ `e91eec2`,
+2026-11-25). It has 84 Lua scripts, ~43k lines, and covers:
+- **Transport:** reliable UDP with multiple clients.
+- **World:** chunk/entity streaming.
+- **Moving things:** belt streaming + belt sim hints, inserters, movers, robots,
+  trains, spiders.
+- **Cost control:** per-tick budget/LOD/rate governor.
+- **Play and UI:** puppet character + input commands, UI/state services, Space Age
+  surfaces.
+
+### Respecting upstream
+
+- Zenith accepts no PRs or feature requests, so we send none.
+- **Bug reports** go to Zenith's tracker, but only for bugs that also reproduce in
+  unmodified upstream.
+- **Compliance:**
+  - Stay GPL-3.0 and keep the `LICENSE` and copyright notices
+    ("Copyright (c) 2026 Zenith contributors").
+  - Add our own notice.
+  - Keep a `NOTICE`/changelog that states the fork's origin and that we modified it,
+    with dates (GPL §5a).
+- **Branding:**
+  - Don't ship Zenith branding: replace `graphics/zenith-gear.png` and the thumbnail
+    with our own art.
+  - Don't present the fork as Zenith; say "based on Zenith".
+
+### How the fork is built (keeps upstream merges cheap)
+
+1. **Filtered history, not a whole-repo fork.** *(Done 2026-11-26.)*
+   - `git filter-repo` keeps only the bridge-relevant paths and maps them onto our own
+     layout. The mapping is `tools/upstream-paths.txt`:
+
+     ```
+     mod/                 ← mod/factorio-3d-bridge/   (the mod; the only part that ships)
+     tests/               ← tools/mod_tests/          (bridge_world/ → world/, bridge_harness.py → harness.py)
+     tools/protocol.py    ← tools/protocol.py
+     tools/mock_server/   ← tools/mock_*.py, tools/test_mock_*.py
+     tools/live/          ← tools/live/, live_check.py, rcon.py, factorio_install.py
+     docs/PROTOCOL.md     ← docs/PROTOCOL.md
+     docs/zenith-changelog.txt ← the mod's changelog.txt (ours is a new mod/changelog.txt)
+     LICENSE
+     ```
+   - A second pass (`tools/upstream-exclude.txt`) removes Zenith's gear icon and
+     thumbnail from **all history**. They're the third-party artist's work and not GPL.
+   - This leaves out the Godot client, the non-GPL branding/model packs, and Zenith's
+     project-wide LICENSING/CREDITS. Our `NOTICE.md` carries the attribution.
+   - Filtering is deterministic, so re-filtering a newer upstream produces the same
+     commit IDs for shared history. Upstream changes then come in with a normal
+     `git merge`.
+   - Scripted as `tools/sync-upstream.sh`. Verified: a second run reports "Already up
+     to date".
+   - Zenith's tags are kept as `upstream/vX.Y.Z`. Our releases use our own semver,
+     starting at 0.1.0 (`vX.Y.Z`).
+   - **Adopting upstream is always opt-in.**
+     - `sync-upstream.sh` only refreshes a read-only `upstream` branch. It never
+       touches `main`, and nothing runs automatically (no CI or bot sync).
+     - Every adoption is a deliberate, reviewed change on a branch. We read the
+       upstream diff, then either merge a chosen upstream commit (taking everything
+       up to it) or cherry-pick individual commits.
+     - If we skip a change, it stays skipped. After a merge, unwanted parts are
+       reverted in the same change, with the reason noted.
+     - `UPSTREAM.md` records the upstream revision we're based on, what we adopted,
+       and what we declined and why.
+     - We may never adopt upstream changes again. The fork must stand on its own.
+2. **Identity changes kept to a minimum.** *(Done.)*
+   - `info.json` `name` → `unleashed-bridge`, plus title, description, author, and
+     placeholder thumbnail/icon.
+   - Player-visible text (locale) says Unleashed, not Zenith.
+   - Leave internal identifiers (`storage.f3d`, `f3d-*` settings, the `zenith` remote
+     interface, prototype names) alone, to avoid merge conflicts everywhere.
+   - **Later decision:** what the in-game "Show in Unleashed" button and launcher dialog
+     actually do. Zenith's flow launches Zenith.exe and edits Steam launch options; ours
+     doesn't exist yet. The text is neutral for now.
+   - Since those names collide, declare `"! factorio-3d-bridge"` in `dependencies`.
+     The two mods can't be enabled together.
+3. **Our code in our own files.**
+   - New modules go in `scripts/u2d_*.lua`.
+   - Hook lines in upstream files are kept to a minimum, each tagged `-- unleashed:`.
+   - The protocol additions go in a reserved range: binary frame kinds ≥ 0xC0, and
+     JSON types prefixed `u.`. They're documented in their own section of
+     PROTOCOL.md.
+4. **Keep upstream's tests green** (`tools/run-tests.sh`: 8 offline suites, ~255k
+   checks, via lupa) and add tests for ours. Run `tools/live/live_check.py` against
+   `~/factorio`.
+   - Some live checks still call Zenith's Godot client (pipeline prediction, rail
+     extension tables). They need porting or dropping when we first run live checks.
+   - `tests/fixtures/wire_frames.json` holds reference datagrams. The Rust protocol
+     crate must decode them identically.
+5. **Pruning (later, only if it pays off):** turn off features a 2D client never uses
+   with settings, not deletions, so merges stay clean.
+
+### First additions for 2D
+
+- **Exact variants:** `graphics_variation` and tree stage/colour/gray indices in
+  entity records.
+- **Working state:** start/stop transitions sent when they happen, not sampled every
+  30 ticks.
+- **Mod drawings:** mirror `LuaRendering` objects (create/change/destroy).
+- **Viewport-shaped focus:** stream the 2D view's rectangle, with a zoom-aware
+  radius, instead of a 3D camera radius.
+- **Retuning:** revisit LOD/distance thresholds for a top-down 2D camera.
+
+## Architecture
+
+```
+Factorio (headless or graphical, 60 UPS, unmodified)
+ └─ unleashed-bridge (fork)  ──UDP: world, movers, belts, UI, 2D extras──►┐
+                                                                         ▼
+                                      Unleashed client (Rust + wgpu)
+                                       • protocol client
+                                       • world model + predictors
+                                       • asset compiler: data-raw dump → graphics IR → atlases
+                                       • 2D renderer (Factorio's layers/passes)
+                                       • effects sim (particles/smoke, game-matched distributions)
+                                       • camera / input / GUI / audio
+```
+
+### Presentation first: tick-exact world, display-rate camera
+
+The first goal is to get presentation right. Motion prediction comes later (Phase 2).
+
+- **The world is drawn exactly as of the latest complete tick.**
+  - Entities, belts, inserters and animations show the state Factorio had at tick N.
+    Nothing is extrapolated.
+  - Factorio's own animations only advance per tick, so frame = f(tick) is already
+    exact for them.
+- **Tick-consistent snapshots.** Updates for tick N can arrive in several
+  datagrams/parts. They're buffered and applied all at once at the tick boundary, so a
+  frame never shows half of one tick and half of another.
+- **The camera is ours and runs at display rate.**
+  - **Free camera:** pan with keyboard, mouse drag or edge scroll, and zoom at the
+    display's refresh rate.
+  - **Smoothness:** most of the screen is static (terrain, buildings), and it pans
+    perfectly smoothly at 240 Hz. Moving things (belt items, the player) still step
+    at 60 Hz relative to it. That's expected until Phase 2.
+  - **Follow mode:** tracks a chosen player by smoothing only the camera *target*
+    (critically damped spring). Entities themselves aren't predicted.
+  - **Pixel snapping:** the camera position is snapped to whole physical pixels at the
+    current zoom. Sprites stay crisp and stable as in Factorio, without sub-pixel
+    shimmer on edges and shadows. At 240 Hz the rounding is invisible during a pan.
+  - **Zoom:** Factorio's zoom steps and limits, with the transition animated at
+    display rate.
+- **Streaming ahead of the camera.**
+  - The bridge focus is the viewport plus a margin that grows with pan speed and zoom,
+    so fast pans don't reveal unloaded chunks.
+  - Unloaded areas show the map's black "uncharted" fill, as Factorio does, never
+    garbage.
+- **Render cost:**
+  - Static layers (tiles, decoratives, static entity sprites) are batched per chunk
+    and only rebuilt when that chunk changes. A pan is then mostly a camera-matrix
+    change.
+  - Caching never changes the output. The cached path must match the uncached path in
+    tier-1 diffs.
+- **Panning tests (tester agent):**
+  - Scripted pans at constant speed, timed against `wp_presentation` timestamps.
+  - Check that on-screen displacement per presented frame is constant (no judder).
+  - Check that frame times are consistent at 60/144/240 Hz.
+  - Check that there are no dropped frames.
+
+### Later (Phase 2): motion prediction
+
+Once presentation is right, the client renders "now" by extrapolating from the
+latest tick and blending corrections in. No fixed one-tick buffer.
+
+| Thing | Bridge sends | Client does |
+|---|---|---|
+| Camera / player | position, walk dir | local prediction + reconciliation |
+| Belts | lane contents / sim hints | local belt sim |
+| Inserters | hands | known rotation speed |
+| Trains / cars / robots / spiders | movers, schedules | extrapolate + blend |
+| Machine animations | working transitions | frame = f(time, speed) while working |
+| Static world | chunks + events + variations | nothing to predict |
+
+## Fidelity
+
+**Goal:** what the game *would plausibly produce*. Where the game's output is fully
+determined by data we can read, match it exactly. Where it depends on internal
+counters or RNG we can't read, generate our own using the same rules.
+
+1. **Pixel-exact** (diffed against `take_screenshot`): static entity sprites and
+   variants, layering/draw order, shadows, lighting/daytime, wires, rails, alt-mode
+   overlays. Scenes are frozen with idle machines.
+2. **Behaviour-exact:**
+   - Animations use the correct frames, rate, start/stop timing, and
+     `animation_speed`.
+   - Per-entity phase offsets are generated the way the game does when that's known,
+     otherwise randomised the same way.
+   - Mover positions are within a tolerance.
+3. **Same random rules:** smoke, particles, fire, explosions, sparks, and the
+   flicker of lights and fire.
+   - **Same inputs:** they use the prototype's own parameters (counts, speeds,
+     lifetimes, spread, fade, variation weights) from the dump and the same trigger
+     points.
+   - **Same distributions:** ranges and probability shapes match the game's, so a
+     side-by-side looks like two runs of the same game.
+   - **Tested statistically:** compare colour/coverage histograms and temporal stats
+     over many frames against captures of the real game, not single pixels.
+
+**To research early:**
+- **Tile variants:** chosen in-engine by position and probability weights. If we can
+  reproduce the selection exactly (checked against screenshots), tiles move to tier 1.
+  Otherwise they're tier 3, with the same weights.
+- **Decorative variants:** same question. The positions are readable, but the picture
+  index may not be.
+
+## Designing for Space Age and arbitrary mods (base game first)
+
+Rule: **nothing is keyed on prototype name. Everything is keyed on prototype type
+and driven by the dumped data.**
+
+1. **Mod-set-aware asset pipeline:**
+   - Run `--dump-data` with the user's exact mod list and settings.
+   - Cache the result, keyed on a hash of the game version, mods and settings.
+   - Resolve `__modname__/path` against `data/` and `mods/` (zipped or unpacked).
+2. **Graphics IR:**
+   - A compiler converts every Factorio graphics shape into one internal form:
+     Sprite/SpriteVariations/Animation/RotatedAnimation/4Way/layers/stripes/
+     WorkingVisualisations, tint, shadow/glow/light, blend modes, runtime tint.
+   - Effect prototypes (particles, smoke, explosions, trivial-smoke) are compiled
+     the same way, with their random parameters.
+3. **One renderer module per prototype type.**
+   - Every type falls back to drawing the prototype's icon at its collision box.
+   - Type coverage is a tracked metric.
+4. **Surfaces from day one:** per-surface lighting/daytime, platforms, planet
+   effects, quality overlays, elevated rails.
+5. **Mod-drawn visuals:** `LuaRendering` mirroring (bridge addition). Mod GUIs come
+   through the bridge's `mod_gui` streaming and are drawn from the dumped GUI styles.
+
+## Display and presentation
+
+These are first-class requirements from Phase 0, not polish. The whole point of the
+project is presenting at the display's real refresh rate.
+
+**Linux: Wayland only.** No X11 or XWayland path on our side.
+- Build winit with only its `wayland` feature.
+- The Factorio host window may itself run under XWayland, but that's the game's
+  business and doesn't affect us.
+- The dev machine runs KDE Plasma (KWin) on Wayland and offers `wp_presentation`,
+  `wp_tearing_control_manager_v1`, `wp_fractional_scale_manager_v1`,
+  `wp_fifo_manager_v1` and `wp_viewporter`.
+
+- **Window modes:**
+  - windowed (resizable)
+  - fullscreen (`xdg_toplevel.set_fullscreen` on a chosen output)
+  - Wayland has no exclusive fullscreen, and clients can't change an output's video
+    mode. That's done in the compositor's display settings. The compositor scans out a
+    fullscreen surface directly when it can, so latency matches exclusive fullscreen.
+  - Switching modes at runtime must not reload assets.
+- **Resolutions and refresh rates:**
+  - The output's mode (resolution + refresh) is whatever the compositor has set. We
+    read it, show it, and adapt live when it changes.
+  - Refresh rate is detected per output from the reported mode, and confirmed from
+    `wp_presentation` feedback (the actual refresh interval).
+  - **Render resolution** is our setting: native or scaled (e.g. 50–100%). It's
+    upscaled to the surface via `wp_viewporter` or our own pass. Window size and render
+    resolution are independent.
+  - On other OSes later, real video-mode selection and exclusive fullscreen can be
+    added behind the same settings model.
+- **Multiple monitors:**
+  - Choose the target monitor.
+  - Remember it per configuration.
+  - Handle moving between monitors with different DPI or refresh rate (e.g. this
+    machine's 2560×1440@240 + 3072×1728@60).
+- **HiDPI:**
+  - Fractional scaling via `wp_fractional_scale_v1`, rendering at physical pixels.
+  - UI scale and world zoom are separate. Zoom matches Factorio's zoom steps and
+    pixel-snapping so sprites stay crisp.
+- **Frame pacing:**
+  - Present mode is selectable: vsync (Fifo), low-latency (Mailbox), and uncapped
+    (Immediate). Immediate means tearing, which needs `wp_tearing_control_v1` and
+    the compositor's permission.
+  - Optional FPS cap.
+  - VRR (FreeSync/G-Sync, "Adaptive Sync" in KWin) is the compositor's job. We stay
+    inside its range and don't fight it.
+  - **Timing:**
+    - The predictor uses `wp_presentation` feedback (when frames actually reach the
+      screen) to aim each frame at its real display time, not a frame count. Motion
+      stays correct at any refresh rate or with variable frame times.
+    - If wgpu/winit don't expose presentation feedback directly, a small Wayland side
+      channel (wayland-client) on the same surface provides it.
+- **Tests:**
+  - The tester agent checks mode switching and frame pacing at 60/144/240 Hz,
+    windowed vs fullscreen.
+  - It checks that offscreen renders are resolution-independent, apart from intended
+    scale differences.
+
+## Client stack: Rust + wgpu (portable later)
+
+- **Platforms:** Rust plus wgpu (DX12/Vulkan/Metal/GL), winit and cpal/kira cover
+  Windows, macOS and Linux on x86_64 and ARM64.
+- **Linux backend:** Wayland + Vulkan only. No X11 code to write, test or support.
+- **Keep abstract now:**
+  - texture compression (BC7 / ASTC)
+  - GPU limits (queried, never hard-coded)
+  - present mode
+  - per-OS paths and Factorio launch
+- **Limiting factor:** where Factorio itself runs, because UDP is localhost only.
+
+## Testing: dedicated tester agent
+
+The tester is a Claude Code subagent at `factorio-unleashed/.claude/agents/factorio-tester.md`.
+It drives scripts in the repos:
+
+- **`tools/scenes/`:** a scenario mod that builds deterministic scenes, one feature
+  per scene, with frozen ticks for tier 1.
+- **`tools/reference.sh`:**
+  - Launches graphical Factorio from `~/factorio`.
+  - Calls `take_screenshot` with fixed position, zoom, resolution, daytime and
+    water_tick, with clouds and GUI hidden.
+  - For tier 2/3 it records frame sequences.
+- **Client `--offscreen`:** renders the same camera, or a frame sequence, to PNG with
+  no window.
+- **`tools/diff.py`:**
+  - tier 1: pixel diff + SSIM
+  - tier 2: frame-sequence and rate checks
+  - tier 3: statistical comparison
+  - Outputs side-by-side and heatmap images.
+- **Performance:**
+  - 240 Hz frame-time histogram
+  - UPS with the bridge on a benchmark save
+  - tick→present latency
+- **Bridge:** its upstream tests + ours, the mock server, and a live headless check.
+
+The agent builds, runs the scenes, diffs, triages and reports with images. It
+doesn't change renderer code unless asked.
+
+## Phases
+
+0. **Fork + spike:**
+   - Create `unleashed-bridge` via filtered history and do the identity changes. The
+     upstream tests must pass.
+   - Rust client handshakes and decodes `welcome`/`protos`/`chunk`/`ents`/`mv`.
+   - Draw entities with real sprites from the dump, as of the latest tick, with a free
+     camera panning at 240 FPS.
+   - Window/fullscreen modes, output selection, render resolution and present mode
+     from the start.
+   - Measure latency and UPS cost.
+1. **Spectator viewer: presentation** (first milestone):
+   - Base game, tick-exact: terrain + transitions, static entities, belts, inserters,
+     machine animations, shadows, lighting, wires, decoratives, basic
+     smoke/particles.
+   - Smooth camera: free pan/zoom and follow mode, pixel-snapped, at display rate.
+   - Bridge 2D additions v1.
+   - Tester agent + scene harness: tier-1 diffs and pan-smoothness checks.
+2. **Motion prediction:** inter-tick prediction for the player, belts, inserters,
+   movers and animations (see "Later (Phase 2)").
+3. **Playable:** input through the bridge's puppet commands, with local
+   player prediction.
+4. **GUI:** draw from the bridge's UI streams + dumped GUI styles.
+5. **Breadth:** trains, combat + effects, `LuaRendering`, Space Age surfaces,
+   mod compatibility pass.
+6. **Polish:** audio, multiplayer, settings, relay, other OS builds.
+
+## Client repo layout
+
+```
+client/                   Rust workspace
+  crates/protocol/        bridge wire protocol (incl. u.* extensions)
+  crates/assets/          dump → graphics IR → atlases (+ cache)
+  crates/world/           world model + predictors
+  crates/effects/         particle/smoke sim with game-matched distributions
+  crates/render/          wgpu renderer
+  crates/app/             winit app, camera, input; --offscreen
+tools/                    scenes mod, reference capture, diff, launch scripts
+.claude/agents/           factorio-tester.md
+LICENSE                   GPL-3.0
+PLAN.md
+```
+
+## Decisions
+
+- **Repos:** `factorio-unleashed` + `unleashed-bridge`, both under the user's
+  GitHub account, GPL-3.0.
+- **Bridge layout:** mod in `mod/`, tests in `tests/`, tools in `tools/`. It's our own
+  structure; Zenith's paths are mapped onto it by the filter.
+- **Bridge versioning:** own semver from 0.1.0; Zenith's tags kept as `upstream/v*`.
+- **Bridge identifiers:** player-visible text renamed; internal `f3d`/`zenith`
+  identifiers kept for merge-friendliness.
+- **Git/GitHub:** commit locally at checkpoints; both repos public on GitHub
+  (Vampyrbyte), pushed at checkpoints.
+- **Bridge art:** generated placeholders for now; real art later.
+- **Bridge history:** filtered upstream history. Adopting upstream is opt-in and
+  selective (see "Adopting upstream is always opt-in").
+- **Linux display:** Wayland only; no X11/XWayland support in the client.
+- **Order of work:** presentation first. Phase 1 renders the world tick-exact with
+  a display-rate camera. Inter-tick motion prediction waits until Phase 2.
+- **Phase 1 host:** a windowed graphical Factorio hosts the game, and our client runs
+  as a separate window. Our own window still supports every display mode from
+  "Display and presentation".

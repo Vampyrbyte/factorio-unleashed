@@ -1,0 +1,14 @@
+# Rust
+/client/target/
+**/*.rs.bk
+
+# Python
+.venv/
+__pycache__/
+
+# Never commit Factorio install content: graphics, sounds, data dumps, reference renders
+/art-src/
+/cache/
+/tools/out/
+script-output/
+data-raw-dump.json
