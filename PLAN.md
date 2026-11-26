@@ -433,6 +433,12 @@ PLAN.md
 - **Git/GitHub:** commit locally at checkpoints; both repos public on GitHub
   (Vampyrbyte), pushed at checkpoints.
 - **Bridge art:** generated placeholders for now; real art later.
+- **Development mod set (for now):** vanilla only. The test install runs `base` +
+  `unleashed-bridge`, with Space Age, Quality, Elevated Rails and Recycler disabled.
+  This only keeps early work simple; the goal is unchanged, and the client must support
+  any and all mods. The data-driven design ("Designing for Space Age and arbitrary
+  mods") applies from the first line of code: nothing may assume the vanilla
+  prototype set.
 - **Bridge history:** filtered upstream history. Adopting upstream is opt-in and
   selective (see "Adopting upstream is always opt-in").
 - **Linux display:** Wayland only; no X11/XWayland support in the client.
