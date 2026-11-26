@@ -5,6 +5,7 @@
 //! `hello` every second, puts reliable messages back in order, asks for lost ones (`nack`) and
 //! falls back to `resync`. The caller gets decoded messages in order through [`Connection::poll`].
 
+pub mod binary;
 pub mod messages;
 
 use std::collections::BTreeMap;
@@ -13,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 pub use messages::*;
@@ -57,8 +58,9 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Binds the first free client port and starts the network thread.
-    pub fn start(bridge_port: u16) -> Result<Self> {
+    /// Binds the first free client port and starts the network thread. With `binary`, asks the
+    /// bridge for binary frames (cheaper for the game to write) instead of JSON text.
+    pub fn start(bridge_port: u16, binary: bool) -> Result<Self> {
         let socket = CLIENT_PORTS
             .clone()
             .find_map(|p| UdpSocket::bind((Ipv4Addr::LOCALHOST, p)).ok())
@@ -70,7 +72,7 @@ impl Connection {
         let (commands, command_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("net".into())
-            .spawn(move || Session::new(socket, bridge, event_tx, command_rx).run())?;
+            .spawn(move || Session::new(socket, bridge, binary, event_tx, command_rx).run())?;
         Ok(Self { events, commands, thread: Some(thread), local_port })
     }
 
@@ -107,6 +109,8 @@ struct Session {
     events: Sender<NetEvent>,
     commands: Receiver<Command>,
     sid: String,
+    /// Ask for binary frames (`bin` in hello) rather than JSON text.
+    binary: bool,
     welcomed: bool,
     last_hello: Option<Instant>,
     last_datagram: Instant,
@@ -122,13 +126,20 @@ struct Session {
 }
 
 impl Session {
-    fn new(socket: UdpSocket, bridge: SocketAddr, events: Sender<NetEvent>, commands: Receiver<Command>) -> Self {
+    fn new(
+        socket: UdpSocket,
+        bridge: SocketAddr,
+        binary: bool,
+        events: Sender<NetEvent>,
+        commands: Receiver<Command>,
+    ) -> Self {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         Self {
             socket,
             bridge,
             events,
             commands,
+            binary,
             sid: format!("unleashed-{}-{:x}", std::process::id(), nanos),
             welcomed: false,
             last_hello: None,
@@ -147,9 +158,7 @@ impl Session {
         loop {
             let now = Instant::now();
             if self.last_hello.is_none_or(|t| now - t >= HELLO_EVERY) {
-                self.send(
-                    &json!({"t": "hello", "v": PROTOCOL_VERSION, "sid": self.sid, "w": self.welcomed as u8, "b": 1}),
-                );
+                self.send(&self.hello());
                 self.last_hello = Some(now);
             }
             loop {
@@ -186,6 +195,14 @@ impl Session {
         }
     }
 
+    fn hello(&self) -> Value {
+        let mut m = json!({"t": "hello", "v": PROTOCOL_VERSION, "sid": self.sid, "w": self.welcomed as u8, "b": 1});
+        if self.binary {
+            m["bin"] = json!(binary::WIRE_VERSION);
+        }
+        m
+    }
+
     fn send(&self, msg: &Value) {
         if let Err(e) = self.socket.send_to(msg.to_string().as_bytes(), self.bridge) {
             log::debug!("send failed: {e}");
@@ -213,8 +230,14 @@ impl Session {
     }
 
     fn datagram(&mut self, data: &[u8]) -> Result<()> {
-        if data.first() == Some(&0xF3) {
-            bail!("binary frame, but this client asked for JSON");
+        if data.first() == Some(&binary::WIRE_MAGIC) {
+            for v in binary::decode_datagram(data)? {
+                match parse_value(v) {
+                    Ok(env) => self.message(env),
+                    Err(e) => log::warn!("skipped a message: {e:#}"),
+                }
+            }
+            return Ok(());
         }
         let text = std::str::from_utf8(data).context("not UTF-8")?;
         for line in text.split('\n').filter(|l| !l.is_empty()) {
@@ -229,7 +252,13 @@ impl Session {
     fn message(&mut self, env: Envelope) {
         if let ServerMsg::Welcome(w) = &env.msg {
             // A (new) session: reliable numbering restarts at the welcome's own `r`.
-            log::info!("welcome: protocol {}, bridge {}, surface {}", w.v, w.r#mod, w.surface);
+            log::info!(
+                "welcome: protocol {}, bridge {}, surface {}, {}",
+                w.v,
+                w.r#mod,
+                w.surface,
+                w.bin.map_or("JSON text".to_string(), |v| format!("binary frames (wire {v})"))
+            );
             self.welcomed = true;
             self.held.clear();
             self.gap_since = None;

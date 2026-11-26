@@ -25,6 +25,9 @@ pub struct Welcome {
     /// The furthest square `sub` the bridge takes, in chunks.
     #[serde(default)]
     pub sq: Option<u32>,
+    /// The binary wire version the bridge sends this client, when its hello asked for binary.
+    #[serde(default)]
+    pub bin: Option<u8>,
     #[serde(default)]
     pub mods: std::collections::BTreeMap<String, String>,
 }
@@ -185,7 +188,12 @@ pub struct Envelope {
 }
 
 pub fn parse_line(line: &str) -> Result<Envelope> {
-    let v: Value = serde_json::from_str(line).context("not JSON")?;
+    parse_value(serde_json::from_str(line).context("not JSON")?)
+}
+
+/// Decodes one message from its JSON value (from a text line, or a binary frame turned into the
+/// value its text would have been).
+pub fn parse_value(v: Value) -> Result<Envelope> {
     let t = v.get("t").and_then(Value::as_str).context("no `t`")?.to_string();
     let tick = v.get("k").and_then(Value::as_u64);
     let r = v.get("r").and_then(Value::as_u64);

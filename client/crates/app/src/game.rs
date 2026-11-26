@@ -25,8 +25,8 @@ pub struct Game {
 }
 
 impl Game {
-    pub fn connect(bridge_port: u16) -> Result<Self> {
-        let conn = Connection::start(bridge_port)?;
+    pub fn connect(bridge_port: u16, binary: bool) -> Result<Self> {
+        let conn = Connection::start(bridge_port, binary)?;
         log::info!("listening on 127.0.0.1:{} for the bridge on port {bridge_port}", conn.local_port);
         Ok(Self {
             conn,

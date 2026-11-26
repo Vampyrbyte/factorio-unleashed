@@ -34,6 +34,7 @@ Usage: unleashed [options]
   --auto-pan PX_PER_SEC     Pan east at a constant speed (for judging smoothness)
   --bridge PORT             The bridge's UDP port (Factorio's --enable-lua-udp; default 34200)
   --offline                 Don't connect to the bridge (test grid only)
+  --json                    Ask the bridge for JSON text instead of binary frames (for debugging)
   --help                    Show this
 
 Keys: WASD/arrows pan, drag with left or middle mouse, wheel zooms, Home recentres,
@@ -48,6 +49,7 @@ struct Options {
     auto_pan_px: f64,
     bridge_port: u16,
     offline: bool,
+    json: bool,
 }
 
 fn parse_args() -> Result<Options> {
@@ -59,6 +61,7 @@ fn parse_args() -> Result<Options> {
         auto_pan_px: 0.0,
         bridge_port: unleashed_protocol::DEFAULT_BRIDGE_PORT,
         offline: false,
+        json: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -79,6 +82,7 @@ fn parse_args() -> Result<Options> {
                 opts.auto_pan_px = v.parse()?;
             }
             "--offline" => opts.offline = true,
+            "--json" => opts.json = true,
             "--bridge" => {
                 let Some(v) = args.next() else { bail!("--bridge needs a port") };
                 opts.bridge_port = v.parse()?;
@@ -186,7 +190,7 @@ impl App {
             log::info!("output {}", describe_monitor(&m));
         }
         if !self.opts.offline {
-            self.game = Some(Game::connect(self.opts.bridge_port)?);
+            self.game = Some(Game::connect(self.opts.bridge_port, !self.opts.json)?);
         }
         self.window = Some(window);
         self.renderer = Some(renderer);
