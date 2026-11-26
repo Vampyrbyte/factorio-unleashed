@@ -15,6 +15,9 @@ enum Region {
     Failed,
 }
 
+/// An entity's layers for one selector; `None` when it has no drawable picture.
+type Resolved = Option<Arc<Vec<Layer>>>;
+
 pub struct Graphics {
     install: Arc<Install>,
     loading: Option<Receiver<Result<GraphicsDb>>>,
@@ -24,12 +27,12 @@ pub struct Graphics {
     loader: SpriteLoader,
     regions: HashMap<SpriteRect, Region>,
     /// Layers by (entity prototype name, selector).
-    resolved: HashMap<(Arc<str>, Selector), Option<Arc<Vec<Layer>>>>,
+    resolved: HashMap<(Arc<str>, Selector), Resolved>,
 }
 
 /// Sort key for one sprite: pass (ground, shadows, objects), render layer, row, column, and the
 /// layer's place in its entity.
-type SortKey = (u8, RenderLayer, i64, i64, u16);
+pub type SortKey = (u8, RenderLayer, i64, i64, u16);
 
 /// One entity to draw: prototype name, position in 1/256 tiles, direction, variation.
 pub struct Placed<'a> {

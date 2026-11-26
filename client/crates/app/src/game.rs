@@ -7,7 +7,7 @@ use unleashed_protocol::{Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Renderer, SpriteInstance};
 use unleashed_world::{CHUNK_SIZE, World};
 
-use crate::graphics::{Graphics, Placed, position_variation};
+use crate::graphics::{Graphics, Placed, SortKey, position_variation};
 
 /// Extra chunks streamed beyond the edge of the view, so panning doesn't reveal unloaded ones.
 /// (Grows with pan speed later; PLAN.md, "Streaming ahead of the camera".)
@@ -26,7 +26,7 @@ pub struct Game {
     boxes: Vec<BoxInstance>,
     /// Entity sprites; `None` without a Factorio install (boxes only).
     graphics: Option<Graphics>,
-    sorted: Vec<((u8, unleashed_assets::RenderLayer, i64, i64, u16), SpriteInstance)>,
+    sorted: Vec<(SortKey, SpriteInstance)>,
     sprites: Vec<SpriteInstance>,
 }
 
