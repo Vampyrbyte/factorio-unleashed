@@ -1,0 +1,300 @@
+//! Factorio Unleashed client.
+//!
+//! Phase 0, step 1: a Wayland window with display settings and a free camera over a test grid, to
+//! get presentation right before any game data is involved.
+
+mod camera;
+mod stats;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Result, bail};
+use glam::DVec2;
+use unleashed_render::{FrameOutcome, PresentMode, Renderer};
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::monitor::MonitorHandle;
+use winit::window::{Fullscreen, Window, WindowId};
+
+use camera::Camera;
+use stats::FrameStats;
+
+const USAGE: &str = "\
+Usage: unleashed [options]
+
+  --list-outputs            List monitors (Wayland outputs) and exit
+  --fullscreen[=OUTPUT]     Start fullscreen, on OUTPUT (a name from --list-outputs) or the current one
+  --present-mode MODE       fifo (vsync, default) | mailbox (low latency) | immediate (tearing) | fifo-relaxed
+  --frame-latency N         Frames the GPU may queue ahead of the display (default 2)
+  --auto-pan PX_PER_SEC     Pan east at a constant speed (for judging smoothness)
+  --help                    Show this
+
+Keys: WASD/arrows pan, drag with left or middle mouse, wheel zooms, Home recentres,
+      F11 fullscreen, F10 next present mode, Ctrl+Q quits.";
+
+struct Options {
+    list_outputs: bool,
+    /// `Some(None)`: fullscreen on the current output; `Some(Some(name))`: on that output.
+    fullscreen: Option<Option<String>>,
+    present_mode: PresentMode,
+    frame_latency: u32,
+    auto_pan_px: f64,
+}
+
+fn parse_args() -> Result<Options> {
+    let mut opts = Options {
+        list_outputs: false,
+        fullscreen: None,
+        present_mode: PresentMode::Fifo,
+        frame_latency: 2,
+        auto_pan_px: 0.0,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            "--list-outputs" => opts.list_outputs = true,
+            "--fullscreen" => opts.fullscreen = Some(None),
+            s if s.starts_with("--fullscreen=") => opts.fullscreen = Some(Some(s["--fullscreen=".len()..].to_string())),
+            "--present-mode" => {
+                let Some(v) = args.next() else { bail!("--present-mode needs a value") };
+                opts.present_mode = parse_present_mode(&v)?;
+            }
+            "--auto-pan" => {
+                let Some(v) = args.next() else { bail!("--auto-pan needs a value") };
+                opts.auto_pan_px = v.parse()?;
+            }
+            "--frame-latency" => {
+                let Some(v) = args.next() else { bail!("--frame-latency needs a value") };
+                opts.frame_latency = v.parse()?;
+            }
+            other => bail!("unknown option {other:?}\n\n{USAGE}"),
+        }
+    }
+    Ok(opts)
+}
+
+fn parse_present_mode(s: &str) -> Result<PresentMode> {
+    Ok(match s {
+        "fifo" => PresentMode::Fifo,
+        "fifo-relaxed" => PresentMode::FifoRelaxed,
+        "mailbox" => PresentMode::Mailbox,
+        "immediate" => PresentMode::Immediate,
+        _ => bail!("unknown present mode {s:?} (fifo, fifo-relaxed, mailbox, immediate)"),
+    })
+}
+
+fn describe_monitor(m: &MonitorHandle) -> String {
+    let size = m.size();
+    let hz = m.refresh_rate_millihertz().map_or("?".to_string(), |mhz| format!("{:.2}", mhz as f64 / 1000.0));
+    format!(
+        "{}: {}x{} @ {} Hz, scale {}",
+        m.name().unwrap_or_else(|| "(unnamed)".into()),
+        size.width,
+        size.height,
+        hz,
+        m.scale_factor()
+    )
+}
+
+struct App {
+    opts: Options,
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    camera: Camera,
+    stats: FrameStats,
+    last_tick: Instant,
+    modifiers: ModifiersState,
+    cursor: DVec2,
+    dragging: bool,
+    error: Option<anyhow::Error>,
+}
+
+impl App {
+    fn new(opts: Options) -> Self {
+        let mut camera = Camera::new();
+        camera.auto_pan_px = opts.auto_pan_px;
+        Self {
+            opts,
+            window: None,
+            renderer: None,
+            camera,
+            stats: FrameStats::new(),
+            last_tick: Instant::now(),
+            modifiers: ModifiersState::empty(),
+            cursor: DVec2::ZERO,
+            dragging: false,
+            error: None,
+        }
+    }
+
+    fn find_output(event_loop: &ActiveEventLoop, name: &str) -> Option<MonitorHandle> {
+        event_loop.available_monitors().find(|m| m.name().as_deref() == Some(name))
+    }
+
+    fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        if self.opts.list_outputs {
+            for m in event_loop.available_monitors() {
+                println!("{}", describe_monitor(&m));
+            }
+            event_loop.exit();
+            return Ok(());
+        }
+
+        let mut attrs = Window::default_attributes().with_title("Factorio Unleashed");
+        if let Some(output) = &self.opts.fullscreen {
+            let monitor = match output {
+                Some(name) => match Self::find_output(event_loop, name) {
+                    Some(m) => Some(m),
+                    None => bail!("no output named {name:?} (see --list-outputs)"),
+                },
+                None => None,
+            };
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
+        }
+        let window = Arc::new(event_loop.create_window(attrs)?);
+        let size = window.inner_size();
+        let renderer =
+            Renderer::new(window.clone(), (size.width, size.height), self.opts.present_mode, self.opts.frame_latency)?;
+        log::info!("GPU: {}", renderer.adapter_summary());
+        log::info!("present mode {:?} (supported: {:?})", renderer.present_mode(), renderer.supported_present_modes());
+        if let Some(m) = window.current_monitor() {
+            log::info!("output {}", describe_monitor(&m));
+        }
+        self.window = Some(window);
+        self.renderer = Some(renderer);
+        self.last_tick = Instant::now();
+        Ok(())
+    }
+
+    fn toggle_fullscreen(&self) {
+        if let Some(w) = &self.window {
+            let next = if w.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(w.current_monitor())) };
+            w.set_fullscreen(next);
+        }
+    }
+
+    fn next_present_mode(&mut self) {
+        let Some(r) = self.renderer.as_mut() else { return };
+        let order = [PresentMode::Fifo, PresentMode::Mailbox, PresentMode::Immediate, PresentMode::FifoRelaxed];
+        let supported: Vec<_> = order.into_iter().filter(|m| r.supported_present_modes().contains(m)).collect();
+        let i = supported.iter().position(|m| *m == r.present_mode()).unwrap_or(0);
+        let mode = r.set_present_mode(supported[(i + 1) % supported.len()]);
+        log::info!("present mode {mode:?}");
+    }
+
+    fn key(&mut self, code: KeyCode, pressed: bool, event_loop: &ActiveEventLoop) {
+        let keys = &mut self.camera.keys;
+        match code {
+            KeyCode::KeyA | KeyCode::ArrowLeft => keys.left = pressed,
+            KeyCode::KeyD | KeyCode::ArrowRight => keys.right = pressed,
+            KeyCode::KeyW | KeyCode::ArrowUp => keys.up = pressed,
+            KeyCode::KeyS | KeyCode::ArrowDown => keys.down = pressed,
+            KeyCode::Home if pressed => self.camera.centre = DVec2::ZERO,
+            KeyCode::F11 if pressed => self.toggle_fullscreen(),
+            KeyCode::F10 if pressed => self.next_present_mode(),
+            KeyCode::KeyQ if pressed && self.modifiers.control_key() => event_loop.exit(),
+            _ => {}
+        }
+    }
+
+    fn redraw(&mut self) -> Result<()> {
+        let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
+        let now = Instant::now();
+        let dt = (now - self.last_tick).as_secs_f64().min(0.1);
+        self.last_tick = now;
+        self.camera.update(dt);
+
+        let (w, h) = renderer.size();
+        let view = self.camera.view(DVec2::new(w as f64, h as f64));
+        match renderer.render(&view)? {
+            FrameOutcome::Presented => {
+                self.stats.presented(Instant::now());
+            }
+            FrameOutcome::Skipped => self.stats.skipped(),
+        }
+        if let Some(line) = self.stats.report(Instant::now()) {
+            log::info!("{line} | {:?} {}x{} zoom {:.3}", renderer.present_mode(), w, h, self.camera.zoom);
+        }
+        window.request_redraw();
+        Ok(())
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none()
+            && self.error.is_none()
+            && let Err(e) = self.init(event_loop)
+        {
+            self.error = Some(e);
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(r) = self.renderer.as_mut() {
+                    r.resize(size.width, size.height);
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key
+                    && !event.repeat
+                {
+                    self.key(code, event.state == ElementState::Pressed, event_loop);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let p = DVec2::new(position.x, position.y);
+                if self.dragging {
+                    self.camera.drag(p - self.cursor);
+                }
+                self.cursor = p;
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left | MouseButton::Middle, .. } => {
+                self.dragging = state == ElementState::Pressed;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y as f64,
+                    MouseScrollDelta::PixelDelta(p) => p.y / 50.0,
+                };
+                if let Some(r) = &self.renderer {
+                    let (w, h) = r.size();
+                    self.camera.zoom_at(steps, self.cursor, DVec2::new(w as f64, h as f64));
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Err(e) = self.redraw() {
+                    self.error = Some(e);
+                    event_loop.exit();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn"))
+        .init();
+    let opts = parse_args()?;
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = App::new(opts);
+    event_loop.run_app(&mut app)?;
+    match app.error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}

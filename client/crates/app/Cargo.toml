@@ -1,0 +1,15 @@
+[package]
+name = "unleashed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+unleashed-render = { path = "../render" }
+winit.workspace = true
+pollster.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+glam.workspace = true
