@@ -3,6 +3,7 @@
 //! Phase 0: surface setup, present modes and resizing; a test grid (shown until the world has
 //! chunks); chunk tiles in their map colours; entities as boxes in their map colours.
 
+mod sprite_pass;
 mod world_pass;
 
 use std::sync::Arc;
@@ -11,9 +12,11 @@ use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
+pub use sprite_pass::{AtlasRegion, SPRITE_SHADOW, SpriteInstance};
 pub use wgpu::PresentMode;
 pub use world_pass::BoxInstance;
 
+use sprite_pass::SpritePass;
 use world_pass::WorldPass;
 
 /// Pixels per tile at Factorio's zoom 1.
@@ -55,6 +58,7 @@ pub struct Renderer {
     adapter_info: wgpu::AdapterInfo,
     grid_pipeline: wgpu::RenderPipeline,
     world: WorldPass,
+    sprites: SpritePass,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
 }
@@ -158,9 +162,11 @@ impl Renderer {
         });
 
         let world = WorldPass::new(&device, &camera_layout, config.format);
+        let sprites = SpritePass::new(&device, &camera_layout, config.format);
 
         Ok(Self {
             world,
+            sprites,
             surface,
             device,
             queue,
@@ -226,7 +232,14 @@ impl Renderer {
     }
 
     /// Draws a frame: the world's chunks and `boxes`, or the test grid while there are no chunks.
-    pub fn render(&mut self, view: &View, boxes: &[BoxInstance]) -> Result<FrameOutcome> {
+    /// Adds a sprite's pixels (straight-alpha sRGB RGBA8) to the atlas; `None` if it can't fit.
+    pub fn add_sprite(&mut self, w: u32, h: u32, rgba: &[u8]) -> Option<AtlasRegion> {
+        self.sprites.insert(&self.device, &self.queue, w, h, rgba)
+    }
+
+    /// Draws a frame: chunk tiles, then `sprites` in the order given, then `boxes`. The test grid
+    /// shows while there are no chunks.
+    pub fn render(&mut self, view: &View, sprites: &[SpriteInstance], boxes: &[BoxInstance]) -> Result<FrameOutcome> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -249,6 +262,7 @@ impl Renderer {
         };
         self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
         self.world.prepare(&self.device, &self.queue, boxes);
+        self.sprites.prepare(&self.device, &self.queue, sprites);
 
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
@@ -270,13 +284,14 @@ impl Renderer {
                 multiview_mask: None,
             });
             if self.world.has_chunks() {
-                self.world.draw(&mut pass, &self.camera_bind_group);
+                self.world.draw_chunks(&mut pass, &self.camera_bind_group);
             } else {
                 pass.set_pipeline(&self.grid_pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 pass.draw(0..3, 0..1);
-                self.world.draw(&mut pass, &self.camera_bind_group);
             }
+            self.sprites.draw(&mut pass, &self.camera_bind_group);
+            self.world.draw_boxes(&mut pass, &self.camera_bind_group);
         }
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);

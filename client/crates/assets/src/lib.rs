@@ -3,6 +3,7 @@
 
 pub mod graphics;
 pub mod install;
+pub mod loader;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -10,6 +11,7 @@ use serde_json::Value;
 
 pub use graphics::{EntityGraphics, Layer, LayerKind, RenderLayer, Selector, SpriteRect};
 pub use install::{Install, cache_dir, ensure_dump, load_dump};
+pub use loader::{Loaded, Pixels, SpriteLoader};
 
 /// Every entity prototype's graphics, by prototype name.
 #[derive(Default)]

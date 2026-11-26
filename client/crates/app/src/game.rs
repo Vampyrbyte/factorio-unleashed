@@ -4,8 +4,10 @@
 use anyhow::Result;
 use glam::DVec2;
 use unleashed_protocol::{Command, Connection, NetEvent, ServerMsg};
-use unleashed_render::{BoxInstance, Renderer};
+use unleashed_render::{BoxInstance, Renderer, SpriteInstance};
 use unleashed_world::{CHUNK_SIZE, World};
+
+use crate::graphics::{Graphics, Placed, position_variation};
 
 /// Extra chunks streamed beyond the edge of the view, so panning doesn't reveal unloaded ones.
 /// (Grows with pan speed later; PLAN.md, "Streaming ahead of the camera".)
@@ -22,10 +24,14 @@ pub struct Game {
     last_sub: Option<((i32, i32), u32)>,
     last_focus: Option<(DVec2, f64)>,
     boxes: Vec<BoxInstance>,
+    /// Entity sprites; `None` without a Factorio install (boxes only).
+    graphics: Option<Graphics>,
+    sorted: Vec<((u8, unleashed_assets::RenderLayer, i64, i64, u16), SpriteInstance)>,
+    sprites: Vec<SpriteInstance>,
 }
 
 impl Game {
-    pub fn connect(bridge_port: u16, binary: bool) -> Result<Self> {
+    pub fn connect(bridge_port: u16, binary: bool, graphics: Option<Graphics>) -> Result<Self> {
         let conn = Connection::start(bridge_port, binary)?;
         log::info!("listening on 127.0.0.1:{} for the bridge on port {bridge_port}", conn.local_port);
         Ok(Self {
@@ -36,6 +42,9 @@ impl Game {
             last_sub: None,
             last_focus: None,
             boxes: Vec::new(),
+            graphics,
+            sorted: Vec::new(),
+            sprites: Vec::new(),
         })
     }
 
@@ -57,6 +66,9 @@ impl Game {
                         self.last_sub = None;
                         self.last_focus = None;
                         log::info!("mods: {:?}", w.mods);
+                        if let Some(g) = self.graphics.as_mut() {
+                            g.prepare(&w.mods);
+                        }
                     }
                     self.world.apply(env.tick, &env.msg);
                     if let ServerMsg::Welcome(_) | ServerMsg::Surface(_) = &env.msg {
@@ -65,6 +77,9 @@ impl Game {
                 }
                 NetEvent::Lost => self.connected = false,
             }
+        }
+        if let Some(g) = self.graphics.as_mut() {
+            g.update(renderer);
         }
         if std::mem::take(&mut self.world.cleared) {
             renderer.clear_chunks();
@@ -109,10 +124,21 @@ impl Game {
         self.world.player.map(|(_, p)| DVec2::from(p))
     }
 
-    /// Entity boxes for the chunks within `half_extent` (tiles) of `centre`.
-    pub fn boxes(&mut self, centre: DVec2, half_extent: DVec2) -> &[BoxInstance] {
+    /// What to draw for the chunks within `half_extent` (tiles) of `centre`: sprites in drawing
+    /// order, and boxes for entities without a picture.
+    pub fn scene(&mut self, centre: DVec2, half_extent: DVec2) -> (&[SpriteInstance], &[BoxInstance]) {
         self.boxes.clear();
+        self.sorted.clear();
         let w = &self.world;
+        let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
+        let mut draw = |proto: u32, x: i64, y: i64, dir16: u8, boxes: &mut Vec<BoxInstance>| {
+            let Some(p) = w.entity_protos.get(&proto) else { return };
+            let placed = Placed { name: &p.name, x, y, dir16, variation: position_variation(x, y) };
+            let drawn = graphics.as_mut().is_some_and(|g| g.place(&placed, &mut self.sorted));
+            if !drawn && let Some(b) = entity_box(w, proto, x, y, dir16) {
+                boxes.push(b);
+            }
+        };
         let lo = ((centre - half_extent) / CHUNK_SIZE as f64).floor() - 1.0;
         let hi = ((centre + half_extent) / CHUNK_SIZE as f64).floor() + 1.0;
         for cy in lo.y as i32..=hi.y as i32 {
@@ -122,22 +148,31 @@ impl Game {
                     if e.unit != 0 && w.movers.contains_key(&e.unit) {
                         continue; // drawn where the movers say it is now
                     }
-                    if let Some(b) = entity_box(w, e.proto, e.x, e.y, e.dir) {
-                        self.boxes.push(b);
-                    }
+                    draw(e.proto, e.x, e.y, e.dir, &mut self.boxes);
                 }
             }
         }
         for m in w.movers.values() {
-            if let Some(b) = entity_box(w, m.proto, m.x, m.y, 0) {
-                self.boxes.push(b);
+            let dir16 = m.orientation.map_or(0, |o| ((o as f64 / 1000.0 * 16.0).round() as u32 % 16) as u8);
+            draw(m.proto, m.x, m.y, dir16, &mut self.boxes);
+        }
+        // The controlled character, from `me` (it isn't among the movers).
+        if let Some((unit, [x, y])) = w.player
+            && !w.movers.contains_key(&unit)
+        {
+            let (x, y) = ((x * 256.0).round() as i64, (y * 256.0).round() as i64);
+            match w.entity_protos.iter().find(|(_, p)| p.kind == "character") {
+                Some((&proto, _)) => draw(proto, x, y, w.player_dir, &mut self.boxes),
+                None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
             }
         }
-        if let Some((_, [x, y])) = w.player {
-            let (x, y) = ((x * 256.0) as i64, (y * 256.0) as i64);
-            self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0]));
+        if let Some(g) = self.graphics.as_mut() {
+            g.flush();
         }
-        &self.boxes
+        self.sorted.sort_by_key(|(k, _)| *k);
+        self.sprites.clear();
+        self.sprites.extend(self.sorted.iter().map(|(_, s)| *s));
+        (&self.sprites, &self.boxes)
     }
 }
 

@@ -5,6 +5,7 @@
 
 mod camera;
 mod game;
+mod graphics;
 mod stats;
 
 use std::sync::Arc;
@@ -34,6 +35,7 @@ Usage: unleashed [options]
   --auto-pan PX_PER_SEC     Pan east at a constant speed (for judging smoothness)
   --bridge PORT             The bridge's UDP port (Factorio's --enable-lua-udp; default 34200)
   --offline                 Don't connect to the bridge (test grid only)
+  --factorio PATH           The Factorio install whose graphics to use (default ~/factorio)
   --json                    Ask the bridge for JSON text instead of binary frames (for debugging)
   --help                    Show this
 
@@ -50,6 +52,7 @@ struct Options {
     bridge_port: u16,
     offline: bool,
     json: bool,
+    factorio: Option<std::path::PathBuf>,
 }
 
 fn parse_args() -> Result<Options> {
@@ -62,6 +65,7 @@ fn parse_args() -> Result<Options> {
         bridge_port: unleashed_protocol::DEFAULT_BRIDGE_PORT,
         offline: false,
         json: false,
+        factorio: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -83,6 +87,10 @@ fn parse_args() -> Result<Options> {
             }
             "--offline" => opts.offline = true,
             "--json" => opts.json = true,
+            "--factorio" => {
+                let Some(v) = args.next() else { bail!("--factorio needs a path") };
+                opts.factorio = Some(v.into());
+            }
             "--bridge" => {
                 let Some(v) = args.next() else { bail!("--bridge needs a port") };
                 opts.bridge_port = v.parse()?;
@@ -190,7 +198,14 @@ impl App {
             log::info!("output {}", describe_monitor(&m));
         }
         if !self.opts.offline {
-            self.game = Some(Game::connect(self.opts.bridge_port, !self.opts.json)?);
+            let graphics = match unleashed_assets::Install::find(self.opts.factorio.clone()) {
+                Ok(install) => Some(graphics::Graphics::new(install)),
+                Err(e) => {
+                    log::warn!("no sprites, drawing boxes: {e:#}");
+                    None
+                }
+            };
+            self.game = Some(Game::connect(self.opts.bridge_port, !self.opts.json, graphics)?);
         }
         self.window = Some(window);
         self.renderer = Some(renderer);
@@ -249,6 +264,7 @@ impl App {
         let viewport = DVec2::new(w as f64, h as f64);
         let half_extent = viewport * 0.5 / self.camera.pixels_per_tile();
         let mut boxes: &[unleashed_render::BoxInstance] = &[];
+        let mut sprites: &[unleashed_render::SpriteInstance] = &[];
         if let Some(game) = self.game.as_mut() {
             if let Some(p) = game.update(renderer) {
                 self.camera.centre = p;
@@ -259,10 +275,10 @@ impl App {
                 self.camera.follow(p, dt);
             }
             game.follow_camera(self.camera.centre, half_extent);
-            boxes = game.boxes(self.camera.centre, half_extent);
+            (sprites, boxes) = game.scene(self.camera.centre, half_extent);
         }
         let view = self.camera.view(viewport);
-        match renderer.render(&view, boxes)? {
+        match renderer.render(&view, sprites, boxes)? {
             FrameOutcome::Presented => {
                 self.stats.presented(Instant::now());
             }

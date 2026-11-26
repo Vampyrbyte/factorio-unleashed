@@ -1,0 +1,309 @@
+//! Sprites: a texture-array atlas filled on demand (shelf packing, edges extruded by a pixel so
+//! linear filtering doesn't bleed between neighbours), and an instanced draw in caller order.
+
+use bytemuck::{Pod, Zeroable};
+
+const PAGE: u32 = 4096;
+const PAD: u32 = 1;
+
+/// Where a sprite sits in the atlas.
+#[derive(Clone, Copy, Debug)]
+pub struct AtlasRegion {
+    pub layer: u32,
+    pub uv_min: [f32; 2],
+    pub uv_max: [f32; 2],
+}
+
+pub const SPRITE_SHADOW: u32 = 1;
+
+/// One sprite to draw: `tile` + `offset` is its north-west corner, in tiles.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SpriteInstance {
+    pub tile: [i32; 2],
+    pub offset: [f32; 2],
+    pub size: [f32; 2],
+    pub uv_min: [f32; 2],
+    pub uv_max: [f32; 2],
+    pub layer: u32,
+    /// [`SPRITE_SHADOW`].
+    pub flags: u32,
+    /// Multiplies the texel (straight alpha).
+    pub tint: [f32; 4],
+}
+
+struct Shelf {
+    y: u32,
+    h: u32,
+    x: u32,
+}
+
+#[derive(Default)]
+struct Page {
+    shelves: Vec<Shelf>,
+    next_y: u32,
+}
+
+impl Page {
+    fn place(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        // The first shelf tall enough but not much taller, with room left.
+        for s in &mut self.shelves {
+            if h <= s.h && h * 4 >= s.h * 3 && s.x + w <= PAGE {
+                let at = (s.x, s.y);
+                s.x += w;
+                return Some(at);
+            }
+        }
+        if self.next_y + h > PAGE || w > PAGE {
+            return None;
+        }
+        let y = self.next_y;
+        self.next_y += h;
+        self.shelves.push(Shelf { y, h, x: w });
+        Some((0, y))
+    }
+}
+
+pub(crate) struct SpritePass {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    pages: Vec<Page>,
+    max_layers: u32,
+    instances: wgpu::Buffer,
+    count: u32,
+}
+
+impl SpritePass {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        camera_layout: &wgpu::BindGroupLayout,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sprites"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("sprite.wgsl").into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sprite atlas"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sprites"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sprites"),
+            bind_group_layouts: &[Some(camera_layout), Some(&layout)],
+            immediate_size: 0,
+        });
+        let attrs = wgpu::vertex_attr_array![
+            0 => Sint32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2,
+            4 => Float32x2, 5 => Uint32, 6 => Uint32, 7 => Float32x4
+        ];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sprites"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<SpriteInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &attrs,
+                })],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let max_layers = device.limits().max_texture_array_layers;
+        let texture = Self::make_texture(device, 2);
+        let bind_group = Self::make_bind_group(device, &layout, &texture, &sampler);
+        let instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sprite instances"),
+            size: 1 << 20,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            pipeline,
+            layout,
+            sampler,
+            texture,
+            bind_group,
+            pages: vec![Page::default(), Page::default()],
+            max_layers,
+            instances,
+            count: 0,
+        }
+    }
+
+    fn make_texture(device: &wgpu::Device, layers: u32) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sprite atlas"),
+            size: wgpu::Extent3d { width: PAGE, height: PAGE, depth_or_array_layers: layers },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
+
+    fn make_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        texture: &wgpu::Texture,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sprite atlas"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        })
+    }
+
+    /// Doubles the atlas's layers, copying what's there.
+    fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let old = self.pages.len() as u32;
+        let new = (old * 2).min(self.max_layers);
+        if new <= old {
+            return false;
+        }
+        let texture = Self::make_texture(device, new);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("atlas grow") });
+        encoder.copy_texture_to_texture(
+            self.texture.as_image_copy(),
+            texture.as_image_copy(),
+            wgpu::Extent3d { width: PAGE, height: PAGE, depth_or_array_layers: old },
+        );
+        queue.submit([encoder.finish()]);
+        self.texture = texture;
+        self.bind_group = Self::make_bind_group(device, &self.layout, &self.texture, &self.sampler);
+        self.pages.resize_with(new as usize, Page::default);
+        log::info!("sprite atlas grown to {new} pages of {PAGE}x{PAGE}");
+        true
+    }
+
+    /// Adds a sprite's straight-alpha RGBA8 pixels; `None` if it can't fit.
+    pub(crate) fn insert(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> Option<AtlasRegion> {
+        let (pw, ph) = (w + 2 * PAD, h + 2 * PAD);
+        if pw > PAGE || ph > PAGE || rgba.len() != (w * h * 4) as usize {
+            return None;
+        }
+        let (layer, (x, y)) = loop {
+            if let Some(found) = self.pages.iter_mut().enumerate().find_map(|(i, p)| p.place(pw, ph).map(|at| (i, at)))
+            {
+                break found;
+            }
+            if !self.grow(device, queue) {
+                return None;
+            }
+        };
+        // Extrude the edges by PAD pixels.
+        let mut padded = vec![0u8; (pw * ph * 4) as usize];
+        for py in 0..ph {
+            let sy = (py as i64 - PAD as i64).clamp(0, h as i64 - 1) as u32;
+            for px in 0..pw {
+                let sx = (px as i64 - PAD as i64).clamp(0, w as i64 - 1) as u32;
+                let s = ((sy * w + sx) * 4) as usize;
+                let d = ((py * pw + px) * 4) as usize;
+                padded[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+            }
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: layer as u32 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &padded,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pw * 4), rows_per_image: None },
+            wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+        );
+        let p = PAGE as f32;
+        Some(AtlasRegion {
+            layer: layer as u32,
+            uv_min: [(x + PAD) as f32 / p, (y + PAD) as f32 / p],
+            uv_max: [(x + PAD + w) as f32 / p, (y + PAD + h) as f32 / p],
+        })
+    }
+
+    pub(crate) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, sprites: &[SpriteInstance]) {
+        let bytes: &[u8] = bytemuck::cast_slice(sprites);
+        if bytes.len() as u64 > self.instances.size() {
+            self.instances = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sprite instances"),
+                size: (bytes.len() as u64).next_power_of_two(),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !bytes.is_empty() {
+            queue.write_buffer(&self.instances, 0, bytes);
+        }
+        self.count = sprites.len() as u32;
+    }
+
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup) {
+        if self.count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, camera, &[]);
+        pass.set_bind_group(1, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.instances.slice(..));
+        pass.draw(0..6, 0..self.count);
+    }
+}

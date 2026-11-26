@@ -1,0 +1,201 @@
+//! Entity sprites: the graphics database (from the data dump, made or loaded in the background),
+//! sprite pixels streamed into the atlas as they're first needed, and each frame's sorted list.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+
+use anyhow::Result;
+use unleashed_assets::{GraphicsDb, Install, Layer, LayerKind, RenderLayer, Selector, SpriteLoader, SpriteRect};
+use unleashed_render::{AtlasRegion, Renderer, SPRITE_SHADOW, SpriteInstance};
+
+enum Region {
+    Requested,
+    Ready(AtlasRegion),
+    Failed,
+}
+
+pub struct Graphics {
+    install: Arc<Install>,
+    loading: Option<Receiver<Result<GraphicsDb>>>,
+    /// The mod set the database was made for.
+    mods: Option<BTreeMap<String, String>>,
+    pub db: Option<GraphicsDb>,
+    loader: SpriteLoader,
+    regions: HashMap<SpriteRect, Region>,
+    /// Layers by (entity prototype name, selector).
+    resolved: HashMap<(Arc<str>, Selector), Option<Arc<Vec<Layer>>>>,
+}
+
+/// Sort key for one sprite: pass (ground, shadows, objects), render layer, row, column, and the
+/// layer's place in its entity.
+type SortKey = (u8, RenderLayer, i64, i64, u16);
+
+/// One entity to draw: prototype name, position in 1/256 tiles, direction, variation.
+pub struct Placed<'a> {
+    pub name: &'a str,
+    pub x: i64,
+    pub y: i64,
+    pub dir16: u8,
+    pub variation: u32,
+}
+
+impl Graphics {
+    pub fn new(install: Install) -> Self {
+        let install = Arc::new(install);
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+        Self {
+            loader: SpriteLoader::new(install.clone(), workers),
+            install,
+            loading: None,
+            mods: None,
+            db: None,
+            regions: HashMap::new(),
+            resolved: HashMap::new(),
+        }
+    }
+
+    /// Makes sure the graphics match the running game's mods (from the bridge's welcome).
+    pub fn prepare(&mut self, mods: &BTreeMap<String, String>) {
+        if self.mods.as_ref() == Some(mods) {
+            return;
+        }
+        self.mods = Some(mods.clone());
+        self.db = None;
+        self.resolved.clear();
+        let install = self.install.clone();
+        let mods = mods.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("graphics-db".into())
+            .spawn(move || {
+                let result = (|| {
+                    let started = std::time::Instant::now();
+                    let dump = unleashed_assets::ensure_dump(&install, &mods)?;
+                    let db = GraphicsDb::from_dump(&unleashed_assets::load_dump(&dump)?);
+                    let missing: usize = db.missing.values().map(Vec::len).sum();
+                    log::info!(
+                        "graphics: {} entity prototypes with pictures, {missing} without ({:.1}s)",
+                        db.entities.len(),
+                        started.elapsed().as_secs_f64()
+                    );
+                    Ok(db)
+                })();
+                let _ = tx.send(result);
+            })
+            .expect("starting the graphics thread");
+        self.loading = Some(rx);
+    }
+
+    /// Takes in the database once it's ready, and sprite pixels as they're decoded.
+    pub fn update(&mut self, renderer: &mut Renderer) {
+        if let Some(rx) = &self.loading
+            && let Ok(result) = rx.try_recv()
+        {
+            self.loading = None;
+            match result {
+                Ok(db) => self.db = Some(db),
+                Err(e) => log::error!("graphics unavailable, drawing boxes: {e:#}"),
+            }
+        }
+        for loaded in self.loader.poll() {
+            let region = match loaded.pixels {
+                Ok(px) => match renderer.add_sprite(px.w, px.h, &px.rgba) {
+                    Some(r) => Region::Ready(r),
+                    None => {
+                        log::warn!("{}: {}x{} doesn't fit the atlas", loaded.rect.file, px.w, px.h);
+                        Region::Failed
+                    }
+                },
+                Err(e) => {
+                    log::warn!("sprite not loaded: {e:#}");
+                    Region::Failed
+                }
+            };
+            self.regions.insert(loaded.rect, region);
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.db.is_some()
+    }
+
+    fn layers(&mut self, name: &str, sel: Selector) -> Option<Arc<Vec<Layer>>> {
+        let db = self.db.as_ref()?;
+        let key = (Arc::<str>::from(name), sel);
+        if let Some(l) = self.resolved.get(&key) {
+            return l.clone();
+        }
+        let layers = db.entities.get(name).and_then(|g| {
+            let mut out = Vec::new();
+            g.resolve(sel, &mut out);
+            out.retain(|l| l.kind != LayerKind::Light && !l.additive);
+            (!out.is_empty()).then(|| Arc::new(out))
+        });
+        self.resolved.insert(key, layers.clone());
+        layers
+    }
+
+    /// Adds an entity's sprites to `out`. Returns false when it has no drawable picture yet (the
+    /// caller draws its box instead).
+    pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
+        let sel = Selector { dir16: e.dir16, variation: e.variation, frame: 0 };
+        let Some(layers) = self.layers(e.name, sel) else { return false };
+        let Some(render_layer) = self.db.as_ref().and_then(|db| db.entities.get(e.name)).map(|g| g.render_layer) else {
+            return false;
+        };
+        let ground = render_layer <= RenderLayer::TransportBelt;
+        let mut drawn = false;
+        for (i, layer) in layers.iter().enumerate() {
+            let region = match self.regions.get(&layer.rect) {
+                Some(Region::Ready(r)) => *r,
+                Some(Region::Requested | Region::Failed) => continue,
+                None => {
+                    self.regions.insert(layer.rect.clone(), Region::Requested);
+                    self.loader.request(layer.rect.clone());
+                    continue;
+                }
+            };
+            let shadow = layer.kind == LayerKind::Shadow;
+            let [w, h] = layer.size_tiles();
+            // Centre = position + shift; north-west corner half a size back.
+            let cx = e.x as f64 / 256.0 + layer.shift[0] as f64 - w as f64 / 2.0;
+            let cy = e.y as f64 / 256.0 + layer.shift[1] as f64 - h as f64 / 2.0;
+            let (tx, ty) = (cx.floor(), cy.floor());
+            let pass = if shadow {
+                1
+            } else if ground {
+                0
+            } else {
+                2
+            };
+            out.push((
+                (pass, render_layer, e.y, e.x, i as u16),
+                SpriteInstance {
+                    tile: [tx as i32, ty as i32],
+                    offset: [(cx - tx) as f32, (cy - ty) as f32],
+                    size: [w, h],
+                    uv_min: region.uv_min,
+                    uv_max: region.uv_max,
+                    layer: region.layer,
+                    flags: if shadow { SPRITE_SHADOW } else { 0 },
+                    tint: layer.tint,
+                },
+            ));
+            drawn = true;
+        }
+        drawn || layers.iter().any(|l| matches!(self.regions.get(&l.rect), Some(Region::Requested)))
+    }
+
+    /// Sends this frame's sprite requests to the loader threads.
+    pub fn flush(&mut self) {
+        self.loader.flush();
+    }
+}
+
+/// A stable per-position variation until the bridge sends the game's own (`graphics_variation`).
+pub fn position_variation(x: i64, y: i64) -> u32 {
+    let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= h >> 31;
+    (h & 0xffff_ffff) as u32
+}

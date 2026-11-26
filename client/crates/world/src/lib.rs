@@ -65,6 +65,8 @@ pub struct World {
     pub chunks: HashMap<(i32, i32), Chunk>,
     /// The controlled character: unit number and position in tiles.
     pub player: Option<(u64, [f64; 2])>,
+    /// The controlled character's direction (16-way).
+    pub player_dir: u8,
     pub movers: HashMap<u64, Mover>,
     pub tick: u64,
     /// Chunks whose tiles changed since the renderer last looked (see [`World::take_dirty_tiles`]).
@@ -120,7 +122,10 @@ impl World {
             ServerMsg::Ready => self.prototypes_ready = true,
             ServerMsg::Chunk(c) => self.chunk(c),
             ServerMsg::Ents(e) => self.ents(e),
-            ServerMsg::Me(m) => self.player = Some((m.u, [m.x as f64 / FIXED_ONE, m.y as f64 / FIXED_ONE])),
+            ServerMsg::Me(m) => {
+                self.player = Some((m.u, [m.x as f64 / FIXED_ONE, m.y as f64 / FIXED_ONE]));
+                self.player_dir = m.d;
+            }
             ServerMsg::Movers { part, parts, movers } => {
                 if *part == 1 {
                     self.mv_round.clear();

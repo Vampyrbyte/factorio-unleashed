@@ -226,7 +226,7 @@ impl EntityGraphics {
 
 /// 0 north, 1 east, 2 south, 3 west (nearest).
 fn dir4(dir16: u8) -> u32 {
-    (((dir16 as u32 + 2) / 4) % 4) as u32
+    ((dir16 as u32 + 2) / 4) % 4
 }
 
 fn num(v: &Value, key: &str) -> Option<f64> {

@@ -264,7 +264,7 @@ impl WorldPass {
         self.box_count = boxes.len() as u32;
     }
 
-    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup) {
+    pub(crate) fn draw_chunks(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup) {
         if self.chunk_count > 0 {
             pass.set_pipeline(&self.chunk_pipeline);
             pass.set_bind_group(0, camera, &[]);
@@ -272,6 +272,9 @@ impl WorldPass {
             pass.set_vertex_buffer(0, self.chunk_instances.buffer.slice(..));
             pass.draw(0..6, 0..self.chunk_count);
         }
+    }
+
+    pub(crate) fn draw_boxes(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup) {
         if self.box_count > 0 {
             pass.set_pipeline(&self.box_pipeline);
             pass.set_bind_group(0, camera, &[]);
