@@ -60,9 +60,9 @@ impl<'a> Reader<'a> {
         ensure!(width == 4 || width == 8, "{}: block width {width}", self.what);
         let bytes = self.take(width as usize * count)?;
         Ok(if width == 4 {
-            bytes.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as i64).collect()
+            bytes.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b) as i64).collect()
         } else {
-            bytes.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect()
+            bytes.as_chunks::<8>().0.iter().map(|b| i64::from_le_bytes(*b)).collect()
         })
     }
     fn rest(&mut self) -> &'a [u8] {
@@ -136,7 +136,9 @@ fn decode_mv(body: &[u8], flags: u8) -> Result<Value> {
     r.done()?;
     ensure!(flat.len() % MV_STRIDE == 0, "mv records of the wrong size");
     let l: Vec<Value> = flat
-        .chunks_exact(MV_STRIDE)
+        .as_chunks::<MV_STRIDE>()
+        .0
+        .iter()
         .map(|c| {
             let mut rec = c[..4].to_vec();
             if c[4] != NO_ORIENTATION {
@@ -183,7 +185,7 @@ fn decode_v3(kind: u8, body: &[u8], flags: u8) -> Result<Value> {
             ensure!(text.len() == n, "ents extras of the wrong length");
             let extras: Vec<Value> = if n > 0 { serde_json::from_slice(text).context("ents extras")? } else { vec![] };
             let mut recs: Vec<Vec<Value>> =
-                flat.chunks_exact(ENT_STRIDE).map(|c| c.iter().map(|v| json!(v)).collect()).collect();
+                flat.as_chunks::<ENT_STRIDE>().0.iter().map(|c| c.iter().map(|v| json!(v)).collect()).collect();
             ensure!(extras.len() == xi.len(), "ents extras and their records differ");
             for (j, x) in xi.iter().zip(extras) {
                 let rec = recs.get_mut(usize::try_from(*j)?).context("ents extra for a missing record")?;
@@ -297,7 +299,7 @@ fn bs_join(field: &str, stride: usize, keys: &[usize], flat: &[i64]) -> Result<V
         return Ok(out);
     }
     let wide = stride + keys.len();
-    ensure!(flat.len() % wide == 0, "bs {field}: {} numbers, not records of {wide}", flat.len());
+    ensure!(flat.len().is_multiple_of(wide), "bs {field}: {} numbers, not records of {wide}", flat.len());
     for rec in flat.chunks_exact(wide) {
         let mut at = 0;
         for j in 0..stride {
