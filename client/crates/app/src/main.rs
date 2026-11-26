@@ -1,9 +1,10 @@
 //! Factorio Unleashed client.
 //!
-//! Phase 0, step 1: a Wayland window with display settings and a free camera over a test grid, to
-//! get presentation right before any game data is involved.
+//! Phase 0: a Wayland window with display settings and a free camera; the live game from the
+//! bridge, drawn as tiles and entity boxes in their map colours (sprites come next).
 
 mod camera;
+mod game;
 mod stats;
 
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
 use camera::Camera;
+use game::Game;
 use stats::FrameStats;
 
 const USAGE: &str = "\
@@ -30,10 +32,12 @@ Usage: unleashed [options]
   --present-mode MODE       fifo (vsync, default) | mailbox (low latency) | immediate (tearing) | fifo-relaxed
   --frame-latency N         Frames the GPU may queue ahead of the display (default 2)
   --auto-pan PX_PER_SEC     Pan east at a constant speed (for judging smoothness)
+  --bridge PORT             The bridge's UDP port (Factorio's --enable-lua-udp; default 34200)
+  --offline                 Don't connect to the bridge (test grid only)
   --help                    Show this
 
 Keys: WASD/arrows pan, drag with left or middle mouse, wheel zooms, Home recentres,
-      F11 fullscreen, F10 next present mode, Ctrl+Q quits.";
+      F follows the player, F11 fullscreen, F10 next present mode, Ctrl+Q quits.";
 
 struct Options {
     list_outputs: bool,
@@ -42,6 +46,8 @@ struct Options {
     present_mode: PresentMode,
     frame_latency: u32,
     auto_pan_px: f64,
+    bridge_port: u16,
+    offline: bool,
 }
 
 fn parse_args() -> Result<Options> {
@@ -51,6 +57,8 @@ fn parse_args() -> Result<Options> {
         present_mode: PresentMode::Fifo,
         frame_latency: 2,
         auto_pan_px: 0.0,
+        bridge_port: unleashed_protocol::DEFAULT_BRIDGE_PORT,
+        offline: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -69,6 +77,11 @@ fn parse_args() -> Result<Options> {
             "--auto-pan" => {
                 let Some(v) = args.next() else { bail!("--auto-pan needs a value") };
                 opts.auto_pan_px = v.parse()?;
+            }
+            "--offline" => opts.offline = true,
+            "--bridge" => {
+                let Some(v) = args.next() else { bail!("--bridge needs a port") };
+                opts.bridge_port = v.parse()?;
             }
             "--frame-latency" => {
                 let Some(v) = args.next() else { bail!("--frame-latency needs a value") };
@@ -113,6 +126,9 @@ struct App {
     modifiers: ModifiersState,
     cursor: DVec2,
     dragging: bool,
+    game: Option<Game>,
+    /// The camera follows the controlled character.
+    follow: bool,
     error: Option<anyhow::Error>,
 }
 
@@ -130,6 +146,8 @@ impl App {
             modifiers: ModifiersState::empty(),
             cursor: DVec2::ZERO,
             dragging: false,
+            game: None,
+            follow: true,
             error: None,
         }
     }
@@ -167,6 +185,9 @@ impl App {
         if let Some(m) = window.current_monitor() {
             log::info!("output {}", describe_monitor(&m));
         }
+        if !self.opts.offline {
+            self.game = Some(Game::connect(self.opts.bridge_port)?);
+        }
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.last_tick = Instant::now();
@@ -197,6 +218,10 @@ impl App {
             KeyCode::KeyW | KeyCode::ArrowUp => keys.up = pressed,
             KeyCode::KeyS | KeyCode::ArrowDown => keys.down = pressed,
             KeyCode::Home if pressed => self.camera.centre = DVec2::ZERO,
+            KeyCode::KeyF if pressed => {
+                self.follow = !self.follow;
+                log::info!("follow player: {}", self.follow);
+            }
             KeyCode::F11 if pressed => self.toggle_fullscreen(),
             KeyCode::F10 if pressed => self.next_present_mode(),
             KeyCode::KeyQ if pressed && self.modifiers.control_key() => event_loop.exit(),
@@ -209,18 +234,43 @@ impl App {
         let now = Instant::now();
         let dt = (now - self.last_tick).as_secs_f64().min(0.1);
         self.last_tick = now;
+        let manual = self.camera.keys.any() || self.dragging || self.camera.auto_pan_px != 0.0;
+        if manual && self.follow {
+            self.follow = false;
+            log::info!("follow player: off (moved by hand; F turns it back on)");
+        }
         self.camera.update(dt);
 
         let (w, h) = renderer.size();
-        let view = self.camera.view(DVec2::new(w as f64, h as f64));
-        match renderer.render(&view)? {
+        let viewport = DVec2::new(w as f64, h as f64);
+        let half_extent = viewport * 0.5 / self.camera.pixels_per_tile();
+        let mut boxes: &[unleashed_render::BoxInstance] = &[];
+        if let Some(game) = self.game.as_mut() {
+            if let Some(p) = game.update(renderer) {
+                self.camera.centre = p;
+            }
+            if self.follow
+                && let Some(p) = game.player_position()
+            {
+                self.camera.follow(p, dt);
+            }
+            game.follow_camera(self.camera.centre, half_extent);
+            boxes = game.boxes(self.camera.centre, half_extent);
+        }
+        let view = self.camera.view(viewport);
+        match renderer.render(&view, boxes)? {
             FrameOutcome::Presented => {
                 self.stats.presented(Instant::now());
             }
             FrameOutcome::Skipped => self.stats.skipped(),
         }
         if let Some(line) = self.stats.report(Instant::now()) {
-            log::info!("{line} | {:?} {}x{} zoom {:.3}", renderer.present_mode(), w, h, self.camera.zoom);
+            let net = match &self.game {
+                None => "offline".to_string(),
+                Some(g) if !g.connected() => "waiting for the bridge".to_string(),
+                Some(g) => format!("tick {} | {} chunks", g.world.tick, g.world.chunks.len()),
+            };
+            log::info!("{line} | {:?} {}x{} zoom {:.3} | {net}", renderer.present_mode(), w, h, self.camera.zoom);
         }
         window.request_redraw();
         Ok(())

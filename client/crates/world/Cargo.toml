@@ -1,0 +1,10 @@
+[package]
+name = "unleashed-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+unleashed-protocol = { path = "../protocol" }
+log.workspace = true

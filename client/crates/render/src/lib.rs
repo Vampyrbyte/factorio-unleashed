@@ -1,7 +1,9 @@
 //! The wgpu renderer.
 //!
-//! Step 1 of Phase 0 draws only a test grid, to get presentation right first: surface setup,
-//! present modes, resizing, and a camera that pans at the display's refresh rate.
+//! Phase 0: surface setup, present modes and resizing; a test grid (shown until the world has
+//! chunks); chunk tiles in their map colours; entities as boxes in their map colours.
+
+mod world_pass;
 
 use std::sync::Arc;
 
@@ -10,6 +12,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
 pub use wgpu::PresentMode;
+pub use world_pass::BoxInstance;
+
+use world_pass::WorldPass;
 
 /// Pixels per tile at Factorio's zoom 1.
 pub const PIXELS_PER_TILE_AT_ZOOM_1: f64 = 32.0;
@@ -49,6 +54,7 @@ pub struct Renderer {
     supported_present_modes: Vec<PresentMode>,
     adapter_info: wgpu::AdapterInfo,
     grid_pipeline: wgpu::RenderPipeline,
+    world: WorldPass,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
 }
@@ -110,7 +116,7 @@ impl Renderer {
             label: Some("camera"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -151,7 +157,10 @@ impl Renderer {
             cache: None,
         });
 
+        let world = WorldPass::new(&device, &camera_layout, config.format);
+
         Ok(Self {
+            world,
             surface,
             device,
             queue,
@@ -203,7 +212,21 @@ impl Renderer {
         mode
     }
 
-    pub fn render(&mut self, view: &View) -> Result<FrameOutcome> {
+    /// Uploads a chunk's tile colours: 32x32 sRGB RGBA texels, row by row.
+    pub fn set_chunk_tiles(&mut self, chunk: (i32, i32), rgba: &[u8]) {
+        self.world.set_chunk_tiles(&self.queue, chunk, rgba);
+    }
+
+    pub fn remove_chunk(&mut self, chunk: (i32, i32)) {
+        self.world.remove_chunk(chunk);
+    }
+
+    pub fn clear_chunks(&mut self) {
+        self.world.clear_chunks();
+    }
+
+    /// Draws a frame: the world's chunks and `boxes`, or the test grid while there are no chunks.
+    pub fn render(&mut self, view: &View, boxes: &[BoxInstance]) -> Result<FrameOutcome> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -225,12 +248,13 @@ impl Renderer {
             viewport: [self.config.width as f32, self.config.height as f32],
         };
         self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
+        self.world.prepare(&self.device, &self.queue, boxes);
 
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("grid"),
+                label: Some("world"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target,
                     depth_slice: None,
@@ -245,9 +269,14 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.grid_pipeline);
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            if self.world.has_chunks() {
+                self.world.draw(&mut pass, &self.camera_bind_group);
+            } else {
+                pass.set_pipeline(&self.grid_pipeline);
+                pass.set_bind_group(0, &self.camera_bind_group, &[]);
+                pass.draw(0..3, 0..1);
+                self.world.draw(&mut pass, &self.camera_bind_group);
+            }
         }
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);

@@ -21,6 +21,16 @@ pub struct PanKeys {
     pub down: bool,
 }
 
+impl PanKeys {
+    pub fn any(&self) -> bool {
+        self.left || self.right || self.up || self.down
+    }
+}
+
+/// How quickly the camera catches up with a followed target (1/s). The target only moves once a
+/// tick, so the camera eases toward it instead of stepping with it.
+const FOLLOW_RATE: f64 = 25.0;
+
 pub struct Camera {
     /// World position at the screen centre, in tiles, before pixel snapping.
     pub centre: DVec2,
@@ -47,6 +57,16 @@ impl Camera {
             self.centre += dir.normalize() * PAN_SPEED_PX * dt / self.pixels_per_tile();
         }
         self.centre.x += self.auto_pan_px * dt / self.pixels_per_tile();
+    }
+
+    /// Eases the camera toward `target` (tiles) over `dt` seconds. Far jumps (teleports, a new
+    /// session) are taken at once.
+    pub fn follow(&mut self, target: DVec2, dt: f64) {
+        if self.centre.distance(target) > 64.0 {
+            self.centre = target;
+        } else {
+            self.centre += (target - self.centre) * (1.0 - (-FOLLOW_RATE * dt).exp());
+        }
     }
 
     /// Moves the camera by a mouse drag of `delta` physical pixels (the world follows the cursor).
