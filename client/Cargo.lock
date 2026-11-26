@@ -1877,6 +1877,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "unleashed-assets"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "env_logger",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "unleashed-protocol"
 version = "0.1.0"
 dependencies = [

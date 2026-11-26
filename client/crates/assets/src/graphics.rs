@@ -1,0 +1,457 @@
+//! Graphics: Factorio's many sprite shapes (Sprite, SpriteVariations, Animation, RotatedSprite,
+//! RotatedAnimation, the 4-way kinds, sheets, layers, stripes, filenames) reduced to one form, a
+//! list of [`Layer`]s: one rectangle of one image file each, placed relative to the entity.
+//!
+//! Everything is driven by the prototype data. Nothing is keyed on a prototype's name; where a
+//! prototype *type* stores its pictures somewhere unusual, [`EntityGraphics::from_prototype`] says
+//! where (PLAN.md, "Designing for Space Age and arbitrary mods").
+
+use std::sync::Arc;
+
+use serde_json::Value;
+
+/// Factorio draws 32 pixels per tile at scale 1.
+pub const PIXELS_PER_TILE: f32 = 32.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LayerKind {
+    Normal,
+    /// Drawn into the shadow pass (`draw_as_shadow`).
+    Shadow,
+    /// `draw_as_glow`: drawn normally and also as light.
+    Glow,
+    /// `draw_as_light`: only in the light pass (night). Not drawn by day.
+    Light,
+}
+
+/// One rectangle of one image file.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SpriteRect {
+    /// A Factorio path, `__mod__/...png`.
+    pub file: Arc<str>,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// One layer of a picture, ready to draw.
+#[derive(Clone, Debug)]
+pub struct Layer {
+    pub rect: SpriteRect,
+    /// Image pixels to tiles: `w * scale / 32` tiles wide.
+    pub scale: f32,
+    /// Offset of the rectangle's centre from the entity's position, in tiles.
+    pub shift: [f32; 2],
+    pub kind: LayerKind,
+    pub tint: [f32; 4],
+    pub additive: bool,
+    /// Tinted at runtime by the owner's colour (player, train...). Not applied yet.
+    pub runtime_tint: bool,
+}
+
+impl Layer {
+    pub fn size_tiles(&self) -> [f32; 2] {
+        [self.rect.w as f32 * self.scale / PIXELS_PER_TILE, self.rect.h as f32 * self.scale / PIXELS_PER_TILE]
+    }
+}
+
+/// Which picture to choose from a prototype's graphics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Selector {
+    /// Factorio's 16-way direction (north 0, east 4, south 8, west 12).
+    pub dir16: u8,
+    /// Variation (trees, rocks, ores...): taken modulo the number available.
+    pub variation: u32,
+    /// Animation frame, taken modulo the frame count. (Phase 0 uses 0.)
+    pub frame: u32,
+}
+
+/// Where a prototype's pictures are, and how to choose among them.
+#[derive(Clone, Debug)]
+pub struct EntityGraphics {
+    /// The prototype data holding the main picture (any of Factorio's sprite shapes).
+    pub source: Value,
+    /// Where in the prototype it came from, for reports.
+    pub key: &'static str,
+    /// Transport belts: their animation set holds every direction and curve as rows.
+    belt: bool,
+    pub render_layer: RenderLayer,
+}
+
+/// Factorio's render layers that matter for Phase 0, in drawing order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RenderLayer {
+    Decals,
+    Resource,
+    Floor,
+    TransportBelt,
+    LowerObject,
+    Object,
+    HigherObject,
+    AirObject,
+}
+
+impl RenderLayer {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "decals" | "decorative" | "ground-patch" => Self::Decals,
+            "resource" => Self::Resource,
+            "floor" | "floor-mechanics" => Self::Floor,
+            "transport-belt" | "transport-belt-integration" => Self::TransportBelt,
+            "lower-object" | "lower-object-above-shadow" => Self::LowerObject,
+            "object" | "object-under" => Self::Object,
+            "higher-object-under" | "higher-object-above" | "elevated-object" => Self::HigherObject,
+            "air-object" | "smoke" | "building-smoke" | "projectile" => Self::AirObject,
+            _ => return None,
+        })
+    }
+
+    /// The default for a prototype type that doesn't say.
+    fn default_for(kind: &str) -> Self {
+        match kind {
+            "resource" => Self::Resource,
+            "transport-belt" | "underground-belt" | "splitter" | "loader" | "loader-1x1" | "linked-belt"
+            | "lane-splitter" => Self::TransportBelt,
+            "pipe"
+            | "pipe-to-ground"
+            | "straight-rail"
+            | "curved-rail-a"
+            | "curved-rail-b"
+            | "half-diagonal-rail"
+            | "legacy-straight-rail"
+            | "legacy-curved-rail" => Self::Floor,
+            "corpse" | "character-corpse" => Self::Decals,
+            _ => Self::Object,
+        }
+    }
+}
+
+/// Keys that hold a prototype's main picture, by preference. Types not listed in
+/// [`type_keys`] use this.
+const GENERIC_KEYS: &[&str] = &[
+    "graphics_set.animation",
+    "graphics_set.idle_animation",
+    "animation",
+    "picture",
+    "pictures",
+    "sprite",
+    "sprites",
+    "structure",
+    "base_picture",
+    "chargable_graphics.picture",
+    "idle_animation",
+    "on_animation",
+    "off_animation",
+    "horizontal_animation",
+    "power_on_animation",
+    "platform_picture",
+    "stages",
+    "variations",
+    "animations",
+    "connection_sprites",
+    "folded_animation",
+    "graphics_set.base_visualisation.animation",
+    "run_animation",
+    "graphics_set.animations",
+    "graphics_set.animation_list",
+    "pictures.rotated",
+    "base",
+    "robot_door.animation",
+    "idle",
+    "picture_safe",
+    "picture_set",
+    "ground_picture_set.structure",
+    "orientations.west_to_east.pictures",
+];
+
+/// Per-type preferences where the generic order picks the wrong thing.
+fn type_keys(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "inserter" => &["platform_picture"],
+        "transport-belt" => &["belt_animation_set.animation_set"],
+        "lamp" => &["picture_off"],
+        "rocket-silo" => &["base_day_sprite"],
+        "character" => &["animations"],
+        _ => return None,
+    })
+}
+
+fn get_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.').try_fold(v, |v, k| v.get(k))
+}
+
+impl EntityGraphics {
+    /// Finds a prototype's main picture. `None` when nothing drawable was found (the client then
+    /// draws the prototype's box).
+    pub fn from_prototype(proto: &Value) -> Option<Self> {
+        let kind = proto.get("type")?.as_str()?;
+        let keys = type_keys(kind).unwrap_or(GENERIC_KEYS);
+        let render_layer = proto
+            .get("render_layer")
+            .and_then(Value::as_str)
+            .and_then(RenderLayer::parse)
+            .unwrap_or_else(|| RenderLayer::default_for(kind));
+        for key in keys {
+            let Some(source) = get_path(proto, key) else { continue };
+            let g = Self { source: source.clone(), key, belt: kind == "transport-belt", render_layer };
+            let mut probe = Vec::new();
+            if g.resolve(Selector::default(), &mut probe) && probe.iter().any(|l| l.kind != LayerKind::Light) {
+                return Some(g);
+            }
+        }
+        None
+    }
+
+    /// The layers to draw for `sel`, appended to `out`. Returns false if nothing could be resolved.
+    pub fn resolve(&self, sel: Selector, out: &mut Vec<Layer>) -> bool {
+        if self.belt {
+            // A belt's animation set: rows are directions/curves. Straight belts by default
+            // (TransportBeltAnimationSet: east 1, west 2, north 3, south 4, 1-based rows).
+            let row = match dir4(sel.dir16) {
+                0 => 3,
+                1 => 1,
+                2 => 4,
+                _ => 2,
+            } - 1;
+            return resolve_leaf(
+                &self.source,
+                LeafPick::Index(row * frame_count(&self.source).max(1) + sel.frame),
+                out,
+            );
+        }
+        resolve(&self.source, sel, out)
+    }
+}
+
+/// 0 north, 1 east, 2 south, 3 west (nearest).
+fn dir4(dir16: u8) -> u32 {
+    (((dir16 as u32 + 2) / 4) % 4) as u32
+}
+
+fn num(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(Value::as_f64)
+}
+
+fn frame_count(v: &Value) -> u32 {
+    num(v, "frame_count").unwrap_or(1.0) as u32
+}
+
+fn is_leaf(v: &Value) -> bool {
+    v.get("filename").is_some() || v.get("filenames").is_some() || v.get("stripes").is_some()
+}
+
+/// Parts of a composite picture drawn together (trees), and alternatives tried in turn
+/// (the character's animation sets).
+const COMPOSITE_PARTS: &[&str] = &["shadow", "trunk", "leaves"];
+const ALTERNATIVES: &[&str] = &[
+    "idle_with_gun",
+    "idle",
+    "animation",
+    "picture",
+    "structure",
+    "sprite",
+    // Pipes, walls and heat pipes before their connections are known (that needs the bridge's
+    // connection data), and underground belts and loaders by their entrance picture.
+    "single",
+    "straight_vertical_single",
+    "direction_in",
+];
+
+fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
+    match v {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return false;
+            }
+            resolve(&items[sel.variation as usize % items.len()], sel, out)
+        }
+        Value::Object(o) => {
+            if let Some(layers) = o.get("layers").and_then(Value::as_array) {
+                let mut any = false;
+                for l in layers {
+                    any |= resolve(l, sel, out);
+                }
+                return any;
+            }
+            if o.contains_key("north") {
+                let key = ["north", "east", "south", "west"][dir4(sel.dir16) as usize];
+                return resolve(o.get(key).unwrap_or(&o["north"]), sel, out);
+            }
+            if let Some(sheets) = o.get("sheets").and_then(Value::as_array) {
+                let mut any = false;
+                for s in sheets {
+                    any |= resolve_sheet(s, sel, out);
+                }
+                return any;
+            }
+            if let Some(sheet) = o.get("sheet") {
+                return resolve_sheet(sheet, sel, out);
+            }
+            if is_leaf(v) {
+                let pick = match num(v, "direction_count") {
+                    Some(n) if n > 1.0 => {
+                        let n = n as u32;
+                        let d = ((sel.dir16 as f32 / 16.0 * n as f32).round() as u32) % n;
+                        LeafPick::Index(d * frame_count(v).max(1) + sel.frame % frame_count(v).max(1))
+                    }
+                    _ => LeafPick::Index(sel.frame % frame_count(v).max(1)),
+                };
+                return resolve_leaf(v, pick, out);
+            }
+            let mut any = false;
+            for part in COMPOSITE_PARTS {
+                if let Some(p) = o.get(*part) {
+                    any |= resolve(p, sel, out);
+                }
+            }
+            if any {
+                return true;
+            }
+            ALTERNATIVES.iter().filter_map(|k| o.get(*k)).any(|alt| resolve(alt, sel, out))
+        }
+        _ => false,
+    }
+}
+
+/// A sheet (SpriteSheet in Sprite4Way, SpriteVariations or AnimationVariations): with
+/// `variation_count`, rows are variations and columns frames (or variations along the line when
+/// there's one frame); without, its frames are the four directions.
+fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
+    if v.get("layers").is_some() {
+        return resolve(v, sel, out);
+    }
+    let frames = frame_count(v);
+    let pick = match num(v, "variation_count") {
+        Some(n) if n >= 1.0 => {
+            let variation = sel.variation % n as u32;
+            if frames > 1 {
+                LeafPick::Cell { col: sel.frame % frames, row: variation }
+            } else {
+                LeafPick::Index(variation)
+            }
+        }
+        _ => {
+            let dirs = num(v, "frames").unwrap_or(4.0) as u32;
+            LeafPick::Index(if dirs >= 4 { dir4(sel.dir16) } else { 0 })
+        }
+    };
+    resolve_leaf(v, pick, out)
+}
+
+enum LeafPick {
+    /// The n-th frame, counted along lines of `line_length` and across files and stripes.
+    Index(u32),
+    /// A cell by column and row (sheets of variations by frames).
+    Cell { col: u32, row: u32 },
+}
+
+fn size(v: &Value) -> Option<(u32, u32)> {
+    if let (Some(w), Some(h)) = (num(v, "width"), num(v, "height")) {
+        return Some((w as u32, h as u32));
+    }
+    match v.get("size")? {
+        Value::Number(n) => n.as_f64().map(|s| (s as u32, s as u32)),
+        Value::Array(a) if a.len() == 2 => Some((a[0].as_f64()? as u32, a[1].as_f64()? as u32)),
+        _ => None,
+    }
+}
+
+fn origin(v: &Value) -> (u32, u32) {
+    if let Some(Value::Array(p)) = v.get("position") {
+        let x = p.first().and_then(Value::as_f64).unwrap_or(0.0);
+        let y = p.get(1).and_then(Value::as_f64).unwrap_or(0.0);
+        return (x as u32, y as u32);
+    }
+    (num(v, "x").unwrap_or(0.0) as u32, num(v, "y").unwrap_or(0.0) as u32)
+}
+
+fn vec2(v: Option<&Value>) -> [f32; 2] {
+    match v {
+        Some(Value::Array(a)) if a.len() == 2 => {
+            [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32]
+        }
+        Some(Value::Object(o)) => [
+            o.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            o.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+        ],
+        _ => [0.0, 0.0],
+    }
+}
+
+/// A Factorio colour: `{r, g, b, a}` or `[r, g, b, a]`, in 0-1, or 0-255 when any part is over 1.
+fn colour(v: Option<&Value>) -> [f32; 4] {
+    let parts: Vec<f64> = match v {
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_f64).collect(),
+        Some(Value::Object(o)) => {
+            ["r", "g", "b", "a"].iter().filter_map(|k| o.get(*k).and_then(Value::as_f64)).collect()
+        }
+        _ => return [1.0; 4],
+    };
+    let scale = if parts.iter().any(|p| *p > 1.0) { 255.0 } else { 1.0 };
+    let get = |i: usize, d: f64| parts.get(i).copied().unwrap_or(d) / if i < parts.len() { scale } else { 1.0 };
+    [get(0, 1.0) as f32, get(1, 1.0) as f32, get(2, 1.0) as f32, get(3, 1.0) as f32]
+}
+
+fn resolve_leaf(v: &Value, pick: LeafPick, out: &mut Vec<Layer>) -> bool {
+    let Some((w, h)) = size(v) else { return false };
+    let (x0, y0) = origin(v);
+    let line_length = num(v, "line_length").filter(|l| *l > 0.0).map(|l| l as u32);
+
+    let (file, col, row): (Option<&str>, u32, u32) = if let Some(stripes) = v.get("stripes").and_then(Value::as_array) {
+        // Frames counted row by row through each stripe in turn.
+        let LeafPick::Index(mut i) = pick else { return false };
+        let mut found = None;
+        for s in stripes {
+            let sw = num(s, "width_in_frames").unwrap_or(1.0) as u32;
+            let sh = num(s, "height_in_frames").unwrap_or(1.0) as u32;
+            if i < sw * sh {
+                found = Some((s.get("filename").and_then(Value::as_str), i % sw.max(1), i / sw.max(1)));
+                break;
+            }
+            i -= sw * sh;
+        }
+        match found {
+            Some(f) => f,
+            None => return false,
+        }
+    } else if let Some(files) = v.get("filenames").and_then(Value::as_array) {
+        let LeafPick::Index(i) = pick else { return false };
+        let per_line = line_length.unwrap_or(1);
+        let lines = num(v, "lines_per_file").unwrap_or(1.0) as u32;
+        let per_file = (per_line * lines).max(1);
+        let Some(f) = files.get((i / per_file) as usize).and_then(Value::as_str) else { return false };
+        let j = i % per_file;
+        (Some(f), j % per_line, j / per_line)
+    } else {
+        let f = v.get("filename").and_then(Value::as_str);
+        match pick {
+            LeafPick::Cell { col, row } => (f, col, row),
+            LeafPick::Index(i) => match line_length {
+                Some(l) => (f, i % l, i / l),
+                None => (f, i, 0),
+            },
+        }
+    };
+    let Some(file) = file else { return false };
+
+    let kind = if v.get("draw_as_shadow").and_then(Value::as_bool) == Some(true) {
+        LayerKind::Shadow
+    } else if v.get("draw_as_light").and_then(Value::as_bool) == Some(true) {
+        LayerKind::Light
+    } else if v.get("draw_as_glow").and_then(Value::as_bool) == Some(true) {
+        LayerKind::Glow
+    } else {
+        LayerKind::Normal
+    };
+    out.push(Layer {
+        rect: SpriteRect { file: Arc::from(file), x: x0 + col * w, y: y0 + row * h, w, h },
+        scale: num(v, "scale").unwrap_or(1.0) as f32,
+        shift: vec2(v.get("shift")),
+        kind,
+        tint: colour(v.get("tint")),
+        additive: v.get("blend_mode").and_then(Value::as_str).is_some_and(|m| m.starts_with("additive")),
+        runtime_tint: v.get("apply_runtime_tint").and_then(Value::as_bool) == Some(true),
+    });
+    true
+}

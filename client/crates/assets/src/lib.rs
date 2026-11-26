@@ -1,0 +1,47 @@
+//! Game assets: the user's Factorio install, the prototype data dump, and graphics compiled from
+//! it. Wube's files are read from the install at runtime and never copied into this project.
+
+pub mod graphics;
+pub mod install;
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde_json::Value;
+
+pub use graphics::{EntityGraphics, Layer, LayerKind, RenderLayer, Selector, SpriteRect};
+pub use install::{Install, cache_dir, ensure_dump, load_dump};
+
+/// Every entity prototype's graphics, by prototype name.
+#[derive(Default)]
+pub struct GraphicsDb {
+    pub entities: HashMap<String, EntityGraphics>,
+    /// Entity prototypes with no drawable picture found, by type (for coverage reports).
+    pub missing: BTreeMap<String, Vec<String>>,
+}
+
+/// Prototypes the game places in the world have a selection or collision box.
+fn is_entity(proto: &Value) -> bool {
+    proto.get("selection_box").is_some() || proto.get("collision_box").is_some()
+}
+
+impl GraphicsDb {
+    pub fn from_dump(dump: &Value) -> Self {
+        let mut db = Self::default();
+        let Some(types) = dump.as_object() else { return db };
+        for (kind, protos) in types {
+            let Some(protos) = protos.as_object() else { continue };
+            for (name, proto) in protos {
+                if !is_entity(proto) {
+                    continue;
+                }
+                match EntityGraphics::from_prototype(proto) {
+                    Some(g) => {
+                        db.entities.insert(name.clone(), g);
+                    }
+                    None => db.missing.entry(kind.clone()).or_default().push(name.clone()),
+                }
+            }
+        }
+        db
+    }
+}
