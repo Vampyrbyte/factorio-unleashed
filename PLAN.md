@@ -254,6 +254,9 @@ counters or RNG we can't read, generate our own using the same rules.
 - **Tile variants:** chosen in-engine by position and probability weights. If we can
   reproduce the selection exactly (checked against screenshots), tiles move to tier 1.
   Otherwise they're tier 3, with the same weights.
+  - **Result (2026-11-27): tier 3.** The game's choice can be recovered from
+    screenshots (`tools/capture/variants.py`), but it comes from the engine's own
+    randomness, which screenshots can't reveal. See "Phase 1 progress".
 - **Decorative variants:** same question. The positions are readable, but the picture
   index may not be.
 
@@ -405,6 +408,42 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
 - **UPS stalls with a bridge client connected (resolved):** periodic multi-second stalls came from
   the dev machine's local system configuration, not from the bridge or the client. With that
   fixed, the bridge and client held 60.00 UPS for 240 s (`tools/measure-bridge.sh`).
+
+## Phase 1 progress (2026-11-27)
+
+**Done:**
+- **Diff tool v0** (`tools/capture/`): `capture.py` runs a separate Factorio instance
+  on DP-2 with the bridge and the `unleashed-capture` mod, takes the game's
+  `take_screenshot` of a view and the client's `--offscreen` render of the same view,
+  and `diff.py` scores them (MAE, pixels off by >8 and >32, PSNR, heatmap).
+  `--game-only` and `--seed` support research shots.
+- **Terrain v1:** tile `main` pictures (sizes, weights, probabilities) and
+  `material_background` floors from the data dump, in per-chunk GPU instance lists.
+  - At 0,0, zoom 1: MAE 39.1 → 14.6, pixels off by >32 91.9% → 13.3%. Where our
+    variant matches the game's, the images match pixel for pixel.
+  - The remaining error is variant choice and decoratives (not drawn yet).
+- **Tile variant research** (`tools/capture/variants.py`, zoom-2 shots, seed
+  20261127, tiles 0..63):
+  - Recovers the game's picture at each tile by matching every one-tile cell of every
+    main picture. The game's textures are DXT-compressed, so the right cell is off by
+    ~3 levels on average and wrong ones by ~14. That's 61% of tiles matched; the rest
+    are water (animated, not matched yet), sand-type edges and spots under decoratives.
+  - **Big pictures aren't aligned to their size** and cross chunk edges (46 of 323),
+    so the layout is world-wide, not per chunk. Our current aligned-block rule is
+    structurally wrong.
+  - Area share by size, game vs simple rules (sizes 1/2/4[/8]):
+    - `sand-3`: game 0.31/0.39/0.31; row scan, smallest size first 0.27/0.34/0.40;
+      aligned blocks 0.37/0.24/0.39; row scan, largest first 0.17/0.22/0.62.
+    - `sand-2`: game 0.31/0.31/0.19/0.19 (small sample: 319 tiles); smallest first
+      0.29/0.43/0.24/0.03.
+
+**Next:**
+1. Switch the client's tile placement to the unaligned row scan (smallest size first)
+   over world coordinates, deterministic by position, so pictures can cross chunk edges.
+2. Later: a bigger, cleaner sample (several 4096 px shots of pure sand or grass) to
+   tune the rule until the size shares match.
+3. Then transitions: tile-to-tile edges, shorelines, concrete edges.
+4. Then the rest of Phase 1 (decoratives, entities, camera completion, harness).
 
 ## Phases
 
