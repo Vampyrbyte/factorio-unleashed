@@ -55,6 +55,8 @@ def parse_args():
     ap.add_argument("--port", type=int, default=34400, help="the instance's Lua UDP port (default 34400)")
     ap.add_argument("--timeout", type=float, default=90, help="seconds to wait for each step (default 90)")
     ap.add_argument("--keep-open", action="store_true", help="leave Factorio running afterwards")
+    ap.add_argument("--game-only", action="store_true", help="only the game's screenshot: no client, no diff")
+    ap.add_argument("--seed", type=int, default=20261127, help="map seed of the default map (default 20261127)")
     return ap.parse_args()
 
 
@@ -94,14 +96,14 @@ def factorio_bin(args):
 
 
 def default_save(args):
-    save = INSTANCE / "saves" / "capture-default.zip"
+    save = INSTANCE / "saves" / ("capture-default.zip" if args.seed == 20261127 else f"capture-seed-{args.seed}.zip")
     if save.exists():
         return save
     save.parent.mkdir(parents=True, exist_ok=True)
     cfg = write_config(args, 0)
     log(f"making the default map: {save}")
     r = subprocess.run(
-        [factorio_bin(args), "-c", cfg, "--create", save, "--map-gen-seed", "20261127"],
+        [factorio_bin(args), "-c", cfg, "--create", save, "--map-gen-seed", str(args.seed)],
         capture_output=True, text=True, timeout=args.timeout,
     )
     if r.returncode != 0 or not save.exists():
@@ -256,7 +258,10 @@ def main():
     save = args.save.resolve() if args.save else default_save(args)
     game = launch(args, save)
     try:
-        run_client(args, out / "ours.png")
+        if not args.game_only:
+            run_client(args, out / "ours.png")
+        else:
+            time.sleep(3)  # let the game settle after loading
         shot, tick = take_screenshot(args, args.name)
         shutil.copyfile(shot, out / "game.png")
     finally:
@@ -265,6 +270,9 @@ def main():
     (out / "capture.json").write_text(json.dumps({
         "save": str(save), "at": args.at, "zoom": args.zoom, "size": args.size, "game_tick": tick,
     }, indent=1))
+    if args.game_only:
+        log(f"game screenshot in {out / 'game.png'}")
+        return
     r = subprocess.run([sys.executable, "-I", TOOLS / "diff.py", out / "game.png", out / "ours.png", "--out", out])
     log(f"results in {out}")
     sys.exit(r.returncode)
