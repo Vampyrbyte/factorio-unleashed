@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Compare the client's rendering of a view with the game's own screenshot of it (PLAN.md, "Fidelity").
+
+    tools/capture/capture.py [--save SAVE] [--at X,Y] [--zoom Z] [--size WxH] [--name NAME] [--out DIR]
+
+Runs a separate Factorio instance (its own config and write directory under
+~/.cache/factorio-unleashed/capture, so the normal install's settings, mods and saves aren't touched)
+with the bridge and the unleashed-capture mod, windowed on OUTPUT (default DP-2), on a copy of SAVE.
+Then:
+  1. the client draws the view offscreen once it has loaded (`unleashed --offscreen`): ours.png;
+  2. the capture mod takes the game's screenshot of the same view: game.png;
+  3. diff.py compares them: diff.png (heatmap), compare.png (side by side), and a score.
+
+Without --save, a fixed-seed freeplay map is made once and reused (no intro dialog, no crash site).
+Factorio is started on X11 (XWayland), where its display index is honoured; the display it lands on is
+checked against its own display list and it's restarted on the right one if needed.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+TOOLS = Path(__file__).resolve().parent
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "factorio-unleashed"
+INSTANCE = CACHE / "capture"
+
+DISPLAY_LINE = re.compile(r"^\s*[\d.]+\s+\[(\d+)\]: (\S+)")
+SCREEN_LINE = re.compile(r"\[Screen: (\d+)\]")
+
+
+def log(msg):
+    print(f"[capture] {msg}", flush=True)
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--save", type=Path, help="save to capture from (default: a fixed-seed freeplay map)")
+    ap.add_argument("--at", default="0,0", help="view centre in tiles, X,Y (default 0,0)")
+    ap.add_argument("--zoom", type=float, default=1.0)
+    ap.add_argument("--size", default="1024x1024", help="image size WxH (default 1024x1024)")
+    ap.add_argument("--name", default="view", help="capture name (output folder name)")
+    ap.add_argument("--out", type=Path, help="output folder (default ~/.cache/factorio-unleashed/captures/NAME)")
+    ap.add_argument("--factorio", type=Path, default=Path.home() / "factorio")
+    ap.add_argument("--bridge-mod", type=Path, help="the unleashed-bridge mod folder (default: from FACTORIO/mods)")
+    ap.add_argument("--client", type=Path, default=REPO / "client" / "target" / "debug" / "unleashed")
+    ap.add_argument("--output", default="DP-2", help="display for the Factorio window (default DP-2)")
+    ap.add_argument("--port", type=int, default=34400, help="the instance's Lua UDP port (default 34400)")
+    ap.add_argument("--timeout", type=float, default=90, help="seconds to wait for each step (default 90)")
+    ap.add_argument("--keep-open", action="store_true", help="leave Factorio running afterwards")
+    return ap.parse_args()
+
+
+def mods_dir(args):
+    mods = INSTANCE / "write" / "mods"
+    mods.mkdir(parents=True, exist_ok=True)
+    bridge = (args.bridge_mod or (args.factorio / "mods" / "unleashed-bridge")).resolve()
+    if not (bridge / "info.json").exists():
+        sys.exit(f"no bridge mod at {bridge} (use --bridge-mod)")
+    for name, target in [("unleashed-bridge", bridge), ("unleashed-capture", TOOLS / "unleashed-capture")]:
+        link = mods / name
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target)
+    off = ["elevated-rails", "quality", "recycler", "space-age"]
+    mod_list = [{"name": "base", "enabled": True}] + [{"name": m, "enabled": False} for m in off]
+    mod_list += [{"name": "unleashed-bridge", "enabled": True}, {"name": "unleashed-capture", "enabled": True}]
+    (mods / "mod-list.json").write_text(json.dumps({"mods": mod_list}, indent=1))
+
+
+def write_config(args, display_index):
+    cfg = INSTANCE / "config" / "config.ini"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        "[path]\n"
+        f"read-data={args.factorio / 'data'}\n"
+        f"write-data={INSTANCE / 'write'}\n"
+        "[graphics]\n"
+        f"preferred-display-index={display_index}\n"
+        "full-screen=false\n"
+    )
+    return cfg
+
+
+def factorio_bin(args):
+    return args.factorio / "bin" / "x64" / "factorio"
+
+
+def default_save(args):
+    save = INSTANCE / "saves" / "capture-default.zip"
+    if save.exists():
+        return save
+    save.parent.mkdir(parents=True, exist_ok=True)
+    cfg = write_config(args, 0)
+    log(f"making the default map: {save}")
+    r = subprocess.run(
+        [factorio_bin(args), "-c", cfg, "--create", save, "--map-gen-seed", "20261127"],
+        capture_output=True, text=True, timeout=args.timeout,
+    )
+    if r.returncode != 0 or not save.exists():
+        sys.exit("couldn't make the default map:\n" + r.stdout[-2000:] + r.stderr[-2000:])
+    return save
+
+
+class Factorio:
+    def __init__(self, args, save):
+        self.args = args
+        self.save = save
+        self.proc = None
+        self.log_path = INSTANCE / "factorio.out"
+
+    def start(self, display_index):
+        cfg = write_config(self.args, display_index)
+        run_save = INSTANCE / "run" / "save.zip"
+        run_save.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(self.save, run_save)
+        env = dict(os.environ, SDL_VIDEO_DRIVER="x11")
+        self.log_file = open(self.log_path, "w")
+        self.proc = subprocess.Popen(
+            [factorio_bin(self.args), "-c", cfg, "--load-game", run_save, "--enable-lua-udp", str(self.args.port)],
+            stdout=self.log_file, stderr=subprocess.STDOUT, env=env,
+        )
+
+    def text(self):
+        try:
+            return self.log_path.read_text(errors="replace")
+        except FileNotFoundError:
+            return ""
+
+    def wait_for(self, pattern, what):
+        deadline = time.time() + self.args.timeout
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                sys.exit(f"Factorio exited while waiting for {what}:\n" + self.text()[-3000:])
+            m = re.search(pattern, self.text(), re.M)
+            if m:
+                return m
+            time.sleep(0.2)
+        self.stop()
+        sys.exit(f"timed out waiting for {what}")
+
+    def displays(self):
+        """{index: name} from Factorio's own display list, and the index it opened on."""
+        text = self.text()
+        found = {int(m.group(1)): m.group(2) for m in map(DISPLAY_LINE.match, text.splitlines()) if m}
+        screen = SCREEN_LINE.search(text)
+        return found, int(screen.group(1)) if screen else None
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGINT)
+            try:
+                self.proc.wait(15)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+
+
+def launch(args, save):
+    """Starts Factorio on args.output; returns it once its Lua UDP port is listening."""
+    game = Factorio(args, save)
+    index_file = INSTANCE / "display-index"
+    index = int(index_file.read_text()) if index_file.exists() else 1
+    for _ in range(2):
+        game.start(index)
+        game.wait_for(r"Available displays: \d+", "the display list")
+        game.wait_for(r"Video driver", "the video driver")
+        time.sleep(0.5)  # the display lines follow
+        found, screen = game.displays()
+        wanted = next((i for i, name in found.items() if name == args.output), None)
+        if wanted is None:
+            game.stop()
+            sys.exit(f"no display named {args.output} in Factorio's list: {found}")
+        if screen == wanted:
+            index_file.write_text(str(wanted))
+            game.wait_for(r"Lua UDP socket listening on port", "the Lua UDP port")
+            log(f"Factorio is up on {args.output} (display {wanted}), Lua UDP port {args.port}")
+            return game
+        log(f"Factorio opened on display {screen}, not {args.output} ({wanted}); restarting there")
+        game.stop()
+        index = wanted
+    sys.exit(f"couldn't get Factorio onto {args.output}")
+
+
+def run_client(args, out_png):
+    cmd = [
+        args.client, "--offscreen", out_png, "--at", args.at, "--zoom", str(args.zoom), "--size", args.size,
+        "--bridge", str(args.port), "--factorio", args.factorio, "--timeout", str(args.timeout),
+    ]
+    log("client: " + " ".join(map(str, cmd)))
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout + 30)
+    (out_png.parent / "client.log").write_text(r.stdout + r.stderr)
+    if r.returncode != 0:
+        sys.exit("the client failed:\n" + (r.stdout + r.stderr)[-3000:])
+    wrote = [l for l in (r.stdout + r.stderr).splitlines() if "wrote" in l]
+    if wrote:
+        log("client " + wrote[-1].split("] ", 1)[-1])
+
+
+def take_screenshot(args, name):
+    x, y = (float(v) for v in args.at.split(","))
+    w, h = (int(v) for v in args.size.split("x"))
+    rel = f"capture/{name}.png"
+    target = INSTANCE / "write" / "script-output" / rel
+    if target.exists():
+        target.unlink()
+    request = {"t": "shot", "id": 1, "x": x, "y": y, "zoom": args.zoom, "w": w, "h": h, "path": rel,
+               "daytime": 0, "water_tick": 0}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(1.0)
+    deadline = time.time() + args.timeout
+    reply = None
+    while reply is None and time.time() < deadline:
+        sock.sendto(json.dumps(request).encode(), ("127.0.0.1", args.port))
+        try:
+            while True:
+                data, _ = sock.recvfrom(65536)
+                msg = json.loads(data.decode("utf-8", "replace"))
+                if msg.get("id") == 1 and msg.get("t") in ("shot_queued", "shot_error"):
+                    reply = msg
+                    break
+        except (socket.timeout, ValueError):
+            pass
+    if reply is None:
+        sys.exit("the capture mod didn't answer (is the game paused?)")
+    if reply["t"] == "shot_error":
+        sys.exit(f"the screenshot failed: {reply.get('error')}")
+    log(f"game screenshot queued at tick {reply.get('tick')}")
+    # Written by the game's screenshot threads: wait for a complete PNG.
+    last = -1
+    while time.time() < deadline:
+        if target.exists():
+            data = target.read_bytes()
+            if data.endswith(b"IEND\xaeB`\x82") and len(data) == last:
+                return target, reply.get("tick")
+            last = len(data)
+        time.sleep(0.25)
+    sys.exit(f"the screenshot never appeared at {target}")
+
+
+def main():
+    args = parse_args()
+    out = args.out or CACHE / "captures" / args.name
+    out.mkdir(parents=True, exist_ok=True)
+    if not args.client.exists():
+        sys.exit(f"no client at {args.client} (cargo build in client/)")
+    mods_dir(args)
+    save = args.save.resolve() if args.save else default_save(args)
+    game = launch(args, save)
+    try:
+        run_client(args, out / "ours.png")
+        shot, tick = take_screenshot(args, args.name)
+        shutil.copyfile(shot, out / "game.png")
+    finally:
+        if not args.keep_open:
+            game.stop()
+    (out / "capture.json").write_text(json.dumps({
+        "save": str(save), "at": args.at, "zoom": args.zoom, "size": args.size, "game_tick": tick,
+    }, indent=1))
+    r = subprocess.run([sys.executable, "-I", TOOLS / "diff.py", out / "game.png", out / "ours.png", "--out", out])
+    log(f"results in {out}")
+    sys.exit(r.returncode)
+
+
+if __name__ == "__main__":
+    main()

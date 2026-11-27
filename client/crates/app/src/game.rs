@@ -125,6 +125,16 @@ impl Game {
         }
     }
 
+    /// Whether entity graphics are loaded (always true without a Factorio install: boxes only).
+    pub fn graphics_ready(&self) -> bool {
+        self.graphics.as_ref().is_none_or(|g| g.ready())
+    }
+
+    /// Sprites requested and still loading.
+    pub fn pending_sprites(&self) -> usize {
+        self.graphics.as_ref().map_or(0, |g| g.pending())
+    }
+
     pub fn player_position(&self) -> Option<DVec2> {
         self.world.player.map(|(_, p)| DVec2::from(p))
     }

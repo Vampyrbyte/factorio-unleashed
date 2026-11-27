@@ -2,6 +2,10 @@
 //!
 //! Phase 0: surface setup, present modes and resizing; a test grid (shown until the world has
 //! chunks); chunk tiles in their map colours; entities as boxes in their map colours.
+//!
+//! The same renderer also draws offscreen ([`Renderer::new_offscreen`], [`Renderer::capture`]) for
+//! comparing against the game's own screenshots: both go through one encoding path, so a capture
+//! is exactly what the window would show.
 
 mod sprite_pass;
 mod world_pass;
@@ -45,7 +49,8 @@ struct CameraUniform {
 pub struct Frame(wgpu::SurfaceTexture);
 
 pub struct Renderer {
-    surface: wgpu::Surface<'static>,
+    /// The window's surface; `None` for an offscreen renderer.
+    surface: Option<wgpu::Surface<'static>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -100,7 +105,50 @@ impl Renderer {
         // Frames the GPU may queue ahead of the display. Lower is less input-to-screen latency.
         config.desired_maximum_frame_latency = frame_latency.max(1);
         surface.configure(&device, &config);
+        Ok(Self::build(device, queue, config, Some(surface), supported_present_modes, adapter_info))
+    }
 
+    /// Creates a renderer with no window, drawing `size` pixel images for [`Renderer::capture`].
+    pub fn new_offscreen(size: (u32, u32)) -> Result<Self> {
+        let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        instance_desc.backends = wgpu::Backends::VULKAN;
+        let instance = wgpu::Instance::new(instance_desc);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .context("no Vulkan adapter")?;
+        let adapter_info = adapter.get_info();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("unleashed offscreen"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .context("creating the GPU device")?;
+        // RGBA, sRGB-encoded like the window's format, so a capture's bytes are what a screen shows.
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            width: size.0.max(1),
+            height: size.1.max(1),
+            present_mode: PresentMode::Fifo,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: Vec::new(),
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        Ok(Self::build(device, queue, config, None, Vec::new(), adapter_info))
+    }
+
+    fn build(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        config: wgpu::SurfaceConfiguration,
+        surface: Option<wgpu::Surface<'static>>,
+        supported_present_modes: Vec<PresentMode>,
+        adapter_info: wgpu::AdapterInfo,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("grid"),
             source: wgpu::ShaderSource::Wgsl(include_str!("grid.wgsl").into()),
@@ -159,7 +207,7 @@ impl Renderer {
         let world = WorldPass::new(&device, &camera_layout, config.format);
         let sprites = SpritePass::new(&device, &camera_layout, config.format);
 
-        Ok(Self {
+        Self {
             world,
             sprites,
             surface,
@@ -171,7 +219,7 @@ impl Renderer {
             grid_pipeline,
             camera_buffer,
             camera_bind_group,
-        })
+        }
     }
 
     pub fn adapter_summary(&self) -> String {
@@ -199,7 +247,9 @@ impl Renderer {
         }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.config);
+        }
     }
 
     /// Switches present mode, falling back to Fifo (always supported) when the wanted one isn't.
@@ -208,7 +258,9 @@ impl Renderer {
         let mode = pick_present_mode(&self.supported_present_modes, wanted);
         if mode != self.config.present_mode {
             self.config.present_mode = mode;
-            self.surface.configure(&self.device, &self.config);
+            if let Some(surface) = &self.surface {
+                surface.configure(&self.device, &self.config);
+            }
         }
         mode
     }
@@ -236,11 +288,14 @@ impl Renderer {
     /// (input, network messages, camera), so the frame shows the newest state when it's submitted.
     /// `None`: nothing to draw into this time (window hidden, or the surface being reconfigured).
     pub fn acquire(&mut self) -> Result<Option<Frame>> {
-        Ok(Some(Frame(match self.surface.get_current_texture() {
+        let Some(surface) = &self.surface else {
+            return Err(anyhow!("an offscreen renderer has no frames to acquire"));
+        };
+        Ok(Some(Frame(match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(None),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
+                surface.configure(&self.device, &self.config);
                 return Ok(None);
             }
             other => return Err(anyhow!("couldn't get a frame to draw into: {other:?}")),
@@ -251,6 +306,85 @@ impl Renderer {
     /// given, then `boxes`. The test grid shows while there are no chunks.
     pub fn draw(&mut self, frame: Frame, view: &View, sprites: &[SpriteInstance], boxes: &[BoxInstance]) {
         let frame = frame.0;
+        let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let encoder = self.encode(&target, view, sprites, boxes);
+        self.queue.submit([encoder.finish()]);
+        self.queue.present(frame);
+    }
+
+    /// Draws one image offscreen, as [`Renderer::draw`] would, and returns its pixels: RGBA8,
+    /// sRGB-encoded, `size()` wide and high, rows top to bottom with no padding.
+    pub fn capture(&mut self, view: &View, sprites: &[SpriteInstance], boxes: &[BoxInstance]) -> Result<Vec<u8>> {
+        let (w, h) = self.size();
+        let format = self.config.format;
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("capture"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.encode(&target, view, sprites, boxes);
+        let row = w * 4;
+        let padded_row = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("capture readback"),
+            size: padded_row as u64 * h as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::PollType::wait_indefinitely()).context("waiting for the capture")?;
+        rx.recv().context("the capture's readback was dropped")?.context("reading the capture back")?;
+        let mapped = buffer.get_mapped_range(..).map_err(|e| anyhow!("mapping the capture: {e:?}"))?;
+        let mut out = Vec::with_capacity((row * h) as usize);
+        for y in 0..h as usize {
+            let start = y * padded_row as usize;
+            out.extend_from_slice(&mapped[start..start + row as usize]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        if matches!(format, wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm) {
+            for px in out.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records a frame's drawing into `target`: chunk tiles, then `sprites`, then `boxes`.
+    fn encode(
+        &mut self,
+        target: &wgpu::TextureView,
+        view: &View,
+        sprites: &[SpriteInstance],
+        boxes: &[BoxInstance],
+    ) -> wgpu::CommandEncoder {
         let tile = view.centre.floor();
         let uniform = CameraUniform {
             tile: [tile.x as i32, tile.y as i32],
@@ -263,13 +397,12 @@ impl Renderer {
         self.world.prepare(&self.device, &self.queue, boxes);
         self.sprites.prepare(&self.device, &self.queue, sprites);
 
-        let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("world"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target,
+                    view: target,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -292,8 +425,7 @@ impl Renderer {
             self.sprites.draw(&mut pass, &self.camera_bind_group);
             self.world.draw_boxes(&mut pass, &self.camera_bind_group);
         }
-        self.queue.submit([encoder.finish()]);
-        self.queue.present(frame);
+        encoder
     }
 }
 

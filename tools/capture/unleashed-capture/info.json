@@ -1,0 +1,9 @@
+{
+  "name": "unleashed-capture",
+  "version": "0.1.0",
+  "title": "Unleashed Capture",
+  "author": "Vampyrbyte",
+  "description": "Test tool for Factorio Unleashed: takes the game's own screenshots of a view on request over Lua UDP, for comparing with the client's rendering. Not for normal play.",
+  "factorio_version": "2.1",
+  "dependencies": ["base >= 2.1.0", "? unleashed-bridge"]
+}

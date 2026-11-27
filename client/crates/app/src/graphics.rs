@@ -123,6 +123,11 @@ impl Graphics {
         self.db.is_some()
     }
 
+    /// Sprites requested from the loader and not back yet.
+    pub fn pending(&self) -> usize {
+        self.regions.values().filter(|r| matches!(r, Region::Requested)).count()
+    }
+
     fn layers(&mut self, name: &str, sel: Selector) -> Option<Arc<Vec<Layer>>> {
         let db = self.db.as_ref()?;
         let key = (Arc::<str>::from(name), sel);

@@ -475,3 +475,14 @@ PLAN.md
 - **Phase 1 host:** a windowed graphical Factorio hosts the game, and our client runs
   as a separate window. Our own window still supports every display mode from
   "Display and presentation".
+- **Phase 1 order:** terrain first (tile variants, material backgrounds, transitions),
+  alongside a minimal diff tool, then the rest of Phase 1.
+- **Terrain on the GPU:** per-chunk instance lists of tile and transition sprites, drawn
+  from the atlas every frame and rebuilt only when a chunk changes. No baked chunk
+  textures: they'd need re-baking per zoom to stay pixel-exact.
+- **Reference captures (`tools/capture`):** a separate Factorio instance (own config and
+  write directory) with the bridge and the `unleashed-capture` mod, windowed on DP-2,
+  takes `take_screenshot` of a view; the client draws the same view with
+  `--offscreen`; `diff.py` scores them. The test Factorio runs on X11 (XWayland),
+  where its display index is honoured. The client itself stays Wayland-only, and
+  offscreen it uses no display at all.

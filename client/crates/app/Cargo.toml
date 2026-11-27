@@ -12,6 +12,7 @@ pollster.workspace = true
 anyhow.workspace = true
 log.workspace = true
 env_logger.workspace = true
+image.workspace = true
 glam.workspace = true
 unleashed-protocol = { path = "../protocol" }
 unleashed-world = { path = "../world" }

@@ -6,10 +6,11 @@
 mod camera;
 mod game;
 mod graphics;
+mod offscreen;
 mod stats;
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use glam::DVec2;
@@ -38,6 +39,11 @@ Usage: unleashed [options]
   --offline                 Don't connect to the bridge (test grid only)
   --factorio PATH           The Factorio install whose graphics to use (default ~/factorio)
   --json                    Ask the bridge for JSON text instead of binary frames (for debugging)
+  --offscreen OUT.png       No window: draw one view once it has loaded, write it to OUT.png, exit
+                            (for comparing with the game's screenshots; see tools/capture)
+    --at X,Y                  The view's centre in tiles (default 0,0)
+    --size WxH                The image size in pixels (default 1024x1024)
+    --timeout SECONDS         Give up if the view hasn't loaded by then (default 60)
   --help                    Show this
 
 Keys: WASD/arrows pan, drag with left or middle mouse, wheel zooms, Home recentres,
@@ -55,6 +61,10 @@ struct Options {
     offline: bool,
     json: bool,
     factorio: Option<std::path::PathBuf>,
+    offscreen: Option<std::path::PathBuf>,
+    at: DVec2,
+    size: (u32, u32),
+    timeout: f64,
 }
 
 fn parse_args() -> Result<Options> {
@@ -69,6 +79,10 @@ fn parse_args() -> Result<Options> {
         offline: false,
         json: false,
         factorio: None,
+        offscreen: None,
+        at: DVec2::ZERO,
+        size: (1024, 1024),
+        timeout: 60.0,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -101,6 +115,24 @@ fn parse_args() -> Result<Options> {
             "--bridge" => {
                 let Some(v) = args.next() else { bail!("--bridge needs a port") };
                 opts.bridge_port = v.parse()?;
+            }
+            "--offscreen" => {
+                let Some(v) = args.next() else { bail!("--offscreen needs an output path") };
+                opts.offscreen = Some(v.into());
+            }
+            "--at" => {
+                let Some(v) = args.next() else { bail!("--at needs X,Y") };
+                let Some((x, y)) = v.split_once(',') else { bail!("--at needs X,Y, got {v:?}") };
+                opts.at = DVec2::new(x.trim().parse()?, y.trim().parse()?);
+            }
+            "--size" => {
+                let Some(v) = args.next() else { bail!("--size needs WxH") };
+                let Some((w, h)) = v.split_once('x') else { bail!("--size needs WxH, got {v:?}") };
+                opts.size = (w.parse()?, h.parse()?);
+            }
+            "--timeout" => {
+                let Some(v) = args.next() else { bail!("--timeout needs seconds") };
+                opts.timeout = v.parse()?;
             }
             "--frame-latency" => {
                 let Some(v) = args.next() else { bail!("--frame-latency needs a value") };
@@ -376,6 +408,18 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn"))
         .init();
     let opts = parse_args()?;
+    if let Some(out) = opts.offscreen.clone() {
+        return offscreen::run(offscreen::Request {
+            out,
+            at: opts.at,
+            zoom: opts.zoom,
+            size: opts.size,
+            timeout: Duration::from_secs_f64(opts.timeout),
+            bridge_port: opts.bridge_port,
+            binary: !opts.json,
+            factorio: opts.factorio,
+        });
+    }
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App::new(opts);
