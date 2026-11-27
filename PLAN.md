@@ -402,18 +402,23 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
   player presses Tab.
   - Test saves must be past it.
   - The scenes harness should build its own scenario so no dialog appears.
-- **Headless server stalls (open, unexplained):** on a headless server (`--start-server`,
-  `auto_pause` off), the game intermittently drops to about 1 tick per second, roughly 10–30 s
-  after a bridge client connects. Sometimes it recovers after about 30 s.
-  - Alone, the server holds 60 UPS for 90 s.
-  - During a stall: game speed 1, not paused, no bridge errors, all server threads idle (0% CPU,
-    futex/poll waits), UDP socket queues empty.
-  - It happens with JSON or binary, with our client or a window-less probe, and with Zenith's own
-    server settings.
-  - Suspects: the engine's Lua UDP path on a Linux headless server (Zenith says its Linux build
-    isn't play-tested), or the bridge's server-side "takeover".
-  - Phase 1 uses a windowed host, so this blocks only server-based measurement. To investigate
-    before multiplayer/headless work.
+- **UPS stalls while a bridge client is connected (OPEN, blocks Phase 1):** the game runs a few
+  seconds at 60 UPS, then about 25 s at ~0.6 UPS (about 2 ticks per 3 s), recovers for about
+  17 s, then stalls again.
+  - **Happens:** in windowed single-player (save past the intro); on a headless server
+    (`--start-server`, `auto_pause` off); and on a server with a real Factorio player connected
+    too.
+  - **Doesn't happen** without a bridge client:
+    - the game alone holds 60 UPS (single-player; a server for 90 s);
+    - a server with only a real Factorio client joined holds 60 UPS for 40 s.
+  - **During a stall:** no bridge errors, all game threads idle (0% CPU, futex/poll waits), UDP
+    socket queues empty. RCON on a server read game speed 1, not paused, and no bridge `hold`.
+  - **Not the cause:** wire format (JSON and binary both stall), our client's window (a
+    window-less probe stalls too), Zenith's server settings.
+  - **Clue:** 0.6 UPS = 60 × 0.01, exactly the bridge's screenshot "hold" speed (`console.lua`
+    `HOLD_SPEED`). But nothing we send triggers it, and RCON read speed 1.
+  - **Next:** have the bridge log `game.speed` and each tick's wall time during a stall, to tell
+    "slowed" apart from "blocked between ticks".
 
 ## Phases
 
