@@ -182,6 +182,8 @@ pub enum ServerMsg {
 /// sequence number (absent for immediate messages).
 #[derive(Debug, Clone)]
 pub struct Envelope {
+    /// When the datagram carrying it arrived.
+    pub received: std::time::Instant,
     pub tick: Option<u64>,
     pub r: Option<u64>,
     pub msg: ServerMsg,
@@ -239,5 +241,5 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
         })
     };
     let msg = typed(v).with_context(|| format!("decoding `{t}`"))?;
-    Ok(Envelope { tick, r, msg })
+    Ok(Envelope { received: std::time::Instant::now(), tick, r, msg })
 }

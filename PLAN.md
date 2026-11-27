@@ -378,6 +378,43 @@ It drives scripts in the repos:
 The agent builds, runs the scenes, diffs, triages and reports with images. It
 doesn't change renderer code unless asked.
 
+## Phase 0 results (2026-11-27)
+
+Measured on the dev machine (RTX 3080, DP-1 2560×1440 @ 240 Hz) with vanilla 2.1.25 and the
+unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headless server).
+
+- **Presentation:** steady 240 fps under Fifo (frame interval p50 4.17 ms, p99 ≈ 4.3–4.6 ms, no
+  skipped frames), with the live world, sprites and a 60 UPS game.
+  - `--frame-latency 1` halves it to 120 fps on KWin; the default is 2.
+- **Bridge cost:** ≈ 1.3 ms per tick with one client at zoom 1 (`/f3d-status`). `transport`
+  (UDP sends) 0.78 ms, `bridge` 0.27 ms; every other module is under 0.07 ms. That's about 8% of
+  the 16.7 ms tick budget.
+- **Latency:** datagram arrival → frame submission is 1.8–4.6 ms, i.e. under one 240 Hz frame.
+  - This is after acquiring the swapchain image *before* taking in network messages. The other
+    order measured 5–8 ms.
+  - Display scan-out time isn't measured yet (needs `wp_presentation`).
+- **Graphics:** 343/386 vanilla entity prototypes resolve to pictures (89%). The client makes its
+  own data dump in 0.7 s while the game runs.
+
+**Known issues found:**
+- **Single-player modal dialog:** in a new freeplay game, the "Welcome to Factorio Freeplay" tip
+  after the intro cutscene is a modal dialog. It pauses the game, and so the bridge, until the
+  player presses Tab.
+  - Test saves must be past it.
+  - The scenes harness should build its own scenario so no dialog appears.
+- **Headless server stalls (open, unexplained):** on a headless server (`--start-server`,
+  `auto_pause` off), the game intermittently drops to about 1 tick per second, roughly 10–30 s
+  after a bridge client connects. Sometimes it recovers after about 30 s.
+  - Alone, the server holds 60 UPS for 90 s.
+  - During a stall: game speed 1, not paused, no bridge errors, all server threads idle (0% CPU,
+    futex/poll waits), UDP socket queues empty.
+  - It happens with JSON or binary, with our client or a window-less probe, and with Zenith's own
+    server settings.
+  - Suspects: the engine's Lua UDP path on a Linux headless server (Zenith says its Linux build
+    isn't play-tested), or the bridge's server-side "takeover".
+  - Phase 1 uses a windowed host, so this blocks only server-based measurement. To investigate
+    before multiplayer/headless work.
+
 ## Phases
 
 0. **Fork + spike:**

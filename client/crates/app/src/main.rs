@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use anyhow::{Result, bail};
 use glam::DVec2;
-use unleashed_render::{FrameOutcome, PresentMode, Renderer};
+use unleashed_render::{PresentMode, Renderer};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -32,6 +32,7 @@ Usage: unleashed [options]
   --fullscreen[=OUTPUT]     Start fullscreen, on OUTPUT (a name from --list-outputs) or the current one
   --present-mode MODE       fifo (vsync, default) | mailbox (low latency) | immediate (tearing) | fifo-relaxed
   --frame-latency N         Frames the GPU may queue ahead of the display (default 2)
+  --zoom Z                  Start at zoom Z (1 = Factorio's default, 32 pixels per tile)
   --auto-pan PX_PER_SEC     Pan east at a constant speed (for judging smoothness)
   --bridge PORT             The bridge's UDP port (Factorio's --enable-lua-udp; default 34200)
   --offline                 Don't connect to the bridge (test grid only)
@@ -49,6 +50,7 @@ struct Options {
     present_mode: PresentMode,
     frame_latency: u32,
     auto_pan_px: f64,
+    zoom: f64,
     bridge_port: u16,
     offline: bool,
     json: bool,
@@ -62,6 +64,7 @@ fn parse_args() -> Result<Options> {
         present_mode: PresentMode::Fifo,
         frame_latency: 2,
         auto_pan_px: 0.0,
+        zoom: 1.0,
         bridge_port: unleashed_protocol::DEFAULT_BRIDGE_PORT,
         offline: false,
         json: false,
@@ -86,6 +89,10 @@ fn parse_args() -> Result<Options> {
                 opts.auto_pan_px = v.parse()?;
             }
             "--offline" => opts.offline = true,
+            "--zoom" => {
+                let Some(v) = args.next() else { bail!("--zoom needs a value") };
+                opts.zoom = v.parse()?;
+            }
             "--json" => opts.json = true,
             "--factorio" => {
                 let Some(v) = args.next() else { bail!("--factorio needs a path") };
@@ -148,6 +155,7 @@ impl App {
     fn new(opts: Options) -> Self {
         let mut camera = Camera::new();
         camera.auto_pan_px = opts.auto_pan_px;
+        camera.zoom = opts.zoom;
         Self {
             opts,
             window: None,
@@ -250,6 +258,13 @@ impl App {
 
     fn redraw(&mut self) -> Result<()> {
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
+        // Wait for an image first, then gather the newest state: less latency than the other
+        // way round (the wait is up to a frame).
+        let Some(frame) = renderer.acquire()? else {
+            self.stats.skipped();
+            window.request_redraw();
+            return Ok(());
+        };
         let now = Instant::now();
         let dt = (now - self.last_tick).as_secs_f64().min(0.1);
         self.last_tick = now;
@@ -265,10 +280,12 @@ impl App {
         let half_extent = viewport * 0.5 / self.camera.pixels_per_tile();
         let mut boxes: &[unleashed_render::BoxInstance] = &[];
         let mut sprites: &[unleashed_render::SpriteInstance] = &[];
+        let mut applied = None;
         if let Some(game) = self.game.as_mut() {
             if let Some(p) = game.update(renderer) {
                 self.camera.centre = p;
             }
+            applied = game.oldest_applied.take();
             if self.follow
                 && let Some(p) = game.player_position()
             {
@@ -278,11 +295,11 @@ impl App {
             (sprites, boxes) = game.scene(self.camera.centre, half_extent);
         }
         let view = self.camera.view(viewport);
-        match renderer.render(&view, sprites, boxes)? {
-            FrameOutcome::Presented => {
-                self.stats.presented(Instant::now());
-            }
-            FrameOutcome::Skipped => self.stats.skipped(),
+        renderer.draw(frame, &view, sprites, boxes);
+        let submitted = Instant::now();
+        self.stats.presented(submitted);
+        if let Some(received) = applied {
+            self.stats.net_applied(received, submitted);
         }
         if let Some(line) = self.stats.report(Instant::now()) {
             let net = match &self.game {

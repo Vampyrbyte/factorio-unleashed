@@ -28,6 +28,9 @@ pub struct Game {
     graphics: Option<Graphics>,
     sorted: Vec<(SortKey, SpriteInstance)>,
     sprites: Vec<SpriteInstance>,
+    /// Age of the oldest message applied this frame, for latency stats (datagram arrival until
+    /// the frame showing it is drawn).
+    pub oldest_applied: Option<std::time::Instant>,
 }
 
 impl Game {
@@ -45,6 +48,7 @@ impl Game {
             graphics,
             sorted: Vec::new(),
             sprites: Vec::new(),
+            oldest_applied: None,
         })
     }
 
@@ -59,6 +63,7 @@ impl Game {
         for event in self.conn.poll() {
             match event {
                 NetEvent::Message(env) => {
+                    self.oldest_applied = Some(self.oldest_applied.map_or(env.received, |t| t.min(env.received)));
                     if let ServerMsg::Welcome(w) = &env.msg {
                         self.connected = true;
                         self.max_radius = w.sq.unwrap_or(MAX_SUB_RADIUS);

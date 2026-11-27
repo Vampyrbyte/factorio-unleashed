@@ -41,13 +41,8 @@ struct CameraUniform {
     viewport: [f32; 2],
 }
 
-/// Result of trying to draw a frame.
-#[derive(Debug, PartialEq, Eq)]
-pub enum FrameOutcome {
-    Presented,
-    /// Nothing drawn (window hidden, or the surface was being reconfigured); try next frame.
-    Skipped,
-}
+/// An image acquired from the swapchain, to draw into with [`Renderer::draw`].
+pub struct Frame(wgpu::SurfaceTexture);
 
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
@@ -237,21 +232,25 @@ impl Renderer {
         self.sprites.insert(&self.device, &self.queue, w, h, rgba)
     }
 
-    /// Draws a frame: chunk tiles, then `sprites` in the order given, then `boxes`. The test grid
-    /// shows while there are no chunks.
-    pub fn render(&mut self, view: &View, sprites: &[SpriteInstance], boxes: &[BoxInstance]) -> Result<FrameOutcome> {
-        let frame = match self.surface.get_current_texture() {
+    /// Waits for the next image to draw into. Call this *before* gathering the frame's content
+    /// (input, network messages, camera), so the frame shows the newest state when it's submitted.
+    /// `None`: nothing to draw into this time (window hidden, or the surface being reconfigured).
+    pub fn acquire(&mut self) -> Result<Option<Frame>> {
+        Ok(Some(Frame(match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(FrameOutcome::Skipped);
-            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(None),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
-                return Ok(FrameOutcome::Skipped);
+                return Ok(None);
             }
             other => return Err(anyhow!("couldn't get a frame to draw into: {other:?}")),
-        };
+        })))
+    }
 
+    /// Draws into an acquired frame and presents it: chunk tiles, then `sprites` in the order
+    /// given, then `boxes`. The test grid shows while there are no chunks.
+    pub fn draw(&mut self, frame: Frame, view: &View, sprites: &[SpriteInstance], boxes: &[BoxInstance]) {
+        let frame = frame.0;
         let tile = view.centre.floor();
         let uniform = CameraUniform {
             tile: [tile.x as i32, tile.y as i32],
@@ -295,7 +294,6 @@ impl Renderer {
         }
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);
-        Ok(FrameOutcome::Presented)
     }
 }
 

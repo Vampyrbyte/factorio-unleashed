@@ -8,11 +8,19 @@ pub struct FrameStats {
     intervals: Vec<f64>,
     last_frame: Option<Instant>,
     skipped: u32,
+    /// Datagram arrival to frame submission, ms, for frames that applied new messages.
+    net_latency: Vec<f64>,
 }
 
 impl FrameStats {
     pub fn new() -> Self {
-        Self { window_start: Instant::now(), intervals: Vec::with_capacity(512), last_frame: None, skipped: 0 }
+        Self {
+            window_start: Instant::now(),
+            intervals: Vec::with_capacity(512),
+            last_frame: None,
+            skipped: 0,
+            net_latency: Vec::new(),
+        }
     }
 
     /// Records a presented frame. Returns the time since the previous one, in seconds.
@@ -23,6 +31,11 @@ impl FrameStats {
         }
         self.last_frame = Some(now);
         dt
+    }
+
+    /// Records that the frame just submitted applied messages that arrived at `received`.
+    pub fn net_applied(&mut self, received: Instant, submitted: Instant) {
+        self.net_latency.push((submitted - received).as_secs_f64() * 1000.0);
     }
 
     pub fn skipped(&mut self) {
@@ -38,7 +51,7 @@ impl FrameStats {
         let mut v = std::mem::take(&mut self.intervals);
         v.sort_by(f64::total_cmp);
         let pct = |p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
-        let line = format!(
+        let mut line = format!(
             "{:6.1} fps | frame ms p50 {:5.2}  p99 {:5.2}  max {:5.2} | skipped {}",
             v.len() as f64 / secs,
             pct(0.5),
@@ -46,6 +59,12 @@ impl FrameStats {
             v[v.len() - 1],
             self.skipped,
         );
+        let mut n = std::mem::take(&mut self.net_latency);
+        if !n.is_empty() {
+            n.sort_by(f64::total_cmp);
+            let q = |p: f64| n[((n.len() - 1) as f64 * p).round() as usize];
+            line += &format!(" | net->frame ms p50 {:5.2}  p99 {:5.2}", q(0.5), q(0.99));
+        }
         self.window_start = now;
         self.skipped = 0;
         Some(line)
