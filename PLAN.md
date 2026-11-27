@@ -386,9 +386,9 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
 - **Presentation:** steady 240 fps under Fifo (frame interval p50 4.17 ms, p99 ≈ 4.3–4.6 ms, no
   skipped frames), with the live world, sprites and a 60 UPS game.
   - `--frame-latency 1` halves it to 120 fps on KWin; the default is 2.
-- **Bridge cost:** ≈ 1.3 ms per tick with one client at zoom 1 (`/f3d-status`). `transport`
-  (UDP sends) 0.78 ms, `bridge` 0.27 ms; every other module is under 0.07 ms. That's about 8% of
-  the 16.7 ms tick budget.
+- **Bridge cost:** ≈ 0.9 ms per tick with one client at zoom 1 (`/f3d-status`). `bridge`
+  0.35 ms, `transport` (UDP sends) 0.30 ms; every other module is under 0.08 ms. That's about 6%
+  of the 16.7 ms tick budget.
 - **Latency:** datagram arrival → frame submission is 1.8–4.6 ms, i.e. under one 240 Hz frame.
   - This is after acquiring the swapchain image *before* taking in network messages. The other
     order measured 5–8 ms.
@@ -402,23 +402,9 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
   player presses Tab.
   - Test saves must be past it.
   - The scenes harness should build its own scenario so no dialog appears.
-- **UPS stalls while a bridge client is connected (OPEN, blocks Phase 1):** the game runs a few
-  seconds at 60 UPS, then about 25 s at ~0.6 UPS (about 2 ticks per 3 s), recovers for about
-  17 s, then stalls again.
-  - **Happens:** in windowed single-player (save past the intro); on a headless server
-    (`--start-server`, `auto_pause` off); and on a server with a real Factorio player connected
-    too.
-  - **Doesn't happen** without a bridge client:
-    - the game alone holds 60 UPS (single-player; a server for 90 s);
-    - a server with only a real Factorio client joined holds 60 UPS for 40 s.
-  - **During a stall:** no bridge errors, all game threads idle (0% CPU, futex/poll waits), UDP
-    socket queues empty. RCON on a server read game speed 1, not paused, and no bridge `hold`.
-  - **Not the cause:** wire format (JSON and binary both stall), our client's window (a
-    window-less probe stalls too), Zenith's server settings.
-  - **Clue:** 0.6 UPS = 60 × 0.01, exactly the bridge's screenshot "hold" speed (`console.lua`
-    `HOLD_SPEED`). But nothing we send triggers it, and RCON read speed 1.
-  - **Next:** have the bridge log `game.speed` and each tick's wall time during a stall, to tell
-    "slowed" apart from "blocked between ticks".
+- **UPS stalls with a bridge client connected (resolved):** periodic multi-second stalls came from
+  the dev machine's local system configuration, not from the bridge or the client. With that
+  fixed, the bridge and client held 60.00 UPS for 240 s (`tools/measure-bridge.sh`).
 
 ## Phases
 
