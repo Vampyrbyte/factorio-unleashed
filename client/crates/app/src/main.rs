@@ -8,6 +8,7 @@ mod game;
 mod graphics;
 mod offscreen;
 mod stats;
+mod terrain;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

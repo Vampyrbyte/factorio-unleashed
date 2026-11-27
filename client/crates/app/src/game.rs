@@ -1,6 +1,8 @@
 //! The live game: the bridge connection, the world built from it, and keeping the bridge's
 //! streaming area in step with the camera.
 
+use std::collections::HashSet;
+
 use anyhow::Result;
 use glam::DVec2;
 use unleashed_protocol::{Command, Connection, NetEvent, ServerMsg};
@@ -28,6 +30,11 @@ pub struct Game {
     graphics: Option<Graphics>,
     sorted: Vec<(SortKey, SpriteInstance)>,
     sprites: Vec<SpriteInstance>,
+    /// Chunks whose terrain needs building (new tiles, or pictures still loading).
+    terrain_dirty: HashSet<(i32, i32)>,
+    /// Whether the terrain was built with the current graphics database.
+    terrain_db: bool,
+    terrain_scratch: Vec<SpriteInstance>,
     /// Age of the oldest message applied this frame, for latency stats (datagram arrival until
     /// the frame showing it is drawn).
     pub oldest_applied: Option<std::time::Instant>,
@@ -48,6 +55,9 @@ impl Game {
             graphics,
             sorted: Vec::new(),
             sprites: Vec::new(),
+            terrain_dirty: HashSet::new(),
+            terrain_db: false,
+            terrain_scratch: Vec::new(),
             oldest_applied: None,
         })
     }
@@ -88,6 +98,7 @@ impl Game {
         }
         if std::mem::take(&mut self.world.cleared) {
             renderer.clear_chunks();
+            self.terrain_dirty.clear();
         }
         let mut rgba = vec![0u8; 32 * 32 * 4];
         for key in self.world.take_dirty_tiles() {
@@ -98,11 +109,61 @@ impl Game {
                         rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
                     }
                     renderer.set_chunk_tiles(key, &rgba);
+                    self.terrain_dirty.insert(key);
                 }
-                None => renderer.remove_chunk(key),
+                None => {
+                    renderer.remove_chunk(key);
+                    self.terrain_dirty.remove(&key);
+                }
             }
         }
+        self.build_terrain(renderer);
         jump_to
+    }
+
+    /// Builds the terrain of chunks that need it, once the graphics database is ready.
+    fn build_terrain(&mut self, renderer: &mut Renderer) {
+        let Some(g) = self.graphics.as_mut() else { return };
+        if !g.ready() {
+            self.terrain_db = false;
+            return;
+        }
+        if !self.terrain_db {
+            // A new database (or the first): every chunk again.
+            self.terrain_db = true;
+            self.terrain_dirty.extend(self.world.chunks.keys().copied());
+        }
+        if self.terrain_dirty.is_empty() {
+            return;
+        }
+        let db = g.db.take().expect("ready");
+        let keys: Vec<_> = self.terrain_dirty.iter().copied().collect();
+        for key in keys {
+            let Some(chunk) = self.world.chunks.get(&key).filter(|c| !c.tiles.is_empty()) else {
+                self.terrain_dirty.remove(&key);
+                continue;
+            };
+            self.terrain_scratch.clear();
+            let complete = crate::terrain::build_chunk(
+                key,
+                &chunk.tiles,
+                &self.world.tile_protos,
+                &db,
+                &mut |rect| g.tile_region(rect),
+                &mut self.terrain_scratch,
+            );
+            renderer.set_chunk_terrain(key, &self.terrain_scratch);
+            if complete {
+                self.terrain_dirty.remove(&key);
+            }
+        }
+        g.db = Some(db);
+        g.flush();
+    }
+
+    /// Chunks whose terrain isn't complete yet.
+    pub fn terrain_pending(&self) -> usize {
+        self.terrain_dirty.len()
     }
 
     /// Keeps the bridge streaming what the camera can see. `half_extent` is half the view, in tiles.

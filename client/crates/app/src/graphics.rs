@@ -123,6 +123,21 @@ impl Graphics {
         self.db.is_some()
     }
 
+    /// A picture's place in the atlas for terrain, asking the loader for it when it's new.
+    pub fn tile_region(&mut self, rect: &SpriteRect) -> crate::terrain::TileRegion {
+        use crate::terrain::TileRegion;
+        match self.regions.get(rect) {
+            Some(Region::Ready(r)) => TileRegion::Ready(*r),
+            Some(Region::Requested) => TileRegion::Loading,
+            Some(Region::Failed) => TileRegion::Failed,
+            None => {
+                self.regions.insert(rect.clone(), Region::Requested);
+                self.loader.request(rect.clone());
+                TileRegion::Loading
+            }
+        }
+    }
+
     /// Sprites requested from the loader and not back yet.
     pub fn pending(&self) -> usize {
         self.regions.values().filter(|r| matches!(r, Region::Requested)).count()

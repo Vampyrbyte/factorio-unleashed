@@ -4,6 +4,7 @@
 pub mod graphics;
 pub mod install;
 pub mod loader;
+pub mod tiles;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -12,11 +13,13 @@ use serde_json::Value;
 pub use graphics::{EntityGraphics, Layer, LayerKind, RenderLayer, Selector, SpriteRect};
 pub use install::{Install, cache_dir, ensure_dump, load_dump};
 pub use loader::{Loaded, Pixels, SpriteLoader};
+pub use tiles::{MainPictures, Material, TileGraphics, TilePictures};
 
-/// Every entity prototype's graphics, by prototype name.
+/// Every entity and tile prototype's graphics, by prototype name.
 #[derive(Default)]
 pub struct GraphicsDb {
     pub entities: HashMap<String, EntityGraphics>,
+    pub tiles: HashMap<String, TileGraphics>,
     /// Entity prototypes with no drawable picture found, by type (for coverage reports).
     pub missing: BTreeMap<String, Vec<String>>,
 }
@@ -30,6 +33,13 @@ impl GraphicsDb {
     pub fn from_dump(dump: &Value) -> Self {
         let mut db = Self::default();
         let Some(types) = dump.as_object() else { return db };
+        if let Some(tiles) = types.get("tile").and_then(Value::as_object) {
+            for (name, proto) in tiles {
+                if let Some(t) = TileGraphics::from_prototype(proto) {
+                    db.tiles.insert(name.clone(), t);
+                }
+            }
+        }
         for (kind, protos) in types {
             let Some(protos) = protos.as_object() else { continue };
             for (name, proto) in protos {

@@ -1,5 +1,10 @@
 //! Sprites: a texture-array atlas filled on demand (shelf packing, edges extruded by a pixel so
 //! linear filtering doesn't bleed between neighbours), and an instanced draw in caller order.
+//!
+//! Terrain uses the same atlas and shader, but its instances are kept on the GPU per chunk and only
+//! replaced when that chunk's terrain changes (PLAN.md, "Terrain on the GPU").
+
+use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -74,6 +79,8 @@ pub(crate) struct SpritePass {
     max_layers: u32,
     instances: wgpu::Buffer,
     count: u32,
+    /// Each chunk's terrain instances, by chunk position.
+    chunks: HashMap<(i32, i32), (wgpu::Buffer, u32)>,
 }
 
 impl SpritePass {
@@ -170,6 +177,67 @@ impl SpritePass {
             max_layers,
             instances,
             count: 0,
+            chunks: HashMap::new(),
+        }
+    }
+
+    /// Replaces a chunk's terrain instances (an empty list removes them).
+    pub(crate) fn set_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        chunk: (i32, i32),
+        instances: &[SpriteInstance],
+    ) {
+        if instances.is_empty() {
+            self.chunks.remove(&chunk);
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(instances);
+        let reuse = self.chunks.get(&chunk).is_some_and(|(b, _)| b.size() >= bytes.len() as u64);
+        if !reuse {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("chunk terrain"),
+                size: (bytes.len() as u64).next_power_of_two(),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.chunks.insert(chunk, (buffer, 0));
+        }
+        let entry = self.chunks.get_mut(&chunk).expect("just inserted");
+        queue.write_buffer(&entry.0, 0, bytes);
+        entry.1 = instances.len() as u32;
+    }
+
+    pub(crate) fn remove_chunk(&mut self, chunk: (i32, i32)) {
+        self.chunks.remove(&chunk);
+    }
+
+    pub(crate) fn clear_chunks(&mut self) {
+        self.chunks.clear();
+    }
+
+    /// Draws the terrain of the chunks in `x` and `y` (inclusive ranges of chunk positions).
+    pub(crate) fn draw_chunks(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: &wgpu::BindGroup,
+        x: (i32, i32),
+        y: (i32, i32),
+    ) {
+        if self.chunks.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, camera, &[]);
+        pass.set_bind_group(1, &self.bind_group, &[]);
+        for cy in y.0..=y.1 {
+            for cx in x.0..=x.1 {
+                if let Some((buffer, count)) = self.chunks.get(&(cx, cy)) {
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..6, 0..*count);
+                }
+            }
         }
     }
 

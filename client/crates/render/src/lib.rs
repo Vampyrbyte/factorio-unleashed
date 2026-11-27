@@ -26,6 +26,9 @@ use world_pass::WorldPass;
 /// Pixels per tile at Factorio's zoom 1.
 pub const PIXELS_PER_TILE_AT_ZOOM_1: f64 = 32.0;
 
+/// Tiles per chunk side.
+const CHUNK_TILES: f64 = 32.0;
+
 /// What a frame should show. World positions are in tiles (f64), as Factorio's map positions.
 #[derive(Clone, Copy, Debug)]
 pub struct View {
@@ -272,10 +275,18 @@ impl Renderer {
 
     pub fn remove_chunk(&mut self, chunk: (i32, i32)) {
         self.world.remove_chunk(chunk);
+        self.sprites.remove_chunk(chunk);
     }
 
     pub fn clear_chunks(&mut self) {
         self.world.clear_chunks();
+        self.sprites.clear_chunks();
+    }
+
+    /// Replaces a chunk's terrain: sprites drawn after its map colours and before everything else,
+    /// in the order given. Kept until replaced or the chunk is removed.
+    pub fn set_chunk_terrain(&mut self, chunk: (i32, i32), instances: &[SpriteInstance]) {
+        self.sprites.set_chunk(&self.device, &self.queue, chunk, instances);
     }
 
     /// Draws a frame: the world's chunks and `boxes`, or the test grid while there are no chunks.
@@ -417,6 +428,16 @@ impl Renderer {
             });
             if self.world.has_chunks() {
                 self.world.draw_chunks(&mut pass, &self.camera_bind_group);
+                // Terrain of the chunks in view (a big tile picture never reaches past its chunk).
+                let half = DVec2::new(self.config.width as f64, self.config.height as f64) * 0.5 / view.pixels_per_tile;
+                let lo = ((view.centre - half) / CHUNK_TILES).floor();
+                let hi = ((view.centre + half) / CHUNK_TILES).floor();
+                self.sprites.draw_chunks(
+                    &mut pass,
+                    &self.camera_bind_group,
+                    (lo.x as i32, hi.x as i32),
+                    (lo.y as i32, hi.y as i32),
+                );
             } else {
                 pass.set_pipeline(&self.grid_pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);

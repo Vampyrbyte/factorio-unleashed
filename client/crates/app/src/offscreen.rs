@@ -40,12 +40,16 @@ struct Progress {
     sprites: usize,
     boxes: usize,
     pending: usize,
+    terrain_pending: usize,
     graphics_ready: bool,
 }
 
 impl Progress {
     fn complete(&self) -> bool {
-        self.chunks_with_tiles == self.chunks_in_view && self.pending == 0 && self.graphics_ready
+        self.chunks_with_tiles == self.chunks_in_view
+            && self.pending == 0
+            && self.terrain_pending == 0
+            && self.graphics_ready
     }
 }
 
@@ -77,6 +81,7 @@ pub fn run(req: Request) -> Result<()> {
             sprites: n_sprites,
             boxes: n_boxes,
             pending: game.pending_sprites(),
+            terrain_pending: game.terrain_pending(),
             graphics_ready: game.graphics_ready(),
         };
         let now = Instant::now();
