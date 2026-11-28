@@ -9,7 +9,8 @@
  "scenes": [
   {"name": "water", "at": "0,40"},
   {"name": "entities", "at": "0,-30"},
-  {"name": "transitions", "at": "0,2"}
+  {"name": "transitions", "at": "0,2"},
+  {"name": "wires", "at": "100,0"}
  ],
  "cases": [
   {"name": "entities", "at": "0,-30", "size": "1536x1152"},
@@ -18,6 +19,8 @@
   {"name": "transitions", "at": "0,2", "size": "1536x1152"},
   {"name": "shore", "at": "-3,15", "zoom": 2, "size": "512x384"},
   {"name": "open-water", "at": "0,40", "size": "512x512"},
-  {"name": "natural", "at": "-150,100", "zoom": 0.5}
+  {"name": "natural", "at": "-150,100", "zoom": 0.5},
+  {"name": "wires", "at": "100,0", "size": "2304x1536"},
+  {"name": "small-wires", "at": "88,-16", "zoom": 2, "size": "1536x512"}
  ]
 }

@@ -1,7 +1,7 @@
 //! The live game: the bridge connection, the world built from it, and keeping the bridge's
 //! streaming area in step with the camera.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use glam::DVec2;
@@ -10,7 +10,8 @@ use unleashed_protocol::{Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::{CHUNK_SIZE, World};
 
-use crate::graphics::{Graphics, Placed, SortKey, position_variation};
+use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation};
+use crate::wires;
 
 /// Extra chunks streamed beyond the edge of the view, so panning doesn't reveal unloaded ones.
 /// (Grows with pan speed later; PLAN.md, "Streaming ahead of the camera".)
@@ -278,6 +279,34 @@ impl Game {
                 }
             }
         }
+        // Poles in reach, for their copper wires: each pole's facing, and its wires between poles.
+        // The database's borrow ends with `poles`, before the graphics are borrowed mutably.
+        let (pole_dir, spans) = {
+            let db = self.graphics.as_ref().and_then(|g| g.db.as_ref());
+            let mut poles = Vec::new();
+            if let Some(db) = db {
+                for cy in lo.y as i32 - 1..=hi.y as i32 + 1 {
+                    for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
+                        let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
+                        for e in &chunk.entities {
+                            if e.unit == 0 {
+                                continue;
+                            }
+                            let Some(ends) = w.entity_protos.get(&e.proto).and_then(|p| db.poles.get(&p.name)) else {
+                                continue;
+                            };
+                            let pos = [e.x as f64 / 256.0, e.y as f64 / 256.0];
+                            poles.push(wires::PoleAt { unit: e.unit, pos, ends, copper: &e.copper });
+                        }
+                    }
+                }
+            }
+            let facing = wires::facings(&poles);
+            let spans = wires::spans(&poles, &facing);
+            let pole_dir: HashMap<u64, u8> =
+                poles.iter().map(|p| (p.unit, wires::facing_dir16(facing[&p.unit], p.ends.ends.len()))).collect();
+            (pole_dir, spans)
+        };
         let belts = &self.belts;
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
         let mut draw = |proto: u32, x: i64, y: i64, dir16: u8, boxes: &mut Vec<BoxInstance>| {
@@ -317,7 +346,8 @@ impl Game {
                     if e.unit != 0 && w.movers.contains_key(&e.unit) {
                         continue; // drawn where the movers say it is now
                     }
-                    draw(e.proto, e.x, e.y, e.dir, &mut self.boxes);
+                    let dir = pole_dir.get(&e.unit).copied().unwrap_or(e.dir);
+                    draw(e.proto, e.x, e.y, dir, &mut self.boxes);
                 }
             }
         }
@@ -336,6 +366,9 @@ impl Game {
             }
         }
         if let Some(g) = self.graphics.as_mut() {
+            let wire_ends: Vec<WireEnds> =
+                spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
+            g.place_wires(&wire_ends, &mut self.sorted);
             g.flush();
         }
         self.sorted.sort_by_key(|(k, _)| *k);

@@ -13,8 +13,8 @@
 --   {"t":"scene", "id":N, "name":"transitions", "x":X, "y":Y}
 -- paints shapes of several tiles on plain sand around X,Y (clearing decoratives, trees and rocks
 -- there) so every transition piece shows up; "water" paints a plain pond of `tile` (default
--- water); "entities" a grid of common base entities and belt runs on sand. The reply is
--- {"t":"scene_done", "id":N}.
+-- water); "entities" a grid of common base entities and belt runs on sand; "wires" pairs of
+-- poles joined by copper wire at several lengths and angles. The reply is {"t":"scene_done", "id":N}.
 --
 -- Freeplay's intro dialog (which pauses single-player) and crash site are turned off in new games.
 -- Nothing here changes the game otherwise.
@@ -167,6 +167,52 @@ local function entities_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
 
+-- Pairs of poles, each joined only to its partner: {name, x1, y1, x2, y2} relative to the centre.
+-- Lengths 1 to 30 tiles, level, upright, diagonal and steep, to see how wires sag.
+local WIRE_PAIRS = {
+  { "small-electric-pole", -30, -16, -29, -16 }, { "small-electric-pole", -26, -16, -24, -16 },
+  { "small-electric-pole", -21, -16, -18, -16 }, { "small-electric-pole", -15, -16, -10, -16 },
+  { "small-electric-pole", -7, -16, 0, -16 }, { "small-electric-pole", 4, -19, 4, -14 },
+  { "small-electric-pole", 8, -19, 12, -15 }, { "small-electric-pole", 16, -15, 20, -19 },
+  { "small-electric-pole", 24, -19, 26, -13 },
+  { "big-electric-pole", -30, -4, -26, -4 }, { "big-electric-pole", -22, -4, -14, -4 },
+  { "big-electric-pole", -10, -4, 6, -4 }, { "big-electric-pole", -30, 10, 0, 10 },
+  { "big-electric-pole", 12, 0, 12, 16 }, { "big-electric-pole", 18, 2, 30, 14 },
+}
+
+local function wires_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local area = { { cx - 36, cy - 24 }, { cx + 36, cy + 24 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 24, cy + 23 do
+    for x = cx - 36, cx + 35 do
+      tiles[#tiles + 1] = { name = "sand-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  local pairs_made, failed = {}, {}
+  for _, p in ipairs(WIRE_PAIRS) do
+    -- A 1x1 pole's centre is mid-tile; a 2x2 one's on the corner.
+    local half = prototypes.entity[p[1]].tile_width % 2 == 1 and 0.5 or 0
+    local a = surface.create_entity { name = p[1], position = { cx + p[2] + half, cy + p[3] + half }, force = "player" }
+    local b = surface.create_entity { name = p[1], position = { cx + p[4] + half, cy + p[5] + half }, force = "player" }
+    if a and b then pairs_made[#pairs_made + 1] = { a, b } else failed[#failed + 1] = p[1] end
+  end
+  local copper = defines.wire_connector_id.pole_copper
+  for _, ab in ipairs(pairs_made) do
+    ab[1].get_wire_connector(copper, true).disconnect_all()
+    ab[2].get_wire_connector(copper, true).disconnect_all()
+  end
+  for _, ab in ipairs(pairs_made) do
+    ab[1].get_wire_connector(copper, true).connect_to(ab[2].get_wire_connector(copper, true))
+  end
+  return { t = "scene_done", id = msg.id, failed = failed }
+end
+
 local function scene(msg)
   local surface = game.surfaces[msg.surface or "nauvis"]
   if msg.name == "water" then
@@ -174,6 +220,9 @@ local function scene(msg)
   end
   if msg.name == "entities" then
     return entities_scene(msg, surface)
+  end
+  if msg.name == "wires" then
+    return wires_scene(msg, surface)
   end
   if msg.name ~= "transitions" then
     return { t = "scene_error", id = msg.id, error = "unknown scene " .. tostring(msg.name) }

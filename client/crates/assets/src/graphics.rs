@@ -172,6 +172,8 @@ pub enum RenderLayer {
     LowerObject,
     Object,
     HigherObject,
+    /// Wires between poles: above the buildings they hang from.
+    Wires,
     AirObject,
 }
 
@@ -185,6 +187,7 @@ impl RenderLayer {
             "lower-object" | "lower-object-above-shadow" => Self::LowerObject,
             "object" | "object-under" => Self::Object,
             "higher-object-under" | "higher-object-above" | "elevated-object" => Self::HigherObject,
+            "wires" | "wires-above" => Self::Wires,
             "air-object" | "smoke" | "building-smoke" | "projectile" => Self::AirObject,
             _ => return None,
         })
@@ -476,6 +479,12 @@ fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
         }
     };
     resolve_leaf(v, pick, out)
+}
+
+/// A plain picture (one `filename`, no frames to choose from) as its one layer.
+pub(crate) fn single_layer(v: &Value) -> Option<Layer> {
+    let mut out = Vec::new();
+    resolve_leaf(v, LeafPick::Index(0), &mut out).then(|| out.pop()).flatten()
 }
 
 enum LeafPick {
