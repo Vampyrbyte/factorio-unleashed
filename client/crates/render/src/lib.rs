@@ -8,6 +8,7 @@
 //! is exactly what the window would show.
 
 pub mod game_shader;
+mod shadow_pass;
 mod sprite_pass;
 mod water_pass;
 mod world_pass;
@@ -23,6 +24,7 @@ pub use water_pass::{WaterEffect, WaterTile};
 pub use wgpu::PresentMode;
 pub use world_pass::BoxInstance;
 
+use shadow_pass::ShadowPass;
 use sprite_pass::SpritePass;
 use water_pass::WaterPass;
 use world_pass::WorldPass;
@@ -68,6 +70,7 @@ pub struct Renderer {
     grid_pipeline: wgpu::RenderPipeline,
     world: WorldPass,
     sprites: SpritePass,
+    shadows: ShadowPass,
     /// The game's water shader, once [`Renderer::enable_water`] succeeds.
     water: Option<WaterPass>,
     /// The frame-sized target the shoreline effect maps are drawn into, for the water shader.
@@ -221,10 +224,12 @@ impl Renderer {
 
         let world = WorldPass::new(&device, &camera_layout, config.format);
         let sprites = SpritePass::new(&device, &camera_layout, config.format);
+        let shadows = ShadowPass::new(&device, config.format.remove_srgb_suffix());
 
         Self {
             world,
             sprites,
+            shadows,
             water: None,
             water_mask: None,
             surface,
@@ -388,6 +393,9 @@ impl Renderer {
 
     /// Draws into an acquired frame and presents it: chunk tiles, then `sprites` in the order
     /// given, then `boxes`. The test grid shows while there are no chunks.
+    ///
+    /// `sprites` are the ground sprites, then the shadows ([`SPRITE_SHADOW`]), then the rest: the
+    /// shadows are composited together and darken the frame once, between the two.
     pub fn draw(&mut self, frame: Frame, view: &View, sprites: &[SpriteInstance], boxes: &[BoxInstance]) {
         let frame = frame.0;
         let encoder = self.encode(&frame.texture, view, sprites, boxes);
@@ -543,10 +551,42 @@ impl Renderer {
             let mut pass = begin(&mut encoder, "water", &raw, false, w.outputs);
             w.draw(&mut pass, xs, ys);
         }
-        // Sprites and boxes.
+        // Ground sprites, the shadows over them, then the rest and boxes.
+        let (ground, shadows) = shadow_run(sprites);
+        {
+            let mut pass = begin(&mut encoder, "ground sprites", &target, false, 1);
+            self.sprites.draw(&mut pass, &self.camera_bind_group, 0..ground);
+        }
+        if shadows > ground {
+            let size = (self.config.width, self.config.height);
+            let buffer = self.shadows.buffer(&self.device, size).create_view(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shadow buffer"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &buffer,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                self.sprites.draw_shadows(&mut pass, &self.camera_bind_group, ground..shadows);
+            }
+            // Through a non-sRGB view: the darkening is a factor on display values, as measured.
+            let raw = texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(texture.format().remove_srgb_suffix()),
+                ..Default::default()
+            });
+            let mut pass = begin(&mut encoder, "shadows", &raw, false, 1);
+            self.shadows.apply(&mut pass);
+        }
         {
             let mut pass = begin(&mut encoder, "sprites", &target, false, 1);
-            self.sprites.draw(&mut pass, &self.camera_bind_group);
+            self.sprites.draw(&mut pass, &self.camera_bind_group, shadows..sprites.len() as u32);
             self.world.draw_boxes(&mut pass, &self.camera_bind_group);
         }
         encoder
@@ -581,6 +621,16 @@ fn begin<'e>(
             multiview_mask: None,
         })
         .forget_lifetime()
+}
+
+/// Where the shadows start and end in a frame's sprites (ground, shadows, the rest): both at the end
+/// when there are none.
+fn shadow_run(sprites: &[SpriteInstance]) -> (u32, u32) {
+    let is_shadow = |s: &SpriteInstance| s.flags & SPRITE_SHADOW != 0;
+    let start = sprites.iter().position(is_shadow).unwrap_or(sprites.len());
+    let end = start + sprites[start..].iter().take_while(|s| is_shadow(s)).count();
+    debug_assert!(!sprites[end..].iter().any(is_shadow), "shadows must be one run, between ground and objects");
+    (start as u32, end as u32)
 }
 
 fn pick_present_mode(supported: &[PresentMode], wanted: PresentMode) -> PresentMode {

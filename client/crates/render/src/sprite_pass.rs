@@ -5,6 +5,7 @@
 //! replaced when that chunk's terrain changes (PLAN.md, "Terrain on the GPU").
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -19,6 +20,7 @@ pub struct AtlasRegion {
     pub uv_max: [f32; 2],
 }
 
+/// Drawn into the shadow buffer (coverage only), which darkens the frame once: see [`crate::Renderer::draw`].
 pub const SPRITE_SHADOW: u32 = 1;
 /// The texel's alpha is multiplied by the mask's red channel (`mask_*`): tile transitions.
 pub const SPRITE_MASKED: u32 = 2;
@@ -90,6 +92,7 @@ pub(crate) struct SpritePass {
     /// Each chunk's terrain instances, by chunk position.
     chunks: HashMap<(i32, i32), (wgpu::Buffer, u32)>,
     effect_pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
     /// Each chunk's shoreline effect maps, drawn into the water mask.
     effects: HashMap<(i32, i32), (wgpu::Buffer, u32)>,
 }
@@ -97,6 +100,9 @@ pub(crate) struct SpritePass {
 /// The water mask's format: sRGB, so effect maps sampled (decoded) from the sRGB atlas are stored
 /// as their original values; the water shader reads it through a non-sRGB view.
 pub(crate) const WATER_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+/// The shadow buffer's format: one channel of coverage.
+pub(crate) const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 impl SpritePass {
     pub(crate) fn new(
@@ -145,7 +151,7 @@ impl SpritePass {
             4 => Float32x2, 5 => Uint32, 6 => Uint32, 7 => Float32x4,
             8 => Float32x2, 9 => Float32x2, 10 => Uint32, 11 => Float32
         ];
-        let make_pipeline = |label: &str, format: wgpu::TextureFormat, blend: wgpu::BlendState| {
+        let make_pipeline = |label: &str, fs: &str, format: wgpu::TextureFormat, blend: wgpu::BlendState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -164,7 +170,7 @@ impl SpritePass {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(fs),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
@@ -176,15 +182,17 @@ impl SpritePass {
                 cache: None,
             })
         };
-        let pipeline = make_pipeline("sprites", format, wgpu::BlendState::ALPHA_BLENDING);
+        let pipeline = make_pipeline("sprites", "fs_main", format, wgpu::BlendState::ALPHA_BLENDING);
         // Effect maps into the water mask: the strongest value wins where pieces overlap.
         let max = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
             dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Max,
         };
-        let effect_pipeline =
-            make_pipeline("effect maps", WATER_MASK_FORMAT, wgpu::BlendState { color: max, alpha: max });
+        let max = wgpu::BlendState { color: max, alpha: max };
+        let effect_pipeline = make_pipeline("effect maps", "fs_main", WATER_MASK_FORMAT, max);
+        // Shadows into the shadow buffer: likewise, so overlapping shadows don't darken twice.
+        let shadow_pipeline = make_pipeline("shadows", "fs_shadow", SHADOW_FORMAT, max);
         let max_layers = device.limits().max_texture_array_layers;
         let texture = Self::make_texture(device, 2);
         let bind_group = Self::make_bind_group(device, &layout, &texture, &sampler);
@@ -206,6 +214,7 @@ impl SpritePass {
             count: 0,
             chunks: HashMap::new(),
             effect_pipeline,
+            shadow_pipeline,
             effects: HashMap::new(),
         }
     }
@@ -410,15 +419,32 @@ impl SpritePass {
         self.count = sprites.len() as u32;
     }
 
-    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup) {
-        if self.count == 0 {
+    /// Draws the prepared sprites in `range` (instance indices) into the frame.
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, range: Range<u32>) {
+        self.draw_with(&self.pipeline, pass, camera, range);
+    }
+
+    /// Draws the prepared shadow sprites in `range` into the shadow buffer.
+    pub(crate) fn draw_shadows(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, range: Range<u32>) {
+        self.draw_with(&self.shadow_pipeline, pass, camera, range);
+    }
+
+    fn draw_with(
+        &self,
+        pipeline: &wgpu::RenderPipeline,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: &wgpu::BindGroup,
+        range: Range<u32>,
+    ) {
+        let range = range.start..range.end.min(self.count);
+        if range.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, camera, &[]);
         pass.set_bind_group(1, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));
-        pass.draw(0..6, 0..self.count);
+        pass.draw(0..6, range);
     }
 }
 

@@ -13,7 +13,6 @@ struct Camera {
 @group(1) @binding(0) var atlas: texture_2d_array<f32>;
 @group(1) @binding(1) var atlas_sampler: sampler;
 
-const FLAG_SHADOW: u32 = 1u;
 const FLAG_MASKED: u32 = 2u;
 
 fn corner(i: u32) -> vec2<f32> {
@@ -69,18 +68,25 @@ fn vs_main(
     return out;
 }
 
-@fragment
-fn fs_main(in: Out) -> @location(0) vec4<f32> {
+/// The texel, with the mask applied.
+fn masked_texel(in: Out) -> vec4<f32> {
     var texel = textureSample(atlas, atlas_sampler, in.uv, in.layer);
     // Sampled unconditionally: textureSample must stay in uniform control flow.
     let mask = textureSample(atlas, atlas_sampler, in.mask_uv, in.mask_layer).r;
     if ((in.flags & FLAG_MASKED) != 0u) {
         texel.a *= mask;
     }
-    if ((in.flags & FLAG_SHADOW) != 0u) {
-        // Shadows: darkening only, by the sprite's coverage. (Placeholder: Factorio composites all
-        // shadows in a buffer of their own first, so overlapping shadows don't darken twice.)
-        return vec4<f32>(0.0, 0.0, 0.0, texel.a * 0.5);
-    }
-    return texel * in.tint;
+    return texel;
+}
+
+@fragment
+fn fs_main(in: Out) -> @location(0) vec4<f32> {
+    return masked_texel(in) * in.tint;
+}
+
+// Shadows go into the shadow buffer as coverage only (max-blended, so overlaps don't add up); the
+// buffer darkens the frame once (shadow.wgsl).
+@fragment
+fn fs_shadow(in: Out) -> @location(0) vec4<f32> {
+    return vec4<f32>(masked_texel(in).a);
 }
