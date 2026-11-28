@@ -501,7 +501,7 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     after the map colours and before the terrain, so shores and edges cover it. Time runs
     at display rate from a clock eased towards the received ticks.
   - Open water against the game: mean colour within 1 level, MAE 5.1.
-- **Shorelines on the water shader (2026-11-28, probe-checked; capture check pending):**
+- **Shorelines on the water shader (2026-11-28):**
   - The shader's `waterMaskTexture` is read per screen pixel. By experiment: green makes
     the water see-through (towards land), blue a foam band. The land tiles' shore
     `effect_map` pieces (green at the land edge fading out, blue in a band offshore) are
@@ -511,9 +511,18 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     through it, as in the game (drawn first, our shores showed the dark map colour).
   - Foam is white when `foamColor` is the colour's RGB times `foam_color_multiplier`
     (a `<name>_multiplier` field is applied to its colour generically).
+  - The land's transition masks onto water also go into the water mask, as green (the
+    water is see-through wherever land covers: without it, corners showed water).
+  - Under each shore water cell the land's own picture is drawn; it shows where the
+    effect map makes the water see-through (the game's shallows fade to sand; ours
+    faded to dark water). The water tile's own picture stays under the effect too.
+  - Against the game at zoom 2: a one-tile water ring MAE 14.9 → 7.0 (pixels off by
+    >32: 3.5%); a straight shore fades to sand like the game's. Ours is a little greyer
+    than the game's teal in very narrow water.
 
 **Next:**
-1. Capture check of the shorelines (water over terrain, foam), then commit to it.
+1. The rest of Phase 1: entities (shadows done properly, animation), camera
+   completion, the test harness. Decoratives later (nice to have).
 2. Then the rest of Phase 1 (decoratives, entities, camera completion, harness).
 
 ## Phases

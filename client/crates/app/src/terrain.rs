@@ -158,7 +158,7 @@ pub fn build_chunk(
         effects = Some(e);
         for (i, g) in graphics.iter().enumerate() {
             if let Some(g) = g.filter(|g| water_effect(g)) {
-                covered[i] = true;
+                // Its own picture stays, under the effect (it shows where the water is see-through).
                 w.push(WaterTile {
                     x: (ox + (i % N) as i64) as i32,
                     y: (oy + (i / N) as i64) as i32,
@@ -289,11 +289,18 @@ pub fn build_chunk(
                 }
             }
             let (wx, wy) = (ox + tx as i64, oy + ty as i64);
+            let here_water = water_effect(here.g);
             for (n, &(c, sides, corners)) in higher.iter().enumerate() {
                 let Some(tr) = c.spreads_onto(&here) else { continue };
                 let Some(texture) = one_tile_picture(c.g, wx, wy).and_then(|rect| ready(&rect, &mut complete)) else {
                     continue;
                 };
+                // Under water drawn by the water effect, the land's own picture fills the cell: it
+                // shows wherever the water turns see-through (the shore's effect map), as the
+                // game's shallows do. Elsewhere the water is opaque.
+                if here_water && effects.is_some() {
+                    placed.push((here.g.layer * 4 + 1, instance(texture, wx, wy, 1, 1)));
+                }
                 kinds.clear();
                 pieces(sides, corners, tr.mask.get(PieceKind::DoubleSide).is_some(), &mut kinds);
                 for (k, &(kind, row)) in kinds.iter().enumerate() {
@@ -307,6 +314,13 @@ pub fn build_chunk(
                     s.mask_uv_max = m.uv_max;
                     s.mask_layer = m.layer;
                     placed.push((c.g.layer * 4 + 1, s));
+                    // Onto water drawn by the water effect, the land's mask also goes into the water
+                    // mask, as green (see-through: the land beneath shows where it covers).
+                    if here_water && let Some(e) = effects.as_deref_mut() {
+                        let mut g = instance(m, wx, wy, 1, 1);
+                        g.tint = [0.0, 1.0, 0.0, 1.0];
+                        e.push(g);
+                    }
                     if let Some(map) = tr.effect_map.as_ref().and_then(|o| o.get(kind))
                         && let Some(e) = effects.as_deref_mut()
                         && let Some(r) = ready(&map.rect(row, variant), &mut complete)
