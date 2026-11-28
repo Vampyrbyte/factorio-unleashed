@@ -20,10 +20,12 @@ pub struct AtlasRegion {
 }
 
 pub const SPRITE_SHADOW: u32 = 1;
+/// The texel's alpha is multiplied by the mask's red channel (`mask_*`): tile transitions.
+pub const SPRITE_MASKED: u32 = 2;
 
 /// One sprite to draw: `tile` + `offset` is its north-west corner, in tiles.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct SpriteInstance {
     pub tile: [i32; 2],
     pub offset: [f32; 2],
@@ -31,10 +33,15 @@ pub struct SpriteInstance {
     pub uv_min: [f32; 2],
     pub uv_max: [f32; 2],
     pub layer: u32,
-    /// [`SPRITE_SHADOW`].
+    /// [`SPRITE_SHADOW`], [`SPRITE_MASKED`].
     pub flags: u32,
     /// Multiplies the texel (straight alpha).
     pub tint: [f32; 4],
+    /// With [`SPRITE_MASKED`]: the mask's place in the atlas, over the same quad.
+    pub mask_uv_min: [f32; 2],
+    pub mask_uv_max: [f32; 2],
+    pub mask_layer: u32,
+    pub _pad: u32,
 }
 
 struct Shelf {
@@ -127,7 +134,8 @@ impl SpritePass {
         });
         let attrs = wgpu::vertex_attr_array![
             0 => Sint32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2,
-            4 => Float32x2, 5 => Uint32, 6 => Uint32, 7 => Float32x4
+            4 => Float32x2, 5 => Uint32, 6 => Uint32, 7 => Float32x4,
+            8 => Float32x2, 9 => Float32x2, 10 => Uint32
         ];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sprites"),

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
-use unleashed_assets::{GraphicsDb, Install, Selector, load_dump};
+use unleashed_assets::{GraphicsDb, Install, PieceKind, PieceSet, Selector, load_dump};
 
 fn main() -> Result<()> {
     env_logger::init();
@@ -53,6 +53,49 @@ fn main() -> Result<()> {
         let shown: Vec<&str> = names.iter().take(6).map(String::as_str).collect();
         let more = if names.len() > 6 { format!(" (+{} more)", names.len() - 6) } else { String::new() };
         println!("  {kind:28} {}{more}", shown.join(", "));
+    }
+    // Tile transitions: every piece's last variant and direction must lie inside its sheet.
+    let kinds = [
+        PieceKind::InnerCorner,
+        PieceKind::OuterCorner,
+        PieceKind::Side,
+        PieceKind::DoubleSide,
+        PieceKind::U,
+        PieceKind::O,
+    ];
+    let mut with_transition = 0;
+    let mut out_of_sheet = Vec::new();
+    let mut sizes: BTreeMap<std::sync::Arc<str>, Option<(u32, u32)>> = BTreeMap::new();
+    let mut check = |tile: &str, layer: &str, set: &PieceSet| {
+        for kind in kinds {
+            let Some(p) = set.get(kind) else { continue };
+            let size = *sizes
+                .entry(p.file.clone())
+                .or_insert_with(|| install.resolve(&p.file).ok().and_then(|path| image::image_dimensions(path).ok()));
+            let Some((w, h)) = size else { continue };
+            let r = p.rect(3, p.count - 1);
+            if r.x + r.w > w || r.y + r.h > h {
+                out_of_sheet.push(format!("{tile} {layer} {kind:?}: {}x{} at {},{} in {w}x{h}", r.w, r.h, r.x, r.y));
+            }
+        }
+    };
+    for (name, t) in &db.tiles {
+        let Some(tr) = &t.transition else { continue };
+        with_transition += 1;
+        check(name, "mask", &tr.mask);
+        if let Some(o) = &tr.overlay {
+            check(name, "overlay", o);
+        }
+    }
+    files.extend(sizes.keys().cloned());
+    println!(
+        "
+tiles with a ground transition: {with_transition}/{}",
+        db.tiles.len()
+    );
+    println!("transition pieces outside their sheet: {}", out_of_sheet.len());
+    for l in out_of_sheet.iter().take(10) {
+        println!("  {l}");
     }
     let absent: Vec<_> = files.iter().filter(|f| install.resolve(f).is_err()).collect();
     println!("\nimage files used: {}, missing on disk: {}", files.len(), absent.len());

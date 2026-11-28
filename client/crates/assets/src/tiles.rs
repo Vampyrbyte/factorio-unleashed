@@ -1,5 +1,7 @@
-//! Tile graphics: each tile prototype's pictures (`variants.main` or `variants.material_background`)
-//! and its draw layer, from the data dump. Transitions come later.
+//! Tile graphics: each tile prototype's pictures (`variants.main` or `variants.material_background`),
+//! its draw layer and its transition onto lower tiles (`variants.transition`: a mask, and for
+//! concrete-like tiles an overlay), from the data dump. Transitions to special tiles (shorelines,
+//! out-of-map: `transitions`) come later.
 //!
 //! Driven by the prototype data alone, so modded tiles work the same way as vanilla ones.
 
@@ -96,11 +98,177 @@ pub enum TilePictures {
     Material(Material),
 }
 
+/// The kinds of transition piece, by which sides of a tile a higher tile touches. Each is a sprite
+/// sheet section with `count` variants side by side and, except `O`, one row per direction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PieceKind {
+    /// Two adjacent sides; rows by corner NE, SE, SW, NW.
+    InnerCorner = 0,
+    /// The diagonal neighbour only; rows by corner NE, SE, SW, NW.
+    OuterCorner = 1,
+    /// One side; rows N, E, S, W.
+    Side = 2,
+    /// Two opposite sides; rows N-S, E-W. Optional: two sides otherwise.
+    DoubleSide = 3,
+    /// Three sides; rows by the middle one, N, E, S, W.
+    U = 4,
+    /// All four sides; one row.
+    O = 5,
+}
+
+const PIECE_NAMES: [&str; 6] = ["inner_corner", "outer_corner", "side", "double_side", "u_transition", "o_transition"];
+
+/// One kind of piece in a transition layer.
+#[derive(Clone, Debug)]
+pub struct Piece {
+    pub file: Arc<str>,
+    pub x: u32,
+    pub y: u32,
+    pub count: u32,
+    /// Variants per line; a line holds every direction's row.
+    pub line_length: u32,
+    /// Pixels per tile.
+    pub tile_px: u32,
+    /// Tiles tall, from the tile being drawn downwards (overlays may overhang).
+    pub tile_height: u32,
+    rows: u32,
+}
+
+impl Piece {
+    /// A directional piece at the sheet's top left: `count` variants of one tile.
+    pub fn new(file: Arc<str>, count: u32, tile_px: u32) -> Self {
+        Self { file, x: 0, y: 0, count, line_length: count, tile_px, tile_height: 1, rows: 4 }
+    }
+
+    pub fn rect(&self, dir: u32, variant: u32) -> SpriteRect {
+        let v = variant % self.count;
+        let h = self.tile_px * self.tile_height;
+        SpriteRect {
+            file: self.file.clone(),
+            x: self.x + (v % self.line_length) * self.tile_px,
+            y: self.y + (v / self.line_length) * self.rows * h + (dir % self.rows) * h,
+            w: self.tile_px,
+            h,
+        }
+    }
+}
+
+/// One layer of a transition (its mask, or its overlay): a piece per kind, where the tile has one.
+#[derive(Clone, Debug, Default)]
+pub struct PieceSet {
+    pub pieces: [Option<Piece>; 6],
+}
+
+impl PieceSet {
+    pub fn get(&self, kind: PieceKind) -> Option<&Piece> {
+        self.pieces[kind as usize].as_ref()
+    }
+}
+
+/// How a tile spreads onto lower neighbours: its own picture through `mask`, then `overlay` on top.
+#[derive(Clone, Debug)]
+pub struct Transition {
+    pub mask: PieceSet,
+    pub overlay: Option<PieceSet>,
+    /// Relative variant weights per kind; empty for equal.
+    pub weights: [Vec<f32>; 6],
+}
+
 #[derive(Clone, Debug)]
 pub struct TileGraphics {
     /// Factorio's tile layer: lower is drawn first.
     pub layer: i32,
     pub pictures: TilePictures,
+    pub transition: Option<Transition>,
+    /// `transition_merges_with_tile`: no transitions between this and that tile, which it's drawn as
+    /// for transitions.
+    pub merges_with: Option<String>,
+    /// Tiles this has special transitions to (`transitions[].to_tiles`): no ground transition onto
+    /// them.
+    pub special_to: Vec<String>,
+}
+
+/// Picks an index from `r` in [0, 1) by `weights` (equal over `count` when empty).
+pub fn pick_weighted(weights: &[f32], count: u32, r: f32) -> u32 {
+    let total: f32 = weights.iter().take(count as usize).sum();
+    if total <= 0.0 {
+        return ((r * count as f32) as u32).min(count.saturating_sub(1));
+    }
+    let mut target = r * total;
+    for (i, w) in weights.iter().take(count as usize).enumerate() {
+        if target < *w {
+            return i as u32;
+        }
+        target -= w;
+    }
+    count - 1
+}
+
+/// Reads one layer (`mask`, `overlay`) of a `TileTransitions`. Values come from, in order: the
+/// kind's own table, the layer's `<kind>_*`, the layer's own, the layout's `<kind>_*`, the layout's.
+fn piece_set(tr: &Value, name: &str) -> Option<PieceSet> {
+    if tr.get(format!("{name}_enabled")).and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let layout = tr.get("layout");
+    let layer = tr.get(format!("{name}_layout")).or_else(|| layout?.get(name))?;
+    let default_sheet = tr
+        .get(format!("{name}_spritesheet"))
+        .or_else(|| layer.get("spritesheet"))
+        .or_else(|| layout?.get("spritesheet"))
+        .or_else(|| tr.get("spritesheet"))
+        .and_then(Value::as_str);
+    let mut set = PieceSet::default();
+    for (k, kind) in PIECE_NAMES.iter().enumerate() {
+        let own = layer.get(*kind);
+        let field = |f: &str| -> Option<&Value> {
+            own.and_then(|o| o.get(f))
+                .or_else(|| layer.get(format!("{kind}_{f}")))
+                .or_else(|| layer.get(f))
+                .or_else(|| layout.and_then(|l| l.get(format!("{kind}_{f}"))))
+                .or_else(|| layout.and_then(|l| l.get(f)))
+        };
+        let count = field("count").and_then(Value::as_f64).unwrap_or(0.0) as u32;
+        let file = own.and_then(|o| o.get("spritesheet")).and_then(Value::as_str).or(default_sheet);
+        let (Some(file), true) = (file, count > 0) else { continue };
+        let scale = field("scale").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+        let int = |f: &str| field(f).and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as u32;
+        let offset = |f: &str| num(layer, f).unwrap_or(0.0).max(0.0) as u32;
+        let o = PieceKind::O as usize == k;
+        let line_length = match int("line_length") {
+            0 => count,
+            l => l,
+        };
+        set.pieces[k] = Some(Piece {
+            file: Arc::from(file),
+            x: int("x") + offset("x_offset"),
+            y: int("y") + offset("y_offset"),
+            count,
+            line_length,
+            tile_px: (PIXELS_PER_TILE / scale).round() as u32,
+            // Forced to 1 for masks and o_transition.
+            tile_height: if name == "mask" || o { 1 } else { int("tile_height").max(1) },
+            rows: if o {
+                1
+            } else if PieceKind::DoubleSide as usize == k {
+                2
+            } else {
+                4
+            },
+        });
+    }
+    set.pieces.iter().any(Option::is_some).then_some(set)
+}
+
+fn transition(tr: &Value) -> Option<Transition> {
+    let mask = piece_set(tr, "mask")?;
+    let weights = PIECE_NAMES.map(|kind| {
+        tr.get(format!("{kind}_weights"))
+            .and_then(Value::as_array)
+            .map(|w| w.iter().filter_map(Value::as_f64).map(|x| x as f32).collect())
+            .unwrap_or_default()
+    });
+    Some(Transition { mask, overlay: piece_set(tr, "overlay"), weights })
 }
 
 fn num(v: &Value, key: &str) -> Option<f64> {
@@ -112,21 +280,39 @@ impl TileGraphics {
     pub fn from_prototype(proto: &Value) -> Option<Self> {
         let variants = proto.get("variants")?;
         let layer = num(proto, "layer").unwrap_or(0.0) as i32;
+        let pictures = Self::pictures(variants)?;
+        let empty = variants.get("empty_transitions").and_then(Value::as_bool) == Some(true);
+        let special_to = proto
+            .get("transitions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("to_tiles")?.as_array())
+            .flatten()
+            .filter_map(|n| n.as_str().map(String::from))
+            .collect();
+        Some(Self {
+            layer,
+            pictures,
+            transition: if empty { None } else { variants.get("transition").and_then(transition) },
+            merges_with: proto.get("transition_merges_with_tile").and_then(Value::as_str).map(String::from),
+            special_to,
+        })
+    }
+
+    fn pictures(variants: &Value) -> Option<TilePictures> {
         if let Some(mb) = variants.get("material_background") {
             let file = mb.get("picture")?.as_str()?;
             let scale = num(mb, "scale").unwrap_or(1.0) as f32;
             let tile_px = (PIXELS_PER_TILE / scale).round() as u32;
-            return Some(Self {
-                layer,
-                pictures: TilePictures::Material(Material {
-                    file: Arc::from(file),
-                    count: num(mb, "count").unwrap_or(1.0).max(1.0) as u32,
-                    // Assumed from the vanilla sheets (512 x 512 pixel pieces at 64 pixels per tile);
-                    // the prototype doesn't say. Checked against the game's screenshots.
-                    block: 8,
-                    tile_px,
-                }),
-            });
+            return Some(TilePictures::Material(Material {
+                file: Arc::from(file),
+                count: num(mb, "count").unwrap_or(1.0).max(1.0) as u32,
+                // Assumed from the vanilla sheets (512 x 512 pixel pieces at 64 pixels per tile);
+                // the prototype doesn't say. Checked against the game's screenshots.
+                block: 8,
+                tile_px,
+            }));
         }
         let mut sizes = Vec::new();
         for m in variants.get("main")?.as_array()? {
@@ -156,6 +342,6 @@ impl TileGraphics {
             return None;
         }
         sizes.sort_by_key(|s| std::cmp::Reverse(s.size));
-        Some(Self { layer, pictures: TilePictures::Main(sizes) })
+        Some(TilePictures::Main(sizes))
     }
 }

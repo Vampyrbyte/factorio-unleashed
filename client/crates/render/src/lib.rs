@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
-pub use sprite_pass::{AtlasRegion, SPRITE_SHADOW, SpriteInstance};
+pub use sprite_pass::{AtlasRegion, SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance};
 pub use wgpu::PresentMode;
 pub use world_pass::BoxInstance;
 

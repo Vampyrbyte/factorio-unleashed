@@ -257,8 +257,10 @@ counters or RNG we can't read, generate our own using the same rules.
   - **Result (2026-11-27): tier 3.** The game's choice can be recovered from
     screenshots (`tools/capture/variants.py`), but it comes from the engine's own
     randomness, which screenshots can't reveal. See "Phase 1 progress".
+  - **Decision (2026-11-28):** the aim is plausible, not the game's exact layout. A
+    simple rule that looks right is enough; no further tuning against screenshots.
 - **Decorative variants:** same question. The positions are readable, but the picture
-  index may not be.
+  index may not be. Same stance: plausible first.
 
 ## Designing for Space Age and arbitrary mods (base game first)
 
@@ -437,13 +439,38 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     - `sand-2`: game 0.31/0.31/0.19/0.19 (small sample: 319 tiles); smallest first
       0.29/0.43/0.24/0.03.
 
+- **Tile placement v2 (2026-11-28):** big pictures are placed by an unaligned row scan
+  over each chunk (sizes smallest first, by position hash and probability), so the
+  aligned-block grid is gone. Pictures stay inside their chunk: crossing chunk edges
+  would make chunks depend on their neighbours' tiles, for a difference nobody would
+  notice. Unit-tested on the CPU; the capture check against the game is still to do.
+
+- **Ground transitions v1 (2026-11-28):** a higher tile spreads
+  onto each lower neighbour as its own picture through a mask piece, plus an overlay
+  piece for concrete and stone path (`variants.transition`).
+  - Sheet layout, read from the mask sheets: white is where the higher tile shows; one
+    row per direction, sides N, E, S, W; inner and outer corners NE, SE, SW, NW; U by its
+    middle side; O has one row. Pieces: 4 sides O, 3 U, 2 adjacent inner corner, 2
+    opposite double side (or two sides), 1 side, plus an outer corner for each corner
+    touched only diagonally.
+  - Skipped: same tile or merged tiles (`transition_merges_with_tile`), equal or lower
+    layer, and tiles in the higher tile's `transitions[].to_tiles` (shorelines,
+    out-of-map: later).
+  - Sprites take an optional mask (`SPRITE_MASKED`, a second atlas region). Chunks
+    rebuild when a neighbouring chunk's tiles change, since transitions reach across
+    the edge.
+  - `asset-report` checks every piece lies inside its sheet (39/52 vanilla tiles have
+    one; none out of bounds). Unit tests cover the piece choice and chunk edges.
+  - **Checked against the game** with `capture.py --scene transitions` (shapes of every
+    piece; the capture mod paints them, with `correct_tiles` on, or the game draws no
+    transitions for them): concrete, refined concrete, stone path and hazard concrete
+    match closely; MAE 12.6 → 9.1. Known difference: across a one-tile gap between two
+    grass tiles the game fills the gap, we leave a slight pinch (two side masks).
+  - Tile placement v2 also checked: natural sand looks like the game's, no grid.
+
 **Next:**
-1. Switch the client's tile placement to the unaligned row scan (smallest size first)
-   over world coordinates, deterministic by position, so pictures can cross chunk edges.
-2. Later: a bigger, cleaner sample (several 4096 px shots of pure sand or grass) to
-   tune the rule until the size shares match.
-3. Then transitions: tile-to-tile edges, shorelines, concrete edges.
-4. Then the rest of Phase 1 (decoratives, entities, camera completion, harness).
+1. Shorelines and out-of-map edges (`transitions`), together with water animation.
+2. Then the rest of Phase 1 (decoratives, entities, camera completion, harness).
 
 ## Phases
 

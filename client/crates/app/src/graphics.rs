@@ -203,6 +203,7 @@ impl Graphics {
                     layer: region.layer,
                     flags: if shadow { SPRITE_SHADOW } else { 0 },
                     tint: layer.tint,
+                    ..Default::default()
                 },
             ));
             drawn = true;

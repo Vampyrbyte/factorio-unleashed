@@ -116,6 +116,13 @@ impl Game {
                     self.terrain_dirty.remove(&key);
                 }
             }
+            // Transitions reach one tile into the neighbours.
+            for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let n = (key.0 + dx, key.1 + dy);
+                if self.world.chunks.get(&n).is_some_and(|c| !c.tiles.is_empty()) {
+                    self.terrain_dirty.insert(n);
+                }
+            }
         }
         self.build_terrain(renderer);
         jump_to
@@ -144,9 +151,16 @@ impl Game {
                 continue;
             };
             self.terrain_scratch.clear();
+            let chunks = &self.world.chunks;
+            let tile_at = |wx: i64, wy: i64| {
+                let n = CHUNK_SIZE as i64;
+                let c = chunks.get(&(wx.div_euclid(n) as i32, wy.div_euclid(n) as i32))?;
+                c.tiles.get((wy.rem_euclid(n) * n + wx.rem_euclid(n)) as usize).copied()
+            };
             let complete = crate::terrain::build_chunk(
                 key,
                 &chunk.tiles,
+                &tile_at,
                 &self.world.tile_protos,
                 &db,
                 &mut |rect| g.tile_region(rect),

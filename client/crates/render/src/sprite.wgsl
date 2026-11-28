@@ -14,6 +14,7 @@ struct Camera {
 @group(1) @binding(1) var atlas_sampler: sampler;
 
 const FLAG_SHADOW: u32 = 1u;
+const FLAG_MASKED: u32 = 2u;
 
 fn corner(i: u32) -> vec2<f32> {
     var c = array<vec2<f32>, 6>(
@@ -29,6 +30,8 @@ struct Out {
     @location(1) @interpolate(flat) layer: u32,
     @location(2) @interpolate(flat) flags: u32,
     @location(3) tint: vec4<f32>,
+    @location(4) mask_uv: vec2<f32>,
+    @location(5) @interpolate(flat) mask_layer: u32,
 }
 
 @vertex
@@ -42,6 +45,9 @@ fn vs_main(
     @location(5) layer: u32,
     @location(6) flags: u32,
     @location(7) tint: vec4<f32>,
+    @location(8) mask_uv_min: vec2<f32>,
+    @location(9) mask_uv_max: vec2<f32>,
+    @location(10) mask_layer: u32,
 ) -> Out {
     let c = corner(vi);
     let rel = vec2<f32>(tile - cam.tile) + offset + c * size - cam.frac;
@@ -52,12 +58,19 @@ fn vs_main(
     out.layer = layer;
     out.flags = flags;
     out.tint = tint;
+    out.mask_uv = mix(mask_uv_min, mask_uv_max, c);
+    out.mask_layer = mask_layer;
     return out;
 }
 
 @fragment
 fn fs_main(in: Out) -> @location(0) vec4<f32> {
-    let texel = textureSample(atlas, atlas_sampler, in.uv, in.layer);
+    var texel = textureSample(atlas, atlas_sampler, in.uv, in.layer);
+    // Sampled unconditionally: textureSample must stay in uniform control flow.
+    let mask = textureSample(atlas, atlas_sampler, in.mask_uv, in.mask_layer).r;
+    if ((in.flags & FLAG_MASKED) != 0u) {
+        texel.a *= mask;
+    }
     if ((in.flags & FLAG_SHADOW) != 0u) {
         // Shadows: darkening only, by the sprite's coverage. (Placeholder: Factorio composites all
         // shadows in a buffer of their own first, so overlapping shadows don't darken twice.)

@@ -13,7 +13,9 @@ use serde_json::Value;
 pub use graphics::{EntityGraphics, Layer, LayerKind, RenderLayer, Selector, SpriteRect};
 pub use install::{Install, cache_dir, ensure_dump, load_dump};
 pub use loader::{Loaded, Pixels, SpriteLoader};
-pub use tiles::{MainPictures, Material, TileGraphics, TilePictures};
+pub use tiles::{
+    MainPictures, Material, Piece, PieceKind, PieceSet, TileGraphics, TilePictures, Transition, pick_weighted,
+};
 
 /// Every entity and tile prototype's graphics, by prototype name.
 #[derive(Default)]
