@@ -22,7 +22,8 @@ first, so the build is shared and fast.
 "Fluids and power"). `EntityRecord.extra` is `Option<serde_json::Value>`
 (`client/crates/protocol/src/messages.rs`). Read `client/crates/world/src/lib.rs`.
 
-**Files:** `client/crates/world/src/lib.rs` only.
+**Files:** `client/crates/world/src/lib.rs`; `client/crates/world/Cargo.toml` (`serde_json.workspace = true`
+under `[dev-dependencies]`, for the tests' `json!`).
 
 **Interfaces:**
 ```rust
@@ -110,7 +111,8 @@ pub fn facing_dir16(facing: usize, count: usize) -> u8;
    `[f32; 2]` offsets converted to `f64`), and the same for `b`. Look up each pole's facing in
    `facings`, using 0 if it's missing. Sort the result by `(unit a, unit b)` so the output is
    stable.
-4. `facing_dir16`: `((facing * 16) / count.max(1)) as u8`.
+4. `facing_dir16`: `(facing as f64 * 16.0 / count.max(1) as f64).round() as u8` (rounded, not floored:
+   flooring loses a step for counts above 8).
 5. Doc comments on the module and on each public item. Use a `HashMap<u64, usize>` from unit
    to index in `poles` for lookups.
 
