@@ -32,6 +32,10 @@ pub struct Graphics {
     resolved: HashMap<(Arc<str>, Selector), Resolved>,
 }
 
+/// The colour runtime-tinted layers (turret and vehicle masks) take: Factorio's default player
+/// colour, until the bridge sends the owner's.
+const PLAYER_COLOUR: [f32; 4] = [0.869, 0.5, 0.13, 1.0];
+
 /// How high an inserter's arm joins its platform, and how high its hand is held, in tiles (drawn as
 /// an upward offset; tuned against the game's screenshots).
 const ARM_BASE_HEIGHT: f64 = 0.2;
@@ -268,6 +272,7 @@ impl Graphics {
             let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
             let tint = match leaf_tint {
                 Some(c) if layer.leaves => std::array::from_fn(|k| layer.tint[k] * c[k]),
+                _ if layer.runtime_tint => std::array::from_fn(|k| layer.tint[k] * PLAYER_COLOUR[k]),
                 _ => layer.tint,
             };
             let key = (pass(shadow), render_layer, e.y, e.x, i as u16);

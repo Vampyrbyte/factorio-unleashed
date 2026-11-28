@@ -46,7 +46,7 @@ pub struct Layer {
     pub kind: LayerKind,
     pub tint: [f32; 4],
     pub additive: bool,
-    /// Tinted at runtime by the owner's colour (player, train...). Not applied yet.
+    /// Tinted at runtime by the owner's colour (player, train...).
     pub runtime_tint: bool,
     /// A tree's leaves: tinted by one of the prototype's `colors` ([`EntityGraphics::colors`]).
     pub leaves: bool,
@@ -128,6 +128,10 @@ pub struct EntityGraphics {
     pub colors: Vec<[f32; 4]>,
     /// Inserters: the arm and hand, drawn from the platform to the hand.
     pub inserter: Option<InserterArm>,
+    /// The graphics set's working visualisations; the always-drawn ones are drawn idle too.
+    visualisations: Vec<Value>,
+    /// Further parts drawn on top of the main picture (see `type_parts`).
+    parts: Vec<Value>,
 }
 
 /// An inserter's arm pictures (one layer each, shadows apart) and where its hand rests.
@@ -252,8 +256,21 @@ fn type_keys(kind: &str) -> Option<&'static [&'static str]> {
         "lamp" => &["picture_off"],
         "rocket-silo" => &["base_day_sprite"],
         "character" => &["animations"],
+        "ammo-turret" | "electric-turret" | "fluid-turret" => {
+            &["graphics_set.base_visualisation.animation", "base_picture", "folded_animation"]
+        }
         _ => return None,
     })
+}
+
+/// Further keys drawn on top of the main picture, for types whose picture comes in parts.
+fn type_parts(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "roboport" => &["base_patch", "base_animation", "door_animation_down", "door_animation_up"],
+        // The gun on its base, raised as the game shows an idle turret.
+        "ammo-turret" | "electric-turret" | "fluid-turret" => &["prepared_animation"],
+        _ => &[],
+    }
 }
 
 fn get_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
@@ -280,7 +297,14 @@ impl EntityGraphics {
                 .unwrap_or_default();
             let belt = (kind == "transport-belt").then(|| proto.get("belt_animation_set").cloned()).flatten();
             let inserter = (kind == "inserter").then(|| InserterArm::from_prototype(proto)).flatten();
-            let g = Self { source: source.clone(), key, belt, render_layer, colors, inserter };
+            let visualisations = proto
+                .get("graphics_set")
+                .and_then(|g| g.get("working_visualisations"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let parts = type_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
+            let g = Self { source: source.clone(), key, belt, render_layer, colors, inserter, visualisations, parts };
             let mut probe = Vec::new();
             if g.resolve(Selector::default(), &mut probe) && probe.iter().any(|l| l.kind != LayerKind::Light) {
                 return Some(g);
@@ -299,7 +323,30 @@ impl EntityGraphics {
                 out,
             );
         }
-        resolve(&self.source, sel, out)
+        let any = resolve(&self.source, sel, out);
+        for p in &self.parts {
+            resolve(p, sel, out);
+        }
+        resolve_visualisations(&self.visualisations, sel, out);
+        any
+    }
+}
+
+/// Whether an animation element or working visualisation is drawn even when idle.
+fn always_drawn(v: &Value) -> bool {
+    v.get("always_draw").and_then(Value::as_bool) == Some(true)
+}
+
+/// The always-drawn working visualisations' animations for a direction (`<dir>_animation`, else
+/// `animation`), appended to `out`.
+fn resolve_visualisations(list: &[Value], sel: Selector, out: &mut Vec<Layer>) {
+    let dir = DIR_NAMES[dir4(sel.dir16) as usize];
+    // Status lights are tinted by the machine's state, which isn't known yet: left out.
+    let status = |v: &Value| v.get("apply_tint").and_then(Value::as_str) == Some("status");
+    for v in list.iter().filter(|v| always_drawn(v) && !status(v)) {
+        if let Some(a) = v.get(format!("{dir}_animation")).or_else(|| v.get("animation")) {
+            resolve(a, sel, out);
+        }
     }
 }
 
@@ -342,6 +389,15 @@ fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
         Value::Array(items) => {
             if items.is_empty() {
                 return false;
+            }
+            // A list of animation elements (beacons' `animation_list`): each one that's always
+            // drawn, not one of them as a variation.
+            if items.iter().all(|i| i.get("animation").is_some()) {
+                let mut any = false;
+                for i in items.iter().filter(|i| always_drawn(i)) {
+                    any |= resolve(&i["animation"], sel, out);
+                }
+                return any;
             }
             resolve(&items[sel.variation as usize % items.len()], sel, out)
         }
