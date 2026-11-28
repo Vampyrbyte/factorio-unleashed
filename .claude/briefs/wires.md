@@ -8,7 +8,7 @@ from the game's wire pictures. Branch `wires` already has the assets side
 **Order:** W1, W2, W3 and W5 are independent and touch different files, so they can run in
 parallel, each on its own branch from `wires`. W4 needs all of them merged into `wires` first.
 
-Running cargo in a worktree: `export CARGO_TARGET_DIR=/home/jim/repos/Factorio-Unleashed/client/target`
+Running cargo in a worktree: `export CARGO_TARGET_DIR=<main checkout>/client/target`
 first, so the build is shared and fast.
 
 ---
