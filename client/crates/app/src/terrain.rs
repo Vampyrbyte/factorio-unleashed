@@ -118,12 +118,19 @@ fn pieces(sides: u8, corners: u8, has_double: bool, out: &mut Vec<(PieceKind, u3
     }
 }
 
+/// Where water goes when the water effect draws it: its tiles, and the shoreline effect maps it
+/// reads (sprites, drawn into the water mask).
+pub struct WaterOut<'a> {
+    pub tiles: &'a mut Vec<WaterTile>,
+    pub effects: &'a mut Vec<SpriteInstance>,
+}
+
 /// Builds chunk `key`'s terrain from its tile ids (row by row). `tile_at` gives tiles outside the
 /// chunk (by world position) for transitions across its edges. `region` gives a picture's place in
 /// the atlas, asking for it when it's new. Instances are appended to `out` in drawing order (by tile
 /// layer, transitions after the tiles of their layer). With `water`, tiles drawn by the water
-/// effect go there instead of being drawn as pictures. Returns false while some picture is still
-/// loading.
+/// effect go there instead of being drawn as pictures, with the shorelines' effect maps. Returns
+/// false while some picture is still loading.
 #[allow(clippy::too_many_arguments)]
 pub fn build_chunk(
     key: (i32, i32),
@@ -133,7 +140,7 @@ pub fn build_chunk(
     db: &GraphicsDb,
     region: &mut dyn FnMut(&SpriteRect) -> TileRegion,
     out: &mut Vec<SpriteInstance>,
-    water: Option<&mut Vec<WaterTile>>,
+    water: Option<WaterOut>,
 ) -> bool {
     if tiles.len() != N * N {
         return true;
@@ -146,7 +153,9 @@ pub fn build_chunk(
         tiles.iter().map(|id| protos.get(id).and_then(|p| db.tiles.get(&p.name))).collect();
 
     let mut covered = [false; N * N];
-    if let Some(w) = water {
+    let mut effects = None;
+    if let Some(WaterOut { tiles: w, effects: e }) = water {
+        effects = Some(e);
         for (i, g) in graphics.iter().enumerate() {
             if let Some(g) = g.filter(|g| water_effect(g)) {
                 covered[i] = true;
@@ -298,6 +307,12 @@ pub fn build_chunk(
                     s.mask_uv_max = m.uv_max;
                     s.mask_layer = m.layer;
                     placed.push((c.g.layer * 4 + 1, s));
+                    if let Some(map) = tr.effect_map.as_ref().and_then(|o| o.get(kind))
+                        && let Some(e) = effects.as_deref_mut()
+                        && let Some(r) = ready(&map.rect(row, variant), &mut complete)
+                    {
+                        e.push(instance(r, wx, wy, 1, map.tile_height));
+                    }
                     let Some(overlay) = tr.overlay.as_ref().and_then(|o| o.get(kind)) else { continue };
                     if let Some(r) = ready(&overlay.rect(row, variant), &mut complete) {
                         placed.push((c.g.layer * 4 + 2, instance(r, wx, wy, 1, overlay.tile_height)));
@@ -433,6 +448,7 @@ mod tests {
                 ],
             },
             overlay: None,
+            effect_map: None,
             weights: Default::default(),
         });
         let mut db = GraphicsDb::default();

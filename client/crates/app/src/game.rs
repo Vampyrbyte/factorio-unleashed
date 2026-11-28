@@ -36,6 +36,7 @@ pub struct Game {
     terrain_db: bool,
     terrain_scratch: Vec<SpriteInstance>,
     water_scratch: Vec<WaterTile>,
+    effect_scratch: Vec<SpriteInstance>,
     /// Whether turning on the water shader was tried for the current graphics database.
     water_tried: bool,
     /// Animation time: an estimate of the game tick, advanced at 60 per second between frames and
@@ -65,6 +66,7 @@ impl Game {
             terrain_db: false,
             terrain_scratch: Vec::new(),
             water_scratch: Vec::new(),
+            effect_scratch: Vec::new(),
             water_tried: false,
             clock: None,
             oldest_applied: None,
@@ -182,7 +184,11 @@ impl Game {
             };
             self.terrain_scratch.clear();
             self.water_scratch.clear();
-            let water = renderer.water_enabled().then_some(&mut self.water_scratch);
+            self.effect_scratch.clear();
+            let water = renderer.water_enabled().then_some(crate::terrain::WaterOut {
+                tiles: &mut self.water_scratch,
+                effects: &mut self.effect_scratch,
+            });
             let chunks = &self.world.chunks;
             let tile_at = |wx: i64, wy: i64| {
                 let n = CHUNK_SIZE as i64;
@@ -200,7 +206,7 @@ impl Game {
                 water,
             );
             renderer.set_chunk_terrain(key, &self.terrain_scratch);
-            renderer.set_chunk_water(key, &self.water_scratch);
+            renderer.set_chunk_water(key, &self.water_scratch, &self.effect_scratch);
             if complete {
                 self.terrain_dirty.remove(&key);
             }

@@ -171,6 +171,8 @@ impl PieceSet {
 pub struct Transition {
     pub mask: PieceSet,
     pub overlay: Option<PieceSet>,
+    /// Shorelines: what the water effect reads there (`effect_map`), drawn like the overlay.
+    pub effect_map: Option<PieceSet>,
     /// Relative variant weights per kind; empty for equal.
     pub weights: [Vec<f32>; 6],
 }
@@ -240,17 +242,17 @@ impl TileEffect {
     }
 
     /// The parameters as uniforms, by the shader's naming: `snake_case` fields become `camelCase`;
-    /// colours (`*color*`) become RGBA 0-1; a pair of numbers gives its first (the far-zoom value,
-    /// next to a `near_zoom`); tables and texture lists are left out.
+    /// colours (`*color*`) become RGBA 0-1, their RGB times a `<name>_multiplier` field when there
+    /// is one; a pair of numbers gives its first (the far-zoom value, next to a `near_zoom`); tables
+    /// and texture lists are left out.
     pub fn uniforms(&self) -> Vec<(String, Vec<f64>)> {
         let Some(o) = self.params.as_object() else { return Vec::new() };
         let mut out = Vec::new();
         for (k, v) in o {
-            let values = if k.contains("color") {
-                match colour(Some(v)) {
-                    Some(c) => c.iter().map(|x| *x as f64).collect(),
-                    None => continue,
-                }
+            let values = if k.contains("color") && !k.ends_with("_multiplier") {
+                let Some(c) = colour(Some(v)) else { continue };
+                let m = o.get(&format!("{k}_multiplier")).and_then(Value::as_f64).unwrap_or(1.0);
+                vec![c[0] as f64 * m, c[1] as f64 * m, c[2] as f64 * m, c[3] as f64]
             } else {
                 match v {
                     Value::Number(n) => vec![n.as_f64().unwrap_or(0.0)],
@@ -363,7 +365,7 @@ fn transition(tr: &Value) -> Option<Transition> {
             .map(|w| w.iter().filter_map(Value::as_f64).map(|x| x as f32).collect())
             .unwrap_or_default()
     });
-    Some(Transition { mask, overlay: piece_set(tr, "overlay"), weights })
+    Some(Transition { mask, overlay: piece_set(tr, "overlay"), effect_map: piece_set(tr, "effect_map"), weights })
 }
 
 fn num(v: &Value, key: &str) -> Option<f64> {

@@ -62,6 +62,7 @@ def parse_args():
     ap.add_argument("--game-only", action="store_true", help="only the game's screenshot: no client, no diff")
     ap.add_argument("--scene", choices=["transitions", "water"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
+    ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
     ap.add_argument("--water-tick", type=int, default=0, help="the game screenshot's water animation tick (default 0)")
     ap.add_argument("--seed", type=int, default=20261127, help="map seed of the default map (default 20261127)")
     return ap.parse_args()
@@ -233,7 +234,7 @@ def request(args, msg, answers):
 
 
 def paint_scene(args):
-    x, y = (float(v) for v in args.at.split(","))
+    x, y = (float(v) for v in (args.scene_at or args.at).split(","))
     reply = request(args, {"t": "scene", "id": 2, "name": args.scene, "x": x, "y": y},
                     ("scene_done", "scene_error"))
     if reply["t"] == "scene_error":

@@ -1,17 +1,19 @@
-//! Water drawn by the game's own water shader (a [`GameProgram`]), per chunk, before the terrain
-//! sprites so shorelines and land edges cover it.
+//! Water drawn by the game's own water shader (a [`GameProgram`]), per chunk, over the terrain:
+//! near shores it turns see-through (by the water mask), showing the land's edges beneath, as in
+//! the game.
 //!
 //! What the engine feeds the shader was worked out by experiment against the game's screenshots
 //! (`game-shader-probe`, PLAN.md "Water"): one quad per water tile, `position` in world tiles
 //! (`vsConstants.projection` maps them to the screen), `uv` the world position over 16 tiles, `color`
 //! the tile's `effect_color`, both `masks` pointing at a full-coverage entry, and `time` the game
-//! tick times the effect's `tick_scale`. The effect's parameters are set as uniforms by name.
+//! tick times the effect's `tick_scale`. The effect's parameters are set as uniforms by name. The
+//! shorelines' effect maps are drawn into a frame-sized water mask the shader reads per pixel.
 
 use std::collections::HashMap;
 
 use anyhow::Result;
 use glam::DVec2;
-use unleashed_assets::shaders::Compiled;
+use unleashed_assets::shaders::{BindingKind, Compiled};
 
 use crate::game_shader::GameProgram;
 
@@ -34,9 +36,19 @@ pub struct WaterEffect<'a> {
     pub noise: (u32, u32, &'a [u8]),
 }
 
+/// The shader's screen-space input that the shoreline effect maps are drawn into (found by
+/// experiment: green cuts the water away towards land, blue deepens it).
+const WATER_MASK: &str = "waterMaskTexture";
+
 pub(crate) struct WaterPass {
     program: GameProgram,
-    bind: wgpu::BindGroup,
+    /// Set by [`WaterPass::set_water_mask`].
+    bind: Option<wgpu::BindGroup>,
+    bindings: Vec<(String, BindingKind)>,
+    noise_view: wgpu::TextureView,
+    white_view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    table: wgpu::Buffer,
     tick_scale: f64,
     chunks: HashMap<(i32, i32), (wgpu::Buffer, u32)>,
     /// The fragment outputs: only location 0 is drawn into.
@@ -141,27 +153,59 @@ impl WaterPass {
             mapped_at_creation: false,
         });
         queue.write_buffer(&table, 0, bytemuck::cast_slice(&[0.0f32, 0.0, 1.0, 1.0]));
+        let bindings: Vec<(String, BindingKind)> = vert
+            .interface
+            .bindings
+            .iter()
+            .chain(&frag.interface.bindings)
+            .map(|b| (b.name.clone(), b.kind.clone()))
+            .collect();
+        Ok(Self {
+            program,
+            bind: None,
+            bindings,
+            noise_view,
+            white_view,
+            sampler,
+            table,
+            tick_scale: effect.tick_scale,
+            chunks: HashMap::new(),
+            outputs: outputs.len(),
+        })
+    }
+
+    /// Binds everything, with `water_mask` (the frame-sized effect-map target, through a non-sRGB
+    /// view) as the shader's water mask. Again whenever that target is recreated.
+    pub(crate) fn set_water_mask(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        water_mask: &wgpu::TextureView,
+    ) -> Result<()> {
         let mut textures = HashMap::new();
         let mut samplers = HashMap::new();
         let mut buffers = HashMap::new();
-        for b in vert.interface.bindings.iter().chain(&frag.interface.bindings) {
-            use unleashed_assets::shaders::BindingKind::*;
-            match &b.kind {
-                Texture { .. } => {
-                    let v = if b.name.contains("oise") { &noise_view } else { &white_view };
-                    textures.insert(b.name.as_str(), v);
+        for (name, kind) in &self.bindings {
+            match kind {
+                BindingKind::Texture { .. } => {
+                    let v = match name.as_str() {
+                        WATER_MASK => water_mask,
+                        n if n.contains("Noise") => &self.noise_view,
+                        _ => &self.white_view,
+                    };
+                    textures.insert(name.as_str(), v);
                 }
-                Sampler { .. } => {
-                    samplers.insert(b.name.as_str(), &sampler);
+                BindingKind::Sampler { .. } => {
+                    samplers.insert(name.as_str(), &self.sampler);
                 }
-                TexelBuffer { .. } => {
-                    buffers.insert(b.name.as_str(), &table);
+                BindingKind::TexelBuffer { .. } => {
+                    buffers.insert(name.as_str(), &self.table);
                 }
-                UniformBlock { .. } => {}
+                BindingKind::UniformBlock { .. } => {}
             }
         }
-        let bind = program.bind_group(device, queue, &textures, &samplers, &buffers)?;
-        Ok(Self { program, bind, tick_scale: effect.tick_scale, chunks: HashMap::new(), outputs: outputs.len() })
+        self.bind = Some(self.program.bind_group(device, queue, &textures, &samplers, &buffers)?);
+        Ok(())
     }
 
     pub(crate) fn set_chunk(
@@ -237,8 +281,9 @@ impl WaterPass {
 
     /// Draws the chunks in the given chunk ranges.
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, xs: (i32, i32), ys: (i32, i32)) {
+        let Some(bind) = &self.bind else { return };
         pass.set_pipeline(self.program.pipeline());
-        pass.set_bind_group(0, &self.bind, &[]);
+        pass.set_bind_group(0, bind, &[]);
         for (key, (buffer, count)) in &self.chunks {
             if (xs.0..=xs.1).contains(&key.0) && (ys.0..=ys.1).contains(&key.1) {
                 pass.set_vertex_buffer(0, buffer.slice(..));

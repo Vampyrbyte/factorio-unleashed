@@ -88,7 +88,14 @@ pub(crate) struct SpritePass {
     count: u32,
     /// Each chunk's terrain instances, by chunk position.
     chunks: HashMap<(i32, i32), (wgpu::Buffer, u32)>,
+    effect_pipeline: wgpu::RenderPipeline,
+    /// Each chunk's shoreline effect maps, drawn into the water mask.
+    effects: HashMap<(i32, i32), (wgpu::Buffer, u32)>,
 }
+
+/// The water mask's format: sRGB, so effect maps sampled (decoded) from the sRGB atlas are stored
+/// as their original values; the water shader reads it through a non-sRGB view.
+pub(crate) const WATER_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
 impl SpritePass {
     pub(crate) fn new(
@@ -137,35 +144,46 @@ impl SpritePass {
             4 => Float32x2, 5 => Uint32, 6 => Uint32, 7 => Float32x4,
             8 => Float32x2, 9 => Float32x2, 10 => Uint32
         ];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sprites"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<SpriteInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &attrs,
-                })],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_pipeline = |label: &str, format: wgpu::TextureFormat, blend: wgpu::BlendState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<SpriteInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &attrs,
+                    })],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make_pipeline("sprites", format, wgpu::BlendState::ALPHA_BLENDING);
+        // Effect maps into the water mask: the strongest value wins where pieces overlap.
+        let max = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Max,
+        };
+        let effect_pipeline =
+            make_pipeline("effect maps", WATER_MASK_FORMAT, wgpu::BlendState { color: max, alpha: max });
         let max_layers = device.limits().max_texture_array_layers;
         let texture = Self::make_texture(device, 2);
         let bind_group = Self::make_bind_group(device, &layout, &texture, &sampler);
@@ -186,6 +204,8 @@ impl SpritePass {
             instances,
             count: 0,
             chunks: HashMap::new(),
+            effect_pipeline,
+            effects: HashMap::new(),
         }
     }
 
@@ -197,32 +217,49 @@ impl SpritePass {
         chunk: (i32, i32),
         instances: &[SpriteInstance],
     ) {
-        if instances.is_empty() {
-            self.chunks.remove(&chunk);
-            return;
+        upload_chunk(&mut self.chunks, device, queue, chunk, instances);
+    }
+
+    /// Replaces a chunk's shoreline effect maps (an empty list removes them).
+    pub(crate) fn set_chunk_effects(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        chunk: (i32, i32),
+        instances: &[SpriteInstance],
+    ) {
+        upload_chunk(&mut self.effects, device, queue, chunk, instances);
+    }
+
+    /// Draws the effect maps of the chunks in `x` and `y` (into the water mask).
+    pub(crate) fn draw_effect_chunks(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: &wgpu::BindGroup,
+        x: (i32, i32),
+        y: (i32, i32),
+    ) {
+        pass.set_pipeline(&self.effect_pipeline);
+        pass.set_bind_group(0, camera, &[]);
+        pass.set_bind_group(1, &self.bind_group, &[]);
+        for cy in y.0..=y.1 {
+            for cx in x.0..=x.1 {
+                if let Some((buffer, count)) = self.effects.get(&(cx, cy)) {
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..6, 0..*count);
+                }
+            }
         }
-        let bytes: &[u8] = bytemuck::cast_slice(instances);
-        let reuse = self.chunks.get(&chunk).is_some_and(|(b, _)| b.size() >= bytes.len() as u64);
-        if !reuse {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("chunk terrain"),
-                size: (bytes.len() as u64).next_power_of_two(),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.chunks.insert(chunk, (buffer, 0));
-        }
-        let entry = self.chunks.get_mut(&chunk).expect("just inserted");
-        queue.write_buffer(&entry.0, 0, bytes);
-        entry.1 = instances.len() as u32;
     }
 
     pub(crate) fn remove_chunk(&mut self, chunk: (i32, i32)) {
         self.chunks.remove(&chunk);
+        self.effects.remove(&chunk);
     }
 
     pub(crate) fn clear_chunks(&mut self) {
         self.chunks.clear();
+        self.effects.clear();
     }
 
     /// Draws the terrain of the chunks in `x` and `y` (inclusive ranges of chunk positions).
@@ -382,4 +419,33 @@ impl SpritePass {
         pass.set_vertex_buffer(0, self.instances.slice(..));
         pass.draw(0..6, 0..self.count);
     }
+}
+
+/// Replaces one chunk's instance buffer in `chunks` (an empty list removes it), reusing the buffer
+/// when it's big enough.
+fn upload_chunk(
+    chunks: &mut HashMap<(i32, i32), (wgpu::Buffer, u32)>,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    chunk: (i32, i32),
+    instances: &[SpriteInstance],
+) {
+    if instances.is_empty() {
+        chunks.remove(&chunk);
+        return;
+    }
+    let bytes: &[u8] = bytemuck::cast_slice(instances);
+    let reuse = chunks.get(&chunk).is_some_and(|(b, _)| b.size() >= bytes.len() as u64);
+    if !reuse {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chunk instances"),
+            size: (bytes.len() as u64).next_power_of_two(),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        chunks.insert(chunk, (buffer, 0));
+    }
+    let entry = chunks.get_mut(&chunk).expect("just inserted");
+    queue.write_buffer(&entry.0, 0, bytes);
+    entry.1 = instances.len() as u32;
 }

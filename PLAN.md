@@ -500,11 +500,20 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
   - Drawn in its own pass through a non-sRGB view (the shader writes display values),
     after the map colours and before the terrain, so shores and edges cover it. Time runs
     at display rate from a clock eased towards the received ticks.
-  - Open water against the game: mean colour within 1 level, MAE 5.1. Missing: the
-    shoreline foam rim (the effect maps, through the masks).
+  - Open water against the game: mean colour within 1 level, MAE 5.1.
+- **Shorelines on the water shader (2026-11-28, probe-checked; capture check pending):**
+  - The shader's `waterMaskTexture` is read per screen pixel. By experiment: green makes
+    the water see-through (towards land), blue a foam band. The land tiles' shore
+    `effect_map` pieces (green at the land edge fading out, blue in a band offshore) are
+    drawn into a frame-sized water mask (sRGB target, max blending; read back through a
+    non-sRGB view), placed like the shore overlays.
+  - So the water is drawn over the terrain: near shores the land's edge pieces show
+    through it, as in the game (drawn first, our shores showed the dark map colour).
+  - Foam is white when `foamColor` is the colour's RGB times `foam_color_multiplier`
+    (a `<name>_multiplier` field is applied to its colour generically).
 
 **Next:**
-1. Shoreline foam: feed the shore effect maps through the water shader's masks.
+1. Capture check of the shorelines (water over terrain, foam), then commit to it.
 2. Then the rest of Phase 1 (decoratives, entities, camera completion, harness).
 
 ## Phases

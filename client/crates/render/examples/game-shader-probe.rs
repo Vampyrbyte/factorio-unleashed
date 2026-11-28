@@ -2,11 +2,13 @@
 //! line, and writes the result: for working out what the engine feeds a shader, by experiment.
 //!
 //! Usage: game-shader-probe STEM OUT.png [--size N] [--set member=v,v,...]... [--vertex attr=v,v;v,v;v,v;v,v]...
-//!     [--texture name=__mod__/path.png | name=white | name=black] [--buffer name=v,v,v,v;...]
+//!     [--texture name=__mod__/path.png | name=white | name=black | name=fill:r,g,b,a]
+//!     [--buffer name=v,v,v,v;...]
 //!
 //! The quad's corners are (0,0), (N,0), (0,N), (N,N) in `position` unless --vertex gives them
 //! (four `;`-separated values, in that corner order); `vsConstants.projection` defaults to pixels
-//! to clip space. Unbound textures are white, unbound buffers one (0,0,1,1) entry.
+//! to clip space. Unbound textures are white (1x1), unbound buffers one (0,0,1,1) entry; `fill`
+//! makes a texture the probe's size.
 
 use std::collections::HashMap;
 
@@ -76,8 +78,21 @@ fn main() -> Result<()> {
         Ok(match spec {
             "white" | "" => (1, 1, vec![255; 4]),
             "black" => (1, 1, vec![0, 0, 0, 255]),
+            // fill:r,g,b,a (0-255): the probe's size, one colour.
+            fill if fill.starts_with("fill:") => {
+                let c: Vec<u8> = floats(&fill[5..]).iter().map(|v| *v as u8).collect();
+                let px = [
+                    c.first().copied().unwrap_or(0),
+                    c.get(1).copied().unwrap_or(0),
+                    c.get(2).copied().unwrap_or(0),
+                    c.get(3).copied().unwrap_or(255),
+                ];
+                (size, size, px.repeat((size * size) as usize))
+            }
             path => {
-                let img = image::open(install.resolve(path)?)?.to_rgba8();
+                // A game path (`__mod__/...`) or a file on disk.
+                let file = if path.starts_with("__") { install.resolve(path)? } else { path.into() };
+                let img = image::open(file)?.to_rgba8();
                 (img.width(), img.height(), img.into_raw())
             }
         })
