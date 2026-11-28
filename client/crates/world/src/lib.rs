@@ -33,11 +33,21 @@ pub struct Entity {
     pub x: i64,
     pub y: i64,
     pub dir: u8,
+    /// Unit numbers at the other end of its copper wires (`extra.w`), empty without any.
+    pub copper: Vec<u64>,
 }
 
 impl From<&EntityRecord> for Entity {
     fn from(r: &EntityRecord) -> Self {
-        Self { unit: r.unit, proto: r.proto, x: r.x, y: r.y, dir: r.dir }
+        // Entries that aren't unit numbers are skipped.
+        let copper = r
+            .extra
+            .as_ref()
+            .and_then(|e| e.get("w"))
+            .and_then(|w| w.as_array())
+            .map(|w| w.iter().filter_map(|u| u.as_u64()).collect())
+            .unwrap_or_default();
+        Self { unit: r.unit, proto: r.proto, x: r.x, y: r.y, dir: r.dir, copper }
     }
 }
 
@@ -187,5 +197,43 @@ impl World {
 
     pub fn tile_colour(&self, id: u32) -> [u8; 3] {
         self.tile_protos.get(&id).map_or([255, 0, 255], |t| t.map_colour)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn record(extra: Option<serde_json::Value>) -> EntityRecord {
+        EntityRecord { unit: 1, proto: 2, x: 0, y: 0, dir: 0, extra }
+    }
+
+    #[test]
+    fn copper_wires_come_from_extra_w() {
+        let e = Entity::from(&record(Some(json!({"w": [5, 9]}))));
+        assert_eq!(e.copper, vec![5, 9]);
+    }
+
+    #[test]
+    fn no_extra_means_no_copper_wires() {
+        assert!(Entity::from(&record(None)).copper.is_empty());
+    }
+
+    #[test]
+    fn extra_without_w_means_no_copper_wires() {
+        assert!(Entity::from(&record(Some(json!({"q": "rare"})))).copper.is_empty());
+    }
+
+    #[test]
+    fn w_that_is_not_an_array_means_no_copper_wires() {
+        assert!(Entity::from(&record(Some(json!({"w": "x"})))).copper.is_empty());
+    }
+
+    #[test]
+    fn entries_that_are_not_unit_numbers_are_skipped() {
+        let e = Entity::from(&record(Some(json!({"w": [5, "x", 7]}))));
+        assert_eq!(e.copper, vec![5, 7]);
     }
 }

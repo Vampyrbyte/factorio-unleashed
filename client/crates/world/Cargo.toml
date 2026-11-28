@@ -8,3 +8,6 @@ repository.workspace = true
 [dependencies]
 unleashed-protocol = { path = "../protocol" }
 log.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
