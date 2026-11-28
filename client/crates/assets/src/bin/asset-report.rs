@@ -136,10 +136,11 @@ fn shader_report(install: &Install) -> Result<()> {
         let mut outputs = None;
         if *vert {
             total += 1;
-            match shaders.stage(stem, ShaderStage::Vertex, None) {
+            match shaders.stage(stem, ShaderStage::Vertex, None, 0) {
                 Ok(v) => {
                     ok += 1;
-                    outputs = Some(v.interface.outputs);
+                    let after = v.interface.bindings.iter().map(|b| b.binding + 1).max().unwrap_or(0);
+                    outputs = Some((v.interface.outputs, after));
                 }
                 Err(e) => failures.entry(reason(&e)).or_default().push(format!("{stem}.vert")),
             }
@@ -147,7 +148,11 @@ fn shader_report(install: &Install) -> Result<()> {
         if *frag {
             total += 1;
             // Paired with the same-named vertex shader when there is one that compiled.
-            match shaders.stage(stem, ShaderStage::Fragment, outputs.as_deref()) {
+            let (varyings, after) = match &outputs {
+                Some((o, after)) => (Some(o.as_slice()), *after),
+                None => (None, 0),
+            };
+            match shaders.stage(stem, ShaderStage::Fragment, varyings, after) {
                 Ok(_) => ok += 1,
                 Err(e) => failures.entry(reason(&e)).or_default().push(format!("{stem}.frag")),
             }

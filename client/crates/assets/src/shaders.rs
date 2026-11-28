@@ -273,13 +273,19 @@ fn words(t: &[Token], s: usize, e: usize) -> Vec<(usize, &str)> {
 }
 
 /// Converts one stage. For a fragment shader, `varyings` (the vertex stage's outputs, by name) fixes
-/// its inputs' locations to match.
-pub fn convert(src: &str, stage: ShaderStage, varyings: Option<&[(String, String, u32)]>) -> Result<Converted> {
+/// its inputs' locations to match. Bindings are numbered from `first_binding`, so the two stages of
+/// a pipeline don't collide.
+pub fn convert(
+    src: &str,
+    stage: ShaderStage,
+    varyings: Option<&[(String, String, u32)]>,
+    first_binding: u32,
+) -> Result<Converted> {
     let t = tokenize(src);
     let mut iface = Interface::default();
     // Replacement text per token index (None: drop it).
     let mut repl: HashMap<usize, Option<String>> = HashMap::new();
-    let mut binding = 0u32;
+    let mut binding = first_binding;
     let mut next_binding = || {
         binding += 1;
         binding - 1
@@ -612,8 +618,9 @@ impl GameShaders {
     /// A vertex and fragment shader pair by file stem (e.g. `tiles-water-effect`); the fragment
     /// inputs follow the vertex outputs.
     pub fn pair(&self, vert: &str, frag: &str) -> Result<(Compiled, Compiled)> {
-        let v = self.stage(vert, ShaderStage::Vertex, None)?;
-        let f = self.stage(frag, ShaderStage::Fragment, Some(&v.interface.outputs))?;
+        let v = self.stage(vert, ShaderStage::Vertex, None, 0)?;
+        let after = v.interface.bindings.iter().map(|b| b.binding + 1).max().unwrap_or(0);
+        let f = self.stage(frag, ShaderStage::Fragment, Some(&v.interface.outputs), after)?;
         Ok((v, f))
     }
 
@@ -623,6 +630,7 @@ impl GameShaders {
         stem: &str,
         stage: ShaderStage,
         varyings: Option<&[(String, String, u32)]>,
+        first_binding: u32,
     ) -> Result<Compiled> {
         let ext = match stage {
             ShaderStage::Vertex => "vert",
@@ -633,7 +641,8 @@ impl GameShaders {
         let src = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         // The interface comes from the conversion, so it runs every time; the cache holds its output
         // for inspection and for tools.
-        let converted = convert(&src, stage, varyings).with_context(|| format!("converting {stem}.{ext}"))?;
+        let converted =
+            convert(&src, stage, varyings, first_binding).with_context(|| format!("converting {stem}.{ext}"))?;
         let cached = self.cache.join(format!("{stem}.{ext}"));
         if std::fs::read_to_string(&cached).ok().as_deref() != Some(converted.source.as_str()) {
             std::fs::create_dir_all(&self.cache).ok();
@@ -685,9 +694,9 @@ void main()
 
     #[test]
     fn converts_and_compiles_a_pair() {
-        let v = compile(convert(VERT, ShaderStage::Vertex, None).unwrap(), ShaderStage::Vertex).unwrap();
+        let v = compile(convert(VERT, ShaderStage::Vertex, None, 0).unwrap(), ShaderStage::Vertex).unwrap();
         assert_eq!(v.interface.inputs, [("position".into(), "vec2".into(), 0)]);
-        let c = convert(FRAG, ShaderStage::Fragment, Some(&v.interface.outputs)).unwrap();
+        let c = convert(FRAG, ShaderStage::Fragment, Some(&v.interface.outputs), 0).unwrap();
         let src = c.source.clone();
         let f = compile(c, ShaderStage::Fragment).unwrap_or_else(|e| panic!("{e:#}\n{src}"));
         let kinds: Vec<(&str, u32)> = f.interface.bindings.iter().map(|b| (b.name.as_str(), b.binding)).collect();
