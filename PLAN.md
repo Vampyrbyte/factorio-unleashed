@@ -520,9 +520,26 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     >32: 3.5%); a straight shore fades to sand like the game's. Ours is a little greyer
     than the game's teal in very narrow water.
 
+- **Entities v2 (2026-11-28)**, checked with `capture.py --scene entities` (a grid of
+  common base entities and belt runs; full view MAE 9.35 → 8.6):
+  - Belts: pieces from neighbours (turns, start and end caps, side-loading), rows from
+    the animation set's `*_index` fields; south belts no longer look past the sheet
+    (an animation without `line_length` has a line per direction).
+  - Inserters: arm and hand drawn from the platform to the hand, resting over the
+    pickup position (sprites can now be rotated). The bridge doesn't send hand
+    positions yet.
+  - Always-drawn parts: animation-element lists (beacons), always-drawn working
+    visualisations by direction (the electric drill's body; status lights left out),
+    multi-part pictures (roboport door, turrets raised on their base).
+  - Runtime-tinted masks take Factorio's default player colour.
+  - Known differences: the game's inserter arms bend upward where ours are straight;
+    its belt starts are rounded and sit a little further back; splitters and
+    underground belts lack the belt beneath them; turret masks a little olive.
+
 **Next:**
-1. The rest of Phase 1: entities (shadows done properly, animation), camera
-   completion, the test harness. Decoratives later (nice to have).
+1. The rest of Phase 1: entity animation and machine states (needs bridge data),
+   shadows done properly, lighting, wires, camera completion, the test harness.
+   Decoratives later (nice to have).
 2. Then the rest of Phase 1 (decoratives, entities, camera completion, harness).
 
 ## Phases

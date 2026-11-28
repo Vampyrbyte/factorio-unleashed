@@ -78,9 +78,9 @@ pub enum BeltShape {
     Straight,
     /// Turning: fed from the side `from` (0 north .. 3 west): `<from>_to_<direction>_index`.
     Curve { from: u8 },
-    /// The cap behind a belt nothing feeds (drawn one tile back).
+    /// The cap behind a belt nothing feeds (drawn on the belt's tile).
     Start,
-    /// The cap after a belt nothing takes from (drawn one tile ahead).
+    /// The cap after a belt nothing takes from (drawn on the tile ahead).
     End,
 }
 

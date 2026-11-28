@@ -284,21 +284,25 @@ impl Game {
             let Some(p) = w.entity_protos.get(&proto) else { return };
             let variation = position_variation(x, y);
             let mut placed = Placed { name: &p.name, x, y, dir16, variation, belt: BeltShape::Straight };
+            let mut caps = [None, None];
             if p.kind == "transport-belt" {
                 let dir = crate::belts::dir4(dir16);
                 let pieces = belts.pieces((x.div_euclid(256), y.div_euclid(256)), dir);
                 placed.belt = pieces.shape;
                 let (sx, sy) = [(0, -256), (256, 0), (0, 256), (-256, 0)][dir as usize];
-                if let Some(g) = graphics.as_mut() {
-                    if pieces.start_cap {
-                        let cap = Placed { x: x - sx, y: y - sy, belt: BeltShape::Start, ..placed };
-                        g.place(&cap, &mut self.sorted);
-                    }
-                    if pieces.end_cap {
-                        // A hair higher, so it sorts under a belt it runs into from the side.
-                        let cap = Placed { x: x + sx, y: y + sy - 1, belt: BeltShape::End, ..placed };
-                        g.place(&cap, &mut self.sorted);
-                    }
+                // The cap pictures sit at the back edge of their frames: the start cap on the
+                // belt's own tile, under it (only its rounded edge shows); the end cap on the tile
+                // ahead, a hair higher so it sorts under a belt it runs into from the side.
+                if pieces.end_cap {
+                    caps[0] = Some(Placed { x: x + sx, y: y + sy - 1, belt: BeltShape::End, ..placed });
+                }
+                if pieces.start_cap {
+                    caps[1] = Some(Placed { belt: BeltShape::Start, ..placed });
+                }
+            }
+            if let Some(g) = graphics.as_mut() {
+                for cap in caps.iter().flatten() {
+                    g.place(cap, &mut self.sorted);
                 }
             }
             let drawn = graphics.as_mut().is_some_and(|g| g.place(&placed, &mut self.sorted));
