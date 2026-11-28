@@ -66,17 +66,19 @@ pub fn facings(poles: &[PoleAt]) -> HashMap<u64, usize> {
 pub fn spans(poles: &[PoleAt], facings: &HashMap<u64, usize>) -> Vec<WireSpan> {
     let units = by_unit(poles);
     // A pole's wire end and shadow end (tiles), for its facing.
+    // `None` for a pole without any wire ends.
     let ends = |unit: u64| {
         let p = &poles[units[&unit]];
-        let end = p.ends.ends[facings.get(&unit).copied().unwrap_or(0)];
+        let i = facings.get(&unit).copied().unwrap_or(0);
+        let end = p.ends.ends.get(i).or(p.ends.ends.first())?;
         let at = |o: [f32; 2]| [p.pos[0] + o[0] as f64, p.pos[1] + o[1] as f64];
-        (at(end.wire), at(end.shadow))
+        Some((at(end.wire), at(end.shadow)))
     };
     joined_pairs(poles)
         .into_iter()
-        .map(|(lo, hi)| {
-            let ((a, shadow_a), (b, shadow_b)) = (ends(lo), ends(hi));
-            WireSpan { a, b, shadow_a, shadow_b }
+        .filter_map(|(lo, hi)| {
+            let ((a, shadow_a), (b, shadow_b)) = (ends(lo)?, ends(hi)?);
+            Some(WireSpan { a, b, shadow_a, shadow_b })
         })
         .collect()
 }
@@ -93,8 +95,11 @@ mod tests {
 
     use super::*;
 
+    /// Four ends, each with its own wire offset (`[i, -2.5]` for end `i`), so a test can tell
+    /// which end a span used.
     fn wire_ends() -> PoleWires {
-        PoleWires { ends: vec![WireEnd { wire: [0.0, -2.5], shadow: [2.0, 0.0] }; 4] }
+        let ends = (0..4).map(|i| WireEnd { wire: [i as f32, -2.5], shadow: [2.0, 0.0] }).collect();
+        PoleWires { ends }
     }
 
     fn pole<'a>(unit: u64, pos: [f64; 2], ends: &'a PoleWires, copper: &'a [u64]) -> PoleAt<'a> {
@@ -108,11 +113,48 @@ mod tests {
         let poles = [pole(1, [0.0, 0.0], &ends, c1), pole(2, [5.0, 0.0], &ends, c2)];
         let spans = spans(&poles, &facings(&poles));
         assert_eq!(spans.len(), 1);
+        // Both poles face east-west, so they use end 2's offsets.
         let s = spans[0];
-        assert_eq!(s.a, [0.0, -2.5]);
-        assert_eq!(s.b, [5.0, -2.5]);
+        assert_eq!(s.a, [2.0, -2.5]);
+        assert_eq!(s.b, [7.0, -2.5]);
         assert_eq!(s.shadow_a, [2.0, 0.0]);
         assert_eq!(s.shadow_b, [7.0, 0.0]);
+    }
+
+    #[test]
+    fn missing_facing_uses_end_zero() {
+        let ends = wire_ends();
+        let (c1, c2): (&[u64], &[u64]) = (&[2], &[]);
+        let poles = [pole(1, [0.0, 0.0], &ends, c1), pole(2, [5.0, 0.0], &ends, c2)];
+        let spans = spans(&poles, &HashMap::new());
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].a, [0.0, -2.5]);
+        assert_eq!(spans[0].b, [5.0, -2.5]);
+    }
+
+    #[test]
+    fn a_pole_listing_itself_makes_no_span() {
+        let ends = wire_ends();
+        let c1: &[u64] = &[1];
+        let poles = [pole(1, [0.0, 0.0], &ends, c1)];
+        assert!(spans(&poles, &facings(&poles)).is_empty());
+    }
+
+    #[test]
+    fn no_poles_give_no_spans_or_facings() {
+        assert!(spans(&[], &HashMap::new()).is_empty());
+        assert!(facings(&[]).is_empty());
+    }
+
+    #[test]
+    fn pole_without_ends_makes_no_span() {
+        let ends = wire_ends();
+        let no_ends = PoleWires { ends: Vec::new() };
+        let (c1, c2): (&[u64], &[u64]) = (&[2], &[]);
+        let poles = [pole(1, [0.0, 0.0], &ends, c1), pole(2, [5.0, 0.0], &no_ends, c2)];
+        let f = facings(&poles);
+        assert_eq!(f[&2], 0);
+        assert!(spans(&poles, &f).is_empty());
     }
 
     #[test]
@@ -138,8 +180,9 @@ mod tests {
         let poles = [pole(7, [0.0, 0.0], &ends, c7), pole(3, [5.0, 0.0], &ends, c3)];
         let spans = spans(&poles, &facings(&poles));
         assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].a, [5.0, -2.5]);
-        assert_eq!(spans[0].b, [0.0, -2.5]);
+        // Both face east-west, so the ends are end 2's offsets.
+        assert_eq!(spans[0].a, [7.0, -2.5]);
+        assert_eq!(spans[0].b, [2.0, -2.5]);
     }
 
     #[test]
