@@ -16,8 +16,11 @@ If something needs fixing, describe it and leave the fix to the caller.
 - Repo: the working directory (it may be a git worktree; the tools find the repo from their
   own path). The bridge mod lives in `~/repos/Unleashed-Bridge`; Factorio is in `~/factorio`.
 - Build the client first, every time code may have changed:
-  `cd client && cargo build` (debug build, which the tools use by default:
-  `client/target/debug/unleashed`). If the build fails, stop and report the errors.
+  `cd client && cargo build --release` for `harness.py` (it uses `client/target/release/unleashed`),
+  `cargo build` for `capture.py` (it uses `client/target/debug/unleashed`); `--client` overrides
+  either. If the build fails, stop and report the errors.
+- The client needs a few GiB of free VRAM. Check `nvidia-smi` first; if a game or other
+  GPU-heavy app leaves too little, report it before running rather than failing every case.
 - Only one capture run at a time: they share the Factorio instance, its UDP port and its
   display. Wrap every run in `flock ~/.cache/factorio-unleashed/capture.lock ...`.
 - Factorio must open on DP-2; capture.py checks this and restarts it if it lands elsewhere.
