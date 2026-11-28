@@ -47,7 +47,8 @@ Usage: unleashed [options]
     --timeout SECONDS         Give up if the view hasn't loaded by then (default 60)
   --help                    Show this
 
-Keys: WASD/arrows pan, drag with left or middle mouse, wheel zooms, Home recentres,
+Keys: WASD/arrows pan, drag with left or middle mouse, the screen edges pan (fullscreen),
+      wheel zooms (about the cursor; about the player when following), Home recentres,
       F follows the player, F11 fullscreen, F10 next present mode, Ctrl+Q quits.";
 
 struct Options {
@@ -168,6 +169,16 @@ fn describe_monitor(m: &MonitorHandle) -> String {
     )
 }
 
+/// The refresh interval frames are paced to, in seconds: only under vsync, where each frame is
+/// shown for whole intervals.
+fn vsync_interval(window: &Window, renderer: &Renderer) -> Option<f64> {
+    if !matches!(renderer.present_mode(), PresentMode::Fifo | PresentMode::FifoRelaxed) {
+        return None;
+    }
+    let mhz = window.current_monitor()?.refresh_rate_millihertz()?;
+    (mhz > 0).then(|| 1000.0 / mhz as f64)
+}
+
 struct App {
     opts: Options,
     window: Option<Arc<Window>>,
@@ -177,7 +188,13 @@ struct App {
     last_tick: Instant,
     modifiers: ModifiersState,
     cursor: DVec2,
+    /// Whether the cursor is over the window (for edge scrolling).
+    cursor_inside: bool,
     dragging: bool,
+    /// The display's refresh interval in seconds, if known (for pacing camera motion).
+    refresh: Option<f64>,
+    /// The last frame's camera centre (unsnapped and snapped) and zoom, for the pan stats.
+    last_view: Option<(DVec2, DVec2, f64)>,
     game: Option<Game>,
     /// The camera follows the controlled character.
     follow: bool,
@@ -188,7 +205,7 @@ impl App {
     fn new(opts: Options) -> Self {
         let mut camera = Camera::new();
         camera.auto_pan_px = opts.auto_pan_px;
-        camera.zoom = opts.zoom;
+        camera.set_zoom(opts.zoom);
         Self {
             opts,
             window: None,
@@ -198,7 +215,10 @@ impl App {
             last_tick: Instant::now(),
             modifiers: ModifiersState::empty(),
             cursor: DVec2::ZERO,
+            cursor_inside: false,
             dragging: false,
+            refresh: None,
+            last_view: None,
             game: None,
             follow: true,
             error: None,
@@ -248,6 +268,7 @@ impl App {
             };
             self.game = Some(Game::connect(self.opts.bridge_port, !self.opts.json, graphics)?);
         }
+        self.refresh = vsync_interval(&window, &renderer);
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.last_tick = Instant::now();
@@ -277,9 +298,13 @@ impl App {
             KeyCode::KeyD | KeyCode::ArrowRight => keys.right = pressed,
             KeyCode::KeyW | KeyCode::ArrowUp => keys.up = pressed,
             KeyCode::KeyS | KeyCode::ArrowDown => keys.down = pressed,
-            KeyCode::Home if pressed => self.camera.centre = DVec2::ZERO,
+            KeyCode::Home if pressed => {
+                self.follow = false;
+                self.camera.jump_to(DVec2::ZERO);
+            }
             KeyCode::KeyF if pressed => {
                 self.follow = !self.follow;
+                self.camera.stop_following();
                 log::info!("follow player: {}", self.follow);
             }
             KeyCode::F11 if pressed => self.toggle_fullscreen(),
@@ -299,17 +324,33 @@ impl App {
             return Ok(());
         };
         let now = Instant::now();
-        let dt = (now - self.last_tick).as_secs_f64().min(0.1);
+        let dt = stats::paced_dt((now - self.last_tick).as_secs_f64(), self.refresh).min(0.1);
         self.last_tick = now;
-        let manual = self.camera.keys.any() || self.dragging || self.camera.auto_pan_px != 0.0;
-        if manual && self.follow {
-            self.follow = false;
-            log::info!("follow player: off (moved by hand; F turns it back on)");
-        }
-        self.camera.update(dt);
 
         let (w, h) = renderer.size();
         let viewport = DVec2::new(w as f64, h as f64);
+        // Edge scrolling only fullscreen: in a window, the cursor crosses the edges on its way
+        // elsewhere.
+        self.camera.edge = DVec2::ZERO;
+        if self.cursor_inside && !self.dragging && window.fullscreen().is_some() {
+            let e = camera::EDGE_SCROLL_PX;
+            let axis = |p: f64, size: f64| -> f64 {
+                if p < e {
+                    -1.0
+                } else if p >= size - e {
+                    1.0
+                } else {
+                    0.0
+                }
+            };
+            self.camera.edge = DVec2::new(axis(self.cursor.x, viewport.x), axis(self.cursor.y, viewport.y));
+        }
+        if (self.camera.panning() || self.dragging) && self.follow {
+            self.follow = false;
+            self.camera.stop_following();
+            log::info!("follow player: off (moved by hand; F turns it back on)");
+        }
+        self.camera.update(dt, viewport);
         let half_extent = viewport * 0.5 / self.camera.pixels_per_tile();
         let mut boxes: &[unleashed_render::BoxInstance] = &[];
         let mut sprites: &[unleashed_render::SpriteInstance] = &[];
@@ -318,19 +359,27 @@ impl App {
         if let Some(game) = self.game.as_mut() {
             ticks = game.animation_ticks(now);
             if let Some(p) = game.update(renderer) {
-                self.camera.centre = p;
+                self.camera.jump_to(p);
             }
             applied = game.oldest_applied.take();
             if self.follow
                 && let Some(p) = game.player_position()
             {
-                self.camera.follow(p, dt);
+                self.camera.follow(p, game.world.tick, ticks, dt);
             }
             game.follow_camera(self.camera.centre, half_extent);
             (sprites, boxes) = game.scene(self.camera.centre, half_extent);
         }
         let mut view = self.camera.view(viewport);
         view.ticks = ticks;
+        let zoom = self.camera.zoom();
+        if let Some((raw, snapped, z)) = self.last_view
+            && z == zoom
+        {
+            let ppt = view.pixels_per_tile;
+            self.stats.camera_step((self.camera.centre - raw).length() * ppt, (view.centre - snapped).length() * ppt);
+        }
+        self.last_view = Some((self.camera.centre, view.centre, zoom));
         renderer.draw(frame, &view, sprites, boxes);
         let submitted = Instant::now();
         self.stats.presented(submitted);
@@ -343,7 +392,9 @@ impl App {
                 Some(g) if !g.connected() => "waiting for the bridge".to_string(),
                 Some(g) => format!("tick {} | {} chunks", g.world.tick, g.world.chunks.len()),
             };
-            log::info!("{line} | {:?} {}x{} zoom {:.3} | {net}", renderer.present_mode(), w, h, self.camera.zoom);
+            log::info!("{line} | {:?} {}x{} zoom {:.3} | {net}", renderer.present_mode(), w, h, zoom);
+            // Present mode and output can change at run time.
+            self.refresh = vsync_interval(window, renderer);
         }
         window.request_redraw();
         Ok(())
@@ -383,7 +434,10 @@ impl ApplicationHandler for App {
                     self.camera.drag(p - self.cursor);
                 }
                 self.cursor = p;
+                self.cursor_inside = true;
             }
+            WindowEvent::CursorEntered { .. } => self.cursor_inside = true,
+            WindowEvent::CursorLeft { .. } => self.cursor_inside = false,
             WindowEvent::MouseInput { state, button: MouseButton::Left | MouseButton::Middle, .. } => {
                 self.dragging = state == ElementState::Pressed;
             }
@@ -394,7 +448,9 @@ impl ApplicationHandler for App {
                 };
                 if let Some(r) = &self.renderer {
                     let (w, h) = r.size();
-                    self.camera.zoom_at(steps, self.cursor, DVec2::new(w as f64, h as f64));
+                    // Following, zoom about the player (the centre), as the game does.
+                    let anchor = if self.follow { DVec2::new(w as f64, h as f64) * 0.5 } else { self.cursor };
+                    self.camera.zoom_at(steps, anchor);
                 }
             }
             WindowEvent::RedrawRequested => {

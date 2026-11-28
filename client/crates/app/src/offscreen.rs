@@ -61,7 +61,7 @@ pub fn run(req: Request) -> Result<()> {
 
     let mut camera = Camera::new();
     camera.centre = req.at;
-    camera.zoom = req.zoom;
+    camera.set_zoom(req.zoom);
     let viewport = DVec2::new(req.size.0 as f64, req.size.1 as f64);
     let half_extent = viewport * 0.5 / camera.pixels_per_tile();
     let view = camera.view(viewport);

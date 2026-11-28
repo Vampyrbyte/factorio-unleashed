@@ -10,6 +10,10 @@ pub struct FrameStats {
     skipped: u32,
     /// Datagram arrival to frame submission, ms, for frames that applied new messages.
     net_latency: Vec<f64>,
+    /// The camera's on-screen step per frame while it moves at a steady zoom, physical pixels:
+    /// before and after pixel snapping.
+    pan_raw: Vec<f64>,
+    pan_snapped: Vec<f64>,
 }
 
 impl FrameStats {
@@ -20,6 +24,8 @@ impl FrameStats {
             last_frame: None,
             skipped: 0,
             net_latency: Vec::new(),
+            pan_raw: Vec::new(),
+            pan_snapped: Vec::new(),
         }
     }
 
@@ -36,6 +42,15 @@ impl FrameStats {
     /// Records that the frame just submitted applied messages that arrived at `received`.
     pub fn net_applied(&mut self, received: Instant, submitted: Instant) {
         self.net_latency.push((submitted - received).as_secs_f64() * 1000.0);
+    }
+
+    /// Records the camera's step this frame (physical pixels, unsnapped and snapped). Still
+    /// frames are left out, so a pan's figures aren't diluted by the pauses around it.
+    pub fn camera_step(&mut self, raw: f64, snapped: f64) {
+        if raw > 1e-3 {
+            self.pan_raw.push(raw);
+            self.pan_snapped.push(snapped);
+        }
     }
 
     pub fn skipped(&mut self) {
@@ -65,8 +80,59 @@ impl FrameStats {
             let q = |p: f64| n[((n.len() - 1) as f64 * p).round() as usize];
             line += &format!(" | net->frame ms p50 {:5.2}  p99 {:5.2}", q(0.5), q(0.99));
         }
+        let (raw, snapped) = (std::mem::take(&mut self.pan_raw), std::mem::take(&mut self.pan_snapped));
+        if raw.len() >= 2 {
+            let (m, sd) = mean_sd(&raw);
+            let (_, ssd) = mean_sd(&snapped);
+            line += &format!(" | pan px/frame {m:5.2} sd {sd:5.3} (snapped sd {ssd:5.3}, {} frames)", raw.len());
+        }
         self.window_start = now;
         self.skipped = 0;
         Some(line)
+    }
+}
+
+fn mean_sd(v: &[f64]) -> (f64, f64) {
+    let mean = v.iter().sum::<f64>() / v.len() as f64;
+    let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64;
+    (mean, var.sqrt())
+}
+
+/// The time a frame stands for, from the measured time since the last one. With vsync each
+/// frame is on screen for whole refresh intervals, but the measured time wobbles with
+/// scheduling; moving the camera by the wobble is judder. So under vsync it's rounded to whole
+/// intervals of `refresh` seconds (a late frame still counts as the intervals it missed).
+pub fn paced_dt(measured: f64, refresh: Option<f64>) -> f64 {
+    match refresh {
+        Some(r) if r > 0.0 => (measured / r).round().max(1.0) * r,
+        _ => measured,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paced_dt_rounds_to_refresh_intervals() {
+        let r = 1.0 / 240.0;
+        assert_eq!(paced_dt(r * 0.8, Some(r)), r);
+        assert_eq!(paced_dt(r * 1.3, Some(r)), r);
+        assert_eq!(paced_dt(r * 2.1, Some(r)), 2.0 * r, "a dropped frame keeps its time");
+        assert_eq!(paced_dt(0.0, Some(r)), r);
+        assert_eq!(paced_dt(0.0123, None), 0.0123, "no vsync: as measured");
+    }
+
+    #[test]
+    fn pan_steps_are_reported() {
+        let mut s = FrameStats::new();
+        let t0 = s.window_start;
+        for i in 0..10 {
+            s.presented(t0 + Duration::from_millis(i * 4));
+            s.camera_step(6.0, if i % 2 == 0 { 6.0 } else { 7.0 });
+            s.camera_step(0.0, 0.0);
+        }
+        let line = s.report(t0 + Duration::from_secs(2)).unwrap();
+        assert!(line.contains("pan px/frame  6.00 sd 0.000 (snapped sd 0.500, 10 frames)"), "{line}");
     }
 }
