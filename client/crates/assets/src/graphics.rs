@@ -48,6 +48,8 @@ pub struct Layer {
     pub additive: bool,
     /// Tinted at runtime by the owner's colour (player, train...). Not applied yet.
     pub runtime_tint: bool,
+    /// A tree's leaves: tinted by one of the prototype's `colors` ([`EntityGraphics::colors`]).
+    pub leaves: bool,
 }
 
 impl Layer {
@@ -77,6 +79,8 @@ pub struct EntityGraphics {
     /// Transport belts: their animation set holds every direction and curve as rows.
     belt: bool,
     pub render_layer: RenderLayer,
+    /// Trees: the colours their leaves are tinted with, one per tree (`colors`).
+    pub colors: Vec<[f32; 4]>,
 }
 
 /// Factorio's render layers that matter for Phase 0, in drawing order.
@@ -194,7 +198,12 @@ impl EntityGraphics {
             .unwrap_or_else(|| RenderLayer::default_for(kind));
         for key in keys {
             let Some(source) = get_path(proto, key) else { continue };
-            let g = Self { source: source.clone(), key, belt: kind == "transport-belt", render_layer };
+            let colors = proto
+                .get("colors")
+                .and_then(Value::as_array)
+                .map(|c| c.iter().map(|v| colour(Some(v))).collect())
+                .unwrap_or_default();
+            let g = Self { source: source.clone(), key, belt: kind == "transport-belt", render_layer, colors };
             let mut probe = Vec::new();
             if g.resolve(Selector::default(), &mut probe) && probe.iter().any(|l| l.kind != LayerKind::Light) {
                 return Some(g);
@@ -302,7 +311,11 @@ fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
             let mut any = false;
             for part in COMPOSITE_PARTS {
                 if let Some(p) = o.get(*part) {
+                    let first = out.len();
                     any |= resolve(p, sel, out);
+                    if *part == "leaves" {
+                        out[first..].iter_mut().for_each(|l| l.leaves = true);
+                    }
                 }
             }
             if any {
@@ -452,6 +465,7 @@ fn resolve_leaf(v: &Value, pick: LeafPick, out: &mut Vec<Layer>) -> bool {
         tint: colour(v.get("tint")),
         additive: v.get("blend_mode").and_then(Value::as_str).is_some_and(|m| m.starts_with("additive")),
         runtime_tint: v.get("apply_runtime_tint").and_then(Value::as_bool) == Some(true),
+        leaves: false,
     });
     true
 }

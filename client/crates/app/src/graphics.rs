@@ -164,9 +164,11 @@ impl Graphics {
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
         let sel = Selector { dir16: e.dir16, variation: e.variation, frame: 0 };
         let Some(layers) = self.layers(e.name, sel) else { return false };
-        let Some(render_layer) = self.db.as_ref().and_then(|db| db.entities.get(e.name)).map(|g| g.render_layer) else {
-            return false;
-        };
+        let Some(g) = self.db.as_ref().and_then(|db| db.entities.get(e.name)) else { return false };
+        let render_layer = g.render_layer;
+        // A tree's leaf colour, chosen per tree like its variation (the game's own index isn't sent).
+        let leaf_tint =
+            (!g.colors.is_empty()).then(|| g.colors[(e.variation.rotate_left(13) % g.colors.len() as u32) as usize]);
         let ground = render_layer <= RenderLayer::TransportBelt;
         let mut drawn = false;
         for (i, layer) in layers.iter().enumerate() {
@@ -202,7 +204,10 @@ impl Graphics {
                     uv_max: region.uv_max,
                     layer: region.layer,
                     flags: if shadow { SPRITE_SHADOW } else { 0 },
-                    tint: layer.tint,
+                    tint: match leaf_tint {
+                        Some(c) if layer.leaves => std::array::from_fn(|k| layer.tint[k] * c[k]),
+                        _ => layer.tint,
+                    },
                     ..Default::default()
                 },
             ));
