@@ -357,28 +357,17 @@ project is presenting at the display's real refresh rate.
 
 ## Testing: dedicated tester agent
 
-The tester is a Claude Code subagent at `factorio-unleashed/.claude/agents/factorio-tester.md`.
-It drives scripts in the repos:
+The tester is a Claude Code subagent at `.claude/agents/factorio-tester.md` (Sonnet:
+the runs are repetitive, so they go to a cheaper model). It drives `tools/capture/`:
 
-- **`tools/scenes/`:** a scenario mod that builds deterministic scenes, one feature
-  per scene, with frozen ticks for tier 1.
-- **`tools/reference.sh`:**
-  - Launches graphical Factorio from `~/factorio`.
-  - Calls `take_screenshot` with fixed position, zoom, resolution, daytime and
-    water_tick, with clouds and GUI hidden.
-  - For tier 2/3 it records frame sequences.
-- **Client `--offscreen`:** renders the same camera, or a frame sequence, to PNG with
-  no window.
-- **`tools/diff.py`:**
-  - tier 1: pixel diff + SSIM
-  - tier 2: frame-sequence and rate checks
-  - tier 3: statistical comparison
-  - Outputs side-by-side and heatmap images.
-- **Performance:**
-  - 240 Hz frame-time histogram
-  - UPS with the bridge on a benchmark save
-  - tick→present latency
-- **Bridge:** its upstream tests + ours, the mock server, and a live headless check.
+- **`capture.py`:** one view. A separate Factorio instance with the bridge and the
+  `unleashed-capture` mod paints test scenes (`--scene`) and takes `take_screenshot` of the
+  view; the client's `--offscreen` render of the same view is compared with it.
+- **`harness.py`:** every case in `cases.json` in one session, scored against
+  `baseline.json`, with a `report.html`.
+- **`diff.py`:** MAE, the share of pixels off by >8 and >32, PSNR, a heatmap and a side by side.
+- Still to come: frame-sequence checks (tier 2/3) and performance (240 Hz frame-time
+  histogram, UPS with the bridge, tick→present latency).
 
 The agent builds, runs the scenes, diffs, triages and reports with images. It
 doesn't change renderer code unless asked.

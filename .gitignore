@@ -12,3 +12,6 @@ __pycache__/
 /tools/out/
 script-output/
 data-raw-dump.json
+
+# Claude Code agent worktrees
+/.claude/worktrees/
