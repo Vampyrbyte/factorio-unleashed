@@ -67,6 +67,50 @@ pub struct Selector {
     pub variation: u32,
     /// Animation frame, taken modulo the frame count. (Phase 0 uses 0.)
     pub frame: u32,
+    /// Transport belts: which piece (from the neighbours).
+    pub belt: BeltShape,
+}
+
+/// A transport belt piece, as its neighbours make it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BeltShape {
+    #[default]
+    Straight,
+    /// Turning: fed from the side `from` (0 north .. 3 west): `<from>_to_<direction>_index`.
+    Curve { from: u8 },
+    /// The cap behind a belt nothing feeds (drawn one tile back).
+    Start,
+    /// The cap after a belt nothing takes from (drawn one tile ahead).
+    End,
+}
+
+const DIR_NAMES: [&str; 4] = ["north", "east", "south", "west"];
+
+/// A belt piece's row in its animation set: the set's `*_index` for it, else Factorio's default.
+fn belt_row(set: Option<&Value>, shape: BeltShape, dir: u32) -> u32 {
+    let d = DIR_NAMES[dir as usize % 4];
+    let (key, default) = match shape {
+        BeltShape::Straight => (format!("{d}_index"), [3, 1, 4, 2][dir as usize % 4]),
+        BeltShape::Curve { from } => {
+            let f = DIR_NAMES[from as usize % 4];
+            let default = match (f, d) {
+                ("east", "north") => 5,
+                ("north", "east") => 6,
+                ("west", "north") => 7,
+                ("north", "west") => 8,
+                ("south", "east") => 9,
+                ("east", "south") => 10,
+                ("south", "west") => 11,
+                ("west", "south") => 12,
+                _ => [3, 1, 4, 2][dir as usize % 4],
+            };
+            (format!("{f}_to_{d}_index"), default)
+        }
+        BeltShape::Start => (format!("starting_{d}_index"), [17, 19, 13, 15][dir as usize % 4]),
+        BeltShape::End => (format!("ending_{d}_index"), [18, 20, 14, 16][dir as usize % 4]),
+    };
+    let n = set.and_then(|s| s.get(&key)).and_then(Value::as_f64).map_or(default, |v| v as u32);
+    n.max(1) - 1
 }
 
 /// Where a prototype's pictures are, and how to choose among them.
@@ -76,8 +120,9 @@ pub struct EntityGraphics {
     pub source: Value,
     /// Where in the prototype it came from, for reports.
     pub key: &'static str,
-    /// Transport belts: their animation set holds every direction and curve as rows.
-    belt: bool,
+    /// Transport belts: their animation set (`belt_animation_set`), which holds every direction,
+    /// curve and cap as rows.
+    belt: Option<Value>,
     pub render_layer: RenderLayer,
     /// Trees: the colours their leaves are tinted with, one per tree (`colors`).
     pub colors: Vec<[f32; 4]>,
@@ -203,7 +248,8 @@ impl EntityGraphics {
                 .and_then(Value::as_array)
                 .map(|c| c.iter().map(|v| colour(Some(v))).collect())
                 .unwrap_or_default();
-            let g = Self { source: source.clone(), key, belt: kind == "transport-belt", render_layer, colors };
+            let belt = (kind == "transport-belt").then(|| proto.get("belt_animation_set").cloned()).flatten();
+            let g = Self { source: source.clone(), key, belt, render_layer, colors };
             let mut probe = Vec::new();
             if g.resolve(Selector::default(), &mut probe) && probe.iter().any(|l| l.kind != LayerKind::Light) {
                 return Some(g);
@@ -214,15 +260,8 @@ impl EntityGraphics {
 
     /// The layers to draw for `sel`, appended to `out`. Returns false if nothing could be resolved.
     pub fn resolve(&self, sel: Selector, out: &mut Vec<Layer>) -> bool {
-        if self.belt {
-            // A belt's animation set: rows are directions/curves. Straight belts by default
-            // (TransportBeltAnimationSet: east 1, west 2, north 3, south 4, 1-based rows).
-            let row = match dir4(sel.dir16) {
-                0 => 3,
-                1 => 1,
-                2 => 4,
-                _ => 2,
-            } - 1;
+        if let Some(set) = &self.belt {
+            let row = belt_row(Some(set), sel.belt, dir4(sel.dir16));
             return resolve_leaf(
                 &self.source,
                 LeafPick::Index(row * frame_count(&self.source).max(1) + sel.frame),
@@ -442,7 +481,13 @@ fn resolve_leaf(v: &Value, pick: LeafPick, out: &mut Vec<Layer>) -> bool {
             LeafPick::Cell { col, row } => (f, col, row),
             LeafPick::Index(i) => match line_length {
                 Some(l) => (f, i % l, i / l),
-                None => (f, i, 0),
+                // No line length: an animation's frames make one line, so with several frames each
+                // direction starts a line of its own (belts); single frames stay on one line
+                // (rotated sprites).
+                None => match frame_count(v) {
+                    fc if fc > 1 => (f, i % fc, i / fc),
+                    _ => (f, i, 0),
+                },
             },
         }
     };

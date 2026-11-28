@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
 use anyhow::{Context, Result};
-use unleashed_assets::{GraphicsDb, Install, Layer, LayerKind, RenderLayer, Selector, SpriteLoader, SpriteRect};
+use unleashed_assets::{
+    BeltShape, GraphicsDb, Install, Layer, LayerKind, RenderLayer, Selector, SpriteLoader, SpriteRect,
+};
 use unleashed_render::{AtlasRegion, Renderer, SPRITE_SHADOW, SpriteInstance};
 
 enum Region {
@@ -41,6 +43,8 @@ pub struct Placed<'a> {
     pub y: i64,
     pub dir16: u8,
     pub variation: u32,
+    /// Transport belts: the piece, from the neighbours (see `belts`).
+    pub belt: BeltShape,
 }
 
 impl Graphics {
@@ -189,7 +193,7 @@ impl Graphics {
     /// Adds an entity's sprites to `out`. Returns false when it has no drawable picture yet (the
     /// caller draws its box instead).
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
-        let sel = Selector { dir16: e.dir16, variation: e.variation, frame: 0 };
+        let sel = Selector { dir16: e.dir16, variation: e.variation, frame: 0, belt: e.belt };
         let Some(layers) = self.layers(e.name, sel) else { return false };
         let Some(g) = self.db.as_ref().and_then(|db| db.entities.get(e.name)) else { return false };
         let render_layer = g.render_layer;

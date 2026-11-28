@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 use glam::DVec2;
+use unleashed_assets::BeltShape;
 use unleashed_protocol::{Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::{CHUNK_SIZE, World};
@@ -29,6 +30,8 @@ pub struct Game {
     /// Entity sprites; `None` without a Factorio install (boxes only).
     graphics: Option<Graphics>,
     sorted: Vec<(SortKey, SpriteInstance)>,
+    /// Belt-like things near the view, for belt pieces (rebuilt each frame).
+    belts: crate::belts::Belts,
     sprites: Vec<SpriteInstance>,
     /// Chunks whose terrain needs building (new tiles, or pictures still loading).
     terrain_dirty: HashSet<(i32, i32)>,
@@ -61,6 +64,7 @@ impl Game {
             boxes: Vec::new(),
             graphics,
             sorted: Vec::new(),
+            belts: Default::default(),
             sprites: Vec::new(),
             terrain_dirty: HashSet::new(),
             terrain_db: false,
@@ -260,17 +264,48 @@ impl Game {
         self.boxes.clear();
         self.sorted.clear();
         let w = &self.world;
+        let lo = ((centre - half_extent) / CHUNK_SIZE as f64).floor() - 1.0;
+        let hi = ((centre + half_extent) / CHUNK_SIZE as f64).floor() + 1.0;
+        // Belt-like things in reach, for belt pieces (one chunk more, for neighbours at the edge).
+        self.belts.clear();
+        for cy in lo.y as i32 - 1..=hi.y as i32 + 1 {
+            for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
+                let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
+                for e in &chunk.entities {
+                    if let Some(p) = w.entity_protos.get(&e.proto) {
+                        self.belts.add(&p.kind, e.x, e.y, crate::belts::dir4(e.dir));
+                    }
+                }
+            }
+        }
+        let belts = &self.belts;
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
         let mut draw = |proto: u32, x: i64, y: i64, dir16: u8, boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
-            let placed = Placed { name: &p.name, x, y, dir16, variation: position_variation(x, y) };
+            let variation = position_variation(x, y);
+            let mut placed = Placed { name: &p.name, x, y, dir16, variation, belt: BeltShape::Straight };
+            if p.kind == "transport-belt" {
+                let dir = crate::belts::dir4(dir16);
+                let pieces = belts.pieces((x.div_euclid(256), y.div_euclid(256)), dir);
+                placed.belt = pieces.shape;
+                let (sx, sy) = [(0, -256), (256, 0), (0, 256), (-256, 0)][dir as usize];
+                if let Some(g) = graphics.as_mut() {
+                    if pieces.start_cap {
+                        let cap = Placed { x: x - sx, y: y - sy, belt: BeltShape::Start, ..placed };
+                        g.place(&cap, &mut self.sorted);
+                    }
+                    if pieces.end_cap {
+                        // A hair higher, so it sorts under a belt it runs into from the side.
+                        let cap = Placed { x: x + sx, y: y + sy - 1, belt: BeltShape::End, ..placed };
+                        g.place(&cap, &mut self.sorted);
+                    }
+                }
+            }
             let drawn = graphics.as_mut().is_some_and(|g| g.place(&placed, &mut self.sorted));
             if !drawn && let Some(b) = entity_box(w, proto, x, y, dir16) {
                 boxes.push(b);
             }
         };
-        let lo = ((centre - half_extent) / CHUNK_SIZE as f64).floor() - 1.0;
-        let hi = ((centre + half_extent) / CHUNK_SIZE as f64).floor() + 1.0;
         for cy in lo.y as i32..=hi.y as i32 {
             for cx in lo.x as i32..=hi.x as i32 {
                 let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };

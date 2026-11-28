@@ -15,7 +15,7 @@ Then:
 Without --save, a fixed-seed freeplay map is made once and reused (no intro dialog, no crash site).
 --scene paints a test scene around --at first (in the run's copy of the save): `transitions` is shapes
 of concrete, refined concrete, stone path, grass, hazard concrete and water on sand, covering every
-transition piece (view it with --size 1536x1152 at zoom 1); `water` is a plain 48 x 48 pond.
+transition piece (view it with --size 1536x1152 at zoom 1); `water` is a plain 48 x 48 pond; `entities` a grid of common entities.
 Factorio is started on X11 (XWayland), where its display index is honoured; the display it lands on is
 checked against its own display list and it's restarted on the right one if needed.
 """
@@ -60,7 +60,7 @@ def parse_args():
     ap.add_argument("--timeout", type=float, default=90, help="seconds to wait for each step (default 90)")
     ap.add_argument("--keep-open", action="store_true", help="leave Factorio running afterwards")
     ap.add_argument("--game-only", action="store_true", help="only the game's screenshot: no client, no diff")
-    ap.add_argument("--scene", choices=["transitions", "water"],
+    ap.add_argument("--scene", choices=["transitions", "water", "entities"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
     ap.add_argument("--water-tick", type=int, default=0, help="the game screenshot's water animation tick (default 0)")
@@ -239,7 +239,7 @@ def paint_scene(args):
                     ("scene_done", "scene_error"))
     if reply["t"] == "scene_error":
         sys.exit(f"the scene failed: {reply.get('error')}")
-    log(f"painted scene {args.scene}")
+    log(f"painted scene {args.scene}" + (f" (failed: {reply['failed']})" if reply.get("failed") else ""))
 
 
 def take_screenshot(args, name):

@@ -3,6 +3,7 @@
 //! Phase 0: a Wayland window with display settings and a free camera; the live game from the
 //! bridge, drawn as tiles and entity boxes in their map colours (sprites come next).
 
+mod belts;
 mod camera;
 mod game;
 mod graphics;

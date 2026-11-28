@@ -13,7 +13,8 @@
 --   {"t":"scene", "id":N, "name":"transitions", "x":X, "y":Y}
 -- paints shapes of several tiles on plain sand around X,Y (clearing decoratives, trees and rocks
 -- there) so every transition piece shows up; "water" paints a plain pond of `tile` (default
--- water). The reply is {"t":"scene_done", "id":N}.
+-- water); "entities" a grid of common base entities and belt runs on sand. The reply is
+-- {"t":"scene_done", "id":N}.
 --
 -- Freeplay's intro dialog (which pauses single-player) and crash site are turned off in new games.
 -- Nothing here changes the game otherwise.
@@ -99,10 +100,80 @@ local function water_scene(msg, surface)
   return { t = "scene_done", id = msg.id }
 end
 
+-- A grid of common entities on sand, left to right in rows: (name, direction) pairs. Belts get a
+-- short run so their joins show.
+local ENTITIES = {
+  { "wooden-chest" }, { "iron-chest" }, { "steel-chest" },
+  { "burner-inserter", defines.direction.east }, { "inserter", defines.direction.north },
+  { "long-handed-inserter", defines.direction.west }, { "fast-inserter", defines.direction.south },
+  { "bulk-inserter", defines.direction.north },
+  { "small-electric-pole" }, { "medium-electric-pole" }, { "big-electric-pole" }, { "substation" },
+  { "stone-furnace" }, { "steel-furnace" }, { "electric-furnace" },
+  { "assembling-machine-1" }, { "assembling-machine-2" }, { "assembling-machine-3" },
+  { "burner-mining-drill", defines.direction.south }, { "electric-mining-drill", defines.direction.south },
+  { "boiler", defines.direction.north }, { "steam-engine", defines.direction.north },
+  { "lab" }, { "radar" }, { "solar-panel" }, { "accumulator" },
+  { "chemical-plant" }, { "oil-refinery" }, { "storage-tank" },
+  { "pipe" }, { "pipe-to-ground", defines.direction.east },
+  { "stone-wall" }, { "gun-turret" }, { "small-lamp" }, { "roboport" }, { "beacon" },
+  { "underground-belt", defines.direction.east }, { "splitter", defines.direction.north },
+}
+local BELTS = { "transport-belt", "fast-transport-belt", "express-transport-belt" }
+
+local function entities_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local w, h = 44, 34
+  local x0, y0 = cx - w / 2, cy - h / 2
+  local area = { { x0 - 2, y0 - 2 }, { x0 + w + 2, y0 + h + 2 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = y0 - 2, y0 + h + 1 do
+    for x = x0 - 2, x0 + w + 1 do
+      tiles[#tiles + 1] = { name = "sand-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  local x, y, row = x0, y0, 0
+  local placed, failed = 0, {}
+  local function put(name, px, py, direction)
+    local e = surface.create_entity { name = name, position = { px, py }, direction = direction, force = "player" }
+    if e then placed = placed + 1 else failed[#failed + 1] = name end
+  end
+  for _, spec in ipairs(ENTITIES) do
+    local proto = prototypes.entity[spec[1]]
+    if proto then
+      local tw, th = proto.tile_width, proto.tile_height
+      if x + tw > x0 + w then
+        x, y, row = x0, y + row + 1, 0
+      end
+      put(spec[1], x + tw / 2, y + th / 2, spec[2])
+      x = x + tw + 1
+      row = math.max(row, th)
+    else
+      failed[#failed + 1] = spec[1]
+    end
+  end
+  -- Belt runs: a straight line east, then a turn south.
+  y = y + row + 1
+  for i, name in ipairs(BELTS) do
+    local by = y + (i - 1) * 2
+    for k = 0, 5 do put(name, x0 + k + 0.5, by + 0.5, defines.direction.east) end
+    put(name, x0 + 6.5, by + 0.5, defines.direction.south)
+    put(name, x0 + 6.5, by + 1.5, defines.direction.south)
+  end
+  return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
+end
+
 local function scene(msg)
   local surface = game.surfaces[msg.surface or "nauvis"]
   if msg.name == "water" then
     return water_scene(msg, surface)
+  end
+  if msg.name == "entities" then
+    return entities_scene(msg, surface)
   end
   if msg.name ~= "transitions" then
     return { t = "scene_error", id = msg.id, error = "unknown scene " .. tostring(msg.name) }
