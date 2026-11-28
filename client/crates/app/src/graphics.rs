@@ -45,6 +45,10 @@ const ARM_HAND_HEIGHT: f64 = 0.0;
 /// layer's place in its entity.
 pub type SortKey = (u8, RenderLayer, i64, i64, u16);
 
+/// The sort key's pass for shadows: between the ground (0) and objects (2), and drawn into the
+/// renderer's shadow buffer.
+const SHADOW_PASS: u8 = 1;
+
 /// One entity to draw: prototype name, position in 1/256 tiles, direction, variation.
 pub struct Placed<'a> {
     pub name: &'a str,
@@ -223,7 +227,9 @@ impl Graphics {
                 return false;
             }
         };
-        let shadow = layer.kind == LayerKind::Shadow;
+        // From the pass, not the layer: some shadow pictures (inserter hands) aren't marked
+        // `draw_as_shadow` in the data.
+        let shadow = key.0 == SHADOW_PASS;
         // North-west corner half a size back from the centre.
         let cx = centre.0 - size[0] as f64 / 2.0;
         let cy = centre.1 - size[1] as f64 / 2.0;
@@ -258,7 +264,7 @@ impl Graphics {
         let arm = g.inserter.clone();
         let pass = |shadow: bool| {
             if shadow {
-                1
+                SHADOW_PASS
             } else if ground {
                 0
             } else {

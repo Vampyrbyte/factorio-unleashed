@@ -536,9 +536,21 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     its belt starts are rounded and sit a little further back; splitters and
     underground belts lack the belt beneath them; turret masks a little olive.
 
+- **Shadows (2026-11-28):** composited as the game does: every shadow sprite's coverage
+  goes into a frame-sized buffer (max blending, so overlapping shadows don't darken
+  twice), which then darkens the frame once, over terrain, water and ground entities
+  (belts) and under objects.
+  - Strength from the game's screenshots: a fully covered pixel keeps about 54% of the
+    ground's display value (darkened through a non-sRGB view, so the factor is on
+    display values). Ours now matches within a few percent on sand.
+  - The shadow flag follows the sort pass, not `draw_as_shadow`: inserter hand shadows
+    aren't marked in the data.
+  - Entities scene MAE 8.61 → 8.36 (pixels off by >32: 5.5% → 3.7%). Tree shadows in
+    forests are now one even tone where they overlap.
+
 **Next:**
 1. The rest of Phase 1: entity animation and machine states (needs bridge data),
-   shadows done properly, lighting, wires, camera completion, the test harness.
+   lighting, wires, camera completion, the test harness.
    Decoratives later (nice to have).
 2. Then the rest of Phase 1 (decoratives, entities, camera completion, harness).
 
