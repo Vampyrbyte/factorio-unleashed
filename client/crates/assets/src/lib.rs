@@ -6,6 +6,7 @@ pub mod install;
 pub mod loader;
 pub mod shaders;
 pub mod tiles;
+pub mod wires;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -18,6 +19,7 @@ pub use tiles::{
     MainPictures, Material, Piece, PieceKind, PieceSet, SpecialTransition, TileEffect, TileGraphics, TilePictures,
     Transition, pick_weighted,
 };
+pub use wires::{PoleWires, WirePictures, WireStyle};
 
 /// Every entity and tile prototype's graphics, by prototype name.
 #[derive(Default)]
@@ -26,6 +28,13 @@ pub struct GraphicsDb {
     pub tiles: HashMap<String, TileGraphics>,
     /// Tile effects (`tile-effect` prototypes: water's look), by name.
     pub tile_effects: HashMap<String, TileEffect>,
+    /// Where copper wires join each pole, by prototype name.
+    pub poles: HashMap<String, PoleWires>,
+    /// The copper wire and its shadow, as given (utility sprites).
+    pub wire_pictures: Option<WirePictures>,
+    /// The same, measured from their pixels: filled by the caller (it reads the install), see
+    /// [`WirePictures::measure`].
+    pub wires: Option<WireStyle>,
     /// Entity prototypes with no drawable picture found, by type (for coverage reports).
     pub missing: BTreeMap<String, Vec<String>>,
 }
@@ -39,6 +48,7 @@ impl GraphicsDb {
     pub fn from_dump(dump: &Value) -> Self {
         let mut db = Self::default();
         let Some(types) = dump.as_object() else { return db };
+        db.wire_pictures = WirePictures::from_dump(dump);
         if let Some(effects) = types.get("tile-effect").and_then(Value::as_object) {
             for (name, proto) in effects {
                 if let Some(e) = TileEffect::from_prototype(proto) {
@@ -58,6 +68,9 @@ impl GraphicsDb {
             for (name, proto) in protos {
                 if !is_entity(proto) {
                     continue;
+                }
+                if let Some(p) = PoleWires::from_prototype(proto) {
+                    db.poles.insert(name.clone(), p);
                 }
                 match EntityGraphics::from_prototype(proto) {
                     Some(g) => {

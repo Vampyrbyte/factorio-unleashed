@@ -15,7 +15,8 @@ Then:
 Without --save, a fixed-seed freeplay map is made once and reused (no intro dialog, no crash site).
 --scene paints a test scene around --at first (in the run's copy of the save): `transitions` is shapes
 of concrete, refined concrete, stone path, grass, hazard concrete and water on sand, covering every
-transition piece (view it with --size 1536x1152 at zoom 1); `water` is a plain 48 x 48 pond; `entities` a grid of common entities.
+transition piece (view it with --size 1536x1152 at zoom 1); `water` is a plain 48 x 48 pond; `entities` a
+grid of common entities; `wires` pairs of poles joined by copper wire at several lengths and angles.
 harness.py runs a list of views (cases.json) the same way, in one session.
 Factorio is started on X11 (XWayland), where its display index is honoured; the display it lands on is
 checked against its own display list and it's restarted on the right one if needed.
@@ -73,7 +74,7 @@ def parse_args():
     ap.add_argument("--name", default="view", help="capture name (output folder name)")
     ap.add_argument("--out", type=Path, help="output folder (default ~/.cache/factorio-unleashed/captures/NAME)")
     ap.add_argument("--game-only", action="store_true", help="only the game's screenshot: no client, no diff")
-    ap.add_argument("--scene", choices=["transitions", "water", "entities"],
+    ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
     ap.add_argument("--water-tick", type=int, default=0, help="the game screenshot's water animation tick (default 0)")
