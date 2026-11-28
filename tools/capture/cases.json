@@ -4,7 +4,8 @@
   "`scenes` are painted once, before any case, in this order: later ones win where they overlap, so",
   "water goes first (its pond reaches y 16..63, under the transitions scene's sand margin, which ends",
   "at y 21). Each case: at (X,Y tiles), zoom (default 1), size (WxH, default 1024x1024), water_tick",
-  "(default 0), and optionally crop [x, y, w, h] for the report (default: the worst-scoring window)."
+  "(default 0), optionally crop [x, y, w, h] for the report (default: the worst-scoring window), and look:",
+  "what a person checks in it with look.py."
  ],
  "scenes": [
   {"name": "water", "at": "0,40"},
@@ -13,14 +14,14 @@
   {"name": "wires", "at": "100,0"}
  ],
  "cases": [
-  {"name": "entities", "at": "0,-30", "size": "1536x1152"},
-  {"name": "belts", "at": "-18,-29", "zoom": 2, "size": "512x512"},
-  {"name": "inserters", "at": "-11,-46", "zoom": 2, "size": "640x256"},
-  {"name": "transitions", "at": "0,2", "size": "1536x1152"},
-  {"name": "shore", "at": "-3,15", "zoom": 2, "size": "512x384"},
-  {"name": "open-water", "at": "0,40", "size": "512x512"},
-  {"name": "natural", "at": "-150,100", "zoom": 0.5},
-  {"name": "wires", "at": "100,0", "size": "2304x1536"},
-  {"name": "small-wires", "at": "88,-16", "zoom": 2, "size": "1536x512"}
+  {"name": "entities", "at": "0,-30", "size": "1536x1152", "look": "buildings, their shadows and layering; machines idle"},
+  {"name": "belts", "at": "-18,-29", "zoom": 2, "size": "512x512", "look": "belt pieces at turns and ends; the belt animation's speed and direction"},
+  {"name": "inserters", "at": "-11,-46", "zoom": 2, "size": "640x256", "look": "arm and hand over the pickup side; shadows"},
+  {"name": "transitions", "at": "0,2", "size": "1536x1152", "look": "edges between concrete, stone path, grass and water on sand"},
+  {"name": "shore", "at": "-3,15", "zoom": 2, "size": "512x384", "look": "the shoreline's foam and how water meets sand"},
+  {"name": "open-water", "at": "0,40", "size": "512x512", "look": "water animation: speed, colour, no tiling seams"},
+  {"name": "natural", "at": "-150,100", "zoom": 0.5, "look": "trees, rocks and terrain variety; pan around to check streaming"},
+  {"name": "wires", "at": "100,0", "size": "2304x1536", "look": "wire sag and thickness at every angle; poles turned across their wires; wire shadows"},
+  {"name": "small-wires", "at": "88,-16", "zoom": 2, "size": "1536x512", "look": "where wires join the small poles, sag on short spans"}
  ]
 }

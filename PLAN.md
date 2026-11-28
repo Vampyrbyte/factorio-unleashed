@@ -366,6 +366,9 @@ the runs are repetitive, so they go to a cheaper model). It drives `tools/captur
 - **`harness.py`:** every case in `cases.json` in one session, scored against
   `baseline.json`, with a `report.html`.
 - **`diff.py`:** MAE, the share of pixels off by >8 and >32, PSNR, a heatmap and a side by side.
+- **`look.py`:** the human check: the game and the client live side by side, case by case
+  (the player is moved to each case), with a pass/fail and note per case. For what stills
+  can't show: motion, animation, camera smoothness.
 - Still to come: frame-sequence checks (tier 2/3) and performance (240 Hz frame-time
   histogram, UPS with the bridge, tick→present latency).
 

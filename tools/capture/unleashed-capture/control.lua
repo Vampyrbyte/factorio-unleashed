@@ -16,6 +16,11 @@
 -- water); "entities" a grid of common base entities and belt runs on sand; "wires" pairs of
 -- poles joined by copper wire at several lengths and angles. The reply is {"t":"scene_done", "id":N}.
 --
+-- Moving the player, for a person to look at a view (look.py):
+--   {"t":"goto", "id":N, "x":X, "y":Y, "zoom":Z}
+-- teleports the first player's character to X,Y and sets their zoom; the reply is
+-- {"t":"goto_done", "id":N}.
+--
 -- Freeplay's intro dialog (which pauses single-player) and crash site are turned off in new games.
 -- Nothing here changes the game otherwise.
 
@@ -260,12 +265,24 @@ local function scene(msg)
   return { t = "scene_done", id = msg.id }
 end
 
+local function goto_view(msg)
+  local player = game.get_player(1)
+  if not player then
+    return { t = "shot_error", id = msg.id, error = "no player" }
+  end
+  player.teleport({ tonumber(msg.x) or 0, tonumber(msg.y) or 0 })
+  player.zoom = tonumber(msg.zoom) or 1
+  return { t = "goto_done", id = msg.id }
+end
+
+local HANDLERS = { shot = shot, scene = scene, ["goto"] = goto_view }
+
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)
-  if not ok or type(msg) ~= "table" or (msg.t ~= "shot" and msg.t ~= "scene") then
+  if not ok or type(msg) ~= "table" or not HANDLERS[msg.t] then
     return
   end
-  local ok2, answer = pcall(msg.t == "shot" and shot or scene, msg, event)
+  local ok2, answer = pcall(HANDLERS[msg.t], msg, event)
   if not ok2 then
     answer = { t = "shot_error", id = msg.id, error = tostring(answer) }
   end
