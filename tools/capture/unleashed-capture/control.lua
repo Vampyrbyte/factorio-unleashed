@@ -9,6 +9,11 @@
 --   {"t":"shot_queued", "id":N, "tick":T}
 -- as soon as it's queued: the file appears a little later (the caller waits for it).
 --
+-- A test scene, only when asked:
+--   {"t":"scene", "id":N, "name":"transitions", "x":X, "y":Y}
+-- paints shapes of several tiles on plain sand around X,Y (clearing decoratives, trees and rocks
+-- there) so every transition piece shows up. The reply is {"t":"scene_done", "id":N}.
+--
 -- Freeplay's intro dialog (which pauses single-player) and crash site are turned off in new games.
 -- Nothing here changes the game otherwise.
 
@@ -56,12 +61,65 @@ local function shot(msg, event)
   return { t = "shot_queued", id = msg.id, tick = game.tick, path = path }
 end
 
+-- Shapes that between them need every transition piece: single tile (O), bar (U), block (sides,
+-- outer corners), ring (O in the hole), L (inner corner), diagonal (outer corners), a gap open on one
+-- side (U) and a gap between two (double side).
+local SHAPES = {
+  { "#" },
+  { "###" },
+  { "###", "###", "###" },
+  { "###", "#.#", "###" },
+  { "#..", "#..", "###" },
+  { "#.", ".#" },
+  { "#.#", "###" },
+  { "#.#" },
+}
+local ROWS = { "concrete", "refined-concrete", "stone-path", "grass-1", "hazard-concrete-left" }
+
+local function scene(msg)
+  if msg.name ~= "transitions" then
+    return { t = "scene_error", id = msg.id, error = "unknown scene " .. tostring(msg.name) }
+  end
+  local surface = game.surfaces[msg.surface or "nauvis"]
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local w, h = #SHAPES * 5 + 3, #ROWS * 5 + 3
+  local x0, y0 = cx - math.floor(w / 2), cy - math.floor(h / 2)
+  local area = { { x0 - 2, y0 - 2 }, { x0 + w + 2, y0 + h + 2 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area, type = { "tree", "simple-entity" } }) do
+    e.destroy()
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = y0 - 2, y0 + h + 1 do
+    for x = x0 - 2, x0 + w + 1 do
+      tiles[#tiles + 1] = { name = "sand-1", position = { x, y } }
+    end
+  end
+  -- correct_tiles on: without it the game draws no transitions for these tiles at all.
+  surface.set_tiles(tiles, true, false, false, false)
+  tiles = {}
+  for r, name in ipairs(ROWS) do
+    for s, shape in ipairs(SHAPES) do
+      for dy, line in ipairs(shape) do
+        for dx = 1, #line do
+          if line:sub(dx, dx) == "#" then
+            local x, y = x0 + 2 + (s - 1) * 5 + dx - 1, y0 + 2 + (r - 1) * 5 + dy - 1
+            tiles[#tiles + 1] = { name = name, position = { x, y } }
+          end
+        end
+      end
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  return { t = "scene_done", id = msg.id }
+end
+
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)
-  if not ok or type(msg) ~= "table" or msg.t ~= "shot" then
+  if not ok or type(msg) ~= "table" or (msg.t ~= "shot" and msg.t ~= "scene") then
     return
   end
-  local ok2, answer = pcall(shot, msg, event)
+  local ok2, answer = pcall(msg.t == "shot" and shot or scene, msg, event)
   if not ok2 then
     answer = { t = "shot_error", id = msg.id, error = tostring(answer) }
   end

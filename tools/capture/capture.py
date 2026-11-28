@@ -2,6 +2,7 @@
 """Compare the client's rendering of a view with the game's own screenshot of it (PLAN.md, "Fidelity").
 
     tools/capture/capture.py [--save SAVE] [--at X,Y] [--zoom Z] [--size WxH] [--name NAME] [--out DIR]
+                             [--scene transitions] [--game-only] [--seed N]
 
 Runs a separate Factorio instance (its own config and write directory under
 ~/.cache/factorio-unleashed/capture, so the normal install's settings, mods and saves aren't touched)
@@ -12,6 +13,9 @@ Then:
   3. diff.py compares them: diff.png (heatmap), compare.png (side by side), and a score.
 
 Without --save, a fixed-seed freeplay map is made once and reused (no intro dialog, no crash site).
+--scene paints a test scene around --at first (in the run's copy of the save): `transitions` is shapes
+of concrete, refined concrete, stone path, grass and hazard concrete on sand, covering every
+transition piece (view it with --size 1536x1024 at zoom 1).
 Factorio is started on X11 (XWayland), where its display index is honoured; the display it lands on is
 checked against its own display list and it's restarted on the right one if needed.
 """
@@ -56,6 +60,8 @@ def parse_args():
     ap.add_argument("--timeout", type=float, default=90, help="seconds to wait for each step (default 90)")
     ap.add_argument("--keep-open", action="store_true", help="leave Factorio running afterwards")
     ap.add_argument("--game-only", action="store_true", help="only the game's screenshot: no client, no diff")
+    ap.add_argument("--scene", choices=["transitions"],
+                    help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--seed", type=int, default=20261127, help="map seed of the default map (default 20261127)")
     return ap.parse_args()
 
@@ -206,6 +212,34 @@ def run_client(args, out_png):
         log("client " + wrote[-1].split("] ", 1)[-1])
 
 
+def request(args, msg, answers):
+    """Sends `msg` to the capture mod until it answers with one of `answers` (same id)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(1.0)
+    deadline = time.time() + args.timeout
+    while time.time() < deadline:
+        sock.sendto(json.dumps(msg).encode(), ("127.0.0.1", args.port))
+        try:
+            while True:
+                data, _ = sock.recvfrom(65536)
+                reply = json.loads(data.decode("utf-8", "replace"))
+                if reply.get("id") == msg["id"] and reply.get("t") in answers:
+                    return reply
+        except (socket.timeout, ValueError):
+            pass
+    sys.exit("the capture mod didn't answer (is the game paused?)")
+
+
+def paint_scene(args):
+    x, y = (float(v) for v in args.at.split(","))
+    reply = request(args, {"t": "scene", "id": 2, "name": args.scene, "x": x, "y": y},
+                    ("scene_done", "scene_error"))
+    if reply["t"] == "scene_error":
+        sys.exit(f"the scene failed: {reply.get('error')}")
+    log(f"painted scene {args.scene}")
+
+
 def take_screenshot(args, name):
     x, y = (float(v) for v in args.at.split(","))
     w, h = (int(v) for v in args.size.split("x"))
@@ -213,29 +247,12 @@ def take_screenshot(args, name):
     target = INSTANCE / "write" / "script-output" / rel
     if target.exists():
         target.unlink()
-    request = {"t": "shot", "id": 1, "x": x, "y": y, "zoom": args.zoom, "w": w, "h": h, "path": rel,
-               "daytime": 0, "water_tick": 0}
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("127.0.0.1", 0))
-    sock.settimeout(1.0)
-    deadline = time.time() + args.timeout
-    reply = None
-    while reply is None and time.time() < deadline:
-        sock.sendto(json.dumps(request).encode(), ("127.0.0.1", args.port))
-        try:
-            while True:
-                data, _ = sock.recvfrom(65536)
-                msg = json.loads(data.decode("utf-8", "replace"))
-                if msg.get("id") == 1 and msg.get("t") in ("shot_queued", "shot_error"):
-                    reply = msg
-                    break
-        except (socket.timeout, ValueError):
-            pass
-    if reply is None:
-        sys.exit("the capture mod didn't answer (is the game paused?)")
+    reply = request(args, {"t": "shot", "id": 1, "x": x, "y": y, "zoom": args.zoom, "w": w, "h": h, "path": rel,
+                           "daytime": 0, "water_tick": 0}, ("shot_queued", "shot_error"))
     if reply["t"] == "shot_error":
         sys.exit(f"the screenshot failed: {reply.get('error')}")
     log(f"game screenshot queued at tick {reply.get('tick')}")
+    deadline = time.time() + args.timeout
     # Written by the game's screenshot threads: wait for a complete PNG.
     last = -1
     while time.time() < deadline:
@@ -258,6 +275,8 @@ def main():
     save = args.save.resolve() if args.save else default_save(args)
     game = launch(args, save)
     try:
+        if args.scene:
+            paint_scene(args)
         if not args.game_only:
             run_client(args, out / "ours.png")
         else:
