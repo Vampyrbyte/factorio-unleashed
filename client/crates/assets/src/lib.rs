@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
 
-pub use graphics::{BeltShape, EntityGraphics, Layer, LayerKind, RenderLayer, Selector, SpriteRect};
+pub use graphics::{BeltShape, EntityGraphics, InserterArm, Layer, LayerKind, RenderLayer, Selector, SpriteRect};
 pub use install::{Install, cache_dir, ensure_dump, load_dump};
 pub use loader::{Loaded, Pixels, SpriteLoader};
 pub use tiles::{

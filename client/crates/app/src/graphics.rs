@@ -32,6 +32,11 @@ pub struct Graphics {
     resolved: HashMap<(Arc<str>, Selector), Resolved>,
 }
 
+/// How high an inserter's arm joins its platform, and how high its hand is held, in tiles (drawn as
+/// an upward offset; tuned against the game's screenshots).
+const ARM_BASE_HEIGHT: f64 = 0.2;
+const ARM_HAND_HEIGHT: f64 = 0.0;
+
 /// Sort key for one sprite: pass (ground, shadows, objects), render layer, row, column, and the
 /// layer's place in its entity.
 pub type SortKey = (u8, RenderLayer, i64, i64, u16);
@@ -192,6 +197,51 @@ impl Graphics {
 
     /// Adds an entity's sprites to `out`. Returns false when it has no drawable picture yet (the
     /// caller draws its box instead).
+    /// Adds one layer's sprite centred on `centre` (tiles), `size` tiles, turned by `rotation`.
+    /// False while its picture is loading (it's requested) or when it failed.
+    #[allow(clippy::too_many_arguments)]
+    fn push_layer(
+        &mut self,
+        layer: &Layer,
+        centre: (f64, f64),
+        size: [f32; 2],
+        rotation: f32,
+        tint: [f32; 4],
+        key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) -> bool {
+        let region = match self.regions.get(&layer.rect) {
+            Some(Region::Ready(r)) => *r,
+            Some(Region::Requested | Region::Failed) => return false,
+            None => {
+                self.regions.insert(layer.rect.clone(), Region::Requested);
+                self.loader.request(layer.rect.clone());
+                return false;
+            }
+        };
+        let shadow = layer.kind == LayerKind::Shadow;
+        // North-west corner half a size back from the centre.
+        let cx = centre.0 - size[0] as f64 / 2.0;
+        let cy = centre.1 - size[1] as f64 / 2.0;
+        let (tx, ty) = (cx.floor(), cy.floor());
+        out.push((
+            key,
+            SpriteInstance {
+                tile: [tx as i32, ty as i32],
+                offset: [(cx - tx) as f32, (cy - ty) as f32],
+                size,
+                uv_min: region.uv_min,
+                uv_max: region.uv_max,
+                layer: region.layer,
+                flags: if shadow { SPRITE_SHADOW } else { 0 },
+                tint,
+                rotation,
+                ..Default::default()
+            },
+        ));
+        true
+    }
+
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
         let sel = Selector { dir16: e.dir16, variation: e.variation, frame: 0, belt: e.belt };
         let Some(layers) = self.layers(e.name, sel) else { return false };
@@ -201,48 +251,66 @@ impl Graphics {
         let leaf_tint =
             (!g.colors.is_empty()).then(|| g.colors[(e.variation.rotate_left(13) % g.colors.len() as u32) as usize]);
         let ground = render_layer <= RenderLayer::TransportBelt;
-        let mut drawn = false;
-        for (i, layer) in layers.iter().enumerate() {
-            let region = match self.regions.get(&layer.rect) {
-                Some(Region::Ready(r)) => *r,
-                Some(Region::Requested | Region::Failed) => continue,
-                None => {
-                    self.regions.insert(layer.rect.clone(), Region::Requested);
-                    self.loader.request(layer.rect.clone());
-                    continue;
-                }
-            };
-            let shadow = layer.kind == LayerKind::Shadow;
-            let [w, h] = layer.size_tiles();
-            // Centre = position + shift; north-west corner half a size back.
-            let cx = e.x as f64 / 256.0 + layer.shift[0] as f64 - w as f64 / 2.0;
-            let cy = e.y as f64 / 256.0 + layer.shift[1] as f64 - h as f64 / 2.0;
-            let (tx, ty) = (cx.floor(), cy.floor());
-            let pass = if shadow {
+        let arm = g.inserter.clone();
+        let pass = |shadow: bool| {
+            if shadow {
                 1
             } else if ground {
                 0
             } else {
                 2
+            }
+        };
+        let (ex, ey) = (e.x as f64 / 256.0, e.y as f64 / 256.0);
+        let mut drawn = false;
+        for (i, layer) in layers.iter().enumerate() {
+            let shadow = layer.kind == LayerKind::Shadow;
+            let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
+            let tint = match leaf_tint {
+                Some(c) if layer.leaves => std::array::from_fn(|k| layer.tint[k] * c[k]),
+                _ => layer.tint,
             };
-            out.push((
-                (pass, render_layer, e.y, e.x, i as u16),
-                SpriteInstance {
-                    tile: [tx as i32, ty as i32],
-                    offset: [(cx - tx) as f32, (cy - ty) as f32],
-                    size: [w, h],
-                    uv_min: region.uv_min,
-                    uv_max: region.uv_max,
-                    layer: region.layer,
-                    flags: if shadow { SPRITE_SHADOW } else { 0 },
-                    tint: match leaf_tint {
-                        Some(c) if layer.leaves => std::array::from_fn(|k| layer.tint[k] * c[k]),
-                        _ => layer.tint,
-                    },
-                    ..Default::default()
-                },
-            ));
-            drawn = true;
+            let key = (pass(shadow), render_layer, e.y, e.x, i as u16);
+            drawn |= self.push_layer(layer, centre, layer.size_tiles(), 0.0, tint, key, out);
+        }
+        // An inserter's arm, resting with the hand over its pickup position (the bridge doesn't
+        // send the hand's position yet).
+        if let Some(arm) = arm {
+            let [px, py] = arm.pickup;
+            let (px, py) = match crate::belts::dir4(e.dir16) {
+                0 => (px, py),
+                1 => (-py, px),
+                2 => (-px, -py),
+                _ => (py, -px),
+            };
+            let n = layers.len() as u16;
+            for (k, shadow) in [false, true].into_iter().enumerate() {
+                // Heights above the ground (tiles, drawn as an upward offset); shadows lie on it.
+                let (base_h, hand_h) = if shadow { (0.0, 0.0) } else { (ARM_BASE_HEIGHT, ARM_HAND_HEIGHT) };
+                let base = (ex, ey - base_h);
+                let hand = (ex + px as f64, ey + py as f64 - hand_h);
+                let (vx, vy) = (hand.0 - base.0, hand.1 - base.1);
+                let length = (vx * vx + vy * vy).sqrt() as f32;
+                // The pictures point up; turned clockwise to point from the base to the hand.
+                let rotation = vx.atan2(-vy) as f32;
+                let (arm_layer, hand_layer) = if shadow {
+                    (arm.hand_base_shadow.as_ref(), arm.hand_open_shadow.as_ref())
+                } else {
+                    (Some(&arm.hand_base), Some(&arm.hand_open))
+                };
+                if let Some(l) = arm_layer {
+                    let mid = ((base.0 + hand.0) / 2.0, (base.1 + hand.1) / 2.0);
+                    let key = (pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16);
+                    self.push_layer(l, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
+                }
+                if let Some(l) = hand_layer {
+                    // The hand picture's tip is at the hand; the rest hangs back along the arm.
+                    let back = l.size_tiles()[1] as f64 / 2.0 / (length as f64).max(1e-6);
+                    let centre = (hand.0 - vx * back, hand.1 - vy * back);
+                    let key = (pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16 + 1);
+                    self.push_layer(l, centre, l.size_tiles(), rotation, l.tint, key, out);
+                }
+            }
         }
         drawn || layers.iter().any(|l| matches!(self.regions.get(&l.rect), Some(Region::Requested)))
     }

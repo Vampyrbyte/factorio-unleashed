@@ -48,9 +48,15 @@ fn vs_main(
     @location(8) mask_uv_min: vec2<f32>,
     @location(9) mask_uv_max: vec2<f32>,
     @location(10) mask_layer: u32,
+    @location(11) rotation: f32,
 ) -> Out {
     let c = corner(vi);
-    let rel = vec2<f32>(tile - cam.tile) + offset + c * size - cam.frac;
+    // Turned about the sprite's centre (clockwise on screen: y points down).
+    let local = (c - vec2<f32>(0.5)) * size;
+    let cs = cos(rotation);
+    let sn = sin(rotation);
+    let turned = vec2<f32>(local.x * cs - local.y * sn, local.x * sn + local.y * cs);
+    let rel = vec2<f32>(tile - cam.tile) + offset + 0.5 * size + turned - cam.frac;
     let ndc = rel * cam.pixels_per_tile / (cam.viewport * 0.5);
     var out: Out;
     out.pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);

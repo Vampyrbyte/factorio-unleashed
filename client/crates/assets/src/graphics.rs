@@ -126,6 +126,36 @@ pub struct EntityGraphics {
     pub render_layer: RenderLayer,
     /// Trees: the colours their leaves are tinted with, one per tree (`colors`).
     pub colors: Vec<[f32; 4]>,
+    /// Inserters: the arm and hand, drawn from the platform to the hand.
+    pub inserter: Option<InserterArm>,
+}
+
+/// An inserter's arm pictures (one layer each, shadows apart) and where its hand rests.
+#[derive(Clone, Debug)]
+pub struct InserterArm {
+    pub hand_base: Layer,
+    pub hand_open: Layer,
+    pub hand_base_shadow: Option<Layer>,
+    pub hand_open_shadow: Option<Layer>,
+    /// Where the hand picks up, for a north-facing inserter (tiles from its position).
+    pub pickup: [f32; 2],
+}
+
+impl InserterArm {
+    fn from_prototype(proto: &Value) -> Option<Self> {
+        let layer = |key: &str| {
+            let mut out = Vec::new();
+            proto.get(key).filter(|v| resolve_leaf(v, LeafPick::Index(0), &mut out)).and(out.into_iter().next())
+        };
+        let pickup = proto.get("pickup_position")?.as_array()?;
+        Some(Self {
+            hand_base: layer("hand_base_picture")?,
+            hand_open: layer("hand_open_picture")?,
+            hand_base_shadow: layer("hand_base_shadow"),
+            hand_open_shadow: layer("hand_open_shadow"),
+            pickup: [pickup.first()?.as_f64()? as f32, pickup.get(1)?.as_f64()? as f32],
+        })
+    }
 }
 
 /// Factorio's render layers that matter for Phase 0, in drawing order.
@@ -249,7 +279,8 @@ impl EntityGraphics {
                 .map(|c| c.iter().map(|v| colour(Some(v))).collect())
                 .unwrap_or_default();
             let belt = (kind == "transport-belt").then(|| proto.get("belt_animation_set").cloned()).flatten();
-            let g = Self { source: source.clone(), key, belt, render_layer, colors };
+            let inserter = (kind == "inserter").then(|| InserterArm::from_prototype(proto)).flatten();
+            let g = Self { source: source.clone(), key, belt, render_layer, colors, inserter };
             let mut probe = Vec::new();
             if g.resolve(Selector::default(), &mut probe) && probe.iter().any(|l| l.kind != LayerKind::Light) {
                 return Some(g);

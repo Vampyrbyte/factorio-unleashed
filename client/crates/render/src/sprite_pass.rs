@@ -41,7 +41,8 @@ pub struct SpriteInstance {
     pub mask_uv_min: [f32; 2],
     pub mask_uv_max: [f32; 2],
     pub mask_layer: u32,
-    pub _pad: u32,
+    /// Turns the sprite about its centre, in radians (clockwise on screen).
+    pub rotation: f32,
 }
 
 struct Shelf {
@@ -142,7 +143,7 @@ impl SpritePass {
         let attrs = wgpu::vertex_attr_array![
             0 => Sint32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2,
             4 => Float32x2, 5 => Uint32, 6 => Uint32, 7 => Float32x4,
-            8 => Float32x2, 9 => Float32x2, 10 => Uint32
+            8 => Float32x2, 9 => Float32x2, 10 => Uint32, 11 => Float32
         ];
         let make_pipeline = |label: &str, format: wgpu::TextureFormat, blend: wgpu::BlendState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
