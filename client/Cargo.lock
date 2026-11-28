@@ -2012,6 +2012,7 @@ dependencies = [
  "image",
  "log",
  "naga",
+ "serde",
  "serde_json",
 ]
 

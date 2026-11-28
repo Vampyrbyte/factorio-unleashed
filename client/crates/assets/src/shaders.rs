@@ -25,13 +25,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use naga::ShaderStage;
 
-use crate::install::{Install, cache_dir};
+use serde::{Deserialize, Serialize};
 
-/// Bumped whenever the conversion changes, so cached output is redone.
+use crate::install::{Fnv, Install, cache_dir};
+
+/// Bumped whenever the conversion changes, so cached output is redone (it's part of the hash).
 const CONVERTER_VERSION: u32 = 1;
 
 /// Something a shader expects bound, by its name in the shader.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BindingKind {
     /// A uniform block (`std140`). `members` are the block's member names in order.
     UniformBlock { block: String, members: Vec<String> },
@@ -40,10 +42,10 @@ pub enum BindingKind {
     /// The sampler half of a split combined sampler.
     Sampler { comparison: bool },
     /// A texel buffer, now a storage buffer of `texel` (`vec4`, `ivec4` or `uvec4`) elements.
-    TexelBuffer { texel: &'static str },
+    TexelBuffer { texel: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     /// The name in the original shader (a texture and its sampler share it).
     pub name: String,
@@ -51,7 +53,7 @@ pub struct Binding {
     pub kind: BindingKind,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interface {
     pub bindings: Vec<Binding>,
     /// Stage inputs and outputs: (name, type, location).
@@ -62,6 +64,13 @@ pub struct Interface {
 pub struct Converted {
     pub source: String,
     pub interface: Interface,
+}
+
+/// What's kept beside a converted shader in the cache.
+#[derive(Serialize, Deserialize)]
+struct CacheEntry {
+    hash: String,
+    interface: Interface,
 }
 
 pub struct Compiled {
@@ -412,7 +421,11 @@ pub fn convert(
                         )),
                     );
                     globals.push((name.clone(), ty.to_string()));
-                    iface.bindings.push(Binding { name, binding: b, kind: BindingKind::TexelBuffer { texel } });
+                    iface.bindings.push(Binding {
+                        name,
+                        binding: b,
+                        kind: BindingKind::TexelBuffer { texel: texel.into() },
+                    });
                 } else {
                     drop_all(&mut repl);
                     loose_at.get_or_insert(st.start);
@@ -596,7 +609,9 @@ pub fn compile(c: Converted, stage: ShaderStage) -> Result<Compiled> {
     Ok(Compiled { module, info, interface: c.interface })
 }
 
-/// The game's shaders, converted once per game version into the local cache.
+/// The game's shaders, converted into the local cache. Each converted shader is kept with a hash of
+/// what it was made from (the original file, the converter version and the conversion's inputs) and
+/// its interface; when the hash no longer matches, it's converted again and replaced.
 pub struct GameShaders {
     dir: PathBuf,
     cache: PathBuf,
@@ -604,11 +619,7 @@ pub struct GameShaders {
 
 impl GameShaders {
     pub fn new(install: &Install) -> Result<Self> {
-        let version = install.version()?;
-        Ok(Self {
-            dir: install.data_dir().join("core/graphics/shaders"),
-            cache: cache_dir()?.join("shaders").join(format!("{version}-c{CONVERTER_VERSION}")),
-        })
+        Ok(Self { dir: install.data_dir().join("core/graphics/shaders"), cache: cache_dir()?.join("shaders") })
     }
 
     pub fn dir(&self) -> &Path {
@@ -639,17 +650,38 @@ impl GameShaders {
         };
         let path = self.dir.join(format!("{stem}.{ext}"));
         let src = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        // The interface comes from the conversion, so it runs every time; the cache holds its output
-        // for inspection and for tools.
-        let converted =
-            convert(&src, stage, varyings, first_binding).with_context(|| format!("converting {stem}.{ext}"))?;
-        let cached = self.cache.join(format!("{stem}.{ext}"));
-        if std::fs::read_to_string(&cached).ok().as_deref() != Some(converted.source.as_str()) {
-            std::fs::create_dir_all(&self.cache).ok();
-            if let Err(e) = std::fs::write(&cached, &converted.source) {
-                log::debug!("not cached: {}: {e}", cached.display());
-            }
+        let mut h = Fnv::new();
+        h.write(src.as_bytes());
+        h.write(&CONVERTER_VERSION.to_le_bytes());
+        h.write(&first_binding.to_le_bytes());
+        for (n, ty, l) in varyings.into_iter().flatten() {
+            h.write(n.as_bytes());
+            h.write(ty.as_bytes());
+            h.write(&l.to_le_bytes());
         }
+        let hash = format!("{:016x}", h.0);
+        let cached = self.cache.join(format!("{stem}.{ext}"));
+        let meta = self.cache.join(format!("{stem}.{ext}.json"));
+        let hit = std::fs::read(&meta)
+            .ok()
+            .and_then(|m| serde_json::from_slice::<CacheEntry>(&m).ok())
+            .filter(|m| m.hash == hash)
+            .and_then(|m| Some(Converted { source: std::fs::read_to_string(&cached).ok()?, interface: m.interface }));
+        let converted = match hit {
+            Some(c) => c,
+            None => {
+                let c = convert(&src, stage, varyings, first_binding)
+                    .with_context(|| format!("converting {stem}.{ext}"))?;
+                let entry = CacheEntry { hash, interface: c.interface.clone() };
+                let written = std::fs::create_dir_all(&self.cache)
+                    .and_then(|_| std::fs::write(&cached, &c.source))
+                    .and_then(|_| std::fs::write(&meta, serde_json::to_vec_pretty(&entry).unwrap_or_default()));
+                if let Err(e) = written {
+                    log::debug!("not cached: {}: {e}", cached.display());
+                }
+                c
+            }
+        };
         compile(converted, stage).with_context(|| format!("compiling {stem}.{ext}"))
     }
 }

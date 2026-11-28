@@ -479,7 +479,7 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
   and converted at launch for wgpu (`assets::shaders`): GLSL 330 to Vulkan-style GLSL
   (version, bindings, locations, combined samplers split, texel buffers to storage
   buffers, loose uniforms gathered), then naga. Generic conversion only: nothing of the
-  game's is in this repo, and its output lives in the local cache, per game version.
+  game's is in this repo, and its output lives in the local cache, each file with a hash of its original; a changed original is converted again.
   Each shader's interface (bindings, inputs, outputs, block members) comes out by name
   for binding. `asset-report`: 108/110 compile; the two fog shaders pass a type between
   stages that wgpu can't. Keeping up with game updates is ours to do.
