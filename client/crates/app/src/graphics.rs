@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use unleashed_assets::{GraphicsDb, Install, Layer, LayerKind, RenderLayer, Selector, SpriteLoader, SpriteRect};
 use unleashed_render::{AtlasRegion, Renderer, SPRITE_SHADOW, SpriteInstance};
 
@@ -116,6 +116,33 @@ impl Graphics {
                 }
             };
             self.regions.insert(loaded.rect, region);
+        }
+    }
+
+    /// Turns on the game's water shader in `renderer`, from the database's `water` tile effect
+    /// and the shader pair in the install. Logs and leaves water as pictures when it can't.
+    pub fn enable_water(&self, renderer: &mut Renderer) {
+        let result = (|| -> anyhow::Result<()> {
+            let db = self.db.as_ref().context("no graphics database")?;
+            let effect =
+                db.tile_effects.values().find(|e| e.shader == "water").context("no water tile effect in the data")?;
+            let noise_file = effect.noise_texture().context("the water effect has no noise texture")?;
+            let noise = image::open(self.install.resolve(noise_file)?)?.to_rgba8();
+            let shaders = unleashed_assets::shaders::GameShaders::new(&self.install)?;
+            let (vert, frag) = shaders.pair("tiles-water-effect", "tiles-water-effect")?;
+            renderer.enable_water(
+                &vert,
+                &frag,
+                &unleashed_render::WaterEffect {
+                    uniforms: effect.uniforms(),
+                    tick_scale: effect.tick_scale(),
+                    noise: (noise.width(), noise.height(), noise.as_raw()),
+                },
+            )
+        })();
+        match result {
+            Ok(()) => log::info!("water: the game's water shader"),
+            Err(e) => log::warn!("water drawn as pictures: {e:#}"),
         }
     }
 

@@ -2033,9 +2033,12 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "glam",
+ "image",
  "log",
+ "naga",
  "pollster",
  "raw-window-handle",
+ "unleashed-assets",
  "wgpu",
 ]
 

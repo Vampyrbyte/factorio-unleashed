@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use unleashed_assets::{
     GraphicsDb, MainPictures, PieceKind, SpriteRect, TileGraphics, TilePictures, Transition, pick_weighted,
 };
-use unleashed_render::{AtlasRegion, SPRITE_MASKED, SpriteInstance};
+use unleashed_render::{AtlasRegion, SPRITE_MASKED, SpriteInstance, WaterTile};
 use unleashed_world::{CHUNK_SIZE, TileProto};
 
 /// A tile picture's place in the atlas, as far as it's known.
@@ -121,8 +121,10 @@ fn pieces(sides: u8, corners: u8, has_double: bool, out: &mut Vec<(PieceKind, u3
 /// Builds chunk `key`'s terrain from its tile ids (row by row). `tile_at` gives tiles outside the
 /// chunk (by world position) for transitions across its edges. `region` gives a picture's place in
 /// the atlas, asking for it when it's new. Instances are appended to `out` in drawing order (by tile
-/// layer, transitions after the tiles of their layer). Returns false while some picture is still
+/// layer, transitions after the tiles of their layer). With `water`, tiles drawn by the water
+/// effect go there instead of being drawn as pictures. Returns false while some picture is still
 /// loading.
+#[allow(clippy::too_many_arguments)]
 pub fn build_chunk(
     key: (i32, i32),
     tiles: &[u32],
@@ -131,16 +133,31 @@ pub fn build_chunk(
     db: &GraphicsDb,
     region: &mut dyn FnMut(&SpriteRect) -> TileRegion,
     out: &mut Vec<SpriteInstance>,
+    water: Option<&mut Vec<WaterTile>>,
 ) -> bool {
     if tiles.len() != N * N {
         return true;
     }
+    let water_effect =
+        |g: &TileGraphics| g.effect.as_ref().and_then(|e| db.tile_effects.get(e)).is_some_and(|e| e.shader == "water");
     let ox = key.0 as i64 * N as i64;
     let oy = key.1 as i64 * N as i64;
     let graphics: Vec<Option<&TileGraphics>> =
         tiles.iter().map(|id| protos.get(id).and_then(|p| db.tiles.get(&p.name))).collect();
 
     let mut covered = [false; N * N];
+    if let Some(w) = water {
+        for (i, g) in graphics.iter().enumerate() {
+            if let Some(g) = g.filter(|g| water_effect(g)) {
+                covered[i] = true;
+                w.push(WaterTile {
+                    x: (ox + (i % N) as i64) as i32,
+                    y: (oy + (i / N) as i64) as i32,
+                    color: g.effect_color,
+                });
+            }
+        }
+    }
     // Sort key: 4 x tile layer, + 1 for transition masks and + 2 for their overlays.
     let mut placed: Vec<(i32, SpriteInstance)> = Vec::with_capacity(N * N);
     let mut complete = true;
@@ -324,6 +341,9 @@ mod tests {
             transition: None,
             merges_with: None,
             special: Vec::new(),
+            effect: None,
+            effect_color: [1.0; 4],
+            effect_color_secondary: [1.0; 4],
         }
     }
 
@@ -348,7 +368,7 @@ mod tests {
             TileRegion::Ready(AtlasRegion { layer, uv_min: [0.0; 2], uv_max: [1.0; 2] })
         };
         let mut out = Vec::new();
-        assert!(build_chunk(key, &tiles, &|_, _| None, &protos, &db, &mut region, &mut out));
+        assert!(build_chunk(key, &tiles, &|_, _| None, &protos, &db, &mut region, &mut out, None));
 
         let (ox, oy) = (key.0 * N as i32, key.1 * N as i32);
         let mut count = vec![0; N * N];
@@ -432,7 +452,7 @@ mod tests {
             TileRegion::Ready(AtlasRegion { layer: layer as u32, uv_min: [0.0, r.y as f32], uv_max: [1.0; 2] })
         };
         let mut out = Vec::new();
-        assert!(build_chunk((0, 0), &tiles, &|_, _| Some(1), &protos, &db, &mut region, &mut out));
+        assert!(build_chunk((0, 0), &tiles, &|_, _| Some(1), &protos, &db, &mut region, &mut out, None));
         for s in out.iter().filter(|s| s.flags & SPRITE_MASKED != 0) {
             assert_eq!(s.layer, 1, "the higher tile's picture");
             masks.insert(s.tile, (s.mask_layer, s.mask_uv_min[1] / 64.0));
@@ -449,7 +469,7 @@ mod tests {
         let at = |wx: i64, wy: i64| Some(if (wx, wy) == (0, 0) { 2 } else { 1 });
         out.clear();
         masks.clear();
-        assert!(build_chunk((-1, 0), &west, &at, &protos, &db, &mut region, &mut out));
+        assert!(build_chunk((-1, 0), &west, &at, &protos, &db, &mut region, &mut out, None));
         for s in out.iter().filter(|s| s.flags & SPRITE_MASKED != 0) {
             masks.insert(s.tile, (s.mask_layer, s.mask_uv_min[1] / 64.0));
         }

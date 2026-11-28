@@ -15,7 +15,7 @@ Then:
 Without --save, a fixed-seed freeplay map is made once and reused (no intro dialog, no crash site).
 --scene paints a test scene around --at first (in the run's copy of the save): `transitions` is shapes
 of concrete, refined concrete, stone path, grass, hazard concrete and water on sand, covering every
-transition piece (view it with --size 1536x1152 at zoom 1).
+transition piece (view it with --size 1536x1152 at zoom 1); `water` is a plain 48 x 48 pond.
 Factorio is started on X11 (XWayland), where its display index is honoured; the display it lands on is
 checked against its own display list and it's restarted on the right one if needed.
 """
@@ -60,8 +60,9 @@ def parse_args():
     ap.add_argument("--timeout", type=float, default=90, help="seconds to wait for each step (default 90)")
     ap.add_argument("--keep-open", action="store_true", help="leave Factorio running afterwards")
     ap.add_argument("--game-only", action="store_true", help="only the game's screenshot: no client, no diff")
-    ap.add_argument("--scene", choices=["transitions"],
+    ap.add_argument("--scene", choices=["transitions", "water"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
+    ap.add_argument("--water-tick", type=int, default=0, help="the game screenshot's water animation tick (default 0)")
     ap.add_argument("--seed", type=int, default=20261127, help="map seed of the default map (default 20261127)")
     return ap.parse_args()
 
@@ -248,7 +249,7 @@ def take_screenshot(args, name):
     if target.exists():
         target.unlink()
     reply = request(args, {"t": "shot", "id": 1, "x": x, "y": y, "zoom": args.zoom, "w": w, "h": h, "path": rel,
-                           "daytime": 0, "water_tick": 0}, ("shot_queued", "shot_error"))
+                           "daytime": 0, "water_tick": args.water_tick}, ("shot_queued", "shot_error"))
     if reply["t"] == "shot_error":
         sys.exit(f"the screenshot failed: {reply.get('error')}")
     log(f"game screenshot queued at tick {reply.get('tick')}")

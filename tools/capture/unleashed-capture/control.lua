@@ -12,7 +12,8 @@
 -- A test scene, only when asked:
 --   {"t":"scene", "id":N, "name":"transitions", "x":X, "y":Y}
 -- paints shapes of several tiles on plain sand around X,Y (clearing decoratives, trees and rocks
--- there) so every transition piece shows up. The reply is {"t":"scene_done", "id":N}.
+-- there) so every transition piece shows up; "water" paints a plain pond of `tile` (default
+-- water). The reply is {"t":"scene_done", "id":N}.
 --
 -- Freeplay's intro dialog (which pauses single-player) and crash site are turned off in new games.
 -- Nothing here changes the game otherwise.
@@ -76,11 +77,36 @@ local SHAPES = {
 }
 local ROWS = { "concrete", "refined-concrete", "stone-path", "grass-1", "hazard-concrete-left", "water" }
 
+local function clear(surface, area)
+  for _, e in pairs(surface.find_entities_filtered { area = area, type = { "tree", "simple-entity", "fish" } }) do
+    e.destroy()
+  end
+  surface.destroy_decoratives { area = area }
+end
+
+-- A plain pond: 48 x 48 tiles of water around X,Y (no shore in a 1024 px view at zoom 1).
+local function water_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local area = { { cx - 24, cy - 24 }, { cx + 24, cy + 24 } }
+  clear(surface, area)
+  local tiles = {}
+  for y = cy - 24, cy + 23 do
+    for x = cx - 24, cx + 23 do
+      tiles[#tiles + 1] = { name = msg.tile or "water", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, true, true, false)
+  return { t = "scene_done", id = msg.id }
+end
+
 local function scene(msg)
+  local surface = game.surfaces[msg.surface or "nauvis"]
+  if msg.name == "water" then
+    return water_scene(msg, surface)
+  end
   if msg.name ~= "transitions" then
     return { t = "scene_error", id = msg.id, error = "unknown scene " .. tostring(msg.name) }
   end
-  local surface = game.surfaces[msg.surface or "nauvis"]
   local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
   local w, h = #SHAPES * 5 + 3, #ROWS * 5 + 3
   local x0, y0 = cx - math.floor(w / 2), cy - math.floor(h / 2)

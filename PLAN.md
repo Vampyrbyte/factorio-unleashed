@@ -484,9 +484,27 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
   for binding. `asset-report`: 108/110 compile; the two fog shaders pass a type between
   stages that wgpu can't. Keeping up with game updates is ours to do.
 
+- **Water v1 (2026-11-28):** water tiles are drawn by the game's own water shader pair
+  (`tiles-water-effect`), loaded at launch and run by a generic runner
+  (`render::game_shader`: pipeline from the reflected interface, uniforms by member name,
+  vertices by attribute name). Its inputs were worked out by experiment against the
+  game's screenshots (`game-shader-probe`, `capture.py --scene water --water-tick N`),
+  never from the shader's code:
+  - `uv` = world position / 16 tiles (matches at zoom 1 and 2; the noise needs mipmaps
+    to stay smooth at zoom 0.5, as the game's does);
+  - `color` = the tile's `effect_color`; the other uniforms from the `tile-effect`
+    prototype by name (camelCase; colours 0-1; pairs give their first value);
+  - `time` = game tick x `tick_scale` (60 ticks change the image as much as the game's);
+  - the masks select a full-coverage entry; the water mask, zoom, resolution and the
+    daylight values make no difference to open water.
+  - Drawn in its own pass through a non-sRGB view (the shader writes display values),
+    after the map colours and before the terrain, so shores and edges cover it. Time runs
+    at display rate from a clock eased towards the received ticks.
+  - Open water against the game: mean colour within 1 level, MAE 5.1. Missing: the
+    shoreline foam rim (the effect maps, through the masks).
+
 **Next:**
-1. Water through the game's water shader: bind its interface (uniforms from the
-   `tile-effect` prototype, noise texture, masks, water mask), at display rate.
+1. Shoreline foam: feed the shore effect maps through the water shader's masks.
 2. Then the rest of Phase 1 (decoratives, entities, camera completion, harness).
 
 ## Phases

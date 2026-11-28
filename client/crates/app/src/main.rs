@@ -314,7 +314,9 @@ impl App {
         let mut boxes: &[unleashed_render::BoxInstance] = &[];
         let mut sprites: &[unleashed_render::SpriteInstance] = &[];
         let mut applied = None;
+        let mut ticks = 0.0;
         if let Some(game) = self.game.as_mut() {
+            ticks = game.animation_ticks(now);
             if let Some(p) = game.update(renderer) {
                 self.camera.centre = p;
             }
@@ -327,7 +329,8 @@ impl App {
             game.follow_camera(self.camera.centre, half_extent);
             (sprites, boxes) = game.scene(self.camera.centre, half_extent);
         }
-        let view = self.camera.view(viewport);
+        let mut view = self.camera.view(viewport);
+        view.ticks = ticks;
         renderer.draw(frame, &view, sprites, boxes);
         let submitted = Instant::now();
         self.stats.presented(submitted);

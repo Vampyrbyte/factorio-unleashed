@@ -9,7 +9,7 @@ license = "GPL-3.0-only"
 repository = "https://github.com/Vampyrbyte/factorio-unleashed"
 
 [workspace.dependencies]
-wgpu = "30"
+wgpu = { version = "30", features = ["naga-ir"] }
 # The same version wgpu uses, so modules pass straight to it.
 naga = "30"
 winit = { version = "0.30", default-features = false, features = ["wayland", "wayland-dlopen", "rwh_06"] }

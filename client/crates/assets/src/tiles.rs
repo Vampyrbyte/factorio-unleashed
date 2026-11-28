@@ -187,6 +187,93 @@ pub struct TileGraphics {
     /// Transitions onto particular tiles (`transitions`: water, out-of-map), used instead of
     /// `transition` onto those.
     pub special: Vec<SpecialTransition>,
+    /// The tile effect drawn instead of the tile's pictures (`effect`: water), and its colours.
+    pub effect: Option<String>,
+    pub effect_color: [f32; 4],
+    pub effect_color_secondary: [f32; 4],
+}
+
+/// A `tile-effect` prototype: which of the game's shaders draws it, and its parameters as that
+/// shader's uniforms (see [`TileEffect::uniforms`]).
+#[derive(Clone, Debug)]
+pub struct TileEffect {
+    /// The effect's kind (`shader`: water, lava, puddle...).
+    pub shader: String,
+    /// The kind's own table (e.g. `water`): its parameters.
+    pub params: Value,
+}
+
+/// `snake_case` to `camelCase`.
+fn camel(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut up = false;
+    for c in name.chars() {
+        if c == '_' {
+            up = true;
+        } else if up {
+            out.extend(c.to_uppercase());
+            up = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A Factorio colour (array or table, 0-1 or 0-255) as RGBA 0-1.
+pub fn colour(v: Option<&Value>) -> Option<[f32; 4]> {
+    let parts: Vec<f64> = match v? {
+        Value::Array(a) => a.iter().filter_map(Value::as_f64).collect(),
+        Value::Object(o) => ["r", "g", "b", "a"].iter().filter_map(|k| o.get(*k).and_then(Value::as_f64)).collect(),
+        _ => return None,
+    };
+    let scale = if parts.iter().any(|p| *p > 1.0) { 255.0 } else { 1.0 };
+    let get = |i: usize| parts.get(i).map_or(1.0, |p| p / scale) as f32;
+    Some([get(0), get(1), get(2), get(3)])
+}
+
+impl TileEffect {
+    pub fn from_prototype(proto: &Value) -> Option<Self> {
+        let shader = proto.get("shader")?.as_str()?.to_string();
+        let params = proto.get(&shader).cloned().unwrap_or(Value::Null);
+        Some(Self { shader, params })
+    }
+
+    /// The parameters as uniforms, by the shader's naming: `snake_case` fields become `camelCase`;
+    /// colours (`*color*`) become RGBA 0-1; a pair of numbers gives its first (the far-zoom value,
+    /// next to a `near_zoom`); tables and texture lists are left out.
+    pub fn uniforms(&self) -> Vec<(String, Vec<f64>)> {
+        let Some(o) = self.params.as_object() else { return Vec::new() };
+        let mut out = Vec::new();
+        for (k, v) in o {
+            let values = if k.contains("color") {
+                match colour(Some(v)) {
+                    Some(c) => c.iter().map(|x| *x as f64).collect(),
+                    None => continue,
+                }
+            } else {
+                match v {
+                    Value::Number(n) => vec![n.as_f64().unwrap_or(0.0)],
+                    Value::Array(a) if a.iter().all(Value::is_number) => {
+                        a.iter().take(if a.len() == 2 { 1 } else { a.len() }).filter_map(Value::as_f64).collect()
+                    }
+                    _ => continue,
+                }
+            };
+            out.push((camel(k), values));
+        }
+        out
+    }
+
+    /// `tick_scale`: effect time per game tick.
+    pub fn tick_scale(&self) -> f64 {
+        self.params.get("tick_scale").and_then(Value::as_f64).unwrap_or(1.0)
+    }
+
+    /// The first noise texture's file.
+    pub fn noise_texture(&self) -> Option<&str> {
+        self.params.get("noise_textures")?.as_array()?.first()?.get("filename")?.as_str()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -312,6 +399,9 @@ impl TileGraphics {
             transition: if empty { None } else { variants.get("transition").and_then(transition) },
             merges_with: proto.get("transition_merges_with_tile").and_then(Value::as_str).map(String::from),
             special,
+            effect: proto.get("effect").and_then(Value::as_str).map(String::from),
+            effect_color: colour(proto.get("effect_color")).unwrap_or([1.0; 4]),
+            effect_color_secondary: colour(proto.get("effect_color_secondary")).unwrap_or([1.0; 4]),
         })
     }
 

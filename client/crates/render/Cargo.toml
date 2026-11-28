@@ -13,3 +13,8 @@ anyhow.workspace = true
 log.workspace = true
 raw-window-handle = "0.6"
 pollster.workspace = true
+naga.workspace = true
+unleashed-assets = { path = "../assets" }
+
+[dev-dependencies]
+image.workspace = true

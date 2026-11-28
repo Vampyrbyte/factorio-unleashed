@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use anyhow::Result;
 use glam::DVec2;
 use unleashed_protocol::{Command, Connection, NetEvent, ServerMsg};
-use unleashed_render::{BoxInstance, Renderer, SpriteInstance};
+use unleashed_render::{BoxInstance, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::{CHUNK_SIZE, World};
 
 use crate::graphics::{Graphics, Placed, SortKey, position_variation};
@@ -35,6 +35,12 @@ pub struct Game {
     /// Whether the terrain was built with the current graphics database.
     terrain_db: bool,
     terrain_scratch: Vec<SpriteInstance>,
+    water_scratch: Vec<WaterTile>,
+    /// Whether turning on the water shader was tried for the current graphics database.
+    water_tried: bool,
+    /// Animation time: an estimate of the game tick, advanced at 60 per second between frames and
+    /// eased towards the ticks received.
+    clock: Option<(f64, std::time::Instant)>,
     /// Age of the oldest message applied this frame, for latency stats (datagram arrival until
     /// the frame showing it is drawn).
     pub oldest_applied: Option<std::time::Instant>,
@@ -58,8 +64,27 @@ impl Game {
             terrain_dirty: HashSet::new(),
             terrain_db: false,
             terrain_scratch: Vec::new(),
+            water_scratch: Vec::new(),
+            water_tried: false,
+            clock: None,
             oldest_applied: None,
         })
+    }
+
+    /// The game time to animate by, in ticks with a fraction: runs at 60 per second between
+    /// frames, eased towards the latest tick received (snapping when far off).
+    pub fn animation_ticks(&mut self, now: std::time::Instant) -> f64 {
+        let received = self.world.tick as f64;
+        let est = match self.clock {
+            Some((est, at)) => {
+                let est = est + (now - at).as_secs_f64() * 60.0;
+                let error = received - est;
+                if error.abs() > 30.0 { received } else { est + error * 0.05 }
+            }
+            None => received,
+        };
+        self.clock = Some((est, now));
+        est
     }
 
     pub fn connected(&self) -> bool {
@@ -133,7 +158,12 @@ impl Game {
         let Some(g) = self.graphics.as_mut() else { return };
         if !g.ready() {
             self.terrain_db = false;
+            self.water_tried = false;
             return;
+        }
+        if !self.water_tried {
+            self.water_tried = true;
+            g.enable_water(renderer);
         }
         if !self.terrain_db {
             // A new database (or the first): every chunk again.
@@ -151,6 +181,8 @@ impl Game {
                 continue;
             };
             self.terrain_scratch.clear();
+            self.water_scratch.clear();
+            let water = renderer.water_enabled().then_some(&mut self.water_scratch);
             let chunks = &self.world.chunks;
             let tile_at = |wx: i64, wy: i64| {
                 let n = CHUNK_SIZE as i64;
@@ -165,8 +197,10 @@ impl Game {
                 &db,
                 &mut |rect| g.tile_region(rect),
                 &mut self.terrain_scratch,
+                water,
             );
             renderer.set_chunk_terrain(key, &self.terrain_scratch);
+            renderer.set_chunk_water(key, &self.water_scratch);
             if complete {
                 self.terrain_dirty.remove(&key);
             }

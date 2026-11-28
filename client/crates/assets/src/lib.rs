@@ -15,8 +15,8 @@ pub use graphics::{EntityGraphics, Layer, LayerKind, RenderLayer, Selector, Spri
 pub use install::{Install, cache_dir, ensure_dump, load_dump};
 pub use loader::{Loaded, Pixels, SpriteLoader};
 pub use tiles::{
-    MainPictures, Material, Piece, PieceKind, PieceSet, SpecialTransition, TileGraphics, TilePictures, Transition,
-    pick_weighted,
+    MainPictures, Material, Piece, PieceKind, PieceSet, SpecialTransition, TileEffect, TileGraphics, TilePictures,
+    Transition, pick_weighted,
 };
 
 /// Every entity and tile prototype's graphics, by prototype name.
@@ -24,6 +24,8 @@ pub use tiles::{
 pub struct GraphicsDb {
     pub entities: HashMap<String, EntityGraphics>,
     pub tiles: HashMap<String, TileGraphics>,
+    /// Tile effects (`tile-effect` prototypes: water's look), by name.
+    pub tile_effects: HashMap<String, TileEffect>,
     /// Entity prototypes with no drawable picture found, by type (for coverage reports).
     pub missing: BTreeMap<String, Vec<String>>,
 }
@@ -37,6 +39,13 @@ impl GraphicsDb {
     pub fn from_dump(dump: &Value) -> Self {
         let mut db = Self::default();
         let Some(types) = dump.as_object() else { return db };
+        if let Some(effects) = types.get("tile-effect").and_then(Value::as_object) {
+            for (name, proto) in effects {
+                if let Some(e) = TileEffect::from_prototype(proto) {
+                    db.tile_effects.insert(name.clone(), e);
+                }
+            }
+        }
         if let Some(tiles) = types.get("tile").and_then(Value::as_object) {
             for (name, proto) in tiles {
                 if let Some(t) = TileGraphics::from_prototype(proto) {

@@ -87,12 +87,12 @@ impl Camera {
         self.centre + (p - viewport * 0.5) / self.pixels_per_tile()
     }
 
-    /// The view to render, snapped so world pixel edges fall on physical pixel edges: sprites stay
+    /// The view to render (at tick 0: the caller sets the animation time), snapped so world pixel edges fall on physical pixel edges: sprites stay
     /// crisp and don't shimmer while panning. `viewport` is the render target size in pixels.
     pub fn view(&self, viewport: DVec2) -> View {
         let ppt = self.pixels_per_tile();
         // The world's position of the target's top-left corner, in pixels, rounded to whole pixels.
         let corner_px = (self.centre * ppt - viewport * 0.5).round();
-        View { centre: (corner_px + viewport * 0.5) / ppt, pixels_per_tile: ppt }
+        View { centre: (corner_px + viewport * 0.5) / ppt, pixels_per_tile: ppt, ticks: 0.0 }
     }
 }

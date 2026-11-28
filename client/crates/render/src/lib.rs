@@ -7,7 +7,9 @@
 //! comparing against the game's own screenshots: both go through one encoding path, so a capture
 //! is exactly what the window would show.
 
+pub mod game_shader;
 mod sprite_pass;
+mod water_pass;
 mod world_pass;
 
 use std::sync::Arc;
@@ -17,10 +19,12 @@ use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
 pub use sprite_pass::{AtlasRegion, SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance};
+pub use water_pass::{WaterEffect, WaterTile};
 pub use wgpu::PresentMode;
 pub use world_pass::BoxInstance;
 
 use sprite_pass::SpritePass;
+use water_pass::WaterPass;
 use world_pass::WorldPass;
 
 /// Pixels per tile at Factorio's zoom 1.
@@ -36,6 +40,8 @@ pub struct View {
     pub centre: DVec2,
     /// Physical pixels per tile.
     pub pixels_per_tile: f64,
+    /// Game time in ticks, with the fraction since the last one (animations run at display rate).
+    pub ticks: f64,
 }
 
 #[repr(C)]
@@ -62,6 +68,8 @@ pub struct Renderer {
     grid_pipeline: wgpu::RenderPipeline,
     world: WorldPass,
     sprites: SpritePass,
+    /// The game's water shader, once [`Renderer::enable_water`] succeeds.
+    water: Option<WaterPass>,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
 }
@@ -105,6 +113,8 @@ impl Renderer {
             config.format = srgb;
         }
         config.present_mode = pick_present_mode(&supported_present_modes, present_mode);
+        // The game's shaders write display values: they draw through a non-sRGB view.
+        config.view_formats = vec![config.format.remove_srgb_suffix()];
         // Frames the GPU may queue ahead of the display. Lower is less input-to-screen latency.
         config.desired_maximum_frame_latency = frame_latency.max(1);
         surface.configure(&device, &config);
@@ -138,7 +148,7 @@ impl Renderer {
             present_mode: PresentMode::Fifo,
             desired_maximum_frame_latency: 1,
             alpha_mode: wgpu::CompositeAlphaMode::Opaque,
-            view_formats: Vec::new(),
+            view_formats: vec![wgpu::TextureFormat::Rgba8Unorm],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         Ok(Self::build(device, queue, config, None, Vec::new(), adapter_info))
@@ -213,6 +223,7 @@ impl Renderer {
         Self {
             world,
             sprites,
+            water: None,
             surface,
             device,
             queue,
@@ -276,11 +287,41 @@ impl Renderer {
     pub fn remove_chunk(&mut self, chunk: (i32, i32)) {
         self.world.remove_chunk(chunk);
         self.sprites.remove_chunk(chunk);
+        if let Some(w) = &mut self.water {
+            w.remove_chunk(chunk);
+        }
     }
 
     pub fn clear_chunks(&mut self) {
         self.world.clear_chunks();
         self.sprites.clear_chunks();
+        if let Some(w) = &mut self.water {
+            w.clear();
+        }
+    }
+
+    /// Draws water with the game's own water shader pair (see `water_pass`). On error water stays
+    /// as the tiles' pictures.
+    pub fn enable_water(
+        &mut self,
+        vert: &unleashed_assets::shaders::Compiled,
+        frag: &unleashed_assets::shaders::Compiled,
+        effect: &WaterEffect,
+    ) -> Result<()> {
+        let format = self.config.format.remove_srgb_suffix();
+        self.water = Some(WaterPass::new(&self.device, &self.queue, vert, frag, format, effect)?);
+        Ok(())
+    }
+
+    pub fn water_enabled(&self) -> bool {
+        self.water.is_some()
+    }
+
+    /// Replaces a chunk's water tiles (drawn by the water shader, under its terrain sprites).
+    pub fn set_chunk_water(&mut self, chunk: (i32, i32), tiles: &[WaterTile]) {
+        if let Some(w) = &mut self.water {
+            w.set_chunk(&self.device, &self.queue, chunk, tiles);
+        }
     }
 
     /// Replaces a chunk's terrain: sprites drawn after its map colours and before everything else,
@@ -317,8 +358,7 @@ impl Renderer {
     /// given, then `boxes`. The test grid shows while there are no chunks.
     pub fn draw(&mut self, frame: Frame, view: &View, sprites: &[SpriteInstance], boxes: &[BoxInstance]) {
         let frame = frame.0;
-        let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let encoder = self.encode(&target, view, sprites, boxes);
+        let encoder = self.encode(&frame.texture, view, sprites, boxes);
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);
     }
@@ -336,10 +376,9 @@ impl Renderer {
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+            view_formats: &[format.remove_srgb_suffix()],
         });
-        let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.encode(&target, view, sprites, boxes);
+        let mut encoder = self.encode(&texture, view, sprites, boxes);
         let row = w * 4;
         let padded_row = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -388,14 +427,16 @@ impl Renderer {
         Ok(out)
     }
 
-    /// Records a frame's drawing into `target`: chunk tiles, then `sprites`, then `boxes`.
+    /// Records a frame's drawing into `texture`: chunk tiles, water, terrain, then `sprites`, then
+    /// `boxes`.
     fn encode(
         &mut self,
-        target: &wgpu::TextureView,
+        texture: &wgpu::Texture,
         view: &View,
         sprites: &[SpriteInstance],
         boxes: &[BoxInstance],
     ) -> wgpu::CommandEncoder {
+        let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let tile = view.centre.floor();
         let uniform = CameraUniform {
             tile: [tile.x as i32, tile.y as i32],
@@ -407,47 +448,82 @@ impl Renderer {
         self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
         self.world.prepare(&self.device, &self.queue, boxes);
         self.sprites.prepare(&self.device, &self.queue, sprites);
+        // Chunks in view (a big tile picture never reaches past its chunk).
+        let half = DVec2::new(self.config.width as f64, self.config.height as f64) * 0.5 / view.pixels_per_tile;
+        let lo = ((view.centre - half) / CHUNK_TILES).floor();
+        let hi = ((view.centre + half) / CHUNK_TILES).floor();
+        let (xs, ys) = ((lo.x as i32, hi.x as i32), (lo.y as i32, hi.y as i32));
+        let world_chunks = self.world.has_chunks();
+        if let Some(w) = self.water.as_mut().filter(|w| w.has_chunks() && world_chunks) {
+            let viewport = (self.config.width, self.config.height);
+            w.prepare(&self.queue, view.centre, view.pixels_per_tile, viewport, view.ticks);
+        }
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        // The map colours (or the test grid).
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("world"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+            let mut pass = begin(&mut encoder, "world", &target, true, 1);
             if self.world.has_chunks() {
                 self.world.draw_chunks(&mut pass, &self.camera_bind_group);
-                // Terrain of the chunks in view (a big tile picture never reaches past its chunk).
-                let half = DVec2::new(self.config.width as f64, self.config.height as f64) * 0.5 / view.pixels_per_tile;
-                let lo = ((view.centre - half) / CHUNK_TILES).floor();
-                let hi = ((view.centre + half) / CHUNK_TILES).floor();
-                self.sprites.draw_chunks(
-                    &mut pass,
-                    &self.camera_bind_group,
-                    (lo.x as i32, hi.x as i32),
-                    (lo.y as i32, hi.y as i32),
-                );
             } else {
                 pass.set_pipeline(&self.grid_pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 pass.draw(0..3, 0..1);
+            }
+        }
+        // Water, through a non-sRGB view: the game's shader writes display values.
+        if let Some(w) = &self.water
+            && w.has_chunks()
+            && self.world.has_chunks()
+        {
+            let raw = texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(texture.format().remove_srgb_suffix()),
+                ..Default::default()
+            });
+            let mut pass = begin(&mut encoder, "water", &raw, false, w.outputs);
+            w.draw(&mut pass, xs, ys);
+        }
+        // Terrain, sprites and boxes.
+        {
+            let mut pass = begin(&mut encoder, "terrain and sprites", &target, false, 1);
+            if self.world.has_chunks() {
+                self.sprites.draw_chunks(&mut pass, &self.camera_bind_group, xs, ys);
             }
             self.sprites.draw(&mut pass, &self.camera_bind_group);
             self.world.draw_boxes(&mut pass, &self.camera_bind_group);
         }
         encoder
     }
+}
+
+/// A render pass into `view` (its first attachment; `outputs` attachments in all, the rest unused).
+fn begin<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+    clear: bool,
+    outputs: usize,
+) -> wgpu::RenderPass<'e> {
+    let mut attachments = vec![Some(wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load: if clear { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
+            store: wgpu::StoreOp::Store,
+        },
+    })];
+    attachments.resize(outputs.max(1), None);
+    encoder
+        .begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &attachments,
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
+        .forget_lifetime()
 }
 
 fn pick_present_mode(supported: &[PresentMode], wanted: PresentMode) -> PresentMode {
