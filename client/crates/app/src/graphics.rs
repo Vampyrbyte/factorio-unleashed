@@ -62,7 +62,6 @@ pub struct Placed<'a> {
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.
-#[allow(dead_code)] // Called by the game loop from the next change.
 pub struct WireEnds {
     pub a: [f64; 2],
     pub b: [f64; 2],
@@ -342,7 +341,6 @@ impl Graphics {
     }
 
     /// Adds the sprites of hanging copper wires and their shadows to `out`.
-    #[allow(dead_code)] // Called by the game loop from the next change.
     pub fn place_wires(&mut self, wires: &[WireEnds], out: &mut Vec<(SortKey, SpriteInstance)>) {
         let Some(style) = self.db.as_ref().and_then(|db| db.wires.clone()) else { return };
         let mut pieces: Vec<WirePiece> = Vec::new();

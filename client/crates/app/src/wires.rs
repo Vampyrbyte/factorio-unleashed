@@ -4,9 +4,6 @@
 //! turns its picture to face its wires (`PoleWires::facing`), and each wire starts and ends at the
 //! wire ends of those facings. Pure: the game loop draws what this returns.
 
-// Used by the game loop from the next change.
-#![allow(dead_code)]
-
 use std::collections::{BTreeSet, HashMap};
 
 use unleashed_assets::PoleWires;
