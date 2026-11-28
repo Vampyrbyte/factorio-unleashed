@@ -467,9 +467,16 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     match closely; MAE 12.6 → 9.1. Known difference: across a one-tile gap between two
     grass tiles the game fills the gap, we leave a slight pinch (two side masks).
   - Tile placement v2 also checked: natural sand looks like the game's, no grid.
+- **Shorelines v1 (2026-11-28):** a tile's `transitions[]` entry for a neighbour in its
+  `to_tiles` (water, out-of-map) replaces its ground transition there, drawn the same
+  way (mask, then the overlay, two tiles tall, hanging a tile down). 73 special
+  transitions in vanilla, all pieces inside their sheets. In the scene's water row the
+  shore shapes match the game's; the water itself is still the static picture (the game
+  draws it lighter, with highlights, through its water shader). Not read yet:
+  background layers, effect maps, `transitions_between_transitions`.
 
 **Next:**
-1. Shorelines and out-of-map edges (`transitions`), together with water animation.
+1. Water: animation and the water shader's look (effect maps, highlights).
 2. Then the rest of Phase 1 (decoratives, entities, camera completion, harness).
 
 ## Phases

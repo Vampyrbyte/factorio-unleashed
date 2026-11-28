@@ -1,7 +1,8 @@
 //! Tile graphics: each tile prototype's pictures (`variants.main` or `variants.material_background`),
-//! its draw layer and its transition onto lower tiles (`variants.transition`: a mask, and for
-//! concrete-like tiles an overlay), from the data dump. Transitions to special tiles (shorelines,
-//! out-of-map: `transitions`) come later.
+//! its draw layer, its transition onto lower tiles (`variants.transition`: a mask, and for
+//! concrete-like tiles an overlay) and its transitions onto special tiles (`transitions`: shorelines,
+//! out-of-map), from the data dump. Background layers, effect maps and transitions between
+//! transitions aren't read yet.
 //!
 //! Driven by the prototype data alone, so modded tiles work the same way as vanilla ones.
 
@@ -183,9 +184,16 @@ pub struct TileGraphics {
     /// `transition_merges_with_tile`: no transitions between this and that tile, which it's drawn as
     /// for transitions.
     pub merges_with: Option<String>,
-    /// Tiles this has special transitions to (`transitions[].to_tiles`): no ground transition onto
-    /// them.
-    pub special_to: Vec<String>,
+    /// Transitions onto particular tiles (`transitions`: water, out-of-map), used instead of
+    /// `transition` onto those.
+    pub special: Vec<SpecialTransition>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpecialTransition {
+    pub to_tiles: Vec<String>,
+    /// `None` when this tile draws nothing onto them.
+    pub transition: Option<Transition>,
 }
 
 /// Picks an index from `r` in [0, 1) by `weights` (equal over `count` when empty).
@@ -282,21 +290,28 @@ impl TileGraphics {
         let layer = num(proto, "layer").unwrap_or(0.0) as i32;
         let pictures = Self::pictures(variants)?;
         let empty = variants.get("empty_transitions").and_then(Value::as_bool) == Some(true);
-        let special_to = proto
+        let special = proto
             .get("transitions")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|t| t.get("to_tiles")?.as_array())
-            .flatten()
-            .filter_map(|n| n.as_str().map(String::from))
+            .map(|t| SpecialTransition {
+                to_tiles: t
+                    .get("to_tiles")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(String::from))
+                    .collect(),
+                transition: transition(t),
+            })
             .collect();
         Some(Self {
             layer,
             pictures,
             transition: if empty { None } else { variants.get("transition").and_then(transition) },
             merges_with: proto.get("transition_merges_with_tile").and_then(Value::as_str).map(String::from),
-            special_to,
+            special,
         })
     }
 

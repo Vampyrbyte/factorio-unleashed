@@ -79,20 +79,27 @@ fn main() -> Result<()> {
             }
         }
     };
+    let mut special = 0;
     for (name, t) in &db.tiles {
-        let Some(tr) = &t.transition else { continue };
-        with_transition += 1;
-        check(name, "mask", &tr.mask);
-        if let Some(o) = &tr.overlay {
-            check(name, "overlay", o);
+        if let Some(tr) = &t.transition {
+            with_transition += 1;
+            check(name, "mask", &tr.mask);
+            if let Some(o) = &tr.overlay {
+                check(name, "overlay", o);
+            }
+        }
+        for s in &t.special {
+            let Some(tr) = &s.transition else { continue };
+            special += 1;
+            let to = s.to_tiles.first().map_or("?", String::as_str);
+            check(name, &format!("mask to {to}"), &tr.mask);
+            if let Some(o) = &tr.overlay {
+                check(name, &format!("overlay to {to}"), o);
+            }
         }
     }
     files.extend(sizes.keys().cloned());
-    println!(
-        "
-tiles with a ground transition: {with_transition}/{}",
-        db.tiles.len()
-    );
+    println!("\ntiles with a ground transition: {with_transition}/{}; special transitions: {special}", db.tiles.len());
     println!("transition pieces outside their sheet: {}", out_of_sheet.len());
     for l in out_of_sheet.iter().take(10) {
         println!("  {l}");

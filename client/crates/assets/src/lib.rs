@@ -14,7 +14,8 @@ pub use graphics::{EntityGraphics, Layer, LayerKind, RenderLayer, Selector, Spri
 pub use install::{Install, cache_dir, ensure_dump, load_dump};
 pub use loader::{Loaded, Pixels, SpriteLoader};
 pub use tiles::{
-    MainPictures, Material, Piece, PieceKind, PieceSet, TileGraphics, TilePictures, Transition, pick_weighted,
+    MainPictures, Material, Piece, PieceKind, PieceSet, SpecialTransition, TileGraphics, TilePictures, Transition,
+    pick_weighted,
 };
 
 /// Every entity and tile prototype's graphics, by prototype name.

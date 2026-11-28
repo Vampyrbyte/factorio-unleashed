@@ -14,8 +14,8 @@ Then:
 
 Without --save, a fixed-seed freeplay map is made once and reused (no intro dialog, no crash site).
 --scene paints a test scene around --at first (in the run's copy of the save): `transitions` is shapes
-of concrete, refined concrete, stone path, grass and hazard concrete on sand, covering every
-transition piece (view it with --size 1536x1024 at zoom 1).
+of concrete, refined concrete, stone path, grass, hazard concrete and water on sand, covering every
+transition piece (view it with --size 1536x1152 at zoom 1).
 Factorio is started on X11 (XWayland), where its display index is honoured; the display it lands on is
 checked against its own display list and it's restarted on the right one if needed.
 """

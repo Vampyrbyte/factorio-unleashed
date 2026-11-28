@@ -74,7 +74,7 @@ local SHAPES = {
   { "#.#", "###" },
   { "#.#" },
 }
-local ROWS = { "concrete", "refined-concrete", "stone-path", "grass-1", "hazard-concrete-left" }
+local ROWS = { "concrete", "refined-concrete", "stone-path", "grass-1", "hazard-concrete-left", "water" }
 
 local function scene(msg)
   if msg.name ~= "transitions" then

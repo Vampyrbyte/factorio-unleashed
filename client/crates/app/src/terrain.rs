@@ -8,7 +8,8 @@
 //!
 //! Transitions: a tile spreads onto each lower neighbour as its own picture through a mask piece
 //! (side, corners, U, O, picked by which sides and corners it touches), with an overlay piece on top
-//! for concrete-like tiles. Shorelines and out-of-map edges (`transitions`) come later.
+//! for concrete-like tiles. Onto water and out-of-map, a tile's transition for those (`transitions`:
+//! shorelines) is used the same way, its overlay hanging a tile further down.
 
 use std::collections::HashMap;
 
@@ -60,12 +61,16 @@ impl<'a> Cell<'a> {
         Some(Self { name, root, g })
     }
 
-    /// Whether `self` spreads onto `lower`, and how.
+    /// Whether `self` spreads onto `lower`, and how: its transition for that tile in particular
+    /// (shorelines), or else its ground transition when it's on a higher layer.
     fn spreads_onto(&self, lower: &Cell) -> Option<&'a Transition> {
-        if self.root == lower.root || self.g.layer <= lower.g.layer {
+        if self.root == lower.root {
             return None;
         }
-        if self.g.special_to.iter().any(|t| t == lower.name || t == lower.root) {
+        if let Some(s) = self.g.special.iter().find(|s| s.to_tiles.iter().any(|t| t == lower.name || t == lower.root)) {
+            return s.transition.as_ref();
+        }
+        if self.g.layer <= lower.g.layer {
             return None;
         }
         self.g.transition.as_ref()
@@ -318,7 +323,7 @@ mod tests {
             pictures: TilePictures::Main(sizes),
             transition: None,
             merges_with: None,
-            special_to: Vec::new(),
+            special: Vec::new(),
         }
     }
 
