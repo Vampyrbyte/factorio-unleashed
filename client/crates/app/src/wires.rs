@@ -1,0 +1,177 @@
+//! Which copper wires to draw between the poles in view, and where each one hangs from.
+//!
+//! A wire joins two poles when either lists the other among its copper wire targets. Each pole
+//! turns its picture to face its wires (`PoleWires::facing`), and each wire starts and ends at the
+//! wire ends of those facings. Pure: the game loop draws what this returns.
+
+// Used by the game loop from the next change.
+#![allow(dead_code)]
+
+use std::collections::{BTreeSet, HashMap};
+
+use unleashed_assets::PoleWires;
+
+/// A pole in view: its unit number, position (tiles), copper wire ends, and the unit numbers
+/// its copper wires go to.
+pub struct PoleAt<'a> {
+    pub unit: u64,
+    pub pos: [f64; 2],
+    pub ends: &'a PoleWires,
+    pub copper: &'a [u64],
+}
+
+/// One wire to draw: where it joins each pole, and where its shadow does (tiles).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WireSpan {
+    pub a: [f64; 2],
+    pub b: [f64; 2],
+    pub shadow_a: [f64; 2],
+    pub shadow_b: [f64; 2],
+}
+
+/// Index of each pole in `poles`, by unit number.
+fn by_unit(poles: &[PoleAt]) -> HashMap<u64, usize> {
+    poles.iter().enumerate().map(|(i, p)| (p.unit, i)).collect()
+}
+
+/// The pairs of poles in `poles` joined by a wire, each once, as (lower unit, higher unit).
+/// Sorted, so the order is stable.
+fn joined_pairs(poles: &[PoleAt]) -> BTreeSet<(u64, u64)> {
+    let units = by_unit(poles);
+    let mut pairs = BTreeSet::new();
+    for p in poles {
+        for &other in p.copper {
+            if other != p.unit && units.contains_key(&other) {
+                pairs.insert((p.unit.min(other), p.unit.max(other)));
+            }
+        }
+    }
+    pairs
+}
+
+/// Each pole's facing (an index into its `ends`), by unit number.
+pub fn facings(poles: &[PoleAt]) -> HashMap<u64, usize> {
+    let units = by_unit(poles);
+    // The directions from each pole to the poles it's joined with.
+    let mut dirs: HashMap<u64, Vec<[f64; 2]>> = HashMap::new();
+    for (lo, hi) in joined_pairs(poles) {
+        let (a, b) = (&poles[units[&lo]], &poles[units[&hi]]);
+        dirs.entry(lo).or_default().push([b.pos[0] - a.pos[0], b.pos[1] - a.pos[1]]);
+        dirs.entry(hi).or_default().push([a.pos[0] - b.pos[0], a.pos[1] - b.pos[1]]);
+    }
+    poles.iter().map(|p| (p.unit, p.ends.facing(dirs.get(&p.unit).into_iter().flatten().copied()))).collect()
+}
+
+/// The wires between poles in `poles`, each once.
+pub fn spans(poles: &[PoleAt], facings: &HashMap<u64, usize>) -> Vec<WireSpan> {
+    let units = by_unit(poles);
+    // A pole's wire end and shadow end (tiles), for its facing.
+    let ends = |unit: u64| {
+        let p = &poles[units[&unit]];
+        let end = p.ends.ends[facings.get(&unit).copied().unwrap_or(0)];
+        let at = |o: [f32; 2]| [p.pos[0] + o[0] as f64, p.pos[1] + o[1] as f64];
+        (at(end.wire), at(end.shadow))
+    };
+    joined_pairs(poles)
+        .into_iter()
+        .map(|(lo, hi)| {
+            let ((a, shadow_a), (b, shadow_b)) = (ends(lo), ends(hi));
+            WireSpan { a, b, shadow_a, shadow_b }
+        })
+        .collect()
+}
+
+/// The 16-way direction that picks picture `facing` of `count` (pictures with a
+/// `direction_count` are chosen by direction: `round(dir16 / 16 * count) % count`).
+pub fn facing_dir16(facing: usize, count: usize) -> u8 {
+    (facing as f64 * 16.0 / count.max(1) as f64).round() as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use unleashed_assets::wires::WireEnd;
+
+    use super::*;
+
+    fn wire_ends() -> PoleWires {
+        PoleWires { ends: vec![WireEnd { wire: [0.0, -2.5], shadow: [2.0, 0.0] }; 4] }
+    }
+
+    fn pole<'a>(unit: u64, pos: [f64; 2], ends: &'a PoleWires, copper: &'a [u64]) -> PoleAt<'a> {
+        PoleAt { unit, pos, ends, copper }
+    }
+
+    #[test]
+    fn one_span_from_one_side_listing() {
+        let ends = wire_ends();
+        let (c1, c2): (&[u64], &[u64]) = (&[2], &[]);
+        let poles = [pole(1, [0.0, 0.0], &ends, c1), pole(2, [5.0, 0.0], &ends, c2)];
+        let spans = spans(&poles, &facings(&poles));
+        assert_eq!(spans.len(), 1);
+        let s = spans[0];
+        assert_eq!(s.a, [0.0, -2.5]);
+        assert_eq!(s.b, [5.0, -2.5]);
+        assert_eq!(s.shadow_a, [2.0, 0.0]);
+        assert_eq!(s.shadow_b, [7.0, 0.0]);
+    }
+
+    #[test]
+    fn listing_each_other_is_one_span() {
+        let ends = wire_ends();
+        let (c1, c2): (&[u64], &[u64]) = (&[2], &[1]);
+        let poles = [pole(1, [0.0, 0.0], &ends, c1), pole(2, [5.0, 0.0], &ends, c2)];
+        assert_eq!(spans(&poles, &facings(&poles)).len(), 1);
+    }
+
+    #[test]
+    fn unknown_targets_make_no_span() {
+        let ends = wire_ends();
+        let (c1, c2): (&[u64], &[u64]) = (&[3], &[]);
+        let poles = [pole(1, [0.0, 0.0], &ends, c1), pole(2, [5.0, 0.0], &ends, c2)];
+        assert!(spans(&poles, &facings(&poles)).is_empty());
+    }
+
+    #[test]
+    fn lower_unit_is_a() {
+        let ends = wire_ends();
+        let (c7, c3): (&[u64], &[u64]) = (&[3], &[]);
+        let poles = [pole(7, [0.0, 0.0], &ends, c7), pole(3, [5.0, 0.0], &ends, c3)];
+        let spans = spans(&poles, &facings(&poles));
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].a, [5.0, -2.5]);
+        assert_eq!(spans[0].b, [0.0, -2.5]);
+    }
+
+    #[test]
+    fn facings_follow_the_wires() {
+        let ends = wire_ends();
+        // East-west wire between 1 and 2; north-south wire between 4 and 5; 9 has none.
+        let poles = [
+            pole(1, [0.0, 0.0], &ends, &[2]),
+            pole(2, [5.0, 0.0], &ends, &[]),
+            pole(4, [20.0, 0.0], &ends, &[5]),
+            pole(5, [20.0, 5.0], &ends, &[]),
+            pole(9, [40.0, 40.0], &ends, &[]),
+        ];
+        let f = facings(&poles);
+        assert_eq!(f[&1], 2);
+        assert_eq!(f[&2], 2);
+        assert_eq!(f[&4], 0);
+        assert_eq!(f[&5], 0);
+        assert_eq!(f[&9], 0);
+    }
+
+    #[test]
+    fn facing_dir16_picks_pictures_by_direction() {
+        for f in 0..4 {
+            assert_eq!(facing_dir16(f, 4), 4 * f as u8);
+        }
+        assert_eq!(facing_dir16(0, 0), 0);
+        for count in 1..=16 {
+            for f in 0..count {
+                let dir = facing_dir16(f, count);
+                assert_eq!(((dir as f32 / 16.0 * count as f32).round() as usize) % count, f, "{f} of {count}");
+            }
+        }
+    }
+}

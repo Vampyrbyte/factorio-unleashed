@@ -10,6 +10,7 @@ mod graphics;
 mod offscreen;
 mod stats;
 mod terrain;
+mod wires;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
