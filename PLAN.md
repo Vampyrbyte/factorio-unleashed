@@ -519,6 +519,24 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
   - Against the game at zoom 2: a one-tile water ring MAE 14.9 → 7.0 (pixels off by
     >32: 3.5%); a straight shore fades to sand like the game's. Ours is a little greyer
     than the game's teal in very narrow water.
+- **Camera v1 (2026-11-28):** every motion eases at display rate and then settles exactly,
+  so a still camera is bit-for-bit still and the pixel snapping never flicks.
+  - **Follow:** a critically damped spring (solved exactly per frame, so the path is the
+    same at any frame rate) towards the player extrapolated from its last two tick samples
+    by the animation clock, with its velocity fed forward. A running player stays centred
+    (~0.08 tiles behind) and the world pans evenly between the 60 Hz samples: in a 240 Hz
+    unit test with arrival jitter, the per-frame step's sd is 0.14% of the step.
+  - **Zoom:** 1.1 per wheel notch, animated in log space (~100 ms), counted in notches so it
+    returns exactly to where it started. Limits 0.25 to 4 (roughly the game view's; the map
+    view isn't ours yet). About the cursor in free camera, about the player when following.
+  - **Pan:** keys and fullscreen edge scroll at 1600 px/s with a ~100 ms ramp and glide;
+    mouse drag 1:1.
+  - **Frame pacing:** under vsync the camera advances by whole refresh intervals rather than
+    the measured frame time, whose scheduling wobble would otherwise show as judder.
+  - **Measured:** the per-second stats line gives the camera's step per frame, mean and sd,
+    before and after snapping (`--auto-pan 1600` at 60 Hz: 26.67 px, sd 0.000; snapped
+    sd 0.47, the 26/27 alternation).
+  - Not yet: streaming margin growing with pan speed; timing against `wp_presentation`.
 
 - **Entities v2 (2026-11-28)**, checked with `capture.py --scene entities` (a grid of
   common base entities and belt runs; full view MAE 9.35 → 8.6):
@@ -557,9 +575,8 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
 
 **Next:**
 1. The rest of Phase 1: entity animation and machine states (needs bridge data),
-   shadows done properly, lighting, wires, camera completion, pan-smoothness checks
-   (see the harness). Decoratives later (nice to have).
-2. Then the rest of Phase 1 (decoratives, entities, camera completion, harness).
+   shadows done properly, lighting, wires, pan-smoothness checks (see the harness).
+   Decoratives later (nice to have).
 
 ## Phases
 
