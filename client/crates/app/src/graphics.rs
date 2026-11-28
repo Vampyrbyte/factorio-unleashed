@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
 use anyhow::{Context, Result};
+use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
     BeltShape, GraphicsDb, Install, Layer, LayerKind, RenderLayer, Selector, SpriteLoader, SpriteRect,
 };
@@ -60,6 +61,15 @@ pub struct Placed<'a> {
     pub belt: BeltShape,
 }
 
+/// A wire to draw, in tiles: the ends of the wire, and of its shadow.
+#[allow(dead_code)] // Called by the game loop from the next change.
+pub struct WireEnds {
+    pub a: [f64; 2],
+    pub b: [f64; 2],
+    pub shadow_a: [f64; 2],
+    pub shadow_b: [f64; 2],
+}
+
 impl Graphics {
     pub fn new(install: Install) -> Self {
         let install = Arc::new(install);
@@ -92,7 +102,12 @@ impl Graphics {
                 let result = (|| {
                     let started = std::time::Instant::now();
                     let dump = unleashed_assets::ensure_dump(&install, &mods)?;
-                    let db = GraphicsDb::from_dump(&unleashed_assets::load_dump(&dump)?);
+                    let mut db = GraphicsDb::from_dump(&unleashed_assets::load_dump(&dump)?);
+                    match db.wire_pictures.as_ref().map(|p| p.measure(&install)) {
+                        Some(Ok(style)) => db.wires = Some(style),
+                        Some(Err(e)) => log::warn!("wires not drawn: {e:#}"),
+                        None => log::warn!("wires not drawn: no wire pictures in the data"),
+                    }
                     let missing: usize = db.missing.values().map(Vec::len).sum();
                     log::info!(
                         "graphics: {} entity prototypes with pictures, {missing} without ({:.1}s)",
@@ -324,6 +339,39 @@ impl Graphics {
             }
         }
         drawn || layers.iter().any(|l| matches!(self.regions.get(&l.rect), Some(Region::Requested)))
+    }
+
+    /// Adds the sprites of hanging copper wires and their shadows to `out`.
+    #[allow(dead_code)] // Called by the game loop from the next change.
+    pub fn place_wires(&mut self, wires: &[WireEnds], out: &mut Vec<(SortKey, SpriteInstance)>) {
+        let Some(style) = self.db.as_ref().and_then(|db| db.wires.clone()) else { return };
+        let mut pieces: Vec<WirePiece> = Vec::new();
+        for wire in wires {
+            let length = (wire.b[0] - wire.a[0]).hypot(wire.b[1] - wire.a[1]);
+            // The wire and its shadow share the scale, so the shadow bows as far as the wire sags.
+            let scale = sag_scale(length);
+            let parts = [
+                (2u8, wire.a, wire.b, [0.0, 1.0], &style.copper),
+                (SHADOW_PASS, wire.shadow_a, wire.shadow_b, [-1.0, 0.0], &style.shadow),
+            ];
+            for (pass, a, b, down, look) in parts {
+                pieces.clear();
+                hang(a, b, down, look, scale, &mut pieces);
+                for (i, piece) in pieces.iter().enumerate() {
+                    let key = (
+                        pass,
+                        RenderLayer::Wires,
+                        (piece.centre[1] * 256.0) as i64,
+                        (piece.centre[0] * 256.0) as i64,
+                        i as u16,
+                    );
+                    // The 1/32 tile overlap hides the seams between pieces.
+                    let size = [piece.length as f32 + 1.0 / 32.0, look.thickness()];
+                    let centre = (piece.centre[0], piece.centre[1]);
+                    self.push_layer(&look.strip, centre, size, piece.angle as f32, look.strip.tint, key, out);
+                }
+            }
+        }
     }
 
     /// Sends this frame's sprite requests to the loader threads.
