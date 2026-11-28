@@ -372,6 +372,51 @@ the runs are repetitive, so they go to a cheaper model). It drives `tools/captur
 The agent builds, runs the scenes, diffs, triages and reports with images. It
 doesn't change renderer code unless asked.
 
+## Working with agents
+
+The work is split between a planner and three subagents in `.claude/agents/`:
+
+| Agent | Model | Job |
+|---|---|---|
+| main session (planner) | Opus | Plans, writes task briefs, makes design choices with the user, merges |
+| `unleashed-coder` | Haiku | Implements one brief in its own worktree and commits there |
+| `unleashed-reviewer` | Sonnet | Reviews the branch against its brief: bugs, rules, tests, quality. Read-only |
+| `factorio-tester` | Sonnet | Captures and harness runs against the game. Read-only |
+
+**The loop for each task:** brief → coder (worktree) → reviewer → fixes, as a follow-up
+brief to the coder → tester, when the change is visible → planner merges into `main` and
+updates "Phase 1 progress".
+
+### Task briefs
+
+Features are broken down into briefs small enough for Haiku. That means all the design
+is done in the brief, and the coder only has to implement it:
+
+- **Size:** one concern, about 1 to 3 files and a few hundred lines at most. Split
+  anything bigger: data model, loader, render pass and capture scene are separate briefs.
+- **No open choices:** the brief names the types, functions, signatures, file locations and
+  the algorithm, including the rule to use when the game's behaviour is unknown. If the
+  coder would have to pick, the planner picks.
+- **Self-checking:** every brief ends with checks the coder can run itself, such as unit tests
+  with expected values or a command and its expected output. Checks that need Factorio go
+  to the tester afterwards.
+- **Ordered:** briefs that depend on each other run one after another, with each based on
+  the merged result of the one before. Independent briefs can run in parallel worktrees,
+  as long as they don't touch the same files.
+
+A brief has these parts:
+
+```
+Goal:        one sentence: what exists after this brief that didn't before.
+Context:     the files to read first, and the existing helpers to reuse.
+Files:       each file to create or change.
+Interfaces:  exact signatures and types (Rust code), and where they're called from.
+Steps:       numbered and concrete, including the algorithm and the constants.
+Out of scope: what not to touch.
+Acceptance:  the unit tests to add (inputs → expected results), and any command plus
+             its expected output.
+```
+
 ## Phase 0 results (2026-11-27)
 
 Measured on the dev machine (RTX 3080, DP-1 2560×1440 @ 240 Hz) with vanilla 2.1.25 and the
@@ -586,7 +631,7 @@ client/                   Rust workspace
   crates/render/          wgpu renderer
   crates/app/             winit app, camera, input; --offscreen
 tools/                    scenes mod, reference capture, diff, launch scripts
-.claude/agents/           factorio-tester.md
+.claude/agents/           factorio-tester, unleashed-coder, unleashed-reviewer
 LICENSE                   GPL-3.0
 PLAN.md
 ```
