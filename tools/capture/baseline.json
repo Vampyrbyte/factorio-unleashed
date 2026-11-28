@@ -1,0 +1,57 @@
+{
+ "_doc": "Expected scores per case in cases.json (harness.py; --update-baseline rewrites the scores). A case regresses when a metric is worse than this by more than the tolerance: the default here, or the case's own.",
+ "tolerance": {
+  "mae": 0.5,
+  "over8": 1.0,
+  "over32": 0.5,
+  "psnr": 0.5
+ },
+ "cases": {
+  "belts": {
+   "mae": 15.2,
+   "over8": 55.2,
+   "over32": 15.2,
+   "psnr": 19.95,
+   "tolerance": {"mae": 1.0, "over8": 1.5, "over32": 1.5},
+   "note": "belts animate and the client's frame isn't the game's yet: runs vary by about MAE 0.9, >32 by 1.9"
+  },
+  "entities": {
+   "mae": 8.73,
+   "over8": 43.5,
+   "over32": 5.73,
+   "psnr": 24.93,
+   "tolerance": {"over32": 1.0},
+   "note": "has belts in view (see belts)"
+  },
+  "inserters": {
+   "mae": 15.33,
+   "over8": 60.76,
+   "over32": 14.59,
+   "psnr": 19.55
+  },
+  "natural": {
+   "mae": 16.93,
+   "over8": 69.0,
+   "over32": 22.39,
+   "psnr": 20.04
+  },
+  "open-water": {
+   "mae": 5.05,
+   "over8": 24.67,
+   "over32": 4.57,
+   "psnr": 27.74
+  },
+  "shore": {
+   "mae": 7.24,
+   "over8": 38.42,
+   "over32": 3.47,
+   "psnr": 27.09
+  },
+  "transitions": {
+   "mae": 8.76,
+   "over8": 44.26,
+   "over32": 5.81,
+   "psnr": 25.49
+  }
+ }
+}

@@ -16,10 +16,13 @@ Without --save, a fixed-seed freeplay map is made once and reused (no intro dial
 --scene paints a test scene around --at first (in the run's copy of the save): `transitions` is shapes
 of concrete, refined concrete, stone path, grass, hazard concrete and water on sand, covering every
 transition piece (view it with --size 1536x1152 at zoom 1); `water` is a plain 48 x 48 pond; `entities` a grid of common entities.
+harness.py runs a list of views (cases.json) the same way, in one session.
 Factorio is started on X11 (XWayland), where its display index is honoured; the display it lands on is
 checked against its own display list and it's restarted on the right one if needed.
 """
 import argparse
+import contextlib
+import itertools
 import json
 import os
 import re
@@ -36,6 +39,10 @@ TOOLS = Path(__file__).resolve().parent
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "factorio-unleashed"
 INSTANCE = CACHE / "capture"
 
+# Request ids for the capture mod: each request is resent until answered, so ids must not repeat in a
+# session or a late answer to one could be taken for the next.
+REQUEST_IDS = itertools.count(1)
+
 DISPLAY_LINE = re.compile(r"^\s*[\d.]+\s+\[(\d+)\]: (\S+)")
 SCREEN_LINE = re.compile(r"\[Screen: (\d+)\]")
 
@@ -44,27 +51,32 @@ def log(msg):
     print(f"[capture] {msg}", flush=True)
 
 
+def add_session_args(ap, client_default=REPO / "client" / "target" / "debug" / "unleashed"):
+    """The options for running the capture instance, shared with harness.py."""
+    ap.add_argument("--save", type=Path, help="save to capture from (default: a fixed-seed freeplay map)")
+    ap.add_argument("--factorio", type=Path, default=Path.home() / "factorio")
+    ap.add_argument("--bridge-mod", type=Path, help="the unleashed-bridge mod folder (default: from FACTORIO/mods)")
+    ap.add_argument("--client", type=Path, default=client_default)
+    ap.add_argument("--output", default="DP-2", help="display for the Factorio window (default DP-2)")
+    ap.add_argument("--port", type=int, default=34400, help="the instance's Lua UDP port (default 34400)")
+    ap.add_argument("--timeout", type=float, default=90, help="seconds to wait for each step (default 90)")
+    ap.add_argument("--keep-open", action="store_true", help="leave Factorio running afterwards")
+    ap.add_argument("--seed", type=int, default=20261127, help="map seed of the default map (default 20261127)")
+
+
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--save", type=Path, help="save to capture from (default: a fixed-seed freeplay map)")
+    add_session_args(ap)
     ap.add_argument("--at", default="0,0", help="view centre in tiles, X,Y (default 0,0)")
     ap.add_argument("--zoom", type=float, default=1.0)
     ap.add_argument("--size", default="1024x1024", help="image size WxH (default 1024x1024)")
     ap.add_argument("--name", default="view", help="capture name (output folder name)")
     ap.add_argument("--out", type=Path, help="output folder (default ~/.cache/factorio-unleashed/captures/NAME)")
-    ap.add_argument("--factorio", type=Path, default=Path.home() / "factorio")
-    ap.add_argument("--bridge-mod", type=Path, help="the unleashed-bridge mod folder (default: from FACTORIO/mods)")
-    ap.add_argument("--client", type=Path, default=REPO / "client" / "target" / "debug" / "unleashed")
-    ap.add_argument("--output", default="DP-2", help="display for the Factorio window (default DP-2)")
-    ap.add_argument("--port", type=int, default=34400, help="the instance's Lua UDP port (default 34400)")
-    ap.add_argument("--timeout", type=float, default=90, help="seconds to wait for each step (default 90)")
-    ap.add_argument("--keep-open", action="store_true", help="leave Factorio running afterwards")
     ap.add_argument("--game-only", action="store_true", help="only the game's screenshot: no client, no diff")
     ap.add_argument("--scene", choices=["transitions", "water", "entities"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
     ap.add_argument("--water-tick", type=int, default=0, help="the game screenshot's water animation tick (default 0)")
-    ap.add_argument("--seed", type=int, default=20261127, help="map seed of the default map (default 20261127)")
     return ap.parse_args()
 
 
@@ -199,9 +211,25 @@ def launch(args, save):
     sys.exit(f"couldn't get Factorio onto {args.output}")
 
 
-def run_client(args, out_png):
+@contextlib.contextmanager
+def session(args):
+    """Factorio up on the capture instance for the duration (stopped afterwards unless --keep-open)."""
+    if not args.client.exists():
+        sys.exit(f"no client at {args.client} (cargo build in client/)")
+    mods_dir(args)
+    save = args.save.resolve() if args.save else default_save(args)
+    game = launch(args, save)
+    try:
+        yield save
+    finally:
+        if not args.keep_open:
+            game.stop()
+
+
+def run_client(args, out_png, at, zoom, size):
+    """The client's offscreen render of a view, into out_png (its log beside it as client.log)."""
     cmd = [
-        args.client, "--offscreen", out_png, "--at", args.at, "--zoom", str(args.zoom), "--size", args.size,
+        args.client, "--offscreen", out_png, "--at", at, "--zoom", str(zoom), "--size", size,
         "--bridge", str(args.port), "--factorio", args.factorio, "--timeout", str(args.timeout),
     ]
     log("client: " + " ".join(map(str, cmd)))
@@ -215,7 +243,8 @@ def run_client(args, out_png):
 
 
 def request(args, msg, answers):
-    """Sends `msg` to the capture mod until it answers with one of `answers` (same id)."""
+    """Sends `msg` to the capture mod until it answers with one of `answers` (same id, given here)."""
+    msg = dict(msg, id=next(REQUEST_IDS))
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("127.0.0.1", 0))
     sock.settimeout(1.0)
@@ -233,24 +262,24 @@ def request(args, msg, answers):
     sys.exit("the capture mod didn't answer (is the game paused?)")
 
 
-def paint_scene(args):
-    x, y = (float(v) for v in (args.scene_at or args.at).split(","))
-    reply = request(args, {"t": "scene", "id": 2, "name": args.scene, "x": x, "y": y},
-                    ("scene_done", "scene_error"))
+def paint_scene(args, scene, at):
+    x, y = (float(v) for v in at.split(","))
+    reply = request(args, {"t": "scene", "name": scene, "x": x, "y": y}, ("scene_done", "scene_error"))
     if reply["t"] == "scene_error":
         sys.exit(f"the scene failed: {reply.get('error')}")
-    log(f"painted scene {args.scene}" + (f" (failed: {reply['failed']})" if reply.get("failed") else ""))
+    log(f"painted scene {scene} at {at}" + (f" (failed: {reply['failed']})" if reply.get("failed") else ""))
 
 
-def take_screenshot(args, name):
-    x, y = (float(v) for v in args.at.split(","))
-    w, h = (int(v) for v in args.size.split("x"))
+def take_screenshot(args, name, at, zoom, size, water_tick=0):
+    """The game's screenshot of a view; returns its path (in the instance's script-output) and tick."""
+    x, y = (float(v) for v in at.split(","))
+    w, h = (int(v) for v in size.split("x"))
     rel = f"capture/{name}.png"
     target = INSTANCE / "write" / "script-output" / rel
     if target.exists():
         target.unlink()
-    reply = request(args, {"t": "shot", "id": 1, "x": x, "y": y, "zoom": args.zoom, "w": w, "h": h, "path": rel,
-                           "daytime": 0, "water_tick": args.water_tick}, ("shot_queued", "shot_error"))
+    reply = request(args, {"t": "shot", "x": x, "y": y, "zoom": zoom, "w": w, "h": h, "path": rel,
+                           "daytime": 0, "water_tick": water_tick}, ("shot_queued", "shot_error"))
     if reply["t"] == "shot_error":
         sys.exit(f"the screenshot failed: {reply.get('error')}")
     log(f"game screenshot queued at tick {reply.get('tick')}")
@@ -271,23 +300,15 @@ def main():
     args = parse_args()
     out = args.out or CACHE / "captures" / args.name
     out.mkdir(parents=True, exist_ok=True)
-    if not args.client.exists():
-        sys.exit(f"no client at {args.client} (cargo build in client/)")
-    mods_dir(args)
-    save = args.save.resolve() if args.save else default_save(args)
-    game = launch(args, save)
-    try:
+    with session(args) as save:
         if args.scene:
-            paint_scene(args)
+            paint_scene(args, args.scene, args.scene_at or args.at)
         if not args.game_only:
-            run_client(args, out / "ours.png")
+            run_client(args, out / "ours.png", args.at, args.zoom, args.size)
         else:
             time.sleep(3)  # let the game settle after loading
-        shot, tick = take_screenshot(args, args.name)
+        shot, tick = take_screenshot(args, args.name, args.at, args.zoom, args.size, args.water_tick)
         shutil.copyfile(shot, out / "game.png")
-    finally:
-        if not args.keep_open:
-            game.stop()
     (out / "capture.json").write_text(json.dumps({
         "save": str(save), "at": args.at, "zoom": args.zoom, "size": args.size, "game_tick": tick,
     }, indent=1))

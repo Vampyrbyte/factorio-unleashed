@@ -536,10 +536,29 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     its belt starts are rounded and sit a little further back; splitters and
     underground belts lack the belt beneath them; turret masks a little olive.
 
+- **Scene harness v1 (2026-11-28):** `tools/capture/harness.py` runs every view in
+  `cases.json` in one Factorio session (about 35-50 s for 7 cases; a single capture
+  takes about 20 s). It paints the file's scenes once, scores each case and checks it
+  against `baseline.json` (per-metric tolerances, default or per case); a regression or
+  failed case exits 1, `--update-baseline` keeps the new scores. Images and an HTML
+  report with side-by-side crops of each case's worst window go to
+  `~/.cache/factorio-unleashed/harness/`, never the repo. `capture.py` is now its
+  functions plus a one-view `main`.
+  - Run to run, the static cases score identically; belts vary (MAE ±0.5, >32 ±1),
+    since the client's belt frame isn't the game's tick's yet, so belts and entities
+    have wider tolerances.
+  - **Pan smoothness not checked yet.** The client only logs a once-a-second frame-time
+    summary (`stats.rs`) and has `--auto-pan`. Needed: a windowed `--auto-pan` run that
+    writes per-frame records (camera position in physical pixels, submit time and, from
+    `wp_presentation`, the presented time and refresh interval) to a file, for 5-10 s;
+    then the harness checks that displacement per presented frame is constant (pan speed
+    x refresh interval, within a pixel), with no skipped or repeated frames. It needs a
+    real window on a display, so it can't share the offscreen path.
+
 **Next:**
 1. The rest of Phase 1: entity animation and machine states (needs bridge data),
-   shadows done properly, lighting, wires, camera completion, the test harness.
-   Decoratives later (nice to have).
+   shadows done properly, lighting, wires, camera completion, pan-smoothness checks
+   (see the harness). Decoratives later (nice to have).
 2. Then the rest of Phase 1 (decoratives, entities, camera completion, harness).
 
 ## Phases
