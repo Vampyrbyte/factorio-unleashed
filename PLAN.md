@@ -475,8 +475,18 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
   draws it lighter, with highlights, through its water shader). Not read yet:
   background layers, effect maps, `transitions_between_transitions`.
 
+- **Game shaders (2026-11-28):** the game's own shaders are read from the user's install
+  and converted at launch for wgpu (`assets::shaders`): GLSL 330 to Vulkan-style GLSL
+  (version, bindings, locations, combined samplers split, texel buffers to storage
+  buffers, loose uniforms gathered), then naga. Generic conversion only: nothing of the
+  game's is in this repo, and its output lives in the local cache, per game version.
+  Each shader's interface (bindings, inputs, outputs, block members) comes out by name
+  for binding. `asset-report`: 108/110 compile; the two fog shaders pass a type between
+  stages that wgpu can't. Keeping up with game updates is ours to do.
+
 **Next:**
-1. Water: animation and the water shader's look (effect maps, highlights).
+1. Water through the game's water shader: bind its interface (uniforms from the
+   `tile-effect` prototype, noise texture, masks, water mask), at display rate.
 2. Then the rest of Phase 1 (decoratives, entities, camera completion, harness).
 
 ## Phases

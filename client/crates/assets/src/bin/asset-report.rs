@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
+use naga::ShaderStage;
+use unleashed_assets::shaders::GameShaders;
 use unleashed_assets::{GraphicsDb, Install, PieceKind, PieceSet, Selector, load_dump};
 
 fn main() -> Result<()> {
@@ -104,10 +106,64 @@ fn main() -> Result<()> {
     for l in out_of_sheet.iter().take(10) {
         println!("  {l}");
     }
+    shader_report(&install)?;
+
     let absent: Vec<_> = files.iter().filter(|f| install.resolve(f).is_err()).collect();
     println!("\nimage files used: {}, missing on disk: {}", files.len(), absent.len());
     for f in absent.iter().take(10) {
         println!("  {f}");
     }
     Ok(())
+}
+
+/// How many of the game's shaders convert and compile, and why the rest don't.
+fn shader_report(install: &Install) -> Result<()> {
+    let shaders = GameShaders::new(install)?;
+    let mut stems: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    for entry in std::fs::read_dir(shaders.dir())? {
+        let path = entry?.path();
+        let (Some(stem), Some(ext)) = (path.file_stem(), path.extension()) else { continue };
+        let e = stems.entry(stem.to_string_lossy().into_owned()).or_default();
+        match ext.to_str() {
+            Some("vert") => e.0 = true,
+            Some("frag") => e.1 = true,
+            _ => {}
+        }
+    }
+    let (mut ok, mut total) = (0, 0);
+    let mut failures: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (stem, (vert, frag)) in &stems {
+        let mut outputs = None;
+        if *vert {
+            total += 1;
+            match shaders.stage(stem, ShaderStage::Vertex, None) {
+                Ok(v) => {
+                    ok += 1;
+                    outputs = Some(v.interface.outputs);
+                }
+                Err(e) => failures.entry(reason(&e)).or_default().push(format!("{stem}.vert")),
+            }
+        }
+        if *frag {
+            total += 1;
+            // Paired with the same-named vertex shader when there is one that compiled.
+            match shaders.stage(stem, ShaderStage::Fragment, outputs.as_deref()) {
+                Ok(_) => ok += 1,
+                Err(e) => failures.entry(reason(&e)).or_default().push(format!("{stem}.frag")),
+            }
+        }
+    }
+    println!("\ngame shaders converted and compiled: {ok}/{total}");
+    for (why, names) in &failures {
+        let shown: Vec<&str> = names.iter().take(4).map(String::as_str).collect();
+        let more = if names.len() > 4 { format!(" (+{} more)", names.len() - 4) } else { String::new() };
+        println!("  {why}: {}{more}", shown.join(", "));
+    }
+    Ok(())
+}
+
+/// The innermost error, shortened, as a grouping key.
+fn reason(e: &anyhow::Error) -> String {
+    let root = e.root_cause().to_string();
+    root.chars().take(90).collect()
 }
