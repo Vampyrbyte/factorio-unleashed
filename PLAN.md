@@ -588,9 +588,24 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     its belt starts are rounded and sit a little further back; splitters and
     underground belts lack the belt beneath them; turret masks a little olive.
 
+- **Wires v1 (2026-11-28)**, checked with `harness.py --only wires small-wires` (the
+  capture mod's `wires` scene: pole pairs at several lengths and angles; MAE 7.07 and 7.19,
+  >32: 1.6% and 1.3%, mostly terrain):
+  - The world keeps each entity's copper wires (`extra.w`). A wire is drawn once when either
+    pole lists the other, between poles collected one chunk beyond the view.
+  - Each pole's picture turns so its cross-arm lies across its wires, from its
+    `connection_points`. Matches the game for level, upright, diagonal and steep pairs.
+  - Wires hang down on screen by the sag measured from the game's wire picture, less when
+    short, and are drawn as stretched strips of it. Their shadows hang west, in the shadow
+    buffer.
+  - Known differences: upright and long big-pole wires (and level wire shadows) are about
+    half as thick as the game's; small-pole wires sag and join about 2 px low at zoom 1.
+  - Built from task briefs (`.claude/briefs/wires.md`) by the Haiku coder, reviewed by
+    the Sonnet reviewer.
+
 **Next:**
 1. The rest of Phase 1: entity animation and machine states (needs bridge data),
-   lighting, wires, pan-smoothness checks (see the harness). Decoratives later (nice
+   lighting, pan-smoothness checks (see the harness). Decoratives later (nice
    to have).
 
 ## Phases
