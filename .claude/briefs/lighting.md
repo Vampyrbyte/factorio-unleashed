@@ -423,3 +423,183 @@ impl Game {
 a unit test in `graphics.rs` is not needed. (An `--offline --offscreen` run never settles: it waits
 for chunks.) The tester then runs
 `capture.py --scene lamps --daytime 0.5` and `--daytime 0` against the game.
+
+---
+
+# Round 2: the game's night colour table, and review fixes
+
+The tester's night capture (`lamps-night`) showed the per-channel tint is wrong for real
+colours: the game's own table maps lit sand (183, 135, 73) to (41, 37, 37), the game's
+screenshot shows (44, 38, 37), our tint gave (38, 33, 30). The table mixes channels, so a
+multiply can't follow it. Round 2 applies the table itself, per pixel, at night. The
+table is a data file read from the user's install at runtime (never in the repo); the shader
+that looks it up is our own.
+
+Also: the lamp pools came out ~1.2 tiles too small, which fits the light sprites being added
+in linear values (the atlas is sRGB, so sampling decodes) and then used as display values.
+
+**New model, at night only** (by day nothing changes and frames stay bit-identical):
+1. The frame is drawn as now, but into a frame-sized *night scene* texture instead of the frame.
+2. The lights go into the light buffer, as now, but in display values.
+3. A final pass writes the frame: `c` the scene's display colour, `night = LUT(c)`,
+   `unlit = mix(c, night, lut_weight) * (1 - grey)`, `out = mix(unlit, c, min(light, 1))`.
+   `lut_weight` is the table's weight at the time of day; `grey` is used only without a table.
+
+**Order:** L5, then L6 (L6 uses L5's interface). Base both on `lighting`.
+
+---
+
+## L5: The night colour table in the light pass
+
+**Goal:** at night the renderer draws into a night scene texture and a final pass applies the
+night colour table and the lights; light sprites are added in display values.
+
+**Context:** read `client/crates/render/src/lib.rs` (`encode`, `Lighting`, `set_lighting`,
+`light_start`), `client/crates/render/src/light_pass.rs`, `light.wgsl`, and `fs_light` in
+`sprite.wgsl`. `wgpu::Texture` and `wgpu::TextureView` are `Clone` (cheap handles): clone
+them out of `self` where a borrow would otherwise conflict.
+
+The table image is 256 x 16 RGBA8: the pixel at (x, y) holds what the input colour red
+`x % 16`, green `y`, blue `x / 16` (each in steps of 17 out of 255) becomes.
+
+**Files:** `client/crates/render/src/lib.rs`, `light_pass.rs`, `light.wgsl`, `sprite.wgsl`.
+
+**Interfaces:**
+```rust
+// lib.rs (replaces the tint version)
+/// How a frame is lit. All zero by day.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lighting {
+    /// How much of the night colour table shows (0 by day, 1 at night).
+    pub lut_weight: f32,
+    /// Without a table: unlit pixels are multiplied by `1 - grey` (the darkness).
+    pub grey: f32,
+}
+impl Lighting {
+    /// Whether the night passes run.
+    pub fn is_night(&self) -> bool { self.lut_weight > 0.0 || self.grey > 0.0 }
+}
+impl Renderer {
+    /// The night colour table (256 x 16 RGBA8, as in the game's files). Until it's set the table
+    /// is the identity. Errors if the size isn't 256 x 16 or `rgba.len() != 256 * 16 * 4`.
+    pub fn set_night_lut(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<()>;
+}
+/// A 256 x 16 table strip as 16 x 16 x 16 texels, x = red fastest, then green, then blue.
+fn lut_texels(rgba: &[u8]) -> Vec<u8>;
+
+// light_pass.rs
+impl LightPass {
+    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self; // makes the identity table
+    pub(crate) fn set_lut(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, texels: &[u8]);
+    /// The night scene texture at `size`, in the frame's (sRGB) format, (re)made when needed.
+    pub(crate) fn scene(&mut self, device: &wgpu::Device, size: (u32, u32), format: wgpu::TextureFormat) -> wgpu::Texture;
+    pub(crate) fn buffer(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::Texture;
+    pub(crate) fn set_params(&self, queue: &wgpu::Queue, lighting: Lighting);
+    /// The final pass (writes every pixel of the frame).
+    pub(crate) fn apply(&mut self, device: &wgpu::Device, pass: &mut wgpu::RenderPass<'_>);
+}
+```
+
+**Steps:**
+1. `lut_texels`: output texel `((b * 16 + g) * 16 + r) * 4` takes the 4 bytes of source pixel
+   `(x = b * 16 + r, y = g)`, i.e. source offset `(g * 256 + b * 16 + r) * 4`.
+2. `LightPass` owns: the 3D table texture (16 x 16 x 16, `D3`, `Rgba8Unorm`, not sRGB:
+   the values are display values; usage TEXTURE_BINDING | COPY_DST; written with
+   `queue.write_texture`, `bytes_per_row` 64, `rows_per_image` 16), a linear clamp-to-edge
+   sampler, the uniform (16 bytes: `[lut_weight, grey, 0, 0]`), the light buffer, the night
+   scene texture (usage RENDER_ATTACHMENT | TEXTURE_BINDING, `view_formats` its non-sRGB
+   format), and one bind group, rebuilt when the buffer, scene or table changes. `new` builds
+   the identity table: texel (r, g, b) = `[r * 17, g * 17, b * 17, 255]`.
+3. Bindings: 0 the light buffer (non-filterable float, D2), 1 the night scene through its
+   non-sRGB view (non-filterable float, D2), 2 the table (filterable float, D3), 3 the
+   sampler (filtering), 4 the uniform. The pipeline writes `format` (the frame's non-sRGB
+   format) with **no blending** (`blend: None`).
+4. `light.wgsl` fragment, `p = vec2<i32>(frag.xy)`:
+   `let c = textureLoad(scene, p, 0).rgb;`
+   `let night = textureSampleLevel(lut, lut_sampler, c * (15.0 / 16.0) + vec3<f32>(0.5 / 16.0), 0.0).rgb;`
+   `let unlit = mix(c, night, u.lut_weight) * (1.0 - u.grey);`
+   `let l = min(textureLoad(light, p, 0).rgb, vec3<f32>(1.0));`
+   `return vec4<f32>(mix(unlit, c, l), 1.0);` Update its header comment to the new model.
+5. `sprite.wgsl` `fs_light`: encode the sampled colour back to display values before use:
+   add `fn srgb_encode(x: vec3<f32>) -> vec3<f32>` (per channel: `x <= 0.0031308` →
+   `12.92 * x`, else `1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055`, using `select`), then
+   `rgb = srgb_encode(t.rgb) * t.a * in.tint.rgb * in.tint.a`.
+6. `encode`: `let night = self.lighting.is_night();`. When night, every pass that drew into
+   `texture` (its sRGB view and its non-sRGB `raw` view, water included) draws into the night
+   scene texture instead (same views made from it). After the sprites pass: if night,
+   `set_params`, the light buffer pass (as now), then a "lighting" pass into **the frame's**
+   non-sRGB view calling `apply`. When not night, everything is exactly as before L5.
+7. `Renderer::set_night_lut`: check the size, then `self.lights.set_lut(.., &lut_texels(rgba))`.
+   `LightPass::new` now takes the queue (update the call).
+8. Remove `set_tint` and the old tint uniform. Update the module docs of `light_pass.rs`.
+
+**Out of scope:** the app crate (L6 updates its use of `Lighting`; it will not compile against
+this until then, so **only build and test the render crate**: `cargo clippy -p unleashed-render
+--all-targets`, `cargo test -p unleashed-render`).
+
+**Acceptance:** unit tests in `lib.rs`:
+- `lut_texels` of a made identity strip (pixel (x, y) = `[(x % 16) * 17, y * 17, (x / 16) * 17, 255]`):
+  the texel for r 3, g 5, b 7 (offset `((7 * 16 + 5) * 16 + 3) * 4`) is `[51, 85, 119, 255]`;
+  for r 15, g 0, b 0 it is `[255, 0, 0, 255]`; output length `16 * 16 * 16 * 4`.
+- `Lighting::default().is_night() == false`; `{ lut_weight: 0.5, grey: 0.0 }` → true;
+  `{ lut_weight: 0.0, grey: 0.1 }` → true.
+- A GPU test marked `#[ignore = "needs a GPU"]`: `Renderer::new_offscreen((64, 64))`; one
+  white 1x1 sprite (`add_sprite`) covering the view; capture by day; set
+  `Lighting { lut_weight: 1.0, grey: 0.0 }` with the identity table and capture again: the
+  pixels equal the day ones exactly (within 1 level). Then a table whose every texel is
+  `[0, 0, 0, 255]`: the night capture is black where no light falls. Run it once with
+  `cargo test -p unleashed-render -- --ignored` and report the result.
+
+---
+
+## L6: The client on the new lighting, and review fixes
+
+**Goal:** the client hands the game's night table to the renderer and fills the new
+`Lighting`; the window uses the current frame's lighting; lamp lights use their own colour;
+stale lamp states are dropped.
+
+**Context:** needs L5 merged. Read `client/crates/assets/src/lighting.rs` and `lib.rs`
+(`GraphicsDb::night_tint`), `client/crates/app/src/graphics.rs` (`prepare`, `update`, `place`'s
+`intensity_tint` call), `game.rs` (`scene`, `lighting`), `lighting.rs` (`tint`), `main.rs`
+(`redraw`), `offscreen.rs`, and `client/crates/world/src/lib.rs` (`World::apply`'s `ents`
+handling, `clear_world`).
+
+**Files:** `client/crates/assets/src/lighting.rs`, `client/crates/assets/src/lib.rs`,
+`client/crates/app/src/graphics.rs`, `game.rs`, `lighting.rs`, `main.rs`, `offscreen.rs`,
+`client/crates/world/src/lib.rs`.
+
+**Steps:**
+1. Assets: replace `GraphicsDb::night_tint: Option<[f32; 3]>` with
+   `pub night_lut: Option<image::RgbaImage>` (the night table, filled by the caller). Remove
+   `lighting::night_tint` and its tests.
+2. `Graphics::prepare`: store the loaded image in `db.night_lut` (same warning on error, now
+   `"night drawn grey: {e:#}"` stays). `Graphics` gets a private `night_lut_ok: bool` and
+   `pub fn has_night_lut(&self) -> bool`. In `Graphics::update`, right after the db arrives:
+   if it has a `night_lut`, `renderer.set_night_lut(img.as_raw(), img.width(), img.height())`;
+   Ok → `night_lut_ok = true`; Err → `log::warn!("night drawn grey: {e:#}")`.
+3. `place`: the lamp light's tint is `c[k] * light.color[k] * light.intensity` for each channel.
+4. `app/src/lighting.rs`: remove `tint` and its tests; add
+   `pub fn lighting(darkness: f32, lut_weight: Option<f32>) -> Lighting`:
+   `Some(w)` → `Lighting { lut_weight: w, grey: 0.0 }`; None → `Lighting { lut_weight: 0.0, grey: darkness }`.
+   Tests: `lighting(0.85, Some(1.0)) == Lighting { lut_weight: 1.0, grey: 0.0 }`;
+   `lighting(0.85, None) == Lighting { lut_weight: 0.0, grey: 0.85 }`; `lighting(0.0, None).is_night() == false`.
+5. `Game::scene` returns `(&[SpriteInstance], &[BoxInstance], Lighting)`. Inside, the weight is
+   `Some(lut.weight(daytime))` when the graphics `has_night_lut()` and the db has a
+   `daytime_lut`, else None; `graphics.night = lighting.is_night()`. Remove `Game::lighting()`
+   and its field.
+6. `main.rs` `redraw` and `offscreen.rs`: take the lighting from `scene` and call
+   `renderer.set_lighting(lighting)` right before `renderer.draw` / `renderer.capture`. Remove
+   the other `set_lighting` calls.
+7. World: when an `ents` message replaces a chunk's entities, remove each *new* entity's unit
+   from `states`, `lamp_colours` and `always_on` (the records' hints are fresher than a state
+   the bridge may have stopped sending). `clear_world` also sets `sky = None` and
+   `day = DayCycle::default()`.
+
+**Out of scope:** the render crate; capture tools.
+
+**Acceptance:** the lighting tests above; world tests: after an `st` with `l: [7, 1]` and
+`ao: [7, 1]`, an `ents` for a chunk holding unit 7 leaves `states`, `always_on` without 7;
+after a `sky`, `clear_world` (via whatever message triggers it in the existing tests, or call
+it directly from the tests module) leaves `sky == None`. Then the full workspace build checks
+(`cargo fmt`, `cargo clippy --workspace --all-targets`, `cargo test --workspace`), and
+`cargo run --release --bin unleashed -- --help` still works.
