@@ -8,6 +8,7 @@
 //! is exactly what the window would show.
 
 pub mod game_shader;
+mod light_pass;
 mod shadow_pass;
 mod sprite_pass;
 mod water_pass;
@@ -19,11 +20,12 @@ use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
-pub use sprite_pass::{AtlasRegion, SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance};
+pub use sprite_pass::{AtlasRegion, SPRITE_LIGHT, SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance};
 pub use water_pass::{WaterEffect, WaterTile};
 pub use wgpu::PresentMode;
 pub use world_pass::BoxInstance;
 
+use light_pass::LightPass;
 use shadow_pass::ShadowPass;
 use sprite_pass::SpritePass;
 use water_pass::WaterPass;
@@ -56,6 +58,19 @@ struct CameraUniform {
     viewport: [f32; 2],
 }
 
+/// How a frame is lit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lighting {
+    /// What an unlit pixel is multiplied by (display values); `[1, 1, 1]` by day.
+    pub tint: [f32; 3],
+}
+
+impl Default for Lighting {
+    fn default() -> Self {
+        Self { tint: [1.0, 1.0, 1.0] }
+    }
+}
+
 /// An image acquired from the swapchain, to draw into with [`Renderer::draw`].
 pub struct Frame(wgpu::SurfaceTexture);
 
@@ -71,6 +86,9 @@ pub struct Renderer {
     world: WorldPass,
     sprites: SpritePass,
     shadows: ShadowPass,
+    lights: LightPass,
+    /// The lighting for the next frames drawn or captured.
+    lighting: Lighting,
     /// The game's water shader, once [`Renderer::enable_water`] succeeds.
     water: Option<WaterPass>,
     /// The frame-sized target the shoreline effect maps are drawn into, for the water shader.
@@ -225,11 +243,14 @@ impl Renderer {
         let world = WorldPass::new(&device, &camera_layout, config.format);
         let sprites = SpritePass::new(&device, &camera_layout, config.format);
         let shadows = ShadowPass::new(&device, config.format.remove_srgb_suffix());
+        let lights = LightPass::new(&device, config.format.remove_srgb_suffix());
 
         Self {
             world,
             sprites,
             shadows,
+            lights,
+            lighting: Lighting::default(),
             water: None,
             water_mask: None,
             surface,
@@ -242,6 +263,11 @@ impl Renderer {
             camera_buffer,
             camera_bind_group,
         }
+    }
+
+    /// Sets the lighting for the next frames drawn or captured.
+    pub fn set_lighting(&mut self, lighting: Lighting) {
+        self.lighting = lighting;
     }
 
     pub fn adapter_summary(&self) -> String {
@@ -394,8 +420,10 @@ impl Renderer {
     /// Draws into an acquired frame and presents it: chunk tiles, then `sprites` in the order
     /// given, then `boxes`. The test grid shows while there are no chunks.
     ///
-    /// `sprites` are the ground sprites, then the shadows ([`SPRITE_SHADOW`]), then the rest: the
-    /// shadows are composited together and darken the frame once, between the two.
+    /// `sprites` are the ground sprites, then the shadows ([`SPRITE_SHADOW`]), then the rest, then
+    /// the lights ([`SPRITE_LIGHT`]): the shadows are composited together and darken the frame once,
+    /// between the ground and the rest. At night (see [`Renderer::set_lighting`]) the lights are
+    /// added up and lift the tinted frame once, over everything.
     pub fn draw(&mut self, frame: Frame, view: &View, sprites: &[SpriteInstance], boxes: &[BoxInstance]) {
         let frame = frame.0;
         let encoder = self.encode(&frame.texture, view, sprites, boxes);
@@ -551,8 +579,14 @@ impl Renderer {
             let mut pass = begin(&mut encoder, "water", &raw, false, w.outputs);
             w.draw(&mut pass, xs, ys);
         }
+        // Through a non-sRGB view: the shadows and the lighting are factors on display values.
+        let raw = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(texture.format().remove_srgb_suffix()),
+            ..Default::default()
+        });
         // Ground sprites, the shadows over them, then the rest and boxes.
-        let (ground, shadows) = shadow_run(sprites);
+        let lights = light_start(sprites);
+        let (ground, shadows) = shadow_run(&sprites[..lights as usize]);
         {
             let mut pass = begin(&mut encoder, "ground sprites", &target, false, 1);
             self.sprites.draw(&mut pass, &self.camera_bind_group, 0..ground);
@@ -576,18 +610,39 @@ impl Renderer {
                 });
                 self.sprites.draw_shadows(&mut pass, &self.camera_bind_group, ground..shadows);
             }
-            // Through a non-sRGB view: the darkening is a factor on display values, as measured.
-            let raw = texture.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(texture.format().remove_srgb_suffix()),
-                ..Default::default()
-            });
+            // The darkening is a factor on display values, as measured.
             let mut pass = begin(&mut encoder, "shadows", &raw, false, 1);
             self.shadows.apply(&mut pass);
         }
         {
             let mut pass = begin(&mut encoder, "sprites", &target, false, 1);
-            self.sprites.draw(&mut pass, &self.camera_bind_group, shadows..sprites.len() as u32);
+            self.sprites.draw(&mut pass, &self.camera_bind_group, shadows..lights);
             self.world.draw_boxes(&mut pass, &self.camera_bind_group);
+        }
+        // Night: the lights into their buffer, then the tint lifted by them over the frame.
+        let tint = self.lighting.tint;
+        if tint != [1.0, 1.0, 1.0] {
+            self.lights.set_tint(&self.queue, tint);
+            let size = (self.config.width, self.config.height);
+            let buffer = self.lights.buffer(&self.device, size).create_view(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("light buffer"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &buffer,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                self.sprites.draw_lights(&mut pass, &self.camera_bind_group, lights..sprites.len() as u32);
+            }
+            let mut pass = begin(&mut encoder, "lighting", &raw, false, 1);
+            self.lights.apply(&mut pass);
         }
         encoder
     }
@@ -623,6 +678,15 @@ fn begin<'e>(
         .forget_lifetime()
 }
 
+/// Where the light sprites start in a frame's sprites (ground, shadows, the rest, lights): the end
+/// when there are none.
+fn light_start(sprites: &[SpriteInstance]) -> u32 {
+    let is_light = |s: &SpriteInstance| s.flags & SPRITE_LIGHT != 0;
+    let start = sprites.iter().position(is_light).unwrap_or(sprites.len());
+    debug_assert!(sprites[start..].iter().all(is_light), "lights must be the last run of sprites");
+    start as u32
+}
+
 /// Where the shadows start and end in a frame's sprites (ground, shadows, the rest): both at the end
 /// when there are none.
 fn shadow_run(sprites: &[SpriteInstance]) -> (u32, u32) {
@@ -635,4 +699,27 @@ fn shadow_run(sprites: &[SpriteInstance]) -> (u32, u32) {
 
 fn pick_present_mode(supported: &[PresentMode], wanted: PresentMode) -> PresentMode {
     if supported.contains(&wanted) { wanted } else { PresentMode::Fifo }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sprite(flags: u32) -> SpriteInstance {
+        SpriteInstance { flags, ..Default::default() }
+    }
+
+    #[test]
+    fn light_start_is_the_first_light_or_the_end() {
+        assert_eq!(light_start(&[]), 0);
+        assert_eq!(light_start(&[sprite(0), sprite(0)]), 2);
+        assert_eq!(light_start(&[sprite(0), sprite(0), sprite(SPRITE_LIGHT), sprite(SPRITE_LIGHT)]), 2);
+        assert_eq!(light_start(&[sprite(SPRITE_LIGHT)]), 0);
+        assert_eq!(light_start(&[sprite(SPRITE_SHADOW), sprite(0), sprite(SPRITE_LIGHT)]), 2);
+    }
+
+    #[test]
+    fn lighting_is_day_by_default() {
+        assert_eq!(Lighting::default().tint, [1.0, 1.0, 1.0]);
+    }
 }
