@@ -126,6 +126,9 @@ impl Game {
                         }
                     }
                     self.world.apply(env.tick, &env.msg);
+                    if let ServerMsg::Speeds(l) = &env.msg {
+                        log::debug!("u.sp: {} crafting speeds {:?}", l.len(), &l[..l.len().min(8)]);
+                    }
                     if let ServerMsg::Welcome(_) | ServerMsg::Surface(_) = &env.msg {
                         jump_to = self.world.player.map(|(_, p)| DVec2::from(p));
                     }
