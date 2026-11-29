@@ -399,6 +399,8 @@ impl Game {
                 Placed { name: &p.name, x, y, dir16, variation, belt: BeltShape::Straight, frame: 0, lit, machine };
             let mut caps = [None, None];
             if p.kind == "transport-belt" {
+                // A belt has no variations: one cache entry per piece and frame, not per tile.
+                placed.variation = 0;
                 let dir = crate::belts::dir4(dir16);
                 let pieces = belts.pieces((x.div_euclid(256), y.div_euclid(256)), dir);
                 placed.belt = pieces.shape;
