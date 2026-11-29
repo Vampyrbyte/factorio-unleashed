@@ -3,6 +3,7 @@
 
 pub mod graphics;
 pub mod install;
+pub mod lighting;
 pub mod loader;
 pub mod shaders;
 pub mod tiles;

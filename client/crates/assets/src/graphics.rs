@@ -132,6 +132,8 @@ pub struct EntityGraphics {
     visualisations: Vec<Value>,
     /// Further parts drawn on top of the main picture (see `type_parts`).
     parts: Vec<Value>,
+    /// Lamps: what's drawn while lit (see `GraphicsDb::from_dump`).
+    pub lamp: Option<crate::lighting::LampGraphics>,
 }
 
 /// An inserter's arm pictures (one layer each, shadows apart) and where its hand rests.
@@ -227,8 +229,9 @@ const GENERIC_KEYS: &[&str] = &[
     "base_picture",
     "chargable_graphics.picture",
     "idle_animation",
-    "on_animation",
+    // Machines are drawn idle until their states are used (a lab's `on_animation` has its light).
     "off_animation",
+    "on_animation",
     "horizontal_animation",
     "power_on_animation",
     "platform_picture",
@@ -307,7 +310,17 @@ impl EntityGraphics {
                 .cloned()
                 .unwrap_or_default();
             let parts = type_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
-            let g = Self { source: source.clone(), key, belt, render_layer, colors, inserter, visualisations, parts };
+            let g = Self {
+                source: source.clone(),
+                key,
+                belt,
+                render_layer,
+                colors,
+                inserter,
+                visualisations,
+                parts,
+                lamp: None,
+            };
             let mut probe = Vec::new();
             if g.resolve(Selector::default(), &mut probe) && probe.iter().any(|l| l.kind != LayerKind::Light) {
                 return Some(g);
@@ -358,7 +371,7 @@ fn dir4(dir16: u8) -> u32 {
     ((dir16 as u32 + 2) / 4) % 4
 }
 
-fn num(v: &Value, key: &str) -> Option<f64> {
+pub(crate) fn num(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(Value::as_f64)
 }
 
@@ -387,7 +400,7 @@ const ALTERNATIVES: &[&str] = &[
     "direction_in",
 ];
 
-fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
+pub(crate) fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
     match v {
         Value::Array(items) => {
             if items.is_empty() {
@@ -514,7 +527,7 @@ fn origin(v: &Value) -> (u32, u32) {
     (num(v, "x").unwrap_or(0.0) as u32, num(v, "y").unwrap_or(0.0) as u32)
 }
 
-fn vec2(v: Option<&Value>) -> [f32; 2] {
+pub(crate) fn vec2(v: Option<&Value>) -> [f32; 2] {
     match v {
         Some(Value::Array(a)) if a.len() == 2 => {
             [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32]
@@ -528,7 +541,7 @@ fn vec2(v: Option<&Value>) -> [f32; 2] {
 }
 
 /// A Factorio colour: `{r, g, b, a}` or `[r, g, b, a]`, in 0-1, or 0-255 when any part is over 1.
-fn colour(v: Option<&Value>) -> [f32; 4] {
+pub(crate) fn colour(v: Option<&Value>) -> [f32; 4] {
     let parts: Vec<f64> = match v {
         Some(Value::Array(a)) => a.iter().filter_map(Value::as_f64).collect(),
         Some(Value::Object(o)) => {

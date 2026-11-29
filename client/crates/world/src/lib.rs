@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use unleashed_protocol::{ChunkMsg, EntityRecord, EntsMsg, FIXED_ONE, ServerMsg};
+use unleashed_protocol::{ChunkMsg, DayCycle, EntityRecord, EntsMsg, FIXED_ONE, ServerMsg, Sky, States};
 
 pub const CHUNK_SIZE: i32 = 32;
 pub const TILES_PER_CHUNK: usize = (CHUNK_SIZE * CHUNK_SIZE) as usize;
@@ -85,6 +85,16 @@ pub struct World {
     pub cleared: bool,
     /// Movers seen in the last complete `mv` round, collected across its parts.
     mv_round: Vec<(u64, Mover)>,
+    /// The latest time of day, once the bridge has sent one.
+    pub sky: Option<Sky>,
+    /// The surface's day/night cycle (defaults until a `planet` arrives).
+    pub day: DayCycle,
+    /// Entity states by unit number (`st`: 1 working, 0 not, other values for some types).
+    pub states: HashMap<u64, i64>,
+    /// Lit lamps showing a colour (0-1 RGB, as sent), by unit number.
+    pub lamp_colours: HashMap<u64, [f32; 3]>,
+    /// Lit lamps set to Always on.
+    pub always_on: HashSet<u64>,
 }
 
 impl World {
@@ -149,11 +159,17 @@ impl World {
                     self.movers = self.mv_round.drain(..).collect();
                 }
             }
+            ServerMsg::Sky(sky) => self.sky = Some(*sky),
+            ServerMsg::Planet(day) => self.day = day.clone(),
+            ServerMsg::States(st) => self.states(st),
             ServerMsg::Other(_) => {}
         }
     }
 
     fn clear_world(&mut self) {
+        self.states.clear();
+        self.lamp_colours.clear();
+        self.always_on.clear();
         self.chunks.clear();
         self.movers.clear();
         self.mv_round.clear();
@@ -188,6 +204,31 @@ impl World {
             chunk.entities.clear();
         }
         chunk.entities.extend(e.entities.iter().map(Entity::from));
+    }
+
+    /// A lamp's colour and Always on are forgotten with each state it gets, and come again with it
+    /// when they still apply (PROTOCOL.md, `st`).
+    fn states(&mut self, st: &States) {
+        for &(unit, state) in &st.states {
+            self.states.insert(unit, state);
+            self.lamp_colours.remove(&unit);
+            self.always_on.remove(&unit);
+        }
+        for &(unit, colour) in &st.lamp_colours {
+            if colour < 0 {
+                self.lamp_colours.remove(&unit);
+            } else {
+                let c = |shift: u32| ((colour >> shift) & 0xff) as f32 / 255.0;
+                self.lamp_colours.insert(unit, [c(16), c(8), c(0)]);
+            }
+        }
+        for &(unit, on) in &st.always_on {
+            if on {
+                self.always_on.insert(unit);
+            } else {
+                self.always_on.remove(&unit);
+            }
+        }
     }
 
     /// Chunks whose tiles changed since the last call.
