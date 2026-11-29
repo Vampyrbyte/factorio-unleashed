@@ -91,11 +91,19 @@ fn fs_shadow(in: Out) -> @location(0) vec4<f32> {
     return vec4<f32>(masked_texel(in).a);
 }
 
-// Lights go into the light buffer as additive colour: the texel's colour, scaled by its alpha and
-// the sprite's tint (light.wgsl lifts the night tint by it).
+// The sRGB encoding of a linear colour, per channel: the light buffer holds display values.
+fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
+    let lo = x * 12.92;
+    let hi = 1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, lo, x <= vec3<f32>(0.0031308));
+}
+
+// Lights go into the light buffer as additive display colour: the texel's colour (encoded back from
+// the linear value the sampler gave), scaled by its alpha and the sprite's tint (light.wgsl lifts
+// the night colours by it).
 @fragment
 fn fs_light(in: Out) -> @location(0) vec4<f32> {
     let t = masked_texel(in);
-    let rgb = t.rgb * t.a * in.tint.rgb * in.tint.a;
+    let rgb = srgb_encode(t.rgb) * t.a * in.tint.rgb * in.tint.a;
     return vec4<f32>(rgb, 0.0);
 }

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use glam::DVec2;
-use unleashed_render::{PresentMode, Renderer};
+use unleashed_render::{Lighting, PresentMode, Renderer};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -367,6 +367,7 @@ impl App {
         let half_extent = viewport * 0.5 / self.camera.pixels_per_tile();
         let mut boxes: &[unleashed_render::BoxInstance] = &[];
         let mut sprites: &[unleashed_render::SpriteInstance] = &[];
+        let mut lighting = Lighting::default();
         let mut applied = None;
         let mut ticks = 0.0;
         if let Some(game) = self.game.as_mut() {
@@ -381,9 +382,7 @@ impl App {
                 self.camera.follow(p, game.world.tick, ticks, dt);
             }
             game.follow_camera(self.camera.centre, half_extent);
-            // The lighting of the last scene: this frame's scene needs the sprites borrowed from it.
-            renderer.set_lighting(game.lighting());
-            (sprites, boxes) = game.scene(self.camera.centre, half_extent);
+            (sprites, boxes, lighting) = game.scene(self.camera.centre, half_extent);
         }
         let mut view = self.camera.view(viewport);
         view.ticks = ticks;
@@ -395,6 +394,7 @@ impl App {
             self.stats.camera_step((self.camera.centre - raw).length() * ppt, (view.centre - snapped).length() * ppt);
         }
         self.last_view = Some((self.camera.centre, view.centre, zoom));
+        renderer.set_lighting(lighting);
         renderer.draw(frame, &view, sprites, boxes);
         let submitted = Instant::now();
         self.stats.presented(submitted);

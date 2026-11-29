@@ -52,8 +52,6 @@ pub struct Game {
     pub oldest_applied: Option<std::time::Instant>,
     /// `--daytime`: draw this time of day instead of the bridge's.
     pub daytime: Option<f32>,
-    /// The lighting worked out by the last `scene`.
-    lighting: Lighting,
 }
 
 impl Game {
@@ -81,13 +79,7 @@ impl Game {
             clock: None,
             oldest_applied: None,
             daytime: None,
-            lighting: Lighting::default(),
         })
-    }
-
-    /// The lighting worked out by the last `scene`.
-    pub fn lighting(&self) -> Lighting {
-        self.lighting
     }
 
     /// The game time to animate by, in ticks with a fraction: runs at 60 per second between
@@ -272,21 +264,22 @@ impl Game {
     }
 
     /// What to draw for the chunks within `half_extent` (tiles) of `centre`: sprites in drawing
-    /// order, and boxes for entities without a picture.
-    pub fn scene(&mut self, centre: DVec2, half_extent: DVec2) -> (&[SpriteInstance], &[BoxInstance]) {
+    /// order, boxes for entities without a picture, and how the frame is lit.
+    pub fn scene(&mut self, centre: DVec2, half_extent: DVec2) -> (&[SpriteInstance], &[BoxInstance], Lighting) {
         self.boxes.clear();
         self.sorted.clear();
-        // The time of day, and the night tint (the night table's, once the database has it).
+        // The time of day, and how the frame is lit: with the night table's weight once the renderer
+        // has the table, else greyed by the darkness.
         let (daytime, darkness) = lighting::sky_now(&self.world, self.daytime);
-        let lut = self
+        let lut_weight = self
             .graphics
             .as_ref()
+            .filter(|g| g.has_night_lut())
             .and_then(|g| g.db.as_ref())
-            .and_then(|db| Some((db.night_tint?, db.daytime_lut.as_ref()?.weight(daytime))));
-        let tint = lighting::tint(darkness, lut);
-        self.lighting = Lighting { tint };
+            .and_then(|db| Some(db.daytime_lut.as_ref()?.weight(daytime)));
+        let lighting = lighting::lighting(darkness, lut_weight);
         if let Some(g) = self.graphics.as_mut() {
-            g.night = tint != [1.0; 3];
+            g.night = lighting.is_night();
         }
         let w = &self.world;
         let lo = ((centre - half_extent) / CHUNK_SIZE as f64).floor() - 1.0;
@@ -417,7 +410,7 @@ impl Game {
         self.sorted.sort_by_key(|(k, _)| *k);
         self.sprites.clear();
         self.sprites.extend(self.sorted.iter().map(|(_, s)| *s));
-        (&self.sprites, &self.boxes)
+        (&self.sprites, &self.boxes, lighting)
     }
 }
 

@@ -39,8 +39,9 @@ pub struct GraphicsDb {
     pub wires: Option<WireStyle>,
     /// The day/night colour table, from `utility-constants`.
     pub daytime_lut: Option<DaytimeLut>,
-    /// The night table's tint ([`lighting::night_tint`]): filled by the caller (it reads the install).
-    pub night_tint: Option<[f32; 3]>,
+    /// The night colour table (256 x 16 RGBA8): filled by the caller (it reads the install, see
+    /// [`lighting::load_lut`]).
+    pub night_lut: Option<image::RgbaImage>,
     /// Entity prototypes with no drawable picture found, by type (for coverage reports).
     pub missing: BTreeMap<String, Vec<String>>,
 }
