@@ -74,6 +74,8 @@ pub struct Placed<'a> {
     pub variation: u32,
     /// Transport belts: the piece, from the neighbours (see `belts`).
     pub belt: BeltShape,
+    /// Transport belts: the animation frame (see `Selector::frame`); 0 for other things.
+    pub frame: u32,
     /// A lit lamp (`lighting::lamp_light`).
     pub lit: Option<LitLamp>,
     /// A machine with a working state, and how it looks now (`machines::MachineClocks`).
@@ -353,7 +355,7 @@ impl Graphics {
     }
 
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
-        let sel = Selector { dir16: e.dir16, variation: e.variation, frame: 0, belt: e.belt };
+        let sel = Selector { dir16: e.dir16, variation: e.variation, frame: e.frame, belt: e.belt };
         let Some(layers) = self.layers(e.name, sel) else { return false };
         let Some(g) = self.db.as_ref().and_then(|db| db.entities.get(e.name)) else { return false };
         let render_layer = g.render_layer;

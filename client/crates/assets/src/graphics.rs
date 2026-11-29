@@ -147,6 +147,10 @@ pub struct EntityGraphics {
     /// Transport belts: their animation set (`belt_animation_set`), which holds every direction,
     /// curve and cap as rows.
     belt: Option<Value>,
+    /// Transport belts: frames their animation advances per tick (`speed` x `animation_speed_coefficient`).
+    pub belt_frames_per_tick: Option<f32>,
+    /// Transport belts: their animation's frame count.
+    pub belt_frame_count: u32,
     pub render_layer: RenderLayer,
     /// Trees: the colours their leaves are tinted with, one per tree (`colors`).
     pub colors: Vec<[f32; 4]>,
@@ -328,6 +332,11 @@ impl EntityGraphics {
                 .map(|c| c.iter().map(|v| colour(Some(v))).collect())
                 .unwrap_or_default();
             let belt = (kind == "transport-belt").then(|| proto.get("belt_animation_set").cloned()).flatten();
+            // A belt's animation runs at its speed, scaled by the prototype's coefficient (32 in vanilla).
+            let belt_frames_per_tick = (kind == "transport-belt")
+                .then(|| Some((num(proto, "speed")? * num(proto, "animation_speed_coefficient").unwrap_or(1.0)) as f32))
+                .flatten();
+            let belt_frame_count = if kind == "transport-belt" { frame_count(source).max(1) } else { 1 };
             let inserter = (kind == "inserter").then(|| InserterArm::from_prototype(proto)).flatten();
             let visualisations = proto
                 .get("graphics_set")
@@ -340,6 +349,8 @@ impl EntityGraphics {
                 source: source.clone(),
                 key,
                 belt,
+                belt_frames_per_tick,
+                belt_frame_count,
                 render_layer,
                 colors,
                 inserter,
@@ -360,11 +371,8 @@ impl EntityGraphics {
     pub fn resolve(&self, sel: Selector, out: &mut Vec<Layer>) -> bool {
         if let Some(set) = &self.belt {
             let row = belt_row(Some(set), sel.belt, dir4(sel.dir16));
-            return resolve_leaf(
-                &self.source,
-                LeafPick::Index(row * frame_count(&self.source).max(1) + sel.frame),
-                out,
-            );
+            let fc = frame_count(&self.source).max(1);
+            return resolve_leaf(&self.source, LeafPick::Index(row * fc + sel.frame % fc), out);
         }
         let any = resolve(&self.source, sel, out);
         for p in &self.parts {
@@ -853,5 +861,49 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].anim.as_ref().expect("animated").frames.len(), 4);
         assert!(out[1].anim.is_none());
+    }
+
+    /// A transport belt prototype whose animation set has 16 frames in one line (no `*_index`
+    /// keys, so every direction takes Factorio's default row).
+    fn belt_proto(speed: Option<f64>, coefficient: Option<f64>) -> Value {
+        let mut v = json!({
+            "type": "transport-belt",
+            "name": "belt",
+            "belt_animation_set": {"animation_set": {
+                "filename": "belt.png", "width": 64, "height": 64, "frame_count": 16, "line_length": 16
+            }}
+        });
+        if let Some(s) = speed {
+            v["speed"] = json!(s);
+        }
+        if let Some(c) = coefficient {
+            v["animation_speed_coefficient"] = json!(c);
+        }
+        v
+    }
+
+    #[test]
+    fn belt_frames_per_tick_is_speed_times_coefficient() {
+        let g = EntityGraphics::from_prototype(&belt_proto(Some(0.0625), Some(32.0))).expect("a belt");
+        assert_eq!(g.belt_frames_per_tick, Some(2.0));
+        assert_eq!(g.belt_frame_count, 16);
+        // The coefficient is 1 when the prototype doesn't say.
+        let g = EntityGraphics::from_prototype(&belt_proto(Some(0.0625), None)).expect("a belt");
+        assert_eq!(g.belt_frames_per_tick, Some(0.0625));
+        // No speed, no rate.
+        let g = EntityGraphics::from_prototype(&belt_proto(None, Some(32.0))).expect("a belt");
+        assert_eq!(g.belt_frames_per_tick, None);
+    }
+
+    #[test]
+    fn belt_frames_wrap_round_the_frame_count() {
+        let g = EntityGraphics::from_prototype(&belt_proto(Some(0.0625), Some(32.0))).expect("a belt");
+        let at = |frame: u32| {
+            let mut out = Vec::new();
+            assert!(g.resolve(Selector { frame, ..Selector::default() }, &mut out));
+            (out[0].rect.file.clone(), out[0].rect.x, out[0].rect.y)
+        };
+        assert_eq!(at(3), at(19));
+        assert_ne!(at(3), at(4));
     }
 }
