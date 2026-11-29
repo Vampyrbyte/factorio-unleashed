@@ -158,7 +158,7 @@ pub struct EntityGraphics {
     /// Lamps: what's drawn while lit (see `GraphicsDb::from_dump`).
     pub lamp: Option<crate::lighting::LampGraphics>,
     /// Machines: what their state changes (see `GraphicsDb::from_dump`).
-    pub working: Option<crate::machines::WorkingGraphics>,
+    pub working: Option<Arc<crate::machines::WorkingGraphics>>,
 }
 
 /// An inserter's arm pictures (one layer each, shadows apart) and where its hand rests.

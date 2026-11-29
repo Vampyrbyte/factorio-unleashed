@@ -94,7 +94,8 @@ impl GraphicsDb {
                         if kind == "lamp" {
                             g.lamp = LampGraphics::from_prototype(proto, default_light.as_ref());
                         }
-                        g.working = WorkingGraphics::from_prototype(proto, default_light.as_ref());
+                        g.working =
+                            WorkingGraphics::from_prototype(proto, default_light.as_ref()).map(std::sync::Arc::new);
                         db.entities.insert(name.clone(), g);
                     }
                     None => db.missing.entry(kind.clone()).or_default().push(name.clone()),

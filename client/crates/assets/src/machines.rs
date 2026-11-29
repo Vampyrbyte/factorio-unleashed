@@ -46,9 +46,9 @@ pub struct WorkingGraphics {
 }
 
 impl WorkingGraphics {
-    /// From an entity prototype. None for prototypes without an `energy_source` (only machines
-    /// animate by their state: a rail signal's state is its colour) and for those with nothing
-    /// that depends on their state.
+    /// From an entity prototype: Some exactly when it has an `energy_source` (only machines
+    /// animate by their state; a rail signal's state is its colour), even with nothing else here
+    /// (a steam engine's main picture still animates while it works).
     pub fn from_prototype(_proto: &Value, _default_light: Option<&Layer>) -> Option<Self> {
         None // M2
     }
