@@ -353,8 +353,9 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
-        // Machines with a working state, by prototype: their base speed and random-start flag.
-        let machine_protos: HashMap<u32, (f32, bool)> = self
+        // Machines with a working state, by prototype: their base speed, animation progress and
+        // random-start flag.
+        let machine_protos: HashMap<u32, (f32, f32, bool)> = self
             .graphics
             .as_ref()
             .and_then(|g| g.db.as_ref())
@@ -363,7 +364,7 @@ impl Game {
                     .iter()
                     .filter_map(|(&id, p)| {
                         let working = db.entities.get(&p.name)?.working.as_ref()?;
-                        Some((id, (working.base_speed, working.random_start)))
+                        Some((id, (working.base_speed, working.animation_progress, working.random_start)))
                     })
                     .collect()
             })
@@ -455,9 +456,9 @@ impl Game {
                         .and_then(|&(on, off)| lighting::lamp_light(w, e.unit, e.lamp.as_ref(), darkness, on, off));
                     // A machine's look from its state, speed and clock.
                     let machine = match machine_protos.get(&e.proto) {
-                        Some(&(base_speed, random_start)) if e.unit != 0 => {
+                        Some(&(base_speed, progress, random_start)) if e.unit != 0 => {
                             let state = w.states.get(&e.unit).copied().unwrap_or(0);
-                            let speed = w.speeds.get(&e.unit).copied().unwrap_or(base_speed) as f64;
+                            let speed = (w.speeds.get(&e.unit).copied().unwrap_or(base_speed) * progress) as f64;
                             Some(machines.look(e.unit, state, speed, random_start, ticks))
                         }
                         _ => None,

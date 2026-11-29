@@ -41,6 +41,9 @@ pub struct WorkingGraphics {
     /// The prototype's `crafting_speed` (1 without one): how fast it animates until the bridge sends
     /// the machine's own speed.
     pub base_speed: f32,
+    /// `graphics_set.animation_progress`: animation ticks per tick at speed 1 (0.5 by default for
+    /// crafting machines, 1 for the rest). The machine's speed is multiplied by it.
+    pub animation_progress: f32,
     /// `animation_random_start_frame`: a start begins at a random frame, not the first.
     pub random_start: bool,
 }
@@ -171,12 +174,17 @@ impl WorkingGraphics {
         }
 
         let colours = graphics_set.and_then(|g| g.get("status_colors"));
+        let crafting =
+            matches!(proto.get("type").and_then(Value::as_str), Some("assembling-machine" | "furnace" | "rocket-silo"));
+        let animation_progress =
+            graphics_set.and_then(|g| num(g, "animation_progress")).unwrap_or(if crafting { 0.5 } else { 1.0 }) as f32;
         Some(Self {
             replace,
             visualisations,
             status_working: colour(colours.and_then(|c| c.get("working"))),
             status_idle: colour(colours.and_then(|c| c.get("idle"))),
             base_speed: num(proto, "crafting_speed").unwrap_or(1.0) as f32,
+            animation_progress,
             random_start: flag(proto, "animation_random_start_frame"),
         })
     }
@@ -223,6 +231,7 @@ mod tests {
         assert!(w.replace.is_empty());
         assert!(w.visualisations.is_empty());
         assert_eq!(w.base_speed, 1.0);
+        assert_eq!(w.animation_progress, 0.5);
         assert!(!w.random_start);
         assert_eq!(w.status_working, [1.0; 4]);
         assert_eq!(w.status_idle, [1.0; 4]);
@@ -233,6 +242,14 @@ mod tests {
         let w = working(&machine(json!({"crafting_speed": 0.75, "animation_random_start_frame": true})));
         assert_eq!(w.base_speed, 0.75);
         assert!(w.random_start);
+    }
+
+    #[test]
+    fn animation_progress_from_graphics_set_or_by_type() {
+        let set = working(&machine(json!({"graphics_set": {"animation_progress": 0.25}})));
+        assert_eq!(set.animation_progress, 0.25);
+        let drill = json!({"type": "mining-drill", "energy_source": {"type": "electric"}});
+        assert_eq!(working(&drill).animation_progress, 1.0);
     }
 
     #[test]

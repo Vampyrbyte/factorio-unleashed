@@ -622,6 +622,7 @@ mod tests {
             status_working: [0.0, 1.0, 0.0, 1.0],
             status_idle: [1.0, 0.0, 0.0, 1.0],
             base_speed: 1.0,
+            animation_progress: 1.0,
             random_start: false,
         }
     }
