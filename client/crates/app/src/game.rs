@@ -416,21 +416,22 @@ impl Game {
                     placed.frame = ((ticks * rate as f64).floor() as i64).rem_euclid(count as i64) as u32;
                 }
                 let (sx, sy) = [(0, -256), (256, 0), (0, 256), (-256, 0)][dir as usize];
-                // The cap pictures sit at the back edge of their frames: the start cap on the
-                // belt's own tile, under it (only its rounded edge shows); the end cap on the tile
-                // ahead, a hair higher so it sorts under a belt it runs into from the side.
+                // The caps sit at the edge of their frames next to the belt: the start cap on the
+                // tile behind, the end cap on the tile ahead. Both draw over every belt (their own
+                // render layer), as the game's do, so an end cap shows on a belt it side-loads.
                 if pieces.end_cap {
-                    caps[0] = Some(Placed {
-                        x: x + sx,
-                        y: y + sy - 1,
-                        belt: BeltShape::End,
+                    caps[0] =
+                        Some(Placed { x: x + sx, y: y + sy, belt: BeltShape::End, lit: None, machine: None, ..placed });
+                }
+                if pieces.start_cap {
+                    caps[1] = Some(Placed {
+                        x: x - sx,
+                        y: y - sy,
+                        belt: BeltShape::Start,
                         lit: None,
                         machine: None,
                         ..placed
                     });
-                }
-                if pieces.start_cap {
-                    caps[1] = Some(Placed { belt: BeltShape::Start, lit: None, machine: None, ..placed });
                 }
             }
             if let Some(g) = graphics.as_mut() {

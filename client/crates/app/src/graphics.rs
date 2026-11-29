@@ -358,11 +358,14 @@ impl Graphics {
         let sel = Selector { dir16: e.dir16, variation: e.variation, frame: e.frame, belt: e.belt };
         let Some(layers) = self.layers(e.name, sel) else { return false };
         let Some(g) = self.db.as_ref().and_then(|db| db.entities.get(e.name)) else { return false };
-        let render_layer = g.render_layer;
+        let render_layer = match e.belt {
+            BeltShape::Start | BeltShape::End => RenderLayer::TransportBeltEndings,
+            _ => g.render_layer,
+        };
         // A tree's leaf colour, chosen per tree like its variation (the game's own index isn't sent).
         let leaf_tint =
             (!g.colors.is_empty()).then(|| g.colors[(e.variation.rotate_left(13) % g.colors.len() as u32) as usize]);
-        let ground = render_layer <= RenderLayer::TransportBelt;
+        let ground = render_layer <= RenderLayer::TransportBeltEndings;
         let arm = g.inserter.clone();
         let lamp = g.lamp.clone();
         let working = g.working.clone();

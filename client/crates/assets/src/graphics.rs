@@ -130,7 +130,11 @@ fn belt_row(set: Option<&Value>, shape: BeltShape, dir: u32) -> u32 {
             };
             (format!("{f}_to_{d}_index"), default)
         }
-        BeltShape::Start => (format!("starting_{d}_index"), [17, 19, 13, 15][dir as usize % 4]),
+        // Named for the side the cap is on: an east belt starts with `starting_west`.
+        BeltShape::Start => {
+            let back = ["south", "west", "north", "east"][dir as usize % 4];
+            (format!("starting_{back}_index"), [13, 15, 17, 19][dir as usize % 4])
+        }
         BeltShape::End => (format!("ending_{d}_index"), [18, 20, 14, 16][dir as usize % 4]),
     };
     let n = set.and_then(|s| s.get(&key)).and_then(Value::as_f64).map_or(default, |v| v as u32);
@@ -201,6 +205,8 @@ pub enum RenderLayer {
     Resource,
     Floor,
     TransportBelt,
+    /// Belts' start and end caps: over every belt, so a cap shows on the belt it runs into.
+    TransportBeltEndings,
     LowerObject,
     Object,
     HigherObject,
@@ -216,6 +222,7 @@ impl RenderLayer {
             "resource" => Self::Resource,
             "floor" | "floor-mechanics" => Self::Floor,
             "transport-belt" | "transport-belt-integration" => Self::TransportBelt,
+            "transport-belt-endings" => Self::TransportBeltEndings,
             "lower-object" | "lower-object-above-shadow" => Self::LowerObject,
             "object" | "object-under" => Self::Object,
             "higher-object-under" | "higher-object-above" | "elevated-object" => Self::HigherObject,
