@@ -629,13 +629,31 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     (~0.04 ms a frame).
   - Known differences: the game's light pools have a stepped, lighter patch at their top edge
     (the character's light?); lit lamp cores ~13% larger than the game's.
-  - Machines are drawn idle (`off_animation` before `on_animation`) until their working states
-    are used.
+
+- **Machines and belts v1 (2026-11-29)** (`.claude/briefs/machines.md`), checked with the capture
+  mod's new `machines` scene (`harness.py`: `machines` 10.33, `steam-engine` 8.79, no baselines yet;
+  no other case moved by more than 0.04 except belts, 15.20 -> 14.90):
+  - Animated layers carry their frames in play order (`frame_sequence`, `run_mode`); a frame is
+    `floor(progress * animation_speed)`.
+  - An entity with an `energy_source` animates while its `st` state is non-zero, from its first frame
+    (a stable per-machine one when first seen working, a random one for
+    `animation_random_start_frame`), and is back at its first frame once it stops. Speed: the
+    machine's live crafting speed from the bridge's new `u.sp` (modules and beacons included), else
+    the prototype's `crafting_speed`.
+  - Working visualisations by state: fire and glow (fading over 30 ticks where `fadeout`), status
+    lights (working/idle colours), lights, the boiler's fire, beacons' working elements; pictures
+    replaced by state (a lab's `on_animation`, accumulators charging/discharging). Recipe- and
+    resource-tinted visualisations are left out.
+  - Belts scroll at `speed x animation_speed_coefficient` frames per tick from the game tick, all in
+    step; switched off (`st` 5) they stand at frame 0. Against the game, the phase is within a tick.
+  - Known differences: no smoke or steam (effects not drawn yet); beacons' module visuals missing;
+    additive layers (the boiler's fire glow) only drawn at night; the live check of machine animation
+    (`look.py`) is still to do: offscreen captures draw one frame.
+  - The sprite atlas grows to 4 pages of 4096x4096 for the machines scene.
 
 **Next:**
-1. The rest of Phase 1: entity animation and machine states (working pictures and lights
-   from `st`), pan-smoothness checks (see the harness), wires follow-ups (big-pole wire
-   thickness, small-pole sag). Decoratives later (nice to have).
+1. The rest of Phase 1: pan-smoothness checks (see the harness), smoke and particles, beacon module
+   visuals, additive layers by day. Decoratives later (nice to have).
 
 ## Phases
 
