@@ -7,6 +7,8 @@ mod belts;
 mod camera;
 mod game;
 mod graphics;
+#[allow(dead_code)] // used from brief L4
+mod lighting;
 mod offscreen;
 mod stats;
 mod terrain;
