@@ -250,8 +250,7 @@ impl LightPass {
 
 **Acceptance:** unit tests in `lib.rs` for `light_start` (with `SpriteInstance::default()` and
 flags): no lights → `len`; `[0, 0, LIGHT, LIGHT]` → 2; `[LIGHT]` → 0; `[SHADOW, 0, LIGHT]` → 2.
-Then the build checks, and `cargo run --release -- --offline --offscreen <scratch>/day.png`
-in `client/` still writes an image (the day path is unchanged).
+Then the build checks.
 
 ---
 
@@ -420,6 +419,7 @@ impl Game {
 
 **Out of scope:** machine working states; other entities' `light` fields; flicker.
 
-**Acceptance:** build checks; `cargo run --release -- --offline --offscreen <scratch>/day.png`
-still works; a unit test in `graphics.rs` is not needed. The tester then runs
+**Acceptance:** build checks; `cargo run --release --bin unleashed -- --help` lists `--daytime`;
+a unit test in `graphics.rs` is not needed. (An `--offline --offscreen` run never settles: it waits
+for chunks.) The tester then runs
 `capture.py --scene lamps --daytime 0.5` and `--daytime 0` against the game.
