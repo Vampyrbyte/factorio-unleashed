@@ -25,6 +25,14 @@ pub struct TileProto {
     pub map_colour: [u8; 3],
 }
 
+/// A lamp's state as its entity record gave it (`extra.lp`, `extra.lc`): only for powered lamps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LampHint {
+    pub always_on: bool,
+    /// 0-1 RGB; None for plain white.
+    pub colour: Option<[f32; 3]>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Entity {
     pub unit: u64,
@@ -35,19 +43,32 @@ pub struct Entity {
     pub dir: u8,
     /// Unit numbers at the other end of its copper wires (`extra.w`), empty without any.
     pub copper: Vec<u64>,
+    /// Some for a powered lamp.
+    pub lamp: Option<LampHint>,
+}
+
+/// `0xRRGGBB` to 0-1 RGB.
+pub fn rgb(colour: i64) -> [f32; 3] {
+    let c = |shift: u32| ((colour >> shift) & 0xff) as f32 / 255.0;
+    [c(16), c(8), c(0)]
 }
 
 impl From<&EntityRecord> for Entity {
     fn from(r: &EntityRecord) -> Self {
+        let extra = r.extra.as_ref();
         // Entries that aren't unit numbers are skipped.
-        let copper = r
-            .extra
-            .as_ref()
+        let copper = extra
             .and_then(|e| e.get("w"))
             .and_then(|w| w.as_array())
             .map(|w| w.iter().filter_map(|u| u.as_u64()).collect())
             .unwrap_or_default();
-        Self { unit: r.unit, proto: r.proto, x: r.x, y: r.y, dir: r.dir, copper }
+        // Bit 0 says the lamp is powered, bit 1 that it is Always on.
+        let lamp =
+            extra.and_then(|e| e.get("lp")).and_then(|lp| lp.as_u64()).filter(|lp| lp & 1 == 1).map(|lp| LampHint {
+                always_on: lp & 2 != 0,
+                colour: extra.and_then(|e| e.get("lc")).and_then(|c| c.as_i64()).filter(|c| *c >= 0).map(rgb),
+            });
+        Self { unit: r.unit, proto: r.proto, x: r.x, y: r.y, dir: r.dir, copper, lamp }
     }
 }
 
@@ -218,8 +239,7 @@ impl World {
             if colour < 0 {
                 self.lamp_colours.remove(&unit);
             } else {
-                let c = |shift: u32| ((colour >> shift) & 0xff) as f32 / 255.0;
-                self.lamp_colours.insert(unit, [c(16), c(8), c(0)]);
+                self.lamp_colours.insert(unit, rgb(colour));
             }
         }
         for &(unit, on) in &st.always_on {
@@ -276,5 +296,29 @@ mod tests {
     fn entries_that_are_not_unit_numbers_are_skipped() {
         let e = Entity::from(&record(Some(json!({"w": [5, "x", 7]}))));
         assert_eq!(e.copper, vec![5, 7]);
+    }
+
+    #[test]
+    fn powered_lamp_hint_comes_from_extra_lp() {
+        let e = Entity::from(&record(Some(json!({"lp": 1}))));
+        assert_eq!(e.lamp, Some(LampHint { always_on: false, colour: None }));
+    }
+
+    #[test]
+    fn lamp_hint_has_always_on_and_colour() {
+        let e = Entity::from(&record(Some(json!({"lp": 3, "lc": 16744448}))));
+        assert_eq!(e.lamp, Some(LampHint { always_on: true, colour: Some([1.0, 128.0 / 255.0, 0.0]) }));
+    }
+
+    #[test]
+    fn unpowered_or_missing_lamp_has_no_hint() {
+        assert_eq!(Entity::from(&record(Some(json!({"lp": 0})))).lamp, None);
+        assert_eq!(Entity::from(&record(Some(json!({"lp": 2})))).lamp, None);
+        assert_eq!(Entity::from(&record(None)).lamp, None);
+    }
+
+    #[test]
+    fn rgb_splits_0xrrggbb() {
+        assert_eq!(rgb(0x0000ff), [0.0, 0.0, 1.0]);
     }
 }
