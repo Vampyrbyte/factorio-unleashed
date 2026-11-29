@@ -88,7 +88,8 @@ pub struct Selector {
     pub dir16: u8,
     /// Variation (trees, rocks, ores...): taken modulo the number available.
     pub variation: u32,
-    /// Animation frame, taken modulo the frame count. (Phase 0 uses 0.)
+    /// Transport belts: the animation frame, taken modulo the frame count (other animations carry
+    /// their frames, see `Layer::anim`).
     pub frame: u32,
     /// Transport belts: which piece (from the neighbours).
     pub belt: BeltShape,
@@ -466,15 +467,15 @@ pub(crate) fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
                 return resolve_sheet(sheet, sel, out);
             }
             if is_leaf(v) {
-                let pick = match num(v, "direction_count") {
+                let base = match num(v, "direction_count") {
                     Some(n) if n > 1.0 => {
                         let n = n as u32;
                         let d = ((sel.dir16 as f32 / 16.0 * n as f32).round() as u32) % n;
-                        LeafPick::Index(d * frame_count(v).max(1) + sel.frame % frame_count(v).max(1))
+                        d * frame_count(v).max(1)
                     }
-                    _ => LeafPick::Index(sel.frame % frame_count(v).max(1)),
+                    _ => 0,
                 };
-                return resolve_leaf(v, pick, out);
+                return resolve_animated(v, FrameBase::Index(base), out);
             }
             let mut any = false;
             for part in COMPOSITE_PARTS {
@@ -507,10 +508,9 @@ fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
         Some(n) if n >= 1.0 => {
             let variation = sel.variation % n as u32;
             if frames > 1 {
-                LeafPick::Cell { col: sel.frame % frames, row: variation }
-            } else {
-                LeafPick::Index(variation)
+                return resolve_animated(v, FrameBase::Row(variation), out);
             }
+            LeafPick::Index(variation)
         }
         _ => {
             let dirs = num(v, "frames").unwrap_or(4.0) as u32;
@@ -531,6 +531,79 @@ enum LeafPick {
     Index(u32),
     /// A cell by column and row (sheets of variations by frames).
     Cell { col: u32, row: u32 },
+}
+
+/// Where an animated leaf's frames are: frame k at `LeafPick::Index(base + k)`, or at
+/// `LeafPick::Cell { col: k, row }`.
+enum FrameBase {
+    /// Frames counted from `base`, as for `LeafPick::Index` (a direction's frames start at its own base).
+    Index(u32),
+    /// Frames along sheet row `row`, one per column.
+    Row(u32),
+}
+
+impl FrameBase {
+    fn pick(&self, k: u32) -> LeafPick {
+        match *self {
+            Self::Index(base) => LeafPick::Index(base + k),
+            Self::Row(row) => LeafPick::Cell { col: k, row },
+        }
+    }
+}
+
+/// The frames of a leaf in the order they play, as frame numbers 0..frame_count. `frame_sequence`
+/// picks and orders them (its numbers count from 1 in the data), then `run_mode` reverses or bounces
+/// them. `repeat_count` is ignored: the frames wrap round instead, so a repeated layer stays in step.
+fn play_order(v: &Value) -> Vec<u32> {
+    let fc = frame_count(v).max(1);
+    let mut seq: Vec<u32> = match v.get("frame_sequence").and_then(Value::as_array) {
+        Some(items) => items
+            .iter()
+            .filter_map(Value::as_f64)
+            .map(|f| f as i64 - 1)
+            .filter(|&k| k >= 0 && k < fc as i64)
+            .map(|k| k as u32)
+            .collect(),
+        None => (0..fc).collect(),
+    };
+    if seq.is_empty() {
+        seq.push(0);
+    }
+    match v.get("run_mode").and_then(Value::as_str) {
+        Some("backward") => seq.reverse(),
+        // Forward, then back without repeating the first or last frame (0,1,2,3 gives 0,1,2,3,2,1).
+        Some("forward-then-backward") if seq.len() > 2 => {
+            let back: Vec<u32> = seq[1..seq.len() - 1].iter().rev().copied().collect();
+            seq.extend(back);
+        }
+        _ => {}
+    }
+    seq
+}
+
+/// Resolves an animated leaf: its first played frame as the layer (as `resolve_leaf` does), with
+/// `anim` set when it plays more than one frame. Returns false if nothing could be resolved.
+fn resolve_animated(v: &Value, base: FrameBase, out: &mut Vec<Layer>) -> bool {
+    let order = play_order(v);
+    if !resolve_leaf(v, base.pick(order[0]), out) {
+        return false;
+    }
+    if order.len() > 1 {
+        let mut frames = Vec::with_capacity(order.len());
+        for &k in &order {
+            let mut one = Vec::with_capacity(1);
+            // A frame that can't be found: the layer stays a single picture.
+            if !resolve_leaf(v, base.pick(k), &mut one) {
+                return true;
+            }
+            frames.extend(one.into_iter().map(|l| l.rect));
+        }
+        if let Some(layer) = out.last_mut() {
+            let speed = num(v, "animation_speed").unwrap_or(1.0) as f32;
+            layer.anim = Some(Arc::new(LayerAnim { frames, speed }));
+        }
+    }
+    true
 }
 
 fn size(v: &Value) -> Option<(u32, u32)> {
@@ -649,4 +722,136 @@ fn resolve_leaf(v: &Value, pick: LeafPick, out: &mut Vec<Layer>) -> bool {
         anim: None,
     });
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A four-frame strip, two frames to a line, 0.5 frames per tick.
+    fn strip() -> Value {
+        json!({"filename":"a.png","width":10,"height":20,"frame_count":4,"line_length":2,"animation_speed":0.5})
+    }
+
+    /// The (x, y) of each of a layer's animation frames.
+    fn frame_xys(l: &Layer) -> Vec<(u32, u32)> {
+        l.anim.as_ref().expect("animated").frames.iter().map(|f| (f.x, f.y)).collect()
+    }
+
+    /// The (x, y) of the picture shown at `progress`.
+    fn at(l: &Layer, progress: f64) -> (u32, u32) {
+        let r = l.rect_at(progress);
+        (r.x, r.y)
+    }
+
+    fn resolve_all(v: &Value, sel: Selector) -> Vec<Layer> {
+        let mut out = Vec::new();
+        assert!(resolve(v, sel, &mut out));
+        out
+    }
+
+    #[test]
+    fn strip_plays_forward_and_wraps() {
+        let out = resolve_all(&strip(), Selector::default());
+        assert_eq!(out.len(), 1);
+        let anim = out[0].anim.as_ref().expect("animated");
+        assert_eq!(frame_xys(&out[0]), vec![(0, 0), (10, 0), (0, 20), (10, 20)]);
+        assert_eq!(anim.speed, 0.5);
+        assert_eq!(at(&out[0], 3.0), (10, 0));
+        assert_eq!(at(&out[0], 16.0), (0, 0));
+        assert_eq!(at(&out[0], -1.0), (10, 20));
+    }
+
+    #[test]
+    fn backward_run_mode_reverses_frames() {
+        let mut v = strip();
+        v["run_mode"] = json!("backward");
+        let out = resolve_all(&v, Selector::default());
+        assert_eq!(frame_xys(&out[0])[0], (10, 20));
+        assert_eq!((out[0].rect.x, out[0].rect.y), (10, 20));
+    }
+
+    #[test]
+    fn forward_then_backward_bounces_without_repeating_ends() {
+        let mut v = strip();
+        v["run_mode"] = json!("forward-then-backward");
+        let out = resolve_all(&v, Selector::default());
+        let xys = frame_xys(&out[0]);
+        assert_eq!(xys.len(), 6);
+        assert_eq!(xys.iter().map(|p| p.0).collect::<Vec<_>>(), vec![0, 10, 0, 10, 0, 10]);
+        assert_eq!(xys.iter().map(|p| p.1).collect::<Vec<_>>(), vec![0, 0, 20, 20, 20, 0]);
+    }
+
+    #[test]
+    fn frame_sequence_picks_and_orders_frames() {
+        let mut v = strip();
+        v["frame_sequence"] = json!([1, 3, 2]);
+        let out = resolve_all(&v, Selector::default());
+        assert_eq!(frame_xys(&out[0]), vec![(0, 0), (0, 20), (10, 0)]);
+
+        // Frame 9 doesn't exist, so it's dropped.
+        v["frame_sequence"] = json!([1, 9, 2]);
+        let out = resolve_all(&v, Selector::default());
+        assert_eq!(frame_xys(&out[0]).len(), 2);
+    }
+
+    #[test]
+    fn direction_frames_start_at_the_direction() {
+        let v = json!({"filename":"a.png","width":10,"height":10,"frame_count":3,"line_length":3,"direction_count":2});
+        let out = resolve_all(&v, Selector { dir16: 8, ..Default::default() });
+        assert_eq!(frame_xys(&out[0]), vec![(0, 10), (10, 10), (20, 10)]);
+    }
+
+    #[test]
+    fn sheet_variation_frames_run_along_the_row() {
+        let v = json!({"sheet":{"filename":"a.png","width":10,"height":10,"frame_count":3,"variation_count":2}});
+        let out = resolve_all(&v, Selector { variation: 1, ..Default::default() });
+        assert_eq!(frame_xys(&out[0]), vec![(0, 10), (10, 10), (20, 10)]);
+    }
+
+    #[test]
+    fn stripes_play_across_files() {
+        let v = json!({
+            "stripes": [
+                {"filename":"s1.png","width_in_frames":2,"height_in_frames":1},
+                {"filename":"s2.png","width_in_frames":2,"height_in_frames":1}
+            ],
+            "width": 10,
+            "height": 10,
+            "frame_count": 4
+        });
+        let out = resolve_all(&v, Selector::default());
+        let files: Vec<&str> = out[0].anim.as_ref().expect("animated").frames.iter().map(|f| &*f.file).collect();
+        assert_eq!(files, vec!["s1.png", "s1.png", "s2.png", "s2.png"]);
+        assert_eq!(frame_xys(&out[0]).iter().map(|p| p.0).collect::<Vec<_>>(), vec![0, 10, 0, 10]);
+    }
+
+    #[test]
+    fn single_frames_are_not_animated() {
+        let one = json!({"filename":"a.png","width":10,"height":10});
+        assert!(resolve_all(&one, Selector::default())[0].anim.is_none());
+
+        // A repeat count alone doesn't make an animation.
+        let repeated = json!({"filename":"a.png","width":10,"height":10,"repeat_count":64});
+        assert!(resolve_all(&repeated, Selector::default())[0].anim.is_none());
+    }
+
+    #[test]
+    fn missing_speed_is_one() {
+        let mut v = strip();
+        v.as_object_mut().expect("object").remove("animation_speed");
+        let out = resolve_all(&v, Selector::default());
+        assert_eq!(out[0].anim.as_ref().expect("animated").speed, 1.0);
+    }
+
+    #[test]
+    fn only_animated_layers_carry_frames() {
+        let v = json!({"layers": [strip(), {"filename":"b.png","width":5,"height":5}]});
+        let out = resolve_all(&v, Selector::default());
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].anim.as_ref().expect("animated").frames.len(), 4);
+        assert!(out[1].anim.is_none());
+    }
 }
