@@ -12,6 +12,7 @@ use unleashed_world::{CHUNK_SIZE, World};
 
 use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation};
 use crate::lighting::{self, LitLamp};
+use crate::machines::MachineLook;
 use crate::wires;
 
 /// Extra chunks streamed beyond the edge of the view, so panning doesn't reveal unloaded ones.
@@ -52,6 +53,8 @@ pub struct Game {
     pub oldest_applied: Option<std::time::Instant>,
     /// `--daytime`: draw this time of day instead of the bridge's.
     pub daytime: Option<f32>,
+    /// Machines' animation clocks (see `machines`).
+    machines: crate::machines::MachineClocks,
 }
 
 impl Game {
@@ -79,6 +82,7 @@ impl Game {
             clock: None,
             oldest_applied: None,
             daytime: None,
+            machines: Default::default(),
         })
     }
 
@@ -264,8 +268,14 @@ impl Game {
     }
 
     /// What to draw for the chunks within `half_extent` (tiles) of `centre`: sprites in drawing
-    /// order, boxes for entities without a picture, and how the frame is lit.
-    pub fn scene(&mut self, centre: DVec2, half_extent: DVec2) -> (&[SpriteInstance], &[BoxInstance], Lighting) {
+    /// order, boxes for entities without a picture, and how the frame is lit. `ticks`: the
+    /// animation time (`animation_ticks`; offscreen, the world's tick).
+    pub fn scene(
+        &mut self,
+        centre: DVec2,
+        half_extent: DVec2,
+        ticks: f64,
+    ) -> (&[SpriteInstance], &[BoxInstance], Lighting) {
         self.boxes.clear();
         self.sorted.clear();
         // The time of day, and how the frame is lit: with the night table's weight once the renderer
@@ -340,13 +350,34 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
+        // Machines with a working state, by prototype: their base speed and random-start flag.
+        let machine_protos: HashMap<u32, (f32, bool)> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.entity_protos
+                    .iter()
+                    .filter_map(|(&id, p)| {
+                        let working = db.entities.get(&p.name)?.working.as_ref()?;
+                        Some((id, (working.base_speed, working.random_start)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let belts = &self.belts;
+        let machines = &mut self.machines;
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
-        let mut draw = |proto: u32, x: i64, y: i64, dir16: u8, lit: Option<LitLamp>, boxes: &mut Vec<BoxInstance>| {
+        let mut draw = |proto: u32,
+                        x: i64,
+                        y: i64,
+                        dir16: u8,
+                        lit: Option<LitLamp>,
+                        machine: Option<MachineLook>,
+                        boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
             let variation = position_variation(x, y);
-            let mut placed =
-                Placed { name: &p.name, x, y, dir16, variation, belt: BeltShape::Straight, lit, machine: None };
+            let mut placed = Placed { name: &p.name, x, y, dir16, variation, belt: BeltShape::Straight, lit, machine };
             let mut caps = [None, None];
             if p.kind == "transport-belt" {
                 let dir = crate::belts::dir4(dir16);
@@ -391,13 +422,22 @@ impl Game {
                     let lit = lamps
                         .get(&e.proto)
                         .and_then(|&(on, off)| lighting::lamp_light(w, e.unit, e.lamp.as_ref(), darkness, on, off));
-                    draw(e.proto, e.x, e.y, dir, lit, &mut self.boxes);
+                    // A machine's look from its state, speed and clock.
+                    let machine = match machine_protos.get(&e.proto) {
+                        Some(&(base_speed, random_start)) if e.unit != 0 => {
+                            let state = w.states.get(&e.unit).copied().unwrap_or(0);
+                            let speed = w.speeds.get(&e.unit).copied().unwrap_or(base_speed) as f64;
+                            Some(machines.look(e.unit, state, speed, random_start, ticks))
+                        }
+                        _ => None,
+                    };
+                    draw(e.proto, e.x, e.y, dir, lit, machine, &mut self.boxes);
                 }
             }
         }
         for m in w.movers.values() {
             let dir16 = m.orientation.map_or(0, |o| ((o as f64 / 1000.0 * 16.0).round() as u32 % 16) as u8);
-            draw(m.proto, m.x, m.y, dir16, None, &mut self.boxes);
+            draw(m.proto, m.x, m.y, dir16, None, None, &mut self.boxes);
         }
         // The controlled character, from `me` (it isn't among the movers).
         if let Some((unit, [x, y])) = w.player
@@ -405,10 +445,12 @@ impl Game {
         {
             let (x, y) = ((x * 256.0).round() as i64, (y * 256.0).round() as i64);
             match w.entity_protos.iter().find(|(_, p)| p.kind == "character") {
-                Some((&proto, _)) => draw(proto, x, y, w.player_dir, None, &mut self.boxes),
+                Some((&proto, _)) => draw(proto, x, y, w.player_dir, None, None, &mut self.boxes),
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
             }
         }
+        // Clocks not looked at for a while belong to machines that are gone (or out of view).
+        machines.forget_older(ticks - 600.0);
         if let Some(g) = self.graphics.as_mut() {
             let wire_ends: Vec<WireEnds> =
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();

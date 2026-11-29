@@ -383,7 +383,7 @@ impl App {
                 self.camera.follow(p, game.world.tick, ticks, dt);
             }
             game.follow_camera(self.camera.centre, half_extent);
-            (sprites, boxes, lighting) = game.scene(self.camera.centre, half_extent);
+            (sprites, boxes, lighting) = game.scene(self.camera.centre, half_extent, ticks);
         }
         let mut view = self.camera.view(viewport);
         view.ticks = ticks;
