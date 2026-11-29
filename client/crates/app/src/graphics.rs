@@ -10,7 +10,9 @@ use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
     BeltShape, GraphicsDb, Install, Layer, LayerKind, RenderLayer, Selector, SpriteLoader, SpriteRect,
 };
-use unleashed_render::{AtlasRegion, Renderer, SPRITE_SHADOW, SpriteInstance};
+use unleashed_render::{AtlasRegion, Renderer, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance};
+
+use crate::lighting::LitLamp;
 
 enum Region {
     Requested,
@@ -27,10 +29,14 @@ pub struct Graphics {
     /// The mod set the database was made for.
     mods: Option<BTreeMap<String, String>>,
     pub db: Option<GraphicsDb>,
+    /// Whether lights are drawn (it's night: the tint isn't 1, 1, 1). Set by `Game::scene`.
+    pub night: bool,
     loader: SpriteLoader,
     regions: HashMap<SpriteRect, Region>,
     /// Layers by (entity prototype name, selector).
     resolved: HashMap<(Arc<str>, Selector), Resolved>,
+    /// The layers drawn as light at night, by (entity prototype name, selector).
+    resolved_lights: HashMap<(Arc<str>, Selector), Resolved>,
 }
 
 /// The colour runtime-tinted layers (turret and vehicle masks) take: Factorio's default player
@@ -50,6 +56,10 @@ pub type SortKey = (u8, RenderLayer, i64, i64, u16);
 /// renderer's shadow buffer.
 const SHADOW_PASS: u8 = 1;
 
+/// The sort key's pass for lights: after everything else, and drawn into the renderer's light
+/// buffer (night only).
+const LIGHT_PASS: u8 = 3;
+
 /// One entity to draw: prototype name, position in 1/256 tiles, direction, variation.
 pub struct Placed<'a> {
     pub name: &'a str,
@@ -59,6 +69,8 @@ pub struct Placed<'a> {
     pub variation: u32,
     /// Transport belts: the piece, from the neighbours (see `belts`).
     pub belt: BeltShape,
+    /// A lit lamp (`lighting::lamp_light`).
+    pub lit: Option<LitLamp>,
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.
@@ -79,8 +91,10 @@ impl Graphics {
             loading: None,
             mods: None,
             db: None,
+            night: false,
             regions: HashMap::new(),
             resolved: HashMap::new(),
+            resolved_lights: HashMap::new(),
         }
     }
 
@@ -92,6 +106,7 @@ impl Graphics {
         self.mods = Some(mods.clone());
         self.db = None;
         self.resolved.clear();
+        self.resolved_lights.clear();
         let install = self.install.clone();
         let mods = mods.clone();
         let (tx, rx) = mpsc::channel();
@@ -102,6 +117,18 @@ impl Graphics {
                     let started = std::time::Instant::now();
                     let dump = unleashed_assets::ensure_dump(&install, &mods)?;
                     let mut db = GraphicsDb::from_dump(&unleashed_assets::load_dump(&dump)?);
+                    if let Some(file) = db.daytime_lut.as_ref().and_then(|l| l.night_file.clone()) {
+                        match unleashed_assets::lighting::load_lut(&install, &file) {
+                            Ok(img) => {
+                                db.night_tint = Some(unleashed_assets::lighting::night_tint(
+                                    img.as_raw(),
+                                    img.width(),
+                                    img.height(),
+                                ));
+                            }
+                            Err(e) => log::warn!("night drawn grey: {e:#}"),
+                        }
+                    }
                     match db.wire_pictures.as_ref().map(|p| p.measure(&install)) {
                         Some(Ok(style)) => db.wires = Some(style),
                         Some(Err(e)) => log::warn!("wires not drawn: {e:#}"),
@@ -217,6 +244,23 @@ impl Graphics {
         layers
     }
 
+    /// The layers drawn as light at night: `draw_as_light` and `draw_as_glow` ones, additive or not.
+    fn light_layers(&mut self, name: &str, sel: Selector) -> Option<Arc<Vec<Layer>>> {
+        let db = self.db.as_ref()?;
+        let key = (Arc::<str>::from(name), sel);
+        if let Some(l) = self.resolved_lights.get(&key) {
+            return l.clone();
+        }
+        let layers = db.entities.get(name).and_then(|g| {
+            let mut out = Vec::new();
+            g.resolve(sel, &mut out);
+            out.retain(|l| matches!(l.kind, LayerKind::Light | LayerKind::Glow));
+            (!out.is_empty()).then(|| Arc::new(out))
+        });
+        self.resolved_lights.insert(key, layers.clone());
+        layers
+    }
+
     /// Adds an entity's sprites to `out`. Returns false when it has no drawable picture yet (the
     /// caller draws its box instead).
     /// Adds one layer's sprite centred on `centre` (tiles), `size` tiles, turned by `rotation`.
@@ -243,7 +287,11 @@ impl Graphics {
         };
         // From the pass, not the layer: some shadow pictures (inserter hands) aren't marked
         // `draw_as_shadow` in the data.
-        let shadow = key.0 == SHADOW_PASS;
+        let flags = match key.0 {
+            SHADOW_PASS => SPRITE_SHADOW,
+            LIGHT_PASS => SPRITE_LIGHT,
+            _ => 0,
+        };
         // North-west corner half a size back from the centre.
         let cx = centre.0 - size[0] as f64 / 2.0;
         let cy = centre.1 - size[1] as f64 / 2.0;
@@ -257,7 +305,7 @@ impl Graphics {
                 uv_min: region.uv_min,
                 uv_max: region.uv_max,
                 layer: region.layer,
-                flags: if shadow { SPRITE_SHADOW } else { 0 },
+                flags,
                 tint,
                 rotation,
                 ..Default::default()
@@ -276,6 +324,7 @@ impl Graphics {
             (!g.colors.is_empty()).then(|| g.colors[(e.variation.rotate_left(13) % g.colors.len() as u32) as usize]);
         let ground = render_layer <= RenderLayer::TransportBelt;
         let arm = g.inserter.clone();
+        let lamp = g.lamp.clone();
         let pass = |shadow: bool| {
             if shadow {
                 SHADOW_PASS
@@ -337,6 +386,40 @@ impl Graphics {
                 }
             }
         }
+        // At night, the layers drawn as light (into the light buffer, after everything else).
+        if self.night
+            && let Some(lights) = self.light_layers(e.name, sel)
+        {
+            for (i, layer) in lights.iter().enumerate() {
+                let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
+                let key = (LIGHT_PASS, render_layer, e.y, e.x, i as u16);
+                self.push_layer(layer, centre, layer.size_tiles(), 0.0, layer.tint, key, out);
+            }
+        }
+        // A lit lamp: its picture on, tinted by its colour; at night also as light, and its light.
+        if let (Some(lit), Some(lamp)) = (e.lit, lamp) {
+            let c = lit.colour.unwrap_or([1.0; 3]);
+            let c4 = [c[0], c[1], c[2], 1.0];
+            let n = layers.len() as u16;
+            for (i, layer) in lamp.picture_on.iter().enumerate() {
+                let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
+                let tint = std::array::from_fn(|k| layer.tint[k] * c4[k]);
+                let key = (pass(false), render_layer, e.y, e.x, n + i as u16);
+                self.push_layer(layer, centre, layer.size_tiles(), 0.0, tint, key, out);
+                if self.night {
+                    let key = (LIGHT_PASS, render_layer, e.y, e.x, n + i as u16);
+                    self.push_layer(layer, centre, layer.size_tiles(), 0.0, tint, key, out);
+                }
+            }
+            if self.night
+                && let Some(light) = &lamp.light
+            {
+                let centre = (ex + light.shift[0] as f64, ey + light.shift[1] as f64);
+                let i = intensity_tint(c, light.intensity);
+                let key = (LIGHT_PASS, render_layer, e.y, e.x, n + lamp.picture_on.len() as u16);
+                self.push_layer(&light.picture, centre, [light.size, light.size], 0.0, i, key, out);
+            }
+        }
         drawn || layers.iter().any(|l| matches!(self.regions.get(&l.rect), Some(Region::Requested)))
     }
 
@@ -376,6 +459,11 @@ impl Graphics {
     pub fn flush(&mut self) {
         self.loader.flush();
     }
+}
+
+/// A light's tint: the lamp's colour, times its intensity.
+fn intensity_tint(c: [f32; 3], intensity: f32) -> [f32; 4] {
+    [c[0] * intensity, c[1] * intensity, c[2] * intensity, 1.0]
 }
 
 /// A stable per-position variation until the bridge sends the game's own (`graphics_variation`).

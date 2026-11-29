@@ -7,7 +7,6 @@ mod belts;
 mod camera;
 mod game;
 mod graphics;
-#[allow(dead_code)] // used from brief L4
 mod lighting;
 mod offscreen;
 mod stats;
@@ -49,6 +48,7 @@ Usage: unleashed [options]
     --at X,Y                  The view's centre in tiles (default 0,0)
     --size WxH                The image size in pixels (default 1024x1024)
     --timeout SECONDS         Give up if the view hasn't loaded by then (default 60)
+  --daytime D               Draw this time of day (0 noon, 0.5 midnight) instead of the game's
   --help                    Show this
 
 Keys: WASD/arrows pan, drag with left or middle mouse, the screen edges pan (fullscreen),
@@ -71,6 +71,8 @@ struct Options {
     at: DVec2,
     size: (u32, u32),
     timeout: f64,
+    /// `--daytime`: draw this time of day instead of the game's.
+    daytime: Option<f32>,
 }
 
 fn parse_args() -> Result<Options> {
@@ -89,6 +91,7 @@ fn parse_args() -> Result<Options> {
         at: DVec2::ZERO,
         size: (1024, 1024),
         timeout: 60.0,
+        daytime: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -139,6 +142,10 @@ fn parse_args() -> Result<Options> {
             "--timeout" => {
                 let Some(v) = args.next() else { bail!("--timeout needs seconds") };
                 opts.timeout = v.parse()?;
+            }
+            "--daytime" => {
+                let Some(v) = args.next() else { bail!("--daytime needs a value") };
+                opts.daytime = Some(v.parse()?);
             }
             "--frame-latency" => {
                 let Some(v) = args.next() else { bail!("--frame-latency needs a value") };
@@ -270,7 +277,9 @@ impl App {
                     None
                 }
             };
-            self.game = Some(Game::connect(self.opts.bridge_port, !self.opts.json, graphics)?);
+            let mut game = Game::connect(self.opts.bridge_port, !self.opts.json, graphics)?;
+            game.daytime = self.opts.daytime;
+            self.game = Some(game);
         }
         self.refresh = vsync_interval(&window, &renderer);
         self.window = Some(window);
@@ -372,6 +381,8 @@ impl App {
                 self.camera.follow(p, game.world.tick, ticks, dt);
             }
             game.follow_camera(self.camera.centre, half_extent);
+            // The lighting of the last scene: this frame's scene needs the sprites borrowed from it.
+            renderer.set_lighting(game.lighting());
             (sprites, boxes) = game.scene(self.camera.centre, half_extent);
         }
         let mut view = self.camera.view(viewport);
@@ -482,6 +493,7 @@ fn main() -> Result<()> {
             bridge_port: opts.bridge_port,
             binary: !opts.json,
             factorio: opts.factorio,
+            daytime: opts.daytime,
         });
     }
     let event_loop = EventLoop::new()?;
