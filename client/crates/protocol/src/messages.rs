@@ -275,6 +275,9 @@ pub enum ServerMsg {
     Sky(Sky),
     Planet(DayCycle),
     States(States),
+    /// `u.sp`: crafting machines' current crafting speed (modules and beacons included), as
+    /// `(unit, speed)`.
+    Speeds(Vec<(u64, f32)>),
     /// A message type the client doesn't handle yet.
     Other(String),
 }
@@ -347,6 +350,11 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             }
             "planet" => ServerMsg::Planet(DayCycle::parse(&v)),
             "st" => ServerMsg::States(States::parse(&v)),
+            "u.sp" => {
+                let list = v.get("l").and_then(Value::as_array).context("u.sp: no `l`")?;
+                let pairs = list.as_chunks::<2>().0.iter();
+                ServerMsg::Speeds(pairs.filter_map(|[u, s]| Some((u.as_u64()?, s.as_f64()? as f32 / 1000.0))).collect())
+            }
             _ => ServerMsg::Other(t.clone()),
         })
     };
@@ -357,6 +365,13 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speeds_come_in_thousandths() {
+        let env = parse_line(r#"{"t":"u.sp","k":5,"l":[7,750,9,2500]}"#).unwrap();
+        let ServerMsg::Speeds(l) = env.msg else { panic!("not speeds: {:?}", env.msg) };
+        assert_eq!(l, vec![(7, 0.75), (9, 2.5)]);
+    }
 
     #[test]
     fn darkness_follows_the_cycle() {

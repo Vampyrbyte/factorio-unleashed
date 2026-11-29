@@ -13,6 +13,7 @@ use unleashed_assets::{
 use unleashed_render::{AtlasRegion, Renderer, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance};
 
 use crate::lighting::LitLamp;
+use crate::machines::MachineLook;
 
 enum Region {
     Requested,
@@ -74,6 +75,9 @@ pub struct Placed<'a> {
     pub belt: BeltShape,
     /// A lit lamp (`lighting::lamp_light`).
     pub lit: Option<LitLamp>,
+    /// A machine with a working state, and how it looks now (`machines::MachineClocks`).
+    #[allow(dead_code)] // Until M4 draws it.
+    pub machine: Option<MachineLook>,
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.

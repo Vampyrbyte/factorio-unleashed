@@ -8,6 +8,7 @@ mod camera;
 mod game;
 mod graphics;
 mod lighting;
+mod machines;
 mod offscreen;
 mod stats;
 mod terrain;

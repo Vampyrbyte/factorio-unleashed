@@ -50,11 +50,34 @@ pub struct Layer {
     pub runtime_tint: bool,
     /// A tree's leaves: tinted by one of the prototype's `colors` ([`EntityGraphics::colors`]).
     pub leaves: bool,
+    /// An animated layer's frames; None for a single picture (then `rect` is all there is).
+    pub anim: Option<Arc<LayerAnim>>,
+}
+
+/// An animated layer's frames, in the order they play (after `frame_sequence` and `run_mode`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerAnim {
+    /// One rectangle per played frame; `frames[0]` is the layer's own `rect`.
+    pub frames: Vec<SpriteRect>,
+    /// `animation_speed`: frames per tick at speed 1.
+    pub speed: f32,
 }
 
 impl Layer {
     pub fn size_tiles(&self) -> [f32; 2] {
         [self.rect.w as f32 * self.scale / PIXELS_PER_TILE, self.rect.h as f32 * self.scale / PIXELS_PER_TILE]
+    }
+
+    /// The picture to show after `progress` ticks of animation at speed 1 (the first frame at 0):
+    /// frame `floor(progress * speed)`, wrapping round the frames.
+    pub fn rect_at(&self, progress: f64) -> &SpriteRect {
+        match &self.anim {
+            Some(a) if !a.frames.is_empty() => {
+                let i = (progress * a.speed as f64).floor() as i64;
+                &a.frames[i.rem_euclid(a.frames.len() as i64) as usize]
+            }
+            _ => &self.rect,
+        }
     }
 }
 
@@ -134,6 +157,8 @@ pub struct EntityGraphics {
     parts: Vec<Value>,
     /// Lamps: what's drawn while lit (see `GraphicsDb::from_dump`).
     pub lamp: Option<crate::lighting::LampGraphics>,
+    /// Machines: what their state changes (see `GraphicsDb::from_dump`).
+    pub working: Option<crate::machines::WorkingGraphics>,
 }
 
 /// An inserter's arm pictures (one layer each, shadows apart) and where its hand rests.
@@ -320,6 +345,7 @@ impl EntityGraphics {
                 visualisations,
                 parts,
                 lamp: None,
+                working: None,
             };
             let mut probe = Vec::new();
             if g.resolve(Selector::default(), &mut probe) && probe.iter().any(|l| l.kind != LayerKind::Light) {
@@ -620,6 +646,7 @@ fn resolve_leaf(v: &Value, pick: LeafPick, out: &mut Vec<Layer>) -> bool {
         additive: v.get("blend_mode").and_then(Value::as_str).is_some_and(|m| m.starts_with("additive")),
         runtime_tint: v.get("apply_runtime_tint").and_then(Value::as_bool) == Some(true),
         leaves: false,
+        anim: None,
     });
     true
 }

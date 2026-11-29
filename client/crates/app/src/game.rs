@@ -345,7 +345,8 @@ impl Game {
         let mut draw = |proto: u32, x: i64, y: i64, dir16: u8, lit: Option<LitLamp>, boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
             let variation = position_variation(x, y);
-            let mut placed = Placed { name: &p.name, x, y, dir16, variation, belt: BeltShape::Straight, lit };
+            let mut placed =
+                Placed { name: &p.name, x, y, dir16, variation, belt: BeltShape::Straight, lit, machine: None };
             let mut caps = [None, None];
             if p.kind == "transport-belt" {
                 let dir = crate::belts::dir4(dir16);
@@ -356,10 +357,17 @@ impl Game {
                 // belt's own tile, under it (only its rounded edge shows); the end cap on the tile
                 // ahead, a hair higher so it sorts under a belt it runs into from the side.
                 if pieces.end_cap {
-                    caps[0] = Some(Placed { x: x + sx, y: y + sy - 1, belt: BeltShape::End, lit: None, ..placed });
+                    caps[0] = Some(Placed {
+                        x: x + sx,
+                        y: y + sy - 1,
+                        belt: BeltShape::End,
+                        lit: None,
+                        machine: None,
+                        ..placed
+                    });
                 }
                 if pieces.start_cap {
-                    caps[1] = Some(Placed { belt: BeltShape::Start, lit: None, ..placed });
+                    caps[1] = Some(Placed { belt: BeltShape::Start, lit: None, machine: None, ..placed });
                 }
             }
             if let Some(g) = graphics.as_mut() {

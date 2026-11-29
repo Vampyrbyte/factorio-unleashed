@@ -116,6 +116,9 @@ pub struct World {
     pub lamp_colours: HashMap<u64, [f32; 3]>,
     /// Lit lamps set to Always on.
     pub always_on: HashSet<u64>,
+    /// Crafting machines' current crafting speed by unit number (`u.sp`). Kept until the world is
+    /// cleared: the bridge sends a speed again when it changes.
+    pub speeds: HashMap<u64, f32>,
 }
 
 impl World {
@@ -183,6 +186,7 @@ impl World {
             ServerMsg::Sky(sky) => self.sky = Some(*sky),
             ServerMsg::Planet(day) => self.day = day.clone(),
             ServerMsg::States(st) => self.states(st),
+            ServerMsg::Speeds(l) => self.speeds.extend(l.iter().copied()),
             ServerMsg::Other(_) => {}
         }
     }
@@ -191,6 +195,7 @@ impl World {
         self.states.clear();
         self.lamp_colours.clear();
         self.always_on.clear();
+        self.speeds.clear();
         self.sky = None;
         self.day = DayCycle::default();
         self.chunks.clear();
