@@ -24,6 +24,8 @@ pub struct AtlasRegion {
 pub const SPRITE_SHADOW: u32 = 1;
 /// The texel's alpha is multiplied by the mask's red channel (`mask_*`): tile transitions.
 pub const SPRITE_MASKED: u32 = 2;
+/// Drawn into the light buffer, not the frame (night only): see [`crate::Renderer::draw`].
+pub const SPRITE_LIGHT: u32 = 4;
 
 /// One sprite to draw: `tile` + `offset` is its north-west corner, in tiles.
 #[repr(C)]
@@ -93,6 +95,7 @@ pub(crate) struct SpritePass {
     chunks: HashMap<(i32, i32), (wgpu::Buffer, u32)>,
     effect_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
+    light_pipeline: wgpu::RenderPipeline,
     /// Each chunk's shoreline effect maps, drawn into the water mask.
     effects: HashMap<(i32, i32), (wgpu::Buffer, u32)>,
 }
@@ -103,6 +106,9 @@ pub(crate) const WATER_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R
 
 /// The shadow buffer's format: one channel of coverage.
 pub(crate) const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+
+/// The light buffer's format: linear colour that can go above 1 (lights add up).
+pub(crate) const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 impl SpritePass {
     pub(crate) fn new(
@@ -193,6 +199,14 @@ impl SpritePass {
         let effect_pipeline = make_pipeline("effect maps", "fs_main", WATER_MASK_FORMAT, max);
         // Shadows into the shadow buffer: likewise, so overlapping shadows don't darken twice.
         let shadow_pipeline = make_pipeline("shadows", "fs_shadow", SHADOW_FORMAT, max);
+        // Lights into the light buffer: added up, so overlapping lights brighten.
+        let add = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let light_pipeline =
+            make_pipeline("lights", "fs_light", LIGHT_FORMAT, wgpu::BlendState { color: add, alpha: add });
         let max_layers = device.limits().max_texture_array_layers;
         let texture = Self::make_texture(device, 2);
         let bind_group = Self::make_bind_group(device, &layout, &texture, &sampler);
@@ -215,6 +229,7 @@ impl SpritePass {
             chunks: HashMap::new(),
             effect_pipeline,
             shadow_pipeline,
+            light_pipeline,
             effects: HashMap::new(),
         }
     }
@@ -427,6 +442,11 @@ impl SpritePass {
     /// Draws the prepared shadow sprites in `range` into the shadow buffer.
     pub(crate) fn draw_shadows(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, range: Range<u32>) {
         self.draw_with(&self.shadow_pipeline, pass, camera, range);
+    }
+
+    /// Draws the prepared light sprites in `range` into the light buffer.
+    pub(crate) fn draw_lights(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, range: Range<u32>) {
+        self.draw_with(&self.light_pipeline, pass, camera, range);
     }
 
     fn draw_with(

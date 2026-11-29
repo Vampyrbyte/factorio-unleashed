@@ -90,3 +90,12 @@ fn fs_main(in: Out) -> @location(0) vec4<f32> {
 fn fs_shadow(in: Out) -> @location(0) vec4<f32> {
     return vec4<f32>(masked_texel(in).a);
 }
+
+// Lights go into the light buffer as additive colour: the texel's colour, scaled by its alpha and
+// the sprite's tint (light.wgsl lifts the night tint by it).
+@fragment
+fn fs_light(in: Out) -> @location(0) vec4<f32> {
+    let t = masked_texel(in);
+    let rgb = t.rgb * t.a * in.tint.rgb * in.tint.a;
+    return vec4<f32>(rgb, 0.0);
+}
