@@ -8,7 +8,8 @@ use std::sync::mpsc::{self, Receiver};
 use anyhow::{Context, Result};
 use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
-    BeltShape, GraphicsDb, Install, Layer, LayerKind, RenderLayer, Selector, SpriteLoader, SpriteRect,
+    BeltShape, GraphicsDb, Install, Layer, LayerKind, RenderLayer, Selector, SpriteLoader, SpriteRect, Visualisation,
+    WorkingGraphics,
 };
 use unleashed_render::{AtlasRegion, Renderer, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance};
 
@@ -76,7 +77,6 @@ pub struct Placed<'a> {
     /// A lit lamp (`lighting::lamp_light`).
     pub lit: Option<LitLamp>,
     /// A machine with a working state, and how it looks now (`machines::MachineClocks`).
-    #[allow(dead_code)] // Until M4 draws it.
     pub machine: Option<MachineLook>,
 }
 
@@ -280,12 +280,12 @@ impl Graphics {
 
     /// Adds an entity's sprites to `out`. Returns false when it has no drawable picture yet (the
     /// caller draws its box instead).
-    /// Adds one layer's sprite centred on `centre` (tiles), `size` tiles, turned by `rotation`.
-    /// False while its picture is loading (it's requested) or when it failed.
+    /// Adds one picture's sprite (the region `rect`) centred on `centre` (tiles), `size` tiles,
+    /// turned by `rotation`. False while its picture is loading (it's requested) or when it failed.
     #[allow(clippy::too_many_arguments)]
     fn push_layer(
         &mut self,
-        layer: &Layer,
+        rect: &SpriteRect,
         centre: (f64, f64),
         size: [f32; 2],
         rotation: f32,
@@ -293,12 +293,12 @@ impl Graphics {
         key: SortKey,
         out: &mut Vec<(SortKey, SpriteInstance)>,
     ) -> bool {
-        let region = match self.regions.get(&layer.rect) {
+        let region = match self.regions.get(rect) {
             Some(Region::Ready(r)) => *r,
             Some(Region::Requested | Region::Failed) => return false,
             None => {
-                self.regions.insert(layer.rect.clone(), Region::Requested);
-                self.loader.request(layer.rect.clone());
+                self.regions.insert(rect.clone(), Region::Requested);
+                self.loader.request(rect.clone());
                 return false;
             }
         };
@@ -331,6 +331,27 @@ impl Graphics {
         true
     }
 
+    /// Adds one layer's sprite at the frame `progress` reaches (see `Layer::rect_at`). While that
+    /// frame's picture is still loading, its first frame instead, so animations don't blink while
+    /// their frames load.
+    #[allow(clippy::too_many_arguments)]
+    fn push_frame(
+        &mut self,
+        layer: &Layer,
+        progress: f64,
+        centre: (f64, f64),
+        size: [f32; 2],
+        tint: [f32; 4],
+        key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) -> bool {
+        let rect = layer.rect_at(progress);
+        if self.push_layer(rect, centre, size, 0.0, tint, key, out) {
+            return true;
+        }
+        rect != &layer.rect && self.push_layer(&layer.rect, centre, size, 0.0, tint, key, out)
+    }
+
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
         let sel = Selector { dir16: e.dir16, variation: e.variation, frame: 0, belt: e.belt };
         let Some(layers) = self.layers(e.name, sel) else { return false };
@@ -342,6 +363,26 @@ impl Graphics {
         let ground = render_layer <= RenderLayer::TransportBelt;
         let arm = g.inserter.clone();
         let lamp = g.lamp.clone();
+        let working = g.working.clone();
+        let progress = e.machine.map_or(0.0, |m| m.progress);
+        let d = crate::belts::dir4(e.dir16) as usize;
+        // A state's own pictures replace the main ones (and their night light) while it lasts.
+        let replaced = match (&working, e.machine) {
+            (Some(w), Some(m)) => w.replace.iter().find(|(state, _)| *state == m.state).map(|(_, dirs)| &dirs[d]),
+            _ => None,
+        }
+        .filter(|list| !list.is_empty());
+        let (layers, night_lights) = match replaced {
+            Some(list) => (
+                Arc::new(list.iter().filter(|l| l.kind != LayerKind::Light && !l.additive).cloned().collect()),
+                self.night.then(|| {
+                    Arc::new(
+                        list.iter().filter(|l| matches!(l.kind, LayerKind::Light | LayerKind::Glow)).cloned().collect(),
+                    )
+                }),
+            ),
+            None => (layers, if self.night { self.light_layers(e.name, sel) } else { None }),
+        };
         let pass = |shadow: bool| {
             if shadow {
                 SHADOW_PASS
@@ -362,7 +403,7 @@ impl Graphics {
                 _ => layer.tint,
             };
             let key = (pass(shadow), render_layer, e.y, e.x, i as u16);
-            drawn |= self.push_layer(layer, centre, layer.size_tiles(), 0.0, tint, key, out);
+            drawn |= self.push_frame(layer, progress, centre, layer.size_tiles(), tint, key, out);
         }
         // An inserter's arm, resting with the hand over its pickup position (the bridge doesn't
         // send the hand's position yet).
@@ -392,25 +433,23 @@ impl Graphics {
                 if let Some(l) = arm_layer {
                     let mid = ((base.0 + hand.0) / 2.0, (base.1 + hand.1) / 2.0);
                     let key = (pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16);
-                    self.push_layer(l, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
+                    self.push_layer(&l.rect, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
                 }
                 if let Some(l) = hand_layer {
                     // The hand picture's tip is at the hand; the rest hangs back along the arm.
                     let back = l.size_tiles()[1] as f64 / 2.0 / (length as f64).max(1e-6);
                     let centre = (hand.0 - vx * back, hand.1 - vy * back);
                     let key = (pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16 + 1);
-                    self.push_layer(l, centre, l.size_tiles(), rotation, l.tint, key, out);
+                    self.push_layer(&l.rect, centre, l.size_tiles(), rotation, l.tint, key, out);
                 }
             }
         }
         // At night, the layers drawn as light (into the light buffer, after everything else).
-        if self.night
-            && let Some(lights) = self.light_layers(e.name, sel)
-        {
+        if let Some(lights) = night_lights {
             for (i, layer) in lights.iter().enumerate() {
                 let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
                 let key = (LIGHT_PASS, render_layer, e.y, e.x, i as u16);
-                self.push_layer(layer, centre, layer.size_tiles(), 0.0, layer.tint, key, out);
+                self.push_frame(layer, progress, centre, layer.size_tiles(), layer.tint, key, out);
             }
         }
         // A lit lamp: its picture on, tinted by its colour; at night also as light, and its light.
@@ -422,10 +461,10 @@ impl Graphics {
                 let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
                 let tint = std::array::from_fn(|k| layer.tint[k] * c4[k]);
                 let key = (pass(false), render_layer, e.y, e.x, n + i as u16);
-                self.push_layer(layer, centre, layer.size_tiles(), 0.0, tint, key, out);
+                self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, tint, key, out);
                 if self.night {
                     let key = (LIGHT_PASS, render_layer, e.y, e.x, n + i as u16);
-                    self.push_layer(layer, centre, layer.size_tiles(), 0.0, tint, key, out);
+                    self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, tint, key, out);
                 }
             }
             if self.night
@@ -436,7 +475,65 @@ impl Graphics {
                 let rgb: [f32; 3] = std::array::from_fn(|k| c[k] * light.color[k] * light.intensity);
                 let i = [rgb[0], rgb[1], rgb[2], 1.0];
                 let key = (LIGHT_PASS, render_layer, e.y, e.x, n + lamp.picture_on.len() as u16);
-                self.push_layer(&light.picture, centre, [light.size, light.size], 0.0, i, key, out);
+                self.push_layer(&light.picture.rect, centre, [light.size, light.size], 0.0, i, key, out);
+            }
+        }
+        // Working visualisations (fire, glow, status lights), faded and tinted by the machine's look.
+        if let (Some(w), Some(m)) = (&working, e.machine) {
+            let mut k = layers.len() as u16 + 16;
+            for v in &w.visualisations {
+                let Some(alpha) = visualisation_alpha(v, &m) else { continue };
+                let p = if v.constant_speed { m.ticks } else { m.progress };
+                let status = status_tint(w, &m);
+                for layer in &v.layers[d] {
+                    let tint: [f32; 4] = std::array::from_fn(|c| {
+                        let t = if v.status { layer.tint[c] * status[c] } else { layer.tint[c] };
+                        if c == 3 { t * alpha } else { t }
+                    });
+                    let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
+                    let size = layer.size_tiles();
+                    match layer.kind {
+                        LayerKind::Shadow => {
+                            let key = (SHADOW_PASS, render_layer, e.y, e.x, k);
+                            self.push_frame(layer, p, centre, size, tint, key, out);
+                        }
+                        LayerKind::Light => {
+                            if self.night {
+                                let key = (LIGHT_PASS, render_layer, e.y, e.x, k);
+                                self.push_frame(layer, p, centre, size, tint, key, out);
+                            }
+                        }
+                        LayerKind::Glow => {
+                            if !layer.additive {
+                                let key = (pass(false), render_layer, e.y, e.x, k);
+                                self.push_frame(layer, p, centre, size, tint, key, out);
+                                k += 1;
+                            }
+                            if self.night {
+                                let key = (LIGHT_PASS, render_layer, e.y, e.x, k);
+                                self.push_frame(layer, p, centre, size, tint, key, out);
+                            }
+                        }
+                        LayerKind::Normal => {
+                            if !layer.additive {
+                                let key = (pass(false), render_layer, e.y, e.x, k);
+                                self.push_frame(layer, p, centre, size, tint, key, out);
+                            }
+                        }
+                    }
+                    k += 1;
+                }
+                // A light: its colour times the light's colour, intensity and the visualisation's alpha.
+                if self.night
+                    && let Some(light) = &v.lights[d]
+                {
+                    let centre = (ex + light.shift[0] as f64, ey + light.shift[1] as f64);
+                    let rgb: [f32; 3] = std::array::from_fn(|c| light.color[c] * light.intensity * alpha);
+                    let i = [rgb[0], rgb[1], rgb[2], 1.0];
+                    let key = (LIGHT_PASS, render_layer, e.y, e.x, k);
+                    self.push_layer(&light.picture.rect, centre, [light.size, light.size], 0.0, i, key, out);
+                    k += 1;
+                }
             }
         }
         drawn || layers.iter().any(|l| matches!(self.regions.get(&l.rect), Some(Region::Requested)))
@@ -471,7 +568,7 @@ impl Graphics {
                     // The 1/32 tile overlap hides the seams between pieces.
                     let size = [piece.length as f32 + 1.0 / 32.0, look.thickness()];
                     let centre = (piece.centre[0], piece.centre[1]);
-                    self.push_layer(&look.strip, centre, size, piece.angle as f32, look.strip.tint, key, out);
+                    self.push_layer(&look.strip.rect, centre, size, piece.angle as f32, look.strip.tint, key, out);
                 }
             }
         }
@@ -486,9 +583,80 @@ impl Graphics {
 /// Wires shorter than this (tiles) are small-pole wires.
 const SHORT_WIRE: f64 = 8.0;
 
+/// How strongly a visualisation shows: None when hidden. Always-drawn ones show at full strength;
+/// the others show while the machine works, and fading ones also while they fade out.
+fn visualisation_alpha(v: &Visualisation, m: &MachineLook) -> Option<f32> {
+    if v.always {
+        Some(1.0)
+    } else if m.working() {
+        Some(if v.fadeout { m.fade } else { 1.0 })
+    } else if v.fadeout && m.fade > 0.0 {
+        Some(m.fade)
+    } else {
+        None
+    }
+}
+
+/// The status light's tint: the working tint while the machine works, else the idle one.
+fn status_tint(w: &WorkingGraphics, m: &MachineLook) -> [f32; 4] {
+    if m.working() { w.status_working } else { w.status_idle }
+}
+
 /// A stable per-position variation until the bridge sends the game's own (`graphics_variation`).
 pub fn position_variation(x: i64, y: i64) -> u32 {
     let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     h ^= h >> 31;
     (h & 0xffff_ffff) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn working_graphics() -> WorkingGraphics {
+        WorkingGraphics {
+            replace: Vec::new(),
+            visualisations: Vec::new(),
+            status_working: [0.0, 1.0, 0.0, 1.0],
+            status_idle: [1.0, 0.0, 0.0, 1.0],
+            base_speed: 1.0,
+            random_start: false,
+        }
+    }
+
+    fn look(state: i64, fade: f32) -> MachineLook {
+        MachineLook { state, fade, ..Default::default() }
+    }
+
+    #[test]
+    fn always_visualisations_show_whatever_the_state() {
+        let v = Visualisation { always: true, fadeout: true, ..Default::default() };
+        assert_eq!(visualisation_alpha(&v, &look(0, 0.0)), Some(1.0));
+        assert_eq!(visualisation_alpha(&v, &look(1, 0.25)), Some(1.0));
+    }
+
+    #[test]
+    fn working_visualisations_follow_the_fade() {
+        let fading = Visualisation { fadeout: true, ..Default::default() };
+        let steady = Visualisation::default();
+        assert_eq!(visualisation_alpha(&fading, &look(1, 0.25)), Some(0.25));
+        assert_eq!(visualisation_alpha(&steady, &look(1, 0.25)), Some(1.0));
+    }
+
+    #[test]
+    fn idle_visualisations_fade_out_or_hide() {
+        let fading = Visualisation { fadeout: true, ..Default::default() };
+        let steady = Visualisation::default();
+        assert_eq!(visualisation_alpha(&fading, &look(0, 0.5)), Some(0.5));
+        assert_eq!(visualisation_alpha(&fading, &look(0, 0.0)), None);
+        assert_eq!(visualisation_alpha(&steady, &look(0, 0.5)), None);
+    }
+
+    #[test]
+    fn status_tint_is_working_or_idle() {
+        let w = working_graphics();
+        assert_eq!(status_tint(&w, &look(1, 1.0)), w.status_working);
+        assert_eq!(status_tint(&w, &look(0, 0.0)), w.status_idle);
+        assert_eq!(status_tint(&w, &look(2, 1.0)), w.status_working);
+    }
 }
