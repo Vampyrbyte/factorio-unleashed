@@ -221,10 +221,14 @@ impl World {
         }
     }
 
-    /// Entities as the bridge sends them. Their records' lamp hints are fresher than any state the
-    /// bridge sent before, so those states (and their colour and Always on) are forgotten.
+    /// Entities as the bridge sends them. A lamp record's hints are fresher than any state the
+    /// bridge sent for it before, so a lamp's state (and its colour and Always on) is forgotten.
+    /// Other entities keep theirs: the bridge sends a state again only when it changes.
     fn ents(&mut self, e: &EntsMsg) {
         for r in &e.entities {
+            if self.entity_protos.get(&r.proto).is_none_or(|p| p.kind != "lamp") {
+                continue;
+            }
             self.states.remove(&r.unit);
             self.lamp_colours.remove(&r.unit);
             self.always_on.remove(&r.unit);
@@ -332,18 +336,23 @@ mod tests {
     }
 
     #[test]
-    fn ents_forget_the_states_of_the_units_they_carry() {
+    fn ents_forget_the_states_of_the_lamps_they_carry() {
         let mut w = World::default();
         let st = States { states: vec![(7, 1), (8, 1)], lamp_colours: vec![(7, 0xff8000)], always_on: vec![(7, true)] };
         w.apply(None, &ServerMsg::States(st));
         assert!(w.always_on.contains(&7));
+        let proto =
+            |kind: &str| EntityProto { name: kind.into(), kind: kind.into(), selection: [0.0; 4], map_colour: [0; 3] };
+        w.entity_protos.insert(2, proto("lamp"));
+        w.entity_protos.insert(3, proto("assembling-machine"));
         let lamp = EntityRecord { unit: 7, proto: 2, x: 0, y: 0, dir: 0, extra: None };
-        let ents = EntsMsg { cx: 0, cy: 0, part: 1, parts: 1, entities: vec![lamp] };
+        let machine = EntityRecord { unit: 8, proto: 3, x: 0, y: 0, dir: 0, extra: None };
+        let ents = EntsMsg { cx: 0, cy: 0, part: 1, parts: 1, entities: vec![lamp, machine] };
         w.apply(None, &ServerMsg::Ents(ents));
         assert!(!w.states.contains_key(&7));
         assert!(!w.lamp_colours.contains_key(&7));
         assert!(!w.always_on.contains(&7));
-        // Units the message doesn't carry keep their states.
+        // Other entities keep their states, even when the message carries them.
         assert_eq!(w.states.get(&8), Some(&1));
     }
 
