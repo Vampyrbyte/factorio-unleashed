@@ -260,8 +260,16 @@ local function lamps_scene(msg, surface)
     put("small-lamp", x + 1, cy + 2.5)
   end
   for i = 0, 4 do
-    put(i % 2 == 0 and "assembling-machine-1" or "iron-chest", x0 + 8 + i * 6, cy - 6.5)
-    put(i % 2 == 0 and "stone-furnace" or "wooden-chest", x0 + 8 + i * 6, cy + 7)
+    -- Centres on the tile grid: odd-sized entities (3x3 assembler, 1x1 chests) mid-tile, the 2x2
+    -- furnace on a tile corner.
+    local x = x0 + 8 + i * 6
+    if i % 2 == 0 then
+      put("assembling-machine-1", x + 0.5, cy - 6.5)
+      put("stone-furnace", x, cy + 7)
+    else
+      put("iron-chest", x + 0.5, cy - 6.5)
+      put("wooden-chest", x + 0.5, cy + 7.5)
+    end
   end
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
