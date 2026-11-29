@@ -78,7 +78,8 @@ impl MachineClocks {
             clock.ticks += dt;
         }
         clock.state = state;
-        clock.last = now;
+        // Never backwards, so a clock eased back a little doesn't count the same ticks twice.
+        clock.last = clock.last.max(now);
 
         let t = ((now - clock.changed) / FADE_TICKS).clamp(0.0, 1.0);
         let fade = if works { t } else { 1.0 - t };
