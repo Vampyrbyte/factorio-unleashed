@@ -405,6 +405,11 @@ local function machines_scene(msg, surface)
   speed_modules(asm2)
   speed_modules(asm3)
   speed_modules(beacon)
+  -- The same two assemblers without modules or beacon, to compare animation speeds, on a
+  -- substation of their own that stays clear of the steam engine's network.
+  put("substation", cx + 16, cy - 14)
+  recipe(track(put("assembling-machine-2", cx + 16.5, a1 + 0.5)))
+  recipe(track(put("assembling-machine-3", cx + 20.5, a1 + 0.5)))
 
   -- Row A2: lab, drills (with ore and chests), accumulator, radar, boiler.
   local a2 = cy - 2
