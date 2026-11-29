@@ -365,10 +365,28 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
+        // Transport belts' animation rate and frame count, by prototype.
+        let belt_rates: HashMap<u32, (f32, u32)> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.entity_protos
+                    .iter()
+                    .filter(|(_, p)| p.kind == "transport-belt")
+                    .filter_map(|(&id, p)| {
+                        let g = db.entities.get(&p.name)?;
+                        Some((id, (g.belt_frames_per_tick?, g.belt_frame_count)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let belts = &self.belts;
         let machines = &mut self.machines;
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
+        // `unit`: the entity's unit number, for its state (0 for movers and the player).
         let mut draw = |proto: u32,
+                        unit: u64,
                         x: i64,
                         y: i64,
                         dir16: u8,
@@ -377,12 +395,20 @@ impl Game {
                         boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
             let variation = position_variation(x, y);
-            let mut placed = Placed { name: &p.name, x, y, dir16, variation, belt: BeltShape::Straight, lit, machine };
+            let mut placed =
+                Placed { name: &p.name, x, y, dir16, variation, belt: BeltShape::Straight, frame: 0, lit, machine };
             let mut caps = [None, None];
             if p.kind == "transport-belt" {
                 let dir = crate::belts::dir4(dir16);
                 let pieces = belts.pieces((x.div_euclid(256), y.div_euclid(256)), dir);
                 placed.belt = pieces.shape;
+                // Belts animate by the game tick, so every belt of a type is in step; a switched-off
+                // belt (state 5) stands still. The caps below take the same frame.
+                if let Some(&(rate, count)) = belt_rates.get(&proto)
+                    && w.states.get(&unit) != Some(&5)
+                {
+                    placed.frame = ((ticks * rate as f64).floor() as i64).rem_euclid(count as i64) as u32;
+                }
                 let (sx, sy) = [(0, -256), (256, 0), (0, 256), (-256, 0)][dir as usize];
                 // The cap pictures sit at the back edge of their frames: the start cap on the
                 // belt's own tile, under it (only its rounded edge shows); the end cap on the tile
@@ -431,13 +457,13 @@ impl Game {
                         }
                         _ => None,
                     };
-                    draw(e.proto, e.x, e.y, dir, lit, machine, &mut self.boxes);
+                    draw(e.proto, e.unit, e.x, e.y, dir, lit, machine, &mut self.boxes);
                 }
             }
         }
         for m in w.movers.values() {
             let dir16 = m.orientation.map_or(0, |o| ((o as f64 / 1000.0 * 16.0).round() as u32 % 16) as u8);
-            draw(m.proto, m.x, m.y, dir16, None, None, &mut self.boxes);
+            draw(m.proto, 0, m.x, m.y, dir16, None, None, &mut self.boxes);
         }
         // The controlled character, from `me` (it isn't among the movers).
         if let Some((unit, [x, y])) = w.player
@@ -445,7 +471,7 @@ impl Game {
         {
             let (x, y) = ((x * 256.0).round() as i64, (y * 256.0).round() as i64);
             match w.entity_protos.iter().find(|(_, p)| p.kind == "character") {
-                Some((&proto, _)) => draw(proto, x, y, w.player_dir, None, None, &mut self.boxes),
+                Some((&proto, _)) => draw(proto, 0, x, y, w.player_dir, None, None, &mut self.boxes),
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
             }
         }
