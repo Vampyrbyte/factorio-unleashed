@@ -1,7 +1,6 @@
 //! Lamps and the day/night look. What a lamp draws while lit (its picture and its light), and the
-//! day/night colour table: Factorio's night table is read as a per-channel multiply, so its average
-//! ratio of output to input per channel is the night tint, blended in by the table's weight at the
-//! time of day.
+//! day/night colour table: how much of Factorio's night table shows at each time of day. The table
+//! itself is read from the install (see [`load_lut`]) and applied by the renderer.
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -115,28 +114,6 @@ impl DaytimeLut {
     }
 }
 
-/// A colour table's average ratio of output to input, per channel (RGBA8 pixels, `w` x `h`).
-///
-/// The input of the pixel at (x, y) is red `(x % 16) * 17`, green `y * 17` and blue `(x / 16) * 17`,
-/// so a table of 16 slices of 16 x 16 covers the colour cube. A channel with no input is 1.
-pub fn night_tint(rgba: &[u8], w: u32, h: u32) -> [f32; 3] {
-    let (w, h) = (w as usize, h as usize);
-    // Per channel: (sum of output, sum of input).
-    let mut sums = [(0.0f64, 0.0f64); 3];
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y * w + x) * 4;
-            let Some(px) = rgba.get(i..i + 3) else { continue };
-            let input = [(x % 16) * 17, y * 17, (x / 16) * 17];
-            for ((sum, out), inp) in sums.iter_mut().zip(px).zip(input) {
-                sum.0 += *out as f64;
-                sum.1 += inp as f64;
-            }
-        }
-    }
-    sums.map(|(out, inp)| if inp > 0.0 { (out / inp) as f32 } else { 1.0 })
-}
-
 /// Reads a colour table image from the install (`install.resolve(file)`, then `image::open`).
 pub fn load_lut(install: &Install, file: &str) -> Result<image::RgbaImage> {
     let path = install.resolve(file)?;
@@ -180,20 +157,6 @@ mod tests {
             [0.8, "identity"],
             [0.85, "identity"]
         ])
-    }
-
-    /// A 256 x 16 colour table: the identity, or each byte halved.
-    fn table(halve: bool) -> Vec<u8> {
-        let mut px = Vec::with_capacity(256 * 16 * 4);
-        for y in 0..16u32 {
-            for x in 0..256u32 {
-                for c in [(x % 16) * 17, y * 17, (x / 16) * 17] {
-                    px.push(if halve { (c / 2) as u8 } else { c as u8 });
-                }
-                px.push(255);
-            }
-        }
-        px
     }
 
     #[test]
@@ -276,22 +239,6 @@ mod tests {
     }
 
     #[test]
-    fn night_tint_of_identity_is_one() {
-        let tint = night_tint(&table(false), 256, 16);
-        for c in tint {
-            assert!((c - 1.0).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn night_tint_of_halved_table_is_half() {
-        let tint = night_tint(&table(true), 256, 16);
-        for c in tint {
-            assert!((c - 0.498).abs() < 0.01, "{c}");
-        }
-    }
-
-    #[test]
     fn graphics_db_reads_lamps_and_lut() {
         let dump = json!({
             "lamp": {"small-lamp": small_lamp()},
@@ -303,6 +250,6 @@ mod tests {
         let lamp = g.lamp.as_ref().unwrap();
         assert_eq!(lamp.light.as_ref().unwrap().picture.rect.w, 300);
         assert!(db.daytime_lut.is_some());
-        assert!(db.night_tint.is_none());
+        assert!(db.night_lut.is_none());
     }
 }

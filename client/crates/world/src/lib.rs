@@ -191,6 +191,8 @@ impl World {
         self.states.clear();
         self.lamp_colours.clear();
         self.always_on.clear();
+        self.sky = None;
+        self.day = DayCycle::default();
         self.chunks.clear();
         self.movers.clear();
         self.mv_round.clear();
@@ -219,7 +221,14 @@ impl World {
         }
     }
 
+    /// Entities as the bridge sends them. Their records' lamp hints are fresher than any state the
+    /// bridge sent before, so those states (and their colour and Always on) are forgotten.
     fn ents(&mut self, e: &EntsMsg) {
+        for r in &e.entities {
+            self.states.remove(&r.unit);
+            self.lamp_colours.remove(&r.unit);
+            self.always_on.remove(&r.unit);
+        }
         let chunk = self.chunks.entry((e.cx, e.cy)).or_default();
         if e.part <= 1 {
             chunk.entities.clear();
@@ -320,5 +329,32 @@ mod tests {
     #[test]
     fn rgb_splits_0xrrggbb() {
         assert_eq!(rgb(0x0000ff), [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn ents_forget_the_states_of_the_units_they_carry() {
+        let mut w = World::default();
+        let st = States { states: vec![(7, 1), (8, 1)], lamp_colours: vec![(7, 0xff8000)], always_on: vec![(7, true)] };
+        w.apply(None, &ServerMsg::States(st));
+        assert!(w.always_on.contains(&7));
+        let lamp = EntityRecord { unit: 7, proto: 2, x: 0, y: 0, dir: 0, extra: None };
+        let ents = EntsMsg { cx: 0, cy: 0, part: 1, parts: 1, entities: vec![lamp] };
+        w.apply(None, &ServerMsg::Ents(ents));
+        assert!(!w.states.contains_key(&7));
+        assert!(!w.lamp_colours.contains_key(&7));
+        assert!(!w.always_on.contains(&7));
+        // Units the message doesn't carry keep their states.
+        assert_eq!(w.states.get(&8), Some(&1));
+    }
+
+    #[test]
+    fn clear_world_forgets_the_sky_and_the_day_cycle() {
+        let mut w = World::default();
+        w.apply(None, &ServerMsg::Sky(Sky { daytime: 0.3, darkness: 0.4 }));
+        w.day.planet = "nauvis".into();
+        w.day.always_day = true;
+        w.clear_world();
+        assert!(w.sky.is_none());
+        assert_eq!(w.day, DayCycle::default());
     }
 }

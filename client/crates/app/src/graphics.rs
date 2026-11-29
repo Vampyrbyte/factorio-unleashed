@@ -29,8 +29,11 @@ pub struct Graphics {
     /// The mod set the database was made for.
     mods: Option<BTreeMap<String, String>>,
     pub db: Option<GraphicsDb>,
-    /// Whether lights are drawn (it's night: the tint isn't 1, 1, 1). Set by `Game::scene`.
+    /// Whether lights are drawn (it's night: the frame is lit, see `Lighting::is_night`). Set by
+    /// `Game::scene`.
     pub night: bool,
+    /// Whether the renderer has the database's night table (set in `update`).
+    night_lut_ok: bool,
     loader: SpriteLoader,
     regions: HashMap<SpriteRect, Region>,
     /// Layers by (entity prototype name, selector).
@@ -92,6 +95,7 @@ impl Graphics {
             mods: None,
             db: None,
             night: false,
+            night_lut_ok: false,
             regions: HashMap::new(),
             resolved: HashMap::new(),
             resolved_lights: HashMap::new(),
@@ -105,6 +109,7 @@ impl Graphics {
         }
         self.mods = Some(mods.clone());
         self.db = None;
+        self.night_lut_ok = false;
         self.resolved.clear();
         self.resolved_lights.clear();
         let install = self.install.clone();
@@ -119,13 +124,7 @@ impl Graphics {
                     let mut db = GraphicsDb::from_dump(&unleashed_assets::load_dump(&dump)?);
                     if let Some(file) = db.daytime_lut.as_ref().and_then(|l| l.night_file.clone()) {
                         match unleashed_assets::lighting::load_lut(&install, &file) {
-                            Ok(img) => {
-                                db.night_tint = Some(unleashed_assets::lighting::night_tint(
-                                    img.as_raw(),
-                                    img.width(),
-                                    img.height(),
-                                ));
-                            }
+                            Ok(img) => db.night_lut = Some(img),
                             Err(e) => log::warn!("night drawn grey: {e:#}"),
                         }
                     }
@@ -155,7 +154,16 @@ impl Graphics {
         {
             self.loading = None;
             match result {
-                Ok(db) => self.db = Some(db),
+                Ok(db) => {
+                    self.db = Some(db);
+                    self.night_lut_ok = false;
+                    if let Some(img) = self.db.as_ref().and_then(|db| db.night_lut.as_ref()) {
+                        match renderer.set_night_lut(img.as_raw(), img.width(), img.height()) {
+                            Ok(()) => self.night_lut_ok = true,
+                            Err(e) => log::warn!("night drawn grey: {e:#}"),
+                        }
+                    }
+                }
                 Err(e) => log::error!("graphics unavailable, drawing boxes: {e:#}"),
             }
         }
@@ -206,6 +214,11 @@ impl Graphics {
 
     pub fn ready(&self) -> bool {
         self.db.is_some()
+    }
+
+    /// Whether the database's night colour table is with the renderer (so night can use it).
+    pub fn has_night_lut(&self) -> bool {
+        self.night_lut_ok
     }
 
     /// A picture's place in the atlas for terrain, asking the loader for it when it's new.
@@ -415,7 +428,9 @@ impl Graphics {
                 && let Some(light) = &lamp.light
             {
                 let centre = (ex + light.shift[0] as f64, ey + light.shift[1] as f64);
-                let i = intensity_tint(c, light.intensity);
+                // The light's colour, times the lamp's colour and the light's intensity.
+                let rgb: [f32; 3] = std::array::from_fn(|k| c[k] * light.color[k] * light.intensity);
+                let i = [rgb[0], rgb[1], rgb[2], 1.0];
                 let key = (LIGHT_PASS, render_layer, e.y, e.x, n + lamp.picture_on.len() as u16);
                 self.push_layer(&light.picture, centre, [light.size, light.size], 0.0, i, key, out);
             }
@@ -459,11 +474,6 @@ impl Graphics {
     pub fn flush(&mut self) {
         self.loader.flush();
     }
-}
-
-/// A light's tint: the lamp's colour, times its intensity.
-fn intensity_tint(c: [f32; 3], intensity: f32) -> [f32; 4] {
-    [c[0] * intensity, c[1] * intensity, c[2] * intensity, 1.0]
 }
 
 /// A stable per-position variation until the bridge sends the game's own (`graphics_variation`).

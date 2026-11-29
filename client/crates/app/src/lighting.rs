@@ -1,7 +1,8 @@
 //! What the night looks like, from the world: which lamps are lit (and their colour), the time of
-//! day and darkness to draw, and the night tint. A lamp is lit when it's powered and either Always
-//! on or dark enough; the live `st` state beats the lamp's hint in the entity records.
+//! day and darkness to draw, and how the frame is lit. A lamp is lit when it's powered and either
+//! Always on or dark enough; the live `st` state beats the lamp's hint in the entity records.
 
+use unleashed_render::Lighting;
 use unleashed_world::{LampHint, World};
 
 /// A lit lamp.
@@ -44,11 +45,12 @@ pub fn sky_now(world: &World, daytime: Option<f32>) -> (f32, f32) {
     }
 }
 
-/// The night tint. `lut`: the night table's tint and its weight now; without one, grey `1 - darkness`.
-pub fn tint(darkness: f32, lut: Option<([f32; 3], f32)>) -> [f32; 3] {
-    match lut {
-        Some((t, w)) => t.map(|c| 1.0 + (c - 1.0) * w),
-        None => [1.0 - darkness; 3],
+/// How the frame is lit: with the night table at `lut_weight` (its weight at the time of day), or
+/// without one, greyed by the darkness.
+pub fn lighting(darkness: f32, lut_weight: Option<f32>) -> Lighting {
+    match lut_weight {
+        Some(w) => Lighting { lut_weight: w, grey: 0.0 },
+        None => Lighting { lut_weight: 0.0, grey: darkness },
     }
 }
 
@@ -129,27 +131,18 @@ mod tests {
     }
 
     #[test]
-    fn tint_with_a_full_weight_table_is_the_table() {
-        let t = tint(0.85, Some(([0.2, 0.3, 0.4], 1.0)));
-        for (a, b) in t.iter().zip([0.2, 0.3, 0.4]) {
-            assert!((a - b).abs() < 1e-6);
-        }
+    fn lighting_with_a_table_is_its_weight() {
+        assert_eq!(lighting(0.85, Some(1.0)), Lighting { lut_weight: 1.0, grey: 0.0 });
+        assert_eq!(lighting(0.85, Some(0.5)), Lighting { lut_weight: 0.5, grey: 0.0 });
     }
 
     #[test]
-    fn tint_blends_by_weight() {
-        let t = tint(0.85, Some(([0.2, 0.3, 0.4], 0.5)));
-        for (a, b) in t.iter().zip([0.6, 0.65, 0.7]) {
-            assert!((a - b).abs() < 1e-6);
-        }
+    fn lighting_without_a_table_is_grey_by_darkness() {
+        assert_eq!(lighting(0.85, None), Lighting { lut_weight: 0.0, grey: 0.85 });
     }
 
     #[test]
-    fn tint_without_a_table_is_grey() {
-        let t = tint(0.85, None);
-        for c in t {
-            assert!((c - 0.15).abs() < 1e-6);
-        }
-        assert_eq!(tint(0.0, None), [1.0; 3]);
+    fn lighting_by_day_is_not_night() {
+        assert!(!lighting(0.0, None).is_night());
     }
 }
