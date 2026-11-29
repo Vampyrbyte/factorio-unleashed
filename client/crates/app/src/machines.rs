@@ -3,8 +3,6 @@
 //! first frame when it starts (or a random one, for prototypes that ask), and is back at its first
 //! frame once it stops.
 
-#![allow(dead_code)] // Until the machines briefs (M3-M5) use it.
-
 use std::collections::HashMap;
 
 /// Ticks a fading visualisation takes to fade in or out (about half a second).
