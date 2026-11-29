@@ -601,8 +601,10 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
   - Wires hang down on screen by the sag measured from the game's wire picture, less when
     short, and are drawn as stretched strips of it. Their shadows hang west, in the shadow
     buffer.
-  - Known differences: upright and long big-pole wires (and level wire shadows) are about
-    half as thick as the game's; small-pole wires sag and join about 2 px low at zoom 1.
+  - Known differences: upright copper wires are 1 px against the game's 3 px, and level wire
+    shadows 1 px against 3 px. A 1x-3x thickening by angle was tried (2026-11-29) and scored
+    worse (it overshot shadows and shifted upright wires 3 px), so it was dropped. Wires
+    under 8 tiles are lifted 1.5 px, which fixed small-pole wires (small-wires MAE 7.19 -> 7.05).
   - Built from task briefs (`.claude/briefs/wires.md`) by the Haiku coder, reviewed by
     the Sonnet reviewer.
 

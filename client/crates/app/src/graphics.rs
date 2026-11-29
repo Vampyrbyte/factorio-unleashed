@@ -446,8 +446,11 @@ impl Graphics {
             let length = (wire.b[0] - wire.a[0]).hypot(wire.b[1] - wire.a[1]);
             // The wire and its shadow share the scale, so the shadow bows as far as the wire sags.
             let scale = sag_scale(length);
+            // Short (small-pole) wires sit ~1.5 px low at zoom 1 otherwise (measured against the game).
+            let lift = if length < SHORT_WIRE { [0.0, -1.5 / 32.0] } else { [0.0, 0.0] };
+            let up = |p: [f64; 2]| [p[0] + lift[0], p[1] + lift[1]];
             let parts = [
-                (2u8, wire.a, wire.b, [0.0, 1.0], &style.copper),
+                (2u8, up(wire.a), up(wire.b), [0.0, 1.0], &style.copper),
                 (SHADOW_PASS, wire.shadow_a, wire.shadow_b, [-1.0, 0.0], &style.shadow),
             ];
             for (pass, a, b, down, look) in parts {
@@ -475,6 +478,9 @@ impl Graphics {
         self.loader.flush();
     }
 }
+
+/// Wires shorter than this (tiles) are small-pole wires.
+const SHORT_WIRE: f64 = 8.0;
 
 /// A stable per-position variation until the bridge sends the game's own (`graphics_variation`).
 pub fn position_variation(x: i64, y: i64) -> u32 {
