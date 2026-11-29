@@ -159,6 +159,104 @@ pub struct SurfaceMsg {
     pub y: i64,
 }
 
+/// The time of day (`sky`, once a second).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sky {
+    /// 0 noon, 0.5 midnight.
+    pub daytime: f32,
+    /// 0 in daylight, up to about 0.85 at night (`LuaSurface.darkness`).
+    pub darkness: f32,
+}
+
+/// A surface's day/night cycle, from `planet` (the parts lighting uses), as fractions of a day.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayCycle {
+    /// The planet's name (`space` on a platform).
+    pub planet: String,
+    pub always_day: bool,
+    pub min_brightness: f32,
+    pub dusk: f32,
+    pub evening: f32,
+    pub morning: f32,
+    pub dawn: f32,
+}
+
+impl Default for DayCycle {
+    /// Factorio's defaults for a surface.
+    fn default() -> Self {
+        Self {
+            planet: String::new(),
+            always_day: false,
+            min_brightness: 0.15,
+            dusk: 0.25,
+            evening: 0.45,
+            morning: 0.55,
+            dawn: 0.75,
+        }
+    }
+}
+
+impl DayCycle {
+    fn parse(v: &Value) -> Self {
+        let d = Self::default();
+        let frac = |k: &str, default: f32| v.get(k).and_then(Value::as_f64).map_or(default, |t| t as f32 / 1000.0);
+        Self {
+            planet: v.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+            always_day: v.get("always").and_then(Value::as_u64) == Some(1),
+            min_brightness: frac("mb", d.min_brightness),
+            dusk: frac("dusk", d.dusk),
+            evening: frac("evening", d.evening),
+            morning: frac("morning", d.morning),
+            dawn: frac("dawn", d.dawn),
+        }
+    }
+
+    /// The darkness at `daytime` (for a time of day the bridge didn't send): none from dawn to
+    /// dusk, falling linearly to the minimum brightness by the evening and back from the morning.
+    pub fn darkness(&self, daytime: f32) -> f32 {
+        if self.always_day {
+            return 0.0;
+        }
+        let t = daytime.rem_euclid(1.0);
+        let night = 1.0 - self.min_brightness;
+        let ramp = |a: f32, b: f32| if b > a { ((t - a) / (b - a)).clamp(0.0, 1.0) } else { 1.0 };
+        if t < self.dusk || t >= self.dawn {
+            0.0
+        } else if t < self.evening {
+            night * ramp(self.dusk, self.evening)
+        } else if t < self.morning {
+            night
+        } else {
+            night * (1.0 - ramp(self.morning, self.dawn))
+        }
+    }
+}
+
+/// Entity states (`st`): flat `[unit, value, ...]` lists.
+#[derive(Debug, Clone, Default)]
+pub struct States {
+    /// `l`: machines that started (1) or stopped (0) working; other values for signals, gates...
+    pub states: Vec<(u64, i64)>,
+    /// `lc`: the colour a lit lamp shows, `0xRRGGBB`, or -1 for plain white.
+    pub lamp_colours: Vec<(u64, i64)>,
+    /// `ao`: whether a lit lamp is set to Always on.
+    pub always_on: Vec<(u64, bool)>,
+}
+
+impl States {
+    fn parse(v: &Value) -> Self {
+        let pairs = |k: &str| -> Vec<(u64, i64)> {
+            let Some(list) = v.get(k).and_then(Value::as_array) else { return Vec::new() };
+            list.as_chunks::<2>().0.iter().filter_map(|[u, s]| Some((u.as_u64()?, s.as_i64()?))).collect()
+        };
+        Self {
+            states: pairs("l"),
+            lamp_colours: pairs("lc"),
+            always_on: pairs("ao").into_iter().map(|(u, a)| (u, a == 1)).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ServerMsg {
     Welcome(Welcome),
@@ -174,6 +272,9 @@ pub enum ServerMsg {
         movers: Vec<Mover>,
     },
     Surface(SurfaceMsg),
+    Sky(Sky),
+    Planet(DayCycle),
+    States(States),
     /// A message type the client doesn't handle yet.
     Other(String),
 }
@@ -237,9 +338,46 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                 ServerMsg::Movers { part: num("part"), parts: num("parts"), movers }
             }
             "surface" => ServerMsg::Surface(serde_json::from_value(v)?),
+            "sky" => {
+                let frac = |k: &str| v.get(k).and_then(Value::as_f64).map(|t| t as f32 / 1000.0);
+                ServerMsg::Sky(Sky {
+                    daytime: frac("d").context("sky: no `d`")?,
+                    darkness: frac("n").context("sky: no `n`")?,
+                })
+            }
+            "planet" => ServerMsg::Planet(DayCycle::parse(&v)),
+            "st" => ServerMsg::States(States::parse(&v)),
             _ => ServerMsg::Other(t.clone()),
         })
     };
     let msg = typed(v).with_context(|| format!("decoding `{t}`"))?;
     Ok(Envelope { received: std::time::Instant::now(), tick, r, msg })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn darkness_follows_the_cycle() {
+        let c = DayCycle::default();
+        assert_eq!(c.darkness(0.0), 0.0);
+        assert_eq!(c.darkness(0.25), 0.0);
+        assert!((c.darkness(0.35) - 0.425).abs() < 1e-5);
+        assert!((c.darkness(0.5) - 0.85).abs() < 1e-5);
+        assert!((c.darkness(0.65) - 0.425).abs() < 1e-5);
+        assert_eq!(c.darkness(0.8), 0.0);
+        assert_eq!(DayCycle { always_day: true, ..c }.darkness(0.5), 0.0);
+    }
+
+    #[test]
+    fn sky_and_states_decode() {
+        let sky = parse_line(r#"{"t":"sky","d":500,"n":850}"#).unwrap();
+        assert!(matches!(sky.msg, ServerMsg::Sky(Sky { daytime: 0.5, darkness: 0.85 })));
+        let st = parse_line(r#"{"t":"st","l":[7,1,8,0],"lc":[7,16711680],"ao":[7,1]}"#).unwrap();
+        let ServerMsg::States(s) = st.msg else { panic!("not states") };
+        assert_eq!(s.states, [(7, 1), (8, 0)]);
+        assert_eq!(s.lamp_colours, [(7, 0xff0000)]);
+        assert_eq!(s.always_on, [(7, true)]);
+    }
 }

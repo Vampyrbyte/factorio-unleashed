@@ -30,6 +30,8 @@ pub struct Request {
     pub bridge_port: u16,
     pub binary: bool,
     pub factorio: Option<PathBuf>,
+    /// `--daytime`: draw this time of day instead of the game's.
+    pub daytime: Option<f32>,
 }
 
 /// What's known of the view so far; the picture is taken once this stops changing.
@@ -58,6 +60,7 @@ pub fn run(req: Request) -> Result<()> {
     log::info!("offscreen GPU: {}", renderer.adapter_summary());
     let install = unleashed_assets::Install::find(req.factorio.clone()).context("finding the Factorio install")?;
     let mut game = Game::connect(req.bridge_port, req.binary, Some(Graphics::new(install)))?;
+    game.daytime = req.daytime;
 
     let mut camera = Camera::new();
     camera.centre = req.at;
@@ -73,7 +76,7 @@ pub fn run(req: Request) -> Result<()> {
         // The camera stays where it was asked to be, whatever the session's player position.
         let _ = game.update(&mut renderer);
         game.follow_camera(view.centre, half_extent);
-        let (sprites, boxes) = game.scene(view.centre, half_extent);
+        let (sprites, boxes, _) = game.scene(view.centre, half_extent);
         let (n_sprites, n_boxes) = (sprites.len(), boxes.len());
         let progress = Progress {
             chunks_with_tiles: chunks_with_tiles(&game, view.centre, half_extent),
@@ -103,7 +106,8 @@ pub fn run(req: Request) -> Result<()> {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let (sprites, boxes) = game.scene(view.centre, half_extent);
+    let (sprites, boxes, lighting) = game.scene(view.centre, half_extent);
+    renderer.set_lighting(lighting);
     let pixels = renderer.capture(&view, sprites, boxes)?;
     let (w, h) = req.size;
     let image = image::RgbaImage::from_raw(w, h, pixels).context("the capture's size doesn't match")?;

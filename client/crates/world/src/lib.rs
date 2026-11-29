@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use unleashed_protocol::{ChunkMsg, EntityRecord, EntsMsg, FIXED_ONE, ServerMsg};
+use unleashed_protocol::{ChunkMsg, DayCycle, EntityRecord, EntsMsg, FIXED_ONE, ServerMsg, Sky, States};
 
 pub const CHUNK_SIZE: i32 = 32;
 pub const TILES_PER_CHUNK: usize = (CHUNK_SIZE * CHUNK_SIZE) as usize;
@@ -25,6 +25,14 @@ pub struct TileProto {
     pub map_colour: [u8; 3],
 }
 
+/// A lamp's state as its entity record gave it (`extra.lp`, `extra.lc`): only for powered lamps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LampHint {
+    pub always_on: bool,
+    /// 0-1 RGB; None for plain white.
+    pub colour: Option<[f32; 3]>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Entity {
     pub unit: u64,
@@ -35,19 +43,32 @@ pub struct Entity {
     pub dir: u8,
     /// Unit numbers at the other end of its copper wires (`extra.w`), empty without any.
     pub copper: Vec<u64>,
+    /// Some for a powered lamp.
+    pub lamp: Option<LampHint>,
+}
+
+/// `0xRRGGBB` to 0-1 RGB.
+pub fn rgb(colour: i64) -> [f32; 3] {
+    let c = |shift: u32| ((colour >> shift) & 0xff) as f32 / 255.0;
+    [c(16), c(8), c(0)]
 }
 
 impl From<&EntityRecord> for Entity {
     fn from(r: &EntityRecord) -> Self {
+        let extra = r.extra.as_ref();
         // Entries that aren't unit numbers are skipped.
-        let copper = r
-            .extra
-            .as_ref()
+        let copper = extra
             .and_then(|e| e.get("w"))
             .and_then(|w| w.as_array())
             .map(|w| w.iter().filter_map(|u| u.as_u64()).collect())
             .unwrap_or_default();
-        Self { unit: r.unit, proto: r.proto, x: r.x, y: r.y, dir: r.dir, copper }
+        // Bit 0 says the lamp is powered, bit 1 that it is Always on.
+        let lamp =
+            extra.and_then(|e| e.get("lp")).and_then(|lp| lp.as_u64()).filter(|lp| lp & 1 == 1).map(|lp| LampHint {
+                always_on: lp & 2 != 0,
+                colour: extra.and_then(|e| e.get("lc")).and_then(|c| c.as_i64()).filter(|c| *c >= 0).map(rgb),
+            });
+        Self { unit: r.unit, proto: r.proto, x: r.x, y: r.y, dir: r.dir, copper, lamp }
     }
 }
 
@@ -85,6 +106,16 @@ pub struct World {
     pub cleared: bool,
     /// Movers seen in the last complete `mv` round, collected across its parts.
     mv_round: Vec<(u64, Mover)>,
+    /// The latest time of day, once the bridge has sent one.
+    pub sky: Option<Sky>,
+    /// The surface's day/night cycle (defaults until a `planet` arrives).
+    pub day: DayCycle,
+    /// Entity states by unit number (`st`: 1 working, 0 not, other values for some types).
+    pub states: HashMap<u64, i64>,
+    /// Lit lamps showing a colour (0-1 RGB, as sent), by unit number.
+    pub lamp_colours: HashMap<u64, [f32; 3]>,
+    /// Lit lamps set to Always on.
+    pub always_on: HashSet<u64>,
 }
 
 impl World {
@@ -149,11 +180,19 @@ impl World {
                     self.movers = self.mv_round.drain(..).collect();
                 }
             }
+            ServerMsg::Sky(sky) => self.sky = Some(*sky),
+            ServerMsg::Planet(day) => self.day = day.clone(),
+            ServerMsg::States(st) => self.states(st),
             ServerMsg::Other(_) => {}
         }
     }
 
     fn clear_world(&mut self) {
+        self.states.clear();
+        self.lamp_colours.clear();
+        self.always_on.clear();
+        self.sky = None;
+        self.day = DayCycle::default();
         self.chunks.clear();
         self.movers.clear();
         self.mv_round.clear();
@@ -182,12 +221,47 @@ impl World {
         }
     }
 
+    /// Entities as the bridge sends them. A lamp record's hints are fresher than any state the
+    /// bridge sent for it before, so a lamp's state (and its colour and Always on) is forgotten.
+    /// Other entities keep theirs: the bridge sends a state again only when it changes.
     fn ents(&mut self, e: &EntsMsg) {
+        for r in &e.entities {
+            if self.entity_protos.get(&r.proto).is_none_or(|p| p.kind != "lamp") {
+                continue;
+            }
+            self.states.remove(&r.unit);
+            self.lamp_colours.remove(&r.unit);
+            self.always_on.remove(&r.unit);
+        }
         let chunk = self.chunks.entry((e.cx, e.cy)).or_default();
         if e.part <= 1 {
             chunk.entities.clear();
         }
         chunk.entities.extend(e.entities.iter().map(Entity::from));
+    }
+
+    /// A lamp's colour and Always on are forgotten with each state it gets, and come again with it
+    /// when they still apply (PROTOCOL.md, `st`).
+    fn states(&mut self, st: &States) {
+        for &(unit, state) in &st.states {
+            self.states.insert(unit, state);
+            self.lamp_colours.remove(&unit);
+            self.always_on.remove(&unit);
+        }
+        for &(unit, colour) in &st.lamp_colours {
+            if colour < 0 {
+                self.lamp_colours.remove(&unit);
+            } else {
+                self.lamp_colours.insert(unit, rgb(colour));
+            }
+        }
+        for &(unit, on) in &st.always_on {
+            if on {
+                self.always_on.insert(unit);
+            } else {
+                self.always_on.remove(&unit);
+            }
+        }
     }
 
     /// Chunks whose tiles changed since the last call.
@@ -235,5 +309,61 @@ mod tests {
     fn entries_that_are_not_unit_numbers_are_skipped() {
         let e = Entity::from(&record(Some(json!({"w": [5, "x", 7]}))));
         assert_eq!(e.copper, vec![5, 7]);
+    }
+
+    #[test]
+    fn powered_lamp_hint_comes_from_extra_lp() {
+        let e = Entity::from(&record(Some(json!({"lp": 1}))));
+        assert_eq!(e.lamp, Some(LampHint { always_on: false, colour: None }));
+    }
+
+    #[test]
+    fn lamp_hint_has_always_on_and_colour() {
+        let e = Entity::from(&record(Some(json!({"lp": 3, "lc": 16744448}))));
+        assert_eq!(e.lamp, Some(LampHint { always_on: true, colour: Some([1.0, 128.0 / 255.0, 0.0]) }));
+    }
+
+    #[test]
+    fn unpowered_or_missing_lamp_has_no_hint() {
+        assert_eq!(Entity::from(&record(Some(json!({"lp": 0})))).lamp, None);
+        assert_eq!(Entity::from(&record(Some(json!({"lp": 2})))).lamp, None);
+        assert_eq!(Entity::from(&record(None)).lamp, None);
+    }
+
+    #[test]
+    fn rgb_splits_0xrrggbb() {
+        assert_eq!(rgb(0x0000ff), [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn ents_forget_the_states_of_the_lamps_they_carry() {
+        let mut w = World::default();
+        let st = States { states: vec![(7, 1), (8, 1)], lamp_colours: vec![(7, 0xff8000)], always_on: vec![(7, true)] };
+        w.apply(None, &ServerMsg::States(st));
+        assert!(w.always_on.contains(&7));
+        let proto =
+            |kind: &str| EntityProto { name: kind.into(), kind: kind.into(), selection: [0.0; 4], map_colour: [0; 3] };
+        w.entity_protos.insert(2, proto("lamp"));
+        w.entity_protos.insert(3, proto("assembling-machine"));
+        let lamp = EntityRecord { unit: 7, proto: 2, x: 0, y: 0, dir: 0, extra: None };
+        let machine = EntityRecord { unit: 8, proto: 3, x: 0, y: 0, dir: 0, extra: None };
+        let ents = EntsMsg { cx: 0, cy: 0, part: 1, parts: 1, entities: vec![lamp, machine] };
+        w.apply(None, &ServerMsg::Ents(ents));
+        assert!(!w.states.contains_key(&7));
+        assert!(!w.lamp_colours.contains_key(&7));
+        assert!(!w.always_on.contains(&7));
+        // Other entities keep their states, even when the message carries them.
+        assert_eq!(w.states.get(&8), Some(&1));
+    }
+
+    #[test]
+    fn clear_world_forgets_the_sky_and_the_day_cycle() {
+        let mut w = World::default();
+        w.apply(None, &ServerMsg::Sky(Sky { daytime: 0.3, darkness: 0.4 }));
+        w.day.planet = "nauvis".into();
+        w.day.always_day = true;
+        w.clear_world();
+        assert!(w.sky.is_none());
+        assert_eq!(w.day, DayCycle::default());
     }
 }

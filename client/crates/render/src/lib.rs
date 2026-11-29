@@ -8,6 +8,7 @@
 //! is exactly what the window would show.
 
 pub mod game_shader;
+mod light_pass;
 mod shadow_pass;
 mod sprite_pass;
 mod water_pass;
@@ -19,11 +20,12 @@ use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
-pub use sprite_pass::{AtlasRegion, SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance};
+pub use sprite_pass::{AtlasRegion, SPRITE_LIGHT, SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance};
 pub use water_pass::{WaterEffect, WaterTile};
 pub use wgpu::PresentMode;
 pub use world_pass::BoxInstance;
 
+use light_pass::LightPass;
 use shadow_pass::ShadowPass;
 use sprite_pass::SpritePass;
 use water_pass::WaterPass;
@@ -56,6 +58,22 @@ struct CameraUniform {
     viewport: [f32; 2],
 }
 
+/// How a frame is lit. All zero by day.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lighting {
+    /// How much of the night colour table shows (0 by day, 1 at night).
+    pub lut_weight: f32,
+    /// Without a table: unlit pixels are multiplied by `1 - grey` (the darkness).
+    pub grey: f32,
+}
+
+impl Lighting {
+    /// Whether the night passes run.
+    pub fn is_night(&self) -> bool {
+        self.lut_weight > 0.0 || self.grey > 0.0
+    }
+}
+
 /// An image acquired from the swapchain, to draw into with [`Renderer::draw`].
 pub struct Frame(wgpu::SurfaceTexture);
 
@@ -71,6 +89,9 @@ pub struct Renderer {
     world: WorldPass,
     sprites: SpritePass,
     shadows: ShadowPass,
+    lights: LightPass,
+    /// The lighting for the next frames drawn or captured.
+    lighting: Lighting,
     /// The game's water shader, once [`Renderer::enable_water`] succeeds.
     water: Option<WaterPass>,
     /// The frame-sized target the shoreline effect maps are drawn into, for the water shader.
@@ -225,11 +246,14 @@ impl Renderer {
         let world = WorldPass::new(&device, &camera_layout, config.format);
         let sprites = SpritePass::new(&device, &camera_layout, config.format);
         let shadows = ShadowPass::new(&device, config.format.remove_srgb_suffix());
+        let lights = LightPass::new(&device, &queue, config.format.remove_srgb_suffix());
 
         Self {
             world,
             sprites,
             shadows,
+            lights,
+            lighting: Lighting::default(),
             water: None,
             water_mask: None,
             surface,
@@ -242,6 +266,22 @@ impl Renderer {
             camera_buffer,
             camera_bind_group,
         }
+    }
+
+    /// Sets the lighting for the next frames drawn or captured.
+    pub fn set_lighting(&mut self, lighting: Lighting) {
+        self.lighting = lighting;
+    }
+
+    /// Sets the night colour table: 256 x 16 RGBA8, as in the game's files (the pixel at (x, y) is
+    /// the colour that input red `x % 16`, green `y`, blue `x / 16` becomes, in steps of 17). Until
+    /// it's set the table is the identity. Errors if the size isn't 256 x 16.
+    pub fn set_night_lut(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<()> {
+        if (w, h) != (256, 16) || rgba.len() != 256 * 16 * 4 {
+            return Err(anyhow!("the night table must be 256 x 16 RGBA8, not {w} x {h} with {} bytes", rgba.len()));
+        }
+        self.lights.set_lut(&self.device, &self.queue, &lut_texels(rgba));
+        Ok(())
     }
 
     pub fn adapter_summary(&self) -> String {
@@ -394,8 +434,10 @@ impl Renderer {
     /// Draws into an acquired frame and presents it: chunk tiles, then `sprites` in the order
     /// given, then `boxes`. The test grid shows while there are no chunks.
     ///
-    /// `sprites` are the ground sprites, then the shadows ([`SPRITE_SHADOW`]), then the rest: the
-    /// shadows are composited together and darken the frame once, between the two.
+    /// `sprites` are the ground sprites, then the shadows ([`SPRITE_SHADOW`]), then the rest, then
+    /// the lights ([`SPRITE_LIGHT`]): the shadows are composited together and darken the frame once,
+    /// between the ground and the rest. At night (see [`Renderer::set_lighting`]) the frame is drawn
+    /// into a night scene, and the lighting pass writes the frame from it, lifted by the lights.
     pub fn draw(&mut self, frame: Frame, view: &View, sprites: &[SpriteInstance], boxes: &[BoxInstance]) {
         let frame = frame.0;
         let encoder = self.encode(&frame.texture, view, sprites, boxes);
@@ -467,16 +509,21 @@ impl Renderer {
         Ok(out)
     }
 
-    /// Records a frame's drawing into `texture`: chunk tiles, terrain, water, then `sprites`, then
-    /// `boxes`.
+    /// Records a frame's drawing into `frame`: chunk tiles, terrain, water, then `sprites`, then
+    /// `boxes`. At night the drawing goes into the night scene instead, and the lighting pass writes
+    /// `frame` from it.
     fn encode(
         &mut self,
-        texture: &wgpu::Texture,
+        frame: &wgpu::Texture,
         view: &View,
         sprites: &[SpriteInstance],
         boxes: &[BoxInstance],
     ) -> wgpu::CommandEncoder {
-        let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let night = self.lighting.is_night();
+        let size = (self.config.width, self.config.height);
+        let scene = if night { Some(self.lights.scene(&self.device, size, frame.format())) } else { None };
+        let drawn = scene.as_ref().unwrap_or(frame);
+        let target = drawn.create_view(&wgpu::TextureViewDescriptor::default());
         let tile = view.centre.floor();
         let uniform = CameraUniform {
             tile: [tile.x as i32, tile.y as i32],
@@ -544,15 +591,21 @@ impl Renderer {
             && w.has_chunks()
             && self.world.has_chunks()
         {
-            let raw = texture.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(texture.format().remove_srgb_suffix()),
+            let raw = drawn.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(drawn.format().remove_srgb_suffix()),
                 ..Default::default()
             });
             let mut pass = begin(&mut encoder, "water", &raw, false, w.outputs);
             w.draw(&mut pass, xs, ys);
         }
+        // Through a non-sRGB view: the shadows and the lighting are factors on display values.
+        let raw = drawn.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(drawn.format().remove_srgb_suffix()),
+            ..Default::default()
+        });
         // Ground sprites, the shadows over them, then the rest and boxes.
-        let (ground, shadows) = shadow_run(sprites);
+        let lights = light_start(sprites);
+        let (ground, shadows) = shadow_run(&sprites[..lights as usize]);
         {
             let mut pass = begin(&mut encoder, "ground sprites", &target, false, 1);
             self.sprites.draw(&mut pass, &self.camera_bind_group, 0..ground);
@@ -576,21 +629,61 @@ impl Renderer {
                 });
                 self.sprites.draw_shadows(&mut pass, &self.camera_bind_group, ground..shadows);
             }
-            // Through a non-sRGB view: the darkening is a factor on display values, as measured.
-            let raw = texture.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(texture.format().remove_srgb_suffix()),
-                ..Default::default()
-            });
+            // The darkening is a factor on display values, as measured.
             let mut pass = begin(&mut encoder, "shadows", &raw, false, 1);
             self.shadows.apply(&mut pass);
         }
         {
             let mut pass = begin(&mut encoder, "sprites", &target, false, 1);
-            self.sprites.draw(&mut pass, &self.camera_bind_group, shadows..sprites.len() as u32);
+            self.sprites.draw(&mut pass, &self.camera_bind_group, shadows..lights);
             self.world.draw_boxes(&mut pass, &self.camera_bind_group);
+        }
+        // Night: the lights into their buffer, then the frame written from the scene, lifted by them.
+        if night {
+            self.lights.set_params(&self.queue, self.lighting);
+            let buffer = self.lights.buffer(&self.device, size).create_view(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("light buffer"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &buffer,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                self.sprites.draw_lights(&mut pass, &self.camera_bind_group, lights..sprites.len() as u32);
+            }
+            let frame_raw = frame.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(frame.format().remove_srgb_suffix()),
+                ..Default::default()
+            });
+            let mut pass = begin(&mut encoder, "lighting", &frame_raw, false, 1);
+            self.lights.apply(&self.device, &mut pass);
         }
         encoder
     }
+}
+
+/// Reorders the game's night table (256 x 16 RGBA8, see [`Renderer::set_night_lut`]) into 16 x 16 x 16
+/// texels for the 3D table texture: red is the fastest axis, then green, then blue. Input colour
+/// `(r, g, b)` is the strip's pixel `(b * 16 + r, g)`.
+fn lut_texels(rgba: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; 16 * 16 * 16 * 4];
+    for b in 0..16 {
+        for g in 0..16 {
+            for r in 0..16 {
+                let src = (g * 256 + b * 16 + r) * 4;
+                let dst = ((b * 16 + g) * 16 + r) * 4;
+                out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+            }
+        }
+    }
+    out
 }
 
 /// A render pass into `view` (its first attachment; `outputs` attachments in all, the rest unused).
@@ -623,6 +716,15 @@ fn begin<'e>(
         .forget_lifetime()
 }
 
+/// Where the light sprites start in a frame's sprites (ground, shadows, the rest, lights): the end
+/// when there are none.
+fn light_start(sprites: &[SpriteInstance]) -> u32 {
+    let is_light = |s: &SpriteInstance| s.flags & SPRITE_LIGHT != 0;
+    let start = sprites.iter().position(is_light).unwrap_or(sprites.len());
+    debug_assert!(sprites[start..].iter().all(is_light), "lights must be the last run of sprites");
+    start as u32
+}
+
 /// Where the shadows start and end in a frame's sprites (ground, shadows, the rest): both at the end
 /// when there are none.
 fn shadow_run(sprites: &[SpriteInstance]) -> (u32, u32) {
@@ -635,4 +737,83 @@ fn shadow_run(sprites: &[SpriteInstance]) -> (u32, u32) {
 
 fn pick_present_mode(supported: &[PresentMode], wanted: PresentMode) -> PresentMode {
     if supported.contains(&wanted) { wanted } else { PresentMode::Fifo }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sprite(flags: u32) -> SpriteInstance {
+        SpriteInstance { flags, ..Default::default() }
+    }
+
+    #[test]
+    fn light_start_is_the_first_light_or_the_end() {
+        assert_eq!(light_start(&[]), 0);
+        assert_eq!(light_start(&[sprite(0), sprite(0)]), 2);
+        assert_eq!(light_start(&[sprite(0), sprite(0), sprite(SPRITE_LIGHT), sprite(SPRITE_LIGHT)]), 2);
+        assert_eq!(light_start(&[sprite(SPRITE_LIGHT)]), 0);
+        assert_eq!(light_start(&[sprite(SPRITE_SHADOW), sprite(0), sprite(SPRITE_LIGHT)]), 2);
+    }
+
+    /// The identity table strip, 256 x 16: pixel (x, y) is the colour that input `(x % 16, y, x / 16)`
+    /// maps to.
+    fn identity_strip() -> Vec<u8> {
+        (0..256 * 16)
+            .flat_map(|i| {
+                let (x, y) = (i % 256, i / 256);
+                [((x % 16) * 17) as u8, (y * 17) as u8, ((x / 16) * 17) as u8, 255]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lut_texels_keeps_each_input_colour_at_its_texel() {
+        let texels = lut_texels(&identity_strip());
+        assert_eq!(texels.len(), 16 * 16 * 16 * 4);
+        let texel = |r: usize, g: usize, b: usize| {
+            let at = ((b * 16 + g) * 16 + r) * 4;
+            [texels[at], texels[at + 1], texels[at + 2], texels[at + 3]]
+        };
+        assert_eq!(texel(3, 5, 7), [51, 85, 119, 255]);
+        assert_eq!(texel(15, 0, 0), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn lighting_is_night_only_with_a_weight_or_darkness() {
+        assert!(!Lighting::default().is_night());
+        assert!(Lighting { lut_weight: 0.5, grey: 0.0 }.is_night());
+        assert!(Lighting { lut_weight: 0.0, grey: 0.1 }.is_night());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn night_table_keeps_day_colours_and_blacks_out_unlit_pixels() {
+        let mut renderer = Renderer::new_offscreen((64, 64)).expect("a Vulkan adapter");
+        let region = renderer.add_sprite(1, 1, &[255, 255, 255, 255]).expect("room in the atlas");
+        // A white sprite covering the 64 x 64 view (2 x 2 tiles at 32 pixels per tile, centred on 0).
+        let sprite = SpriteInstance {
+            tile: [-1, -1],
+            size: [2.0, 2.0],
+            uv_min: region.uv_min,
+            uv_max: region.uv_max,
+            layer: region.layer,
+            tint: [1.0; 4],
+            ..Default::default()
+        };
+        let view = View { centre: glam::DVec2::ZERO, pixels_per_tile: 32.0, ticks: 0.0 };
+        let day = renderer.capture(&view, std::slice::from_ref(&sprite), &[]).expect("a day capture");
+
+        // The identity table with full weight gives the day colours back, to a level.
+        renderer.set_night_lut(&identity_strip(), 256, 16).expect("the table size");
+        renderer.set_lighting(Lighting { lut_weight: 1.0, grey: 0.0 });
+        let night = renderer.capture(&view, std::slice::from_ref(&sprite), &[]).expect("a night capture");
+        assert!(day.iter().zip(&night).all(|(a, b)| a.abs_diff(*b) <= 1), "identity night differs from day");
+
+        // A table that maps everything to black: with no lights, the night capture is black.
+        let black: Vec<u8> = (0..256 * 16).flat_map(|_| [0, 0, 0, 255]).collect();
+        renderer.set_night_lut(&black, 256, 16).expect("the table size");
+        let dark = renderer.capture(&view, std::slice::from_ref(&sprite), &[]).expect("a dark capture");
+        assert!(dark.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]), "unlit pixels aren't black");
+    }
 }

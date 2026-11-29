@@ -14,12 +14,18 @@
 -- paints shapes of several tiles on plain sand around X,Y (clearing decoratives, trees and rocks
 -- there) so every transition piece shows up; "water" paints a plain pond of `tile` (default
 -- water); "entities" a grid of common base entities and belt runs on sand; "wires" pairs of
--- poles joined by copper wire at several lengths and angles. The reply is {"t":"scene_done", "id":N}.
+-- poles joined by copper wire at several lengths and angles; "lamps" two rows of lamps lit from an
+-- endless power source (electric-energy-interface), between a few machines. The reply is {"t":"scene_done", "id":N}.
 --
 -- Moving the player, for a person to look at a view (look.py):
 --   {"t":"goto", "id":N, "x":X, "y":Y, "zoom":Z}
 -- teleports the first player's character to X,Y and sets their zoom; the reply is
 -- {"t":"goto_done", "id":N}.
+--
+-- The time of day, only when asked (for night shots, so lamps light as they would then):
+--   {"t":"daytime", "id":N, "daytime":D}
+-- sets the surface's daytime to D (0 noon, 0.5 midnight) and freezes it; the reply is
+-- {"t":"daytime_set", "id":N, "darkness":...}.
 --
 -- Freeplay's intro dialog (which pauses single-player) and crash site are turned off in new games.
 -- Nothing here changes the game otherwise.
@@ -218,8 +224,69 @@ local function wires_scene(msg, surface)
   return { t = "scene_done", id = msg.id, failed = failed }
 end
 
+-- Lamps in two rows, powered by an electric-energy-interface through medium poles, with machines
+-- above and below so their light falls on something.
+local function lamps_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local w, h = 40, 24
+  local x0, y0 = cx - w / 2, cy - h / 2
+  local area = { { x0 - 2, y0 - 2 }, { x0 + w + 2, y0 + h + 2 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = y0 - 2, y0 + h + 1 do
+    for x = x0 - 2, x0 + w + 1 do
+      tiles[#tiles + 1] = { name = "sand-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  local placed, failed = 0, {}
+  local function put(name, px, py)
+    local e = surface.create_entity { name = name, position = { px, py }, force = "player" }
+    if e then placed = placed + 1 else failed[#failed + 1] = name end
+    return e
+  end
+  local source = put("electric-energy-interface", x0 + 1, cy)
+  if source then
+    source.power_production = 1e9
+    source.electric_buffer_size = 1e9
+  end
+  for i = 0, 5 do
+    local x = x0 + 4.5 + i * 6
+    put("medium-electric-pole", x, cy + 0.5)
+    put("small-lamp", x + 1, cy - 1.5)
+    put("small-lamp", x + 1, cy + 2.5)
+  end
+  for i = 0, 4 do
+    -- Centres on the tile grid: odd-sized entities (3x3 assembler, 1x1 chests) mid-tile, the 2x2
+    -- furnace on a tile corner.
+    local x = x0 + 8 + i * 6
+    if i % 2 == 0 then
+      put("assembling-machine-1", x + 0.5, cy - 6.5)
+      put("stone-furnace", x, cy + 7)
+    else
+      put("iron-chest", x + 0.5, cy - 6.5)
+      put("wooden-chest", x + 0.5, cy + 7.5)
+    end
+  end
+  return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
+end
+
+local function set_daytime(msg)
+  local surface = game.surfaces[msg.surface or "nauvis"]
+  local d = tonumber(msg.daytime) or 0
+  surface.daytime = d - math.floor(d)
+  surface.freeze_daytime = true
+  return { t = "daytime_set", id = msg.id, darkness = surface.darkness }
+end
+
 local function scene(msg)
   local surface = game.surfaces[msg.surface or "nauvis"]
+  if msg.name == "lamps" then
+    return lamps_scene(msg, surface)
+  end
   if msg.name == "water" then
     return water_scene(msg, surface)
   end
@@ -275,7 +342,7 @@ local function goto_view(msg)
   return { t = "goto_done", id = msg.id }
 end
 
-local HANDLERS = { shot = shot, scene = scene, ["goto"] = goto_view }
+local HANDLERS = { shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime }
 
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)

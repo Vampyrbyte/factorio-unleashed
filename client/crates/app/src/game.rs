@@ -7,10 +7,11 @@ use anyhow::Result;
 use glam::DVec2;
 use unleashed_assets::BeltShape;
 use unleashed_protocol::{Command, Connection, NetEvent, ServerMsg};
-use unleashed_render::{BoxInstance, Renderer, SpriteInstance, WaterTile};
+use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::{CHUNK_SIZE, World};
 
 use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation};
+use crate::lighting::{self, LitLamp};
 use crate::wires;
 
 /// Extra chunks streamed beyond the edge of the view, so panning doesn't reveal unloaded ones.
@@ -49,6 +50,8 @@ pub struct Game {
     /// Age of the oldest message applied this frame, for latency stats (datagram arrival until
     /// the frame showing it is drawn).
     pub oldest_applied: Option<std::time::Instant>,
+    /// `--daytime`: draw this time of day instead of the bridge's.
+    pub daytime: Option<f32>,
 }
 
 impl Game {
@@ -75,6 +78,7 @@ impl Game {
             water_tried: false,
             clock: None,
             oldest_applied: None,
+            daytime: None,
         })
     }
 
@@ -260,10 +264,23 @@ impl Game {
     }
 
     /// What to draw for the chunks within `half_extent` (tiles) of `centre`: sprites in drawing
-    /// order, and boxes for entities without a picture.
-    pub fn scene(&mut self, centre: DVec2, half_extent: DVec2) -> (&[SpriteInstance], &[BoxInstance]) {
+    /// order, boxes for entities without a picture, and how the frame is lit.
+    pub fn scene(&mut self, centre: DVec2, half_extent: DVec2) -> (&[SpriteInstance], &[BoxInstance], Lighting) {
         self.boxes.clear();
         self.sorted.clear();
+        // The time of day, and how the frame is lit: with the night table's weight once the renderer
+        // has the table, else greyed by the darkness.
+        let (daytime, darkness) = lighting::sky_now(&self.world, self.daytime);
+        let lut_weight = self
+            .graphics
+            .as_ref()
+            .filter(|g| g.has_night_lut())
+            .and_then(|g| g.db.as_ref())
+            .and_then(|db| Some(db.daytime_lut.as_ref()?.weight(daytime)));
+        let lighting = lighting::lighting(darkness, lut_weight);
+        if let Some(g) = self.graphics.as_mut() {
+            g.night = lighting.is_night();
+        }
         let w = &self.world;
         let lo = ((centre - half_extent) / CHUNK_SIZE as f64).floor() - 1.0;
         let hi = ((centre + half_extent) / CHUNK_SIZE as f64).floor() + 1.0;
@@ -307,12 +324,28 @@ impl Game {
                 poles.iter().map(|p| (p.unit, wires::facing_dir16(facing[&p.unit], p.ends.ends.len()))).collect();
             (pole_dir, spans)
         };
+        // Lamps' darkness thresholds by prototype, read before the graphics are borrowed mutably.
+        let lamps: HashMap<u32, (f32, f32)> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.entity_protos
+                    .iter()
+                    .filter(|(_, p)| p.kind == "lamp")
+                    .filter_map(|(&id, p)| {
+                        let lamp = db.entities.get(&p.name)?.lamp.as_ref()?;
+                        Some((id, (lamp.darkness_on, lamp.darkness_off)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let belts = &self.belts;
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
-        let mut draw = |proto: u32, x: i64, y: i64, dir16: u8, boxes: &mut Vec<BoxInstance>| {
+        let mut draw = |proto: u32, x: i64, y: i64, dir16: u8, lit: Option<LitLamp>, boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
             let variation = position_variation(x, y);
-            let mut placed = Placed { name: &p.name, x, y, dir16, variation, belt: BeltShape::Straight };
+            let mut placed = Placed { name: &p.name, x, y, dir16, variation, belt: BeltShape::Straight, lit };
             let mut caps = [None, None];
             if p.kind == "transport-belt" {
                 let dir = crate::belts::dir4(dir16);
@@ -323,10 +356,10 @@ impl Game {
                 // belt's own tile, under it (only its rounded edge shows); the end cap on the tile
                 // ahead, a hair higher so it sorts under a belt it runs into from the side.
                 if pieces.end_cap {
-                    caps[0] = Some(Placed { x: x + sx, y: y + sy - 1, belt: BeltShape::End, ..placed });
+                    caps[0] = Some(Placed { x: x + sx, y: y + sy - 1, belt: BeltShape::End, lit: None, ..placed });
                 }
                 if pieces.start_cap {
-                    caps[1] = Some(Placed { belt: BeltShape::Start, ..placed });
+                    caps[1] = Some(Placed { belt: BeltShape::Start, lit: None, ..placed });
                 }
             }
             if let Some(g) = graphics.as_mut() {
@@ -347,13 +380,16 @@ impl Game {
                         continue; // drawn where the movers say it is now
                     }
                     let dir = pole_dir.get(&e.unit).copied().unwrap_or(e.dir);
-                    draw(e.proto, e.x, e.y, dir, &mut self.boxes);
+                    let lit = lamps
+                        .get(&e.proto)
+                        .and_then(|&(on, off)| lighting::lamp_light(w, e.unit, e.lamp.as_ref(), darkness, on, off));
+                    draw(e.proto, e.x, e.y, dir, lit, &mut self.boxes);
                 }
             }
         }
         for m in w.movers.values() {
             let dir16 = m.orientation.map_or(0, |o| ((o as f64 / 1000.0 * 16.0).round() as u32 % 16) as u8);
-            draw(m.proto, m.x, m.y, dir16, &mut self.boxes);
+            draw(m.proto, m.x, m.y, dir16, None, &mut self.boxes);
         }
         // The controlled character, from `me` (it isn't among the movers).
         if let Some((unit, [x, y])) = w.player
@@ -361,7 +397,7 @@ impl Game {
         {
             let (x, y) = ((x * 256.0).round() as i64, (y * 256.0).round() as i64);
             match w.entity_protos.iter().find(|(_, p)| p.kind == "character") {
-                Some((&proto, _)) => draw(proto, x, y, w.player_dir, &mut self.boxes),
+                Some((&proto, _)) => draw(proto, x, y, w.player_dir, None, &mut self.boxes),
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
             }
         }
@@ -374,7 +410,7 @@ impl Game {
         self.sorted.sort_by_key(|(k, _)| *k);
         self.sprites.clear();
         self.sprites.extend(self.sorted.iter().map(|(_, s)| *s));
-        (&self.sprites, &self.boxes)
+        (&self.sprites, &self.boxes, lighting)
     }
 }
 

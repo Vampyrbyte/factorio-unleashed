@@ -2,7 +2,7 @@
 """Compare the client's rendering of a view with the game's own screenshot of it (PLAN.md, "Fidelity").
 
     tools/capture/capture.py [--save SAVE] [--at X,Y] [--zoom Z] [--size WxH] [--name NAME] [--out DIR]
-                             [--scene transitions] [--game-only] [--seed N]
+                             [--scene transitions] [--daytime D] [--game-only] [--seed N]
 
 Runs a separate Factorio instance (its own config and write directory under
 ~/.cache/factorio-unleashed/capture, so the normal install's settings, mods and saves aren't touched)
@@ -16,7 +16,10 @@ Without --save, a fixed-seed freeplay map is made once and reused (no intro dial
 --scene paints a test scene around --at first (in the run's copy of the save): `transitions` is shapes
 of concrete, refined concrete, stone path, grass, hazard concrete and water on sand, covering every
 transition piece (view it with --size 1536x1152 at zoom 1); `water` is a plain 48 x 48 pond; `entities` a
-grid of common entities; `wires` pairs of poles joined by copper wire at several lengths and angles.
+grid of common entities; `wires` pairs of poles joined by copper wire at several lengths and angles;
+`lamps` lit lamps on an endless power source, with a few machines.
+--daytime sets the time of day (0 noon, 0.5 midnight): the capture mod sets and freezes it on the
+surface (so lamps light as they would then), the screenshot is taken at it, and the client draws it.
 harness.py runs a list of views (cases.json) the same way, in one session.
 Factorio is started on X11 (XWayland), where its display index is honoured; the display it lands on is
 checked against its own display list and it's restarted on the right one if needed.
@@ -74,10 +77,12 @@ def parse_args():
     ap.add_argument("--name", default="view", help="capture name (output folder name)")
     ap.add_argument("--out", type=Path, help="output folder (default ~/.cache/factorio-unleashed/captures/NAME)")
     ap.add_argument("--game-only", action="store_true", help="only the game's screenshot: no client, no diff")
-    ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires"],
+    ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
     ap.add_argument("--water-tick", type=int, default=0, help="the game screenshot's water animation tick (default 0)")
+    ap.add_argument("--daytime", type=float,
+                    help="time of day, 0 noon to 0.5 midnight (default: the screenshot at noon, the surface as it is)")
     return ap.parse_args()
 
 
@@ -227,12 +232,14 @@ def session(args):
             game.stop()
 
 
-def run_client(args, out_png, at, zoom, size):
+def run_client(args, out_png, at, zoom, size, daytime=None):
     """The client's offscreen render of a view, into out_png (its log beside it as client.log)."""
     cmd = [
         args.client, "--offscreen", out_png, "--at", at, "--zoom", str(zoom), "--size", size,
         "--bridge", str(args.port), "--factorio", args.factorio, "--timeout", str(args.timeout),
     ]
+    if daytime is not None:
+        cmd += ["--daytime", str(daytime)]
     log("client: " + " ".join(map(str, cmd)))
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout + 30)
     (out_png.parent / "client.log").write_text(r.stdout + r.stderr)
@@ -271,7 +278,15 @@ def paint_scene(args, scene, at):
     log(f"painted scene {scene} at {at}" + (f" (failed: {reply['failed']})" if reply.get("failed") else ""))
 
 
-def take_screenshot(args, name, at, zoom, size, water_tick=0):
+def set_daytime(args):
+    reply = request(args, {"t": "daytime", "daytime": args.daytime}, ("daytime_set", "shot_error"))
+    if reply["t"] != "daytime_set":
+        sys.exit(f"setting the time of day failed: {reply.get('error')}")
+    log(f"time of day set to {args.daytime} (frozen)")
+    time.sleep(1)  # lamps switch over the next ticks
+
+
+def take_screenshot(args, name, at, zoom, size, water_tick=0, daytime=0):
     """The game's screenshot of a view; returns its path (in the instance's script-output) and tick."""
     x, y = (float(v) for v in at.split(","))
     w, h = (int(v) for v in size.split("x"))
@@ -280,7 +295,7 @@ def take_screenshot(args, name, at, zoom, size, water_tick=0):
     if target.exists():
         target.unlink()
     reply = request(args, {"t": "shot", "x": x, "y": y, "zoom": zoom, "w": w, "h": h, "path": rel,
-                           "daytime": 0, "water_tick": water_tick}, ("shot_queued", "shot_error"))
+                           "daytime": daytime, "water_tick": water_tick}, ("shot_queued", "shot_error"))
     if reply["t"] == "shot_error":
         sys.exit(f"the screenshot failed: {reply.get('error')}")
     log(f"game screenshot queued at tick {reply.get('tick')}")
@@ -304,14 +319,18 @@ def main():
     with session(args) as save:
         if args.scene:
             paint_scene(args, args.scene, args.scene_at or args.at)
+        if args.daytime is not None:
+            set_daytime(args)
         if not args.game_only:
-            run_client(args, out / "ours.png", args.at, args.zoom, args.size)
+            run_client(args, out / "ours.png", args.at, args.zoom, args.size, args.daytime)
         else:
             time.sleep(3)  # let the game settle after loading
-        shot, tick = take_screenshot(args, args.name, args.at, args.zoom, args.size, args.water_tick)
+        shot, tick = take_screenshot(args, args.name, args.at, args.zoom, args.size, args.water_tick,
+                                     args.daytime or 0)
         shutil.copyfile(shot, out / "game.png")
     (out / "capture.json").write_text(json.dumps({
         "save": str(save), "at": args.at, "zoom": args.zoom, "size": args.size, "game_tick": tick,
+        "daytime": args.daytime,
     }, indent=1))
     if args.game_only:
         log(f"game screenshot in {out / 'game.png'}")

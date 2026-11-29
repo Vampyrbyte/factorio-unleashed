@@ -606,10 +606,34 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
   - Built from task briefs (`.claude/briefs/wires.md`) by the Haiku coder, reviewed by
     the Sonnet reviewer.
 
+- **Lighting v1 (2026-11-29)**: day and night, and lamps (`.claude/briefs/lighting.md`),
+  checked with `capture.py --scene lamps --daytime D`:
+  - The bridge's `sky`, `planet` and `st` are decoded; `--daytime D` (client and capture) draws a
+    fixed time of day (the capture mod freezes the game's).
+  - At night the frame is drawn into a night scene texture; a final pass looks each pixel up in
+    the game's night colour table (`daytime_color_lookup`, `lut-night.png`, read from the install
+    at runtime; the lookup shader is ours), blended in by the table's weight at that time, and
+    gives way to the scene's own colour where light falls. Without a table: grey `1 - darkness`.
+    By day none of it runs and frames are bit-identical.
+  - Lights are added into a frame-sized buffer in display values: a lit lamp's `light` (the
+    `light_medium` picture, `size` tiles across, its colour and the lamp's times `intensity`),
+    its `picture_on`, and every `draw_as_light` / `draw_as_glow` layer.
+  - A lamp is lit when powered (live `st`, else the `ents` hint `extra.lp`) and Always on or
+    darker than the middle of its two thresholds; its colour from `st` `lc` or `extra.lc`.
+  - Against the game at zoom 1: midnight MAE 7.40 (unlit ground within 1 level, blue included),
+    dusk (0.35) 7.97, noon unchanged at 8.89; lamp pools within ~10 px of the game's at their
+    edges. A first per-channel tint was 16.15 at midnight: the table mixes channels.
+  - Cost at 2560x1440 (`--auto-pan 1600`, immediate present): ~2510 fps by day, ~2260 at night
+    (~0.04 ms a frame).
+  - Known differences: the game's light pools have a stepped, lighter patch at their top edge
+    (the character's light?); lit lamp cores ~13% larger than the game's.
+  - Machines are drawn idle (`off_animation` before `on_animation`) until their working states
+    are used.
+
 **Next:**
-1. The rest of Phase 1: entity animation and machine states (needs bridge data),
-   lighting, pan-smoothness checks (see the harness). Decoratives later (nice
-   to have).
+1. The rest of Phase 1: entity animation and machine states (working pictures and lights
+   from `st`), pan-smoothness checks (see the harness), wires follow-ups (big-pole wire
+   thickness, small-pole sag). Decoratives later (nice to have).
 
 ## Phases
 

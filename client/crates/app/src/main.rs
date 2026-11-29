@@ -7,6 +7,7 @@ mod belts;
 mod camera;
 mod game;
 mod graphics;
+mod lighting;
 mod offscreen;
 mod stats;
 mod terrain;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use glam::DVec2;
-use unleashed_render::{PresentMode, Renderer};
+use unleashed_render::{Lighting, PresentMode, Renderer};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -47,6 +48,7 @@ Usage: unleashed [options]
     --at X,Y                  The view's centre in tiles (default 0,0)
     --size WxH                The image size in pixels (default 1024x1024)
     --timeout SECONDS         Give up if the view hasn't loaded by then (default 60)
+  --daytime D               Draw this time of day (0 noon, 0.5 midnight) instead of the game's
   --help                    Show this
 
 Keys: WASD/arrows pan, drag with left or middle mouse, the screen edges pan (fullscreen),
@@ -69,6 +71,8 @@ struct Options {
     at: DVec2,
     size: (u32, u32),
     timeout: f64,
+    /// `--daytime`: draw this time of day instead of the game's.
+    daytime: Option<f32>,
 }
 
 fn parse_args() -> Result<Options> {
@@ -87,6 +91,7 @@ fn parse_args() -> Result<Options> {
         at: DVec2::ZERO,
         size: (1024, 1024),
         timeout: 60.0,
+        daytime: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -137,6 +142,10 @@ fn parse_args() -> Result<Options> {
             "--timeout" => {
                 let Some(v) = args.next() else { bail!("--timeout needs seconds") };
                 opts.timeout = v.parse()?;
+            }
+            "--daytime" => {
+                let Some(v) = args.next() else { bail!("--daytime needs a value") };
+                opts.daytime = Some(v.parse()?);
             }
             "--frame-latency" => {
                 let Some(v) = args.next() else { bail!("--frame-latency needs a value") };
@@ -268,7 +277,9 @@ impl App {
                     None
                 }
             };
-            self.game = Some(Game::connect(self.opts.bridge_port, !self.opts.json, graphics)?);
+            let mut game = Game::connect(self.opts.bridge_port, !self.opts.json, graphics)?;
+            game.daytime = self.opts.daytime;
+            self.game = Some(game);
         }
         self.refresh = vsync_interval(&window, &renderer);
         self.window = Some(window);
@@ -356,6 +367,7 @@ impl App {
         let half_extent = viewport * 0.5 / self.camera.pixels_per_tile();
         let mut boxes: &[unleashed_render::BoxInstance] = &[];
         let mut sprites: &[unleashed_render::SpriteInstance] = &[];
+        let mut lighting = Lighting::default();
         let mut applied = None;
         let mut ticks = 0.0;
         if let Some(game) = self.game.as_mut() {
@@ -370,7 +382,7 @@ impl App {
                 self.camera.follow(p, game.world.tick, ticks, dt);
             }
             game.follow_camera(self.camera.centre, half_extent);
-            (sprites, boxes) = game.scene(self.camera.centre, half_extent);
+            (sprites, boxes, lighting) = game.scene(self.camera.centre, half_extent);
         }
         let mut view = self.camera.view(viewport);
         view.ticks = ticks;
@@ -382,6 +394,7 @@ impl App {
             self.stats.camera_step((self.camera.centre - raw).length() * ppt, (view.centre - snapped).length() * ppt);
         }
         self.last_view = Some((self.camera.centre, view.centre, zoom));
+        renderer.set_lighting(lighting);
         renderer.draw(frame, &view, sprites, boxes);
         let submitted = Instant::now();
         self.stats.presented(submitted);
@@ -480,6 +493,7 @@ fn main() -> Result<()> {
             bridge_port: opts.bridge_port,
             binary: !opts.json,
             factorio: opts.factorio,
+            daytime: opts.daytime,
         });
     }
     let event_loop = EventLoop::new()?;

@@ -3,6 +3,7 @@
 
 pub mod graphics;
 pub mod install;
+pub mod lighting;
 pub mod loader;
 pub mod shaders;
 pub mod tiles;
@@ -14,6 +15,7 @@ use serde_json::Value;
 
 pub use graphics::{BeltShape, EntityGraphics, InserterArm, Layer, LayerKind, RenderLayer, Selector, SpriteRect};
 pub use install::{Install, cache_dir, ensure_dump, load_dump};
+pub use lighting::{DaytimeLut, LampGraphics, LightDef};
 pub use loader::{Loaded, Pixels, SpriteLoader};
 pub use tiles::{
     MainPictures, Material, Piece, PieceKind, PieceSet, SpecialTransition, TileEffect, TileGraphics, TilePictures,
@@ -35,6 +37,11 @@ pub struct GraphicsDb {
     /// The same, measured from their pixels: filled by the caller (it reads the install), see
     /// [`WirePictures::measure`].
     pub wires: Option<WireStyle>,
+    /// The day/night colour table, from `utility-constants`.
+    pub daytime_lut: Option<DaytimeLut>,
+    /// The night colour table (256 x 16 RGBA8): filled by the caller (it reads the install, see
+    /// [`lighting::load_lut`]).
+    pub night_lut: Option<image::RgbaImage>,
     /// Entity prototypes with no drawable picture found, by type (for coverage reports).
     pub missing: BTreeMap<String, Vec<String>>,
 }
@@ -49,6 +56,12 @@ impl GraphicsDb {
         let mut db = Self::default();
         let Some(types) = dump.as_object() else { return db };
         db.wire_pictures = WirePictures::from_dump(dump);
+        db.daytime_lut = DaytimeLut::from_dump(dump);
+        let default_light = dump
+            .get("utility-sprites")
+            .and_then(|s| s.get("default"))
+            .and_then(|s| s.get("light_medium"))
+            .and_then(graphics::single_layer);
         if let Some(effects) = types.get("tile-effect").and_then(Value::as_object) {
             for (name, proto) in effects {
                 if let Some(e) = TileEffect::from_prototype(proto) {
@@ -73,7 +86,10 @@ impl GraphicsDb {
                     db.poles.insert(name.clone(), p);
                 }
                 match EntityGraphics::from_prototype(proto) {
-                    Some(g) => {
+                    Some(mut g) => {
+                        if kind == "lamp" {
+                            g.lamp = LampGraphics::from_prototype(proto, default_light.as_ref());
+                        }
                         db.entities.insert(name.clone(), g);
                     }
                     None => db.missing.entry(kind.clone()).or_default().push(name.clone()),
