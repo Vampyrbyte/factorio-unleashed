@@ -598,6 +598,25 @@ impl Graphics {
         }
     }
 
+    /// Adds the puffs' sprites (their smoke's animation frame, scaled, tinted by its colour and
+    /// faded by their opacity) on the air-object layer. A puff whose smoke has no picture is skipped.
+    pub fn place_smoke(&mut self, puffs: &[crate::smoke::DrawnPuff], out: &mut Vec<(SortKey, SpriteInstance)>) {
+        // The database is taken out while the puffs are pushed (the pictures are read from it).
+        let Some(db) = self.db.take() else { return };
+        for p in puffs {
+            let Some(look) = db.smokes.get(&*p.smoke) else { continue };
+            let Some(layer) = look.layers.first() else { continue };
+            let scale = p.scale as f32;
+            let size = layer.size_tiles().map(|s| s * scale);
+            let centre = (p.pos[0] + layer.shift[0] as f64 * p.scale, p.pos[1] + layer.shift[1] as f64 * p.scale);
+            let [r, g, b, a] = look.colour;
+            let tint = [r, g, b, a * p.opacity as f32];
+            let key = (2, RenderLayer::AirObject, (p.pos[1] * 256.0) as i64, (p.pos[0] * 256.0) as i64, 0);
+            self.push_frame(layer, p.progress, centre, size, tint, key, out);
+        }
+        self.db = Some(db);
+    }
+
     /// Sends this frame's sprite requests to the loader threads.
     pub fn flush(&mut self) {
         self.loader.flush();

@@ -2,10 +2,11 @@
 //! streaming area in step with the camera.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::Result;
 use glam::DVec2;
-use unleashed_assets::BeltShape;
+use unleashed_assets::{BeltShape, SmokeSource};
 use unleashed_protocol::{BeltSimMsg, Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::{CHUNK_SIZE, World};
@@ -15,6 +16,7 @@ use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation};
 use crate::inserters::{Event, Hands};
 use crate::lighting::{self, LitLamp};
 use crate::machines::MachineLook;
+use crate::smoke::{DrawnPuff, Emitter, Smoke};
 use crate::wires;
 
 /// Extra chunks streamed beyond the edge of the view, so panning doesn't reveal unloaded ones.
@@ -61,6 +63,12 @@ pub struct Game {
     pub belt_sim: BeltSim,
     /// Inserter hands, replayed from the bridge's `ie` events.
     pub hands: Hands,
+    /// Machine smoke, simulated from the working machines' emitters (see `smoke`).
+    smoke: Smoke,
+    /// The smoke emitters of this frame's working machines (rebuilt each frame).
+    emitters: Vec<Emitter>,
+    /// The puffs to draw this frame (rebuilt each frame).
+    puff_scratch: Vec<DrawnPuff>,
 }
 
 impl Game {
@@ -91,6 +99,9 @@ impl Game {
             machines: Default::default(),
             belt_sim: Default::default(),
             hands: Default::default(),
+            smoke: Default::default(),
+            emitters: Vec::new(),
+            puff_scratch: Vec::new(),
         })
     }
 
@@ -138,6 +149,7 @@ impl Game {
                         ServerMsg::Welcome(_) => {
                             self.belt_sim = Default::default();
                             self.hands = Default::default();
+                            self.smoke.clear();
                         }
                         ServerMsg::BeltSim(b) => {
                             apply_belt_sim(&mut self.belt_sim, b);
@@ -413,6 +425,19 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
+        // Entities' smoke sources, by prototype (the emitters are rebuilt each frame).
+        let smoke_sources: HashMap<u32, Vec<SmokeSource>> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.entity_protos
+                    .iter()
+                    .filter_map(|(&id, p)| Some((id, db.entity_smoke.get(&p.name)?.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.emitters.clear();
         // Transport belts' animation rate and frame count, by prototype.
         // Radars' dish speeds (turns per tick), by prototype.
         let radar_speeds: HashMap<u32, f32> = self
@@ -574,6 +599,14 @@ impl Game {
                         _ => None,
                     };
                     draw(e.proto, e.unit, e.x, e.y, dir, lit, machine, &mut self.boxes);
+                    // A working machine's smoke sources puff from its position.
+                    if let Some(sources) = smoke_sources.get(&e.proto)
+                        && e.unit != 0
+                        && w.states.get(&e.unit).is_some_and(|&state| state != 0)
+                    {
+                        let pos = [e.x as f64 / 256.0, e.y as f64 / 256.0];
+                        emitters_for(e.unit, pos, crate::belts::dir4(dir) as usize, sources, &mut self.emitters);
+                    }
                 }
             }
         }
@@ -593,6 +626,17 @@ impl Game {
         }
         // Clocks not looked at for a while belong to machines that are gone (or out of view).
         machines.forget_older(ticks - 600.0);
+        // The smoke simulation runs at the animation clock, like the belts; its puffs are drawn after
+        // the entities (the database is read first, then the graphics are borrowed).
+        if let Some(g) = graphics.as_mut() {
+            self.puff_scratch.clear();
+            let (t, frac) = belt_time(ticks);
+            if let Some(db) = g.db.as_ref() {
+                self.smoke.advance_to(t, &self.emitters, &db.smokes);
+                self.smoke.puffs(frac, &db.smokes, &mut self.puff_scratch);
+            }
+            g.place_smoke(&self.puff_scratch, &mut self.sorted);
+        }
         if let Some(g) = self.graphics.as_mut() {
             let wire_ends: Vec<WireEnds> =
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
@@ -611,6 +655,26 @@ impl Game {
 /// the way from the tick before.
 pub fn belt_time(ticks: f64) -> (u64, f64) {
     (ticks.floor().max(0.0) as u64 + 1, ticks - ticks.floor())
+}
+
+/// An entity's smoke emitters: one per smoke source, at its position for the entity's direction.
+/// Each source's id is its entity's unit times 8 plus its index, so it is stable between frames.
+fn emitters_for(unit: u64, pos: [f64; 2], dir4: usize, sources: &[SmokeSource], out: &mut Vec<Emitter>) {
+    for (i, src) in sources.iter().enumerate() {
+        let offset = src.positions[dir4];
+        out.push(Emitter {
+            id: unit * 8 + i as u64,
+            at: [pos[0] + offset[0] as f64, pos[1] + offset[1] as f64],
+            smoke: Arc::from(src.name.as_str()),
+            frequency: src.frequency as f64,
+            deviation: src.deviation.map(|d| d as f64),
+            vertical_speed: src.vertical_speed as f64,
+            vertical_speed_deviation: src.vertical_speed_deviation as f64,
+            frame_deviation: src.frame_deviation as f64,
+            height: src.height as f64,
+            vertical_slowdown: src.vertical_slowdown as f64,
+        });
+    }
 }
 
 /// A radar's orientation after `ticks` of work at `speed` turns per tick, in 1/65536 turns, in
@@ -707,6 +771,42 @@ mod tests {
     fn belt_time_is_the_tick_after_with_the_fraction() {
         assert_eq!(belt_time(1000.25), (1001, 0.25));
         assert_eq!(belt_time(0.0), (1, 0.0));
+    }
+
+    fn source(name: &str, frequency: f32) -> SmokeSource {
+        SmokeSource {
+            name: name.to_string(),
+            frequency,
+            positions: [[1.0, 2.0], [-2.0, 1.0], [-1.0, -2.0], [2.0, -1.0]],
+            deviation: [0.1, 0.2],
+            vertical_speed: 0.05,
+            vertical_speed_deviation: 0.01,
+            frame_deviation: 3.0,
+            height: 0.5,
+            vertical_slowdown: 0.9,
+        }
+    }
+
+    #[test]
+    fn an_emitter_sits_at_the_entity_plus_the_source_position_for_its_direction() {
+        let mut out = Vec::new();
+        emitters_for(7, [10.0, 10.0], 1, &[source("smoke", 4.0)], &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, 56);
+        assert_eq!(out[0].at, [8.0, 11.0]);
+        assert_eq!(&*out[0].smoke, "smoke");
+        assert_eq!(out[0].frequency, 4.0);
+        assert_eq!(out[0].deviation, [0.1f32 as f64, 0.2f32 as f64]);
+        assert_eq!(out[0].height, 0.5);
+    }
+
+    #[test]
+    fn each_source_of_an_entity_gets_its_own_id() {
+        let mut out = Vec::new();
+        emitters_for(7, [0.0, 0.0], 0, &[source("a", 1.0), source("b", 1.0)], &mut out);
+        let ids: Vec<u64> = out.iter().map(|e| e.id).collect();
+        assert_eq!(ids, [56, 57]);
+        assert_eq!(out[1].at, [1.0, 2.0]);
     }
 
     #[test]
