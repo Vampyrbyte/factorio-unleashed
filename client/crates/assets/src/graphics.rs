@@ -96,6 +96,8 @@ pub struct Selector {
     /// Pictures with many directions (a radar's 64): the orientation in 1/65536 turns, used instead
     /// of `dir16` when set.
     pub orientation: Option<u16>,
+    /// Underground belts: the output (`direction_out`) picture rather than the entrance.
+    pub belt_output: bool,
 }
 
 /// A transport belt piece, as its neighbours make it.
@@ -144,6 +146,37 @@ fn belt_row(set: Option<&Value>, shape: BeltShape, dir: u32) -> u32 {
     n.max(1) - 1
 }
 
+/// The belt drawn under a splitter, underground belt or loader: its animation set's straight
+/// pieces, and how fast it runs.
+#[derive(Clone, Debug)]
+pub struct BeltUnder {
+    /// The prototype's `belt_animation_set`, which holds the rows by `*_index` keys.
+    set: Value,
+    /// Frames the animation advances per tick (`speed` x `animation_speed_coefficient`).
+    pub frames_per_tick: f32,
+    /// The animation's frame count (at least 1).
+    pub frame_count: u32,
+}
+
+impl BeltUnder {
+    /// Reads the belt from a prototype's `belt_animation_set`. `None` when it has none.
+    fn from_prototype(proto: &Value) -> Option<Self> {
+        let set = proto.get("belt_animation_set")?.clone();
+        let frame_count = frame_count(set.get("animation_set")?).max(1);
+        let speed = num(proto, "speed").unwrap_or(0.0);
+        let coefficient = num(proto, "animation_speed_coefficient").unwrap_or(1.0);
+        Some(Self { set, frames_per_tick: (speed * coefficient) as f32, frame_count })
+    }
+
+    /// The straight belt piece moving `dir16`, at `frame` (modulo the frame count). False if the
+    /// set has no such piece.
+    pub fn resolve(&self, dir16: u8, frame: u32, out: &mut Vec<Layer>) -> bool {
+        let Some(animation) = self.set.get("animation_set") else { return false };
+        let row = belt_row(Some(&self.set), BeltShape::Straight, dir4(dir16));
+        resolve_leaf(animation, LeafPick::Index(row * self.frame_count + frame % self.frame_count), out)
+    }
+}
+
 /// Where a prototype's pictures are, and how to choose among them.
 #[derive(Clone, Debug)]
 pub struct EntityGraphics {
@@ -158,6 +191,9 @@ pub struct EntityGraphics {
     pub belt_frames_per_tick: Option<f32>,
     /// Transport belts: their animation's frame count.
     pub belt_frame_count: u32,
+    /// The belt drawn under a splitter, underground belt or loader (any belt-like prototype with a
+    /// `belt_animation_set` other than a transport belt).
+    pub belt_under: Option<BeltUnder>,
     pub render_layer: RenderLayer,
     /// Trees: the colours their leaves are tinted with, one per tree (`colors`).
     pub colors: Vec<[f32; 4]>,
@@ -265,8 +301,9 @@ impl RenderLayer {
     fn default_for(kind: &str) -> Self {
         match kind {
             "resource" => Self::Resource,
-            "transport-belt" | "underground-belt" | "splitter" | "loader" | "loader-1x1" | "linked-belt"
-            | "lane-splitter" => Self::TransportBelt,
+            "transport-belt" | "lane-splitter" => Self::TransportBelt,
+            // Their structures stand over the belt and its items; their belts are drawn separately.
+            "underground-belt" | "splitter" | "loader" | "loader-1x1" | "linked-belt" => Self::Object,
             "pipe"
             | "pipe-to-ground"
             | "straight-rail"
@@ -342,6 +379,7 @@ fn type_parts(kind: &str) -> &'static [&'static str] {
         "roboport" => &["base_patch", "base_animation", "door_animation_down", "door_animation_up"],
         // The gun on its base, raised as the game shows an idle turret.
         "ammo-turret" | "electric-turret" | "fluid-turret" => &["prepared_animation"],
+        "splitter" => &["structure_patch"],
         _ => &[],
     }
 }
@@ -374,6 +412,7 @@ impl EntityGraphics {
                 .then(|| Some((num(proto, "speed")? * num(proto, "animation_speed_coefficient").unwrap_or(1.0)) as f32))
                 .flatten();
             let belt_frame_count = if kind == "transport-belt" { frame_count(source).max(1) } else { 1 };
+            let belt_under = (kind != "transport-belt").then(|| BeltUnder::from_prototype(proto)).flatten();
             let inserter = (kind == "inserter").then(|| InserterArm::from_prototype(proto)).flatten();
             let rotation_speed = (kind == "radar").then(|| num(proto, "rotation_speed")).flatten().map(|s| s as f32);
             let visualisations = proto
@@ -389,6 +428,7 @@ impl EntityGraphics {
                 belt,
                 belt_frames_per_tick,
                 belt_frame_count,
+                belt_under,
                 render_layer,
                 colors,
                 inserter,
@@ -539,6 +579,12 @@ pub(crate) fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
             }
             if any {
                 return true;
+            }
+            // An underground belt's output picture, when asked for; else its entrance (below).
+            if sel.belt_output
+                && let Some(out_picture) = o.get("direction_out")
+            {
+                return resolve(out_picture, sel, out);
             }
             ALTERNATIVES.iter().filter_map(|k| o.get(*k)).any(|alt| resolve(alt, sel, out))
         }
@@ -1017,5 +1063,80 @@ mod tests {
         let v = json!({"filename":"r.png","width":10,"height":10,"direction_count":64,"line_length":8});
         let out = resolve_all(&v, Selector { orientation: Some(16384), ..Default::default() });
         assert_eq!((out[0].rect.x, out[0].rect.y), (0, 20));
+    }
+
+    /// An underground belt with an entrance (at y 0) and an output (at y 64) picture.
+    fn underground_proto() -> Value {
+        json!({
+            "type": "underground-belt",
+            "name": "underground",
+            "structure": {
+                "direction_in": {"filename": "ug.png", "width": 32, "height": 32, "x": 0, "y": 0},
+                "direction_out": {"filename": "ug.png", "width": 32, "height": 32, "x": 0, "y": 64}
+            }
+        })
+    }
+
+    #[test]
+    fn underground_output_picture_is_chosen_by_belt_output() {
+        let g = EntityGraphics::from_prototype(&underground_proto()).expect("an underground belt");
+        let mut entrance = Vec::new();
+        assert!(g.resolve(Selector::default(), &mut entrance));
+        assert_eq!((entrance[0].rect.x, entrance[0].rect.y), (0, 0));
+
+        let mut output = Vec::new();
+        assert!(g.resolve(Selector { belt_output: true, ..Default::default() }, &mut output));
+        assert_eq!((output[0].rect.x, output[0].rect.y), (0, 64));
+    }
+
+    /// A splitter with a four-way structure, a structure patch, and a belt animation set of 16
+    /// frames in one line (no `*_index` keys, so the straight north belt takes row 2).
+    fn splitter_proto() -> Value {
+        let pic = |y: u32| json!({"filename": "sp.png", "width": 32, "height": 32, "x": 0, "y": y});
+        json!({
+            "type": "splitter",
+            "name": "splitter",
+            "speed": 0.03125,
+            "animation_speed_coefficient": 32.0,
+            "structure": {"north": pic(0), "east": pic(0), "south": pic(0), "west": pic(0)},
+            "structure_patch": {"north": pic(96), "east": pic(96), "south": pic(96), "west": pic(96)},
+            "belt_animation_set": {"animation_set": {
+                "filename": "belt.png", "width": 64, "height": 64, "frame_count": 16, "line_length": 16
+            }}
+        })
+    }
+
+    #[test]
+    fn splitter_draws_its_structure_and_patch() {
+        let g = EntityGraphics::from_prototype(&splitter_proto()).expect("a splitter");
+        let mut out = Vec::new();
+        assert!(g.resolve(Selector::default(), &mut out));
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].rect.x, out[0].rect.y), (0, 0));
+        assert_eq!((out[1].rect.x, out[1].rect.y), (0, 96));
+        assert_eq!(g.render_layer, RenderLayer::Object);
+    }
+
+    #[test]
+    fn splitter_belt_under_runs_its_straight_belt() {
+        let g = EntityGraphics::from_prototype(&splitter_proto()).expect("a splitter");
+        let under = g.belt_under.expect("a belt under the splitter");
+        assert_eq!(under.frame_count, 16);
+        assert_eq!(under.frames_per_tick, 1.0);
+        let at = |frame: u32| {
+            let mut out = Vec::new();
+            assert!(under.resolve(0, frame, &mut out));
+            (out[0].rect.file.clone(), out[0].rect.x, out[0].rect.y)
+        };
+        assert_eq!(at(3), at(19));
+        assert_ne!(at(3), at(4));
+        // The row for a north belt: 2 rows of 16 frames in, so y is 2 * 64.
+        assert_eq!(at(0).2, 128);
+    }
+
+    #[test]
+    fn transport_belts_have_no_belt_under() {
+        let g = EntityGraphics::from_prototype(&belt_proto(Some(0.0625), Some(32.0))).expect("a belt");
+        assert!(g.belt_under.is_none());
     }
 }
