@@ -301,7 +301,7 @@ impl RenderLayer {
     fn default_for(kind: &str) -> Self {
         match kind {
             "resource" => Self::Resource,
-            "transport-belt" | "lane-splitter" => Self::TransportBelt,
+            "transport-belt" => Self::TransportBelt,
             // Their structures stand over the belt and its items; their belts are drawn separately.
             "underground-belt" | "splitter" | "lane-splitter" | "loader" | "loader-1x1" | "linked-belt" => Self::Object,
             "pipe"
