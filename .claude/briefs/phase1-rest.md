@@ -1763,10 +1763,9 @@ Follow the `u2d_*` pattern and BR1's (`u2d_status.lua`, its hooks, tests, `tools
 1. **One lane per item:** `BeltSim` keeps `where_uid: HashMap<u64, i64>` (uid → lane key), kept up to
    date wherever items are added, moved between lanes, or removed (reads, walls, hand-on, splitters,
    `remove`, catch-up). Applying a read of lane K removes every read uid from any other lane it is in
-   (via `where_uid`) before setting K's items. Test: an item moved by the simulation onto lane B,
-   then a read of lane A (behind B, read before the move) still listing it → the item is on A only.
-   Hmm, no: the read is the truth at its tick: test instead that after a read of B listing uid 7
-   while the simulation has uid 7 on A, uid 7 is on B only, and the drawn items have no duplicate uid.
+   (via `where_uid`) before setting K's items (the read is the game's truth at its tick). Test: the
+   simulation has uid 7 on lane A; a read of lane B lists uid 7 → uid 7 is on B only, and the drawn
+   items have no duplicate uid.
 2. `pub fn take_item(&mut self, belt_unit: u64, item: u32, near: [f64; 2]) -> bool`: an inserter
    picked `item` from that belt: remove, from the unit's lanes (keys `unit * 8 + 1 ..= unit * 8 + 8`
    that exist), the item with that id nearest to `near` (tiles; `lane_point / 256` of its position),
