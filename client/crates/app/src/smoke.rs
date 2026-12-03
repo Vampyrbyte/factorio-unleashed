@@ -67,18 +67,27 @@ pub struct DrawnPuff {
 #[derive(Default)]
 pub struct Smoke {
     puffs: Vec<Puff>,
-    /// Puffs owed per emitter id (fractional).
+    /// Puffs owed per emitter id (fractional), for the emitters seen lately.
     owed: HashMap<u64, f64>,
     tick: Option<u64>,
+    /// The current emitters' ids, sorted. Kept here to reuse its memory each tick.
+    ids: Vec<u64>,
 }
 
 impl Smoke {
-    /// Simulates to `tick`, emitting from `emitters` on every tick in between.
+    /// Simulates to `tick`, emitting from `emitters` on every tick in between. A tick further
+    /// than `MAX_CATCH_UP` behind the last one (a save load, a new session) clears the puffs
+    /// first; a smaller step back does nothing.
     pub fn advance_to(&mut self, tick: u64, emitters: &[Emitter], looks: &HashMap<String, SmokeLook>) {
         let Some(now) = self.tick else {
             self.tick = Some(tick);
             return;
         };
+        if tick + MAX_CATCH_UP < now {
+            self.clear();
+            self.tick = Some(tick);
+            return;
+        }
         if tick <= now {
             return;
         }
@@ -120,6 +129,13 @@ impl Smoke {
         self.puffs.len()
     }
 
+    /// Forgets every puff and every owed puff. The next `advance_to` starts afresh.
+    pub fn clear(&mut self) {
+        self.puffs.clear();
+        self.owed.clear();
+        self.tick = None;
+    }
+
     /// Simulates one tick, `n`: the puffs move and age, then the emitters spawn.
     fn step(&mut self, n: u64, emitters: &[Emitter], looks: &HashMap<String, SmokeLook>) {
         for p in &mut self.puffs {
@@ -136,13 +152,19 @@ impl Smoke {
         self.puffs.retain(|p| p.age < p.duration);
 
         // Only the emitters given now keep their owed puffs; the others are dropped.
-        let mut owed = HashMap::with_capacity(emitters.len());
+        self.ids.clear();
+        self.ids.extend(emitters.iter().map(|e| e.id));
+        self.ids.sort_unstable();
+        let ids = &self.ids;
+        self.owed.retain(|id, _| ids.binary_search(id).is_ok());
+
         for e in emitters {
             let Some(look) = looks.get(&*e.smoke) else {
+                self.owed.remove(&e.id);
                 continue;
             };
             // A new source starts at a random point in its cycle, so sources don't puff in step.
-            let mut due = self.owed.get(&e.id).copied().unwrap_or_else(|| random(e.id, 0, 1));
+            let mut due = *self.owed.entry(e.id).or_insert_with(|| random(e.id, 0, 1));
             due += e.frequency / 60.0;
             let mut k = 0;
             while due >= 1.0 && self.puffs.len() < MAX_PUFFS {
@@ -166,9 +188,12 @@ impl Smoke {
                 due -= 1.0;
                 k += 1;
             }
-            owed.insert(e.id, due);
+            if due >= 1.0 {
+                // The cap stopped the spawns: drop the rest, or the emitter would burst once there is room.
+                due = 0.999;
+            }
+            self.owed.insert(e.id, due);
         }
-        self.owed = owed;
     }
 }
 
@@ -334,6 +359,132 @@ mod tests {
         for i in 0..10_000u64 {
             let r = random(i, i.wrapping_mul(7), i.wrapping_mul(13));
             assert!((0.0..1.0).contains(&r), "random gave {r}");
+        }
+    }
+
+    #[test]
+    fn sources_start_at_random_points_in_their_cycle() {
+        // At 30 a second an emitter spawns every other tick; where it starts in that cycle is random.
+        let first_spawn = |id: u64| {
+            let mut smoke = Smoke::default();
+            let e = [emitter(id, 30.0)];
+            smoke.advance_to(0, &e, &looks());
+            for t in 1..=2 {
+                smoke.advance_to(t, &e, &looks());
+                if smoke.len() > 0 {
+                    return t;
+                }
+            }
+            panic!("no spawn by tick 2");
+        };
+        let firsts: Vec<u64> = (1..=16).map(first_spawn).collect();
+        assert!(firsts.contains(&1) && firsts.contains(&2), "first spawns {firsts:?}");
+    }
+
+    #[test]
+    fn a_removed_emitter_loses_its_owed_puffs() {
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, &[emitter(1, 30.0)], &looks());
+        smoke.advance_to(1, &[emitter(1, 30.0)], &looks());
+        assert!(smoke.owed.contains_key(&1));
+        smoke.advance_to(2, &[], &looks());
+        assert!(smoke.owed.is_empty());
+    }
+
+    #[test]
+    fn a_gap_simulates_only_the_last_catch_up_ticks() {
+        let mut smoke = Smoke::default();
+        let e = [emitter(1, 60.0)];
+        smoke.advance_to(0, &e, &looks());
+        smoke.advance_to(1000, &e, &looks());
+        assert!(smoke.puffs.iter().all(|p| p.age <= MAX_CATCH_UP as u32));
+        // One spawn a tick over the last 300 ticks; the 100 younger than their duration are alive.
+        assert_eq!(smoke.len(), 100);
+    }
+
+    #[test]
+    fn puffs_are_gone_at_their_duration() {
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, &[emitter(1, 60.0)], &looks());
+        smoke.advance_to(1, &[emitter(1, 60.0)], &looks());
+        smoke.advance_to(100, &[], &looks());
+        assert_eq!(smoke.len(), 1, "age 99 is still alive");
+        smoke.advance_to(101, &[], &looks());
+        assert_eq!(smoke.len(), 0, "age 100 is gone");
+    }
+
+    #[test]
+    fn frac_zero_is_the_previous_tick() {
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, &[emitter(1, 60.0)], &looks());
+        smoke.advance_to(1, &[emitter(1, 60.0)], &looks());
+        smoke.advance_to(11, &[], &looks());
+        let out = drawn(&smoke, 0.0);
+        assert_eq!(out.len(), 1);
+        let p = &out[0];
+        // Nine wind steps and nine ticks of rise: the state at age 9.
+        assert!((p.pos[0] - 0.045).abs() < 1e-9, "x {}", p.pos[0]);
+        assert!((p.pos[1] + 0.9).abs() < 1e-9, "y {}", p.pos[1]);
+        assert!((p.scale - 0.272).abs() < 1e-6, "scale {}", p.scale);
+        assert!((p.opacity - 0.9).abs() < 1e-9, "opacity {}", p.opacity);
+        assert!((p.progress - 9.0).abs() < 1e-9, "progress {}", p.progress);
+    }
+
+    #[test]
+    fn a_small_step_back_does_nothing() {
+        let mut smoke = Smoke::default();
+        let e = [emitter(1, 60.0)];
+        smoke.advance_to(400, &e, &looks());
+        smoke.advance_to(410, &e, &looks());
+        let before = smoke.len();
+        smoke.advance_to(200, &e, &looks());
+        assert_eq!(smoke.len(), before);
+        assert_eq!(smoke.tick, Some(410));
+    }
+
+    #[test]
+    fn a_big_step_back_starts_afresh() {
+        let mut smoke = Smoke::default();
+        let e = [emitter(1, 60.0)];
+        smoke.advance_to(1000, &e, &looks());
+        smoke.advance_to(1010, &e, &looks());
+        assert!(smoke.len() > 0);
+        smoke.advance_to(500, &e, &looks());
+        assert_eq!(smoke.tick, Some(500));
+        assert!(smoke.owed.is_empty());
+        assert_eq!(smoke.len(), 0);
+        smoke.advance_to(501, &e, &looks());
+        assert_eq!(smoke.len(), 1);
+    }
+
+    #[test]
+    fn clear_forgets_everything_and_the_tick() {
+        let mut smoke = Smoke::default();
+        let e = [emitter(1, 60.0)];
+        smoke.advance_to(0, &e, &looks());
+        smoke.advance_to(10, &e, &looks());
+        smoke.clear();
+        assert_eq!(smoke.len(), 0);
+        assert!(smoke.owed.is_empty());
+        assert_eq!(smoke.tick, None);
+        // The next call only sets the tick, as on a fresh Smoke.
+        smoke.advance_to(5, &e, &looks());
+        assert_eq!(smoke.len(), 0);
+    }
+
+    #[test]
+    fn a_capped_emitter_does_not_burst_when_there_is_room() {
+        let mut smoke = Smoke::default();
+        let big = emitter(2, 1.0e6);
+        let small = emitter(1, 600.0);
+        // The big emitter fills the cap on tick 1; its puffs all expire on tick 101.
+        smoke.advance_to(0, &[big.clone(), small.clone()], &looks());
+        smoke.advance_to(1, &[big, small.clone()], &looks());
+        for t in 2..=130 {
+            smoke.advance_to(t, std::slice::from_ref(&small), &looks());
+            // Spawns this tick are the puffs of age 0.
+            let spawned = smoke.puffs.iter().filter(|p| p.age == 0).count();
+            assert!(spawned <= 11, "tick {t} spawned {spawned}");
         }
     }
 }
