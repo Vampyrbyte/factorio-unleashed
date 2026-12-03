@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use glam::DVec2;
-use unleashed_assets::{BeltShape, SmokeSource};
+use unleashed_assets::{BeltShape, ModuleLook, SmokeSource};
 use unleashed_protocol::{BeltSimMsg, Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::{CHUNK_SIZE, World};
@@ -469,6 +469,17 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
+        // Module items' looks by item id, for the machines' slots (a slot names its module by id).
+        let module_items: HashMap<u32, ModuleLook> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.item_protos.iter().filter_map(|(&id, name)| Some((id, db.items.get(name)?.module.clone()?))).collect()
+            })
+            .unwrap_or_default();
+        // One machine's module looks, filled per entity (cleared each time, so it's reused).
+        let mut slot_looks: Vec<Option<ModuleLook>> = Vec::new();
         let belts = &self.belts;
         let machines = &mut self.machines;
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
@@ -504,6 +515,8 @@ impl Game {
             }
         }
         // `unit`: the entity's unit number, for its state (0 for movers and the player).
+        // `status` and `modules`: the bridge's machine status and the modules in its slots (None and
+        // none for movers and the player).
         let mut draw = |proto: u32,
                         unit: u64,
                         x: i64,
@@ -511,6 +524,8 @@ impl Game {
                         dir16: u8,
                         lit: Option<LitLamp>,
                         machine: Option<MachineLook>,
+                        status: Option<u8>,
+                        modules: &[Option<ModuleLook>],
                         boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
             let variation = position_variation(x, y);
@@ -529,8 +544,8 @@ impl Game {
                 frame: 0,
                 lit,
                 machine,
-                status: None,
-                modules: &[],
+                status,
+                modules,
                 orientation,
                 hand: None,
                 held_item: None,
@@ -598,7 +613,23 @@ impl Game {
                         }
                         _ => None,
                     };
-                    draw(e.proto, e.unit, e.x, e.y, dir, lit, machine, &mut self.boxes);
+                    // The bridge's status, and the module looks in the machine's slots (0 or an unknown id:
+                    // an empty slot). Movers and the player have none.
+                    let (status, modules): (Option<u8>, &[Option<ModuleLook>]) = if e.unit == 0 {
+                        (None, &[])
+                    } else {
+                        let status = w.statuses.get(&e.unit).copied();
+                        match w.modules.get(&e.unit) {
+                            Some(ids) => {
+                                slot_looks.clear();
+                                slot_looks
+                                    .extend(ids.iter().map(|id| module_items.get(id).filter(|_| *id != 0).cloned()));
+                                (status, &slot_looks)
+                            }
+                            None => (status, &[]),
+                        }
+                    };
+                    draw(e.proto, e.unit, e.x, e.y, dir, lit, machine, status, modules, &mut self.boxes);
                     // A working machine's smoke sources puff from its position.
                     if let Some(sources) = smoke_sources.get(&e.proto)
                         && e.unit != 0
@@ -612,7 +643,7 @@ impl Game {
         }
         for m in w.movers.values() {
             let dir16 = m.orientation.map_or(0, |o| ((o as f64 / 1000.0 * 16.0).round() as u32 % 16) as u8);
-            draw(m.proto, 0, m.x, m.y, dir16, None, None, &mut self.boxes);
+            draw(m.proto, 0, m.x, m.y, dir16, None, None, None, &[], &mut self.boxes);
         }
         // The controlled character, from `me` (it isn't among the movers).
         if let Some((unit, [x, y])) = w.player
@@ -620,7 +651,7 @@ impl Game {
         {
             let (x, y) = ((x * 256.0).round() as i64, (y * 256.0).round() as i64);
             match w.entity_protos.iter().find(|(_, p)| p.kind == "character") {
-                Some((&proto, _)) => draw(proto, 0, x, y, w.player_dir, None, None, &mut self.boxes),
+                Some((&proto, _)) => draw(proto, 0, x, y, w.player_dir, None, None, None, &[], &mut self.boxes),
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
             }
         }
@@ -660,12 +691,12 @@ pub fn belt_time(ticks: f64) -> (u64, f64) {
 /// An entity's smoke emitters: one per smoke source, at its position for the entity's direction.
 /// Each source's id is its entity's unit times 8 plus its index, so it is stable between frames.
 fn emitters_for(unit: u64, pos: [f64; 2], dir4: usize, sources: &[SmokeSource], out: &mut Vec<Emitter>) {
-    for (i, src) in sources.iter().enumerate() {
+    for (i, src) in sources.iter().take(8).enumerate() {
         let offset = src.positions[dir4];
         out.push(Emitter {
             id: unit * 8 + i as u64,
             at: [pos[0] + offset[0] as f64, pos[1] + offset[1] as f64],
-            smoke: Arc::from(src.name.as_str()),
+            smoke: Arc::clone(&src.name),
             frequency: src.frequency as f64,
             deviation: src.deviation.map(|d| d as f64),
             vertical_speed: src.vertical_speed as f64,
@@ -686,7 +717,7 @@ fn radar_orientation(ticks: f64, speed: f32) -> u16 {
 }
 
 /// Applies one `bs` message to the belt simulation: shapes first, then the removals, switches,
-/// reads, walls and drift checks. Holds, hints and packed checks are not used yet.
+/// reads, walls and drift checks, then holds, splitter hints and packed checks.
 fn apply_belt_sim(sim: &mut BeltSim, b: &BeltSimMsg) {
     for m in &b.meta {
         sim.set_shape(LaneShape {
@@ -714,6 +745,19 @@ fn apply_belt_sim(sim: &mut BeltSim, b: &BeltSimMsg) {
     }
     for c in &b.checks {
         sim.check(c.key, c.tick, Summary { count: c.count, front: c.front, back: c.back });
+    }
+    // After the reads, so a hold isn't cleared by a read in the same message.
+    for &(key, _) in &b.holds {
+        sim.set_hold(key);
+    }
+    for h in &b.hints {
+        sim.hint(h.unit, h.side, h.tick, h.out);
+    }
+    // A packed lane's ids belong with its drift check in the same message, read on that check's tick.
+    for &(key, front, back) in &b.packed {
+        if let Some(c) = b.checks.iter().find(|c| c.key == key) {
+            sim.check_packed(key, c.tick, front, back);
+        }
     }
 }
 
@@ -775,7 +819,7 @@ mod tests {
 
     fn source(name: &str, frequency: f32) -> SmokeSource {
         SmokeSource {
-            name: name.to_string(),
+            name: Arc::from(name),
             frequency,
             positions: [[1.0, 2.0], [-2.0, 1.0], [-1.0, -2.0], [2.0, -1.0]],
             deviation: [0.1, 0.2],

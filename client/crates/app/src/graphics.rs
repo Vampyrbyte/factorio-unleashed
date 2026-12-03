@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
 use anyhow::{Context, Result};
+use unleashed_assets::machines::STATUS_COUNT;
 use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
-    BeltShape, GraphicsDb, Install, Layer, LayerKind, RenderLayer, Selector, SpriteLoader, SpriteRect, Visualisation,
-    WorkingGraphics,
+    BeltShape, GraphicsDb, Install, Layer, LayerKind, ModuleLook, RenderLayer, Selector, SpriteLoader, SpriteRect,
+    Visualisation, WorkingGraphics,
 };
 use unleashed_render::{AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance};
 
@@ -512,7 +513,7 @@ impl Graphics {
             for v in &w.visualisations {
                 let Some(alpha) = visualisation_alpha(v, &m) else { continue };
                 let p = if v.constant_speed { m.ticks } else { m.progress };
-                let status = status_tint(w, &m);
+                let status = status_tint(w, &m, e.status);
                 for layer in &v.layers[d] {
                     let tint: [f32; 4] = std::array::from_fn(|c| {
                         let t = if v.status { layer.tint[c] * status[c] } else { layer.tint[c] };
@@ -558,6 +559,40 @@ impl Graphics {
                     self.push_layer(&light.picture.rect, centre, [light.size, light.size], 0.0, i, key, out);
                     k += 1;
                 }
+            }
+        }
+        // Module slots: the modules' pictures (or an empty slot's), over the machine. Lights only
+        // at night, like the others.
+        if let Some(w) = working.as_ref().filter(|w| !w.modules.is_empty()) {
+            let mut k = layers.len() as u16 + 200;
+            for (layer, tint, part_layer) in module_layers(w, e.modules) {
+                if layer.kind == LayerKind::Light && !self.night {
+                    continue;
+                }
+                let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
+                let tint: [f32; 4] = std::array::from_fn(|c| layer.tint[c] * tint[c]);
+                let render = part_layer.unwrap_or(render_layer);
+                let size = layer.size_tiles();
+                match layer.kind {
+                    LayerKind::Shadow => {
+                        self.push_frame(&layer, progress, centre, size, tint, (SHADOW_PASS, render, e.y, e.x, k), out);
+                    }
+                    LayerKind::Light => {
+                        self.push_frame(&layer, progress, centre, size, tint, (LIGHT_PASS, render, e.y, e.x, k), out);
+                    }
+                    LayerKind::Glow => {
+                        self.push_frame(&layer, progress, centre, size, tint, (pass(false), render, e.y, e.x, k), out);
+                        k += 1;
+                        if self.night {
+                            let key = (LIGHT_PASS, render, e.y, e.x, k);
+                            self.push_frame(&layer, progress, centre, size, tint, key, out);
+                        }
+                    }
+                    LayerKind::Normal => {
+                        self.push_frame(&layer, progress, centre, size, tint, (pass(false), render, e.y, e.x, k), out);
+                    }
+                }
+                k += 1;
             }
         }
         drawn || layers.iter().any(|l| matches!(self.regions.get(&l.rect), Some(Region::Requested)))
@@ -611,7 +646,8 @@ impl Graphics {
             let centre = (p.pos[0] + layer.shift[0] as f64 * p.scale, p.pos[1] + layer.shift[1] as f64 * p.scale);
             let [r, g, b, a] = look.colour;
             let tint = [r, g, b, a * p.opacity as f32];
-            let key = (2, RenderLayer::AirObject, (p.pos[1] * 256.0) as i64, (p.pos[0] * 256.0) as i64, 0);
+            let key =
+                (2, RenderLayer::AirObject, (p.pos[1] * 256.0).floor() as i64, (p.pos[0] * 256.0).floor() as i64, 0);
             self.push_frame(layer, p.progress, centre, size, tint, key, out);
         }
         self.db = Some(db);
@@ -653,9 +689,43 @@ fn visualisation_alpha(v: &Visualisation, m: &MachineLook) -> Option<f32> {
     }
 }
 
-/// The status light's tint: the working tint while the machine works, else the idle one.
-fn status_tint(w: &WorkingGraphics, m: &MachineLook) -> [f32; 4] {
-    if m.working() { w.status_working } else { w.status_idle }
+/// The status light's tint: the colour of the bridge's status when the prototype has one, else
+/// the working tint while the machine works, else the idle one.
+fn status_tint(w: &WorkingGraphics, m: &MachineLook, status: Option<u8>) -> [f32; 4] {
+    let own = status.map(usize::from).filter(|&c| c < STATUS_COUNT).and_then(|c| w.status_colours[c]);
+    match own {
+        Some(colour) => colour,
+        None if m.working() => w.status_working,
+        None => w.status_idle,
+    }
+}
+
+/// The layers to draw in a machine's module slots, each with its tint and render layer (None:
+/// the entity's own). Slot `i` takes its module's picture from the first set whose `art_style`
+/// matches the module's (else the first set); an empty slot takes the first set with
+/// `use_for_empty_slots`, and is skipped when there's none.
+fn module_layers(w: &WorkingGraphics, modules: &[Option<ModuleLook>]) -> Vec<(Layer, [f32; 4], Option<RenderLayer>)> {
+    let slots = w.modules.iter().map(|s| s.slots.len()).max().unwrap_or(0);
+    let mut out = Vec::new();
+    for i in 0..slots {
+        let module = modules.get(i).cloned().flatten();
+        let set = match &module {
+            Some(m) => w.modules.iter().find(|s| s.art_style == m.art_style).or(w.modules.first()),
+            None => w.modules.iter().find(|s| s.use_for_empty_slots),
+        };
+        let Some(set) = set else { continue };
+        let Some(parts) = set.slots.get(i) else { continue };
+        let tier = module.as_ref().map(|m| m.tier);
+        for part in parts {
+            let Some(layers) = part.pick(tier, set.tier_offset, set.use_for_empty_slots) else { continue };
+            let tint = match (&module, part.tint) {
+                (Some(m), Some(t)) => m.tints.get(usize::from(t)).copied().unwrap_or([1.0; 4]),
+                _ => [1.0; 4],
+            };
+            out.extend(layers.iter().map(|l| (l.clone(), tint, part.render_layer)));
+        }
+    }
+    out
 }
 
 /// A stable per-position variation until the bridge sends the game's own (`graphics_variation`).
@@ -667,6 +737,8 @@ pub fn position_variation(x: i64, y: i64) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use unleashed_assets::machines::{ModulePart, ModuleVisuals};
+
     use super::*;
 
     fn working_graphics() -> WorkingGraphics {
@@ -753,8 +825,92 @@ mod tests {
     #[test]
     fn status_tint_is_working_or_idle() {
         let w = working_graphics();
-        assert_eq!(status_tint(&w, &look(1, 1.0)), w.status_working);
-        assert_eq!(status_tint(&w, &look(0, 0.0)), w.status_idle);
-        assert_eq!(status_tint(&w, &look(2, 1.0)), w.status_working);
+        assert_eq!(status_tint(&w, &look(1, 1.0), None), w.status_working);
+        assert_eq!(status_tint(&w, &look(0, 0.0), None), w.status_idle);
+        assert_eq!(status_tint(&w, &look(2, 1.0), None), w.status_working);
+    }
+
+    #[test]
+    fn status_tint_takes_the_bridge_status_colour_when_there_is_one() {
+        let mut w = working_graphics();
+        w.status_colours[2] = Some([0.0; 4]);
+        assert_eq!(status_tint(&w, &look(1, 1.0), Some(2)), [0.0; 4]);
+        // No colour for status 1: the idle tint, as the machine isn't working.
+        assert_eq!(status_tint(&w, &look(0, 0.0), Some(1)), w.status_idle);
+        // A status code past the table is ignored.
+        assert_eq!(status_tint(&w, &look(1, 1.0), Some(200)), w.status_working);
+    }
+
+    /// A layer whose picture is `w` pixels wide, to tell layers apart in tests.
+    fn layer_w(w: u32) -> Layer {
+        let mut l = layer(false);
+        l.rect.w = w;
+        l
+    }
+
+    /// A module part with `n` variations, variation `k` drawn as a layer `100 * (k + 1)` wide.
+    fn part(has_empty_slot: bool, tint: Option<u8>, n: u32) -> ModulePart {
+        ModulePart {
+            has_empty_slot,
+            tint,
+            render_layer: None,
+            variations: (0..n).map(|k| vec![layer_w(100 * (k + 1))]).collect(),
+        }
+    }
+
+    /// Working graphics with one module set of one slot, the given parts and settings.
+    fn module_graphics(style: &str, use_for_empty: bool, parts: Vec<ModulePart>) -> WorkingGraphics {
+        let mut w = working_graphics();
+        w.modules = vec![ModuleVisuals {
+            art_style: style.to_string(),
+            use_for_empty_slots: use_for_empty,
+            tier_offset: 0,
+            slots: vec![parts],
+        }];
+        w
+    }
+
+    fn tier_two(style: &str) -> ModuleLook {
+        ModuleLook { tier: 2, art_style: style.to_string(), tints: [[0.5, 0.5, 1.0, 1.0]; 4] }
+    }
+
+    #[test]
+    fn module_layers_pick_the_tier_and_tint_per_part() {
+        let w = module_graphics("std", false, vec![part(true, None, 4), part(false, Some(0), 3)]);
+        let layers = module_layers(&w, &[Some(tier_two("std"))]);
+        assert_eq!(layers.len(), 2);
+        // Part A: the empty-slot picture comes first, so tier 2 is variation 2; untinted.
+        assert_eq!(layers[0].0.rect.w, 300);
+        assert_eq!(layers[0].1, [1.0; 4]);
+        // Part B: tier 2 is variation 1, tinted by the module's primary colour.
+        assert_eq!(layers[1].0.rect.w, 200);
+        assert_eq!(layers[1].1, [0.5, 0.5, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn module_layers_empty_slot_uses_tier_zero_when_asked() {
+        let w = module_graphics("std", true, vec![part(true, None, 4), part(false, Some(0), 3)]);
+        let layers = module_layers(&w, &[None]);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].0.rect.w, 100);
+    }
+
+    #[test]
+    fn module_layers_skip_an_empty_slot_without_use_for_empty_slots() {
+        let w = module_graphics("std", false, vec![part(true, None, 4)]);
+        assert!(module_layers(&w, &[None]).is_empty());
+    }
+
+    #[test]
+    fn module_layers_pick_the_set_by_art_style() {
+        let mut w = module_graphics("std", false, vec![part(false, None, 2)]);
+        // The second set has an empty-slot picture first, so its tier 2 is variation 2 (width 300).
+        let mut other = module_graphics("alt", false, vec![part(true, None, 3)]).modules;
+        w.modules.append(&mut other);
+        let layers = module_layers(&w, &[Some(tier_two("alt"))]);
+        assert_eq!(layers[0].0.rect.w, 300);
+        // An unknown style falls back to the first set (tier 2 is variation 1, width 200).
+        let layers = module_layers(&w, &[Some(tier_two("other"))]);
+        assert_eq!(layers[0].0.rect.w, 200);
     }
 }
