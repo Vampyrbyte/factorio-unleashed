@@ -1928,3 +1928,96 @@ e.g. duplicate emitters, `advance_to` ticks in the wrong unit or called more tha
 the drawn size (sprite scale, frame rect vs the 152x120 frame, `scale` use), the boiler's smoke source
 (its `energy_source.smoke` / position / which smoke). Fix, keep it plausible and simple. Tests for
 each cause found. Report measurements before and after, with a capture after the fix.
+
+# Wave 6: fixes from the third live check (2026-12-03 late)
+
+The user's `look.py` run (~/.cache/factorio-unleashed/look/20261203-230141/results.md) passed `natural`
+and failed the other two. Their words:
+- machines: "smoke is still too fast, originates in the wrong location, to the left of proper. Radar
+  flickerd when loading in"
+- logistics: "inserter arms on north or south facing inserters don't meet the centre of the inserter,
+  but are too high up. Real games inserter hands also pull and stretch slightly instead of moving in a
+  circular motion entirely. A couple of pixels of belt are visible on the wrong side of an underground"
+
+Same rules as before: own worktree `~/repos/fu-wt/w6-<x>` on branch `phase1-<x>` (from `phase1`), own
+cargo target dir (`<worktree>/target-own`, deleted at the end), fmt, clippy with no warnings (read the
+whole output), tests, commit on the branch. Capture runs share one Factorio instance: wrap every
+capture.py / harness.py run in `flock ~/.cache/factorio-unleashed/capture.lock ...` and pass
+`--client <worktree>/target-own/{debug,release}/unleashed`. Follow `.claude/agents/factorio-tester.md`
+for setup (VRAM check, llvmpipe fallback, DP-2). Last harness pictures (before wave 6):
+`~/.cache/factorio-unleashed/harness/20261203-224842/<case>/` (game.png, ours.png, compare.png).
+Temporary debug logging is fine while measuring; remove it before committing. Aim for plausible,
+not pixel perfect; simple rules over research. Never copy Factorio's code or shaders into the repo.
+
+## SM7 (investigation, needs the capture instance): smoke too fast, starts left of the chimney
+
+History: SM5/SM6 (commits 7a85877, 74ff63a) tuned the rise against single still frames; a still frame
+can't show speed. Measure motion instead: take a short sequence of game frames and of ours at the
+same view (e.g. capture.py `--game-only` several times a known number of ticks apart, or the harness'
+machines case at two ticks; read capture.py for a way to set the tick, add a small option if needed,
+in its own commit), track individual puffs over the stone furnace, steel furnace and boiler, and
+report for game vs ours: rise speed (tiles/s) near the chimney and 2 tiles up, sideways drift speed,
+the smoke animation's frame rate (frames/s), the puff spawn interval, and where the column starts
+(x, y in tiles relative to the entity centre). The user says "too fast": find which of these differs
+(it may be the animation playing too fast, not the movement). "To the left": compare the start x;
+suspects are the direction index into `positions` (`game.rs` `emitters_for`, `crate::belts::dir4`),
+the source's `position` vs `north_position`, the drawn sprite's `shift`, or wind drift applied from
+age 0. **Files:** `client/crates/app/src/smoke.rs`, `client/crates/app/src/game.rs` (emitters_for),
+`client/crates/assets/src/smoke.rs`, the smoke drawing in `client/crates/app/src/graphics.rs`.
+Fix each cause found, with a unit test each. Report the measurements before and after, with a
+capture (game | ours crop) after the fix.
+
+## IN1 (investigation, needs the capture instance): inserter arms on north/south inserters, hand path
+
+Two faults (logistics scene has inserters facing every way; `inserters` harness case at zoom 2 too):
+1. North/south inserters: the arm doesn't meet the platform's centre and sits too high. Measure in
+   game vs ours (zoom 2) where the base piece starts on screen relative to the entity centre for each
+   of the 4 directions, and the elbow height. Code: `client/crates/app/src/graphics.rs` (`elbow`,
+   `arm_points`, `ARM_BASE_HEIGHT`, `ARM_HAND_HEIGHT`, `ARM_PIECE_SHARE`, the arm in `place`).
+2. Hand path: ours turns at `rotation_speed` and changes its distance at `extension_speed`
+   independently (`client/crates/app/src/inserters.rs` `hand`), so a pickup→drop swing is almost a
+   circle. The user sees the game's hand pull in and stretch out during the swing. Get ground truth:
+   log the game's hand position every tick for a few swings of one inserter (`LuaEntity`
+   `held_stack_position` for inserters, via the capture mod's control.lua or an RCON /c command;
+   read the capture tools for how they talk to the game), then compare its path (distance from the
+   base against angle, and against time) with ours. Change `hand` to a simple rule that matches
+   (e.g. distance as a function of swing progress), keeping the tick timing of picks and drops.
+Tests: pinned numbers from the measured path (distance at the swing's start, middle, end, within
+10%); for each direction the arm's base point is where the measurement says. Report before/after
+measurements and a zoom-2 capture crop.
+
+## UG1 (needs the capture instance): belt pixels on the wrong side of an underground
+
+A few pixels of belt show on the closed (hood) side of an underground belt. We draw a full straight
+belt piece under every splitter/underground tile (`client/crates/app/src/graphics.rs` `place`, the
+`under` loop; `BeltUnder` in `client/crates/assets/src/graphics.rs`). Look at the game's underground
+at zoom 2 or 4 (logistics scene's underground pair; `capture.py --zoom 4`) next to ours, find which
+side and how far ours pokes out, and fix it the simplest plausible way (e.g. for undergrounds only,
+draw the belt piece only on the open half of the tile: the entrance's back half, the exit's front
+half, by cutting the frame rect in half along the belt, or use the set's `starting_*`/`ending_*`
+rows if the game's picture shows a half belt there). Splitters keep the full piece. Tests: an east
+entrance and an east exit give the expected rect and centre; a splitter's piece is unchanged.
+Report a before/after zoom-4 crop.
+
+## RF1: radar (and belts) flicker while their frames load
+
+Sprites load lazily: `push_layer` (`client/crates/app/src/graphics.rs`) requests a rect the first
+time it's needed and draws nothing until it's back. A radar resolves a different layer per
+orientation (`Selector.orientation`) and a belt per frame, so while frames load the entity's pictures
+come and go, and when none is drawn `game.rs` draws a placeholder box (`entity_box`, after `place`
+returns false). Fix: keep the last rect drawn for each entity layer and draw it while the new one
+loads.
+1. In `Graphics` add `last_drawn: HashMap<(i64, i64, u16), SpriteRect>` keyed by the entity's
+   `(e.x, e.y, i)`, `i` the layer's index in `layers` (as in the main layers loop of `place`).
+2. Change `push_frame` to return `Option<&SpriteRect>`-free form: add a parameter
+   `last: Option<(i64, i64, u16)>`. When the frame (or its layer.rect fallback) is pushed, store the
+   rect pushed under `last` (if Some). When neither is ready and `last` is Some and a stored rect for
+   it is Ready, push that one instead (same centre, size, tint, key) and return true. Other callers
+   pass None.
+3. In `place`'s main layers loop pass `Some((e.x, e.y, i as u16))`.
+4. Keep the map bounded: when it holds more than 100_000 entries, clear it.
+Tests (in graphics.rs tests, with a fake region map if the existing tests have one; otherwise factor
+the choice into a pure function
+`fn pick_rect<'a>(now: &'a SpriteRect, fallback: &'a SpriteRect, last: Option<&'a SpriteRect>, ready: impl Fn(&SpriteRect) -> bool) -> Option<&'a SpriteRect>`
+and test that): now ready → now; now not ready, fallback ready → fallback; neither ready, last
+ready → last; nothing ready → None.
