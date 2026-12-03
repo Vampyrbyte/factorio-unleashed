@@ -83,6 +83,28 @@ fn elbow(base: (f64, f64), base_h: f64, hand: (f64, f64), hand_h: f64, l1: f64, 
     (base.0 + dir.0 * along, base.1 + dir.1 * along - height)
 }
 
+/// Each arm piece's length as a share of the inserter's reach: the elbow then rises a little at full reach.
+const ARM_PIECE_SHARE: f64 = 0.55;
+
+/// The screen points of an arm: the base piece runs from `base` to `elbow`, the hand piece from `elbow`
+/// to `hand`. The base is raised `base_h` and the hand `hand_h` (as in `elbow`); `reach` is the
+/// inserter's longest pickup or drop distance, in tiles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ArmPoints {
+    base: (f64, f64),
+    elbow: (f64, f64),
+    hand: (f64, f64),
+}
+
+fn arm_points(base: (f64, f64), base_h: f64, hand: (f64, f64), hand_h: f64, reach: f64) -> ArmPoints {
+    let piece = ARM_PIECE_SHARE * reach;
+    ArmPoints {
+        base: (base.0, base.1 - base_h),
+        elbow: elbow(base, base_h, hand, hand_h, piece, piece),
+        hand: (hand.0, hand.1 - hand_h),
+    }
+}
+
 /// A straight arm piece from `from` to `to` (screen points): its midpoint, its length and its turn
 /// (the pictures point up; turned clockwise to point from `from` to `to`).
 fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
@@ -445,6 +467,10 @@ impl Graphics {
             b.resolve(e.dir16, e.frame, &mut under);
         }
         let progress = e.machine.map_or(0.0, |m| m.progress);
+        // An inserter's reach: its longest pickup or drop distance, in tiles (turning doesn't change it).
+        let reach = arm
+            .as_ref()
+            .map_or(0.0, |a| [a.pickup, a.drop].iter().map(|p| (p[0] as f64).hypot(p[1] as f64)).fold(0.0, f64::max));
         let d = crate::belts::dir4(e.dir16) as usize;
         // A state's own pictures replace the main ones (and their night light) while it lasts.
         let replaced = match (&working, e.machine) {
@@ -523,10 +549,8 @@ impl Graphics {
                 let (base, elbow, hand) = if shadow {
                     ((ex, ey), None, (hx, hy))
                 } else {
-                    let l1 = arm.hand_base.size_tiles()[1] as f64;
-                    let l2 = hand_layer.map_or(0.0, |l| l.size_tiles()[1] as f64);
-                    let elbow = elbow((ex, ey), ARM_BASE_HEIGHT, (hx, hy), ARM_HAND_HEIGHT, l1, l2);
-                    ((ex, ey - ARM_BASE_HEIGHT), Some(elbow), (hx, hy - ARM_HAND_HEIGHT))
+                    let p = arm_points((ex, ey), ARM_BASE_HEIGHT, (hx, hy), ARM_HAND_HEIGHT, reach);
+                    (p.base, Some(p.elbow), p.hand)
                 };
                 if let Some(l) = arm_layer {
                     // The base's picture runs from the base to the elbow (or to the hand, when straight).
@@ -535,16 +559,22 @@ impl Graphics {
                     self.push_layer(&l.rect, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
                 }
                 if let Some(l) = hand_layer {
-                    // The hand picture's tip is at the hand; the rest hangs back along the forearm.
-                    let from = elbow.unwrap_or(base);
-                    let (vx, vy) = (hand.0 - from.0, hand.1 - from.1);
-                    let length = (vx * vx + vy * vy).sqrt().max(1e-6);
-                    // The pictures point up; turned clockwise to point from the elbow to the hand.
-                    let rotation = vx.atan2(-vy) as f32;
-                    let back = l.size_tiles()[1] as f64 / 2.0 / length;
-                    let centre = (hand.0 - vx * back, hand.1 - vy * back);
                     let key = (pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16 + 1);
-                    self.push_layer(&l.rect, centre, l.size_tiles(), rotation, l.tint, key, out);
+                    if shadow {
+                        // The shadow's hand keeps its own length: its tip is at the hand and the rest hangs back.
+                        let (vx, vy) = (hand.0 - base.0, hand.1 - base.1);
+                        let length = (vx * vx + vy * vy).sqrt().max(1e-6);
+                        // The pictures point up; turned clockwise to point from the base to the hand.
+                        let rotation = vx.atan2(-vy) as f32;
+                        let back = l.size_tiles()[1] as f64 / 2.0 / length;
+                        let centre = (hand.0 - vx * back, hand.1 - vy * back);
+                        self.push_layer(&l.rect, centre, l.size_tiles(), rotation, l.tint, key, out);
+                    } else {
+                        // The hand picture runs from the elbow to the hand, stretched to that length like the
+                        // base piece, so the two meet at the elbow.
+                        let (mid, length, rotation) = segment(elbow.unwrap_or(base), hand);
+                        self.push_layer(&l.rect, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
+                    }
                 }
                 // The item in the hand, over the arm (the shadow doesn't get it).
                 if let (false, Some(name)) = (shadow, e.held_item) {
@@ -1135,6 +1165,48 @@ mod tests {
     fn elbow_with_hand_on_the_base_is_the_base() {
         // The hand is on the base (no direction to bend in): the elbow stays at the base, not NaN.
         assert!(near_point(elbow((1.0, 1.0), 0.0, (1.0, 1.0), 0.0, 1.0, 1.0), (1.0, 1.0)));
+    }
+
+    #[test]
+    fn arm_elbow_rises_a_little_at_full_reach() {
+        // A hand 1.2 tiles out, the inserter's reach: the elbow is 0.25 to 0.45 tiles above the ground.
+        let p = arm_points((0.0, 0.0), 0.2, (1.2, 0.0), 0.0, 1.2);
+        let rise = -p.elbow.1;
+        assert!((0.25..=0.45).contains(&rise), "rise {rise}");
+    }
+
+    /// The two ends of a piece made by `segment`, from its midpoint, length and turn.
+    fn piece_ends(piece: ((f64, f64), f32, f32)) -> ((f64, f64), (f64, f64)) {
+        let (mid, length, rotation) = piece;
+        let (half_x, half_y) =
+            (length as f64 / 2.0 * (rotation as f64).sin(), -length as f64 / 2.0 * (rotation as f64).cos());
+        ((mid.0 - half_x, mid.1 - half_y), (mid.0 + half_x, mid.1 + half_y))
+    }
+
+    #[test]
+    fn arm_pieces_meet_at_the_elbow_in_every_direction() {
+        // Pickup and drop for each direction, the north-facing offsets turned clockwise (north, east, south,
+        // west). The hand is at the pickup, the drop and half way between.
+        let turns = [
+            ((0.0, -1.0), (0.0, 1.0)),
+            ((1.0, 0.0), (-1.0, 0.0)),
+            ((0.0, 1.0), (0.0, -1.0)),
+            ((-1.0, 0.0), (1.0, 0.0)),
+        ];
+        let base = (2.0, 3.0);
+        for (pickup, drop) in turns {
+            for hand_offset in [pickup, drop, (pickup.0 / 2.0 + drop.0 / 2.0, pickup.1 / 2.0 + drop.1 / 2.0)] {
+                let hand = (base.0 + hand_offset.0, base.1 + hand_offset.1);
+                let p = arm_points(base, 0.2, hand, 0.0, 1.2);
+                let (base_start, base_end) = piece_ends(segment(p.base, p.elbow));
+                let (hand_start, hand_end) = piece_ends(segment(p.elbow, p.hand));
+                // The pieces store their lengths and turns as f32, so allow for that rounding.
+                let same = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5;
+                assert!(same(base_start, p.base), "base {base_start:?}");
+                assert!(same(base_end, hand_start), "elbow {base_end:?} {hand_start:?}");
+                assert!(same(hand_end, p.hand), "hand {hand_end:?}");
+            }
+        }
     }
 
     #[test]
