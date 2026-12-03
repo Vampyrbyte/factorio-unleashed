@@ -682,7 +682,41 @@ local function goto_view(msg)
   return { t = "goto_done", id = msg.id }
 end
 
-local HANDLERS = { shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime }
+-- A burst of screenshots on set ticks, to see motion (smoke):
+--   {"t":"burst", "id":N, "count":C, "every":K, + the shot fields, "path":"capture/NAME-%d.png"}
+-- takes C screenshots, one every K ticks starting now, %d replaced by 0..C-1. The reply is
+-- {"t":"burst_queued", "id":N, "tick":T}; the ticks the shots were taken at are in script-output/<dir>/ticks.txt.
+local function burst(msg)
+  local path = tostring(msg.path or "capture/burst-%d.png")
+  if path:find("%.%.") or not path:find("%%d") then
+    return { t = "shot_error", id = msg.id, error = "bad path" }
+  end
+  storage.burst = { msg = msg, left = tonumber(msg.count) or 1, done = 0, every = math.max(1, tonumber(msg.every) or 1),
+    next = game.tick, ticks = {} }
+  return { t = "burst_queued", id = msg.id, tick = game.tick }
+end
+
+local function burst_tick()
+  local b = storage.burst
+  if not b or game.tick < b.next then return end
+  local m = {}
+  for k, v in pairs(b.msg) do m[k] = v end
+  m.path = b.msg.path:gsub("%%d", tostring(b.done))
+  local r = shot(m)
+  if r.t ~= "shot_error" then
+    b.ticks[#b.ticks + 1] = game.tick
+    b.done, b.left, b.next = b.done + 1, b.left - 1, game.tick + b.every
+  else
+    b.left = 0
+  end
+  if b.left <= 0 then
+    local dir = b.msg.path:match("^(.*)/") or "capture"
+    helpers.write_file(dir .. "/ticks.txt", table.concat(b.ticks, "\n") .. "\n", false)
+    storage.burst = nil
+  end
+end
+
+local HANDLERS = { burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime }
 
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)
@@ -699,6 +733,7 @@ end)
 
 -- Without the bridge nobody reads the socket: read it here then.
 script.on_event(defines.events.on_tick, function()
+  burst_tick()
   if not script.active_mods["unleashed-bridge"] then
     pcall(helpers.recv_udp)
   end

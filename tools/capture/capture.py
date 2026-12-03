@@ -79,6 +79,9 @@ def parse_args():
     ap.add_argument("--name", default="view", help="capture name (output folder name)")
     ap.add_argument("--out", type=Path, help="output folder (default ~/.cache/factorio-unleashed/captures/NAME)")
     ap.add_argument("--game-only", action="store_true", help="only the game's screenshot: no client, no diff")
+    ap.add_argument("--burst", type=int, metavar="N",
+                    help="with --game-only: N game screenshots, one every --every ticks (frame-N.png and ticks.txt in the output)")
+    ap.add_argument("--every", type=int, default=6, help="ticks between --burst screenshots (default 6)")
     ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
@@ -314,6 +317,34 @@ def take_screenshot(args, name, at, zoom, size, water_tick=0, daytime=0):
     sys.exit(f"the screenshot never appeared at {target}")
 
 
+def take_burst(args, out):
+    """N game screenshots of a view, --every ticks apart, into out/frame-K.png; the ticks go in out/ticks.txt."""
+    x, y = (float(v) for v in args.at.split(","))
+    w, h = (int(v) for v in args.size.split("x"))
+    folder = INSTANCE / "write" / "script-output" / "capture" / args.name
+    shutil.rmtree(folder, ignore_errors=True)
+    rel = f"capture/{args.name}/frame-%d.png"
+    reply = request(args, {"t": "burst", "x": x, "y": y, "zoom": args.zoom, "w": w, "h": h, "path": rel,
+                           "count": args.burst, "every": args.every, "daytime": args.daytime or 0},
+                    ("burst_queued", "shot_error"))
+    if reply["t"] == "shot_error":
+        sys.exit(f"the burst failed: {reply.get('error')}")
+    deadline = time.time() + args.timeout + args.burst * 5
+    while time.time() < deadline:
+        last = folder / f"frame-{args.burst - 1}.png"
+        if (folder / "ticks.txt").exists() and last.exists():
+            data = last.read_bytes()
+            if data.endswith(b"IEND\xaeB`\x82"):
+                break
+        time.sleep(0.5)
+    else:
+        sys.exit("the burst never finished")
+    time.sleep(1)
+    for f in folder.iterdir():
+        shutil.copyfile(f, out / f.name)
+    log(f"{args.burst} frames in {out}")
+
+
 def main():
     args = parse_args()
     out = args.out or CACHE / "captures" / args.name
@@ -327,6 +358,11 @@ def main():
             run_client(args, out / "ours.png", args.at, args.zoom, args.size, args.daytime)
         else:
             time.sleep(3)  # let the game settle after loading
+        if args.burst:
+            if not args.game_only:
+                sys.exit("--burst needs --game-only")
+            take_burst(args, out)
+            return
         shot, tick = take_screenshot(args, args.name, args.at, args.zoom, args.size, args.water_tick,
                                      args.daytime or 0)
         shutil.copyfile(shot, out / "game.png")
