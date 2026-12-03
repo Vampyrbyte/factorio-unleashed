@@ -2020,3 +2020,28 @@ the choice into a pure function
 `fn pick_rect<'a>(now: &'a SpriteRect, fallback: &'a SpriteRect, last: Option<&'a SpriteRect>, ready: impl Fn(&SpriteRect) -> bool) -> Option<&'a SpriteRect>`
 and test that): now ready → now; now not ready, fallback ready → fallback; neither ready, last
 ready → last; nothing ready → None.
+
+# Wave 7 (after the user's 4th look.py, 2026-12-03: all pass; two notes)
+
+Inserter legs over belts: fixed directly on `phase1b` (f9456c6, the platform on the floor layer).
+
+## SM8 (investigation, needs the capture instance): the plume spreads less than the game's
+
+The user: "smoke is now a similar rate, but the plume is less spread than it should be." The game's
+boiler (and furnace) plume is wide and blotchy; ours is a steady, narrow column. Rate and start point
+are right now (SM7): don't change the spawn interval or the source position.
+
+Our puffs already use the trivial-smoke prototype's `start_scale`/`end_scale`/`spread`/`fade_*` and the
+source's `deviation`, `vertical_speed(_deviation)`, `starting_frame_deviation`
+(`client/crates/app/src/smoke.rs`, `client/crates/assets/src/smoke.rs`, the smoke drawing in
+`client/crates/app/src/graphics.rs`, `emitters_for` in `client/crates/app/src/game.rs`). Find what the
+game does that we don't. Measure with burst captures (`capture.py --burst/--every`, as SM7 did) of the
+`machines` case (boiler, stone and steel furnace), game and ours: the plume's width at 1, 2 and 4 tiles
+above the chimney, a single puff's drawn size against its age, its opacity against its age, and
+sideways spread of puff centres. Then read the dump's smoke source and trivial-smoke fields we ignore
+(e.g. `starting_vertical_speed`, `starting_vertical_speed_deviation`, `east/west` positions,
+`movement_slow_down_factor`, `affected_by_wind`, `cyclic`, `render_layer`, `color`, `duration`,
+`animation` scale, the source `height`/`height_deviation`, and `frequency`) and check the scale maths
+(is `end_scale` reached at `spread` ticks or at the end of `duration`? is `scale` multiplied with the
+animation's own `scale`?). Fix each cause found with the simplest plausible rule, a unit test each.
+Report the measurements before and after, with a capture crop (game | ours) after the fix.
