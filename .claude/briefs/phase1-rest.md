@@ -1,0 +1,1081 @@
+# Phase 1, the rest: task briefs
+
+Everything Phase 1 still needs (PLAN.md, "Phase 1: the rest"). Branch `phase1` (from `main`) has the
+scaffold every brief builds on (commit 0cb6b84):
+- `client/crates/assets/src/graphics.rs`: `RenderLayer::Decorative` (after `Resource`; `decorative`,
+  `ground-patch*` and the `optimized-decorative` type map to it) and `RenderLayer::Item` (after
+  `TransportBeltEndings`; `item`), and
+  `pub(crate) fn resolve_variation(v: &Value, variation: u32, out: &mut Vec<Layer>) -> bool`: the
+  layers of one variation of any picture (a sheet with `variation_count`, a list of variations, or
+  anything `resolve` takes). It carries `#[allow(dead_code)]` until A1 uses it.
+- `client/crates/app/src/belt_sim.rs` and `client/crates/app/src/inserters.rs`: empty modules
+  (`#![allow(dead_code)]`), declared in `main.rs`.
+
+**What was decided (with the user, 2026-12-03):**
+- **Items on belts come from the client's own belt simulation** (`bs`, hello `bs: 1`): lanes and items
+  as the bridge reads them, moved on tick by tick by the belt rules, re-read when a drift check
+  disagrees (`bre`). The display runs the simulation at the animation clock, so items are where the
+  game has them at that tick.
+- **Inserter hands are replayed from events** (`ie`, hello `ie: 1`): each swing starts at its pick or
+  drop tick and moves at the prototype's rotation and extension speeds, round the inserter's base.
+- **Smoke v1 is machine smoke only:** burner energy sources' `smoke` and generators' `smoke`, with
+  each `trivial-smoke` prototype's own parameters. No event particles.
+- **Decoratives** come from `dprotos`/`dec` (hello `dc: 1`, `dd: 96`), drawn at their tile with a
+  stable per-position variation and jitter.
+- **Additive layers** are drawn by day too, in the main sprite pass (premultiplied blending, alpha 0).
+- **Machine statuses and modules** come from two new bridge messages, `u.ss` and `u.md` (BR1).
+- Item pictures on belts: `pictures` at half their own scale, icons 0.5 tiles wide. The tester
+  checks the size against the game.
+
+**Order:**
+- **Wave 1, all in parallel** (each on its own branch from `phase1`; BR1 in the bridge repo): P1, R1,
+  A1, A2, A3, SM1, BS1, IE1, PS1, BR1, CS1. They touch different files, except one-line conflicts
+  in `assets/src/lib.rs` (A1, SM1) that the planner resolves at merge.
+- **Wave 2** (briefed once wave 1 is merged, against the merged code): W1 (the game takes in the new
+  messages: decoratives, item names, `bs` into the belt sim, `ie` into the hands, `u.ss`, `u.md`, and
+  sends `bre`), BS2 (splitters, holds, hints, stacks), SM2 (the smoke simulation).
+- **Wave 3:** drawing: D1 decoratives, BI1 belt items, IH1 inserter hands with held items, SM3
+  smoke, MV1 module visualisations and status lights, RD1 radar rotation.
+
+Running cargo in a worktree: `export CARGO_TARGET_DIR=/home/jim/repos/Factorio-Unleashed/client/target`
+first, so the build is shared and fast. Every client brief ends with `cargo fmt`,
+`cargo clippy --workspace --all-targets` (no warnings) and `cargo test --workspace` in `client/`.
+
+Positions: the bridge sends map positions in 1/256 tile (`FIXED_ONE`), and so do these briefs unless
+they say "tiles".
+
+---
+
+## P1: Decoding the new streams, and asking for them
+
+**Goal:** the protocol crate decodes `iprotos`, `dprotos`, `dec`, `ie`, `bs`, `u.ss` and `u.md`, asks
+for decoratives, the belt simulation and inserter events in its hello, and can send `bre`.
+
+**Context:** read `client/crates/protocol/src/messages.rs` in full (`ServerMsg`, `parse_value`,
+`States::parse`, the `u.sp` arm and its test) and `client/crates/protocol/src/lib.rs` (`Command`,
+`hello`, `command`). The binary decoder (`binary.rs`) already turns binary `bs` frames into the same
+JSON value a text `bs` message has, so parse from the JSON value only. The bridge's spec is
+`~/repos/Unleashed-Bridge/docs/PROTOCOL.md` (rows `iprotos`, `dprotos`, `dec`, `bs`, `ie`); don't
+change the bridge.
+
+**Files:** `client/crates/protocol/src/messages.rs`, `client/crates/protocol/src/lib.rs`.
+
+**Interfaces** (all in `messages.rs`, `#[derive(Debug, Clone, Default, PartialEq)]` unless noted):
+```rust
+/// `iprotos` / `dprotos`: prototype ids and names, in parts.
+pub struct NamedProtos { pub part: u32, pub parts: u32, pub list: Vec<(u32, String)> }
+
+/// One decorative: its prototype id, the tile within its chunk (0-31) and its amount (1-255).
+pub struct Decorative { pub id: u32, pub x: u8, pub y: u8, pub amount: u8 }
+/// `dec`: a chunk's decoratives (part `part` of `parts`; the first part replaces the chunk's list).
+pub struct DecorativesMsg { pub cx: i32, pub cy: i32, pub part: u32, pub parts: u32, pub list: Vec<Decorative> }
+
+/// One `ie` record: `kind` 1 picked, 2 dropped, 3 status, 4 sync, 5 gone, 6 placed.
+pub struct HandEvent {
+    pub kind: u8,
+    pub unit: u64,
+    pub tick: u64,
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    /// The hand's position, 1/256 tile.
+    pub hand: [i64; 2],
+    pub belt: u64,
+}
+
+/// `bs` `lm`: one lane's shape.
+pub struct LaneMeta {
+    pub key: i64,
+    pub kind: u8,
+    pub length: i32,
+    pub step: i32,
+    /// Line positions 0 (exit end), length / 2 and length (entry end) on the map.
+    pub points: [[i64; 2]; 3],
+    pub extra: i64,
+    pub next: i64,
+}
+/// `bs` `sl`: one item of a lane read in full.
+pub struct LaneItem { pub uid: u64, pub item: u32, pub pos: i32, pub stack: u8 }
+pub struct LaneRead { pub key: i64, pub tick: u64, pub items: Vec<LaneItem> }
+/// `bs` `ew`: a lane leading out, its front item and where it was at `tick`.
+pub struct LaneWall { pub key: i64, pub tick: u64, pub uid: u64, pub pos: i32 }
+/// `bs` `pc`: a drift check (front and back -1 when empty).
+pub struct LaneCheck { pub key: i64, pub tick: u64, pub count: u32, pub front: i32, pub back: i32 }
+/// `bs` `sx`: a splitter crossing hint.
+pub struct SplitHint { pub unit: u64, pub side: u8, pub tick: u64, pub out: [u64; 2], pub inputs: [u64; 2] }
+/// `bs`: one part of a belt simulation update.
+pub struct BeltSimMsg {
+    pub part: u32,
+    pub parts: u32,
+    /// `p`: ticks between updates.
+    pub period: Option<u32>,
+    /// `fx`, `fy`, `fr`: the simulated square's centre (1/256 tile) and half side (tiles).
+    pub square: Option<([i64; 2], u32)>,
+    pub meta: Vec<LaneMeta>,
+    pub reads: Vec<LaneRead>,
+    pub walls: Vec<LaneWall>,
+    /// `sh`: (key, tick).
+    pub holds: Vec<(i64, u64)>,
+    pub checks: Vec<LaneCheck>,
+    /// `pu`: (key, front uid, back uid).
+    pub packed: Vec<(i64, u64, u64)>,
+    /// `dl`.
+    pub dropped: Vec<i64>,
+    /// `of`: (belt unit, switched off).
+    pub switched: Vec<(u64, bool)>,
+    pub hints: Vec<SplitHint>,
+}
+```
+New `ServerMsg` variants: `ItemProtos(NamedProtos)`, `DecorativeProtos(NamedProtos)`,
+`Decoratives(DecorativesMsg)`, `HandEvents(Vec<HandEvent>)`, `BeltSim(BeltSimMsg)`,
+`Statuses(Vec<(u64, u8)>)` (`u.ss`) and `Modules(Vec<(u64, Vec<u32>)>)` (`u.md`).
+
+In `lib.rs`: `Command::Reread { keys: Vec<i64> }`, and `pub const DECORATIVE_DISTANCE: u32 = 96;`.
+
+**Steps:**
+1. Parse arms in `parse_value` (missing lists count as empty; a record with a non-integer field is
+   skipped, as `u.sp` does with `filter_map`; integers read with `as_i64` and cast):
+   - `iprotos`, `dprotos`: `part`, `parts` (default 1), `l`: `[[id, name, ...], ...]`: the first two
+     fields; rows that aren't `[int, string, ...]` are skipped.
+   - `dec`: `cx`, `cy` (required, `context` error as `ents`), `part`, `parts` (default 1), `l` flat in
+     fours `[id, x, y, amount]`.
+   - `ie`: `l` flat in nines `[kind, unit, tick, a, b, c, hand x, hand y, belt]` (`part`/`parts`
+     ignored).
+   - `bs`: `part`, `parts` (default 1), `p` (optional), `fx`, `fy`, `fr` (`square` is `Some` only
+     when all three are there), then the lists:
+     - `lm` flat in twelves: `[key, kind, length, step, x0, y0, xm, ym, x1, y1, extra, next]`:
+       `points = [[x0, y0], [xm, ym], [x1, y1]]`.
+     - `sl`: `[key, tick, n, then n x (uid, item, pos, stack)], key, ...`: walk it with an index;
+       stop at the first record that runs past the end.
+     - `ew` in fours, `sh` in twos, `pc` in fives, `pu` in threes, `dl` single, `of` in twos (`1` is
+       off), `sx` in sevens `[unit, side, tick, out0, out1, in0, in1]`. `qu` is ignored.
+   - `u.ss`: `l` flat in twos `[unit, status]`.
+   - `u.md`: `l`: `[unit, n, item id x n, unit, n, ...]`, walked like `sl`.
+2. `hello()` in `lib.rs` always adds `"dc": 1, "dd": DECORATIVE_DISTANCE, "bs": 1, "ie": 1`.
+3. `command()`: `Command::Reread { keys }` sends `{"t": "bre", "l": [...]}`, in messages of at most
+   512 keys each (several sends for more). Not remembered for resends (unlike `sub`).
+
+**Out of scope:** the world and app crates (W1 takes the messages in); binary decoding; `bi`, `ih`,
+`bfar`.
+
+**Acceptance:** unit tests in `messages.rs` (parse with `parse_line`):
+- `{"t":"iprotos","part":1,"parts":2,"l":[[3,"iron-plate"],[4,"rail","straight-rail"],["x"]]}` →
+  `ItemProtos` with list `[(3,"iron-plate"),(4,"rail")]`, part 1, parts 2.
+- `{"t":"dec","cx":-1,"cy":2,"l":[5,0,31,200,6,3,4,1]}` → two decoratives `{5,0,31,200}`,
+  `{6,3,4,1}`, parts 1.
+- `{"t":"ie","l":[1,77,1000,2,9,0,512,-256,33, 5,78,1001,0,0,0,0,0,0]}` → two events; the first
+  `{kind 1, unit 77, tick 1000, a 2, b 9, c 0, hand [512,-256], belt 33}`.
+- `{"t":"bs","k":50,"p":6,"fx":0,"fy":256,"fr":24,"lm":[81,1,256,8,0,128,128,128,256,128,0,0],
+  "sl":[81,48,2,10,3,0,1,11,3,64,2, 82,49,0],"pc":[81,48,2,0,64],"dl":[90],"of":[10,1,11,0]}` →
+  `square Some(([0,256],24))`, `period Some(6)`, one meta (key 81, points `[[0,128],[128,128],[256,128]]`),
+  two reads (key 81 with items `{10,3,0,1}` and `{11,3,64,2}`; key 82 with none), one check
+  `{81,48,2,0,64}`, dropped `[90]`, switched `[(10,true),(11,false)]`.
+- `{"t":"u.ss","l":[7,3,8,1]}` → `Statuses([(7,3),(8,1)])`.
+- `{"t":"u.md","l":[7,2,40,41,8,0]}` → `Modules([(7,[40,41]),(8,[])])`.
+- In `lib.rs`, a test that `hello()`'s value has `dc` 1, `dd` 96, `bs` 1 and `ie` 1 (build the
+  sender the way the existing code does; if `hello` can't be reached from a test without a socket,
+  move the field-adding into a free function `fn hello_fields(m: &mut Value)` and test that).
+
+---
+
+## R1: Additive layers by day
+
+**Goal:** layers marked `blend_mode: additive` (the boiler's fire glow, some working
+visualisations) are drawn in daylight too, added onto the frame, not only into the night's light
+buffer.
+
+**Context:** read `client/crates/render/src/sprite.wgsl` (`fs_main`, `fs_light`),
+`client/crates/render/src/sprite_pass.rs` (the flags, `SpriteInstance`, `new`'s `make_pipeline`
+calls), and `client/crates/app/src/graphics.rs` (`layers`, `place`, `push_layer`, `push_frame`).
+
+**Files:** `client/crates/render/src/sprite.wgsl`, `client/crates/render/src/sprite_pass.rs`,
+`client/crates/render/src/lib.rs` (the re-export only), `client/crates/app/src/graphics.rs`.
+
+**Interfaces:**
+```rust
+// sprite_pass.rs, beside the other flags; re-exported from lib.rs with them.
+/// Added onto the frame (the layer's `blend_mode: additive`), not blended over it.
+pub const SPRITE_ADDITIVE: u32 = 8;
+```
+
+**Steps:**
+1. `sprite.wgsl`: add `const FLAG_ADDITIVE: u32 = 8u;` and a fragment entry point:
+   ```wgsl
+   // The frame's sprites, premultiplied: an additive sprite has alpha 0, so the blend adds it.
+   @fragment
+   fn fs_sprite(in: Out) -> @location(0) vec4<f32> {
+       let t = masked_texel(in) * in.tint;
+       let a = select(t.a, 0.0, (in.flags & FLAG_ADDITIVE) != 0u);
+       return vec4<f32>(t.rgb * t.a, a);
+   }
+   ```
+   Keep `fs_main` as it is (the effect-map pipeline still uses it).
+2. `sprite_pass.rs`: the `"sprites"` pipeline uses `"fs_sprite"` and
+   `wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING`. The other pipelines don't change.
+3. `graphics.rs`:
+   - `layers()`: keep additive layers: `out.retain(|l| l.kind != LayerKind::Light)`.
+   - In `place`, the `replaced` list's filter likewise drops only `LayerKind::Light`.
+   - `push_frame`: after a successful push, when `layer.additive` and the pushed sprite's flags are
+     0 (not a shadow or light pass), set `SPRITE_ADDITIVE` on it
+     (`out.last_mut().unwrap().1.flags |= SPRITE_ADDITIVE`). Put this in a small helper used by
+     both of `push_frame`'s push attempts.
+   - Working visualisations in `place`: draw `LayerKind::Glow` and `LayerKind::Normal` layers in the
+     object pass whether additive or not (remove the two `if !layer.additive` guards; `push_frame`
+     sets the flag). Keep the night light-pass push for glow layers as it is.
+
+**Out of scope:** the shadow and light passes; terrain (it goes through the same pipeline; its
+sprites have no additive flag, so it looks the same).
+
+**Acceptance:**
+- All existing tests pass; no new warnings.
+- A unit test in `graphics.rs`'s tests for the helper: given an `out` with one pushed sprite of flags
+  0 and an additive layer, the flag is set; with flags `SPRITE_SHADOW`, it isn't. (Make the helper a
+  free function `fn mark_additive(layer: &Layer, out: &mut [(SortKey, SpriteInstance)])` if that
+  makes it testable.)
+- `cargo run --release -p unleashed -- --offline --offscreen /tmp/r1.png --size 256x256` still
+  writes an image (the test grid).
+
+---
+
+## A1: Item graphics
+
+**Goal:** the graphics database has every item's look on a belt or in a hand: its picture
+variations (or its icon), and a module's tier and tints.
+
+**Context:** read `client/crates/assets/src/lib.rs` (`GraphicsDb`, `from_dump`),
+`client/crates/assets/src/graphics.rs` (`Layer`, `LayerKind`, `PIXELS_PER_TILE`, `colour`, `vec2`,
+`resolve_variation`). In the data dump, an item is any prototype with a `stack_size` (types `item`,
+`capsule`, `module`, `ammo`, `tool`, `rail-planner`, ...). An item has `pictures` (a list of
+variations, or one picture), else `icons` (a list of `{icon, icon_size?, tint?}`), else `icon` with
+`icon_size` (default 64). A module has `tier` and `beacon_tint: {primary, secondary, tertiary,
+quaternary}` (colours, any may be missing) and `art_style`.
+
+**Files:** create `client/crates/assets/src/items.rs`; change `client/crates/assets/src/lib.rs`
+(module, re-export, field, loop) and `client/crates/assets/src/graphics.rs` (remove the scaffold's
+`#[allow(dead_code)]` and its comment line on `resolve_variation`, nothing else).
+
+**Interfaces:**
+```rust
+// items.rs
+/// How wide an icon is drawn on a belt or in a hand, in tiles.
+pub const ICON_TILES: f32 = 0.5;
+/// Item `pictures` are drawn at this fraction of their own scale on belts.
+pub const PICTURE_SCALE: f32 = 0.5;
+
+/// A module's look in a machine's or beacon's module slots.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModuleLook {
+    pub tier: u32,
+    pub art_style: String,
+    /// `beacon_tint` primary, secondary, tertiary, quaternary; white where missing.
+    pub tints: [[f32; 4]; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct ItemGraphics {
+    /// One list of layers per picture variation (at least one).
+    pub variations: Vec<Vec<Layer>>,
+    pub module: Option<ModuleLook>,
+}
+
+impl ItemGraphics {
+    /// None when the prototype has no `stack_size` or nothing drawable.
+    pub fn from_prototype(proto: &Value) -> Option<Self>;
+    /// The layers of variation `n` (taken modulo the count).
+    pub fn variation(&self, n: u32) -> &[Layer];
+}
+```
+`GraphicsDb` gets `pub items: HashMap<String, ItemGraphics>`, filled in `from_dump` from every
+type's prototypes that have a `stack_size` (a loop of its own, before or after the entities loop).
+
+**Steps:**
+1. `from_prototype`:
+   - Return None without `stack_size`.
+   - `pictures`: if an array, each element is one variation: `resolve_variation(element, 0, &mut v)`.
+     Otherwise one variation per index `0..variation_count` when the picture (or its `sheet`) has a
+     `variation_count`, else just variation 0: `resolve_variation(pictures, k, &mut v)`. Variations
+     that resolve to nothing are dropped. For every layer: `scale *= PICTURE_SCALE` and
+     `shift[i] *= PICTURE_SCALE`.
+   - Else `icons`: one variation whose layers are one per icon entry: rect `(icon file, 0, 0, size,
+     size)` with `size = icon_size` (default 64), `scale = ICON_TILES * PIXELS_PER_TILE / size`,
+     shift `[0, 0]`, `tint = colour(entry.get("tint"))`, kind Normal, the other flags false, `anim`
+     None. (Mipmapped icons hold smaller copies to the right; the rect takes the full-size one.)
+   - Else `icon`: one variation of one such layer (tint white).
+   - None if `variations` is empty.
+   - `module`: when `tier` is present: `tier` as u32, `art_style` (default `""`), tints from
+     `beacon_tint` keys in order (`colour(...)` of each present key, else `[1.0; 4]`).
+2. `variation(n)`: `&self.variations[n as usize % self.variations.len()]`.
+
+**Out of scope:** drawing items (BI1, IH1); item outlines.
+
+**Acceptance:** unit tests in `items.rs` with hand-made JSON:
+- `{"stack_size":100,"icon":"__base__/graphics/icons/iron-plate.png"}` → one variation of one
+  layer, rect 64x64 at (0,0), `size_tiles() == [0.5, 0.5]`.
+- `icons` `[{"icon":"a.png","icon_size":32,"tint":[1,0,0,1]},{"icon":"b.png"}]` → one variation,
+  two layers; the first's `size_tiles() == [0.5, 0.5]` and tint `[1,0,0,1]`.
+- `pictures` as an array of two `{"filename":"x.png","size":64,"scale":0.5,"shift":[0.1,0]}` → two
+  variations; each layer's `size_tiles() == [0.5, 0.5]` and shift `[0.05, 0]`.
+- A module `{"stack_size":50,"icon":"m.png","tier":2,"art_style":"vanilla","beacon_tint":
+  {"primary":[0.5,0.5,1,1]}}` → `ModuleLook { tier: 2, art_style: "vanilla", tints: [[0.5,0.5,1,1],
+  [1;4], [1;4], [1;4]] }`.
+- No `stack_size` → None.
+
+---
+
+## A2: Inserter swing data
+
+**Goal:** an inserter's graphics carry what the hand replay needs: its drop position, rotation and
+extension speeds, and the closed-hand pictures.
+
+**Context:** read `client/crates/assets/src/graphics.rs`: `InserterArm` and its `from_prototype`.
+Prototype keys: `insert_position` (like `pickup_position`), `rotation_speed` (turns per tick),
+`extension_speed` (tiles per tick), `hand_closed_picture`, `hand_closed_shadow`.
+
+**Files:** `client/crates/assets/src/graphics.rs` (only `InserterArm`, its `from_prototype` and new
+tests).
+
+**Interfaces:** `InserterArm` gains
+```rust
+    pub hand_closed: Layer,
+    pub hand_closed_shadow: Option<Layer>,
+    /// Where the hand drops, for a north-facing inserter (tiles from its position).
+    pub drop: [f32; 2],
+    /// Turns per tick.
+    pub rotation_speed: f32,
+    /// Tiles per tick.
+    pub extension_speed: f32,
+```
+
+**Steps:**
+1. In `from_prototype`: `hand_closed` from `hand_closed_picture`, falling back to the open hand's
+   layer when missing; `hand_closed_shadow` from `hand_closed_shadow` (optional). `drop` from
+   `insert_position` (required, like `pickup`). `rotation_speed` default 0.01, `extension_speed`
+   default 0.03 when missing.
+
+**Out of scope:** drawing (IH1).
+
+**Acceptance:** a unit test building an `EntityGraphics` from a hand-made inserter prototype (type
+`inserter`, `platform_picture` as a plain picture, the four hand pictures as plain pictures,
+`pickup_position [0,-1]`, `insert_position [0,1.2]`, `rotation_speed 0.014`, `extension_speed
+0.035`) → `inserter` is Some with `drop == [0.0, 1.2]`, `rotation_speed == 0.014`; without
+`hand_closed_picture`, `hand_closed.rect == hand_open.rect`.
+
+---
+
+## A3: Module visualisations and status colours
+
+**Goal:** a machine's working graphics carry its module slots' pictures and its full status colour
+table, so module visuals and status lights can follow the bridge's modules and statuses.
+
+**Context:** read `client/crates/assets/src/machines.rs` in full (`WorkingGraphics`,
+`from_prototype`, how `status_working`/`status_idle` are read), and in `graphics.rs`:
+`resolve_variation`, `RenderLayer` (its `parse` is private: add `pub(crate)` to it, the only change
+there), `colour`. Prototype data (the beacon's, also assemblers' and drills' in Space Age):
+```
+graphics_set.module_visualisations: [ { art_style, use_for_empty_slots, tier_offset,
+  slots: [ [ { has_empty_slot?, render_layer?, apply_module_tint?, pictures: {filename, width,
+  height, line_length, variation_count, scale, shift, draw_as_light?} }, ... ] per slot ] } ]
+graphics_set.status_colors: { working, idle, no_minable_resources, insufficient_input, full_output,
+  disabled, no_power, low_power }   (each a colour)
+```
+
+**Files:** `client/crates/assets/src/machines.rs`, `client/crates/assets/src/graphics.rs` (the one
+`pub(crate)`).
+
+**Interfaces:**
+```rust
+/// The bridge's machine status codes (`u.ss`), in this order: 0 working, 1 idle, 2 no power,
+/// 3 low power, 4 no fuel, 5 insufficient input, 6 full output, 7 no minable resources, 8 disabled.
+pub const STATUS_COUNT: usize = 9;
+
+/// One picture drawn in a module slot.
+#[derive(Clone, Debug)]
+pub struct ModulePart {
+    pub has_empty_slot: bool,
+    /// Which `beacon_tint` colour tints it (0 primary .. 3 quaternary); None: untinted.
+    pub tint: Option<u8>,
+    pub render_layer: Option<crate::RenderLayer>,
+    /// One layer list per variation (index 0 .. variation_count).
+    pub variations: Vec<Vec<Layer>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModuleVisuals {
+    pub art_style: String,
+    pub use_for_empty_slots: bool,
+    pub tier_offset: i32,
+    /// Per slot, its parts.
+    pub slots: Vec<Vec<ModulePart>>,
+}
+
+impl ModulePart {
+    /// The variation to draw for a module of `tier` (None: an empty slot), given the set's
+    /// `tier_offset` and `use_for_empty_slots`. None when nothing is drawn.
+    pub fn pick(&self, tier: Option<u32>, tier_offset: i32, use_for_empty_slots: bool) -> Option<&[Layer]>;
+}
+```
+`WorkingGraphics` gains `pub modules: Vec<ModuleVisuals>` and
+`pub status_colours: [Option<[f32; 4]>; STATUS_COUNT]` (indexed by the status code; from
+`status_colors` keys `working, idle, no_power, low_power, no_fuel, insufficient_input, full_output,
+no_minable_resources, disabled`; a missing key is None). Keep `status_working` and `status_idle` as
+they are.
+
+**Steps:**
+1. Parse `graphics_set.module_visualisations` into `modules` (missing: empty).
+   - `apply_module_tint`: `"primary"` 0, `"secondary"` 1, `"tertiary"` 2, `"quaternary"` 3, anything
+     else (or missing) None.
+   - `render_layer` through `RenderLayer::parse`.
+   - `variations`: for `k in 0..variation_count` (default 1), `resolve_variation(&pictures, k, ...)`.
+   - `tier_offset` default 0, `use_for_empty_slots` default false, `has_empty_slot` default false.
+2. `pick`: with a module: index `tier + tier_offset - 1`, plus 1 when `has_empty_slot`; without
+   (`tier` None): index 0 only when `has_empty_slot && use_for_empty_slots`, else None. An index
+   below 0 or past the end gives None.
+3. `status_colours` as above.
+4. A machine with module visualisations but nothing else that makes `WorkingGraphics` must still get
+   one: if `from_prototype` returns None today for a prototype with `module_visualisations`, make it
+   return Some (with its other fields at their "nothing" values) — check how a beacon fares now and
+   say in the report what you found.
+
+**Out of scope:** drawing (MV1); module icons over the machine (`icons_positioning`).
+
+**Acceptance:** unit tests with hand-made JSON:
+- A part with `has_empty_slot: true`, 4 variations: `pick(Some(1), 0, true)` → variation 1;
+  `pick(None, 0, true)` → variation 0; `pick(None, 0, false)` → None; `pick(Some(4), 0, true)` → None
+  (index 4 is past the end).
+- A part without `has_empty_slot`, 3 variations: `pick(Some(1), 0, true)` → variation 0;
+  `pick(Some(3), 0, true)` → variation 2; `pick(None, 0, true)` → None.
+- `status_colors {"working":[0,1,0,1],"no_power":[0,0,0,0]}` → `status_colours[0] == Some([0,1,0,1])`,
+  `[2] == Some([0,0,0,0])`, `[1] == None`.
+
+---
+
+## SM1: Smoke data
+
+**Goal:** the graphics database has each `trivial-smoke` prototype's look and behaviour, and each
+entity's smoke sources.
+
+**Context:** read `client/crates/assets/src/lib.rs` (`GraphicsDb`, `from_dump`) and
+`client/crates/assets/src/graphics.rs` (`Layer`, `resolve`, `Selector`, `colour`, `vec2`, `num`,
+`RenderLayer`; `resolve` and `num` are `pub(crate)`). Data:
+```
+trivial-smoke: { name, animation (any animation), duration, fade_in_duration?, fade_away_duration?,
+  spread_duration?, start_scale?, end_scale?, color?, cyclic?, affected_by_wind?,
+  movement_slow_down_factor?, render_layer? }
+An entity's smoke sources: `energy_source.smoke` (burner and fluid energy sources) and a
+generator's top-level `smoke`, each a list of
+  { name, frequency, position?, north_position?, east_position?, south_position?, west_position?,
+    deviation?, starting_vertical_speed?, starting_vertical_speed_deviation?,
+    starting_frame_deviation?, height?, vertical_speed_slowdown? }
+```
+
+**Files:** create `client/crates/assets/src/smoke.rs`; change `client/crates/assets/src/lib.rs`
+(module, re-exports, two fields, filling them).
+
+**Interfaces:**
+```rust
+// smoke.rs
+#[derive(Clone, Debug)]
+pub struct SmokeLook {
+    /// The animation's frames (one layer with `anim` frames, as resolved).
+    pub layers: Vec<Layer>,
+    pub duration: u32,
+    pub fade_in: u32,
+    pub fade_away: u32,
+    pub spread: u32,
+    pub start_scale: f32,
+    pub end_scale: f32,
+    pub colour: [f32; 4],
+    pub cyclic: bool,
+    pub affected_by_wind: bool,
+    pub slow_down: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SmokeSource {
+    pub name: String,
+    /// Puffs per second (Factorio's `frequency`).
+    pub frequency: f32,
+    /// Where puffs start, by direction (north, east, south, west), tiles from the entity.
+    pub positions: [[f32; 2]; 4],
+    pub deviation: [f32; 2],
+    pub vertical_speed: f32,
+    pub vertical_speed_deviation: f32,
+    pub frame_deviation: f32,
+    pub height: f32,
+    pub vertical_slowdown: f32,
+}
+
+impl SmokeLook { pub fn from_prototype(proto: &Value) -> Option<Self>; }
+impl SmokeSource { pub fn from_value(v: &Value) -> Option<Self>; }
+/// An entity prototype's smoke sources (energy source's and generator's), empty when none.
+pub fn entity_smoke(proto: &Value) -> Vec<SmokeSource>;
+```
+`GraphicsDb` gains `pub smokes: HashMap<String, SmokeLook>` (from the `trivial-smoke` type) and
+`pub entity_smoke: HashMap<String, Vec<SmokeSource>>` (entities with at least one source; fill it in
+the entities loop, for every entity whether it has pictures or not).
+
+**Steps:**
+1. `SmokeLook::from_prototype`: layers from `resolve(&proto["animation"], Selector::default(), ..)`
+   (None if empty). Defaults: `fade_in` 0, `fade_away` 0, `spread` 0, `start_scale` 1, `end_scale` 1,
+   `colour` white (via `colour`), `cyclic` false, `affected_by_wind` true, `slow_down` 1.
+   `duration` required (None without).
+2. `SmokeSource::from_value`: `name` and `frequency` required. Positions: when `north_position` is
+   present, each direction uses its own key, and a missing east/south/west is the north position
+   turned clockwise (east `[-y, x]`, south `[-x, -y]`, west `[y, -x]` of north `[x, y]`). Otherwise
+   all four are `position` (default `[0, 0]`), unturned. Defaults: `deviation [0, 0]`,
+   `vertical_speed` 0 (`starting_vertical_speed`), `vertical_speed_deviation` 0, `frame_deviation` 0
+   (`starting_frame_deviation`), `height` 0, `vertical_slowdown` 0.965.
+3. `entity_smoke`: `energy_source.smoke` then `smoke`, each a list; invalid entries skipped.
+
+**Out of scope:** simulating or drawing smoke (SM2, SM3).
+
+**Acceptance:** unit tests with hand-made JSON:
+- The boiler's source (`north_position [-1.1875,-1.484375]`, `south_position [1.203125,-1]`,
+  `east_position [0.625,-2.1875]`, `west_position [-0.59375,-0.265625]`, `frequency 15`) → those four
+  positions in order N, E, S, W.
+- `{"name":"smoke","frequency":5,"north_position":[1,2]}` → positions `[[1,2],[-2,1],[-1,-2],[2,-1]]`.
+- `{"name":"smoke","frequency":3,"deviation":[0.1,0.1]}` → all four positions `[0,0]`, deviation
+  `[0.1,0.1]`, `vertical_slowdown` 0.965.
+- `entity_smoke` of `{"energy_source":{"smoke":[{"name":"a","frequency":1}]},"smoke":[{"name":"b",
+  "frequency":2}]}` → names `["a","b"]`.
+- A `trivial-smoke` with `duration 600`, `start_scale 0.2`, `color {"r":0.4,"g":0.4,"b":0.4,"a":0.4}`
+  and a one-file animation (`filename`, `width`, `height`, `frame_count 60`, `line_length 5`) →
+  `duration 600`, `start_scale 0.2`, `colour [0.4;4]`, `end_scale 1`, one layer.
+
+---
+
+## BS1: The belt simulation core
+
+**Goal:** `app/src/belt_sim.rs` holds belt lanes and their items and moves them on tick by tick:
+along a lane, into the lane it feeds (by the bridge's `next`, or by geometry, including
+side-loading), held at a wall where a lane leads out, stopped while switched off; it takes reads at
+past or future ticks, and flags lanes whose drift checks disagree.
+
+**Context:** read the bridge's `bs` row in `~/repos/Unleashed-Bridge/docs/PROTOCOL.md` for the
+meaning of the fields (only the parts this brief names matter). Read the empty
+`client/crates/app/src/belt_sim.rs` (keep its header and allow). This module is pure logic: no
+protocol or render types; W1 feeds it.
+
+**Files:** `client/crates/app/src/belt_sim.rs`.
+
+**Interfaces:**
+```rust
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+/// The least distance between two items on a lane, 1/256 tile.
+pub const GAP: i32 = 64;
+/// How far a lane's exit may be from another lane's entry to feed it, 1/256 tile.
+const JOIN_ENTRY: f64 = 64.0;
+/// How far a lane's exit may be from another lane's line to side-load onto it, 1/256 tile.
+const JOIN_SIDE: f64 = 128.0;
+/// Ticks of lane summaries kept for drift checks.
+const HISTORY: usize = 120;
+/// The most ticks one `advance_to` simulates; further back is skipped.
+const MAX_CATCH_UP: u64 = 300;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaneShape {
+    pub key: i64,
+    pub kind: u8,
+    pub length: i32,
+    pub step: i32,
+    /// Line positions 0 (exit), length / 2 and length (entry), 1/256 tile.
+    pub points: [[i64; 2]; 3],
+    pub extra: i64,
+    pub next: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SimItem {
+    pub uid: u64,
+    pub item: u32,
+    /// Line position, 1/256 tile (0 at the exit).
+    pub pos: i32,
+    pub stack: u8,
+    /// Where it was a tick before (for drawing between ticks); its own `pos` after a jump.
+    pub prev: i32,
+}
+
+/// A lane's count and front and back positions (-1, -1 when empty), as the bridge's drift checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary { pub count: u32, pub front: i32, pub back: i32 }
+
+/// An item to draw: its map position (tiles), item id and stack size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawnItem { pub pos: [f64; 2], pub item: u32, pub stack: u8 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Join {
+    /// Into the entry end of this lane.
+    Back(i64),
+    /// Onto this lane at this line position (side-loading).
+    Side(i64, i32),
+}
+
+struct Lane {
+    shape: LaneShape,
+    /// Front first (smallest `pos` first).
+    items: Vec<SimItem>,
+    /// The front item stops here: 0, or the wall of a lane leading out.
+    front_limit: i32,
+    off: bool,
+    join: Option<Join>,
+    history: VecDeque<(u64, Summary)>,
+}
+
+enum Pending {
+    Items(i64, Vec<SimItem>),
+    Wall(i64, u64, i32),
+    Check(i64, Summary),
+}
+
+#[derive(Default)]
+pub struct BeltSim {
+    lanes: HashMap<i64, Lane>,
+    /// Lane keys in order (rebuilt when lanes come or go): the order lanes are stepped in.
+    order: Vec<i64>,
+    /// The tick the lanes' state is for; None before anything is known.
+    tick: Option<u64>,
+    pending: BTreeMap<u64, Vec<Pending>>,
+    joins_dirty: bool,
+    rereads: BTreeSet<i64>,
+    /// Belt units switched off (`of`), applied to lanes that come later too.
+    off_units: BTreeSet<u64>,
+}
+
+impl BeltSim {
+    pub fn tick(&self) -> Option<u64>;
+    /// Adds or replaces a lane's shape, keeping its items if it had any.
+    pub fn set_shape(&mut self, shape: LaneShape);
+    pub fn remove(&mut self, key: i64);
+    /// The lane's items as the bridge read them on `tick`: (uid, item, pos, stack), front first.
+    pub fn set_items(&mut self, key: i64, tick: u64, items: &[(u64, u32, i32, u8)]);
+    /// A lane leading out: its front item `uid` was at `pos` on `tick` (`ew`).
+    pub fn set_wall(&mut self, key: i64, tick: u64, uid: u64, pos: i32);
+    /// A belt unit's lanes switched off (true) or on.
+    pub fn set_off(&mut self, unit: u64, off: bool);
+    /// A drift check (`pc`): asks for a re-read when it disagrees with the simulation at `tick`.
+    pub fn check(&mut self, key: i64, tick: u64, summary: Summary);
+    /// Simulates on to `tick` (nothing when already there or past).
+    pub fn advance_to(&mut self, tick: u64);
+    /// Lanes to re-read (`bre`), emptied.
+    pub fn take_rereads(&mut self) -> Vec<i64>;
+    /// Every item, `frac` (0..1) of the way from its previous position to its current one.
+    pub fn items(&self, frac: f64, out: &mut Vec<DrawnItem>);
+    pub fn lane_count(&self) -> usize;
+    /// The items of one lane (for tests and debugging).
+    pub fn lane_items(&self, key: i64) -> Option<&[SimItem]>;
+}
+
+/// A line position's place on the map (1/256 tile): along exit → middle for the first half,
+/// middle → entry for the second.
+pub fn lane_point(shape: &LaneShape, pos: f64) -> [f64; 2];
+```
+
+**Steps:**
+1. `lane_point`: `half = length / 2` (as f64). If `pos <= half`: lerp `points[0]` → `points[1]` by
+   `pos / half`; else lerp `points[1]` → `points[2]` by `(pos - half) / (length - half)`. A length
+   of 0 gives `points[0]`. Clamp `pos` to `0..=length`.
+2. A lane's unit is `key.div_euclid(8)`.
+3. `set_shape`: insert or replace (keep `items`, `off`, `history` of an existing lane; a new lane has
+   `front_limit` 0, `off = off_units.contains(unit)`); set `joins_dirty`; rebuild `order` (sorted
+   keys) when the key is new. If `shape.next >= 0`, reset `front_limit` to 0 (no longer leading out).
+4. `remove`: drop the lane, rebuild `order`, set `joins_dirty`.
+5. `set_items(key, t, items)`: items become `SimItem`s with `prev = pos`, sorted by `pos`.
+   - Unknown lane: ignore.
+   - `self.tick` None: set it to `t`, then apply now.
+   - `t <= tick`: apply now: replace the lane's items; when the lane's `shape.next < 0`,
+     `front_limit` = the first item's `pos` (0 when empty); then step this lane alone
+     `min(tick - t, MAX_CATCH_UP)` times (moving only, step 2a below: no joins).
+   - `t > tick`: queue `Pending::Items` at `t`.
+6. `set_wall(key, t, uid, pos)`: applied at `t` like `set_items` (now when `t <= tick`, else
+   queued): set `front_limit = pos`, and the item with that `uid`, if any, to `pos` (prev too).
+   When applied late (`t < tick`) nothing is stepped.
+7. `set_off`: add/remove the unit in `off_units`; set `off` on every lane of that unit.
+8. `check(key, t, s)`: when `t > tick` (or tick None) queue `Pending::Check`. Otherwise look up the
+   lane's history entry for `t`: none (unknown lane, or too old): nothing. Found: it disagrees when
+   the counts differ, or `|front - s.front| > 8`, or `|back - s.back| > 8`; then insert `key` into
+   `rereads`.
+9. `advance_to(t)`: if `tick` is None, set it to `t` and return. If `t <= tick`, return. If
+   `t - tick > MAX_CATCH_UP`, set `tick = t - MAX_CATCH_UP` first. Then, when `joins_dirty`, work
+   out joins (step 10). Then for each tick `tick+1 ..= t`: set `tick` to it, step every lane (step
+   a then b, below), apply that tick's pending entries (and drop older ones still queued), then push
+   each lane's summary for that tick onto its history (pop the front past `HISTORY` entries).
+   a. **Move** (every lane in `order`, skipped when `off`): first set every item's `prev = pos`.
+      Then for `i` in `0..n`: `limit = front_limit` for `i == 0`, else `items[i-1].pos + GAP`;
+      `new = max(pos - step, limit)`; if `new < pos` then `pos = new`. (An item never moves back.)
+   b. **Hand on** (every lane in `order`, skipped when `off` or `shape.next < 0` or no join): if the
+      front item's `pos == 0`:
+      - `Join::Back(k)`: target lane `k` (skip if gone). Room when it has no items or its last
+        item's `pos <= length - GAP`. Then remove the item and push it at the back of `k` with
+        `pos = prev = k.length`.
+      - `Join::Side(k, p)`: room when no item of `k` has `|item.pos - p| < GAP`. Then remove it and
+        insert it into `k` at `pos = prev = p`, keeping `k`'s items sorted.
+10. Joins, for every lane A (in `order`):
+    - `next > 0`: `Back(next)` if that lane exists, else None.
+    - `next < 0`: None.
+    - `next == 0`, and A's kind is not 4 or 5 (hidden underground lines and splitter inputs are
+      left to BS2): the lanes B of another unit: first, the B (kind not 4) whose entry
+      `points[2]` is nearest A's exit `points[0]`, if within `JOIN_ENTRY` → `Back(B)`. Else the B
+      of kind 1 or 2 nearest A's exit by distance to its two segments (exit→middle,
+      middle→entry), if within `JOIN_SIDE` → `Side(B, p)`, with `p` the line position of the
+      nearest point on B (`pos = half * t` on the first segment, `half + (length - half) * t` on
+      the second, `t` the projection fraction), rounded. Ties: the smaller key.
+    - Clear `joins_dirty`. (A plain all-pairs search is fine; lanes number in the thousands at
+      most. If it's simple to do, bucket lanes by the tile of their entry and line points.)
+11. `items(frac, out)`: for each lane and item: `lane_point(shape, prev + (pos - prev) * frac)`,
+    divided by 256 → `DrawnItem`.
+12. A summary: `count = items.len()`, `front = items[0].pos`, `back = items.last().pos`, or
+    `(0, -1, -1)` when empty.
+
+**Out of scope:** splitters' crossing (kind 5 lanes, BS2), `sh` holds, `sx` hints, `pu` packed
+checks, stacks' heights, anything about the protocol or drawing.
+
+**Acceptance:** unit tests (keys: unit `u`, line `l` → `u * 8 + l`). Helper: a straight lane east
+of length 256, step 8, from `x0` to `x0 + 256` at `y = 128`: entry `points[2] = [x0, 128]`, middle
+`[x0 + 128, 128]`, exit `points[0] = [x0 + 256, 128]`, `next` as given.
+- `lane_point` of that lane (x0 0) at 128 → `[128, 128]`; at 0 → `[256, 128]`; at 256 → `[0, 128]`.
+- Moving: lane 9 (x0 0, next -1 is not wanted here: next 0, no other lanes), `set_items(9, 0,
+  [(1, 5, 100, 1)])`, `advance_to(5)` → item at 60.
+- Gap: items at 0 and 100, `advance_to(10)` from 0 → front 0, second 64.
+- Back join: lane 9 (x0 0) and lane 17 (x0 256), both next 0. Item at 0 on lane 9 at tick 0,
+  `advance_to(1)` → lane 9 empty, lane 17 has it at 256; `advance_to(2)` → at 248.
+- No room: as above, but lane 17 also has an item at 210 at tick 0. On tick 1 it moves to 202
+  first, which is past `256 - GAP = 192`, so the item on lane 9 stays at 0 after `advance_to(1)`.
+- Leading out: lane 9 with `next -1`, items at 40 and 200 set at tick 0 → after `advance_to(100)`:
+  40 and 104.
+- Wall: then `set_wall(9, 100, uid of the first item, 20)` → front_limit 20; after `advance_to(110)`
+  the first item is at 20, the second at 84.
+- Side-loading: lane 9 east, `points[0] = [320, 128]` (x0 64), and lane 25 going south through
+  x = 384: entry `[384, 0]`, middle `[384, 128]`, exit `[384, 256]`, length 256. Lane 9's item at 0
+  at tick 0 → after `advance_to(1)` lane 25 has it at 128.
+- Past read: sim at tick 10 (`advance_to(10)` after a first read at 0), `set_items(9, 5, [(1,5,100,1)])`
+  → the item is at 60.
+- Future read: sim at 10, `set_items(9, 12, [(2,5,200,1)])`, `advance_to(11)` → lane 9 still has
+  its old items; `advance_to(12)` → exactly one item, at 200.
+- Checks: after a read at tick 0 of one item at 100 and `advance_to(5)`: `check(9, 5, {1, 60, 60})`
+  → `take_rereads()` is empty; `check(9, 5, {1, 80, 80})` → `[9]`; then empty again.
+- Off: `set_off(1, true)` → lane 9's item doesn't move over `advance_to(+5)`; `set_off(1, false)`
+  → it moves again.
+- Drawing: one item with `prev` 100 and `pos` 92 on lane 9 (x0 0): `items(0.5)` → one item at
+  `[(256 - 96) / 256, 0.5]`.
+- Catch-up: `advance_to(10_000)` from 0 finishes, with `tick() == Some(10_000)`.
+
+---
+
+## IE1: Inserter hands from events
+
+**Goal:** `app/src/inserters.rs` replays each inserter's hand from the bridge's events: where the
+hand is at any (fractional) tick, and what it holds.
+
+**Context:** read the bridge's `ie` row in `~/repos/Unleashed-Bridge/docs/PROTOCOL.md` (kinds,
+fields). Read the empty `client/crates/app/src/inserters.rs` (keep its header and allow). Pure
+logic, no protocol types: W1 converts the protocol's events into this module's `Event`.
+
+**Files:** `client/crates/app/src/inserters.rs`.
+
+**Interfaces:**
+```rust
+use std::collections::{HashMap, VecDeque};
+
+/// The legs an arm keeps (older ones are dropped).
+const MAX_LEGS: usize = 4;
+/// Events an arm remembers, to skip the bridge's repeats.
+const SEEN: usize = 16;
+/// Swings within this of half a turn go the leg's own way round (radians).
+const HALF_TURN_SLACK: f64 = 0.05;
+
+/// One `ie` record, in tiles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Event {
+    /// 1 picked, 2 dropped, 3 status, 4 sync, 5 gone, 6 placed.
+    pub kind: u8,
+    pub tick: u64,
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    /// The hand's map position, tiles.
+    pub hand: [f64; 2],
+    pub belt: u64,
+}
+
+/// An inserter's fixed geometry and speeds, in map tiles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArmSpec {
+    pub base: [f64; 2],
+    /// Where the hand picks up and drops, on the map.
+    pub pickup: [f64; 2],
+    pub drop: [f64; 2],
+    /// Turns per tick.
+    pub rotation_speed: f64,
+    /// Tiles per tick.
+    pub extension_speed: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HandLook {
+    pub pos: [f64; 2],
+    /// (item id, count) while holding something.
+    pub held: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target { Pickup, Drop, Stay }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Leg {
+    start: u64,
+    from: [f64; 2],
+    to: Target,
+    /// +1: the long way goes clockwise on screen; -1: anticlockwise.
+    dir: f64,
+    held: Option<(u32, u32)>,
+}
+
+#[derive(Default)]
+struct Arm {
+    legs: Vec<Leg>,
+    seen: VecDeque<(u64, u8, i64)>,
+    /// Whether the last pick came from a belt.
+    from_belt: bool,
+}
+
+#[derive(Default)]
+pub struct Hands { arms: HashMap<u64, Arm> }
+
+impl Hands {
+    pub fn apply(&mut self, unit: u64, e: &Event);
+    pub fn forget(&mut self, unit: u64);
+    /// The hand at tick `t`; None for an inserter no event has come for.
+    pub fn hand(&self, unit: u64, spec: &ArmSpec, t: f64) -> Option<HandLook>;
+    pub fn len(&self) -> usize;
+}
+```
+
+**Steps:**
+1. `apply`:
+   - Kind 5 (gone): remove the arm; return. Kind 6 (placed) and unknown kinds: ignore.
+   - Skip the event when `(tick, kind, a)` is in the arm's `seen`; else push it (pop the oldest past
+     `SEEN`).
+   - The leg in force at `tick`: the last leg with `start <= tick` (None if none).
+   - Kind 1 (picked): `Leg { start: tick, from: hand, to: Drop, dir: 1.0, held: Some((b, a)) }`
+     (`b` the item, `a` the count, as u32); `from_belt = belt != 0`.
+   - Kind 2 (dropped): `Leg { start: tick, from: hand, to: Pickup, dir: if from_belt { -1.0 } else
+     { 1.0 }, held: if a > 0 { Some((b, a)) } else { None } }`.
+   - Kinds 3 and 4: `to` = `Stay` when kind 3 and `c` is not 0 (working) or 3 (filling); otherwise
+     the leg in force's `to` (Pickup when none). `dir` = the leg in force's (1.0 when none). `held`
+     as for kind 2.
+   - Insert the new leg keeping `legs` sorted by `start` (a leg with the same start replaces the
+     old one); drop the oldest past `MAX_LEGS`.
+2. `hand(unit, spec, t)`: no arm or no legs → None. The leg: the last with `start as f64 <= t`, else
+   the first leg (then use elapsed 0). `e = t - start` (≥ 0).
+   - Target point: Pickup `spec.pickup`, Drop `spec.drop`, Stay the leg's `from`.
+   - Polar about `spec.base`, angles by `atan2(dy, dx)` (y points down, so a growing angle turns
+     clockwise on screen): `a0, r0` of `from`, `a1, r1` of the target.
+   - `short` = `a1 - a0` wrapped into `(-π, π]`. If `|short| > π - HALF_TURN_SLACK`: `delta = dir *
+     |short|`, else `delta = short`.
+   - `a = a0 + delta.signum() * min(rotation_speed * 2π * e, |delta|)`;
+     `r = r0 + (r1 - r0).signum() * min(extension_speed * e, |r1 - r0|)`.
+   - `pos = base + r * (cos a, sin a)`; `held` from the leg.
+3. `forget`, `len`: as named.
+
+**Out of scope:** drawing (IH1); kind 6 hand-offs to the belt simulation; mid-swing `belt` 1 syncs
+(treated as plain syncs).
+
+**Acceptance:** unit tests with `spec = { base [0,0], pickup [0,-1], drop [0,1.2], rotation_speed
+0.014, extension_speed 0.035 }`, `q = 0.25 / 0.014` (ticks for a quarter turn):
+- No events → `hand(...)` is None.
+- Picked at 100, hand `[0,-1]`, belt 0, a 1, b 7: at t 100 → `[0,-1]`, held `Some((7,1))`;
+  at `100 + q` → `[1.2, 0]` (within 1e-6); at 200 (no drop applied yet) → `[0, 1.2]`.
+- Then dropped at 140, hand `[0,1.2]`, a 0: at `140 + q` → `[-1.0, 0]` (clockwise on round:
+  the pick was from a chest), held None.
+- With the pick from a belt (belt 33) instead: at `140 + q` → `[1.0, 0]`.
+- At t 50 (before the first event) → `[0,-1]`.
+- The picked event applied three times → one leg (check through behaviour: a later drop still
+  works, and `len()` is 1).
+- Status at 150, c 2, hand `[0,1.2]` → at 300 still `[0,1.2]`.
+- Gone → `hand` None and `len()` 0.
+
+---
+
+## PS1: Pan-smoothness check
+
+**Goal:** a repeatable check that panning is smooth: the client writes every frame's timing and
+camera step to a CSV while auto-panning, and `tools/capture/pan.py` runs it and reports pass/fail.
+
+**Context:** read `client/crates/app/src/main.rs` (`USAGE`, `Options`, `parse_args`, `redraw`, the
+`--auto-pan` option) and `client/crates/app/src/stats.rs` (`FrameStats::presented`,
+`camera_step`, `skipped`). Read `tools/capture/look.py` for how the tools start the client (paths,
+build, logging) and match its style.
+
+**Files:** `client/crates/app/src/main.rs`, `client/crates/app/src/stats.rs`; create
+`tools/capture/pan.py`.
+
+**Interfaces:**
+- New options: `--stats-csv PATH` (write one line per presented frame) and `--exit-after SECONDS`
+  (quit cleanly that long after the window first draws).
+- `stats.rs`: `pub struct FrameLog { file: std::io::BufWriter<std::fs::File> }` with
+  `pub fn create(path: &Path) -> Result<Self>` (writes the header
+  `t_ms,interval_ms,raw_step_px,snapped_step_px,skipped`) and
+  `pub fn row(&mut self, t_ms: f64, interval_ms: f64, raw: f64, snapped: f64, skipped: u32)`.
+  Flushed on drop.
+
+**Steps:**
+1. `redraw` writes a row per presented frame: time since the first frame (ms), the interval from
+   `presented` (ms; 0 for the first), the raw and snapped camera steps this frame (px; 0 when not
+   measured: zoom changed or first frame), and the frames skipped since the last row. Keep the
+   numbers the same ones `FrameStats` already gets (call sites, not new measurements).
+2. `--exit-after`: when the time since the first presented frame passes it, `event_loop.exit()`.
+3. `pan.py` (argparse): `--speed PX_PER_SEC` (default 960), `--seconds` (default 20), `--warmup`
+   (seconds left out at the start, default 3), `--offline` (pass through; default: connect to the
+   bridge as look.py does), `--present-mode` (pass through), `--out DIR` (default
+   `~/.cache/factorio-unleashed/pan/<timestamp>`). It builds the release client, runs it with
+   `--auto-pan`, `--stats-csv`, `--exit-after`, waits, then reads the CSV (rows after the warmup) and
+   reports in `report.md` and on stdout:
+   - Frame interval: median, p99, max (ms); the refresh interval = the median; **hitches**: frames
+     with interval > 1.5 x median, as a count and share.
+   - Camera step: expected step = speed x median interval / 1000 px. **Step errors**: frames where
+     `|snapped - expected| > 1.0` px, count and share; the mean and standard deviation of `snapped`.
+   - **Verdict:** pass when hitches ≤ 0.5% and step errors ≤ 1%; else fail, naming which.
+   Exit status 0 on pass, 1 on fail.
+
+**Out of scope:** exact present times (`wp_presentation`), changing the camera.
+
+**Acceptance:**
+- `cargo run --release -p unleashed -- --offline --auto-pan 960 --stats-csv /tmp/ps1.csv
+  --exit-after 3` exits by itself within ~5 s and the CSV has a header and >= 60 rows (needs a
+  display; if there's none in your environment, say so in your report and check `--help` lists both
+  options instead).
+- `python3 -m py_compile tools/capture/pan.py`; `python3 tools/capture/pan.py --help` works.
+- A unit test in `pan.py`-free form: put the report maths in a function
+  `analyse(rows, speed, warmup_ms) -> dict` and add a `--self-test` flag that feeds it a synthetic
+  list (60 rows at 16.67 ms with steps of 16.0 px, one row at 40 ms) and asserts hitches == 1 and
+  step errors == 0 at speed 960; `python3 tools/capture/pan.py --self-test` prints `ok`.
+
+---
+
+## BR1 (bridge repo): `u.ss` statuses and `u.md` modules
+
+**This brief is in `/home/jim/repos/Unleashed-Bridge`** (worktree from its `main`), not the client
+repo. Its checks are `tools/run-tests.sh` instead of cargo.
+
+**Goal:** the bridge tells the client each machine's status (for status lights) and the modules in
+each machine's and beacon's module slots (for module visuals).
+
+**Context:** follow `mod/scripts/u2d_speeds.lua` and its hooks in `mod/scripts/movers.lua` (the
+lines tagged `-- unleashed: u.sp`, around 821, 859, 960, 989) exactly as the pattern, and its test
+`tests/world/10_u2d_speeds.py`. Read `docs/PROTOCOL.md` (the `u.sp` row) and how `registry.item_id`
+gives item ids (`mod/scripts/registry.lua`). The client repo's PLAN.md "Our code in our own files"
+rules apply: new modules `scripts/u2d_*.lua`, hook lines tagged `-- unleashed:`.
+
+**Files:** create `mod/scripts/u2d_status.lua`, `mod/scripts/u2d_modules.lua`,
+`tests/world/11_u2d_status_modules.py`; change `mod/scripts/movers.lua` (tagged hook lines next to
+the `u2d_speeds` ones), `tests/fake_factorio.lua` (only if a field the tests set isn't writable
+yet: `status` already is), `docs/PROTOCOL.md` (two rows after `u.sp`), `mod/changelog.txt`.
+
+**Interfaces:** each module as `u2d_speeds`: `M.note(s, e, unit, on, out)` and `M.send(out)`.
+
+**Steps:**
+1. `u2d_status.lua` (`u.ss`, `l: [unit, code, ...]`):
+   - Codes: 0 working, 1 idle (any status not listed), 2 no_power, 3 low_power, 4 no_fuel,
+     5 insufficient_input (also `no_ingredients`, `no_input_fluid`), 6 full_output
+     (also `output_full`), 7 no_minable_resources, 8 disabled (also `disabled_by_control_behavior`,
+     `disabled_by_script`, `marked_for_deconstruction`). Map from `defines.entity_status` names
+     with a table built once (skip names this game version lacks).
+   - For every noted entity whose `e.status` reads (pcall) and that has a `graphics_set` worth it:
+     types `assembling-machine`, `furnace`, `mining-drill`, `lab`, `rocket-silo`, `beacon`,
+     `radar`. Send `unit, code` when the code differs from the last sent for that unit, or
+     `RESEND_TICKS = 1800` passed. Forget units whose `on` isn't known any more the way
+     `u2d_speeds` forgets (`on ~= 1` there clears; here keep notes for both on and off, since an
+     idle machine's status matters: only `e.valid == false` clears).
+   - `M.send`: `transport.send_reliable({ t = "u.ss", l = out })` when not empty.
+2. `u2d_modules.lua` (`u.md`, `l: [unit, n, item id x n, ...]`):
+   - Types with a module inventory: read `e.get_module_inventory()` (pcall; nil → skip). The list
+     is each slot in order, the item id of its module or 0 for an empty slot (so `n` is the slot
+     count). Read again every `CHECK_TICKS = 300` per unit; send when the list differs from the
+     last sent, or `RESEND_TICKS = 1800` passed.
+   - `M.send` sends `{ t = "u.md", l = out }` reliably when not empty.
+3. Hooks in `movers.lua` beside each `u2d_speeds.note`/`send` pair, tagged
+   `-- unleashed: u.ss` / `-- unleashed: u.md`. If the `u2d_speeds.note` call sits inside a branch
+   that only runs for working machines, put the new notes where every found entity passes
+   (describe where in the report).
+4. `docs/PROTOCOL.md`: rows for `u.ss` and `u.md` in "Mod → client", reliable, after `u.sp`, in the
+   same style (the PROTOCOL checker reads that table).
+5. `mod/changelog.txt`: one line each, as the `u.sp` entry.
+
+**Out of scope:** the client.
+
+**Acceptance:** `tests/world/11_u2d_status_modules.py` in the style of `10_u2d_speeds.py`:
+- An assembler with `status = working` → `(unit, 0)` in `u.ss`; set to `no_power` → `(unit, 2)` sent
+  within 120 ticks; unchanged for 400 ticks → no repeat in that window.
+- A beacon with two speed modules (whatever the fake supports; if `get_module_inventory` isn't
+  faked, add the least fake needed and say so) → `u.md` has `[unit, 2, id, id]`; remove one →
+  `[unit, 2, id, 0]` sent again.
+- `tools/run-tests.sh` passes in full, and `tools/protocol.py` (if the run doesn't include it)
+  accepts the new rows.
+
+---
+
+## CS1: The capture mod's `logistics` scene
+
+**Goal:** `capture.py --scene logistics` paints belts carrying items, fed and emptied by inserters,
+with a splitter, an underground pair, side-loading and a turn, kept running by the capture mod.
+
+**Context:** read `tools/capture/unleashed-capture/control.lua` (`machines_scene` for the pattern:
+clearing, sand, `put`, power from an `electric-energy-interface`, `storage.machines`,
+`keep_working`), `tools/capture/capture.py` (`--scene` choices) and `tools/capture/cases.json`.
+
+**Files:** `tools/capture/unleashed-capture/control.lua`, `tools/capture/capture.py`,
+`tools/capture/cases.json`.
+
+**Steps:**
+1. `logistics_scene(msg, surface)`, centred on `cx, cy` (integers from `msg.x`, `msg.y`). Clear and
+   sand `cx-20 .. cx+20` by `cy-12 .. cy+12` as `machines_scene` does (entities but the character,
+   decoratives). Power: an `electric-energy-interface` at `(cx-18, cy-10)` with
+   `power_production = 1e9`, `electric_buffer_size = 1e9`, and `substation`s at `(cx-10, cy-6)`,
+   `(cx+8, cy-6)`, `(cx-10, cy+6)`, `(cx+8, cy+6)`. Belt tiles go at `(x + 0.5, y + 0.5)`.
+   1. **Main line** (`y = cy-8`, going east): a `wooden-chest` at `(cx-16, cy-10)` with 4800
+      `iron-plate`, an `inserter` at `(cx-16, cy-9)` that takes from the chest above and drops onto
+      the belt below. Factorio 2.x inserters face the way they pick up from: create it with
+      `direction = defines.direction.north`, and afterwards check `inserter.pickup_position.y <
+      inserter.position.y`; if it isn't, destroy it and create it facing south. Do the same check
+      for every inserter below (the pickup side named in each step),
+      `transport-belt`s from `x = cx-16` to `cx-9`, an `underground-belt` pair (entrance `cx-8`
+      type "input", exit `cx-5` type "output"), belts `cx-4 .. cx-1`, a `splitter` at `x = cx`
+      spanning `y = cy-8 .. cy-7` (its position `(cx + 0.5, cy - 7)`, direction east), then two
+      belt lines `cx+1 .. cx+10` at `y = cy-8` and `y = cy-7` (going east), each ending in a `fast-inserter`
+      at `x = cx+11` (pickup west: the belt's last tile) dropping into a `wooden-chest` at `x = cx+12`.
+   2. **Side-load:** a `wooden-chest` at `(cx-3, cy-12)` with 4800 `copper-plate`, an `inserter` at
+      `(cx-3, cy-11)` (pickup north) dropping onto a `transport-belt` going south at
+      `(cx-3, cy-10)` and `(cx-3, cy-9)`, which runs into the side of the main line's belt at
+      `(cx-3, cy-8)`.
+   3. **A loop** (`fast-transport-belt`, clockwise): the rectangle whose corner tiles are
+      `(cx-12, cy+2)`, `(cx-2, cy+2)`, `(cx-2, cy+6)`, `(cx-12, cy+6)`: the top side going east, the
+      right side south, the bottom side west, the left side north (each corner tile takes the
+      direction of the side it starts, so the turns form by themselves). A `wooden-chest` at
+      `(cx-7, cy-2)` with 2000 `iron-gear-wheel` and 2000 `coal`, and a `long-handed-inserter` at
+      `(cx-7, cy)` (pickup north, two tiles away) dropping two tiles south onto the loop's top side
+      at `(cx-7, cy+2)`. A `bulk-inserter` at `(cx-7, cy+7)` (pickup north: the loop's bottom side)
+      into a `wooden-chest` at `(cx-7, cy+8)`.
+   4. **A turn on its own:** `transport-belt`s going east at `y = cy+4` for `x = cx+2 .. cx+5`, then
+      going south at `x = cx+6` for `y = cy+4 .. cy+8` (the tile `(cx+6, cy+4)` faces south, so it
+      turns). A `wooden-chest` at `(cx+2, cy+2)` with 4800 `iron-plate` and an `inserter` at
+      `(cx+2, cy+3)` (pickup north) feed it; an `inserter` at `(cx+6, cy+9)` (pickup north) empties it
+      into a `wooden-chest` at `(cx+6, cy+10)`.
+   5. Remember every chest that is filled and every chest that is emptied in `storage.logistics =
+      {fill = {{entity, item, count}...}, empty = {entities}}`.
+   6. Return `{t = "scene_done", id = msg.id, placed = placed, failed = failed}`.
+2. Keeping it running: extend `keep_working` (it runs every 60 ticks): for each `fill` entry top
+   the chest up to its count (`insert` the difference), for each `empty` chest `clear()` its
+   inventory. Return early when `storage.logistics` is nil as for machines.
+3. `scene(msg)`: dispatch `"logistics"`. `capture.py`: add `logistics` to the `--scene` choices.
+4. `cases.json`: the scene `{"name": "logistics", "at": "-60,-80"}` (after `machines`) and a case
+   `{"name": "logistics", "at": "-60,-80", "size": "1536x1024", "look": "items move along belts at
+   the game's speed and spacing; through the underground, splitter, turn and side-load; inserter
+   hands swing and carry items"}`.
+
+**Out of scope:** the client; other scenes.
+
+**Acceptance:** `luac -p` (or `lua -e 'loadfile(...)'` if luac isn't installed) on control.lua
+passes; `python3 -m py_compile tools/capture/capture.py`; `python3 -c "import json;
+json.load(open('tools/capture/cases.json'))"`. The scene itself is checked by the tester afterwards.

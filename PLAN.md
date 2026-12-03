@@ -651,9 +651,38 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     (`look.py`) is still to do: offscreen captures draw one frame.
   - The sprite atlas grows to 4 pages of 4096x4096 for the machines scene.
 
-**Next:**
-1. The rest of Phase 1: pan-smoothness checks (see the harness), smoke and particles, beacon module
-   visuals, additive layers by day. Decoratives later (nice to have).
+## Phase 1: the rest (planned 2026-12-03)
+
+Briefs: `.claude/briefs/phase1-rest.md`, on branch `phase1`. Everything below is in scope (chosen with
+the user): decoratives, items on belts, live inserter hands, machine smoke, additive layers by day,
+module visuals and status lights, radar rotation, and a pan-smoothness check.
+
+**Decisions:**
+- **Belt items from the client's own simulation** (`bs`): lanes and items as the bridge reads them,
+  moved on tick by tick by the belt rules, re-read when a drift check disagrees (`bre`). Not `bi`
+  positions.
+- **Inserter hands replayed from events** (`ie`): each swing from its pick or drop tick at the
+  prototype's rotation and extension speeds, round the base. Not `ih` samples.
+- **Smoke v1 is machine smoke:** burner energy sources' and generators' `smoke`, with each
+  `trivial-smoke` prototype's parameters. No event particles (mining debris etc.).
+- **Machine statuses and modules** come from new bridge messages `u.ss` and `u.md`.
+- Decoratives at their tile, with a stable per-position variation and jitter (plausible, not the
+  game's own layout).
+
+**Tracks and waves:**
+
+| Track | Wave 1 (parallel) | Wave 2 | Wave 3 (drawing) |
+|---|---|---|---|
+| Protocol | P1: decode `iprotos`, `dprotos`, `dec`, `ie`, `bs`, `u.ss`, `u.md`; hello flags; `bre` | W1: the game takes them in | |
+| Belts | BS1: simulation core (lanes, joins, side-loading, walls, reads, drift checks) | BS2: splitters, holds, hints, stacks | BI1: items on belts |
+| Inserters | A2: swing data; IE1: hands from events | (W1) | IH1: hands and held items |
+| Items | A1: item pictures and icons, module looks | | (BI1, IH1) |
+| Decoratives | (scaffold: render layer) | (W1) | D1 |
+| Smoke | SM1: smoke data | SM2: simulation | SM3: drawing |
+| Machines | R1: additive layers by day; A3: module visuals, status colours; BR1 (bridge): `u.ss`, `u.md` | (W1) | MV1: modules, status lights; RD1: radar |
+| Checks | PS1: pan-smoothness tool; CS1: `logistics` capture scene | | tester runs |
+
+Wave 2 and 3 briefs are written once wave 1 is merged, against the merged code.
 
 ## Phases
 
