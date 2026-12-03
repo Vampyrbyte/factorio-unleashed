@@ -253,8 +253,8 @@ impl BeltSim {
     }
 
     /// `sx`: on `tick`, splitter `unit`'s side `side` had item `out[0]` on its half 0 output and
-    /// `out[1]` on its half 1 output (0: none). The hint is kept by item id alone, so `_unit` and
-    /// `_side` are not used yet.
+    /// `out[1]` on its half 1 output (0: none). Item ids are unique across the game, so the hint is
+    /// kept by item id alone, and `_unit` and `_side` are not used.
     pub fn hint(&mut self, _unit: u64, _side: u8, tick: u64, out: [u64; 2]) {
         for (half, uid) in out.into_iter().enumerate() {
             if uid != 0 {
@@ -753,9 +753,9 @@ fn disagrees(sim: Summary, read: Summary) -> bool {
     sim.count != read.count || (sim.front - read.front).abs() > DRIFT || (sim.back - read.back).abs() > DRIFT
 }
 
-/// A belt unit's number, from a lane key.
+/// A belt unit's number, from a lane key (unit x 8 + line, lines 1 to 8).
 fn unit_of(key: i64) -> u64 {
-    key.div_euclid(8) as u64
+    (key - 1).div_euclid(8) as u64
 }
 
 /// A lane's line index (1 to 8), from its key.
@@ -1009,6 +1009,22 @@ mod tests {
         sim.check(9, 5, Summary { count: 1, front: 80, back: 80 });
         assert_eq!(sim.take_rereads(), vec![9]);
         assert!(sim.take_rereads().is_empty());
+    }
+
+    #[test]
+    fn line_eight_belongs_to_its_own_unit() {
+        assert_eq!(unit_of(8), 0);
+        assert_eq!(unit_of(88), 10);
+        assert_eq!(unit_of(89), 11);
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(10, 8, 0, 0));
+        sim.set_items(88, 0, &[(1, 5, 100, 1)]);
+        sim.set_off(11, true);
+        sim.advance_to(5);
+        assert_eq!(positions(&sim, 88), vec![60]);
+        sim.set_off(10, true);
+        sim.advance_to(10);
+        assert_eq!(positions(&sim, 88), vec![60]);
     }
 
     #[test]
