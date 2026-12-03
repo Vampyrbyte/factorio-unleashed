@@ -673,11 +673,19 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
   - **Checks:** `tools/capture/pan.py` (frame intervals and camera steps while auto-panning; passes
     offline at 60 Hz); the capture mod's `logistics` scene. The offscreen view settles with a 2% sprite
     wobble (moving items).
-  - Known differences: smoke has a compact, denser head about 2 tiles up where the game's column is wide
-    and faint (frequency units and puff growth to check); ore under the machines scene's drills is
-    sparser; a belt stops a little short of a splitter; the steam-engine case was once drawn at night
-    late in a long harness session (not reproduced); additive glow may be brighter at night (drawn in
-    the frame and as light). Inserter swings, smoke motion and radar speed need the live `look.py` check.
+  - **Fixes after the user's live check (wave 4):** underground belts (exit pictures, a belt under them,
+    hoods over items), splitters (top patch, belts under both halves, structure over items), each item
+    on one lane only (re-reads move it), inserters' picks take items off belts and their drops (`ho`)
+    put them on, inserter arms bend at an elbow (two fixed-length segments), smoke drifts with the
+    bridge's wind (`u.wd`) slowing by `movement_slow_down_factor` and puffs per animation cycle (Factorio's
+    SmokeSource `frequency`), trees and rocks take the game's variation and colour index (`extra.tv`,
+    `extra.tc`). `harness.py` after it: `belts` 15.20 -> 7.88, `natural` 16.67 -> 14.01, `inserters`
+    15.33 -> 15.72 (arms in a different phase), the rest unchanged.
+  - Known differences: tree leaves are tinted by plain multiplying (the game's tree shader blends its
+    light tints differently: ours come out bluer and less red); ore under the machines scene's drills is
+    sparser; the steam-engine case was once drawn at night late in a long harness session (not
+    reproduced); additive glow may be brighter at night; belts and the radar flicker while their frames
+    load (left as is).
 
 ## Phase 1: the rest (planned 2026-12-03)
 
