@@ -7,6 +7,7 @@ pub mod lighting;
 pub mod loader;
 pub mod machines;
 pub mod shaders;
+pub mod smoke;
 pub mod tiles;
 pub mod wires;
 
@@ -21,6 +22,7 @@ pub use install::{Install, cache_dir, ensure_dump, load_dump};
 pub use lighting::{DaytimeLut, LampGraphics, LightDef};
 pub use loader::{Loaded, Pixels, SpriteLoader};
 pub use machines::{Visualisation, WorkingGraphics};
+pub use smoke::{SmokeLook, SmokeSource};
 pub use tiles::{
     MainPictures, Material, Piece, PieceKind, PieceSet, SpecialTransition, TileEffect, TileGraphics, TilePictures,
     Transition, pick_weighted,
@@ -41,6 +43,10 @@ pub struct GraphicsDb {
     /// The same, measured from their pixels: filled by the caller (it reads the install), see
     /// [`WirePictures::measure`].
     pub wires: Option<WireStyle>,
+    /// Smoke looks (`trivial-smoke` prototypes), by name.
+    pub smokes: HashMap<String, SmokeLook>,
+    /// Entities' smoke sources, by prototype name (entities with at least one).
+    pub entity_smoke: HashMap<String, Vec<SmokeSource>>,
     /// The day/night colour table, from `utility-constants`.
     pub daytime_lut: Option<DaytimeLut>,
     /// The night colour table (256 x 16 RGBA8): filled by the caller (it reads the install, see
@@ -73,6 +79,13 @@ impl GraphicsDb {
                 }
             }
         }
+        if let Some(smokes) = types.get("trivial-smoke").and_then(Value::as_object) {
+            for (name, proto) in smokes {
+                if let Some(s) = SmokeLook::from_prototype(proto) {
+                    db.smokes.insert(name.clone(), s);
+                }
+            }
+        }
         if let Some(tiles) = types.get("tile").and_then(Value::as_object) {
             for (name, proto) in tiles {
                 if let Some(t) = TileGraphics::from_prototype(proto) {
@@ -85,6 +98,10 @@ impl GraphicsDb {
             for (name, proto) in protos {
                 if !is_entity(proto) {
                     continue;
+                }
+                let smoke = smoke::entity_smoke(proto);
+                if !smoke.is_empty() {
+                    db.entity_smoke.insert(name.clone(), smoke);
                 }
                 if let Some(p) = PoleWires::from_prototype(proto) {
                     db.poles.insert(name.clone(), p);
