@@ -74,7 +74,9 @@ fn elbow(base: (f64, f64), base_h: f64, hand: (f64, f64), hand_h: f64, l1: f64, 
     let (a, h) = if big_d < EPS || big_d >= l1 + l2 {
         (big_d * l1 / (l1 + l2), 0.0)
     } else {
-        let a = (big_d * big_d + l1 * l1 - l2 * l2) / (2.0 * big_d);
+        // Between the base and the hand: a hand closer than the segments' difference folds the arm up
+        // over the line rather than past the hand.
+        let a = ((big_d * big_d + l1 * l1 - l2 * l2) / (2.0 * big_d)).clamp(0.0, big_d);
         (a, (l1 * l1 - a * a).max(0.0).sqrt())
     };
     let (along, height) = (a * ux + h * nx, base_h + a * uy + h * ny);
@@ -1075,6 +1077,16 @@ mod tests {
         let len = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
         assert!((len(raised_base, e) - l1).abs() < 1e-9);
         assert!((len(e, raised_hand) - l2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn elbow_of_a_folded_arm_stays_between_base_and_hand() {
+        // l2 much longer than l1 and the hand near: no exact pose, the elbow stays over the line.
+        let (x, y) = elbow((0.0, 0.0), 0.0, (0.3, 0.0), 0.0, 1.0, 2.0);
+        assert!((0.0..=0.3).contains(&x), "x {x}");
+        assert!(y < 0.0, "y {y}");
+        let (x, _) = elbow((0.0, 0.0), 0.0, (0.3, 0.0), 0.0, 2.0, 0.5);
+        assert!((0.0..=0.3).contains(&x), "x {x}");
     }
 
     #[test]
