@@ -28,7 +28,6 @@ pub struct Emitter {
     pub vertical_speed_deviation: f64,
     pub frame_deviation: f64,
     pub height: f64,
-    pub vertical_slowdown: f64,
 }
 
 /// One puff in the air.
@@ -43,7 +42,7 @@ struct Puff {
     /// Its drift, tiles per tick: the wind's when it was puffed out, slowing by its smoke's
     /// `movement_slow_down_factor` each tick.
     vel: [f64; 2],
-    /// How much `vz` shrinks each tick (from the emitter).
+    /// How much `vz` shrinks each tick: the smoke's `movement_slow_down_factor`, as its drift.
     slowdown: f64,
     age: u32,
     duration: u32,
@@ -192,7 +191,7 @@ impl Smoke {
                     prev_height: e.height,
                     vz,
                     vel: if look.affected_by_wind { wind } else { [0.0, 0.0] },
-                    slowdown: e.vertical_slowdown,
+                    slowdown: look.slow_down as f64,
                     age: 0,
                     duration: look.duration,
                     frame0: e.frame_deviation * r(3),
@@ -278,7 +277,6 @@ mod tests {
             vertical_speed_deviation: 0.0,
             frame_deviation: 0.0,
             height: 0.0,
-            vertical_slowdown: 1.0,
         }
     }
 
@@ -574,7 +572,7 @@ mod rate_tests {
             colour: [1.0; 4],
             cyclic: false,
             affected_by_wind: false,
-            slow_down: 1.0,
+            slow_down: 0.995,
         }
     }
 
@@ -595,7 +593,6 @@ mod rate_tests {
             vertical_speed_deviation: 0.0,
             frame_deviation: 60.0,
             height: 0.0,
-            vertical_slowdown: 0.965,
         };
         let mut smoke = Smoke::default();
         smoke.advance_to(0, std::slice::from_ref(&e), &looks);
@@ -622,7 +619,6 @@ mod rate_tests {
             vertical_speed_deviation: 0.0,
             frame_deviation: 0.0,
             height: 0.0,
-            vertical_slowdown: 1.0,
         };
         let mut smoke = Smoke::default();
         smoke.advance_to(0, std::slice::from_ref(&e), &looks);
@@ -635,5 +631,58 @@ mod rate_tests {
         out.clear();
         smoke.puffs(1.0, &looks, &mut out);
         assert!((out[0].scale - 1.0).abs() < 1e-6, "spread scale {}", out[0].scale);
+    }
+
+    /// A puff at its birth, rising at `vz` and slowing by `slowdown` each tick, with no drift.
+    fn rising(vz: f64, slowdown: f64) -> Puff {
+        Puff {
+            smoke: Arc::from("s"),
+            pos: [0.0; 2],
+            prev: [0.0; 2],
+            height: 0.0,
+            prev_height: 0.0,
+            vz,
+            vel: [0.0; 2],
+            slowdown,
+            age: 0,
+            duration: 600,
+            frame0: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_furnace_puffs_are_about_a_tile_apart_at_their_base() {
+        // Puffs 12 ticks apart: the older is 24 ticks old, the younger 12, at 0.08 tiles a tick
+        // slowing by 0.995 a tick (the smoke's own factor).
+        let looks = HashMap::from([("s".to_string(), look(600))]);
+        let mut smoke = Smoke::default();
+        smoke.puffs.push(rising(0.08, 0.995));
+        for n in 1..=12 {
+            smoke.step(n, &[], &looks);
+        }
+        smoke.puffs.push(rising(0.08, 0.995));
+        for n in 13..=24 {
+            smoke.step(n, &[], &looks);
+        }
+        let mut out = Vec::new();
+        smoke.puffs(1.0, &looks, &mut out);
+        assert_eq!(out.len(), 2);
+        let spacing = (out[0].pos[1] - out[1].pos[1]).abs();
+        assert!((0.85..=1.0).contains(&spacing), "spacing {spacing} tiles");
+    }
+
+    #[test]
+    fn a_puff_rises_past_five_tiles_by_age_300() {
+        let looks = HashMap::from([("s".to_string(), look(600))]);
+        let mut smoke = Smoke::default();
+        smoke.puffs.push(rising(0.08, 0.995));
+        for n in 1..=300 {
+            smoke.step(n, &[], &looks);
+        }
+        let mut out = Vec::new();
+        smoke.puffs(1.0, &looks, &mut out);
+        assert_eq!(out.len(), 1);
+        let up = -out[0].pos[1];
+        assert!((5.0..=15.0).contains(&up), "height {up} tiles");
     }
 }

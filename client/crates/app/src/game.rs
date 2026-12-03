@@ -895,7 +895,6 @@ fn emitters_for(
             vertical_speed_deviation: src.vertical_speed_deviation as f64,
             frame_deviation: src.frame_deviation as f64,
             height: src.height as f64,
-            vertical_slowdown: src.vertical_slowdown as f64,
         });
     }
 }
@@ -1021,7 +1020,6 @@ mod tests {
             vertical_speed_deviation: 0.01,
             frame_deviation: 3.0,
             height: 0.5,
-            vertical_slowdown: 0.9,
         }
     }
 
