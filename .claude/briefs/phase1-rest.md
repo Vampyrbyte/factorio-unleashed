@@ -1364,7 +1364,7 @@ fn random(a: u64, b: u64, c: u64) -> f64;
       `pos = at + [deviation[0] * (2 r(0) - 1), deviation[1] * (2 r(1) - 1)]`, `prev = pos`,
       `height = prev_height = emitter.height`, `vz = vertical_speed + vertical_speed_deviation *
       (2 r(2) - 1)`, `age 0`, `duration` from the look, `frame0 = frame_deviation * r(3)`; `owed -= 1`.
-3. `puffs(frac, ...)`: for each puff with a look: `a = age as f64 + frac` (capped at duration);
+3. `puffs(frac, ...)`: for each puff with a look: `a = (age - 1 + frac).max(0)` (capped at duration; frac 0 is the previous tick, 1 the current one);
    position `lerp(prev, pos, frac)` with y minus `lerp(prev_height, height, frac)`; `scale =
    start + (end - start) * min(a / spread, 1)` (spread 0 → end scale); `opacity = fade_in_factor *
    fade_away_factor` with `fade_in_factor = min(a / fade_in, 1)` (1 when fade_in is 0) and
@@ -1379,7 +1379,7 @@ frequency 60 (one puff a tick), no deviations, vertical speed 0.1, slowdown 1.0,
   one more or less: assert 9..=11).
 - After 200 ticks, at most 100 + 1 alive (they expire at age 100).
 - One puff (frequency so low that exactly one spawned: test by emitting with frequency 60 for a
-  single tick, then an empty emitter list): at age 10, `puffs(0.0)`: scale `0.2 + 0.8 * 0.1 =
+  single tick, then an empty emitter list): at age 10, `puffs(1.0)`: scale `0.2 + 0.8 * 0.1 =
   0.28`, opacity 1.0 (fade_in reached, fade_away (100-10)/50 capped 1), position `[0.05, -1.0]`
   (wind 0.005 x 10; height 0.1 x 10).
 - At age 75 its opacity is `(100 - 75) / 50 = 0.5`.
