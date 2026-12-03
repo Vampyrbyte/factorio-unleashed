@@ -622,7 +622,7 @@ fn radar_orientation(ticks: f64, speed: f32) -> u16 {
 }
 
 /// Applies one `bs` message to the belt simulation: shapes first, then the removals, switches,
-/// reads, walls and drift checks. Holds, hints and packed checks are not used yet.
+/// reads, walls and drift checks, then holds, splitter hints and packed checks.
 fn apply_belt_sim(sim: &mut BeltSim, b: &BeltSimMsg) {
     for m in &b.meta {
         sim.set_shape(LaneShape {
@@ -650,6 +650,19 @@ fn apply_belt_sim(sim: &mut BeltSim, b: &BeltSimMsg) {
     }
     for c in &b.checks {
         sim.check(c.key, c.tick, Summary { count: c.count, front: c.front, back: c.back });
+    }
+    // After the reads, so a hold isn't cleared by a read in the same message.
+    for &(key, _) in &b.holds {
+        sim.set_hold(key);
+    }
+    for h in &b.hints {
+        sim.hint(h.unit, h.side, h.tick, h.out);
+    }
+    // A packed lane's ids belong with its drift check in the same message, read on that check's tick.
+    for &(key, front, back) in &b.packed {
+        if let Some(c) = b.checks.iter().find(|c| c.key == key) {
+            sim.check_packed(key, c.tick, front, back);
+        }
     }
 }
 
