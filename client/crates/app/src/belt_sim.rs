@@ -310,6 +310,10 @@ impl BeltSim {
             let Some(lane) = self.lanes.get(key) else {
                 continue;
             };
+            // An underground entrance's hidden lines run under the ground: their items aren't seen.
+            if lane.shape.kind == 4 {
+                continue;
+            }
             for item in &lane.items {
                 let along = f64::from(item.prev) + f64::from(item.pos - item.prev) * frac;
                 let [x, y] = lane_point(&lane.shape, along);
@@ -887,6 +891,18 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn items_under_the_ground_are_not_drawn() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(LaneShape { kind: 4, ..east(1, 3, 0, 0) });
+        sim.set_shape(east(2, 1, 512, 0));
+        sim.set_items(11, 0, &[(1, 5, 100, 1)]);
+        sim.set_items(17, 0, &[(2, 5, 100, 1)]);
+        let mut out = Vec::new();
+        sim.items(0.0, &mut out);
+        assert_eq!(out.iter().map(|d| d.uid).collect::<Vec<_>>(), vec![2]);
     }
 
     #[test]

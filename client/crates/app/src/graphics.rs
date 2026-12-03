@@ -699,9 +699,14 @@ impl Graphics {
             let Some(layer) = look.layers.first() else { continue };
             let scale = p.scale as f32;
             let size = layer.size_tiles().map(|s| s * scale);
-            let centre = (p.pos[0] + layer.shift[0] as f64 * p.scale, p.pos[1] + layer.shift[1] as f64 * p.scale);
+            // The picture's shift is a fixed offset: scaled with the puff, the smoke would drift sideways as
+            // it grows (the game's rises straight up).
+            let centre = (p.pos[0] + layer.shift[0] as f64, p.pos[1] + layer.shift[1] as f64);
+            // Smoke colours are premultiplied (`{0.4, 0.4, 0.4, 0.4}` is white at 40%): the tint takes the
+            // colour back out of the alpha.
             let [r, g, b, a] = look.colour;
-            let tint = [r, g, b, a * p.opacity as f32];
+            let un = |c: f32| if a > 0.0 { (c / a).min(1.0) } else { c };
+            let tint = [un(r), un(g), un(b), a * p.opacity as f32];
             let key =
                 (2, RenderLayer::AirObject, (p.pos[1] * 256.0).floor() as i64, (p.pos[0] * 256.0).floor() as i64, 0);
             self.push_frame(layer, p.progress, centre, size, tint, key, out);

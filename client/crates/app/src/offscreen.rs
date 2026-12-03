@@ -47,6 +47,13 @@ struct Progress {
 }
 
 impl Progress {
+    /// Whether the view is unchanged since `before`. The sprite count may wobble a little: items on
+    /// belts, inserter hands and smoke come and go every tick (2% or 8 sprites, whichever is more).
+    fn same_as(&self, before: &Progress) -> bool {
+        let slack = (before.sprites / 50).max(8);
+        Progress { sprites: before.sprites, ..*self } == *before && self.sprites.abs_diff(before.sprites) <= slack
+    }
+
     fn complete(&self) -> bool {
         self.chunks_with_tiles == self.chunks_in_view
             && self.pending == 0
@@ -89,7 +96,7 @@ pub fn run(req: Request) -> Result<()> {
         };
         let now = Instant::now();
         match last {
-            Some((p, since)) if p == progress => {
+            Some((p, since)) if progress.same_as(&p) => {
                 if progress.complete() && now - since >= SETTLE {
                     break;
                 }

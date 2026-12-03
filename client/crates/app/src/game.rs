@@ -161,6 +161,10 @@ impl Game {
                             }
                         }
                         ServerMsg::HandEvents(list) => {
+                            if !list.is_empty() {
+                                let picks = list.iter().filter(|e| e.kind == 1).count();
+                                log::debug!("ie: {} events, {picks} picks, {} arms", list.len(), self.hands.len());
+                            }
                             for e in list {
                                 let event = Event {
                                     kind: e.kind,

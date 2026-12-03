@@ -9,8 +9,9 @@ use unleashed_assets::SmokeLook;
 
 /// The most puffs alive at once; emitters skip spawning beyond it.
 pub const MAX_PUFFS: usize = 4096;
-/// Wind drift for smoke `affected_by_wind`, tiles per tick (east). Tuned against captures.
-pub const WIND: [f64; 2] = [0.005, 0.0];
+/// Wind drift for smoke `affected_by_wind`, tiles per tick. None: against the captures, the game's
+/// machine smoke rises straight up.
+pub const WIND: [f64; 2] = [0.0, 0.0];
 /// The most ticks one `advance_to` simulates.
 const MAX_CATCH_UP: u64 = 300;
 
@@ -302,7 +303,7 @@ mod tests {
         let p = &out[0];
         assert!((p.scale - 0.28).abs() < 1e-6, "scale {}", p.scale);
         assert!((p.opacity - 1.0).abs() < 1e-9, "opacity {}", p.opacity);
-        assert!((p.pos[0] - 0.05).abs() < 1e-9, "x {}", p.pos[0]);
+        assert!((p.pos[0] - WIND[0] * 10.0).abs() < 1e-9, "x {}", p.pos[0]);
         assert!((p.pos[1] + 1.0).abs() < 1e-9, "y {}", p.pos[1]);
         assert!((p.progress - 10.0).abs() < 1e-9);
     }
@@ -421,7 +422,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         let p = &out[0];
         // Nine wind steps and nine ticks of rise: the state at age 9.
-        assert!((p.pos[0] - 0.045).abs() < 1e-9, "x {}", p.pos[0]);
+        assert!((p.pos[0] - WIND[0] * 9.0).abs() < 1e-9, "x {}", p.pos[0]);
         assert!((p.pos[1] + 0.9).abs() < 1e-9, "y {}", p.pos[1]);
         assert!((p.scale - 0.272).abs() < 1e-6, "scale {}", p.scale);
         assert!((p.opacity - 0.9).abs() < 1e-9, "opacity {}", p.opacity);
