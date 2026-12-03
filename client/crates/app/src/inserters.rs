@@ -181,18 +181,23 @@ impl Hands {
         let r = r0 + (r1 - r0).signum() * reach;
 
         // How far round the swing between pickup and drop the hand is, going the leg's way.
-        let other = match leg.to {
-            Target::Pickup => Some(spec.drop),
-            Target::Drop => Some(spec.pickup),
-            Target::Stay => None,
-        };
-        let lift = other.map_or(0.0, |o| {
-            let s = delta.signum();
-            let (ao, _) = polar(o, spec.base);
-            let full = ((a1 - ao) * s).rem_euclid(TAU);
-            let done = ((a - ao) * s).rem_euclid(TAU);
+        // A stay keeps the lift the hand has where it is (it isn't moving).
+        let arc = |from: [f64; 2], to: [f64; 2], s: f64, a: f64| {
+            let (af, _) = polar(from, spec.base);
+            let (at, _) = polar(to, spec.base);
+            let full = ((at - af) * s).rem_euclid(TAU);
+            let done = ((a - af) * s).rem_euclid(TAU);
             if full < 1e-6 || done > full { 0.0 } else { (PI * done / full).sin() }
-        });
+        };
+        let lift = match leg.to {
+            Target::Pickup => arc(spec.drop, spec.pickup, delta.signum(), a),
+            Target::Drop => arc(spec.pickup, spec.drop, delta.signum(), a),
+            Target::Stay => {
+                // Which way round the hand was swinging is lost; take the arc that holds it.
+                let (a0, _) = polar(leg.from, spec.base);
+                arc(spec.pickup, spec.drop, 1.0, a0).max(arc(spec.pickup, spec.drop, -1.0, a0))
+            }
+        };
         Some(HandLook { pos: [spec.base[0] + r * a.cos(), spec.base[1] + r * a.sin()], held: leg.held, lift })
     }
 
@@ -460,5 +465,49 @@ mod tests {
             let d = screen_distance(&hands.hand(5, &SPEC, 100.0 + p * swing).unwrap(), 0.6);
             assert!((d - want).abs() < 0.1 * want, "at {p}: {d}, want {want}");
         }
+    }
+
+    #[test]
+    fn a_stay_mid_swing_keeps_the_lift() {
+        let mut hands = Hands::default();
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 0));
+        let tick = 100.0 + 0.5 / 0.014 * 0.3;
+        let before = hands.hand(5, &SPEC, tick).unwrap();
+        assert!(before.lift > 0.5);
+        // The status stops the hand where it is.
+        hands.apply(5, &event(3, tick as u64, 1, 7, 1, before.pos, 0));
+        let after = hands.hand(5, &SPEC, tick as u64 as f64 + 5.0).unwrap();
+        let at = hands.hand(5, &SPEC, tick as u64 as f64).unwrap();
+        assert_near(after.pos, at.pos);
+        assert!((after.lift - at.lift).abs() < 0.01 && (at.lift - before.lift).abs() < 0.05);
+    }
+
+    #[test]
+    fn a_leg_starting_mid_swing_keeps_the_lift_without_a_jump() {
+        let mut hands = Hands::default();
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 0));
+        let tick = 100.0 + 0.5 / 0.014 * 0.3;
+        let before = hands.hand(5, &SPEC, tick).unwrap();
+        // A sync restarts the swing from the hand's position, towards the same target.
+        hands.apply(5, &event(4, tick as u64, 1, 7, 0, before.pos, 0));
+        let after = hands.hand(5, &SPEC, tick as u64 as f64).unwrap();
+        assert!((after.lift - before.lift).abs() < 0.05, "{} then {}", before.lift, after.lift);
+    }
+
+    #[test]
+    fn a_reversed_swing_lifts_without_a_jump_at_its_start() {
+        let mut hands = Hands::default();
+        // Picked from a belt: the drop swings back the other way (dir -1).
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 33));
+        hands.apply(5, &event(2, 140, 0, 7, 0, [0.0, 1.2], 0));
+        let start = hands.hand(5, &SPEC, 140.0).unwrap();
+        assert!(start.lift.abs() < 1e-6);
+        let mid = hands.hand(5, &SPEC, 140.0 + 0.5 / 0.014 / 2.0).unwrap();
+        assert!((mid.lift - 1.0).abs() < 1e-6);
+        let tick = 140.0 + 0.5 / 0.014 * 0.3;
+        let before = hands.hand(5, &SPEC, tick).unwrap();
+        hands.apply(5, &event(4, tick as u64, 0, 7, 0, before.pos, 0));
+        let after = hands.hand(5, &SPEC, tick as u64 as f64).unwrap();
+        assert!((after.lift - before.lift).abs() < 0.05, "{} then {}", before.lift, after.lift);
     }
 }

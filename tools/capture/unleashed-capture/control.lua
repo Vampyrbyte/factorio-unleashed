@@ -690,6 +690,10 @@ local function hands(msg)
   local list = surface.find_entities_filtered {
     position = { tonumber(msg.x) or 0, tonumber(msg.y) or 0 }, radius = tonumber(msg.r) or 30, type = "inserter",
   }
+  if hands_job then
+    log("hands request ignored: a log is already running")
+    return { t = "hands_busy", id = msg.id }
+  end
   hands_job = { list = list, left = tonumber(msg.ticks) or 600, path = tostring(msg.path or "capture/hands.csv"), rows = {} }
   return { t = "hands_started", id = msg.id, tick = game.tick, count = #list }
 end
@@ -727,7 +731,11 @@ end)
 
 -- Without the bridge nobody reads the socket: read it here then.
 script.on_event(defines.events.on_tick, function()
-  hands_tick()
+  local ok, err = pcall(hands_tick)
+  if not ok then
+    log("hands log failed: " .. tostring(err))
+    hands_job = nil
+  end
   if not script.active_mods["unleashed-bridge"] then
     pcall(helpers.recv_udp)
   end

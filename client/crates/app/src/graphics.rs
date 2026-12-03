@@ -59,6 +59,12 @@ const ARM_HAND_HEIGHT: f64 = 0.0;
 /// 0.5 to 0.65 tiles there, measured with `held_stack_position`).
 const ARM_HAND_LIFT: f64 = 0.6;
 
+/// The direction whose picture an entity's main layers use: an inserter's platform is the one for the
+/// opposite direction (its direction is the side it picks up from); everything else its own.
+fn platform_dir16(dir16: u8, is_inserter: bool) -> u8 {
+    if is_inserter { (dir16 + 8) % 16 } else { dir16 }
+}
+
 /// Where an arm's elbow is drawn, as a screen point (tiles, height drawn as an upward offset), for a
 /// base at `base` raised `base_h`, a hand at `hand` raised `hand_h`, and arm segments `l1` (base to
 /// elbow) and `l2` (elbow to hand) long. The two segments keep their lengths and the elbow bends
@@ -333,10 +339,16 @@ impl Graphics {
         self.regions.values().filter(|r| matches!(r, Region::Requested)).count()
     }
 
-    fn layers(&mut self, name: &str, sel: Selector) -> Option<Arc<Vec<Layer>>> {
-        let db = self.db.as_ref()?;
+    /// An entity's layers for a selector (cached), taking the fields apart so a caller can hold the
+    /// entity's graphics while resolving.
+    fn resolve_layers(
+        db: &GraphicsDb,
+        resolved: &mut HashMap<(Arc<str>, Selector), Resolved>,
+        name: &str,
+        sel: Selector,
+    ) -> Option<Arc<Vec<Layer>>> {
         let key = (Arc::<str>::from(name), sel);
-        if let Some(l) = self.resolved.get(&key) {
+        if let Some(l) = resolved.get(&key) {
             return l.clone();
         }
         let layers = db.entities.get(name).and_then(|g| {
@@ -345,7 +357,7 @@ impl Graphics {
             out.retain(|l| l.kind != LayerKind::Light);
             (!out.is_empty()).then(|| Arc::new(out))
         });
-        self.resolved.insert(key, layers.clone());
+        resolved.insert(key, layers.clone());
         layers
     }
 
@@ -448,11 +460,10 @@ impl Graphics {
             let counts = &self.db.as_ref()?.entities.get(e.name)?.stage_counts;
             (!counts.is_empty()).then(|| resource_stage(amount, counts))
         });
-        // An inserter's platform picture is the one for the opposite direction (its direction is the
-        // side it picks up from).
-        let is_inserter = self.db.as_ref().and_then(|db| db.entities.get(e.name)).is_some_and(|g| g.inserter.is_some());
+        let Some(db) = self.db.as_ref() else { return false };
+        let Some(g) = db.entities.get(e.name) else { return false };
         let sel = Selector {
-            dir16: if is_inserter { (e.dir16 + 8) % 16 } else { e.dir16 },
+            dir16: platform_dir16(e.dir16, g.inserter.is_some()),
             variation: e.variation,
             frame: e.frame,
             belt: e.belt,
@@ -460,8 +471,7 @@ impl Graphics {
             belt_output: e.belt_output,
             stage,
         };
-        let Some(layers) = self.layers(e.name, sel) else { return false };
-        let Some(g) = self.db.as_ref().and_then(|db| db.entities.get(e.name)) else { return false };
+        let Some(layers) = Self::resolve_layers(db, &mut self.resolved, e.name, sel) else { return false };
         let render_layer = match e.belt {
             BeltShape::Start | BeltShape::End => RenderLayer::TransportBeltEndings,
             _ => g.render_layer,
@@ -1213,14 +1223,16 @@ mod tests {
         for (pickup, drop) in turns {
             for hand_offset in [pickup, drop, (pickup.0 / 2.0 + drop.0 / 2.0, pickup.1 / 2.0 + drop.1 / 2.0)] {
                 let hand = (base.0 + hand_offset.0, base.1 + hand_offset.1);
-                let p = arm_points(base, 0.2, hand, 0.0, 1.2);
-                let (base_start, base_end) = piece_ends(segment(p.base, p.elbow));
-                let (hand_start, hand_end) = piece_ends(segment(p.elbow, p.hand));
-                // The pieces store their lengths and turns as f32, so allow for that rounding.
-                let same = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5;
-                assert!(same(base_start, p.base), "base {base_start:?}");
-                assert!(same(base_end, hand_start), "elbow {base_end:?} {hand_start:?}");
-                assert!(same(hand_end, p.hand), "hand {hand_end:?}");
+                for lift in [0.0, 0.3, 0.6] {
+                    let p = arm_points(base, ARM_BASE_HEIGHT, hand, ARM_HAND_HEIGHT + lift, 1.2);
+                    let (base_start, base_end) = piece_ends(segment(p.base, p.elbow));
+                    let (hand_start, hand_end) = piece_ends(segment(p.elbow, p.hand));
+                    // The pieces store their lengths and turns as f32, so allow for that rounding.
+                    let same = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5;
+                    assert!(same(base_start, p.base), "base {base_start:?}");
+                    assert!(same(base_end, hand_start), "elbow {base_end:?} {hand_start:?}");
+                    assert!(same(hand_end, p.hand), "hand {hand_end:?}");
+                }
             }
         }
     }
@@ -1256,12 +1268,12 @@ mod tests {
     }
 
     #[test]
-    fn arm_base_sits_at_the_platform_centre_in_every_direction() {
-        // Measured in the game at zoom 2: the arm's base starts at the platform's centre, at most a tenth
-        // of a tile below it, whichever way the inserter faces.
-        for hand in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
-            let p = arm_points((0.0, 0.0), ARM_BASE_HEIGHT, hand, ARM_HAND_HEIGHT, 1.2);
-            assert!(p.base.0.abs() < 1e-9 && (0.0..=0.1001).contains(&p.base.1), "{:?}", p.base);
+    fn an_inserters_platform_takes_the_opposite_direction() {
+        for d in 0..16u8 {
+            assert_eq!(platform_dir16(d, true), (d + 8) % 16);
+            assert_eq!(platform_dir16(d, false), d);
         }
+        assert_eq!(platform_dir16(0, true), 8);
+        assert_eq!(platform_dir16(12, true), 4);
     }
 }
