@@ -12,7 +12,8 @@
   {"name": "entities", "at": "0,-30"},
   {"name": "transitions", "at": "0,2"},
   {"name": "wires", "at": "100,0"},
-  {"name": "machines", "at": "80,-80"}
+  {"name": "machines", "at": "80,-80"},
+  {"name": "logistics", "at": "-60,-80"}
  ],
  "cases": [
   {"name": "entities", "at": "0,-30", "size": "1536x1152", "look": "buildings, their shadows and layering; machines idle"},
@@ -25,6 +26,7 @@
   {"name": "wires", "at": "100,0", "size": "2304x1536", "look": "wire sag and thickness at every angle; poles turned across their wires; wire shadows"},
   {"name": "small-wires", "at": "88,-16", "zoom": 2, "size": "1536x512", "look": "where wires join the small poles, sag on short spans"},
   {"name": "machines", "at": "80,-80", "size": "1536x1152", "look": "machines working (top two rows) and idle (bottom row): animation speed, fire and glow, status lights, beacon and modules speed assemblers up. Top row, right: AM2 and AM3 with no modules, to compare with the moduled AM2 and beaconed AM3"},
+  {"name": "logistics", "at": "-60,-80", "size": "1536x1024", "look": "items move along belts at the game's speed and spacing; through the underground, splitter, turn and side-load; inserter hands swing and carry items"},
   {"name": "steam-engine", "at": "112,-82", "size": "512x384", "look": "the steam engine runs"}
  ]
 }

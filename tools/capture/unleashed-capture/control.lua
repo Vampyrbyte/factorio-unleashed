@@ -17,6 +17,7 @@
 -- poles joined by copper wire at several lengths and angles; "lamps" two rows of lamps lit from an
 -- endless power source (electric-energy-interface), between a few machines. The reply is {"t":"scene_done", "id":N}.
 -- "machines" working and idle machines around X,Y, kept working by the mod, and a steam engine on its own network.
+-- "logistics" belts carrying items, fed and emptied by inserters, kept running by the mod.
 --
 -- Moving the player, for a person to look at a view (look.py):
 --   {"t":"goto", "id":N, "x":X, "y":Y, "zoom":Z}
@@ -319,8 +320,29 @@ local function keep_one(e)
   end
 end
 
--- Runs every second (60 ticks) over the machines the scene remembered. Does nothing before a scene.
+-- Keeps the logistics scene's chests stocked: filled ones topped up to their count, emptied ones
+-- cleared. Does nothing before the scene.
+local function keep_logistics()
+  if not storage.logistics then return end
+  for _, f in ipairs(storage.logistics.fill) do
+    step(function()
+      if f.entity.valid then
+        local missing = f.count - f.entity.get_item_count(f.item)
+        if missing > 0 then f.entity.insert { name = f.item, count = missing } end
+      end
+    end)
+  end
+  for _, e in ipairs(storage.logistics.empty) do
+    step(function()
+      if e.valid then e.clear_items_inside() end
+    end)
+  end
+end
+
+-- Runs every second (60 ticks) over the machines and the logistics chests the scene remembered.
+-- Does nothing before a scene.
 local function keep_working()
+  keep_logistics()
   if not storage.machines then return end
   for _, e in pairs(storage.machines) do
     if e.valid then keep_one(e) end
@@ -448,6 +470,144 @@ local function machines_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
 
+-- Directions an inserter may face, tried in turn: it faces where it drops, so the first one that
+-- puts its pickup on the wanted side is kept.
+local INSERTER_FACINGS = {
+  defines.direction.north, defines.direction.south, defines.direction.east, defines.direction.west,
+}
+
+-- Belts with items on them, fed and emptied by inserters: a main line with an underground pair and
+-- a splitter, a side-load, a loop and a turn. Tiles are given as their top-left corner, and the
+-- centre is made here; the substations are 2x2 and go on a corner. The chests that are filled are
+-- stocked by keep_logistics, and the ones that take items away are cleared.
+local function logistics_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local east, south, west, north = defines.direction.east, defines.direction.south, defines.direction.west,
+    defines.direction.north
+  local area = { { cx - 20, cy - 12 }, { cx + 20, cy + 12 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 12, cy + 12 do
+    for x = cx - 20, cx + 20 do
+      tiles[#tiles + 1] = { name = "sand-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+
+  local placed, failed = 0, {}
+  local function put(name, px, py, direction, kind)
+    local e = surface.create_entity {
+      name = name, position = { px, py }, direction = direction, force = "player", type = kind,
+    }
+    if e then placed = placed + 1 else failed[#failed + 1] = name end
+    return e
+  end
+  -- An entity on tile (x, y).
+  local function tile(name, x, y, direction, kind)
+    return put(name, x + 0.5, y + 0.5, direction, kind)
+  end
+  -- Tiles from (x0, y0) to (x1, y1), in a straight line, all facing the same way.
+  local function line(name, x0, y0, x1, y1, direction)
+    local dx = x1 == x0 and 0 or (x1 > x0 and 1 or -1)
+    local dy = y1 == y0 and 0 or (y1 > y0 and 1 or -1)
+    local x, y = x0, y0
+    while true do
+      tile(name, x, y, direction)
+      if x == x1 and y == y1 then break end
+      x, y = x + dx, y + dy
+    end
+  end
+  -- An inserter on tile (x, y) that picks up from the offset (dx, dy) from it.
+  local function inserter(name, x, y, dx, dy)
+    for _, direction in ipairs(INSERTER_FACINGS) do
+      local e = surface.create_entity {
+        name = name, position = { x + 0.5, y + 0.5 }, direction = direction, force = "player",
+      }
+      if e then
+        local p, c = e.pickup_position, e.position
+        if (p.x - c.x) * dx + (p.y - c.y) * dy > 0 then
+          placed = placed + 1
+          return e
+        end
+        e.destroy()
+      end
+    end
+    failed[#failed + 1] = name
+    return nil
+  end
+
+  -- The chests the scene fills (with a count of each item) and the ones it empties.
+  local fill, empty = {}, {}
+  local function chest(x, y, stock)
+    local e = tile("iron-chest", x, y)
+    if not e then return end
+    for _, s in ipairs(stock) do
+      e.insert { name = s[1], count = s[2] }
+      fill[#fill + 1] = { entity = e, item = s[1], count = s[2] }
+    end
+  end
+  local function sink(x, y)
+    local e = tile("wooden-chest", x, y)
+    if e then empty[#empty + 1] = e end
+  end
+
+  -- Power: a source that never runs dry, and substations to carry it to every inserter and belt.
+  local source = tile("electric-energy-interface", cx - 18, cy - 10)
+  if source then
+    source.power_production = 1e9
+    source.electric_buffer_size = 1e9
+  end
+  put("substation", cx - 10, cy - 6)
+  put("substation", cx + 7, cy - 4)
+  put("substation", cx - 10, cy + 10)
+  put("substation", cx + 8, cy + 6)
+
+  -- Main line: a chest and inserter feed it from the north, then an underground pair and a splitter.
+  chest(cx - 16, cy - 10, { { "iron-plate", 3200 } })
+  inserter("inserter", cx - 16, cy - 9, 0, -1)
+  line("transport-belt", cx - 16, cy - 8, cx - 9, cy - 8, east)
+  tile("underground-belt", cx - 8, cy - 8, east, "input")
+  tile("underground-belt", cx - 5, cy - 8, east, "output")
+  line("transport-belt", cx - 4, cy - 8, cx - 1, cy - 8, east)
+  put("splitter", cx + 0.5, cy - 7, east)
+  -- Both outputs of the splitter, each ending in an inserter that empties it.
+  line("transport-belt", cx + 1, cy - 8, cx + 10, cy - 8, east)
+  line("transport-belt", cx + 1, cy - 7, cx + 10, cy - 7, east)
+  for _, y in ipairs { cy - 8, cy - 7 } do
+    inserter("fast-inserter", cx + 11, y, -1, 0)
+    sink(cx + 12, y)
+  end
+
+  -- Side-load: copper from the north onto the side of the main line.
+  chest(cx - 3, cy - 12, { { "copper-plate", 3200 } })
+  inserter("inserter", cx - 3, cy - 11, 0, -1)
+  line("transport-belt", cx - 3, cy - 10, cx - 3, cy - 9, south)
+
+  -- A loop, clockwise. Each corner takes the direction of the side it starts.
+  line("fast-transport-belt", cx - 12, cy + 2, cx - 3, cy + 2, east)
+  line("fast-transport-belt", cx - 2, cy + 2, cx - 2, cy + 5, south)
+  line("fast-transport-belt", cx - 2, cy + 6, cx - 11, cy + 6, west)
+  line("fast-transport-belt", cx - 12, cy + 6, cx - 12, cy + 3, north)
+  chest(cx - 7, cy - 2, { { "iron-gear-wheel", 1600 }, { "coal", 800 } })
+  inserter("long-handed-inserter", cx - 7, cy, 0, -1)
+  inserter("bulk-inserter", cx - 7, cy + 7, 0, -1)
+  sink(cx - 7, cy + 8)
+
+  -- A turn on its own: east, then south.
+  line("transport-belt", cx + 2, cy + 4, cx + 5, cy + 4, east)
+  line("transport-belt", cx + 6, cy + 4, cx + 6, cy + 8, south)
+  chest(cx + 2, cy + 2, { { "iron-plate", 3200 } })
+  inserter("inserter", cx + 2, cy + 3, 0, -1)
+  inserter("inserter", cx + 6, cy + 9, 0, -1)
+  sink(cx + 6, cy + 10)
+
+  storage.logistics = { fill = fill, empty = empty }
+  return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
+end
+
 local function set_daytime(msg)
   local surface = game.surfaces[msg.surface or "nauvis"]
   local d = tonumber(msg.daytime) or 0
@@ -472,6 +632,9 @@ local function scene(msg)
   end
   if msg.name == "machines" then
     return machines_scene(msg, surface)
+  end
+  if msg.name == "logistics" then
+    return logistics_scene(msg, surface)
   end
   if msg.name ~= "transitions" then
     return { t = "scene_error", id = msg.id, error = "unknown scene " .. tostring(msg.name) }
