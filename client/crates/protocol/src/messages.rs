@@ -417,6 +417,12 @@ pub enum ServerMsg {
     Statuses(Vec<(u64, u8)>),
     /// `u.md`: each machine's module item ids, as `(unit, modules)`.
     Modules(Vec<(u64, Vec<u32>)>),
+    /// `u.wd`: the wind's speed (tiles per tick) and the way it blows towards (turns, 0 north,
+    /// clockwise).
+    Wind {
+        speed: f32,
+        orientation: f32,
+    },
     /// A message type the client doesn't handle yet.
     Other(String),
 }
@@ -501,6 +507,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "bs" => ServerMsg::BeltSim(Box::new(belt_sim(&v))),
             "u.ss" => ServerMsg::Statuses(records::<2>(array(&v, "l")).map(|[u, s]| (u as u64, s as u8)).collect()),
             "u.md" => ServerMsg::Modules(modules(array(&v, "l"))),
+            "u.wd" => wind(&v)?,
             _ => ServerMsg::Other(t.clone()),
         })
     };
@@ -661,6 +668,12 @@ fn lane_reads(l: &[Value]) -> Vec<LaneRead> {
     out
 }
 
+/// `u.wd`: the speed in 1/100000 tiles per tick and the orientation in 1/1000 turn.
+fn wind(v: &Value) -> Result<ServerMsg> {
+    let field = |k: &str| v.get(k).and_then(Value::as_f64).with_context(|| format!("u.wd: no `{k}`"));
+    Ok(ServerMsg::Wind { speed: (field("s")? / 100000.0) as f32, orientation: (field("o")? / 1000.0) as f32 })
+}
+
 /// `u.md`: `[unit, n, item id x n, unit, n, ...]`, walked like `sl`. Stops at the first record
 /// that runs past the end.
 fn modules(l: &[Value]) -> Vec<(u64, Vec<u32>)> {
@@ -793,6 +806,19 @@ mod tests {
         let env = parse_line(r#"{"t":"u.ss","l":[7,3,8,1]}"#).unwrap();
         let ServerMsg::Statuses(s) = env.msg else { panic!("not statuses") };
         assert_eq!(s, [(7, 3), (8, 1)]);
+    }
+
+    #[test]
+    fn wind_comes_in_fixed_point() {
+        let env = parse_line(r#"{"t":"u.wd","s":2000,"o":250}"#).unwrap();
+        let ServerMsg::Wind { speed, orientation } = env.msg else { panic!("not wind: {:?}", env.msg) };
+        assert!((speed - 0.02).abs() < 1e-6);
+        assert!((orientation - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wind_without_a_speed_is_skipped() {
+        assert!(parse_line(r#"{"t":"u.wd","o":250}"#).is_err());
     }
 
     #[test]
