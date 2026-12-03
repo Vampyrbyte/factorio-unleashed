@@ -1913,3 +1913,18 @@ The bridge already sends the amount as `extra.a` (world_chunk.lua `extra_of_type
 Tests: `resource_stage` (100000 → 0, 15000 → 0, 14999 → 1, 80 → 7, 10 → 7, empty counts → 0); an
 iron-ore-shaped sheet with stage 0, variation 3 picks cell (3, 0); stage 2, variation 9 → (1, 2); a
 record with `{"a": 500}` gives amount 500.
+
+## SM6 (investigation, needs the capture instance): live smoke disagrees with the unit tests
+
+After SM5 (027b828) the unit tests say a stone furnace puffs every 12 ticks (0.88 tile apart at the
+base) and puffs grow from scale 0.2 to 1.0 over 600 ticks. The live capture (harness
+`20261203-224842/machines`, crop /tmp/claude-1000/s/f.png: game | ours new | ours old) shows ours
+about 0.3 tile apart (~4 ticks) and tiny rings ~0.3 tile wide that don't grow, all the way up; the
+game has puffs ~1 tile apart near the chimney, ~0.6 tile wide, growing to ~2 tiles, faint. Boilers:
+the game has faint wide smoke, ours none; something below the boiler row draws a dense short grey
+wedge. Find, with live measurements in the client (temporary debug logging of emitters per entity,
+spawn ticks, puff ages and drawn sizes; removed before committing), why live differs from the tests:
+e.g. duplicate emitters, `advance_to` ticks in the wrong unit or called more than once a tick,
+the drawn size (sprite scale, frame rect vs the 152x120 frame, `scale` use), the boiler's smoke source
+(its `energy_source.smoke` / position / which smoke). Fix, keep it plausible and simple. Tests for
+each cause found. Report measurements before and after, with a capture after the fix.
