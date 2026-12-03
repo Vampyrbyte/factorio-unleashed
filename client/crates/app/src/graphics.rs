@@ -42,6 +42,8 @@ pub struct Graphics {
     resolved: HashMap<(Arc<str>, Selector), Resolved>,
     /// The layers drawn as light at night, by (entity prototype name, selector).
     resolved_lights: HashMap<(Arc<str>, Selector), Resolved>,
+    /// Items' layers for each picture variation (without lights and shadows), by item name.
+    item_layers: HashMap<Arc<str>, Vec<Arc<Vec<Layer>>>>,
 }
 
 /// The colour runtime-tinted layers (turret and vehicle masks) take: Factorio's default player
@@ -120,6 +122,7 @@ impl Graphics {
             regions: HashMap::new(),
             resolved: HashMap::new(),
             resolved_lights: HashMap::new(),
+            item_layers: HashMap::new(),
         }
     }
 
@@ -133,6 +136,7 @@ impl Graphics {
         self.night_lut_ok = false;
         self.resolved.clear();
         self.resolved_lights.clear();
+        self.item_layers.clear();
         let install = self.install.clone();
         let mods = mods.clone();
         let (tx, rx) = mpsc::channel();
@@ -563,6 +567,27 @@ impl Graphics {
         drawn || layers.iter().any(|l| matches!(self.regions.get(&l.rect), Some(Region::Requested)))
     }
 
+    /// The layers of an item's picture variation (taken modulo the count), without lights and
+    /// shadows, which aren't drawn for items. Cached by item name when first used.
+    fn item_layers(&mut self, name: &str, variation: u32) -> Option<Arc<Vec<Layer>>> {
+        if let Some(list) = self.item_layers.get(name) {
+            return Some(list[variation as usize % list.len()].clone());
+        }
+        let db = self.db.as_ref()?;
+        let item = db.items.get(name)?;
+        let list: Vec<Arc<Vec<Layer>>> = item
+            .variations
+            .iter()
+            .map(|layers| {
+                let kept = layers.iter().filter(|l| !matches!(l.kind, LayerKind::Light | LayerKind::Shadow));
+                Arc::new(kept.cloned().collect())
+            })
+            .collect();
+        let pick = list[variation as usize % list.len()].clone();
+        self.item_layers.insert(Arc::from(name), list);
+        Some(pick)
+    }
+
     /// Adds an item's picture (variation `variation`) centred on `centre` (tiles), with sort keys
     /// `key` whose last part counts up from `key.4` for its layers. False when it has no picture
     /// or it is still loading.
@@ -574,17 +599,9 @@ impl Graphics {
         key: SortKey,
         out: &mut Vec<(SortKey, SpriteInstance)>,
     ) -> bool {
-        // Cloned out of the database, so the layers can be drawn with `self` borrowed mutably.
-        let Some(layers) = self.db.as_ref().and_then(|db| db.items.get(name)).map(|g| g.variation(variation).to_vec())
-        else {
-            return false;
-        };
+        let Some(layers) = self.item_layers(name, variation) else { return false };
         let mut drawn = false;
         for (i, layer) in layers.iter().enumerate() {
-            // Shadows and lights aren't drawn for items.
-            if matches!(layer.kind, LayerKind::Light | LayerKind::Shadow) {
-                continue;
-            }
             let key = (key.0, key.1, key.2, key.3, key.4 + i as u16);
             let c = (centre.0 + layer.shift[0] as f64, centre.1 + layer.shift[1] as f64);
             drawn |= self.push_frame(layer, 0.0, c, layer.size_tiles(), layer.tint, key, out);
