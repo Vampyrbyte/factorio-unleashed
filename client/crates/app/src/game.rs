@@ -901,6 +901,7 @@ fn emitters_for(
             deviation: src.deviation.map(|d| d as f64),
             vertical_speed: src.vertical_speed as f64,
             vertical_speed_deviation: src.vertical_speed_deviation as f64,
+            vertical_slowdown: src.vertical_slowdown as f64,
             frame_deviation: src.frame_deviation as f64,
             height: src.height as f64,
         });
@@ -1026,6 +1027,7 @@ mod tests {
             deviation: [0.1, 0.2],
             vertical_speed: 0.05,
             vertical_speed_deviation: 0.01,
+            vertical_slowdown: 0.9,
             frame_deviation: 3.0,
             height: 0.5,
         }
