@@ -63,6 +63,8 @@ pub struct Game {
     pub belt_sim: BeltSim,
     /// Inserter hands, replayed from the bridge's `ie` events.
     pub hands: Hands,
+    /// The tick of the last `hands:` debug line.
+    hand_log_tick: u64,
     /// The belt simulation's items in view, rebuilt each frame (see `scene`).
     item_scratch: Vec<crate::belt_sim::DrawnItem>,
     /// Machine smoke, simulated from the working machines' emitters (see `smoke`).
@@ -101,6 +103,7 @@ impl Game {
             machines: Default::default(),
             belt_sim: Default::default(),
             hands: Default::default(),
+            hand_log_tick: 0,
             item_scratch: Vec::new(),
             smoke: Default::default(),
             emitters: Vec::new(),
@@ -486,6 +489,8 @@ impl Game {
             })
             .unwrap_or_default();
         // Inserters' arm pictures and reach, by prototype (their hands are drawn from the events).
+        // Debug counts of inserter hands this frame: drawn, with a replayed hand, holding something.
+        let mut hand_counts = [0usize; 3];
         let arms: HashMap<u32, InserterArm> = self
             .graphics
             .as_ref()
@@ -661,6 +666,9 @@ impl Game {
                                 .and_then(|h| h.held)
                                 .and_then(|(id, _)| w.item_protos.get(&id))
                                 .map(String::as_str);
+                            hand_counts[0] += 1;
+                            hand_counts[1] += hand.is_some() as usize;
+                            hand_counts[2] += held.is_some() as usize;
                             (hand, held)
                         }
                         _ => (None, None),
@@ -727,6 +735,16 @@ impl Game {
                     g.place_item(name, variation, (x, y + dy), key, &mut self.sorted);
                 }
             }
+        }
+        if hand_counts[0] > 0 && w.tick >= self.hand_log_tick + 60 {
+            self.hand_log_tick = w.tick;
+            log::debug!(
+                "hands: {} inserters in view, {} replayed, {} holding (tick {}, at {ticks:.1})",
+                hand_counts[0],
+                hand_counts[1],
+                hand_counts[2],
+                w.tick
+            );
         }
         // Clocks not looked at for a while belong to machines that are gone (or out of view).
         machines.forget_older(ticks - 600.0);
