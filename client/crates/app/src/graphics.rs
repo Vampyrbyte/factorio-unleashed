@@ -53,8 +53,11 @@ const PLAYER_COLOUR: [f32; 4] = [0.869, 0.5, 0.13, 1.0];
 
 /// How high an inserter's arm joins its platform, and how high its hand is held, in tiles (drawn as
 /// an upward offset; tuned against the game's screenshots).
-const ARM_BASE_HEIGHT: f64 = 0.2;
+const ARM_BASE_HEIGHT: f64 = -0.1;
 const ARM_HAND_HEIGHT: f64 = 0.0;
+/// How high the hand is lifted half way through a swing, in tiles (the game's held stack rises about
+/// 0.5 to 0.65 tiles there, measured with `held_stack_position`).
+const ARM_HAND_LIFT: f64 = 0.6;
 
 /// Where an arm's elbow is drawn, as a screen point (tiles, height drawn as an upward offset), for a
 /// base at `base` raised `base_h`, a hand at `hand` raised `hand_h`, and arm segments `l1` (base to
@@ -445,8 +448,11 @@ impl Graphics {
             let counts = &self.db.as_ref()?.entities.get(e.name)?.stage_counts;
             (!counts.is_empty()).then(|| resource_stage(amount, counts))
         });
+        // An inserter's platform picture is the one for the opposite direction (its direction is the
+        // side it picks up from).
+        let is_inserter = self.db.as_ref().and_then(|db| db.entities.get(e.name)).is_some_and(|g| g.inserter.is_some());
         let sel = Selector {
-            dir16: e.dir16,
+            dir16: if is_inserter { (e.dir16 + 8) % 16 } else { e.dir16 },
             variation: e.variation,
             frame: e.frame,
             belt: e.belt,
@@ -557,7 +563,8 @@ impl Graphics {
                 let (base, elbow, hand) = if shadow {
                     ((ex, ey), None, (hx, hy))
                 } else {
-                    let p = arm_points((ex, ey), ARM_BASE_HEIGHT, (hx, hy), ARM_HAND_HEIGHT, reach);
+                    let lift = e.hand.map_or(0.0, |h| h.lift) * ARM_HAND_LIFT;
+                    let p = arm_points((ex, ey), ARM_BASE_HEIGHT, (hx, hy), ARM_HAND_HEIGHT + lift, reach);
                     (p.base, Some(p.elbow), p.hand)
                 };
                 if let Some(l) = arm_layer {
@@ -1246,5 +1253,15 @@ mod tests {
         assert_eq!(tree_colour_index(7, Some(1), 3), 1);
         // Without one, the variation picks (as before the bridge sent colours).
         assert_eq!(tree_colour_index(7, None, 3), (7u32.rotate_left(13) % 3) as usize);
+    }
+
+    #[test]
+    fn arm_base_sits_at_the_platform_centre_in_every_direction() {
+        // Measured in the game at zoom 2: the arm's base starts at the platform's centre, at most a tenth
+        // of a tile below it, whichever way the inserter faces.
+        for hand in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
+            let p = arm_points((0.0, 0.0), ARM_BASE_HEIGHT, hand, ARM_HAND_HEIGHT, 1.2);
+            assert!(p.base.0.abs() < 1e-9 && (0.0..=0.1001).contains(&p.base.1), "{:?}", p.base);
+        }
     }
 }

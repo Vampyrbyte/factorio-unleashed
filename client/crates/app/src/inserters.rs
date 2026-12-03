@@ -47,6 +47,10 @@ pub struct HandLook {
     pub pos: [f64; 2],
     /// (item id, count) while holding something.
     pub held: Option<(u32, u32)>,
+    /// How far the hand is lifted off the ground, 0 at rest and 1 half way through a swing: the game
+    /// lifts the hand in an arc over each swing (`sin(pi * progress)`), which the screen shows as the
+    /// hand being pulled in and stretched out.
+    pub lift: f64,
 }
 
 /// Where a leg ends.
@@ -176,7 +180,20 @@ impl Hands {
         let reach = (spec.extension_speed * elapsed).min((r1 - r0).abs());
         let r = r0 + (r1 - r0).signum() * reach;
 
-        Some(HandLook { pos: [spec.base[0] + r * a.cos(), spec.base[1] + r * a.sin()], held: leg.held })
+        // How far round the swing between pickup and drop the hand is, going the leg's way.
+        let other = match leg.to {
+            Target::Pickup => Some(spec.drop),
+            Target::Drop => Some(spec.pickup),
+            Target::Stay => None,
+        };
+        let lift = other.map_or(0.0, |o| {
+            let s = delta.signum();
+            let (ao, _) = polar(o, spec.base);
+            let full = ((a1 - ao) * s).rem_euclid(TAU);
+            let done = ((a - ao) * s).rem_euclid(TAU);
+            if full < 1e-6 || done > full { 0.0 } else { (PI * done / full).sin() }
+        });
+        Some(HandLook { pos: [spec.base[0] + r * a.cos(), spec.base[1] + r * a.sin()], held: leg.held, lift })
     }
 
     /// The number of inserters with an arm.
@@ -414,5 +431,34 @@ mod tests {
         assert_near(hands.hand(5, &shifted, 100.0).unwrap().pos, [5.0, 4.0]);
         assert_near(hands.hand(5, &shifted, 100.0 + quarter()).unwrap().pos, [6.2, 5.0]);
         assert_near(hands.hand(5, &shifted, 200.0).unwrap().pos, [5.0, 6.2]);
+    }
+
+    /// The hand's distance from the base on screen, with the lift drawn as an upward offset of
+    /// `amplitude` tiles.
+    fn screen_distance(look: &HandLook, amplitude: f64) -> f64 {
+        look.pos[0].hypot(look.pos[1] - amplitude * look.lift)
+    }
+
+    #[test]
+    fn the_hand_lifts_in_an_arc_over_a_swing() {
+        let mut hands = Hands::default();
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 0));
+        let half = 0.5 / 0.014 / 2.0;
+        assert!(hands.hand(5, &SPEC, 100.0).unwrap().lift.abs() < 1e-6);
+        assert!((hands.hand(5, &SPEC, 100.0 + half).unwrap().lift - 1.0).abs() < 1e-6);
+        assert!(hands.hand(5, &SPEC, 300.0).unwrap().lift.abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_hand_pulls_in_and_stretches_out_like_the_games() {
+        // The game's basic inserter, pickup to drop (one tile out, 1.2 back; 0.6 lift): its hand is 1.0
+        // from the base at the start, about 1.55 a third of the way, 1.33 half way, 1.2 at the end.
+        let mut hands = Hands::default();
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 0));
+        let swing = 0.5 / 0.014;
+        for (p, want) in [(0.0, 1.0), (0.29, 1.55), (0.5, 1.33), (1.0, 1.2)] {
+            let d = screen_distance(&hands.hand(5, &SPEC, 100.0 + p * swing).unwrap(), 0.6);
+            assert!((d - want).abs() < 0.1 * want, "at {p}: {d}, want {want}");
+        }
     }
 }
