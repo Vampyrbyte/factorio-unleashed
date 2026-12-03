@@ -757,7 +757,17 @@ local function burst_tick()
   end
 end
 
-local HANDLERS = { burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands }
+-- Removes the scene's machines, so their smoke clears (it lasts 600 ticks) and a screenshot after that is
+-- the view without it: the background for measuring a plume. {"t":"stop_machines"} answers "machines_stopped".
+local function stop_machines(msg)
+  for _, e in pairs(storage.machines or {}) do
+    if e.valid then e.destroy() end
+  end
+  storage.machines = nil
+  return { t = "machines_stopped", id = msg.id }
+end
+
+local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands }
 
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)
