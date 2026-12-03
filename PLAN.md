@@ -651,6 +651,34 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     (`look.py`) is still to do: offscreen captures draw one frame.
   - The sprite atlas grows to 4 pages of 4096x4096 for the machines scene.
 
+- **Phase 1, the rest (2026-12-03)** (`.claude/briefs/phase1-rest.md`, branch `phase1`; plan below),
+  checked with `harness.py` (no case moved by more than 0.5; new: `logistics` 10.6, `machines` 10.6,
+  `steam-engine` 8.0-8.2, no baselines yet):
+  - **Protocol:** the client decodes `iprotos`, `dprotos`, `dec`, `ie`, `bs`, `u.ss`, `u.md`; its hello
+    asks for decoratives (`dc`, `dd` 96), the belt simulation (`bs`) and inserter events (`ie`); it sends
+    `bre` re-reads. The bridge gained `u.ss` (machine statuses, 9 codes) and `u.md` (modules by slot).
+  - **Belts:** the client simulates lanes itself (`app/src/belt_sim.rs`): items move by the belt rules,
+    hand on by `next` or by geometry (side-loading too), hold at walls of lanes leading out, cross
+    splitters (input/output priority, filter, alternating, hints), and are re-read when a drift check
+    disagrees (about 5 re-reads per 40 s in the `logistics` scene). Items are drawn from it (icons 0.5
+    tile, `pictures` at half scale: sizes match the game), on the ground pass under shadows; none on an
+    underground's hidden lines.
+  - **Inserters:** hands replayed from `ie` events round the base at the prototype's speeds, with the
+    closed hand and the held item.
+  - **Decoratives** at their tiles with a stable variation and jitter; **radar** dishes turn while
+    working; **module visualisations** in beacon and machine slots; **status lights** take the bridge's
+    status colour; **additive layers** are drawn by day (premultiplied blending, alpha 0).
+  - **Machine smoke:** burner and generator smoke sources emit `trivial-smoke` puffs (`app/src/smoke.rs`),
+    rising straight up, light grey (smoke colours are premultiplied).
+  - **Checks:** `tools/capture/pan.py` (frame intervals and camera steps while auto-panning; passes
+    offline at 60 Hz); the capture mod's `logistics` scene. The offscreen view settles with a 2% sprite
+    wobble (moving items).
+  - Known differences: smoke has a compact, denser head about 2 tiles up where the game's column is wide
+    and faint (frequency units and puff growth to check); ore under the machines scene's drills is
+    sparser; a belt stops a little short of a splitter; the steam-engine case was once drawn at night
+    late in a long harness session (not reproduced); additive glow may be brighter at night (drawn in
+    the frame and as light). Inserter swings, smoke motion and radar speed need the live `look.py` check.
+
 ## Phase 1: the rest (planned 2026-12-03)
 
 Briefs: `.claude/briefs/phase1-rest.md`, on branch `phase1`. Everything below is in scope (chosen with
