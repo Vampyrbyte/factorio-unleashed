@@ -54,7 +54,8 @@ pub struct HandLook {
 enum Target {
     Pickup,
     Drop,
-    /// Stays where it is (waiting, or unpowered).
+    /// Stays where it is (a status that is not working or filling: waiting, or unpowered).
+    /// Only lasts until the next working or filling status or sync.
     Stay,
 }
 
@@ -73,7 +74,7 @@ struct Leg {
 #[derive(Default)]
 struct Arm {
     legs: Vec<Leg>,
-    seen: VecDeque<(u64, u8, i64)>,
+    seen: VecDeque<(u64, u8, i64, i64)>,
     /// Whether the last pick came from a belt.
     from_belt: bool,
 }
@@ -85,7 +86,9 @@ pub struct Hands {
 }
 
 impl Hands {
-    /// Applies one event of an inserter. Repeats of an event already applied are skipped.
+    /// Applies one event of an inserter. Repeats of an event already applied are skipped. A pick
+    /// or drop starts a swing; a status or sync restarts the swing from the hand's position, with
+    /// the target the swing was heading for, or, after a stay, the pickup (empty) or drop (holding).
     pub fn apply(&mut self, unit: u64, e: &Event) {
         if e.kind == 5 {
             self.arms.remove(&unit);
@@ -96,7 +99,7 @@ impl Hands {
             return;
         }
         let arm = self.arms.entry(unit).or_default();
-        let key = (e.tick, e.kind, e.a);
+        let key = (e.tick, e.kind, e.a, e.c);
         if arm.seen.contains(&key) {
             return;
         }
@@ -110,7 +113,7 @@ impl Hands {
         let leg = match e.kind {
             1 => {
                 arm.from_belt = e.belt != 0;
-                Leg { start: e.tick, from, to: Target::Drop, dir: 1.0, held: Some((e.b as u32, e.a as u32)) }
+                Leg { start: e.tick, from, to: Target::Drop, dir: 1.0, held: held_now }
             }
             2 => Leg {
                 start: e.tick,
@@ -125,7 +128,17 @@ impl Hands {
                 let to = if e.kind == 3 && e.c != 0 && e.c != 3 {
                     Target::Stay
                 } else {
-                    in_force.map_or(Target::Pickup, |l| l.to)
+                    match in_force.map(|l| l.to) {
+                        // Nothing to carry on from: the hand goes for what it holds, or for more.
+                        None | Some(Target::Stay) => {
+                            if e.a > 0 {
+                                Target::Drop
+                            } else {
+                                Target::Pickup
+                            }
+                        }
+                        Some(to) => to,
+                    }
                 };
                 Leg { start: e.tick, from, to, dir: in_force.map_or(1.0, |l| l.dir), held: held_now }
             }
@@ -304,5 +317,100 @@ mod tests {
         hands.apply(5, &event(5, 120, 0, 0, 0, [0.0, 0.0], 0));
         assert!(hands.hand(5, &SPEC, 150.0).is_none());
         assert_eq!(hands.len(), 0);
+    }
+
+    #[test]
+    fn a_stay_ends_at_the_next_working_status_empty_or_holding() {
+        // Waiting with nothing, then working with nothing: back to the pickup.
+        let mut empty = Hands::default();
+        empty.apply(5, &event(3, 100, 0, 0, 2, [0.0, 1.2], 0));
+        empty.apply(5, &event(3, 200, 0, 0, 0, [0.0, 1.2], 0));
+        assert_near(empty.hand(5, &SPEC, 200.0).unwrap().pos, [0.0, 1.2]);
+        let look = empty.hand(5, &SPEC, 200.0 + quarter()).unwrap();
+        assert_near(look.pos, [-1.0, 0.0]);
+        assert_eq!(look.held, None);
+
+        // Waiting at the pickup, then working while holding: on to the drop.
+        let mut holding = Hands::default();
+        holding.apply(5, &event(3, 100, 0, 0, 2, [0.0, -1.0], 0));
+        holding.apply(5, &event(3, 200, 1, 7, 0, [0.0, -1.0], 0));
+        assert_near(holding.hand(5, &SPEC, 200.0).unwrap().pos, [0.0, -1.0]);
+        let look = holding.hand(5, &SPEC, 200.0 + quarter()).unwrap();
+        assert_near(look.pos, [1.2, 0.0]);
+        assert_eq!(look.held, Some((7, 1)));
+    }
+
+    #[test]
+    fn a_filling_status_keeps_the_swing_going() {
+        let mut hands = Hands::default();
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 0));
+        hands.apply(5, &event(3, 120, 2, 7, 3, [1.0, 0.0], 0));
+        assert_near(hands.hand(5, &SPEC, 120.0 + quarter()).unwrap().pos, [0.0, 1.2]);
+    }
+
+    #[test]
+    fn a_sync_resets_the_position_and_keeps_the_target() {
+        let mut hands = Hands::default();
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 0));
+        hands.apply(5, &event(4, 120, 1, 7, 0, [1.0, 0.0], 0));
+        let look = hands.hand(5, &SPEC, 120.0).unwrap();
+        assert_near(look.pos, [1.0, 0.0]);
+        assert_eq!(look.held, Some((7, 1)));
+        assert_near(hands.hand(5, &SPEC, 120.0 + quarter()).unwrap().pos, [0.0, 1.2]);
+    }
+
+    #[test]
+    fn a_long_time_later_the_hand_stays_at_the_target() {
+        let mut hands = Hands::default();
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 0));
+        assert_near(hands.hand(5, &SPEC, 1_000_000.0).unwrap().pos, [0.0, 1.2]);
+    }
+
+    #[test]
+    fn past_max_legs_the_oldest_is_dropped() {
+        let mut hands = Hands::default();
+        for tick in [100, 200, 300, 400, 500] {
+            hands.apply(5, &event(1, tick, 1, 7, 0, [0.0, -1.0], 0));
+        }
+        let starts: Vec<u64> = hands.arms[&5].legs.iter().map(|l| l.start).collect();
+        assert_eq!(starts, vec![200, 300, 400, 500]);
+        // Before the oldest kept leg, the hand is where that leg starts.
+        assert_near(hands.hand(5, &SPEC, 50.0).unwrap().pos, [0.0, -1.0]);
+    }
+
+    #[test]
+    fn a_leg_on_the_same_tick_replaces_the_old_one() {
+        let mut hands = Hands::default();
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 0));
+        hands.apply(5, &event(4, 100, 1, 7, 0, [1.0, 0.0], 0));
+        assert_eq!(hands.arms[&5].legs.len(), 1);
+        assert_near(hands.hand(5, &SPEC, 100.0).unwrap().pos, [1.0, 0.0]);
+    }
+
+    #[test]
+    fn an_earlier_event_arriving_late_sits_in_order() {
+        let mut hands = Hands::default();
+        hands.apply(5, &event(1, 300, 1, 7, 0, [0.0, -1.0], 0));
+        hands.apply(5, &event(2, 100, 0, 7, 0, [0.0, 1.2], 0));
+        let starts: Vec<u64> = hands.arms[&5].legs.iter().map(|l| l.start).collect();
+        assert_eq!(starts, vec![100, 300]);
+        // Between the two, the earlier drop's swing to the pickup is in force.
+        let look = hands.hand(5, &SPEC, 150.0).unwrap();
+        assert_near(look.pos, [0.0, -1.0]);
+        assert_eq!(look.held, None);
+        // After the later pick, its swing to the drop wins.
+        let look = hands.hand(5, &SPEC, 400.0).unwrap();
+        assert_near(look.pos, [0.0, 1.2]);
+        assert_eq!(look.held, Some((7, 1)));
+    }
+
+    #[test]
+    fn the_geometry_follows_the_base() {
+        let shifted = ArmSpec { base: [5.0, 5.0], pickup: [5.0, 4.0], drop: [5.0, 6.2], ..SPEC };
+        let mut hands = Hands::default();
+        hands.apply(5, &event(1, 100, 1, 7, 0, [5.0, 4.0], 0));
+        assert_near(hands.hand(5, &shifted, 100.0).unwrap().pos, [5.0, 4.0]);
+        assert_near(hands.hand(5, &shifted, 100.0 + quarter()).unwrap().pos, [6.2, 5.0]);
+        assert_near(hands.hand(5, &shifted, 200.0).unwrap().pos, [5.0, 6.2]);
     }
 }
