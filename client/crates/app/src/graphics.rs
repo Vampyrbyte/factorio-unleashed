@@ -10,7 +10,7 @@ use unleashed_assets::machines::STATUS_COUNT;
 use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
     BeltShape, GraphicsDb, Install, Layer, LayerKind, ModuleLook, RenderLayer, Selector, SpriteLoader, SpriteRect,
-    Visualisation, WorkingGraphics,
+    Visualisation, WorkingGraphics, resource_stage,
 };
 use unleashed_render::{AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance};
 
@@ -134,6 +134,8 @@ pub struct Placed<'a> {
     pub variation: u32,
     /// Trees: the game's colour index (0-based), which picks the leaf tint over `variation`.
     pub tree_colour: Option<u32>,
+    /// Resources: the amount left in them, which picks the picture's stage (see `resource_stage`).
+    pub amount: Option<u32>,
     /// Underground belts: the output end's picture (see `Selector::belt_output`).
     pub belt_output: bool,
     /// Splitters: their belts run under the two tiles across their direction (see `splitter_tiles`).
@@ -438,6 +440,11 @@ impl Graphics {
     }
 
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
+        // A resource's stage, when its prototype gives the stage counts and the bridge the amount.
+        let stage = e.amount.and_then(|amount| {
+            let counts = &self.db.as_ref()?.entities.get(e.name)?.stage_counts;
+            (!counts.is_empty()).then(|| resource_stage(amount, counts))
+        });
         let sel = Selector {
             dir16: e.dir16,
             variation: e.variation,
@@ -445,6 +452,7 @@ impl Graphics {
             belt: e.belt,
             orientation: e.orientation,
             belt_output: e.belt_output,
+            stage,
         };
         let Some(layers) = self.layers(e.name, sel) else { return false };
         let Some(g) = self.db.as_ref().and_then(|db| db.entities.get(e.name)) else { return false };

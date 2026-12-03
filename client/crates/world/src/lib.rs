@@ -54,6 +54,8 @@ pub struct Entity {
     pub tree_colour: Option<u32>,
     /// A belt's output end of an underground belt (`extra.u` is "o").
     pub belt_output: bool,
+    /// A resource's amount left in it (`extra.a`), when the bridge sent one.
+    pub amount: Option<u32>,
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
@@ -91,6 +93,7 @@ impl From<&EntityRecord> for Entity {
                 .map(|v| v - 1)
         };
         let belt_output = extra.and_then(|e| e.get("u")).and_then(|u| u.as_str()) == Some("o");
+        let amount = extra.and_then(|e| e.get("a")).and_then(|a| u32::try_from(a.as_u64()?).ok());
         Self {
             unit: r.unit,
             proto: r.proto,
@@ -102,6 +105,7 @@ impl From<&EntityRecord> for Entity {
             variation: index("tv"),
             tree_colour: index("tc"),
             belt_output,
+            amount,
         }
     }
 }
@@ -513,6 +517,16 @@ mod tests {
     fn zero_or_bad_variation_means_none() {
         let e = Entity::from(&record(Some(json!({"tv": 0, "tc": "x", "u": "i"}))));
         assert_eq!((e.variation, e.tree_colour, e.belt_output), (None, None, false));
+    }
+
+    #[test]
+    fn resource_amount_comes_from_extra_a() {
+        let e = Entity::from(&record(Some(json!({"a": 500}))));
+        assert_eq!(e.amount, Some(500));
+        let none = Entity::from(&record(None));
+        assert_eq!(none.amount, None);
+        let bad = Entity::from(&record(Some(json!({"a": "lots"}))));
+        assert_eq!(bad.amount, None);
     }
 
     fn welcome_message() -> ServerMsg {

@@ -560,6 +560,7 @@ impl Game {
                             dir16: 0,
                             variation,
                             tree_colour: None,
+                            amount: None,
                             belt_output: false,
                             splitter: false,
                             belt: BeltShape::Straight,
@@ -607,6 +608,7 @@ impl Game {
                 dir16,
                 variation,
                 tree_colour: looks.tree_colour,
+                amount: looks.amount,
                 belt_output: looks.belt_output,
                 splitter: p.kind == "splitter",
                 belt: BeltShape::Straight,
@@ -726,7 +728,12 @@ impl Game {
                         modules,
                         hand,
                         held_item,
-                        EntityLooks { variation: e.variation, tree_colour: e.tree_colour, belt_output: e.belt_output },
+                        EntityLooks {
+                            variation: e.variation,
+                            tree_colour: e.tree_colour,
+                            belt_output: e.belt_output,
+                            amount: e.amount,
+                        },
                         &mut self.boxes,
                     );
                     // A working machine's smoke sources puff from its position.
@@ -830,17 +837,18 @@ impl Game {
     }
 }
 
-/// What the bridge says about one entity's picture: its variation, tree colour and underground belt
-/// end (see `Entity`). Movers and the player have none.
+/// What the bridge says about one entity's picture: its variation, tree colour, underground belt
+/// end and resource amount (see `Entity`). Movers and the player have none.
 #[derive(Clone, Copy)]
 struct EntityLooks {
     variation: Option<u32>,
     tree_colour: Option<u32>,
     belt_output: bool,
+    amount: Option<u32>,
 }
 
 impl EntityLooks {
-    const NONE: Self = Self { variation: None, tree_colour: None, belt_output: false };
+    const NONE: Self = Self { variation: None, tree_colour: None, belt_output: false, amount: None };
 }
 
 /// An inserter's swing spec on the map: its base, and its pickup and drop points turned by its
