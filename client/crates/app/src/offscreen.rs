@@ -76,7 +76,7 @@ pub fn run(req: Request) -> Result<()> {
         // The camera stays where it was asked to be, whatever the session's player position.
         let _ = game.update(&mut renderer);
         game.follow_camera(view.centre, half_extent);
-        let (sprites, boxes, _) = game.scene(view.centre, half_extent);
+        let (sprites, boxes, _) = game.scene(view.centre, half_extent, game.world.tick as f64);
         let (n_sprites, n_boxes) = (sprites.len(), boxes.len());
         let progress = Progress {
             chunks_with_tiles: chunks_with_tiles(&game, view.centre, half_extent),
@@ -106,7 +106,7 @@ pub fn run(req: Request) -> Result<()> {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let (sprites, boxes, lighting) = game.scene(view.centre, half_extent);
+    let (sprites, boxes, lighting) = game.scene(view.centre, half_extent, game.world.tick as f64);
     renderer.set_lighting(lighting);
     let pixels = renderer.capture(&view, sprites, boxes)?;
     let (w, h) = req.size;

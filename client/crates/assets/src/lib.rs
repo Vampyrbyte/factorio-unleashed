@@ -5,6 +5,7 @@ pub mod graphics;
 pub mod install;
 pub mod lighting;
 pub mod loader;
+pub mod machines;
 pub mod shaders;
 pub mod tiles;
 pub mod wires;
@@ -13,10 +14,13 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
 
-pub use graphics::{BeltShape, EntityGraphics, InserterArm, Layer, LayerKind, RenderLayer, Selector, SpriteRect};
+pub use graphics::{
+    BeltShape, EntityGraphics, InserterArm, Layer, LayerAnim, LayerKind, RenderLayer, Selector, SpriteRect,
+};
 pub use install::{Install, cache_dir, ensure_dump, load_dump};
 pub use lighting::{DaytimeLut, LampGraphics, LightDef};
 pub use loader::{Loaded, Pixels, SpriteLoader};
+pub use machines::{Visualisation, WorkingGraphics};
 pub use tiles::{
     MainPictures, Material, Piece, PieceKind, PieceSet, SpecialTransition, TileEffect, TileGraphics, TilePictures,
     Transition, pick_weighted,
@@ -90,6 +94,8 @@ impl GraphicsDb {
                         if kind == "lamp" {
                             g.lamp = LampGraphics::from_prototype(proto, default_light.as_ref());
                         }
+                        g.working =
+                            WorkingGraphics::from_prototype(proto, default_light.as_ref()).map(std::sync::Arc::new);
                         db.entities.insert(name.clone(), g);
                     }
                     None => db.missing.entry(kind.clone()).or_default().push(name.clone()),

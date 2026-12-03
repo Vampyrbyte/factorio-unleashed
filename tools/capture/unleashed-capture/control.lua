@@ -16,6 +16,7 @@
 -- water); "entities" a grid of common base entities and belt runs on sand; "wires" pairs of
 -- poles joined by copper wire at several lengths and angles; "lamps" two rows of lamps lit from an
 -- endless power source (electric-energy-interface), between a few machines. The reply is {"t":"scene_done", "id":N}.
+-- "machines" working and idle machines around X,Y, kept working by the mod, and a steam engine on its own network.
 --
 -- Moving the player, for a person to look at a view (look.py):
 --   {"t":"goto", "id":N, "x":X, "y":Y, "zoom":Z}
@@ -274,6 +275,179 @@ local function lamps_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
 
+-- Runs one step of keeping a machine working. A step that fails (a refused insert, say) is skipped.
+local function step(f)
+  pcall(f)
+end
+
+-- Starts automation again when the force has no research going, so the scene's labs keep working.
+local function ensure_research()
+  local force = game.forces.player
+  if force.current_research == nil then
+    force.technologies["automation"].researched = false
+    force.add_research("automation")
+  end
+end
+
+-- Ingredients in and output out (and fuel and steam for the burner and power machines), so the
+-- machines keep working as they would in a factory.
+local function keep_one(e)
+  local kind = e.type
+  if kind == "assembling-machine" then
+    step(function() e.insert { name = "iron-plate", count = 20 } end)
+    step(function() e.get_output_inventory().clear() end)
+  elseif kind == "furnace" then
+    if e.get_fuel_inventory() then
+      step(function() e.insert { name = "coal", count = 5 } end)
+    end
+    step(function() e.insert { name = "iron-ore", count = 20 } end)
+    step(function() e.get_output_inventory().clear() end)
+  elseif kind == "lab" then
+    step(function() e.insert { name = "automation-science-pack", count = 10 } end)
+    step(ensure_research)
+  elseif kind == "mining-drill" then
+    -- An electric drill refuses coal, which is fine.
+    step(function() e.insert { name = "coal", count = 5 } end)
+  elseif kind == "boiler" then
+    step(function() e.insert { name = "coal", count = 5 } end)
+    step(function()
+      e.clear_fluid_inside()
+      e.insert_fluid { name = "water", amount = 200 }
+    end)
+  elseif kind == "generator" then
+    step(function() e.insert_fluid { name = "steam", amount = 200, temperature = 165 } end)
+  end
+end
+
+-- Runs every second (60 ticks) over the machines the scene remembered. Does nothing before a scene.
+local function keep_working()
+  if not storage.machines then return end
+  for _, e in pairs(storage.machines) do
+    if e.valid then keep_one(e) end
+  end
+end
+
+script.on_nth_tick(60, keep_working)
+
+-- Machines in three rows. Row A (top two rows) is powered and kept working; row B is idle. Each row
+-- has one of every kind in it, with a beacon and modules, ore and chests for the drills, and a steam
+-- engine on a network of its own to the east. 3x3 entities go at (x + 0.5, y + 0.5) and 2x2 at (x, y).
+local function machines_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local area = { { cx - 26, cy - 16 }, { cx + 40, cy + 12 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 16, cy + 11 do
+    for x = cx - 26, cx + 39 do
+      tiles[#tiles + 1] = { name = "sand-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  local placed, failed = 0, {}
+  local function put(name, px, py, direction)
+    local e = surface.create_entity { name = name, position = { px, py }, direction = direction, force = "player" }
+    if e then placed = placed + 1 else failed[#failed + 1] = name end
+    return e
+  end
+  -- The entities the scene keeps working, and the steam engine.
+  local machines = {}
+  local function track(e)
+    if e then machines[#machines + 1] = e end
+    return e
+  end
+  -- Ore on the tiles x0..x1, y0..y1 (inclusive), as tile corners.
+  local function ore(x0, y0, x1, y1)
+    for x = x0, x1 do
+      for y = y0, y1 do
+        surface.create_entity { name = "iron-ore", position = { x + 0.5, y + 0.5 }, amount = 100000 }
+      end
+    end
+  end
+  -- An infinity chest that removes what the drill drops, at the drill's drop position.
+  local function chest_at_drop(drill)
+    if not drill then return end
+    local chest = put("infinity-chest", drill.drop_position.x, drill.drop_position.y)
+    if chest then chest.remove_unfiltered_items = true end
+  end
+  local function speed_modules(e)
+    if e then e.get_module_inventory().insert { name = "speed-module", count = 2 } end
+  end
+  local function recipe(e)
+    if e then e.set_recipe("iron-gear-wheel") end
+  end
+
+  -- Power: a source that never runs dry, and two substations to carry it to row A.
+  local source = put("electric-energy-interface", cx - 20, cy - 6)
+  if source then
+    source.power_production = 1e9
+    source.electric_buffer_size = 1e9
+  end
+  put("substation", cx - 12, cy - 6)
+  put("substation", cx + 4, cy - 6)
+
+  local xs = { cx - 18, cx - 12, cx - 6, cx, cx + 6, cx + 12 }
+
+  -- Row A1: assemblers (one with modules, one with a beacon), furnaces.
+  local a1 = cy - 10
+  local asm1 = track(put("assembling-machine-1", xs[1] + 0.5, a1 + 0.5))
+  local asm2 = track(put("assembling-machine-2", xs[2] + 0.5, a1 + 0.5))
+  local asm3 = track(put("assembling-machine-3", xs[3] + 0.5, a1 + 0.5))
+  local beacon = put("beacon", xs[3] + 0.5, a1 - 3 + 0.5)
+  track(put("stone-furnace", xs[4], a1))
+  track(put("steel-furnace", xs[5], a1))
+  track(put("electric-furnace", xs[6] + 0.5, a1 + 0.5))
+  recipe(asm1)
+  recipe(asm2)
+  recipe(asm3)
+  speed_modules(asm2)
+  speed_modules(asm3)
+  speed_modules(beacon)
+  -- The same two assemblers without modules or beacon, to compare animation speeds, on a
+  -- substation of their own that stays clear of the steam engine's network.
+  put("substation", cx + 16, cy - 14)
+  recipe(track(put("assembling-machine-2", cx + 16.5, a1 + 0.5)))
+  recipe(track(put("assembling-machine-3", cx + 20.5, a1 + 0.5)))
+
+  -- Row A2: lab, drills (with ore and chests), accumulator, radar, boiler.
+  local a2 = cy - 2
+  track(put("lab", xs[1] + 0.5, a2 + 0.5))
+  ore(xs[2] - 2, a2 - 2, xs[2] + 2, a2 + 2)
+  local edrill = track(put("electric-mining-drill", xs[2] + 0.5, a2 + 0.5, defines.direction.south))
+  chest_at_drop(edrill)
+  ore(xs[3] - 1, a2 - 1, xs[3], a2)
+  local bdrill = track(put("burner-mining-drill", xs[3], a2, defines.direction.south))
+  chest_at_drop(bdrill)
+  track(put("accumulator", xs[4], a2))
+  track(put("radar", xs[5] + 0.5, a2 + 0.5))
+  track(put("boiler", xs[6] + 0.5, a2, defines.direction.north))
+
+  -- Row B, idle: nothing inserted and no power reaches it.
+  local b = cy + 8
+  put("assembling-machine-1", xs[1] + 0.5, b + 0.5)
+  put("assembling-machine-2", xs[2] + 0.5, b + 0.5)
+  put("stone-furnace", xs[3], b)
+  put("electric-furnace", xs[4] + 0.5, b + 0.5)
+  put("lab", xs[5] + 0.5, b + 0.5)
+  put("electric-mining-drill", xs[6] + 0.5, b + 0.5)
+
+  -- The steam engine on a network of its own: a pole and a load, so the engine runs.
+  track(put("steam-engine", cx + 30.5, cy - 1.5, defines.direction.north))
+  put("small-electric-pole", cx + 33.5, cy - 1.5)
+  local load = put("electric-energy-interface", cx + 35, cy - 2)
+  if load then
+    load.power_production = 0
+    load.power_usage = 15000
+    load.electric_buffer_size = 1e6
+  end
+
+  storage.machines = machines
+  step(ensure_research)
+  return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
+end
+
 local function set_daytime(msg)
   local surface = game.surfaces[msg.surface or "nauvis"]
   local d = tonumber(msg.daytime) or 0
@@ -295,6 +469,9 @@ local function scene(msg)
   end
   if msg.name == "wires" then
     return wires_scene(msg, surface)
+  end
+  if msg.name == "machines" then
+    return machines_scene(msg, surface)
   end
   if msg.name ~= "transitions" then
     return { t = "scene_error", id = msg.id, error = "unknown scene " .. tostring(msg.name) }
