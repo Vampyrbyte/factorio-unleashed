@@ -2009,8 +2009,7 @@ returns false). Fix: keep the last rect drawn for each entity layer and draw it 
 loads.
 1. In `Graphics` add `last_drawn: HashMap<(i64, i64, u16), SpriteRect>` keyed by the entity's
    `(e.x, e.y, i)`, `i` the layer's index in `layers` (as in the main layers loop of `place`).
-2. Change `push_frame` to return `Option<&SpriteRect>`-free form: add a parameter
-   `last: Option<(i64, i64, u16)>`. When the frame (or its layer.rect fallback) is pushed, store the
+2. Give `push_frame` a new last parameter `last: Option<(i64, i64, u16)>` (it still returns bool). When the frame (or its layer.rect fallback) is pushed, store the
    rect pushed under `last` (if Some). When neither is ready and `last` is Some and a stored rect for
    it is Ready, push that one instead (same centre, size, tint, key) and return true. Other callers
    pass None.
