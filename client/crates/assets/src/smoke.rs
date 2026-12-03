@@ -3,6 +3,8 @@
 //!
 //! Everything comes from the prototype's fields, never its name.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use crate::graphics::{Layer, Selector, colour, num, resolve, vec2};
@@ -37,8 +39,8 @@ pub struct SmokeLook {
 /// One smoke source of an entity: a puff stream that starts at a position on the entity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SmokeSource {
-    /// The `trivial-smoke` prototype the puffs use.
-    pub name: String,
+    /// The `trivial-smoke` prototype the puffs use (shared, so emitters can clone it cheaply).
+    pub name: Arc<str>,
     /// Puffs per second (Factorio's `frequency`).
     pub frequency: f32,
     /// Where puffs start, by direction (north, east, south, west), tiles from the entity.
@@ -83,7 +85,7 @@ impl SmokeLook {
 impl SmokeSource {
     /// A smoke source from one entry of an entity's `smoke` list. None without a name or frequency.
     pub fn from_value(v: &Value) -> Option<Self> {
-        let name = v.get("name")?.as_str()?.to_string();
+        let name: Arc<str> = Arc::from(v.get("name")?.as_str()?);
         let frequency = num(v, "frequency")? as f32;
         let positions = match v.get("north_position") {
             // Each direction has its own key; a missing one is the north position turned clockwise.
@@ -175,7 +177,7 @@ mod tests {
             "energy_source": {"smoke": [{"name": "a", "frequency": 1}]},
             "smoke": [{"name": "b", "frequency": 2}, {"frequency": 4}]
         });
-        let names: Vec<String> = entity_smoke(&proto).into_iter().map(|s| s.name).collect();
+        let names: Vec<String> = entity_smoke(&proto).into_iter().map(|s| s.name.to_string()).collect();
         assert_eq!(names, ["a", "b"]);
     }
 

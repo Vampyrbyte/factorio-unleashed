@@ -2,9 +2,6 @@
 //! `trivial-smoke` prototype (see `.claude/briefs/phase1-rest.md`, SM2). Pure logic; the scene
 //! builds the emitters from working machines and draws the puffs (SM3).
 
-// Used from the scene once the smoke is drawn (SM3).
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -125,6 +122,7 @@ impl Smoke {
     }
 
     /// How many puffs are alive.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.puffs.len()
     }
