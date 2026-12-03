@@ -380,6 +380,7 @@ impl Graphics {
             frame: e.frame,
             belt: e.belt,
             orientation: e.orientation,
+            belt_output: false,
         };
         let Some(layers) = self.layers(e.name, sel) else { return false };
         let Some(g) = self.db.as_ref().and_then(|db| db.entities.get(e.name)) else { return false };
