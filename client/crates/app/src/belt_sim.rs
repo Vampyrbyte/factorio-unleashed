@@ -142,6 +142,9 @@ pub struct BeltSim {
     toggle: HashMap<(u64, u8), u8>,
     /// Items that a hint (`sx`) sends to one half of a splitter: item uid → (half, tick).
     hinted: HashMap<u64, (u8, u64)>,
+    /// The lane each item is on: item uid → lane key. Kept up to date wherever items come, move or
+    /// go, so an item is on one lane only (see `check_index`).
+    where_uid: HashMap<u64, i64>,
 }
 
 /// How many ticks a hint is kept for an item that does not cross in time.
@@ -189,10 +192,55 @@ impl BeltSim {
 
     /// Removes a lane (its belt is gone or out of the square).
     pub fn remove(&mut self, key: i64) {
-        if self.lanes.remove(&key).is_some() {
+        if let Some(lane) = self.lanes.remove(&key) {
+            for item in &lane.items {
+                self.unrecord(key, item.uid);
+            }
             self.rebuild_order();
             self.joins_dirty = true;
         }
+    }
+
+    /// An inserter took `item` (`iprotos` id) from the belt of unit `belt_unit`, at `near` (tiles).
+    /// Removes the item of that id nearest to `near` on the unit's lanes, if it is within a tile.
+    /// Returns whether one was removed.
+    pub fn take_item(&mut self, belt_unit: u64, item: u32, near: [f64; 2]) -> bool {
+        let base = belt_unit as i64 * 8;
+        let mut best: Option<(f64, i64, u64)> = None;
+        for key in base + 1..=base + 8 {
+            let Some(lane) = self.lanes.get(&key) else {
+                continue;
+            };
+            for found in lane.items.iter().filter(|found| found.item == item) {
+                let [x, y] = lane_point(&lane.shape, f64::from(found.pos));
+                let d = dist([x / TILE, y / TILE], near);
+                if d <= 1.0 && best.is_none_or(|(best_d, ..)| d < best_d) {
+                    best = Some((d, key, found.uid));
+                }
+            }
+        }
+        let Some((_, key, uid)) = best else {
+            return false;
+        };
+        self.unrecord(key, uid);
+        if let Some(lane) = self.lanes.get_mut(&key) {
+            lane.items.retain(|found| found.uid != uid);
+        }
+        true
+    }
+
+    /// An inserter put an item (`ie` kind 6) on lane `key` at `pos`. It is added when item `uid` is
+    /// on no lane (the game says it is there, even within a gap of another item); otherwise nothing
+    /// happens.
+    pub fn put_item(&mut self, key: i64, pos: i32, uid: u64, item: u32, stack: u8) {
+        if self.where_uid.contains_key(&uid) {
+            return;
+        }
+        let Some(lane) = self.lanes.get(&key) else {
+            return;
+        };
+        let at = lane.items.partition_point(|other| other.pos < pos);
+        self.insert_item(key, at, SimItem { uid, item, pos, stack, prev: pos });
     }
 
     /// The lane's items as the bridge read them on `tick`: (uid, item, pos, stack), front first.
@@ -341,10 +389,23 @@ impl BeltSim {
     /// Sets a lane's items as read, then simulates the lane `steps` ticks on (moving only).
     /// A lane leading out stops its items at its first one.
     fn apply_read(&mut self, key: i64, mut items: Vec<SimItem>, steps: u64) {
-        let Some(lane) = self.lanes.get_mut(&key) else {
+        let Some(lane) = self.lanes.get(&key) else {
             return;
         };
         items.sort_by_key(|item| item.pos);
+        // The read is the game's truth at its tick: the lane's old items are gone from it, and each
+        // item it lists leaves any other lane it is on.
+        let before: Vec<u64> = lane.items.iter().map(|item| item.uid).collect();
+        for uid in before {
+            self.unrecord(key, uid);
+        }
+        for item in &items {
+            self.remove_elsewhere(key, item.uid);
+            self.where_uid.insert(item.uid, key);
+        }
+        let Some(lane) = self.lanes.get_mut(&key) else {
+            return;
+        };
         lane.items = items;
         lane.held = false;
         if lane.shape.next < 0 {
@@ -515,9 +576,9 @@ impl BeltSim {
         let Some(item) = self.take_front(key) else {
             return;
         };
-        if let Some(target) = self.lanes.get_mut(&out) {
-            let length = target.shape.length;
-            target.items.push(SimItem { pos: length, prev: length, ..item });
+        if let Some(target) = self.lanes.get(&out) {
+            let (length, at) = (target.shape.length, target.items.len());
+            self.insert_item(out, at, SimItem { pos: length, prev: length, ..item });
         }
         if hinted.is_some() {
             self.hinted.remove(&front.uid);
@@ -572,12 +633,11 @@ impl BeltSim {
                     if target.items.last().is_some_and(|last| last.pos > length - GAP) {
                         continue;
                     }
+                    let at = target.items.len();
                     let Some(item) = self.take_front(key) else {
                         continue;
                     };
-                    if let Some(target) = self.lanes.get_mut(&k) {
-                        target.items.push(SimItem { pos: length, prev: length, ..item });
-                    }
+                    self.insert_item(k, at, SimItem { pos: length, prev: length, ..item });
                 }
                 Join::Side(k, p) => {
                     let clear = self
@@ -590,10 +650,8 @@ impl BeltSim {
                     let Some(item) = self.take_front(key) else {
                         continue;
                     };
-                    if let Some(target) = self.lanes.get_mut(&k) {
-                        let at = target.items.partition_point(|other| other.pos < p);
-                        target.items.insert(at, SimItem { pos: p, prev: p, ..item });
-                    }
+                    let at = self.lanes.get(&k).map_or(0, |target| target.items.partition_point(|other| other.pos < p));
+                    self.insert_item(k, at, SimItem { pos: p, prev: p, ..item });
                 }
                 // Splitter inputs were handled first (see `hand_on_splitters`).
                 Join::Split { .. } => continue,
@@ -604,7 +662,61 @@ impl BeltSim {
     /// Removes and returns a lane's front item.
     fn take_front(&mut self, key: i64) -> Option<SimItem> {
         let lane = self.lanes.get_mut(&key)?;
-        if lane.items.is_empty() { None } else { Some(lane.items.remove(0)) }
+        if lane.items.is_empty() {
+            return None;
+        }
+        let item = lane.items.remove(0);
+        self.unrecord(key, item.uid);
+        Some(item)
+    }
+
+    /// Adds an item to a lane at `index` (in front-first order) and records that it is on the lane.
+    /// Does nothing when the lane is gone.
+    fn insert_item(&mut self, key: i64, index: usize, item: SimItem) {
+        let Some(lane) = self.lanes.get_mut(&key) else {
+            return;
+        };
+        lane.items.insert(index, item);
+        self.where_uid.insert(item.uid, key);
+    }
+
+    /// Forgets that item `uid` is on lane `key`, if the index says it is there.
+    fn unrecord(&mut self, key: i64, uid: u64) {
+        if self.where_uid.get(&uid) == Some(&key) {
+            self.where_uid.remove(&uid);
+        }
+    }
+
+    /// Takes item `uid` off the lane the index has it on, when that is not lane `key`.
+    fn remove_elsewhere(&mut self, key: i64, uid: u64) {
+        let Some(&other) = self.where_uid.get(&uid) else {
+            return;
+        };
+        if other == key {
+            return;
+        }
+        if let Some(lane) = self.lanes.get_mut(&other) {
+            lane.items.retain(|item| item.uid != uid);
+        }
+        self.where_uid.remove(&uid);
+    }
+
+    /// Checks that the index matches the lanes: each item is recorded on its own lane, each record
+    /// is an item on that lane, and no item is on two lanes or twice on one.
+    #[cfg(test)]
+    fn check_index(&self) {
+        let mut count = 0;
+        for (&key, lane) in &self.lanes {
+            for item in &lane.items {
+                count += 1;
+                assert_eq!(self.where_uid.get(&item.uid), Some(&key), "item {} is not indexed on lane {key}", item.uid);
+            }
+        }
+        for (&uid, &key) in &self.where_uid {
+            let on_lane = self.lanes.get(&key).is_some_and(|lane| lane.items.iter().any(|item| item.uid == uid));
+            assert!(on_lane, "index has item {uid} on lane {key}, which does not hold it");
+        }
+        assert_eq!(count, self.where_uid.len(), "an item is on two lanes, or twice on one");
     }
 
     /// Works out every lane's join, from the lanes around it.
@@ -897,9 +1009,13 @@ mod tests {
     fn items_under_the_ground_are_not_drawn() {
         let mut sim = BeltSim::default();
         sim.set_shape(LaneShape { kind: 4, ..east(1, 3, 0, 0) });
+        sim.check_index();
         sim.set_shape(east(2, 1, 512, 0));
+        sim.check_index();
         sim.set_items(11, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.set_items(17, 0, &[(2, 5, 100, 1)]);
+        sim.check_index();
         let mut out = Vec::new();
         sim.items(0.0, &mut out);
         assert_eq!(out.iter().map(|d| d.uid).collect::<Vec<_>>(), vec![2]);
@@ -925,8 +1041,11 @@ mod tests {
     fn item_moves_at_the_lane_step() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.advance_to(5);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![60]);
     }
 
@@ -934,8 +1053,11 @@ mod tests {
     fn items_keep_a_gap() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 0, 1), (2, 5, 100, 1)]);
+        sim.check_index();
         sim.advance_to(10);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![0, GAP]);
     }
 
@@ -943,12 +1065,17 @@ mod tests {
     fn item_hands_on_to_the_lane_it_feeds() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_shape(east(2, 1, 256, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 0, 1)]);
+        sim.check_index();
         sim.advance_to(1);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), Vec::<i32>::new());
         assert_eq!(positions(&sim, 17), vec![256]);
         sim.advance_to(2);
+        sim.check_index();
         assert_eq!(positions(&sim, 17), vec![248]);
     }
 
@@ -956,10 +1083,15 @@ mod tests {
     fn item_waits_when_the_next_lane_is_full() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_shape(east(2, 1, 256, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 0, 1)]);
+        sim.check_index();
         sim.set_items(17, 0, &[(2, 5, 210, 1)]);
+        sim.check_index();
         sim.advance_to(1);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![0]);
         assert_eq!(positions(&sim, 17), vec![202]);
     }
@@ -968,8 +1100,11 @@ mod tests {
     fn lane_leading_out_stops_its_items() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, -1));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 40, 1), (2, 5, 200, 1)]);
+        sim.check_index();
         sim.advance_to(100);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![40, 104]);
     }
 
@@ -977,10 +1112,15 @@ mod tests {
     fn wall_moves_the_front_item_and_its_limit() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, -1));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 40, 1), (2, 5, 200, 1)]);
+        sim.check_index();
         sim.advance_to(100);
+        sim.check_index();
         sim.set_wall(9, 100, 1, 20);
+        sim.check_index();
         sim.advance_to(110);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![20, 84]);
     }
 
@@ -988,9 +1128,13 @@ mod tests {
     fn side_loads_onto_a_lane_it_runs_past() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 64, 0));
+        sim.check_index();
         sim.set_shape(south(3, 1, 384, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 0, 1)]);
+        sim.check_index();
         sim.advance_to(1);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), Vec::<i32>::new());
         assert_eq!(positions(&sim, 25), vec![128]);
     }
@@ -999,9 +1143,13 @@ mod tests {
     fn past_read_is_applied_and_simulated_on() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.advance_to(10);
+        sim.check_index();
         sim.set_items(9, 5, &[(1, 5, 100, 1)]);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![60]);
     }
 
@@ -1009,13 +1157,19 @@ mod tests {
     fn future_read_waits_for_its_tick() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.advance_to(10);
+        sim.check_index();
         sim.set_items(9, 12, &[(2, 5, 200, 1)]);
+        sim.check_index();
         sim.advance_to(11);
+        sim.check_index();
         let uids: Vec<u64> = sim.lane_items(9).unwrap().iter().map(|item| item.uid).collect();
         assert_eq!(uids, vec![1]);
         sim.advance_to(12);
+        sim.check_index();
         let items = sim.lane_items(9).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!((items[0].uid, items[0].pos), (2, 200));
@@ -1025,8 +1179,11 @@ mod tests {
     fn drift_check_asks_for_a_reread_only_when_it_disagrees() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.advance_to(5);
+        sim.check_index();
         sim.check(9, 5, Summary { count: 1, front: 60, back: 60 });
         assert!(sim.take_rereads().is_empty());
         sim.check(9, 5, Summary { count: 1, front: 80, back: 80 });
@@ -1041,12 +1198,16 @@ mod tests {
         assert_eq!(unit_of(89), 11);
         let mut sim = BeltSim::default();
         sim.set_shape(east(10, 8, 0, 0));
+        sim.check_index();
         sim.set_items(88, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.set_off(11, true);
         sim.advance_to(5);
+        sim.check_index();
         assert_eq!(positions(&sim, 88), vec![60]);
         sim.set_off(10, true);
         sim.advance_to(10);
+        sim.check_index();
         assert_eq!(positions(&sim, 88), vec![60]);
     }
 
@@ -1054,12 +1215,16 @@ mod tests {
     fn switched_off_belt_does_not_move() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.set_off(1, true);
         sim.advance_to(5);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![100]);
         sim.set_off(1, false);
         sim.advance_to(10);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![60]);
     }
 
@@ -1067,8 +1232,11 @@ mod tests {
     fn items_are_drawn_between_ticks() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.advance_to(1);
+        sim.check_index();
         let mut out = Vec::new();
         sim.items(0.5, &mut out);
         assert_eq!(out.len(), 1);
@@ -1081,8 +1249,11 @@ mod tests {
     fn long_jump_catches_up_and_ends_on_the_tick() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[]);
+        sim.check_index();
         sim.advance_to(10_000);
+        sim.check_index();
         assert_eq!(sim.tick(), Some(10_000));
     }
 
@@ -1090,11 +1261,16 @@ mod tests {
     fn pending_wall_applies_at_its_tick() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, -1));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.set_wall(9, 5, 1, 20);
+        sim.check_index();
         sim.advance_to(4);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![100]);
         sim.advance_to(5);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![20]);
     }
 
@@ -1102,9 +1278,13 @@ mod tests {
     fn wall_is_ignored_on_a_lane_that_feeds_another() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.set_wall(9, 0, 1, 20);
+        sim.check_index();
         sim.advance_to(1);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![92]);
     }
 
@@ -1112,11 +1292,15 @@ mod tests {
     fn pending_check_applies_at_its_tick() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.check(9, 5, Summary { count: 1, front: 80, back: 80 });
         sim.advance_to(4);
+        sim.check_index();
         assert!(sim.take_rereads().is_empty());
         sim.advance_to(5);
+        sim.check_index();
         assert_eq!(sim.take_rereads(), vec![9]);
     }
 
@@ -1124,9 +1308,13 @@ mod tests {
     fn stale_pending_is_dropped_after_a_catch_up_jump() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, -1));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.set_wall(9, 50, 1, 20);
+        sim.check_index();
         sim.advance_to(1000);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![100]);
     }
 
@@ -1134,10 +1322,15 @@ mod tests {
     fn message_far_ahead_is_not_queued() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, -1));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.set_wall(9, 400, 1, 20);
+        sim.check_index();
         sim.set_wall(9, 300, 1, 30);
+        sim.check_index();
         sim.advance_to(400);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![30]);
     }
 
@@ -1145,8 +1338,11 @@ mod tests {
     fn history_is_capped() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.advance_to(200);
+        sim.check_index();
         assert_eq!(sim.lanes[&9].history.len(), HISTORY);
     }
 
@@ -1154,8 +1350,11 @@ mod tests {
     fn read_at_the_current_tick_matches_a_check_on_it() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.advance_to(5);
+        sim.check_index();
         sim.set_items(9, 5, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.check(9, 5, Summary { count: 1, front: 100, back: 100 });
         assert!(sim.take_rereads().is_empty());
     }
@@ -1164,8 +1363,11 @@ mod tests {
     fn late_read_leaves_no_history_for_the_ticks_before_it() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.advance_to(10);
+        sim.check_index();
         sim.set_items(9, 5, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.check(9, 6, Summary { count: 1, front: 100, back: 100 });
         assert!(sim.take_rereads().is_empty());
         sim.check(9, 10, Summary { count: 1, front: 60, back: 60 });
@@ -1177,8 +1379,11 @@ mod tests {
         let mut sim = BeltSim::default();
         sim.set_off(1, true);
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.check_index();
         sim.advance_to(5);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![100]);
     }
 
@@ -1186,12 +1391,17 @@ mod tests {
     fn side_load_keeps_order_with_items_ahead_and_behind() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 64, 0));
+        sim.check_index();
         let mut belt = south(3, 1, 384, 0);
         belt.step = 0;
         sim.set_shape(belt);
+        sim.check_index();
         sim.set_items(25, 0, &[(2, 5, 40, 1), (3, 5, 200, 1)]);
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 0, 1)]);
+        sim.check_index();
         sim.advance_to(1);
+        sim.check_index();
         assert_eq!(positions(&sim, 25), vec![40, 128, 200]);
         assert_eq!(positions(&sim, 9), Vec::<i32>::new());
     }
@@ -1200,12 +1410,17 @@ mod tests {
     fn side_load_is_refused_within_a_gap() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 64, 0));
+        sim.check_index();
         let mut belt = south(3, 1, 384, 0);
         belt.step = 0;
         sim.set_shape(belt);
+        sim.check_index();
         sim.set_items(25, 0, &[(2, 5, 190, 1)]);
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 0, 1)]);
+        sim.check_index();
         sim.advance_to(1);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![0]);
         assert_eq!(positions(&sim, 25), vec![190]);
     }
@@ -1214,10 +1429,15 @@ mod tests {
     fn join_tie_goes_to_the_smaller_key() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_shape(east(4, 1, 256, 0));
+        sim.check_index();
         sim.set_shape(east(2, 1, 256, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 0, 1)]);
+        sim.check_index();
         sim.advance_to(1);
+        sim.check_index();
         assert_eq!(positions(&sim, 17), vec![256]);
         assert!(sim.lane_items(33).unwrap().is_empty());
     }
@@ -1226,9 +1446,13 @@ mod tests {
     fn parallel_belts_one_tile_apart_do_not_join() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_shape(east_at(2, 1, 0, 384, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 0, 1)]);
+        sim.check_index();
         sim.advance_to(3);
+        sim.check_index();
         assert_eq!(positions(&sim, 9), vec![0]);
         assert!(sim.lane_items(17).unwrap().is_empty());
     }
@@ -1242,10 +1466,15 @@ mod tests {
     fn splitter(extra: i64) -> BeltSim {
         let mut sim = BeltSim::default();
         sim.set_shape(short_lane(81, 5, 0, extra));
+        sim.check_index();
         sim.set_shape(short_lane(83, 5, 0, extra));
+        sim.check_index();
         sim.set_shape(short_lane(85, 6, -1, 0));
+        sim.check_index();
         sim.set_shape(short_lane(87, 6, -1, 0));
+        sim.check_index();
         sim.advance_to(0);
+        sim.check_index();
         sim
     }
 
@@ -1254,7 +1483,9 @@ mod tests {
     fn feed(sim: &mut BeltSim, key: i64, uid: u64, item: u32) {
         let now = sim.tick().unwrap();
         sim.set_items(key, now, &[(uid, item, 0, 1)]);
+        sim.check_index();
         sim.advance_to(now + 1);
+        sim.check_index();
     }
 
     /// The item ids on a lane, front first.
@@ -1269,8 +1500,10 @@ mod tests {
         // one can go there (8 ticks at step 8).
         feed(&mut sim, 81, 1, 5);
         sim.advance_to(sim.tick().unwrap() + 10);
+        sim.check_index();
         feed(&mut sim, 81, 2, 5);
         sim.advance_to(sim.tick().unwrap() + 10);
+        sim.check_index();
         feed(&mut sim, 81, 3, 5);
         assert_eq!(uids(&sim, 85), vec![1, 3]);
         assert_eq!(uids(&sim, 87), vec![2]);
@@ -1287,6 +1520,7 @@ mod tests {
         assert_eq!(uids(&sim, 87), vec![2]);
         // Once 85's back item has run to its exit, it has room again.
         sim.advance_to(sim.tick().unwrap() + 20);
+        sim.check_index();
         feed(&mut sim, 81, 3, 5);
         assert_eq!(uids(&sim, 85), vec![1, 3]);
     }
@@ -1300,6 +1534,7 @@ mod tests {
         assert_eq!(uids(&sim, 87), vec![2]);
         // With 87 full, the item that goes right waits on its input.
         sim.set_items(87, sim.tick().unwrap(), &[(9, 1, 100, 1)]);
+        sim.check_index();
         feed(&mut sim, 81, 3, 8);
         assert_eq!(uids(&sim, 81), vec![3]);
     }
@@ -1308,11 +1543,15 @@ mod tests {
     fn held_input_waits_until_it_is_read_again() {
         let mut sim = splitter(0);
         sim.set_items(81, 0, &[(1, 5, 0, 1)]);
+        sim.check_index();
         sim.set_hold(81);
         sim.advance_to(5);
+        sim.check_index();
         assert_eq!(positions(&sim, 81), vec![0]);
         sim.set_items(81, 5, &[(1, 5, 0, 1)]);
+        sim.check_index();
         sim.advance_to(6);
+        sim.check_index();
         assert!(uids(&sim, 81).is_empty());
         assert_eq!(uids(&sim, 85), vec![1]);
     }
@@ -1331,6 +1570,7 @@ mod tests {
         let mut sim = splitter(0);
         sim.hint(10, 0, 0, [0, 55]);
         sim.advance_to(HINT_AGE + 1);
+        sim.check_index();
         feed(&mut sim, 81, 55, 5);
         assert_eq!(uids(&sim, 85), vec![55]);
     }
@@ -1340,8 +1580,11 @@ mod tests {
         // Input priority 2: lane 83 (half 1) takes the first output.
         let mut sim = splitter(2);
         sim.set_items(81, 0, &[(1, 5, 0, 1)]);
+        sim.check_index();
         sim.set_items(83, 0, &[(2, 5, 0, 1)]);
+        sim.check_index();
         sim.advance_to(1);
+        sim.check_index();
         assert_eq!(uids(&sim, 85), vec![2]);
         assert_eq!(uids(&sim, 87), vec![1]);
     }
@@ -1350,10 +1593,15 @@ mod tests {
     fn lane_splitter_has_one_half_and_lines_3_and_4_out() {
         let mut sim = BeltSim::default();
         sim.set_shape(short_lane(89, 5, 0, 0));
+        sim.check_index();
         sim.set_shape(short_lane(90, 5, 0, 0));
+        sim.check_index();
         sim.set_shape(short_lane(91, 6, -1, 0));
+        sim.check_index();
         sim.set_shape(short_lane(92, 6, -1, 0));
+        sim.check_index();
         sim.advance_to(0);
+        sim.check_index();
         feed(&mut sim, 89, 1, 5);
         feed(&mut sim, 90, 2, 5);
         assert_eq!(uids(&sim, 91), vec![1]);
@@ -1364,8 +1612,11 @@ mod tests {
     fn packed_check_compares_the_front_and_back_ids() {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
+        sim.check_index();
         sim.set_items(9, 0, &[(1, 5, 40, 1), (2, 5, 200, 1)]);
+        sim.check_index();
         sim.advance_to(5);
+        sim.check_index();
         sim.check_packed(9, 5, 1, 2);
         assert!(sim.take_rereads().is_empty());
         sim.check_packed(9, 5, 3, 2);
@@ -1376,16 +1627,24 @@ mod tests {
     fn splitter_waits_until_its_outputs_load() {
         let mut sim = BeltSim::default();
         sim.set_shape(short_lane(81, 5, 0, 0));
+        sim.check_index();
         sim.set_shape(short_lane(83, 5, 0, 0));
+        sim.check_index();
         sim.advance_to(0);
+        sim.check_index();
         sim.set_items(81, 0, &[(1, 5, 0, 1)]);
+        sim.check_index();
         sim.advance_to(3);
+        sim.check_index();
         // Line 3 is an input, not a lane splitter's output, so nothing crosses.
         assert_eq!(uids(&sim, 81), vec![1]);
         assert!(uids(&sim, 83).is_empty());
         sim.set_shape(short_lane(85, 6, -1, 0));
+        sim.check_index();
         sim.set_shape(short_lane(87, 6, -1, 0));
+        sim.check_index();
         sim.advance_to(4);
+        sim.check_index();
         assert!(uids(&sim, 81).is_empty());
         assert_eq!(uids(&sim, 85), vec![1]);
     }
@@ -1394,13 +1653,114 @@ mod tests {
     fn lane_splitter_ignores_a_hint_for_half_one() {
         let mut sim = BeltSim::default();
         sim.set_shape(short_lane(89, 5, 0, 0));
+        sim.check_index();
         sim.set_shape(short_lane(90, 5, 0, 0));
+        sim.check_index();
         sim.set_shape(short_lane(91, 6, -1, 0));
+        sim.check_index();
         sim.set_shape(short_lane(92, 6, -1, 0));
+        sim.check_index();
         sim.advance_to(0);
+        sim.check_index();
         sim.hint(11, 0, 0, [0, 55]);
         feed(&mut sim, 89, 55, 5);
         assert_eq!(uids(&sim, 91), vec![55]);
         assert!(uids(&sim, 92).is_empty());
+    }
+
+    #[test]
+    fn read_moves_an_item_to_the_lane_it_is_read_on() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, -1));
+        sim.set_shape(east(2, 1, 512, -1));
+        sim.set_items(9, 0, &[(7, 5, 100, 1)]);
+        sim.check_index();
+        sim.set_items(17, 0, &[(7, 5, 200, 1)]);
+        sim.check_index();
+        assert!(uids(&sim, 9).is_empty());
+        assert_eq!(uids(&sim, 17), vec![7]);
+        let mut out = Vec::new();
+        sim.items(0.0, &mut out);
+        assert_eq!(out.iter().filter(|d| d.uid == 7).count(), 1);
+    }
+
+    #[test]
+    fn read_without_an_item_takes_it_off_its_lane() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, -1));
+        sim.set_items(9, 0, &[(7, 5, 100, 1)]);
+        sim.set_items(9, 0, &[]);
+        sim.check_index();
+        assert!(sim.where_uid.is_empty());
+    }
+
+    #[test]
+    fn hand_on_and_split_record_the_lane_an_item_moves_to() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(east(2, 1, 256, 0));
+        sim.set_items(9, 0, &[(1, 5, 0, 1)]);
+        sim.advance_to(1);
+        sim.check_index();
+        assert_eq!(sim.where_uid.get(&1), Some(&17));
+        let mut split = splitter(0);
+        feed(&mut split, 81, 2, 5);
+        split.check_index();
+        assert_eq!(split.where_uid.get(&2), Some(&85));
+    }
+
+    #[test]
+    fn removing_a_lane_forgets_its_items() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, -1));
+        sim.set_items(9, 0, &[(1, 5, 40, 1), (2, 5, 200, 1)]);
+        sim.remove(9);
+        sim.check_index();
+        assert!(sim.where_uid.is_empty());
+    }
+
+    #[test]
+    fn take_item_picks_the_nearer_of_two() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, -1));
+        // Lane point 0 is the exit at tile x 1.0, and pos 128 is tile x 0.5.
+        sim.set_items(9, 0, &[(1, 5, 0, 1), (2, 5, 128, 1)]);
+        assert!(sim.take_item(1, 5, [0.6, 0.5]));
+        sim.check_index();
+        assert_eq!(uids(&sim, 9), vec![1]);
+        assert!(sim.take_item(1, 5, [1.2, 0.5]));
+        sim.check_index();
+        assert!(uids(&sim, 9).is_empty());
+    }
+
+    #[test]
+    fn take_item_needs_an_item_within_a_tile() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, -1));
+        sim.set_items(9, 0, &[(1, 5, 0, 1)]);
+        assert!(!sim.take_item(1, 5, [3.0, 0.5]));
+        assert!(!sim.take_item(1, 6, [1.0, 0.5]));
+        assert!(!sim.take_item(2, 5, [1.0, 0.5]));
+        sim.check_index();
+        assert_eq!(uids(&sim, 9), vec![1]);
+    }
+
+    #[test]
+    fn put_item_adds_an_item_that_is_on_no_lane() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, -1));
+        sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        // Within a gap of item 1, but the game says it is there.
+        sim.put_item(9, 120, 2, 6, 2);
+        sim.check_index();
+        assert_eq!(positions(&sim, 9), vec![100, 120]);
+        assert_eq!(sim.lane_items(9).unwrap()[1].prev, 120);
+        sim.put_item(9, 30, 3, 5, 1);
+        sim.check_index();
+        assert_eq!(uids(&sim, 9), vec![3, 1, 2]);
+        // An item already on a lane is not added again.
+        sim.put_item(9, 50, 1, 5, 1);
+        sim.check_index();
+        assert_eq!(uids(&sim, 9), vec![3, 1, 2]);
     }
 }
