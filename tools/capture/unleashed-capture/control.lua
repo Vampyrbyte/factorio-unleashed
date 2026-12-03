@@ -693,7 +693,7 @@ local function hands(msg)
   hands_job = { list = list, left = tonumber(msg.ticks) or 600, path = tostring(msg.path or "capture/hands.csv"), rows = {} }
   return { t = "hands_started", id = msg.id, tick = game.tick, count = #list }
 end
-script.on_event(defines.events.on_tick, function()
+local function hands_tick()
   local j = hands_job
   if not j then return end
   for _, e in ipairs(j.list) do
@@ -708,7 +708,7 @@ script.on_event(defines.events.on_tick, function()
     helpers.write_file(j.path, table.concat(j.rows, "\n") .. "\n", false)
     hands_job = nil
   end
-end)
+end
 
 local HANDLERS = { shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands }
 
@@ -727,6 +727,7 @@ end)
 
 -- Without the bridge nobody reads the socket: read it here then.
 script.on_event(defines.events.on_tick, function()
+  hands_tick()
   if not script.active_mods["unleashed-bridge"] then
     pcall(helpers.recv_udp)
   end
