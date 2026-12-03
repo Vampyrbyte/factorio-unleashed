@@ -357,7 +357,7 @@ def main():
         if not args.game_only:
             run_client(args, out / "ours.png", args.at, args.zoom, args.size, args.daytime)
         else:
-            time.sleep(3)  # let the game settle after loading
+            time.sleep(10 if args.burst else 3)  # let the game settle after loading (smoke needs time to fill the air)
         if args.burst:
             if not args.game_only:
                 sys.exit("--burst needs --game-only")
