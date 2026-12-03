@@ -1654,3 +1654,149 @@ fn arm_spec(pos: [f64; 2], dir4: u8, arm: &unleashed_assets::InserterArm) -> cra
 
 **Acceptance:** a test of `arm_spec`: pos `[10, 10]`, dir4 1, pickup `[0, -1]`, drop `[0, 1.2]` →
 pickup `[11, 10]`, drop `[8.8, 10]`. The rest is checked against the game (the `logistics` scene).
+
+---
+
+# Wave 4: fixes from the live check (2026-12-03)
+
+The user's `look.py` run failed `logistics` and `machines`: underground belts (always the entrance
+picture, no belt under them), splitters (half drawn, items over them), items duplicated or left on
+belts, inserter arms without an elbow, smoke pooling with no wind; and trees' colours differ. The user
+chose: belts and inserters, wind from the bridge, tree colours from the bridge (not the start-up
+flicker). Same rules as before: own cargo target dir (`<worktree>/target-own`, deleted at the end),
+fmt, clippy with no warnings (read the whole output), tests.
+
+**Order:** wave 4a in parallel: BR2 (bridge), F1, F2a, F3, F4. Then F2b (needs F1 and F2a). The
+planner wires F3's hand-offs and the wind into `game.rs` and `smoke.rs` himself.
+
+## BR2 (bridge repo): tree and rock variants, and the wind
+
+**In `/home/jim/repos/Unleashed-Bridge`** (worktree from its `main`). Checks: `PYTHON=/home/jim/repos/Unleashed-Bridge/.venv/bin/python tools/run-tests.sh`.
+Follow the `u2d_*` pattern and BR1's (`u2d_status.lua`, its hooks, tests, `tools/protocol.py` and
+`tools/mock_server` updates, PROTOCOL rows, changelog).
+
+1. **Variants** (`mod/scripts/u2d_variants.lua`, `M.add(entity, t, x) -> x`): for `t == "tree"`:
+   `x.tv = entity.graphics_variation`, `x.tc = entity.tree_color_index`; for `t == "simple-entity"`:
+   `x.tv = entity.graphics_variation`. Each read in a pcall (skip on error or nil); creates `x` when
+   nil; returns it. Hook it (one tagged line each) in `mod/scripts/world_chunk.lua` right after
+   `local x = extra_of_type(entity, t)` in `natural_record` and after `local x = extra(entity, t)` in
+   `record_of`: `x = u2d_variants.add(entity, t, x) -- unleashed: tree and rock variants`. Document
+   `tv` (1-based picture variation) and `tc` (1-based tree colour index) in PROTOCOL.md's entity
+   record paragraph, as an unleashed addition. Test: a tree's record has `tv` and `tc`; a rock's has
+   `tv`; a belt's has neither.
+2. **Wind** (`mod/scripts/u2d_wind.lua`, `M.note_round(s)`): per client `s`, once per `send_states`
+   round (hook a tagged call where `u2d_speeds.send` is called in `send_states`): read the client's
+   surface's `wind_speed` (tiles per tick) and `wind_orientation` (turns, 0 north, clockwise; the way
+   the wind blows towards); send reliably `{t = "u.wd", s = round(speed * 100000), o = round(
+   orientation * 1000)}` when not sent yet, when `s` differs by more than 2% or `o` by more than 5, or
+   1800 ticks passed. Clear `s.u2d_wind` at both resync sites in `session.lua` (tagged, as BR1 did).
+   PROTOCOL row for `u.wd` (reliable). Tests: first round sends it; unchanged for 400 ticks sends
+   nothing; a changed speed sends again; a resync sends again.
+
+## F1: The client takes in the wind, variants, underground ends and hand-offs
+
+**Files:** `client/crates/protocol/src/messages.rs`, `client/crates/protocol/src/lib.rs`,
+`client/crates/world/src/lib.rs`.
+
+1. Protocol: `ServerMsg::Wind { speed: f32, orientation: f32 }` from `u.wd` (`s / 100000` tiles per
+   tick, `o / 1000` turns). The hello adds `"ho": 1` (inserters' placed items, `ie` kind 6).
+2. World: `pub wind: Option<(f32, f32)>` (speed, orientation), set by `Wind`, kept across
+   `clear_world`, cleared on `Welcome`. `Entity` gains `pub variation: Option<u32>` (`extra.tv - 1`),
+   `pub tree_colour: Option<u32>` (`extra.tc - 1`), `pub belt_output: bool` (`extra.u == "o"`).
+3. Tests: `u.wd` decodes (`s 2000, o 250` → 0.02, 0.25); the hello has `ho`; a record with
+   `{"tv":3,"tc":2,"u":"o"}` gives variation 2, tree colour 1, belt_output true; none → None, None,
+   false.
+
+## F2a: Underground and splitter graphics data
+
+**Files:** `client/crates/assets/src/graphics.rs`.
+
+1. `Selector` gains `pub belt_output: bool`. In `resolve`'s object branch, before the `ALTERNATIVES`
+   loop: when `sel.belt_output` and the object has `direction_out`, resolve that and return.
+2. `RenderLayer::default_for`: `"splitter" | "underground-belt" | "loader" | "loader-1x1" |
+   "linked-belt"` → `Object` (their structures stand over the belt and its items; their belts are
+   drawn separately, step 4). Only `transport-belt` stays `TransportBelt`.
+3. `type_parts("splitter")` → `&["structure_patch"]`.
+4. `EntityGraphics` gains `pub belt_under: Option<BeltUnder>` for the belt-like types other than
+   `transport-belt` that have a `belt_animation_set`:
+   ```rust
+   /// The belt drawn under a splitter, underground belt or loader: its animation set's straight
+   /// pieces, and how fast it runs.
+   #[derive(Clone, Debug)]
+   pub struct BeltUnder { set: Value, pub frames_per_tick: f32, pub frame_count: u32 }
+   impl BeltUnder {
+       /// The straight belt piece moving `dir16`, at `frame` (modulo the frame count).
+       pub fn resolve(&self, dir16: u8, frame: u32, out: &mut Vec<Layer>) -> bool;
+   }
+   ```
+   `frames_per_tick` = `speed * animation_speed_coefficient` (as transport belts); `resolve` uses
+   `belt_row(Some(set), BeltShape::Straight, dir4(dir16))` and `resolve_leaf(animation, Index(row *
+   frame_count + frame % frame_count))` on `set.animation_set`, as `EntityGraphics::resolve` does for
+   belts.
+5. Tests: an underground-belt prototype with `structure.direction_in` / `direction_out` sheets
+   (different `y`) resolves `direction_out`'s rect with `belt_output: true` and `direction_in`'s
+   without; a splitter resolves its `structure` and `structure_patch` layers; `render_layer` of a
+   splitter is `Object`; `belt_under` is Some for a splitter with a `belt_animation_set`.
+
+## F2b (after F1, F2a): Drawing underground ends, splitter belts and tree variants
+
+**Files:** `client/crates/app/src/graphics.rs`, `client/crates/app/src/game.rs`.
+
+1. `Placed` gains `belt_output: bool` and `tree_colour: Option<u32>`; the selector takes
+   `belt_output`. `Game::scene`: an entity's `variation` is `e.variation.unwrap_or(position_variation(x,
+   y))`, `tree_colour: e.tree_colour`, `belt_output: e.belt_output`.
+2. Leaf tint in `place`: with `tree_colour` Some(i), `colors[i % len]`; else as now.
+3. Belts under: in `place`, when the entity's graphics have `belt_under`: resolve its straight piece
+   for `e.dir16` and `e.frame`, and push its layers on the ground pass with `RenderLayer::TransportBelt`
+   at the entity's tile; for a splitter at its two tiles (the position ± half a tile across its
+   direction, as `belts::Belts::add` places them). `Game::scene` sets `frame` for these entities as
+   for transport belts (from `belt_under.frames_per_tick` and `frame_count`; standing still when the
+   bridge says switched off).
+4. Tests: a helper `splitter_tiles(x, y, dir16) -> [(i64, i64); 2]` (positions in 1/256 tiles) for
+   east (dir 4) at (256*10 + 128, 256*5) → `[(2688, 1152), (2688, 1408)]`; north (dir 0) at (256*5,
+   256*10+128) → `[(1152, 2688), (1408, 2688)]`.
+
+## F3: Belt simulation: one place per item, and inserters' hand-offs
+
+**Files:** `client/crates/app/src/belt_sim.rs` only.
+
+1. **One lane per item:** `BeltSim` keeps `where_uid: HashMap<u64, i64>` (uid → lane key), kept up to
+   date wherever items are added, moved between lanes, or removed (reads, walls, hand-on, splitters,
+   `remove`, catch-up). Applying a read of lane K removes every read uid from any other lane it is in
+   (via `where_uid`) before setting K's items. Test: an item moved by the simulation onto lane B,
+   then a read of lane A (behind B, read before the move) still listing it → the item is on A only.
+   Hmm, no: the read is the truth at its tick: test instead that after a read of B listing uid 7
+   while the simulation has uid 7 on A, uid 7 is on B only, and the drawn items have no duplicate uid.
+2. `pub fn take_item(&mut self, belt_unit: u64, item: u32, near: [f64; 2]) -> bool`: an inserter
+   picked `item` from that belt: remove, from the unit's lanes (keys `unit * 8 + 1 ..= unit * 8 + 8`
+   that exist), the item with that id nearest to `near` (tiles; `lane_point / 256` of its position),
+   if within 1.0 tile; true if one was removed. Tests: picks the nearer of two; nothing within a tile
+   → false.
+3. `pub fn put_item(&mut self, key: i64, pos: i32, uid: u64, item: u32, stack: u8)`: an inserter put
+   an item on lane `key` at `pos` (`ie` kind 6): when `uid` is on no lane, insert it there (keeping
+   the order; `prev = pos`), even within `GAP` of another (the game says it is there). Test.
+
+## F4: Inserter arms with an elbow
+
+**Files:** `client/crates/app/src/graphics.rs` (the arm in `place`, and a new function).
+
+```rust
+/// Where an arm's elbow is drawn (tiles, screen-space: height drawn as an upward offset), for a base
+/// at `base` raised `base_h`, a hand at `hand` raised `hand_h`, and arm segments `l1` (base to elbow)
+/// and `l2` (elbow to hand) long. The two segments keep their lengths and the elbow bends upward;
+/// when the hand is out of reach, the elbow sits on the straight line, `l1 / (l1 + l2)` along it.
+fn elbow(base: (f64, f64), base_h: f64, hand: (f64, f64), hand_h: f64, l1: f64, l2: f64) -> (f64, f64);
+```
+1. Work in the vertical plane through base and hand: `d` = ground distance, points `P0 = (0, base_h)`,
+   `P1 = (d, hand_h)`, `D = |P1 - P0|`, unit `u = (P1 - P0) / D`, upward normal `n = (-u.1, u.0)` if
+   that has a positive height component, else its negation. `a = (D² + l1² - l2²) / (2D)`,
+   `h = sqrt(max(l1² - a², 0))`; when `D >= l1 + l2` (or `D` ~ 0) use `a = D * l1 / (l1 + l2)`, `h = 0`.
+   Elbow in the plane `E = P0 + a u + h n` = (along, height). Screen: `base + dir * along` (dir the
+   unit ground vector base → hand; any when d ~ 0) with y minus height.
+2. The arm: `l1 = hand_base.size_tiles()[1]`, `l2` = the hand picture's `size_tiles()[1]`. The
+   non-shadow arm draws `hand_base` from the screen base (raised by `ARM_BASE_HEIGHT`) to the elbow
+   (stretched to that length, as now), and the hand picture with its tip at the hand point (raised by
+   `ARM_HAND_HEIGHT`) and its length along elbow → hand (not stretched). The shadow keeps today's
+   straight drawing.
+3. Tests of `elbow`: base (0,0) h 0, hand (1.2, 0) h 0, l1 = l2 = 1 → `(0.6, -0.8)`; hand (3, 0)
+   (out of reach) → `(1.5, 0)`; hand straight south (0, 1.2) → `(0, 0.6 - 0.8)` = `(0, -0.2)`.
