@@ -563,6 +563,35 @@ impl Graphics {
         drawn || layers.iter().any(|l| matches!(self.regions.get(&l.rect), Some(Region::Requested)))
     }
 
+    /// Adds an item's picture (variation `variation`) centred on `centre` (tiles), with sort keys
+    /// `key` whose last part counts up from `key.4` for its layers. False when it has no picture
+    /// or it is still loading.
+    pub fn place_item(
+        &mut self,
+        name: &str,
+        variation: u32,
+        centre: (f64, f64),
+        key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) -> bool {
+        // Cloned out of the database, so the layers can be drawn with `self` borrowed mutably.
+        let Some(layers) = self.db.as_ref().and_then(|db| db.items.get(name)).map(|g| g.variation(variation).to_vec())
+        else {
+            return false;
+        };
+        let mut drawn = false;
+        for (i, layer) in layers.iter().enumerate() {
+            // Shadows and lights aren't drawn for items.
+            if matches!(layer.kind, LayerKind::Light | LayerKind::Shadow) {
+                continue;
+            }
+            let key = (key.0, key.1, key.2, key.3, key.4 + i as u16);
+            let c = (centre.0 + layer.shift[0] as f64, centre.1 + layer.shift[1] as f64);
+            drawn |= self.push_frame(layer, 0.0, c, layer.size_tiles(), layer.tint, key, out);
+        }
+        drawn
+    }
+
     /// Adds the sprites of hanging copper wires and their shadows to `out`.
     pub fn place_wires(&mut self, wires: &[WireEnds], out: &mut Vec<(SortKey, SpriteInstance)>) {
         let Some(style) = self.db.as_ref().and_then(|db| db.wires.clone()) else { return };
@@ -637,6 +666,12 @@ fn visualisation_alpha(v: &Visualisation, m: &MachineLook) -> Option<f32> {
 /// The status light's tint: the working tint while the machine works, else the idle one.
 fn status_tint(w: &WorkingGraphics, m: &MachineLook) -> [f32; 4] {
     if m.working() { w.status_working } else { w.status_idle }
+}
+
+/// How far up (tiles) each item of a stack is drawn: 0, -0.08, -0.16, ... A stack of 0 is drawn
+/// as one item.
+pub fn stack_offsets(stack: u8) -> impl Iterator<Item = f64> {
+    (0..stack.max(1)).map(|s| -0.08 * f64::from(s))
 }
 
 /// A stable per-position variation until the bridge sends the game's own (`graphics_variation`).
@@ -729,6 +764,22 @@ mod tests {
         let mut out = vec![pushed(0)];
         mark_additive(&layer(false), &mut out);
         assert_eq!(out[0].1.flags, 0);
+    }
+
+    #[test]
+    fn stacks_are_drawn_up_the_belt() {
+        let offsets = |n: u8| stack_offsets(n).collect::<Vec<f64>>();
+        assert_eq!(offsets(1).len(), 1);
+        assert!(close(offsets(1)[0], 0.0));
+        let three = offsets(3);
+        assert_eq!(three.len(), 3);
+        assert!(close(three[1], -0.08));
+        assert!(close(three[2], -0.16));
+        assert_eq!(offsets(0), offsets(1));
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
     }
 
     #[test]
