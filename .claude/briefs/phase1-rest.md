@@ -1033,7 +1033,7 @@ clearing, sand, `put`, power from an `electric-energy-interface`, `storage.machi
    sand `cx-20 .. cx+20` by `cy-12 .. cy+12` as `machines_scene` does (entities but the character,
    decoratives). Power: an `electric-energy-interface` at `(cx-18, cy-10)` with
    `power_production = 1e9`, `electric_buffer_size = 1e9`, and `substation`s at `(cx-10, cy-6)`,
-   `(cx+7, cy-4)`, `(cx-10, cy+6)`, `(cx+8, cy+6)`. Belt tiles go at `(x + 0.5, y + 0.5)`.
+   `(cx+7, cy-4)`, `(cx-10, cy+10)`, `(cx+8, cy+6)`. Belt tiles go at `(x + 0.5, y + 0.5)`.
    1. **Main line** (`y = cy-8`, going east): an `iron-chest` at `(cx-16, cy-10)` with 3200
       `iron-plate`, an `inserter` at `(cx-16, cy-9)` that takes from the chest above and drops onto
       the belt below. Factorio 2.x inserters face the way they pick up from: create it with
