@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use glam::DVec2;
-use unleashed_assets::BeltShape;
+use unleashed_assets::{BeltShape, ModuleLook};
 use unleashed_protocol::{BeltSimMsg, Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::{CHUNK_SIZE, World};
@@ -429,10 +429,37 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
+        // Each machine's module looks by unit number, from its slots' items (0 or an unknown item: an
+        // empty slot, None).
+        let module_looks: HashMap<u64, Vec<Option<ModuleLook>>> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.modules
+                    .iter()
+                    .map(|(&unit, ids)| {
+                        let looks = ids
+                            .iter()
+                            .map(|&id| {
+                                if id == 0 {
+                                    return None;
+                                }
+                                let name = w.item_protos.get(&id)?;
+                                db.items.get(name)?.module.clone()
+                            })
+                            .collect();
+                        (unit, looks)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let belts = &self.belts;
         let machines = &mut self.machines;
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
         // `unit`: the entity's unit number, for its state (0 for movers and the player).
+        // `status` and `modules`: the bridge's machine status and the modules in its slots (None and
+        // none for movers and the player).
         let mut draw = |proto: u32,
                         unit: u64,
                         x: i64,
@@ -440,6 +467,8 @@ impl Game {
                         dir16: u8,
                         lit: Option<LitLamp>,
                         machine: Option<MachineLook>,
+                        status: Option<u8>,
+                        modules: &[Option<ModuleLook>],
                         boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
             let variation = position_variation(x, y);
@@ -453,8 +482,8 @@ impl Game {
                 frame: 0,
                 lit,
                 machine,
-                status: None,
-                modules: &[],
+                status,
+                modules,
                 orientation: None,
                 hand: None,
                 held_item: None,
@@ -522,13 +551,18 @@ impl Game {
                         }
                         _ => None,
                     };
-                    draw(e.proto, e.unit, e.x, e.y, dir, lit, machine, &mut self.boxes);
+                    let (status, modules) = if e.unit != 0 {
+                        (w.statuses.get(&e.unit).copied(), module_looks.get(&e.unit).map_or(&[][..], Vec::as_slice))
+                    } else {
+                        (None, &[][..])
+                    };
+                    draw(e.proto, e.unit, e.x, e.y, dir, lit, machine, status, modules, &mut self.boxes);
                 }
             }
         }
         for m in w.movers.values() {
             let dir16 = m.orientation.map_or(0, |o| ((o as f64 / 1000.0 * 16.0).round() as u32 % 16) as u8);
-            draw(m.proto, 0, m.x, m.y, dir16, None, None, &mut self.boxes);
+            draw(m.proto, 0, m.x, m.y, dir16, None, None, None, &[], &mut self.boxes);
         }
         // The controlled character, from `me` (it isn't among the movers).
         if let Some((unit, [x, y])) = w.player
@@ -536,7 +570,7 @@ impl Game {
         {
             let (x, y) = ((x * 256.0).round() as i64, (y * 256.0).round() as i64);
             match w.entity_protos.iter().find(|(_, p)| p.kind == "character") {
-                Some((&proto, _)) => draw(proto, 0, x, y, w.player_dir, None, None, &mut self.boxes),
+                Some((&proto, _)) => draw(proto, 0, x, y, w.player_dir, None, None, None, &[], &mut self.boxes),
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
             }
         }
