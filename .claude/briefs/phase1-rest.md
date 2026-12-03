@@ -1386,3 +1386,269 @@ frequency 60 (one puff a tick), no deviations, vertical speed 0.1, slowdown 1.0,
 - Determinism: two `Smoke`s fed the same calls give equal `puffs` output.
 - `MAX_PUFFS` holds with a huge frequency.
 - `random` stays in [0, 1) over 10,000 inputs.
+
+---
+
+# Wave 3: drawing
+
+Branch from `phase1` after wave 2's merge. The scaffold (commit "Wave 3 scaffold") gave `Placed`
+(`client/crates/app/src/graphics.rs`) five fields every brief here fills: `status`, `modules`,
+`orientation`, `hand`, `held_item`, all None/empty in the one place `Placed` is built
+(`Game::scene`'s `draw` closure, `client/crates/app/src/game.rs`). Leave the struct's
+`#[allow(dead_code)]` alone (the planner removes it).
+
+**Order:** D1, BI1, SM3, MV1 and RD1 in parallel (they touch the same two files in different
+places; the planner merges); IH1 after BI1 is merged (it uses BI1's `place_item`). **Use your own
+cargo target dir** (`<worktree>/target-own`, deleted before you finish).
+
+Common context for all: read `Game::scene` in `game.rs` in full (the per-prototype tables built
+before the `draw` closure, `let mut graphics = ...`, the `draw` closure, the entity loop, movers,
+the player, wires, the sort) and `Graphics::place`, `push_layer`, `push_frame` in `graphics.rs`.
+`SortKey` is `(pass, RenderLayer, row, column, index)`: pass 0 ground, 1 shadows, 2 objects, 3
+lights (night only); row and column in 1/256 tiles.
+
+## D1: Decoratives
+
+**Goal:** the world's decoratives are drawn at their tiles, with a stable variation and a small
+jitter per tile.
+
+**Files:** `client/crates/app/src/game.rs`.
+
+**Interfaces:**
+```rust
+/// Where a decorative on tile (`tx`, `ty`) is drawn (1/256 tiles, the tile's centre moved up to
+/// 0.3 tiles each way) and its picture variation (0..60), stable per tile.
+fn decorative_spot(tx: i64, ty: i64) -> (i64, i64, u32);
+```
+
+**Steps:**
+1. `decorative_spot`: `h = position_variation(tx, ty)`; `jx = ((h & 0xff) as i64 - 128) * 77 / 128`,
+   `jy = (((h >> 8) & 0xff) as i64 - 128) * 77 / 128`; position `(tx * 256 + 128 + jx, ty * 256 +
+   128 + jy)`; variation `(h >> 16) % 60` (60 suits the usual counts of 12, 15, 20 and 30, and
+   keeps the picture cache small).
+2. In `scene`, right after `let mut graphics = ...` and before the `draw` closure: when
+   `graphics` is Some, for every chunk in `lo..=hi` (as the entity loop) and each of its
+   decoratives in `w.decoratives`: the name from `w.decorative_protos` (skip unknown ids), the tile
+   `(cx * 32 + x, cy * 32 + y)`, `decorative_spot`, and
+   `g.place(&Placed { name, x, y, dir16: 0, variation, belt: BeltShape::Straight, frame: 0, lit: None,
+   machine: None, status: None, modules: &[], orientation: None, hand: None, held_item: None },
+   &mut self.sorted)`. No box when it isn't drawn. (Decoratives are in the graphics database's
+   entities already, with their `Decorative`/`Decals` render layer, so `place` draws them on the
+   ground pass.)
+
+**Acceptance:** a test of `decorative_spot`: for 1000 tiles, the position is within ±77 of the
+tile's centre on each axis, the variation is below 60, and the same tile gives the same result.
+
+## BI1: Items on belts
+
+**Goal:** the belt simulation's items are drawn on the belts, with their pictures or icons.
+
+**Files:** `client/crates/app/src/belt_sim.rs` (`DrawnItem` gains `pub uid: u64`, filled in
+`items`), `client/crates/app/src/graphics.rs`, `client/crates/app/src/game.rs`.
+
+**Interfaces:**
+```rust
+// graphics.rs
+impl Graphics {
+    /// Adds an item's picture (variation `variation`) centred on `centre` (tiles), with sort keys
+    /// `key` whose last part counts up from `key.4` for its layers. False when it has no picture
+    /// or it is still loading.
+    pub fn place_item(&mut self, name: &str, variation: u32, centre: (f64, f64), key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>) -> bool;
+}
+/// How far up (tiles) each item of a stack is drawn: 0, -0.08, -0.16, ...
+pub fn stack_offsets(stack: u8) -> impl Iterator<Item = f64>;
+```
+`Game` gains `item_scratch: Vec<crate::belt_sim::DrawnItem>`.
+
+**Steps:**
+1. `place_item`: the layers of `db.items[name].variation(variation)` (clone them out of the
+   database first, as `place` does with its `Arc`s, so `self` can be borrowed mutably); skip
+   `LayerKind::Light` and `LayerKind::Shadow` layers; each other layer with `push_frame(layer, 0.0,
+   centre + layer.shift, layer.size_tiles(), layer.tint, key with index key.4 + i, out)`.
+2. `stack_offsets(stack)`: `(0..stack.max(1)).map(|s| -0.08 * s as f64)`.
+3. In `scene`, after the player is drawn and before the wires: `let (_, frac) = belt_time(ticks);`,
+   fill `item_scratch` from `self.belt_sim.items(frac, ..)` (clear it first), and for each item
+   within the view (`centre ± half_extent`, plus one tile) whose name is known
+   (`w.item_protos`): for each `dy` of `stack_offsets(stack)`, `g.place_item(name, (uid % 16) as
+   u32, (x, y + dy), (0, RenderLayer::Item, (y * 256.0) as i64, (x * 256.0) as i64, s * 8),
+   &mut self.sorted)` (`s` the stack index). Pass 0: items lie on the belts, under the buildings'
+   shadows.
+
+**Acceptance:** `stack_offsets(1)` → `[0.0]`; `stack_offsets(3)` → `[0.0, -0.08, -0.16]`;
+`stack_offsets(0)` → `[0.0]`. The belt_sim tests still pass with `uid` in `DrawnItem` (update the
+drawing test's expected value). The rest is checked against the game.
+
+## SM3: Drawing machine smoke
+
+**Goal:** working machines with smoke sources emit puffs that are simulated (SM2) and drawn.
+
+**Context:** also `client/crates/app/src/smoke.rs` (`Smoke`, `Emitter`, `DrawnPuff`) and
+`client/crates/assets/src/smoke.rs` (`SmokeSource`, `SmokeLook`; `GraphicsDb::smokes`,
+`GraphicsDb::entity_smoke`).
+
+**Files:** `client/crates/app/src/game.rs`, `client/crates/app/src/graphics.rs`,
+`client/crates/app/src/smoke.rs` (only to remove its `#![allow(dead_code)]` if nothing is left
+unused; keep it otherwise).
+
+**Interfaces:**
+```rust
+// game.rs
+/// An entity's emitters: one per smoke source, at its position for the entity's direction.
+fn emitters_for(unit: u64, pos: [f64; 2], dir4: usize, sources: &[unleashed_assets::SmokeSource],
+    out: &mut Vec<crate::smoke::Emitter>);
+// graphics.rs
+impl Graphics {
+    /// Adds the puffs' sprites (their smoke's animation frame, scaled, tinted by its colour and
+    /// faded by their opacity) on the air-object layer.
+    pub fn place_smoke(&mut self, puffs: &[crate::smoke::DrawnPuff],
+        out: &mut Vec<(SortKey, SpriteInstance)>);
+}
+```
+`Game` gains `smoke: crate::smoke::Smoke`, `emitters: Vec<Emitter>` and
+`puff_scratch: Vec<DrawnPuff>`.
+
+**Steps:**
+1. Before the `draw` closure, a table `smoke_sources: HashMap<u32, Vec<SmokeSource>>` by entity
+   prototype id from `db.entity_smoke` (as `machine_protos` is built). Clear `self.emitters`.
+2. In the entity loop, for an entity with a unit, sources, and a state other than 0
+   (`w.states`): `emitters_for(e.unit, [e.x / 256, e.y / 256], belts::dir4(e.dir) as usize,
+   sources, &mut self.emitters)`. `emitters_for`: id `unit * 8 + i`, `at = pos + positions[dir4]`,
+   the other fields from the source (`smoke` as `Arc<str>` of its name).
+3. After the entity loop (before the wires), when the graphics database is ready:
+   `let (t, frac) = belt_time(ticks); self.smoke.advance_to(t, &self.emitters, &db.smokes);`
+   then `self.smoke.puffs(frac, &db.smokes, &mut self.puff_scratch)` (cleared first) and
+   `g.place_smoke(&self.puff_scratch, &mut self.sorted)`. Arrange the borrows so the database is
+   read before `g` is borrowed mutably (clone what you need, or make `place_smoke` look the
+   looks up itself).
+4. `place_smoke`: for each puff: its look's first layer (skip a puff whose smoke has none); size
+   `layer.size_tiles() * scale`; centre `pos + layer.shift * scale`; tint `[r, g, b, a * opacity]`
+   from the look's `colour`; frame `layer.rect_at(progress)`; `push_layer(rect, centre, size, 0.0,
+   tint, (2, RenderLayer::AirObject, (y * 256) as i64, (x * 256) as i64, 0), out)`.
+
+**Acceptance:** a test of `emitters_for` with a source of positions N `[1, 2]`, E `[-2, 1]` …: unit
+7, pos `[10, 10]`, dir 1 → one emitter, id 56, `at == [8, 11]`. The rest is checked against the
+game (boilers, furnaces, burner drills and the steam engine smoke while working).
+
+## MV1: Module visualisations and status lights
+
+**Goal:** machines and beacons show their modules in their slots, and status lights take the
+colour of the machine's status from the bridge.
+
+**Context:** also `client/crates/assets/src/machines.rs` (`ModuleVisuals`, `ModulePart::pick`,
+`WorkingGraphics::modules`, `status_colours`, `STATUS_COUNT`) and `client/crates/assets/src/items.rs`
+(`ModuleLook`), and `World::statuses`, `World::modules`.
+
+**Files:** `client/crates/app/src/graphics.rs`, `client/crates/app/src/game.rs`.
+
+**Interfaces:**
+```rust
+// graphics.rs
+/// The status light's tint: the colour of the bridge's status when the prototype has one, else
+/// the working tint while working and the idle tint otherwise.
+fn status_tint(w: &WorkingGraphics, m: &MachineLook, status: Option<u8>) -> [f32; 4];
+/// The layers to draw in a machine's module slots, each with its tint and render layer (None: the
+/// entity's own).
+fn module_layers(w: &WorkingGraphics, modules: &[Option<ModuleLook>])
+    -> Vec<(Layer, [f32; 4], Option<RenderLayer>)>;
+```
+
+**Steps:**
+1. `status_tint`: `status` Some(c) with `w.status_colours[c]` (c < `STATUS_COUNT`) Some → that
+   colour; else as now. Pass `e.status` at its call.
+2. `module_layers`: for each slot index `i` (up to the most slots any set has): `module =
+   modules.get(i).cloned().flatten()`; the set: with a module, the first set whose `art_style`
+   equals the module's, else the first set; without, the first set with `use_for_empty_slots`
+   (none: skip the slot). For each part of that set's slot `i`: `part.pick(module tier,
+   set.tier_offset, set.use_for_empty_slots)`; for each layer: tint = the module's
+   `tints[part.tint]` when both are Some, else white; push `(layer.clone(), tint, part.render_layer)`.
+3. In `place`, after the working visualisations, when the entity has working graphics with
+   `modules`: for each of `module_layers(w, e.modules)`: `Light` layers only at night into the light
+   pass; `Shadow` into the shadow pass; others in the object pass (`pass(false)`), with the part's
+   render layer or the entity's; sort index counting up from `layers.len() + 200`;
+   `push_frame(layer, progress, centre + shift, size, layer.tint × tint, key, out)`.
+4. In `scene`: before the `draw` closure, `module_looks: HashMap<u64, Vec<Option<ModuleLook>>>`
+   from `w.modules` (each id → `w.item_protos` name → `db.items[name].module.clone()`; 0 or unknown
+   → None). Pass `status: w.statuses.get(&unit).copied()` and `modules:
+   module_looks.get(&unit).map_or(&[][..], Vec::as_slice)` into the entity's `Placed` (add
+   parameters to the `draw` closure as needed; movers and the player pass None and `&[]`).
+
+**Acceptance:** tests: `status_tint` with `status_colours[2] = Some([0,0,0,0])` and status 2 →
+`[0,0,0,0]`; status 1 with no colour for it → the idle tint. `module_layers` with a one-slot set
+(part A: `has_empty_slot`, 4 variations, untinted; part B: tint 0, 3 variations) and a tier-2 module
+tinted `[0.5, 0.5, 1, 1]` → two layers: A's variation 2 white, B's variation 1 tinted; with an empty
+slot and `use_for_empty_slots` → one layer, A's variation 0.
+
+## RD1: Radar rotation
+
+**Goal:** a working radar's dish turns at its prototype's `rotation_speed`.
+
+**Files:** `client/crates/assets/src/graphics.rs`, `client/crates/app/src/graphics.rs`,
+`client/crates/app/src/game.rs`.
+
+**Interfaces:**
+```rust
+// assets graphics.rs
+pub struct Selector { ..., /// Pictures with many directions (a radar's 64): the orientation in
+    /// 1/65536 turns, used instead of `dir16` when set.
+    pub orientation: Option<u16>, }
+pub struct EntityGraphics { ..., /// Radars: turns per tick of the dish while working.
+    pub rotation_speed: Option<f32>, }
+// game.rs
+/// A radar's orientation after `ticks` of work at `speed` turns per tick, in 1/65536 turns, in
+/// steps of 1/64 turn (the radar's pictures).
+fn radar_orientation(ticks: f64, speed: f32) -> u16;
+```
+
+**Steps:**
+1. `resolve`'s leaf branch with `direction_count` n > 1: with `sel.orientation` Some(o), `d =
+   ((o as f64 / 65536.0 * n as f64).round() as u32) % n`; else as now.
+2. `EntityGraphics::from_prototype`: `rotation_speed` from the prototype's `rotation_speed` when
+   its type is `radar`, else None.
+3. `radar_orientation`: `k = ((ticks * speed as f64).rem_euclid(1.0) * 64.0).floor() as u16 % 64`;
+   return `k * 1024`.
+4. `place` builds its `Selector` with `orientation: e.orientation`.
+5. `scene`: before the `draw` closure, `radar_speeds: HashMap<u32, f32>` by prototype id (from
+   `db.entities[name].rotation_speed`). For an entity with one, a machine look, and a state other
+   than 0: `orientation: Some(radar_orientation(machine.ticks, speed))`; else None (add a `draw`
+   parameter as needed).
+
+**Acceptance:** tests: `radar_orientation(0.0, 0.01) == 0`; `(25.0, 0.01) == 16 * 1024`;
+`(150.0, 0.01) == 32 * 1024` (1.5 turns → half). An assets test: a leaf with `direction_count 64`,
+`line_length 8`, width 10, height 10, resolved with `orientation Some(16384)` → its rect at
+`x = 0`, `y = 20` (index 16: column 0, row 2).
+
+## IH1 (after BI1): Inserter hands and what they hold
+
+**Goal:** inserter arms reach to where the bridge's events put the hand, close it while holding,
+and draw the held item at the hand.
+
+**Context:** also `client/crates/app/src/inserters.rs` (`Hands::hand`, `ArmSpec`, `HandLook`),
+`client/crates/assets/src/graphics.rs` (`InserterArm`: `pickup`, `drop`, `rotation_speed`,
+`extension_speed`, `hand_closed`, `hand_closed_shadow`), and BI1's `place_item`.
+
+**Files:** `client/crates/app/src/graphics.rs`, `client/crates/app/src/game.rs`.
+
+**Interfaces:**
+```rust
+// game.rs
+/// An inserter's swing spec on the map: its base, and its pickup and drop points turned by its
+/// direction (`dir4`, 0 north .. 3 west), as the arm drawing turns the pickup point.
+fn arm_spec(pos: [f64; 2], dir4: u8, arm: &unleashed_assets::InserterArm) -> crate::inserters::ArmSpec;
+```
+
+**Steps:**
+1. `arm_spec`: turn `pickup` and `drop` exactly as `place` turns the pickup today (`0 → (x, y)`,
+   `1 → (-y, x)`, `2 → (-x, -y)`, `3 → (y, -x)`), add `pos`; speeds as f64.
+2. `scene`: before the `draw` closure, `arms: HashMap<u32, InserterArm>` by prototype id (clone
+   from `db.entities[name].inserter`). For an entity with a unit and an arm:
+   `hand = self.hands.hand(e.unit, &arm_spec(...), ticks)`, and `held_item` = the name of
+   `hand.held`'s item from `w.item_protos`. Pass both into its `Placed`.
+3. `place`'s arm: with `e.hand` Some(h), the hand point is `h.pos` (map tiles) for both the arm
+   and its shadow, instead of the turned pickup offset; the hand pictures are `hand_closed` /
+   `hand_closed_shadow` (falling back to the open ones) while `h.held` is Some. After the arm (not
+   the shadow), with `e.held_item` Some(name): `self.place_item(name, 0, hand point (lifted by
+   ARM_HAND_HEIGHT as the hand is), (2, render_layer, e.y, e.x, n + 8), out)`.
+
+**Acceptance:** a test of `arm_spec`: pos `[10, 10]`, dir4 1, pickup `[0, -1]`, drop `[0, 1.2]` →
+pickup `[11, 10]`, drop `[8.8, 10]`. The rest is checked against the game (the `logistics` scene).
