@@ -110,9 +110,16 @@ pub struct Placed<'a> {
     pub y: i64,
     pub dir16: u8,
     pub variation: u32,
+    /// Trees: the game's colour index (0-based), which picks the leaf tint over `variation`.
+    pub tree_colour: Option<u32>,
+    /// Underground belts: the output end's picture (see `Selector::belt_output`).
+    pub belt_output: bool,
+    /// Splitters: their belts run under the two tiles across their direction (see `splitter_tiles`).
+    pub splitter: bool,
     /// Transport belts: the piece, from the neighbours (see `belts`).
     pub belt: BeltShape,
-    /// Transport belts: the animation frame (see `Selector::frame`); 0 for other things.
+    /// Transport belts, and the belts under splitters, undergrounds and loaders: the animation frame
+    /// (see `Selector::frame`); 0 for other things.
     pub frame: u32,
     /// A lit lamp (`lighting::lamp_light`).
     pub lit: Option<LitLamp>,
@@ -415,7 +422,7 @@ impl Graphics {
             frame: e.frame,
             belt: e.belt,
             orientation: e.orientation,
-            belt_output: false,
+            belt_output: e.belt_output,
         };
         let Some(layers) = self.layers(e.name, sel) else { return false };
         let Some(g) = self.db.as_ref().and_then(|db| db.entities.get(e.name)) else { return false };
@@ -423,13 +430,20 @@ impl Graphics {
             BeltShape::Start | BeltShape::End => RenderLayer::TransportBeltEndings,
             _ => g.render_layer,
         };
-        // A tree's leaf colour, chosen per tree like its variation (the game's own index isn't sent).
+        // A tree's leaf colour: the game's own colour index when the bridge sent one, else chosen per tree
+        // like its variation.
         let leaf_tint =
-            (!g.colors.is_empty()).then(|| g.colors[(e.variation.rotate_left(13) % g.colors.len() as u32) as usize]);
+            (!g.colors.is_empty()).then(|| g.colors[tree_colour_index(e.variation, e.tree_colour, g.colors.len())]);
         let ground = render_layer <= RenderLayer::TransportBeltEndings;
         let arm = g.inserter.clone();
         let lamp = g.lamp.clone();
         let working = g.working.clone();
+        // The belt under a splitter, underground belt or loader: its straight piece, drawn at the entity's
+        // tile(s) on the ground pass (its layers are resolved here, while `g` is borrowed).
+        let mut under = Vec::new();
+        if let Some(b) = &g.belt_under {
+            b.resolve(e.dir16, e.frame, &mut under);
+        }
         let progress = e.machine.map_or(0.0, |m| m.progress);
         let d = crate::belts::dir4(e.dir16) as usize;
         // A state's own pictures replace the main ones (and their night light) while it lasts.
@@ -460,6 +474,14 @@ impl Graphics {
         };
         let (ex, ey) = (e.x as f64 / 256.0, e.y as f64 / 256.0);
         let mut drawn = false;
+        let tiles = if e.splitter { splitter_tiles(e.x, e.y, e.dir16).to_vec() } else { vec![(e.x, e.y)] };
+        for &(tx, ty) in tiles.iter().filter(|_| !under.is_empty()) {
+            for (i, layer) in under.iter().enumerate() {
+                let centre = (tx as f64 / 256.0 + layer.shift[0] as f64, ty as f64 / 256.0 + layer.shift[1] as f64);
+                let key = (0, RenderLayer::TransportBelt, ty, tx, i as u16);
+                drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, out);
+            }
+        }
         for (i, layer) in layers.iter().enumerate() {
             let shadow = layer.kind == LayerKind::Shadow;
             let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
@@ -846,6 +868,26 @@ pub fn position_variation(x: i64, y: i64) -> u32 {
     (h & 0xffff_ffff) as u32
 }
 
+/// The index (of `count` colours) of a tree's leaf tint: the game's colour index when the bridge sent
+/// one, else a colour picked from the variation.
+fn tree_colour_index(variation: u32, tree_colour: Option<u32>, count: usize) -> usize {
+    match tree_colour {
+        Some(i) => i as usize % count,
+        None => variation.rotate_left(13) as usize % count,
+    }
+}
+
+/// The two tiles a splitter's belts lie on, in 1/256 tiles: its position half a tile to either side,
+/// across its direction (`dir16`). The first is the one on the left of its direction of travel.
+pub fn splitter_tiles(x: i64, y: i64, dir16: u8) -> [(i64, i64); 2] {
+    // East and west run across the y axis; north and south across the x axis.
+    let (sx, sy) = match crate::belts::dir4(dir16) {
+        0 | 2 => (128, 0),
+        _ => (0, 128),
+    };
+    [(x - sx, y - sy), (x + sx, y + sy)]
+}
+
 #[cfg(test)]
 mod tests {
     use unleashed_assets::machines::{ModulePart, ModuleVisuals};
@@ -1102,5 +1144,26 @@ mod tests {
         assert!(near_point(mid, (0.0, -1.0)));
         assert!((length - 2.0).abs() < 1e-6);
         assert!(rotation.abs() < 1e-6);
+    }
+
+    #[test]
+    fn splitter_belts_lie_across_an_east_facing_splitter() {
+        // East (dir16 4): the two tiles are half a tile north and south of its position.
+        assert_eq!(splitter_tiles(256 * 10 + 128, 256 * 5, 4), [(2688, 1152), (2688, 1408)]);
+    }
+
+    #[test]
+    fn splitter_belts_lie_across_a_north_facing_splitter() {
+        // North (dir16 0): the two tiles are half a tile west and east of its position.
+        assert_eq!(splitter_tiles(256 * 5, 256 * 10 + 128, 0), [(1152, 2688), (1408, 2688)]);
+    }
+
+    #[test]
+    fn tree_colour_index_is_the_bridge_colour_or_a_variation_pick() {
+        // The game's colour index, taken modulo the colours there are.
+        assert_eq!(tree_colour_index(7, Some(5), 3), 2);
+        assert_eq!(tree_colour_index(7, Some(1), 3), 1);
+        // Without one, the variation picks (as before the bridge sent colours).
+        assert_eq!(tree_colour_index(7, None, 3), (7u32.rotate_left(13) % 3) as usize);
     }
 }

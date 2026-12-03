@@ -464,7 +464,6 @@ impl Game {
             })
             .unwrap_or_default();
         self.emitters.clear();
-        // Transport belts' animation rate and frame count, by prototype.
         // Radars' dish speeds (turns per tick), by prototype.
         let radar_speeds: HashMap<u32, f32> = self
             .graphics
@@ -480,6 +479,8 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
+        // Belts' animation rate and frame count, by prototype: transport belts, and the belts under
+        // splitters, undergrounds and loaders.
         let belt_rates: HashMap<u32, (f32, u32)> = self
             .graphics
             .as_ref()
@@ -487,10 +488,14 @@ impl Game {
             .map(|db| {
                 w.entity_protos
                     .iter()
-                    .filter(|(_, p)| p.kind == "transport-belt")
                     .filter_map(|(&id, p)| {
                         let g = db.entities.get(&p.name)?;
-                        Some((id, (g.belt_frames_per_tick?, g.belt_frame_count)))
+                        let rate = match &g.belt_under {
+                            Some(under) => (under.frames_per_tick, under.frame_count),
+                            None if p.kind == "transport-belt" => (g.belt_frames_per_tick?, g.belt_frame_count),
+                            None => return None,
+                        };
+                        Some((id, rate))
                     })
                     .collect()
             })
@@ -541,6 +546,9 @@ impl Game {
                             y,
                             dir16: 0,
                             variation,
+                            tree_colour: None,
+                            belt_output: false,
+                            splitter: false,
                             belt: BeltShape::Straight,
                             frame: 0,
                             lit: None,
@@ -570,9 +578,10 @@ impl Game {
                         modules: &[Option<ModuleLook>],
                         hand: Option<HandLook>,
                         held_item: Option<&str>,
+                        looks: EntityLooks,
                         boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
-            let variation = position_variation(x, y);
+            let variation = looks.variation.unwrap_or_else(|| position_variation(x, y));
             // A working radar's dish turns with its work; idle, it keeps the north picture.
             let orientation = match (radar_speeds.get(&proto), machine) {
                 (Some(&speed), Some(m)) if m.working() => Some(radar_orientation(m.ticks, speed)),
@@ -584,6 +593,9 @@ impl Game {
                 y,
                 dir16,
                 variation,
+                tree_colour: looks.tree_colour,
+                belt_output: looks.belt_output,
+                splitter: p.kind == "splitter",
                 belt: BeltShape::Straight,
                 frame: 0,
                 lit,
@@ -594,6 +606,13 @@ impl Game {
                 hand,
                 held_item,
             };
+            // Belts animate by the game tick, so every belt of a type is in step; a switched-off belt
+            // (state 5) stands still. The caps below take the same frame.
+            if let Some(&(rate, count)) = belt_rates.get(&proto)
+                && w.states.get(&unit) != Some(&5)
+            {
+                placed.frame = ((ticks * rate as f64).floor() as i64).rem_euclid(count as i64) as u32;
+            }
             let mut caps = [None, None];
             if p.kind == "transport-belt" {
                 // A belt has no variations: one cache entry per piece and frame, not per tile.
@@ -601,13 +620,6 @@ impl Game {
                 let dir = crate::belts::dir4(dir16);
                 let pieces = belts.pieces((x.div_euclid(256), y.div_euclid(256)), dir);
                 placed.belt = pieces.shape;
-                // Belts animate by the game tick, so every belt of a type is in step; a switched-off
-                // belt (state 5) stands still. The caps below take the same frame.
-                if let Some(&(rate, count)) = belt_rates.get(&proto)
-                    && w.states.get(&unit) != Some(&5)
-                {
-                    placed.frame = ((ticks * rate as f64).floor() as i64).rem_euclid(count as i64) as u32;
-                }
                 let (sx, sy) = [(0, -256), (256, 0), (0, 256), (-256, 0)][dir as usize];
                 // The caps sit at the edge of their frames next to the belt: the start cap on the
                 // tile behind, the end cap on the tile ahead. Both draw over every belt (their own
@@ -701,6 +713,7 @@ impl Game {
                         modules,
                         hand,
                         held_item,
+                        EntityLooks { variation: e.variation, tree_colour: e.tree_colour, belt_output: e.belt_output },
                         &mut self.boxes,
                     );
                     // A working machine's smoke sources puff from its position.
@@ -716,7 +729,7 @@ impl Game {
         }
         for m in w.movers.values() {
             let dir16 = m.orientation.map_or(0, |o| ((o as f64 / 1000.0 * 16.0).round() as u32 % 16) as u8);
-            draw(m.proto, 0, m.x, m.y, dir16, None, None, None, &[], None, None, &mut self.boxes);
+            draw(m.proto, 0, m.x, m.y, dir16, None, None, None, &[], None, None, EntityLooks::NONE, &mut self.boxes);
         }
         // The controlled character, from `me` (it isn't among the movers).
         if let Some((unit, [x, y])) = w.player
@@ -724,9 +737,21 @@ impl Game {
         {
             let (x, y) = ((x * 256.0).round() as i64, (y * 256.0).round() as i64);
             match w.entity_protos.iter().find(|(_, p)| p.kind == "character") {
-                Some((&proto, _)) => {
-                    draw(proto, 0, x, y, w.player_dir, None, None, None, &[], None, None, &mut self.boxes)
-                }
+                Some((&proto, _)) => draw(
+                    proto,
+                    0,
+                    x,
+                    y,
+                    w.player_dir,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    EntityLooks::NONE,
+                    &mut self.boxes,
+                ),
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
             }
         }
@@ -789,6 +814,19 @@ impl Game {
         self.sprites.extend(self.sorted.iter().map(|(_, s)| *s));
         (&self.sprites, &self.boxes, lighting)
     }
+}
+
+/// What the bridge says about one entity's picture: its variation, tree colour and underground belt
+/// end (see `Entity`). Movers and the player have none.
+#[derive(Clone, Copy)]
+struct EntityLooks {
+    variation: Option<u32>,
+    tree_colour: Option<u32>,
+    belt_output: bool,
+}
+
+impl EntityLooks {
+    const NONE: Self = Self { variation: None, tree_colour: None, belt_output: false };
 }
 
 /// An inserter's swing spec on the map: its base, and its pickup and drop points turned by its
