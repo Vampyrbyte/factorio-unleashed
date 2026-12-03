@@ -56,6 +56,39 @@ const PLAYER_COLOUR: [f32; 4] = [0.869, 0.5, 0.13, 1.0];
 const ARM_BASE_HEIGHT: f64 = 0.2;
 const ARM_HAND_HEIGHT: f64 = 0.0;
 
+/// Where an arm's elbow is drawn, as a screen point (tiles, height drawn as an upward offset), for a
+/// base at `base` raised `base_h`, a hand at `hand` raised `hand_h`, and arm segments `l1` (base to
+/// elbow) and `l2` (elbow to hand) long. The two segments keep their lengths and the elbow bends
+/// upward; when the hand is out of reach, the elbow sits on the straight line, `l1 / (l1 + l2)` along it.
+fn elbow(base: (f64, f64), base_h: f64, hand: (f64, f64), hand_h: f64, l1: f64, l2: f64) -> (f64, f64) {
+    const EPS: f64 = 1e-9;
+    // The ground direction from base to hand; any when they're on top of each other.
+    let d = (hand.0 - base.0).hypot(hand.1 - base.1);
+    let dir = if d > EPS { ((hand.0 - base.0) / d, (hand.1 - base.1) / d) } else { (1.0, 0.0) };
+    // In the vertical plane through base and hand: the base at (0, base_h), the hand at (d, hand_h).
+    let (vx, vy) = (d, hand_h - base_h);
+    let big_d = vx.hypot(vy);
+    let (ux, uy) = if big_d > EPS { (vx / big_d, vy / big_d) } else { (1.0, 0.0) };
+    // The upward normal of the line from base to hand.
+    let (nx, ny) = if ux > 0.0 { (-uy, ux) } else { (uy, -ux) };
+    let (a, h) = if big_d < EPS || big_d >= l1 + l2 {
+        (big_d * l1 / (l1 + l2), 0.0)
+    } else {
+        let a = (big_d * big_d + l1 * l1 - l2 * l2) / (2.0 * big_d);
+        (a, (l1 * l1 - a * a).max(0.0).sqrt())
+    };
+    let (along, height) = (a * ux + h * nx, base_h + a * uy + h * ny);
+    (base.0 + dir.0 * along, base.1 + dir.1 * along - height)
+}
+
+/// A straight arm piece from `from` to `to` (screen points): its midpoint, its length and its turn
+/// (the pictures point up; turned clockwise to point from `from` to `to`).
+fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
+    let (vx, vy) = (to.0 - from.0, to.1 - from.1);
+    let mid = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+    (mid, (vx * vx + vy * vy).sqrt() as f32, vx.atan2(-vy) as f32)
+}
+
 /// Sort key for one sprite: pass (ground, shadows, objects), render layer, row, column, and the
 /// layer's place in its entity.
 pub type SortKey = (u8, RenderLayer, i64, i64, u16);
@@ -450,18 +483,10 @@ impl Graphics {
             let holding = e.hand.is_some_and(|h| h.held.is_some());
             let n = layers.len() as u16;
             for (k, shadow) in [false, true].into_iter().enumerate() {
-                // Heights above the ground (tiles, drawn as an upward offset); shadows lie on it.
-                let (base_h, hand_h) = if shadow { (0.0, 0.0) } else { (ARM_BASE_HEIGHT, ARM_HAND_HEIGHT) };
-                let base = (ex, ey - base_h);
                 let (hx, hy) = match e.hand {
                     Some(h) => (h.pos[0], h.pos[1]),
                     None => (ex + px as f64, ey + py as f64),
                 };
-                let hand = (hx, hy - hand_h);
-                let (vx, vy) = (hand.0 - base.0, hand.1 - base.1);
-                let length = (vx * vx + vy * vy).sqrt() as f32;
-                // The pictures point up; turned clockwise to point from the base to the hand.
-                let rotation = vx.atan2(-vy) as f32;
                 // The closed hand falls back to the open one's pictures where the prototype has none.
                 let (arm_layer, hand_layer) = if shadow {
                     let closed = arm.hand_closed_shadow.as_ref().filter(|_| holding);
@@ -469,14 +494,30 @@ impl Graphics {
                 } else {
                     (Some(&arm.hand_base), Some(if holding { &arm.hand_closed } else { &arm.hand_open }))
                 };
+                // Shadows lie on the ground, with a straight arm. Otherwise the arm has an elbow, raised
+                // above the ground (screen points, the height drawn as an upward offset).
+                let (base, elbow, hand) = if shadow {
+                    ((ex, ey), None, (hx, hy))
+                } else {
+                    let l1 = arm.hand_base.size_tiles()[1] as f64;
+                    let l2 = hand_layer.map_or(0.0, |l| l.size_tiles()[1] as f64);
+                    let elbow = elbow((ex, ey), ARM_BASE_HEIGHT, (hx, hy), ARM_HAND_HEIGHT, l1, l2);
+                    ((ex, ey - ARM_BASE_HEIGHT), Some(elbow), (hx, hy - ARM_HAND_HEIGHT))
+                };
                 if let Some(l) = arm_layer {
-                    let mid = ((base.0 + hand.0) / 2.0, (base.1 + hand.1) / 2.0);
+                    // The base's picture runs from the base to the elbow (or to the hand, when straight).
+                    let (mid, length, rotation) = segment(base, elbow.unwrap_or(hand));
                     let key = (pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16);
                     self.push_layer(&l.rect, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
                 }
                 if let Some(l) = hand_layer {
-                    // The hand picture's tip is at the hand; the rest hangs back along the arm.
-                    let back = l.size_tiles()[1] as f64 / 2.0 / (length as f64).max(1e-6);
+                    // The hand picture's tip is at the hand; the rest hangs back along the forearm.
+                    let from = elbow.unwrap_or(base);
+                    let (vx, vy) = (hand.0 - from.0, hand.1 - from.1);
+                    let length = (vx * vx + vy * vy).sqrt().max(1e-6);
+                    // The pictures point up; turned clockwise to point from the elbow to the hand.
+                    let rotation = vx.atan2(-vy) as f32;
+                    let back = l.size_tiles()[1] as f64 / 2.0 / length;
                     let centre = (hand.0 - vx * back, hand.1 - vy * back);
                     let key = (pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16 + 1);
                     self.push_layer(&l.rect, centre, l.size_tiles(), rotation, l.tint, key, out);
@@ -996,5 +1037,58 @@ mod tests {
         // An unknown style falls back to the first set (tier 2 is variation 1, width 200).
         let layers = module_layers(&w, &[Some(tier_two("other"))]);
         assert_eq!(layers[0].0.rect.w, 200);
+    }
+
+    /// Whether two screen points match to within a small error.
+    fn near_point(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9
+    }
+
+    #[test]
+    fn elbow_bends_up_between_base_and_hand() {
+        // A hand 1.2 tiles along, both arm pieces 1 tile: the elbow is up and forward of the base.
+        assert!(near_point(elbow((0.0, 0.0), 0.0, (1.2, 0.0), 0.0, 1.0, 1.0), (0.6, -0.8)));
+    }
+
+    #[test]
+    fn elbow_on_the_line_when_out_of_reach() {
+        // A hand 3 tiles away, past the arm's 2 tiles: the elbow sits half way along.
+        assert!(near_point(elbow((0.0, 0.0), 0.0, (3.0, 0.0), 0.0, 1.0, 1.0), (1.5, 0.0)));
+    }
+
+    #[test]
+    fn elbow_straight_south_bends_up_on_screen() {
+        // The hand is south of the base, so the elbow is drawn above the straight line (smaller y).
+        assert!(near_point(elbow((0.0, 0.0), 0.0, (0.0, 1.2), 0.0, 1.0, 1.0), (0.0, -0.2)));
+    }
+
+    #[test]
+    fn elbow_keeps_both_segment_lengths() {
+        // Reachable hands, straight east so the screen keeps the lengths: the elbow is l1 from the raised
+        // base and l2 from the raised hand.
+        let base = (2.0, 3.0);
+        let hand = (3.5, 3.0);
+        let (l1, l2) = (1.1, 0.8);
+        let e = elbow(base, 0.2, hand, 0.1, l1, l2);
+        let raised_base = (base.0, base.1 - 0.2);
+        let raised_hand = (hand.0, hand.1 - 0.1);
+        let len = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+        assert!((len(raised_base, e) - l1).abs() < 1e-9);
+        assert!((len(e, raised_hand) - l2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn elbow_with_hand_on_the_base_is_the_base() {
+        // The hand is on the base (no direction to bend in): the elbow stays at the base, not NaN.
+        assert!(near_point(elbow((1.0, 1.0), 0.0, (1.0, 1.0), 0.0, 1.0, 1.0), (1.0, 1.0)));
+    }
+
+    #[test]
+    fn segment_points_from_one_end_to_the_other() {
+        // Straight up on screen: a piece of length 2, no turn.
+        let (mid, length, rotation) = segment((0.0, 0.0), (0.0, -2.0));
+        assert!(near_point(mid, (0.0, -1.0)));
+        assert!((length - 2.0).abs() < 1e-6);
+        assert!(rotation.abs() < 1e-6);
     }
 }
