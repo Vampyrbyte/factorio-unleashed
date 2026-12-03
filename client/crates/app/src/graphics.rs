@@ -66,6 +66,9 @@ const SHADOW_PASS: u8 = 1;
 const LIGHT_PASS: u8 = 3;
 
 /// One entity to draw: prototype name, position in 1/256 tiles, direction, variation.
+// The wave 3 fields (status, modules, orientation, hand, held_item) are read once MV1, RD1 and IH1
+// are in; the planner removes this then.
+#[allow(dead_code)]
 pub struct Placed<'a> {
     pub name: &'a str,
     pub x: i64,
@@ -80,6 +83,18 @@ pub struct Placed<'a> {
     pub lit: Option<LitLamp>,
     /// A machine with a working state, and how it looks now (`machines::MachineClocks`).
     pub machine: Option<MachineLook>,
+    /// A machine's status from the bridge (`u.ss`: 0 working, 1 idle, 2 no power, ...), for its
+    /// status lights (MV1).
+    pub status: Option<u8>,
+    /// The modules in a machine's slots, in slot order (None: an empty slot), for its module
+    /// visualisations (MV1).
+    pub modules: &'a [Option<unleashed_assets::ModuleLook>],
+    /// A radar's dish orientation, in 1/65536 turns (RD1).
+    pub orientation: Option<u16>,
+    /// An inserter's hand, where the bridge's events put it (IH1); None: resting over its pickup.
+    pub hand: Option<crate::inserters::HandLook>,
+    /// The name of the item an inserter's hand holds (IH1).
+    pub held_item: Option<&'a str>,
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.

@@ -443,8 +443,22 @@ impl Game {
                         boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
             let variation = position_variation(x, y);
-            let mut placed =
-                Placed { name: &p.name, x, y, dir16, variation, belt: BeltShape::Straight, frame: 0, lit, machine };
+            let mut placed = Placed {
+                name: &p.name,
+                x,
+                y,
+                dir16,
+                variation,
+                belt: BeltShape::Straight,
+                frame: 0,
+                lit,
+                machine,
+                status: None,
+                modules: &[],
+                orientation: None,
+                hand: None,
+                held_item: None,
+            };
             let mut caps = [None, None];
             if p.kind == "transport-belt" {
                 // A belt has no variations: one cache entry per piece and frame, not per tile.
