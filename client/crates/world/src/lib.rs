@@ -5,7 +5,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use unleashed_protocol::{ChunkMsg, DayCycle, EntityRecord, EntsMsg, FIXED_ONE, ServerMsg, Sky, States};
+use unleashed_protocol::{
+    ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntsMsg, FIXED_ONE, NamedProtos, ServerMsg, Sky,
+    States,
+};
 
 pub const CHUNK_SIZE: i32 = 32;
 pub const TILES_PER_CHUNK: usize = (CHUNK_SIZE * CHUNK_SIZE) as usize;
@@ -45,6 +48,19 @@ pub struct Entity {
     pub copper: Vec<u64>,
     /// Some for a powered lamp.
     pub lamp: Option<LampHint>,
+    /// The picture variation (0-based) of a tree or rock (`extra.tv`), when the bridge sent one.
+    pub variation: Option<u32>,
+    /// The tree colour index (0-based, `extra.tc`), for trees.
+    pub tree_colour: Option<u32>,
+    /// A belt's output end of an underground belt (`extra.u` is "o").
+    pub belt_output: bool,
+    /// A resource's amount left in it (`extra.a`), when the bridge sent one.
+    pub amount: Option<u32>,
+}
+
+/// Adds a `iprotos` or `dprotos` message's names to `names`.
+fn insert_names(names: &mut HashMap<u32, String>, p: &NamedProtos) {
+    names.extend(p.list.iter().map(|(id, name)| (*id, name.clone())));
 }
 
 /// `0xRRGGBB` to 0-1 RGB.
@@ -68,7 +84,29 @@ impl From<&EntityRecord> for Entity {
                 always_on: lp & 2 != 0,
                 colour: extra.and_then(|e| e.get("lc")).and_then(|c| c.as_i64()).filter(|c| *c >= 0).map(rgb),
             });
-        Self { unit: r.unit, proto: r.proto, x: r.x, y: r.y, dir: r.dir, copper, lamp }
+        // The bridge counts variations from 1, so 0 (or a missing value) means none.
+        let index = |key: &str| {
+            extra
+                .and_then(|e| e.get(key))
+                .and_then(|v| u32::try_from(v.as_u64()?).ok())
+                .filter(|v| *v >= 1)
+                .map(|v| v - 1)
+        };
+        let belt_output = extra.and_then(|e| e.get("u")).and_then(|u| u.as_str()) == Some("o");
+        let amount = extra.and_then(|e| e.get("a")).and_then(|a| u32::try_from(a.as_u64()?).ok());
+        Self {
+            unit: r.unit,
+            proto: r.proto,
+            x: r.x,
+            y: r.y,
+            dir: r.dir,
+            copper,
+            lamp,
+            variation: index("tv"),
+            tree_colour: index("tc"),
+            belt_output,
+            amount,
+        }
     }
 }
 
@@ -119,6 +157,19 @@ pub struct World {
     /// Crafting machines' current crafting speed by unit number (`u.sp`). Kept until the world is
     /// cleared: the bridge sends a speed again when it changes.
     pub speeds: HashMap<u64, f32>,
+    /// Item prototype names by id (`iprotos`).
+    pub item_protos: HashMap<u32, String>,
+    /// Decorative prototype names by id (`dprotos`).
+    pub decorative_protos: HashMap<u32, String>,
+    /// Each chunk's decoratives (`dec`), by chunk.
+    pub decoratives: HashMap<(i32, i32), Vec<Decorative>>,
+    /// Machine statuses by unit number (`u.ss`: 0 working, 1 idle, 2 no power, ...).
+    pub statuses: HashMap<u64, u8>,
+    /// The modules in each machine's slots by unit number (`u.md`: item ids, 0 an empty slot).
+    pub modules: HashMap<u64, Vec<u32>>,
+    /// The wind as `(speed in tiles per tick, orientation in turns)` (`u.wd`). Kept when the
+    /// surface changes; cleared on a new session.
+    pub wind: Option<(f32, f32)>,
 }
 
 impl World {
@@ -132,7 +183,10 @@ impl World {
                 self.surface = Some(w.surface.clone());
                 self.entity_protos.clear();
                 self.tile_protos.clear();
+                self.item_protos.clear();
+                self.decorative_protos.clear();
                 self.prototypes_ready = false;
+                self.wind = None;
                 self.clear_world();
                 self.player = Some((w.u, [w.x as f64 / FIXED_ONE, w.y as f64 / FIXED_ONE]));
             }
@@ -187,7 +241,14 @@ impl World {
             ServerMsg::Planet(day) => self.day = day.clone(),
             ServerMsg::States(st) => self.states(st),
             ServerMsg::Speeds(l) => self.speeds.extend(l.iter().copied()),
-            ServerMsg::Other(_) => {}
+            ServerMsg::ItemProtos(p) => insert_names(&mut self.item_protos, p),
+            ServerMsg::DecorativeProtos(p) => insert_names(&mut self.decorative_protos, p),
+            ServerMsg::Decoratives(d) => self.add_decoratives(d),
+            ServerMsg::Statuses(l) => self.statuses.extend(l.iter().copied()),
+            ServerMsg::Modules(l) => self.modules.extend(l.iter().cloned()),
+            ServerMsg::Wind { speed, orientation } => self.wind = Some((*speed, *orientation)),
+            // The client doesn't take these in yet (the app does).
+            ServerMsg::HandEvents(_) | ServerMsg::BeltSim(_) | ServerMsg::Other(_) => {}
         }
     }
 
@@ -196,6 +257,9 @@ impl World {
         self.lamp_colours.clear();
         self.always_on.clear();
         self.speeds.clear();
+        self.decoratives.clear();
+        self.statuses.clear();
+        self.modules.clear();
         self.sky = None;
         self.day = DayCycle::default();
         self.chunks.clear();
@@ -267,6 +331,15 @@ impl World {
                 self.always_on.remove(&unit);
             }
         }
+    }
+
+    /// A chunk's decoratives. The first part replaces the chunk's list, later parts add to it.
+    fn add_decoratives(&mut self, d: &DecorativesMsg) {
+        let list = self.decoratives.entry((d.cx, d.cy)).or_default();
+        if d.part <= 1 {
+            list.clear();
+        }
+        list.extend(d.list.iter().cloned());
     }
 
     /// Chunks whose tiles changed since the last call.
@@ -359,6 +432,123 @@ mod tests {
         assert!(!w.always_on.contains(&7));
         // Other entities keep their states, even when the message carries them.
         assert_eq!(w.states.get(&8), Some(&1));
+    }
+
+    fn decorative(id: u32) -> Decorative {
+        Decorative { id, x: 1, y: 2, amount: 3 }
+    }
+
+    fn decoratives_part(part: u32, parts: u32, list: Vec<Decorative>) -> ServerMsg {
+        ServerMsg::Decoratives(DecorativesMsg { cx: 4, cy: -1, part, parts, list })
+    }
+
+    #[test]
+    fn decorative_parts_append_and_a_first_part_replaces() {
+        let mut w = World::default();
+        w.apply(None, &decoratives_part(1, 2, vec![decorative(1), decorative(2)]));
+        w.apply(None, &decoratives_part(2, 2, vec![decorative(3)]));
+        assert_eq!(w.decoratives[&(4, -1)].len(), 3);
+        w.apply(None, &decoratives_part(1, 1, vec![decorative(9)]));
+        assert_eq!(w.decoratives[&(4, -1)], vec![decorative(9)]);
+    }
+
+    #[test]
+    fn item_and_decorative_names_come_by_id() {
+        let mut w = World::default();
+        let items = NamedProtos { part: 1, parts: 1, list: vec![(3, "iron-plate".into()), (4, "rail".into())] };
+        w.apply(None, &ServerMsg::ItemProtos(items));
+        let decs = NamedProtos { part: 1, parts: 1, list: vec![(7, "rock-big".into())] };
+        w.apply(None, &ServerMsg::DecorativeProtos(decs));
+        assert_eq!(w.item_protos.get(&3).map(String::as_str), Some("iron-plate"));
+        assert_eq!(w.item_protos.get(&4).map(String::as_str), Some("rail"));
+        assert_eq!(w.decorative_protos.get(&7).map(String::as_str), Some("rock-big"));
+    }
+
+    #[test]
+    fn newer_status_replaces_the_older_one_for_the_same_unit() {
+        let mut w = World::default();
+        w.apply(None, &ServerMsg::Statuses(vec![(5, 1), (6, 0)]));
+        w.apply(None, &ServerMsg::Statuses(vec![(5, 2)]));
+        assert_eq!(w.statuses.get(&5), Some(&2));
+        assert_eq!(w.statuses.get(&6), Some(&0));
+    }
+
+    #[test]
+    fn newer_modules_replace_the_older_ones_for_the_same_unit() {
+        let mut w = World::default();
+        w.apply(None, &ServerMsg::Modules(vec![(5, vec![10, 0])]));
+        w.apply(None, &ServerMsg::Modules(vec![(5, vec![0, 11])]));
+        assert_eq!(w.modules.get(&5), Some(&vec![0, 11]));
+    }
+
+    #[test]
+    fn welcome_empties_names_decoratives_statuses_and_modules() {
+        let mut w = World::default();
+        w.apply(None, &ServerMsg::ItemProtos(NamedProtos { part: 1, parts: 1, list: vec![(3, "rail".into())] }));
+        w.apply(None, &ServerMsg::DecorativeProtos(NamedProtos { part: 1, parts: 1, list: vec![(7, "rock".into())] }));
+        w.apply(None, &decoratives_part(1, 1, vec![decorative(1)]));
+        w.apply(None, &ServerMsg::Statuses(vec![(5, 1)]));
+        w.apply(None, &ServerMsg::Modules(vec![(5, vec![10])]));
+        let welcome = serde_json::from_value(json!({
+            "v": 1, "surface": "nauvis", "si": 1, "u": 2, "x": 0, "y": 0
+        }))
+        .unwrap();
+        w.apply(None, &ServerMsg::Welcome(welcome));
+        assert!(w.item_protos.is_empty());
+        assert!(w.decorative_protos.is_empty());
+        assert!(w.decoratives.is_empty());
+        assert!(w.statuses.is_empty());
+        assert!(w.modules.is_empty());
+    }
+
+    #[test]
+    fn variation_tree_colour_and_belt_output_come_from_extra() {
+        let e = Entity::from(&record(Some(json!({"tv": 3, "tc": 2, "u": "o"}))));
+        assert_eq!((e.variation, e.tree_colour, e.belt_output), (Some(2), Some(1), true));
+    }
+
+    #[test]
+    fn no_extra_means_no_variation_colour_or_belt_output() {
+        let e = Entity::from(&record(None));
+        assert_eq!((e.variation, e.tree_colour, e.belt_output), (None, None, false));
+    }
+
+    #[test]
+    fn zero_or_bad_variation_means_none() {
+        let e = Entity::from(&record(Some(json!({"tv": 0, "tc": "x", "u": "i"}))));
+        assert_eq!((e.variation, e.tree_colour, e.belt_output), (None, None, false));
+    }
+
+    #[test]
+    fn resource_amount_comes_from_extra_a() {
+        let e = Entity::from(&record(Some(json!({"a": 500}))));
+        assert_eq!(e.amount, Some(500));
+        let none = Entity::from(&record(None));
+        assert_eq!(none.amount, None);
+        let bad = Entity::from(&record(Some(json!({"a": "lots"}))));
+        assert_eq!(bad.amount, None);
+    }
+
+    fn welcome_message() -> ServerMsg {
+        serde_json::from_value(json!({
+            "v": 1, "surface": "nauvis", "si": 1, "u": 2, "x": 0, "y": 0
+        }))
+        .map(ServerMsg::Welcome)
+        .unwrap()
+    }
+
+    #[test]
+    fn wind_is_kept_across_a_surface_change_and_cleared_by_welcome() {
+        let mut w = World::default();
+        w.apply(None, &ServerMsg::Wind { speed: 0.02, orientation: 0.25 });
+        assert_eq!(w.wind, Some((0.02, 0.25)));
+        w.apply(
+            None,
+            &ServerMsg::Surface(serde_json::from_value(json!({"surface": "nauvis", "si": 1, "x": 0, "y": 0})).unwrap()),
+        );
+        assert_eq!(w.wind, Some((0.02, 0.25)));
+        w.apply(None, &welcome_message());
+        assert_eq!(w.wind, None);
     }
 
     #[test]

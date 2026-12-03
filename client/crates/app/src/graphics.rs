@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
 use anyhow::{Context, Result};
+use unleashed_assets::machines::STATUS_COUNT;
 use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
-    BeltShape, GraphicsDb, Install, Layer, LayerKind, RenderLayer, Selector, SpriteLoader, SpriteRect, Visualisation,
-    WorkingGraphics,
+    BeltShape, GraphicsDb, Install, Layer, LayerKind, ModuleLook, RenderLayer, Selector, SpriteLoader, SpriteRect,
+    Visualisation, WorkingGraphics, resource_stage,
 };
-use unleashed_render::{AtlasRegion, Renderer, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance};
+use unleashed_render::{AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance};
 
 use crate::lighting::LitLamp;
 use crate::machines::MachineLook;
@@ -42,7 +43,15 @@ pub struct Graphics {
     resolved: HashMap<(Arc<str>, Selector), Resolved>,
     /// The layers drawn as light at night, by (entity prototype name, selector).
     resolved_lights: HashMap<(Arc<str>, Selector), Resolved>,
+    /// Items' layers for each picture variation (without lights and shadows), by item name.
+    item_layers: HashMap<Arc<str>, Vec<Arc<Vec<Layer>>>>,
+    /// The picture each entity layer last drew, by (entity x, entity y, layer index). Drawn again
+    /// while the newer picture loads, so sprites don't flicker away.
+    last_drawn: HashMap<(i64, i64, u16), SpriteRect>,
 }
+
+/// How many `last_drawn` entries are kept before the map is cleared.
+const LAST_DRAWN_LIMIT: usize = 100_000;
 
 /// The colour runtime-tinted layers (turret and vehicle masks) take: Factorio's default player
 /// colour, until the bridge sends the owner's.
@@ -50,8 +59,74 @@ const PLAYER_COLOUR: [f32; 4] = [0.869, 0.5, 0.13, 1.0];
 
 /// How high an inserter's arm joins its platform, and how high its hand is held, in tiles (drawn as
 /// an upward offset; tuned against the game's screenshots).
-const ARM_BASE_HEIGHT: f64 = 0.2;
+const ARM_BASE_HEIGHT: f64 = -0.1;
 const ARM_HAND_HEIGHT: f64 = 0.0;
+/// How high the hand is lifted half way through a swing, in tiles (the game's held stack rises about
+/// 0.5 to 0.65 tiles there, measured with `held_stack_position`).
+const ARM_HAND_LIFT: f64 = 0.6;
+
+/// The direction whose picture an entity's main layers use: an inserter's platform is the one for the
+/// opposite direction (its direction is the side it picks up from); everything else its own.
+fn platform_dir16(dir16: u8, is_inserter: bool) -> u8 {
+    if is_inserter { (dir16 + 8) % 16 } else { dir16 }
+}
+
+/// Where an arm's elbow is drawn, as a screen point (tiles, height drawn as an upward offset), for a
+/// base at `base` raised `base_h`, a hand at `hand` raised `hand_h`, and arm segments `l1` (base to
+/// elbow) and `l2` (elbow to hand) long. The two segments keep their lengths and the elbow bends
+/// upward; when the hand is out of reach, the elbow sits on the straight line, `l1 / (l1 + l2)` along it.
+fn elbow(base: (f64, f64), base_h: f64, hand: (f64, f64), hand_h: f64, l1: f64, l2: f64) -> (f64, f64) {
+    const EPS: f64 = 1e-9;
+    // The ground direction from base to hand; any when they're on top of each other.
+    let d = (hand.0 - base.0).hypot(hand.1 - base.1);
+    let dir = if d > EPS { ((hand.0 - base.0) / d, (hand.1 - base.1) / d) } else { (1.0, 0.0) };
+    // In the vertical plane through base and hand: the base at (0, base_h), the hand at (d, hand_h).
+    let (vx, vy) = (d, hand_h - base_h);
+    let big_d = vx.hypot(vy);
+    let (ux, uy) = if big_d > EPS { (vx / big_d, vy / big_d) } else { (1.0, 0.0) };
+    // The upward normal of the line from base to hand.
+    let (nx, ny) = if ux > 0.0 { (-uy, ux) } else { (uy, -ux) };
+    let (a, h) = if big_d < EPS || big_d >= l1 + l2 {
+        (big_d * l1 / (l1 + l2), 0.0)
+    } else {
+        // Between the base and the hand: a hand closer than the segments' difference folds the arm up
+        // over the line rather than past the hand.
+        let a = ((big_d * big_d + l1 * l1 - l2 * l2) / (2.0 * big_d)).clamp(0.0, big_d);
+        (a, (l1 * l1 - a * a).max(0.0).sqrt())
+    };
+    let (along, height) = (a * ux + h * nx, base_h + a * uy + h * ny);
+    (base.0 + dir.0 * along, base.1 + dir.1 * along - height)
+}
+
+/// Each arm piece's length as a share of the inserter's reach: the elbow then rises a little at full reach.
+const ARM_PIECE_SHARE: f64 = 0.55;
+
+/// The screen points of an arm: the base piece runs from `base` to `elbow`, the hand piece from `elbow`
+/// to `hand`. The base is raised `base_h` and the hand `hand_h` (as in `elbow`); `reach` is the
+/// inserter's longest pickup or drop distance, in tiles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ArmPoints {
+    base: (f64, f64),
+    elbow: (f64, f64),
+    hand: (f64, f64),
+}
+
+fn arm_points(base: (f64, f64), base_h: f64, hand: (f64, f64), hand_h: f64, reach: f64) -> ArmPoints {
+    let piece = ARM_PIECE_SHARE * reach;
+    ArmPoints {
+        base: (base.0, base.1 - base_h),
+        elbow: elbow(base, base_h, hand, hand_h, piece, piece),
+        hand: (hand.0, hand.1 - hand_h),
+    }
+}
+
+/// A straight arm piece from `from` to `to` (screen points): its midpoint, its length and its turn
+/// (the pictures point up; turned clockwise to point from `from` to `to`).
+fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
+    let (vx, vy) = (to.0 - from.0, to.1 - from.1);
+    let mid = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+    (mid, (vx * vx + vy * vy).sqrt() as f32, vx.atan2(-vy) as f32)
+}
 
 /// Sort key for one sprite: pass (ground, shadows, objects), render layer, row, column, and the
 /// layer's place in its entity.
@@ -72,14 +147,37 @@ pub struct Placed<'a> {
     pub y: i64,
     pub dir16: u8,
     pub variation: u32,
+    /// Trees: the game's colour index (0-based), which picks the leaf tint over `variation`.
+    pub tree_colour: Option<u32>,
+    /// Resources: the amount left in them, which picks the picture's stage (see `resource_stage`).
+    pub amount: Option<u32>,
+    /// Underground belts: the output end's picture (see `Selector::belt_output`).
+    pub belt_output: bool,
+    /// Splitters: their belts run under the two tiles across their direction (see `splitter_tiles`).
+    pub splitter: bool,
+    /// Underground belts: their belt shows only on the open half of the tile (see `half_belt`).
+    pub underground: bool,
     /// Transport belts: the piece, from the neighbours (see `belts`).
     pub belt: BeltShape,
-    /// Transport belts: the animation frame (see `Selector::frame`); 0 for other things.
+    /// Transport belts, and the belts under splitters, undergrounds and loaders: the animation frame
+    /// (see `Selector::frame`); 0 for other things.
     pub frame: u32,
     /// A lit lamp (`lighting::lamp_light`).
     pub lit: Option<LitLamp>,
     /// A machine with a working state, and how it looks now (`machines::MachineClocks`).
     pub machine: Option<MachineLook>,
+    /// A machine's status from the bridge (`u.ss`: 0 working, 1 idle, 2 no power, ...), for its
+    /// status lights (MV1).
+    pub status: Option<u8>,
+    /// The modules in a machine's slots, in slot order (None: an empty slot), for its module
+    /// visualisations (MV1).
+    pub modules: &'a [Option<unleashed_assets::ModuleLook>],
+    /// A radar's dish orientation, in 1/65536 turns (RD1).
+    pub orientation: Option<u16>,
+    /// An inserter's hand, where the bridge's events put it (IH1); None: resting over its pickup.
+    pub hand: Option<crate::inserters::HandLook>,
+    /// The name of the item an inserter's hand holds (IH1).
+    pub held_item: Option<&'a str>,
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.
@@ -105,6 +203,8 @@ impl Graphics {
             regions: HashMap::new(),
             resolved: HashMap::new(),
             resolved_lights: HashMap::new(),
+            item_layers: HashMap::new(),
+            last_drawn: HashMap::new(),
         }
     }
 
@@ -118,6 +218,7 @@ impl Graphics {
         self.night_lut_ok = false;
         self.resolved.clear();
         self.resolved_lights.clear();
+        self.item_layers.clear();
         let install = self.install.clone();
         let mods = mods.clone();
         let (tx, rx) = mpsc::channel();
@@ -247,19 +348,25 @@ impl Graphics {
         self.regions.values().filter(|r| matches!(r, Region::Requested)).count()
     }
 
-    fn layers(&mut self, name: &str, sel: Selector) -> Option<Arc<Vec<Layer>>> {
-        let db = self.db.as_ref()?;
+    /// An entity's layers for a selector (cached), taking the fields apart so a caller can hold the
+    /// entity's graphics while resolving.
+    fn resolve_layers(
+        db: &GraphicsDb,
+        resolved: &mut HashMap<(Arc<str>, Selector), Resolved>,
+        name: &str,
+        sel: Selector,
+    ) -> Option<Arc<Vec<Layer>>> {
         let key = (Arc::<str>::from(name), sel);
-        if let Some(l) = self.resolved.get(&key) {
+        if let Some(l) = resolved.get(&key) {
             return l.clone();
         }
         let layers = db.entities.get(name).and_then(|g| {
             let mut out = Vec::new();
             g.resolve(sel, &mut out);
-            out.retain(|l| l.kind != LayerKind::Light && !l.additive);
+            out.retain(|l| l.kind != LayerKind::Light);
             (!out.is_empty()).then(|| Arc::new(out))
         });
-        self.resolved.insert(key, layers.clone());
+        resolved.insert(key, layers.clone());
         layers
     }
 
@@ -297,10 +404,8 @@ impl Graphics {
     ) -> bool {
         let region = match self.regions.get(rect) {
             Some(Region::Ready(r)) => *r,
-            Some(Region::Requested | Region::Failed) => return false,
-            None => {
-                self.regions.insert(rect.clone(), Region::Requested);
-                self.loader.request(rect.clone());
+            _ => {
+                self.request(rect);
                 return false;
             }
         };
@@ -333,9 +438,23 @@ impl Graphics {
         true
     }
 
+    /// Asks the loader for a picture the first time it's needed. Does nothing once it's requested.
+    fn request(&mut self, rect: &SpriteRect) {
+        if !self.regions.contains_key(rect) {
+            self.regions.insert(rect.clone(), Region::Requested);
+            self.loader.request(rect.clone());
+        }
+    }
+
+    /// Whether a picture is in the atlas and can be drawn.
+    fn is_ready(&self, rect: &SpriteRect) -> bool {
+        matches!(self.regions.get(rect), Some(Region::Ready(_)))
+    }
+
     /// Adds one layer's sprite at the frame `progress` reaches (see `Layer::rect_at`). While that
-    /// frame's picture is still loading, its first frame instead, so animations don't blink while
-    /// their frames load.
+    /// frame's picture is still loading, its first frame instead, and then the picture drawn last
+    /// for `last` (an entity layer's key), so animations and belts don't blink while their frames
+    /// load. The picture drawn is stored under `last`.
     #[allow(clippy::too_many_arguments)]
     fn push_frame(
         &mut self,
@@ -345,31 +464,76 @@ impl Graphics {
         size: [f32; 2],
         tint: [f32; 4],
         key: SortKey,
+        last: Option<(i64, i64, u16)>,
         out: &mut Vec<(SortKey, SpriteInstance)>,
     ) -> bool {
         let rect = layer.rect_at(progress);
-        if self.push_layer(rect, centre, size, 0.0, tint, key, out) {
-            return true;
+        // The first frame is only asked for while the frame isn't ready.
+        self.request(rect);
+        if !self.is_ready(rect) {
+            self.request(&layer.rect);
         }
-        rect != &layer.rect && self.push_layer(&layer.rect, centre, size, 0.0, tint, key, out)
+        let kept = last.and_then(|k| self.last_drawn.get(&k));
+        let Some(chosen) = pick_rect(rect, &layer.rect, kept, |r| self.is_ready(r)).cloned() else {
+            return false;
+        };
+        let pushed = self.push_layer(&chosen, centre, size, 0.0, tint, key, out);
+        if pushed {
+            mark_additive(layer, out);
+            // Stored only when it changed: most layers draw the same picture frame after frame.
+            if let Some(k) = last
+                && self.last_drawn.get(&k) != Some(&chosen)
+            {
+                if self.last_drawn.len() > LAST_DRAWN_LIMIT {
+                    self.last_drawn.clear();
+                }
+                self.last_drawn.insert(k, chosen);
+            }
+        }
+        pushed
     }
 
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
-        let sel = Selector { dir16: e.dir16, variation: e.variation, frame: e.frame, belt: e.belt };
-        let Some(layers) = self.layers(e.name, sel) else { return false };
-        let Some(g) = self.db.as_ref().and_then(|db| db.entities.get(e.name)) else { return false };
+        // A resource's stage, when its prototype gives the stage counts and the bridge the amount.
+        let stage = e.amount.and_then(|amount| {
+            let counts = &self.db.as_ref()?.entities.get(e.name)?.stage_counts;
+            (!counts.is_empty()).then(|| resource_stage(amount, counts))
+        });
+        let Some(db) = self.db.as_ref() else { return false };
+        let Some(g) = db.entities.get(e.name) else { return false };
+        let sel = Selector {
+            dir16: platform_dir16(e.dir16, g.inserter.is_some()),
+            variation: e.variation,
+            frame: e.frame,
+            belt: e.belt,
+            orientation: e.orientation,
+            belt_output: e.belt_output,
+            stage,
+        };
+        let Some(layers) = Self::resolve_layers(db, &mut self.resolved, e.name, sel) else { return false };
         let render_layer = match e.belt {
             BeltShape::Start | BeltShape::End => RenderLayer::TransportBeltEndings,
             _ => g.render_layer,
         };
-        // A tree's leaf colour, chosen per tree like its variation (the game's own index isn't sent).
+        // A tree's leaf colour: the game's own colour index when the bridge sent one, else chosen per tree
+        // like its variation.
         let leaf_tint =
-            (!g.colors.is_empty()).then(|| g.colors[(e.variation.rotate_left(13) % g.colors.len() as u32) as usize]);
+            (!g.colors.is_empty()).then(|| g.colors[tree_colour_index(e.variation, e.tree_colour, g.colors.len())]);
         let ground = render_layer <= RenderLayer::TransportBeltEndings;
         let arm = g.inserter.clone();
         let lamp = g.lamp.clone();
         let working = g.working.clone();
+        // The belt under a splitter, underground belt or loader: its straight piece, drawn at the entity's
+        // tile(s) on the ground pass (its layers are resolved here, while `g` is borrowed).
+        let mut under = Vec::new();
+        if let Some(b) = &g.belt_under {
+            b.resolve(e.dir16, e.frame, &mut under);
+        }
         let progress = e.machine.map_or(0.0, |m| m.progress);
+        // An inserter's reach: its longest pickup or drop distance, in tiles (turning doesn't change it).
+        let reach = arm
+            .as_ref()
+            .map_or(0.0, |a| [a.pickup, a.drop].iter().map(|p| (p[0] as f64).hypot(p[1] as f64)).fold(0.0, f64::max));
         let d = crate::belts::dir4(e.dir16) as usize;
         // A state's own pictures replace the main ones (and their night light) while it lasts.
         let replaced = match (&working, e.machine) {
@@ -379,7 +543,7 @@ impl Graphics {
         .filter(|list| !list.is_empty());
         let (layers, night_lights) = match replaced {
             Some(list) => (
-                Arc::new(list.iter().filter(|l| l.kind != LayerKind::Light && !l.additive).cloned().collect()),
+                Arc::new(list.iter().filter(|l| l.kind != LayerKind::Light).cloned().collect()),
                 self.night.then(|| {
                     Arc::new(
                         list.iter().filter(|l| matches!(l.kind, LayerKind::Light | LayerKind::Glow)).cloned().collect(),
@@ -399,6 +563,22 @@ impl Graphics {
         };
         let (ex, ey) = (e.x as f64 / 256.0, e.y as f64 / 256.0);
         let mut drawn = false;
+        let tiles = if e.splitter { splitter_tiles(e.x, e.y, e.dir16).to_vec() } else { vec![(e.x, e.y)] };
+        for &(tx, ty) in tiles.iter().filter(|_| !under.is_empty()) {
+            for (i, layer) in under.iter().enumerate() {
+                let centre = (tx as f64 / 256.0 + layer.shift[0] as f64, ty as f64 / 256.0 + layer.shift[1] as f64);
+                let key = (0, RenderLayer::TransportBelt, ty, tx, i as u16);
+                let first = out.len();
+                drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
+                // An underground's hood covers the tile's far half: the entrance keeps the back half
+                // of its belt, the exit the front half.
+                if e.underground {
+                    for (_, inst) in &mut out[first..] {
+                        half_belt(inst, crate::belts::dir4(e.dir16), e.belt_output);
+                    }
+                }
+            }
+        }
         for (i, layer) in layers.iter().enumerate() {
             let shadow = layer.kind == LayerKind::Shadow;
             let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
@@ -407,11 +587,12 @@ impl Graphics {
                 _ if layer.runtime_tint => std::array::from_fn(|k| layer.tint[k] * PLAYER_COLOUR[k]),
                 _ => layer.tint,
             };
-            let key = (pass(shadow), render_layer, e.y, e.x, i as u16);
-            drawn |= self.push_frame(layer, progress, centre, layer.size_tiles(), tint, key, out);
+            let key = (pass(shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, i as u16);
+            let last = Some((e.x, e.y, i as u16));
+            drawn |= self.push_frame(layer, progress, centre, layer.size_tiles(), tint, key, last, out);
         }
-        // An inserter's arm, resting with the hand over its pickup position (the bridge doesn't
-        // send the hand's position yet).
+        // An inserter's arm: its hand where the bridge's events put it (`e.hand`), else resting over its
+        // pickup position.
         if let Some(arm) = arm {
             let [px, py] = arm.pickup;
             let (px, py) = match crate::belts::dir4(e.dir16) {
@@ -420,32 +601,58 @@ impl Graphics {
                 2 => (-px, -py),
                 _ => (py, -px),
             };
+            // A hand holding something shows its closed picture.
+            let holding = e.hand.is_some_and(|h| h.held.is_some());
             let n = layers.len() as u16;
             for (k, shadow) in [false, true].into_iter().enumerate() {
-                // Heights above the ground (tiles, drawn as an upward offset); shadows lie on it.
-                let (base_h, hand_h) = if shadow { (0.0, 0.0) } else { (ARM_BASE_HEIGHT, ARM_HAND_HEIGHT) };
-                let base = (ex, ey - base_h);
-                let hand = (ex + px as f64, ey + py as f64 - hand_h);
-                let (vx, vy) = (hand.0 - base.0, hand.1 - base.1);
-                let length = (vx * vx + vy * vy).sqrt() as f32;
-                // The pictures point up; turned clockwise to point from the base to the hand.
-                let rotation = vx.atan2(-vy) as f32;
+                let (hx, hy) = match e.hand {
+                    Some(h) => (h.pos[0], h.pos[1]),
+                    None => (ex + px as f64, ey + py as f64),
+                };
+                // The closed hand falls back to the open one's pictures where the prototype has none.
                 let (arm_layer, hand_layer) = if shadow {
-                    (arm.hand_base_shadow.as_ref(), arm.hand_open_shadow.as_ref())
+                    let closed = arm.hand_closed_shadow.as_ref().filter(|_| holding);
+                    (arm.hand_base_shadow.as_ref(), closed.or(arm.hand_open_shadow.as_ref()))
                 } else {
-                    (Some(&arm.hand_base), Some(&arm.hand_open))
+                    (Some(&arm.hand_base), Some(if holding { &arm.hand_closed } else { &arm.hand_open }))
+                };
+                // Shadows lie on the ground, with a straight arm. Otherwise the arm has an elbow, raised
+                // above the ground (screen points, the height drawn as an upward offset).
+                let (base, elbow, hand) = if shadow {
+                    ((ex, ey), None, (hx, hy))
+                } else {
+                    let lift = e.hand.map_or(0.0, |h| h.lift) * ARM_HAND_LIFT;
+                    let p = arm_points((ex, ey), ARM_BASE_HEIGHT, (hx, hy), ARM_HAND_HEIGHT + lift, reach);
+                    (p.base, Some(p.elbow), p.hand)
                 };
                 if let Some(l) = arm_layer {
-                    let mid = ((base.0 + hand.0) / 2.0, (base.1 + hand.1) / 2.0);
+                    // The base's picture runs from the base to the elbow (or to the hand, when straight).
+                    let (mid, length, rotation) = segment(base, elbow.unwrap_or(hand));
                     let key = (pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16);
                     self.push_layer(&l.rect, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
                 }
                 if let Some(l) = hand_layer {
-                    // The hand picture's tip is at the hand; the rest hangs back along the arm.
-                    let back = l.size_tiles()[1] as f64 / 2.0 / (length as f64).max(1e-6);
-                    let centre = (hand.0 - vx * back, hand.1 - vy * back);
                     let key = (pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16 + 1);
-                    self.push_layer(&l.rect, centre, l.size_tiles(), rotation, l.tint, key, out);
+                    if shadow {
+                        // The shadow's hand keeps its own length: its tip is at the hand and the rest hangs back.
+                        let (vx, vy) = (hand.0 - base.0, hand.1 - base.1);
+                        let length = (vx * vx + vy * vy).sqrt().max(1e-6);
+                        // The pictures point up; turned clockwise to point from the base to the hand.
+                        let rotation = vx.atan2(-vy) as f32;
+                        let back = l.size_tiles()[1] as f64 / 2.0 / length;
+                        let centre = (hand.0 - vx * back, hand.1 - vy * back);
+                        self.push_layer(&l.rect, centre, l.size_tiles(), rotation, l.tint, key, out);
+                    } else {
+                        // The hand picture runs from the elbow to the hand, stretched to that length like the
+                        // base piece, so the two meet at the elbow.
+                        let (mid, length, rotation) = segment(elbow.unwrap_or(base), hand);
+                        self.push_layer(&l.rect, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
+                    }
+                }
+                // The item in the hand, over the arm (the shadow doesn't get it).
+                if let (false, Some(name)) = (shadow, e.held_item) {
+                    let key = (2, render_layer, e.y, e.x, n + 8);
+                    self.place_item(name, 0, hand, key, out);
                 }
             }
         }
@@ -454,7 +661,7 @@ impl Graphics {
             for (i, layer) in lights.iter().enumerate() {
                 let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
                 let key = (LIGHT_PASS, render_layer, e.y, e.x, i as u16);
-                self.push_frame(layer, progress, centre, layer.size_tiles(), layer.tint, key, out);
+                self.push_frame(layer, progress, centre, layer.size_tiles(), layer.tint, key, None, out);
             }
         }
         // A lit lamp: its picture on, tinted by its colour; at night also as light, and its light.
@@ -489,7 +696,7 @@ impl Graphics {
             for v in &w.visualisations {
                 let Some(alpha) = visualisation_alpha(v, &m) else { continue };
                 let p = if v.constant_speed { m.ticks } else { m.progress };
-                let status = status_tint(w, &m);
+                let status = status_tint(w, &m, e.status);
                 for layer in &v.layers[d] {
                     let tint: [f32; 4] = std::array::from_fn(|c| {
                         let t = if v.status { layer.tint[c] * status[c] } else { layer.tint[c] };
@@ -500,30 +707,26 @@ impl Graphics {
                     match layer.kind {
                         LayerKind::Shadow => {
                             let key = (SHADOW_PASS, render_layer, e.y, e.x, k);
-                            self.push_frame(layer, p, centre, size, tint, key, out);
+                            self.push_frame(layer, p, centre, size, tint, key, None, out);
                         }
                         LayerKind::Light => {
                             if self.night {
                                 let key = (LIGHT_PASS, render_layer, e.y, e.x, k);
-                                self.push_frame(layer, p, centre, size, tint, key, out);
+                                self.push_frame(layer, p, centre, size, tint, key, None, out);
                             }
                         }
                         LayerKind::Glow => {
-                            if !layer.additive {
-                                let key = (pass(false), render_layer, e.y, e.x, k);
-                                self.push_frame(layer, p, centre, size, tint, key, out);
-                                k += 1;
-                            }
+                            let key = (pass(false), render_layer, e.y, e.x, k);
+                            self.push_frame(layer, p, centre, size, tint, key, None, out);
+                            k += 1;
                             if self.night {
                                 let key = (LIGHT_PASS, render_layer, e.y, e.x, k);
-                                self.push_frame(layer, p, centre, size, tint, key, out);
+                                self.push_frame(layer, p, centre, size, tint, key, None, out);
                             }
                         }
                         LayerKind::Normal => {
-                            if !layer.additive {
-                                let key = (pass(false), render_layer, e.y, e.x, k);
-                                self.push_frame(layer, p, centre, size, tint, key, out);
-                            }
+                            let key = (pass(false), render_layer, e.y, e.x, k);
+                            self.push_frame(layer, p, centre, size, tint, key, None, out);
                         }
                     }
                     k += 1;
@@ -541,7 +744,119 @@ impl Graphics {
                 }
             }
         }
+        // Module slots: the modules' pictures (or an empty slot's), over the machine. Lights only
+        // at night, like the others.
+        if let Some(w) = working.as_ref().filter(|w| !w.modules.is_empty()) {
+            let mut k = layers.len() as u16 + 200;
+            for (layer, tint, part_layer) in module_layers(w, e.modules) {
+                if layer.kind == LayerKind::Light && !self.night {
+                    continue;
+                }
+                let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
+                let tint: [f32; 4] = std::array::from_fn(|c| layer.tint[c] * tint[c]);
+                let render = part_layer.unwrap_or(render_layer);
+                let size = layer.size_tiles();
+                match layer.kind {
+                    LayerKind::Shadow => {
+                        self.push_frame(
+                            &layer,
+                            progress,
+                            centre,
+                            size,
+                            tint,
+                            (SHADOW_PASS, render, e.y, e.x, k),
+                            None,
+                            out,
+                        );
+                    }
+                    LayerKind::Light => {
+                        self.push_frame(
+                            &layer,
+                            progress,
+                            centre,
+                            size,
+                            tint,
+                            (LIGHT_PASS, render, e.y, e.x, k),
+                            None,
+                            out,
+                        );
+                    }
+                    LayerKind::Glow => {
+                        self.push_frame(
+                            &layer,
+                            progress,
+                            centre,
+                            size,
+                            tint,
+                            (pass(false), render, e.y, e.x, k),
+                            None,
+                            out,
+                        );
+                        k += 1;
+                        if self.night {
+                            let key = (LIGHT_PASS, render, e.y, e.x, k);
+                            self.push_frame(&layer, progress, centre, size, tint, key, None, out);
+                        }
+                    }
+                    LayerKind::Normal => {
+                        self.push_frame(
+                            &layer,
+                            progress,
+                            centre,
+                            size,
+                            tint,
+                            (pass(false), render, e.y, e.x, k),
+                            None,
+                            out,
+                        );
+                    }
+                }
+                k += 1;
+            }
+        }
         drawn || layers.iter().any(|l| matches!(self.regions.get(&l.rect), Some(Region::Requested)))
+    }
+
+    /// The layers of an item's picture variation (taken modulo the count), without lights and
+    /// shadows, which aren't drawn for items. Cached by item name when first used.
+    fn item_layers(&mut self, name: &str, variation: u32) -> Option<Arc<Vec<Layer>>> {
+        if let Some(list) = self.item_layers.get(name) {
+            return list.get(variation as usize % list.len().max(1)).cloned();
+        }
+        let db = self.db.as_ref()?;
+        let item = db.items.get(name)?;
+        let list: Vec<Arc<Vec<Layer>>> = item
+            .variations
+            .iter()
+            .map(|layers| {
+                let kept = layers.iter().filter(|l| !matches!(l.kind, LayerKind::Light | LayerKind::Shadow));
+                Arc::new(kept.cloned().collect())
+            })
+            .collect();
+        let pick = list.get(variation as usize % list.len().max(1)).cloned();
+        self.item_layers.insert(Arc::from(name), list);
+        pick
+    }
+
+    /// Adds an item's picture (variation `variation`) centred on `centre` (tiles), with sort keys
+    /// `key` whose last part counts up from `key.4` for its layers. False when it has no picture
+    /// or it is still loading.
+    pub fn place_item(
+        &mut self,
+        name: &str,
+        variation: u32,
+        centre: (f64, f64),
+        key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) -> bool {
+        let Some(layers) = self.item_layers(name, variation) else { return false };
+        let mut drawn = false;
+        for (i, layer) in layers.iter().enumerate() {
+            let key = (key.0, key.1, key.2, key.3, key.4 + i as u16);
+            let c = (centre.0 + layer.shift[0] as f64, centre.1 + layer.shift[1] as f64);
+            drawn |= self.push_frame(layer, 0.0, c, layer.size_tiles(), layer.tint, key, None, out);
+        }
+        drawn
     }
 
     /// Adds the sprites of hanging copper wires and their shadows to `out`.
@@ -579,6 +894,31 @@ impl Graphics {
         }
     }
 
+    /// Adds the puffs' sprites (their smoke's animation frame, scaled, tinted by its colour and
+    /// faded by their opacity) on the air-object layer. A puff whose smoke has no picture is skipped.
+    pub fn place_smoke(&mut self, puffs: &[crate::smoke::DrawnPuff], out: &mut Vec<(SortKey, SpriteInstance)>) {
+        // The database is taken out while the puffs are pushed (the pictures are read from it).
+        let Some(db) = self.db.take() else { return };
+        for p in puffs {
+            let Some(look) = db.smokes.get(&*p.smoke) else { continue };
+            let Some(layer) = look.layers.first() else { continue };
+            let scale = p.scale as f32;
+            let size = layer.size_tiles().map(|s| s * scale);
+            // Drawn centred on the puff, without the animation's shift: the game's puffs are centred on
+            // their source (measured for trivial-smoke).
+            let centre = (p.pos[0], p.pos[1]);
+            // Smoke colours are premultiplied (`{0.4, 0.4, 0.4, 0.4}` is white at 40%): the tint takes the
+            // colour back out of the alpha.
+            let [r, g, b, a] = look.colour;
+            let un = |c: f32| if a > 0.0 { (c / a).min(1.0) } else { c };
+            let tint = [un(r), un(g), un(b), a * p.opacity as f32];
+            let key =
+                (2, RenderLayer::AirObject, (p.pos[1] * 256.0).floor() as i64, (p.pos[0] * 256.0).floor() as i64, 0);
+            self.push_frame(layer, p.progress, centre, size, tint, key, None, out);
+        }
+        self.db = Some(db);
+    }
+
     /// Sends this frame's sprite requests to the loader threads.
     pub fn flush(&mut self) {
         self.loader.flush();
@@ -587,6 +927,37 @@ impl Graphics {
 
 /// Wires shorter than this (tiles) are small-pole wires.
 const SHORT_WIRE: f64 = 8.0;
+
+/// The picture to draw for a layer: `now` when it's ready, else `fallback` (its first frame) when
+/// that is, else `last` (the one drawn before for this layer) when that is. None when nothing is
+/// ready.
+fn pick_rect<'a>(
+    now: &'a SpriteRect,
+    fallback: &'a SpriteRect,
+    last: Option<&'a SpriteRect>,
+    ready: impl Fn(&SpriteRect) -> bool,
+) -> Option<&'a SpriteRect> {
+    if ready(now) {
+        return Some(now);
+    }
+    if ready(fallback) {
+        return Some(fallback);
+    }
+    last.filter(|r| ready(r))
+}
+
+/// Marks the sprite pushed last to `out` as additive when `layer` is one (`blend_mode: additive`).
+/// Only sprites with no pass flags of their own (not shadows or lights) are marked.
+fn mark_additive(layer: &Layer, out: &mut [(SortKey, SpriteInstance)]) {
+    if !layer.additive {
+        return;
+    }
+    if let Some((_, sprite)) = out.last_mut()
+        && sprite.flags == 0
+    {
+        sprite.flags |= SPRITE_ADDITIVE;
+    }
+}
 
 /// How strongly a visualisation shows: None when hidden. Always-drawn ones show at full strength;
 /// the others show while the machine works, and fading ones also while they fade out.
@@ -602,9 +973,49 @@ fn visualisation_alpha(v: &Visualisation, m: &MachineLook) -> Option<f32> {
     }
 }
 
-/// The status light's tint: the working tint while the machine works, else the idle one.
-fn status_tint(w: &WorkingGraphics, m: &MachineLook) -> [f32; 4] {
-    if m.working() { w.status_working } else { w.status_idle }
+/// The status light's tint: the colour of the bridge's status when the prototype has one, else
+/// the working tint while the machine works, else the idle one.
+fn status_tint(w: &WorkingGraphics, m: &MachineLook, status: Option<u8>) -> [f32; 4] {
+    let own = status.map(usize::from).filter(|&c| c < STATUS_COUNT).and_then(|c| w.status_colours[c]);
+    match own {
+        Some(colour) => colour,
+        None if m.working() => w.status_working,
+        None => w.status_idle,
+    }
+}
+
+/// The layers to draw in a machine's module slots, each with its tint and render layer (None:
+/// the entity's own). Slot `i` takes its module's picture from the first set whose `art_style`
+/// matches the module's (else the first set); an empty slot takes the first set with
+/// `use_for_empty_slots`, and is skipped when there's none.
+fn module_layers(w: &WorkingGraphics, modules: &[Option<ModuleLook>]) -> Vec<(Layer, [f32; 4], Option<RenderLayer>)> {
+    let slots = w.modules.iter().map(|s| s.slots.len()).max().unwrap_or(0);
+    let mut out = Vec::new();
+    for i in 0..slots {
+        let module = modules.get(i).cloned().flatten();
+        let set = match &module {
+            Some(m) => w.modules.iter().find(|s| s.art_style == m.art_style).or(w.modules.first()),
+            None => w.modules.iter().find(|s| s.use_for_empty_slots),
+        };
+        let Some(set) = set else { continue };
+        let Some(parts) = set.slots.get(i) else { continue };
+        let tier = module.as_ref().map(|m| m.tier);
+        for part in parts {
+            let Some(layers) = part.pick(tier, set.tier_offset, set.use_for_empty_slots) else { continue };
+            let tint = match (&module, part.tint) {
+                (Some(m), Some(t)) => m.tints.get(usize::from(t)).copied().unwrap_or([1.0; 4]),
+                _ => [1.0; 4],
+            };
+            out.extend(layers.iter().map(|l| (l.clone(), tint, part.render_layer)));
+        }
+    }
+    out
+}
+
+/// How far up (tiles) each item of a stack is drawn: 0, -0.08, -0.16, ... A stack of 0 is drawn
+/// as one item.
+pub fn stack_offsets(stack: u8) -> impl Iterator<Item = f64> {
+    (0..stack.max(1)).map(|s| -0.08 * f64::from(s))
 }
 
 /// A stable per-position variation until the bridge sends the game's own (`graphics_variation`).
@@ -614,8 +1025,52 @@ pub fn position_variation(x: i64, y: i64) -> u32 {
     (h & 0xffff_ffff) as u32
 }
 
+/// The index (of `count` colours) of a tree's leaf tint: the game's colour index when the bridge sent
+/// one, else a colour picked from the variation.
+fn tree_colour_index(variation: u32, tree_colour: Option<u32>, count: usize) -> usize {
+    match tree_colour {
+        Some(i) => i as usize % count,
+        None => variation.rotate_left(13) as usize % count,
+    }
+}
+
+/// Cuts a straight belt piece to one half along its direction of travel (`dir4`: north 0, east 1,
+/// south 2, west 3): the front half when `front`, else the back half. It cuts at the picture's middle,
+/// so it assumes a one-tile picture with no shift along the belt (true of the base game's belts).
+fn half_belt(inst: &mut SpriteInstance, dir4: u8, front: bool) {
+    let axis = usize::from(dir4.is_multiple_of(2));
+    // Whether the kept half is the one with the larger coordinate (east and south fronts are).
+    let high = front == (dir4 == 1 || dir4 == 2);
+    let (lo, hi) = (inst.uv_min[axis], inst.uv_max[axis]);
+    let mid = (lo + hi) / 2.0;
+    let half = inst.size[axis] / 2.0;
+    inst.size[axis] = half;
+    if high {
+        inst.uv_min[axis] = mid;
+        // The north-west corner moves half a size on.
+        let pos = inst.tile[axis] as f32 + inst.offset[axis] + half;
+        inst.tile[axis] = pos.floor() as i32;
+        inst.offset[axis] = pos - pos.floor();
+    } else {
+        inst.uv_max[axis] = mid;
+    }
+}
+
+/// The two tiles a splitter's belts lie on, in 1/256 tiles: its position half a tile to either side,
+/// across its direction (`dir16`). The first is the one on the left of its direction of travel.
+pub fn splitter_tiles(x: i64, y: i64, dir16: u8) -> [(i64, i64); 2] {
+    // East and west run across the y axis; north and south across the x axis.
+    let (sx, sy) = match crate::belts::dir4(dir16) {
+        0 | 2 => (128, 0),
+        _ => (0, 128),
+    };
+    [(x - sx, y - sy), (x + sx, y + sy)]
+}
+
 #[cfg(test)]
 mod tests {
+    use unleashed_assets::machines::{ModulePart, ModuleVisuals};
+
     use super::*;
 
     fn working_graphics() -> WorkingGraphics {
@@ -627,11 +1082,55 @@ mod tests {
             base_speed: 1.0,
             animation_progress: 1.0,
             random_start: false,
+            modules: Vec::new(),
+            status_colours: Default::default(),
         }
     }
 
     fn look(state: i64, fade: f32) -> MachineLook {
         MachineLook { state, fade, ..Default::default() }
+    }
+
+    #[test]
+    fn half_belt_keeps_the_right_half() {
+        let make = || SpriteInstance {
+            tile: [3, 5],
+            offset: [0.5, 0.0],
+            size: [1.0, 1.0],
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            ..Default::default()
+        };
+        // An east entrance keeps its back (west) half: same corner, half the width, left half of the picture.
+        let mut a = make();
+        half_belt(&mut a, 1, false);
+        assert_eq!(
+            (a.tile, a.offset, a.size, a.uv_min, a.uv_max),
+            ([3, 5], [0.5, 0.0], [0.5, 1.0], [0.0, 0.0], [0.5, 1.0])
+        );
+        // An east exit keeps its front (east) half: the corner moves half a tile on.
+        let mut b = make();
+        half_belt(&mut b, 1, true);
+        assert_eq!(
+            (b.tile, b.offset, b.size, b.uv_min, b.uv_max),
+            ([4, 5], [0.0, 0.0], [0.5, 1.0], [0.5, 0.0], [1.0, 1.0])
+        );
+        // A north entrance keeps its south half.
+        let mut c = make();
+        half_belt(&mut c, 0, false);
+        assert_eq!((c.tile, c.size, c.uv_min, c.uv_max), ([3, 5], [1.0, 0.5], [0.0, 0.5], [1.0, 1.0]));
+        // A north exit keeps its north half: same corner, top of the picture.
+        let mut d = make();
+        half_belt(&mut d, 0, true);
+        assert_eq!((d.tile, d.size, d.uv_min, d.uv_max), ([3, 5], [1.0, 0.5], [0.0, 0.0], [1.0, 0.5]));
+        // A south exit keeps its south half: the corner moves half a tile down.
+        let mut e = make();
+        half_belt(&mut e, 2, true);
+        assert_eq!((e.tile, e.offset, e.uv_min), ([3, 5], [0.5, 0.5], [0.0, 0.5]));
+        // A west entrance keeps its back (east) half: the corner moves half a tile on.
+        let mut f = make();
+        half_belt(&mut f, 3, false);
+        assert_eq!((f.tile, f.offset, f.size, f.uv_min), ([4, 5], [0.0, 0.0], [0.5, 1.0], [0.5, 0.0]));
     }
 
     #[test]
@@ -658,11 +1157,323 @@ mod tests {
         assert_eq!(visualisation_alpha(&steady, &look(0, 0.5)), None);
     }
 
+    fn layer(additive: bool) -> Layer {
+        Layer {
+            rect: SpriteRect { file: Arc::from("__base__/x.png"), x: 0, y: 0, w: 32, h: 32 },
+            scale: 1.0,
+            shift: [0.0, 0.0],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive,
+            runtime_tint: false,
+            leaves: false,
+            render_layer: None,
+            anim: None,
+        }
+    }
+
+    fn pushed(flags: u32) -> (SortKey, SpriteInstance) {
+        ((0, RenderLayer::Object, 0, 0, 0), SpriteInstance { flags, ..Default::default() })
+    }
+
+    #[test]
+    fn additive_layers_mark_their_plain_sprite() {
+        let mut out = vec![pushed(0)];
+        mark_additive(&layer(true), &mut out);
+        assert_eq!(out[0].1.flags, SPRITE_ADDITIVE);
+    }
+
+    #[test]
+    fn shadow_sprites_are_not_marked_additive() {
+        let mut out = vec![pushed(SPRITE_SHADOW)];
+        mark_additive(&layer(true), &mut out);
+        assert_eq!(out[0].1.flags, SPRITE_SHADOW);
+    }
+
+    #[test]
+    fn plain_layers_are_not_marked_additive() {
+        let mut out = vec![pushed(0)];
+        mark_additive(&layer(false), &mut out);
+        assert_eq!(out[0].1.flags, 0);
+    }
+
+    /// A picture `w` pixels wide, to tell pictures apart in the `pick_rect` tests.
+    fn rect_w(w: u32) -> SpriteRect {
+        SpriteRect { file: Arc::from("__base__/y.png"), x: 0, y: 0, w, h: 8 }
+    }
+
+    #[test]
+    fn pick_rect_prefers_the_frame_when_it_is_ready() {
+        let (now, fallback, last) = (rect_w(1), rect_w(2), rect_w(3));
+        let picked = pick_rect(&now, &fallback, Some(&last), |_| true);
+        assert_eq!(picked, Some(&now));
+    }
+
+    #[test]
+    fn pick_rect_falls_back_to_the_first_frame() {
+        let (now, fallback, last) = (rect_w(1), rect_w(2), rect_w(3));
+        let picked = pick_rect(&now, &fallback, Some(&last), |r| r.w != 1);
+        assert_eq!(picked, Some(&fallback));
+    }
+
+    #[test]
+    fn pick_rect_keeps_the_last_picture_while_loading() {
+        let (now, fallback, last) = (rect_w(1), rect_w(2), rect_w(3));
+        let picked = pick_rect(&now, &fallback, Some(&last), |r| r.w == 3);
+        assert_eq!(picked, Some(&last));
+        // With nothing kept, nothing is drawn.
+        assert_eq!(pick_rect(&now, &fallback, None, |r| r.w == 3), None);
+    }
+
+    #[test]
+    fn pick_rect_draws_nothing_when_nothing_is_ready() {
+        let (now, fallback, last) = (rect_w(1), rect_w(2), rect_w(3));
+        assert_eq!(pick_rect(&now, &fallback, Some(&last), |_| false), None);
+    }
+
+    #[test]
+    fn stacks_are_drawn_up_the_belt() {
+        let offsets = |n: u8| stack_offsets(n).collect::<Vec<f64>>();
+        assert_eq!(offsets(1).len(), 1);
+        assert!(close(offsets(1)[0], 0.0));
+        let three = offsets(3);
+        assert_eq!(three.len(), 3);
+        assert!(close(three[1], -0.08));
+        assert!(close(three[2], -0.16));
+        assert_eq!(offsets(0), offsets(1));
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
     #[test]
     fn status_tint_is_working_or_idle() {
         let w = working_graphics();
-        assert_eq!(status_tint(&w, &look(1, 1.0)), w.status_working);
-        assert_eq!(status_tint(&w, &look(0, 0.0)), w.status_idle);
-        assert_eq!(status_tint(&w, &look(2, 1.0)), w.status_working);
+        assert_eq!(status_tint(&w, &look(1, 1.0), None), w.status_working);
+        assert_eq!(status_tint(&w, &look(0, 0.0), None), w.status_idle);
+        assert_eq!(status_tint(&w, &look(2, 1.0), None), w.status_working);
+    }
+
+    #[test]
+    fn status_tint_takes_the_bridge_status_colour_when_there_is_one() {
+        let mut w = working_graphics();
+        w.status_colours[2] = Some([0.0; 4]);
+        assert_eq!(status_tint(&w, &look(1, 1.0), Some(2)), [0.0; 4]);
+        // No colour for status 1: the idle tint, as the machine isn't working.
+        assert_eq!(status_tint(&w, &look(0, 0.0), Some(1)), w.status_idle);
+        // A status code past the table is ignored.
+        assert_eq!(status_tint(&w, &look(1, 1.0), Some(200)), w.status_working);
+    }
+
+    /// A layer whose picture is `w` pixels wide, to tell layers apart in tests.
+    fn layer_w(w: u32) -> Layer {
+        let mut l = layer(false);
+        l.rect.w = w;
+        l
+    }
+
+    /// A module part with `n` variations, variation `k` drawn as a layer `100 * (k + 1)` wide.
+    fn part(has_empty_slot: bool, tint: Option<u8>, n: u32) -> ModulePart {
+        ModulePart {
+            has_empty_slot,
+            tint,
+            render_layer: None,
+            variations: (0..n).map(|k| vec![layer_w(100 * (k + 1))]).collect(),
+        }
+    }
+
+    /// Working graphics with one module set of one slot, the given parts and settings.
+    fn module_graphics(style: &str, use_for_empty: bool, parts: Vec<ModulePart>) -> WorkingGraphics {
+        let mut w = working_graphics();
+        w.modules = vec![ModuleVisuals {
+            art_style: style.to_string(),
+            use_for_empty_slots: use_for_empty,
+            tier_offset: 0,
+            slots: vec![parts],
+        }];
+        w
+    }
+
+    fn tier_two(style: &str) -> ModuleLook {
+        ModuleLook { tier: 2, art_style: style.to_string(), tints: [[0.5, 0.5, 1.0, 1.0]; 4] }
+    }
+
+    #[test]
+    fn module_layers_pick_the_tier_and_tint_per_part() {
+        let w = module_graphics("std", false, vec![part(true, None, 4), part(false, Some(0), 3)]);
+        let layers = module_layers(&w, &[Some(tier_two("std"))]);
+        assert_eq!(layers.len(), 2);
+        // Part A: the empty-slot picture comes first, so tier 2 is variation 2; untinted.
+        assert_eq!(layers[0].0.rect.w, 300);
+        assert_eq!(layers[0].1, [1.0; 4]);
+        // Part B: tier 2 is variation 1, tinted by the module's primary colour.
+        assert_eq!(layers[1].0.rect.w, 200);
+        assert_eq!(layers[1].1, [0.5, 0.5, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn module_layers_empty_slot_uses_tier_zero_when_asked() {
+        let w = module_graphics("std", true, vec![part(true, None, 4), part(false, Some(0), 3)]);
+        let layers = module_layers(&w, &[None]);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].0.rect.w, 100);
+    }
+
+    #[test]
+    fn module_layers_skip_an_empty_slot_without_use_for_empty_slots() {
+        let w = module_graphics("std", false, vec![part(true, None, 4)]);
+        assert!(module_layers(&w, &[None]).is_empty());
+    }
+
+    #[test]
+    fn module_layers_pick_the_set_by_art_style() {
+        let mut w = module_graphics("std", false, vec![part(false, None, 2)]);
+        // The second set has an empty-slot picture first, so its tier 2 is variation 2 (width 300).
+        let mut other = module_graphics("alt", false, vec![part(true, None, 3)]).modules;
+        w.modules.append(&mut other);
+        let layers = module_layers(&w, &[Some(tier_two("alt"))]);
+        assert_eq!(layers[0].0.rect.w, 300);
+        // An unknown style falls back to the first set (tier 2 is variation 1, width 200).
+        let layers = module_layers(&w, &[Some(tier_two("other"))]);
+        assert_eq!(layers[0].0.rect.w, 200);
+    }
+
+    /// Whether two screen points match to within a small error.
+    fn near_point(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9
+    }
+
+    #[test]
+    fn elbow_bends_up_between_base_and_hand() {
+        // A hand 1.2 tiles along, both arm pieces 1 tile: the elbow is up and forward of the base.
+        assert!(near_point(elbow((0.0, 0.0), 0.0, (1.2, 0.0), 0.0, 1.0, 1.0), (0.6, -0.8)));
+    }
+
+    #[test]
+    fn elbow_on_the_line_when_out_of_reach() {
+        // A hand 3 tiles away, past the arm's 2 tiles: the elbow sits half way along.
+        assert!(near_point(elbow((0.0, 0.0), 0.0, (3.0, 0.0), 0.0, 1.0, 1.0), (1.5, 0.0)));
+    }
+
+    #[test]
+    fn elbow_straight_south_bends_up_on_screen() {
+        // The hand is south of the base, so the elbow is drawn above the straight line (smaller y).
+        assert!(near_point(elbow((0.0, 0.0), 0.0, (0.0, 1.2), 0.0, 1.0, 1.0), (0.0, -0.2)));
+    }
+
+    #[test]
+    fn elbow_keeps_both_segment_lengths() {
+        // Reachable hands, straight east so the screen keeps the lengths: the elbow is l1 from the raised
+        // base and l2 from the raised hand.
+        let base = (2.0, 3.0);
+        let hand = (3.5, 3.0);
+        let (l1, l2) = (1.1, 0.8);
+        let e = elbow(base, 0.2, hand, 0.1, l1, l2);
+        let raised_base = (base.0, base.1 - 0.2);
+        let raised_hand = (hand.0, hand.1 - 0.1);
+        let len = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+        assert!((len(raised_base, e) - l1).abs() < 1e-9);
+        assert!((len(e, raised_hand) - l2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn elbow_of_a_folded_arm_stays_between_base_and_hand() {
+        // l2 much longer than l1 and the hand near: no exact pose, the elbow stays over the line.
+        let (x, y) = elbow((0.0, 0.0), 0.0, (0.3, 0.0), 0.0, 1.0, 2.0);
+        assert!((0.0..=0.3).contains(&x), "x {x}");
+        assert!(y < 0.0, "y {y}");
+        let (x, _) = elbow((0.0, 0.0), 0.0, (0.3, 0.0), 0.0, 2.0, 0.5);
+        assert!((0.0..=0.3).contains(&x), "x {x}");
+    }
+
+    #[test]
+    fn elbow_with_hand_on_the_base_is_the_base() {
+        // The hand is on the base (no direction to bend in): the elbow stays at the base, not NaN.
+        assert!(near_point(elbow((1.0, 1.0), 0.0, (1.0, 1.0), 0.0, 1.0, 1.0), (1.0, 1.0)));
+    }
+
+    #[test]
+    fn arm_elbow_rises_a_little_at_full_reach() {
+        // A hand 1.2 tiles out, the inserter's reach: the elbow is 0.25 to 0.45 tiles above the ground.
+        let p = arm_points((0.0, 0.0), 0.2, (1.2, 0.0), 0.0, 1.2);
+        let rise = -p.elbow.1;
+        assert!((0.25..=0.45).contains(&rise), "rise {rise}");
+    }
+
+    /// The two ends of a piece made by `segment`, from its midpoint, length and turn.
+    fn piece_ends(piece: ((f64, f64), f32, f32)) -> ((f64, f64), (f64, f64)) {
+        let (mid, length, rotation) = piece;
+        let (half_x, half_y) =
+            (length as f64 / 2.0 * (rotation as f64).sin(), -length as f64 / 2.0 * (rotation as f64).cos());
+        ((mid.0 - half_x, mid.1 - half_y), (mid.0 + half_x, mid.1 + half_y))
+    }
+
+    #[test]
+    fn arm_pieces_meet_at_the_elbow_in_every_direction() {
+        // Pickup and drop for each direction, the north-facing offsets turned clockwise (north, east, south,
+        // west). The hand is at the pickup, the drop and half way between.
+        let turns = [
+            ((0.0, -1.0), (0.0, 1.0)),
+            ((1.0, 0.0), (-1.0, 0.0)),
+            ((0.0, 1.0), (0.0, -1.0)),
+            ((-1.0, 0.0), (1.0, 0.0)),
+        ];
+        let base = (2.0, 3.0);
+        for (pickup, drop) in turns {
+            for hand_offset in [pickup, drop, (pickup.0 / 2.0 + drop.0 / 2.0, pickup.1 / 2.0 + drop.1 / 2.0)] {
+                let hand = (base.0 + hand_offset.0, base.1 + hand_offset.1);
+                for lift in [0.0, 0.3, 0.6] {
+                    let p = arm_points(base, ARM_BASE_HEIGHT, hand, ARM_HAND_HEIGHT + lift, 1.2);
+                    let (base_start, base_end) = piece_ends(segment(p.base, p.elbow));
+                    let (hand_start, hand_end) = piece_ends(segment(p.elbow, p.hand));
+                    // The pieces store their lengths and turns as f32, so allow for that rounding.
+                    let same = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5;
+                    assert!(same(base_start, p.base), "base {base_start:?}");
+                    assert!(same(base_end, hand_start), "elbow {base_end:?} {hand_start:?}");
+                    assert!(same(hand_end, p.hand), "hand {hand_end:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn segment_points_from_one_end_to_the_other() {
+        // Straight up on screen: a piece of length 2, no turn.
+        let (mid, length, rotation) = segment((0.0, 0.0), (0.0, -2.0));
+        assert!(near_point(mid, (0.0, -1.0)));
+        assert!((length - 2.0).abs() < 1e-6);
+        assert!(rotation.abs() < 1e-6);
+    }
+
+    #[test]
+    fn splitter_belts_lie_across_an_east_facing_splitter() {
+        // East (dir16 4): the two tiles are half a tile north and south of its position.
+        assert_eq!(splitter_tiles(256 * 10 + 128, 256 * 5, 4), [(2688, 1152), (2688, 1408)]);
+    }
+
+    #[test]
+    fn splitter_belts_lie_across_a_north_facing_splitter() {
+        // North (dir16 0): the two tiles are half a tile west and east of its position.
+        assert_eq!(splitter_tiles(256 * 5, 256 * 10 + 128, 0), [(1152, 2688), (1408, 2688)]);
+    }
+
+    #[test]
+    fn tree_colour_index_is_the_bridge_colour_or_a_variation_pick() {
+        // The game's colour index, taken modulo the colours there are.
+        assert_eq!(tree_colour_index(7, Some(5), 3), 2);
+        assert_eq!(tree_colour_index(7, Some(1), 3), 1);
+        // Without one, the variation picks (as before the bridge sent colours).
+        assert_eq!(tree_colour_index(7, None, 3), (7u32.rotate_left(13) % 3) as usize);
+    }
+
+    #[test]
+    fn an_inserters_platform_takes_the_opposite_direction() {
+        for d in 0..16u8 {
+            assert_eq!(platform_dir16(d, true), (d + 8) % 16);
+            assert_eq!(platform_dir16(d, false), d);
+        }
+        assert_eq!(platform_dir16(0, true), 8);
+        assert_eq!(platform_dir16(12, true), 4);
     }
 }

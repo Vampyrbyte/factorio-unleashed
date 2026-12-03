@@ -3,10 +3,12 @@
 
 pub mod graphics;
 pub mod install;
+pub mod items;
 pub mod lighting;
 pub mod loader;
 pub mod machines;
 pub mod shaders;
+pub mod smoke;
 pub mod tiles;
 pub mod wires;
 
@@ -15,12 +17,15 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::Value;
 
 pub use graphics::{
-    BeltShape, EntityGraphics, InserterArm, Layer, LayerAnim, LayerKind, RenderLayer, Selector, SpriteRect,
+    BeltShape, BeltUnder, EntityGraphics, InserterArm, Layer, LayerAnim, LayerKind, RenderLayer, Selector, SpriteRect,
+    resource_stage,
 };
 pub use install::{Install, cache_dir, ensure_dump, load_dump};
+pub use items::{ItemGraphics, ModuleLook};
 pub use lighting::{DaytimeLut, LampGraphics, LightDef};
 pub use loader::{Loaded, Pixels, SpriteLoader};
 pub use machines::{Visualisation, WorkingGraphics};
+pub use smoke::{SmokeLook, SmokeSource};
 pub use tiles::{
     MainPictures, Material, Piece, PieceKind, PieceSet, SpecialTransition, TileEffect, TileGraphics, TilePictures,
     Transition, pick_weighted,
@@ -32,6 +37,8 @@ pub use wires::{PoleWires, WirePictures, WireStyle};
 pub struct GraphicsDb {
     pub entities: HashMap<String, EntityGraphics>,
     pub tiles: HashMap<String, TileGraphics>,
+    /// Items (every prototype with a `stack_size`), by name: how they look on belts and in hands.
+    pub items: HashMap<String, ItemGraphics>,
     /// Tile effects (`tile-effect` prototypes: water's look), by name.
     pub tile_effects: HashMap<String, TileEffect>,
     /// Where copper wires join each pole, by prototype name.
@@ -41,6 +48,10 @@ pub struct GraphicsDb {
     /// The same, measured from their pixels: filled by the caller (it reads the install), see
     /// [`WirePictures::measure`].
     pub wires: Option<WireStyle>,
+    /// Smoke looks (`trivial-smoke` prototypes), by name.
+    pub smokes: HashMap<String, SmokeLook>,
+    /// Entities' smoke sources, by prototype name (entities with at least one).
+    pub entity_smoke: HashMap<String, Vec<SmokeSource>>,
     /// The day/night colour table, from `utility-constants`.
     pub daytime_lut: Option<DaytimeLut>,
     /// The night colour table (256 x 16 RGBA8): filled by the caller (it reads the install, see
@@ -73,10 +84,24 @@ impl GraphicsDb {
                 }
             }
         }
+        if let Some(smokes) = types.get("trivial-smoke").and_then(Value::as_object) {
+            for (name, proto) in smokes {
+                if let Some(s) = SmokeLook::from_prototype(proto) {
+                    db.smokes.insert(name.clone(), s);
+                }
+            }
+        }
         if let Some(tiles) = types.get("tile").and_then(Value::as_object) {
             for (name, proto) in tiles {
                 if let Some(t) = TileGraphics::from_prototype(proto) {
                     db.tiles.insert(name.clone(), t);
+                }
+            }
+        }
+        for protos in types.values().filter_map(Value::as_object) {
+            for (name, proto) in protos {
+                if let Some(i) = ItemGraphics::from_prototype(proto) {
+                    db.items.insert(name.clone(), i);
                 }
             }
         }
@@ -85,6 +110,10 @@ impl GraphicsDb {
             for (name, proto) in protos {
                 if !is_entity(proto) {
                     continue;
+                }
+                let smoke = smoke::entity_smoke(proto);
+                if !smoke.is_empty() {
+                    db.entity_smoke.insert(name.clone(), smoke);
                 }
                 if let Some(p) = PoleWires::from_prototype(proto) {
                     db.poles.insert(name.clone(), p);

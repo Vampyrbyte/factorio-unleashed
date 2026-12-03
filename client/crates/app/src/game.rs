@@ -2,17 +2,21 @@
 //! streaming area in step with the camera.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::Result;
 use glam::DVec2;
-use unleashed_assets::BeltShape;
-use unleashed_protocol::{Command, Connection, NetEvent, ServerMsg};
+use unleashed_assets::{BeltShape, InserterArm, ModuleLook, RenderLayer, SmokeSource};
+use unleashed_protocol::{BeltSimMsg, Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::{CHUNK_SIZE, World};
 
-use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation};
+use crate::belt_sim::{BeltSim, LaneShape, Summary};
+use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation, stack_offsets};
+use crate::inserters::{ArmSpec, Event, HandLook, Hands};
 use crate::lighting::{self, LitLamp};
 use crate::machines::MachineLook;
+use crate::smoke::{DrawnPuff, Emitter, Smoke};
 use crate::wires;
 
 /// Extra chunks streamed beyond the edge of the view, so panning doesn't reveal unloaded ones.
@@ -55,6 +59,20 @@ pub struct Game {
     pub daytime: Option<f32>,
     /// Machines' animation clocks (see `machines`).
     machines: crate::machines::MachineClocks,
+    /// Belt lanes and their items, simulated from the bridge's `bs` messages.
+    pub belt_sim: BeltSim,
+    /// Inserter hands, replayed from the bridge's `ie` events.
+    pub hands: Hands,
+    /// The tick of the last `hands:` debug line.
+    hand_log_tick: u64,
+    /// The belt simulation's items in view, rebuilt each frame (see `scene`).
+    item_scratch: Vec<crate::belt_sim::DrawnItem>,
+    /// Machine smoke, simulated from the working machines' emitters (see `smoke`).
+    smoke: Smoke,
+    /// The smoke emitters of this frame's working machines (rebuilt each frame).
+    emitters: Vec<Emitter>,
+    /// The puffs to draw this frame (rebuilt each frame).
+    puff_scratch: Vec<DrawnPuff>,
 }
 
 impl Game {
@@ -83,6 +101,13 @@ impl Game {
             oldest_applied: None,
             daytime: None,
             machines: Default::default(),
+            belt_sim: Default::default(),
+            hands: Default::default(),
+            hand_log_tick: 0,
+            item_scratch: Vec::new(),
+            smoke: Default::default(),
+            emitters: Vec::new(),
+            puff_scratch: Vec::new(),
         })
     }
 
@@ -126,6 +151,54 @@ impl Game {
                         }
                     }
                     self.world.apply(env.tick, &env.msg);
+                    match &env.msg {
+                        ServerMsg::Welcome(_) => {
+                            self.belt_sim = Default::default();
+                            self.hands = Default::default();
+                            self.smoke.clear();
+                        }
+                        ServerMsg::BeltSim(b) => {
+                            apply_belt_sim(&mut self.belt_sim, b);
+                            if !b.meta.is_empty() {
+                                log::debug!("bs: {} lanes", self.belt_sim.lane_count());
+                            }
+                        }
+                        ServerMsg::HandEvents(list) => {
+                            if !list.is_empty() {
+                                let picks = list.iter().filter(|e| e.kind == 1).count();
+                                log::debug!("ie: {} events, {picks} picks, {} arms", list.len(), self.hands.len());
+                            }
+                            for e in list {
+                                let event = Event {
+                                    kind: e.kind,
+                                    tick: e.tick,
+                                    a: e.a,
+                                    b: e.b,
+                                    c: e.c,
+                                    hand: [e.hand[0] as f64 / 256.0, e.hand[1] as f64 / 256.0],
+                                    belt: e.belt,
+                                };
+                                let new = self.hands.apply(e.unit, &event);
+                                match e.kind {
+                                    // A pick from a belt takes the item off it (once: the bridge repeats events).
+                                    1 if new && e.belt != 0 => {
+                                        self.belt_sim.take_item(e.belt, e.b as u32, event.hand);
+                                    }
+                                    // An item an inserter put on a belt (`ho`): a the lane, b its line
+                                    // position, c its id, hand x the item, hand y the stack size.
+                                    6 => self.belt_sim.put_item(
+                                        e.a,
+                                        e.b as i32,
+                                        e.c as u64,
+                                        e.hand[0] as u32,
+                                        e.hand[1] as u8,
+                                    ),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                     if let ServerMsg::Speeds(l) = &env.msg {
                         log::debug!("u.sp: {} crafting speeds {:?}", l.len(), &l[..l.len().min(8)]);
                     }
@@ -281,6 +354,15 @@ impl Game {
     ) -> (&[SpriteInstance], &[BoxInstance], Lighting) {
         self.boxes.clear();
         self.sorted.clear();
+        // The belt simulation runs at the animation clock; the lanes it asks to be read again go to
+        // the bridge.
+        let (tick, _) = belt_time(ticks);
+        self.belt_sim.advance_to(tick);
+        let keys = self.belt_sim.take_rereads();
+        if !keys.is_empty() {
+            log::debug!("bre: {} lanes to read again", keys.len());
+            self.conn.send(Command::Reread { keys });
+        }
         // The time of day, and how the frame is lit: with the night table's weight once the renderer
         // has the table, else greyed by the darkness.
         let (daytime, darkness) = lighting::sky_now(&self.world, self.daytime);
@@ -369,7 +451,42 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
-        // Transport belts' animation rate and frame count, by prototype.
+        // Entities' smoke sources, by prototype (the emitters are rebuilt each frame).
+        // Smoke sources by prototype. A source's `frequency` is puffs per `SMOKE_CYCLE_TICKS`
+        // (measured in the game: a stone furnace, 5, puffs every 21 ticks, a steel furnace, 10,
+        // every 10.6, a boiler, 15, every 7).
+        let smoke_sources: HashMap<u32, Vec<SmokeSource>> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.entity_protos
+                    .iter()
+                    .filter_map(|(&id, p)| {
+                        let sources = db.entity_smoke.get(&p.name)?.clone();
+                        Some((id, sources))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.emitters.clear();
+        // Radars' dish speeds (turns per tick), by prototype.
+        let radar_speeds: HashMap<u32, f32> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.entity_protos
+                    .iter()
+                    .filter_map(|(&id, p)| {
+                        let speed = db.entities.get(&p.name)?.rotation_speed?;
+                        Some((id, speed))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Belts' animation rate and frame count, by prototype: transport belts, and the belts under
+        // splitters, undergrounds and loaders.
         let belt_rates: HashMap<u32, (f32, u32)> = self
             .graphics
             .as_ref()
@@ -377,18 +494,87 @@ impl Game {
             .map(|db| {
                 w.entity_protos
                     .iter()
-                    .filter(|(_, p)| p.kind == "transport-belt")
                     .filter_map(|(&id, p)| {
                         let g = db.entities.get(&p.name)?;
-                        Some((id, (g.belt_frames_per_tick?, g.belt_frame_count)))
+                        let rate = match &g.belt_under {
+                            Some(under) => (under.frames_per_tick, under.frame_count),
+                            None if p.kind == "transport-belt" => (g.belt_frames_per_tick?, g.belt_frame_count),
+                            None => return None,
+                        };
+                        Some((id, rate))
                     })
                     .collect()
             })
             .unwrap_or_default();
+        // Module items' looks by item id, for the machines' slots (a slot names its module by id).
+        let module_items: HashMap<u32, ModuleLook> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.item_protos.iter().filter_map(|(&id, name)| Some((id, db.items.get(name)?.module.clone()?))).collect()
+            })
+            .unwrap_or_default();
+        // Inserters' arm pictures and reach, by prototype (their hands are drawn from the events).
+        // Debug counts of inserter hands this frame: drawn, with a replayed hand, holding something.
+        let mut hand_counts = [0usize; 3];
+        let arms: HashMap<u32, InserterArm> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.entity_protos
+                    .iter()
+                    .filter(|(_, p)| p.kind == "inserter")
+                    .filter_map(|(&id, p)| Some((id, db.entities.get(&p.name)?.inserter.clone()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // One machine's module looks, filled per entity (cleared each time, so it's reused).
+        let mut slot_looks: Vec<Option<ModuleLook>> = Vec::new();
         let belts = &self.belts;
+        let hands = &self.hands;
         let machines = &mut self.machines;
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
+        // Decoratives in reach, at their tiles: they are on the ground pass (their render layer).
+        if let Some(g) = graphics.as_mut() {
+            for cy in lo.y as i32..=hi.y as i32 {
+                for cx in lo.x as i32..=hi.x as i32 {
+                    let Some(list) = w.decoratives.get(&(cx, cy)) else { continue };
+                    for d in list {
+                        let Some(name) = w.decorative_protos.get(&d.id).map(String::as_str) else { continue };
+                        let tx = i64::from(cx) * i64::from(CHUNK_SIZE) + i64::from(d.x);
+                        let ty = i64::from(cy) * i64::from(CHUNK_SIZE) + i64::from(d.y);
+                        let (x, y, variation) = decorative_spot(tx, ty);
+                        let placed = Placed {
+                            name,
+                            x,
+                            y,
+                            dir16: 0,
+                            variation,
+                            tree_colour: None,
+                            amount: None,
+                            belt_output: false,
+                            splitter: false,
+                            underground: false,
+                            belt: BeltShape::Straight,
+                            frame: 0,
+                            lit: None,
+                            machine: None,
+                            status: None,
+                            modules: &[],
+                            orientation: None,
+                            hand: None,
+                            held_item: None,
+                        };
+                        g.place(&placed, &mut self.sorted);
+                    }
+                }
+            }
+        }
         // `unit`: the entity's unit number, for its state (0 for movers and the player).
+        // `status` and `modules`: the bridge's machine status and the modules in its slots (None and
+        // none for movers and the player).
         let mut draw = |proto: u32,
                         unit: u64,
                         x: i64,
@@ -396,11 +582,47 @@ impl Game {
                         dir16: u8,
                         lit: Option<LitLamp>,
                         machine: Option<MachineLook>,
+                        status: Option<u8>,
+                        modules: &[Option<ModuleLook>],
+                        hand: Option<HandLook>,
+                        held_item: Option<&str>,
+                        looks: EntityLooks,
                         boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
-            let variation = position_variation(x, y);
-            let mut placed =
-                Placed { name: &p.name, x, y, dir16, variation, belt: BeltShape::Straight, frame: 0, lit, machine };
+            let variation = looks.variation.unwrap_or_else(|| position_variation(x, y));
+            // A working radar's dish turns with its work; idle, it keeps the north picture.
+            let orientation = match (radar_speeds.get(&proto), machine) {
+                (Some(&speed), Some(m)) if m.working() => Some(radar_orientation(m.ticks, speed)),
+                _ => None,
+            };
+            let mut placed = Placed {
+                name: &p.name,
+                x,
+                y,
+                dir16,
+                variation,
+                tree_colour: looks.tree_colour,
+                amount: looks.amount,
+                belt_output: looks.belt_output,
+                splitter: p.kind == "splitter",
+                underground: p.kind == "underground-belt",
+                belt: BeltShape::Straight,
+                frame: 0,
+                lit,
+                machine,
+                status,
+                modules,
+                orientation,
+                hand,
+                held_item,
+            };
+            // Belts animate by the game tick, so every belt of a type is in step; a switched-off belt
+            // (state 5) stands still. The caps below take the same frame.
+            if let Some(&(rate, count)) = belt_rates.get(&proto)
+                && w.states.get(&unit) != Some(&5)
+            {
+                placed.frame = ((ticks * rate as f64).floor() as i64).rem_euclid(count as i64) as u32;
+            }
             let mut caps = [None, None];
             if p.kind == "transport-belt" {
                 // A belt has no variations: one cache entry per piece and frame, not per tile.
@@ -408,13 +630,6 @@ impl Game {
                 let dir = crate::belts::dir4(dir16);
                 let pieces = belts.pieces((x.div_euclid(256), y.div_euclid(256)), dir);
                 placed.belt = pieces.shape;
-                // Belts animate by the game tick, so every belt of a type is in step; a switched-off
-                // belt (state 5) stands still. The caps below take the same frame.
-                if let Some(&(rate, count)) = belt_rates.get(&proto)
-                    && w.states.get(&unit) != Some(&5)
-                {
-                    placed.frame = ((ticks * rate as f64).floor() as i64).rem_euclid(count as i64) as u32;
-                }
                 let (sx, sy) = [(0, -256), (256, 0), (0, 256), (-256, 0)][dir as usize];
                 // The caps sit at the edge of their frames next to the belt: the start cap on the
                 // tile behind, the end cap on the tile ahead. Both draw over every belt (their own
@@ -464,13 +679,73 @@ impl Game {
                         }
                         _ => None,
                     };
-                    draw(e.proto, e.unit, e.x, e.y, dir, lit, machine, &mut self.boxes);
+                    // The bridge's status, and the module looks in the machine's slots (0 or an unknown id:
+                    // an empty slot). Movers and the player have none.
+                    let (status, modules): (Option<u8>, &[Option<ModuleLook>]) = if e.unit == 0 {
+                        (None, &[])
+                    } else {
+                        let status = w.statuses.get(&e.unit).copied();
+                        match w.modules.get(&e.unit) {
+                            Some(ids) => {
+                                slot_looks.clear();
+                                slot_looks
+                                    .extend(ids.iter().map(|id| module_items.get(id).filter(|_| *id != 0).cloned()));
+                                (status, &slot_looks)
+                            }
+                            None => (status, &[]),
+                        }
+                    };
+                    // An inserter's hand, from the events replayed so far, and the item it holds.
+                    let (hand, held_item) = match arms.get(&e.proto) {
+                        Some(arm) if e.unit != 0 => {
+                            let spec = arm_spec([e.x as f64 / 256.0, e.y as f64 / 256.0], crate::belts::dir4(dir), arm);
+                            let hand = hands.hand(e.unit, &spec, ticks);
+                            let held = hand
+                                .and_then(|h| h.held)
+                                .and_then(|(id, _)| w.item_protos.get(&id))
+                                .map(String::as_str);
+                            hand_counts[0] += 1;
+                            hand_counts[1] += hand.is_some() as usize;
+                            hand_counts[2] += held.is_some() as usize;
+                            (hand, held)
+                        }
+                        _ => (None, None),
+                    };
+                    draw(
+                        e.proto,
+                        e.unit,
+                        e.x,
+                        e.y,
+                        dir,
+                        lit,
+                        machine,
+                        status,
+                        modules,
+                        hand,
+                        held_item,
+                        EntityLooks {
+                            variation: e.variation,
+                            tree_colour: e.tree_colour,
+                            belt_output: e.belt_output,
+                            amount: e.amount,
+                        },
+                        &mut self.boxes,
+                    );
+                    // A working machine's smoke sources puff from its position.
+                    if let Some(sources) = smoke_sources.get(&e.proto)
+                        && e.unit != 0
+                        && w.states.get(&e.unit).is_some_and(|&state| state != 0)
+                    {
+                        let pos = [e.x as f64 / 256.0, e.y as f64 / 256.0];
+                        let dir4 = crate::belts::dir4(dir) as usize;
+                        emitters_for(e.unit, pos, dir4, sources, &mut self.emitters);
+                    }
                 }
             }
         }
         for m in w.movers.values() {
             let dir16 = m.orientation.map_or(0, |o| ((o as f64 / 1000.0 * 16.0).round() as u32 % 16) as u8);
-            draw(m.proto, 0, m.x, m.y, dir16, None, None, &mut self.boxes);
+            draw(m.proto, 0, m.x, m.y, dir16, None, None, None, &[], None, None, EntityLooks::NONE, &mut self.boxes);
         }
         // The controlled character, from `me` (it isn't among the movers).
         if let Some((unit, [x, y])) = w.player
@@ -478,12 +753,72 @@ impl Game {
         {
             let (x, y) = ((x * 256.0).round() as i64, (y * 256.0).round() as i64);
             match w.entity_protos.iter().find(|(_, p)| p.kind == "character") {
-                Some((&proto, _)) => draw(proto, 0, x, y, w.player_dir, None, None, &mut self.boxes),
+                Some((&proto, _)) => draw(
+                    proto,
+                    0,
+                    x,
+                    y,
+                    w.player_dir,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    None,
+                    None,
+                    EntityLooks::NONE,
+                    &mut self.boxes,
+                ),
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
             }
         }
+        // Items on the belts, from the belt simulation at this frame's time. They're drawn after the
+        // player and before the wires, on the ground pass (under the buildings' shadows).
+        let (_, frac) = belt_time(ticks);
+        self.item_scratch.clear();
+        self.belt_sim.items(frac, &mut self.item_scratch);
+        if let Some(g) = graphics.as_mut() {
+            for item in &self.item_scratch {
+                let [x, y] = item.pos;
+                if (x - centre.x).abs() > half_extent.x + 1.0 || (y - centre.y).abs() > half_extent.y + 1.0 {
+                    continue;
+                }
+                let Some(name) = w.item_protos.get(&item.item) else { continue };
+                // A stack's items are drawn one above the other; each item's layers count up from its own key.
+                let row = (y * 256.0) as i64;
+                let column = (x * 256.0) as i64;
+                for (s, dy) in stack_offsets(item.stack).enumerate() {
+                    let key = (0, RenderLayer::Item, row, column, s as u16 * 8);
+                    let variation = (item.uid % 16) as u32;
+                    g.place_item(name, variation, (x, y + dy), key, &mut self.sorted);
+                }
+            }
+        }
+        if hand_counts[0] > 0 && w.tick >= self.hand_log_tick + 60 {
+            self.hand_log_tick = w.tick;
+            log::debug!(
+                "hands: {} inserters in view, {} replayed, {} holding (tick {}, at {ticks:.1})",
+                hand_counts[0],
+                hand_counts[1],
+                hand_counts[2],
+                w.tick
+            );
+        }
         // Clocks not looked at for a while belong to machines that are gone (or out of view).
         machines.forget_older(ticks - 600.0);
+        // The smoke simulation runs at the animation clock, like the belts; its puffs are drawn after
+        // the entities (the database is read first, then the graphics are borrowed).
+        if let Some(g) = graphics.as_mut() {
+            self.puff_scratch.clear();
+            let (t, frac) = belt_time(ticks);
+            if let Some(db) = g.db.as_ref() {
+                // The surface's wind from the bridge (none yet: still air).
+                let (speed, orientation) = w.wind.unwrap_or((0.0, 0.0));
+                self.smoke.set_wind(speed as f64, orientation as f64);
+                self.smoke.advance_to(t, &self.emitters, &db.smokes);
+                self.smoke.puffs(frac, &db.smokes, &mut self.puff_scratch);
+            }
+            g.place_smoke(&self.puff_scratch, &mut self.sorted);
+        }
         if let Some(g) = self.graphics.as_mut() {
             let wire_ends: Vec<WireEnds> =
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
@@ -494,6 +829,122 @@ impl Game {
         self.sprites.clear();
         self.sprites.extend(self.sorted.iter().map(|(_, s)| *s));
         (&self.sprites, &self.boxes, lighting)
+    }
+}
+
+/// What the bridge says about one entity's picture: its variation, tree colour, underground belt
+/// end and resource amount (see `Entity`). Movers and the player have none.
+#[derive(Clone, Copy)]
+struct EntityLooks {
+    variation: Option<u32>,
+    tree_colour: Option<u32>,
+    belt_output: bool,
+    amount: Option<u32>,
+}
+
+impl EntityLooks {
+    const NONE: Self = Self { variation: None, tree_colour: None, belt_output: false, amount: None };
+}
+
+/// An inserter's swing spec on the map: its base, and its pickup and drop points turned by its
+/// direction (`dir4`, 0 north .. 3 west), as the arm drawing turns the pickup point.
+fn arm_spec(pos: [f64; 2], dir4: u8, arm: &InserterArm) -> ArmSpec {
+    let turned = |[x, y]: [f32; 2]| {
+        let (x, y) = (x as f64, y as f64);
+        let (x, y) = match dir4 {
+            0 => (x, y),
+            1 => (-y, x),
+            2 => (-x, -y),
+            _ => (y, -x),
+        };
+        [pos[0] + x, pos[1] + y]
+    };
+    ArmSpec {
+        base: pos,
+        pickup: turned(arm.pickup),
+        drop: turned(arm.drop),
+        rotation_speed: arm.rotation_speed as f64,
+        extension_speed: arm.extension_speed as f64,
+    }
+}
+
+/// The belt simulation's tick for animation time `ticks`, and how far between its previous tick
+/// and it the frame is (for `BeltSim::items`): the state after tick `floor(ticks) + 1`, `frac` of
+/// the way from the tick before.
+pub fn belt_time(ticks: f64) -> (u64, f64) {
+    (ticks.floor().max(0.0) as u64 + 1, ticks - ticks.floor())
+}
+
+/// An entity's smoke emitters: one per smoke source, at its position for the entity's direction.
+/// Each source's id is its entity's unit times 8 plus its index, so it is stable between frames.
+fn emitters_for(unit: u64, pos: [f64; 2], dir4: usize, sources: &[SmokeSource], out: &mut Vec<Emitter>) {
+    for (i, src) in sources.iter().take(8).enumerate() {
+        let offset = src.positions[dir4];
+        out.push(Emitter {
+            id: unit * 8 + i as u64,
+            at: [pos[0] + offset[0] as f64, pos[1] + offset[1] as f64],
+            smoke: Arc::clone(&src.name),
+            frequency: src.frequency as f64,
+            deviation: src.deviation.map(|d| d as f64),
+            vertical_speed: src.vertical_speed as f64,
+            vertical_speed_deviation: src.vertical_speed_deviation as f64,
+            vertical_slowdown: src.vertical_slowdown as f64,
+            frame_deviation: src.frame_deviation as f64,
+            height: src.height as f64,
+        });
+    }
+}
+
+/// A radar's orientation after `ticks` of work at `speed` turns per tick, in 1/65536 turns, in
+/// steps of 1/64 turn (the radar's pictures). The small offset keeps a step from being lost to
+/// rounding in `speed`'s f32.
+fn radar_orientation(ticks: f64, speed: f32) -> u16 {
+    let k = ((ticks * speed as f64).rem_euclid(1.0) * 64.0 + 1e-3).floor() as u16 % 64;
+    k * 1024
+}
+
+/// Applies one `bs` message to the belt simulation: shapes first, then the removals, switches,
+/// reads, walls and drift checks, then holds, splitter hints and packed checks.
+fn apply_belt_sim(sim: &mut BeltSim, b: &BeltSimMsg) {
+    for m in &b.meta {
+        sim.set_shape(LaneShape {
+            key: m.key,
+            kind: m.kind,
+            length: m.length,
+            step: m.step,
+            points: m.points,
+            extra: m.extra,
+            next: m.next,
+        });
+    }
+    for &key in &b.dropped {
+        sim.remove(key);
+    }
+    for &(unit, off) in &b.switched {
+        sim.set_off(unit, off);
+    }
+    for r in &b.reads {
+        let items: Vec<(u64, u32, i32, u8)> = r.items.iter().map(|i| (i.uid, i.item, i.pos, i.stack)).collect();
+        sim.set_items(r.key, r.tick, &items);
+    }
+    for w in &b.walls {
+        sim.set_wall(w.key, w.tick, w.uid, w.pos);
+    }
+    for c in &b.checks {
+        sim.check(c.key, c.tick, Summary { count: c.count, front: c.front, back: c.back });
+    }
+    // After the reads, so a hold isn't cleared by a read in the same message.
+    for &(key, _) in &b.holds {
+        sim.set_hold(key);
+    }
+    for h in &b.hints {
+        sim.hint(h.unit, h.side, h.tick, h.out);
+    }
+    // A packed lane's ids belong with its drift check in the same message, read on that check's tick.
+    for &(key, front, back) in &b.packed {
+        if let Some(c) = b.checks.iter().find(|c| c.key == key) {
+            sim.check_packed(key, c.tick, front, back);
+        }
     }
 }
 
@@ -522,4 +973,128 @@ fn make_box(x: i64, y: i64, sel: [f32; 4], colour: [f32; 4]) -> BoxInstance {
 fn srgb_to_linear(c: u8) -> f32 {
     let c = c as f32 / 255.0;
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Where a decorative on tile (`tx`, `ty`) is drawn (1/256 tiles, the tile's centre moved up to
+/// 0.3 tiles each way) and its picture variation (0..60), stable per tile.
+fn decorative_spot(tx: i64, ty: i64) -> (i64, i64, u32) {
+    let h = position_variation(tx, ty);
+    // One byte of the hash per axis, from -128 to 127, scaled to about -77..77 (0.3 of a tile).
+    let jx = ((h & 0xff) as i64 - 128) * 77 / 128;
+    let jy = (((h >> 8) & 0xff) as i64 - 128) * 77 / 128;
+    (tx * 256 + 128 + jx, ty * 256 + 128 + jy, (h >> 16) % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use unleashed_assets::{Layer, LayerKind, SpriteRect};
+
+    use super::*;
+
+    #[test]
+    fn radar_turns_in_steps_of_a_64th() {
+        assert_eq!(radar_orientation(0.0, 0.01), 0);
+        assert_eq!(radar_orientation(25.0, 0.01), 16 * 1024);
+        assert_eq!(radar_orientation(150.0, 0.01), 32 * 1024);
+        // Whole turns wrap round to the north picture.
+        assert_eq!(radar_orientation(6400.0, 0.01), 0);
+    }
+
+    #[test]
+    fn belt_time_is_the_tick_after_with_the_fraction() {
+        assert_eq!(belt_time(1000.25), (1001, 0.25));
+        assert_eq!(belt_time(0.0), (1, 0.0));
+    }
+
+    fn source(name: &str, frequency: f32) -> SmokeSource {
+        SmokeSource {
+            name: Arc::from(name),
+            frequency,
+            positions: [[1.0, 2.0], [-2.0, 1.0], [-1.0, -2.0], [2.0, -1.0]],
+            deviation: [0.1, 0.2],
+            vertical_speed: 0.05,
+            vertical_speed_deviation: 0.01,
+            vertical_slowdown: 0.9,
+            frame_deviation: 3.0,
+            height: 0.5,
+        }
+    }
+
+    #[test]
+    fn an_emitter_sits_at_the_entity_plus_the_source_position_for_its_direction() {
+        let mut out = Vec::new();
+        emitters_for(7, [10.0, 10.0], 1, &[source("smoke", 4.0)], &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, 56);
+        assert_eq!(out[0].at, [8.0, 11.0]);
+        assert_eq!(&*out[0].smoke, "smoke");
+        assert_eq!(out[0].frequency, 4.0);
+        assert_eq!(out[0].deviation, [0.1f32 as f64, 0.2f32 as f64]);
+        assert_eq!(out[0].height, 0.5);
+    }
+
+    #[test]
+    fn each_source_of_an_entity_gets_its_own_id() {
+        let mut out = Vec::new();
+        emitters_for(7, [0.0, 0.0], 0, &[source("a", 1.0), source("b", 1.0)], &mut out);
+        let ids: Vec<u64> = out.iter().map(|e| e.id).collect();
+        assert_eq!(ids, [56, 57]);
+        assert_eq!(out[1].at, [1.0, 2.0]);
+    }
+
+    #[test]
+    fn decorative_spot_is_near_the_tile_centre_and_stable() {
+        // 1000 tiles, spread over negative and positive coordinates.
+        for i in 0..1000i64 {
+            let (cx, cy) = (i * 37 % 211 - 100, i * 53 % 197 - 90);
+            let (x, y, variation) = decorative_spot(cx, cy);
+            let (centre_x, centre_y) = (cx * 256 + 128, cy * 256 + 128);
+            assert!((x - centre_x).abs() <= 77, "x {x} off the centre of tile {cx}");
+            assert!((y - centre_y).abs() <= 77, "y {y} off the centre of tile {cy}");
+            assert!(variation < 60);
+            assert_eq!(decorative_spot(cx, cy), (x, y, variation));
+        }
+    }
+
+    fn arm(pickup: [f32; 2], drop: [f32; 2]) -> InserterArm {
+        let layer = Layer {
+            rect: SpriteRect { file: "__base__/x.png".into(), x: 0, y: 0, w: 32, h: 32 },
+            scale: 1.0,
+            shift: [0.0, 0.0],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            render_layer: None,
+            anim: None,
+        };
+        InserterArm {
+            hand_base: layer.clone(),
+            hand_open: layer.clone(),
+            hand_closed: layer,
+            hand_base_shadow: None,
+            hand_open_shadow: None,
+            hand_closed_shadow: None,
+            pickup,
+            drop,
+            rotation_speed: 0.02,
+            extension_speed: 0.04,
+        }
+    }
+
+    #[test]
+    fn arm_spec_turns_the_pickup_and_drop_by_direction() {
+        let spec = arm_spec([10.0, 10.0], 1, &arm([0.0, -1.0], [0.0, 1.2]));
+        assert_eq!(spec.base, [10.0, 10.0]);
+        assert!((spec.pickup[0] - 11.0).abs() < 1e-6 && (spec.pickup[1] - 10.0).abs() < 1e-6);
+        assert!((spec.drop[0] - 8.8).abs() < 1e-6 && (spec.drop[1] - 10.0).abs() < 1e-6);
+        assert!((spec.rotation_speed - 0.02).abs() < 1e-6);
+        assert!((spec.extension_speed - 0.04).abs() < 1e-6);
+        // North-facing keeps the points; south turns them round.
+        let north = arm_spec([0.0, 0.0], 0, &arm([0.0, -1.0], [0.0, 1.0]));
+        assert_eq!((north.pickup, north.drop), ([0.0, -1.0], [0.0, 1.0]));
+        let south = arm_spec([0.0, 0.0], 2, &arm([0.0, -1.0], [0.0, 1.0]));
+        assert_eq!((south.pickup, south.drop), ([0.0, 1.0], [0.0, -1.0]));
+    }
 }

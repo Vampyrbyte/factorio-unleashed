@@ -3,13 +3,16 @@
 //! Phase 0: a Wayland window with display settings and a free camera; the live game from the
 //! bridge, drawn as tiles and entity boxes in their map colours (sprites come next).
 
+mod belt_sim;
 mod belts;
 mod camera;
 mod game;
 mod graphics;
+mod inserters;
 mod lighting;
 mod machines;
 mod offscreen;
+mod smoke;
 mod stats;
 mod terrain;
 mod wires;
@@ -29,7 +32,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use camera::Camera;
 use game::Game;
-use stats::FrameStats;
+use stats::{FrameLog, FrameStats};
 
 const USAGE: &str = "\
 Usage: unleashed [options]
@@ -40,6 +43,8 @@ Usage: unleashed [options]
   --frame-latency N         Frames the GPU may queue ahead of the display (default 2)
   --zoom Z                  Start at zoom Z (1 = Factorio's default, 32 pixels per tile)
   --auto-pan PX_PER_SEC     Pan east at a constant speed (for judging smoothness)
+  --stats-csv PATH          Write one CSV row per presented frame (timing, camera step) to PATH
+  --exit-after SECONDS      Quit cleanly that long after the first frame is drawn (for tests)
   --bridge PORT             The bridge's UDP port (Factorio's --enable-lua-udp; default 34200)
   --offline                 Don't connect to the bridge (test grid only)
   --factorio PATH           The Factorio install whose graphics to use (default ~/factorio)
@@ -63,6 +68,10 @@ struct Options {
     present_mode: PresentMode,
     frame_latency: u32,
     auto_pan_px: f64,
+    /// `--stats-csv`: the per-frame log's file.
+    stats_csv: Option<std::path::PathBuf>,
+    /// `--exit-after`: quit this many seconds after the first frame.
+    exit_after: Option<f64>,
     zoom: f64,
     bridge_port: u16,
     offline: bool,
@@ -83,6 +92,8 @@ fn parse_args() -> Result<Options> {
         present_mode: PresentMode::Fifo,
         frame_latency: 2,
         auto_pan_px: 0.0,
+        stats_csv: None,
+        exit_after: None,
         zoom: 1.0,
         bridge_port: unleashed_protocol::DEFAULT_BRIDGE_PORT,
         offline: false,
@@ -111,6 +122,14 @@ fn parse_args() -> Result<Options> {
             "--auto-pan" => {
                 let Some(v) = args.next() else { bail!("--auto-pan needs a value") };
                 opts.auto_pan_px = v.parse()?;
+            }
+            "--stats-csv" => {
+                let Some(v) = args.next() else { bail!("--stats-csv needs a path") };
+                opts.stats_csv = Some(v.into());
+            }
+            "--exit-after" => {
+                let Some(v) = args.next() else { bail!("--exit-after needs seconds") };
+                opts.exit_after = Some(v.parse()?);
             }
             "--offline" => opts.offline = true,
             "--zoom" => {
@@ -197,6 +216,8 @@ struct App {
     renderer: Option<Renderer>,
     camera: Camera,
     stats: FrameStats,
+    /// `--stats-csv`'s per-frame log, once the window is up.
+    frame_log: Option<FrameLog>,
     last_tick: Instant,
     modifiers: ModifiersState,
     cursor: DVec2,
@@ -224,6 +245,7 @@ impl App {
             renderer: None,
             camera,
             stats: FrameStats::new(),
+            frame_log: None,
             last_tick: Instant::now(),
             modifiers: ModifiersState::empty(),
             cursor: DVec2::ZERO,
@@ -248,6 +270,10 @@ impl App {
             }
             event_loop.exit();
             return Ok(());
+        }
+
+        if let Some(path) = &self.opts.stats_csv {
+            self.frame_log = Some(FrameLog::create(path)?);
         }
 
         let mut attrs = Window::default_attributes().with_title("Factorio Unleashed");
@@ -328,6 +354,14 @@ impl App {
         }
     }
 
+    /// Whether `--exit-after` has passed, `now` being after the first frame was presented.
+    fn exit_due(&self, now: Instant) -> bool {
+        match (self.opts.exit_after, self.stats.first_presented()) {
+            (Some(limit), Some(t0)) => (now - t0).as_secs_f64() >= limit,
+            _ => false,
+        }
+    }
+
     fn redraw(&mut self) -> Result<()> {
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
         // Wait for an image first, then gather the newest state: less latency than the other
@@ -388,17 +422,27 @@ impl App {
         let mut view = self.camera.view(viewport);
         view.ticks = ticks;
         let zoom = self.camera.zoom();
+        // The camera's step this frame, if measured (not on the first frame or after a zoom).
+        let mut step = None;
         if let Some((raw, snapped, z)) = self.last_view
             && z == zoom
         {
             let ppt = view.pixels_per_tile;
-            self.stats.camera_step((self.camera.centre - raw).length() * ppt, (view.centre - snapped).length() * ppt);
+            let measured = ((self.camera.centre - raw).length() * ppt, (view.centre - snapped).length() * ppt);
+            self.stats.camera_step(measured.0, measured.1);
+            step = Some(measured);
         }
         self.last_view = Some((self.camera.centre, view.centre, zoom));
         renderer.set_lighting(lighting);
         renderer.draw(frame, &view, sprites, boxes);
         let submitted = Instant::now();
-        self.stats.presented(submitted);
+        let interval = self.stats.presented(submitted);
+        if let Some(log) = self.frame_log.as_mut() {
+            let t0 = self.stats.first_presented().unwrap_or(submitted);
+            let (raw, snapped) = step.unwrap_or((0.0, 0.0));
+            let skipped = self.stats.take_skipped_row();
+            log.row((submitted - t0).as_secs_f64() * 1000.0, interval * 1000.0, raw, snapped, skipped);
+        }
         if let Some(received) = applied {
             self.stats.net_applied(received, submitted);
         }
@@ -472,6 +516,8 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.redraw() {
                     self.error = Some(e);
+                    event_loop.exit();
+                } else if self.exit_due(Instant::now()) {
                     event_loop.exit();
                 }
             }

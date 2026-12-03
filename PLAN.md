@@ -651,9 +651,74 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     (`look.py`) is still to do: offscreen captures draw one frame.
   - The sprite atlas grows to 4 pages of 4096x4096 for the machines scene.
 
-**Next:**
-1. The rest of Phase 1: pan-smoothness checks (see the harness), smoke and particles, beacon module
-   visuals, additive layers by day. Decoratives later (nice to have).
+- **Phase 1, the rest (2026-12-03)** (`.claude/briefs/phase1-rest.md`, branch `phase1`; plan below),
+  checked with `harness.py` (no case moved by more than 0.5; new: `logistics` 10.6, `machines` 10.6,
+  `steam-engine` 8.0-8.2, no baselines yet):
+  - **Protocol:** the client decodes `iprotos`, `dprotos`, `dec`, `ie`, `bs`, `u.ss`, `u.md`; its hello
+    asks for decoratives (`dc`, `dd` 96), the belt simulation (`bs`) and inserter events (`ie`); it sends
+    `bre` re-reads. The bridge gained `u.ss` (machine statuses, 9 codes) and `u.md` (modules by slot).
+  - **Belts:** the client simulates lanes itself (`app/src/belt_sim.rs`): items move by the belt rules,
+    hand on by `next` or by geometry (side-loading too), hold at walls of lanes leading out, cross
+    splitters (input/output priority, filter, alternating, hints), and are re-read when a drift check
+    disagrees (about 5 re-reads per 40 s in the `logistics` scene). Items are drawn from it (icons 0.5
+    tile, `pictures` at half scale: sizes match the game), on the ground pass under shadows; none on an
+    underground's hidden lines.
+  - **Inserters:** hands replayed from `ie` events round the base at the prototype's speeds, with the
+    closed hand and the held item.
+  - **Decoratives** at their tiles with a stable variation and jitter; **radar** dishes turn while
+    working; **module visualisations** in beacon and machine slots; **status lights** take the bridge's
+    status colour; **additive layers** are drawn by day (premultiplied blending, alpha 0).
+  - **Machine smoke:** burner and generator smoke sources emit `trivial-smoke` puffs (`app/src/smoke.rs`),
+    rising straight up, light grey (smoke colours are premultiplied).
+  - **Checks:** `tools/capture/pan.py` (frame intervals and camera steps while auto-panning; passes
+    offline at 60 Hz); the capture mod's `logistics` scene. The offscreen view settles with a 2% sprite
+    wobble (moving items).
+  - **Fixes after the user's live check (wave 4):** underground belts (exit pictures, a belt under them,
+    hoods over items), splitters (top patch, belts under both halves, structure over items), each item
+    on one lane only (re-reads move it), inserters' picks take items off belts and their drops (`ho`)
+    put them on, inserter arms bend at an elbow (two fixed-length segments), smoke drifts with the
+    bridge's wind (`u.wd`) slowing by `movement_slow_down_factor` and `frequency` puffs per 106 ticks
+    (measured), trees and rocks take the game's variation and colour index (`extra.tv`,
+    `extra.tc`). `harness.py` after it: `belts` 15.20 -> 7.88, `natural` 16.67 -> 14.01, `inserters`
+    15.33 -> 15.72 (arms in a different phase), the rest unchanged.
+  - Known differences: tree leaves are tinted by plain multiplying (the game's tree shader blends its
+    light tints differently: ours come out bluer and less red); ore under the machines scene's drills is
+    sparser; the steam-engine case was once drawn at night late in a long harness session (not
+    reproduced); additive glow may be brighter at night; belts and the radar flicker while their frames
+    load (left as is).
+
+## Phase 1: the rest (planned 2026-12-03)
+
+Briefs: `.claude/briefs/phase1-rest.md`, on branch `phase1`. Everything below is in scope (chosen with
+the user): decoratives, items on belts, live inserter hands, machine smoke, additive layers by day,
+module visuals and status lights, radar rotation, and a pan-smoothness check.
+
+**Decisions:**
+- **Belt items from the client's own simulation** (`bs`): lanes and items as the bridge reads them,
+  moved on tick by tick by the belt rules, re-read when a drift check disagrees (`bre`). Not `bi`
+  positions.
+- **Inserter hands replayed from events** (`ie`): each swing from its pick or drop tick at the
+  prototype's rotation and extension speeds, round the base. Not `ih` samples.
+- **Smoke v1 is machine smoke:** burner energy sources' and generators' `smoke`, with each
+  `trivial-smoke` prototype's parameters. No event particles (mining debris etc.).
+- **Machine statuses and modules** come from new bridge messages `u.ss` and `u.md`.
+- Decoratives at their tile, with a stable per-position variation and jitter (plausible, not the
+  game's own layout).
+
+**Tracks and waves:**
+
+| Track | Wave 1 (parallel) | Wave 2 | Wave 3 (drawing) |
+|---|---|---|---|
+| Protocol | P1: decode `iprotos`, `dprotos`, `dec`, `ie`, `bs`, `u.ss`, `u.md`; hello flags; `bre` | W1: the game takes them in | |
+| Belts | BS1: simulation core (lanes, joins, side-loading, walls, reads, drift checks) | BS2: splitters, holds, hints, stacks | BI1: items on belts |
+| Inserters | A2: swing data; IE1: hands from events | (W1) | IH1: hands and held items |
+| Items | A1: item pictures and icons, module looks | | (BI1, IH1) |
+| Decoratives | (scaffold: render layer) | (W1) | D1 |
+| Smoke | SM1: smoke data | SM2: simulation | SM3: drawing |
+| Machines | R1: additive layers by day; A3: module visuals, status colours; BR1 (bridge): `u.ss`, `u.md` | (W1) | MV1: modules, status lights; RD1: radar |
+| Checks | PS1: pan-smoothness tool; CS1: `logistics` capture scene | | tester runs |
+
+Wave 2 and 3 briefs are written once wave 1 is merged, against the merged code.
 
 ## Phases
 

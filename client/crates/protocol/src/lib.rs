@@ -23,6 +23,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_BRIDGE_PORT: u16 = 34200;
 /// Ports a client may bind (one per client on the machine).
 pub const CLIENT_PORTS: std::ops::RangeInclusive<u16> = 34201..=34208;
+/// How far from the player, in tiles, the bridge sends decoratives (`dd` in hello).
+pub const DECORATIVE_DISTANCE: u32 = 96;
+/// Most chunk keys in one `bre` message.
+const REREAD_BATCH: usize = 512;
 
 const HELLO_EVERY: Duration = Duration::from_secs(1);
 /// How long a reliable gap may stay open after a `nack` before falling back to `resync`.
@@ -48,6 +52,9 @@ pub enum Command {
     Subscribe { centre: (i32, i32), radius: u32 },
     /// Centre (tiles) and radius (tiles) for movers and machine states.
     Focus { x: f64, y: f64, radius: f64 },
+    /// Ask the bridge to read these belt lanes again (`bre`), when a drift check disagrees.
+    /// Not resent after a new session: the lanes it names belong to the old one.
+    Reread { keys: Vec<i64> },
 }
 
 pub struct Connection {
@@ -200,6 +207,7 @@ impl Session {
         if self.binary {
             m["bin"] = json!(binary::WIRE_VERSION);
         }
+        hello_fields(&mut m);
         m
     }
 
@@ -210,22 +218,25 @@ impl Session {
     }
 
     fn command(&mut self, c: Command) {
-        let msg = match c {
+        let msgs = match c {
             Command::Subscribe { centre: (cx, cy), radius } => {
                 let r = radius as i32;
                 let rows: Vec<Value> = (cy - r..=cy + r).map(|row| json!([row, cx - r, 2 * r + 1])).collect();
                 let m = json!({"t": "sub", "o": [cx, cy], "r": radius, "w": rows});
                 self.last_sub = Some(m.clone());
-                m
+                vec![m]
             }
             Command::Focus { x, y, radius } => {
                 let m = json!({"t": "focus", "x": (x * FIXED_ONE).round() as i64, "y": (y * FIXED_ONE).round() as i64, "r": radius.round() as i64});
                 self.last_focus = Some(m.clone());
-                m
+                vec![m]
             }
+            Command::Reread { keys } => keys.chunks(REREAD_BATCH).map(|l| json!({"t": "bre", "l": l})).collect(),
         };
         if self.welcomed {
-            self.send(&msg);
+            for m in &msgs {
+                self.send(m);
+            }
         }
     }
 
@@ -318,5 +329,31 @@ impl Session {
 
     fn deliver(&self, env: Envelope) {
         let _ = self.events.send(NetEvent::Message(env));
+    }
+}
+
+/// The streams this client asks for in `hello`: decoratives, the belt simulation, inserter events
+/// and the items inserters have placed.
+fn hello_fields(m: &mut Value) {
+    m["dc"] = json!(1);
+    m["dd"] = json!(DECORATIVE_DISTANCE);
+    m["bs"] = json!(1);
+    m["ie"] = json!(1);
+    m["ho"] = json!(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hello_asks_for_the_new_streams() {
+        let mut m = json!({"t": "hello"});
+        hello_fields(&mut m);
+        assert_eq!(m["dc"], 1);
+        assert_eq!(m["dd"], 96);
+        assert_eq!(m["bs"], 1);
+        assert_eq!(m["ie"], 1);
+        assert_eq!(m["ho"], 1);
     }
 }

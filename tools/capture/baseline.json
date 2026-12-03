@@ -8,10 +8,10 @@
  },
  "cases": {
   "belts": {
-   "mae": 15.2,
-   "over8": 55.2,
-   "over32": 15.2,
-   "psnr": 19.95,
+   "mae": 14.73,
+   "over8": 54.56,
+   "over32": 14.33,
+   "psnr": 20.09,
    "tolerance": {
     "mae": 1.0,
     "over8": 1.5,
@@ -30,16 +30,34 @@
    "note": "has belts in view (see belts)"
   },
   "inserters": {
-   "mae": 15.33,
-   "over8": 60.76,
-   "over32": 14.59,
-   "psnr": 19.55
+   "mae": 12.48,
+   "over8": 59.16,
+   "over32": 10.78,
+   "psnr": 22.24
+  },
+  "logistics": {
+   "mae": 11.27,
+   "over8": 51.64,
+   "over32": 8.46,
+   "psnr": 22.77,
+   "tolerance": {
+    "mae": 1.0,
+    "over8": 1.5,
+    "over32": 1.5
+   },
+   "note": "belt items and inserter arms animate (see belts); two runs differed by MAE 0.19"
+  },
+  "machines": {
+   "mae": 10.43,
+   "over8": 50.41,
+   "over32": 7.29,
+   "psnr": 23.36
   },
   "natural": {
-   "mae": 16.67,
-   "over8": 68.55,
-   "over32": 21.57,
-   "psnr": 20.14
+   "mae": 13.78,
+   "over8": 65.7,
+   "over32": 15.16,
+   "psnr": 22.0
   },
   "open-water": {
    "mae": 5.05,

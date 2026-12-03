@@ -19,8 +19,13 @@ If something needs fixing, describe it and leave the fix to the caller.
   `cd client && cargo build --release` for `harness.py` (it uses `client/target/release/unleashed`),
   `cargo build` for `capture.py` (it uses `client/target/debug/unleashed`); `--client` overrides
   either. If the build fails, stop and report the errors.
-- The client needs a few GiB of free VRAM. Check `nvidia-smi` first; if a game or other
-  GPU-heavy app leaves too little, report it before running rather than failing every case.
+- The client needs a few GiB of free VRAM. Check `nvidia-smi` first. If another program leaves
+  too little, run Factorio on the llvmpipe software renderer, so only the client uses VRAM:
+  `export __GLX_VENDOR_LIBRARY_NAME=mesa LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe`
+  in the shell that runs capture.py / harness.py (they pass the environment to Factorio; the
+  client uses Vulkan and isn't affected). Factorio's log (`~/.cache/factorio-unleashed/capture/
+  write/factorio-current.log`) then says `llvmpipe`. Captures take about as long as on the GPU;
+  a swap-interval warning is harmless. If the client still runs out of memory, report it.
 - Only one capture run at a time: they share the Factorio instance, its UDP port and its
   display. Wrap every run in `flock ~/.cache/factorio-unleashed/capture.lock ...`.
 - Factorio must open on DP-2; capture.py checks this and restarts it if it lands elsewhere.

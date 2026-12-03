@@ -52,6 +52,9 @@ pub struct Layer {
     pub leaves: bool,
     /// An animated layer's frames; None for a single picture (then `rect` is all there is).
     pub anim: Option<Arc<LayerAnim>>,
+    /// The layer the picture is drawn in, when it's not the entity's own (a beacon's bottom is
+    /// `floor-mechanics`, under its module slots). None: the entity's render layer.
+    pub render_layer: Option<RenderLayer>,
 }
 
 /// An animated layer's frames, in the order they play (after `frame_sequence` and `run_mode`).
@@ -93,6 +96,15 @@ pub struct Selector {
     pub frame: u32,
     /// Transport belts: which piece (from the neighbours).
     pub belt: BeltShape,
+    /// Pictures with many directions (a radar's 64): the orientation in 1/65536 turns, used instead
+    /// of `dir16` when set.
+    pub orientation: Option<u16>,
+    /// Underground belts: the output (`direction_out`) picture rather than the entrance. The output
+    /// is drawn facing back along its belt, so its picture is the one for the opposite direction.
+    pub belt_output: bool,
+    /// Resources: the stage (see [`resource_stage`]), which picks the sheet's row. None for the
+    /// variation-only pick.
+    pub stage: Option<u32>,
 }
 
 /// A transport belt piece, as its neighbours make it.
@@ -141,6 +153,37 @@ fn belt_row(set: Option<&Value>, shape: BeltShape, dir: u32) -> u32 {
     n.max(1) - 1
 }
 
+/// The belt drawn under a splitter, underground belt or loader: its animation set's straight
+/// pieces, and how fast it runs.
+#[derive(Clone, Debug)]
+pub struct BeltUnder {
+    /// The prototype's `belt_animation_set`, which holds the rows by `*_index` keys.
+    set: Value,
+    /// Frames the animation advances per tick (`speed` x `animation_speed_coefficient`).
+    pub frames_per_tick: f32,
+    /// The animation's frame count (at least 1).
+    pub frame_count: u32,
+}
+
+impl BeltUnder {
+    /// Reads the belt from a prototype's `belt_animation_set`. `None` when it has none.
+    fn from_prototype(proto: &Value) -> Option<Self> {
+        let set = proto.get("belt_animation_set")?.clone();
+        let frame_count = frame_count(set.get("animation_set")?).max(1);
+        let speed = num(proto, "speed").unwrap_or(0.0);
+        let coefficient = num(proto, "animation_speed_coefficient").unwrap_or(1.0);
+        Some(Self { set, frames_per_tick: (speed * coefficient) as f32, frame_count })
+    }
+
+    /// The straight belt piece moving `dir16`, at `frame` (modulo the frame count). False if the
+    /// set has no such piece.
+    pub fn resolve(&self, dir16: u8, frame: u32, out: &mut Vec<Layer>) -> bool {
+        let Some(animation) = self.set.get("animation_set") else { return false };
+        let row = belt_row(Some(&self.set), BeltShape::Straight, dir4(dir16));
+        resolve_leaf(animation, LeafPick::Index(row * self.frame_count + frame % self.frame_count), out)
+    }
+}
+
 /// Where a prototype's pictures are, and how to choose among them.
 #[derive(Clone, Debug)]
 pub struct EntityGraphics {
@@ -155,9 +198,14 @@ pub struct EntityGraphics {
     pub belt_frames_per_tick: Option<f32>,
     /// Transport belts: their animation's frame count.
     pub belt_frame_count: u32,
+    /// The belt drawn under a splitter, underground belt or loader (any belt-like prototype with a
+    /// `belt_animation_set` other than a transport belt).
+    pub belt_under: Option<BeltUnder>,
     pub render_layer: RenderLayer,
     /// Trees: the colours their leaves are tinted with, one per tree (`colors`).
     pub colors: Vec<[f32; 4]>,
+    /// Resources: the amounts at which the picture changes stage, richest first (`stage_counts`).
+    pub stage_counts: Vec<u32>,
     /// Inserters: the arm and hand, drawn from the platform to the hand.
     pub inserter: Option<InserterArm>,
     /// The graphics set's working visualisations; the always-drawn ones are drawn idle too.
@@ -168,6 +216,8 @@ pub struct EntityGraphics {
     pub lamp: Option<crate::lighting::LampGraphics>,
     /// Machines: what their state changes (see `GraphicsDb::from_dump`).
     pub working: Option<Arc<crate::machines::WorkingGraphics>>,
+    /// Radars: turns per tick of the dish while working.
+    pub rotation_speed: Option<f32>,
 }
 
 /// An inserter's arm pictures (one layer each, shadows apart) and where its hand rests.
@@ -175,10 +225,19 @@ pub struct EntityGraphics {
 pub struct InserterArm {
     pub hand_base: Layer,
     pub hand_open: Layer,
+    /// The hand holding something (`hand_closed_picture`); the open hand's layer when the prototype has none.
+    pub hand_closed: Layer,
     pub hand_base_shadow: Option<Layer>,
     pub hand_open_shadow: Option<Layer>,
+    pub hand_closed_shadow: Option<Layer>,
     /// Where the hand picks up, for a north-facing inserter (tiles from its position).
     pub pickup: [f32; 2],
+    /// Where the hand drops, for a north-facing inserter (tiles from its position).
+    pub drop: [f32; 2],
+    /// Turns per tick.
+    pub rotation_speed: f32,
+    /// Tiles per tick.
+    pub extension_speed: f32,
 }
 
 impl InserterArm {
@@ -187,13 +246,22 @@ impl InserterArm {
             let mut out = Vec::new();
             proto.get(key).filter(|v| resolve_leaf(v, LeafPick::Index(0), &mut out)).and(out.into_iter().next())
         };
-        let pickup = proto.get("pickup_position")?.as_array()?;
+        let position = |key: &str| {
+            let p = proto.get(key)?.as_array()?;
+            Some([p.first()?.as_f64()? as f32, p.get(1)?.as_f64()? as f32])
+        };
+        let hand_open = layer("hand_open_picture")?;
         Some(Self {
             hand_base: layer("hand_base_picture")?,
-            hand_open: layer("hand_open_picture")?,
+            hand_closed: layer("hand_closed_picture").unwrap_or_else(|| hand_open.clone()),
+            hand_open,
             hand_base_shadow: layer("hand_base_shadow"),
             hand_open_shadow: layer("hand_open_shadow"),
-            pickup: [pickup.first()?.as_f64()? as f32, pickup.get(1)?.as_f64()? as f32],
+            hand_closed_shadow: layer("hand_closed_shadow"),
+            pickup: position("pickup_position")?,
+            drop: position("insert_position")?,
+            rotation_speed: num(proto, "rotation_speed").unwrap_or(0.01) as f32,
+            extension_speed: num(proto, "extension_speed").unwrap_or(0.03) as f32,
         })
     }
 }
@@ -203,10 +271,14 @@ impl InserterArm {
 pub enum RenderLayer {
     Decals,
     Resource,
+    /// Decoratives (grass, flowers, small rocks) and ground patches.
+    Decorative,
     Floor,
     TransportBelt,
     /// Belts' start and end caps: over every belt, so a cap shows on the belt it runs into.
     TransportBeltEndings,
+    /// Items on belts and on the ground.
+    Item,
     LowerObject,
     Object,
     HigherObject,
@@ -216,9 +288,11 @@ pub enum RenderLayer {
 }
 
 impl RenderLayer {
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         Some(match s {
-            "decals" | "decorative" | "ground-patch" => Self::Decals,
+            "decals" => Self::Decals,
+            "decorative" | "ground-patch" | "ground-patch-higher" | "ground-patch-higher2" => Self::Decorative,
+            "item" => Self::Item,
             "resource" => Self::Resource,
             "floor" | "floor-mechanics" => Self::Floor,
             "transport-belt" | "transport-belt-integration" => Self::TransportBelt,
@@ -236,8 +310,9 @@ impl RenderLayer {
     fn default_for(kind: &str) -> Self {
         match kind {
             "resource" => Self::Resource,
-            "transport-belt" | "underground-belt" | "splitter" | "loader" | "loader-1x1" | "linked-belt"
-            | "lane-splitter" => Self::TransportBelt,
+            "transport-belt" => Self::TransportBelt,
+            // Their structures stand over the belt and its items; their belts are drawn separately.
+            "underground-belt" | "splitter" | "lane-splitter" | "loader" | "loader-1x1" | "linked-belt" => Self::Object,
             "pipe"
             | "pipe-to-ground"
             | "straight-rail"
@@ -247,6 +322,7 @@ impl RenderLayer {
             | "legacy-straight-rail"
             | "legacy-curved-rail" => Self::Floor,
             "corpse" | "character-corpse" => Self::Decals,
+            "optimized-decorative" => Self::Decorative,
             _ => Self::Object,
         }
     }
@@ -312,6 +388,7 @@ fn type_parts(kind: &str) -> &'static [&'static str] {
         "roboport" => &["base_patch", "base_animation", "door_animation_down", "door_animation_up"],
         // The gun on its base, raised as the game shows an idle turret.
         "ammo-turret" | "electric-turret" | "fluid-turret" => &["prepared_animation"],
+        "splitter" => &["structure_patch"],
         _ => &[],
     }
 }
@@ -338,13 +415,20 @@ impl EntityGraphics {
                 .and_then(Value::as_array)
                 .map(|c| c.iter().map(|v| colour(Some(v))).collect())
                 .unwrap_or_default();
+            let stage_counts = proto
+                .get("stage_counts")
+                .and_then(Value::as_array)
+                .map(|c| c.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect())
+                .unwrap_or_default();
             let belt = (kind == "transport-belt").then(|| proto.get("belt_animation_set").cloned()).flatten();
             // A belt's animation runs at its speed, scaled by the prototype's coefficient (32 in vanilla).
             let belt_frames_per_tick = (kind == "transport-belt")
                 .then(|| Some((num(proto, "speed")? * num(proto, "animation_speed_coefficient").unwrap_or(1.0)) as f32))
                 .flatten();
             let belt_frame_count = if kind == "transport-belt" { frame_count(source).max(1) } else { 1 };
+            let belt_under = (kind != "transport-belt").then(|| BeltUnder::from_prototype(proto)).flatten();
             let inserter = (kind == "inserter").then(|| InserterArm::from_prototype(proto)).flatten();
+            let rotation_speed = (kind == "radar").then(|| num(proto, "rotation_speed")).flatten().map(|s| s as f32);
             let visualisations = proto
                 .get("graphics_set")
                 .and_then(|g| g.get("working_visualisations"))
@@ -358,13 +442,16 @@ impl EntityGraphics {
                 belt,
                 belt_frames_per_tick,
                 belt_frame_count,
+                belt_under,
                 render_layer,
                 colors,
+                stage_counts,
                 inserter,
                 visualisations,
                 parts,
                 lamp: None,
                 working: None,
+                rotation_speed,
             };
             let mut probe = Vec::new();
             if g.resolve(Selector::default(), &mut probe) && probe.iter().any(|l| l.kind != LayerKind::Light) {
@@ -387,6 +474,15 @@ impl EntityGraphics {
         }
         resolve_visualisations(&self.visualisations, sel, out);
         any
+    }
+}
+
+/// A resource's stage for its amount: the first row whose count the amount reaches (`stage_counts`
+/// is richest first), else the last row. Zero when there are no counts.
+pub fn resource_stage(amount: u32, stage_counts: &[u32]) -> u32 {
+    match stage_counts.iter().position(|&count| amount >= count) {
+        Some(stage) => stage as u32,
+        None => stage_counts.len().saturating_sub(1) as u32,
     }
 }
 
@@ -449,11 +545,16 @@ pub(crate) fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
                 return false;
             }
             // A list of animation elements (beacons' `animation_list`): each one that's always
-            // drawn, not one of them as a variation.
+            // drawn, not one of them as a variation. Its layers are drawn in its own render layer.
             if items.iter().all(|i| i.get("animation").is_some()) {
                 let mut any = false;
                 for i in items.iter().filter(|i| always_drawn(i)) {
+                    let start = out.len();
                     any |= resolve(&i["animation"], sel, out);
+                    let render = i.get("render_layer").and_then(Value::as_str).and_then(RenderLayer::parse);
+                    for l in &mut out[start..] {
+                        l.render_layer = render;
+                    }
                 }
                 return any;
             }
@@ -485,7 +586,10 @@ pub(crate) fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
                 let base = match num(v, "direction_count") {
                     Some(n) if n > 1.0 => {
                         let n = n as u32;
-                        let d = ((sel.dir16 as f32 / 16.0 * n as f32).round() as u32) % n;
+                        let d = match sel.orientation {
+                            Some(o) => ((o as f64 / 65536.0 * n as f64).round() as u32) % n,
+                            None => ((sel.dir16 as f32 / 16.0 * n as f32).round() as u32) % n,
+                        };
                         d * frame_count(v).max(1)
                     }
                     _ => 0,
@@ -505,6 +609,20 @@ pub(crate) fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
             if any {
                 return true;
             }
+            // An underground belt's output picture, when asked for; else its entrance (below). The game
+            // keeps the belt's direction of travel on both ends but draws the output turned back the other
+            // way (the sheet's east picture is the entrance's, its west one the exit's), so it takes the
+            // opposite direction's picture.
+            if sel.belt_output
+                && let Some(out_picture) = o.get("direction_out")
+            {
+                let facing = Selector {
+                    dir16: (sel.dir16 + 8) % 16,
+                    orientation: sel.orientation.map(|o| o.wrapping_add(0x8000)),
+                    ..sel
+                };
+                return resolve(out_picture, facing, out);
+            }
             ALTERNATIVES.iter().filter_map(|k| o.get(*k)).any(|alt| resolve(alt, sel, out))
         }
         _ => false,
@@ -521,6 +639,13 @@ fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
     let frames = frame_count(v);
     let pick = match num(v, "variation_count") {
         Some(n) if n >= 1.0 => {
+            // A resource's sheet: the stage picks the row and the variation the column, one fixed cell.
+            if let Some(stage) = sel.stage
+                && n > 1.0
+            {
+                let row = stage.min(n as u32 - 1);
+                return resolve_leaf(v, LeafPick::Index(row * frames.max(1) + sel.variation % frames.max(1)), out);
+            }
             let variation = sel.variation % n as u32;
             if frames > 1 {
                 return resolve_animated(v, FrameBase::Row(variation), out);
@@ -533,6 +658,17 @@ fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
         }
     };
     resolve_leaf(v, pick, out)
+}
+
+/// The layers of variation `variation` of a picture: a sheet with `variation_count` (rows or cells of
+/// variations), a list of variations, or any other picture `resolve` takes. False if nothing resolved.
+pub(crate) fn resolve_variation(v: &Value, variation: u32, out: &mut Vec<Layer>) -> bool {
+    let sel = Selector { variation, ..Default::default() };
+    if v.get("variation_count").is_some() && v.get("layers").is_none() {
+        resolve_sheet(v, sel, out)
+    } else {
+        resolve(v, sel, out)
+    }
 }
 
 /// A plain picture (one `filename`, no frames to choose from) as its one layer.
@@ -734,6 +870,7 @@ fn resolve_leaf(v: &Value, pick: LeafPick, out: &mut Vec<Layer>) -> bool {
         additive: v.get("blend_mode").and_then(Value::as_str).is_some_and(|m| m.starts_with("additive")),
         runtime_tint: v.get("apply_runtime_tint").and_then(Value::as_bool) == Some(true),
         leaves: false,
+        render_layer: None,
         anim: None,
     });
     true
@@ -843,6 +980,57 @@ mod tests {
         assert_eq!(frame_xys(&out[0]).iter().map(|p| p.0).collect::<Vec<_>>(), vec![0, 10, 0, 10]);
     }
 
+    /// An iron-ore-shaped sheet: 8 variations (rows, the stages) of 8 frames (columns), 128 pixels a cell.
+    fn ore_sheet() -> Value {
+        json!({"sheet": {"filename":"ore.png","width":128,"height":128,"frame_count":8,"variation_count":8}})
+    }
+
+    /// The (column, row) of a cell of `ore_sheet`, from the layer's rect.
+    fn cell(l: &Layer) -> (u32, u32) {
+        (l.rect.x / 128, l.rect.y / 128)
+    }
+
+    #[test]
+    fn resource_stage_picks_the_first_count_the_amount_reaches() {
+        let counts = [15000, 9500, 5500, 2900, 1300, 400, 150, 80];
+        assert_eq!(resource_stage(100000, &counts), 0);
+        assert_eq!(resource_stage(15000, &counts), 0);
+        assert_eq!(resource_stage(14999, &counts), 1);
+        assert_eq!(resource_stage(80, &counts), 7);
+        assert_eq!(resource_stage(10, &counts), 7);
+        assert_eq!(resource_stage(10, &[]), 0);
+    }
+
+    #[test]
+    fn resource_sheet_picks_stage_row_and_variation_column() {
+        let mut out = Vec::new();
+        let sel = Selector { variation: 3, stage: Some(0), ..Default::default() };
+        assert!(resolve(&ore_sheet(), sel, &mut out));
+        assert_eq!(cell(&out[0]), (3, 0));
+        assert!(out[0].anim.is_none());
+
+        let mut out = Vec::new();
+        let sel = Selector { variation: 9, stage: Some(2), ..Default::default() };
+        assert!(resolve(&ore_sheet(), sel, &mut out));
+        assert_eq!(cell(&out[0]), (1, 2));
+        assert!(out[0].anim.is_none());
+    }
+
+    #[test]
+    fn resource_stage_past_the_last_row_uses_the_last_row() {
+        let mut out = Vec::new();
+        let sel = Selector { variation: 0, stage: Some(20), ..Default::default() };
+        assert!(resolve(&ore_sheet(), sel, &mut out));
+        assert_eq!(cell(&out[0]), (0, 7));
+    }
+
+    #[test]
+    fn without_a_stage_the_sheet_is_still_an_animation() {
+        let out = resolve_all(&ore_sheet(), Selector { variation: 2, ..Default::default() });
+        assert_eq!(out[0].anim.as_ref().expect("animated").frames.len(), 8);
+        assert_eq!(cell(&out[0]), (0, 2));
+    }
+
     #[test]
     fn single_frames_are_not_animated() {
         let one = json!({"filename":"a.png","width":10,"height":10});
@@ -912,5 +1100,176 @@ mod tests {
         };
         assert_eq!(at(3), at(19));
         assert_ne!(at(3), at(4));
+    }
+
+    /// An inserter prototype with plain pictures. `closed` adds a `hand_closed_picture`.
+    fn inserter_proto(closed: bool) -> Value {
+        let pic = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let mut v = json!({
+            "type": "inserter",
+            "name": "inserter",
+            "platform_picture": pic("platform.png"),
+            "hand_base_picture": pic("base.png"),
+            "hand_open_picture": pic("open.png"),
+            "pickup_position": [0.0, -1.0],
+            "insert_position": [0.0, 1.2],
+            "rotation_speed": 0.014,
+            "extension_speed": 0.035,
+        });
+        if closed {
+            v["hand_closed_picture"] = pic("closed.png");
+            v["hand_closed_shadow"] = pic("closed-shadow.png");
+        }
+        v
+    }
+
+    #[test]
+    fn inserter_arm_reads_drop_and_speeds() {
+        let g = EntityGraphics::from_prototype(&inserter_proto(true)).expect("an inserter");
+        let arm = g.inserter.expect("an inserter arm");
+        assert_eq!(arm.drop, [0.0, 1.2]);
+        assert_eq!(arm.pickup, [0.0, -1.0]);
+        assert_eq!(arm.rotation_speed, 0.014);
+        assert_eq!(arm.extension_speed, 0.035);
+        assert_eq!(&*arm.hand_closed.rect.file, "closed.png");
+        assert!(arm.hand_closed_shadow.is_some());
+    }
+
+    #[test]
+    fn inserter_arm_falls_back_to_the_open_hand() {
+        let g = EntityGraphics::from_prototype(&inserter_proto(false)).expect("an inserter");
+        let arm = g.inserter.expect("an inserter arm");
+        assert_eq!(arm.hand_closed.rect, arm.hand_open.rect);
+        assert!(arm.hand_closed_shadow.is_none());
+    }
+
+    #[test]
+    fn inserter_arm_speeds_default_when_missing() {
+        let mut v = inserter_proto(false);
+        v.as_object_mut().expect("an object").remove("rotation_speed");
+        v.as_object_mut().expect("an object").remove("extension_speed");
+        let arm = EntityGraphics::from_prototype(&v).and_then(|g| g.inserter).expect("an inserter arm");
+        assert_eq!(arm.rotation_speed, 0.01);
+        assert_eq!(arm.extension_speed, 0.03);
+    }
+
+    #[test]
+    fn orientation_picks_the_direction_of_a_many_direction_leaf() {
+        // 64 directions, 8 to a line: a quarter turn (index 16) is the third line's first picture.
+        let v = json!({"filename":"r.png","width":10,"height":10,"direction_count":64,"line_length":8});
+        let out = resolve_all(&v, Selector { orientation: Some(16384), ..Default::default() });
+        assert_eq!((out[0].rect.x, out[0].rect.y), (0, 20));
+    }
+
+    /// An underground belt's structure as the game has it: a 768 px sheet of 192 px cells, four
+    /// directions across a row (north, east, south, west). The entrance is the row at y 192, the
+    /// output the row at y 0.
+    fn underground_proto() -> Value {
+        let sheet =
+            |y: u32| json!({"sheet": {"filename": "ug.png", "width": 192, "height": 192, "y": y, "scale": 0.5}});
+        json!({
+            "type": "underground-belt",
+            "name": "underground",
+            "structure": {"direction_in": sheet(192), "direction_out": sheet(0)}
+        })
+    }
+
+    #[test]
+    fn underground_pair_going_east_draws_entrance_facing_east_and_exit_facing_west() {
+        let g = EntityGraphics::from_prototype(&underground_proto()).expect("an underground belt");
+        let mut entrance = Vec::new();
+        assert!(g.resolve(Selector { dir16: 4, ..Default::default() }, &mut entrance));
+        assert_eq!((entrance[0].rect.x, entrance[0].rect.y), (192, 192));
+
+        // The exit keeps the belt's direction (east) but its picture is the west one, in the output row.
+        let mut output = Vec::new();
+        assert!(g.resolve(Selector { dir16: 4, belt_output: true, ..Default::default() }, &mut output));
+        assert_eq!((output[0].rect.x, output[0].rect.y), (576, 0));
+    }
+
+    #[test]
+    fn underground_output_picture_is_chosen_by_belt_output() {
+        let g = EntityGraphics::from_prototype(&underground_proto()).expect("an underground belt");
+        // North-going: the entrance's north picture, and the output's south one from the output row.
+        let mut entrance = Vec::new();
+        assert!(g.resolve(Selector::default(), &mut entrance));
+        assert_eq!((entrance[0].rect.x, entrance[0].rect.y), (0, 192));
+
+        let mut output = Vec::new();
+        assert!(g.resolve(Selector { belt_output: true, ..Default::default() }, &mut output));
+        assert_eq!((output[0].rect.x, output[0].rect.y), (384, 0));
+    }
+
+    /// A splitter with a four-way structure, a structure patch, and a belt animation set of 16
+    /// frames in one line (no `*_index` keys, so the straight north belt takes row 2).
+    fn splitter_proto() -> Value {
+        let pic = |y: u32| json!({"filename": "sp.png", "width": 32, "height": 32, "x": 0, "y": y});
+        json!({
+            "type": "splitter",
+            "name": "splitter",
+            "speed": 0.03125,
+            "animation_speed_coefficient": 32.0,
+            "structure": {"north": pic(0), "east": pic(0), "south": pic(0), "west": pic(0)},
+            "structure_patch": {"north": pic(96), "east": pic(96), "south": pic(96), "west": pic(96)},
+            "belt_animation_set": {"animation_set": {
+                "filename": "belt.png", "width": 64, "height": 64, "frame_count": 16, "line_length": 16
+            }}
+        })
+    }
+
+    #[test]
+    fn splitter_draws_its_structure_and_patch() {
+        let g = EntityGraphics::from_prototype(&splitter_proto()).expect("a splitter");
+        let mut out = Vec::new();
+        assert!(g.resolve(Selector::default(), &mut out));
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].rect.x, out[0].rect.y), (0, 0));
+        assert_eq!((out[1].rect.x, out[1].rect.y), (0, 96));
+        assert_eq!(g.render_layer, RenderLayer::Object);
+    }
+
+    #[test]
+    fn splitter_belt_under_runs_its_straight_belt() {
+        let g = EntityGraphics::from_prototype(&splitter_proto()).expect("a splitter");
+        let under = g.belt_under.expect("a belt under the splitter");
+        assert_eq!(under.frame_count, 16);
+        assert_eq!(under.frames_per_tick, 1.0);
+        let at = |frame: u32| {
+            let mut out = Vec::new();
+            assert!(under.resolve(0, frame, &mut out));
+            (out[0].rect.file.clone(), out[0].rect.x, out[0].rect.y)
+        };
+        assert_eq!(at(3), at(19));
+        assert_ne!(at(3), at(4));
+        // The row for a north belt: 2 rows of 16 frames in, so y is 2 * 64.
+        assert_eq!(at(0).2, 128);
+    }
+
+    #[test]
+    fn transport_belts_have_no_belt_under() {
+        let g = EntityGraphics::from_prototype(&belt_proto(Some(0.0625), Some(32.0))).expect("a belt");
+        assert!(g.belt_under.is_none());
+    }
+
+    #[test]
+    fn beacon_bottom_is_under_its_module_slots_and_top_over_them() {
+        // A beacon's animation list, shaped as the game's: a floor-mechanics bottom and an object top.
+        let leaf = |w: u32| json!({"filename": "x.png", "width": w, "height": w});
+        let proto = json!({"type": "beacon", "graphics_set": {"animation_list": [
+            {"render_layer": "floor-mechanics", "always_draw": true, "animation": leaf(212)},
+            {"render_layer": "object", "always_draw": true, "animation": leaf(96)},
+            {"render_layer": "object", "always_draw": false, "animation": leaf(40)}
+        ]}});
+        let g = EntityGraphics::from_prototype(&proto).expect("a beacon");
+        let mut out = Vec::new();
+        g.resolve(Selector::default(), &mut out);
+        // The two always-drawn pictures; the working one is left to the machine's visualisations.
+        assert_eq!(out.len(), 2);
+        let bottom = out[0].render_layer.expect("the bottom's own layer");
+        let top = out[1].render_layer.expect("the top's own layer");
+        // The module slots are lower-object (drawn in between): bottom, then slots, then top.
+        let slots = RenderLayer::parse("lower-object").expect("a layer");
+        assert!(bottom < slots && slots < top);
+        assert_eq!(top, RenderLayer::Object);
     }
 }
