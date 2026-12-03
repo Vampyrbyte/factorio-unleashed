@@ -564,7 +564,7 @@ impl BeltSim {
         // A lane splitter has only half 0, so a hint for half 1 is ignored.
         let hinted = self.hinted.get(&front.uid).map(|&(half, _)| half).filter(|&half| !lane_split || half == 0);
         let toggle = self.toggle.get(&(unit, side)).copied().unwrap_or(0);
-        let mut candidates = if let Some(half) = hinted {
+        let candidates = if let Some(half) = hinted {
             vec![half]
         } else if filter != 0 {
             if i64::from(front.item) == filter { vec![out_half] } else { vec![other] }
@@ -573,7 +573,8 @@ impl BeltSim {
         } else {
             vec![toggle, 1 - toggle]
         };
-        candidates.retain(|&half| !lane_split || half == 0);
+        // A lane splitter's output lane is the same for either half (see `split_output`), so both
+        // candidates reach it: a filter or priority that names half 1 doesn't leave the item waiting.
         let Some(half) = candidates.into_iter().find(|&half| self.can_take(split_output(unit, side, half, lane_split)))
         else {
             return;
@@ -1840,5 +1841,53 @@ mod tests {
         sim.check_index();
         assert_eq!(pos_on(&sim, 85, 1), Some(at_now));
         assert!(uids(&sim, 87).is_empty());
+    }
+
+    #[test]
+    fn output_priority_right_sends_to_the_right_output_first() {
+        // Output priority 2 (right) is `extra` 6.
+        let mut sim = splitter(6);
+        feed(&mut sim, 81, 1, 5);
+        assert_eq!(uids(&sim, 87), vec![1]);
+        assert!(uids(&sim, 85).is_empty());
+    }
+
+    #[test]
+    fn filter_sends_the_matching_item_right_and_the_rest_left() {
+        // Filter item 7 with output priority right (6): item 7 goes right, item 8 left.
+        let mut sim = splitter(9 * 7 + 6);
+        feed(&mut sim, 81, 1, 7);
+        feed(&mut sim, 81, 2, 8);
+        assert_eq!(uids(&sim, 87), vec![1]);
+        assert_eq!(uids(&sim, 85), vec![2]);
+    }
+
+    /// A lane splitter (unit 11, inputs 89, 90, output 91, 92) with the given `extra`.
+    fn lane_splitter(extra: i64) -> BeltSim {
+        let mut sim = BeltSim::default();
+        sim.set_shape(short_lane(89, 5, 0, extra));
+        sim.set_shape(short_lane(90, 5, 0, extra));
+        sim.set_shape(short_lane(91, 6, -1, 0));
+        sim.set_shape(short_lane(92, 6, -1, 0));
+        sim.advance_to(0);
+        sim
+    }
+
+    #[test]
+    fn lane_splitter_with_right_priority_sends_its_items_on() {
+        // Output priority right (6): the lane splitter has one output, so the item still goes on.
+        let mut sim = lane_splitter(6);
+        feed(&mut sim, 89, 1, 5);
+        assert_eq!(uids(&sim, 91), vec![1]);
+        assert!(uids(&sim, 89).is_empty());
+    }
+
+    #[test]
+    fn lane_splitter_filter_sends_items_that_do_not_match_on() {
+        // Filter item 7: item 8 doesn't match, and must still go on rather than wait at the input.
+        let mut sim = lane_splitter(9 * 7);
+        feed(&mut sim, 89, 1, 8);
+        assert_eq!(uids(&sim, 91), vec![1]);
+        assert!(uids(&sim, 89).is_empty());
     }
 }
