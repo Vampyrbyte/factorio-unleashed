@@ -81,14 +81,24 @@ def parse_args():
     ap.add_argument("--game-only", action="store_true", help="only the game's screenshot: no client, no diff")
     ap.add_argument("--burst", type=int, metavar="N",
                     help="with --game-only: N game screenshots, one every --every ticks (frame-N.png and ticks.txt in the output)")
-    ap.add_argument("--every", type=int, default=6, help="ticks between --burst screenshots (default 6)")
+    ap.add_argument("--every", type=int, help="ticks between --burst screenshots (default 1)")
     ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
     ap.add_argument("--water-tick", type=int, default=0, help="the game screenshot's water animation tick (default 0)")
     ap.add_argument("--daytime", type=float,
                     help="time of day, 0 noon to 0.5 midnight (default: the screenshot at noon, the surface as it is)")
-    return ap.parse_args()
+    args = ap.parse_args()
+    if args.burst is not None:
+        if not args.game_only:
+            ap.error("--burst needs --game-only")
+        if args.burst < 1:
+            ap.error("--burst must be at least 1")
+    if args.every is not None and args.burst is None:
+        ap.error("--every needs --burst")
+    if args.every is None:
+        args.every = 1
+    return args
 
 
 def mods_dir(args):

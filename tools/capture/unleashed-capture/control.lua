@@ -691,6 +691,15 @@ local function burst(msg)
   if path:find("%.%.") or not path:find("%%d") then
     return { t = "shot_error", id = msg.id, error = "bad path" }
   end
+  -- A count below 1, or a burst still running, is ignored (logged, no reply).
+  if (tonumber(msg.count) or 1) < 1 then
+    log("burst ignored: count " .. tostring(msg.count) .. " is below 1")
+    return nil
+  end
+  if storage.burst then
+    log("burst ignored: one is already running")
+    return nil
+  end
   storage.burst = { msg = msg, left = tonumber(msg.count) or 1, done = 0, every = math.max(1, tonumber(msg.every) or 1),
     next = game.tick, ticks = {} }
   return { t = "burst_queued", id = msg.id, tick = game.tick }
