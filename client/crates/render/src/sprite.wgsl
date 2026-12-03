@@ -85,10 +85,21 @@ fn fs_main(in: Out) -> @location(0) vec4<f32> {
     return masked_texel(in) * in.tint;
 }
 
-// The frame's sprites, premultiplied: an additive sprite has alpha 0, so the blend adds it.
+// The linear value of an sRGB-encoded colour, per channel.
+fn srgb_decode(x: vec3<f32>) -> vec3<f32> {
+    let lo = x / 12.92;
+    let hi = pow((x + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, x <= vec3<f32>(0.04045));
+}
+
+// The frame's sprites, premultiplied: an additive sprite has alpha 0, so the blend adds it. The game
+// multiplies a sprite by its tint in display values (a tree's red leaves are the grey leaves times the
+// tint as written), but the atlas samples as linear and the frame is encoded afterwards, so the tint is
+// decoded first: a plain multiply here would lift the tint (its green by about 1.7x for a red).
 @fragment
 fn fs_sprite(in: Out) -> @location(0) vec4<f32> {
-    let t = masked_texel(in) * in.tint;
+    let texel = masked_texel(in);
+    let t = vec4<f32>(texel.rgb * srgb_decode(in.tint.rgb), texel.a * in.tint.a);
     let a = select(t.a, 0.0, (in.flags & FLAG_ADDITIVE) != 0u);
     return vec4<f32>(t.rgb * t.a, a);
 }
