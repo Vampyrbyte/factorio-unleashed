@@ -26,6 +26,8 @@ pub const SPRITE_SHADOW: u32 = 1;
 pub const SPRITE_MASKED: u32 = 2;
 /// Drawn into the light buffer, not the frame (night only): see [`crate::Renderer::draw`].
 pub const SPRITE_LIGHT: u32 = 4;
+/// Added onto the frame (the layer's `blend_mode: additive`), not blended over it.
+pub const SPRITE_ADDITIVE: u32 = 8;
 
 /// One sprite to draw: `tile` + `offset` is its north-west corner, in tiles.
 #[repr(C)]
@@ -37,7 +39,7 @@ pub struct SpriteInstance {
     pub uv_min: [f32; 2],
     pub uv_max: [f32; 2],
     pub layer: u32,
-    /// [`SPRITE_SHADOW`], [`SPRITE_MASKED`].
+    /// [`SPRITE_SHADOW`], [`SPRITE_MASKED`], [`SPRITE_LIGHT`], [`SPRITE_ADDITIVE`].
     pub flags: u32,
     /// Multiplies the texel (straight alpha).
     pub tint: [f32; 4],
@@ -188,7 +190,8 @@ impl SpritePass {
                 cache: None,
             })
         };
-        let pipeline = make_pipeline("sprites", "fs_main", format, wgpu::BlendState::ALPHA_BLENDING);
+        // The frame's sprites come out premultiplied (fs_sprite), so additive ones can add onto it.
+        let pipeline = make_pipeline("sprites", "fs_sprite", format, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         // Effect maps into the water mask: the strongest value wins where pieces overlap.
         let max = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,

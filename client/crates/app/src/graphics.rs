@@ -11,7 +11,7 @@ use unleashed_assets::{
     BeltShape, GraphicsDb, Install, Layer, LayerKind, RenderLayer, Selector, SpriteLoader, SpriteRect, Visualisation,
     WorkingGraphics,
 };
-use unleashed_render::{AtlasRegion, Renderer, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance};
+use unleashed_render::{AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance};
 
 use crate::lighting::LitLamp;
 use crate::machines::MachineLook;
@@ -256,7 +256,7 @@ impl Graphics {
         let layers = db.entities.get(name).and_then(|g| {
             let mut out = Vec::new();
             g.resolve(sel, &mut out);
-            out.retain(|l| l.kind != LayerKind::Light && !l.additive);
+            out.retain(|l| l.kind != LayerKind::Light);
             (!out.is_empty()).then(|| Arc::new(out))
         });
         self.resolved.insert(key, layers.clone());
@@ -348,10 +348,12 @@ impl Graphics {
         out: &mut Vec<(SortKey, SpriteInstance)>,
     ) -> bool {
         let rect = layer.rect_at(progress);
-        if self.push_layer(rect, centre, size, 0.0, tint, key, out) {
-            return true;
+        let pushed = self.push_layer(rect, centre, size, 0.0, tint, key, out)
+            || (rect != &layer.rect && self.push_layer(&layer.rect, centre, size, 0.0, tint, key, out));
+        if pushed {
+            mark_additive(layer, out);
         }
-        rect != &layer.rect && self.push_layer(&layer.rect, centre, size, 0.0, tint, key, out)
+        pushed
     }
 
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
@@ -379,7 +381,7 @@ impl Graphics {
         .filter(|list| !list.is_empty());
         let (layers, night_lights) = match replaced {
             Some(list) => (
-                Arc::new(list.iter().filter(|l| l.kind != LayerKind::Light && !l.additive).cloned().collect()),
+                Arc::new(list.iter().filter(|l| l.kind != LayerKind::Light).cloned().collect()),
                 self.night.then(|| {
                     Arc::new(
                         list.iter().filter(|l| matches!(l.kind, LayerKind::Light | LayerKind::Glow)).cloned().collect(),
@@ -509,21 +511,17 @@ impl Graphics {
                             }
                         }
                         LayerKind::Glow => {
-                            if !layer.additive {
-                                let key = (pass(false), render_layer, e.y, e.x, k);
-                                self.push_frame(layer, p, centre, size, tint, key, out);
-                                k += 1;
-                            }
+                            let key = (pass(false), render_layer, e.y, e.x, k);
+                            self.push_frame(layer, p, centre, size, tint, key, out);
+                            k += 1;
                             if self.night {
                                 let key = (LIGHT_PASS, render_layer, e.y, e.x, k);
                                 self.push_frame(layer, p, centre, size, tint, key, out);
                             }
                         }
                         LayerKind::Normal => {
-                            if !layer.additive {
-                                let key = (pass(false), render_layer, e.y, e.x, k);
-                                self.push_frame(layer, p, centre, size, tint, key, out);
-                            }
+                            let key = (pass(false), render_layer, e.y, e.x, k);
+                            self.push_frame(layer, p, centre, size, tint, key, out);
                         }
                     }
                     k += 1;
@@ -587,6 +585,19 @@ impl Graphics {
 
 /// Wires shorter than this (tiles) are small-pole wires.
 const SHORT_WIRE: f64 = 8.0;
+
+/// Marks the sprite pushed last to `out` as additive when `layer` is one (`blend_mode: additive`).
+/// Only sprites with no pass flags of their own (not shadows or lights) are marked.
+fn mark_additive(layer: &Layer, out: &mut [(SortKey, SpriteInstance)]) {
+    if !layer.additive {
+        return;
+    }
+    if let Some((_, sprite)) = out.last_mut()
+        && sprite.flags == 0
+    {
+        sprite.flags |= SPRITE_ADDITIVE;
+    }
+}
 
 /// How strongly a visualisation shows: None when hidden. Always-drawn ones show at full strength;
 /// the others show while the machine works, and fading ones also while they fade out.
@@ -656,6 +667,45 @@ mod tests {
         assert_eq!(visualisation_alpha(&fading, &look(0, 0.5)), Some(0.5));
         assert_eq!(visualisation_alpha(&fading, &look(0, 0.0)), None);
         assert_eq!(visualisation_alpha(&steady, &look(0, 0.5)), None);
+    }
+
+    fn layer(additive: bool) -> Layer {
+        Layer {
+            rect: SpriteRect { file: Arc::from("__base__/x.png"), x: 0, y: 0, w: 32, h: 32 },
+            scale: 1.0,
+            shift: [0.0, 0.0],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive,
+            runtime_tint: false,
+            leaves: false,
+            anim: None,
+        }
+    }
+
+    fn pushed(flags: u32) -> (SortKey, SpriteInstance) {
+        ((0, RenderLayer::Object, 0, 0, 0), SpriteInstance { flags, ..Default::default() })
+    }
+
+    #[test]
+    fn additive_layers_mark_their_plain_sprite() {
+        let mut out = vec![pushed(0)];
+        mark_additive(&layer(true), &mut out);
+        assert_eq!(out[0].1.flags, SPRITE_ADDITIVE);
+    }
+
+    #[test]
+    fn shadow_sprites_are_not_marked_additive() {
+        let mut out = vec![pushed(SPRITE_SHADOW)];
+        mark_additive(&layer(true), &mut out);
+        assert_eq!(out[0].1.flags, SPRITE_SHADOW);
+    }
+
+    #[test]
+    fn plain_layers_are_not_marked_additive() {
+        let mut out = vec![pushed(0)];
+        mark_additive(&layer(false), &mut out);
+        assert_eq!(out[0].1.flags, 0);
     }
 
     #[test]
