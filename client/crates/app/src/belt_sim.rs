@@ -393,6 +393,12 @@ impl BeltSim {
             return;
         };
         items.sort_by_key(|item| item.pos);
+        // An item that a splitter input still lists has already crossed to an output (the read is
+        // older than the crossing, or on the same tick): it stays on that output, so a resync of the
+        // input doesn't send it back across, possibly onto the other output.
+        if lane.shape.kind == 5 {
+            items.retain(|item| !self.on_splitter_output(item.uid));
+        }
         // The read is the game's truth at its tick: the lane's old items are gone from it, and each
         // item it lists leaves any other lane it is on.
         let before: Vec<u64> = lane.items.iter().map(|item| item.uid).collect();
@@ -586,6 +592,11 @@ impl BeltSim {
         if hinted.is_none() && filter == 0 && out_priority == 0 {
             self.toggle.insert((unit, side), 1 - half);
         }
+    }
+
+    /// Whether item `uid` is on a splitter's output lane (kind 6).
+    fn on_splitter_output(&self, uid: u64) -> bool {
+        self.where_uid.get(&uid).and_then(|key| self.lanes.get(key)).is_some_and(|lane| lane.shape.kind == 6)
     }
 
     /// Whether a splitter output can take an item: it is a loaded output lane (kind 6) with room at
@@ -1762,5 +1773,72 @@ mod tests {
         sim.put_item(9, 50, 1, 5, 1);
         sim.check_index();
         assert_eq!(uids(&sim, 9), vec![3, 1, 2]);
+    }
+
+    /// The item's position on `key`, if it is on that lane.
+    fn pos_on(sim: &BeltSim, key: i64, uid: u64) -> Option<i32> {
+        sim.lane_items(key)?.iter().find(|item| item.uid == uid).map(|item| item.pos)
+    }
+
+    #[test]
+    fn item_leaving_each_output_stays_on_it() {
+        let mut sim = splitter(0);
+        // Item 1 goes to 85 (the toggle starts at half 0), item 2 to 87.
+        feed(&mut sim, 81, 1, 5);
+        sim.advance_to(sim.tick().unwrap() + 10);
+        feed(&mut sim, 81, 2, 5);
+        let mut last = [(1u64, i32::MAX), (2u64, i32::MAX)];
+        for _ in 0..40 {
+            sim.advance_to(sim.tick().unwrap() + 1);
+            sim.check_index();
+            for (uid, lane) in [(1u64, 85i64), (2, 87)] {
+                let other = if lane == 85 { 87 } else { 85 };
+                assert_eq!(pos_on(&sim, other, uid), None, "item {uid} is on the other output");
+                if let Some(pos) = pos_on(&sim, lane, uid) {
+                    let before = last.iter().find(|(id, _)| *id == uid).unwrap().1;
+                    assert!(pos <= before, "item {uid} moved back from {before} to {pos}");
+                    assert!((0..=128).contains(&pos), "item {uid} left its lane at {pos}");
+                    last.iter_mut().find(|(id, _)| *id == uid).unwrap().1 = pos;
+                }
+            }
+        }
+        // Both items reached the exit of their own output and stopped there.
+        assert_eq!(pos_on(&sim, 85, 1), Some(0));
+        assert_eq!(pos_on(&sim, 87, 2), Some(0));
+    }
+
+    #[test]
+    fn resync_of_the_input_does_not_send_a_crossed_item_across() {
+        let mut sim = splitter(0);
+        feed(&mut sim, 81, 1, 5);
+        sim.advance_to(sim.tick().unwrap() + 4);
+        assert_eq!(uids(&sim, 85), vec![1]);
+        let before = pos_on(&sim, 85, 1).unwrap();
+        // The input's read from 3 ticks ago still lists the item at its exit.
+        let late = sim.tick().unwrap() - 3;
+        sim.set_items(81, late, &[(1, 5, 0, 1)]);
+        sim.check_index();
+        assert!(uids(&sim, 81).is_empty());
+        assert!(uids(&sim, 87).is_empty());
+        assert_eq!(uids(&sim, 85), vec![1]);
+        assert!(pos_on(&sim, 85, 1).unwrap() <= before);
+        sim.advance_to(sim.tick().unwrap() + 20);
+        sim.check_index();
+        assert!(uids(&sim, 87).is_empty());
+    }
+
+    #[test]
+    fn resync_of_the_output_with_the_same_items_does_not_move_them() {
+        let mut sim = splitter(0);
+        feed(&mut sim, 81, 1, 5);
+        sim.advance_to(sim.tick().unwrap() + 5);
+        let now = sim.tick().unwrap();
+        let at_now = pos_on(&sim, 85, 1).unwrap();
+        // A read of 85 on this tick with the item where it is changes nothing, and the item stays
+        // on its output.
+        sim.set_items(85, now, &[(1, 5, at_now, 1)]);
+        sim.check_index();
+        assert_eq!(pos_on(&sim, 85, 1), Some(at_now));
+        assert!(uids(&sim, 87).is_empty());
     }
 }
