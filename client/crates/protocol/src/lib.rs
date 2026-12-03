@@ -332,12 +332,14 @@ impl Session {
     }
 }
 
-/// The streams this client asks for in `hello`: decoratives, the belt simulation and inserter events.
+/// The streams this client asks for in `hello`: decoratives, the belt simulation, inserter events
+/// and the items inserters have placed.
 fn hello_fields(m: &mut Value) {
     m["dc"] = json!(1);
     m["dd"] = json!(DECORATIVE_DISTANCE);
     m["bs"] = json!(1);
     m["ie"] = json!(1);
+    m["ho"] = json!(1);
 }
 
 #[cfg(test)]
@@ -352,5 +354,6 @@ mod tests {
         assert_eq!(m["dd"], 96);
         assert_eq!(m["bs"], 1);
         assert_eq!(m["ie"], 1);
+        assert_eq!(m["ho"], 1);
     }
 }

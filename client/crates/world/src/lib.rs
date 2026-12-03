@@ -48,6 +48,12 @@ pub struct Entity {
     pub copper: Vec<u64>,
     /// Some for a powered lamp.
     pub lamp: Option<LampHint>,
+    /// The picture variation (0-based) of a tree or rock (`extra.tv`), when the bridge sent one.
+    pub variation: Option<u32>,
+    /// The tree colour index (0-based, `extra.tc`), for trees.
+    pub tree_colour: Option<u32>,
+    /// A belt's output end of an underground belt (`extra.u` is "o").
+    pub belt_output: bool,
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
@@ -76,7 +82,27 @@ impl From<&EntityRecord> for Entity {
                 always_on: lp & 2 != 0,
                 colour: extra.and_then(|e| e.get("lc")).and_then(|c| c.as_i64()).filter(|c| *c >= 0).map(rgb),
             });
-        Self { unit: r.unit, proto: r.proto, x: r.x, y: r.y, dir: r.dir, copper, lamp }
+        // The bridge counts variations from 1, so 0 (or a missing value) means none.
+        let index = |key: &str| {
+            extra
+                .and_then(|e| e.get(key))
+                .and_then(|v| u32::try_from(v.as_u64()?).ok())
+                .filter(|v| *v >= 1)
+                .map(|v| v - 1)
+        };
+        let belt_output = extra.and_then(|e| e.get("u")).and_then(|u| u.as_str()) == Some("o");
+        Self {
+            unit: r.unit,
+            proto: r.proto,
+            x: r.x,
+            y: r.y,
+            dir: r.dir,
+            copper,
+            lamp,
+            variation: index("tv"),
+            tree_colour: index("tc"),
+            belt_output,
+        }
     }
 }
 
@@ -137,6 +163,9 @@ pub struct World {
     pub statuses: HashMap<u64, u8>,
     /// The modules in each machine's slots by unit number (`u.md`: item ids, 0 an empty slot).
     pub modules: HashMap<u64, Vec<u32>>,
+    /// The wind as `(speed in tiles per tick, orientation in turns)` (`u.wd`). Kept when the
+    /// surface changes; cleared on a new session.
+    pub wind: Option<(f32, f32)>,
 }
 
 impl World {
@@ -153,6 +182,7 @@ impl World {
                 self.item_protos.clear();
                 self.decorative_protos.clear();
                 self.prototypes_ready = false;
+                self.wind = None;
                 self.clear_world();
                 self.player = Some((w.u, [w.x as f64 / FIXED_ONE, w.y as f64 / FIXED_ONE]));
             }
@@ -212,6 +242,7 @@ impl World {
             ServerMsg::Decoratives(d) => self.add_decoratives(d),
             ServerMsg::Statuses(l) => self.statuses.extend(l.iter().copied()),
             ServerMsg::Modules(l) => self.modules.extend(l.iter().cloned()),
+            ServerMsg::Wind { speed, orientation } => self.wind = Some((*speed, *orientation)),
             // The client doesn't take these in yet (the app does).
             ServerMsg::HandEvents(_) | ServerMsg::BeltSim(_) | ServerMsg::Other(_) => {}
         }
@@ -464,6 +495,46 @@ mod tests {
         assert!(w.decoratives.is_empty());
         assert!(w.statuses.is_empty());
         assert!(w.modules.is_empty());
+    }
+
+    #[test]
+    fn variation_tree_colour_and_belt_output_come_from_extra() {
+        let e = Entity::from(&record(Some(json!({"tv": 3, "tc": 2, "u": "o"}))));
+        assert_eq!((e.variation, e.tree_colour, e.belt_output), (Some(2), Some(1), true));
+    }
+
+    #[test]
+    fn no_extra_means_no_variation_colour_or_belt_output() {
+        let e = Entity::from(&record(None));
+        assert_eq!((e.variation, e.tree_colour, e.belt_output), (None, None, false));
+    }
+
+    #[test]
+    fn zero_or_bad_variation_means_none() {
+        let e = Entity::from(&record(Some(json!({"tv": 0, "tc": "x", "u": "i"}))));
+        assert_eq!((e.variation, e.tree_colour, e.belt_output), (None, None, false));
+    }
+
+    fn welcome_message() -> ServerMsg {
+        serde_json::from_value(json!({
+            "v": 1, "surface": "nauvis", "si": 1, "u": 2, "x": 0, "y": 0
+        }))
+        .map(ServerMsg::Welcome)
+        .unwrap()
+    }
+
+    #[test]
+    fn wind_is_kept_across_a_surface_change_and_cleared_by_welcome() {
+        let mut w = World::default();
+        w.apply(None, &ServerMsg::Wind { speed: 0.02, orientation: 0.25 });
+        assert_eq!(w.wind, Some((0.02, 0.25)));
+        w.apply(
+            None,
+            &ServerMsg::Surface(serde_json::from_value(json!({"surface": "nauvis", "si": 1, "x": 0, "y": 0})).unwrap()),
+        );
+        assert_eq!(w.wind, Some((0.02, 0.25)));
+        w.apply(None, &welcome_message());
+        assert_eq!(w.wind, None);
     }
 
     #[test]
