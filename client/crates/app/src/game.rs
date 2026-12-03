@@ -178,7 +178,23 @@ impl Game {
                                     hand: [e.hand[0] as f64 / 256.0, e.hand[1] as f64 / 256.0],
                                     belt: e.belt,
                                 };
-                                self.hands.apply(e.unit, &event);
+                                let new = self.hands.apply(e.unit, &event);
+                                match e.kind {
+                                    // A pick from a belt takes the item off it (once: the bridge repeats events).
+                                    1 if new && e.belt != 0 => {
+                                        self.belt_sim.take_item(e.belt, e.b as u32, event.hand);
+                                    }
+                                    // An item an inserter put on a belt (`ho`): a the lane, b its line
+                                    // position, c its id, hand x the item, hand y the stack size.
+                                    6 => self.belt_sim.put_item(
+                                        e.a,
+                                        e.b as i32,
+                                        e.c as u64,
+                                        e.hand[0] as u32,
+                                        e.hand[1] as u8,
+                                    ),
+                                    _ => {}
+                                }
                             }
                         }
                         _ => {}

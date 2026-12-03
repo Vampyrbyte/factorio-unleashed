@@ -86,22 +86,23 @@ pub struct Hands {
 }
 
 impl Hands {
-    /// Applies one event of an inserter. Repeats of an event already applied are skipped. A pick
-    /// or drop starts a swing; a status or sync restarts the swing from the hand's position, with
-    /// the target the swing was heading for, or, after a stay, the pickup (empty) or drop (holding).
-    pub fn apply(&mut self, unit: u64, e: &Event) {
+    /// Applies one event of an inserter; true when it was new (repeats of an event already applied
+    /// are skipped). A pick or drop starts a swing; a status or sync restarts the swing from the
+    /// hand's position, with the target the swing was heading for, or, after a stay, the pickup
+    /// (empty) or drop (holding).
+    pub fn apply(&mut self, unit: u64, e: &Event) -> bool {
         if e.kind == 5 {
             self.arms.remove(&unit);
-            return;
+            return true;
         }
         if !(1..=4).contains(&e.kind) {
             // Placed (6) and unknown kinds don't move a hand.
-            return;
+            return false;
         }
         let arm = self.arms.entry(unit).or_default();
         let key = (e.tick, e.kind, e.a, e.c);
         if arm.seen.contains(&key) {
-            return;
+            return false;
         }
         arm.seen.push_back(key);
         while arm.seen.len() > SEEN {
@@ -144,6 +145,7 @@ impl Hands {
             }
         };
         insert_leg(&mut arm.legs, leg);
+        true
     }
 
     /// Drops an inserter's hand (it left the square, or was mined).
