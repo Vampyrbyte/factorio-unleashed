@@ -555,7 +555,7 @@ local function logistics_scene(msg, surface)
   end
 
   -- Power: a source that never runs dry, and substations to carry it to every inserter and belt.
-  local source = tile("electric-energy-interface", cx - 18, cy - 10)
+  local source = put("electric-energy-interface", cx - 18, cy - 10)
   if source then
     source.power_production = 1e9
     source.electric_buffer_size = 1e9
