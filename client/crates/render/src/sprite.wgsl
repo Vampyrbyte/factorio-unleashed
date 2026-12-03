@@ -14,6 +14,7 @@ struct Camera {
 @group(1) @binding(1) var atlas_sampler: sampler;
 
 const FLAG_MASKED: u32 = 2u;
+const FLAG_ADDITIVE: u32 = 8u;
 
 fn corner(i: u32) -> vec2<f32> {
     var c = array<vec2<f32>, 6>(
@@ -82,6 +83,14 @@ fn masked_texel(in: Out) -> vec4<f32> {
 @fragment
 fn fs_main(in: Out) -> @location(0) vec4<f32> {
     return masked_texel(in) * in.tint;
+}
+
+// The frame's sprites, premultiplied: an additive sprite has alpha 0, so the blend adds it.
+@fragment
+fn fs_sprite(in: Out) -> @location(0) vec4<f32> {
+    let t = masked_texel(in) * in.tint;
+    let a = select(t.a, 0.0, (in.flags & FLAG_ADDITIVE) != 0u);
+    return vec4<f32>(t.rgb * t.a, a);
 }
 
 // Shadows go into the shadow buffer as coverage only (max-blended, so overlaps don't add up); the
