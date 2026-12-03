@@ -6,11 +6,13 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use glam::DVec2;
 use unleashed_assets::BeltShape;
-use unleashed_protocol::{Command, Connection, NetEvent, ServerMsg};
+use unleashed_protocol::{BeltSimMsg, Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::{CHUNK_SIZE, World};
 
+use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation};
+use crate::inserters::{Event, Hands};
 use crate::lighting::{self, LitLamp};
 use crate::machines::MachineLook;
 use crate::wires;
@@ -55,6 +57,10 @@ pub struct Game {
     pub daytime: Option<f32>,
     /// Machines' animation clocks (see `machines`).
     machines: crate::machines::MachineClocks,
+    /// Belt lanes and their items, simulated from the bridge's `bs` messages.
+    pub belt_sim: BeltSim,
+    /// Inserter hands, replayed from the bridge's `ie` events.
+    pub hands: Hands,
 }
 
 impl Game {
@@ -83,6 +89,8 @@ impl Game {
             oldest_applied: None,
             daytime: None,
             machines: Default::default(),
+            belt_sim: Default::default(),
+            hands: Default::default(),
         })
     }
 
@@ -126,6 +134,33 @@ impl Game {
                         }
                     }
                     self.world.apply(env.tick, &env.msg);
+                    match &env.msg {
+                        ServerMsg::Welcome(_) => {
+                            self.belt_sim = Default::default();
+                            self.hands = Default::default();
+                        }
+                        ServerMsg::BeltSim(b) => {
+                            apply_belt_sim(&mut self.belt_sim, b);
+                            if !b.meta.is_empty() {
+                                log::debug!("bs: {} lanes", self.belt_sim.lane_count());
+                            }
+                        }
+                        ServerMsg::HandEvents(list) => {
+                            for e in list {
+                                let event = Event {
+                                    kind: e.kind,
+                                    tick: e.tick,
+                                    a: e.a,
+                                    b: e.b,
+                                    c: e.c,
+                                    hand: [e.hand[0] as f64 / 256.0, e.hand[1] as f64 / 256.0],
+                                    belt: e.belt,
+                                };
+                                self.hands.apply(e.unit, &event);
+                            }
+                        }
+                        _ => {}
+                    }
                     if let ServerMsg::Speeds(l) = &env.msg {
                         log::debug!("u.sp: {} crafting speeds {:?}", l.len(), &l[..l.len().min(8)]);
                     }
@@ -281,6 +316,15 @@ impl Game {
     ) -> (&[SpriteInstance], &[BoxInstance], Lighting) {
         self.boxes.clear();
         self.sorted.clear();
+        // The belt simulation runs at the animation clock; the lanes it asks to be read again go to
+        // the bridge.
+        let (tick, _) = belt_time(ticks);
+        self.belt_sim.advance_to(tick);
+        let keys = self.belt_sim.take_rereads();
+        if !keys.is_empty() {
+            log::debug!("bre: {} lanes to read again", keys.len());
+            self.conn.send(Command::Reread { keys });
+        }
         // The time of day, and how the frame is lit: with the night table's weight once the renderer
         // has the table, else greyed by the darkness.
         let (daytime, darkness) = lighting::sky_now(&self.world, self.daytime);
@@ -497,6 +541,45 @@ impl Game {
     }
 }
 
+/// The belt simulation's tick for animation time `ticks`, and how far between its previous tick
+/// and it the frame is (for `BeltSim::items`): the state after tick `floor(ticks) + 1`, `frac` of
+/// the way from the tick before.
+pub fn belt_time(ticks: f64) -> (u64, f64) {
+    (ticks.floor().max(0.0) as u64 + 1, ticks - ticks.floor())
+}
+
+/// Applies one `bs` message to the belt simulation: shapes first, then the removals, switches,
+/// reads, walls and drift checks. Holds, hints and packed checks are not used yet.
+fn apply_belt_sim(sim: &mut BeltSim, b: &BeltSimMsg) {
+    for m in &b.meta {
+        sim.set_shape(LaneShape {
+            key: m.key,
+            kind: m.kind,
+            length: m.length,
+            step: m.step,
+            points: m.points,
+            extra: m.extra,
+            next: m.next,
+        });
+    }
+    for &key in &b.dropped {
+        sim.remove(key);
+    }
+    for &(unit, off) in &b.switched {
+        sim.set_off(unit, off);
+    }
+    for r in &b.reads {
+        let items: Vec<(u64, u32, i32, u8)> = r.items.iter().map(|i| (i.uid, i.item, i.pos, i.stack)).collect();
+        sim.set_items(r.key, r.tick, &items);
+    }
+    for w in &b.walls {
+        sim.set_wall(w.key, w.tick, w.uid, w.pos);
+    }
+    for c in &b.checks {
+        sim.check(c.key, c.tick, Summary { count: c.count, front: c.front, back: c.back });
+    }
+}
+
 fn entity_box(w: &World, proto: u32, x: i64, y: i64, dir: u8) -> Option<BoxInstance> {
     let p = w.entity_protos.get(&proto)?;
     let [mut x1, mut y1, mut x2, mut y2] = p.selection;
@@ -522,4 +605,15 @@ fn make_box(x: i64, y: i64, sel: [f32; 4], colour: [f32; 4]) -> BoxInstance {
 fn srgb_to_linear(c: u8) -> f32 {
     let c = c as f32 / 255.0;
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn belt_time_is_the_tick_after_with_the_fraction() {
+        assert_eq!(belt_time(1000.25), (1001, 0.25));
+        assert_eq!(belt_time(0.0), (1, 0.0));
+    }
 }
