@@ -1507,6 +1507,7 @@ impl Graphics {
 ```
 `Game` gains `smoke: crate::smoke::Smoke`, `emitters: Vec<Emitter>` and
 `puff_scratch: Vec<DrawnPuff>`.
+On a `Welcome` (in `update`, next to the belt simulation's reset) call `self.smoke.clear()`.
 
 **Steps:**
 1. Before the `draw` closure, a table `smoke_sources: HashMap<u32, Vec<SmokeSource>>` by entity
