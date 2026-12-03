@@ -1081,3 +1081,307 @@ clearing, sand, `put`, power from an `electric-energy-interface`, `storage.machi
 **Acceptance:** `luac -p` (or `lua -e 'loadfile(...)'` if luac isn't installed) on control.lua
 passes; `python3 -m py_compile tools/capture/capture.py`; `python3 -c "import json;
 json.load(open('tools/capture/cases.json'))"`. The scene itself is checked by the tester afterwards.
+
+---
+
+# Wave 2
+
+Branch from `phase1` after wave 1's merge. W1a, W1b, BS2 and SM2 run in parallel (different files).
+The bridge's `u.ss`/`u.md` (BR1) needn't be merged for these: the protocol crate already decodes
+them. **Use your own cargo target dir** (`export CARGO_TARGET_DIR=<your worktree>/target-own`): the
+shared one served stale builds across worktrees in wave 1. Delete it before you finish.
+
+## W1a: The world keeps item and decorative names, decoratives, statuses and modules
+
+**Goal:** `World` takes in `iprotos`, `dprotos`, `dec`, `u.ss` and `u.md`.
+
+**Context:** `client/crates/world/src/lib.rs` (`World`, `apply`, `clear_world`, the tests) and the
+new `ServerMsg` variants and types in `client/crates/protocol/src/messages.rs` (`NamedProtos`,
+`DecorativesMsg`, `Decorative`, `Statuses`, `Modules`).
+
+**Files:** `client/crates/world/src/lib.rs` only.
+
+**Interfaces:** new `World` fields:
+```rust
+    /// Item prototype names by id (`iprotos`).
+    pub item_protos: HashMap<u32, String>,
+    /// Decorative prototype names by id (`dprotos`).
+    pub decorative_protos: HashMap<u32, String>,
+    /// Each chunk's decoratives (`dec`), by chunk.
+    pub decoratives: HashMap<(i32, i32), Vec<unleashed_protocol::Decorative>>,
+    /// Machine statuses by unit number (`u.ss`: 0 working, 1 idle, 2 no power, ...).
+    pub statuses: HashMap<u64, u8>,
+    /// The modules in each machine's slots by unit number (`u.md`: item ids, 0 an empty slot).
+    pub modules: HashMap<u64, Vec<u32>>,
+```
+
+**Steps:**
+1. `apply`: `ItemProtos` / `DecorativeProtos` insert their pairs. `Decoratives`: part 1 replaces
+   the chunk's list, later parts append. `Statuses` and `Modules` insert/replace per unit. Remove
+   those five from the ignore arm (leave `HandEvents`, `BeltSim` and `Other` there: the app takes
+   those).
+2. `Welcome` also clears `item_protos` and `decorative_protos`. `clear_world` also clears
+   `decoratives`, `statuses` and `modules`.
+
+**Acceptance:** tests: two `dec` parts for one chunk → 3 decoratives (2 + 1), then a new part 1 →
+only its own; `u.ss` then a newer `u.ss` for the same unit → the newer status; `iprotos` → names by
+id; a `Welcome` empties item names, decoratives, statuses and modules.
+
+---
+
+## W1b: The game runs the belt simulation and the inserter hands
+
+**Goal:** `Game` feeds `bs` into a `BeltSim` and `ie` into `Hands`, advances the simulation with the
+animation clock, and sends the simulation's re-reads to the bridge.
+
+**Context:** `client/crates/app/src/game.rs` (`Game`, `connect`, `update`, `scene`),
+`client/crates/app/src/belt_sim.rs` (the public API: `set_shape`, `remove`, `set_off`,
+`set_items`, `set_wall`, `check`, `advance_to`, `take_rereads`, `LaneShape`, `Summary`),
+`client/crates/app/src/inserters.rs` (`Hands::apply`, `Event`), and in
+`client/crates/protocol/src/messages.rs`: `BeltSimMsg` (held as `ServerMsg::BeltSim(Box<..>)`),
+`HandEvent`; `Command::Reread` in `protocol/src/lib.rs`.
+
+**Files:** `client/crates/app/src/game.rs` only.
+
+**Interfaces:** new `Game` fields `pub belt_sim: crate::belt_sim::BeltSim` and
+`pub hands: crate::inserters::Hands`, and
+```rust
+/// The belt simulation's tick for animation time `ticks`, and how far between its previous tick
+/// and it the frame is (for `BeltSim::items`): the state after tick `floor(ticks) + 1`, `frac` of
+/// the way from the tick before.
+pub fn belt_time(ticks: f64) -> (u64, f64);
+```
+
+**Steps:**
+1. `update()`, for each message (after `self.world.apply`):
+   - `Welcome`: `self.belt_sim = Default::default(); self.hands = Default::default();`
+   - `BeltSim(b)`: in this order: each `meta` → `set_shape(LaneShape { key, kind, length, step,
+     points, extra, next })`; each `dropped` → `remove`; each `switched` → `set_off(unit, off)`;
+     each `reads` → `set_items(key, tick, &items)` (items as `(uid, item, pos, stack)` tuples);
+     each `walls` → `set_wall`; each `checks` → `check(key, tick, Summary { count, front, back })`.
+     Leave `holds`, `hints` and `packed` (BS2 adds them).
+   - `HandEvents(list)`: each → `self.hands.apply(e.unit, &Event { kind, tick, a, b, c, hand:
+     [hand[0] as f64 / 256.0, hand[1] as f64 / 256.0], belt })`.
+2. `scene()`, before drawing (the belt items are drawn in wave 3): `let (t, _) = belt_time(ticks);
+   self.belt_sim.advance_to(t);` then `let keys = self.belt_sim.take_rereads();` and when not
+   empty `self.conn.send(Command::Reread { keys })` with a `log::debug!` of how many.
+3. `belt_time(ticks)`: `(ticks.floor().max(0.0) as u64 + 1, ticks - ticks.floor())`.
+4. Once every 600 frames or so is too fiddly: instead log at debug level, on each `bs` message with
+   `meta` in it, `"bs: {} lanes"` with `belt_sim.lane_count()`.
+
+**Out of scope:** drawing (wave 3); BS2's messages.
+
+**Acceptance:** a unit test for `belt_time`: `1000.25` → `(1001, 0.25)`; `0.0` → `(1, 0.0)`. The
+rest is wiring, checked in wave 3 with the game.
+
+---
+
+## BS2: Splitters, holds, hints and packed checks in the belt simulation
+
+**Goal:** items cross splitters (by input and output priority, filter, or alternating), lanes the
+bridge says are held don't cross until read again, crossing hints steer items, and packed-lane
+checks compare item ids.
+
+**Context:** read `client/crates/app/src/belt_sim.rs` in full (as merged: `Join`, `hand_on`,
+`step`, `compare`, `restate`, `Pending`, the history), and the `bs` row of
+`~/repos/Unleashed-Bridge/docs/PROTOCOL.md` for `lm` kinds 5 and 6, `extra`, `sh`, `sx`, `pu`.
+
+**Files:** `client/crates/app/src/belt_sim.rs` only.
+
+**Splitter lanes** (from a lane's key: `unit = key / 8`, `line = key % 8`; `line` 1-8):
+- A **splitter** has inputs (kind 5) on lines 1-4 and outputs (kind 6) on lines 5-8. Side
+  `s = (line - 1) % 2` (lines 1, 3, 5, 7 are side 0). Half `h`: inputs 1-2 half 0, 3-4 half 1;
+  outputs 5-6 half 0, 7-8 half 1. The output for side `s`, half `h` is line `5 + 2h + s`.
+- A **lane splitter** (its unit has no lane on lines 5-8) has inputs on lines 1-2 and outputs on
+  lines 3-4 (kind 6), one half: side `s = line - 1` for inputs, the output for side `s` is line
+  `3 + s`.
+- `extra` (any of the unit's lanes): input priority `extra % 3`, output priority `(extra / 3) % 3`
+  (0 none, 1 left = half 0, 2 right = half 1), filter item `extra / 9` (0 none).
+
+**Interfaces:**
+```rust
+impl BeltSim {
+    /// `sh`: the lane (a splitter's input) is held as its last read had it: its items don't cross
+    /// until its next read is applied.
+    pub fn set_hold(&mut self, key: i64);
+    /// `sx`: on `tick`, splitter `unit`'s side `side` had item `out[0]` on its half 0 output and
+    /// `out[1]` on its half 1 output (0: none).
+    pub fn hint(&mut self, unit: u64, side: u8, tick: u64, out: [u64; 2]);
+    /// `pu`: a packed lane's front and back item ids on `tick`; asks for a re-read when they differ.
+    pub fn check_packed(&mut self, key: i64, tick: u64, front_uid: u64, back_uid: u64);
+}
+```
+New `Join::Split { unit: u64, side: u8, half: u8 }` for kind 5 lanes (set in `join_for`, instead
+of nothing). `Lane` gains `held: bool`. `BeltSim` gains `toggle: HashMap<(u64, u8), u8>` (the
+half a side tries first) and `hinted: HashMap<u64, (u8, u64)>` (item uid → (half, tick)).
+History entries gain the front and back items' uids (0 when empty): `(u64, Summary, u64, u64)`.
+`Pending` gains `Packed(i64, u64, u64)`.
+
+**Steps:**
+1. `join_for`: a kind 5 lane gets `Split` with its unit, side and half (lane splitter: half 0).
+2. `hand_on`: handle `Split` lanes in a pass of their own **before** the others, ordered by
+   `(unit, side)` and, within a side, the priority input half first (input priority 1 → half 0
+   first, 2 → half 1 first, 0 → half 0 first). For each such lane whose front item is at 0 and
+   that isn't `held` or `off`:
+   - Candidate halves, in order:
+     - the item's uid is in `hinted` → only that half;
+     - else a filter is set: the item matches → only the output-priority half (half 0 when the
+       priority is 0); it doesn't → only the other half;
+     - else an output priority is set → that half, then the other;
+     - else (alternating) → `toggle[(unit, side)]` (default 0), then the other.
+     For a lane splitter, only half 0 exists: drop half 1 from the list.
+   - Take the first candidate whose output lane exists and has room at its back (as `Back` joins:
+     no item past `length - GAP`), move the item there at `pos = prev = length`. When alternating,
+     set `toggle[(unit, side)]` to the other half from the one used. Remove a used `hinted` entry.
+3. `set_hold`: sets `held`; `apply_read` (any read of that lane) clears it.
+4. `hint`: insert `(out[0] → (0, tick))` and `(out[1] → (1, tick))` for non-zero ids.
+   `advance_to` drops `hinted` entries older than 600 ticks before the current tick.
+5. `check_packed`: like `check` (queued when ahead; compared against the history entry for `tick`
+   otherwise): a re-read when the entry's front or back uid differs.
+6. Every history push (in `step` and `restate`) records the uids too.
+
+**Out of scope:** the `sx` inputs (`in0`, `in1`); `/f3d-bs crossings game`; quality; stack heights.
+
+**Acceptance:** tests with a splitter (unit 10) going east: input lanes 81 (line 1), 83 (line 3),
+output lanes 85 (line 5), 87 (line 7), each a straight lane of length 128, step 8, joins worked out
+from kinds; items placed at pos 0 on the inputs:
+- Alternating: three items one after another on lane 81 (each reaching 0 on successive hand-ons:
+  put one at 0, advance, put the next at 0, ...) go to 85, 87, 85.
+- Output priority left (`extra = 3`): two items go to 85 (the second once there's room).
+- Filter (`extra = 9 * 7 + 3 * 1`, item 7 to the left): item 7 goes to 85, item 8 to 87; with 87
+  full, item 8 waits.
+- Held: `set_hold(81)` → the front item stays at 0 over 5 ticks; a new read of 81 → it crosses.
+- Hint: `hint(10, 0, t, [0, 55])` → item 55 at the front of 81 goes to 87 even when the toggle says
+  85.
+- Lane splitter (unit 11, inputs 89, 90 kind 5, outputs 91, 92 kind 6): an item on 89 goes to 91,
+  one on 90 to 92.
+- Packed check: matching uids → no re-read; a different front uid → re-read.
+
+---
+
+## SM2: The smoke simulation
+
+**Goal:** `app/src/smoke.rs` turns smoke emitters into puffs that rise, drift, grow and fade by
+their `trivial-smoke` prototype, deterministically for a given tick.
+
+**Context:** `client/crates/assets/src/smoke.rs` (`SmokeLook`, `SmokeSource`, merged). Pure logic;
+SM3 builds emitters from working machines and draws the puffs.
+
+**Files:** create `client/crates/app/src/smoke.rs`; `client/crates/app/src/main.rs` (`mod smoke;`).
+Start the module with `#![allow(dead_code)]` and a comment that SM3 uses it.
+
+**Interfaces:**
+```rust
+use std::collections::HashMap;
+use std::sync::Arc;
+use unleashed_assets::SmokeLook;
+
+/// The most puffs alive at once; emitters skip spawning beyond it.
+pub const MAX_PUFFS: usize = 4096;
+/// Wind drift for smoke `affected_by_wind`, tiles per tick (east). Tuned against captures.
+pub const WIND: [f64; 2] = [0.005, 0.0];
+/// The most ticks one `advance_to` simulates.
+const MAX_CATCH_UP: u64 = 300;
+
+/// One smoke source of one entity, placed on the map.
+#[derive(Clone, Debug)]
+pub struct Emitter {
+    /// Unique per entity and source (SM3: unit * 8 + source index).
+    pub id: u64,
+    /// Where puffs start, tiles (the entity's position plus the source's position for its direction).
+    pub at: [f64; 2],
+    pub smoke: Arc<str>,
+    pub frequency: f64,
+    pub deviation: [f64; 2],
+    pub vertical_speed: f64,
+    pub vertical_speed_deviation: f64,
+    pub frame_deviation: f64,
+    pub height: f64,
+    pub vertical_slowdown: f64,
+}
+
+#[derive(Clone, Debug)]
+struct Puff {
+    smoke: Arc<str>,
+    pos: [f64; 2],
+    prev: [f64; 2],
+    height: f64,
+    prev_height: f64,
+    vz: f64,
+    age: u32,
+    duration: u32,
+    frame0: f64,
+}
+
+/// A puff to draw.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnPuff {
+    pub smoke: Arc<str>,
+    /// Map position of its centre, tiles, raised by its height.
+    pub pos: [f64; 2],
+    pub scale: f64,
+    /// 0-1, times the smoke's own colour alpha when drawn.
+    pub opacity: f64,
+    /// Animation time for its frame (`Layer::rect_at`).
+    pub progress: f64,
+}
+
+#[derive(Default)]
+pub struct Smoke {
+    puffs: Vec<Puff>,
+    /// Puffs owed per emitter id (fractional).
+    owed: HashMap<u64, f64>,
+    tick: Option<u64>,
+}
+
+impl Smoke {
+    /// Simulates to `tick`, emitting from `emitters` on every tick in between.
+    pub fn advance_to(&mut self, tick: u64, emitters: &[Emitter], looks: &HashMap<String, SmokeLook>);
+    /// Every puff, `frac` of the way from its previous tick.
+    pub fn puffs(&self, frac: f64, looks: &HashMap<String, SmokeLook>, out: &mut Vec<DrawnPuff>);
+    pub fn len(&self) -> usize;
+}
+
+/// A number in [0, 1) from three integers (splitmix64 of their mix).
+fn random(a: u64, b: u64, c: u64) -> f64;
+```
+
+**Steps:**
+1. `random`: `x = a ^ b.wrapping_mul(0x9E3779B97F4A7C15) ^ c.wrapping_mul(0xC2B2AE3D27D4EB4F)`, then
+   splitmix64 (`x += 0x9E3779B97F4A7C15; z = x; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9; z = (z ^ (z
+   >> 27)) * 0x94D049BB133111EB; z ^ (z >> 31)`, all wrapping), and `(z >> 11) as f64 / 2^53`.
+2. `advance_to(t, ...)`: tick None → set to `t`, return. `t <= tick` → return. Further than
+   `MAX_CATCH_UP` → jump to `t - MAX_CATCH_UP`. Then for each tick `n` up to `t`:
+   a. **Step puffs:** for each: `prev = pos`, `prev_height = height`, `age += 1`; if its look is
+      `affected_by_wind`, `pos += WIND`; `height += vz`; `vz *= vertical_slowdown` (from the
+      emitter, stored on the puff at spawn: add a `slowdown: f64` field); then drop puffs with
+      `age >= duration`.
+   b. **Emit:** drop `owed` entries for ids not in `emitters`. For each emitter (skipped when its
+      `smoke` has no look): a new id starts with `owed = random(id, 0, 1)` (so sources don't puff in
+      step); `owed += frequency / 60`; while `owed >= 1` and fewer than `MAX_PUFFS` puffs: spawn
+      with `k` counting spawns this tick, `r(i) = random(id, n, k * 8 + i)`:
+      `pos = at + [deviation[0] * (2 r(0) - 1), deviation[1] * (2 r(1) - 1)]`, `prev = pos`,
+      `height = prev_height = emitter.height`, `vz = vertical_speed + vertical_speed_deviation *
+      (2 r(2) - 1)`, `age 0`, `duration` from the look, `frame0 = frame_deviation * r(3)`; `owed -= 1`.
+3. `puffs(frac, ...)`: for each puff with a look: `a = age as f64 + frac` (capped at duration);
+   position `lerp(prev, pos, frac)` with y minus `lerp(prev_height, height, frac)`; `scale =
+   start + (end - start) * min(a / spread, 1)` (spread 0 → end scale); `opacity = fade_in_factor *
+   fade_away_factor` with `fade_in_factor = min(a / fade_in, 1)` (1 when fade_in is 0) and
+   `fade_away_factor = min((duration - a) / fade_away, 1)` (1 when fade_away is 0), clamped 0..1;
+   `progress = a + frame0`.
+
+**Acceptance:** tests with a hand-made `SmokeLook` ("s": duration 100, fade_in 10, fade_away 50,
+spread 100, start 0.2, end 1.0, affected_by_wind true, one placeholder layer) and an emitter of
+frequency 60 (one puff a tick), no deviations, vertical speed 0.1, slowdown 1.0, height 0, at
+`[0, 0]`:
+- `advance_to(0)` then `advance_to(10)` → 10 puffs (`len()`; the first tick's `owed` may round to
+  one more or less: assert 9..=11).
+- After 200 ticks, at most 100 + 1 alive (they expire at age 100).
+- One puff (frequency so low that exactly one spawned: test by emitting with frequency 60 for a
+  single tick, then an empty emitter list): at age 10, `puffs(0.0)`: scale `0.2 + 0.8 * 0.1 =
+  0.28`, opacity 1.0 (fade_in reached, fade_away (100-10)/50 capped 1), position `[0.05, -1.0]`
+  (wind 0.005 x 10; height 0.1 x 10).
+- At age 75 its opacity is `(100 - 75) / 50 = 0.5`.
+- Determinism: two `Smoke`s fed the same calls give equal `puffs` output.
+- `MAX_PUFFS` holds with a huge frequency.
+- `random` stays in [0, 1) over 10,000 inputs.
