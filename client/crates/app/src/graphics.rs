@@ -571,7 +571,7 @@ impl Graphics {
     /// shadows, which aren't drawn for items. Cached by item name when first used.
     fn item_layers(&mut self, name: &str, variation: u32) -> Option<Arc<Vec<Layer>>> {
         if let Some(list) = self.item_layers.get(name) {
-            return Some(list[variation as usize % list.len()].clone());
+            return list.get(variation as usize % list.len().max(1)).cloned();
         }
         let db = self.db.as_ref()?;
         let item = db.items.get(name)?;
@@ -583,9 +583,9 @@ impl Graphics {
                 Arc::new(kept.cloned().collect())
             })
             .collect();
-        let pick = list[variation as usize % list.len()].clone();
+        let pick = list.get(variation as usize % list.len().max(1)).cloned();
         self.item_layers.insert(Arc::from(name), list);
-        Some(pick)
+        pick
     }
 
     /// Adds an item's picture (variation `variation`) centred on `centre` (tiles), with sort keys
