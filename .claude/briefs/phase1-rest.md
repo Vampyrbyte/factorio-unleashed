@@ -1799,3 +1799,70 @@ fn elbow(base: (f64, f64), base_h: f64, hand: (f64, f64), hand_h: f64, l1: f64, 
    straight drawing.
 3. Tests of `elbow`: base (0,0) h 0, hand (1.2, 0) h 0, l1 = l2 = 1 → `(0.6, -0.8)`; hand (3, 0)
    (out of reach) → `(1.5, 0)`; hand straight south (0, 1.2) → `(0, 0.6 - 0.8)` = `(0, -0.2)`.
+
+# Wave 5: fixes from the second live check (2026-12-03 evening)
+
+The user's `look.py` run (~/.cache/factorio-unleashed/look/20261203-191758) failed all three cases.
+Smoke is left for the next run (the wind fix wasn't in the build they ran). Same rules as before: own
+cargo target dir (`<worktree>/target-own`, deleted at the end), fmt, clippy with no warnings (read the
+whole output), tests. Evidence pictures: `~/.cache/factorio-unleashed/harness/20261203-191210/<case>/
+compare.png` (game | ours | diff).
+
+## T1 (investigation, needs the capture instance): trees get the wrong colour
+
+The same tree shows red in the game and light brown/green/grey-blue in ours (natural compare.png: the
+game's tree area has ~10x the red pixels of ours). Tint maths is ruled out (the game's reds are as
+dark as a plain multiply of the grey leaves). The bridge sends `tc` = `tree_color_index` (1-based)
+and `tv` (`mod/scripts/u2d_variants.lua`, hooked in `world_chunk.lua`); the client takes `tc - 1`
+(`world/src/lib.rs` `index`) and picks `colors[i % len]` (`app/src/graphics.rs` `tree_colour_index`).
+Shapes match (tree-08 / -red / -brown share pictures and differ only in `colors`), so either the
+prototype name, the colour index or its use is wrong. Find which with ground truth from the game
+(names, positions, `graphics_variation`, `tree_color_index` of trees around -150,100) against what
+the client receives and draws, fix it, and report the cause.
+
+## B1: Beacon module slots not drawn
+
+The bridge's `u.md` covers beacons (`u2d_modules.lua` MODULE_TYPES). The beacon prototype's
+`graphics_set.module_visualisations` has slots with `render_layer: "lower-object"`, `pictures` with
+`variation_count` (one per module tier) and `has_empty_slot` / `apply_module_tint: "primary"`.
+**Files:** `client/crates/assets/src/machines.rs`, `client/crates/app/src/graphics.rs` (module
+drawing near "Module slots"), `client/crates/app/src/game.rs` (where `modules` comes from `u.md`).
+Find why a beaconed scene (capture `machines`: a beacon with speed modules) draws no module slots:
+parsing (`WorkingGraphics` for the beacon type, its `modules`), the `u.md` lookup by unit, or the
+draw (layer order, variation pick). Fix; add a test with the beacon prototype's shape (from
+`~/factorio/script-output/data-raw-dump.json`, `beacon.beacon`) that a beacon with two speed modules
+yields module layers.
+
+## U1: Underground belt exit drawn the wrong way round
+
+Still wrong after F2a/F2b: the exit end looks like an entrance / faces backwards. **Files:**
+`client/crates/assets/src/graphics.rs` (`Selector.belt_output`, `direction_out`), `app/src/graphics.rs`,
+`app/src/game.rs` (`belt_output` from `extra.u == "o"`). Check against the game's sprite sheets
+(`~/factorio/data/base/graphics/entity/underground-belt/`, open them) and `logistics/compare.png`:
+which sheet (`direction_in` / `direction_out`) and which row (direction, and whether an output's row
+is its direction or the opposite) the game uses for each end, and whether the `u` field arrives for
+the exit. Fix with a unit test for an east-running pair: entrance and exit rects.
+
+## S1: Items after a splitter wander and change belt
+
+In the client's belt simulation (`client/crates/app/src/belts.rs` and its splitter code from BS2/F3)
+items leaving a splitter move around, sometimes onto the other belt. Find the cause (lane mapping on
+the splitter's two outputs, positions handed to the next belt, re-sorting by `where_uid`, or the
+`bs` resync moving them) and fix. Tests: an item leaving each splitter output stays on that output's
+belt and its lane, and moves only along the belt; a resync with the same items doesn't move them
+sideways.
+
+## I1: Inserter arms too tall, and come apart at the elbow
+
+**File:** `client/crates/app/src/graphics.rs` (the arm in `place`, `elbow`). Two faults:
+1. Too tall: `l1`, `l2` are the sprites' heights (1.06 and 1.28 tiles) for a reach of 1-1.2 tiles,
+   so the elbow rises ~1 tile. Use arm lengths from the reach instead: `l1 = l2 = 0.55 * R`, `R` the
+   larger of |pickup| and |drop| (from `ArmSpec` / `InserterArm`), so the elbow rises a little
+   (~0.3-0.4 tiles) at full reach.
+2. Comes apart: the hand picture is drawn with its own length back from the hand, so its back end
+   misses the elbow whenever the screen distance elbow→hand isn't the sprite's length (north/south
+   arms, where height and ground lie on the same screen axis). Draw the hand picture from the elbow
+   to the hand, stretched to that length like the base piece.
+Tests: `elbow` for R = 1.2 gives a rise between 0.25 and 0.45; for each of the 4 directions and a
+hand at pickup, drop and half way, the base piece's end and the hand piece's start are the same
+point (factor the segment endpoints into a function you can test).
