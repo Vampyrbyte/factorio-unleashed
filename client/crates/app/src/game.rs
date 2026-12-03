@@ -452,14 +452,27 @@ impl Game {
             })
             .unwrap_or_default();
         // Entities' smoke sources, by prototype (the emitters are rebuilt each frame).
-        let smoke_sources: HashMap<u32, Vec<SmokeSource>> = self
+        // Smoke sources by prototype, with the length of the entity's animation cycle in ticks (a
+        // source's `frequency` is puffs per cycle): its first animated layer's, else a second.
+        let smoke_sources: HashMap<u32, (Vec<SmokeSource>, f64)> = self
             .graphics
             .as_ref()
             .and_then(|g| g.db.as_ref())
             .map(|db| {
                 w.entity_protos
                     .iter()
-                    .filter_map(|(&id, p)| Some((id, db.entity_smoke.get(&p.name)?.clone())))
+                    .filter_map(|(&id, p)| {
+                        let sources = db.entity_smoke.get(&p.name)?.clone();
+                        let mut layers = Vec::new();
+                        if let Some(g) = db.entities.get(&p.name) {
+                            g.resolve(unleashed_assets::Selector::default(), &mut layers);
+                        }
+                        let cycle = layers
+                            .iter()
+                            .find_map(|l| l.anim.as_ref().filter(|a| a.speed > 0.0 && a.frames.len() > 1))
+                            .map_or(60.0, |a| a.frames.len() as f64 / a.speed as f64);
+                        Some((id, (sources, cycle)))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -717,12 +730,13 @@ impl Game {
                         &mut self.boxes,
                     );
                     // A working machine's smoke sources puff from its position.
-                    if let Some(sources) = smoke_sources.get(&e.proto)
+                    if let Some((sources, cycle)) = smoke_sources.get(&e.proto)
                         && e.unit != 0
                         && w.states.get(&e.unit).is_some_and(|&state| state != 0)
                     {
                         let pos = [e.x as f64 / 256.0, e.y as f64 / 256.0];
-                        emitters_for(e.unit, pos, crate::belts::dir4(dir) as usize, sources, &mut self.emitters);
+                        let dir4 = crate::belts::dir4(dir) as usize;
+                        emitters_for(e.unit, pos, dir4, sources, *cycle, &mut self.emitters);
                     }
                 }
             }
@@ -860,7 +874,14 @@ pub fn belt_time(ticks: f64) -> (u64, f64) {
 
 /// An entity's smoke emitters: one per smoke source, at its position for the entity's direction.
 /// Each source's id is its entity's unit times 8 plus its index, so it is stable between frames.
-fn emitters_for(unit: u64, pos: [f64; 2], dir4: usize, sources: &[SmokeSource], out: &mut Vec<Emitter>) {
+fn emitters_for(
+    unit: u64,
+    pos: [f64; 2],
+    dir4: usize,
+    sources: &[SmokeSource],
+    cycle_ticks: f64,
+    out: &mut Vec<Emitter>,
+) {
     for (i, src) in sources.iter().take(8).enumerate() {
         let offset = src.positions[dir4];
         out.push(Emitter {
@@ -868,6 +889,7 @@ fn emitters_for(unit: u64, pos: [f64; 2], dir4: usize, sources: &[SmokeSource], 
             at: [pos[0] + offset[0] as f64, pos[1] + offset[1] as f64],
             smoke: Arc::clone(&src.name),
             frequency: src.frequency as f64,
+            cycle_ticks,
             deviation: src.deviation.map(|d| d as f64),
             vertical_speed: src.vertical_speed as f64,
             vertical_speed_deviation: src.vertical_speed_deviation as f64,
@@ -1006,7 +1028,7 @@ mod tests {
     #[test]
     fn an_emitter_sits_at_the_entity_plus_the_source_position_for_its_direction() {
         let mut out = Vec::new();
-        emitters_for(7, [10.0, 10.0], 1, &[source("smoke", 4.0)], &mut out);
+        emitters_for(7, [10.0, 10.0], 1, &[source("smoke", 4.0)], 60.0, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].id, 56);
         assert_eq!(out[0].at, [8.0, 11.0]);
@@ -1019,7 +1041,7 @@ mod tests {
     #[test]
     fn each_source_of_an_entity_gets_its_own_id() {
         let mut out = Vec::new();
-        emitters_for(7, [0.0, 0.0], 0, &[source("a", 1.0), source("b", 1.0)], &mut out);
+        emitters_for(7, [0.0, 0.0], 0, &[source("a", 1.0), source("b", 1.0)], 60.0, &mut out);
         let ids: Vec<u64> = out.iter().map(|e| e.id).collect();
         assert_eq!(ids, [56, 57]);
         assert_eq!(out[1].at, [1.0, 2.0]);

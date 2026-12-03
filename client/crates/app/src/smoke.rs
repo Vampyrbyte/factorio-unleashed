@@ -21,6 +21,8 @@ pub struct Emitter {
     pub at: [f64; 2],
     pub smoke: Arc<str>,
     pub frequency: f64,
+    /// The entity's animation cycle, ticks: `frequency` is puffs per cycle (Factorio's SmokeSource).
+    pub cycle_ticks: f64,
     pub deviation: [f64; 2],
     pub vertical_speed: f64,
     pub vertical_speed_deviation: f64,
@@ -38,6 +40,9 @@ struct Puff {
     height: f64,
     prev_height: f64,
     vz: f64,
+    /// Its drift, tiles per tick: the wind's when it was puffed out, slowing by its smoke's
+    /// `movement_slow_down_factor` each tick.
+    vel: [f64; 2],
     /// How much `vz` shrinks each tick (from the emitter).
     slowdown: f64,
     age: u32,
@@ -148,10 +153,10 @@ impl Smoke {
             p.prev = p.pos;
             p.prev_height = p.height;
             p.age += 1;
-            if looks.get(&*p.smoke).is_some_and(|l| l.affected_by_wind) {
-                p.pos[0] += wind[0];
-                p.pos[1] += wind[1];
-            }
+            p.pos[0] += p.vel[0];
+            p.pos[1] += p.vel[1];
+            let slow = looks.get(&*p.smoke).map_or(1.0, |l| l.slow_down as f64);
+            p.vel = [p.vel[0] * slow, p.vel[1] * slow];
             p.height += p.vz;
             p.vz *= p.slowdown;
         }
@@ -171,7 +176,7 @@ impl Smoke {
             };
             // A new source starts at a random point in its cycle, so sources don't puff in step.
             let mut due = *self.owed.entry(e.id).or_insert_with(|| random(e.id, 0, 1));
-            due += e.frequency / 60.0;
+            due += e.frequency / e.cycle_ticks.max(1.0);
             let mut k = 0;
             while due >= 1.0 && self.puffs.len() < MAX_PUFFS {
                 let base = k * 8;
@@ -186,6 +191,7 @@ impl Smoke {
                     height: e.height,
                     prev_height: e.height,
                     vz,
+                    vel: if look.affected_by_wind { wind } else { [0.0, 0.0] },
                     slowdown: e.vertical_slowdown,
                     age: 0,
                     duration: look.duration,
@@ -265,6 +271,7 @@ mod tests {
             at: [0.0, 0.0],
             smoke: Arc::from("s"),
             frequency,
+            cycle_ticks: 60.0,
             deviation: [0.0, 0.0],
             vertical_speed: 0.1,
             vertical_speed_deviation: 0.0,
@@ -503,5 +510,37 @@ mod tests {
         // North: y goes negative.
         smoke.set_wind(0.01, 0.0);
         assert!(smoke.wind[0].abs() < 1e-12 && (smoke.wind[1] + 0.01).abs() < 1e-12, "{:?}", smoke.wind);
+    }
+
+    #[test]
+    fn a_puff_drifts_with_the_wind_and_slows() {
+        let mut looks = looks();
+        looks.get_mut("s").unwrap().slow_down = 0.995;
+        let mut smoke = Smoke::default();
+        smoke.set_wind(0.02, 0.25);
+        smoke.advance_to(0, &[], &looks);
+        // One puff, then nothing more.
+        smoke.advance_to(1, &[emitter(1, 60.0)], &looks);
+        smoke.advance_to(90, &[], &looks);
+        let mut out = Vec::new();
+        smoke.puffs(1.0, &looks, &mut out);
+        assert_eq!(out.len(), 1);
+        // 0.02 x (1 + 0.995 + ... 89 terms) = 0.02 x (1 - 0.995^89) / 0.005.
+        let want = 0.02 * (1.0 - 0.995f64.powi(89)) / 0.005;
+        assert!((out[0].pos[0] - want).abs() < 1e-6, "x {} want {want}", out[0].pos[0]);
+    }
+
+    #[test]
+    fn frequency_is_puffs_per_animation_cycle() {
+        let mut looks = looks();
+        // Long-lived, so every puff of the two cycles is still there to count.
+        looks.get_mut("s").unwrap().duration = 1000;
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, &[], &looks);
+        let mut e = emitter(1, 3.0);
+        e.cycle_ticks = 120.0;
+        smoke.advance_to(240, &[e], &looks);
+        // Two cycles of 3 puffs (give or take one for the random start).
+        assert!((5..=7).contains(&smoke.len()), "{}", smoke.len());
     }
 }
