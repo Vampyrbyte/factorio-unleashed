@@ -257,6 +257,131 @@ impl States {
     }
 }
 
+/// `iprotos` / `dprotos`: prototype ids and names, in parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NamedProtos {
+    pub part: u32,
+    pub parts: u32,
+    /// `(id, name)`.
+    pub list: Vec<(u32, String)>,
+}
+
+/// One decorative: its prototype id, the tile within its chunk (0-31) and its amount (1-255).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Decorative {
+    pub id: u32,
+    pub x: u8,
+    pub y: u8,
+    pub amount: u8,
+}
+
+/// `dec`: a chunk's decoratives (part `part` of `parts`; the first part replaces the chunk's list).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DecorativesMsg {
+    pub cx: i32,
+    pub cy: i32,
+    pub part: u32,
+    pub parts: u32,
+    pub list: Vec<Decorative>,
+}
+
+/// One `ie` record: `kind` 1 picked, 2 dropped, 3 status, 4 sync, 5 gone, 6 placed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HandEvent {
+    pub kind: u8,
+    pub unit: u64,
+    pub tick: u64,
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+    /// The hand's position, 1/256 tile.
+    pub hand: [i64; 2],
+    pub belt: u64,
+}
+
+/// `bs` `lm`: one lane's shape.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LaneMeta {
+    pub key: i64,
+    pub kind: u8,
+    pub length: i32,
+    pub step: i32,
+    /// Line positions 0 (exit end), length / 2 and length (entry end) on the map.
+    pub points: [[i64; 2]; 3],
+    pub extra: i64,
+    pub next: i64,
+}
+
+/// `bs` `sl`: one item of a lane read in full.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LaneItem {
+    pub uid: u64,
+    pub item: u32,
+    pub pos: i32,
+    pub stack: u8,
+}
+
+/// `bs` `sl`: every item on one lane at `tick`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LaneRead {
+    pub key: i64,
+    pub tick: u64,
+    pub items: Vec<LaneItem>,
+}
+
+/// `bs` `ew`: a lane leading out, its front item and where it was at `tick`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LaneWall {
+    pub key: i64,
+    pub tick: u64,
+    pub uid: u64,
+    pub pos: i32,
+}
+
+/// `bs` `pc`: a drift check (front and back -1 when empty).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LaneCheck {
+    pub key: i64,
+    pub tick: u64,
+    pub count: u32,
+    pub front: i32,
+    pub back: i32,
+}
+
+/// `bs` `sx`: a splitter crossing hint.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SplitHint {
+    pub unit: u64,
+    pub side: u8,
+    pub tick: u64,
+    pub out: [u64; 2],
+    pub inputs: [u64; 2],
+}
+
+/// `bs`: one part of a belt simulation update.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BeltSimMsg {
+    pub part: u32,
+    pub parts: u32,
+    /// `p`: ticks between updates.
+    pub period: Option<u32>,
+    /// `fx`, `fy`, `fr`: the simulated square's centre (1/256 tile) and half side (tiles).
+    pub square: Option<([i64; 2], u32)>,
+    pub meta: Vec<LaneMeta>,
+    pub reads: Vec<LaneRead>,
+    pub walls: Vec<LaneWall>,
+    /// `sh`: (key, tick).
+    pub holds: Vec<(i64, u64)>,
+    pub checks: Vec<LaneCheck>,
+    /// `pu`: (key, front uid, back uid).
+    pub packed: Vec<(i64, u64, u64)>,
+    /// `dl`.
+    pub dropped: Vec<i64>,
+    /// `of`: (belt unit, switched off).
+    pub switched: Vec<(u64, bool)>,
+    pub hints: Vec<SplitHint>,
+}
+
 #[derive(Debug, Clone)]
 pub enum ServerMsg {
     Welcome(Welcome),
@@ -278,6 +403,20 @@ pub enum ServerMsg {
     /// `u.sp`: crafting machines' current crafting speed (modules and beacons included), as
     /// `(unit, speed)`.
     Speeds(Vec<(u64, f32)>),
+    /// `iprotos`: item prototype ids and names.
+    ItemProtos(NamedProtos),
+    /// `dprotos`: decorative prototype ids and names.
+    DecorativeProtos(NamedProtos),
+    /// `dec`: one chunk's decoratives.
+    Decoratives(DecorativesMsg),
+    /// `ie`: inserter hand events.
+    HandEvents(Vec<HandEvent>),
+    /// `bs`: one part of a belt simulation update.
+    BeltSim(Box<BeltSimMsg>),
+    /// `u.ss`: each machine's status, as `(unit, status)`.
+    Statuses(Vec<(u64, u8)>),
+    /// `u.md`: each machine's module item ids, as `(unit, modules)`.
+    Modules(Vec<(u64, Vec<u32>)>),
     /// A message type the client doesn't handle yet.
     Other(String),
 }
@@ -355,11 +494,189 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                 let pairs = list.as_chunks::<2>().0.iter();
                 ServerMsg::Speeds(pairs.filter_map(|[u, s]| Some((u.as_u64()?, s.as_f64()? as f32 / 1000.0))).collect())
             }
+            "iprotos" => ServerMsg::ItemProtos(named_protos(&v)),
+            "dprotos" => ServerMsg::DecorativeProtos(named_protos(&v)),
+            "dec" => ServerMsg::Decoratives(decoratives(&v)?),
+            "ie" => ServerMsg::HandEvents(hand_events(&v)),
+            "bs" => ServerMsg::BeltSim(Box::new(belt_sim(&v))),
+            "u.ss" => ServerMsg::Statuses(records::<2>(array(&v, "l")).map(|[u, s]| (u as u64, s as u8)).collect()),
+            "u.md" => ServerMsg::Modules(modules(array(&v, "l"))),
             _ => ServerMsg::Other(t.clone()),
         })
     };
     let msg = typed(v).with_context(|| format!("decoding `{t}`"))?;
     Ok(Envelope { received: std::time::Instant::now(), tick, r, msg })
+}
+
+/// The array at `k`, or an empty slice when it's missing.
+fn array<'a>(v: &'a Value, k: &str) -> &'a [Value] {
+    v.get(k).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+}
+
+/// A count field, 1 when it's missing (`part`, `parts`).
+fn count(v: &Value, k: &str) -> u32 {
+    v.get(k).and_then(Value::as_u64).unwrap_or(1) as u32
+}
+
+/// The first `N` values as integers, or `None` when there are fewer or one isn't an integer.
+fn ints<const N: usize>(s: &[Value]) -> Option<[i64; N]> {
+    ints_of(s.first_chunk::<N>()?)
+}
+
+/// `N` values as integers, or `None` when one isn't an integer.
+fn ints_of<const N: usize>(r: &[Value; N]) -> Option<[i64; N]> {
+    let mut out = [0; N];
+    for (o, v) in out.iter_mut().zip(r) {
+        *o = v.as_i64()?;
+    }
+    Some(out)
+}
+
+/// The flat list in records of `N` integers; a record with a non-integer field is skipped.
+fn records<const N: usize>(l: &[Value]) -> impl Iterator<Item = [i64; N]> + '_ {
+    l.as_chunks::<N>().0.iter().filter_map(ints_of)
+}
+
+/// `iprotos` / `dprotos` rows: `[id, name, ...]`; other rows are skipped.
+fn named_protos(v: &Value) -> NamedProtos {
+    let list = array(v, "l")
+        .iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            Some((a.first()?.as_i64()? as u32, a.get(1)?.as_str()?.to_string()))
+        })
+        .collect();
+    NamedProtos { part: count(v, "part"), parts: count(v, "parts"), list }
+}
+
+/// `dec`: a chunk's decoratives, flat in fours `[id, x, y, amount]`.
+fn decoratives(v: &Value) -> Result<DecorativesMsg> {
+    let field = |k: &str| v.get(k).and_then(Value::as_i64).with_context(|| format!("dec: no `{k}`"));
+    let list = records::<4>(array(v, "l"))
+        .map(|[id, x, y, amount]| Decorative { id: id as u32, x: x as u8, y: y as u8, amount: amount as u8 })
+        .collect();
+    Ok(DecorativesMsg {
+        cx: field("cx")? as i32,
+        cy: field("cy")? as i32,
+        part: count(v, "part"),
+        parts: count(v, "parts"),
+        list,
+    })
+}
+
+/// `ie`: hand events, flat in nines.
+fn hand_events(v: &Value) -> Vec<HandEvent> {
+    records::<9>(array(v, "l"))
+        .map(|[kind, unit, tick, a, b, c, hx, hy, belt]| HandEvent {
+            kind: kind as u8,
+            unit: unit as u64,
+            tick: tick as u64,
+            a,
+            b,
+            c,
+            hand: [hx, hy],
+            belt: belt as u64,
+        })
+        .collect()
+}
+
+/// `bs`: one part of a belt simulation update. Each list is read on its own.
+fn belt_sim(v: &Value) -> BeltSimMsg {
+    let int = |k: &str| v.get(k).and_then(Value::as_i64);
+    let square = match (int("fx"), int("fy"), int("fr")) {
+        (Some(x), Some(y), Some(r)) => Some(([x, y], r as u32)),
+        _ => None,
+    };
+    let meta = records::<12>(array(v, "lm"))
+        .map(|[key, kind, length, step, x0, y0, xm, ym, x1, y1, extra, next]| LaneMeta {
+            key,
+            kind: kind as u8,
+            length: length as i32,
+            step: step as i32,
+            points: [[x0, y0], [xm, ym], [x1, y1]],
+            extra,
+            next,
+        })
+        .collect();
+    let walls = records::<4>(array(v, "ew"))
+        .map(|[key, tick, uid, pos]| LaneWall { key, tick: tick as u64, uid: uid as u64, pos: pos as i32 })
+        .collect();
+    let checks = records::<5>(array(v, "pc"))
+        .map(|[key, tick, count, front, back]| LaneCheck {
+            key,
+            tick: tick as u64,
+            count: count as u32,
+            front: front as i32,
+            back: back as i32,
+        })
+        .collect();
+    let hints = records::<7>(array(v, "sx"))
+        .map(|[unit, side, tick, o0, o1, i0, i1]| SplitHint {
+            unit: unit as u64,
+            side: side as u8,
+            tick: tick as u64,
+            out: [o0 as u64, o1 as u64],
+            inputs: [i0 as u64, i1 as u64],
+        })
+        .collect();
+    BeltSimMsg {
+        part: count(v, "part"),
+        parts: count(v, "parts"),
+        period: int("p").map(|p| p as u32),
+        square,
+        meta,
+        reads: lane_reads(array(v, "sl")),
+        walls,
+        holds: records::<2>(array(v, "sh")).map(|[key, tick]| (key, tick as u64)).collect(),
+        checks,
+        packed: records::<3>(array(v, "pu")).map(|[key, front, back]| (key, front as u64, back as u64)).collect(),
+        dropped: array(v, "dl").iter().filter_map(Value::as_i64).collect(),
+        switched: records::<2>(array(v, "of")).map(|[unit, off]| (unit as u64, off == 1)).collect(),
+        hints,
+    }
+}
+
+/// `bs` `sl`: `[key, tick, n, then n x (uid, item, pos, stack)]`, record after record. Stops at
+/// the first record that runs past the end.
+fn lane_reads(l: &[Value]) -> Vec<LaneRead> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some([key, tick, n]) = ints::<3>(&l[i..]) {
+        let start = i + 3;
+        let Ok(n) = usize::try_from(n) else { break };
+        if n > (l.len() - start) / 4 {
+            break;
+        }
+        let items = records::<4>(&l[start..start + 4 * n])
+            .map(|[uid, item, pos, stack]| LaneItem {
+                uid: uid as u64,
+                item: item as u32,
+                pos: pos as i32,
+                stack: stack as u8,
+            })
+            .collect();
+        out.push(LaneRead { key, tick: tick as u64, items });
+        i = start + 4 * n;
+    }
+    out
+}
+
+/// `u.md`: `[unit, n, item id x n, unit, n, ...]`, walked like `sl`. Stops at the first record
+/// that runs past the end.
+fn modules(l: &[Value]) -> Vec<(u64, Vec<u32>)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some([unit, n]) = ints::<2>(&l[i..]) {
+        let start = i + 2;
+        let Ok(n) = usize::try_from(n) else { break };
+        if n > l.len() - start {
+            break;
+        }
+        let items = l[start..start + n].iter().filter_map(|v| Some(v.as_i64()? as u32)).collect();
+        out.push((unit as u64, items));
+        i = start + n;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -394,5 +711,94 @@ mod tests {
         assert_eq!(s.states, [(7, 1), (8, 0)]);
         assert_eq!(s.lamp_colours, [(7, 0xff0000)]);
         assert_eq!(s.always_on, [(7, true)]);
+    }
+
+    #[test]
+    fn item_protos_skip_bad_rows() {
+        let env =
+            parse_line(r#"{"t":"iprotos","part":1,"parts":2,"l":[[3,"iron-plate"],[4,"rail","straight-rail"],["x"]]}"#)
+                .unwrap();
+        let ServerMsg::ItemProtos(p) = env.msg else { panic!("not item protos") };
+        assert_eq!(p, NamedProtos { part: 1, parts: 2, list: vec![(3, "iron-plate".into()), (4, "rail".into())] });
+    }
+
+    #[test]
+    fn decoratives_come_in_fours() {
+        let env = parse_line(r#"{"t":"dec","cx":-1,"cy":2,"l":[5,0,31,200,6,3,4,1]}"#).unwrap();
+        let ServerMsg::Decoratives(d) = env.msg else { panic!("not decoratives") };
+        assert_eq!((d.cx, d.cy, d.part, d.parts), (-1, 2, 1, 1));
+        assert_eq!(
+            d.list,
+            [Decorative { id: 5, x: 0, y: 31, amount: 200 }, Decorative { id: 6, x: 3, y: 4, amount: 1 }]
+        );
+    }
+
+    #[test]
+    fn dec_needs_its_chunk() {
+        assert!(parse_line(r#"{"t":"dec","cx":1,"l":[]}"#).is_err());
+    }
+
+    #[test]
+    fn hand_events_come_in_nines() {
+        let env = parse_line(r#"{"t":"ie","l":[1,77,1000,2,9,0,512,-256,33, 5,78,1001,0,0,0,0,0,0]}"#).unwrap();
+        let ServerMsg::HandEvents(e) = env.msg else { panic!("not hand events") };
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0], HandEvent { kind: 1, unit: 77, tick: 1000, a: 2, b: 9, c: 0, hand: [512, -256], belt: 33 });
+        assert_eq!((e[1].kind, e[1].unit, e[1].tick), (5, 78, 1001));
+    }
+
+    #[test]
+    fn belt_sim_parts_decode() {
+        let line = r#"{"t":"bs","k":50,"p":6,"fx":0,"fy":256,"fr":24,"lm":[81,1,256,8,0,128,128,128,256,128,0,0],
+            "sl":[81,48,2,10,3,0,1,11,3,64,2, 82,49,0],"pc":[81,48,2,0,64],"dl":[90],"of":[10,1,11,0]}"#;
+        let env = parse_line(line).unwrap();
+        let ServerMsg::BeltSim(b) = env.msg else { panic!("not belt sim") };
+        assert_eq!(b.square, Some(([0, 256], 24)));
+        assert_eq!(b.period, Some(6));
+        assert_eq!(b.meta.len(), 1);
+        assert_eq!(b.meta[0].key, 81);
+        assert_eq!(b.meta[0].points, [[0, 128], [128, 128], [256, 128]]);
+        assert_eq!(b.reads.len(), 2);
+        assert_eq!(b.reads[0].key, 81);
+        assert_eq!(b.reads[0].tick, 48);
+        assert_eq!(
+            b.reads[0].items,
+            [LaneItem { uid: 10, item: 3, pos: 0, stack: 1 }, LaneItem { uid: 11, item: 3, pos: 64, stack: 2 },]
+        );
+        assert_eq!((b.reads[1].key, b.reads[1].items.len()), (82, 0));
+        assert_eq!(b.checks, [LaneCheck { key: 81, tick: 48, count: 2, front: 0, back: 64 }]);
+        assert_eq!(b.dropped, [90]);
+        assert_eq!(b.switched, [(10, true), (11, false)]);
+    }
+
+    #[test]
+    fn belt_sim_without_square_or_period() {
+        let env = parse_line(r#"{"t":"bs","k":50,"fx":0,"fy":256}"#).unwrap();
+        let ServerMsg::BeltSim(b) = env.msg else { panic!("not belt sim") };
+        assert_eq!((b.square, b.period, b.part, b.parts), (None, None, 1, 1));
+        assert!(b.reads.is_empty() && b.meta.is_empty());
+    }
+
+    #[test]
+    fn lane_reads_stop_at_a_short_record() {
+        // The second record claims three items but only one is there: it and the rest are dropped.
+        let env = parse_line(r#"{"t":"bs","sl":[81,48,1,10,3,0,1, 82,49,3,11,3,0,1]}"#).unwrap();
+        let ServerMsg::BeltSim(b) = env.msg else { panic!("not belt sim") };
+        assert_eq!(b.reads.len(), 1);
+        assert_eq!(b.reads[0].items, [LaneItem { uid: 10, item: 3, pos: 0, stack: 1 }]);
+    }
+
+    #[test]
+    fn statuses_come_in_twos() {
+        let env = parse_line(r#"{"t":"u.ss","l":[7,3,8,1]}"#).unwrap();
+        let ServerMsg::Statuses(s) = env.msg else { panic!("not statuses") };
+        assert_eq!(s, [(7, 3), (8, 1)]);
+    }
+
+    #[test]
+    fn modules_come_counted() {
+        let env = parse_line(r#"{"t":"u.md","l":[7,2,40,41,8,0]}"#).unwrap();
+        let ServerMsg::Modules(m) = env.msg else { panic!("not modules") };
+        assert_eq!(m, [(7, vec![40, 41]), (8, vec![])]);
     }
 }

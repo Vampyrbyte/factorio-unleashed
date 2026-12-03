@@ -187,7 +187,15 @@ impl World {
             ServerMsg::Planet(day) => self.day = day.clone(),
             ServerMsg::States(st) => self.states(st),
             ServerMsg::Speeds(l) => self.speeds.extend(l.iter().copied()),
-            ServerMsg::Other(_) => {}
+            // The new streams are not used yet (W1 takes them in).
+            ServerMsg::ItemProtos(_)
+            | ServerMsg::DecorativeProtos(_)
+            | ServerMsg::Decoratives(_)
+            | ServerMsg::HandEvents(_)
+            | ServerMsg::BeltSim(_)
+            | ServerMsg::Statuses(_)
+            | ServerMsg::Modules(_)
+            | ServerMsg::Other(_) => {}
         }
     }
 
