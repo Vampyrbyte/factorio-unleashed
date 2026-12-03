@@ -1888,3 +1888,28 @@ animation 152x120 frames.
    (sprite scale, `start_scale`/`end_scale` use, `grown` over `spread`) and fix it.
 Tests: the rate rule (stone furnace numbers give the measured spacing within 30%); a puff's drawn
 size at age 0 and at `spread`. Report the measurements before and after.
+
+## OR1: Ore drawn at its amount's stage
+
+Tester crop (game | ours): /tmp/claude-1000/-home-jim-repos-Factorio-Unleashed/c876ba8d-b635-4e53-ae25-878133ed8d04/scratchpad/drill.png:
+the game's ore under the drills is a dense carpet (scripted ore, amount 100000), ours scattered
+small pieces. Cause: a resource's `stages.sheet` (e.g. iron-ore: size 128, `frame_count` 8 =
+variants per stage, columns; `variation_count` 8 = stages, rows, row 0 the richest) is picked as
+`Index(variation)` over all 64 cells, so the stage is random. The game picks the row from the
+entity's amount against the prototype's `stage_counts` ([15000, 9500, 5500, 2900, 1300, 400, 150, 80]:
+row = the first i with amount >= stage_counts[i], else the last row), and the column by variation.
+The bridge already sends the amount as `extra.a` (world_chunk.lua `extra_of_type`, resource).
+**Files:** `client/crates/world/src/lib.rs` (Entity), `client/crates/assets/src/graphics.rs`
+(EntityGraphics, Selector, resolve), `client/crates/app/src/graphics.rs` and `app/src/game.rs`
+(where the Selector / entity looks are filled; follow how `tree_colour` flows).
+1. World: `Entity` gains `pub amount: Option<u32>` from `extra.a`; tests.
+2. Assets: `EntityGraphics` gains `pub stage_counts: Vec<u32>` (resources' `stage_counts`). A pure
+   `pub fn resource_stage(amount: u32, stage_counts: &[u32]) -> u32`. `Selector` gains
+   `pub stage: Option<u32>`; when set, a sheet with `variation_count` > 1 is picked at
+   `Index(stage * frame_count + variation % frame_count)` (stage clamped to `variation_count - 1`).
+   Keep `stages_effect` (uranium's glow) on the same cell if it's resolved today.
+3. App: fill `stage` from the entity's amount and the prototype's `stage_counts` (None when either is
+   missing: today's behaviour). Make sure the layer cache key includes the stage.
+Tests: `resource_stage` (100000 → 0, 15000 → 0, 14999 → 1, 80 → 7, 10 → 7, empty counts → 0); an
+iron-ore-shaped sheet with stage 0, variation 3 picks cell (3, 0); stage 2, variation 9 → (1, 2); a
+record with `{"a": 500}` gives amount 500.
