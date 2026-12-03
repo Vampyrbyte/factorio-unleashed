@@ -562,8 +562,6 @@ fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
 
 /// The layers of variation `variation` of a picture: a sheet with `variation_count` (rows or cells of
 /// variations), a list of variations, or any other picture `resolve` takes. False if nothing resolved.
-// Used by item pictures (A1) and module visualisations (A3).
-#[allow(dead_code)]
 pub(crate) fn resolve_variation(v: &Value, variation: u32, out: &mut Vec<Layer>) -> bool {
     let sel = Selector { variation, ..Default::default() };
     if v.get("variation_count").is_some() && v.get("layers").is_none() {
