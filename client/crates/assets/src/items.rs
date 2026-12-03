@@ -33,29 +33,12 @@ impl ItemGraphics {
     /// The graphics of an item prototype. None when the prototype has no `stack_size` or nothing
     /// drawable.
     pub fn from_prototype(proto: &Value) -> Option<Self> {
-        if proto.get("stack_size").is_none() {
-            return None;
+        proto.get("stack_size")?;
+        // Pictures first; when they resolve to nothing, the icons.
+        let mut variations = proto.get("pictures").map(picture_variations).unwrap_or_default();
+        if variations.is_empty() {
+            variations = icon_variations(proto);
         }
-        let variations = if let Some(pictures) = proto.get("pictures") {
-            picture_variations(pictures)
-        } else if let Some(icons) = proto.get("icons").and_then(Value::as_array) {
-            let layers: Vec<Layer> = icons
-                .iter()
-                .filter_map(|entry| {
-                    let file = entry.get("icon")?.as_str()?;
-                    let size = num(entry, "icon_size").unwrap_or(64.0) as u32;
-                    let mut layer = icon_layer(file, size);
-                    layer.tint = colour(entry.get("tint"));
-                    Some(layer)
-                })
-                .collect();
-            if layers.is_empty() { Vec::new() } else { vec![layers] }
-        } else if let Some(file) = proto.get("icon").and_then(Value::as_str) {
-            let size = num(proto, "icon_size").unwrap_or(64.0) as u32;
-            vec![vec![icon_layer(file, size)]]
-        } else {
-            Vec::new()
-        };
         if variations.is_empty() {
             return None;
         }
@@ -96,6 +79,31 @@ fn picture_variations(pictures: &Value) -> Vec<Vec<Layer>> {
         }
     }
     variations
+}
+
+/// The one variation of an item's `icons` (one layer per entry), else its `icon`. An entry
+/// without its own `icon_size` takes the prototype's, then 64.
+fn icon_variations(proto: &Value) -> Vec<Vec<Layer>> {
+    let proto_size = num(proto, "icon_size");
+    if let Some(icons) = proto.get("icons").and_then(Value::as_array) {
+        let layers: Vec<Layer> = icons
+            .iter()
+            .filter_map(|entry| {
+                let file = entry.get("icon")?.as_str()?;
+                let size = num(entry, "icon_size").or(proto_size).unwrap_or(64.0) as u32;
+                let mut layer = icon_layer(file, size);
+                layer.tint = colour(entry.get("tint"));
+                Some(layer)
+            })
+            .collect();
+        if !layers.is_empty() {
+            return vec![layers];
+        }
+    }
+    match proto.get("icon").and_then(Value::as_str) {
+        Some(file) => vec![vec![icon_layer(file, proto_size.unwrap_or(64.0) as u32)]],
+        None => Vec::new(),
+    }
 }
 
 /// One icon's layer: the full-size copy at the top-left of its file, drawn `ICON_TILES` wide.
@@ -221,6 +229,33 @@ mod tests {
                 tints: [[0.5, 0.5, 1.0, 1.0], [1.0; 4], [1.0; 4], [1.0; 4]],
             })
         );
+    }
+
+    #[test]
+    fn icon_entries_without_a_size_take_the_prototype_s() {
+        let g = ItemGraphics::from_prototype(&json!({
+            "stack_size": 50,
+            "icon_size": 32,
+            "icons": [{"icon": "a.png"}, {"icon": "b.png", "icon_size": 64}]
+        }))
+        .expect("an item");
+        let layers = g.variation(0);
+        assert_eq!((layers[0].rect.w, layers[0].rect.h), (32, 32));
+        assert!(near(layers[0].size_tiles(), [0.5, 0.5]));
+        assert_eq!(layers[1].rect.w, 64);
+    }
+
+    #[test]
+    fn pictures_that_resolve_to_nothing_fall_back_to_icons() {
+        let g = ItemGraphics::from_prototype(&json!({
+            "stack_size": 50,
+            "pictures": [{"size": 64}],
+            "icon": "a.png"
+        }))
+        .expect("an item");
+        assert_eq!(g.variations.len(), 1);
+        assert_eq!(&*g.variation(0)[0].rect.file, "a.png");
+        assert!(near(g.variation(0)[0].size_tiles(), [0.5, 0.5]));
     }
 
     #[test]
