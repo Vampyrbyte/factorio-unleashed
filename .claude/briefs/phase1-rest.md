@@ -1166,8 +1166,8 @@ pub fn belt_time(ticks: f64) -> (u64, f64);
    self.belt_sim.advance_to(t);` then `let keys = self.belt_sim.take_rereads();` and when not
    empty `self.conn.send(Command::Reread { keys })` with a `log::debug!` of how many.
 3. `belt_time(ticks)`: `(ticks.floor().max(0.0) as u64 + 1, ticks - ticks.floor())`.
-4. Once every 600 frames or so is too fiddly: instead log at debug level, on each `bs` message with
-   `meta` in it, `"bs: {} lanes"` with `belt_sim.lane_count()`.
+4. Log at debug level, on each `bs` message with `meta` in it, `"bs: {} lanes"` with
+   `belt_sim.lane_count()`.
 
 **Out of scope:** drawing (wave 3); BS2's messages.
 
@@ -1247,7 +1247,8 @@ output lanes 85 (line 5), 87 (line 7), each a straight lane of length 128, step 
 from kinds; items placed at pos 0 on the inputs:
 - Alternating: three items one after another on lane 81 (each reaching 0 on successive hand-ons:
   put one at 0, advance, put the next at 0, ...) go to 85, 87, 85.
-- Output priority left (`extra = 3`): two items go to 85 (the second once there's room).
+- Output priority left (`extra = 3`): an item goes to 85; when 85 has no room (an item at its
+  back past `128 - GAP`), the next one goes to 87.
 - Filter (`extra = 9 * 7 + 3 * 1`, item 7 to the left): item 7 goes to 85, item 8 to 87; with 87
   full, item 8 waits.
 - Held: `set_hold(81)` → the front item stays at 0 over 5 ticks; a new read of 81 → it crosses.
