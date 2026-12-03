@@ -13,6 +13,12 @@ pub const MAX_PUFFS: usize = 4096;
 /// every 21 ticks, a steel furnace (10) every 10.6, a boiler (15) every 7.1, from game screenshots
 /// one tick apart.
 pub const SMOKE_CYCLE_TICKS: f64 = 106.0;
+/// A puff reaches its `end_scale` after this fraction of its smoke's `spread_duration` (measured: the
+/// game's plumes are about twice as wide as drawing the growth over the whole spread gives).
+pub const GROW_FRACTION: f64 = 0.5;
+/// How much a puff's own drift differs from the wind's, as a fraction of the wind's speed (each way, per
+/// axis, chosen at random): the game's plumes fan out and wander where ours stayed a straight column.
+pub const DRIFT_SPREAD: f64 = 0.1;
 /// The most ticks one `advance_to` simulates.
 const MAX_CATCH_UP: u64 = 300;
 
@@ -116,7 +122,7 @@ impl Smoke {
             let a = (p.age as f64 - 1.0 + frac).max(0.0).min(duration);
             let x = lerp(p.prev[0], p.pos[0], frac);
             let y = lerp(p.prev[1], p.pos[1], frac) - lerp(p.prev_height, p.height, frac);
-            let grown = if look.spread == 0 { 1.0 } else { (a / look.spread as f64).min(1.0) };
+            let grown = if look.spread == 0 { 1.0 } else { (a / (look.spread as f64 * GROW_FRACTION)).min(1.0) };
             let scale = look.start_scale as f64 + (look.end_scale as f64 - look.start_scale as f64) * grown;
             let fade_in = if look.fade_in == 0 { 1.0 } else { (a / look.fade_in as f64).min(1.0) };
             let fade_away = if look.fade_away == 0 { 1.0 } else { ((duration - a) / look.fade_away as f64).min(1.0) };
@@ -186,6 +192,11 @@ impl Smoke {
                 let pos =
                     [e.at[0] + e.deviation[0] * (2.0 * r(0) - 1.0), e.at[1] + e.deviation[1] * (2.0 * r(1) - 1.0)];
                 let vz = e.vertical_speed + e.vertical_speed_deviation * (2.0 * r(2) - 1.0);
+                let speed = wind[0].hypot(wind[1]);
+                let drift = [
+                    wind[0] + speed * DRIFT_SPREAD * (2.0 * r(4) - 1.0),
+                    wind[1] + speed * DRIFT_SPREAD * (2.0 * r(5) - 1.0),
+                ];
                 self.puffs.push(Puff {
                     smoke: e.smoke.clone(),
                     pos,
@@ -193,7 +204,7 @@ impl Smoke {
                     height: e.height,
                     prev_height: e.height,
                     vz,
-                    vel: if look.affected_by_wind { wind } else { [0.0, 0.0] },
+                    vel: if look.affected_by_wind { drift } else { [0.0, 0.0] },
                     slowdown: e.vertical_slowdown,
                     age: 0,
                     duration: look.duration,
@@ -316,11 +327,57 @@ mod tests {
         let out = drawn(&smoke, 1.0);
         assert_eq!(out.len(), 1);
         let p = &out[0];
-        assert!((p.scale - 0.28).abs() < 1e-6, "scale {}", p.scale);
+        let expected = 0.2 + 0.8 * 10.0 / (100.0 * GROW_FRACTION);
+        assert!((p.scale - expected).abs() < 1e-6, "scale {}", p.scale);
         assert!((p.opacity - 1.0).abs() < 1e-9, "opacity {}", p.opacity);
         assert!(p.pos[0].abs() < 1e-9, "x {}", p.pos[0]);
         assert!((p.pos[1] + 1.0).abs() < 1e-9, "y {}", p.pos[1]);
         assert!((p.progress - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_puff_reaches_its_end_scale_after_a_fraction_of_the_spread() {
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
+        smoke.advance_to(1, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
+        smoke.advance_to(1 + (100.0 * GROW_FRACTION) as u64, &[], &looks());
+        let out = drawn(&smoke, 1.0);
+        assert_eq!(out.len(), 1);
+        assert!((out[0].scale - 1.0).abs() < 1e-9, "scale {}", out[0].scale);
+    }
+
+    #[test]
+    fn puffs_drift_a_little_differently_from_the_wind_and_each_other() {
+        let mut smoke = Smoke::default();
+        smoke.set_wind(0.02, 0.0);
+        let e = [emitter(1, SMOKE_CYCLE_TICKS)];
+        smoke.advance_to(0, &e, &looks());
+        smoke.advance_to(20, &e, &looks());
+        smoke.advance_to(30, &[], &looks());
+        let out = drawn(&smoke, 1.0);
+        assert!(out.len() >= 15);
+        // Each puff is at most DRIFT_SPREAD of the wind's speed off its drift on each axis, and they differ.
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        for p in &smoke.puffs {
+            let age = p.age as f64;
+            // North is up (-y): the wind is (0, -0.02).
+            let dx = p.pos[0] / age;
+            let dy = p.pos[1] / age + 0.02;
+            assert!(dx.abs() <= 0.02 * DRIFT_SPREAD + 1e-12, "dx {dx}");
+            assert!(dy.abs() <= 0.02 * DRIFT_SPREAD + 1e-12, "dy {dy}");
+            lo = lo.min(dx);
+            hi = hi.max(dx);
+        }
+        assert!(hi - lo > 1e-4, "no spread: {lo}..{hi}");
+    }
+
+    #[test]
+    fn still_air_gives_no_drift() {
+        let mut smoke = Smoke::default();
+        let e = [emitter(1, SMOKE_CYCLE_TICKS)];
+        smoke.advance_to(0, &e, &looks());
+        smoke.advance_to(20, &e, &looks());
+        assert!(smoke.puffs.iter().all(|p| p.pos == [0.0, 0.0]));
     }
 
     #[test]
@@ -439,7 +496,8 @@ mod tests {
         // Nine wind steps and nine ticks of rise: the state at age 9.
         assert!(p.pos[0].abs() < 1e-9, "x {}", p.pos[0]);
         assert!((p.pos[1] + 0.9).abs() < 1e-9, "y {}", p.pos[1]);
-        assert!((p.scale - 0.272).abs() < 1e-6, "scale {}", p.scale);
+        let expected = 0.2 + 0.8 * 9.0 / (100.0 * GROW_FRACTION);
+        assert!((p.scale - expected).abs() < 1e-6, "scale {}", p.scale);
         assert!((p.opacity - 0.9).abs() < 1e-9, "opacity {}", p.opacity);
         assert!((p.progress - 9.0).abs() < 1e-9, "progress {}", p.progress);
     }
@@ -525,9 +583,10 @@ mod tests {
         let mut out = Vec::new();
         smoke.puffs(1.0, &looks, &mut out);
         assert_eq!(out.len(), 1);
-        // 0.02 a tick for the 89 ticks after its birth.
+        // 0.02 a tick for the 89 ticks after its birth, give or take the puff's own drift.
         let want = 0.02 * 89.0;
-        assert!((out[0].pos[0] - want).abs() < 1e-6, "x {} want {want}", out[0].pos[0]);
+        let slack = want * DRIFT_SPREAD + 1e-9;
+        assert!((out[0].pos[0] - want).abs() <= slack, "x {} want {want}", out[0].pos[0]);
     }
 
     #[test]

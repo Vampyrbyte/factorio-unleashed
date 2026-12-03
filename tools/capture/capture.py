@@ -81,6 +81,9 @@ def parse_args():
     ap.add_argument("--game-only", action="store_true", help="only the game's screenshot: no client, no diff")
     ap.add_argument("--burst", type=int, metavar="N",
                     help="with --game-only: N game screenshots, one every --every ticks (frame-N.png and ticks.txt in the output)")
+    ap.add_argument("--background", action="store_true",
+                    help="with --burst and --scene machines: afterwards remove the machines, wait for their smoke to clear and "
+                         "take the same view again (background.png), to measure the smoke against")
     ap.add_argument("--every", type=int, help="ticks between --burst screenshots (default 1)")
     ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
@@ -94,6 +97,8 @@ def parse_args():
             ap.error("--burst needs --game-only")
         if args.burst < 1:
             ap.error("--burst must be at least 1")
+    if args.background and (args.burst is None or args.scene != "machines"):
+        ap.error("--background needs --burst and --scene machines")
     if args.every is not None and args.burst is None:
         ap.error("--every needs --burst")
     if args.every is None:
@@ -372,6 +377,12 @@ def main():
             if not args.game_only:
                 sys.exit("--burst needs --game-only")
             take_burst(args, out)
+            if args.background:
+                request(args, {"t": "stop_machines"}, ("machines_stopped",))
+                time.sleep(14)  # the smoke lasts 600 ticks
+                shot, _ = take_screenshot(args, args.name + "-background", args.at, args.zoom, args.size, 0, args.daytime or 0)
+                shutil.copyfile(shot, out / "background.png")
+                log(f"background in {out / 'background.png'}")
             return
         shot, tick = take_screenshot(args, args.name, args.at, args.zoom, args.size, args.water_tick,
                                      args.daytime or 0)
