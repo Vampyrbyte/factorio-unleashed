@@ -203,10 +203,14 @@ impl InserterArm {
 pub enum RenderLayer {
     Decals,
     Resource,
+    /// Decoratives (grass, flowers, small rocks) and ground patches.
+    Decorative,
     Floor,
     TransportBelt,
     /// Belts' start and end caps: over every belt, so a cap shows on the belt it runs into.
     TransportBeltEndings,
+    /// Items on belts and on the ground.
+    Item,
     LowerObject,
     Object,
     HigherObject,
@@ -218,7 +222,9 @@ pub enum RenderLayer {
 impl RenderLayer {
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
-            "decals" | "decorative" | "ground-patch" => Self::Decals,
+            "decals" => Self::Decals,
+            "decorative" | "ground-patch" | "ground-patch-higher" | "ground-patch-higher2" => Self::Decorative,
+            "item" => Self::Item,
             "resource" => Self::Resource,
             "floor" | "floor-mechanics" => Self::Floor,
             "transport-belt" | "transport-belt-integration" => Self::TransportBelt,
@@ -247,6 +253,7 @@ impl RenderLayer {
             | "legacy-straight-rail"
             | "legacy-curved-rail" => Self::Floor,
             "corpse" | "character-corpse" => Self::Decals,
+            "optimized-decorative" => Self::Decorative,
             _ => Self::Object,
         }
     }
@@ -533,6 +540,19 @@ fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
         }
     };
     resolve_leaf(v, pick, out)
+}
+
+/// The layers of variation `variation` of a picture: a sheet with `variation_count` (rows or cells of
+/// variations), a list of variations, or any other picture `resolve` takes. False if nothing resolved.
+// Used by item pictures (A1) and module visualisations (A3).
+#[allow(dead_code)]
+pub(crate) fn resolve_variation(v: &Value, variation: u32, out: &mut Vec<Layer>) -> bool {
+    let sel = Selector { variation, ..Default::default() };
+    if v.get("variation_count").is_some() && v.get("layers").is_none() {
+        resolve_sheet(v, sel, out)
+    } else {
+        resolve(v, sel, out)
+    }
 }
 
 /// A plain picture (one `filename`, no frames to choose from) as its one layer.
