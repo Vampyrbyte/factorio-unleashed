@@ -1,0 +1,339 @@
+//! The smoke simulation: smoke sources turned into puffs that rise, drift, grow and fade by their
+//! `trivial-smoke` prototype (see `.claude/briefs/phase1-rest.md`, SM2). Pure logic; the scene
+//! builds the emitters from working machines and draws the puffs (SM3).
+
+// Used from the scene once the smoke is drawn (SM3).
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use unleashed_assets::SmokeLook;
+
+/// The most puffs alive at once; emitters skip spawning beyond it.
+pub const MAX_PUFFS: usize = 4096;
+/// Wind drift for smoke `affected_by_wind`, tiles per tick (east). Tuned against captures.
+pub const WIND: [f64; 2] = [0.005, 0.0];
+/// The most ticks one `advance_to` simulates.
+const MAX_CATCH_UP: u64 = 300;
+
+/// One smoke source of one entity, placed on the map.
+#[derive(Clone, Debug)]
+pub struct Emitter {
+    /// Unique per entity and source (SM3: unit * 8 + source index).
+    pub id: u64,
+    /// Where puffs start, tiles (the entity's position plus the source's position for its direction).
+    pub at: [f64; 2],
+    pub smoke: Arc<str>,
+    pub frequency: f64,
+    pub deviation: [f64; 2],
+    pub vertical_speed: f64,
+    pub vertical_speed_deviation: f64,
+    pub frame_deviation: f64,
+    pub height: f64,
+    pub vertical_slowdown: f64,
+}
+
+/// One puff in the air.
+#[derive(Clone, Debug)]
+struct Puff {
+    smoke: Arc<str>,
+    pos: [f64; 2],
+    prev: [f64; 2],
+    height: f64,
+    prev_height: f64,
+    vz: f64,
+    /// How much `vz` shrinks each tick (from the emitter).
+    slowdown: f64,
+    age: u32,
+    duration: u32,
+    frame0: f64,
+}
+
+/// A puff to draw.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnPuff {
+    pub smoke: Arc<str>,
+    /// Map position of its centre, tiles, raised by its height.
+    pub pos: [f64; 2],
+    pub scale: f64,
+    /// 0-1, times the smoke's own colour alpha when drawn.
+    pub opacity: f64,
+    /// Animation time for its frame (`Layer::rect_at`).
+    pub progress: f64,
+}
+
+/// The puffs of every emitter, simulated tick by tick.
+#[derive(Default)]
+pub struct Smoke {
+    puffs: Vec<Puff>,
+    /// Puffs owed per emitter id (fractional).
+    owed: HashMap<u64, f64>,
+    tick: Option<u64>,
+}
+
+impl Smoke {
+    /// Simulates to `tick`, emitting from `emitters` on every tick in between.
+    pub fn advance_to(&mut self, tick: u64, emitters: &[Emitter], looks: &HashMap<String, SmokeLook>) {
+        let Some(now) = self.tick else {
+            self.tick = Some(tick);
+            return;
+        };
+        if tick <= now {
+            return;
+        }
+        // Far behind (say, after a pause): simulate only the last few ticks.
+        let from = if tick - now > MAX_CATCH_UP { tick - MAX_CATCH_UP } else { now };
+        for n in from + 1..=tick {
+            self.step(n, emitters, looks);
+        }
+        self.tick = Some(tick);
+    }
+
+    /// Appends every puff to `out`, `frac` of the way from its previous tick to its current one.
+    pub fn puffs(&self, frac: f64, looks: &HashMap<String, SmokeLook>, out: &mut Vec<DrawnPuff>) {
+        for p in &self.puffs {
+            let Some(look) = looks.get(&*p.smoke) else {
+                continue;
+            };
+            let duration = p.duration as f64;
+            // frac 0 is the previous tick, 1 the current one: a puff is one tick younger at 0.
+            let a = (p.age as f64 - 1.0 + frac).max(0.0).min(duration);
+            let x = lerp(p.prev[0], p.pos[0], frac);
+            let y = lerp(p.prev[1], p.pos[1], frac) - lerp(p.prev_height, p.height, frac);
+            let grown = if look.spread == 0 { 1.0 } else { (a / look.spread as f64).min(1.0) };
+            let scale = look.start_scale as f64 + (look.end_scale as f64 - look.start_scale as f64) * grown;
+            let fade_in = if look.fade_in == 0 { 1.0 } else { (a / look.fade_in as f64).min(1.0) };
+            let fade_away = if look.fade_away == 0 { 1.0 } else { ((duration - a) / look.fade_away as f64).min(1.0) };
+            out.push(DrawnPuff {
+                smoke: p.smoke.clone(),
+                pos: [x, y],
+                scale,
+                opacity: (fade_in * fade_away).clamp(0.0, 1.0),
+                progress: a + p.frame0,
+            });
+        }
+    }
+
+    /// How many puffs are alive.
+    pub fn len(&self) -> usize {
+        self.puffs.len()
+    }
+
+    /// Simulates one tick, `n`: the puffs move and age, then the emitters spawn.
+    fn step(&mut self, n: u64, emitters: &[Emitter], looks: &HashMap<String, SmokeLook>) {
+        for p in &mut self.puffs {
+            p.prev = p.pos;
+            p.prev_height = p.height;
+            p.age += 1;
+            if looks.get(&*p.smoke).is_some_and(|l| l.affected_by_wind) {
+                p.pos[0] += WIND[0];
+                p.pos[1] += WIND[1];
+            }
+            p.height += p.vz;
+            p.vz *= p.slowdown;
+        }
+        self.puffs.retain(|p| p.age < p.duration);
+
+        // Only the emitters given now keep their owed puffs; the others are dropped.
+        let mut owed = HashMap::with_capacity(emitters.len());
+        for e in emitters {
+            let Some(look) = looks.get(&*e.smoke) else {
+                continue;
+            };
+            // A new source starts at a random point in its cycle, so sources don't puff in step.
+            let mut due = self.owed.get(&e.id).copied().unwrap_or_else(|| random(e.id, 0, 1));
+            due += e.frequency / 60.0;
+            let mut k = 0;
+            while due >= 1.0 && self.puffs.len() < MAX_PUFFS {
+                let base = k * 8;
+                let r = |i: u64| random(e.id, n, base + i);
+                let pos =
+                    [e.at[0] + e.deviation[0] * (2.0 * r(0) - 1.0), e.at[1] + e.deviation[1] * (2.0 * r(1) - 1.0)];
+                let vz = e.vertical_speed + e.vertical_speed_deviation * (2.0 * r(2) - 1.0);
+                self.puffs.push(Puff {
+                    smoke: e.smoke.clone(),
+                    pos,
+                    prev: pos,
+                    height: e.height,
+                    prev_height: e.height,
+                    vz,
+                    slowdown: e.vertical_slowdown,
+                    age: 0,
+                    duration: look.duration,
+                    frame0: e.frame_deviation * r(3),
+                });
+                due -= 1.0;
+                k += 1;
+            }
+            owed.insert(e.id, due);
+        }
+        self.owed = owed;
+    }
+}
+
+/// `a + (b - a) * t`.
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+/// A number in [0, 1) from three integers (splitmix64 of their mix).
+fn random(a: u64, b: u64, c: u64) -> f64 {
+    let mut x = a ^ b.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ c.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use unleashed_assets::graphics::{Layer, LayerKind, SpriteRect};
+
+    use super::*;
+
+    fn placeholder() -> Layer {
+        Layer {
+            rect: SpriteRect { file: Arc::from("__base__/smoke.png"), x: 0, y: 0, w: 32, h: 32 },
+            scale: 1.0,
+            shift: [0.0; 2],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            anim: None,
+        }
+    }
+
+    fn look() -> SmokeLook {
+        SmokeLook {
+            layers: vec![placeholder()],
+            duration: 100,
+            fade_in: 10,
+            fade_away: 50,
+            spread: 100,
+            start_scale: 0.2,
+            end_scale: 1.0,
+            colour: [1.0; 4],
+            cyclic: false,
+            affected_by_wind: true,
+            slow_down: 1.0,
+        }
+    }
+
+    fn looks() -> HashMap<String, SmokeLook> {
+        HashMap::from([("s".to_string(), look())])
+    }
+
+    fn emitter(id: u64, frequency: f64) -> Emitter {
+        Emitter {
+            id,
+            at: [0.0, 0.0],
+            smoke: Arc::from("s"),
+            frequency,
+            deviation: [0.0, 0.0],
+            vertical_speed: 0.1,
+            vertical_speed_deviation: 0.0,
+            frame_deviation: 0.0,
+            height: 0.0,
+            vertical_slowdown: 1.0,
+        }
+    }
+
+    fn drawn(smoke: &Smoke, frac: f64) -> Vec<DrawnPuff> {
+        let mut out = Vec::new();
+        smoke.puffs(frac, &looks(), &mut out);
+        out
+    }
+
+    #[test]
+    fn a_frequency_of_one_a_tick_spawns_about_one_a_tick() {
+        let mut smoke = Smoke::default();
+        let emitters = [emitter(1, 60.0)];
+        smoke.advance_to(0, &emitters, &looks());
+        smoke.advance_to(10, &emitters, &looks());
+        assert!((9..=11).contains(&smoke.len()), "got {}", smoke.len());
+    }
+
+    #[test]
+    fn puffs_expire_at_their_duration() {
+        let mut smoke = Smoke::default();
+        let emitters = [emitter(1, 60.0)];
+        smoke.advance_to(0, &emitters, &looks());
+        smoke.advance_to(200, &emitters, &looks());
+        assert!(smoke.len() <= 101, "got {}", smoke.len());
+    }
+
+    #[test]
+    fn a_puff_at_age_ten_is_drawn_where_the_wind_and_rise_put_it() {
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, &[emitter(1, 60.0)], &looks());
+        smoke.advance_to(1, &[emitter(1, 60.0)], &looks());
+        assert_eq!(smoke.len(), 1);
+        smoke.advance_to(11, &[], &looks());
+        let out = drawn(&smoke, 1.0);
+        assert_eq!(out.len(), 1);
+        let p = &out[0];
+        assert!((p.scale - 0.28).abs() < 1e-6, "scale {}", p.scale);
+        assert!((p.opacity - 1.0).abs() < 1e-9, "opacity {}", p.opacity);
+        assert!((p.pos[0] - 0.05).abs() < 1e-9, "x {}", p.pos[0]);
+        assert!((p.pos[1] + 1.0).abs() < 1e-9, "y {}", p.pos[1]);
+        assert!((p.progress - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_puff_fades_away_over_its_last_ticks() {
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, &[emitter(1, 60.0)], &looks());
+        smoke.advance_to(1, &[emitter(1, 60.0)], &looks());
+        smoke.advance_to(76, &[], &looks());
+        let out = drawn(&smoke, 1.0);
+        assert_eq!(out.len(), 1);
+        assert!((out[0].opacity - 0.5).abs() < 1e-9, "opacity {}", out[0].opacity);
+    }
+
+    #[test]
+    fn the_same_calls_give_the_same_puffs() {
+        let run = || {
+            let mut smoke = Smoke::default();
+            let mut e = emitter(7, 45.0);
+            e.deviation = [0.3, 0.2];
+            e.vertical_speed_deviation = 0.05;
+            e.frame_deviation = 20.0;
+            smoke.advance_to(0, std::slice::from_ref(&e), &looks());
+            smoke.advance_to(50, std::slice::from_ref(&e), &looks());
+            drawn(&smoke, 0.5)
+        };
+        assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn the_puff_cap_holds_with_a_huge_frequency() {
+        let mut smoke = Smoke::default();
+        let emitters = [emitter(1, 1.0e6)];
+        smoke.advance_to(0, &emitters, &looks());
+        smoke.advance_to(10, &emitters, &looks());
+        assert_eq!(smoke.len(), MAX_PUFFS);
+    }
+
+    #[test]
+    fn an_emitter_without_a_look_spawns_nothing() {
+        let mut smoke = Smoke::default();
+        let mut e = emitter(1, 60.0);
+        e.smoke = Arc::from("missing");
+        smoke.advance_to(0, std::slice::from_ref(&e), &looks());
+        smoke.advance_to(10, std::slice::from_ref(&e), &looks());
+        assert_eq!(smoke.len(), 0);
+    }
+
+    #[test]
+    fn random_stays_in_unit_range() {
+        for i in 0..10_000u64 {
+            let r = random(i, i.wrapping_mul(7), i.wrapping_mul(13));
+            assert!((0.0..1.0).contains(&r), "random gave {r}");
+        }
+    }
+}
