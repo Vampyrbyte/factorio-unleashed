@@ -45,7 +45,13 @@ pub struct Graphics {
     resolved_lights: HashMap<(Arc<str>, Selector), Resolved>,
     /// Items' layers for each picture variation (without lights and shadows), by item name.
     item_layers: HashMap<Arc<str>, Vec<Arc<Vec<Layer>>>>,
+    /// The picture each entity layer last drew, by (entity x, entity y, layer index). Drawn again
+    /// while the newer picture loads, so sprites don't flicker away.
+    last_drawn: HashMap<(i64, i64, u16), SpriteRect>,
 }
+
+/// How many `last_drawn` entries are kept before the map is cleared.
+const LAST_DRAWN_LIMIT: usize = 100_000;
 
 /// The colour runtime-tinted layers (turret and vehicle masks) take: Factorio's default player
 /// colour, until the bridge sends the owner's.
@@ -187,6 +193,7 @@ impl Graphics {
             resolved: HashMap::new(),
             resolved_lights: HashMap::new(),
             item_layers: HashMap::new(),
+            last_drawn: HashMap::new(),
         }
     }
 
@@ -380,10 +387,8 @@ impl Graphics {
     ) -> bool {
         let region = match self.regions.get(rect) {
             Some(Region::Ready(r)) => *r,
-            Some(Region::Requested | Region::Failed) => return false,
-            None => {
-                self.regions.insert(rect.clone(), Region::Requested);
-                self.loader.request(rect.clone());
+            _ => {
+                self.request(rect);
                 return false;
             }
         };
@@ -416,9 +421,23 @@ impl Graphics {
         true
     }
 
+    /// Asks the loader for a picture the first time it's needed. Does nothing once it's requested.
+    fn request(&mut self, rect: &SpriteRect) {
+        if !self.regions.contains_key(rect) {
+            self.regions.insert(rect.clone(), Region::Requested);
+            self.loader.request(rect.clone());
+        }
+    }
+
+    /// Whether a picture is in the atlas and can be drawn.
+    fn is_ready(&self, rect: &SpriteRect) -> bool {
+        matches!(self.regions.get(rect), Some(Region::Ready(_)))
+    }
+
     /// Adds one layer's sprite at the frame `progress` reaches (see `Layer::rect_at`). While that
-    /// frame's picture is still loading, its first frame instead, so animations don't blink while
-    /// their frames load.
+    /// frame's picture is still loading, its first frame instead, and then the picture drawn last
+    /// for `last` (an entity layer's key), so animations and belts don't blink while their frames
+    /// load. The picture drawn is stored under `last`.
     #[allow(clippy::too_many_arguments)]
     fn push_frame(
         &mut self,
@@ -428,13 +447,31 @@ impl Graphics {
         size: [f32; 2],
         tint: [f32; 4],
         key: SortKey,
+        last: Option<(i64, i64, u16)>,
         out: &mut Vec<(SortKey, SpriteInstance)>,
     ) -> bool {
         let rect = layer.rect_at(progress);
-        let pushed = self.push_layer(rect, centre, size, 0.0, tint, key, out)
-            || (rect != &layer.rect && self.push_layer(&layer.rect, centre, size, 0.0, tint, key, out));
+        // The first frame is only asked for while the frame isn't ready.
+        self.request(rect);
+        if !self.is_ready(rect) {
+            self.request(&layer.rect);
+        }
+        let kept = last.and_then(|k| self.last_drawn.get(&k));
+        let Some(chosen) = pick_rect(rect, &layer.rect, kept, |r| self.is_ready(r)).cloned() else {
+            return false;
+        };
+        let pushed = self.push_layer(&chosen, centre, size, 0.0, tint, key, out);
         if pushed {
             mark_additive(layer, out);
+            // Stored only when it changed: most layers draw the same picture frame after frame.
+            if let Some(k) = last
+                && self.last_drawn.get(&k) != Some(&chosen)
+            {
+                if self.last_drawn.len() > LAST_DRAWN_LIMIT {
+                    self.last_drawn.clear();
+                }
+                self.last_drawn.insert(k, chosen);
+            }
         }
         pushed
     }
@@ -513,7 +550,7 @@ impl Graphics {
             for (i, layer) in under.iter().enumerate() {
                 let centre = (tx as f64 / 256.0 + layer.shift[0] as f64, ty as f64 / 256.0 + layer.shift[1] as f64);
                 let key = (0, RenderLayer::TransportBelt, ty, tx, i as u16);
-                drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, out);
+                drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
             }
         }
         for (i, layer) in layers.iter().enumerate() {
@@ -525,7 +562,8 @@ impl Graphics {
                 _ => layer.tint,
             };
             let key = (pass(shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, i as u16);
-            drawn |= self.push_frame(layer, progress, centre, layer.size_tiles(), tint, key, out);
+            let last = Some((e.x, e.y, i as u16));
+            drawn |= self.push_frame(layer, progress, centre, layer.size_tiles(), tint, key, last, out);
         }
         // An inserter's arm: its hand where the bridge's events put it (`e.hand`), else resting over its
         // pickup position.
@@ -596,7 +634,7 @@ impl Graphics {
             for (i, layer) in lights.iter().enumerate() {
                 let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
                 let key = (LIGHT_PASS, render_layer, e.y, e.x, i as u16);
-                self.push_frame(layer, progress, centre, layer.size_tiles(), layer.tint, key, out);
+                self.push_frame(layer, progress, centre, layer.size_tiles(), layer.tint, key, None, out);
             }
         }
         // A lit lamp: its picture on, tinted by its colour; at night also as light, and its light.
@@ -642,26 +680,26 @@ impl Graphics {
                     match layer.kind {
                         LayerKind::Shadow => {
                             let key = (SHADOW_PASS, render_layer, e.y, e.x, k);
-                            self.push_frame(layer, p, centre, size, tint, key, out);
+                            self.push_frame(layer, p, centre, size, tint, key, None, out);
                         }
                         LayerKind::Light => {
                             if self.night {
                                 let key = (LIGHT_PASS, render_layer, e.y, e.x, k);
-                                self.push_frame(layer, p, centre, size, tint, key, out);
+                                self.push_frame(layer, p, centre, size, tint, key, None, out);
                             }
                         }
                         LayerKind::Glow => {
                             let key = (pass(false), render_layer, e.y, e.x, k);
-                            self.push_frame(layer, p, centre, size, tint, key, out);
+                            self.push_frame(layer, p, centre, size, tint, key, None, out);
                             k += 1;
                             if self.night {
                                 let key = (LIGHT_PASS, render_layer, e.y, e.x, k);
-                                self.push_frame(layer, p, centre, size, tint, key, out);
+                                self.push_frame(layer, p, centre, size, tint, key, None, out);
                             }
                         }
                         LayerKind::Normal => {
                             let key = (pass(false), render_layer, e.y, e.x, k);
-                            self.push_frame(layer, p, centre, size, tint, key, out);
+                            self.push_frame(layer, p, centre, size, tint, key, None, out);
                         }
                     }
                     k += 1;
@@ -693,21 +731,57 @@ impl Graphics {
                 let size = layer.size_tiles();
                 match layer.kind {
                     LayerKind::Shadow => {
-                        self.push_frame(&layer, progress, centre, size, tint, (SHADOW_PASS, render, e.y, e.x, k), out);
+                        self.push_frame(
+                            &layer,
+                            progress,
+                            centre,
+                            size,
+                            tint,
+                            (SHADOW_PASS, render, e.y, e.x, k),
+                            None,
+                            out,
+                        );
                     }
                     LayerKind::Light => {
-                        self.push_frame(&layer, progress, centre, size, tint, (LIGHT_PASS, render, e.y, e.x, k), out);
+                        self.push_frame(
+                            &layer,
+                            progress,
+                            centre,
+                            size,
+                            tint,
+                            (LIGHT_PASS, render, e.y, e.x, k),
+                            None,
+                            out,
+                        );
                     }
                     LayerKind::Glow => {
-                        self.push_frame(&layer, progress, centre, size, tint, (pass(false), render, e.y, e.x, k), out);
+                        self.push_frame(
+                            &layer,
+                            progress,
+                            centre,
+                            size,
+                            tint,
+                            (pass(false), render, e.y, e.x, k),
+                            None,
+                            out,
+                        );
                         k += 1;
                         if self.night {
                             let key = (LIGHT_PASS, render, e.y, e.x, k);
-                            self.push_frame(&layer, progress, centre, size, tint, key, out);
+                            self.push_frame(&layer, progress, centre, size, tint, key, None, out);
                         }
                     }
                     LayerKind::Normal => {
-                        self.push_frame(&layer, progress, centre, size, tint, (pass(false), render, e.y, e.x, k), out);
+                        self.push_frame(
+                            &layer,
+                            progress,
+                            centre,
+                            size,
+                            tint,
+                            (pass(false), render, e.y, e.x, k),
+                            None,
+                            out,
+                        );
                     }
                 }
                 k += 1;
@@ -753,7 +827,7 @@ impl Graphics {
         for (i, layer) in layers.iter().enumerate() {
             let key = (key.0, key.1, key.2, key.3, key.4 + i as u16);
             let c = (centre.0 + layer.shift[0] as f64, centre.1 + layer.shift[1] as f64);
-            drawn |= self.push_frame(layer, 0.0, c, layer.size_tiles(), layer.tint, key, out);
+            drawn |= self.push_frame(layer, 0.0, c, layer.size_tiles(), layer.tint, key, None, out);
         }
         drawn
     }
@@ -813,7 +887,7 @@ impl Graphics {
             let tint = [un(r), un(g), un(b), a * p.opacity as f32];
             let key =
                 (2, RenderLayer::AirObject, (p.pos[1] * 256.0).floor() as i64, (p.pos[0] * 256.0).floor() as i64, 0);
-            self.push_frame(layer, p.progress, centre, size, tint, key, out);
+            self.push_frame(layer, p.progress, centre, size, tint, key, None, out);
         }
         self.db = Some(db);
     }
@@ -826,6 +900,24 @@ impl Graphics {
 
 /// Wires shorter than this (tiles) are small-pole wires.
 const SHORT_WIRE: f64 = 8.0;
+
+/// The picture to draw for a layer: `now` when it's ready, else `fallback` (its first frame) when
+/// that is, else `last` (the one drawn before for this layer) when that is. None when nothing is
+/// ready.
+fn pick_rect<'a>(
+    now: &'a SpriteRect,
+    fallback: &'a SpriteRect,
+    last: Option<&'a SpriteRect>,
+    ready: impl Fn(&SpriteRect) -> bool,
+) -> Option<&'a SpriteRect> {
+    if ready(now) {
+        return Some(now);
+    }
+    if ready(fallback) {
+        return Some(fallback);
+    }
+    last.filter(|r| ready(r))
+}
 
 /// Marks the sprite pushed last to `out` as additive when `layer` is one (`blend_mode: additive`).
 /// Only sprites with no pass flags of their own (not shadows or lights) are marked.
@@ -1012,6 +1104,40 @@ mod tests {
         let mut out = vec![pushed(0)];
         mark_additive(&layer(false), &mut out);
         assert_eq!(out[0].1.flags, 0);
+    }
+
+    /// A picture `w` pixels wide, to tell pictures apart in the `pick_rect` tests.
+    fn rect_w(w: u32) -> SpriteRect {
+        SpriteRect { file: Arc::from("__base__/y.png"), x: 0, y: 0, w, h: 8 }
+    }
+
+    #[test]
+    fn pick_rect_prefers_the_frame_when_it_is_ready() {
+        let (now, fallback, last) = (rect_w(1), rect_w(2), rect_w(3));
+        let picked = pick_rect(&now, &fallback, Some(&last), |_| true);
+        assert_eq!(picked, Some(&now));
+    }
+
+    #[test]
+    fn pick_rect_falls_back_to_the_first_frame() {
+        let (now, fallback, last) = (rect_w(1), rect_w(2), rect_w(3));
+        let picked = pick_rect(&now, &fallback, Some(&last), |r| r.w != 1);
+        assert_eq!(picked, Some(&fallback));
+    }
+
+    #[test]
+    fn pick_rect_keeps_the_last_picture_while_loading() {
+        let (now, fallback, last) = (rect_w(1), rect_w(2), rect_w(3));
+        let picked = pick_rect(&now, &fallback, Some(&last), |r| r.w == 3);
+        assert_eq!(picked, Some(&last));
+        // With nothing kept, nothing is drawn.
+        assert_eq!(pick_rect(&now, &fallback, None, |r| r.w == 3), None);
+    }
+
+    #[test]
+    fn pick_rect_draws_nothing_when_nothing_is_ready() {
+        let (now, fallback, last) = (rect_w(1), rect_w(2), rect_w(3));
+        assert_eq!(pick_rect(&now, &fallback, Some(&last), |_| false), None);
     }
 
     #[test]
