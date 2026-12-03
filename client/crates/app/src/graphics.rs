@@ -372,7 +372,13 @@ impl Graphics {
     }
 
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
-        let sel = Selector { dir16: e.dir16, variation: e.variation, frame: e.frame, belt: e.belt };
+        let sel = Selector {
+            dir16: e.dir16,
+            variation: e.variation,
+            frame: e.frame,
+            belt: e.belt,
+            orientation: e.orientation,
+        };
         let Some(layers) = self.layers(e.name, sel) else { return false };
         let Some(g) = self.db.as_ref().and_then(|db| db.entities.get(e.name)) else { return false };
         let render_layer = match e.belt {

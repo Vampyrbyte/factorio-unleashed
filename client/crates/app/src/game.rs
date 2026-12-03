@@ -414,6 +414,21 @@ impl Game {
             })
             .unwrap_or_default();
         // Transport belts' animation rate and frame count, by prototype.
+        // Radars' dish speeds (turns per tick), by prototype.
+        let radar_speeds: HashMap<u32, f32> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.entity_protos
+                    .iter()
+                    .filter_map(|(&id, p)| {
+                        let speed = db.entities.get(&p.name)?.rotation_speed?;
+                        Some((id, speed))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let belt_rates: HashMap<u32, (f32, u32)> = self
             .graphics
             .as_ref()
@@ -443,6 +458,11 @@ impl Game {
                         boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
             let variation = position_variation(x, y);
+            // A working radar's dish turns with its work; idle, it keeps the north picture.
+            let orientation = match (radar_speeds.get(&proto), machine) {
+                (Some(&speed), Some(m)) if m.working() => Some(radar_orientation(m.ticks, speed)),
+                _ => None,
+            };
             let mut placed = Placed {
                 name: &p.name,
                 x,
@@ -455,7 +475,7 @@ impl Game {
                 machine,
                 status: None,
                 modules: &[],
-                orientation: None,
+                orientation,
                 hand: None,
                 held_item: None,
             };
@@ -562,6 +582,14 @@ pub fn belt_time(ticks: f64) -> (u64, f64) {
     (ticks.floor().max(0.0) as u64 + 1, ticks - ticks.floor())
 }
 
+/// A radar's orientation after `ticks` of work at `speed` turns per tick, in 1/65536 turns, in
+/// steps of 1/64 turn (the radar's pictures). The small offset keeps a step from being lost to
+/// rounding in `speed`'s f32.
+fn radar_orientation(ticks: f64, speed: f32) -> u16 {
+    let k = ((ticks * speed as f64).rem_euclid(1.0) * 64.0 + 1e-3).floor() as u16 % 64;
+    k * 1024
+}
+
 /// Applies one `bs` message to the belt simulation: shapes first, then the removals, switches,
 /// reads, walls and drift checks. Holds, hints and packed checks are not used yet.
 fn apply_belt_sim(sim: &mut BeltSim, b: &BeltSimMsg) {
@@ -624,6 +652,15 @@ fn srgb_to_linear(c: u8) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radar_turns_in_steps_of_a_64th() {
+        assert_eq!(radar_orientation(0.0, 0.01), 0);
+        assert_eq!(radar_orientation(25.0, 0.01), 16 * 1024);
+        assert_eq!(radar_orientation(150.0, 0.01), 32 * 1024);
+        // Whole turns wrap round to the north picture.
+        assert_eq!(radar_orientation(6400.0, 0.01), 0);
+    }
 
     #[test]
     fn belt_time_is_the_tick_after_with_the_fraction() {
