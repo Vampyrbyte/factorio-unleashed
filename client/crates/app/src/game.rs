@@ -432,6 +432,37 @@ impl Game {
         let belts = &self.belts;
         let machines = &mut self.machines;
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
+        // Decoratives in reach, at their tiles: they are on the ground pass (their render layer).
+        if let Some(g) = graphics.as_mut() {
+            for cy in lo.y as i32..=hi.y as i32 {
+                for cx in lo.x as i32..=hi.x as i32 {
+                    let Some(list) = w.decoratives.get(&(cx, cy)) else { continue };
+                    for d in list {
+                        let Some(name) = w.decorative_protos.get(&d.id).map(String::as_str) else { continue };
+                        let tx = i64::from(cx) * i64::from(CHUNK_SIZE) + i64::from(d.x);
+                        let ty = i64::from(cy) * i64::from(CHUNK_SIZE) + i64::from(d.y);
+                        let (x, y, variation) = decorative_spot(tx, ty);
+                        let placed = Placed {
+                            name,
+                            x,
+                            y,
+                            dir16: 0,
+                            variation,
+                            belt: BeltShape::Straight,
+                            frame: 0,
+                            lit: None,
+                            machine: None,
+                            status: None,
+                            modules: &[],
+                            orientation: None,
+                            hand: None,
+                            held_item: None,
+                        };
+                        g.place(&placed, &mut self.sorted);
+                    }
+                }
+            }
+        }
         // `unit`: the entity's unit number, for its state (0 for movers and the player).
         let mut draw = |proto: u32,
                         unit: u64,
@@ -621,6 +652,16 @@ fn srgb_to_linear(c: u8) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
+/// Where a decorative on tile (`tx`, `ty`) is drawn (1/256 tiles, the tile's centre moved up to
+/// 0.3 tiles each way) and its picture variation (0..60), stable per tile.
+fn decorative_spot(tx: i64, ty: i64) -> (i64, i64, u32) {
+    let h = position_variation(tx, ty);
+    // One byte of the hash per axis, from -128 to 127, scaled to about -77..77 (0.3 of a tile).
+    let jx = ((h & 0xff) as i64 - 128) * 77 / 128;
+    let jy = (((h >> 8) & 0xff) as i64 - 128) * 77 / 128;
+    (tx * 256 + 128 + jx, ty * 256 + 128 + jy, (h >> 16) % 60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,5 +670,19 @@ mod tests {
     fn belt_time_is_the_tick_after_with_the_fraction() {
         assert_eq!(belt_time(1000.25), (1001, 0.25));
         assert_eq!(belt_time(0.0), (1, 0.0));
+    }
+
+    #[test]
+    fn decorative_spot_is_near_the_tile_centre_and_stable() {
+        // 1000 tiles, spread over negative and positive coordinates.
+        for i in 0..1000i64 {
+            let (cx, cy) = (i * 37 % 211 - 100, i * 53 % 197 - 90);
+            let (x, y, variation) = decorative_spot(cx, cy);
+            let (centre_x, centre_y) = (cx * 256 + 128, cy * 256 + 128);
+            assert!((x - centre_x).abs() <= 77, "x {x} off the centre of tile {cx}");
+            assert!((y - centre_y).abs() <= 77, "y {y} off the centre of tile {cy}");
+            assert!(variation < 60);
+            assert_eq!(decorative_spot(cx, cy), (x, y, variation));
+        }
     }
 }
