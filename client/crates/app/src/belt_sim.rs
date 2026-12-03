@@ -3,3 +3,751 @@
 
 // Used from the scene once the belt items are drawn (wave 3).
 #![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+/// The least distance between two items on a lane, 1/256 tile.
+pub const GAP: i32 = 64;
+/// How far a lane's exit may be from another lane's entry to feed it, 1/256 tile.
+const JOIN_ENTRY: f64 = 64.0;
+/// How far a lane's exit may be from another lane's line to side-load onto it, 1/256 tile.
+const JOIN_SIDE: f64 = 128.0;
+/// Ticks of lane summaries kept for drift checks.
+const HISTORY: usize = 120;
+/// The most ticks one `advance_to` simulates; further back is skipped.
+const MAX_CATCH_UP: u64 = 300;
+/// How far a drift check's front or back may be from the simulation, 1/256 tile.
+const DRIFT: i32 = 8;
+/// Map units per tile.
+const TILE: f64 = 256.0;
+
+/// One lane's shape, as the bridge's `lm` gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaneShape {
+    /// The belt's unit number x 8 + line index.
+    pub key: i64,
+    /// 1 straight, 2 curve, 3 underground's visible half, 4 hidden, 5 and 6 splitter, 7 loader, 8 other.
+    pub kind: u8,
+    /// The lane's length, 1/256 tile.
+    pub length: i32,
+    /// The belt's speed, 1/256 tile a tick.
+    pub step: i32,
+    /// Line positions 0 (exit), length / 2 and length (entry), 1/256 tile.
+    pub points: [[i64; 2]; 3],
+    /// A splitter's priorities and filter (0 otherwise); not used by the simulation yet.
+    pub extra: i64,
+    /// The lane the items go on into (0: join by geometry), or negative when it leads out.
+    pub next: i64,
+}
+
+/// One item on a lane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SimItem {
+    /// The item's unique id on the lane.
+    pub uid: u64,
+    /// The item's prototype id (`iprotos`).
+    pub item: u32,
+    /// Line position, 1/256 tile (0 at the exit).
+    pub pos: i32,
+    /// The stack size, 1 to 4.
+    pub stack: u8,
+    /// Where it was a tick before (for drawing between ticks); its own `pos` after a jump.
+    pub prev: i32,
+}
+
+/// A lane's count and front and back positions (-1, -1 when empty), as the bridge's drift checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary {
+    /// Items on the lane.
+    pub count: u32,
+    /// The smallest position, or -1 when empty.
+    pub front: i32,
+    /// The largest position, or -1 when empty.
+    pub back: i32,
+}
+
+/// An item to draw: its map position (tiles), item id and stack size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawnItem {
+    /// Map position in tiles.
+    pub pos: [f64; 2],
+    /// The item's prototype id.
+    pub item: u32,
+    /// The stack size, 1 to 4.
+    pub stack: u8,
+}
+
+/// Where a lane's front item goes when it reaches the exit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Join {
+    /// Into the entry end of this lane.
+    Back(i64),
+    /// Onto this lane at this line position (side-loading).
+    Side(i64, i32),
+}
+
+/// One lane and its simulated state.
+struct Lane {
+    shape: LaneShape,
+    /// Front first (smallest `pos` first).
+    items: Vec<SimItem>,
+    /// The front item stops here: 0, or the wall of a lane leading out.
+    front_limit: i32,
+    /// Switched off by its belt unit's circuit connection: its items stay put.
+    off: bool,
+    /// Where the front item goes at the exit, worked out from the lanes around it.
+    join: Option<Join>,
+    /// Summaries of recent ticks, for drift checks.
+    history: VecDeque<(u64, Summary)>,
+}
+
+/// A bridge message waiting for its tick.
+enum Pending {
+    /// A lane's items as read on that tick.
+    Items(i64, Vec<SimItem>),
+    /// A lane leading out: its front item and where it was.
+    Wall(i64, u64, i32),
+    /// A drift check of a lane.
+    Check(i64, Summary),
+}
+
+/// The lanes of every belt the client simulates, and the tick they are for.
+#[derive(Default)]
+pub struct BeltSim {
+    lanes: HashMap<i64, Lane>,
+    /// Lane keys in order (rebuilt when lanes come or go): the order lanes are stepped in.
+    order: Vec<i64>,
+    /// The tick the lanes' state is for; None before anything is known.
+    tick: Option<u64>,
+    /// Messages for ticks ahead of `tick`.
+    pending: BTreeMap<u64, Vec<Pending>>,
+    /// Set when lanes come or go or change shape, so the joins are worked out again.
+    joins_dirty: bool,
+    /// Lanes asked to be read again (`bre`), until taken.
+    rereads: BTreeSet<i64>,
+    /// Belt units switched off (`of`), applied to lanes that come later too.
+    off_units: BTreeSet<u64>,
+}
+
+impl BeltSim {
+    /// The tick the lanes are for, or None before any message.
+    pub fn tick(&self) -> Option<u64> {
+        self.tick
+    }
+
+    /// Adds or replaces a lane's shape, keeping its items if it had any.
+    pub fn set_shape(&mut self, shape: LaneShape) {
+        let key = shape.key;
+        let next = shape.next;
+        if let Some(lane) = self.lanes.get_mut(&key) {
+            lane.shape = shape;
+        } else {
+            let off = self.off_units.contains(&unit_of(key));
+            self.lanes.insert(
+                key,
+                Lane { shape, items: Vec::new(), front_limit: 0, off, join: None, history: VecDeque::new() },
+            );
+            self.rebuild_order();
+        }
+        if next >= 0 {
+            // A lane that feeds another is no longer one that leads out.
+            if let Some(lane) = self.lanes.get_mut(&key) {
+                lane.front_limit = 0;
+            }
+        }
+        self.joins_dirty = true;
+    }
+
+    /// Removes a lane (its belt is gone or out of the square).
+    pub fn remove(&mut self, key: i64) {
+        self.lanes.remove(&key);
+        self.rebuild_order();
+        self.joins_dirty = true;
+    }
+
+    /// The lane's items as the bridge read them on `tick`: (uid, item, pos, stack), front first.
+    pub fn set_items(&mut self, key: i64, tick: u64, items: &[(u64, u32, i32, u8)]) {
+        if !self.lanes.contains_key(&key) {
+            return;
+        }
+        let items: Vec<SimItem> =
+            items.iter().map(|&(uid, item, pos, stack)| SimItem { uid, item, pos, stack, prev: pos }).collect();
+        let now = *self.tick.get_or_insert(tick);
+        if tick <= now {
+            let steps = (now - tick).min(MAX_CATCH_UP);
+            self.apply_read(key, items, steps);
+        } else {
+            self.pending.entry(tick).or_default().push(Pending::Items(key, items));
+        }
+    }
+
+    /// A lane leading out: its front item `uid` was at `pos` on `tick` (`ew`).
+    pub fn set_wall(&mut self, key: i64, tick: u64, uid: u64, pos: i32) {
+        let now = *self.tick.get_or_insert(tick);
+        if tick <= now {
+            self.apply_wall(key, uid, pos);
+        } else {
+            self.pending.entry(tick).or_default().push(Pending::Wall(key, uid, pos));
+        }
+    }
+
+    /// A belt unit's lanes switched off (true) or on.
+    pub fn set_off(&mut self, unit: u64, off: bool) {
+        if off {
+            self.off_units.insert(unit);
+        } else {
+            self.off_units.remove(&unit);
+        }
+        for lane in self.lanes.values_mut() {
+            if unit_of(lane.shape.key) == unit {
+                lane.off = off;
+            }
+        }
+    }
+
+    /// A drift check (`pc`): asks for a re-read when it disagrees with the simulation at `tick`.
+    pub fn check(&mut self, key: i64, tick: u64, summary: Summary) {
+        if self.tick.is_none_or(|now| tick > now) {
+            self.pending.entry(tick).or_default().push(Pending::Check(key, summary));
+        } else {
+            self.compare(key, tick, summary);
+        }
+    }
+
+    /// Simulates on to `tick` (nothing when already there or past).
+    pub fn advance_to(&mut self, tick: u64) {
+        let Some(mut now) = self.tick else {
+            self.tick = Some(tick);
+            self.pending = self.pending.split_off(&(tick + 1));
+            return;
+        };
+        if tick <= now {
+            return;
+        }
+        if tick - now > MAX_CATCH_UP {
+            now = tick - MAX_CATCH_UP;
+            self.tick = Some(now);
+        }
+        self.pending = self.pending.split_off(&(now + 1));
+        if self.joins_dirty {
+            self.compute_joins();
+        }
+        for t in now + 1..=tick {
+            self.tick = Some(t);
+            self.step(t);
+        }
+    }
+
+    /// Lanes to re-read (`bre`), emptied.
+    pub fn take_rereads(&mut self) -> Vec<i64> {
+        std::mem::take(&mut self.rereads).into_iter().collect()
+    }
+
+    /// Every item, `frac` (0..1) of the way from its previous position to its current one.
+    /// Appends to `out`.
+    pub fn items(&self, frac: f64, out: &mut Vec<DrawnItem>) {
+        for key in &self.order {
+            let Some(lane) = self.lanes.get(key) else {
+                continue;
+            };
+            for item in &lane.items {
+                let along = f64::from(item.prev) + f64::from(item.pos - item.prev) * frac;
+                let [x, y] = lane_point(&lane.shape, along);
+                out.push(DrawnItem { pos: [x / TILE, y / TILE], item: item.item, stack: item.stack });
+            }
+        }
+    }
+
+    /// The number of lanes.
+    pub fn lane_count(&self) -> usize {
+        self.lanes.len()
+    }
+
+    /// The items of one lane (for tests and debugging).
+    pub fn lane_items(&self, key: i64) -> Option<&[SimItem]> {
+        self.lanes.get(&key).map(|lane| lane.items.as_slice())
+    }
+
+    /// Rebuilds the sorted lane keys.
+    fn rebuild_order(&mut self) {
+        self.order = self.lanes.keys().copied().collect();
+        self.order.sort_unstable();
+    }
+
+    /// Sets a lane's items as read, then simulates the lane `steps` ticks on (moving only).
+    /// A lane leading out stops its items at its first one.
+    fn apply_read(&mut self, key: i64, mut items: Vec<SimItem>, steps: u64) {
+        let Some(lane) = self.lanes.get_mut(&key) else {
+            return;
+        };
+        items.sort_by_key(|item| item.pos);
+        lane.items = items;
+        if lane.shape.next < 0 {
+            lane.front_limit = lane.items.first().map_or(0, |item| item.pos);
+        }
+        for _ in 0..steps {
+            move_lane(lane);
+        }
+    }
+
+    /// Sets a lane's wall and moves its front item to it.
+    fn apply_wall(&mut self, key: i64, uid: u64, pos: i32) {
+        let Some(lane) = self.lanes.get_mut(&key) else {
+            return;
+        };
+        lane.front_limit = pos;
+        if let Some(item) = lane.items.iter_mut().find(|item| item.uid == uid) {
+            item.pos = pos;
+            item.prev = pos;
+        }
+    }
+
+    /// Compares a drift check with the lane's summary on `t`, asking for a re-read when they differ.
+    fn compare(&mut self, key: i64, t: u64, summary: Summary) {
+        let Some(lane) = self.lanes.get(&key) else {
+            return;
+        };
+        let Some(&(_, sim)) = lane.history.iter().find(|(ht, _)| *ht == t) else {
+            return;
+        };
+        if disagrees(sim, summary) {
+            self.rereads.insert(key);
+        }
+    }
+
+    /// Simulates one tick: moves, hands on, applies the messages for it, then records summaries.
+    fn step(&mut self, t: u64) {
+        for lane in self.lanes.values_mut() {
+            move_lane(lane);
+        }
+        self.hand_on();
+        let due = self.pending.remove(&t).unwrap_or_default();
+        let mut checks = Vec::new();
+        for pending in due {
+            match pending {
+                Pending::Items(key, items) => self.apply_read(key, items, 0),
+                Pending::Wall(key, uid, pos) => self.apply_wall(key, uid, pos),
+                Pending::Check(key, summary) => checks.push((key, summary)),
+            }
+        }
+        for lane in self.lanes.values_mut() {
+            lane.history.push_back((t, summary(&lane.items)));
+            while lane.history.len() > HISTORY {
+                lane.history.pop_front();
+            }
+        }
+        // Checks come after the summaries, so this tick's own summary is there to compare with.
+        for (key, summary) in checks {
+            self.compare(key, t, summary);
+        }
+    }
+
+    /// Moves the front item of each lane with a join onto the lane it feeds, when there is room.
+    fn hand_on(&mut self) {
+        for i in 0..self.order.len() {
+            let key = self.order[i];
+            let Some(lane) = self.lanes.get(&key) else {
+                continue;
+            };
+            if lane.off || lane.shape.next < 0 {
+                continue;
+            }
+            let Some(join) = lane.join else {
+                continue;
+            };
+            let Some(front) = lane.items.first().copied() else {
+                continue;
+            };
+            if front.pos != 0 {
+                continue;
+            }
+            match join {
+                Join::Back(k) => {
+                    let Some(target) = self.lanes.get(&k) else {
+                        continue;
+                    };
+                    let length = target.shape.length;
+                    if target.items.last().is_some_and(|last| last.pos > length - GAP) {
+                        continue;
+                    }
+                    let Some(item) = self.take_front(key) else {
+                        continue;
+                    };
+                    if let Some(target) = self.lanes.get_mut(&k) {
+                        target.items.push(SimItem { pos: length, prev: length, ..item });
+                    }
+                }
+                Join::Side(k, p) => {
+                    let clear = self
+                        .lanes
+                        .get(&k)
+                        .is_some_and(|target| target.items.iter().all(|other| (other.pos - p).abs() >= GAP));
+                    if !clear {
+                        continue;
+                    }
+                    let Some(item) = self.take_front(key) else {
+                        continue;
+                    };
+                    if let Some(target) = self.lanes.get_mut(&k) {
+                        let at = target.items.partition_point(|other| other.pos < p);
+                        target.items.insert(at, SimItem { pos: p, prev: p, ..item });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes and returns a lane's front item.
+    fn take_front(&mut self, key: i64) -> Option<SimItem> {
+        let lane = self.lanes.get_mut(&key)?;
+        if lane.items.is_empty() { None } else { Some(lane.items.remove(0)) }
+    }
+
+    /// Works out every lane's join, from the lanes around it.
+    fn compute_joins(&mut self) {
+        let joins: Vec<(i64, Option<Join>)> = self.order.iter().map(|&key| (key, self.join_for(key))).collect();
+        for (key, join) in joins {
+            if let Some(lane) = self.lanes.get_mut(&key) {
+                lane.join = join;
+            }
+        }
+        self.joins_dirty = false;
+    }
+
+    /// The join of one lane: the lane it feeds, or the one it side-loads onto. All pairs are
+    /// checked; lanes number in the thousands at most.
+    fn join_for(&self, key: i64) -> Option<Join> {
+        let a = &self.lanes.get(&key)?.shape;
+        if a.next > 0 {
+            return self.lanes.contains_key(&a.next).then_some(Join::Back(a.next));
+        }
+        if a.next < 0 || a.kind == 4 || a.kind == 5 {
+            return None;
+        }
+        let exit = point(a.points[0]);
+        let unit = unit_of(a.key);
+        // The nearest entry and the nearest line. Lanes come in key order, so ties go to the
+        // smaller key.
+        let mut back: Option<(f64, i64)> = None;
+        let mut side: Option<(f64, i64, i32)> = None;
+        for &k in &self.order {
+            let b = &self.lanes[&k].shape;
+            if unit_of(b.key) == unit {
+                continue;
+            }
+            if b.kind != 4 {
+                let d = dist(point(b.points[2]), exit);
+                if d <= JOIN_ENTRY && back.is_none_or(|(best, _)| d < best) {
+                    back = Some((d, k));
+                }
+            }
+            if b.kind == 1 || b.kind == 2 {
+                let (d, p) = nearest_on_lane(b, exit);
+                if d <= JOIN_SIDE && side.is_none_or(|(best, _, _)| d < best) {
+                    side = Some((d, k, p));
+                }
+            }
+        }
+        if let Some((_, k)) = back {
+            return Some(Join::Back(k));
+        }
+        side.map(|(_, k, p)| Join::Side(k, p))
+    }
+}
+
+/// Moves a lane's items one tick, unless it is off. Each item moves at the lane's speed, but
+/// stops a gap behind the item in front (the front item stops at the lane's front limit).
+fn move_lane(lane: &mut Lane) {
+    if lane.off {
+        return;
+    }
+    let step = lane.shape.step;
+    for item in lane.items.iter_mut() {
+        item.prev = item.pos;
+    }
+    for i in 0..lane.items.len() {
+        let limit = if i == 0 { lane.front_limit } else { lane.items[i - 1].pos + GAP };
+        let item = &mut lane.items[i];
+        let new = (item.pos - step).max(limit);
+        if new < item.pos {
+            item.pos = new;
+        }
+    }
+}
+
+/// A lane's summary: its count and its front and back positions.
+fn summary(items: &[SimItem]) -> Summary {
+    match (items.first(), items.last()) {
+        (Some(front), Some(back)) => Summary { count: items.len() as u32, front: front.pos, back: back.pos },
+        _ => Summary { count: 0, front: -1, back: -1 },
+    }
+}
+
+/// Whether a drift check disagrees with the simulation: the counts differ, or an end is more
+/// than `DRIFT` away.
+fn disagrees(sim: Summary, read: Summary) -> bool {
+    sim.count != read.count || (sim.front - read.front).abs() > DRIFT || (sim.back - read.back).abs() > DRIFT
+}
+
+/// A belt unit's number, from a lane key.
+fn unit_of(key: i64) -> u64 {
+    key.div_euclid(8) as u64
+}
+
+/// A line position's place on the map (1/256 tile): along exit → middle for the first half,
+/// middle → entry for the second.
+pub fn lane_point(shape: &LaneShape, pos: f64) -> [f64; 2] {
+    let length = f64::from(shape.length);
+    let pos = pos.max(0.0).min(length);
+    let half = length / 2.0;
+    let [exit, middle, entry] = shape.points.map(point);
+    if pos <= half {
+        lerp(exit, middle, ratio(pos, half))
+    } else {
+        lerp(middle, entry, ratio(pos - half, length - half))
+    }
+}
+
+/// A map point as floats.
+fn point(p: [i64; 2]) -> [f64; 2] {
+    [p[0] as f64, p[1] as f64]
+}
+
+/// The distance between two points.
+fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+/// `a` to `b` by `t`.
+fn lerp(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+/// `a / b`, or 0 when `b` is not positive.
+fn ratio(a: f64, b: f64) -> f64 {
+    if b > 0.0 { a / b } else { 0.0 }
+}
+
+/// The distance from `p` to the segment `a`-`b`, and the fraction along it (0 at `a`).
+fn project(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, f64) {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    (dist(p, [a[0] + dx * t, a[1] + dy * t]), t)
+}
+
+/// How far a lane is from `p`, and the line position of the nearest point on it, by its two
+/// segments (exit to middle, middle to entry).
+fn nearest_on_lane(lane: &LaneShape, p: [f64; 2]) -> (f64, i32) {
+    let length = f64::from(lane.length);
+    let half = length / 2.0;
+    let [exit, middle, entry] = lane.points.map(point);
+    let (d1, t1) = project(p, exit, middle);
+    let (d2, t2) = project(p, middle, entry);
+    if d1 <= d2 { (d1, (half * t1).round() as i32) } else { (d2, (half + (length - half) * t2).round() as i32) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A straight lane east of length 256 from `x0` at `y = 128`, in unit `unit` on line `line`.
+    fn east(unit: i64, line: i64, x0: i64, next: i64) -> LaneShape {
+        LaneShape {
+            key: unit * 8 + line,
+            kind: 1,
+            length: 256,
+            step: 8,
+            points: [[x0 + 256, 128], [x0 + 128, 128], [x0, 128]],
+            extra: 0,
+            next,
+        }
+    }
+
+    /// A straight lane south through `x` from `y = 0` (entry) to `y = 256` (exit).
+    fn south(unit: i64, line: i64, x: i64, next: i64) -> LaneShape {
+        LaneShape {
+            key: unit * 8 + line,
+            kind: 1,
+            length: 256,
+            step: 8,
+            points: [[x, 256], [x, 128], [x, 0]],
+            extra: 0,
+            next,
+        }
+    }
+
+    /// The positions of a lane's items, front first.
+    fn positions(sim: &BeltSim, key: i64) -> Vec<i32> {
+        sim.lane_items(key).unwrap().iter().map(|item| item.pos).collect()
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn lane_point_runs_from_exit_to_entry() {
+        let lane = east(1, 1, 0, 0);
+        assert_eq!(lane_point(&lane, 128.0), [128.0, 128.0]);
+        assert_eq!(lane_point(&lane, 0.0), [256.0, 128.0]);
+        assert_eq!(lane_point(&lane, 256.0), [0.0, 128.0]);
+        assert_eq!(lane_point(&lane, 999.0), [0.0, 128.0]);
+    }
+
+    #[test]
+    fn zero_length_lane_is_its_exit() {
+        let mut lane = east(1, 1, 0, 0);
+        lane.length = 0;
+        assert_eq!(lane_point(&lane, 5.0), [256.0, 128.0]);
+    }
+
+    #[test]
+    fn item_moves_at_the_lane_step() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.advance_to(5);
+        assert_eq!(positions(&sim, 9), vec![60]);
+    }
+
+    #[test]
+    fn items_keep_a_gap() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_items(9, 0, &[(1, 5, 0, 1), (2, 5, 100, 1)]);
+        sim.advance_to(10);
+        assert_eq!(positions(&sim, 9), vec![0, GAP]);
+    }
+
+    #[test]
+    fn item_hands_on_to_the_lane_it_feeds() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(east(2, 1, 256, 0));
+        sim.set_items(9, 0, &[(1, 5, 0, 1)]);
+        sim.advance_to(1);
+        assert_eq!(positions(&sim, 9), Vec::<i32>::new());
+        assert_eq!(positions(&sim, 17), vec![256]);
+        sim.advance_to(2);
+        assert_eq!(positions(&sim, 17), vec![248]);
+    }
+
+    #[test]
+    fn item_waits_when_the_next_lane_is_full() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(east(2, 1, 256, 0));
+        sim.set_items(9, 0, &[(1, 5, 0, 1)]);
+        sim.set_items(17, 0, &[(2, 5, 210, 1)]);
+        sim.advance_to(1);
+        assert_eq!(positions(&sim, 9), vec![0]);
+        assert_eq!(positions(&sim, 17), vec![202]);
+    }
+
+    #[test]
+    fn lane_leading_out_stops_its_items() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, -1));
+        sim.set_items(9, 0, &[(1, 5, 40, 1), (2, 5, 200, 1)]);
+        sim.advance_to(100);
+        assert_eq!(positions(&sim, 9), vec![40, 104]);
+    }
+
+    #[test]
+    fn wall_moves_the_front_item_and_its_limit() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, -1));
+        sim.set_items(9, 0, &[(1, 5, 40, 1), (2, 5, 200, 1)]);
+        sim.advance_to(100);
+        sim.set_wall(9, 100, 1, 20);
+        sim.advance_to(110);
+        assert_eq!(positions(&sim, 9), vec![20, 84]);
+    }
+
+    #[test]
+    fn side_loads_onto_a_lane_it_runs_past() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 64, 0));
+        sim.set_shape(south(3, 1, 384, 0));
+        sim.set_items(9, 0, &[(1, 5, 0, 1)]);
+        sim.advance_to(1);
+        assert_eq!(positions(&sim, 9), Vec::<i32>::new());
+        assert_eq!(positions(&sim, 25), vec![128]);
+    }
+
+    #[test]
+    fn past_read_is_applied_and_simulated_on() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.advance_to(10);
+        sim.set_items(9, 5, &[(1, 5, 100, 1)]);
+        assert_eq!(positions(&sim, 9), vec![60]);
+    }
+
+    #[test]
+    fn future_read_waits_for_its_tick() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.advance_to(10);
+        sim.set_items(9, 12, &[(2, 5, 200, 1)]);
+        sim.advance_to(11);
+        let uids: Vec<u64> = sim.lane_items(9).unwrap().iter().map(|item| item.uid).collect();
+        assert_eq!(uids, vec![1]);
+        sim.advance_to(12);
+        let items = sim.lane_items(9).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].uid, items[0].pos), (2, 200));
+    }
+
+    #[test]
+    fn drift_check_asks_for_a_reread_only_when_it_disagrees() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.advance_to(5);
+        sim.check(9, 5, Summary { count: 1, front: 60, back: 60 });
+        assert!(sim.take_rereads().is_empty());
+        sim.check(9, 5, Summary { count: 1, front: 80, back: 80 });
+        assert_eq!(sim.take_rereads(), vec![9]);
+        assert!(sim.take_rereads().is_empty());
+    }
+
+    #[test]
+    fn switched_off_belt_does_not_move() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.set_off(1, true);
+        sim.advance_to(5);
+        assert_eq!(positions(&sim, 9), vec![100]);
+        sim.set_off(1, false);
+        sim.advance_to(10);
+        assert_eq!(positions(&sim, 9), vec![60]);
+    }
+
+    #[test]
+    fn items_are_drawn_between_ticks() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.advance_to(1);
+        let mut out = Vec::new();
+        sim.items(0.5, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(close(out[0].pos[0], 0.625));
+        assert!(close(out[0].pos[1], 0.5));
+        assert_eq!((out[0].item, out[0].stack), (5, 1));
+    }
+
+    #[test]
+    fn long_jump_catches_up_and_ends_on_the_tick() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_items(9, 0, &[]);
+        sim.advance_to(10_000);
+        assert_eq!(sim.tick(), Some(10_000));
+    }
+}
