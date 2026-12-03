@@ -1866,3 +1866,25 @@ sideways.
 Tests: `elbow` for R = 1.2 gives a rise between 0.25 and 0.45; for each of the 4 directions and a
 hand at pickup, drop and half way, the base piece's end and the hand piece's start are the same
 point (factor the segment endpoints into a function you can test).
+
+## SM5: Smoke puffs too many and too small
+
+Tester run `~/.cache/factorio-unleashed/harness/20261203-223249/machines` (game.png | ours.png; the
+stone furnace's chimney, top row; crop `game | ours` at
+/tmp/claude-1000/-home-jim-repos-Factorio-Unleashed/c876ba8d-b635-4e53-ae25-878133ed8d04/scratchpad/smoke.png).
+The game: a few large, faint puffs about 2 tiles apart (~25 ticks at the furnace's
+`starting_vertical_speed` 0.08), growing as they rise. Ours: a dense column of small puffs about a
+quarter tile apart (~3 ticks), narrower. Stone furnace `energy_source.smoke`: frequency 5, position
+(0,-0.8), deviation (0.1,0.1), starting_vertical_speed 0.08, starting_frame_deviation 60;
+trivial-smoke `smoke`: duration 600, fade_away 600, spread 600, scale 0.2→1, colour grey alpha 0.4,
+animation 152x120 frames.
+**Files:** `client/crates/app/src/smoke.rs` (spawn rate in `step`), `client/crates/app/src/game.rs`
+(how `Emitter.frequency` / `cycle_ticks` are filled), the smoke drawing in `app/src/graphics.rs`.
+1. Rate: measure ours vs the game's (puff count and spacing in the crop), find why ours is ~8x too
+   many (the "per animation cycle" rule from 41b9f04 and the `cycle_ticks` it gets), and change to
+   the rule that matches the game. Puffs per second (`frequency / 60` a tick) is the likely one;
+   check it against the picture, don't just assume it.
+2. Size: compare drawn puff widths at the same height with the game's; find why ours are narrower
+   (sprite scale, `start_scale`/`end_scale` use, `grown` over `spread`) and fix it.
+Tests: the rate rule (stone furnace numbers give the measured spacing within 30%); a puff's drawn
+size at age 0 and at `spread`. Report the measurements before and after.
