@@ -69,9 +69,6 @@ const SHADOW_PASS: u8 = 1;
 const LIGHT_PASS: u8 = 3;
 
 /// One entity to draw: prototype name, position in 1/256 tiles, direction, variation.
-// The wave 3 fields (status, modules, orientation, hand, held_item) are read once MV1, RD1 and IH1
-// are in; the planner removes this then.
-#[allow(dead_code)]
 pub struct Placed<'a> {
     pub name: &'a str,
     pub x: i64,
@@ -438,8 +435,8 @@ impl Graphics {
             let key = (pass(shadow), render_layer, e.y, e.x, i as u16);
             drawn |= self.push_frame(layer, progress, centre, layer.size_tiles(), tint, key, out);
         }
-        // An inserter's arm, resting with the hand over its pickup position (the bridge doesn't
-        // send the hand's position yet).
+        // An inserter's arm: its hand where the bridge's events put it (`e.hand`), else resting over its
+        // pickup position.
         if let Some(arm) = arm {
             let [px, py] = arm.pickup;
             let (px, py) = match crate::belts::dir4(e.dir16) {
@@ -448,20 +445,28 @@ impl Graphics {
                 2 => (-px, -py),
                 _ => (py, -px),
             };
+            // A hand holding something shows its closed picture.
+            let holding = e.hand.is_some_and(|h| h.held.is_some());
             let n = layers.len() as u16;
             for (k, shadow) in [false, true].into_iter().enumerate() {
                 // Heights above the ground (tiles, drawn as an upward offset); shadows lie on it.
                 let (base_h, hand_h) = if shadow { (0.0, 0.0) } else { (ARM_BASE_HEIGHT, ARM_HAND_HEIGHT) };
                 let base = (ex, ey - base_h);
-                let hand = (ex + px as f64, ey + py as f64 - hand_h);
+                let (hx, hy) = match e.hand {
+                    Some(h) => (h.pos[0], h.pos[1]),
+                    None => (ex + px as f64, ey + py as f64),
+                };
+                let hand = (hx, hy - hand_h);
                 let (vx, vy) = (hand.0 - base.0, hand.1 - base.1);
                 let length = (vx * vx + vy * vy).sqrt() as f32;
                 // The pictures point up; turned clockwise to point from the base to the hand.
                 let rotation = vx.atan2(-vy) as f32;
+                // The closed hand falls back to the open one's pictures where the prototype has none.
                 let (arm_layer, hand_layer) = if shadow {
-                    (arm.hand_base_shadow.as_ref(), arm.hand_open_shadow.as_ref())
+                    let closed = arm.hand_closed_shadow.as_ref().filter(|_| holding);
+                    (arm.hand_base_shadow.as_ref(), closed.or(arm.hand_open_shadow.as_ref()))
                 } else {
-                    (Some(&arm.hand_base), Some(&arm.hand_open))
+                    (Some(&arm.hand_base), Some(if holding { &arm.hand_closed } else { &arm.hand_open }))
                 };
                 if let Some(l) = arm_layer {
                     let mid = ((base.0 + hand.0) / 2.0, (base.1 + hand.1) / 2.0);
@@ -474,6 +479,11 @@ impl Graphics {
                     let centre = (hand.0 - vx * back, hand.1 - vy * back);
                     let key = (pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16 + 1);
                     self.push_layer(&l.rect, centre, l.size_tiles(), rotation, l.tint, key, out);
+                }
+                // The item in the hand, over the arm (the shadow doesn't get it).
+                if let (false, Some(name)) = (shadow, e.held_item) {
+                    let key = (2, render_layer, e.y, e.x, n + 8);
+                    self.place_item(name, 0, hand, key, out);
                 }
             }
         }
