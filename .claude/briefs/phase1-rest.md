@@ -1033,8 +1033,8 @@ clearing, sand, `put`, power from an `electric-energy-interface`, `storage.machi
    sand `cx-20 .. cx+20` by `cy-12 .. cy+12` as `machines_scene` does (entities but the character,
    decoratives). Power: an `electric-energy-interface` at `(cx-18, cy-10)` with
    `power_production = 1e9`, `electric_buffer_size = 1e9`, and `substation`s at `(cx-10, cy-6)`,
-   `(cx+8, cy-6)`, `(cx-10, cy+6)`, `(cx+8, cy+6)`. Belt tiles go at `(x + 0.5, y + 0.5)`.
-   1. **Main line** (`y = cy-8`, going east): a `wooden-chest` at `(cx-16, cy-10)` with 4800
+   `(cx+7, cy-4)`, `(cx-10, cy+6)`, `(cx+8, cy+6)`. Belt tiles go at `(x + 0.5, y + 0.5)`.
+   1. **Main line** (`y = cy-8`, going east): an `iron-chest` at `(cx-16, cy-10)` with 3200
       `iron-plate`, an `inserter` at `(cx-16, cy-9)` that takes from the chest above and drops onto
       the belt below. Factorio 2.x inserters face the way they pick up from: create it with
       `direction = defines.direction.north`, and afterwards check `inserter.pickup_position.y <
@@ -1045,26 +1045,28 @@ clearing, sand, `put`, power from an `electric-energy-interface`, `storage.machi
       spanning `y = cy-8 .. cy-7` (its position `(cx + 0.5, cy - 7)`, direction east), then two
       belt lines `cx+1 .. cx+10` at `y = cy-8` and `y = cy-7` (going east), each ending in a `fast-inserter`
       at `x = cx+11` (pickup west: the belt's last tile) dropping into a `wooden-chest` at `x = cx+12`.
-   2. **Side-load:** a `wooden-chest` at `(cx-3, cy-12)` with 4800 `copper-plate`, an `inserter` at
+   2. **Side-load:** an `iron-chest` at `(cx-3, cy-12)` with 3200 `copper-plate`, an `inserter` at
       `(cx-3, cy-11)` (pickup north) dropping onto a `transport-belt` going south at
       `(cx-3, cy-10)` and `(cx-3, cy-9)`, which runs into the side of the main line's belt at
       `(cx-3, cy-8)`.
    3. **A loop** (`fast-transport-belt`, clockwise): the rectangle whose corner tiles are
       `(cx-12, cy+2)`, `(cx-2, cy+2)`, `(cx-2, cy+6)`, `(cx-12, cy+6)`: the top side going east, the
       right side south, the bottom side west, the left side north (each corner tile takes the
-      direction of the side it starts, so the turns form by themselves). A `wooden-chest` at
-      `(cx-7, cy-2)` with 2000 `iron-gear-wheel` and 2000 `coal`, and a `long-handed-inserter` at
+      direction of the side it starts, so the turns form by themselves). An `iron-chest` at
+      `(cx-7, cy-2)` with 1600 `iron-gear-wheel` and 800 `coal`, and a `long-handed-inserter` at
       `(cx-7, cy)` (pickup north, two tiles away) dropping two tiles south onto the loop's top side
       at `(cx-7, cy+2)`. A `bulk-inserter` at `(cx-7, cy+7)` (pickup north: the loop's bottom side)
       into a `wooden-chest` at `(cx-7, cy+8)`.
    4. **A turn on its own:** `transport-belt`s going east at `y = cy+4` for `x = cx+2 .. cx+5`, then
       going south at `x = cx+6` for `y = cy+4 .. cy+8` (the tile `(cx+6, cy+4)` faces south, so it
-      turns). A `wooden-chest` at `(cx+2, cy+2)` with 4800 `iron-plate` and an `inserter` at
+      turns). An `iron-chest` at `(cx+2, cy+2)` with 3200 `iron-plate` and an `inserter` at
       `(cx+2, cy+3)` (pickup north) feed it; an `inserter` at `(cx+6, cy+9)` (pickup north) empties it
       into a `wooden-chest` at `(cx+6, cy+10)`.
    5. Remember every chest that is filled and every chest that is emptied in `storage.logistics =
       {fill = {{entity, item, count}...}, empty = {entities}}`.
    6. Return `{t = "scene_done", id = msg.id, placed = placed, failed = failed}`.
+   (Filled chests are `iron-chest`s, 32 slots: the counts fit, with 16 slots each for the loop
+   chest's gears and coal. Emptied chests stay `wooden-chest`s.)
 2. Keeping it running: extend `keep_working` (it runs every 60 ticks): for each `fill` entry top
    the chest up to its count (`insert` the difference), for each `empty` chest `clear()` its
    inventory. Return early when `storage.logistics` is nil as for machines.
