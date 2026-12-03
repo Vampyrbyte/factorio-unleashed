@@ -32,7 +32,8 @@ pub struct SmokeLook {
     pub cyclic: bool,
     /// Whether wind moves the puff.
     pub affected_by_wind: bool,
-    /// How much the puff's movement is slowed (1 is no slowing).
+    /// How much the puff's movement, its wind drift and its rise, is slowed each tick (1 is no
+    /// slowing). 0.995 when the prototype has none.
     pub slow_down: f32,
 }
 
@@ -55,8 +56,6 @@ pub struct SmokeSource {
     pub frame_deviation: f32,
     /// Starting height above the ground, in tiles.
     pub height: f32,
-    /// How much a puff's upward speed slows each tick (1 is no slowing).
-    pub vertical_slowdown: f32,
 }
 
 impl SmokeLook {
@@ -77,7 +76,7 @@ impl SmokeLook {
             colour: colour(proto.get("color")),
             cyclic: proto.get("cyclic").and_then(Value::as_bool).unwrap_or(false),
             affected_by_wind: proto.get("affected_by_wind").and_then(Value::as_bool).unwrap_or(true),
-            slow_down: num(proto, "movement_slow_down_factor").unwrap_or(1.0) as f32,
+            slow_down: num(proto, "movement_slow_down_factor").unwrap_or(0.995) as f32,
         })
     }
 }
@@ -117,7 +116,6 @@ impl SmokeSource {
             vertical_speed_deviation: num(v, "starting_vertical_speed_deviation").unwrap_or(0.0) as f32,
             frame_deviation: num(v, "starting_frame_deviation").unwrap_or(0.0) as f32,
             height: num(v, "height").unwrap_or(0.0) as f32,
-            vertical_slowdown: num(v, "vertical_speed_slowdown").unwrap_or(0.965) as f32,
         })
     }
 }
@@ -160,7 +158,6 @@ mod tests {
         let src = SmokeSource::from_value(&json!({"name": "smoke", "frequency": 3, "deviation": [0.1, 0.1]})).unwrap();
         assert_eq!(src.positions, [[0.0, 0.0]; 4]);
         assert_eq!(src.deviation, [0.1, 0.1]);
-        assert_eq!(src.vertical_slowdown, 0.965);
         assert_eq!(src.vertical_speed, 0.0);
         assert_eq!(src.height, 0.0);
     }
@@ -210,7 +207,7 @@ mod tests {
         assert_eq!(look.fade_in, 0);
         assert!(look.affected_by_wind);
         assert!(!look.cyclic);
-        assert_eq!(look.slow_down, 1.0);
+        assert_eq!(look.slow_down, 0.995);
     }
 
     #[test]

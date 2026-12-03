@@ -28,7 +28,6 @@ pub struct Emitter {
     pub vertical_speed_deviation: f64,
     pub frame_deviation: f64,
     pub height: f64,
-    pub vertical_slowdown: f64,
 }
 
 /// One puff in the air.
@@ -43,7 +42,7 @@ struct Puff {
     /// Its drift, tiles per tick: the wind's when it was puffed out, slowing by its smoke's
     /// `movement_slow_down_factor` each tick.
     vel: [f64; 2],
-    /// How much `vz` shrinks each tick (from the emitter).
+    /// How much `vz` shrinks each tick: the smoke's `movement_slow_down_factor`, as its drift.
     slowdown: f64,
     age: u32,
     duration: u32,
@@ -192,7 +191,7 @@ impl Smoke {
                     prev_height: e.height,
                     vz,
                     vel: if look.affected_by_wind { wind } else { [0.0, 0.0] },
-                    slowdown: e.vertical_slowdown,
+                    slowdown: look.slow_down as f64,
                     age: 0,
                     duration: look.duration,
                     frame0: e.frame_deviation * r(3),
@@ -278,7 +277,6 @@ mod tests {
             vertical_speed_deviation: 0.0,
             frame_deviation: 0.0,
             height: 0.0,
-            vertical_slowdown: 1.0,
         }
     }
 
@@ -543,5 +541,148 @@ mod tests {
         smoke.advance_to(240, &[e], &looks);
         // Two cycles of 3 puffs (give or take one for the random start).
         assert!((5..=7).contains(&smoke.len()), "{}", smoke.len());
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+    use unleashed_assets::graphics::{Layer, LayerKind, SpriteRect};
+
+    fn look(duration: u32) -> SmokeLook {
+        SmokeLook {
+            layers: vec![Layer {
+                rect: SpriteRect { file: Arc::from("__base__/smoke.png"), x: 0, y: 0, w: 32, h: 32 },
+                scale: 1.0,
+                shift: [0.0; 2],
+                kind: LayerKind::Normal,
+                tint: [1.0; 4],
+                additive: false,
+                runtime_tint: false,
+                leaves: false,
+                render_layer: None,
+                anim: None,
+            }],
+            duration,
+            fade_in: 0,
+            fade_away: 0,
+            spread: 100,
+            start_scale: 0.2,
+            end_scale: 1.0,
+            colour: [1.0; 4],
+            cyclic: false,
+            affected_by_wind: false,
+            slow_down: 0.995,
+        }
+    }
+
+    #[test]
+    fn a_stone_furnace_puffs_about_every_twelve_ticks() {
+        // The stone furnace's numbers from the dump: frequency 5, no animated cycle (60 ticks), so
+        // 5 puffs a second. The game's chimney has its puffs about one tile apart at 0.08 tiles a
+        // tick, which is 12 ticks.
+        let looks = HashMap::from([("s".to_string(), look(600))]);
+        let e = Emitter {
+            id: 1,
+            at: [0.0, 0.0],
+            smoke: Arc::from("s"),
+            frequency: 5.0,
+            cycle_ticks: 60.0,
+            deviation: [0.1, 0.1],
+            vertical_speed: 0.08,
+            vertical_speed_deviation: 0.0,
+            frame_deviation: 60.0,
+            height: 0.0,
+        };
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, std::slice::from_ref(&e), &looks);
+        let mut spawns = 0;
+        for t in 1..=240 {
+            smoke.advance_to(t, std::slice::from_ref(&e), &looks);
+            spawns += smoke.puffs.iter().filter(|p| p.age == 0).count();
+        }
+        // 20 spawns in 240 ticks, within 30%.
+        assert!((14..=26).contains(&spawns), "spawns {spawns}");
+    }
+
+    #[test]
+    fn a_puff_grows_from_its_start_scale_to_its_end_scale_at_its_spread() {
+        let looks = HashMap::from([("s".to_string(), look(300))]);
+        let e = Emitter {
+            id: 1,
+            at: [0.0, 0.0],
+            smoke: Arc::from("s"),
+            frequency: 60.0,
+            cycle_ticks: 60.0,
+            deviation: [0.0, 0.0],
+            vertical_speed: 0.1,
+            vertical_speed_deviation: 0.0,
+            frame_deviation: 0.0,
+            height: 0.0,
+        };
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, std::slice::from_ref(&e), &looks);
+        smoke.advance_to(1, std::slice::from_ref(&e), &looks);
+        let mut out = Vec::new();
+        smoke.puffs(0.0, &looks, &mut out);
+        assert!((out[0].scale - 0.2).abs() < 1e-6, "age 0 scale {}", out[0].scale);
+        // The spread is 100 ticks here: by then the puff has reached its end scale.
+        smoke.advance_to(101, &[], &looks);
+        out.clear();
+        smoke.puffs(1.0, &looks, &mut out);
+        assert!((out[0].scale - 1.0).abs() < 1e-6, "spread scale {}", out[0].scale);
+    }
+
+    /// A puff at its birth, rising at `vz` and slowing by `slowdown` each tick, with no drift.
+    fn rising(vz: f64, slowdown: f64) -> Puff {
+        Puff {
+            smoke: Arc::from("s"),
+            pos: [0.0; 2],
+            prev: [0.0; 2],
+            height: 0.0,
+            prev_height: 0.0,
+            vz,
+            vel: [0.0; 2],
+            slowdown,
+            age: 0,
+            duration: 600,
+            frame0: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_furnace_puffs_are_about_a_tile_apart_at_their_base() {
+        // Puffs 12 ticks apart: the older is 24 ticks old, the younger 12, at 0.08 tiles a tick
+        // slowing by 0.995 a tick (the smoke's own factor).
+        let looks = HashMap::from([("s".to_string(), look(600))]);
+        let mut smoke = Smoke::default();
+        smoke.puffs.push(rising(0.08, 0.995));
+        for n in 1..=12 {
+            smoke.step(n, &[], &looks);
+        }
+        smoke.puffs.push(rising(0.08, 0.995));
+        for n in 13..=24 {
+            smoke.step(n, &[], &looks);
+        }
+        let mut out = Vec::new();
+        smoke.puffs(1.0, &looks, &mut out);
+        assert_eq!(out.len(), 2);
+        let spacing = (out[0].pos[1] - out[1].pos[1]).abs();
+        assert!((0.85..=1.0).contains(&spacing), "spacing {spacing} tiles");
+    }
+
+    #[test]
+    fn a_puff_rises_past_five_tiles_by_age_300() {
+        let looks = HashMap::from([("s".to_string(), look(600))]);
+        let mut smoke = Smoke::default();
+        smoke.puffs.push(rising(0.08, 0.995));
+        for n in 1..=300 {
+            smoke.step(n, &[], &looks);
+        }
+        let mut out = Vec::new();
+        smoke.puffs(1.0, &looks, &mut out);
+        assert_eq!(out.len(), 1);
+        let up = -out[0].pos[1];
+        assert!((5.0..=15.0).contains(&up), "height {up} tiles");
     }
 }
