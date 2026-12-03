@@ -18,6 +18,7 @@ use serde_json::Value;
 
 pub use graphics::{
     BeltShape, BeltUnder, EntityGraphics, InserterArm, Layer, LayerAnim, LayerKind, RenderLayer, Selector, SpriteRect,
+    resource_stage,
 };
 pub use install::{Install, cache_dir, ensure_dump, load_dump};
 pub use items::{ItemGraphics, ModuleLook};

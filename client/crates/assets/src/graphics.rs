@@ -102,6 +102,9 @@ pub struct Selector {
     /// Underground belts: the output (`direction_out`) picture rather than the entrance. The output
     /// is drawn facing back along its belt, so its picture is the one for the opposite direction.
     pub belt_output: bool,
+    /// Resources: the stage (see [`resource_stage`]), which picks the sheet's row. None for the
+    /// variation-only pick.
+    pub stage: Option<u32>,
 }
 
 /// A transport belt piece, as its neighbours make it.
@@ -201,6 +204,8 @@ pub struct EntityGraphics {
     pub render_layer: RenderLayer,
     /// Trees: the colours their leaves are tinted with, one per tree (`colors`).
     pub colors: Vec<[f32; 4]>,
+    /// Resources: the amounts at which the picture changes stage, richest first (`stage_counts`).
+    pub stage_counts: Vec<u32>,
     /// Inserters: the arm and hand, drawn from the platform to the hand.
     pub inserter: Option<InserterArm>,
     /// The graphics set's working visualisations; the always-drawn ones are drawn idle too.
@@ -410,6 +415,11 @@ impl EntityGraphics {
                 .and_then(Value::as_array)
                 .map(|c| c.iter().map(|v| colour(Some(v))).collect())
                 .unwrap_or_default();
+            let stage_counts = proto
+                .get("stage_counts")
+                .and_then(Value::as_array)
+                .map(|c| c.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect())
+                .unwrap_or_default();
             let belt = (kind == "transport-belt").then(|| proto.get("belt_animation_set").cloned()).flatten();
             // A belt's animation runs at its speed, scaled by the prototype's coefficient (32 in vanilla).
             let belt_frames_per_tick = (kind == "transport-belt")
@@ -435,6 +445,7 @@ impl EntityGraphics {
                 belt_under,
                 render_layer,
                 colors,
+                stage_counts,
                 inserter,
                 visualisations,
                 parts,
@@ -463,6 +474,15 @@ impl EntityGraphics {
         }
         resolve_visualisations(&self.visualisations, sel, out);
         any
+    }
+}
+
+/// A resource's stage for its amount: the first row whose count the amount reaches (`stage_counts`
+/// is richest first), else the last row. Zero when there are no counts.
+pub fn resource_stage(amount: u32, stage_counts: &[u32]) -> u32 {
+    match stage_counts.iter().position(|&count| amount >= count) {
+        Some(stage) => stage as u32,
+        None => stage_counts.len().saturating_sub(1) as u32,
     }
 }
 
@@ -619,6 +639,13 @@ fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
     let frames = frame_count(v);
     let pick = match num(v, "variation_count") {
         Some(n) if n >= 1.0 => {
+            // A resource's sheet: the stage picks the row and the variation the column, one fixed cell.
+            if let Some(stage) = sel.stage
+                && n > 1.0
+            {
+                let row = stage.min(n as u32 - 1);
+                return resolve_leaf(v, LeafPick::Index(row * frames.max(1) + sel.variation % frames.max(1)), out);
+            }
             let variation = sel.variation % n as u32;
             if frames > 1 {
                 return resolve_animated(v, FrameBase::Row(variation), out);
@@ -951,6 +978,57 @@ mod tests {
         let files: Vec<&str> = out[0].anim.as_ref().expect("animated").frames.iter().map(|f| &*f.file).collect();
         assert_eq!(files, vec!["s1.png", "s1.png", "s2.png", "s2.png"]);
         assert_eq!(frame_xys(&out[0]).iter().map(|p| p.0).collect::<Vec<_>>(), vec![0, 10, 0, 10]);
+    }
+
+    /// An iron-ore-shaped sheet: 8 variations (rows, the stages) of 8 frames (columns), 128 pixels a cell.
+    fn ore_sheet() -> Value {
+        json!({"sheet": {"filename":"ore.png","width":128,"height":128,"frame_count":8,"variation_count":8}})
+    }
+
+    /// The (column, row) of a cell of `ore_sheet`, from the layer's rect.
+    fn cell(l: &Layer) -> (u32, u32) {
+        (l.rect.x / 128, l.rect.y / 128)
+    }
+
+    #[test]
+    fn resource_stage_picks_the_first_count_the_amount_reaches() {
+        let counts = [15000, 9500, 5500, 2900, 1300, 400, 150, 80];
+        assert_eq!(resource_stage(100000, &counts), 0);
+        assert_eq!(resource_stage(15000, &counts), 0);
+        assert_eq!(resource_stage(14999, &counts), 1);
+        assert_eq!(resource_stage(80, &counts), 7);
+        assert_eq!(resource_stage(10, &counts), 7);
+        assert_eq!(resource_stage(10, &[]), 0);
+    }
+
+    #[test]
+    fn resource_sheet_picks_stage_row_and_variation_column() {
+        let mut out = Vec::new();
+        let sel = Selector { variation: 3, stage: Some(0), ..Default::default() };
+        assert!(resolve(&ore_sheet(), sel, &mut out));
+        assert_eq!(cell(&out[0]), (3, 0));
+        assert!(out[0].anim.is_none());
+
+        let mut out = Vec::new();
+        let sel = Selector { variation: 9, stage: Some(2), ..Default::default() };
+        assert!(resolve(&ore_sheet(), sel, &mut out));
+        assert_eq!(cell(&out[0]), (1, 2));
+        assert!(out[0].anim.is_none());
+    }
+
+    #[test]
+    fn resource_stage_past_the_last_row_uses_the_last_row() {
+        let mut out = Vec::new();
+        let sel = Selector { variation: 0, stage: Some(20), ..Default::default() };
+        assert!(resolve(&ore_sheet(), sel, &mut out));
+        assert_eq!(cell(&out[0]), (0, 7));
+    }
+
+    #[test]
+    fn without_a_stage_the_sheet_is_still_an_animation() {
+        let out = resolve_all(&ore_sheet(), Selector { variation: 2, ..Default::default() });
+        assert_eq!(out[0].anim.as_ref().expect("animated").frames.len(), 8);
+        assert_eq!(cell(&out[0]), (0, 2));
     }
 
     #[test]
