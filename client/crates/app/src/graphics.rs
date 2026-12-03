@@ -373,7 +373,13 @@ impl Graphics {
     }
 
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
-        let sel = Selector { dir16: e.dir16, variation: e.variation, frame: e.frame, belt: e.belt };
+        let sel = Selector {
+            dir16: e.dir16,
+            variation: e.variation,
+            frame: e.frame,
+            belt: e.belt,
+            orientation: e.orientation,
+        };
         let Some(layers) = self.layers(e.name, sel) else { return false };
         let Some(g) = self.db.as_ref().and_then(|db| db.entities.get(e.name)) else { return false };
         let render_layer = match e.belt {
@@ -558,19 +564,35 @@ impl Graphics {
         // Module slots: the modules' pictures (or an empty slot's), over the machine. Lights only
         // at night, like the others.
         if let Some(w) = working.as_ref().filter(|w| !w.modules.is_empty()) {
-            for (i, (layer, tint, part_layer)) in module_layers(w, e.modules).into_iter().enumerate() {
+            let mut k = layers.len() as u16 + 200;
+            for (layer, tint, part_layer) in module_layers(w, e.modules) {
                 if layer.kind == LayerKind::Light && !self.night {
                     continue;
                 }
                 let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
                 let tint: [f32; 4] = std::array::from_fn(|c| layer.tint[c] * tint[c]);
-                let pass = match layer.kind {
-                    LayerKind::Shadow => SHADOW_PASS,
-                    LayerKind::Light => LIGHT_PASS,
-                    _ => pass(false),
-                };
-                let key = (pass, part_layer.unwrap_or(render_layer), e.y, e.x, layers.len() as u16 + 200 + i as u16);
-                self.push_frame(&layer, progress, centre, layer.size_tiles(), tint, key, out);
+                let render = part_layer.unwrap_or(render_layer);
+                let size = layer.size_tiles();
+                match layer.kind {
+                    LayerKind::Shadow => {
+                        self.push_frame(&layer, progress, centre, size, tint, (SHADOW_PASS, render, e.y, e.x, k), out);
+                    }
+                    LayerKind::Light => {
+                        self.push_frame(&layer, progress, centre, size, tint, (LIGHT_PASS, render, e.y, e.x, k), out);
+                    }
+                    LayerKind::Glow => {
+                        self.push_frame(&layer, progress, centre, size, tint, (pass(false), render, e.y, e.x, k), out);
+                        k += 1;
+                        if self.night {
+                            let key = (LIGHT_PASS, render, e.y, e.x, k);
+                            self.push_frame(&layer, progress, centre, size, tint, key, out);
+                        }
+                    }
+                    LayerKind::Normal => {
+                        self.push_frame(&layer, progress, centre, size, tint, (pass(false), render, e.y, e.x, k), out);
+                    }
+                }
+                k += 1;
             }
         }
         drawn || layers.iter().any(|l| matches!(self.regions.get(&l.rect), Some(Region::Requested)))

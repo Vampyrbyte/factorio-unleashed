@@ -12,6 +12,7 @@ mod inserters;
 mod lighting;
 mod machines;
 mod offscreen;
+mod smoke;
 mod stats;
 mod terrain;
 mod wires;

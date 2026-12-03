@@ -1507,6 +1507,7 @@ impl Graphics {
 ```
 `Game` gains `smoke: crate::smoke::Smoke`, `emitters: Vec<Emitter>` and
 `puff_scratch: Vec<DrawnPuff>`.
+On a `Welcome` (in `update`, next to the belt simulation's reset) call `self.smoke.clear()`.
 
 **Steps:**
 1. Before the `draw` closure, a table `smoke_sources: HashMap<u32, Vec<SmokeSource>>` by entity
@@ -1605,7 +1606,8 @@ fn radar_orientation(ticks: f64, speed: f32) -> u16;
    ((o as f64 / 65536.0 * n as f64).round() as u32) % n`; else as now.
 2. `EntityGraphics::from_prototype`: `rotation_speed` from the prototype's `rotation_speed` when
    its type is `radar`, else None.
-3. `radar_orientation`: `k = ((ticks * speed as f64).rem_euclid(1.0) * 64.0).floor() as u16 % 64`;
+3. `radar_orientation`: `k = ((ticks * speed as f64).rem_euclid(1.0) * 64.0 + 1e-3).floor() as u16 % 64`
+   (the epsilon absorbs f32 rounding of the speed: 0.01 as f32 is a hair under 0.01);
    return `k * 1024`.
 4. `place` builds its `Selector` with `orientation: e.orientation`.
 5. `scene`: before the `draw` closure, `radar_speeds: HashMap<u32, f32>` by prototype id (from

@@ -414,6 +414,21 @@ impl Game {
             })
             .unwrap_or_default();
         // Transport belts' animation rate and frame count, by prototype.
+        // Radars' dish speeds (turns per tick), by prototype.
+        let radar_speeds: HashMap<u32, f32> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.entity_protos
+                    .iter()
+                    .filter_map(|(&id, p)| {
+                        let speed = db.entities.get(&p.name)?.rotation_speed?;
+                        Some((id, speed))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let belt_rates: HashMap<u32, (f32, u32)> = self
             .graphics
             .as_ref()
@@ -429,34 +444,51 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
-        // Each machine's module looks by unit number, from its slots' items (0 or an unknown item: an
-        // empty slot, None).
-        let module_looks: HashMap<u64, Vec<Option<ModuleLook>>> = self
+        // Module items' looks by item id, for the machines' slots (a slot names its module by id).
+        let module_items: HashMap<u32, ModuleLook> = self
             .graphics
             .as_ref()
             .and_then(|g| g.db.as_ref())
             .map(|db| {
-                w.modules
-                    .iter()
-                    .map(|(&unit, ids)| {
-                        let looks = ids
-                            .iter()
-                            .map(|&id| {
-                                if id == 0 {
-                                    return None;
-                                }
-                                let name = w.item_protos.get(&id)?;
-                                db.items.get(name)?.module.clone()
-                            })
-                            .collect();
-                        (unit, looks)
-                    })
-                    .collect()
+                w.item_protos.iter().filter_map(|(&id, name)| Some((id, db.items.get(name)?.module.clone()?))).collect()
             })
             .unwrap_or_default();
+        // One machine's module looks, filled per entity (cleared each time, so it's reused).
+        let mut slot_looks: Vec<Option<ModuleLook>> = Vec::new();
         let belts = &self.belts;
         let machines = &mut self.machines;
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
+        // Decoratives in reach, at their tiles: they are on the ground pass (their render layer).
+        if let Some(g) = graphics.as_mut() {
+            for cy in lo.y as i32..=hi.y as i32 {
+                for cx in lo.x as i32..=hi.x as i32 {
+                    let Some(list) = w.decoratives.get(&(cx, cy)) else { continue };
+                    for d in list {
+                        let Some(name) = w.decorative_protos.get(&d.id).map(String::as_str) else { continue };
+                        let tx = i64::from(cx) * i64::from(CHUNK_SIZE) + i64::from(d.x);
+                        let ty = i64::from(cy) * i64::from(CHUNK_SIZE) + i64::from(d.y);
+                        let (x, y, variation) = decorative_spot(tx, ty);
+                        let placed = Placed {
+                            name,
+                            x,
+                            y,
+                            dir16: 0,
+                            variation,
+                            belt: BeltShape::Straight,
+                            frame: 0,
+                            lit: None,
+                            machine: None,
+                            status: None,
+                            modules: &[],
+                            orientation: None,
+                            hand: None,
+                            held_item: None,
+                        };
+                        g.place(&placed, &mut self.sorted);
+                    }
+                }
+            }
+        }
         // `unit`: the entity's unit number, for its state (0 for movers and the player).
         // `status` and `modules`: the bridge's machine status and the modules in its slots (None and
         // none for movers and the player).
@@ -472,6 +504,11 @@ impl Game {
                         boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
             let variation = position_variation(x, y);
+            // A working radar's dish turns with its work; idle, it keeps the north picture.
+            let orientation = match (radar_speeds.get(&proto), machine) {
+                (Some(&speed), Some(m)) if m.working() => Some(radar_orientation(m.ticks, speed)),
+                _ => None,
+            };
             let mut placed = Placed {
                 name: &p.name,
                 x,
@@ -484,7 +521,7 @@ impl Game {
                 machine,
                 status,
                 modules,
-                orientation: None,
+                orientation,
                 hand: None,
                 held_item: None,
             };
@@ -551,10 +588,21 @@ impl Game {
                         }
                         _ => None,
                     };
-                    let (status, modules) = if e.unit != 0 {
-                        (w.statuses.get(&e.unit).copied(), module_looks.get(&e.unit).map_or(&[][..], Vec::as_slice))
+                    // The bridge's status, and the module looks in the machine's slots (0 or an unknown id:
+                    // an empty slot). Movers and the player have none.
+                    let (status, modules): (Option<u8>, &[Option<ModuleLook>]) = if e.unit == 0 {
+                        (None, &[])
                     } else {
-                        (None, &[][..])
+                        let status = w.statuses.get(&e.unit).copied();
+                        match w.modules.get(&e.unit) {
+                            Some(ids) => {
+                                slot_looks.clear();
+                                slot_looks
+                                    .extend(ids.iter().map(|id| module_items.get(id).filter(|_| *id != 0).cloned()));
+                                (status, &slot_looks)
+                            }
+                            None => (status, &[]),
+                        }
                     };
                     draw(e.proto, e.unit, e.x, e.y, dir, lit, machine, status, modules, &mut self.boxes);
                 }
@@ -594,6 +642,14 @@ impl Game {
 /// the way from the tick before.
 pub fn belt_time(ticks: f64) -> (u64, f64) {
     (ticks.floor().max(0.0) as u64 + 1, ticks - ticks.floor())
+}
+
+/// A radar's orientation after `ticks` of work at `speed` turns per tick, in 1/65536 turns, in
+/// steps of 1/64 turn (the radar's pictures). The small offset keeps a step from being lost to
+/// rounding in `speed`'s f32.
+fn radar_orientation(ticks: f64, speed: f32) -> u16 {
+    let k = ((ticks * speed as f64).rem_euclid(1.0) * 64.0 + 1e-3).floor() as u16 % 64;
+    k * 1024
 }
 
 /// Applies one `bs` message to the belt simulation: shapes first, then the removals, switches,
@@ -655,13 +711,46 @@ fn srgb_to_linear(c: u8) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
+/// Where a decorative on tile (`tx`, `ty`) is drawn (1/256 tiles, the tile's centre moved up to
+/// 0.3 tiles each way) and its picture variation (0..60), stable per tile.
+fn decorative_spot(tx: i64, ty: i64) -> (i64, i64, u32) {
+    let h = position_variation(tx, ty);
+    // One byte of the hash per axis, from -128 to 127, scaled to about -77..77 (0.3 of a tile).
+    let jx = ((h & 0xff) as i64 - 128) * 77 / 128;
+    let jy = (((h >> 8) & 0xff) as i64 - 128) * 77 / 128;
+    (tx * 256 + 128 + jx, ty * 256 + 128 + jy, (h >> 16) % 60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn radar_turns_in_steps_of_a_64th() {
+        assert_eq!(radar_orientation(0.0, 0.01), 0);
+        assert_eq!(radar_orientation(25.0, 0.01), 16 * 1024);
+        assert_eq!(radar_orientation(150.0, 0.01), 32 * 1024);
+        // Whole turns wrap round to the north picture.
+        assert_eq!(radar_orientation(6400.0, 0.01), 0);
+    }
+
+    #[test]
     fn belt_time_is_the_tick_after_with_the_fraction() {
         assert_eq!(belt_time(1000.25), (1001, 0.25));
         assert_eq!(belt_time(0.0), (1, 0.0));
+    }
+
+    #[test]
+    fn decorative_spot_is_near_the_tile_centre_and_stable() {
+        // 1000 tiles, spread over negative and positive coordinates.
+        for i in 0..1000i64 {
+            let (cx, cy) = (i * 37 % 211 - 100, i * 53 % 197 - 90);
+            let (x, y, variation) = decorative_spot(cx, cy);
+            let (centre_x, centre_y) = (cx * 256 + 128, cy * 256 + 128);
+            assert!((x - centre_x).abs() <= 77, "x {x} off the centre of tile {cx}");
+            assert!((y - centre_y).abs() <= 77, "y {y} off the centre of tile {cy}");
+            assert!(variation < 60);
+            assert_eq!(decorative_spot(cx, cy), (x, y, variation));
+        }
     }
 }
