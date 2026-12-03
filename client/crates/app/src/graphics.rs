@@ -604,6 +604,9 @@ impl Graphics {
             // A hand holding something shows its closed picture.
             let holding = e.hand.is_some_and(|h| h.held.is_some());
             let n = layers.len() as u16;
+            // The arm stands over everything around it, whatever layer its platform is on.
+            let arm_pass = |shadow: bool| if shadow { SHADOW_PASS } else { 2 };
+            let render_layer = RenderLayer::Object;
             for (k, shadow) in [false, true].into_iter().enumerate() {
                 let (hx, hy) = match e.hand {
                     Some(h) => (h.pos[0], h.pos[1]),
@@ -628,11 +631,11 @@ impl Graphics {
                 if let Some(l) = arm_layer {
                     // The base's picture runs from the base to the elbow (or to the hand, when straight).
                     let (mid, length, rotation) = segment(base, elbow.unwrap_or(hand));
-                    let key = (pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16);
+                    let key = (arm_pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16);
                     self.push_layer(&l.rect, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
                 }
                 if let Some(l) = hand_layer {
-                    let key = (pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16 + 1);
+                    let key = (arm_pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16 + 1);
                     if shadow {
                         // The shadow's hand keeps its own length: its tip is at the hand and the rest hangs back.
                         let (vx, vy) = (hand.0 - base.0, hand.1 - base.1);

@@ -321,6 +321,9 @@ impl RenderLayer {
             | "half-diagonal-rail"
             | "legacy-straight-rail"
             | "legacy-curved-rail" => Self::Floor,
+            // An inserter's platform: under the belts beside it, which cover its legs (its arm is drawn
+            // over everything as an object).
+            "inserter" => Self::Floor,
             "corpse" | "character-corpse" => Self::Decals,
             "optimized-decorative" => Self::Decorative,
             _ => Self::Object,
@@ -1126,6 +1129,7 @@ mod tests {
     #[test]
     fn inserter_arm_reads_drop_and_speeds() {
         let g = EntityGraphics::from_prototype(&inserter_proto(true)).expect("an inserter");
+        assert_eq!(g.render_layer, RenderLayer::Floor, "the platform lies under the belts");
         let arm = g.inserter.expect("an inserter arm");
         assert_eq!(arm.drop, [0.0, 1.2]);
         assert_eq!(arm.pickup, [0.0, -1.0]);
