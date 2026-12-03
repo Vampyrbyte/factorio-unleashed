@@ -64,7 +64,8 @@ def analyse(rows, speed, warmup_ms):
     median = statistics.median(intervals)
     hitches = sum(1 for r in frames if r["interval_ms"] > HITCH_FACTOR * median)
     expected = speed * median / 1000.0
-    snapped = [r["snapped_step_px"] for r in frames]
+    # Frames with no step measured (the zoom changed) write 0 for both: left out of the step maths.
+    snapped = [r["snapped_step_px"] for r in frames if r["raw_step_px"] or r["snapped_step_px"]] or [0.0]
     errors = sum(1 for s in snapped if abs(s - expected) > STEP_TOLERANCE_PX)
     n = len(frames)
     hitch_share = hitches / n
