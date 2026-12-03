@@ -559,11 +559,22 @@ impl Graphics {
                     self.push_layer(&l.rect, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
                 }
                 if let Some(l) = hand_layer {
-                    // The hand picture runs from the elbow to the hand (from the base, when straight), stretched
-                    // to that length like the base piece, so the two meet at the elbow.
-                    let (mid, length, rotation) = segment(elbow.unwrap_or(base), hand);
                     let key = (pass(shadow), render_layer, e.y, e.x, n + 2 * k as u16 + 1);
-                    self.push_layer(&l.rect, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
+                    if shadow {
+                        // The shadow's hand keeps its own length: its tip is at the hand and the rest hangs back.
+                        let (vx, vy) = (hand.0 - base.0, hand.1 - base.1);
+                        let length = (vx * vx + vy * vy).sqrt().max(1e-6);
+                        // The pictures point up; turned clockwise to point from the base to the hand.
+                        let rotation = vx.atan2(-vy) as f32;
+                        let back = l.size_tiles()[1] as f64 / 2.0 / length;
+                        let centre = (hand.0 - vx * back, hand.1 - vy * back);
+                        self.push_layer(&l.rect, centre, l.size_tiles(), rotation, l.tint, key, out);
+                    } else {
+                        // The hand picture runs from the elbow to the hand, stretched to that length like the
+                        // base piece, so the two meet at the elbow.
+                        let (mid, length, rotation) = segment(elbow.unwrap_or(base), hand);
+                        self.push_layer(&l.rect, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
+                    }
                 }
                 // The item in the hand, over the arm (the shadow doesn't get it).
                 if let (false, Some(name)) = (shadow, e.held_item) {
