@@ -96,7 +96,8 @@ pub struct Selector {
     /// Pictures with many directions (a radar's 64): the orientation in 1/65536 turns, used instead
     /// of `dir16` when set.
     pub orientation: Option<u16>,
-    /// Underground belts: the output (`direction_out`) picture rather than the entrance.
+    /// Underground belts: the output (`direction_out`) picture rather than the entrance. The output
+    /// is drawn facing back along its belt, so its picture is the one for the opposite direction.
     pub belt_output: bool,
 }
 
@@ -580,11 +581,19 @@ pub(crate) fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
             if any {
                 return true;
             }
-            // An underground belt's output picture, when asked for; else its entrance (below).
+            // An underground belt's output picture, when asked for; else its entrance (below). The game
+            // keeps the belt's direction of travel on both ends but draws the output turned back the other
+            // way (the sheet's east picture is the entrance's, its west one the exit's), so it takes the
+            // opposite direction's picture.
             if sel.belt_output
                 && let Some(out_picture) = o.get("direction_out")
             {
-                return resolve(out_picture, sel, out);
+                let facing = Selector {
+                    dir16: (sel.dir16 + 8) % 16,
+                    orientation: sel.orientation.map(|o| o.wrapping_add(0x8000)),
+                    ..sel
+                };
+                return resolve(out_picture, facing, out);
             }
             ALTERNATIVES.iter().filter_map(|k| o.get(*k)).any(|alt| resolve(alt, sel, out))
         }
@@ -1065,28 +1074,43 @@ mod tests {
         assert_eq!((out[0].rect.x, out[0].rect.y), (0, 20));
     }
 
-    /// An underground belt with an entrance (at y 0) and an output (at y 64) picture.
+    /// An underground belt's structure as the game has it: a 768 px sheet of 192 px cells, four
+    /// directions across a row (north, east, south, west). The entrance is the row at y 192, the
+    /// output the row at y 0.
     fn underground_proto() -> Value {
+        let sheet =
+            |y: u32| json!({"sheet": {"filename": "ug.png", "width": 192, "height": 192, "y": y, "scale": 0.5}});
         json!({
             "type": "underground-belt",
             "name": "underground",
-            "structure": {
-                "direction_in": {"filename": "ug.png", "width": 32, "height": 32, "x": 0, "y": 0},
-                "direction_out": {"filename": "ug.png", "width": 32, "height": 32, "x": 0, "y": 64}
-            }
+            "structure": {"direction_in": sheet(192), "direction_out": sheet(0)}
         })
+    }
+
+    #[test]
+    fn underground_pair_going_east_draws_entrance_facing_east_and_exit_facing_west() {
+        let g = EntityGraphics::from_prototype(&underground_proto()).expect("an underground belt");
+        let mut entrance = Vec::new();
+        assert!(g.resolve(Selector { dir16: 4, ..Default::default() }, &mut entrance));
+        assert_eq!((entrance[0].rect.x, entrance[0].rect.y), (192, 192));
+
+        // The exit keeps the belt's direction (east) but its picture is the west one, in the output row.
+        let mut output = Vec::new();
+        assert!(g.resolve(Selector { dir16: 4, belt_output: true, ..Default::default() }, &mut output));
+        assert_eq!((output[0].rect.x, output[0].rect.y), (576, 0));
     }
 
     #[test]
     fn underground_output_picture_is_chosen_by_belt_output() {
         let g = EntityGraphics::from_prototype(&underground_proto()).expect("an underground belt");
+        // North-going: the entrance's north picture, and the output's south one from the output row.
         let mut entrance = Vec::new();
         assert!(g.resolve(Selector::default(), &mut entrance));
-        assert_eq!((entrance[0].rect.x, entrance[0].rect.y), (0, 0));
+        assert_eq!((entrance[0].rect.x, entrance[0].rect.y), (0, 192));
 
         let mut output = Vec::new();
         assert!(g.resolve(Selector { belt_output: true, ..Default::default() }, &mut output));
-        assert_eq!((output[0].rect.x, output[0].rect.y), (0, 64));
+        assert_eq!((output[0].rect.x, output[0].rect.y), (384, 0));
     }
 
     /// A splitter with a four-way structure, a structure patch, and a belt animation set of 16
