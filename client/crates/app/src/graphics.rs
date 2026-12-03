@@ -140,6 +140,8 @@ pub struct Placed<'a> {
     pub belt_output: bool,
     /// Splitters: their belts run under the two tiles across their direction (see `splitter_tiles`).
     pub splitter: bool,
+    /// Underground belts: their belt shows only on the open half of the tile (see `half_belt`).
+    pub underground: bool,
     /// Transport belts: the piece, from the neighbours (see `belts`).
     pub belt: BeltShape,
     /// Transport belts, and the belts under splitters, undergrounds and loaders: the animation frame
@@ -513,7 +515,15 @@ impl Graphics {
             for (i, layer) in under.iter().enumerate() {
                 let centre = (tx as f64 / 256.0 + layer.shift[0] as f64, ty as f64 / 256.0 + layer.shift[1] as f64);
                 let key = (0, RenderLayer::TransportBelt, ty, tx, i as u16);
+                let first = out.len();
                 drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, out);
+                // An underground's hood covers the tile's far half: the entrance keeps the back half
+                // of its belt, the exit the front half.
+                if e.underground {
+                    for (_, inst) in &mut out[first..] {
+                        half_belt(inst, crate::belts::dir4(e.dir16), e.belt_output);
+                    }
+                }
             }
         }
         for (i, layer) in layers.iter().enumerate() {
@@ -915,6 +925,27 @@ fn tree_colour_index(variation: u32, tree_colour: Option<u32>, count: usize) -> 
     }
 }
 
+/// Cuts a straight belt piece to one half along its direction of travel (`dir4`: north 0, east 1,
+/// south 2, west 3): the front half when `front`, else the back half.
+fn half_belt(inst: &mut SpriteInstance, dir4: u8, front: bool) {
+    let axis = usize::from(dir4.is_multiple_of(2));
+    // Whether the kept half is the one with the larger coordinate (east and south fronts are).
+    let high = front == (dir4 == 1 || dir4 == 2);
+    let (lo, hi) = (inst.uv_min[axis], inst.uv_max[axis]);
+    let mid = (lo + hi) / 2.0;
+    let half = inst.size[axis] / 2.0;
+    inst.size[axis] = half;
+    if high {
+        inst.uv_min[axis] = mid;
+        // The north-west corner moves half a size on.
+        let pos = inst.tile[axis] as f32 + inst.offset[axis] + half;
+        inst.tile[axis] = pos.floor() as i32;
+        inst.offset[axis] = pos - pos.floor();
+    } else {
+        inst.uv_max[axis] = mid;
+    }
+}
+
 /// The two tiles a splitter's belts lie on, in 1/256 tiles: its position half a tile to either side,
 /// across its direction (`dir16`). The first is the one on the left of its direction of travel.
 pub fn splitter_tiles(x: i64, y: i64, dir16: u8) -> [(i64, i64); 2] {
@@ -948,6 +979,36 @@ mod tests {
 
     fn look(state: i64, fade: f32) -> MachineLook {
         MachineLook { state, fade, ..Default::default() }
+    }
+
+    #[test]
+    fn half_belt_keeps_the_right_half() {
+        let make = || SpriteInstance {
+            tile: [3, 5],
+            offset: [0.5, 0.0],
+            size: [1.0, 1.0],
+            uv_min: [0.0, 0.0],
+            uv_max: [1.0, 1.0],
+            ..Default::default()
+        };
+        // An east entrance keeps its back (west) half: same corner, half the width, left half of the picture.
+        let mut a = make();
+        half_belt(&mut a, 1, false);
+        assert_eq!(
+            (a.tile, a.offset, a.size, a.uv_min, a.uv_max),
+            ([3, 5], [0.5, 0.0], [0.5, 1.0], [0.0, 0.0], [0.5, 1.0])
+        );
+        // An east exit keeps its front (east) half: the corner moves half a tile on.
+        let mut b = make();
+        half_belt(&mut b, 1, true);
+        assert_eq!(
+            (b.tile, b.offset, b.size, b.uv_min, b.uv_max),
+            ([4, 5], [0.0, 0.0], [0.5, 1.0], [0.5, 0.0], [1.0, 1.0])
+        );
+        // A north entrance keeps its south half.
+        let mut c = make();
+        half_belt(&mut c, 0, false);
+        assert_eq!((c.tile, c.size, c.uv_min, c.uv_max), ([3, 5], [1.0, 0.5], [0.0, 0.5], [1.0, 1.0]));
     }
 
     #[test]
