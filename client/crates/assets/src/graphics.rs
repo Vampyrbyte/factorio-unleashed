@@ -175,10 +175,19 @@ pub struct EntityGraphics {
 pub struct InserterArm {
     pub hand_base: Layer,
     pub hand_open: Layer,
+    /// The hand holding something (`hand_closed_picture`); the open hand's layer when the prototype has none.
+    pub hand_closed: Layer,
     pub hand_base_shadow: Option<Layer>,
     pub hand_open_shadow: Option<Layer>,
+    pub hand_closed_shadow: Option<Layer>,
     /// Where the hand picks up, for a north-facing inserter (tiles from its position).
     pub pickup: [f32; 2],
+    /// Where the hand drops, for a north-facing inserter (tiles from its position).
+    pub drop: [f32; 2],
+    /// Turns per tick.
+    pub rotation_speed: f32,
+    /// Tiles per tick.
+    pub extension_speed: f32,
 }
 
 impl InserterArm {
@@ -187,13 +196,22 @@ impl InserterArm {
             let mut out = Vec::new();
             proto.get(key).filter(|v| resolve_leaf(v, LeafPick::Index(0), &mut out)).and(out.into_iter().next())
         };
-        let pickup = proto.get("pickup_position")?.as_array()?;
+        let position = |key: &str| {
+            let p = proto.get(key)?.as_array()?;
+            Some([p.first()?.as_f64()? as f32, p.get(1)?.as_f64()? as f32])
+        };
+        let hand_open = layer("hand_open_picture")?;
         Some(Self {
             hand_base: layer("hand_base_picture")?,
-            hand_open: layer("hand_open_picture")?,
+            hand_closed: layer("hand_closed_picture").unwrap_or_else(|| hand_open.clone()),
+            hand_open,
             hand_base_shadow: layer("hand_base_shadow"),
             hand_open_shadow: layer("hand_open_shadow"),
-            pickup: [pickup.first()?.as_f64()? as f32, pickup.get(1)?.as_f64()? as f32],
+            hand_closed_shadow: layer("hand_closed_shadow"),
+            pickup: position("pickup_position")?,
+            drop: position("insert_position")?,
+            rotation_speed: num(proto, "rotation_speed").unwrap_or(0.01) as f32,
+            extension_speed: num(proto, "extension_speed").unwrap_or(0.03) as f32,
         })
     }
 }
@@ -932,5 +950,56 @@ mod tests {
         };
         assert_eq!(at(3), at(19));
         assert_ne!(at(3), at(4));
+    }
+
+    /// An inserter prototype with plain pictures. `closed` adds a `hand_closed_picture`.
+    fn inserter_proto(closed: bool) -> Value {
+        let pic = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let mut v = json!({
+            "type": "inserter",
+            "name": "inserter",
+            "platform_picture": pic("platform.png"),
+            "hand_base_picture": pic("base.png"),
+            "hand_open_picture": pic("open.png"),
+            "pickup_position": [0.0, -1.0],
+            "insert_position": [0.0, 1.2],
+            "rotation_speed": 0.014,
+            "extension_speed": 0.035,
+        });
+        if closed {
+            v["hand_closed_picture"] = pic("closed.png");
+            v["hand_closed_shadow"] = pic("closed-shadow.png");
+        }
+        v
+    }
+
+    #[test]
+    fn inserter_arm_reads_drop_and_speeds() {
+        let g = EntityGraphics::from_prototype(&inserter_proto(true)).expect("an inserter");
+        let arm = g.inserter.expect("an inserter arm");
+        assert_eq!(arm.drop, [0.0, 1.2]);
+        assert_eq!(arm.pickup, [0.0, -1.0]);
+        assert_eq!(arm.rotation_speed, 0.014);
+        assert_eq!(arm.extension_speed, 0.035);
+        assert_eq!(&*arm.hand_closed.rect.file, "closed.png");
+        assert!(arm.hand_closed_shadow.is_some());
+    }
+
+    #[test]
+    fn inserter_arm_falls_back_to_the_open_hand() {
+        let g = EntityGraphics::from_prototype(&inserter_proto(false)).expect("an inserter");
+        let arm = g.inserter.expect("an inserter arm");
+        assert_eq!(arm.hand_closed.rect, arm.hand_open.rect);
+        assert!(arm.hand_closed_shadow.is_none());
+    }
+
+    #[test]
+    fn inserter_arm_speeds_default_when_missing() {
+        let mut v = inserter_proto(false);
+        v.as_object_mut().expect("an object").remove("rotation_speed");
+        v.as_object_mut().expect("an object").remove("extension_speed");
+        let arm = EntityGraphics::from_prototype(&v).and_then(|g| g.inserter).expect("an inserter arm");
+        assert_eq!(arm.rotation_speed, 0.01);
+        assert_eq!(arm.extension_speed, 0.03);
     }
 }
