@@ -487,7 +487,9 @@ impl BeltSim {
         let filter = extra / 9;
         let out_half = u8::from(out_priority == 2);
         let other = 1 - out_half;
-        let hinted = self.hinted.get(&front.uid).map(|&(half, _)| half);
+        let lane_split = self.is_lane_splitter(unit);
+        // A lane splitter has only half 0, so a hint for half 1 is ignored.
+        let hinted = self.hinted.get(&front.uid).map(|&(half, _)| half).filter(|&half| !lane_split || half == 0);
         let toggle = self.toggle.get(&(unit, side)).copied().unwrap_or(0);
         let mut candidates = if let Some(half) = hinted {
             vec![half]
@@ -498,9 +500,8 @@ impl BeltSim {
         } else {
             vec![toggle, 1 - toggle]
         };
-        let lane_split = self.is_lane_splitter(unit);
         candidates.retain(|&half| !lane_split || half == 0);
-        let Some(half) = candidates.into_iter().find(|&half| self.has_room(split_output(unit, side, half, lane_split)))
+        let Some(half) = candidates.into_iter().find(|&half| self.can_take(split_output(unit, side, half, lane_split)))
         else {
             return;
         };
@@ -512,23 +513,27 @@ impl BeltSim {
             let length = target.shape.length;
             target.items.push(SimItem { pos: length, prev: length, ..item });
         }
-        self.hinted.remove(&front.uid);
+        if hinted.is_some() {
+            self.hinted.remove(&front.uid);
+        }
         if hinted.is_none() && filter == 0 && out_priority == 0 {
             self.toggle.insert((unit, side), 1 - half);
         }
     }
 
-    /// Whether a lane exists and has room at its back for an item (as a `Back` join needs).
-    fn has_room(&self, key: i64) -> bool {
-        self.lanes
-            .get(&key)
-            .is_some_and(|lane| lane.items.last().is_none_or(|last| last.pos <= lane.shape.length - GAP))
+    /// Whether a splitter output can take an item: it is a loaded output lane (kind 6) with room at
+    /// its back (as a `Back` join needs). An output that isn't loaded yet takes nothing.
+    fn can_take(&self, key: i64) -> bool {
+        self.lanes.get(&key).is_some_and(|lane| {
+            lane.shape.kind == 6 && lane.items.last().is_none_or(|last| last.pos <= lane.shape.length - GAP)
+        })
     }
 
-    /// Whether a splitter is a lane splitter: its unit has no lane on lines 5-8.
+    /// Whether a splitter is a lane splitter: its unit has an output lane (kind 6) on line 3 or 4.
+    /// A full splitter's lines 3 and 4 are inputs (kind 5).
     fn is_lane_splitter(&self, unit: u64) -> bool {
         let base = unit as i64 * 8;
-        !(5..=8).any(|line| self.lanes.contains_key(&(base + line)))
+        [3, 4].iter().any(|&line| self.lanes.get(&(base + line)).is_some_and(|lane| lane.shape.kind == 6))
     }
 
     /// Moves the front item of each lane with a join onto the lane it feeds, when there is room.
@@ -1347,5 +1352,37 @@ mod tests {
         assert!(sim.take_rereads().is_empty());
         sim.check_packed(9, 5, 3, 2);
         assert_eq!(sim.take_rereads(), vec![9]);
+    }
+
+    #[test]
+    fn splitter_waits_until_its_outputs_load() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(short_lane(81, 5, 0, 0));
+        sim.set_shape(short_lane(83, 5, 0, 0));
+        sim.advance_to(0);
+        sim.set_items(81, 0, &[(1, 5, 0, 1)]);
+        sim.advance_to(3);
+        // Line 3 is an input, not a lane splitter's output, so nothing crosses.
+        assert_eq!(uids(&sim, 81), vec![1]);
+        assert!(uids(&sim, 83).is_empty());
+        sim.set_shape(short_lane(85, 6, -1, 0));
+        sim.set_shape(short_lane(87, 6, -1, 0));
+        sim.advance_to(4);
+        assert!(uids(&sim, 81).is_empty());
+        assert_eq!(uids(&sim, 85), vec![1]);
+    }
+
+    #[test]
+    fn lane_splitter_ignores_a_hint_for_half_one() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(short_lane(89, 5, 0, 0));
+        sim.set_shape(short_lane(90, 5, 0, 0));
+        sim.set_shape(short_lane(91, 6, -1, 0));
+        sim.set_shape(short_lane(92, 6, -1, 0));
+        sim.advance_to(0);
+        sim.hint(11, 0, 0, [0, 55]);
+        feed(&mut sim, 89, 55, 5);
+        assert_eq!(uids(&sim, 91), vec![55]);
+        assert!(uids(&sim, 92).is_empty());
     }
 }
