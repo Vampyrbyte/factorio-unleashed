@@ -1,13 +1,22 @@
 //! Frame-time statistics, logged once a second: the first, rough check of smooth presentation.
 //! (Exact display times from `wp_presentation` come later.)
 
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
 
 pub struct FrameStats {
     window_start: Instant,
     intervals: Vec<f64>,
     last_frame: Option<Instant>,
+    /// When the first frame was presented.
+    first_frame: Option<Instant>,
     skipped: u32,
+    /// Frames skipped since the last `FrameLog` row.
+    skipped_row: u32,
     /// Datagram arrival to frame submission, ms, for frames that applied new messages.
     net_latency: Vec<f64>,
     /// The camera's on-screen step per frame while it moves at a steady zoom, physical pixels:
@@ -22,7 +31,9 @@ impl FrameStats {
             window_start: Instant::now(),
             intervals: Vec::with_capacity(512),
             last_frame: None,
+            first_frame: None,
             skipped: 0,
+            skipped_row: 0,
             net_latency: Vec::new(),
             pan_raw: Vec::new(),
             pan_snapped: Vec::new(),
@@ -35,8 +46,14 @@ impl FrameStats {
         if self.last_frame.is_some() {
             self.intervals.push(dt * 1000.0);
         }
+        self.first_frame.get_or_insert(now);
         self.last_frame = Some(now);
         dt
+    }
+
+    /// When the first frame was presented, if one has been.
+    pub fn first_presented(&self) -> Option<Instant> {
+        self.first_frame
     }
 
     /// Records that the frame just submitted applied messages that arrived at `received`.
@@ -55,6 +72,12 @@ impl FrameStats {
 
     pub fn skipped(&mut self) {
         self.skipped += 1;
+        self.skipped_row += 1;
+    }
+
+    /// The frames skipped since the last call, for the frame log's row.
+    pub fn take_skipped_row(&mut self) -> u32 {
+        std::mem::take(&mut self.skipped_row)
     }
 
     /// Once a second, returns a summary line and starts a new window.
@@ -92,6 +115,30 @@ impl FrameStats {
     }
 }
 
+/// The per-frame log for `--stats-csv`: a header, then one CSV row per presented frame. The
+/// file is flushed when the log is dropped.
+pub struct FrameLog {
+    file: BufWriter<File>,
+}
+
+impl FrameLog {
+    /// Creates the file at `path` and writes the header.
+    pub fn create(path: &Path) -> Result<Self> {
+        let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+        let mut file = BufWriter::new(file);
+        writeln!(file, "t_ms,interval_ms,raw_step_px,snapped_step_px,skipped")
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(Self { file })
+    }
+
+    /// Writes one frame: the time since the first frame, the interval since the previous one,
+    /// the camera's raw and snapped steps (physical pixels) and the frames skipped since the
+    /// last row. Write errors are ignored: a log that fails mustn't stop the client.
+    pub fn row(&mut self, t_ms: f64, interval_ms: f64, raw: f64, snapped: f64, skipped: u32) {
+        let _ = writeln!(self.file, "{t_ms:.3},{interval_ms:.3},{raw:.3},{snapped:.3},{skipped}");
+    }
+}
+
 fn mean_sd(v: &[f64]) -> (f64, f64) {
     let mean = v.iter().sum::<f64>() / v.len() as f64;
     let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64;
@@ -121,6 +168,36 @@ mod tests {
         assert_eq!(paced_dt(r * 2.1, Some(r)), 2.0 * r, "a dropped frame keeps its time");
         assert_eq!(paced_dt(0.0, Some(r)), r);
         assert_eq!(paced_dt(0.0123, None), 0.0123, "no vsync: as measured");
+    }
+
+    #[test]
+    fn frame_log_writes_header_and_rows() {
+        let path = std::env::temp_dir().join(format!("unleashed-frame-log-{}.csv", std::process::id()));
+        {
+            let mut log = FrameLog::create(&path).unwrap();
+            log.row(0.0, 0.0, 0.0, 0.0, 0);
+            log.row(16.667, 16.667, 6.0, 6.5, 2);
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "t_ms,interval_ms,raw_step_px,snapped_step_px,skipped");
+        assert_eq!(lines[1], "0.000,0.000,0.000,0.000,0");
+        assert_eq!(lines[2], "16.667,16.667,6.000,6.500,2");
+        assert_eq!(lines.len(), 3);
+    }
+
+    #[test]
+    fn skipped_frames_are_counted_per_row() {
+        let mut s = FrameStats::new();
+        s.skipped();
+        s.skipped();
+        assert_eq!(s.take_skipped_row(), 2);
+        assert_eq!(s.take_skipped_row(), 0);
+        let t0 = s.window_start;
+        assert!(s.first_presented().is_none());
+        s.presented(t0);
+        assert_eq!(s.first_presented(), Some(t0));
     }
 
     #[test]
