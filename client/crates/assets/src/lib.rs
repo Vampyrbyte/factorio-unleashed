@@ -3,6 +3,7 @@
 
 pub mod graphics;
 pub mod install;
+pub mod items;
 pub mod lighting;
 pub mod loader;
 pub mod machines;
@@ -18,6 +19,7 @@ pub use graphics::{
     BeltShape, EntityGraphics, InserterArm, Layer, LayerAnim, LayerKind, RenderLayer, Selector, SpriteRect,
 };
 pub use install::{Install, cache_dir, ensure_dump, load_dump};
+pub use items::{ItemGraphics, ModuleLook};
 pub use lighting::{DaytimeLut, LampGraphics, LightDef};
 pub use loader::{Loaded, Pixels, SpriteLoader};
 pub use machines::{Visualisation, WorkingGraphics};
@@ -32,6 +34,8 @@ pub use wires::{PoleWires, WirePictures, WireStyle};
 pub struct GraphicsDb {
     pub entities: HashMap<String, EntityGraphics>,
     pub tiles: HashMap<String, TileGraphics>,
+    /// Items (every prototype with a `stack_size`), by name: how they look on belts and in hands.
+    pub items: HashMap<String, ItemGraphics>,
     /// Tile effects (`tile-effect` prototypes: water's look), by name.
     pub tile_effects: HashMap<String, TileEffect>,
     /// Where copper wires join each pole, by prototype name.
@@ -77,6 +81,13 @@ impl GraphicsDb {
             for (name, proto) in tiles {
                 if let Some(t) = TileGraphics::from_prototype(proto) {
                     db.tiles.insert(name.clone(), t);
+                }
+            }
+        }
+        for protos in types.values().filter_map(Value::as_object) {
+            for (name, proto) in protos {
+                if let Some(i) = ItemGraphics::from_prototype(proto) {
+                    db.items.insert(name.clone(), i);
                 }
             }
         }
