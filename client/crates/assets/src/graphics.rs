@@ -238,7 +238,7 @@ pub enum RenderLayer {
 }
 
 impl RenderLayer {
-    fn parse(s: &str) -> Option<Self> {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "decals" => Self::Decals,
             "decorative" | "ground-patch" | "ground-patch-higher" | "ground-patch-higher2" => Self::Decorative,

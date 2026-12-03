@@ -627,6 +627,8 @@ mod tests {
             base_speed: 1.0,
             animation_progress: 1.0,
             random_start: false,
+            modules: Vec::new(),
+            status_colours: Default::default(),
         }
     }
 
