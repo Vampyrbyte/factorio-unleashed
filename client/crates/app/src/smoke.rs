@@ -26,6 +26,8 @@ pub struct Emitter {
     pub deviation: [f64; 2],
     pub vertical_speed: f64,
     pub vertical_speed_deviation: f64,
+    /// How much a puff's rise slows each tick (the source's `vertical_speed_slowdown`).
+    pub vertical_slowdown: f64,
     pub frame_deviation: f64,
     pub height: f64,
 }
@@ -39,10 +41,10 @@ struct Puff {
     height: f64,
     prev_height: f64,
     vz: f64,
-    /// Its drift, tiles per tick: the wind's when it was puffed out, slowing by its smoke's
-    /// `movement_slow_down_factor` each tick.
+    /// Its drift, tiles per tick: the wind's when it was puffed out (the smoke is carried at the
+    /// wind's speed, not slowed: the game's boiler plumes reach about 7 tiles in 480 ticks).
     vel: [f64; 2],
-    /// How much `vz` shrinks each tick: the smoke's `movement_slow_down_factor`, as its drift.
+    /// How much `vz` shrinks each tick (from the emitter).
     slowdown: f64,
     age: u32,
     duration: u32,
@@ -154,8 +156,6 @@ impl Smoke {
             p.age += 1;
             p.pos[0] += p.vel[0];
             p.pos[1] += p.vel[1];
-            let slow = looks.get(&*p.smoke).map_or(1.0, |l| l.slow_down as f64);
-            p.vel = [p.vel[0] * slow, p.vel[1] * slow];
             p.height += p.vz;
             p.vz *= p.slowdown;
         }
@@ -191,7 +191,7 @@ impl Smoke {
                     prev_height: e.height,
                     vz,
                     vel: if look.affected_by_wind { wind } else { [0.0, 0.0] },
-                    slowdown: look.slow_down as f64,
+                    slowdown: e.vertical_slowdown,
                     age: 0,
                     duration: look.duration,
                     frame0: e.frame_deviation * r(3),
@@ -257,7 +257,6 @@ mod tests {
             colour: [1.0; 4],
             cyclic: false,
             affected_by_wind: true,
-            slow_down: 1.0,
         }
     }
 
@@ -275,6 +274,7 @@ mod tests {
             deviation: [0.0, 0.0],
             vertical_speed: 0.1,
             vertical_speed_deviation: 0.0,
+            vertical_slowdown: 1.0,
             frame_deviation: 0.0,
             height: 0.0,
         }
@@ -512,9 +512,8 @@ mod tests {
     }
 
     #[test]
-    fn a_puff_drifts_with_the_wind_and_slows() {
-        let mut looks = looks();
-        looks.get_mut("s").unwrap().slow_down = 0.995;
+    fn a_puff_drifts_with_the_wind_at_its_speed() {
+        let looks = looks();
         let mut smoke = Smoke::default();
         smoke.set_wind(0.02, 0.25);
         smoke.advance_to(0, &[], &looks);
@@ -524,8 +523,8 @@ mod tests {
         let mut out = Vec::new();
         smoke.puffs(1.0, &looks, &mut out);
         assert_eq!(out.len(), 1);
-        // 0.02 x (1 + 0.995 + ... 89 terms) = 0.02 x (1 - 0.995^89) / 0.005.
-        let want = 0.02 * (1.0 - 0.995f64.powi(89)) / 0.005;
+        // 0.02 a tick for the 89 ticks after its birth.
+        let want = 0.02 * 89.0;
         assert!((out[0].pos[0] - want).abs() < 1e-6, "x {} want {want}", out[0].pos[0]);
     }
 
@@ -572,7 +571,6 @@ mod rate_tests {
             colour: [1.0; 4],
             cyclic: false,
             affected_by_wind: false,
-            slow_down: 0.995,
         }
     }
 
@@ -591,6 +589,7 @@ mod rate_tests {
             deviation: [0.1, 0.1],
             vertical_speed: 0.08,
             vertical_speed_deviation: 0.0,
+            vertical_slowdown: 0.965,
             frame_deviation: 60.0,
             height: 0.0,
         };
@@ -617,6 +616,7 @@ mod rate_tests {
             deviation: [0.0, 0.0],
             vertical_speed: 0.1,
             vertical_speed_deviation: 0.0,
+            vertical_slowdown: 1.0,
             frame_deviation: 0.0,
             height: 0.0,
         };
@@ -651,16 +651,21 @@ mod rate_tests {
     }
 
     #[test]
-    fn a_furnace_puffs_are_about_a_tile_apart_at_their_base() {
-        // Puffs 12 ticks apart: the older is 24 ticks old, the younger 12, at 0.08 tiles a tick
-        // slowing by 0.995 a tick (the smoke's own factor).
+    fn a_furnace_puffs_are_about_three_quarters_of_a_tile_apart_at_their_base() {
+        // Puffs 12 ticks apart: the older is 24 ticks old, the younger 12. The game's column shows
+        // about 0.73 tile: 0.5 of rise (0.08 a tick slowing by 0.965) and 0.24 of wind (0.02 a tick).
         let looks = HashMap::from([("s".to_string(), look(600))]);
         let mut smoke = Smoke::default();
-        smoke.puffs.push(rising(0.08, 0.995));
+        smoke.set_wind(0.02, 0.0);
+        let mut old = rising(0.08, 0.965);
+        old.vel = [0.0, -0.02];
+        smoke.puffs.push(old);
         for n in 1..=12 {
             smoke.step(n, &[], &looks);
         }
-        smoke.puffs.push(rising(0.08, 0.995));
+        let mut young = rising(0.08, 0.965);
+        young.vel = [0.0, -0.02];
+        smoke.puffs.push(young);
         for n in 13..=24 {
             smoke.step(n, &[], &looks);
         }
@@ -668,21 +673,21 @@ mod rate_tests {
         smoke.puffs(1.0, &looks, &mut out);
         assert_eq!(out.len(), 2);
         let spacing = (out[0].pos[1] - out[1].pos[1]).abs();
-        assert!((0.85..=1.0).contains(&spacing), "spacing {spacing} tiles");
+        assert!((0.6..=0.85).contains(&spacing), "spacing {spacing} tiles");
     }
 
     #[test]
-    fn a_puff_rises_past_five_tiles_by_age_300() {
+    fn a_puff_stops_rising_after_about_two_tiles_without_wind() {
         let looks = HashMap::from([("s".to_string(), look(600))]);
         let mut smoke = Smoke::default();
-        smoke.puffs.push(rising(0.08, 0.995));
+        smoke.puffs.push(rising(0.08, 0.965));
         for n in 1..=300 {
             smoke.step(n, &[], &looks);
         }
         let mut out = Vec::new();
         smoke.puffs(1.0, &looks, &mut out);
-        assert_eq!(out.len(), 1);
         let up = -out[0].pos[1];
-        assert!((5.0..=15.0).contains(&up), "height {up} tiles");
+        // 0.08 / (1 - 0.965) = 2.29 tiles.
+        assert!((2.1..=2.4).contains(&up), "height {up} tiles");
     }
 }

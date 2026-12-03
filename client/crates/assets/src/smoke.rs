@@ -32,9 +32,6 @@ pub struct SmokeLook {
     pub cyclic: bool,
     /// Whether wind moves the puff.
     pub affected_by_wind: bool,
-    /// How much the puff's movement, its wind drift and its rise, is slowed each tick (1 is no
-    /// slowing). 0.995 when the prototype has none.
-    pub slow_down: f32,
 }
 
 /// One smoke source of an entity: a puff stream that starts at a position on the entity.
@@ -52,6 +49,8 @@ pub struct SmokeSource {
     pub vertical_speed: f32,
     /// How much the starting upward speed varies.
     pub vertical_speed_deviation: f32,
+    /// How much a puff's upward speed shrinks each tick (`vertical_speed_slowdown`, 0.965 when missing).
+    pub vertical_slowdown: f32,
     /// How much the starting animation frame varies.
     pub frame_deviation: f32,
     /// Starting height above the ground, in tiles.
@@ -76,7 +75,6 @@ impl SmokeLook {
             colour: colour(proto.get("color")),
             cyclic: proto.get("cyclic").and_then(Value::as_bool).unwrap_or(false),
             affected_by_wind: proto.get("affected_by_wind").and_then(Value::as_bool).unwrap_or(true),
-            slow_down: num(proto, "movement_slow_down_factor").unwrap_or(0.995) as f32,
         })
     }
 }
@@ -114,6 +112,7 @@ impl SmokeSource {
             deviation: vec2(v.get("deviation")),
             vertical_speed: num(v, "starting_vertical_speed").unwrap_or(0.0) as f32,
             vertical_speed_deviation: num(v, "starting_vertical_speed_deviation").unwrap_or(0.0) as f32,
+            vertical_slowdown: num(v, "vertical_speed_slowdown").unwrap_or(0.965) as f32,
             frame_deviation: num(v, "starting_frame_deviation").unwrap_or(0.0) as f32,
             height: num(v, "height").unwrap_or(0.0) as f32,
         })
@@ -169,6 +168,15 @@ mod tests {
     }
 
     #[test]
+    fn a_source_slows_its_rise_by_0_965_unless_it_says_otherwise() {
+        let plain = SmokeSource::from_value(&json!({"name": "smoke", "frequency": 5})).unwrap();
+        assert_eq!(plain.vertical_slowdown, 0.965);
+        let own =
+            SmokeSource::from_value(&json!({"name": "smoke", "frequency": 5, "vertical_speed_slowdown": 0.9})).unwrap();
+        assert_eq!(own.vertical_slowdown, 0.9);
+    }
+
+    #[test]
     fn entity_smoke_reads_energy_source_then_generator() {
         let proto = json!({
             "energy_source": {"smoke": [{"name": "a", "frequency": 1}]},
@@ -207,7 +215,6 @@ mod tests {
         assert_eq!(look.fade_in, 0);
         assert!(look.affected_by_wind);
         assert!(!look.cyclic);
-        assert_eq!(look.slow_down, 0.995);
     }
 
     #[test]
