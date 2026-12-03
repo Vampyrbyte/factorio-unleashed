@@ -5,14 +5,14 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use glam::DVec2;
-use unleashed_assets::{BeltShape, ModuleLook, RenderLayer};
+use unleashed_assets::{BeltShape, InserterArm, ModuleLook, RenderLayer};
 use unleashed_protocol::{BeltSimMsg, Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::{CHUNK_SIZE, World};
 
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation, stack_offsets};
-use crate::inserters::{Event, Hands};
+use crate::inserters::{ArmSpec, Event, HandLook, Hands};
 use crate::lighting::{self, LitLamp};
 use crate::machines::MachineLook;
 use crate::wires;
@@ -456,9 +456,23 @@ impl Game {
                 w.item_protos.iter().filter_map(|(&id, name)| Some((id, db.items.get(name)?.module.clone()?))).collect()
             })
             .unwrap_or_default();
+        // Inserters' arm pictures and reach, by prototype (their hands are drawn from the events).
+        let arms: HashMap<u32, InserterArm> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.entity_protos
+                    .iter()
+                    .filter(|(_, p)| p.kind == "inserter")
+                    .filter_map(|(&id, p)| Some((id, db.entities.get(&p.name)?.inserter.clone()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
         // One machine's module looks, filled per entity (cleared each time, so it's reused).
         let mut slot_looks: Vec<Option<ModuleLook>> = Vec::new();
         let belts = &self.belts;
+        let hands = &self.hands;
         let machines = &mut self.machines;
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
         // Decoratives in reach, at their tiles: they are on the ground pass (their render layer).
@@ -504,6 +518,8 @@ impl Game {
                         machine: Option<MachineLook>,
                         status: Option<u8>,
                         modules: &[Option<ModuleLook>],
+                        hand: Option<HandLook>,
+                        held_item: Option<&str>,
                         boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
             let variation = position_variation(x, y);
@@ -525,8 +541,8 @@ impl Game {
                 status,
                 modules,
                 orientation,
-                hand: None,
-                held_item: None,
+                hand,
+                held_item,
             };
             let mut caps = [None, None];
             if p.kind == "transport-belt" {
@@ -607,13 +623,39 @@ impl Game {
                             None => (status, &[]),
                         }
                     };
-                    draw(e.proto, e.unit, e.x, e.y, dir, lit, machine, status, modules, &mut self.boxes);
+                    // An inserter's hand, from the events replayed so far, and the item it holds.
+                    let (hand, held_item) = match arms.get(&e.proto) {
+                        Some(arm) if e.unit != 0 => {
+                            let spec = arm_spec([e.x as f64 / 256.0, e.y as f64 / 256.0], crate::belts::dir4(dir), arm);
+                            let hand = hands.hand(e.unit, &spec, ticks);
+                            let held = hand
+                                .and_then(|h| h.held)
+                                .and_then(|(id, _)| w.item_protos.get(&id))
+                                .map(String::as_str);
+                            (hand, held)
+                        }
+                        _ => (None, None),
+                    };
+                    draw(
+                        e.proto,
+                        e.unit,
+                        e.x,
+                        e.y,
+                        dir,
+                        lit,
+                        machine,
+                        status,
+                        modules,
+                        hand,
+                        held_item,
+                        &mut self.boxes,
+                    );
                 }
             }
         }
         for m in w.movers.values() {
             let dir16 = m.orientation.map_or(0, |o| ((o as f64 / 1000.0 * 16.0).round() as u32 % 16) as u8);
-            draw(m.proto, 0, m.x, m.y, dir16, None, None, None, &[], &mut self.boxes);
+            draw(m.proto, 0, m.x, m.y, dir16, None, None, None, &[], None, None, &mut self.boxes);
         }
         // The controlled character, from `me` (it isn't among the movers).
         if let Some((unit, [x, y])) = w.player
@@ -621,7 +663,9 @@ impl Game {
         {
             let (x, y) = ((x * 256.0).round() as i64, (y * 256.0).round() as i64);
             match w.entity_protos.iter().find(|(_, p)| p.kind == "character") {
-                Some((&proto, _)) => draw(proto, 0, x, y, w.player_dir, None, None, None, &[], &mut self.boxes),
+                Some((&proto, _)) => {
+                    draw(proto, 0, x, y, w.player_dir, None, None, None, &[], None, None, &mut self.boxes)
+                }
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
             }
         }
@@ -659,6 +703,28 @@ impl Game {
         self.sprites.clear();
         self.sprites.extend(self.sorted.iter().map(|(_, s)| *s));
         (&self.sprites, &self.boxes, lighting)
+    }
+}
+
+/// An inserter's swing spec on the map: its base, and its pickup and drop points turned by its
+/// direction (`dir4`, 0 north .. 3 west), as the arm drawing turns the pickup point.
+fn arm_spec(pos: [f64; 2], dir4: u8, arm: &InserterArm) -> ArmSpec {
+    let turned = |[x, y]: [f32; 2]| {
+        let (x, y) = (x as f64, y as f64);
+        let (x, y) = match dir4 {
+            0 => (x, y),
+            1 => (-y, x),
+            2 => (-x, -y),
+            _ => (y, -x),
+        };
+        [pos[0] + x, pos[1] + y]
+    };
+    ArmSpec {
+        base: pos,
+        pickup: turned(arm.pickup),
+        drop: turned(arm.drop),
+        rotation_speed: arm.rotation_speed as f64,
+        extension_speed: arm.extension_speed as f64,
     }
 }
 
@@ -761,6 +827,8 @@ fn decorative_spot(tx: i64, ty: i64) -> (i64, i64, u32) {
 
 #[cfg(test)]
 mod tests {
+    use unleashed_assets::{Layer, LayerKind, SpriteRect};
+
     use super::*;
 
     #[test]
@@ -790,5 +858,46 @@ mod tests {
             assert!(variation < 60);
             assert_eq!(decorative_spot(cx, cy), (x, y, variation));
         }
+    }
+
+    fn arm(pickup: [f32; 2], drop: [f32; 2]) -> InserterArm {
+        let layer = Layer {
+            rect: SpriteRect { file: "__base__/x.png".into(), x: 0, y: 0, w: 32, h: 32 },
+            scale: 1.0,
+            shift: [0.0, 0.0],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            anim: None,
+        };
+        InserterArm {
+            hand_base: layer.clone(),
+            hand_open: layer.clone(),
+            hand_closed: layer,
+            hand_base_shadow: None,
+            hand_open_shadow: None,
+            hand_closed_shadow: None,
+            pickup,
+            drop,
+            rotation_speed: 0.02,
+            extension_speed: 0.04,
+        }
+    }
+
+    #[test]
+    fn arm_spec_turns_the_pickup_and_drop_by_direction() {
+        let spec = arm_spec([10.0, 10.0], 1, &arm([0.0, -1.0], [0.0, 1.2]));
+        assert_eq!(spec.base, [10.0, 10.0]);
+        assert!((spec.pickup[0] - 11.0).abs() < 1e-6 && (spec.pickup[1] - 10.0).abs() < 1e-6);
+        assert!((spec.drop[0] - 8.8).abs() < 1e-6 && (spec.drop[1] - 10.0).abs() < 1e-6);
+        assert!((spec.rotation_speed - 0.02).abs() < 1e-6);
+        assert!((spec.extension_speed - 0.04).abs() < 1e-6);
+        // North-facing keeps the points; south turns them round.
+        let north = arm_spec([0.0, 0.0], 0, &arm([0.0, -1.0], [0.0, 1.0]));
+        assert_eq!((north.pickup, north.drop), ([0.0, -1.0], [0.0, 1.0]));
+        let south = arm_spec([0.0, 0.0], 2, &arm([0.0, -1.0], [0.0, 1.0]));
+        assert_eq!((south.pickup, south.drop), ([0.0, 1.0], [0.0, -1.0]));
     }
 }
