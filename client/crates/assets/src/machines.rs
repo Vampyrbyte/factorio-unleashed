@@ -545,6 +545,32 @@ mod tests {
     }
 
     #[test]
+    fn beacon_with_two_speed_modules_has_module_layers() {
+        // A beacon's two slots, shaped as the game's: each a lower-object empty-slot picture, then a
+        // tinted mask. A speed module (tier 1) takes variation 1 of each, after the empty picture.
+        let slot = json!([
+            {"has_empty_slot": true, "render_layer": "lower-object",
+             "pictures": {"filename": "slot.png", "width": 50, "height": 66, "line_length": 4, "variation_count": 4}},
+            {"apply_module_tint": "primary", "render_layer": "lower-object",
+             "pictures": {"filename": "mask.png", "width": 36, "height": 32, "line_length": 3, "variation_count": 3}}
+        ]);
+        let proto = json!({"type": "beacon", "energy_source": {"type": "electric"}, "graphics_set": {
+            "module_visualisations": [{"art_style": "vanilla", "use_for_empty_slots": true, "tier_offset": 0,
+                                       "slots": [slot.clone(), slot]}]
+        }});
+        let w = WorkingGraphics::from_prototype(&proto, None).unwrap();
+        let set = &w.modules[0];
+        assert_eq!(set.slots.len(), 2);
+        for parts in &set.slots {
+            let empty = parts[0].pick(None, 0, true).expect("an empty slot's picture");
+            assert_eq!(empty.len(), 1);
+            let speed = parts[1].pick(Some(1), 0, true).expect("a speed module's tinted picture");
+            assert_eq!(speed.len(), 1);
+            assert_eq!(parts[1].tint, Some(0));
+        }
+    }
+
+    #[test]
     fn module_visualisations_without_energy_source_still_give_graphics() {
         let proto = json!({"type": "beacon", "graphics_set": {"module_visualisations": [
             {"slots": [[{"pictures": leaf(10)}]]}

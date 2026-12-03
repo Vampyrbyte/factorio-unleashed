@@ -651,7 +651,7 @@ impl Graphics {
                 }
                 let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
                 let tint: [f32; 4] = std::array::from_fn(|c| layer.tint[c] * tint[c]);
-                let render = part_layer.unwrap_or(render_layer);
+                let render = slot_render_layer(part_layer, render_layer);
                 let size = layer.size_tiles();
                 match layer.kind {
                     LayerKind::Shadow => {
@@ -853,6 +853,14 @@ fn module_layers(w: &WorkingGraphics, modules: &[Option<ModuleLook>]) -> Vec<(La
         }
     }
     out
+}
+
+/// The render layer a module slot's picture is drawn in. A beacon's slots are `lower-object`, under
+/// its `object` body, but the machine's own pictures are all drawn in its layer, so a lower slot
+/// would sort under the body and be hidden. Such a slot is drawn in the machine's layer instead,
+/// after its main picture; a slot above the machine keeps its own layer.
+fn slot_render_layer(part: Option<RenderLayer>, own: RenderLayer) -> RenderLayer {
+    part.map_or(own, |p| p.max(own))
 }
 
 /// How far up (tiles) each item of a stack is drawn: 0, -0.08, -0.16, ... A stack of 0 is drawn
@@ -1068,6 +1076,14 @@ mod tests {
     fn module_layers_skip_an_empty_slot_without_use_for_empty_slots() {
         let w = module_graphics("std", false, vec![part(true, None, 4)]);
         assert!(module_layers(&w, &[None]).is_empty());
+    }
+
+    #[test]
+    fn module_slots_are_drawn_over_their_machine() {
+        // A beacon's lower slots come after its body; higher ones keep their own layer.
+        assert_eq!(slot_render_layer(Some(RenderLayer::LowerObject), RenderLayer::Object), RenderLayer::Object);
+        assert_eq!(slot_render_layer(Some(RenderLayer::HigherObject), RenderLayer::Object), RenderLayer::HigherObject);
+        assert_eq!(slot_render_layer(None, RenderLayer::Object), RenderLayer::Object);
     }
 
     #[test]
