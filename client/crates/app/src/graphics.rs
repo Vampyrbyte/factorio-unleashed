@@ -904,9 +904,9 @@ impl Graphics {
             let Some(layer) = look.layers.first() else { continue };
             let scale = p.scale as f32;
             let size = layer.size_tiles().map(|s| s * scale);
-            // The picture's shift is a fixed offset: scaled with the puff, the smoke would drift sideways as
-            // it grows (the game's rises straight up).
-            let centre = (p.pos[0] + layer.shift[0] as f64, p.pos[1] + layer.shift[1] as f64);
+            // Drawn centred on the puff, without the animation's shift: the game's puffs are centred on
+            // their source (measured for trivial-smoke).
+            let centre = (p.pos[0], p.pos[1]);
             // Smoke colours are premultiplied (`{0.4, 0.4, 0.4, 0.4}` is white at 40%): the tint takes the
             // colour back out of the alpha.
             let [r, g, b, a] = look.colour;
