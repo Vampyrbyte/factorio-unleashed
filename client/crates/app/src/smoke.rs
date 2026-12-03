@@ -9,9 +9,6 @@ use unleashed_assets::SmokeLook;
 
 /// The most puffs alive at once; emitters skip spawning beyond it.
 pub const MAX_PUFFS: usize = 4096;
-/// Wind drift for smoke `affected_by_wind`, tiles per tick. None: against the captures, the game's
-/// machine smoke rises straight up.
-pub const WIND: [f64; 2] = [0.0, 0.0];
 /// The most ticks one `advance_to` simulates.
 const MAX_CATCH_UP: u64 = 300;
 
@@ -64,6 +61,8 @@ pub struct DrawnPuff {
 /// The puffs of every emitter, simulated tick by tick.
 #[derive(Default)]
 pub struct Smoke {
+    /// The wind, tiles per tick (east, south): what moves smoke `affected_by_wind` (see `set_wind`).
+    wind: [f64; 2],
     puffs: Vec<Puff>,
     /// Puffs owed per emitter id (fractional), for the emitters seen lately.
     owed: HashMap<u64, f64>,
@@ -128,6 +127,13 @@ impl Smoke {
         self.puffs.len()
     }
 
+    /// Sets the wind from the bridge's speed (tiles per tick) and orientation (turns, 0 north,
+    /// clockwise: the way it blows towards).
+    pub fn set_wind(&mut self, speed: f64, orientation: f64) {
+        let a = orientation * std::f64::consts::TAU;
+        self.wind = [speed * a.sin(), -speed * a.cos()];
+    }
+
     /// Forgets every puff and every owed puff. The next `advance_to` starts afresh.
     pub fn clear(&mut self) {
         self.puffs.clear();
@@ -137,13 +143,14 @@ impl Smoke {
 
     /// Simulates one tick, `n`: the puffs move and age, then the emitters spawn.
     fn step(&mut self, n: u64, emitters: &[Emitter], looks: &HashMap<String, SmokeLook>) {
+        let wind = self.wind;
         for p in &mut self.puffs {
             p.prev = p.pos;
             p.prev_height = p.height;
             p.age += 1;
             if looks.get(&*p.smoke).is_some_and(|l| l.affected_by_wind) {
-                p.pos[0] += WIND[0];
-                p.pos[1] += WIND[1];
+                p.pos[0] += wind[0];
+                p.pos[1] += wind[1];
             }
             p.height += p.vz;
             p.vz *= p.slowdown;
@@ -303,7 +310,7 @@ mod tests {
         let p = &out[0];
         assert!((p.scale - 0.28).abs() < 1e-6, "scale {}", p.scale);
         assert!((p.opacity - 1.0).abs() < 1e-9, "opacity {}", p.opacity);
-        assert!((p.pos[0] - WIND[0] * 10.0).abs() < 1e-9, "x {}", p.pos[0]);
+        assert!(p.pos[0].abs() < 1e-9, "x {}", p.pos[0]);
         assert!((p.pos[1] + 1.0).abs() < 1e-9, "y {}", p.pos[1]);
         assert!((p.progress - 10.0).abs() < 1e-9);
     }
@@ -422,7 +429,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         let p = &out[0];
         // Nine wind steps and nine ticks of rise: the state at age 9.
-        assert!((p.pos[0] - WIND[0] * 9.0).abs() < 1e-9, "x {}", p.pos[0]);
+        assert!(p.pos[0].abs() < 1e-9, "x {}", p.pos[0]);
         assert!((p.pos[1] + 0.9).abs() < 1e-9, "y {}", p.pos[1]);
         assert!((p.scale - 0.272).abs() < 1e-6, "scale {}", p.scale);
         assert!((p.opacity - 0.9).abs() < 1e-9, "opacity {}", p.opacity);
@@ -485,5 +492,16 @@ mod tests {
             let spawned = smoke.puffs.iter().filter(|p| p.age == 0).count();
             assert!(spawned <= 11, "tick {t} spawned {spawned}");
         }
+    }
+
+    #[test]
+    fn the_wind_carries_puffs_its_way() {
+        let mut smoke = Smoke::default();
+        // East at 0.005 tiles a tick: orientation a quarter turn.
+        smoke.set_wind(0.005, 0.25);
+        assert!((smoke.wind[0] - 0.005).abs() < 1e-12 && smoke.wind[1].abs() < 1e-12, "{:?}", smoke.wind);
+        // North: y goes negative.
+        smoke.set_wind(0.01, 0.0);
+        assert!(smoke.wind[0].abs() < 1e-12 && (smoke.wind[1] + 0.01).abs() < 1e-12, "{:?}", smoke.wind);
     }
 }

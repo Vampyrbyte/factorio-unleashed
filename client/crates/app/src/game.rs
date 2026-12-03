@@ -754,6 +754,9 @@ impl Game {
             self.puff_scratch.clear();
             let (t, frac) = belt_time(ticks);
             if let Some(db) = g.db.as_ref() {
+                // The surface's wind from the bridge (none yet: still air).
+                let (speed, orientation) = w.wind.unwrap_or((0.0, 0.0));
+                self.smoke.set_wind(speed as f64, orientation as f64);
                 self.smoke.advance_to(t, &self.emitters, &db.smokes);
                 self.smoke.puffs(frac, &db.smokes, &mut self.puff_scratch);
             }
