@@ -43,6 +43,8 @@ pub struct Graphics {
     resolved: HashMap<(Arc<str>, Selector), Resolved>,
     /// The layers drawn as light at night, by (entity prototype name, selector).
     resolved_lights: HashMap<(Arc<str>, Selector), Resolved>,
+    /// Items' layers for each picture variation (without lights and shadows), by item name.
+    item_layers: HashMap<Arc<str>, Vec<Arc<Vec<Layer>>>>,
 }
 
 /// The colour runtime-tinted layers (turret and vehicle masks) take: Factorio's default player
@@ -121,6 +123,7 @@ impl Graphics {
             regions: HashMap::new(),
             resolved: HashMap::new(),
             resolved_lights: HashMap::new(),
+            item_layers: HashMap::new(),
         }
     }
 
@@ -134,6 +137,7 @@ impl Graphics {
         self.night_lut_ok = false;
         self.resolved.clear();
         self.resolved_lights.clear();
+        self.item_layers.clear();
         let install = self.install.clone();
         let mods = mods.clone();
         let (tx, rx) = mpsc::channel();
@@ -598,6 +602,48 @@ impl Graphics {
         drawn || layers.iter().any(|l| matches!(self.regions.get(&l.rect), Some(Region::Requested)))
     }
 
+    /// The layers of an item's picture variation (taken modulo the count), without lights and
+    /// shadows, which aren't drawn for items. Cached by item name when first used.
+    fn item_layers(&mut self, name: &str, variation: u32) -> Option<Arc<Vec<Layer>>> {
+        if let Some(list) = self.item_layers.get(name) {
+            return list.get(variation as usize % list.len().max(1)).cloned();
+        }
+        let db = self.db.as_ref()?;
+        let item = db.items.get(name)?;
+        let list: Vec<Arc<Vec<Layer>>> = item
+            .variations
+            .iter()
+            .map(|layers| {
+                let kept = layers.iter().filter(|l| !matches!(l.kind, LayerKind::Light | LayerKind::Shadow));
+                Arc::new(kept.cloned().collect())
+            })
+            .collect();
+        let pick = list.get(variation as usize % list.len().max(1)).cloned();
+        self.item_layers.insert(Arc::from(name), list);
+        pick
+    }
+
+    /// Adds an item's picture (variation `variation`) centred on `centre` (tiles), with sort keys
+    /// `key` whose last part counts up from `key.4` for its layers. False when it has no picture
+    /// or it is still loading.
+    pub fn place_item(
+        &mut self,
+        name: &str,
+        variation: u32,
+        centre: (f64, f64),
+        key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) -> bool {
+        let Some(layers) = self.item_layers(name, variation) else { return false };
+        let mut drawn = false;
+        for (i, layer) in layers.iter().enumerate() {
+            let key = (key.0, key.1, key.2, key.3, key.4 + i as u16);
+            let c = (centre.0 + layer.shift[0] as f64, centre.1 + layer.shift[1] as f64);
+            drawn |= self.push_frame(layer, 0.0, c, layer.size_tiles(), layer.tint, key, out);
+        }
+        drawn
+    }
+
     /// Adds the sprites of hanging copper wires and their shadows to `out`.
     pub fn place_wires(&mut self, wires: &[WireEnds], out: &mut Vec<(SortKey, SpriteInstance)>) {
         let Some(style) = self.db.as_ref().and_then(|db| db.wires.clone()) else { return };
@@ -708,6 +754,12 @@ fn module_layers(w: &WorkingGraphics, modules: &[Option<ModuleLook>]) -> Vec<(La
     out
 }
 
+/// How far up (tiles) each item of a stack is drawn: 0, -0.08, -0.16, ... A stack of 0 is drawn
+/// as one item.
+pub fn stack_offsets(stack: u8) -> impl Iterator<Item = f64> {
+    (0..stack.max(1)).map(|s| -0.08 * f64::from(s))
+}
+
 /// A stable per-position variation until the bridge sends the game's own (`graphics_variation`).
 pub fn position_variation(x: i64, y: i64) -> u32 {
     let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
@@ -800,6 +852,22 @@ mod tests {
         let mut out = vec![pushed(0)];
         mark_additive(&layer(false), &mut out);
         assert_eq!(out[0].1.flags, 0);
+    }
+
+    #[test]
+    fn stacks_are_drawn_up_the_belt() {
+        let offsets = |n: u8| stack_offsets(n).collect::<Vec<f64>>();
+        assert_eq!(offsets(1).len(), 1);
+        assert!(close(offsets(1)[0], 0.0));
+        let three = offsets(3);
+        assert_eq!(three.len(), 3);
+        assert!(close(three[1], -0.08));
+        assert!(close(three[2], -0.16));
+        assert_eq!(offsets(0), offsets(1));
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
     }
 
     #[test]

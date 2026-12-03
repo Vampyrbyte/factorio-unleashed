@@ -67,11 +67,13 @@ pub struct Summary {
     pub back: i32,
 }
 
-/// An item to draw: its map position (tiles), item id and stack size.
+/// An item to draw: its map position (tiles), unique id, item id and stack size.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawnItem {
     /// Map position in tiles.
     pub pos: [f64; 2],
+    /// The item's unique id (`SimItem::uid`), for its picture variation.
+    pub uid: u64,
     /// The item's prototype id.
     pub item: u32,
     /// The stack size, 1 to 4.
@@ -311,7 +313,7 @@ impl BeltSim {
             for item in &lane.items {
                 let along = f64::from(item.prev) + f64::from(item.pos - item.prev) * frac;
                 let [x, y] = lane_point(&lane.shape, along);
-                out.push(DrawnItem { pos: [x / TILE, y / TILE], item: item.item, stack: item.stack });
+                out.push(DrawnItem { pos: [x / TILE, y / TILE], uid: item.uid, item: item.item, stack: item.stack });
             }
         }
     }
@@ -1056,7 +1058,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert!(close(out[0].pos[0], 0.625));
         assert!(close(out[0].pos[1], 0.5));
-        assert_eq!((out[0].item, out[0].stack), (5, 1));
+        assert_eq!((out[0].uid, out[0].item, out[0].stack), (1, 5, 1));
     }
 
     #[test]

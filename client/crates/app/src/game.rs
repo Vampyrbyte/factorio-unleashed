@@ -5,13 +5,13 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use glam::DVec2;
-use unleashed_assets::{BeltShape, ModuleLook};
+use unleashed_assets::{BeltShape, ModuleLook, RenderLayer};
 use unleashed_protocol::{BeltSimMsg, Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::{CHUNK_SIZE, World};
 
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
-use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation};
+use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation, stack_offsets};
 use crate::inserters::{Event, Hands};
 use crate::lighting::{self, LitLamp};
 use crate::machines::MachineLook;
@@ -61,6 +61,8 @@ pub struct Game {
     pub belt_sim: BeltSim,
     /// Inserter hands, replayed from the bridge's `ie` events.
     pub hands: Hands,
+    /// The belt simulation's items in view, rebuilt each frame (see `scene`).
+    item_scratch: Vec<crate::belt_sim::DrawnItem>,
 }
 
 impl Game {
@@ -91,6 +93,7 @@ impl Game {
             machines: Default::default(),
             belt_sim: Default::default(),
             hands: Default::default(),
+            item_scratch: Vec::new(),
         })
     }
 
@@ -620,6 +623,28 @@ impl Game {
             match w.entity_protos.iter().find(|(_, p)| p.kind == "character") {
                 Some((&proto, _)) => draw(proto, 0, x, y, w.player_dir, None, None, None, &[], &mut self.boxes),
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
+            }
+        }
+        // Items on the belts, from the belt simulation at this frame's time. They're drawn after the
+        // player and before the wires, on the ground pass (under the buildings' shadows).
+        let (_, frac) = belt_time(ticks);
+        self.item_scratch.clear();
+        self.belt_sim.items(frac, &mut self.item_scratch);
+        if let Some(g) = graphics.as_mut() {
+            for item in &self.item_scratch {
+                let [x, y] = item.pos;
+                if (x - centre.x).abs() > half_extent.x + 1.0 || (y - centre.y).abs() > half_extent.y + 1.0 {
+                    continue;
+                }
+                let Some(name) = w.item_protos.get(&item.item) else { continue };
+                // A stack's items are drawn one above the other; each item's layers count up from its own key.
+                let row = (y * 256.0) as i64;
+                let column = (x * 256.0) as i64;
+                for (s, dy) in stack_offsets(item.stack).enumerate() {
+                    let key = (0, RenderLayer::Item, row, column, s as u16 * 8);
+                    let variation = (item.uid % 16) as u32;
+                    g.place_item(name, variation, (x, y + dy), key, &mut self.sorted);
+                }
             }
         }
         // Clocks not looked at for a while belong to machines that are gone (or out of view).
