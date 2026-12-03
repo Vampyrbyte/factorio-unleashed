@@ -682,7 +682,39 @@ local function goto_view(msg)
   return { t = "goto_done", id = msg.id }
 end
 
-local HANDLERS = { shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime }
+-- {"t":"hands","x","y","r","ticks","path":"capture/hands.csv"}: logs, for `ticks` ticks from the next one,
+-- every inserter within r of X,Y: tick, unit, name, direction, position, held_stack_position, status.
+local hands_job
+local function hands(msg)
+  local surface = game.surfaces[msg.surface or "nauvis"]
+  local list = surface.find_entities_filtered {
+    position = { tonumber(msg.x) or 0, tonumber(msg.y) or 0 }, radius = tonumber(msg.r) or 30, type = "inserter",
+  }
+  if hands_job then
+    log("hands request ignored: a log is already running")
+    return { t = "hands_busy", id = msg.id }
+  end
+  hands_job = { list = list, left = tonumber(msg.ticks) or 600, path = tostring(msg.path or "capture/hands.csv"), rows = {} }
+  return { t = "hands_started", id = msg.id, tick = game.tick, count = #list }
+end
+local function hands_tick()
+  local j = hands_job
+  if not j then return end
+  for _, e in ipairs(j.list) do
+    if e.valid then
+      local h, p = e.held_stack_position, e.position
+      j.rows[#j.rows + 1] = string.format("%d,%d,%s,%d,%.4f,%.4f,%.4f,%.4f,%d", game.tick, e.unit_number, e.name,
+        e.direction, p.x, p.y, h.x, h.y, e.status)
+    end
+  end
+  j.left = j.left - 1
+  if j.left <= 0 then
+    helpers.write_file(j.path, table.concat(j.rows, "\n") .. "\n", false)
+    hands_job = nil
+  end
+end
+
+local HANDLERS = { shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands }
 
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)
@@ -699,6 +731,11 @@ end)
 
 -- Without the bridge nobody reads the socket: read it here then.
 script.on_event(defines.events.on_tick, function()
+  local ok, err = pcall(hands_tick)
+  if not ok then
+    log("hands log failed: " .. tostring(err))
+    hands_job = nil
+  end
   if not script.active_mods["unleashed-bridge"] then
     pcall(helpers.recv_udp)
   end
