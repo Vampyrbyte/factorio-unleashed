@@ -52,6 +52,9 @@ pub struct Layer {
     pub leaves: bool,
     /// An animated layer's frames; None for a single picture (then `rect` is all there is).
     pub anim: Option<Arc<LayerAnim>>,
+    /// The layer the picture is drawn in, when it's not the entity's own (a beacon's bottom is
+    /// `floor-mechanics`, under its module slots). None: the entity's render layer.
+    pub render_layer: Option<RenderLayer>,
 }
 
 /// An animated layer's frames, in the order they play (after `frame_sequence` and `run_mode`).
@@ -522,11 +525,16 @@ pub(crate) fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
                 return false;
             }
             // A list of animation elements (beacons' `animation_list`): each one that's always
-            // drawn, not one of them as a variation.
+            // drawn, not one of them as a variation. Its layers are drawn in its own render layer.
             if items.iter().all(|i| i.get("animation").is_some()) {
                 let mut any = false;
                 for i in items.iter().filter(|i| always_drawn(i)) {
+                    let start = out.len();
                     any |= resolve(&i["animation"], sel, out);
+                    let render = i.get("render_layer").and_then(Value::as_str).and_then(RenderLayer::parse);
+                    for l in &mut out[start..] {
+                        l.render_layer = render;
+                    }
                 }
                 return any;
             }
@@ -835,6 +843,7 @@ fn resolve_leaf(v: &Value, pick: LeafPick, out: &mut Vec<Layer>) -> bool {
         additive: v.get("blend_mode").and_then(Value::as_str).is_some_and(|m| m.starts_with("additive")),
         runtime_tint: v.get("apply_runtime_tint").and_then(Value::as_bool) == Some(true),
         leaves: false,
+        render_layer: None,
         anim: None,
     });
     true
@@ -1162,5 +1171,27 @@ mod tests {
     fn transport_belts_have_no_belt_under() {
         let g = EntityGraphics::from_prototype(&belt_proto(Some(0.0625), Some(32.0))).expect("a belt");
         assert!(g.belt_under.is_none());
+    }
+
+    #[test]
+    fn beacon_bottom_is_under_its_module_slots_and_top_over_them() {
+        // A beacon's animation list, shaped as the game's: a floor-mechanics bottom and an object top.
+        let leaf = |w: u32| json!({"filename": "x.png", "width": w, "height": w});
+        let proto = json!({"type": "beacon", "graphics_set": {"animation_list": [
+            {"render_layer": "floor-mechanics", "always_draw": true, "animation": leaf(212)},
+            {"render_layer": "object", "always_draw": true, "animation": leaf(96)},
+            {"render_layer": "object", "always_draw": false, "animation": leaf(40)}
+        ]}});
+        let g = EntityGraphics::from_prototype(&proto).expect("a beacon");
+        let mut out = Vec::new();
+        g.resolve(Selector::default(), &mut out);
+        // The two always-drawn pictures; the working one is left to the machine's visualisations.
+        assert_eq!(out.len(), 2);
+        let bottom = out[0].render_layer.expect("the bottom's own layer");
+        let top = out[1].render_layer.expect("the top's own layer");
+        // The module slots are lower-object (drawn in between): bottom, then slots, then top.
+        let slots = RenderLayer::parse("lower-object").expect("a layer");
+        assert!(bottom < slots && slots < top);
+        assert_eq!(top, RenderLayer::Object);
     }
 }

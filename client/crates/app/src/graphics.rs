@@ -516,7 +516,7 @@ impl Graphics {
                 _ if layer.runtime_tint => std::array::from_fn(|k| layer.tint[k] * PLAYER_COLOUR[k]),
                 _ => layer.tint,
             };
-            let key = (pass(shadow), render_layer, e.y, e.x, i as u16);
+            let key = (pass(shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, i as u16);
             drawn |= self.push_frame(layer, progress, centre, layer.size_tiles(), tint, key, out);
         }
         // An inserter's arm: its hand where the bridge's events put it (`e.hand`), else resting over its
@@ -976,6 +976,7 @@ mod tests {
             additive,
             runtime_tint: false,
             leaves: false,
+            render_layer: None,
             anim: None,
         }
     }

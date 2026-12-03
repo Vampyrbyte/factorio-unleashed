@@ -118,6 +118,7 @@ fn icon_layer(file: &str, size: u32) -> Layer {
         additive: false,
         runtime_tint: false,
         leaves: false,
+        render_layer: None,
         anim: None,
     }
 }
