@@ -805,7 +805,7 @@ impl Graphics {
             let size = layer.size_tiles().map(|s| s * scale);
             // The picture's shift is a fixed offset: scaled with the puff, the smoke would drift sideways as
             // it grows (the game's rises straight up).
-            let centre = (p.pos[0] + layer.shift[0] as f64, p.pos[1] + layer.shift[1] as f64);
+            let centre = smoke_centre(p.pos);
             // Smoke colours are premultiplied (`{0.4, 0.4, 0.4, 0.4}` is white at 40%): the tint takes the
             // colour back out of the alpha.
             let [r, g, b, a] = look.colour;
@@ -822,6 +822,12 @@ impl Graphics {
     pub fn flush(&mut self) {
         self.loader.flush();
     }
+}
+
+/// Where a puff's picture is centred: on the puff. The animation's `shift` is left out (the game's
+/// puffs start on the source; applying it drew the column about half a tile to the left).
+fn smoke_centre(pos: [f64; 2]) -> (f64, f64) {
+    (pos[0], pos[1])
 }
 
 /// Wires shorter than this (tiles) are small-pole wires.
@@ -931,6 +937,11 @@ mod tests {
     use unleashed_assets::machines::{ModulePart, ModuleVisuals};
 
     use super::*;
+
+    #[test]
+    fn smoke_is_centred_on_the_puff() {
+        assert_eq!(smoke_centre([3.5, -7.25]), (3.5, -7.25));
+    }
 
     fn working_graphics() -> WorkingGraphics {
         WorkingGraphics {

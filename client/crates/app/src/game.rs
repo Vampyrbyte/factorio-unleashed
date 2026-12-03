@@ -16,7 +16,7 @@ use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation, s
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
 use crate::lighting::{self, LitLamp};
 use crate::machines::MachineLook;
-use crate::smoke::{DrawnPuff, Emitter, Smoke};
+use crate::smoke::{DrawnPuff, Emitter, SMOKE_CYCLE_TICKS, Smoke};
 use crate::wires;
 
 /// Extra chunks streamed beyond the edge of the view, so panning doesn't reveal unloaded ones.
@@ -452,8 +452,8 @@ impl Game {
             })
             .unwrap_or_default();
         // Entities' smoke sources, by prototype (the emitters are rebuilt each frame).
-        // Smoke sources by prototype, with the length of the entity's animation cycle in ticks (a
-        // source's `frequency` is puffs per cycle): its first animated layer's, else a second.
+        // Smoke sources by prototype. A source's `frequency` is puffs per `SMOKE_CYCLE_TICKS`
+        // (measured in the game: a stone furnace, 5, puffs every 21 ticks, a steel furnace, 10, every 10.6, a boiler, 15, every 7).
         let smoke_sources: HashMap<u32, (Vec<SmokeSource>, f64)> = self
             .graphics
             .as_ref()
@@ -463,15 +463,7 @@ impl Game {
                     .iter()
                     .filter_map(|(&id, p)| {
                         let sources = db.entity_smoke.get(&p.name)?.clone();
-                        let mut layers = Vec::new();
-                        if let Some(g) = db.entities.get(&p.name) {
-                            g.resolve(unleashed_assets::Selector::default(), &mut layers);
-                        }
-                        let cycle = layers
-                            .iter()
-                            .find_map(|l| l.anim.as_ref().filter(|a| a.speed > 0.0 && a.frames.len() > 1))
-                            .map_or(60.0, |a| a.frames.len() as f64 / a.speed as f64);
-                        Some((id, (sources, cycle)))
+                        Some((id, (sources, SMOKE_CYCLE_TICKS)))
                     })
                     .collect()
             })

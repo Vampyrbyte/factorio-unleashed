@@ -9,6 +9,8 @@ use unleashed_assets::SmokeLook;
 
 /// The most puffs alive at once; emitters skip spawning beyond it.
 pub const MAX_PUFFS: usize = 4096;
+/// Ticks per `frequency` puffs of a smoke source, as the game does it (see `game.rs`).
+pub const SMOKE_CYCLE_TICKS: f64 = 106.0;
 /// The most ticks one `advance_to` simulates.
 const MAX_CATCH_UP: u64 = 300;
 
@@ -526,6 +528,19 @@ mod tests {
         // 0.02 a tick for the 89 ticks after its birth.
         let want = 0.02 * 89.0;
         assert!((out[0].pos[0] - want).abs() < 1e-6, "x {} want {want}", out[0].pos[0]);
+    }
+
+    #[test]
+    fn game_rate_is_frequency_per_106_ticks() {
+        // Measured in the game: a steel furnace (frequency 10) puffs every 10.6 ticks.
+        let mut looks = looks();
+        looks.get_mut("s").unwrap().duration = 2000;
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, &[], &looks);
+        let mut e = emitter(1, 10.0);
+        e.cycle_ticks = SMOKE_CYCLE_TICKS;
+        smoke.advance_to(212, &[e], &looks);
+        assert!((19..=21).contains(&smoke.len()), "{}", smoke.len());
     }
 
     #[test]
