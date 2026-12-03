@@ -1071,6 +1071,7 @@ mod tests {
             additive: false,
             runtime_tint: false,
             leaves: false,
+            render_layer: None,
             anim: None,
         };
         InserterArm {
