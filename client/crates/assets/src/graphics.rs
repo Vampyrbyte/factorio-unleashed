@@ -93,6 +93,9 @@ pub struct Selector {
     pub frame: u32,
     /// Transport belts: which piece (from the neighbours).
     pub belt: BeltShape,
+    /// Pictures with many directions (a radar's 64): the orientation in 1/65536 turns, used instead
+    /// of `dir16` when set.
+    pub orientation: Option<u16>,
 }
 
 /// A transport belt piece, as its neighbours make it.
@@ -168,6 +171,8 @@ pub struct EntityGraphics {
     pub lamp: Option<crate::lighting::LampGraphics>,
     /// Machines: what their state changes (see `GraphicsDb::from_dump`).
     pub working: Option<Arc<crate::machines::WorkingGraphics>>,
+    /// Radars: turns per tick of the dish while working.
+    pub rotation_speed: Option<f32>,
 }
 
 /// An inserter's arm pictures (one layer each, shadows apart) and where its hand rests.
@@ -370,6 +375,7 @@ impl EntityGraphics {
                 .flatten();
             let belt_frame_count = if kind == "transport-belt" { frame_count(source).max(1) } else { 1 };
             let inserter = (kind == "inserter").then(|| InserterArm::from_prototype(proto)).flatten();
+            let rotation_speed = (kind == "radar").then(|| num(proto, "rotation_speed")).flatten().map(|s| s as f32);
             let visualisations = proto
                 .get("graphics_set")
                 .and_then(|g| g.get("working_visualisations"))
@@ -390,6 +396,7 @@ impl EntityGraphics {
                 parts,
                 lamp: None,
                 working: None,
+                rotation_speed,
             };
             let mut probe = Vec::new();
             if g.resolve(Selector::default(), &mut probe) && probe.iter().any(|l| l.kind != LayerKind::Light) {
@@ -510,7 +517,10 @@ pub(crate) fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
                 let base = match num(v, "direction_count") {
                     Some(n) if n > 1.0 => {
                         let n = n as u32;
-                        let d = ((sel.dir16 as f32 / 16.0 * n as f32).round() as u32) % n;
+                        let d = match sel.orientation {
+                            Some(o) => ((o as f64 / 65536.0 * n as f64).round() as u32) % n,
+                            None => ((sel.dir16 as f32 / 16.0 * n as f32).round() as u32) % n,
+                        };
                         d * frame_count(v).max(1)
                     }
                     _ => 0,
@@ -999,5 +1009,13 @@ mod tests {
         let arm = EntityGraphics::from_prototype(&v).and_then(|g| g.inserter).expect("an inserter arm");
         assert_eq!(arm.rotation_speed, 0.01);
         assert_eq!(arm.extension_speed, 0.03);
+    }
+
+    #[test]
+    fn orientation_picks_the_direction_of_a_many_direction_leaf() {
+        // 64 directions, 8 to a line: a quarter turn (index 16) is the third line's first picture.
+        let v = json!({"filename":"r.png","width":10,"height":10,"direction_count":64,"line_length":8});
+        let out = resolve_all(&v, Selector { orientation: Some(16384), ..Default::default() });
+        assert_eq!((out[0].rect.x, out[0].rect.y), (0, 20));
     }
 }
