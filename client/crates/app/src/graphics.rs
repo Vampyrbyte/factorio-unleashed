@@ -456,14 +456,17 @@ impl Graphics {
         if !self.is_ready(rect) {
             self.request(&layer.rect);
         }
-        let kept = last.and_then(|k| self.last_drawn.get(&k)).cloned();
-        let Some(chosen) = pick_rect(rect, &layer.rect, kept.as_ref(), |r| self.is_ready(r)).cloned() else {
+        let kept = last.and_then(|k| self.last_drawn.get(&k));
+        let Some(chosen) = pick_rect(rect, &layer.rect, kept, |r| self.is_ready(r)).cloned() else {
             return false;
         };
         let pushed = self.push_layer(&chosen, centre, size, 0.0, tint, key, out);
         if pushed {
             mark_additive(layer, out);
-            if let Some(k) = last {
+            // Stored only when it changed: most layers draw the same picture frame after frame.
+            if let Some(k) = last
+                && self.last_drawn.get(&k) != Some(&chosen)
+            {
                 if self.last_drawn.len() > LAST_DRAWN_LIMIT {
                     self.last_drawn.clear();
                 }
@@ -898,8 +901,6 @@ impl Graphics {
 /// Wires shorter than this (tiles) are small-pole wires.
 const SHORT_WIRE: f64 = 8.0;
 
-/// Marks the sprite pushed last to `out` as additive when `layer` is one (`blend_mode: additive`).
-/// Only sprites with no pass flags of their own (not shadows or lights) are marked.
 /// The picture to draw for a layer: `now` when it's ready, else `fallback` (its first frame) when
 /// that is, else `last` (the one drawn before for this layer) when that is. None when nothing is
 /// ready.
@@ -918,6 +919,8 @@ fn pick_rect<'a>(
     last.filter(|r| ready(r))
 }
 
+/// Marks the sprite pushed last to `out` as additive when `layer` is one (`blend_mode: additive`).
+/// Only sprites with no pass flags of their own (not shadows or lights) are marked.
 fn mark_additive(layer: &Layer, out: &mut [(SortKey, SpriteInstance)]) {
     if !layer.additive {
         return;
