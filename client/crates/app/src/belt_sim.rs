@@ -150,6 +150,9 @@ pub struct BeltSim {
     crossed: HashMap<u64, (u64, u8, u8, u64)>,
     /// The tick the toggle of a splitter side was last put right by what the game showed.
     learned: HashMap<(u64, u8), u64>,
+    /// The client's own latest moves of each item: item uid → (the lane key it last put the item on,
+    /// or `TAKEN`, and the tick it did so). A read applied late keeps these moves (see `apply_read`).
+    moved: HashMap<u64, (i64, u64)>,
 }
 
 /// Where an item goes onto a splitter's output lane (128 long), counted from the lane's exit like
@@ -160,6 +163,9 @@ const SPLIT_ENTRY: i32 = 69;
 
 /// How many ticks a hint is kept for an item that does not cross in time.
 const HINT_AGE: u64 = 600;
+
+/// The lane key `BeltSim::moved` records for an item an inserter took off the belts.
+const TAKEN: i64 = -1;
 
 impl BeltSim {
     /// The tick the lanes are for, or None before any message.
@@ -237,6 +243,7 @@ impl BeltSim {
         if let Some(lane) = self.lanes.get_mut(&key) {
             lane.items.retain(|found| found.uid != uid);
         }
+        self.moved.insert(uid, (TAKEN, self.tick.unwrap_or(0)));
         true
     }
 
@@ -252,6 +259,7 @@ impl BeltSim {
         };
         let at = lane.items.partition_point(|other| other.pos < pos);
         self.insert_item(key, at, SimItem { uid, item, pos, stack, prev: pos });
+        self.moved.insert(uid, (key, self.tick.unwrap_or(0)));
     }
 
     /// The lane's items as the bridge read them on `tick`: (uid, item, pos, stack), front first.
@@ -357,6 +365,7 @@ impl BeltSim {
         }
         self.hinted.retain(|_, (_, at)| *at + HINT_AGE >= tick);
         self.crossed.retain(|_, (.., at)| *at + HINT_AGE >= tick);
+        self.moved.retain(|_, (_, at)| *at + MAX_CATCH_UP >= tick);
     }
 
     /// Lanes to re-read (`bre`), emptied.
@@ -401,11 +410,28 @@ impl BeltSim {
 
     /// Sets a lane's items as read, then simulates the lane `steps` ticks on (moving only).
     /// A lane leading out stops its items at its first one.
+    /// A read applied `steps` ticks late keeps the client's moves since its tick: an item the client
+    /// moved off the lane, or took, after that tick is not put back, and an item it put on this lane
+    /// after that tick stays where it is. Everything else is the read's.
     fn apply_read(&mut self, key: i64, mut items: Vec<SimItem>, steps: u64) {
         let Some(lane) = self.lanes.get(&key) else {
             return;
         };
         items.sort_by_key(|item| item.pos);
+        let read_tick = self.tick.unwrap_or(0).saturating_sub(steps);
+        let mut kept = Vec::new();
+        if steps > 0 {
+            items.retain(|item| !self.moved.get(&item.uid).is_some_and(|&(_, at)| at > read_tick));
+            kept = lane
+                .items
+                .iter()
+                .copied()
+                .filter(|item| {
+                    self.moved.get(&item.uid).is_some_and(|&(k, at)| k == key && at > read_tick)
+                        && !items.iter().any(|read| read.uid == item.uid)
+                })
+                .collect();
+        }
         // An item that a splitter input still lists has already crossed to an output (the read is
         // older than the crossing, or on the same tick): it stays on that output, so a resync of the
         // input doesn't send it back across, possibly onto the other output.
@@ -440,6 +466,10 @@ impl BeltSim {
         }
         for _ in 0..steps {
             move_lane(lane);
+        }
+        for item in kept {
+            let at = self.lanes.get(&key).map_or(0, |lane| lane.items.partition_point(|other| other.pos < item.pos));
+            self.insert_item(key, at, item);
         }
     }
 
@@ -609,6 +639,7 @@ impl BeltSim {
             let at = target.items.len();
             let pos = split_entry(front.prev, target.shape.length);
             self.insert_item(out, at, SimItem { pos, prev: pos, ..item });
+            self.moved.insert(item.uid, (out, self.tick.unwrap_or(0)));
         }
         if hinted.is_some() {
             self.hinted.remove(&front.uid);
@@ -704,6 +735,7 @@ impl BeltSim {
                     // The item carries on along the new lane with what it had left of this tick's
                     // step: item positions on joined belts go on as one, as the game's do.
                     self.insert_item(k, at, SimItem { pos, prev: pos, ..item });
+                    self.moved.insert(item.uid, (k, self.tick.unwrap_or(0)));
                 }
                 Join::Side(k, p) => {
                     let clear = self
@@ -718,6 +750,7 @@ impl BeltSim {
                     };
                     let at = self.lanes.get(&k).map_or(0, |target| target.items.partition_point(|other| other.pos < p));
                     self.insert_item(k, at, SimItem { pos: p, prev: p, ..item });
+                    self.moved.insert(item.uid, (k, self.tick.unwrap_or(0)));
                 }
                 // Splitter inputs were handled first (see `hand_on_splitters`).
                 Join::Split { .. } => continue,
@@ -2100,5 +2133,92 @@ mod tests {
         feed(&mut sim, 89, 1, 8);
         assert_eq!(uids(&sim, 91), vec![1]);
         assert!(uids(&sim, 89).is_empty());
+    }
+
+    /// Lanes 9 and 17 joined end to end, with an item on lane 9 at `pos` that hands on to lane 17
+    /// at tick 5.
+    fn hand_on_at_tick_five() -> BeltSim {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(east(2, 1, 256, 0));
+        sim.set_items(9, 0, &[(1, 5, 40, 1)]);
+        sim.advance_to(5);
+        sim.check_index();
+        assert_eq!(sim.where_uid.get(&1), Some(&17));
+        sim
+    }
+
+    #[test]
+    fn late_read_keeps_an_item_handed_on_after_its_tick() {
+        let mut sim = hand_on_at_tick_five();
+        let before = pos_on(&sim, 17, 1);
+        // Read on tick 3, applied at tick 5: the item isn't in it, but it was handed on after tick 3.
+        sim.set_items(17, 3, &[]);
+        sim.check_index();
+        assert_eq!(pos_on(&sim, 17, 1), before);
+        assert_eq!(uids(&sim, 17), vec![1]);
+    }
+
+    #[test]
+    fn late_read_does_not_pull_back_an_item_handed_on_after_its_tick() {
+        let mut sim = hand_on_at_tick_five();
+        // Lane 9 as it was on tick 3: the item was still on it.
+        sim.set_items(9, 3, &[(1, 5, 16, 1)]);
+        sim.check_index();
+        assert!(uids(&sim, 9).is_empty());
+        assert_eq!(uids(&sim, 17), vec![1]);
+    }
+
+    #[test]
+    fn late_read_does_not_put_back_a_taken_item() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, -1));
+        // The item stops at the lane's front, pos 100, which is tile x 0.609.
+        sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.advance_to(5);
+        assert!(sim.take_item(1, 5, [156.0 / 256.0, 0.5]));
+        sim.check_index();
+        sim.set_items(9, 3, &[(1, 5, 100, 1)]);
+        sim.check_index();
+        assert!(uids(&sim, 9).is_empty());
+        assert!(!sim.where_uid.contains_key(&1));
+    }
+
+    #[test]
+    fn late_read_keeps_a_put_item() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, -1));
+        sim.set_items(9, 0, &[]);
+        sim.advance_to(5);
+        sim.put_item(9, 100, 2, 6, 2);
+        sim.check_index();
+        sim.set_items(9, 3, &[]);
+        sim.check_index();
+        assert_eq!(uids(&sim, 9), vec![2]);
+        assert_eq!(pos_on(&sim, 9, 2), Some(100));
+    }
+
+    #[test]
+    fn read_after_the_move_still_decides() {
+        let mut sim = hand_on_at_tick_five();
+        // A read of lane 17 on tick 6, newer than the hand-on, says the item is gone.
+        sim.set_items(17, 6, &[]);
+        sim.advance_to(6);
+        sim.check_index();
+        assert!(uids(&sim, 17).is_empty());
+    }
+
+    #[test]
+    fn moves_are_forgotten_after_the_catch_up() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, -1));
+        sim.set_items(9, 0, &[]);
+        sim.advance_to(5);
+        sim.put_item(9, 100, 2, 6, 2);
+        sim.advance_to(5 + MAX_CATCH_UP);
+        assert!(sim.moved.contains_key(&2));
+        sim.advance_to(5 + MAX_CATCH_UP + 1);
+        assert!(!sim.moved.contains_key(&2));
+        sim.check_index();
     }
 }
