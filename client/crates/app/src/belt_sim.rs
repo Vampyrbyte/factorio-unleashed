@@ -105,6 +105,9 @@ struct Lane {
     held: bool,
     /// Where the front item goes at the exit, worked out from the lanes around it.
     join: Option<Join>,
+    /// Follows another lane in a chain (see `BeltSim::chains`): its items move with that chain, so
+    /// `hand_on` leaves its `Join::Back` alone.
+    follows: bool,
     /// Summaries of recent ticks, for drift checks: the tick, the summary, and the front and back
     /// items' ids (0 when empty).
     history: VecDeque<(u64, Summary, u64, u64)>,
@@ -128,12 +131,17 @@ pub struct BeltSim {
     lanes: HashMap<i64, Lane>,
     /// Lane keys in order (rebuilt when lanes come or go): the order lanes are stepped in.
     order: Vec<i64>,
+    /// Each chain's lane keys, head first: the head is the most downstream lane; each next one feeds
+    /// the one before by a `Join::Back`. Every lane is in one chain. Rebuilt with the joins.
+    chains: Vec<Vec<i64>>,
     /// The tick the lanes' state is for; None before anything is known.
     tick: Option<u64>,
     /// Messages for ticks ahead of `tick`.
     pending: BTreeMap<u64, Vec<Pending>>,
     /// Set when lanes come or go or change shape, so the joins are worked out again.
     joins_dirty: bool,
+    /// Set when a lane is switched on or off: the chains are worked out again, the joins are not.
+    chains_dirty: bool,
     /// Lanes asked to be read again (`bre`), until taken.
     rereads: BTreeSet<i64>,
     /// Belt units switched off (`of`), applied to lanes that come later too.
@@ -193,6 +201,7 @@ impl BeltSim {
                     off,
                     held: false,
                     join: None,
+                    follows: false,
                     history: VecDeque::new(),
                 },
             );
@@ -302,6 +311,7 @@ impl BeltSim {
                 lane.off = off;
             }
         }
+        self.chains_dirty = true;
     }
 
     /// A drift check (`pc`): asks for a re-read when it disagrees with the simulation at `tick`.
@@ -358,6 +368,8 @@ impl BeltSim {
         self.pending = self.pending.split_off(&(now + 1));
         if self.joins_dirty {
             self.compute_joins();
+        } else if self.chains_dirty {
+            self.build_chains();
         }
         for t in now + 1..=tick {
             self.tick = Some(t);
@@ -556,9 +568,11 @@ impl BeltSim {
 
     /// Simulates one tick: moves, hands on, applies the messages for it, then records summaries.
     fn step(&mut self, t: u64) {
-        for lane in self.lanes.values_mut() {
-            move_lane(lane);
+        let chains = std::mem::take(&mut self.chains);
+        for chain in &chains {
+            self.move_chain(chain);
         }
+        self.chains = chains;
         self.hand_on();
         let due = self.pending.remove(&t).unwrap_or_default();
         let mut checks = Vec::new();
@@ -654,7 +668,8 @@ impl BeltSim {
         if let Some(target) = self.lanes.get(&out) {
             let at = target.items.len();
             let pos = split_entry(front.prev, target.shape.length);
-            self.insert_item(out, at, SimItem { pos, prev: pos, ..item });
+            let prev = (pos + target.shape.step).min(target.shape.length);
+            self.insert_item(out, at, SimItem { pos, prev, ..item });
             self.moved.insert(item.uid, (out, self.tick.unwrap_or(0)));
         }
         if hinted.is_some() {
@@ -721,6 +736,10 @@ impl BeltSim {
             let Some(join) = lane.join else {
                 continue;
             };
+            // A lane that follows another moves with its chain (see `move_chain`).
+            if lane.follows && matches!(join, Join::Back(_)) {
+                continue;
+            }
             let Some(front) = lane.items.first().copied() else {
                 continue;
             };
@@ -733,6 +752,11 @@ impl BeltSim {
                         continue;
                     };
                     let (length, step) = (target.shape.length, target.shape.step);
+                    // An item that landed exactly on the exit this tick stays there for it, and
+                    // hands on next tick, as the game's does.
+                    if lane.shape.step > 0 && front.prev == lane.shape.step {
+                        continue;
+                    }
                     // What was left of the source's step, in the target's step (a full step when the
                     // item waited at the exit).
                     let left = if lane.shape.step > 0 {
@@ -750,7 +774,7 @@ impl BeltSim {
                     };
                     // The item carries on along the new lane with what it had left of this tick's
                     // step: item positions on joined belts go on as one, as the game's do.
-                    self.insert_item(k, at, SimItem { pos, prev: pos, ..item });
+                    self.insert_item(k, at, SimItem { pos, prev: (pos + step).min(length), ..item });
                     self.moved.insert(item.uid, (k, self.tick.unwrap_or(0)));
                 }
                 Join::Side(k, p) => {
@@ -844,6 +868,137 @@ impl BeltSim {
             }
         }
         self.joins_dirty = false;
+        self.build_chains();
+    }
+
+    /// Works out the chains from the joins (see `chains`). A lane `b` follows `a` when `b` joins
+    /// back into `a`, they have the same step, neither is off, and `b` is the smallest-keyed lane
+    /// to do so. A ring has no head: it is cut at the first of its lanes reached (in key order, once
+    /// the heads' chains are walked), which is not always its smallest key.
+    fn build_chains(&mut self) {
+        let mut follower: HashMap<i64, i64> = HashMap::new();
+        for &key in &self.order {
+            let lane = &self.lanes[&key];
+            let Some(Join::Back(a)) = lane.join else {
+                continue;
+            };
+            let Some(target) = self.lanes.get(&a) else {
+                continue;
+            };
+            if lane.off || target.off || lane.shape.step != target.shape.step || a == key {
+                continue;
+            }
+            follower.entry(a).or_insert(key);
+        }
+        let followers: BTreeSet<i64> = follower.values().copied().collect();
+        let mut chains: Vec<Vec<i64>> = Vec::new();
+        let mut seen: BTreeSet<i64> = BTreeSet::new();
+        let mut starts: Vec<i64> = self.order.iter().copied().filter(|key| !followers.contains(key)).collect();
+        // Lanes of a ring come after the heads, smallest key first.
+        let mut pass = 0;
+        loop {
+            for &head in &starts {
+                if seen.contains(&head) {
+                    continue;
+                }
+                let mut chain = vec![head];
+                seen.insert(head);
+                while let Some(&next) = follower.get(chain.last().unwrap()) {
+                    if !seen.insert(next) {
+                        break;
+                    }
+                    chain.push(next);
+                }
+                chains.push(chain);
+            }
+            if pass > 0 {
+                break;
+            }
+            starts = self.order.iter().copied().filter(|key| !seen.contains(key)).collect();
+            if starts.is_empty() {
+                break;
+            }
+            // Each ring's smallest key is first in `starts`; the walk marks the rest of its ring.
+            pass += 1;
+        }
+        let heads: BTreeSet<i64> = chains.iter().map(|chain| chain[0]).collect();
+        for (&key, lane) in self.lanes.iter_mut() {
+            lane.follows = !heads.contains(&key);
+        }
+        self.chains = chains;
+        self.chains_dirty = false;
+    }
+
+    /// Moves one chain's items a tick, as one run of positions along its lanes. An item moves at the
+    /// chain's step but stops a gap behind the item in front (the head's front item stops at the
+    /// head's front limit). An item that moves past its lane's exit goes onto the lane ahead.
+    fn move_chain(&mut self, chain: &[i64]) {
+        let Some(head) = self.lanes.get(&chain[0]) else {
+            return;
+        };
+        if head.off {
+            return;
+        }
+        let step = head.shape.step;
+        let mut limit = head.front_limit;
+        let mut offsets = Vec::with_capacity(chain.len());
+        let mut length_sum = 0;
+        for key in chain {
+            offsets.push(length_sum);
+            length_sum += self.lanes[key].shape.length;
+        }
+        // (lane index, item index, new lane index, new pos) of items that change lane.
+        let mut crossers: Vec<(usize, usize, usize, i32)> = Vec::new();
+        for (li, key) in chain.iter().enumerate() {
+            let Some(lane) = self.lanes.get_mut(key) else {
+                continue;
+            };
+            for (i, item) in lane.items.iter_mut().enumerate() {
+                item.prev = item.pos;
+                let c = offsets[li] + item.pos;
+                let new = (c - step).max(limit);
+                if new < c {
+                    let to = offsets.partition_point(|&offset| offset <= new).saturating_sub(1);
+                    if to == li {
+                        item.pos = new - offsets[li];
+                    } else {
+                        crossers.push((li, i, to, new - offsets[to]));
+                    }
+                    limit = new + GAP;
+                } else {
+                    limit = c + GAP;
+                }
+            }
+        }
+        if crossers.is_empty() {
+            return;
+        }
+        let tick = self.tick.unwrap_or(0);
+        let mut arrivals = Vec::with_capacity(crossers.len());
+        for &(li, i, to, pos) in &crossers {
+            let item = self.lanes[&chain[li]].items[i];
+            let length = self.lanes[&chain[to]].shape.length;
+            arrivals.push((to, SimItem { pos, prev: (pos + step).min(length), ..item }));
+        }
+        for (li, key) in chain.iter().enumerate() {
+            let gone: Vec<usize> = crossers.iter().filter(|c| c.0 == li).map(|c| c.1).collect();
+            if gone.is_empty() {
+                continue;
+            }
+            let mut index = 0;
+            if let Some(lane) = self.lanes.get_mut(key) {
+                lane.items.retain(|_| {
+                    index += 1;
+                    !gone.contains(&(index - 1))
+                });
+            }
+        }
+        for (to, item) in arrivals {
+            let key = chain[to];
+            let at = self.lanes[&key].items.partition_point(|other| other.pos < item.pos);
+            self.insert_item(key, at, item);
+            self.moved.insert(item.uid, (key, tick));
+        }
     }
 
     /// The join of one lane: the lane it feeds, or the one it side-loads onto. Only the lanes in
@@ -2157,7 +2312,7 @@ mod tests {
         let mut sim = BeltSim::default();
         sim.set_shape(east(1, 1, 0, 0));
         sim.set_shape(east(2, 1, 256, 0));
-        sim.set_items(9, 0, &[(1, 5, 40, 1)]);
+        sim.set_items(9, 0, &[(1, 5, 32, 1)]);
         sim.advance_to(5);
         sim.check_index();
         assert_eq!(sim.where_uid.get(&1), Some(&17));
@@ -2179,7 +2334,7 @@ mod tests {
     fn late_read_does_not_pull_back_an_item_handed_on_after_its_tick() {
         let mut sim = hand_on_at_tick_five();
         // Lane 9 as it was on tick 3: the item was still on it.
-        sim.set_items(9, 3, &[(1, 5, 16, 1)]);
+        sim.set_items(9, 3, &[(1, 5, 8, 1)]);
         sim.check_index();
         assert!(uids(&sim, 9).is_empty());
         assert_eq!(uids(&sim, 17), vec![1]);
@@ -2269,5 +2424,166 @@ mod tests {
         feed(&mut sim, 81, 2, 5);
         assert_eq!(uids(&sim, 85), vec![2]);
         sim.check_index();
+    }
+
+    /// Three lanes east of each other, 9 feeding 17 feeding 25 (the head), each of length 256 and the
+    /// given step. The head leads nowhere, so its front stops at 0.
+    fn three_chain(step: i32) -> BeltSim {
+        let mut sim = BeltSim::default();
+        sim.set_shape(LaneShape { step, ..east(1, 1, 0, 0) });
+        sim.set_shape(LaneShape { step, ..east(2, 1, 256, 0) });
+        sim.set_shape(LaneShape { step, ..east(3, 1, 512, 0) });
+        sim
+    }
+
+    /// The chain coordinates of every item on lanes `keys` (head first, 256 long each), front first.
+    fn chain_cs(sim: &BeltSim, keys: &[i64]) -> Vec<i32> {
+        let mut out = Vec::new();
+        for (i, &key) in keys.iter().enumerate() {
+            out.extend(positions(sim, key).iter().map(|pos| pos + 256 * i as i32));
+        }
+        out
+    }
+
+    #[test]
+    fn chains_run_head_first() {
+        let mut sim = three_chain(8);
+        sim.advance_to(0);
+        sim.advance_to(1);
+        assert_eq!(sim.chains, vec![vec![25, 17, 9]]);
+    }
+
+    #[test]
+    fn a_moving_chain_keeps_its_gaps_across_belt_ends() {
+        let mut sim = three_chain(2);
+        // Chain coordinates 200, 264, ..., 520: 64 apart over the two boundaries.
+        sim.set_items(25, 0, &[(1, 5, 200, 1)]);
+        sim.set_items(17, 0, &[(2, 5, 8, 1), (3, 5, 72, 1), (4, 5, 136, 1), (5, 5, 200, 1)]);
+        sim.set_items(9, 0, &[(6, 5, 8, 1)]);
+        sim.check_index();
+        let before = chain_cs(&sim, &[25, 17, 9]);
+        assert_eq!(before, vec![200, 264, 328, 392, 456, 520]);
+        for t in 1..=40 {
+            sim.advance_to(t);
+            sim.check_index();
+            let cs = chain_cs(&sim, &[25, 17, 9]);
+            assert!(cs.windows(2).all(|w| w[1] - w[0] == 64), "gaps changed at tick {t}: {cs:?}");
+        }
+        let after = chain_cs(&sim, &[25, 17, 9]);
+        assert_eq!(after, before.iter().map(|c| c - 80).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_queue_closes_up_across_a_belt_end() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(2, 1, 256, -1));
+        sim.set_shape(east(1, 1, 0, 0));
+        // The head's two items sit at its wall; one more is 100 into the lane behind.
+        sim.set_items(17, 0, &[(1, 5, 0, 1), (2, 5, GAP, 1)]);
+        sim.set_items(9, 0, &[(3, 5, 100, 1)]);
+        sim.check_index();
+        let c_of = |sim: &BeltSim| {
+            let on9 = sim.lane_items(9).unwrap().first().map(|item| item.pos + 256);
+            on9.unwrap_or_else(|| sim.lane_items(17).unwrap()[2].pos)
+        };
+        let mut c = c_of(&sim);
+        for t in 1..=40 {
+            sim.advance_to(t);
+            sim.check_index();
+            let now = c_of(&sim);
+            if c - 2 * GAP > 8 {
+                assert_eq!(c - now, 8, "stood still at tick {t}, {c} from the wall");
+            }
+            c = now;
+        }
+        assert_eq!(c, 2 * GAP);
+    }
+
+    #[test]
+    fn an_item_crossing_a_belt_end_is_drawn_moving() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(2, 1, 256, 0));
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_items(9, 0, &[(1, 5, 3, 1)]);
+        sim.advance_to(1);
+        sim.check_index();
+        let item = sim.lane_items(17).unwrap()[0];
+        assert_eq!((item.pos, item.prev), (251, 256));
+        // Drawn from 259 on the old lane (pos + step), clamped to this lane's length of 256; a short lane clamps lower.
+        let mut sim = BeltSim::default();
+        sim.set_shape(LaneShape { length: 4, ..east(2, 1, 256, 0) });
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_items(9, 0, &[(1, 5, 0, 1)]);
+        sim.advance_to(1);
+        let item = sim.lane_items(17).unwrap()[0];
+        assert_eq!((item.pos, item.prev), (0, 4));
+    }
+
+    #[test]
+    fn a_loop_is_cut_and_still_moves() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 17));
+        sim.set_shape(east(2, 1, 256, 25));
+        sim.set_shape(east(3, 1, 512, 33));
+        sim.set_shape(east(4, 1, 768, 9));
+        sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.advance_to(1);
+        // Cut at the smallest key, which heads the one chain.
+        assert_eq!(sim.chains, vec![vec![9, 33, 25, 17]]);
+        sim.advance_to(100);
+        sim.check_index();
+        // 800 along the ring: 100 to lane 9's exit, then 256 each over lanes 17 and 25, and 188 on 33.
+        assert_eq!(sim.where_uid.get(&1), Some(&33));
+        assert_eq!(positions(&sim, 33), vec![256 - 188]);
+    }
+
+    #[test]
+    fn lanes_of_different_speeds_are_separate_chains() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(LaneShape { step: 16, ..east(2, 1, 256, 0) });
+        sim.advance_to(0);
+        sim.advance_to(1);
+        assert_eq!(sim.chains, vec![vec![9], vec![17]]);
+    }
+
+    #[test]
+    fn an_off_lane_ends_a_chain() {
+        let mut sim = three_chain(8);
+        sim.set_off(2, true);
+        sim.advance_to(0);
+        sim.advance_to(1);
+        assert_eq!(sim.chains, vec![vec![9], vec![17], vec![25]]);
+        sim.set_items(17, 1, &[(1, 5, 100, 1)]);
+        sim.advance_to(5);
+        sim.check_index();
+        assert_eq!(positions(&sim, 17), vec![100]);
+    }
+
+    #[test]
+    fn switching_a_lane_off_rebuilds_the_chains_but_not_the_joins() {
+        let mut sim = three_chain(8);
+        sim.advance_to(0);
+        sim.advance_to(1);
+        sim.set_off(2, true);
+        assert!(!sim.joins_dirty);
+        assert!(sim.chains_dirty);
+        sim.advance_to(2);
+        assert!(!sim.chains_dirty);
+        assert_eq!(sim.chains.len(), 3);
+    }
+
+    #[test]
+    fn a_head_keeps_an_item_that_landed_on_its_exit_for_a_tick() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(LaneShape { step: 16, ..east(2, 1, 256, 0) });
+        sim.set_items(9, 0, &[(1, 5, 8, 1)]);
+        sim.advance_to(1);
+        sim.check_index();
+        assert_eq!(positions(&sim, 9), vec![0]);
+        sim.advance_to(2);
+        sim.check_index();
+        assert_eq!(positions(&sim, 17), vec![256 - 16]);
     }
 }
