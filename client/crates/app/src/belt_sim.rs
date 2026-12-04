@@ -145,7 +145,17 @@ pub struct BeltSim {
     /// The lane each item is on: item uid → lane key. Kept up to date wherever items come, move or
     /// go, so an item is on one lane only (see `check_index`).
     where_uid: HashMap<u64, i64>,
+    /// Items the toggle sent across a splitter: item uid → (unit, side, half, tick). What the game
+    /// later shows of such an item says whether the toggle was in step with the game's.
+    crossed: HashMap<u64, (u64, u8, u8, u64)>,
+    /// The tick the toggle of a splitter side was last put right by what the game showed.
+    learned: HashMap<(u64, u8), u64>,
 }
+
+/// How far an item has gone along a splitter's output lane when it first shows there, past the end
+/// of its input: the game puts it about a quarter of a tile in (measured: its output position the
+/// tick it crosses is its input position the tick before, plus 69 of 1/256 tile).
+const SPLIT_ENTRY: i32 = 69;
 
 /// How many ticks a hint is kept for an item that does not cross in time.
 const HINT_AGE: u64 = 600;
@@ -308,6 +318,7 @@ impl BeltSim {
     pub fn hint(&mut self, _unit: u64, _side: u8, tick: u64, out: [u64; 2]) {
         for (half, uid) in out.into_iter().enumerate() {
             if uid != 0 {
+                self.learn_half(uid, half as u8);
                 self.hinted.insert(uid, (half as u8, tick));
             }
         }
@@ -344,6 +355,7 @@ impl BeltSim {
             self.step(t);
         }
         self.hinted.retain(|_, (_, at)| *at + HINT_AGE >= tick);
+        self.crossed.retain(|_, (.., at)| *at + HINT_AGE >= tick);
     }
 
     /// Lanes to re-read (`bre`), emptied.
@@ -402,8 +414,16 @@ impl BeltSim {
         // The read is the game's truth at its tick: the lane's old items are gone from it, and each
         // item it lists leaves any other lane it is on.
         let before: Vec<u64> = lane.items.iter().map(|item| item.uid).collect();
+        let kind = lane.shape.kind;
         for uid in before {
             self.unrecord(key, uid);
+        }
+        // An item read on a splitter's output shows which output the game sent it to.
+        if kind == 6 && line_of(key) >= 5 {
+            let half = ((line_of(key) - 5) / 2) as u8;
+            for item in &items {
+                self.learn_half(item.uid, half);
+            }
         }
         for item in &items {
             self.remove_elsewhere(key, item.uid);
@@ -585,14 +605,34 @@ impl BeltSim {
         };
         if let Some(target) = self.lanes.get(&out) {
             let (length, at) = (target.shape.length, target.items.len());
-            self.insert_item(out, at, SimItem { pos: length, prev: length, ..item });
+            let pos = (front.prev + SPLIT_ENTRY).min(length);
+            self.insert_item(out, at, SimItem { pos, prev: pos, ..item });
         }
         if hinted.is_some() {
             self.hinted.remove(&front.uid);
         }
-        if hinted.is_none() && filter == 0 && out_priority == 0 {
+        if filter == 0 && out_priority == 0 {
             self.toggle.insert((unit, side), 1 - half);
+            if !lane_split {
+                self.crossed.insert(front.uid, (unit, side, half, self.tick.unwrap_or(0)));
+            }
         }
+    }
+
+    /// Item `uid` was seen on output `half` of its splitter side (a hint or a read). The game
+    /// alternates a side's items between the outputs, but where it starts is not known: when an item
+    /// that the toggle sent the other way shows up, the toggle was out of step, so it is turned
+    /// around for the items to come. Items sent before the last turning say nothing new.
+    fn learn_half(&mut self, uid: u64, half: u8) {
+        let Some(&(unit, side, chosen, tick)) = self.crossed.get(&uid) else {
+            return;
+        };
+        if chosen == half || self.learned.get(&(unit, side)).is_some_and(|&at| tick <= at) {
+            return;
+        }
+        let toggle = self.toggle.get(&(unit, side)).copied().unwrap_or(0);
+        self.toggle.insert((unit, side), 1 - toggle);
+        self.learned.insert((unit, side), self.tick.unwrap_or(tick));
     }
 
     /// Whether item `uid` is on a splitter's output lane (kind 6).
@@ -1525,9 +1565,12 @@ mod tests {
     #[test]
     fn output_priority_sends_to_the_left_until_it_is_full() {
         let mut sim = splitter(3);
-        feed(&mut sim, 81, 1, 5);
-        // The item just put on 85 is still past the gap at its back, so the next one goes right.
-        feed(&mut sim, 81, 2, 5);
+        // Two items at the exits on the same tick: the first goes left and goes in at `SPLIT_ENTRY`,
+        // still past the gap (64) at the back of 85, so the second goes right.
+        sim.set_items(81, 0, &[(1, 5, 0, 1)]);
+        sim.set_items(83, 0, &[(2, 5, 0, 1)]);
+        sim.advance_to(1);
+        sim.check_index();
         assert_eq!(uids(&sim, 85), vec![1]);
         assert_eq!(uids(&sim, 87), vec![2]);
         // Once 85's back item has run to its exit, it has room again.
@@ -1806,6 +1849,71 @@ mod tests {
         // Both items reached the exit of their own output and stopped there.
         assert_eq!(pos_on(&sim, 85, 1), Some(0));
         assert_eq!(pos_on(&sim, 87, 2), Some(0));
+    }
+
+    #[test]
+    fn item_goes_onto_the_output_a_quarter_of_a_tile_in() {
+        let mut sim = splitter(0);
+        // The item was 4 from the exit a tick ago, so it crosses with 4 to spare.
+        sim.set_items(81, 0, &[(1, 5, 4, 1)]);
+        sim.advance_to(1);
+        sim.check_index();
+        assert_eq!(pos_on(&sim, 85, 1), Some(4 + SPLIT_ENTRY));
+        // An item that waited at the exit goes in at the entry itself.
+        feed(&mut sim, 83, 2, 5);
+        assert_eq!(pos_on(&sim, 87, 2), Some(SPLIT_ENTRY));
+    }
+
+    #[test]
+    fn hint_for_an_item_the_toggle_sent_the_other_way_turns_the_toggle() {
+        let mut sim = splitter(0);
+        feed(&mut sim, 81, 1, 5);
+        assert_eq!(uids(&sim, 85), vec![1]);
+        // The game had item 1 on the right output: the toggle was out of step.
+        sim.hint(10, 0, sim.tick().unwrap(), [0, 1]);
+        sim.advance_to(sim.tick().unwrap() + 10);
+        feed(&mut sim, 81, 2, 5);
+        // (Item 1 itself stays where it was put: only a read moves it.)
+        assert_eq!(uids(&sim, 85), vec![1, 2]);
+        assert!(uids(&sim, 87).is_empty());
+    }
+
+    #[test]
+    fn hint_in_step_with_the_toggle_leaves_it() {
+        let mut sim = splitter(0);
+        feed(&mut sim, 81, 1, 5);
+        sim.hint(10, 0, sim.tick().unwrap(), [1, 0]);
+        sim.advance_to(sim.tick().unwrap() + 10);
+        feed(&mut sim, 81, 2, 5);
+        assert_eq!(uids(&sim, 87), vec![2]);
+    }
+
+    #[test]
+    fn items_sent_before_the_toggle_was_turned_do_not_turn_it_back() {
+        let mut sim = splitter(0);
+        feed(&mut sim, 81, 1, 5);
+        sim.advance_to(sim.tick().unwrap() + 10);
+        feed(&mut sim, 81, 2, 5);
+        // The game sent 1 right and 2 left; both hints come after both crossings.
+        sim.hint(10, 0, sim.tick().unwrap(), [0, 1]);
+        sim.hint(10, 0, sim.tick().unwrap(), [2, 0]);
+        sim.advance_to(sim.tick().unwrap() + 10);
+        feed(&mut sim, 81, 3, 5);
+        assert_eq!(uids(&sim, 87), vec![2, 3]);
+    }
+
+    #[test]
+    fn read_of_an_output_turns_the_toggle_too() {
+        let mut sim = splitter(0);
+        feed(&mut sim, 81, 1, 5);
+        assert_eq!(uids(&sim, 85), vec![1]);
+        let now = sim.tick().unwrap();
+        sim.set_items(87, now, &[(1, 5, 60, 1)]);
+        sim.check_index();
+        assert_eq!(uids(&sim, 87), vec![1]);
+        sim.advance_to(now + 10);
+        feed(&mut sim, 81, 2, 5);
+        assert_eq!(uids(&sim, 85), vec![2]);
     }
 
     #[test]
