@@ -418,10 +418,21 @@ impl BeltSim {
             return;
         };
         items.sort_by_key(|item| item.pos);
+        let kind = lane.shape.kind;
         let read_tick = self.tick.unwrap_or(0).saturating_sub(steps);
         let mut kept = Vec::new();
         if steps > 0 {
-            items.retain(|item| !self.moved.get(&item.uid).is_some_and(|&(_, at)| at > read_tick));
+            // On a splitter's output, the game's read of this output wins over the client's own move
+            // to the other output (the read's `learn_half` then corrects the toggle).
+            let unit = unit_of(key);
+            items.retain(|item| match self.moved.get(&item.uid) {
+                Some(&(other, at)) if at > read_tick => {
+                    kind == 6
+                        && other != key
+                        && self.lanes.get(&other).is_some_and(|lane| lane.shape.kind == 6 && unit_of(other) == unit)
+                }
+                _ => true,
+            });
             kept = lane
                 .items
                 .iter()
@@ -441,7 +452,6 @@ impl BeltSim {
         // The read is the game's truth at its tick: the lane's old items are gone from it, and each
         // item it lists leaves any other lane it is on.
         let before: Vec<u64> = lane.items.iter().map(|item| item.uid).collect();
-        let kind = lane.shape.kind;
         for uid in before {
             self.unrecord(key, uid);
         }
@@ -470,6 +480,12 @@ impl BeltSim {
         for item in kept {
             let at = self.lanes.get(&key).map_or(0, |lane| lane.items.partition_point(|other| other.pos < item.pos));
             self.insert_item(key, at, item);
+        }
+        // A kept item can sit in front of the read's first item: the wall then moves up to it.
+        if let Some(lane) = self.lanes.get_mut(&key).filter(|lane| lane.shape.next < 0)
+            && let Some(front) = lane.items.first().map(|item| item.pos)
+        {
+            lane.front_limit = lane.front_limit.min(front);
         }
     }
 
@@ -2219,6 +2235,39 @@ mod tests {
         assert!(sim.moved.contains_key(&2));
         sim.advance_to(5 + MAX_CATCH_UP + 1);
         assert!(!sim.moved.contains_key(&2));
+        sim.check_index();
+    }
+
+    #[test]
+    fn late_read_wall_moves_up_to_a_kept_item_ahead_of_it() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, -1));
+        // Item 1 is stopped at the lane's wall, pos 100, on tick 0.
+        sim.set_items(9, 0, &[(1, 5, 100, 1)]);
+        sim.advance_to(5);
+        // Item 2 is put in front of it on tick 5; a read of tick 3 doesn't list it.
+        sim.put_item(9, 50, 2, 6, 2);
+        sim.set_items(9, 3, &[(1, 5, 100, 1)]);
+        sim.check_index();
+        assert_eq!(uids(&sim, 9), vec![2, 1]);
+        assert!(sim.lanes[&9].front_limit <= 50);
+    }
+
+    #[test]
+    fn late_read_of_an_output_keeps_an_item_the_client_crossed_to_the_other_output() {
+        let mut sim = splitter(0);
+        // The client sends item 1 across to output 85 on tick 1.
+        feed(&mut sim, 81, 1, 5);
+        assert_eq!(uids(&sim, 85), vec![1]);
+        // The game sent it to output 87 instead: its read of 87 for tick 0 (applied on tick 1) lists it.
+        sim.set_items(87, 0, &[(1, 5, 60, 1)]);
+        sim.check_index();
+        assert_eq!(uids(&sim, 87), vec![1]);
+        assert!(uids(&sim, 85).is_empty());
+        // The toggle was turned by that read, so item 2 now goes to output 85 as the game's alternation says.
+        sim.advance_to(11);
+        feed(&mut sim, 81, 2, 5);
+        assert_eq!(uids(&sim, 85), vec![2]);
         sim.check_index();
     }
 }
