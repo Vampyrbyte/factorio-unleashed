@@ -2045,3 +2045,59 @@ sideways spread of puff centres. Then read the dump's smoke source and trivial-s
 (is `end_scale` reached at `spread` ticks or at the end of `duration`? is `scale` multiplied with the
 animation's own `scale`?). Fix each cause found with the simplest plausible rule, a unit test each.
 Report the measurements before and after, with a capture crop (game | ours) after the fix.
+
+# Wave 8 (after the user's 5th look.py, 2026-12-04 00:01: machines pass, logistics fail)
+
+## SP1 (investigation, needs the capture instance): items still jump after a splitter
+
+The user (look.py `logistics`, after S1): "Items are still moving on the belt after the splitter,
+sometimes slightly on the same belt, sometimes skipping to the other belt entirely." So the client's
+prediction of a splitter's output (`hand_on_split` in `client/crates/app/src/belt_sim.rs`: hint `sx`,
+filter, priority, else the per-(unit, side) `toggle`) disagrees with the game, and a later read (`bs`
+resync, `apply_read`/`remove_elsewhere`) moves the item: a small jump along the belt, or onto the
+other output. S1 (21cf966) only stopped a resync of the *input* from sending items back across.
+
+Find which part disagrees, in the live game (the `logistics` scene, `tools/capture/cases.json`;
+capture instance under the capture lock, as SM7/UG1 did). Log, for a few hundred splitter
+crossings, per item uid: the tick and half the client chose and why (hint / filter / priority /
+toggle), and the tick and output lane where the game's reads put it; and each `remove_elsewhere` or
+read that moves an item more than a few positions, with the lane keys. Then check, among others:
+- how the game alternates: one toggle per splitter, per input side (lane), or per input belt; whether
+  the toggle flips only when an item actually crosses, and what happens when one output is blocked;
+- whether `sx` hints arrive before or after the client already moved the item (too late to help);
+  if late, whether the bridge could send them earlier or the client should hold the item at the
+  exit until the hint's tick (as `sh` holds do);
+- the tick an item crosses (client vs game, off by one?) and the position it gets on the output
+  (`length` of the output lane vs the game's), which would give the small same-belt jumps;
+- the bridge side (`~/repos/unleashed-bridge`, its splitter reads/hints) if the data sent is wrong.
+Fix each cause with the simplest rule that matches the game, a unit test each in `belt_sim.rs`
+(bridge changes in the bridge repo on its own branch, with its tests). Report the counts of jumps
+(along the belt and across) before and after, from the same log.
+
+## SM9: smoke thinner, and puffs differ in speed and life
+
+The user (look.py `machines`, pass): "our smoke still appears too thick ... some puffs of smoke in the
+game are slower than others ... there needs to be some variance in the speed, and potentially also
+the life of a puff." File: `client/crates/app/src/smoke.rs` only.
+
+1. Add three constants after `DRIFT_SPREAD`, each with a doc comment quoting the user's note:
+   - `pub const SMOKE_OPACITY: f64 = 0.7;` (all puffs drawn this much as opaque)
+   - `pub const SPEED_SPREAD: f64 = 0.25;` (a puff's speed factor is `1 ± SPEED_SPREAD`)
+   - `pub const LIFE_SPREAD: f64 = 0.3;` (a puff lives `duration × (1 - LIFE_SPREAD × r)`)
+2. In `step`, when a puff spawns: `let pace = 1.0 + SPEED_SPREAD * (2.0 * r(6) - 1.0);`. Multiply
+   both `vz` and each component of `drift` by `pace`. Set
+   `duration: ((look.duration as f64) * (1.0 - LIFE_SPREAD * r(7))).round().max(1.0) as u32`.
+   (`r(6)`, `r(7)` are unused today; keys 0-5 are taken; `base = k * 8` leaves room.)
+3. In `puffs`, multiply the opacity by `SMOKE_OPACITY`: `opacity: (fade_in * fade_away).clamp(0.0, 1.0) * SMOKE_OPACITY`.
+   The fade-away uses the puff's own `duration`, so short-lived puffs still fade out.
+4. Fix existing tests whose numbers change (opacity asserts become `x * SMOKE_OPACITY`; tests that
+   check exact drift/vz/duration of one puff get the `pace`/life bounds: drift within
+   `wind × (1 ± SPEED_SPREAD) ± speed × DRIFT_SPREAD × (1 + SPEED_SPREAD)` per axis, duration in
+   `[duration × (1 - LIFE_SPREAD), duration]`). Don't weaken tests beyond that.
+5. New tests: (a) `puffs_differ_in_pace`: 50 puffs from one emitter, their `vz` (read via heights
+   after one tick) are not all equal and all within `vertical_speed × (1 ± SPEED_SPREAD)` plus the
+   deviation term; (b) `puffs_differ_in_life`: 50 puffs, durations within
+   `[look.duration × (1 - LIFE_SPREAD) rounded, look.duration]` and not all equal;
+   (c) `opacity_is_scaled`: a puff past fade-in, before fade-away, has opacity `SMOKE_OPACITY`.
+Acceptance: `cargo test -p unleashed` (or the app crate's name) passes, `cargo clippy --all-targets
+-- -D warnings` clean, `cargo fmt --check` clean. Commit on your branch.
