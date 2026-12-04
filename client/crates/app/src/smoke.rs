@@ -19,6 +19,14 @@ pub const GROW_FRACTION: f64 = 0.5;
 /// How much a puff's own drift differs from the wind's, as a fraction of the wind's speed (each way, per
 /// axis, chosen at random): the game's plumes fan out and wander where ours stayed a straight column.
 pub const DRIFT_SPREAD: f64 = 0.1;
+/// Every puff is drawn this much as opaque: "our smoke still appears too thick".
+pub const SMOKE_OPACITY: f64 = 0.7;
+/// A puff's speed (its rise and its drift) is this much faster or slower than the source's, chosen
+/// at random: "some puffs of smoke in the game are slower than others".
+pub const SPEED_SPREAD: f64 = 0.25;
+/// A puff lives up to this fraction shorter than its smoke's `duration`, chosen at random: "there
+/// needs to be some variance in the speed, and potentially also the life of a puff".
+pub const LIFE_SPREAD: f64 = 0.3;
 /// The most ticks one `advance_to` simulates.
 const MAX_CATCH_UP: u64 = 300;
 
@@ -130,7 +138,7 @@ impl Smoke {
                 smoke: p.smoke.clone(),
                 pos: [x, y],
                 scale,
-                opacity: (fade_in * fade_away).clamp(0.0, 1.0),
+                opacity: (fade_in * fade_away).clamp(0.0, 1.0) * SMOKE_OPACITY,
                 progress: a + p.frame0,
             });
         }
@@ -191,11 +199,13 @@ impl Smoke {
                 let r = |i: u64| random(e.id, n, base + i);
                 let pos =
                     [e.at[0] + e.deviation[0] * (2.0 * r(0) - 1.0), e.at[1] + e.deviation[1] * (2.0 * r(1) - 1.0)];
-                let vz = e.vertical_speed + e.vertical_speed_deviation * (2.0 * r(2) - 1.0);
+                // This puff's speed, a little faster or slower than its source's.
+                let pace = 1.0 + SPEED_SPREAD * (2.0 * r(6) - 1.0);
+                let vz = (e.vertical_speed + e.vertical_speed_deviation * (2.0 * r(2) - 1.0)) * pace;
                 let speed = wind[0].hypot(wind[1]);
                 let drift = [
-                    wind[0] + speed * DRIFT_SPREAD * (2.0 * r(4) - 1.0),
-                    wind[1] + speed * DRIFT_SPREAD * (2.0 * r(5) - 1.0),
+                    (wind[0] + speed * DRIFT_SPREAD * (2.0 * r(4) - 1.0)) * pace,
+                    (wind[1] + speed * DRIFT_SPREAD * (2.0 * r(5) - 1.0)) * pace,
                 ];
                 self.puffs.push(Puff {
                     smoke: e.smoke.clone(),
@@ -207,7 +217,7 @@ impl Smoke {
                     vel: if look.affected_by_wind { drift } else { [0.0, 0.0] },
                     slowdown: e.vertical_slowdown,
                     age: 0,
-                    duration: look.duration,
+                    duration: ((look.duration as f64) * (1.0 - LIFE_SPREAD * r(7))).round().max(1.0) as u32,
                     frame0: e.frame_deviation * r(3),
                 });
                 due -= 1.0;
@@ -329,9 +339,10 @@ mod tests {
         let p = &out[0];
         let expected = 0.2 + 0.8 * 10.0 / (100.0 * GROW_FRACTION);
         assert!((p.scale - expected).abs() < 1e-6, "scale {}", p.scale);
-        assert!((p.opacity - 1.0).abs() < 1e-9, "opacity {}", p.opacity);
+        assert!((p.opacity - SMOKE_OPACITY).abs() < 1e-9, "opacity {}", p.opacity);
         assert!(p.pos[0].abs() < 1e-9, "x {}", p.pos[0]);
-        assert!((p.pos[1] + 1.0).abs() < 1e-9, "y {}", p.pos[1]);
+        // Ten ticks of rise at 0.1 a tick, give or take the puff's own pace.
+        assert!((-(1.0 + SPEED_SPREAD)..=-(1.0 - SPEED_SPREAD)).contains(&p.pos[1]), "y {}", p.pos[1]);
         assert!((p.progress - 10.0).abs() < 1e-9);
     }
 
@@ -357,14 +368,17 @@ mod tests {
         let out = drawn(&smoke, 1.0);
         assert!(out.len() >= 15);
         // Each puff is at most DRIFT_SPREAD of the wind's speed off its drift on each axis, and they differ.
+        // Its pace scales the wind and that spread too, so the wind's own speed counts SPEED_SPREAD more.
+        let tol_x = 0.02 * DRIFT_SPREAD * (1.0 + SPEED_SPREAD) + 1e-12;
+        let tol_y = 0.02 * (SPEED_SPREAD + DRIFT_SPREAD * (1.0 + SPEED_SPREAD)) + 1e-12;
         let (mut lo, mut hi) = (f64::MAX, f64::MIN);
         for p in &smoke.puffs {
             let age = p.age as f64;
             // North is up (-y): the wind is (0, -0.02).
             let dx = p.pos[0] / age;
             let dy = p.pos[1] / age + 0.02;
-            assert!(dx.abs() <= 0.02 * DRIFT_SPREAD + 1e-12, "dx {dx}");
-            assert!(dy.abs() <= 0.02 * DRIFT_SPREAD + 1e-12, "dy {dy}");
+            assert!(dx.abs() <= tol_x, "dx {dx}");
+            assert!(dy.abs() <= tol_y, "dy {dy}");
             lo = lo.min(dx);
             hi = hi.max(dx);
         }
@@ -385,10 +399,13 @@ mod tests {
         let mut smoke = Smoke::default();
         smoke.advance_to(0, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
         smoke.advance_to(1, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
-        smoke.advance_to(76, &[], &looks());
+        // The puff's own duration (its life varies): stop 25 ticks before it is gone.
+        let duration = smoke.puffs[0].duration as u64;
+        smoke.advance_to(duration - 24, &[], &looks());
         let out = drawn(&smoke, 1.0);
         assert_eq!(out.len(), 1);
-        assert!((out[0].opacity - 0.5).abs() < 1e-9, "opacity {}", out[0].opacity);
+        let want = 0.5 * SMOKE_OPACITY;
+        assert!((out[0].opacity - want).abs() < 1e-9, "opacity {}", out[0].opacity);
     }
 
     #[test]
@@ -469,8 +486,9 @@ mod tests {
         smoke.advance_to(0, &e, &looks());
         smoke.advance_to(1000, &e, &looks());
         assert!(smoke.puffs.iter().all(|p| p.age <= MAX_CATCH_UP as u32));
-        // One spawn a tick over the last 300 ticks; the 100 younger than their duration are alive.
-        assert_eq!(smoke.len(), 100);
+        // One spawn a tick over the last 300 ticks. Each puff lives 70 to 100 ticks (its life varies),
+        // so the ones under 70 ticks old are all alive and the ones 100 or more are all gone.
+        assert!((70..=100).contains(&smoke.len()), "got {}", smoke.len());
     }
 
     #[test]
@@ -478,10 +496,11 @@ mod tests {
         let mut smoke = Smoke::default();
         smoke.advance_to(0, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
         smoke.advance_to(1, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
-        smoke.advance_to(100, &[], &looks());
-        assert_eq!(smoke.len(), 1, "age 99 is still alive");
-        smoke.advance_to(101, &[], &looks());
-        assert_eq!(smoke.len(), 0, "age 100 is gone");
+        let duration = smoke.puffs[0].duration as u64;
+        smoke.advance_to(duration, &[], &looks());
+        assert_eq!(smoke.len(), 1, "age {} is still alive", duration - 1);
+        smoke.advance_to(duration + 1, &[], &looks());
+        assert_eq!(smoke.len(), 0, "age {duration} is gone");
     }
 
     #[test]
@@ -495,10 +514,11 @@ mod tests {
         let p = &out[0];
         // Nine wind steps and nine ticks of rise: the state at age 9.
         assert!(p.pos[0].abs() < 1e-9, "x {}", p.pos[0]);
-        assert!((p.pos[1] + 0.9).abs() < 1e-9, "y {}", p.pos[1]);
+        // Nine ticks of rise at 0.1 a tick, give or take the puff's own pace.
+        assert!((-(0.9 * (1.0 + SPEED_SPREAD))..=-(0.9 * (1.0 - SPEED_SPREAD))).contains(&p.pos[1]), "y {}", p.pos[1]);
         let expected = 0.2 + 0.8 * 9.0 / (100.0 * GROW_FRACTION);
         assert!((p.scale - expected).abs() < 1e-6, "scale {}", p.scale);
-        assert!((p.opacity - 0.9).abs() < 1e-9, "opacity {}", p.opacity);
+        assert!((p.opacity - 0.9 * SMOKE_OPACITY).abs() < 1e-9, "opacity {}", p.opacity);
         assert!((p.progress - 9.0).abs() < 1e-9, "progress {}", p.progress);
     }
 
@@ -583,9 +603,9 @@ mod tests {
         let mut out = Vec::new();
         smoke.puffs(1.0, &looks, &mut out);
         assert_eq!(out.len(), 1);
-        // 0.02 a tick for the 89 ticks after its birth, give or take the puff's own drift.
+        // 0.02 a tick for the 89 ticks after its birth, give or take the puff's own pace and drift.
         let want = 0.02 * 89.0;
-        let slack = want * DRIFT_SPREAD + 1e-9;
+        let slack = want * (SPEED_SPREAD + DRIFT_SPREAD * (1.0 + SPEED_SPREAD)) + 1e-9;
         assert!((out[0].pos[0] - want).abs() <= slack, "x {} want {want}", out[0].pos[0]);
     }
 
@@ -598,6 +618,53 @@ mod tests {
         smoke.advance_to(0, &[], &looks);
         smoke.advance_to(212, &[emitter(1, 10.0)], &looks);
         assert!((19..=21).contains(&smoke.len()), "{}", smoke.len());
+    }
+
+    #[test]
+    fn puffs_differ_in_pace() {
+        // 50 puffs from one emitter in one tick; one tick on, each has risen by its own speed.
+        let mut e = emitter(1, 50.0 * SMOKE_CYCLE_TICKS);
+        e.vertical_speed_deviation = 0.02;
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, std::slice::from_ref(&e), &looks());
+        smoke.advance_to(1, std::slice::from_ref(&e), &looks());
+        assert_eq!(smoke.len(), 50);
+        smoke.advance_to(2, &[], &looks());
+        let heights: Vec<f64> = smoke.puffs.iter().map(|p| p.height).collect();
+        // The rise is 0.1 a tick, times the pace, plus the deviation (scaled by the pace too).
+        let tol = 0.1 * SPEED_SPREAD + 0.02 * (1.0 + SPEED_SPREAD) + 1e-12;
+        for h in &heights {
+            assert!((h - 0.1).abs() <= tol, "rise {h}");
+        }
+        let lo = heights.iter().copied().fold(f64::MAX, f64::min);
+        let hi = heights.iter().copied().fold(f64::MIN, f64::max);
+        assert!(hi - lo > 1e-6, "all alike: {lo}..{hi}");
+    }
+
+    #[test]
+    fn puffs_differ_in_life() {
+        let mut e = emitter(1, 50.0 * SMOKE_CYCLE_TICKS);
+        e.vertical_speed = 0.0;
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, std::slice::from_ref(&e), &looks());
+        smoke.advance_to(1, std::slice::from_ref(&e), &looks());
+        assert_eq!(smoke.len(), 50);
+        let lo = (100.0 * (1.0 - LIFE_SPREAD)).round() as u32;
+        let durations: Vec<u32> = smoke.puffs.iter().map(|p| p.duration).collect();
+        assert!(durations.iter().all(|d| (lo..=100).contains(d)), "durations {durations:?}");
+        assert!(durations.iter().any(|&d| d != durations[0]), "all alike: {durations:?}");
+    }
+
+    #[test]
+    fn opacity_is_scaled() {
+        // Past its fade-in and well before its fade-away: drawn at SMOKE_OPACITY.
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
+        smoke.advance_to(1, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
+        smoke.advance_to(21, &[], &looks());
+        let out = drawn(&smoke, 1.0);
+        assert_eq!(out.len(), 1);
+        assert!((out[0].opacity - SMOKE_OPACITY).abs() < 1e-9, "opacity {}", out[0].opacity);
     }
 }
 
