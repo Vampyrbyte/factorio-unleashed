@@ -63,7 +63,7 @@ def add_session_args(ap, client_default=REPO / "client" / "target" / "debug" / "
     ap.add_argument("--factorio", type=Path, default=Path.home() / "factorio")
     ap.add_argument("--bridge-mod", type=Path, help="the unleashed-bridge mod folder (default: from FACTORIO/mods)")
     ap.add_argument("--client", type=Path, default=client_default)
-    ap.add_argument("--output", default="DP-2", help="display for the Factorio window (default DP-2)")
+    ap.add_argument("--output", default="DP-2", help="display for the Factorio window (default DP-2; look.py: DP-1)")
     ap.add_argument("--port", type=int, default=34400, help="the instance's Lua UDP port (default 34400)")
     ap.add_argument("--timeout", type=float, default=90, help="seconds to wait for each step (default 90)")
     ap.add_argument("--keep-open", action="store_true", help="leave Factorio running afterwards")
@@ -245,6 +245,7 @@ def session(args):
     mods_dir(args)
     save = args.save.resolve() if args.save else default_save(args)
     game = launch(args, save)
+    args.factorio_pid = game.proc.pid  # for tools that place its window (look.py)
     try:
         yield save
     finally:

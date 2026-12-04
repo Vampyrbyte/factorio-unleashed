@@ -3,10 +3,11 @@
 
     tools/capture/look.py [CASE ...] [--cases FILE] [--zoom Z] [capture.py's session options]
 
-Starts the capture instance (as harness.py does: Factorio on DP-2 with the bridge and the capture
+Starts the capture instance (as harness.py does, but on DP-1: Factorio with the bridge and the capture
 mod), paints the case file's scenes, then for each case (all of cases.json by default):
   1. moves the player there in the game and sets the game's zoom to the case's;
-  2. opens the client in a window, following the player at the same zoom;
+  2. opens the client in a window, following the player at the same zoom, and puts the two side by
+     side on --output (the game on the left half, the client on the right; needs KDE's KWin);
   3. asks you for a verdict in the terminal while you compare the two windows.
 Things a still screenshot can't show are the point: motion, animation, camera smoothness, how a
 feature looks when you pan and zoom. A case's `look` text in cases.json says what to look at.
@@ -25,6 +26,7 @@ import time
 from pathlib import Path
 
 import capture
+from kwin_place import SideBySide
 
 TOOLS = Path(__file__).resolve().parent
 LOCK = capture.CACHE / "capture.lock"
@@ -36,6 +38,7 @@ def parse_args():
     ap.add_argument("cases", nargs="*", metavar="CASE", help="cases to look at (default: all)")
     ap.add_argument("--cases", dest="cases_file", type=Path, default=TOOLS / "cases.json")
     ap.add_argument("--zoom", type=float, help="use this zoom for every case instead of the case's own")
+    ap.set_defaults(output="DP-1")
     return ap.parse_args()
 
 
@@ -100,7 +103,7 @@ def main():
         sys.exit(f"another capture run holds {LOCK}; try again when it's done")
 
     results = []
-    with capture.session(args):
+    with capture.session(args), SideBySide(args.output, capture.log) as windows:
         for scene in spec.get("scenes", []):
             capture.paint_scene(args, scene["name"], scene["at"])
         for i, case in enumerate(cases, 1):
@@ -110,9 +113,10 @@ def main():
             print(f"\n[{i}/{len(cases)}] {case['name']} at {case['at']}, zoom {zoom}")
             if case.get("look"):
                 print(f"  look at: {case['look']}")
-            print("  game on DP-2, client in its own window (F follows the player, Home recentres)")
+            print(f"  game left, client right on {args.output} (F follows the player, Home recentres)")
             log_path = run / f"{case['name']}-client.log"
             proc = open_client(args, zoom, log_path)
+            windows.update(args.factorio_pid, proc.pid)
             try:
                 while True:
                     got = ask(proc)
@@ -120,6 +124,7 @@ def main():
                         break
                     close_client(proc)
                     proc = open_client(args, zoom, log_path)
+                    windows.update(args.factorio_pid, proc.pid)
             finally:
                 close_client(proc)
             if got is None:
