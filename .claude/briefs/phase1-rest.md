@@ -2139,3 +2139,59 @@ ticks. From that, answer:
    the Lua read cost (one `get_detailed_contents` per belt per read, as now) against today's `sl`.
 Report: tables for A and B, logs' paths, and your recommendation (fix inside the current lane model,
 or a segment/gap model in bridge + client), with the evidence for it.
+
+## SP3: a late read doesn't undo what happened after its tick
+
+SP2 found (logs ~/.cache/factorio-unleashed/sp2/): 98% of `sl` reads are applied 4-5 ticks after the
+tick they were read on (`set_items` with `tick < now`, `apply_read(key, items, steps)` with
+`steps = now - tick`). `apply_read` replaces the lane with the read moved on `steps` ticks, so:
+(a) an item the client handed onto the lane (hand-on, splitter crossing) or an inserter put there
+(`put_item`) *after* the read's tick is wiped (not in the read), and comes back 8-35 ticks later with
+the next read: the user's flicker after the splitter; (b) an item the read lists that the client
+moved off the lane after the read's tick (handed on to the next lane, crossed a splitter) is pulled
+back by `remove_elsewhere`; (c) an item an inserter took (`take_item`) after the read's tick is put
+back on the belt. The user's verdict: "items still slightly flicker".
+
+File: `client/crates/app/src/belt_sim.rs` only. Rule: the client's own moves newer than a read win
+over it; the read decides everything else.
+
+1. New field on `BeltSim`, with a doc comment:
+   `moved: HashMap<u64, (i64, u64)>` — item uid → (the lane key the client last put it on, or
+   `TAKEN` for an item taken off the belts, and the tick it did so).
+   `const TAKEN: i64 = -1;` with a doc comment.
+2. Record moves (use `self.tick.unwrap_or(0)` as the tick):
+   - in `hand_on` (both the `Join::Back` and `Join::Side` arms) and `hand_on_split`: after
+     `insert_item`, `self.moved.insert(uid, (target_key, tick))`;
+   - in `put_item` after its `insert_item`: `(key, tick)`;
+   - in `take_item` when it removes an item: `(TAKEN, tick)`.
+   Do NOT record in `apply_read`, `set_items`, `apply_wall` or anything driven by a read.
+3. Prune in `advance_to`, next to the `crossed` pruning: drop entries with
+   `at + MAX_CATCH_UP < tick`.
+4. In `apply_read(key, items, steps)`, with `now = self.tick.unwrap_or(0)` and
+   `read_tick = now.saturating_sub(steps)`, only when `steps > 0`:
+   - before anything else (after the sort), drop from `items` every item whose
+     `self.moved.get(&uid)` has `at > read_tick` (the client moved it, or it was taken, after the
+     read: (b) and (c));
+   - collect `kept`: the lane's current items (before they're replaced) whose `self.moved.get(&uid)`
+     is `(key, at)` with this same `key` and `at > read_tick`, and that are not in `items` ((a)).
+   - Do the existing replacement and the `steps` × `move_lane` as now, then add each `kept` item back
+     at its current `pos` and `prev` (insert at `partition_point(|o| o.pos < kept.pos)` and record it in
+     `where_uid`, e.g. via `insert_item`), so the lane stays sorted by `pos`. Don't unrecord the kept
+     items' `where_uid` (or re-record them after).
+   Update the doc comment of `apply_read` to say this.
+   A read with `steps == 0` (on time, from `Pending::Items`) is unchanged.
+5. Tests (each calls `check_index()`):
+   - `late_read_keeps_an_item_handed_on_after_its_tick`: two joined lanes; an item hands on from
+     lane A to lane B at tick 5; then `set_items(B, 3, &[])` (read at tick 3, applied at 5+) → the
+     item is still on B, where it was.
+   - `late_read_does_not_pull_back_an_item_handed_on_after_its_tick`: the same hand-on at tick 5;
+     `set_items(A, 3, &[(uid, item, pos_at_3, 1)])` → the item stays on B only.
+   - `late_read_does_not_put_back_a_taken_item`: `take_item` at tick 5; `set_items(lane, 3, [that
+     item])` → not on any lane.
+   - `late_read_keeps_a_put_item`: `put_item` at tick 5; `set_items(lane, 3, &[])` → still there.
+   - `read_after_the_move_still_decides`: hand-on at tick 5, then `set_items(B, 6, &[])` → the item
+     is gone from B (the read is newer than the move).
+   - `moves_are_forgotten_after_the_catch_up`: an entry is dropped after `MAX_CATCH_UP` + 1 ticks.
+   Existing tests must still pass unchanged; if one fails, report it rather than changing it.
+Acceptance: `cargo test -p unleashed`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`
+clean. Commit on your branch.
