@@ -681,7 +681,7 @@ impl BeltSim {
                     let Some(target) = self.lanes.get(&k) else {
                         continue;
                     };
-                    let length = target.shape.length;
+                    let (length, step) = (target.shape.length, target.shape.step);
                     if target.items.last().is_some_and(|last| last.pos > length - GAP) {
                         continue;
                     }
@@ -689,7 +689,11 @@ impl BeltSim {
                     let Some(item) = self.take_front(key) else {
                         continue;
                     };
-                    self.insert_item(k, at, SimItem { pos: length, prev: length, ..item });
+                    // The item carries on along the new lane with what it had left of this tick's
+                    // step (a full step when it waited at the exit): item positions on joined
+                    // belts go on as one, as the game's do.
+                    let pos = (length - step + item.prev).min(length);
+                    self.insert_item(k, at, SimItem { pos, prev: pos, ..item });
                 }
                 Join::Side(k, p) => {
                     let clear = self
@@ -1125,10 +1129,23 @@ mod tests {
         sim.advance_to(1);
         sim.check_index();
         assert_eq!(positions(&sim, 9), Vec::<i32>::new());
-        assert_eq!(positions(&sim, 17), vec![256]);
+        // The item waited at the exit, so it has moved a full step on its new lane already.
+        assert_eq!(positions(&sim, 17), vec![248]);
         sim.advance_to(2);
         sim.check_index();
-        assert_eq!(positions(&sim, 17), vec![248]);
+        assert_eq!(positions(&sim, 17), vec![240]);
+    }
+
+    #[test]
+    fn item_carries_what_is_left_of_its_step_onto_the_next_lane() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(east(2, 1, 256, 0));
+        // 3 from the exit, it crosses with 5 of its 8 left: the belts' item positions go on as one.
+        sim.set_items(9, 0, &[(1, 5, 3, 1)]);
+        sim.advance_to(1);
+        sim.check_index();
+        assert_eq!(positions(&sim, 17), vec![256 - 5]);
     }
 
     #[test]
@@ -1490,7 +1507,7 @@ mod tests {
         sim.check_index();
         sim.advance_to(1);
         sim.check_index();
-        assert_eq!(positions(&sim, 17), vec![256]);
+        assert_eq!(positions(&sim, 17), vec![248]);
         assert!(sim.lane_items(33).unwrap().is_empty());
     }
 
