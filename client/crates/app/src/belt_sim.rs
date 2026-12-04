@@ -140,6 +140,8 @@ pub struct BeltSim {
     pending: BTreeMap<u64, Vec<Pending>>,
     /// Set when lanes come or go or change shape, so the joins are worked out again.
     joins_dirty: bool,
+    /// Set when a lane is switched on or off: the chains are worked out again, the joins are not.
+    chains_dirty: bool,
     /// Lanes asked to be read again (`bre`), until taken.
     rereads: BTreeSet<i64>,
     /// Belt units switched off (`of`), applied to lanes that come later too.
@@ -309,7 +311,7 @@ impl BeltSim {
                 lane.off = off;
             }
         }
-        self.joins_dirty = true;
+        self.chains_dirty = true;
     }
 
     /// A drift check (`pc`): asks for a re-read when it disagrees with the simulation at `tick`.
@@ -366,6 +368,8 @@ impl BeltSim {
         self.pending = self.pending.split_off(&(now + 1));
         if self.joins_dirty {
             self.compute_joins();
+        } else if self.chains_dirty {
+            self.build_chains();
         }
         for t in now + 1..=tick {
             self.tick = Some(t);
@@ -748,6 +752,11 @@ impl BeltSim {
                         continue;
                     };
                     let (length, step) = (target.shape.length, target.shape.step);
+                    // An item that landed exactly on the exit this tick stays there for it, and
+                    // hands on next tick, as the game's does.
+                    if lane.shape.step > 0 && front.prev == lane.shape.step {
+                        continue;
+                    }
                     // What was left of the source's step, in the target's step (a full step when the
                     // item waited at the exit).
                     let left = if lane.shape.step > 0 {
@@ -864,7 +873,8 @@ impl BeltSim {
 
     /// Works out the chains from the joins (see `chains`). A lane `b` follows `a` when `b` joins
     /// back into `a`, they have the same step, neither is off, and `b` is the smallest-keyed lane
-    /// to do so. A ring has no head: it is cut at its smallest key.
+    /// to do so. A ring has no head: it is cut at the first of its lanes reached (in key order, once
+    /// the heads' chains are walked), which is not always its smallest key.
     fn build_chains(&mut self) {
         let mut follower: HashMap<i64, i64> = HashMap::new();
         for &key in &self.order {
@@ -916,6 +926,7 @@ impl BeltSim {
             lane.follows = !heads.contains(&key);
         }
         self.chains = chains;
+        self.chains_dirty = false;
     }
 
     /// Moves one chain's items a tick, as one run of positions along its lanes. An item moves at the
@@ -2547,5 +2558,32 @@ mod tests {
         sim.advance_to(5);
         sim.check_index();
         assert_eq!(positions(&sim, 17), vec![100]);
+    }
+
+    #[test]
+    fn switching_a_lane_off_rebuilds_the_chains_but_not_the_joins() {
+        let mut sim = three_chain(8);
+        sim.advance_to(0);
+        sim.advance_to(1);
+        sim.set_off(2, true);
+        assert!(!sim.joins_dirty);
+        assert!(sim.chains_dirty);
+        sim.advance_to(2);
+        assert!(!sim.chains_dirty);
+        assert_eq!(sim.chains.len(), 3);
+    }
+
+    #[test]
+    fn a_head_keeps_an_item_that_landed_on_its_exit_for_a_tick() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(LaneShape { step: 16, ..east(2, 1, 256, 0) });
+        sim.set_items(9, 0, &[(1, 5, 8, 1)]);
+        sim.advance_to(1);
+        sim.check_index();
+        assert_eq!(positions(&sim, 9), vec![0]);
+        sim.advance_to(2);
+        sim.check_index();
+        assert_eq!(positions(&sim, 17), vec![256 - 16]);
     }
 }
