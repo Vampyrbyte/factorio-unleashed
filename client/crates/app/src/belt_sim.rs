@@ -152,9 +152,10 @@ pub struct BeltSim {
     learned: HashMap<(u64, u8), u64>,
 }
 
-/// How far an item has gone along a splitter's output lane when it first shows there, past the end
-/// of its input: the game puts it about a quarter of a tile in (measured: its output position the
-/// tick it crosses is its input position the tick before, plus 69 of 1/256 tile).
+/// Where an item goes onto a splitter's output lane (128 long), counted from the lane's exit like
+/// every position: the item's distance to its own exit the tick before, plus this. Measured in the
+/// game, the output position the tick an item crosses is its input position the tick before, plus
+/// 69 (73 on the lane's 128, so 55 in from its back, and 0.285 tile from its exit).
 const SPLIT_ENTRY: i32 = 69;
 
 /// How many ticks a hint is kept for an item that does not cross in time.
@@ -595,7 +596,8 @@ impl BeltSim {
         };
         // A lane splitter's output lane is the same for either half (see `split_output`), so both
         // candidates reach it: a filter or priority that names half 1 doesn't leave the item waiting.
-        let Some(half) = candidates.into_iter().find(|&half| self.can_take(split_output(unit, side, half, lane_split)))
+        let Some(half) =
+            candidates.into_iter().find(|&half| self.can_take(split_output(unit, side, half, lane_split), front.prev))
         else {
             return;
         };
@@ -604,8 +606,8 @@ impl BeltSim {
             return;
         };
         if let Some(target) = self.lanes.get(&out) {
-            let (length, at) = (target.shape.length, target.items.len());
-            let pos = (front.prev + SPLIT_ENTRY).min(length);
+            let at = target.items.len();
+            let pos = split_entry(front.prev, target.shape.length);
             self.insert_item(out, at, SimItem { pos, prev: pos, ..item });
         }
         if hinted.is_some() {
@@ -640,11 +642,13 @@ impl BeltSim {
         self.where_uid.get(&uid).and_then(|key| self.lanes.get(key)).is_some_and(|lane| lane.shape.kind == 6)
     }
 
-    /// Whether a splitter output can take an item: it is a loaded output lane (kind 6) with room at
-    /// its back (as a `Back` join needs). An output that isn't loaded yet takes nothing.
-    fn can_take(&self, key: i64) -> bool {
+    /// Whether a splitter output can take an item that was `prev` from its exit the tick before: it
+    /// is a loaded output lane (kind 6) and the item's entry (`split_entry`) is a gap clear of the
+    /// lane's last item. An output that isn't loaded yet takes nothing.
+    fn can_take(&self, key: i64, prev: i32) -> bool {
         self.lanes.get(&key).is_some_and(|lane| {
-            lane.shape.kind == 6 && lane.items.last().is_none_or(|last| last.pos <= lane.shape.length - GAP)
+            let entry = split_entry(prev, lane.shape.length);
+            lane.shape.kind == 6 && lane.items.last().is_none_or(|last| last.pos + GAP <= entry)
         })
     }
 
@@ -682,7 +686,15 @@ impl BeltSim {
                         continue;
                     };
                     let (length, step) = (target.shape.length, target.shape.step);
-                    if target.items.last().is_some_and(|last| last.pos > length - GAP) {
+                    // What was left of the source's step, in the target's step (a full step when the
+                    // item waited at the exit).
+                    let left = if lane.shape.step > 0 {
+                        (i64::from(front.prev) * i64::from(step) / i64::from(lane.shape.step)) as i32
+                    } else {
+                        0
+                    };
+                    let pos = (length - step + left).clamp(0, length);
+                    if target.items.last().is_some_and(|last| last.pos + GAP > pos) {
                         continue;
                     }
                     let at = target.items.len();
@@ -690,9 +702,7 @@ impl BeltSim {
                         continue;
                     };
                     // The item carries on along the new lane with what it had left of this tick's
-                    // step (a full step when it waited at the exit): item positions on joined
-                    // belts go on as one, as the game's do.
-                    let pos = (length - step + item.prev).min(length);
+                    // step: item positions on joined belts go on as one, as the game's do.
                     self.insert_item(k, at, SimItem { pos, prev: pos, ..item });
                 }
                 Join::Side(k, p) => {
@@ -932,6 +942,12 @@ fn disagrees(sim: Summary, read: Summary) -> bool {
     sim.count != read.count || (sim.front - read.front).abs() > DRIFT || (sim.back - read.back).abs() > DRIFT
 }
 
+/// Where an item that was `prev` from its exit the tick before goes onto a splitter's output lane of
+/// `length`: `SPLIT_ENTRY` further, kept on the lane.
+fn split_entry(prev: i32, length: i32) -> i32 {
+    (prev + SPLIT_ENTRY).clamp(0, length)
+}
+
 /// A belt unit's number, from a lane key (unit x 8 + line, lines 1 to 8).
 fn unit_of(key: i64) -> u64 {
     (key - 1).div_euclid(8) as u64
@@ -1146,6 +1162,45 @@ mod tests {
         sim.advance_to(1);
         sim.check_index();
         assert_eq!(positions(&sim, 17), vec![256 - 5]);
+    }
+
+    /// Lane 9 feeding lane 17, which has the given length and step and an item at `last`.
+    fn hand_on_pair(length: i32, step: i32, last: Option<i32>, prev: i32) -> BeltSim {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(LaneShape { length, step, ..east(2, 1, 256, 0) });
+        if let Some(pos) = last {
+            sim.set_items(17, 0, &[(9, 5, pos, 1)]);
+        }
+        sim.set_items(9, 0, &[(1, 5, prev, 1)]);
+        sim.advance_to(1);
+        sim.check_index();
+        sim
+    }
+
+    #[test]
+    fn hand_on_is_refused_when_the_item_would_land_within_a_gap_of_the_last() {
+        // The last item is at 192 after its step; the new one would land at 248, 56 from it.
+        let sim = hand_on_pair(256, 8, Some(256 - GAP + 8), 0);
+        assert_eq!(uids(&sim, 9), vec![1]);
+        assert_eq!(uids(&sim, 17), vec![9]);
+        // A last item at 184 after its step leaves exactly a gap: it goes.
+        let sim = hand_on_pair(256, 8, Some(256 - GAP), 0);
+        assert!(uids(&sim, 9).is_empty());
+        assert_eq!(positions(&sim, 17), vec![256 - GAP - 8, 248]);
+    }
+
+    #[test]
+    fn hand_on_to_a_lane_shorter_than_a_step_lands_at_its_exit() {
+        let sim = hand_on_pair(4, 8, None, 0);
+        assert_eq!(positions(&sim, 17), vec![0]);
+    }
+
+    #[test]
+    fn hand_on_scales_what_is_left_of_the_step_to_the_next_lanes_step() {
+        // 3 of the source's 8 left is 6 of a target step of 16.
+        let sim = hand_on_pair(256, 16, None, 3);
+        assert_eq!(positions(&sim, 17), vec![256 - 16 + 6]);
     }
 
     #[test]
@@ -1869,7 +1924,7 @@ mod tests {
     }
 
     #[test]
-    fn item_goes_onto_the_output_a_quarter_of_a_tile_in() {
+    fn item_goes_onto_the_output_at_its_entry() {
         let mut sim = splitter(0);
         // The item was 4 from the exit a tick ago, so it crosses with 4 to spare.
         sim.set_items(81, 0, &[(1, 5, 4, 1)]);
@@ -1879,6 +1934,37 @@ mod tests {
         // An item that waited at the exit goes in at the entry itself.
         feed(&mut sim, 83, 2, 5);
         assert_eq!(pos_on(&sim, 87, 2), Some(SPLIT_ENTRY));
+    }
+
+    #[test]
+    fn output_of_128_takes_an_item_only_when_its_last_is_a_gap_clear_of_the_entry() {
+        // The entry is 73 on a lane of 128 (SPLIT_ENTRY 69 from a waiting item's 4): the last item
+        // must be at 9 or less.
+        let mut sim = splitter(0);
+        sim.set_items(85, 0, &[(7, 5, 10, 1)]);
+        sim.set_items(87, 0, &[(8, 5, 120, 1)]);
+        sim.set_items(81, 0, &[(1, 5, 4, 1)]);
+        sim.advance_to(1);
+        sim.check_index();
+        // Both outputs are busy at the entry, so the item waits at the exit.
+        assert_eq!(uids(&sim, 81), vec![1]);
+        let mut sim = splitter(0);
+        sim.set_items(85, 0, &[(7, 5, 9, 1)]);
+        sim.set_items(81, 0, &[(1, 5, 4, 1)]);
+        sim.advance_to(1);
+        sim.check_index();
+        // The last item (held at its wall) is at 9: exactly a gap from the entry at 73, and in order.
+        assert_eq!(positions(&sim, 85), vec![9, 73]);
+    }
+
+    #[test]
+    fn crossings_are_forgotten_after_the_hint_age() {
+        let mut sim = splitter(0);
+        feed(&mut sim, 81, 1, 5);
+        assert!(sim.crossed.contains_key(&1));
+        sim.advance_to(sim.tick().unwrap() + HINT_AGE + 1);
+        sim.check_index();
+        assert!(sim.crossed.is_empty());
     }
 
     #[test]
