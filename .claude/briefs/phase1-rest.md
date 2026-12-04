@@ -2101,3 +2101,41 @@ the life of a puff." File: `client/crates/app/src/smoke.rs` only.
    (c) `opacity_is_scaled`: a puff past fade-in, before fade-away, has opacity `SMOKE_OPACITY`.
 Acceptance: `cargo test -p unleashed` (or the app crate's name) passes, `cargo clippy --all-targets
 -- -D warnings` clean, `cargo fmt --check` clean. Commit on your branch.
+
+# Wave 9 (after the user's 6th look.py, 2026-12-04 01:15: machines pass, logistics fail)
+
+## SP2 (investigation only, needs the capture instance): what's left after the splitter, and segments
+
+The user: "the item placement on the belt after the split is better, but items still slightly
+flicker, and some move 2 or 3 tiles past the splitter." And: "consider if the addon is sending enough
+information or if these positions could be exposed better through that. Factorio internally only
+tracks the gaps between items on belts."
+
+No fix in this task: measure and report, so the design can be chosen. Two parts.
+
+**A. The remaining visible jumps.** In the `logistics` scene, log per drawn frame (or per tick) each
+item's *drawn* map position in the client (`BeltSim::items`) for items within 4 tiles past the
+splitter, and the game's true position of the same uid each tick (capture mod Lua logging, as SP1
+did). Classify every jump the user would see (drawn position differs from the game's by > 1/8 tile,
+or moves backwards, or moves > 2 steps in one tick): which lane, what message caused it (`sl` read,
+`sh` hold, `sx` hint, `ew`, `pc`/`bre` re-read, a hand-off rule), and by how much. Find the "2 or 3
+tiles" case specifically: an item drawn running on 2-3 tiles where the game doesn't have it
+(e.g. it should have waited, it's on a lane leading out, or it went to the wrong output and ran on
+before a read pulled it back). Give counts per cause.
+
+**B. The game's segments.** For the scene's belts (splitter, its outputs, the belts after, the
+side-load, the underground, the turn), record in the game with Lua: for each lane,
+`line_equals` against its neighbours (which belts share one internal transport line),
+`total_segment_length`, `line_length`, and `get_detailed_contents` positions on several consecutive
+ticks. From that, answer:
+1. Where do segments start and end (splitter in/out, side-loads, undergrounds, curves, belt type
+   changes)? Are positions within a segment continuous across belts (item positions on belt n+1 =
+   positions on belt n + its length)?
+2. Over ticks, does a segment behave as "items keep their gaps; only the front and one closing gap
+   change per tick"? Check a moving run, a backing-up run (front stopped), and items entering at a
+   splitter or side-load.
+3. What a per-segment message could be: e.g. `[segment id, tick, front pos, n, (uid, item, gap)...]`
+   and how often it would need sending (how often gaps change, where). Estimate its size and
+   the Lua read cost (one `get_detailed_contents` per belt per read, as now) against today's `sl`.
+Report: tables for A and B, logs' paths, and your recommendation (fix inside the current lane model,
+or a segment/gap model in bridge + client), with the evidence for it.
