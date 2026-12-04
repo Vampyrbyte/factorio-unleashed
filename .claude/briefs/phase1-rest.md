@@ -2195,3 +2195,64 @@ over it; the read decides everything else.
    Existing tests must still pass unchanged; if one fails, report it rather than changing it.
 Acceptance: `cargo test -p unleashed`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`
 clean. Commit on your branch.
+
+## CH1: belts move as chains, as the game's transport lines do (after SP3)
+
+User's choice (2026-12-04): "fix flicker, then chains". SP2 measured (logs
+~/.cache/factorio-unleashed/sp2/): in the game, positions are continuous along a chain of lanes
+joined end to entry (chain coordinate c = the sum of the downstream lanes' lengths + pos); a moving
+chain moves rigidly (no gap changes in 1799 ticks); a backing-up chain closes at most one gap a tick;
+c drops by exactly `step` a tick across belt ends and undergrounds. Our client moves each lane on its
+own (`move_lane`) and hands the front item on at a lane's end (`hand_on`, `Join::Back`), which
+refuses while the next lane's back item is within `GAP` of its entry: a compressed queue's front
+stalls at a lane end up to ~8 ticks where the game's closes up across the boundary. That, under dense
+flow, is the "2 or 3 tiles" run-ons SP2 reproduced (r2). Also, every lane change sets `prev = pos`, so
+an item drawn crossing a belt end stands still for one tick.
+
+Storage stays per lane (reads, drift checks, `where_uid`, drawing are unchanged). Only the movement
+becomes chain-aware. File: `client/crates/app/src/belt_sim.rs`.
+
+1. **Chains.** New field `chains: Vec<Vec<i64>>` (doc comment: each chain's lane keys, head first: the
+   head is the most downstream lane; each next one feeds the one before by a `Join::Back`), rebuilt at
+   the end of `compute_joins`. A lane `b` follows lane `a` in a chain when `b.join == Some(Join::Back(a))`,
+   `b.shape.step == a.shape.step`, neither is `off`, and `b` is the only lane with `Join::Back(a)`
+   (if several, the smallest key follows and the others start their own chains). Every lane is in
+   exactly one chain. A cycle (a belt loop: no head) is cut at its smallest key, which becomes a head
+   (its `Join::Back` stays and is used by `hand_on` as today). Rebuild when `off` changes too
+   (`set_off`: set `joins_dirty`).
+2. **Moving.** In `step`, replace the per-lane `move_lane` loop with `move_chain` for each chain:
+   - Set every item's `prev = pos` (as `move_lane` does), skipping off lanes (they're one-lane chains
+     and don't move).
+   - Walk the chain's lanes head first, each lane's items front first, keeping `offset` (the sum of
+     the lengths of the lanes before it in the chain; 0 for the head) and `limit` in chain
+     coordinates: the first item's limit is the head's `front_limit`; each next item's limit is the
+     previous item's new c + `GAP`. New c = `max(c - step, limit)`, and only if smaller than c (as
+     `move_lane`).
+   - An item whose new c is below its lane's `offset` belongs to a downstream lane of the chain: the
+     lane whose `[offset, offset + length]` holds it, the most upstream such lane if on a boundary
+     (an item at exactly a lane's `offset` stays on it at pos 0). Move it there with
+     `pos = c - that lane's offset`, `prev = min(pos + step, that lane's length)` (drawn moving into
+     it, not standing). Keep `where_uid` right (`take`/`insert_item`), and the lanes sorted by pos.
+     Lanes are short (≥ 0, an item can pass a zero-length lane).
+   - Record the move in `moved` (SP3) as hand-ons do.
+   - `hand_on` keeps handling `Join::Back` only for a lane that is a chain's head (its join is to
+     another chain, a different step, an off lane, or the cut of a loop), plus `Join::Side` and the
+     splitters, as now. For a `Join::Back` hand-on and a splitter crossing (`hand_on_split`) also set
+     `prev = min(pos + target step, target length)` instead of `prev = pos`.
+   - Keep `move_lane` for the one-lane case only if it helps; remove it if `move_chain` covers it.
+3. **Tests** (each calls `check_index()`):
+   - `a_moving_chain_keeps_its_gaps_across_belt_ends`: three joined lanes of 256, items 64 apart
+     across the two boundaries, front free; after 40 ticks every chain gap is still 64 and each item's
+     c dropped by 40 × step.
+   - `a_queue_closes_up_across_a_belt_end`: head lane's front at a wall (`next < 0`, front item at
+     the wall); an item on the second lane closes up to exactly `GAP` behind the head's last item, with
+     no tick where it stands still while more than `GAP + step` from it.
+   - `an_item_crossing_a_belt_end_is_drawn_moving`: on the tick it changes lane, `prev > pos` (by
+     `step`, unless clamped).
+   - `a_loop_is_cut_and_still_moves`: four lanes in a ring, items keep moving round.
+   - `lanes_of_different_speeds_are_separate_chains` and `an_off_lane_ends_a_chain`.
+   - Existing tests: hand-on positions should come out the same as SP1's rule
+     (`length - step + leftover`) because chain coordinates give exactly that; any test whose
+     expectations change, say why in the report (don't just update the number).
+Acceptance: `cargo test -p unleashed`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`
+clean. Report: the changed tests and why, and any case the chain rule doesn't settle.
