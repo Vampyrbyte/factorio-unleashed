@@ -297,7 +297,9 @@ impl RenderLayer {
     pub(crate) fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "decals" => Self::Decals,
-            "decorative" | "ground-patch" | "ground-patch-higher" | "ground-patch-higher2" => Self::Decorative,
+            "corpse" | "remnants" | "decorative" | "ground-patch" | "ground-patch-higher" | "ground-patch-higher2" => {
+                Self::Decorative
+            }
             "item" => Self::Item,
             "resource" => Self::Resource,
             "floor" | "floor-mechanics" => Self::Floor,

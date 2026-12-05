@@ -8,12 +8,14 @@ pub mod lighting;
 pub mod loader;
 pub mod machines;
 mod movers;
+pub mod particles;
 pub mod shaders;
 pub mod smoke;
 pub mod tiles;
 pub mod wires;
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -27,6 +29,9 @@ pub use lighting::{DaytimeLut, LampGraphics, LightDef};
 pub use loader::{Loaded, Pixels, SpriteLoader};
 pub use machines::{Visualisation, WorkingGraphics};
 pub use movers::{MoverAnims, MoverKind, pose};
+pub use particles::{
+    Footprint, MovementParticles, ParticleLook, ParticleSpawn, TileTrigger, footprint_for, trigger_for,
+};
 pub use smoke::{SmokeLook, SmokeSource};
 pub use tiles::{
     MainPictures, Material, Piece, PieceKind, PieceSet, SpecialTransition, TileEffect, TileGraphics, TilePictures,
@@ -54,6 +59,12 @@ pub struct GraphicsDb {
     pub smokes: HashMap<String, SmokeLook>,
     /// Entities' smoke sources, by prototype name (entities with at least one).
     pub entity_smoke: HashMap<String, Vec<SmokeSource>>,
+    /// Particle looks (`optimized-particle` prototypes), by name.
+    pub particles: HashMap<String, ParticleLook>,
+    /// Entities' movement particles, by prototype name (entities with any).
+    pub entity_movement: HashMap<String, Arc<MovementParticles>>,
+    /// Tiles' `particle_tints` (primary, secondary), by tile name (tiles with them).
+    pub tile_particle_tints: HashMap<String, [[f32; 4]; 2]>,
     /// The day/night colour table, from `utility-constants`.
     pub daytime_lut: Option<DaytimeLut>,
     /// The night colour table (256 x 16 RGBA8): filled by the caller (it reads the install, see
@@ -93,8 +104,20 @@ impl GraphicsDb {
                 }
             }
         }
+        if let Some(ps) = types.get("optimized-particle").and_then(Value::as_object) {
+            for (name, proto) in ps {
+                if let Some(p) = ParticleLook::from_prototype(proto) {
+                    db.particles.insert(name.clone(), p);
+                }
+            }
+        }
         if let Some(tiles) = types.get("tile").and_then(Value::as_object) {
             for (name, proto) in tiles {
+                if let Some(t) = proto.get("particle_tints")
+                    && let (Some(a), Some(b)) = (t.get("primary"), t.get("secondary"))
+                {
+                    db.tile_particle_tints.insert(name.clone(), [graphics::colour(Some(a)), graphics::colour(Some(b))]);
+                }
                 if let Some(t) = TileGraphics::from_prototype(proto) {
                     db.tiles.insert(name.clone(), t);
                 }
@@ -116,6 +139,9 @@ impl GraphicsDb {
                 let smoke = smoke::entity_smoke(proto);
                 if !smoke.is_empty() {
                     db.entity_smoke.insert(name.clone(), smoke);
+                }
+                if let Some(m) = MovementParticles::from_prototype(proto) {
+                    db.entity_movement.insert(name.clone(), Arc::new(m));
                 }
                 if let Some(p) = PoleWires::from_prototype(proto) {
                     db.poles.insert(name.clone(), p);

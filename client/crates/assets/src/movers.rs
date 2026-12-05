@@ -108,6 +108,14 @@ impl MoverAnims {
         true
     }
 
+    /// The running pose's frame count (`frame_count` of its first layer), 0 without a running pose.
+    pub fn running_frames(&self) -> u32 {
+        let Some((_, v)) = self.poses.iter().find(|(p, _)| *p == pose::RUNNING) else { return 0 };
+        // Characters have `layers`, and a direction's picture may hold them under `animations`.
+        let first = v.get("layers").and_then(|l| l.get(0)).unwrap_or(v);
+        num(first, "frame_count").unwrap_or(1.0) as u32
+    }
+
     /// Whether the mover has pose `pose` itself (no fallback).
     pub fn has(&self, pose: u8) -> bool {
         self.poses.iter().any(|(p, _)| *p == pose)
@@ -228,5 +236,23 @@ mod tests {
         let mut running = Vec::new();
         assert!(g.resolve(Selector { pose: pose::RUNNING, ..Default::default() }, &mut running));
         assert_eq!(running.iter().map(|l| format!("{l:?}")).collect::<Vec<_>>(), layers_of(&r, Selector::default()));
+    }
+}
+
+#[cfg(test)]
+mod running_frames_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn running_frames_come_from_the_first_layer() {
+        let proto = json!({"type": "character", "animations": [{
+            "running": {"layers": [{"filename": "a.png", "width": 4, "height": 4, "frame_count": 22}]},
+            "idle": {"layers": [{"filename": "a.png", "width": 4, "height": 4, "frame_count": 1}]}}]});
+        assert_eq!(MoverAnims::from_prototype(&proto).unwrap().running_frames(), 22);
+        let idle_only = json!({"type": "character", "animations": [{
+            "idle": {"layers": [{"filename": "a.png", "width": 4, "height": 4}]}}]});
+        assert_eq!(MoverAnims::from_prototype(&idle_only).unwrap().running_frames(), 0);
     }
 }
