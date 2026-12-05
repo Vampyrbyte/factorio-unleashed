@@ -79,8 +79,6 @@ struct Leg {
 struct Arm {
     legs: Vec<Leg>,
     seen: VecDeque<(u64, u8, i64, i64)>,
-    /// Whether the last pick came from a belt.
-    from_belt: bool,
 }
 
 /// The hands of every inserter the bridge has sent events for.
@@ -116,17 +114,9 @@ impl Hands {
         let from = e.hand;
         let held_now = if e.a > 0 { Some((e.b as u32, e.a as u32)) } else { None };
         let leg = match e.kind {
-            1 => {
-                arm.from_belt = e.belt != 0;
-                Leg { start: e.tick, from, to: Target::Drop, dir: 1.0, held: held_now }
-            }
-            2 => Leg {
-                start: e.tick,
-                from,
-                to: Target::Pickup,
-                dir: if arm.from_belt { -1.0 } else { 1.0 },
-                held: held_now,
-            },
+            1 => Leg { start: e.tick, from, to: Target::Drop, dir: 1.0, held: held_now },
+            // The hand swings back the way it came (seen in the game, from belts and chests alike).
+            2 => Leg { start: e.tick, from, to: Target::Pickup, dir: -1.0, held: held_now },
             _ => {
                 // The leg in force at the tick: the last one that has started.
                 let in_force = arm.legs.iter().rev().find(|l| l.start <= e.tick).copied();
@@ -271,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn pick_then_drop_from_a_chest_swings_clockwise() {
+    fn pick_then_drop_from_a_chest_swings_back_the_way_it_came() {
         let mut hands = Hands::default();
         hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 0));
 
@@ -284,7 +274,7 @@ mod tests {
 
         hands.apply(5, &event(2, 140, 0, 7, 0, [0.0, 1.2], 0));
         let dropped = hands.hand(5, &SPEC, 140.0 + quarter()).unwrap();
-        assert_near(dropped.pos, [-1.0, 0.0]);
+        assert_near(dropped.pos, [1.0, 0.0]);
         assert_eq!(dropped.held, None);
     }
 
@@ -315,7 +305,7 @@ mod tests {
 
         // A later drop still works after the repeats.
         hands.apply(5, &event(2, 140, 0, 7, 0, [0.0, 1.2], 0));
-        assert_near(hands.hand(5, &SPEC, 140.0 + quarter()).unwrap().pos, [-1.0, 0.0]);
+        assert_near(hands.hand(5, &SPEC, 140.0 + quarter()).unwrap().pos, [1.0, 0.0]);
     }
 
     #[test]

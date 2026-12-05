@@ -160,8 +160,10 @@ pub struct BeltSim {
     learned: HashMap<(u64, u8), u64>,
     /// Splitter sides (unit, side) whose alternation is known from the game: a read of one of their
     /// outputs showed an item that had just crossed. Until then, an alternating side sends nothing
-    /// across (the reads put its items on the outputs).
+    /// across (the reads put its items on the outputs), for at most `SPLIT_WAIT` ticks.
     known: HashSet<(u64, u8)>,
+    /// The tick each unknown splitter side's front item began waiting at its exit (`SPLIT_WAIT`).
+    waiting: HashMap<(u64, u8), u64>,
     /// The client's own latest moves of each item: item uid → (the lane key it last put the item on,
     /// or `TAKEN`, and the tick it did so). A read applied late keeps these moves (see `apply_read`).
     moved: HashMap<u64, (i64, u64)>,
@@ -176,6 +178,12 @@ const SPLIT_ENTRY: i32 = 69;
 /// How many ticks after crossing an item read on a splitter's output still tells which output the
 /// game used last (`BeltSim::known`).
 const FRESH_TICKS: i32 = 3;
+
+/// How many ticks an alternating splitter side whose alternation is unknown holds its front item at
+/// the exit before it guesses (the toggle as it stands). The bridge sends no hints or reads for an
+/// output packed with one kind of item (the client draws it alike either way), so without this the
+/// side would never cross and its outputs would run dry. A bridge update is at most 12 ticks apart.
+const SPLIT_WAIT: u64 = 15;
 
 /// How many ticks a hint is kept for an item that does not cross in time.
 const HINT_AGE: u64 = 600;
@@ -230,8 +238,10 @@ impl BeltSim {
             // A splitter's lanes going is a splitter forgotten: its sides' alternation is unknown again.
             if matches!(lane.shape.kind, 5 | 6) {
                 let unit = unit_of(key);
-                self.known.remove(&(unit, 0));
-                self.known.remove(&(unit, 1));
+                for side in 0..2 {
+                    self.known.remove(&(unit, side));
+                    self.waiting.remove(&(unit, side));
+                }
             }
             for item in &lane.items {
                 self.unrecord(key, item.uid);
@@ -498,6 +508,7 @@ impl BeltSim {
             {
                 self.toggle.insert((unit, side), 1 - half);
                 self.known.insert((unit, side));
+                self.waiting.remove(&(unit, side));
             }
         }
         // The read is the game's truth at its tick: the lane's old items are gone from it, and each
@@ -684,10 +695,17 @@ impl BeltSim {
         // A lane splitter has only half 0, so a hint for half 1 is ignored.
         let hinted = self.hinted.get(&front.uid).map(|&(half, _)| half).filter(|&half| !lane_split || half == 0);
         // An alternating side sends nothing across until the game has shown its alternation: the
-        // item waits at the exit, and the reads put it on an output.
+        // item waits at the exit, and the reads put it on an output. After `SPLIT_WAIT` ticks with
+        // nothing from the game, the side guesses and goes on as known.
         let alternates = hinted.is_none() && filter == 0 && out_priority == 0 && !lane_split;
         if alternates && !self.known.contains(&(unit, side)) {
-            return;
+            let now = self.tick.unwrap_or(0);
+            let since = *self.waiting.entry((unit, side)).or_insert(now);
+            if now < since + SPLIT_WAIT {
+                return;
+            }
+            self.waiting.remove(&(unit, side));
+            self.known.insert((unit, side));
         }
         let toggle = self.toggle.get(&(unit, side)).copied().unwrap_or(0);
         let candidates = if let Some(half) = hinted {
@@ -2338,6 +2356,21 @@ mod tests {
         assert_eq!(positions(&sim, 81), vec![0]);
         assert!(uids(&sim, 85).is_empty());
         assert!(uids(&sim, 87).is_empty());
+    }
+
+    #[test]
+    fn unknown_alternation_guesses_after_the_wait() {
+        let mut sim = splitter(0);
+        feed(&mut sim, 81, 1, 5);
+        let start = sim.tick().unwrap();
+        sim.advance_to(start + 1);
+        assert_eq!(positions(&sim, 81), vec![0]);
+        sim.advance_to(start + SPLIT_WAIT - 1);
+        assert_eq!(positions(&sim, 81), vec![0], "still waiting just before the wait is over");
+        sim.advance_to(start + SPLIT_WAIT + 1);
+        sim.check_index();
+        assert!(uids(&sim, 81).is_empty());
+        assert_eq!(uids(&sim, 85).len() + uids(&sim, 87).len(), 1);
     }
 
     #[test]
