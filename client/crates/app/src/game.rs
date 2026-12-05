@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use glam::DVec2;
-use unleashed_assets::{BeltShape, InserterArm, ModuleLook, RenderLayer, SmokeSource};
+use unleashed_assets::{BeltShape, InserterArm, ModuleLook, RenderLayer, SmokeSource, pose};
 use unleashed_protocol::{BeltSimMsg, Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
@@ -18,6 +18,7 @@ use crate::inserters::{ArmSpec, Event, HandLook, Hands};
 use crate::lighting::{self, LitLamp};
 use crate::machines::MachineLook;
 use crate::movers::{MoverLook, mover_look};
+use crate::particles::{DrawnParticle, Particles, SpawnAt, foot_event, footprint_spawn, particle_seed, turned};
 use crate::smoke::{DrawnPuff, Emitter, Smoke};
 use crate::wires;
 
@@ -106,6 +107,14 @@ pub struct Game {
     emitters: Vec<Emitter>,
     /// The puffs to draw this frame (rebuilt each frame).
     puff_scratch: Vec<DrawnPuff>,
+    /// Movement particles (car dust, footsteps, footprints; see `particles`).
+    particles: Particles,
+    /// The particles to draw this frame (rebuilt each frame).
+    particle_scratch: Vec<DrawnParticle>,
+    /// The last tick movers made particles for.
+    particle_tick: Option<u64>,
+    /// Each character's running frame (1-based) the last time it was looked at, by unit.
+    foot_frames: HashMap<u64, u32>,
     /// The movers' tracks, from the bridge's complete `mv` rounds (see `world::motion`).
     tracks: Tracks,
     /// The controlled character's track, from its `me` samples.
@@ -150,6 +159,10 @@ impl Game {
             smoke: Default::default(),
             emitters: Vec::new(),
             puff_scratch: Vec::new(),
+            particles: Default::default(),
+            particle_scratch: Vec::new(),
+            particle_tick: None,
+            foot_frames: HashMap::new(),
             tracks: Tracks::default(),
             predicted: Predicted::default(),
             glide_movers: true,
@@ -248,6 +261,9 @@ impl Game {
                             self.belt_sim = Default::default();
                             self.hands = Default::default();
                             self.smoke.clear();
+                            self.particles = Default::default();
+                            self.particle_tick = None;
+                            self.foot_frames.clear();
                         }
                         ServerMsg::BeltSim(b) => {
                             apply_belt_sim(&mut self.belt_sim, b);
@@ -489,7 +505,7 @@ impl Game {
         let glide = self.glide_movers;
         let movers_tick = self.world.movers_tick as f64;
         let vehicle = self.world.player_state.vehicle;
-        let mover_poses: Vec<(u32, Pose, Option<MoverLook>)> = self
+        let mover_poses: Vec<(u32, u64, Pose, Option<MoverLook>)> = self
             .world
             .movers
             .iter()
@@ -513,7 +529,7 @@ impl Game {
                     (_, None) => sent,
                 };
                 let look = look_of(self.graphics.as_ref(), &self.world.entity_protos, m.proto, &pose, mt, None, None);
-                (m.proto, pose, look.map(|l| MoverLook { unit: *u, ..l }))
+                (m.proto, *u, pose, look.map(|l| MoverLook { unit: *u, ..l }))
             })
             .collect();
         // The controlled character's look, from its predicted pose. Its prototype is the one it's drawn with.
@@ -899,7 +915,7 @@ impl Game {
                 }
             }
         }
-        for (proto, pose, look) in &mover_poses {
+        for (proto, _, pose, look) in &mover_poses {
             let x = (pose.pos[0] * 256.0).round() as i64;
             let y = (pose.pos[1] * 256.0).round() as i64;
             let dir16 = ((pose.orientation * 16.0).round() as u32 % 16) as u8;
@@ -981,6 +997,121 @@ impl Game {
                 self.smoke.puffs(frac, &db.smokes, &mut self.puff_scratch);
             }
             g.place_smoke(&self.puff_scratch, &mut self.sorted);
+            // Movers' particles: made for each tick since the last frame (seeded by unit and tick, so
+            // captures repeat), then simulated and drawn like the smoke.
+            self.particle_scratch.clear();
+            if let Some(db) = g.db.as_ref() {
+                let from = match self.particle_tick {
+                    Some(last) => last.max(t.saturating_sub(MAX_PARTICLE_TICKS)),
+                    None => t,
+                };
+                let ticks_made = from + 1..=t;
+                // (unit, prototype name, pose, facing, running now)
+                let mut entries: Vec<(u64, &str, &Pose, f64, bool)> = Vec::new();
+                for (proto, unit, pose, look) in &mover_poses {
+                    let Some(p) = w.entity_protos.get(proto) else { continue };
+                    let running = look.is_some_and(|l| l.pose == pose::RUNNING || l.pose == pose::RUNNING_GUN);
+                    let facing = look.map_or(pose.orientation, |l| l.orientation as f64 / 65536.0);
+                    entries.push((*unit, &p.name, pose, facing, running));
+                }
+                let player = w.player.map(|(u, _)| u).filter(|u| !w.movers.contains_key(u));
+                let player_entry =
+                    player.zip(player_pose.as_ref()).zip(player_look).and_then(|((unit, pose), look)| {
+                        let (_, p) = w.entity_protos.iter().find(|(_, p)| p.kind == "character")?;
+                        let running = look.pose == pose::RUNNING || look.pose == pose::RUNNING_GUN;
+                        Some((unit, &*p.name, pose, look.orientation as f64 / 65536.0, running))
+                    });
+                entries.extend(player_entry.filter(|_| w.player_state.vehicle.is_none()));
+                let mut seen: HashSet<u64> = HashSet::new();
+                for (unit, name, pose, facing, running) in entries {
+                    let Some(m) = db.entity_movement.get(name) else { continue };
+                    let tile_name =
+                        |x: f64, y: f64| w.tile_at(x, y).and_then(|id| w.tile_protos.get(&id)).map(|t| &*t.name);
+                    // Cars and tanks: their tile's trigger every tick while moving. The frame's pose
+                    // stands in for each tick's (the tracks aren't read per tick).
+                    if !m.track.is_empty()
+                        && pose.speed > MOVING_SPEED
+                        && let Some(tile) = tile_name(pose.pos[0], pose.pos[1])
+                        && let Some(trigger) = unleashed_assets::trigger_for(&m.track, tile)
+                    {
+                        let a = pose.orientation * std::f64::consts::TAU;
+                        let velocity = [a.sin() * pose.speed, -a.cos() * pose.speed];
+                        for s in ticks_made.clone() {
+                            for (i, spawn) in trigger.spawns.iter().enumerate() {
+                                self.particles.spawn(
+                                    SpawnAt {
+                                        spawn,
+                                        origin: pose.pos,
+                                        orientation: pose.orientation,
+                                        velocity,
+                                        tile_tints: db.tile_particle_tints.get(tile).copied(),
+                                        fixed: None,
+                                        seed: particle_seed(unit, s, i as u64),
+                                    },
+                                    &db.particles,
+                                );
+                            }
+                        }
+                    }
+                    // Characters: when the running frame reaches a foot-down frame (once per frame).
+                    if m.footsteps.is_empty() && m.footprints.is_empty() {
+                        continue;
+                    }
+                    let Some(anims) = db.entities.get(name).and_then(|e| e.mover.as_ref()) else { continue };
+                    let frames = anims.running_frames();
+                    if !running || frames == 0 {
+                        continue;
+                    }
+                    seen.insert(unit);
+                    let dpf = if anims.distance_per_frame > 0.0 { anims.distance_per_frame } else { 1.0 };
+                    let now = (pose.distance / dpf).floor() as i64 % frames as i64 + 1;
+                    let now = now as u32;
+                    let prev = self.foot_frames.insert(unit, now);
+                    let Some(right) = foot_event(prev, now, &m.left_frames, &m.right_frames) else { continue };
+                    let offset = if right { m.right_offset } else { m.left_offset };
+                    let [dx, dy] = turned([offset[0] as f64, offset[1] as f64], facing);
+                    let foot = [pose.pos[0] + dx, pose.pos[1] + dy];
+                    let Some(tile) = tile_name(foot[0], foot[1]) else { continue };
+                    if let Some(trigger) = unleashed_assets::trigger_for(&m.footsteps, tile) {
+                        for (i, spawn) in trigger.spawns.iter().enumerate() {
+                            self.particles.spawn(
+                                SpawnAt {
+                                    spawn,
+                                    origin: foot,
+                                    orientation: facing,
+                                    velocity: [0.0; 2],
+                                    tile_tints: db.tile_particle_tints.get(tile).copied(),
+                                    fixed: None,
+                                    seed: particle_seed(unit, t, 100 + i as u64),
+                                },
+                                &db.particles,
+                            );
+                        }
+                    }
+                    if let Some(particle) = unleashed_assets::footprint_for(&m.footprints, tile) {
+                        let spawn = footprint_spawn(particle);
+                        let variation = (facing * 8.0).round() as u32 % 8;
+                        self.particles.spawn(
+                            SpawnAt {
+                                spawn: &spawn,
+                                origin: foot,
+                                orientation: facing,
+                                velocity: [0.0; 2],
+                                tile_tints: None,
+                                fixed: Some((variation, right as u32)),
+                                seed: particle_seed(unit, t, 200),
+                            },
+                            &db.particles,
+                        );
+                    }
+                }
+                // Characters not looked at this frame start afresh when they come back.
+                self.foot_frames.retain(|u, _| seen.contains(u));
+                self.particle_tick = Some(t);
+                self.particles.advance_to(t, &db.particles);
+                self.particles.drawn(frac, &db.particles, &mut self.particle_scratch);
+            }
+            g.place_particles(&self.particle_scratch, &mut self.sorted);
         }
         if let Some(g) = self.graphics.as_mut() {
             let wire_ends: Vec<WireEnds> =
@@ -1009,6 +1140,11 @@ fn look_of(
     let anims = graphics?.mover_anims(&protos.get(&proto)?.name)?;
     Some(mover_look(anims.kind, anims.distance_per_frame, pose, ticks, state, facing))
 }
+
+/// Cars and tanks make particles while faster than this (tiles a tick).
+const MOVING_SPEED: f64 = 0.005;
+/// The most ticks one frame makes movers' particles for.
+const MAX_PARTICLE_TICKS: u64 = 10;
 
 /// The animation time movers are drawn at: `mover_period` ticks behind the clock when gliding.
 fn mover_time(ticks: f64, period: u32, glide: bool) -> f64 {

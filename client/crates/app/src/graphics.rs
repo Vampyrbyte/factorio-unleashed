@@ -957,6 +957,81 @@ impl Graphics {
         self.db = Some(db);
     }
 
+    /// Adds the particles' pictures (and shadows) to `out`: the picture `height` tiles above the ground
+    /// position, the shadow on it. A particle is on its render layer, or its ground one once landed.
+    pub fn place_particles(
+        &mut self,
+        particles: &[crate::particles::DrawnParticle],
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        // The database is taken out while the particles are pushed (the pictures are read from it).
+        let Some(db) = self.db.take() else { return };
+        for p in particles {
+            let Some(look) = db.particles.get(&*p.name) else { continue };
+            let opacity = p.opacity as f32;
+            let tint_of = |layer: &Layer| {
+                let t = layer.tint;
+                [
+                    t[0] * p.tint[0] * opacity,
+                    t[1] * p.tint[1] * opacity,
+                    t[2] * p.tint[2] * opacity,
+                    t[3] * p.tint[3] * opacity,
+                ]
+            };
+            let row = (p.pos[1] * 256.0).floor() as i64;
+            let column = (p.pos[0] * 256.0).floor() as i64;
+            let render = if p.on_ground { look.ground_layer } else { look.render_layer };
+            let pick = |list: &'_ [Vec<Layer>]| -> Option<usize> {
+                (!list.is_empty()).then(|| p.variation as usize % list.len())
+            };
+            if let Some(v) = pick(&look.variations) {
+                for (k, layer) in look.variations[v].iter().enumerate() {
+                    let centre = (p.pos[0] + layer.shift[0] as f64, p.pos[1] - p.height + layer.shift[1] as f64);
+                    let key = (2, render, row, column, k as u16);
+                    self.push_particle_layer(layer, p, centre, tint_of(layer), key, out);
+                }
+            }
+            if (!p.on_ground || look.shadow_on_ground)
+                && let Some(v) = pick(&look.shadows)
+            {
+                for (k, layer) in look.shadows[v].iter().enumerate() {
+                    let centre = (p.pos[0] + layer.shift[0] as f64, p.pos[1] + layer.shift[1] as f64);
+                    let key = (SHADOW_PASS, render, row, column, k as u16);
+                    self.push_particle_layer(layer, p, centre, tint_of(layer), key, out);
+                }
+            }
+        }
+        self.db = Some(db);
+    }
+
+    /// One particle layer: its animation frame by the particle's progress, or the fixed frame.
+    fn push_particle_layer(
+        &mut self,
+        layer: &Layer,
+        p: &crate::particles::DrawnParticle,
+        centre: (f64, f64),
+        tint: [f32; 4],
+        key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let size = layer.size_tiles();
+        match (p.frame, &layer.anim) {
+            (Some(f), Some(anim)) if !anim.frames.is_empty() => {
+                let rect = anim.frames[f as usize % anim.frames.len()].clone();
+                self.request(&rect);
+                self.push_layer(&rect, centre, size, 0.0, tint, key, out);
+            }
+            (Some(_), None) => {
+                let rect = layer.rect.clone();
+                self.request(&rect);
+                self.push_layer(&rect, centre, size, 0.0, tint, key, out);
+            }
+            _ => {
+                self.push_frame(layer, p.progress, centre, size, tint, key, None, out);
+            }
+        }
+    }
+
     /// Sends this frame's sprite requests to the loader threads.
     pub fn flush(&mut self) {
         self.loader.flush();

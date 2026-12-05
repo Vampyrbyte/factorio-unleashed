@@ -3,9 +3,6 @@
 //! `.claude/briefs/phase2-leftovers.md`, PT2). Pure logic; the scene decides when movers fire
 //! their triggers and draws the particles (PT3).
 
-// Used from the scene once movers make particles (PT3).
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -75,6 +72,60 @@ struct Particle {
 pub struct Particles {
     list: Vec<Particle>,
     tick: Option<u64>,
+}
+
+/// The seed for the `i`th effect of `unit`'s particles at tick `tick`: the same inputs, the same particles.
+pub fn particle_seed(unit: u64, tick: u64, i: u64) -> u64 {
+    unit.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ tick.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ i.wrapping_mul(0x1656_67B1_9E37_79F9)
+}
+
+/// `p` turned by `orientation` turns (0 north, clockwise).
+pub fn turned(p: [f64; 2], orientation: f64) -> [f64; 2] {
+    let (sin, cos) = (orientation * std::f64::consts::TAU).sin_cos();
+    [p[0] * cos - p[1] * sin, p[0] * sin + p[1] * cos]
+}
+
+/// Whether a character's running frame (1-based) has just reached a foot-down frame: Some(false) for the
+/// left foot, Some(true) for the right. None when the frame is unchanged or was not seen before.
+pub fn foot_event(prev: Option<u32>, now: u32, left: &[f32], right: &[f32]) -> Option<bool> {
+    let prev = prev?;
+    if prev == now {
+        return None;
+    }
+    let is = |list: &[f32]| list.iter().any(|f| (*f - now as f32).abs() < 0.5);
+    if is(left) {
+        Some(false)
+    } else if is(right) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// A footprint's effect: just the particle (the rest is the effect's defaults).
+pub fn footprint_spawn(particle: &Arc<str>) -> ParticleSpawn {
+    ParticleSpawn {
+        particle: particle.clone(),
+        repeat_count: 1,
+        repeat_count_deviation: 0,
+        probability: 1.0,
+        initial_height: 0.0,
+        initial_height_deviation: 0.0,
+        initial_vertical_speed: 0.0,
+        initial_vertical_speed_deviation: 0.0,
+        speed_from_center: 0.0,
+        speed_from_center_deviation: 0.0,
+        frame_speed: 1.0,
+        frame_speed_deviation: 0.0,
+        movement_multiplier: 0.0,
+        offsets: vec![],
+        offset_deviation: [[0.0; 2]; 2],
+        rotate_offsets: false,
+        tint: [1.0; 4],
+        tile_tint: None,
+    }
 }
 
 /// `v` plus or minus up to `d`, uniformly.
@@ -247,6 +298,7 @@ impl Particles {
     }
 
     /// How many particles are alive.
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.list.len()
     }
@@ -254,6 +306,22 @@ impl Particles {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_foot_fires_when_the_frame_arrives_at_its_frame() {
+        let (left, right) = ([5.0], [11.0]);
+        assert_eq!(foot_event(Some(4), 5, &left, &right), Some(false));
+        assert_eq!(foot_event(Some(5), 5, &left, &right), None);
+        assert_eq!(foot_event(Some(10), 11, &left, &right), Some(true));
+        assert_eq!(foot_event(Some(5), 6, &left, &right), None);
+        assert_eq!(foot_event(None, 5, &left, &right), None);
+    }
+
+    #[test]
+    fn turning_a_quarter_east_sends_north_east() {
+        let [x, y] = turned([0.0, -1.0], 0.25);
+        assert!((x - 1.0).abs() < 1e-9 && y.abs() < 1e-9);
+    }
+
     use unleashed_assets::graphics::RenderLayer;
 
     use super::*;

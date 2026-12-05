@@ -413,6 +413,16 @@ impl World {
         self.dirty_tiles.drain().collect()
     }
 
+    /// The tile prototype id at a map position (tiles), if its chunk's tiles are in.
+    pub fn tile_at(&self, x: f64, y: f64) -> Option<u32> {
+        let (tx, ty) = (x.floor() as i64, y.floor() as i64);
+        let size = CHUNK_SIZE as i64;
+        let (cx, cy) = (tx.div_euclid(size), ty.div_euclid(size));
+        let chunk = self.chunks.get(&(cx as i32, cy as i32))?;
+        let index = (ty - cy * size) * size + (tx - cx * size);
+        chunk.tiles.get(index as usize).copied()
+    }
+
     pub fn tile_colour(&self, id: u32) -> [u8; 3] {
         self.tile_protos.get(&id).map_or([255, 0, 255], |t| t.map_colour)
     }
@@ -426,6 +436,21 @@ mod tests {
 
     fn record(extra: Option<serde_json::Value>) -> EntityRecord {
         EntityRecord { unit: 1, proto: 2, x: 0, y: 0, dir: 0, extra }
+    }
+
+    #[test]
+    fn tile_at_reads_the_chunk_tile() {
+        let mut w = World::default();
+        let mut tiles = vec![0u32; TILES_PER_CHUNK];
+        tiles[(2 * CHUNK_SIZE + 5) as usize] = 7;
+        w.chunks.insert((-1, 0), Chunk { tiles, entities: vec![] });
+        w.chunks.insert((0, 0), Chunk::default());
+        let size = CHUNK_SIZE as f64;
+        assert_eq!(w.tile_at(5.5 - size, 2.9), Some(7));
+        assert_eq!(w.tile_at(6.5 - size, 2.9), Some(0));
+        // A chunk without tiles, and one that is missing.
+        assert_eq!(w.tile_at(1.0, 1.0), None);
+        assert_eq!(w.tile_at(100.0, 1.0), None);
     }
 
     #[test]
