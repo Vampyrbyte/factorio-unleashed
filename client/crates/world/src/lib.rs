@@ -125,7 +125,20 @@ pub struct Mover {
     pub orientation: Option<u32>,
 }
 
-#[derive(Default)]
+/// What the controlled character is doing (`me`'s fields beyond its position).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlayerState {
+    pub walking: bool,
+    /// Turns, when walking at an angle.
+    pub angle: Option<f64>,
+    pub shooting: bool,
+    /// Mining progress 0-1.
+    pub mining: Option<f32>,
+    pub vehicle: Option<u64>,
+    /// Tiles per tick.
+    pub vehicle_speed: Option<f64>,
+}
+
 pub struct World {
     pub surface: Option<String>,
     pub entity_protos: HashMap<u32, EntityProto>,
@@ -170,6 +183,46 @@ pub struct World {
     /// The wind as `(speed in tiles per tick, orientation in turns)` (`u.wd`). Kept when the
     /// surface changes; cleared on a new session.
     pub wind: Option<(f32, f32)>,
+    /// The controlled character's state (`me`), beyond its position.
+    pub player_state: PlayerState,
+    /// Ticks between mover updates (`mv`'s `p`), from the latest complete round. 2 until one comes.
+    pub mover_period: u32,
+    /// The tick of the latest complete `mv` round (the tick its last part was sent at).
+    pub movers_tick: u64,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self {
+            surface: None,
+            entity_protos: HashMap::new(),
+            tile_protos: HashMap::new(),
+            prototypes_ready: false,
+            chunks: HashMap::new(),
+            player: None,
+            player_dir: 0,
+            movers: HashMap::new(),
+            tick: 0,
+            dirty_tiles: HashSet::new(),
+            cleared: false,
+            mv_round: Vec::new(),
+            sky: None,
+            day: DayCycle::default(),
+            states: HashMap::new(),
+            lamp_colours: HashMap::new(),
+            always_on: HashSet::new(),
+            speeds: HashMap::new(),
+            item_protos: HashMap::new(),
+            decorative_protos: HashMap::new(),
+            decoratives: HashMap::new(),
+            statuses: HashMap::new(),
+            modules: HashMap::new(),
+            wind: None,
+            player_state: PlayerState::default(),
+            mover_period: 2,
+            movers_tick: 0,
+        }
+    }
 }
 
 impl World {
@@ -223,8 +276,16 @@ impl World {
             ServerMsg::Me(m) => {
                 self.player = Some((m.u, [m.x as f64 / FIXED_ONE, m.y as f64 / FIXED_ONE]));
                 self.player_dir = m.d;
+                self.player_state = PlayerState {
+                    walking: m.w == 1,
+                    angle: m.a.map(|a| a as f64 / 1000.0),
+                    shooting: m.sh == 1,
+                    mining: m.m.map(|m| m.min(100) as f32 / 100.0),
+                    vehicle: m.v,
+                    vehicle_speed: m.vs.map(|s| s as f64 / 1000.0),
+                };
             }
-            ServerMsg::Movers { part, parts, movers } => {
+            ServerMsg::Movers { part, parts, period, movers } => {
                 if *part == 1 {
                     self.mv_round.clear();
                 }
@@ -235,6 +296,8 @@ impl World {
                 );
                 if part == parts {
                     self.movers = self.mv_round.drain(..).collect();
+                    self.mover_period = *period;
+                    self.movers_tick = tick.unwrap_or(self.tick);
                 }
             }
             ServerMsg::Sky(sky) => self.sky = Some(*sky),
@@ -265,6 +328,7 @@ impl World {
         self.chunks.clear();
         self.movers.clear();
         self.mv_round.clear();
+        self.player_state = PlayerState::default();
         self.dirty_tiles.clear();
         self.cleared = true;
     }
@@ -560,5 +624,47 @@ mod tests {
         w.clear_world();
         assert!(w.sky.is_none());
         assert_eq!(w.day, DayCycle::default());
+    }
+
+    #[test]
+    fn me_sets_the_player_state() {
+        let mut w = World::default();
+        let env = unleashed_protocol::parse_line(
+            r#"{"t":"me","u":5,"x":256,"y":-512,"d":4,"w":1,"a":125,"sh":1,"m":40,"v":9,"vs":-150}"#,
+        )
+        .unwrap();
+        w.apply(env.tick, &env.msg);
+        assert_eq!(
+            w.player_state,
+            PlayerState {
+                walking: true,
+                angle: Some(0.125),
+                shooting: true,
+                mining: Some(0.4),
+                vehicle: Some(9),
+                vehicle_speed: Some(-0.15),
+            }
+        );
+        w.clear_world();
+        assert_eq!(w.player_state, PlayerState::default());
+    }
+
+    #[test]
+    fn a_complete_mv_round_sets_the_period_and_tick() {
+        let mut w = World::default();
+        assert_eq!(w.mover_period, 2);
+        let part = |n: u32| {
+            unleashed_protocol::parse_line(&format!(
+                r#"{{"t":"mv","k":{},"part":{n},"parts":2,"p":4,"l":[[1,7,0,0]]}}"#,
+                100 + n - 1
+            ))
+            .unwrap()
+        };
+        let p1 = part(1);
+        w.apply(p1.tick, &p1.msg);
+        assert_eq!((w.mover_period, w.movers_tick), (2, 0));
+        let p2 = part(2);
+        w.apply(p2.tick, &p2.msg);
+        assert_eq!((w.mover_period, w.movers_tick), (4, 101));
     }
 }

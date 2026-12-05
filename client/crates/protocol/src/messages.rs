@@ -130,7 +130,7 @@ pub struct EntsMsg {
     pub entities: Vec<EntityRecord>,
 }
 
-/// The controlled character (`me`). Only the fields used so far.
+/// The controlled character (`me`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Me {
     pub u: u64,
@@ -138,6 +138,24 @@ pub struct Me {
     pub y: i64,
     #[serde(default)]
     pub d: u8,
+    /// 1 while walking.
+    #[serde(default)]
+    pub w: u8,
+    /// An angled walk's angle, thousandths of a turn (only while walking at an angle).
+    #[serde(default)]
+    pub a: Option<i64>,
+    /// 1 while shooting.
+    #[serde(default)]
+    pub sh: u8,
+    /// Mining progress 0-100, only while mining.
+    #[serde(default)]
+    pub m: Option<u32>,
+    /// The vehicle the character sits in (its unit number); `x`, `y` are then the vehicle's.
+    #[serde(default)]
+    pub v: Option<u64>,
+    /// The vehicle's speed, thousandths of a tile per tick (negative in reverse).
+    #[serde(default)]
+    pub vs: Option<i64>,
 }
 
 /// A moving entity (`mv`): `[unit, proto, x, y, orientation?]`.
@@ -391,9 +409,12 @@ pub enum ServerMsg {
     Chunk(ChunkMsg),
     Ents(EntsMsg),
     Me(Me),
+    /// `mv`: one part of a round of movers. `period` is the ticks between rounds (`p`, 2 when
+    /// absent or 0).
     Movers {
         part: u32,
         parts: u32,
+        period: u32,
         movers: Vec<Mover>,
     },
     Surface(SurfaceMsg),
@@ -483,7 +504,8 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                         })
                     })
                     .collect();
-                ServerMsg::Movers { part: num("part"), parts: num("parts"), movers }
+                let period = v.get("p").and_then(Value::as_u64).filter(|p| *p > 0).unwrap_or(2) as u32;
+                ServerMsg::Movers { part: num("part"), parts: num("parts"), period, movers }
             }
             "surface" => ServerMsg::Surface(serde_json::from_value(v)?),
             "sky" => {
@@ -826,5 +848,33 @@ mod tests {
         let env = parse_line(r#"{"t":"u.md","l":[7,2,40,41,8,0]}"#).unwrap();
         let ServerMsg::Modules(m) = env.msg else { panic!("not modules") };
         assert_eq!(m, [(7, vec![40, 41]), (8, vec![])]);
+    }
+
+    #[test]
+    fn me_carries_walking_shooting_and_vehicle_fields() {
+        let env = parse_line(r#"{"t":"me","u":5,"x":256,"y":-512,"d":4,"w":1,"a":125,"sh":1,"m":40,"v":9,"vs":-150}"#)
+            .unwrap();
+        let ServerMsg::Me(m) = env.msg else { panic!("not me") };
+        assert_eq!(m.u, 5);
+        assert_eq!((m.x, m.y, m.d), (256, -512, 4));
+        assert_eq!((m.w, m.a, m.sh, m.m, m.v, m.vs), (1, Some(125), 1, Some(40), Some(9), Some(-150)));
+    }
+
+    #[test]
+    fn me_without_the_new_fields_gives_defaults() {
+        let env = parse_line(r#"{"t":"me","u":5,"x":0,"y":0}"#).unwrap();
+        let ServerMsg::Me(m) = env.msg else { panic!("not me") };
+        assert_eq!((m.d, m.w, m.a, m.sh, m.m, m.v, m.vs), (0, 0, None, 0, None, None, None));
+    }
+
+    #[test]
+    fn mv_period_comes_from_p_and_defaults_to_two() {
+        let period = |line: &str| match parse_line(line).unwrap().msg {
+            ServerMsg::Movers { period, .. } => period,
+            other => panic!("not movers: {other:?}"),
+        };
+        assert_eq!(period(r#"{"t":"mv","k":9,"part":1,"parts":1,"p":6,"l":[]}"#), 6);
+        assert_eq!(period(r#"{"t":"mv","k":9,"part":1,"parts":1,"l":[]}"#), 2);
+        assert_eq!(period(r#"{"t":"mv","k":9,"part":1,"parts":1,"p":0,"l":[]}"#), 2);
     }
 }
