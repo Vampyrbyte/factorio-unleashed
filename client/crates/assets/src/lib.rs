@@ -7,6 +7,7 @@ pub mod items;
 pub mod lighting;
 pub mod loader;
 pub mod machines;
+mod movers;
 pub mod shaders;
 pub mod smoke;
 pub mod tiles;
@@ -25,6 +26,7 @@ pub use items::{ItemGraphics, ModuleLook};
 pub use lighting::{DaytimeLut, LampGraphics, LightDef};
 pub use loader::{Loaded, Pixels, SpriteLoader};
 pub use machines::{Visualisation, WorkingGraphics};
+pub use movers::{MoverAnims, MoverKind, pose};
 pub use smoke::{SmokeLook, SmokeSource};
 pub use tiles::{
     MainPictures, Material, Piece, PieceKind, PieceSet, SpecialTransition, TileEffect, TileGraphics, TilePictures,

@@ -509,6 +509,7 @@ impl Graphics {
             orientation: e.orientation,
             belt_output: e.belt_output,
             stage,
+            pose: 0,
         };
         let Some(layers) = Self::resolve_layers(db, &mut self.resolved, e.name, sel) else { return false };
         let render_layer = match e.belt {
