@@ -720,6 +720,25 @@ module visuals and status lights, radar rotation, and a pan-smoothness check.
 
 Wave 2 and 3 briefs are written once wave 1 is merged, against the merged code.
 
+## Phase 2: motion prediction (planned 2026-12-05)
+
+Briefs: `.claude/briefs/phase2.md`, on branch `phase2`. Belt items and inserter hands already run
+from the client's own simulations at the display-rate animation clock (Phase 1). What still steps:
+movers (`mv`, every 2+ ticks) and the player (`me`, every 2 ticks), drawn as still sprites.
+
+**Decisions (with the user):**
+- **Movers interpolated, the player extrapolated.** Other movers are drawn `p` ticks (`mv`'s period)
+  behind the clock, gliding between samples: exact paths, no overshoot on turns. The player is drawn
+  at the clock, extrapolated from its last samples while walking (at most 6 ticks), and a sample that
+  disagrees is blended in over ~4 ticks rather than jumped to (snapping past 2 tiles).
+- **Animations in the same push:** characters (idle, running, gun, mining), units (run, attack) and
+  cars (body, turret), with walk cycles following the distance travelled (`distance_per_frame`).
+- Not in Phase 2: spiders, trains, cargo pods, robots' looks, armour sets.
+
+**Waves:** 1: MP1 (protocol/world fields), MO1 (motion tracks, `world::motion`), MA1 (mover poses in
+the assets), CS2 (capture `movers` scene), in parallel. 2: MW1 (the game draws movers and the player
+from the tracks; camera follows the predicted player), MW2 (poses and frames). 3: tester, look.py.
+
 ## Phases
 
 0. **Fork + spike:**
