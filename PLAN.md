@@ -739,6 +739,13 @@ movers (`mv`, every 2+ ticks) and the player (`me`, every 2 ticks), drawn as sti
 the assets), CS2 (capture `movers` scene), in parallel. 2: MW1 (the game draws movers and the player
 from the tracks; camera follows the predicted player), MW2 (poses and frames). 3: tester, look.py.
 
+**Done (2026-12-05):** all waves merged into main; tester and look.py pass, `movers` baseline set.
+
+**To do later (noted by the user):**
+- Flicker for a while after loading in (start-up; also seen in Phase 1 as items switching belt sides).
+- The car looks more orange than the game's, which is greyer: the colouring of its body panels (the
+  mask's tint) may be too strong. The game also draws a pale dust cloud under a moving car; we draw none.
+
 ## Phases
 
 0. **Fork + spike:**
