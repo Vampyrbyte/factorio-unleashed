@@ -53,6 +53,12 @@
    "over32": 7.35,
    "psnr": 23.29
   },
+  "movers": {
+   "mae": 9.29,
+   "over8": 45.59,
+   "over32": 4.88,
+   "psnr": 24.35
+  },
   "natural": {
    "mae": 13.77,
    "over8": 65.52,
@@ -78,10 +84,10 @@
    "psnr": 28.59
   },
   "steam-engine": {
-   "mae": 8.4,
-   "over8": 44.07,
-   "over32": 6.51,
-   "psnr": 25.57
+   "mae": 8.2,
+   "over8": 43.2,
+   "over32": 5.71,
+   "psnr": 25.84
   },
   "transitions": {
    "mae": 8.76,
