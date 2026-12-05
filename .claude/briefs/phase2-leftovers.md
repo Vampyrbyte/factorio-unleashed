@@ -170,3 +170,349 @@ Acceptance (new tests, splitter 10 as in `splitter(0)`, without `know_toggle`):
   81 waits at its exit.
 - `removing_a_splitter_lane_forgets_its_sides`: `know_toggle(10, 0, 0)`, `remove(85)` → feeding 81 no
   longer crosses (re-add 85 with `set_shape(short_lane(85, 6, -1, 0))` first so only `known` differs).
+
+# Movement particles (car dust; the user chose the full version, 2026-12-05)
+
+The game's cars and tanks have `track_particle_triggers` and characters `synced_footstep_particle_triggers`
+and `footprint_particles`: per-tile lists of `create-particle` effects (dust, mud, splashes, stones,
+footprints) made at the wheels or feet. The particles are `optimized-particle` prototypes. The API docs
+give the fields and defaults but not the firing rules, so these are **our rules** (plausible, tuned by
+look.py later):
+- A car or tank fires its tile's trigger **once per tick while moving** (speed above 0.005 tiles/tick).
+- Each effect makes `repeat_count` (+ a random 0..=`repeat_count_deviation`) particles, each kept with
+  `probability`; each particle takes **one random offset** from `offsets` (turned by the mover's
+  orientation when `rotate_offsets`), plus a uniform random point of `offset_deviation`.
+- A value with a `_deviation` is uniform in `[v - d, v + d]`.
+- `speed_from_center`: horizontal speed away from the mover's centre, through the particle's offset (a
+  random direction when the offset is zero); plus the mover's velocity times `movement_multiplier`.
+- Each tick: in the air, position += velocity x `movement_modifier`, vertical speed += `vertical_acceleration`,
+  height += vertical speed; at height <= 0 it is on the ground (height 0), and from then on velocity x=
+  `movement_modifier_when_on_ground` each tick, position += velocity. It dies at `life_time`; the last
+  `fade_away_duration` ticks it fades out linearly.
+- Characters: when the running walk cycle's frame (1-based, `floor(distance / distance_per_frame) %
+  frame_count + 1`) becomes one of `left_footprint_frames` / `right_footprint_frames`, the synced trigger
+  for the tile fires at that foot (`left/right_footprint_offset` turned by orientation), and the tile's
+  footprint particle is put there: variation `round(orientation x 8) % 8`, frame 0 for left and 1 for
+  right, held (not animated).
+
+Order: PT1 (assets), then PT2 (simulation), then PT3 (wiring and drawing). Each is based on the merged
+result of the one before.
+
+## PT1: Particle and movement-trigger data in the assets
+
+Goal: the graphics database has every `optimized-particle`'s look, every entity's movement triggers,
+and the tiles' particle tints.
+
+Context: `client/crates/assets/src/lib.rs` (`GraphicsDb`, the loading loops, `entity_smoke` as the
+pattern), `client/crates/assets/src/smoke.rs` (a similar IR), `client/crates/assets/src/graphics.rs`
+(`Layer`, `LayerKind`, `RenderLayer::parse`, `resolve_variation`, `num`), `client/crates/assets/src/movers.rs`
+(`MoverAnims`, `pose`). Dump examples: `sand-1-dust-vehicle-particle`, `sand-1-stone-vehicle-particle-tiny`
+(10 variations of 12 frames, with `shadows`), `character-footprint-particle` (8 variations of 2 frames);
+`car.track_particle_triggers` (entries with `actions`), `character.synced_footstep_particle_triggers`
+(entries with `actions`, one may have the effect's fields directly), `character.footprint_particles`.
+
+Files: new `client/crates/assets/src/particles.rs`; `client/crates/assets/src/lib.rs`;
+`client/crates/assets/src/graphics.rs` (one parse line); `client/crates/assets/src/movers.rs` (one method).
+
+Interfaces:
+```rust
+// particles.rs
+/// An `optimized-particle`'s look and motion.
+#[derive(Clone, Debug)]
+pub struct ParticleLook {
+    /// Each variation's layers (`pictures`), animated layers carrying their frames.
+    pub variations: Vec<Vec<Layer>>,
+    /// Each variation's shadow layers (`shadows`; empty when none). Marked `LayerKind::Shadow`.
+    pub shadows: Vec<Vec<Layer>>,
+    pub life_time: u32,
+    /// `fade_away_duration`, else min(life_time / 5, 60); at least 1.
+    pub fade_away: u32,
+    /// `movement_modifier` (1).
+    pub movement_modifier: f32,
+    /// `movement_modifier_when_on_ground` (0.8).
+    pub ground_modifier: f32,
+    /// `vertical_acceleration` (-0.004).
+    pub vertical_acceleration: f32,
+    /// `render_layer` ("object") and `render_layer_when_on_ground` ("lower-object").
+    pub render_layer: RenderLayer,
+    pub ground_layer: RenderLayer,
+    /// `draw_shadow_when_on_ground` (true).
+    pub shadow_on_ground: bool,
+}
+impl ParticleLook { pub fn from_prototype(proto: &Value) -> Option<Self>; } // None without life_time or pictures
+
+/// One `create-particle` effect (defaults as the API's: repeat_count 1, probability 1, frame_speed 1,
+/// the rest 0, tint white).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParticleSpawn {
+    pub particle: Arc<str>,
+    pub repeat_count: u16, pub repeat_count_deviation: u16,
+    pub probability: f32,
+    pub initial_height: f32, pub initial_height_deviation: f32,
+    pub initial_vertical_speed: f32, pub initial_vertical_speed_deviation: f32,
+    pub speed_from_center: f32, pub speed_from_center_deviation: f32,
+    pub frame_speed: f32, pub frame_speed_deviation: f32,
+    pub movement_multiplier: f32,
+    pub offsets: Vec<[f32; 2]>,
+    /// `offset_deviation` as [[left, top], [right, bottom]] ([[0, 0], [0, 0]] when absent).
+    pub offset_deviation: [[f32; 2]; 2],
+    pub rotate_offsets: bool,
+    pub tint: [f32; 4],
+    /// `apply_tile_tint`: Some(0) "primary", Some(1) "secondary".
+    pub tile_tint: Option<u8>,
+}
+impl ParticleSpawn { pub fn from_value(v: &Value) -> Option<Self>; } // None unless type is create-particle (or absent) and particle_name is set
+
+/// One `FootstepTriggerEffectItem`: the effects for some tiles (`actions`, else the item itself).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TileTrigger { pub tiles: Vec<Arc<str>>, pub default: bool, pub spawns: Vec<ParticleSpawn> }
+
+/// A footprint: the particle put down on these tiles.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Footprint { pub tiles: Vec<Arc<str>>, pub default: bool, pub particle: Option<Arc<str>> }
+
+/// An entity's movement particles.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MovementParticles {
+    /// `track_particle_triggers` (cars, tanks).
+    pub track: Vec<TileTrigger>,
+    /// `synced_footstep_particle_triggers` (characters).
+    pub footsteps: Vec<TileTrigger>,
+    pub footprints: Vec<Footprint>,
+    pub left_frames: Vec<f32>, pub right_frames: Vec<f32>,
+    pub left_offset: [f32; 2], pub right_offset: [f32; 2],
+}
+impl MovementParticles { pub fn from_prototype(proto: &Value) -> Option<Self>; } // None when track, footsteps and footprints are all empty
+
+/// The trigger for a tile: the one listing it, else the default one. None: nothing on this tile.
+pub fn trigger_for<'a>(list: &'a [TileTrigger], tile: &str) -> Option<&'a TileTrigger>;
+/// The same for footprints (and only one with a particle).
+pub fn footprint_for<'a>(list: &'a [Footprint], tile: &str) -> Option<&'a Arc<str>>;
+
+// lib.rs: GraphicsDb gets
+/// Particle looks (`optimized-particle` prototypes), by name.
+pub particles: HashMap<String, ParticleLook>,
+/// Entities' movement particles, by prototype name (entities with any).
+pub entity_movement: HashMap<String, Arc<MovementParticles>>,
+/// Tiles' `particle_tints` (primary, secondary), by tile name (tiles with them).
+pub tile_particle_tints: HashMap<String, [[f32; 4]; 2]>,
+// lib.rs: `pub mod particles;` and re-export ParticleLook, ParticleSpawn, TileTrigger, Footprint,
+// MovementParticles, trigger_for, footprint_for.
+
+// movers.rs, MoverAnims:
+/// The running pose's frame count (`frame_count` of its first layer), 0 without a running pose.
+pub fn running_frames(&self) -> u32;
+```
+
+Steps:
+1. Colours in the dump come as arrays `[r, g, b]`/`[r, g, b, a]` or objects `{r, g, b, a}` (a defaults
+   to 1); write one `fn colour(v: &Value) -> Option<[f32; 4]>` for both (reuse one in the crate if there is
+   one). Vectors as `[x, y]` or `{x, y}`; boxes as `[[x, y], [x, y]]` or `{left_top, right_bottom}`.
+2. Variations: `variation_count` from the `sheet`/`sheets` object, or the length of the array when
+   `pictures` is a list, else 1; layers of variation i via `graphics::resolve_variation(pictures, i, ..)`
+   (for a `{sheet: ...}` value pass the sheet). Shadows the same, each layer's kind set to
+   `LayerKind::Shadow`.
+3. `RenderLayer::parse`: add `"corpse" | "remnants"` → `Decorative`.
+4. `TileTrigger`: `tiles` (a list; `{}` counts as empty), `use_as_default`; `spawns` from each of
+   `actions` when present, else the item itself as one `ParticleSpawn`. Skip effects that don't parse.
+5. `MoverAnims::running_frames`: the running pose's value; its first layer (follow `layers[0]`,
+   `animations` per the existing `pose_value` data) `frame_count`, default 1 when absent.
+6. Load: every `optimized-particle` into `particles`; for every entity, `MovementParticles::from_prototype`
+   into `entity_movement`; every tile's `particle_tints` (`primary`, `secondary`, both required) into
+   `tile_particle_tints`.
+
+Out of scope: the simulation, drawing, the app crate.
+
+Acceptance (unit tests with `json!` prototypes shaped like the dump's):
+- `sand-1-stone-vehicle-particle-tiny` (copy its JSON from the brief's Context into the test) → 10
+  variations each with one layer whose `anim` has 12 frames, 10 shadow variations, life 30, fade 6,
+  render_layer LowerObject, ground_layer Decorative, modifiers 1 / 0.8, acceleration -0.004.
+- `character-footprint-particle` → 8 variations, fade 125, both layers Decals.
+- A car trigger list with `sand-1` (two actions) and a `{"tiles": {}, "use_as_default": true, "actions":
+  [...]}` entry: `trigger_for(.., "sand-1")` has 2 spawns, `trigger_for(.., "grass-1")` is the default,
+  a list without a default gives None for an unlisted tile.
+- A footstep item with its fields directly (no `actions`) → one spawn; `offset_deviation`
+  `[[-0.2, -0.2], [0.2, 0.2]]`, `apply_tile_tint: "primary"` → `tile_tint == Some(0)`.
+- `ParticleSpawn::from_value` defaults: only `particle_name` set → repeat 1, probability 1, frame_speed 1,
+  tint white, no offsets.
+- `cargo run --release -p unleashed-assets --bin <the crate's dump/report bin, if any>` is not needed;
+  `cargo test -p unleashed-assets` passes.
+
+## PT2: The particle simulation
+
+Goal: `client/crates/app/src/particles.rs` makes particles from `ParticleSpawn`s and moves them tick by
+tick by the rules at the top of this section, and lists them for drawing between ticks.
+
+Context: PT1's `particles.rs` in the assets crate; `client/crates/app/src/smoke.rs` (the same shape:
+`advance_to`, drawing with a fraction, `random(a, b, c)`).
+
+Files: new `client/crates/app/src/particles.rs`; `client/crates/app/src/main.rs` (`mod particles;`);
+`client/crates/app/src/smoke.rs` (make `random` `pub(crate)`).
+
+Interfaces:
+```rust
+/// Where and how to make one effect's particles.
+pub struct SpawnAt<'a> {
+    pub spawn: &'a ParticleSpawn,
+    /// The mover's centre (tiles): offsets are from here, and speed_from_center points away from it.
+    pub origin: [f64; 2],
+    /// Turns, 0 north, clockwise (offsets are turned by it when `rotate_offsets`).
+    pub orientation: f64,
+    /// The mover's velocity, tiles a tick.
+    pub velocity: [f64; 2],
+    /// The tile's particle tints (primary, secondary), when it has them.
+    pub tile_tints: Option<[[f32; 4]; 2]>,
+    /// A fixed variation and frame (footprints): placed at `origin` exactly, not moving, not animated.
+    pub fixed: Option<(u32, u32)>,
+    /// Randomness: the same seed gives the same particles.
+    pub seed: u64,
+}
+
+/// A particle to draw.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnParticle {
+    pub name: Arc<str>,
+    /// Ground position (tiles); the picture is drawn `height` tiles above it, the shadow at it.
+    pub pos: [f64; 2],
+    pub height: f64,
+    pub variation: u32,
+    /// Animation ticks (age x frame_speed), or for a fixed frame `frame / speed` of its layer (so
+    /// `Layer::rect_at` gives that frame): see step 5.
+    pub progress: f64,
+    /// 1, falling to 0 over the last `fade_away` ticks.
+    pub opacity: f64,
+    pub on_ground: bool,
+    pub tint: [f32; 4],
+    /// A fixed frame: draw this frame index of each layer (overrides `progress`).
+    pub frame: Option<u32>,
+}
+
+#[derive(Default)]
+pub struct Particles { /* list, tick: Option<u64> */ }
+impl Particles {
+    /// Makes one effect's particles now (they move from the next tick). Unknown particle: nothing.
+    pub fn spawn(&mut self, at: SpawnAt, looks: &HashMap<String, ParticleLook>);
+    /// Moves every particle on to `tick` (at most 120 ticks at once; further back is skipped), and drops
+    /// the dead. The first call only sets the tick.
+    pub fn advance_to(&mut self, tick: u64, looks: &HashMap<String, ParticleLook>);
+    /// The particles to draw, `frac` (0..1) of the way to the next tick.
+    pub fn drawn(&self, frac: f64, looks: &HashMap<String, ParticleLook>, out: &mut Vec<DrawnParticle>);
+    pub fn len(&self) -> usize;
+}
+/// Most particles alive at once; spawns beyond are dropped.
+const MAX_PARTICLES: usize = 4000;
+```
+
+Steps:
+1. A particle keeps: name, pos, prev_pos, height, prev_height, velocity, vertical speed, age, variation,
+   frame speed, tint, on_ground, fixed frame.
+2. `spawn`: draw randoms from `random(seed, k, j)` (k the particle's index, j a counter per use). Count =
+   `repeat_count + floor(r x (repeat_count_deviation + 1))`; each kept when `r < probability`. Offset:
+   `offsets[floor(r x len)]` (none: [0, 0]); when `rotate_offsets`, turned by `orientation`: angle `a =
+   orientation x 2π`, `(x cos a - y sin a, x sin a + y cos a)` (map y points down: east of north is
+   clockwise, so a north-pointing offset [0, -1] at orientation 0.25 becomes [1, 0]); plus a uniform point
+   of `offset_deviation` (not turned). `pos = origin + offset`. Horizontal speed `s = speed_from_center ±
+   deviation`, direction the unit vector origin → pos (random angle when shorter than 1e-6); velocity =
+   direction x s + `velocity` x `movement_multiplier`. height = initial ± dev, vertical speed = initial ±
+   dev, frame speed = frame_speed ± dev (at least 0). Variation: random over the look's variations. Tint:
+   the tile's tint (`tile_tint` index) when `tile_tints` is Some and the spawn asks for one, else the
+   spawn's `tint`. `fixed`: one particle only (ignore repeat and probability), at `origin`, velocity 0,
+   height 0, on the ground, variation and frame as given.
+3. `advance_to`: per tick, for each particle: prev = current; age += 1; dead when age >= life_time. Not
+   fixed: in the air, pos += velocity x movement_modifier, vertical speed += vertical_acceleration,
+   height += vertical speed, and when height <= 0: height 0, on_ground; on the ground (that tick on),
+   velocity x= ground_modifier, pos += velocity.
+4. `drawn`: pos and height lerped prev → current by `frac`; opacity `min(1, (life_time - age - frac) /
+   fade_away)` clamped to [0, 1]; progress = (age + frac) x frame speed.
+5. Fixed frames: `frame: Some(f)`, progress 0.
+
+Out of scope: drawing, which tile a mover is on, when triggers fire (PT3).
+
+Acceptance (unit tests, with a `ParticleLook` built in the test: one variation, one layer, life 20,
+fade 4, modifiers 0.1 / 0.8, acceleration -0.004):
+- Same seed → same particles; another seed → a different position.
+- repeat_count 7, deviation 0, probability 1 → 7 particles; probability 0.3 over seeds 0..1000 → mean
+  count between 1.9 and 2.3.
+- Offset [0, -1] with rotate_offsets at orientation 0.25 and no deviation → particle at origin + [1, 0];
+  without rotate_offsets → origin + [0, -1].
+- speed_from_center 0.01, offset [1, 0], height 0.2, vertical speed 0.02: after 1 tick x = origin + 1 +
+  0.001, height 0.2 + 0.016; it lands (on_ground) on the tick height first goes <= 0 (work out the tick
+  in the test from the formula), and after that x moves by velocity x 0.8, x 0.8 ... per tick.
+- Dies at age 20: present after 19 ticks, gone after 20. Opacity at age 16, frac 0 → 1; at age 18 → 0.5.
+- Fixed: a footprint stays at origin with frame Some(1) until it dies.
+- MAX_PARTICLES: spawning 5000 keeps 4000.
+
+## PT3: Movers make particles, and they are drawn
+
+Goal: moving cars and tanks throw their tile's particles, running characters their footstep particles and
+footprints, and the particles are drawn (with shadows) in their render layers.
+
+Context: PT1, PT2; `client/crates/app/src/game.rs` (`scene`: `mover_poses`, the smoke block "The smoke
+simulation runs at the animation clock", `belt_time`, `Game` fields), `client/crates/app/src/graphics.rs`
+(`place_smoke` as the pattern, `push_frame`, `pass`, `SortKey`), `client/crates/world/src/lib.rs`
+(`Chunk::tiles`, `tile_protos`, `CHUNK_SIZE`), `client/crates/world/src/motion.rs` (`Pose`:
+`distance`, `speed` in tiles a tick).
+
+Files: `client/crates/app/src/game.rs`, `client/crates/app/src/graphics.rs`, `client/crates/world/src/lib.rs`.
+
+Interfaces:
+```rust
+// world/src/lib.rs, World:
+/// The tile prototype id at a map position (tiles), if its chunk's tiles are in.
+pub fn tile_at(&self, x: f64, y: f64) -> Option<u32>;
+
+// graphics.rs, Graphics:
+/// Adds the particles' pictures (and shadows) to `out`.
+pub fn place_particles(&mut self, particles: &[crate::particles::DrawnParticle], out: &mut Vec<(SortKey, SpriteInstance)>);
+
+// game.rs, Game gets:
+particles: crate::particles::Particles,
+particle_scratch: Vec<crate::particles::DrawnParticle>,
+/// The last tick movers made particles for.
+particle_tick: Option<u64>,
+/// Each character's running frame (1-based) the last time it was looked at, by unit.
+foot_frames: HashMap<u64, u32>,
+```
+
+Steps:
+1. `tile_at`: chunk `(floor(x / CHUNK_SIZE), floor(y / CHUNK_SIZE))`; tile index `(ty - cy x CHUNK_SIZE) x
+   CHUNK_SIZE + (tx - cx x CHUNK_SIZE)` with `tx = floor(x)`, `ty = floor(y)`; None when the chunk is
+   missing or its `tiles` is empty. Test it.
+2. In `scene`, next to the smoke block (graphics ready, db available): `let (t, frac) = belt_time(ticks)`.
+   For each tick `s` in `(particle_tick, t]` (at most the last 10; the first call only sets `particle_tick`),
+   for each mover in `mover_poses` (and the controlled character, with its pose) whose prototype has
+   `db.entity_movement`:
+   - `track` not empty and `pose.speed > 0.005`: tile name at `pose.pos` (`tile_at` → `tile_protos` name);
+     `trigger_for(track, tile)`; for each spawn i: `particles.spawn(SpawnAt { origin: pose.pos,
+     orientation: pose.orientation, velocity: pose_velocity(&pose) , tile_tints:
+     db.tile_particle_tints.get(tile), fixed: None, seed: hash of (unit, s, i) })`. Use the pose at `s`
+     only if it is cheap to get from the tracks; else the frame's pose for every `s` (say which in the
+     commit).
+   - Characters (`footsteps` or `footprints` not empty, `running_frames() > 0`, pose RUNNING or
+     RUNNING_GUN): frame = `floor(pose.distance / distance_per_frame) % running_frames + 1`. When it differs
+     from `foot_frames[unit]` and is in `left_frames` (or `right_frames`): foot point = pose.pos + the
+     foot offset turned by orientation (as PT2's rule); the tile there; `trigger_for(footsteps, tile)` spawns
+     at the foot point (origin = foot point); `footprint_for(footprints, tile)` → one `fixed` spawn at the
+     foot point with variation `round(orientation x 8) % 8`, frame 0 left / 1 right (a `ParticleSpawn` with
+     just that particle name). Store the frame in `foot_frames`. Do this once per frame, not per tick.
+   The movers need their unit here: carry it in `mover_poses` if it isn't already.
+3. Then `particles.advance_to(t, &db.particles)`, `particles.drawn(frac, ..)` into `particle_scratch`, and
+   `g.place_particles(&particle_scratch, &mut self.sorted)`.
+4. `place_particles`: for each particle, its look; the variation's layers drawn at `(x + shift, y - height
+   + shift)` (tiles), size `layer.size_tiles()`, tint = layer.tint x particle tint, all four channels x
+   opacity (premultiplied); progress as given, or for `frame: Some(f)` push that frame (`anim.frames[f %
+   len]`, or `layer.rect`). Render layer: `ground_layer` when on the ground, else `render_layer`; sort key
+   `(pass(false), layer, (y x 256) floor, (x x 256) floor, k)`. Shadows: when the look has them and (not on
+   the ground or `shadow_on_ground`), the shadow variation's layers at `(x, y)` with the shadow pass key,
+   same opacity.
+5. Footprints and dust must not pile up when nobody looks: `foot_frames` entries for units not seen this
+   frame are removed.
+
+Out of scope: water/mud tile effects beyond their particles, `regular_trigger_effect`,
+`ended_on_ground_trigger_effect`, `tail_length`, spiders, trains.
+
+Acceptance:
+- `tile_at` test; a test that a character crossing frame 4 → 5 fires a left foot and 5 → 5 doesn't (factor
+  the frame-crossing check into a pure fn `fn foot_event(prev: Option<u32>, now: u32, left: &[f32], right:
+  &[f32]) -> Option<bool>` (Some(false) left, Some(true) right), and test it).
+- `cargo test --workspace`, clippy, fmt clean. Live check by the tester (`movers` scene: the car circles).
