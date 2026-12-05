@@ -20,6 +20,8 @@
 -- "logistics" belts carrying items, fed and emptied by inserters, kept running by the mod.
 -- "movers" biters walking to and fro, a car driving a circle and a character walking a square,
 -- kept moving by the mod.
+-- "splitters" three splitters fed and emptied by loaders on infinity chests: an output priority, a
+-- blocked output and saturated inputs.
 --
 -- Moving the player, for a person to look at a view (look.py):
 --   {"t":"goto", "id":N, "x":X, "y":Y, "zoom":Z}
@@ -610,6 +612,90 @@ local function logistics_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
 
+-- Splitters fed and emptied by loaders on infinity chests, one row each, all flowing east. Top: an
+-- output priority on the left (north) output, so the right one stays empty. Middle: the right (south)
+-- output ends in nothing, so it backs up and everything goes left. Bottom: both inputs saturated, both
+-- outputs taken away. The sources are loaders on chests that never run dry, so every input is full.
+local function splitters_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local east = defines.direction.east
+  local area = { { cx - 14, cy - 10 }, { cx + 14, cy + 10 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 10, cy + 10 do
+    for x = cx - 14, cx + 14 do
+      tiles[#tiles + 1] = { name = "sand-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+
+  local placed, failed = 0, {}
+  local function tile(name, x, y, direction, kind)
+    local e = surface.create_entity {
+      name = name, position = { x + 0.5, y + 0.5 }, direction = direction, force = "player", type = kind,
+    }
+    if e then placed = placed + 1 else failed[#failed + 1] = name end
+    return e
+  end
+  -- A 1x1 loader on tile (x, y) moving items east: "output" takes from the chest on its west and puts
+  -- them on the belt east of it, "input" takes from the belt west of it into the chest on its east.
+  local function loader(x, y, kind)
+    return tile("loader-1x1", x, y, east, kind)
+  end
+  -- An infinity chest that keeps a full stack of iron plates in it.
+  local function source(x, y)
+    local e = tile("infinity-chest", x, y)
+    if e then e.set_infinity_container_filter(1, { name = "iron-plate", count = 100, mode = "exactly" }) end
+  end
+  -- An infinity chest that deletes whatever goes in.
+  local function sink(x, y)
+    local e = tile("infinity-chest", x, y)
+    if e then e.remove_unfiltered_items = true end
+  end
+  local function belt(x0, x1, y)
+    for x = x0, x1 do tile("transport-belt", x, y, east) end
+  end
+  -- A source on row y (and also on row y + 1 when both), belts to a splitter whose top tile is at
+  -- (sx, y), and output belts on rows y and y + 1 from sx + 1 to x1.
+  local function row(y, both)
+    local x0, sx = cx - 12, cx - 4
+    for _, r in ipairs(both and { y, y + 1 } or { y }) do
+      source(x0, r)
+      loader(x0 + 1, r, "output")
+      belt(x0 + 2, sx - 1, r)
+    end
+    local s = surface.create_entity {
+      name = "splitter", position = { sx + 0.5, y + 1 }, direction = east, force = "player",
+    }
+    if s then placed = placed + 1 else failed[#failed + 1] = "splitter" end
+    return s
+  end
+  -- Ends the output on row y at x1: a loader into a sink chest.
+  local function drain(x1, y)
+    belt(cx - 3, x1, y)
+    sink(x1 + 2, y)
+    loader(x1 + 1, y, "input")
+  end
+
+  local top = row(cy - 7, false)
+  if top then top.splitter_output_priority = "left" end
+  drain(cx + 9, cy - 7)
+  drain(cx + 9, cy - 6)
+
+  row(cy - 1, false)
+  drain(cx + 9, cy - 1)
+  belt(cx - 3, cx + 6, cy)
+
+  row(cy + 5, true)
+  drain(cx + 9, cy + 5)
+  drain(cx + 9, cy + 6)
+
+  return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
+end
+
 -- Things that keep moving: biters walking to and fro between two spots, a car driving a circle and a
 -- character walking a square. tick_movers keeps them going.
 local DIRS = {
@@ -747,6 +833,9 @@ local function scene(msg)
   end
   if msg.name == "movers" then
     return movers_scene(msg, surface)
+  end
+  if msg.name == "splitters" then
+    return splitters_scene(msg, surface)
   end
   if msg.name ~= "transitions" then
     return { t = "scene_error", id = msg.id, error = "unknown scene " .. tostring(msg.name) }

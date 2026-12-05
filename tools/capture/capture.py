@@ -86,7 +86,7 @@ def parse_args():
                     help="with --burst and --scene machines: afterwards remove the machines, wait for their smoke to clear and "
                          "take the same view again (background.png), to measure the smoke against")
     ap.add_argument("--every", type=int, help="ticks between --burst screenshots (default 1)")
-    ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics", "movers"],
+    ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics", "movers", "splitters"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
     ap.add_argument("--water-tick", type=int, default=0, help="the game screenshot's water animation tick (default 0)")
