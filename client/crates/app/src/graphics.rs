@@ -60,7 +60,7 @@ const PLAYER_COLOUR: [f32; 4] = [0.869, 0.5, 0.13, 0.5];
 
 /// How high an inserter's arm joins its platform, and how high its hand is held, in tiles (drawn as
 /// an upward offset; tuned against the game's screenshots).
-const ARM_BASE_HEIGHT: f64 = -0.1;
+const ARM_BASE_HEIGHT: f64 = -0.05;
 const ARM_HAND_HEIGHT: f64 = 0.0;
 /// How high the hand is lifted half way through a swing, in tiles (the game's held stack rises about
 /// 0.5 to 0.65 tiles there, measured with `held_stack_position`).
