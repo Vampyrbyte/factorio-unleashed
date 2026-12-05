@@ -31,7 +31,7 @@ use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
 use camera::Camera;
-use game::Game;
+use game::{Game, pose_velocity};
 use stats::{FrameLog, FrameStats};
 
 const USAGE: &str = "\
@@ -412,9 +412,9 @@ impl App {
             }
             applied = game.oldest_applied.take();
             if self.follow
-                && let Some(p) = game.player_position()
+                && let Some(pose) = game.player_pose(ticks)
             {
-                self.camera.follow(p, game.world.tick, ticks, dt);
+                self.camera.follow_now(DVec2::from(pose.pos), pose_velocity(&pose), dt);
             }
             game.follow_camera(self.camera.centre, half_extent);
             (sprites, boxes, lighting) = game.scene(self.camera.centre, half_extent, ticks);

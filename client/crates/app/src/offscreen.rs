@@ -68,6 +68,8 @@ pub fn run(req: Request) -> Result<()> {
     let install = unleashed_assets::Install::find(req.factorio.clone()).context("finding the Factorio install")?;
     let mut game = Game::connect(req.bridge_port, req.binary, Some(Graphics::new(install)))?;
     game.daytime = req.daytime;
+    // Captures compare against the game's own frame of the same tick: movers are drawn at the tick.
+    game.glide_movers = false;
 
     let mut camera = Camera::new();
     camera.centre = req.at;
