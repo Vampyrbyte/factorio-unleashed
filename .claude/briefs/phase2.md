@@ -419,3 +419,180 @@ Acceptance: `luac -p tools/capture/unleashed-capture/control.lua` (or `lua -e 'l
 `luac` is missing) parses; `python3 -c "import json; json.load(open('tools/capture/cases.json'))"`
 passes; the existing scenes' code is unchanged apart from the reset line and the dispatch entry. The
 tester runs it in the game afterwards.
+
+# Wave 2
+
+Against `phase2` with MP1, MO1, MA1 and CS2 merged. MW1 first, then MW2 on top of it (both change
+`game.rs`).
+
+## MW1: Movers and the player drawn from the motion tracks
+
+Goal: movers glide `p` ticks behind the clock, the player is drawn at the clock from `Predicted`, and the
+follow camera tracks the predicted player.
+
+Context: `client/crates/app/src/game.rs` (`Game`, `update`, `scene`: the `draw` closure and the loops
+"for m in w.movers.values()" and "The controlled character"; `player_position`),
+`client/crates/app/src/main.rs` (around `animation_ticks` and `camera.follow`),
+`client/crates/app/src/camera.rs` (`follow` and its tests), `client/crates/app/src/offscreen.rs`,
+`client/crates/world/src/motion.rs` (`Tracks`, `Predicted`, `Pose`, `Sample`), `World::player_state`,
+`mover_period`, `movers_tick` (MP1).
+
+Files: `client/crates/app/src/game.rs`, `client/crates/app/src/camera.rs`, `client/crates/app/src/main.rs`,
+`client/crates/app/src/offscreen.rs`.
+
+Interfaces:
+```rust
+// game.rs, Game gets:
+tracks: unleashed_world::motion::Tracks,
+predicted: unleashed_world::motion::Predicted,
+/// Draw movers `mover_period` ticks behind the clock (true), or at it (false: offscreen captures, which
+/// compare against the game's own frame of the same tick).
+pub glide_movers: bool,   // true in `connect`
+pub fn player_pose(&mut self, ticks: f64) -> Option<Pose>;   // replaces player_position()
+/// The animation time movers are drawn at.
+fn mover_time(ticks: f64, period: u32, glide: bool) -> f64;   // glide ? ticks - period : ticks
+/// A pose's velocity in tiles per second (x east, y south).
+pub fn pose_velocity(p: &Pose) -> DVec2;   // speed * 60 * (sin(2π o), -cos(2π o))
+
+// camera.rs:
+/// Follows a target already predicted to the time shown: `target` where it is now (tiles), `velocity`
+/// its velocity (tiles per second).
+pub fn follow_now(&mut self, target: DVec2, velocity: DVec2, dt: f64);
+```
+
+Steps:
+1. `update()`: after `self.world.apply(env.tick, &env.msg)`:
+   - `ServerMsg::Movers { part, parts, .. }` with `part == parts`: `self.tracks.round(self.world.movers_tick,
+     self.world.movers.iter().map(|(u, m)| (*u, [m.x as f64 / 256.0, m.y as f64 / 256.0],
+     m.orientation.map(|o| o as f64 / 1000.0))))`.
+   - `ServerMsg::Me(_)`: if `self.world.player` is Some((_, pos)): `self.predicted.push(Sample { tick:
+     env.tick.unwrap_or(self.world.tick), pos, orientation: None }, walking)` with `walking =
+     player_state.walking || player_state.vehicle_speed.is_some_and(|s| s.abs() > 1e-6)`.
+   - `ServerMsg::Welcome(_) | ServerMsg::Surface(_)`: `self.tracks.clear(); self.predicted.clear();`.
+2. `player_pose(ticks)`: `self.predicted.at(ticks)`, or, when that is None, a pose at `self.world.player`'s
+   position (orientation 0, distance 0, speed 0); None without a player. Calling it twice with the same
+   `ticks` gives the same pose (MO1's `at` with an unchanged `t`).
+3. `scene()`: before the `draw` closure is made (it borrows `self`), compute
+   - `let mt = mover_time(ticks, w.mover_period, self.glide_movers);` and
+     `let mover_poses: Vec<(u32 /*proto*/, Pose)> = w.movers.iter().map(|(u, m)| (m.proto,
+     self.tracks.at(*u, mt).unwrap_or(<pose at m.x/256, m.y/256, orientation from m.orientation or 0>)))`
+   - `let player_pose = self.player_pose(ticks);` (take `w` after it, or restructure the borrows as
+     needed: `player_pose` needs `&mut self`).
+   Then draw each mover at `x = (pos[0] * 256.0).round() as i64` (same for y) with `dir16 =
+   ((orientation * 16.0).round() as u32 % 16) as u8`; and the player at its pose's position with
+   `w.player_dir` as today. Skip the player character when `w.player_state.vehicle.is_some()` (it sits in
+   the vehicle, which is a mover). Leave everything else in the loop as it is.
+4. `camera.rs`: split the spring out of `follow`: a private `fn spring(&mut self, goal: DVec2, v_t: DVec2,
+   dt: f64)` holding everything from `if self.centre.distance(goal) > FOLLOW_JUMP` to the end of `follow`
+   (it needs `self.follow`'s `velocity`; keep it in `Follow`). `follow` computes `goal` and `v_t` as now
+   and calls it. `follow_now(target, velocity, dt)`: if `self.follow` is None, create it as `follow` does
+   (sample target, tick 0, carrying on from the hand pan); then `self.pan_velocity = ZERO` and
+   `self.spring(target, velocity, dt)`.
+5. `main.rs`: replace `game.player_position()` + `self.camera.follow(p, game.world.tick, ticks, dt)` with
+   `game.player_pose(ticks)` + `self.camera.follow_now(DVec2::from(pose.pos), pose_velocity(&pose), dt)`.
+   Fix any other `player_position` caller (offscreen) to use `player_pose(<its ticks>)`.
+6. `offscreen.rs`: set `game.glide_movers = false` after connecting.
+
+Out of scope: poses and animation frames (MW2); the protocol; `motion.rs`.
+
+Acceptance (`cargo test --workspace`, `cargo clippy --workspace --all-targets`, `cargo fmt --check`):
+- game.rs tests: `mover_time(100.5, 2, true)` = 98.5; `mover_time(100.5, 2, false)` = 100.5.
+  `pose_velocity` of orientation 0.25, speed 0.1 → (6, 0) (1e-9); orientation 0.5, speed 0.1 → (0, 6).
+- camera.rs test: `follow_now` with a target moving east at 6 tiles/s (target = 6 t, velocity (6, 0)), 240
+  frames at dt 1/240 starting with the camera on the target: the centre stays within 0.01 tiles of the
+  target on every frame. The existing `follow` tests still pass unchanged.
+- `cargo build --release -p unleashed-app` (or the app crate's name) builds.
+
+## MW2: Poses and animation frames for movers and the player
+
+Goal: characters, units and cars are drawn in their pose (idle, running, gun, mining; run; body and turret)
+at their smooth orientation, with walk cycles following the distance travelled.
+
+Context: MW1 merged. `client/crates/assets/src/movers.rs` (`pose`, `MoverKind`, `MoverAnims`,
+`distance_per_frame`), `client/crates/assets/src/graphics.rs` (`Selector::pose`, `Layer::rect_at`:
+frame = floor(progress * anim.speed)), `client/crates/app/src/graphics.rs` (`Placed`, `place`, where
+`progress` is computed and passed to `push_frame`), `client/crates/app/src/game.rs` (the `draw` closure,
+the mover and player drawing from MW1).
+
+Files: `client/crates/app/src/graphics.rs`, `client/crates/app/src/game.rs`, `client/crates/app/src/movers.rs`
+(new; `mod movers;` in `main.rs`).
+
+Interfaces:
+```rust
+// app/src/movers.rs
+use unleashed_assets::{pose, MoverKind};
+use unleashed_world::{motion::Pose, PlayerState};
+
+/// Faster than this (tiles per tick) a character counts as moving.
+pub const MOVING: f64 = 0.01;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoverLook {
+    /// `unleashed_assets::pose` id.
+    pub pose: u8,
+    /// Distance-driven poses: the animation frame (fractional; frames advance one per
+    /// `distance_per_frame` tiles). None: the pose plays by time.
+    pub frame: Option<f64>,
+    /// The animation clock (ticks), for poses that play by time.
+    pub ticks: f64,
+    /// Orientation in 1/65536 turns.
+    pub orientation: u16,
+}
+
+/// The look of a mover of `kind` at `p`. `state`: the player's (`me`), None for other movers.
+/// `facing`: an orientation (turns) that overrides `p.orientation`, for the player.
+pub fn mover_look(kind: MoverKind, distance_per_frame: f64, p: &Pose, ticks: f64,
+                  state: Option<&PlayerState>, facing: Option<f64>) -> MoverLook;
+
+/// The progress to give `Layer::rect_at` for a layer of a mover (its animation speed `speed`).
+pub fn layer_progress(look: &MoverLook, speed: f32) -> f64;
+
+// app/src/graphics.rs
+pub struct Placed<'a> { ..., /// Movers and the player: pose, frame and orientation.
+    pub mover: Option<crate::movers::MoverLook> }
+impl Graphics { /// A prototype's mover animations, if it has any.
+    pub fn mover_anims(&self, name: &str) -> Option<Arc<unleashed_assets::MoverAnims>>; }
+```
+
+Steps:
+1. `mover_look`:
+   - `orientation` = `((facing.unwrap_or(p.orientation).rem_euclid(1.0) * 65536.0).round() as u32 % 65536)
+     as u16`.
+   - Character: `moving = p.speed > MOVING`; `shooting = state.is_some_and(|s| s.shooting)`; `mining =
+     state.is_some_and(|s| s.mining.is_some())`. Pose: `mining && !moving` → MINING (frame None);
+     moving → RUNNING_GUN if shooting else RUNNING, frame `Some(p.distance / dpf)`; else IDLE_GUN if
+     shooting else IDLE (frame None).
+   - Unit and Car: RUNNING, frame `Some(p.distance / dpf)`.
+   - `ticks` = the `ticks` argument. A `dpf` not above 0 counts as 1.
+2. `layer_progress(look, speed)`: `match look.frame { Some(f) if speed > 0.0 => f / speed as f64, Some(_) =>
+   0.0, None => look.ticks }`.
+3. `graphics.rs`:
+   - `Placed` gets `mover: Option<MoverLook>` (every existing `Placed { .. }` literal gets `mover: None`, or
+     takes it from `..placed`).
+   - `place()`: `sel.pose = e.mover.map_or(0, |m| m.pose)`, and when `e.mover` is Some, `sel.orientation
+     = Some(m.orientation)` (overrides `e.orientation`).
+   - Where `place()` passes `progress` to `push_frame` for the entity's own layers: with `e.mover` Some,
+     pass `layer_progress(&m, layer.anim.as_ref().map_or(1.0, |a| a.speed))` per layer instead.
+   - `mover_anims(name)`: `self.db.as_ref()?.entities.get(name)?.mover.clone()`.
+4. `game.rs`:
+   - Give the `draw` closure one more parameter, `mover: Option<MoverLook>`, put into `placed.mover`
+     (every existing call passes None).
+   - Movers: look up `g.mover_anims(&proto_name)`; with Some(a), `mover_look(a.kind, a.distance_per_frame,
+     &pose, mt, None, None)` (`mt` the mover time from MW1); pass it. Without, draw as MW1 does.
+   - The player: same with `Some(&w.player_state)` and `facing = Some(match w.player_state.angle { Some(a)
+     if w.player_state.walking => a, _ => w.player_dir as f64 / 16.0 })`, at `ticks`.
+   - Look up the graphics before the closure borrows `self` if needed (collect the looks into the
+     `mover_poses` vector from MW1).
+
+Out of scope: armour sets, attack poses for biters (no attack signal yet: units always RUNNING), car
+lights, spiders.
+
+Acceptance (`cargo test --workspace`, clippy, fmt; unit tests in `app/src/movers.rs`):
+- Character, speed 0.15, distance 1.3, dpf 0.13, no state: RUNNING, frame Some(10.0) (1e-9).
+- Character, speed 0, state mining Some(0.5): MINING, frame None. State shooting, speed 0: IDLE_GUN.
+  Shooting, speed 0.15: RUNNING_GUN. Speed 0, no state: IDLE, frame None, ticks as given.
+- Unit, speed 0, distance 0.25, dpf 0.125: RUNNING, frame Some(2.0).
+- Orientation 0.25 → 16384; facing Some(0.5) with p.orientation 0.25 → 32768; orientation 1.0 → 0.
+- `layer_progress` with frame Some(10.0) and speed 0.6 → 16.6667 (1e-4), and `floor(16.6667 * 0.6)` = 10;
+  frame None, ticks 42.5 → 42.5; frame Some(3.0), speed 0 → 0.
+- `cargo build --release` builds.
