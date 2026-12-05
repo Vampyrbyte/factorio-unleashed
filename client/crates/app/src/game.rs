@@ -78,8 +78,9 @@ pub struct Game {
     tracks: Tracks,
     /// The controlled character's track, from its `me` samples.
     predicted: Predicted,
-    /// Draw movers `mover_period` ticks behind the clock (true), or at it (false: offscreen captures,
-    /// which compare against the game's own frame of the same tick).
+    /// Draw movers `mover_period` ticks behind the clock and the player predicted to it (true), or both
+    /// exactly where the bridge last put them (false: offscreen captures, which compare against the
+    /// game's own frame of that tick).
     pub glide_movers: bool,
 }
 
@@ -374,8 +375,11 @@ impl Game {
 
     /// The controlled character's pose at `ticks` (the animation time), from its predicted track. Before
     /// the track has a sample, where the world has the character. None without a character.
+    /// Without `glide_movers` (offscreen), exactly where the last `me` put it.
     pub fn player_pose(&mut self, ticks: f64) -> Option<Pose> {
-        if let Some(pose) = self.predicted.at(ticks) {
+        if self.glide_movers
+            && let Some(pose) = self.predicted.at(ticks)
+        {
             return Some(pose);
         }
         let (_, pos) = self.world.player?;
@@ -417,22 +421,37 @@ impl Game {
         }
         // Movers and the player at the time they are drawn, from their motion tracks. The player's track
         // needs `self` mutably, so it is read before the world is borrowed.
+        let player_pose = self.player_pose(ticks);
         let mt = mover_time(ticks, self.world.mover_period, self.glide_movers);
+        let glide = self.glide_movers;
+        let movers_tick = self.world.movers_tick as f64;
+        let vehicle = self.world.player_state.vehicle;
         let mover_poses: Vec<(u32, Pose)> = self
             .world
             .movers
             .iter()
             .map(|(u, m)| {
-                let fallback = Pose {
+                let sent = Pose {
                     pos: [m.x as f64 / 256.0, m.y as f64 / 256.0],
                     orientation: m.orientation.map_or(0.0, |o| o as f64 / 1000.0),
                     distance: 0.0,
                     speed: 0.0,
                 };
-                (m.proto, self.tracks.at(*u, mt).unwrap_or(fallback))
+                let pose = match (glide, self.tracks.at(*u, if glide { mt } else { movers_tick })) {
+                    // Offscreen: exactly where the last round put it (its track only for the facing).
+                    (false, Some(t)) => Pose { orientation: t.orientation, ..sent },
+                    // The vehicle the player drives goes with the player's predicted pose (the camera
+                    // follows that), not behind the clock with the other movers.
+                    (true, Some(t)) if vehicle == Some(*u) => match player_pose {
+                        Some(p) => Pose { orientation: t.orientation, ..p },
+                        None => t,
+                    },
+                    (_, Some(t)) => t,
+                    (_, None) => sent,
+                };
+                (m.proto, pose)
             })
             .collect();
-        let player_pose = self.player_pose(ticks);
         let w = &self.world;
         let lo = ((centre - half_extent) / CHUNK_SIZE as f64).floor() - 1.0;
         let hi = ((centre + half_extent) / CHUNK_SIZE as f64).floor() + 1.0;
