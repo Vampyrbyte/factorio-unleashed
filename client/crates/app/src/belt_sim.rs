@@ -594,9 +594,24 @@ impl BeltSim {
             // An input loader takes its items at the exit: its front item is not held where it is.
             lane.front_limit = if lane.takes_items() { 0 } else { lane.items.first().map_or(0, |item| item.pos) };
         }
+        // The items run on for the ticks since the read, across the lane's end onto the lane it joins
+        // (as `move_chain` does), where there is room.
+        let onward = match lane.join {
+            Some(Join::Back(k)) if k != key && !lane.off => Some(k),
+            _ => None,
+        };
+        let front_limit = lane.front_limit;
+        if onward.is_some() {
+            lane.front_limit = i32::MIN / 2;
+        }
         for _ in 0..steps {
             move_lane(lane);
         }
+        lane.front_limit = front_limit;
+        if let Some(k) = onward {
+            self.run_on(key, k);
+        }
+        self.close_up(key);
         for item in kept {
             let at = self.lanes.get(&key).map_or(0, |lane| lane.items.partition_point(|other| other.pos < item.pos));
             self.insert_item(key, at, item);
@@ -609,6 +624,88 @@ impl BeltSim {
         }
         if self.lanes.get(&key).is_some_and(|lane| lane.shape.kind == 7 && lane.shape.extra == 2) {
             self.drop_handed_on(key, read_tick);
+        }
+    }
+
+    /// After a read of lane `key`: the game keeps a gap between items, so items ahead of the read's
+    /// front on the lanes it joins (one the client moved itself, and not read since) can't be nearer
+    /// than a gap to it: they are further on than the client has them. They are moved on to a gap
+    /// ahead of it, and the ones ahead of them too where they are nearer than a gap, as far as the
+    /// belts' ends. Without this, items the client simulated for a while hold back the items a read
+    /// has just put right, and the lane is behind again by the next read.
+    fn close_up(&mut self, key: i64) {
+        let mut from = key;
+        for _ in 0..4 {
+            let Some(lane) = self.lanes.get(&from) else {
+                return;
+            };
+            let (Some(front), Some(Join::Back(to))) = (lane.items.first().copied(), lane.join) else {
+                return;
+            };
+            let step = lane.shape.step;
+            let Some(target) = self.lanes.get_mut(&to) else {
+                return;
+            };
+            if target.shape.step != step || to == key {
+                return;
+            }
+            let mut bound = target.shape.length + front.pos - GAP;
+            let mut moved = false;
+            for item in target.items.iter_mut().rev() {
+                if bound < 0 {
+                    break;
+                }
+                if item.pos > bound {
+                    item.pos = bound;
+                    item.prev = bound;
+                    moved = true;
+                }
+                bound = item.pos - GAP;
+            }
+            if !moved {
+                return;
+            }
+            from = to;
+        }
+    }
+
+    /// Moves the items of lane `key` that ran past its exit (a negative position) onto the lane `to`
+    /// it joins, at the position that carries on from the exit. An item that has no room there, with
+    /// the ones behind it, waits at the exit.
+    fn run_on(&mut self, key: i64, to: i64) {
+        let Some(target) = self.lanes.get(&to) else {
+            return;
+        };
+        if target.shape.step != self.lanes[&key].shape.step || target.off {
+            self.hold_at_exit(key);
+            return;
+        }
+        let length = target.shape.length;
+        let step = target.shape.step;
+        let tick = self.tick.unwrap_or(0);
+        while self.lanes[&key].items.first().is_some_and(|front| front.pos < 0) {
+            let front = self.lanes[&key].items[0];
+            let pos = (length + front.pos).max(0);
+            let room = self.lanes[&to].items.last().is_none_or(|last| last.pos + GAP <= pos);
+            if !room {
+                break;
+            }
+            let Some(item) = self.take_front(key) else {
+                break;
+            };
+            let at = self.lanes[&to].items.len();
+            self.insert_item(to, at, SimItem { pos, prev: (pos + step).min(length), ..item });
+            self.moved.insert(item.uid, (to, tick));
+        }
+        // What has no room waits at the exit, the items behind it a gap apart.
+        if let Some(lane) = self.lanes.get_mut(&key) {
+            for i in 0..lane.items.len() {
+                if lane.items[i].pos >= 0 && (i == 0 || lane.items[i - 1].pos + GAP <= lane.items[i].pos) {
+                    break;
+                }
+                let least = if i == 0 { 0 } else { lane.items[i - 1].pos + GAP };
+                lane.items[i].pos = least.max(lane.items[i].pos.max(0));
+            }
         }
     }
 
@@ -812,14 +909,37 @@ impl BeltSim {
     /// with room. The candidates come from a hint, the filter, the output priority, or else the
     /// alternation of the two outputs.
     fn hand_on_split(&mut self, unit: u64, side: u8, key: i64) {
-        let Some(lane) = self.lanes.get(&key) else {
+        if !self.cross_split(unit, side, key) {
+            self.hold_at_exit(key);
+        }
+    }
+
+    /// Puts a splitter input's front item back at its exit when it has run past it (see `move_chain`)
+    /// and did not cross: the items behind it are kept a gap behind it again.
+    fn hold_at_exit(&mut self, key: i64) {
+        let Some(lane) = self.lanes.get_mut(&key) else {
             return;
+        };
+        if lane.items.first().is_none_or(|front| front.pos >= 0) {
+            return;
+        }
+        lane.items[0].pos = 0;
+        for i in 1..lane.items.len() {
+            let least = lane.items[i - 1].pos + GAP;
+            lane.items[i].pos = lane.items[i].pos.max(least);
+        }
+    }
+
+    /// `hand_on_split`'s work: whether the front item crossed, or was not due to (false: it is held).
+    fn cross_split(&mut self, unit: u64, side: u8, key: i64) -> bool {
+        let Some(lane) = self.lanes.get(&key) else {
+            return true;
         };
         let Some(front) = lane.items.first().copied() else {
-            return;
+            return true;
         };
-        if front.pos != 0 {
-            return;
+        if front.pos > 0 {
+            return true;
         }
         let extra = lane.shape.extra;
         let out_priority = (extra / 3) % 3;
@@ -839,7 +959,7 @@ impl BeltSim {
                 self.asked.insert((unit, side), now);
                 self.asks.push((unit, side));
             }
-            return;
+            return false;
         }
         let toggle = self.toggle.get(&(unit, side)).copied().unwrap_or(0);
         let candidates = if let Some(half) = hinted {
@@ -856,11 +976,11 @@ impl BeltSim {
         let Some(half) =
             candidates.into_iter().find(|&half| self.can_take(split_output(unit, side, half, lane_split), front.prev))
         else {
-            return;
+            return false;
         };
         let out = split_output(unit, side, half, lane_split);
         let Some(item) = self.take_front(key) else {
-            return;
+            return false;
         };
         if let Some(target) = self.lanes.get(&out) {
             let at = target.items.len();
@@ -884,6 +1004,7 @@ impl BeltSim {
                 }
             }
         }
+        true
     }
 
     /// Item `uid` was seen on output `half` of its splitter side (a hint or a read). The game
@@ -1151,7 +1272,11 @@ impl BeltSim {
             return;
         }
         let step = head.shape.step;
-        let mut limit = head.front_limit;
+        // A splitter input's front item runs on past its exit when it crosses (as the game's does), so
+        // the items behind it keep moving as if it were gone. `hand_on_split` settles an item that
+        // can't cross, back at the exit.
+        let crosses = !head.held && matches!(head.join, Some(Join::Split { .. }));
+        let mut limit = if crosses { -step } else { head.front_limit };
         let mut offsets = Vec::with_capacity(chain.len());
         let mut length_sum = 0;
         for key in chain {
@@ -2065,6 +2190,74 @@ mod tests {
     /// The item ids on a lane, front first.
     fn uids(sim: &BeltSim, key: i64) -> Vec<u64> {
         sim.lane_items(key).unwrap().iter().map(|item| item.uid).collect()
+    }
+
+    #[test]
+    fn items_behind_a_crossing_front_keep_their_pace() {
+        // Output priority on half 0 (extra 3): the item at 3 crosses on the tick it would pass the exit
+        // (to 3 - 8 = -5 on, 72 on the output), and the one behind it keeps moving a full step.
+        let mut sim = splitter(3);
+        sim.set_items(81, 0, &[(1, 5, 3, 1), (2, 5, 67, 1)]);
+        sim.advance_to(1);
+        sim.check_index();
+        assert_eq!(positions(&sim, 81), vec![59]);
+        assert_eq!(pos_on(&sim, 85, 1), Some(72));
+    }
+
+    #[test]
+    fn items_behind_a_held_front_stay_a_gap_behind_it() {
+        // Both outputs have an item at their entry, so the item at 3 can't cross: it waits at the exit.
+        let mut sim = splitter(3);
+        sim.set_items(85, 0, &[(7, 5, 100, 1)]);
+        sim.set_items(87, 0, &[(8, 5, 100, 1)]);
+        sim.set_items(81, 0, &[(1, 5, 3, 1), (2, 5, 67, 1)]);
+        sim.advance_to(1);
+        sim.check_index();
+        assert_eq!(positions(&sim, 81), vec![0, 64]);
+    }
+
+    #[test]
+    fn read_runs_its_items_on_across_the_lane_end_for_the_ticks_since() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(east(2, 1, 256, 0));
+        sim.advance_to(0);
+        sim.advance_to(3);
+        // The game had the item 8 from the exit of lane 9 on tick 0; three ticks on it is 16 into 17.
+        sim.set_items(9, 0, &[(1, 5, 8, 1)]);
+        sim.check_index();
+        assert_eq!(pos_on(&sim, 17, 1), Some(240));
+        assert!(positions(&sim, 9).is_empty());
+    }
+
+    #[test]
+    fn read_leaves_an_item_that_has_no_room_ahead_at_the_exit() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(east(2, 1, 256, 0));
+        sim.advance_to(0);
+        sim.advance_to(3);
+        sim.set_items(17, 3, &[(5, 5, 192, 1)]);
+        sim.set_items(9, 0, &[(1, 5, 8, 1)]);
+        sim.check_index();
+        assert_eq!(positions(&sim, 9), vec![0]);
+        assert_eq!(positions(&sim, 17), vec![192]);
+    }
+
+    #[test]
+    fn read_moves_on_the_items_ahead_that_are_nearer_than_a_gap() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(east(2, 1, 256, 0));
+        sim.advance_to(0);
+        sim.advance_to(1);
+        // The client has an item on lane 17 at 250 and one at 100; the read puts lane 9's front at 20,
+        // so the first is nearer than a gap to it: the game has it at 212 or further on.
+        sim.set_items(17, 1, &[(5, 5, 100, 1), (6, 5, 250, 1)]);
+        sim.set_items(9, 1, &[(1, 5, 20, 1)]);
+        sim.check_index();
+        assert_eq!(positions(&sim, 17), vec![100, 212]);
+        assert_eq!(positions(&sim, 9), vec![20]);
     }
 
     #[test]
