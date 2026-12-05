@@ -439,8 +439,8 @@ impl Game {
                     speed: 0.0,
                 };
                 let pose = match (glide, self.tracks.at(*u, if glide { mt } else { movers_tick })) {
-                    // Offscreen: exactly where the last round put it (its track only for the facing).
-                    (false, Some(t)) => Pose { orientation: t.orientation, ..sent },
+                    // Offscreen: exactly where the last round put it (facing, distance and speed from its track).
+                    (false, Some(t)) => Pose { pos: sent.pos, ..t },
                     // The vehicle the player drives goes with the player's predicted pose (the camera
                     // follows that), not behind the clock with the other movers.
                     (true, Some(t)) if vehicle == Some(*u) => match player_pose {
