@@ -518,3 +518,102 @@ Acceptance:
   the frame-crossing check into a pure fn `fn foot_event(prev: Option<u32>, now: u32, left: &[f32], right:
   &[f32]) -> Option<bool>` (Some(false) left, Some(true) right), and test it).
 - `cargo test --workspace`, clippy, fmt clean. Live check by the tester (`movers` scene: the car circles).
+
+---
+
+## SW2 (bridge): `bsx`, the client asks for a splitter side's hints
+
+**Why:** the client's splitter waits until it knows which output a side's next item goes to. Hints
+(`sx`) tell it, but the bridge sends none for a side packed with one kind of item (`split_packed`), so
+such a side never crosses in the client and its outputs run dry. The user's rule: the client never
+guesses, so the bridge must send what the game shows. The client will ask, side by side, while it
+doesn't know a side; the bridge answers with that side's hints even when it is packed.
+
+**Repo:** `~/repos/Unleashed-Bridge`, worktree `~/repos/ub-wt/sw2` on branch `sw2-hint-asks` from `main`.
+
+**Files:** `mod/scripts/belt_sim.lua`, `mod/scripts/belt_items.lua`, `mod/scripts/session.lua`,
+`docs/PROTOCOL.md`, a test in `tests/test_binary.py` (or `tests/test_bridge.py`, wherever `bre` and `sx`
+are tested; follow the nearest existing test).
+
+**Steps:**
+1. `belt_sim.lua`: the state `b` gains `sxa = {}` (a set: `unit * 2 + side` → true). Add it to the table
+   made at the `b = { belts = {}, ... bre = {}, ...}` line (~347). Don't add it to the shape check at ~341;
+   wherever it is used, treat a missing `b.sxa` as empty (`b.sxa = b.sxa or {}` in the handler).
+2. `belt_sim.lua`: a new `function M.ask_hints(cmd)` next to `M.resend`:
+   `cmd.s` is a flat list `[unit, side, unit, side, ...]`. Return at once unless `storage.f3d.bs` exists and
+   `type(cmd.s) == "table"`. Read at most `ASK_MAX = 64` pairs. Keep a pair only when `unit` is a positive
+   whole number, `side` is 0 or 1, and `b.belts[unit]` exists (a loaded belt). For a kept pair:
+   `b.sxa[unit * 2 + side] = true` and `b.wake[unit] = true` (so a quiet splitter is checked next update).
+3. `belt_items.lua`: `function M.ask_hints(cmd) belt_sim.ask_hints(cmd) end` beside `M.resend`.
+   `session.lua`: `handlers.bsx = belt_items.ask_hints` beside `handlers.bre`.
+4. `belt_sim.lua`, the hint loop in `step_watch` (~1058: `for side = 0, sides - 1 do ... if moved and
+   not H.split_packed(...)`): let `asked = b.sxa and b.sxa[v * 2 + side]`. Emit when
+   `asked or (moved and not H.split_packed(b, v, lines, side))`. If it emits (hint units left), clear
+   `b.sxa[v * 2 + side] = nil`. If no hint units are left, keep the ask (the next update tries again), and
+   count `sx_skipped` as now. Count asked emissions in `M.counts.sx_asked`.
+5. When a belt is dropped from the bridge's set (where its `b.belts[unit]` is cleared), also clear
+   `b.sxa[unit * 2]` and `b.sxa[unit * 2 + 1]`.
+6. `docs/PROTOCOL.md`: in the client → mod table, after the `bre` row, a row:
+   `| \`bsx\` | \`s\`: \`[splitter unit, side, ...]\` (at most 64 pairs) | For a \`bs\` client with crossing hints: splitter sides whose alternation it doesn't know yet (an item waits at an input's exit for the game's word). The mod sends each side's \`sx\` hint in its next update, even a side packed with one kind of item (which otherwise gets none), while hint units last; the client asks again while it still doesn't know |`
+   and in the `sx` paragraph, after "with one kind of item, stacked or not;", add: "such a side gets its hint
+   when the client asks for it (`bsx`);".
+
+**Acceptance:**
+- A test: a loaded splitter whose side is packed with one kind and flowing gets no `sx`; after a `bsx` for
+  that side, the next `bs` carries an `sx` record for it, and the ask is gone afterwards (a later update
+  without a new ask sends none). Pairs with a bad side (2) or unknown unit are ignored.
+- The whole test suite passes (see README "Development" for how to run it); report the counts.
+- Commit on `sw2-hint-asks` with a clear message; don't merge.
+
+---
+
+## SW3 (client): ask for hints instead of guessing
+
+**Why:** see SW2. Commit b912da4 made an unknown splitter side guess after 15 ticks; the user rejected
+guessing. The client asks the bridge (`bsx`) while a side is unknown, and a hint that sends an item across
+makes the side known.
+
+**Worktree:** `~/repos/fu-wt/sw3` on branch `leftovers-sw3` from `leftovers`
+(`CARGO_TARGET_DIR=~/repos/fu-wt/sw3/target-own`). Package name `unleashed` (`-p unleashed`).
+
+**Files:** `client/crates/app/src/belt_sim.rs`, `client/crates/protocol/src/lib.rs`,
+`client/crates/app/src/game.rs`.
+
+**Steps:**
+1. `belt_sim.rs`: remove `SPLIT_WAIT`, the `waiting` field and every use, and the test
+   `unknown_alternation_guesses_after_the_wait`. `hand_on_split` returns again as soon as an alternating
+   side isn't known (as before b912da4), but first records the ask (step 2). Fix the `known` field's doc
+   (drop "for at most `SPLIT_WAIT` ticks"; say a hint or a read makes it known).
+2. Asks: new field `asked: HashMap<(u64, u8), u64>` (the tick the side was last asked for) and
+   `asks: Vec<(u64, u8)>`. `const ASK_EVERY: u64 = 30;` (doc: "How many ticks apart the client asks again
+   for an unknown splitter side's hints (`bsx`), while it still doesn't know it."). In `hand_on_split`,
+   when it returns because `alternates && !self.known.contains(&(unit, side))`: with `now =
+   self.tick.unwrap_or(0)`, if `asked` has no entry for the side or `now >= entry + ASK_EVERY`, set
+   `asked[(unit, side)] = now` and push `(unit, side)` to `asks`.
+   `pub fn take_hint_asks(&mut self) -> Vec<(u64, u8)>` returns `std::mem::take(&mut self.asks)`.
+   In `remove` (where `known` is cleared for a splitter's unit) also remove both sides from `asked`.
+   Where `known` is inserted (the read rule), remove the side from `asked`.
+3. A hint makes a side known: in `hand_on_split`, at the end where `filter == 0 && out_priority == 0`
+   updates the toggle, when `hinted.is_some() && !lane_split` also `self.known.insert((unit, side))` and
+   `self.asked.remove(&(unit, side))`.
+4. `protocol/src/lib.rs`: `Command::HintAsks { sides: Vec<(u64, u8)> }` with doc "Ask the bridge for these
+   splitter sides' crossing hints (`bsx`): the client doesn't know their alternation yet. Not resent after
+   a new session." It encodes as `json!({"t": "bsx", "s": [unit, side, unit, side, ...]})`, at most 64 pairs
+   a message (chunk like `Reread` does with `REREAD_BATCH`; add `const HINT_ASK_BATCH: usize = 64`).
+5. `game.rs`, `scene`: right after the `take_rereads` block, `let sides =
+   self.belt_sim.take_hint_asks(); if !sides.is_empty() { log::debug!("bsx: {} splitter sides",
+   sides.len()); self.conn.send(Command::HintAsks { sides }); }`.
+
+**Tests (belt_sim.rs):**
+- `unknown_side_asks_for_hints_once_then_again_later`: `splitter(0)`, feed 81, advance one tick:
+  `take_hint_asks()` has exactly the side of lane 81 (unit and side as the splitter helper sets them; read
+  them off the existing tests); advancing 1 more tick gives none; advancing to `ASK_EVERY` ticks after the
+  first ask gives it again.
+- `a_hint_makes_the_side_known`: `splitter(0)`; feed item 1 on 81, hint it to half 0 (`sim.hint(...)` as
+  the existing hint tests do), advance until it crosses; then feed item 2 on the same input: it crosses to
+  half 1 without a hint, and no further ask comes for the side.
+- `unknown_alternation_waits_at_the_exit` still passes (it waits; nothing crosses).
+- A protocol test (where `Reread`'s encoding is tested, or a new one): 65 pairs → two `bsx` messages, the
+  first with 128 numbers.
+- `cargo test --workspace`, `cargo clippy --workspace --all-targets`, `cargo fmt --check` clean.
+  Commit on `leftovers-sw3`; don't merge.
