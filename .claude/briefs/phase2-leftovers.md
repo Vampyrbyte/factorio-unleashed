@@ -15,7 +15,7 @@ saw both.
 **Order:** SU1 and SW1 in parallel (different files). Then tester, user look.py.
 
 Running cargo in a worktree: `export CARGO_TARGET_DIR=<worktree>/target-own` (a shared target serves
-stale builds across worktrees). Checks for both: `cargo test -p unleashed-app`, `cargo clippy
+stale builds across worktrees). Checks for both: `cargo test -p unleashed`, `cargo clippy
 --workspace --all-targets -- -D warnings` clean, `cargo fmt --check` clean.
 
 ## SU1: No blinking sprites at start-up
@@ -103,7 +103,7 @@ Acceptance:
   → false; `(true, 0, 2, Some(1 s))` → false; `(false, 0, 0, Some(1 s))` → false; `(true, 3, 2, Some(5
   s))` → true; `(true, 0, 0, None)` → false.
 - Existing `pick_rect` tests pass unchanged.
-- `cargo run --release -p unleashed-app -- --help` still runs (no live check: the tester runs it later).
+- `cargo run --release -p unleashed -- --help` still runs (no live check: the tester runs it later).
 
 ## SW1: Splitters wait for the game until they know its alternation
 
