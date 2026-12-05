@@ -27,6 +27,8 @@ pub const CLIENT_PORTS: std::ops::RangeInclusive<u16> = 34201..=34208;
 pub const DECORATIVE_DISTANCE: u32 = 96;
 /// Most chunk keys in one `bre` message.
 const REREAD_BATCH: usize = 512;
+/// Most splitter sides in one `bsx` message.
+const HINT_ASK_BATCH: usize = 64;
 
 const HELLO_EVERY: Duration = Duration::from_secs(1);
 /// How long a reliable gap may stay open after a `nack` before falling back to `resync`.
@@ -55,6 +57,9 @@ pub enum Command {
     /// Ask the bridge to read these belt lanes again (`bre`), when a drift check disagrees.
     /// Not resent after a new session: the lanes it names belong to the old one.
     Reread { keys: Vec<i64> },
+    /// Ask the bridge for these splitter sides' crossing hints (`bsx`): the client doesn't know their
+    /// alternation yet. Not resent after a new session.
+    HintAsks { sides: Vec<(u64, u8)> },
 }
 
 pub struct Connection {
@@ -232,6 +237,7 @@ impl Session {
                 vec![m]
             }
             Command::Reread { keys } => keys.chunks(REREAD_BATCH).map(|l| json!({"t": "bre", "l": l})).collect(),
+            Command::HintAsks { sides } => hint_ask_messages(&sides),
         };
         if self.welcomed {
             for m in &msgs {
@@ -332,6 +338,18 @@ impl Session {
     }
 }
 
+/// The `bsx` messages for these splitter sides: `s` holds each side's unit and side, flat, and a
+/// message has at most `HINT_ASK_BATCH` sides.
+fn hint_ask_messages(sides: &[(u64, u8)]) -> Vec<Value> {
+    sides
+        .chunks(HINT_ASK_BATCH)
+        .map(|chunk| {
+            let s: Vec<u64> = chunk.iter().flat_map(|&(unit, side)| [unit, u64::from(side)]).collect();
+            json!({"t": "bsx", "s": s})
+        })
+        .collect()
+}
+
 /// The streams this client asks for in `hello`: decoratives, the belt simulation, inserter events
 /// and the items inserters have placed.
 fn hello_fields(m: &mut Value) {
@@ -355,5 +373,19 @@ mod tests {
         assert_eq!(m["bs"], 1);
         assert_eq!(m["ie"], 1);
         assert_eq!(m["ho"], 1);
+    }
+
+    #[test]
+    fn hint_asks_go_in_batches_of_64_sides() {
+        let sides: Vec<(u64, u8)> = (0..65).map(|unit| (unit, 1)).collect();
+        let msgs = hint_ask_messages(&sides);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["t"], "bsx");
+        let first = msgs[0]["s"].as_array().unwrap();
+        assert_eq!(first.len(), 128);
+        assert_eq!(first[0], 0);
+        assert_eq!(first[1], 1);
+        assert_eq!(first[126], 63);
+        assert_eq!(msgs[1]["s"], json!([64, 1]));
     }
 }
