@@ -53,9 +53,10 @@ pub struct Graphics {
 /// How many `last_drawn` entries are kept before the map is cleared.
 const LAST_DRAWN_LIMIT: usize = 100_000;
 
-/// The colour runtime-tinted layers (turret and vehicle masks) take: Factorio's default player
-/// colour, until the bridge sends the owner's.
-const PLAYER_COLOUR: [f32; 4] = [0.869, 0.5, 0.13, 1.0];
+/// The colour runtime-tinted layers (character, turret and vehicle masks) take: Factorio's default
+/// player colour, until the bridge sends the owner's. Its alpha is the game's 0.5, not 1: the colour
+/// isn't premultiplied, so the mask keeps half of the picture under it (a greyer car, as in the game).
+const PLAYER_COLOUR: [f32; 4] = [0.869, 0.5, 0.13, 0.5];
 
 /// How high an inserter's arm joins its platform, and how high its hand is held, in tiles (drawn as
 /// an upward offset; tuned against the game's screenshots).
