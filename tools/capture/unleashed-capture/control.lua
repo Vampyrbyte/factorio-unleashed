@@ -632,8 +632,15 @@ local function movers_scene(msg, surface)
   local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
   local area = { { cx - 20, cy - 15 }, { cx + 19, cy + 14 } }
   -- The character made by an earlier scene is not a player's, so the clear below would keep it.
-  if storage.movers and storage.movers.character and storage.movers.character.valid then
-    storage.movers.character.destroy()
+  -- An earlier run's movers, wherever they went (the clear below only reaches the area, and keeps characters).
+  local old = storage.movers
+  if old then
+    for _, b in ipairs(old.biters or {}) do
+      if b.e.valid then b.e.destroy() end
+    end
+    for _, e in ipairs { old.car, old.character } do
+      if e and e.valid then e.destroy() end
+    end
   end
   for _, e in pairs(surface.find_entities_filtered { area = area }) do
     if e.type ~= "character" then e.destroy() end
@@ -647,6 +654,14 @@ local function movers_scene(msg, surface)
   end
   surface.set_tiles(tiles, true, false, false, false)
 
+  -- The map's own biters, nests and worms nearby would attack the character and the car: gone, and
+  -- the enemy at peace with the player for the scene.
+  for _, e in pairs(surface.find_entities_filtered { force = "enemy", position = { cx, cy }, radius = 150 }) do
+    e.destroy()
+  end
+  game.map_settings.enemy_expansion.enabled = false
+  game.forces.enemy.set_cease_fire(game.forces.player, true)
+  game.forces.player.set_cease_fire(game.forces.enemy, true)
   local critters = critters_force()
   local biters = {}
   local function biter(name, x, y)
@@ -691,8 +706,10 @@ local function tick_movers()
   end
   local car = m.car
   if car and car.valid then
+    -- Kept here: the car stores its orientation too coarsely for a 0.004 step to add up on it.
+    m.car_o = ((m.car_o or car.orientation) + 0.004) % 1
     car.speed = 0.15
-    car.orientation = (car.orientation + 0.004) % 1
+    car.orientation = m.car_o
   end
   local character = m.character
   if character and character.valid then
