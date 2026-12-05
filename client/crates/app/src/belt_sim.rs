@@ -1138,6 +1138,11 @@ impl BeltSim {
             return Some(Join::Back(k));
         }
 
+        // The way the lane runs at its exit: a side-load lands ahead of the exit, never behind it
+        // (a loader's exit is within reach of the end of the belt that feeds it).
+        let middle = point(a.points[1]);
+        let way = if dist(exit, middle) > 0.0 { middle } else { point(a.points[2]) };
+        let way = [exit[0] - way[0], exit[1] - way[1]];
         let mut side: Option<(f64, i64, i32)> = None;
         for &k in &lines {
             let b = &self.lanes[&k].shape;
@@ -1145,7 +1150,9 @@ impl BeltSim {
                 continue;
             }
             let (d, p) = nearest_on_lane(b, exit);
-            if d <= JOIN_SIDE && side.is_none_or(|(best, _, _)| d < best) {
+            let at = lane_point(b, f64::from(p));
+            let ahead = (at[0] - exit[0]) * way[0] + (at[1] - exit[1]) * way[1];
+            if d <= JOIN_SIDE && ahead > 0.0 && side.is_none_or(|(best, _, _)| d < best) {
                 side = Some((d, k, p));
             }
         }
@@ -1547,6 +1554,29 @@ mod tests {
         sim.check_index();
         assert_eq!(positions(&sim, 9), Vec::<i32>::new());
         assert_eq!(positions(&sim, 25), vec![128]);
+    }
+
+    #[test]
+    fn a_lane_never_side_loads_behind_its_exit() {
+        // A loader's half-tile lane east of a belt's end: the belt feeds it, and its exit is half a
+        // tile past the belt's exit, where the belt's nearest point is behind it.
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(LaneShape {
+            key: 3 * 8 + 1,
+            kind: 7,
+            length: 128,
+            step: 8,
+            points: [[384, 128], [320, 128], [256, 128]],
+            extra: 0,
+            next: 0,
+        });
+        sim.set_items(25, 0, &[(1, 5, 0, 1)]);
+        sim.advance_to(1);
+        assert_eq!(sim.lanes[&9].join, Some(Join::Back(25)));
+        assert_eq!(sim.lanes[&25].join, None);
+        assert_eq!(positions(&sim, 25), vec![0]);
+        assert_eq!(positions(&sim, 9), Vec::<i32>::new());
     }
 
     #[test]
