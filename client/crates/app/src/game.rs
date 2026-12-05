@@ -93,6 +93,8 @@ pub struct Game {
     pub daytime: Option<f32>,
     /// Machines' animation clocks (see `machines`).
     machines: crate::machines::MachineClocks,
+    /// Splitters' structure animations, which run while items move through them.
+    splitter_clocks: crate::machines::RunClocks,
     /// Belt lanes and their items, simulated from the bridge's `bs` messages.
     pub belt_sim: BeltSim,
     /// Inserter hands, replayed from the bridge's `ie` events.
@@ -161,6 +163,7 @@ impl Game {
             oldest_applied: None,
             daytime: None,
             machines: Default::default(),
+            splitter_clocks: Default::default(),
             belt_sim: Default::default(),
             hands: Default::default(),
             arm_specs: HashMap::new(),
@@ -646,6 +649,18 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
+        // Splitters' structure animations, by prototype.
+        let splitter_protos: HashMap<u32, unleashed_assets::StructureAnim> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.entity_protos
+                    .iter()
+                    .filter_map(|(&id, p)| Some((id, db.entities.get(&p.name)?.structure_anim?)))
+                    .collect()
+            })
+            .unwrap_or_default();
         // Entities' smoke sources, by prototype (the emitters are rebuilt each frame).
         // Smoke sources by prototype. A source's `frequency` is puffs per `SMOKE_CYCLE_TICKS`
         // (measured in the game: a stone furnace, 5, puffs every 21 ticks, a steel furnace, 10,
@@ -731,6 +746,9 @@ impl Game {
         let hands = &self.hands;
         let arm_specs = &mut self.arm_specs;
         let machines = &mut self.machines;
+        let splitter_clocks = &mut self.splitter_clocks;
+        let belt_sim = &self.belt_sim;
+        let (sim_tick, _) = belt_time(ticks);
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
         // Decoratives in reach, at their tiles: they are on the ground pass (their render layer).
         if let Some(g) = graphics.as_mut() {
@@ -876,7 +894,19 @@ impl Game {
                             let speed = (w.speeds.get(&e.unit).copied().unwrap_or(base_speed) * progress) as f64;
                             Some(machines.look(e.unit, state, speed, random_start, ticks))
                         }
-                        _ => None,
+                        _ => match splitter_protos.get(&e.proto) {
+                            // A splitter's structure runs while items move through it, and for its
+                            // cooldown after; it holds its frame while they stand.
+                            Some(anim) if e.unit != 0 => {
+                                let runs = belt_sim
+                                    .splitter_moved_at(e.unit)
+                                    .is_some_and(|at| sim_tick <= at + u64::from(anim.cooldown));
+                                let progress =
+                                    splitter_clocks.advance(e.unit, runs, f64::from(anim.progress_per_tick), ticks);
+                                Some(MachineLook { state: 0, progress, ticks: progress, fade: 0.0 })
+                            }
+                            _ => None,
+                        },
                     };
                     // The bridge's status, and the module looks in the machine's slots (0 or an unknown id:
                     // an empty slot). Movers and the player have none.
@@ -1013,6 +1043,7 @@ impl Game {
         }
         // Clocks not looked at for a while belong to machines that are gone (or out of view).
         machines.forget_older(ticks - 600.0);
+        splitter_clocks.forget_older(ticks - 600.0);
         // The smoke simulation runs at the animation clock, like the belts; its puffs are drawn after
         // the entities (the database is read first, then the graphics are borrowed).
         if let Some(g) = graphics.as_mut() {

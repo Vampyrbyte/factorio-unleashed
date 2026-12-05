@@ -86,6 +86,26 @@ impl Layer {
     }
 }
 
+/// How a splitter's structure animates: only while items move through it, and for a while after.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StructureAnim {
+    /// Ticks of animation (for `Layer::rect_at`) a tick of movement advances: the belt's `speed` x
+    /// `animation_speed_coefficient` x `structure_animation_speed_coefficient`.
+    pub progress_per_tick: f32,
+    /// Ticks it keeps animating after items stop (`structure_animation_movement_cooldown`).
+    pub cooldown: u32,
+}
+
+impl StructureAnim {
+    fn from_prototype(proto: &Value) -> Option<Self> {
+        let speed = num(proto, "speed")?;
+        let coefficient = num(proto, "animation_speed_coefficient").unwrap_or(1.0);
+        let structure = num(proto, "structure_animation_speed_coefficient").unwrap_or(1.0);
+        let cooldown = num(proto, "structure_animation_movement_cooldown").unwrap_or(10.0);
+        Some(Self { progress_per_tick: (speed * coefficient * structure) as f32, cooldown: cooldown as u32 })
+    }
+}
+
 /// Which picture to choose from a prototype's graphics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Selector {
@@ -202,6 +222,8 @@ pub struct EntityGraphics {
     pub belt_frames_per_tick: Option<f32>,
     /// Transport belts: their animation's frame count.
     pub belt_frame_count: u32,
+    /// Splitters: how their structure animates while items move through them (see `StructureAnim`).
+    pub structure_anim: Option<StructureAnim>,
     /// The belt drawn under a splitter, underground belt or loader (any belt-like prototype with a
     /// `belt_animation_set` other than a transport belt).
     pub belt_under: Option<BeltUnder>,
@@ -439,6 +461,8 @@ impl EntityGraphics {
                 .flatten();
             let belt_frame_count = if kind == "transport-belt" { frame_count(source).max(1) } else { 1 };
             let belt_under = (kind != "transport-belt").then(|| BeltUnder::from_prototype(proto)).flatten();
+            let structure_anim =
+                matches!(kind, "splitter" | "lane-splitter").then(|| StructureAnim::from_prototype(proto)).flatten();
             let inserter = (kind == "inserter").then(|| InserterArm::from_prototype(proto)).flatten();
             let rotation_speed = (kind == "radar").then(|| num(proto, "rotation_speed")).flatten().map(|s| s as f32);
             let visualisations = proto
@@ -454,6 +478,7 @@ impl EntityGraphics {
                 belt,
                 belt_frames_per_tick,
                 belt_frame_count,
+                structure_anim,
                 belt_under,
                 render_layer,
                 colors,
@@ -1291,6 +1316,17 @@ mod tests {
                 "filename": "belt.png", "width": 64, "height": 64, "frame_count": 16, "line_length": 16
             }}
         })
+    }
+
+    #[test]
+    fn splitter_structure_animates_at_its_belt_speed_and_coefficients() {
+        let mut proto = splitter_proto();
+        proto["structure_animation_speed_coefficient"] = json!(0.7);
+        proto["structure_animation_movement_cooldown"] = json!(12);
+        let g = EntityGraphics::from_prototype(&proto).expect("a splitter");
+        let anim = g.structure_anim.expect("an animated structure");
+        assert!((anim.progress_per_tick - 0.03125 * 32.0 * 0.7).abs() < 1e-6);
+        assert_eq!(anim.cooldown, 12);
     }
 
     #[test]

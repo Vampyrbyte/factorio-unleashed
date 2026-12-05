@@ -90,9 +90,45 @@ impl MachineClocks {
     }
 }
 
+/// Animation clocks that run only while something moves and hold their frame while it stands (a
+/// splitter's structure), by unit.
+#[derive(Default)]
+pub struct RunClocks {
+    /// Unit -> (progress, the animation tick it was last looked at).
+    clocks: HashMap<u64, (f64, f64)>,
+}
+
+impl RunClocks {
+    /// Advances `unit`'s clock to `now` (animation ticks) by `speed` a tick while it `runs`, and
+    /// returns its progress (for `Layer::rect_at`).
+    pub fn advance(&mut self, unit: u64, runs: bool, speed: f64, now: f64) -> f64 {
+        let clock = self.clocks.entry(unit).or_insert((0.0, now));
+        let dt = (now - clock.1).max(0.0);
+        if runs {
+            clock.0 += dt * speed;
+        }
+        clock.1 = clock.1.max(now);
+        clock.0
+    }
+
+    /// Forgets the clocks not looked at since `before` (animation ticks).
+    pub fn forget_older(&mut self, before: f64) {
+        self.clocks.retain(|_, clock| clock.1 >= before);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_clock_holds_its_frame_while_stopped() {
+        let mut clocks = RunClocks::default();
+        assert!(close(clocks.advance(3, true, 0.5, 100.0), 0.0));
+        assert!(close(clocks.advance(3, true, 0.5, 110.0), 5.0));
+        assert!(close(clocks.advance(3, false, 0.5, 150.0), 5.0));
+        assert!(close(clocks.advance(3, true, 0.5, 154.0), 7.0));
+    }
 
     const EPS: f64 = 1e-9;
 

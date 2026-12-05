@@ -190,6 +190,9 @@ pub struct BeltSim {
     /// alternating side sends nothing across (the reads put its items on the outputs), and its
     /// hints are asked for (see `asked`).
     known: HashSet<(u64, u8)>,
+    /// The last tick items moved on each splitter's lanes, by splitter unit (its structure animates
+    /// while they do).
+    splitter_moved: HashMap<u64, u64>,
     /// The tick each unknown splitter side was last asked for its hints (`ASK_EVERY`).
     asked: HashMap<(u64, u8), u64>,
     /// Splitter sides asked for their hints since `take_hint_asks` last ran.
@@ -284,6 +287,7 @@ impl BeltSim {
                     self.known.remove(&(unit, side));
                     self.asked.remove(&(unit, side));
                 }
+                self.splitter_moved.remove(&unit);
             }
             for item in &lane.items {
                 self.unrecord(key, item.uid);
@@ -467,6 +471,11 @@ impl BeltSim {
         self.crossed.retain(|_, (.., at)| *at + HINT_AGE >= tick);
         self.moved.retain(|_, (_, at)| *at + MAX_CATCH_UP >= tick);
         self.made.retain(|uid, _| self.moved.contains_key(uid));
+    }
+
+    /// The last tick items moved on splitter `unit`'s lanes, if they have since it loaded.
+    pub fn splitter_moved_at(&self, unit: u64) -> Option<u64> {
+        self.splitter_moved.get(&unit).copied()
     }
 
     /// Lanes to re-read (`bre`), emptied.
@@ -681,7 +690,8 @@ impl BeltSim {
                     let Some(next) = self.lanes.get(&k) else {
                         return false;
                     };
-                    let behind_last = next.items.last().is_some_and(|last| front.pos == last.pos + GAP - next.shape.length);
+                    let behind_last =
+                        next.items.last().is_some_and(|last| front.pos == last.pos + GAP - next.shape.length);
                     if next.shape.step != lane.shape.step || !behind_last {
                         return false;
                     }
@@ -926,7 +936,10 @@ impl BeltSim {
                 Pending::Packed(key, front, back) => packed.push((key, front, back)),
             }
         }
-        for lane in self.lanes.values_mut() {
+        for (&key, lane) in self.lanes.iter_mut() {
+            if matches!(lane.shape.kind, 5 | 6) && lane.items.iter().any(|item| item.pos != item.prev) {
+                self.splitter_moved.insert(unit_of(key), t);
+            }
             lane.history.push_back(history_entry(t, &lane.items));
             while lane.history.len() > HISTORY {
                 lane.history.pop_front();
@@ -2479,6 +2492,21 @@ mod tests {
         sim.check_index();
         assert_eq!(pos_on(&sim, 25, 1), Some(200));
         assert_sorted(&sim);
+    }
+
+    #[test]
+    fn a_splitter_records_the_last_tick_items_moved_through_it() {
+        let mut sim = splitter(0);
+        sim.advance_to(3);
+        assert_eq!(sim.splitter_moved_at(10), None);
+        sim.set_items(81, 3, &[(1, 5, 100, 1)]);
+        sim.advance_to(6);
+        assert_eq!(sim.splitter_moved_at(10), Some(6));
+        // Only an item standing at an output's wall: nothing moves any more.
+        sim.set_items(81, 6, &[]);
+        sim.set_items(85, 6, &[(2, 5, 0, 1)]);
+        sim.advance_to(20);
+        assert_eq!(sim.splitter_moved_at(10), Some(6));
     }
 
     #[test]
