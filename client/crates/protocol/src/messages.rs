@@ -317,6 +317,28 @@ pub struct HandEvent {
     pub belt: u64,
 }
 
+/// `pku`: what F (the bridge's character's `pickup`) took on tick `tick`, nearest first.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PickedUp {
+    pub tick: u64,
+    pub items: Vec<PickedItem>,
+}
+
+/// One item `pku` took: off a belt's lane (`key`, the lane's item `uid`), or off the ground (`key` 0).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PickedItem {
+    /// The item's `iprotos` id.
+    pub item: u32,
+    /// How many the character got.
+    pub count: u32,
+    /// Where it was on the tick, 1/256 tile.
+    pub at: [i64; 2],
+    pub key: i64,
+    pub uid: u64,
+    /// How many stayed where it was (0: all taken).
+    pub left: u32,
+}
+
 /// `bs` `lm`: one lane's shape.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LaneMeta {
@@ -444,6 +466,8 @@ pub enum ServerMsg {
     Decoratives(DecorativesMsg),
     /// `ie`: inserter hand events.
     HandEvents(Vec<HandEvent>),
+    /// `pku`: what the bridge's character picked up (F) on one tick.
+    PickedUp(PickedUp),
     /// `bs`: one part of a belt simulation update.
     BeltSim(Box<BeltSimMsg>),
     /// `u.ss`: each machine's status, as `(unit, status)`.
@@ -538,6 +562,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "dprotos" => ServerMsg::DecorativeProtos(named_protos(&v)),
             "dec" => ServerMsg::Decoratives(decoratives(&v)?),
             "ie" => ServerMsg::HandEvents(hand_events(&v)),
+            "pku" => ServerMsg::PickedUp(picked_up(&v)),
             "bs" => ServerMsg::BeltSim(Box::new(belt_sim(&v))),
             "u.ss" => ServerMsg::Statuses(records::<2>(array(&v, "l")).map(|[u, s]| (u as u64, s as u8)).collect()),
             "u.md" => ServerMsg::Modules(modules(array(&v, "l"))),
@@ -619,6 +644,27 @@ fn hand_events(v: &Value) -> Vec<HandEvent> {
             belt: belt as u64,
         })
         .collect()
+}
+
+/// `pku`: `l` holds `[name, count, x, y, lane key, unique id, left, item id]` records; ones that don't
+/// read are skipped.
+fn picked_up(v: &Value) -> PickedUp {
+    let items = array(v, "l")
+        .iter()
+        .filter_map(|r| {
+            let r = r.as_array()?;
+            let int = |i: usize| r.get(i).and_then(Value::as_i64);
+            Some(PickedItem {
+                item: int(7)? as u32,
+                count: int(1)? as u32,
+                at: [int(2)?, int(3)?],
+                key: int(4)?,
+                uid: int(5)? as u64,
+                left: int(6)? as u32,
+            })
+        })
+        .collect();
+    PickedUp { tick: v.get("k").and_then(Value::as_u64).unwrap_or(0), items }
 }
 
 /// `bs`: one part of a belt simulation update. Each list is read on its own.
@@ -800,6 +846,21 @@ mod tests {
         assert_eq!(e.len(), 2);
         assert_eq!(e[0], HandEvent { kind: 1, unit: 77, tick: 1000, a: 2, b: 9, c: 0, hand: [512, -256], belt: 33 });
         assert_eq!((e[1].kind, e[1].unit, e[1].tick), (5, 78, 1001));
+    }
+
+    #[test]
+    fn picked_up_items_decode() {
+        let line =
+            r#"{"t":"pku","k":900,"l":[["iron-plate",1,2560,-512,817,18001,0,7],["coal",5,0,0,0,0,0,9],["bad"]]}"#;
+        let ServerMsg::PickedUp(p) = parse_line(line).unwrap().msg else { panic!("not pku") };
+        assert_eq!(p.tick, 900);
+        assert_eq!(
+            p.items,
+            [
+                PickedItem { item: 7, count: 1, at: [2560, -512], key: 817, uid: 18001, left: 0 },
+                PickedItem { item: 9, count: 5, at: [0, 0], key: 0, uid: 0, left: 0 },
+            ]
+        );
     }
 
     #[test]

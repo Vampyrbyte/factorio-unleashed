@@ -329,6 +329,13 @@ impl Game {
                         }
                         _ => {}
                     }
+                    // What the bridge's character picked up off belts (F): off the client's lanes at once,
+                    // as an inserter's take (ground items aren't drawn yet).
+                    if let ServerMsg::PickedUp(p) = &env.msg {
+                        for item in p.items.iter().filter(|item| item.key != 0) {
+                            self.belt_sim.take_picked(item.key, item.uid, item.left);
+                        }
+                    }
                     if let ServerMsg::Speeds(l) = &env.msg {
                         log::debug!("u.sp: {} crafting speeds {:?}", l.len(), &l[..l.len().min(8)]);
                     }

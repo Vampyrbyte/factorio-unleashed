@@ -326,6 +326,27 @@ impl BeltSim {
         true
     }
 
+    /// The game's character picked up (`pku`) item `uid` off lane `key`, leaving `left` of its stack
+    /// there (0: all of it). The item goes (or keeps that much of its stack), and a late read that
+    /// still lists it doesn't put it back. Returns whether the client had it on that lane.
+    pub fn take_picked(&mut self, key: i64, uid: u64, left: u32) -> bool {
+        if self.where_uid.get(&uid) != Some(&key) {
+            return false;
+        }
+        if left > 0 {
+            if let Some(item) = self.lanes.get_mut(&key).and_then(|lane| lane.items.iter_mut().find(|i| i.uid == uid)) {
+                item.stack = left.min(u32::from(u8::MAX)) as u8;
+            }
+            return true;
+        }
+        self.unrecord(key, uid);
+        if let Some(lane) = self.lanes.get_mut(&key) {
+            lane.items.retain(|found| found.uid != uid);
+        }
+        self.moved.insert(uid, (TAKEN, self.tick.unwrap_or(0)));
+        true
+    }
+
     /// An inserter put an item (`ie` kind 6) on lane `key` at `pos`. It is added when item `uid` is
     /// on no lane (the game says it is there, even within a gap of another item); otherwise nothing
     /// happens.
@@ -2492,6 +2513,24 @@ mod tests {
         sim.check_index();
         assert_eq!(pos_on(&sim, 25, 1), Some(200));
         assert_sorted(&sim);
+    }
+
+    #[test]
+    fn a_picked_up_item_leaves_its_lane_and_a_late_read_does_not_bring_it_back() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, -1));
+        sim.set_items(9, 0, &[(1, 5, 40, 1), (2, 5, 104, 3)]);
+        sim.advance_to(5);
+        assert!(sim.take_picked(9, 1, 0));
+        assert!(sim.take_picked(9, 2, 1));
+        assert!(!sim.take_picked(9, 77, 0), "an item it doesn't have");
+        sim.check_index();
+        assert_eq!(uids(&sim, 9), vec![2]);
+        assert_eq!(sim.lane_items(9).unwrap()[0].stack, 1);
+        // A read from before the pick still lists item 1: it stays gone.
+        sim.set_items(9, 3, &[(1, 5, 40, 1), (2, 5, 104, 1)]);
+        sim.check_index();
+        assert_eq!(uids(&sim, 9), vec![2]);
     }
 
     #[test]

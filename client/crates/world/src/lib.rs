@@ -313,7 +313,7 @@ impl World {
             ServerMsg::Modules(l) => self.modules.extend(l.iter().cloned()),
             ServerMsg::Wind { speed, orientation } => self.wind = Some((*speed, *orientation)),
             // The client doesn't take these in yet (the app does).
-            ServerMsg::HandEvents(_) | ServerMsg::BeltSim(_) | ServerMsg::Other(_) => {}
+            ServerMsg::HandEvents(_) | ServerMsg::PickedUp(_) | ServerMsg::BeltSim(_) | ServerMsg::Other(_) => {}
         }
     }
 
