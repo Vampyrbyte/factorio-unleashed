@@ -178,6 +178,8 @@ pub struct Placed<'a> {
     pub hand: Option<crate::inserters::HandLook>,
     /// The name of the item an inserter's hand holds (IH1).
     pub held_item: Option<&'a str>,
+    /// Movers and the player: pose, frame and orientation (MW2).
+    pub mover: Option<crate::movers::MoverLook>,
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.
@@ -317,6 +319,11 @@ impl Graphics {
             Ok(()) => log::info!("water: the game's water shader"),
             Err(e) => log::warn!("water drawn as pictures: {e:#}"),
         }
+    }
+
+    /// A prototype's mover animations, if it has any (characters, units, cars).
+    pub fn mover_anims(&self, name: &str) -> Option<Arc<unleashed_assets::MoverAnims>> {
+        self.db.as_ref()?.entities.get(name)?.mover.clone()
     }
 
     pub fn ready(&self) -> bool {
@@ -506,10 +513,10 @@ impl Graphics {
             variation: e.variation,
             frame: e.frame,
             belt: e.belt,
-            orientation: e.orientation,
+            orientation: e.mover.map_or(e.orientation, |m| Some(m.orientation)),
             belt_output: e.belt_output,
             stage,
-            pose: 0,
+            pose: e.mover.map_or(0, |m| m.pose),
         };
         let Some(layers) = Self::resolve_layers(db, &mut self.resolved, e.name, sel) else { return false };
         let render_layer = match e.belt {
@@ -590,7 +597,12 @@ impl Graphics {
             };
             let key = (pass(shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, i as u16);
             let last = Some((e.x, e.y, i as u16));
-            drawn |= self.push_frame(layer, progress, centre, layer.size_tiles(), tint, key, last, out);
+            // A mover's frame is its walk cycle's, at this layer's speed.
+            let layer_at = match e.mover {
+                Some(m) => crate::movers::layer_progress(&m, layer.anim.as_ref().map_or(1.0, |a| a.speed)),
+                None => progress,
+            };
+            drawn |= self.push_frame(layer, layer_at, centre, layer.size_tiles(), tint, key, last, out);
         }
         // An inserter's arm: its hand where the bridge's events put it (`e.hand`), else resting over its
         // pickup position.
