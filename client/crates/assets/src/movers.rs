@@ -32,7 +32,8 @@ pub enum MoverKind {
 #[derive(Clone, Debug)]
 pub struct MoverAnims {
     pub kind: MoverKind,
-    /// (pose id, the animation's prototype data), in the order they're listed in the prototype.
+    /// (pose id, the animation's prototype data), in a fixed order (idle, running, idle with a gun,
+    /// running with a gun, mining; units add attack).
     poses: Vec<(u8, Value)>,
     /// Drawn on top of every pose at the same orientation (cars: `turret_animation`).
     overlay: Option<Value>,
@@ -95,7 +96,7 @@ impl MoverAnims {
     }
 
     /// Appends the layers of pose `sel.pose` to `out`, then the overlay (if any). A pose that's
-    /// missing falls back to running, then idle. Returns false when the pose didn't resolve.
+    /// missing falls back as `pose_value` says. Returns false when the pose didn't resolve.
     pub fn resolve(&self, sel: Selector, out: &mut Vec<Layer>) -> bool {
         let Some(value) = self.pose_value(sel.pose) else { return false };
         if !graphics::resolve(value, sel, out) {
@@ -112,9 +113,15 @@ impl MoverAnims {
         self.poses.iter().any(|(p, _)| *p == pose)
     }
 
-    /// The data for `pose`, else for running, else for idle.
+    /// The data for `pose`, else for the nearest plain pose: standing poses (idle with a gun,
+    /// mining, attacking) fall back to idle, then running; moving ones to running, then idle. Pose 0
+    /// (the main picture) is the caller's to draw (`EntityGraphics::resolve` doesn't come here for it).
     fn pose_value(&self, pose: u8) -> Option<&Value> {
-        [pose, pose::RUNNING, pose::IDLE].iter().find_map(|p| self.poses.iter().find(|(q, _)| q == p).map(|(_, v)| v))
+        let order = match pose {
+            pose::IDLE | pose::IDLE_GUN | pose::MINING | pose::ATTACK => [pose, pose::IDLE, pose::RUNNING],
+            _ => [pose, pose::RUNNING, pose::IDLE],
+        };
+        order.iter().find_map(|p| self.poses.iter().find(|(q, _)| q == p).map(|(_, v)| v))
     }
 }
 
@@ -155,9 +162,11 @@ mod tests {
         let plain = Selector { orientation: Some(16384), ..Default::default() };
         assert!(!layers_of(&r, plain).is_empty());
         assert_eq!(mover_layers(&anims, east), layers_of(&r, plain));
-        // Idle with a gun isn't there: it falls back to running.
+        // Idle with a gun isn't there: it falls back to idle; running with a gun to running.
         let gun = Selector { pose: pose::IDLE_GUN, orientation: Some(16384), ..Default::default() };
-        assert_eq!(mover_layers(&anims, gun), layers_of(&r, plain));
+        assert_eq!(mover_layers(&anims, gun), layers_of(&i, plain));
+        let gun_run = Selector { pose: pose::RUNNING_GUN, ..east };
+        assert_eq!(mover_layers(&anims, gun_run), layers_of(&r, plain));
     }
 
     #[test]
