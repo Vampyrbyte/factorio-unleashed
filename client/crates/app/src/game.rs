@@ -97,6 +97,9 @@ pub struct Game {
     pub belt_sim: BeltSim,
     /// Inserter hands, replayed from the bridge's `ie` events.
     pub hands: Hands,
+    /// The geometry of each inserter drawn so far, by unit, for its hand's events (which side a swing
+    /// passes: `Hands::apply`).
+    arm_specs: HashMap<u64, ArmSpec>,
     /// The tick of the last `hands:` debug line.
     hand_log_tick: u64,
     /// The belt simulation's items in view, rebuilt each frame (see `scene`).
@@ -160,6 +163,7 @@ impl Game {
             machines: Default::default(),
             belt_sim: Default::default(),
             hands: Default::default(),
+            arm_specs: HashMap::new(),
             hand_log_tick: 0,
             item_scratch: Vec::new(),
             smoke: Default::default(),
@@ -269,6 +273,7 @@ impl Game {
                         ServerMsg::Welcome(_) => {
                             self.belt_sim = Default::default();
                             self.hands = Default::default();
+                            self.arm_specs.clear();
                             self.smoke.clear();
                             self.particles = Default::default();
                             self.particle_tick = None;
@@ -296,7 +301,7 @@ impl Game {
                                     hand: [e.hand[0] as f64 / 256.0, e.hand[1] as f64 / 256.0],
                                     belt: e.belt,
                                 };
-                                let new = self.hands.apply(e.unit, &event);
+                                let new = self.hands.apply(e.unit, &event, self.arm_specs.get(&e.unit));
                                 match e.kind {
                                     // A pick from a belt takes the item off it (once: the bridge repeats events).
                                     1 if new && e.belt != 0 => {
@@ -311,6 +316,10 @@ impl Game {
                                         e.hand[0] as u32,
                                         e.hand[1] as u8,
                                     ),
+                                    // Gone: left the square, or mined.
+                                    5 => {
+                                        self.arm_specs.remove(&e.unit);
+                                    }
                                     _ => {}
                                 }
                             }
@@ -720,6 +729,7 @@ impl Game {
         let mut slot_looks: Vec<Option<ModuleLook>> = Vec::new();
         let belts = &self.belts;
         let hands = &self.hands;
+        let arm_specs = &mut self.arm_specs;
         let machines = &mut self.machines;
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
         // Decoratives in reach, at their tiles: they are on the ground pass (their render layer).
@@ -889,6 +899,7 @@ impl Game {
                         Some(arm) if e.unit != 0 => {
                             let spec = arm_spec([e.x as f64 / 256.0, e.y as f64 / 256.0], crate::belts::dir4(dir), arm);
                             let hand = hands.hand(e.unit, &spec, ticks);
+                            arm_specs.insert(e.unit, spec);
                             let held = hand
                                 .and_then(|h| h.held)
                                 .and_then(|(id, _)| w.item_protos.get(&id))
