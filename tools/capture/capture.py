@@ -19,7 +19,8 @@ transition piece (view it with --size 1536x1152 at zoom 1); `water` is a plain 4
 grid of common entities; `wires` pairs of poles joined by copper wire at several lengths and angles;
 `lamps` lit lamps on an endless power source, with a few machines; `machines` working and idle machines,
 kept working by the capture mod, and a steam engine on its own network. `logistics` belts carrying items,
-fed and emptied by inserters, with a splitter, an underground pair, a side-load and a turn.
+fed and emptied by inserters, with a splitter, an underground pair, a side-load and a turn. `movers` biters walking to and fro, a car
+driving a circle and a character walking a square, kept moving by the capture mod.
 --daytime sets the time of day (0 noon, 0.5 midnight): the capture mod sets and freezes it on the
 surface (so lamps light as they would then), the screenshot is taken at it, and the client draws it.
 harness.py runs a list of views (cases.json) the same way, in one session.
@@ -85,7 +86,7 @@ def parse_args():
                     help="with --burst and --scene machines: afterwards remove the machines, wait for their smoke to clear and "
                          "take the same view again (background.png), to measure the smoke against")
     ap.add_argument("--every", type=int, help="ticks between --burst screenshots (default 1)")
-    ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics"],
+    ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics", "movers"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
     ap.add_argument("--water-tick", type=int, default=0, help="the game screenshot's water animation tick (default 0)")
