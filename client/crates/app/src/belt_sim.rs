@@ -197,6 +197,9 @@ pub struct BeltSim {
     moved: HashMap<u64, (i64, u64)>,
     /// How many items the client has put on output loaders: the last part of their ids (`CLIENT_UID`).
     client_items: u64,
+    /// The output loader lane that made each client item: item uid → lane key. Kept as long as `moved`
+    /// keeps the item (see `advance_to`).
+    made: HashMap<u64, i64>,
 }
 
 /// Where an item goes onto a splitter's output lane (128 long), counted from the lane's exit like
@@ -379,6 +382,8 @@ impl BeltSim {
         };
         lane.loader = Some(Loading { active, item, stack });
         // An input loader that takes items has its exit as its wall, from now on (see `apply_read`).
+        // When it goes inactive, front_limit stays 0: its items run to the lane's end and wait there,
+        // as in the game.
         if lane.takes_items() {
             lane.front_limit = 0;
         }
@@ -455,6 +460,7 @@ impl BeltSim {
         self.hinted.retain(|_, (_, at)| *at + HINT_AGE >= tick);
         self.crossed.retain(|_, (.., at)| *at + HINT_AGE >= tick);
         self.moved.retain(|_, (_, at)| *at + MAX_CATCH_UP >= tick);
+        self.made.retain(|uid, _| self.moved.contains_key(uid));
     }
 
     /// Lanes to re-read (`bre`), emptied.
@@ -601,6 +607,25 @@ impl BeltSim {
         {
             lane.front_limit = lane.front_limit.min(front);
         }
+        if self.lanes.get(&key).is_some_and(|lane| lane.shape.kind == 7 && lane.shape.extra == 2) {
+            self.drop_handed_on(key, read_tick);
+        }
+    }
+
+    /// After a read of output loader `loader` (applied from `read_tick`): drops the client items it
+    /// made that have moved onto another lane since `read_tick`. They were on the loader at `read_tick`,
+    /// so the read holds the game's versions of them on the loader, and the client's copies would be
+    /// duplicates. Items moved before `read_tick` were not on the loader then, and stay.
+    fn drop_handed_on(&mut self, loader: i64, read_tick: u64) {
+        let made: Vec<u64> = self.made.iter().filter(|&(_, &lane)| lane == loader).map(|(&uid, _)| uid).collect();
+        for uid in made {
+            let Some(&(_, at)) = self.moved.get(&uid) else {
+                continue;
+            };
+            if at > read_tick && self.where_uid.get(&uid).is_some_and(|&on| on != loader) {
+                self.remove_elsewhere(loader, uid);
+            }
+        }
     }
 
     /// Queues a message for `tick`, unless it is more than `MAX_CATCH_UP` ticks ahead of a known
@@ -721,7 +746,10 @@ impl BeltSim {
                 continue;
             }
             if lane.items.first().is_some_and(|item| item.pos <= 0) {
-                self.take_front(key);
+                // Recorded as taken, as `take_item` does: a late read that still lists it doesn't put it back.
+                if let Some(item) = self.take_front(key) {
+                    self.moved.insert(item.uid, (TAKEN, self.tick.unwrap_or(0)));
+                }
             }
         }
     }
@@ -752,6 +780,8 @@ impl BeltSim {
             let at = lane.items.len();
             let item = SimItem { uid, item: loader.item, pos, stack: loader.stack, prev: pos };
             self.insert_item(key, at, item);
+            self.made.insert(uid, key);
+            self.moved.insert(uid, (key, self.tick.unwrap_or(0)));
         }
     }
 
@@ -3045,5 +3075,71 @@ mod tests {
         sim.check_packed(9, 1, 3, 4);
         sim.check_packed(9, 1, 0, 0);
         assert!(sim.take_rereads().is_empty());
+    }
+
+    /// Output loader 9 (active, item 5) feeding belt 17, run to tick 40, with client items on both.
+    fn loader_feeding_a_belt_at_40() -> BeltSim {
+        let mut sim = BeltSim::default();
+        sim.set_shape(loader_lane(1, 2, 17));
+        sim.set_shape(east(2, 1, 256, -1));
+        sim.set_loader(9, true, 5, 1);
+        sim.advance_to(0);
+        sim.advance_to(40);
+        sim.check_index();
+        assert!(uids(&sim, 17).iter().any(|&uid| is_client(uid)), "the belt has client items at 40");
+        sim
+    }
+
+    /// Late reads (10 ticks back, from tick 30) of the belt and of the loader, in the given order:
+    /// the belt is empty, the loader holds four game items.
+    fn late_reads(sim: &mut BeltSim, belt_first: bool) {
+        let game = [(101, 5, 24, 1), (102, 5, 88, 1), (103, 5, 152, 1), (104, 5, 216, 1)];
+        if belt_first {
+            sim.set_items(17, 30, &[]);
+            sim.set_items(9, 30, &game);
+        } else {
+            sim.set_items(9, 30, &game);
+            sim.set_items(17, 30, &[]);
+        }
+        sim.check_index();
+    }
+
+    /// Only the game's items are left, once each, and no client item is on the belt. The loader is
+    /// still active, so the client items it put on itself after tick 30 may stay.
+    fn assert_only_game_items(sim: &BeltSim) {
+        assert!(uids(sim, 17).iter().all(|&uid| !is_client(uid)), "no client item on the belt");
+        let mut game: Vec<u64> = uids(sim, 9).into_iter().chain(uids(sim, 17)).filter(|&uid| !is_client(uid)).collect();
+        game.sort_unstable();
+        assert_eq!(game, vec![101, 102, 103, 104], "the game's items, once each");
+        for uid in uids(sim, 9).into_iter().filter(|&uid| is_client(uid)) {
+            assert!(sim.moved[&uid].1 > 30, "client item {uid} on the loader was made before the read");
+        }
+    }
+
+    #[test]
+    fn late_read_of_a_loader_drops_the_items_it_handed_on_read_belt_first() {
+        let mut sim = loader_feeding_a_belt_at_40();
+        late_reads(&mut sim, true);
+        assert_only_game_items(&sim);
+    }
+
+    #[test]
+    fn late_read_of_a_loader_drops_the_items_it_handed_on_read_loader_first() {
+        let mut sim = loader_feeding_a_belt_at_40();
+        late_reads(&mut sim, false);
+        assert_only_game_items(&sim);
+    }
+
+    #[test]
+    fn late_read_of_an_input_loader_does_not_put_back_an_item_it_took() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(loader_lane(1, 1, -1));
+        sim.set_loader(9, true, 0, 0);
+        sim.set_items(9, 0, &[(1, 5, 40, 1)]);
+        sim.advance_to(10);
+        // Item 1 was taken on tick 6. A read of tick 5 still lists it: it stays out.
+        sim.set_items(9, 5, &[(1, 5, 40, 1)]);
+        sim.check_index();
+        assert!(sim.lane_items(9).unwrap().is_empty());
     }
 }
