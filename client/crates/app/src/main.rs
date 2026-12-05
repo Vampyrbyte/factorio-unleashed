@@ -13,6 +13,7 @@ mod lighting;
 mod machines;
 mod movers;
 mod offscreen;
+mod particles;
 mod smoke;
 mod stats;
 mod terrain;

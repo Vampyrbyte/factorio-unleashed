@@ -1,0 +1,461 @@
+//! The movement-particle simulation: `ParticleSpawn` effects turned into particles that fly, land,
+//! slide to a stop and fade by their `optimized-particle` prototype (see
+//! `.claude/briefs/phase2-leftovers.md`, PT2). Pure logic; the scene decides when movers fire
+//! their triggers and draws the particles (PT3).
+
+// Used from the scene once movers make particles (PT3).
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use unleashed_assets::{ParticleLook, ParticleSpawn};
+
+use crate::smoke::random;
+
+/// Most particles alive at once; spawns beyond are dropped.
+const MAX_PARTICLES: usize = 4000;
+/// The most ticks one `advance_to` simulates.
+const MAX_CATCH_UP: u64 = 120;
+
+/// Where and how to make one effect's particles.
+pub struct SpawnAt<'a> {
+    pub spawn: &'a ParticleSpawn,
+    /// The mover's centre (tiles): offsets are from here, and speed_from_center points away from it.
+    pub origin: [f64; 2],
+    /// Turns, 0 north, clockwise (offsets are turned by it when `rotate_offsets`).
+    pub orientation: f64,
+    /// The mover's velocity, tiles a tick.
+    pub velocity: [f64; 2],
+    /// The tile's particle tints (primary, secondary), when it has them.
+    pub tile_tints: Option<[[f32; 4]; 2]>,
+    /// A fixed variation and frame (footprints): placed at `origin` exactly, not moving, not animated.
+    pub fixed: Option<(u32, u32)>,
+    /// Randomness: the same seed gives the same particles.
+    pub seed: u64,
+}
+
+/// A particle to draw.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnParticle {
+    pub name: Arc<str>,
+    /// Ground position (tiles); the picture is drawn `height` tiles above it, the shadow at it.
+    pub pos: [f64; 2],
+    pub height: f64,
+    pub variation: u32,
+    /// Animation ticks (age x frame_speed); 0 for a fixed frame.
+    pub progress: f64,
+    /// 1, falling to 0 over the last `fade_away` ticks.
+    pub opacity: f64,
+    pub on_ground: bool,
+    pub tint: [f32; 4],
+    /// A fixed frame: draw this frame index of each layer (overrides `progress`).
+    pub frame: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct Particle {
+    name: Arc<str>,
+    pos: [f64; 2],
+    prev_pos: [f64; 2],
+    height: f64,
+    prev_height: f64,
+    velocity: [f64; 2],
+    vertical_speed: f64,
+    age: u32,
+    variation: u32,
+    frame_speed: f64,
+    tint: [f32; 4],
+    on_ground: bool,
+    fixed_frame: Option<u32>,
+}
+
+/// Every live particle, simulated tick by tick.
+#[derive(Default)]
+pub struct Particles {
+    list: Vec<Particle>,
+    tick: Option<u64>,
+}
+
+/// `v` plus or minus up to `d`, uniformly.
+fn spread(v: f32, d: f32, r: f64) -> f64 {
+    v as f64 + (2.0 * r - 1.0) * d as f64
+}
+
+impl Particles {
+    /// Makes one effect's particles now (they move from the next tick). Unknown particle: nothing.
+    pub fn spawn(&mut self, at: SpawnAt, looks: &HashMap<String, ParticleLook>) {
+        let s = at.spawn;
+        let Some(look) = looks.get(&*s.particle) else {
+            return;
+        };
+        if let Some((variation, frame)) = at.fixed {
+            self.push(Particle {
+                name: s.particle.clone(),
+                pos: at.origin,
+                prev_pos: at.origin,
+                height: 0.0,
+                prev_height: 0.0,
+                velocity: [0.0; 2],
+                vertical_speed: 0.0,
+                age: 0,
+                variation,
+                frame_speed: 0.0,
+                tint: s.tint,
+                on_ground: true,
+                fixed_frame: Some(frame),
+            });
+            return;
+        }
+        let rnd = |k: u64, j: u64| random(at.seed, k, j);
+        let extra = (rnd(u64::MAX, 0) * (s.repeat_count_deviation as f64 + 1.0)).floor() as u64;
+        let count = s.repeat_count as u64 + extra;
+        let angle = at.orientation * std::f64::consts::TAU;
+        let (sin, cos) = angle.sin_cos();
+        for k in 0..count {
+            if rnd(k, 0) >= s.probability as f64 {
+                continue;
+            }
+            let mut offset = if s.offsets.is_empty() {
+                [0.0; 2]
+            } else {
+                let i = ((rnd(k, 1) * s.offsets.len() as f64) as usize).min(s.offsets.len() - 1);
+                [s.offsets[i][0] as f64, s.offsets[i][1] as f64]
+            };
+            if s.rotate_offsets {
+                offset = [offset[0] * cos - offset[1] * sin, offset[0] * sin + offset[1] * cos];
+            }
+            let [[left, top], [right, bottom]] = s.offset_deviation;
+            offset[0] += left as f64 + rnd(k, 2) * (right - left) as f64;
+            offset[1] += top as f64 + rnd(k, 3) * (bottom - top) as f64;
+            let pos = [at.origin[0] + offset[0], at.origin[1] + offset[1]];
+            let speed = spread(s.speed_from_center, s.speed_from_center_deviation, rnd(k, 4));
+            let (dx, dy) = (pos[0] - at.origin[0], pos[1] - at.origin[1]);
+            let length = dx.hypot(dy);
+            let dir = if length < 1e-6 {
+                let a = rnd(k, 5) * std::f64::consts::TAU;
+                [a.cos(), a.sin()]
+            } else {
+                [dx / length, dy / length]
+            };
+            let m = s.movement_multiplier as f64;
+            let height = spread(s.initial_height, s.initial_height_deviation, rnd(k, 6));
+            let variation = ((rnd(k, 9) * look.variations.len() as f64) as u32).min(look.variations.len() as u32 - 1);
+            let tint = match (s.tile_tint, at.tile_tints) {
+                (Some(i), Some(tints)) => tints[(i as usize).min(1)],
+                _ => s.tint,
+            };
+            self.push(Particle {
+                name: s.particle.clone(),
+                pos,
+                prev_pos: pos,
+                height,
+                prev_height: height,
+                velocity: [dir[0] * speed + at.velocity[0] * m, dir[1] * speed + at.velocity[1] * m],
+                vertical_speed: spread(s.initial_vertical_speed, s.initial_vertical_speed_deviation, rnd(k, 7)),
+                age: 0,
+                variation,
+                frame_speed: spread(s.frame_speed, s.frame_speed_deviation, rnd(k, 8)).max(0.0),
+                tint,
+                on_ground: false,
+                fixed_frame: None,
+            });
+        }
+    }
+
+    fn push(&mut self, p: Particle) {
+        if self.list.len() < MAX_PARTICLES {
+            self.list.push(p);
+        }
+    }
+
+    /// Moves every particle on to `tick` (at most 120 ticks at once; further back is skipped), and drops
+    /// the dead. The first call only sets the tick.
+    pub fn advance_to(&mut self, tick: u64, looks: &HashMap<String, ParticleLook>) {
+        let Some(now) = self.tick else {
+            self.tick = Some(tick);
+            return;
+        };
+        if tick <= now {
+            if tick + MAX_CATCH_UP < now {
+                self.list.clear();
+                self.tick = Some(tick);
+            }
+            return;
+        }
+        let steps = (tick - now).min(MAX_CATCH_UP);
+        for _ in 0..steps {
+            self.step(looks);
+        }
+        self.tick = Some(tick);
+    }
+
+    fn step(&mut self, looks: &HashMap<String, ParticleLook>) {
+        self.list.retain_mut(|p| {
+            let Some(look) = looks.get(&*p.name) else {
+                return false;
+            };
+            p.prev_pos = p.pos;
+            p.prev_height = p.height;
+            p.age += 1;
+            if p.age >= look.life_time {
+                return false;
+            }
+            if p.fixed_frame.is_some() {
+                return true;
+            }
+            if !p.on_ground {
+                p.pos[0] += p.velocity[0] * look.movement_modifier as f64;
+                p.pos[1] += p.velocity[1] * look.movement_modifier as f64;
+                p.vertical_speed += look.vertical_acceleration as f64;
+                p.height += p.vertical_speed;
+                if p.height <= 0.0 {
+                    p.height = 0.0;
+                    p.on_ground = true;
+                }
+            }
+            if p.on_ground {
+                p.velocity[0] *= look.ground_modifier as f64;
+                p.velocity[1] *= look.ground_modifier as f64;
+                p.pos[0] += p.velocity[0];
+                p.pos[1] += p.velocity[1];
+            }
+            true
+        });
+    }
+
+    /// The particles to draw, `frac` (0..1) of the way to the next tick.
+    pub fn drawn(&self, frac: f64, looks: &HashMap<String, ParticleLook>, out: &mut Vec<DrawnParticle>) {
+        for p in &self.list {
+            let Some(look) = looks.get(&*p.name) else {
+                continue;
+            };
+            let lerp = |a: f64, b: f64| a + (b - a) * frac;
+            let left = look.life_time as f64 - p.age as f64 - frac;
+            out.push(DrawnParticle {
+                name: p.name.clone(),
+                pos: [lerp(p.prev_pos[0], p.pos[0]), lerp(p.prev_pos[1], p.pos[1])],
+                height: lerp(p.prev_height, p.height),
+                variation: p.variation,
+                progress: if p.fixed_frame.is_some() { 0.0 } else { (p.age as f64 + frac) * p.frame_speed },
+                opacity: (left / look.fade_away as f64).clamp(0.0, 1.0),
+                on_ground: p.on_ground,
+                tint: p.tint,
+                frame: p.fixed_frame,
+            });
+        }
+    }
+
+    /// How many particles are alive.
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use unleashed_assets::graphics::RenderLayer;
+
+    use super::*;
+
+    fn looks() -> HashMap<String, ParticleLook> {
+        let look = ParticleLook {
+            variations: vec![vec![]],
+            shadows: vec![],
+            life_time: 20,
+            fade_away: 4,
+            movement_modifier: 0.1,
+            ground_modifier: 0.8,
+            vertical_acceleration: -0.004,
+            render_layer: RenderLayer::Object,
+            ground_layer: RenderLayer::LowerObject,
+            shadow_on_ground: true,
+        };
+        HashMap::from([("p".to_string(), look)])
+    }
+
+    fn spawn() -> ParticleSpawn {
+        ParticleSpawn {
+            particle: Arc::from("p"),
+            repeat_count: 1,
+            repeat_count_deviation: 0,
+            probability: 1.0,
+            initial_height: 0.0,
+            initial_height_deviation: 0.0,
+            initial_vertical_speed: 0.0,
+            initial_vertical_speed_deviation: 0.0,
+            speed_from_center: 0.0,
+            speed_from_center_deviation: 0.0,
+            frame_speed: 1.0,
+            frame_speed_deviation: 0.0,
+            movement_multiplier: 0.0,
+            offsets: vec![],
+            offset_deviation: [[0.0; 2]; 2],
+            rotate_offsets: false,
+            tint: [1.0; 4],
+            tile_tint: None,
+        }
+    }
+
+    fn at(spawn: &ParticleSpawn, seed: u64) -> SpawnAt<'_> {
+        SpawnAt {
+            spawn,
+            origin: [10.0, 20.0],
+            orientation: 0.0,
+            velocity: [0.0; 2],
+            tile_tints: None,
+            fixed: None,
+            seed,
+        }
+    }
+
+    fn drawn(p: &Particles, frac: f64) -> Vec<DrawnParticle> {
+        let mut out = Vec::new();
+        p.drawn(frac, &looks(), &mut out);
+        out
+    }
+
+    #[test]
+    fn same_seed_same_particles() {
+        let mut s = spawn();
+        s.offset_deviation = [[-1.0, -1.0], [1.0, 1.0]];
+        let make = |seed| {
+            let mut p = Particles::default();
+            p.spawn(at(&s, seed), &looks());
+            drawn(&p, 0.0)
+        };
+        assert_eq!(make(3), make(3));
+        assert_ne!(make(3)[0].pos, make(4)[0].pos);
+    }
+
+    #[test]
+    fn counts_follow_repeat_and_probability() {
+        let mut s = spawn();
+        s.repeat_count = 7;
+        let mut p = Particles::default();
+        p.spawn(at(&s, 1), &looks());
+        assert_eq!(p.len(), 7);
+
+        s.probability = 0.3;
+        let mut total = 0;
+        for seed in 0..1000 {
+            let mut p = Particles::default();
+            p.spawn(at(&s, seed), &looks());
+            total += p.len();
+        }
+        let mean = total as f64 / 1000.0;
+        assert!((1.9..2.3).contains(&mean), "mean {mean}");
+    }
+
+    #[test]
+    fn offsets_turn_with_orientation() {
+        let mut s = spawn();
+        s.offsets = vec![[0.0, -1.0]];
+        s.rotate_offsets = true;
+        let mut a = at(&s, 1);
+        a.orientation = 0.25;
+        let mut p = Particles::default();
+        p.spawn(a, &looks());
+        let d = drawn(&p, 0.0)[0].pos;
+        assert!((d[0] - 11.0).abs() < 1e-9 && (d[1] - 20.0).abs() < 1e-9, "{d:?}");
+    }
+
+    #[test]
+    fn unrotated_offset_stays() {
+        let mut s = spawn();
+        s.offsets = vec![[0.0, -1.0]];
+        let mut a = at(&s, 1);
+        a.orientation = 0.25;
+        let mut p = Particles::default();
+        p.spawn(a, &looks());
+        let d = drawn(&p, 0.0)[0].pos;
+        assert!((d[0] - 10.0).abs() < 1e-9 && (d[1] - 19.0).abs() < 1e-9, "{d:?}");
+    }
+
+    #[test]
+    fn flies_lands_and_slides() {
+        let mut s = spawn();
+        s.offsets = vec![[1.0, 0.0]];
+        s.speed_from_center = 0.01;
+        s.initial_height = 0.2;
+        s.initial_vertical_speed = 0.02;
+        let mut p = Particles::default();
+        let l = looks();
+        p.advance_to(0, &l);
+        p.spawn(at(&s, 1), &l);
+        p.advance_to(1, &l);
+        let d = &drawn(&p, 1.0)[0];
+        assert!((d.pos[0] - 11.001).abs() < 1e-9, "{:?}", d.pos);
+        assert!((d.height - 0.216).abs() < 1e-6, "{}", d.height);
+        assert!(!d.on_ground);
+
+        // The landing tick, from the formula.
+        let (mut h, mut vz, mut tick) = (0.2, 0.02, 0);
+        while h > 0.0 {
+            vz += -0.004;
+            h += vz;
+            tick += 1;
+        }
+        let mut x = 11.0;
+        let mut v = 0.01;
+        for _ in 0..tick - 1 {
+            x += v * 0.1;
+        }
+        p.advance_to(tick - 1, &l);
+        assert!(!drawn(&p, 1.0)[0].on_ground);
+        p.advance_to(tick, &l);
+        let d = &drawn(&p, 1.0)[0];
+        assert!(d.on_ground);
+        assert_eq!(d.height, 0.0);
+        x += v * 0.1;
+        v *= 0.8;
+        x += v;
+        assert!((d.pos[0] - x).abs() < 1e-9, "{} vs {x}", d.pos[0]);
+        p.advance_to(tick + 1, &l);
+        v *= 0.8;
+        x += v;
+        assert!((drawn(&p, 1.0)[0].pos[0] - x).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dies_and_fades() {
+        let s = spawn();
+        let l = looks();
+        let mut p = Particles::default();
+        p.advance_to(0, &l);
+        p.spawn(at(&s, 1), &l);
+        p.advance_to(16, &l);
+        assert_eq!(drawn(&p, 0.0)[0].opacity, 1.0);
+        p.advance_to(18, &l);
+        assert!((drawn(&p, 0.0)[0].opacity - 0.5).abs() < 1e-9);
+        p.advance_to(19, &l);
+        assert_eq!(p.len(), 1);
+        p.advance_to(20, &l);
+        assert_eq!(p.len(), 0);
+    }
+
+    #[test]
+    fn fixed_footprints_stay() {
+        let s = spawn();
+        let l = looks();
+        let mut p = Particles::default();
+        p.advance_to(0, &l);
+        let mut a = at(&s, 1);
+        a.fixed = Some((2, 1));
+        p.spawn(a, &l);
+        p.advance_to(10, &l);
+        let d = &drawn(&p, 0.5)[0];
+        assert_eq!((d.pos, d.frame, d.variation, d.progress), ([10.0, 20.0], Some(1), 2, 0.0));
+        p.advance_to(20, &l);
+        assert_eq!(p.len(), 0);
+    }
+
+    #[test]
+    fn particle_count_is_capped() {
+        let mut s = spawn();
+        s.repeat_count = 5000;
+        let mut p = Particles::default();
+        p.spawn(at(&s, 1), &looks());
+        assert_eq!(p.len(), MAX_PARTICLES);
+    }
+}

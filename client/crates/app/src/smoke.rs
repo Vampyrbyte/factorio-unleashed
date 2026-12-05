@@ -238,7 +238,7 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 }
 
 /// A number in [0, 1) from three integers (splitmix64 of their mix).
-fn random(a: u64, b: u64, c: u64) -> f64 {
+pub(crate) fn random(a: u64, b: u64, c: u64) -> f64 {
     let mut x = a ^ b.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ c.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = x;
