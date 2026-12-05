@@ -218,6 +218,9 @@ const FRESH_TICKS: i32 = 3;
 /// it still doesn't know it.
 const ASK_EVERY: u64 = 30;
 
+/// How many lanes on `BeltSim::stands` looks for the wall a backed-up lane stands against.
+const STAND_LANES: usize = 64;
+
 /// How many ticks a hint is kept for an item that does not cross in time.
 const HINT_AGE: u64 = 600;
 
@@ -603,25 +606,48 @@ impl BeltSim {
             Some(Join::Back(k)) if k != key && !lane.off => Some(k),
             _ => None,
         };
+        // The client's own copies of items an output loader handed on since the read don't take room.
+        if lane.shape.kind == 7 && lane.shape.extra == 2 {
+            self.drop_handed_on(key, read_tick);
+        }
+        // They run on no nearer than a gap behind the last item of the lane they join when that lane
+        // is as the game has it: read at or since the read's tick, or standing (a lane backed up from
+        // its far end stands still). Otherwise its items are the client's own, maybe behind the
+        // game's, and `run_on` and `close_up` put them right.
+        let onward_limit = onward.and_then(|k| {
+            let next = self.lanes.get(&k)?;
+            let last = next.items.last()?;
+            (next.last_read.is_some_and(|at| at >= read_tick) || self.stands(k))
+                .then_some(last.pos + GAP - next.shape.length)
+        });
+        let Some(lane) = self.lanes.get_mut(&key) else {
+            return;
+        };
         let front_limit = lane.front_limit;
         if onward.is_some() {
-            lane.front_limit = i32::MIN / 2;
+            lane.front_limit = onward_limit.unwrap_or(i32::MIN / 2);
         }
         for _ in 0..steps {
             move_lane(lane);
         }
         lane.front_limit = front_limit;
         lane.last_read = Some(read_tick);
-        // The client's own copies of items an output loader handed on since the read don't take room.
-        if lane.shape.kind == 7 && lane.shape.extra == 2 {
-            self.drop_handed_on(key, read_tick);
-        }
         if onward.is_some() {
             self.run_on(key);
         }
         self.close_up(key, read_tick);
         for item in kept {
-            let at = self.lanes.get(&key).map_or(0, |lane| lane.items.partition_point(|other| other.pos < item.pos));
+            let Some(lane) = self.lanes.get(&key) else {
+                break;
+            };
+            // An item the client made (an output loader's put) within a gap of one the read lists is
+            // the client's copy of a put the game made by the read's tick: the read has it already.
+            if is_client(item.uid) && lane.items.iter().any(|other| (other.pos - item.pos).abs() < GAP) {
+                self.moved.remove(&item.uid);
+                self.made.remove(&item.uid);
+                continue;
+            }
+            let at = lane.items.partition_point(|other| other.pos < item.pos);
             self.insert_item(key, at, item);
         }
         // A kept item can sit in front of the read's first item: the wall then moves up to it.
@@ -630,6 +656,44 @@ impl BeltSim {
         {
             lane.front_limit = lane.front_limit.min(front);
         }
+    }
+
+    /// Whether lane `key`'s items can't move: it is off or held, or its items are packed a gap apart
+    /// from a front that can go no further (at the lane's wall, or a gap behind the last item of a
+    /// joined lane that stands too, looking `STAND_LANES` lanes on at most).
+    fn stands(&self, key: i64) -> bool {
+        let mut key = key;
+        for _ in 0..STAND_LANES {
+            let Some(lane) = self.lanes.get(&key) else {
+                return false;
+            };
+            if lane.off || lane.held {
+                return true;
+            }
+            let Some(front) = lane.items.first() else {
+                return false;
+            };
+            if lane.takes_items() || lane.items.windows(2).any(|w| w[1].pos - w[0].pos != GAP) {
+                return false;
+            }
+            match lane.join {
+                Some(Join::Back(k)) if k != key => {
+                    let Some(next) = self.lanes.get(&k) else {
+                        return false;
+                    };
+                    let behind_last = next.items.last().is_some_and(|last| front.pos == last.pos + GAP - next.shape.length);
+                    if next.shape.step != lane.shape.step || !behind_last {
+                        return false;
+                    }
+                    key = k;
+                }
+                // A lane that joins none: its front stops at its wall (its end, or where the game holds
+                // a lane leading out).
+                None => return front.pos <= lane.front_limit,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// After a read of lane `key` (at `read_tick`): the game keeps a gap between items, so items ahead
@@ -3482,6 +3546,37 @@ mod tests {
         // own copies of what it handed on don't take its room.
         assert_eq!(pos_on(&sim, 17, 101), Some(200));
         assert_eq!(positions(&sim, 9)[..3].to_vec(), vec![8, 72, 136]);
+    }
+
+    #[test]
+    fn a_late_read_of_a_lane_backed_up_from_the_lane_it_joins_stands_still() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 17));
+        sim.set_shape(east(2, 1, 256, -1));
+        sim.set_items(17, 0, &[(1, 5, 0, 1), (2, 5, 64, 1), (3, 5, 128, 1), (4, 5, 192, 1), (5, 5, 256, 1)]);
+        sim.advance_to(10);
+        // Read 4 ticks back: its front is a gap behind the joined lane's back item, as it stays.
+        sim.set_items(9, 6, &[(6, 5, 64, 1), (7, 5, 128, 1), (8, 5, 192, 1)]);
+        sim.check_index();
+        assert_eq!(positions(&sim, 9), vec![64, 128, 192]);
+        assert_eq!(positions(&sim, 17), vec![0, 64, 128, 192, 256]);
+    }
+
+    #[test]
+    fn late_read_of_an_output_loader_drops_the_clients_later_copy_of_a_put_it_lists() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(loader_lane(1, 2, 17));
+        sim.set_shape(east(2, 1, 256, -1));
+        sim.set_loader(9, true, 5, 1);
+        sim.set_items(9, 0, &[(1, 5, 200, 1)]);
+        sim.advance_to(10);
+        assert!(uids(&sim, 9).iter().any(|&uid| is_client(uid)), "the client put items of its own");
+        // The game put its item on tick 0; the client's copy of it came a tick later.
+        sim.set_items(9, 0, &[(1, 5, 200, 1), (2, 5, 256, 1)]);
+        sim.check_index();
+        let pos = positions(&sim, 9);
+        assert!(pos.windows(2).all(|w| w[1] - w[0] >= GAP), "{pos:?}");
+        assert!(uids(&sim, 9).contains(&2));
     }
 
     #[test]
