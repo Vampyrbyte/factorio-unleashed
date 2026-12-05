@@ -3,6 +3,8 @@
 //! Phase 0: prototypes, chunk tiles and entities, the controlled character and movers, all as of
 //! the latest message. No prediction (PLAN.md, "Presentation first").
 
+pub mod motion;
+
 use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
