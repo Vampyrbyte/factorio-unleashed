@@ -4,7 +4,7 @@
 // Used from the scene once the belt items are drawn (wave 3).
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// The least distance between two items on a lane, 1/256 tile.
 pub const GAP: i32 = 64;
@@ -158,6 +158,10 @@ pub struct BeltSim {
     crossed: HashMap<u64, (u64, u8, u8, u64)>,
     /// The tick the toggle of a splitter side was last put right by what the game showed.
     learned: HashMap<(u64, u8), u64>,
+    /// Splitter sides (unit, side) whose alternation is known from the game: a read of one of their
+    /// outputs showed an item that had just crossed. Until then, an alternating side sends nothing
+    /// across (the reads put its items on the outputs).
+    known: HashSet<(u64, u8)>,
     /// The client's own latest moves of each item: item uid → (the lane key it last put the item on,
     /// or `TAKEN`, and the tick it did so). A read applied late keeps these moves (see `apply_read`).
     moved: HashMap<u64, (i64, u64)>,
@@ -219,6 +223,12 @@ impl BeltSim {
     /// Removes a lane (its belt is gone or out of the square).
     pub fn remove(&mut self, key: i64) {
         if let Some(lane) = self.lanes.remove(&key) {
+            // A splitter's lanes going is a splitter forgotten: its sides' alternation is unknown again.
+            if matches!(lane.shape.kind, 5 | 6) {
+                let unit = unit_of(key);
+                self.known.remove(&(unit, 0));
+                self.known.remove(&(unit, 1));
+            }
             for item in &lane.items {
                 self.unrecord(key, item.uid);
             }
@@ -343,6 +353,13 @@ impl BeltSim {
         }
     }
 
+    /// Tests: marks a side's alternation as known, its next item going to `half`.
+    #[cfg(test)]
+    fn know_toggle(&mut self, unit: u64, side: u8, half: u8) {
+        self.known.insert((unit, side));
+        self.toggle.insert((unit, side), half);
+    }
+
     /// `pu`: a packed lane's front and back item ids on `tick`; asks for a re-read when they differ.
     pub fn check_packed(&mut self, key: i64, tick: u64, front_uid: u64, back_uid: u64) {
         if self.tick.is_none_or(|now| tick > now) {
@@ -460,6 +477,19 @@ impl BeltSim {
         // input doesn't send it back across, possibly onto the other output.
         if lane.shape.kind == 5 {
             items.retain(|item| !self.on_splitter_output(item.uid));
+        }
+        // Until a splitter side's alternation is known, a read of its output with a fresh item (one
+        // not already on an output of this splitter) shows the game's latest crossing: it was sent
+        // to this output, so the game's next item goes to the other one. This is checked before the
+        // read's items move, so the index still shows where they were.
+        if kind == 6 && line_of(key) >= 5 {
+            let unit = unit_of(key);
+            let side = ((line_of(key) - 5) % 2) as u8;
+            let half = ((line_of(key) - 5) / 2) as u8;
+            if !self.known.contains(&(unit, side)) && items.iter().any(|item| !self.on_output_of_unit(item.uid, unit)) {
+                self.toggle.insert((unit, side), 1 - half);
+                self.known.insert((unit, side));
+            }
         }
         // The read is the game's truth at its tick: the lane's old items are gone from it, and each
         // item it lists leaves any other lane it is on.
@@ -644,6 +674,12 @@ impl BeltSim {
         let lane_split = self.is_lane_splitter(unit);
         // A lane splitter has only half 0, so a hint for half 1 is ignored.
         let hinted = self.hinted.get(&front.uid).map(|&(half, _)| half).filter(|&half| !lane_split || half == 0);
+        // An alternating side sends nothing across until the game has shown its alternation: the
+        // item waits at the exit, and the reads put it on an output.
+        let alternates = hinted.is_none() && filter == 0 && out_priority == 0 && !lane_split;
+        if alternates && !self.known.contains(&(unit, side)) {
+            return;
+        }
         let toggle = self.toggle.get(&(unit, side)).copied().unwrap_or(0);
         let candidates = if let Some(half) = hinted {
             vec![half]
@@ -702,6 +738,14 @@ impl BeltSim {
     /// Whether item `uid` is on a splitter's output lane (kind 6).
     fn on_splitter_output(&self, uid: u64) -> bool {
         self.where_uid.get(&uid).and_then(|key| self.lanes.get(key)).is_some_and(|lane| lane.shape.kind == 6)
+    }
+
+    /// Whether item `uid` is on a splitter output (kind 6) of unit `unit`.
+    fn on_output_of_unit(&self, uid: u64, unit: u64) -> bool {
+        self.where_uid
+            .get(&uid)
+            .and_then(|key| self.lanes.get(key))
+            .is_some_and(|lane| lane.shape.kind == 6 && unit_of(lane.shape.key) == unit)
     }
 
     /// Whether a splitter output can take an item that was `prev` from its exit the tick before: it
@@ -1824,6 +1868,7 @@ mod tests {
     #[test]
     fn splitter_alternates_between_its_outputs() {
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         // Ten ticks between items: an item on an output lane must run past the gap before the next
         // one can go there (8 ticks at step 8).
         feed(&mut sim, 81, 1, 5);
@@ -1873,6 +1918,7 @@ mod tests {
     #[test]
     fn held_input_waits_until_it_is_read_again() {
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         sim.set_items(81, 0, &[(1, 5, 0, 1)]);
         sim.check_index();
         sim.set_hold(81);
@@ -1899,6 +1945,7 @@ mod tests {
     #[test]
     fn hint_is_dropped_after_its_age() {
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         sim.hint(10, 0, 0, [0, 55]);
         sim.advance_to(HINT_AGE + 1);
         sim.check_index();
@@ -1910,6 +1957,8 @@ mod tests {
     fn same_tick_inputs_take_the_priority_half_first() {
         // Input priority 2: lane 83 (half 1) takes the first output.
         let mut sim = splitter(2);
+        sim.know_toggle(10, 0, 0);
+        sim.know_toggle(10, 1, 0);
         sim.set_items(81, 0, &[(1, 5, 0, 1)]);
         sim.check_index();
         sim.set_items(83, 0, &[(2, 5, 0, 1)]);
@@ -1974,6 +2023,7 @@ mod tests {
         sim.check_index();
         sim.set_shape(short_lane(87, 6, -1, 0));
         sim.check_index();
+        sim.know_toggle(10, 0, 0);
         sim.advance_to(4);
         sim.check_index();
         assert!(uids(&sim, 81).is_empty());
@@ -2035,6 +2085,7 @@ mod tests {
         sim.check_index();
         assert_eq!(sim.where_uid.get(&1), Some(&17));
         let mut split = splitter(0);
+        split.know_toggle(10, 0, 0);
         feed(&mut split, 81, 2, 5);
         split.check_index();
         assert_eq!(split.where_uid.get(&2), Some(&85));
@@ -2103,6 +2154,7 @@ mod tests {
     #[test]
     fn item_leaving_each_output_stays_on_it() {
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         // Item 1 goes to 85 (the toggle starts at half 0), item 2 to 87.
         feed(&mut sim, 81, 1, 5);
         sim.advance_to(sim.tick().unwrap() + 10);
@@ -2130,6 +2182,7 @@ mod tests {
     #[test]
     fn item_goes_onto_the_output_at_its_entry() {
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         // The item was 4 from the exit a tick ago, so it crosses with 4 to spare.
         sim.set_items(81, 0, &[(1, 5, 4, 1)]);
         sim.advance_to(1);
@@ -2145,6 +2198,7 @@ mod tests {
         // The entry is 73 on a lane of 128 (SPLIT_ENTRY 69 from a waiting item's 4): the last item
         // must be at 9 or less.
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         sim.set_items(85, 0, &[(7, 5, 10, 1)]);
         sim.set_items(87, 0, &[(8, 5, 120, 1)]);
         sim.set_items(81, 0, &[(1, 5, 4, 1)]);
@@ -2153,6 +2207,7 @@ mod tests {
         // Both outputs are busy at the entry, so the item waits at the exit.
         assert_eq!(uids(&sim, 81), vec![1]);
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         sim.set_items(85, 0, &[(7, 5, 9, 1)]);
         sim.set_items(81, 0, &[(1, 5, 4, 1)]);
         sim.advance_to(1);
@@ -2164,6 +2219,7 @@ mod tests {
     #[test]
     fn crossings_are_forgotten_after_the_hint_age() {
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         feed(&mut sim, 81, 1, 5);
         assert!(sim.crossed.contains_key(&1));
         sim.advance_to(sim.tick().unwrap() + HINT_AGE + 1);
@@ -2174,6 +2230,7 @@ mod tests {
     #[test]
     fn hint_for_an_item_the_toggle_sent_the_other_way_turns_the_toggle() {
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         feed(&mut sim, 81, 1, 5);
         assert_eq!(uids(&sim, 85), vec![1]);
         // The game had item 1 on the right output: the toggle was out of step.
@@ -2188,6 +2245,7 @@ mod tests {
     #[test]
     fn hint_in_step_with_the_toggle_leaves_it() {
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         feed(&mut sim, 81, 1, 5);
         sim.hint(10, 0, sim.tick().unwrap(), [1, 0]);
         sim.advance_to(sim.tick().unwrap() + 10);
@@ -2198,6 +2256,7 @@ mod tests {
     #[test]
     fn items_sent_before_the_toggle_was_turned_do_not_turn_it_back() {
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         feed(&mut sim, 81, 1, 5);
         sim.advance_to(sim.tick().unwrap() + 10);
         feed(&mut sim, 81, 2, 5);
@@ -2212,6 +2271,7 @@ mod tests {
     #[test]
     fn read_of_an_output_turns_the_toggle_too() {
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         feed(&mut sim, 81, 1, 5);
         assert_eq!(uids(&sim, 85), vec![1]);
         let now = sim.tick().unwrap();
@@ -2226,6 +2286,7 @@ mod tests {
     #[test]
     fn resync_of_the_input_does_not_send_a_crossed_item_across() {
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         feed(&mut sim, 81, 1, 5);
         sim.advance_to(sim.tick().unwrap() + 4);
         assert_eq!(uids(&sim, 85), vec![1]);
@@ -2246,6 +2307,7 @@ mod tests {
     #[test]
     fn resync_of_the_output_with_the_same_items_does_not_move_them() {
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         feed(&mut sim, 81, 1, 5);
         sim.advance_to(sim.tick().unwrap() + 5);
         let now = sim.tick().unwrap();
@@ -2256,6 +2318,70 @@ mod tests {
         sim.check_index();
         assert_eq!(pos_on(&sim, 85, 1), Some(at_now));
         assert!(uids(&sim, 87).is_empty());
+    }
+
+    #[test]
+    fn unknown_alternation_waits_at_the_exit() {
+        let mut sim = splitter(0);
+        feed(&mut sim, 81, 1, 5);
+        sim.advance_to(sim.tick().unwrap() + 1);
+        sim.check_index();
+        assert_eq!(positions(&sim, 81), vec![0]);
+        assert!(uids(&sim, 85).is_empty());
+        assert!(uids(&sim, 87).is_empty());
+    }
+
+    #[test]
+    fn read_of_a_fresh_item_makes_the_side_known() {
+        let mut sim = splitter(0);
+        feed(&mut sim, 81, 1, 5);
+        let now = sim.tick().unwrap();
+        // The game had item 1 on output 87 (half 1): the toggle was out of step.
+        sim.set_items(87, now, &[(1, 5, 60, 1)]);
+        sim.advance_to(now + 1);
+        sim.check_index();
+        assert!(uids(&sim, 81).is_empty());
+        assert!(uids(&sim, 85).is_empty());
+        assert_eq!(uids(&sim, 87), vec![1]);
+        sim.advance_to(sim.tick().unwrap() + 10);
+        feed(&mut sim, 81, 2, 5);
+        assert_eq!(uids(&sim, 85), vec![2]);
+    }
+
+    #[test]
+    fn newest_fresh_item_sets_the_toggle() {
+        let mut sim = splitter(0);
+        let now = sim.tick().unwrap();
+        sim.set_items(85, now, &[(1, 5, 20, 1), (2, 5, 100, 1)]);
+        sim.check_index();
+        feed(&mut sim, 81, 3, 5);
+        assert_eq!(uids(&sim, 87), vec![3]);
+    }
+
+    #[test]
+    fn item_already_on_an_output_is_not_fresh() {
+        let mut sim = splitter(0);
+        let now = sim.tick().unwrap();
+        sim.put_item(85, 50, 1, 5, 1);
+        sim.check_index();
+        sim.set_items(87, now, &[(1, 5, 40, 1)]);
+        sim.check_index();
+        feed(&mut sim, 81, 2, 5);
+        assert_eq!(uids(&sim, 81), vec![2]);
+        assert!(uids(&sim, 85).is_empty());
+    }
+
+    #[test]
+    fn removing_a_splitter_lane_forgets_its_sides() {
+        let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
+        sim.remove(85);
+        sim.check_index();
+        sim.set_shape(short_lane(85, 6, -1, 0));
+        sim.check_index();
+        feed(&mut sim, 81, 1, 5);
+        assert_eq!(uids(&sim, 81), vec![1]);
+        assert!(uids(&sim, 85).is_empty());
     }
 
     #[test]
@@ -2411,6 +2537,7 @@ mod tests {
     #[test]
     fn late_read_of_an_output_keeps_an_item_the_client_crossed_to_the_other_output() {
         let mut sim = splitter(0);
+        sim.know_toggle(10, 0, 0);
         // The client sends item 1 across to output 85 on tick 1.
         feed(&mut sim, 81, 1, 5);
         assert_eq!(uids(&sim, 85), vec![1]);
