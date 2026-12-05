@@ -18,6 +18,8 @@
 -- endless power source (electric-energy-interface), between a few machines. The reply is {"t":"scene_done", "id":N}.
 -- "machines" working and idle machines around X,Y, kept working by the mod, and a steam engine on its own network.
 -- "logistics" belts carrying items, fed and emptied by inserters, kept running by the mod.
+-- "movers" biters walking to and fro, a car driving a circle and a character walking a square,
+-- kept moving by the mod.
 --
 -- Moving the player, for a person to look at a view (look.py):
 --   {"t":"goto", "id":N, "x":X, "y":Y, "zoom":Z}
@@ -608,6 +610,96 @@ local function logistics_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
 
+-- Things that keep moving: biters walking to and fro between two spots, a car driving a circle and a
+-- character walking a square. tick_movers keeps them going.
+local DIRS = {
+  defines.direction.north, defines.direction.east, defines.direction.south, defines.direction.west,
+}
+
+-- The force the biters are on. It leaves the player and the enemy alone, and they it.
+local function critters_force()
+  local critters = game.forces["capture-critters"] or game.create_force("capture-critters")
+  for _, name in ipairs { "player", "enemy" } do
+    critters.set_cease_fire(game.forces[name], true)
+    game.forces[name].set_cease_fire(critters, true)
+  end
+  critters.set_friend(game.forces.player, true)
+  game.forces.player.set_friend(critters, true)
+  return critters
+end
+
+local function movers_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local area = { { cx - 20, cy - 15 }, { cx + 19, cy + 14 } }
+  -- The character made by an earlier scene is not a player's, so the clear below would keep it.
+  if storage.movers and storage.movers.character and storage.movers.character.valid then
+    storage.movers.character.destroy()
+  end
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 15, cy + 14 do
+    for x = cx - 20, cx + 19 do
+      tiles[#tiles + 1] = { name = "sand-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+
+  local critters = critters_force()
+  local biters = {}
+  local function biter(name, x, y)
+    local e = surface.create_entity { name = name, position = { x, y }, force = critters }
+    if e then
+      biters[#biters + 1] = { e = e, a = { x = x, y = y }, b = { x = x + 14, y = y }, to_b = true }
+    end
+  end
+  for i = 0, 3 do
+    biter("small-biter", cx - 12 + 3 * i, cy - 8)
+  end
+  biter("medium-biter", cx - 12, cy - 4)
+  biter("medium-biter", cx - 6, cy - 4)
+
+  local car = surface.create_entity { name = "car", position = { cx + 6, cy + 6 }, force = "player" }
+  if car then
+    car.get_fuel_inventory().insert { name = "coal", count = 50 }
+  end
+  local character = surface.create_entity { name = "character", position = { cx - 10, cy + 6 }, force = "player" }
+
+  storage.movers = { biters = biters, car = car, character = character, start = game.tick }
+  return { t = "scene_done", id = msg.id }
+end
+
+-- Called every tick while the movers scene is up. Biters get a new walk every 300 ticks, the car
+-- turns and drives, and the character walks, turning every 90 ticks.
+local function tick_movers()
+  local m = storage.movers
+  local t = game.tick - m.start
+  if t % 300 == 0 then
+    for _, b in ipairs(m.biters) do
+      if b.e.valid then
+        b.e.commandable.set_command {
+          type = defines.command.go_to_location,
+          destination = b.to_b and b.b or b.a,
+          distraction = defines.distraction.none,
+          radius = 1,
+        }
+        b.to_b = not b.to_b
+      end
+    end
+  end
+  local car = m.car
+  if car and car.valid then
+    car.speed = 0.15
+    car.orientation = (car.orientation + 0.004) % 1
+  end
+  local character = m.character
+  if character and character.valid then
+    character.walking_state = { walking = true, direction = DIRS[1 + math.floor(t / 90) % 4] }
+  end
+end
+
 local function set_daytime(msg)
   local surface = game.surfaces[msg.surface or "nauvis"]
   local d = tonumber(msg.daytime) or 0
@@ -635,6 +727,9 @@ local function scene(msg)
   end
   if msg.name == "logistics" then
     return logistics_scene(msg, surface)
+  end
+  if msg.name == "movers" then
+    return movers_scene(msg, surface)
   end
   if msg.name ~= "transitions" then
     return { t = "scene_error", id = msg.id, error = "unknown scene " .. tostring(msg.name) }
@@ -764,6 +859,7 @@ local function stop_machines(msg)
     if e.valid then e.destroy() end
   end
   storage.machines = nil
+  storage.movers = nil
   return { t = "machines_stopped", id = msg.id }
 end
 
@@ -790,6 +886,7 @@ script.on_event(defines.events.on_tick, function()
     hands_job = nil
   end
   burst_tick()
+  if storage.movers then tick_movers() end
   if not script.active_mods["unleashed-bridge"] then
     pcall(helpers.recv_udp)
   end
