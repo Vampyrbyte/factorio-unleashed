@@ -404,6 +404,7 @@ impl App {
         let mut boxes: &[unleashed_render::BoxInstance] = &[];
         let mut sprites: &[unleashed_render::SpriteInstance] = &[];
         let mut lighting = Lighting::default();
+        let mut shown = true;
         let mut applied = None;
         let mut ticks = 0.0;
         if let Some(game) = self.game.as_mut() {
@@ -418,7 +419,10 @@ impl App {
                 self.camera.follow_now(DVec2::from(pose.pos), pose_velocity(&pose), dt);
             }
             game.follow_camera(self.camera.centre, half_extent);
-            (sprites, boxes, lighting) = game.scene(self.camera.centre, half_extent, ticks);
+            lighting = game.scene(self.camera.centre, half_extent, ticks).2;
+            // After the scene, so what it asked for counts as pending.
+            shown = game.revealed(now);
+            (sprites, boxes) = game.last_scene();
         }
         let mut view = self.camera.view(viewport);
         view.ticks = ticks;
@@ -435,7 +439,11 @@ impl App {
         }
         self.last_view = Some((self.camera.centre, view.centre, zoom));
         renderer.set_lighting(lighting);
-        renderer.draw(frame, &view, sprites, boxes);
+        if !shown {
+            renderer.draw_blank(frame);
+        } else {
+            renderer.draw(frame, &view, sprites, boxes);
+        }
         let submitted = Instant::now();
         let interval = self.stats.presented(submitted);
         if let Some(log) = self.frame_log.as_mut() {

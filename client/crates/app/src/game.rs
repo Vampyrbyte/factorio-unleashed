@@ -28,7 +28,34 @@ const SUB_MARGIN_CHUNKS: u32 = 2;
 const MAX_SUB_RADIUS: u32 = 50;
 const FOCUS_MAX_RADIUS: f64 = 200.0;
 
+/// Start-up: the window stays black until the first view has loaded.
+enum Reveal {
+    /// `since`: when the graphics and the bridge were both ready.
+    Waiting {
+        since: Option<std::time::Instant>,
+    },
+    Shown,
+}
+
+/// The longest the first view is held back.
+const REVEAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the first view can be shown: everything on screen has loaded, or the wait is over.
+/// `waited`: time since the graphics and the bridge were both ready (None: not both ready yet).
+fn reveal_now(
+    has_chunks: bool,
+    pending_sprites: usize,
+    terrain_pending: usize,
+    waited: Option<std::time::Duration>,
+) -> bool {
+    match waited {
+        None => false,
+        Some(w) => w >= REVEAL_WAIT || (has_chunks && pending_sprites == 0 && terrain_pending == 0),
+    }
+}
+
 pub struct Game {
+    reveal: Reveal,
     conn: Connection,
     pub world: World,
     connected: bool,
@@ -90,6 +117,7 @@ impl Game {
         let conn = Connection::start(bridge_port, binary)?;
         log::info!("listening on 127.0.0.1:{} for the bridge on port {bridge_port}", conn.local_port);
         Ok(Self {
+            reveal: Reveal::Waiting { since: None },
             conn,
             world: World::default(),
             connected: false,
@@ -142,6 +170,25 @@ impl Game {
 
     pub fn connected(&self) -> bool {
         self.connected
+    }
+
+    /// Whether the world is drawn yet. Until it is, `main.rs` shows black (see `Reveal`).
+    pub fn revealed(&mut self, now: std::time::Instant) -> bool {
+        let Reveal::Waiting { since } = self.reveal else { return true };
+        let since = match since {
+            None if self.connected() && self.graphics_ready() && self.world.tick > 0 => Some(now),
+            s => s,
+        };
+        self.reveal = Reveal::Waiting { since };
+        let pending = self.pending_sprites();
+        let waited = since.map(|s| now - s);
+        if reveal_now(!self.world.chunks.is_empty(), pending, self.terrain_pending(), waited) {
+            self.reveal = Reveal::Shown;
+            let ms = waited.map_or(0.0, |w| w.as_secs_f64() * 1000.0);
+            log::info!("first view shown after {ms:.0} ms ({pending} sprites still loading)");
+            return true;
+        }
+        false
     }
 
     /// Applies everything received, and returns the player's position when a new session starts
@@ -387,6 +434,11 @@ impl Game {
         Some(Pose { pos, orientation: 0.0, distance: 0.0, speed: 0.0 })
     }
 
+    /// The sprites and boxes the last `scene` built (so they can be taken again after other calls).
+    pub fn last_scene(&self) -> (&[SpriteInstance], &[BoxInstance]) {
+        (&self.sprites, &self.boxes)
+    }
+
     /// What to draw for the chunks within `half_extent` (tiles) of `centre`: sprites in drawing
     /// order, boxes for entities without a picture, and how the frame is lit. `ticks`: the
     /// animation time (`animation_ticks`; offscreen, the world's tick).
@@ -451,7 +503,7 @@ impl Game {
                     (_, None) => sent,
                 };
                 let look = look_of(self.graphics.as_ref(), &self.world.entity_protos, m.proto, &pose, mt, None, None);
-                (m.proto, pose, look)
+                (m.proto, pose, look.map(|l| MoverLook { unit: *u, ..l }))
             })
             .collect();
         // The controlled character's look, from its predicted pose. Its prototype is the one it's drawn with.
@@ -462,7 +514,9 @@ impl Game {
                 Some(a) if state.walking => a,
                 _ => self.world.player_dir as f64 / 16.0,
             };
+            let unit = self.world.player.map_or(0, |(u, _)| u);
             look_of(self.graphics.as_ref(), &self.world.entity_protos, proto, &pose, ticks, Some(state), Some(facing))
+                .map(|l| MoverLook { unit, ..l })
         });
         let w = &self.world;
         let lo = ((centre - half_extent) / CHUNK_SIZE as f64).floor() - 1.0;
@@ -1115,6 +1169,18 @@ mod tests {
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
 
     use super::*;
+
+    #[test]
+    fn the_first_view_waits_for_what_is_on_screen() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        assert!(reveal_now(true, 0, 0, Some(ms(0))));
+        assert!(!reveal_now(true, 3, 0, Some(ms(1000))));
+        assert!(!reveal_now(true, 0, 2, Some(ms(1000))));
+        assert!(!reveal_now(false, 0, 0, Some(ms(1000))));
+        assert!(reveal_now(true, 3, 2, Some(ms(5000))));
+        assert!(!reveal_now(true, 0, 0, None));
+    }
 
     #[test]
     fn movers_are_drawn_a_period_behind_when_gliding() {

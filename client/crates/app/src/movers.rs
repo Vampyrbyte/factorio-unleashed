@@ -20,6 +20,9 @@ pub struct MoverLook {
     pub ticks: f64,
     /// Orientation in 1/65536 turns.
     pub orientation: u16,
+    /// The mover's unit number (the player's character's for the player), so its pictures can be kept
+    /// while new ones load. 0: none.
+    pub unit: u64,
 }
 
 /// The look of a mover of `kind` at `p`. `state`: the player's (`me`), None for other movers.
@@ -52,7 +55,7 @@ pub fn mover_look(
         // Units and cars have no standing pose yet: they always run (and turn their wheels) by distance.
         MoverKind::Unit | MoverKind::Car => (pose::RUNNING, walked),
     };
-    MoverLook { pose, frame, ticks, orientation }
+    MoverLook { pose, frame, ticks, orientation, unit: 0 }
 }
 
 /// How far past a frame's start (in frames) a distance-driven progress lands, so that rounding in
@@ -143,15 +146,15 @@ mod tests {
 
     #[test]
     fn layer_progress_reaches_the_frame() {
-        let walking = MoverLook { pose: pose::RUNNING, frame: Some(10.0), ticks: 0.0, orientation: 0 };
+        let walking = MoverLook { pose: pose::RUNNING, frame: Some(10.0), ticks: 0.0, orientation: 0, unit: 0 };
         let p = layer_progress(&walking, 0.6);
         assert!((p - 16.6667).abs() < 1e-4);
         assert_eq!((p * 0.6).floor() as i64, 10);
 
-        let timed = MoverLook { pose: pose::IDLE, frame: None, ticks: 42.5, orientation: 0 };
+        let timed = MoverLook { pose: pose::IDLE, frame: None, ticks: 42.5, orientation: 0, unit: 0 };
         assert_eq!(layer_progress(&timed, 0.6), 42.5);
 
-        let still = MoverLook { pose: pose::RUNNING, frame: Some(3.0), ticks: 0.0, orientation: 0 };
+        let still = MoverLook { pose: pose::RUNNING, frame: Some(3.0), ticks: 0.0, orientation: 0, unit: 0 };
         assert_eq!(layer_progress(&still, 0.0), 0.0);
     }
 }
