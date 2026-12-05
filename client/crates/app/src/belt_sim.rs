@@ -92,6 +92,15 @@ enum Join {
     Split { unit: u64, side: u8, half: u8 },
 }
 
+/// A loader lane's state from `la`: whether the loader moves items on the lane now, and the item and
+/// stack size an output loader puts next (0 otherwise).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Loading {
+    active: bool,
+    item: u32,
+    stack: u8,
+}
+
 /// One lane and its simulated state.
 struct Lane {
     shape: LaneShape,
@@ -103,6 +112,8 @@ struct Lane {
     off: bool,
     /// Held (`sh`): a splitter's input whose front item doesn't cross until its next read.
     held: bool,
+    /// A loader lane's state (`la`), None until the bridge says.
+    loader: Option<Loading>,
     /// Where the front item goes at the exit, worked out from the lanes around it.
     join: Option<Join>,
     /// Follows another lane in a chain (see `BeltSim::chains`): its items move with that chain, so
@@ -111,6 +122,20 @@ struct Lane {
     /// Summaries of recent ticks, for drift checks: the tick, the summary, and the front and back
     /// items' ids (0 when empty).
     history: VecDeque<(u64, Summary, u64, u64)>,
+}
+
+impl Lane {
+    /// An input loader lane that is active: its loader takes the items at its exit.
+    fn takes_items(&self) -> bool {
+        self.shape.kind == 7 && self.shape.extra == 1 && self.loader.is_some_and(|loader| loader.active)
+    }
+
+    /// An output loader lane that is active with an item to put: the loader puts items on it.
+    fn makes_items(&self) -> bool {
+        self.shape.kind == 7
+            && self.shape.extra == 2
+            && self.loader.is_some_and(|loader| loader.active && loader.item > 0)
+    }
 }
 
 /// A bridge message waiting for its tick.
@@ -170,6 +195,11 @@ pub struct BeltSim {
     /// The client's own latest moves of each item: item uid → (the lane key it last put the item on,
     /// or `TAKEN`, and the tick it did so). A read applied late keeps these moves (see `apply_read`).
     moved: HashMap<u64, (i64, u64)>,
+    /// How many items the client has put on output loaders: the last part of their ids (`CLIENT_UID`).
+    client_items: u64,
+    /// The output loader lane that made each client item: item uid → lane key. Kept as long as `moved`
+    /// keeps the item (see `advance_to`).
+    made: HashMap<u64, i64>,
 }
 
 /// Where an item goes onto a splitter's output lane (128 long), counted from the lane's exit like
@@ -191,6 +221,10 @@ const HINT_AGE: u64 = 600;
 
 /// The lane key `BeltSim::moved` records for an item an inserter took off the belts.
 const TAKEN: i64 = -1;
+
+/// The bit that marks an item id the client made (an output loader's item), not one from the game.
+/// The game's ids are below it.
+const CLIENT_UID: u64 = 1 << 62;
 
 impl BeltSim {
     /// The tick the lanes are for, or None before any message.
@@ -217,6 +251,7 @@ impl BeltSim {
                     front_limit: 0,
                     off,
                     held: false,
+                    loader: None,
                     join: None,
                     follows: false,
                     history: VecDeque::new(),
@@ -339,6 +374,21 @@ impl BeltSim {
         self.chains_dirty = true;
     }
 
+    /// A loader lane's state (`la`): whether it moves items now, and what an output loader puts next.
+    /// Applied at once, as `set_off` is.
+    pub fn set_loader(&mut self, key: i64, active: bool, item: u32, stack: u8) {
+        let Some(lane) = self.lanes.get_mut(&key) else {
+            return;
+        };
+        lane.loader = Some(Loading { active, item, stack });
+        // An input loader that takes items has its exit as its wall, from now on (see `apply_read`).
+        // When it goes inactive, front_limit stays 0: its items run to the lane's end and wait there,
+        // as in the game.
+        if lane.takes_items() {
+            lane.front_limit = 0;
+        }
+    }
+
     /// A drift check (`pc`): asks for a re-read when it disagrees with the simulation at `tick`.
     pub fn check(&mut self, key: i64, tick: u64, summary: Summary) {
         if self.tick.is_none_or(|now| tick > now) {
@@ -410,6 +460,7 @@ impl BeltSim {
         self.hinted.retain(|_, (_, at)| *at + HINT_AGE >= tick);
         self.crossed.retain(|_, (.., at)| *at + HINT_AGE >= tick);
         self.moved.retain(|_, (_, at)| *at + MAX_CATCH_UP >= tick);
+        self.made.retain(|uid, _| self.moved.contains_key(uid));
     }
 
     /// Lanes to re-read (`bre`), emptied.
@@ -540,7 +591,8 @@ impl BeltSim {
         lane.items = items;
         lane.held = false;
         if lane.shape.next < 0 {
-            lane.front_limit = lane.items.first().map_or(0, |item| item.pos);
+            // An input loader takes its items at the exit: its front item is not held where it is.
+            lane.front_limit = if lane.takes_items() { 0 } else { lane.items.first().map_or(0, |item| item.pos) };
         }
         for _ in 0..steps {
             move_lane(lane);
@@ -554,6 +606,25 @@ impl BeltSim {
             && let Some(front) = lane.items.first().map(|item| item.pos)
         {
             lane.front_limit = lane.front_limit.min(front);
+        }
+        if self.lanes.get(&key).is_some_and(|lane| lane.shape.kind == 7 && lane.shape.extra == 2) {
+            self.drop_handed_on(key, read_tick);
+        }
+    }
+
+    /// After a read of output loader `loader` (applied from `read_tick`): drops the client items it
+    /// made that have moved onto another lane since `read_tick`. They were on the loader at `read_tick`,
+    /// so the read holds the game's versions of them on the loader, and the client's copies would be
+    /// duplicates. Items moved before `read_tick` were not on the loader then, and stay.
+    fn drop_handed_on(&mut self, loader: i64, read_tick: u64) {
+        let made: Vec<u64> = self.made.iter().filter(|&(_, &lane)| lane == loader).map(|(&uid, _)| uid).collect();
+        for uid in made {
+            let Some(&(_, at)) = self.moved.get(&uid) else {
+                continue;
+            };
+            if at > read_tick && self.where_uid.get(&uid).is_some_and(|&on| on != loader) {
+                self.remove_elsewhere(loader, uid);
+            }
         }
     }
 
@@ -585,7 +656,8 @@ impl BeltSim {
         let Some(lane) = self.lanes.get_mut(&key) else {
             return;
         };
-        if lane.shape.next >= 0 {
+        // An input loader takes its items at the exit, so a wall there doesn't hold them.
+        if lane.shape.next >= 0 || lane.takes_items() {
             return;
         }
         lane.front_limit = pos;
@@ -617,6 +689,10 @@ impl BeltSim {
         let Some(&(_, _, front, back)) = lane.history.iter().find(|(ht, ..)| *ht == t) else {
             return;
         };
+        // Items the client put on an output loader have ids of their own: they can't be compared.
+        if is_client(front) || is_client(back) {
+            return;
+        }
         if front != front_uid || back != back_uid {
             self.rereads.insert(key);
         }
@@ -624,11 +700,13 @@ impl BeltSim {
 
     /// Simulates one tick: moves, hands on, applies the messages for it, then records summaries.
     fn step(&mut self, t: u64) {
+        self.drain_loaders();
         let chains = std::mem::take(&mut self.chains);
         for chain in &chains {
             self.move_chain(chain);
         }
         self.chains = chains;
+        self.fill_loaders();
         self.hand_on();
         let due = self.pending.remove(&t).unwrap_or_default();
         let mut checks = Vec::new();
@@ -653,6 +731,57 @@ impl BeltSim {
         }
         for (key, front, back) in packed {
             self.compare_packed(key, t, front, back);
+        }
+    }
+
+    /// Takes the front item off each input loader lane that is active and whose front item is at its
+    /// exit: the loader's container takes it, one tick after it arrives (the game takes it then too).
+    fn drain_loaders(&mut self) {
+        for i in 0..self.order.len() {
+            let key = self.order[i];
+            let Some(lane) = self.lanes.get(&key) else {
+                continue;
+            };
+            if lane.off || !lane.takes_items() {
+                continue;
+            }
+            if lane.items.first().is_some_and(|item| item.pos <= 0) {
+                // Recorded as taken, as `take_item` does: a late read that still lists it doesn't put it back.
+                if let Some(item) = self.take_front(key) {
+                    self.moved.insert(item.uid, (TAKEN, self.tick.unwrap_or(0)));
+                }
+            }
+        }
+    }
+
+    /// Puts an item on each active output loader lane that has room: at its entry when it is empty,
+    /// else a gap behind its back item. The items are the client's own (`CLIENT_UID`), and a read
+    /// replaces them.
+    fn fill_loaders(&mut self) {
+        for i in 0..self.order.len() {
+            let key = self.order[i];
+            let Some(lane) = self.lanes.get(&key) else {
+                continue;
+            };
+            if lane.off || !lane.makes_items() {
+                continue;
+            }
+            let Some(loader) = lane.loader else {
+                continue;
+            };
+            let length = lane.shape.length;
+            let pos = match lane.items.last() {
+                None => length,
+                Some(back) if back.pos + GAP <= length => back.pos + GAP,
+                Some(_) => continue,
+            };
+            self.client_items += 1;
+            let uid = CLIENT_UID | self.client_items;
+            let at = lane.items.len();
+            let item = SimItem { uid, item: loader.item, pos, stack: loader.stack, prev: pos };
+            self.insert_item(key, at, item);
+            self.made.insert(uid, key);
+            self.moved.insert(uid, (key, self.tick.unwrap_or(0)));
         }
     }
 
@@ -1219,6 +1348,11 @@ fn move_lane(lane: &mut Lane) {
             item.pos = new;
         }
     }
+}
+
+/// Whether an item id is one the client made (see `CLIENT_UID`).
+fn is_client(uid: u64) -> bool {
+    uid & CLIENT_UID != 0
 }
 
 /// A lane's summary: its count and its front and back positions.
@@ -2840,5 +2974,172 @@ mod tests {
         sim.advance_to(2);
         sim.check_index();
         assert_eq!(positions(&sim, 17), vec![256 - 16]);
+    }
+
+    /// A loader lane (kind 7) on line `line` of unit 1, 256 long: `extra` 1 for an input loader, 2 for
+    /// an output loader. It runs east to `next`.
+    fn loader_lane(line: i64, extra: i64, next: i64) -> LaneShape {
+        LaneShape { kind: 7, extra, ..east(1, line, 0, next) }
+    }
+
+    #[test]
+    fn active_input_loader_takes_its_front_item_a_tick_after_it_arrives() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(loader_lane(1, 1, -1));
+        sim.set_loader(9, true, 0, 0);
+        sim.set_items(9, 0, &[(1, 5, 40, 1), (2, 5, 200, 1)]);
+        sim.check_index();
+        // Item 1 reaches the exit on tick 5 and stays there for that tick; item 2 is 64 behind it.
+        sim.advance_to(5);
+        sim.check_index();
+        assert_eq!(positions(&sim, 9), vec![0, 160]);
+        sim.advance_to(6);
+        sim.check_index();
+        assert_eq!(uids(&sim, 9), vec![2]);
+        assert_eq!(positions(&sim, 9), vec![152]);
+    }
+
+    #[test]
+    fn inactive_input_loader_holds_its_items() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(loader_lane(1, 1, -1));
+        sim.set_loader(9, false, 0, 0);
+        sim.set_items(9, 0, &[(1, 5, 40, 1)]);
+        sim.advance_to(10);
+        sim.check_index();
+        assert_eq!(positions(&sim, 9), vec![40]);
+        // Once active, the held item goes to the exit and is taken there.
+        sim.set_loader(9, true, 0, 0);
+        sim.advance_to(15);
+        assert_eq!(positions(&sim, 9), vec![0]);
+        sim.advance_to(16);
+        sim.check_index();
+        assert!(sim.lane_items(9).unwrap().is_empty());
+    }
+
+    #[test]
+    fn active_output_loader_packs_its_belt_with_client_items() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(loader_lane(1, 2, 17));
+        sim.set_shape(east(2, 1, 256, -1));
+        sim.set_loader(9, true, 5, 2);
+        // The first advance only sets the tick: the lanes are simulated from the next one.
+        sim.advance_to(0);
+        sim.advance_to(100);
+        sim.check_index();
+        // The lane feeds the belt, so the belt's lanes chain: items keep a gap of 64 across them.
+        assert_eq!(sim.chains, vec![vec![17, 9]]);
+        let chain = chain_cs(&sim, &[17, 9]);
+        assert!(chain.len() >= 4, "the belt fills: {chain:?}");
+        assert!(chain.windows(2).all(|w| w[1] - w[0] == GAP), "gaps of 64: {chain:?}");
+        for key in [9, 17] {
+            for item in sim.lane_items(key).unwrap() {
+                assert!(is_client(item.uid) && item.item == 5 && item.stack == 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_replaces_the_items_an_output_loader_put() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(loader_lane(1, 2, -1));
+        sim.set_loader(9, true, 5, 1);
+        sim.advance_to(0);
+        sim.advance_to(3);
+        assert!(!sim.lane_items(9).unwrap().is_empty());
+        let now = sim.tick().unwrap();
+        sim.set_items(9, now, &[(7, 5, 100, 1)]);
+        sim.check_index();
+        assert_eq!(uids(&sim, 9), vec![7]);
+    }
+
+    #[test]
+    fn output_loader_with_no_item_puts_nothing() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(loader_lane(1, 2, -1));
+        sim.set_loader(9, true, 0, 0);
+        sim.advance_to(0);
+        sim.advance_to(5);
+        assert!(sim.lane_items(9).unwrap().is_empty());
+    }
+
+    #[test]
+    fn packed_check_skips_items_the_client_put_on_a_loader() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(loader_lane(1, 2, -1));
+        sim.set_loader(9, true, 5, 1);
+        sim.advance_to(0);
+        sim.advance_to(1);
+        assert!(!sim.lane_items(9).unwrap().is_empty());
+        // The game's ids are not the client's: no re-read, whatever they are.
+        sim.check_packed(9, 1, 3, 4);
+        sim.check_packed(9, 1, 0, 0);
+        assert!(sim.take_rereads().is_empty());
+    }
+
+    /// Output loader 9 (active, item 5) feeding belt 17, run to tick 40, with client items on both.
+    fn loader_feeding_a_belt_at_40() -> BeltSim {
+        let mut sim = BeltSim::default();
+        sim.set_shape(loader_lane(1, 2, 17));
+        sim.set_shape(east(2, 1, 256, -1));
+        sim.set_loader(9, true, 5, 1);
+        sim.advance_to(0);
+        sim.advance_to(40);
+        sim.check_index();
+        assert!(uids(&sim, 17).iter().any(|&uid| is_client(uid)), "the belt has client items at 40");
+        sim
+    }
+
+    /// Late reads (10 ticks back, from tick 30) of the belt and of the loader, in the given order:
+    /// the belt is empty, the loader holds four game items.
+    fn late_reads(sim: &mut BeltSim, belt_first: bool) {
+        let game = [(101, 5, 24, 1), (102, 5, 88, 1), (103, 5, 152, 1), (104, 5, 216, 1)];
+        if belt_first {
+            sim.set_items(17, 30, &[]);
+            sim.set_items(9, 30, &game);
+        } else {
+            sim.set_items(9, 30, &game);
+            sim.set_items(17, 30, &[]);
+        }
+        sim.check_index();
+    }
+
+    /// Only the game's items are left, once each, and no client item is on the belt. The loader is
+    /// still active, so the client items it put on itself after tick 30 may stay.
+    fn assert_only_game_items(sim: &BeltSim) {
+        assert!(uids(sim, 17).iter().all(|&uid| !is_client(uid)), "no client item on the belt");
+        let mut game: Vec<u64> = uids(sim, 9).into_iter().chain(uids(sim, 17)).filter(|&uid| !is_client(uid)).collect();
+        game.sort_unstable();
+        assert_eq!(game, vec![101, 102, 103, 104], "the game's items, once each");
+        for uid in uids(sim, 9).into_iter().filter(|&uid| is_client(uid)) {
+            assert!(sim.moved[&uid].1 > 30, "client item {uid} on the loader was made before the read");
+        }
+    }
+
+    #[test]
+    fn late_read_of_a_loader_drops_the_items_it_handed_on_read_belt_first() {
+        let mut sim = loader_feeding_a_belt_at_40();
+        late_reads(&mut sim, true);
+        assert_only_game_items(&sim);
+    }
+
+    #[test]
+    fn late_read_of_a_loader_drops_the_items_it_handed_on_read_loader_first() {
+        let mut sim = loader_feeding_a_belt_at_40();
+        late_reads(&mut sim, false);
+        assert_only_game_items(&sim);
+    }
+
+    #[test]
+    fn late_read_of_an_input_loader_does_not_put_back_an_item_it_took() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(loader_lane(1, 1, -1));
+        sim.set_loader(9, true, 0, 0);
+        sim.set_items(9, 0, &[(1, 5, 40, 1)]);
+        sim.advance_to(10);
+        // Item 1 was taken on tick 6. A read of tick 5 still lists it: it stays out.
+        sim.set_items(9, 5, &[(1, 5, 40, 1)]);
+        sim.check_index();
+        assert!(sim.lane_items(9).unwrap().is_empty());
     }
 }

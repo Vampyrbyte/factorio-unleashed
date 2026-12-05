@@ -1275,8 +1275,8 @@ fn radar_orientation(ticks: f64, speed: f32) -> u16 {
     k * 1024
 }
 
-/// Applies one `bs` message to the belt simulation: shapes first, then the removals, switches,
-/// reads, walls and drift checks, then holds, splitter hints and packed checks.
+/// Applies one `bs` message to the belt simulation: shapes first, then the removals, switches and
+/// loader states, reads, walls and drift checks, then holds, splitter hints and packed checks.
 fn apply_belt_sim(sim: &mut BeltSim, b: &BeltSimMsg) {
     for m in &b.meta {
         sim.set_shape(LaneShape {
@@ -1294,6 +1294,9 @@ fn apply_belt_sim(sim: &mut BeltSim, b: &BeltSimMsg) {
     }
     for &(unit, off) in &b.switched {
         sim.set_off(unit, off);
+    }
+    for l in &b.loaders {
+        sim.set_loader(l.key, l.active, l.item, l.stack);
     }
     for r in &b.reads {
         let items: Vec<(u64, u32, i32, u8)> = r.items.iter().map(|i| (i.uid, i.item, i.pos, i.stack)).collect();
