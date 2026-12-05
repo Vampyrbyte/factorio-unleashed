@@ -80,11 +80,13 @@ impl Track {
             self.samples.push_back((s, odo, s.orientation.unwrap_or(ori), false));
             return;
         }
-        // A defaulted orientation before a movement takes that movement's heading.
+        // Defaulted orientations just before a movement take that movement's heading.
         let moved = s.orientation.is_none() && dist > STILL;
-        if let Some(back) = self.samples.back_mut().filter(|_| moved && last_defaulted) {
-            back.2 = heading(d);
-            back.3 = false;
+        if moved {
+            for stored in self.samples.iter_mut().rev().take_while(|st| st.3) {
+                stored.2 = heading(d);
+                stored.3 = false;
+            }
         }
         let (orientation, defaulted) = match s.orientation {
             Some(o) => (o, false),
@@ -111,7 +113,7 @@ impl Track {
     fn pose_at(&self, t: f64, ahead: f64) -> Option<Pose> {
         let &(first, ..) = self.samples.front()?;
         let n = self.samples.len();
-        if n == 1 || t <= first.tick as f64 {
+        if n == 1 || t.is_nan() || t <= first.tick as f64 {
             let (_, odo, ori, _) = self.samples[0];
             return Some(Pose { pos: first.pos, orientation: ori, distance: odo, speed: 0.0 });
         }
@@ -201,8 +203,13 @@ impl Predicted {
 
     /// The pose to show at `t`. Call with non-decreasing `t` (a smaller `t` is treated as the previous one).
     pub fn at(&mut self, t: f64) -> Option<Pose> {
-        self.track.last()?;
-        let t = self.prev.map_or(t, |(pt, _)| t.max(pt));
+        let last = self.track.last()?;
+        // A NaN time means the last time shown (or the newest sample, before anything was shown).
+        let t = match self.prev {
+            _ if t.is_nan() => self.prev.map_or(last.tick as f64, |(pt, _)| pt),
+            Some((pt, _)) => t.max(pt),
+            None => t,
+        };
         if self.fresh {
             self.fresh = false;
             if let Some((pt, shown)) = self.prev {
@@ -358,6 +365,48 @@ mod tests {
     }
 
     #[test]
+    fn nan_time_is_the_first_pose() {
+        let t = track(&[s(0, [0.0, 0.0]), s(2, [1.0, 0.0])]);
+        let p = t.at(f64::NAN).unwrap();
+        assert_pos(p, [0.0, 0.0]);
+        assert!(close(p.distance, 0.0));
+
+        let mut fresh = Predicted::default();
+        assert!(fresh.at(f64::NAN).is_none());
+        fresh.push(s(0, [0.0, 0.0]), true);
+        fresh.push(s(2, [0.3, 0.0]), true);
+        assert_pos(fresh.at(f64::NAN).unwrap(), [0.3, 0.0]);
+    }
+
+    #[test]
+    fn walk_back_gives_the_heading_to_every_defaulted_sample() {
+        // The first two samples have no orientation; the third moves east.
+        let t = track(&[s(0, [0.0, 0.0]), s(2, [0.0, 0.0]), s(4, [1.0, 0.0])]);
+        assert!(close(t.at(1.0).unwrap().orientation, 0.25));
+    }
+
+    #[test]
+    fn trimming_keeps_the_odometer() {
+        let mut t = Track::default();
+        for i in 0..10u64 {
+            t.push(s(i, [i as f64, 0.0]));
+        }
+        assert_eq!(t.samples.len(), KEEP);
+        let p = t.at(2.0).unwrap();
+        assert_pos(p, [2.0, 0.0]);
+        assert!(close(p.distance, 2.0));
+    }
+
+    #[test]
+    fn equal_tick_replaces_a_first_sample() {
+        let mut t = track(&[s(0, [0.0, 0.0])]);
+        t.push(s(0, [1.0, 0.0]));
+        let p = t.at(0.0).unwrap();
+        assert_pos(p, [1.0, 0.0]);
+        assert!(close(p.distance, 0.0));
+    }
+
+    #[test]
     fn keeps_at_most_eight_samples() {
         let mut t = Track::default();
         for i in 0..10u64 {
@@ -425,6 +474,23 @@ mod tests {
         p.push(s(4, [0.5, 0.0]), true);
         let want = 0.5 + 0.05 * (-0.25f64).exp();
         assert_pos(p.at(4.0).unwrap(), [want, 0.0]);
+        // No new sample: the track runs on at 0.1 tiles a tick (4 ticks past the last sample), and the
+        // offset fades by exp(-4 / 4) more.
+        let want = 0.9 + 0.05 * (-1.25f64).exp();
+        assert_pos(p.at(8.0).unwrap(), [want, 0.0]);
+    }
+
+    #[test]
+    fn predicted_distance_sums_the_steps() {
+        let mut p = Predicted::default();
+        p.push(s(0, [0.0, 0.0]), true);
+        p.push(s(2, [0.3, 0.0]), true);
+        assert!(close(p.at(2.0).unwrap().distance, 0.0));
+        // Each tick after is a step of 0.15 tiles along the extrapolation.
+        assert!(close(p.at(3.0).unwrap().distance, 0.15));
+        let pose = p.at(4.0).unwrap();
+        assert!(close(pose.distance, 0.3));
+        assert!(close(pose.speed, 0.15));
     }
 
     #[test]
@@ -432,11 +498,12 @@ mod tests {
         let mut p = Predicted::default();
         p.push(s(0, [0.0, 0.0]), true);
         p.push(s(2, [0.3, 0.0]), true);
-        p.at(3.0).unwrap();
+        let before = p.at(3.0).unwrap().distance;
         p.push(s(4, [10.0, 0.0]), true);
         let pose = p.at(4.0).unwrap();
         assert_pos(pose, [10.0, 0.0]);
         assert!(close(pose.speed, 0.0));
+        assert!(close(pose.distance, before));
     }
 
     #[test]
