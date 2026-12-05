@@ -32,7 +32,9 @@ pub fn mover_look(
     state: Option<&PlayerState>,
     facing: Option<f64>,
 ) -> MoverLook {
-    let orientation = ((facing.unwrap_or(p.orientation).rem_euclid(1.0) * 65536.0).round() as u32 % 65536) as u16;
+    // In 1/256 turns (stored as 1/65536): finer than any sheet's directions, and few enough distinct values to
+    // keep the layer cache, which is keyed on it, small while movers turn.
+    let orientation = (((facing.unwrap_or(p.orientation).rem_euclid(1.0) * 256.0).round() as u32 % 256) << 8) as u16;
     let dpf = if distance_per_frame > 0.0 { distance_per_frame } else { 1.0 };
     let walked = Some(p.distance / dpf);
     let (pose, frame) = match kind {
@@ -134,6 +136,9 @@ mod tests {
         assert_eq!(look(0.25, None), 16384);
         assert_eq!(look(0.25, Some(0.5)), 32768);
         assert_eq!(look(1.0, None), 0);
+        // Rounded to 1/256 turn.
+        assert_eq!(look(0.25 + 0.001, None), 16384);
+        assert_eq!(look(0.999, None), 0);
     }
 
     #[test]

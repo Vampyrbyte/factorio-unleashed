@@ -509,7 +509,8 @@ impl Graphics {
         let Some(db) = self.db.as_ref() else { return false };
         let Some(g) = db.entities.get(e.name) else { return false };
         let sel = Selector {
-            dir16: platform_dir16(e.dir16, g.inserter.is_some()),
+            // (A mover's picture follows its orientation; its dir16 would only split the cache.)
+            dir16: if e.mover.is_some() { 0 } else { platform_dir16(e.dir16, g.inserter.is_some()) },
             variation: e.variation,
             frame: e.frame,
             belt: e.belt,
@@ -596,7 +597,8 @@ impl Graphics {
                 _ => layer.tint,
             };
             let key = (pass(shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, i as u16);
-            let last = Some((e.x, e.y, i as u16));
+            // (Not for movers: at a new place every frame, they'd fill the map with one-frame entries.)
+            let last = e.mover.is_none().then_some((e.x, e.y, i as u16));
             // A mover's frame is its walk cycle's, at this layer's speed.
             let layer_at = match e.mover {
                 Some(m) => crate::movers::layer_progress(&m, layer.anim.as_ref().map_or(1.0, |a| a.speed)),
