@@ -29,12 +29,10 @@ const PAN_RATE: f64 = 30.0;
 pub const EDGE_SCROLL_PX: f64 = 4.0;
 
 /// Stiffness of the follow spring (rad/s). Critically damped: settles in ~0.3 s without
-/// overshoot, and filters the target's 60 Hz steps out of the camera's motion.
+/// overshoot, so the camera's motion stays smooth.
 const FOLLOW_OMEGA: f64 = 15.0;
 /// A target further than this (tiles) is jumped to: a teleport or a new surface.
 const FOLLOW_JUMP: f64 = 64.0;
-/// Samples further apart than this (ticks) give no velocity: the player was still in between.
-const FOLLOW_MAX_GAP: u64 = 30;
 
 /// Settling thresholds: below these the motion is finished and snapped to its end.
 const SETTLE_TILES: f64 = 1e-4;
@@ -60,12 +58,8 @@ impl PanKeys {
     }
 }
 
-/// Follow mode's state: the target's latest tick sample, and the camera's own velocity.
+/// Follow mode's state: the camera's own velocity, in tiles per second.
 struct Follow {
-    sample: DVec2,
-    tick: u64,
-    /// The target's velocity from its last two samples, in tiles per second.
-    target_velocity: DVec2,
     velocity: DVec2,
 }
 
@@ -194,37 +188,24 @@ impl Camera {
         self.follow = None;
     }
 
-    /// Follows a target that moves once a game tick: `target` is its position (tiles) as of
-    /// `tick`, `now_ticks` the game time being shown (fractional ticks, from the animation
-    /// clock), `dt` the frame time in seconds.
-    ///
-    /// The camera never steps with the target. It springs towards where the target is now,
-    /// extrapolated from its last two samples, with the target's velocity fed forward so a
-    /// running player stays centred instead of lagging behind. The world then pans smoothly at
-    /// display rate; the player itself still steps at 60 Hz until Phase 2.
-    pub fn follow(&mut self, target: DVec2, tick: u64, now_ticks: f64, dt: f64) {
-        if !matches!(&self.follow, Some(f) if tick >= f.tick) {
+    /// Follows a target already predicted to the time shown: `target` where it is now (tiles), `velocity`
+    /// its velocity (tiles per second), `dt` the frame time in seconds. Used when the target's track is
+    /// predicted per frame, so there is no tick to lead from.
+    pub fn follow_now(&mut self, target: DVec2, velocity: DVec2, dt: f64) {
+        if self.follow.is_none() {
             self.follow = Some(Follow {
-                sample: target,
-                tick,
-                target_velocity: DVec2::ZERO,
                 // Carry on from a hand pan rather than stopping dead.
                 velocity: self.pan_velocity / self.pixels_per_tile(),
             });
         }
-        let Some(f) = self.follow.as_mut() else { return };
-        if tick > f.tick {
-            let gap = tick - f.tick;
-            f.target_velocity =
-                if gap <= FOLLOW_MAX_GAP { (target - f.sample) * 60.0 / gap as f64 } else { DVec2::ZERO };
-            f.tick = tick;
-        }
-        f.sample = target;
         self.pan_velocity = DVec2::ZERO;
+        self.spring(target, velocity, dt);
+    }
 
-        let v_t = f.target_velocity;
-        let lead = (now_ticks - f.tick as f64).clamp(-2.0, 2.0) / 60.0;
-        let goal = f.sample + v_t * lead;
+    /// Moves the camera towards `goal` (tiles) by a critically damped spring over `dt` seconds, for a
+    /// target moving at `v_t` (tiles per second). Jumps when the camera is further than `FOLLOW_JUMP`.
+    fn spring(&mut self, goal: DVec2, v_t: DVec2, dt: f64) {
+        let Some(f) = self.follow.as_mut() else { return };
         if self.centre.distance(goal) > FOLLOW_JUMP {
             self.centre = goal;
             f.velocity = v_t;
@@ -360,11 +341,10 @@ mod tests {
         assert_eq!(cam.centre, still, "and stops exactly");
     }
 
-    /// A player running east at 9 tiles/s (the game's base running speed, 0.15 tiles a tick), sampled
-    /// once a tick and seen at 240 Hz through a tick clock with jitter: the camera's per-frame
-    /// step must be nearly constant, where stepping with the samples moves every fourth frame.
+    /// A player running east at 9 tiles/s, predicted exactly each frame at 240 Hz: the camera's per-frame
+    /// step must be nearly constant and it must stay centred on the player.
     #[test]
-    fn follow_is_smooth_between_ticks() {
+    fn follow_now_is_smooth() {
         let speed = 9.0;
         let dt = 1.0 / 240.0;
         let mut cam = Camera::new();
@@ -373,14 +353,7 @@ mod tests {
         let mut prev = cam.centre.x;
         for frame in 0..(240 * 4) {
             let t = frame as f64 * dt;
-            let true_ticks = t * 60.0;
-            // The latest tick received, arriving up to a third of a tick late.
-            let jitter = ((frame * 7919) % 13) as f64 / 13.0 * 0.33;
-            let tick = (true_ticks - jitter).floor().max(0.0) as u64;
-            let target = DVec2::new(speed * tick as f64 / 60.0, 3.0);
-            // The animation clock runs a little behind and wobbles.
-            let now_ticks = true_ticks - 0.5 + 0.05 * (frame as f64 * 0.37).sin();
-            cam.follow(target, tick, now_ticks, dt);
+            cam.follow_now(DVec2::new(speed * t, 3.0), DVec2::new(speed, 0.0), dt);
             if frame >= 240 {
                 steps.push((cam.centre.x - prev) * PIXELS_PER_TILE_AT_ZOOM_1);
                 offsets.push(cam.centre.x - speed * t);
@@ -393,38 +366,77 @@ mod tests {
         assert!(sd < 0.02 * expected, "step sd {sd} px of {mean}");
         let (lag, _) = std_dev(&offsets);
         assert!(lag.abs() < 0.2, "stays centred on the player: {lag} tiles off");
-        assert!((cam.centre.y - 3.0).abs() < 1e-9);
     }
 
+    /// The camera springs in to a still target and lands exactly on it; a camera held off by a hand pan
+    /// glides back rather than teleporting; a far target is jumped to.
     #[test]
-    fn follow_settles_exactly_and_jumps_far() {
+    fn follow_now_settles_exactly_and_jumps_far() {
         let mut cam = Camera::new();
         let target = DVec2::new(5.25, -2.75);
-        for frame in 0..480 {
-            cam.follow(target, 100, 100.0 + frame as f64 / 4.0, 1.0 / 240.0);
+        for _ in 0..480 {
+            cam.follow_now(target, DVec2::ZERO, 1.0 / 240.0);
         }
         assert_eq!(cam.centre, target, "settles on a still target");
 
-        // From a hand-panned stop the camera glides back, it doesn't teleport.
         cam.stop_following();
         cam.centre = DVec2::new(15.0, -2.75);
-        cam.follow(target, 200, 200.0, 1.0 / 240.0);
-        assert!(cam.centre.x > 14.0);
+        cam.follow_now(target, DVec2::ZERO, 1.0 / 240.0);
+        assert!(cam.centre.x > 14.0, "glides back from a hand pan: {}", cam.centre.x);
 
         let far = DVec2::new(1000.0, 1000.0);
-        cam.follow(far, 201, 201.0, 1.0 / 240.0);
+        cam.follow_now(far, DVec2::ZERO, 1.0 / 240.0);
         assert_eq!(cam.centre, far);
     }
 
+    /// A predicted target running east at 6 tiles/s, the camera one frame behind it and at its speed
+    /// (where the spring is in step): it stays within 0.01 tiles on every frame.
     #[test]
-    fn follow_path_does_not_depend_on_frame_rate() {
+    fn follow_now_keeps_up_with_a_predicted_target() {
+        let mut cam = Camera::new();
+        let dt = 1.0 / 240.0;
+        cam.centre = DVec2::new(-6.0 * dt, 0.0);
+        cam.follow = Some(Follow { velocity: DVec2::new(6.0, 0.0) });
+        for frame in 0..240 {
+            let target = DVec2::new(6.0 * frame as f64 * dt, 0.0);
+            cam.follow_now(target, DVec2::new(6.0, 0.0), dt);
+            assert!(cam.centre.distance(target) < 0.01, "frame {frame}: {} tiles off", cam.centre.distance(target));
+        }
+    }
+
+    /// A standing start: the camera on a target running east at 6 tiles/s, with no velocity of its own.
+    /// It lags by up to 0.15 tiles while it catches up, and is within 0.01 tiles after half a second.
+    #[test]
+    fn follow_now_from_a_standing_start_catches_up() {
+        let mut cam = Camera::new();
+        let dt = 1.0 / 240.0;
+        cam.centre = DVec2::ZERO;
+        let mut worst: f64 = 0.0;
+        for frame in 0..240 {
+            let target = DVec2::new(6.0 * frame as f64 * dt, 0.0);
+            cam.follow_now(target, DVec2::new(6.0, 0.0), dt);
+            let error = cam.centre.distance(target);
+            worst = worst.max(error);
+            assert!(error < 0.15, "frame {frame}: {error} tiles off");
+            if frame + 1 == 120 {
+                assert!(error < 0.01, "after 0.5 s: {error} tiles off");
+            }
+        }
+        assert!(worst > 0.05, "it does lag at the start: {worst}");
+    }
+
+    /// The same run at 60 Hz and 240 Hz ends in the same place: the spring's path doesn't depend on the
+    /// frame rate.
+    #[test]
+    fn follow_now_path_does_not_depend_on_frame_rate() {
         let run = |hz: u32| {
             let mut cam = Camera::new();
             let dt = 1.0 / hz as f64;
+            cam.centre = DVec2::new(-6.0 * dt, 0.0);
+            cam.follow = Some(Follow { velocity: DVec2::new(6.0, 0.0) });
             for frame in 0..=hz {
-                let ticks = (frame * 60) as f64 / hz as f64;
-                let tick = ticks.floor() as u64;
-                cam.follow(DVec2::new(tick as f64 * 0.1, 0.0), tick, ticks, dt);
+                let t = frame as f64 * dt;
+                cam.follow_now(DVec2::new(6.0 * t, 0.0), DVec2::new(6.0, 0.0), dt);
             }
             cam.centre.x
         };

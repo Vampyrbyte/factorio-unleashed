@@ -9,6 +9,7 @@ use glam::DVec2;
 use unleashed_assets::{BeltShape, InserterArm, ModuleLook, RenderLayer, SmokeSource};
 use unleashed_protocol::{BeltSimMsg, Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
+use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
 use unleashed_world::{CHUNK_SIZE, World};
 
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
@@ -73,6 +74,13 @@ pub struct Game {
     emitters: Vec<Emitter>,
     /// The puffs to draw this frame (rebuilt each frame).
     puff_scratch: Vec<DrawnPuff>,
+    /// The movers' tracks, from the bridge's complete `mv` rounds (see `world::motion`).
+    tracks: Tracks,
+    /// The controlled character's track, from its `me` samples.
+    predicted: Predicted,
+    /// Draw movers `mover_period` ticks behind the clock (true), or at it (false: offscreen captures,
+    /// which compare against the game's own frame of the same tick).
+    pub glide_movers: bool,
 }
 
 impl Game {
@@ -108,6 +116,9 @@ impl Game {
             smoke: Default::default(),
             emitters: Vec::new(),
             puff_scratch: Vec::new(),
+            tracks: Tracks::default(),
+            predicted: Predicted::default(),
+            glide_movers: true,
         })
     }
 
@@ -151,6 +162,28 @@ impl Game {
                         }
                     }
                     self.world.apply(env.tick, &env.msg);
+                    match &env.msg {
+                        ServerMsg::Movers { part, parts, .. } if part == parts => {
+                            let movers = self.world.movers.iter().map(|(u, m)| {
+                                let pos = [m.x as f64 / 256.0, m.y as f64 / 256.0];
+                                (*u, pos, m.orientation.map(|o| o as f64 / 1000.0))
+                            });
+                            self.tracks.round(self.world.movers_tick, movers);
+                        }
+                        ServerMsg::Me(_) => {
+                            if let Some((_, pos)) = self.world.player {
+                                let state = self.world.player_state;
+                                let walking = state.walking || state.vehicle_speed.is_some_and(|s| s.abs() > 1e-6);
+                                let tick = env.tick.unwrap_or(self.world.tick);
+                                self.predicted.push(Sample { tick, pos, orientation: None }, walking);
+                            }
+                        }
+                        ServerMsg::Welcome(_) | ServerMsg::Surface(_) => {
+                            self.tracks.clear();
+                            self.predicted.clear();
+                        }
+                        _ => {}
+                    }
                     match &env.msg {
                         ServerMsg::Welcome(_) => {
                             self.belt_sim = Default::default();
@@ -339,8 +372,14 @@ impl Game {
         self.graphics.as_ref().map_or(0, |g| g.pending())
     }
 
-    pub fn player_position(&self) -> Option<DVec2> {
-        self.world.player.map(|(_, p)| DVec2::from(p))
+    /// The controlled character's pose at `ticks` (the animation time), from its predicted track. Before
+    /// the track has a sample, where the world has the character. None without a character.
+    pub fn player_pose(&mut self, ticks: f64) -> Option<Pose> {
+        if let Some(pose) = self.predicted.at(ticks) {
+            return Some(pose);
+        }
+        let (_, pos) = self.world.player?;
+        Some(Pose { pos, orientation: 0.0, distance: 0.0, speed: 0.0 })
     }
 
     /// What to draw for the chunks within `half_extent` (tiles) of `centre`: sprites in drawing
@@ -376,6 +415,24 @@ impl Game {
         if let Some(g) = self.graphics.as_mut() {
             g.night = lighting.is_night();
         }
+        // Movers and the player at the time they are drawn, from their motion tracks. The player's track
+        // needs `self` mutably, so it is read before the world is borrowed.
+        let mt = mover_time(ticks, self.world.mover_period, self.glide_movers);
+        let mover_poses: Vec<(u32, Pose)> = self
+            .world
+            .movers
+            .iter()
+            .map(|(u, m)| {
+                let fallback = Pose {
+                    pos: [m.x as f64 / 256.0, m.y as f64 / 256.0],
+                    orientation: m.orientation.map_or(0.0, |o| o as f64 / 1000.0),
+                    distance: 0.0,
+                    speed: 0.0,
+                };
+                (m.proto, self.tracks.at(*u, mt).unwrap_or(fallback))
+            })
+            .collect();
+        let player_pose = self.player_pose(ticks);
         let w = &self.world;
         let lo = ((centre - half_extent) / CHUNK_SIZE as f64).floor() - 1.0;
         let hi = ((centre + half_extent) / CHUNK_SIZE as f64).floor() + 1.0;
@@ -743,15 +800,21 @@ impl Game {
                 }
             }
         }
-        for m in w.movers.values() {
-            let dir16 = m.orientation.map_or(0, |o| ((o as f64 / 1000.0 * 16.0).round() as u32 % 16) as u8);
-            draw(m.proto, 0, m.x, m.y, dir16, None, None, None, &[], None, None, EntityLooks::NONE, &mut self.boxes);
+        for (proto, pose) in &mover_poses {
+            let x = (pose.pos[0] * 256.0).round() as i64;
+            let y = (pose.pos[1] * 256.0).round() as i64;
+            let dir16 = ((pose.orientation * 16.0).round() as u32 % 16) as u8;
+            draw(*proto, 0, x, y, dir16, None, None, None, &[], None, None, EntityLooks::NONE, &mut self.boxes);
         }
-        // The controlled character, from `me` (it isn't among the movers).
-        if let Some((unit, [x, y])) = w.player
+        // The controlled character, from its predicted pose (it isn't among the movers; in a vehicle it
+        // is the vehicle's, drawn as a mover).
+        if let Some((unit, _)) = w.player
             && !w.movers.contains_key(&unit)
+            && w.player_state.vehicle.is_none()
+            && let Some(pose) = player_pose
         {
-            let (x, y) = ((x * 256.0).round() as i64, (y * 256.0).round() as i64);
+            let x = (pose.pos[0] * 256.0).round() as i64;
+            let y = (pose.pos[1] * 256.0).round() as i64;
             match w.entity_protos.iter().find(|(_, p)| p.kind == "character") {
                 Some((&proto, _)) => draw(
                     proto,
@@ -830,6 +893,17 @@ impl Game {
         self.sprites.extend(self.sorted.iter().map(|(_, s)| *s));
         (&self.sprites, &self.boxes, lighting)
     }
+}
+
+/// The animation time movers are drawn at: `mover_period` ticks behind the clock when gliding.
+fn mover_time(ticks: f64, period: u32, glide: bool) -> f64 {
+    if glide { ticks - period as f64 } else { ticks }
+}
+
+/// A pose's velocity in tiles per second (x east, y south).
+pub fn pose_velocity(p: &Pose) -> DVec2 {
+    let a = p.orientation * std::f64::consts::TAU;
+    DVec2::new(a.sin(), -a.cos()) * p.speed * 60.0
 }
 
 /// What the bridge says about one entity's picture: its variation, tree colour, underground belt
@@ -990,6 +1064,23 @@ mod tests {
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
 
     use super::*;
+
+    #[test]
+    fn movers_are_drawn_a_period_behind_when_gliding() {
+        assert_eq!(mover_time(100.5, 2, true), 98.5);
+        assert_eq!(mover_time(100.5, 2, false), 100.5);
+    }
+
+    #[test]
+    fn pose_velocity_points_along_the_orientation() {
+        let pose = |orientation| Pose { pos: [0.0, 0.0], orientation, distance: 0.0, speed: 0.1 };
+        let east = pose_velocity(&pose(0.25));
+        assert!((east - DVec2::new(6.0, 0.0)).length() < 1e-9, "{east}");
+        let south = pose_velocity(&pose(0.5));
+        assert!((south - DVec2::new(0.0, 6.0)).length() < 1e-9, "{south}");
+        let north = pose_velocity(&pose(0.0));
+        assert!((north - DVec2::new(0.0, -6.0)).length() < 1e-9, "{north}");
+    }
 
     #[test]
     fn radar_turns_in_steps_of_a_64th() {
