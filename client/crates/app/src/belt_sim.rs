@@ -747,12 +747,13 @@ impl BeltSim {
             self.toggle.insert((unit, side), 1 - half);
             if !lane_split {
                 self.crossed.insert(front.uid, (unit, side, half, self.tick.unwrap_or(0)));
+                // A hint sent this item across an alternating side, so the game has shown its
+                // alternation (a filter or priority's crossing shows nothing of it).
+                if hinted.is_some() {
+                    self.known.insert((unit, side));
+                    self.asked.remove(&(unit, side));
+                }
             }
-        }
-        // A hint sent this item across, so the game has shown the side's alternation.
-        if hinted.is_some() && !lane_split {
-            self.known.insert((unit, side));
-            self.asked.remove(&(unit, side));
         }
     }
 
@@ -2402,6 +2403,19 @@ mod tests {
         feed(&mut sim, 81, 2, 5);
         assert_eq!(uids(&sim, 87), vec![2]);
         assert!(sim.take_hint_asks().is_empty());
+    }
+
+    #[test]
+    fn a_hint_on_a_filtered_side_does_not_make_it_known() {
+        // Filter item 5 (extra 9 x 5): item 1 of kind 5 goes to the filter's half whatever the toggle.
+        let mut sim = splitter(45);
+        feed(&mut sim, 81, 1, 5);
+        let now = sim.tick().unwrap();
+        sim.hint(10, 0, now, [1, 0]);
+        sim.advance_to(now + 1);
+        sim.check_index();
+        assert!(uids(&sim, 81).is_empty());
+        assert!(!sim.known.contains(&(10, 0)));
     }
 
     #[test]
