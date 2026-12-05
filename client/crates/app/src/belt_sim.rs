@@ -700,6 +700,8 @@ impl BeltSim {
             let front = self.lanes[&key].items[0];
             let mut from = key;
             let mut c = front.pos;
+            // Lane by lane: an empty lane is run over; on one with items the item stops a gap behind
+            // the last of them, and if that is past the lane's entry, on the lane before.
             let dest = loop {
                 let lane = &self.lanes[&from];
                 let Some(Join::Back(to)) = lane.join else {
@@ -712,15 +714,17 @@ impl BeltSim {
                     break None;
                 }
                 c += target.shape.length;
-                if c >= 0 {
-                    let last = target.items.last().map_or(i32::MIN / 2, |last| last.pos + GAP);
-                    if last <= c {
-                        break Some((to, c));
+                match target.items.last() {
+                    Some(last) => {
+                        let pos = c.max(last.pos + GAP);
+                        if pos <= target.shape.length {
+                            break Some((to, pos));
+                        }
+                        break Some((from, pos - target.shape.length));
                     }
-                    // No room: a gap behind the last item, which is past the entry: on the lane before.
-                    break Some((from, (last - target.shape.length).max(0)));
+                    None if c >= 0 => break Some((to, c)),
+                    None => from = to,
                 }
-                from = to;
             };
             let (lane, pos) = dest.unwrap_or((from, 0));
             let Some(item) = self.take_front(key) else {
@@ -733,7 +737,7 @@ impl BeltSim {
                 self.insert_item(key, 0, SimItem { pos, prev: pos, ..item });
                 break;
             }
-            let at = self.lanes[&lane].items.len();
+            let at = self.lanes[&lane].items.partition_point(|other| other.pos < pos);
             self.insert_item(lane, at, SimItem { pos, prev: (pos + step).min(length), ..item });
             self.moved.insert(item.uid, (lane, tick));
         }
@@ -2367,6 +2371,37 @@ mod tests {
         assert_eq!(positions(&sim, 25), vec![192]);
     }
 
+    /// Every lane's items are in order, front first, and a gap apart.
+    fn assert_sorted(sim: &BeltSim) {
+        for (key, lane) in &sim.lanes {
+            for pair in lane.items.windows(2) {
+                assert!(
+                    pair[0].pos + GAP <= pair[1].pos,
+                    "lane {key} is out of order or too close: {:?}",
+                    positions(sim, *key)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn item_running_over_several_lanes_stops_a_gap_behind_the_first_item_it_meets() {
+        let mut sim = BeltSim::default();
+        sim.set_shape(east(1, 1, 0, 0));
+        sim.set_shape(east(2, 1, 256, 0));
+        sim.set_shape(east(3, 1, 512, 0));
+        sim.advance_to(0);
+        sim.advance_to(40);
+        sim.put_item(17, 50, 5, 5, 1);
+        sim.put_item(25, 200, 6, 5, 1);
+        // The read puts the item 312 past lane 9's exit: 200 on lane 25, but lane 17 has an item at 50.
+        sim.set_items(9, 0, &[(1, 5, 8, 1)]);
+        sim.check_index();
+        assert_sorted(&sim);
+        assert_eq!(positions(&sim, 17), vec![50, 114]);
+        assert_eq!(positions(&sim, 25), vec![200]);
+    }
+
     #[test]
     fn very_late_read_runs_an_item_on_over_more_than_a_lane() {
         let mut sim = BeltSim::default();
@@ -2379,6 +2414,7 @@ mod tests {
         sim.set_items(9, 0, &[(1, 5, 8, 1)]);
         sim.check_index();
         assert_eq!(pos_on(&sim, 25, 1), Some(200));
+        assert_sorted(&sim);
     }
 
     #[test]
