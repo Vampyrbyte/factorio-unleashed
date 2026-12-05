@@ -827,17 +827,43 @@ fn resolve_leaf(v: &Value, pick: LeafPick, out: &mut Vec<Layer>) -> bool {
     let line_length = num(v, "line_length").filter(|l| *l > 0.0).map(|l| l as u32);
 
     let (file, col, row): (Option<&str>, u32, u32) = if let Some(stripes) = v.get("stripes").and_then(Value::as_array) {
-        // Frames counted row by row through each stripe in turn.
         let LeafPick::Index(mut i) = pick else { return false };
+        fn stripe(s: &Value) -> (Option<&str>, u32, u32) {
+            let sw = num(s, "width_in_frames").unwrap_or(1.0).max(1.0) as u32;
+            let sh = num(s, "height_in_frames").unwrap_or(1.0).max(1.0) as u32;
+            (s.get("filename").and_then(Value::as_str), sw, sh)
+        }
         let mut found = None;
-        for s in stripes {
-            let sw = num(s, "width_in_frames").unwrap_or(1.0) as u32;
-            let sh = num(s, "height_in_frames").unwrap_or(1.0) as u32;
-            if i < sw * sh {
-                found = Some((s.get("filename").and_then(Value::as_str), i % sw.max(1), i / sw.max(1)));
-                break;
+        if num(v, "direction_count").is_some_and(|n| n > 1.0) {
+            // Directions down, frames across: the stripes tile that grid left to right, starting a
+            // new band of directions once a band's frames are all there. So a stripe may hold every
+            // frame of its directions (the car's body) or just one (its mask and shadow, one stripe
+            // per frame, the same file repeated).
+            let fc = frame_count(v).max(1);
+            let (d, k) = (i / fc, i % fc);
+            let (mut col0, mut row0) = (0, 0);
+            for s in stripes {
+                let (file, sw, sh) = stripe(s);
+                if (col0..col0 + sw).contains(&k) && (row0..row0 + sh).contains(&d) {
+                    found = Some((file, k - col0, d - row0));
+                    break;
+                }
+                col0 += sw;
+                if col0 >= fc {
+                    col0 = 0;
+                    row0 += sh;
+                }
             }
-            i -= sw * sh;
+        } else {
+            // Frames counted row by row through each stripe in turn.
+            for s in stripes {
+                let (file, sw, sh) = stripe(s);
+                if i < sw * sh {
+                    found = Some((file, i % sw, i / sw));
+                    break;
+                }
+                i -= sw * sh;
+            }
         }
         match found {
             Some(f) => f,
@@ -995,6 +1021,36 @@ mod tests {
         let files: Vec<&str> = out[0].anim.as_ref().expect("animated").frames.iter().map(|f| &*f.file).collect();
         assert_eq!(files, vec!["s1.png", "s1.png", "s2.png", "s2.png"]);
         assert_eq!(frame_xys(&out[0]).iter().map(|p| p.0).collect::<Vec<_>>(), vec![0, 10, 0, 10]);
+    }
+
+    #[test]
+    fn rotated_stripes_tile_frames_across_and_directions_down() {
+        // The car's shadow: 2 frames, 64 directions, one stripe per frame per band of directions.
+        let st = |f: &str, h: u32| json!({"filename": f, "width_in_frames": 1, "height_in_frames": h});
+        let v = json!({
+            "stripes": [st("s1.png", 22), st("s1.png", 22), st("s2.png", 22), st("s2.png", 22), st("s3.png", 20), st("s3.png", 20)],
+            "width": 10, "height": 10, "frame_count": 2, "direction_count": 64
+        });
+        // Direction 30 (orientation 30/64): the second band, row 8, in both frames.
+        let out = resolve_all(&v, Selector { orientation: Some(30 * 1024), ..Default::default() });
+        let frames = &out[0].anim.as_ref().expect("animated").frames;
+        assert_eq!(
+            frames.iter().map(|f| (&*f.file, f.x, f.y)).collect::<Vec<_>>(),
+            vec![("s2.png", 0, 80), ("s2.png", 0, 80)]
+        );
+
+        // The car's body: both frames in each stripe.
+        let body = json!({
+            "stripes": [{"filename":"b1.png","width_in_frames":2,"height_in_frames":11}, {"filename":"b2.png","width_in_frames":2,"height_in_frames":11}],
+            "width": 10, "height": 10, "frame_count": 2, "direction_count": 22
+        });
+        let out =
+            resolve_all(&body, Selector { orientation: Some((12 * 65536 / 22 + 1) as u16), ..Default::default() });
+        let frames = &out[0].anim.as_ref().expect("animated").frames;
+        assert_eq!(
+            frames.iter().map(|f| (&*f.file, f.x, f.y)).collect::<Vec<_>>(),
+            vec![("b2.png", 0, 10), ("b2.png", 10, 10)]
+        );
     }
 
     /// An iron-ore-shaped sheet: 8 variations (rows, the stages) of 8 frames (columns), 128 pixels a cell.
