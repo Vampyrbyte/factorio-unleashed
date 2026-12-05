@@ -376,6 +376,16 @@ pub struct SplitHint {
     pub inputs: [u64; 2],
 }
 
+/// `bs` `la`: a loader lane's state. `active` 1 when the loader moves items on that lane now; `item`
+/// and `stack` are what an output loader puts next (0 otherwise).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoaderState {
+    pub key: i64,
+    pub active: bool,
+    pub item: u32,
+    pub stack: u8,
+}
+
 /// `bs`: one part of a belt simulation update.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BeltSimMsg {
@@ -398,6 +408,8 @@ pub struct BeltSimMsg {
     /// `of`: (belt unit, switched off).
     pub switched: Vec<(u64, bool)>,
     pub hints: Vec<SplitHint>,
+    /// `la`: each loader lane's state, sent when it changes.
+    pub loaders: Vec<LoaderState>,
 }
 
 #[derive(Debug, Clone)]
@@ -662,6 +674,14 @@ fn belt_sim(v: &Value) -> BeltSimMsg {
         dropped: array(v, "dl").iter().filter_map(Value::as_i64).collect(),
         switched: records::<2>(array(v, "of")).map(|[unit, off]| (unit as u64, off == 1)).collect(),
         hints,
+        loaders: records::<4>(array(v, "la"))
+            .map(|[key, active, item, stack]| LoaderState {
+                key,
+                active: active == 1,
+                item: item as u32,
+                stack: stack as u8,
+            })
+            .collect(),
     }
 }
 
@@ -804,6 +824,20 @@ mod tests {
         assert_eq!(b.checks, [LaneCheck { key: 81, tick: 48, count: 2, front: 0, back: 64 }]);
         assert_eq!(b.dropped, [90]);
         assert_eq!(b.switched, [(10, true), (11, false)]);
+    }
+
+    #[test]
+    fn loader_states_come_in_fours() {
+        // The last record is cut short: it is dropped.
+        let env = parse_line(r#"{"t":"bs","la":[9,1,3,2, 10,0,0,0, 11,1]}"#).unwrap();
+        let ServerMsg::BeltSim(b) = env.msg else { panic!("not belt sim") };
+        assert_eq!(
+            b.loaders,
+            [
+                LoaderState { key: 9, active: true, item: 3, stack: 2 },
+                LoaderState { key: 10, active: false, item: 0, stack: 0 },
+            ]
+        );
     }
 
     #[test]

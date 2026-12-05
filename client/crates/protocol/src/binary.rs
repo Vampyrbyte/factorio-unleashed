@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 pub const WIRE_MAGIC: u8 = 0xF3;
 /// The newest wire version this client reads (asked for in `hello` as `bin`).
-pub const WIRE_VERSION: u8 = 5;
+pub const WIRE_VERSION: u8 = 6;
 
 const KIND_JSON: u8 = 0;
 const KIND_DG: u8 = 1;
@@ -274,6 +274,8 @@ const BS_FIELDS: [(&str, usize, &[usize]); 8] = [
 ];
 const LANE_KEYS: i64 = 8;
 const SX_STRIDE: usize = 7;
+/// Numbers per `la` record after the lane key is joined: key, active, item, stack.
+const LA_STRIDE: usize = 4;
 
 fn lane_key(unit: i64, line: i64) -> i64 {
     if line == 0 {
@@ -340,11 +342,20 @@ fn decode_bs(body: &[u8], flags: u8, version: u8) -> Result<Value> {
     if r.at != body.len() {
         ensure!(version >= 5, "bs qu names of the wrong length");
         let sx = r.block()?;
-        r.done()?;
-        ensure!(sx.len() % SX_STRIDE == 0, "bs sx: not records of 7 ending the frame");
+        ensure!(sx.len() % SX_STRIDE == 0, "bs sx: not records of 7");
         if !sx.is_empty() {
             m.insert("sx".into(), json!(sx));
         }
+        // The loaders' block, after `sx`, from wire version 6 (the `sx` block is empty when there are no hints).
+        if r.at != body.len() {
+            ensure!(version >= 6, "bs la block in wire version {version}");
+            let la = r.block()?;
+            let la = bs_join("la", LA_STRIDE, &[0], &la)?;
+            if !la.is_empty() {
+                m.insert("la".into(), json!(la));
+            }
+        }
+        r.done()?;
     }
     let text = std::str::from_utf8(text).context("bs qu names")?;
     let names: Vec<&str> = if n > 0 { text.split(',').collect() } else { vec![] };
@@ -354,4 +365,91 @@ fn decode_bs(body: &[u8], flags: u8, version: u8) -> Result<Value> {
         m.insert("qu".into(), json!(qu));
     }
     Ok(Value::Object(m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A block of `i32` values: width 4, the count, then the values.
+    fn block(values: &[i32]) -> Vec<u8> {
+        let mut b = vec![4];
+        b.extend((values.len() as u32).to_le_bytes());
+        for v in values {
+            b.extend(v.to_le_bytes());
+        }
+        b
+    }
+
+    /// A datagram of one `bs` frame with no lane data: the `sx` block given, then the `la` block
+    /// when there is one.
+    fn bs_datagram(version: u8, sx: &[i32], la: Option<&[i32]>) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend(1u32.to_le_bytes());
+        // k, then part, parts, p and w.
+        body.extend([1u32, 1, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+        // fx, fy, fr and ld.
+        body.extend([0i32, 0].iter().flat_map(|v| v.to_le_bytes()));
+        body.extend([0u32, 0].iter().flat_map(|v| v.to_le_bytes()));
+        for _ in BS_FIELDS {
+            body.extend(block(&[]));
+        }
+        // The uids, then the names (none).
+        body.extend(block(&[]));
+        body.extend(0u32.to_le_bytes());
+        body.extend(block(sx));
+        if let Some(la) = la {
+            body.extend(block(la));
+        }
+        let mut data = vec![WIRE_MAGIC, version, KIND_BS, 0];
+        data.extend((body.len() as u32).to_le_bytes());
+        data.extend(body);
+        data
+    }
+
+    #[test]
+    fn la_block_decodes_from_wire_6() {
+        // Unit 2 line 3 (key 19), unit 2 line -3 (key -19, a negative line), and one empty record.
+        let data = bs_datagram(6, &[], Some(&[2, 3, 1, 3, 2, 2, -3, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let msgs = decode_datagram(&data).unwrap();
+        assert_eq!(msgs[0]["la"], json!([19, 1, 3, 2, -19, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(msgs[0].get("sx").is_none());
+    }
+
+    #[test]
+    fn la_comes_after_sx_when_both_are_sent() {
+        let sx = [5, 1, 100, 9, 0, 3, 4];
+        let data = bs_datagram(6, &sx, Some(&[2, 3, 1, 3, 2]));
+        let msgs = decode_datagram(&data).unwrap();
+        assert_eq!(msgs[0]["sx"], json!(sx));
+        assert_eq!(msgs[0]["la"], json!([19, 1, 3, 2]));
+    }
+
+    #[test]
+    fn empty_la_block_adds_nothing() {
+        let data = bs_datagram(6, &[], Some(&[]));
+        let msgs = decode_datagram(&data).unwrap();
+        assert!(msgs[0].get("la").is_none());
+    }
+
+    #[test]
+    fn wire_5_frame_without_la_still_parses() {
+        let data = bs_datagram(5, &[5, 1, 100, 9, 0, 3, 4], None);
+        let msgs = decode_datagram(&data).unwrap();
+        assert_eq!(msgs[0]["sx"], json!([5, 1, 100, 9, 0, 3, 4]));
+        assert!(msgs[0].get("la").is_none());
+    }
+
+    #[test]
+    fn wire_5_frame_with_an_la_block_is_refused() {
+        let data = bs_datagram(5, &[], Some(&[2, 3, 1, 3, 2]));
+        assert!(decode_datagram(&data).is_err());
+    }
+
+    #[test]
+    fn la_records_of_the_wrong_size_are_refused() {
+        // Three numbers is not a whole record of five.
+        let data = bs_datagram(6, &[], Some(&[2, 3, 1]));
+        assert!(decode_datagram(&data).is_err());
+    }
 }
