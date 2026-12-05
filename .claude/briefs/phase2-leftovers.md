@@ -617,3 +617,155 @@ makes the side known.
   first with 128 numbers.
 - `cargo test --workspace`, `cargo clippy --workspace --all-targets`, `cargo fmt --check` clean.
   Commit on `leftovers-sw3`; don't merge.
+
+---
+
+# Belts keep pace with the game (user chose "option 1", 2026-12-05)
+
+The user's look.py (look/20261205-125813): items shift around on saturated moving belts, smooth in the
+game. Measured (TEMP log of every `sl` read vs the client's items, splitters scene): the client always
+lags the game, and each read drags items forward. Causes:
+1. A loader's lane side-loaded back onto the belt feeding it (fixed, 78f805d).
+2. Loaders aren't simulated: an input loader's items wait at its exit until a read removes them (the game
+   takes each as it reaches the end), and an output loader's new items appear only with reads.
+3. Splitters with saturated inputs: outputs get items from the other input, and the input's front waits
+   5-20 units longer than the game's (SP5).
+The rule stays: the client never guesses game state; the bridge sends what the rules need.
+
+Order: LD1 (bridge) and LD2 (client) in parallel against the interface below; DU1 (dust) in parallel;
+SP5 after LD1+LD2 are merged.
+
+**Interface (`la`, new in `bs`):** `[lane key, active, item id, stack, ...]`, 4 integers a record, for loader
+lanes (kind 7). `lm`'s `extra` for kind 7: 1 an input loader (belt → container), 2 an output loader
+(container → belt), 0 neither (no loader type). `active` 1: the loader moves items on that lane now (input:
+it has a container that takes the item at the lane's front, by its filters, or any item when the lane is
+empty; output: its container holds an item its filters let out). `item`, `stack`: for an output loader the
+item and stack size it puts next (0, 0 otherwise). Sent for a lane whenever any of the three changes, and with
+the lane's first `lm` (and every time its `lm` is sent again). Binary: one more block after `sx` (lane-keyed
+records as `of`... i.e. the key split into unit and line like every keyed list, so 5 numbers a record), for a
+client of wire version 6 or later; when a part has `la` but no hints, the `sx` block is written empty before it.
+
+---
+
+## LD1 (bridge): loader lanes' mode and state (`la`)
+
+**Why:** the client will move items into and out of loaders itself (LD2), but it must not guess whether a
+loader is working or what it puts: the bridge sends that, as it sends `of` for switched-off belts.
+
+**Repo:** `~/repos/Unleashed-Bridge`, worktree `~/repos/ub-wt/ld1` on branch `ld1-loader-states` from
+`sw2-hint-asks` (not main: that branch has `bsx`, not merged yet).
+
+**Files:** `mod/scripts/belt_sim_read.lua` (lm extra; reading the state), `mod/scripts/belt_sim.lua` /
+`belt_sim_watch.lua` (where each update visits loaded loaders: follow how `rec[5]` / `p.of` is done in
+`belt_sim_read.lua` ~848), `mod/scripts/belt_sim_write.lua` (PART_FIELDS, the binary block after sx),
+`mod/scripts/session.lua` / `transport.lua` (wire version: whatever gates sx at 5 gates `la` at 6),
+`docs/PROTOCOL.md`, tests in `tests/` next to the nearest `of` / `sx` tests.
+
+**Steps:**
+1. `lm` extra for kind 7 (`belt_sim_read.lua` ~192, where splitters get `splitter_extra`): 1 when
+   `belt.loader_type == "input"`, 2 when `"output"`, else 0 (pcall the read).
+2. Each update, for every loaded loader belt (the `H.LOADERS` types) and each of its lanes with kind 7,
+   compute `(active, item, stack)` as in the interface above:
+   - input: `c = belt.loader_container`; active when `c` and the lane's front item (from the lane's
+     contents you read anyway, or `line[1]`) passes the loader's filters (`belt.filter_slot_count`,
+     `belt.get_filter(i)`, `belt.loader_filter_mode` "whitelist"/"blacklist"/"none") and
+     `c.can_insert{name = it.name, quality = it.quality}` is true. Empty lane: active when `c` exists and
+     its main inventory isn't full (`c.get_inventory(defines.inventory.chest)` or the entity's first
+     inventory; an infinity chest counts as never full).
+   - output: active when `c` holds an item passing the filters; `item` = the first such stack in
+     inventory order (`registry.item_id`), `stack` = `belt.loader_belt_stack_size_override` when > 0,
+     else `min(proto.max_belt_stack_size, 1 + force.belt_stack_size_bonus)` (at least 1). pcall all of it.
+   Keep the last sent triple per lane key in the belt's record; add `[key, active, item, stack]` to
+   `p.la` when it differs, and always when the lane's `lm` is written. Count work units like a lane check
+   (`H.CHECK_UNITS`) per loader.
+3. Text frames: `la` is a new flat list in the part (PART_FIELDS). Binary (`part_bin`): for a client of
+   wire version >= 6, after the sx block write an `la` block (lane key as unit + line, then active, item,
+   stack); if `la` is non-empty and sx is empty, still write the empty sx block first. Bump the wire
+   version the bridge accepts/sends to 6 the same way 5 was added (find where 5 is checked).
+4. `docs/PROTOCOL.md`: the `lm` row's extra gets "for kind 7: 1 input loader, 2 output loader"; a new
+   paragraph for `la` (copy the interface text above), and the binary frames section gets the block.
+
+**Acceptance:**
+- Tests: a loader pair (output loader on an infinity/iron chest feeding a belt into an input loader on a
+  chest) in the fake world: the first update has `lm` extra 2 and 1 and an `la` record per lane; an
+  update with nothing changed sends no `la`; emptying the source chest sends `active` 0 for its lanes;
+  binary decode round-trips `la` (wire 6) and a wire-5 client gets no `la` block.
+- The whole suite passes (README "Development"); report counts. Commit on `ld1-loader-states`; don't merge.
+
+---
+
+## LD2 (client): loaders take and put items
+
+**Why:** see above; the client simulates loaders from LD1's `la` and `lm` extra instead of waiting for reads.
+
+**Repo:** client, worktree `~/repos/fu-wt/lo-ld2` on `leftovers-ld2` from `leftovers`. Own target dir
+`<wt>/target-own`.
+
+**Files:** `client/crates/protocol/src/messages.rs` (BeltSimMsg `loaders`, parse `la`), `binary.rs`
+(block after sx for version >= 6; the client's advertised wire version to 6, wherever 5 is set),
+`client/crates/app/src/belt_sim.rs`, `client/crates/app/src/game.rs` (`apply_belt_sim`).
+
+**Steps:**
+1. Protocol: `pub struct LoaderState { pub key: i64, pub active: bool, pub item: u32, pub stack: u8 }`;
+   `BeltSimMsg.loaders: Vec<LoaderState>` from `la` (records of 4). Binary: after the sx block, when bytes
+   remain and version >= 6, an `la` block keyed like `of`-style lists but with a lane key (use
+   `bs_join` with stride 4, keys `&[0]`). Advertise wire 6.
+2. `BeltSim::set_loader(&mut self, key, active, item, stack)`: stores it on the lane (`Lane.loader:
+   Option<LoaderState-like struct>`); applied in message order like `set_off` (game.rs, after `switched`).
+   A lane removed or its shape re-sent keeps the state only if the key is the same (it is re-sent anyway).
+3. Input loader lane (kind 7, `extra == 1`) while active: its `front_limit` is 0 and walls (`set_wall`)
+   don't move it; in `step`, before the chains move, remove the lane's front item if it is at pos 0 (it
+   stays drawn at 0 for one tick, as heads keep an item that landed on 0 for a tick), via the same helpers
+   that keep `where_uid` right (`unrecord`). Inactive or no state: as now.
+4. Output loader lane (`extra == 2`) while active with `item > 0`: in `step`, after the chains move,
+   if the lane is empty put an item at `pos = length`, else if `back.pos + GAP <= length` put one at
+   `back.pos + GAP`; `prev = pos`. Its uid is a client one: `CLIENT_UID | n` (const `CLIENT_UID: u64 =
+   1 << 62`, `n` a counter on the sim). Use `insert_item`. Reads replace them as any item (the game's ids
+   come with the next read).
+5. A packed check (`compare_packed`) whose lane's front or back uid is a client one is not a mismatch by
+   that alone: compare only when both ids are game ids (else skip; the count/front/back `pc` still checks).
+
+**Acceptance:**
+- Unit tests: an active input loader lane consumes items reaching 0 one tick after they arrive, and an
+  inactive one holds them; an active output loader lane feeding a belt keeps it packed (gaps of 64) tick
+  after tick with client uids; a read then replaces them; `la` text and binary parse (wire 6), and a
+  wire-5 frame without the block still parses.
+- `cargo test` (app + protocol) and `cargo clippy` clean; commit on `leftovers-ld2`; don't merge.
+
+---
+
+## DU1: dust colour (investigate, then fix)
+
+**Why:** the user's look.py (movers): our car dust is too dark; its size is about right (6c8462f puffs at
+every wheel). Footprints were made stronger earlier (FOOTPRINT_STRENGTH 2).
+
+**Repo:** client, worktree `~/repos/fu-wt/lo-du1` on `leftovers-du1` from `leftovers`. Uses the capture
+instance: take the lock (`flock ~/.cache/factorio-unleashed/capture.lock ...`) around every run.
+
+**What to do:** compare the game's car dust with ours on the `movers` scene (`tools/capture/capture.py
+--scene movers --at 170,-80 --game-only --burst N --every K` for the game; the client's offscreen render or a
+windowed run for ours). Find why ours is darker: the particle's tint (tile `particle_tints` via
+`apply_tile_tint`, `crates/app/src/particles.rs` ~230), the tint's colour space (sprite.wgsl
+`display_tint` keeps the tint's brightness linear), the sprite's blend mode or premultiplied alpha, the
+`opacity` fade, or the draw layer (under shadows?). Measure pixel colours of the dust over the same tile in
+both. Fix the cause in the client with the simplest rule that makes it plausible (not pixel perfect). Don't
+port game shader code (load only game files at runtime).
+
+**Acceptance:** before/after crops with measured colours in the report; `cargo test` and `cargo clippy`
+clean; commit on `leftovers-du1`; don't merge.
+
+---
+
+## SP5: splitters with saturated inputs (after LD1+LD2)
+
+**Why:** with both inputs packed (splitters scene, bottom row), the client sends items from the wrong
+input to an output (its uids are the other input's) and the input's front waits 5-20 units longer than the
+game's, so every read moves items. Rows: top output priority north, middle south output blocked, bottom both
+inputs saturated (scene `splitters` at -60,-110).
+
+**Method:** TEMP log in `apply_read` (old vs new items per lane, steps) as in the measurement above; the
+game's crossings per tick from `--burst` or from `sx` hints logged by the client. Work out the game's rule
+for which input half each output takes from when both are packed, and when the input's front item leaves;
+fix `hand_on_split` / `split_entry` / `can_take`. Acceptance: in a 30 s run of the splitters scene, reads of
+splitter input/output lanes and the belts after them move items the client already had in under 5% of reads;
+tests for the rule; TEMP logs removed.
