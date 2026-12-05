@@ -1,7 +1,7 @@
 //! The movement-particle simulation: `ParticleSpawn` effects turned into particles that fly, land,
 //! slide to a stop and fade by their `optimized-particle` prototype (see
-//! `.claude/briefs/phase2-leftovers.md`, PT2). Pure logic; the scene decides when movers fire
-//! their triggers and draws the particles (PT3).
+//! `.claude/briefs/phase2-leftovers.md`). Pure logic; the scene decides when movers fire their
+//! triggers, and `Graphics::place_particles` draws the particles.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -87,21 +87,27 @@ pub fn turned(p: [f64; 2], orientation: f64) -> [f64; 2] {
     [p[0] * cos - p[1] * sin, p[0] * sin + p[1] * cos]
 }
 
-/// Whether a character's running frame (1-based) has just reached a foot-down frame: Some(false) for the
-/// left foot, Some(true) for the right. None when the frame is unchanged or was not seen before.
-pub fn foot_event(prev: Option<u32>, now: u32, left: &[f32], right: &[f32]) -> Option<bool> {
+/// Whether a foot came down while a character's running frame (1-based, of `count`) went from `prev` to
+/// `now`: Some(false) for the left foot, Some(true) for the right. A foot frame in `(prev, now]` counts, going
+/// round the cycle when `now` is behind `prev`; the later foot wins. None when no foot did, or `prev` is unknown.
+pub fn foot_event(prev: Option<u32>, now: u32, count: u32, left: &[f32], right: &[f32]) -> Option<bool> {
     let prev = prev?;
     if prev == now {
         return None;
     }
-    let is = |list: &[f32]| list.iter().any(|f| (*f - now as f32).abs() < 0.5);
-    if is(left) {
-        Some(false)
-    } else if is(right) {
-        Some(true)
-    } else {
-        None
+    let is = |list: &[f32], f: u32| list.iter().any(|x| (*x - f as f32).abs() < 0.5);
+    let frames: Vec<u32> =
+        if now > prev { (prev + 1..=now).collect() } else { (prev + 1..=count).chain(1..=now).collect() };
+    let mut found = None;
+    for f in frames {
+        if is(left, f) {
+            found = Some(false);
+        }
+        if is(right, f) {
+            found = Some(true);
+        }
     }
+    found
 }
 
 /// A footprint's effect: just the particle (the rest is the effect's defaults).
@@ -298,7 +304,7 @@ impl Particles {
     }
 
     /// How many particles are alive.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.list.len()
     }
@@ -306,14 +312,18 @@ impl Particles {
 
 #[cfg(test)]
 mod tests {
+    use unleashed_assets::graphics::RenderLayer;
+
+    use super::*;
+
     #[test]
     fn a_foot_fires_when_the_frame_arrives_at_its_frame() {
         let (left, right) = ([5.0], [11.0]);
-        assert_eq!(foot_event(Some(4), 5, &left, &right), Some(false));
-        assert_eq!(foot_event(Some(5), 5, &left, &right), None);
-        assert_eq!(foot_event(Some(10), 11, &left, &right), Some(true));
-        assert_eq!(foot_event(Some(5), 6, &left, &right), None);
-        assert_eq!(foot_event(None, 5, &left, &right), None);
+        assert_eq!(foot_event(Some(4), 5, 22, &left, &right), Some(false));
+        assert_eq!(foot_event(Some(5), 5, 22, &left, &right), None);
+        assert_eq!(foot_event(Some(10), 11, 22, &left, &right), Some(true));
+        assert_eq!(foot_event(Some(5), 6, 22, &left, &right), None);
+        assert_eq!(foot_event(None, 5, 22, &left, &right), None);
     }
 
     #[test]
@@ -322,9 +332,13 @@ mod tests {
         assert!((x - 1.0).abs() < 1e-9 && y.abs() < 1e-9);
     }
 
-    use unleashed_assets::graphics::RenderLayer;
-
-    use super::*;
+    #[test]
+    fn a_foot_frame_skipped_over_still_fires() {
+        assert_eq!(foot_event(Some(4), 6, 22, &[5.0], &[11.0]), Some(false));
+        // Round the cycle's end; the later foot wins.
+        assert_eq!(foot_event(Some(20), 1, 21, &[5.0, 16.0], &[10.0, 21.0]), Some(true));
+        assert_eq!(foot_event(Some(20), 6, 21, &[5.0], &[21.0]), Some(false));
+    }
 
     fn looks() -> HashMap<String, ParticleLook> {
         let look = ParticleLook {

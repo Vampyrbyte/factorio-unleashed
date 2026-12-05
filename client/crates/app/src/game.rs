@@ -115,6 +115,12 @@ pub struct Game {
     particle_tick: Option<u64>,
     /// Each character's running frame (1-based) the last time it was looked at, by unit.
     foot_frames: HashMap<u64, u32>,
+    /// This frame's movers for particles (unit, prototype, pose, facing, running), reused each frame.
+    particle_entries: Vec<(u64, u32, Pose, f64, bool)>,
+    /// The characters whose running frame was looked at this frame, reused each frame.
+    foot_seen: HashSet<u64>,
+    /// Each mover's last position and the direction it last moved in, by unit.
+    last_pos: HashMap<u64, ([f64; 2], Option<[f64; 2]>)>,
     /// The movers' tracks, from the bridge's complete `mv` rounds (see `world::motion`).
     tracks: Tracks,
     /// The controlled character's track, from its `me` samples.
@@ -163,6 +169,9 @@ impl Game {
             particle_scratch: Vec::new(),
             particle_tick: None,
             foot_frames: HashMap::new(),
+            particle_entries: Vec::new(),
+            foot_seen: HashSet::new(),
+            last_pos: HashMap::new(),
             tracks: Tracks::default(),
             predicted: Predicted::default(),
             glide_movers: true,
@@ -264,6 +273,7 @@ impl Game {
                             self.particles = Default::default();
                             self.particle_tick = None;
                             self.foot_frames.clear();
+                            self.last_pos.clear();
                         }
                         ServerMsg::BeltSim(b) => {
                             apply_belt_sim(&mut self.belt_sim, b);
@@ -533,6 +543,7 @@ impl Game {
             })
             .collect();
         // The controlled character's look, from its predicted pose. Its prototype is the one it's drawn with.
+        let mut player_proto = None;
         let player_look = player_pose.and_then(|pose| {
             let (&proto, _) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
             let state = &self.world.player_state;
@@ -540,6 +551,7 @@ impl Game {
                 Some(a) if state.walking => a,
                 _ => self.world.player_dir as f64 / 16.0,
             };
+            player_proto = Some(proto);
             let unit = self.world.player.map_or(0, |(u, _)| u);
             look_of(self.graphics.as_ref(), &self.world.entity_protos, proto, &pose, ticks, Some(state), Some(facing))
                 .map(|l| MoverLook { unit, ..l })
@@ -1005,55 +1017,86 @@ impl Game {
                     Some(last) => last.max(t.saturating_sub(MAX_PARTICLE_TICKS)),
                     None => t,
                 };
-                let ticks_made = from + 1..=t;
-                // (unit, prototype name, pose, facing, running now)
-                let mut entries: Vec<(u64, &str, &Pose, f64, bool)> = Vec::new();
+                // (unit, prototype, pose, facing, running now)
+                self.particle_entries.clear();
                 for (proto, unit, pose, look) in &mover_poses {
-                    let Some(p) = w.entity_protos.get(proto) else { continue };
                     let running = look.is_some_and(|l| l.pose == pose::RUNNING || l.pose == pose::RUNNING_GUN);
                     let facing = look.map_or(pose.orientation, |l| l.orientation as f64 / 65536.0);
-                    entries.push((*unit, &p.name, pose, facing, running));
+                    self.particle_entries.push((*unit, *proto, *pose, facing, running));
                 }
-                let player = w.player.map(|(u, _)| u).filter(|u| !w.movers.contains_key(u));
-                let player_entry =
-                    player.zip(player_pose.as_ref()).zip(player_look).and_then(|((unit, pose), look)| {
-                        let (_, p) = w.entity_protos.iter().find(|(_, p)| p.kind == "character")?;
-                        let running = look.pose == pose::RUNNING || look.pose == pose::RUNNING_GUN;
-                        Some((unit, &*p.name, pose, look.orientation as f64 / 65536.0, running))
-                    });
-                entries.extend(player_entry.filter(|_| w.player_state.vehicle.is_none()));
-                let mut seen: HashSet<u64> = HashSet::new();
-                for (unit, name, pose, facing, running) in entries {
-                    let Some(m) = db.entity_movement.get(name) else { continue };
-                    let tile_name =
-                        |x: f64, y: f64| w.tile_at(x, y).and_then(|id| w.tile_protos.get(&id)).map(|t| &*t.name);
-                    // Cars and tanks: their tile's trigger every tick while moving. The frame's pose
-                    // stands in for each tick's (the tracks aren't read per tick).
-                    if !m.track.is_empty()
-                        && pose.speed > MOVING_SPEED
-                        && let Some(tile) = tile_name(pose.pos[0], pose.pos[1])
-                        && let Some(trigger) = unleashed_assets::trigger_for(&m.track, tile)
-                    {
-                        let a = pose.orientation * std::f64::consts::TAU;
-                        let velocity = [a.sin() * pose.speed, -a.cos() * pose.speed];
-                        for s in ticks_made.clone() {
-                            for (i, spawn) in trigger.spawns.iter().enumerate() {
-                                self.particles.spawn(
-                                    SpawnAt {
-                                        spawn,
-                                        origin: pose.pos,
-                                        orientation: pose.orientation,
-                                        velocity,
-                                        tile_tints: db.tile_particle_tints.get(tile).copied(),
-                                        fixed: None,
-                                        seed: particle_seed(unit, s, i as u64),
-                                    },
-                                    &db.particles,
-                                );
+                if let Some((unit, _)) = w.player
+                    && !w.movers.contains_key(&unit)
+                    && w.player_state.vehicle.is_none()
+                    && let Some(((pose, look), proto)) = player_pose.zip(player_look).zip(player_proto)
+                {
+                    let running = look.pose == pose::RUNNING || look.pose == pose::RUNNING_GUN;
+                    self.particle_entries.push((unit, proto, pose, look.orientation as f64 / 65536.0, running));
+                }
+                // Each mover's direction of travel, from where it was last seen to move from (a car in
+                // reverse throws its dust backwards).
+                let mut travel: Vec<Option<[f64; 2]>> = Vec::with_capacity(self.particle_entries.len());
+                self.last_pos.retain(|u, _| self.particle_entries.iter().any(|e| e.0 == *u));
+                for (unit, _, pose, _, _) in &self.particle_entries {
+                    let kept = self.last_pos.get(unit).copied();
+                    let dir = match kept {
+                        Some((p, d)) => {
+                            let (dx, dy) = (pose.pos[0] - p[0], pose.pos[1] - p[1]);
+                            let len = dx.hypot(dy);
+                            if len > 1e-4 {
+                                self.last_pos.insert(*unit, (pose.pos, Some([dx / len, dy / len])));
+                                Some([dx / len, dy / len])
+                            } else {
+                                d
                             }
                         }
+                        None => {
+                            self.last_pos.insert(*unit, (pose.pos, None));
+                            None
+                        }
+                    };
+                    travel.push(dir);
+                }
+                let tile_name =
+                    |x: f64, y: f64| w.tile_at(x, y).and_then(|id| w.tile_protos.get(&id)).map(|t| &*t.name);
+                // Cars and tanks: their tile's trigger every tick while moving. The frame's pose stands
+                // in for each tick's (the tracks aren't read per tick). Each tick's particles are made
+                // after the simulation reaches the tick before, so they have moved `t - s` ticks by `t`.
+                for s in from + 1..=t {
+                    self.particles.advance_to(s - 1, &db.particles);
+                    for (e, dir) in self.particle_entries.iter().zip(&travel) {
+                        let (unit, proto, pose, _, _) = e;
+                        let Some(name) = w.entity_protos.get(proto).map(|p| &*p.name) else { continue };
+                        let Some(m) = db.entity_movement.get(name) else { continue };
+                        if m.track.is_empty() || pose.speed <= MOVING_SPEED {
+                            continue;
+                        }
+                        let Some(tile) = tile_name(pose.pos[0], pose.pos[1]) else { continue };
+                        let Some(trigger) = unleashed_assets::trigger_for(&m.track, tile) else { continue };
+                        let a = pose.orientation * std::f64::consts::TAU;
+                        let [dx, dy] = dir.unwrap_or([a.sin(), -a.cos()]);
+                        let velocity = [dx * pose.speed, dy * pose.speed];
+                        for (i, spawn) in trigger.spawns.iter().enumerate() {
+                            self.particles.spawn(
+                                SpawnAt {
+                                    spawn,
+                                    origin: pose.pos,
+                                    orientation: pose.orientation,
+                                    velocity,
+                                    tile_tints: db.tile_particle_tints.get(tile).copied(),
+                                    fixed: None,
+                                    seed: particle_seed(*unit, s, i as u64),
+                                },
+                                &db.particles,
+                            );
+                        }
                     }
-                    // Characters: when the running frame reaches a foot-down frame (once per frame).
+                }
+                self.particles.advance_to(t, &db.particles);
+                // Characters: when the running frame reaches a foot-down frame (once per frame).
+                self.foot_seen.clear();
+                for &(unit, proto, pose, facing, running) in &self.particle_entries {
+                    let Some(name) = w.entity_protos.get(&proto).map(|p| &*p.name) else { continue };
+                    let Some(m) = db.entity_movement.get(name) else { continue };
                     if m.footsteps.is_empty() && m.footprints.is_empty() {
                         continue;
                     }
@@ -1062,12 +1105,11 @@ impl Game {
                     if !running || frames == 0 {
                         continue;
                     }
-                    seen.insert(unit);
+                    self.foot_seen.insert(unit);
                     let dpf = if anims.distance_per_frame > 0.0 { anims.distance_per_frame } else { 1.0 };
-                    let now = (pose.distance / dpf).floor() as i64 % frames as i64 + 1;
-                    let now = now as u32;
+                    let now = ((pose.distance / dpf).floor() as i64 % frames as i64 + 1) as u32;
                     let prev = self.foot_frames.insert(unit, now);
-                    let Some(right) = foot_event(prev, now, &m.left_frames, &m.right_frames) else { continue };
+                    let Some(right) = foot_event(prev, now, frames, &m.left_frames, &m.right_frames) else { continue };
                     let offset = if right { m.right_offset } else { m.left_offset };
                     let [dx, dy] = turned([offset[0] as f64, offset[1] as f64], facing);
                     let foot = [pose.pos[0] + dx, pose.pos[1] + dy];
@@ -1106,9 +1148,8 @@ impl Game {
                     }
                 }
                 // Characters not looked at this frame start afresh when they come back.
-                self.foot_frames.retain(|u, _| seen.contains(u));
+                self.foot_frames.retain(|u, _| self.foot_seen.contains(u));
                 self.particle_tick = Some(t);
-                self.particles.advance_to(t, &db.particles);
                 self.particles.drawn(frac, &db.particles, &mut self.particle_scratch);
             }
             g.place_particles(&self.particle_scratch, &mut self.sorted);
