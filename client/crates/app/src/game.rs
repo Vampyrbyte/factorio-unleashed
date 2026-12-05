@@ -10,13 +10,14 @@ use unleashed_assets::{BeltShape, InserterArm, ModuleLook, RenderLayer, SmokeSou
 use unleashed_protocol::{BeltSimMsg, Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
-use unleashed_world::{CHUNK_SIZE, World};
+use unleashed_world::{CHUNK_SIZE, EntityProto, PlayerState, World};
 
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation, stack_offsets};
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
 use crate::lighting::{self, LitLamp};
 use crate::machines::MachineLook;
+use crate::movers::{MoverLook, mover_look};
 use crate::smoke::{DrawnPuff, Emitter, Smoke};
 use crate::wires;
 
@@ -426,7 +427,7 @@ impl Game {
         let glide = self.glide_movers;
         let movers_tick = self.world.movers_tick as f64;
         let vehicle = self.world.player_state.vehicle;
-        let mover_poses: Vec<(u32, Pose)> = self
+        let mover_poses: Vec<(u32, Pose, Option<MoverLook>)> = self
             .world
             .movers
             .iter()
@@ -438,8 +439,8 @@ impl Game {
                     speed: 0.0,
                 };
                 let pose = match (glide, self.tracks.at(*u, if glide { mt } else { movers_tick })) {
-                    // Offscreen: exactly where the last round put it (its track only for the facing).
-                    (false, Some(t)) => Pose { orientation: t.orientation, ..sent },
+                    // Offscreen: exactly where the last round put it (facing, distance and speed from its track).
+                    (false, Some(t)) => Pose { pos: sent.pos, ..t },
                     // The vehicle the player drives goes with the player's predicted pose (the camera
                     // follows that), not behind the clock with the other movers.
                     (true, Some(t)) if vehicle == Some(*u) => match player_pose {
@@ -449,9 +450,20 @@ impl Game {
                     (_, Some(t)) => t,
                     (_, None) => sent,
                 };
-                (m.proto, pose)
+                let look = look_of(self.graphics.as_ref(), &self.world.entity_protos, m.proto, &pose, mt, None, None);
+                (m.proto, pose, look)
             })
             .collect();
+        // The controlled character's look, from its predicted pose. Its prototype is the one it's drawn with.
+        let player_look = player_pose.and_then(|pose| {
+            let (&proto, _) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
+            let state = &self.world.player_state;
+            let facing = match state.angle {
+                Some(a) if state.walking => a,
+                _ => self.world.player_dir as f64 / 16.0,
+            };
+            look_of(self.graphics.as_ref(), &self.world.entity_protos, proto, &pose, ticks, Some(state), Some(facing))
+        });
         let w = &self.world;
         let lo = ((centre - half_extent) / CHUNK_SIZE as f64).floor() - 1.0;
         let hi = ((centre + half_extent) / CHUNK_SIZE as f64).floor() + 1.0;
@@ -642,6 +654,7 @@ impl Game {
                             orientation: None,
                             hand: None,
                             held_item: None,
+                            mover: None,
                         };
                         g.place(&placed, &mut self.sorted);
                     }
@@ -663,6 +676,7 @@ impl Game {
                         hand: Option<HandLook>,
                         held_item: Option<&str>,
                         looks: EntityLooks,
+                        mover: Option<MoverLook>,
                         boxes: &mut Vec<BoxInstance>| {
             let Some(p) = w.entity_protos.get(&proto) else { return };
             let variation = looks.variation.unwrap_or_else(|| position_variation(x, y));
@@ -691,6 +705,7 @@ impl Game {
                 orientation,
                 hand,
                 held_item,
+                mover,
             };
             // Belts animate by the game tick, so every belt of a type is in step; a switched-off belt
             // (state 5) stands still. The caps below take the same frame.
@@ -805,6 +820,7 @@ impl Game {
                             belt_output: e.belt_output,
                             amount: e.amount,
                         },
+                        None,
                         &mut self.boxes,
                     );
                     // A working machine's smoke sources puff from its position.
@@ -819,11 +835,11 @@ impl Game {
                 }
             }
         }
-        for (proto, pose) in &mover_poses {
+        for (proto, pose, look) in &mover_poses {
             let x = (pose.pos[0] * 256.0).round() as i64;
             let y = (pose.pos[1] * 256.0).round() as i64;
             let dir16 = ((pose.orientation * 16.0).round() as u32 % 16) as u8;
-            draw(*proto, 0, x, y, dir16, None, None, None, &[], None, None, EntityLooks::NONE, &mut self.boxes);
+            draw(*proto, 0, x, y, dir16, None, None, None, &[], None, None, EntityLooks::NONE, *look, &mut self.boxes);
         }
         // The controlled character, from its predicted pose (it isn't among the movers; in a vehicle it
         // is the vehicle's, drawn as a mover).
@@ -848,6 +864,7 @@ impl Game {
                     None,
                     None,
                     EntityLooks::NONE,
+                    player_look,
                     &mut self.boxes,
                 ),
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
@@ -912,6 +929,21 @@ impl Game {
         self.sprites.extend(self.sorted.iter().map(|(_, s)| *s));
         (&self.sprites, &self.boxes, lighting)
     }
+}
+
+/// The look of the mover (or the player) of prototype `proto` at `pose`, from its prototype's animations.
+/// None without graphics, or for a prototype with no animations.
+fn look_of(
+    graphics: Option<&Graphics>,
+    protos: &HashMap<u32, EntityProto>,
+    proto: u32,
+    pose: &Pose,
+    ticks: f64,
+    state: Option<&PlayerState>,
+    facing: Option<f64>,
+) -> Option<MoverLook> {
+    let anims = graphics?.mover_anims(&protos.get(&proto)?.name)?;
+    Some(mover_look(anims.kind, anims.distance_per_frame, pose, ticks, state, facing))
 }
 
 /// The animation time movers are drawn at: `mover_period` ticks behind the clock when gliding.

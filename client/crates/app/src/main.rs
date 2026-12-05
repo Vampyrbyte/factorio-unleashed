@@ -11,6 +11,7 @@ mod graphics;
 mod inserters;
 mod lighting;
 mod machines;
+mod movers;
 mod offscreen;
 mod smoke;
 mod stats;
