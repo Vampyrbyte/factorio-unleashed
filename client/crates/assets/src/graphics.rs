@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::movers::MoverAnims;
+
 /// Factorio draws 32 pixels per tile at scale 1.
 pub const PIXELS_PER_TILE: f32 = 32.0;
 
@@ -105,6 +107,8 @@ pub struct Selector {
     /// Resources: the stage (see [`resource_stage`]), which picks the sheet's row. None for the
     /// variation-only pick.
     pub stage: Option<u32>,
+    /// A mover's pose (`movers::pose`); 0 the main picture.
+    pub pose: u8,
 }
 
 /// A transport belt piece, as its neighbours make it.
@@ -218,6 +222,8 @@ pub struct EntityGraphics {
     pub working: Option<Arc<crate::machines::WorkingGraphics>>,
     /// Radars: turns per tick of the dish while working.
     pub rotation_speed: Option<f32>,
+    /// Characters, units and cars: their poses.
+    pub mover: Option<Arc<MoverAnims>>,
 }
 
 /// An inserter's arm pictures (one layer each, shadows apart) and where its hand rests.
@@ -423,6 +429,7 @@ impl EntityGraphics {
                 .and_then(Value::as_array)
                 .map(|c| c.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect())
                 .unwrap_or_default();
+            let mover = MoverAnims::from_prototype(proto).map(Arc::new);
             let belt = (kind == "transport-belt").then(|| proto.get("belt_animation_set").cloned()).flatten();
             // A belt's animation runs at its speed, scaled by the prototype's coefficient (32 in vanilla).
             let belt_frames_per_tick = (kind == "transport-belt")
@@ -455,6 +462,7 @@ impl EntityGraphics {
                 lamp: None,
                 working: None,
                 rotation_speed,
+                mover,
             };
             let mut probe = Vec::new();
             if g.resolve(Selector::default(), &mut probe) && probe.iter().any(|l| l.kind != LayerKind::Light) {
@@ -466,6 +474,12 @@ impl EntityGraphics {
 
     /// The layers to draw for `sel`, appended to `out`. Returns false if nothing could be resolved.
     pub fn resolve(&self, sel: Selector, out: &mut Vec<Layer>) -> bool {
+        if sel.pose != 0
+            && let Some(m) = &self.mover
+            && m.resolve(sel, out)
+        {
+            return true;
+        }
         if let Some(set) = &self.belt {
             let row = belt_row(Some(set), sel.belt, dir4(sel.dir16));
             let fc = frame_count(&self.source).max(1);
