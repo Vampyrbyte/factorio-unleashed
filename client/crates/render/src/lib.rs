@@ -445,6 +445,25 @@ impl Renderer {
         self.queue.present(frame);
     }
 
+    /// Clears an acquired frame to black and presents it (nothing else drawn).
+    pub fn draw_blank(&mut self, frame: Frame) {
+        let frame = frame.0;
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("blank") });
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("blank"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        }));
+        self.queue.submit([encoder.finish()]);
+        self.queue.present(frame);
+    }
+
     /// Draws one image offscreen, as [`Renderer::draw`] would, and returns its pixels: RGBA8,
     /// sRGB-encoded, `size()` wide and high, rows top to bottom with no padding.
     pub fn capture(&mut self, view: &View, sprites: &[SpriteInstance], boxes: &[BoxInstance]) -> Result<Vec<u8>> {

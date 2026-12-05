@@ -47,7 +47,7 @@ pub struct Graphics {
     item_layers: HashMap<Arc<str>, Vec<Arc<Vec<Layer>>>>,
     /// The picture each entity layer last drew, by (entity x, entity y, layer index). Drawn again
     /// while the newer picture loads, so sprites don't flicker away.
-    last_drawn: HashMap<(i64, i64, u16), SpriteRect>,
+    last_drawn: HashMap<(i64, i64, u16), (SpriteRect, [f32; 2])>,
 }
 
 /// How many `last_drawn` entries are kept before the map is cleared.
@@ -475,26 +475,40 @@ impl Graphics {
         out: &mut Vec<(SortKey, SpriteInstance)>,
     ) -> bool {
         let rect = layer.rect_at(progress);
+        // An animated layer's frames are all asked for together, the first time it's needed.
+        if let Some(anim) = &layer.anim
+            && !self.regions.contains_key(&layer.rect)
+        {
+            for f in &anim.frames {
+                self.request(f);
+            }
+        }
         // The first frame is only asked for while the frame isn't ready.
         self.request(rect);
         if !self.is_ready(rect) {
             self.request(&layer.rect);
         }
         let kept = last.and_then(|k| self.last_drawn.get(&k));
-        let Some(chosen) = pick_rect(rect, &layer.rect, kept, |r| self.is_ready(r)).cloned() else {
+        let kept_size = kept.map(|(_, s)| *s);
+        let Some(chosen) = pick_rect(rect, &layer.rect, kept.map(|(r, _)| r), |r| self.is_ready(r)).cloned() else {
             return false;
         };
-        let pushed = self.push_layer(&chosen, centre, size, 0.0, tint, key, out);
+        // The kept picture is drawn at the size it had.
+        let drawn_size = match kept_size {
+            Some(s) if chosen != *rect && chosen != layer.rect => s,
+            _ => size,
+        };
+        let pushed = self.push_layer(&chosen, centre, drawn_size, 0.0, tint, key, out);
         if pushed {
             mark_additive(layer, out);
             // Stored only when it changed: most layers draw the same picture frame after frame.
             if let Some(k) = last
-                && self.last_drawn.get(&k) != Some(&chosen)
+                && self.last_drawn.get(&k).map(|(r, _)| r) != Some(&chosen)
             {
                 if self.last_drawn.len() > LAST_DRAWN_LIMIT {
                     self.last_drawn.clear();
                 }
-                self.last_drawn.insert(k, chosen);
+                self.last_drawn.insert(k, (chosen, drawn_size));
             }
         }
         pushed
@@ -597,8 +611,13 @@ impl Graphics {
                 _ => layer.tint,
             };
             let key = (pass(shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, i as u16);
-            // (Not for movers: at a new place every frame, they'd fill the map with one-frame entries.)
-            let last = e.mover.is_none().then_some((e.x, e.y, i as u16));
+            // Keyed by place; a mover's key is its unit instead, so it stays put as it moves (and can't
+            // clash with a placed entity: `i64::MIN` is never a y).
+            let last = match e.mover {
+                Some(m) if m.unit != 0 => Some((m.unit as i64, i64::MIN, i as u16)),
+                Some(_) => None,
+                None => Some((e.x, e.y, i as u16)),
+            };
             // A mover's frame is its walk cycle's, at this layer's speed.
             let layer_at = match e.mover {
                 Some(m) => crate::movers::layer_progress(&m, layer.anim.as_ref().map_or(1.0, |a| a.speed)),
