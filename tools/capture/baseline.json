@@ -8,10 +8,10 @@
  },
  "cases": {
   "belts": {
-   "mae": 14.73,
-   "over8": 54.56,
-   "over32": 14.33,
-   "psnr": 20.09,
+   "mae": 14.68,
+   "over8": 54.64,
+   "over32": 13.98,
+   "psnr": 20.12,
    "tolerance": {
     "mae": 1.0,
     "over8": 1.5,
@@ -20,26 +20,26 @@
    "note": "belts animate and the client's frame isn't the game's yet: runs vary by about MAE 0.9, >32 by 1.9"
   },
   "entities": {
-   "mae": 8.22,
-   "over8": 42.56,
-   "over32": 3.54,
-   "psnr": 25.5,
+   "mae": 7.88,
+   "over8": 41.72,
+   "over32": 2.99,
+   "psnr": 26.06,
    "tolerance": {
     "over32": 1.0
    },
    "note": "has belts in view (see belts)"
   },
   "inserters": {
-   "mae": 12.48,
-   "over8": 59.16,
-   "over32": 10.78,
+   "mae": 12.5,
+   "over8": 59.4,
+   "over32": 10.84,
    "psnr": 22.24
   },
   "logistics": {
-   "mae": 11.27,
-   "over8": 51.64,
-   "over32": 8.46,
-   "psnr": 22.77,
+   "mae": 10.46,
+   "over8": 49.23,
+   "over32": 7.17,
+   "psnr": 23.39,
    "tolerance": {
     "mae": 1.0,
     "over8": 1.5,
@@ -48,15 +48,15 @@
    "note": "belt items and inserter arms animate (see belts); two runs differed by MAE 0.19"
   },
   "machines": {
-   "mae": 10.43,
-   "over8": 50.41,
-   "over32": 7.29,
-   "psnr": 23.36
+   "mae": 10.49,
+   "over8": 50.75,
+   "over32": 7.35,
+   "psnr": 23.29
   },
   "natural": {
-   "mae": 13.78,
-   "over8": 65.7,
-   "over32": 15.16,
+   "mae": 13.77,
+   "over8": 65.52,
+   "over32": 15.17,
    "psnr": 22.0
   },
   "open-water": {
@@ -67,15 +67,21 @@
   },
   "shore": {
    "mae": 7.24,
-   "over8": 38.42,
+   "over8": 38.41,
    "over32": 3.47,
    "psnr": 27.09
   },
   "small-wires": {
-   "mae": 7.19,
-   "over8": 41.62,
-   "over32": 1.26,
-   "psnr": 28.18
+   "mae": 7.05,
+   "over8": 41.41,
+   "over32": 0.77,
+   "psnr": 28.59
+  },
+  "steam-engine": {
+   "mae": 8.4,
+   "over8": 44.07,
+   "over32": 6.51,
+   "psnr": 25.57
   },
   "transitions": {
    "mae": 8.76,
@@ -84,10 +90,10 @@
    "psnr": 25.49
   },
   "wires": {
-   "mae": 7.07,
-   "over8": 39.66,
-   "over32": 1.56,
-   "psnr": 28.02
+   "mae": 7.05,
+   "over8": 39.65,
+   "over32": 1.52,
+   "psnr": 28.05
   }
  }
 }
