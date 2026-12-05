@@ -970,13 +970,12 @@ impl Graphics {
             let Some(look) = db.particles.get(&*p.name) else { continue };
             let opacity = p.opacity as f32;
             let tint_of = |layer: &Layer| {
+                // A layer's tint colour is premultiplied by its alpha (the dust's `{0.443, 0.333, 0.189,
+                // 0.502}` is sand's colour at half strength); the sprite shader applies the alpha itself,
+                // so the colour is taken back out of it, as for smoke. The fade only changes the alpha.
                 let t = layer.tint;
-                [
-                    t[0] * p.tint[0] * opacity,
-                    t[1] * p.tint[1] * opacity,
-                    t[2] * p.tint[2] * opacity,
-                    t[3] * p.tint[3] * opacity,
-                ]
+                let un = |c: f32| if t[3] > 0.0 { (c / t[3]).min(1.0) } else { c };
+                [un(t[0]) * p.tint[0], un(t[1]) * p.tint[1], un(t[2]) * p.tint[2], t[3] * p.tint[3] * opacity]
             };
             let row = (p.pos[1] * 256.0).floor() as i64;
             let column = (p.pos[0] * 256.0).floor() as i64;
