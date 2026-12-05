@@ -159,11 +159,14 @@ pub struct BeltSim {
     /// The tick the toggle of a splitter side was last put right by what the game showed.
     learned: HashMap<(u64, u8), u64>,
     /// Splitter sides (unit, side) whose alternation is known from the game: a read of one of their
-    /// outputs showed an item that had just crossed. Until then, an alternating side sends nothing
-    /// across (the reads put its items on the outputs), for at most `SPLIT_WAIT` ticks.
+    /// outputs showed an item that had just crossed, or a hint sent an item across. Until then, an
+    /// alternating side sends nothing across (the reads put its items on the outputs), and its
+    /// hints are asked for (see `asked`).
     known: HashSet<(u64, u8)>,
-    /// The tick each unknown splitter side's front item began waiting at its exit (`SPLIT_WAIT`).
-    waiting: HashMap<(u64, u8), u64>,
+    /// The tick each unknown splitter side was last asked for its hints (`ASK_EVERY`).
+    asked: HashMap<(u64, u8), u64>,
+    /// Splitter sides asked for their hints since `take_hint_asks` last ran.
+    asks: Vec<(u64, u8)>,
     /// The client's own latest moves of each item: item uid → (the lane key it last put the item on,
     /// or `TAKEN`, and the tick it did so). A read applied late keeps these moves (see `apply_read`).
     moved: HashMap<u64, (i64, u64)>,
@@ -179,11 +182,9 @@ const SPLIT_ENTRY: i32 = 69;
 /// game used last (`BeltSim::known`).
 const FRESH_TICKS: i32 = 3;
 
-/// How many ticks an alternating splitter side whose alternation is unknown holds its front item at
-/// the exit before it guesses (the toggle as it stands). The bridge sends no hints or reads for an
-/// output packed with one kind of item (the client draws it alike either way), so without this the
-/// side would never cross and its outputs would run dry. A bridge update is at most 12 ticks apart.
-const SPLIT_WAIT: u64 = 15;
+/// How many ticks apart the client asks again for an unknown splitter side's hints (`bsx`), while
+/// it still doesn't know it.
+const ASK_EVERY: u64 = 30;
 
 /// How many ticks a hint is kept for an item that does not cross in time.
 const HINT_AGE: u64 = 600;
@@ -240,7 +241,7 @@ impl BeltSim {
                 let unit = unit_of(key);
                 for side in 0..2 {
                     self.known.remove(&(unit, side));
-                    self.waiting.remove(&(unit, side));
+                    self.asked.remove(&(unit, side));
                 }
             }
             for item in &lane.items {
@@ -416,6 +417,11 @@ impl BeltSim {
         std::mem::take(&mut self.rereads).into_iter().collect()
     }
 
+    /// Splitter sides to ask for their hints (`bsx`), emptied.
+    pub fn take_hint_asks(&mut self) -> Vec<(u64, u8)> {
+        std::mem::take(&mut self.asks)
+    }
+
     /// Every item, `frac` (0..1) of the way from its previous position to its current one.
     /// Appends to `out`.
     pub fn items(&self, frac: f64, out: &mut Vec<DrawnItem>) {
@@ -508,7 +514,7 @@ impl BeltSim {
             {
                 self.toggle.insert((unit, side), 1 - half);
                 self.known.insert((unit, side));
-                self.waiting.remove(&(unit, side));
+                self.asked.remove(&(unit, side));
             }
         }
         // The read is the game's truth at its tick: the lane's old items are gone from it, and each
@@ -695,17 +701,16 @@ impl BeltSim {
         // A lane splitter has only half 0, so a hint for half 1 is ignored.
         let hinted = self.hinted.get(&front.uid).map(|&(half, _)| half).filter(|&half| !lane_split || half == 0);
         // An alternating side sends nothing across until the game has shown its alternation: the
-        // item waits at the exit, and the reads put it on an output. After `SPLIT_WAIT` ticks with
-        // nothing from the game, the side guesses and goes on as known.
+        // item waits at the exit, and the reads put it on an output. The client asks the bridge for
+        // the side's hints, again every `ASK_EVERY` ticks while it stays unknown.
         let alternates = hinted.is_none() && filter == 0 && out_priority == 0 && !lane_split;
         if alternates && !self.known.contains(&(unit, side)) {
             let now = self.tick.unwrap_or(0);
-            let since = *self.waiting.entry((unit, side)).or_insert(now);
-            if now < since + SPLIT_WAIT {
-                return;
+            if self.asked.get(&(unit, side)).is_none_or(|&at| now >= at + ASK_EVERY) {
+                self.asked.insert((unit, side), now);
+                self.asks.push((unit, side));
             }
-            self.waiting.remove(&(unit, side));
-            self.known.insert((unit, side));
+            return;
         }
         let toggle = self.toggle.get(&(unit, side)).copied().unwrap_or(0);
         let candidates = if let Some(half) = hinted {
@@ -743,6 +748,11 @@ impl BeltSim {
             if !lane_split {
                 self.crossed.insert(front.uid, (unit, side, half, self.tick.unwrap_or(0)));
             }
+        }
+        // A hint sent this item across, so the game has shown the side's alternation.
+        if hinted.is_some() && !lane_split {
+            self.known.insert((unit, side));
+            self.asked.remove(&(unit, side));
         }
     }
 
@@ -2359,18 +2369,39 @@ mod tests {
     }
 
     #[test]
-    fn unknown_alternation_guesses_after_the_wait() {
+    fn unknown_side_asks_for_hints_once_then_again_later() {
         let mut sim = splitter(0);
         feed(&mut sim, 81, 1, 5);
-        let start = sim.tick().unwrap();
-        sim.advance_to(start + 1);
+        // Unit 10, side 0 (lane 81 is line 1 of the splitter's side 0).
+        let first = sim.tick().unwrap();
+        assert_eq!(sim.take_hint_asks(), vec![(10, 0)]);
+        sim.advance_to(first + 1);
+        assert!(sim.take_hint_asks().is_empty());
+        sim.advance_to(first + ASK_EVERY - 1);
+        assert!(sim.take_hint_asks().is_empty());
+        sim.advance_to(first + ASK_EVERY);
+        assert_eq!(sim.take_hint_asks(), vec![(10, 0)]);
+        // Nothing crossed in the meantime: the item still waits at the exit.
         assert_eq!(positions(&sim, 81), vec![0]);
-        sim.advance_to(start + SPLIT_WAIT - 1);
-        assert_eq!(positions(&sim, 81), vec![0], "still waiting just before the wait is over");
-        sim.advance_to(start + SPLIT_WAIT + 1);
+        assert!(uids(&sim, 85).is_empty());
+        assert!(uids(&sim, 87).is_empty());
+    }
+
+    #[test]
+    fn a_hint_makes_the_side_known() {
+        let mut sim = splitter(0);
+        feed(&mut sim, 81, 1, 5);
+        assert_eq!(sim.take_hint_asks(), vec![(10, 0)]);
+        // The game sent item 1 to half 0: the hint lets it cross there.
+        let now = sim.tick().unwrap();
+        sim.hint(10, 0, now, [1, 0]);
+        sim.advance_to(now + 1);
         sim.check_index();
-        assert!(uids(&sim, 81).is_empty());
-        assert_eq!(uids(&sim, 85).len() + uids(&sim, 87).len(), 1);
+        assert_eq!(uids(&sim, 85), vec![1]);
+        // Item 2 crosses without a hint, to the other half, and the side asks for nothing more.
+        feed(&mut sim, 81, 2, 5);
+        assert_eq!(uids(&sim, 87), vec![2]);
+        assert!(sim.take_hint_asks().is_empty());
     }
 
     #[test]

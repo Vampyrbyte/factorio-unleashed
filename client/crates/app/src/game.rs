@@ -495,6 +495,12 @@ impl Game {
             log::debug!("bre: {} lanes to read again", keys.len());
             self.conn.send(Command::Reread { keys });
         }
+        // Splitter sides whose alternation the client doesn't know yet: their hints are asked for.
+        let sides = self.belt_sim.take_hint_asks();
+        if !sides.is_empty() {
+            log::debug!("bsx: {} splitter sides", sides.len());
+            self.conn.send(Command::HintAsks { sides });
+        }
         // The time of day, and how the frame is lit: with the night table's weight once the renderer
         // has the table, else greyed by the darkness.
         let (daytime, darkness) = lighting::sky_now(&self.world, self.daytime);
