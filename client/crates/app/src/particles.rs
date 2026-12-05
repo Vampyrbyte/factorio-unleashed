@@ -110,6 +110,10 @@ pub fn foot_event(prev: Option<u32>, now: u32, count: u32, left: &[f32], right: 
     found
 }
 
+/// How much stronger than its picture a footprint is drawn: the picture is faint (black, at most
+/// 27% opaque) and the game's prints look darker (seen side by side). Ours, not the game's.
+const FOOTPRINT_STRENGTH: f32 = 2.0;
+
 /// A footprint's effect: just the particle (the rest is the effect's defaults).
 pub fn footprint_spawn(particle: &Arc<str>) -> ParticleSpawn {
     ParticleSpawn {
@@ -129,7 +133,7 @@ pub fn footprint_spawn(particle: &Arc<str>) -> ParticleSpawn {
         offsets: vec![],
         offset_deviation: [[0.0; 2]; 2],
         rotate_offsets: false,
-        tint: [1.0; 4],
+        tint: [1.0, 1.0, 1.0, FOOTPRINT_STRENGTH],
         tile_tint: None,
     }
 }
@@ -169,55 +173,79 @@ impl Particles {
         let count = s.repeat_count as u64 + extra;
         let angle = at.orientation * std::f64::consts::TAU;
         let (sin, cos) = angle.sin_cos();
+        // Each kept particle appears at every offset (a car's four wheels), each with its own
+        // deviations; with no offsets, once at the origin.
+        let spots: Vec<[f64; 2]> = if s.offsets.is_empty() {
+            vec![[0.0; 2]]
+        } else {
+            s.offsets.iter().map(|o| [o[0] as f64, o[1] as f64]).collect()
+        };
         for k in 0..count {
             if rnd(k, 0) >= s.probability as f64 {
                 continue;
             }
-            let mut offset = if s.offsets.is_empty() {
-                [0.0; 2]
-            } else {
-                let i = ((rnd(k, 1) * s.offsets.len() as f64) as usize).min(s.offsets.len() - 1);
-                [s.offsets[i][0] as f64, s.offsets[i][1] as f64]
-            };
-            if s.rotate_offsets {
-                offset = [offset[0] * cos - offset[1] * sin, offset[0] * sin + offset[1] * cos];
+            for (j, spot) in spots.iter().enumerate() {
+                // (Each spot's own random numbers: key k for the first spot, as before offsets were
+                // all used, then past every repeat's.)
+                let q = if j == 0 { k } else { count + k * spots.len() as u64 + j as u64 };
+                self.spawn_one(&at, s, look, *spot, q, sin, cos);
             }
-            let [[left, top], [right, bottom]] = s.offset_deviation;
-            offset[0] += left as f64 + rnd(k, 2) * (right - left) as f64;
-            offset[1] += top as f64 + rnd(k, 3) * (bottom - top) as f64;
-            let pos = [at.origin[0] + offset[0], at.origin[1] + offset[1]];
-            let speed = spread(s.speed_from_center, s.speed_from_center_deviation, rnd(k, 4));
-            let (dx, dy) = (pos[0] - at.origin[0], pos[1] - at.origin[1]);
-            let length = dx.hypot(dy);
-            let dir = if length < 1e-6 {
-                let a = rnd(k, 5) * std::f64::consts::TAU;
-                [a.cos(), a.sin()]
-            } else {
-                [dx / length, dy / length]
-            };
-            let m = s.movement_multiplier as f64;
-            let height = spread(s.initial_height, s.initial_height_deviation, rnd(k, 6));
-            let variation = ((rnd(k, 9) * look.variations.len() as f64) as u32).min(look.variations.len() as u32 - 1);
-            let tint = match (s.tile_tint, at.tile_tints) {
-                (Some(i), Some(tints)) => tints[(i as usize).min(1)],
-                _ => s.tint,
-            };
-            self.push(Particle {
-                name: s.particle.clone(),
-                pos,
-                prev_pos: pos,
-                height,
-                prev_height: height,
-                velocity: [dir[0] * speed + at.velocity[0] * m, dir[1] * speed + at.velocity[1] * m],
-                vertical_speed: spread(s.initial_vertical_speed, s.initial_vertical_speed_deviation, rnd(k, 7)),
-                age: 0,
-                variation,
-                frame_speed: spread(s.frame_speed, s.frame_speed_deviation, rnd(k, 8)).max(0.0),
-                tint,
-                on_ground: false,
-                fixed_frame: None,
-            });
         }
+    }
+
+    /// One particle of `s` at `spot` (an offset from `at.origin`, turned when the spawn says),
+    /// with random numbers keyed by `k`.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_one(
+        &mut self,
+        at: &SpawnAt,
+        s: &ParticleSpawn,
+        look: &ParticleLook,
+        spot: [f64; 2],
+        k: u64,
+        sin: f64,
+        cos: f64,
+    ) {
+        let rnd = |k: u64, j: u64| random(at.seed, k, j);
+        let mut offset = spot;
+        if s.rotate_offsets {
+            offset = [offset[0] * cos - offset[1] * sin, offset[0] * sin + offset[1] * cos];
+        }
+        let [[left, top], [right, bottom]] = s.offset_deviation;
+        offset[0] += left as f64 + rnd(k, 2) * (right - left) as f64;
+        offset[1] += top as f64 + rnd(k, 3) * (bottom - top) as f64;
+        let pos = [at.origin[0] + offset[0], at.origin[1] + offset[1]];
+        let speed = spread(s.speed_from_center, s.speed_from_center_deviation, rnd(k, 4));
+        let (dx, dy) = (pos[0] - at.origin[0], pos[1] - at.origin[1]);
+        let length = dx.hypot(dy);
+        let dir = if length < 1e-6 {
+            let a = rnd(k, 5) * std::f64::consts::TAU;
+            [a.cos(), a.sin()]
+        } else {
+            [dx / length, dy / length]
+        };
+        let m = s.movement_multiplier as f64;
+        let height = spread(s.initial_height, s.initial_height_deviation, rnd(k, 6));
+        let variation = ((rnd(k, 9) * look.variations.len() as f64) as u32).min(look.variations.len() as u32 - 1);
+        let tint = match (s.tile_tint, at.tile_tints) {
+            (Some(i), Some(tints)) => tints[(i as usize).min(1)],
+            _ => s.tint,
+        };
+        self.push(Particle {
+            name: s.particle.clone(),
+            pos,
+            prev_pos: pos,
+            height,
+            prev_height: height,
+            velocity: [dir[0] * speed + at.velocity[0] * m, dir[1] * speed + at.velocity[1] * m],
+            vertical_speed: spread(s.initial_vertical_speed, s.initial_vertical_speed_deviation, rnd(k, 7)),
+            age: 0,
+            variation,
+            frame_speed: spread(s.frame_speed, s.frame_speed_deviation, rnd(k, 8)).max(0.0),
+            tint,
+            on_ground: false,
+            fixed_frame: None,
+        });
     }
 
     fn push(&mut self, p: Particle) {
@@ -440,6 +468,32 @@ mod tests {
         p.spawn(a, &looks());
         let d = drawn(&p, 0.0)[0].pos;
         assert!((d[0] - 11.0).abs() < 1e-9 && (d[1] - 20.0).abs() < 1e-9, "{d:?}");
+    }
+
+    #[test]
+    fn a_kept_particle_appears_at_every_offset() {
+        let mut s = spawn();
+        s.offsets = vec![[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]];
+        s.repeat_count = 3;
+        let mut p = Particles::default();
+        p.spawn(at(&s, 1), &looks());
+        let d = drawn(&p, 0.0);
+        assert_eq!(d.len(), 12);
+        for o in &s.offsets {
+            let n = d
+                .iter()
+                .filter(|q| {
+                    (q.pos[0] - 10.0 - o[0] as f64).abs() < 1e-9 && (q.pos[1] - 20.0 - o[1] as f64).abs() < 1e-9
+                })
+                .count();
+            assert_eq!(n, 3, "{o:?}");
+        }
+    }
+
+    #[test]
+    fn footprints_are_drawn_stronger_than_their_picture() {
+        let name: Arc<str> = "print".into();
+        assert_eq!(footprint_spawn(&name).tint, [1.0, 1.0, 1.0, FOOTPRINT_STRENGTH]);
     }
 
     #[test]

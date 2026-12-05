@@ -180,8 +180,10 @@ give the fields and defaults but not the firing rules, so these are **our rules*
 look.py later):
 - A car or tank fires its tile's trigger **once per tick while moving** (speed above 0.005 tiles/tick).
 - Each effect makes `repeat_count` (+ a random 0..=`repeat_count_deviation`) particles, each kept with
-  `probability`; each particle takes **one random offset** from `offsets` (turned by the mover's
-  orientation when `rotate_offsets`), plus a uniform random point of `offset_deviation`.
+  `probability`; each kept particle appears **at every offset** in `offsets` (turned by the mover's
+  orientation when `rotate_offsets`), each with its own uniform random point of `offset_deviation`
+  (changed after the user's look: one random offset made the game's dust look bigger than ours).
+- Footprints are drawn at twice their picture's opacity (ours: the game's look darker).
 - A value with a `_deviation` is uniform in `[v - d, v + d]`.
 - `speed_from_center`: horizontal speed away from the mover's centre, through the particle's offset (a
   random direction when the offset is zero); plus the mover's velocity times `movement_multiplier`.
