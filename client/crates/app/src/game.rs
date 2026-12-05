@@ -33,12 +33,16 @@ enum Reveal {
     /// `since`: when the graphics and the bridge were both ready.
     Waiting {
         since: Option<std::time::Instant>,
+        /// When the bridge's welcome was first seen.
+        connected_at: Option<std::time::Instant>,
     },
     Shown,
 }
 
 /// The longest the first view is held back.
 const REVEAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// The longest the window stays black after the bridge connects, whatever else is ready.
+const REVEAL_GIVE_UP: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Whether the first view can be shown: everything on screen has loaded, or the wait is over.
 /// `waited`: time since the graphics and the bridge were both ready (None: not both ready yet).
@@ -117,7 +121,7 @@ impl Game {
         let conn = Connection::start(bridge_port, binary)?;
         log::info!("listening on 127.0.0.1:{} for the bridge on port {bridge_port}", conn.local_port);
         Ok(Self {
-            reveal: Reveal::Waiting { since: None },
+            reveal: Reveal::Waiting { since: None, connected_at: None },
             conn,
             world: World::default(),
             connected: false,
@@ -174,14 +178,20 @@ impl Game {
 
     /// Whether the world is drawn yet. Until it is, `main.rs` shows black (see `Reveal`).
     pub fn revealed(&mut self, now: std::time::Instant) -> bool {
-        let Reveal::Waiting { since } = self.reveal else { return true };
+        let Reveal::Waiting { since, connected_at } = self.reveal else { return true };
+        // Before the bridge's welcome there's nothing to hold back: the window shows as it is.
+        if !self.connected() {
+            return true;
+        }
+        let connected_at = connected_at.unwrap_or(now);
         let since = match since {
             None if self.connected() && self.graphics_ready() && self.world.tick > 0 => Some(now),
             s => s,
         };
-        self.reveal = Reveal::Waiting { since };
+        self.reveal = Reveal::Waiting { since, connected_at: Some(connected_at) };
         let pending = self.pending_sprites();
-        let waited = since.map(|s| now - s);
+        // The graphics may never load (a broken install): after REVEAL_GIVE_UP the world shows anyway.
+        let waited = if now - connected_at >= REVEAL_GIVE_UP { Some(REVEAL_WAIT) } else { since.map(|s| now - s) };
         if reveal_now(!self.world.chunks.is_empty(), pending, self.terrain_pending(), waited) {
             self.reveal = Reveal::Shown;
             let ms = waited.map_or(0.0, |w| w.as_secs_f64() * 1000.0);

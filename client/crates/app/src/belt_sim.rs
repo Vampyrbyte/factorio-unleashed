@@ -173,6 +173,10 @@ pub struct BeltSim {
 /// 69 (73 on the lane's 128, so 55 in from its back, and 0.285 tile from its exit).
 const SPLIT_ENTRY: i32 = 69;
 
+/// How many ticks after crossing an item read on a splitter's output still tells which output the
+/// game used last (`BeltSim::known`).
+const FRESH_TICKS: i32 = 3;
+
 /// How many ticks a hint is kept for an item that does not cross in time.
 const HINT_AGE: u64 = 600;
 
@@ -486,7 +490,12 @@ impl BeltSim {
             let unit = unit_of(key);
             let side = ((line_of(key) - 5) % 2) as u8;
             let half = ((line_of(key) - 5) / 2) as u8;
-            if !self.known.contains(&(unit, side)) && items.iter().any(|item| !self.on_output_of_unit(item.uid, unit)) {
+            // Only an item near the output's entry crossed just now: one further on (the whole lane is
+            // fresh on the first read after loading) may be older than the other output's newest.
+            let recent = split_entry(0, lane.shape.length) - FRESH_TICKS * lane.shape.step;
+            if !self.known.contains(&(unit, side))
+                && items.iter().any(|item| item.pos >= recent && !self.on_output_of_unit(item.uid, unit))
+            {
                 self.toggle.insert((unit, side), 1 - half);
                 self.known.insert((unit, side));
             }
@@ -2356,6 +2365,17 @@ mod tests {
         sim.check_index();
         feed(&mut sim, 81, 3, 5);
         assert_eq!(uids(&sim, 87), vec![3]);
+    }
+
+    #[test]
+    fn item_far_from_the_entry_does_not_make_the_side_known() {
+        let mut sim = splitter(0);
+        let now = sim.tick().unwrap();
+        // Entry 69, so recent from 69 - 3 x 8 = 45: an item at 20 crossed too long ago to say.
+        sim.set_items(85, now, &[(1, 5, 20, 1)]);
+        sim.check_index();
+        feed(&mut sim, 81, 2, 5);
+        assert_eq!(uids(&sim, 81), vec![2]);
     }
 
     #[test]
