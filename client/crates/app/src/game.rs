@@ -18,7 +18,7 @@ use unleashed_world::{CHUNK_SIZE, EntityProto, PlayerState, World};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::graphics::{BoxKind, Graphics, Placed, SortKey, WireEnds, position_variation, stack_offsets};
 use crate::ground::{NearGround, blocking_ids};
-use crate::hand::{Hand, Slot, count, held_slot};
+use crate::hand::{Hand, Pipette, Slot, count, held_slot};
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
 use crate::lighting::{self, LitLamp};
@@ -640,8 +640,11 @@ impl Game {
             return;
         }
         let Some(hovered) = self.hovered else { return };
-        if let Some((name, dir)) = target_entity(&self.world, &hovered.target) {
-            self.hand.pipette(&name, dir, db, &self.world.main_slots);
+        if let Some((name, dir)) = target_entity(&self.world, &hovered.target)
+            && let Pipette::NoneHeld(item) = self.hand.pipette(&name, dir, db, &self.world.main_slots)
+        {
+            // The game refuses it with an error sound.
+            log::info!("pipette: no {item} in the inventory");
         }
     }
 

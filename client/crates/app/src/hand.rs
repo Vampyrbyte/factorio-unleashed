@@ -33,14 +33,21 @@ impl Hand {
         }
     }
 
-    /// Pipette: the first of `db.placed_by[entity]` the slots hold any of, else its first; facing
-    /// `dir`, unflipped. Nothing changes when no item builds it.
-    pub fn pipette(&mut self, entity: &str, dir: u8, db: &BuildDb, slots: &[Slot]) {
-        let Some(items) = db.placed_by.get(entity) else { return };
-        let Some(item) = items.iter().find(|item| count(slots, item) > 0).or(items.first()) else { return };
+    /// Pipette: the first of `db.placed_by[entity]` the slots hold any of, facing `dir`, unflipped.
+    /// Refused (the hand unchanged) when the slots hold none of them, as the game refuses it, or when
+    /// no item builds it.
+    pub fn pipette(&mut self, entity: &str, dir: u8, db: &BuildDb, slots: &[Slot]) -> Pipette {
+        let Some(first) = db.placed_by.get(entity).and_then(|items| items.first()) else {
+            return Pipette::NothingBuildsIt;
+        };
+        let items = &db.placed_by[entity];
+        let Some(item) = items.iter().find(|item| count(slots, item) > 0) else {
+            return Pipette::NoneHeld(first.clone());
+        };
         self.item = Some(item.clone());
         self.dir = dir;
         self.mirror = false;
+        Pipette::Took
     }
 
     /// Empties the hand. The direction is kept, so the next item faces the same way.
@@ -79,6 +86,17 @@ impl Hand {
     pub fn build_dir(&self, proto: &BuildProto) -> u8 {
         if proto.rotation == 0 { 0 } else { self.dir - self.dir % proto.rotation }
     }
+}
+
+/// What a pipette did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pipette {
+    /// The hand took the item.
+    Took,
+    /// Refused: the inventory holds none of the items that build it (the first of them named).
+    NoneHeld(String),
+    /// Refused: no item builds it (a tree, ore...).
+    NothingBuildsIt,
 }
 
 /// How many of `item` the slots hold.
@@ -223,20 +241,21 @@ mod tests {
     }
 
     #[test]
-    fn pipette_takes_the_held_item_first() {
+    fn pipette_takes_a_held_item_and_refuses_otherwise() {
         let db = db();
         let mut hand = Hand::default();
-        hand.pipette("belt", 8, &db, &[None, slot("belt-item", 5)]);
+        assert_eq!(hand.pipette("belt", 8, &db, &[None, slot("belt-item", 5)]), Pipette::Took);
         assert_eq!(hand.item.as_deref(), Some("belt-item"));
         assert_eq!(hand.dir, 8);
         assert!(!hand.mirror);
 
-        let mut hand = Hand::default();
-        hand.pipette("belt", 8, &db, &[]);
-        assert_eq!(hand.item.as_deref(), Some("belt-a"), "else the first item that builds it");
+        // None in the inventory: refused, the hand as it was.
+        let mut hand = Hand { item: Some("x".into()), dir: 2, mirror: true };
+        assert_eq!(hand.pipette("belt", 8, &db, &[]), Pipette::NoneHeld("belt-a".into()));
+        assert_eq!(hand, Hand { item: Some("x".into()), dir: 2, mirror: true });
 
         let mut hand = Hand { item: Some("x".into()), dir: 2, mirror: true };
-        hand.pipette("tree", 8, &db, &[]);
+        assert_eq!(hand.pipette("tree", 8, &db, &[]), Pipette::NothingBuildsIt);
         assert_eq!(hand, Hand { item: Some("x".into()), dir: 2, mirror: true });
     }
 
