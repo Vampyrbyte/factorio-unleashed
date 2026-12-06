@@ -41,6 +41,12 @@
    },
    "note": "has belts in view (see belts)"
   },
+  "ghosts": {
+   "mae": 9.99,
+   "over8": 69.6,
+   "over32": 11.1,
+   "psnr": 24.3
+  },
   "inserters": {
    "mae": 12.5,
    "over8": 59.4,

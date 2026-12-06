@@ -149,13 +149,24 @@ fn fs_shadow(in: Out) -> @location(0) vec4<f32> {
 }
 
 // Ghosts go into the ghost buffer, which is laid over the frame once (ghost.wgsl): the texel's
-// luminance in the tint's hue, premultiplied. The tint's alpha isn't used: the whole layer's
-// transparency is applied once, so overlapping pieces don't darken each other.
+// luminance, lifted off black, in the tint's hue, premultiplied. The tint's alpha isn't used: the whole
+// layer's transparency is applied once, so overlapping pieces don't darken each other.
+//
+// Measured on the capture scene "ghosts" (2026-12-06; a chest, an inserter and an assembling machine 2
+// as ghosts on grass, against the same real entities and the bare ground, 9466 pixels, fitted in
+// linear light by least squares to the game's screenshot): a ghost pixel is the shade
+// GHOST_LIFT + (1 - GHOST_LIFT) * l (l the texel's luminance), times the game's ghost tint times GHOST_GAIN.
+const GHOST_LIFT: f32 = 0.05;
+// The fitted colour over the decoded ghost tint (147, 168, 255): the game's ghosts push green up and
+// red down further than the tint alone does (a fitted colour of 0.14, 0.76, 1.15 in linear light).
+const GHOST_GAIN: vec3<f32> = vec3<f32>(0.47, 1.93, 1.155);
+
 @fragment
 fn fs_ghost(in: Out) -> @location(0) vec4<f32> {
     let texel = masked_texel(in);
     let l = dot(texel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let colour = l * display_tint(in.tint.rgb);
+    let shade = mix(GHOST_LIFT, 1.0, l);
+    let colour = min(shade * GHOST_GAIN * display_tint(in.tint.rgb), vec3<f32>(1.0));
     return vec4<f32>(colour * texel.a, texel.a);
 }
 
