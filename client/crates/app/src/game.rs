@@ -603,9 +603,11 @@ impl Game {
         })
     }
 
-    /// The character's build data: its prototype's entry in `db`, found by the `character` kind.
+    /// The character's build data: its prototype's entry in `db`, found by the `character` kind. The
+    /// lowest id with that kind, so the same one each time.
     fn character_build<'a>(&self, db: &'a BuildDb) -> Option<&'a BuildProto> {
-        let (_, ep) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
+        let (_, ep) =
+            self.world.entity_protos.iter().filter(|(_, ep)| ep.kind == "character").min_by_key(|(id, _)| **id)?;
         db.entities.get(&ep.name)
     }
 
@@ -642,8 +644,8 @@ impl Game {
             return;
         }
         let Some(hovered) = self.hovered else { return };
-        if let Some((name, dir)) = target_entity(&self.world, hovered.target) {
-            self.hand.pipette(name, dir, db, &self.world.main_slots);
+        if let Some((name, dir)) = target_entity(&self.world, &hovered.target) {
+            self.hand.pipette(&name, dir, db, &self.world.main_slots);
         }
     }
 
@@ -960,8 +962,8 @@ impl Game {
         let (sim_tick, _) = belt_time(ticks);
         // The preview and ghost tints, read before the graphics are borrowed mutably.
         let tints: Option<PreviewTints> = building_of(self.graphics.as_ref()).map(|db| db.tints);
-        // Ghosts in reach, as (prototype, x, y, dir): drawn tinted after the entities.
-        let mut ghosts: Vec<(u32, i64, i64, u8)> = Vec::new();
+        // Ghosts in reach, as (prototype, x, y, dir, belt output): drawn tinted after the entities.
+        let mut ghosts: Vec<(u32, i64, i64, u8, bool)> = Vec::new();
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
         // Decoratives in reach, at their tiles: they are on the ground pass (their render layer).
         if let Some(g) = graphics.as_mut() {
@@ -1099,7 +1101,7 @@ impl Game {
                 for e in &chunk.entities {
                     if let Some(id) = e.ghost {
                         // A ghost is drawn tinted, after the entities (not with its own look).
-                        ghosts.push((id, e.x, e.y, e.dir));
+                        ghosts.push((id, e.x, e.y, e.dir, e.belt_output));
                         continue;
                     }
                     if e.unit != 0 && w.movers.contains_key(&e.unit) {
@@ -1233,9 +1235,9 @@ impl Game {
         }
         // Ghosts: their entity's picture, tinted as ghosts, on their own layers.
         if let (Some(g), Some(tints)) = (graphics.as_mut(), tints) {
-            for &(id, x, y, dir) in &ghosts {
+            for &(id, x, y, dir, belt_output) in &ghosts {
                 let Some(p) = w.entity_protos.get(&id) else { continue };
-                g.place(&tinted(&p.name, x, y, dir, tints.ghost, None), &mut self.sorted);
+                g.place(&tinted(&p.name, &p.kind, x, y, dir, belt_output, tints.ghost, None), &mut self.sorted);
             }
         }
         // Items on the belts, from the belt simulation at this frame's time. They're drawn after the
@@ -1447,7 +1449,12 @@ impl Game {
                 let tint = preview_tint(p.verdict, p.ghost, &tints);
                 let x = (p.pos[0] * FIXED_ONE).round() as i64;
                 let y = (p.pos[1] * FIXED_ONE).round() as i64;
-                g.place(&tinted(&p.entity, x, y, p.dir, tint, Some(RenderLayer::AirObject)), &mut self.sorted);
+                // The preview's kind from the build data. Its belt output is always false: the
+                // preview shows an underground's entrance.
+                let kind = g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).map(|b| b.kind.clone());
+                let kind = kind.unwrap_or_default();
+                let placed = tinted(&p.entity, &kind, x, y, p.dir, false, tint, Some(RenderLayer::AirObject));
+                g.place(&placed, &mut self.sorted);
             }
             if let Some(h) = hovered {
                 // The secondary marks first (boxes from 10, arrows from 200), then the hovered
@@ -1497,18 +1504,12 @@ fn building_of(graphics: Option<&Graphics>) -> Option<&BuildDb> {
     graphics?.db.as_ref().map(|db| &db.building)
 }
 
-/// The entity a hovered target is: its prototype's name and facing. Found in its chunk by unit (or,
-/// for a target with no unit, by prototype and position). A ghost is the entity it stands for.
-fn target_entity(world: &World, t: Target) -> Option<(&str, u8)> {
-    let cx = (t.x as f64 / FIXED_ONE / CHUNK_SIZE as f64).floor() as i32;
-    let cy = (t.y as f64 / FIXED_ONE / CHUNK_SIZE as f64).floor() as i32;
-    let chunk = world.chunks.get(&(cx, cy))?;
-    let e = chunk
-        .entities
-        .iter()
-        .find(|e| if t.unit != 0 { e.unit == t.unit } else { e.proto == t.proto && e.x == t.x && e.y == t.y })?;
+/// The entity a hovered target is: its prototype's name and facing, found by `find_hovered`. A ghost
+/// is the entity it stands for.
+fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
+    let (e, _) = highlight::find_hovered(world, t)?;
     let proto = world.entity_protos.get(&e.ghost.unwrap_or(e.proto))?;
-    Some((proto.name.as_str(), e.dir))
+    Some((proto.name.clone(), e.dir))
 }
 
 /// The `build` command for `p`: the hand's item at the preview's spot (1/256 tile), facing `p.dir`.
@@ -1539,8 +1540,20 @@ fn preview_tint(v: Verdict, ghost: bool, t: &PreviewTints) -> [f32; 4] {
 }
 
 /// A picture drawn tinted (a ghost or the build preview): no belt shape, modules, lights or
-/// machine state, and drawn on `layer` (None: its own layers).
-fn tinted(name: &str, x: i64, y: i64, dir16: u8, tint: [f32; 4], layer: Option<RenderLayer>) -> Placed<'_> {
+/// machine state, and drawn on `layer` (None: its own layers). `kind` is the prototype's kind, which
+/// sets the splitter and underground flags as the entity loop does; `belt_output`: an underground's
+/// output end.
+#[allow(clippy::too_many_arguments)]
+fn tinted<'a>(
+    name: &'a str,
+    kind: &str,
+    x: i64,
+    y: i64,
+    dir16: u8,
+    belt_output: bool,
+    tint: [f32; 4],
+    layer: Option<RenderLayer>,
+) -> Placed<'a> {
     Placed {
         name,
         x,
@@ -1549,9 +1562,9 @@ fn tinted(name: &str, x: i64, y: i64, dir16: u8, tint: [f32; 4], layer: Option<R
         variation: 0,
         tree_colour: None,
         amount: None,
-        belt_output: false,
-        splitter: false,
-        underground: false,
+        belt_output,
+        splitter: kind == "splitter",
+        underground: kind == "underground-belt",
         belt: BeltShape::Straight,
         frame: 0,
         lit: None,
@@ -1742,6 +1755,7 @@ fn decorative_spot(tx: i64, ty: i64) -> (i64, i64, u32) {
 #[cfg(test)]
 mod tests {
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
+    use unleashed_world::{Chunk, Entity};
 
     use super::*;
 
@@ -1946,5 +1960,92 @@ mod tests {
         };
         assert!(mirrored(true));
         assert!(!mirrored(false));
+    }
+
+    /// An entity of prototype `proto` at tile (`x`, `y`) with unit `unit`; `ghost` for a ghost.
+    fn ent(unit: u64, proto: u32, x: f64, y: f64, dir: u8, ghost: Option<u32>) -> Entity {
+        Entity {
+            unit,
+            proto,
+            x: (x * 256.0).round() as i64,
+            y: (y * 256.0).round() as i64,
+            dir,
+            copper: vec![],
+            lamp: None,
+            variation: None,
+            tree_colour: None,
+            belt_output: false,
+            amount: None,
+            ghost,
+        }
+    }
+
+    /// A prototype of `name` and `kind`.
+    fn proto(name: &str, kind: &str) -> EntityProto {
+        EntityProto { name: name.into(), kind: kind.into(), selection: [0.0; 4], map_colour: [0; 3] }
+    }
+
+    /// A target naming `unit`, or a unitless one at prototype `proto` and tile (`x`, `y`).
+    fn target(unit: u64, proto: u32, x: f64, y: f64) -> Target {
+        Target { unit, proto, x: (x * 256.0).round() as i64, y: (y * 256.0).round() as i64 }
+    }
+
+    /// A world with a chest (unit 7) and a ghost of a chest (unit 8) in chunk (0, 0), and a chest
+    /// (unit 9) in chunk (-1, -1).
+    fn chest_world() -> World {
+        let mut w = World::default();
+        w.entity_protos.insert(3, proto("wooden-chest", "container"));
+        w.entity_protos.insert(9, proto("entity-ghost", "entity-ghost"));
+        let chest = ent(7, 3, 12.0, 12.0, 0, None);
+        let ghost = ent(8, 9, 20.0, 12.0, 4, Some(3));
+        w.chunks.insert((0, 0), Chunk { tiles: vec![], entities: vec![chest, ghost] });
+        w.chunks.insert((-1, -1), Chunk { tiles: vec![], entities: vec![ent(9, 3, -10.0, -10.0, 8, None)] });
+        w
+    }
+
+    #[test]
+    fn a_hovered_entity_resolves_to_its_name_and_facing() {
+        let w = chest_world();
+        assert_eq!(target_entity(&w, &target(7, 3, 12.0, 12.0)), Some(("wooden-chest".into(), 0)));
+        assert_eq!(target_entity(&w, &target(9, 3, -10.0, -10.0)), Some(("wooden-chest".into(), 8)));
+        assert_eq!(target_entity(&w, &target(99, 3, 12.0, 12.0)), None);
+    }
+
+    #[test]
+    fn a_ghost_resolves_to_the_entity_it_stands_for_with_its_own_facing() {
+        let w = chest_world();
+        assert_eq!(target_entity(&w, &target(8, 9, 20.0, 12.0)), Some(("wooden-chest".into(), 4)));
+    }
+
+    #[test]
+    fn a_unitless_target_is_found_by_prototype_and_position() {
+        let w = chest_world();
+        assert_eq!(target_entity(&w, &target(0, 3, 12.0, 12.0)), Some(("wooden-chest".into(), 0)));
+        assert_eq!(target_entity(&w, &target(0, 3, 13.0, 12.0)), None);
+    }
+
+    #[test]
+    fn a_tinted_splitter_is_a_splitter_and_not_underground() {
+        let p = tinted("splitter", "splitter", 0, 0, 0, false, [1.0; 4], None);
+        assert!(p.splitter);
+        assert!(!p.underground);
+    }
+
+    #[test]
+    fn a_tinted_underground_keeps_its_output_end() {
+        let p = tinted("underground-belt", "underground-belt", 0, 0, 0, true, [1.0; 4], None);
+        assert!(p.underground);
+        assert!(!p.splitter);
+        assert!(p.belt_output);
+        let input = tinted("underground-belt", "underground-belt", 0, 0, 0, false, [1.0; 4], None);
+        assert!(!input.belt_output);
+    }
+
+    #[test]
+    fn a_tinted_chest_has_no_belt_flags() {
+        let p = tinted("wooden-chest", "container", 0, 0, 0, false, [1.0; 4], None);
+        assert!(!p.splitter);
+        assert!(!p.underground);
+        assert!(!p.belt_output);
     }
 }
