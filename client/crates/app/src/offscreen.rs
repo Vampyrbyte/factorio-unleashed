@@ -70,6 +70,7 @@ pub fn run(req: Request) -> Result<()> {
     game.daytime = req.daytime;
     // Captures compare against the game's own frame of the same tick: movers are drawn at the tick.
     game.glide_movers = false;
+    game.playing = false;
 
     let mut camera = Camera::new();
     camera.centre = req.at;
