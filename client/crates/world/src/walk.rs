@@ -1,0 +1,388 @@
+//! Walking: one tick of a character's movement, and the predicted controlled character.
+//!
+//! The client moves its own character at once from its own keys. The bridge's `me` is the game's
+//! word on where it was; the inputs the game hasn't acted on yet are replayed on top of it.
+
+use std::collections::VecDeque;
+use std::f64::consts::TAU;
+
+use crate::motion::{CORRECTION_TICKS, Pose, SNAP};
+
+/// The most ticks replayed past the game's last word.
+const MAX_REPLAY: u64 = 60;
+/// Latency observations kept.
+const LAG_KEEP: usize = 5;
+/// The latency assumed until one is measured (ticks).
+const DEFAULT_LAG: u64 = 2;
+/// The largest latency taken as an observation (ticks).
+const MAX_LAG: u64 = 30;
+
+/// An axis-aligned box in tiles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub min: [f64; 2],
+    pub max: [f64; 2],
+}
+
+impl Rect {
+    /// Whether the two overlap with some area (touching edges don't).
+    pub fn overlaps(&self, o: &Rect) -> bool {
+        self.min[0] < o.max[0] && o.min[0] < self.max[0] && self.min[1] < o.max[1] && o.min[1] < self.max[1]
+    }
+}
+
+/// What the character walks on and into.
+pub trait Ground {
+    /// Whether the box hits something that blocks a character (a building, a tree, water...).
+    fn blocked(&self, r: &Rect) -> bool;
+    /// The walking speed modifier of the tile at `pos` (1 for most).
+    fn speed_modifier(&self, pos: [f64; 2]) -> f64;
+}
+
+/// The walking character: its speed before the tile's modifier (tiles per tick: the prototype's
+/// `running_speed` times `World::run_factor`) and its collision box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Walker {
+    pub speed: f64,
+    pub collision_box: [[f64; 2]; 2],
+}
+
+/// Snaps a position to the game's 1/256 tile.
+pub fn snap(p: [f64; 2]) -> [f64; 2] {
+    [(p[0] * 256.0).round() / 256.0, (p[1] * 256.0).round() / 256.0]
+}
+
+fn box_at(p: [f64; 2], w: &Walker) -> Rect {
+    Rect {
+        min: [p[0] + w.collision_box[0][0], p[1] + w.collision_box[0][1]],
+        max: [p[0] + w.collision_box[1][0], p[1] + w.collision_box[1][1]],
+    }
+}
+
+/// The character's position after one tick walking in 16-way direction `dir` (None: standing).
+///
+/// Straight on if the way is free, else along each axis in turn (sliding along what it walks into).
+pub fn step(pos: [f64; 2], dir: Option<u8>, w: &Walker, g: &impl Ground) -> [f64; 2] {
+    let Some(dir) = dir else { return pos };
+    if w.speed <= 0.0 {
+        return pos;
+    }
+    let a = dir as f64 / 16.0 * TAU;
+    let k = w.speed * g.speed_modifier(pos);
+    let mut v = [a.sin() * k, -a.cos() * k];
+    for c in &mut v {
+        if c.abs() < 1e-9 {
+            *c = 0.0;
+        }
+    }
+    if g.blocked(&box_at(pos, w)) {
+        return snap([pos[0] + v[0], pos[1] + v[1]]);
+    }
+    let mut tries = vec![[pos[0] + v[0], pos[1] + v[1]]];
+    if v[0] != 0.0 {
+        tries.push([pos[0] + v[0], pos[1]]);
+    }
+    if v[1] != 0.0 {
+        tries.push([pos[0], pos[1] + v[1]]);
+    }
+    for t in tries {
+        let t = snap(t);
+        if !g.blocked(&box_at(t, w)) {
+            return t;
+        }
+    }
+    pos
+}
+
+/// The controlled character, predicted from the client's own input.
+#[derive(Debug, Default)]
+pub struct WalkPredictor {
+    /// Clock tick and direction the client asked for, oldest first.
+    inputs: VecDeque<(u64, Option<u8>)>,
+    /// The game's newest word: tick and position.
+    base: Option<(u64, [f64; 2])>,
+    /// Observed latencies, newest last.
+    lag_obs: VecDeque<u64>,
+    /// The clock tick a walk started from standing, until the game shows walking.
+    walk_asked: Option<u64>,
+    /// A push came in since the last `at`.
+    fresh: bool,
+    /// The difference between the shown position and the replay's, fading out.
+    offset: [f64; 2],
+    /// The time and position last shown.
+    prev: Option<(f64, [f64; 2])>,
+    distance: f64,
+    speed: f64,
+    orientation: f64,
+}
+
+impl WalkPredictor {
+    /// From clock tick `clock_tick` on, the client asks to walk `dir` (None: stand).
+    pub fn set_input(&mut self, clock_tick: u64, dir: Option<u8>) {
+        if let Some(&(_, last)) = self.inputs.back()
+            && last == dir
+        {
+            return;
+        }
+        let standing = self.inputs.back().is_none_or(|&(_, d)| d.is_none());
+        if standing && dir.is_some() {
+            self.walk_asked = Some(clock_tick);
+        }
+        // Ticks never go backwards.
+        let tick = self.inputs.back().map_or(clock_tick, |&(t, _)| t.max(clock_tick));
+        self.inputs.push_back((tick, dir));
+        self.prune();
+    }
+
+    /// The game's word: the character was at `pos` on game tick `tick`, walking or not.
+    pub fn push(&mut self, tick: u64, pos: [f64; 2], walking: bool) {
+        if self.base.is_some_and(|(bt, _)| tick < bt) {
+            return;
+        }
+        self.base = Some((tick, pos));
+        self.fresh = true;
+        if walking
+            && let Some(c0) = self.walk_asked
+            && tick >= c0
+        {
+            self.lag_obs.push_back((tick - c0).min(MAX_LAG));
+            while self.lag_obs.len() > LAG_KEEP {
+                self.lag_obs.pop_front();
+            }
+            self.walk_asked = None;
+        }
+        self.prune();
+    }
+
+    /// Ticks between the client asking and the game acting (measured; 2 until measured).
+    pub fn lag(&self) -> u64 {
+        if self.lag_obs.is_empty() {
+            return DEFAULT_LAG;
+        }
+        let mut v: Vec<u64> = self.lag_obs.iter().copied().collect();
+        v.sort_unstable();
+        v[(v.len() - 1) / 2]
+    }
+
+    /// Drops inputs older than the one in effect at the base.
+    fn prune(&mut self) {
+        let Some((bt, _)) = self.base else { return };
+        let limit = bt as i64 - self.lag() as i64 - 1;
+        while self.inputs.len() >= 2 && self.inputs[1].0 as i64 <= limit {
+            self.inputs.pop_front();
+        }
+    }
+
+    /// The direction asked for at clock tick `c`.
+    fn input_at(&self, c: i64) -> Option<u8> {
+        self.inputs.iter().rev().find(|&&(t, _)| t as i64 <= c).and_then(|&(_, d)| d)
+    }
+
+    /// The positions `n` and `n + 1` ticks after the base, replaying the inputs.
+    fn replay(&self, n: u64, w: &Walker, g: &impl Ground) -> ([f64; 2], [f64; 2]) {
+        let (bt, mut pos) = self.base.expect("replay needs a base");
+        let lag = self.lag() as i64;
+        let n = n.min(MAX_REPLAY);
+        let mut at_n = pos;
+        for i in 1..=(n + 1).min(MAX_REPLAY) {
+            pos = step(pos, self.input_at((bt + i) as i64 - lag), w, g);
+            if i == n {
+                at_n = pos;
+            }
+        }
+        if n >= MAX_REPLAY {
+            at_n = pos;
+        }
+        (at_n, pos)
+    }
+
+    /// The replayed position at time `t`.
+    fn raw(&self, t: f64, w: &Walker, g: &impl Ground) -> Option<[f64; 2]> {
+        let (bt, bpos) = self.base?;
+        let b = bt as f64;
+        if t <= b {
+            return Some(bpos);
+        }
+        let i = (t - b).floor();
+        let f = t - b - i;
+        let (p0, p1) = self.replay(i as u64, w, g);
+        Some([p0[0] + (p1[0] - p0[0]) * f, p0[1] + (p1[1] - p0[1]) * f])
+    }
+
+    /// The pose to show at clock time `t` (ticks). None before the first `push`.
+    pub fn at(&mut self, t: f64, w: &Walker, g: &impl Ground) -> Option<Pose> {
+        let (bt, _) = self.base?;
+        let t = match self.prev {
+            _ if t.is_nan() => self.prev.map_or(bt as f64, |(pt, _)| pt),
+            Some((pt, _)) => t.max(pt),
+            None => t,
+        };
+        if self.fresh {
+            self.fresh = false;
+            if let Some((pt, shown)) = self.prev {
+                let raw = self.raw(pt, w, g)?;
+                let offset = [shown[0] - raw[0], shown[1] - raw[1]];
+                self.offset = if offset[0].hypot(offset[1]) > SNAP { [0.0, 0.0] } else { offset };
+            }
+        }
+        if let Some((pt, _)) = self.prev {
+            let k = (-(t - pt) / CORRECTION_TICKS).exp();
+            self.offset = [self.offset[0] * k, self.offset[1] * k];
+        }
+        let raw = self.raw(t, w, g)?;
+        let pos = [raw[0] + self.offset[0], raw[1] + self.offset[1]];
+        if let Some((pt, shown)) = self.prev {
+            let step = (pos[0] - shown[0]).hypot(pos[1] - shown[1]);
+            if step > SNAP {
+                self.speed = 0.0;
+            } else {
+                self.distance += step;
+                if t > pt {
+                    self.speed = step / (t - pt);
+                }
+            }
+        }
+        if let Some(d) = self.input_at(t.floor() as i64 - self.lag() as i64) {
+            self.orientation = d as f64 / 16.0;
+        }
+        self.prev = Some((t, pos));
+        Some(Pose { pos, orientation: self.orientation, distance: self.distance, speed: self.speed })
+    }
+
+    /// Forgets everything (a new session or character).
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Test {
+        rects: Vec<Rect>,
+        modifier: f64,
+    }
+
+    impl Ground for Test {
+        fn blocked(&self, r: &Rect) -> bool {
+            self.rects.iter().any(|o| o.overlaps(r))
+        }
+        fn speed_modifier(&self, _: [f64; 2]) -> f64 {
+            self.modifier
+        }
+    }
+
+    const W: Walker = Walker { speed: 0.15, collision_box: [[-0.2, -0.2], [0.2, 0.2]] };
+
+    fn open() -> Test {
+        Test { rects: vec![], modifier: 1.0 }
+    }
+
+    fn wall() -> Test {
+        Test { rects: vec![Rect { min: [-10.0, -1.0], max: [10.0, -0.5] }], modifier: 1.0 }
+    }
+
+    #[test]
+    fn steps_north_and_snaps() {
+        assert_eq!(step([0.5, 0.5], Some(0), &W, &open()), [0.5, 90.0 / 256.0]);
+    }
+
+    #[test]
+    fn steps_diagonally() {
+        assert_eq!(step([0.0, 0.0], Some(2), &W, &open()), [27.0 / 256.0, -27.0 / 256.0]);
+    }
+
+    #[test]
+    fn standing_stays() {
+        assert_eq!(step([0.0, 0.0], None, &W, &open()), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn tile_modifier_scales_speed() {
+        let g = Test { rects: vec![], modifier: 1.4 };
+        assert_eq!(step([0.0, 0.0], Some(0), &W, &g), [0.0, -54.0 / 256.0]);
+    }
+
+    #[test]
+    fn slides_along_a_wall() {
+        assert_eq!(step([0.0, -0.25], Some(2), &W, &wall()), [27.0 / 256.0, -0.25]);
+        assert_eq!(step([0.0, -0.25], Some(0), &W, &wall()), [0.0, -0.25]);
+    }
+
+    #[test]
+    fn inside_a_wall_moves_freely() {
+        assert_eq!(step([0.0, -0.75], Some(0), &W, &wall()), [0.0, -230.0 / 256.0]);
+    }
+
+    #[test]
+    fn rect_overlap() {
+        let a = Rect { min: [0.0, 0.0], max: [1.0, 1.0] };
+        let b = Rect { min: [1.0, 0.0], max: [2.0, 1.0] };
+        let c = Rect { min: [0.5, 0.5], max: [2.0, 2.0] };
+        assert!(!a.overlaps(&b));
+        assert!(a.overlaps(&c));
+    }
+
+    fn walking_east() -> WalkPredictor {
+        let mut p = WalkPredictor::default();
+        p.push(100, [0.0, 0.0], false);
+        p.set_input(100, Some(4));
+        p
+    }
+
+    #[test]
+    fn predicts_ahead_of_the_game() {
+        let mut p = walking_east();
+        let g = open();
+        assert_eq!(p.at(105.0, &W, &g).unwrap().pos, [152.0 / 256.0, 0.0]);
+        let q = p.at(105.5, &W, &g).unwrap();
+        assert!((q.pos[0] - 171.0 / 256.0).abs() < 1e-9);
+        assert_eq!(q.orientation, 0.25);
+    }
+
+    #[test]
+    fn nothing_before_a_push() {
+        let mut p = WalkPredictor::default();
+        assert!(p.at(1.0, &W, &open()).is_none());
+    }
+
+    #[test]
+    fn measures_lag() {
+        let mut p = WalkPredictor::default();
+        assert_eq!(p.lag(), 2);
+        p.set_input(10, Some(4));
+        p.push(14, [0.1, 0.0], true);
+        assert_eq!(p.lag(), 4);
+        for (c, seen) in [(20, 26), (30, 33)] {
+            p.set_input(c - 1, None);
+            p.set_input(c, Some(4));
+            p.push(seen, [0.0, 0.0], true);
+        }
+        assert_eq!(p.lag(), 4);
+    }
+
+    #[test]
+    fn corrections_blend_in() {
+        let mut p = walking_east();
+        let g = open();
+        let before = p.at(105.0, &W, &g).unwrap().pos;
+        p.push(104, [0.5, 0.0], true);
+        assert_eq!(p.lag(), 4);
+        let after = p.at(105.0, &W, &g).unwrap().pos;
+        assert_eq!(before, after);
+        let late = p.at(125.0, &W, &g).unwrap().pos;
+        let raw = p.raw(125.0, &W, &g).unwrap();
+        assert!((late[0] - raw[0]).abs() < 0.01);
+    }
+
+    #[test]
+    fn big_corrections_snap() {
+        let mut p = walking_east();
+        let g = open();
+        p.at(105.0, &W, &g).unwrap();
+        p.push(105, [5.0, 0.0], true);
+        let pos = p.at(105.0, &W, &g).unwrap().pos;
+        assert!((pos[0] - 5.0).abs() < 1e-9);
+    }
+}

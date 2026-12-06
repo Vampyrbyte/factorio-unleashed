@@ -4,6 +4,7 @@
 //! the latest message. No prediction (PLAN.md, "Presentation first").
 
 pub mod motion;
+pub mod walk;
 
 use std::collections::{HashMap, HashSet};
 
