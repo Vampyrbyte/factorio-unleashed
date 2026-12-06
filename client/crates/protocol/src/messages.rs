@@ -108,7 +108,8 @@ pub struct EntityRecord {
 }
 
 impl EntityRecord {
-    fn parse(v: &Value) -> Option<Self> {
+    /// One record from its JSON array, or `None` when a field is missing or not a number.
+    pub(crate) fn parse(v: &Value) -> Option<Self> {
         let a = v.as_array()?;
         Some(Self {
             unit: a.first()?.as_u64()?,
@@ -119,6 +120,16 @@ impl EntityRecord {
             extra: a.get(5).cloned(),
         })
     }
+}
+
+/// Which entity a `del` or `mnd` names: unit number (0 for trees, rocks, resources...), prototype id
+/// and position (1/256 tile).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EntityRef {
+    pub unit: u64,
+    pub proto: u32,
+    pub x: i64,
+    pub y: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -470,6 +481,17 @@ pub enum ServerMsg {
     Ready,
     Chunk(ChunkMsg),
     Ents(EntsMsg),
+    /// `add`: a new entity.
+    Added(EntityRecord),
+    /// `upd`: an entity changed (turned, rewired, repainted...): its whole record again.
+    Updated(EntityRecord),
+    /// `del`: an entity went.
+    Removed(EntityRef),
+    /// `mnd`: the character's hand mining finished; `gone` when the entity went with it.
+    Mined {
+        target: EntityRef,
+        gone: bool,
+    },
     Me(Me),
     /// `cinfo`: the character tab (speed multipliers, reach).
     CharInfo(CharInfo),
@@ -553,6 +575,15 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                     entities: records.iter().filter_map(EntityRecord::parse).collect(),
                 })
             }
+            "add" | "upd" => {
+                let r = v.get("e").and_then(EntityRecord::parse).with_context(|| format!("{t}: no `e`"))?;
+                if t == "add" { ServerMsg::Added(r) } else { ServerMsg::Updated(r) }
+            }
+            "del" => ServerMsg::Removed(entity_ref(&v)?),
+            "mnd" => {
+                let target = entity_ref(&v)?;
+                ServerMsg::Mined { target, gone: v.get("g").and_then(Value::as_i64) == Some(1) }
+            }
             "me" => ServerMsg::Me(serde_json::from_value(v)?),
             "cinfo" => ServerMsg::CharInfo(serde_json::from_value(v)?),
             "mv" => {
@@ -603,6 +634,18 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
     };
     let msg = typed(v).with_context(|| format!("decoding `{t}`"))?;
     Ok(Envelope { received: std::time::Instant::now(), tick, r, msg })
+}
+
+/// The entity a `del` or `mnd` names: `u` and `p` (0 when absent), `x` and `y` required.
+fn entity_ref(v: &Value) -> Result<EntityRef> {
+    let int = |k: &str| v.get(k).and_then(Value::as_i64);
+    let coord = |k: &str| int(k).with_context(|| format!("no `{k}`"));
+    Ok(EntityRef {
+        unit: int("u").unwrap_or(0) as u64,
+        proto: int("p").unwrap_or(0) as u32,
+        x: coord("x")?,
+        y: coord("y")?,
+    })
 }
 
 /// The array at `k`, or an empty slice when it's missing.
@@ -1017,5 +1060,42 @@ mod tests {
         assert_eq!(period(r#"{"t":"mv","k":9,"part":1,"parts":1,"p":6,"l":[]}"#), 6);
         assert_eq!(period(r#"{"t":"mv","k":9,"part":1,"parts":1,"l":[]}"#), 2);
         assert_eq!(period(r#"{"t":"mv","k":9,"part":1,"parts":1,"p":0,"l":[]}"#), 2);
+    }
+
+    #[test]
+    fn del_and_mnd_name_their_entity() {
+        let env = parse_line(r#"{"t":"del","u":7,"p":3,"x":256,"y":-128}"#).unwrap();
+        assert!(matches!(env.msg, ServerMsg::Removed(r) if r == EntityRef { unit: 7, proto: 3, x: 256, y: -128 }));
+        let env = parse_line(r#"{"t":"mnd","u":0,"p":4,"x":512,"y":512,"g":1,"l":[]}"#).unwrap();
+        let want = EntityRef { unit: 0, proto: 4, x: 512, y: 512 };
+        assert!(matches!(env.msg, ServerMsg::Mined { target, gone: true } if target == want));
+        let env = parse_line(r#"{"t":"mnd","u":7,"p":3,"x":256,"y":-128,"g":0}"#).unwrap();
+        assert!(matches!(env.msg, ServerMsg::Mined { gone: false, .. }));
+        let env = parse_line(r#"{"t":"mnd","u":7,"p":3,"x":256,"y":-128}"#).unwrap();
+        assert!(matches!(env.msg, ServerMsg::Mined { gone: false, .. }));
+    }
+
+    #[test]
+    fn del_without_u_or_p_defaults_to_zero_and_without_x_is_an_error() {
+        let env = parse_line(r#"{"t":"del","x":1,"y":2}"#).unwrap();
+        assert!(matches!(env.msg, ServerMsg::Removed(r) if r == EntityRef { unit: 0, proto: 0, x: 1, y: 2 }));
+        assert!(parse_line(r#"{"t":"del","u":7,"p":3,"y":2}"#).is_err());
+        assert!(parse_line(r#"{"t":"mnd","u":7,"p":3,"x":1}"#).is_err());
+    }
+
+    #[test]
+    fn add_and_upd_carry_one_entity_record() {
+        let env = parse_line(r#"{"t":"add","e":[9,3,256,256,4]}"#).unwrap();
+        let ServerMsg::Added(r) = env.msg else { panic!("not add: {:?}", env.msg) };
+        assert_eq!((r.unit, r.proto, r.x, r.y, r.dir), (9, 3, 256, 256, 4));
+        let env = parse_line(r#"{"t":"upd","e":[9,3,256,256,8,{"w":[5]}]}"#).unwrap();
+        let ServerMsg::Updated(r) = env.msg else { panic!("not upd: {:?}", env.msg) };
+        assert_eq!((r.dir, r.extra.is_some()), (8, true));
+    }
+
+    #[test]
+    fn add_and_upd_without_an_entity_are_errors() {
+        assert!(parse_line(r#"{"t":"upd"}"#).is_err());
+        assert!(parse_line(r#"{"t":"add","e":[9,3]}"#).is_err());
     }
 }
