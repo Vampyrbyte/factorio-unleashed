@@ -591,6 +591,11 @@ impl Game {
         };
         let reach = if ghost { None } else { Some(self.world.build_reach()) };
         let verdict = placement::check(&self.world, db, entity, proto, pos, dir, builder.as_ref(), reach);
+        let blocked = if verdict == Verdict::Blocked {
+            placement::blocked_tiles(&self.world, db, entity, proto, pos, dir, builder.as_ref())
+        } else {
+            Vec::new()
+        };
         Some(Preview {
             item: item.to_string(),
             entity: entity.to_string(),
@@ -599,6 +604,7 @@ impl Game {
             size: proto.turned_size(dir),
             verdict,
             ghost,
+            blocked,
         })
     }
 
@@ -1898,7 +1904,16 @@ mod tests {
 
     /// A preview of `entity` at `pos` facing `dir`, not a ghost, buildable.
     fn preview(item: &str, entity: &str, pos: [f64; 2], dir: u8, ghost: bool) -> Preview {
-        Preview { item: item.into(), entity: entity.into(), pos, dir, size: [1, 1], verdict: Verdict::Buildable, ghost }
+        Preview {
+            item: item.into(),
+            entity: entity.into(),
+            pos,
+            dir,
+            size: [1, 1],
+            verdict: Verdict::Buildable,
+            ghost,
+            blocked: vec![],
+        }
     }
 
     #[test]

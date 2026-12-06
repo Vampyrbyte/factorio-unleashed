@@ -5,7 +5,7 @@
 //! bridge sent, and the character. It follows the game's rules as far as the client can see them;
 //! planet conditions and cliffs aren't checked (the bridge refuses those with a message).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use unleashed_assets::CollisionDb;
 use unleashed_assets::building::{BuildDb, BuildProto};
@@ -46,6 +46,8 @@ pub struct Preview {
     pub verdict: Verdict,
     /// Built as a ghost: Shift held, or none of the item left.
     pub ghost: bool,
+    /// The blocked tiles (`blocked_tiles`), for the collision marks; empty unless Blocked.
+    pub blocked: Vec<[i64; 2]>,
 }
 
 /// Whether `proto` (named `name`) can go at `pos` (tiles, already snapped) facing `dir`.
@@ -63,9 +65,8 @@ pub fn check(
     reach: Option<f64>,
 ) -> Verdict {
     let ours = placed_box(proto.collision_box, dir, pos);
-    let blocked = entities_block(world, db, name, proto, pos, dir, &ours)
-        || me.is_some_and(|m| character_blocks(m, proto, &ours))
-        || tiles_block(world, db, proto, pos, dir, &ours);
+    let blocked = !obstacles(world, db, name, proto, pos, dir, me, &ours).is_empty()
+        || !tile_failures(world, db, proto, pos, dir, &ours).is_empty();
     if blocked {
         return Verdict::Blocked;
     }
@@ -76,6 +77,29 @@ pub fn check(
         }
     }
     Verdict::Buildable
+}
+
+/// The tiles (x, y) under the entity's collision box (turned, at `pos`) where something blocks it:
+/// a tile whose square overlaps an obstacle's box within our box, a tile whose layers collide with
+/// ours (no rules), or a tile failing a rule (rule areas' tiles, even outside our box). Sorted, no
+/// repeats. Empty when `check` would find nothing blocking.
+#[allow(clippy::too_many_arguments)]
+pub fn blocked_tiles(
+    world: &World,
+    db: &BuildDb,
+    name: &str,
+    proto: &BuildProto,
+    pos: [f64; 2],
+    dir: u8,
+    me: Option<&Builder>,
+) -> Vec<[i64; 2]> {
+    let ours = placed_box(proto.collision_box, dir, pos);
+    let mut tiles = BTreeSet::new();
+    for b in obstacles(world, db, name, proto, pos, dir, me, &ours) {
+        tiles.extend(tiles_in(&b).filter(|&(x, y)| tile_overlaps(&ours, x, y)));
+    }
+    tiles.extend(tile_failures(world, db, proto, pos, dir, &ours));
+    tiles.into_iter().map(|(x, y)| [x, y]).collect()
 }
 
 /// Whether two masks collide: false when either is `tiles_only`, or both are the same prototype
@@ -109,10 +133,28 @@ fn replaces(proto: &BuildProto, dir: u8, other: &BuildProto, other_dir: u8) -> b
         && proto.turned_size(dir) == other.turned_size(other_dir)
 }
 
-/// Whether a static entity in the chunks round the box is in the way. Ghosts, entities the data
-/// doesn't know and entities whose masks don't collide are skipped. An entity exactly at our
-/// spot is replaced (not blocking) when it has our name or can be fast-replaced by us.
-fn entities_block(
+/// The boxes that are in the way of `ours`: the static entities and the character that overlap it
+/// by the mask rules. Ghosts, entities the data doesn't know and entities whose masks don't collide
+/// are skipped. An entity exactly at our spot is replaced (not an obstacle) when it has our name or
+/// can be fast-replaced by us.
+#[allow(clippy::too_many_arguments)]
+fn obstacles(
+    world: &World,
+    db: &BuildDb,
+    name: &str,
+    proto: &BuildProto,
+    pos: [f64; 2],
+    dir: u8,
+    me: Option<&Builder>,
+    ours: &Rect,
+) -> Vec<Rect> {
+    let mut out = entity_obstacles(world, db, name, proto, pos, dir, ours);
+    out.extend(me.filter(|m| masks_collide(proto, m.proto, false)).map(character_box).filter(|b| b.overlaps(ours)));
+    out
+}
+
+/// The boxes of the static entities in the chunks round `ours` that are in the way (see `obstacles`).
+fn entity_obstacles(
     world: &World,
     db: &BuildDb,
     name: &str,
@@ -120,7 +162,8 @@ fn entities_block(
     pos: [f64; 2],
     dir: u8,
     ours: &Rect,
-) -> bool {
+) -> Vec<Rect> {
+    let mut out = Vec::new();
     let size = CHUNK_SIZE as f64;
     let lo = [(ours.min[0] / size).floor() as i32 - 1, (ours.min[1] / size).floor() as i32 - 1];
     let hi = [(ours.max[0] / size).floor() as i32 + 1, (ours.max[1] / size).floor() as i32 + 1];
@@ -147,19 +190,17 @@ fn entities_block(
                 if at_spot && (same || replaces(proto, dir, theirs, e.dir)) {
                     continue;
                 }
-                return true;
+                out.push(b);
             }
         }
     }
-    false
+    out
 }
 
-/// Whether the character's own box (not turned) is in the way.
-fn character_blocks(me: &Builder, proto: &BuildProto, ours: &Rect) -> bool {
+/// The character's own box (not turned), at its position.
+fn character_box(me: &Builder) -> Rect {
     let b = me.proto.collision_box;
-    let there =
-        Rect { min: [b[0][0] + me.pos[0], b[0][1] + me.pos[1]], max: [b[1][0] + me.pos[0], b[1][1] + me.pos[1]] };
-    masks_collide(proto, me.proto, false) && there.overlaps(ours)
+    Rect { min: [b[0][0] + me.pos[0], b[0][1] + me.pos[1]], max: [b[1][0] + me.pos[0], b[1][1] + me.pos[1]] }
 }
 
 /// The tiles a rectangle overlaps (touching an edge doesn't count), as `(x, y)` tile corners.
@@ -176,26 +217,42 @@ fn tile_layers(world: &World, db: &BuildDb, x: i64, y: i64) -> Option<HashSet<St
     Some(world.tile_protos.get(&id).and_then(|t| db.tile_layers.get(&t.name)).cloned().unwrap_or_default())
 }
 
-/// Whether the tiles under the building stop it. With tile rules, only the tiles under a rule's
+/// Whether a tile (x, y) overlaps the rectangle `r` (touching an edge doesn't count).
+fn tile_overlaps(r: &Rect, x: i64, y: i64) -> bool {
+    Rect { min: [x as f64, y as f64], max: [x as f64 + 1.0, y as f64 + 1.0] }.overlaps(r)
+}
+
+/// The tiles, as `(x, y)`, that stop the building. With tile rules, only the tiles under a rule's
 /// area count, against that rule. Without rules, each tile under the box must not share a layer
 /// with the building's mask. A tile the world hasn't got blocks.
-fn tiles_block(world: &World, db: &BuildDb, proto: &BuildProto, pos: [f64; 2], dir: u8, ours: &Rect) -> bool {
+fn tile_failures(
+    world: &World,
+    db: &BuildDb,
+    proto: &BuildProto,
+    pos: [f64; 2],
+    dir: u8,
+    ours: &Rect,
+) -> Vec<(i64, i64)> {
     if proto.tile_rules.is_empty() {
-        return tiles_in(ours).any(|(x, y)| match tile_layers(world, db, x, y) {
-            None => true,
-            Some(layers) => shares(&layers, &proto.layers),
-        });
+        return tiles_in(ours)
+            .filter(|&(x, y)| match tile_layers(world, db, x, y) {
+                None => true,
+                Some(layers) => shares(&layers, &proto.layers),
+            })
+            .collect();
     }
-    proto.tile_rules.iter().any(|rule| {
+    let mut out = Vec::new();
+    for rule in &proto.tile_rules {
         let [[x1, y1], [x2, y2]] = CollisionDb::turned(rule.area, dir);
         let area = Rect { min: [x1 + pos[0], y1 + pos[1]], max: [x2 + pos[0], y2 + pos[1]] };
-        tiles_in(&area).any(|(x, y)| match tile_layers(world, db, x, y) {
+        out.extend(tiles_in(&area).filter(|&(x, y)| match tile_layers(world, db, x, y) {
             None => true,
             Some(layers) => {
                 (!rule.required.is_empty() && !shares(&layers, &rule.required)) || shares(&layers, &rule.colliding)
             }
-        })
-    })
+        }));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -579,5 +636,71 @@ mod tests {
         assert_eq!(check(&w, &db, "pump", pump, [10.5, 7.5], 8, None, None), Verdict::Buildable);
         // At 10.5, 6.5 the second rule covers y 7.5..8.5, which includes grass in row 7. Blocked.
         assert_eq!(check(&w, &db, "pump", pump, [10.5, 6.5], 8, None, None), Verdict::Blocked);
+    }
+
+    #[test]
+    fn a_chest_under_an_assembler_blocks_one_tile() {
+        let mut w = world();
+        let mut db = db();
+        edge_fixtures(&mut w, &mut db);
+        place(&mut w, entity(20, 5.5, 5.5, 0));
+        // The assembler at 6.5 spans 5.1..7.9; the chest spans 5.15..5.85, all in tile (5, 5).
+        let assembler = &db.entities["assembler"];
+        assert_eq!(check(&w, &db, "assembler", assembler, [6.5, 6.5], 0, None, None), Verdict::Blocked);
+        assert_eq!(blocked_tiles(&w, &db, "assembler", assembler, [6.5, 6.5], 0, None), vec![[5, 5]]);
+    }
+
+    #[test]
+    fn a_belt_on_water_blocks_its_one_water_tile() {
+        let w = world();
+        let db = db();
+        assert_eq!(blocked_tiles(&w, &db, "belt", &db.entities["belt"], [10.5, 10.5], 0, None), vec![[10, 10]]);
+    }
+
+    #[test]
+    fn a_pump_without_water_ahead_lists_its_rule_tiles_outside_its_box() {
+        let w = world();
+        let db = db();
+        // Rule 1 (tile (5, 5)) passes: grass and no water. Rule 2 is x 4.5..6.5, y 3.5..4.5 at 5.5,
+        // so tiles x 4..6 and y 3..4, all grass: all six fail. The pump's own box (x 4.9..6.1,
+        // y 4.45..5.8) doesn't reach row 3, so these tiles are outside it.
+        let pump = &db.entities["pump"];
+        assert_eq!(
+            blocked_tiles(&w, &db, "pump", pump, [5.5, 5.5], 0, None),
+            vec![[4, 3], [4, 4], [5, 3], [5, 4], [6, 3], [6, 4]]
+        );
+    }
+
+    #[test]
+    fn a_buildable_spot_has_no_blocked_tiles() {
+        let w = world();
+        let db = db();
+        assert!(blocked_tiles(&w, &db, "chest", &db.entities["chest"], [2.5, 2.5], 0, None).is_empty());
+        assert!(blocked_tiles(&w, &db, "pump", &db.entities["pump"], [10.5, 12.5], 0, None).is_empty());
+    }
+
+    #[test]
+    fn a_ghost_and_a_replaced_belt_block_no_tiles() {
+        let mut w = world();
+        let mut g = entity(27, 5.5, 5.5, 0);
+        g.ghost = Some(20);
+        place(&mut w, g);
+        let db = db();
+        // A ghost is no obstacle.
+        assert!(blocked_tiles(&w, &db, "chest", &db.entities["chest"], [5.5, 5.5], 0, None).is_empty());
+        // A belt at the exact spot is replaced by a belt.
+        let mut w = world();
+        place(&mut w, entity(21, 5.5, 5.5, 0));
+        assert!(blocked_tiles(&w, &db, "belt", &db.entities["belt"], [5.5, 5.5], 4, None).is_empty());
+    }
+
+    #[test]
+    fn the_character_blocks_the_tile_under_its_box() {
+        let w = world();
+        let db = db();
+        let me = Builder { pos: [5.5, 5.5], proto: &db.entities["character"] };
+        // The character's box (x 5.3..5.7) is in tile (5, 5); a box at 5.5 sits on it too.
+        assert_eq!(blocked_tiles(&w, &db, "box", &db.entities["box"], [5.5, 5.5], 0, Some(&me)), vec![[5, 5]]);
+        assert!(blocked_tiles(&w, &db, "box", &db.entities["box"], [7.5, 5.5], 0, Some(&me)).is_empty());
     }
 }
