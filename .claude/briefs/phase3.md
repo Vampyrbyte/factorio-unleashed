@@ -898,3 +898,316 @@ Acceptance (unit tests in `control.rs`):
 - Mine held with target A at t0: [Mine{A}]; target B at t0+50 ms: [Mine{B}]; released: [MineStop];
   then []. Pick held: [Pickup] at once, again after 150 ms, [PickupStop] on release.
 Then `cargo run --release -- --offline --exit-after 2` and `--spectate --offline --exit-after 2` run.
+
+# Play test fixes (from look.py, 2026-12-06)
+
+The user's play test: `play-water` passed; `play-walk` and `play-hands` failed. Fixed before wave
+3. **Order:** EC1, RS1, SH1 and SH2 in parallel (different files); SH3 once SH1 and SH2 are merged.
+
+## EC1: Entity changes: `add`, `upd`, `del`, `mnd`
+
+Goal: the client's world takes in the bridge's entity changes at once, so a mined, built or
+rotated entity changes in the client when it changes in the game, not when its chunk is sent again.
+
+Context: `client/crates/protocol/src/messages.rs` (`ServerMsg`, `parse_value`, `EntityRecord::parse`
+(private: make it `pub(crate)`), `EntsMsg`), `client/crates/world/src/lib.rs` (`World::apply`,
+`World::ents`, `Entity::from(&EntityRecord)`, the tests at the bottom). The bridge's PROTOCOL.md
+(`/home/jim/repos/Unleashed-Bridge/docs/PROTOCOL.md`, lines 329-331): `add` / `upd` carry `e`, one
+entity record (the same array as in `ents`); `del` carries `u`, `p`, `x`, `y` (x, y fixed point,
+1/256 tile); `mnd` carries the same `u`, `p`, `x`, `y` plus `g` (1: the entity is gone, 0: still
+there) and other fields the client doesn't use yet. An entity belongs to the chunk holding its
+centre: `(x.div_euclid(32 * 256), y.div_euclid(32 * 256))` on the fixed-point position (that is how
+the bridge sorts `ents`).
+
+Files: `client/crates/protocol/src/messages.rs`, `client/crates/world/src/lib.rs`.
+
+Interfaces:
+```rust
+// protocol/src/messages.rs
+/// Which entity a `del` or `mnd` names: unit number (0 for trees, rocks, resources...), prototype id
+/// and position (1/256 tile).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EntityRef { pub unit: u64, pub proto: u32, pub x: i64, pub y: i64 }
+// New ServerMsg variants:
+    /// `add`: a new entity.
+    Added(EntityRecord),
+    /// `upd`: an entity changed (turned, rewired, repainted...): its whole record again.
+    Updated(EntityRecord),
+    /// `del`: an entity went.
+    Removed(EntityRef),
+    /// `mnd`: the character's hand mining finished; `gone` when the entity went with it.
+    Mined { target: EntityRef, gone: bool },
+
+// world/src/lib.rs, impl World (private helpers):
+/// The chunk holding fixed-point position (x, y).
+fn chunk_of(x: i64, y: i64) -> (i32, i32);
+/// Removes the entity `r` names from its chunk: the one with r's unit when r.unit != 0, else the
+/// one with r's proto, x and y. True if one was removed.
+fn remove_entity(&mut self, r: &EntityRef) -> bool;
+/// Puts the record's entity in its chunk, replacing the one it names (as remove_entity) if there.
+fn put_entity(&mut self, r: &EntityRecord);
+```
+
+Steps:
+1. `parse_value`: `"add"` and `"upd"`: the `e` field through `EntityRecord::parse` (error "add: no
+   `e`" / "upd: no `e`" when missing or unparsable). `"del"`: `u`, `p`, `x`, `y` (u, p default 0 when
+   absent; x, y required, error when missing). `"mnd"`: the same, and `gone = g == 1` (absent: false).
+2. `World::apply`: `Added(r) | Updated(r) => self.put_entity(r)`, `Removed(r) => { self.remove_entity(r); }`,
+   `Mined { target, gone: true } => { self.remove_entity(target); }`, `Mined { gone: false, .. } => {}`.
+   Remove the new variants from nothing else; the catch-all arm for `Other` stays.
+3. `put_entity`: only into a chunk the world has (`self.chunks.get_mut`): a change to a chunk the
+   client doesn't hold is dropped (its snapshot will have it). Remove the same entity first, so an
+   `add` repeated after a resend doesn't double it. If the entity's prototype is a lamp
+   (`entity_protos[proto].kind == "lamp"`), forget its `states`, `lamp_colours`, `always_on`
+   entries, as `ents` does.
+4. `remove_entity` also removes the unit (when not 0) from `states`, `lamp_colours`, `always_on`,
+   `speeds`, `statuses` and `modules`.
+5. A `del` that names nothing the world has is not an error (the `mnd` before it took it).
+
+Out of scope: the items flying to the character on `mnd`, ground items (`gi`), `tiles` messages,
+anything in `client/crates/app`.
+
+Acceptance (tests in `world/src/lib.rs` and `messages.rs`):
+- `parse_line(r#"{"t":"del","u":7,"p":3,"x":256,"y":-128}"#)` is `Removed(EntityRef { unit: 7,
+  proto: 3, x: 256, y: -128 })`; `{"t":"mnd","u":0,"p":4,"x":512,"y":512,"g":1,"l":[]}` is `Mined {
+  target: EntityRef { unit: 0, proto: 4, x: 512, y: 512 }, gone: true }`; `{"t":"add","e":[9,3,256,256,4]}`
+  is `Added` with unit 9, dir 4; `{"t":"upd"}` is an error.
+- A world with chunk (0, 0) holding entity unit 9 (proto 3 at 256, 256, dir 0) and a tree (unit 0,
+  proto 4 at 512, 512): `upd` of unit 9 with dir 4 leaves one entity of unit 9, with dir 4;
+  `Mined { tree, gone: true }` removes the tree; `Mined { gone: false }` of unit 9 keeps it; `del` of
+  unit 9 empties the chunk; a second `del` of it changes nothing.
+- `add` at x = -1 (fixed) goes to chunk (-1, 0) when the world has it, and is dropped when it hasn't.
+- `add` twice of the same unit leaves one.
+- Removing unit 9 drops `states[9]` and `statuses[9]`.
+
+## RS1: Running on the spot
+
+Goal: the predicted character runs on the spot (running legs, its speed) while a move key is held
+against something that blocks it, as the game's does; today it stands.
+
+Context: `client/crates/world/src/walk.rs` (`WalkPredictor::at`, `input_at`, `lag`, `step`, the
+tests: `W`, `wall()`, `walking_east()`), `client/crates/app/src/movers.rs` (`mover_look`: a
+character runs when `Pose::speed > MOVING` (0.01), its frame from `Pose::distance`).
+
+Files: `client/crates/world/src/walk.rs`.
+
+Interfaces: none new. `WalkPredictor::at` changes as below.
+
+Steps:
+1. In `at`, once `pos` is known and `prev` is `Some((pt, shown))` with `t > pt`: `asking =
+   self.input_at(t.floor() as i64 - self.lag() as i64).is_some() && w.speed > 0.0`.
+2. When the step is a snap (`step > SNAP`), unchanged (speed 0, no distance).
+3. Else, when `asking`: `k = w.speed * g.speed_modifier(pos)`; `run = k * (t - pt)`; `distance +=
+   step.max(run)`; `speed = (step / (t - pt)).max(k)`. So blocked or sliding, the legs go at the
+   walking speed; a fast correction still counts in full.
+4. Else (not asking), as now.
+
+Out of scope: the character drawn from `me` without prediction (spectating, `--no-glide`), other
+movers.
+
+Acceptance (tests in `walk.rs`):
+- Against the wall: `push(100, [0.0, -0.25], true)`, `set_input(100, Some(0))`; `a = at(110.0)`,
+  `b = at(111.0)` (W, `wall()`): `a.pos == b.pos == [0.0, -0.25]`, `b.distance - a.distance` within
+  1e-9 of 0.15, `b.speed` within 1e-9 of 0.15.
+- Standing: `push(100, [0.0, 0.0], false)`, no input; `at(110.0)`, `at(111.0)` on `open()`: speed 0,
+  distance 0.
+- Walking free (`walking_east()`, `open()`): `at(105.0)`, `at(106.0)`: the distance grows by the
+  position's change (0.15 within 1/256) and `predicts_ahead_of_the_game` still passes.
+
+## SH1: The pictures and facts for secondary highlights
+
+Goal: the graphics database has the blue (electricity) cursor box, the inserter indication
+arrow and line, and which entities use electricity and how far each pole's power reaches.
+
+Context: `client/crates/assets/src/cursor.rs` (`CursorBox::from_dump` reads
+`utility-sprites.default.cursor_box.regular`), `client/crates/assets/src/lib.rs` (`GraphicsDb`,
+`from_dump`: `db.cursor_box = ...`), `client/crates/assets/src/graphics.rs` (`single_layer`,
+`Layer`). The dump (`~/.cache/factorio-unleashed/dumps/*/data-raw-dump.json`) is
+`{type: {name: prototype}}`. `cursor_box.electricity` has the same shape as `regular` (a whole-box
+entry and corners). `utility-sprites.default.indication_arrow` and `indication_line` are single
+sprites (`{"filename": "__core__/graphics/arrows/indication-arrow.png", "width": 64, "height": 64,
+"scale": 0.5, ...}`). An electric pole prototype has `supply_area_distance` (small pole 2.5); an
+entity powered by electricity has `energy_source.type == "electric"` (a burner inserter's is
+"burner").
+
+Files: `client/crates/assets/src/cursor.rs`, `client/crates/assets/src/power.rs` (new),
+`client/crates/assets/src/lib.rs`.
+
+Interfaces:
+```rust
+// cursor.rs
+impl CursorBox {
+    /// From `utility-sprites.default.cursor_box.<kind>` ("regular", "electricity", ...). None when
+    /// absent or with no corners.
+    pub fn from_dump_kind(dump: &Value, kind: &str) -> Option<Self>;
+    /// `from_dump_kind(dump, "regular")` (kept).
+    pub fn from_dump(dump: &Value) -> Option<Self>;
+}
+/// `utility-sprites.default.<name>` through `single_layer`.
+pub fn utility_layer(dump: &Value, name: &str) -> Option<Layer>;
+
+// power.rs
+#[derive(Debug, Clone, Default)]
+pub struct PowerDb {
+    /// Electric poles by prototype name: how far their power reaches from their centre (tiles,
+    /// `supply_area_distance`, > 0 only).
+    pub supply: HashMap<String, f64>,
+    /// Prototype names whose `energy_source.type` is "electric".
+    pub electric: HashSet<String>,
+}
+impl PowerDb { pub fn from_dump(dump: &Value) -> Self; }
+
+// lib.rs, GraphicsDb: new fields, filled in from_dump next to cursor_box:
+    pub cursor_power: Option<cursor::CursorBox>,   // "electricity"
+    pub indication_arrow: Option<Layer>,
+    pub indication_line: Option<Layer>,
+    pub power: power::PowerDb,
+```
+
+Steps:
+1. Move `from_dump`'s body to `from_dump_kind` with the kind as the key; `from_dump` calls it.
+2. `PowerDb::from_dump`: for every type object and every prototype in it: a numeric
+   `supply_area_distance` > 0 goes in `supply`; `energy_source.type == "electric"` puts the name in
+   `electric`. A dump that isn't an object gives the default.
+3. `pub mod power;` in lib.rs and fill the four fields in `GraphicsDb::from_dump`.
+
+Out of scope: drawing (SH3), anything in `client/crates/app`.
+
+Acceptance (unit tests):
+- `from_dump_kind` of a JSON with `regular` and `electricity` lists (copy the test's existing
+  `regular` entries for both, the electricity ones with `x` changed): each kind reads its own;
+  `from_dump_kind(.., "copy")` is None.
+- `utility_layer(&json!({"utility-sprites": {"default": {"indication_arrow": {"filename":
+  "__core__/graphics/arrows/indication-arrow.png", "width": 64, "height": 64, "scale": 0.5}}}}),
+  "indication_arrow")` is Some with `size_tiles() == [1.0, 1.0]`; an absent name is None.
+- `PowerDb::from_dump` of `{"electric-pole": {"small-electric-pole": {"supply_area_distance": 2.5}},
+  "inserter": {"inserter": {"energy_source": {"type": "electric"}}, "burner-inserter":
+  {"energy_source": {"type": "burner"}}}}`: supply has the pole at 2.5, electric is exactly
+  {"inserter"}.
+
+## SH2: Which entities the hovered one highlights
+
+Goal: a pure function says what to highlight round the hovered entity: an inserter's pickup and
+drop targets, the inserters that take from or put into it, and the poles that power it.
+
+Context: `client/crates/app/src/pick.rs` (`pick`, `Picked`, `turn_box`), `client/crates/app/src/
+game.rs` (`arm_spec`: how an inserter's north-facing pickup and drop points are turned by
+`crate::belts::dir4(e.dir)` and offset by its position), `client/crates/world/src/lib.rs`
+(`World::chunks`, `entity_protos`, `Entity`, `CHUNK_SIZE`), `unleashed_protocol::FIXED_ONE`.
+
+The rules (the game's look as the user described it; plausible, not exact):
+- **Hovered inserter:** the entity at its pickup point and the one at its drop point (each by
+  `pick::pick` at that point, skipping the inserter itself and resources) get a white box; the
+  inserter's own arrows are drawn.
+- **Any hovered entity (an inserter too):** each inserter (not the hovered one) whose pickup or drop
+  point lies in the hovered entity's selection box (edges included) gets a white box and its arrows.
+- **Hovered entity using electricity (and not a pole itself):** each electric pole whose supply
+  square `[px - s, py - s, px + s, py + s]` overlaps the hovered selection box (with area; touching
+  edges don't count) gets a blue box.
+- Inserters and poles are looked for in the chunk holding the hovered entity's centre and the eight
+  round it. Each entity is boxed once (white wins over blue if both apply).
+
+Files: `client/crates/app/src/highlight.rs` (new), `client/crates/app/src/main.rs` (`mod highlight;`),
+`client/crates/app/src/game.rs` (only: `arm_spec`'s `turned` closure uses `highlight::turn_quarter`).
+
+Interfaces:
+```rust
+// highlight.rs
+/// What the highlights need from the prototypes (SH3 implements it for GraphicsDb).
+pub trait Facts {
+    /// An inserter's north-facing pickup and drop points (tiles from its position); None if not one.
+    fn arm(&self, name: &str) -> Option<([f32; 2], [f32; 2])>;
+    /// A pole's supply distance (tiles); None if not a pole.
+    fn supply(&self, name: &str) -> Option<f64>;
+    /// Whether the prototype runs on electricity.
+    fn electric(&self, name: &str) -> bool;
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mark {
+    /// A box round a selection box `[x1, y1, x2, y2]`: white (false) or blue, for power (true).
+    Box { sel: [f64; 4], power: bool },
+    /// An inserter's arrows: from its pickup point to its drop point (tiles).
+    Arrows { pickup: [f64; 2], drop: [f64; 2] },
+}
+/// `v` turned a quarter clockwise `dir4` times (0 north .. 3 west), as `arm_spec` turns.
+pub fn turn_quarter(v: [f64; 2], dir4: u8) -> [f64; 2];
+/// The marks round `hovered`: boxes first (in the order found), then arrows.
+pub fn secondary(world: &World, hovered: &Picked, facts: &impl Facts) -> Vec<Mark>;
+```
+
+Steps:
+1. `turn_quarter`: `0 => (x, y)`, `1 => (-y, x)`, `2 => (-x, -y)`, `_ => (y, -x)`. `arm_spec`'s
+   closure becomes `let t = turn_quarter([x as f64, y as f64], dir4); [pos[0] + t[0], pos[1] + t[1]]`.
+2. Find the hovered entity in the world: in the chunk holding `hovered.target` (x, y fixed point),
+   the entity with its unit (unit != 0) or its proto, x and y. Not found: no marks. Its name is
+   `world.entity_protos[proto].name`.
+3. An inserter's points: `facts.arm(name)`, each turned by `belts::dir4(e.dir)` and offset by its
+   position in tiles.
+4. A neighbour's selection box: `turn_box(proto.selection, e.dir)` offset by its position, as `pick`
+   does.
+5. Apply the rules above. Use a `Vec<(u64 unit, i64 x, i64 y)>` of boxed entities to box each once;
+   a blue box is skipped for one already boxed white, and white boxes are found before blue ones.
+
+Out of scope: drawing (SH3), hovering movers, the pole's own supply area when a pole is hovered.
+
+Acceptance (tests in `highlight.rs`, with a test `Facts` and a one-chunk world built as `pick.rs`'s
+tests build theirs; protos: 10 `wooden-chest` container [-0.5,-0.5,0.5,0.5], 20 `inserter` inserter
+[-0.5,-0.5,0.5,0.5] (arm pickup [0,-1], drop [0,1.2], electric), 30 `small-electric-pole`
+electric-pole [-0.5,-0.5,0.5,0.5] (supply 2.5), 40 `iron-ore` resource [-0.5,-0.5,0.5,0.5]):
+- `turn_quarter([0.0, -1.0], 1) == [1.0, 0.0]`, `turn_quarter([0.0, -1.0], 2) == [0.0, 1.0]`.
+- Chest A at (0.5, 0.5), inserter I (unit 2, dir 0) at (0.5, 1.5), chest B at (0.5, 2.5), pole P at
+  (3.5, 1.5), ore at (0.5, 5.5). Hovered I: `[Box A white, Box B white, Box P blue, Arrows { pickup:
+  [0.5, 0.5], drop: [0.5, 2.7] }]` (I's own box isn't marked; B is found by its drop at y 2.7). Hovered
+  A: `[Box I white, Arrows of I]` (no blue: a chest isn't electric). Hovered P: no marks.
+- With P moved to (5.5, 1.5) (its square [3, -1, 8, 4] misses I's box [0, 1, 1, 2]): hovered I has no
+  blue box.
+- With B taken away and the ore at (0.5, 2.5): hovered I boxes only A (resources are skipped).
+
+## SH3: Drawing the secondary highlights
+
+Goal: the client draws SH2's marks round the hovered entity: white and blue cursor boxes, and each
+inserter's indication line and arrow.
+
+Context: SH1 (the database's `cursor_power`, `indication_arrow`, `indication_line`, `power`) and SH2
+(`highlight::secondary`, `Facts`, `Mark`). `client/crates/app/src/graphics.rs`
+(`place_cursor_box`, `push_layer`), `client/crates/app/src/game.rs` (`scene`: where
+`place_cursor_box(h.sel, ..)` is called for `self.hovered`).
+
+Files: `client/crates/app/src/graphics.rs`, `client/crates/app/src/game.rs`,
+`client/crates/app/src/highlight.rs` (only the `Facts` impl).
+
+Interfaces:
+```rust
+// graphics.rs
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BoxKind { Regular, Power }
+impl Graphics {
+    /// As place_cursor_box with the picture of `kind` (Power: `cursor_power`) and sort sub-index
+    /// base `sub` (the corners take `sub..sub + 4`).
+    pub fn place_cursor_box_kind(&mut self, kind: BoxKind, b: [f64; 4], sub: u16, out: &mut Vec<(SortKey, SpriteInstance)>);
+    /// An inserter's indication: `indication_line` at `pickup` and `indication_arrow` at `drop`, both
+    /// turned by the angle from pickup to drop (`atan2(dx, -dy)`, radians clockwise from north).
+    pub fn place_indication(&mut self, pickup: [f64; 2], drop: [f64; 2], sub: u16, out: &mut Vec<(SortKey, SpriteInstance)>);
+}
+// highlight.rs
+impl Facts for unleashed_assets::GraphicsDb { ... }
+```
+
+Steps:
+1. `place_cursor_box(b, out)` becomes `place_cursor_box_kind(BoxKind::Regular, b, 0, out)`; the
+   sort key's last field is `sub + i`.
+2. `place_indication`: each picture at its point plus its own `shift`, size `size_tiles()`, tint
+   its `tint`, sort key `(2, RenderLayer::AirObject, i64::MAX, i64::MAX, sub)` (line) and `sub + 1`
+   (arrow). Missing pictures are skipped.
+3. `Facts for GraphicsDb`: `arm` from `entities[name].inserter` (`pickup`, `drop`); `supply` from
+   `power.supply`; `electric` from `power.electric`.
+4. `scene`: when `self.hovered` is Some and the database is loaded, `highlight::secondary(&self.world,
+   &h, db)`; boxes placed with sub `10 + 4 * i`, arrows with `200 + 2 * i`, before the hovered
+   entity's own box (sub 0). Work them out before `g` is borrowed mutably (collect the marks into a
+   Vec first).
+
+Out of scope: the rules (SH2), other cursor box kinds.
+
+Acceptance: `cargo test --workspace`, clippy and fmt clean; a unit test in `graphics.rs` or
+`highlight.rs` for the indication angle: from [0,0] to [0,1] (south) the rotation is PI, to [1,0]
+(east) PI/2. The look is checked in look.py's `play-hands` afterwards.

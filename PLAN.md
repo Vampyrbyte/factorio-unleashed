@@ -779,8 +779,19 @@ The client's install defaults to the running game's (its log's read-data path). 
 test (look.py: `play-walk`, `play-water`, `play-hands`: play cases print numbered steps and the
 keys the client read), then wave 3 (building).
 
+**Play test (look.py, 2026-12-06):** `play-water` passed; `play-walk` and `play-hands` failed.
+Next, before wave 3:
+- The client ignores `add`, `upd`, `del` and `mnd`, so mined, rotated and picked-up things change
+  only when their chunk is sent again. Read them.
+- Walking into something that blocks: the character runs on the spot (running legs) while a move
+  key is held, as the game's does.
+- Secondary highlights round the selected entity, as the game draws them: an inserter's pickup and
+  drop targets get a white box and its direction arrow; the poles powering the selected entity get
+  a blue square. (Added to Phase 3 by the user.)
+
 **To do later (from the user's look.py, 2026-12-06):** the shadow along the shore is too dark
-(`shore` failed).
+(`shore` failed). The map key should open a real map view (the map picture, radar coverage,
+zooming back in to the detailed view) instead of a free camera over the detailed view.
 
 ## Phases
 
