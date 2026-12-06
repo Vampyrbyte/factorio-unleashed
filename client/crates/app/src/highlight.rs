@@ -3,9 +3,7 @@
 //!
 //! Pure: it reads the world and says what to draw; the drawing is in `graphics.rs` and `game.rs`.
 
-// Used from the scene once the marks are drawn (SH3).
-#![allow(dead_code)]
-
+use unleashed_assets::GraphicsDb;
 use unleashed_protocol::{FIXED_ONE, Target};
 use unleashed_world::{CHUNK_SIZE, Entity, EntityProto, World};
 
@@ -20,6 +18,21 @@ pub trait Facts {
     fn supply(&self, name: &str) -> Option<f64>;
     /// Whether the prototype runs on electricity.
     fn electric(&self, name: &str) -> bool;
+}
+
+impl Facts for GraphicsDb {
+    fn arm(&self, name: &str) -> Option<([f32; 2], [f32; 2])> {
+        let arm = self.entities.get(name)?.inserter.as_ref()?;
+        Some((arm.pickup, arm.drop))
+    }
+
+    fn supply(&self, name: &str) -> Option<f64> {
+        self.power.supply.get(name).copied()
+    }
+
+    fn electric(&self, name: &str) -> bool {
+        self.power.electric.contains(name)
+    }
 }
 
 /// One thing to draw round the hovered entity.

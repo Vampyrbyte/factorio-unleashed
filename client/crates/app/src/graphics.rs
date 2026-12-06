@@ -134,6 +134,20 @@ fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
 /// layer's place in its entity.
 pub type SortKey = (u8, RenderLayer, i64, i64, u16);
 
+/// Which picture a cursor box is drawn with: the regular one, or the blue one for power.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BoxKind {
+    Regular,
+    Power,
+}
+
+/// The turn of an indication from `pickup` to `drop` (tiles): radians clockwise from north, so a
+/// drop to the south is PI and one to the east PI / 2.
+fn indication_angle(pickup: [f64; 2], drop: [f64; 2]) -> f32 {
+    let (dx, dy) = (drop[0] - pickup[0], drop[1] - pickup[1]);
+    dx.atan2(-dy) as f32
+}
+
 /// The sort key's pass for shadows: between the ground (0) and objects (2), and drawn into the
 /// renderer's shadow buffer.
 const SHADOW_PASS: u8 = 1;
@@ -933,28 +947,60 @@ impl Graphics {
         }
     }
 
-    /// Adds the cursor box round `b` (`[x1, y1, x2, y2]`, tiles): the whole-box picture when `b` is
-    /// within 0.01 of one tile both ways, else the four corners from `corner_places`. Sort key
-    /// `(2, RenderLayer::AirObject, i64::MAX, i64::MAX, i)` (over everything in the object pass).
-    /// Nothing when the database has no cursor box.
-    pub fn place_cursor_box(&mut self, b: [f64; 4], out: &mut Vec<(SortKey, SpriteInstance)>) {
+    /// Adds a cursor box round `b` (`[x1, y1, x2, y2]`, tiles) in the picture of `kind`: the whole-box
+    /// picture when `b` is within 0.01 of one tile both ways, else the four corners from
+    /// `corner_places`. Sort key `(2, RenderLayer::AirObject, i64::MAX, i64::MAX, i)` with `i` from
+    /// `sub` (over everything in the object pass). Nothing when the database has no such box.
+    pub fn place_cursor_box_kind(
+        &mut self,
+        kind: BoxKind,
+        b: [f64; 4],
+        sub: u16,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
         // The database is taken out while the sprites are pushed (the pictures are read from it).
         let Some(db) = self.db.take() else { return };
-        if let Some(cursor) = &db.cursor_box {
+        let cursor = match kind {
+            BoxKind::Regular => db.cursor_box.as_ref(),
+            BoxKind::Power => db.cursor_power.as_ref(),
+        };
+        if let Some(cursor) = cursor {
             let [x1, y1, x2, y2] = b;
             let (w, h) = (x2 - x1, y2 - y1);
             let whole = cursor.whole.as_ref().filter(|_| (w - 1.0).abs() <= 0.01 && (h - 1.0).abs() <= 0.01);
             if let Some(layer) = whole {
                 let centre = ((x1 + x2) / 2.0 + layer.shift[0] as f64, (y1 + y2) / 2.0 + layer.shift[1] as f64);
-                let key = (2, RenderLayer::AirObject, i64::MAX, i64::MAX, 0);
+                let key = (2, RenderLayer::AirObject, i64::MAX, i64::MAX, sub);
                 self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, layer.tint, key, out);
             } else {
                 let corner = cursor.corner_for(w.min(h));
                 for (i, (centre, rotation)) in corner_places(b, corner.shift).into_iter().enumerate() {
-                    let key = (2, RenderLayer::AirObject, i64::MAX, i64::MAX, i as u16);
+                    let key = (2, RenderLayer::AirObject, i64::MAX, i64::MAX, sub + i as u16);
                     self.push_layer(&corner.rect, centre, corner.size_tiles(), rotation, corner.tint, key, out);
                 }
             }
+        }
+        self.db = Some(db);
+    }
+
+    /// Adds an inserter's indication: the indication line at `pickup` and the arrow at `drop` (tiles),
+    /// both turned by `indication_angle`. Sort keys `sub` (line) and `sub + 1` (arrow), as the cursor
+    /// box's. Each picture is skipped when the database has none.
+    pub fn place_indication(
+        &mut self,
+        pickup: [f64; 2],
+        drop: [f64; 2],
+        sub: u16,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let Some(db) = self.db.take() else { return };
+        let rotation = indication_angle(pickup, drop);
+        let pictures = [(&db.indication_line, pickup, sub), (&db.indication_arrow, drop, sub + 1)];
+        for (layer, at, sub) in pictures {
+            let Some(layer) = layer else { continue };
+            let centre = (at[0] + layer.shift[0] as f64, at[1] + layer.shift[1] as f64);
+            let key = (2, RenderLayer::AirObject, i64::MAX, i64::MAX, sub);
+            self.push_layer(&layer.rect, centre, layer.size_tiles(), rotation, layer.tint, key, out);
         }
         self.db = Some(db);
     }
@@ -1380,6 +1426,14 @@ mod tests {
         assert!(close(three[1], -0.08));
         assert!(close(three[2], -0.16));
         assert_eq!(offsets(0), offsets(1));
+    }
+
+    #[test]
+    fn indication_turns_from_the_pickup_to_the_drop() {
+        let turn = |drop: [f64; 2]| indication_angle([0.0, 0.0], drop);
+        assert!((turn([0.0, 1.0]) - std::f32::consts::PI).abs() < 1e-6, "south");
+        assert!((turn([1.0, 0.0]) - std::f32::consts::FRAC_PI_2).abs() < 1e-6, "east");
+        assert!(turn([0.0, -1.0]).abs() < 1e-6, "north");
     }
 
     fn close(a: f64, b: f64) -> bool {
