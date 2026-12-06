@@ -41,8 +41,9 @@ use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
 use camera::{Camera, PanKeys};
-use control::Controls;
+use control::{BuildMode, Controls, build_due};
 use game::{Game, pose_velocity};
+use hand::{Hand, Slot, count, footprint};
 use keybinds::{Control, Input, Keybinds, Mods};
 use stats::{FrameLog, FrameStats};
 
@@ -445,6 +446,9 @@ impl App {
             c.pick = pressed && !c.map;
         }
         self.sync_pan();
+        if !spectate {
+            self.controls.build_input(&self.keybinds, input, mods, pressed);
+        }
         if !pressed {
             return;
         }
@@ -459,17 +463,11 @@ impl App {
             }
             self.controls.mine = false;
             self.controls.pick = false;
+            self.controls.stop_building();
             self.sync_pan();
         }
         if !spectate && !self.controls.map {
-            for (control, reverse) in [(Control::Rotate, false), (Control::ReverseRotate, true)] {
-                if self.keybinds.pressed(control, input, mods)
-                    && let Some(game) = &self.game
-                    && let Some(h) = game.hovered
-                {
-                    game.send(Command::Rotate { target: h.target, reverse });
-                }
-            }
+            self.hand_keys(input, mods);
         }
         for (control, steps) in [(Control::ZoomIn, 1.0), (Control::ZoomOut, -1.0)] {
             if self.keybinds.pressed(control, input, mods)
@@ -480,6 +478,40 @@ impl App {
                 let anchor = if self.follow { DVec2::new(w as f64, h as f64) * 0.5 } else { self.cursor };
                 self.camera.zoom_at(steps, anchor);
             }
+        }
+    }
+
+    /// The hand's keys: quickbar, clear or pipette, flip, and rotate (the hand's item when it holds
+    /// one, else the hovered entity). Logs a line when the hand's item or its flip changes.
+    fn hand_keys(&mut self, input: Input, mods: Mods) {
+        let kb = &self.keybinds;
+        let Some(game) = self.game.as_mut() else { return };
+        let before = game.hand.clone();
+        for n in 1..=10 {
+            if kb.pressed(Control::QuickBar(n), input, mods) {
+                game.quickbar_key(n);
+            }
+        }
+        let (clear, pipette) =
+            (kb.pressed(Control::ClearCursor, input, mods), kb.pressed(Control::Pipette, input, mods));
+        if clear || pipette {
+            game.clear_or_pipette(clear, pipette);
+        }
+        for (control, vertical) in [(Control::FlipHorizontal, false), (Control::FlipVertical, true)] {
+            if kb.pressed(control, input, mods) {
+                game.flip_hand(vertical);
+            }
+        }
+        for (control, reverse) in [(Control::Rotate, false), (Control::ReverseRotate, true)] {
+            if kb.pressed(control, input, mods)
+                && !game.rotate_hand(reverse)
+                && let Some(h) = game.hovered
+            {
+                game.send(Command::Rotate { target: h.target, reverse });
+            }
+        }
+        if let Some(line) = hand_line(&before, &game.hand, &game.world.main_slots) {
+            log::info!("{line}");
         }
     }
 
@@ -543,6 +575,15 @@ impl App {
                 let at = self.camera.screen_to_world(self.cursor, viewport);
                 game.hovered = if self.cursor_inside { game.pick(at.into()) } else { None };
                 let me = pose.map_or(at, |p| DVec2::from(p.pos));
+                // The preview: the hand's item at the cursor, a ghost while a ghost build key is held.
+                // The build key's mode, fixed at its press, decides a ghost while it is held.
+                let shift = match self.controls.build {
+                    Some(mode) => mode != BuildMode::Normal,
+                    None => self.modifiers.shift_key(),
+                };
+                game.preview =
+                    if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
+                build_with_hand(game, &mut self.controls);
                 // The game stands the character while it mines.
                 let mining = self.controls.mine && game.world.player_state.mining.is_some();
                 game.set_walk(ticks, if mining { None } else { self.controls.walk() });
@@ -552,6 +593,8 @@ impl App {
                 }
             } else {
                 game.hovered = None;
+                game.preview = None;
+                self.controls.stop_building();
             }
             if self.follow
                 && let Some(pose) = pose
@@ -693,6 +736,34 @@ impl ApplicationHandler for App {
     }
 }
 
+/// The log line for a change to the hand: its item (with how many the inventory holds) or its flip,
+/// None when neither changed.
+fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
+    if before.item != after.item {
+        return Some(match &after.item {
+            Some(item) => format!("hand: {item} ({} in the inventory)", count(slots, item)),
+            None => "hand: empty".to_string(),
+        });
+    }
+    if before.mirror != after.mirror {
+        return Some(if after.mirror { "hand: flipped" } else { "hand: unflipped" }.to_string());
+    }
+    None
+}
+
+/// Builds with the hand while a build key is held: at once for a press, else as a drag moves on to a
+/// spot it doesn't overlap, and only where the preview is buildable. A press is used up this frame,
+/// with or without a preview to build.
+fn build_with_hand(game: &Game, c: &mut Controls) {
+    let pressed = std::mem::take(&mut c.build_pressed);
+    let (Some(mode), Some(p)) = (c.build, game.preview.as_ref()) else { return };
+    let fp = footprint(p.pos, p.size);
+    if build_due(pressed, p.verdict, &c.drag, fp) {
+        game.send(game.build_command(p, mode == BuildMode::SuperForced));
+        c.drag.built(fp);
+    }
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn"))
         .init();
@@ -717,5 +788,33 @@ fn main() -> Result<()> {
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slots() -> Vec<Slot> {
+        vec![Some(("transport-belt".into(), 30)), None, Some(("transport-belt".into(), 7))]
+    }
+
+    #[test]
+    fn the_log_names_the_hands_item_and_how_many_are_held() {
+        let empty = Hand::default();
+        let belt = Hand { item: Some("transport-belt".into()), ..Hand::default() };
+        assert_eq!(hand_line(&empty, &belt, &slots()).as_deref(), Some("hand: transport-belt (37 in the inventory)"));
+        assert_eq!(hand_line(&belt, &empty, &slots()).as_deref(), Some("hand: empty"));
+    }
+
+    #[test]
+    fn the_log_says_when_the_hand_flips_and_nothing_else_changes() {
+        let plain = Hand { item: Some("pump-item".into()), ..Hand::default() };
+        let flipped = Hand { mirror: true, ..plain.clone() };
+        assert_eq!(hand_line(&plain, &flipped, &[]).as_deref(), Some("hand: flipped"));
+        assert_eq!(hand_line(&flipped, &plain, &[]).as_deref(), Some("hand: unflipped"));
+        assert_eq!(hand_line(&plain, &plain, &[]), None);
+        let turned = Hand { dir: 4, ..plain.clone() };
+        assert_eq!(hand_line(&plain, &turned, &[]), None, "a turn isn't logged");
     }
 }

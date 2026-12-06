@@ -2,9 +2,6 @@
 //! choosing, turning and flipping it (the quickbar, pipette, rotate and flip keys), plus when a
 //! held build key builds again (`Drag`). Drawing and sending are elsewhere.
 
-// Used from the scene and the input once the hand is wired in (wave 3).
-#![allow(dead_code)]
-
 use unleashed_assets::building::{BuildDb, BuildProto};
 
 /// A main inventory slot as the world keeps it.

@@ -5,9 +5,6 @@
 //! bridge sent, and the character. It follows the game's rules as far as the client can see them;
 //! planet conditions and cliffs aren't checked (the bridge refuses those with a message).
 
-// Used from the hand's preview and the build command once they are wired (wave 3).
-#![allow(dead_code)]
-
 use std::collections::HashSet;
 
 use unleashed_assets::CollisionDb;

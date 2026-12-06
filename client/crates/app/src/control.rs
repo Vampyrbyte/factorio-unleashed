@@ -5,6 +5,38 @@ use std::time::{Duration, Instant};
 
 use unleashed_protocol::{Command, Target};
 
+use crate::hand::Drag;
+use crate::keybinds::{Control, Input, Keybinds, Mods};
+use crate::placement::Verdict;
+
+/// How a held build key builds: a Shift press ghosts, Ctrl+Shift super-forces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildMode {
+    Normal,
+    Ghost,
+    SuperForced,
+}
+
+/// Whether the hand builds now: always for a press, whatever the preview says; else where the
+/// preview is buildable and the drag is due at `fp`.
+pub fn build_due(pressed: bool, verdict: Verdict, drag: &Drag, fp: [f64; 4]) -> bool {
+    pressed || (verdict == Verdict::Buildable && drag.due(fp))
+}
+
+/// The build mode a press of `input` with `mods` starts, by the keybinds: super-forced, ghost, or
+/// normal, in that order. None when the press isn't a build key.
+pub fn build_mode(kb: &Keybinds, input: Input, mods: Mods) -> Option<BuildMode> {
+    if kb.pressed(Control::SuperForcedBuild, input, mods) {
+        Some(BuildMode::SuperForced)
+    } else if kb.pressed(Control::BuildGhost, input, mods) {
+        Some(BuildMode::Ghost)
+    } else if kb.pressed(Control::Build, input, mods) {
+        Some(BuildMode::Normal)
+    } else {
+        None
+    }
+}
+
 /// How often held input is repeated to the bridge (it drops a walk 0.5 s after the last).
 pub const REPEAT: Duration = Duration::from_millis(150);
 
@@ -36,6 +68,12 @@ pub struct Controls {
     pub pick: bool,
     /// The map view: the movement keys pan the camera, the character stands.
     pub map: bool,
+    /// The build key held, and how it was pressed.
+    pub build: Option<BuildMode>,
+    /// The build key was just pressed: build once at the next frame whatever the preview says.
+    pub build_pressed: bool,
+    /// Where the held build key last built, so a drag builds once per spot.
+    pub drag: Drag,
     sent_walk: Option<(Option<u8>, Instant)>,
     sent_mine: Option<(Option<Target>, Instant)>,
     sent_pick: Option<Instant>,
@@ -56,6 +94,31 @@ impl Controls {
         self.right = false;
         self.mine = false;
         self.pick = false;
+        self.stop_building();
+    }
+
+    /// Lets go of the build key: no build is held, and a drag's next build is due wherever it is.
+    pub fn stop_building(&mut self) {
+        self.build = None;
+        self.build_pressed = false;
+        self.drag.stop();
+    }
+
+    /// A build input pressed or let go (not in the map view: the map view has no building). A press
+    /// starts the build mode its modifiers name; a release of any build key stops building.
+    pub fn build_input(&mut self, kb: &Keybinds, input: Input, mods: Mods, pressed: bool) {
+        if !pressed {
+            let held =
+                [Control::Build, Control::BuildGhost, Control::SuperForcedBuild].into_iter().any(|c| kb.held(c, input));
+            if held {
+                self.stop_building();
+            }
+        } else if !self.map
+            && let Some(mode) = build_mode(kb, input, mods)
+        {
+            self.build = Some(mode);
+            self.build_pressed = true;
+        }
     }
 
     /// The commands due at `now` given the walk, the hovered target and the cursor's offset from the
@@ -108,6 +171,7 @@ impl Controls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use winit::event::MouseButton;
 
     fn ms(t0: Instant, n: u64) -> Instant {
         t0 + Duration::from_millis(n)
@@ -177,5 +241,93 @@ mod tests {
         c.pick = false;
         assert!(matches!(c.due(ms(t0, 160), None, [0.0; 2])[..], [Command::PickupStop]));
         assert!(c.due(ms(t0, 200), None, [0.0; 2]).is_empty());
+    }
+
+    fn left() -> Input {
+        Input::Mouse(MouseButton::Left)
+    }
+
+    fn shift() -> Mods {
+        Mods { shift: true, ..Mods::default() }
+    }
+
+    fn ctrl_shift() -> Mods {
+        Mods { shift: true, control: true, alt: false }
+    }
+
+    #[test]
+    fn build_mode_follows_the_modifiers() {
+        let kb = Keybinds::parse("");
+        assert_eq!(build_mode(&kb, left(), ctrl_shift()), Some(BuildMode::SuperForced));
+        assert_eq!(build_mode(&kb, left(), shift()), Some(BuildMode::Ghost));
+        assert_eq!(build_mode(&kb, left(), Mods::default()), Some(BuildMode::Normal));
+        assert_eq!(build_mode(&kb, Input::Mouse(MouseButton::Right), Mods::default()), None);
+    }
+
+    #[test]
+    fn a_press_starts_building_and_a_release_stops_it() {
+        let kb = Keybinds::parse("");
+        let mut c = Controls::default();
+        c.build_input(&kb, left(), Mods::default(), true);
+        assert_eq!(c.build, Some(BuildMode::Normal));
+        assert!(c.build_pressed);
+
+        c.build_pressed = false;
+        c.drag.built([0.0, 0.0, 1.0, 1.0]);
+        c.build_input(&kb, left(), Mods::default(), false);
+        assert_eq!(c.build, None);
+        assert!(!c.build_pressed);
+        assert!(c.drag.due([0.0, 0.0, 1.0, 1.0]), "the drag starts again after a release");
+    }
+
+    #[test]
+    fn the_map_view_does_not_build_and_release_all_stops() {
+        let kb = Keybinds::parse("");
+        let mut c = Controls { map: true, ..Default::default() };
+        c.build_input(&kb, left(), Mods::default(), true);
+        assert_eq!(c.build, None);
+
+        let mut c = Controls::default();
+        c.build_input(&kb, left(), shift(), true);
+        assert_eq!(c.build, Some(BuildMode::Ghost));
+        c.release_all();
+        assert_eq!(c.build, None);
+        assert!(!c.build_pressed);
+    }
+
+    #[test]
+    fn a_held_build_key_is_released_whatever_the_modifiers() {
+        let kb = Keybinds::parse("");
+        let mut c = Controls::default();
+        c.build_input(&kb, left(), ctrl_shift(), true);
+        assert_eq!(c.build, Some(BuildMode::SuperForced));
+        c.build_input(&kb, left(), Mods::default(), false);
+        assert_eq!(c.build, None, "the release counts without the modifiers");
+    }
+
+    #[test]
+    fn a_press_builds_whatever_the_verdict() {
+        let drag = Drag::default();
+        let fp = [0.0, 0.0, 1.0, 1.0];
+        assert!(build_due(true, Verdict::Blocked, &drag, fp));
+        assert!(build_due(true, Verdict::TooFar, &drag, fp));
+        assert!(build_due(true, Verdict::Buildable, &drag, fp));
+    }
+
+    #[test]
+    fn a_drag_builds_only_where_buildable() {
+        let drag = Drag::default();
+        let fp = [0.0, 0.0, 1.0, 1.0];
+        assert!(!build_due(false, Verdict::Blocked, &drag, fp));
+        assert!(!build_due(false, Verdict::TooFar, &drag, fp));
+        assert!(build_due(false, Verdict::Buildable, &drag, fp), "nothing built yet");
+    }
+
+    #[test]
+    fn a_drag_waits_on_overlap_and_goes_on_when_touching() {
+        let mut drag = Drag::default();
+        drag.built([0.0, 0.0, 1.0, 1.0]);
+        assert!(!build_due(false, Verdict::Buildable, &drag, [0.5, 0.0, 1.5, 1.0]), "overlaps the last");
+        assert!(build_due(false, Verdict::Buildable, &drag, [1.0, 0.0, 2.0, 1.0]), "only touches the last");
     }
 }
