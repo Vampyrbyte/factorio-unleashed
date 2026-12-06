@@ -458,14 +458,15 @@ fn command_json(c: &Command) -> Vec<Value> {
     vec![m]
 }
 
-/// The streams this client asks for in `hello`: decoratives, the belt simulation, inserter events
-/// and the items inserters have placed.
+/// The streams this client asks for in `hello`: decoratives, the belt simulation, inserter events,
+/// the items inserters have placed and the set-offs of their hands.
 fn hello_fields(m: &mut Value) {
     m["dc"] = json!(1);
     m["dd"] = json!(DECORATIVE_DISTANCE);
     m["bs"] = json!(1);
     m["ie"] = json!(1);
     m["ho"] = json!(1);
+    m["so"] = json!(1);
 }
 
 #[cfg(test)]
@@ -481,6 +482,7 @@ mod tests {
         assert_eq!(m["bs"], 1);
         assert_eq!(m["ie"], 1);
         assert_eq!(m["ho"], 1);
+        assert_eq!(m["so"], 1);
     }
 
     #[test]

@@ -18,7 +18,7 @@ const HALF_TURN_SLACK: f64 = 0.05;
 /// One `ie` record, in tiles.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Event {
-    /// 1 picked, 2 dropped, 3 status, 4 sync, 5 gone, 6 placed.
+    /// 1 picked, 2 dropped, 3 status, 4 sync, 5 gone, 6 placed, 7 set off.
     pub kind: u8,
     pub tick: u64,
     pub a: i64,
@@ -75,6 +75,11 @@ struct Leg {
     /// each cycle (measured with `held_stack_position`; the bridge's `ie` probes say so too).
     side: f64,
     held: Option<(u32, u32)>,
+    /// The event kind that made the leg.
+    kind: u8,
+    /// The tick a set-off's swing ends (its start for other legs): statuses' stays that start before
+    /// it are dropped (`insert_leg`).
+    busy_until: u64,
 }
 
 /// The legs and recent events of one inserter.
@@ -84,19 +89,26 @@ struct Arm {
     seen: VecDeque<(u64, u8, i64, i64)>,
     /// The side the last swing passed, or would have at a half turn (0: none yet).
     side: f64,
+    /// Whether the last pick came off a belt (a set-off carries no belt, so its side needs this).
+    pick_belt: bool,
 }
 
 /// The hands of every inserter the bridge has sent events for.
 #[derive(Default)]
 pub struct Hands {
     arms: HashMap<u64, Arm>,
+    /// Set by the first set-off (kind 7): a bridge that sends them swings a hand only on a set-off,
+    /// and until one is seen the picks and drops swing as before.
+    set_offs: bool,
 }
 
 impl Hands {
     /// Applies one event of an inserter; true when it was new (repeats of an event already applied
     /// are skipped). A pick or drop starts a swing; a status or sync restarts the swing from the
     /// hand's position, with the target the swing was heading for, or, after a stay, the pickup
-    /// (empty) or drop (holding). `spec`, the inserter's geometry when the client has it, places
+    /// (empty) or drop (holding). Once a set-off has been seen, a pick or drop only leaves the hand
+    /// where it is, and a set-off (kind 7) starts the swing; a status or sync while the hand rests
+    /// keeps it resting. `spec`, the inserter's geometry when the client has it, places
     /// the side a swing passes: a pick off the line to the drop (a hand that chased an item along a
     /// belt) turns the short way, and a mid-swing probe (a sync with `belt` 1) says the side the
     /// hand is on.
@@ -105,10 +117,12 @@ impl Hands {
             self.arms.remove(&unit);
             return true;
         }
-        if !(1..=4).contains(&e.kind) {
+        // A set-off says which way the hand goes only with 1 (to the drop) or 2 (to the pickup).
+        if !matches!(e.kind, 1..=4 | 7) || (e.kind == 7 && !matches!(e.c, 1 | 2)) {
             // Placed (6) and unknown kinds don't move a hand.
             return false;
         }
+        let set_offs = self.set_offs || e.kind == 7;
         let arm = self.arms.entry(unit).or_default();
         let key = (e.tick, e.kind, e.a, e.c);
         if arm.seen.contains(&key) {
@@ -123,7 +137,22 @@ impl Hands {
         let held_now = if e.a > 0 { Some((e.b as u32, e.a as u32)) } else { None };
         // The leg in force at the tick: the last one that has started.
         let in_force = arm.legs.iter().rev().find(|l| l.start <= e.tick).copied();
+        // The side a swing with no geometry to place it keeps: the one in force, else the last one's.
+        let carried_side = in_force.map_or(if arm.side == 0.0 { -1.0 } else { arm.side }, |l| l.side);
+        if e.kind == 1 {
+            arm.pick_belt = e.belt != 0;
+        }
         let leg = match e.kind {
+            // With set-offs a pick or drop only fills or empties the hand: it stays until the set-off.
+            1 | 2 if set_offs => Leg {
+                start: e.tick,
+                from,
+                to: Target::Stay,
+                side: carried_side,
+                held: held_now,
+                kind: e.kind,
+                busy_until: e.tick,
+            },
             1 => {
                 // A half turn from a chest sweeps the other side from the last cycle's; from a belt the
                 // same side. A pick off the line turns the short way, which passes its own side.
@@ -134,7 +163,7 @@ impl Hands {
                     None => -arm.side,
                 };
                 arm.side = side;
-                Leg { start: e.tick, from, to: Target::Drop, side, held: held_now }
+                Leg { start: e.tick, from, to: Target::Drop, side, held: held_now, kind: 1, busy_until: e.tick }
             }
             // The hand swings back the way it came (seen in the game, from belts and chests alike).
             2 => {
@@ -144,7 +173,33 @@ impl Hands {
                     None => arm.side,
                 };
                 arm.side = side;
-                Leg { start: e.tick, from, to: Target::Pickup, side, held: held_now }
+                Leg { start: e.tick, from, to: Target::Pickup, side, held: held_now, kind: 2, busy_until: e.tick }
+            }
+            // A set-off swings the hand from where it is: to the drop (1, the side a pick from a chest
+            // or belt would have passed) or to the pickup (2, the side a drop would have).
+            7 => {
+                self.set_offs = true;
+                let (to, side) = if e.c == 1 {
+                    let side = match spec.and_then(|s| off_line_side(s, from, s.drop)) {
+                        Some(side) => side,
+                        None if arm.side == 0.0 => -1.0,
+                        None if arm.pick_belt => arm.side,
+                        None => -arm.side,
+                    };
+                    (Target::Drop, side)
+                } else {
+                    let side = match spec.and_then(|s| off_line_side(s, from, s.pickup)) {
+                        Some(side) => side,
+                        None if arm.side == 0.0 => -1.0,
+                        None => arm.side,
+                    };
+                    (Target::Pickup, side)
+                };
+                arm.side = side;
+                let busy_until = spec.map_or(e.tick, |s| {
+                    e.tick + swing_ticks(s, from, if to == Target::Drop { s.drop } else { s.pickup })
+                });
+                Leg { start: e.tick, from, to, side, held: held_now, kind: 7, busy_until }
             }
             // A probe mid-swing: the side the hand is on. The swing in force keeps its start (its pick
             // or drop tick is exact; the probe's position has the hand's lift in it), turned to that side.
@@ -160,7 +215,13 @@ impl Hands {
                 leg
             }
             _ => {
-                let to = if e.kind == 3 && e.c != 0 && e.c != 3 {
+                // With set-offs a resting hand doesn't set off by itself: a status or sync (not a mid-swing
+                // probe) keeps it where it is.
+                let rests = set_offs
+                    && matches!(e.kind, 3 | 4)
+                    && !(e.kind == 4 && e.belt == 1)
+                    && in_force.is_some_and(|l| l.to == Target::Stay);
+                let to = if rests || (e.kind == 3 && e.c != 0 && e.c != 3) {
                     Target::Stay
                 } else {
                     match in_force.map(|l| l.to) {
@@ -187,9 +248,9 @@ impl Hands {
                         arm.side = side;
                         side
                     }
-                    None => in_force.map_or(if arm.side == 0.0 { -1.0 } else { arm.side }, |l| l.side),
+                    None => carried_side,
                 };
-                Leg { start: e.tick, from, to, side, held: held_now }
+                Leg { start: e.tick, from, to, side, held: held_now, kind: e.kind, busy_until: e.tick }
             }
         };
         insert_leg(&mut arm.legs, leg);
@@ -268,8 +329,21 @@ impl Hands {
 
 /// Puts a leg in start order, replacing one that starts on the same tick, and drops the oldest
 /// legs past `MAX_LEGS`.
+///
+/// A set-off's swing holds the hand: a status's or sync's stay that starts inside it is dropped, and
+/// one that was already in the legs is taken out (the events of a set-off can arrive late, its tick
+/// in the past). A set-off also keeps its start against a pick or drop of the same tick.
 fn insert_leg(legs: &mut Vec<Leg>, leg: Leg) {
+    let in_a_swing = |l: &Leg| l.kind == 7 && l.start < leg.start && leg.start < l.busy_until;
+    let is_stay_of_status = |l: &Leg| matches!(l.kind, 3 | 4) && l.to == Target::Stay;
+    if is_stay_of_status(&leg) && legs.iter().any(in_a_swing) {
+        return;
+    }
+    if leg.kind == 7 {
+        legs.retain(|l| !(is_stay_of_status(l) && l.start > leg.start && l.start < leg.busy_until));
+    }
     match legs.binary_search_by_key(&leg.start, |l| l.start) {
+        Ok(i) if legs[i].kind == 7 && leg.kind != 7 => {}
         Ok(i) => legs[i] = leg,
         Err(i) => legs.insert(i, leg),
     }
@@ -297,6 +371,16 @@ fn off_line_side(spec: &ArmSpec, from: [f64; 2], to: [f64; 2]) -> Option<f64> {
     let a = a0 + short / 2.0;
     let side = side_of(spec, [spec.base[0] + a.cos(), spec.base[1] + a.sin()]);
     (side != 0.0).then_some(side)
+}
+
+/// Ticks for a hand to swing from `from` to `to` at the prototype's speeds: as long as its turn or
+/// its reach takes, whichever is longer. A half turn counts the same either way round.
+fn swing_ticks(spec: &ArmSpec, from: [f64; 2], to: [f64; 2]) -> u64 {
+    let (a0, r0) = polar(from, spec.base);
+    let (a1, r1) = polar(to, spec.base);
+    let turn = wrap_angle(a1 - a0).abs() / (spec.rotation_speed * TAU);
+    let reach = (r1 - r0).abs() / spec.extension_speed;
+    turn.max(reach).ceil() as u64
 }
 
 /// A point's angle (y down, so a growing angle turns clockwise on screen) and distance from
@@ -653,5 +737,111 @@ mod tests {
         hands.apply(5, &event(4, tick as u64, 0, 7, 0, before.pos, 0), Some(&SPEC));
         let after = hands.hand(5, &SPEC, tick as u64 as f64).unwrap();
         assert!((after.lift - before.lift).abs() < 0.05, "{} then {}", before.lift, after.lift);
+    }
+
+    /// Hands whose bridge sends set-offs: one set-off, long before the tests' events, has been seen (a
+    /// swing from the drop back to the pickup).
+    fn with_set_offs() -> Hands {
+        let mut hands = Hands::default();
+        hands.apply(5, &event(7, 10, 0, 7, 2, [0.0, 1.2], 0), Some(&SPEC));
+        assert!(hands.set_offs);
+        hands
+    }
+
+    #[test]
+    fn a_set_off_with_no_direction_is_ignored() {
+        let mut hands = Hands::default();
+        assert!(!hands.apply(5, &event(7, 100, 1, 7, 0, [0.0, -1.0], 0), Some(&SPEC)));
+        assert!(!hands.set_offs);
+        assert!(hands.is_empty());
+    }
+
+    #[test]
+    fn with_set_offs_a_pick_waits_for_the_set_off() {
+        let mut hands = with_set_offs();
+        for (tick, count) in [(100, 1), (102, 2), (104, 3)] {
+            hands.apply(5, &event(1, tick, count, 7, 0, [0.0, -1.0], 0), Some(&SPEC));
+        }
+        hands.apply(5, &event(7, 104, 3, 7, 1, [0.0, -1.0], 0), Some(&SPEC));
+
+        let waiting = hands.hand(5, &SPEC, 103.0).unwrap();
+        assert_near(waiting.pos, [0.0, -1.0]);
+        assert_eq!(waiting.held, Some((7, 2)));
+        // The swing starts at the set-off: a quarter turn in, the hand is off the pickup.
+        assert!(hands.hand(5, &SPEC, 104.0 + quarter()).unwrap().pos[0].abs() > 1.0);
+        let dropped = hands.hand(5, &SPEC, 200.0).unwrap();
+        assert_near(dropped.pos, [0.0, 1.2]);
+        assert_eq!(dropped.held, Some((7, 3)));
+    }
+
+    #[test]
+    fn a_set_off_applied_before_a_pick_of_the_same_tick_still_swings() {
+        let mut hands = with_set_offs();
+        hands.apply(5, &event(7, 104, 1, 7, 1, [0.0, -1.0], 0), Some(&SPEC));
+        hands.apply(5, &event(1, 104, 1, 7, 0, [0.0, -1.0], 0), Some(&SPEC));
+        // The pick's stay didn't take the set-off's place: the warm-up's swing and the set-off's are left.
+        assert_eq!(hands.arms[&5].legs.len(), 2);
+        assert!(hands.hand(5, &SPEC, 104.0 + quarter()).unwrap().pos[0].abs() > 1.0);
+        assert_near(hands.hand(5, &SPEC, 200.0).unwrap().pos, [0.0, 1.2]);
+    }
+
+    #[test]
+    fn a_set_off_from_a_belt_pick_swings_the_side_a_belt_pick_would() {
+        let mut hands = with_set_offs();
+        // The warm-up left the side at -1 (east); a chest pick would flip it to west, a belt pick keeps it.
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 33), Some(&SPEC));
+        hands.apply(5, &event(7, 104, 1, 7, 1, [0.0, -1.0], 0), Some(&SPEC));
+        assert!(hands.hand(5, &SPEC, 104.0 + quarter()).unwrap().pos[0] > 1.0);
+    }
+
+    #[test]
+    fn with_set_offs_drops_hold_the_hand_until_the_set_off() {
+        let mut hands = with_set_offs();
+        for (tick, count) in [(200, 3), (201, 2), (202, 1), (203, 0)] {
+            hands.apply(5, &event(2, tick, count, 7, 0, [0.0, 1.2], 0), Some(&SPEC));
+        }
+        hands.apply(5, &event(7, 203, 0, 7, 2, [0.0, 1.2], 0), Some(&SPEC));
+
+        let waiting = hands.hand(5, &SPEC, 202.0).unwrap();
+        assert_near(waiting.pos, [0.0, 1.2]);
+        assert_eq!(waiting.held, Some((7, 1)));
+        // A quarter turn into the swing back to the pickup, the hand is off the drop's line.
+        assert!(hands.hand(5, &SPEC, 203.0 + quarter()).unwrap().pos[1].abs() < 1e-6);
+        let back = hands.hand(5, &SPEC, 300.0).unwrap();
+        assert_near(back.pos, [0.0, -1.0]);
+        assert_eq!(back.held, None);
+    }
+
+    #[test]
+    fn a_status_before_a_late_set_off_does_not_hold_the_hand() {
+        let mut hands = with_set_offs();
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 0), Some(&SPEC));
+        // A working status from a tick after the set-off arrives first: while the hand rests it would stay.
+        hands.apply(5, &event(3, 106, 1, 7, 0, [0.0, -1.0], 0), Some(&SPEC));
+        hands.apply(5, &event(7, 104, 1, 7, 1, [0.0, -1.0], 0), Some(&SPEC));
+        // The warm-up's swing, the pick's stay and the set-off's swing: the status's stay is gone.
+        assert_eq!(hands.arms[&5].legs.len(), 3);
+        assert!(hands.hand(5, &SPEC, 104.0 + quarter()).unwrap().pos[0].abs() > 1.0);
+        assert_near(hands.hand(5, &SPEC, 200.0).unwrap().pos, [0.0, 1.2]);
+    }
+
+    #[test]
+    fn a_waiting_status_after_a_set_off_in_its_swing_is_dropped() {
+        let mut hands = with_set_offs();
+        hands.apply(5, &event(7, 104, 1, 7, 1, [0.0, -1.0], 0), Some(&SPEC));
+        // Waiting for items (code 1): a stay, inside the swing, so it is not kept.
+        hands.apply(5, &event(3, 106, 1, 7, 1, [0.0, -1.0], 0), Some(&SPEC));
+        assert_eq!(hands.arms[&5].legs.len(), 2);
+    }
+
+    #[test]
+    fn with_set_offs_a_resting_hand_stays_on_a_status_or_sync() {
+        let mut hands = with_set_offs();
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 0), Some(&SPEC));
+        hands.apply(5, &event(3, 150, 1, 7, 0, [0.0, -1.0], 0), Some(&SPEC));
+        hands.apply(5, &event(4, 160, 1, 7, 0, [0.0, -1.0], 0), Some(&SPEC));
+        let look = hands.hand(5, &SPEC, 300.0).unwrap();
+        assert_near(look.pos, [0.0, -1.0]);
+        assert_eq!(look.held, Some((7, 1)));
     }
 }
