@@ -2193,3 +2193,258 @@ a pick of the same tick still swings; drops onto a belt at 200 (a 3), 201 (a 2),
 then set-off at 203 (c 2): stays at the drop until 203; a status (kind 3) at 106 applied
 before a set-off at 104 (c 1): the hand swings from 104 as if the status weren't there. Before any set-off is seen, the existing tests
 pass unchanged (old behaviour).
+
+# Play-test fixes for building, round 2 (look.py play-build, 2026-12-06 20:42)
+
+The user's verdict (fail) and answers:
+- **Good now:** the green pipette preview; the red striped blocked-tile marks; the pipette refusal.
+- **Ghosts are still too dark** (world ghosts and the Shift preview): what's underneath should
+  clearly show through. **Out-of-reach previews** are dark and should be light.
+- **Inserters in the hand and inserter ghosts have no hand** (placed inserters are fine). The
+  inserter in the hand should also show the game's direction marks: `utility-sprites.indication_line`
+  at the pickup point and `indication_arrow` at the drop point (`__core__/graphics/arrows/`, 64x64 at
+  scale 0.5; at rest the arrow points north and the line runs east-west).
+- **Splitter ghosts' belts have no end caps.** The splitter's own belts (and an underground's open side)
+  get the belt endings that a transport belt gets where nothing joins it: placed, ghost and preview.
+- **Belt drag:** while the build key is held with belts, the drag stays on the line the belt faces.
+  Pressing rotate (or reverse-rotate) mid-drag turns the head belt to the new direction, which makes the
+  curve, and the drag carries on along the new line, up to the build reach.
+- **Auto-undergrounds:** when a belt drag meets an obstacle and the cursor has gone past it, the game
+  replaces the last belt before the obstacle with an underground entrance and puts the exit on the first
+  free tile after it, if that tile is within the underground's `max_distance` and the inventory holds the
+  belt's `related_underground_belt` (2 needed; ghosts need none). Otherwise (user): "it will build right
+  up to the obstacle, and then continue building after it", leaving a gap.
+
+**Order:** GH1, IP1, SC1, BD8, all in parallel (they touch different parts of `game.rs` and
+`graphics.rs`; merge conflicts are small).
+
+## GH1: Ghosts as light as the game's (measured)
+
+Goal: world ghosts and ghost previews look like the game's ghosts: translucent and light, with the
+ground showing through. Out-of-reach previews are clearly lighter than ghosts.
+
+Who: a Sonnet general-purpose agent that can run the capture instance (`tools/capture`, under the
+capture lock, as SM8/SP1 did). Not a Haiku coder: the numbers come from measuring.
+
+Context: `client/crates/render/src/sprite.wgsl` (`fs_ghost`: the texel's luminance times the tint's
+hue), `render/src/ghost.wgsl` (`GHOST_ALPHA` 0.5), `assets/src/building.rs` (`PreviewTints`, `lighter`,
+`tints`), `app/src/game.rs` (`preview_look`). Why it's dark: luminance times a blue tint leaves dark
+pictures dark, and the too-far tint (near white) times a dark luminance is still dark.
+
+Steps:
+1. Add a capture scene (cases.json + the capture mod, as earlier scenes) with ghosts on grass, made
+   by script (`surface.create_entity{name = "entity-ghost", inner_name = ..., force = "player"}`):
+   a transport belt row with a turn, an inserter, a wooden chest, an assembling machine 2, a splitter,
+   an underground pair. Put the same entities, real, in a row beside them.
+2. Capture the game and the client at zoom 1 and 2. On the ghosts' pixels, compare the game's colour
+   with the ground under it (capture the same spot without the ghosts) and the real entity's colour.
+3. Fit the ghost model to those pixels by least squares:
+   `out = ground * (1 - A * texel.a) + A * texel.a * tint * mix(vec3(lift), vec3(1.0), l)`, with
+   `l` the texel's luminance, `A` the layer's alpha (`GHOST_ALPHA`) and `lift` the luminance floor. If
+   this fits badly (mean error over 0.05), try keeping some of the texel's own colour,
+   `mix(vec3(l), texel.rgb, S)` in place of `l`, and fit S too. Use the simplest model that fits.
+4. Put the fitted constants in `fs_ghost`/`ghost.wgsl` as named consts, each with a comment that says
+   it was measured, on what, and when. Keep the one-layer ghost buffer (no darker overlaps).
+5. Out of reach: the tint stays `lighter(ghost)`; with the lift, check that it comes out visibly lighter
+   than a ghost (mean luminance over the preview at least 0.1 higher). If it doesn't, lift the too-far
+   tint further (e.g. 3/4 of the way to white) and say what you chose.
+6. Run the harness `play-build`-adjacent cases that show ghosts (the new scene) and report the scores
+   and images: the game's ghosts and ours side by side.
+
+Acceptance: the new scene's ghost pixels within 0.05 mean error of the game's (or report what's left
+and why); `cargo test --workspace`, clippy, fmt clean; images in the report.
+
+## IP1: The inserter in the hand: its hand, and the direction marks
+
+Goal: the inserter's hand is drawn in the build preview and in inserter ghosts, as it is for placed
+inserters. The build preview of an inserter also shows the line at the pickup point and the arrow at the
+drop point.
+
+Who: a Sonnet `unleashed-coder` (step 1 is a bug hunt).
+
+Context: `client/crates/app/src/graphics.rs` (`place`, `place_inner`'s arm drawing from "An inserter's
+arm": `hand_base` / `hand_open` pieces via `push_layer`, `tint_placed`, `ghost_placed`,
+`place_collision_mark` and `collision_mark_at`, the arm tests near "A hand 1.2 tiles along"),
+`app/src/game.rs` (`tinted`, the preview drawing after "The build preview", the ghosts after "Ghosts:"),
+`assets/src/lib.rs` (`buildability_collision`, read with `cursor::utility_layer`).
+
+Steps:
+1. Find why the hand piece is missing when `Placed::tint` is set (preview) or `ghost` is set (ghosts) but
+   not for a plain placed inserter. Write the failing test first: in graphics.rs's tests, place the same
+   inserter plain, tinted and as a ghost, and assert the tinted and ghost outputs hold the same
+   number of arm sprites as the plain one (base piece and hand piece, the shadows dropped). Fix the cause
+   (it is in the app, not the data). Say in the commit message what the cause was.
+2. `assets/src/lib.rs`: read `indication_arrow` and `indication_line` like `buildability_collision`
+   (`pub indication_arrow: Option<Layer>`, `pub indication_line: Option<Layer>`), with a test like
+   `from_dump_reads_the_buildability_collision_mark`.
+3. `graphics.rs`: `pub fn place_inserter_marks(&mut self, name: &str, x: i64, y: i64, dir16: u8, out:
+   &mut Vec<(SortKey, SpriteInstance)>)`: for an entity with an inserter arm, the pickup and drop points
+   turned by its direction exactly as the arm drawing turns `arm.pickup` (same match on `dir4`; turn
+   `arm.drop` the same way). Travel = drop - pickup; rotation = `vx.atan2(-vy)` (the pictures point
+   north, as the arm's do). Push `indication_line` at the pickup point and `indication_arrow` at the
+   drop point, both with that rotation, size `layer.size_tiles()`, the layer's own tint, keyed like
+   `collision_mark_at` (object pass, `AirObject`, `i64::MAX - 1`), subs 0 and 1. No-op without an arm
+   or the pictures.
+4. `game.rs`: after the preview is placed, when it is an inserter (`kind == "inserter"`) call
+   `place_inserter_marks` with the preview's name, position and direction. Only the preview (not
+   ghosts, not placed inserters).
+
+Acceptance: the test from step 1 fails before the fix and passes after; a test for
+`place_inserter_marks` on a north-facing inserter (pickup south, drop north): the arrow's centre is at
+the drop point, the line's at the pickup point, rotation 0; for an east-facing one, rotation pi/2 (up to
+the sign convention `segment` uses, checked against it). `cargo test --workspace`, clippy, fmt clean.
+
+## SC1: Belt endings on splitters and undergrounds
+
+Goal: a splitter's two belts get a start cap behind and an end cap ahead where nothing joins them, as a
+transport belt does. An underground entrance gets a start cap behind it where nothing feeds it, and an exit
+an end cap ahead where nothing takes it. This applies to placed entities, ghosts and the build preview.
+
+Who: a Haiku `unleashed-coder`.
+
+Context: `client/crates/app/src/belts.rs` (`Belts`, `Node`, `pieces`, `add`: splitters take two
+tiles), `assets/src/graphics.rs` (`belt_row`: the `starting_*`/`ending_*` rows, `BeltUnder::resolve`),
+`app/src/graphics.rs` (`place_inner`: the belt under a splitter or underground, drawn per tile of
+`splitter_tiles` on `TransportBelt`; `shape_belt` in game.rs: where caps go, one tile behind or ahead,
+on `TransportBeltEndings`), `app/src/game.rs` (the entity loop: `shape_belt` and caps for transport
+belts; ghosts; the preview, which adds a transport belt to `ghost_belts`).
+
+Interfaces:
+```rust
+// assets/src/graphics.rs
+impl BeltUnder {
+    /// The belt's cap piece (`shape` Start or End) for a belt moving `dir16`, at `frame`. False if the set
+    /// has no such piece.
+    pub fn resolve_cap(&self, shape: BeltShape, dir16: u8, frame: u32, out: &mut Vec<Layer>) -> bool;
+}
+// app/src/belts.rs
+impl Belts {
+    /// Which caps a belt-like lane on `tile` moving `dir` needs, whatever its shape: (start, end).
+    /// Start: nothing feeds it from behind and it isn't back to back with a belt behind; end: what's
+    /// ahead doesn't take it (the same rule as `pieces`' end cap).
+    pub fn caps(&self, tile: (i64, i64), dir: u8) -> (bool, bool);
+}
+// app/src/graphics.rs
+/// A cap on the belt under `name` (a splitter, underground or loader): `shape` Start or End, drawn on the
+/// tile behind (Start) or ahead (End) of the lane at `lane` (1/256 tiles), as `shape_belt` places a
+/// transport belt's caps, on `TransportBeltEndings`. With `tint`, it is tinted (and a ghost with `ghost`)
+/// as `place` does.
+pub fn place_under_cap(&mut self, name: &str, lane: (i64, i64), dir16: u8, shape: BeltShape, frame: u32,
+    tint: Option<[f32; 4]>, ghost: bool, out: &mut Vec<(SortKey, SpriteInstance)>);
+```
+
+Steps:
+1. `resolve_cap`: as `resolve` with `belt_row(Some(&self.set), shape, dir4(dir16))`. Test: a set with
+   `ending_north_index` 14 resolves row 13 for End north.
+2. `Belts::caps`: refactor `pieces` to use it (`pieces`' start cap = `caps().0 && shape == Straight`, end
+   cap = `caps().1`); the existing belts tests keep passing. New tests: a lone splitter lane gets
+   (true, true); a lane with a belt ahead going the same way gets (true, false).
+3. `place_under_cap`: the tile is the lane's tile plus one step back (Start) or ahead (End), from the same
+   step table `shape_belt` uses; the layers from `resolve_cap`; pushed like the under-belt layers but keyed
+   `(0, TransportBeltEndings, ty, tx, i)`. Then `tint_placed` / `ghost_placed` as `place` does when `tint`
+   is set.
+4. `game.rs`: for each placed splitter, for each of its two lane tiles (`splitter_tiles`), ask
+   `belts.caps(lane tile, dir4)` and place the caps needed, with the entity's belt frame. For a placed
+   underground: entrance (`belt_output` false) only the start cap, exit only the end cap. The same for
+   ghosts (from `ghost_belts`, ghost tint, `ghost: true`, frame 0) and for the build preview (add a
+   splitter or underground preview to `ghost_belts` as the transport belt preview is, then its caps with
+   the preview's tint and look). Caps are drawn before the entity, as `shape_belt`'s are.
+
+Acceptance: the unit tests above; `cargo test --workspace`, clippy, fmt clean. The look: look.py.
+
+## BD8: Belt drags: on a line, turned by rotate, under obstacles
+
+Goal: building belts with the build key held follows the game's belt drag rules (see the section
+intro): the drag stays on the line, rotate turns it, and obstacles are crossed with an underground pair
+when one fits, or else skipped.
+
+Who: a Sonnet `unleashed-coder`.
+
+Context: `client/crates/app/src/main.rs` (`build_with_hand`, the rotate handling near
+`game.rotate_hand(reverse)`), `app/src/control.rs` (`Controls::build`, `drag`, `stop_building`),
+`app/src/hand.rs` (`Drag`, `Hand::rotate`, `build_dir`), `app/src/game.rs` (`work_out_preview`,
+`build_command`, `build_json_of`, `self.belts`), `app/src/placement.rs` (`check`, `Verdict`),
+`app/src/belts.rs`, `assets/src/building.rs` (`BuildProto`, `BuildDb::placed_by`, how prototypes are read).
+The bridge already pairs undergrounds: an underground built facing the same way as an entrance behind it
+within reach becomes its exit, and it removes the belts between (bridge `building.lua`
+`underground_type`, `clear_between`). An underground built over a belt replaces it. So the client only
+sends two `Build` commands with the underground item, both facing the drag's direction.
+
+Interfaces:
+```rust
+// assets/src/building.rs, BuildProto
+/// Transport belts: `related_underground_belt` (the underground a drag crosses obstacles with).
+pub related_underground: Option<String>,
+/// Underground belts: `max_distance` (the farthest exit from the entrance, in tiles); 0 otherwise.
+pub max_distance: u32,
+
+// app/src/belt_drag.rs (new)
+/// What a tile is to a belt drag going `dir`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spot { Free, Blocked, TooFar, Same }
+/// The underground a drag may use: how far it reaches and how many there are (u32::MAX for ghosts).
+#[derive(Debug, Clone, Copy)]
+pub struct Under { pub max_distance: u32, pub have: u32 }
+/// One build the drag asks for, facing `dir` (0 north .. 3 west).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step { Belt { tile: [i64; 2], dir: u8 }, Underground { tile: [i64; 2], dir: u8 } }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeltDrag { head: [i64; 2], dir: u8, used: u32 }
+impl BeltDrag {
+    pub fn start(tile: [i64; 2], dir: u8) -> Self;
+    pub fn head(&self) -> [i64; 2];
+    pub fn dir(&self) -> u8;
+    /// The builds for the cursor now on `cursor` (a tile): see the steps.
+    pub fn advance(&mut self, cursor: [i64; 2], spot: impl Fn([i64; 2]) -> Spot, under: Option<Under>) -> Vec<Step>;
+    /// Turns the drag to `dir`: the head belt is rebuilt facing it.
+    pub fn turn(&mut self, dir: u8) -> Step;
+}
+```
+
+Steps:
+1. `BuildProto`: read `related_underground_belt` (string) and `max_distance` (number, default 0) from the
+   prototype; tests on a dump snippet (`transport-belt` -> `underground-belt`, `max_distance` 5).
+2. `advance`, with `step = [(0,-1),(1,0),(0,1),(-1,0)][dir]`, `k = (cursor - head) . step` (the cursor
+   projected on the line; off-line distance ignored). Nothing when `k <= 0`. Walk `j = 1..=k` from the
+   head as it stood at the call, tile `t_j = head0 + j*step`, keeping `last` (index of the last tile
+   built or kept, starting 0):
+   - `Same` (a belt already there facing `dir`): `last = j`, nothing sent.
+   - `Free`: `Step::Belt { t_j, dir }`, `last = j`.
+   - `TooFar`: stop.
+   - `Blocked` at `j`: find `e`, the first index after `j` whose spot is `Free`, looking no further than
+     `last + max_distance` when there's an `under` with `have - used >= 2`. If found: if `e > k`, stop
+     (wait for the cursor to pass the obstacle); else `Step::Underground { t_last, dir }` then
+     `Step::Underground { t_e, dir }`, `used += 2`, `last = e`, go on from `e + 1`. If no underground fits
+     (no `under`, too few, or no free tile in range): skip to the first `Free` index after `j` up to `k`
+     and go on from there as for `Free` (a gap is left); none: stop.
+   At the end `head = head0 + last*step`.
+3. `turn(dir)`: sets `dir` and returns `Step::Belt { head, dir }`.
+4. Tests for `advance`: straight run of 3 from k=3; the cursor off to the side still builds along the line;
+   behind the head nothing; `TooFar` at 3 builds 1-2 and the head stays at 2; obstacle at 2-3, free at 4,
+   cursor at 3 -> belt at 1 only (waits); cursor at 5 -> entrance at 1, exit at 4, belt at 5; the same with
+   `max_distance` 2 -> belt 1, gap, belts 4-5; `have` 1 -> gap; a `Same` tile is skipped without a build;
+   `turn` then advance goes along the new line from the head.
+5. Wiring:
+   - `Controls`: `belt_drag: Option<BeltDrag>`, cleared in `stop_building`.
+   - `build_with_hand`: when the preview's entity kind is `transport-belt`: on the press, build as now
+     and set `belt_drag = BeltDrag::start(preview tile, dir4(p.dir))` (tile = floor of `p.pos`). While held
+     afterwards (not pressed): `advance` to the cursor's tile (floor of the preview position) and send
+     each step as a `Build`: a belt with the hand's item; an underground with the item that places
+     `related_underground` (`placed_by[..][0]`); `dir: dir4 * 4`; `ghost` and `super_forced` from the mode
+     and the preview (a ghost drag stays ghosts); `mirror` false; `slot` the first slot holding that item
+     unless a ghost. Other items keep `Drag` as now.
+   - `spot(tile)` (a `Game` method): a belt-like node on that tile in `self.belts` facing `dir` -> `Same`;
+     facing the opposite way -> `Free` (built over, it turns); facing across -> `Blocked` (crossing a belt
+     is what undergrounds are for). Else `placement::check` for the belt entity at the tile's centre with the
+     drag's direction: Buildable -> Free, Blocked -> Blocked, TooFar -> TooFar (no reach for a ghost
+     drag). Add `pub fn node(&self, tile: (i64, i64)) -> Option<Node>` to `Belts` for this.
+   - `under`: from the belt's `related_underground` and its `max_distance`; `have` = the inventory count of
+     its item, `u32::MAX` for a ghost drag; None when the belt has no related underground.
+   - Rotate (or reverse-rotate) while `belt_drag` is Some and the hand holds belts: the hand turns as now,
+     then `turn(new dir4)` and send its step.
+
+Out of scope: dragging undergrounds or splitters themselves; diagonal drags; the preview showing the
+planned undergrounds before the cursor passes.
+
+Acceptance: the tests above; `cargo test --workspace`, clippy, fmt clean. The behaviour: look.py
+`play-build` (new steps written by the planner).
