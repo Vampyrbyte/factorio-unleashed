@@ -789,6 +789,15 @@ Fixed (EC1, RS1, SH1-SH3, merged into `phase3`; to play again): before wave 3:
   drop targets get a white box and its direction arrow; the poles powering the selected entity get
   a blue square. (Added to Phase 3 by the user.)
 
+**Second play test (2026-12-06):** `play-walk` passed. Fixed on `pt2-fixes` (bridge `mining-tool`):
+the controlled character came in `mv` and was drawn from that track, not its prediction (the
+world drops it now); the tool swings only for ore, trees and rocks (`me` `tl`, the bridge's
+`TOOL_MINED` table, to grow as tests find more); the bridge's `msg` lines go to the client's log.
+Hand mining of ore, trees and rocks checked working. Still failing in `play-hands`, before wave 3:
+- Two belts facing each other (both in or both out) draw an overlapping animation the game hasn't.
+- Zoomed far in, a ~1 px line between each belt piece and the next.
+Mining's UI (the progress bar and such) comes later.
+
 **To do later (from the user's look.py, 2026-12-06):** the shadow along the shore is too dark
 (`shore` failed). The map key should open a real map view (the map picture, radar coverage,
 zooming back in to the detailed view) instead of a free camera over the detailed view.

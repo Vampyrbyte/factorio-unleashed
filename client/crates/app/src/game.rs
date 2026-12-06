@@ -312,6 +312,7 @@ impl Game {
                             self.foot_frames.clear();
                             self.last_pos.clear();
                         }
+                        ServerMsg::Notice(text) => log::info!("bridge: {text}"),
                         ServerMsg::BeltSim(b) => {
                             apply_belt_sim(&mut self.belt_sim, b);
                             if !b.meta.is_empty() {

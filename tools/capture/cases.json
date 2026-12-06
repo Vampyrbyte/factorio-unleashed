@@ -47,7 +47,8 @@
   {"name": "play-hands", "at": "-60,-80", "play": [
     "Move the mouse over chests, belts, inserters and the substations: the game's cursor box (four corner brackets) fits round each, follows the mouse from one to the next, and isn't there over bare ground.",
     "Hover an inserter: what it takes from and puts into get white boxes, and its line and arrow show where it picks up and drops; the poles powering it get blue boxes. Hover a chest an inserter works with: that inserter gets a white box and its arrow.",
-    "Hold your mine key over a chest or a belt within reach: the character stands and swings, the thing goes away in both windows at the same moment, and mining stops when you let go.",
+    "Hold your mine key over a chest or a belt within reach: the character stands still with no tool swing in both windows, the thing goes away in both windows at the same moment, and mining stops when you let go.",
+  "Walk to some ore, a rock and a tree and hold your mine key over each, close up: the character swings its tool in both windows, ore keeps coming while you hold, and the rock and tree go away when mined. If nothing happens, say which ones and how far away you stood.",
     "Hold a move key and the mine key together over something: the character stands while it mines, then walks on when the thing is gone.",
     "Press your rotate key over an inserter or a belt: it turns the same way in both windows, at once; the reverse-rotate key turns it back.",
     "Stand by a belt with items on it and hold your pick-up key: the items in reach leave the belt in both windows and don't flicker back.",

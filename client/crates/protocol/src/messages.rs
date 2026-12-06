@@ -172,6 +172,9 @@ pub struct Me {
     pub mx: Option<i64>,
     #[serde(default)]
     pub my: Option<i64>,
+    /// 1 while mining something that swings the character's tool (ore, trees, rocks).
+    #[serde(default)]
+    pub tl: u8,
 }
 
 /// The character tab (`cinfo`): multipliers in thousandths, distances in tenths of a tile.
@@ -532,6 +535,8 @@ pub enum ServerMsg {
         speed: f32,
         orientation: f32,
     },
+    /// `msg`: a line the bridge has for the player (why a mine was refused...).
+    Notice(String),
     /// A message type the client doesn't handle yet.
     Other(String),
 }
@@ -629,6 +634,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "u.ss" => ServerMsg::Statuses(records::<2>(array(&v, "l")).map(|[u, s]| (u as u64, s as u8)).collect()),
             "u.md" => ServerMsg::Modules(modules(array(&v, "l"))),
             "u.wd" => wind(&v)?,
+            "msg" => ServerMsg::Notice(v.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
             _ => ServerMsg::Other(t.clone()),
         })
     };

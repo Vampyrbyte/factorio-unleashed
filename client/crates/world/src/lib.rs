@@ -137,6 +137,8 @@ pub struct PlayerState {
     pub shooting: bool,
     /// Mining progress 0-1.
     pub mining: Option<f32>,
+    /// While mining: the mined thing swings the character's tool (ore, trees, rocks; not buildings).
+    pub mining_tool: bool,
     pub vehicle: Option<u64>,
     /// Tiles per tick.
     pub vehicle_speed: Option<f64>,
@@ -154,6 +156,7 @@ pub struct World {
     pub player: Option<(u64, [f64; 2])>,
     /// The controlled character's direction (16-way).
     pub player_dir: u8,
+    /// Moving things from `mv`, but the controlled character (drawn from its prediction).
     pub movers: HashMap<u64, Mover>,
     pub tick: u64,
     /// Chunks whose tiles changed since the renderer last looked (see [`World::take_dirty_tiles`]).
@@ -298,6 +301,7 @@ impl World {
                     angle: m.a.map(|a| a as f64 / 1000.0),
                     shooting: m.sh == 1,
                     mining: m.m.map(|m| m.min(100) as f32 / 100.0),
+                    mining_tool: m.m.is_some() && m.tl == 1,
                     vehicle: m.v,
                     vehicle_speed: m.vs.map(|s| s as f64 / 1000.0),
                     mining_at: match (m.m, m.mx, m.my) {
@@ -318,6 +322,11 @@ impl World {
                 );
                 if part == parts {
                     self.movers = self.mv_round.drain(..).collect();
+                    // The bridge sends every character, the controlled one too: that one is drawn from
+                    // its prediction, which runs on the spot against a wall where a track stands still.
+                    if let Some((u, _)) = self.player {
+                        self.movers.remove(&u);
+                    }
                     self.mover_period = *period;
                     self.movers_tick = tick.unwrap_or(self.tick);
                 }
@@ -333,7 +342,11 @@ impl World {
             ServerMsg::Modules(l) => self.modules.extend(l.iter().cloned()),
             ServerMsg::Wind { speed, orientation } => self.wind = Some((*speed, *orientation)),
             // The client doesn't take these in yet (the app does).
-            ServerMsg::HandEvents(_) | ServerMsg::PickedUp(_) | ServerMsg::BeltSim(_) | ServerMsg::Other(_) => {}
+            ServerMsg::HandEvents(_)
+            | ServerMsg::PickedUp(_)
+            | ServerMsg::BeltSim(_)
+            | ServerMsg::Notice(_)
+            | ServerMsg::Other(_) => {}
         }
     }
 
@@ -741,7 +754,7 @@ mod tests {
     fn me_sets_the_player_state() {
         let mut w = World::default();
         let env = unleashed_protocol::parse_line(
-            r#"{"t":"me","u":5,"x":256,"y":-512,"d":4,"w":1,"a":125,"sh":1,"m":40,"v":9,"vs":-150}"#,
+            r#"{"t":"me","u":5,"x":256,"y":-512,"d":4,"w":1,"a":125,"sh":1,"m":40,"tl":1,"v":9,"vs":-150}"#,
         )
         .unwrap();
         w.apply(env.tick, &env.msg);
@@ -752,6 +765,7 @@ mod tests {
                 angle: Some(0.125),
                 shooting: true,
                 mining: Some(0.4),
+                mining_tool: true,
                 vehicle: Some(9),
                 vehicle_speed: Some(-0.15),
                 mining_at: None,
@@ -759,6 +773,17 @@ mod tests {
         );
         w.clear_world();
         assert_eq!(w.player_state, PlayerState::default());
+    }
+
+    #[test]
+    fn the_controlled_character_is_not_a_mover() {
+        let mut w = World::default();
+        for line in [r#"{"t":"me","u":5,"x":0,"y":0}"#, r#"{"t":"mv","part":1,"parts":1,"l":[[5,1,0,0],[6,1,256,0]]}"#]
+        {
+            let env = unleashed_protocol::parse_line(line).unwrap();
+            w.apply(env.tick, &env.msg);
+        }
+        assert_eq!(w.movers.keys().copied().collect::<Vec<_>>(), vec![6]);
     }
 
     #[test]
