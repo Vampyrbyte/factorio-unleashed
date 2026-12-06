@@ -6,19 +6,23 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use glam::DVec2;
+use unleashed_assets::collision::BoxTiles;
 use unleashed_assets::{BeltShape, InserterArm, ModuleLook, RenderLayer, SmokeSource, pose};
 use unleashed_protocol::{BeltSimMsg, Command, Connection, NetEvent, ServerMsg};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
+use unleashed_world::walk::{WalkPredictor, Walker};
 use unleashed_world::{CHUNK_SIZE, EntityProto, PlayerState, World};
 
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation, stack_offsets};
+use crate::ground::{NearGround, blocking_ids};
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
 use crate::lighting::{self, LitLamp};
 use crate::machines::MachineLook;
 use crate::movers::{MoverLook, mover_look};
 use crate::particles::{DrawnParticle, Particles, SpawnAt, foot_event, footprint_spawn, particle_seed, turned};
+use crate::pick::{self, Picked};
 use crate::smoke::{DrawnPuff, Emitter, Smoke};
 use crate::wires;
 
@@ -134,6 +138,18 @@ pub struct Game {
     /// exactly where the bridge last put them (false: offscreen captures, which compare against the
     /// game's own frame of that tick).
     pub glide_movers: bool,
+    /// The controlled character predicted from the client's own input (see `world::walk`).
+    walk: WalkPredictor,
+    /// The client plays (sends input and predicts): false for `--spectate` and offscreen.
+    pub playing: bool,
+    /// The entity the cursor is on, boxed in the scene (set by the app each frame).
+    pub hovered: Option<Picked>,
+    /// The blocking prototypes' collision boxes by id, and the (prototype count, database loaded) they
+    /// were built for.
+    blocking: HashMap<u32, BoxTiles>,
+    blocking_for: (usize, bool),
+    /// Where the walk prediction last showed the character.
+    walk_shown: Option<[f64; 2]>,
 }
 
 impl Game {
@@ -182,6 +198,12 @@ impl Game {
             tracks: Tracks::default(),
             predicted: Predicted::default(),
             glide_movers: true,
+            walk: Default::default(),
+            playing: true,
+            hovered: None,
+            blocking: HashMap::new(),
+            blocking_for: (0, false),
+            walk_shown: None,
         })
     }
 
@@ -264,11 +286,14 @@ impl Game {
                                 let walking = state.walking || state.vehicle_speed.is_some_and(|s| s.abs() > 1e-6);
                                 let tick = env.tick.unwrap_or(self.world.tick);
                                 self.predicted.push(Sample { tick, pos, orientation: None }, walking);
+                                self.walk.push(tick, pos, walking);
                             }
                         }
                         ServerMsg::Welcome(_) | ServerMsg::Surface(_) => {
                             self.tracks.clear();
                             self.predicted.clear();
+                            self.walk.clear();
+                            self.walk_shown = None;
                         }
                         _ => {}
                     }
@@ -480,6 +505,24 @@ impl Game {
     /// the track has a sample, where the world has the character. None without a character.
     /// Without `glide_movers` (offscreen), exactly where the last `me` put it.
     pub fn player_pose(&mut self, ticks: f64) -> Option<Pose> {
+        if self.walk_predicted()
+            && let Some(walker) = self.walker()
+            && let Some(db) = self.graphics.as_ref().and_then(|g| g.db.as_ref())
+        {
+            let key = (self.world.entity_protos.len(), true);
+            if self.blocking_for != key {
+                self.blocking = blocking_ids(&self.world, &db.collision);
+                self.blocking_for = key;
+            }
+            let at = self.walk_shown.or(self.world.player.map(|(_, p)| p));
+            if let Some(at) = at {
+                let ground = NearGround::gather(&self.world, &db.collision, &self.blocking, at);
+                if let Some(pose) = self.walk.at(ticks, &walker, &ground) {
+                    self.walk_shown = Some(pose.pos);
+                    return Some(pose);
+                }
+            }
+        }
         if self.glide_movers
             && let Some(pose) = self.predicted.at(ticks)
         {
@@ -487,6 +530,41 @@ impl Game {
         }
         let (_, pos) = self.world.player?;
         Some(Pose { pos, orientation: 0.0, distance: 0.0, speed: 0.0 })
+    }
+
+    /// The walk the client asks for from now (clock time `ticks`): the predictor's input. Sends
+    /// nothing (the app sends `Command::Walk`).
+    // Nothing calls this until the input is wired in (IW1).
+    #[allow(dead_code)]
+    pub fn set_walk(&mut self, ticks: f64, dir: Option<u8>) {
+        self.walk.set_input(ticks.floor().max(0.0) as u64, dir);
+    }
+
+    /// Sends a command to the bridge.
+    // Nothing calls this until the input is wired in (IW1).
+    #[allow(dead_code)]
+    pub fn send(&self, c: Command) {
+        self.conn.send(c);
+    }
+
+    /// The static entity under `p` (tiles).
+    // Nothing calls this until the input is wired in (IW1).
+    #[allow(dead_code)]
+    pub fn pick(&self, p: [f64; 2]) -> Option<Picked> {
+        pick::pick(&self.world, p)
+    }
+
+    /// The controlled character's walking speed and collision box, from the data dump.
+    fn walker(&self) -> Option<Walker> {
+        let db = self.graphics.as_ref()?.db.as_ref()?;
+        let (_, ep) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
+        let c = db.collision.characters.get(&ep.name)?;
+        Some(walker_of(c.running_speed, c.collision_box, self.world.run_factor()))
+    }
+
+    /// Whether the controlled character is drawn from the walk prediction.
+    fn walk_predicted(&self) -> bool {
+        self.playing && self.glide_movers && self.world.player_state.vehicle.is_none() && self.walker().is_some()
     }
 
     /// The sprites and boxes the last `scene` built (so they can be taken again after other calls).
@@ -569,10 +647,12 @@ impl Game {
             .collect();
         // The controlled character's look, from its predicted pose. Its prototype is the one it's drawn with.
         let mut player_proto = None;
+        let walk_predicted = self.walk_predicted();
         let player_look = player_pose.and_then(|pose| {
             let (&proto, _) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
             let state = &self.world.player_state;
             let facing = match state.angle {
+                _ if walk_predicted && pose.speed > 0.0 => pose.orientation,
                 Some(a) if state.walking => a,
                 _ => self.world.player_dir as f64 / 16.0,
             };
@@ -1213,6 +1293,9 @@ impl Game {
             let wire_ends: Vec<WireEnds> =
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
             g.place_wires(&wire_ends, &mut self.sorted);
+            if let Some(h) = self.hovered {
+                g.place_cursor_box(h.sel, &mut self.sorted);
+            }
             g.flush();
         }
         self.sorted.sort_by_key(|(k, _)| *k);
@@ -1243,6 +1326,12 @@ const MOVING_SPEED: f64 = 0.005;
 const MAX_PARTICLE_TICKS: u64 = 10;
 
 /// The animation time movers are drawn at: `mover_period` ticks behind the clock when gliding.
+/// The walker for a character prototype: its running speed (tiles per tick) times the bridge's
+/// multiplier, and its collision box.
+fn walker_of(running_speed: f64, collision_box: BoxTiles, run_factor: f64) -> Walker {
+    Walker { speed: running_speed * run_factor, collision_box }
+}
+
 fn mover_time(ticks: f64, period: u32, glide: bool) -> f64 {
     if glide { ticks - period as f64 } else { ticks }
 }
@@ -1412,6 +1501,12 @@ fn decorative_spot(tx: i64, ty: i64) -> (i64, i64, u32) {
 #[cfg(test)]
 mod tests {
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
+    #[test]
+    fn walker_speed_is_scaled_by_the_run_factor() {
+        let w = walker_of(0.15, [[-0.2, -0.2], [0.2, 0.2]], 1.3);
+        assert!((w.speed - 0.195).abs() < 1e-12);
+        assert_eq!(w.collision_box, [[-0.2, -0.2], [0.2, 0.2]]);
+    }
 
     use super::*;
 

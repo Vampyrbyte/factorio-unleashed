@@ -937,8 +937,6 @@ impl Graphics {
     /// within 0.01 of one tile both ways, else the four corners from `corner_places`. Sort key
     /// `(2, RenderLayer::AirObject, i64::MAX, i64::MAX, i)` (over everything in the object pass).
     /// Nothing when the database has no cursor box.
-    // Nothing calls this until the game draws the cursor (GW1).
-    #[allow(dead_code)]
     pub fn place_cursor_box(&mut self, b: [f64; 4], out: &mut Vec<(SortKey, SpriteInstance)>) {
         // The database is taken out while the sprites are pushed (the pictures are read from it).
         let Some(db) = self.db.take() else { return };

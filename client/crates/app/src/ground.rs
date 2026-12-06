@@ -3,7 +3,6 @@
 //!
 //! Gathered once a frame for `world::walk`. Movers (biters, cars) are not obstacles: the game
 //! corrects the character when it walks into one.
-#![allow(dead_code)] // Used by the game once the predictor is wired in (GW1).
 
 use std::collections::HashMap;
 
