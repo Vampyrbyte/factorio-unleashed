@@ -26,11 +26,34 @@ pub enum Control {
     ToggleMap,
     ZoomIn,
     ZoomOut,
+    Build,
+    BuildGhost,
+    SuperForcedBuild,
+    ClearCursor,
+    Pipette,
+    FlipHorizontal,
+    FlipVertical,
+    /// quick-bar-button-1 to 10: the number (1-10).
+    QuickBar(u8),
 }
+
+/// The names of quick-bar-button-1 to 10, indexed by the number minus one.
+const QUICK_BAR_NAMES: [&str; 10] = [
+    "quick-bar-button-1",
+    "quick-bar-button-2",
+    "quick-bar-button-3",
+    "quick-bar-button-4",
+    "quick-bar-button-5",
+    "quick-bar-button-6",
+    "quick-bar-button-7",
+    "quick-bar-button-8",
+    "quick-bar-button-9",
+    "quick-bar-button-10",
+];
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 11] = [
+    pub const ALL: [Control; 28] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -42,6 +65,23 @@ impl Control {
         Control::ToggleMap,
         Control::ZoomIn,
         Control::ZoomOut,
+        Control::Build,
+        Control::BuildGhost,
+        Control::SuperForcedBuild,
+        Control::ClearCursor,
+        Control::Pipette,
+        Control::FlipHorizontal,
+        Control::FlipVertical,
+        Control::QuickBar(1),
+        Control::QuickBar(2),
+        Control::QuickBar(3),
+        Control::QuickBar(4),
+        Control::QuickBar(5),
+        Control::QuickBar(6),
+        Control::QuickBar(7),
+        Control::QuickBar(8),
+        Control::QuickBar(9),
+        Control::QuickBar(10),
     ];
 
     /// The control's name in `config.ini`, such as "move-up" or "reverse-rotate".
@@ -58,6 +98,14 @@ impl Control {
             Control::ToggleMap => "toggle-map",
             Control::ZoomIn => "zoom-in",
             Control::ZoomOut => "zoom-out",
+            Control::Build => "build",
+            Control::BuildGhost => "build-ghost",
+            Control::SuperForcedBuild => "super-forced-build",
+            Control::ClearCursor => "clear-cursor",
+            Control::Pipette => "pipette",
+            Control::FlipHorizontal => "flip-horizontal",
+            Control::FlipVertical => "flip-vertical",
+            Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
 }
@@ -261,7 +309,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 11] = [
+const DEFAULTS: [(&str, &str, &str); 28] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -273,6 +321,23 @@ const DEFAULTS: [(&str, &str, &str); 11] = [
     ("toggle-map", "TAB", "M"),
     ("zoom-in", "mouse-wheel-up", "SHIFT + mouse-wheel-up"),
     ("zoom-out", "mouse-wheel-down", "SHIFT + mouse-wheel-down"),
+    ("build", "mouse-button-1", ""),
+    ("build-ghost", "SHIFT + mouse-button-1", ""),
+    ("super-forced-build", "CONTROL + SHIFT + mouse-button-1", ""),
+    ("clear-cursor", "Q", ""),
+    ("pipette", "Q", ""),
+    ("flip-horizontal", "H", ""),
+    ("flip-vertical", "V", ""),
+    ("quick-bar-button-1", "1", ""),
+    ("quick-bar-button-2", "2", ""),
+    ("quick-bar-button-3", "3", ""),
+    ("quick-bar-button-4", "4", ""),
+    ("quick-bar-button-5", "5", ""),
+    ("quick-bar-button-6", "6", ""),
+    ("quick-bar-button-7", "7", ""),
+    ("quick-bar-button-8", "8", ""),
+    ("quick-bar-button-9", "9", ""),
+    ("quick-bar-button-10", "0", ""),
 ];
 
 /// The bindings of every control the client uses.
@@ -507,5 +572,48 @@ mod tests {
         assert!(s.contains("mine=right mouse button"), "{s}");
         assert!(s.contains("reverse-rotate=SHIFT + R"), "{s}");
         assert!(s.contains("toggle-map=Tab / M"), "{s}");
+    }
+
+    #[test]
+    fn the_building_controls_have_their_defaults() {
+        let kb = Keybinds::parse("");
+        assert_eq!(
+            kb.bindings(Control::BuildGhost),
+            &[Binding { mods: shift(), input: Input::Mouse(MouseButton::Left) }]
+        );
+        assert_eq!(
+            kb.bindings(Control::QuickBar(10)),
+            &[Binding { mods: Mods::default(), input: key(KeyCode::Digit0) }]
+        );
+        assert_eq!(
+            kb.bindings(Control::QuickBar(3)),
+            &[Binding { mods: Mods::default(), input: key(KeyCode::Digit3) }]
+        );
+        assert_eq!(kb.bindings(Control::ClearCursor), &[Binding { mods: Mods::default(), input: key(KeyCode::KeyQ) }]);
+    }
+
+    #[test]
+    fn a_users_quick_bar_line_wins_and_an_empty_one_unbinds_pipette() {
+        let kb = Keybinds::parse("[controls]\nquick-bar-button-2=F2\n; pipette=Q\npipette=\n");
+        assert_eq!(kb.bindings(Control::QuickBar(2)), &[Binding { mods: Mods::default(), input: key(KeyCode::F2) }]);
+        assert!(kb.bindings(Control::Pipette).is_empty());
+        assert_eq!(kb.bindings(Control::ClearCursor), &[Binding { mods: Mods::default(), input: key(KeyCode::KeyQ) }]);
+    }
+
+    #[test]
+    fn build_needs_no_shift_and_build_ghost_needs_it() {
+        let kb = Keybinds::parse("");
+        assert!(kb.pressed(Control::Build, Input::Mouse(MouseButton::Left), Mods::default()));
+        assert!(!kb.pressed(Control::Build, Input::Mouse(MouseButton::Left), shift()));
+        assert!(kb.pressed(Control::BuildGhost, Input::Mouse(MouseButton::Left), shift()));
+    }
+
+    #[test]
+    fn every_control_has_a_distinct_name_and_a_matching_default() {
+        let names: Vec<&str> = Control::ALL.iter().map(|c| c.name()).collect();
+        for (i, name) in names.iter().enumerate() {
+            assert!(!names[..i].contains(name), "{name} is named twice");
+            assert_eq!(DEFAULTS[i].0, *name);
+        }
     }
 }
