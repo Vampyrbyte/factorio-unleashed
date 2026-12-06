@@ -1001,6 +1001,7 @@ impl Game {
                             mover: None,
                             tint: None,
                             layer: None,
+                            ghost: false,
                         };
                         g.place(&placed, &mut self.sorted);
                     }
@@ -1054,6 +1055,7 @@ impl Game {
                 mover,
                 tint: None,
                 layer: None,
+                ghost: false,
             };
             // Belts animate by the game tick, so every belt of a type is in step; a switched-off belt
             // (state 5) stands still. The caps below take the same frame.
@@ -1580,6 +1582,7 @@ fn tinted<'a>(
         mover: None,
         tint: Some(tint),
         layer,
+        ghost: false,
     }
 }
 

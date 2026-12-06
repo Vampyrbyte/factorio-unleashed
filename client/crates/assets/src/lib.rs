@@ -92,6 +92,8 @@ pub struct GraphicsDb {
     pub indication_arrow: Option<Layer>,
     /// An inserter's indication line (`utility-sprites`).
     pub indication_line: Option<Layer>,
+    /// The red striped square marking a tile that blocks a build (`utility-sprites.buildability_collision`).
+    pub buildability_collision: Option<Layer>,
     /// Electric poles' reach and which entities use electricity, see [`power::PowerDb`].
     pub power: power::PowerDb,
 }
@@ -115,6 +117,7 @@ impl GraphicsDb {
         db.cursor_related = cursor::CursorBox::from_dump_kind(dump, "multiplayer_selection");
         db.indication_arrow = cursor::utility_layer(dump, "indication_arrow");
         db.indication_line = cursor::utility_layer(dump, "indication_line");
+        db.buildability_collision = cursor::utility_layer(dump, "buildability_collision");
         db.power = power::PowerDb::from_dump(dump);
         log::info!(
             "collision: {} blocking entity prototypes, {} blocking tiles",
@@ -196,5 +199,24 @@ impl GraphicsDb {
             }
         }
         db
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn from_dump_reads_the_buildability_collision_mark() {
+        let dump = json!({"utility-sprites": {"default": {"buildability_collision": {
+            "filename": "__core__/graphics/utility/buildability-collision.png", "width": 64, "height": 64,
+            "scale": 0.5}}}});
+        let db = GraphicsDb::from_dump(&dump);
+        let mark = db.buildability_collision.expect("the mark is read");
+        assert_eq!(mark.size_tiles(), [1.0, 1.0]);
+        assert_eq!(mark.shift, [0.0, 0.0]);
+        assert!(GraphicsDb::from_dump(&json!({})).buildability_collision.is_none());
     }
 }
