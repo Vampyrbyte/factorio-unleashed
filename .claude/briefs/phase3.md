@@ -1980,8 +1980,8 @@ Steps:
    f32 = 0.5;` (premultiplied: the colour and its coverage both scaled).
 5. `encode`: the object sprites are `shadows..ghost_start`; then, when `ghost_end > ghost_start`:
    clear the ghost buffer, `draw_ghosts(ghost_start..ghost_end)`, then a pass on `target` (the same
-   view the object sprites use) applying it, before the boxes? No: keep `draw_boxes` in the object
-   pass; the ghost layer goes over it. Then the lights as now (`ghost_end == lights`).
+   view the object sprites use) applying it. `draw_boxes` stays in the object pass, so the ghost
+   layer goes over the boxes. Then the lights as now (`ghost_end == lights`).
 6. A sprite with `SPRITE_GHOST` and `SPRITE_LIGHT` doesn't happen (the app drops lights from ghosts).
 
 Out of scope: the app side (which sprites get the flag: BF2).
