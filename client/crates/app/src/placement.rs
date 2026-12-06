@@ -420,4 +420,149 @@ mod tests {
         let tiles: Vec<_> = tiles_in(&r).collect();
         assert_eq!(tiles, vec![(5, 5), (5, 6), (5, 7)]);
     }
+
+    /// Adds the fixtures the edge-case tests use, to the world and the db: a 3x3 "assembler" and a
+    /// "wet-assembler" that also masks water, a 2x1 "wide" that turns (and "wide-fast", its
+    /// fast-replace twin), and a 1x1 "block" with half-tile edges. Ids 30 to 34 in the world.
+    fn edge_fixtures(w: &mut World, db: &mut BuildDb) {
+        for (id, name) in [(30, "assembler"), (31, "wet-assembler"), (32, "wide"), (33, "wide-fast"), (34, "block")] {
+            w.entity_protos.insert(
+                id,
+                EntityProto { name: name.into(), kind: name.into(), selection: [0.0; 4], map_colour: [0, 0, 0] },
+            );
+        }
+        let mut assembler = proto(1.4, &["object"]);
+        assembler.size = [3, 3];
+        let mut wet = assembler.clone();
+        wet.layers = set(&["object", "water_tile"]);
+        let wide = BuildProto {
+            size: [2, 1],
+            rotation: 4,
+            fast_replace: Some("wide".into()),
+            collision_box: [[-0.9, -0.4], [0.9, 0.4]],
+            ..proto(0.5, &["object"])
+        };
+        db.entities.insert("assembler".into(), assembler);
+        db.entities.insert("wet-assembler".into(), wet);
+        db.entities.insert("wide".into(), wide.clone());
+        db.entities.insert("wide-fast".into(), wide);
+        db.entities.insert("block".into(), proto(0.5, &["object"]));
+    }
+
+    #[test]
+    fn a_chest_beside_a_chest_is_buildable() {
+        let mut w = world();
+        place(&mut w, entity(20, 5.5, 5.5, 0));
+        assert_eq!(at(&w, &db(), "chest", [6.5, 5.5]), Verdict::Buildable);
+    }
+
+    #[test]
+    fn boxes_that_only_touch_do_not_block() {
+        let mut w = world();
+        let mut db = db();
+        edge_fixtures(&mut w, &mut db);
+        // The block at 5.5 spans 5.0..6.0 exactly. At 6.5 it spans 6.0..7.0 (touching): clear. At
+        // 6.4 it spans 5.9..6.9 (overlapping): blocked.
+        place(&mut w, entity(34, 5.5, 5.5, 0));
+        assert_eq!(at(&w, &db, "block", [6.5, 5.5]), Verdict::Buildable);
+        assert_eq!(at(&w, &db, "block", [6.4, 5.5]), Verdict::Blocked);
+    }
+
+    #[test]
+    fn a_belt_beside_an_assembler_is_judged_by_the_edges() {
+        let mut w = world();
+        let mut db = db();
+        edge_fixtures(&mut w, &mut db);
+        // The assembler at 10.5 spans x 9.1..11.9. A belt at 12.5 spans 12.1..12.9, clear of it;
+        // a belt at 11.5 spans 11.1..11.9, inside it.
+        place(&mut w, entity(30, 10.5, 20.5, 0));
+        assert_eq!(at(&w, &db, "belt", [12.5, 20.5]), Verdict::Buildable);
+        assert_eq!(at(&w, &db, "belt", [11.5, 20.5]), Verdict::Blocked);
+    }
+
+    #[test]
+    fn an_entity_across_a_chunk_edge_blocks() {
+        let mut w = world();
+        let mut db = db();
+        edge_fixtures(&mut w, &mut db);
+        // The assembler centre is at x 32.5, in chunk (1, 0): it spans x 31.1..33.9.
+        w.chunks.insert((1, 0), Chunk { tiles: vec![1; TILES_PER_CHUNK], entities: vec![entity(30, 32.5, 5.5, 0)] });
+        // A chest at 31.5 spans 31.15..31.85 (inside the assembler, across the chunk edge). At 30.5
+        // it spans 30.15..30.85, clear of 31.1.
+        assert_eq!(at(&w, &db, "chest", [31.5, 5.5]), Verdict::Blocked);
+        assert_eq!(at(&w, &db, "chest", [30.5, 5.5]), Verdict::Buildable);
+    }
+
+    #[test]
+    fn negative_coordinates_use_their_own_chunks() {
+        let mut w = world();
+        let db = db();
+        // Chunk (-1, -1) is all grass, with a chest at -0.5, -0.5.
+        w.chunks.insert((-1, -1), Chunk { tiles: vec![1; TILES_PER_CHUNK], entities: vec![entity(20, -0.5, -0.5, 0)] });
+        assert_eq!(at(&w, &db, "chest", [-0.5, -0.5]), Verdict::Buildable);
+        assert_eq!(at(&w, &db, "box", [-0.5, -0.5]), Verdict::Blocked);
+        // A chest at -1.5 spans -1.85..-1.15, clear of the chest at -0.5 (-0.85..-0.15).
+        assert_eq!(at(&w, &db, "chest", [-1.5, -0.5]), Verdict::Buildable);
+    }
+
+    #[test]
+    fn a_three_by_three_on_tile_edges_meets_only_the_tiles_it_covers() {
+        let mut w = world();
+        let mut db = db();
+        edge_fixtures(&mut w, &mut db);
+        // Water on tile (7, 25) only.
+        w.chunks.get_mut(&(0, 0)).unwrap().tiles[(25 * CHUNK_SIZE + 7) as usize] = 2;
+        // At 5.5 the 3x3 spans x 4.1..6.9: it stops short of tile 7, so the wet one is clear.
+        assert_eq!(at(&w, &db, "assembler", [5.5, 25.5]), Verdict::Buildable);
+        assert_eq!(at(&w, &db, "wet-assembler", [5.5, 25.5]), Verdict::Buildable);
+        // At 6.5 it spans 5.1..7.9: it reaches tile 7, so the wet one is blocked; the dry one is not.
+        assert_eq!(at(&w, &db, "wet-assembler", [6.5, 25.5]), Verdict::Blocked);
+        assert_eq!(at(&w, &db, "assembler", [6.5, 25.5]), Verdict::Buildable);
+        // At 4.5 it spans 3.1..5.9 (tiles 3 to 5): clear.
+        assert_eq!(at(&w, &db, "wet-assembler", [4.5, 25.5]), Verdict::Buildable);
+    }
+
+    #[test]
+    fn a_turned_entity_blocks_by_its_turned_box() {
+        let mut w = world();
+        let mut db = db();
+        edge_fixtures(&mut w, &mut db);
+        // The wide at 15.0, 15.5 facing east: its box is turned to x 14.6..15.4, y 14.6..16.4.
+        place(&mut w, entity(32, 15.0, 15.5, 4));
+        assert_eq!(at(&w, &db, "chest", [15.5, 14.5]), Verdict::Blocked);
+        assert_eq!(at(&w, &db, "chest", [15.0, 16.9]), Verdict::Buildable);
+        assert_eq!(at(&w, &db, "chest", [16.5, 15.5]), Verdict::Buildable);
+    }
+
+    #[test]
+    fn fast_replace_needs_the_same_turned_footprint() {
+        let mut w = world();
+        let mut db = db();
+        edge_fixtures(&mut w, &mut db);
+        place(&mut w, entity(32, 15.0, 15.5, 0));
+        // "wide-fast" shares the group and the footprint facing north: it replaces the wide.
+        assert_eq!(at(&w, &db, "wide-fast", [15.0, 15.5]), Verdict::Buildable);
+        // Facing east the footprint is 1x2 against 2x1: no replacement, and the boxes overlap.
+        assert_eq!(
+            check(&w, &db, "wide-fast", &db.entities["wide-fast"], [15.0, 15.5], 4, None, None),
+            Verdict::Blocked
+        );
+        // The same name always replaces at the exact spot (the bridge turns it), whatever its footprint.
+        assert_eq!(check(&w, &db, "wide", &db.entities["wide"], [15.0, 15.5], 4, None, None), Verdict::Buildable);
+    }
+
+    #[test]
+    fn a_south_facing_pump_needs_water_ahead_turned_round() {
+        let w = world();
+        let db = db();
+        let pump = &db.entities["pump"];
+        // Facing south (dir 8) the pump's box is north's turned 180 degrees: x -0.6..0.6, y -0.3..1.05.
+        // Its rule areas: the first is x -0.4..0.4, y -0.4..0.4 (unchanged); the second, north's
+        // [[-1, -2], [1, -1]], is [[-1, 1], [1, 2]].
+        // At 10.5, 7.5 the second rule covers x 9.5..11.5, y 8.5..9.5: all water. The first covers
+        // x 10.1..10.9, y 7.1..7.9: grass. Buildable.
+        assert_eq!(check(&w, &db, "pump", pump, [10.5, 7.5], 8, None, None), Verdict::Buildable);
+        // At 10.5, 6.5 the second rule covers y 7.5..8.5, which includes grass in row 7. Blocked.
+        assert_eq!(check(&w, &db, "pump", pump, [10.5, 6.5], 8, None, None), Verdict::Blocked);
+    }
 }
