@@ -348,7 +348,7 @@ pub struct DecorativesMsg {
     pub list: Vec<Decorative>,
 }
 
-/// One `ie` record: `kind` 1 picked, 2 dropped, 3 status, 4 sync, 5 gone, 6 placed.
+/// One `ie` record: `kind` 1 picked, 2 dropped, 3 status, 4 sync, 5 gone, 6 placed, 7 set off.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HandEvent {
     pub kind: u8,
