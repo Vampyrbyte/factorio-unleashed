@@ -1,6 +1,7 @@
 //! Game assets: the user's Factorio install, the prototype data dump, and graphics compiled from
 //! it. Wube's files are read from the install at runtime and never copied into this project.
 
+pub mod building;
 pub mod collision;
 pub mod cursor;
 pub mod graphics;
@@ -79,6 +80,8 @@ pub struct GraphicsDb {
     pub missing: BTreeMap<String, Vec<String>>,
     /// What blocks a character, and the tiles' walking speeds (see [`collision`]).
     pub collision: CollisionDb,
+    /// What building needs: footprints, placements, tile rules and tints (see [`building`]).
+    pub building: building::BuildDb,
     /// The cursor box's pictures (`utility-sprites`), see [`cursor::CursorBox`].
     pub cursor_box: Option<cursor::CursorBox>,
     /// The electricity cursor box (blue), see [`cursor::CursorBox::from_dump_kind`].
@@ -105,6 +108,7 @@ impl GraphicsDb {
         db.wire_pictures = WirePictures::from_dump(dump);
         db.daytime_lut = DaytimeLut::from_dump(dump);
         db.collision = CollisionDb::from_dump(dump);
+        db.building = building::BuildDb::from_dump(dump);
         db.cursor_box = cursor::CursorBox::from_dump(dump);
         db.cursor_power = cursor::CursorBox::from_dump_kind(dump, "electricity");
         // The white box (the vanilla sheet's fifth, which "train_visualization" shares).

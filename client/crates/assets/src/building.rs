@@ -1,0 +1,553 @@
+//! Building data from the prototype dump: each entity's footprint, grid, rotation step, collision box
+//! and mask, tile rules and whether it flips; each item's entity and the items that build each
+//! entity; the tiles' collision layers; and the game's preview and ghost tints. Everything is read
+//! by type and by field, so mods work as vanilla does.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::Value;
+
+use crate::collision::{BoxTiles, box_of, layers, mask_value};
+use crate::graphics::num;
+
+/// Item types the hand doesn't build with: rail planners (the rail planner is out of scope for now).
+const NOT_HAND_PLACED_ITEM_TYPES: [&str; 1] = ["rail-planner"];
+
+/// Entity types the hand doesn't build with: rolling stock, which the bridge builds its own way.
+const NOT_HAND_PLACED_ENTITY_TYPES: [&str; 5] =
+    ["locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon", "infinity-cargo-wagon"];
+
+/// A tile rule: the tiles under one area of a building's footprint must (or must not) be some kind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileRule {
+    /// North-facing, relative to the entity's position.
+    pub area: BoxTiles,
+    /// The tile must have one of these layers (none: no need).
+    pub required: HashSet<String>,
+    /// The tile must have none of these layers.
+    pub colliding: HashSet<String>,
+}
+
+/// An entity prototype's building data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuildProto {
+    /// Its type (`assembling-machine`...).
+    pub kind: String,
+    /// Tiles wide and high, facing north.
+    pub size: [u32; 2],
+    /// `build_grid_size` (2 for rails), else 1.
+    pub grid: u32,
+    /// How far one rotate turns it, in 16-way steps: 0 with `not-rotatable`, 1 with
+    /// `building-direction-16-way`, 2 with `building-direction-8-way`, else 4.
+    pub rotation: u8,
+    /// The fast-replace group, when it has one.
+    pub fast_replace: Option<String>,
+    /// North-facing.
+    pub collision_box: BoxTiles,
+    /// The collision layers of its mask.
+    pub layers: HashSet<String>,
+    /// The mask's `colliding_with_tiles_only`.
+    pub tiles_only: bool,
+    /// The mask's `not_colliding_with_itself`.
+    pub not_self: bool,
+    /// The tile rules that decide where it can stand.
+    pub tile_rules: Vec<TileRule>,
+    /// It has fluid boxes (`fluid_box`, `fluid_boxes`, `input_fluid_box` or `output_fluid_box`):
+    /// flipping changes it.
+    pub flippable: bool,
+}
+
+/// The game's preview and ghost tints, RGBA 0-1, straight alpha.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewTints {
+    /// Drawn where the building can go (no tint).
+    pub buildable: [f32; 4],
+    /// Drawn where it is blocked.
+    pub not_buildable: [f32; 4],
+    /// Drawn where it can go but is out of reach.
+    pub too_far: [f32; 4],
+    /// Drawn for a ghost.
+    pub ghost: [f32; 4],
+}
+
+impl Default for PreviewTints {
+    fn default() -> Self {
+        Self {
+            buildable: [1.0, 1.0, 1.0, 1.0],
+            not_buildable: [1.0, 0.4, 0.4, 1.0],
+            too_far: [0.6, 0.6, 0.3, 0.1],
+            ghost: [15.0 / 255.0, 133.0 / 255.0, 1.0, 112.0 / 255.0],
+        }
+    }
+}
+
+/// Everything the hand and the preview need to know about what can be built.
+#[derive(Debug, Clone, Default)]
+pub struct BuildDb {
+    /// Every entity prototype with a `collision_box`, by name.
+    pub entities: HashMap<String, BuildProto>,
+    /// Item -> the entity it builds (`place_result`), for items the hand can build with.
+    pub places: HashMap<String, String>,
+    /// Entity -> the items that build it: its `placeable_by` items first (in their order), then the
+    /// other items whose `place_result` is it, by name; no repeats.
+    pub placed_by: HashMap<String, Vec<String>>,
+    /// Tiles' collision layers, by name (empty for a tile without a mask).
+    pub tile_layers: HashMap<String, HashSet<String>>,
+    /// The preview and ghost tints.
+    pub tints: PreviewTints,
+}
+
+/// One coordinate snapped as the bridge snaps a build (building.lua `snap`): grid 2 ->
+/// `floor(v / 2) * 2 + 1`; an odd size -> `floor(v) + 0.5`; an even size -> `floor(v + 0.5)`.
+pub fn snap(v: f64, size: u32, grid: u32) -> f64 {
+    if grid == 2 {
+        return (v / 2.0).floor() * 2.0 + 1.0;
+    }
+    if size % 2 == 1 { v.floor() + 0.5 } else { (v + 0.5).floor() }
+}
+
+impl BuildProto {
+    /// `size`, swapped when `dir` is exactly east (4) or west (12), as the bridge does.
+    pub fn turned_size(&self, dir: u8) -> [u32; 2] {
+        if dir == 4 || dir == 12 { [self.size[1], self.size[0]] } else { self.size }
+    }
+
+    /// Where the bridge puts it for a cursor at `p` (tiles) facing `dir`: each axis through `snap`
+    /// with `turned_size` and `grid`.
+    pub fn snapped(&self, p: [f64; 2], dir: u8) -> [f64; 2] {
+        let size = self.turned_size(dir);
+        [snap(p[0], size[0], self.grid), snap(p[1], size[1], self.grid)]
+    }
+}
+
+impl BuildDb {
+    /// Reads the entities, items, placements, tiles and tints from the data dump.
+    pub fn from_dump(dump: &Value) -> Self {
+        let Some(types) = dump.as_object() else { return Self::default() };
+        let mut db = Self { tints: tints(dump), ..Self::default() };
+
+        // The type of each entity prototype, by name (items with the same name have none).
+        let mut kinds: HashMap<&str, &str> = HashMap::new();
+        for (kind, protos) in types {
+            for (name, proto) in protos.as_object().into_iter().flatten() {
+                if box_of_entity(proto).is_some() {
+                    kinds.insert(name.as_str(), kind.as_str());
+                }
+            }
+        }
+
+        for (kind, protos) in types {
+            for (name, proto) in protos.as_object().into_iter().flatten() {
+                if let Some(b) = build_proto(dump, kind, proto) {
+                    db.entities.insert(name.clone(), b);
+                }
+            }
+        }
+
+        // Items in sorted order, so that a name given twice always resolves the same way.
+        for (kind, protos) in sorted(types.iter()) {
+            if NOT_HAND_PLACED_ITEM_TYPES.contains(&kind.as_str()) {
+                continue;
+            }
+            for (name, proto) in sorted(protos.as_object().into_iter().flatten()) {
+                if proto.get("stack_size").is_none() {
+                    continue;
+                }
+                let Some(place) = proto.get("place_result").and_then(Value::as_str).filter(|p| !p.is_empty()) else {
+                    continue;
+                };
+                if kinds.get(place).is_some_and(|t| NOT_HAND_PLACED_ENTITY_TYPES.contains(t)) {
+                    continue;
+                }
+                db.places.insert(name.clone(), place.to_string());
+            }
+        }
+
+        // Each entity's items: its own `placeable_by` first, then the items that name it.
+        let mut by_entity: HashMap<String, Vec<String>> = HashMap::new();
+        for (item, entity) in sorted(db.places.iter()) {
+            by_entity.entry(entity.clone()).or_default().push(item.clone());
+        }
+        db.placed_by = by_entity.clone();
+        for protos in types.values() {
+            for (name, proto) in protos.as_object().into_iter().flatten() {
+                let mut list: Vec<String> = Vec::new();
+                for item in placeable_items(proto) {
+                    if db.places.contains_key(&item) && !list.contains(&item) {
+                        list.push(item);
+                    }
+                }
+                for item in by_entity.get(name).into_iter().flatten() {
+                    if !list.contains(item) {
+                        list.push(item.clone());
+                    }
+                }
+                if !list.is_empty() {
+                    db.placed_by.insert(name.clone(), list);
+                }
+            }
+        }
+
+        for (name, proto) in types.get("tile").and_then(Value::as_object).into_iter().flatten() {
+            let mask = proto.get("collision_mask").map(layers).unwrap_or_default();
+            db.tile_layers.insert(name.clone(), mask);
+        }
+        db
+    }
+
+    /// The entity `item` builds and its data; None for items that build nothing, or whose entity
+    /// isn't in `entities`.
+    pub fn item_entity(&self, item: &str) -> Option<(&str, &BuildProto)> {
+        let entity = self.places.get(item)?;
+        let (name, proto) = self.entities.get_key_value(entity)?;
+        Some((name.as_str(), proto))
+    }
+}
+
+/// A prototype's collision box, when it has one the collision code reads.
+fn box_of_entity(proto: &Value) -> Option<BoxTiles> {
+    proto.get("collision_box").and_then(box_of)
+}
+
+/// A prototype's entry as a building (None when it has no collision box).
+fn build_proto(dump: &Value, kind: &str, proto: &Value) -> Option<BuildProto> {
+    let collision_box = box_of_entity(proto)?;
+    let flags: Vec<&str> = proto
+        .get("flags")
+        .and_then(Value::as_array)
+        .map(|f| f.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let has = |flag: &str| flags.contains(&flag);
+
+    let rotation = if has("not-rotatable") {
+        0
+    } else if has("building-direction-16-way") {
+        1
+    } else if has("building-direction-8-way") {
+        2
+    } else {
+        4
+    };
+    let size = [
+        axis_size(num(proto, "tile_width"), collision_box[0][0], collision_box[1][0]),
+        axis_size(num(proto, "tile_height"), collision_box[0][1], collision_box[1][1]),
+    ];
+    let mask = mask_value(dump, kind, proto);
+    let flag_of = |key: &str| mask.and_then(|m| m.get(key)).and_then(Value::as_bool).unwrap_or(false);
+    let tile_rules = proto
+        .get("tile_buildability_rules")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|rule| {
+            let area = rule.get("area").and_then(box_of)?;
+            let tiles = |key: &str| rule.get(key).map(layers).unwrap_or_default();
+            Some(TileRule { area, required: tiles("required_tiles"), colliding: tiles("colliding_tiles") })
+        })
+        .collect();
+
+    Some(BuildProto {
+        kind: kind.to_string(),
+        size,
+        grid: num(proto, "build_grid_size").map_or(1, |g| (g as u32).max(1)),
+        rotation,
+        fast_replace: proto
+            .get("fast_replaceable_group")
+            .and_then(Value::as_str)
+            .filter(|g| !g.is_empty())
+            .map(String::from),
+        collision_box,
+        layers: mask.map(layers).unwrap_or_default(),
+        tiles_only: flag_of("colliding_with_tiles_only"),
+        not_self: flag_of("not_colliding_with_itself"),
+        tile_rules,
+        flippable: ["fluid_box", "fluid_boxes", "input_fluid_box", "output_fluid_box"]
+            .iter()
+            .any(|k| proto.get(k).is_some()),
+    })
+}
+
+/// A footprint's size along one axis, in tiles: `tile_width` when given, else the box's extent
+/// rounded up (a box a whisker over a whole tile still takes one tile).
+fn axis_size(tile: Option<f64>, lo: f64, hi: f64) -> u32 {
+    let tiles = tile.unwrap_or_else(|| (hi - lo - 1e-6).ceil());
+    tiles.max(1.0) as u32
+}
+
+/// The items an entity's `placeable_by` lists: one object, or a list of them, by `item` name.
+fn placeable_items(proto: &Value) -> Vec<String> {
+    let item = |v: &Value| v.get("item").and_then(Value::as_str).map(String::from);
+    match proto.get("placeable_by") {
+        Some(Value::Array(list)) => list.iter().filter_map(item).collect(),
+        Some(v) => item(v).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+/// The preview and ghost tints from `utility-constants.default`. A missing or unreadable one keeps
+/// its default.
+fn tints(dump: &Value) -> PreviewTints {
+    let mut t = PreviewTints::default();
+    let Some(d) = dump.get("utility-constants").and_then(|u| u.get("default")) else { return t };
+    let preview = d.get("build_preview_tints").and_then(|p| p.get("entity"));
+    let read = |v: Option<&Value>, out: &mut [f32; 4]| {
+        if let Some(c) = v.and_then(colour) {
+            *out = c;
+        }
+    };
+    read(d.get("building_no_tint"), &mut t.buildable);
+    read(preview.and_then(|p| p.get("not_buildable")), &mut t.not_buildable);
+    read(preview.and_then(|p| p.get("buildable_too_far")), &mut t.too_far);
+    read(d.get("ghost_shaderless_tint").and_then(|g| g.get("ghost_tint")), &mut t.ghost);
+    t
+}
+
+/// A colour from the dump: `[r, g, b]`, `[r, g, b, a]` or `{r, g, b, a?}`. Alpha defaults to 1. When
+/// any component is over 1 the values are 0-255, and all four are divided by 255.
+fn colour(v: &Value) -> Option<[f32; 4]> {
+    let (rgb, alpha): (Vec<f64>, Option<f64>) = match v {
+        Value::Array(a) if a.len() == 3 || a.len() == 4 => {
+            let n = a.iter().map(Value::as_f64).collect::<Option<Vec<f64>>>()?;
+            (n[..3].to_vec(), n.get(3).copied())
+        }
+        Value::Object(o) => {
+            let rgb =
+                ["r", "g", "b"].iter().map(|k| o.get(*k).and_then(Value::as_f64)).collect::<Option<Vec<f64>>>()?;
+            (rgb, o.get("a").and_then(Value::as_f64))
+        }
+        _ => return None,
+    };
+    let big = rgb.iter().any(|c| *c > 1.0) || alpha.is_some_and(|a| a > 1.0);
+    let scale = if big { 255.0 } else { 1.0 };
+    let alpha = alpha.unwrap_or(scale);
+    Some([rgb[0], rgb[1], rgb[2], alpha].map(|c| (c / scale) as f32))
+}
+
+/// The entries of a map, sorted by key.
+fn sorted<'a, V>(map: impl Iterator<Item = (&'a String, V)>) -> Vec<(&'a String, V)> {
+    let mut v: Vec<(&String, V)> = map.collect();
+    v.sort_by(|a, b| a.0.cmp(b.0));
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Whether two RGBA colours match to within a small error.
+    fn near4(a: [f32; 4], b: [f32; 4]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6)
+    }
+
+    /// A small dump: the default masks and tints, an assembler, an offshore pump, a belt, items and
+    /// tiles.
+    fn fixture() -> Value {
+        json!({
+            "utility-constants": {"default": {
+                "default_collision_masks": {
+                    "assembling-machine": {"layers": {"object": true, "item": true}}
+                },
+                "building_no_tint": [1, 1, 1, 1],
+                "build_preview_tints": {"entity": {
+                    "buildable": [0.4, 1, 0.4, 1],
+                    "not_buildable": [1, 0.4, 0.4, 1],
+                    "buildable_too_far": [0.6, 0.6, 0.3, 0.1]
+                }},
+                "ghost_shaderless_tint": {"ghost_tint": [15, 133, 255, 112]}
+            }},
+            "assembling-machine": {"assembling-machine-1": {
+                "collision_box": [[-1.2, -1.2], [1.2, 1.2]],
+                "fast_replaceable_group": "assembling-machine",
+                "flags": ["placeable-player", "player-creation"]
+            }},
+            "offshore-pump": {"offshore-pump": {
+                "collision_box": [[-1.2, -1.2], [1.2, 1.2]],
+                "tile_width": 1,
+                "tile_height": 1,
+                "flags": ["placeable-neutral", "filter-directions"],
+                "collision_mask": {"layers": {"object": true, "train": true}},
+                "tile_buildability_rules": [
+                    {
+                        "area": [[-0.4, -0.4], [0.4, 0.4]],
+                        "required_tiles": {"layers": {"ground_tile": true}},
+                        "colliding_tiles": {"layers": {"water_tile": true}},
+                        "remove_on_collision": true
+                    },
+                    {
+                        "area": [[-1, -2], [1, -1]],
+                        "required_tiles": {"layers": {"water_tile": true}},
+                        "colliding_tiles": {"layers": {}}
+                    }
+                ]
+            }},
+            "transport-belt": {"transport-belt": {"collision_box": [[-0.4, -0.4], [0.4, 0.4]]}},
+            "locomotive": {"locomotive": {"collision_box": [[-1.0, -2.0], [1.0, 2.0]]}},
+            "item": {
+                "transport-belt": {"stack_size": 100, "place_result": "transport-belt"},
+                "fast-belt-item": {"stack_size": 100, "place_result": "transport-belt"},
+                "iron-plate": {"stack_size": 100}
+            },
+            "item-with-entity-data": {
+                "locomotive": {"stack_size": 1, "place_result": "locomotive"}
+            },
+            "rail-planner": {"rail": {"stack_size": 100, "place_result": "straight-rail"}},
+            "tile": {
+                "water": {"collision_mask": {"layers": {
+                    "water_tile": true, "resource": true, "item": true,
+                    "player": true, "doodad": true, "floor": true
+                }}},
+                "grass-1": {"collision_mask": {"layers": {"ground_tile": true}}}
+            }
+        })
+    }
+
+    /// The fixture's entity `name` (of any type), as a building.
+    fn entity(db: &BuildDb, name: &str) -> BuildProto {
+        db.entities[name].clone()
+    }
+
+    #[test]
+    fn snapping_follows_the_bridge() {
+        assert_eq!(snap(3.2, 1, 1), 3.5);
+        assert_eq!(snap(-0.2, 1, 1), -0.5);
+        assert_eq!(snap(3.6, 2, 1), 4.0);
+        assert_eq!(snap(3.4, 2, 1), 3.0);
+        assert_eq!(snap(3.2, 3, 1), 3.5);
+        assert_eq!(snap(2.5, 1, 2), 3.0);
+        assert_eq!(snap(-0.5, 2, 2), -1.0);
+    }
+
+    #[test]
+    fn assembler_footprint_and_mask() {
+        let db = BuildDb::from_dump(&fixture());
+        let a = entity(&db, "assembling-machine-1");
+        assert_eq!(a.kind, "assembling-machine");
+        assert_eq!(a.size, [3, 3]);
+        assert_eq!(a.grid, 1);
+        assert_eq!(a.rotation, 4);
+        assert_eq!(a.fast_replace.as_deref(), Some("assembling-machine"));
+        assert_eq!(a.layers, HashSet::from(["object".to_string(), "item".to_string()]));
+        assert!(!a.flippable);
+        assert!(!a.tiles_only && !a.not_self);
+        assert_eq!(a.snapped([10.2, -3.9], 0), [10.5, -3.5]);
+    }
+
+    #[test]
+    fn turned_size_and_snap_of_a_wide_box() {
+        let mut dump = fixture();
+        dump["assembling-machine"]["wide"] = json!({"collision_box": [[-1.4, -0.9], [1.4, 0.9]]});
+        let db = BuildDb::from_dump(&dump);
+        let w = entity(&db, "wide");
+        assert_eq!(w.size, [3, 2]);
+        assert_eq!(w.turned_size(4), [2, 3]);
+        assert_eq!(w.turned_size(8), [3, 2]);
+        assert_eq!(w.snapped([0.3, 0.3], 0), [0.5, 0.0]);
+        assert_eq!(w.snapped([0.3, 0.3], 4), [0.0, 0.5]);
+    }
+
+    #[test]
+    fn offshore_pump_takes_its_tile_size_and_rules() {
+        let db = BuildDb::from_dump(&fixture());
+        let p = entity(&db, "offshore-pump");
+        assert_eq!(p.size, [1, 1]);
+        assert_eq!(p.tile_rules.len(), 2);
+        assert_eq!(p.tile_rules[0].area, [[-0.4, -0.4], [0.4, 0.4]]);
+        assert_eq!(p.tile_rules[0].required, HashSet::from(["ground_tile".to_string()]));
+        assert_eq!(p.tile_rules[0].colliding, HashSet::from(["water_tile".to_string()]));
+        assert!(p.tile_rules[1].colliding.is_empty());
+    }
+
+    #[test]
+    fn rotation_steps_from_flags() {
+        let mut dump = fixture();
+        dump["assembling-machine"]["fixed"] = json!({
+            "collision_box": [[-0.4, -0.4], [0.4, 0.4]],
+            "flags": ["not-rotatable", "building-direction-8-way"]
+        });
+        dump["assembling-machine"]["eight"] = json!({
+            "collision_box": [[-0.4, -0.4], [0.4, 0.4]],
+            "flags": ["building-direction-8-way"]
+        });
+        let db = BuildDb::from_dump(&dump);
+        assert_eq!(entity(&db, "fixed").rotation, 0);
+        assert_eq!(entity(&db, "eight").rotation, 2);
+    }
+
+    #[test]
+    fn fluid_boxes_make_it_flippable_even_when_empty() {
+        let mut dump = fixture();
+        dump["assembling-machine"]["pipe-ish"] = json!({
+            "collision_box": [[-0.4, -0.4], [0.4, 0.4]],
+            "fluid_boxes": []
+        });
+        let db = BuildDb::from_dump(&dump);
+        assert!(entity(&db, "pipe-ish").flippable);
+        assert!(!entity(&db, "assembling-machine-1").flippable);
+    }
+
+    #[test]
+    fn items_build_what_their_place_result_names() {
+        let db = BuildDb::from_dump(&fixture());
+        assert_eq!(db.places.len(), 2);
+        assert_eq!(db.places["transport-belt"], "transport-belt");
+        assert_eq!(db.places["fast-belt-item"], "transport-belt");
+        assert_eq!(db.placed_by["transport-belt"], ["fast-belt-item", "transport-belt"]);
+        assert!(db.item_entity("iron-plate").is_none());
+        let (name, proto) = db.item_entity("transport-belt").expect("a belt");
+        assert_eq!(name, "transport-belt");
+        assert_eq!(proto.size, [1, 1]);
+    }
+
+    #[test]
+    fn placeable_by_comes_first() {
+        let mut dump = fixture();
+        dump["transport-belt"]["transport-belt"]["placeable_by"] = json!({"item": "transport-belt", "count": 1});
+        let db = BuildDb::from_dump(&dump);
+        assert_eq!(db.placed_by["transport-belt"], ["transport-belt", "fast-belt-item"]);
+    }
+
+    #[test]
+    fn rail_planners_and_rolling_stock_are_not_hand_built() {
+        let db = BuildDb::from_dump(&fixture());
+        assert!(!db.places.contains_key("rail"));
+        assert!(!db.places.contains_key("locomotive"));
+        assert!(db.item_entity("locomotive").is_none());
+    }
+
+    #[test]
+    fn tints_come_from_the_constants() {
+        let db = BuildDb::from_dump(&fixture());
+        assert!(near4(db.tints.buildable, [1.0, 1.0, 1.0, 1.0]));
+        assert!(near4(db.tints.not_buildable, [1.0, 0.4, 0.4, 1.0]));
+        assert!(near4(db.tints.too_far, [0.6, 0.6, 0.3, 0.1]));
+        assert!(near4(db.tints.ghost, [15.0 / 255.0, 133.0 / 255.0, 1.0, 112.0 / 255.0]));
+    }
+
+    #[test]
+    fn tints_without_constants_are_the_defaults() {
+        let db = BuildDb::from_dump(&json!({}));
+        assert_eq!(db.tints, PreviewTints::default());
+        assert!(db.entities.is_empty());
+    }
+
+    #[test]
+    fn tile_layers_are_their_masks() {
+        let db = BuildDb::from_dump(&fixture());
+        assert_eq!(db.tile_layers["water"].len(), 6);
+        assert!(db.tile_layers["water"].contains("water_tile"));
+        assert_eq!(db.tile_layers["grass-1"], HashSet::from(["ground_tile".to_string()]));
+    }
+
+    #[test]
+    fn colours_in_both_scales_and_shapes() {
+        assert!(near4(colour(&json!([0.5, 0.25, 1.0])).expect("a colour"), [0.5, 0.25, 1.0, 1.0]));
+        let bright = colour(&json!({"r": 255, "g": 0, "b": 51, "a": 255})).expect("a colour");
+        assert!(near4(bright, [1.0, 0.0, 0.2, 1.0]));
+        let ghost = colour(&json!([15, 133, 255])).expect("a colour");
+        assert!(near4(ghost, [15.0 / 255.0, 133.0 / 255.0, 1.0, 1.0]));
+        assert_eq!(colour(&json!("red")), None);
+        assert_eq!(colour(&json!([1.0, 0.5])), None);
+    }
+}

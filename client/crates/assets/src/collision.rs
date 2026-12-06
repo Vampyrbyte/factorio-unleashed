@@ -46,28 +46,29 @@ pub struct CollisionDb {
 }
 
 /// The names of the collision layers a mask turns on (`layers` entries that are `true`).
-fn layers(mask: &Value) -> HashSet<String> {
+pub(crate) fn layers(mask: &Value) -> HashSet<String> {
     mask.get("layers")
         .and_then(Value::as_object)
         .map(|l| l.iter().filter(|(_, on)| on.as_bool() == Some(true)).map(|(k, _)| k.clone()).collect())
         .unwrap_or_default()
 }
 
+/// A prototype's collision mask object: its own `collision_mask`, else its type's default from
+/// `utility-constants`. None when it has neither.
+pub(crate) fn mask_value<'a>(dump: &'a Value, type_name: &str, proto: &'a Value) -> Option<&'a Value> {
+    if let Some(mask) = proto.get("collision_mask") {
+        return Some(mask);
+    }
+    dump.get("utility-constants")?.get("default")?.get("default_collision_masks")?.get(type_name)
+}
+
 /// The collision layers of a prototype of `type_name`: its own mask, else its type's default.
 fn entity_mask(dump: &Value, type_name: &str, proto: &Value) -> HashSet<String> {
-    if let Some(mask) = proto.get("collision_mask") {
-        return layers(mask);
-    }
-    dump.get("utility-constants")
-        .and_then(|u| u.get("default"))
-        .and_then(|d| d.get("default_collision_masks"))
-        .and_then(|m| m.get(type_name))
-        .map(layers)
-        .unwrap_or_default()
+    mask_value(dump, type_name, proto).map(layers).unwrap_or_default()
 }
 
 /// A `[[x1, y1], [x2, y2]]` box from the dump. None when the value isn't one.
-fn box_of(v: &Value) -> Option<BoxTiles> {
+pub(crate) fn box_of(v: &Value) -> Option<BoxTiles> {
     let point = |p: &Value| -> Option<[f64; 2]> {
         let p = p.as_array()?;
         Some([p.first()?.as_f64()?, p.get(1)?.as_f64()?])
