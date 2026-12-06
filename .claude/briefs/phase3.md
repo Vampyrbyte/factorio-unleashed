@@ -1759,8 +1759,9 @@ tests do: chunk (0, 0) all grass (tile id 1 "grass-1", layers {ground_tile}) wit
 fast_replace "belt"), "fast-belt" (same, fast_replace "belt"), "pump" (box [[-0.6,-1.05],[0.6,0.3]],
 layers {object}, tile rules as the offshore pump's), "character" (box ±0.2, layers {player}),
 "pipe" (box ±0.29, layers {object}, tiles_only)):
-- a chest at 5.5, 5.5 on grass, no entities: Buildable; a chest entity there already: Blocked (the
-  same name only passes at the exact spot: "chest" at 5.5, 5.5 over a chest at 5.5, 5.5 is Buildable).
+- a chest at 5.5, 5.5 on grass, no entities: Buildable. With a chest entity at 5.5, 5.5: a chest
+  at 5.5, 5.5 is Buildable (the same entity at the exact spot: the bridge turns it); "box" at 5.5,
+  5.5 is Blocked; a chest at 5.5, 5.75 (not snapped: exercises the exact-spot rule) is Blocked.
 - a belt over a belt at the same spot facing another way: Buildable; "fast-belt" over it: Buildable;
   a chest over it: Blocked.
 - a belt at 10.5, 10.5 (water): Blocked; a chest there: Buildable (its layers miss water's).
