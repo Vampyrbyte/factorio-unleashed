@@ -133,7 +133,7 @@ pub fn secondary(world: &World, hovered: &Picked, facts: &impl Facts) -> Vec<Mar
 
 /// The entity the hovered target names, with its prototype. The chunk holding its position is
 /// searched: by unit when the unit isn't 0, else by prototype and position.
-fn find_hovered<'a>(world: &'a World, t: &Target) -> Option<(&'a Entity, &'a EntityProto)> {
+pub(crate) fn find_hovered<'a>(world: &'a World, t: &Target) -> Option<(&'a Entity, &'a EntityProto)> {
     let span = CHUNK_SIZE as i64 * FIXED_ONE as i64;
     let chunk = (t.x.div_euclid(span) as i32, t.y.div_euclid(span) as i32);
     let entities = &world.chunks.get(&chunk)?.entities;

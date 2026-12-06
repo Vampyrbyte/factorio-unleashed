@@ -33,6 +33,24 @@ pub struct Builder<'a> {
     pub proto: &'a BuildProto,
 }
 
+/// What the build preview shows: the hand's entity where it would go.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Preview {
+    /// The item in the hand.
+    pub item: String,
+    /// The entity it builds.
+    pub entity: String,
+    /// Snapped, tiles.
+    pub pos: [f64; 2],
+    /// Facing, 16-way.
+    pub dir: u8,
+    /// The entity's size, turned.
+    pub size: [u32; 2],
+    pub verdict: Verdict,
+    /// Built as a ghost: Shift held, or none of the item left.
+    pub ghost: bool,
+}
+
 /// Whether `proto` (named `name`) can go at `pos` (tiles, already snapped) facing `dir`.
 ///
 /// `reach`: None for a ghost (no reach); `me`: the character (None: no character check, no reach).
