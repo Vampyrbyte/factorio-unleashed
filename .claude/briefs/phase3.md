@@ -1916,3 +1916,270 @@ Acceptance:
   None, with the default keybinds).
 - `cargo test --workspace`, clippy and fmt clean; `cargo build --release` builds.
 - The live check is the planner's look.py case (`play-build`), not the coder's.
+
+# Play-test fixes for building (look.py play-build, 2026-12-06 19:01)
+
+The user's verdict (fail) and answers:
+- **Buildable preview:** green (`build_preview_tints.entity.buildable`), and animated as it would be
+  once placed (a belt's belt moves).
+- **Ghosts:** the game's light ghost blue, not dark; one even layer with no darker lines where
+  pieces overlap (belt frames overlap, a machine's layers stack); not animated.
+- **Pipette** of an entity whose item the inventory doesn't hold is refused (the game plays an error
+  sound; the client logs it); the hand doesn't change.
+- **Out of reach:** a brighter, lighter ghost is drawn; a plain click is refused by the bridge ("Out
+  of reach", as now); Shift-click places a ghost anywhere (as now).
+- **Blocked:** the red preview, plus each blocked tile marked with the game's
+  `utility-sprites.buildability_collision` (a red square with diagonal stripes).
+- **Bulk/stack inserters** swung once per item: the bridge sends a pick each time the hand's count
+  rises while it fills (and a drop each time it puts one on a belt), and the client starts a swing
+  on each. The user chose: **the bridge says when a hand sets off** (new event, for clients whose
+  hello says `so`), and the client swings only then.
+
+**Order:** BF1 (render: the ghost pass), BF3 (placement: blocked tiles; tints), IS1 (bridge: set-off
+events) in parallel; then BF2 (graphics: ghost sprites, the collision mark) after BF1; IS2 (client:
+set-off) after IS1; BF5 (game.rs wiring) after BF2 and BF3. The pipette refusal (BF4) the planner
+does.
+
+## BF1: The ghost pass
+
+Goal: sprites flagged `SPRITE_GHOST` are drawn into their own buffer and laid over the frame once,
+translucent, so overlapping ghost pieces don't darken each other.
+
+Context: `client/crates/render/src/lib.rs` (`encode`: the shadow buffer is the model to copy: a
+buffer drawn with its own pipeline, then applied with a full-screen pass; `light_start`,
+`shadow_run` and their tests), `render/src/shadow_pass.rs`, `render/src/shadow.wgsl`,
+`render/src/sprite_pass.rs` (the `SPRITE_*` flags, pipelines, `draw`, `draw_shadows`),
+`render/src/sprite.wgsl` (`fs_sprite`: premultiplied output, `display_tint`).
+
+Files: `render/src/sprite_pass.rs`, `render/src/sprite.wgsl`, `render/src/ghost_pass.rs` (new),
+`render/src/ghost.wgsl` (new), `render/src/lib.rs`.
+
+Interfaces:
+```rust
+// sprite_pass.rs
+/// Drawn into the ghost buffer (`fs_ghost`), not the frame; laid over the frame once (ghost.wgsl).
+pub const SPRITE_GHOST: u32 = 16;
+impl SpritePass { pub fn draw_ghosts(&self, pass: &mut wgpu::RenderPass, camera: &wgpu::BindGroup, range: Range<u32>); }
+
+// lib.rs
+/// Where the ghosts start and end in a frame's sprites: one run, after the objects and before the
+/// lights (both at the light start when there are none).
+fn ghost_run(sprites: &[SpriteInstance], lights: u32) -> (u32, u32);
+```
+
+Steps:
+1. `sprite.wgsl`: `fs_ghost`: `texel = masked_texel(in)`; `l = dot(texel.rgb, vec3(0.2126, 0.7152,
+   0.0722))`; colour `l * display_tint(in.tint.rgb)`; output premultiplied `vec4(colour * texel.a,
+   texel.a)` (the tint's alpha is not used: the whole layer's transparency is applied once).
+2. `sprite_pass.rs`: a ghost pipeline like the sprite pipeline with `fs_ghost`, premultiplied alpha
+   blending (as `fs_sprite`'s), into the ghost buffer's format; `draw_ghosts` uses it.
+3. `ghost_pass.rs`: like `ShadowPass`: a buffer the size of the frame (frame format, recreated on
+   resize), its bind group, and `apply(&mut pass)` drawing `ghost.wgsl` full screen with
+   premultiplied alpha blending.
+4. `ghost.wgsl`: `c = textureLoad(ghosts, frag.xy)`; output `c * GHOST_ALPHA` with `const GHOST_ALPHA:
+   f32 = 0.5;` (premultiplied: the colour and its coverage both scaled).
+5. `encode`: the object sprites are `shadows..ghost_start`; then, when `ghost_end > ghost_start`:
+   clear the ghost buffer, `draw_ghosts(ghost_start..ghost_end)`, then a pass on `target` (the same
+   view the object sprites use) applying it, before the boxes? No: keep `draw_boxes` in the object
+   pass; the ghost layer goes over it. Then the lights as now (`ghost_end == lights`).
+6. A sprite with `SPRITE_GHOST` and `SPRITE_LIGHT` doesn't happen (the app drops lights from ghosts).
+
+Out of scope: the app side (which sprites get the flag: BF2).
+
+Acceptance:
+- `ghost_run` tests: no ghosts -> `(lights, lights)`; `[obj, ghost, ghost, light]` with lights 3 ->
+  `(1, 3)`; `[shadow, obj, ghost]` with lights 3 -> `(2, 3)`; a debug assertion like `shadow_run`'s
+  that ghosts are one run ending at the lights.
+- `cargo test --workspace`, clippy, fmt clean. The look is checked by the tester and look.py.
+
+## BF2: Ghost sprites and the collision mark in the graphics
+
+Goal: `Placed` can be drawn as a ghost (into the ghost pass), and the graphics can draw the game's
+buildability collision mark on a tile.
+
+Context: after BF1. `client/crates/app/src/graphics.rs` (`Placed::tint`, `layer`, `tint_placed`,
+`place`, `SHADOW_PASS`, `LIGHT_PASS`, `SortKey`, `place_indication` (draws a utility layer: the
+model for the mark)), `client/crates/assets/src/lib.rs` (`indication_arrow` read with
+`cursor::utility_layer`: the model), `unleashed_render::SPRITE_GHOST`.
+
+Files: `client/crates/app/src/graphics.rs`, `client/crates/assets/src/lib.rs`.
+
+Interfaces:
+```rust
+// assets lib.rs, GraphicsDb gains:
+    /// The red striped square marking a tile that blocks a build (`utility-sprites.buildability_collision`).
+    pub buildability_collision: Option<Layer>,
+
+// graphics.rs
+/// Ghost sprites: after the objects (2), before the lights (now 4).
+const GHOST_PASS: u8 = 3;
+const LIGHT_PASS: u8 = 4;
+// Placed gains:
+    /// Drawn as a ghost (with `tint` as its colour): into the ghost pass.
+    pub ghost: bool,
+/// As `tint_placed`, and the kept sprites get `SPRITE_GHOST` and their key's pass set to `GHOST_PASS`.
+pub fn ghost_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize, tint: [f32; 4], layer: Option<RenderLayer>);
+impl Graphics {
+    /// The collision mark on tile (tx, ty): the layer centred on the tile's centre plus its shift, its
+    /// own size, key `(2, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, sub)`. Nothing without it.
+    pub fn place_collision_mark(&mut self, tile: [i64; 2], sub: u16, out: &mut Vec<(SortKey, SpriteInstance)>);
+}
+```
+
+Steps:
+1. Renumber `LIGHT_PASS` to 4 (check every use) and add `GHOST_PASS` 3.
+2. `place`: when `e.ghost`, call `ghost_placed(out, start, e.tint.unwrap_or([1.0; 4]), e.layer)`
+   instead of `tint_placed`.
+3. Every full `Placed { .. }` literal gets `ghost: false`.
+
+Acceptance (tests in graphics.rs, like BD3's): `ghost_placed` on [A before start, B shadow, C plain]
+with start 1: [A, C]; C has `SPRITE_GHOST` in its flags, key pass 3, tint multiplied; A untouched. The
+existing tests pass with the renumbered light pass.
+
+## BF3: Which tiles block, and the preview tints
+
+Goal: the placement check also says which tiles of the footprint are blocked, and the build data has
+the tints the user asked for.
+
+Context: `client/crates/app/src/placement.rs` (`check` and its private helpers: entities, the
+character, tiles, rules; `Preview`), `client/crates/assets/src/building.rs` (`PreviewTints`,
+`from_dump`'s tints, their tests).
+
+Files: `client/crates/app/src/placement.rs`, `client/crates/assets/src/building.rs`.
+
+Interfaces:
+```rust
+// placement.rs
+/// The tiles (x, y) under the entity's collision box (turned, at `pos`) where something blocks it:
+/// a tile whose square overlaps an obstacle's box (entity or character, by the same rules as
+/// `check`, the exact-spot exceptions included) within our box, a tile whose layers collide with
+/// ours (no rules), or a tile failing a rule (rule areas' tiles, even outside our box). Sorted, no
+/// repeats. Empty when `check` would find nothing blocking.
+pub fn blocked_tiles(world: &World, db: &BuildDb, name: &str, proto: &BuildProto, pos: [f64; 2], dir: u8,
+                     me: Option<&Builder>) -> Vec<[i64; 2]>;
+// Preview gains:
+    /// The blocked tiles (`blocked_tiles`), for the collision marks; empty unless Blocked.
+    pub blocked: Vec<[i64; 2]>,
+
+// building.rs, PreviewTints: same fields, new sources and defaults:
+//   buildable: build_preview_tints.entity.buildable (default [0.4, 1, 0.4, 1]);
+//   not_buildable: as now; ghost: ghost_shader_tint.ghost_tint, alpha forced to 1 (default
+//   [147/255, 168/255, 1, 1]); too_far: a lighter ghost: each of `ghost`'s rgb moved halfway to 1,
+//   alpha 1.
+```
+
+Steps:
+1. Refactor the obstacle tests in `check` so both `check` and `blocked_tiles` use them (one place
+   decides what blocks). For an obstacle box: the tiles whose unit squares overlap both it and our
+   box (strictly).
+2. Update BD2's tint tests to the new values.
+
+Acceptance (tests in placement.rs, reuse the fixtures): a chest entity at 5.5, 5.5 and an assembler
+(3x3) previewed at 6.5, 6.5: blocked tiles == [[5, 5]]; a belt on water at 10.5, 10.5: [[10, 10]];
+the pump at 5.5, 5.5 (no water ahead): its rule-2 tiles x 4..6, y 3..4 (compute from the turned area
+and state it) all listed; a Buildable spot: empty. Tint tests: buildable [0.4, 1, 0.4, 1], ghost
+[147/255, 168/255, 1, 1], too_far [(1+147/255)/2, (1+168/255)/2, 1, 1].
+
+## BF4 (planner): Pipette refuses what the inventory hasn't got
+
+`Hand::pipette` takes nothing when none of the entity's items is in the slots (the game refuses with
+an error sound), and returns whether it took one; `clear_or_pipette` logs `pipette: no <item> in the
+inventory` when refused.
+
+## BF5: The game draws the preview and ghosts the way the game does
+
+Goal: the preview is green and animated when it can go, red with collision marks when blocked, a
+light ghost when out of reach, the ghost blue when a ghost; the world's ghosts go through the ghost
+pass, and ghost belts join up as belts do.
+
+Context: after BF2, BF3, BF4. `client/crates/app/src/game.rs` (`scene`: the ghosts collected and
+drawn with `tinted`; the preview drawn on `AirObject`; `belt_rates` and how a belt's `frame` is
+worked out for placed belts; `self.belts` (`Belts::add`, `pieces`) and how belt shapes and caps are
+chosen), `placement::Preview::blocked`, `graphics::Placed::ghost`, `place_collision_mark`,
+`PreviewTints`.
+
+Files: `client/crates/app/src/game.rs`.
+
+Steps:
+1. The preview, by state: Buildable and not ghost -> `tint: buildable`, `ghost: false`, `layer:
+   AirObject`, and for a prototype in `belt_rates` the same belt `frame` a placed one would have now
+   (the animation); Blocked -> `not_buildable`, not ghost, AirObject, plus `place_collision_mark` on
+   each of `preview.blocked` (sub 0, 1, ...); TooFar (not a ghost build) -> `too_far`, `ghost: true`;
+   a ghost build (`preview.ghost`) that isn't Blocked -> `ghost` tint, `ghost: true`; a Blocked ghost
+   build -> as Blocked.
+2. The world's ghosts: `tint: ghost`, `ghost: true`, `layer: None`, frame 0 (not animated).
+3. Ghost transport belts take their piece shape from a second `Belts` (`ghost_belts`, cleared with
+   `belts`) holding both the real belts and the ghost belts (the inner prototype's kind), so ghost
+   belts curve with each other and with real belts while real belts are not changed by ghosts; their
+   caps as real belts get theirs, from `ghost_belts`.
+
+Acceptance: unit tests for any pure helper added (e.g. `fn preview_look(v: Verdict, ghost_build: bool)
+-> (Look)` mapping each state to (tint field, ghost flag, marks?)); the existing tests pass; clippy,
+fmt clean. The look: the tester and the user's look.py `play-build`.
+
+## IS1 (bridge): Set-off events for inserter hands
+
+Goal: for a client whose hello says `so`, the bridge sends an `ie` record of a new kind 7, "set off",
+the tick a hand leaves its pickup or drop, so the client can hold a hand still while it fills or
+empties one item at a time.
+
+Context: `/home/jim/repos/Unleashed-Bridge/mod/scripts/inserters.lua` (`emit`, the kinds at line ~67,
+`set_off`, the `collect` and `drop_wait` modes, `check_idle_leg`'s collect timeout ("Left with what it
+had: it set off at its last pick"), how `PLACED` is sent only when `storage.f3d.client.ho`), how the
+hello's flags reach `storage.f3d.client` (grep `ho` in the scripts), `docs/PROTOCOL.md` (the `ie`
+row, line ~359, and the hello's flags), the tests in `tests/` (`fake_factorio.lua`,
+`tests/world/01_world_belts_inserters.py`). Read "Respecting upstream" in the client repo's PLAN.md:
+additive only; old clients see no change.
+
+Files: `mod/scripts/inserters.lua`, the hello handling that stores client flags (only if `so` needs
+adding there), `docs/PROTOCOL.md`, a test.
+
+Steps:
+1. `local SET_OFF = 7`. A record `[7, unit, tick, a = the hand's count, b = its item, c = 1 (to the
+   drop) or 2 (to the pickup), hand x, hand y (fixed, where it was at `tick`), 0]`, emitted only when
+   the client's hello has `so`.
+2. Emit it in `set_off` (tick `now`, the hand position given, else the hand's position now).
+3. The collect timeout: emit it at tick `st.collect_from` with the hand position `st.hx, st.hy`
+   (where it was at its last pick).
+4. In `collect` mode, a check that finds the hand moved from `st.hx, st.hy` by more than 8/256 tile
+   (either axis) ends the collect at once as the timeout does, set-off tick = the last collect check
+   that found it unmoved (keep `st.collect_checked`; `st.collect_from` when none).
+5. PROTOCOL.md: kind 7 in the `ie` row, and `so` in the hello's flags ("the client swings a hand only
+   on set-off; picks and drops while filling or emptying don't move it").
+
+Acceptance: the repo's tests pass (`python -m pytest tests` or as the README says); a new test with
+the fake Factorio: a bulk-style inserter (cap 4) whose count goes 1, 2, 3, 4 on ticks 10, 12, 14, 16
+sends picks on each and one set-off (c 1) on tick 16; with the count stopping at 2 and the hand moving
+on tick 20, one set-off at tick 18 or earlier with the tick-12 position; without `so` in the hello,
+no kind 7 at all.
+
+## IS2: The client swings hands on set-off
+
+Goal: the client asks for set-off events and, once it has seen one, swings a hand only on set-off:
+picks and drops while a hand fills or empties keep it where it is.
+
+Context: after IS1 is merged in the bridge. `client/crates/app/src/inserters.rs` (`Hands::apply`,
+`Leg`, `Target`, `insert_leg`, the tests), `client/crates/protocol/src/lib.rs` (the hello: `ie`, `ho`
+at line ~467 and their test).
+
+Files: `client/crates/app/src/inserters.rs`, `client/crates/protocol/src/lib.rs`.
+
+Steps:
+1. Hello: `m["so"] = json!(1)`, tested like `ho`.
+2. `Hands` gains `set_offs: bool`, set by the first kind 7 it applies (an older bridge never sends
+   one: until then the old rules apply unchanged).
+3. With `set_offs`: kind 1 (pick) and kind 2 (drop) make a `Stay` leg at `e.hand` holding `a` (the
+   hand stays put, its held count updated); kind 7 makes the swing: `to` Drop when `c == 1`, Pickup
+   when `c == 2`, from `e.hand`, its side chosen as kind 1's (to the drop) or kind 2's (to the
+   pickup) is now; kind 3 and 4 (not `belt == 1` probes) while the leg in force is `Stay` keep a
+   `Stay` at `e.hand` (a resting hand doesn't set off by itself); otherwise as now.
+4. `insert_leg`: a leg of kind 1 or 2 never replaces a set-off leg with the same start (events of
+   one tick may arrive in any order). Keep that in `Leg` (e.g. `set_off: bool`).
+5. Kind 7 is added to the kinds `apply` accepts; `Event::kind`'s doc lists it.
+
+Acceptance (tests in inserters.rs): with set-offs on: picks at 100 (a 1), 102 (a 2), 104 (a 3) at
+the pickup, then set-off at 104 (c 1): the hand stays at the pickup until 104 and then swings to the
+drop (its position at 103 is the pickup, at 104 + the leg's ticks the drop); a set-off applied before
+a pick of the same tick still swings; drops onto a belt at 200 (a 3), 201 (a 2), 202 (a 1), 203 (a 0)
+then set-off at 203 (c 2): stays at the drop until 203. Before any set-off is seen, the existing tests
+pass unchanged (old behaviour).
