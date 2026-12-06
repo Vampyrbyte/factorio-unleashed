@@ -883,6 +883,8 @@ impl Game {
                             hand: None,
                             held_item: None,
                             mover: None,
+                            tint: None,
+                            layer: None,
                         };
                         g.place(&placed, &mut self.sorted);
                     }
@@ -934,6 +936,8 @@ impl Game {
                 hand,
                 held_item,
                 mover,
+                tint: None,
+                layer: None,
             };
             // Belts animate by the game tick, so every belt of a type is in step; a switched-off belt
             // (state 5) stands still. The caps below take the same frame.

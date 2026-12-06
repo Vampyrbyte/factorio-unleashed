@@ -198,6 +198,11 @@ pub struct Placed<'a> {
     pub held_item: Option<&'a str>,
     /// Movers and the player: pose, frame and orientation (MW2).
     pub mover: Option<crate::movers::MoverLook>,
+    /// Some: a ghost or build preview: shadows, lights and additive glow are left out and each
+    /// sprite's tint is multiplied by this.
+    pub tint: Option<[f32; 4]>,
+    /// Some: every sprite goes on this render layer instead of its own.
+    pub layer: Option<RenderLayer>,
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.
@@ -532,7 +537,24 @@ impl Graphics {
         pushed
     }
 
+    /// Draws one entity into `out`. Ghosts and build previews (`tint`, `layer`) are turned into
+    /// tinted pictures on their layer (see `tint_placed`). False when nothing could be drawn yet.
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
+        let start = out.len();
+        let drawn = self.place_inner(e, out);
+        match (e.tint, e.layer) {
+            (Some(tint), layer) => tint_placed(out, start, tint, layer),
+            (None, Some(layer)) => {
+                for (key, _) in &mut out[start..] {
+                    key.1 = layer;
+                }
+            }
+            (None, None) => {}
+        }
+        drawn
+    }
+
+    fn place_inner(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
         // A resource's stage, when its prototype gives the stage counts and the bridge the amount.
         let stage = e.amount.and_then(|amount| {
             let counts = &self.db.as_ref()?.entities.get(e.name)?.stage_counts;
@@ -1147,6 +1169,26 @@ fn mark_additive(layer: &Layer, out: &mut [(SortKey, SpriteInstance)]) {
     }
 }
 
+/// Turns the sprites `out[start..]` into a tinted entity's (a ghost or build preview): drops the
+/// shadows, lights and additive glow, multiplies each other's tint by `tint`, and with `layer` puts
+/// them all on that render layer. The kept sprites keep their order.
+pub fn tint_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize, tint: [f32; 4], layer: Option<RenderLayer>) {
+    let mut kept = start;
+    for i in start..out.len() {
+        let (mut key, mut sprite) = out[i];
+        if sprite.flags & (SPRITE_SHADOW | SPRITE_LIGHT | SPRITE_ADDITIVE) != 0 {
+            continue;
+        }
+        sprite.tint = std::array::from_fn(|c| sprite.tint[c] * tint[c]);
+        if let Some(layer) = layer {
+            key.1 = layer;
+        }
+        out[kept] = (key, sprite);
+        kept += 1;
+    }
+    out.truncate(kept);
+}
+
 /// How strongly a visualisation shows: None when hidden. Always-drawn ones show at full strength;
 /// the others show while the machine works, and fading ones also while they fade out.
 fn visualisation_alpha(v: &Visualisation, m: &MachineLook) -> Option<f32> {
@@ -1671,5 +1713,40 @@ mod tests {
         }
         assert_eq!(platform_dir16(0, true), 8);
         assert_eq!(platform_dir16(12, true), 4);
+    }
+
+    /// A sprite with `flags` and `tint` on the object layer, row 0, column `x`.
+    fn sprite_at(x: i64, flags: u32, tint: [f32; 4]) -> (SortKey, SpriteInstance) {
+        ((0, RenderLayer::Object, 0, x, 0), SpriteInstance { flags, tint, ..Default::default() })
+    }
+
+    #[test]
+    fn tint_placed_drops_shadows_lights_and_glow_and_tints_the_rest() {
+        let mut out = vec![
+            sprite_at(0, 0, [1.0; 4]),
+            sprite_at(1, SPRITE_SHADOW, [1.0; 4]),
+            sprite_at(2, 0, [1.0; 4]),
+            sprite_at(3, SPRITE_LIGHT, [1.0; 4]),
+            sprite_at(4, SPRITE_ADDITIVE, [1.0; 4]),
+            sprite_at(5, 0, [0.5, 1.0, 1.0, 1.0]),
+        ];
+        let a = (out[0].0, out[0].1.tint);
+        tint_placed(&mut out, 1, [1.0, 0.4, 0.4, 0.5], Some(RenderLayer::AirObject));
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0].0, out[0].1.tint), a);
+        // The kept sprites keep their order: the plain one, then the one with its own tint.
+        assert_eq!(out[1].0, (0, RenderLayer::AirObject, 0, 2, 0));
+        assert_eq!(out[1].1.tint, [1.0, 0.4, 0.4, 0.5]);
+        assert_eq!(out[2].0, (0, RenderLayer::AirObject, 0, 5, 0));
+        assert_eq!(out[2].1.tint, [0.5, 0.4, 0.4, 0.5]);
+    }
+
+    #[test]
+    fn tint_placed_without_a_layer_keeps_the_layers() {
+        let mut out = vec![sprite_at(0, 0, [1.0; 4]), sprite_at(1, 0, [1.0; 4])];
+        tint_placed(&mut out, 0, [1.0, 0.5, 1.0, 1.0], None);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|(key, _)| key.1 == RenderLayer::Object));
+        assert_eq!(out[1].1.tint, [1.0, 0.5, 1.0, 1.0]);
     }
 }
