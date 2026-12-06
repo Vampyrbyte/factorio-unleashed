@@ -772,6 +772,12 @@ command needed (`walk`, `mine`, `pickup`, `rotate`, `build`...), so this phase i
 predictor), in parallel. 2: the game's ground for the predictor, entity under the cursor, input
 wiring, camera on the predicted character, cursor box. 3: building. Then tester, look.py.
 
+**Progress (2026-12-06):** waves 1 and 2 merged into `phase3` and reviewed (KB1, KB2, PC1, CO1,
+WK1; CB1, GR1, GW1, IW1). Gates don't block (they open for the character); cliffs don't yet.
+New options: `--spectate` (no input, free camera; `--auto-pan` implies it), `--factorio-config`.
+The client's install defaults to the running game's (its log's read-data path). Next: a live play
+test (look.py), then wave 3 (building).
+
 ## Phases
 
 0. **Fork + spike:**
