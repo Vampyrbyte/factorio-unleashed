@@ -7,10 +7,22 @@
   "psnr": 0.5
  },
  "cases": {
+  "belt-ends": {
+   "mae": 12.67,
+   "over8": 52.26,
+   "over32": 10.78,
+   "psnr": 21.38
+  },
+  "belt-seams": {
+   "mae": 18.57,
+   "over8": 65.1,
+   "over32": 20.61,
+   "psnr": 18.92
+  },
   "belts": {
-   "mae": 14.68,
-   "over8": 54.64,
-   "over32": 13.98,
+   "mae": 14.72,
+   "over8": 54.78,
+   "over32": 14.19,
    "psnr": 20.12,
    "tolerance": {
     "mae": 1.0,
@@ -20,10 +32,10 @@
    "note": "belts animate and the client's frame isn't the game's yet: runs vary by about MAE 0.9, >32 by 1.9"
   },
   "entities": {
-   "mae": 7.88,
-   "over8": 41.72,
-   "over32": 2.99,
-   "psnr": 26.06,
+   "mae": 8.42,
+   "over8": 43.29,
+   "over32": 3.91,
+   "psnr": 25.33,
    "tolerance": {
     "over32": 1.0
    },

@@ -32,6 +32,9 @@ struct Out {
     @location(3) tint: vec4<f32>,
     @location(4) mask_uv: vec2<f32>,
     @location(5) @interpolate(flat) mask_layer: u32,
+    // The frame's and the mask's uv rectangles (min.xy, max.xy), to keep samples inside them.
+    @location(6) @interpolate(flat) uv_rect: vec4<f32>,
+    @location(7) @interpolate(flat) mask_rect: vec4<f32>,
 }
 
 @vertex
@@ -66,14 +69,37 @@ fn vs_main(
     out.tint = tint;
     out.mask_uv = mix(mask_uv_min, mask_uv_max, c);
     out.mask_layer = mask_layer;
+    out.uv_rect = vec4<f32>(min(uv_min, uv_max), max(uv_min, uv_max));
+    out.mask_rect = vec4<f32>(min(mask_uv_min, mask_uv_max), max(mask_uv_min, mask_uv_max));
     return out;
+}
+
+/// `uv` on its texel's centre when magnified, as the game draws a zoomed-in view (crisp texels);
+/// minified it is `uv`, filtered. Each pixel then takes one texel by the world point it shows, so
+/// two overlapping sprites whose art meets at a texel edge (belt pieces at a tile boundary) never
+/// both half-cover a pixel there, which let the ground show through as a line.
+fn sharp(uv: vec2<f32>) -> vec2<f32> {
+    let dims = vec2<f32>(textureDimensions(atlas));
+    let t = uv * dims;
+    let magnified = fwidth(t) < vec2<f32>(1.0);
+    return select(t, floor(t) + 0.5, magnified) / dims;
+}
+
+/// `uv` kept half a texel inside `rect` (min.xy, max.xy): filtering at a frame's edge then doesn't
+/// take in what lies beside it in the atlas (transparent padding or another frame), which showed as
+/// a faint line between tiled sprites such as belt pieces when the camera sat between pixels.
+fn inside(uv: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
+    let half_texel = 0.5 / vec2<f32>(textureDimensions(atlas));
+    let lo = rect.xy + half_texel;
+    let hi = max(rect.zw - half_texel, lo);
+    return clamp(uv, lo, hi);
 }
 
 /// The texel, with the mask applied.
 fn masked_texel(in: Out) -> vec4<f32> {
-    var texel = textureSample(atlas, atlas_sampler, in.uv, in.layer);
+    var texel = textureSample(atlas, atlas_sampler, inside(sharp(in.uv), in.uv_rect), in.layer);
     // Sampled unconditionally: textureSample must stay in uniform control flow.
-    let mask = textureSample(atlas, atlas_sampler, in.mask_uv, in.mask_layer).r;
+    let mask = textureSample(atlas, atlas_sampler, inside(sharp(in.mask_uv), in.mask_rect), in.mask_layer).r;
     if ((in.flags & FLAG_MASKED) != 0u) {
         texel.a *= mask;
     }
