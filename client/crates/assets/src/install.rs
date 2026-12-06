@@ -52,6 +52,18 @@ impl Install {
         info["version"].as_str().map(str::to_string).context("base/info.json has no version")
     }
 
+    /// The user's `config.ini`: where the install's `config-path.cfg` puts it, else
+    /// `~/.factorio/config/config.ini`. The file may not exist.
+    pub fn config_ini(&self) -> PathBuf {
+        let home = home().unwrap_or_else(|_| PathBuf::from("."));
+        if let Ok(text) = std::fs::read_to_string(self.root.join("config-path.cfg"))
+            && let Some(dir) = config_dir_from(&text, &self.root, &home)
+        {
+            return dir.join("config.ini");
+        }
+        home.join(".factorio/config/config.ini")
+    }
+
     /// Resolves a Factorio file path such as `__base__/graphics/entity/x.png`. Mods in folders are
     /// supported; zipped mods are not yet.
     pub fn resolve(&self, path: &str) -> Result<PathBuf> {
@@ -71,6 +83,17 @@ impl Install {
 
 fn home() -> Result<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from).context("HOME isn't set")
+}
+
+/// The config folder `config-path.cfg`'s text names: its `config-path=` value with
+/// `__PATH__executable__` replaced by `<root>/bin/x64` and `__PATH__system-write-data__` by
+/// `<home>/.factorio`. None when the text has no `config-path=` line.
+pub fn config_dir_from(cfg: &str, root: &Path, home: &Path) -> Option<PathBuf> {
+    let value = cfg.lines().map(str::trim).find_map(|l| l.strip_prefix("config-path="))?.trim();
+    let value = value
+        .replace("__PATH__executable__", &root.join("bin/x64").to_string_lossy())
+        .replace("__PATH__system-write-data__", &home.join(".factorio").to_string_lossy());
+    Some(PathBuf::from(value))
 }
 
 /// The client's cache folder (`$XDG_CACHE_HOME/factorio-unleashed`, or `~/.cache/...`).
@@ -155,4 +178,29 @@ pub fn ensure_dump(install: &Install, mods: &BTreeMap<String, String>) -> Result
 pub fn load_dump(path: &Path) -> Result<serde_json::Value> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_dir_from_executable_path() {
+        let cfg = "config-path=__PATH__executable__/../../config\nuse-system=false";
+        assert_eq!(
+            config_dir_from(cfg, Path::new("/f"), Path::new("/h")),
+            Some(PathBuf::from("/f/bin/x64/../../config"))
+        );
+    }
+
+    #[test]
+    fn config_dir_from_system_write_data() {
+        let cfg = "config-path=__PATH__system-write-data__/config";
+        assert_eq!(config_dir_from(cfg, Path::new("/f"), Path::new("/h")), Some(PathBuf::from("/h/.factorio/config")));
+    }
+
+    #[test]
+    fn config_dir_from_without_the_line() {
+        assert_eq!(config_dir_from("nothing", Path::new("/f"), Path::new("/h")), None);
+    }
 }
