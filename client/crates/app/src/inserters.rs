@@ -197,7 +197,8 @@ impl Hands {
                 };
                 arm.side = side;
                 let busy_until = spec.map_or(e.tick, |s| {
-                    e.tick + swing_ticks(s, from, if to == Target::Drop { s.drop } else { s.pickup })
+                    let target = if to == Target::Drop { s.drop } else { s.pickup };
+                    e.tick.saturating_add(swing_ticks(s, from, target))
                 });
                 Leg { start: e.tick, from, to, side, held: held_now, kind: 7, busy_until }
             }
@@ -216,11 +217,12 @@ impl Hands {
             }
             _ => {
                 // With set-offs a resting hand doesn't set off by itself: a status or sync (not a mid-swing
-                // probe) keeps it where it is.
+                // probe) keeps it where it is, also when no leg is in force yet. A stack or bulk hand first
+                // seen partway through its stack is sent as a sync, its set-off comes later, back-dated.
                 let rests = set_offs
                     && matches!(e.kind, 3 | 4)
                     && !(e.kind == 4 && e.belt == 1)
-                    && in_force.is_some_and(|l| l.to == Target::Stay);
+                    && in_force.is_none_or(|l| l.to == Target::Stay);
                 let to = if rests || (e.kind == 3 && e.c != 0 && e.c != 3) {
                     Target::Stay
                 } else {
@@ -374,13 +376,15 @@ fn off_line_side(spec: &ArmSpec, from: [f64; 2], to: [f64; 2]) -> Option<f64> {
 }
 
 /// Ticks for a hand to swing from `from` to `to` at the prototype's speeds: as long as its turn or
-/// its reach takes, whichever is longer. A half turn counts the same either way round.
+/// its reach takes, whichever is longer. A half turn counts the same either way round. Zero when
+/// the time isn't finite and positive (a speed of 0 or missing), so the window is empty.
 fn swing_ticks(spec: &ArmSpec, from: [f64; 2], to: [f64; 2]) -> u64 {
     let (a0, r0) = polar(from, spec.base);
     let (a1, r1) = polar(to, spec.base);
     let turn = wrap_angle(a1 - a0).abs() / (spec.rotation_speed * TAU);
     let reach = (r1 - r0).abs() / spec.extension_speed;
-    turn.max(reach).ceil() as u64
+    let ticks = turn.max(reach);
+    if ticks.is_finite() && ticks > 0.0 { ticks.ceil() as u64 } else { 0 }
 }
 
 /// A point's angle (y down, so a growing angle turns clockwise on screen) and distance from
@@ -792,6 +796,12 @@ mod tests {
         hands.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 33), Some(&SPEC));
         hands.apply(5, &event(7, 104, 1, 7, 1, [0.0, -1.0], 0), Some(&SPEC));
         assert!(hands.hand(5, &SPEC, 104.0 + quarter()).unwrap().pos[0] > 1.0);
+
+        // A chest pick flips the side: the same set-off swings west.
+        let mut chest = with_set_offs();
+        chest.apply(5, &event(1, 100, 1, 7, 0, [0.0, -1.0], 0), Some(&SPEC));
+        chest.apply(5, &event(7, 104, 1, 7, 1, [0.0, -1.0], 0), Some(&SPEC));
+        assert!(chest.hand(5, &SPEC, 104.0 + quarter()).unwrap().pos[0] < -1.0);
     }
 
     #[test]
@@ -805,8 +815,8 @@ mod tests {
         let waiting = hands.hand(5, &SPEC, 202.0).unwrap();
         assert_near(waiting.pos, [0.0, 1.2]);
         assert_eq!(waiting.held, Some((7, 1)));
-        // A quarter turn into the swing back to the pickup, the hand is off the drop's line.
-        assert!(hands.hand(5, &SPEC, 203.0 + quarter()).unwrap().pos[1].abs() < 1e-6);
+        // A quarter turn into the swing back to the pickup, on the east side (the warm-up's side, -1).
+        assert_near(hands.hand(5, &SPEC, 203.0 + quarter()).unwrap().pos, [1.0, 0.0]);
         let back = hands.hand(5, &SPEC, 300.0).unwrap();
         assert_near(back.pos, [0.0, -1.0]);
         assert_eq!(back.held, None);
@@ -843,5 +853,48 @@ mod tests {
         let look = hands.hand(5, &SPEC, 300.0).unwrap();
         assert_near(look.pos, [0.0, -1.0]);
         assert_eq!(look.held, Some((7, 1)));
+    }
+
+    #[test]
+    fn a_sync_with_no_leg_in_force_rests_until_a_back_dated_set_off() {
+        // Set-offs on, but no leg yet: a stack hand first seen partway through its stack is a sync.
+        let mut hands = Hands { set_offs: true, ..Default::default() };
+        hands.apply(5, &event(4, 100, 2, 7, 0, [0.0, -1.0], 0), Some(&SPEC));
+        assert_near(hands.hand(5, &SPEC, 105.0).unwrap().pos, [0.0, -1.0]);
+        assert_eq!(hands.hand(5, &SPEC, 105.0).unwrap().held, Some((7, 2)));
+        // Its set-off came later, back-dated to 104: the swing starts there.
+        hands.apply(5, &event(7, 104, 2, 7, 1, [0.0, -1.0], 0), Some(&SPEC));
+        assert!(hands.hand(5, &SPEC, 104.0 + quarter()).unwrap().pos[0].abs() > 1.0);
+        assert_near(hands.hand(5, &SPEC, 200.0).unwrap().pos, [0.0, 1.2]);
+    }
+
+    #[test]
+    fn a_status_at_the_swings_end_is_kept_and_one_just_before_it_is_dropped() {
+        // A set-off at 104 from the pickup: a half turn, 36 ticks, so it is busy until 140.
+        let mut before = with_set_offs();
+        before.apply(5, &event(7, 104, 1, 7, 1, [0.0, -1.0], 0), Some(&SPEC));
+        let busy = before.arms[&5].legs.iter().find(|l| l.kind == 7 && l.start == 104).unwrap().busy_until;
+        assert_eq!(busy, 140);
+        before.apply(5, &event(3, busy - 1, 1, 7, 1, [0.0, -1.0], 0), Some(&SPEC));
+        assert_eq!(before.arms[&5].legs.len(), 2);
+
+        let mut at_end = with_set_offs();
+        at_end.apply(5, &event(7, 104, 1, 7, 1, [0.0, -1.0], 0), Some(&SPEC));
+        at_end.apply(5, &event(3, busy, 1, 7, 1, [0.0, -1.0], 0), Some(&SPEC));
+        assert_eq!(at_end.arms[&5].legs.len(), 3);
+    }
+
+    #[test]
+    fn a_zero_speed_gives_an_empty_swing_window() {
+        let stopped = ArmSpec { rotation_speed: 0.0, ..SPEC };
+        assert_eq!(swing_ticks(&stopped, [0.0, -1.0], [0.0, 1.2]), 0);
+        assert_eq!(swing_ticks(&SPEC, [0.0, -1.0], [0.0, 1.2]), 36);
+        let mut hands = with_set_offs();
+        hands.apply(5, &event(7, 104, 1, 7, 1, [0.0, -1.0], 0), Some(&stopped));
+        let leg = hands.arms[&5].legs.iter().find(|l| l.kind == 7 && l.start == 104).unwrap();
+        assert_eq!(leg.busy_until, 104);
+        // The window is empty, so a status just after the set-off is kept.
+        hands.apply(5, &event(3, 106, 1, 7, 1, [0.0, -1.0], 0), Some(&stopped));
+        assert_eq!(hands.arms[&5].legs.len(), 3);
     }
 }
