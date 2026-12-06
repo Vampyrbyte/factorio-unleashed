@@ -1043,8 +1043,6 @@ impl Graphics {
     /// Adds the game's buildability mark (the red striped square) on tile `tile` (whole tiles) to `out`:
     /// the picture centred on the tile's centre plus its shift, with sort key `sub` as the last part,
     /// at the end of the object pass. Nothing when the database has no such picture.
-    // Nothing draws the mark yet; this lint expectation fails once the game calls it, to say so.
-    #[expect(dead_code)]
     pub fn place_collision_mark(&mut self, tile: [i64; 2], sub: u16, out: &mut Vec<(SortKey, SpriteInstance)>) {
         let Some(db) = self.db.take() else { return };
         if let Some(layer) = &db.buildability_collision {
