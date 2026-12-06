@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
 use anyhow::{Context, Result};
+use unleashed_assets::cursor::corner_places;
 use unleashed_assets::machines::STATUS_COUNT;
 use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
@@ -930,6 +931,34 @@ impl Graphics {
                 }
             }
         }
+    }
+
+    /// Adds the cursor box round `b` (`[x1, y1, x2, y2]`, tiles): the whole-box picture when `b` is
+    /// within 0.01 of one tile both ways, else the four corners from `corner_places`. Sort key
+    /// `(2, RenderLayer::AirObject, i64::MAX, i64::MAX, i)` (over everything in the object pass).
+    /// Nothing when the database has no cursor box.
+    // Nothing calls this until the game draws the cursor (GW1).
+    #[allow(dead_code)]
+    pub fn place_cursor_box(&mut self, b: [f64; 4], out: &mut Vec<(SortKey, SpriteInstance)>) {
+        // The database is taken out while the sprites are pushed (the pictures are read from it).
+        let Some(db) = self.db.take() else { return };
+        if let Some(cursor) = &db.cursor_box {
+            let [x1, y1, x2, y2] = b;
+            let (w, h) = (x2 - x1, y2 - y1);
+            let whole = cursor.whole.as_ref().filter(|_| (w - 1.0).abs() <= 0.01 && (h - 1.0).abs() <= 0.01);
+            if let Some(layer) = whole {
+                let centre = ((x1 + x2) / 2.0 + layer.shift[0] as f64, (y1 + y2) / 2.0 + layer.shift[1] as f64);
+                let key = (2, RenderLayer::AirObject, i64::MAX, i64::MAX, 0);
+                self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, layer.tint, key, out);
+            } else {
+                let corner = cursor.corner_for(w.min(h));
+                for (i, (centre, rotation)) in corner_places(b, corner.shift).into_iter().enumerate() {
+                    let key = (2, RenderLayer::AirObject, i64::MAX, i64::MAX, i as u16);
+                    self.push_layer(&corner.rect, centre, corner.size_tiles(), rotation, corner.tint, key, out);
+                }
+            }
+        }
+        self.db = Some(db);
     }
 
     /// Adds the puffs' sprites (their smoke's animation frame, scaled, tinted by its colour and
