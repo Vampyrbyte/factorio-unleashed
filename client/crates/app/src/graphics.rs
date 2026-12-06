@@ -124,6 +124,22 @@ fn arm_points(base: (f64, f64), base_h: f64, hand: (f64, f64), hand_h: f64, reac
     }
 }
 
+/// The hand piece is never drawn shorter than this share of its picture, so a hand resting near the elbow
+/// on screen doesn't flatten to a sliver; the game's hand stretches, so longer pieces still stretch.
+const MIN_HAND_SHARE: f64 = 0.5;
+
+/// The hand piece (as `segment` gives a piece): its tip at `hand`, running back towards `elbow`, at least
+/// `MIN_HAND_SHARE` of its picture's `picture_len` long. With the elbow on the hand it runs back along
+/// the way from `base`; with that on the hand too, it points north.
+fn hand_piece(elbow: (f64, f64), base: (f64, f64), hand: (f64, f64), picture_len: f64) -> ((f64, f64), f32, f32) {
+    let dist = |a: (f64, f64)| ((hand.0 - a.0).hypot(hand.1 - a.1), a);
+    let (len, from) = [dist(elbow), dist(base)].into_iter().find(|(d, _)| *d > 1e-9).unwrap_or((0.0, hand));
+    let (vx, vy) = if len > 0.0 { ((hand.0 - from.0) / len, (hand.1 - from.1) / len) } else { (0.0, -1.0) };
+    let length = len.max(MIN_HAND_SHARE * picture_len);
+    let mid = (hand.0 - vx * length / 2.0, hand.1 - vy * length / 2.0);
+    (mid, length as f32, vx.atan2(-vy) as f32)
+}
+
 /// A straight arm piece from `from` to `to` (screen points): its midpoint, its length and its turn
 /// (the pictures point up; turned clockwise to point from `from` to `to`).
 fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
@@ -731,8 +747,9 @@ impl Graphics {
                         self.push_layer(&l.rect, centre, l.size_tiles(), rotation, l.tint, key, out);
                     } else {
                         // The hand picture runs from the elbow to the hand, stretched to that length like the
-                        // base piece, so the two meet at the elbow.
-                        let (mid, length, rotation) = segment(elbow.unwrap_or(base), hand);
+                        // base piece, so the two meet at the elbow (but see `hand_piece`).
+                        let (mid, length, rotation) =
+                            hand_piece(elbow.unwrap_or(base), base, hand, l.size_tiles()[1] as f64);
                         self.push_layer(&l.rect, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
                     }
                 }
@@ -1992,5 +2009,23 @@ mod tests {
         let mut out = Vec::new();
         g.place_inserter_marks("chest", 0, 0, 0, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_hand_near_the_elbow_keeps_half_its_picture() {
+        // North-facing rest: the elbow almost on the hand (0.117 apart) on screen.
+        let (mid, length, rotation) = hand_piece((0.0, 0.1), (0.0, 1.0), (0.0, 0.0), 1.28);
+        assert!((length as f64 - 0.64).abs() < 1e-6, "length {length}");
+        assert!(rotation.abs() < 1e-6 || (rotation.abs() - std::f32::consts::PI).abs() < 1e-6);
+        // The tip stays at the hand.
+        let (_, tip) = piece_ends((mid, length, rotation));
+        assert!(tip.0.abs() < 1e-6 && tip.1.abs() < 1e-6, "tip {tip:?}");
+        // A longer segment is unchanged.
+        let (mid, length, rotation) = hand_piece((0.0, 0.0), (0.0, 0.0), (1.0, 0.0), 1.28);
+        assert_eq!((mid, length), ((0.5, 0.0), 1.0));
+        assert!((rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        // Everything on the hand: north.
+        let (mid, _, rotation) = hand_piece((2.0, 2.0), (2.0, 2.0), (2.0, 2.0), 1.0);
+        assert!(rotation.abs() < 1e-6 && (mid.1 - 2.25).abs() < 1e-9);
     }
 }
