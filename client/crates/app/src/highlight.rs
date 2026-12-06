@@ -1,0 +1,353 @@
+//! The marks round the hovered entity: the inserters that move items to or from it, the entities
+//! its own inserter takes from or puts into, and the poles that power it.
+//!
+//! Pure: it reads the world and says what to draw; the drawing is in `graphics.rs` and `game.rs`.
+
+// Used from the scene once the marks are drawn (SH3).
+#![allow(dead_code)]
+
+use unleashed_protocol::{FIXED_ONE, Target};
+use unleashed_world::{CHUNK_SIZE, Entity, EntityProto, World};
+
+use crate::belts::dir4;
+use crate::pick::{Picked, pick, turn_box};
+
+/// What the highlights need from the prototypes (SH3 implements it for `GraphicsDb`).
+pub trait Facts {
+    /// An inserter's north-facing pickup and drop points (tiles from its position); None if not one.
+    fn arm(&self, name: &str) -> Option<([f32; 2], [f32; 2])>;
+    /// A pole's supply distance (tiles); None if not a pole.
+    fn supply(&self, name: &str) -> Option<f64>;
+    /// Whether the prototype runs on electricity.
+    fn electric(&self, name: &str) -> bool;
+}
+
+/// One thing to draw round the hovered entity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mark {
+    /// A box round a selection box `[x1, y1, x2, y2]`: white (false) or blue, for power (true).
+    Box { sel: [f64; 4], power: bool },
+    /// An inserter's arrows: from its pickup point to its drop point (tiles).
+    Arrows { pickup: [f64; 2], drop: [f64; 2] },
+}
+
+/// An entity's identity for boxing it once: unit, x and y (1/256 tile).
+type Key = (u64, i64, i64);
+
+/// `v` turned a quarter clockwise `dir4` times (0 north .. 3 west), as `arm_spec` turns.
+pub fn turn_quarter(v: [f64; 2], dir4: u8) -> [f64; 2] {
+    match dir4 {
+        0 => v,
+        1 => [-v[1], v[0]],
+        2 => [-v[0], -v[1]],
+        _ => [v[1], -v[0]],
+    }
+}
+
+/// The marks round `hovered`: boxes first (in the order found), then arrows.
+///
+/// White boxes come first: the hovered inserter's pickup and drop targets, then the inserters
+/// whose points lie in the hovered entity's box. Then the blue boxes of the poles that power a
+/// hovered electric entity. Each entity is boxed once.
+pub fn secondary(world: &World, hovered: &Picked, facts: &impl Facts) -> Vec<Mark> {
+    let Some((he, hp)) = find_hovered(world, &hovered.target) else { return Vec::new() };
+    let hkey = (he.unit, he.x, he.y);
+    let chunk = chunk_of(he.x, he.y);
+
+    let mut white: Vec<(Key, [f64; 4])> = Vec::new();
+    let mut blue: Vec<(Key, [f64; 4])> = Vec::new();
+    let mut arrows: Vec<Mark> = Vec::new();
+    let mut arrowed: Vec<Key> = Vec::new();
+
+    // The hovered inserter: its own arrows, and the entities at its pickup and drop points.
+    if let Some((pickup, drop)) = arm_at(facts, &hp.name, he) {
+        arrows.push(Mark::Arrows { pickup, drop });
+        arrowed.push(hkey);
+        for p in [pickup, drop] {
+            let Some(hit) = pick(world, p) else { continue };
+            if hit.target == hovered.target || is_resource(world, &hit.target) {
+                continue;
+            }
+            let key = (hit.target.unit, hit.target.x, hit.target.y);
+            if !white.iter().any(|(k, _)| *k == key) {
+                white.push((key, hit.sel));
+            }
+        }
+    }
+
+    // Inserters (not the hovered one) whose pickup or drop lies in the hovered entity's box.
+    for (e, proto) in neighbours(world, chunk) {
+        let key = (e.unit, e.x, e.y);
+        if key == hkey {
+            continue;
+        }
+        let Some((pickup, drop)) = arm_at(facts, &proto.name, e) else { continue };
+        if !in_box(hovered.sel, pickup) && !in_box(hovered.sel, drop) {
+            continue;
+        }
+        if !white.iter().any(|(k, _)| *k == key) {
+            white.push((key, selection(e, proto)));
+        }
+        if !arrowed.contains(&key) {
+            arrowed.push(key);
+            arrows.push(Mark::Arrows { pickup, drop });
+        }
+    }
+
+    // Poles whose supply square overlaps the hovered entity's box, if it uses electricity and
+    // is not a pole itself.
+    let hovered_is_pole = facts.supply(&hp.name).is_some();
+    if facts.electric(&hp.name) && !hovered_is_pole {
+        for (e, proto) in neighbours(world, chunk) {
+            let key = (e.unit, e.x, e.y);
+            let Some(supply) = facts.supply(&proto.name) else { continue };
+            let [px, py] = position(e);
+            if !overlaps([px - supply, py - supply, px + supply, py + supply], hovered.sel) {
+                continue;
+            }
+            if white.iter().chain(blue.iter()).any(|(k, _)| *k == key) {
+                continue;
+            }
+            blue.push((key, selection(e, proto)));
+        }
+    }
+
+    let mut marks: Vec<Mark> = white.iter().map(|(_, sel)| Mark::Box { sel: *sel, power: false }).collect();
+    marks.extend(blue.iter().map(|(_, sel)| Mark::Box { sel: *sel, power: true }));
+    marks.extend(arrows);
+    marks
+}
+
+/// The entity the hovered target names, with its prototype. The chunk holding its position is
+/// searched: by unit when the unit isn't 0, else by prototype and position.
+fn find_hovered<'a>(world: &'a World, t: &Target) -> Option<(&'a Entity, &'a EntityProto)> {
+    let span = CHUNK_SIZE as i64 * FIXED_ONE as i64;
+    let chunk = (t.x.div_euclid(span) as i32, t.y.div_euclid(span) as i32);
+    let entities = &world.chunks.get(&chunk)?.entities;
+    let e = entities
+        .iter()
+        .find(|e| if t.unit != 0 { e.unit == t.unit } else { e.proto == t.proto && e.x == t.x && e.y == t.y })?;
+    Some((e, world.entity_protos.get(&e.proto)?))
+}
+
+/// The chunk holding fixed-point position (x, y).
+fn chunk_of(x: i64, y: i64) -> (i32, i32) {
+    let span = CHUNK_SIZE as i64 * FIXED_ONE as i64;
+    (x.div_euclid(span) as i32, y.div_euclid(span) as i32)
+}
+
+/// The entities and prototypes in the chunk `chunk` and the eight round it.
+fn neighbours(world: &World, chunk: (i32, i32)) -> Vec<(&Entity, &EntityProto)> {
+    let mut out = Vec::new();
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            let Some(c) = world.chunks.get(&(chunk.0 + dx, chunk.1 + dy)) else { continue };
+            for e in &c.entities {
+                if let Some(proto) = world.entity_protos.get(&e.proto) {
+                    out.push((e, proto));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the entity under `t` is a resource (ore, and the like: never a highlight target).
+fn is_resource(world: &World, t: &Target) -> bool {
+    world.entity_protos.get(&t.proto).is_some_and(|p| p.kind == "resource")
+}
+
+/// An entity's position in tiles.
+fn position(e: &Entity) -> [f64; 2] {
+    [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE]
+}
+
+/// An entity's selection box in the world, as `pick` finds it.
+fn selection(e: &Entity, proto: &EntityProto) -> [f64; 4] {
+    let b = turn_box(proto.selection.map(f64::from), e.dir);
+    let [x, y] = position(e);
+    [b[0] + x, b[1] + y, b[2] + x, b[3] + y]
+}
+
+/// An inserter's pickup and drop points in the world, turned by its direction. None if the
+/// prototype isn't an inserter.
+fn arm_at(facts: &impl Facts, name: &str, e: &Entity) -> Option<([f64; 2], [f64; 2])> {
+    let (pickup, drop) = facts.arm(name)?;
+    let [x, y] = position(e);
+    let turn = dir4(e.dir);
+    let at = |[px, py]: [f32; 2]| {
+        let t = turn_quarter([px as f64, py as f64], turn);
+        [x + t[0], y + t[1]]
+    };
+    Some((at(pickup), at(drop)))
+}
+
+/// Whether point `p` lies in box `b`, edges included.
+fn in_box(b: [f64; 4], p: [f64; 2]) -> bool {
+    p[0] >= b[0] && p[0] <= b[2] && p[1] >= b[1] && p[1] <= b[3]
+}
+
+/// Whether boxes `a` and `b` overlap with area: touching edges don't count.
+fn overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+#[cfg(test)]
+mod tests {
+    use unleashed_world::{Chunk, TILES_PER_CHUNK};
+
+    use super::*;
+
+    /// The test prototypes: a chest, an inserter (electric), a pole (supply 2.5) and ore.
+    struct TestFacts;
+
+    impl Facts for TestFacts {
+        fn arm(&self, name: &str) -> Option<([f32; 2], [f32; 2])> {
+            (name == "inserter").then_some(([0.0, -1.0], [0.0, 1.2]))
+        }
+        fn supply(&self, name: &str) -> Option<f64> {
+            (name == "small-electric-pole").then_some(2.5)
+        }
+        fn electric(&self, name: &str) -> bool {
+            name == "inserter"
+        }
+    }
+
+    /// A world with one chunk of grass and the test prototypes.
+    fn world() -> World {
+        let mut w = World::default();
+        let protos = [
+            (10, "wooden-chest", "container"),
+            (20, "inserter", "inserter"),
+            (30, "small-electric-pole", "electric-pole"),
+            (40, "iron-ore", "resource"),
+        ];
+        for (id, name, kind) in protos {
+            let selection = [-0.5, -0.5, 0.5, 0.5];
+            w.entity_protos
+                .insert(id, EntityProto { name: name.into(), kind: kind.into(), selection, map_colour: [0, 0, 0] });
+        }
+        w.chunks.insert((0, 0), Chunk { tiles: vec![1; TILES_PER_CHUNK], entities: vec![] });
+        w
+    }
+
+    fn place(w: &mut World, proto: u32, x: f64, y: f64, dir: u8, unit: u64) {
+        let e = Entity {
+            unit,
+            proto,
+            x: (x * 256.0).round() as i64,
+            y: (y * 256.0).round() as i64,
+            dir,
+            copper: vec![],
+            lamp: None,
+            variation: None,
+            tree_colour: None,
+            belt_output: false,
+            amount: None,
+        };
+        w.chunks.get_mut(&(0, 0)).unwrap().entities.push(e);
+    }
+
+    /// Whether two points are the same to within rounding of the prototype data (f32).
+    fn approx(a: [f64; 2], b: [f64; 2]) -> bool {
+        (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
+    }
+
+    /// Checks marks against expected ones, with arrows compared to within rounding.
+    fn assert_marks(got: &[Mark], want: &[Mark]) {
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for (g, w) in got.iter().zip(want) {
+            match (g, w) {
+                (Mark::Box { sel: a, power: pa }, Mark::Box { sel: b, power: pb }) => {
+                    assert_eq!((a, pa), (b, pb), "{got:?}");
+                }
+                (Mark::Arrows { pickup: a1, drop: a2 }, Mark::Arrows { pickup: b1, drop: b2 }) => {
+                    assert!(approx(*a1, *b1) && approx(*a2, *b2), "{got:?}");
+                }
+                _ => panic!("{g:?} is not {w:?}"),
+            }
+        }
+    }
+
+    /// The layout the tests share: chest A (unit 1), inserter I (unit 2, dir 0) taking from A and
+    /// dropping into chest B (unit 3), pole P (unit 4) and ore (unit 5).
+    fn layout(w: &mut World) {
+        place(w, 10, 0.5, 0.5, 0, 1);
+        place(w, 20, 0.5, 1.5, 0, 2);
+        place(w, 10, 0.5, 2.5, 0, 3);
+        place(w, 30, 2.5, 1.5, 0, 4);
+        place(w, 40, 0.5, 5.5, 0, 5);
+    }
+
+    fn box_of(sel: [f64; 4], power: bool) -> Mark {
+        Mark::Box { sel, power }
+    }
+
+    fn arrows_of_i() -> Mark {
+        Mark::Arrows { pickup: [0.5, 0.5], drop: [0.5, 2.7] }
+    }
+
+    #[test]
+    fn turn_quarter_turns_clockwise() {
+        assert_eq!(turn_quarter([0.0, -1.0], 1), [1.0, 0.0]);
+        assert_eq!(turn_quarter([0.0, -1.0], 2), [0.0, 1.0]);
+        assert_eq!(turn_quarter([0.0, -1.0], 3), [-1.0, 0.0]);
+        assert_eq!(turn_quarter([0.0, -1.0], 0), [0.0, -1.0]);
+    }
+
+    #[test]
+    fn hovered_inserter_boxes_its_pickup_and_drop_and_its_power() {
+        let mut w = world();
+        layout(&mut w);
+        let hovered = pick(&w, [0.5, 1.5]).unwrap();
+        let got = secondary(&w, &hovered, &TestFacts);
+        let want = [
+            box_of([0.0, 0.0, 1.0, 1.0], false),
+            box_of([0.0, 2.0, 1.0, 3.0], false),
+            box_of([2.0, 1.0, 3.0, 2.0], true),
+            arrows_of_i(),
+        ];
+        assert_marks(&got, &want);
+    }
+
+    #[test]
+    fn hovered_chest_boxes_the_inserter_that_takes_from_it() {
+        let mut w = world();
+        layout(&mut w);
+        let hovered = pick(&w, [0.5, 0.5]).unwrap();
+        let got = secondary(&w, &hovered, &TestFacts);
+        assert_marks(&got, &[box_of([0.0, 1.0, 1.0, 2.0], false), arrows_of_i()]);
+    }
+
+    #[test]
+    fn hovered_pole_has_no_marks() {
+        let mut w = world();
+        layout(&mut w);
+        let hovered = pick(&w, [2.5, 1.5]).unwrap();
+        assert!(secondary(&w, &hovered, &TestFacts).is_empty());
+    }
+
+    #[test]
+    fn a_pole_out_of_reach_boxes_nothing() {
+        let mut w = world();
+        place(&mut w, 10, 0.5, 0.5, 0, 1);
+        place(&mut w, 20, 0.5, 1.5, 0, 2);
+        place(&mut w, 10, 0.5, 2.5, 0, 3);
+        place(&mut w, 30, 5.5, 1.5, 0, 4);
+        let hovered = pick(&w, [0.5, 1.5]).unwrap();
+        let got = secondary(&w, &hovered, &TestFacts);
+        assert_marks(&got, &[box_of([0.0, 0.0, 1.0, 1.0], false), box_of([0.0, 2.0, 1.0, 3.0], false), arrows_of_i()]);
+    }
+
+    #[test]
+    fn resources_are_not_boxed() {
+        let mut w = world();
+        place(&mut w, 10, 0.5, 0.5, 0, 1);
+        place(&mut w, 20, 0.5, 1.5, 0, 2);
+        place(&mut w, 40, 0.5, 2.5, 0, 5);
+        place(&mut w, 30, 2.5, 1.5, 0, 4);
+        let hovered = pick(&w, [0.5, 1.5]).unwrap();
+        let got = secondary(&w, &hovered, &TestFacts);
+        assert_marks(&got, &[box_of([0.0, 0.0, 1.0, 1.0], false), box_of([2.0, 1.0, 3.0, 2.0], true), arrows_of_i()]);
+    }
+}
