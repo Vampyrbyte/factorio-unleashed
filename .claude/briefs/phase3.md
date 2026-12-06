@@ -2113,6 +2113,11 @@ Steps:
    belts curve with each other and with real belts while real belts are not changed by ghosts; their
    caps as real belts get theirs, from `ghost_belts`.
 
+4. Remove the `#[expect(dead_code)]` on `Graphics::place_collision_mark` (BF2 put it there until
+   this caller exists).
+5. Known and accepted: the marks are in the object pass, so a world ghost on a marked tile is laid
+   over the mark and dims it.
+
 Acceptance: unit tests for any pure helper added (e.g. `fn preview_look(v: Verdict, ghost_build: bool)
 -> (Look)` mapping each state to (tint field, ghost flag, marks?)); the existing tests pass; clippy,
 fmt clean. The look: the tester and the user's look.py `play-build`.
