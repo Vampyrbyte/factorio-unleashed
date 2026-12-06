@@ -19,6 +19,7 @@ mod movers;
 mod offscreen;
 mod particles;
 mod pick;
+mod placement;
 mod smoke;
 mod stats;
 mod terrain;

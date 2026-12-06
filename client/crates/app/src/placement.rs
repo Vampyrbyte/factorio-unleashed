@@ -1,0 +1,423 @@
+//! Whether the hand's entity can go at a spot: blocked by what stands there, out of the character's
+//! reach, or buildable.
+//!
+//! The check works from the collision boxes and masks in the data dump, the entities and tiles the
+//! bridge sent, and the character. It follows the game's rules as far as the client can see them;
+//! planet conditions and cliffs aren't checked (the bridge refuses those with a message).
+
+// Used from the hand's preview and the build command once they are wired (wave 3).
+#![allow(dead_code)]
+
+use std::collections::HashSet;
+
+use unleashed_assets::CollisionDb;
+use unleashed_assets::building::{BuildDb, BuildProto};
+use unleashed_protocol::FIXED_ONE;
+use unleashed_world::walk::Rect;
+use unleashed_world::{CHUNK_SIZE, World};
+
+/// What the check says about a spot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// It can go there.
+    Buildable,
+    /// Something in the way: an entity, the character, or the tiles.
+    Blocked,
+    /// It could go there, but the character is too far away to build it.
+    TooFar,
+}
+
+/// The character, for the check: its position and its prototype's build data.
+pub struct Builder<'a> {
+    pub pos: [f64; 2],
+    pub proto: &'a BuildProto,
+}
+
+/// Whether `proto` (named `name`) can go at `pos` (tiles, already snapped) facing `dir`.
+///
+/// `reach`: None for a ghost (no reach); `me`: the character (None: no character check, no reach).
+#[allow(clippy::too_many_arguments)]
+pub fn check(
+    world: &World,
+    db: &BuildDb,
+    name: &str,
+    proto: &BuildProto,
+    pos: [f64; 2],
+    dir: u8,
+    me: Option<&Builder>,
+    reach: Option<f64>,
+) -> Verdict {
+    let ours = placed_box(proto.collision_box, dir, pos);
+    let blocked = entities_block(world, db, name, proto, pos, dir, &ours)
+        || me.is_some_and(|m| character_blocks(m, proto, &ours))
+        || tiles_block(world, db, proto, pos, dir, &ours);
+    if blocked {
+        return Verdict::Blocked;
+    }
+    if let (Some(reach), Some(me)) = (reach, me) {
+        let d = ((pos[0] - me.pos[0]).powi(2) + (pos[1] - me.pos[1]).powi(2)).sqrt();
+        if d > reach {
+            return Verdict::TooFar;
+        }
+    }
+    Verdict::Buildable
+}
+
+/// Whether two masks collide: false when either is `tiles_only`, or both are the same prototype
+/// and either is `not_self`; else whether their layers share one.
+pub fn masks_collide(a: &BuildProto, b: &BuildProto, same: bool) -> bool {
+    if a.tiles_only || b.tiles_only {
+        return false;
+    }
+    if same && (a.not_self || b.not_self) {
+        return false;
+    }
+    shares(&a.layers, &b.layers)
+}
+
+/// A north-facing box turned to `dir` and moved to `pos`, in tiles.
+fn placed_box(b: [[f64; 2]; 2], dir: u8, pos: [f64; 2]) -> Rect {
+    let [[x1, y1], [x2, y2]] = CollisionDb::turned(b, dir);
+    Rect { min: [x1 + pos[0], y1 + pos[1]], max: [x2 + pos[0], y2 + pos[1]] }
+}
+
+/// Whether two layer sets have one in common.
+fn shares(a: &HashSet<String>, b: &HashSet<String>) -> bool {
+    a.iter().any(|l| b.contains(l))
+}
+
+/// Whether a placed entity (at `pos`, `dir`) can't have `other` (a placed entity of `other_dir`)
+/// replaced by it: both have the same fast-replace group and footprint.
+fn replaces(proto: &BuildProto, dir: u8, other: &BuildProto, other_dir: u8) -> bool {
+    proto.fast_replace.is_some()
+        && proto.fast_replace == other.fast_replace
+        && proto.turned_size(dir) == other.turned_size(other_dir)
+}
+
+/// Whether a static entity in the chunks round the box is in the way. Ghosts, entities the data
+/// doesn't know and entities whose masks don't collide are skipped. An entity exactly at our
+/// spot is replaced (not blocking) when it has our name or can be fast-replaced by us.
+fn entities_block(
+    world: &World,
+    db: &BuildDb,
+    name: &str,
+    proto: &BuildProto,
+    pos: [f64; 2],
+    dir: u8,
+    ours: &Rect,
+) -> bool {
+    let size = CHUNK_SIZE as f64;
+    let lo = [(ours.min[0] / size).floor() as i32 - 1, (ours.min[1] / size).floor() as i32 - 1];
+    let hi = [(ours.max[0] / size).floor() as i32 + 1, (ours.max[1] / size).floor() as i32 + 1];
+    let exact = [(pos[0] * FIXED_ONE).round() as i64, (pos[1] * FIXED_ONE).round() as i64];
+    for cx in lo[0]..=hi[0] {
+        for cy in lo[1]..=hi[1] {
+            let Some(chunk) = world.chunks.get(&(cx, cy)) else { continue };
+            for e in &chunk.entities {
+                if e.ghost.is_some() {
+                    continue;
+                }
+                let Some(eproto) = world.entity_protos.get(&e.proto) else { continue };
+                let Some(theirs) = db.entities.get(&eproto.name) else { continue };
+                let same = eproto.name == name;
+                if !masks_collide(proto, theirs, same) {
+                    continue;
+                }
+                let (ox, oy) = (e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE);
+                let b = placed_box(theirs.collision_box, e.dir, [ox, oy]);
+                if !b.overlaps(ours) {
+                    continue;
+                }
+                let at_spot = e.x == exact[0] && e.y == exact[1];
+                if at_spot && (same || replaces(proto, dir, theirs, e.dir)) {
+                    continue;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the character's own box (not turned) is in the way.
+fn character_blocks(me: &Builder, proto: &BuildProto, ours: &Rect) -> bool {
+    let b = me.proto.collision_box;
+    let there =
+        Rect { min: [b[0][0] + me.pos[0], b[0][1] + me.pos[1]], max: [b[1][0] + me.pos[0], b[1][1] + me.pos[1]] };
+    masks_collide(proto, me.proto, false) && there.overlaps(ours)
+}
+
+/// The tiles a rectangle overlaps (touching an edge doesn't count), as `(x, y)` tile corners.
+fn tiles_in(r: &Rect) -> impl Iterator<Item = (i64, i64)> {
+    let (x0, x1) = (r.min[0].floor() as i64, r.max[0].ceil() as i64 - 1);
+    let (y0, y1) = (r.min[1].floor() as i64, r.max[1].ceil() as i64 - 1);
+    (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| (x, y)))
+}
+
+/// The collision layers of the tile at `(x, y)`: None when the world hasn't its chunk, else the
+/// tile's layers (empty for a tile the data doesn't know).
+fn tile_layers(world: &World, db: &BuildDb, x: i64, y: i64) -> Option<HashSet<String>> {
+    let id = world.tile_at(x as f64, y as f64)?;
+    Some(world.tile_protos.get(&id).and_then(|t| db.tile_layers.get(&t.name)).cloned().unwrap_or_default())
+}
+
+/// Whether the tiles under the building stop it. With tile rules, only the tiles under a rule's
+/// area count, against that rule. Without rules, each tile under the box must not share a layer
+/// with the building's mask. A tile the world hasn't got blocks.
+fn tiles_block(world: &World, db: &BuildDb, proto: &BuildProto, pos: [f64; 2], dir: u8, ours: &Rect) -> bool {
+    if proto.tile_rules.is_empty() {
+        return tiles_in(ours).any(|(x, y)| match tile_layers(world, db, x, y) {
+            None => true,
+            Some(layers) => shares(&layers, &proto.layers),
+        });
+    }
+    proto.tile_rules.iter().any(|rule| {
+        let [[x1, y1], [x2, y2]] = CollisionDb::turned(rule.area, dir);
+        let area = Rect { min: [x1 + pos[0], y1 + pos[1]], max: [x2 + pos[0], y2 + pos[1]] };
+        tiles_in(&area).any(|(x, y)| match tile_layers(world, db, x, y) {
+            None => true,
+            Some(layers) => {
+                (!rule.required.is_empty() && !shares(&layers, &rule.required)) || shares(&layers, &rule.colliding)
+            }
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use unleashed_assets::building::TileRule;
+    use unleashed_world::{Chunk, Entity, EntityProto, TILES_PER_CHUNK, TileProto};
+
+    use super::*;
+
+    /// A building prototype with a square box of half-width `h` and the given mask layers.
+    fn proto(h: f64, layers: &[&str]) -> BuildProto {
+        BuildProto {
+            kind: "test".into(),
+            size: [1, 1],
+            grid: 1,
+            rotation: 4,
+            fast_replace: None,
+            collision_box: [[-h, -h], [h, h]],
+            layers: layers.iter().map(|l| l.to_string()).collect(),
+            tiles_only: false,
+            not_self: false,
+            tile_rules: vec![],
+            flippable: false,
+        }
+    }
+
+    /// The layers a set of names makes.
+    fn set(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// The test world: grass everywhere in chunk (0, 0), water on tiles x 8-13, y 8-11, and the
+    /// entity prototypes the tests place (ids by name in `ids`).
+    fn world() -> World {
+        let mut w = World::default();
+        w.tile_protos.insert(1, TileProto { name: "grass-1".into(), map_colour: [0, 0, 0] });
+        w.tile_protos.insert(2, TileProto { name: "water".into(), map_colour: [0, 0, 0] });
+        let mut tiles = vec![1u32; TILES_PER_CHUNK];
+        for y in 8..=11 {
+            for x in 8..=13 {
+                tiles[(y * CHUNK_SIZE + x) as usize] = 2;
+            }
+        }
+        w.chunks.insert((0, 0), Chunk { tiles, entities: vec![] });
+        for (id, name) in [
+            (20, "chest"),
+            (21, "belt"),
+            (22, "fast-belt"),
+            (23, "pump"),
+            (24, "character"),
+            (25, "pipe"),
+            (26, "box"),
+            (27, "entity-ghost"),
+        ] {
+            w.entity_protos.insert(
+                id,
+                EntityProto { name: name.into(), kind: name.into(), selection: [0.0; 4], map_colour: [0, 0, 0] },
+            );
+        }
+        w
+    }
+
+    /// The prototypes the checks use, by name.
+    fn db() -> BuildDb {
+        let grass = set(&["ground_tile"]);
+        let water = set(&["water_tile", "player"]);
+        let mut tile_layers = HashMap::new();
+        tile_layers.insert("grass-1".to_string(), grass);
+        tile_layers.insert("water".to_string(), water);
+
+        let mut entities = HashMap::new();
+        entities.insert("chest".to_string(), proto(0.35, &["object"]));
+        let mut belt = proto(0.4, &["object", "water_tile"]);
+        belt.fast_replace = Some("belt".into());
+        entities.insert("belt".to_string(), belt.clone());
+        let mut fast = belt;
+        fast.fast_replace = Some("belt".into());
+        entities.insert("fast-belt".to_string(), fast);
+        entities.insert("box".to_string(), proto(0.35, &["object", "player"]));
+        entities.insert("character".to_string(), proto(0.2, &["player"]));
+        let mut pipe = proto(0.29, &["object"]);
+        pipe.tiles_only = true;
+        entities.insert("pipe".to_string(), pipe);
+        let mut pump = proto(0.5, &["object"]);
+        pump.collision_box = [[-0.6, -1.05], [0.6, 0.3]];
+        pump.tile_rules = vec![
+            TileRule {
+                area: [[-0.4, -0.4], [0.4, 0.4]],
+                required: set(&["ground_tile"]),
+                colliding: set(&["water_tile"]),
+            },
+            TileRule { area: [[-1.0, -2.0], [1.0, -1.0]], required: set(&["water_tile"]), colliding: set(&[]) },
+        ];
+        entities.insert("pump".to_string(), pump);
+        BuildDb { entities, tile_layers, ..BuildDb::default() }
+    }
+
+    /// An entity of prototype `proto` at `(x, y)` tiles facing `dir`, not a ghost.
+    fn entity(proto: u32, x: f64, y: f64, dir: u8) -> Entity {
+        Entity {
+            unit: 1,
+            proto,
+            x: (x * 256.0).round() as i64,
+            y: (y * 256.0).round() as i64,
+            dir,
+            copper: vec![],
+            lamp: None,
+            variation: None,
+            tree_colour: None,
+            belt_output: false,
+            amount: None,
+            ghost: None,
+        }
+    }
+
+    /// Adds an entity to the chunk (0, 0).
+    fn place(w: &mut World, e: Entity) {
+        w.chunks.get_mut(&(0, 0)).unwrap().entities.push(e);
+    }
+
+    /// The verdict for `name` at `pos` facing north, with no character and no reach.
+    fn at(w: &World, db: &BuildDb, name: &str, pos: [f64; 2]) -> Verdict {
+        check(w, db, name, &db.entities[name], pos, 0, None, None)
+    }
+
+    #[test]
+    fn a_chest_on_grass_is_buildable() {
+        let w = world();
+        assert_eq!(at(&w, &db(), "chest", [5.5, 5.5]), Verdict::Buildable);
+    }
+
+    #[test]
+    fn an_entity_in_the_way_blocks_unless_it_is_the_same_at_the_exact_spot() {
+        let mut w = world();
+        place(&mut w, entity(20, 5.5, 5.5, 0));
+        let db = db();
+        assert_eq!(at(&w, &db, "chest", [5.5, 5.5]), Verdict::Buildable);
+        assert_eq!(at(&w, &db, "box", [5.5, 5.5]), Verdict::Blocked);
+        assert_eq!(at(&w, &db, "chest", [5.5, 5.75]), Verdict::Blocked);
+    }
+
+    #[test]
+    fn belts_replace_belts_at_the_same_spot() {
+        let mut w = world();
+        place(&mut w, entity(21, 5.5, 5.5, 0));
+        let db = db();
+        assert_eq!(check(&w, &db, "belt", &db.entities["belt"], [5.5, 5.5], 4, None, None), Verdict::Buildable);
+        assert_eq!(at(&w, &db, "fast-belt", [5.5, 5.5]), Verdict::Buildable);
+        assert_eq!(at(&w, &db, "chest", [5.5, 5.5]), Verdict::Blocked);
+    }
+
+    #[test]
+    fn water_stops_what_has_water_in_its_mask_only() {
+        let w = world();
+        let db = db();
+        assert_eq!(at(&w, &db, "belt", [10.5, 10.5]), Verdict::Blocked);
+        assert_eq!(at(&w, &db, "chest", [10.5, 10.5]), Verdict::Buildable);
+    }
+
+    #[test]
+    fn a_ghost_is_no_obstacle() {
+        let mut w = world();
+        let mut g = entity(27, 5.5, 5.5, 0);
+        g.ghost = Some(20);
+        place(&mut w, g);
+        assert_eq!(at(&w, &db(), "chest", [5.5, 5.5]), Verdict::Buildable);
+    }
+
+    #[test]
+    fn the_character_blocks_only_what_shares_its_layers() {
+        let w = world();
+        let db = db();
+        let character = &db.entities["character"];
+        let me = Builder { pos: [5.5, 5.5], proto: character };
+        let check_at = |name: &str, pos: [f64; 2]| check(&w, &db, name, &db.entities[name], pos, 0, Some(&me), None);
+        assert_eq!(check_at("chest", [5.5, 5.5]), Verdict::Buildable);
+        assert_eq!(check_at("box", [5.5, 5.5]), Verdict::Blocked);
+        assert_eq!(check_at("box", [7.5, 5.5]), Verdict::Buildable);
+    }
+
+    #[test]
+    fn reach_limits_a_build_but_not_a_ghost() {
+        let w = world();
+        let db = db();
+        let character = &db.entities["character"];
+        let me = Builder { pos: [0.5, 0.5], proto: character };
+        let chest = &db.entities["chest"];
+        let go = |pos: [f64; 2], reach: Option<f64>| check(&w, &db, "chest", chest, pos, 0, Some(&me), reach);
+        assert_eq!(go([6.5, 0.5], Some(5.0)), Verdict::TooFar);
+        assert_eq!(go([4.5, 0.5], Some(5.0)), Verdict::Buildable);
+        assert_eq!(go([20.5, 0.5], None), Verdict::Buildable);
+    }
+
+    #[test]
+    fn a_pipe_ignores_entities_and_only_meets_tiles() {
+        let mut w = world();
+        place(&mut w, entity(20, 5.5, 5.5, 0));
+        assert_eq!(at(&w, &db(), "pipe", [5.5, 5.5]), Verdict::Buildable);
+    }
+
+    #[test]
+    fn a_pump_needs_water_ahead_and_grass_under_it() {
+        let w = world();
+        let db = db();
+        assert_eq!(at(&w, &db, "pump", [10.5, 12.5]), Verdict::Buildable);
+        assert_eq!(at(&w, &db, "pump", [5.5, 5.5]), Verdict::Blocked);
+        assert_eq!(at(&w, &db, "pump", [10.5, 10.5]), Verdict::Blocked);
+    }
+
+    #[test]
+    fn a_spot_in_a_chunk_the_world_hasnt_got_is_blocked() {
+        let w = world();
+        assert_eq!(at(&w, &db(), "chest", [100.5, 100.5]), Verdict::Blocked);
+    }
+
+    #[test]
+    fn masks_collide_follows_tiles_only_self_and_layers() {
+        let a = proto(0.3, &["object"]);
+        let b = proto(0.3, &["object", "player"]);
+        let c = proto(0.3, &["player"]);
+        assert!(masks_collide(&a, &b, false));
+        assert!(!masks_collide(&a, &c, false));
+        let mut pipe = a.clone();
+        pipe.tiles_only = true;
+        assert!(!masks_collide(&pipe, &b, false));
+        let mut alone = a.clone();
+        alone.not_self = true;
+        assert!(!masks_collide(&alone, &a, true));
+        assert!(masks_collide(&alone, &a, false));
+    }
+
+    #[test]
+    fn tiles_in_takes_only_tiles_the_box_overlaps() {
+        let r = Rect { min: [5.0, 5.5], max: [6.0, 7.5] };
+        let tiles: Vec<_> = tiles_in(&r).collect();
+        assert_eq!(tiles, vec![(5, 5), (5, 6), (5, 7)]);
+    }
+}
