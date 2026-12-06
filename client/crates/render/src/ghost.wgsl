@@ -4,8 +4,11 @@
 
 @group(0) @binding(0) var ghosts: texture_2d<f32>;
 
-// How see-through a ghost is: the game's ghosts show about half the ground beneath them.
-const GHOST_ALPHA: f32 = 0.5;
+// How much of the ground a ghost covers. Measured on the capture scene "ghosts" (2026-12-06, see
+// sprite.wgsl's fs_ghost): fitted to the game's ghost pixels over its own ground, the best fit is 0.9,
+// and where the picture is black the game's ghost shows almost none of the ground (a red channel of
+// 0.015 over ground at 0.09). The ghosts look see-through because they are bright, not because they are thin.
+const GHOST_ALPHA: f32 = 0.9;
 
 @vertex
 fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {

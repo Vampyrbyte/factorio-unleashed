@@ -20,6 +20,7 @@
 -- "logistics" belts carrying items, fed and emptied by inserters, kept running by the mod.
 -- "movers" biters walking to and fro, a car driving a circle and a character walking a square,
 -- kept moving by the mod.
+-- "ghosts" / "ghosts-bare" ghosts beside real entities on grass, and the same without the ghosts.
 -- "splitters" three splitters fed and emptied by loaders on infinity chests: an output priority, a
 -- blocked output and saturated inputs.
 --
@@ -708,6 +709,57 @@ local function splitters_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
 
+-- Ghosts on grass beside the same things, real (the ghost look is fitted to these): a belt row with a
+-- turn, an inserter, a wooden chest, an assembling machine 2, a splitter and an underground pair. The
+-- ghosts are the top row, the real ones the bottom. "ghosts-bare" is the same without the ghosts, to
+-- capture the ground under them.
+local function ghosts_scene(msg, surface, with_ghosts)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local area = { { cx - 2, cy - 10 }, { cx + 28, cy + 10 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 10, cy + 10 do
+    for x = cx - 2, cx + 28 do
+      tiles[#tiles + 1] = { name = "grass-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  local placed, failed = 0, {}
+  local D = defines.direction
+  local function put(ghost, name, x, y, direction, kind)
+    local e
+    if ghost then
+      e = surface.create_entity {
+        name = "entity-ghost", inner_name = name, position = { x, y }, direction = direction,
+        force = "player", type = kind,
+      }
+    else
+      e = surface.create_entity { name = name, position = { x, y }, direction = direction, force = "player", type = kind }
+    end
+    if e then placed = placed + 1 else failed[#failed + 1] = name end
+  end
+  local function things(ghost, y)
+    -- Tile (x, y) has its centre at x + 0.5, y + 0.5.
+    for i = 0, 3 do put(ghost, "transport-belt", cx + i + 0.5, y + 0.5, D.east) end
+    put(ghost, "transport-belt", cx + 4.5, y + 0.5, D.south)
+    put(ghost, "transport-belt", cx + 4.5, y + 1.5, D.south)
+    put(ghost, "transport-belt", cx + 4.5, y + 2.5, D.east)
+    put(ghost, "transport-belt", cx + 5.5, y + 2.5, D.east)
+    put(ghost, "inserter", cx + 8.5, y + 0.5, D.north)
+    put(ghost, "wooden-chest", cx + 10.5, y + 0.5)
+    put(ghost, "assembling-machine-2", cx + 13.5, y + 1.5)
+    put(ghost, "splitter", cx + 17.5, y + 1.0, D.east)
+    put(ghost, "underground-belt", cx + 20.5, y + 0.5, D.east, "input")
+    put(ghost, "underground-belt", cx + 24.5, y + 0.5, D.east, "output")
+  end
+  if with_ghosts then things(true, cy - 6) end
+  things(false, cy + 2)
+  return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
+end
+
 -- Things that keep moving: biters walking to and fro between two spots, a car driving a circle and a
 -- character walking a square. tick_movers keeps them going.
 local DIRS = {
@@ -845,6 +897,9 @@ local function scene(msg)
   end
   if msg.name == "movers" then
     return movers_scene(msg, surface)
+  end
+  if msg.name == "ghosts" or msg.name == "ghosts-bare" then
+    return ghosts_scene(msg, surface, msg.name == "ghosts")
   end
   if msg.name == "splitters" then
     return splitters_scene(msg, surface)

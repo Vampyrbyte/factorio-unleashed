@@ -16,7 +16,8 @@
   {"name": "machines", "at": "80,-80"},
   {"name": "logistics", "at": "-60,-80"},
   {"name": "movers", "at": "170,-80"},
-  {"name": "splitters", "at": "-60,-110"}
+  {"name": "splitters", "at": "-60,-110"},
+  {"name": "ghosts", "at": "-60,-140"}
  ],
  "cases": [
   {"name": "entities", "at": "0,-30", "size": "1536x1152", "look": "buildings, their shadows and layering; machines idle"},
@@ -34,6 +35,7 @@
   {"name": "logistics", "at": "-60,-80", "size": "1536x1024", "look": "items move along belts at the game's speed and spacing; through the underground, splitter, turn and side-load; inserter hands swing and carry items"},
   {"name": "movers", "at": "170,-80", "size": "1536x1024", "look": "biters walk to and fro with running legs, the car drives a circle with its wheels turning, a character walks a square: all move smoothly (no 30 Hz stepping) and face where they go"},
   {"name": "splitters", "at": "-60,-110", "size": "1536x1024", "look": "three splitters, inputs from the west, saturated by loaders. Top: output priority north, the south output stays empty. Middle: the south output is blocked (backed up), all items go north. Bottom: both inputs saturated, both outputs flow. Items keep their spacing through each splitter, no flicker or lane switching"},
+  {"name": "ghosts", "at": "-47,-140", "size": "1024x640", "look": "top row: ghosts (belts with a turn, inserter, chest, assembling machine 2, splitter, underground pair); bottom row: the same, real. The ghosts are light blue and bright, the same as the game's, one even layer with no darker lines where pieces overlap, and not animated"},
   {"name": "steam-engine", "at": "112,-82", "size": "512x384", "look": "the steam engine runs"},
   {"name": "play-walk", "at": "80,-80", "play": [
     "Walk with each of your four move keys, then two at once for the diagonals. Tap one briefly too. The character on the right should start the moment you press and stop the moment you let go, at the same place as the game's on the left: no slide back, jump or stutter after you stop.",

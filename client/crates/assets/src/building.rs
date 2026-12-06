@@ -77,9 +77,11 @@ impl Default for PreviewTints {
     }
 }
 
-/// A colour with each of its red, green and blue moved halfway to 1, and opaque.
+/// A colour with each of its red, green and blue moved three quarters of the way to 1, and opaque.
+/// Halfway left an out-of-reach preview only 0.07 brighter than a ghost (mean display luminance,
+/// estimated 2026-12-06 from the measured ghost model); three quarters gives 0.106.
 fn lighter(c: [f32; 4]) -> [f32; 4] {
-    [(c[0] + 1.0) / 2.0, (c[1] + 1.0) / 2.0, (c[2] + 1.0) / 2.0, 1.0]
+    [(c[0] + 3.0) / 4.0, (c[1] + 3.0) / 4.0, (c[2] + 3.0) / 4.0, 1.0]
 }
 
 /// Everything the hand and the preview need to know about what can be built.
@@ -528,8 +530,8 @@ mod tests {
         assert!(near4(db.tints.not_buildable, [1.0, 0.4, 0.4, 1.0]));
         // The ghost is the shader ghost's colour, opaque whatever its alpha.
         assert!(near4(db.tints.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 1.0]));
-        // The too-far tint is the ghost moved halfway to white, not the preview's too-far tint.
-        assert!(near4(db.tints.too_far, [(1.0 + 147.0 / 255.0) / 2.0, (1.0 + 168.0 / 255.0) / 2.0, 1.0, 1.0]));
+        // The too-far tint is the ghost moved three quarters of the way to white, not the preview's too-far tint.
+        assert!(near4(db.tints.too_far, [(3.0 + 147.0 / 255.0) / 4.0, (3.0 + 168.0 / 255.0) / 4.0, 1.0, 1.0]));
     }
 
     #[test]
@@ -537,7 +539,7 @@ mod tests {
         let t = PreviewTints::default();
         assert!(near4(t.buildable, [0.4, 1.0, 0.4, 1.0]));
         assert!(near4(t.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 1.0]));
-        assert!(near4(t.too_far, [(1.0 + 147.0 / 255.0) / 2.0, (1.0 + 168.0 / 255.0) / 2.0, 1.0, 1.0]));
+        assert!(near4(t.too_far, [(3.0 + 147.0 / 255.0) / 4.0, (3.0 + 168.0 / 255.0) / 4.0, 1.0, 1.0]));
     }
 
     #[test]
