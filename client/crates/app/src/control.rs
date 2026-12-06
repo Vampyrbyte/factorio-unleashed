@@ -7,6 +7,7 @@ use unleashed_protocol::{Command, Target};
 
 use crate::hand::Drag;
 use crate::keybinds::{Control, Input, Keybinds, Mods};
+use crate::placement::Verdict;
 
 /// How a held build key builds: a Shift press ghosts, Ctrl+Shift super-forces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +15,12 @@ pub enum BuildMode {
     Normal,
     Ghost,
     SuperForced,
+}
+
+/// Whether the hand builds now: always for a press, whatever the preview says; else where the
+/// preview is buildable and the drag is due at `fp`.
+pub fn build_due(pressed: bool, verdict: Verdict, drag: &Drag, fp: [f64; 4]) -> bool {
+    pressed || (verdict == Verdict::Buildable && drag.due(fp))
 }
 
 /// The build mode a press of `input` with `mods` starts, by the keybinds: super-forced, ghost, or
@@ -296,5 +303,31 @@ mod tests {
         assert_eq!(c.build, Some(BuildMode::SuperForced));
         c.build_input(&kb, left(), Mods::default(), false);
         assert_eq!(c.build, None, "the release counts without the modifiers");
+    }
+
+    #[test]
+    fn a_press_builds_whatever_the_verdict() {
+        let drag = Drag::default();
+        let fp = [0.0, 0.0, 1.0, 1.0];
+        assert!(build_due(true, Verdict::Blocked, &drag, fp));
+        assert!(build_due(true, Verdict::TooFar, &drag, fp));
+        assert!(build_due(true, Verdict::Buildable, &drag, fp));
+    }
+
+    #[test]
+    fn a_drag_builds_only_where_buildable() {
+        let drag = Drag::default();
+        let fp = [0.0, 0.0, 1.0, 1.0];
+        assert!(!build_due(false, Verdict::Blocked, &drag, fp));
+        assert!(!build_due(false, Verdict::TooFar, &drag, fp));
+        assert!(build_due(false, Verdict::Buildable, &drag, fp), "nothing built yet");
+    }
+
+    #[test]
+    fn a_drag_waits_on_overlap_and_goes_on_when_touching() {
+        let mut drag = Drag::default();
+        drag.built([0.0, 0.0, 1.0, 1.0]);
+        assert!(!build_due(false, Verdict::Buildable, &drag, [0.5, 0.0, 1.5, 1.0]), "overlaps the last");
+        assert!(build_due(false, Verdict::Buildable, &drag, [1.0, 0.0, 2.0, 1.0]), "only touches the last");
     }
 }

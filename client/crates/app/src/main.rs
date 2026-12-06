@@ -41,11 +41,10 @@ use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
 use camera::{Camera, PanKeys};
-use control::{BuildMode, Controls};
+use control::{BuildMode, Controls, build_due};
 use game::{Game, pose_velocity};
 use hand::{Hand, Slot, count, footprint};
 use keybinds::{Control, Input, Keybinds, Mods};
-use placement::Verdict;
 use stats::{FrameLog, FrameStats};
 
 const USAGE: &str = "\
@@ -577,8 +576,11 @@ impl App {
                 game.hovered = if self.cursor_inside { game.pick(at.into()) } else { None };
                 let me = pose.map_or(at, |p| DVec2::from(p.pos));
                 // The preview: the hand's item at the cursor, a ghost while a ghost build key is held.
-                let ghost = matches!(self.controls.build, Some(BuildMode::Ghost | BuildMode::SuperForced));
-                let shift = self.modifiers.shift_key() || ghost;
+                // The build key's mode, fixed at its press, decides a ghost while it is held.
+                let shift = match self.controls.build {
+                    Some(mode) => mode != BuildMode::Normal,
+                    None => self.modifiers.shift_key(),
+                };
                 game.preview =
                     if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
                 build_with_hand(game, &mut self.controls);
@@ -592,7 +594,7 @@ impl App {
             } else {
                 game.hovered = None;
                 game.preview = None;
-                self.controls.build_pressed = false;
+                self.controls.stop_building();
             }
             if self.follow
                 && let Some(pose) = pose
@@ -756,7 +758,7 @@ fn build_with_hand(game: &Game, c: &mut Controls) {
     let pressed = std::mem::take(&mut c.build_pressed);
     let (Some(mode), Some(p)) = (c.build, game.preview.as_ref()) else { return };
     let fp = footprint(p.pos, p.size);
-    if pressed || (p.verdict == Verdict::Buildable && c.drag.due(fp)) {
+    if build_due(pressed, p.verdict, &c.drag, fp) {
         game.send(game.build_command(p, mode == BuildMode::SuperForced));
         c.drag.built(fp);
     }
