@@ -760,13 +760,15 @@ command needed (`walk`, `mine`, `pickup`, `rotate`, `build`...), so this phase i
   or slides along what blocks it (collision boxes and masks from the data dump; cliffs later). The
   bridge's `me` is replayed forward with the inputs the game hasn't acted on yet; the difference
   is blended in, as Phase 2's corrections are.
-- **Keybinds from the user's Factorio `config.ini`** (`[controls]`: the user's lines, else the
+- **Keybinds from the config the running game loaded** (`[controls]`: the user's lines, else the
   commented defaults Factorio writes there); a built-in copy of the defaults only for controls
-  the file doesn't mention.
+  the file doesn't mention. Which `config.ini` is found at run time, never assumed (standalone,
+  portable and Steam differ): the Factorio process holding the bridge's UDP port keeps
+  `factorio-current.log` open, whose `Config path:` line names it (`Read data path:` the install).
 - **The map view (`toggle-map`) is the free camera:** movement keys pan, the character stands.
 - **The character played is whatever `welcome` names.**
 
-**Waves:** 1: KB1 (keybinds), PC1 (commands, `cinfo`), CO1 (collision data), WK1 (walk step and
+**Waves:** 1: KB1 (keybinds), KB2 (the running game's config), PC1 (commands, `cinfo`), CO1 (collision data), WK1 (walk step and
 predictor), in parallel. 2: the game's ground for the predictor, entity under the cursor, input
 wiring, camera on the predicted character, cursor box. 3: building. Then tester, look.py.
 

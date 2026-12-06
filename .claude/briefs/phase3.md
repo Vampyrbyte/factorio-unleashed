@@ -11,7 +11,12 @@ Everything is on branch `phase3` (from `main`). See PLAN.md, "Phase 3: playable"
   stops at (and slides along, as the game does) buildings, trees, rocks and water from the
   collision boxes and masks in the data dump, and is reconciled with the bridge's `me` (the game's
   word replayed forward with the inputs it hasn't seen yet; differences blended in).
-- **Keybinds come from the user's Factorio config** (`config.ini`, `[controls]`), never assumed.
+- **Keybinds come from the config the running game actually loaded** (`config.ini`, `[controls]`),
+  never assumed. The game logs `Config path: ...` (and `Read data path: ...`) at start in its
+  `factorio-current.log`, which it keeps open: the client finds the Factorio process that holds the
+  bridge's UDP port and reads that log (KB2). Standalone, portable and Steam installs all differ
+  (e.g. Steam: `~/.factorio/config/config.ini`), so no location is assumed; the install's
+  `config-path.cfg` rule (KB1's `config_ini`) is only the fallback when no local game is found.
   Factorio writes each control's default there as a comment (`; rotate=R`) and the user's own
   choice as a plain line (`rotate=T`). A built-in copy of the defaults is used only for a control
   the file doesn't mention at all (no `config.ini` yet).
@@ -21,8 +26,10 @@ Everything is on branch `phase3` (from `main`). See PLAN.md, "Phase 3: playable"
 
 **Order:**
 - **Wave 1, in parallel** (different files): KB1 (keybinds), PC1 (protocol commands, `cinfo`),
-  CO1 (collision data from the dump), WK1 (walk step and predictor).
-- **Wave 2** (briefed once wave 1 is merged, against the merged code): the game's ground for the
+  CO1 (collision data from the dump), WK1 (walk step and predictor), KB2 (the running game's
+  config and install).
+- **Wave 2** (briefed once wave 1 is merged, against the merged code): wiring KB2 in (keybinds
+  from the running game's config; its install for graphics unless `--factorio` is given), the game's ground for the
   predictor, picking the entity under the cursor, input wiring (walk, mine, pick up, rotate, map
   view, zoom), the camera on the predicted character, the cursor box.
 - **Wave 3:** building with the hand.
@@ -161,6 +168,90 @@ Acceptance (unit tests in `keybinds.rs` and `install.rs`):
   `/h/.factorio/config`; `"nothing"` -> None.
 - `parse` of the real file runs without a warning: `cargo test` reads `~/factorio/config/config.ini`
   only if it exists (skip otherwise) and checks `bindings(PickItems)` is non-empty.
+
+## KB2: The running game's config and install
+
+Goal: the client can find the Factorio process the bridge runs in (the one holding the bridge's
+UDP port) and read, from the log that process keeps open, which `config.ini` it loaded and where
+its data is.
+
+Context: what a running game shows (checked): `/proc/<pid>/fd/<n>` links include
+`/path/to/write-data/factorio-current.log` (the game keeps it open), and the log's first lines are
+like
+```
+   0.006 Program arguments: "/home/u/factorio/bin/x64/factorio" "--start-server" ...
+   0.006 Config path: /home/u/factorio/config/config.ini
+   0.006 Read data path: /home/u/factorio/data
+   0.006 Write data path: /home/u/factorio [377101/1876180MB]
+   0.006 Binaries path: /home/u/factorio/bin
+```
+(Steam: `Config path: /home/u/.factorio/config/config.ini`, `Read data path:
+/home/u/.local/share/Steam/steamapps/common/Factorio/data`.) `/proc/net/udp` (and `udp6`) lines:
+```
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+ 1234: 0100007F:8598 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 987654 2 0000000000000000 0
+```
+(`local_address` is `hexaddr:hexport`; 34200 is `8598`; the inode is the 10th whitespace field.)
+A socket's fd links read `socket:[987654]`. `client/crates/assets/src/install.rs` for the style.
+
+Files: `client/crates/assets/src/running.rs` (new), `client/crates/assets/src/lib.rs` (`pub mod running;` only).
+
+Interfaces:
+```rust
+// assets/src/running.rs
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunningGame {
+    pub pid: u32,
+    /// The log the game keeps open (`factorio-current.log`).
+    pub log: PathBuf,
+    /// The `config.ini` it loaded (`Config path:`).
+    pub config: Option<PathBuf>,
+    /// Its data folder (`Read data path:`); the install is this folder's parent.
+    pub read_data: Option<PathBuf>,
+}
+impl RunningGame {
+    /// The install folder (the read data path's parent), when the log named one.
+    pub fn install_root(&self) -> Option<PathBuf>;
+}
+/// The local Factorio process with a UDP socket on `port`, and what its log says. None when there
+/// is none (the game runs elsewhere, or not on Linux), or its log can't be found or read.
+pub fn find(port: u16) -> Option<RunningGame>;
+/// The inode of a socket bound to local `port` in a `/proc/net/udp` or `udp6` text.
+pub fn udp_inode(table: &str, port: u16) -> Option<u64>;
+/// `Config path:` and `Read data path:` from a log's text (first 100 lines).
+pub fn log_paths(log: &str) -> (Option<PathBuf>, Option<PathBuf>);
+```
+
+Steps:
+1. `udp_inode`: skip the header line; per line split on whitespace; field 1 is `local_address`;
+   its part after `:` parsed as hex u16 equal to `port` -> field 9 parsed as u64 (skip lines that
+   don't parse; an inode of 0 doesn't count).
+2. `log_paths`: for each of the first 100 lines, find `"Config path: "` / `"Read data path: "`
+   anywhere in it; the path is the rest of the line, trimmed. (Don't parse `Write data path`: it has
+   a ` [..MB]` suffix.)
+3. `find` (all of it under `#[cfg(target_os = "linux")]`; other targets return None): read
+   `/proc/net/udp` and `/proc/net/udp6`, take the first inode found. For each numeric folder in
+   `/proc`, read the links in its `fd` folder (unreadable ones skipped); the process with a link
+   equal to `socket:[<inode>]` is the game. Among that process's fd links, the one whose file name
+   is `factorio-current.log` is the log; read it (at most 64 KiB) and fill `config`/`read_data` with
+   `log_paths`. No socket, no process or no log: None. Log at info what was found ("running
+   Factorio (pid N): config X, data Y") or at info why not.
+4. `install_root`: `read_data.parent()`.
+
+Out of scope: using it (wave 2: keybinds from `config`, falling back to `Install::config_ini()`;
+the install from `install_root` unless `--factorio`), Windows/macOS (None for now).
+
+Acceptance (unit tests):
+- `udp_inode` of the two-line sample above with 34200 == Some(987654); with 34201 == None; a line
+  with inode 0 on that port is skipped.
+- `log_paths` of the sample log == (Some("/home/u/factorio/config/config.ini"),
+  Some("/home/u/factorio/data")); of "" == (None, None).
+- `RunningGame { read_data: Some("/s/Factorio/data"), .. }.install_root()` == Some("/s/Factorio").
+- A test that binds a UDP socket on 127.0.0.1 port 0 in the test process, reads its port, and
+  checks that `udp_inode` on the real `/proc/net/udp` finds an inode for it, and that the test
+  process's own fd folder has `socket:[that inode]` (Linux only, `#[cfg(target_os = "linux")]`).
+  (`find` itself then returns None for the test process: it has no `factorio-current.log`. Check
+  that too.)
 
 ## PC1: Commands for playing, and `cinfo`
 
