@@ -575,7 +575,6 @@ impl Game {
     /// The preview for the cursor at `at` (tiles): None without an item that builds something, without
     /// build data, or while not playing. `shift`: Shift held (a ghost). The character from `me`
     /// (its pose) and the `character` prototype of `entity_protos` (kind "character") in the build data.
-    #[allow(dead_code)] // wired in BD7
     pub fn work_out_preview(&self, at: [f64; 2], me: Option<[f64; 2]>, shift: bool) -> Option<Preview> {
         if !self.playing {
             return None;
@@ -613,7 +612,6 @@ impl Game {
 
     /// The `build` command for `p` (see `build_json_of`): whether the entity can be flipped is read
     /// from the build data.
-    #[allow(dead_code)] // wired in BD7
     pub fn build_command(&self, p: &Preview, super_forced: bool) -> Command {
         let flippable =
             building_of(self.graphics.as_ref()).and_then(|db| db.entities.get(&p.entity)).is_some_and(|e| e.flippable);
@@ -622,7 +620,6 @@ impl Game {
 
     /// Quickbar key `n` (1-10): picks the item on the quickbar's page (see `Hand::quickbar`).
     /// Does nothing without build data.
-    #[allow(dead_code)] // wired in BD7
     pub fn quickbar_key(&mut self, n: u8) {
         if building_of(self.graphics.as_ref()).is_none() {
             return;
@@ -633,7 +630,6 @@ impl Game {
     /// Q: clear-cursor with an item in the hand empties it; else pipette over a hovered entity takes
     /// its item (a ghost: the entity it stands for), facing as it does.
     /// Does nothing without build data.
-    #[allow(dead_code)] // wired in BD7
     pub fn clear_or_pipette(&mut self, clear: bool, pipette: bool) {
         let Some(db) = building_of(self.graphics.as_ref()) else { return };
         if clear && self.hand.item.is_some() {
@@ -651,7 +647,6 @@ impl Game {
 
     /// Rotate with an item in the hand: true when the hand took it (see `Hand::rotate`). False
     /// without build data or an item, so the caller rotates the hovered entity.
-    #[allow(dead_code)] // wired in BD7
     pub fn rotate_hand(&mut self, reverse: bool) -> bool {
         match building_of(self.graphics.as_ref()) {
             Some(db) => self.hand.rotate(reverse, db),
@@ -661,7 +656,6 @@ impl Game {
 
     /// Flip the hand's entity: horizontally, or vertically (see `Hand::flip`). Does nothing without
     /// build data.
-    #[allow(dead_code)] // wired in BD7
     pub fn flip_hand(&mut self, vertical: bool) {
         if let Some(db) = building_of(self.graphics.as_ref()) {
             self.hand.flip(vertical, db);
