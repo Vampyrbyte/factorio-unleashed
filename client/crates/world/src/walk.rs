@@ -78,14 +78,13 @@ pub fn step(pos: [f64; 2], dir: Option<u8>, w: &Walker, g: &impl Ground) -> [f64
     if g.blocked(&box_at(pos, w)) {
         return snap([pos[0] + v[0], pos[1] + v[1]]);
     }
-    let mut tries = vec![[pos[0] + v[0], pos[1] + v[1]]];
-    if v[0] != 0.0 {
-        tries.push([pos[0] + v[0], pos[1]]);
-    }
-    if v[1] != 0.0 {
-        tries.push([pos[0], pos[1] + v[1]]);
-    }
-    for t in tries {
+    // Straight on, else along x alone, else along y alone (a zero component's try is the same as
+    // the straight one, already refused).
+    let tries = [[pos[0] + v[0], pos[1] + v[1]], [pos[0] + v[0], pos[1]], [pos[0], pos[1] + v[1]]];
+    for (i, t) in tries.into_iter().enumerate() {
+        if (i == 1 && v[0] == 0.0) || (i == 2 && v[1] == 0.0) {
+            continue;
+        }
         let t = snap(t);
         if !g.blocked(&box_at(t, w)) {
             return t;
@@ -125,11 +124,11 @@ impl WalkPredictor {
             return;
         }
         let standing = self.inputs.back().is_none_or(|&(_, d)| d.is_none());
-        if standing && dir.is_some() {
-            self.walk_asked = Some(clock_tick);
-        }
         // Ticks never go backwards.
         let tick = self.inputs.back().map_or(clock_tick, |&(t, _)| t.max(clock_tick));
+        if standing && dir.is_some() {
+            self.walk_asked = Some(tick);
+        }
         self.inputs.push_back((tick, dir));
         self.prune();
     }
@@ -384,5 +383,35 @@ mod tests {
         p.push(105, [5.0, 0.0], true);
         let pos = p.at(105.0, &W, &g).unwrap().pos;
         assert!((pos[0] - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_clock_going_back_counts_as_the_newest_tick() {
+        let mut p = WalkPredictor::default();
+        p.push(100, [0.0, 0.0], false);
+        p.set_input(100, Some(4));
+        p.set_input(98, None);
+        p.set_input(97, Some(4));
+        // Walk asked again at 100 (clamped), seen walking at 103.
+        p.push(103, [0.0, 0.0], true);
+        assert_eq!(p.lag(), 3);
+    }
+
+    #[test]
+    fn replay_holds_after_sixty_ticks() {
+        let mut p = WalkPredictor::default();
+        p.push(0, [0.0, 0.0], false);
+        p.set_input(0, Some(4));
+        let a = p.at(70.0, &W, &open()).unwrap().pos;
+        let b = p.at(90.0, &W, &open()).unwrap().pos;
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn an_older_sample_is_ignored_and_before_the_base_is_the_base() {
+        let mut p = WalkPredictor::default();
+        p.push(50, [1.0, 2.0], false);
+        p.push(40, [9.0, 9.0], false);
+        assert_eq!(p.at(45.0, &W, &open()).unwrap().pos, [1.0, 2.0]);
     }
 }
