@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use unleashed_assets::BeltShape;
 
 /// Steps for the four directions (0 north, 1 east, 2 south, 3 west), in tiles.
-const STEP: [(i64, i64); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+pub(crate) const STEP: [(i64, i64); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
 /// What occupies a tile, for belt shapes: something belt-like, moving `dir`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +64,15 @@ impl Belts {
 
     /// The pieces of a belt on `tile` moving `dir`.
     pub fn pieces(&self, tile: (i64, i64), dir: u8) -> Pieces {
+        let shape = self.shape(tile, dir);
+        let (start, end) = self.caps(tile, dir);
+        Pieces { shape, start_cap: start && shape == BeltShape::Straight, end_cap: end }
+    }
+
+    /// Which caps a belt-like lane on `tile` moving `dir` needs, whatever its shape: (start, end).
+    /// Start: nothing feeds it from behind and it isn't back to back with a belt behind; end: what's
+    /// ahead doesn't take it (the same rule as `pieces`' end cap).
+    pub fn caps(&self, tile: (i64, i64), dir: u8) -> (bool, bool) {
         let d = dir as usize % 4;
         let (fx, fy) = STEP[d];
         // Something on `offset` feeds this tile when it moves towards it.
@@ -73,7 +82,6 @@ impl Belts {
         let behind = feeds((-fx, -fy));
         // Behind, a belt in line moving away (back to back).
         let back_to_back = self.at(tile, (-fx, -fy)).is_some_and(|n| n.dir as usize % 4 == (d + 2) % 4);
-        let shape = self.shape(tile, dir);
         // Ahead carries on from this belt: moving the same way, or turning from this side.
         let ahead = (tile.0 + fx, tile.1 + fy);
         // ... or meets it head-on.
@@ -82,7 +90,7 @@ impl Belts {
                 || n.dir as usize % 4 == (d + 2) % 4
                 || self.shape(ahead, n.dir) == BeltShape::Curve { from: ((d + 2) % 4) as u8 }
         });
-        Pieces { shape, start_cap: !behind && !back_to_back && shape == BeltShape::Straight, end_cap: !taken }
+        (!behind && !back_to_back, !taken)
     }
 
     /// The piece of a belt on `tile` moving `dir`: turning when fed from one side only (`from`
@@ -155,6 +163,24 @@ mod tests {
         assert!(!b.pieces((1, 0), 3).end_cap);
         // Their outer ends keep their start caps.
         assert!(b.pieces((0, 0), 1).start_cap);
+    }
+
+    #[test]
+    fn a_lone_splitter_has_both_caps_on_each_lane() {
+        // An east splitter across tiles (6,5) and (6,6): its lanes take both caps.
+        let mut b = Belts::default();
+        b.add("splitter", 6 * 256, 5 * 256 + 128, 1);
+        assert_eq!(b.caps((6, 5), 1), (true, true));
+        assert_eq!(b.caps((6, 6), 1), (true, true));
+    }
+
+    #[test]
+    fn a_splitter_lane_with_a_belt_ahead_has_no_end_cap() {
+        let mut b = Belts::default();
+        b.add("splitter", 6 * 256, 5 * 256 + 128, 1);
+        b.add("transport-belt", 7 * 256 + 128, 5 * 256 + 128, 1);
+        assert_eq!(b.caps((6, 5), 1), (true, false));
+        assert_eq!(b.caps((6, 6), 1), (true, true));
     }
 
     #[test]

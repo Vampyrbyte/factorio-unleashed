@@ -18,7 +18,9 @@ use unleashed_world::{CHUNK_SIZE, EntityProto, PlayerState, World};
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
-use crate::graphics::{BoxKind, Graphics, Placed, SortKey, WireEnds, position_variation, stack_offsets};
+use crate::graphics::{
+    BoxKind, Graphics, Placed, SortKey, WireEnds, position_variation, splitter_tiles, stack_offsets,
+};
 use crate::ground::{NearGround, blocking_ids};
 use crate::hand::{Hand, Pipette, Slot, count, held_slot};
 use crate::highlight;
@@ -1160,6 +1162,10 @@ impl Game {
                 for cap in caps.iter().flatten() {
                     g.place(cap, &mut self.sorted);
                 }
+                // A splitter's or underground's belt ends where nothing joins it, as a belt's does.
+                for (lane, shape) in under_caps(belts, &p.kind, x, y, placed.dir16, placed.belt_output) {
+                    g.place_under_cap(&p.name, lane, placed.dir16, shape, placed.frame, None, false, &mut self.sorted);
+                }
             }
             let drawn = graphics.as_mut().is_some_and(|g| g.place(&placed, &mut self.sorted));
             if !drawn && let Some(b) = entity_box(w, proto, x, y, dir16) {
@@ -1314,6 +1320,10 @@ impl Game {
                     if p.kind == "transport-belt" { shape_belt(ghost_belts, placed) } else { (placed, [None, None]) };
                 for cap in caps.iter().flatten() {
                     g.place(cap, &mut self.sorted);
+                }
+                // A ghost splitter's or underground's belt is capped as a placed one is, in the ghost tint.
+                for (lane, shape) in under_caps(ghost_belts, &p.kind, x, y, dir, belt_output) {
+                    g.place_under_cap(&p.name, lane, dir, shape, 0, Some(tints.ghost), true, &mut self.sorted);
                 }
                 g.place(&placed, &mut self.sorted);
             }
@@ -1553,6 +1563,27 @@ impl Game {
                     }
                     placed = shaped;
                 }
+                // A splitter's or underground preview gets the caps its belts would, in the preview's look.
+                if matches!(kind.as_str(), "splitter" | "underground-belt") {
+                    self.ghost_belts.add(&kind, x, y, crate::belts::dir4(p.dir));
+                    let first = self.sorted.len();
+                    for (lane, shape) in under_caps(&self.ghost_belts, &kind, x, y, p.dir, false) {
+                        g.place_under_cap(
+                            &p.entity,
+                            lane,
+                            p.dir,
+                            shape,
+                            placed.frame,
+                            Some(look.tint),
+                            look.ghost,
+                            &mut self.sorted,
+                        );
+                    }
+                    // On the preview's layer, as a held belt's caps are, so nothing beside it covers them.
+                    for (key, _) in &mut self.sorted[first..] {
+                        key.1 = RenderLayer::AirObject;
+                    }
+                }
                 g.place(&placed, &mut self.sorted);
                 // Where it is blocked, each tile of the footprint gets the game's collision mark.
                 if look.marks {
@@ -1671,6 +1702,37 @@ fn belt_rate(g: &unleashed_assets::EntityGraphics, kind: &str) -> Option<(f32, u
 /// The animation frame of a belt at animation time `ticks`, with `rate` frames a tick and `count` frames.
 fn belt_frame(rate: f32, count: u32, ticks: f64) -> u32 {
     ((ticks * rate as f64).floor() as i64).rem_euclid(count as i64) as u32
+}
+
+/// The caps a splitter's or underground's belts need, as (lane in 1/256 tiles, shape): a splitter's two
+/// lanes, an underground's one. An entrance takes its start cap only and an exit its end cap, since
+/// the rest of the underground is out of sight. Empty for other kinds.
+fn under_caps(
+    belts: &crate::belts::Belts,
+    kind: &str,
+    x: i64,
+    y: i64,
+    dir16: u8,
+    belt_output: bool,
+) -> Vec<((i64, i64), BeltShape)> {
+    let lanes = match kind {
+        "splitter" => splitter_tiles(x, y, dir16).to_vec(),
+        "underground-belt" => vec![(x, y)],
+        _ => return Vec::new(),
+    };
+    let underground = kind == "underground-belt";
+    let dir = crate::belts::dir4(dir16);
+    let mut caps = Vec::new();
+    for lane in lanes {
+        let (start, end) = belts.caps((lane.0.div_euclid(256), lane.1.div_euclid(256)), dir);
+        if start && (!underground || !belt_output) {
+            caps.push((lane, BeltShape::Start));
+        }
+        if end && (!underground || belt_output) {
+            caps.push((lane, BeltShape::End));
+        }
+    }
+    caps
 }
 
 /// Shapes a transport belt from the belt-like things in `belts` (see `Belts::pieces`): `placed` gets its
@@ -2096,6 +2158,43 @@ mod tests {
         assert_eq!(preview_look(Verdict::Blocked, true, &t), blocked);
         assert_eq!(preview_look(Verdict::TooFar, false, &t), too_far);
         assert_eq!(preview_look(Verdict::Buildable, true, &t), ghost);
+    }
+
+    #[test]
+    fn a_lone_splitter_gets_caps_on_both_lanes() {
+        // An east splitter with nothing round it: each of its two lanes gets a start and an end cap.
+        let belts = crate::belts::Belts::default();
+        let caps = under_caps(&belts, "splitter", 6 * 256, 5 * 256 + 128, 4, false);
+        assert_eq!(caps.len(), 4);
+        for lane in [(6 * 256, 5 * 256), (6 * 256, 6 * 256)] {
+            assert!(caps.contains(&(lane, BeltShape::Start)), "{lane:?}");
+            assert!(caps.contains(&(lane, BeltShape::End)), "{lane:?}");
+        }
+    }
+
+    #[test]
+    fn an_underground_entrance_has_a_start_cap_and_an_exit_an_end_cap() {
+        let belts = crate::belts::Belts::default();
+        let lane = (6 * 256 + 128, 5 * 256 + 128);
+        assert_eq!(under_caps(&belts, "underground-belt", lane.0, lane.1, 4, false), [(lane, BeltShape::Start)]);
+        assert_eq!(under_caps(&belts, "underground-belt", lane.0, lane.1, 4, true), [(lane, BeltShape::End)]);
+    }
+
+    #[test]
+    fn an_underground_with_a_belt_into_it_or_out_of_it_has_no_cap_there() {
+        let mut belts = crate::belts::Belts::default();
+        // A belt feeds the entrance from behind, and one takes the exit's output ahead.
+        belts.add("transport-belt", 5 * 256 + 128, 5 * 256 + 128, 1);
+        belts.add("transport-belt", 7 * 256 + 128, 5 * 256 + 128, 1);
+        let (x, y) = (6 * 256 + 128, 5 * 256 + 128);
+        assert!(under_caps(&belts, "underground-belt", x, y, 4, false).is_empty());
+        assert!(under_caps(&belts, "underground-belt", x, y, 4, true).is_empty());
+    }
+
+    #[test]
+    fn other_kinds_get_no_under_caps() {
+        let belts = crate::belts::Belts::default();
+        assert!(under_caps(&belts, "transport-belt", 0, 0, 0, false).is_empty());
     }
 
     #[test]

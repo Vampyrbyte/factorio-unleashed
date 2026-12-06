@@ -202,8 +202,19 @@ impl BeltUnder {
     /// The straight belt piece moving `dir16`, at `frame` (modulo the frame count). False if the
     /// set has no such piece.
     pub fn resolve(&self, dir16: u8, frame: u32, out: &mut Vec<Layer>) -> bool {
+        self.resolve_shape(BeltShape::Straight, dir16, frame, out)
+    }
+
+    /// The cap piece (`shape` Start or End) for a belt moving `dir16`, at `frame`. False if the set
+    /// has no such piece.
+    pub fn resolve_cap(&self, shape: BeltShape, dir16: u8, frame: u32, out: &mut Vec<Layer>) -> bool {
+        self.resolve_shape(shape, dir16, frame, out)
+    }
+
+    /// The belt piece `shape` moving `dir16`, at `frame` (modulo the frame count).
+    fn resolve_shape(&self, shape: BeltShape, dir16: u8, frame: u32, out: &mut Vec<Layer>) -> bool {
         let Some(animation) = self.set.get("animation_set") else { return false };
-        let row = belt_row(Some(&self.set), BeltShape::Straight, dir4(dir16));
+        let row = belt_row(Some(&self.set), shape, dir4(dir16));
         resolve_leaf(animation, LeafPick::Index(row * self.frame_count + frame % self.frame_count), out)
     }
 }
@@ -1355,6 +1366,18 @@ mod tests {
         assert_ne!(at(3), at(4));
         // The row for a north belt: 2 rows of 16 frames in, so y is 2 * 64.
         assert_eq!(at(0).2, 128);
+    }
+
+    #[test]
+    fn splitter_belt_under_resolves_its_end_cap_row() {
+        // The set's `ending_north_index` is 14 (1-based), so the north end cap is row 13.
+        let mut proto = splitter_proto();
+        proto["belt_animation_set"]["ending_north_index"] = json!(14);
+        let g = EntityGraphics::from_prototype(&proto).expect("a splitter");
+        let under = g.belt_under.expect("a belt under the splitter");
+        let mut out = Vec::new();
+        assert!(under.resolve_cap(BeltShape::End, 0, 0, &mut out));
+        assert_eq!((out[0].rect.x, out[0].rect.y), (0, 13 * 64));
     }
 
     #[test]

@@ -564,6 +564,46 @@ impl Graphics {
         drawn
     }
 
+    /// A cap on the belt under `name` (a splitter or underground): `shape` Start or End, drawn on the
+    /// tile behind (Start) or ahead (End) of the lane at `lane` (1/256 tiles), as `shape_belt` places a
+    /// transport belt's caps, on `TransportBeltEndings`. With `tint`, it is tinted (and a ghost with `ghost`)
+    /// as `place` does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_under_cap(
+        &mut self,
+        name: &str,
+        lane: (i64, i64),
+        dir16: u8,
+        shape: BeltShape,
+        frame: u32,
+        tint: Option<[f32; 4]>,
+        ghost: bool,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        // The cap's layers, resolved while the database is borrowed.
+        let mut layers = Vec::new();
+        let Some(under) = self.db.as_ref().and_then(|db| db.entities.get(name)).and_then(|g| g.belt_under.as_ref())
+        else {
+            return;
+        };
+        under.resolve_cap(shape, dir16, frame, &mut layers);
+        // The tile behind (Start) or ahead (End) of the lane, in 1/256 tiles.
+        let (sx, sy) = crate::belts::STEP[crate::belts::dir4(dir16) as usize];
+        let sign = if shape == BeltShape::End { 1 } else { -1 };
+        let tile = (lane.0 + sign * sx * 256, lane.1 + sign * sy * 256);
+        let first = out.len();
+        for (i, layer) in layers.iter().enumerate() {
+            let centre = (tile.0 as f64 / 256.0 + layer.shift[0] as f64, tile.1 as f64 / 256.0 + layer.shift[1] as f64);
+            let key = (0, RenderLayer::TransportBeltEndings, tile.1, tile.0, i as u16);
+            self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
+        }
+        if ghost {
+            ghost_placed(out, first, tint.unwrap_or([1.0; 4]), None);
+        } else if let Some(tint) = tint {
+            tint_placed(out, first, tint, None);
+        }
+    }
+
     fn place_inner(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
         // A resource's stage, when its prototype gives the stage counts and the bridge the amount.
         let stage = e.amount.and_then(|amount| {
