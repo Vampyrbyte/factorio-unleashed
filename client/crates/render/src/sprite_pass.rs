@@ -28,6 +28,9 @@ pub const SPRITE_MASKED: u32 = 2;
 pub const SPRITE_LIGHT: u32 = 4;
 /// Added onto the frame (the layer's `blend_mode: additive`), not blended over it.
 pub const SPRITE_ADDITIVE: u32 = 8;
+/// Drawn into the ghost buffer, not the frame: a translucent layer laid over the frame once, so
+/// overlapping ghost pieces don't darken each other (see [`crate::Renderer::draw`]).
+pub const SPRITE_GHOST: u32 = 16;
 
 /// One sprite to draw: `tile` + `offset` is its north-west corner, in tiles.
 #[repr(C)]
@@ -39,7 +42,7 @@ pub struct SpriteInstance {
     pub uv_min: [f32; 2],
     pub uv_max: [f32; 2],
     pub layer: u32,
-    /// [`SPRITE_SHADOW`], [`SPRITE_MASKED`], [`SPRITE_LIGHT`], [`SPRITE_ADDITIVE`].
+    /// [`SPRITE_SHADOW`], [`SPRITE_MASKED`], [`SPRITE_LIGHT`], [`SPRITE_ADDITIVE`], [`SPRITE_GHOST`].
     pub flags: u32,
     /// Multiplies the texel (straight alpha).
     pub tint: [f32; 4],
@@ -98,6 +101,7 @@ pub(crate) struct SpritePass {
     effect_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     light_pipeline: wgpu::RenderPipeline,
+    ghost_pipeline: wgpu::RenderPipeline,
     /// Each chunk's shoreline effect maps, drawn into the water mask.
     effects: HashMap<(i32, i32), (wgpu::Buffer, u32)>,
 }
@@ -210,6 +214,10 @@ impl SpritePass {
         };
         let light_pipeline =
             make_pipeline("lights", "fs_light", LIGHT_FORMAT, wgpu::BlendState { color: add, alpha: add });
+        // Ghosts into the ghost buffer: premultiplied over, as the frame's sprites (the buffer is laid over the
+        // frame once, see ghost_pass.rs).
+        let ghost_pipeline =
+            make_pipeline("ghosts", "fs_ghost", format, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         let max_layers = device.limits().max_texture_array_layers;
         let texture = Self::make_texture(device, 2);
         let bind_group = Self::make_bind_group(device, &layout, &texture, &sampler);
@@ -233,6 +241,7 @@ impl SpritePass {
             effect_pipeline,
             shadow_pipeline,
             light_pipeline,
+            ghost_pipeline,
             effects: HashMap::new(),
         }
     }
@@ -450,6 +459,11 @@ impl SpritePass {
     /// Draws the prepared light sprites in `range` into the light buffer.
     pub(crate) fn draw_lights(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, range: Range<u32>) {
         self.draw_with(&self.light_pipeline, pass, camera, range);
+    }
+
+    /// Draws the prepared ghost sprites in `range` into the ghost buffer.
+    pub(crate) fn draw_ghosts(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, range: Range<u32>) {
+        self.draw_with(&self.ghost_pipeline, pass, camera, range);
     }
 
     fn draw_with(
