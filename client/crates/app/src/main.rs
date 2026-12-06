@@ -247,6 +247,8 @@ struct App {
     /// Whether the cursor is over the window (for edge scrolling).
     cursor_inside: bool,
     dragging: bool,
+    /// Touchpad scrolling (pixel deltas) adds up here; each whole step zooms once.
+    scroll: f64,
     /// The display's refresh interval in seconds, if known (for pacing camera motion).
     refresh: Option<f64>,
     /// The last frame's camera centre (unsnapped and snapped) and zoom, for the pan stats.
@@ -278,6 +280,7 @@ impl App {
             cursor: DVec2::ZERO,
             cursor_inside: false,
             dragging: false,
+            scroll: 0.0,
             refresh: None,
             last_view: None,
             game: None,
@@ -330,10 +333,11 @@ impl App {
             None
         } else {
             let root = self.opts.factorio.clone().or_else(|| running.as_ref().and_then(|r| r.install_root()));
+            let shown = root.as_ref().map_or("the default".to_string(), |r| r.display().to_string());
             match unleashed_assets::Install::find(root) {
                 Ok(install) => Some(install),
                 Err(e) => {
-                    log::warn!("no sprites, drawing boxes: {e:#}");
+                    log::warn!("no sprites, drawing boxes ({shown} install): {e:#}");
                     None
                 }
             }
@@ -343,7 +347,7 @@ impl App {
         } else if let Some(p) = running.as_ref().and_then(|r| r.config.clone()) {
             (Some(p), "the running game's log")
         } else if let Some(i) = &install {
-            (Some(i.config_ini()), "the install's config-path.cfg (no running game found)")
+            (Some(i.config_ini()), "the install's config-path.cfg (no config from a running game)")
         } else {
             (None, "")
         };
@@ -443,6 +447,7 @@ impl App {
         }
         if !spectate && self.keybinds.pressed(Control::ToggleMap, input, mods) {
             self.controls.map = !self.controls.map;
+            self.dragging = false;
             if self.controls.map {
                 self.follow = false;
                 self.camera.stop_following();
@@ -650,14 +655,25 @@ impl ApplicationHandler for App {
                 self.controls.release_all();
                 self.camera.keys = PanKeys::default();
                 self.dragging = false;
+                self.modifiers = ModifiersState::empty();
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let y = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y as f64,
-                    MouseScrollDelta::PixelDelta(p) => p.y / 50.0,
+                // A wheel's notch is one step (at least one, for a fraction of one); a touchpad's pixels
+                // add up and zoom a step each 50.
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => {
+                        let y = y as f64;
+                        y.signum() * y.abs().round().max(if y != 0.0 { 1.0 } else { 0.0 })
+                    }
+                    MouseScrollDelta::PixelDelta(p) => {
+                        self.scroll += p.y / 50.0;
+                        let whole = self.scroll.trunc();
+                        self.scroll -= whole;
+                        whole
+                    }
                 };
-                let input = if y > 0.0 { Input::WheelUp } else { Input::WheelDown };
-                for _ in 0..(y.abs().round() as u32).max(u32::from(y != 0.0)) {
+                let input = if steps > 0.0 { Input::WheelUp } else { Input::WheelDown };
+                for _ in 0..steps.abs() as u32 {
                     self.input(input, true);
                 }
             }

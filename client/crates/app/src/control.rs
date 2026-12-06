@@ -60,12 +60,9 @@ impl Controls {
 
     /// The commands due at `now` given the walk, the hovered target and the cursor's offset from the
     /// character, updating what was sent.
+    /// The bridge gets the held walk even while mining: it goes on once mining stops, as in Factorio.
     pub fn due(&mut self, now: Instant, target: Option<Target>, offset: [f64; 2]) -> Vec<Command> {
-        self.due_walk(now, self.walk(), target, offset)
-    }
-
-    /// `due` with the walk given: the app holds the character still while it mines.
-    pub fn due_walk(&mut self, now: Instant, w: Option<u8>, target: Option<Target>, offset: [f64; 2]) -> Vec<Command> {
+        let w = self.walk();
         let mut out = Vec::new();
         let repeat = |t: Instant| now.saturating_duration_since(t) >= REPEAT;
 
