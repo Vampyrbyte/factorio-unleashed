@@ -1211,3 +1211,707 @@ Out of scope: the rules (SH2), other cursor box kinds.
 Acceptance: `cargo test --workspace`, clippy and fmt clean; a unit test in `graphics.rs` or
 `highlight.rs` for the indication angle: from [0,0] to [0,1] (south) the rotation is PI, to [1,0]
 (east) PI/2. The look is checked in look.py's `play-hands` afterwards.
+
+# Wave 3: building
+
+Waves 1 and 2 and the play-test fixes are merged into `phase3` (= `main`, 4d0314b).
+
+**Decided (with the user, 2026-12-06):**
+- **The hand:** a quickbar key picks that slot's item (the bridge's `qb`: the active page's ten
+  slots); the same key again, or an empty slot, empties the hand. Clear-cursor (Q) empties it;
+  pipette (also Q, when the hand is empty) takes the hovered entity's item. Rotate turns the hand's
+  entity instead of the hovered one while the hand holds an item; flip-horizontal / flip-vertical
+  flip it (the build's `m`), for entities that can be flipped.
+- **The preview:** the hand's entity is drawn at the cursor, snapped as the bridge snaps it, over
+  everything. **The client checks whether it can go there** from the dump's collision boxes and
+  masks and what the bridge sent (entities, tiles, the character, the reach from `cinfo`), as the
+  walking prediction does: blocked -> the game's `not_buildable` tint, out of reach ->
+  `buildable_too_far`, else `building_no_tint`. A ghost build (Shift, or none of the item left)
+  -> the ghost tint, no reach.
+- **Build:** the build key sends `build` at once (whatever the preview says, so a refusal comes
+  back as the bridge's `msg`); held, it builds again at each spot the cursor reaches whose footprint
+  doesn't overlap the last one built, while the preview says it can go there (plain drag: no smart
+  belts, no underground jumps). Shift: a ghost; Ctrl+Shift: super-forced ghost.
+- **Ghosts:** the bridge's entity ghosts (`extra.gh`) are drawn as the entity they stand for, in the
+  game's shaderless ghost tint, no shadows; an entity added on a ghost's spot drops the ghost (the
+  bridge says the client must).
+- **Known limits (later):** rails and rolling stock aren't built from the hand (rail planner);
+  the preview of an underground belt always shows an entrance; a flipped entity's preview isn't
+  drawn mirrored; planet conditions and cliffs aren't checked (the bridge refuses with a `msg`).
+
+**Order:**
+- **3a, in parallel** (different files): BD0 (keybinds), BD1 (protocol and world), BD2 (build data
+  from the dump), BD3 (tinted placement in the graphics).
+- **3b, in parallel**, after 3a is merged: BD4 (the hand), BD5 (the placement check, picking ghosts).
+  Both add a `mod` line to `app/src/main.rs`: the planner merges that.
+- **3c:** BD6 (game.rs). **3d:** BD7 (input: control.rs, main.rs).
+- Then (planner) a look.py play case `play-build`, the tester, the user's look.py.
+
+## BD0: The building controls
+
+Goal: the keybinds know the controls for building: build, build-ghost, super-forced-build,
+clear-cursor, pipette, flip-horizontal, flip-vertical and quick-bar-button-1 to 10.
+
+Context: `client/crates/app/src/keybinds.rs` (`Control`, `Control::ALL`, `name`, `DEFAULTS`,
+`Keybinds::parse`, `summary`, the tests).
+
+Files: `client/crates/app/src/keybinds.rs`.
+
+Interfaces:
+```rust
+pub enum Control {
+    // ... the eleven there now, then:
+    Build,
+    BuildGhost,
+    SuperForcedBuild,
+    ClearCursor,
+    Pipette,
+    FlipHorizontal,
+    FlipVertical,
+    /// quick-bar-button-1 to 10: the number (1-10).
+    QuickBar(u8),
+}
+impl Control {
+    pub const ALL: [Control; 28]; // the eleven, the seven above in that order, QuickBar(1)..=QuickBar(10)
+}
+```
+
+Steps:
+1. Names: "build", "build-ghost", "super-forced-build", "clear-cursor", "pipette",
+   "flip-horizontal", "flip-vertical", and "quick-bar-button-1" ... "quick-bar-button-10" (a
+   `const QUICK_BAR_NAMES: [&str; 10]` indexed by n - 1; `name` returns `&'static str` as now).
+2. `DEFAULTS` grows to 28, same order as `ALL` (Factorio 2.1's, as its config.ini writes them):
+   build `mouse-button-1`; build-ghost `SHIFT + mouse-button-1`; super-forced-build
+   `CONTROL + SHIFT + mouse-button-1`; clear-cursor `Q`; pipette `Q`; flip-horizontal `H`;
+   flip-vertical `V`; quick-bar-button-1 to 9 `1` to `9`, quick-bar-button-10 `0`. No alternatives.
+3. Nothing else changes: `parse` already looks controls up through `ALL` and `name`.
+
+Out of scope: acting on the controls (BD7).
+
+Acceptance (tests in `keybinds.rs`; update any test that counts the controls):
+- `parse("")`: `bindings(Control::BuildGhost)` is one binding, shift, `Input::Mouse(Left)`;
+  `bindings(Control::QuickBar(10))` is `Key(Digit0)`; `bindings(Control::QuickBar(3))` is `Key(Digit3)`.
+- `parse("[controls]\nquick-bar-button-2=F2\n; pipette=Q\npipette=\n")`: QuickBar(2) is `Key(F2)`,
+  Pipette has no bindings, ClearCursor is `Key(KeyQ)` (from the built-in default).
+- `pressed(Control::Build, Mouse(Left), Mods::default())` is true and with shift false;
+  `pressed(Control::BuildGhost, Mouse(Left), shift)` is true.
+- Every `Control::ALL` entry has a distinct `name`, and `DEFAULTS[i].0 == ALL[i].name()` for each i.
+
+## BD1: The protocol and world for building
+
+Goal: the client can send `build`, reads the quickbar (`qb`), the main inventory (`slots`) and the
+build distance (`cinfo.build`), and knows entity ghosts (`extra.gh`), dropping a ghost when its
+entity is added on its spot.
+
+Context: `client/crates/protocol/src/lib.rs` (`Command`, `command_json`, the match that routes
+commands to `command_json` near line 282, the tests near 470), `client/crates/protocol/src/messages.rs`
+(`ServerMsg`, `parse_value`, `CharInfo`, `array`), `client/crates/world/src/lib.rs` (`World`,
+`World::apply`, `put_entity`, `Entity`, `impl From<&EntityRecord> for Entity`, the tests).
+The bridge's `/home/jim/repos/Unleashed-Bridge/docs/PROTOCOL.md`: `build` (line 180), `qb` (338),
+`slots` (337), `cinfo` (349), `gh` (450), "Blueprints, ghosts and planners" (670).
+
+Files: `client/crates/protocol/src/lib.rs`, `client/crates/protocol/src/messages.rs`,
+`client/crates/world/src/lib.rs`.
+
+Interfaces:
+```rust
+// protocol/src/lib.rs, Command:
+    /// Build one `item` at `x`, `y` (1/256 tile; the bridge snaps it) facing `dir` (16-way).
+    /// `ghost`: an entity ghost instead; `super_forced`: a super-forced ghost; `mirror`: flipped;
+    /// `slot`: the main inventory slot (1-based) the hand takes it from.
+    Build { item: String, x: i64, y: i64, dir: u8, ghost: bool, super_forced: bool, mirror: bool, slot: Option<u32> },
+
+// protocol/src/messages.rs
+// ServerMsg:
+    /// `qb`: the quickbar: the active page (1-10) and its 100 slots' item names ("" empty).
+    Quickbar { page: u32, items: Vec<String> },
+    /// `slots`: the main inventory's slots in order (None empty), when the message has `main`.
+    Slots { main: Option<Vec<Option<(String, u32)>>> },
+// CharInfo gains:
+    /// Build distance, tenths of a tile.
+    #[serde(default)]
+    pub build: i64,
+
+// world/src/lib.rs
+// World gains:
+    /// The quickbar's 100 slots (`qb`), "" for empty; empty until the bridge sends it.
+    pub quickbar: Vec<String>,
+    /// The quickbar's active page, 1-10 (1 until the bridge says).
+    pub quickbar_page: u32,
+    /// The main inventory's slots (`slots`), None for an empty one.
+    pub main_slots: Vec<Option<(String, u32)>>,
+// Entity gains:
+    /// An entity ghost: the prototype id of the entity it stands for (`extra.gh`).
+    pub ghost: Option<u32>,
+impl World {
+    /// How far from the character (its centre to the entity's centre, tiles) a build may go, as the
+    /// bridge checks it: `cinfo.build` / 10 (10 when no `cinfo` yet, or 0) plus `REACH_SLACK`.
+    pub fn build_reach(&self) -> f64;
+}
+/// The bridge's allowance on the build distance (it measures to the entity's centre).
+pub const REACH_SLACK: f64 = 1.5;
+```
+
+Steps:
+1. `command_json(Build)`: `{"t": "build", "item": item, "x": x, "y": y, "d": dir}`, plus `"ghost": 1`
+   when ghost, `"sf": 1` when super_forced, `"m": 1` when mirror, `"hs": slot` when Some. Leave the
+   others out. Route `Command::Build { .. }` with the other play commands to `command_json`.
+2. `"qb"`: `page` = `p` as u32 (absent: 1); `items` = `l`'s entries, strings as given, anything
+   else "".
+3. `"slots"`: `l.main` when it's an array: each entry `[name, count, ...]` -> `Some((name, count))`
+   (count as u32), anything else (0, a malformed entry) -> None. `l` without `main` (or `l` not an
+   object): `main: None`.
+4. `World::apply`: `Quickbar` sets `quickbar` and `quickbar_page`; `Slots { main: Some(m) }` sets
+   `main_slots`; `Slots { main: None }` does nothing. Default `quickbar_page` 1.
+5. `Entity::from`: `ghost = extra.gh` as u32 when it's an integer.
+6. `put_entity`: when the record isn't a ghost (no `gh`), after putting it, remove from the same
+   chunk every entity with `ghost == Some(r.proto)` and the record's exact `x`, `y`.
+
+Out of scope: anything in `client/crates/app`, `iprotos`' third value (the dump has `place_result`).
+
+Acceptance (tests):
+- `command_json(&Build { item: "transport-belt", x: 384, y: -128, dir: 4, ghost: false,
+  super_forced: false, mirror: false, slot: Some(3) })` == `[{"t":"build","item":"transport-belt",
+  "x":384,"y":-128,"d":4,"hs":3}]`; with ghost, super_forced and mirror true and slot None it has
+  `"ghost":1,"sf":1,"m":1` and no `hs`.
+- `parse_line(r#"{"t":"qb","p":2,"sel":0,"held":"","l":["iron-chest","",5]}"#)` is `Quickbar { page: 2,
+  items: ["iron-chest", "", ""] }`; without `p`, page 1.
+- `{"t":"slots","l":{"main":[["iron-plate",50],0,["copper-cable",7,"rare"]],"guns":[0]}}` is
+  `Slots { main: Some([Some(("iron-plate",50)), None, Some(("copper-cable",7))]) }`;
+  `{"t":"slots","l":{}}` is `Slots { main: None }`.
+- `cinfo` with `"build":100` gives `build: 100`; a world with it has `build_reach()` 11.5; a world
+  without `cinfo` 11.5 too; with `"build":60`, 7.5.
+- A world with chunk (0, 0) holding a ghost (unit 5, proto 9 (entity-ghost), x 384, y 384, extra
+  `{"gh": 3}`): its `Entity::ghost` is `Some(3)`; `Added` of proto 3 at 384, 384 leaves only the new
+  entity; `Added` of proto 3 at 640, 384 keeps the ghost; `Added` of proto 4 at 384, 384 keeps it.
+- `Quickbar` and `Slots` messages fill `quickbar`, `quickbar_page`, `main_slots`; `Slots { main:
+  None }` keeps the old `main_slots`.
+
+## BD2: What building needs from the dump
+
+Goal: `assets::building::BuildDb` gives each entity prototype's footprint, grid, rotation step,
+fast-replace group, collision box and mask, tile rules and whether it flips; each item's entity;
+each entity's items; the tiles' collision layers; and the game's preview and ghost tints.
+
+Context: `client/crates/assets/src/collision.rs` (`layers`, `entity_mask`, `box_of`, `BoxTiles`,
+`CollisionDb::turned`, how `from_dump` walks the dump: top-level keys are prototype types, each a map
+of name -> prototype), `client/crates/assets/src/lib.rs` (`GraphicsDb`, `GraphicsDb::from_dump`:
+add the field as `collision` is added), `client/crates/assets/src/items.rs` (items are prototypes
+of any type with a `stack_size`). The dump is `~/factorio/script-output/data-raw-dump.json` (read
+it with python to see shapes; don't commit it). Examples from it:
+- `assembling-machine-1`: `collision_box [[-1.2,-1.2],[1.2,1.2]]`, `fast_replaceable_group
+  "assembling-machine"`, `fluid_boxes` none (assembler 2 has them), no `collision_mask` (its type's
+  default from `utility-constants.default.default_collision_masks`).
+- `offshore-pump`: `tile_width 1`, `tile_height 1`, `flags [..., "filter-directions"]`,
+  `collision_mask {"layers": {"object": true, "train": true, ...}}`, `tile_buildability_rules [{"area":
+  [[-0.4,-0.4],[0.4,0.4]], "required_tiles": {"layers": {"ground_tile": true}}, "colliding_tiles":
+  {"layers": {"water_tile": true}}, "remove_on_collision": true}, {"area": [[-1,-2],[1,-1]],
+  "required_tiles": {"layers": {"water_tile": true}}, "colliding_tiles": {"layers": {}}}]`.
+- `straight-rail`: `flags [..., "building-direction-8-way"]`, `placeable_by {"item": "rail", "count": 1}`.
+- `utility-constants.default.build_preview_tints.entity`: `buildable [0.4,1,0.4,1]`, `not_buildable
+  [1,0.4,0.4,1]`, `buildable_too_far [0.6,0.6,0.3,0.1]`; `building_no_tint [1,1,1,1]`;
+  `ghost_shaderless_tint.ghost_tint [15,133,255,112]` (0-255).
+- tiles: `water` `collision_mask {"layers": {"water_tile": true, "resource": true, "item": true,
+  "player": true, "doodad": true, "floor": true}}`, `grass-1` `{"layers": {"ground_tile": true}}`.
+
+Files: `client/crates/assets/src/building.rs` (new), `client/crates/assets/src/lib.rs` (`pub mod
+building;`, `pub building: building::BuildDb` on `GraphicsDb`, filled in `from_dump`),
+`client/crates/assets/src/collision.rs` (make `layers` and `box_of` `pub(crate)`; add `mask_value`).
+
+Interfaces:
+```rust
+// collision.rs
+/// A prototype's collision mask object: its own `collision_mask`, else its type's default from
+/// `utility-constants`. `entity_mask` becomes `mask_value(...).map(layers).unwrap_or_default()`.
+pub(crate) fn mask_value<'a>(dump: &'a Value, type_name: &str, proto: &'a Value) -> Option<&'a Value>;
+
+// building.rs
+use std::collections::{HashMap, HashSet};
+use crate::collision::BoxTiles;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileRule {
+    /// North-facing, relative to the entity's position.
+    pub area: BoxTiles,
+    /// The tile must have one of these layers (none: no need).
+    pub required: HashSet<String>,
+    /// The tile must have none of these layers.
+    pub colliding: HashSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuildProto {
+    /// Its type (`assembling-machine`...).
+    pub kind: String,
+    /// Tiles wide and high, facing north.
+    pub size: [u32; 2],
+    /// `build_grid_size` (2 for rails), else 1.
+    pub grid: u32,
+    /// How far one rotate turns it, in 16-way steps: 0 with `not-rotatable`, 1 with
+    /// `building-direction-16-way`, 2 with `building-direction-8-way`, else 4.
+    pub rotation: u8,
+    pub fast_replace: Option<String>,
+    /// North-facing.
+    pub collision_box: BoxTiles,
+    pub layers: HashSet<String>,
+    /// The mask's `colliding_with_tiles_only`.
+    pub tiles_only: bool,
+    /// The mask's `not_colliding_with_itself`.
+    pub not_self: bool,
+    pub tile_rules: Vec<TileRule>,
+    /// It has fluid boxes (`fluid_box`, `fluid_boxes`, `input_fluid_box` or `output_fluid_box`):
+    /// flipping changes it.
+    pub flippable: bool,
+}
+
+/// RGBA 0-1, straight alpha.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewTints {
+    pub buildable: [f32; 4],
+    pub not_buildable: [f32; 4],
+    pub too_far: [f32; 4],
+    pub ghost: [f32; 4],
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BuildDb {
+    /// Every entity prototype with a `collision_box`, by name.
+    pub entities: HashMap<String, BuildProto>,
+    /// Item -> the entity it builds (`place_result`), for items the hand can build with.
+    pub places: HashMap<String, String>,
+    /// Entity -> the items that build it: its `placeable_by` items first (in their order), then the
+    /// other items whose `place_result` is it, by name; no repeats.
+    pub placed_by: HashMap<String, Vec<String>>,
+    /// Tiles' collision layers, by name (empty for a tile without a mask).
+    pub tile_layers: HashMap<String, HashSet<String>>,
+    pub tints: PreviewTints,
+}
+
+/// One coordinate snapped as the bridge snaps a build (building.lua `snap`): grid 2 ->
+/// `floor(v / 2) * 2 + 1`; an odd size -> `floor(v) + 0.5`; an even size -> `floor(v + 0.5)`.
+pub fn snap(v: f64, size: u32, grid: u32) -> f64;
+
+impl BuildProto {
+    /// `size`, swapped when `dir` is exactly east (4) or west (12), as the bridge does.
+    pub fn turned_size(&self, dir: u8) -> [u32; 2];
+    /// Where the bridge puts it for a cursor at `p` (tiles) facing `dir`: each axis through `snap`
+    /// with `turned_size` and `grid`.
+    pub fn snapped(&self, p: [f64; 2], dir: u8) -> [f64; 2];
+}
+
+impl BuildDb {
+    pub fn from_dump(dump: &Value) -> Self;
+    /// The entity `item` builds and its data; None for items that build nothing, or whose entity
+    /// isn't in `entities`.
+    pub fn item_entity(&self, item: &str) -> Option<(&str, &BuildProto)>;
+}
+
+impl Default for PreviewTints // the values above: [1,1,1,1], [1,0.4,0.4,1], [0.6,0.6,0.3,0.1], [15/255,133/255,1,112/255]
+```
+
+Steps:
+1. Entities: every prototype (any type) with a `collision_box` that `box_of` reads. `size`:
+   `tile_width` / `tile_height` when given, else `max(1, ceil(x2 - x1 - 1e-6))` and the same for y.
+   `grid`: `build_grid_size` as u32, else 1. `rotation` from `flags` as in the doc comment
+   (`not-rotatable` wins). `fast_replace`: a non-empty `fast_replaceable_group`. Mask: `mask_value`
+   with the type name; `layers` from it; `tiles_only` / `not_self` its booleans (absent: false).
+   `tile_rules`: each `tile_buildability_rules` entry with a readable `area`; `required` /
+   `colliding` through `layers` (absent: empty).
+2. Items: every prototype with a `stack_size` and a non-empty string `place_result`, except
+   prototypes of type `rail-planner` and items whose entity is of type `locomotive`, `cargo-wagon`,
+   `fluid-wagon`, `artillery-wagon` or `infinity-cargo-wagon` (the bridge builds those its own way:
+   out of scope). Iterate types and names in sorted order so the result is the same every run.
+3. `placed_by`: for each entity with `placeable_by` (an object with `item`, or a list of them),
+   those items first (only items `places` has); then every item in `places` that names it, sorted
+   by name, skipping repeats. Entities with no item are left out.
+4. Tiles: every prototype of the `tile` type: `layers(collision_mask)` (no mask: empty).
+5. Tints from `utility-constants.default`: `buildable` = `building_no_tint`, `not_buildable` =
+   `build_preview_tints.entity.not_buildable`, `too_far` = `build_preview_tints.entity.buildable_too_far`,
+   `ghost` = `ghost_shaderless_tint.ghost_tint`. A colour is an array of 3 or 4 numbers or an
+   object `{r, g, b, a?}`; alpha defaults to 1 (255 when the others are 0-255); when any component
+   is over 1, divide all four by 255. A missing or unreadable one keeps its default.
+
+Out of scope: anything in `client/crates/app`; rail planners; tiles placed from items (`place_as_tile`).
+
+Acceptance (tests in `building.rs`, on small `json!` dumps built from the examples above):
+- `snap(3.2, 1, 1)` 3.5; `snap(-0.2, 1, 1)` -0.5; `snap(3.6, 2, 1)` 4.0; `snap(3.4, 2, 1)` 3.0;
+  `snap(3.2, 3, 1)` 3.5; `snap(2.5, 1, 2)` 3.0; `snap(-0.5, 2, 2)` -1.0.
+- `assembling-machine-1` with the type default mask `{"layers": {"object": true, "item": true}}`:
+  size [3, 3], grid 1, rotation 4, fast_replace "assembling-machine", layers {object, item},
+  flippable false; `snapped([10.2, -3.9], 0)` == [10.5, -3.5].
+- An entity with `collision_box [[-1.4,-0.9],[1.4,0.9]]` (size [3, 2]): `turned_size(4)` [2, 3],
+  `turned_size(8)` [3, 2], `snapped([0.3, 0.3], 0)` == [0.5, 0.0], `snapped([0.3, 0.3], 4)` == [0.0, 0.5].
+- The offshore pump: size [1, 1] (tile_width wins over its box), two tile rules, the first's
+  required {ground_tile} and colliding {water_tile}, the second's colliding empty.
+- flags `["not-rotatable", "building-direction-8-way"]` -> rotation 0; `["building-direction-8-way"]` -> 2.
+- An entity with `fluid_boxes: []` is flippable.
+- Items: `transport-belt` (place_result "transport-belt"), `fast-belt-item` (place_result
+  "transport-belt"), `rail` of type `rail-planner` (place_result "straight-rail"), `locomotive`
+  (place_result "locomotive", whose entity is of type `locomotive`): `places` has the first two
+  only; `placed_by["transport-belt"]` == ["fast-belt-item", "transport-belt"]; with
+  `"placeable_by": {"item": "transport-belt", "count": 1}` on the belt entity it is
+  ["transport-belt", "fast-belt-item"]. `item_entity("transport-belt")` is Some(("transport-belt", _)),
+  `item_entity("iron-plate")` None.
+- Tints from the example constants: buildable [1,1,1,1], not_buildable [1,0.4,0.4,1], too_far
+  [0.6,0.6,0.3,0.1], ghost [15/255,133/255,1,112/255] (to 1e-6); from `{}`: the defaults.
+- `tile_layers["water"]` has 6 layers incl. "water_tile"; `tile_layers["grass-1"]` == {ground_tile}.
+
+## BD3: Tinted entities: ghosts and the build preview
+
+Goal: `Graphics::place` can draw an entity tinted and on a chosen render layer, without its
+shadow, lights or glow: what ghosts and the build preview need.
+
+Context: `client/crates/app/src/graphics.rs` (`Placed`, `Graphics::place` (line ~535): every
+sprite it pushes goes into `out` as `(SortKey, SpriteInstance)`; `SortKey = (pass, RenderLayer,
+y, x, sub)`), `client/crates/render/src/sprite_pass.rs` (`SpriteInstance::tint` multiplies the
+texel, straight alpha; flags `SPRITE_SHADOW`, `SPRITE_LIGHT`, `SPRITE_ADDITIVE`),
+`client/crates/app/src/game.rs` (the full `Placed { .. }` literals: `grep -n 'Placed {'`; those
+built with `..placed` need nothing).
+
+Files: `client/crates/app/src/graphics.rs`, `client/crates/app/src/game.rs` (only the new fields in
+its `Placed` literals).
+
+Interfaces:
+```rust
+// Placed gains:
+    /// Some: a ghost or build preview: shadows, lights and additive glow are left out and each
+    /// sprite's tint is multiplied by this.
+    pub tint: Option<[f32; 4]>,
+    /// Some: every sprite goes on this render layer instead of its own.
+    pub layer: Option<RenderLayer>,
+
+/// Turns the sprites `out[start..]` into a tinted entity's: drops those whose flags have
+/// SPRITE_SHADOW, SPRITE_LIGHT or SPRITE_ADDITIVE; multiplies each other's tint by `tint`
+/// (component-wise); with `layer`, sets their key's render layer to it.
+pub fn tint_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize, tint: [f32; 4], layer: Option<RenderLayer>);
+```
+
+Steps:
+1. Add the two fields; every full `Placed { .. }` literal in game.rs and graphics.rs (tests too)
+   gets `tint: None, layer: None`.
+2. `place`: rename the present body into a private `place_inner(&mut self, e, out) -> bool`. The
+   new `place` notes `let start = out.len();`, calls `place_inner`, then: when `e.tint` is Some,
+   `tint_placed(out, start, tint, e.layer)`; when only `e.layer` is Some, sets the render layer of
+   each key in `out[start..]` (nothing dropped, tints kept). It returns what `place_inner` returned.
+3. `tint_placed` keeps the order of the sprites it keeps (use `retain`-like filtering on the tail).
+
+Out of scope: what is drawn tinted, and when (BD6).
+
+Acceptance (tests in `graphics.rs`, on hand-made `(SortKey, SpriteInstance)` lists; build
+`SpriteInstance` with `bytemuck::Zeroable::zeroed()` or its fields):
+- `out` = [A (before start), B shadow, C plain tint [1,1,1,1], D light, E additive, F plain tint
+  [0.5,1,1,1]], start 1, tint [1, 0.4, 0.4, 0.5], layer Some(AirObject): `out` is [A, C, F]; A
+  untouched; C's tint [1, 0.4, 0.4, 0.5]; F's [0.5, 0.4, 0.4, 0.5]; C's and F's key layer AirObject.
+- With layer None the kept sprites keep their own layers.
+- `cargo test --workspace` passes with the new fields (the existing scene tests still compile).
+
+## BD4: The hand
+
+Goal: `hand.rs` holds what the hand holds (item, direction, flip) and the rules for choosing,
+turning and flipping it, and when a held build key builds again.
+
+Context: after 3a: `assets::building` (`BuildDb`, `BuildProto::rotation`, `flippable`,
+`placed_by`, `item_entity`), `world::World::{quickbar, quickbar_page, main_slots}`.
+
+Files: `client/crates/app/src/hand.rs` (new), `client/crates/app/src/main.rs` (`mod hand;` only).
+
+Interfaces:
+```rust
+use unleashed_assets::building::{BuildDb, BuildProto};
+
+/// A main inventory slot as the world keeps it.
+pub type Slot = Option<(String, u32)>;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Hand {
+    pub item: Option<String>,
+    /// The way the hand's entity faces, 16-way.
+    pub dir: u8,
+    /// Flipped (the build's `m`).
+    pub mirror: bool,
+}
+
+impl Hand {
+    /// Quickbar key `key` (1-10) on page `page` (1-10) of `bar` (100 names): the slot's item, or an
+    /// empty hand when the slot is empty, missing or holds the item already in the hand. A new item
+    /// starts unflipped; the direction is kept.
+    pub fn quickbar(&mut self, key: u8, page: u32, bar: &[String]);
+    /// Pipette: the first of `db.placed_by[entity]` the slots hold any of, else its first; facing
+    /// `dir`, unflipped. Nothing changes when no item builds it.
+    pub fn pipette(&mut self, entity: &str, dir: u8, db: &BuildDb, slots: &[Slot]);
+    pub fn clear(&mut self);
+    /// Rotate (or reverse) with an item in the hand: turns `dir` by its entity's `rotation` step
+    /// (not at all for 0 or an item that builds nothing). True when the hand holds an item (the key
+    /// is the hand's), false when empty (the caller rotates the hovered entity).
+    pub fn rotate(&mut self, reverse: bool, db: &BuildDb) -> bool;
+    /// Flip-horizontal / flip-vertical, only for a `flippable` entity: horizontal toggles `mirror`;
+    /// vertical toggles it and turns `dir` by 8 when the entity rotates (rotation > 0).
+    pub fn flip(&mut self, vertical: bool, db: &BuildDb);
+    /// The direction to build facing: 0 for an entity that doesn't rotate, else `dir` rounded down
+    /// to a multiple of its rotation step.
+    pub fn build_dir(&self, proto: &BuildProto) -> u8;
+}
+
+/// How many of `item` the slots hold.
+pub fn count(slots: &[Slot], item: &str) -> u32;
+/// The first slot (1-based) holding `item`: the stack the hand takes from (the build's `hs`).
+pub fn held_slot(slots: &[Slot], item: &str) -> Option<u32>;
+/// The tiles an entity of turned size `size` covers at `pos`: [x1, y1, x2, y2].
+pub fn footprint(pos: [f64; 2], size: [u32; 2]) -> [f64; 4];
+
+/// A held build key: where it last built.
+#[derive(Debug, Clone, Default)]
+pub struct Drag { last: Option<[f64; 4]> }
+impl Drag {
+    /// Remembers a build's footprint.
+    pub fn built(&mut self, fp: [f64; 4]);
+    /// Whether to build at `fp`: nothing built yet, or `fp` doesn't overlap the last (touching
+    /// edges don't overlap).
+    pub fn due(&self, fp: [f64; 4]) -> bool;
+    pub fn stop(&mut self);
+}
+```
+
+Steps:
+1. `quickbar`: index `(page.clamp(1, 10) - 1) * 10 + (key.clamp(1, 10) - 1)`.
+2. `rotate`: forward `dir = (dir + step) % 16`, reverse `(dir + 16 - step) % 16`, step = the
+   entity's `rotation`; the entity from `db.item_entity(item)`.
+3. `footprint`: `[pos.x - w/2, pos.y - h/2, pos.x + w/2, pos.y + h/2]`.
+
+Out of scope: drawing, sending, the keys (BD6, BD7).
+
+Acceptance (tests in `hand.rs`, with a `BuildDb` built by hand: entity "belt" rotation 4, entity
+"pump" rotation 4 flippable, entity "chest" rotation 0; places belt-item -> belt, pump-item -> pump,
+chest-item -> chest; placed_by belt -> ["belt-a", "belt-item"] (both in places)):
+- bar with "belt-item" at index 12: `quickbar(3, 2, &bar)` holds "belt-item"; again -> empty; key 4
+  on page 2 (index 13 "") -> empty.
+- `rotate(false)` with belt-item, dir 0 -> dir 4, true; reverse from 0 -> 12; with chest-item dir
+  stays, true; empty hand -> false.
+- `flip(true)` with pump-item dir 4 -> mirror true, dir 12; `flip(false)` again -> mirror false;
+  with belt-item nothing changes.
+- `pipette("belt", 8, ..)` with slots [None, Some(("belt-item", 5))] holds "belt-item", dir 8; with
+  no slots holds "belt-a"; `pipette("tree", ..)` changes nothing.
+- `count` of [Some(("a", 5)), None, Some(("a", 7))] for "a" is 12; `held_slot` is Some(1); for "b"
+  None.
+- `footprint([0.5, 0.5], [1, 1])` == [0,0,1,1]; `Drag`: nothing built -> due; after built([0,0,1,1]):
+  due([1,0,2,1]) true, due([0.5,0,1.5,1]) false; after stop: due anything.
+- `build_dir` of a rotation-2 entity with dir 5 is 4; of a rotation-0 one 0.
+
+## BD5: Can it go there, and picking ghosts
+
+Goal: `placement.rs` says whether the hand's entity can be built at a spot (buildable, blocked, out
+of reach), from the world and the build data; `pick` picks ghosts by the entity they stand for.
+
+Context: after 3a: `assets::building` (`BuildDb`, `BuildProto`: `collision_box`, `layers`,
+`tiles_only`, `not_self`, `fast_replace`, `tile_rules`, `turned_size`), `assets::collision::
+CollisionDb::turned` (turns a north box to a 16-way direction), `world::{World, CHUNK_SIZE,
+Entity::ghost}` (`chunks`, `entity_protos`, `tile_protos`, `tile_at`), `client/crates/app/src/pick.rs`
+(`pick`, `turn_box`), `client/crates/world/src/walk.rs` (`Rect::overlaps`: touching edges don't).
+
+Files: `client/crates/app/src/placement.rs` (new), `client/crates/app/src/pick.rs`,
+`client/crates/app/src/main.rs` (`mod placement;` only).
+
+Interfaces:
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict { Buildable, Blocked, TooFar }
+
+/// The character, for the check: its position and its prototype's build data.
+pub struct Builder<'a> { pub pos: [f64; 2], pub proto: &'a BuildProto }
+
+/// Whether `proto` (named `name`) can go at `pos` (tiles, already snapped) facing `dir`.
+/// `reach`: None for a ghost (no reach); `me`: the character (None: no character check, no reach).
+pub fn check(world: &World, db: &BuildDb, name: &str, proto: &BuildProto, pos: [f64; 2], dir: u8,
+             me: Option<&Builder>, reach: Option<f64>) -> Verdict;
+
+/// Whether two masks collide: false when either is `tiles_only`, or both are the same prototype
+/// and either is `not_self`; else whether their layers share one.
+pub fn masks_collide(a: &BuildProto, b: &BuildProto, same: bool) -> bool;
+```
+
+Steps:
+1. The box: `CollisionDb::turned(proto.collision_box, dir)` moved to `pos`.
+2. Entities, in the chunks the box touches and one round them: skip ghosts (`ghost.is_some()`),
+   prototypes not in `world.entity_protos` or `db.entities`, and those whose masks don't collide.
+   Its box (turned by its `dir`, at `x / 256`, `y / 256`) overlapping ours blocks, unless it is at
+   our exact spot (`x == (pos[0] * 256).round()` and the same for y) and either has our name (the
+   bridge turns it) or shares our non-None `fast_replace` with the same `turned_size` (the bridge
+   replaces it).
+3. The character: `me`'s box (its proto's box at its pos, not turned) blocks when the masks
+   collide and the boxes overlap.
+4. Tiles: with `tile_rules`, for each rule its area turned by `dir` at `pos`, and each tile whose
+   unit square overlaps it (strictly): blocked when the rule's `required` is non-empty and the
+   tile's layers share none of it, or its layers share one with `colliding`. Without rules: each
+   tile overlapping our box blocks when its layers share one with ours. A tile the world hasn't got
+   (no chunk) blocks. Tile layers: `db.tile_layers[world.tile_protos[id].name]`, empty when unknown.
+5. Blocked -> `Blocked`. Else with `reach` and `me`: the distance from `me.pos` to `pos` over
+   `reach` -> `TooFar`. Else `Buildable`.
+6. `pick`: for an entity with `ghost: Some(id)`, use the selection box of `entity_protos[id]`
+   (the entity it stands for) instead of its own; it ranks as a non-resource. `Picked` and the
+   rest unchanged.
+
+Out of scope: drawing, sending (BD6); planet conditions, cliffs, rails, movers (not checked).
+
+Acceptance (tests in `placement.rs`, on a world built by hand as the `pick.rs` and `ground.rs`
+tests do: chunk (0, 0) all grass (tile id 1 "grass-1", layers {ground_tile}) with water (tile id 2
+"water", layers {water_tile, player}) on tiles x 8-13, y 8-11; a `BuildDb` with
+"chest" (box ±0.35, layers {object}), "belt" (box ±0.4, layers {object, water_tile},
+fast_replace "belt"), "fast-belt" (same, fast_replace "belt"), "pump" (box [[-0.6,-1.05],[0.6,0.3]],
+layers {object}, tile rules as the offshore pump's), "character" (box ±0.2, layers {player}),
+"pipe" (box ±0.29, layers {object}, tiles_only)):
+- a chest at 5.5, 5.5 on grass, no entities: Buildable; a chest entity there already: Blocked (the
+  same name only passes at the exact spot: "chest" at 5.5, 5.5 over a chest at 5.5, 5.5 is Buildable).
+- a belt over a belt at the same spot facing another way: Buildable; "fast-belt" over it: Buildable;
+  a chest over it: Blocked.
+- a belt at 10.5, 10.5 (water): Blocked; a chest there: Buildable (its layers miss water's).
+- a ghost entity (ghost Some) at 5.5, 5.5: a chest there is Buildable.
+- the character at 5.5, 5.5: a chest there is Buildable (layers {object} and {player} share
+  none); "box" (box ±0.35, layers {object, player}) there is Blocked; at 7.5, 5.5 it is Buildable.
+- reach 5 with the character at 0.5, 0.5: a chest at 6.5, 0.5 TooFar, at 4.5, 0.5 Buildable; with
+  reach None (ghost) at 20.5, 0.5 Buildable.
+- "pipe" (tiles_only) over a chest: Buildable.
+- the pump at 10.5, 12.5 facing north (dir 0): its second rule's area (x 9.5-11.5, y 10.5-11.5)
+  is all water and its first (round 10.5, 12.5) grass: Buildable; at 5.5, 5.5: Blocked (no water
+  ahead); at 10.5, 10.5: Blocked (water under its first rule).
+- a spot in a chunk the world hasn't got: Blocked.
+- pick.rs: a ghost (proto "entity-ghost" with a zero selection box, `ghost: Some(id of chest)`)
+  is picked under the cursor by the chest's selection box.
+
+## BD6: The game builds: preview, ghosts, commands
+
+Goal: `Game` keeps the hand, works out and draws the build preview, draws the world's ghosts, and
+gives `main.rs` simple calls for the building keys.
+
+Context: after 3b: `hand.rs`, `placement.rs`, `graphics.rs` (`Placed::tint`, `layer`),
+`client/crates/app/src/game.rs` (`Game`, `scene` (the static entity loop near line 980, the
+hovered cursor box near line 1316), `pick`, `send`, `player_pose`), `world::World::{build_reach,
+main_slots, quickbar, quickbar_page}`, `GraphicsDb::building`.
+
+Files: `client/crates/app/src/game.rs`, `client/crates/app/src/placement.rs` (only `Preview`).
+
+Interfaces:
+```rust
+// placement.rs gains:
+/// What the build preview shows: the hand's entity where it would go.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Preview {
+    pub item: String,
+    pub entity: String,
+    /// Snapped, tiles.
+    pub pos: [f64; 2],
+    pub dir: u8,
+    pub size: [u32; 2], // turned
+    pub verdict: Verdict,
+    /// Built as a ghost: Shift held, or none of the item left.
+    pub ghost: bool,
+}
+
+// game.rs, Game gains:
+    pub hand: Hand,
+    /// The preview to draw this frame (set by main.rs, drawn by `scene`).
+    pub preview: Option<Preview>,
+impl Game {
+    /// The preview for the cursor at `at` (tiles): None without an item that builds something, without
+    /// build data, or while not playing. `shift`: Shift held (a ghost). The character from `me`
+    /// (its pose) and the `character` prototype of `entity_protos` (kind "character") in the build data.
+    pub fn work_out_preview(&self, at: [f64; 2], me: Option<[f64; 2]>, shift: bool) -> Option<Preview>;
+    /// The `build` command for `p`: the hand's item, `p.pos` * 256 rounded, `p.dir`, `ghost: p.ghost`,
+    /// `super_forced`, `mirror` when the hand is flipped and the entity `flippable`, `slot` from
+    /// `held_slot` (None for a ghost).
+    pub fn build_command(&self, p: &Preview, super_forced: bool) -> Command;
+    /// Quickbar key `n` (1-10).
+    pub fn quickbar_key(&mut self, n: u8);
+    /// Q: clear-cursor with an item in the hand empties it; else pipette over a hovered entity takes
+    /// its item (a ghost: the entity it stands for), facing as it does.
+    pub fn clear_or_pipette(&mut self, clear: bool, pipette: bool);
+    /// Rotate with an item in the hand: true when the hand took it.
+    pub fn rotate_hand(&mut self, reverse: bool) -> bool;
+    pub fn flip_hand(&mut self, vertical: bool);
+}
+```
+
+Steps:
+1. `work_out_preview`: `db.building.item_entity(item)`; `dir = hand.build_dir(proto)`; `pos =
+   proto.snapped(at, dir)`; `ghost = shift || count(main_slots, item) == 0`; `verdict =
+   placement::check(.., me as Builder (if the character's build data is found), reach: if ghost
+   None else Some(world.build_reach()))`.
+2. `scene`: when `self.preview` is Some and graphics have it, place `Placed { name: entity, x, y:
+   pos * 256 rounded, dir16: dir, variation 0, everything else empty/None/false/Straight,
+   tint: Some(tint), layer: Some(RenderLayer::AirObject) }` with tint: Blocked -> `not_buildable`,
+   TooFar -> `too_far`, else ghost -> `ghost`, else `buildable` (`db.building.tints`). While a
+   preview is drawn, the hovered entity's cursor boxes and secondary marks aren't (the game shows
+   the preview instead).
+3. `scene`, the static entity loop: an entity with `ghost: Some(id)` isn't drawn by the usual
+   path; collect `(name of entity_protos[id], x, y, dir)` and after the loop place each as above
+   with tint `ghost` and `layer: None` (its own layers). Ghosts aren't added to the belts' or poles'
+   neighbour lists.
+4. `clear_or_pipette`: the hovered entity is found by `hovered.target` in its chunk (unit, else
+   proto and x, y), its name from `entity_protos` (for a ghost, its `ghost` id's); `Hand::pipette`
+   with its `dir`.
+5. Without graphics or build data, the hand calls do nothing (and `work_out_preview` is None).
+
+Out of scope: input (BD7).
+
+Acceptance (tests in `game.rs`; build the Game state the existing tests do, or test the pieces
+through small free functions if `Game` is hard to build: e.g. `fn preview_tint(v: Verdict, ghost:
+bool, t: &PreviewTints) -> [f32; 4]` and `fn build_json_of(p: &Preview, hand: &Hand, flippable:
+bool, slots: &[Slot], super_forced: bool) -> Command`):
+- `preview_tint(Blocked, true, ..)` is `not_buildable`; `(TooFar, false)` `too_far`; `(Buildable,
+  true)` `ghost`; `(Buildable, false)` `buildable`.
+- A preview of "transport-belt" at [3.5, -0.5] dir 4, not ghost, hand unflipped, slots [None,
+  Some(("transport-belt", 9))]: `Build { item: "transport-belt", x: 896, y: -128, dir: 4, ghost:
+  false, super_forced: false, mirror: false, slot: Some(2) }`; as a ghost with super_forced:
+  `ghost: true, super_forced: true, slot: None`; flipped hand with a non-flippable entity: mirror false.
+- `cargo clippy` clean; the existing scene tests pass.
+
+## BD7: Building input
+
+Goal: the building keys work: quickbar keys, Q, rotate and flip with the hand, and the build key
+(plain, ghost, super-forced) with drag.
+
+Context: after BD6: `client/crates/app/src/main.rs` (`App::input`: how held and pressed controls
+are read; `redraw`: where `game.pick` and `controls.due` run while playing), `control.rs`
+(`Controls`), `keybinds.rs` (BD0's controls), `game.rs` (BD6's calls, `Game::preview`), `hand.rs`
+(`Drag`, `footprint`).
+
+Files: `client/crates/app/src/control.rs`, `client/crates/app/src/main.rs`.
+
+Interfaces:
+```rust
+// control.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildMode { Normal, Ghost, SuperForced }
+// Controls gains:
+    /// The build key held, and how it was pressed (Shift: ghost, Ctrl+Shift: super-forced).
+    pub build: Option<BuildMode>,
+    /// The build key was just pressed: build once at the next frame whatever the preview says.
+    pub build_pressed: bool,
+    pub drag: Drag,
+```
+
+Steps:
+1. `input`, not spectating, not in the map view, on press: `SuperForcedBuild` pressed (exact
+   mods) -> `build = Some(SuperForced)`; else `BuildGhost` -> `Ghost`; else `Build` -> `Normal`;
+   each sets `build_pressed = true`. On release of an input that `held` any of the three: `build =
+   None`, `build_pressed = false`, `drag.stop()`. `release_all` does the same. The map view
+   toggling on clears them too.
+2. `input`, on press, not spectating, not in the map view: `QuickBar(n)` pressed -> `game.quickbar_key(n)`.
+   `ClearCursor` / `Pipette`: `game.clear_or_pipette(pressed(ClearCursor), pressed(Pipette))` when
+   either is pressed. `FlipHorizontal` / `FlipVertical` -> `game.flip_hand(vertical)`. Rotate /
+   ReverseRotate: `if !game.rotate_hand(reverse) { send Rotate for the hovered as now }`.
+3. `redraw`, playing: after `game.hovered`, `game.preview = game.work_out_preview(at, me, shift
+   held || build == Some(Ghost) || build == Some(SuperForced))`. Then with `build` Some and a
+   preview `p`: `fp = footprint(p.pos, p.size)`; if `build_pressed`: send `game.build_command(&p,
+   build == Some(SuperForced))`, `drag.built(fp)`, `build_pressed = false`; else if `drag.due(fp)`
+   and `p.verdict == Buildable`: send it and `drag.built(fp)`. Not playing, or in the map view:
+   `game.preview = None`.
+4. The left button keeps dragging the camera in the map view only (as now).
+
+Out of scope: drag direction for belts (smart belts), the quickbar's GUI.
+
+Acceptance:
+- Unit tests in `control.rs` for any pure helper added (e.g. `fn build_mode(kb, input, mods) ->
+  Option<BuildMode>`: Ctrl+Shift+left -> SuperForced, Shift+left -> Ghost, left -> Normal, right ->
+  None, with the default keybinds).
+- `cargo test --workspace`, clippy and fmt clean; `cargo build --release` builds.
+- The live check is the planner's look.py case (`play-build`), not the coder's.

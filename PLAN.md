@@ -808,6 +808,17 @@ later. Then fixed on `belt-ends` (captures `belt-ends`, `belt-seams`; to look at
 `belt-seams` all pass (the related entities' boxes are the game's white cursor box, `white-boxes`).
 Next: wave 3 (building).
 
+**Wave 3, building (briefs BD0-BD7, 2026-12-06).** Decided with the user: the hand takes a
+quickbar slot's item (the bridge's `qb`; the same key again or Q empties it; Q with an empty hand
+is the pipette); rotate turns the hand's entity while it holds one; flip-horizontal / -vertical flip
+it (`build`'s `m`). The preview at the cursor is snapped as the bridge snaps, and **the client
+checks whether it can go there** from the dump's collision boxes and masks (entities, tiles and
+their buildability rules, the character, the reach from `cinfo.build`): the game's
+`not_buildable` / `buildable_too_far` tints, else none; a ghost (Shift, or none left) in the ghost
+tint. Plain drag building (no smart belts). Ghosts the bridge sends (`gh`) are drawn in the ghost
+tint and dropped when their entity is added on their spot. Not yet: rails and rolling stock, an
+underground's exit preview, mirrored previews, planet conditions and cliffs in the check.
+
 **To do later (from the user's look.py, 2026-12-06):** the shadow along the shore is too dark
 (`shore` failed). The map key should open a real map view (the map picture, radar coverage,
 zooming back in to the detailed view) instead of a free camera over the detailed view.
