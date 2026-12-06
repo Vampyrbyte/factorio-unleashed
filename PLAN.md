@@ -818,6 +818,10 @@ their buildability rules, the character, the reach from `cinfo.build`): the game
 tint. Plain drag building (no smart belts). Ghosts the bridge sends (`gh`) are drawn in the ghost
 tint and dropped when their entity is added on their spot. Not yet: rails and rolling stock, an
 underground's exit preview, mirrored previews, planet conditions and cliffs in the check.
+Merged into `phase3` (ecf060f, 643 tests): BD0-BD7, each reviewed (fixes: splitter and underground
+ghosts keep their belt flags; a held build key stops on a pause; a drag's ghosting is fixed at the
+press). The harness shows no regression (logistics and splitters within their usual drift). Next: the
+user's look.py `play-build`.
 
 **To do later (from the user's look.py, 2026-12-06):** the shadow along the shore is too dark
 (`shore` failed). The map key should open a real map view (the map picture, radar coverage,
