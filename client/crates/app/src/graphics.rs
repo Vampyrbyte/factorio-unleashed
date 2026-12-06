@@ -1069,30 +1069,18 @@ impl Graphics {
         dir16: u8,
         out: &mut Vec<(SortKey, SpriteInstance)>,
     ) {
-        let Some(db) = self.db.take() else { return };
-        if let (Some(arm), Some(line), Some(arrow)) =
-            (db.entities.get(name).and_then(|g| g.inserter.as_ref()), &db.indication_line, &db.indication_arrow)
-        {
-            let turn = |p: [f32; 2]| {
-                let [px, py] = p;
-                match crate::belts::dir4(dir16) {
-                    0 => (px, py),
-                    1 => (-py, px),
-                    2 => (-px, -py),
-                    _ => (py, -px),
-                }
+        let Some(arm) = self.db.as_ref().and_then(|db| db.entities.get(name)?.inserter.clone()) else { return };
+        let (ex, ey) = (x as f64 / 256.0, y as f64 / 256.0);
+        let turn = |[px, py]: [f32; 2]| {
+            let (tx, ty) = match crate::belts::dir4(dir16) {
+                0 => (px, py),
+                1 => (-py, px),
+                2 => (-px, -py),
+                _ => (py, -px),
             };
-            let (pickup, drop) = (turn(arm.pickup), turn(arm.drop));
-            let (vx, vy) = ((drop.0 - pickup.0) as f64, (drop.1 - pickup.1) as f64);
-            let rotation = vx.atan2(-vy) as f32;
-            let (ex, ey) = (x as f64 / 256.0, y as f64 / 256.0);
-            for (sub, layer, at) in [(0, line, pickup), (1, arrow, drop)] {
-                let centre = (ex + at.0 as f64 + layer.shift[0] as f64, ey + at.1 as f64 + layer.shift[1] as f64);
-                let key = (2, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, sub);
-                self.push_layer(&layer.rect, centre, layer.size_tiles(), rotation, layer.tint, key, out);
-            }
-        }
-        self.db = Some(db);
+            [ex + tx as f64, ey + ty as f64]
+        };
+        self.place_indication(turn(arm.pickup), turn(arm.drop), 0, out);
     }
 
     /// Adds the game's buildability mark (the red striped square) on tile `tile` (whole tiles) to `out`:
