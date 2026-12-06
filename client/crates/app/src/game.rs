@@ -1450,6 +1450,17 @@ impl Game {
                 {
                     placed.frame = belt_frame(rate, count, ticks);
                 }
+                // A belt joins the belts and ghosts round it as it would once placed: shaped as the
+                // ghosts are (`ghost_belts`, rebuilt each frame), with itself in. Its caps are drawn
+                // first, as a placed belt's are.
+                if kind == "transport-belt" {
+                    self.ghost_belts.add(&kind, x, y, crate::belts::dir4(p.dir));
+                    let (shaped, caps) = shape_belt(&self.ghost_belts, placed);
+                    for cap in caps.iter().flatten() {
+                        g.place(cap, &mut self.sorted);
+                    }
+                    placed = shaped;
+                }
                 g.place(&placed, &mut self.sorted);
                 // Where it is blocked, each tile of the footprint gets the game's collision mark.
                 if look.marks {
