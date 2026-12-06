@@ -124,6 +124,22 @@ fn arm_points(base: (f64, f64), base_h: f64, hand: (f64, f64), hand_h: f64, reac
     }
 }
 
+/// The hand piece is never drawn shorter than this share of its picture, so a hand resting near the elbow
+/// on screen doesn't flatten to a sliver; the game's hand stretches, so longer pieces still stretch.
+const MIN_HAND_SHARE: f64 = 0.5;
+
+/// The hand piece (as `segment` gives a piece): its tip at `hand`, running back towards `elbow`, at least
+/// `MIN_HAND_SHARE` of its picture's `picture_len` long. With the elbow on the hand it runs back along
+/// the way from `base`; with that on the hand too, it points north.
+fn hand_piece(elbow: (f64, f64), base: (f64, f64), hand: (f64, f64), picture_len: f64) -> ((f64, f64), f32, f32) {
+    let dist = |a: (f64, f64)| ((hand.0 - a.0).hypot(hand.1 - a.1), a);
+    let (len, from) = [dist(elbow), dist(base)].into_iter().find(|(d, _)| *d > 1e-9).unwrap_or((0.0, hand));
+    let (vx, vy) = if len > 0.0 { ((hand.0 - from.0) / len, (hand.1 - from.1) / len) } else { (0.0, -1.0) };
+    let length = len.max(MIN_HAND_SHARE * picture_len);
+    let mid = (hand.0 - vx * length / 2.0, hand.1 - vy * length / 2.0);
+    (mid, length as f32, vx.atan2(-vy) as f32)
+}
+
 /// A straight arm piece from `from` to `to` (screen points): its midpoint, its length and its turn
 /// (the pictures point up; turned clockwise to point from `from` to `to`).
 fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
@@ -771,8 +787,9 @@ impl Graphics {
                         self.push_layer(&l.rect, centre, l.size_tiles(), rotation, l.tint, key, out);
                     } else {
                         // The hand picture runs from the elbow to the hand, stretched to that length like the
-                        // base piece, so the two meet at the elbow.
-                        let (mid, length, rotation) = segment(elbow.unwrap_or(base), hand);
+                        // base piece, so the two meet at the elbow (but see `hand_piece`).
+                        let (mid, length, rotation) =
+                            hand_piece(elbow.unwrap_or(base), base, hand, l.size_tiles()[1] as f64);
                         self.push_layer(&l.rect, mid, [l.size_tiles()[0], length], rotation, l.tint, key, out);
                     }
                 }
@@ -1080,6 +1097,32 @@ impl Graphics {
         self.db = Some(db);
     }
 
+    /// Adds the build preview's marks for an inserter `name` at (`x`, `y`) (1/256 tiles) facing `dir16`: the
+    /// indication line at its pickup point and the arrow at its drop point, both turned along the travel
+    /// from one to the other. The points are turned by the direction as the arm drawing turns them. Nothing
+    /// for an entity without an arm, or when the database lacks the pictures.
+    pub fn place_inserter_marks(
+        &mut self,
+        name: &str,
+        x: i64,
+        y: i64,
+        dir16: u8,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let Some(arm) = self.db.as_ref().and_then(|db| db.entities.get(name)?.inserter.clone()) else { return };
+        let (ex, ey) = (x as f64 / 256.0, y as f64 / 256.0);
+        let turn = |[px, py]: [f32; 2]| {
+            let (tx, ty) = match crate::belts::dir4(dir16) {
+                0 => (px, py),
+                1 => (-py, px),
+                2 => (-px, -py),
+                _ => (py, -px),
+            };
+            [ex + tx as f64, ey + ty as f64]
+        };
+        self.place_indication(turn(arm.pickup), turn(arm.drop), 0, out);
+    }
+
     /// Adds the game's buildability mark (the red striped square) on tile `tile` (whole tiles) to `out`:
     /// the picture centred on the tile's centre plus its shift, with sort key `sub` as the last part,
     /// at the end of the object pass. Nothing when the database has no such picture.
@@ -1383,6 +1426,7 @@ pub fn splitter_tiles(x: i64, y: i64, dir16: u8) -> [(i64, i64); 2] {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use unleashed_assets::machines::{ModulePart, ModuleVisuals};
 
     use super::*;
@@ -1872,5 +1916,144 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|(key, _)| key.1 == RenderLayer::Object));
         assert_eq!(out[1].1.tint, [1.0, 0.5, 1.0, 1.0]);
+    }
+
+    /// A `Graphics` with one inserter (plain pictures, 32 pixels square) whose every picture is "loaded".
+    fn inserter_graphics() -> Graphics {
+        let pic = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let dump = json!({"inserter": {"inserter": {
+            "type": "inserter", "name": "inserter", "selection_box": [[-0.15, -0.15], [0.15, 0.15]],
+            "platform_picture": pic("platform.png"),
+            "hand_base_picture": pic("base.png"), "hand_open_picture": pic("open.png"),
+            "hand_base_shadow": pic("base-shadow.png"), "hand_open_shadow": pic("open-shadow.png"),
+            "pickup_position": [0.0, -1.0], "insert_position": [0.0, 1.2],
+        }}, "utility-sprites": {"default": {
+            "indication_line": pic("line.png"), "indication_arrow": pic("arrow.png"),
+        }}});
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let db = GraphicsDb::from_dump(&dump);
+        let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
+        let ent = db.entities.get("inserter").expect("the inserter");
+        let arm = ent.inserter.as_ref().expect("its arm");
+        let mut rects = vec![arm.hand_base.rect.clone(), arm.hand_open.rect.clone()];
+        rects.extend(arm.hand_base_shadow.iter().chain(&arm.hand_open_shadow).map(|l| l.rect.clone()));
+        rects.extend(db.indication_line.iter().chain(&db.indication_arrow).map(|l| l.rect.clone()));
+        let mut main = Vec::new();
+        ent.resolve(Selector::default(), &mut main);
+        rects.extend(main.iter().map(|l| l.rect.clone()));
+        for r in rects {
+            g.regions.insert(r, Region::Ready(region));
+        }
+        g.db = Some(db);
+        g
+    }
+
+    fn inserter_placed<'a>(tint: Option<[f32; 4]>, layer: Option<RenderLayer>, ghost: bool) -> Placed<'a> {
+        Placed {
+            name: "inserter",
+            x: 256 * 3 + 128,
+            y: 256 * 3 + 128,
+            dir16: 0,
+            variation: 0,
+            tree_colour: None,
+            amount: None,
+            belt_output: false,
+            splitter: false,
+            underground: false,
+            belt: BeltShape::Straight,
+            frame: 0,
+            lit: None,
+            machine: None,
+            status: None,
+            modules: &[],
+            orientation: None,
+            hand: None,
+            held_item: None,
+            mover: None,
+            tint,
+            layer,
+            ghost,
+        }
+    }
+
+    /// The arm sprites (sub keys of the arm's pieces: past the platform's one layer) out of `out`.
+    fn arm_sprites(out: &[(SortKey, SpriteInstance)]) -> usize {
+        out.iter().filter(|(key, _)| key.4 >= 1 && key.0 != SHADOW_PASS).count()
+    }
+
+    #[test]
+    fn a_tinted_or_ghost_inserter_keeps_its_arm() {
+        let mut g = inserter_graphics();
+        let tint = [0.5, 1.0, 0.5, 0.6];
+        let mut plain = Vec::new();
+        assert!(g.place(&inserter_placed(None, None, false), &mut plain));
+        let mut preview = Vec::new();
+        assert!(g.place(&inserter_placed(Some(tint), Some(RenderLayer::AirObject), false), &mut preview));
+        let mut ghost = Vec::new();
+        assert!(g.place(&inserter_placed(Some(tint), None, true), &mut ghost));
+        let want = arm_sprites(&plain);
+        assert_eq!(want, 2, "a base piece and a hand piece");
+        assert_eq!(arm_sprites(&preview), want, "the preview");
+        assert_eq!(arm_sprites(&ghost), want, "the ghost");
+    }
+
+    #[test]
+    fn inserter_marks_run_from_the_pickup_to_the_drop() {
+        let mut g = inserter_graphics();
+        let centre = |s: &SpriteInstance| {
+            (
+                s.tile[0] as f64 + s.offset[0] as f64 + s.size[0] as f64 / 2.0,
+                s.tile[1] as f64 + s.offset[1] as f64 + s.size[1] as f64 / 2.0,
+            )
+        };
+        let marks = |g: &mut Graphics, dir16: u8| {
+            let mut out = Vec::new();
+            g.place_inserter_marks("inserter", 256 * 10, 256 * 20, dir16, &mut out);
+            out
+        };
+        // Facing south (dir16 8): the prototype's pickup (0, -1) lies north and the drop (0, 1.2) south
+        // turned by a half turn, so the hand moves north: rotation 0.
+        let out = marks(&mut g, 8);
+        assert_eq!(out.len(), 2);
+        let (line, arrow) = (&out[0], &out[1]);
+        assert_eq!((line.0.4, arrow.0.4), (0, 1));
+        assert_eq!(line.0.1, RenderLayer::AirObject);
+        let (lc, ac) = (centre(&line.1), centre(&arrow.1));
+        assert!((lc.0 - 10.0).abs() < 1e-5 && (lc.1 - 21.0).abs() < 1e-5, "line {lc:?}");
+        assert!((ac.0 - 10.0).abs() < 1e-5 && (ac.1 - 18.8).abs() < 1e-5, "arrow {ac:?}");
+        assert!(line.1.rotation.abs() < 1e-6 && arrow.1.rotation.abs() < 1e-6);
+        // Facing west (dir16 12): the hand moves east, a quarter turn clockwise.
+        let out = marks(&mut g, 12);
+        assert!((out[1].1.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!((centre(&out[1].1).0 - 11.2).abs() < 1e-5);
+        // Facing north (dir16 0): south, half a turn.
+        let out = marks(&mut g, 0);
+        assert!((out[0].1.rotation.abs() - std::f32::consts::PI).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inserter_marks_need_an_arm() {
+        let mut g = inserter_graphics();
+        let mut out = Vec::new();
+        g.place_inserter_marks("chest", 0, 0, 0, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_hand_near_the_elbow_keeps_half_its_picture() {
+        // North-facing rest: the elbow almost on the hand (0.117 apart) on screen.
+        let (mid, length, rotation) = hand_piece((0.0, 0.1), (0.0, 1.0), (0.0, 0.0), 1.28);
+        assert!((length as f64 - 0.64).abs() < 1e-6, "length {length}");
+        assert!(rotation.abs() < 1e-6 || (rotation.abs() - std::f32::consts::PI).abs() < 1e-6);
+        // The tip stays at the hand.
+        let (_, tip) = piece_ends((mid, length, rotation));
+        assert!(tip.0.abs() < 1e-6 && tip.1.abs() < 1e-6, "tip {tip:?}");
+        // A longer segment is unchanged.
+        let (mid, length, rotation) = hand_piece((0.0, 0.0), (0.0, 0.0), (1.0, 0.0), 1.28);
+        assert_eq!((mid, length), ((0.5, 0.0), 1.0));
+        assert!((rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        // Everything on the hand: north.
+        let (mid, _, rotation) = hand_piece((2.0, 2.0), (2.0, 2.0), (2.0, 2.0), 1.0);
+        assert!(rotation.abs() < 1e-6 && (mid.1 - 2.25).abs() < 1e-9);
     }
 }

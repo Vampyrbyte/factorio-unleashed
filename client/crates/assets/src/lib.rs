@@ -219,4 +219,18 @@ mod tests {
         assert_eq!(mark.shift, [0.0, 0.0]);
         assert!(GraphicsDb::from_dump(&json!({})).buildability_collision.is_none());
     }
+
+    #[test]
+    fn from_dump_reads_the_inserter_indication_pictures() {
+        let pic = |file: &str| json!({"filename": file, "width": 64, "height": 64, "scale": 0.5});
+        let dump = json!({"utility-sprites": {"default": {
+            "indication_arrow": pic("__core__/graphics/arrows/indication-arrow.png"),
+            "indication_line": pic("__core__/graphics/arrows/indication-line.png")}}});
+        let db = GraphicsDb::from_dump(&dump);
+        let arrow = db.indication_arrow.expect("the arrow is read");
+        assert_eq!(arrow.size_tiles(), [1.0, 1.0]);
+        assert!(db.indication_line.is_some());
+        let bare = GraphicsDb::from_dump(&json!({}));
+        assert!(bare.indication_arrow.is_none() && bare.indication_line.is_none());
+    }
 }
