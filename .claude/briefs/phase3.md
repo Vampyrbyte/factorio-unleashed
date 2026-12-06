@@ -778,7 +778,10 @@ Steps:
    without graphics, db or entry.
 4. `walk_predicted`: `playing && glide_movers && world.player_state.vehicle.is_none() &&
    walker().is_some()`.
-5. `player_pose(ticks)`: when `walk_predicted()`, gather `NearGround` at the last shown position
+5. `player_pose(ticks)`: when `walk_predicted()`, gather `NearGround` (its `ids`: a
+   `blocking: HashMap<u32, BoxTiles>` field on `Game` from `ground::blocking_ids`, rebuilt when
+   the number of `entity_protos` or the graphics db changes: keep `(proto count, db loaded)` it was
+   built for) at the last shown position
    (else the world's player position) and return `self.walk.at(ticks, &walker, &ground)`, falling
    back to the current path when it returns None. Otherwise as now. (`walk` borrows `self.walk`
    mutably while the ground borrows `self.world` and the db: split the borrows by taking the
