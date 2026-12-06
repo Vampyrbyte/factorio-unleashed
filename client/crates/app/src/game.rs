@@ -294,6 +294,8 @@ impl Game {
                             self.predicted.clear();
                             self.walk.clear();
                             self.walk_shown = None;
+                            // New prototypes (and ids) may come with the new session.
+                            self.blocking_for = (0, false);
                         }
                         _ => {}
                     }
@@ -1325,13 +1327,13 @@ const MOVING_SPEED: f64 = 0.005;
 /// The most ticks one frame makes movers' particles for.
 const MAX_PARTICLE_TICKS: u64 = 10;
 
-/// The animation time movers are drawn at: `mover_period` ticks behind the clock when gliding.
 /// The walker for a character prototype: its running speed (tiles per tick) times the bridge's
 /// multiplier, and its collision box.
 fn walker_of(running_speed: f64, collision_box: BoxTiles, run_factor: f64) -> Walker {
     Walker { speed: running_speed * run_factor, collision_box }
 }
 
+/// The animation time movers are drawn at: `mover_period` ticks behind the clock when gliding.
 fn mover_time(ticks: f64, period: u32, glide: bool) -> f64 {
     if glide { ticks - period as f64 } else { ticks }
 }
@@ -1501,14 +1503,15 @@ fn decorative_spot(tx: i64, ty: i64) -> (i64, i64, u32) {
 #[cfg(test)]
 mod tests {
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
+
+    use super::*;
+
     #[test]
     fn walker_speed_is_scaled_by_the_run_factor() {
         let w = walker_of(0.15, [[-0.2, -0.2], [0.2, 0.2]], 1.3);
         assert!((w.speed - 0.195).abs() < 1e-12);
         assert_eq!(w.collision_box, [[-0.2, -0.2], [0.2, 0.2]]);
     }
-
-    use super::*;
 
     #[test]
     fn the_first_view_waits_for_what_is_on_screen() {

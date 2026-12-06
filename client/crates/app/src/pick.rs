@@ -2,7 +2,6 @@
 //!
 //! Only static entities are picked (movers aren't yet). Of those under the point, a building
 //! beats a resource, then the smaller selection box wins, then the lower unit number.
-
 #![allow(dead_code)] // `Game::pick` is called by the input in IW1.
 
 use unleashed_assets::CollisionDb;
