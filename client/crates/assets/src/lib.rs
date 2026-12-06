@@ -10,6 +10,7 @@ pub mod loader;
 pub mod machines;
 mod movers;
 pub mod particles;
+pub mod running;
 pub mod shaders;
 pub mod smoke;
 pub mod tiles;
