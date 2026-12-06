@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use glam::DVec2;
+use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints};
 use unleashed_assets::collision::BoxTiles;
 use unleashed_assets::{BeltShape, InserterArm, ModuleLook, RenderLayer, SmokeSource, pose};
-use unleashed_protocol::{BeltSimMsg, Command, Connection, NetEvent, ServerMsg};
+use unleashed_protocol::{BeltSimMsg, Command, Connection, FIXED_ONE, NetEvent, ServerMsg, Target};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
 use unleashed_world::walk::{WalkPredictor, Walker};
@@ -17,6 +18,7 @@ use unleashed_world::{CHUNK_SIZE, EntityProto, PlayerState, World};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::graphics::{BoxKind, Graphics, Placed, SortKey, WireEnds, position_variation, stack_offsets};
 use crate::ground::{NearGround, blocking_ids};
+use crate::hand::{Hand, Slot, count, held_slot};
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
 use crate::lighting::{self, LitLamp};
@@ -24,6 +26,7 @@ use crate::machines::MachineLook;
 use crate::movers::{MoverLook, mover_look};
 use crate::particles::{DrawnParticle, Particles, SpawnAt, foot_event, footprint_spawn, particle_seed, turned};
 use crate::pick::{self, Picked};
+use crate::placement::{self, Builder, Preview, Verdict};
 use crate::smoke::{DrawnPuff, Emitter, Smoke};
 use crate::wires;
 
@@ -145,6 +148,10 @@ pub struct Game {
     pub playing: bool,
     /// The entity the cursor is on, boxed in the scene (set by the app each frame).
     pub hovered: Option<Picked>,
+    /// What the hand holds to build with (the quickbar, pipette, rotate and flip; see `hand`).
+    pub hand: Hand,
+    /// The preview to draw this frame (set by main.rs, drawn by `scene`).
+    pub preview: Option<Preview>,
     /// The blocking prototypes' collision boxes by id, and the (prototype count, database loaded) they
     /// were built for.
     blocking: HashMap<u32, BoxTiles>,
@@ -203,6 +210,8 @@ impl Game {
             walk: Default::default(),
             playing: true,
             hovered: None,
+            hand: Hand::default(),
+            preview: None,
             blocking: HashMap::new(),
             blocking_for: 0,
             pose_cache: None,
@@ -563,6 +572,100 @@ impl Game {
         pick::pick(&self.world, p)
     }
 
+    /// The preview for the cursor at `at` (tiles): None without an item that builds something, without
+    /// build data, or while not playing. `shift`: Shift held (a ghost). The character from `me`
+    /// (its pose) and the `character` prototype of `entity_protos` (kind "character") in the build data.
+    #[allow(dead_code)] // wired in BD7
+    pub fn work_out_preview(&self, at: [f64; 2], me: Option<[f64; 2]>, shift: bool) -> Option<Preview> {
+        if !self.playing {
+            return None;
+        }
+        let db = building_of(self.graphics.as_ref())?;
+        let item = self.hand.item.as_deref()?;
+        let (entity, proto) = db.item_entity(item)?;
+        let dir = self.hand.build_dir(proto);
+        let pos = proto.snapped(at, dir);
+        let ghost = shift || count(&self.world.main_slots, item) == 0;
+        let builder = match (me, self.character_build(db)) {
+            (Some(pos), Some(proto)) => Some(Builder { pos, proto }),
+            _ => None,
+        };
+        let reach = if ghost { None } else { Some(self.world.build_reach()) };
+        let verdict = placement::check(&self.world, db, entity, proto, pos, dir, builder.as_ref(), reach);
+        Some(Preview {
+            item: item.to_string(),
+            entity: entity.to_string(),
+            pos,
+            dir,
+            size: proto.turned_size(dir),
+            verdict,
+            ghost,
+        })
+    }
+
+    /// The character's build data: its prototype's entry in `db`, found by the `character` kind.
+    fn character_build<'a>(&self, db: &'a BuildDb) -> Option<&'a BuildProto> {
+        let (_, ep) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
+        db.entities.get(&ep.name)
+    }
+
+    /// The `build` command for `p` (see `build_json_of`): whether the entity can be flipped is read
+    /// from the build data.
+    #[allow(dead_code)] // wired in BD7
+    pub fn build_command(&self, p: &Preview, super_forced: bool) -> Command {
+        let flippable =
+            building_of(self.graphics.as_ref()).and_then(|db| db.entities.get(&p.entity)).is_some_and(|e| e.flippable);
+        build_json_of(p, &self.hand, flippable, &self.world.main_slots, super_forced)
+    }
+
+    /// Quickbar key `n` (1-10): picks the item on the quickbar's page (see `Hand::quickbar`).
+    /// Does nothing without build data.
+    #[allow(dead_code)] // wired in BD7
+    pub fn quickbar_key(&mut self, n: u8) {
+        if building_of(self.graphics.as_ref()).is_none() {
+            return;
+        }
+        self.hand.quickbar(n, self.world.quickbar_page, &self.world.quickbar);
+    }
+
+    /// Q: clear-cursor with an item in the hand empties it; else pipette over a hovered entity takes
+    /// its item (a ghost: the entity it stands for), facing as it does.
+    /// Does nothing without build data.
+    #[allow(dead_code)] // wired in BD7
+    pub fn clear_or_pipette(&mut self, clear: bool, pipette: bool) {
+        let Some(db) = building_of(self.graphics.as_ref()) else { return };
+        if clear && self.hand.item.is_some() {
+            self.hand.clear();
+            return;
+        }
+        if !pipette {
+            return;
+        }
+        let Some(hovered) = self.hovered else { return };
+        if let Some((name, dir)) = target_entity(&self.world, hovered.target) {
+            self.hand.pipette(name, dir, db, &self.world.main_slots);
+        }
+    }
+
+    /// Rotate with an item in the hand: true when the hand took it (see `Hand::rotate`). False
+    /// without build data or an item, so the caller rotates the hovered entity.
+    #[allow(dead_code)] // wired in BD7
+    pub fn rotate_hand(&mut self, reverse: bool) -> bool {
+        match building_of(self.graphics.as_ref()) {
+            Some(db) => self.hand.rotate(reverse, db),
+            None => false,
+        }
+    }
+
+    /// Flip the hand's entity: horizontally, or vertically (see `Hand::flip`). Does nothing without
+    /// build data.
+    #[allow(dead_code)] // wired in BD7
+    pub fn flip_hand(&mut self, vertical: bool) {
+        if let Some(db) = building_of(self.graphics.as_ref()) {
+            self.hand.flip(vertical, db);
+        }
+    }
+
     /// The controlled character's walking speed and collision box, from the data dump.
     fn walker(&self) -> Option<Walker> {
         let db = self.graphics.as_ref()?.db.as_ref()?;
@@ -685,6 +788,10 @@ impl Game {
             for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
                 let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
                 for e in &chunk.entities {
+                    // Ghosts are no neighbours to a belt.
+                    if e.ghost.is_some() {
+                        continue;
+                    }
                     if let Some(p) = w.entity_protos.get(&e.proto) {
                         self.belts.add(&p.kind, e.x, e.y, crate::belts::dir4(e.dir));
                     }
@@ -701,7 +808,7 @@ impl Game {
                     for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
                         let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
                         for e in &chunk.entities {
-                            if e.unit == 0 {
+                            if e.unit == 0 || e.ghost.is_some() {
                                 continue;
                             }
                             let Some(ends) = w.entity_protos.get(&e.proto).and_then(|p| db.poles.get(&p.name)) else {
@@ -851,6 +958,10 @@ impl Game {
         let splitter_clocks = &mut self.splitter_clocks;
         let belt_sim = &self.belt_sim;
         let (sim_tick, _) = belt_time(ticks);
+        // The preview and ghost tints, read before the graphics are borrowed mutably.
+        let tints: Option<PreviewTints> = building_of(self.graphics.as_ref()).map(|db| db.tints);
+        // Ghosts in reach, as (prototype, x, y, dir): drawn tinted after the entities.
+        let mut ghosts: Vec<(u32, i64, i64, u8)> = Vec::new();
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
         // Decoratives in reach, at their tiles: they are on the ground pass (their render layer).
         if let Some(g) = graphics.as_mut() {
@@ -986,6 +1097,11 @@ impl Game {
             for cx in lo.x as i32..=hi.x as i32 {
                 let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
                 for e in &chunk.entities {
+                    if let Some(id) = e.ghost {
+                        // A ghost is drawn tinted, after the entities (not with its own look).
+                        ghosts.push((id, e.x, e.y, e.dir));
+                        continue;
+                    }
                     if e.unit != 0 && w.movers.contains_key(&e.unit) {
                         continue; // drawn where the movers say it is now
                     }
@@ -1113,6 +1229,13 @@ impl Game {
                     &mut self.boxes,
                 ),
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
+            }
+        }
+        // Ghosts: their entity's picture, tinted as ghosts, on their own layers.
+        if let (Some(g), Some(tints)) = (graphics.as_mut(), tints) {
+            for &(id, x, y, dir) in &ghosts {
+                let Some(p) = w.entity_protos.get(&id) else { continue };
+                g.place(&tinted(&p.name, x, y, dir, tints.ghost, None), &mut self.sorted);
             }
         }
         // Items on the belts, from the belt simulation at this frame's time. They're drawn after the
@@ -1308,8 +1431,10 @@ impl Game {
             }
             g.place_particles(&self.particle_scratch, &mut self.sorted);
         }
+        // While a build preview is shown, the hovered entity's marks and box aren't (the preview is).
+        let hovered = if self.preview.is_some() { None } else { self.hovered };
         // The marks round the hovered entity, worked out before the graphics are borrowed.
-        let marks = match (self.hovered, self.graphics.as_ref().and_then(|g| g.db.as_ref())) {
+        let marks = match (hovered, self.graphics.as_ref().and_then(|g| g.db.as_ref())) {
             (Some(h), Some(db)) => highlight::secondary(&self.world, &h, db),
             _ => Vec::new(),
         };
@@ -1317,7 +1442,14 @@ impl Game {
             let wire_ends: Vec<WireEnds> =
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
             g.place_wires(&wire_ends, &mut self.sorted);
-            if let Some(h) = self.hovered {
+            // The build preview: the hand's entity at its spot, tinted by what the check said.
+            if let (Some(p), Some(tints)) = (&self.preview, tints) {
+                let tint = preview_tint(p.verdict, p.ghost, &tints);
+                let x = (p.pos[0] * FIXED_ONE).round() as i64;
+                let y = (p.pos[1] * FIXED_ONE).round() as i64;
+                g.place(&tinted(&p.entity, x, y, p.dir, tint, Some(RenderLayer::AirObject)), &mut self.sorted);
+            }
+            if let Some(h) = hovered {
                 // The secondary marks first (boxes from 10, arrows from 200), then the hovered
                 // entity's own box (sub 0).
                 let (mut boxes, mut arrows) = (0u16, 0u16);
@@ -1358,6 +1490,81 @@ fn look_of(
 ) -> Option<MoverLook> {
     let anims = graphics?.mover_anims(&protos.get(&proto)?.name)?;
     Some(mover_look(anims.kind, anims.distance_per_frame, pose, ticks, state, facing))
+}
+
+/// The build data of the graphics database, when it is loaded.
+fn building_of(graphics: Option<&Graphics>) -> Option<&BuildDb> {
+    graphics?.db.as_ref().map(|db| &db.building)
+}
+
+/// The entity a hovered target is: its prototype's name and facing. Found in its chunk by unit (or,
+/// for a target with no unit, by prototype and position). A ghost is the entity it stands for.
+fn target_entity(world: &World, t: Target) -> Option<(&str, u8)> {
+    let cx = (t.x as f64 / FIXED_ONE / CHUNK_SIZE as f64).floor() as i32;
+    let cy = (t.y as f64 / FIXED_ONE / CHUNK_SIZE as f64).floor() as i32;
+    let chunk = world.chunks.get(&(cx, cy))?;
+    let e = chunk
+        .entities
+        .iter()
+        .find(|e| if t.unit != 0 { e.unit == t.unit } else { e.proto == t.proto && e.x == t.x && e.y == t.y })?;
+    let proto = world.entity_protos.get(&e.ghost.unwrap_or(e.proto))?;
+    Some((proto.name.as_str(), e.dir))
+}
+
+/// The `build` command for `p`: the hand's item at the preview's spot (1/256 tile), facing `p.dir`.
+/// `mirror` only when the hand is flipped and the entity can be. A ghost takes nothing from the
+/// slots; a built entity takes its item from the first slot holding it.
+fn build_json_of(p: &Preview, hand: &Hand, flippable: bool, slots: &[Slot], super_forced: bool) -> Command {
+    Command::Build {
+        item: p.item.clone(),
+        x: (p.pos[0] * FIXED_ONE).round() as i64,
+        y: (p.pos[1] * FIXED_ONE).round() as i64,
+        dir: p.dir,
+        ghost: p.ghost,
+        super_forced,
+        mirror: hand.mirror && flippable,
+        slot: if p.ghost { None } else { held_slot(slots, &p.item) },
+    }
+}
+
+/// The tint a build preview or ghost is drawn with: not buildable where blocked, too far where out of
+/// reach, else the ghost's tint or the buildable one.
+fn preview_tint(v: Verdict, ghost: bool, t: &PreviewTints) -> [f32; 4] {
+    match (v, ghost) {
+        (Verdict::Blocked, _) => t.not_buildable,
+        (Verdict::TooFar, _) => t.too_far,
+        (Verdict::Buildable, true) => t.ghost,
+        (Verdict::Buildable, false) => t.buildable,
+    }
+}
+
+/// A picture drawn tinted (a ghost or the build preview): no belt shape, modules, lights or
+/// machine state, and drawn on `layer` (None: its own layers).
+fn tinted(name: &str, x: i64, y: i64, dir16: u8, tint: [f32; 4], layer: Option<RenderLayer>) -> Placed<'_> {
+    Placed {
+        name,
+        x,
+        y,
+        dir16,
+        variation: 0,
+        tree_colour: None,
+        amount: None,
+        belt_output: false,
+        splitter: false,
+        underground: false,
+        belt: BeltShape::Straight,
+        frame: 0,
+        lit: None,
+        machine: None,
+        status: None,
+        modules: &[],
+        orientation: None,
+        hand: None,
+        held_item: None,
+        mover: None,
+        tint: Some(tint),
+        layer,
+    }
 }
 
 /// Cars and tanks make particles while faster than this (tiles a tick).
@@ -1679,5 +1886,65 @@ mod tests {
         assert_eq!((north.pickup, north.drop), ([0.0, -1.0], [0.0, 1.0]));
         let south = arm_spec([0.0, 0.0], 2, &arm([0.0, -1.0], [0.0, 1.0]));
         assert_eq!((south.pickup, south.drop), ([0.0, 1.0], [0.0, -1.0]));
+    }
+
+    /// A preview of `entity` at `pos` facing `dir`, not a ghost, buildable.
+    fn preview(item: &str, entity: &str, pos: [f64; 2], dir: u8, ghost: bool) -> Preview {
+        Preview { item: item.into(), entity: entity.into(), pos, dir, size: [1, 1], verdict: Verdict::Buildable, ghost }
+    }
+
+    #[test]
+    fn the_preview_tint_follows_the_verdict_and_ghosts() {
+        let t = PreviewTints::default();
+        assert_eq!(preview_tint(Verdict::Blocked, true, &t), t.not_buildable);
+        assert_eq!(preview_tint(Verdict::Blocked, false, &t), t.not_buildable);
+        assert_eq!(preview_tint(Verdict::TooFar, false, &t), t.too_far);
+        assert_eq!(preview_tint(Verdict::Buildable, true, &t), t.ghost);
+        assert_eq!(preview_tint(Verdict::Buildable, false, &t), t.buildable);
+    }
+
+    #[test]
+    fn a_build_command_takes_the_spot_facing_and_slot_of_the_preview() {
+        let slots = [None, Some(("transport-belt".to_string(), 9))];
+        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
+        let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, false);
+        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot } =
+            build_json_of(&p, &hand, false, &slots, false)
+        else {
+            panic!("not a build");
+        };
+        assert_eq!(
+            (item.as_str(), x, y, dir, ghost, super_forced, mirror, slot),
+            ("transport-belt", 896, -128, 4, false, false, false, Some(2))
+        );
+    }
+
+    #[test]
+    fn a_ghost_build_is_super_forced_when_asked_and_takes_no_slot() {
+        let slots = [None, Some(("transport-belt".to_string(), 9))];
+        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
+        let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, true);
+        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot } =
+            build_json_of(&p, &hand, false, &slots, true)
+        else {
+            panic!("not a build");
+        };
+        assert_eq!(
+            (item.as_str(), x, y, dir, ghost, super_forced, mirror, slot),
+            ("transport-belt", 896, -128, 4, true, true, false, None)
+        );
+    }
+
+    #[test]
+    fn a_flipped_hand_mirrors_only_a_flippable_entity() {
+        let slots: [Slot; 0] = [];
+        let hand = Hand { item: Some("pump".into()), dir: 0, mirror: true };
+        let p = preview("pump", "pump", [0.5, 0.5], 0, false);
+        let mirrored = |flippable| match build_json_of(&p, &hand, flippable, &slots, false) {
+            Command::Build { mirror, .. } => mirror,
+            _ => panic!("not a build"),
+        };
+        assert!(mirrored(true));
+        assert!(!mirrored(false));
     }
 }
