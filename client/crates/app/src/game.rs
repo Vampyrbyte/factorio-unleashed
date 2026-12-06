@@ -156,6 +156,8 @@ pub struct Game {
     pub hovered: Option<Picked>,
     /// What the hand holds to build with (the quickbar, pipette, rotate and flip; see `hand`).
     pub hand: Hand,
+    /// The hand's item and its inventory count when `hand_ran_out` last looked.
+    hand_seen: Option<(String, u32)>,
     /// The preview to draw this frame (set by main.rs, drawn by `scene`).
     pub preview: Option<Preview>,
     /// The blocking prototypes' collision boxes by id, and the (prototype count, database loaded) they
@@ -218,6 +220,7 @@ impl Game {
             playing: true,
             hovered: None,
             hand: Hand::default(),
+            hand_seen: None,
             preview: None,
             blocking: HashMap::new(),
             blocking_for: 0,
@@ -719,6 +722,20 @@ impl Game {
         let ghost = self.preview.as_ref().is_some_and(|p| p.ghost);
         drag.turn(dir)?;
         Some(self.drag_build(item, drag.head(), drag.dir(), ghost, super_forced))
+    }
+
+    /// Whether the hand's item has just run out: its inventory count went from some to none since the
+    /// last call with the same item in the hand. The hand is then emptied (the game empties it rather
+    /// than leaving a ghost of it). A hand that took an item there are none of (it builds ghosts) stays.
+    pub fn hand_ran_out(&mut self) -> bool {
+        let now = self.hand.item.as_ref().map(|item| (item.clone(), count(&self.world.main_slots, item)));
+        let before = std::mem::replace(&mut self.hand_seen, now.clone());
+        let ran_out = ran_out(before.as_ref(), now.as_ref());
+        if ran_out {
+            self.hand.clear();
+            self.hand_seen = None;
+        }
+        ran_out
     }
 
     /// Quickbar key `n` (1-10): picks the item on the quickbar's page (see `Hand::quickbar`).
@@ -1668,6 +1685,12 @@ fn build_json_of(p: &Preview, hand: &Hand, flippable: bool, slots: &[Slot], supe
     }
 }
 
+/// Whether the hand's item ran out between two looks (item and inventory count): the same item, some
+/// before and none now.
+fn ran_out(before: Option<&(String, u32)>, now: Option<&(String, u32)>) -> bool {
+    matches!((before, now), (Some((a, n)), Some((b, 0))) if a == b && *n > 0)
+}
+
 /// How a build preview is drawn (see `preview_look`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PreviewLook {
@@ -2363,5 +2386,17 @@ mod tests {
         assert!(!p.splitter);
         assert!(!p.underground);
         assert!(!p.belt_output);
+    }
+
+    #[test]
+    fn the_hand_runs_out_only_when_its_count_drops_to_none() {
+        let belt = |n: u32| Some(("transport-belt".to_string(), n));
+        assert!(ran_out(belt(1).as_ref(), belt(0).as_ref()));
+        assert!(!ran_out(belt(2).as_ref(), belt(1).as_ref()));
+        // Taken with none to hand (a ghost cursor): it stays.
+        assert!(!ran_out(belt(0).as_ref(), belt(0).as_ref()));
+        assert!(!ran_out(None, belt(0).as_ref()));
+        // Another item with none of it isn't this one running out.
+        assert!(!ran_out(Some(("inserter".to_string(), 3)).as_ref(), belt(0).as_ref()));
     }
 }

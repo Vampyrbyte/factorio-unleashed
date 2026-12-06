@@ -591,6 +591,11 @@ impl App {
                     Some(mode) => mode != BuildMode::Normal,
                     None => self.modifiers.shift_key(),
                 };
+                // Using up the hand's last item empties the hand and stops building, as in the game
+                // (not a ghost of it).
+                if game.hand_ran_out() {
+                    self.controls.stop_building();
+                }
                 game.preview =
                     if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
                 build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
@@ -782,6 +787,10 @@ fn build_with_hand(game: &Game, c: &mut Controls, me: Option<[f64; 2]>) {
         game.send(game.build_command(p, super_forced));
         c.drag.built(fp);
         c.belt_drag = if may_start { start } else { None };
+        // Real belts: the drag lays no more than the inventory holds, less the one just built.
+        if let (Some(drag), false) = (c.belt_drag.as_mut(), p.ghost) {
+            drag.limit_belts(count(&game.world.main_slots, &p.item).saturating_sub(1));
+        }
     } else if let Some(drag) = c.belt_drag.as_mut() {
         let tile = [p.pos[0].floor() as i64, p.pos[1].floor() as i64];
         for command in game.drag_belts(drag, p, tile, me, super_forced) {

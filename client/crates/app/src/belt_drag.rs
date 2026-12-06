@@ -42,19 +42,28 @@ pub fn start_due(verdict: Verdict, ghost: bool) -> bool {
 
 /// A belt drag: the head belt (the last one built or kept), the way it goes, the undergrounds it has
 /// left (counted once, at its first use, so the inventory's changes don't count twice) and whether the
-/// head is an underground exit (an entrance can't go on one).
+/// head is an underground exit (an entrance can't go on one). A drag of real belts also counts the
+/// belts it may still lay (`limit_belts`): when they run out it stops, as the game's does, rather than
+/// going on as ghosts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeltDrag {
     head: [i64; 2],
     dir: u8,
     budget: Option<u32>,
     head_exit: bool,
+    belts_left: Option<u32>,
 }
 
 impl BeltDrag {
     /// A drag whose head belt is on `tile`, facing `dir`.
     pub fn start(tile: [i64; 2], dir: u8) -> Self {
-        Self { head: tile, dir: dir % 4, budget: None, head_exit: false }
+        Self { head: tile, dir: dir % 4, budget: None, head_exit: false, belts_left: None }
+    }
+
+    /// Lets the drag lay at most `n` more belts (the inventory's count, less any the starting build
+    /// used): counted by the drag, so the inventory's late echo can't let it lay more than there are.
+    pub fn limit_belts(&mut self, n: u32) {
+        self.belts_left = Some(n);
     }
 
     /// The head belt's tile.
@@ -95,6 +104,11 @@ impl BeltDrag {
                     j += 1;
                 }
                 Spot::Free => {
+                    match self.belts_left {
+                        Some(0) => break,
+                        Some(n) => self.belts_left = Some(n - 1),
+                        None => {}
+                    }
                     out.push(Step::Belt { tile: tile(j), dir });
                     exit_head = false;
                     last = j;
@@ -270,6 +284,25 @@ mod tests {
         assert_eq!(d.head(), [3, 0]);
         assert_eq!(d.turn(2), None);
         assert_eq!(d.dir(), 1);
+    }
+
+    #[test]
+    fn a_drag_stops_when_its_belts_run_out() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        d.limit_belts(2);
+        assert_eq!(d.advance([5, 0], line(&[], &[], &[]), None), vec![belt(1), belt(2)]);
+        assert_eq!(d.head(), [2, 0]);
+        // The inventory's echo doesn't matter: the drag lays no more.
+        assert!(d.advance([6, 0], line(&[], &[], &[]), None).is_empty());
+    }
+
+    #[test]
+    fn tiles_out_of_reach_are_built_once_the_player_comes_closer() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        // Out of reach from 3 on: the drag waits at 2.
+        assert_eq!(d.advance([5, 0], line(&[], &[3, 4, 5], &[]), None), vec![belt(1), belt(2)]);
+        // The player has walked on: the same cursor now reaches them.
+        assert_eq!(d.advance([5, 0], line(&[], &[], &[]), None), vec![belt(3), belt(4), belt(5)]);
     }
 
     #[test]
