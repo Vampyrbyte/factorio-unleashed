@@ -5,7 +5,10 @@
 //! corrects the character when it walks into one.
 #![allow(dead_code)] // Used by the game once the predictor is wired in (GW1).
 
+use std::collections::HashMap;
+
 use unleashed_assets::CollisionDb;
+use unleashed_assets::collision::BoxTiles;
 use unleashed_protocol::FIXED_ONE;
 use unleashed_world::walk::{Ground, Rect};
 use unleashed_world::{CHUNK_SIZE, World};
@@ -20,9 +23,16 @@ pub struct NearGround<'a> {
     rects: Vec<Rect>,
 }
 
+/// The blocking entity prototypes' collision boxes by prototype id (from `db.blocking` by name).
+/// Build it once per set of prototypes: `gather` runs every frame over thousands of entities.
+pub fn blocking_ids(world: &World, db: &CollisionDb) -> HashMap<u32, BoxTiles> {
+    world.entity_protos.iter().filter_map(|(id, p)| Some((*id, *db.blocking.get(&p.name)?))).collect()
+}
+
 impl<'a> NearGround<'a> {
-    /// The blocking static entities whose turned collision box is within `GROUND_RADIUS` of `at`.
-    pub fn gather(world: &'a World, db: &'a CollisionDb, at: [f64; 2]) -> Self {
+    /// The blocking static entities whose turned collision box is within `GROUND_RADIUS` of `at`;
+    /// `ids` from [`blocking_ids`].
+    pub fn gather(world: &'a World, db: &'a CollisionDb, ids: &HashMap<u32, BoxTiles>, at: [f64; 2]) -> Self {
         let size = CHUNK_SIZE as f64;
         let square = Rect {
             min: [at[0] - GROUND_RADIUS, at[1] - GROUND_RADIUS],
@@ -35,8 +45,7 @@ impl<'a> NearGround<'a> {
             for cy in lo[1]..=hi[1] {
                 let Some(chunk) = world.chunks.get(&(cx, cy)) else { continue };
                 for e in &chunk.entities {
-                    let Some(proto) = world.entity_protos.get(&e.proto) else { continue };
-                    let Some(b) = db.blocking.get(&proto.name) else { continue };
+                    let Some(b) = ids.get(&e.proto) else { continue };
                     let [[x1, y1], [x2, y2]] = CollisionDb::turned(*b, e.dir);
                     let (ox, oy) = (e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE);
                     let r = Rect { min: [x1 + ox, y1 + oy], max: [x2 + ox, y2 + oy] };
@@ -147,10 +156,10 @@ mod tests {
         place(&mut w, 10, 2.5, 2.5, 0, 1);
         place(&mut w, 13, 8.5, 8.5, 0, 2);
         let db = db();
-        let g = NearGround::gather(&w, &db, [2.5, 2.5]);
+        let g = NearGround::gather(&w, &db, &blocking_ids(&w, &db), [2.5, 2.5]);
         assert!(g.blocked(&rect([2.0, 2.0], [2.3, 2.3])));
         assert!(!g.blocked(&rect([1.0, 1.0], [1.5, 1.5])));
-        let belt_only = NearGround::gather(&w, &db, [8.5, 8.5]);
+        let belt_only = NearGround::gather(&w, &db, &blocking_ids(&w, &db), [8.5, 8.5]);
         assert!(!belt_only.blocked(&rect([8.0, 8.0], [9.0, 9.0])));
     }
 
@@ -158,7 +167,7 @@ mod tests {
     fn water_tiles_block_but_only_their_own_tile() {
         let w = world();
         let db = db();
-        let g = NearGround::gather(&w, &db, [2.5, 2.5]);
+        let g = NearGround::gather(&w, &db, &blocking_ids(&w, &db), [2.5, 2.5]);
         assert!(g.blocked(&rect([5.2, 5.2], [5.4, 5.4])));
         assert!(!g.blocked(&rect([4.0, 4.0], [5.0, 5.0])));
     }
@@ -168,7 +177,7 @@ mod tests {
         let mut w = world();
         place(&mut w, 14, 10.0, 10.0, 4, 1);
         let db = db();
-        let g = NearGround::gather(&w, &db, [2.5, 2.5]);
+        let g = NearGround::gather(&w, &db, &blocking_ids(&w, &db), [2.5, 2.5]);
         assert_eq!(g.rects, vec![rect([9.0, 8.5], [11.0, 11.5])]);
     }
 
@@ -191,7 +200,7 @@ mod tests {
         };
         w.chunks.get_mut(&(1, 0)).unwrap().entities.push(e);
         let db = db();
-        let g = NearGround::gather(&w, &db, [2.5, 2.5]);
+        let g = NearGround::gather(&w, &db, &blocking_ids(&w, &db), [2.5, 2.5]);
         assert!(g.rects.is_empty());
     }
 
@@ -199,12 +208,30 @@ mod tests {
     fn speed_modifier_follows_the_tile() {
         let mut w = world();
         let db = db();
-        let g = NearGround::gather(&w, &db, [0.0, 0.0]);
+        let g = NearGround::gather(&w, &db, &blocking_ids(&w, &db), [0.0, 0.0]);
         assert_eq!(g.speed_modifier([20.5, 20.5]), 1.4);
         assert_eq!(g.speed_modifier([1.5, 1.5]), 1.0);
         assert_eq!(g.speed_modifier([100.0, 100.0]), 1.0);
         w.tile_protos.clear();
-        let g = NearGround::gather(&w, &db, [0.0, 0.0]);
+        let g = NearGround::gather(&w, &db, &blocking_ids(&w, &db), [0.0, 0.0]);
         assert_eq!(g.speed_modifier([20.5, 20.5]), 1.0);
+    }
+
+    #[test]
+    fn negative_chunks_and_tiles() {
+        let mut w = world();
+        // Chunk (-1, -1): grass, with water at tile (-1, -1).
+        let mut tiles = vec![1u32; 32 * 32];
+        tiles[31 * 32 + 31] = 2;
+        w.chunks.insert((-1, -1), Chunk { tiles, entities: vec![] });
+        // A chest at (-3.5, -3.5), kept in its own chunk.
+        place(&mut w, 10, -3.5, -3.5, 0, 1);
+        let chest = w.chunks.get_mut(&(0, 0)).unwrap().entities.pop().unwrap();
+        w.chunks.get_mut(&(-1, -1)).unwrap().entities.push(chest);
+        let db = db();
+        let g = NearGround::gather(&w, &db, &blocking_ids(&w, &db), [-1.0, -1.0]);
+        assert!(g.blocked(&Rect { min: [-3.6, -3.6], max: [-3.4, -3.4] }));
+        assert!(g.blocked(&Rect { min: [-0.8, -0.8], max: [-0.6, -0.6] }));
+        assert!(!g.blocked(&Rect { min: [-2.0, -2.0], max: [-1.0, -1.0] }));
     }
 }
