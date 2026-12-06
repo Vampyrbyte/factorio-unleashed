@@ -53,6 +53,11 @@ impl Belts {
         }
     }
 
+    /// The belt-like node on `tile`, if any.
+    pub fn node(&self, tile: (i64, i64)) -> Option<Node> {
+        self.tiles.get(&tile).copied()
+    }
+
     fn at(&self, (x, y): (i64, i64), (dx, dy): (i64, i64)) -> Option<Node> {
         self.tiles.get(&(x + dx, y + dy)).copied()
     }

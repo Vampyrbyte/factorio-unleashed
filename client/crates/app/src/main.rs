@@ -3,6 +3,7 @@
 //! Phase 0: a Wayland window with display settings and a free camera; the live game from the
 //! bridge, drawn as tiles and entity boxes in their map colours (sprites come next).
 
+mod belt_drag;
 mod belt_sim;
 mod belts;
 mod camera;
@@ -40,6 +41,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
+use belt_drag::start_due;
 use camera::{Camera, PanKeys};
 use control::{BuildMode, Controls, build_due};
 use game::{Game, pose_velocity};
@@ -503,10 +505,18 @@ impl App {
             }
         }
         for (control, reverse) in [(Control::Rotate, false), (Control::ReverseRotate, true)] {
-            if kb.pressed(control, input, mods)
-                && !game.rotate_hand(reverse)
-                && let Some(h) = game.hovered
-            {
+            if !kb.pressed(control, input, mods) {
+                continue;
+            }
+            if game.rotate_hand(reverse) {
+                // Mid-drag, the head belt turns to the new direction and the drag goes on from it.
+                let super_forced = self.controls.build == Some(BuildMode::SuperForced);
+                if let Some(drag) = self.controls.belt_drag.as_mut()
+                    && let Some(command) = game.turn_belt_drag(drag, super_forced)
+                {
+                    game.send(command);
+                }
+            } else if let Some(h) = game.hovered {
                 game.send(Command::Rotate { target: h.target, reverse });
             }
         }
@@ -583,7 +593,7 @@ impl App {
                 };
                 game.preview =
                     if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
-                build_with_hand(game, &mut self.controls);
+                build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                 // The game stands the character while it mines.
                 let mining = self.controls.mine && game.world.player_state.mining.is_some();
                 game.set_walk(ticks, if mining { None } else { self.controls.walk() });
@@ -754,12 +764,31 @@ fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
 /// Builds with the hand while a build key is held: at once for a press, else as a drag moves on to a
 /// spot it doesn't overlap, and only where the preview is buildable. A press is used up this frame,
 /// with or without a preview to build.
-fn build_with_hand(game: &Game, c: &mut Controls) {
+fn build_with_hand(game: &Game, c: &mut Controls, me: Option<[f64; 2]>) {
     let pressed = std::mem::take(&mut c.build_pressed);
     let (Some(mode), Some(p)) = (c.build, game.preview.as_ref()) else { return };
+    let super_forced = mode == BuildMode::SuperForced;
     let fp = footprint(p.pos, p.size);
-    if build_due(pressed, p.verdict, &c.drag, fp) {
-        game.send(game.build_command(p, mode == BuildMode::SuperForced));
+    // A belt drag stays on its line (see `BeltDrag`); a press starts it, and it ends with a hand of
+    // something else.
+    let start = game.belt_drag_start(p);
+    if start.is_none() {
+        c.belt_drag = None;
+    }
+    let may_start = start.is_some() && start_due(p.verdict, p.ghost);
+    if pressed || (c.belt_drag.is_none() && may_start) {
+        // A press builds whatever the preview says; a belt drag that hasn't started waits for a
+        // preview that can be built, and starts there.
+        game.send(game.build_command(p, super_forced));
+        c.drag.built(fp);
+        c.belt_drag = if may_start { start } else { None };
+    } else if let Some(drag) = c.belt_drag.as_mut() {
+        let tile = [p.pos[0].floor() as i64, p.pos[1].floor() as i64];
+        for command in game.drag_belts(drag, p, tile, me, super_forced) {
+            game.send(command);
+        }
+    } else if start.is_none() && build_due(false, p.verdict, &c.drag, fp) {
+        game.send(game.build_command(p, super_forced));
         c.drag.built(fp);
     }
 }

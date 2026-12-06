@@ -163,6 +163,8 @@ mod tests {
             not_self: false,
             tile_rules: Vec::new(),
             flippable,
+            related_underground: None,
+            max_distance: 0,
         }
     }
 
