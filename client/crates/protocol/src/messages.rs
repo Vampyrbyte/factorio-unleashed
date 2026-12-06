@@ -198,6 +198,9 @@ pub struct CharInfo {
     /// Pick-up distance, tenths of a tile.
     #[serde(default)]
     pub pick: i64,
+    /// Build distance, tenths of a tile.
+    #[serde(default)]
+    pub build: i64,
 }
 
 /// A moving entity (`mv`): `[unit, proto, x, y, orientation?]`.
@@ -535,6 +538,15 @@ pub enum ServerMsg {
         speed: f32,
         orientation: f32,
     },
+    /// `qb`: the quickbar: the active page (1-10) and its 100 slots' item names ("" empty).
+    Quickbar {
+        page: u32,
+        items: Vec<String>,
+    },
+    /// `slots`: the main inventory's slots in order (None empty), when the message has `main`.
+    Slots {
+        main: Option<Vec<Option<(String, u32)>>>,
+    },
     /// `msg`: a line the bridge has for the player (why a mine was refused...).
     Notice(String),
     /// A message type the client doesn't handle yet.
@@ -591,6 +603,11 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             }
             "me" => ServerMsg::Me(serde_json::from_value(v)?),
             "cinfo" => ServerMsg::CharInfo(serde_json::from_value(v)?),
+            "qb" => ServerMsg::Quickbar {
+                page: v.get("p").and_then(Value::as_u64).map_or(1, |p| p as u32),
+                items: array(&v, "l").iter().map(|item| item.as_str().unwrap_or_default().to_string()).collect(),
+            },
+            "slots" => ServerMsg::Slots { main: main_slots(&v) },
             "mv" => {
                 let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(1) as u32;
                 let list = v.get("l").and_then(Value::as_array).context("mv: no `l`")?;
@@ -652,6 +669,22 @@ fn entity_ref(v: &Value) -> Result<EntityRef> {
         x: coord("x")?,
         y: coord("y")?,
     })
+}
+
+/// `slots`' main inventory: `l.main`, each `[item, count, ...]` as `Some((item, count))`, anything
+/// else (an empty slot's `0`, a malformed entry) as `None`. `None` when there is no `main`.
+fn main_slots(v: &Value) -> Option<Vec<Option<(String, u32)>>> {
+    let main = v.get("l")?.get("main")?.as_array()?;
+    Some(
+        main.iter()
+            .map(|slot| {
+                let a = slot.as_array()?;
+                let item = a.first()?.as_str()?.to_string();
+                let count = u32::try_from(a.get(1)?.as_u64()?).ok()?;
+                Some((item, count))
+            })
+            .collect(),
+    )
 }
 
 /// The array at `k`, or an empty slice when it's missing.
@@ -1055,6 +1088,35 @@ mod tests {
         let ServerMsg::CharInfo(c) = env.msg else { panic!("not cinfo: {:?}", env.msg) };
         assert_eq!((c.run, c.eqmv, c.reach, c.pick), (1300, 0, 100, 10));
         assert_eq!((c.mine, c.rreach), (0, 0));
+    }
+
+    #[test]
+    fn cinfo_build_distance_is_read() {
+        let env = parse_line(r#"{"t":"cinfo","k":5,"build":100}"#).unwrap();
+        let ServerMsg::CharInfo(c) = env.msg else { panic!("not cinfo") };
+        assert_eq!(c.build, 100);
+    }
+
+    #[test]
+    fn qb_gives_the_page_and_its_item_names() {
+        let env = parse_line(r#"{"t":"qb","p":2,"sel":0,"held":"","l":["iron-chest","",5]}"#).unwrap();
+        let ServerMsg::Quickbar { page, items } = env.msg else { panic!("not qb") };
+        assert_eq!(page, 2);
+        assert_eq!(items, ["iron-chest", "", ""]);
+        let env = parse_line(r#"{"t":"qb","l":[]}"#).unwrap();
+        assert!(matches!(env.msg, ServerMsg::Quickbar { page: 1, .. }));
+    }
+
+    #[test]
+    fn slots_gives_the_main_inventory_and_skips_what_is_not_a_stack() {
+        let env =
+            parse_line(r#"{"t":"slots","l":{"main":[["iron-plate",50],0,["copper-cable",7,"rare"]],"guns":[0]}}"#)
+                .unwrap();
+        let ServerMsg::Slots { main } = env.msg else { panic!("not slots") };
+        let want = vec![Some(("iron-plate".to_string(), 50)), None, Some(("copper-cable".to_string(), 7))];
+        assert_eq!(main, Some(want));
+        let env = parse_line(r#"{"t":"slots","l":{}}"#).unwrap();
+        assert!(matches!(env.msg, ServerMsg::Slots { main: None }));
     }
 
     #[test]

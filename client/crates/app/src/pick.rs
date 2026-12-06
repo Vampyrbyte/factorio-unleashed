@@ -106,6 +106,7 @@ mod tests {
             tree_colour: None,
             belt_output: false,
             amount: None,
+            ghost: None,
         };
         w.chunks.get_mut(&(0, 0)).unwrap().entities.push(e);
     }
