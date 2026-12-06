@@ -86,8 +86,8 @@ fn shares(a: &HashSet<String>, b: &HashSet<String>) -> bool {
     a.iter().any(|l| b.contains(l))
 }
 
-/// Whether a placed entity (at `pos`, `dir`) can't have `other` (a placed entity of `other_dir`)
-/// replaced by it: both have the same fast-replace group and footprint.
+/// Whether `proto` facing `dir` fast-replaces `other` facing `other_dir`: the same fast-replace
+/// group and the same turned footprint.
 fn replaces(proto: &BuildProto, dir: u8, other: &BuildProto, other_dir: u8) -> bool {
     proto.fast_replace.is_some()
         && proto.fast_replace == other.fast_replace
