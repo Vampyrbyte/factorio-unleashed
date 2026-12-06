@@ -165,8 +165,6 @@ pub struct World {
     pub cleared: bool,
     /// Movers seen in the last complete `mv` round, collected across its parts.
     mv_round: Vec<(u64, Mover)>,
-    /// TEMP: whether the controlled character was seen among the movers (logged once).
-    player_was_mover: bool,
     /// The latest time of day, once the bridge has sent one.
     pub sky: Option<Sky>,
     /// The surface's day/night cycle (defaults until a `planet` arrives).
@@ -218,7 +216,6 @@ impl Default for World {
             dirty_tiles: HashSet::new(),
             cleared: false,
             mv_round: Vec::new(),
-            player_was_mover: false,
             sky: None,
             day: DayCycle::default(),
             states: HashMap::new(),
@@ -327,12 +324,8 @@ impl World {
                     self.movers = self.mv_round.drain(..).collect();
                     // The bridge sends every character, the controlled one too: that one is drawn from
                     // its prediction, which runs on the spot against a wall where a track stands still.
-                    if let Some((u, _)) = self.player
-                        && self.movers.remove(&u).is_some()
-                        && !self.player_was_mover
-                    {
-                        self.player_was_mover = true;
-                        log::info!("TEMP: the controlled character ({u}) came among the movers");
+                    if let Some((u, _)) = self.player {
+                        self.movers.remove(&u);
                     }
                     self.mover_period = *period;
                     self.movers_tick = tick.unwrap_or(self.tick);
