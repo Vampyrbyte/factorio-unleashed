@@ -30,14 +30,22 @@ pub fn pick(world: &World, p: [f64; 2]) -> Option<Picked> {
             let Some(chunk) = world.chunks.get(&(cx + dx, cy + dy)) else { continue };
             for e in &chunk.entities {
                 let Some(proto) = world.entity_protos.get(&e.proto) else { continue };
-                let b = turn_box(proto.selection.map(f64::from), e.dir);
+                // A ghost is picked by the entity it stands for, and ranks as a building.
+                let (shape, resource) = match e.ghost {
+                    Some(stands_for) => match world.entity_protos.get(&stands_for) {
+                        Some(s) => (s, false),
+                        None => continue,
+                    },
+                    None => (proto, proto.kind == "resource"),
+                };
+                let b = turn_box(shape.selection.map(f64::from), e.dir);
                 let (ox, oy) = (e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE);
                 let sel = [b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy];
                 if p[0] < sel[0] || p[0] > sel[2] || p[1] < sel[1] || p[1] > sel[3] {
                     continue;
                 }
                 let area = (sel[2] - sel[0]) * (sel[3] - sel[1]);
-                let key = (proto.kind == "resource", area, e.unit);
+                let key = (resource, area, e.unit);
                 let picked = Picked { target: Target { unit: e.unit, proto: e.proto, x: e.x, y: e.y }, sel };
                 let better = match &best {
                     None => true,
@@ -81,6 +89,7 @@ mod tests {
             (11, "iron-ore", "resource", [-0.5, -0.5, 0.5, 0.5]),
             (12, "furnace", "furnace", [-1.0, -1.0, 1.0, 1.0]),
             (13, "transport-belt", "transport-belt", [-0.5, -0.5, 0.5, 0.5]),
+            (14, "entity-ghost", "entity-ghost", [0.0, 0.0, 0.0, 0.0]),
         ];
         for (id, name, kind, selection) in protos {
             let selection = selection.map(|v| v as f32);
@@ -150,6 +159,28 @@ mod tests {
         place(&mut w, 10, 3.5, 3.5, 9);
         place(&mut w, 13, 3.5, 3.5, 4);
         assert_eq!(pick(&w, [3.5, 3.5]).unwrap().target.unit, 4);
+    }
+
+    #[test]
+    fn a_ghost_is_picked_by_the_entity_it_stands_for() {
+        let mut w = world();
+        place(&mut w, 14, 3.5, 3.5, 1);
+        w.chunks.get_mut(&(0, 0)).unwrap().entities[0].ghost = Some(10);
+        let got = pick(&w, [3.8, 3.2]).unwrap();
+        assert_eq!(got.target.unit, 1);
+        assert_eq!(got.target.proto, 14);
+        assert_eq!(got.sel, [3.0, 3.0, 4.0, 4.0]);
+        // Its own box is empty, so the centre of the ghost is inside the chest's box only.
+        assert!(pick(&w, [2.5, 2.5]).is_none());
+    }
+
+    #[test]
+    fn a_ghost_of_ore_ranks_as_a_building() {
+        let mut w = world();
+        place(&mut w, 11, 3.5, 3.5, 1);
+        place(&mut w, 14, 3.5, 3.5, 2);
+        w.chunks.get_mut(&(0, 0)).unwrap().entities[1].ghost = Some(11);
+        assert_eq!(pick(&w, [3.5, 3.5]).unwrap().target.unit, 2);
     }
 
     #[test]
