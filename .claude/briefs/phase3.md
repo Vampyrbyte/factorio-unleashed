@@ -1156,7 +1156,7 @@ tests build theirs; protos: 10 `wooden-chest` container [-0.5,-0.5,0.5,0.5], 20 
 electric-pole [-0.5,-0.5,0.5,0.5] (supply 2.5), 40 `iron-ore` resource [-0.5,-0.5,0.5,0.5]):
 - `turn_quarter([0.0, -1.0], 1) == [1.0, 0.0]`, `turn_quarter([0.0, -1.0], 2) == [0.0, 1.0]`.
 - Chest A at (0.5, 0.5), inserter I (unit 2, dir 0) at (0.5, 1.5), chest B at (0.5, 2.5), pole P at
-  (3.5, 1.5), ore at (0.5, 5.5). Hovered I: `[Box A white, Box B white, Box P blue, Arrows { pickup:
+  (2.5, 1.5) (its square [0, -1, 5, 4] overlaps I's box [0, 1, 1, 2]), ore at (0.5, 5.5). Hovered I: `[Box A white, Box B white, Box P blue, Arrows { pickup:
   [0.5, 0.5], drop: [0.5, 2.7] }]` (I's own box isn't marked; B is found by its drop at y 2.7). Hovered
   A: `[Box I white, Arrows of I]` (no blue: a chest isn't electric). Hovered P: no marks.
 - With P moved to (5.5, 1.5) (its square [3, -1, 8, 4] misses I's box [0, 1, 1, 2]): hovered I has no
