@@ -1,0 +1,463 @@
+//! The keys, mouse buttons and wheel turns the user's Factorio has bound to the controls the client
+//! uses, read from their `config.ini` (`[controls]`). Nothing is assumed: a control the file
+//! mentions is bound as the file says (an empty value unbinds it), and the built-in `DEFAULTS` are
+//! used only for a control the file doesn't mention at all.
+//!
+//! Keys are winit's physical keys, which are the US positions: on another layout a key can be
+//! named by its label and sit somewhere else. Known limit.
+#![allow(dead_code)] // Wired into the input in the next steps of Phase 3.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use winit::event::MouseButton;
+use winit::keyboard::KeyCode;
+
+/// The controls the client acts on, by their names in `config.ini`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Control {
+    MoveUp,
+    MoveDown,
+    MoveLeft,
+    MoveRight,
+    Mine,
+    PickItems,
+    Rotate,
+    ReverseRotate,
+    ToggleMap,
+    ZoomIn,
+    ZoomOut,
+}
+
+impl Control {
+    /// Every control the client uses, in the order of `DEFAULTS`.
+    pub const ALL: [Control; 11] = [
+        Control::MoveUp,
+        Control::MoveDown,
+        Control::MoveLeft,
+        Control::MoveRight,
+        Control::Mine,
+        Control::PickItems,
+        Control::Rotate,
+        Control::ReverseRotate,
+        Control::ToggleMap,
+        Control::ZoomIn,
+        Control::ZoomOut,
+    ];
+
+    /// The control's name in `config.ini`, such as "move-up" or "reverse-rotate".
+    pub fn name(self) -> &'static str {
+        match self {
+            Control::MoveUp => "move-up",
+            Control::MoveDown => "move-down",
+            Control::MoveLeft => "move-left",
+            Control::MoveRight => "move-right",
+            Control::Mine => "mine",
+            Control::PickItems => "pick-items",
+            Control::Rotate => "rotate",
+            Control::ReverseRotate => "reverse-rotate",
+            Control::ToggleMap => "toggle-map",
+            Control::ZoomIn => "zoom-in",
+            Control::ZoomOut => "zoom-out",
+        }
+    }
+}
+
+/// The modifier keys held with an input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Mods {
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+}
+
+/// A key, a mouse button or a wheel turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    Key(KeyCode),
+    Mouse(MouseButton),
+    WheelUp,
+    WheelDown,
+}
+
+/// One binding: an input with the modifiers that must be held with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Binding {
+    pub mods: Mods,
+    pub input: Input,
+}
+
+/// One binding as `config.ini` writes it ("R", "SHIFT + R", "CONTROL + mouse-button-1",
+/// "mouse-wheel-up", "KP_PLUS"). None for an empty string or a name not in the table below.
+pub fn parse_binding(s: &str) -> Option<Binding> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<&str> = s.split('+').map(str::trim).collect();
+    let input = parse_input(parts.pop()?)?;
+    let mut mods = Mods::default();
+    for part in parts {
+        match part {
+            "SHIFT" => mods.shift = true,
+            "CONTROL" => mods.control = true,
+            "ALT" => mods.alt = true,
+            _ => return None,
+        }
+    }
+    Some(Binding { mods, input })
+}
+
+/// The input named by the last part of a binding: a mouse button, a wheel turn or a key.
+fn parse_input(name: &str) -> Option<Input> {
+    Some(match name {
+        "mouse-button-1" => Input::Mouse(MouseButton::Left),
+        "mouse-button-2" => Input::Mouse(MouseButton::Right),
+        "mouse-button-3" => Input::Mouse(MouseButton::Middle),
+        "mouse-button-4" => Input::Mouse(MouseButton::Back),
+        "mouse-button-5" => Input::Mouse(MouseButton::Forward),
+        "mouse-wheel-up" => Input::WheelUp,
+        "mouse-wheel-down" => Input::WheelDown,
+        _ => Input::Key(parse_key(name)?),
+    })
+}
+
+/// Letters, digits and the other keys `config.ini` names, as winit's physical keys.
+fn parse_key(name: &str) -> Option<KeyCode> {
+    const LETTERS: [KeyCode; 26] = [
+        KeyCode::KeyA,
+        KeyCode::KeyB,
+        KeyCode::KeyC,
+        KeyCode::KeyD,
+        KeyCode::KeyE,
+        KeyCode::KeyF,
+        KeyCode::KeyG,
+        KeyCode::KeyH,
+        KeyCode::KeyI,
+        KeyCode::KeyJ,
+        KeyCode::KeyK,
+        KeyCode::KeyL,
+        KeyCode::KeyM,
+        KeyCode::KeyN,
+        KeyCode::KeyO,
+        KeyCode::KeyP,
+        KeyCode::KeyQ,
+        KeyCode::KeyR,
+        KeyCode::KeyS,
+        KeyCode::KeyT,
+        KeyCode::KeyU,
+        KeyCode::KeyV,
+        KeyCode::KeyW,
+        KeyCode::KeyX,
+        KeyCode::KeyY,
+        KeyCode::KeyZ,
+    ];
+    const DIGITS: [KeyCode; 10] = [
+        KeyCode::Digit0,
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+    ];
+    if let [c @ b'A'..=b'Z'] = name.as_bytes() {
+        return Some(LETTERS[usize::from(c - b'A')]);
+    }
+    if let [c @ b'0'..=b'9'] = name.as_bytes() {
+        return Some(DIGITS[usize::from(c - b'0')]);
+    }
+    Some(match name {
+        "F1" => KeyCode::F1,
+        "F2" => KeyCode::F2,
+        "F3" => KeyCode::F3,
+        "F4" => KeyCode::F4,
+        "F5" => KeyCode::F5,
+        "F6" => KeyCode::F6,
+        "F7" => KeyCode::F7,
+        "F8" => KeyCode::F8,
+        "F9" => KeyCode::F9,
+        "F10" => KeyCode::F10,
+        "F11" => KeyCode::F11,
+        "F12" => KeyCode::F12,
+        "UP" => KeyCode::ArrowUp,
+        "DOWN" => KeyCode::ArrowDown,
+        "LEFT" => KeyCode::ArrowLeft,
+        "RIGHT" => KeyCode::ArrowRight,
+        "TAB" => KeyCode::Tab,
+        "SPACE" => KeyCode::Space,
+        "RETURN" => KeyCode::Enter,
+        "ESCAPE" => KeyCode::Escape,
+        "BACKSPACE" => KeyCode::Backspace,
+        "PAUSE" => KeyCode::Pause,
+        "PAGEUP" => KeyCode::PageUp,
+        "PAGEDOWN" => KeyCode::PageDown,
+        "HOME" => KeyCode::Home,
+        "END" => KeyCode::End,
+        "INSERT" => KeyCode::Insert,
+        "DELETE" => KeyCode::Delete,
+        "GRAVE" => KeyCode::Backquote,
+        "MINUS" => KeyCode::Minus,
+        "EQUALS" => KeyCode::Equal,
+        "LEFTBRACKET" => KeyCode::BracketLeft,
+        "RIGHTBRACKET" => KeyCode::BracketRight,
+        "SEMICOLON" => KeyCode::Semicolon,
+        "APOSTROPHE" => KeyCode::Quote,
+        "COMMA" => KeyCode::Comma,
+        "PERIOD" => KeyCode::Period,
+        "SLASH" => KeyCode::Slash,
+        "BACKSLASH" => KeyCode::Backslash,
+        "CAPSLOCK" => KeyCode::CapsLock,
+        "KP_0" => KeyCode::Numpad0,
+        "KP_1" => KeyCode::Numpad1,
+        "KP_2" => KeyCode::Numpad2,
+        "KP_3" => KeyCode::Numpad3,
+        "KP_4" => KeyCode::Numpad4,
+        "KP_5" => KeyCode::Numpad5,
+        "KP_6" => KeyCode::Numpad6,
+        "KP_7" => KeyCode::Numpad7,
+        "KP_8" => KeyCode::Numpad8,
+        "KP_9" => KeyCode::Numpad9,
+        "KP_PLUS" => KeyCode::NumpadAdd,
+        "KP_MINUS" => KeyCode::NumpadSubtract,
+        "KP_MULTIPLY" => KeyCode::NumpadMultiply,
+        "KP_DIVIDE" => KeyCode::NumpadDivide,
+        "KP_PERIOD" => KeyCode::NumpadDecimal,
+        "KP_ENTER" => KeyCode::NumpadEnter,
+        "LSHIFT" => KeyCode::ShiftLeft,
+        "RSHIFT" => KeyCode::ShiftRight,
+        "LCTRL" => KeyCode::ControlLeft,
+        "RCTRL" => KeyCode::ControlRight,
+        "LALT" => KeyCode::AltLeft,
+        "RALT" => KeyCode::AltRight,
+        _ => return None,
+    })
+}
+
+/// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
+/// An empty alternative means none.
+const DEFAULTS: [(&str, &str, &str); 11] = [
+    ("move-up", "W", ""),
+    ("move-down", "S", ""),
+    ("move-left", "A", ""),
+    ("move-right", "D", ""),
+    ("mine", "mouse-button-2", ""),
+    ("pick-items", "F", ""),
+    ("rotate", "R", ""),
+    ("reverse-rotate", "SHIFT + R", ""),
+    ("toggle-map", "TAB", "M"),
+    ("zoom-in", "mouse-wheel-up", "SHIFT + mouse-wheel-up"),
+    ("zoom-out", "mouse-wheel-down", "SHIFT + mouse-wheel-down"),
+];
+
+/// The bindings of every control the client uses.
+#[derive(Debug, Clone, Default)]
+pub struct Keybinds {
+    map: HashMap<Control, Vec<Binding>>,
+}
+
+impl Keybinds {
+    /// From a `config.ini`'s text: the `[controls]` section, where a line starting `;` is
+    /// Factorio's default and any other line is the user's choice.
+    pub fn parse(text: &str) -> Self {
+        // The last line for each (control, is the alternative slot) wins, in each source.
+        let mut user: HashMap<(Control, bool), &str> = HashMap::new();
+        let mut default: HashMap<(Control, bool), &str> = HashMap::new();
+        let mut in_controls = false;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.starts_with('[') {
+                in_controls = line == "[controls]";
+                continue;
+            }
+            if !in_controls {
+                continue;
+            }
+            let (is_default, body) = match line.strip_prefix(';') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, line),
+            };
+            let Some((name, value)) = body.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            let (base, alternative) = match name.strip_suffix("-alternative") {
+                Some(base) => (base, true),
+                None => (name, false),
+            };
+            let Some(control) = Control::ALL.into_iter().find(|c| c.name() == base) else {
+                continue;
+            };
+            let source = if is_default { &mut default } else { &mut user };
+            source.insert((control, alternative), value.trim());
+        }
+
+        let mut map = HashMap::new();
+        for control in Control::ALL {
+            let mentioned = [false, true]
+                .into_iter()
+                .any(|alt| user.contains_key(&(control, alt)) || default.contains_key(&(control, alt)));
+            // [main, alternative] as text; None for a slot the file doesn't mention.
+            let values: [Option<&str>; 2] = if mentioned {
+                [false, true].map(|alt| user.get(&(control, alt)).or(default.get(&(control, alt))).copied())
+            } else {
+                let (_, main, alternative) =
+                    DEFAULTS.into_iter().find(|d| d.0 == control.name()).expect("every control has a default");
+                [Some(main), Some(alternative)]
+            };
+            let mut bindings = Vec::new();
+            for (alt, value) in [false, true].into_iter().zip(values) {
+                let Some(value) = value.filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                match parse_binding(value) {
+                    Some(binding) => bindings.push(binding),
+                    None => {
+                        let slot = if alt { "-alternative" } else { "" };
+                        log::warn!("config.ini: can't read the binding {value:?} of {}{slot}", control.name());
+                    }
+                }
+            }
+            map.insert(control, bindings);
+        }
+        Self { map }
+    }
+
+    /// From the file at `path`; logs which file it read (info), or that it is missing (warn), in
+    /// which case every control has its default.
+    pub fn load(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                log::info!("keybinds: read {}", path.display());
+                Self::parse(&text)
+            }
+            Err(e) => {
+                log::warn!("keybinds: can't read {} ({e}); using the default keys", path.display());
+                Self::parse("")
+            }
+        }
+    }
+
+    /// The control's bindings (main first, then the alternative), possibly none.
+    pub fn bindings(&self, c: Control) -> &[Binding] {
+        self.map.get(&c).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `input` is bound to `c` whatever the modifiers: for held controls (moving, mining,
+    /// picking up), which go on while a modifier is pressed too.
+    pub fn held(&self, c: Control, input: Input) -> bool {
+        self.bindings(c).iter().any(|b| b.input == input)
+    }
+
+    /// Whether `input` with exactly `mods` is bound to `c`: for pressed controls (rotate,
+    /// reverse-rotate, toggle-map, zoom).
+    pub fn pressed(&self, c: Control, input: Input, mods: Mods) -> bool {
+        self.bindings(c).iter().any(|b| b.input == input && b.mods == mods)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(k: KeyCode) -> Input {
+        Input::Key(k)
+    }
+
+    fn shift() -> Mods {
+        Mods { shift: true, ..Mods::default() }
+    }
+
+    #[test]
+    fn parses_modifiers_and_inputs() {
+        assert_eq!(parse_binding("SHIFT + R"), Some(Binding { mods: shift(), input: key(KeyCode::KeyR) }));
+        assert_eq!(
+            parse_binding("CONTROL + mouse-button-1"),
+            Some(Binding { mods: Mods { control: true, ..Mods::default() }, input: Input::Mouse(MouseButton::Left) })
+        );
+        assert_eq!(parse_binding("mouse-button-2").map(|b| b.input), Some(Input::Mouse(MouseButton::Right)));
+        assert_eq!(parse_binding("KP_PLUS").map(|b| b.input), Some(key(KeyCode::NumpadAdd)));
+        assert_eq!(parse_binding("mouse-wheel-down").map(|b| b.input), Some(Input::WheelDown));
+        assert_eq!(parse_binding("ALT + F12").map(|b| b.input), Some(key(KeyCode::F12)));
+        assert_eq!(parse_binding("RALT").map(|b| b.input), Some(key(KeyCode::AltRight)));
+    }
+
+    #[test]
+    fn rejects_unknown_and_empty_bindings() {
+        assert_eq!(parse_binding("FOO"), None);
+        assert_eq!(parse_binding(""), None);
+        assert_eq!(parse_binding("HYPER + R"), None);
+        assert_eq!(parse_binding("SHIFT + "), None);
+    }
+
+    #[test]
+    fn a_default_line_is_overridden_by_the_users() {
+        let kb = Keybinds::parse("[controls]\n; rotate=R\n\nrotate=T\n; rotate-alternative=\n[other]\nmine=G\n");
+        assert_eq!(kb.bindings(Control::Rotate), &[Binding { mods: Mods::default(), input: key(KeyCode::KeyT) }]);
+        assert_eq!(
+            kb.bindings(Control::Mine),
+            &[Binding { mods: Mods::default(), input: Input::Mouse(MouseButton::Right) }]
+        );
+    }
+
+    #[test]
+    fn an_empty_users_line_unbinds_the_control() {
+        let kb = Keybinds::parse("[controls]\n; move-up=W\nmove-up=\n");
+        assert!(kb.bindings(Control::MoveUp).is_empty());
+    }
+
+    #[test]
+    fn a_users_line_before_the_default_still_wins() {
+        let kb = Keybinds::parse("[controls]\nmove-up=UP\n; move-up=W\n");
+        assert_eq!(kb.bindings(Control::MoveUp), &[Binding { mods: Mods::default(), input: key(KeyCode::ArrowUp) }]);
+    }
+
+    #[test]
+    fn an_unreadable_value_is_unbound() {
+        let kb = Keybinds::parse("[controls]\nrotate=NOPE\n");
+        assert!(kb.bindings(Control::Rotate).is_empty());
+    }
+
+    #[test]
+    fn no_file_gives_the_defaults() {
+        let kb = Keybinds::parse("");
+        assert_eq!(
+            kb.bindings(Control::ToggleMap),
+            &[
+                Binding { mods: Mods::default(), input: key(KeyCode::Tab) },
+                Binding { mods: Mods::default(), input: key(KeyCode::KeyM) },
+            ]
+        );
+        for c in Control::ALL {
+            assert!(!kb.bindings(c).is_empty(), "{} has no default", c.name());
+        }
+    }
+
+    #[test]
+    fn held_ignores_modifiers_and_pressed_needs_them() {
+        let kb = Keybinds::parse("");
+        assert!(kb.held(Control::MoveUp, key(KeyCode::KeyW)));
+        assert!(kb.pressed(Control::ReverseRotate, key(KeyCode::KeyR), shift()));
+        assert!(!kb.pressed(Control::ReverseRotate, key(KeyCode::KeyR), Mods::default()));
+        assert!(kb.pressed(Control::ZoomIn, Input::WheelUp, shift()));
+        assert!(kb.pressed(Control::ZoomIn, Input::WheelUp, Mods::default()));
+        assert!(!kb.held(Control::Rotate, key(KeyCode::KeyW)));
+    }
+
+    #[test]
+    fn reads_the_real_config_when_there_is_one() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let install = unleashed_assets::install::Install { root: Path::new(&home).join("factorio") };
+        let path = install.config_ini();
+        if !path.is_file() {
+            return;
+        }
+        let kb = Keybinds::load(&path);
+        assert!(!kb.bindings(Control::PickItems).is_empty());
+    }
+}

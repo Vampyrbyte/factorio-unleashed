@@ -9,6 +9,7 @@ mod camera;
 mod game;
 mod graphics;
 mod inserters;
+mod keybinds;
 mod lighting;
 mod machines;
 mod movers;
