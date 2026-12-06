@@ -237,8 +237,15 @@ impl WalkPredictor {
         let pos = [raw[0] + self.offset[0], raw[1] + self.offset[1]];
         if let Some((pt, shown)) = self.prev {
             let step = (pos[0] - shown[0]).hypot(pos[1] - shown[1]);
+            // Asking to walk: the legs run at the walking speed even when blocked or sliding.
+            let asking = t > pt && self.input_at(t.floor() as i64 - self.lag() as i64).is_some() && w.speed > 0.0;
             if step > SNAP {
                 self.speed = 0.0;
+            } else if asking {
+                let k = w.speed * g.speed_modifier(pos);
+                let run = k * (t - pt);
+                self.distance += step.max(run);
+                self.speed = (step / (t - pt)).max(k);
             } else {
                 self.distance += step;
                 if t > pt {
@@ -410,6 +417,42 @@ mod tests {
         let a = p.at(70.0, &W, &open()).unwrap().pos;
         let b = p.at(90.0, &W, &open()).unwrap().pos;
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn runs_on_the_spot_against_a_wall() {
+        let mut p = WalkPredictor::default();
+        p.push(100, [0.0, -0.25], false);
+        p.set_input(100, Some(0));
+        p.push(100, [0.0, -0.25], true);
+        let g = wall();
+        let a = p.at(110.0, &W, &g).unwrap();
+        let b = p.at(111.0, &W, &g).unwrap();
+        assert_eq!(a.pos, [0.0, -0.25]);
+        assert_eq!(b.pos, [0.0, -0.25]);
+        assert!((b.distance - a.distance - 0.15).abs() < 1e-9);
+        assert!((b.speed - 0.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn standing_still_has_no_speed_or_distance() {
+        let mut p = WalkPredictor::default();
+        p.push(100, [0.0, 0.0], false);
+        let g = open();
+        p.at(110.0, &W, &g).unwrap();
+        let b = p.at(111.0, &W, &g).unwrap();
+        assert_eq!(b.speed, 0.0);
+        assert_eq!(b.distance, 0.0);
+    }
+
+    #[test]
+    fn walking_free_counts_the_distance_moved() {
+        let mut p = walking_east();
+        let g = open();
+        let a = p.at(105.0, &W, &g).unwrap();
+        let b = p.at(106.0, &W, &g).unwrap();
+        assert!((b.distance - a.distance - 0.15).abs() < 1.0 / 256.0);
+        assert!((b.pos[0] - a.pos[0] - 0.15).abs() < 1.0 / 256.0);
     }
 
     #[test]
