@@ -1,0 +1,161 @@
+//! The static entity under a point of the map: what a click or the cursor picks.
+//!
+//! Only static entities are picked (movers aren't yet). Of those under the point, a building
+//! beats a resource, then the smaller selection box wins, then the lower unit number.
+#![allow(dead_code)] // Used by the game once the cursor is wired in (GW1).
+
+use unleashed_assets::CollisionDb;
+use unleashed_protocol::{FIXED_ONE, Target};
+use unleashed_world::{CHUNK_SIZE, World};
+
+/// The entity a point picks, and where its selection box lies.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Picked {
+    pub target: Target,
+    /// Its selection box in the world, `[x1, y1, x2, y2]` tiles.
+    pub sel: [f64; 4],
+}
+
+/// The static entity under `p` (tiles), if any.
+///
+/// Only the chunk holding `p` and its eight neighbours are looked at. Among the entities whose
+/// selection box holds `p`, one that isn't a resource beats a resource, then the smaller box wins,
+/// then the lower unit number.
+pub fn pick(world: &World, p: [f64; 2]) -> Option<Picked> {
+    let size = CHUNK_SIZE as f64;
+    let (cx, cy) = ((p[0] / size).floor() as i32, (p[1] / size).floor() as i32);
+    // Ranks a candidate by (is a resource, area, unit): the smallest key wins.
+    let mut best: Option<((bool, f64, u64), Picked)> = None;
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            let Some(chunk) = world.chunks.get(&(cx + dx, cy + dy)) else { continue };
+            for e in &chunk.entities {
+                let Some(proto) = world.entity_protos.get(&e.proto) else { continue };
+                let b = turn_box(proto.selection.map(f64::from), e.dir);
+                let (ox, oy) = (e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE);
+                let sel = [b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy];
+                if p[0] < sel[0] || p[0] > sel[2] || p[1] < sel[1] || p[1] > sel[3] {
+                    continue;
+                }
+                let area = (sel[2] - sel[0]) * (sel[3] - sel[1]);
+                let key = (proto.kind == "resource", area, e.unit);
+                let picked = Picked { target: Target { unit: e.unit, proto: e.proto, x: e.x, y: e.y }, sel };
+                let better = match &best {
+                    None => true,
+                    Some((k, _)) => rank(key, *k).is_lt(),
+                };
+                if better {
+                    best = Some((key, picked));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Orders two candidates' keys (resource flag, area, unit): the one to pick first is `Less`.
+fn rank(a: (bool, f64, u64), b: (bool, f64, u64)) -> std::cmp::Ordering {
+    a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
+}
+
+/// A north-facing box `[x1, y1, x2, y2]` turned to 16-way `dir` (the nearest quarter, as
+/// `CollisionDb::turned`).
+pub fn turn_box(b: [f64; 4], dir: u8) -> [f64; 4] {
+    let [[x1, y1], [x2, y2]] = CollisionDb::turned([[b[0], b[1]], [b[2], b[3]]], dir);
+    [x1, y1, x2, y2]
+}
+
+#[cfg(test)]
+mod tests {
+    use unleashed_world::{Chunk, Entity, EntityProto, TILES_PER_CHUNK, TileProto};
+
+    use super::*;
+
+    /// A world with one chunk of grass, and the prototypes the tests place.
+    fn world() -> World {
+        let mut w = World::default();
+        for (id, name) in [(1, "grass-1"), (2, "water"), (3, "concrete")] {
+            w.tile_protos.insert(id, TileProto { name: name.into(), map_colour: [0, 0, 0] });
+        }
+        let protos = [
+            (10, "wooden-chest", "container", [-0.5, -0.5, 0.5, 0.5]),
+            (11, "iron-ore", "resource", [-0.5, -0.5, 0.5, 0.5]),
+            (12, "furnace", "furnace", [-1.0, -1.0, 1.0, 1.0]),
+            (13, "transport-belt", "transport-belt", [-0.5, -0.5, 0.5, 0.5]),
+        ];
+        for (id, name, kind, selection) in protos {
+            let selection = selection.map(|v| v as f32);
+            w.entity_protos
+                .insert(id, EntityProto { name: name.into(), kind: kind.into(), selection, map_colour: [0, 0, 0] });
+        }
+        let mut tiles = vec![1u32; TILES_PER_CHUNK];
+        tiles[(5 * CHUNK_SIZE + 5) as usize] = 2;
+        w.chunks.insert((0, 0), Chunk { tiles, entities: vec![] });
+        w
+    }
+
+    fn place(w: &mut World, proto: u32, x: f64, y: f64, unit: u64) {
+        let e = Entity {
+            unit,
+            proto,
+            x: (x * 256.0).round() as i64,
+            y: (y * 256.0).round() as i64,
+            dir: 0,
+            copper: vec![],
+            lamp: None,
+            variation: None,
+            tree_colour: None,
+            belt_output: false,
+            amount: None,
+        };
+        w.chunks.get_mut(&(0, 0)).unwrap().entities.push(e);
+    }
+
+    #[test]
+    fn turn_box_turns_to_the_nearest_quarter() {
+        assert_eq!(turn_box([-1.0, -2.0, 0.0, 1.0], 4), [-1.0, -1.0, 2.0, 0.0]);
+        assert_eq!(turn_box([-1.0, -2.0, 0.0, 1.0], 0), [-1.0, -2.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn picks_a_building_over_ore_under_it() {
+        let mut w = world();
+        place(&mut w, 11, 3.5, 3.5, 1);
+        place(&mut w, 10, 3.5, 3.5, 2);
+        let got = pick(&w, [3.6, 3.4]).unwrap();
+        assert_eq!(got.target.unit, 2);
+        assert_eq!(got.sel, [3.0, 3.0, 4.0, 4.0]);
+    }
+
+    #[test]
+    fn picks_ore_alone() {
+        let mut w = world();
+        place(&mut w, 11, 6.5, 6.5, 1);
+        let got = pick(&w, [6.5, 6.5]).unwrap();
+        assert_eq!(got.target, Target { unit: 1, proto: 11, x: 1664, y: 1664 });
+        assert_eq!(got.sel, [6.0, 6.0, 7.0, 7.0]);
+    }
+
+    #[test]
+    fn picks_the_smaller_of_two_buildings() {
+        let mut w = world();
+        place(&mut w, 12, 12.0, 12.0, 1);
+        place(&mut w, 10, 12.5, 12.5, 2);
+        assert_eq!(pick(&w, [12.6, 12.6]).unwrap().target.unit, 2);
+    }
+
+    #[test]
+    fn a_tie_goes_to_the_lower_unit() {
+        let mut w = world();
+        place(&mut w, 10, 3.5, 3.5, 9);
+        place(&mut w, 13, 3.5, 3.5, 4);
+        assert_eq!(pick(&w, [3.5, 3.5]).unwrap().target.unit, 4);
+    }
+
+    #[test]
+    fn nothing_under_the_point_picks_nothing() {
+        let mut w = world();
+        place(&mut w, 10, 3.5, 3.5, 1);
+        assert!(pick(&w, [20.0, 20.0]).is_none());
+    }
+}
