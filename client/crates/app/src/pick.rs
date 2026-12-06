@@ -170,7 +170,7 @@ mod tests {
         assert_eq!(got.target.unit, 1);
         assert_eq!(got.target.proto, 14);
         assert_eq!(got.sel, [3.0, 3.0, 4.0, 4.0]);
-        // Its own box is empty, so the centre of the ghost is inside the chest's box only.
+        // The ghost's own prototype has an empty selection box, so it is found by the chest's box.
         assert!(pick(&w, [2.5, 2.5]).is_none());
     }
 
