@@ -8,6 +8,7 @@
 //! is exactly what the window would show.
 
 pub mod game_shader;
+mod ghost_pass;
 mod light_pass;
 mod shadow_pass;
 mod sprite_pass;
@@ -20,11 +21,14 @@ use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
-pub use sprite_pass::{AtlasRegion, SPRITE_ADDITIVE, SPRITE_LIGHT, SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance};
+pub use sprite_pass::{
+    AtlasRegion, SPRITE_ADDITIVE, SPRITE_GHOST, SPRITE_LIGHT, SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance,
+};
 pub use water_pass::{WaterEffect, WaterTile};
 pub use wgpu::PresentMode;
 pub use world_pass::BoxInstance;
 
+use ghost_pass::GhostPass;
 use light_pass::LightPass;
 use shadow_pass::ShadowPass;
 use sprite_pass::SpritePass;
@@ -89,6 +93,7 @@ pub struct Renderer {
     world: WorldPass,
     sprites: SpritePass,
     shadows: ShadowPass,
+    ghosts: GhostPass,
     lights: LightPass,
     /// The lighting for the next frames drawn or captured.
     lighting: Lighting,
@@ -246,12 +251,14 @@ impl Renderer {
         let world = WorldPass::new(&device, &camera_layout, config.format);
         let sprites = SpritePass::new(&device, &camera_layout, config.format);
         let shadows = ShadowPass::new(&device, config.format.remove_srgb_suffix());
+        let ghosts = GhostPass::new(&device, config.format);
         let lights = LightPass::new(&device, &queue, config.format.remove_srgb_suffix());
 
         Self {
             world,
             sprites,
             shadows,
+            ghosts,
             lights,
             lighting: Lighting::default(),
             water: None,
@@ -622,9 +629,10 @@ impl Renderer {
             format: Some(drawn.format().remove_srgb_suffix()),
             ..Default::default()
         });
-        // Ground sprites, the shadows over them, then the rest and boxes.
+        // Ground sprites, the shadows over them, then the rest and boxes, then the ghosts over those.
         let lights = light_start(sprites);
-        let (ground, shadows) = shadow_run(&sprites[..lights as usize]);
+        let (ghost_start, ghost_end) = ghost_run(sprites, lights);
+        let (ground, shadows) = shadow_run(&sprites[..ghost_start as usize]);
         {
             let mut pass = begin(&mut encoder, "ground sprites", &target, false, 1);
             self.sprites.draw(&mut pass, &self.camera_bind_group, 0..ground);
@@ -654,8 +662,31 @@ impl Renderer {
         }
         {
             let mut pass = begin(&mut encoder, "sprites", &target, false, 1);
-            self.sprites.draw(&mut pass, &self.camera_bind_group, shadows..lights);
+            self.sprites.draw(&mut pass, &self.camera_bind_group, shadows..ghost_start);
             self.world.draw_boxes(&mut pass, &self.camera_bind_group);
+        }
+        // The ghosts into their buffer, then laid over the frame once (so they don't darken each other).
+        if ghost_end > ghost_start {
+            let size = (self.config.width, self.config.height);
+            let buffer = self.ghosts.buffer(&self.device, size).create_view(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ghost buffer"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &buffer,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                self.sprites.draw_ghosts(&mut pass, &self.camera_bind_group, ghost_start..ghost_end);
+            }
+            let mut pass = begin(&mut encoder, "ghosts", &target, false, 1);
+            self.ghosts.apply(&mut pass);
         }
         // Night: the lights into their buffer, then the frame written from the scene, lifted by them.
         if night {
@@ -754,6 +785,17 @@ fn shadow_run(sprites: &[SpriteInstance]) -> (u32, u32) {
     (start as u32, end as u32)
 }
 
+/// Where the ghosts start and end in a frame's sprites (ground, shadows, the rest, ghosts, lights): one
+/// run, just before the lights, or both at the lights when there are none.
+fn ghost_run(sprites: &[SpriteInstance], lights: u32) -> (u32, u32) {
+    let lights = lights as usize;
+    let is_ghost = |s: &SpriteInstance| s.flags & SPRITE_GHOST != 0;
+    let start = sprites[..lights].iter().position(is_ghost).unwrap_or(lights);
+    let end = start + sprites[start..lights].iter().take_while(|s| is_ghost(s)).count();
+    debug_assert!(!sprites[end..lights].iter().any(is_ghost), "ghosts must be one run, just before the lights");
+    (start as u32, end as u32)
+}
+
 fn pick_present_mode(supported: &[PresentMode], wanted: PresentMode) -> PresentMode {
     if supported.contains(&wanted) { wanted } else { PresentMode::Fifo }
 }
@@ -764,6 +806,16 @@ mod tests {
 
     fn sprite(flags: u32) -> SpriteInstance {
         SpriteInstance { flags, ..Default::default() }
+    }
+
+    #[test]
+    fn ghost_run_is_the_one_run_before_the_lights() {
+        let ghost = || sprite(SPRITE_GHOST);
+        assert_eq!(ghost_run(&[], 0), (0, 0));
+        assert_eq!(ghost_run(&[sprite(0), sprite(0)], 2), (2, 2));
+        assert_eq!(ghost_run(&[sprite(0), ghost(), ghost(), sprite(SPRITE_LIGHT)], 3), (1, 3));
+        assert_eq!(ghost_run(&[sprite(SPRITE_SHADOW), sprite(0), ghost()], 3), (2, 3));
+        assert_eq!(ghost_run(&[ghost(), sprite(SPRITE_LIGHT)], 1), (0, 1));
     }
 
     #[test]

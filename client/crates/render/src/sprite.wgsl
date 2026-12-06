@@ -148,6 +148,17 @@ fn fs_shadow(in: Out) -> @location(0) vec4<f32> {
     return vec4<f32>(masked_texel(in).a);
 }
 
+// Ghosts go into the ghost buffer, which is laid over the frame once (ghost.wgsl): the texel's
+// luminance in the tint's hue, premultiplied. The tint's alpha isn't used: the whole layer's
+// transparency is applied once, so overlapping pieces don't darken each other.
+@fragment
+fn fs_ghost(in: Out) -> @location(0) vec4<f32> {
+    let texel = masked_texel(in);
+    let l = dot(texel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let colour = l * display_tint(in.tint.rgb);
+    return vec4<f32>(colour * texel.a, texel.a);
+}
+
 // The sRGB encoding of a linear colour, per channel: the light buffer holds display values.
 fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
     let lo = x * 12.92;
