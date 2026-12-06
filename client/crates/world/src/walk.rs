@@ -153,6 +153,11 @@ impl WalkPredictor {
         self.prune();
     }
 
+    /// Whether the client's newest input asks to walk.
+    pub fn asking(&self) -> bool {
+        self.inputs.back().is_some_and(|&(_, d)| d.is_some())
+    }
+
     /// Ticks between the client asking and the game acting (measured; 2 until measured).
     pub fn lag(&self) -> u64 {
         if self.lag_obs.is_empty() {

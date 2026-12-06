@@ -147,9 +147,10 @@ pub struct Game {
     /// The blocking prototypes' collision boxes by id, and the (prototype count, database loaded) they
     /// were built for.
     blocking: HashMap<u32, BoxTiles>,
-    blocking_for: (usize, bool),
-    /// Where the walk prediction last showed the character.
-    walk_shown: Option<[f64; 2]>,
+    blocking_for: usize,
+    /// The player's pose this frame: the time it was asked for and the answer (the camera and the
+    /// scene both ask; it is worked out once). Cleared when messages are applied.
+    pose_cache: Option<(f64, Option<Pose>)>,
 }
 
 impl Game {
@@ -202,8 +203,8 @@ impl Game {
             playing: true,
             hovered: None,
             blocking: HashMap::new(),
-            blocking_for: (0, false),
-            walk_shown: None,
+            blocking_for: 0,
+            pose_cache: None,
         })
     }
 
@@ -255,6 +256,7 @@ impl Game {
     /// Applies everything received, and returns the player's position when a new session starts
     /// (so the camera can jump there).
     pub fn update(&mut self, renderer: &mut Renderer) -> Option<DVec2> {
+        self.pose_cache = None;
         let mut jump_to = None;
         for event in self.conn.poll() {
             match event {
@@ -293,9 +295,8 @@ impl Game {
                             self.tracks.clear();
                             self.predicted.clear();
                             self.walk.clear();
-                            self.walk_shown = None;
                             // New prototypes (and ids) may come with the new session.
-                            self.blocking_for = (0, false);
+                            self.blocking_for = 0;
                         }
                         _ => {}
                     }
@@ -507,22 +508,32 @@ impl Game {
     /// the track has a sample, where the world has the character. None without a character.
     /// Without `glide_movers` (offscreen), exactly where the last `me` put it.
     pub fn player_pose(&mut self, ticks: f64) -> Option<Pose> {
-        if self.walk_predicted()
-            && let Some(walker) = self.walker()
-            && let Some(db) = self.graphics.as_ref().and_then(|g| g.db.as_ref())
+        if let Some((t, pose)) = self.pose_cache
+            && t == ticks
         {
-            let key = (self.world.entity_protos.len(), true);
-            if self.blocking_for != key {
+            return pose;
+        }
+        let pose = self.work_out_player_pose(ticks);
+        self.pose_cache = Some((ticks, pose));
+        pose
+    }
+
+    fn work_out_player_pose(&mut self, ticks: f64) -> Option<Pose> {
+        let walker = if self.may_walk_predict() { self.walker() } else { None };
+        if let Some(walker) = walker
+            && let Some(db) = self.graphics.as_ref().and_then(|g| g.db.as_ref())
+            && let Some((_, at)) = self.world.player
+        {
+            // Prototypes come in parts: rebuild when there are more.
+            if self.blocking_for != self.world.entity_protos.len() {
                 self.blocking = blocking_ids(&self.world, &db.collision);
-                self.blocking_for = key;
+                self.blocking_for = self.world.entity_protos.len();
             }
-            let at = self.walk_shown.or(self.world.player.map(|(_, p)| p));
-            if let Some(at) = at {
-                let ground = NearGround::gather(&self.world, &db.collision, &self.blocking, at);
-                if let Some(pose) = self.walk.at(ticks, &walker, &ground) {
-                    self.walk_shown = Some(pose.pos);
-                    return Some(pose);
-                }
+            // Round the game's own position: the replay goes a few tiles from it at most, well inside
+            // the gathered radius.
+            let ground = NearGround::gather(&self.world, &db.collision, &self.blocking, at);
+            if let Some(pose) = self.walk.at(ticks, &walker, &ground) {
+                return Some(pose);
             }
         }
         if self.glide_movers
@@ -564,9 +575,14 @@ impl Game {
         Some(walker_of(c.running_speed, c.collision_box, self.world.run_factor()))
     }
 
+    /// Whether the controlled character may be drawn from the walk prediction (it also needs a walker).
+    fn may_walk_predict(&self) -> bool {
+        self.playing && self.glide_movers && self.world.player_state.vehicle.is_none()
+    }
+
     /// Whether the controlled character is drawn from the walk prediction.
     fn walk_predicted(&self) -> bool {
-        self.playing && self.glide_movers && self.world.player_state.vehicle.is_none() && self.walker().is_some()
+        self.may_walk_predict() && self.walker().is_some()
     }
 
     /// The sprites and boxes the last `scene` built (so they can be taken again after other calls).
@@ -649,12 +665,13 @@ impl Game {
             .collect();
         // The controlled character's look, from its predicted pose. Its prototype is the one it's drawn with.
         let mut player_proto = None;
-        let walk_predicted = self.walk_predicted();
+        // Facing the way the client walks while it asks to walk; else as the game says.
+        let walk_facing = self.walk_predicted() && self.walk.asking();
         let player_look = player_pose.and_then(|pose| {
             let (&proto, _) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
             let state = &self.world.player_state;
             let facing = match state.angle {
-                _ if walk_predicted && pose.speed > 0.0 => pose.orientation,
+                _ if walk_facing => pose.orientation,
                 Some(a) if state.walking => a,
                 _ => self.world.player_dir as f64 / 16.0,
             };
