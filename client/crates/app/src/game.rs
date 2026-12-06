@@ -547,22 +547,16 @@ impl Game {
 
     /// The walk the client asks for from now (clock time `ticks`): the predictor's input. Sends
     /// nothing (the app sends `Command::Walk`).
-    // Nothing calls this until the input is wired in (IW1).
-    #[allow(dead_code)]
     pub fn set_walk(&mut self, ticks: f64, dir: Option<u8>) {
         self.walk.set_input(ticks.floor().max(0.0) as u64, dir);
     }
 
     /// Sends a command to the bridge.
-    // Nothing calls this until the input is wired in (IW1).
-    #[allow(dead_code)]
     pub fn send(&self, c: Command) {
         self.conn.send(c);
     }
 
     /// The static entity under `p` (tiles).
-    // Nothing calls this until the input is wired in (IW1).
-    #[allow(dead_code)]
     pub fn pick(&self, p: [f64; 2]) -> Option<Picked> {
         pick::pick(&self.world, p)
     }

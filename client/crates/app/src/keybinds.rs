@@ -5,7 +5,6 @@
 //!
 //! Keys are winit's physical keys, which are the US positions: on another layout a key can be
 //! named by its label and sit somewhere else. Known limit.
-#![allow(dead_code)] // Wired into the input in the next steps of Phase 3.
 
 use std::collections::HashMap;
 use std::path::Path;

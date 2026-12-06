@@ -6,6 +6,7 @@
 mod belt_sim;
 mod belts;
 mod camera;
+mod control;
 mod game;
 mod graphics;
 mod ground;
@@ -27,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use glam::DVec2;
+use unleashed_protocol::Command;
 use unleashed_render::{Lighting, PresentMode, Renderer};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -35,8 +37,10 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
-use camera::Camera;
+use camera::{Camera, PanKeys};
+use control::Controls;
 use game::{Game, pose_velocity};
+use keybinds::{Control, Input, Keybinds, Mods};
 use stats::{FrameLog, FrameStats};
 
 const USAGE: &str = "\
@@ -52,7 +56,9 @@ Usage: unleashed [options]
   --exit-after SECONDS      Quit cleanly that long after the first frame is drawn (for tests)
   --bridge PORT             The bridge's UDP port (Factorio's --enable-lua-udp; default 34200)
   --offline                 Don't connect to the bridge (test grid only)
-  --factorio PATH           The Factorio install whose graphics to use (default ~/factorio)
+  --factorio PATH           The Factorio install whose graphics to use (default: the running game's, else ~/factorio)
+  --factorio-config PATH    The config.ini to read the keybinds from (default: the running game's)
+  --spectate                Only watch: send no input, free camera (--auto-pan implies it)
   --json                    Ask the bridge for JSON text instead of binary frames (for debugging)
   --offscreen OUT.png       No window: draw one view once it has loaded, write it to OUT.png, exit
                             (for comparing with the game's screenshots; see tools/capture)
@@ -62,9 +68,9 @@ Usage: unleashed [options]
   --daytime D               Draw this time of day (0 noon, 0.5 midnight) instead of the game's
   --help                    Show this
 
-Keys: WASD/arrows pan, drag with left or middle mouse, the screen edges pan (fullscreen),
-      wheel zooms (about the cursor; about the player when following), Home recentres,
-      F follows the player, F11 fullscreen, F10 next present mode, Ctrl+Q quits.";
+Keys: Factorio's own (from the config.ini the running game loaded): move, mine, pick up, rotate,
+      zoom, map view (free camera: move keys pan, drag, screen edges). F11 fullscreen, F10 next
+      present mode, Ctrl+Q quits.";
 
 struct Options {
     list_outputs: bool,
@@ -82,6 +88,10 @@ struct Options {
     offline: bool,
     json: bool,
     factorio: Option<std::path::PathBuf>,
+    /// `--factorio-config`: the `config.ini` to read keybinds from.
+    factorio_config: Option<std::path::PathBuf>,
+    /// `--spectate`: no input is sent and the camera is free.
+    spectate: bool,
     offscreen: Option<std::path::PathBuf>,
     at: DVec2,
     size: (u32, u32),
@@ -104,6 +114,8 @@ fn parse_args() -> Result<Options> {
         offline: false,
         json: false,
         factorio: None,
+        factorio_config: None,
+        spectate: false,
         offscreen: None,
         at: DVec2::ZERO,
         size: (1024, 1024),
@@ -146,6 +158,11 @@ fn parse_args() -> Result<Options> {
                 let Some(v) = args.next() else { bail!("--factorio needs a path") };
                 opts.factorio = Some(v.into());
             }
+            "--factorio-config" => {
+                let Some(v) = args.next() else { bail!("--factorio-config needs a path") };
+                opts.factorio_config = Some(v.into());
+            }
+            "--spectate" => opts.spectate = true,
             "--bridge" => {
                 let Some(v) = args.next() else { bail!("--bridge needs a port") };
                 opts.bridge_port = v.parse()?;
@@ -179,6 +196,7 @@ fn parse_args() -> Result<Options> {
             other => bail!("unknown option {other:?}\n\n{USAGE}"),
         }
     }
+    opts.spectate |= opts.auto_pan_px != 0.0;
     Ok(opts)
 }
 
@@ -236,6 +254,10 @@ struct App {
     game: Option<Game>,
     /// The camera follows the controlled character.
     follow: bool,
+    /// The user's keybinds.
+    keybinds: Keybinds,
+    /// Held input and what was sent for it.
+    controls: Controls,
     error: Option<anyhow::Error>,
 }
 
@@ -260,6 +282,8 @@ impl App {
             last_view: None,
             game: None,
             follow: true,
+            keybinds: Keybinds::parse(""),
+            controls: Controls::default(),
             error: None,
         }
     }
@@ -301,16 +325,40 @@ impl App {
         if let Some(m) = window.current_monitor() {
             log::info!("output {}", describe_monitor(&m));
         }
-        if !self.opts.offline {
-            let graphics = match unleashed_assets::Install::find(self.opts.factorio.clone()) {
-                Ok(install) => Some(graphics::Graphics::new(install)),
+        let running = if self.opts.offline { None } else { unleashed_assets::running::find(self.opts.bridge_port) };
+        let install = if self.opts.offline {
+            None
+        } else {
+            let root = self.opts.factorio.clone().or_else(|| running.as_ref().and_then(|r| r.install_root()));
+            match unleashed_assets::Install::find(root) {
+                Ok(install) => Some(install),
                 Err(e) => {
                     log::warn!("no sprites, drawing boxes: {e:#}");
                     None
                 }
-            };
+            }
+        };
+        let (config, why) = if let Some(p) = &self.opts.factorio_config {
+            (Some(p.clone()), "--factorio-config")
+        } else if let Some(p) = running.as_ref().and_then(|r| r.config.clone()) {
+            (Some(p), "the running game's log")
+        } else if let Some(i) = &install {
+            (Some(i.config_ini()), "the install's config-path.cfg (no running game found)")
+        } else {
+            (None, "")
+        };
+        match config {
+            Some(path) => {
+                log::info!("keybinds from {} ({why})", path.display());
+                self.keybinds = Keybinds::load(&path);
+            }
+            None => log::info!("keybinds: the defaults (no config.ini found)"),
+        }
+        if !self.opts.offline {
+            let graphics = install.map(graphics::Graphics::new);
             let mut game = Game::connect(self.opts.bridge_port, !self.opts.json, graphics)?;
             game.daytime = self.opts.daytime;
+            game.playing = !self.opts.spectate;
             self.game = Some(game);
         }
         self.refresh = vsync_interval(&window, &renderer);
@@ -336,26 +384,94 @@ impl App {
         log::info!("present mode {mode:?}");
     }
 
+    /// Whether the camera is free (the map view, spectating, or no game): it pans by hand and
+    /// does not follow the character.
+    fn free_camera(&self) -> bool {
+        self.opts.spectate || self.controls.map || self.game.is_none()
+    }
+
+    /// Points the camera's pan keys at the held movement keys while the camera is free.
+    fn sync_pan(&mut self) {
+        let c = &self.controls;
+        self.camera.keys = if self.free_camera() {
+            PanKeys { left: c.left, right: c.right, up: c.up, down: c.down }
+        } else {
+            PanKeys::default()
+        };
+    }
+
+    fn mods(&self) -> Mods {
+        Mods { shift: self.modifiers.shift_key(), control: self.modifiers.control_key(), alt: self.modifiers.alt_key() }
+    }
+
     fn key(&mut self, code: KeyCode, pressed: bool, event_loop: &ActiveEventLoop) {
-        let keys = &mut self.camera.keys;
         match code {
-            KeyCode::KeyA | KeyCode::ArrowLeft => keys.left = pressed,
-            KeyCode::KeyD | KeyCode::ArrowRight => keys.right = pressed,
-            KeyCode::KeyW | KeyCode::ArrowUp => keys.up = pressed,
-            KeyCode::KeyS | KeyCode::ArrowDown => keys.down = pressed,
-            KeyCode::Home if pressed => {
-                self.follow = false;
-                self.camera.jump_to(DVec2::ZERO);
-            }
-            KeyCode::KeyF if pressed => {
-                self.follow = !self.follow;
-                self.camera.stop_following();
-                log::info!("follow player: {}", self.follow);
-            }
-            KeyCode::F11 if pressed => self.toggle_fullscreen(),
-            KeyCode::F10 if pressed => self.next_present_mode(),
-            KeyCode::KeyQ if pressed && self.modifiers.control_key() => event_loop.exit(),
+            KeyCode::F11 if pressed => return self.toggle_fullscreen(),
+            KeyCode::F10 if pressed => return self.next_present_mode(),
+            KeyCode::KeyQ if pressed && self.modifiers.control_key() => return event_loop.exit(),
             _ => {}
+        }
+        self.input(Input::Key(code), pressed);
+    }
+
+    /// Acts on a key, mouse button or wheel turn as the user's keybinds say.
+    fn input(&mut self, input: Input, pressed: bool) {
+        let mods = self.mods();
+        let spectate = self.opts.spectate;
+        let kb = &self.keybinds;
+        let c = &mut self.controls;
+        for (control, flag) in [
+            (Control::MoveUp, &mut c.up),
+            (Control::MoveDown, &mut c.down),
+            (Control::MoveLeft, &mut c.left),
+            (Control::MoveRight, &mut c.right),
+        ] {
+            if kb.held(control, input) {
+                *flag = pressed;
+            }
+        }
+        // Mining and picking up are off in the map view, where a click drags the camera.
+        if !spectate && kb.held(Control::Mine, input) {
+            c.mine = pressed && !c.map;
+        }
+        if !spectate && kb.held(Control::PickItems, input) {
+            c.pick = pressed && !c.map;
+        }
+        self.sync_pan();
+        if !pressed {
+            return;
+        }
+        if !spectate && self.keybinds.pressed(Control::ToggleMap, input, mods) {
+            self.controls.map = !self.controls.map;
+            if self.controls.map {
+                self.follow = false;
+                self.camera.stop_following();
+            } else {
+                self.follow = true;
+            }
+            self.controls.mine = false;
+            self.controls.pick = false;
+            self.sync_pan();
+        }
+        if !spectate && !self.controls.map {
+            for (control, reverse) in [(Control::Rotate, false), (Control::ReverseRotate, true)] {
+                if self.keybinds.pressed(control, input, mods)
+                    && let Some(game) = &self.game
+                    && let Some(h) = game.hovered
+                {
+                    game.send(Command::Rotate { target: h.target, reverse });
+                }
+            }
+        }
+        for (control, steps) in [(Control::ZoomIn, 1.0), (Control::ZoomOut, -1.0)] {
+            if self.keybinds.pressed(control, input, mods)
+                && let Some(r) = &self.renderer
+            {
+                let (w, h) = r.size();
+                // Following, zoom about the player (the centre), as the game does.
+                let anchor = if self.follow { DVec2::new(w as f64, h as f64) * 0.5 } else { self.cursor };
+                self.camera.zoom_at(steps, anchor);
+            }
         }
     }
 
@@ -382,10 +498,12 @@ impl App {
 
         let (w, h) = renderer.size();
         let viewport = DVec2::new(w as f64, h as f64);
+        let free = self.opts.spectate || self.controls.map || self.game.is_none();
+        self.follow = !free;
         // Edge scrolling only fullscreen: in a window, the cursor crosses the edges on its way
         // elsewhere.
         self.camera.edge = DVec2::ZERO;
-        if self.cursor_inside && !self.dragging && window.fullscreen().is_some() {
+        if free && self.cursor_inside && !self.dragging && window.fullscreen().is_some() {
             let e = camera::EDGE_SCROLL_PX;
             let axis = |p: f64, size: f64| -> f64 {
                 if p < e {
@@ -397,11 +515,6 @@ impl App {
                 }
             };
             self.camera.edge = DVec2::new(axis(self.cursor.x, viewport.x), axis(self.cursor.y, viewport.y));
-        }
-        if (self.camera.panning() || self.dragging) && self.follow {
-            self.follow = false;
-            self.camera.stop_following();
-            log::info!("follow player: off (moved by hand; F turns it back on)");
         }
         self.camera.update(dt, viewport);
         let half_extent = viewport * 0.5 / self.camera.pixels_per_tile();
@@ -417,8 +530,23 @@ impl App {
                 self.camera.jump_to(p);
             }
             applied = game.oldest_applied.take();
+            let pose = game.player_pose(ticks);
+            if game.playing && game.connected() {
+                let at = self.camera.screen_to_world(self.cursor, viewport);
+                game.hovered = if self.cursor_inside { game.pick(at.into()) } else { None };
+                let me = pose.map_or(at, |p| DVec2::from(p.pos));
+                // The game stands the character while it mines.
+                let mining = self.controls.mine && game.world.player_state.mining.is_some();
+                game.set_walk(ticks, if mining { None } else { self.controls.walk() });
+                let target = game.hovered.map(|h| h.target);
+                for c in self.controls.due(now, target, (at - me).into()) {
+                    game.send(c);
+                }
+            } else {
+                game.hovered = None;
+            }
             if self.follow
-                && let Some(pose) = game.player_pose(ticks)
+                && let Some(pose) = pose
             {
                 self.camera.follow_now(DVec2::from(pose.pos), pose_velocity(&pose), dt);
             }
@@ -511,19 +639,26 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorEntered { .. } => self.cursor_inside = true,
             WindowEvent::CursorLeft { .. } => self.cursor_inside = false,
-            WindowEvent::MouseInput { state, button: MouseButton::Left | MouseButton::Middle, .. } => {
-                self.dragging = state == ElementState::Pressed;
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                if matches!(button, MouseButton::Left | MouseButton::Middle) {
+                    self.dragging = pressed && self.free_camera();
+                }
+                self.input(Input::Mouse(button), pressed);
+            }
+            WindowEvent::Focused(false) => {
+                self.controls.release_all();
+                self.camera.keys = PanKeys::default();
+                self.dragging = false;
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let steps = match delta {
+                let y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y as f64,
                     MouseScrollDelta::PixelDelta(p) => p.y / 50.0,
                 };
-                if let Some(r) = &self.renderer {
-                    let (w, h) = r.size();
-                    // Following, zoom about the player (the centre), as the game does.
-                    let anchor = if self.follow { DVec2::new(w as f64, h as f64) * 0.5 } else { self.cursor };
-                    self.camera.zoom_at(steps, anchor);
+                let input = if y > 0.0 { Input::WheelUp } else { Input::WheelDown };
+                for _ in 0..(y.abs().round() as u32).max(u32::from(y != 0.0)) {
+                    self.input(input, true);
                 }
             }
             WindowEvent::RedrawRequested => {
