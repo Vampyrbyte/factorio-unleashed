@@ -564,7 +564,7 @@ impl Graphics {
         drawn
     }
 
-    /// A cap on the belt under `name` (a splitter, underground or loader): `shape` Start or End, drawn on the
+    /// A cap on the belt under `name` (a splitter or underground): `shape` Start or End, drawn on the
     /// tile behind (Start) or ahead (End) of the lane at `lane` (1/256 tiles), as `shape_belt` places a
     /// transport belt's caps, on `TransportBeltEndings`. With `tint`, it is tinted (and a ghost with `ghost`)
     /// as `place` does.

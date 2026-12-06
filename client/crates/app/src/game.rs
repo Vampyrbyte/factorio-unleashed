@@ -1474,6 +1474,7 @@ impl Game {
                 // A splitter's or underground preview gets the caps its belts would, in the preview's look.
                 if matches!(kind.as_str(), "splitter" | "underground-belt") {
                     self.ghost_belts.add(&kind, x, y, crate::belts::dir4(p.dir));
+                    let first = self.sorted.len();
                     for (lane, shape) in under_caps(&self.ghost_belts, &kind, x, y, p.dir, false) {
                         g.place_under_cap(
                             &p.entity,
@@ -1485,6 +1486,10 @@ impl Game {
                             look.ghost,
                             &mut self.sorted,
                         );
+                    }
+                    // On the preview's layer, as a held belt's caps are, so nothing beside it covers them.
+                    for (key, _) in &mut self.sorted[first..] {
+                        key.1 = RenderLayer::AirObject;
                     }
                 }
                 g.place(&placed, &mut self.sorted);
