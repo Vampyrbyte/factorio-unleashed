@@ -1462,6 +1462,10 @@ impl Game {
                     placed = shaped;
                 }
                 g.place(&placed, &mut self.sorted);
+                // An inserter also shows where it picks up and drops.
+                if kind == "inserter" {
+                    g.place_inserter_marks(&p.entity, x, y, p.dir, &mut self.sorted);
+                }
                 // Where it is blocked, each tile of the footprint gets the game's collision mark.
                 if look.marks {
                     for (sub, tile) in p.blocked.iter().enumerate() {

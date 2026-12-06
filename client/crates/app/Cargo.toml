@@ -17,3 +17,6 @@ glam.workspace = true
 unleashed-protocol = { path = "../protocol" }
 unleashed-world = { path = "../world" }
 unleashed-assets = { path = "../assets" }
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1996,6 +1996,7 @@ dependencies = [
  "image",
  "log",
  "pollster",
+ "serde_json",
  "unleashed-assets",
  "unleashed-protocol",
  "unleashed-render",
