@@ -804,6 +804,10 @@ later. Then fixed on `belt-ends` (captures `belt-ends`, `belt-seams`; to look at
 - `logistics` and `splitters` were already over their baselines on `phase3` (about 0.5 MAE; their
   scores drift that much between runs): not looked into.
 
+**Play test passed (look.py, 2026-12-06):** `play-walk`, `play-water`, `play-hands`, `belt-ends` and
+`belt-seams` all pass (the related entities' boxes are the game's white cursor box, `white-boxes`).
+Next: wave 3 (building).
+
 **To do later (from the user's look.py, 2026-12-06):** the shadow along the shore is too dark
 (`shore` failed). The map key should open a real map view (the map picture, radar coverage,
 zooming back in to the detailed view) instead of a free camera over the detailed view.
