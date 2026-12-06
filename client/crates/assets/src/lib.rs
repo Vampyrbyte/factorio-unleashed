@@ -1,6 +1,7 @@
 //! Game assets: the user's Factorio install, the prototype data dump, and graphics compiled from
 //! it. Wube's files are read from the install at runtime and never copied into this project.
 
+pub mod collision;
 pub mod graphics;
 pub mod install;
 pub mod items;
@@ -19,6 +20,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+pub use collision::CollisionDb;
 pub use graphics::{
     BeltShape, BeltUnder, EntityGraphics, InserterArm, Layer, LayerAnim, LayerKind, RenderLayer, Selector, SpriteRect,
     StructureAnim, resource_stage,
@@ -72,6 +74,8 @@ pub struct GraphicsDb {
     pub night_lut: Option<image::RgbaImage>,
     /// Entity prototypes with no drawable picture found, by type (for coverage reports).
     pub missing: BTreeMap<String, Vec<String>>,
+    /// What blocks a character, and the tiles' walking speeds (see [`collision`]).
+    pub collision: CollisionDb,
 }
 
 /// Prototypes the game places in the world have a selection or collision box.
@@ -85,6 +89,12 @@ impl GraphicsDb {
         let Some(types) = dump.as_object() else { return db };
         db.wire_pictures = WirePictures::from_dump(dump);
         db.daytime_lut = DaytimeLut::from_dump(dump);
+        db.collision = CollisionDb::from_dump(dump);
+        log::info!(
+            "collision: {} blocking entity prototypes, {} blocking tiles",
+            db.collision.blocking.len(),
+            db.collision.blocking_tiles.len()
+        );
         let default_light = dump
             .get("utility-sprites")
             .and_then(|s| s.get("default"))

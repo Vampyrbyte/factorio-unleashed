@@ -1,0 +1,236 @@
+//! Collision data from the prototype dump: the character's running speed and collision box, which
+//! entity prototypes and tiles block it, and the tiles' walking speed modifiers.
+//!
+//! A prototype's collision layers are its own `collision_mask`, else its type's default from
+//! `utility-constants`. Only the `character` prototype the game plays is named; everything else
+//! is found by type and layer, so mods work as vanilla does.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::Value;
+
+use crate::graphics::num;
+
+/// A box relative to the entity's position, tiles: [[x1, y1], [x2, y2]].
+pub type BoxTiles = [[f64; 2]; 2];
+
+/// The box a character uses when the dump gives none.
+const DEFAULT_BOX: BoxTiles = [[-0.2, -0.2], [0.2, 0.2]];
+
+/// The walking speed a character uses when the dump gives none, in tiles per tick.
+const DEFAULT_RUNNING_SPEED: f64 = 0.15;
+
+/// A character prototype's motion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterMotion {
+    /// Running speed, in tiles per tick, before any multipliers.
+    pub running_speed: f64,
+    /// The character's collision box, relative to its position.
+    pub collision_box: BoxTiles,
+}
+
+/// What blocks a character and how fast it walks on tiles, read from the dump.
+#[derive(Debug, Clone, Default)]
+pub struct CollisionDb {
+    /// Character prototypes, by name.
+    pub characters: HashMap<String, CharacterMotion>,
+    /// Entity prototypes that block a character, by name: their north-facing collision box.
+    pub blocking: HashMap<String, BoxTiles>,
+    /// Tiles a character can't walk on, by name.
+    pub blocking_tiles: HashSet<String>,
+    /// Tiles' walking speed modifiers other than 1, by name.
+    pub tile_speed: HashMap<String, f64>,
+}
+
+/// The names of the collision layers a mask turns on (`layers` entries that are `true`).
+fn layers(mask: &Value) -> HashSet<String> {
+    mask.get("layers")
+        .and_then(Value::as_object)
+        .map(|l| l.iter().filter(|(_, on)| on.as_bool() == Some(true)).map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// The collision layers of a prototype of `type_name`: its own mask, else its type's default.
+fn entity_mask(dump: &Value, type_name: &str, proto: &Value) -> HashSet<String> {
+    if let Some(mask) = proto.get("collision_mask") {
+        return layers(mask);
+    }
+    dump.get("utility-constants")
+        .and_then(|u| u.get("default"))
+        .and_then(|d| d.get("default_collision_masks"))
+        .and_then(|m| m.get(type_name))
+        .map(layers)
+        .unwrap_or_default()
+}
+
+/// A `[[x1, y1], [x2, y2]]` box from the dump. None when the value isn't one.
+fn box_of(v: &Value) -> Option<BoxTiles> {
+    let point = |p: &Value| -> Option<[f64; 2]> {
+        let p = p.as_array()?;
+        Some([p.first()?.as_f64()?, p.get(1)?.as_f64()?])
+    };
+    let corners = v.as_array()?;
+    if corners.len() != 2 {
+        return None;
+    }
+    Some([point(&corners[0])?, point(&corners[1])?])
+}
+
+impl CollisionDb {
+    /// Reads the characters, the blocking entity prototypes, the blocking tiles and the tiles'
+    /// walking speed modifiers from the data dump.
+    pub fn from_dump(dump: &Value) -> Self {
+        let mut db = Self::default();
+        let character = dump.get("character").and_then(|c| c.get("character")).unwrap_or(&Value::Null);
+        let character_layers = entity_mask(dump, "character", character);
+
+        if let Some(chars) = dump.get("character").and_then(Value::as_object) {
+            for (name, proto) in chars {
+                let motion = CharacterMotion {
+                    running_speed: num(proto, "running_speed").unwrap_or(DEFAULT_RUNNING_SPEED),
+                    collision_box: proto.get("collision_box").and_then(box_of).unwrap_or(DEFAULT_BOX),
+                };
+                db.characters.insert(name.clone(), motion);
+            }
+        }
+
+        let Some(types) = dump.as_object() else { return db };
+        for (type_name, protos) in types {
+            // Cliffs' boxes depend on their orientation, which isn't sent yet.
+            if matches!(type_name.as_str(), "character" | "cliff" | "tile") {
+                continue;
+            }
+            let Some(protos) = protos.as_object() else { continue };
+            for (name, proto) in protos {
+                let Some(b) = proto.get("collision_box").and_then(box_of) else { continue };
+                if b[1][0] - b[0][0] == 0.0 || b[1][1] - b[0][1] == 0.0 {
+                    continue;
+                }
+                if !entity_mask(dump, type_name, proto).is_disjoint(&character_layers) {
+                    db.blocking.insert(name.clone(), b);
+                }
+            }
+        }
+
+        if let Some(tiles) = types.get("tile").and_then(Value::as_object) {
+            for (name, proto) in tiles {
+                let mask = proto.get("collision_mask").map(layers).unwrap_or_default();
+                if !mask.is_disjoint(&character_layers) {
+                    db.blocking_tiles.insert(name.clone());
+                }
+                if let Some(m) = num(proto, "walking_speed_modifier")
+                    && m != 1.0
+                {
+                    db.tile_speed.insert(name.clone(), m);
+                }
+            }
+        }
+        db
+    }
+
+    /// The collision box of a blocking entity turned to 16-way direction `dir`. Only the
+    /// quarter it faces matters: north, east, south or west.
+    pub fn turned(b: BoxTiles, dir: u8) -> BoxTiles {
+        let quarters = ((dir as u32 + 2) % 16) / 4;
+        let mut b = b;
+        for _ in 0..quarters {
+            let [[x1, y1], [x2, y2]] = b;
+            b = [[-y2, x1], [-y1, x2]];
+        }
+        b
+    }
+
+    /// The tile's walking speed modifier (1 when not listed).
+    pub fn tile_speed(&self, tile: &str) -> f64 {
+        self.tile_speed.get(tile).copied().unwrap_or(1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A small dump: a character, default masks for a few types, and some entities and tiles.
+    fn fixture() -> Value {
+        json!({
+            "utility-constants": {"default": {"default_collision_masks": {
+                "character": {"layers": {"player": true, "train": true, "is_object": true}},
+                "container": {"layers": {"object": true, "player": true}},
+                "transport-belt": {"layers": {"floor": true, "transport_belt": true}},
+                "resource": {"layers": {"resource": true}}
+            }}},
+            "character": {"character": {
+                "running_speed": 0.15,
+                "collision_box": [[-0.2, -0.2], [0.2, 0.2]]
+            }},
+            "container": {"wooden-chest": {"collision_box": [[-0.35, -0.35], [0.35, 0.35]]}},
+            "transport-belt": {"transport-belt": {"collision_box": [[-0.4, -0.4], [0.4, 0.4]]}},
+            "resource": {"iron-ore": {"collision_box": [[-0.1, -0.1], [0.1, 0.1]]}},
+            "simple-entity": {"rock": {
+                "collision_mask": {"layers": {"player": true}},
+                "collision_box": [[-1.5, -1.1], [1.5, 1.1]]
+            }},
+            "cliff": {"cliff": {"collision_box": [[-1.0, -1.0], [1.0, 1.0]]}},
+            "tile": {
+                "water": {"collision_mask": {"layers": {"player": true, "water_tile": true}}},
+                "grass-1": {"collision_mask": {"layers": {"ground_tile": true}}},
+                "concrete": {
+                    "collision_mask": {"layers": {"ground_tile": true}},
+                    "walking_speed_modifier": 1.4
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn blocking_entities_are_the_ones_sharing_a_layer() {
+        let db = CollisionDb::from_dump(&fixture());
+        let mut names: Vec<&str> = db.blocking.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["rock", "wooden-chest"]);
+        assert_eq!(db.blocking["rock"], [[-1.5, -1.1], [1.5, 1.1]]);
+    }
+
+    #[test]
+    fn blocking_tiles_and_speeds() {
+        let db = CollisionDb::from_dump(&fixture());
+        assert_eq!(db.blocking_tiles, HashSet::from(["water".to_string()]));
+        assert_eq!(db.tile_speed("concrete"), 1.4);
+        assert_eq!(db.tile_speed("grass-1"), 1.0);
+    }
+
+    #[test]
+    fn character_motion() {
+        let db = CollisionDb::from_dump(&fixture());
+        assert_eq!(
+            db.characters["character"],
+            CharacterMotion { running_speed: 0.15, collision_box: [[-0.2, -0.2], [0.2, 0.2]] }
+        );
+    }
+
+    #[test]
+    fn zero_sized_boxes_do_not_block() {
+        let mut dump = fixture();
+        dump["container"]["flat"] = json!({"collision_box": [[-0.5, 0.0], [0.5, 0.0]]});
+        let db = CollisionDb::from_dump(&dump);
+        assert!(!db.blocking.contains_key("flat"));
+    }
+
+    #[test]
+    fn turning_a_box() {
+        let rock = [[-1.5, -1.1], [1.5, 1.1]];
+        assert_eq!(CollisionDb::turned(rock, 4), [[-1.1, -1.5], [1.1, 1.5]]);
+        assert_eq!(CollisionDb::turned(rock, 8), rock);
+        assert_eq!(CollisionDb::turned([[-1.0, -2.0], [0.0, 1.0]], 4), [[-1.0, -1.0], [2.0, 0.0]]);
+        assert_eq!(CollisionDb::turned(rock, 0), rock);
+    }
+
+    #[test]
+    fn layers_keep_only_true_entries() {
+        let mask = json!({"layers": {"player": true, "water_tile": false}});
+        assert_eq!(layers(&mask), HashSet::from(["player".to_string()]));
+        assert!(layers(&json!({})).is_empty());
+    }
+}
