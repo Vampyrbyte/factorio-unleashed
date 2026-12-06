@@ -549,3 +549,349 @@ Acceptance (unit tests in `walk.rs`, with a test `Ground` holding a list of `Rec
   differs from the raw replay by less than 0.01 tile (the offset has decayed by `exp(-20/4)`).
   (That push also measures a lag of 4: walking asked at clock 100, seen at game tick 104.)
 - A correction larger than `SNAP` (push a position 5 tiles away) is shown at once.
+
+# Wave 2
+
+Wave 1 is merged into `phase3` (51e0a9e): `keybinds.rs` (app), `running.rs` and `collision.rs`
+(assets, `GraphicsDb::collision`), `world::walk`, the play commands and `World::char_info` /
+`run_factor` / `PlayerState::mining_at`.
+
+**Order:** 2a: CB1 and GR1 in parallel (different files). 2b: GW1 (game.rs), after both. 2c: IW1
+(main.rs and the new control.rs), after GW1. Then tester, look.py.
+
+**Decided here:**
+- The ground the predictor walks on is built each frame from the static entities (chunk records)
+  and tiles within 24 tiles of the character; movers (biters, cars) are not obstacles (the game
+  corrects).
+- The entity under the cursor: of the static entities whose selection box (turned by their
+  direction) holds the cursor, a non-resource before a resource, then the smallest box. Movers
+  aren't picked yet.
+- The cursor box is the game's own (`utility-sprites.cursor_box.regular`), drawn over everything
+  in the object pass. (At night it is lit like the world: a known difference for now.)
+- When the client controls the character (not `--spectate`, not in a vehicle, the collision data
+  loaded), the character is drawn from `WalkPredictor`; otherwise from Phase 2's `Predicted` as now.
+
+## CB1: The cursor box
+
+Goal: the graphics can draw Factorio's cursor box (the four corner brackets) round a rectangle.
+
+Context: the dump's `utility-sprites.default.cursor_box.regular` is a list:
+```
+{"sprite": {filename: "__core__/graphics/cursor-boxes-32x32.png", width 64, height 64, scale 0.5, x 0, y 0, shift [0,0]}, "is_whole_box": true, "side_length": 1, "side_height": 1}
+{"sprite": {"filename": "__core__/graphics/cursor-boxes.png", ..., "x": 256, "y": 0, "shift": [0.46875, 0.46875]}, "max_side_length": 0.4}
+{"sprite": {..., "x": 192, "shift": [0.5, 0.5]}, "max_side_length": 0.7}
+{"sprite": {..., "x": 128, "shift": [0.5, 0.5]}, "max_side_length": 1.05}
+{"sprite": {..., "x": 64,  "shift": [0.5, 0.5]}, "max_side_length": 3.5}
+{"sprite": {..., "x": 0,   "shift": [0.5, 0.5]}, "max_side_length": 4}
+```
+Each non-whole sprite is the box's **top-left corner** bracket (its pixels are in the frame's top
+left; the shift puts the frame's top-left corner on the anchor point). `client/crates/assets/src/
+graphics.rs` (`single_layer`, `Layer`: `rect`, `scale`, `shift`, `size_tiles()`),
+`client/crates/assets/src/lib.rs` (`GraphicsDb`, `from_dump`: how `wire_pictures` / `daytime_lut`
+are read from `utility-sprites`), `client/crates/app/src/graphics.rs` (`push_layer(rect, centre,
+size, rotation, tint, key, out)`: rotation in radians, clockwise on screen, about the centre;
+`place_wires` as an example; `SortKey`).
+
+Files: `client/crates/assets/src/cursor.rs` (new), `client/crates/assets/src/lib.rs` (`pub mod
+cursor;`, a `pub cursor_box: Option<cursor::CursorBox>` on `GraphicsDb`, filled in `from_dump`),
+`client/crates/app/src/graphics.rs` (`place_cursor_box`).
+
+Interfaces:
+```rust
+// assets/src/cursor.rs
+#[derive(Debug, Clone)]
+pub struct CursorBox {
+    /// The picture for a box of exactly one tile (`is_whole_box`), centred on it.
+    pub whole: Option<Layer>,
+    /// The top-left corner brackets, by the largest box side they are for, smallest first.
+    pub corners: Vec<(f32, Layer)>,
+}
+impl CursorBox {
+    /// From `utility-sprites.default.cursor_box.regular`; None when absent or with no corners.
+    pub fn from_dump(dump: &Value) -> Option<Self>;
+    /// The corner for a box whose shorter side is `side` tiles: the first with `max >= side`, else
+    /// the last.
+    pub fn corner_for(&self, side: f64) -> &Layer;
+}
+/// Where the corner sprite goes for each corner of the box `[x1, y1, x2, y2]` (tiles): (centre,
+/// rotation in radians clockwise), top-left, top-right, bottom-right, bottom-left. The top-left
+/// one is the corner point plus `shift`; each next one turns `shift` a quarter clockwise
+/// (`[sx, sy] -> [-sy, sx]`) about its own corner point, with rotation `k * PI / 2`.
+pub fn corner_places(b: [f64; 4], shift: [f32; 2]) -> [((f64, f64), f32); 4];
+
+// app/src/graphics.rs, Graphics:
+/// Adds the cursor box round `b` (`[x1, y1, x2, y2]`, tiles): the whole-box picture when `b` is
+/// within 0.01 of one tile both ways, else the four corners from `corner_places`. Sort key
+/// `(2, RenderLayer::AirObject, i64::MAX, i64::MAX, i)` (over everything in the object pass).
+/// Nothing when the database has no cursor box.
+pub fn place_cursor_box(&mut self, b: [f64; 4], out: &mut Vec<(SortKey, SpriteInstance)>);
+```
+
+Steps:
+1. `from_dump`: each entry's `sprite` through `single_layer`; `is_whole_box: true` -> `whole`; else
+   with a numeric `max_side_length` -> `corners`; sort corners by max.
+2. `corner_places`: the corner points `[x1,y1]`, `[x2,y1]`, `[x2,y2]`, `[x1,y2]`; shift `s0 =
+   shift`, `s1 = [-s0[1], s0[0]]`, `s2 = [-s1[1], s1[0]]`, `s3 = [-s2[1], s2[0]]`; centre k = point k
+   + s_k; rotation `k * FRAC_PI_2`.
+3. `place_cursor_box`: side = min(width, height); for the whole box, centre = the box's centre +
+   its shift; size = `layer.size_tiles()`; tint `layer.tint`. Corners: `corner_for(side)`, size its
+   `size_tiles()`, at `corner_places(b, layer.shift)`.
+
+Out of scope: picking what to box (GR1), calling it (GW1), other cursor kinds (`not_allowed`...).
+
+Acceptance (unit tests in `cursor.rs`):
+- `corner_places([0.0, 0.0, 2.0, 1.0], [0.5, 0.5])` == `[((0.5, 0.5), 0.0), ((1.5, 0.5), PI/2),
+  ((1.5, 0.5), PI), ((0.5, 0.5), 3PI/2)]` (to 1e-6; with a 2x1 box the right corners' centres
+  come out at x 2-0.5).
+- `from_dump` of a JSON copy of the six entries above: `whole` Some, 5 corners, `corner_for(0.3)`
+  is the x 256 one, `corner_for(0.7)` the x 192 one, `corner_for(2.0)` the x 64 one, `corner_for(9.0)`
+  the x 0 one (the last).
+- `from_dump(&json!({}))` is None.
+
+## GR1: The ground under the character, and what is under the cursor
+
+Goal: `ground.rs` gives `world::walk` the obstacles and tile speeds near the character, and
+`pick.rs` finds the static entity under a point.
+
+Context: `client/crates/world/src/walk.rs` (`Ground`, `Rect`), `client/crates/assets/src/
+collision.rs` (`CollisionDb`: `blocking`, `blocking_tiles`, `tile_speed`, `turned`),
+`client/crates/world/src/lib.rs` (`World::chunks`, `Chunk::entities`, `Entity` (x, y in 1/256 tile,
+`dir` 16-way, `unit`, `proto`), `entity_protos` (`EntityProto { name, kind, selection: [x1,y1,x2,y2]
+north-facing }`), `tile_protos`, `tile_at(x, y)`, `CHUNK_SIZE`), `client/crates/protocol/src/lib.rs`
+(`Target`).
+
+Files: `client/crates/app/src/ground.rs` (new), `client/crates/app/src/pick.rs` (new),
+`client/crates/app/src/main.rs` (only `mod ground; mod pick;`).
+
+Interfaces:
+```rust
+// app/src/ground.rs
+/// What blocks the character near one point, gathered once a frame.
+pub struct NearGround<'a> {
+    world: &'a World,
+    db: &'a CollisionDb,
+    rects: Vec<Rect>,
+}
+/// How far round the character obstacles are gathered (tiles).
+pub const GROUND_RADIUS: f64 = 24.0;
+impl<'a> NearGround<'a> {
+    /// The blocking static entities whose turned collision box is within `GROUND_RADIUS` of `at`.
+    pub fn gather(world: &'a World, db: &'a CollisionDb, at: [f64; 2]) -> Self;
+}
+impl Ground for NearGround<'_> { ... }
+
+// app/src/pick.rs
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Picked {
+    pub target: Target,
+    /// Its selection box in the world, `[x1, y1, x2, y2]` tiles.
+    pub sel: [f64; 4],
+}
+/// The static entity under `p` (tiles), if any (see Steps).
+pub fn pick(world: &World, p: [f64; 2]) -> Option<Picked>;
+/// A north-facing box `[x1, y1, x2, y2]` turned to 16-way `dir` (the nearest quarter, as
+/// `CollisionDb::turned`).
+pub fn turn_box(b: [f64; 4], dir: u8) -> [f64; 4];
+```
+
+Steps:
+1. `gather`: for chunks `(cx, cy)` from `floor((at - R) / CHUNK_SIZE)` to `floor((at + R) /
+   CHUNK_SIZE)`, each entity whose prototype's name is in `db.blocking`: box =
+   `CollisionDb::turned(b, e.dir)` offset by the entity's position (`x / 256`, `y / 256`); keep it if
+   it overlaps the square `at ± R`. 
+2. `blocked(r)`: any gathered rect `overlaps(r)`; else any tile overlapped by `r` (tile columns
+   `floor(r.min.x) ..= ceil(r.max.x) - 1`, rows likewise) whose `tile_at` id names (via
+   `tile_protos`) a tile in `db.blocking_tiles`. Unknown tiles (no chunk yet) don't block.
+3. `speed_modifier(pos)`: the tile at `pos`'s `db.tile_speed(name)`, 1.0 when unknown.
+4. `turn_box`: as `CollisionDb::turned` on `[[x1,y1],[x2,y2]]`.
+5. `pick`: chunks round `p` (the one holding it and its 8 neighbours); for each entity with a
+   prototype, its `turn_box(selection, dir)` offset by its position; those with `x1 <= p.x <= x2`
+   and `y1 <= p.y <= y2`. Best: a prototype of kind other than `"resource"` before a resource;
+   then the smaller area; then the lower unit number. `Target { unit, proto, x, y }` from the entity.
+
+Out of scope: movers (not obstacles, not picked), cliffs, calling these (GW1).
+
+Acceptance (unit tests, with a `World` built in the test: one chunk (0,0) of 32x32 tiles all
+grass (id 1) except tile (5, 5) water (id 2); tile protos 1 `grass-1`, 2 `water`, 3 `concrete`;
+entity protos 10 `wooden-chest` (kind container, selection [-0.5,-0.5,0.5,0.5]), 11 `iron-ore`
+(kind resource, selection [-0.5,-0.5,0.5,0.5]), 12 `furnace` (kind furnace, selection
+[-1,-1,1,1]), 13 `transport-belt` (selection [-0.5,-0.5,0.5,0.5]); a `CollisionDb` with
+`blocking` {wooden-chest: [[-0.35,-0.35],[0.35,0.35]], furnace: [[-0.9,-0.9],[0.9,0.9]], rock:
+[[-1.5,-1.0],[1.5,1.0]]}, `blocking_tiles` {water}, `tile_speed` {concrete: 1.4}):
+- A chest at (2.5, 2.5): `blocked(Rect{min:[2.0,2.0],max:[2.3,2.3]})` true; at `[1.0,1.0]-[1.5,1.5]`
+  false. A belt at (8.5, 8.5) blocks nothing.
+- `blocked` of a rect over tile (5, 5) (`[5.2,5.2]-[5.4,5.4]`) true; `[4.0,4.0]-[5.0,5.0]` (touching
+  the water tile's corner only) false.
+- A rock entity (proto 14 `rock`, selection [-1.5,-1,1.5,1]) at (10, 10) facing east (dir 4):
+  its gathered rect is `[9.0, 8.5]-[11.0, 11.5]`.
+- A chest at (40.5, 2.5) (chunk (1,0), 38 tiles from `at` (2.5,2.5)) isn't gathered (outside R).
+- `speed_modifier` on a concrete tile 1.4, on grass 1.0, off the map 1.0.
+- `pick`: a chest at (3.5, 3.5) over iron ore at (3.5, 3.5): `pick([3.6, 3.4])` is the chest; ore
+  alone at (6.5, 6.5): `pick([6.5, 6.5])` is the ore with `sel` `[6.0, 6.0, 7.0, 7.0]`; a furnace
+  at (12.0, 12.0) and a chest at (12.5, 12.5): `pick([12.6, 12.6])` is the chest (smaller);
+  `pick([20.0, 20.0])` None.
+- `turn_box([-1.0, -2.0, 0.0, 1.0], 4)` == `[-1.0, -1.0, 2.0, 0.0]`.
+
+## GW1: The game plays: the predicted character, the cursor, the commands
+
+Goal: `Game` predicts the controlled character with `WalkPredictor` on the `NearGround`, finds and
+boxes the entity under the cursor, and passes play commands to the bridge.
+
+Context: `client/crates/app/src/game.rs` (`Game`, `connect`, `update`'s `ServerMsg::Me` and
+`Welcome`/`Surface` arms where `predicted` is pushed and cleared, `player_pose`, `scene`: where the
+player's look is made and where `self.sorted` is filled and sorted), `ground.rs`, `pick.rs` (GR1),
+`graphics.rs` `place_cursor_box` (CB1), `client/crates/world/src/walk.rs`, `World::run_factor`,
+`GraphicsDb::collision` (`characters`).
+
+Files: `client/crates/app/src/game.rs`.
+
+Interfaces:
+```rust
+// Game gets:
+/// The controlled character predicted from the client's own input (see `world::walk`).
+walk: WalkPredictor,
+/// The client plays (sends input and predicts): false for `--spectate` and offscreen.
+pub playing: bool,
+/// The entity the cursor is on, boxed in the scene (set by the app each frame).
+pub hovered: Option<Picked>,
+impl Game {
+    /// The walk the client asks for from now (clock time `ticks`): the predictor's input. Sends
+    /// nothing (the app sends `Command::Walk`).
+    pub fn set_walk(&mut self, ticks: f64, dir: Option<u8>);
+    /// Sends a command to the bridge.
+    pub fn send(&self, c: Command);
+    /// The static entity under `p` (tiles).
+    pub fn pick(&self, p: [f64; 2]) -> Option<Picked>;
+    /// Whether the controlled character is drawn from the walk prediction.
+    fn walk_predicted(&self) -> bool;
+}
+```
+
+Steps:
+1. `connect`: `walk: Default::default()`, `playing: true`, `hovered: None`. The offscreen path
+   (`offscreen.rs`) sets `playing = false` where it sets `glide_movers = false`.
+2. `update`: in the `Me` arm, also `self.walk.push(tick, pos, walking)` (same values as
+   `predicted`); `Welcome`/`Surface` also `self.walk.clear()`.
+3. `fn walker(&self) -> Option<Walker>`: the graphics db's `collision.characters` entry for the
+   name of the first `entity_protos` of kind `"character"` (as `scene` picks the player's
+   prototype); `Walker { speed: running_speed * self.world.run_factor(), collision_box }`. None
+   without graphics, db or entry.
+4. `walk_predicted`: `playing && glide_movers && world.player_state.vehicle.is_none() &&
+   walker().is_some()`.
+5. `player_pose(ticks)`: when `walk_predicted()`, gather `NearGround` at the last shown position
+   (else the world's player position) and return `self.walk.at(ticks, &walker, &ground)`, falling
+   back to the current path when it returns None. Otherwise as now. (`walk` borrows `self.walk`
+   mutably while the ground borrows `self.world` and the db: split the borrows by taking the
+   fields directly.)
+6. While `walk_predicted()`, the player's facing in `scene` comes from the pose's orientation
+   when walking (`pose.speed > 0`), else as now.
+7. `set_walk`: `self.walk.set_input(ticks.floor().max(0.0) as u64, dir)`.
+8. `scene`: after the entities, when `hovered` is Some and graphics exist,
+   `place_cursor_box(h.sel, &mut self.sorted)` (before the sort).
+9. `pick`: `pick::pick(&self.world, p)`. `send`: `self.conn.send(c)`.
+
+Out of scope: input handling (IW1), vehicles (they keep Phase 2's path).
+
+Acceptance: `cargo test --workspace` (existing tests pass; add one: a `Game`-free test isn't
+possible for `player_pose`, so test `walker`'s arithmetic as a free fn `fn walker_of(running_speed,
+collision_box, run_factor) -> Walker` with 0.15, the box, 1.3 -> speed 0.195). Clippy, fmt clean.
+`cargo run --release -- --offline --exit-after 2` still runs (no bridge needed).
+
+## IW1: Input: walking, mining, picking up, rotating, the map view
+
+Goal: the client plays: the user's keybinds walk the character, mine and rotate what's under the
+cursor, pick up items, zoom, and switch to the map view (free camera), with the commands sent to
+the bridge as Factorio sends its input.
+
+Context: `client/crates/app/src/main.rs` (`App`, `init`, `key`, `redraw`, `window_event`; the camera's
+keys, drag, edge scroll, follow), `keybinds.rs` (`Keybinds::load`, `held`, `pressed`, `Control`,
+`Input`, `Mods`), `client/crates/assets/src/running.rs` (`find`, `install_root`),
+`client/crates/assets/src/install.rs` (`Install::find`, `config_ini`), `game.rs` (GW1's `set_walk`,
+`send`, `pick`, `hovered`, `playing`, `player_pose`, `world.player_state.mining`), `camera.rs`
+(`screen_to_world`, `keys`), the protocol's `Command` and `Target`.
+
+Files: `client/crates/app/src/control.rs` (new), `client/crates/app/src/main.rs`.
+
+Interfaces:
+```rust
+// app/src/control.rs
+/// How often held input is repeated to the bridge (it drops a walk 0.5 s after the last).
+pub const REPEAT: Duration = Duration::from_millis(150);
+/// The 16-way direction of the held movement keys (None: none, or they cancel out).
+pub fn walk_dir(up: bool, down: bool, left: bool, right: bool) -> Option<u8>;
+/// Held input, and what was last sent for it.
+#[derive(Default)]
+pub struct Controls {
+    pub up: bool, pub down: bool, pub left: bool, pub right: bool,
+    pub mine: bool, pub pick: bool,
+    /// The map view: the movement keys pan the camera, the character stands.
+    pub map: bool,
+    sent_walk: Option<(Option<u8>, Instant)>,
+    sent_mine: Option<(Option<Target>, Instant)>,
+    sent_pick: Option<Instant>,
+}
+impl Controls {
+    /// The walk to ask for now: the held direction, None in the map view.
+    pub fn walk(&self) -> Option<u8>;
+    /// The commands due at `now` given the walk, the hovered target and the cursor's offset from the
+    /// character, updating what was sent (see Steps).
+    pub fn due(&mut self, now: Instant, target: Option<Target>, offset: [f64; 2]) -> Vec<Command>;
+}
+```
+
+Steps:
+1. `walk_dir`: dx = right - left, dy = down - up (each -1, 0, 1); (0, 0) None; else the 16-way
+   direction of that vector: (0,-1) 0, (1,-1) 2, (1,0) 4, (1,1) 6, (0,1) 8, (-1,1) 10, (-1,0) 12,
+   (-1,-1) 14.
+2. `due`:
+   - Walk: `w = self.walk()`. If `w` differs from the last sent walk's dir (or nothing sent yet and
+     `w` is Some), send `Walk { dir: w }` now. Else if `w` is Some and `REPEAT` has passed since
+     the last send, send it again. (A None is sent once, on the change.)
+   - Mine: while `mine`: send `Mine { target, offset }` when the target differs from the last
+     sent or `REPEAT` has passed; on release (mine false, something sent) send `MineStop` once and
+     forget.
+   - Pick: while `pick`: `Pickup` every `REPEAT` (at once on press); on release `PickupStop` once.
+3. `main.rs`, `Options`: `--spectate` (no input sent, the map view always; `--auto-pan` implies it)
+   and `--factorio-config PATH` (the `config.ini` to read keybinds from). Add both to `USAGE`, and
+   replace USAGE's "Keys:" text: "Keys: Factorio's own (from the config.ini the running game
+   loaded): move, mine, pick up, rotate, zoom, map view (free camera: move keys pan, drag, screen
+   edges). F11 fullscreen, F10 next present mode, Ctrl+Q quits."
+4. `init`: `let running = unleashed_assets::running::find(self.opts.bridge_port)` (not offline).
+   The install: `--factorio` if given, else `running.install_root()`, else `Install::find(None)`
+   as now. Keybinds: `--factorio-config`, else `running.config`, else `install.config_ini()`;
+   `Keybinds::load(path)`; keep them on `App`. Log which config was used and why.
+5. Input events: keys -> `Input::Key(code)`, mouse buttons -> `Input::Mouse(button)`, wheel (each
+   line step) -> `WheelUp` / `WheelDown`; mods from `self.modifiers` (`shift_key()`,
+   `control_key()`, `alt_key()`). For each input: held controls (`held`): MoveUp/Down/Left/Right
+   set `controls.up` etc. (and in the map view `camera.keys` the same way), Mine sets `mine`,
+   PickItems sets `pick`, on press and release. Pressed controls (`pressed`, on press only):
+   ToggleMap flips `map` (leaving it: follow the character again; entering: stop following),
+   Rotate / ReverseRotate send `Rotate { target, reverse }` for the hovered entity (none: nothing),
+   ZoomIn / ZoomOut zoom one step (`zoom_at(+1/-1, anchor)` as the wheel did). The old hard-coded
+   WASD, Home and F follow-toggle go; F11, F10 and Ctrl+Q stay. With `--spectate`, ignore the
+   held/pressed play controls except the move keys (pan) and zoom.
+6. Drag panning (left or middle button) and edge scrolling only in the map view (or spectating).
+   Outside the map view the camera always follows the character (`follow` true).
+7. `redraw`, before `game.scene`: when playing (not spectating, connected):
+   - cursor world position = `camera.screen_to_world(cursor, viewport)`; `game.hovered =
+     game.pick(pos)` (None when the cursor is outside the window).
+   - The character's shown position = `game.player_pose(ticks)`'s pos; `offset` = cursor - that.
+   - The walk asked for: `controls.walk()`, but None while mining (`controls.mine` held and the
+     world says `player_state.mining` is Some: the game stands the character while it mines).
+     `game.set_walk(ticks, that)`.
+   - Send each of `controls.due(now, game.hovered.map(|h| h.target), offset)` with `game.send`.
+   When spectating, `game.playing = false` and nothing is sent.
+8. Window focus lost (`WindowEvent::Focused(false)`): clear every held flag in `controls` and
+   `camera.keys` (so a key released elsewhere doesn't keep walking).
+
+Out of scope: building, the quickbar, vehicles' driving keys, shooting, the map chart.
+
+Acceptance (unit tests in `control.rs`):
+- `walk_dir(true, false, false, false)` 0; `(true,false,false,true)` 2; `(false,true,true,false)`
+  10; `(true,true,false,false)` None; `(false,false,true,false)` 12.
+- `due` with up held at t0: [Walk{Some(0)}]; at t0+100 ms: []; at t0+160 ms: [Walk{Some(0)}];
+  released at t0+200 ms: [Walk{None}]; at t0+400 ms: [].
+- In the map view with up held: `walk()` None, and `due` sends Walk{None} once if a walk was sent.
+- Mine held with target A at t0: [Mine{A}]; target B at t0+50 ms: [Mine{B}]; released: [MineStop];
+  then []. Pick held: [Pickup] at once, again after 150 ms, [PickupStop] on release.
+Then `cargo run --release -- --offline --exit-after 2` and `--spectate --offline --exit-after 2` run.
