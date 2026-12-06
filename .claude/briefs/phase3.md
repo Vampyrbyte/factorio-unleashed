@@ -2180,11 +2180,16 @@ Steps:
    `Stay` at `e.hand` (a resting hand doesn't set off by itself); otherwise as now.
 4. `insert_leg`: a leg of kind 1 or 2 never replaces a set-off leg with the same start (events of
    one tick may arrive in any order). Keep that in `Leg` (e.g. `set_off: bool`).
+   A set-off may arrive late, tick in the past (the bridge back-dates a collect's end by up to half
+   a swing): it goes in by its tick like any leg, and the `Stay` legs from kind 3/4 events after it
+   (later ticks, sent earlier) must not hold the hand: a `Stay` from kind 3/4 that starts after a
+   set-off leg and before that leg ends is dropped.
 5. Kind 7 is added to the kinds `apply` accepts; `Event::kind`'s doc lists it.
 
 Acceptance (tests in inserters.rs): with set-offs on: picks at 100 (a 1), 102 (a 2), 104 (a 3) at
 the pickup, then set-off at 104 (c 1): the hand stays at the pickup until 104 and then swings to the
 drop (its position at 103 is the pickup, at 104 + the leg's ticks the drop); a set-off applied before
 a pick of the same tick still swings; drops onto a belt at 200 (a 3), 201 (a 2), 202 (a 1), 203 (a 0)
-then set-off at 203 (c 2): stays at the drop until 203. Before any set-off is seen, the existing tests
+then set-off at 203 (c 2): stays at the drop until 203; a status (kind 3) at 106 applied
+before a set-off at 104 (c 1): the hand swings from 104 as if the status weren't there. Before any set-off is seen, the existing tests
 pass unchanged (old behaviour).
