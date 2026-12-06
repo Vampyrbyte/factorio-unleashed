@@ -60,25 +60,26 @@ pub struct BuildProto {
 /// The game's preview and ghost tints, RGBA 0-1, straight alpha.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreviewTints {
-    /// Drawn where the building can go (no tint).
+    /// Drawn where the building can go (the game's green).
     pub buildable: [f32; 4],
     /// Drawn where it is blocked.
     pub not_buildable: [f32; 4],
-    /// Drawn where it can go but is out of reach.
+    /// Drawn where it can go but is out of reach: a lighter ghost.
     pub too_far: [f32; 4],
-    /// Drawn for a ghost.
+    /// Drawn for a ghost: the game's light ghost blue, opaque.
     pub ghost: [f32; 4],
 }
 
 impl Default for PreviewTints {
     fn default() -> Self {
-        Self {
-            buildable: [1.0, 1.0, 1.0, 1.0],
-            not_buildable: [1.0, 0.4, 0.4, 1.0],
-            too_far: [0.6, 0.6, 0.3, 0.1],
-            ghost: [15.0 / 255.0, 133.0 / 255.0, 1.0, 112.0 / 255.0],
-        }
+        let ghost = [147.0 / 255.0, 168.0 / 255.0, 1.0, 1.0];
+        Self { buildable: [0.4, 1.0, 0.4, 1.0], not_buildable: [1.0, 0.4, 0.4, 1.0], too_far: lighter(ghost), ghost }
     }
+}
+
+/// A colour with each of its red, green and blue moved halfway to 1, and opaque.
+fn lighter(c: [f32; 4]) -> [f32; 4] {
+    [(c[0] + 1.0) / 2.0, (c[1] + 1.0) / 2.0, (c[2] + 1.0) / 2.0, 1.0]
 }
 
 /// Everything the hand and the preview need to know about what can be built.
@@ -284,8 +285,9 @@ fn placeable_items(proto: &Value) -> Vec<String> {
     }
 }
 
-/// The preview and ghost tints from `utility-constants.default`. A missing or unreadable one keeps
-/// its default.
+/// The preview and ghost tints from `utility-constants.default`: the entity preview's buildable and
+/// not-buildable, and the shader ghost's tint with its alpha forced to 1. The too-far tint is the
+/// lighter ghost (see `PreviewTints::default`). A missing or unreadable one keeps its default.
 fn tints(dump: &Value) -> PreviewTints {
     let mut t = PreviewTints::default();
     let Some(d) = dump.get("utility-constants").and_then(|u| u.get("default")) else { return t };
@@ -295,10 +297,12 @@ fn tints(dump: &Value) -> PreviewTints {
             *out = c;
         }
     };
-    read(d.get("building_no_tint"), &mut t.buildable);
+    read(preview.and_then(|p| p.get("buildable")), &mut t.buildable);
     read(preview.and_then(|p| p.get("not_buildable")), &mut t.not_buildable);
-    read(preview.and_then(|p| p.get("buildable_too_far")), &mut t.too_far);
-    read(d.get("ghost_shaderless_tint").and_then(|g| g.get("ghost_tint")), &mut t.ghost);
+    if let Some(c) = d.get("ghost_shader_tint").and_then(|g| g.get("ghost_tint")).and_then(colour) {
+        t.ghost = [c[0], c[1], c[2], 1.0];
+        t.too_far = lighter(t.ghost);
+    }
     t
 }
 
@@ -355,7 +359,7 @@ mod tests {
                     "not_buildable": [1, 0.4, 0.4, 1],
                     "buildable_too_far": [0.6, 0.6, 0.3, 0.1]
                 }},
-                "ghost_shaderless_tint": {"ghost_tint": [15, 133, 255, 112]}
+                "ghost_shader_tint": {"ghost_tint": [147, 168, 255, 77]}
             }},
             "assembling-machine": {"assembling-machine-1": {
                 "collision_box": [[-1.2, -1.2], [1.2, 1.2]],
@@ -519,10 +523,21 @@ mod tests {
     #[test]
     fn tints_come_from_the_constants() {
         let db = BuildDb::from_dump(&fixture());
-        assert!(near4(db.tints.buildable, [1.0, 1.0, 1.0, 1.0]));
+        // The buildable tint is the preview's, not the plain building's (building_no_tint is white).
+        assert!(near4(db.tints.buildable, [0.4, 1.0, 0.4, 1.0]));
         assert!(near4(db.tints.not_buildable, [1.0, 0.4, 0.4, 1.0]));
-        assert!(near4(db.tints.too_far, [0.6, 0.6, 0.3, 0.1]));
-        assert!(near4(db.tints.ghost, [15.0 / 255.0, 133.0 / 255.0, 1.0, 112.0 / 255.0]));
+        // The ghost is the shader ghost's colour, opaque whatever its alpha.
+        assert!(near4(db.tints.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 1.0]));
+        // The too-far tint is the ghost moved halfway to white, not the preview's too-far tint.
+        assert!(near4(db.tints.too_far, [(1.0 + 147.0 / 255.0) / 2.0, (1.0 + 168.0 / 255.0) / 2.0, 1.0, 1.0]));
+    }
+
+    #[test]
+    fn the_default_tints_are_the_games() {
+        let t = PreviewTints::default();
+        assert!(near4(t.buildable, [0.4, 1.0, 0.4, 1.0]));
+        assert!(near4(t.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 1.0]));
+        assert!(near4(t.too_far, [(1.0 + 147.0 / 255.0) / 2.0, (1.0 + 168.0 / 255.0) / 2.0, 1.0, 1.0]));
     }
 
     #[test]
