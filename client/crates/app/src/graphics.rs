@@ -13,7 +13,9 @@ use unleashed_assets::{
     BeltShape, GraphicsDb, Install, Layer, LayerKind, ModuleLook, RenderLayer, Selector, SpriteLoader, SpriteRect,
     Visualisation, WorkingGraphics, resource_stage,
 };
-use unleashed_render::{AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance};
+use unleashed_render::{
+    AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_GHOST, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
+};
 
 use crate::lighting::LitLamp;
 use crate::machines::MachineLook;
@@ -130,7 +132,7 @@ fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
     (mid, (vx * vx + vy * vy).sqrt() as f32, vx.atan2(-vy) as f32)
 }
 
-/// Sort key for one sprite: pass (ground, shadows, objects), render layer, row, column, and the
+/// Sort key for one sprite: pass (ground, shadows, objects, ghosts, lights), render layer, row, column, and the
 /// layer's place in its entity.
 pub type SortKey = (u8, RenderLayer, i64, i64, u16);
 
@@ -154,9 +156,13 @@ fn indication_angle(pickup: [f64; 2], drop: [f64; 2]) -> f32 {
 /// renderer's shadow buffer.
 const SHADOW_PASS: u8 = 1;
 
+/// The sort key's pass for ghosts (ghosts and build previews): after the objects and before the
+/// lights, drawn into the renderer's ghost buffer and laid over the frame once.
+const GHOST_PASS: u8 = 3;
+
 /// The sort key's pass for lights: after everything else, and drawn into the renderer's light
 /// buffer (night only).
-const LIGHT_PASS: u8 = 3;
+const LIGHT_PASS: u8 = 4;
 
 /// One entity to draw: prototype name, position in 1/256 tiles, direction, variation.
 pub struct Placed<'a> {
@@ -203,6 +209,8 @@ pub struct Placed<'a> {
     pub tint: Option<[f32; 4]>,
     /// Some: every sprite goes on this render layer instead of its own.
     pub layer: Option<RenderLayer>,
+    /// Drawn as a ghost (with `tint` as its colour): into the ghost pass (see `ghost_placed`).
+    pub ghost: bool,
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.
@@ -538,11 +546,13 @@ impl Graphics {
     }
 
     /// Draws one entity into `out`. Ghosts and build previews (`tint`, `layer`) are turned into
-    /// tinted pictures on their layer (see `tint_placed`). False when nothing could be drawn yet.
+    /// tinted pictures on their layer (see `tint_placed`), and a `ghost` goes into the ghost pass
+    /// (see `ghost_placed`). False when nothing could be drawn yet.
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
         let start = out.len();
         let drawn = self.place_inner(e, out);
         match (e.tint, e.layer) {
+            _ if e.ghost => ghost_placed(out, start, e.tint.unwrap_or([1.0; 4]), e.layer),
             (Some(tint), layer) => tint_placed(out, start, tint, layer),
             (None, Some(layer)) => {
                 for (key, _) in &mut out[start..] {
@@ -1030,6 +1040,21 @@ impl Graphics {
         self.db = Some(db);
     }
 
+    /// Adds the game's buildability mark (the red striped square) on tile `tile` (whole tiles) to `out`:
+    /// the picture centred on the tile's centre plus its shift, with sort key `sub` as the last part,
+    /// at the end of the object pass. Nothing when the database has no such picture.
+    // Nothing draws the mark yet; this lint expectation fails once the game calls it, to say so.
+    #[expect(dead_code)]
+    pub fn place_collision_mark(&mut self, tile: [i64; 2], sub: u16, out: &mut Vec<(SortKey, SpriteInstance)>) {
+        let Some(db) = self.db.take() else { return };
+        if let Some(layer) = &db.buildability_collision {
+            let centre = (tile[0] as f64 + 0.5 + layer.shift[0] as f64, tile[1] as f64 + 0.5 + layer.shift[1] as f64);
+            let key = (2, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, sub);
+            self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, layer.tint, key, out);
+        }
+        self.db = Some(db);
+    }
+
     /// Adds the puffs' sprites (their smoke's animation frame, scaled, tinted by its colour and
     /// faded by their opacity) on the air-object layer. A puff whose smoke has no picture is skipped.
     pub fn place_smoke(&mut self, puffs: &[crate::smoke::DrawnPuff], out: &mut Vec<(SortKey, SpriteInstance)>) {
@@ -1187,6 +1212,21 @@ pub fn tint_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize, tint:
         kept += 1;
     }
     out.truncate(kept);
+}
+
+/// As `tint_placed`, and the kept sprites are ghosts: each gets `SPRITE_GHOST` and the ghost pass, so
+/// they are drawn into the ghost buffer and laid over the frame once (translucent, no darker overlaps).
+pub fn ghost_placed(
+    out: &mut Vec<(SortKey, SpriteInstance)>,
+    start: usize,
+    tint: [f32; 4],
+    layer: Option<RenderLayer>,
+) {
+    tint_placed(out, start, tint, layer);
+    for (key, sprite) in &mut out[start..] {
+        key.0 = GHOST_PASS;
+        sprite.flags |= SPRITE_GHOST;
+    }
 }
 
 /// How strongly a visualisation shows: None when hidden. Always-drawn ones show at full strength;
@@ -1739,6 +1779,36 @@ mod tests {
         assert_eq!(out[1].1.tint, [1.0, 0.4, 0.4, 0.5]);
         assert_eq!(out[2].0, (0, RenderLayer::AirObject, 0, 5, 0));
         assert_eq!(out[2].1.tint, [0.5, 0.4, 0.4, 0.5]);
+    }
+
+    #[test]
+    fn ghost_placed_drops_shadows_and_puts_the_rest_in_the_ghost_pass() {
+        let plain = sprite_at(0, 0, [1.0; 4]);
+        let mut out = vec![plain, sprite_at(1, SPRITE_SHADOW, [1.0; 4]), sprite_at(2, 0, [0.5, 1.0, 1.0, 1.0])];
+        ghost_placed(&mut out, 1, [1.0, 0.4, 0.4, 0.5], None);
+        assert_eq!(out.len(), 2);
+        // Before the start: untouched.
+        assert_eq!(out[0].0, plain.0);
+        assert_eq!(out[0].1.flags, 0);
+        assert_eq!(out[0].1.tint, [1.0; 4]);
+        // The kept sprite: a ghost in the ghost pass, its tint multiplied.
+        assert_eq!(out[1].0, (GHOST_PASS, RenderLayer::Object, 0, 2, 0));
+        assert_eq!(out[1].1.flags, SPRITE_GHOST);
+        assert_eq!(out[1].1.tint, [0.5, 0.4, 0.4, 0.5]);
+    }
+
+    #[test]
+    fn passes_sort_objects_then_ghosts_then_lights() {
+        const { assert!(2 < GHOST_PASS && GHOST_PASS < LIGHT_PASS) };
+        let mut keys: Vec<SortKey> = vec![
+            (LIGHT_PASS, RenderLayer::Object, 0, 0, 0),
+            (GHOST_PASS, RenderLayer::Object, 0, 0, 0),
+            (2, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, 0),
+            (1, RenderLayer::Object, 0, 0, 0),
+        ];
+        keys.sort();
+        let passes: Vec<u8> = keys.iter().map(|k| k.0).collect();
+        assert_eq!(passes, [1, 2, GHOST_PASS, LIGHT_PASS]);
     }
 
     #[test]
