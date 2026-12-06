@@ -10,6 +10,7 @@ mod control;
 mod game;
 mod graphics;
 mod ground;
+mod hand;
 mod highlight;
 mod inserters;
 mod keybinds;
