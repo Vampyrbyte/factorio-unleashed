@@ -1320,7 +1320,7 @@ impl Game {
                 for mark in &marks {
                     match *mark {
                         highlight::Mark::Box { sel, power } => {
-                            let kind = if power { BoxKind::Power } else { BoxKind::Regular };
+                            let kind = if power { BoxKind::Power } else { BoxKind::Related };
                             g.place_cursor_box_kind(kind, sel, 10 + 4 * boxes, &mut self.sorted);
                             boxes += 1;
                         }

@@ -83,6 +83,8 @@ pub struct GraphicsDb {
     pub cursor_box: Option<cursor::CursorBox>,
     /// The electricity cursor box (blue), see [`cursor::CursorBox::from_dump_kind`].
     pub cursor_power: Option<cursor::CursorBox>,
+    /// The white cursor box, round the entities related to the hovered one (secondary highlights).
+    pub cursor_related: Option<cursor::CursorBox>,
     /// An inserter's indication arrow (`utility-sprites`), see [`cursor::utility_layer`].
     pub indication_arrow: Option<Layer>,
     /// An inserter's indication line (`utility-sprites`).
@@ -105,6 +107,8 @@ impl GraphicsDb {
         db.collision = CollisionDb::from_dump(dump);
         db.cursor_box = cursor::CursorBox::from_dump(dump);
         db.cursor_power = cursor::CursorBox::from_dump_kind(dump, "electricity");
+        // The white box (the vanilla sheet's fifth, which "train_visualization" shares).
+        db.cursor_related = cursor::CursorBox::from_dump_kind(dump, "multiplayer_selection");
         db.indication_arrow = cursor::utility_layer(dump, "indication_arrow");
         db.indication_line = cursor::utility_layer(dump, "indication_line");
         db.power = power::PowerDb::from_dump(dump);
