@@ -81,6 +81,8 @@ pub struct Game {
     sorted: Vec<(SortKey, SpriteInstance)>,
     /// Belt-like things near the view, for belt pieces (rebuilt each frame).
     belts: crate::belts::Belts,
+    /// The same, with the ghosts' belts too: a ghost belt takes its piece from these (rebuilt each frame).
+    ghost_belts: crate::belts::Belts,
     sprites: Vec<SpriteInstance>,
     /// Chunks whose terrain needs building (new tiles, or pictures still loading).
     terrain_dirty: HashSet<(i32, i32)>,
@@ -177,6 +179,7 @@ impl Game {
             graphics,
             sorted: Vec::new(),
             belts: Default::default(),
+            ghost_belts: Default::default(),
             sprites: Vec::new(),
             terrain_dirty: HashSet::new(),
             terrain_db: false,
@@ -789,17 +792,17 @@ impl Game {
         let hi = ((centre + half_extent) / CHUNK_SIZE as f64).floor() + 1.0;
         // Belt-like things in reach, for belt pieces (one chunk more, for neighbours at the edge).
         self.belts.clear();
+        self.ghost_belts.clear();
         for cy in lo.y as i32 - 1..=hi.y as i32 + 1 {
             for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
                 let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
                 for e in &chunk.entities {
-                    // Ghosts are no neighbours to a belt.
-                    if e.ghost.is_some() {
-                        continue;
-                    }
-                    if let Some(p) = w.entity_protos.get(&e.proto) {
+                    // A ghost is no neighbour to a real belt, but it is to a ghost belt (which takes its shape).
+                    let Some(p) = w.entity_protos.get(&e.ghost.unwrap_or(e.proto)) else { continue };
+                    if e.ghost.is_none() {
                         self.belts.add(&p.kind, e.x, e.y, crate::belts::dir4(e.dir));
                     }
+                    self.ghost_belts.add(&p.kind, e.x, e.y, crate::belts::dir4(e.dir));
                 }
             }
         }
@@ -918,15 +921,7 @@ impl Game {
             .map(|db| {
                 w.entity_protos
                     .iter()
-                    .filter_map(|(&id, p)| {
-                        let g = db.entities.get(&p.name)?;
-                        let rate = match &g.belt_under {
-                            Some(under) => (under.frames_per_tick, under.frame_count),
-                            None if p.kind == "transport-belt" => (g.belt_frames_per_tick?, g.belt_frame_count),
-                            None => return None,
-                        };
-                        Some((id, rate))
-                    })
+                    .filter_map(|(&id, p)| Some((id, belt_rate(db.entities.get(&p.name)?, &p.kind)?)))
                     .collect()
             })
             .unwrap_or_default();
@@ -957,6 +952,7 @@ impl Game {
         // One machine's module looks, filled per entity (cleared each time, so it's reused).
         let mut slot_looks: Vec<Option<ModuleLook>> = Vec::new();
         let belts = &self.belts;
+        let ghost_belts = &self.ghost_belts;
         let hands = &self.hands;
         let arm_specs = &mut self.arm_specs;
         let machines = &mut self.machines;
@@ -1062,33 +1058,11 @@ impl Game {
             if let Some(&(rate, count)) = belt_rates.get(&proto)
                 && w.states.get(&unit) != Some(&5)
             {
-                placed.frame = ((ticks * rate as f64).floor() as i64).rem_euclid(count as i64) as u32;
+                placed.frame = belt_frame(rate, count, ticks);
             }
             let mut caps = [None, None];
             if p.kind == "transport-belt" {
-                // A belt has no variations: one cache entry per piece and frame, not per tile.
-                placed.variation = 0;
-                let dir = crate::belts::dir4(dir16);
-                let pieces = belts.pieces((x.div_euclid(256), y.div_euclid(256)), dir);
-                placed.belt = pieces.shape;
-                let (sx, sy) = [(0, -256), (256, 0), (0, 256), (-256, 0)][dir as usize];
-                // The caps sit at the edge of their frames next to the belt: the start cap on the
-                // tile behind, the end cap on the tile ahead. Both draw over every belt (their own
-                // render layer), as the game's do, so an end cap shows on a belt it side-loads.
-                if pieces.end_cap {
-                    caps[0] =
-                        Some(Placed { x: x + sx, y: y + sy, belt: BeltShape::End, lit: None, machine: None, ..placed });
-                }
-                if pieces.start_cap {
-                    caps[1] = Some(Placed {
-                        x: x - sx,
-                        y: y - sy,
-                        belt: BeltShape::Start,
-                        lit: None,
-                        machine: None,
-                        ..placed
-                    });
-                }
+                (placed, caps) = shape_belt(belts, placed);
             }
             if let Some(g) = graphics.as_mut() {
                 for cap in caps.iter().flatten() {
@@ -1238,11 +1212,18 @@ impl Game {
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
             }
         }
-        // Ghosts: their entity's picture, tinted as ghosts, on their own layers.
+        // Ghosts: their entity's picture, tinted as ghosts, in the ghost pass (not animated).
         if let (Some(g), Some(tints)) = (graphics.as_mut(), tints) {
             for &(id, x, y, dir, belt_output) in &ghosts {
                 let Some(p) = w.entity_protos.get(&id) else { continue };
-                g.place(&tinted(&p.name, &p.kind, x, y, dir, belt_output, tints.ghost, None), &mut self.sorted);
+                let placed =
+                    Placed { ghost: true, ..tinted(&p.name, &p.kind, x, y, dir, belt_output, tints.ghost, None) };
+                let (placed, caps) =
+                    if p.kind == "transport-belt" { shape_belt(ghost_belts, placed) } else { (placed, [None, None]) };
+                for cap in caps.iter().flatten() {
+                    g.place(cap, &mut self.sorted);
+                }
+                g.place(&placed, &mut self.sorted);
             }
         }
         // Items on the belts, from the belt simulation at this frame's time. They're drawn after the
@@ -1451,15 +1432,31 @@ impl Game {
             g.place_wires(&wire_ends, &mut self.sorted);
             // The build preview: the hand's entity at its spot, tinted by what the check said.
             if let (Some(p), Some(tints)) = (&self.preview, tints) {
-                let tint = preview_tint(p.verdict, p.ghost, &tints);
+                let look = preview_look(p.verdict, p.ghost, &tints);
                 let x = (p.pos[0] * FIXED_ONE).round() as i64;
                 let y = (p.pos[1] * FIXED_ONE).round() as i64;
                 // The preview's kind from the build data. Its belt output is always false: the
                 // preview shows an underground's entrance.
                 let kind = g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).map(|b| b.kind.clone());
                 let kind = kind.unwrap_or_default();
-                let placed = tinted(&p.entity, &kind, x, y, p.dir, false, tint, Some(RenderLayer::AirObject));
+                let mut placed = Placed {
+                    ghost: look.ghost,
+                    ..tinted(&p.entity, &kind, x, y, p.dir, false, look.tint, Some(RenderLayer::AirObject))
+                };
+                // A belt that can go there animates as it would once placed.
+                if look.animated
+                    && let Some((rate, count)) =
+                        g.db.as_ref().and_then(|db| db.entities.get(&p.entity)).and_then(|e| belt_rate(e, &kind))
+                {
+                    placed.frame = belt_frame(rate, count, ticks);
+                }
                 g.place(&placed, &mut self.sorted);
+                // Where it is blocked, each tile of the footprint gets the game's collision mark.
+                if look.marks {
+                    for (sub, tile) in p.blocked.iter().enumerate() {
+                        g.place_collision_mark(*tile, sub as u16, &mut self.sorted);
+                    }
+                }
             }
             if let Some(h) = hovered {
                 // The secondary marks first (boxes from 10, arrows from 200), then the hovered
@@ -1533,15 +1530,76 @@ fn build_json_of(p: &Preview, hand: &Hand, flippable: bool, slots: &[Slot], supe
     }
 }
 
-/// The tint a build preview or ghost is drawn with: not buildable where blocked, too far where out of
-/// reach, else the ghost's tint or the buildable one.
-fn preview_tint(v: Verdict, ghost: bool, t: &PreviewTints) -> [f32; 4] {
-    match (v, ghost) {
-        (Verdict::Blocked, _) => t.not_buildable,
-        (Verdict::TooFar, _) => t.too_far,
-        (Verdict::Buildable, true) => t.ghost,
-        (Verdict::Buildable, false) => t.buildable,
+/// How a build preview is drawn (see `preview_look`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PreviewLook {
+    /// The colour the picture is multiplied by.
+    tint: [f32; 4],
+    /// Drawn in the ghost pass (a ghost build, or out of reach).
+    ghost: bool,
+    /// A belt animates, as it would once placed.
+    animated: bool,
+    /// Its blocked tiles get the collision mark.
+    marks: bool,
+}
+
+/// The look of a build preview for the check's verdict and whether it is a ghost build. Blocked is
+/// red whether or not it is a ghost (and marked); out of reach is a lighter ghost; a ghost is the
+/// game's ghost blue; else buildable, green and animated.
+fn preview_look(v: Verdict, ghost_build: bool, t: &PreviewTints) -> PreviewLook {
+    match (v, ghost_build) {
+        (Verdict::Blocked, _) => PreviewLook { tint: t.not_buildable, ghost: false, animated: false, marks: true },
+        (Verdict::TooFar, false) => PreviewLook { tint: t.too_far, ghost: true, animated: false, marks: false },
+        (Verdict::Buildable, false) => PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false },
+        (_, true) => PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false },
     }
+}
+
+/// A belt-like prototype's animation rate (frames a tick) and frame count, from its graphics: the belt
+/// under a splitter, underground or loader, or a transport belt's own. None for other things.
+fn belt_rate(g: &unleashed_assets::EntityGraphics, kind: &str) -> Option<(f32, u32)> {
+    match &g.belt_under {
+        Some(under) => Some((under.frames_per_tick, under.frame_count)),
+        None if kind == "transport-belt" => Some((g.belt_frames_per_tick?, g.belt_frame_count)),
+        None => None,
+    }
+}
+
+/// The animation frame of a belt at animation time `ticks`, with `rate` frames a tick and `count` frames.
+fn belt_frame(rate: f32, count: u32, ticks: f64) -> u32 {
+    ((ticks * rate as f64).floor() as i64).rem_euclid(count as i64) as u32
+}
+
+/// Shapes a transport belt from the belt-like things in `belts` (see `Belts::pieces`): `placed` gets its
+/// piece, and the caps come back as the pictures on the tiles beside it (the start cap behind, the end
+/// cap ahead), with the belt's frame, tint and layers. The caps draw over every belt, as the game's do.
+fn shape_belt<'a>(belts: &crate::belts::Belts, mut placed: Placed<'a>) -> (Placed<'a>, [Option<Placed<'a>>; 2]) {
+    // A belt has no variations: one cache entry per piece and frame, not per tile.
+    placed.variation = 0;
+    let dir = crate::belts::dir4(placed.dir16);
+    let pieces = belts.pieces((placed.x.div_euclid(256), placed.y.div_euclid(256)), dir);
+    placed.belt = pieces.shape;
+    let (sx, sy) = [(0, -256), (256, 0), (0, 256), (-256, 0)][dir as usize];
+    let (x, y) = (placed.x, placed.y);
+    // The caps sit at the edge of their frames next to the belt: the start cap on the tile behind, the end
+    // cap on the tile ahead.
+    let end = pieces.end_cap.then(|| Placed {
+        x: x + sx,
+        y: y + sy,
+        belt: BeltShape::End,
+        lit: None,
+        machine: None,
+        ..placed
+    });
+    let start = pieces.start_cap.then(|| Placed {
+        x: x - sx,
+        y: y - sy,
+        belt: BeltShape::Start,
+        lit: None,
+        machine: None,
+        ..placed
+    });
+    (placed, [end, start])
 }
 
 /// A picture drawn tinted (a ghost or the build preview): no belt shape, modules, lights or
@@ -1923,13 +1981,50 @@ mod tests {
     }
 
     #[test]
-    fn the_preview_tint_follows_the_verdict_and_ghosts() {
+    fn the_preview_look_follows_the_verdict_and_ghosts() {
         let t = PreviewTints::default();
-        assert_eq!(preview_tint(Verdict::Blocked, true, &t), t.not_buildable);
-        assert_eq!(preview_tint(Verdict::Blocked, false, &t), t.not_buildable);
-        assert_eq!(preview_tint(Verdict::TooFar, false, &t), t.too_far);
-        assert_eq!(preview_tint(Verdict::Buildable, true, &t), t.ghost);
-        assert_eq!(preview_tint(Verdict::Buildable, false, &t), t.buildable);
+        let buildable = PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false };
+        let blocked = PreviewLook { tint: t.not_buildable, ghost: false, animated: false, marks: true };
+        let too_far = PreviewLook { tint: t.too_far, ghost: true, animated: false, marks: false };
+        let ghost = PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false };
+        assert_eq!(preview_look(Verdict::Buildable, false, &t), buildable);
+        assert_eq!(preview_look(Verdict::Blocked, false, &t), blocked);
+        // A blocked ghost build is drawn as blocked: red, not a ghost, marked.
+        assert_eq!(preview_look(Verdict::Blocked, true, &t), blocked);
+        assert_eq!(preview_look(Verdict::TooFar, false, &t), too_far);
+        assert_eq!(preview_look(Verdict::Buildable, true, &t), ghost);
+    }
+
+    #[test]
+    fn a_belt_frame_steps_by_its_rate_and_wraps_at_its_count() {
+        // Four frames, one a tick: frame n at tick n, and back to 0 after the last.
+        assert_eq!(belt_frame(1.0, 4, 0.0), 0);
+        assert_eq!(belt_frame(1.0, 4, 2.5), 2);
+        assert_eq!(belt_frame(1.0, 4, 5.0), 1);
+        // Half a frame a tick: two ticks for each.
+        assert_eq!(belt_frame(0.5, 4, 3.0), 1);
+    }
+
+    #[test]
+    fn a_ghost_belt_curves_into_a_real_belt_beside_it() {
+        // A real belt moves east on (0, 1) and a ghost belt moves south on (1, 1): the ghost is fed from
+        // its west side, so it curves, and its one cap (the end, nothing ahead) is a ghost too.
+        // `Belts` takes 4-way directions: east 1, south 2.
+        let mut ghosts = crate::belts::Belts::default();
+        ghosts.add("transport-belt", 128, 256 + 128, 1);
+        ghosts.add("transport-belt", 256 + 128, 256 + 128, 2);
+        let ghost = Placed { ghost: true, ..belt_placed(256 + 128, 256 + 128, 8) };
+        let (shaped, caps) = shape_belt(&ghosts, ghost);
+        assert_eq!(shaped.belt, BeltShape::Curve { from: 3 });
+        assert!(shaped.ghost);
+        let caps: Vec<_> = caps.iter().flatten().collect();
+        assert_eq!(caps.len(), 1);
+        assert!(caps[0].ghost && caps[0].frame == 0 && caps[0].belt == BeltShape::End);
+    }
+
+    /// A transport belt picture at `x`, `y` (1/256 tiles) facing `dir16`, with nothing else on it.
+    fn belt_placed(x: i64, y: i64, dir16: u8) -> Placed<'static> {
+        tinted("transport-belt", "transport-belt", x, y, dir16, false, [1.0; 4], None)
     }
 
     #[test]
