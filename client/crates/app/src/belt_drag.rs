@@ -2,6 +2,8 @@
 //! faces, can be turned by rotate, and crosses obstacles with an underground pair when one fits (else
 //! it skips them, leaving a gap). It only plans the builds; the caller sends them.
 
+use crate::placement::Verdict;
+
 /// Steps for the four directions (0 north, 1 east, 2 south, 3 west), in tiles.
 const STEP: [[i64; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
 
@@ -32,19 +34,27 @@ pub enum Step {
     Underground { tile: [i64; 2], dir: u8 },
 }
 
-/// A belt drag: the head belt (the last one built or kept), the way it goes, and how many
-/// undergrounds it has used.
+/// Whether a belt drag may start on a preview with this verdict: where it can be built, or a ghost
+/// that isn't blocked.
+pub fn start_due(verdict: Verdict, ghost: bool) -> bool {
+    verdict == Verdict::Buildable || (ghost && verdict != Verdict::Blocked)
+}
+
+/// A belt drag: the head belt (the last one built or kept), the way it goes, the undergrounds it has
+/// left (counted once, at its first use, so the inventory's changes don't count twice) and whether the
+/// head is an underground exit (an entrance can't go on one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeltDrag {
     head: [i64; 2],
     dir: u8,
-    used: u32,
+    budget: Option<u32>,
+    head_exit: bool,
 }
 
 impl BeltDrag {
     /// A drag whose head belt is on `tile`, facing `dir`.
     pub fn start(tile: [i64; 2], dir: u8) -> Self {
-        Self { head: tile, dir: dir % 4, used: 0 }
+        Self { head: tile, dir: dir % 4, budget: None, head_exit: false }
     }
 
     /// The head belt's tile.
@@ -68,6 +78,10 @@ impl BeltDrag {
         if k <= 0 {
             return out;
         }
+        if self.budget.is_none() {
+            self.budget = under.map(|u| u.have);
+        }
+        let mut exit_head = self.head_exit;
         let head0 = self.head;
         let dir = self.dir;
         let tile = |j: i64| [head0[0] + j * step[0], head0[1] + j * step[1]];
@@ -76,24 +90,28 @@ impl BeltDrag {
         while j <= k {
             match spot(tile(j)) {
                 Spot::Same => {
+                    exit_head = false;
                     last = j;
                     j += 1;
                 }
                 Spot::Free => {
                     out.push(Step::Belt { tile: tile(j), dir });
+                    exit_head = false;
                     last = j;
                     j += 1;
                 }
                 Spot::TooFar => break,
                 Spot::Blocked => {
-                    let reach = under.filter(|u| u.have.saturating_sub(self.used) >= 2).map(|u| u.max_distance as i64);
+                    let left = self.budget.unwrap_or(0);
+                    let reach = under.filter(|_| left >= 2 && !exit_head).map(|u| u.max_distance as i64);
                     let exit = reach.and_then(|r| (j + 1..=last + r).find(|&e| spot(tile(e)) == Spot::Free));
                     match exit {
                         Some(e) if e > k => break,
                         Some(e) => {
                             out.push(Step::Underground { tile: tile(last), dir });
                             out.push(Step::Underground { tile: tile(e), dir });
-                            self.used += 2;
+                            self.budget = Some(left - 2);
+                            exit_head = true;
                             last = e;
                             j = e + 1;
                         }
@@ -106,13 +124,18 @@ impl BeltDrag {
             }
         }
         self.head = tile(last);
+        self.head_exit = exit_head;
         out
     }
 
-    /// Turns the drag to `dir`: the head belt is rebuilt facing it.
-    pub fn turn(&mut self, dir: u8) -> Step {
+    /// Turns the drag to `dir`: the head belt is rebuilt facing it. None (nothing changes) when the
+    /// head is an underground exit, which can't turn.
+    pub fn turn(&mut self, dir: u8) -> Option<Step> {
+        if self.head_exit {
+            return None;
+        }
         self.dir = dir % 4;
-        Step::Belt { tile: self.head, dir: self.dir }
+        Some(Step::Belt { tile: self.head, dir: self.dir })
     }
 }
 
@@ -215,9 +238,46 @@ mod tests {
     fn turning_then_advancing_goes_along_the_new_line() {
         let mut d = BeltDrag::start([0, 0], 1);
         d.advance([2, 0], line(&[], &[], &[]), BIG);
-        assert_eq!(d.turn(2), Step::Belt { tile: [2, 0], dir: 2 });
+        assert_eq!(d.turn(2), Some(Step::Belt { tile: [2, 0], dir: 2 }));
         let steps = d.advance([2, 2], |_| Spot::Free, BIG);
         assert_eq!(steps, vec![Step::Belt { tile: [2, 1], dir: 2 }, Step::Belt { tile: [2, 2], dir: 2 }]);
         assert_eq!(d.head(), [2, 2]);
+    }
+
+    #[test]
+    fn the_budget_is_kept_by_the_drag_not_the_inventory() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        let two = Some(Under { max_distance: 5, have: 2 });
+        assert_eq!(d.advance([1, 0], line(&[], &[], &[]), two), vec![belt(1)]);
+        // The echo has lowered `have`; the drag still holds its two.
+        let none_left = Some(Under { max_distance: 5, have: 0 });
+        let steps = d.advance([4, 0], line(&[2], &[], &[]), none_left);
+        assert_eq!(steps, vec![under(1), under(3), belt(4)]);
+    }
+
+    #[test]
+    fn an_entrance_never_goes_on_an_exit() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        // Obstacles at 2 and 4, free at 3: the exit at 3 is followed at once by an obstacle.
+        let steps = d.advance([6, 0], line(&[2, 4], &[], &[]), BIG);
+        assert_eq!(steps, vec![belt(1), under(1), under(3), belt(5), belt(6)]);
+    }
+
+    #[test]
+    fn a_drag_on_an_exit_does_not_turn() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        d.advance([3, 0], line(&[2], &[], &[]), BIG);
+        assert_eq!(d.head(), [3, 0]);
+        assert_eq!(d.turn(2), None);
+        assert_eq!(d.dir(), 1);
+    }
+
+    #[test]
+    fn a_drag_starts_where_it_can_build() {
+        assert!(start_due(Verdict::Buildable, false));
+        assert!(!start_due(Verdict::Blocked, false));
+        assert!(!start_due(Verdict::TooFar, false));
+        assert!(start_due(Verdict::TooFar, true));
+        assert!(!start_due(Verdict::Blocked, true));
     }
 }

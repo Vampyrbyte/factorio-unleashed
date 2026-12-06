@@ -715,7 +715,7 @@ impl Game {
         }
         let dir = dir4(self.hand.build_dir(proto));
         let ghost = self.preview.as_ref().is_some_and(|p| p.ghost);
-        drag.turn(dir);
+        drag.turn(dir)?;
         Some(self.drag_build(item, drag.head(), drag.dir(), ghost, super_forced))
     }
 

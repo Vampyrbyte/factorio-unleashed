@@ -41,6 +41,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
+use belt_drag::start_due;
 use camera::{Camera, PanKeys};
 use control::{BuildMode, Controls, build_due};
 use game::{Game, pose_velocity};
@@ -774,16 +775,19 @@ fn build_with_hand(game: &Game, c: &mut Controls, me: Option<[f64; 2]>) {
     if start.is_none() {
         c.belt_drag = None;
     }
-    if pressed {
+    let may_start = start.is_some() && start_due(p.verdict, p.ghost);
+    if pressed || (c.belt_drag.is_none() && may_start) {
+        // A press builds whatever the preview says; a belt drag that hasn't started waits for a
+        // preview that can be built, and starts there.
         game.send(game.build_command(p, super_forced));
         c.drag.built(fp);
-        c.belt_drag = start;
+        c.belt_drag = if may_start { start } else { None };
     } else if let Some(drag) = c.belt_drag.as_mut() {
         let tile = [p.pos[0].floor() as i64, p.pos[1].floor() as i64];
         for command in game.drag_belts(drag, p, tile, me, super_forced) {
             game.send(command);
         }
-    } else if build_due(false, p.verdict, &c.drag, fp) {
+    } else if start.is_none() && build_due(false, p.verdict, &c.drag, fp) {
         game.send(game.build_command(p, super_forced));
         c.drag.built(fp);
     }
