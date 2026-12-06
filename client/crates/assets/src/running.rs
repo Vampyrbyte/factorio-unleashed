@@ -105,21 +105,25 @@ fn find_linux(port: u16) -> Option<RunningGame> {
         return None;
     };
     let socket = PathBuf::from(format!("socket:[{inode}]"));
-    let found = std::fs::read_dir("/proc")
-        .ok()?
-        .flatten()
-        .filter_map(|e| {
-            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
-            let links = fd_links(&e.path().join("fd"));
-            links.contains(&socket).then_some((pid, links))
-        })
-        .next();
-    let Some((pid, links)) = found else {
-        log::info!("no process holds socket {inode} (the bridge's port), so no running Factorio found");
-        return None;
-    };
-    let Some(log) = links.into_iter().find(|l| l.file_name() == Some(OsStr::new("factorio-current.log"))) else {
-        log::info!("process {pid} holds the bridge's port but no factorio-current.log: not Factorio");
+    // Several processes can hold one socket (a wrapper, an inherited fd): the game is the one that
+    // also has its log open.
+    let log_name = OsStr::new("factorio-current.log");
+    let mut holders = 0;
+    let found = std::fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
+        let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+        let links = fd_links(&e.path().join("fd"));
+        if !links.contains(&socket) {
+            return None;
+        }
+        holders += 1;
+        let log = links.into_iter().find(|l| l.file_name() == Some(log_name))?;
+        Some((pid, log))
+    });
+    let Some((pid, log)) = found else {
+        log::info!(
+            "{holders} process(es) hold socket {inode} (the bridge's port), none with a factorio-current.log: \
+             no running Factorio found"
+        );
         return None;
     };
     let text = match File::open(&log).and_then(|f| {
