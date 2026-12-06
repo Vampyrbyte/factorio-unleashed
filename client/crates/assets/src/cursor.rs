@@ -18,10 +18,10 @@ pub struct CursorBox {
 }
 
 impl CursorBox {
-    /// From the dump's `utility-sprites.default.cursor_box.regular`. None when absent or with no
-    /// corners.
-    pub fn from_dump(dump: &Value) -> Option<Self> {
-        let entries = dump.get("utility-sprites")?.get("default")?.get("cursor_box")?.get("regular")?.as_array()?;
+    /// The box of `kind` ("regular", "electricity"...) from the dump's
+    /// `utility-sprites.default.cursor_box`. None when absent or with no corners.
+    pub fn from_dump_kind(dump: &Value, kind: &str) -> Option<Self> {
+        let entries = dump.get("utility-sprites")?.get("default")?.get("cursor_box")?.get(kind)?.as_array()?;
         let mut whole = None;
         let mut corners = Vec::new();
         for entry in entries {
@@ -39,6 +39,11 @@ impl CursorBox {
         Some(Self { whole, corners })
     }
 
+    /// The regular cursor box: `from_dump_kind(dump, "regular")`.
+    pub fn from_dump(dump: &Value) -> Option<Self> {
+        Self::from_dump_kind(dump, "regular")
+    }
+
     /// The corner for a box whose shorter side is `side` tiles: the first with `max >= side`, else
     /// the last.
     pub fn corner_for(&self, side: f64) -> &Layer {
@@ -52,6 +57,12 @@ impl CursorBox {
             .expect("a cursor box has corners");
         layer
     }
+}
+
+/// `utility-sprites.default.<name>` (a single sprite, such as `indication_arrow`) as a layer. None
+/// when absent.
+pub fn utility_layer(dump: &Value, name: &str) -> Option<Layer> {
+    single_layer(dump.get("utility-sprites")?.get("default")?.get(name)?)
 }
 
 /// Where the corner sprite goes for each corner of the box `[x1, y1, x2, y2]` (tiles): (centre,
@@ -124,5 +135,32 @@ mod tests {
     #[test]
     fn from_dump_without_a_cursor_box_is_none() {
         assert!(CursorBox::from_dump(&json!({})).is_none());
+    }
+
+    #[test]
+    fn utility_layer_reads_a_named_sprite() {
+        let dump = json!({"utility-sprites": {"default": {"indication_arrow": {
+            "filename": "__core__/graphics/arrows/indication-arrow.png", "width": 64, "height": 64,
+            "scale": 0.5}}}});
+        let arrow = utility_layer(&dump, "indication_arrow").expect("an arrow");
+        assert_eq!(arrow.size_tiles(), [1.0, 1.0]);
+        assert!(utility_layer(&dump, "indication_line").is_none());
+    }
+
+    #[test]
+    fn from_dump_kind_reads_each_kind_on_its_own() {
+        let mut dump = dump();
+        let regular = dump["utility-sprites"]["default"]["cursor_box"]["regular"].clone();
+        let mut electricity = regular;
+        for entry in electricity.as_array_mut().expect("a list") {
+            let x = entry["sprite"]["x"].as_u64().expect("an x");
+            entry["sprite"]["x"] = json!(x + 1000);
+        }
+        dump["utility-sprites"]["default"]["cursor_box"]["electricity"] = electricity;
+        let regular = CursorBox::from_dump_kind(&dump, "regular").expect("a regular box");
+        let power = CursorBox::from_dump_kind(&dump, "electricity").expect("an electricity box");
+        assert_eq!(regular.corner_for(0.3).rect.x, 256);
+        assert_eq!(power.corner_for(0.3).rect.x, 1256);
+        assert!(CursorBox::from_dump_kind(&dump, "copy").is_none());
     }
 }
