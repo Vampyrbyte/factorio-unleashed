@@ -11,6 +11,7 @@ pub mod loader;
 pub mod machines;
 mod movers;
 pub mod particles;
+pub mod power;
 pub mod running;
 pub mod shaders;
 pub mod smoke;
@@ -80,6 +81,14 @@ pub struct GraphicsDb {
     pub collision: CollisionDb,
     /// The cursor box's pictures (`utility-sprites`), see [`cursor::CursorBox`].
     pub cursor_box: Option<cursor::CursorBox>,
+    /// The electricity cursor box (blue), see [`cursor::CursorBox::from_dump_kind`].
+    pub cursor_power: Option<cursor::CursorBox>,
+    /// An inserter's indication arrow (`utility-sprites`), see [`cursor::utility_layer`].
+    pub indication_arrow: Option<Layer>,
+    /// An inserter's indication line (`utility-sprites`).
+    pub indication_line: Option<Layer>,
+    /// Electric poles' reach and which entities use electricity, see [`power::PowerDb`].
+    pub power: power::PowerDb,
 }
 
 /// Prototypes the game places in the world have a selection or collision box.
@@ -95,6 +104,10 @@ impl GraphicsDb {
         db.daytime_lut = DaytimeLut::from_dump(dump);
         db.collision = CollisionDb::from_dump(dump);
         db.cursor_box = cursor::CursorBox::from_dump(dump);
+        db.cursor_power = cursor::CursorBox::from_dump_kind(dump, "electricity");
+        db.indication_arrow = cursor::utility_layer(dump, "indication_arrow");
+        db.indication_line = cursor::utility_layer(dump, "indication_line");
+        db.power = power::PowerDb::from_dump(dump);
         log::info!(
             "collision: {} blocking entity prototypes, {} blocking tiles",
             db.collision.blocking.len(),
