@@ -1,7 +1,8 @@
 //! Transport belt pieces from their neighbours, as the game shapes them: a belt turns when nothing
 //! feeds it from behind and exactly one side does; it gets a start cap when nothing feeds it from
 //! behind (and it doesn't turn), and an end cap unless what's ahead carries straight on from it or
-//! turns from it (side-loading onto a belt leaves the cap, under that belt).
+//! turns from it (side-loading onto a belt leaves the cap, under that belt). Two belts in line that
+//! meet head-on or back to back get no caps where they meet.
 
 use std::collections::HashMap;
 
@@ -65,13 +66,18 @@ impl Belts {
             self.at(tile, offset).is_some_and(|n| STEP[n.dir as usize % 4] == (-offset.0, -offset.1))
         };
         let behind = feeds((-fx, -fy));
+        // Behind, a belt in line moving away (back to back).
+        let back_to_back = self.at(tile, (-fx, -fy)).is_some_and(|n| n.dir as usize % 4 == (d + 2) % 4);
         let shape = self.shape(tile, dir);
         // Ahead carries on from this belt: moving the same way, or turning from this side.
         let ahead = (tile.0 + fx, tile.1 + fy);
+        // ... or meets it head-on.
         let taken = self.tiles.get(&ahead).is_some_and(|n| {
-            n.dir as usize % 4 == d || self.shape(ahead, n.dir) == BeltShape::Curve { from: ((d + 2) % 4) as u8 }
+            n.dir as usize % 4 == d
+                || n.dir as usize % 4 == (d + 2) % 4
+                || self.shape(ahead, n.dir) == BeltShape::Curve { from: ((d + 2) % 4) as u8 }
         });
-        Pieces { shape, start_cap: !behind && shape == BeltShape::Straight, end_cap: !taken }
+        Pieces { shape, start_cap: !behind && !back_to_back && shape == BeltShape::Straight, end_cap: !taken }
     }
 
     /// The piece of a belt on `tile` moving `dir`: turning when fed from one side only (`from`
@@ -138,8 +144,21 @@ mod tests {
     }
 
     #[test]
-    fn head_on_belts_dont_take_from_each_other() {
+    fn head_on_belts_have_no_end_caps_where_they_meet() {
         let b = belts(&[((0, 0), 1), ((1, 0), 3)]);
-        assert!(b.pieces((0, 0), 1).end_cap);
+        assert!(!b.pieces((0, 0), 1).end_cap);
+        assert!(!b.pieces((1, 0), 3).end_cap);
+        // Their outer ends keep their start caps.
+        assert!(b.pieces((0, 0), 1).start_cap);
+    }
+
+    #[test]
+    fn back_to_back_belts_have_no_start_caps_where_they_meet() {
+        // (0,0) moves west, (1,0) east, upright too: (5,0) moves north, (5,1) south.
+        let b = belts(&[((0, 0), 3), ((1, 0), 1), ((5, 0), 0), ((5, 1), 2)]);
+        for (tile, dir) in [((0, 0), 3), ((1, 0), 1), ((5, 0), 0), ((5, 1), 2)] {
+            let p = b.pieces(tile, dir);
+            assert!(!p.start_cap && p.end_cap, "{tile:?}: {p:?}");
+        }
     }
 }

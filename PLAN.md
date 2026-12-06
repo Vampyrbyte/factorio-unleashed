@@ -793,10 +793,16 @@ Fixed (EC1, RS1, SH1-SH3, merged into `phase3`; to play again): before wave 3:
 the controlled character came in `mv` and was drawn from that track, not its prediction (the
 world drops it now); the tool swings only for ore, trees and rocks (`me` `tl`, the bridge's
 `TOOL_MINED` table, to grow as tests find more); the bridge's `msg` lines go to the client's log.
-Hand mining of ore, trees and rocks checked working. Still failing in `play-hands`, before wave 3:
-- Two belts facing each other (both in or both out) draw an overlapping animation the game hasn't.
-- Zoomed far in, a ~1 px line between each belt piece and the next.
-Mining's UI (the progress bar and such) comes later.
+Hand mining of ore, trees and rocks checked working. Mining's UI (the progress bar and such) comes
+later. Then fixed on `belt-ends` (captures `belt-ends`, `belt-seams`; to look at again):
+- Belts in line meeting head-on or back to back drew both caps over each other; the game draws none
+  there.
+- Zoomed in, a ~1 px line between belt pieces when the camera sat between pixels: a belt frame is two
+  tiles wide, so pieces overlap and their rail art meets mid-frame with a hard alpha edge, which two
+  half-covered pixels let the ground through. Sprites now take one texel per pixel when magnified
+  (crisp, as the game's zoomed-in view), and samples stay inside their frame.
+- `logistics` and `splitters` were already over their baselines on `phase3` (about 0.5 MAE; their
+  scores drift that much between runs): not looked into.
 
 **To do later (from the user's look.py, 2026-12-06):** the shadow along the shore is too dark
 (`shore` failed). The map key should open a real map view (the map picture, radar coverage,

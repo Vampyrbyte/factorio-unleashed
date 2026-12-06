@@ -180,6 +180,15 @@ local function entities_scene(msg, surface)
     for k = 0, 5 do put(name, x0 + k + 0.5, by + 0.5, defines.direction.east) end
     put(name, x0 + 6.5, by + 0.5, defines.direction.south)
     put(name, x0 + 6.5, by + 1.5, defines.direction.south)
+    -- Belts that meet head-on, and back to back, across and upright.
+    put(name, x0 + 9.5, by + 0.5, defines.direction.east)
+    put(name, x0 + 10.5, by + 0.5, defines.direction.west)
+    put(name, x0 + 13.5, by + 0.5, defines.direction.west)
+    put(name, x0 + 14.5, by + 0.5, defines.direction.east)
+    put(name, x0 + 17.5, by + 0.5, defines.direction.south)
+    put(name, x0 + 17.5, by + 1.5, defines.direction.north)
+    put(name, x0 + 20.5, by + 0.5, defines.direction.north)
+    put(name, x0 + 20.5, by + 1.5, defines.direction.south)
   end
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end

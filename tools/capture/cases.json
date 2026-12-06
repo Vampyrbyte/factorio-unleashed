@@ -21,6 +21,8 @@
  "cases": [
   {"name": "entities", "at": "0,-30", "size": "1536x1152", "look": "buildings, their shadows and layering; machines idle"},
   {"name": "belts", "at": "-18,-29", "zoom": 2, "size": "512x512", "look": "belt pieces at turns and ends; the belt animation's speed and direction"},
+  {"name": "belt-ends", "at": "-7,-29", "zoom": 2, "size": "832x512", "look": "belts meeting head-on and back to back, across and upright: the game draws no caps over each other there"},
+  {"name": "belt-seams", "at": "-19,-29", "zoom": 4, "size": "512x512", "look": "zoomed far in: no line between one belt piece and the next"},
   {"name": "inserters", "at": "-11,-46", "zoom": 2, "size": "640x256", "look": "arm and hand over the pickup side; shadows"},
   {"name": "transitions", "at": "0,2", "size": "1536x1152", "look": "edges between concrete, stone path, grass and water on sand"},
   {"name": "shore", "at": "-3,15", "zoom": 2, "size": "512x384", "look": "the shoreline's foam and how water meets sand"},
