@@ -43,7 +43,8 @@ pub fn mover_look(
     let (pose, frame) = match kind {
         MoverKind::Character => {
             let shooting = state.is_some_and(|s| s.shooting);
-            let mining = state.is_some_and(|s| s.mining.is_some());
+            // Only ore, trees and rocks swing the tool (the bridge says which); a building is picked up standing.
+            let mining = state.is_some_and(|s| s.mining.is_some() && s.mining_tool);
             if p.speed > MOVING {
                 (if shooting { pose::RUNNING_GUN } else { pose::RUNNING }, walked)
             } else if mining {
@@ -86,6 +87,7 @@ mod tests {
             angle: None,
             shooting,
             mining,
+            mining_tool: mining.is_some(),
             vehicle: None,
             vehicle_speed: None,
             mining_at: None,
@@ -106,6 +108,9 @@ mod tests {
         let mining = Some(0.5);
         let m = mover_look(MoverKind::Character, 0.13, &p(0.0), 0.0, Some(&state(false, mining)), None);
         assert_eq!((m.pose, m.frame), (pose::MINING, None));
+        let building = PlayerState { mining_tool: false, ..state(false, mining) };
+        let b = mover_look(MoverKind::Character, 0.13, &p(0.0), 0.0, Some(&building), None);
+        assert_eq!((b.pose, b.frame), (pose::IDLE, None));
         let g = mover_look(MoverKind::Character, 0.13, &p(0.0), 0.0, Some(&state(true, None)), None);
         assert_eq!((g.pose, g.frame), (pose::IDLE_GUN, None));
         let r = mover_look(MoverKind::Character, 0.13, &p(0.15), 0.0, Some(&state(true, None)), None);
