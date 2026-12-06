@@ -746,6 +746,30 @@ from the tracks; camera follows the predicted player), MW2 (poses and frames). 3
 - The car looks more orange than the game's, which is greyer: the colouring of its body panels (the
   mask's tint) may be too strong. The game also draws a pale dust cloud under a moving car; we draw none.
 
+## Phase 3: playable (planned 2026-12-06)
+
+Briefs: `.claude/briefs/phase3.md`, on branch `phase3`. The bridge already takes every input
+command needed (`walk`, `mine`, `pickup`, `rotate`, `build`...), so this phase is the client's.
+
+**Decisions (with the user):**
+- **Scope:** wave by wave: walking, mining (with the cursor box), picking up and rotating first;
+  then building with a minimal hand (the quickbar's slots pick the item, a ghost at the cursor).
+  Other GUI waits for Phase 4.
+- **Own character predicted from own input, with local collision:** it moves at once, at the
+  prototype's `running_speed` times `cinfo`'s multipliers times the tile's modifier, and stops at
+  or slides along what blocks it (collision boxes and masks from the data dump; cliffs later). The
+  bridge's `me` is replayed forward with the inputs the game hasn't acted on yet; the difference
+  is blended in, as Phase 2's corrections are.
+- **Keybinds from the user's Factorio `config.ini`** (`[controls]`: the user's lines, else the
+  commented defaults Factorio writes there); a built-in copy of the defaults only for controls
+  the file doesn't mention.
+- **The map view (`toggle-map`) is the free camera:** movement keys pan, the character stands.
+- **The character played is whatever `welcome` names.**
+
+**Waves:** 1: KB1 (keybinds), PC1 (commands, `cinfo`), CO1 (collision data), WK1 (walk step and
+predictor), in parallel. 2: the game's ground for the predictor, entity under the cursor, input
+wiring, camera on the predicted character, cursor box. 3: building. Then tester, look.py.
+
 ## Phases
 
 0. **Fork + spike:**
