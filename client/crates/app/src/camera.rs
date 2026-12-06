@@ -49,10 +49,6 @@ pub struct PanKeys {
 }
 
 impl PanKeys {
-    pub fn any(&self) -> bool {
-        self.left || self.right || self.up || self.down
-    }
-
     fn dir(&self) -> DVec2 {
         DVec2::new((self.right as i32 - self.left as i32) as f64, (self.down as i32 - self.up as i32) as f64)
     }
@@ -116,11 +112,6 @@ impl Camera {
 
     pub fn pixels_per_tile(&self) -> f64 {
         PIXELS_PER_TILE_AT_ZOOM_1 * self.zoom
-    }
-
-    /// Whether the user is moving the camera by hand (which ends follow mode).
-    pub fn panning(&self) -> bool {
-        self.keys.any() || self.edge != DVec2::ZERO || self.auto_pan_px != 0.0
     }
 
     /// Advances panning and the zoom animation by `dt` seconds, for a `viewport`-sized target
