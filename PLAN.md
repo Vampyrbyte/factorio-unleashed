@@ -780,7 +780,7 @@ test (look.py: `play-walk`, `play-water`, `play-hands`: play cases print numbere
 keys the client read), then wave 3 (building).
 
 **Play test (look.py, 2026-12-06):** `play-water` passed; `play-walk` and `play-hands` failed.
-Next, before wave 3:
+Fixed (EC1, RS1, SH1-SH3, merged into `phase3`; to play again): before wave 3:
 - The client ignores `add`, `upd`, `del` and `mnd`, so mined, rotated and picked-up things change
   only when their chunk is sent again. Read them.
 - Walking into something that blocks: the character runs on the spot (running legs) while a move
