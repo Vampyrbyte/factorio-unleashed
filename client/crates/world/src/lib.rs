@@ -9,8 +9,8 @@ pub mod walk;
 use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
-    CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntsMsg, FIXED_ONE, NamedProtos, ServerMsg,
-    Sky, States,
+    CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, NamedProtos,
+    ServerMsg, Sky, States,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -282,6 +282,14 @@ impl World {
             ServerMsg::Ready => self.prototypes_ready = true,
             ServerMsg::Chunk(c) => self.chunk(c),
             ServerMsg::Ents(e) => self.ents(e),
+            ServerMsg::Added(r) | ServerMsg::Updated(r) => self.put_entity(r),
+            ServerMsg::Removed(r) => {
+                self.remove_entity(r);
+            }
+            ServerMsg::Mined { target, gone: true } => {
+                self.remove_entity(target);
+            }
+            ServerMsg::Mined { gone: false, .. } => {}
             ServerMsg::Me(m) => {
                 self.player = Some((m.u, [m.x as f64 / FIXED_ONE, m.y as f64 / FIXED_ONE]));
                 self.player_dir = m.d;
@@ -392,6 +400,63 @@ impl World {
             chunk.entities.clear();
         }
         chunk.entities.extend(e.entities.iter().map(Entity::from));
+    }
+
+    /// The chunk holding fixed-point position (x, y): the one its centre is in, as `ents` sorts them.
+    fn chunk_of(x: i64, y: i64) -> (i32, i32) {
+        let size = CHUNK_SIZE as i64 * FIXED_ONE as i64;
+        (x.div_euclid(size) as i32, y.div_euclid(size) as i32)
+    }
+
+    /// Takes the entity `r` names out of its chunk: the one with r's unit when r.unit != 0, else the
+    /// one with r's proto, x and y. True if one was taken.
+    fn take_entity(&mut self, r: &EntityRef) -> bool {
+        let Some(chunk) = self.chunks.get_mut(&Self::chunk_of(r.x, r.y)) else { return false };
+        let found = chunk
+            .entities
+            .iter()
+            .position(|e| if r.unit != 0 { e.unit == r.unit } else { e.proto == r.proto && e.x == r.x && e.y == r.y });
+        match found {
+            Some(i) => {
+                chunk.entities.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes the entity `r` names (`del`, or a `mnd` that took it) and what the world keeps about
+    /// its unit. True if one was removed; naming nothing is not an error.
+    fn remove_entity(&mut self, r: &EntityRef) -> bool {
+        let removed = self.take_entity(r);
+        if r.unit != 0 {
+            self.states.remove(&r.unit);
+            self.lamp_colours.remove(&r.unit);
+            self.always_on.remove(&r.unit);
+            self.speeds.remove(&r.unit);
+            self.statuses.remove(&r.unit);
+            self.modules.remove(&r.unit);
+        }
+        removed
+    }
+
+    /// Puts an `add` or `upd` record's entity in its chunk, replacing the one it names if there. A
+    /// change to a chunk the world doesn't hold is dropped: the chunk's snapshot will have it. A
+    /// lamp's states are forgotten, as `ents` does; other entities keep theirs.
+    fn put_entity(&mut self, r: &EntityRecord) {
+        let key = Self::chunk_of(r.x, r.y);
+        if !self.chunks.contains_key(&key) {
+            return;
+        }
+        self.take_entity(&EntityRef { unit: r.unit, proto: r.proto, x: r.x, y: r.y });
+        if self.entity_protos.get(&r.proto).is_some_and(|p| p.kind == "lamp") {
+            self.states.remove(&r.unit);
+            self.lamp_colours.remove(&r.unit);
+            self.always_on.remove(&r.unit);
+        }
+        if let Some(chunk) = self.chunks.get_mut(&key) {
+            chunk.entities.push(Entity::from(r));
+        }
     }
 
     /// A lamp's colour and Always on are forgotten with each state it gets, and come again with it
@@ -749,5 +814,118 @@ mod tests {
         let p2 = part(2);
         w.apply(p2.tick, &p2.msg);
         assert_eq!((w.mover_period, w.movers_tick), (4, 101));
+    }
+
+    /// A world with chunk (0, 0): a machine (unit 9, proto 3 at 256, 256) and a tree (unit 0, proto 4
+    /// at 512, 512).
+    fn world_with_a_machine_and_a_tree() -> World {
+        let mut w = World::default();
+        let ents = EntsMsg {
+            cx: 0,
+            cy: 0,
+            part: 1,
+            parts: 1,
+            entities: vec![
+                EntityRecord { unit: 9, proto: 3, x: 256, y: 256, dir: 0, extra: None },
+                EntityRecord { unit: 0, proto: 4, x: 512, y: 512, dir: 0, extra: None },
+            ],
+        };
+        w.apply(None, &ServerMsg::Ents(ents));
+        w
+    }
+
+    fn units_in(w: &World, key: (i32, i32)) -> Vec<u64> {
+        w.chunks.get(&key).map_or(vec![], |c| c.entities.iter().map(|e| e.unit).collect())
+    }
+
+    fn record_at(unit: u64, x: i64, y: i64, dir: u8) -> EntityRecord {
+        EntityRecord { unit, proto: 3, x, y, dir, extra: None }
+    }
+
+    #[test]
+    fn upd_replaces_the_entity_with_its_new_record() {
+        let mut w = world_with_a_machine_and_a_tree();
+        w.apply(None, &ServerMsg::Updated(record_at(9, 256, 256, 4)));
+        let machines: Vec<_> = w.chunks[&(0, 0)].entities.iter().filter(|e| e.unit == 9).collect();
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0].dir, 4);
+    }
+
+    #[test]
+    fn mined_tree_that_is_gone_is_removed() {
+        let mut w = world_with_a_machine_and_a_tree();
+        let target = EntityRef { unit: 0, proto: 4, x: 512, y: 512 };
+        w.apply(None, &ServerMsg::Mined { target, gone: true });
+        assert_eq!(units_in(&w, (0, 0)), vec![9]);
+    }
+
+    #[test]
+    fn mined_entity_still_there_is_kept() {
+        let mut w = world_with_a_machine_and_a_tree();
+        let target = EntityRef { unit: 9, proto: 3, x: 256, y: 256 };
+        w.apply(None, &ServerMsg::Mined { target, gone: false });
+        assert_eq!(units_in(&w, (0, 0)), vec![9, 0]);
+    }
+
+    #[test]
+    fn del_empties_the_chunk_and_a_second_del_changes_nothing() {
+        let mut w = world_with_a_machine_and_a_tree();
+        let machine = EntityRef { unit: 9, proto: 3, x: 256, y: 256 };
+        w.apply(None, &ServerMsg::Removed(machine));
+        assert_eq!(units_in(&w, (0, 0)), vec![0]);
+        w.apply(None, &ServerMsg::Removed(machine));
+        assert_eq!(units_in(&w, (0, 0)), vec![0]);
+        w.apply(None, &ServerMsg::Removed(EntityRef { unit: 0, proto: 4, x: 512, y: 512 }));
+        assert!(units_in(&w, (0, 0)).is_empty());
+    }
+
+    #[test]
+    fn add_goes_to_the_chunk_its_position_is_in() {
+        let mut w = world_with_a_machine_and_a_tree();
+        w.chunks.insert((-1, 0), Chunk::default());
+        w.apply(None, &ServerMsg::Added(record_at(5, -1, 0, 0)));
+        assert_eq!(units_in(&w, (-1, 0)), vec![5]);
+        assert_eq!(units_in(&w, (0, 0)), vec![9, 0]);
+    }
+
+    #[test]
+    fn add_to_a_chunk_the_world_lacks_is_dropped() {
+        let mut w = world_with_a_machine_and_a_tree();
+        w.apply(None, &ServerMsg::Added(record_at(5, -1, 0, 0)));
+        assert!(!w.chunks.contains_key(&(-1, 0)));
+        assert_eq!(units_in(&w, (0, 0)), vec![9, 0]);
+    }
+
+    #[test]
+    fn add_twice_of_the_same_unit_leaves_one() {
+        let mut w = world_with_a_machine_and_a_tree();
+        w.apply(None, &ServerMsg::Added(record_at(9, 256, 256, 2)));
+        w.apply(None, &ServerMsg::Added(record_at(9, 256, 256, 2)));
+        assert_eq!(units_in(&w, (0, 0)), vec![0, 9]);
+    }
+
+    #[test]
+    fn upd_keeps_a_machines_states_but_a_lamps_are_forgotten() {
+        let mut w = world_with_a_machine_and_a_tree();
+        let proto =
+            |kind: &str| EntityProto { name: kind.into(), kind: kind.into(), selection: [0.0; 4], map_colour: [0; 3] };
+        w.entity_protos.insert(2, proto("lamp"));
+        w.statuses.insert(9, 0);
+        w.states.insert(9, 1);
+        w.states.insert(7, 1);
+        w.apply(None, &ServerMsg::Updated(record_at(9, 256, 256, 4)));
+        assert_eq!(w.states.get(&9), Some(&1));
+        w.apply(None, &ServerMsg::Added(EntityRecord { unit: 7, proto: 2, x: 0, y: 0, dir: 0, extra: None }));
+        assert!(!w.states.contains_key(&7));
+    }
+
+    #[test]
+    fn removing_a_unit_drops_what_the_world_keeps_about_it() {
+        let mut w = world_with_a_machine_and_a_tree();
+        w.states.insert(9, 1);
+        w.statuses.insert(9, 0);
+        w.apply(None, &ServerMsg::Removed(EntityRef { unit: 9, proto: 3, x: 256, y: 256 }));
+        assert!(!w.states.contains_key(&9));
+        assert!(!w.statuses.contains_key(&9));
     }
 }
