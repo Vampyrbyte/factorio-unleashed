@@ -1048,8 +1048,7 @@ impl Graphics {
     pub fn place_collision_mark(&mut self, tile: [i64; 2], sub: u16, out: &mut Vec<(SortKey, SpriteInstance)>) {
         let Some(db) = self.db.take() else { return };
         if let Some(layer) = &db.buildability_collision {
-            let centre = (tile[0] as f64 + 0.5 + layer.shift[0] as f64, tile[1] as f64 + 0.5 + layer.shift[1] as f64);
-            let key = (2, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, sub);
+            let (centre, key) = collision_mark_at(tile, layer.shift, sub);
             self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, layer.tint, key, out);
         }
         self.db = Some(db);
@@ -1212,6 +1211,13 @@ pub fn tint_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize, tint:
         kept += 1;
     }
     out.truncate(kept);
+}
+
+/// Where the buildability mark on `tile` (whole tiles) goes: its centre (tiles), the tile's centre plus
+/// the picture's `shift`, and its sort key, at the end of the object pass with `sub` as the last part.
+fn collision_mark_at(tile: [i64; 2], shift: [f32; 2], sub: u16) -> ((f64, f64), SortKey) {
+    let centre = (tile[0] as f64 + 0.5 + shift[0] as f64, tile[1] as f64 + 0.5 + shift[1] as f64);
+    (centre, (2, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, sub))
 }
 
 /// As `tint_placed`, and the kept sprites are ghosts: each gets `SPRITE_GHOST` and the ghost pass, so
@@ -1779,6 +1785,16 @@ mod tests {
         assert_eq!(out[1].1.tint, [1.0, 0.4, 0.4, 0.5]);
         assert_eq!(out[2].0, (0, RenderLayer::AirObject, 0, 5, 0));
         assert_eq!(out[2].1.tint, [0.5, 0.4, 0.4, 0.5]);
+    }
+
+    #[test]
+    fn collision_mark_sits_on_its_tiles_centre_plus_the_shift() {
+        let (centre, key) = collision_mark_at([3, -2], [0.0, 0.0], 7);
+        assert_eq!(centre, (3.5, -1.5));
+        assert_eq!(key, (2, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, 7));
+        let (centre, key) = collision_mark_at([3, -2], [0.25, -0.5], 0);
+        assert_eq!(centre, (3.75, -2.0));
+        assert_eq!(key.4, 0);
     }
 
     #[test]

@@ -201,3 +201,22 @@ impl GraphicsDb {
         db
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn from_dump_reads_the_buildability_collision_mark() {
+        let dump = json!({"utility-sprites": {"default": {"buildability_collision": {
+            "filename": "__core__/graphics/utility/buildability-collision.png", "width": 64, "height": 64,
+            "scale": 0.5}}}});
+        let db = GraphicsDb::from_dump(&dump);
+        let mark = db.buildability_collision.expect("the mark is read");
+        assert_eq!(mark.size_tiles(), [1.0, 1.0]);
+        assert_eq!(mark.shift, [0.0, 0.0]);
+        assert!(GraphicsDb::from_dump(&json!({})).buildability_collision.is_none());
+    }
+}
