@@ -15,7 +15,7 @@ use unleashed_world::walk::{WalkPredictor, Walker};
 use unleashed_world::{CHUNK_SIZE, EntityProto, PlayerState, World};
 
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
-use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation, stack_offsets};
+use crate::graphics::{BoxKind, Graphics, Placed, SortKey, WireEnds, position_variation, stack_offsets};
 use crate::ground::{NearGround, blocking_ids};
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
@@ -1303,12 +1303,33 @@ impl Game {
             }
             g.place_particles(&self.particle_scratch, &mut self.sorted);
         }
+        // The marks round the hovered entity, worked out before the graphics are borrowed.
+        let marks = match (self.hovered, self.graphics.as_ref().and_then(|g| g.db.as_ref())) {
+            (Some(h), Some(db)) => highlight::secondary(&self.world, &h, db),
+            _ => Vec::new(),
+        };
         if let Some(g) = self.graphics.as_mut() {
             let wire_ends: Vec<WireEnds> =
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
             g.place_wires(&wire_ends, &mut self.sorted);
             if let Some(h) = self.hovered {
-                g.place_cursor_box(h.sel, &mut self.sorted);
+                // The secondary marks first (boxes from 10, arrows from 200), then the hovered
+                // entity's own box (sub 0).
+                let (mut boxes, mut arrows) = (0u16, 0u16);
+                for mark in &marks {
+                    match *mark {
+                        highlight::Mark::Box { sel, power } => {
+                            let kind = if power { BoxKind::Power } else { BoxKind::Regular };
+                            g.place_cursor_box_kind(kind, sel, 10 + 4 * boxes, &mut self.sorted);
+                            boxes += 1;
+                        }
+                        highlight::Mark::Arrows { pickup, drop } => {
+                            g.place_indication(pickup, drop, 200 + 2 * arrows, &mut self.sorted);
+                            arrows += 1;
+                        }
+                    }
+                }
+                g.place_cursor_box_kind(BoxKind::Regular, h.sel, 0, &mut self.sorted);
             }
             g.flush();
         }
