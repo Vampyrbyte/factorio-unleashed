@@ -17,6 +17,7 @@ use unleashed_world::{CHUNK_SIZE, EntityProto, PlayerState, World};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::graphics::{Graphics, Placed, SortKey, WireEnds, position_variation, stack_offsets};
 use crate::ground::{NearGround, blocking_ids};
+use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
 use crate::lighting::{self, LitLamp};
 use crate::machines::MachineLook;
@@ -1373,14 +1374,8 @@ impl EntityLooks {
 /// direction (`dir4`, 0 north .. 3 west), as the arm drawing turns the pickup point.
 fn arm_spec(pos: [f64; 2], dir4: u8, arm: &InserterArm) -> ArmSpec {
     let turned = |[x, y]: [f32; 2]| {
-        let (x, y) = (x as f64, y as f64);
-        let (x, y) = match dir4 {
-            0 => (x, y),
-            1 => (-y, x),
-            2 => (-x, -y),
-            _ => (y, -x),
-        };
-        [pos[0] + x, pos[1] + y]
+        let t = highlight::turn_quarter([x as f64, y as f64], dir4);
+        [pos[0] + t[0], pos[1] + t[1]]
     };
     ArmSpec {
         base: pos,
