@@ -5,7 +5,8 @@
   "water goes first (its pond reaches y 16..63, under the transitions scene's sand margin, which ends",
   "at y 21). Each case: at (X,Y tiles), zoom (default 1), size (WxH, default 1024x1024), water_tick",
   "(default 0), optionally crop [x, y, w, h] for the report (default: the worst-scoring window), and look:",
-  "what a person checks in it with look.py."
+  "what a person checks in it with look.py.",
+  "A case with `play` (a list of steps) is played by a person in look.py: it isn't captured (harness.py skips it), and look.py prints the steps and the keys the client read from the running game's config."
  ],
  "scenes": [
   {"name": "water", "at": "0,40"},
@@ -31,6 +32,26 @@
   {"name": "logistics", "at": "-60,-80", "size": "1536x1024", "look": "items move along belts at the game's speed and spacing; through the underground, splitter, turn and side-load; inserter hands swing and carry items"},
   {"name": "movers", "at": "170,-80", "size": "1536x1024", "look": "biters walk to and fro with running legs, the car drives a circle with its wheels turning, a character walks a square: all move smoothly (no 30 Hz stepping) and face where they go"},
   {"name": "splitters", "at": "-60,-110", "size": "1536x1024", "look": "three splitters, inputs from the west, saturated by loaders. Top: output priority north, the south output stays empty. Middle: the south output is blocked (backed up), all items go north. Bottom: both inputs saturated, both outputs flow. Items keep their spacing through each splitter, no flicker or lane switching"},
-  {"name": "steam-engine", "at": "112,-82", "size": "512x384", "look": "the steam engine runs"}
+  {"name": "steam-engine", "at": "112,-82", "size": "512x384", "look": "the steam engine runs"},
+  {"name": "play-walk", "at": "80,-80", "play": [
+    "Walk with each of your four move keys, then two at once for the diagonals. Tap one briefly too. The character on the right should start the moment you press and stop the moment you let go, at the same place as the game's on the left: no slide back, jump or stutter after you stop.",
+    "Hold Shift (or Ctrl) while walking: it still walks.",
+    "Walk into a machine head-on: the character stops at its edge in both windows, without bouncing back.",
+    "Walk at an angle into the side of a machine or a row of them: it slides along the side, as the game's does, with no stutter or snapping.",
+    "While walking: running legs, facing the way you go; standing still when you stop, facing the same way."
+  ]},
+  {"name": "play-water", "at": "-3,15", "zoom": 1, "play": [
+    "Walk into the water from the sand: the character stops at the water's edge, where the game's stops.",
+    "Walk along the shore at an angle into it: it slides along the edge, with no snapping or jumping."
+  ]},
+  {"name": "play-hands", "at": "-60,-80", "play": [
+    "Move the mouse over chests, belts, inserters and the substations: the game's cursor box (four corner brackets) fits round each, follows the mouse from one to the next, and isn't there over bare ground.",
+    "Hold your mine key over a chest or a belt within reach: the character stands and swings, the thing goes away in both windows, and mining stops when you let go.",
+    "Hold a move key and the mine key together over something: the character stands while it mines, then walks on when the thing is gone.",
+    "Press your rotate key over an inserter or a belt: it turns the same way in both windows; the reverse-rotate key turns it back.",
+    "Stand by a belt with items on it and hold your pick-up key: the items in reach leave the belt in both windows and don't flicker back.",
+    "Press your map key: the move keys and a left-drag pan the view and the character stands. Press it again: the view goes back to following the character.",
+    "Zoom in and out with your zoom keys or wheel: it zooms about the character."
+  ]}
  ]
 }

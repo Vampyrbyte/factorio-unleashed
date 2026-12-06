@@ -776,7 +776,11 @@ wiring, camera on the predicted character, cursor box. 3: building. Then tester,
 WK1; CB1, GR1, GW1, IW1). Gates don't block (they open for the character); cliffs don't yet.
 New options: `--spectate` (no input, free camera; `--auto-pan` implies it), `--factorio-config`.
 The client's install defaults to the running game's (its log's read-data path). Next: a live play
-test (look.py), then wave 3 (building).
+test (look.py: `play-walk`, `play-water`, `play-hands`: play cases print numbered steps and the
+keys the client read), then wave 3 (building).
+
+**To do later (from the user's look.py, 2026-12-06):** the shadow along the shore is too dark
+(`shore` failed).
 
 ## Phases
 

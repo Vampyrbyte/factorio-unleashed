@@ -191,7 +191,8 @@ def update_baseline(path, baseline, results):
 def main():
     args = parse_args()
     spec = json.loads(args.cases.read_text())
-    cases = [c for c in spec["cases"] if not args.only or c["name"] in args.only]
+    # Play cases are played by a person in look.py, not captured.
+    cases = [c for c in spec["cases"] if "play" not in c and (not args.only or c["name"] in args.only)]
     if args.only and len(cases) != len(set(args.only)):
         sys.exit(f"unknown case in {args.only}; the cases are {[c['name'] for c in spec['cases']]}")
     baseline = json.loads(args.baseline.read_text()) if args.baseline.exists() else {}

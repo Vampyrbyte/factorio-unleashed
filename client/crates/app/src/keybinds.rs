@@ -107,6 +107,29 @@ pub fn parse_binding(s: &str) -> Option<Binding> {
     Some(Binding { mods, input })
 }
 
+/// A binding as a person reads it: modifiers, then the key (`W`, `1`, `ArrowUp`), mouse button or wheel.
+pub fn describe(b: &Binding) -> String {
+    let mut parts = Vec::new();
+    for (on, name) in [(b.mods.shift, "SHIFT"), (b.mods.control, "CONTROL"), (b.mods.alt, "ALT")] {
+        if on {
+            parts.push(name.to_string());
+        }
+    }
+    parts.push(match b.input {
+        Input::Mouse(MouseButton::Left) => "left mouse button".to_string(),
+        Input::Mouse(MouseButton::Right) => "right mouse button".to_string(),
+        Input::Mouse(MouseButton::Middle) => "middle mouse button".to_string(),
+        Input::Mouse(m) => format!("mouse {m:?}"),
+        Input::WheelUp => "wheel up".to_string(),
+        Input::WheelDown => "wheel down".to_string(),
+        Input::Key(k) => {
+            let name = format!("{k:?}");
+            name.strip_prefix("Key").or_else(|| name.strip_prefix("Digit")).unwrap_or(&name).to_string()
+        }
+    });
+    parts.join(" + ")
+}
+
 /// The input named by the last part of a binding: a mouse button, a wheel turn or a key.
 fn parse_input(name: &str) -> Option<Input> {
     Some(match name {
@@ -328,7 +351,7 @@ impl Keybinds {
     /// From the file at `path`; logs which file it read (info), or that it is missing (warn), in
     /// which case every control has its default.
     pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
+        let binds = match std::fs::read_to_string(path) {
             Ok(text) => {
                 log::info!("keybinds: read {}", path.display());
                 Self::parse(&text)
@@ -337,7 +360,24 @@ impl Keybinds {
                 log::warn!("keybinds: can't read {} ({e}); using the default keys", path.display());
                 Self::parse("")
             }
-        }
+        };
+        // One line naming every control's keys (tools/capture/look.py shows it to the tester).
+        log::info!("keys: {}", binds.summary());
+        binds
+    }
+
+    /// Every control and its bindings, e.g. `move-up=W, pick-items=F, reverse-rotate=SHIFT + R`
+    /// (alternatives after `/`; `(unbound)` for none).
+    pub fn summary(&self) -> String {
+        Control::ALL
+            .iter()
+            .map(|&c| {
+                let keys: Vec<String> = self.bindings(c).iter().map(describe).collect();
+                let keys = if keys.is_empty() { "(unbound)".to_string() } else { keys.join(" / ") };
+                format!("{}={keys}", c.name())
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// The control's bindings (main first, then the alternative), possibly none.
@@ -458,5 +498,14 @@ mod tests {
         }
         let kb = Keybinds::load(&path);
         assert!(!kb.bindings(Control::PickItems).is_empty());
+    }
+
+    #[test]
+    fn the_summary_names_every_control_in_readable_keys() {
+        let s = Keybinds::parse("").summary();
+        assert!(s.starts_with("move-up=W, move-down=S"), "{s}");
+        assert!(s.contains("mine=right mouse button"), "{s}");
+        assert!(s.contains("reverse-rotate=SHIFT + R"), "{s}");
+        assert!(s.contains("toggle-map=Tab / M"), "{s}");
     }
 }
