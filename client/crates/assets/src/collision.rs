@@ -2,8 +2,11 @@
 //! entity prototypes and tiles block it, and the tiles' walking speed modifiers.
 //!
 //! A prototype's collision layers are its own `collision_mask`, else its type's default from
-//! `utility-constants`. Only the `character` prototype the game plays is named; everything else
-//! is found by type and layer, so mods work as vanilla does.
+//! `utility-constants`. The character's layers are those of the prototype named `character` (or the
+//! type's default); everything else is found by type and layer, so mods work as vanilla does.
+//! Gates are left out (they open for a character walking up to them), and cliffs (their boxes
+//! depend on the cliff's orientation). Moving things (units, vehicles) are in `blocking` too, but
+//! come to the client as movers, not as the static entities collision is checked against.
 
 use std::collections::{HashMap, HashSet};
 
@@ -97,7 +100,7 @@ impl CollisionDb {
         let Some(types) = dump.as_object() else { return db };
         for (type_name, protos) in types {
             // Cliffs' boxes depend on their orientation, which isn't sent yet.
-            if matches!(type_name.as_str(), "character" | "cliff" | "tile") {
+            if matches!(type_name.as_str(), "character" | "cliff" | "gate" | "tile") {
                 continue;
             }
             let Some(protos) = protos.as_object() else { continue };
@@ -232,5 +235,18 @@ mod tests {
         let mask = json!({"layers": {"player": true, "water_tile": false}});
         assert_eq!(layers(&mask), HashSet::from(["player".to_string()]));
         assert!(layers(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn turned_takes_the_nearest_quarter_for_all_16_directions() {
+        let b = [[-1.0, -2.0], [0.0, 1.0]];
+        let quarters = [0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 0, 0];
+        for (dir, q) in quarters.into_iter().enumerate() {
+            let mut want = b;
+            for _ in 0..q {
+                want = [[-want[1][1], want[0][0]], [-want[0][1], want[1][0]]];
+            }
+            assert_eq!(CollisionDb::turned(b, dir as u8), want, "dir {dir}");
+        }
     }
 }
