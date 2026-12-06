@@ -47,19 +47,60 @@ pub enum NetEvent {
     Lost,
 }
 
+/// An entity named in a command: its unit number (0 when it has none), its prototype id and its
+/// position in 1/256 tile (the entity's identity, as the bridge's records give it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub unit: u64,
+    pub proto: u32,
+    pub x: i64,
+    pub y: i64,
+}
+
 /// What the caller asks the network thread to send.
 #[derive(Debug, Clone)]
 pub enum Command {
     /// Stream the square of chunks around `centre` reaching `radius` chunks out.
-    Subscribe { centre: (i32, i32), radius: u32 },
+    Subscribe {
+        centre: (i32, i32),
+        radius: u32,
+    },
     /// Centre (tiles) and radius (tiles) for movers and machine states.
-    Focus { x: f64, y: f64, radius: f64 },
+    Focus {
+        x: f64,
+        y: f64,
+        radius: f64,
+    },
     /// Ask the bridge to read these belt lanes again (`bre`), when a drift check disagrees.
     /// Not resent after a new session: the lanes it names belong to the old one.
-    Reread { keys: Vec<i64> },
+    Reread {
+        keys: Vec<i64>,
+    },
     /// Ask the bridge for these splitter sides' crossing hints (`bsx`): the client doesn't know their
     /// alternation yet. Not resent after a new session.
-    HintAsks { sides: Vec<(u64, u8)> },
+    HintAsks {
+        sides: Vec<(u64, u8)>,
+    },
+    /// Walk in a 16-way direction (only the 8 even ones are used), or stop (None). Repeat every
+    /// ~150 ms while held: the bridge stops it 0.5 s after the last.
+    Walk {
+        dir: Option<u8>,
+    },
+    /// Mine `target` (None: nothing named, the bridge mines what is at the point), the cursor being
+    /// `offset` tiles from the character as the client draws it. Repeat every ~150 ms while held.
+    Mine {
+        target: Option<Target>,
+        offset: [f64; 2],
+    },
+    MineStop,
+    /// Pick up items in reach (Factorio's pick-items held). Repeat every ~150 ms while held.
+    Pickup,
+    PickupStop,
+    /// Rotate the entity (`reverse`: the other way).
+    Rotate {
+        target: Target,
+        reverse: bool,
+    },
 }
 
 pub struct Connection {
@@ -238,6 +279,12 @@ impl Session {
             }
             Command::Reread { keys } => keys.chunks(REREAD_BATCH).map(|l| json!({"t": "bre", "l": l})).collect(),
             Command::HintAsks { sides } => hint_ask_messages(&sides),
+            c @ (Command::Walk { .. }
+            | Command::Mine { .. }
+            | Command::MineStop
+            | Command::Pickup
+            | Command::PickupStop
+            | Command::Rotate { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -350,6 +397,37 @@ fn hint_ask_messages(sides: &[(u64, u8)]) -> Vec<Value> {
         .collect()
 }
 
+/// The message for each of the play commands (`walk`, `mine`, `mine_stop`, `pickup`,
+/// `pickup_stop`, `rotate`). Any other command gives no message here (see `Session::command`).
+fn command_json(c: &Command) -> Vec<Value> {
+    let target = |t: &Target| json!({"u": t.unit, "p": t.proto, "x": t.x, "y": t.y});
+    let fixed = |v: f64| (v * FIXED_ONE).round() as i64;
+    let m = match c {
+        Command::Walk { dir } => json!({"t": "walk", "d": dir.map_or(-1, i64::from)}),
+        Command::Mine { target: Some(t), offset } => {
+            let mut m = json!({"t": "mine"});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            m["ox"] = json!(fixed(offset[0]));
+            m["oy"] = json!(fixed(offset[1]));
+            m
+        }
+        Command::Mine { target: None, offset } => {
+            json!({"t": "mine", "n": 1, "ox": fixed(offset[0]), "oy": fixed(offset[1])})
+        }
+        Command::MineStop => json!({"t": "mine_stop"}),
+        Command::Pickup => json!({"t": "pickup"}),
+        Command::PickupStop => json!({"t": "pickup_stop"}),
+        Command::Rotate { target: t, reverse } => {
+            let mut m = json!({"t": "rotate"});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            m["rev"] = json!(u8::from(*reverse));
+            m
+        }
+        _ => return Vec::new(),
+    };
+    vec![m]
+}
+
 /// The streams this client asks for in `hello`: decoratives, the belt simulation, inserter events
 /// and the items inserters have placed.
 fn hello_fields(m: &mut Value) {
@@ -387,5 +465,40 @@ mod tests {
         assert_eq!(first[1], 1);
         assert_eq!(first[126], 63);
         assert_eq!(msgs[1]["s"], json!([64, 1]));
+    }
+
+    #[test]
+    fn walk_says_its_direction_or_stops() {
+        assert_eq!(command_json(&Command::Walk { dir: Some(4) }), [json!({"t": "walk", "d": 4})]);
+        assert_eq!(command_json(&Command::Walk { dir: None }), [json!({"t": "walk", "d": -1})]);
+    }
+
+    #[test]
+    fn mine_without_a_target_names_nothing_and_gives_the_offset_in_fixed_point() {
+        let c = Command::Mine { target: None, offset: [1.5, -0.25] };
+        assert_eq!(command_json(&c), [json!({"t": "mine", "n": 1, "ox": 384, "oy": -64})]);
+    }
+
+    #[test]
+    fn mine_with_a_target_names_its_identity() {
+        let target = Target { unit: 7, proto: 3, x: 256, y: -128 };
+        let c = Command::Mine { target: Some(target), offset: [0.0, 1.0] };
+        assert_eq!(command_json(&c), [json!({"t": "mine", "u": 7, "p": 3, "x": 256, "y": -128, "ox": 0, "oy": 256})]);
+    }
+
+    #[test]
+    fn rotate_says_which_way() {
+        let target = Target { unit: 7, proto: 3, x: 256, y: -128 };
+        let c = Command::Rotate { target, reverse: true };
+        assert_eq!(command_json(&c), [json!({"t": "rotate", "u": 7, "p": 3, "x": 256, "y": -128, "rev": 1})]);
+        let c = Command::Rotate { target, reverse: false };
+        assert_eq!(command_json(&c)[0]["rev"], 0);
+    }
+
+    #[test]
+    fn the_hold_and_stop_commands_are_bare() {
+        assert_eq!(command_json(&Command::MineStop), [json!({"t": "mine_stop"})]);
+        assert_eq!(command_json(&Command::Pickup), [json!({"t": "pickup"})]);
+        assert_eq!(command_json(&Command::PickupStop), [json!({"t": "pickup_stop"})]);
     }
 }

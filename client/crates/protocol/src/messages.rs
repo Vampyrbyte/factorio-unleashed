@@ -156,6 +156,34 @@ pub struct Me {
     /// The vehicle's speed, thousandths of a tile per tick (negative in reverse).
     #[serde(default)]
     pub vs: Option<i64>,
+    /// While mining: the mined entity's position (1/256 tile).
+    #[serde(default)]
+    pub mx: Option<i64>,
+    #[serde(default)]
+    pub my: Option<i64>,
+}
+
+/// The character tab (`cinfo`): multipliers in thousandths, distances in tenths of a tile.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Default)]
+pub struct CharInfo {
+    /// Running speed, thousandths of normal.
+    #[serde(default)]
+    pub run: i64,
+    /// Equipment's movement bonus, thousandths.
+    #[serde(default)]
+    pub eqmv: i64,
+    /// Mining speed, thousandths of normal.
+    #[serde(default)]
+    pub mine: i64,
+    /// Reach, tenths of a tile.
+    #[serde(default)]
+    pub reach: i64,
+    /// Reach for resources, tenths of a tile.
+    #[serde(default)]
+    pub rreach: i64,
+    /// Pick-up distance, tenths of a tile.
+    #[serde(default)]
+    pub pick: i64,
 }
 
 /// A moving entity (`mv`): `[unit, proto, x, y, orientation?]`.
@@ -443,6 +471,8 @@ pub enum ServerMsg {
     Chunk(ChunkMsg),
     Ents(EntsMsg),
     Me(Me),
+    /// `cinfo`: the character tab (speed multipliers, reach).
+    CharInfo(CharInfo),
     /// `mv`: one part of a round of movers. `period` is the ticks between rounds (`p`, 2 when
     /// absent or 0).
     Movers {
@@ -524,6 +554,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                 })
             }
             "me" => ServerMsg::Me(serde_json::from_value(v)?),
+            "cinfo" => ServerMsg::CharInfo(serde_json::from_value(v)?),
             "mv" => {
                 let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(1) as u32;
                 let list = v.get("l").and_then(Value::as_array).context("mv: no `l`")?;
@@ -960,6 +991,21 @@ mod tests {
         let env = parse_line(r#"{"t":"me","u":5,"x":0,"y":0}"#).unwrap();
         let ServerMsg::Me(m) = env.msg else { panic!("not me") };
         assert_eq!((m.d, m.w, m.a, m.sh, m.m, m.v, m.vs), (0, 0, None, 0, None, None, None));
+    }
+
+    #[test]
+    fn me_carries_the_mined_position() {
+        let env = parse_line(r#"{"t":"me","u":5,"x":0,"y":0,"m":40,"mx":512,"my":-256}"#).unwrap();
+        let ServerMsg::Me(m) = env.msg else { panic!("not me") };
+        assert_eq!((m.m, m.mx, m.my), (Some(40), Some(512), Some(-256)));
+    }
+
+    #[test]
+    fn cinfo_is_decoded_and_unknown_fields_are_ignored() {
+        let env = parse_line(r#"{"t":"cinfo","k":5,"run":1300,"eqmv":0,"reach":100,"pick":10,"craft":1000}"#).unwrap();
+        let ServerMsg::CharInfo(c) = env.msg else { panic!("not cinfo: {:?}", env.msg) };
+        assert_eq!((c.run, c.eqmv, c.reach, c.pick), (1300, 0, 100, 10));
+        assert_eq!((c.mine, c.rreach), (0, 0));
     }
 
     #[test]
