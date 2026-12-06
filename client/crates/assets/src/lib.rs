@@ -2,6 +2,7 @@
 //! it. Wube's files are read from the install at runtime and never copied into this project.
 
 pub mod collision;
+pub mod cursor;
 pub mod graphics;
 pub mod install;
 pub mod items;
@@ -77,6 +78,8 @@ pub struct GraphicsDb {
     pub missing: BTreeMap<String, Vec<String>>,
     /// What blocks a character, and the tiles' walking speeds (see [`collision`]).
     pub collision: CollisionDb,
+    /// The cursor box's pictures (`utility-sprites`), see [`cursor::CursorBox`].
+    pub cursor_box: Option<cursor::CursorBox>,
 }
 
 /// Prototypes the game places in the world have a selection or collision box.
@@ -91,6 +94,7 @@ impl GraphicsDb {
         db.wire_pictures = WirePictures::from_dump(dump);
         db.daytime_lut = DaytimeLut::from_dump(dump);
         db.collision = CollisionDb::from_dump(dump);
+        db.cursor_box = cursor::CursorBox::from_dump(dump);
         log::info!(
             "collision: {} blocking entity prototypes, {} blocking tiles",
             db.collision.blocking.len(),
