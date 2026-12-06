@@ -296,6 +296,9 @@ end
 
 -- Starts automation again when the force has no research going, so the scene's labs keep working.
 local function ensure_research()
+  if storage.all_researched then
+    return -- a play case's setup researched everything: keep it so
+  end
   local force = game.forces.player
   if force.current_research == nil then
     force.technologies["automation"].researched = false
@@ -978,7 +981,39 @@ local function stop_machines(msg)
   return { t = "machines_stopped", id = msg.id }
 end
 
-local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands }
+-- {"t":"setup","research":true,"items":[[name, count], ...],"quickbar":[name or "", ...]}: gets player 1
+-- ready for a play case: every technology researched, the items in its character's main inventory, and
+-- the quickbar's first slots (page 1 first) set to the names given ("" leaves a slot alone).
+local function play_setup(msg)
+  local player = game.get_player(1)
+  if not player then
+    return { t = "shot_error", id = msg.id, error = "no player" }
+  end
+  if msg.research then
+    game.forces.player.research_all_technologies()
+    storage.all_researched = true
+  end
+  local inventory = player.character and player.character.get_main_inventory() or player.get_main_inventory()
+  local missing = {}
+  for _, it in ipairs(msg.items or {}) do
+    local name, count = tostring(it[1]), tonumber(it[2]) or 1
+    local ok, got = pcall(function() return inventory.insert { name = name, count = count } end)
+    if not ok or got < count then
+      missing[#missing + 1] = name
+    end
+  end
+  for i, name in ipairs(msg.quickbar or {}) do
+    if name ~= "" then
+      local page, slot = math.ceil(i / 10), (i - 1) % 10 + 1
+      if not pcall(player.set_quick_bar_slot, page, slot, name) then
+        missing[#missing + 1] = "quickbar " .. name
+      end
+    end
+  end
+  return { t = "setup_done", id = msg.id, missing = missing }
+end
+
+local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup }
 
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)

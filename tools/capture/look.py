@@ -152,6 +152,12 @@ def main():
             zoom = args.zoom or float(case.get("zoom", 1))
             x, y = (float(v) for v in case["at"].split(","))
             capture.request(args, {"t": "goto", "x": x, "y": y, "zoom": zoom}, ("goto_done", "shot_error"))
+            if case.get("setup"):
+                reply = capture.request(args, dict(case["setup"], t="setup"), ("setup_done", "shot_error"))
+                if reply["t"] != "setup_done":
+                    sys.exit(f"the case's setup failed: {reply.get('error')}")
+                missing = reply.get("missing") or []
+                capture.log("set up the player" + (f" (not given: {', '.join(missing)})" if missing else ""))
             print(f"\n[{i}/{len(cases)}] {case['name']} at {case['at']}, zoom {zoom}")
             if case.get("look"):
                 print(f"  look at: {case['look']}")
