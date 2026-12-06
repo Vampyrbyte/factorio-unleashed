@@ -55,6 +55,10 @@ pub struct BuildProto {
     /// It has fluid boxes (`fluid_box`, `fluid_boxes`, `input_fluid_box` or `output_fluid_box`):
     /// flipping changes it.
     pub flippable: bool,
+    /// Transport belts: `related_underground_belt` (the underground a drag crosses obstacles with).
+    pub related_underground: Option<String>,
+    /// Underground belts: `max_distance` (the farthest exit from the entrance, in tiles); 0 otherwise.
+    pub max_distance: u32,
 }
 
 /// The game's preview and ghost tints, RGBA 0-1, straight alpha.
@@ -265,6 +269,12 @@ fn build_proto(dump: &Value, kind: &str, proto: &Value) -> Option<BuildProto> {
         flippable: ["fluid_box", "fluid_boxes", "input_fluid_box", "output_fluid_box"]
             .iter()
             .any(|k| proto.get(k).is_some()),
+        related_underground: proto
+            .get("related_underground_belt")
+            .and_then(Value::as_str)
+            .filter(|u| !u.is_empty())
+            .map(String::from),
+        max_distance: num(proto, "max_distance").map_or(0, |d| d.max(0.0) as u32),
     })
 }
 
@@ -386,7 +396,14 @@ mod tests {
                     }
                 ]
             }},
-            "transport-belt": {"transport-belt": {"collision_box": [[-0.4, -0.4], [0.4, 0.4]]}},
+            "transport-belt": {"transport-belt": {
+                "collision_box": [[-0.4, -0.4], [0.4, 0.4]],
+                "related_underground_belt": "underground-belt"
+            }},
+            "underground-belt": {"underground-belt": {
+                "collision_box": [[-0.4, -0.4], [0.4, 0.4]],
+                "max_distance": 5
+            }},
             "locomotive": {"locomotive": {"collision_box": [[-1.0, -2.0], [1.0, 2.0]]}},
             "item": {
                 "transport-belt": {"stack_size": 100, "place_result": "transport-belt"},
@@ -410,6 +427,17 @@ mod tests {
     /// The fixture's entity `name` (of any type), as a building.
     fn entity(db: &BuildDb, name: &str) -> BuildProto {
         db.entities[name].clone()
+    }
+
+    #[test]
+    fn a_belt_names_its_underground_and_the_underground_its_reach() {
+        let db = BuildDb::from_dump(&fixture());
+        let belt = entity(&db, "transport-belt");
+        assert_eq!(belt.related_underground.as_deref(), Some("underground-belt"));
+        assert_eq!(belt.max_distance, 0);
+        let under = entity(&db, "underground-belt");
+        assert_eq!(under.related_underground, None);
+        assert_eq!(under.max_distance, 5);
     }
 
     #[test]

@@ -278,6 +278,8 @@ mod tests {
             not_self: false,
             tile_rules: vec![],
             flippable: false,
+            related_underground: None,
+            max_distance: 0,
         }
     }
 

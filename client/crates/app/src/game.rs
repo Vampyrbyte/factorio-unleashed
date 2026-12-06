@@ -15,7 +15,9 @@ use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
 use unleashed_world::walk::{WalkPredictor, Walker};
 use unleashed_world::{CHUNK_SIZE, EntityProto, PlayerState, World};
 
+use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
+use crate::belts::dir4;
 use crate::graphics::{BoxKind, Graphics, Placed, SortKey, WireEnds, position_variation, stack_offsets};
 use crate::ground::{NearGround, blocking_ids};
 use crate::hand::{Hand, Pipette, Slot, count, held_slot};
@@ -625,6 +627,96 @@ impl Game {
         let flippable =
             building_of(self.graphics.as_ref()).and_then(|db| db.entities.get(&p.entity)).is_some_and(|e| e.flippable);
         build_json_of(p, &self.hand, flippable, &self.world.main_slots, super_forced)
+    }
+
+    /// A belt drag starting at the preview `p`, when it is a transport belt (by type).
+    pub fn belt_drag_start(&self, p: &Preview) -> Option<BeltDrag> {
+        let db = building_of(self.graphics.as_ref())?;
+        (db.entities.get(&p.entity)?.kind == "transport-belt")
+            .then(|| BeltDrag::start([p.pos[0].floor() as i64, p.pos[1].floor() as i64], dir4(p.dir)))
+    }
+
+    /// One drag build: `item` on `tile` facing `dir` (0 north .. 3 west), a ghost or not.
+    fn drag_build(&self, item: &str, tile: [i64; 2], dir: u8, ghost: bool, super_forced: bool) -> Command {
+        Command::Build {
+            item: item.to_string(),
+            x: ((tile[0] as f64 + 0.5) * FIXED_ONE).round() as i64,
+            y: ((tile[1] as f64 + 0.5) * FIXED_ONE).round() as i64,
+            dir: dir * 4,
+            ghost,
+            super_forced,
+            mirror: false,
+            slot: if ghost { None } else { held_slot(&self.world.main_slots, item) },
+        }
+    }
+
+    /// What `tile` is to a belt drag of `belt` (an entity name) going `dir`: see `Spot`. `me` is the
+    /// character's position; `ghost` drags have no reach.
+    fn drag_spot(&self, db: &BuildDb, belt: &str, tile: [i64; 2], dir: u8, me: Option<[f64; 2]>, ghost: bool) -> Spot {
+        if let Some(node) = self.belts.node((tile[0], tile[1])) {
+            return match (node.dir + 4 - dir) % 4 {
+                0 => Spot::Same,
+                2 => Spot::Free,
+                _ => Spot::Blocked,
+            };
+        }
+        let Some(proto) = db.entities.get(belt) else { return Spot::Blocked };
+        let builder = match (me, self.character_build(db)) {
+            (Some(pos), Some(proto)) => Some(Builder { pos, proto }),
+            _ => None,
+        };
+        let reach = if ghost { None } else { Some(self.world.build_reach()) };
+        let pos = [tile[0] as f64 + 0.5, tile[1] as f64 + 0.5];
+        match placement::check(&self.world, db, belt, proto, pos, dir * 4, builder.as_ref(), reach) {
+            Verdict::Buildable => Spot::Free,
+            Verdict::Blocked => Spot::Blocked,
+            Verdict::TooFar => Spot::TooFar,
+        }
+    }
+
+    /// Moves the belt drag on to the cursor's `tile` and returns the `build` commands for it: belts with
+    /// the preview's item, undergrounds with the item that places the belt's `related_underground`.
+    /// `me`: the character's position.
+    pub fn drag_belts(
+        &self,
+        drag: &mut BeltDrag,
+        p: &Preview,
+        tile: [i64; 2],
+        me: Option<[f64; 2]>,
+        super_forced: bool,
+    ) -> Vec<Command> {
+        let Some(db) = building_of(self.graphics.as_ref()) else { return Vec::new() };
+        let Some(belt) = db.entities.get(&p.entity) else { return Vec::new() };
+        let dir = drag.dir();
+        let under_item = belt.related_underground.as_ref().and_then(|u| db.placed_by.get(u)?.first());
+        let under = belt.related_underground.as_ref().zip(under_item).and_then(|(u, item)| {
+            let max_distance = db.entities.get(u)?.max_distance;
+            let have = if p.ghost { u32::MAX } else { count(&self.world.main_slots, item) };
+            Some(Under { max_distance, have })
+        });
+        let steps = drag.advance(tile, |t| self.drag_spot(db, &p.entity, t, dir, me, p.ghost), under);
+        steps
+            .into_iter()
+            .filter_map(|step| match step {
+                Step::Belt { tile, dir } => Some(self.drag_build(&p.item, tile, dir, p.ghost, super_forced)),
+                Step::Underground { tile, dir } => Some(self.drag_build(under_item?, tile, dir, p.ghost, super_forced)),
+            })
+            .collect()
+    }
+
+    /// Rotate mid-drag with belts in the hand: turns the drag to the hand's new direction and returns
+    /// the build that turns the head belt. None when the hand holds no transport belt.
+    pub fn turn_belt_drag(&self, drag: &mut BeltDrag, super_forced: bool) -> Option<Command> {
+        let db = building_of(self.graphics.as_ref())?;
+        let item = self.hand.item.as_deref()?;
+        let (_, proto) = db.item_entity(item)?;
+        if proto.kind != "transport-belt" {
+            return None;
+        }
+        let dir = dir4(self.hand.build_dir(proto));
+        let ghost = self.preview.as_ref().is_some_and(|p| p.ghost);
+        drag.turn(dir);
+        Some(self.drag_build(item, drag.head(), drag.dir(), ghost, super_forced))
     }
 
     /// Quickbar key `n` (1-10): picks the item on the quickbar's page (see `Hand::quickbar`).

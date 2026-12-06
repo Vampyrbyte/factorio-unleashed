@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use unleashed_protocol::{Command, Target};
 
+use crate::belt_drag::BeltDrag;
 use crate::hand::Drag;
 use crate::keybinds::{Control, Input, Keybinds, Mods};
 use crate::placement::Verdict;
@@ -74,6 +75,8 @@ pub struct Controls {
     pub build_pressed: bool,
     /// Where the held build key last built, so a drag builds once per spot.
     pub drag: Drag,
+    /// A belt drag in progress (the build key held with belts).
+    pub belt_drag: Option<BeltDrag>,
     sent_walk: Option<(Option<u8>, Instant)>,
     sent_mine: Option<(Option<Target>, Instant)>,
     sent_pick: Option<Instant>,
@@ -102,6 +105,7 @@ impl Controls {
         self.build = None;
         self.build_pressed = false;
         self.drag.stop();
+        self.belt_drag = None;
     }
 
     /// A build input pressed or let go (not in the map view: the map view has no building). A press
