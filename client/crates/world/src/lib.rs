@@ -9,8 +9,8 @@ pub mod walk;
 use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
-    ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntsMsg, FIXED_ONE, NamedProtos, ServerMsg, Sky,
-    States,
+    CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntsMsg, FIXED_ONE, NamedProtos, ServerMsg,
+    Sky, States,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -140,6 +140,8 @@ pub struct PlayerState {
     pub vehicle: Option<u64>,
     /// Tiles per tick.
     pub vehicle_speed: Option<f64>,
+    /// Where the character is mining (tiles), while it mines.
+    pub mining_at: Option<[f64; 2]>,
 }
 
 pub struct World {
@@ -188,6 +190,8 @@ pub struct World {
     pub wind: Option<(f32, f32)>,
     /// The controlled character's state (`me`), beyond its position.
     pub player_state: PlayerState,
+    /// The character tab, once the bridge sent it.
+    pub char_info: Option<CharInfo>,
     /// Ticks between mover updates (`mv`'s `p`), from the latest complete round. 2 until one comes.
     pub mover_period: u32,
     /// The tick of the latest complete `mv` round (the tick its last part was sent at).
@@ -222,6 +226,7 @@ impl Default for World {
             modules: HashMap::new(),
             wind: None,
             player_state: PlayerState::default(),
+            char_info: None,
             mover_period: 2,
             movers_tick: 0,
         }
@@ -243,6 +248,7 @@ impl World {
                 self.decorative_protos.clear();
                 self.prototypes_ready = false;
                 self.wind = None;
+                self.char_info = None;
                 self.clear_world();
                 self.player = Some((w.u, [w.x as f64 / FIXED_ONE, w.y as f64 / FIXED_ONE]));
             }
@@ -286,8 +292,13 @@ impl World {
                     mining: m.m.map(|m| m.min(100) as f32 / 100.0),
                     vehicle: m.v,
                     vehicle_speed: m.vs.map(|s| s as f64 / 1000.0),
+                    mining_at: match (m.m, m.mx, m.my) {
+                        (Some(_), Some(x), Some(y)) => Some([x as f64 / FIXED_ONE, y as f64 / FIXED_ONE]),
+                        _ => None,
+                    },
                 };
             }
+            ServerMsg::CharInfo(c) => self.char_info = Some(*c),
             ServerMsg::Movers { part, parts, period, movers } => {
                 if *part == 1 {
                     self.mv_round.clear();
@@ -316,6 +327,13 @@ impl World {
             // The client doesn't take these in yet (the app does).
             ServerMsg::HandEvents(_) | ServerMsg::PickedUp(_) | ServerMsg::BeltSim(_) | ServerMsg::Other(_) => {}
         }
+    }
+
+    /// The character's running speed multiplier: (run + eqmv) / 1000, or 1 before any `cinfo` (and
+    /// 1 when the result isn't positive).
+    pub fn run_factor(&self) -> f64 {
+        let f = self.char_info.map_or(1.0, |c| (c.run + c.eqmv) as f64 / 1000.0);
+        if f <= 0.0 { 1.0 } else { f }
     }
 
     fn clear_world(&mut self) {
@@ -671,10 +689,47 @@ mod tests {
                 mining: Some(0.4),
                 vehicle: Some(9),
                 vehicle_speed: Some(-0.15),
+                mining_at: None,
             }
         );
         w.clear_world();
         assert_eq!(w.player_state, PlayerState::default());
+    }
+
+    #[test]
+    fn me_sets_the_mined_position_only_while_mining() {
+        let mut w = World::default();
+        let mining =
+            unleashed_protocol::parse_line(r#"{"t":"me","u":5,"x":0,"y":0,"m":40,"mx":512,"my":-256}"#).unwrap();
+        w.apply(mining.tick, &mining.msg);
+        assert_eq!(w.player_state.mining_at, Some([2.0, -1.0]));
+        let stopped = unleashed_protocol::parse_line(r#"{"t":"me","u":5,"x":0,"y":0}"#).unwrap();
+        w.apply(stopped.tick, &stopped.msg);
+        assert_eq!(w.player_state.mining_at, None);
+    }
+
+    #[test]
+    fn cinfo_sets_the_run_factor_and_a_welcome_forgets_it() {
+        let mut w = World::default();
+        assert_eq!(w.run_factor(), 1.0);
+        let env = unleashed_protocol::parse_line(
+            r#"{"t":"cinfo","k":5,"run":1300,"eqmv":0,"reach":100,"pick":10,"craft":1000}"#,
+        )
+        .unwrap();
+        w.apply(env.tick, &env.msg);
+        assert_eq!(w.char_info.map(|c| (c.reach, c.pick)), Some((100, 10)));
+        assert_eq!(w.run_factor(), 1.3);
+        w.apply(None, &welcome_message());
+        assert_eq!(w.char_info, None);
+        assert_eq!(w.run_factor(), 1.0);
+    }
+
+    #[test]
+    fn run_factor_adds_equipment_and_never_goes_to_zero() {
+        let with =
+            |run, eqmv| World { char_info: Some(CharInfo { run, eqmv, ..Default::default() }), ..Default::default() };
+        assert_eq!(with(1000, 250).run_factor(), 1.25);
+        assert_eq!(with(-2000, 500).run_factor(), 1.0);
     }
 
     #[test]

@@ -81,7 +81,15 @@ mod tests {
     }
 
     fn state(shooting: bool, mining: Option<f32>) -> PlayerState {
-        PlayerState { walking: false, angle: None, shooting, mining, vehicle: None, vehicle_speed: None }
+        PlayerState {
+            walking: false,
+            angle: None,
+            shooting,
+            mining,
+            vehicle: None,
+            vehicle_speed: None,
+            mining_at: None,
+        }
     }
 
     #[test]
