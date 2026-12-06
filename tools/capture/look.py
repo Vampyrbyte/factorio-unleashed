@@ -62,7 +62,8 @@ def close_client(proc):
             proc.wait()
 
 
-# The controls each play case's steps use, in the order they are shown.
+# The controls a play case's steps use, in the order they are shown, unless the case lists its own
+# (`controls`).
 PLAY_CONTROLS = ["move-up", "move-down", "move-left", "move-right", "mine", "pick-items", "rotate",
                  "reverse-rotate", "toggle-map", "zoom-in", "zoom-out"]
 
@@ -88,7 +89,7 @@ def show_play(case, log_path):
     print("  PLAY: click the client window (right) so it gets the keyboard, then use your Factorio keys.")
     if keys:
         print("  Your keys (from the config the game loaded):")
-        for name in PLAY_CONTROLS:
+        for name in case.get("controls", PLAY_CONTROLS):
             if name in keys:
                 print(f"    {name:15} {keys[name]}")
     else:

@@ -6,7 +6,7 @@
   "at y 21). Each case: at (X,Y tiles), zoom (default 1), size (WxH, default 1024x1024), water_tick",
   "(default 0), optionally crop [x, y, w, h] for the report (default: the worst-scoring window), and look:",
   "what a person checks in it with look.py.",
-  "A case with `play` (a list of steps) is played by a person in look.py: it isn't captured (harness.py skips it), and look.py prints the steps and the keys the client read from the running game's config."
+  "A case with `play` (a list of steps) is played by a person in look.py: it isn't captured (harness.py skips it), and look.py prints the steps and the keys the client read from the running game's config (the case's `controls`, else the walking and mining ones)."
  ],
  "scenes": [
   {"name": "water", "at": "0,40"},
@@ -56,6 +56,20 @@
     "Stand by a belt with items on it and hold your pick-up key: the items in reach leave the belt in both windows and don't flicker back.",
     "Press your map key: the move keys and a left-drag pan the view and the character stands. Press it again: the view goes back to following the character.",
     "Zoom in and out with your zoom keys or wheel: it zooms about the character."
+  ]},
+  {"name": "play-build", "at": "-60,-80", "controls": ["move-up", "move-down", "move-left", "move-right", "mine", "rotate", "reverse-rotate", "build", "build-ghost", "super-forced-build", "clear-cursor", "pipette", "flip-horizontal", "flip-vertical", "quick-bar-button-1", "quick-bar-button-2", "quick-bar-button-3", "quick-bar-button-4", "quick-bar-button-5", "quick-bar-button-6", "quick-bar-button-7", "quick-bar-button-8", "quick-bar-button-9", "quick-bar-button-10"], "play": [
+    "Set up in the game window (left): give the character transport belts, inserters, wooden chests, assembling machine 2, an offshore pump and some iron plates (e.g. the console: /c game.player.insert{name='transport-belt', count=100}, and the same for each), and put each on the quickbar's first page (pick it up, click a quickbar slot). The client takes its quickbar from the game.",
+    "Press the quickbar key of the belts: a belt follows the mouse in the client, snapped to the tiles, drawn over everything, without the yellow cursor box. Press the same key again: the hand empties. Press it again, then your clear-cursor key: it empties too.",
+    "With belts in the hand, press rotate and reverse-rotate: the belt in the hand turns, and the belt or inserter under it does NOT turn. With an empty hand, rotate turns the hovered thing as before.",
+    "Move the belt over open ground near you: drawn as the plain belt. Over a chest or a machine: drawn red. Far away (past your reach, about 10 tiles): drawn faint. Over water: red (the nearest water is the pond the play-water case starts at, -3,15; check it there on the way to the pump step). Over an existing belt facing another way: plain (it would turn it).",
+    "Click on open ground in reach: the belt appears in both windows, facing the way the hand showed, and the game's inventory count drops by one.",
+    "Hold the build key and sweep the mouse along a row: a belt goes down on each tile the cursor crosses, none doubled, none over the chest you sweep past. Let go: building stops.",
+    "Take the assembling machine 2 (3x3): its preview sits on the same tiles the game would put it (compare by building it). Press flip-horizontal and flip-vertical, then build: the game's machine is flipped (its pipe connections are mirrored in the game window; the client's preview isn't drawn mirrored yet). Wooden chests don't flip.",
+    "Walk to the pond at -3,15 with the offshore pump in the hand, at its edge: plain only where the game allows it (land under it, water in front), red elsewhere. Build one.",
+    "Hold Shift and click with the belts: a blue ghost belt appears in both windows, without using a belt, and may be out of reach. Build a real belt on the ghost: the ghost goes and the belt stays, in both windows.",
+    "Use up a whole item (or take one you have none of from the quickbar): the preview turns blue (ghost) and clicking places ghosts.",
+    "Empty the hand, point at an inserter and press pipette: the hand holds inserters, facing as that one does.",
+    "Hold iron plates: nothing is drawn at the mouse, and clicking does nothing. Your mine key still mines while the hand holds anything."
   ]}
  ]
 }
