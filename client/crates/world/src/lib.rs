@@ -59,6 +59,8 @@ pub struct Entity {
     pub belt_output: bool,
     /// A resource's amount left in it (`extra.a`), when the bridge sent one.
     pub amount: Option<u32>,
+    /// On an entity ghost: the prototype id of the entity it stands for (`extra.gh`).
+    pub ghost: Option<u32>,
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
@@ -97,6 +99,7 @@ impl From<&EntityRecord> for Entity {
         };
         let belt_output = extra.and_then(|e| e.get("u")).and_then(|u| u.as_str()) == Some("o");
         let amount = extra.and_then(|e| e.get("a")).and_then(|a| u32::try_from(a.as_u64()?).ok());
+        let ghost = extra.and_then(|e| e.get("gh")).and_then(|g| u32::try_from(g.as_u64()?).ok());
         Self {
             unit: r.unit,
             proto: r.proto,
@@ -109,6 +112,7 @@ impl From<&EntityRecord> for Entity {
             tree_colour: index("tc"),
             belt_output,
             amount,
+            ghost,
         }
     }
 }
@@ -145,6 +149,9 @@ pub struct PlayerState {
     /// Where the character is mining (tiles), while it mines.
     pub mining_at: Option<[f64; 2]>,
 }
+
+/// The bridge's allowance on the build distance (it measures to the entity's centre).
+pub const REACH_SLACK: f64 = 1.5;
 
 pub struct World {
     pub surface: Option<String>,
@@ -199,6 +206,12 @@ pub struct World {
     pub mover_period: u32,
     /// The tick of the latest complete `mv` round (the tick its last part was sent at).
     pub movers_tick: u64,
+    /// The quickbar's 100 slots (`qb`), "" for empty; empty until the bridge sends it.
+    pub quickbar: Vec<String>,
+    /// The quickbar's active page, 1-10 (1 until the bridge says).
+    pub quickbar_page: u32,
+    /// The main inventory's slots (`slots`), None for an empty one.
+    pub main_slots: Vec<Option<(String, u32)>>,
 }
 
 impl Default for World {
@@ -232,6 +245,9 @@ impl Default for World {
             char_info: None,
             mover_period: 2,
             movers_tick: 0,
+            quickbar: Vec::new(),
+            quickbar_page: 1,
+            main_slots: Vec::new(),
         }
     }
 }
@@ -341,6 +357,12 @@ impl World {
             ServerMsg::Statuses(l) => self.statuses.extend(l.iter().copied()),
             ServerMsg::Modules(l) => self.modules.extend(l.iter().cloned()),
             ServerMsg::Wind { speed, orientation } => self.wind = Some((*speed, *orientation)),
+            ServerMsg::Quickbar { page, items } => {
+                self.quickbar = items.clone();
+                self.quickbar_page = *page;
+            }
+            ServerMsg::Slots { main: Some(main) } => self.main_slots = main.clone(),
+            ServerMsg::Slots { main: None } => {}
             // The client doesn't take these in yet (the app does).
             ServerMsg::HandEvents(_)
             | ServerMsg::PickedUp(_)
@@ -355,6 +377,14 @@ impl World {
     pub fn run_factor(&self) -> f64 {
         let f = self.char_info.map_or(1.0, |c| (c.run + c.eqmv) as f64 / 1000.0);
         if f <= 0.0 { 1.0 } else { f }
+    }
+
+    /// How far from the character a build may go, in tiles, as the bridge checks it: `cinfo.build`
+    /// tenths of a tile (10 tiles when there is no `cinfo` or it is 0), plus `REACH_SLACK`.
+    pub fn build_reach(&self) -> f64 {
+        let build = self.char_info.map_or(0, |c| c.build);
+        let tiles = if build > 0 { build as f64 / 10.0 } else { 10.0 };
+        tiles + REACH_SLACK
     }
 
     fn clear_world(&mut self) {
@@ -455,7 +485,8 @@ impl World {
 
     /// Puts an `add` or `upd` record's entity in its chunk, replacing the one it names if there. A
     /// change to a chunk the world doesn't hold is dropped: the chunk's snapshot will have it. A
-    /// lamp's states are forgotten, as `ents` does; other entities keep theirs.
+    /// lamp's states are forgotten, as `ents` does; other entities keep theirs. A new entity (not a
+    /// ghost) drops the ghost on its spot.
     fn put_entity(&mut self, r: &EntityRecord) {
         let key = Self::chunk_of(r.x, r.y);
         if !self.chunks.contains_key(&key) {
@@ -467,8 +498,13 @@ impl World {
             self.lamp_colours.remove(&r.unit);
             self.always_on.remove(&r.unit);
         }
+        let entity = Entity::from(r);
         if let Some(chunk) = self.chunks.get_mut(&key) {
-            chunk.entities.push(Entity::from(r));
+            // An entity built on a ghost's spot replaces the ghost (robots don't say so).
+            if entity.ghost.is_none() {
+                chunk.entities.retain(|e| !(e.ghost == Some(r.proto) && e.x == r.x && e.y == r.y));
+            }
+            chunk.entities.push(entity);
         }
     }
 
@@ -942,6 +978,81 @@ mod tests {
         assert_eq!(w.states.get(&9), Some(&1));
         w.apply(None, &ServerMsg::Added(EntityRecord { unit: 7, proto: 2, x: 0, y: 0, dir: 0, extra: None }));
         assert!(!w.states.contains_key(&7));
+    }
+
+    #[test]
+    fn ghost_comes_from_extra_gh() {
+        let e = Entity::from(&record(Some(json!({"gh": 3}))));
+        assert_eq!(e.ghost, Some(3));
+        assert_eq!(Entity::from(&record(Some(json!({"gh": "x"})))).ghost, None);
+        assert_eq!(Entity::from(&record(None)).ghost, None);
+    }
+
+    /// A world with chunk (0, 0) holding a ghost of proto 3 (unit 5, at 384, 384).
+    fn world_with_a_ghost() -> World {
+        let mut w = World::default();
+        let ghost = EntityRecord { unit: 5, proto: 9, x: 384, y: 384, dir: 0, extra: Some(json!({"gh": 3})) };
+        w.apply(None, &ServerMsg::Ents(EntsMsg { cx: 0, cy: 0, part: 1, parts: 1, entities: vec![ghost] }));
+        w
+    }
+
+    #[test]
+    fn an_entity_built_on_a_ghost_drops_the_ghost() {
+        let mut w = world_with_a_ghost();
+        w.apply(None, &ServerMsg::Added(record_at(7, 384, 384, 0)));
+        assert_eq!(units_in(&w, (0, 0)), vec![7]);
+    }
+
+    #[test]
+    fn a_ghost_stays_for_another_spot_or_another_entity() {
+        let mut w = world_with_a_ghost();
+        w.apply(None, &ServerMsg::Added(record_at(7, 640, 384, 0)));
+        assert_eq!(units_in(&w, (0, 0)), vec![5, 7]);
+        let other = EntityRecord { unit: 8, proto: 4, x: 384, y: 384, dir: 0, extra: None };
+        w.apply(None, &ServerMsg::Added(other));
+        assert_eq!(units_in(&w, (0, 0)), vec![5, 7, 8]);
+    }
+
+    #[test]
+    fn a_new_ghost_keeps_the_ghost_on_its_spot() {
+        let mut w = world_with_a_ghost();
+        let again = EntityRecord { unit: 6, proto: 9, x: 384, y: 384, dir: 0, extra: Some(json!({"gh": 3})) };
+        w.apply(None, &ServerMsg::Added(again));
+        assert_eq!(units_in(&w, (0, 0)), vec![5, 6]);
+    }
+
+    #[test]
+    fn build_reach_is_the_build_distance_plus_the_slack() {
+        let with = |build| World { char_info: Some(CharInfo { build, ..Default::default() }), ..Default::default() };
+        assert_eq!(with(100).build_reach(), 11.5);
+        assert_eq!(with(60).build_reach(), 7.5);
+        assert_eq!(with(0).build_reach(), 11.5);
+        assert_eq!(World::default().build_reach(), 11.5);
+    }
+
+    #[test]
+    fn cinfo_build_is_read_into_the_char_info() {
+        let mut w = World::default();
+        let env = unleashed_protocol::parse_line(r#"{"t":"cinfo","k":5,"build":100}"#).unwrap();
+        w.apply(env.tick, &env.msg);
+        assert_eq!(w.char_info.map(|c| c.build), Some(100));
+        assert_eq!(w.build_reach(), 11.5);
+    }
+
+    #[test]
+    fn quickbar_and_main_inventory_are_kept_and_an_absent_main_keeps_the_old() {
+        let mut w = World::default();
+        assert_eq!(w.quickbar_page, 1);
+        let qb = unleashed_protocol::parse_line(r#"{"t":"qb","p":2,"l":["iron-chest","",""]}"#).unwrap();
+        w.apply(qb.tick, &qb.msg);
+        assert_eq!((w.quickbar_page, w.quickbar.len()), (2, 3));
+        assert_eq!(w.quickbar[0], "iron-chest");
+        let slots = unleashed_protocol::parse_line(r#"{"t":"slots","l":{"main":[["iron-plate",50],0]}}"#).unwrap();
+        w.apply(slots.tick, &slots.msg);
+        assert_eq!(w.main_slots, vec![Some(("iron-plate".to_string(), 50)), None]);
+        let none = unleashed_protocol::parse_line(r#"{"t":"slots","l":{}}"#).unwrap();
+        w.apply(none.tick, &none.msg);
+        assert_eq!(w.main_slots.len(), 2);
     }
 
     #[test]

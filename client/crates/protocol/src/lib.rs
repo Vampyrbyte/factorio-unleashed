@@ -101,6 +101,19 @@ pub enum Command {
         target: Target,
         reverse: bool,
     },
+    /// Build one `item` at `x`, `y` (1/256 tile; the bridge snaps it) facing `dir` (16-way).
+    /// `ghost`: an entity ghost instead; `super_forced`: a super-forced ghost; `mirror`: flipped;
+    /// `slot`: the main inventory slot (1-based) the hand takes it from.
+    Build {
+        item: String,
+        x: i64,
+        y: i64,
+        dir: u8,
+        ghost: bool,
+        super_forced: bool,
+        mirror: bool,
+        slot: Option<u32>,
+    },
 }
 
 pub struct Connection {
@@ -284,7 +297,8 @@ impl Session {
             | Command::MineStop
             | Command::Pickup
             | Command::PickupStop
-            | Command::Rotate { .. }) => command_json(&c),
+            | Command::Rotate { .. }
+            | Command::Build { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -398,7 +412,7 @@ fn hint_ask_messages(sides: &[(u64, u8)]) -> Vec<Value> {
 }
 
 /// The message for each of the play commands (`walk`, `mine`, `mine_stop`, `pickup`,
-/// `pickup_stop`, `rotate`). Any other command gives no message here (see `Session::command`).
+/// `pickup_stop`, `rotate`, `build`). Any other command gives no message here (see `Session::command`).
 fn command_json(c: &Command) -> Vec<Value> {
     let target = |t: &Target| json!({"u": t.unit, "p": t.proto, "x": t.x, "y": t.y});
     let fixed = |v: f64| (v * FIXED_ONE).round() as i64;
@@ -421,6 +435,22 @@ fn command_json(c: &Command) -> Vec<Value> {
             let mut m = json!({"t": "rotate"});
             m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
             m["rev"] = json!(u8::from(*reverse));
+            m
+        }
+        Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot } => {
+            let mut m = json!({"t": "build", "item": item, "x": x, "y": y, "d": dir});
+            if *ghost {
+                m["ghost"] = json!(1);
+            }
+            if *super_forced {
+                m["sf"] = json!(1);
+            }
+            if *mirror {
+                m["m"] = json!(1);
+            }
+            if let Some(slot) = slot {
+                m["hs"] = json!(slot);
+            }
             m
         }
         _ => return Vec::new(),
@@ -493,6 +523,41 @@ mod tests {
         assert_eq!(command_json(&c), [json!({"t": "rotate", "u": 7, "p": 3, "x": 256, "y": -128, "rev": 1})]);
         let c = Command::Rotate { target, reverse: false };
         assert_eq!(command_json(&c)[0]["rev"], 0);
+    }
+
+    #[test]
+    fn build_says_what_where_and_which_slot() {
+        let c = Command::Build {
+            item: "transport-belt".into(),
+            x: 384,
+            y: -128,
+            dir: 4,
+            ghost: false,
+            super_forced: false,
+            mirror: false,
+            slot: Some(3),
+        };
+        assert_eq!(
+            command_json(&c),
+            [json!({"t": "build", "item": "transport-belt", "x": 384, "y": -128, "d": 4, "hs": 3})]
+        );
+    }
+
+    #[test]
+    fn build_flags_are_sent_only_when_set() {
+        let c = Command::Build {
+            item: "stone-wall".into(),
+            x: 0,
+            y: 0,
+            dir: 0,
+            ghost: true,
+            super_forced: true,
+            mirror: true,
+            slot: None,
+        };
+        let m = &command_json(&c)[0];
+        assert_eq!((m["ghost"].as_u64(), m["sf"].as_u64(), m["m"].as_u64()), (Some(1), Some(1), Some(1)));
+        assert!(m.get("hs").is_none());
     }
 
     #[test]
