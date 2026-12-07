@@ -768,14 +768,12 @@ fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
     None
 }
 
-/// Builds with the hand while a build key is held: at once for a press, else as a drag moves on to a
-/// spot it doesn't overlap, and only where the preview is buildable. A press is used up this frame,
-/// with or without a preview to build.
 /// Makes a rotate key's turn pressed mid-drag (`Controls::turn_pending`): the drag and the hand turn
 /// towards the preview's tile, and the turn's builds are sent (see `Game::turn_belt_drag`). `me`: the
 /// character's position.
 fn turn_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     let Some(ghost) = c.turn_pending.take() else { return };
+    // (No preview this frame, e.g. the cursor left the window: the press is dropped.)
     let Some(p) = game.preview.as_ref() else { return };
     let cursor = [p.pos[0].floor() as i64, p.pos[1].floor() as i64];
     let Some(drag) = c.belt_drag.as_mut() else { return };
@@ -785,6 +783,9 @@ fn turn_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     }
 }
 
+/// Builds with the hand while a build key is held: at once for a press, else as a drag moves on to a
+/// spot it doesn't overlap, and only where the preview is buildable. A press is used up this frame,
+/// with or without a preview to build.
 fn build_with_hand(game: &Game, c: &mut Controls, me: Option<[f64; 2]>) {
     let pressed = std::mem::take(&mut c.build_pressed);
     let (Some(mode), Some(p)) = (c.build, game.preview.as_ref()) else { return };
