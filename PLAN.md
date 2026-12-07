@@ -377,7 +377,7 @@ doesn't change renderer code unless asked.
 
 ## Working with agents
 
-The work is split between a planner and three subagents in `.claude/agents/`:
+The work is split between a planner and four subagents in `.claude/agents/`:
 
 | Agent | Model | Job |
 |---|---|---|
@@ -385,6 +385,7 @@ The work is split between a planner and three subagents in `.claude/agents/`:
 | `unleashed-coder` | Haiku | Implements one brief in its own worktree and commits there |
 | `unleashed-reviewer` | Sonnet | Reviews the branch against its brief: bugs, rules, tests, quality. Read-only |
 | `factorio-tester` | Sonnet | Captures and harness runs against the game. Read-only |
+| `look-case-writer` | Haiku | Writes the look.py cases in `tools/capture/cases.json` from the planner's list of checks; returns the look.py command. Doesn't commit |
 
 **The loop for each task:** brief → coder (worktree) → reviewer → fixes, as a follow-up
 brief to the coder → tester, when the change is visible → planner merges into `main` and
