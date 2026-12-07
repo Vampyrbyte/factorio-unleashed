@@ -1048,6 +1048,27 @@ impl Graphics {
         }
     }
 
+    /// Adds a pole's supply area: its `radius_visualisation_picture` stretched over the square of side
+    /// `2 * supply` (tiles) centred on `at`. Sort key `(OBJECT_PASS, RenderLayer::AirObject, i64::MIN,
+    /// i64::MIN, sub)`. Nothing when the database has no picture for `entity`.
+    pub fn place_supply_area(
+        &mut self,
+        entity: &str,
+        at: [f64; 2],
+        supply: f64,
+        sub: u16,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        // The database is taken out while the sprite is pushed (the picture is read from it).
+        let Some(db) = self.db.take() else { return };
+        if let Some(layer) = db.power.radius_picture.get(entity) {
+            let side = (2.0 * supply) as f32;
+            let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, sub);
+            self.push_layer(&layer.rect, (at[0], at[1]), [side, side], 0.0, layer.tint, key, out);
+        }
+        self.db = Some(db);
+    }
+
     /// Adds a cursor box round `b` (`[x1, y1, x2, y2]`, tiles) in the picture of `kind`: the whole-box
     /// picture when `b` is within 0.01 of one tile both ways, else the four corners from
     /// `corner_places`. Sort key `(OBJECT_PASS, RenderLayer::AirObject, i64::MAX, i64::MAX, i)` with `i` from
@@ -2133,6 +2154,42 @@ mod tests {
                 assert!((s.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn a_supply_area_is_a_square_of_twice_the_supply_distance() {
+        let picture = Layer {
+            rect: SpriteRect { file: Arc::from("supply.png"), x: 0, y: 0, w: 64, h: 64 },
+            scale: 1.0,
+            shift: [0.0, 0.0],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            render_layer: None,
+            anim: None,
+        };
+        let power = unleashed_assets::power::PowerDb {
+            radius_picture: HashMap::from([("pole".to_string(), picture.clone())]),
+            ..Default::default()
+        };
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        g.regions
+            .insert(picture.rect.clone(), Region::Ready(AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] }));
+        g.db = Some(GraphicsDb { power, ..Default::default() });
+
+        let mut out = Vec::new();
+        g.place_supply_area("pole", [4.5, 4.5], 2.5, 3, &mut out);
+        assert_eq!(out.len(), 1, "one sprite");
+        let (key, sprite) = &out[0];
+        assert_eq!(*key, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 3));
+        assert_eq!(sprite.size, [5.0, 5.0]);
+
+        // An entity without a supply picture draws nothing.
+        let mut none = Vec::new();
+        g.place_supply_area("bare", [0.0, 0.0], 2.5, 0, &mut none);
+        assert!(none.is_empty());
     }
 
     /// A wire graphics database: a flat copper wire and shadow, each one region ready.

@@ -163,6 +163,22 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_pole_wires_to_the_units_its_answer_lists() {
+        let ends = wire_ends();
+        // The preview (unit u64::MAX, as the game draws the hand's pole) lists poles 1 and 2; neither
+        // real pole lists anything.
+        let preview: &[u64] = &[1, 2];
+        let (none, none2): (&[u64], &[u64]) = (&[], &[]);
+        let poles = [
+            pole(u64::MAX, [10.0, 0.0], &ends, preview),
+            pole(1, [0.0, 0.0], &ends, none),
+            pole(2, [20.0, 0.0], &ends, none2),
+        ];
+        let spans = spans(&poles, &facings(&poles));
+        assert_eq!(spans.len(), 2, "one wire to each real pole");
+    }
+
+    #[test]
     fn unknown_targets_make_no_span() {
         let ends = wire_ends();
         let (c1, c2): (&[u64], &[u64]) = (&[3], &[]);

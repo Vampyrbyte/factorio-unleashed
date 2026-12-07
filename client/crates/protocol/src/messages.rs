@@ -549,6 +549,14 @@ pub enum ServerMsg {
     },
     /// `msg`: a line the bridge has for the player (why a mine was refused...).
     Notice(String),
+    /// `pwr`: the answer to `Command::PoleWires`: the request's `id`, the snapped spot (1/256 tiles)
+    /// and the unit numbers of the poles a pole there would wire to (none when the spot is blocked).
+    PoleWires {
+        id: u32,
+        x: i64,
+        y: i64,
+        units: Vec<u64>,
+    },
     /// A message type the client doesn't handle yet.
     Other(String),
 }
@@ -651,6 +659,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "u.ss" => ServerMsg::Statuses(records::<2>(array(&v, "l")).map(|[u, s]| (u as u64, s as u8)).collect()),
             "u.md" => ServerMsg::Modules(modules(array(&v, "l"))),
             "u.wd" => wind(&v)?,
+            "pwr" => pole_wires(&v)?,
             "msg" => ServerMsg::Notice(v.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
             _ => ServerMsg::Other(t.clone()),
         })
@@ -869,6 +878,15 @@ fn lane_reads(l: &[Value]) -> Vec<LaneRead> {
     out
 }
 
+/// `pwr`: `i` (the request's id), `x`, `y` (the snapped spot, 1/256 tiles) required; `w` the unit
+/// numbers (none when absent).
+fn pole_wires(v: &Value) -> Result<ServerMsg> {
+    let int = |k: &str| v.get(k).and_then(Value::as_i64).with_context(|| format!("pwr: no `{k}`"));
+    let units =
+        v.get("w").and_then(Value::as_array).map_or_else(Vec::new, |l| l.iter().filter_map(Value::as_u64).collect());
+    Ok(ServerMsg::PoleWires { id: int("i")? as u32, x: int("x")?, y: int("y")?, units })
+}
+
 /// `u.wd`: the speed in 1/100000 tiles per tick and the orientation in 1/1000 turn.
 fn wind(v: &Value) -> Result<ServerMsg> {
     let field = |k: &str| v.get(k).and_then(Value::as_f64).with_context(|| format!("u.wd: no `{k}`"));
@@ -1036,6 +1054,26 @@ mod tests {
         let env = parse_line(r#"{"t":"u.ss","l":[7,3,8,1]}"#).unwrap();
         let ServerMsg::Statuses(s) = env.msg else { panic!("not statuses") };
         assert_eq!(s, [(7, 3), (8, 1)]);
+    }
+
+    #[test]
+    fn pole_wires_answer_says_its_spot_and_units() {
+        let env = parse_line(r#"{"t":"pwr","i":5,"x":1280,"y":-512,"w":[7,9]}"#).unwrap();
+        let ServerMsg::PoleWires { id, x, y, units } = env.msg else { panic!("not pole wires: {:?}", env.msg) };
+        assert_eq!((id, x, y), (5, 1280, -512));
+        assert_eq!(units, [7, 9]);
+    }
+
+    #[test]
+    fn a_blocked_spot_has_no_units() {
+        let env = parse_line(r#"{"t":"pwr","i":6,"x":0,"y":0,"w":[]}"#).unwrap();
+        let ServerMsg::PoleWires { units, .. } = env.msg else { panic!("not pole wires") };
+        assert!(units.is_empty());
+    }
+
+    #[test]
+    fn pole_wires_need_their_spot() {
+        assert!(parse_line(r#"{"t":"pwr","i":6,"y":0,"w":[]}"#).is_err());
     }
 
     #[test]

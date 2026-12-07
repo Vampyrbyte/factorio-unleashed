@@ -173,11 +173,21 @@ pub struct Game {
     /// The player's pose this frame: the time it was asked for and the answer (the camera and the
     /// scene both ask; it is worked out once). Cleared when messages are applied.
     pose_cache: Option<(f64, Option<Pose>)>,
+    /// The last answer to a pole question (`pwr`): the item and spot it is for (1/256 tiles) and the
+    /// units the pole there would wire to (see `ask_pole_wires`).
+    pole_probe: Option<(String, [i64; 2], Vec<u64>)>,
+    /// The last question: the item, the spot (1/256 tiles) and the frame it was asked on.
+    pole_asked: Option<(String, [i64; 2], u64)>,
+    /// The frames the scene has been drawn for (counts for `pole_asked`).
+    frame: u64,
     /// The placement spots of the hand's entity in view (see `place_spots`): the entity's name, the
     /// view's chunk-rounded tile bounds (`place_spots::view_chunks`), the world's `tiles_rev` they were
     /// worked out at, and the spots. Worked out again only when one of those changes.
     spot_cache: Option<SpotCache>,
 }
+
+/// Frames between two asks about the same pole spot (the answer changes when poles are built).
+const POLE_ASK_FRAMES: u64 = 60;
 
 impl Game {
     pub fn connect(bridge_port: u16, binary: bool, graphics: Option<Graphics>) -> Result<Self> {
@@ -235,6 +245,9 @@ impl Game {
             blocking: HashMap::new(),
             blocking_for: 0,
             pose_cache: None,
+            pole_probe: None,
+            pole_asked: None,
+            frame: 0,
             spot_cache: None,
         })
     }
@@ -343,6 +356,15 @@ impl Game {
                             self.last_pos.clear();
                         }
                         ServerMsg::Notice(text) => log::info!("bridge: {text}"),
+                        ServerMsg::PoleWires { id, x, y, units } => {
+                            // Only the answer to the last question counts, and it is for that question's item.
+                            if let Some((item, spot, frame)) = &self.pole_asked
+                                && *frame as u32 == *id
+                                && *spot == [*x, *y]
+                            {
+                                self.pole_probe = Some((item.clone(), *spot, units.clone()));
+                            }
+                        }
                         ServerMsg::BeltSim(b) => {
                             apply_belt_sim(&mut self.belt_sim, b);
                             if !b.meta.is_empty() {
@@ -719,6 +741,23 @@ impl Game {
         self.graphics.as_ref()?.db.as_ref()?.power.wire_reach.get(entity).copied()
     }
 
+    /// Asks the bridge which poles the hand's pole would wire to at the preview's spot, for its item:
+    /// once per item and spot, and again every `POLE_ASK_FRAMES` frames. Clears the answer while the
+    /// hand holds no pole. Called once a frame, by `scene`.
+    fn ask_pole_wires(&mut self) {
+        self.frame += 1;
+        let Some(p) = pole_preview(self.preview.as_ref(), self.graphics.as_ref()) else {
+            self.pole_probe = None;
+            self.pole_asked = None;
+            return;
+        };
+        let (item, spot) = (p.item.clone(), fixed_spot(p.pos));
+        if ask_due(self.pole_asked.as_ref(), &item, spot, self.frame) {
+            self.pole_asked = Some((item.clone(), spot, self.frame));
+            self.send(Command::PoleWires { item, x: spot[0], y: spot[1], id: self.frame as u32 });
+        }
+    }
+
     /// Whether `entity` is a pipe-to-ground, by its type in the build data.
     pub fn is_pipe_to_ground(&self, entity: &str) -> bool {
         building_of(self.graphics.as_ref())
@@ -941,6 +980,7 @@ impl Game {
     ) -> (&[SpriteInstance], &[BoxInstance], Lighting) {
         self.boxes.clear();
         self.sorted.clear();
+        self.ask_pole_wires();
         // The belt simulation runs at the animation clock; the lanes it asks to be read again go to
         // the bridge.
         let (tick, _) = belt_time(ticks);
@@ -1041,11 +1081,15 @@ impl Game {
                 }
             }
         }
-        // Poles in reach, for their copper wires: each pole's facing, and its wires between poles.
+        // Poles in reach, for their copper wires: each pole's facing, and its wires between poles. With a
+        // pole in the hand, the preview joins them, wired as the bridge's answer says (when the answer is
+        // for its spot), and the supply areas are the preview's and the poles' in reach.
         // The database's borrow ends with `poles`, before the graphics are borrowed mutably.
-        let (pole_dir, spans) = {
+        let hand = pole_preview(self.preview.as_ref(), self.graphics.as_ref());
+        let (pole_dir, spans, areas) = {
             let db = self.graphics.as_ref().and_then(|g| g.db.as_ref());
             let mut poles = Vec::new();
+            let mut areas: Vec<(&str, [f64; 2], f64)> = Vec::new();
             if let Some(db) = db {
                 for cy in lo.y as i32 - 1..=hi.y as i32 + 1 {
                     for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
@@ -1054,12 +1098,29 @@ impl Game {
                             if e.unit == 0 || e.ghost.is_some() {
                                 continue;
                             }
-                            let Some(ends) = w.entity_protos.get(&e.proto).and_then(|p| db.poles.get(&p.name)) else {
-                                continue;
-                            };
+                            let Some(proto) = w.entity_protos.get(&e.proto) else { continue };
                             let pos = [e.x as f64 / 256.0, e.y as f64 / 256.0];
+                            if let Some(&supply) = db.power.supply.get(&proto.name)
+                                && hand.is_some()
+                            {
+                                areas.push((proto.name.as_str(), pos, supply));
+                            }
+                            let Some(ends) = db.poles.get(&proto.name) else { continue };
                             poles.push(wires::PoleAt { unit: e.unit, pos, ends, copper: &e.copper });
                         }
+                    }
+                }
+                // A real pole already on the preview's spot is drawn with its own areas and wires: no preview.
+                if let Some(p) = hand
+                    && !spot_taken(&poles, fixed_spot(p.pos))
+                {
+                    if let Some(&supply) = db.power.supply.get(&p.entity) {
+                        areas.push((p.entity.as_str(), p.pos, supply));
+                    }
+                    // The answer counts only for the preview's own item and spot (1/256 tiles).
+                    let units = probe_units(self.pole_probe.as_ref(), &p.item, fixed_spot(p.pos));
+                    if let (Some(ends), Some(units)) = (db.poles.get(&p.entity), units) {
+                        poles.push(wires::PoleAt { unit: u64::MAX, pos: p.pos, ends, copper: units });
                     }
                 }
             }
@@ -1067,7 +1128,7 @@ impl Game {
             let spans = wires::spans(&poles, &facing);
             let pole_dir: HashMap<u64, u8> =
                 poles.iter().map(|p| (p.unit, wires::facing_dir16(facing[&p.unit], p.ends.ends.len()))).collect();
-            (pole_dir, spans)
+            (pole_dir, spans, areas)
         };
         // Lamps' darkness thresholds by prototype, read before the graphics are borrowed mutably.
         let lamps: HashMap<u32, (f32, f32)> = self
@@ -1688,6 +1749,10 @@ impl Game {
             let wire_ends: Vec<WireEnds> =
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
             g.place_wires(&wire_ends, &mut self.sorted);
+            // The supply areas, with a pole in the hand (see `areas` above).
+            for (sub, (entity, at, supply)) in areas.iter().enumerate() {
+                g.place_supply_area(entity, *at, *supply, sub as u16, &mut self.sorted);
+            }
             // The placement spots of the hand's entity: on the ground pass, under the belts and buildings.
             if let Some((name, _, _, spots)) = &self.spot_cache {
                 g.place_spots(name, spots, &mut self.sorted);
@@ -1830,6 +1895,39 @@ fn look_of(
 /// The build data of the graphics database, when it is loaded.
 fn building_of(graphics: Option<&Graphics>) -> Option<&BuildDb> {
     graphics?.db.as_ref().map(|db| &db.building)
+}
+
+/// The preview when it builds an electric pole (by its entity's type), else None.
+fn pole_preview<'a>(preview: Option<&'a Preview>, graphics: Option<&Graphics>) -> Option<&'a Preview> {
+    let p = preview?;
+    let db = building_of(graphics)?;
+    (db.entities.get(&p.entity)?.kind == "electric-pole").then_some(p)
+}
+
+/// A spot (tiles) as the bridge's 1/256 tile fixed point.
+fn fixed_spot(pos: [f64; 2]) -> [i64; 2] {
+    [(pos[0] * FIXED_ONE).round() as i64, (pos[1] * FIXED_ONE).round() as i64]
+}
+
+/// Whether a pole question must be asked now: none was asked for this item and spot, or the last one was
+/// `POLE_ASK_FRAMES` or more frames ago. `asked`: the last question (item, spot, frame).
+fn ask_due(asked: Option<&(String, [i64; 2], u64)>, item: &str, spot: [i64; 2], frame: u64) -> bool {
+    match asked {
+        Some((a_item, a_spot, at)) => a_item != item || *a_spot != spot || frame - at >= POLE_ASK_FRAMES,
+        None => true,
+    }
+}
+
+/// The units of the answer, when it is for this item at this spot (an answer for another item or spot
+/// draws nothing).
+fn probe_units<'a>(probe: Option<&'a (String, [i64; 2], Vec<u64>)>, item: &str, spot: [i64; 2]) -> Option<&'a [u64]> {
+    let (p_item, p_spot, units) = probe?;
+    (p_item == item && *p_spot == spot).then_some(units.as_slice())
+}
+
+/// Whether a real pole of `poles` stands at `spot` (1/256 tiles): then the hand's pole is not drawn there.
+fn spot_taken(poles: &[wires::PoleAt], spot: [i64; 2]) -> bool {
+    poles.iter().any(|p| fixed_spot(p.pos) == spot)
 }
 
 /// The farthest an underground named `name` pairs, in tiles: a belt's max distance, or a pipe-to-ground's
@@ -2455,6 +2553,38 @@ mod tests {
             let found = undergrounds_in(&chunks_of(list), &[7], [0, 0], [6, 6]);
             assert_eq!(found.get(&[3, 3]), Some(&(false, 1)));
         }
+    }
+
+    #[test]
+    fn a_pole_question_is_asked_once_per_item_and_spot_and_again_after_sixty_frames() {
+        let asked = ("small-electric-pole".to_string(), [256, 512], 10);
+        let same = Some(&asked);
+        assert!(!ask_due(same, "small-electric-pole", [256, 512], 11));
+        assert!(!ask_due(same, "small-electric-pole", [256, 512], 69));
+        assert!(ask_due(same, "small-electric-pole", [256, 512], 70), "60 frames on");
+        assert!(ask_due(same, "small-electric-pole", [512, 512], 11), "another spot");
+        assert!(ask_due(same, "medium-electric-pole", [256, 512], 11), "another item at the same spot");
+        assert!(ask_due(None, "small-electric-pole", [256, 512], 0));
+    }
+
+    #[test]
+    fn an_answer_draws_only_for_its_item_and_spot() {
+        let probe = ("small-electric-pole".to_string(), [256, 512], vec![7, 9]);
+        let some = Some(&probe);
+        assert_eq!(probe_units(some, "small-electric-pole", [256, 512]), Some(&[7, 9][..]));
+        assert_eq!(probe_units(some, "medium-electric-pole", [256, 512]), None);
+        assert_eq!(probe_units(some, "small-electric-pole", [0, 0]), None);
+        assert_eq!(probe_units(None, "small-electric-pole", [256, 512]), None);
+    }
+
+    #[test]
+    fn a_real_pole_on_the_spot_takes_it() {
+        use unleashed_assets::PoleWires;
+        let ends = PoleWires { ends: Vec::new() };
+        let poles = [wires::PoleAt { unit: 4, pos: [1.0, 2.0], ends: &ends, copper: &[] }];
+        assert!(spot_taken(&poles, [256, 512]));
+        assert!(!spot_taken(&poles, [256, 513]), "a spot beside it is free");
+        assert!(!spot_taken(&[], [256, 512]));
     }
 
     #[test]
