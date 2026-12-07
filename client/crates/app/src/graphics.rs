@@ -1116,7 +1116,8 @@ impl Graphics {
         if let Some(layer) = db.placeable_spot.get(entity) {
             for (i, at) in spots.iter().enumerate() {
                 let centre = (at[0] + layer.shift[0] as f64, at[1] + layer.shift[1] as f64);
-                let key = (0, RenderLayer::Floor, i64::MIN, i64::MIN, i as u16);
+                // Spots past the last u16 share the last key: the order among them doesn't matter.
+                let key = (0, RenderLayer::Floor, i64::MIN, i64::MIN, u16::try_from(i).unwrap_or(u16::MAX));
                 self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, layer.tint, key, out);
             }
         }

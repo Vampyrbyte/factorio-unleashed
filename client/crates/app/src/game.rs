@@ -72,6 +72,10 @@ fn reveal_now(
     }
 }
 
+/// The placement spots kept between frames (`Game::spot_cache`): the entity's name, the view's chunk
+/// bounds, the world's `tiles_rev` they were worked out at, and the spots.
+type SpotCache = (String, [i64; 4], u64, Vec<[f64; 2]>);
+
 pub struct Game {
     reveal: Reveal,
     conn: Connection,
@@ -169,9 +173,9 @@ pub struct Game {
     /// scene both ask; it is worked out once). Cleared when messages are applied.
     pose_cache: Option<(f64, Option<Pose>)>,
     /// The placement spots of the hand's entity in view (see `place_spots`): the entity's name, the
-    /// view's tile bounds (`lo` and `hi` corners as floored and ceiled tiles) and the spots. Worked
-    /// out again only when the name or the bounds change.
-    spot_cache: Option<(String, [i64; 4], Vec<[f64; 2]>)>,
+    /// view's chunk-rounded tile bounds (`place_spots::view_chunks`), the world's `tiles_rev` they were
+    /// worked out at, and the spots. Worked out again only when one of those changes.
+    spot_cache: Option<SpotCache>,
 }
 
 impl Game {
@@ -626,15 +630,11 @@ impl Game {
 
     /// Works out the placement spots of the hand's entity over the view (`centre`, `half_extent`, in
     /// tiles) into `spot_cache`, for `place_spots`. Cleared when the hand holds no entity with a spot
-    /// picture. Worked out again only when the entity or the view's tile bounds change, so spots over
-    /// chunks that arrive later are picked up when the view moves.
+    /// picture. The spots cover whole chunks round the view and are worked out again only when the
+    /// entity, those chunks or the world's tiles (`tiles_rev`, so chunks that arrive later) change.
     fn update_spots(&mut self, centre: DVec2, half_extent: DVec2) {
-        let bounds = [
-            (centre.x - half_extent.x).floor() as i64,
-            (centre.y - half_extent.y).floor() as i64,
-            (centre.x + half_extent.x).ceil() as i64,
-            (centre.y + half_extent.y).ceil() as i64,
-        ];
+        let bounds = place_spots::view_chunks((centre - half_extent).to_array(), (centre + half_extent).to_array());
+        let rev = self.world.tiles_rev;
         let Some(gdb) = self.graphics.as_ref().and_then(|g| g.db.as_ref()) else {
             self.spot_cache = None;
             return;
@@ -647,9 +647,10 @@ impl Game {
             self.spot_cache = None;
             return;
         };
-        if let Some((n, b, _)) = &self.spot_cache
+        if let Some((n, b, r, _)) = &self.spot_cache
             && n.as_str() == name
             && *b == bounds
+            && *r == rev
         {
             return;
         }
@@ -660,7 +661,7 @@ impl Game {
             [bounds[0], bounds[1]],
             [bounds[2] - 1, bounds[3] - 1],
         );
-        self.spot_cache = Some((name.to_string(), bounds, spots));
+        self.spot_cache = Some((name.to_string(), bounds, rev, spots));
     }
 
     /// The character's build data: its prototype's entry in `db`, found by the `character` kind. The
@@ -1644,7 +1645,7 @@ impl Game {
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
             g.place_wires(&wire_ends, &mut self.sorted);
             // The placement spots of the hand's entity: on the ground pass, under the belts and buildings.
-            if let Some((name, _, spots)) = &self.spot_cache {
+            if let Some((name, _, _, spots)) = &self.spot_cache {
                 g.place_spots(name, spots, &mut self.sorted);
             }
             // The build preview: the hand's entity at its spot, tinted by what the check said.
