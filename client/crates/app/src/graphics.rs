@@ -2090,6 +2090,35 @@ mod tests {
     }
 
     /// A wire graphics database: a flat copper wire and shadow, each one region ready.
+    #[test]
+    fn a_gap_is_one_picture_per_tile_strictly_between_the_entrance_and_the_partner() {
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let gap = Layer {
+            rect: SpriteRect { file: std::sync::Arc::from("gap.png"), x: 0, y: 0, w: 32, h: 32 },
+            scale: 1.0,
+            shift: [0.0, 0.0],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            render_layer: None,
+            anim: None,
+        };
+        let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
+        g.regions.insert(gap.rect.clone(), Region::Ready(region));
+        // A partner n tiles east of the entrance at [0, 0]: the n - 1 tiles between get a picture.
+        for (n, pictures) in [(1u32, 0usize), (2, 1), (5, 4)] {
+            let mut out = Vec::new();
+            g.place_gap(&gap, [0, 0], 1, 1, n, [1.0; 4], &mut out);
+            assert_eq!(out.len(), pictures, "for a partner {n} tiles on");
+            for (i, (_, s)) in out.iter().enumerate() {
+                assert_eq!(s.tile, [i as i32 + 1, 0]);
+                assert!((s.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+            }
+        }
+    }
+
     fn wire_graphics() -> Graphics {
         let strip = |file: &str| Layer {
             rect: SpriteRect { file: std::sync::Arc::from(file), x: 0, y: 0, w: 32, h: 4 },

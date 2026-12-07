@@ -13,7 +13,7 @@ use unleashed_protocol::{BeltSimMsg, Command, Connection, FIXED_ONE, NetEvent, S
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
 use unleashed_world::walk::{WalkPredictor, Walker};
-use unleashed_world::{CHUNK_SIZE, EntityProto, PlayerState, World};
+use unleashed_world::{CHUNK_SIZE, Chunk, Entity, EntityProto, PlayerState, World};
 
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
@@ -636,21 +636,7 @@ impl Game {
         // The tiles in reach, one more than the max each way, and the chunks they lie in.
         let reach = max as i64 + 1;
         let (lo, hi) = ([tile[0] - reach, tile[1] - reach], [tile[0] + reach, tile[1] + reach]);
-        let size = CHUNK_SIZE as i64;
-        // Each underground's tile: (is exit, dir 0..3).
-        let mut found: HashMap<[i64; 2], (bool, u8)> = HashMap::new();
-        for cx in lo[0].div_euclid(size)..=hi[0].div_euclid(size) {
-            for cy in lo[1].div_euclid(size)..=hi[1].div_euclid(size) {
-                let Some(chunk) = self.world.chunks.get(&(cx as i32, cy as i32)) else { continue };
-                for e in &chunk.entities {
-                    if !ids.contains(&e.ghost.unwrap_or(e.proto)) {
-                        continue;
-                    }
-                    let at = [(e.x as f64 / FIXED_ONE).floor() as i64, (e.y as f64 / FIXED_ONE).floor() as i64];
-                    found.insert(at, (e.belt_output, dir4(e.dir)));
-                }
-            }
-        }
+        let found = undergrounds_in(&self.world.chunks, &ids, lo, hi);
         let facing = dir4(dir);
         match proto.kind.as_str() {
             "underground-belt" => underground_hand::belt_partner(tile, facing, max, |t| found.get(&t).copied()),
@@ -1800,6 +1786,41 @@ fn underground_reach(db: &GraphicsDb, name: &str) -> Option<u32> {
     }
 }
 
+/// The undergrounds whose prototype id is in `ids` (a ghost by the id it stands for) on the chunks that
+/// cover the tiles `lo..=hi`, by tile: (is exit, dir 0..3). A real one on a tile wins over a ghost there.
+fn undergrounds_in(
+    chunks: &HashMap<(i32, i32), Chunk>,
+    ids: &[u32],
+    lo: [i64; 2],
+    hi: [i64; 2],
+) -> HashMap<[i64; 2], (bool, u8)> {
+    let size = CHUNK_SIZE as i64;
+    let mut found: HashMap<[i64; 2], (bool, u8)> = HashMap::new();
+    for cx in lo[0].div_euclid(size)..=hi[0].div_euclid(size) {
+        for cy in lo[1].div_euclid(size)..=hi[1].div_euclid(size) {
+            let Some(chunk) = chunks.get(&(cx as i32, cy as i32)) else { continue };
+            // Real entities go in after the ghosts, so they replace one on the same tile.
+            let mut entities: Vec<&Entity> = chunk.entities.iter().collect();
+            entities.sort_by_key(|e| e.ghost.is_none());
+            for e in entities {
+                if !ids.contains(&e.ghost.unwrap_or(e.proto)) {
+                    continue;
+                }
+                let at = [(e.x as f64 / FIXED_ONE).floor() as i64, (e.y as f64 / FIXED_ONE).floor() as i64];
+                if at[0] < lo[0] || at[0] > hi[0] || at[1] < lo[1] || at[1] > hi[1] {
+                    continue;
+                }
+                if e.ghost.is_some() {
+                    found.entry(at).or_insert((e.belt_output, dir4(e.dir)));
+                } else {
+                    found.insert(at, (e.belt_output, dir4(e.dir)));
+                }
+            }
+        }
+    }
+    found
+}
+
 /// The entity a hovered target is: its prototype's name and facing, found by `find_hovered`. A ghost
 /// is the entity it stands for.
 fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
@@ -2315,6 +2336,66 @@ mod tests {
             ghost,
             blocked: vec![],
             pair: None,
+        }
+    }
+
+    /// An entity at tile (`x`, `y`) (may be negative) with prototype `proto`, a ghost of `ghost` if given.
+    fn under_at(x: i64, y: i64, proto: u32, ghost: Option<u32>, exit: bool) -> Entity {
+        Entity {
+            unit: 1,
+            proto,
+            x: x * 256 + 128,
+            y: y * 256 + 128,
+            dir: 4,
+            copper: vec![],
+            lamp: None,
+            variation: None,
+            tree_colour: None,
+            belt_output: exit,
+            amount: None,
+            ghost,
+        }
+    }
+
+    /// The chunks holding `list`, each entity in the chunk its tile lies in (negative tiles too).
+    fn chunks_of(list: Vec<Entity>) -> HashMap<(i32, i32), Chunk> {
+        let mut chunks: HashMap<(i32, i32), Chunk> = HashMap::new();
+        for e in list {
+            let tile = [e.x.div_euclid(256), e.y.div_euclid(256)];
+            let key = (tile[0].div_euclid(CHUNK_SIZE as i64) as i32, tile[1].div_euclid(CHUNK_SIZE as i64) as i32);
+            chunks.entry(key).or_default().entities.push(e);
+        }
+        chunks
+    }
+
+    #[test]
+    fn a_partner_across_a_chunk_border_at_negative_tiles_is_found() {
+        // Belts east: the entrance at [-1, -1] (chunk (-1, -1)) is 3 tiles behind the preview at [2, -1]
+        // (chunk (0, -1)).
+        let chunks = chunks_of(vec![under_at(-1, -1, 7, None, false)]);
+        let found = undergrounds_in(&chunks, &[7], [2 - 6, -1 - 6], [2 + 6, -1 + 6]);
+        assert_eq!(found.get(&[-1, -1]), Some(&(false, 1)));
+        assert_eq!(underground_hand::belt_partner([2, -1], 1, 5, |t| found.get(&t).copied()), Some(3));
+    }
+
+    #[test]
+    fn a_ghost_is_matched_by_the_id_it_stands_for_and_others_are_not() {
+        // The ghost's own prototype is 9 and it stands for 7; the one standing for 8 is no underground of ours.
+        let chunks = chunks_of(vec![under_at(3, 3, 9, Some(7), true), under_at(4, 3, 9, Some(8), false)]);
+        let found = undergrounds_in(&chunks, &[7], [0, 0], [6, 6]);
+        assert_eq!(found.get(&[3, 3]), Some(&(true, 1)));
+        assert!(!found.contains_key(&[4, 3]));
+    }
+
+    #[test]
+    fn a_real_underground_wins_over_a_ghost_on_its_tile() {
+        // Whichever order they are listed in, the real one (exit false) is the one found.
+        for list in [
+            vec![under_at(3, 3, 9, Some(7), true), under_at(3, 3, 7, None, false)],
+            vec![under_at(3, 3, 7, None, false), under_at(3, 3, 9, Some(7), true)],
+        ] {
+            let found = undergrounds_in(&chunks_of(list), &[7], [0, 0], [6, 6]);
+            assert_eq!(found.get(&[3, 3]), Some(&(false, 1)));
         }
     }
 

@@ -801,8 +801,9 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
         // A press builds whatever the preview says; a belt drag that hasn't started waits for a
         // preview that can be built, and starts there.
         game.send(game.build_command(p, super_forced));
-        // A pipe-to-ground built by a press turns the hand round, so the next one faces back at it.
-        if pressed && game.is_pipe_to_ground(&p.entity) {
+        // A pipe-to-ground built by a press turns the hand round, so the next one faces back at it. A
+        // press the preview refuses (as `start_due` judges it) builds nothing, so the hand stays.
+        if pressed && start_due(p.verdict, p.ghost) && game.is_pipe_to_ground(&p.entity) {
             game.hand.set_dir((game.hand.dir + 8) % 16);
         }
         c.drag.built(fp);
