@@ -48,6 +48,8 @@ pub struct Preview {
     pub ghost: bool,
     /// The blocked tiles (`blocked_tiles`), for the collision marks; empty unless Blocked.
     pub blocked: Vec<[i64; 2]>,
+    /// An underground's partner: how far behind it the one it would pair with is (see underground_hand).
+    pub pair: Option<u32>,
 }
 
 /// Whether `proto` (named `name`) can go at `pos` (tiles, already snapped) facing `dir`.

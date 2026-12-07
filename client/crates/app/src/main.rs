@@ -25,6 +25,7 @@ mod placement;
 mod smoke;
 mod stats;
 mod terrain;
+mod underground_hand;
 mod wires;
 
 use std::sync::Arc;
@@ -784,7 +785,7 @@ fn turn_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
 /// Builds with the hand while a build key is held: at once for a press, else as a drag moves on to a
 /// spot it doesn't overlap, and only where the preview is buildable. A press is used up this frame,
 /// with or without a preview to build.
-fn build_with_hand(game: &Game, c: &mut Controls, me: Option<[f64; 2]>) {
+fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     let pressed = std::mem::take(&mut c.build_pressed);
     let (Some(mode), Some(p)) = (c.build, game.preview.as_ref()) else { return };
     let super_forced = mode == BuildMode::SuperForced;
@@ -800,6 +801,10 @@ fn build_with_hand(game: &Game, c: &mut Controls, me: Option<[f64; 2]>) {
         // A press builds whatever the preview says; a belt drag that hasn't started waits for a
         // preview that can be built, and starts there.
         game.send(game.build_command(p, super_forced));
+        // A pipe-to-ground built by a press turns the hand round, so the next one faces back at it.
+        if pressed && game.is_pipe_to_ground(&p.entity) {
+            game.hand.set_dir((game.hand.dir + 8) % 16);
+        }
         c.drag.built(fp);
         c.belt_drag = if may_start { start } else { None };
         if let Some(drag) = c.belt_drag.as_mut() {
