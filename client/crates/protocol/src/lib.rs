@@ -421,7 +421,8 @@ fn hint_ask_messages(sides: &[(u64, u8)]) -> Vec<Value> {
 }
 
 /// The message for each of the play commands (`walk`, `mine`, `mine_stop`, `pickup`,
-/// `pickup_stop`, `rotate`, `build`, `pole_wires`). Any other command gives no message here (see `Session::command`).
+/// `pickup_stop`, `rotate`, `build`, `pole_wires`). Any other command gives no message here (see
+/// `Session::command`).
 fn command_json(c: &Command) -> Vec<Value> {
     let target = |t: &Target| json!({"u": t.unit, "p": t.proto, "x": t.x, "y": t.y});
     let fixed = |v: f64| (v * FIXED_ONE).round() as i64;
