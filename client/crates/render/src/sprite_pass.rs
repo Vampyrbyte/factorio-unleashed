@@ -118,15 +118,52 @@ pub(crate) const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Uno
 /// The light buffer's format: linear colour that can go above 1 (lights add up).
 pub(crate) const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+/// The environment variable that overrides the ghost shader's `GHOST_KEEP` (a number from 0 to 1).
+pub(crate) const GHOST_KEEP_ENV: &str = "UNLEASHED_GHOST_KEEP";
+
+/// The line in `sprite.wgsl` that holds `GHOST_KEEP`, which [`sprite_source`] replaces.
+const GHOST_KEEP_LINE: &str = "const GHOST_KEEP: f32 = 0.5;";
+
+/// The sprite shader's source. When `keep` (the value of `UNLEASHED_GHOST_KEEP`) is a number, it is
+/// clamped to 0 to 1 (values below 1e-6 become 0, so no denormal literal reaches the shader) and
+/// written over the default `GHOST_KEEP`; any other value is ignored with a warning. If the shader
+/// no longer has the `GHOST_KEEP` line, the override has no effect and that is warned too. Called
+/// once, when the pass is made.
+pub(crate) fn sprite_source(keep: Option<&str>) -> String {
+    with_ghost_keep(include_str!("sprite.wgsl"), keep)
+}
+
+/// `sprite_source` for a given shader `source` (the sprite shader's text).
+fn with_ghost_keep(source: &str, keep: Option<&str>) -> String {
+    let Some(raw) = keep else { return source.to_string() };
+    match raw.trim().parse::<f32>() {
+        Ok(v) if v.is_finite() => {
+            let v = v.clamp(0.0, 1.0);
+            let v = if v < 1e-6 { 0.0 } else { v };
+            if !source.contains(GHOST_KEEP_LINE) {
+                log::warn!("{GHOST_KEEP_ENV} has no effect: sprite.wgsl's GHOST_KEEP line was changed");
+                return source.to_string();
+            }
+            let line = format!("const GHOST_KEEP: f32 = {v:?};");
+            source.replacen(GHOST_KEEP_LINE, &line, 1)
+        }
+        _ => {
+            log::warn!("{GHOST_KEEP_ENV}={raw:?} isn't a number; the ghost tint keeps its default");
+            source.to_string()
+        }
+    }
+}
+
 impl SpritePass {
     pub(crate) fn new(
         device: &wgpu::Device,
         camera_layout: &wgpu::BindGroupLayout,
         format: wgpu::TextureFormat,
     ) -> Self {
+        let keep = std::env::var(GHOST_KEEP_ENV).ok();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sprites"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("sprite.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(sprite_source(keep.as_deref()).into()),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sprite atlas"),
@@ -514,4 +551,63 @@ fn upload_chunk(
     let entry = chunks.get_mut(&chunk).expect("just inserted");
     queue.write_buffer(&entry.0, 0, bytes);
     entry.1 = instances.len() as u32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parses and validates a WGSL source, as `ghost_pass` tests do.
+    fn validate(source: &str) {
+        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("sprite.wgsl: {e}"));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("sprite.wgsl: {e:?}"));
+    }
+
+    #[test]
+    fn no_override_keeps_the_shader_as_written() {
+        assert_eq!(sprite_source(None), include_str!("sprite.wgsl"));
+    }
+
+    #[test]
+    fn override_replaces_the_ghost_keep_constant() {
+        let source = sprite_source(Some("0.5"));
+        assert!(source.contains("const GHOST_KEEP: f32 = 0.5;"));
+        assert!(!source.contains("const GHOST_KEEP: f32 = 0.0;"));
+        assert_eq!(source.matches("const GHOST_KEEP").count(), 1);
+        validate(&source);
+    }
+
+    #[test]
+    fn override_is_clamped_to_zero_and_one() {
+        assert!(sprite_source(Some("2")).contains("const GHOST_KEEP: f32 = 1.0;"));
+        assert!(sprite_source(Some(" -1 ")).contains("const GHOST_KEEP: f32 = 0.0;"));
+        validate(&sprite_source(Some("1")));
+    }
+
+    #[test]
+    fn tiny_override_becomes_zero() {
+        // A denormal literal would be a bad shader constant; these are written as 0.
+        assert!(sprite_source(Some("1e-7")).contains("const GHOST_KEEP: f32 = 0.0;"));
+        assert!(sprite_source(Some("0.000002")).contains("const GHOST_KEEP: f32 = 2e-6;"));
+    }
+
+    #[test]
+    fn default_shader_has_the_ghost_keep_line_once() {
+        assert_eq!(include_str!("sprite.wgsl").matches(GHOST_KEEP_LINE).count(), 1);
+    }
+
+    #[test]
+    fn override_without_the_line_changes_nothing() {
+        let source = "fn main() {}\n";
+        assert_eq!(with_ghost_keep(source, Some("0.5")), source);
+    }
+
+    #[test]
+    fn bad_override_keeps_the_default() {
+        for raw in ["abc", "NaN", "inf", ""] {
+            assert_eq!(sprite_source(Some(raw)), include_str!("sprite.wgsl"), "value {raw:?}");
+        }
+    }
 }

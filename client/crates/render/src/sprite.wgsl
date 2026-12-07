@@ -160,12 +160,19 @@ const GHOST_LIFT: f32 = 0.05;
 // The fitted colour over the decoded ghost tint (147, 168, 255): the game's ghosts push green up and
 // red down further than the tint alone does (a fitted colour of 0.14, 0.76, 1.15 in linear light).
 const GHOST_GAIN: vec3<f32> = vec3<f32>(0.47, 1.93, 1.155);
+// How much of the texel's own colour a ghost keeps, 0 to 1: 0 is the grey luminance alone, 1 is the
+// full colour. Swept on the capture scene "ghosts" (2026-12-07, 0 to 1 in quarters): 0.5 has the
+// lowest MAE (9.78 against 9.99 for 0) and the belt's arrows keep a green-teal of their own colour, as
+// the game's do. UNLEASHED_GHOST_KEEP overrides it when the shader is built (sprite_pass.rs
+// `sprite_source`), so the line below must stay in this exact form.
+const GHOST_KEEP: f32 = 0.5;
 
 @fragment
 fn fs_ghost(in: Out) -> @location(0) vec4<f32> {
     let texel = masked_texel(in);
     let l = dot(texel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let shade = mix(GHOST_LIFT, 1.0, l);
+    let shade_rgb = mix(vec3<f32>(l), texel.rgb, GHOST_KEEP);
+    let shade = mix(vec3<f32>(GHOST_LIFT), vec3<f32>(1.0), shade_rgb);
     let colour = min(shade * GHOST_GAIN * display_tint(in.tint.rgb), vec3<f32>(1.0));
     return vec4<f32>(colour * texel.a, texel.a);
 }
