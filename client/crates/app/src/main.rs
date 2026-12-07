@@ -22,6 +22,7 @@ mod offscreen;
 mod particles;
 mod pick;
 mod placement;
+mod pole_drag;
 mod smoke;
 mod stats;
 mod terrain;
@@ -47,6 +48,8 @@ use control::{BuildMode, Controls, build_due, ghost_builds};
 use game::{Game, pose_velocity};
 use hand::{Hand, Slot, count, footprint};
 use keybinds::{Control, Input, Keybinds, Mods};
+use placement::Preview;
+use pole_drag::PoleDrag;
 use stats::{FrameLog, FrameStats};
 
 const USAGE: &str = "\
@@ -789,6 +792,25 @@ fn build_with_hand(game: &Game, c: &mut Controls, me: Option<[f64; 2]>) {
     let (Some(mode), Some(p)) = (c.build, game.preview.as_ref()) else { return };
     let super_forced = mode == BuildMode::SuperForced;
     let fp = footprint(p.pos, p.size);
+    // Power poles: a press builds, and a drag builds a pole each time the cursor leaves wire reach of
+    // the last one (see `PoleDrag`). They never start a belt drag or use the plain drag's spacing.
+    if let Some(reach) = game.pole_reach(&p.entity) {
+        let can = start_due(p.verdict, p.ghost);
+        if pressed {
+            game.send(game.build_command(p, super_forced));
+            c.pole_drag = can.then(|| PoleDrag::start(p.pos, reach));
+        } else if let Some(drag) = c.pole_drag.as_mut() {
+            if let Some(spot) = drag.step(p.pos, can) {
+                let at = Preview { pos: spot, ..p.clone() };
+                game.send(game.build_command(&at, super_forced));
+            }
+        } else if can {
+            game.send(game.build_command(p, super_forced));
+            c.pole_drag = Some(PoleDrag::start(p.pos, reach));
+        }
+        return;
+    }
+    c.pole_drag = None;
     // A belt drag stays on its line (see `BeltDrag`); a press starts it, and it ends with a hand of
     // something else.
     let start = game.belt_drag_start(p);
