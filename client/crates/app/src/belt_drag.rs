@@ -151,6 +151,20 @@ impl BeltDrag {
         self.dir = dir % 4;
         Some(Step::Belt { tile: self.head, dir: self.dir })
     }
+
+    /// The direction a rotate key turns the drag to: of the two directions across the line, the one
+    /// on the cursor's side of it (`cursor` a tile). With the cursor on the line, clockwise for
+    /// rotate and anticlockwise for `reverse`. None at an underground exit, which can't turn.
+    pub fn turn_towards(&self, cursor: [i64; 2], reverse: bool) -> Option<u8> {
+        if self.head_exit {
+            return None;
+        }
+        let right = STEP[((self.dir + 1) % 4) as usize];
+        let side = (cursor[0] - self.head[0]) * right[0] + (cursor[1] - self.head[1]) * right[1];
+        let clockwise = (self.dir + 1) % 4;
+        let anticlockwise = (self.dir + 3) % 4;
+        Some(if side > 0 || (side == 0 && !reverse) { clockwise } else { anticlockwise })
+    }
 }
 
 #[cfg(test)]
@@ -256,6 +270,51 @@ mod tests {
         let steps = d.advance([2, 2], |_| Spot::Free, BIG);
         assert_eq!(steps, vec![Step::Belt { tile: [2, 1], dir: 2 }, Step::Belt { tile: [2, 2], dir: 2 }]);
         assert_eq!(d.head(), [2, 2]);
+    }
+
+    #[test]
+    fn a_rotate_mid_drag_turns_towards_the_cursor() {
+        let east = || BeltDrag::start([5, 0], 1);
+        // Above the line: north, with either key.
+        assert_eq!(east().turn_towards([7, -3], false), Some(0));
+        assert_eq!(east().turn_towards([7, -3], true), Some(0));
+        // Below the line: south, with either key.
+        assert_eq!(east().turn_towards([7, 2], false), Some(2));
+        assert_eq!(east().turn_towards([7, 2], true), Some(2));
+        // On the line: clockwise for rotate, anticlockwise for reverse.
+        assert_eq!(east().turn_towards([9, 0], false), Some(2));
+        assert_eq!(east().turn_towards([9, 0], true), Some(0));
+        // A second press, after turning north, turns it east again towards the cursor.
+        let mut d = east();
+        assert_eq!(d.turn(0), Some(Step::Belt { tile: [5, 0], dir: 0 }));
+        assert_eq!(d.turn_towards([8, -3], false), Some(1));
+    }
+
+    #[test]
+    fn a_drag_on_an_exit_does_not_turn_towards_the_cursor() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        d.advance([3, 0], line(&[2], &[], &[]), BIG);
+        assert_eq!(d.head(), [3, 0]);
+        assert_eq!(d.turn_towards([3, -3], false), None);
+        assert_eq!(d.turn_towards([3, -3], true), None);
+    }
+
+    #[test]
+    fn turning_towards_the_cursor_then_advancing_follows_the_cursor() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        d.advance([2, 0], line(&[], &[], &[]), BIG);
+        let dir = d.turn_towards([4, -3], false).unwrap();
+        assert_eq!(dir, 0);
+        assert_eq!(d.turn(dir), Some(Step::Belt { tile: [2, 0], dir: 0 }));
+        let steps = d.advance([4, -3], |_| Spot::Free, BIG);
+        assert_eq!(
+            steps,
+            vec![
+                Step::Belt { tile: [2, -1], dir: 0 },
+                Step::Belt { tile: [2, -2], dir: 0 },
+                Step::Belt { tile: [2, -3], dir: 0 },
+            ]
+        );
     }
 
     #[test]

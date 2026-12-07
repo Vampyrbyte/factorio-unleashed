@@ -709,19 +709,33 @@ impl Game {
             .collect()
     }
 
-    /// Rotate mid-drag with belts in the hand: turns the drag to the hand's new direction and returns
-    /// the build that turns the head belt. None when the hand holds no transport belt.
-    pub fn turn_belt_drag(&self, drag: &mut BeltDrag, super_forced: bool) -> Option<Command> {
-        let db = building_of(self.graphics.as_ref())?;
-        let item = self.hand.item.as_deref()?;
-        let (_, proto) = db.item_entity(item)?;
-        if proto.kind != "transport-belt" {
+    /// Whether the hand holds an item whose entity is a transport belt (by type).
+    pub fn hand_holds_belt(&self) -> bool {
+        let Some(db) = building_of(self.graphics.as_ref()) else { return false };
+        let Some(item) = self.hand.item.as_deref() else { return false };
+        db.item_entity(item).is_some_and(|(_, proto)| proto.kind == "transport-belt")
+    }
+
+    /// Rotate or reverse-rotate mid-drag with belts in the hand: the drag and the hand turn towards
+    /// the cursor's tile (`BeltDrag::turn_towards`), and the drag goes on from there. Returns the
+    /// build that turns the head belt. None when the hand holds no transport belt or the head can't
+    /// turn (then nothing changes, the hand included).
+    pub fn turn_belt_drag(
+        &mut self,
+        drag: &mut BeltDrag,
+        cursor: [i64; 2],
+        reverse: bool,
+        super_forced: bool,
+    ) -> Option<Command> {
+        if !self.hand_holds_belt() {
             return None;
         }
-        let dir = dir4(self.hand.build_dir(proto));
-        let ghost = self.preview.as_ref().is_some_and(|p| p.ghost);
+        let item = self.hand.item.clone()?;
+        let dir = drag.turn_towards(cursor, reverse)?;
         drag.turn(dir)?;
-        Some(self.drag_build(item, drag.head(), drag.dir(), ghost, super_forced))
+        self.hand.set_dir(dir * 4);
+        let ghost = self.preview.as_ref().is_some_and(|p| p.ghost);
+        Some(self.drag_build(&item, drag.head(), drag.dir(), ghost, super_forced))
     }
 
     /// Whether the hand's item has just run out: its inventory count went from some to none since the
