@@ -127,6 +127,7 @@ mod tests {
             ghost: None,
             fluid_joined: vec![],
             fluid_open: vec![],
+            mirror: false,
         }
     }
 

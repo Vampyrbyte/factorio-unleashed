@@ -67,6 +67,8 @@ pub struct Entity {
     /// Offsets of the neighbouring tiles its open pipe connections lead to (`extra.fo`), empty
     /// without any.
     pub fluid_open: Vec<[i64; 2]>,
+    /// Flipped (`extra.mr` is 1): its pipe connections are mirrored before they turn, as the game does.
+    pub mirror: bool,
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
@@ -130,6 +132,7 @@ impl From<&EntityRecord> for Entity {
             ghost,
             fluid_joined: offsets("fk"),
             fluid_open: offsets("fo"),
+            mirror: extra.and_then(|e| e.get("mr")).and_then(|m| m.as_u64()) == Some(1),
         }
     }
 }
@@ -1015,6 +1018,14 @@ mod tests {
         assert_eq!(bad.fluid_open, vec![[2, 3]], "a pair with a non-integer is skipped");
         let none = Entity::from(&record(None));
         assert!(none.fluid_joined.is_empty() && none.fluid_open.is_empty());
+    }
+
+    #[test]
+    fn mirror_comes_from_extra_mr_one() {
+        assert!(Entity::from(&record(Some(json!({"mr": 1})))).mirror);
+        assert!(!Entity::from(&record(Some(json!({"mr": 0})))).mirror);
+        assert!(!Entity::from(&record(Some(json!({"mr": "1"})))).mirror);
+        assert!(!Entity::from(&record(None)).mirror);
     }
 
     #[test]

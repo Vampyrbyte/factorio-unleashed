@@ -1412,7 +1412,7 @@ impl Game {
                             tree_colour: e.tree_colour,
                             belt_output: e.belt_output,
                             amount: e.amount,
-                            fluid: Fluid::World { joined: &e.fluid_joined, open: &e.fluid_open },
+                            fluid: Fluid::World { joined: &e.fluid_joined, open: &e.fluid_open, mirror: e.mirror },
                         },
                         None,
                         &mut self.boxes,
@@ -1705,9 +1705,12 @@ impl Game {
                 let kind = g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).map(|b| b.kind.clone());
                 let kind = kind.unwrap_or_default();
                 let exit = kind == "underground-belt" && p.pair.is_some();
+                // Flipped only when the hand is and the entity can be (as `build_json_of` sends it).
+                let flippable =
+                    g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).is_some_and(|b| b.flippable);
                 let mut placed = Placed {
                     ghost: look.ghost,
-                    fluid: Fluid::Preview,
+                    fluid: Fluid::Preview { mirror: self.hand.mirror && flippable },
                     ..tinted(&p.entity, &kind, x, y, p.dir, exit, look.tint, Some(RenderLayer::AirObject))
                 };
                 // A belt that can go there animates as it would once placed.
@@ -2421,6 +2424,7 @@ mod tests {
             ghost,
             fluid_joined: vec![],
             fluid_open: vec![],
+            mirror: false,
         }
     }
 
@@ -2612,6 +2616,7 @@ mod tests {
             ghost,
             fluid_joined: vec![],
             fluid_open: vec![],
+            mirror: false,
         }
     }
 

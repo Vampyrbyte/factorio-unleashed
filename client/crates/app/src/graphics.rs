@@ -31,6 +31,10 @@ enum Region {
 /// An entity's layers for one selector; `None` when it has no drawable picture.
 type Resolved = Option<Arc<Vec<Layer>>>;
 
+/// A pipe connection's picture or cover: the prototype name, the connection's index, whether it is the
+/// cover, and the direction its pipe leads (see `Graphics::fluid_pictures`).
+type FluidKey = (Arc<str>, usize, bool, u8);
+
 pub struct Graphics {
     install: Arc<Install>,
     loading: Option<Receiver<Result<GraphicsDb>>>,
@@ -48,6 +52,8 @@ pub struct Graphics {
     resolved: HashMap<(Arc<str>, Selector), Resolved>,
     /// The layers drawn as light at night, by (entity prototype name, selector).
     resolved_lights: HashMap<(Arc<str>, Selector), Resolved>,
+    /// Pipe connections' pictures and covers, by `FluidKey` (see `fluid_layers`).
+    fluid_pictures: HashMap<FluidKey, Arc<Vec<Layer>>>,
     /// Items' layers for each picture variation (without lights and shadows), by item name.
     item_layers: HashMap<Arc<str>, Vec<Arc<Vec<Layer>>>>,
     /// The picture each entity layer last drew, by (entity x, entity y, layer index). Drawn again
@@ -196,11 +202,13 @@ pub enum Fluid<'a> {
     /// Nothing: pipes, ghosts and the like.
     #[default]
     None,
-    /// A build preview: every normal connection, joined or not.
-    Preview,
+    /// A build preview: every normal connection, joined or not (but no cover or arrow where the
+    /// connection hides its info). `mirror`: flipped, so its connections are mirrored before they turn.
+    Preview { mirror: bool },
     /// A placed entity: its joined connections (`joined`) get the picture, its open ones (`open`) the
     /// picture and the cover. Both are offsets of the neighbouring tile from the entity (1/256 tiles).
-    World { joined: &'a [[i64; 2]], open: &'a [[i64; 2]] },
+    /// `mirror`: as for `Preview`.
+    World { joined: &'a [[i64; 2]], open: &'a [[i64; 2]], mirror: bool },
 }
 
 /// One entity to draw: prototype name, position in 1/256 tiles, direction, variation.
@@ -277,6 +285,7 @@ impl Graphics {
             regions: HashMap::new(),
             resolved: HashMap::new(),
             resolved_lights: HashMap::new(),
+            fluid_pictures: HashMap::new(),
             item_layers: HashMap::new(),
             last_drawn: HashMap::new(),
         }
@@ -292,6 +301,7 @@ impl Graphics {
         self.night_lut_ok = false;
         self.resolved.clear();
         self.resolved_lights.clear();
+        self.fluid_pictures.clear();
         self.item_layers.clear();
         let install = self.install.clone();
         let mods = mods.clone();
@@ -604,51 +614,72 @@ impl Graphics {
             (None, None) => {}
         }
         // A preview's flow arrows come after its tint: they stay their own colour.
-        if matches!(e.fluid, Fluid::Preview) {
+        if matches!(e.fluid, Fluid::Preview { .. }) {
             self.place_fluid_arrows(e, out);
         }
         drawn
     }
 
-    /// The pipe pictures and covers of `e`'s connections to draw (see `Fluid`), each layer with its
-    /// centre (tiles). A connection's pictures sit on the neighbouring tile it leads to, as the
-    /// game draws them. Owned, so the caller can draw them with `&mut self`.
-    fn fluid_layers(&self, e: &Placed) -> Vec<(Layer, [f64; 2])> {
-        let Some(boxes) = self.db.as_ref().and_then(|db| db.fluid.by_name.get(e.name)) else { return Vec::new() };
+    /// The pipe pictures and covers of `e`'s connections to draw (see `Fluid`), each as its layers and
+    /// the centre (tiles) they sit on: the neighbouring tile the connection leads to, as the game draws
+    /// them. Resolved layers are cached (see `fluid_pictures`). Owned, so the caller can draw them with
+    /// `&mut self`.
+    fn fluid_layers(&mut self, e: &Placed) -> Vec<(Arc<Vec<Layer>>, [f64; 2])> {
+        let (mirror, world) = match e.fluid {
+            Fluid::None => return Vec::new(),
+            Fluid::Preview { mirror } => (mirror, None),
+            Fluid::World { joined, open, mirror } => (mirror, Some((joined, open))),
+        };
+        let Some(db) = self.db.as_ref() else { return Vec::new() };
+        let Some(boxes) = db.fluid.by_name.get(e.name) else { return Vec::new() };
         let (ex, ey) = (e.x as f64 / 256.0, e.y as f64 / 256.0);
-        let mut out = Vec::new();
-        for c in boxes.conns.iter().filter(|c| !c.underground) {
-            let (_, next, d) = fluid::placed(c, [ex, ey], e.dir16, false);
+        // The connections to draw: (index, the way its pipe leads, the tile it leads to, its cover too).
+        let mut wanted = Vec::new();
+        for (i, c) in boxes.conns.iter().enumerate().filter(|(_, c)| !c.underground) {
+            let (_, next, d) = fluid::placed(c, [ex, ey], e.dir16, mirror);
             // The neighbouring tile as the bridge measures it: its offset from the entity, in 1/256 tiles.
             let offset = [((next[0] - ex) * 256.0).round() as i64, ((next[1] - ey) * 256.0).round() as i64];
-            let (picture, cover) = match e.fluid {
-                Fluid::None => continue,
-                Fluid::Preview => (c.picture.as_ref(), c.covers.as_ref()),
-                Fluid::World { open, .. } if open.contains(&offset) => (c.picture.as_ref(), c.covers.as_ref()),
-                Fluid::World { joined, .. } if joined.contains(&offset) => (c.picture.as_ref(), None),
-                Fluid::World { .. } => continue,
+            // A preview shows its cover unless the connection hides its info.
+            let cover = match world {
+                None => !c.hide_info,
+                Some((_, open)) if open.contains(&offset) => true,
+                Some((joined, _)) if joined.contains(&offset) => false,
+                Some(_) => continue,
             };
-            let sel = Selector { dir16: d, ..Selector::default() };
-            for picture in [picture, cover].into_iter().flatten() {
-                let mut layers = Vec::new();
-                unleashed_assets::graphics::resolve(picture, sel, &mut layers);
-                out.extend(layers.into_iter().map(|l| (l, next)));
+            wanted.push((i, d, next, cover));
+        }
+        let name: Arc<str> = Arc::from(e.name);
+        let mut out = Vec::new();
+        for (i, d, next, cover) in wanted {
+            for is_cover in [false, true].into_iter().filter(|&is_cover| !is_cover || cover) {
+                let key = (name.clone(), i, is_cover, d);
+                let layers = match self.fluid_pictures.get(&key) {
+                    Some(layers) => layers.clone(),
+                    None => {
+                        let layers = Arc::new(boxes.conns[i].layers(is_cover, d));
+                        self.fluid_pictures.insert(key, layers.clone());
+                        layers
+                    }
+                };
+                out.push((layers, next));
             }
         }
         out
     }
 
-    /// Adds a flow arrow for each normal connection of a preview (`Fluid::Preview`): at the midpoint of
-    /// its tile and the neighbouring one, turned the way fluid may flow. An input's arrow points back
-    /// (one way), an output's forward, and an input and output's is the two-way arrow. Drawn on the air
-    /// layer, untinted.
+    /// Adds a flow arrow for each normal connection of a preview (`Fluid::Preview`) that doesn't hide its
+    /// info: at the midpoint of its tile and the neighbouring one, turned the way fluid may flow. An
+    /// input's arrow points back (one way), an output's forward, and an input and output's is the
+    /// two-way arrow. Untinted, on the air layer. The arrow is in the object pass, not the ghost pass:
+    /// the ghost buffer is laid over the frame translucent and would grey it, and the game keeps it blue.
     fn place_fluid_arrows(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) {
+        let Fluid::Preview { mirror } = e.fluid else { return };
         let Some(db) = self.db.as_ref() else { return };
         let Some(boxes) = db.fluid.by_name.get(e.name) else { return };
         let (ex, ey) = (e.x as f64 / 256.0, e.y as f64 / 256.0);
         let mut arrows: Vec<(Layer, [f64; 2], u8)> = Vec::new();
-        for c in boxes.conns.iter().filter(|c| !c.underground) {
-            let (tile, next, d) = fluid::placed(c, [ex, ey], e.dir16, false);
+        for c in boxes.conns.iter().filter(|c| !c.underground && !c.hide_info) {
+            let (tile, next, d) = fluid::placed(c, [ex, ey], e.dir16, mirror);
             let (layer, turn) = match c.flow {
                 Flow::Input => (db.fluid_arrow.as_ref(), d + 8),
                 Flow::Output => (db.fluid_arrow.as_ref(), d),
@@ -1046,16 +1077,15 @@ impl Graphics {
             }
         }
         // Pipe connections: their pictures and covers, on the entity's pass and layer (see `fluid_layers`).
-        for (i, (layer, next)) in self.fluid_layers(e).into_iter().enumerate() {
-            let centre = (next[0] + layer.shift[0] as f64, next[1] + layer.shift[1] as f64);
-            let key = (
-                pass(layer.kind == LayerKind::Shadow),
-                layer.render_layer.unwrap_or(render_layer),
-                e.y,
-                e.x,
-                400 + i as u16,
-            );
-            drawn |= self.push_frame(&layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
+        let mut k = 400u16;
+        for (picture, next) in self.fluid_layers(e) {
+            for layer in picture.iter() {
+                let centre = (next[0] + layer.shift[0] as f64, next[1] + layer.shift[1] as f64);
+                let key =
+                    (pass(layer.kind == LayerKind::Shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, k);
+                k += 1;
+                drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
+            }
         }
         drawn || layers.iter().any(|l| matches!(self.regions.get(&l.rect), Some(Region::Requested)))
     }
@@ -2388,6 +2418,15 @@ mod tests {
                         "pipe_connections": [{"flow_direction": "input", "direction": 8, "position": [0, 0]}],
                     },
                 },
+                "hidden": {
+                    "type": "offshore-pump", "name": "hidden", "selection_box": [[-0.5, -0.5], [0.5, 0.5]],
+                    "picture": pic("hidden.png"),
+                    "fluid_box": {
+                        "hide_connection_info": true,
+                        "pipe_covers": sides("cover"),
+                        "pipe_connections": [{"flow_direction": "output", "direction": 8, "position": [0, 0]}],
+                    },
+                },
             },
             "utility-sprites": {"default": {
                 "fluid_indication_arrow": pic("arrow.png"),
@@ -2448,7 +2487,8 @@ mod tests {
         let mut g = fluid_graphics();
         let tint = [0.5, 1.0, 0.5, 0.6];
         let mut out = Vec::new();
-        assert!(g.place(&fluid_placed("pump", Fluid::Preview, Some(tint)), &mut out));
+        let preview = Fluid::Preview { mirror: false };
+        assert!(g.place(&fluid_placed("pump", preview, Some(tint)), &mut out));
         let fluid = fluid_sprites(&out);
         assert_eq!(fluid.len(), 2, "the cover and one arrow");
         // The cover sits on the tile the connection leads to, south of the pump: (3.5, 4.5), tinted.
@@ -2463,15 +2503,24 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_of_a_prototype_that_hides_its_info_draws_no_cover_and_no_arrow() {
+        let mut g = fluid_graphics();
+        let mut out = Vec::new();
+        let preview = Fluid::Preview { mirror: false };
+        assert!(g.place(&fluid_placed("hidden", preview, Some([0.5; 4])), &mut out));
+        assert!(fluid_sprites(&out).is_empty(), "no cover and no arrow");
+    }
+
+    #[test]
     fn a_placed_connection_draws_its_picture_and_cover_when_open_and_its_picture_when_joined() {
         let mut g = fluid_graphics();
         // The stub's connection leads to the tile south of it: an offset of [0, 256] (1/256 tiles).
         let open = [[0, 256]];
         let cases: [(Fluid, usize, &str); 4] = [
-            (Fluid::World { joined: &[], open: &open }, 2, "open: the picture and the cover"),
-            (Fluid::World { joined: &open, open: &[] }, 1, "joined: the picture only"),
-            (Fluid::World { joined: &[], open: &[] }, 0, "neither: nothing"),
-            (Fluid::World { joined: &[[0, -256]], open: &[] }, 0, "another tile: nothing"),
+            (Fluid::World { joined: &[], open: &open, mirror: false }, 2, "open: the picture and the cover"),
+            (Fluid::World { joined: &open, open: &[], mirror: false }, 1, "joined: the picture only"),
+            (Fluid::World { joined: &[], open: &[], mirror: false }, 0, "neither: nothing"),
+            (Fluid::World { joined: &[[0, -256]], open: &[], mirror: false }, 0, "another tile: nothing"),
         ];
         for (fluid, want, what) in cases {
             let mut out = Vec::new();
