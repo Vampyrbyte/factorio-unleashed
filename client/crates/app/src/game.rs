@@ -641,6 +641,12 @@ impl Game {
             .then(|| BeltDrag::start([p.pos[0].floor() as i64, p.pos[1].floor() as i64], dir4(p.dir)))
     }
 
+    /// How far the copper wires of pole entity `entity` reach (the build data's `PowerDb.wire_reach`);
+    /// None for anything else, or without graphics data.
+    pub fn pole_reach(&self, entity: &str) -> Option<f64> {
+        self.graphics.as_ref()?.db.as_ref()?.power.wire_reach.get(entity).copied()
+    }
+
     /// One drag build: `item` on `tile` facing `dir` (0 north .. 3 west), a ghost or not.
     fn drag_build(&self, item: &str, tile: [i64; 2], dir: u8, ghost: bool, super_forced: bool) -> Command {
         Command::Build {
