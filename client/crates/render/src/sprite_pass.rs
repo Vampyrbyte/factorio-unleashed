@@ -123,14 +123,26 @@ pub(crate) const GHOST_KEEP_ENV: &str = "UNLEASHED_GHOST_KEEP";
 const GHOST_KEEP_LINE: &str = "const GHOST_KEEP: f32 = 0.0;";
 
 /// The sprite shader's source. When `keep` (the value of `UNLEASHED_GHOST_KEEP`) is a number, it is
-/// clamped to 0 to 1 and written over the default `GHOST_KEEP`; any other value is ignored with a
-/// warning. Called once, when the pass is made.
+/// clamped to 0 to 1 (values below 1e-6 become 0, so no denormal literal reaches the shader) and
+/// written over the default `GHOST_KEEP`; any other value is ignored with a warning. If the shader
+/// no longer has the `GHOST_KEEP` line, the override has no effect and that is warned too. Called
+/// once, when the pass is made.
 pub(crate) fn sprite_source(keep: Option<&str>) -> String {
-    let source = include_str!("sprite.wgsl");
+    with_ghost_keep(include_str!("sprite.wgsl"), keep)
+}
+
+/// `sprite_source` for a given shader `source` (the sprite shader's text).
+fn with_ghost_keep(source: &str, keep: Option<&str>) -> String {
     let Some(raw) = keep else { return source.to_string() };
     match raw.trim().parse::<f32>() {
         Ok(v) if v.is_finite() => {
-            let line = format!("const GHOST_KEEP: f32 = {:?};", v.clamp(0.0, 1.0));
+            let v = v.clamp(0.0, 1.0);
+            let v = if v < 1e-6 { 0.0 } else { v };
+            if !source.contains(GHOST_KEEP_LINE) {
+                log::warn!("{GHOST_KEEP_ENV} has no effect: sprite.wgsl's GHOST_KEEP line was changed");
+                return source.to_string();
+            }
+            let line = format!("const GHOST_KEEP: f32 = {v:?};");
             source.replacen(GHOST_KEEP_LINE, &line, 1)
         }
         _ => {
@@ -570,6 +582,24 @@ mod tests {
         assert!(sprite_source(Some("2")).contains("const GHOST_KEEP: f32 = 1.0;"));
         assert!(sprite_source(Some(" -1 ")).contains("const GHOST_KEEP: f32 = 0.0;"));
         validate(&sprite_source(Some("1")));
+    }
+
+    #[test]
+    fn tiny_override_becomes_zero() {
+        // A denormal literal would be a bad shader constant; these are written as 0.
+        assert!(sprite_source(Some("1e-7")).contains("const GHOST_KEEP: f32 = 0.0;"));
+        assert!(sprite_source(Some("0.000002")).contains("const GHOST_KEEP: f32 = 2e-6;"));
+    }
+
+    #[test]
+    fn default_shader_has_the_ghost_keep_line_once() {
+        assert_eq!(include_str!("sprite.wgsl").matches(GHOST_KEEP_LINE).count(), 1);
+    }
+
+    #[test]
+    fn override_without_the_line_changes_nothing() {
+        let source = "fn main() {}\n";
+        assert_eq!(with_ghost_keep(source, Some("0.5")), source);
     }
 
     #[test]
