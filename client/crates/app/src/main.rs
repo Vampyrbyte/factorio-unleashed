@@ -785,28 +785,37 @@ fn turn_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
 }
 
 /// Builds with the hand while a build key is held: at once for a press, else as a drag moves on to a
-/// spot it doesn't overlap, and only where the preview is buildable. A press is used up this frame,
-/// with or without a preview to build.
+/// spot it doesn't overlap, and only where the preview is buildable. Power poles are placed at their
+/// wire reach instead, not on every spot (see `pole_drag.rs`). A press is used up this frame, with or
+/// without a preview to build.
 fn build_with_hand(game: &Game, c: &mut Controls, me: Option<[f64; 2]>) {
     let pressed = std::mem::take(&mut c.build_pressed);
-    let (Some(mode), Some(p)) = (c.build, game.preview.as_ref()) else { return };
+    let (Some(mode), Some(p)) = (c.build, game.preview.as_ref()) else {
+        c.pole_drag = None;
+        return;
+    };
     let super_forced = mode == BuildMode::SuperForced;
     let fp = footprint(p.pos, p.size);
     // Power poles: a press builds, and a drag builds a pole each time the cursor leaves wire reach of
     // the last one (see `PoleDrag`). They never start a belt drag or use the plain drag's spacing.
     if let Some(reach) = game.pole_reach(&p.entity) {
+        // A drag of another pole entity (the hand changed mid-drag) starts afresh.
+        if c.pole_drag.as_ref().is_some_and(|d| d.entity() != p.entity) {
+            c.pole_drag = None;
+        }
         let can = start_due(p.verdict, p.ghost);
         if pressed {
             game.send(game.build_command(p, super_forced));
-            c.pole_drag = can.then(|| PoleDrag::start(p.pos, reach));
+            c.pole_drag = can.then(|| PoleDrag::start(p.pos, reach, &p.entity, p.ghost));
         } else if let Some(drag) = c.pole_drag.as_mut() {
+            drag.set_ghost(p.ghost);
             if let Some(spot) = drag.step(p.pos, can) {
                 let at = Preview { pos: spot, ..p.clone() };
                 game.send(game.build_command(&at, super_forced));
             }
         } else if can {
             game.send(game.build_command(p, super_forced));
-            c.pole_drag = Some(PoleDrag::start(p.pos, reach));
+            c.pole_drag = Some(PoleDrag::start(p.pos, reach, &p.entity, p.ghost));
         }
         return;
     }
