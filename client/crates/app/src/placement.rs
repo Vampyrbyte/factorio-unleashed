@@ -135,8 +135,8 @@ fn replaces(proto: &BuildProto, dir: u8, other: &BuildProto, other_dir: u8) -> b
 
 /// The boxes that are in the way of `ours`: the static entities and the character that overlap it
 /// by the mask rules. Ghosts, entities the data doesn't know and entities whose masks don't collide
-/// are skipped. An entity exactly at our spot is replaced (not an obstacle) when it has our name or
-/// can be fast-replaced by us.
+/// are skipped. An entity exactly at our spot is replaced (not an obstacle) when it has our name and
+/// faces another way, or can be fast-replaced by us. The same entity facing the same way blocks.
 #[allow(clippy::too_many_arguments)]
 fn obstacles(
     world: &World,
