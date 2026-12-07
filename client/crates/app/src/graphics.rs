@@ -14,7 +14,8 @@ use unleashed_assets::{
     Visualisation, WorkingGraphics, resource_stage,
 };
 use unleashed_render::{
-    AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_GHOST, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
+    AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_GHOST, SPRITE_GHOST_UNDER, SPRITE_LIGHT, SPRITE_SHADOW,
+    SpriteInstance,
 };
 
 use crate::lighting::LitLamp;
@@ -148,8 +149,8 @@ fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
     (mid, (vx * vx + vy * vy).sqrt() as f32, vx.atan2(-vy) as f32)
 }
 
-/// Sort key for one sprite: pass (ground, shadows, objects, ghosts, lights), render layer, row, column, and the
-/// layer's place in its entity.
+/// Sort key for one sprite: pass (ground, shadows, placed ghosts, objects, ghost previews, lights), render
+/// layer, row, column, and the layer's place in its entity.
 pub type SortKey = (u8, RenderLayer, i64, i64, u16);
 
 /// Which picture a cursor box is drawn with: the regular (yellow) one round the hovered entity, the
@@ -168,17 +169,24 @@ fn indication_angle(pickup: [f64; 2], drop: [f64; 2]) -> f32 {
     dx.atan2(-dy) as f32
 }
 
-/// The sort key's pass for shadows: between the ground (0) and objects (2), and drawn into the
+/// The sort key's pass for shadows: between the ground (0) and the placed ghosts, and drawn into the
 /// renderer's shadow buffer.
 const SHADOW_PASS: u8 = 1;
 
-/// The sort key's pass for ghosts (ghosts and build previews): after the objects and before the
+/// The sort key's pass for placed ghosts: after the shadows and before the objects, so the objects
+/// and the player cover them. Drawn into the renderer's ghost buffer and laid over the frame once.
+const PLACED_GHOST_PASS: u8 = 2;
+
+/// The sort key's pass for objects (and the boxes and marks drawn with them).
+const OBJECT_PASS: u8 = 3;
+
+/// The sort key's pass for ghost previews (build previews): after the objects and before the
 /// lights, drawn into the renderer's ghost buffer and laid over the frame once.
-const GHOST_PASS: u8 = 3;
+const GHOST_PASS: u8 = 4;
 
 /// The sort key's pass for lights: after everything else, and drawn into the renderer's light
 /// buffer (night only).
-const LIGHT_PASS: u8 = 4;
+const LIGHT_PASS: u8 = 5;
 
 /// One entity to draw: prototype name, position in 1/256 tiles, direction, variation.
 pub struct Placed<'a> {
@@ -225,7 +233,7 @@ pub struct Placed<'a> {
     pub tint: Option<[f32; 4]>,
     /// Some: every sprite goes on this render layer instead of its own.
     pub layer: Option<RenderLayer>,
-    /// Drawn as a ghost (with `tint` as its colour): into the ghost pass (see `ghost_placed`).
+    /// Drawn as a ghost (with `tint` as its colour): a placed ghost, or a preview (see `ghost_placed`).
     pub ghost: bool,
 }
 
@@ -562,13 +570,14 @@ impl Graphics {
     }
 
     /// Draws one entity into `out`. Ghosts and build previews (`tint`, `layer`) are turned into
-    /// tinted pictures on their layer (see `tint_placed`), and a `ghost` goes into the ghost pass
+    /// tinted pictures on their layer (see `tint_placed`), and a `ghost` goes into a ghost pass
     /// (see `ghost_placed`). False when nothing could be drawn yet.
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
         let start = out.len();
         let drawn = self.place_inner(e, out);
         match (e.tint, e.layer) {
-            _ if e.ghost => ghost_placed(out, start, e.tint.unwrap_or([1.0; 4]), e.layer),
+            // A build preview always has a layer (the hand's); a placed ghost has none.
+            _ if e.ghost => ghost_placed(out, start, e.tint.unwrap_or([1.0; 4]), e.layer, e.layer.is_some()),
             (Some(tint), layer) => tint_placed(out, start, tint, layer),
             (None, Some(layer)) => {
                 for (key, _) in &mut out[start..] {
@@ -582,8 +591,8 @@ impl Graphics {
 
     /// A cap on the belt under `name` (a splitter or underground): `shape` Start or End, drawn on the
     /// tile behind (Start) or ahead (End) of the lane at `lane` (1/256 tiles), as `shape_belt` places a
-    /// transport belt's caps, on `TransportBeltEndings`. With `tint`, it is tinted (and a ghost with `ghost`)
-    /// as `place` does.
+    /// transport belt's caps, on `TransportBeltEndings`. With `tint`, it is tinted (and a ghost with `ghost`,
+    /// a build preview with `preview`) as `place` does.
     #[allow(clippy::too_many_arguments)]
     pub fn place_under_cap(
         &mut self,
@@ -594,6 +603,7 @@ impl Graphics {
         frame: u32,
         tint: Option<[f32; 4]>,
         ghost: bool,
+        preview: bool,
         out: &mut Vec<(SortKey, SpriteInstance)>,
     ) {
         // The cap's layers, resolved while the database is borrowed.
@@ -614,7 +624,7 @@ impl Graphics {
             self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
         }
         if ghost {
-            ghost_placed(out, first, tint.unwrap_or([1.0; 4]), None);
+            ghost_placed(out, first, tint.unwrap_or([1.0; 4]), None, preview);
         } else if let Some(tint) = tint {
             tint_placed(out, first, tint, None);
         }
@@ -687,7 +697,7 @@ impl Graphics {
             } else if ground {
                 0
             } else {
-                2
+                OBJECT_PASS
             }
         };
         let (ex, ey) = (e.x as f64 / 256.0, e.y as f64 / 256.0);
@@ -745,7 +755,7 @@ impl Graphics {
             let holding = e.hand.is_some_and(|h| h.held.is_some());
             let n = layers.len() as u16;
             // The arm stands over everything around it, whatever layer its platform is on.
-            let arm_pass = |shadow: bool| if shadow { SHADOW_PASS } else { 2 };
+            let arm_pass = |shadow: bool| if shadow { SHADOW_PASS } else { OBJECT_PASS };
             let render_layer = RenderLayer::Object;
             for (k, shadow) in [false, true].into_iter().enumerate() {
                 let (hx, hy) = match e.hand {
@@ -795,7 +805,7 @@ impl Graphics {
                 }
                 // The item in the hand, over the arm (the shadow doesn't get it).
                 if let (false, Some(name)) = (shadow, e.held_item) {
-                    let key = (2, render_layer, e.y, e.x, n + 8);
+                    let key = (OBJECT_PASS, render_layer, e.y, e.x, n + 8);
                     self.place_item(name, 0, hand, key, out);
                 }
             }
@@ -1015,7 +1025,7 @@ impl Graphics {
             let lift = if length < SHORT_WIRE { [0.0, -1.5 / 32.0] } else { [0.0, 0.0] };
             let up = |p: [f64; 2]| [p[0] + lift[0], p[1] + lift[1]];
             let parts = [
-                (2u8, up(wire.a), up(wire.b), [0.0, 1.0], &style.copper),
+                (OBJECT_PASS, up(wire.a), up(wire.b), [0.0, 1.0], &style.copper),
                 (SHADOW_PASS, wire.shadow_a, wire.shadow_b, [-1.0, 0.0], &style.shadow),
             ];
             for (pass, a, b, down, look) in parts {
@@ -1040,7 +1050,7 @@ impl Graphics {
 
     /// Adds a cursor box round `b` (`[x1, y1, x2, y2]`, tiles) in the picture of `kind`: the whole-box
     /// picture when `b` is within 0.01 of one tile both ways, else the four corners from
-    /// `corner_places`. Sort key `(2, RenderLayer::AirObject, i64::MAX, i64::MAX, i)` with `i` from
+    /// `corner_places`. Sort key `(OBJECT_PASS, RenderLayer::AirObject, i64::MAX, i64::MAX, i)` with `i` from
     /// `sub` (over everything in the object pass). Nothing when the database has no such box.
     pub fn place_cursor_box_kind(
         &mut self,
@@ -1062,12 +1072,12 @@ impl Graphics {
             let whole = cursor.whole.as_ref().filter(|_| (w - 1.0).abs() <= 0.01 && (h - 1.0).abs() <= 0.01);
             if let Some(layer) = whole {
                 let centre = ((x1 + x2) / 2.0 + layer.shift[0] as f64, (y1 + y2) / 2.0 + layer.shift[1] as f64);
-                let key = (2, RenderLayer::AirObject, i64::MAX, i64::MAX, sub);
+                let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MAX, i64::MAX, sub);
                 self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, layer.tint, key, out);
             } else {
                 let corner = cursor.corner_for(w.min(h));
                 for (i, (centre, rotation)) in corner_places(b, corner.shift).into_iter().enumerate() {
-                    let key = (2, RenderLayer::AirObject, i64::MAX, i64::MAX, sub + i as u16);
+                    let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MAX, i64::MAX, sub + i as u16);
                     self.push_layer(&corner.rect, centre, corner.size_tiles(), rotation, corner.tint, key, out);
                 }
             }
@@ -1091,7 +1101,7 @@ impl Graphics {
         for (layer, at, sub) in pictures {
             let Some(layer) = layer else { continue };
             let centre = (at[0] + layer.shift[0] as f64, at[1] + layer.shift[1] as f64);
-            let key = (2, RenderLayer::AirObject, i64::MAX, i64::MAX, sub);
+            let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MAX, i64::MAX, sub);
             self.push_layer(&layer.rect, centre, layer.size_tiles(), rotation, layer.tint, key, out);
         }
         self.db = Some(db);
@@ -1153,8 +1163,13 @@ impl Graphics {
             let [r, g, b, a] = look.colour;
             let un = |c: f32| if a > 0.0 { (c / a).min(1.0) } else { c };
             let tint = [un(r), un(g), un(b), a * p.opacity as f32];
-            let key =
-                (2, RenderLayer::AirObject, (p.pos[1] * 256.0).floor() as i64, (p.pos[0] * 256.0).floor() as i64, 0);
+            let key = (
+                OBJECT_PASS,
+                RenderLayer::AirObject,
+                (p.pos[1] * 256.0).floor() as i64,
+                (p.pos[0] * 256.0).floor() as i64,
+                0,
+            );
             self.push_frame(layer, p.progress, centre, size, tint, key, None, out);
         }
         self.db = Some(db);
@@ -1189,7 +1204,7 @@ impl Graphics {
             if let Some(v) = pick(&look.variations) {
                 for (k, layer) in look.variations[v].iter().enumerate() {
                     let centre = (p.pos[0] + layer.shift[0] as f64, p.pos[1] - p.height + layer.shift[1] as f64);
-                    let key = (2, render, row, column, k as u16);
+                    let key = (OBJECT_PASS, render, row, column, k as u16);
                     self.push_particle_layer(layer, p, centre, tint_of(layer), key, out);
                 }
             }
@@ -1299,21 +1314,29 @@ pub fn tint_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize, tint:
 /// marks draw under a preview on that layer (a blocked preview is drawn over its marks, as the game does).
 fn collision_mark_at(tile: [i64; 2], shift: [f32; 2], sub: u16) -> ((f64, f64), SortKey) {
     let centre = (tile[0] as f64 + 0.5 + shift[0] as f64, tile[1] as f64 + 0.5 + shift[1] as f64);
-    (centre, (2, RenderLayer::AirObject, i64::MIN + 1, i64::MIN + 1, sub))
+    (centre, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, i64::MIN + 1, sub))
 }
 
-/// As `tint_placed`, and the kept sprites are ghosts: each gets `SPRITE_GHOST` and the ghost pass, so
+/// As `tint_placed`, and the kept sprites are ghosts: each gets `SPRITE_GHOST` and a ghost pass, so
 /// they are drawn into the ghost buffer and laid over the frame once (translucent, no darker overlaps).
+/// A build preview (`preview`) goes after the objects, as its ghost pass says. A placed ghost goes
+/// before them, with `SPRITE_GHOST_UNDER`, so the objects and the player cover it.
 pub fn ghost_placed(
     out: &mut Vec<(SortKey, SpriteInstance)>,
     start: usize,
     tint: [f32; 4],
     layer: Option<RenderLayer>,
+    preview: bool,
 ) {
     tint_placed(out, start, tint, layer);
     for (key, sprite) in &mut out[start..] {
-        key.0 = GHOST_PASS;
-        sprite.flags |= SPRITE_GHOST;
+        if preview {
+            key.0 = GHOST_PASS;
+            sprite.flags |= SPRITE_GHOST;
+        } else {
+            key.0 = PLACED_GHOST_PASS;
+            sprite.flags |= SPRITE_GHOST | SPRITE_GHOST_UNDER;
+        }
     }
 }
 
@@ -1429,6 +1452,7 @@ pub fn splitter_tiles(x: i64, y: i64, dir16: u8) -> [(i64, i64); 2] {
 mod tests {
     use serde_json::json;
     use unleashed_assets::machines::{ModulePart, ModuleVisuals};
+    use unleashed_assets::wires::{WireLook, WireStyle};
 
     use super::*;
 
@@ -1874,7 +1898,7 @@ mod tests {
     fn collision_mark_sits_on_its_tiles_centre_plus_the_shift() {
         let (centre, key) = collision_mark_at([3, -2], [0.0, 0.0], 7);
         assert_eq!(centre, (3.5, -1.5));
-        assert_eq!(key, (2, RenderLayer::AirObject, i64::MIN + 1, i64::MIN + 1, 7));
+        assert_eq!(key, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, i64::MIN + 1, 7));
         let (centre, key) = collision_mark_at([3, -2], [0.25, -0.5], 0);
         assert_eq!(centre, (3.75, -2.0));
         assert_eq!(key.4, 0);
@@ -1891,30 +1915,44 @@ mod tests {
     fn ghost_placed_drops_shadows_and_puts_the_rest_in_the_ghost_pass() {
         let plain = sprite_at(0, 0, [1.0; 4]);
         let mut out = vec![plain, sprite_at(1, SPRITE_SHADOW, [1.0; 4]), sprite_at(2, 0, [0.5, 1.0, 1.0, 1.0])];
-        ghost_placed(&mut out, 1, [1.0, 0.4, 0.4, 0.5], None);
+        ghost_placed(&mut out, 1, [1.0, 0.4, 0.4, 0.5], None, false);
         assert_eq!(out.len(), 2);
         // Before the start: untouched.
         assert_eq!(out[0].0, plain.0);
         assert_eq!(out[0].1.flags, 0);
         assert_eq!(out[0].1.tint, [1.0; 4]);
-        // The kept sprite: a ghost in the ghost pass, its tint multiplied.
-        assert_eq!(out[1].0, (GHOST_PASS, RenderLayer::Object, 0, 2, 0));
-        assert_eq!(out[1].1.flags, SPRITE_GHOST);
+        // The kept sprite: a placed ghost before the objects, its tint multiplied.
+        assert_eq!(out[1].0, (PLACED_GHOST_PASS, RenderLayer::Object, 0, 2, 0));
+        assert_eq!(out[1].1.flags, SPRITE_GHOST | SPRITE_GHOST_UNDER);
         assert_eq!(out[1].1.tint, [0.5, 0.4, 0.4, 0.5]);
     }
 
     #[test]
-    fn passes_sort_objects_then_ghosts_then_lights() {
-        const { assert!(2 < GHOST_PASS && GHOST_PASS < LIGHT_PASS) };
+    fn a_preview_is_a_ghost_after_the_objects() {
+        let mut out = vec![sprite_at(0, 0, [1.0; 4]), sprite_at(1, 0, [1.0; 4])];
+        ghost_placed(&mut out, 0, [1.0; 4], Some(RenderLayer::AirObject), true);
+        for (key, sprite) in &out {
+            assert_eq!(key.0, GHOST_PASS);
+            assert_eq!(key.1, RenderLayer::AirObject);
+            assert_eq!(sprite.flags, SPRITE_GHOST);
+        }
+    }
+
+    #[test]
+    fn passes_sort_ground_shadows_placed_ghosts_objects_previews_then_lights() {
+        const { assert!(SHADOW_PASS < PLACED_GHOST_PASS && PLACED_GHOST_PASS < OBJECT_PASS) };
+        const { assert!(OBJECT_PASS < GHOST_PASS && GHOST_PASS < LIGHT_PASS) };
         let mut keys: Vec<SortKey> = vec![
             (LIGHT_PASS, RenderLayer::Object, 0, 0, 0),
             (GHOST_PASS, RenderLayer::Object, 0, 0, 0),
-            (2, RenderLayer::AirObject, i64::MIN + 1, i64::MIN + 1, 0),
-            (1, RenderLayer::Object, 0, 0, 0),
+            (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, i64::MIN + 1, 0),
+            (PLACED_GHOST_PASS, RenderLayer::Object, 0, 0, 0),
+            (SHADOW_PASS, RenderLayer::Object, 0, 0, 0),
+            (0, RenderLayer::Object, 0, 0, 0),
         ];
         keys.sort();
         let passes: Vec<u8> = keys.iter().map(|k| k.0).collect();
-        assert_eq!(passes, [1, 2, GHOST_PASS, LIGHT_PASS]);
+        assert_eq!(passes, [0, SHADOW_PASS, PLACED_GHOST_PASS, OBJECT_PASS, GHOST_PASS, LIGHT_PASS]);
     }
 
     #[test]
@@ -2003,6 +2041,69 @@ mod tests {
         assert_eq!(want, 2, "a base piece and a hand piece");
         assert_eq!(arm_sprites(&preview), want, "the preview");
         assert_eq!(arm_sprites(&ghost), want, "the ghost");
+    }
+
+    #[test]
+    fn a_plain_entity_and_its_wires_are_in_the_object_pass() {
+        let mut g = inserter_graphics();
+        let mut out = Vec::new();
+        assert!(g.place(&inserter_placed(None, None, false), &mut out));
+        // The platform is on the floor (the ground pass); the arm and its hand are objects.
+        let objects: Vec<_> = out.iter().filter(|(k, s)| s.flags & SPRITE_SHADOW == 0 && k.0 != 0).collect();
+        assert!(!objects.is_empty(), "the inserter's arm");
+        assert!(objects.iter().all(|(k, _)| k.0 == OBJECT_PASS));
+
+        // A wire with a copper piece and a shadow piece, both in their own passes.
+        let mut g = wire_graphics();
+        let mut wires = Vec::new();
+        let ends = WireEnds { a: [0.0, 0.0], b: [3.0, 0.0], shadow_a: [0.0, 0.1], shadow_b: [3.0, 0.1] };
+        g.place_wires(&[ends], &mut wires);
+        let passes: Vec<u8> = wires.iter().map(|(k, _)| k.0).collect();
+        assert!(passes.contains(&OBJECT_PASS), "the copper wire");
+        assert!(passes.contains(&SHADOW_PASS), "the wire's shadow");
+        assert!(passes.iter().all(|&p| p == OBJECT_PASS || p == SHADOW_PASS));
+    }
+
+    /// A wire graphics database: a flat copper wire and shadow, each one region ready.
+    fn wire_graphics() -> Graphics {
+        let strip = |file: &str| Layer {
+            rect: SpriteRect { file: std::sync::Arc::from(file), x: 0, y: 0, w: 32, h: 4 },
+            scale: 1.0,
+            shift: [0.0, 0.0],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            render_layer: None,
+            anim: None,
+        };
+        let (copper, shadow) = (strip("copper.png"), strip("shadow.png"));
+        let look = |strip: &Layer| WireLook { strip: strip.clone(), sag: vec![0.0; 33] };
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let db = GraphicsDb {
+            wires: Some(WireStyle { copper: look(&copper), shadow: look(&shadow) }),
+            ..Default::default()
+        };
+        let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
+        for layer in [&copper, &shadow] {
+            g.regions.insert(layer.rect.clone(), Region::Ready(region));
+        }
+        g.db = Some(db);
+        g
+    }
+
+    #[test]
+    fn a_placed_ghost_sorts_before_an_ordinary_entity() {
+        let mut g = inserter_graphics();
+        let mut out = Vec::new();
+        assert!(g.place(&inserter_placed(None, None, false), &mut out));
+        let tint = [0.5, 1.0, 0.5, 0.6];
+        assert!(g.place(&inserter_placed(Some(tint), None, true), &mut out));
+        out.sort_by_key(|(k, _)| *k);
+        let first_object = out.iter().position(|(k, _)| k.0 == OBJECT_PASS).expect("the entity");
+        let last_ghost = out.iter().rposition(|(_, s)| s.flags & SPRITE_GHOST_UNDER != 0).expect("the ghost");
+        assert!(last_ghost < first_object, "the ghost's sprites come before the entity's");
     }
 
     #[test]
