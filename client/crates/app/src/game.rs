@@ -1733,7 +1733,7 @@ struct PreviewLook {
 /// game's ghost blue; else buildable, green and animated.
 fn preview_look(v: Verdict, ghost_build: bool, t: &PreviewTints) -> PreviewLook {
     match (v, ghost_build) {
-        (Verdict::Blocked, _) => PreviewLook { tint: t.not_buildable, ghost: false, animated: false, marks: true },
+        (Verdict::Blocked, _) => PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true },
         (Verdict::TooFar, false) => PreviewLook { tint: t.too_far, ghost: true, animated: false, marks: false },
         (Verdict::Buildable, false) => PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false },
         (_, true) => PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false },
@@ -2200,7 +2200,7 @@ mod tests {
     fn the_preview_look_follows_the_verdict_and_ghosts() {
         let t = PreviewTints::default();
         let buildable = PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false };
-        let blocked = PreviewLook { tint: t.not_buildable, ghost: false, animated: false, marks: true };
+        let blocked = PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true };
         let too_far = PreviewLook { tint: t.too_far, ghost: true, animated: false, marks: false };
         let ghost = PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false };
         assert_eq!(preview_look(Verdict::Buildable, false, &t), buildable);
