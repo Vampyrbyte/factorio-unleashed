@@ -120,7 +120,7 @@ pub(crate) const LIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16
 pub(crate) const GHOST_KEEP_ENV: &str = "UNLEASHED_GHOST_KEEP";
 
 /// The line in `sprite.wgsl` that holds `GHOST_KEEP`, which [`sprite_source`] replaces.
-const GHOST_KEEP_LINE: &str = "const GHOST_KEEP: f32 = 0.0;";
+const GHOST_KEEP_LINE: &str = "const GHOST_KEEP: f32 = 0.5;";
 
 /// The sprite shader's source. When `keep` (the value of `UNLEASHED_GHOST_KEEP`) is a number, it is
 /// clamped to 0 to 1 (values below 1e-6 become 0, so no denormal literal reaches the shader) and
