@@ -52,18 +52,35 @@ pub struct BeltDrag {
     budget: Option<u32>,
     head_exit: bool,
     belts_left: Option<u32>,
+    /// Whether the head belt was built as a ghost (the bridge's state of it, as the drag last built it).
+    head_ghost: bool,
 }
 
 impl BeltDrag {
-    /// A drag whose head belt is on `tile`, facing `dir`.
+    /// A drag whose head belt is on `tile`, facing `dir`. Its head is not a ghost (see `set_head_ghost`).
     pub fn start(tile: [i64; 2], dir: u8) -> Self {
-        Self { head: tile, dir: dir % 4, budget: None, head_exit: false, belts_left: None }
+        Self { head: tile, dir: dir % 4, budget: None, head_exit: false, belts_left: None, head_ghost: false }
     }
 
     /// Lets the drag lay at most `n` more belts (the inventory's count, less any the starting build
     /// used): counted by the drag, so the inventory's late echo can't let it lay more than there are.
     pub fn limit_belts(&mut self, n: u32) {
         self.belts_left = Some(n);
+    }
+
+    /// Whether the drag has a limit on its real belts yet (see `limit_belts`).
+    pub fn has_belt_limit(&self) -> bool {
+        self.belts_left.is_some()
+    }
+
+    /// Records whether the head belt was built as a ghost, so a turn knows if a real build is needed.
+    pub fn set_head_ghost(&mut self, ghost: bool) {
+        self.head_ghost = ghost;
+    }
+
+    /// Whether the head belt was last built as a ghost (see `set_head_ghost`).
+    pub fn head_ghost(&self) -> bool {
+        self.head_ghost
     }
 
     /// The head belt's tile.
@@ -143,7 +160,9 @@ impl BeltDrag {
     }
 
     /// `advance` without the real-belt limit: for ghosts, which use up no belts (`belts_left` is
-    /// neither checked nor counted down). The limit is kept for the real belts after it.
+    /// neither checked nor counted down). The limit is kept for the real belts after it. The
+    /// underground budget is kept apart too: a ghost's undergrounds neither use nor set the real one,
+    /// and the ghost's `under` budget is dropped after the call.
     pub fn advance_ghosts(
         &mut self,
         cursor: [i64; 2],
@@ -151,8 +170,10 @@ impl BeltDrag {
         under: Option<Under>,
     ) -> Vec<Step> {
         let kept = self.belts_left.take();
+        let budget = self.budget.take();
         let steps = self.advance(cursor, spot, under);
         self.belts_left = kept;
+        self.budget = budget;
         steps
     }
 
@@ -396,5 +417,50 @@ mod tests {
         assert!(!start_due(Verdict::TooFar, false));
         assert!(start_due(Verdict::TooFar, true));
         assert!(!start_due(Verdict::Blocked, true));
+    }
+
+    #[test]
+    fn a_drag_that_turns_real_after_ghosts_is_limited_then() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        assert!(!d.has_belt_limit());
+        assert_eq!(d.advance_ghosts([3, 0], line(&[], &[], &[]), None), vec![belt(1), belt(2), belt(3)]);
+        assert!(!d.has_belt_limit(), "ghosts don't set the limit");
+        d.limit_belts(2);
+        assert!(d.has_belt_limit());
+        assert_eq!(d.advance([9, 0], line(&[], &[], &[]), None), vec![belt(4), belt(5)]);
+        assert_eq!(d.head(), [5, 0]);
+    }
+
+    #[test]
+    fn a_ghost_underground_does_not_set_the_real_budget() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        let plenty = Some(Under { max_distance: 5, have: u32::MAX });
+        assert_eq!(
+            d.advance_ghosts([5, 0], line(&[2, 3], &[], &[]), plenty),
+            vec![belt(1), under(1), under(4), belt(5)]
+        );
+        // The real drag has none to use: it leaves a gap, not a pair.
+        let none = Some(Under { max_distance: 5, have: 0 });
+        assert_eq!(d.advance([9, 0], line(&[7, 8], &[], &[]), none), vec![belt(6), belt(9)]);
+    }
+
+    #[test]
+    fn a_real_underground_does_not_limit_the_ghost_budget() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        let none = Some(Under { max_distance: 5, have: 0 });
+        assert_eq!(d.advance([5, 0], line(&[2, 3], &[], &[]), none), vec![belt(1), belt(4), belt(5)]);
+        // The ghost has its own budget: it makes the pair across the next obstacle.
+        let plenty = Some(Under { max_distance: 5, have: u32::MAX });
+        assert_eq!(d.advance_ghosts([9, 0], line(&[7, 8], &[], &[]), plenty), vec![belt(6), under(6), under(9)]);
+    }
+
+    #[test]
+    fn the_head_is_not_a_ghost_until_set() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        assert!(!d.head_ghost());
+        d.set_head_ghost(true);
+        assert!(d.head_ghost());
+        d.set_head_ghost(false);
+        assert!(!d.head_ghost());
     }
 }

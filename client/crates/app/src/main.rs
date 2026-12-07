@@ -513,7 +513,8 @@ impl App {
             // not change the turn, only whether its builds are ghosts. Otherwise the hand rotates, or
             // the hovered entity.
             if self.controls.belt_drag.is_some() && game.preview.is_some() && game.hand_holds_belt() {
-                let ghost = mods.shift || game.preview.as_ref().is_some_and(|p| p.ghost);
+                // The preview's ghost already follows Shift (`ghost_builds`), so Shift needs no check here.
+                let ghost = game.preview.as_ref().is_some_and(|p| p.ghost);
                 self.controls.turn_pending = Some(ghost);
             } else if !game.rotate_hand(reverse)
                 && let Some(h) = game.hovered
@@ -801,6 +802,9 @@ fn build_with_hand(game: &Game, c: &mut Controls, me: Option<[f64; 2]>) {
         game.send(game.build_command(p, super_forced));
         c.drag.built(fp);
         c.belt_drag = if may_start { start } else { None };
+        if let Some(drag) = c.belt_drag.as_mut() {
+            drag.set_head_ghost(p.ghost);
+        }
         // Real belts: the drag lays no more than the inventory holds, less the one just built.
         if let (Some(drag), false) = (c.belt_drag.as_mut(), p.ghost) {
             drag.limit_belts(count(&game.world.main_slots, &p.item).saturating_sub(1));
