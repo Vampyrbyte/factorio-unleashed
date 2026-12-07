@@ -508,16 +508,13 @@ impl App {
             if !kb.pressed(control, input, mods) {
                 continue;
             }
-            // Mid-drag with belts in the hand, the drag and the hand turn towards the preview's tile,
-            // and the drag goes on from there. Otherwise the hand rotates, or the hovered entity.
-            let cursor = game.preview.as_ref().map(|p| [p.pos[0].floor() as i64, p.pos[1].floor() as i64]);
-            let super_forced = self.controls.build == Some(BuildMode::SuperForced);
-            if let (Some(drag), Some(cursor)) = (self.controls.belt_drag.as_mut(), cursor)
-                && game.hand_holds_belt()
-            {
-                if let Some(command) = game.turn_belt_drag(drag, cursor, reverse, super_forced) {
-                    game.send(command);
-                }
+            // Mid-drag with belts in the hand, the drag and the hand turn towards the preview's tile
+            // in the frame (`turn_with_hand`), where the character's position is known. Shift does
+            // not change the turn, only whether its builds are ghosts. Otherwise the hand rotates, or
+            // the hovered entity.
+            if self.controls.belt_drag.is_some() && game.preview.is_some() && game.hand_holds_belt() {
+                let ghost = mods.shift || game.preview.as_ref().is_some_and(|p| p.ghost);
+                self.controls.turn_pending = Some(ghost);
             } else if !game.rotate_hand(reverse)
                 && let Some(h) = game.hovered
             {
@@ -602,6 +599,7 @@ impl App {
                 }
                 game.preview =
                     if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
+                turn_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                 build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                 // The game stands the character while it mines.
                 let mining = self.controls.mine && game.world.player_state.mining.is_some();
@@ -773,6 +771,20 @@ fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
 /// Builds with the hand while a build key is held: at once for a press, else as a drag moves on to a
 /// spot it doesn't overlap, and only where the preview is buildable. A press is used up this frame,
 /// with or without a preview to build.
+/// Makes a rotate key's turn pressed mid-drag (`Controls::turn_pending`): the drag and the hand turn
+/// towards the preview's tile, and the turn's builds are sent (see `Game::turn_belt_drag`). `me`: the
+/// character's position.
+fn turn_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
+    let Some(ghost) = c.turn_pending.take() else { return };
+    let Some(p) = game.preview.as_ref() else { return };
+    let cursor = [p.pos[0].floor() as i64, p.pos[1].floor() as i64];
+    let Some(drag) = c.belt_drag.as_mut() else { return };
+    let super_forced = c.build == Some(BuildMode::SuperForced);
+    for command in game.turn_belt_drag(drag, cursor, me, ghost, super_forced) {
+        game.send(command);
+    }
+}
+
 fn build_with_hand(game: &Game, c: &mut Controls, me: Option<[f64; 2]>) {
     let pressed = std::mem::take(&mut c.build_pressed);
     let (Some(mode), Some(p)) = (c.build, game.preview.as_ref()) else { return };
