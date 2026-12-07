@@ -1205,7 +1205,17 @@ impl Game {
                 }
                 // A splitter's or underground's belt ends where nothing joins it, as a belt's does.
                 for (lane, shape) in under_caps(belts, &p.kind, x, y, placed.dir16, placed.belt_output) {
-                    g.place_under_cap(&p.name, lane, placed.dir16, shape, placed.frame, None, false, &mut self.sorted);
+                    g.place_under_cap(
+                        &p.name,
+                        lane,
+                        placed.dir16,
+                        shape,
+                        placed.frame,
+                        None,
+                        false,
+                        false,
+                        &mut self.sorted,
+                    );
                 }
             }
             let drawn = graphics.as_mut().is_some_and(|g| g.place(&placed, &mut self.sorted));
@@ -1364,7 +1374,7 @@ impl Game {
                 }
                 // A ghost splitter's or underground's belt is capped as a placed one is, in the ghost tint.
                 for (lane, shape) in under_caps(ghost_belts, &p.kind, x, y, dir, belt_output) {
-                    g.place_under_cap(&p.name, lane, dir, shape, 0, Some(tints.ghost), true, &mut self.sorted);
+                    g.place_under_cap(&p.name, lane, dir, shape, 0, Some(tints.ghost), true, false, &mut self.sorted);
                 }
                 g.place(&placed, &mut self.sorted);
             }
@@ -1617,6 +1627,7 @@ impl Game {
                             placed.frame,
                             Some(look.tint),
                             look.ghost,
+                            true,
                             &mut self.sorted,
                         );
                     }

@@ -31,6 +31,8 @@ pub const SPRITE_ADDITIVE: u32 = 8;
 /// Drawn into the ghost buffer, not the frame: a translucent layer laid over the frame once, so
 /// overlapping ghost pieces don't darken each other (see [`crate::Renderer::draw`]).
 pub const SPRITE_GHOST: u32 = 16;
+/// A placed ghost (with `SPRITE_GHOST`): laid over the frame before the objects, not after.
+pub const SPRITE_GHOST_UNDER: u32 = 32;
 
 /// One sprite to draw: `tile` + `offset` is its north-west corner, in tiles.
 #[repr(C)]
