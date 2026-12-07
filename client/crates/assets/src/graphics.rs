@@ -593,7 +593,9 @@ const ALTERNATIVES: &[&str] = &[
     "direction_in",
 ];
 
-pub(crate) fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
+/// The layers of a picture (any prototype graphics value, such as a fluid box's `pipe_picture`) for
+/// `sel`, appended to `out`. False if nothing resolved.
+pub fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
     match v {
         Value::Array(items) => {
             if items.is_empty() {

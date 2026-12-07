@@ -28,6 +28,22 @@ pub struct FluidConn {
     /// Its fluid box's `pipe_picture` and `pipe_covers` (north/east/south/west sprites), if any.
     pub picture: Option<Value>,
     pub covers: Option<Value>,
+    /// The fluid box hides its connection info (`hide_connection_info`: pipes, tanks, pumps, valves):
+    /// a build preview draws no cover or flow arrow for it.
+    pub hide_info: bool,
+}
+
+impl FluidConn {
+    /// The layers of this connection's picture (or its cover, when `cover`) for a pipe leading `dir16`
+    /// (16-way, as [`placed`] gives it). Empty when there is none.
+    pub fn layers(&self, cover: bool, dir16: u8) -> Vec<crate::graphics::Layer> {
+        let picture = if cover { self.covers.as_ref() } else { self.picture.as_ref() };
+        let Some(picture) = picture else { return Vec::new() };
+        let mut out = Vec::new();
+        let sel = crate::graphics::Selector { dir16, ..Default::default() };
+        crate::graphics::resolve(picture, sel, &mut out);
+        out
+    }
 }
 
 /// The connections of one prototype's fluid boxes.
@@ -79,6 +95,7 @@ impl FluidDb {
 fn read_box(bx: &Value, out: &mut Vec<FluidConn>) {
     let picture = bx.get("pipe_picture").cloned();
     let covers = bx.get("pipe_covers").cloned();
+    let hide_info = bx.get("hide_connection_info").and_then(Value::as_bool).unwrap_or(false);
     let Some(conns) = bx.get("pipe_connections").and_then(Value::as_array) else { return };
     for c in conns {
         let kind = c.get("connection_type").and_then(Value::as_str).unwrap_or("normal");
@@ -103,6 +120,7 @@ fn read_box(bx: &Value, out: &mut Vec<FluidConn>) {
             max_underground: c.get("max_underground_distance").and_then(Value::as_u64).unwrap_or(0) as u32,
             picture: picture.clone(),
             covers: covers.clone(),
+            hide_info,
         });
     }
 }
@@ -184,6 +202,7 @@ mod tests {
             max_underground: 0,
             picture: None,
             covers: None,
+            hide_info: false,
         };
         let (tile, to, d) = placed(&am2, [10.5, 10.5], 4, false);
         assert!(near2(tile, [11.5, 10.5]) && near2(to, [12.5, 10.5]) && d == 4);
@@ -193,6 +212,40 @@ mod tests {
         let east = FluidConn { pos: [1.0, 0.0], dir16: 4, ..am2 };
         let (tile, to, d) = placed(&east, [10.5, 10.5], 0, true);
         assert!(near2(tile, [9.5, 10.5]) && near2(to, [8.5, 10.5]) && d == 12);
+    }
+
+    #[test]
+    fn a_mirrored_connection_is_mirrored_before_it_turns() {
+        // A pumpjack-like connection at (1, -1) facing north. Mirrored and turned east, it sits on
+        // (1, -1) and leads to (2, -1), as the game's own mirror does (the mirror comes first).
+        let conn = FluidConn {
+            pos: [1.0, -1.0],
+            dir16: 0,
+            flow: Flow::Output,
+            underground: false,
+            max_underground: 0,
+            picture: None,
+            covers: None,
+            hide_info: false,
+        };
+        let (tile, to, d) = placed(&conn, [0.0, 0.0], 4, true);
+        assert!(near2(tile, [1.0, -1.0]) && near2(to, [2.0, -1.0]) && d == 4);
+        // Unturned and mirrored: the connection moves to (-1, -1) and leads north to (-1, -2).
+        let (tile, to, d) = placed(&conn, [0.0, 0.0], 0, true);
+        assert!(near2(tile, [-1.0, -1.0]) && near2(to, [-1.0, -2.0]) && d == 0);
+    }
+
+    #[test]
+    fn hide_connection_info_is_read_from_the_fluid_box() {
+        let dump = json!({"pump": {"p": {"fluid_box": {
+            "hide_connection_info": true,
+            "pipe_connections": [{"flow_direction": "output", "direction": 8, "position": [0, 0]}]
+        }}}, "machine": {"m": {"fluid_box": {
+            "pipe_connections": [{"flow_direction": "input", "direction": 0, "position": [0, -1]}]
+        }}}});
+        let db = FluidDb::from_dump(&dump);
+        assert!(db.by_name["p"].conns[0].hide_info);
+        assert!(!db.by_name["m"].conns[0].hide_info);
     }
 
     #[test]

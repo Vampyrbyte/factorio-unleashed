@@ -19,7 +19,7 @@ use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
 use crate::graphics::{
-    BoxKind, Graphics, Placed, SortKey, WireEnds, position_variation, splitter_tiles, stack_offsets,
+    BoxKind, Fluid, Graphics, Placed, SortKey, WireEnds, position_variation, splitter_tiles, stack_offsets,
 };
 use crate::ground::{NearGround, blocking_ids};
 use crate::hand::{Hand, Pipette, Slot, count, held_slot};
@@ -1294,6 +1294,7 @@ impl Game {
                             tint: None,
                             layer: None,
                             ghost: false,
+                            fluid: Fluid::None,
                         };
                         g.place(&placed, &mut self.sorted);
                     }
@@ -1348,6 +1349,7 @@ impl Game {
                 tint: None,
                 layer: None,
                 ghost: false,
+                fluid: looks.fluid,
             };
             // Belts animate by the game tick, so every belt of a type is in step; a switched-off belt
             // (state 5) stands still. The caps below take the same frame.
@@ -1471,6 +1473,7 @@ impl Game {
                             tree_colour: e.tree_colour,
                             belt_output: e.belt_output,
                             amount: e.amount,
+                            fluid: Fluid::World { joined: &e.fluid_joined, open: &e.fluid_open, mirror: e.mirror },
                         },
                         None,
                         &mut self.boxes,
@@ -1767,8 +1770,12 @@ impl Game {
                 let kind = g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).map(|b| b.kind.clone());
                 let kind = kind.unwrap_or_default();
                 let exit = kind == "underground-belt" && p.pair.is_some();
+                // Flipped only when the hand is and the entity can be (as `build_json_of` sends it).
+                let flippable =
+                    g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).is_some_and(|b| b.flippable);
                 let mut placed = Placed {
                     ghost: look.ghost,
+                    fluid: Fluid::Preview { mirror: self.hand.mirror && flippable },
                     ..tinted(&p.entity, &kind, x, y, p.dir, exit, look.tint, Some(RenderLayer::AirObject))
                 };
                 // A belt that can go there animates as it would once placed.
@@ -2155,6 +2162,7 @@ fn tinted<'a>(
         tint: Some(tint),
         layer,
         ghost: false,
+        fluid: Fluid::None,
     }
 }
 
@@ -2181,17 +2189,19 @@ pub fn pose_velocity(p: &Pose) -> DVec2 {
 }
 
 /// What the bridge says about one entity's picture: its variation, tree colour, underground belt
-/// end and resource amount (see `Entity`). Movers and the player have none.
+/// end, resource amount and pipe connections (see `Entity`). Movers and the player have none.
 #[derive(Clone, Copy)]
-struct EntityLooks {
+struct EntityLooks<'a> {
     variation: Option<u32>,
     tree_colour: Option<u32>,
     belt_output: bool,
     amount: Option<u32>,
+    fluid: Fluid<'a>,
 }
 
-impl EntityLooks {
-    const NONE: Self = Self { variation: None, tree_colour: None, belt_output: false, amount: None };
+impl EntityLooks<'_> {
+    const NONE: Self =
+        Self { variation: None, tree_colour: None, belt_output: false, amount: None, fluid: Fluid::None };
 }
 
 /// An inserter's swing spec on the map: its base, and its pickup and drop points turned by its
@@ -2510,6 +2520,9 @@ mod tests {
             belt_output: exit,
             amount: None,
             ghost,
+            fluid_joined: vec![],
+            fluid_open: vec![],
+            mirror: false,
         }
     }
 
@@ -2731,6 +2744,9 @@ mod tests {
             belt_output: false,
             amount: None,
             ghost,
+            fluid_joined: vec![],
+            fluid_open: vec![],
+            mirror: false,
         }
     }
 
