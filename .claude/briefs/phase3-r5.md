@@ -351,14 +351,14 @@ Steps:
    `connections`, `o = conn.target.owner`: skip `o.type == "entity-ghost"`, else collect
    `o.unit_number`. Then `g.destroy()`. Wrap the reads in pcall so the ghost is always destroyed.
    No ghost (blocked spot) -> an empty list.
-3. Reply: `transport.send_text("pw", ',"i":' .. i .. ',"x":' .. x .. ',"y":' .. y .. ',"w":[' ..
+3. Reply: `transport.send_text("pwr", ',"i":' .. i .. ',"x":' .. x .. ',"y":' .. y .. ',"w":[' ..
    table.concat(units, ",") .. "]")` with `x`, `y` the snapped position in 1/256 tiles (integers).
 4. Comment at the top: why (the client draws the wires a pole would make; the game's own choice,
    measured equal to a real build's), and that nothing stays: the ghost is made and destroyed in one
    tick, raises no events and adds no undo entry.
 5. `session.lua`: `handlers.pole_wires = pole_probe.wires`.
 6. Test: send `pole_wires` for a small-electric-pole next to a real pole (spawned the way other tests
-   do). Check: a `pw` reply with the request's `i`, the snapped `x`/`y`, a `w` list; and no
+   do). Check: a `pwr` reply with the request's `i`, the snapped `x`/`y`, a `w` list; and no
    `entity-ghost` left on the surface afterwards. If the fake's ghosts have no copper connector, give
    the fake one that connects to real poles within `maximum_wire_distance` (test-only), and check
    `w` holds that pole's unit number. A non-pole item gets no reply.
@@ -400,3 +400,364 @@ Steps:
 Out of scope: recipes changing which boxes are active (a later round); the client.
 
 Acceptance: `tools/run-tests.sh` passes.
+
+## PD1: Power poles dragged at wire reach (after AS1)
+
+Measured: the user (2026-12-07): dragging a pole with the build key held places each pole at the
+farthest spot within wire reach of the previous one, not on every tile; if that spot can't be built,
+the one before it (still within reach) is used; the same for ghosts. Today non-belt drags build
+on every free spot (`control::build_due`).
+
+Goal: a held build key with a pole in the hand builds the first pole at the press (or the first
+buildable spot) and then a pole each time the cursor moves out of wire reach of the last one, at the
+last buildable spot the cursor passed within reach.
+
+Context: `client/crates/app/src/main.rs` (`build_with_hand` ~790-830), `control.rs` (`Controls`,
+`stop_building` ~106, `build_due`), `game.rs` (`build_command`, `belt_drag_start`), `belt_drag.rs`
+(`start_due`), assets `power.rs` (`PowerDb.wire_reach`, from AS1), `placement.rs` (`Preview`).
+
+Files: new `client/crates/app/src/pole_drag.rs`, `main.rs`, `control.rs`, `game.rs`.
+
+Interfaces:
+```rust
+// pole_drag.rs
+/// A drag of power poles: where the last one went, how far a wire reaches, and the farthest
+/// buildable spot the cursor has passed within reach of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoleDrag { last: [f64; 2], reach: f64, candidate: Option<[f64; 2]> }
+impl PoleDrag {
+    pub fn start(at: [f64; 2], reach: f64) -> Self;
+    /// The preview is now at `pos` (snapped, tiles); `can_build`: it could be built there. Some(spot)
+    /// when a pole is due: the cursor left wire reach of the last pole and a buildable spot within
+    /// reach was passed (that spot; it becomes the last pole).
+    pub fn step(&mut self, pos: [f64; 2], can_build: bool) -> Option<[f64; 2]>;
+}
+// game.rs
+/// How far the copper wires of pole entity `entity` reach (AS1's `PowerDb.wire_reach`); None for
+/// anything else or without graphics data.
+pub fn pole_reach(&self, entity: &str) -> Option<f64>;
+// control.rs: Controls gets `pub pole_drag: Option<PoleDrag>`, set to None in `stop_building`.
+```
+
+Steps:
+1. `step`: `d = dist(last, pos)`. If `d <= reach + 1e-9`: if `can_build && pos != last` then
+   `candidate = Some(pos)`; return None. Else (out of reach): `let spot = candidate.take()?;`
+   `last = spot;` then if `dist(last, pos) <= reach + 1e-9 && can_build && pos != last` set
+   `candidate = Some(pos)`; return `Some(spot)`.
+2. `build_with_hand`: after `fp` is worked out and before the belt logic, `if let Some(reach) =
+   game.pole_reach(&p.entity)`: clone the preview `p`; `can = start_due(p.verdict, p.ghost)`.
+   - `pressed`: send `build_command(&p)` and set `c.pole_drag = can.then(|| PoleDrag::start(p.pos, reach))`.
+   - else if `c.pole_drag` is Some: if `step(p.pos, can)` gives `spot`, send `build_command` of the
+     preview moved to `spot` (`Preview { pos: spot, ..p.clone() }`).
+   - else if `can`: send `build_command(&p)` and start the drag there.
+   Then return (no belt drag, no `build_due` for poles). With no pole in the hand set
+   `c.pole_drag = None`.
+3. Tests (pole_drag.rs), reach 7.5, start [0.5, 0.5]: steps x = 1.5 .. 7.5 (y 0.5), all buildable,
+   give None; step 8.5 gives Some([7.5, 0.5]); then 9.5 .. 14.5 give None and 15.5 gives
+   Some([14.5, 0.5]). With 6.5 and 7.5 not buildable: 8.5 gives Some([5.5, 0.5]). With nothing
+   buildable in reach: 8.5 gives None, and a later buildable 9.0 still gives None (out of reach of
+   the last pole, no candidate). A diagonal: start [0.5, 0.5], steps [5.5, 5.5] (d 7.07, buildable)
+   then [6.5, 6.5] (d 8.49) gives Some([5.5, 5.5]).
+
+Out of scope: wires and the supply area (PV2); belts.
+
+Acceptance: `cargo test -p unleashed` passes, clippy clean. Live (planner): drag small poles in a
+line: one every 7 tiles; with a chest on the 7th tile, the pole goes on the 6th.
+
+## PS3: Where an offshore pump could go, over the whole screen (after AS1)
+
+Measured: the user: with an offshore pump in the hand the game marks every spot a pump could go
+with a green square (its `placeable_position_visualization`), judged by the tiles only (existing
+pumps and other entities are ignored), over the whole screen; belts, undergrounds, splitters and
+other buildings are drawn over the squares.
+
+Goal: while the hand holds an entity with a `placeable_position_visualization` (AS1's
+`GraphicsDb.placeable_spot`), that picture is drawn at every spot in view where the entity's tile
+rules pass in any of the four directions.
+
+Context: `client/crates/app/src/placement.rs` (`placed_box` ~118, `tile_failures` ~231: make both
+`pub(crate)`), `game.rs` (`work_out_preview`, the scene code where the preview is placed ~1575, the
+view bounds `lo`/`hi` used for poles ~950), `graphics.rs` (`push_layer`, `place_indication` as the
+pattern for drawing a `Layer` at a point), building.rs `BuildProto::snapped`.
+
+Files: new `client/crates/app/src/place_spots.rs`, `placement.rs`, `game.rs`, `graphics.rs`.
+
+Interfaces:
+```rust
+// place_spots.rs
+/// The spots (snapped positions, tiles) in the tiles lo..=hi where `proto` passes its tile rules
+/// facing some direction (0, 4, 8, 12), each once, sorted.
+pub fn spots(world: &World, db: &BuildDb, proto: &BuildProto, lo: [i64; 2], hi: [i64; 2]) -> Vec<[f64; 2]>;
+// graphics.rs
+/// Draws `layer` (a placement-spot picture) at each spot, under the belts and buildings: sort key
+/// (0, RenderLayer::Floor, i64::MIN, i64::MIN, i as u16) (the ground pass, below transport belts).
+pub fn place_spots(&mut self, entity: &str, spots: &[[f64; 2]], out: &mut Vec<(SortKey, SpriteInstance)>);
+```
+
+Steps:
+1. `spots`: for each tile (x, y) in range and each dir in [0, 4, 8, 12]: `pos =
+   proto.snapped([x + 0.5, y + 0.5], dir)`; keep it when `tile_failures(world, db, proto, pos, dir,
+   &placed_box(proto.collision_box, dir, pos)).is_empty()` and its tiles are all loaded (a missing
+   chunk counts as failing: check what `tile_failures` does with unknown tiles and say so in a
+   comment). Dedupe by `((pos[0] * 256).round(), (pos[1] * 256).round())`.
+2. Game: a cache `spot_cache: Option<(String, [i64; 4], Vec<[f64; 2]>)>` keyed by the entity name
+   and the view's tile bounds; recomputed only when the key changes. Only when the hand's entity has
+   a `placeable_spot` picture.
+3. Scene: draw them with `place_spots` (the picture's own shift and size, no rotation, no tint).
+4. Tests (place_spots.rs, with placement.rs's test helpers or a small world): a 1x2 entity whose
+   rules need ground under its centre and water in the 2x1 area in front, on a map with a straight
+   shore (water for y < 0, ground for y >= 0, x 0..5): the spots are exactly the ground tiles of
+   row y = 0 (x 0..5) at their snapped positions; rows further inland give none. An entity already
+   standing on a spot does not remove it.
+
+Out of scope: the pump's own preview check (unchanged).
+
+Acceptance: `cargo test -p unleashed` passes, clippy clean. Live (planner): pump in the hand at the
+shore: green squares along the whole visible shore, under belts.
+
+## UH1: Undergrounds in the hand pair up: the exit shows, the gap is marked (after AS1)
+
+Measured: the user: holding an underground belt beyond an entrance, the preview is the exit, the
+tiles between are marked, and pipe-to-ground works the same with its own picture. The data (user's
+choice, follow it): each tile between gets the underground's `underground_sprite` (belts) or
+the utility `underground_pipe_connection` (pipes), tinted with `underground_belt_max_distance_tint` /
+`underground_pipe_max_distance_tint` (green) when the pair is exactly at max distance; nothing
+beyond max distance (then the preview is an entrance). The entrance gets the white cursor box.
+The bridge's rule for which end a new underground belt is (`underground_type`): the nearest
+underground belt of the same name behind it, facing the same way, within max distance; an entrance
+-> this is its exit. Pipe-to-ground: the user said building one switches the hand to the opposite;
+for pipes that is the hand turned round (dir + 8), so the next one faces back at it.
+
+Goal: the preview of an underground belt shows the exit and the gap markers when it would pair; a
+pipe-to-ground preview shows the gap markers when a pipe-to-ground facing it is within reach behind
+it, and building a pipe-to-ground from the hand turns the hand round.
+
+Context: `client/crates/app/src/game.rs` (`work_out_preview` ~588, the preview's drawing ~1575-1640:
+`tinted(..., false /* belt output */, ...)`, `place_cursor_box_kind`), `placement.rs` (`Preview`),
+world entities (`Entity.belt_output`, `ghost`, `dir`, `proto`; `World.entity_protos`), assets
+`BuildProto.max_distance` (underground belts), AS1's `FluidDb` (pipe-to-ground's underground
+connection `max_underground`), `GraphicsDb.underground_sprite`, `underground_pipe_line`,
+`underground_belt_max_tint`, `underground_pipe_max_tint`, `main.rs` `build_with_hand`, `hand.rs`
+(`set_dir`).
+
+Files: new `client/crates/app/src/underground_hand.rs`, `game.rs`, `placement.rs`, `graphics.rs`, `main.rs`.
+
+Interfaces:
+```rust
+// underground_hand.rs
+/// Belts: looking back from `tile` against `dir` (0 north .. 3 west) up to `max` tiles, the nearest
+/// underground of the hand's name facing `dir` (`at` gives (is exit, dir 0..3) of one on a tile).
+/// Some(distance) when it is an entrance (the preview is its exit); None otherwise.
+pub fn belt_partner(tile: [i64; 2], dir: u8, max: u32, at: impl Fn([i64; 2]) -> Option<(bool, u8)>) -> Option<u32>;
+/// Pipes: looking from `tile` towards dir + 2 (its underground side) up to `max` tiles, the nearest
+/// pipe-to-ground of the hand's name; Some(distance) when it faces dir + 2 (its underground side
+/// points back here). `at` gives its dir (0..3).
+pub fn pipe_partner(tile: [i64; 2], dir: u8, max: u32, at: impl Fn([i64; 2]) -> Option<u8>) -> Option<u32>;
+// placement.rs Preview: new field
+/// An underground's partner: how far behind it the one it would pair with is (see underground_hand).
+pub pair: Option<u32>,
+// graphics.rs
+/// Draws `layer` on each tile from `from` (exclusive) `n - 1` tiles on in `dir` (0..3), turned to
+/// `dir`, tinted `tint`: sort key (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 2, i64::MIN + 2, i).
+pub fn place_gap(&mut self, layer: &Layer, from: [i64; 2], dir: u8, n: u32, tint: [f32; 4], out: &mut Vec<(SortKey, SpriteInstance)>);
+```
+
+Steps:
+1. `belt_partner`: for k in 1..=max, tile - k * step(dir): `at` Some((exit, d)) with `d == dir`:
+   return `(!exit).then_some(k)`; other directions are skipped (the bridge's rule). None at the end.
+   `pipe_partner`: for k in 1..=max, tile + k * step((dir + 2) % 4): `at` Some(d): return
+   `(d == (dir + 2) % 4).then_some(k)` (the nearest one decides). None at the end.
+2. `work_out_preview`: for an `underground-belt` or `pipe-to-ground` entity, gather the
+   undergrounds of that name on the line (real entities with that proto, and ghosts whose `ghost`
+   is that proto id; belts' exit flag from `belt_output`) into a map by tile, and set `pair`. Max:
+   `BuildProto.max_distance` for belts, the pipe's underground connection `max_underground` for
+   pipes. Other entities: `pair: None`.
+3. Drawing: an underground belt preview with `pair` is drawn as the exit (`belt_output` true). With
+   `pair = Some(k)`: `place_gap` from the preview's tile, `n = k`, direction back towards the partner
+   (belts: `(dir + 2) % 4`; pipes: `(dir + 2) % 4`), the belt's `underground_sprite` or
+   `underground_pipe_line`, tint the max tint when `k == max`, else white; the partner tile gets
+   `place_cursor_box_kind(BoxKind::Related, its one-tile box, 30, ..)`. Rotation of the picture:
+   `dir as f32 * FRAC_PI_2` for the direction the pair runs (preview -> partner reversed: the
+   picture points the way the belt goes, entrance -> exit, i.e. `dir`).
+4. `build_with_hand` (main.rs): after sending a build (a press, not a drag) whose entity is a
+   `pipe-to-ground`, turn the hand: `game.hand.set_dir((game.hand.dir + 8) % 16)` (make the function
+   take `&mut Game` if needed).
+5. Tests (underground_hand.rs): belts east (dir 1) from [10, 0], max 5: an entrance facing east at
+   [7, 0] -> Some(3); an exit there -> None; an entrance facing north at [8, 0] and an entrance east
+   at [6, 0] -> Some(4); an entrance east at [4, 0] (6 away) -> None. Pipes north (dir 0) from [0, 0],
+   max 10: one facing south (2) at [0, 4] -> Some(4); one facing north at [0, 3] and one south at
+   [0, 6] -> None (the nearest decides).
+
+Out of scope: the drag (UM1); the bridge.
+
+Acceptance: `cargo test -p unleashed` passes, clippy clean. Live (planner): place an entrance, move
+the hand beyond it: exit shown, yellow triangles between, green at 5 tiles, plain entrance at 6.
+
+## UM1: A drag moves the exit on past a one-tile gap (bridge + client, after UB1)
+
+Measured: the user: when a drag's underground exit lands in a one-tile gap and the drag goes on,
+the game removes that exit and puts it after the next obstacle, if still within reach of the
+entrance. Today the drag leaves a gap (an exit can't be an entrance, BD8).
+
+Goal: when the drag head is an exit this drag made and the next tile is blocked, the exit moves to
+the first free tile past the obstacle within the entrance's reach (once the cursor is past it); the
+bridge removes the old exit and builds the new one in one command.
+
+Bridge (worktree from bridge main after UB1 merges), `mod/scripts/building.lua`: the build command
+takes `rx, ry` (1/256 tiles, the old exit's position). In `M.build` and `build_ghost`, before
+building: find an `underground-belt` of `proto.name` (real, or its ghost) at exactly that position;
+a real one is mined by the character (`as_player.mine(c, e, true)`, else `c.mine_entity(e, true)`:
+the item goes back to the inventory); a ghost is destroyed. Then build as usual (the entrance behind
+now makes it an exit). Test (02 or 05): entrance at x 3, exit at x 5, then a build at x 7 with
+`rx`/`ry` = x 5: one exit at x 7, nothing at x 5, the inventory has the x 5 one back.
+
+Client: `protocol/src/lib.rs` `Command::Build` gets `replace_exit: Option<(i64, i64)>` (JSON
+`rx`, `ry` when Some); every construction of `Command::Build` passes None except the move below.
+`belt_drag.rs`: `Step::MoveExit { from: [i64; 2], tile: [i64; 2], dir: u8 }`; BeltDrag keeps
+`entrance: Option<[i64; 2]>` (set when it lays a pair, cleared when it lays a belt). In `advance`'s
+Blocked branch, before the existing logic: if `exit_head` and `entrance` is Some: `ent_j` = minus the
+entrance's distance behind `head0` along the line, `r = under.max_distance`; find `e` in
+`j + 1 ..= ent_j + r` with `spot(tile(e)) == Free`: `e > k` -> break (wait for the cursor); Some ->
+push `MoveExit { from: tile(last), tile: tile(e), dir }`, `last = e`, `j = e + 1`, keep `exit_head`,
+budget unchanged (the old exit comes back); None -> the existing logic. `drag_belts` turns
+`MoveExit` into a Build of the underground item at `tile` with `replace_exit` = `from`'s centre in
+1/256 tiles. Tests (belt_drag.rs), a drag started at [0, 0] facing east, `Under { max_distance: 5,
+have: 10 }`, tiles 2 and 4 blocked: cursor [3, 0] gives `[Belt [1,0], Underground [1,0],
+Underground [3,0]]` (as today); then cursor [6, 0] gives `[MoveExit { from: [3,0], tile: [5,0] },
+Belt [6,0]]`. With 2, 4 and 5 blocked: cursor [6, 0] gives `[MoveExit { from: [3,0], tile: [6,0] }]`
+(6 = entrance 1 + 5). With 2, 4, 5 and 6 blocked: cursor [8, 0] gives no MoveExit (nothing free
+within reach) and the existing gap behaviour (belts from the next free tile). The same through
+`advance_ghosts`.
+
+Acceptance: bridge `tools/run-tests.sh`; client `cargo test --workspace`, clippy clean.
+
+## PV2: Power poles in the hand: supply areas and the wires they would make (after AS1, PW1)
+
+Measured: the user: with a pole in the hand the game shows a light blue box for the area each pole
+powers, and the wires the new pole would make; which poles it wires to must be the game's. PW1
+answers that (`pole_wires` -> `pwr {i, x, y, w: [unit numbers]}`).
+
+Goal: while the hand holds a pole, the client asks the bridge which poles the preview would wire
+to and draws those wires from the preview; it draws the supply area of the preview and of every pole
+in view with the pole's `radius_visualisation_picture`.
+
+Context: `client/crates/protocol/src/lib.rs` (`Command`, `command_json` ~440), `messages.rs`
+(`ServerMsg`, `"msg" => ServerMsg::Notice` ~654 as the pattern), `app/src/game.rs` (poles and wires
+~945-975: `wires::PoleAt`, `spans`, `place_wires`; the preview ~1575), `wires.rs`, assets
+`PowerDb.supply`, `PowerDb.radius_picture` (AS1), `graphics.rs` (`push_layer`).
+
+Files: `protocol/src/lib.rs`, `protocol/src/messages.rs`, `app/src/game.rs`, `app/src/graphics.rs`.
+
+Interfaces:
+```rust
+// protocol
+Command::PoleWires { item: String, x: i64, y: i64, id: u32 } // {"t":"pole_wires","item","x","y","i"}
+ServerMsg::PoleWires { id: u32, x: i64, y: i64, units: Vec<u64> } // from "pwr"
+// game.rs
+/// The last answer for the preview's spot: its position (1/256 tiles) and the poles it would wire to.
+pole_probe: Option<([i64; 2], Vec<u64>)>,
+/// The last spot asked about and when (frames), so it asks once per spot and again every 60 frames.
+pole_asked: Option<([i64; 2], u64)>,
+// graphics.rs
+/// The supply area of a pole: its picture stretched over the square of side 2 * `supply` centred
+/// on `at`, sort key (OBJECT_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, sub).
+pub fn place_supply_area(&mut self, entity: &str, at: [f64; 2], supply: f64, sub: u16, out: &mut Vec<(SortKey, SpriteInstance)>);
+```
+
+Steps:
+1. Protocol: the command and the message, with JSON round-trip tests in the existing style.
+2. Asking: each frame with a pole preview, `fixed = (pos * 256).round()`; when it differs from
+   `pole_asked`'s spot, or 60 frames passed, send `PoleWires` and record it. On `ServerMsg::PoleWires`
+   set `pole_probe = Some(([x, y], units))`. Clear both when the hand holds no pole.
+3. Wires: in the poles gathering (~950), when the preview is a pole and `pole_probe`'s spot equals
+   the preview's fixed position, add `PoleAt { unit: u64::MAX, pos: preview pos, ends: the preview
+   entity's PoleWires, copper: &units }` (u64::MAX: the preview, never a real unit number).
+4. Supply areas: with a pole in the hand, for the preview (its entity's `supply`) and for every real
+   pole in the gathered list (its own), `place_supply_area`, `sub` counting up.
+5. Tests: protocol round trips; a game-level or wires-level test that a `PoleAt` with unit u64::MAX
+   listing two real units gives two spans; `place_supply_area` pushes one sprite of size
+   [2 * supply, 2 * supply] (use the graphics test helpers).
+
+Out of scope: the pole drag (PD1); circuit wires.
+
+Acceptance: `cargo test --workspace` passes, clippy clean. Live (planner): a small pole in the hand
+next to poles: blue squares round each, and wires to the same poles the game wires to when built.
+
+## FL2: Fluid connections drawn: pipe pictures, covers and the preview's arrows (after AS1, FL1)
+
+Measured: the user: an assembling machine 2 preview shows its pipe connections, and they turn
+with the machine (only the connections move when it is rotated or flipped); an offshore pump shows
+its closed pipe end (cover) where nothing is joined, and the preview a blue direction arrow. The data
+(AS1): each connection's box has `pipe_picture` and/or `pipe_covers` (4 directions); the arrows are
+the utility `fluid_indication_arrow` (one way) and `fluid_indication_arrow_both_ways`. FL1 sends, for
+a placed machine, which connections are joined (`fk`) and open (`fo`) as offsets of the neighbouring
+tile from the entity (1/256 tiles); an inactive box (no fluid recipe) sends neither.
+
+Goal: previews draw every normal connection's pipe picture and cover, plus a fluid arrow at each;
+placed entities draw the pipe picture of every active connection and the cover of each open one.
+
+Context: assets `fluid.rs` (`FluidDb`, `placed`) and `graphics.rs` (the 4-way `resolve` ~626 that
+picks north/east/south/west by a Selector's dir16), `world/src/lib.rs` (`Entity` from its record's
+extra ~80-105), `app/src/graphics.rs` (`Placed`, `place`/`place_inner`, `push_layer`), `game.rs`
+(world entities placed ~1100-1200; the preview ~1575: `tinted(...)`).
+
+Files: `world/src/lib.rs`, `app/src/graphics.rs`, `app/src/game.rs`.
+
+Interfaces:
+```rust
+// world Entity: new fields from extra `fk` / `fo` (flat [x1, y1, x2, y2, ...] -> pairs), empty when absent
+pub fluid_joined: Vec<[i64; 2]>,
+pub fluid_open: Vec<[i64; 2]>,
+// app graphics.rs
+#[derive(Clone, Copy, Default)]
+pub enum Fluid<'a> { #[default] None, Preview, World { joined: &'a [[i64; 2]], open: &'a [[i64; 2]] } }
+// Placed gets `pub fluid: Fluid<'a>` (None everywhere it is built today, except below).
+```
+
+Steps:
+1. world: parse `fk`/`fo` with a test.
+2. In `place` (after the entity's own sprites), for `e.fluid != None` and the entity's
+   `FluidBoxes`: for each connection that is not underground, `(tile, next, d) =
+   fluid::placed(c, [ex, ey], e.dir16, mirror)` (mirror: the Placed's flip if it has one, else false).
+   The offset `[((next - pos) * 256).round()]`. Draw:
+   - Preview: the picture (if any) and the cover (if any), each resolved with dir16 `d` and drawn at
+     `next` (the neighbouring tile's centre), and an arrow at the midpoint of `tile` and `next`:
+     `fluid_arrow` for Input/Output, `fluid_arrow_both` for InputOutput, turned `d * PI / 8` for
+     Output and InputOutput, `(d + 8) * PI / 8` for Input. Pictures and covers take the preview's
+     tint and layer handling (as the entity's own sprites do); the arrow is untinted, AirObject.
+   - World: offset in `joined` -> the picture; in `open` -> the picture and the cover; in neither ->
+     nothing.
+   Shadow layers of the pictures go to the shadow pass as any picture's do.
+3. game.rs: the preview's Placed gets `Fluid::Preview`; world entities get `Fluid::World` from their
+   fields; ghosts get `Fluid::None`.
+4. Tests: world parse; graphics: a preview of an entity with one Output connection draws its cover
+   and one arrow sprite; a World entity with the connection's offset in `open` draws picture and
+   cover, in `joined` only the picture, in neither nothing (count sprites with the test helpers).
+
+Out of scope: pipes themselves; underground connections; recipes.
+
+Acceptance: `cargo test --workspace` passes, clippy clean. Capture (tester): an offshore pump and
+an assembling machine 2 with a fluid recipe (a new or existing scene): MAE not worse; the cover and
+the pipe stubs line up with the game's.
+
+## GS1: Ghosts keep their own colour (tuned on the `ghosts` capture)
+
+Measured: the user: a ghost belt should still clearly show the belt's colour. The game draws ghosts
+with its ghost-shimmer shader, which needs an engine-computed table, so we keep our ghost pass
+(user's choice: tune to captures). Today `fs_ghost` (render/src/sprite.wgsl ~158-171) turns each
+texel into its luminance, so all colour is lost before the ghost tint.
+
+Goal: `fs_ghost` mixes some of the texel's own colour back in: `shade_rgb = mix(vec3(l), texel.rgb,
+GHOST_KEEP)`, `shade = mix(vec3(GHOST_LIFT), vec3(1.0), shade_rgb)`, the rest unchanged; with
+GHOST_KEEP chosen by the `ghosts` capture.
+
+Files: `render/src/sprite.wgsl`, and where the sprite shader source is loaded (so an environment
+variable `UNLEASHED_GHOST_KEEP`, read once at start, replaces the constant's value in the source
+before it is compiled; documented next to the constant as a tuning knob).
+
+Steps: 1. the change above, default `GHOST_KEEP = 0.0` (no change). 2. the override. 3. the WGSL
+validation test still passes; a test that the override replaces the constant in the source text.
+Then the tester sweeps 0, 0.25, 0.5, 0.75, 1.0 on `ghosts`; the planner sets the default to the best
+(lowest MAE, with the belt visibly yellow) in a follow-up commit.
+
+Acceptance: `cargo test --workspace` passes, clippy clean; then the sweep's MAE table.
