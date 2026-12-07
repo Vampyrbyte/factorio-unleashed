@@ -320,7 +320,7 @@ fn tints(dump: &Value) -> PreviewTints {
 
 /// A colour from the dump: `[r, g, b]`, `[r, g, b, a]` or `{r, g, b, a?}`. Alpha defaults to 1. When
 /// any component is over 1 the values are 0-255, and all four are divided by 255.
-fn colour(v: &Value) -> Option<[f32; 4]> {
+pub(crate) fn colour(v: &Value) -> Option<[f32; 4]> {
     let (rgb, alpha): (Vec<f64>, Option<f64>) = match v {
         Value::Array(a) if a.len() == 3 || a.len() == 4 => {
             let n = a.iter().map(Value::as_f64).collect::<Option<Vec<f64>>>()?;
