@@ -115,7 +115,7 @@ pub fn masks_collide(a: &BuildProto, b: &BuildProto, same: bool) -> bool {
 }
 
 /// A north-facing box turned to `dir` and moved to `pos`, in tiles.
-fn placed_box(b: [[f64; 2]; 2], dir: u8, pos: [f64; 2]) -> Rect {
+pub(crate) fn placed_box(b: [[f64; 2]; 2], dir: u8, pos: [f64; 2]) -> Rect {
     let [[x1, y1], [x2, y2]] = CollisionDb::turned(b, dir);
     Rect { min: [x1 + pos[0], y1 + pos[1]], max: [x2 + pos[0], y2 + pos[1]] }
 }
@@ -228,7 +228,7 @@ fn tile_overlaps(r: &Rect, x: i64, y: i64) -> bool {
 /// The tiles, as `(x, y)`, that stop the building. With tile rules, only the tiles under a rule's
 /// area count, against that rule. Without rules, each tile under the box must not share a layer
 /// with the building's mask. A tile the world hasn't got blocks.
-fn tile_failures(
+pub(crate) fn tile_failures(
     world: &World,
     db: &BuildDb,
     proto: &BuildProto,
