@@ -2448,3 +2448,52 @@ planned undergrounds before the cursor passes.
 
 Acceptance: the tests above; `cargo test --workspace`, clippy, fmt clean. The behaviour: look.py
 `play-build` (new steps written by the planner).
+
+# Play-test fixes for building, round 3 (look.py play-build, 2026-12-07 17:32)
+
+The user's verdict (fail): the bulk inserter still swings several times per load; rotate mid-drag
+should turn towards the mouse.
+
+Measured (live, capture instance, logistics scene with everything researched; TEMP logs in the
+bridge): the bulk hand (cap 12) picks 2, then, 2 ticks later, has moved (-0.449, +0.121) tiles while
+chasing the next item along its pickup belt; the collect's "moved more than MOVED (64/256)" rule ends
+the collect then (set-off at the first pick), and the next pick 9 ticks later sends a second set-off.
+The hand never left its pickup tile.
+
+## IS3 (bridge): A collect ends when the hand leaves its pickup tile
+
+Goal: a bulk or stack hand chasing items along its pickup belt is not taken as having left: the
+collect's move test is "outside the pickup tile", not "moved 64/256 from the last pick".
+
+Context: `/home/jim/repos/Unleashed-Bridge/mod/scripts/inserters.lua` (`MOVED` at line ~76,
+`check_idle_leg`'s `collect` branch at line ~623, `collect_leave`, `describe` setting `st.ppx, st.ppy`
+from `e.pickup_position` at line ~258), `tests/world/14_inserter_set_off.py` (the B inserter and
+`MOVED_TO`), `tests/fake_factorio.lua` (how a test sets an inserter's `pickup_position`: it is
+harness-writable, nil until set, line ~2411).
+
+Files: `mod/scripts/inserters.lua`, `tests/world/14_inserter_set_off.py`.
+
+Steps:
+1. A constant `PICKUP_MARGIN = 32 / 256` (tiles) replacing `MOVED` in the collect test. Comment: a hand
+   taking from a belt follows the items within its pickup tile; it has left once it is outside that
+   tile by more than the margin.
+2. In the `collect` branch, when `st.ppx` is set: the tile is `tx = math.floor(st.ppx)`,
+   `ty = math.floor(st.ppy)`; the hand (`px, py`) has left when `px < tx - PICKUP_MARGIN or
+   px > tx + 1 + PICKUP_MARGIN or py < ty - PICKUP_MARGIN or py > ty + 1 + PICKUP_MARGIN`. Then
+   `collect_leave(st, now, st.collect_checked or st.collect_from)` as now. When `st.ppx` is nil (no
+   pickup position known) keep the old test with `MOVED` unchanged, so `MOVED` stays for that case.
+3. Nothing else changes: the timeout, `CODE_MORE`, and clients without `so` behave as before.
+4. Test (in 14_inserter_set_off.py; two new inserters, so A to G keep their checks unchanged), both
+   bulk-style (cap 4) with `pickup_position` set to (30.5, 30.5) (pickup tile x 30..31, y 30..31) and
+   their hands at IN = (30.3, 30.4) to start:
+   - H: holds 1 at IN on tick 10; on tick 12 its hand (still 1) moves to CHASE = (30.75, 30.4) (0.45 along
+     x, inside the tile); holds 2 at CHASE on tick 14. Expected: no set-off before tick 14, and exactly one
+     set-off (c 1) in the run, at tick 14 or later.
+   - J: holds 1 at IN on tick 10, 2 at IN on tick 12; on tick 20 its hand (still 2) moves to OUT =
+     (31.3, 30.4) (outside the tile by more than the margin). Expected: exactly one set-off, at tick 18 (the
+     last check that found it inside, as B's), position IN.
+   B keeps its check (no pickup position: the old `MOVED` rule).
+
+Acceptance: `tools/run-tests.sh` passes (all suites), including the new checks. The live check (the
+planner's): with the bridge from this branch, the bulk inserter in the logistics scene sends one set-off
+to the drop per load.
