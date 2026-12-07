@@ -368,6 +368,7 @@ impl World {
             | ServerMsg::PickedUp(_)
             | ServerMsg::BeltSim(_)
             | ServerMsg::Notice(_)
+            | ServerMsg::PoleWires { .. }
             | ServerMsg::Other(_) => {}
         }
     }

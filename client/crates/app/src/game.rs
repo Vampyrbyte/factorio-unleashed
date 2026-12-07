@@ -167,7 +167,17 @@ pub struct Game {
     /// The player's pose this frame: the time it was asked for and the answer (the camera and the
     /// scene both ask; it is worked out once). Cleared when messages are applied.
     pose_cache: Option<(f64, Option<Pose>)>,
+    /// The last answer to a pole question (`pwr`): the spot it is for (1/256 tiles) and the units
+    /// the pole there would wire to (see `ask_pole_wires`).
+    pole_probe: Option<([i64; 2], Vec<u64>)>,
+    /// The last spot asked about (1/256 tiles) and the frame it was asked on.
+    pole_asked: Option<([i64; 2], u64)>,
+    /// The frames the scene has been drawn for (counts for `pole_asked`).
+    frame: u64,
 }
+
+/// Frames between two asks about the same pole spot (the answer changes when poles are built).
+const POLE_ASK_FRAMES: u64 = 60;
 
 impl Game {
     pub fn connect(bridge_port: u16, binary: bool, graphics: Option<Graphics>) -> Result<Self> {
@@ -225,6 +235,9 @@ impl Game {
             blocking: HashMap::new(),
             blocking_for: 0,
             pose_cache: None,
+            pole_probe: None,
+            pole_asked: None,
+            frame: 0,
         })
     }
 
@@ -332,6 +345,9 @@ impl Game {
                             self.last_pos.clear();
                         }
                         ServerMsg::Notice(text) => log::info!("bridge: {text}"),
+                        ServerMsg::PoleWires { x, y, units, .. } => {
+                            self.pole_probe = Some(([*x, *y], units.clone()));
+                        }
                         ServerMsg::BeltSim(b) => {
                             apply_belt_sim(&mut self.belt_sim, b);
                             if !b.meta.is_empty() {
@@ -647,6 +663,29 @@ impl Game {
         self.graphics.as_ref()?.db.as_ref()?.power.wire_reach.get(entity).copied()
     }
 
+    /// Asks the bridge which poles the hand's pole would wire to at the preview's spot: once per spot,
+    /// and again every `POLE_ASK_FRAMES` frames. Clears the answer while the hand holds no pole. Called
+    /// once a frame, by `scene`.
+    fn ask_pole_wires(&mut self) {
+        self.frame += 1;
+        let (item, spot) = match pole_preview(self.preview.as_ref(), self.graphics.as_ref()) {
+            Some(p) => (p.item.clone(), [(p.pos[0] * FIXED_ONE).round() as i64, (p.pos[1] * FIXED_ONE).round() as i64]),
+            None => {
+                self.pole_probe = None;
+                self.pole_asked = None;
+                return;
+            }
+        };
+        let due = match self.pole_asked {
+            Some((asked, at)) => asked != spot || self.frame - at >= POLE_ASK_FRAMES,
+            None => true,
+        };
+        if due {
+            self.pole_asked = Some((spot, self.frame));
+            self.send(Command::PoleWires { item, x: spot[0], y: spot[1], id: self.frame as u32 });
+        }
+    }
+
     /// One drag build: `item` on `tile` facing `dir` (0 north .. 3 west), a ghost or not.
     fn drag_build(&self, item: &str, tile: [i64; 2], dir: u8, ghost: bool, super_forced: bool) -> Command {
         Command::Build {
@@ -862,6 +901,7 @@ impl Game {
     ) -> (&[SpriteInstance], &[BoxInstance], Lighting) {
         self.boxes.clear();
         self.sorted.clear();
+        self.ask_pole_wires();
         // The belt simulation runs at the animation clock; the lanes it asks to be read again go to
         // the bridge.
         let (tick, _) = belt_time(ticks);
@@ -960,11 +1000,15 @@ impl Game {
                 }
             }
         }
-        // Poles in reach, for their copper wires: each pole's facing, and its wires between poles.
+        // Poles in reach, for their copper wires: each pole's facing, and its wires between poles. With a
+        // pole in the hand, the preview joins them, wired as the bridge's answer says (when the answer is
+        // for its spot), and the supply areas are the preview's and the poles' in reach.
         // The database's borrow ends with `poles`, before the graphics are borrowed mutably.
-        let (pole_dir, spans) = {
+        let hand = pole_preview(self.preview.as_ref(), self.graphics.as_ref());
+        let (pole_dir, spans, areas) = {
             let db = self.graphics.as_ref().and_then(|g| g.db.as_ref());
             let mut poles = Vec::new();
+            let mut areas: Vec<(&str, [f64; 2], f64)> = Vec::new();
             if let Some(db) = db {
                 for cy in lo.y as i32 - 1..=hi.y as i32 + 1 {
                     for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
@@ -973,12 +1017,28 @@ impl Game {
                             if e.unit == 0 || e.ghost.is_some() {
                                 continue;
                             }
-                            let Some(ends) = w.entity_protos.get(&e.proto).and_then(|p| db.poles.get(&p.name)) else {
-                                continue;
-                            };
+                            let Some(proto) = w.entity_protos.get(&e.proto) else { continue };
                             let pos = [e.x as f64 / 256.0, e.y as f64 / 256.0];
+                            if let Some(&supply) = db.power.supply.get(&proto.name)
+                                && hand.is_some()
+                            {
+                                areas.push((proto.name.as_str(), pos, supply));
+                            }
+                            let Some(ends) = db.poles.get(&proto.name) else { continue };
                             poles.push(wires::PoleAt { unit: e.unit, pos, ends, copper: &e.copper });
                         }
+                    }
+                }
+                if let Some(p) = hand {
+                    if let Some(&supply) = db.power.supply.get(&p.entity) {
+                        areas.push((p.entity.as_str(), p.pos, supply));
+                    }
+                    // The answer counts only for the preview's own spot (1/256 tiles), as the bridge snapped it.
+                    let spot = [(p.pos[0] * FIXED_ONE).round() as i64, (p.pos[1] * FIXED_ONE).round() as i64];
+                    if let (Some(ends), Some((_, units))) =
+                        (db.poles.get(&p.entity), self.pole_probe.as_ref().filter(|(s, _)| *s == spot))
+                    {
+                        poles.push(wires::PoleAt { unit: u64::MAX, pos: p.pos, ends, copper: units });
                     }
                 }
             }
@@ -986,7 +1046,7 @@ impl Game {
             let spans = wires::spans(&poles, &facing);
             let pole_dir: HashMap<u64, u8> =
                 poles.iter().map(|p| (p.unit, wires::facing_dir16(facing[&p.unit], p.ends.ends.len()))).collect();
-            (pole_dir, spans)
+            (pole_dir, spans, areas)
         };
         // Lamps' darkness thresholds by prototype, read before the graphics are borrowed mutably.
         let lamps: HashMap<u32, (f32, f32)> = self
@@ -1602,6 +1662,10 @@ impl Game {
             let wire_ends: Vec<WireEnds> =
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
             g.place_wires(&wire_ends, &mut self.sorted);
+            // The supply areas, with a pole in the hand (see `areas` above).
+            for (sub, (entity, at, supply)) in areas.iter().enumerate() {
+                g.place_supply_area(entity, *at, *supply, sub as u16, &mut self.sorted);
+            }
             // The build preview: the hand's entity at its spot, tinted by what the check said.
             if let (Some(p), Some(tints)) = (&self.preview, tints) {
                 let look = preview_look(p.verdict, p.ghost, &tints);
@@ -1713,6 +1777,13 @@ fn look_of(
 /// The build data of the graphics database, when it is loaded.
 fn building_of(graphics: Option<&Graphics>) -> Option<&BuildDb> {
     graphics?.db.as_ref().map(|db| &db.building)
+}
+
+/// The preview when it builds an electric pole (by its entity's type), else None.
+fn pole_preview<'a>(preview: Option<&'a Preview>, graphics: Option<&Graphics>) -> Option<&'a Preview> {
+    let p = preview?;
+    let db = building_of(graphics)?;
+    (db.entities.get(&p.entity)?.kind == "electric-pole").then_some(p)
 }
 
 /// The entity a hovered target is: its prototype's name and facing, found by `find_hovered`. A ghost

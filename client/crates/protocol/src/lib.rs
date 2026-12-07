@@ -114,6 +114,14 @@ pub enum Command {
         mirror: bool,
         slot: Option<u32>,
     },
+    /// Ask which poles an electric pole `item` would wire to at `x`, `y` (1/256 tile; the bridge
+    /// snaps it). `id` is echoed back in the answer (`pwr`).
+    PoleWires {
+        item: String,
+        x: i64,
+        y: i64,
+        id: u32,
+    },
 }
 
 pub struct Connection {
@@ -298,7 +306,8 @@ impl Session {
             | Command::Pickup
             | Command::PickupStop
             | Command::Rotate { .. }
-            | Command::Build { .. }) => command_json(&c),
+            | Command::Build { .. }
+            | Command::PoleWires { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -412,7 +421,7 @@ fn hint_ask_messages(sides: &[(u64, u8)]) -> Vec<Value> {
 }
 
 /// The message for each of the play commands (`walk`, `mine`, `mine_stop`, `pickup`,
-/// `pickup_stop`, `rotate`, `build`). Any other command gives no message here (see `Session::command`).
+/// `pickup_stop`, `rotate`, `build`, `pole_wires`). Any other command gives no message here (see `Session::command`).
 fn command_json(c: &Command) -> Vec<Value> {
     let target = |t: &Target| json!({"u": t.unit, "p": t.proto, "x": t.x, "y": t.y});
     let fixed = |v: f64| (v * FIXED_ONE).round() as i64;
@@ -452,6 +461,9 @@ fn command_json(c: &Command) -> Vec<Value> {
                 m["hs"] = json!(slot);
             }
             m
+        }
+        Command::PoleWires { item, x, y, id } => {
+            json!({"t": "pole_wires", "item": item, "x": x, "y": y, "i": id})
         }
         _ => return Vec::new(),
     };
@@ -560,6 +572,15 @@ mod tests {
         let m = &command_json(&c)[0];
         assert_eq!((m["ghost"].as_u64(), m["sf"].as_u64(), m["m"].as_u64()), (Some(1), Some(1), Some(1)));
         assert!(m.get("hs").is_none());
+    }
+
+    #[test]
+    fn pole_wires_says_what_where_and_which_request() {
+        let c = Command::PoleWires { item: "small-electric-pole".into(), x: 1280, y: -512, id: 9 };
+        assert_eq!(
+            command_json(&c),
+            [json!({"t": "pole_wires", "item": "small-electric-pole", "x": 1280, "y": -512, "i": 9})]
+        );
     }
 
     #[test]
