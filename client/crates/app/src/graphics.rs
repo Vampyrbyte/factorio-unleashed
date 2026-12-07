@@ -2089,7 +2089,6 @@ mod tests {
         assert!(passes.iter().all(|&p| p == OBJECT_PASS || p == SHADOW_PASS));
     }
 
-    /// A wire graphics database: a flat copper wire and shadow, each one region ready.
     #[test]
     fn a_gap_is_one_picture_per_tile_strictly_between_the_entrance_and_the_partner() {
         let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
@@ -2119,6 +2118,7 @@ mod tests {
         }
     }
 
+    /// A wire graphics database: a flat copper wire and shadow, each one region ready.
     fn wire_graphics() -> Graphics {
         let strip = |file: &str| Layer {
             rect: SpriteRect { file: std::sync::Arc::from(file), x: 0, y: 0, w: 32, h: 4 },
