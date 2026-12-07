@@ -508,15 +508,19 @@ impl App {
             if !kb.pressed(control, input, mods) {
                 continue;
             }
-            if game.rotate_hand(reverse) {
-                // Mid-drag, the head belt turns to the new direction and the drag goes on from it.
-                let super_forced = self.controls.build == Some(BuildMode::SuperForced);
-                if let Some(drag) = self.controls.belt_drag.as_mut()
-                    && let Some(command) = game.turn_belt_drag(drag, super_forced)
-                {
+            // Mid-drag with belts in the hand, the drag and the hand turn towards the preview's tile,
+            // and the drag goes on from there. Otherwise the hand rotates, or the hovered entity.
+            let cursor = game.preview.as_ref().map(|p| [p.pos[0].floor() as i64, p.pos[1].floor() as i64]);
+            let super_forced = self.controls.build == Some(BuildMode::SuperForced);
+            if let (Some(drag), Some(cursor)) = (self.controls.belt_drag.as_mut(), cursor)
+                && game.hand_holds_belt()
+            {
+                if let Some(command) = game.turn_belt_drag(drag, cursor, reverse, super_forced) {
                     game.send(command);
                 }
-            } else if let Some(h) = game.hovered {
+            } else if !game.rotate_hand(reverse)
+                && let Some(h) = game.hovered
+            {
                 game.send(Command::Rotate { target: h.target, reverse });
             }
         }

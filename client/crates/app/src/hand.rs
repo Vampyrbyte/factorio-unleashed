@@ -56,6 +56,11 @@ impl Hand {
         self.mirror = false;
     }
 
+    /// Sets the direction (16ths), as a belt drag turns it towards the cursor.
+    pub fn set_dir(&mut self, dir: u8) {
+        self.dir = dir % 16;
+    }
+
     /// Rotate (or reverse) with an item in the hand: turns `dir` by its entity's `rotation` step
     /// (not at all for 0 or an item that builds nothing). True when the hand holds an item (the key
     /// is the hand's), false when empty (the caller rotates the hovered entity).
