@@ -2497,3 +2497,69 @@ Steps:
 Acceptance: `tools/run-tests.sh` passes (all suites), including the new checks. The live check (the
 planner's): with the bridge from this branch, the bulk inserter in the logistics scene sends one set-off
 to the drop per load.
+
+## BD10: Rotate mid-drag turns the belt towards the cursor
+
+Goal: while a belt drag is held, rotate and reverse-rotate both turn the head belt towards the side of
+the line the cursor is on, and the drag goes on along the new direction towards the cursor (as it does
+already on the next frame). A second press turns it again by the same rule. Ghost drags follow the same
+rules (they already have no reach limit).
+
+The user's rule (2026-12-07): "Pressing R or shift R while holding the build key while building a belt
+causes the belt to turn at its currently built to location, and instantly build (or ghost if shift is
+held) towards the cursor location in that direction up to the build distance limit if not ghost";
+earlier: "pressing the rotate key should intuitively work in the direction of the mouse ... a second
+press of the rotate key further rotates the belt in the direction of the cursor".
+
+Context: `client/crates/app/src/belt_drag.rs` (`BeltDrag`, `turn`, `advance`, the tests, e.g.
+`turning_then_advancing_goes_along_the_new_line`; directions 0 north, 1 east, 2 south, 3 west, +1 is
+clockwise), `client/crates/app/src/game.rs` (`turn_belt_drag` at ~714, `rotate_hand` at ~773,
+`drag_belts`), `client/crates/app/src/hand.rs` (`Hand::dir` in 16ths, `rotate`, `build_dir`),
+`client/crates/app/src/main.rs` (the rotate loop at ~507: today `rotate_hand` first, then
+`turn_belt_drag` from the hand's new direction; and ~795, where the held drag advances to the
+preview's tile each frame).
+
+Files: `belt_drag.rs`, `game.rs`, `main.rs`.
+
+Interfaces:
+```rust
+// belt_drag.rs
+/// The direction a rotate key turns the drag to: of the two directions across the line, the one
+/// on the cursor's side of it (`cursor` a tile); with the cursor on the line, clockwise for rotate,
+/// anticlockwise for `reverse`. None at an underground exit (it can't turn).
+pub fn turn_towards(&self, cursor: [i64; 2], reverse: bool) -> Option<u8>;
+
+// game.rs
+/// Rotate or reverse-rotate mid-drag with belts in the hand: the drag and the hand turn towards the
+/// cursor's tile (`turn_towards`); returns the build that turns the head belt. None when the hand
+/// holds no transport belt or the head can't turn (then nothing changes, the hand included).
+pub fn turn_belt_drag(&mut self, drag: &mut BeltDrag, cursor: [i64; 2], reverse: bool, super_forced: bool) -> Option<Command>;
+```
+
+Steps:
+1. `turn_towards`: `right = STEP[(dir + 1) % 4]`; `side = (cursor - head) . right`; `side > 0` ->
+   `(dir + 1) % 4`, `side < 0` -> `(dir + 3) % 4`, `side == 0` -> `(dir + 3) % 4` if `reverse` else
+   `(dir + 1) % 4`. None when `head_exit`. (Use the same `STEP` table `advance` uses.)
+2. `turn_belt_drag`: when the hand holds an item whose entity is a `transport-belt`: `d =
+   drag.turn_towards(cursor, reverse)?`; `drag.turn(d)?`; set the hand's direction to `d * 4` (16ths;
+   add a small `Hand::set_dir(&mut self, dir: u8)` if there's no setter); return the build of the head
+   belt as now. The key's own rotation is not applied in this case.
+3. `main.rs` rotate loop: when `controls.belt_drag` is Some, the hand holds belts, and there is a
+   preview, call `turn_belt_drag(drag, preview tile, reverse, super_forced)` (preview tile = floor of the
+   preview position, as at ~795) instead of `rotate_hand`; send its command if any. Otherwise (no drag,
+   or the hand holds something else) as today: `rotate_hand`, or rotate the hovered entity with an empty
+   hand. A turn that returns None (an underground exit) leaves the hand unchanged.
+4. Tests (`belt_drag.rs`): east drag (dir 1) with head [5, 0]: cursor [7, -3] -> 0 (north) for both
+   `reverse` false and true; cursor [7, 2] -> 2 (south) for both; cursor [9, 0] -> 2 for rotate, 0 for
+   reverse; after turning north at [5, 0], cursor [8, -3] -> 1 (east) (the second press turns it again
+   towards the cursor); head on an exit -> None. Then: east drag to [2, 0], `turn_towards([4, -3], false)`
+   = 0, `turn(0)` gives `Belt { [2, 0], 0 }`, and `advance([4, -3], ...)` builds [2, -1], [2, -2],
+   [2, -3] (the cursor projected on the new line).
+   A game-level test of `turn_belt_drag` only if `Game` is already constructed in tests elsewhere;
+   don't build new scaffolding for it.
+
+Out of scope: drags of undergrounds or splitters; the preview drawing; anything about how the next
+frame's `advance` works.
+
+Acceptance: the tests above; `cargo test --workspace`, clippy, fmt clean. The behaviour: look.py
+`play-build`, the drag-and-rotate step (the planner updates it).
