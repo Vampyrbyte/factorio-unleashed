@@ -1107,6 +1107,31 @@ impl Graphics {
         self.db = Some(db);
     }
 
+    /// Adds the gap pictures between an underground's entrance and its partner: `layer` on each tile
+    /// from `from` (exclusive) `n - 1` tiles on in `step` (0..3), turned to `turn` (0..3, the way the
+    /// belt runs), tinted `tint`. The partner's own tile is not drawn. Sort key `(OBJECT_PASS,
+    /// RenderLayer::AirObject, i64::MIN + 2, i64::MIN + 2, i)`, under the collision marks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_gap(
+        &mut self,
+        layer: &Layer,
+        from: [i64; 2],
+        step: u8,
+        turn: u8,
+        n: u32,
+        tint: [f32; 4],
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let (sx, sy) = crate::belts::STEP[step as usize % 4];
+        let rotation = turn as f32 * std::f32::consts::FRAC_PI_2;
+        for i in 1..n as i64 {
+            let tile = [from[0] + i * sx, from[1] + i * sy];
+            let centre = (tile[0] as f64 + 0.5 + layer.shift[0] as f64, tile[1] as f64 + 0.5 + layer.shift[1] as f64);
+            let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 2, i64::MIN + 2, i as u16);
+            self.push_layer(&layer.rect, centre, layer.size_tiles(), rotation, tint, key, out);
+        }
+    }
+
     /// Adds the build preview's marks for an inserter `name` at (`x`, `y`) (1/256 tiles) facing `dir16`: the
     /// indication line at its pickup point and the arrow at its drop point, both turned along the travel
     /// from one to the other. The points are turned by the direction as the arm drawing turns them. Nothing
@@ -2062,6 +2087,35 @@ mod tests {
         assert!(passes.contains(&OBJECT_PASS), "the copper wire");
         assert!(passes.contains(&SHADOW_PASS), "the wire's shadow");
         assert!(passes.iter().all(|&p| p == OBJECT_PASS || p == SHADOW_PASS));
+    }
+
+    #[test]
+    fn a_gap_is_one_picture_per_tile_strictly_between_the_entrance_and_the_partner() {
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let gap = Layer {
+            rect: SpriteRect { file: std::sync::Arc::from("gap.png"), x: 0, y: 0, w: 32, h: 32 },
+            scale: 1.0,
+            shift: [0.0, 0.0],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            render_layer: None,
+            anim: None,
+        };
+        let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
+        g.regions.insert(gap.rect.clone(), Region::Ready(region));
+        // A partner n tiles east of the entrance at [0, 0]: the n - 1 tiles between get a picture.
+        for (n, pictures) in [(1u32, 0usize), (2, 1), (5, 4)] {
+            let mut out = Vec::new();
+            g.place_gap(&gap, [0, 0], 1, 1, n, [1.0; 4], &mut out);
+            assert_eq!(out.len(), pictures, "for a partner {n} tiles on");
+            for (i, (_, s)) in out.iter().enumerate() {
+                assert_eq!(s.tile, [i as i32 + 1, 0]);
+                assert!((s.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+            }
+        }
     }
 
     /// A wire graphics database: a flat copper wire and shadow, each one region ready.

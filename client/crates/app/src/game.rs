@@ -8,12 +8,12 @@ use anyhow::Result;
 use glam::DVec2;
 use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints};
 use unleashed_assets::collision::BoxTiles;
-use unleashed_assets::{BeltShape, InserterArm, ModuleLook, RenderLayer, SmokeSource, pose};
+use unleashed_assets::{BeltShape, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, pose};
 use unleashed_protocol::{BeltSimMsg, Command, Connection, FIXED_ONE, NetEvent, ServerMsg, Target};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
 use unleashed_world::walk::{WalkPredictor, Walker};
-use unleashed_world::{CHUNK_SIZE, EntityProto, PlayerState, World};
+use unleashed_world::{CHUNK_SIZE, Chunk, Entity, EntityProto, PlayerState, World};
 
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
@@ -32,6 +32,7 @@ use crate::particles::{DrawnParticle, Particles, SpawnAt, foot_event, footprint_
 use crate::pick::{self, Picked};
 use crate::placement::{self, Builder, Preview, Verdict};
 use crate::smoke::{DrawnPuff, Emitter, Smoke};
+use crate::underground_hand;
 use crate::wires;
 
 /// Extra chunks streamed beyond the edge of the view, so panning doesn't reveal unloaded ones.
@@ -606,6 +607,7 @@ impl Game {
         } else {
             Vec::new()
         };
+        let pair = self.underground_pair(entity, proto, pos, dir);
         Some(Preview {
             item: item.to_string(),
             entity: entity.to_string(),
@@ -615,7 +617,31 @@ impl Game {
             verdict,
             ghost,
             blocked,
+            pair,
         })
+    }
+
+    /// The partner an underground belt or pipe-to-ground would pair with at `pos` facing `dir` (16-way),
+    /// found among the undergrounds of its name on the chunks in reach, real or ghost (see
+    /// `underground_hand`). None for other kinds, or when there is none. Pipes use their fluid box's
+    /// underground reach.
+    fn underground_pair(&self, entity: &str, proto: &BuildProto, pos: [f64; 2], dir: u8) -> Option<u32> {
+        if !matches!(proto.kind.as_str(), "underground-belt" | "pipe-to-ground") {
+            return None;
+        }
+        let max = underground_reach(self.graphics.as_ref()?.db.as_ref()?, entity)?;
+        let ids: Vec<u32> =
+            self.world.entity_protos.iter().filter(|(_, ep)| ep.name == entity).map(|(id, _)| *id).collect();
+        let tile = [pos[0].floor() as i64, pos[1].floor() as i64];
+        // The tiles in reach, one more than the max each way, and the chunks they lie in.
+        let reach = max as i64 + 1;
+        let (lo, hi) = ([tile[0] - reach, tile[1] - reach], [tile[0] + reach, tile[1] + reach]);
+        let found = undergrounds_in(&self.world.chunks, &ids, lo, hi);
+        let facing = dir4(dir);
+        match proto.kind.as_str() {
+            "underground-belt" => underground_hand::belt_partner(tile, facing, max, |t| found.get(&t).copied()),
+            _ => underground_hand::pipe_partner(tile, facing, max, |t| found.get(&t).map(|f| f.1)),
+        }
     }
 
     /// The character's build data: its prototype's entry in `db`, found by the `character` kind. The
@@ -645,6 +671,13 @@ impl Game {
     /// None for anything else, or without graphics data.
     pub fn pole_reach(&self, entity: &str) -> Option<f64> {
         self.graphics.as_ref()?.db.as_ref()?.power.wire_reach.get(entity).copied()
+    }
+
+    /// Whether `entity` is a pipe-to-ground, by its type in the build data.
+    pub fn is_pipe_to_ground(&self, entity: &str) -> bool {
+        building_of(self.graphics.as_ref())
+            .and_then(|db| db.entities.get(entity))
+            .is_some_and(|e| e.kind == "pipe-to-ground")
     }
 
     /// One drag build: `item` on `tile` facing `dir` (0 north .. 3 west), a ghost or not.
@@ -1598,6 +1631,11 @@ impl Game {
             (Some(h), Some(db)) => highlight::secondary(&self.world, &h, db),
             _ => Vec::new(),
         };
+        // The farthest the preview's underground pairs (its gap's tint is the max tint at that distance).
+        let reach = match (&self.preview, self.graphics.as_ref().and_then(|g| g.db.as_ref())) {
+            (Some(p), Some(db)) => underground_reach(db, &p.entity),
+            _ => None,
+        };
         if let Some(g) = self.graphics.as_mut() {
             let wire_ends: Vec<WireEnds> =
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
@@ -1607,13 +1645,14 @@ impl Game {
                 let look = preview_look(p.verdict, p.ghost, &tints);
                 let x = (p.pos[0] * FIXED_ONE).round() as i64;
                 let y = (p.pos[1] * FIXED_ONE).round() as i64;
-                // The preview's kind from the build data. Its belt output is always false: the
-                // preview shows an underground's entrance.
+                // The preview's kind from the build data. An underground belt that would pair with one
+                // behind it shows as its exit; otherwise it shows an entrance.
                 let kind = g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).map(|b| b.kind.clone());
                 let kind = kind.unwrap_or_default();
+                let exit = kind == "underground-belt" && p.pair.is_some();
                 let mut placed = Placed {
                     ghost: look.ghost,
-                    ..tinted(&p.entity, &kind, x, y, p.dir, false, look.tint, Some(RenderLayer::AirObject))
+                    ..tinted(&p.entity, &kind, x, y, p.dir, exit, look.tint, Some(RenderLayer::AirObject))
                 };
                 // A belt that can go there animates as it would once placed.
                 if look.animated
@@ -1637,7 +1676,7 @@ impl Game {
                 if matches!(kind.as_str(), "splitter" | "underground-belt") {
                     self.ghost_belts.add(&kind, x, y, crate::belts::dir4(p.dir));
                     let first = self.sorted.len();
-                    for (lane, shape) in under_caps(&self.ghost_belts, &kind, x, y, p.dir, false) {
+                    for (lane, shape) in under_caps(&self.ghost_belts, &kind, x, y, p.dir, exit) {
                         g.place_under_cap(
                             &p.entity,
                             lane,
@@ -1656,6 +1695,32 @@ impl Game {
                     }
                 }
                 g.place(&placed, &mut self.sorted);
+                // An underground that would pair shows the gap to its partner, the partner's tile boxed.
+                // The gap is the belt's (or pipe's) picture, turned the way the belt runs, and tinted
+                // the max distance's tint at the max distance.
+                if let (Some(k), Some(reach)) = (p.pair, reach) {
+                    let belt = kind == "underground-belt";
+                    let layer = g.db.as_ref().and_then(|db| {
+                        if belt {
+                            db.underground_sprite.get(&p.entity).cloned()
+                        } else {
+                            db.underground_pipe_line.clone()
+                        }
+                    });
+                    let max_tint =
+                        g.db.as_ref()
+                            .map(|db| if belt { db.underground_belt_max_tint } else { db.underground_pipe_max_tint });
+                    if let (Some(layer), Some(max_tint)) = (layer, max_tint) {
+                        let from = [p.pos[0].floor() as i64, p.pos[1].floor() as i64];
+                        // The partner lies behind the entrance, so the gap runs back from it.
+                        let back = (dir4(p.dir) + 2) % 4;
+                        let tint = if k == reach { max_tint } else { [1.0; 4] };
+                        g.place_gap(&layer, from, back, dir4(p.dir), k, tint, &mut self.sorted);
+                        let (sx, sy) = crate::belts::STEP[back as usize];
+                        let (px, py) = ((from[0] + k as i64 * sx) as f64, (from[1] + k as i64 * sy) as f64);
+                        g.place_cursor_box_kind(BoxKind::Related, [px, py, px + 1.0, py + 1.0], 30, &mut self.sorted);
+                    }
+                }
                 // An inserter also shows where it picks up and drops.
                 if kind == "inserter" {
                     g.place_inserter_marks(&p.entity, x, y, p.dir, &mut self.sorted);
@@ -1713,6 +1778,53 @@ fn look_of(
 /// The build data of the graphics database, when it is loaded.
 fn building_of(graphics: Option<&Graphics>) -> Option<&BuildDb> {
     graphics?.db.as_ref().map(|db| &db.building)
+}
+
+/// The farthest an underground named `name` pairs, in tiles: a belt's max distance, or a pipe-to-ground's
+/// underground reach from its fluid box. None for other names.
+fn underground_reach(db: &GraphicsDb, name: &str) -> Option<u32> {
+    match db.building.entities.get(name)?.kind.as_str() {
+        "underground-belt" => Some(db.building.entities.get(name)?.max_distance),
+        "pipe-to-ground" => {
+            db.fluid.by_name.get(name)?.conns.iter().filter(|c| c.underground).map(|c| c.max_underground).max()
+        }
+        _ => None,
+    }
+}
+
+/// The undergrounds whose prototype id is in `ids` (a ghost by the id it stands for) on the chunks that
+/// cover the tiles `lo..=hi`, by tile: (is exit, dir 0..3). A real one on a tile wins over a ghost there.
+fn undergrounds_in(
+    chunks: &HashMap<(i32, i32), Chunk>,
+    ids: &[u32],
+    lo: [i64; 2],
+    hi: [i64; 2],
+) -> HashMap<[i64; 2], (bool, u8)> {
+    let size = CHUNK_SIZE as i64;
+    let mut found: HashMap<[i64; 2], (bool, u8)> = HashMap::new();
+    for cx in lo[0].div_euclid(size)..=hi[0].div_euclid(size) {
+        for cy in lo[1].div_euclid(size)..=hi[1].div_euclid(size) {
+            let Some(chunk) = chunks.get(&(cx as i32, cy as i32)) else { continue };
+            // Real entities go in after the ghosts, so they replace one on the same tile.
+            let mut entities: Vec<&Entity> = chunk.entities.iter().collect();
+            entities.sort_by_key(|e| e.ghost.is_none());
+            for e in entities {
+                if !ids.contains(&e.ghost.unwrap_or(e.proto)) {
+                    continue;
+                }
+                let at = [(e.x as f64 / FIXED_ONE).floor() as i64, (e.y as f64 / FIXED_ONE).floor() as i64];
+                if at[0] < lo[0] || at[0] > hi[0] || at[1] < lo[1] || at[1] > hi[1] {
+                    continue;
+                }
+                if e.ghost.is_some() {
+                    found.entry(at).or_insert((e.belt_output, dir4(e.dir)));
+                } else {
+                    found.insert(at, (e.belt_output, dir4(e.dir)));
+                }
+            }
+        }
+    }
+    found
 }
 
 /// The entity a hovered target is: its prototype's name and facing, found by `find_hovered`. A ghost
@@ -2229,6 +2341,67 @@ mod tests {
             verdict: Verdict::Buildable,
             ghost,
             blocked: vec![],
+            pair: None,
+        }
+    }
+
+    /// An entity at tile (`x`, `y`) (may be negative) with prototype `proto`, a ghost of `ghost` if given.
+    fn under_at(x: i64, y: i64, proto: u32, ghost: Option<u32>, exit: bool) -> Entity {
+        Entity {
+            unit: 1,
+            proto,
+            x: x * 256 + 128,
+            y: y * 256 + 128,
+            dir: 4,
+            copper: vec![],
+            lamp: None,
+            variation: None,
+            tree_colour: None,
+            belt_output: exit,
+            amount: None,
+            ghost,
+        }
+    }
+
+    /// The chunks holding `list`, each entity in the chunk its tile lies in (negative tiles too).
+    fn chunks_of(list: Vec<Entity>) -> HashMap<(i32, i32), Chunk> {
+        let mut chunks: HashMap<(i32, i32), Chunk> = HashMap::new();
+        for e in list {
+            let tile = [e.x.div_euclid(256), e.y.div_euclid(256)];
+            let key = (tile[0].div_euclid(CHUNK_SIZE as i64) as i32, tile[1].div_euclid(CHUNK_SIZE as i64) as i32);
+            chunks.entry(key).or_default().entities.push(e);
+        }
+        chunks
+    }
+
+    #[test]
+    fn a_partner_across_a_chunk_border_at_negative_tiles_is_found() {
+        // Belts east: the entrance at [-1, -1] (chunk (-1, -1)) is 3 tiles behind the preview at [2, -1]
+        // (chunk (0, -1)).
+        let chunks = chunks_of(vec![under_at(-1, -1, 7, None, false)]);
+        let found = undergrounds_in(&chunks, &[7], [2 - 6, -1 - 6], [2 + 6, -1 + 6]);
+        assert_eq!(found.get(&[-1, -1]), Some(&(false, 1)));
+        assert_eq!(underground_hand::belt_partner([2, -1], 1, 5, |t| found.get(&t).copied()), Some(3));
+    }
+
+    #[test]
+    fn a_ghost_is_matched_by_the_id_it_stands_for_and_others_are_not() {
+        // The ghost's own prototype is 9 and it stands for 7; the one standing for 8 is no underground of ours.
+        let chunks = chunks_of(vec![under_at(3, 3, 9, Some(7), true), under_at(4, 3, 9, Some(8), false)]);
+        let found = undergrounds_in(&chunks, &[7], [0, 0], [6, 6]);
+        assert_eq!(found.get(&[3, 3]), Some(&(true, 1)));
+        assert!(!found.contains_key(&[4, 3]));
+    }
+
+    #[test]
+    fn a_real_underground_wins_over_a_ghost_on_its_tile() {
+        // Whichever order they are listed in, the real one (exit false) is the one found.
+        for list in [
+            vec![under_at(3, 3, 9, Some(7), true), under_at(3, 3, 7, None, false)],
+            vec![under_at(3, 3, 7, None, false), under_at(3, 3, 9, Some(7), true)],
+        ] {
+            let found = undergrounds_in(&chunks_of(list), &[7], [0, 0], [6, 6]);
+            assert_eq!(found.get(&[3, 3]), Some(&(false, 1)));
         }
     }
 
