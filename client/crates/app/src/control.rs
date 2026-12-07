@@ -38,6 +38,16 @@ pub fn build_mode(kb: &Keybinds, input: Input, mods: Mods) -> Option<BuildMode> 
     }
 }
 
+/// Whether builds are ghosts this frame: with a build key held, when its mode is a ghost mode
+/// (Ghost, SuperForced) or Shift is held now; with none held, when Shift is held now. Shift is read
+/// every frame, so letting go of it mid-drag makes the rest of the drag real builds.
+pub fn ghost_builds(build: Option<BuildMode>, shift_now: bool) -> bool {
+    match build {
+        Some(m) => m != BuildMode::Normal || shift_now,
+        None => shift_now,
+    }
+}
+
 /// How often held input is repeated to the bridge (it drops a walk 0.5 s after the last).
 pub const REPEAT: Duration = Duration::from_millis(150);
 
@@ -270,6 +280,16 @@ mod tests {
         assert_eq!(build_mode(&kb, left(), shift()), Some(BuildMode::Ghost));
         assert_eq!(build_mode(&kb, left(), Mods::default()), Some(BuildMode::Normal));
         assert_eq!(build_mode(&kb, Input::Mouse(MouseButton::Right), Mods::default()), None);
+    }
+
+    #[test]
+    fn ghost_builds_follows_the_mode_and_shift() {
+        assert!(!ghost_builds(None, false));
+        assert!(ghost_builds(None, true));
+        assert!(!ghost_builds(Some(BuildMode::Normal), false));
+        assert!(ghost_builds(Some(BuildMode::Normal), true));
+        assert!(ghost_builds(Some(BuildMode::Ghost), false));
+        assert!(ghost_builds(Some(BuildMode::SuperForced), false));
     }
 
     #[test]

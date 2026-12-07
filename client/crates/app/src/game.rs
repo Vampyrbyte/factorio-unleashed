@@ -700,8 +700,15 @@ impl Game {
             Some(Under { max_distance, have })
         });
         let spot = |t| self.drag_spot(db, &p.entity, t, dir, me, p.ghost);
-        // Ghosts use up no belts, so they don't count against the inventory's limit.
+        // Ghosts use up no belts, so they don't count against the inventory's limit. A drag that
+        // was ghosts so far takes the inventory's count when its builds turn real.
+        if !p.ghost && !drag.has_belt_limit() {
+            drag.limit_belts(count(&self.world.main_slots, &p.item));
+        }
         let steps = if p.ghost { drag.advance_ghosts(tile, spot, under) } else { drag.advance(tile, spot, under) };
+        if !steps.is_empty() {
+            drag.set_head_ghost(p.ghost);
+        }
         steps
             .into_iter()
             .filter_map(|step| match step {
@@ -720,7 +727,8 @@ impl Game {
 
     /// Rotate or reverse-rotate mid-drag with belts in the hand: the drag and the hand turn towards
     /// the cursor's tile (`BeltDrag::turn_towards`, which ignores Shift), and the turn builds at once:
-    /// the head belt turned, then the belts along the new line towards the cursor (`drag_belts`).
+    /// the head belt turned in place (a real build over a real head, or a ghost of it, see
+    /// `head_turn_ghost`), then the belts along the new line towards the cursor (`drag_belts`).
     /// `ghost`: the turn's builds are ghosts. `me`: the character's position. Empty when the hand
     /// holds no transport belt or the head can't turn (then nothing changes, the hand included).
     pub fn turn_belt_drag(
@@ -740,7 +748,12 @@ impl Game {
             return Vec::new();
         }
         self.hand.set_dir(dir * 4);
-        let mut commands = vec![self.drag_build(&item, drag.head(), drag.dir(), ghost, super_forced)];
+        let head = drag.head();
+        // The head is real when the bridge has a belt there, or when the drag didn't build it as a ghost.
+        let head_real = self.belts.node((head[0], head[1])).is_some() || !drag.head_ghost();
+        let head_ghost = head_turn_ghost(ghost, head_real);
+        let mut commands = vec![self.drag_build(&item, head, drag.dir(), head_ghost, super_forced)];
+        drag.set_head_ghost(head_ghost);
         if let Some(preview) = self.preview.clone() {
             let preview = Preview { ghost, ..preview };
             commands.extend(self.drag_belts(drag, &preview, cursor, me, super_forced));
@@ -1715,6 +1728,12 @@ fn ran_out(before: Option<&(String, u32)>, now: Option<&(String, u32)>) -> bool 
     matches!((before, now), (Some((a, n)), Some((b, 0))) if a == b && *n > 0)
 }
 
+/// Whether a mid-drag turn's head build is a ghost: only for a ghost turn onto a head that is not a
+/// real belt (a real head is turned by a real build over it, which costs nothing).
+fn head_turn_ghost(turn_ghost: bool, head_real: bool) -> bool {
+    turn_ghost && !head_real
+}
+
 /// How a build preview is drawn (see `preview_look`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PreviewLook {
@@ -2422,5 +2441,13 @@ mod tests {
         assert!(!ran_out(None, belt(0).as_ref()));
         // Another item with none of it isn't this one running out.
         assert!(!ran_out(Some(("inserter".to_string(), 3)).as_ref(), belt(0).as_ref()));
+    }
+
+    #[test]
+    fn a_turned_head_is_a_ghost_only_when_it_is_not_a_real_belt() {
+        assert!(!head_turn_ghost(true, true), "a real head is turned by a real build");
+        assert!(head_turn_ghost(true, false));
+        assert!(!head_turn_ghost(false, false));
+        assert!(!head_turn_ghost(false, true));
     }
 }

@@ -43,7 +43,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use belt_drag::start_due;
 use camera::{Camera, PanKeys};
-use control::{BuildMode, Controls, build_due};
+use control::{BuildMode, Controls, build_due, ghost_builds};
 use game::{Game, pose_velocity};
 use hand::{Hand, Slot, count, footprint};
 use keybinds::{Control, Input, Keybinds, Mods};
@@ -513,7 +513,8 @@ impl App {
             // not change the turn, only whether its builds are ghosts. Otherwise the hand rotates, or
             // the hovered entity.
             if self.controls.belt_drag.is_some() && game.preview.is_some() && game.hand_holds_belt() {
-                let ghost = mods.shift || game.preview.as_ref().is_some_and(|p| p.ghost);
+                // The preview's ghost already follows Shift (`ghost_builds`), so Shift needs no check here.
+                let ghost = game.preview.as_ref().is_some_and(|p| p.ghost);
                 self.controls.turn_pending = Some(ghost);
             } else if !game.rotate_hand(reverse)
                 && let Some(h) = game.hovered
@@ -586,12 +587,9 @@ impl App {
                 let at = self.camera.screen_to_world(self.cursor, viewport);
                 game.hovered = if self.cursor_inside { game.pick(at.into()) } else { None };
                 let me = pose.map_or(at, |p| DVec2::from(p.pos));
-                // The preview: the hand's item at the cursor, a ghost while a ghost build key is held.
-                // The build key's mode, fixed at its press, decides a ghost while it is held.
-                let shift = match self.controls.build {
-                    Some(mode) => mode != BuildMode::Normal,
-                    None => self.modifiers.shift_key(),
-                };
+                // The preview: the hand's item at the cursor, a ghost while builds are ghosts. Shift
+                // is read each frame, so letting go of it mid-drag makes real builds again.
+                let shift = ghost_builds(self.controls.build, self.modifiers.shift_key());
                 // Using up the hand's last item empties the hand and stops building, as in the game
                 // (not a ghost of it).
                 if game.hand_ran_out() {
@@ -804,6 +802,9 @@ fn build_with_hand(game: &Game, c: &mut Controls, me: Option<[f64; 2]>) {
         game.send(game.build_command(p, super_forced));
         c.drag.built(fp);
         c.belt_drag = if may_start { start } else { None };
+        if let Some(drag) = c.belt_drag.as_mut() {
+            drag.set_head_ghost(p.ghost);
+        }
         // Real belts: the drag lays no more than the inventory holds, less the one just built.
         if let (Some(drag), false) = (c.belt_drag.as_mut(), p.ghost) {
             drag.limit_belts(count(&game.world.main_slots, &p.item).saturating_sub(1));
