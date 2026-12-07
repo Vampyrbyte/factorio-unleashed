@@ -6,6 +6,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
+use crate::graphics::{Layer, single_layer};
+
 /// The electric pole and electric entity facts the client needs for the secondary highlights.
 #[derive(Debug, Clone, Default)]
 pub struct PowerDb {
@@ -14,6 +16,10 @@ pub struct PowerDb {
     pub supply: HashMap<String, f64>,
     /// Prototype names whose `energy_source.type` is "electric".
     pub electric: HashSet<String>,
+    /// Poles by name: how far their copper wires reach (`maximum_wire_distance`, > 0 only).
+    pub wire_reach: HashMap<String, f64>,
+    /// Poles by name: the supply area's picture (`radius_visualisation_picture`).
+    pub radius_picture: HashMap<String, Layer>,
 }
 
 impl PowerDb {
@@ -27,6 +33,14 @@ impl PowerDb {
                     && d > 0.0
                 {
                     db.supply.insert(name.clone(), d);
+                }
+                if let Some(d) = proto.get("maximum_wire_distance").and_then(Value::as_f64)
+                    && d > 0.0
+                {
+                    db.wire_reach.insert(name.clone(), d);
+                }
+                if let Some(l) = proto.get("radius_visualisation_picture").and_then(single_layer) {
+                    db.radius_picture.insert(name.clone(), l);
                 }
                 if proto.get("energy_source").and_then(|e| e.get("type")).and_then(Value::as_str) == Some("electric") {
                     db.electric.insert(name.clone());
@@ -56,6 +70,21 @@ mod tests {
         assert_eq!(db.supply.len(), 1);
         assert_eq!(db.supply.get("small-electric-pole"), Some(&2.5));
         assert_eq!(db.electric, HashSet::from(["inserter".to_string()]));
+    }
+
+    #[test]
+    fn reads_wire_reach_and_the_radius_picture_of_poles() {
+        let pic = json!({"filename": "__core__/graphics/radius.png", "width": 12, "height": 12, "scale": 0.5});
+        let dump = json!({"electric-pole": {"small-electric-pole": {
+            "maximum_wire_distance": 7.5,
+            "radius_visualisation_picture": pic,
+        }, "bare": {"maximum_wire_distance": 0}}});
+        let db = PowerDb::from_dump(&dump);
+        assert_eq!(db.wire_reach.get("small-electric-pole"), Some(&7.5));
+        assert!(!db.wire_reach.contains_key("bare"));
+        let radius = &db.radius_picture["small-electric-pole"];
+        assert_eq!(radius.size_tiles(), [0.1875, 0.1875]);
+        assert!(!db.radius_picture.contains_key("bare"));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 pub mod building;
 pub mod collision;
 pub mod cursor;
+pub mod fluid;
 pub mod graphics;
 pub mod install;
 pub mod items;
@@ -96,11 +97,33 @@ pub struct GraphicsDb {
     pub buildability_collision: Option<Layer>,
     /// Electric poles' reach and which entities use electricity, see [`power::PowerDb`].
     pub power: power::PowerDb,
+    /// An entity's fluid box connections, by prototype name, see [`fluid::FluidDb`].
+    pub fluid: fluid::FluidDb,
+    /// The arrow that shows which way fluid flows (`utility-sprites`).
+    pub fluid_arrow: Option<Layer>,
+    /// The arrow that shows fluid flowing both ways (`utility-sprites`).
+    pub fluid_arrow_both: Option<Layer>,
+    /// The pipe line drawn under an underground pipe's connection (`utility-sprites`).
+    pub underground_pipe_line: Option<Layer>,
+    /// The tint of an underground belt's tile when it is at its maximum distance
+    /// (`utility-constants`, default [0, 1, 0, 1]).
+    pub underground_belt_max_tint: [f32; 4],
+    /// The same for an underground pipe (`utility-constants`, default [0, 1, 0, 1]).
+    pub underground_pipe_max_tint: [f32; 4],
+    /// Underground belts by name: the picture on each tile between an entrance and its exit.
+    pub underground_sprite: HashMap<String, Layer>,
+    /// Entities by name: the picture on each spot they could be placed (`placeable_position_visualization`).
+    pub placeable_spot: HashMap<String, Layer>,
 }
 
 /// Prototypes the game places in the world have a selection or collision box.
 fn is_entity(proto: &Value) -> bool {
     proto.get("selection_box").is_some() || proto.get("collision_box").is_some()
+}
+
+/// A tint from `utility-constants.default`, or the game's default (green, opaque) when it is missing.
+fn tint_or(constants: Option<&Value>, key: &str) -> [f32; 4] {
+    constants.and_then(|c| c.get(key)).and_then(building::colour).unwrap_or([0.0, 1.0, 0.0, 1.0])
 }
 
 impl GraphicsDb {
@@ -119,6 +142,13 @@ impl GraphicsDb {
         db.indication_line = cursor::utility_layer(dump, "indication_line");
         db.buildability_collision = cursor::utility_layer(dump, "buildability_collision");
         db.power = power::PowerDb::from_dump(dump);
+        db.fluid = fluid::FluidDb::from_dump(dump);
+        db.fluid_arrow = cursor::utility_layer(dump, "fluid_indication_arrow");
+        db.fluid_arrow_both = cursor::utility_layer(dump, "fluid_indication_arrow_both_ways");
+        db.underground_pipe_line = cursor::utility_layer(dump, "underground_pipe_connection");
+        let constants = dump.get("utility-constants").and_then(|u| u.get("default"));
+        db.underground_belt_max_tint = tint_or(constants, "underground_belt_max_distance_tint");
+        db.underground_pipe_max_tint = tint_or(constants, "underground_pipe_max_distance_tint");
         log::info!(
             "collision: {} blocking entity prototypes, {} blocking tiles",
             db.collision.blocking.len(),
@@ -172,6 +202,14 @@ impl GraphicsDb {
         for (kind, protos) in types {
             let Some(protos) = protos.as_object() else { continue };
             for (name, proto) in protos {
+                if kind == "underground-belt"
+                    && let Some(l) = proto.get("underground_sprite").and_then(graphics::single_layer)
+                {
+                    db.underground_sprite.insert(name.clone(), l);
+                }
+                if let Some(l) = proto.get("placeable_position_visualization").and_then(graphics::single_layer) {
+                    db.placeable_spot.insert(name.clone(), l);
+                }
                 if !is_entity(proto) {
                     continue;
                 }
@@ -218,6 +256,34 @@ mod tests {
         assert_eq!(mark.size_tiles(), [1.0, 1.0]);
         assert_eq!(mark.shift, [0.0, 0.0]);
         assert!(GraphicsDb::from_dump(&json!({})).buildability_collision.is_none());
+    }
+
+    #[test]
+    fn from_dump_reads_the_underground_tints_with_their_defaults() {
+        let dump = json!({"utility-constants": {"default": {
+            "underground_belt_max_distance_tint": [1, 0, 0, 1],
+            "underground_pipe_max_distance_tint": [0, 0, 255, 255],
+        }}});
+        let db = GraphicsDb::from_dump(&dump);
+        assert_eq!(db.underground_belt_max_tint, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(db.underground_pipe_max_tint, [0.0, 0.0, 1.0, 1.0]);
+        let bare = GraphicsDb::from_dump(&json!({}));
+        assert_eq!(bare.underground_belt_max_tint, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(bare.underground_pipe_max_tint, [0.0, 1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn from_dump_reads_the_underground_and_placement_pictures() {
+        let pic = |file: &str| json!({"filename": file, "width": 64, "height": 64, "scale": 0.5});
+        let dump = json!({
+            "underground-belt": {"underground-belt": {"underground_sprite": pic("__core__/a.png")}},
+            "offshore-pump": {"offshore-pump": {"placeable_position_visualization": pic("__core__/b.png")}},
+            "utility-sprites": {"default": {"fluid_indication_arrow": pic("__core__/c.png")}},
+        });
+        let db = GraphicsDb::from_dump(&dump);
+        assert!(db.underground_sprite.contains_key("underground-belt"));
+        assert!(db.placeable_spot.contains_key("offshore-pump"));
+        assert!(db.fluid_arrow.is_some() && db.fluid_arrow_both.is_none());
     }
 
     #[test]
