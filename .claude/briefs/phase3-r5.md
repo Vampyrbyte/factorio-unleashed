@@ -206,3 +206,197 @@ Out of scope: ghost colours and the ghost shader (GS1).
 
 Acceptance: `cargo test` (the client workspace) passes, `cargo clippy --all-targets` clean.
 Capture (tester): the `ghosts` case's MAE is not worse than its baseline.
+
+## AS1: Prototype data for round 5 (poles, fluid boxes, underground and placement pictures)
+
+Goal: the assets crate reads everything the round 5 client briefs draw from the prototype dump:
+wire reach and supply-area pictures of poles, every entity's fluid box connections with their
+pictures, the underground gap pictures and tints, the placement-spot picture, the fluid arrows.
+Parsing only; nothing draws yet.
+
+Measured (data-raw-dump, base 2.1.25): `small-electric-pole.maximum_wire_distance` 7.5,
+`radius_visualisation_picture` (12x12); `underground-belt.underground_sprite` (yellow triangle,
+`__core__/graphics/arrows/underground-lines.png` x 64); utility-sprites `fluid_indication_arrow`,
+`fluid_indication_arrow_both_ways`, `underground_pipe_connection`; utility-constants
+`underground_belt_max_distance_tint` and `underground_pipe_max_distance_tint` [0, 1, 0, 1];
+`offshore-pump.placeable_position_visualization`; fluid boxes: `assembling-machine-2.fluid_boxes`
+(input `{flow_direction: input, direction: 0, position: [0, -1]}`, output `{direction: 8, position:
+[0, 1]}`, each with `pipe_picture` and `pipe_covers` as north/east/south/west sprites);
+`offshore-pump.fluid_box` (`{position: [0, 0], direction: 8, flow_direction: output}`, covers, no
+pipe_picture); `pipe-to-ground.fluid_box.pipe_connections` (`{direction: 0, position: [0, 0]}` and
+`{connection_type: underground, direction: 8, position: [0, 0], max_underground_distance: 10}`).
+
+Context: `client/crates/assets/src/lib.rs` (`GraphicsDb`, `from_dump` ~105-125), `power.rs`
+(`PowerDb`), `cursor.rs` (`utility_layer`), `graphics.rs` (`single_layer` ~730, `Layer`),
+`building.rs` (`colour` ~323: accepts 0-1 and 0-255 colours, arrays and objects).
+
+Files: `assets/src/lib.rs`, `assets/src/power.rs`, new `assets/src/fluid.rs`, `assets/src/building.rs`
+(only to make `colour` `pub(crate)`).
+
+Interfaces:
+```rust
+// power.rs, new PowerDb fields
+/// Poles by name: how far their copper wires reach (`maximum_wire_distance`, > 0 only).
+pub wire_reach: HashMap<String, f64>,
+/// Poles by name: the supply area's picture (`radius_visualisation_picture`).
+pub radius_picture: HashMap<String, Layer>,
+
+// lib.rs, new GraphicsDb fields
+pub fluid_arrow: Option<Layer>,          // utility fluid_indication_arrow
+pub fluid_arrow_both: Option<Layer>,     // utility fluid_indication_arrow_both_ways
+pub underground_pipe_line: Option<Layer>,// utility underground_pipe_connection
+pub underground_belt_max_tint: [f32; 4], // utility-constants, default [0, 1, 0, 1]
+pub underground_pipe_max_tint: [f32; 4], // utility-constants, default [0, 1, 0, 1]
+/// Underground belts by name: the picture on each tile between an entrance and its exit.
+pub underground_sprite: HashMap<String, Layer>,
+/// Entities by name: the picture on each spot they could be placed (`placeable_position_visualization`).
+pub placeable_spot: HashMap<String, Layer>,
+pub fluid: fluid::FluidDb,
+
+// fluid.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow { Input, Output, InputOutput }
+#[derive(Clone, Debug)]
+pub struct FluidConn {
+    /// Its tile's offset from the entity's position, the entity facing north (tiles).
+    pub pos: [f64; 2],
+    /// Which way it leads out, the entity facing north (16-way: 0, 4, 8, 12).
+    pub dir16: u8,
+    pub flow: Flow,
+    /// An underground connection (pipe-to-ground's far side): `max_underground` tiles at most.
+    pub underground: bool,
+    pub max_underground: u32,
+    /// Its fluid box's `pipe_picture` and `pipe_covers` (north/east/south/west sprites), if any.
+    pub picture: Option<Value>,
+    pub covers: Option<Value>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct FluidBoxes {
+    pub conns: Vec<FluidConn>,
+    /// `fluid_boxes_off_when_no_fluid_recipe`.
+    pub off_without_recipe: bool,
+}
+#[derive(Clone, Debug, Default)]
+pub struct FluidDb { pub by_name: HashMap<String, FluidBoxes> }
+impl FluidDb { pub fn from_dump(dump: &Value) -> Self; }
+/// Connection `c` of an entity at `at` (tiles) facing `dir16` (0, 4, 8, 12), flipped first when
+/// `mirror`: (its tile's centre, the neighbouring tile it leads to, its direction).
+pub fn placed(c: &FluidConn, at: [f64; 2], dir16: u8, mirror: bool) -> ([f64; 2], [f64; 2], u8);
+```
+
+Steps:
+1. `colour` in building.rs becomes `pub(crate)`.
+2. power.rs: in the existing loop, `maximum_wire_distance` (> 0) -> `wire_reach`;
+   `radius_visualisation_picture` through `crate::graphics::single_layer` -> `radius_picture`.
+3. fluid.rs `from_dump`: for every prototype (all types), the boxes are `fluid_box` (object),
+   `fluid_boxes` (array), `input_fluid_box`, `output_fluid_box` (objects), in that order. For each
+   box, each entry of `pipe_connections`: skip `connection_type == "linked"`; `underground` when it
+   is "underground" (then `max_underground` from `max_underground_distance`, default 0); `dir16` from
+   `direction` (default 0); `pos` from `position`, or when absent `positions[0]`, else skip; `flow`
+   from `flow_direction` ("input", "output", else InputOutput). `picture` and `covers` are the box's
+   `pipe_picture` / `pipe_covers` cloned. Keep a prototype only when it has at least one connection.
+   `off_without_recipe` from `fluid_boxes_off_when_no_fluid_recipe` (default false).
+4. `placed`: `[x, y] = c.pos`, `d = c.dir16`; when `mirror`: `x = -x`, `d = (16 - d) % 16`. Then turn
+   `dir16 / 4` quarter turns clockwise, each `[x, y] -> [-y, x]`, and `d = (d + dir16) % 16`. The
+   tile is `at + [x, y]`; the neighbour is the tile plus the step for `d` (0: [0, -1], 4: [1, 0],
+   8: [0, 1], 12: [-1, 0]).
+5. lib.rs: the new fields filled in `from_dump` (utility sprites with `cursor::utility_layer`, tints
+   from `utility-constants.default` with `building::colour`, `underground_sprite` from every
+   `underground-belt` prototype's `underground_sprite`, `placeable_spot` from any prototype's
+   `placeable_position_visualization`, both through `single_layer`).
+6. Tests (json! dumps in the style of the existing ones):
+   - `placed`: AM2's input `{pos [0, -1], dir16 0}` at [10.5, 10.5] facing east (4) -> ([11.5, 10.5],
+     [12.5, 10.5], 4); facing south (8) -> ([10.5, 11.5], [10.5, 12.5], 8). A connection
+     `{pos [1, 0], dir16 4}` mirrored, facing north -> ([9.5, 10.5], [8.5, 10.5], 12).
+   - `from_dump` with the AM2-like `fluid_boxes` above: 2 conns, flows Input then Output, dir16 0 and
+     8, `off_without_recipe` true when set. The pipe-to-ground-like box: 2 conns, the second
+     `underground` with `max_underground` 10. A prototype without connections is absent.
+   - power: `wire_reach["small-electric-pole"] == 7.5` from a minimal dump; a radius picture parsed.
+   - lib: the tints read from a dump with `underground_belt_max_distance_tint: [0, 1, 0, 1]`, and the
+     default when absent.
+
+Out of scope: drawing; the app crate.
+
+Acceptance: `cargo test -p unleashed-assets` (check the name in its Cargo.toml) passes, clippy clean.
+
+## PW1 (bridge): The copper wires a pole would make, read from the game
+
+Measured (2026-12-07, Factorio 2.1.25 headless, a test mod): an `entity-ghost` of a pole made by
+`create_entity` gets exactly the copper wires a real pole built at the same spot gets, in all 8
+layouts tried (two in reach, a chain, a pre-wired triangle, mixed pole types, a ring of 8 where only
+3 are wired). `auto_connect_up_to_n_wires` is 5 for small and medium poles. The user: the preview's
+wires must come from the game (no rule reimplemented, no extra surface).
+
+Goal: a `pole_wires` command answers which poles a pole of the item would wire to at a spot, by
+making a ghost there, reading its copper wires and destroying it in the same tick.
+
+Context: `mod/scripts/session.lua` (`handlers` ~617-830), `mod/scripts/building.lua` (`snap` ~29,
+`grid_size` ~39: copy their logic, do not require them across modules if they are local),
+`mod/scripts/registry.lua` (`place_result`), `mod/scripts/puppet.lua` (`get`, `surface`),
+`mod/scripts/transport.lua` (`send_text` ~301), `tests/world/` (a test file in the style of the others),
+`tests/fake_factorio.lua`.
+
+Files: new `mod/scripts/pole_probe.lua`, `mod/scripts/session.lua` (one handler line and its
+`require`), a new `tests/world/NN_pole_probe.py` (next free number), and `tests/fake_factorio.lua`
+only if the fake lacks what the test needs.
+
+Steps:
+1. `pole_probe.lua`, `M.wires(cmd)`; cmd `{item, x, y (1/256 tiles, the cursor), i (request id)}`.
+   `c = puppet.get()`; none -> return. `proto = registry.place_result(prototypes.item[item])`; nil or
+   `proto.type ~= "electric-pole"` -> return (no reply). Position snapped as `M.build` snaps it
+   (`snap(fx / 256, w, grid)` with the prototype's tile width/height and build grid).
+2. `local g = surface.create_entity({ name = "entity-ghost", inner_name = proto.name, position =
+   position, force = c.force })` (no `raise_built`, no `player`: no events, no undo entry). Read
+   `g.get_wire_connector(defines.wire_connector_id.pole_copper, false)`; for each of its
+   `connections`, `o = conn.target.owner`: skip `o.type == "entity-ghost"`, else collect
+   `o.unit_number`. Then `g.destroy()`. Wrap the reads in pcall so the ghost is always destroyed.
+   No ghost (blocked spot) -> an empty list.
+3. Reply: `transport.send_text("pw", ',"i":' .. i .. ',"x":' .. x .. ',"y":' .. y .. ',"w":[' ..
+   table.concat(units, ",") .. "]")` with `x`, `y` the snapped position in 1/256 tiles (integers).
+4. Comment at the top: why (the client draws the wires a pole would make; the game's own choice,
+   measured equal to a real build's), and that nothing stays: the ghost is made and destroyed in one
+   tick, raises no events and adds no undo entry.
+5. `session.lua`: `handlers.pole_wires = pole_probe.wires`.
+6. Test: send `pole_wires` for a small-electric-pole next to a real pole (spawned the way other tests
+   do). Check: a `pw` reply with the request's `i`, the snapped `x`/`y`, a `w` list; and no
+   `entity-ghost` left on the surface afterwards. If the fake's ghosts have no copper connector, give
+   the fake one that connects to real poles within `maximum_wire_distance` (test-only), and check
+   `w` holds that pole's unit number. A non-pole item gets no reply.
+
+Out of scope: the client.
+
+Acceptance: `tools/run-tests.sh` passes.
+
+## FL1 (bridge): Which fluid connections of a machine are joined
+
+Goal: every non-pipe entity with fluid boxes sends which of its active pipe connections are joined
+to something and which are open, so the client draws pipe pictures and covers from the game's state.
+
+Context: `mod/scripts/world_chunk.lua` (`pipe_mask` ~20: how connections are read in 2.1;
+`extra_of_type` ~125), `mod/scripts/registry.lua` (`is_pipe`, `is_fluid`, `pipe_types` ~403,
+`fluid_set`), `mod/scripts/tracker.lua` (`refresh_pipes_near` ~68, `fluid_neighbours_changed` ~86),
+`tests/fake_factorio.lua` (`get_fluid_box_pipe_connections` set by the harness, ~132),
+the existing pipe-mask tests (grep `pc` in tests/world).
+
+Files: `world_chunk.lua`, `registry.lua` (a `fluid_types()` list like `pipe_types()`, if missing),
+`tracker.lua`, a test file in tests/world.
+
+Steps:
+1. `fluid_ends(entity)`: for `i = 1, entity.fluids_count`, each `c` of
+   `entity.get_fluid_box_pipe_connections(i)` with `c.connection_type == "normal"`: the offset
+   `fixed(c.target_position.x - p.x), fixed(c.target_position.y - p.y)` (1/256 tiles, integers, as
+   the module's fixed helper rounds). Joined (`c.target` not nil) -> list `fk`; open -> list `fo`.
+   Both flat `[x1, y1, x2, y2, ...]`. Return `{ fk = ..., fo = ... }` (each omitted when empty; nil
+   when both are empty).
+2. `extra_of_type`: after the pipe branch, `if registry.is_fluid(t) then` merge `fluid_ends`
+   (pcall) into the extra the type would otherwise get (an entity can have another extra too: build
+   the type's extra first, then add `fk`/`fo` to it, or return them alone when it has none).
+3. tracker: where pipes near a changed fluid entity are refreshed, also refresh non-pipe fluid
+   entities near it (the same box), so a machine's `fk`/`fo` follows a pipe built or removed beside it.
+4. Test: a fake assembling machine with two connections, one with a target and one without (set the
+   way the pipe tests set connections): its record's extra has `fk` = the joined one's offset and
+   `fo` = the open one's. Building a fake pipe beside an entity re-sends it (an `upd`).
+
+Out of scope: recipes changing which boxes are active (a later round); the client.
+
+Acceptance: `tools/run-tests.sh` passes.
