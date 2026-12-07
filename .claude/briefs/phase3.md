@@ -2689,3 +2689,46 @@ Out of scope: drags of undergrounds or splitters; the preview drawing; what Shif
 
 Acceptance: the test above; `cargo test --workspace`, clippy, fmt clean. The behaviour: look.py
 `play-build`, the drag-and-rotate step (the planner updates it).
+
+## IS5 (bridge): A collect ends when the hand passes its pickup tile's drop-side edge
+
+Measured (live, bridge 2efe739, play-build scene, about 4500 ticks): with IS4's rule the bulk
+inserter at -67,-73 swings once per load (82 of 82). Three other bulk inserters still send two
+set-offs to the drop: -53,-71 on 53 of 54 loads, -49,-87 on 19 of 79, -49,-86 on 17 of 81. The hand
+picks anywhere in its pickup tile. Measured from the tile's centre towards the drop, picks reach 0.50
+(the tile's edge) and once 0.54, often as the hand comes back in from the drop. Example, -49,-86:
+picks at +0.25, then +0.5, then +0.29 before it swings. IS4's 1/4 tile ends the collect at the second
+pick, and a pick that comes after that is a second set-off. The user's choice (2026-12-07): the hand
+has left once it is past the pickup tile's drop-side edge by more than 1/8 tile.
+
+Goal: in `check_idle_leg`'s collect branch (with `so` and a known pickup position), `along` is
+measured from the pickup tile's centre, and the hand has left when `along > 0.5 + PAST_EDGE`, with
+`PAST_EDGE = 32 / 256`. Everything else in IS4 stays: the direction is pickup->drop, there is no
+timeout, and the back-dating is unchanged.
+
+Files: `/home/jim/repos/Unleashed-Bridge/mod/scripts/inserters.lua`,
+`tests/world/14_inserter_set_off.py`.
+
+Steps:
+1. Replace `TOWARDS_DROP` with `PAST_EDGE = 32 / 256`. Comment: a hand taking from a belt picks
+   anywhere in its pickup tile, up to the tile's edge on the drop side (measured live: at most 0.54
+   from the centre), and chases items along the belt. It has left once it is past that edge by more
+   than this.
+2. The tile's centre is `cx, cy = math.floor(st.ppx) + 0.5, math.floor(st.ppy) + 0.5`. The direction
+   is unchanged, `ux, uy = st.dpx - st.ppx, st.dpy - st.ppy` (len 0 -> along 0). Then
+   `along = ((px - cx) * ux + (py - cy) * uy) / len`, and the hand has left when `along > 0.5 + PAST_EDGE`.
+   Update the comment at the check.
+3. Tests: in the H, J and K cases (PICK = (30.5, 30.5) is the tile's centre, and the drop is due
+   west), only change these positions:
+   - H's leave on tick 20 becomes (29.7, 31.3) (0.8 towards the drop). Expected as before: one
+     set-off at 18, count 2, position ALONG.
+   - J's leave on tick 60 becomes (29.8, 30.5) (0.7). Expected as before: one at 58, count 2, PICK.
+   - K: tick 20 at (30.9, 30.5) as before. Tick 30 changes from a move to a third pick at the tile's
+     drop-side edge: `hold(K, 3, EDGE)` with EDGE = (30.0, 30.5) (0.5 towards the drop). Tick 40 moves
+     the hand (still 3) to (29.75, 30.5) (0.75). Expected: exactly one set-off, at tick 38, count 3,
+     position EDGE. This is the case IS4 got wrong.
+   Update each case's comment. A to G and S stay unchanged.
+
+Acceptance: `tools/run-tests.sh` passes (all suites). With the old IS4 rule, the new K case fails.
+The live check (the planner's): every bulk inserter in the play-build scene sends one set-off to the
+drop per load.
