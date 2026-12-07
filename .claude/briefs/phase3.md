@@ -2563,3 +2563,129 @@ frame's `advance` works.
 
 Acceptance: the tests above; `cargo test --workspace`, clippy, fmt clean. The behaviour: look.py
 `play-build`, the drag-and-rotate step (the planner updates it).
+
+# Play-test fixes for building, round 4 (look.py play-build, 2026-12-07 18:25)
+
+The user's verdict (fail, look/20261207-182551): the bulk inserter still swings 3 times per load;
+Shift+R mid-drag should build ghosts even within reach.
+
+Measured (live dump, bridge db7cede): the bulk hand picks its 3rd item at tick 397. No pick follows
+for 6 ticks, so the collect's timeout (`max(2, t_pd/2)`) ends it with a set-off back-dated to 397.
+The hand is still at its pickup, so syncs follow at 409 (hand exactly at the pickup position
+-66.5,-73.5) and 421 (-67.512,-73.617: chasing an item along the belt, 0.51 outside the pickup tile,
+which IS3's tile rule also takes as a set-off). It drops at 430. Each sync snaps the client's hand
+back, which shows as 3 quick swings. The hand picks at the pickup position and chases items along
+the belt, at right angles to the pickup->drop line. The user's choice (2026-12-07): a hand has left
+only once it has moved towards the drop.
+
+Shift+R: `turn_belt_drag` (game.rs ~737) takes the ghost flag from the preview (the build key's mode
+at its press) and ignores Shift at the turn. The user's rule (2026-12-07): "when holding the build key
+down Shift does not affect rotation AT ALL, but only whether ghosts are placed". Of the choices, the
+user picked this one: only the turn's own builds (the turned head belt and the belts laid at once
+towards the cursor) are ghosts, and the rest of the drag goes on as the build key says.
+
+## IS4 (bridge): A collect ends when the hand moves towards the drop
+
+Goal: for a client that gets set-offs (`so`), a bulk or stack hand whose pickup position is known
+counts as having left only once it has moved more than 1/4 tile from its pickup position towards its
+drop. Its collect has no timeout. Hands without a known pickup position, and clients without `so`,
+behave exactly as before.
+
+Context: `/home/jim/repos/Unleashed-Bridge/mod/scripts/inserters.lua`: `PICKUP_MARGIN` and `MOVED`
+(~line 74), `check_idle_leg`'s `collect` branch (~line 626), `collect_leave`, `describe` setting
+`st.ppx, st.ppy, st.dpx, st.dpy` (~line 261). `tests/world/14_inserter_set_off.py`: `hand_inserter`
+(with `pickup`, the drop is `(x - 3, y)`), the H, J and K inserters (~line 146).
+
+Files: `mod/scripts/inserters.lua`, `tests/world/14_inserter_set_off.py`.
+
+Steps:
+1. Replace `PICKUP_MARGIN` with `TOWARDS_DROP = 64 / 256` (tiles). Comment: a hand taking from a belt
+   picks at its pickup position and chases items along the belt, across the pickup->drop line; it has
+   left once it is more than this far from its pickup position towards its drop.
+2. In the `collect` branch, when `set_offs_wanted()` and `st.ppx` is set: `ux, uy = st.dpx - st.ppx,
+   st.dpy - st.ppy`, `len = sqrt(ux^2 + uy^2)`; `along = ((px - st.ppx) * ux + (py - st.ppy) * uy) / len`
+   (if `len == 0`, `along = 0`); left when `along > TOWARDS_DROP`. When left:
+   `collect_leave(st, now, st.collect_checked or st.collect_from)` as now. Else `st.collect_checked = now`.
+3. In that same case (`so` and `st.ppx` set) the collect has no timeout: skip the `now - st.collect_from
+   >= max(2, t_pd/2)` branch and `schedule(st, now + O.chase)`. The `CODE_MORE` branch stays as it is.
+4. When `st.ppx` is nil, or without `so`: unchanged (the `MOVED` rule and the timeout). B, C, G and S
+   in the test keep their checks unchanged.
+5. Tests: replace H, J and K (and `IN`, `CHASE`, `OUT`, `IN_K`, `OUT_K`, the comment above them) with
+   the cases below. All use `pickup=PICK = (30.5, 30.5)` and `y=30.5`, so each drop is due west of the
+   pickup (`(x - 3, 30.5)`). Use x = 27.5, 26.5 and 25.5 for H, J and K. Plan ticks are counted as in
+   `run_plan`. Checks run every `O.chase` (2) ticks from a pick, so a hand moved on tick 20 is seen
+   on tick 20, and its last check still collecting was tick 18.
+   - H (chases along the belt, out of the tile): holds 1 at PICK on tick 10; on tick 12 still 1 at
+     ALONG = (30.5, 31.3) (0.3 outside the tile, across the line); holds 2 at ALONG on tick 14; on tick
+     20 its hand (still 2) moves to (30.0, 31.3) (0.5 towards the drop). Expected: exactly one set-off
+     (kind 7) in the run, at tick 18, count 2, c 1, position ALONG (where it was at its last pick).
+   - J (waits long, then leaves): holds 1 at PICK on tick 10, 2 at PICK on tick 12; on tick 60 its hand
+     (still 2) moves to (30.1, 30.5) (0.4 towards the drop). Expected: exactly one set-off, at tick 58,
+     count 2, position PICK (no timeout ended it earlier).
+   - K (moves away from the drop, then a little towards it, then leaves): holds 1 at PICK on tick 10,
+     2 at PICK on tick 12; tick 20 to (30.9, 30.5) (0.4 away from the drop); tick 30 to (30.35, 30.5)
+     (0.15 towards it, under 1/4); tick 40 to (30.2, 30.5) (0.3 towards it). Expected: exactly one
+     set-off, at tick 38, count 2, position PICK.
+   Run 80 ticks. Each case's comment says in a line what it shows.
+
+Acceptance: `tools/run-tests.sh` passes (all suites), including the new checks. The live check (the
+planner's): with the bridge from this branch, the bulk inserter in the logistics scene sends one
+set-off to the drop per load and no syncs while it collects.
+
+## BD11: Shift at a mid-drag rotate makes the turn's builds ghosts
+
+Goal: while a belt drag is held, rotate and reverse-rotate turn the head belt the same way (Shift
+does not change the rotation), and the turn builds at once: the turned head belt and the belts
+towards the cursor along the new line. Those builds are ghosts when Shift is held at the key press
+(or the drag is a ghost drag already), whatever the reach. After the turn, the drag goes on as the
+build key's mode says (real belts for a normal build).
+
+Context: `client/crates/app/src/game.rs` (`turn_belt_drag` ~723, `drag_belts` ~685, `drag_spot`
+~660: a ghost has no reach limit), `client/crates/app/src/belt_drag.rs` (`advance`, `turn`,
+`turn_towards`, `belts_left` / `limit_belts`, the tests), `client/crates/app/src/main.rs` (the rotate
+loop in `hand_keys` ~507 with its `mods`, the frame code ~587-605: `game.player_pose(ticks)`,
+`build_with_hand`).
+
+Files: `belt_drag.rs`, `game.rs`, `main.rs`.
+
+Interfaces:
+```rust
+// belt_drag.rs
+/// `advance` without the real-belt limit: for ghosts, which use up no belts (`belts_left` is
+/// neither checked nor counted down).
+pub fn advance_ghosts(&mut self, cursor: [i64; 2], spot: impl Fn([i64; 2]) -> Spot, under: Option<Under>) -> Vec<Step>;
+
+// game.rs
+/// Rotate or reverse-rotate mid-drag with belts in the hand: the drag and the hand turn towards the
+/// cursor's tile, and the turn builds at once: the head belt turned, then the belts along the new
+/// line towards the cursor (`drag_belts`). `ghost`: the turn's builds are ghosts. Empty when the hand
+/// holds no transport belt or the head can't turn (then nothing changes, the hand included).
+pub fn turn_belt_drag(&mut self, drag: &mut BeltDrag, cursor: [i64; 2], me: Option<[f64; 2]>, ghost: bool, super_forced: bool) -> Vec<Command>;
+```
+
+Steps:
+1. `advance_ghosts`: take `belts_left` out (`let kept = self.belts_left.take()`), run `advance`, put it
+   back. Test: a drag with `limit_belts(1)` lays 3 belts with `advance_ghosts`, then a following
+   `advance` further on lays exactly 1.
+2. `drag_belts`: when `p.ghost`, use `advance_ghosts` instead of `advance` (a ghost drag has no limit
+   set anyway, so nothing changes for it).
+3. `turn_belt_drag`: `dir = drag.turn_towards(cursor, false)` (Shift does not change the rotation, so
+   `reverse` is not used mid-drag; `turn_towards` keeps its parameter and its tests); `drag.turn(dir)`;
+   either None -> empty. `hand.set_dir(dir * 4)`; the first command is the head belt's build with
+   `ghost`. Then, with a preview (`self.preview`), clone it, set the clone's `ghost = ghost`, and append
+   `self.drag_belts(drag, &clone, cursor, me, super_forced)`. No preview: only the head build.
+4. `main.rs`: `ghost = mods.shift || preview is a ghost`. `me` is the character's position, as
+   `build_with_hand` gets it (`game.player_pose(ticks)`, ~587). If `ticks`/the pose isn't available in
+   `hand_keys`, record the turn there (a small `Option<bool>` "turn pending, ghost" in `Controls`,
+   only when the drag and belt conditions hold) and apply it in the frame code just before
+   `build_with_hand`, with the same preview and pose. Send every command returned. Rotating with no
+   drag is unchanged.
+5. The next frame's `build_with_hand` needs no change: the drag's head is already at the cursor's
+   projection, so it builds nothing more until the cursor moves on, then builds as the mode says.
+6. Tests: `belt_drag.rs` as in step 1. A game-level test only if `Game` is already constructed in
+   tests elsewhere; don't build new scaffolding for it.
+
+Out of scope: drags of undergrounds or splitters; the preview drawing; what Shift does outside a drag.
+
+Acceptance: the test above; `cargo test --workspace`, clippy, fmt clean. The behaviour: look.py
+`play-build`, the drag-and-rotate step (the planner updates it).
