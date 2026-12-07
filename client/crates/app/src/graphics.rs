@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 
 use anyhow::{Context, Result};
 use unleashed_assets::cursor::corner_places;
+use unleashed_assets::fluid::{self, Flow};
 use unleashed_assets::machines::STATUS_COUNT;
 use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
@@ -188,6 +189,20 @@ const GHOST_PASS: u8 = 4;
 /// buffer (night only).
 const LIGHT_PASS: u8 = 5;
 
+/// Which pipe connections an entity draws: their pictures and covers (and, for a preview, a flow
+/// arrow at each). Pipe connections are only drawn where the entity's fluid boxes have them.
+#[derive(Clone, Copy, Default)]
+pub enum Fluid<'a> {
+    /// Nothing: pipes, ghosts and the like.
+    #[default]
+    None,
+    /// A build preview: every normal connection, joined or not.
+    Preview,
+    /// A placed entity: its joined connections (`joined`) get the picture, its open ones (`open`) the
+    /// picture and the cover. Both are offsets of the neighbouring tile from the entity (1/256 tiles).
+    World { joined: &'a [[i64; 2]], open: &'a [[i64; 2]] },
+}
+
 /// One entity to draw: prototype name, position in 1/256 tiles, direction, variation.
 pub struct Placed<'a> {
     pub name: &'a str,
@@ -235,6 +250,8 @@ pub struct Placed<'a> {
     pub layer: Option<RenderLayer>,
     /// Drawn as a ghost (with `tint` as its colour): a placed ghost, or a preview (see `ghost_placed`).
     pub ghost: bool,
+    /// The pipe connections to draw (see `Fluid`).
+    pub fluid: Fluid<'a>,
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.
@@ -586,7 +603,67 @@ impl Graphics {
             }
             (None, None) => {}
         }
+        // A preview's flow arrows come after its tint: they stay their own colour.
+        if matches!(e.fluid, Fluid::Preview) {
+            self.place_fluid_arrows(e, out);
+        }
         drawn
+    }
+
+    /// The pipe pictures and covers of `e`'s connections to draw (see `Fluid`), each layer with its
+    /// centre (tiles). A connection's pictures sit on the neighbouring tile it leads to, as the
+    /// game draws them. Owned, so the caller can draw them with `&mut self`.
+    fn fluid_layers(&self, e: &Placed) -> Vec<(Layer, [f64; 2])> {
+        let Some(boxes) = self.db.as_ref().and_then(|db| db.fluid.by_name.get(e.name)) else { return Vec::new() };
+        let (ex, ey) = (e.x as f64 / 256.0, e.y as f64 / 256.0);
+        let mut out = Vec::new();
+        for c in boxes.conns.iter().filter(|c| !c.underground) {
+            let (_, next, d) = fluid::placed(c, [ex, ey], e.dir16, false);
+            // The neighbouring tile as the bridge measures it: its offset from the entity, in 1/256 tiles.
+            let offset = [((next[0] - ex) * 256.0).round() as i64, ((next[1] - ey) * 256.0).round() as i64];
+            let (picture, cover) = match e.fluid {
+                Fluid::None => continue,
+                Fluid::Preview => (c.picture.as_ref(), c.covers.as_ref()),
+                Fluid::World { open, .. } if open.contains(&offset) => (c.picture.as_ref(), c.covers.as_ref()),
+                Fluid::World { joined, .. } if joined.contains(&offset) => (c.picture.as_ref(), None),
+                Fluid::World { .. } => continue,
+            };
+            let sel = Selector { dir16: d, ..Selector::default() };
+            for picture in [picture, cover].into_iter().flatten() {
+                let mut layers = Vec::new();
+                unleashed_assets::graphics::resolve(picture, sel, &mut layers);
+                out.extend(layers.into_iter().map(|l| (l, next)));
+            }
+        }
+        out
+    }
+
+    /// Adds a flow arrow for each normal connection of a preview (`Fluid::Preview`): at the midpoint of
+    /// its tile and the neighbouring one, turned the way fluid may flow. An input's arrow points back
+    /// (one way), an output's forward, and an input and output's is the two-way arrow. Drawn on the air
+    /// layer, untinted.
+    fn place_fluid_arrows(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) {
+        let Some(db) = self.db.as_ref() else { return };
+        let Some(boxes) = db.fluid.by_name.get(e.name) else { return };
+        let (ex, ey) = (e.x as f64 / 256.0, e.y as f64 / 256.0);
+        let mut arrows: Vec<(Layer, [f64; 2], u8)> = Vec::new();
+        for c in boxes.conns.iter().filter(|c| !c.underground) {
+            let (tile, next, d) = fluid::placed(c, [ex, ey], e.dir16, false);
+            let (layer, turn) = match c.flow {
+                Flow::Input => (db.fluid_arrow.as_ref(), d + 8),
+                Flow::Output => (db.fluid_arrow.as_ref(), d),
+                Flow::InputOutput => (db.fluid_arrow_both.as_ref(), d),
+            };
+            let Some(layer) = layer else { continue };
+            let mid = [(tile[0] + next[0]) / 2.0, (tile[1] + next[1]) / 2.0];
+            arrows.push((layer.clone(), mid, turn));
+        }
+        for (i, (layer, mid, turn)) in arrows.into_iter().enumerate() {
+            let centre = (mid[0] + layer.shift[0] as f64, mid[1] + layer.shift[1] as f64);
+            let rotation = f32::from(turn) * std::f32::consts::PI / 8.0;
+            let key = (OBJECT_PASS, RenderLayer::AirObject, e.y, e.x, 400 + i as u16);
+            self.push_layer(&layer.rect, centre, layer.size_tiles(), rotation, layer.tint, key, out);
+        }
     }
 
     /// A cap on the belt under `name` (a splitter or underground): `shape` Start or End, drawn on the
@@ -967,6 +1044,18 @@ impl Graphics {
                 }
                 k += 1;
             }
+        }
+        // Pipe connections: their pictures and covers, on the entity's pass and layer (see `fluid_layers`).
+        for (i, (layer, next)) in self.fluid_layers(e).into_iter().enumerate() {
+            let centre = (next[0] + layer.shift[0] as f64, next[1] + layer.shift[1] as f64);
+            let key = (
+                pass(layer.kind == LayerKind::Shadow),
+                layer.render_layer.unwrap_or(render_layer),
+                e.y,
+                e.x,
+                400 + i as u16,
+            );
+            drawn |= self.push_frame(&layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
         }
         drawn || layers.iter().any(|l| matches!(self.regions.get(&l.rect), Some(Region::Requested)))
     }
@@ -2061,6 +2150,7 @@ mod tests {
             tint,
             layer,
             ghost,
+            fluid: Fluid::None,
         }
     }
 
@@ -2235,5 +2325,158 @@ mod tests {
         // Everything on the hand: north.
         let (mid, _, rotation) = hand_piece((2.0, 2.0), (2.0, 2.0), (2.0, 2.0), 1.0);
         assert!(rotation.abs() < 1e-6 && (mid.1 - 2.25).abs() < 1e-9);
+    }
+
+    /// Registers every picture of the fluid test database as ready (one region for all of them).
+    fn ready_fluid_pictures(g: &mut Graphics) {
+        let mut layers = Vec::new();
+        let db = g.db.as_ref().expect("the database");
+        for entity in db.entities.values() {
+            for dir16 in [0, 4, 8, 12] {
+                entity.resolve(Selector { dir16, ..Selector::default() }, &mut layers);
+            }
+        }
+        for boxes in db.fluid.by_name.values() {
+            for conn in &boxes.conns {
+                for picture in [&conn.picture, &conn.covers].into_iter().flatten() {
+                    for dir16 in [0, 4, 8, 12] {
+                        unleashed_assets::graphics::resolve(
+                            picture,
+                            Selector { dir16, ..Selector::default() },
+                            &mut layers,
+                        );
+                    }
+                }
+            }
+        }
+        layers.extend(db.fluid_arrow.clone());
+        layers.extend(db.fluid_arrow_both.clone());
+        let rects: Vec<SpriteRect> = layers.into_iter().map(|l| l.rect).collect();
+        let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
+        for rect in rects {
+            g.regions.insert(rect, Region::Ready(region));
+        }
+    }
+
+    /// A graphics database with two fluid prototypes, each with pictures ready. `pump` has one output
+    /// connection to the south, with a cover and no pipe picture (as an offshore pump's). `stub` has one
+    /// input connection to the south, with a pipe picture and a cover. Both have a 1 x 1 main picture.
+    fn fluid_graphics() -> Graphics {
+        let pic = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let sides = |stem: &str| {
+            json!({
+                "north": pic(&format!("{stem}-n.png")), "east": pic(&format!("{stem}-e.png")),
+                "south": pic(&format!("{stem}-s.png")), "west": pic(&format!("{stem}-w.png")),
+            })
+        };
+        let dump = json!({
+            "offshore-pump": {
+                "pump": {
+                    "type": "offshore-pump", "name": "pump", "selection_box": [[-0.5, -0.5], [0.5, 0.5]],
+                    "picture": pic("pump.png"),
+                    "fluid_box": {
+                        "pipe_covers": sides("cover"),
+                        "pipe_connections": [{"flow_direction": "output", "direction": 8, "position": [0, 0]}],
+                    },
+                },
+                "stub": {
+                    "type": "offshore-pump", "name": "stub", "selection_box": [[-0.5, -0.5], [0.5, 0.5]],
+                    "picture": pic("stub.png"),
+                    "fluid_box": {
+                        "pipe_picture": sides("pipe"),
+                        "pipe_covers": sides("cover"),
+                        "pipe_connections": [{"flow_direction": "input", "direction": 8, "position": [0, 0]}],
+                    },
+                },
+            },
+            "utility-sprites": {"default": {
+                "fluid_indication_arrow": pic("arrow.png"),
+                "fluid_indication_arrow_both_ways": pic("arrow-both.png"),
+            }},
+        });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        g.db = Some(GraphicsDb::from_dump(&dump));
+        ready_fluid_pictures(&mut g);
+        g
+    }
+
+    /// A fluid test entity, `name`, at tile (3, 3) facing north.
+    fn fluid_placed<'a>(name: &'a str, fluid: Fluid<'a>, tint: Option<[f32; 4]>) -> Placed<'a> {
+        Placed {
+            name,
+            x: 3 * 256 + 128,
+            y: 3 * 256 + 128,
+            dir16: 0,
+            variation: 0,
+            tree_colour: None,
+            amount: None,
+            belt_output: false,
+            splitter: false,
+            underground: false,
+            belt: BeltShape::Straight,
+            frame: 0,
+            lit: None,
+            machine: None,
+            status: None,
+            modules: &[],
+            orientation: None,
+            hand: None,
+            held_item: None,
+            mover: None,
+            tint,
+            layer: tint.map(|_| RenderLayer::AirObject),
+            ghost: false,
+            fluid,
+        }
+    }
+
+    /// A sprite's centre, in tiles.
+    fn centre_of(s: &SpriteInstance) -> (f64, f64) {
+        (
+            s.tile[0] as f64 + s.offset[0] as f64 + s.size[0] as f64 / 2.0,
+            s.tile[1] as f64 + s.offset[1] as f64 + s.size[1] as f64 / 2.0,
+        )
+    }
+
+    /// The fluid sprites out of `out` (the ones keyed past the entity's own layers).
+    fn fluid_sprites(out: &[(SortKey, SpriteInstance)]) -> Vec<SpriteInstance> {
+        out.iter().filter(|(key, _)| key.4 >= 400).map(|(_, s)| *s).collect()
+    }
+
+    #[test]
+    fn a_preview_draws_each_connections_cover_and_one_arrow() {
+        let mut g = fluid_graphics();
+        let tint = [0.5, 1.0, 0.5, 0.6];
+        let mut out = Vec::new();
+        assert!(g.place(&fluid_placed("pump", Fluid::Preview, Some(tint)), &mut out));
+        let fluid = fluid_sprites(&out);
+        assert_eq!(fluid.len(), 2, "the cover and one arrow");
+        // The cover sits on the tile the connection leads to, south of the pump: (3.5, 4.5), tinted.
+        let cover = fluid.iter().find(|s| s.rotation == 0.0).expect("the cover");
+        assert!(near_point(centre_of(cover), (3.5, 4.5)), "cover at {:?}", centre_of(cover));
+        assert_eq!(cover.tint, tint);
+        // The arrow sits between the pump's tile and the one it leads to, turned south (PI) and untinted.
+        let arrow = fluid.iter().find(|s| s.rotation != 0.0).expect("the arrow");
+        assert!(near_point(centre_of(arrow), (3.5, 4.0)), "arrow at {:?}", centre_of(arrow));
+        assert!((arrow.rotation - std::f32::consts::PI).abs() < 1e-6);
+        assert_eq!(arrow.tint, [1.0; 4]);
+    }
+
+    #[test]
+    fn a_placed_connection_draws_its_picture_and_cover_when_open_and_its_picture_when_joined() {
+        let mut g = fluid_graphics();
+        // The stub's connection leads to the tile south of it: an offset of [0, 256] (1/256 tiles).
+        let open = [[0, 256]];
+        let cases: [(Fluid, usize, &str); 4] = [
+            (Fluid::World { joined: &[], open: &open }, 2, "open: the picture and the cover"),
+            (Fluid::World { joined: &open, open: &[] }, 1, "joined: the picture only"),
+            (Fluid::World { joined: &[], open: &[] }, 0, "neither: nothing"),
+            (Fluid::World { joined: &[[0, -256]], open: &[] }, 0, "another tile: nothing"),
+        ];
+        for (fluid, want, what) in cases {
+            let mut out = Vec::new();
+            assert!(g.place(&fluid_placed("stub", fluid, None), &mut out));
+            assert_eq!(fluid_sprites(&out).len(), want, "{what}");
+        }
     }
 }

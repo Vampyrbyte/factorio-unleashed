@@ -61,6 +61,12 @@ pub struct Entity {
     pub amount: Option<u32>,
     /// On an entity ghost: the prototype id of the entity it stands for (`extra.gh`).
     pub ghost: Option<u32>,
+    /// Offsets (1/256 tiles from its position) of the neighbouring tiles its pipe connections are
+    /// joined to (`extra.fk`), empty without any.
+    pub fluid_joined: Vec<[i64; 2]>,
+    /// Offsets of the neighbouring tiles its open pipe connections lead to (`extra.fo`), empty
+    /// without any.
+    pub fluid_open: Vec<[i64; 2]>,
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
@@ -100,6 +106,15 @@ impl From<&EntityRecord> for Entity {
         let belt_output = extra.and_then(|e| e.get("u")).and_then(|u| u.as_str()) == Some("o");
         let amount = extra.and_then(|e| e.get("a")).and_then(|a| u32::try_from(a.as_u64()?).ok());
         let ghost = extra.and_then(|e| e.get("gh")).and_then(|g| u32::try_from(g.as_u64()?).ok());
+        // Pipe connection offsets: a flat [x1, y1, x2, y2, ...] of integers, read in pairs (other
+        // entries skipped). Absent when the bridge has none.
+        let offsets = |key: &str| {
+            extra
+                .and_then(|e| e.get(key))
+                .and_then(|l| l.as_array())
+                .map(|l| l.as_chunks::<2>().0.iter().filter_map(|p| Some([p[0].as_i64()?, p[1].as_i64()?])).collect())
+                .unwrap_or_default()
+        };
         Self {
             unit: r.unit,
             proto: r.proto,
@@ -113,6 +128,8 @@ impl From<&EntityRecord> for Entity {
             belt_output,
             amount,
             ghost,
+            fluid_joined: offsets("fk"),
+            fluid_open: offsets("fo"),
         }
     }
 }
@@ -986,6 +1003,18 @@ mod tests {
         assert_eq!(w.states.get(&9), Some(&1));
         w.apply(None, &ServerMsg::Added(EntityRecord { unit: 7, proto: 2, x: 0, y: 0, dir: 0, extra: None }));
         assert!(!w.states.contains_key(&7));
+    }
+
+    #[test]
+    fn fluid_offsets_come_from_extra_fk_and_fo_in_pairs() {
+        let e = Entity::from(&record(Some(json!({"fk": [0, -512, 256, 0, 7], "fo": [-256, 128]}))));
+        assert_eq!(e.fluid_joined, vec![[0, -512], [256, 0]], "an odd last entry is dropped");
+        assert_eq!(e.fluid_open, vec![[-256, 128]]);
+        let bad = Entity::from(&record(Some(json!({"fk": "x", "fo": [1, "y", 2, 3]}))));
+        assert!(bad.fluid_joined.is_empty());
+        assert_eq!(bad.fluid_open, vec![[2, 3]], "a pair with a non-integer is skipped");
+        let none = Entity::from(&record(None));
+        assert!(none.fluid_joined.is_empty() && none.fluid_open.is_empty());
     }
 
     #[test]

@@ -125,6 +125,8 @@ mod tests {
             belt_output: false,
             amount: None,
             ghost: None,
+            fluid_joined: vec![],
+            fluid_open: vec![],
         }
     }
 

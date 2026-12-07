@@ -142,6 +142,8 @@ mod tests {
             belt_output: false,
             amount: None,
             ghost: None,
+            fluid_joined: vec![],
+            fluid_open: vec![],
         };
         w.chunks.get_mut(&(0, 0)).unwrap().entities.push(e);
     }
@@ -198,6 +200,8 @@ mod tests {
             belt_output: false,
             amount: None,
             ghost: None,
+            fluid_joined: vec![],
+            fluid_open: vec![],
         };
         w.chunks.get_mut(&(1, 0)).unwrap().entities.push(e);
         let db = db();
