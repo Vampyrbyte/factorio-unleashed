@@ -6,9 +6,10 @@
 //! planet conditions and cliffs aren't checked (the bridge refuses those with a message).
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::LazyLock;
 
 use unleashed_assets::CollisionDb;
-use unleashed_assets::building::{BuildDb, BuildProto};
+use unleashed_assets::building::{BuildDb, BuildProto, TileRule};
 use unleashed_protocol::FIXED_ONE;
 use unleashed_world::walk::Rect;
 use unleashed_world::{CHUNK_SIZE, World};
@@ -117,7 +118,7 @@ pub fn masks_collide(a: &BuildProto, b: &BuildProto, same: bool) -> bool {
 }
 
 /// A north-facing box turned to `dir` and moved to `pos`, in tiles.
-fn placed_box(b: [[f64; 2]; 2], dir: u8, pos: [f64; 2]) -> Rect {
+pub(crate) fn placed_box(b: [[f64; 2]; 2], dir: u8, pos: [f64; 2]) -> Rect {
     let [[x1, y1], [x2, y2]] = CollisionDb::turned(b, dir);
     Rect { min: [x1 + pos[0], y1 + pos[1]], max: [x2 + pos[0], y2 + pos[1]] }
 }
@@ -217,10 +218,13 @@ fn tiles_in(r: &Rect) -> impl Iterator<Item = (i64, i64)> {
 
 /// The collision layers of the tile at `(x, y)`: None when the world hasn't its chunk, else the
 /// tile's layers (empty for a tile the data doesn't know).
-fn tile_layers(world: &World, db: &BuildDb, x: i64, y: i64) -> Option<HashSet<String>> {
+fn tile_layers<'a>(world: &'a World, db: &'a BuildDb, x: i64, y: i64) -> Option<&'a HashSet<String>> {
     let id = world.tile_at(x as f64, y as f64)?;
-    Some(world.tile_protos.get(&id).and_then(|t| db.tile_layers.get(&t.name)).cloned().unwrap_or_default())
+    Some(world.tile_protos.get(&id).and_then(|t| db.tile_layers.get(&t.name)).unwrap_or(&NO_LAYERS))
 }
+
+/// The layers of a tile the data doesn't know: none.
+static NO_LAYERS: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
 
 /// Whether a tile (x, y) overlaps the rectangle `r` (touching an edge doesn't count).
 fn tile_overlaps(r: &Rect, x: i64, y: i64) -> bool {
@@ -230,7 +234,7 @@ fn tile_overlaps(r: &Rect, x: i64, y: i64) -> bool {
 /// The tiles, as `(x, y)`, that stop the building. With tile rules, only the tiles under a rule's
 /// area count, against that rule. Without rules, each tile under the box must not share a layer
 /// with the building's mask. A tile the world hasn't got blocks.
-fn tile_failures(
+pub(crate) fn tile_failures(
     world: &World,
     db: &BuildDb,
     proto: &BuildProto,
@@ -239,25 +243,51 @@ fn tile_failures(
     ours: &Rect,
 ) -> Vec<(i64, i64)> {
     if proto.tile_rules.is_empty() {
-        return tiles_in(ours)
-            .filter(|&(x, y)| match tile_layers(world, db, x, y) {
-                None => true,
-                Some(layers) => shares(&layers, &proto.layers),
-            })
-            .collect();
+        return tiles_in(ours).filter(|&(x, y)| mask_fails(world, db, proto, x, y)).collect();
     }
     let mut out = Vec::new();
     for rule in &proto.tile_rules {
-        let [[x1, y1], [x2, y2]] = CollisionDb::turned(rule.area, dir);
-        let area = Rect { min: [x1 + pos[0], y1 + pos[1]], max: [x2 + pos[0], y2 + pos[1]] };
-        out.extend(tiles_in(&area).filter(|&(x, y)| match tile_layers(world, db, x, y) {
-            None => true,
-            Some(layers) => {
-                (!rule.required.is_empty() && !shares(&layers, &rule.required)) || shares(&layers, &rule.colliding)
-            }
-        }));
+        out.extend(tiles_in(&rule_area(rule, dir, pos)).filter(|&(x, y)| rule_fails(world, db, rule, x, y)));
     }
     out
+}
+
+/// Whether `proto` passes its tile rules at `pos` facing `dir`: the same tiles as `tile_failures`, but
+/// stopping at the first failing one. `ours` is the building's box, used when it has no rules.
+pub(crate) fn tile_ok(world: &World, db: &BuildDb, proto: &BuildProto, pos: [f64; 2], dir: u8, ours: &Rect) -> bool {
+    if proto.tile_rules.is_empty() {
+        return tiles_in(ours).all(|(x, y)| !mask_fails(world, db, proto, x, y));
+    }
+    proto
+        .tile_rules
+        .iter()
+        .all(|rule| tiles_in(&rule_area(rule, dir, pos)).all(|(x, y)| !rule_fails(world, db, rule, x, y)))
+}
+
+/// A tile rule's area, turned to `dir` and moved to `pos`, in tiles.
+fn rule_area(rule: &TileRule, dir: u8, pos: [f64; 2]) -> Rect {
+    let [[x1, y1], [x2, y2]] = CollisionDb::turned(rule.area, dir);
+    Rect { min: [x1 + pos[0], y1 + pos[1]], max: [x2 + pos[0], y2 + pos[1]] }
+}
+
+/// Whether the tile (x, y) fails the building's mask (with no tile rules): a missing tile, or one
+/// whose layers share one with the building's. A tile the world hasn't got counts as failing.
+fn mask_fails(world: &World, db: &BuildDb, proto: &BuildProto, x: i64, y: i64) -> bool {
+    match tile_layers(world, db, x, y) {
+        None => true,
+        Some(layers) => shares(layers, &proto.layers),
+    }
+}
+
+/// Whether the tile (x, y) fails a tile rule: one without the rule's required layers, or with a
+/// colliding one. A tile the world hasn't got counts as failing.
+fn rule_fails(world: &World, db: &BuildDb, rule: &TileRule, x: i64, y: i64) -> bool {
+    match tile_layers(world, db, x, y) {
+        None => true,
+        Some(layers) => {
+            (!rule.required.is_empty() && !shares(layers, &rule.required)) || shares(layers, &rule.colliding)
+        }
+    }
 }
 
 #[cfg(test)]

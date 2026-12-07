@@ -168,6 +168,9 @@ pub struct World {
     pub tick: u64,
     /// Chunks whose tiles changed since the renderer last looked (see [`World::take_dirty_tiles`]).
     dirty_tiles: HashSet<(i32, i32)>,
+    /// Counts every change to the tiles (chunks put in or taken out, tile prototypes, a cleared world),
+    /// so a cache of tile-based results knows when to work them out again.
+    pub tiles_rev: u64,
     /// Set when chunks were dropped wholesale (new session or surface).
     pub cleared: bool,
     /// Movers seen in the last complete `mv` round, collected across its parts.
@@ -227,6 +230,7 @@ impl Default for World {
             movers: HashMap::new(),
             tick: 0,
             dirty_tiles: HashSet::new(),
+            tiles_rev: 0,
             cleared: false,
             mv_round: Vec::new(),
             sky: None,
@@ -297,6 +301,7 @@ impl World {
                 }
                 // Tiles that arrived before their prototype need redrawing.
                 self.dirty_tiles.extend(self.chunks.keys().copied());
+                self.tiles_rev += 1;
             }
             ServerMsg::Ready => self.prototypes_ready = true,
             ServerMsg::Chunk(c) => self.chunk(c),
@@ -402,6 +407,7 @@ impl World {
         self.mv_round.clear();
         self.player_state = PlayerState::default();
         self.dirty_tiles.clear();
+        self.tiles_rev += 1;
         self.cleared = true;
     }
 
@@ -413,6 +419,7 @@ impl World {
         if c.none {
             self.chunks.remove(&key);
             self.dirty_tiles.insert(key);
+            self.tiles_rev += 1;
             return;
         }
         match c.expand_tiles() {
@@ -421,6 +428,7 @@ impl World {
                 chunk.tiles = tiles;
                 chunk.entities.clear();
                 self.dirty_tiles.insert(key);
+                self.tiles_rev += 1;
             }
             None => log::warn!("chunk {key:?}: tile runs don't add up to {TILES_PER_CHUNK}"),
         }

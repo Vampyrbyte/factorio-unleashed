@@ -1132,6 +1132,23 @@ impl Graphics {
         }
     }
 
+    /// Adds the placement-spot picture of entity `name` (its `placeable_position_visualization`) at each
+    /// of `spots` (tiles), unturned and untinted by the game. Sort key `(0, RenderLayer::Floor, i64::MIN,
+    /// i64::MIN, i)` with `i` the spot's index: the ground pass, so the belts and buildings draw over
+    /// the squares. Nothing when the database has no such picture for `name`.
+    pub fn place_spots(&mut self, entity: &str, spots: &[[f64; 2]], out: &mut Vec<(SortKey, SpriteInstance)>) {
+        let Some(db) = self.db.take() else { return };
+        if let Some(layer) = db.placeable_spot.get(entity) {
+            for (i, at) in spots.iter().enumerate() {
+                let centre = (at[0] + layer.shift[0] as f64, at[1] + layer.shift[1] as f64);
+                // Spots past the last u16 share the last key: the order among them doesn't matter.
+                let key = (0, RenderLayer::Floor, i64::MIN, i64::MIN, u16::try_from(i).unwrap_or(u16::MAX));
+                self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, layer.tint, key, out);
+            }
+        }
+        self.db = Some(db);
+    }
+
     /// Adds the build preview's marks for an inserter `name` at (`x`, `y`) (1/256 tiles) facing `dir16`: the
     /// indication line at its pickup point and the arrow at its drop point, both turned along the travel
     /// from one to the other. The points are turned by the direction as the arm drawing turns them. Nothing

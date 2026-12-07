@@ -21,6 +21,7 @@ mod movers;
 mod offscreen;
 mod particles;
 mod pick;
+mod place_spots;
 mod placement;
 mod pole_drag;
 mod smoke;
