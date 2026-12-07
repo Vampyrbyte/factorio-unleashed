@@ -142,6 +142,20 @@ impl BeltDrag {
         out
     }
 
+    /// `advance` without the real-belt limit: for ghosts, which use up no belts (`belts_left` is
+    /// neither checked nor counted down). The limit is kept for the real belts after it.
+    pub fn advance_ghosts(
+        &mut self,
+        cursor: [i64; 2],
+        spot: impl Fn([i64; 2]) -> Spot,
+        under: Option<Under>,
+    ) -> Vec<Step> {
+        let kept = self.belts_left.take();
+        let steps = self.advance(cursor, spot, under);
+        self.belts_left = kept;
+        steps
+    }
+
     /// Turns the drag to `dir`: the head belt is rebuilt facing it. None (nothing changes) when the
     /// head is an underground exit, which can't turn.
     pub fn turn(&mut self, dir: u8) -> Option<Step> {
@@ -352,6 +366,17 @@ mod tests {
         assert_eq!(d.advance([5, 0], line(&[], &[], &[]), None), vec![belt(1), belt(2)]);
         assert_eq!(d.head(), [2, 0]);
         // The inventory's echo doesn't matter: the drag lays no more.
+        assert!(d.advance([6, 0], line(&[], &[], &[]), None).is_empty());
+    }
+
+    #[test]
+    fn ghosts_use_no_belts_and_leave_the_limit_for_real_ones() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        d.limit_belts(1);
+        // Ghosts lay all three without using up the one belt left.
+        assert_eq!(d.advance_ghosts([3, 0], line(&[], &[], &[]), None), vec![belt(1), belt(2), belt(3)]);
+        // A real belt after them is still the one the limit allows.
+        assert_eq!(d.advance([5, 0], line(&[], &[], &[]), None), vec![belt(4)]);
         assert!(d.advance([6, 0], line(&[], &[], &[]), None).is_empty());
     }
 

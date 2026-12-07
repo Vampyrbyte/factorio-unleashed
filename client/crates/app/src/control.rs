@@ -77,6 +77,9 @@ pub struct Controls {
     pub drag: Drag,
     /// A belt drag in progress (the build key held with belts).
     pub belt_drag: Option<BeltDrag>,
+    /// A rotate key was pressed mid-drag with belts in the hand: the turn is made in the frame, where
+    /// the preview and the character's position are known. The value is whether its builds are ghosts.
+    pub turn_pending: Option<bool>,
     sent_walk: Option<(Option<u8>, Instant)>,
     sent_mine: Option<(Option<Target>, Instant)>,
     sent_pick: Option<Instant>,
@@ -106,6 +109,7 @@ impl Controls {
         self.build_pressed = false;
         self.drag.stop();
         self.belt_drag = None;
+        self.turn_pending = None;
     }
 
     /// A build input pressed or let go (not in the map view: the map view has no building). A press

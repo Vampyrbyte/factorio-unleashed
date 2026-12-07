@@ -699,7 +699,9 @@ impl Game {
             let have = if p.ghost { u32::MAX } else { count(&self.world.main_slots, item) };
             Some(Under { max_distance, have })
         });
-        let steps = drag.advance(tile, |t| self.drag_spot(db, &p.entity, t, dir, me, p.ghost), under);
+        let spot = |t| self.drag_spot(db, &p.entity, t, dir, me, p.ghost);
+        // Ghosts use up no belts, so they don't count against the inventory's limit.
+        let steps = if p.ghost { drag.advance_ghosts(tile, spot, under) } else { drag.advance(tile, spot, under) };
         steps
             .into_iter()
             .filter_map(|step| match step {
@@ -717,25 +719,33 @@ impl Game {
     }
 
     /// Rotate or reverse-rotate mid-drag with belts in the hand: the drag and the hand turn towards
-    /// the cursor's tile (`BeltDrag::turn_towards`), and the drag goes on from there. Returns the
-    /// build that turns the head belt. None when the hand holds no transport belt or the head can't
-    /// turn (then nothing changes, the hand included).
+    /// the cursor's tile (`BeltDrag::turn_towards`, which ignores Shift), and the turn builds at once:
+    /// the head belt turned, then the belts along the new line towards the cursor (`drag_belts`).
+    /// `ghost`: the turn's builds are ghosts. `me`: the character's position. Empty when the hand
+    /// holds no transport belt or the head can't turn (then nothing changes, the hand included).
     pub fn turn_belt_drag(
         &mut self,
         drag: &mut BeltDrag,
         cursor: [i64; 2],
-        reverse: bool,
+        me: Option<[f64; 2]>,
+        ghost: bool,
         super_forced: bool,
-    ) -> Option<Command> {
+    ) -> Vec<Command> {
         if !self.hand_holds_belt() {
-            return None;
+            return Vec::new();
         }
-        let item = self.hand.item.clone()?;
-        let dir = drag.turn_towards(cursor, reverse)?;
-        drag.turn(dir)?;
+        let Some(item) = self.hand.item.clone() else { return Vec::new() };
+        let Some(dir) = drag.turn_towards(cursor, false) else { return Vec::new() };
+        if drag.turn(dir).is_none() {
+            return Vec::new();
+        }
         self.hand.set_dir(dir * 4);
-        let ghost = self.preview.as_ref().is_some_and(|p| p.ghost);
-        Some(self.drag_build(&item, drag.head(), drag.dir(), ghost, super_forced))
+        let mut commands = vec![self.drag_build(&item, drag.head(), drag.dir(), ghost, super_forced)];
+        if let Some(preview) = self.preview.clone() {
+            let preview = Preview { ghost, ..preview };
+            commands.extend(self.drag_belts(drag, &preview, cursor, me, super_forced));
+        }
+        commands
     }
 
     /// Whether the hand's item has just run out: its inventory count went from some to none since the
