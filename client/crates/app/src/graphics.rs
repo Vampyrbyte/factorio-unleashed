@@ -697,7 +697,7 @@ impl Graphics {
             } else if ground {
                 0
             } else {
-                2
+                OBJECT_PASS
             }
         };
         let (ex, ey) = (e.x as f64 / 256.0, e.y as f64 / 256.0);
@@ -1025,7 +1025,7 @@ impl Graphics {
             let lift = if length < SHORT_WIRE { [0.0, -1.5 / 32.0] } else { [0.0, 0.0] };
             let up = |p: [f64; 2]| [p[0] + lift[0], p[1] + lift[1]];
             let parts = [
-                (2u8, up(wire.a), up(wire.b), [0.0, 1.0], &style.copper),
+                (OBJECT_PASS, up(wire.a), up(wire.b), [0.0, 1.0], &style.copper),
                 (SHADOW_PASS, wire.shadow_a, wire.shadow_b, [-1.0, 0.0], &style.shadow),
             ];
             for (pass, a, b, down, look) in parts {
@@ -1451,6 +1451,7 @@ pub fn splitter_tiles(x: i64, y: i64, dir16: u8) -> [(i64, i64); 2] {
 mod tests {
     use serde_json::json;
     use unleashed_assets::machines::{ModulePart, ModuleVisuals};
+    use unleashed_assets::wires::{WireLook, WireStyle};
 
     use super::*;
 
@@ -2032,6 +2033,69 @@ mod tests {
         assert_eq!(want, 2, "a base piece and a hand piece");
         assert_eq!(arm_sprites(&preview), want, "the preview");
         assert_eq!(arm_sprites(&ghost), want, "the ghost");
+    }
+
+    #[test]
+    fn a_plain_entity_and_its_wires_are_in_the_object_pass() {
+        let mut g = inserter_graphics();
+        let mut out = Vec::new();
+        assert!(g.place(&inserter_placed(None, None, false), &mut out));
+        // The platform is on the floor (the ground pass); the arm and its hand are objects.
+        let objects: Vec<_> = out.iter().filter(|(k, s)| s.flags & SPRITE_SHADOW == 0 && k.0 != 0).collect();
+        assert!(!objects.is_empty(), "the inserter's arm");
+        assert!(objects.iter().all(|(k, _)| k.0 == OBJECT_PASS));
+
+        // A wire with a copper piece and a shadow piece, both in their own passes.
+        let mut g = wire_graphics();
+        let mut wires = Vec::new();
+        let ends = WireEnds { a: [0.0, 0.0], b: [3.0, 0.0], shadow_a: [0.0, 0.1], shadow_b: [3.0, 0.1] };
+        g.place_wires(&[ends], &mut wires);
+        let passes: Vec<u8> = wires.iter().map(|(k, _)| k.0).collect();
+        assert!(passes.contains(&OBJECT_PASS), "the copper wire");
+        assert!(passes.contains(&SHADOW_PASS), "the wire's shadow");
+        assert!(passes.iter().all(|&p| p == OBJECT_PASS || p == SHADOW_PASS));
+    }
+
+    /// A wire graphics database: a flat copper wire and shadow, each one region ready.
+    fn wire_graphics() -> Graphics {
+        let strip = |file: &str| Layer {
+            rect: SpriteRect { file: std::sync::Arc::from(file), x: 0, y: 0, w: 32, h: 4 },
+            scale: 1.0,
+            shift: [0.0, 0.0],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            render_layer: None,
+            anim: None,
+        };
+        let (copper, shadow) = (strip("copper.png"), strip("shadow.png"));
+        let look = |strip: &Layer| WireLook { strip: strip.clone(), sag: vec![0.0; 33] };
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let db = GraphicsDb {
+            wires: Some(WireStyle { copper: look(&copper), shadow: look(&shadow) }),
+            ..Default::default()
+        };
+        let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
+        for layer in [&copper, &shadow] {
+            g.regions.insert(layer.rect.clone(), Region::Ready(region));
+        }
+        g.db = Some(db);
+        g
+    }
+
+    #[test]
+    fn a_placed_ghost_sorts_before_an_ordinary_entity() {
+        let mut g = inserter_graphics();
+        let mut out = Vec::new();
+        assert!(g.place(&inserter_placed(None, None, false), &mut out));
+        let tint = [0.5, 1.0, 0.5, 0.6];
+        assert!(g.place(&inserter_placed(Some(tint), None, true), &mut out));
+        out.sort_by_key(|(k, _)| *k);
+        let first_object = out.iter().position(|(k, _)| k.0 == OBJECT_PASS).expect("the entity");
+        let last_ghost = out.iter().rposition(|(_, s)| s.flags & SPRITE_GHOST_UNDER != 0).expect("the ghost");
+        assert!(last_ghost < first_object, "the ghost's sprites come before the entity's");
     }
 
     #[test]
