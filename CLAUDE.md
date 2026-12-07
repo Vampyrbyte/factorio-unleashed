@@ -9,6 +9,7 @@
 
 ### Agent workflow (mandatory)
 - Every coder wave goes brief → coder → reviewer → merge. Never skip the reviewer, even for small items.
+- Before merging any visual fix, have a factorio-tester agent take the capture lock (`flock ~/.cache/factorio-unleashed/capture.lock`), capture the same scene from Factorio and from the fix's client build, and report the MAE and diff images (game.png, ours.png, diff.png) per fix against the pre-fix score. Only merge fixes that improve the score; list the rest as unresolved, with their scores, in the wave's report.
 - Before handing out briefs, re-read each one for contradictory tests, impossible formulas and unrealistic acceptance criteria.
 - Each worktree uses its own build directory (e.g. CARGO_TARGET_DIR=target-<worktree>). Never share the main checkout's build dir.
 - Subagents must write files with the Write tool, never `cat > file` heredocs.
