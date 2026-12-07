@@ -135,8 +135,8 @@ fn replaces(proto: &BuildProto, dir: u8, other: &BuildProto, other_dir: u8) -> b
 
 /// The boxes that are in the way of `ours`: the static entities and the character that overlap it
 /// by the mask rules. Ghosts, entities the data doesn't know and entities whose masks don't collide
-/// are skipped. An entity exactly at our spot is replaced (not an obstacle) when it has our name or
-/// can be fast-replaced by us.
+/// are skipped. An entity exactly at our spot is replaced (not an obstacle) when it has our name and
+/// faces another way, or can be fast-replaced by us. The same entity facing the same way blocks.
 #[allow(clippy::too_many_arguments)]
 fn obstacles(
     world: &World,
@@ -187,7 +187,10 @@ fn entity_obstacles(
                     continue;
                 }
                 let at_spot = e.x == exact[0] && e.y == exact[1];
-                if at_spot && (same || replaces(proto, dir, theirs, e.dir)) {
+                // An identical entity (same name, same way) changes nothing, so it blocks, as the game
+                // shows it red. The same entity facing another way would turn it, so it is replaced.
+                // Anything else that can be fast-replaced is replaced.
+                if at_spot && ((same && e.dir != dir) || (!same && replaces(proto, dir, theirs, e.dir))) {
                     continue;
                 }
                 out.push(b);
@@ -389,13 +392,26 @@ mod tests {
     }
 
     #[test]
-    fn an_entity_in_the_way_blocks_unless_it_is_the_same_at_the_exact_spot() {
+    fn an_entity_in_the_way_blocks_even_the_same_chest_at_the_exact_spot() {
         let mut w = world();
         place(&mut w, entity(20, 5.5, 5.5, 0));
         let db = db();
-        assert_eq!(at(&w, &db, "chest", [5.5, 5.5]), Verdict::Buildable);
+        assert_eq!(at(&w, &db, "chest", [5.5, 5.5]), Verdict::Blocked);
         assert_eq!(at(&w, &db, "box", [5.5, 5.5]), Verdict::Blocked);
         assert_eq!(at(&w, &db, "chest", [5.5, 5.75]), Verdict::Blocked);
+    }
+
+    #[test]
+    fn an_identical_belt_at_the_spot_blocks_it_but_one_facing_another_way_does_not() {
+        let mut w = world();
+        place(&mut w, entity(21, 5.5, 5.5, 4));
+        let db = db();
+        let belt = &db.entities["belt"];
+        // The same belt facing the same way changes nothing: the spot is blocked, and marked.
+        assert_eq!(check(&w, &db, "belt", belt, [5.5, 5.5], 4, None, None), Verdict::Blocked);
+        assert_eq!(blocked_tiles(&w, &db, "belt", belt, [5.5, 5.5], 4, None), vec![[5, 5]]);
+        // The same belt facing another way would turn it, so it is buildable.
+        assert_eq!(check(&w, &db, "belt", belt, [5.5, 5.5], 0, None, None), Verdict::Buildable);
     }
 
     #[test]
@@ -573,7 +589,7 @@ mod tests {
         let db = db();
         // Chunk (-1, -1) is all grass, with a chest at -0.5, -0.5.
         w.chunks.insert((-1, -1), Chunk { tiles: vec![1; TILES_PER_CHUNK], entities: vec![entity(20, -0.5, -0.5, 0)] });
-        assert_eq!(at(&w, &db, "chest", [-0.5, -0.5]), Verdict::Buildable);
+        assert_eq!(at(&w, &db, "chest", [-0.5, -0.5]), Verdict::Blocked);
         assert_eq!(at(&w, &db, "box", [-0.5, -0.5]), Verdict::Blocked);
         // A chest at -1.5 spans -1.85..-1.15, clear of the chest at -0.5 (-0.85..-0.15).
         assert_eq!(at(&w, &db, "chest", [-1.5, -0.5]), Verdict::Buildable);
