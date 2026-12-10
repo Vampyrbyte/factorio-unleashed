@@ -59,7 +59,7 @@ SCREEN_LINE = re.compile(r"\[Screen: (\d+)\]")
 X11_WINDOW = re.compile(r'^\s*(0x[0-9a-fA-F]+) "([^"]*)"')
 NET_WM_PID = re.compile(r"_NET_WM_PID\(CARDINAL\) = (\d+)")
 NESTED_SIZE = (1920, 1080)  # the hidden game's window, in pixels
-X11_SOCKETS = Path("/tmp/.X11-unix")
+XWAYLAND_DISPLAY = re.compile(r"Starting Xwayland on (:\d+)")
 
 
 def log(msg):
@@ -180,17 +180,10 @@ def default_save(args):
     return save
 
 
-def x_displays() -> set[str]:
-    """The X display names (X0, X1, ...) with a socket in X11_SOCKETS; empty if there's no such folder."""
-    if not X11_SOCKETS.is_dir():
-        return set()
-    return {p.name for p in X11_SOCKETS.iterdir() if re.fullmatch(r"X\d+", p.name)}
-
-
-def new_display(before: set[str], after: set[str]) -> str | None:
-    """The lowest-numbered display in `after` that isn't in `before`, as ":N"; None if there is none."""
-    new = sorted(after - before, key=lambda name: int(name[1:]))
-    return f":{new[0][1:]}" if new else None
+def xwayland_display(log: str) -> str | None:
+    """The X display gamescope's Xwayland started on (":N"), from its log; None if the log doesn't say yet."""
+    m = XWAYLAND_DISPLAY.search(log)
+    return m.group(1) if m else None
 
 
 def x_env(display: str | None) -> dict | None:
@@ -222,7 +215,6 @@ class Factorio:
         env = dict(os.environ, SDL_VIDEO_DRIVER="x11")
         cmd = [factorio_bin(self.args), "-c", cfg, "--load-game", run_save, "--enable-lua-udp", str(self.args.port)]
         nested = self.args.nested
-        before = x_displays()
         if nested:
             w, h = str(NESTED_SIZE[0]), str(NESTED_SIZE[1])
             cmd = ["gamescope", "--backend", "headless", "-W", w, "-H", h, "-w", w, "-h", h, "--", *cmd]
@@ -236,7 +228,7 @@ class Factorio:
         while time.time() < deadline:
             if self.proc.poll() is not None:
                 sys.exit("gamescope exited:\n" + self.text()[-3000:])
-            self.display = new_display(before, x_displays())
+            self.display = xwayland_display(self.text())
             if self.display:
                 return
             time.sleep(0.2)
