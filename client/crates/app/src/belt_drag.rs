@@ -170,7 +170,16 @@ impl BeltDrag {
                         if e > k {
                             break;
                         }
-                        out.push(Step::MoveExit { from: tile(last), tile: tile(e), dir });
+                        // An exit laid in this same call isn't built yet: it goes straight to `e`, so
+                        // nothing is built and taken back at once. An earlier one is moved.
+                        match out.last_mut() {
+                            Some(Step::Underground { tile: t, .. } | Step::MoveExit { tile: t, .. })
+                                if *t == tile(last) =>
+                            {
+                                *t = tile(e);
+                            }
+                            _ => out.push(Step::MoveExit { from: tile(last), tile: tile(e), dir }),
+                        }
                         last = e;
                         j = e + 1;
                         continue;
@@ -410,10 +419,11 @@ mod tests {
     #[test]
     fn an_entrance_never_goes_on_an_exit() {
         let mut d = BeltDrag::start([0, 0], 1);
-        // Obstacles at 2 and 4, free at 3: the exit at 3 is followed at once by an obstacle. Once the
-        // cursor is past it, the exit moves on to 5 (the first free tile in reach), not an entrance.
+        // Obstacles at 2 and 4, free at 3: the exit at 3 is followed at once by an obstacle. With the
+        // cursor already past it, the exit goes straight to 5 (the first free tile in reach), not an
+        // entrance, and is built once.
         let steps = d.advance([6, 0], line(&[2, 4], &[], &[]), BIG);
-        assert_eq!(steps, vec![belt(1), under(1), under(3), moved(3, 5), belt(6)]);
+        assert_eq!(steps, vec![belt(1), under(1), under(5), belt(6)]);
     }
 
     /// A move of the exit from x `from` to x `to` on the line y = 0 going east.
@@ -472,12 +482,27 @@ mod tests {
     }
 
     #[test]
-    fn a_belt_after_a_move_clears_the_entrance() {
+    fn an_exit_moves_twice_while_the_entrance_reaches() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        let far = Some(Under { max_distance: 8, have: 10 });
+        assert_eq!(d.advance([3, 0], line(&[2, 4, 6], &[], &[]), far), vec![belt(1), under(1), under(3)]);
+        assert_eq!(d.advance([5, 0], line(&[2, 4, 6], &[], &[]), far), vec![moved(3, 5)]);
+        // The second move starts from the moved exit, and the reach is still the entrance's (1 + 8).
+        assert_eq!(d.advance([7, 0], line(&[2, 4, 6], &[], &[]), far), vec![moved(5, 7)]);
+        assert_eq!(d.head(), [7, 0]);
+    }
+
+    #[test]
+    fn a_belt_after_a_move_ends_the_pair() {
         let mut d = BeltDrag::start([0, 0], 1);
         d.advance([3, 0], line(&[2, 4], &[], &[]), BIG);
         d.advance([6, 0], line(&[2, 4], &[], &[]), BIG);
-        // The head is a belt now: it can't move again, and the drag turns.
+        // The head is a belt now: the drag turns, and an obstacle after it gets a new pair, not a move.
         assert_eq!(d.turn(2), Some(Step::Belt { tile: [6, 0], dir: 2 }));
+        let mut d = BeltDrag::start([0, 0], 1);
+        d.advance([3, 0], line(&[2, 4], &[], &[]), BIG);
+        d.advance([6, 0], line(&[2, 4], &[], &[]), BIG);
+        assert_eq!(d.advance([9, 0], line(&[2, 4, 7], &[], &[]), BIG), vec![under(6), under(8), belt(9)]);
     }
 
     #[test]
