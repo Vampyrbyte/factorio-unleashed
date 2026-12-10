@@ -1084,3 +1084,57 @@ Out of scope: control.lua, the client, harness.py.
 
 Acceptance: `python3 -m py_compile tools/capture/capture.py`; `grep -n "move_player" tools/capture/capture.py`
 shows the definition and two calls; `"t": "goto"` appears once in capture.py.
+
+## WG7 (tools): Stop the nested Factorio on its own first, so it doesn't crash on the way out
+
+Why: every `--nested` run leaves a Factorio core dump (19 on 2026-12-10, `coredumpctl list`), and the user gets
+a crash notification for each. `Factorio.stop` sends SIGINT to the whole process group. Xwayland dies under
+Factorio (stack: `X11_PollEvent` → `_XIOError` → `exit`), and Factorio gets a second termination signal (stack:
+`MainLoop::handleSecondTerminationSignal` → `log` → SIGSEGV in `fwrite`). One SIGINT to Factorio alone, while
+its X display is still up, lets it exit cleanly; then gamescope can go.
+
+File: `tools/capture/capture.py` only (and one line of `.claude/agents/factorio-tester.md`).
+
+Steps:
+1. A helper above `class Factorio`:
+   ```python
+   def gone(pid: int, wait: float) -> bool:
+       """Whether process pid has exited (or is a zombie) within wait seconds."""
+       deadline = time.time() + wait
+       while True:
+           try:
+               os.kill(pid, 0)
+               state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+           except (ProcessLookupError, FileNotFoundError):
+               return True
+           if state == "Z":
+               return True
+           if time.time() >= deadline:
+               return False
+           time.sleep(0.2)
+   ```
+2. `Factorio.stop`, the `--nested` branch: before the existing `if self.proc.poll() is None:` block, add:
+   ```python
+   # Factorio first, alone, while its X display is still up: a signal to the whole group takes Xwayland
+   # away under it and signals it twice, and it crashes on the way out (a core dump each time).
+   if self.factorio_pid and self.proc.poll() is None:
+       with contextlib.suppress(ProcessLookupError):
+           os.kill(self.factorio_pid, signal.SIGINT)
+       if not gone(self.factorio_pid, 15):
+           with contextlib.suppress(ProcessLookupError):
+               os.kill(self.factorio_pid, signal.SIGKILL)
+   ```
+   In the existing block that follows, change `os.killpg(self.proc.pid, signal.SIGINT)` to
+   `os.killpg(self.proc.pid, signal.SIGTERM)` (gamescope and Xwayland, with Factorio gone). The rest is
+   unchanged.
+3. The log line `Factorio is up hidden in gamescope ...`: change `stop it with kill -INT -- -{game.proc.pid}` to
+   `stop it with kill -INT {game.factorio_pid}, then kill -TERM -- -{game.proc.pid}`.
+4. `.claude/agents/factorio-tester.md` line 63: change "stop it with `kill -INT -- -<group>`" to
+   "stop it with `kill -INT <factorio pid>` first, then `kill -TERM -- -<group>` (signalling the whole group
+   at once crashes Factorio)".
+
+Out of scope: the non-nested branch, look.py, control.lua.
+
+Acceptance: `python3 -m py_compile tools/capture/capture.py`; `python3 -I -c` importing capture (with
+`sys.path.insert(0, "tools/capture")`) and asserting `capture.gone(os.getpid(), 0) is False` and, for a
+`subprocess.Popen(["true"])` after `.wait()`, `capture.gone(p.pid, 0) is True`.
