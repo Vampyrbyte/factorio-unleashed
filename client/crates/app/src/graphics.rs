@@ -633,6 +633,11 @@ impl Graphics {
         };
         let Some(db) = self.db.as_ref() else { return Vec::new() };
         let Some(boxes) = db.fluid.by_name.get(e.name) else { return Vec::new() };
+        // The game shuts these boxes off until a recipe needs fluid, and the hand holds no recipe, so a
+        // preview draws no pipes.
+        if world.is_none() && boxes.off_without_recipe {
+            return Vec::new();
+        }
         let (ex, ey) = (e.x as f64 / 256.0, e.y as f64 / 256.0);
         // The connections to draw: (index, the way its pipe leads, the tile it leads to, its cover too).
         let mut wanted = Vec::new();
@@ -2477,6 +2482,16 @@ mod tests {
                         "pipe_connections": [{"flow_direction": "input", "direction": 8, "position": [0, 0]}],
                     },
                 },
+                "shut": {
+                    "type": "offshore-pump", "name": "shut", "selection_box": [[-0.5, -0.5], [0.5, 0.5]],
+                    "picture": pic("shut.png"),
+                    "fluid_boxes_off_when_no_fluid_recipe": true,
+                    "fluid_box": {
+                        "pipe_picture": sides("pipe"),
+                        "pipe_covers": sides("cover"),
+                        "pipe_connections": [{"flow_direction": "input", "direction": 8, "position": [0, 0]}],
+                    },
+                },
                 "hidden": {
                     "type": "offshore-pump", "name": "hidden", "selection_box": [[-0.5, -0.5], [0.5, 0.5]],
                     "picture": pic("hidden.png"),
@@ -2559,6 +2574,24 @@ mod tests {
         assert!(near_point(centre_of(arrow), (3.5, 4.0)), "arrow at {:?}", centre_of(arrow));
         assert!((arrow.rotation - std::f32::consts::PI).abs() < 1e-6);
         assert_eq!(arrow.tint, [1.0; 4]);
+    }
+
+    #[test]
+    fn a_preview_of_a_prototype_with_boxes_off_without_a_recipe_draws_no_pipes() {
+        let mut g = fluid_graphics();
+        let mut out = Vec::new();
+        let preview = Fluid::Preview { mirror: false };
+        assert!(g.place(&fluid_placed("shut", preview, None), &mut out));
+        // Only the flow arrow (turned, so its rotation is not zero) is left: no picture and no cover.
+        let fluid = fluid_sprites(&out);
+        assert!(fluid.iter().all(|s| s.rotation != 0.0), "no picture or cover");
+        assert_eq!(fluid.len(), 1, "the arrow only");
+        // A placed one still draws its picture and cover.
+        let open = [[0, 256]];
+        let mut out = Vec::new();
+        let world = Fluid::World { joined: &[], open: &open, mirror: false };
+        assert!(g.place(&fluid_placed("shut", world, None), &mut out));
+        assert_eq!(fluid_sprites(&out).len(), 2, "the picture and the cover");
     }
 
     #[test]
