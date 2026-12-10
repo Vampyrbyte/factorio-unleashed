@@ -22,6 +22,7 @@
 -- kept moving by the mod.
 -- "ghosts" / "ghosts-bare" ghosts beside real entities on grass, and the same without the ghosts.
 -- "pipe-ends" four lone pipes to ground facing each way, as ghosts and real.
+-- "preview" belts for held-item previews: a lone north belt, two north belts side by side, another lone north belt, an east belt, and north ghost belts (lone and a pair).
 -- "splitters" three splitters fed and emptied by loaders on infinity chests: an output priority, a
 -- blocked output and saturated inputs.
 --
@@ -822,6 +823,51 @@ local function pipe_ends_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
 
+-- Belts for measuring the held-item preview (held items face north). Row cy + 0.5: a lone north belt
+-- (cx + 0.5), two north belts side by side (cx + 4.5, cx + 5.5) for a splitter held over both, another
+-- lone north belt (cx + 8.5), and an east belt (cx + 11.5) for an inserter held over a belt. Row cy + 3.5:
+-- north ghost belts, lone and a pair, for the same cases as ghosts.
+local function preview_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local area = { { cx - 2, cy - 4 }, { cx + 14, cy + 6 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 4, cy + 6 do
+    for x = cx - 2, cx + 14 do
+      tiles[#tiles + 1] = { name = "grass-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  local D = defines.direction
+  local spots = {
+    { real = true, x = 0.5, y = 0.5, d = D.north },
+    { real = true, x = 4.5, y = 0.5, d = D.north },
+    { real = true, x = 5.5, y = 0.5, d = D.north },
+    { real = true, x = 8.5, y = 0.5, d = D.north },
+    { real = true, x = 11.5, y = 0.5, d = D.east },
+    { real = false, x = 0.5, y = 3.5, d = D.north },
+    { real = false, x = 4.5, y = 3.5, d = D.north },
+    { real = false, x = 5.5, y = 3.5, d = D.north },
+  }
+  local placed, failed = 0, {}
+  for _, s in ipairs(spots) do
+    local pos = { cx + s.x, cy + s.y }
+    local e
+    if s.real then
+      e = surface.create_entity { name = "transport-belt", position = pos, direction = s.d, force = "player" }
+    else
+      e = surface.create_entity {
+        name = "entity-ghost", inner_name = "transport-belt", position = pos, direction = s.d, force = "player",
+      }
+    end
+    if e then placed = placed + 1 else failed[#failed + 1] = "transport-belt" end
+  end
+  return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
+end
+
 -- Things that keep moving: biters walking to and fro between two spots, a car driving a circle and a
 -- character walking a square. tick_movers keeps them going.
 local DIRS = {
@@ -965,6 +1011,9 @@ local function scene(msg)
   end
   if msg.name == "pipe-ends" then
     return pipe_ends_scene(msg, surface)
+  end
+  if msg.name == "preview" then
+    return preview_scene(msg, surface)
   end
   if msg.name == "splitters" then
     return splitters_scene(msg, surface)
