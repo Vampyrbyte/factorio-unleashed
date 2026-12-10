@@ -36,6 +36,9 @@ pub const SPRITE_GHOST_UNDER: u32 = 32;
 /// An overlay blended in display values, through the frame's non-sRGB view (pole supply areas):
 /// drawn after the shadows and before the placed ghosts.
 pub const SPRITE_AREA: u32 = 64;
+/// A build preview blended in display values through the frame's non-sRGB view (`fs_display`): the
+/// out-of-reach preview. Drawn after the objects and before the ghost previews.
+pub const SPRITE_DISPLAY: u32 = 128;
 
 /// One sprite to draw: `tile` + `offset` is its north-west corner, in tiles.
 #[repr(C)]

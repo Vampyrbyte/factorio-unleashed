@@ -15,8 +15,8 @@ use unleashed_assets::{
     Visualisation, WorkingGraphics, resource_stage,
 };
 use unleashed_render::{
-    AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_GHOST, SPRITE_GHOST_UNDER, SPRITE_LIGHT, SPRITE_SHADOW,
-    SpriteInstance,
+    AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_UNDER,
+    SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
 };
 
 use crate::lighting::LitLamp;
@@ -195,13 +195,17 @@ const PLACED_GHOST_PASS: u8 = 3;
 /// The sort key's pass for objects (and the boxes and marks drawn with them).
 const OBJECT_PASS: u8 = 4;
 
-/// The sort key's pass for ghost previews (build previews): after the objects and before the
+/// The sort key's pass for display previews (the out-of-reach preview): after the objects and before
+/// the ghost previews, blended in display values (see `SPRITE_DISPLAY`).
+const DISPLAY_PASS: u8 = 5;
+
+/// The sort key's pass for ghost previews (build previews): after the display previews and before the
 /// lights, drawn into the renderer's ghost buffer and laid over the frame once.
-const GHOST_PASS: u8 = 5;
+const GHOST_PASS: u8 = 6;
 
 /// The sort key's pass for lights: after everything else, and drawn into the renderer's light
 /// buffer (night only).
-const LIGHT_PASS: u8 = 6;
+const LIGHT_PASS: u8 = 7;
 
 /// How opaque a supply area is: measured in the game's window (2026-12-10, a display-value blend of the
 /// radius picture over the ground fits all three channels at 0.27-0.28). The data has no value for it.
@@ -1543,6 +1547,15 @@ fn collision_mark_at(tile: [i64; 2], shift: [f32; 2], sub: u16) -> ((f64, f64), 
     (centre, (OBJECT_PASS, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, sub))
 }
 
+/// Moves a build preview's sprites to the display pass: blended in display values after the objects
+/// (the out-of-reach preview, see `SPRITE_DISPLAY`).
+pub fn display_placed(out: &mut [(SortKey, SpriteInstance)]) {
+    for (key, sprite) in out {
+        key.0 = DISPLAY_PASS;
+        sprite.flags |= SPRITE_DISPLAY;
+    }
+}
+
 /// As `tint_placed`, and the kept sprites are ghosts: each gets `SPRITE_GHOST` and a ghost pass, so
 /// they are drawn into the ghost buffer and laid over the frame once (translucent, no darker overlaps).
 /// A build preview (`preview`) goes after the objects, as its ghost pass says. A placed ghost goes
@@ -2182,12 +2195,20 @@ mod tests {
     }
 
     #[test]
-    fn passes_sort_ground_shadows_placed_ghosts_objects_previews_then_lights() {
+    fn passes_sort_ground_shadows_placed_ghosts_objects_display_ghost_previews_then_lights() {
         const { assert!(SHADOW_PASS < AREA_PASS && AREA_PASS < PLACED_GHOST_PASS) };
-        const { assert!(PLACED_GHOST_PASS < OBJECT_PASS && OBJECT_PASS < GHOST_PASS && GHOST_PASS < LIGHT_PASS) };
+        const {
+            assert!(
+                PLACED_GHOST_PASS < OBJECT_PASS
+                    && OBJECT_PASS < DISPLAY_PASS
+                    && DISPLAY_PASS < GHOST_PASS
+                    && GHOST_PASS < LIGHT_PASS
+            )
+        };
         let mut keys: Vec<SortKey> = vec![
             (LIGHT_PASS, RenderLayer::Object, 0, 0, 0),
             (GHOST_PASS, RenderLayer::Object, 0, 0, 0),
+            (DISPLAY_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 0),
             (OBJECT_PASS, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, 0),
             (PLACED_GHOST_PASS, RenderLayer::Object, 0, 0, 0),
             (AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 0),
@@ -2196,7 +2217,26 @@ mod tests {
         ];
         keys.sort();
         let passes: Vec<u8> = keys.iter().map(|k| k.0).collect();
-        assert_eq!(passes, [0, SHADOW_PASS, AREA_PASS, PLACED_GHOST_PASS, OBJECT_PASS, GHOST_PASS, LIGHT_PASS]);
+        assert_eq!(
+            passes,
+            [0, SHADOW_PASS, AREA_PASS, PLACED_GHOST_PASS, OBJECT_PASS, DISPLAY_PASS, GHOST_PASS, LIGHT_PASS]
+        );
+    }
+
+    #[test]
+    fn display_placed_moves_to_the_display_pass_and_flags() {
+        let mut out = vec![
+            ((OBJECT_PASS, RenderLayer::AirObject, 10, 20, 0), SpriteInstance { flags: 0, ..Default::default() }),
+            (
+                (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 2, 0, 1),
+                SpriteInstance { flags: SPRITE_ADDITIVE, ..Default::default() },
+            ),
+        ];
+        display_placed(&mut out);
+        assert_eq!(out[0].0, (DISPLAY_PASS, RenderLayer::AirObject, 10, 20, 0));
+        assert_eq!(out[1].0, (DISPLAY_PASS, RenderLayer::AirObject, i64::MIN + 2, 0, 1));
+        assert_eq!(out[0].1.flags, SPRITE_DISPLAY);
+        assert_eq!(out[1].1.flags, SPRITE_ADDITIVE | SPRITE_DISPLAY);
     }
 
     #[test]
