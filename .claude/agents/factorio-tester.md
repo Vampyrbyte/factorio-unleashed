@@ -49,6 +49,14 @@ If something needs fixing, describe it and leave the fix to the caller.
 - **One view:** `tools/capture/capture.py --at X,Y --zoom Z --size WxH --name NAME`
   `[--scene transitions|water|entities --scene-at X,Y] [--game-only] [--water-tick N]`.
   Output goes to `~/.cache/factorio-unleashed/captures/NAME/`.
+  - `--hand ITEM [--cursor X,Y]`: both sides with ITEM in the hand (the game's screenshot draws
+    no cursor overlays, such as supply areas).
+  - `--window-grab`: also saves `window.png`, a grab of the capture Factorio's own window (read
+    from XWayland with ImageMagick's `import`; no focus change, never the desktop). It shows the
+    player's view at `--at`/`--zoom` at 1:1 pixels (32 × zoom px per tile, 1920x1080), with the GUI
+    hidden and `--hand` held, so cursor overlays show. The character stands at the centre. The
+    mouse pointer isn't moved, so a held item's building preview may be missing or misplaced.
+    Not with `--burst`.
 - **Re-score two images:** `tools/capture/diff.py game.png ours.png [--out DIR]`.
 - **Metrics:** MAE (lower is better), the % of pixels off by more than 8 and more than 32
   levels (lower is better), PSNR in dB (higher is better).
