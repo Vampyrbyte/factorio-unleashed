@@ -706,3 +706,106 @@ Acceptance:
   - `c.view_centre({"t": "goto_done", "x": -1.5, "y": -26.05}, "-1.5,-26.5") == "-1.5,-26.05"`
   - `c.view_centre({"t": "goto_done"}, "1,2") == "1,2"`
   - `c.pointer_pixel(c.view_centre({"x": -1.5, "y": -26.05}, "-1.5,-26.5"), "-1.5,-31.5", 1) == (960, 366)`
+
+## WG5 (tools): Window grabs find the cursor tile on screen before moving the pointer
+
+Evidence: after WG4 the player did stand exactly at `--at` (no "stands at" line), yet in grab r3a the
+game's cursor still landed about a tile south of `--cursor`. In na (`--at 0,-12`) the computed pixel was
+right; in r2n/r3 (`--at -1.5,-26.5`) the world sat about 14.5 px off. The cause is unknown, so instead of
+computing the pixel, the grab finds it: the capture mod draws a magenta square on the cursor tile, a
+first grab finds it, and the pointer goes to its centre.
+
+Goal: with `--nested --window-grab`, the pointer is moved to the centre of a magenta mark drawn on the
+`--cursor` tile, found in a calibration grab (`calibrate.png`). The computed pixel is the fallback.
+
+Files: `tools/capture/unleashed-capture/control.lua`, `tools/capture/capture.py`.
+
+Steps:
+1. control.lua, after `view_gui`, and registered in `HANDLERS` as `mark = mark`. Add a protocol line in
+   the header comment: `{"t":"mark","x":X,"y":Y}` draws a magenta square over the tile centred on X,Y, on
+   top of everything; `{"t":"mark"}` removes it; the reply is `{"t":"mark_done"}`.
+   ```lua
+   -- The magenta square a window grab looks for (see "mark" above).
+   local mark_object = nil
+   local function mark(msg)
+     if mark_object and mark_object.valid then
+       mark_object.destroy()
+     end
+     mark_object = nil
+     if msg.x == nil then
+       return { t = "mark_done", id = msg.id }
+     end
+     local player = game.get_player(1)
+     if not player then
+       return { t = "shot_error", id = msg.id, error = "no player" }
+     end
+     local x, y = tonumber(msg.x) or 0, tonumber(msg.y) or 0
+     mark_object = rendering.draw_rectangle {
+       color = { 1, 0, 1, 1 },
+       filled = true,
+       left_top = { x - 0.5, y - 0.5 },
+       right_bottom = { x + 0.5, y + 0.5 },
+       surface = player.surface,
+       render_layer = "cursor",
+     }
+     return { t = "mark_done", id = msg.id }
+   end
+   ```
+2. capture.py, after `png_size`:
+   ```python
+   def find_mark(path: Path) -> tuple[int, int] | None:
+       """The centre pixel of the magenta mark in a grab (r >= 230, g <= 40, b >= 230), or None when fewer
+       than 50 pixels match."""
+       import numpy as np  # only window grabs need these
+       from PIL import Image
+
+       rgb = np.asarray(Image.open(path).convert("RGB")).astype(int)
+       ys, xs = np.nonzero((rgb[..., 0] >= 230) & (rgb[..., 1] <= 40) & (rgb[..., 2] >= 230))
+       if len(xs) < 50:
+           return None
+       return round(float(xs.mean())), round(float(ys.mean()))
+   ```
+   and a helper used for both grabs:
+   ```python
+   def grab_into(wid: str, display: str | None, target: Path):
+       """`import -window` of window `wid` into `target` (exits on failure)."""
+       if target.exists():
+           target.unlink()
+       r = subprocess.run(["import", "-window", wid, str(target)], capture_output=True, text=True, timeout=30,
+                          env=x_env(display))
+       if r.returncode != 0 or not target.exists():
+           sys.exit("import failed: " + r.stderr[-2000:])
+   ```
+3. `grab_window`: move `wid = find_window(args.factorio_pid, args.x_display)` to just after the GUI is
+   hidden (before `if args.hand:`), and replace the final grab's own unlink/import/exit code with
+   `grab_into(wid, args.x_display, target)`. In the `if args.nested:` branch, before the `xte` moves:
+   - `cursor = args.cursor or args.at`; `mx, my = (float(v) for v in cursor.split(","))`.
+   - `reply = request(args, {"t": "mark", "x": mx, "y": my}, ("mark_done", "shot_error"))`; on
+     `shot_error`: `sys.exit(f"marking the cursor tile failed: {reply.get('error')}")`.
+   - `time.sleep(1.0)`; `grab_into(wid, args.x_display, out / "calibrate.png")`.
+   - `request(args, {"t": "mark"}, ("mark_done", "shot_error"))` (reply not checked).
+   - `computed = pointer_pixel(centre, cursor, args.zoom)`; `found = find_mark(out / "calibrate.png")`.
+     If `found` is None: `log("no mark found in calibrate.png; the pointer goes to the computed pixel")`
+     and `px, py = computed`. Otherwise `px, py = found` and
+     `log(f"pointer at the mark {px},{py} (computed {computed[0]},{computed[1]})")`.
+   - The `xte` moves and `pointer = [px, py]` follow as now. The `hold` request stays before this branch,
+     so the hand is already held during the calibration grab (the mark is drawn over everything).
+   - The returned dict also gets `"pointer_computed": list(computed)` when nested, else None.
+
+Out of scope: why the view is offset; look.py; harness.py.
+
+Acceptance:
+- `python3 -m py_compile tools/capture/capture.py`; `luac -p tools/capture/unleashed-capture/control.lua`.
+- `cd tools/capture && python3 -I -c` with this (all asserts pass):
+  ```python
+  import sys, tempfile, pathlib; sys.path.insert(0, "."); import capture as c
+  from PIL import Image
+  d = pathlib.Path(tempfile.mkdtemp())
+  im = Image.new("RGB", (100, 80), (120, 90, 60)); im.save(d / "plain.png")
+  assert c.find_mark(d / "plain.png") is None
+  for x in range(40, 51):
+      for y in range(20, 31):
+          im.putpixel((x, y), (255, 0, 255))
+  im.save(d / "mark.png")
+  assert c.find_mark(d / "mark.png") == (45, 25)
+  ```
