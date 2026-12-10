@@ -275,3 +275,136 @@ Steps:
    behind first): the belt ghost is gone (its `del` sent) and the exit stands.
 
 Acceptance: `tools/run-tests.sh` all pass.
+
+## WG1 (tools): Grab the game's own window (`capture.py --window-grab`)
+
+Why: the game's `take_screenshot` draws no cursor overlays (pole supply areas, held-item preview), so
+those can only be measured from the real game window. The user OK'd grabbing the game window
+(2026-12-10). A probe proved it works without changing focus: Factorio runs on XWayland (DISPLAY
+`:1`), `xwininfo -root -tree` lists it as `0x7a00037 "Factorio 2.1.25" ... 1920x1080+3136+308`,
+and `import -window 0x7a00037 out.png` (ImageMagick) gives the live 1920x1080 picture, unscaled.
+The window shows the GUI (minimap, quickbar, shortcut bar, research box) and the player's character
+at the view centre.
+
+Goal: `capture.py --window-grab` also saves `window.png`: a grab of the capture instance's own
+Factorio window, showing the player's view centred on `--at` at `--zoom`, with the GUI hidden and,
+with `--hand ITEM`, ITEM held in the cursor. It's recorded in capture.json.
+
+Context: `tools/capture/capture.py` (`parse_args` ~74-111, `session` ~246 sets
+`args.factorio_pid`, `request` ~281, `take_screenshot` ~317, `main` ~374);
+`tools/capture/unleashed-capture/control.lua` (`clear_cursor_at` ~56, `shot` ~57,
+`goto_view` ~1003, `HANDLERS` ~1131; a handler's Lua error is already turned into `shot_error` by
+the dispatcher).
+
+Files: `tools/capture/unleashed-capture/control.lua`, `tools/capture/capture.py`.
+
+Steps:
+1. control.lua: after `goto_view`, add two handlers and register them in `HANDLERS` as
+   `hold = hold` and `gui = view_gui`.
+   - `hold(msg)`: `{"t":"hold","hand":ITEM}` puts one ITEM in player 1's cursor and keeps it there;
+     without `hand` it clears the cursor.
+     ```lua
+     -- {"t":"hold","hand":ITEM}: one ITEM in player 1's cursor, kept there (no "hand": cursor cleared).
+     local function hold(msg)
+       local player = game.get_player(1)
+       if not (player and player.connected) then
+         return { t = "shot_error", id = msg.id, error = "no player" }
+       end
+       clear_cursor_at = nil -- a screenshot's pending clear must not empty what is held now
+       if msg.hand == nil then
+         player.cursor_stack.clear()
+         return { t = "hold_done", id = msg.id }
+       end
+       if not prototypes.item[msg.hand] then
+         return { t = "shot_error", id = msg.id, error = "no item " .. tostring(msg.hand) }
+       end
+       player.cursor_stack.set_stack { name = msg.hand, count = 1 }
+       return { t = "hold_done", id = msg.id }
+     end
+     ```
+   - `view_gui(msg)`: `{"t":"gui","show":BOOL}` shows or hides player 1's GUI. Fields that can't be
+     set are skipped and listed in the reply, not an error:
+     ```lua
+     -- What {"t":"gui","show":false} hides for a window grab (update_entity_selection: no hover boxes).
+     local GUI_FIELDS = { "show_controller_gui", "show_minimap", "show_research_info", "show_alert_gui",
+       "show_side_menu", "show_quickbar", "show_shortcut_bar", "show_tool_bar", "show_hotkey_suggestions",
+       "show_crafting_queue", "show_surface_list", "update_entity_selection" }
+     local function view_gui(msg)
+       local player = game.get_player(1)
+       if not player then
+         return { t = "shot_error", id = msg.id, error = "no player" }
+       end
+       local show = msg.show == true
+       local settings = player.game_view_settings
+       local missing = {}
+       for _, field in ipairs(GUI_FIELDS) do
+         if not pcall(function() settings[field] = show end) then
+           missing[#missing + 1] = field
+         end
+       end
+       pcall(function() player.game_view_settings = settings end) -- applies it if it was a copy
+       return { t = "gui_done", id = msg.id, missing = missing }
+     end
+     ```
+2. capture.py, module level, beside the other regexes:
+   ```python
+   X11_WINDOW = re.compile(r'^\s*(0x[0-9a-fA-F]+) "([^"]*)"')
+   NET_WM_PID = re.compile(r"_NET_WM_PID\(CARDINAL\) = (\d+)")
+   ```
+   and these functions after `take_burst`:
+   - `def factorio_windows(tree: str) -> list[tuple[str, str]]:` returns `(id, title)` for each line of
+     `xwininfo -root -tree` output that matches `X11_WINDOW` with a title starting with `"Factorio"`,
+     in order.
+   - `def window_pid(xprop: str) -> int | None:` the number from `NET_WM_PID` in `xprop` output, or
+     None.
+   - `def png_size(data: bytes) -> tuple[int, int]:` width and height from the IHDR chunk:
+     `int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")`.
+   - `def find_window(pid: int) -> str:` runs `["xwininfo", "-root", "-tree"]` (capture_output,
+     text, timeout 10). For each `factorio_windows` entry, it runs `["xprop", "-id", wid, "_NET_WM_PID"]`
+     the same way and returns `wid` when `window_pid(...) == pid`. When none matches:
+     `sys.exit(f"no Factorio window of pid {pid} (Factorio windows: {found})")`, where `found` is
+     the `factorio_windows` list.
+   - `def grab_window(args, out: Path) -> dict:`
+     1. `missing = [t for t in ("xwininfo", "xprop", "import") if not shutil.which(t)]`. If any are
+        missing: `sys.exit("--window-grab needs xwininfo, xprop and ImageMagick's import; missing: " + ", ".join(missing))`.
+     2. `x, y` from `args.at` (as `take_screenshot` does). `request(args, {"t": "goto", "x": x, "y": y,
+        "zoom": args.zoom}, ("goto_done", "shot_error"))`. On `shot_error`: `sys.exit` with its error.
+     3. `reply = request(args, {"t": "gui", "show": False}, ("gui_done", "shot_error"))`. On
+        `shot_error`: `sys.exit`. If `reply.get("missing")` is not empty,
+        `log("couldn't hide: " + ", ".join(reply["missing"]))`.
+     4. If `args.hand`: `request(args, {"t": "hold", "hand": args.hand}, ("hold_done", "shot_error"))`.
+        On `shot_error`: `sys.exit`.
+     5. `time.sleep(1.5)` (the game redraws).
+     6. `wid = find_window(args.factorio_pid)`. `target = out / "window.png"`. Unlink it if it exists.
+        `r = subprocess.run(["import", "-window", wid, str(target)], capture_output=True, text=True,
+        timeout=30)`. If `r.returncode != 0` or `target` doesn't exist:
+        `sys.exit("import failed: " + r.stderr[-2000:])`.
+     7. Restore: `request(args, {"t": "gui", "show": True}, ("gui_done", "shot_error"))`. If
+        `args.hand`: `request(args, {"t": "hold"}, ("hold_done", "shot_error"))`. Replies are not checked.
+     8. `size = png_size(target.read_bytes())`. `log(f"window grab {wid} {size[0]}x{size[1]} in {target}")`.
+        Return `{"path": "window.png", "window": wid, "size": list(size)}`.
+3. capture.py `parse_args`: add `--window-grab` (`action="store_true"`, help: "also grab the game's
+   own window into window.png: the player's view at --at/--zoom with the GUI hidden and --hand held,
+   so cursor overlays such as pole supply areas show (the player's character stands at the centre).
+   Needs xwininfo, xprop and ImageMagick's import (X11/XWayland)"). After parsing:
+   `if args.window_grab and args.burst is not None: ap.error("--window-grab doesn't go with --burst")`.
+4. capture.py `main`: right after `shutil.copyfile(shot, out / "game.png")` (still inside
+   `with session(...)`), `grab = grab_window(args, out) if args.window_grab else None`. Define
+   `grab = None` before the `with` so it always exists. Add `"window_grab": grab` to the
+   capture.json dict.
+5. capture.py's module docstring: one sentence on `--window-grab` after the `--daytime` sentence.
+
+Out of scope: harness.py and cases.json; moving the mouse pointer (where the game draws the held
+item's preview depends on the pointer, which this doesn't touch); running Factorio (a factorio-tester
+checks it live after the merge); hiding the character.
+
+Acceptance:
+- `python3 -m py_compile tools/capture/capture.py`; `luac -p tools/capture/unleashed-capture/control.lua`.
+- `cd tools/capture && python3 -I -c` with `import sys; sys.path.insert(0, "."); import capture as c`
+  and these asserts, all passing:
+  - `c.factorio_windows('     0x7a00037 "Factorio 2.1.25": ("Factorio 2.1.25" "factorio")  1920x1080+3136+308  +3136+308\n     0x1200004 "Konsole": ("konsole" "konsole")  800x600+0+0  +0+0\n     0x7a00001 (has no name): ()  1x1+0+0  +0+0\n') == [("0x7a00037", "Factorio 2.1.25")]`
+  - `c.window_pid("_NET_WM_PID(CARDINAL) = 16767\n") == 16767`
+  - `c.window_pid("_NET_WM_PID:  not found.\n") is None`
+  - `c.png_size(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (1920).to_bytes(4, "big") + (1080).to_bytes(4, "big")) == (1920, 1080)`
+- `tools/capture/capture.py --help` lists `--window-grab`; `tools/capture/capture.py --game-only --burst 2 --window-grab`
+  exits with "--window-grab doesn't go with --burst" (before starting Factorio).
