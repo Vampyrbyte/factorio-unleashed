@@ -161,13 +161,18 @@ fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
 pub type SortKey = (u8, RenderLayer, i64, i64, u16);
 
 /// Which picture a cursor box is drawn with: the regular (yellow) one round the hovered entity, the
-/// white one round what is related to it, the green one round an underground's partner, or the blue one for power.
+/// white one round what is related to it, the green one round an underground's partner, the blue one for
+/// power, or the orange-red one round the ghosts a build would remove.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BoxKind {
     Regular,
     Related,
     Pair,
     Power,
+    /// The orange-red one round the ghosts a build would remove.
+    // Nothing draws it yet (PV3 does); PV3 drops this allow.
+    #[allow(dead_code)]
+    NotAllowed,
 }
 
 /// The turn of an indication from `pickup` to `drop` (tiles): radians clockwise from north, so a
@@ -203,6 +208,9 @@ const LIGHT_PASS: u8 = 6;
 /// How opaque a supply area is: measured in the game's window (2026-12-10, a display-value blend of the
 /// radius picture over the ground fits all three channels at 0.27-0.28). The data has no value for it.
 const SUPPLY_AREA_ALPHA: f32 = 0.275;
+
+/// A held pole's own supply area's alpha: measured in the game window (fit from two grounds).
+const HELD_AREA_ALPHA: f32 = 0.8;
 
 /// Which pipe connections an entity draws: their pictures and covers (and, for a preview, a flow
 /// arrow at each). Pipe connections are only drawn where the entity's fluid boxes have them.
@@ -749,7 +757,7 @@ impl Graphics {
         if ghost {
             ghost_placed(out, first, tint.unwrap_or([1.0; 4]), None, preview);
         } else if let Some(tint) = tint {
-            tint_placed(out, first, tint, None);
+            tint_placed(out, first, tint, preview.then_some(RenderLayer::AirObject));
         }
     }
 
@@ -1183,14 +1191,18 @@ impl Graphics {
     }
 
     /// Adds a pole's supply area: its `radius_visualisation_picture` stretched over the square of side
-    /// `2 * supply` (tiles) centred on `at`, at `SUPPLY_AREA_ALPHA` and blended in display values
-    /// (`SPRITE_AREA`). Sort key `(AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, sub)`. Nothing
-    /// when the database has no picture for `entity`.
+    /// `2 * supply` (tiles) centred on `at`, blended in display values (`SPRITE_AREA`). Sort key
+    /// `(AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, sub)`. Nothing when the database has no
+    /// picture for `entity`.
+    ///
+    /// With `held` (the held preview's tint), the area is that tint times the picture's, at
+    /// `HELD_AREA_ALPHA`: the held pole's own area. Without it, the picture's tint at `SUPPLY_AREA_ALPHA`.
     pub fn place_supply_area(
         &mut self,
         entity: &str,
         at: [f64; 2],
         supply: f64,
+        held: Option<[f32; 4]>,
         sub: u16,
         out: &mut Vec<(SortKey, SpriteInstance)>,
     ) {
@@ -1199,7 +1211,13 @@ impl Graphics {
         if let Some(layer) = db.power.radius_picture.get(entity) {
             let side = (2.0 * supply) as f32;
             let key = (AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, sub);
-            let tint = [layer.tint[0], layer.tint[1], layer.tint[2], layer.tint[3] * SUPPLY_AREA_ALPHA];
+            let tint = match held {
+                // The held pole's own area: in the preview's tint, stronger.
+                Some(t) => {
+                    [layer.tint[0] * t[0], layer.tint[1] * t[1], layer.tint[2] * t[2], layer.tint[3] * HELD_AREA_ALPHA]
+                }
+                None => [layer.tint[0], layer.tint[1], layer.tint[2], layer.tint[3] * SUPPLY_AREA_ALPHA],
+            };
             self.push_layer(&layer.rect, (at[0], at[1]), [side, side], 0.0, tint, key, out);
         }
         self.db = Some(db);
@@ -1223,6 +1241,7 @@ impl Graphics {
             BoxKind::Related => db.cursor_related.as_ref(),
             BoxKind::Pair => db.cursor_pair.as_ref(),
             BoxKind::Power => db.cursor_power.as_ref(),
+            BoxKind::NotAllowed => db.cursor_not_allowed.as_ref(),
         };
         if let Some(cursor) = cursor {
             let [x1, y1, x2, y2] = b;
@@ -1491,7 +1510,9 @@ fn mark_additive(layer: &Layer, out: &mut [(SortKey, SpriteInstance)]) {
 
 /// Turns the sprites `out[start..]` into a tinted entity's (a ghost or build preview): drops the
 /// shadows, lights and additive glow, multiplies each other's tint by `tint`, and with `layer` puts
-/// them all on that render layer. The kept sprites keep their order.
+/// them all on that render layer. The kept sprites keep their order. With `layer`, a sprite on the
+/// ground pass (a preview's belt) moves to the object pass, first on that layer: it draws over the
+/// placed ghosts and belts, under the rest of the preview.
 pub fn tint_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize, tint: [f32; 4], layer: Option<RenderLayer>) {
     let mut kept = start;
     for i in start..out.len() {
@@ -1502,6 +1523,12 @@ pub fn tint_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize, tint:
         sprite.tint = std::array::from_fn(|c| sprite.tint[c] * tint[c]);
         if let Some(layer) = layer {
             key.1 = layer;
+            // A preview's ground pieces (belts) go to the object pass, first on its layer: over the placed
+            // ghosts and the real belts, under the rest of the preview (and over its collision marks).
+            if key.0 == 0 {
+                key.0 = OBJECT_PASS;
+                key.2 = i64::MIN + 2;
+            }
         }
         out[kept] = (key, sprite);
         kept += 1;
@@ -2087,11 +2114,25 @@ mod tests {
         tint_placed(&mut out, 1, [1.0, 0.4, 0.4, 0.5], Some(RenderLayer::AirObject));
         assert_eq!(out.len(), 3);
         assert_eq!((out[0].0, out[0].1.tint), a);
-        // The kept sprites keep their order: the plain one, then the one with its own tint.
-        assert_eq!(out[1].0, (0, RenderLayer::AirObject, 0, 2, 0));
+        // The kept sprites keep their order: the plain one, then the one with its own tint. They were on the
+        // ground pass; with a layer they move to the object pass, first on that layer (so they draw over the
+        // placed ghosts and belts, under the rest of the preview).
+        assert_eq!(out[1].0, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 2, 2, 0));
         assert_eq!(out[1].1.tint, [1.0, 0.4, 0.4, 0.5]);
-        assert_eq!(out[2].0, (0, RenderLayer::AirObject, 0, 5, 0));
+        assert_eq!(out[2].0, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 2, 5, 0));
         assert_eq!(out[2].1.tint, [0.5, 0.4, 0.4, 0.5]);
+    }
+
+    #[test]
+    fn tint_placed_moves_only_the_ground_pass_to_the_object_pass() {
+        // An object-pass sprite keeps its pass, row and column; only its layer changes.
+        let mut out = vec![((OBJECT_PASS, RenderLayer::Object, 7, 3, 1), SpriteInstance::default())];
+        tint_placed(&mut out, 0, [1.0; 4], Some(RenderLayer::AirObject));
+        assert_eq!(out[0].0, (OBJECT_PASS, RenderLayer::AirObject, 7, 3, 1));
+        // Without a layer a ground sprite keeps its pass and its row.
+        let mut out = vec![((0, RenderLayer::Object, 9, 3, 0), SpriteInstance::default())];
+        tint_placed(&mut out, 0, [1.0; 4], None);
+        assert_eq!(out[0].0, (0, RenderLayer::Object, 9, 3, 0));
     }
 
     #[test]
@@ -2319,7 +2360,7 @@ mod tests {
         g.db = Some(GraphicsDb { power, ..Default::default() });
 
         let mut out = Vec::new();
-        g.place_supply_area("pole", [4.5, 4.5], 2.5, 3, &mut out);
+        g.place_supply_area("pole", [4.5, 4.5], 2.5, None, 3, &mut out);
         assert_eq!(out.len(), 1, "one sprite");
         let (key, sprite) = &out[0];
         assert_eq!(*key, (AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 3));
@@ -2327,9 +2368,15 @@ mod tests {
         assert_eq!(sprite.tint, [1.0, 1.0, 1.0, 0.275]);
         assert_eq!(sprite.size, [5.0, 5.0]);
 
+        // A held pole's own area: the held preview's tint, at its own alpha.
+        let mut held = Vec::new();
+        g.place_supply_area("pole", [4.5, 4.5], 2.5, Some([0.4, 1.0, 0.4, 1.0]), 4, &mut held);
+        assert_eq!(held.len(), 1, "one sprite");
+        assert_eq!(held[0].1.tint, [0.4, 1.0, 0.4, 0.8]);
+
         // An entity without a supply picture draws nothing.
         let mut none = Vec::new();
-        g.place_supply_area("bare", [0.0, 0.0], 2.5, 0, &mut none);
+        g.place_supply_area("bare", [0.0, 0.0], 2.5, None, 0, &mut none);
         assert!(none.is_empty());
     }
 
