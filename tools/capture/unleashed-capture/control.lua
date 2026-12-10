@@ -32,7 +32,7 @@
 -- holds a belt, underground or splitter over them in every facing and spot that touches them. It writes
 -- a JSON array of rows to script-output/<path>, and the reply is
 --   {"t":"fast_replace_done", "id":N, "path":PATH, "rows":COUNT, "failed":[...]}
--- ("failed" lists the layouts that didn't place). A row's fast_replace and cursor are the game's
+-- ("failed" lists the layouts that didn't place, with the error). A row's fast_replace and cursor are the game's
 -- answers, or "error: ..." if the call raised.
 
 -- Moving the player, for a person to look at a view (look.py):
@@ -956,14 +956,21 @@ end
 -- held belt, underground or splitter over them (facing each way, at each spot that touches them), whether
 -- the game fast-replaces there and lets the cursor build. Written to script-output/<msg.path>.
 local function fast_replace_table(msg)
+  -- A request sent again while the table was being made (capture.py resends every second) gets the
+  -- same reply, without running the table again.
+  local last = storage.fast_replace_last
+  if last and last.id == msg.id then
+    return last.reply
+  end
+
   local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
   local surface = game.surfaces["nauvis"]
   local player = game.get_player(1)
   if not player then
     return { t = "shot_error", id = msg.id, error = "no player" }
   end
-  if player.character then
-    player.teleport({ cx - 5.5, cy + 0.5 })
+  if player.character and not player.teleport({ cx - 5.5, cy + 0.5 }) then
+    return { t = "shot_error", id = msg.id, error = "could not move the player next to the table area" }
   end
 
   local area = { { cx - 3, cy - 3 }, { cx + 5, cy + 5 } }
@@ -973,11 +980,15 @@ local function fast_replace_table(msg)
       if e.type ~= "character" then e.destroy() end
     end
   end
-  wipe()
-  surface.destroy_decoratives { area = area }
+  -- The grass and the clearing also cover the tile the player stands on (x from cx-7).
+  local wide = { { cx - 7, cy - 3 }, { cx + 5, cy + 5 } }
+  for _, e in pairs(surface.find_entities_filtered { area = wide }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = wide }
   local tiles = {}
   for y = cy - 3, cy + 4 do
-    for x = cx - 3, cx + 4 do
+    for x = cx - 7, cx + 4 do
       tiles[#tiles + 1] = { name = "grass-1", position = { x, y } }
     end
   end
@@ -1007,10 +1018,15 @@ local function fast_replace_table(msg)
     local fast = try(function()
       return surface.can_fast_replace { name = held, position = pos, direction = hd, force = "player" }
     end)
-    player.cursor_stack.set_stack { name = held, count = 1 }
-    local cursor = try(function()
-      return player.can_build_from_cursor { position = pos, direction = hd }
-    end)
+    local cursor
+    local stacked, stack_err = pcall(function() player.cursor_stack.set_stack { name = held, count = 1 } end)
+    if stacked then
+      cursor = try(function()
+        return player.can_build_from_cursor { position = pos, direction = hd }
+      end)
+    else
+      cursor = "error: " .. tostring(stack_err)
+    end
     return {
       layout = layout, placed_dir = pd, held = held, held_dir = hd, dx = dx, dy = dy,
       fast_replace = fast, cursor = cursor,
@@ -1021,7 +1037,7 @@ local function fast_replace_table(msg)
   for _, layout in ipairs(FR_LAYOUT_NAMES) do
     for _, pd in ipairs(FR_DIRS) do
       local entries = FR_LAYOUTS[layout](pd)
-      local pending, good = {}, true
+      local pending, good, failure = {}, true, nil
       for _, held in ipairs(FR_HELD) do
         for _, hd in ipairs(FR_DIRS) do
           for hx = -2, 6 do
@@ -1033,6 +1049,7 @@ local function fast_replace_table(msg)
                   pending[#pending + 1] = probe(layout, pd, held, hd, dx, dy)
                 else
                   good = false
+                  failure = ok and "an entity was not created" or tostring(built)
                 end
               end
             end
@@ -1042,7 +1059,7 @@ local function fast_replace_table(msg)
       if good then
         for _, row in ipairs(pending) do rows[#rows + 1] = row end
       else
-        failed[#failed + 1] = layout .. " " .. FR_DIR_NAMES[pd]
+        failed[#failed + 1] = layout .. " " .. FR_DIR_NAMES[pd] .. ": " .. failure
       end
     end
   end
@@ -1050,7 +1067,9 @@ local function fast_replace_table(msg)
   player.cursor_stack.clear()
   wipe()
   helpers.write_file(msg.path, helpers.table_to_json(rows), false)
-  return { t = "fast_replace_done", id = msg.id, path = msg.path, rows = #rows, failed = failed }
+  local reply = { t = "fast_replace_done", id = msg.id, path = msg.path, rows = #rows, failed = failed }
+  storage.fast_replace_last = { id = msg.id, reply = reply }
+  return reply
 end
 
 -- Things that keep moving: biters walking to and fro between two spots, a car driving a circle and a
