@@ -767,15 +767,17 @@ impl Game {
 
     /// One drag build: `item` on `tile` facing `dir` (0 north .. 3 west), a ghost or not.
     fn drag_build(&self, item: &str, tile: [i64; 2], dir: u8, ghost: bool, super_forced: bool) -> Command {
+        let (x, y) = tile_centre_fixed(tile);
         Command::Build {
             item: item.to_string(),
-            x: ((tile[0] as f64 + 0.5) * FIXED_ONE).round() as i64,
-            y: ((tile[1] as f64 + 0.5) * FIXED_ONE).round() as i64,
+            x,
+            y,
             dir: dir * 4,
             ghost,
             super_forced,
             mirror: false,
             slot: if ghost { None } else { held_slot(&self.world.main_slots, item) },
+            replace_exit: None,
         }
     }
 
@@ -838,6 +840,14 @@ impl Game {
             .filter_map(|step| match step {
                 Step::Belt { tile, dir } => Some(self.drag_build(&p.item, tile, dir, p.ghost, super_forced)),
                 Step::Underground { tile, dir } => Some(self.drag_build(under_item?, tile, dir, p.ghost, super_forced)),
+                // The new exit goes on the tile, taking the old one (at `from`) back first.
+                Step::MoveExit { from, tile, dir } => {
+                    let mut build = self.drag_build(under_item?, tile, dir, p.ghost, super_forced);
+                    if let Command::Build { replace_exit, .. } = &mut build {
+                        *replace_exit = Some(tile_centre_fixed(from));
+                    }
+                    Some(build)
+                }
             })
             .collect()
     }
@@ -1998,7 +2008,13 @@ fn build_json_of(p: &Preview, hand: &Hand, flippable: bool, slots: &[Slot], supe
         super_forced,
         mirror: hand.mirror && flippable,
         slot: if p.ghost { None } else { held_slot(slots, &p.item) },
+        replace_exit: None,
     }
+}
+
+/// The centre of `tile` in 1/256 tiles, as the build command's `x` and `y`.
+fn tile_centre_fixed(tile: [i64; 2]) -> (i64, i64) {
+    (((tile[0] as f64 + 0.5) * FIXED_ONE).round() as i64, ((tile[1] as f64 + 0.5) * FIXED_ONE).round() as i64)
 }
 
 /// Whether the hand's item ran out between two looks (item and inventory count): the same item, some
@@ -2676,7 +2692,7 @@ mod tests {
         let slots = [None, Some(("transport-belt".to_string(), 9))];
         let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, false);
-        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot } =
+        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit } =
             build_json_of(&p, &hand, false, &slots, false)
         else {
             panic!("not a build");
@@ -2685,6 +2701,13 @@ mod tests {
             (item.as_str(), x, y, dir, ghost, super_forced, mirror, slot),
             ("transport-belt", 896, -128, 4, false, false, false, Some(2))
         );
+        assert_eq!(replace_exit, None);
+    }
+
+    #[test]
+    fn a_tile_centre_is_given_in_fixed_point() {
+        assert_eq!(tile_centre_fixed([0, 0]), (128, 128));
+        assert_eq!(tile_centre_fixed([5, -2]), (1408, -384));
     }
 
     #[test]
@@ -2692,7 +2715,7 @@ mod tests {
         let slots = [None, Some(("transport-belt".to_string(), 9))];
         let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, true);
-        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot } =
+        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, .. } =
             build_json_of(&p, &hand, false, &slots, true)
         else {
             panic!("not a build");

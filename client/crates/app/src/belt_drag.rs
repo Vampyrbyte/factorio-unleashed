@@ -30,8 +30,21 @@ pub struct Under {
 /// One build the drag asks for, facing `dir` (0 north .. 3 west).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    Belt { tile: [i64; 2], dir: u8 },
-    Underground { tile: [i64; 2], dir: u8 },
+    Belt {
+        tile: [i64; 2],
+        dir: u8,
+    },
+    Underground {
+        tile: [i64; 2],
+        dir: u8,
+    },
+    /// Moves the drag's exit from `from` on to `tile`, past an obstacle on the same line. The old exit
+    /// is taken back and the new one built in its place.
+    MoveExit {
+        from: [i64; 2],
+        tile: [i64; 2],
+        dir: u8,
+    },
 }
 
 /// Whether a belt drag may start on a preview with this verdict: where it can be built, or a ghost
@@ -44,7 +57,8 @@ pub fn start_due(verdict: Verdict, ghost: bool) -> bool {
 /// left (counted once, at its first use, so the inventory's changes don't count twice) and whether the
 /// head is an underground exit (an entrance can't go on one). A drag of real belts also counts the
 /// belts it may still lay (`limit_belts`): when they run out it stops, as the game's does, rather than
-/// going on as ghosts.
+/// going on as ghosts. `entrance` is the entrance of the pair the head exit was made with: the exit
+/// moves on past an obstacle within that entrance's reach (see `Step::MoveExit`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeltDrag {
     head: [i64; 2],
@@ -54,12 +68,21 @@ pub struct BeltDrag {
     belts_left: Option<u32>,
     /// Whether the head belt was built as a ghost (the bridge's state of it, as the drag last built it).
     head_ghost: bool,
+    entrance: Option<[i64; 2]>,
 }
 
 impl BeltDrag {
     /// A drag whose head belt is on `tile`, facing `dir`. Its head is not a ghost (see `set_head_ghost`).
     pub fn start(tile: [i64; 2], dir: u8) -> Self {
-        Self { head: tile, dir: dir % 4, budget: None, head_exit: false, belts_left: None, head_ghost: false }
+        Self {
+            head: tile,
+            dir: dir % 4,
+            budget: None,
+            head_exit: false,
+            belts_left: None,
+            head_ghost: false,
+            entrance: None,
+        }
     }
 
     /// Lets the drag lay at most `n` more belts (the inventory's count, less any the starting build
@@ -108,6 +131,7 @@ impl BeltDrag {
             self.budget = under.map(|u| u.have);
         }
         let mut exit_head = self.head_exit;
+        let mut entrance = self.entrance;
         let head0 = self.head;
         let dir = self.dir;
         let tile = |j: i64| [head0[0] + j * step[0], head0[1] + j * step[1]];
@@ -128,11 +152,29 @@ impl BeltDrag {
                     }
                     out.push(Step::Belt { tile: tile(j), dir });
                     exit_head = false;
+                    entrance = None;
                     last = j;
                     j += 1;
                 }
                 Spot::TooFar => break,
                 Spot::Blocked => {
+                    // An exit this drag made moves on past the obstacle to the first free tile within
+                    // its entrance's reach, as the game does. The entrance is `ent_j` tiles along the line.
+                    let ent_j = entrance
+                        .filter(|_| exit_head)
+                        .map(|ent| (ent[0] - head0[0]) * step[0] + (ent[1] - head0[1]) * step[1]);
+                    let moved = ent_j.zip(under).and_then(|(ent_j, u)| {
+                        (j + 1..=ent_j + u.max_distance as i64).find(|&e| spot(tile(e)) == Spot::Free)
+                    });
+                    if let Some(e) = moved {
+                        if e > k {
+                            break;
+                        }
+                        out.push(Step::MoveExit { from: tile(last), tile: tile(e), dir });
+                        last = e;
+                        j = e + 1;
+                        continue;
+                    }
                     let left = self.budget.unwrap_or(0);
                     let reach = under.filter(|_| left >= 2 && !exit_head).map(|u| u.max_distance as i64);
                     let exit = reach.and_then(|r| (j + 1..=last + r).find(|&e| spot(tile(e)) == Spot::Free));
@@ -143,6 +185,7 @@ impl BeltDrag {
                             out.push(Step::Underground { tile: tile(e), dir });
                             self.budget = Some(left - 2);
                             exit_head = true;
+                            entrance = Some(tile(last));
                             last = e;
                             j = e + 1;
                         }
@@ -156,6 +199,7 @@ impl BeltDrag {
         }
         self.head = tile(last);
         self.head_exit = exit_head;
+        self.entrance = entrance;
         out
     }
 
@@ -366,9 +410,74 @@ mod tests {
     #[test]
     fn an_entrance_never_goes_on_an_exit() {
         let mut d = BeltDrag::start([0, 0], 1);
-        // Obstacles at 2 and 4, free at 3: the exit at 3 is followed at once by an obstacle.
+        // Obstacles at 2 and 4, free at 3: the exit at 3 is followed at once by an obstacle. Once the
+        // cursor is past it, the exit moves on to 5 (the first free tile in reach), not an entrance.
         let steps = d.advance([6, 0], line(&[2, 4], &[], &[]), BIG);
-        assert_eq!(steps, vec![belt(1), under(1), under(3), belt(5), belt(6)]);
+        assert_eq!(steps, vec![belt(1), under(1), under(3), moved(3, 5), belt(6)]);
+    }
+
+    /// A move of the exit from x `from` to x `to` on the line y = 0 going east.
+    fn moved(from: i64, to: i64) -> Step {
+        Step::MoveExit { from: [from, 0], tile: [to, 0], dir: 1 }
+    }
+
+    #[test]
+    fn an_exit_in_a_one_tile_gap_is_moved_on_past_the_obstacle() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        assert_eq!(d.advance([3, 0], line(&[2, 4], &[], &[]), BIG), vec![belt(1), under(1), under(3)]);
+        assert_eq!(d.advance([6, 0], line(&[2, 4], &[], &[]), BIG), vec![moved(3, 5), belt(6)]);
+        assert_eq!(d.head(), [6, 0]);
+    }
+
+    #[test]
+    fn a_moved_exit_waits_until_the_cursor_is_past_it() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        assert_eq!(d.advance([3, 0], line(&[2, 4], &[], &[]), BIG), vec![belt(1), under(1), under(3)]);
+        // The free tile 6 is past the cursor at 4: the exit stays at 3 until the cursor reaches it.
+        assert!(d.advance([4, 0], line(&[2, 4, 5], &[], &[]), BIG).is_empty());
+        assert_eq!(d.head(), [3, 0]);
+        assert_eq!(d.advance([6, 0], line(&[2, 4, 5], &[], &[]), BIG), vec![moved(3, 6)]);
+    }
+
+    #[test]
+    fn an_exit_moves_to_the_last_free_tile_within_the_entrance_reach() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        assert_eq!(d.advance([3, 0], line(&[2, 4], &[], &[]), BIG), vec![belt(1), under(1), under(3)]);
+        // Tile 5 is blocked, so the exit goes to 6 (entrance 1 + reach 5).
+        assert_eq!(d.advance([6, 0], line(&[2, 4, 5], &[], &[]), BIG), vec![moved(3, 6)]);
+    }
+
+    #[test]
+    fn an_exit_with_nothing_free_in_reach_leaves_a_gap() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        assert_eq!(d.advance([3, 0], line(&[2, 4], &[], &[]), BIG), vec![belt(1), under(1), under(3)]);
+        // Tiles 5 and 6 are blocked too: no move, the gap as before (belts from the next free tile).
+        assert_eq!(d.advance([8, 0], line(&[2, 4, 5, 6], &[], &[]), BIG), vec![belt(7), belt(8)]);
+    }
+
+    #[test]
+    fn a_moved_exit_needs_no_underground_from_the_budget() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        let two = Some(Under { max_distance: 5, have: 2 });
+        assert_eq!(d.advance([3, 0], line(&[2, 4], &[], &[]), two), vec![belt(1), under(1), under(3)]);
+        // The pair used both; the move takes the old one back and lays one: still allowed.
+        assert_eq!(d.advance([6, 0], line(&[2, 4, 5], &[], &[]), two), vec![moved(3, 6)]);
+    }
+
+    #[test]
+    fn a_ghost_exit_is_moved_on_too() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        assert_eq!(d.advance_ghosts([3, 0], line(&[2, 4], &[], &[]), BIG), vec![belt(1), under(1), under(3)]);
+        assert_eq!(d.advance_ghosts([6, 0], line(&[2, 4], &[], &[]), BIG), vec![moved(3, 5), belt(6)]);
+    }
+
+    #[test]
+    fn a_belt_after_a_move_clears_the_entrance() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        d.advance([3, 0], line(&[2, 4], &[], &[]), BIG);
+        d.advance([6, 0], line(&[2, 4], &[], &[]), BIG);
+        // The head is a belt now: it can't move again, and the drag turns.
+        assert_eq!(d.turn(2), Some(Step::Belt { tile: [6, 0], dir: 2 }));
     }
 
     #[test]
