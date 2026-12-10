@@ -121,3 +121,54 @@ at a cursor position: a factorio-tester checks that after the merge.
 Acceptance: `cargo test --workspace`, clippy and fmt clean; `python3 -m py_compile
 tools/capture/capture.py tools/capture/harness.py`; `luac -p` (or `luajit -bl`) on control.lua if
 either is installed.
+
+## PC1 (bridge + tools): Pipe-to-ground covers, from the game's open ends; a capture scene for them
+
+Measured (factorio-tester, captures/ptg-ghosts, 2026-12-10): four lone pipe-to-grounds (N, E, S, W),
+real and ghost. The game draws each one's pipe cover on its open, above-ground side, overhanging its
+tile (the south one's concentric-ring end cap reaches ~0.3 tile below). Ours draws no cover at all,
+so the picture ends flat at the tile edge on east, south and west; north looks right only because
+its picture covers that side. Cause: the bridge counts pipe-to-ground as a pipe
+(`registry.lua` `PIPE_TYPES`), so `extra_of_type` (`world_chunk.lua` ~196) sends only `pc` (the pipe
+mask) and returns before `fluid_ends`, so no `fk`/`fo`. The client draws covers for any record's
+open ends (`Fluid::World`, `graphics.rs` `fluid_layers`) and needs no change. Plain pipes draw their
+ends with their own pictures in the game, not covers, so they stay as they are.
+
+Goal: pipe-to-ground records carry `fk`/`fo` (the game's joined and open normal connections) besides
+`pc`; a new capture scene `pipe-ends` and harness case show four lone pipe-to-grounds, real and
+ghost.
+
+Part A, bridge (worktree `~/repos/ub-wt/pc1`, branch `pc1-ptg-ends`, from bridge main):
+Context: `mod/scripts/world_chunk.lua` (`fluid_ends` ~42, `extra_of_type` ~196),
+`mod/scripts/registry.lua` (`PIPE_TYPES` ~67), `tests/world/` (find the FL1 `fk`/`fo` test with
+`grep -rn '"fo"' tests/world`), `tools/protocol.py` (the `fk`/`fo` check), `docs/PROTOCOL.md` (the
+`fk`/`fo` text).
+Steps:
+1. `extra_of_type`: in the `is_pipe` branch, when `t == "pipe-to-ground"`, also add `fluid_ends`
+   (same pcall and merge as the fluid branch below) to the `{ pc = mask }` table.
+2. Test next to the FL1 `fk`/`fo` test: a lone pipe-to-ground facing north has `fo` = its north
+   neighbour's offset (`[0, -256]`) and `pc`; with a pipe on its north neighbour it has `fk` there
+   and no `fo`. A plain pipe still has no `fk`/`fo`. Use the fake's existing fluid connection
+   support. If the fake can't give a pipe-to-ground connections, extend it the smallest way the FL1
+   test did for machines.
+3. `docs/PROTOCOL.md`: say pipe-to-ground records carry `fk`/`fo` too.
+Acceptance: `tools/run-tests.sh` all pass.
+
+Part B, tools (worktree `~/repos/fu-wt/p3-pc1`, branch `phase3-pc1`, from client phase3):
+Context: `tools/capture/unleashed-capture/control.lua` (`ghosts_scene` ~716-765 as the model, the
+scene dispatcher `scene` ~878, where `msg.name == "ghosts"` is matched), `tools/capture/capture.py`
+(`--scene` choices ~89), `tools/capture/cases.json` (`scenes`, `cases`).
+Steps:
+1. control.lua: `pipe_ends_scene(msg, surface)`, modelled on `ghosts_scene`: area
+   `{ {cx - 2, cy - 6}, {cx + 16, cy + 6} }` cleared (not characters), decoratives destroyed, tiles
+   `grass-1`; four `pipe-to-ground` facing north, east, south, west at x `cx + 0.5 + 4 * i`
+   (i = 0..3), as entity-ghosts on row `cy - 2` (y `cy - 2 + 0.5`) and real on row `cy + 2`. Return
+   `scene_done` with placed/failed as `ghosts_scene` does. Dispatch `msg.name == "pipe-ends"`.
+2. capture.py: add `"pipe-ends"` to the `--scene` choices.
+3. cases.json: scene `{"name": "pipe-ends", "at": "-60,-170"}` (after ghosts); case
+   `{"name": "pipe-ends", "at": "-53.5,-169.5", "zoom": 2, "size": "1024x640", "look": "top row:
+   pipe-to-ground ghosts facing north, east, south, west; bottom row: the same, real. Each has its pipe
+   cover (the end cap) on its open side, overhanging its tile; east, south and west are not cut flat at
+   the tile edge"}`.
+Acceptance: `python3 -m py_compile tools/capture/capture.py`; `python3 -c "import json;
+json.load(open('tools/capture/cases.json'))"`; `luac -p` on control.lua if installed.
