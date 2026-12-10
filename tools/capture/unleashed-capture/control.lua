@@ -68,8 +68,8 @@ local function shot(msg, event)
     if not prototypes.item[hand] then
       return { t = "shot_error", id = msg.id, error = "no item " .. tostring(hand) }
     end
-    local player = game.connected_players[1]
-    if not player then
+    local player = game.get_player(1)
+    if not (player and player.connected) then
       return { t = "shot_error", id = msg.id, error = "no player" }
     end
     player.cursor_stack.set_stack { name = hand, count = 1 }
