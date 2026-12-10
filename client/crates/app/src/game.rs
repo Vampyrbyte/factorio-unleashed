@@ -1780,7 +1780,7 @@ impl Game {
             g.place_wires(&wire_ends, &mut self.sorted);
             // The supply areas, with a pole in the hand (see `areas` above).
             for (sub, (entity, at, supply)) in areas.iter().enumerate() {
-                g.place_supply_area(entity, *at, *supply, sub as u16, &mut self.sorted);
+                g.place_supply_area(entity, *at, *supply, None, sub as u16, &mut self.sorted);
             }
             // The placement spots of the hand's entity: on the ground pass, under the belts and buildings.
             if let Some((name, _, _, spots)) = &self.spot_cache {
