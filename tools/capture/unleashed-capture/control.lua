@@ -971,10 +971,6 @@ local function fast_replace_table(msg)
   if not player then
     return { t = "shot_error", id = msg.id, error = "no player" }
   end
-  if player.character and not player.teleport({ cx - 5.5, cy + 0.5 }) then
-    return { t = "shot_error", id = msg.id, error = "could not move the player next to the table area" }
-  end
-
   local area = { { cx - 3, cy - 3 }, { cx + 5, cy + 5 } }
   -- Removes the test entities (not the character) from the area; tiles and decoratives are left alone.
   local function wipe()
@@ -995,6 +991,10 @@ local function fast_replace_table(msg)
     end
   end
   surface.set_tiles(tiles, true, false, false, false)
+  -- Only after the grass is there, so the player's tile is walkable when they're moved onto it.
+  if player.character and not player.teleport({ cx - 5.5, cy + 0.5 }) then
+    return { t = "shot_error", id = msg.id, error = "could not move the player next to the table area" }
+  end
 
   -- Places one layout's entities; false if any of them isn't made.
   local function build(entries)
