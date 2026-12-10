@@ -205,6 +205,16 @@ def view_centre(reply: dict, at: str) -> str:
     return at
 
 
+def move_player(args) -> dict:
+    """Teleports the game's player to --at (the mod's goto), so our client's character and build reach are
+    where the game's are; exits on an error. The reply (goto_done, with the player's x, y)."""
+    x, y = (float(v) for v in args.at.split(","))
+    reply = request(args, {"t": "goto", "x": x, "y": y, "zoom": args.zoom}, ("goto_done", "shot_error"))
+    if reply["t"] == "shot_error":
+        sys.exit(f"the view failed: {reply.get('error')}")
+    return reply
+
+
 class Factorio:
     def __init__(self, args, save):
         self.args = args
@@ -535,10 +545,7 @@ def grab_window(args, out: Path) -> dict:
     missing = [t for t in tools if not shutil.which(t)]
     if missing:
         sys.exit("--window-grab needs " + ", ".join(tools) + "; missing: " + ", ".join(missing))
-    x, y = (float(v) for v in args.at.split(","))
-    reply = request(args, {"t": "goto", "x": x, "y": y, "zoom": args.zoom}, ("goto_done", "shot_error"))
-    if reply["t"] == "shot_error":
-        sys.exit(f"the view failed: {reply.get('error')}")
+    reply = move_player(args)
     centre = view_centre(reply, args.at)
     cx, cy = (float(v) for v in centre.split(","))
     ax, ay = (float(v) for v in args.at.split(","))
@@ -609,6 +616,11 @@ def main():
             paint_scene(args, args.scene, args.scene_at or args.at)
         if args.daytime is not None:
             set_daytime(args)
+        # Our client's character (and so its build reach) is where the bridge says the player is.
+        if args.window_grab or args.hand:
+            move_player(args)
+            time.sleep(0.5)  # the bridge sends the player's position every 2 ticks
+            log(f"the game's player moved to {args.at}")
         if not args.game_only:
             run_client(args, out / "ours.png", args.at, args.zoom, args.size, args.daytime, args.hand, args.cursor)
         else:
