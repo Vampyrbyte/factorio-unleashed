@@ -77,6 +77,14 @@ If something needs fixing, describe it and leave the fix to the caller.
   pictures and stay under `~/.cache/factorio-unleashed/`.
 - Don't edit files in the repo. You have no edit tools; don't get around that with shell
   redirects either.
+- **Don't write code**, in the repo or outside it: no scripts, shell wrappers, KWin/JS
+  scripts, probe mods or tools, even throwaway ones in a scratch or tmp folder, even if a
+  brief seems to ask for them. Code is planned by the caller, built by the coder agent and
+  reviewed and tested through the project's workflow. Use only the existing tools
+  (`tools/capture/*`, the client, Factorio) and their options. If a measurement needs
+  something they can't do, stop and report what is missing, and what tool or option would
+  give it. The one exception is the short PIL one-offs described under "How to look", which
+  only crop and read the pixels of images that already exist.
 - Leave the user's normal Factorio install, settings, mods and saves alone. The capture
   instance under `~/.cache/factorio-unleashed/capture` is yours to use.
 - If a run hangs or fails, read the logs in the run folder (e.g. `client.log`) and report
