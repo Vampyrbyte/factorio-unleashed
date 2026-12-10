@@ -1010,6 +1010,47 @@ local function goto_view(msg)
   return { t = "goto_done", id = msg.id }
 end
 
+-- {"t":"hold","hand":ITEM}: one ITEM in player 1's cursor, kept there (no "hand": cursor cleared).
+local function hold(msg)
+  local player = game.get_player(1)
+  if not (player and player.connected) then
+    return { t = "shot_error", id = msg.id, error = "no player" }
+  end
+  clear_cursor_at = nil -- a screenshot's pending clear must not empty what is held now
+  if msg.hand == nil then
+    player.cursor_stack.clear()
+    return { t = "hold_done", id = msg.id }
+  end
+  if not prototypes.item[msg.hand] then
+    return { t = "shot_error", id = msg.id, error = "no item " .. tostring(msg.hand) }
+  end
+  player.cursor_stack.set_stack { name = msg.hand, count = 1 }
+  return { t = "hold_done", id = msg.id }
+end
+
+-- What {"t":"gui","show":false} hides for a window grab (update_entity_selection: no hover boxes).
+local GUI_FIELDS = { "show_controller_gui", "show_minimap", "show_research_info", "show_alert_gui",
+  "show_side_menu", "show_quickbar", "show_shortcut_bar", "show_tool_bar", "show_hotkey_suggestions",
+  "show_crafting_queue", "show_surface_list", "update_entity_selection" }
+
+-- {"t":"gui","show":BOOL}: shows or hides player 1's GUI. Fields that can't be set are listed in the reply.
+local function view_gui(msg)
+  local player = game.get_player(1)
+  if not player then
+    return { t = "shot_error", id = msg.id, error = "no player" }
+  end
+  local show = msg.show == true
+  local settings = player.game_view_settings
+  local missing = {}
+  for _, field in ipairs(GUI_FIELDS) do
+    if not pcall(function() settings[field] = show end) then
+      missing[#missing + 1] = field
+    end
+  end
+  pcall(function() player.game_view_settings = settings end) -- applies it if it was a copy
+  return { t = "gui_done", id = msg.id, missing = missing }
+end
+
 -- {"t":"hands","x","y","r","ticks","path":"capture/hands.csv"}: logs, for `ticks` ticks from the next one,
 -- every inserter within r of X,Y: tick, unit, name, direction, position, held_stack_position, status.
 local hands_job
@@ -1128,7 +1169,7 @@ local function play_setup(msg)
   return { t = "setup_done", id = msg.id, missing = missing }
 end
 
-local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup }
+local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup, hold = hold, gui = view_gui }
 
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)
