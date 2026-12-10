@@ -1852,7 +1852,7 @@ impl Game {
                         g.place_gap(&layer, from, back, dir4(p.dir), k, tint, &mut self.sorted);
                         let (sx, sy) = crate::belts::STEP[back as usize];
                         let (px, py) = ((from[0] + k as i64 * sx) as f64, (from[1] + k as i64 * sy) as f64);
-                        g.place_cursor_box_kind(BoxKind::Related, [px, py, px + 1.0, py + 1.0], 30, &mut self.sorted);
+                        g.place_cursor_box_kind(BoxKind::Pair, [px, py, px + 1.0, py + 1.0], 30, &mut self.sorted);
                     }
                 }
                 // An inserter also shows where it picks up and drops.

@@ -163,4 +163,13 @@ mod tests {
         assert_eq!(power.corner_for(0.3).rect.x, 1256);
         assert!(CursorBox::from_dump_kind(&dump, "copy").is_none());
     }
+
+    #[test]
+    fn from_dump_kind_reads_the_pair_box() {
+        let mut dump = dump();
+        let regular = dump["utility-sprites"]["default"]["cursor_box"]["regular"].clone();
+        assert!(CursorBox::from_dump_kind(&dump, "pair").is_none());
+        dump["utility-sprites"]["default"]["cursor_box"]["pair"] = regular;
+        assert!(CursorBox::from_dump_kind(&dump, "pair").is_some());
+    }
 }
