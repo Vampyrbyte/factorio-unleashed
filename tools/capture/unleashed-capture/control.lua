@@ -35,6 +35,11 @@
 -- sets the surface's daytime to D (0 noon, 0.5 midnight) and freezes it; the reply is
 -- {"t":"daytime_set", "id":N, "darkness":...}.
 --
+-- A magenta square over the tile centred on X,Y, on top of everything (the window grab finds the
+-- cursor tile by it):
+--   {"t":"mark", "id":N, "x":X, "y":Y}
+-- {"t":"mark"} removes it; the reply, either way, is {"t":"mark_done", "id":N}.
+--
 -- Freeplay's intro dialog (which pauses single-player) and crash site are turned off in new games.
 -- Nothing here changes the game otherwise.
 
@@ -1052,6 +1057,32 @@ local function view_gui(msg)
   return { t = "gui_done", id = msg.id, missing = missing }
 end
 
+-- The magenta square a window grab looks for (see "mark" above).
+local mark_object = nil
+local function mark(msg)
+  if mark_object and mark_object.valid then
+    mark_object.destroy()
+  end
+  mark_object = nil
+  if msg.x == nil then
+    return { t = "mark_done", id = msg.id }
+  end
+  local player = game.get_player(1)
+  if not player then
+    return { t = "shot_error", id = msg.id, error = "no player" }
+  end
+  local x, y = tonumber(msg.x) or 0, tonumber(msg.y) or 0
+  mark_object = rendering.draw_rectangle {
+    color = { 1, 0, 1, 1 },
+    filled = true,
+    left_top = { x - 0.5, y - 0.5 },
+    right_bottom = { x + 0.5, y + 0.5 },
+    surface = player.surface,
+    render_layer = "cursor",
+  }
+  return { t = "mark_done", id = msg.id }
+end
+
 -- {"t":"hands","x","y","r","ticks","path":"capture/hands.csv"}: logs, for `ticks` ticks from the next one,
 -- every inserter within r of X,Y: tick, unit, name, direction, position, held_stack_position, status.
 local hands_job
@@ -1170,7 +1201,7 @@ local function play_setup(msg)
   return { t = "setup_done", id = msg.id, missing = missing }
 end
 
-local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup, hold = hold, gui = view_gui }
+local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup, hold = hold, gui = view_gui, mark = mark }
 
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)

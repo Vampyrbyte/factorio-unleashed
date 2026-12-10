@@ -488,6 +488,29 @@ def png_size(data: bytes) -> tuple[int, int]:
     return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
 
 
+def find_mark(path: Path) -> tuple[int, int] | None:
+    """The centre pixel of the magenta mark in a grab (r >= 230, g <= 40, b >= 230), or None when fewer
+    than 50 pixels match."""
+    import numpy as np  # only window grabs need these
+    from PIL import Image
+
+    rgb = np.asarray(Image.open(path).convert("RGB")).astype(int)
+    ys, xs = np.nonzero((rgb[..., 0] >= 230) & (rgb[..., 1] <= 40) & (rgb[..., 2] >= 230))
+    if len(xs) < 50:
+        return None
+    return round(float(xs.mean())), round(float(ys.mean()))
+
+
+def grab_into(wid: str, display: str | None, target: Path):
+    """`import -window` of window `wid` into `target` (exits on failure)."""
+    if target.exists():
+        target.unlink()
+    r = subprocess.run(["import", "-window", wid, str(target)], capture_output=True, text=True, timeout=30,
+                       env=x_env(display))
+    if r.returncode != 0 or not target.exists():
+        sys.exit("import failed: " + r.stderr[-2000:])
+
+
 def xprop_pid(wid: str, display: str | None = None) -> int | None:
     """The process id of window `wid` (its _NET_WM_PID), or None."""
     xprop = subprocess.run(["xprop", "-id", wid, "_NET_WM_PID"], capture_output=True, text=True, timeout=10,
@@ -526,31 +549,45 @@ def grab_window(args, out: Path) -> dict:
         sys.exit(f"hiding the GUI failed: {reply.get('error')}")
     if reply.get("missing"):
         log("couldn't hide: " + ", ".join(reply["missing"]))
+    wid = find_window(args.factorio_pid, args.x_display)
     if args.hand:
         reply = request(args, {"t": "hold", "hand": args.hand}, ("hold_done", "shot_error"))
         if reply["t"] == "shot_error":
             sys.exit(f"holding {args.hand} failed: {reply.get('error')}")
+    pointer_computed = None
     if args.nested:
+        # The game's cursor tile is found on screen: a magenta mark is drawn on it, a calibration grab
+        # finds the mark, and the pointer goes to its centre. The computed pixel is the fallback.
+        cursor = args.cursor or args.at
+        mx, my = (float(v) for v in cursor.split(","))
+        reply = request(args, {"t": "mark", "x": mx, "y": my}, ("mark_done", "shot_error"))
+        if reply["t"] == "shot_error":
+            sys.exit(f"marking the cursor tile failed: {reply.get('error')}")
+        time.sleep(1.0)
+        grab_into(wid, args.x_display, out / "calibrate.png")
+        request(args, {"t": "mark"}, ("mark_done", "shot_error"))  # reply not checked
+        computed = pointer_pixel(centre, cursor, args.zoom)
+        found = find_mark(out / "calibrate.png")
+        if found is None:
+            log("no mark found in calibrate.png; the pointer goes to the computed pixel")
+            px, py = computed
+        else:
+            px, py = found
+            log(f"pointer at the mark {px},{py} (computed {computed[0]},{computed[1]})")
         # The first move makes sure the pointer moves, the second lands it on the cursor tile.
-        px, py = pointer_pixel(centre, args.cursor or args.at, args.zoom)
         for x in (px + 1, px):
             r = subprocess.run(["xte", f"mousemove {x} {py}"], env=x_env(args.x_display), capture_output=True,
                                text=True, timeout=10)
             if r.returncode != 0:
                 log(f"xte failed ({r.returncode}): {r.stderr.strip()}")
         pointer = [px, py]
+        pointer_computed = list(computed)
     else:
         pointer = None
         log("no --nested: the pointer isn't moved, so the game may draw no cursor overlays")
     time.sleep(1.5)  # the game redraws
-    wid = find_window(args.factorio_pid, args.x_display)
     target = out / "window.png"
-    if target.exists():
-        target.unlink()
-    r = subprocess.run(["import", "-window", wid, str(target)], capture_output=True, text=True, timeout=30,
-                       env=x_env(args.x_display))
-    if r.returncode != 0 or not target.exists():
-        sys.exit("import failed: " + r.stderr[-2000:])
+    grab_into(wid, args.x_display, target)
     # Put the GUI and the cursor back for the rest of the session (replies not checked).
     request(args, {"t": "gui", "show": True}, ("gui_done", "shot_error"))
     if args.hand:
@@ -558,7 +595,8 @@ def grab_window(args, out: Path) -> dict:
     size = png_size(target.read_bytes())
     log(f"window grab {wid} {size[0]}x{size[1]} in {target}")
     view = [float(v) for v in centre.split(",")]
-    return {"path": "window.png", "window": wid, "size": list(size), "pointer": pointer, "view_centre": view}
+    return {"path": "window.png", "window": wid, "size": list(size), "pointer": pointer,
+            "pointer_computed": pointer_computed, "view_centre": view}
 
 
 def main():
