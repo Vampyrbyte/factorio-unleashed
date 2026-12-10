@@ -170,8 +170,6 @@ pub enum BoxKind {
     Pair,
     Power,
     /// The orange-red one round the ghosts a build would remove.
-    // Nothing draws it yet (PV3 does); PV3 drops this allow.
-    #[allow(dead_code)]
     NotAllowed,
 }
 

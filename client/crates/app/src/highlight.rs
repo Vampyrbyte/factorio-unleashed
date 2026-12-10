@@ -176,7 +176,7 @@ fn position(e: &Entity) -> [f64; 2] {
 }
 
 /// An entity's selection box in the world, as `pick` finds it.
-fn selection(e: &Entity, proto: &EntityProto) -> [f64; 4] {
+pub(crate) fn selection(e: &Entity, proto: &EntityProto) -> [f64; 4] {
     let b = turn_box(proto.selection.map(f64::from), e.dir);
     let [x, y] = position(e);
     [b[0] + x, b[1] + y, b[2] + x, b[3] + y]

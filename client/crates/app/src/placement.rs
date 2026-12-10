@@ -225,8 +225,6 @@ fn entity_obstacles(
 /// The ghosts a build of `proto` (named `name`) at `pos` facing `dir` would remove: those whose box (their
 /// inner entity's, turned and placed) overlaps ours and whose masks collide with ours (`masks_collide`),
 /// from the chunks round our box. Ghosts the data doesn't know are skipped.
-// Not called yet: the preview and the build use it in a later change.
-#[allow(dead_code)]
 pub fn ghosts_under<'w>(
     world: &'w World,
     db: &BuildDb,
