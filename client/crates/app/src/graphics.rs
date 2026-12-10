@@ -161,11 +161,12 @@ fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
 pub type SortKey = (u8, RenderLayer, i64, i64, u16);
 
 /// Which picture a cursor box is drawn with: the regular (yellow) one round the hovered entity, the
-/// white one round what is related to it, or the blue one for power.
+/// white one round what is related to it, the green one round an underground's partner, or the blue one for power.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BoxKind {
     Regular,
     Related,
+    Pair,
     Power,
 }
 
@@ -1204,6 +1205,7 @@ impl Graphics {
         let cursor = match kind {
             BoxKind::Regular => db.cursor_box.as_ref(),
             BoxKind::Related => db.cursor_related.as_ref(),
+            BoxKind::Pair => db.cursor_pair.as_ref(),
             BoxKind::Power => db.cursor_power.as_ref(),
         };
         if let Some(cursor) = cursor {
