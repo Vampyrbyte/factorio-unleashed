@@ -23,6 +23,8 @@ fed and emptied by inserters, with a splitter, an underground pair, a side-load 
 driving a circle and a character walking a square, kept moving by the capture mod.
 --daytime sets the time of day (0 noon, 0.5 midnight): the capture mod sets and freezes it on the
 surface (so lamps light as they would then), the screenshot is taken at it, and the client draws it.
+--window-grab also saves window.png: a grab of the game's own window, with the GUI hidden, for overlays
+(such as pole supply areas) that the game's screenshot leaves out.
 harness.py runs a list of views (cases.json) the same way, in one session.
 Factorio is started on X11 (XWayland), where its display index is honoured; the display it lands on is
 checked against its own display list and it's restarted on the right one if needed.
@@ -52,6 +54,8 @@ REQUEST_IDS = itertools.count(1)
 
 DISPLAY_LINE = re.compile(r"^\s*[\d.]+\s+\[(\d+)\]: (\S+)")
 SCREEN_LINE = re.compile(r"\[Screen: (\d+)\]")
+X11_WINDOW = re.compile(r'^\s*(0x[0-9a-fA-F]+) "([^"]*)"')
+NET_WM_PID = re.compile(r"_NET_WM_PID\(CARDINAL\) = (\d+)")
 
 
 def log(msg):
@@ -96,7 +100,13 @@ def parse_args():
                     help="capture with ITEM in the player's cursor and its building preview shown (both sides)")
     ap.add_argument("--cursor", metavar="X,Y",
                     help="with --hand: the client's preview tile (default: --at)")
+    ap.add_argument("--window-grab", action="store_true",
+                    help="also grab the game's own window into window.png: the player's view at --at/--zoom with the GUI "
+                         "hidden and --hand held, so cursor overlays such as pole supply areas show (the player's "
+                         "character stands at the centre). Needs xwininfo, xprop and ImageMagick's import (X11/XWayland)")
     args = ap.parse_args()
+    if args.window_grab and args.burst is not None:
+        ap.error("--window-grab doesn't go with --burst")
     if args.burst is not None:
         if not args.game_only:
             ap.error("--burst needs --game-only")
@@ -371,10 +381,78 @@ def take_burst(args, out):
     log(f"{args.burst} frames in {out}")
 
 
+def factorio_windows(tree: str) -> list[tuple[str, str]]:
+    """(id, title) of each Factorio window in `xwininfo -root -tree` output, in order."""
+    found = []
+    for line in tree.splitlines():
+        m = X11_WINDOW.match(line)
+        if m and m.group(2).startswith("Factorio"):
+            found.append((m.group(1), m.group(2)))
+    return found
+
+
+def window_pid(xprop: str) -> int | None:
+    """The process id in `xprop _NET_WM_PID` output, or None."""
+    m = NET_WM_PID.search(xprop)
+    return int(m.group(1)) if m else None
+
+
+def png_size(data: bytes) -> tuple[int, int]:
+    """Width and height of a PNG, from its IHDR chunk."""
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+def find_window(pid: int) -> str:
+    """The id of the Factorio window that belongs to process `pid`."""
+    tree = subprocess.run(["xwininfo", "-root", "-tree"], capture_output=True, text=True, timeout=10).stdout
+    found = factorio_windows(tree)
+    for wid, _ in found:
+        xprop = subprocess.run(["xprop", "-id", wid, "_NET_WM_PID"], capture_output=True, text=True, timeout=10).stdout
+        if window_pid(xprop) == pid:
+            return wid
+    sys.exit(f"no Factorio window of pid {pid} (Factorio windows: {found})")
+
+
+def grab_window(args, out: Path) -> dict:
+    """The game's own window, showing the view with the GUI hidden, into out/window.png."""
+    missing = [t for t in ("xwininfo", "xprop", "import") if not shutil.which(t)]
+    if missing:
+        sys.exit("--window-grab needs xwininfo, xprop and ImageMagick's import; missing: " + ", ".join(missing))
+    x, y = (float(v) for v in args.at.split(","))
+    reply = request(args, {"t": "goto", "x": x, "y": y, "zoom": args.zoom}, ("goto_done", "shot_error"))
+    if reply["t"] == "shot_error":
+        sys.exit(f"the view failed: {reply.get('error')}")
+    reply = request(args, {"t": "gui", "show": False}, ("gui_done", "shot_error"))
+    if reply["t"] == "shot_error":
+        sys.exit(f"hiding the GUI failed: {reply.get('error')}")
+    if reply.get("missing"):
+        log("couldn't hide: " + ", ".join(reply["missing"]))
+    if args.hand:
+        reply = request(args, {"t": "hold", "hand": args.hand}, ("hold_done", "shot_error"))
+        if reply["t"] == "shot_error":
+            sys.exit(f"holding {args.hand} failed: {reply.get('error')}")
+    time.sleep(1.5)  # the game redraws
+    wid = find_window(args.factorio_pid)
+    target = out / "window.png"
+    if target.exists():
+        target.unlink()
+    r = subprocess.run(["import", "-window", wid, str(target)], capture_output=True, text=True, timeout=30)
+    if r.returncode != 0 or not target.exists():
+        sys.exit("import failed: " + r.stderr[-2000:])
+    # Put the GUI and the cursor back for the rest of the session (replies not checked).
+    request(args, {"t": "gui", "show": True}, ("gui_done", "shot_error"))
+    if args.hand:
+        request(args, {"t": "hold"}, ("hold_done", "shot_error"))
+    size = png_size(target.read_bytes())
+    log(f"window grab {wid} {size[0]}x{size[1]} in {target}")
+    return {"path": "window.png", "window": wid, "size": list(size)}
+
+
 def main():
     args = parse_args()
     out = args.out or CACHE / "captures" / args.name
     out.mkdir(parents=True, exist_ok=True)
+    grab = None
     with session(args) as save:
         if args.scene:
             paint_scene(args, args.scene, args.scene_at or args.at)
@@ -398,9 +476,10 @@ def main():
         shot, tick = take_screenshot(args, args.name, args.at, args.zoom, args.size, args.water_tick,
                                      args.daytime or 0, args.hand)
         shutil.copyfile(shot, out / "game.png")
+        grab = grab_window(args, out) if args.window_grab else None
     (out / "capture.json").write_text(json.dumps({
         "save": str(save), "at": args.at, "zoom": args.zoom, "size": args.size, "game_tick": tick,
-        "daytime": args.daytime,
+        "daytime": args.daytime, "window_grab": grab,
     }, indent=1))
     if args.game_only:
         log(f"game screenshot in {out / 'game.png'}")
