@@ -1045,3 +1045,42 @@ Steps:
 Out of scope: placement.rs, graphics.rs logic.
 
 Acceptance (in `client/`): `cargo fmt --check`; `cargo clippy --all-targets -- -D warnings`; `cargo test` (all pass).
+
+## WG6 (tools): Move the game's player to --at before our client runs
+
+Why: our offscreen client draws the character, and measures build reach, from the bridge's `me` position.
+capture.py only teleports the game's player (the mod's `goto`) inside `grab_window`, after `run_client`, so
+ours always sees the save's spawn (about 0,0). With a hand held more than 10 tiles from it, our preview shows
+"too far", unlike the game. (Seen in `pv-pole-*`: the held pole pale, its area light blue.)
+
+Goal: with `--window-grab` or `--hand`, the game's player stands at `--at` before our client starts.
+
+File: `tools/capture/capture.py` only.
+
+Steps:
+1. A function after `view_centre`:
+   ```python
+   def move_player(args) -> dict:
+       """Teleports the game's player to --at (the mod's goto), so our client's character and build reach are
+       where the game's are; exits on an error. The reply (goto_done, with the player's x, y)."""
+       x, y = (float(v) for v in args.at.split(","))
+       reply = request(args, {"t": "goto", "x": x, "y": y, "zoom": args.zoom}, ("goto_done", "shot_error"))
+       if reply["t"] == "shot_error":
+           sys.exit(f"the view failed: {reply.get('error')}")
+       return reply
+   ```
+2. `grab_window`: replace its `x, y = ...` line, the `reply = request(... goto ...)` line and the
+   `shot_error` check with `reply = move_player(args)` (the rest unchanged).
+3. `main`: just before `if not args.game_only:` (the `run_client` call), add:
+   ```python
+   # Our client's character (and so its build reach) is where the bridge says the player is.
+   if args.window_grab or args.hand:
+       move_player(args)
+       time.sleep(0.5)  # the bridge sends the player's position every 2 ticks
+       log(f"the game's player moved to {args.at}")
+   ```
+
+Out of scope: control.lua, the client, harness.py.
+
+Acceptance: `python3 -m py_compile tools/capture/capture.py`; `grep -n "move_player" tools/capture/capture.py`
+shows the definition and two calls; `"t": "goto"` appears once in capture.py.
