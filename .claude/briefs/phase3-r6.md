@@ -597,7 +597,8 @@ Steps:
    ```
 3. sprite_pass.rs `SpritePass`: a field `display_pipeline: wgpu::RenderPipeline`, built in `new` after
    `ghost_pipeline` as `make_pipeline("display overlays", "fs_display", format.remove_srgb_suffix(),
-   wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)`, and stored in the struct. Add, after `draw_ghosts`:
+   wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)`, and added to the `Self { ... }` initialiser at the
+   end of `new`. Add, after `draw_ghosts`:
    ```rust
    /// Draws the prepared display-value overlays in `range` (supply areas) through the frame's non-sRGB view.
    pub(crate) fn draw_display(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, range: Range<u32>) {
@@ -650,6 +651,9 @@ Steps:
    - graphics.rs `a_supply_area_is_a_square_of_twice_the_supply_distance`: the key is
      `(AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 3)`, `sprite.flags & SPRITE_AREA != 0`, and
      `sprite.tint == [1.0, 1.0, 1.0, 0.275]`.
+   - graphics.rs `passes_sort_ground_shadows_placed_ghosts_objects_previews_then_lights` (~2129): add
+     `AREA_PASS` between `SHADOW_PASS` and `PLACED_GHOST_PASS` in its constant checks, key list and
+     expected passes.
    - lib.rs tests: `area_run` over sprites with flags `[0, SPRITE_SHADOW, SPRITE_AREA, SPRITE_AREA, 0]`
      is `Some((2, 4))`; over `[0, SPRITE_SHADOW, 0]` it is None. Use the module's existing `sprite(flags)`
      helper.
