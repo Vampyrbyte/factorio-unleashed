@@ -512,3 +512,37 @@ Acceptance:
 - `tools/capture/capture.py --help` and `tools/capture/harness.py --help` list `--nested`.
 - `tools/capture/look.py --nested` exits with "look.py shows the game on screen; --nested doesn't apply"
   (before starting Factorio).
+
+## WG3 (tools): `--nested` reads gamescope's X display from its log
+
+Why: in the first live `--nested` runs, an X socket and lock left by a killed Xwayland
+(`/tmp/.X11-unix/X3`, `/tmp/.X3-lock`) made the next run fail with "gamescope made no X display".
+gamescope then reuses `:3`, so the before/after socket comparison sees nothing new. gamescope's log
+(which goes to `factorio.out`, rewritten on every start) states the display on a line like
+`[gamescope] [Info]  wlserver: [xwayland/server.c:108] Starting Xwayland on :3` (with ANSI colour
+codes earlier on the line).
+
+Goal: `Factorio.start` takes the nested X display from that log line, and the socket comparison is
+gone.
+
+Files: `tools/capture/capture.py`.
+
+Steps:
+1. Delete `X11_SOCKETS`, `x_displays` and `new_display`. Add, beside `NESTED_SIZE`:
+   `XWAYLAND_DISPLAY = re.compile(r"Starting Xwayland on (:\d+)")`, and before `class Factorio`:
+   `def xwayland_display(log: str) -> str | None:` the group of the first `XWAYLAND_DISPLAY` match in
+   `log`, or None.
+2. `Factorio.start`: drop `before = x_displays()`. In the nested wait loop, replace
+   `self.display = new_display(before, x_displays())` with `self.display = xwayland_display(self.text())`.
+   Everything else in the loop (the `poll()` check, the timeout, `self.stop()` and the
+   "gamescope made no X display" exit) stays.
+
+Out of scope: everything else, including running gamescope.
+
+Acceptance:
+- `python3 -m py_compile tools/capture/capture.py`; `grep -c "x_displays\|new_display\|X11_SOCKETS" tools/capture/capture.py` prints 0.
+- `cd tools/capture && python3 -I -c` with `import sys; sys.path.insert(0, "."); import capture as c` and:
+  - `c.xwayland_display("x\n[gamescope] [\x1b[0;34mInfo\x1b[0m]  \x1b[0;37mwlserver:\x1b[0m [xwayland/server.c:108] Starting Xwayland on :3\ny\n") == ":3"`
+  - `c.xwayland_display("Starting Xwayland on :12\n") == ":12"`
+  - `c.xwayland_display("no display here\n") is None`
+  - `c.pointer_pixel("0,0", "0,0", 1) == (960, 540)` (unchanged)
