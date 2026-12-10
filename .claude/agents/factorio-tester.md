@@ -54,9 +54,14 @@ If something needs fixing, describe it and leave the fix to the caller.
   - `--window-grab`: also saves `window.png`, a grab of the capture Factorio's own window (read
     from XWayland with ImageMagick's `import`; no focus change, never the desktop). It shows the
     player's view at `--at`/`--zoom` at 1:1 pixels (32 × zoom px per tile, 1920x1080), with the GUI
-    hidden and `--hand` held, so cursor overlays show. The character stands at the centre. The
-    mouse pointer isn't moved, so a held item's building preview may be missing or misplaced.
-    Not with `--burst`.
+    hidden and `--hand` held. The character stands at the centre. Not with `--burst`.
+    The game draws cursor overlays (supply areas, the held item's preview) only with its pointer
+    over the window, so use it with `--nested`.
+  - `--nested` (capture.py and harness.py): runs the capture Factorio hidden in a headless
+    gamescope on its own X display (nothing on the user's desktop, no `--output` check). With
+    `--window-grab` the game's pointer is moved to the `--cursor` tile first. The log's "up hidden"
+    line gives the process group; with `--keep-open`, stop it with `kill -INT -- -<group>`.
+    gamescope inherits the capture lock's file descriptor, so the lock stays held until it exits.
 - **Re-score two images:** `tools/capture/diff.py game.png ours.png [--out DIR]`.
 - **Metrics:** MAE (lower is better), the % of pixels off by more than 8 and more than 32
   levels (lower is better), PSNR in dB (higher is better).
