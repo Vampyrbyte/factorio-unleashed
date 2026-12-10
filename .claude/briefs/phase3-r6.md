@@ -809,3 +809,43 @@ Acceptance:
   im.save(d / "mark.png")
   assert c.find_mark(d / "mark.png") == (45, 25)
   ```
+
+## PS4 (tools): A `preview` capture scene for held-item previews over belts
+
+Why: measuring the game's held-item preview needs belts laid for specific cases, and no scene has
+them: two north belts side by side (a splitter held over both), lone north belts (the same belt held
+in the same orientation, an underground held over a belt), an east belt (an inserter held over a belt),
+and ghost belts for the same cases. Held items face north.
+
+Goal: `capture.py --scene preview` paints this scene, on grass, centred on X,Y = (cx, cy) (whole tiles):
+
+| What | Position(s) | Direction |
+|---|---|---|
+| real transport-belt, lone | (cx+0.5, cy+0.5) | north |
+| two real transport-belts side by side | (cx+4.5, cy+0.5), (cx+5.5, cy+0.5) | north |
+| real transport-belt, lone | (cx+8.5, cy+0.5) | north |
+| real transport-belt, lone | (cx+11.5, cy+0.5) | east |
+| ghost transport-belt, lone | (cx+0.5, cy+3.5) | north |
+| two ghost transport-belts side by side | (cx+4.5, cy+3.5), (cx+5.5, cy+3.5) | north |
+
+Files: `tools/capture/unleashed-capture/control.lua`, `tools/capture/capture.py`.
+
+Steps:
+1. control.lua: a `preview_scene(msg, surface)` after `pipe_ends_scene`, written like it:
+   - `cx, cy` as there; `area = { { cx - 2, cy - 4 }, { cx + 14, cy + 6 } }`. Destroy the non-character
+     entities in it, destroy the decoratives, and set every tile in x `cx - 2 .. cx + 14`, y `cy - 4 .. cy + 6`
+     to `grass-1` (same `set_tiles` call).
+   - Create the entities in the table above with `force = "player"`: real ones as
+     `{ name = "transport-belt", position = {x, y}, direction = D, force = "player" }`, ghosts as
+     `{ name = "entity-ghost", inner_name = "transport-belt", position = {x, y}, direction = D, force = "player" }`.
+     Count `placed`, and add "transport-belt" to `failed` for each nil result.
+   - Return `{ t = "scene_done", id = msg.id, placed = placed, failed = failed }`.
+   - A comment above it: what each spot is for (the four cases above, and the ghost row).
+   - In `scene`'s dispatcher, beside `pipe-ends`: `if msg.name == "preview" then return preview_scene(msg, surface) end`.
+   - The header comment's scene list gets: `-- "preview" belts for held-item previews: a lone north belt, two north belts side by side, another lone north belt, an east belt, and north ghost belts (lone and a pair).`
+2. capture.py: add `"preview"` to the `--scene` choices list (after `"pipe-ends"`).
+
+Out of scope: cases.json and harness (no baseline for this scene); running Factorio.
+
+Acceptance: `luac -p tools/capture/unleashed-capture/control.lua`; `python3 -m py_compile tools/capture/capture.py`;
+`tools/capture/capture.py --help` lists `preview` among the scenes.
