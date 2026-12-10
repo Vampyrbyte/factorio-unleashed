@@ -215,6 +215,22 @@ def move_player(args) -> dict:
     return reply
 
 
+def gone(pid: int, wait: float) -> bool:
+    """Whether process pid has exited (or is a zombie) within wait seconds."""
+    deadline = time.time() + wait
+    while True:
+        try:
+            os.kill(pid, 0)
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except (ProcessLookupError, FileNotFoundError):
+            return True
+        if state == "Z":
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
 class Factorio:
     def __init__(self, args, save):
         self.args = args
@@ -279,10 +295,18 @@ class Factorio:
 
     def stop(self):
         if self.args.nested and self.proc:
+            # Factorio first, alone, while its X display is still up: a signal to the whole group takes Xwayland
+            # away under it and signals it twice, and it crashes on the way out (a core dump each time).
+            if self.factorio_pid and self.proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(self.factorio_pid, signal.SIGINT)
+                if not gone(self.factorio_pid, 15):
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(self.factorio_pid, signal.SIGKILL)
             # The whole group (gamescope, its Xwayland, Factorio), even once gamescope itself has exited.
             if self.proc.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
-                    os.killpg(self.proc.pid, signal.SIGINT)
+                    os.killpg(self.proc.pid, signal.SIGTERM)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     self.proc.wait(15)
             deadline = time.time() + 5
@@ -321,7 +345,7 @@ def launch(args, save):
         except BaseException:
             game.stop()
             raise
-        log(f"Factorio is up hidden in gamescope on {game.display} (pid {game.factorio_pid}, process group {game.proc.pid}; stop it with kill -INT -- -{game.proc.pid}), Lua UDP port {args.port}")
+        log(f"Factorio is up hidden in gamescope on {game.display} (pid {game.factorio_pid}, process group {game.proc.pid}; stop it with kill -INT {game.factorio_pid}, then kill -TERM -- -{game.proc.pid}), Lua UDP port {args.port}")
         return game
     game = Factorio(args, save)
     index_file = INSTANCE / "display-index"
