@@ -521,7 +521,8 @@ impl SpritePass {
         self.draw_with(&self.ghost_pipeline, pass, camera, range);
     }
 
-    /// Draws the prepared display-value overlays in `range` (supply areas) through the frame's non-sRGB view.
+    /// Draws the prepared sprites in `range` blended in display values, through the frame's non-sRGB view: the
+    /// supply areas ([`SPRITE_AREA`]) and the out-of-reach preview ([`SPRITE_DISPLAY`]).
     pub(crate) fn draw_display(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, range: Range<u32>) {
         self.draw_with(&self.display_pipeline, pass, camera, range);
     }
