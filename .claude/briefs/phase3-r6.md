@@ -849,3 +849,199 @@ Out of scope: cases.json and harness (no baseline for this scene); running Facto
 
 Acceptance: `luac -p tools/capture/unleashed-capture/control.lua`; `python3 -m py_compile tools/capture/capture.py`;
 `tools/capture/capture.py --help` lists `preview` among the scenes.
+
+## Held-item preview fixes (PV1, PV2 in parallel; PV3 after both merge)
+
+Measured in the game window (captures `p-*`, crops `~/.cache/factorio-unleashed/grab/r4/`, `preview` scene):
+- A held splitter over two north belts is green (it replaces them); ours is red.
+- A held belt over the same belt facing the same way is red, with NO collision mark; ours draws the mark.
+- A held belt over a ghost belt, or a splitter over two ghost belts, is drawn opaque over the ghosts (they are
+  hidden), with the `not_allowed` cursor box (orange-red corners) round each ghost. Ours draws the preview's belt
+  parts under the placed ghosts (they keep the ground pass 0), and no box.
+- The held pole's own supply area is the radius picture times the preview tint (buildable green) at about 0.8
+  alpha (fit from two grounds: (55,94,84) on (181,138,74); (48,90,91) over a placed pole's area).
+
+## PV1 (client): Fast-replace by footprint; an identical entity blocks unmarked; the ghosts under a build
+
+Goal: in `client/crates/app/src/placement.rs` only:
+1. An entity of the same fast-replace group whose collision box lies inside ours is replaced (a splitter over
+   two belts), not only one with the same footprint at the same spot.
+2. The same entity facing the same way at the spot still blocks (`check` gives `Blocked`), but adds no tiles
+   to `blocked_tiles` (the game shows red with no mark).
+3. A new `pub fn ghosts_under` lists the ghosts a build would remove.
+
+Steps:
+1. Replace `replaces` with:
+   ```rust
+   /// Whether `proto` (its box `ours`) fast-replaces `other` (its box `theirs`): the same fast-replace group,
+   /// and `theirs` lies inside `ours` (1/256 tile slack), as a splitter covers the belts it replaces.
+   fn replaces(proto: &BuildProto, ours: &Rect, other: &BuildProto, theirs: &Rect) -> bool {
+       const SLACK: f64 = 1.0 / 256.0;
+       proto.fast_replace.is_some()
+           && proto.fast_replace == other.fast_replace
+           && theirs.min[0] >= ours.min[0] - SLACK
+           && theirs.min[1] >= ours.min[1] - SLACK
+           && theirs.max[0] <= ours.max[0] + SLACK
+           && theirs.max[1] <= ours.max[1] + SLACK
+   }
+   ```
+2. `entity_obstacles` and `obstacles` return `Vec<(Rect, bool)>`: the box, and whether it is marked. In
+   `entity_obstacles`, after the `!b.overlaps(ours)` skip, replace the `at_spot` block with:
+   ```rust
+   let at_spot = e.x == exact[0] && e.y == exact[1];
+   // The same entity facing another way at the spot would turn it, so it is replaced; anything of our
+   // fast-replace group inside our box is replaced. The same entity facing the same way changes nothing:
+   // it blocks, unmarked, as the game shows it red with no collision mark.
+   if same && at_spot && e.dir != dir {
+       continue;
+   }
+   if !same && replaces(proto, ours, theirs, &b) {
+       continue;
+   }
+   out.push((b, !(same && at_spot && e.dir == dir)));
+   ```
+   The `pos`/`dir` parameters stay. In `obstacles`, the character's box is pushed as `(b, true)`. Update the doc
+   comments of `entity_obstacles`/`obstacles` (the "exactly at our spot ... fast-replaced" sentence) to say this.
+3. `check`: `obstacles(...).is_empty()` is unchanged in meaning (it still counts unmarked ones).
+   `blocked_tiles`: `for (b, marked) in obstacles(...) { if !marked { continue; } tiles.extend(...) }`. Its doc
+   comment adds: "An identical entity at the spot blocks but marks no tile."
+4. Add after `blocked_tiles`:
+   ```rust
+   /// The ghosts a build of `proto` (named `name`) at `pos` facing `dir` would remove: those whose box (their
+   /// inner entity's, turned and placed) overlaps ours and whose masks collide with ours (`masks_collide`),
+   /// from the chunks round our box. Ghosts the data doesn't know are skipped.
+   pub fn ghosts_under<'w>(
+       world: &'w World,
+       db: &BuildDb,
+       name: &str,
+       proto: &BuildProto,
+       pos: [f64; 2],
+       dir: u8,
+   ) -> Vec<&'w Entity>
+   ```
+   Body: the chunk loop of `entity_obstacles` (same `lo`/`hi`), taking only entities with
+   `let Some(inner) = e.ghost`; `eproto = world.entity_protos.get(&inner)`; `theirs = db.entities.get(&eproto.name)`;
+   `same = eproto.name == name`; skip unless `masks_collide(proto, theirs, same)`; push `e` when
+   `placed_box(theirs.collision_box, e.dir, [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE]).overlaps(&ours)`
+   with `ours = placed_box(proto.collision_box, dir, pos)`. `Entity` is the type of `chunk.entities`' items
+   (import it if it isn't already).
+5. Tests (in the existing `tests` module):
+   - In `an_identical_belt_at_the_spot_blocks_it_but_one_facing_another_way_does_not`: change the comment to
+     "...the spot is blocked, but not marked (the game shows it red with no mark)" and the assertion to
+     `assert!(blocked_tiles(&w, &db, "belt", belt, [5.5, 5.5], 4, None).is_empty());`.
+   - New `a_wide_entity_replaces_the_belts_of_its_group_inside_it`: `edge_fixtures`; set
+     `db.entities.get_mut("wide").unwrap().fast_replace = Some("belt".into())`; place belts (id 21) at
+     (14.5, 15.5) and (15.5, 15.5) facing 0; `at(&w, &db, "wide", [15.0, 15.5])` is `Buildable`. Then
+     a fresh world/db the same way with a belt at (14.5, 15.5) and a chest (id 20) at (15.5, 15.5): `Blocked`.
+     Then a fresh pair (with the same `fast_replace = Some("belt")` on "wide") with a "wide" (id 32) placed at (15.0, 15.5) facing 0: `at(&w, &db, "belt", [14.5, 15.5])`
+     is `Blocked` (the wide is not inside the belt).
+   - New `ghosts_under_lists_the_ghosts_our_box_overlaps`: a ghost chest (entity id 27, `ghost = Some(20)`) at
+     (5.5, 5.5) and another at (8.5, 5.5); a real chest (id 20) at (6.5, 5.5).
+     `ghosts_under(&w, &db, "chest", &db.entities["chest"], [5.5, 5.5], 0)` has length 1 with `x == 5 * 256 + 128`;
+     at [7.5, 5.5] it is empty.
+
+Out of scope: game.rs, graphics.rs, drawing.
+
+Acceptance (in `client/`): `cargo fmt --check`; `cargo clippy --all-targets -- -D warnings`; `cargo test -p unleashed placement`
+(all pass, including the existing `fast_replace_needs_the_same_turned_footprint` and `belts_replace_belts_at_the_same_spot`).
+
+## PV2 (client): Previews' ground pieces over the placed ghosts; the not_allowed box; a held pole's area tint
+
+Goal: in `client/crates/app/src/graphics.rs` and `client/crates/assets/src/lib.rs` (plus one call in game.rs):
+1. A build preview's ground-pass sprites (its belt pieces, a splitter's or underground's belt, caps) move to the
+   object pass, so they draw over the placed ghosts and the real belts, under the rest of the preview.
+2. A `BoxKind::NotAllowed` cursor box (`cursor_box.not_allowed`, orange-red).
+3. `place_supply_area` takes the held preview's tint for the held pole's own area.
+
+Steps:
+1. `tint_placed`: in the loop, inside the existing `if let Some(layer) = layer { ... }`, after `key.1 = layer;` add:
+   ```rust
+   // A preview's ground pieces (belts) go to the object pass, first on its layer: over the placed
+   // ghosts and the real belts, under the rest of the preview (and over its collision marks).
+   if key.0 == 0 {
+       key.0 = OBJECT_PASS;
+       key.2 = i64::MIN + 2;
+   }
+   ```
+   Extend `tint_placed`'s doc comment with that sentence. (`ghost_placed` then overrides the pass for ghost
+   previews and placed ghosts, as now.)
+2. `place_under_cap`: change `tint_placed(out, first, tint, None);` to
+   `tint_placed(out, first, tint, preview.then_some(RenderLayer::AirObject));`.
+3. `BoxKind`: add `NotAllowed` (doc: "the orange-red one round the ghosts a build would remove"); update the enum's
+   doc comment. In `place_cursor_box_kind`'s match: `BoxKind::NotAllowed => db.cursor_not_allowed.as_ref(),`.
+   assets/src/lib.rs: field `pub cursor_not_allowed: Option<cursor::CursorBox>,` after `cursor_pair`, doc
+   "The orange-red cursor box, round the ghosts a held build would remove."; in `from_dump` after the
+   `cursor_pair` line: `db.cursor_not_allowed = cursor::CursorBox::from_dump_kind(dump, "not_allowed");`.
+4. Supply areas: add `/// A held pole's own supply area's alpha: measured in the game window (fit from two grounds).`
+   `const HELD_AREA_ALPHA: f32 = 0.8;` after `SUPPLY_AREA_ALPHA`. `place_supply_area` gets a parameter
+   `held: Option<[f32; 4]>` after `supply`. Tint:
+   ```rust
+   let tint = match held {
+       // The held pole's own area: in the preview's tint, stronger.
+       Some(t) => [layer.tint[0] * t[0], layer.tint[1] * t[1], layer.tint[2] * t[2], layer.tint[3] * HELD_AREA_ALPHA],
+       None => [layer.tint[0], layer.tint[1], layer.tint[2], layer.tint[3] * SUPPLY_AREA_ALPHA],
+   };
+   ```
+   Update its doc comment. game.rs:1783's call passes `None` after `*supply` (PV3 changes it).
+5. Tests in graphics.rs:
+   - `tint_placed_drops_shadows_lights_and_glow_and_tints_the_rest`: the keys asserted for the kept sprites
+     after `tint_placed(..., Some(RenderLayer::AirObject))` become `(OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 2, <x>, 0)`
+     (they were pass 0); the sprite before `start` keeps its key. Say why in a comment.
+   - Add to the same test or a new one: a sprite with key `(OBJECT_PASS, RenderLayer::Object, 7, 3, 1)` through
+     `tint_placed(..., Some(RenderLayer::AirObject))` gets `(OBJECT_PASS, RenderLayer::AirObject, 7, 3, 1)`, and a
+     pass-0 sprite through `tint_placed(..., None)` keeps pass 0 and its y.
+   - The supply area test: existing call gets `None`; add `let mut held = Vec::new();` and `g.place_supply_area("pole", [4.5, 4.5], 2.5, Some([0.4, 1.0, 0.4, 1.0]), 4, &mut held)`
+     → one sprite with tint `[0.4, 1.0, 0.4, 0.8]`.
+
+Out of scope: placement.rs, the rest of game.rs, the renderer, the shaders.
+
+Acceptance (in `client/`): `cargo fmt --check`; `cargo clippy --all-targets -- -D warnings`; `cargo test` (all pass).
+
+## PV3 (client): Boxes round the ghosts under a build; the held pole's area in the preview's tint
+
+Starts from phase3 with PV1 and PV2 merged.
+
+Goal: in `client/crates/app/src/game.rs` (and `highlight.rs`'s `selection` made `pub(crate)`):
+1. While a real-build preview (not a ghost or out-of-reach look) is shown, each ghost it would remove
+   (`placement::ghosts_under`) gets a `BoxKind::NotAllowed` cursor box round its selection box.
+2. The held pole's own supply area is drawn with `held = Some(look.tint)`.
+
+Steps:
+1. highlight.rs: `fn selection` → `pub(crate) fn selection` (no other change).
+2. game.rs, supply areas: the `areas` vec (~line 1118) becomes `Vec<(&str, [f64; 2], f64, bool)>`, the bool
+   true only for the preview's own area (the push inside `if let Some(p) = hand ...`); the other push gets
+   `false`. In `scene` before the graphics loop draws them (~1781), work out
+   `let held_tint = match (&self.preview, tints) { (Some(p), Some(t)) => Some(preview_look(p.verdict, p.ghost, &t).tint), _ => None };`
+   (`PreviewTints` is `Copy`) and pass `if *held { held_tint } else { None }` to `place_supply_area`. Update the
+   comment there.
+3. game.rs, boxes: before `if let Some(g) = self.graphics.as_mut()` (~1777), where `self.world` and the build
+   database can be borrowed, work out the boxes:
+   ```rust
+   // The ghosts a real build at the preview's spot would remove: each gets the not-allowed box, as the game shows.
+   let ghost_boxes: Vec<[f64; 4]> = match (&self.preview, building_of(self.graphics.as_ref())) {
+       (Some(p), Some(db)) if !p.ghost && p.verdict != Verdict::TooFar => db
+           .entities
+           .get(&p.entity)
+           .map(|proto| {
+               placement::ghosts_under(&self.world, db, &p.entity, proto, p.pos, p.dir)
+                   .into_iter()
+                   .filter_map(|e| {
+                       let inner = self.world.entity_protos.get(&e.ghost?)?;
+                       Some(highlight::selection(e, inner))
+                   })
+                   .collect()
+           })
+           .unwrap_or_default(),
+       _ => Vec::new(),
+   };
+   ```
+   Adjust the paths and imports (`placement`, `Verdict`, `building_of`) to what game.rs already uses; if
+   `building_of` returns something other than `&BuildDb`, take the `BuildDb` from it as line 1285 does.
+4. Inside the preview block, after the inserter marks: 
+   `for (i, b) in ghost_boxes.iter().enumerate() { g.place_cursor_box_kind(BoxKind::NotAllowed, *b, 40 + 4 * i as u16, &mut self.sorted); }`
+   with the comment "Round each ghost the build would remove, the game's not-allowed box."
+5. Tests: none (game.rs has no helper building a `Game` with a preview; the capture checks it).
+
+Out of scope: placement.rs, graphics.rs logic.
+
+Acceptance (in `client/`): `cargo fmt --check`; `cargo clippy --all-targets -- -D warnings`; `cargo test` (all pass).
