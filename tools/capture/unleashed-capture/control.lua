@@ -28,7 +28,7 @@
 -- Moving the player, for a person to look at a view (look.py):
 --   {"t":"goto", "id":N, "x":X, "y":Y, "zoom":Z}
 -- teleports the first player's character to X,Y and sets their zoom; the reply is
--- {"t":"goto_done", "id":N}.
+-- {"t":"goto_done", "id":N, "x":X, "y":Y}, where X,Y is where the player stands after the teleport.
 --
 -- The time of day, only when asked (for night shots, so lamps light as they would then):
 --   {"t":"daytime", "id":N, "daytime":D}
@@ -1007,7 +1007,8 @@ local function goto_view(msg)
   end
   player.teleport({ tonumber(msg.x) or 0, tonumber(msg.y) or 0 })
   player.zoom = tonumber(msg.zoom) or 1
-  return { t = "goto_done", id = msg.id }
+  -- Where the player really stands, which can differ a little from X,Y.
+  return { t = "goto_done", id = msg.id, x = player.position.x, y = player.position.y }
 end
 
 -- {"t":"hold","hand":ITEM}: one ITEM in player 1's cursor, kept there (no "hand": cursor cleared).

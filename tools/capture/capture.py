@@ -198,6 +198,13 @@ def pointer_pixel(at: str, cursor: str, zoom: float) -> tuple[int, int]:
     return (round(NESTED_SIZE[0] / 2 + (cx - ax) * 32 * zoom), round(NESTED_SIZE[1] / 2 + (cy - ay) * 32 * zoom))
 
 
+def view_centre(reply: dict, at: str) -> str:
+    """Where the game window is centred: the player's position from a goto reply ("X,Y"), else `at`."""
+    if "x" in reply and "y" in reply:
+        return f"{reply['x']},{reply['y']}"
+    return at
+
+
 class Factorio:
     def __init__(self, args, save):
         self.args = args
@@ -509,6 +516,11 @@ def grab_window(args, out: Path) -> dict:
     reply = request(args, {"t": "goto", "x": x, "y": y, "zoom": args.zoom}, ("goto_done", "shot_error"))
     if reply["t"] == "shot_error":
         sys.exit(f"the view failed: {reply.get('error')}")
+    centre = view_centre(reply, args.at)
+    cx, cy = (float(v) for v in centre.split(","))
+    ax, ay = (float(v) for v in args.at.split(","))
+    if abs(cx - ax) > 0.01 or abs(cy - ay) > 0.01:
+        log(f"the player stands at {centre}, not {args.at}: the window is centred there")
     reply = request(args, {"t": "gui", "show": False}, ("gui_done", "shot_error"))
     if reply["t"] == "shot_error":
         sys.exit(f"hiding the GUI failed: {reply.get('error')}")
@@ -520,7 +532,7 @@ def grab_window(args, out: Path) -> dict:
             sys.exit(f"holding {args.hand} failed: {reply.get('error')}")
     if args.nested:
         # The first move makes sure the pointer moves, the second lands it on the cursor tile.
-        px, py = pointer_pixel(args.at, args.cursor or args.at, args.zoom)
+        px, py = pointer_pixel(centre, args.cursor or args.at, args.zoom)
         for x in (px + 1, px):
             r = subprocess.run(["xte", f"mousemove {x} {py}"], env=x_env(args.x_display), capture_output=True,
                                text=True, timeout=10)
@@ -545,7 +557,8 @@ def grab_window(args, out: Path) -> dict:
         request(args, {"t": "hold"}, ("hold_done", "shot_error"))
     size = png_size(target.read_bytes())
     log(f"window grab {wid} {size[0]}x{size[1]} in {target}")
-    return {"path": "window.png", "window": wid, "size": list(size), "pointer": pointer}
+    view = [float(v) for v in centre.split(",")]
+    return {"path": "window.png", "window": wid, "size": list(size), "pointer": pointer, "view_centre": view}
 
 
 def main():
