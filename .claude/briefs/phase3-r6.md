@@ -408,3 +408,107 @@ Acceptance:
   - `c.png_size(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (1920).to_bytes(4, "big") + (1080).to_bytes(4, "big")) == (1920, 1080)`
 - `tools/capture/capture.py --help` lists `--window-grab`; `tools/capture/capture.py --game-only --burst 2 --window-grab`
   exits with "--window-grab doesn't go with --burst" (before starting Factorio).
+
+## WG2 (tools): A hidden capture Factorio, with the pointer moved for window grabs (`--nested`)
+
+Why: WG1's grab showed that the game draws no supply areas and no held-item preview unless the pointer
+is over its window (captures/pole-b, pole-c), and on Wayland a script can't move the real pointer. The
+user chose a hidden nested session (2026-12-10). A probe proved it works:
+`gamescope --backend headless -W 1920 -H 1080 -w 1920 -h 1080 -- <factorio command>` with
+`SDL_VIDEO_DRIVER=x11` made a new X display (a new socket `/tmp/.X11-unix/X3`, so `:3`). There
+`DISPLAY=:3 xwininfo -root -tree` listed `0x400037 "Factorio 2.1.25" ... 1920x1080+0+0`,
+`DISPLAY=:3 import -window 0x400037 a.png` grabbed it, and `DISPLAY=:3 xte 'mousemove 1277 1052'`
+moved the game's pointer (it highlighted a shortcut button). Nothing appeared on the user's desktop.
+`kill -INT` of Factorio's pid made both Factorio and gamescope exit.
+
+Goal: a session option `--nested` runs the capture Factorio hidden in a headless gamescope instead of
+on `--output`. With `--nested`, `--window-grab` grabs on that display and first moves the pointer to the
+`--cursor` tile (default `--at`).
+
+Context: `tools/capture/capture.py`: the docstring's last two sentences ~29-30, `add_session_args` ~65,
+`Factorio` ~175-227 (`start`, `stop`), `launch` ~229, `session` ~256 (`args.factorio_pid`),
+`find_window` ~405, `grab_window` ~416. `tools/capture/look.py` `parse_args` ~36-44. harness.py takes
+the option through `add_session_args` and needs no change.
+
+Files: `tools/capture/capture.py`, `tools/capture/look.py`.
+
+Steps:
+1. capture.py, module level after `NET_WM_PID`:
+   ```python
+   NESTED_SIZE = (1920, 1080)  # the hidden game's window, in pixels
+   X11_SOCKETS = Path("/tmp/.X11-unix")
+   ```
+   and these functions before `class Factorio`:
+   - `def x_displays() -> set[str]:` the names in `X11_SOCKETS` that match `X\d+` exactly (e.g.
+     `{"X0", "X1"}`); an empty set if the folder doesn't exist.
+   - `def new_display(before: set[str], after: set[str]) -> str | None:` among the names in `after`
+     but not in `before`, the one with the lowest number, as `":N"`; None if there is none.
+   - `def x_env(display: str | None) -> dict | None:` `dict(os.environ, DISPLAY=display)` when
+     `display` is given, else None (subprocess then uses the normal environment).
+   - `def pointer_pixel(at: str, cursor: str, zoom: float) -> tuple[int, int]:` the window pixel of
+     tile `cursor` when the view is centred on `at` (both `"X,Y"`):
+     `(round(NESTED_SIZE[0] / 2 + (cx - ax) * 32 * zoom), round(NESTED_SIZE[1] / 2 + (cy - ay) * 32 * zoom))`.
+2. `add_session_args`: `--nested` (`action="store_true"`, help: "run Factorio hidden in a headless
+   gamescope (1920x1080, nothing on the desktop) instead of on --output; --window-grab then also moves
+   the game's pointer to --cursor. Needs gamescope, xwininfo and xprop").
+3. `Factorio.__init__`: also `self.display = None` and `self.factorio_pid = None`.
+   `Factorio.start(display_index)`: build the Factorio command as now into `cmd`. If `self.args.nested`:
+   `before = x_displays()`, and `cmd = ["gamescope", "--backend", "headless", "-W", "1920", "-H", "1080",
+   "-w", "1920", "-h", "1080", "--", *cmd]` (strings from `NESTED_SIZE`). Popen it as now (same env, same
+   log file), plus `start_new_session=True` when nested, so gamescope, its Xwayland and Factorio share
+   one process group whose id is `self.proc.pid`. Then, if nested, poll every 0.2 s up to
+   `self.args.timeout` s for `new_display(before, x_displays())`. Store it in `self.display`. In each
+   pass, if `self.proc.poll() is not None`: `sys.exit("gamescope exited:\n" + self.text()[-3000:])`. If
+   no display appears in time: `self.stop()` and `sys.exit("gamescope made no X display")`.
+4. `Factorio.stop()`: if `self.args.nested` and `self.proc` is still running: `os.killpg(self.proc.pid,
+   signal.SIGINT)`, then `self.proc.wait(15)`. On `subprocess.TimeoutExpired`: `os.killpg(self.proc.pid,
+   signal.SIGKILL)`, then `self.proc.wait()`. Ignore `ProcessLookupError` from either `killpg`. The
+   whole group gets the signal, including Factorio and Xwayland. Otherwise do what it does now.
+5. `find_window(pid: int | None, display: str | None = None) -> str`: run `xwininfo` and `xprop` with
+   `env=x_env(display)`. When `pid` is None, return the first Factorio window. Keep the `sys.exit`
+   message as is. Add `def xprop_pid(wid: str, display: str | None = None) -> int | None:` (the `xprop
+   -id WID _NET_WM_PID` run and `window_pid` of its output) and use it inside `find_window`.
+6. `launch(args, save)`: at the top, if `args.nested`:
+   - `missing = [t for t in ("gamescope", "xwininfo", "xprop") if not shutil.which(t)]`. If any:
+     `sys.exit("--nested needs gamescope, xwininfo and xprop; missing: " + ", ".join(missing))`.
+   - `game = Factorio(args, save)`. Then, in `try:` ... `except BaseException: game.stop(); raise`
+     (so a failure, `SystemExit` included, never leaves the hidden game running):
+     - `game.start(1)`;
+     - `game.wait_for(r"Lua UDP socket listening on port", "the Lua UDP port")`;
+     - `game.factorio_pid = xprop_pid(find_window(None, game.display), game.display)`;
+     - if `game.factorio_pid is None`: `sys.exit("couldn't read the hidden Factorio window's pid")`.
+   - After the try: `log(f"Factorio is up hidden in gamescope on {game.display} (pid {game.factorio_pid}), Lua UDP port {args.port}")`,
+     then `return game`.
+   The rest of `launch` (display index, restarts) stays for the normal case.
+7. `session`: `args.factorio_pid = game.factorio_pid or game.proc.pid` and `args.x_display = game.display`.
+8. `grab_window`:
+   - The tool list is `("xwininfo", "xprop", "import")`, plus `"xte"` when `args.nested`. The message
+     is "--window-grab needs " + those names joined with ", " + "; missing: " + the missing ones.
+   - Just before `time.sleep(1.5)`: if `args.nested`, `px, py = pointer_pixel(args.at, args.cursor or
+     args.at, args.zoom)`. Run `["xte", f"mousemove {px + 1} {py}"]` and then `["xte", f"mousemove {px} {py}"]`
+     (`env=x_env(args.x_display)`, capture_output, timeout 10; the first move makes sure the pointer
+     moves). Set `pointer = [px, py]`. Otherwise set `pointer = None` and
+     `log("no --nested: the pointer isn't moved, so the game may draw no cursor overlays")`.
+   - `find_window(args.factorio_pid, args.x_display)`. Run `import` with `env=x_env(args.x_display)`.
+   - The returned dict gets `"pointer": pointer`.
+9. look.py `parse_args`: after `ap.parse_args()`, if `args.nested`:
+   `ap.error("look.py shows the game on screen; --nested doesn't apply")`. Otherwise return the args as now.
+10. capture.py docstring: after the "Factorio is started on X11 ..." sentence add: "With --nested it
+    runs hidden in a headless gamescope instead (its own X display), and --window-grab points the
+    game's pointer at --cursor."
+
+Out of scope: running Factorio (a factorio-tester checks it live after the merge); harness.py and
+cases.json; hiding the character; making --nested the default.
+
+Acceptance:
+- `python3 -m py_compile tools/capture/capture.py tools/capture/look.py`.
+- `cd tools/capture && python3 -I -c` with `import sys; sys.path.insert(0, "."); import capture as c` and:
+  - `c.new_display({"X0", "X1", "X2"}, {"X0", "X1", "X2", "X3"}) == ":3"`
+  - `c.new_display({"X0"}, {"X0"}) is None`
+  - `c.new_display({"X0"}, {"X0", "X10", "X4"}) == ":4"`
+  - `c.pointer_pixel("0,0", "0,0", 1) == (960, 540)`
+  - `c.pointer_pixel("10,-5", "12.5,-4", 0.5) == (1000, 556)`
+  - `c.x_env(None) is None and c.x_env(":3")["DISPLAY"] == ":3"`
+- `tools/capture/capture.py --help` and `tools/capture/harness.py --help` list `--nested`.
+- `tools/capture/look.py --nested` exits with "look.py shows the game on screen; --nested doesn't apply"
+  (before starting Factorio).
