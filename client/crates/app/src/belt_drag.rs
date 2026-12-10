@@ -69,6 +69,10 @@ pub struct BeltDrag {
     /// Whether the head belt was built as a ghost (the bridge's state of it, as the drag last built it).
     head_ghost: bool,
     entrance: Option<[i64; 2]>,
+    /// The far end of the line behind the start, where a backwards drag goes on from.
+    tail: [i64; 2],
+    /// Whether the tail is an underground entrance (an exit can't go on one).
+    tail_entrance: bool,
 }
 
 impl BeltDrag {
@@ -82,6 +86,8 @@ impl BeltDrag {
             belts_left: None,
             head_ghost: false,
             entrance: None,
+            tail: tile,
+            tail_entrance: false,
         }
     }
 
@@ -125,7 +131,7 @@ impl BeltDrag {
         let k = (cursor[0] - self.head[0]) * step[0] + (cursor[1] - self.head[1]) * step[1];
         let mut out = Vec::new();
         if k <= 0 {
-            return out;
+            return self.advance_back(cursor, spot, under);
         }
         if self.budget.is_none() {
             self.budget = under.map(|u| u.have);
@@ -209,6 +215,71 @@ impl BeltDrag {
         self.head = tile(last);
         self.head_exit = exit_head;
         self.entrance = entrance;
+        out
+    }
+
+    /// The builds for a cursor behind the start: the mirror of `advance` from the tail, along the
+    /// opposite step. The belts still face the drag's own direction; an obstacle is crossed with the
+    /// far (upstream) underground as the entrance and the one by the tail as the exit.
+    fn advance_back(&mut self, cursor: [i64; 2], spot: impl Fn([i64; 2]) -> Spot, under: Option<Under>) -> Vec<Step> {
+        let back = STEP[((self.dir + 2) % 4) as usize];
+        let kb = (cursor[0] - self.tail[0]) * back[0] + (cursor[1] - self.tail[1]) * back[1];
+        let mut out = Vec::new();
+        if kb <= 0 {
+            return out;
+        }
+        if self.budget.is_none() {
+            self.budget = under.map(|u| u.have);
+        }
+        let tail0 = self.tail;
+        let dir = self.dir;
+        let tile = |j: i64| [tail0[0] + j * back[0], tail0[1] + j * back[1]];
+        let mut tail_entrance = self.tail_entrance;
+        let mut last = 0;
+        let mut j = 1;
+        while j <= kb {
+            match spot(tile(j)) {
+                Spot::Same => {
+                    tail_entrance = false;
+                    last = j;
+                    j += 1;
+                }
+                Spot::Free => {
+                    match self.belts_left {
+                        Some(0) => break,
+                        Some(n) => self.belts_left = Some(n - 1),
+                        None => {}
+                    }
+                    out.push(Step::Belt { tile: tile(j), dir });
+                    tail_entrance = false;
+                    last = j;
+                    j += 1;
+                }
+                Spot::TooFar => break,
+                Spot::Blocked => {
+                    let left = self.budget.unwrap_or(0);
+                    let reach = under.filter(|_| left >= 2 && !tail_entrance).map(|u| u.max_distance as i64);
+                    let far = reach.and_then(|r| (j + 1..=last + r).find(|&e| spot(tile(e)) == Spot::Free));
+                    match far {
+                        Some(e) if e > kb => break,
+                        Some(e) => {
+                            out.push(Step::Underground { tile: tile(e), dir });
+                            out.push(Step::Underground { tile: tile(last), dir });
+                            self.budget = Some(left - 2);
+                            tail_entrance = true;
+                            last = e;
+                            j = e + 1;
+                        }
+                        None => match (j + 1..=kb).find(|&e| spot(tile(e)) == Spot::Free) {
+                            Some(e) => j = e,
+                            None => break,
+                        },
+                    }
+                }
+            }
+        }
+        self.tail = tile(last);
+        self.tail_entrance = tail_entrance;
         out
     }
 
@@ -298,11 +369,32 @@ mod tests {
     }
 
     #[test]
-    fn behind_the_head_nothing_is_built() {
+    fn on_the_start_nothing_is_built_and_behind_it_builds_backwards() {
         let mut d = BeltDrag::start([4, 0], 1);
-        assert!(d.advance([2, 0], line(&[], &[], &[]), BIG).is_empty());
         assert!(d.advance([4, 0], line(&[], &[], &[]), BIG).is_empty());
+        assert_eq!(d.advance([2, 0], line(&[], &[], &[]), BIG), vec![belt(3), belt(2)]);
         assert_eq!(d.head(), [4, 0]);
+    }
+
+    #[test]
+    fn a_backwards_drag_lays_belts_facing_the_drags_way() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        assert_eq!(d.advance([-3, 0], line(&[], &[], &[]), BIG), vec![belt(-1), belt(-2), belt(-3)]);
+    }
+
+    #[test]
+    fn a_backwards_drag_crosses_an_obstacle_entrance_first() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        let steps = d.advance([-4, 0], line(&[-2], &[], &[]), BIG);
+        assert_eq!(steps, vec![belt(-1), under(-3), under(-1), belt(-4)]);
+    }
+
+    #[test]
+    fn head_and_tail_are_kept_apart() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        assert_eq!(d.advance([2, 0], line(&[], &[], &[]), BIG), vec![belt(1), belt(2)]);
+        assert_eq!(d.advance([-1, 0], line(&[], &[], &[]), BIG), vec![belt(-1)]);
+        assert_eq!(d.advance([3, 0], line(&[], &[], &[]), BIG), vec![belt(3)]);
     }
 
     #[test]

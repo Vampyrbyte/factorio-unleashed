@@ -799,6 +799,13 @@ impl Game {
                 _ => Spot::Blocked,
             };
         }
+        if ghost && let Some(d) = ghost_belt_in(&self.world.chunks, &self.world.entity_protos, tile) {
+            return match (d + 4 - dir) % 4 {
+                0 => Spot::Same,
+                2 => Spot::Free,
+                _ => Spot::Blocked,
+            };
+        }
         let Some(proto) = db.entities.get(belt) else { return Spot::Blocked };
         let builder = match (me, self.character_build(db)) {
             (Some(pos), Some(proto)) => Some(Builder { pos, proto }),
@@ -2002,6 +2009,25 @@ fn undergrounds_in(
     found
 }
 
+/// The direction (0..3) of a ghost transport belt or underground belt on `tile`, if there is one.
+fn ghost_belt_in(
+    chunks: &HashMap<(i32, i32), Chunk>,
+    protos: &HashMap<u32, EntityProto>,
+    tile: [i64; 2],
+) -> Option<u8> {
+    let size = CHUNK_SIZE as i64;
+    let chunk = chunks.get(&(tile[0].div_euclid(size) as i32, tile[1].div_euclid(size) as i32))?;
+    chunk.entities.iter().find_map(|e| {
+        let id = e.ghost?;
+        let p = protos.get(&id)?;
+        if p.kind != "transport-belt" && p.kind != "underground-belt" {
+            return None;
+        }
+        let at = [(e.x as f64 / FIXED_ONE).floor() as i64, (e.y as f64 / FIXED_ONE).floor() as i64];
+        (at == tile).then(|| dir4(e.dir))
+    })
+}
+
 /// The entity a hovered target is: its prototype's name and facing, found by `find_hovered`. A ghost
 /// is the entity it stands for.
 fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
@@ -2578,6 +2604,23 @@ mod tests {
         let found = undergrounds_in(&chunks, &[7], [0, 0], [6, 6]);
         assert_eq!(found.get(&[3, 3]), Some(&(true, 1)));
         assert!(!found.contains_key(&[4, 3]));
+    }
+
+    #[test]
+    fn a_ghost_belt_is_found_by_tile_and_kind_and_real_ones_are_not() {
+        let protos: HashMap<u32, EntityProto> = [
+            (7, proto("transport-belt", "transport-belt")),
+            (8, proto("wall", "wall")),
+            (9, proto("transport-belt", "transport-belt")),
+        ]
+        .into();
+        let mut east = under_at(-1, -1, 9, Some(7), true);
+        east.dir = 4;
+        let chunks = chunks_of(vec![east, under_at(3, 3, 9, Some(8), true), under_at(4, 3, 7, None, false)]);
+        assert_eq!(ghost_belt_in(&chunks, &protos, [-1, -1]), Some(1));
+        assert_eq!(ghost_belt_in(&chunks, &protos, [3, 3]), None);
+        assert_eq!(ghost_belt_in(&chunks, &protos, [4, 3]), None);
+        assert_eq!(ghost_belt_in(&chunks, &protos, [0, 0]), None);
     }
 
     #[test]
