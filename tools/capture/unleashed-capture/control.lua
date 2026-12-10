@@ -21,6 +21,7 @@
 -- "movers" biters walking to and fro, a car driving a circle and a character walking a square,
 -- kept moving by the mod.
 -- "ghosts" / "ghosts-bare" ghosts beside real entities on grass, and the same without the ghosts.
+-- "pipe-ends" four lone pipes to ground facing each way, as ghosts and real.
 -- "splitters" three splitters fed and emptied by loaders on infinity chests: an output priority, a
 -- blocked output and saturated inputs.
 --
@@ -760,6 +761,47 @@ local function ghosts_scene(msg, surface, with_ghosts)
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
 
+-- Four lone pipes to ground facing north, east, south and west, as ghosts (row cy - 2) and real (row
+-- cy + 2), to see the pipe cover on each one's open side.
+local function pipe_ends_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local area = { { cx - 2, cy - 6 }, { cx + 16, cy + 6 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 6, cy + 6 do
+    for x = cx - 2, cx + 16 do
+      tiles[#tiles + 1] = { name = "grass-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  local placed, failed = 0, {}
+  local D = defines.direction
+  local dirs = { D.north, D.east, D.south, D.west }
+  for row = 0, 1 do
+    local ghost = row == 0
+    local y = (ghost and cy - 2 or cy + 2) + 0.5
+    for i = 0, 3 do
+      local x = cx + 0.5 + 4 * i
+      local e
+      if ghost then
+        e = surface.create_entity {
+          name = "entity-ghost", inner_name = "pipe-to-ground", position = { x, y }, direction = dirs[i + 1],
+          force = "player",
+        }
+      else
+        e = surface.create_entity {
+          name = "pipe-to-ground", position = { x, y }, direction = dirs[i + 1], force = "player",
+        }
+      end
+      if e then placed = placed + 1 else failed[#failed + 1] = "pipe-to-ground" end
+    end
+  end
+  return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
+end
+
 -- Things that keep moving: biters walking to and fro between two spots, a car driving a circle and a
 -- character walking a square. tick_movers keeps them going.
 local DIRS = {
@@ -900,6 +942,9 @@ local function scene(msg)
   end
   if msg.name == "ghosts" or msg.name == "ghosts-bare" then
     return ghosts_scene(msg, surface, msg.name == "ghosts")
+  end
+  if msg.name == "pipe-ends" then
+    return pipe_ends_scene(msg, surface)
   end
   if msg.name == "splitters" then
     return splitters_scene(msg, surface)
