@@ -172,3 +172,106 @@ Steps:
    the tile edge"}`.
 Acceptance: `python3 -m py_compile tools/capture/capture.py`; `python3 -c "import json;
 json.load(open('tools/capture/cases.json'))"`; `luac -p` on control.lua if installed.
+
+## BD13: Ghost drags treat ghost belts as built ones; belts drag backwards too
+
+Measured (the user, 2026-12-10): (1) placing ghost belts should treat existing ghost belts and ghost
+undergrounds the way built ones are treated (crossing ones are obstacles an underground pair goes
+over, same-way ones are kept, opposite ones are replaced). Code: `Game::drag_spot` (game.rs ~794)
+classifies a tile from `self.belts` (built belts only); a ghost there is no obstacle to
+`placement::check`, so a ghost drag lays belts over crossing ghost belts. (2) A drag backwards (the
+cursor behind the start, against the belts' direction) lays belts along the line facing the
+original direction, for ghosts and real belts, and crosses an obstacle with an underground pair as a
+forward drag does. Code: `BeltDrag::advance` returns nothing for `k <= 0` (belt_drag.rs ~127).
+
+Context: `client/crates/app/src/belt_drag.rs` (whole file: `BeltDrag`, `advance` ~117-215,
+`advance_ghosts`, `turn`, `turn_towards`, tests and helpers `line`, `belt`, `under`, `BIG` ~250+),
+`client/crates/app/src/game.rs` (`drag_spot` ~794, `drag_belts` ~819-870, the per-frame
+`belts`/`ghost_belts` rebuild ~1085-1100 for how chunk entities and ghosts (`e.ghost`) are read,
+`undergrounds_in` ~1968 as a model of a per-tile ghost lookup).
+
+Files: `belt_drag.rs`, `game.rs`.
+
+Part 1, ghost belts in a ghost drag (game.rs):
+1. Add `fn ghost_belt_at(&self, tile: [i64; 2]) -> Option<u8>`: the direction (0..3, `dir4`) of a
+   ghost whose prototype kind is "transport-belt" or "underground-belt" standing on `tile` (its
+   position floored to the tile), from the chunk holding that tile; None if there is none. Model it
+   on `undergrounds_in` (chunk lookup, `w.entity_protos.get(&ghost_id)`, `FIXED_ONE`). Don't use
+   `self.ghost_belts`: it also holds the hand's preview.
+2. `drag_spot`: after the built-belt check, when `ghost` is true and `ghost_belt_at(tile)` is
+   Some(d), return the same match as for a built belt (`(d + 4 - dir) % 4`: 0 Same, 2 Free, else
+   Blocked). A real drag (ghost false) is unchanged: a real build replaces a ghost.
+3. Test in game.rs's tests if they can build a world with a ghost entity in a chunk (see existing
+   tests that put entities in `w.chunks`); otherwise test `ghost_belt_at`'s tile rounding as a free
+   function taking the chunks map, like `undergrounds_in`.
+
+Part 2, backwards (belt_drag.rs):
+1. `BeltDrag` gets `tail: [i64; 2]` (set to the start tile in `start`) and `tail_entrance: bool`
+   (false).
+2. `advance`: when `k <= 0`, return `self.advance_back(cursor, spot, under)` instead of nothing.
+3. `advance_back`: the mirror of `advance` along the opposite step, from `tail`. Let
+   `back = STEP[(dir + 2) % 4]`, `kb = (cursor - tail) . back`; nothing if `kb <= 0`;
+   `tile(j) = tail + j * back`. Walk j = 1..=kb as `advance` does, with:
+   - Same: `tail_entrance = false`, `last = j`.
+   - Free: the same `belts_left` check; push `Belt { tile(j), dir }` (the drag's own `dir`, not
+     `back`); `tail_entrance = false`; `last = j`.
+   - TooFar: break.
+   - Blocked: `left = budget`, `reach = under` when `left >= 2 && !tail_entrance`; the far end `e` =
+     first Free in `j + 1 ..= last + r`. `Some(e) if e > kb`: break. `Some(e)`: push
+     `Underground { tile(e), dir }` FIRST (it is upstream: the bridge makes it the entrance), then
+     `Underground { tile(last), dir }` (it replaces the last belt; the entrance upstream makes it
+     the exit); budget -2; `tail_entrance = true`; `last = e`; `j = e + 1`. None: the same gap
+     logic as `advance`.
+   - No MoveExit going backwards (out of scope).
+   At the end `self.tail = tile(last)`. `turn`/`turn_towards` stay about the head only.
+4. `advance_ghosts` needs no change (it calls `advance`).
+5. Tests (belt_drag.rs, with the existing helpers; `line` is east along y = 0, so backwards is
+   negative x): from `start([0, 0], 1)`: cursor [-3, 0] with nothing blocked -> `[belt(-1),
+   belt(-2), belt(-3)]` (all facing east, dir 1); blocked at -2: cursor [-4, 0] ->
+   `[belt(-1), under(-3), under(-1), belt(-4)]` (far entrance first, then the exit on -1); a forward
+   then backward drag: cursor [2, 0] gives belts 1, 2, then cursor [-1, 0] gives `[belt(-1)]`, then
+   cursor [3, 0] gives `[belt(3)]` (the head and tail are kept apart). Check the `line` helper
+   accepts negative x; if it doesn't, extend it.
+
+Acceptance: `cargo test --workspace`, clippy clean, fmt clean.
+
+## GR1 (bridge): A build over a different ghost replaces it
+
+Measured: the user: a real anything over a ghost anything replaces the ghost, and a ghost belt placed
+over a different ghost belt overrides it. Code: `building.lua` `build_ghost` (~418) handles only a
+ghost of the same entity (`ghost_at`: turn it); for a different one it creates the new ghost with
+the old one still there (ghosts don't block `can_place`). The real path through `as_player.build`
+(`build_from_cursor`) is the game's own and replaces ghosts itself, but the script path
+(`surface.create_entity`, ~619 and ~642: underground exits, rolling stock, the same entity first)
+doesn't.
+
+Goal: before a ghost build creates its ghost, and before a script-path real build creates its
+entity, every entity-ghost (any inner entity) under the new entity's footprint is destroyed, its
+removal sent to the client as other removals are (`tracker.removal_message` + 
+`transport.send_reliable_priority`, as `remove_old_exit` does). A same-name ghost at the exact spot
+keeps today's behaviour (turned, or revived by a real build).
+
+Context: `mod/scripts/building.lua` (`ghost_at` ~140, `remove_old_exit` ~185 as the removal model,
+`build_ghost` ~418-475, `M.build` and its script path ~560-650), tests
+`tests/world/02_walking_combat_mining.py` (the UM1 block near the underground tests: `ghost_row`,
+`clear_row` helpers), `tests/fake_factorio.lua`.
+
+Files: `building.lua`, `tests/world/02_walking_combat_mining.py`, the fake only if it needs to find
+ghosts by area.
+
+Steps:
+1. `local function clear_ghosts_under(c, surface, proto, position, direction, keep)`: the footprint
+   (tile_width x tile_height, swapped for east/west, shrunk by 0.1 like the super-forced
+   `deconstruct_area` in `build_ghost`), `find_entities_filtered{area, type = "entity-ghost"}`;
+   each one that isn't `keep` is destroyed with its removal sent.
+2. `build_ghost`: right before `surface.create_entity(spec)` (both calls), call it with
+   `keep = nil` (the same-name ghost case has returned earlier).
+3. `M.build` script path: before each `surface.create_entity(spec)` that builds the real entity,
+   call it, but keep a same-name ghost at the exact spot (`ghost_at`), which the existing revive
+   path handles.
+4. Tests (02, beside the UM1 block, in a clean row): a ghost transport belt facing east at a tile,
+   then a ghost build of an underground-belt there: one ghost left, of the underground. A ghost
+   belt east, then a real underground exit built there by the script path (an entrance two tiles
+   behind first): the belt ghost is gone (its `del` sent) and the exit stands.
+
+Acceptance: `tools/run-tests.sh` all pass.
