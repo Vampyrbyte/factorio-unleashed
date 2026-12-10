@@ -12,7 +12,7 @@ use unleashed_assets::CollisionDb;
 use unleashed_assets::building::{BuildDb, BuildProto, TileRule};
 use unleashed_protocol::FIXED_ONE;
 use unleashed_world::walk::Rect;
-use unleashed_world::{CHUNK_SIZE, World};
+use unleashed_world::{CHUNK_SIZE, Entity, World};
 
 /// What the check says about a spot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +85,8 @@ pub fn check(
 /// The tiles (x, y) under the entity's collision box (turned, at `pos`) where something blocks it:
 /// a tile whose square overlaps an obstacle's box within our box, a tile whose layers collide with
 /// ours (no rules), or a tile failing a rule (rule areas' tiles, even outside our box). Sorted, no
-/// repeats. Empty when `check` would find nothing blocking.
+/// repeats. Empty when `check` would find nothing blocking. An identical entity at the spot blocks but
+/// marks no tile.
 #[allow(clippy::too_many_arguments)]
 pub fn blocked_tiles(
     world: &World,
@@ -98,7 +99,10 @@ pub fn blocked_tiles(
 ) -> Vec<[i64; 2]> {
     let ours = placed_box(proto.collision_box, dir, pos);
     let mut tiles = BTreeSet::new();
-    for b in obstacles(world, db, name, proto, pos, dir, me, &ours) {
+    for (b, marked) in obstacles(world, db, name, proto, pos, dir, me, &ours) {
+        if !marked {
+            continue;
+        }
         tiles.extend(tiles_in(&b).filter(|&(x, y)| tile_overlaps(&ours, x, y)));
     }
     tiles.extend(tile_failures(world, db, proto, pos, dir, &ours));
@@ -128,18 +132,23 @@ fn shares(a: &HashSet<String>, b: &HashSet<String>) -> bool {
     a.iter().any(|l| b.contains(l))
 }
 
-/// Whether `proto` facing `dir` fast-replaces `other` facing `other_dir`: the same fast-replace
-/// group and the same turned footprint.
-fn replaces(proto: &BuildProto, dir: u8, other: &BuildProto, other_dir: u8) -> bool {
+/// Whether `proto` (its box `ours`) fast-replaces `other` (its box `theirs`): the same fast-replace group,
+/// and `theirs` lies inside `ours` (1/256 tile slack), as a splitter covers the belts it replaces.
+fn replaces(proto: &BuildProto, ours: &Rect, other: &BuildProto, theirs: &Rect) -> bool {
+    const SLACK: f64 = 1.0 / 256.0;
     proto.fast_replace.is_some()
         && proto.fast_replace == other.fast_replace
-        && proto.turned_size(dir) == other.turned_size(other_dir)
+        && theirs.min[0] >= ours.min[0] - SLACK
+        && theirs.min[1] >= ours.min[1] - SLACK
+        && theirs.max[0] <= ours.max[0] + SLACK
+        && theirs.max[1] <= ours.max[1] + SLACK
 }
 
-/// The boxes that are in the way of `ours`: the static entities and the character that overlap it
-/// by the mask rules. Ghosts, entities the data doesn't know and entities whose masks don't collide
-/// are skipped. An entity exactly at our spot is replaced (not an obstacle) when it has our name and
-/// faces another way, or can be fast-replaced by us. The same entity facing the same way blocks.
+/// The boxes that are in the way of `ours`, each with whether it is marked (drawn as a collision mark):
+/// the static entities and the character that overlap it by the mask rules. Ghosts, entities the data
+/// doesn't know and entities whose masks don't collide are skipped. An entity of our fast-replace group
+/// inside our box is replaced (not an obstacle). The same entity facing another way at our spot is
+/// replaced too. The same entity facing the same way at our spot blocks, but is not marked.
 #[allow(clippy::too_many_arguments)]
 fn obstacles(
     world: &World,
@@ -150,13 +159,29 @@ fn obstacles(
     dir: u8,
     me: Option<&Builder>,
     ours: &Rect,
-) -> Vec<Rect> {
+) -> Vec<(Rect, bool)> {
     let mut out = entity_obstacles(world, db, name, proto, pos, dir, ours);
-    out.extend(me.filter(|m| masks_collide(proto, m.proto, false)).map(character_box).filter(|b| b.overlaps(ours)));
+    out.extend(
+        me.filter(|m| masks_collide(proto, m.proto, false))
+            .map(|m| (character_box(m), true))
+            .filter(|(b, _)| b.overlaps(ours)),
+    );
     out
 }
 
-/// The boxes of the static entities in the chunks round `ours` that are in the way (see `obstacles`).
+/// The entities in the chunks round `ours`: the ones in the chunks that `ours` can reach into.
+fn entities_round<'w>(world: &'w World, ours: &Rect) -> impl Iterator<Item = &'w Entity> {
+    let size = CHUNK_SIZE as f64;
+    let lo = [(ours.min[0] / size).floor() as i32 - 1, (ours.min[1] / size).floor() as i32 - 1];
+    let hi = [(ours.max[0] / size).floor() as i32 + 1, (ours.max[1] / size).floor() as i32 + 1];
+    (lo[0]..=hi[0])
+        .flat_map(move |cx| (lo[1]..=hi[1]).map(move |cy| (cx, cy)))
+        .filter_map(|key| world.chunks.get(&key))
+        .flat_map(|chunk| chunk.entities.iter())
+}
+
+/// The boxes of the static entities in the chunks round `ours` that are in the way, with whether each
+/// is marked (see `obstacles`).
 fn entity_obstacles(
     world: &World,
     db: &BuildDb,
@@ -165,39 +190,62 @@ fn entity_obstacles(
     pos: [f64; 2],
     dir: u8,
     ours: &Rect,
-) -> Vec<Rect> {
+) -> Vec<(Rect, bool)> {
     let mut out = Vec::new();
-    let size = CHUNK_SIZE as f64;
-    let lo = [(ours.min[0] / size).floor() as i32 - 1, (ours.min[1] / size).floor() as i32 - 1];
-    let hi = [(ours.max[0] / size).floor() as i32 + 1, (ours.max[1] / size).floor() as i32 + 1];
     let exact = [(pos[0] * FIXED_ONE).round() as i64, (pos[1] * FIXED_ONE).round() as i64];
-    for cx in lo[0]..=hi[0] {
-        for cy in lo[1]..=hi[1] {
-            let Some(chunk) = world.chunks.get(&(cx, cy)) else { continue };
-            for e in &chunk.entities {
-                if e.ghost.is_some() {
-                    continue;
-                }
-                let Some(eproto) = world.entity_protos.get(&e.proto) else { continue };
-                let Some(theirs) = db.entities.get(&eproto.name) else { continue };
-                let same = eproto.name == name;
-                if !masks_collide(proto, theirs, same) {
-                    continue;
-                }
-                let (ox, oy) = (e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE);
-                let b = placed_box(theirs.collision_box, e.dir, [ox, oy]);
-                if !b.overlaps(ours) {
-                    continue;
-                }
-                let at_spot = e.x == exact[0] && e.y == exact[1];
-                // An identical entity (same name, same way) changes nothing, so it blocks, as the game
-                // shows it red. The same entity facing another way would turn it, so it is replaced.
-                // Anything else that can be fast-replaced is replaced.
-                if at_spot && ((same && e.dir != dir) || (!same && replaces(proto, dir, theirs, e.dir))) {
-                    continue;
-                }
-                out.push(b);
-            }
+    for e in entities_round(world, ours) {
+        if e.ghost.is_some() {
+            continue;
+        }
+        let Some(eproto) = world.entity_protos.get(&e.proto) else { continue };
+        let Some(theirs) = db.entities.get(&eproto.name) else { continue };
+        let same = eproto.name == name;
+        if !masks_collide(proto, theirs, same) {
+            continue;
+        }
+        let (ox, oy) = (e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE);
+        let b = placed_box(theirs.collision_box, e.dir, [ox, oy]);
+        if !b.overlaps(ours) {
+            continue;
+        }
+        let at_spot = e.x == exact[0] && e.y == exact[1];
+        // The same entity facing another way at our spot would turn it, so it is replaced.
+        if same && at_spot && e.dir != dir {
+            continue;
+        }
+        if !same && replaces(proto, ours, theirs, &b) {
+            continue;
+        }
+        // The same entity facing the same way at our spot blocks, but is not marked: the game shows it red.
+        out.push((b, !(same && at_spot && e.dir == dir)));
+    }
+    out
+}
+
+/// The ghosts a build of `proto` (named `name`) at `pos` facing `dir` would remove: those whose box (their
+/// inner entity's, turned and placed) overlaps ours and whose masks collide with ours (`masks_collide`),
+/// from the chunks round our box. Ghosts the data doesn't know are skipped.
+pub fn ghosts_under<'w>(
+    world: &'w World,
+    db: &BuildDb,
+    name: &str,
+    proto: &BuildProto,
+    pos: [f64; 2],
+    dir: u8,
+) -> Vec<&'w Entity> {
+    let ours = placed_box(proto.collision_box, dir, pos);
+    let mut out = Vec::new();
+    for e in entities_round(world, &ours) {
+        let Some(inner) = e.ghost else { continue };
+        let Some(eproto) = world.entity_protos.get(&inner) else { continue };
+        let Some(theirs) = db.entities.get(&eproto.name) else { continue };
+        let same = eproto.name == name;
+        if !masks_collide(proto, theirs, same) {
+            continue;
+        }
+        let at = [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE];
+        if placed_box(theirs.collision_box, e.dir, at).overlaps(&ours) {
+            out.push(e);
         }
     }
     out
@@ -442,9 +490,10 @@ mod tests {
         place(&mut w, entity(21, 5.5, 5.5, 4));
         let db = db();
         let belt = &db.entities["belt"];
-        // The same belt facing the same way changes nothing: the spot is blocked, and marked.
+        // The same belt facing the same way changes nothing: the spot is blocked, but not marked (the
+        // game shows it red with no mark).
         assert_eq!(check(&w, &db, "belt", belt, [5.5, 5.5], 4, None, None), Verdict::Blocked);
-        assert_eq!(blocked_tiles(&w, &db, "belt", belt, [5.5, 5.5], 4, None), vec![[5, 5]]);
+        assert!(blocked_tiles(&w, &db, "belt", belt, [5.5, 5.5], 4, None).is_empty());
         // The same belt facing another way would turn it, so it is buildable.
         assert_eq!(check(&w, &db, "belt", belt, [5.5, 5.5], 0, None, None), Verdict::Buildable);
     }
@@ -657,6 +706,51 @@ mod tests {
         assert_eq!(at(&w, &db, "chest", [15.5, 14.5]), Verdict::Blocked);
         assert_eq!(at(&w, &db, "chest", [15.0, 16.9]), Verdict::Buildable);
         assert_eq!(at(&w, &db, "chest", [16.5, 15.5]), Verdict::Buildable);
+    }
+
+    #[test]
+    fn a_wide_entity_replaces_the_belts_of_its_group_inside_it() {
+        // A fresh world and db, with the "wide" in the belts' fast-replace group.
+        let grouped = || {
+            let mut w = world();
+            let mut db = db();
+            edge_fixtures(&mut w, &mut db);
+            db.entities.get_mut("wide").unwrap().fast_replace = Some("belt".into());
+            (w, db)
+        };
+        // Two belts inside the wide's box (x 14.1..15.9, y 15.1..15.9) are replaced by it.
+        let (mut w, db) = grouped();
+        place(&mut w, entity(21, 14.5, 15.5, 0));
+        place(&mut w, entity(21, 15.5, 15.5, 0));
+        assert_eq!(at(&w, &db, "wide", [15.0, 15.5]), Verdict::Buildable);
+
+        // A belt inside it and a chest inside it: the chest is not of the group, so it blocks.
+        let (mut w, db) = grouped();
+        place(&mut w, entity(21, 14.5, 15.5, 0));
+        place(&mut w, entity(20, 15.5, 15.5, 0));
+        assert_eq!(at(&w, &db, "wide", [15.0, 15.5]), Verdict::Blocked);
+
+        // A wide inside a belt's spot is not inside the belt, so the belt is blocked by it.
+        let (mut w, db) = grouped();
+        place(&mut w, entity(32, 15.0, 15.5, 0));
+        assert_eq!(at(&w, &db, "belt", [14.5, 15.5]), Verdict::Blocked);
+    }
+
+    #[test]
+    fn ghosts_under_lists_the_ghosts_our_box_overlaps() {
+        let mut w = world();
+        let db = db();
+        for x in [5.5, 8.5] {
+            let mut g = entity(27, x, 5.5, 0);
+            g.ghost = Some(20);
+            place(&mut w, g);
+        }
+        place(&mut w, entity(20, 6.5, 5.5, 0));
+        let chest = &db.entities["chest"];
+        let under = ghosts_under(&w, &db, "chest", chest, [5.5, 5.5], 0);
+        assert_eq!(under.len(), 1);
+        assert_eq!(under[0].x, 5 * 256 + 128);
+        assert!(ghosts_under(&w, &db, "chest", chest, [7.5, 5.5], 0).is_empty());
     }
 
     #[test]

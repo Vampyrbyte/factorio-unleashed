@@ -91,6 +91,8 @@ pub struct GraphicsDb {
     pub cursor_related: Option<cursor::CursorBox>,
     /// The green cursor box, round the underground a held one would pair with.
     pub cursor_pair: Option<cursor::CursorBox>,
+    /// The orange-red cursor box, round the ghosts a held build would remove.
+    pub cursor_not_allowed: Option<cursor::CursorBox>,
     /// An inserter's indication arrow (`utility-sprites`), see [`cursor::utility_layer`].
     pub indication_arrow: Option<Layer>,
     /// An inserter's indication line (`utility-sprites`).
@@ -141,6 +143,7 @@ impl GraphicsDb {
         // The white box (the vanilla sheet's fifth, which "train_visualization" shares).
         db.cursor_related = cursor::CursorBox::from_dump_kind(dump, "multiplayer_selection");
         db.cursor_pair = cursor::CursorBox::from_dump_kind(dump, "pair");
+        db.cursor_not_allowed = cursor::CursorBox::from_dump_kind(dump, "not_allowed");
         db.indication_arrow = cursor::utility_layer(dump, "indication_arrow");
         db.indication_line = cursor::utility_layer(dump, "indication_line");
         db.buildability_collision = cursor::utility_layer(dump, "buildability_collision");

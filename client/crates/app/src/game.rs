@@ -1115,7 +1115,8 @@ impl Game {
         let (pole_dir, spans, areas) = {
             let db = self.graphics.as_ref().and_then(|g| g.db.as_ref());
             let mut poles = Vec::new();
-            let mut areas: Vec<(&str, [f64; 2], f64)> = Vec::new();
+            // The bool is true only for the preview's own pole (its area is the held one).
+            let mut areas: Vec<(&str, [f64; 2], f64, bool)> = Vec::new();
             if let Some(db) = db {
                 for cy in lo.y as i32 - 1..=hi.y as i32 + 1 {
                     for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
@@ -1129,7 +1130,7 @@ impl Game {
                             if let Some(&supply) = db.power.supply.get(&proto.name)
                                 && hand.is_some()
                             {
-                                areas.push((proto.name.as_str(), pos, supply));
+                                areas.push((proto.name.as_str(), pos, supply, false));
                             }
                             let Some(ends) = db.poles.get(&proto.name) else { continue };
                             poles.push(wires::PoleAt { unit: e.unit, pos, ends, copper: &e.copper });
@@ -1141,7 +1142,7 @@ impl Game {
                     && !spot_taken(&poles, fixed_spot(p.pos))
                 {
                     if let Some(&supply) = db.power.supply.get(&p.entity) {
-                        areas.push((p.entity.as_str(), p.pos, supply));
+                        areas.push((p.entity.as_str(), p.pos, supply, true));
                     }
                     // The answer counts only for the preview's own item and spot (1/256 tiles).
                     let units = probe_units(self.pole_probe.as_ref(), &p.item, fixed_spot(p.pos));
@@ -1774,13 +1775,38 @@ impl Game {
             (Some(p), Some(db)) => underground_reach(db, &p.entity),
             _ => None,
         };
+        // The held pole's own area takes the preview's tint (see `areas` above).
+        let held_tint = match (&self.preview, tints) {
+            (Some(p), Some(t)) => Some(preview_look(p.verdict, p.ghost, &t).tint),
+            _ => None,
+        };
+        // The ghosts a real build at the preview's spot would remove: each gets the not-allowed box, as the
+        // game shows.
+        let ghost_boxes: Vec<[f64; 4]> = match (&self.preview, building_of(self.graphics.as_ref())) {
+            (Some(p), Some(db)) if !p.ghost && p.verdict != Verdict::TooFar => db
+                .entities
+                .get(&p.entity)
+                .map(|proto| {
+                    placement::ghosts_under(&self.world, db, &p.entity, proto, p.pos, p.dir)
+                        .into_iter()
+                        .filter_map(|e| {
+                            let inner = self.world.entity_protos.get(&e.ghost?)?;
+                            Some(highlight::selection(e, inner))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         if let Some(g) = self.graphics.as_mut() {
             let wire_ends: Vec<WireEnds> =
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
             g.place_wires(&wire_ends, &mut self.sorted);
-            // The supply areas, with a pole in the hand (see `areas` above).
-            for (sub, (entity, at, supply)) in areas.iter().enumerate() {
-                g.place_supply_area(entity, *at, *supply, sub as u16, &mut self.sorted);
+            // The supply areas, with a pole in the hand (see `areas` above). The held pole's own area is
+            // drawn in the preview's tint.
+            for (sub, (entity, at, supply, held)) in areas.iter().enumerate() {
+                let tint = if *held { held_tint } else { None };
+                g.place_supply_area(entity, *at, *supply, tint, sub as u16, &mut self.sorted);
             }
             // The placement spots of the hand's entity: on the ground pass, under the belts and buildings.
             if let Some((name, _, _, spots)) = &self.spot_cache {
@@ -1880,6 +1906,10 @@ impl Game {
                     for (sub, tile) in p.blocked.iter().enumerate() {
                         g.place_collision_mark(*tile, sub as u16, &mut self.sorted);
                     }
+                }
+                // Round each ghost the build would remove, the game's not-allowed box.
+                for (i, b) in ghost_boxes.iter().enumerate() {
+                    g.place_cursor_box_kind(BoxKind::NotAllowed, *b, 40 + 4 * i as u16, &mut self.sorted);
                 }
             }
             if let Some(h) = hovered {
