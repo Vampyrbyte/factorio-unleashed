@@ -43,7 +43,10 @@ def parse_args():
     ap.add_argument("--cases", dest="cases_file", type=Path, default=TOOLS / "cases.json")
     ap.add_argument("--zoom", type=float, help="use this zoom for every case instead of the case's own")
     ap.set_defaults(output="DP-1")
-    return ap.parse_args()
+    args = ap.parse_args()
+    if args.nested:
+        ap.error("look.py shows the game on screen; --nested doesn't apply")
+    return args
 
 
 def open_client(args, zoom, log_path):

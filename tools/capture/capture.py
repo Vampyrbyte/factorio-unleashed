@@ -27,7 +27,9 @@ surface (so lamps light as they would then), the screenshot is taken at it, and 
 (such as pole supply areas) that the game's screenshot leaves out.
 harness.py runs a list of views (cases.json) the same way, in one session.
 Factorio is started on X11 (XWayland), where its display index is honoured; the display it lands on is
-checked against its own display list and it's restarted on the right one if needed.
+checked against its own display list and it's restarted on the right one if needed. With --nested it
+runs hidden in a headless gamescope instead (its own X display), and --window-grab points the game's
+pointer at --cursor.
 """
 import argparse
 import contextlib
@@ -56,6 +58,8 @@ DISPLAY_LINE = re.compile(r"^\s*[\d.]+\s+\[(\d+)\]: (\S+)")
 SCREEN_LINE = re.compile(r"\[Screen: (\d+)\]")
 X11_WINDOW = re.compile(r'^\s*(0x[0-9a-fA-F]+) "([^"]*)"')
 NET_WM_PID = re.compile(r"_NET_WM_PID\(CARDINAL\) = (\d+)")
+NESTED_SIZE = (1920, 1080)  # the hidden game's window, in pixels
+X11_SOCKETS = Path("/tmp/.X11-unix")
 
 
 def log(msg):
@@ -73,6 +77,10 @@ def add_session_args(ap, client_default=REPO / "client" / "target" / "debug" / "
     ap.add_argument("--timeout", type=float, default=90, help="seconds to wait for each step (default 90)")
     ap.add_argument("--keep-open", action="store_true", help="leave Factorio running afterwards")
     ap.add_argument("--seed", type=int, default=20261127, help="map seed of the default map (default 20261127)")
+    ap.add_argument("--nested", action="store_true",
+                    help="run Factorio hidden in a headless gamescope (1920x1080, nothing on the desktop) instead of "
+                         "on --output; --window-grab then also moves the game's pointer to --cursor. Needs gamescope, "
+                         "xwininfo and xprop")
 
 
 def parse_args():
@@ -172,11 +180,38 @@ def default_save(args):
     return save
 
 
+def x_displays() -> set[str]:
+    """The X display names (X0, X1, ...) with a socket in X11_SOCKETS; empty if there's no such folder."""
+    if not X11_SOCKETS.is_dir():
+        return set()
+    return {p.name for p in X11_SOCKETS.iterdir() if re.fullmatch(r"X\d+", p.name)}
+
+
+def new_display(before: set[str], after: set[str]) -> str | None:
+    """The lowest-numbered display in `after` that isn't in `before`, as ":N"; None if there is none."""
+    new = sorted(after - before, key=lambda name: int(name[1:]))
+    return f":{new[0][1:]}" if new else None
+
+
+def x_env(display: str | None) -> dict | None:
+    """The environment for an X tool on `display`; None (the normal environment) when there's none."""
+    return dict(os.environ, DISPLAY=display) if display else None
+
+
+def pointer_pixel(at: str, cursor: str, zoom: float) -> tuple[int, int]:
+    """The window pixel of tile `cursor` when the view is centred on tile `at` (both "X,Y")."""
+    ax, ay = (float(v) for v in at.split(","))
+    cx, cy = (float(v) for v in cursor.split(","))
+    return (round(NESTED_SIZE[0] / 2 + (cx - ax) * 32 * zoom), round(NESTED_SIZE[1] / 2 + (cy - ay) * 32 * zoom))
+
+
 class Factorio:
     def __init__(self, args, save):
         self.args = args
         self.save = save
         self.proc = None
+        self.display = None  # the hidden game's X display, with --nested
+        self.factorio_pid = None  # the hidden game's own process id, with --nested
         self.log_path = INSTANCE / "factorio.out"
 
     def start(self, display_index):
@@ -185,11 +220,28 @@ class Factorio:
         run_save.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(self.save, run_save)
         env = dict(os.environ, SDL_VIDEO_DRIVER="x11")
+        cmd = [factorio_bin(self.args), "-c", cfg, "--load-game", run_save, "--enable-lua-udp", str(self.args.port)]
+        nested = self.args.nested
+        before = x_displays()
+        if nested:
+            w, h = str(NESTED_SIZE[0]), str(NESTED_SIZE[1])
+            cmd = ["gamescope", "--backend", "headless", "-W", w, "-H", h, "-w", w, "-h", h, "--", *cmd]
         self.log_file = open(self.log_path, "w")
-        self.proc = subprocess.Popen(
-            [factorio_bin(self.args), "-c", cfg, "--load-game", run_save, "--enable-lua-udp", str(self.args.port)],
-            stdout=self.log_file, stderr=subprocess.STDOUT, env=env,
-        )
+        # With --nested, gamescope, its Xwayland and Factorio share one process group, so stop() can signal all.
+        self.proc = subprocess.Popen(cmd, stdout=self.log_file, stderr=subprocess.STDOUT, env=env,
+                                     start_new_session=nested)
+        if not nested:
+            return
+        deadline = time.time() + self.args.timeout
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                sys.exit("gamescope exited:\n" + self.text()[-3000:])
+            self.display = new_display(before, x_displays())
+            if self.display:
+                return
+            time.sleep(0.2)
+        self.stop()
+        sys.exit("gamescope made no X display")
 
     def text(self):
         try:
@@ -217,7 +269,25 @@ class Factorio:
         return found, int(screen.group(1)) if screen else None
 
     def stop(self):
-        if self.proc and self.proc.poll() is None:
+        if self.args.nested and self.proc:
+            # The whole group (gamescope, its Xwayland, Factorio), even once gamescope itself has exited.
+            if self.proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(self.proc.pid, signal.SIGINT)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.proc.wait(15)
+            deadline = time.time() + 5
+            while time.time() < deadline:  # give the rest of the group a moment to exit on its own
+                try:
+                    os.killpg(self.proc.pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.2)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            if self.proc.poll() is None:
+                self.proc.wait()
+        elif self.proc and self.proc.poll() is None:
             self.proc.send_signal(signal.SIGINT)
             try:
                 self.proc.wait(15)
@@ -228,6 +298,22 @@ class Factorio:
 
 def launch(args, save):
     """Starts Factorio on args.output; returns it once its Lua UDP port is listening."""
+    if args.nested:
+        missing = [t for t in ("gamescope", "xwininfo", "xprop") if not shutil.which(t)]
+        if missing:
+            sys.exit("--nested needs gamescope, xwininfo and xprop; missing: " + ", ".join(missing))
+        game = Factorio(args, save)
+        try:
+            game.start(1)
+            game.wait_for(r"Lua UDP socket listening on port", "the Lua UDP port")
+            game.factorio_pid = xprop_pid(find_window(None, game.display), game.display)
+            if game.factorio_pid is None:
+                sys.exit("couldn't read the hidden Factorio window's pid")
+        except BaseException:
+            game.stop()
+            raise
+        log(f"Factorio is up hidden in gamescope on {game.display} (pid {game.factorio_pid}, process group {game.proc.pid}; stop it with kill -INT -- -{game.proc.pid}), Lua UDP port {args.port}")
+        return game
     game = Factorio(args, save)
     index_file = INSTANCE / "display-index"
     index = int(index_file.read_text()) if index_file.exists() else 1
@@ -260,7 +346,8 @@ def session(args):
     mods_dir(args)
     save = args.save.resolve() if args.save else default_save(args)
     game = launch(args, save)
-    args.factorio_pid = game.proc.pid  # for tools that place its window (look.py)
+    args.factorio_pid = game.factorio_pid or game.proc.pid  # for tools that place its window (look.py)
+    args.x_display = game.display  # None unless --nested
     try:
         yield save
     finally:
@@ -402,22 +489,30 @@ def png_size(data: bytes) -> tuple[int, int]:
     return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
 
 
-def find_window(pid: int) -> str:
-    """The id of the Factorio window that belongs to process `pid`."""
-    tree = subprocess.run(["xwininfo", "-root", "-tree"], capture_output=True, text=True, timeout=10).stdout
+def xprop_pid(wid: str, display: str | None = None) -> int | None:
+    """The process id of window `wid` (its _NET_WM_PID), or None."""
+    xprop = subprocess.run(["xprop", "-id", wid, "_NET_WM_PID"], capture_output=True, text=True, timeout=10,
+                           env=x_env(display)).stdout
+    return window_pid(xprop)
+
+
+def find_window(pid: int | None, display: str | None = None) -> str:
+    """The id of the Factorio window that belongs to process `pid` (the first one if None), on `display`."""
+    tree = subprocess.run(["xwininfo", "-root", "-tree"], capture_output=True, text=True, timeout=10,
+                          env=x_env(display)).stdout
     found = factorio_windows(tree)
     for wid, _ in found:
-        xprop = subprocess.run(["xprop", "-id", wid, "_NET_WM_PID"], capture_output=True, text=True, timeout=10).stdout
-        if window_pid(xprop) == pid:
+        if pid is None or xprop_pid(wid, display) == pid:
             return wid
     sys.exit(f"no Factorio window of pid {pid} (Factorio windows: {found})")
 
 
 def grab_window(args, out: Path) -> dict:
     """The game's own window, showing the view with the GUI hidden, into out/window.png."""
-    missing = [t for t in ("xwininfo", "xprop", "import") if not shutil.which(t)]
+    tools = ["xwininfo", "xprop", "import"] + (["xte"] if args.nested else [])
+    missing = [t for t in tools if not shutil.which(t)]
     if missing:
-        sys.exit("--window-grab needs xwininfo, xprop and ImageMagick's import; missing: " + ", ".join(missing))
+        sys.exit("--window-grab needs " + ", ".join(tools) + "; missing: " + ", ".join(missing))
     x, y = (float(v) for v in args.at.split(","))
     reply = request(args, {"t": "goto", "x": x, "y": y, "zoom": args.zoom}, ("goto_done", "shot_error"))
     if reply["t"] == "shot_error":
@@ -431,12 +526,25 @@ def grab_window(args, out: Path) -> dict:
         reply = request(args, {"t": "hold", "hand": args.hand}, ("hold_done", "shot_error"))
         if reply["t"] == "shot_error":
             sys.exit(f"holding {args.hand} failed: {reply.get('error')}")
+    if args.nested:
+        # The first move makes sure the pointer moves, the second lands it on the cursor tile.
+        px, py = pointer_pixel(args.at, args.cursor or args.at, args.zoom)
+        for x in (px + 1, px):
+            r = subprocess.run(["xte", f"mousemove {x} {py}"], env=x_env(args.x_display), capture_output=True,
+                               text=True, timeout=10)
+            if r.returncode != 0:
+                log(f"xte failed ({r.returncode}): {r.stderr.strip()}")
+        pointer = [px, py]
+    else:
+        pointer = None
+        log("no --nested: the pointer isn't moved, so the game may draw no cursor overlays")
     time.sleep(1.5)  # the game redraws
-    wid = find_window(args.factorio_pid)
+    wid = find_window(args.factorio_pid, args.x_display)
     target = out / "window.png"
     if target.exists():
         target.unlink()
-    r = subprocess.run(["import", "-window", wid, str(target)], capture_output=True, text=True, timeout=30)
+    r = subprocess.run(["import", "-window", wid, str(target)], capture_output=True, text=True, timeout=30,
+                       env=x_env(args.x_display))
     if r.returncode != 0 or not target.exists():
         sys.exit("import failed: " + r.stderr[-2000:])
     # Put the GUI and the cursor back for the rest of the session (replies not checked).
@@ -445,7 +553,7 @@ def grab_window(args, out: Path) -> dict:
         request(args, {"t": "hold"}, ("hold_done", "shot_error"))
     size = png_size(target.read_bytes())
     log(f"window grab {wid} {size[0]}x{size[1]} in {target}")
-    return {"path": "window.png", "window": wid, "size": list(size)}
+    return {"path": "window.png", "window": wid, "size": list(size), "pointer": pointer}
 
 
 def main():
