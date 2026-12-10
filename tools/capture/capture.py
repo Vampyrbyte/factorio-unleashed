@@ -269,15 +269,23 @@ class Factorio:
         return found, int(screen.group(1)) if screen else None
 
     def stop(self):
-        if self.args.nested and self.proc and self.proc.poll() is None:
-            # Signal the whole group: gamescope, its Xwayland and Factorio.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(self.proc.pid, signal.SIGINT)
-            try:
-                self.proc.wait(15)
-            except subprocess.TimeoutExpired:
+        if self.args.nested and self.proc:
+            # The whole group (gamescope, its Xwayland, Factorio), even once gamescope itself has exited.
+            if self.proc.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
-                    os.killpg(self.proc.pid, signal.SIGKILL)
+                    os.killpg(self.proc.pid, signal.SIGINT)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.proc.wait(15)
+            deadline = time.time() + 5
+            while time.time() < deadline:  # give the rest of the group a moment to exit on its own
+                try:
+                    os.killpg(self.proc.pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.2)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            if self.proc.poll() is None:
                 self.proc.wait()
         elif self.proc and self.proc.poll() is None:
             self.proc.send_signal(signal.SIGINT)
@@ -304,7 +312,7 @@ def launch(args, save):
         except BaseException:
             game.stop()
             raise
-        log(f"Factorio is up hidden in gamescope on {game.display} (pid {game.factorio_pid}), Lua UDP port {args.port}")
+        log(f"Factorio is up hidden in gamescope on {game.display} (pid {game.factorio_pid}, process group {game.proc.pid}; stop it with kill -INT -- -{game.proc.pid}), Lua UDP port {args.port}")
         return game
     game = Factorio(args, save)
     index_file = INSTANCE / "display-index"
@@ -522,7 +530,10 @@ def grab_window(args, out: Path) -> dict:
         # The first move makes sure the pointer moves, the second lands it on the cursor tile.
         px, py = pointer_pixel(args.at, args.cursor or args.at, args.zoom)
         for x in (px + 1, px):
-            subprocess.run(["xte", f"mousemove {x} {py}"], env=x_env(args.x_display), capture_output=True, timeout=10)
+            r = subprocess.run(["xte", f"mousemove {x} {py}"], env=x_env(args.x_display), capture_output=True,
+                               text=True, timeout=10)
+            if r.returncode != 0:
+                log(f"xte failed ({r.returncode}): {r.stderr.strip()}")
         pointer = [px, py]
     else:
         pointer = None
