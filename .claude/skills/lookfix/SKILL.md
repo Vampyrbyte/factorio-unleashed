@@ -8,11 +8,16 @@ Follow CLAUDE.md throughout (rendering fidelity rules, agent workflow).
 1. Read the newest `~/.cache/factorio-unleashed/look/<time>/results.md` (and the client log beside each
    case) and `tools/capture/cases.json`. List pass/fail per case with the user's notes.
 2. For each failure, state a hypothesis for the root cause. Prefer Bridge data over client guesses.
+   For questions that need several files read ("where is X handled, what exists already"), ask
+   code-scout rather than reading the code yourself; a single grep you can just run.
 3. Measure each hypothesis against the game: a capture (factorio-tester, under the capture lock),
-   prototype data or a diagnostic dump. If that turns into a long experiment, ask the user instead.
-   Show the user the evidence and stop until they've seen it. Unconfirmed hypotheses get no brief.
-4. Write one brief per confirmed fix (PLAN.md "Task briefs" format) and self-check it for
-   contradictions, impossible formulas or tests, and unrealistic acceptance criteria.
+   prototype data (prototype-lookup) or a diagnostic dump. If that turns into a long experiment,
+   ask the user instead. Show the user the evidence and stop until they've seen it. Unconfirmed
+   hypotheses get no brief.
+4. Write one brief per confirmed fix (PLAN.md "Task briefs" format), getting exact signatures and
+   helpers from code-scout. Self-check each for contradictions, impossible formulas or tests, and
+   unrealistic acceptance criteria, then run brief-checker on the set (give it the start branch and
+   which briefs run in parallel). Fix what it finds before any coder starts.
 5. Launch unleashed-coder agents in separate worktrees, each with its own
    `CARGO_TARGET_DIR=target-<worktree>`.
 6. Run an unleashed-reviewer on every branch. Send failures back to the coder; re-review after.

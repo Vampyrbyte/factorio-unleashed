@@ -377,7 +377,7 @@ doesn't change renderer code unless asked.
 
 ## Working with agents
 
-The work is split between a planner and four subagents in `.claude/agents/`:
+The work is split between a planner and seven subagents in `.claude/agents/`:
 
 | Agent | Model | Job |
 |---|---|---|
@@ -386,10 +386,17 @@ The work is split between a planner and four subagents in `.claude/agents/`:
 | `unleashed-reviewer` | Sonnet | Reviews the branch against its brief: bugs, rules, tests, quality. Read-only |
 | `factorio-tester` | Sonnet | Captures and harness runs against the game. Read-only |
 | `look-case-writer` | Haiku | Writes the look.py cases in `tools/capture/cases.json` from the planner's list of checks; returns the look.py command. Doesn't commit |
+| `prototype-lookup` | Haiku | Answers prototype data questions (frame counts, speeds, sprite shifts…) from the cached data dump, with sources. Values only, never game code. Read-only |
+| `code-scout` | Sonnet | Answers "where is X, how does it work now, what exists" for the planner: `file:line`, verbatim signatures, call paths, helpers to reuse. Read-only |
+| `brief-checker` | Sonnet | Checks briefs before they go out: names and signatures exist, tests can pass under the brief's own formulas, no open choices, no file overlap between parallel briefs, project rules. Read-only |
 
-**The loop for each task:** brief → coder (worktree) → reviewer → fixes, as a follow-up
-brief to the coder → tester, when the change is visible → planner merges into `main` and
-updates "Phase 1 progress".
+The three read-only helpers keep the planner's context small: they do the reading and hand
+back short answers, so the planner spends its turns on hypotheses, design and briefs.
+
+**The loop for each task:** investigation (code-scout, prototype-lookup, tester captures) →
+brief → brief-checker → coder (worktree) → reviewer → fixes, as a follow-up brief to the
+coder → tester, when the change is visible → planner merges into `main` and updates "Phase 1
+progress".
 
 ### Task briefs
 
