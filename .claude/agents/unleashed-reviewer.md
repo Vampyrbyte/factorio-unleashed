@@ -44,8 +44,9 @@ pixel-perfect fidelity. The goal is plausible Factorio output with simple rules.
 
 ## Verify
 
-Run in `client/` (with `CARGO_TARGET_DIR` set to the main checkout's `client/target`, when
-reviewing a worktree, so the build is shared):
+Run in `client/`. When reviewing a worktree, set `CARGO_TARGET_DIR` to that worktree's own
+build dir (`target-<worktree>`, as the caller gives it); never use the main checkout's
+`client/target`:
 - `cargo fmt --check`
 - `cargo clippy --workspace --all-targets`
 - `cargo test --workspace`

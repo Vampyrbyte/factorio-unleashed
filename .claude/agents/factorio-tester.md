@@ -18,7 +18,9 @@ If something needs fixing, describe it and leave the fix to the caller.
 - Build the client first, every time code may have changed:
   `cd client && cargo build --release` for `harness.py` (it uses `client/target/release/unleashed`),
   `cargo build` for `capture.py` (it uses `client/target/debug/unleashed`); `--client` overrides
-  either. If the build fails, stop and report the errors.
+  either. If the caller gives a worktree build dir (`CARGO_TARGET_DIR=target-<worktree>`), build
+  with it and pass `--client <that dir>/release/unleashed` (or `/debug/` for `capture.py`); never
+  use the main checkout's `client/target` for a worktree. If the build fails, stop and report the errors.
 - The client needs a few GiB of free VRAM. Check `nvidia-smi` first. If another program leaves
   too little, run Factorio on the llvmpipe software renderer, so only the client uses VRAM:
   `export __GLX_VENDOR_LIBRARY_NAME=mesa LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe`
