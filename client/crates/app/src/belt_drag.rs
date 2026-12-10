@@ -198,6 +198,9 @@ impl BeltDrag {
                         Some(e) => {
                             out.push(Step::Underground { tile: tile(last), dir });
                             out.push(Step::Underground { tile: tile(e), dir });
+                            if last == 0 && self.tail == head0 {
+                                self.tail_entrance = true;
+                            }
                             self.budget = Some(left - 2);
                             exit_head = true;
                             entrance = Some(tile(last));
@@ -308,6 +311,8 @@ impl BeltDrag {
             return None;
         }
         self.dir = dir % 4;
+        self.tail = self.head;
+        self.tail_entrance = false;
         Some(Step::Belt { tile: self.head, dir: self.dir })
     }
 
@@ -387,6 +392,24 @@ mod tests {
         let mut d = BeltDrag::start([0, 0], 1);
         let steps = d.advance([-4, 0], line(&[-2], &[], &[]), BIG);
         assert_eq!(steps, vec![belt(-1), under(-3), under(-1), belt(-4)]);
+    }
+
+    #[test]
+    fn a_turn_moves_the_tail_to_the_head() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        d.advance([3, 0], line(&[], &[], &[]), BIG);
+        assert!(d.turn(2).is_some());
+        let south = |y: i64| Step::Belt { tile: [3, y], dir: 2 };
+        let steps = d.advance([3, -2], |_| Spot::Free, BIG);
+        assert_eq!(steps, vec![south(-1), south(-2)]);
+    }
+
+    #[test]
+    fn a_start_tile_made_an_entrance_gets_no_backward_exit() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        assert_eq!(d.advance([3, 0], line(&[1], &[], &[]), BIG), vec![under(0), under(2), belt(3)]);
+        let back = d.advance([-3, 0], line(&[-1], &[], &[]), BIG);
+        assert!(!back.contains(&under(0)));
     }
 
     #[test]

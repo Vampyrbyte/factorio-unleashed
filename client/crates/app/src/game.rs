@@ -846,8 +846,9 @@ impl Game {
         if !p.ghost && !drag.has_belt_limit() {
             drag.limit_belts(count(&self.world.main_slots, &p.item));
         }
+        let head_before = drag.head();
         let steps = if p.ghost { drag.advance_ghosts(tile, spot, under) } else { drag.advance(tile, spot, under) };
-        if !steps.is_empty() {
+        if drag.head() != head_before {
             drag.set_head_ghost(p.ghost);
         }
         steps
