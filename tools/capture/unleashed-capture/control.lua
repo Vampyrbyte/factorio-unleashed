@@ -27,7 +27,9 @@
 -- blocked output and saturated inputs.
 --
 -- The game's fast-replace table (capture.py --fast-replace-table):
---   {"t":"fast_replace", "id":N, "x":X, "y":Y, "path":"capture/fast-replace.json"}
+--   {"t":"fast_replace", "id":N, "x":X, "y":Y, "path":"capture/fast-replace.json", "run":TOKEN}
+-- "run" is a token unique to the caller's run, so a repeat of the same request is answered from the last
+-- reply (and a request from a later run isn't).
 -- clears a patch of grass at X,Y, places each layout of belts, undergrounds and splitters there, and
 -- holds a belt, underground or splitter over them in every facing and spot that touches them. It writes
 -- a JSON array of rows to script-output/<path>, and the reply is
@@ -957,9 +959,9 @@ end
 -- the game fast-replaces there and lets the cursor build. Written to script-output/<msg.path>.
 local function fast_replace_table(msg)
   -- A request sent again while the table was being made (capture.py resends every second) gets the
-  -- same reply, without running the table again.
+  -- same reply, without running the table again. The run token tells a later run's request apart.
   local last = storage.fast_replace_last
-  if last and last.id == msg.id then
+  if last and last.id == msg.id and last.run == msg.run then
     return last.reply
   end
 
@@ -1068,7 +1070,7 @@ local function fast_replace_table(msg)
   wipe()
   helpers.write_file(msg.path, helpers.table_to_json(rows), false)
   local reply = { t = "fast_replace_done", id = msg.id, path = msg.path, rows = #rows, failed = failed }
-  storage.fast_replace_last = { id = msg.id, reply = reply }
+  storage.fast_replace_last = { id = msg.id, run = msg.run, reply = reply }
   return reply
 end
 

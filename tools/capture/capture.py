@@ -645,7 +645,8 @@ def main():
             target = INSTANCE / "write" / "script-output" / rel
             if target.exists():
                 target.unlink()
-            reply = request(args, {"t": "fast_replace", "x": x, "y": y, "path": rel},
+            run = f"{os.getpid()}-{time.time_ns()}"  # unique to this run: a repeat of the request is the same run
+            reply = request(args, {"t": "fast_replace", "x": x, "y": y, "path": rel, "run": run},
                             ("fast_replace_done", "shot_error"))
             if reply["t"] == "shot_error":
                 sys.exit(f"the fast-replace table failed: {reply.get('error')}")
