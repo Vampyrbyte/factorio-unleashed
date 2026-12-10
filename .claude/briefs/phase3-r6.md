@@ -546,3 +546,159 @@ Acceptance:
   - `c.xwayland_display("Starting Xwayland on :12\n") == ":12"`
   - `c.xwayland_display("no display here\n") is None`
   - `c.pointer_pixel("0,0", "0,0", 1) == (960, 540)` (unchanged)
+
+## SA1: Supply areas translucent, blended in display values, under the entities
+
+Evidence (game window grabs with a pole in the hand, captures/na, nb, nc, 2026-12-10). The game draws
+each pole's supply area as its `radius_visualisation_picture` (an opaque 12x12 PNG, every pixel
+(55, 85, 217)) at 27.5% opacity, blended in display values. A single area on ground (189,138,74) gives
+(153,123,113); per channel the opacity is 0.269/0.283/0.273. Two overlapping areas give 0.463-0.49,
+and two layers of 0.275 predict 0.474, so areas stack as ordinary over-blends. A display-value blend at
+0.275 fits with a mean error of 1.6 levels; a linear-light blend at any single opacity is off by at least
+13. There's no edge line. The areas are drawn under the entities: pole bodies inside an area are
+untinted, while ground and shadows are tinted. No data value gives the opacity (prototype-lookup: no
+tint, blend mode or flag on the picture, nothing in utility-constants), so it's a measured constant.
+Ours: opaque flat (55,85,217) in the object pass, over the poles.
+
+Goal: supply areas are drawn as their picture at `SUPPLY_AREA_ALPHA` (0.275), blended in display
+values through the frame's non-sRGB view, after the ground sprites and the shadows and before the
+placed ghosts and the objects.
+
+Context: `client/crates/app/src/graphics.rs`: the pass constants ~180-198, `push_layer` ~485 (the
+`flags` match on `key.0` ~504), `place_supply_area` ~1179, and its test
+`a_supply_area_is_a_square_of_twice_the_supply_distance` ~2287. `client/crates/render/src/sprite_pass.rs`:
+the flags ~24-35, the `SpritePass` fields ~103-106, `make_pipeline` calls ~237-259, the `draw_*` functions
+~489-506. `client/crates/render/src/sprite.wgsl`: `masked_texel` ~99, `fs_sprite` ~137, `srgb_encode` ~181.
+`client/crates/render/src/lib.rs`: the `pub use sprite_pass::{...}` list ~25, `Renderer::draw`'s doc
+~443-450, `encode` ~661-711 (`raw`, `ghost_runs`, `shadow_run`, the "shadows" and "sprites" passes),
+`run_of` ~823, and the tests module ~834.
+
+Files: `client/crates/app/src/graphics.rs`, `client/crates/render/src/sprite_pass.rs`,
+`client/crates/render/src/sprite.wgsl`, `client/crates/render/src/lib.rs`.
+
+Steps:
+1. sprite_pass.rs: a new flag after `SPRITE_GHOST_UNDER`:
+   ```rust
+   /// An overlay blended in display values, through the frame's non-sRGB view (pole supply areas):
+   /// drawn after the shadows and before the placed ghosts.
+   pub const SPRITE_AREA: u32 = 64;
+   ```
+   Export it from lib.rs's `pub use sprite_pass::{...}` list.
+2. sprite.wgsl: a fragment entry after `fs_ghost`:
+   ```wgsl
+   // Overlays in display values (supply areas), drawn through the frame's non-sRGB view: the texel's
+   // colour encoded back from the linear value the sampler gave, times the tint as written, premultiplied.
+   @fragment
+   fn fs_display(in: Out) -> @location(0) vec4<f32> {
+       let texel = masked_texel(in);
+       let a = texel.a * in.tint.a;
+       return vec4<f32>(srgb_encode(texel.rgb) * in.tint.rgb * a, a);
+   }
+   ```
+3. sprite_pass.rs `SpritePass`: a field `display_pipeline: wgpu::RenderPipeline`, built in `new` after
+   `ghost_pipeline` as `make_pipeline("display overlays", "fs_display", format.remove_srgb_suffix(),
+   wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING)`, and stored in the struct. Add, after `draw_ghosts`:
+   ```rust
+   /// Draws the prepared display-value overlays in `range` (supply areas) through the frame's non-sRGB view.
+   pub(crate) fn draw_display(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, range: Range<u32>) {
+       self.draw_with(&self.display_pipeline, pass, camera, range);
+   }
+   ```
+4. lib.rs: a helper beside `shadow_run`:
+   ```rust
+   /// Where the supply areas ([`SPRITE_AREA`]) start and end in a frame's sprites (ground, shadows, areas,
+   /// placed ghosts, ...), or None when there are none.
+   fn area_run(sprites: &[SpriteInstance]) -> Option<(u32, u32)> {
+       run_of(sprites, |s| s.flags & SPRITE_AREA != 0)
+   }
+   ```
+   In `encode`, after `let first = ...`:
+   - `let areas = area_run(&sprites[..first as usize]);`
+   - the shadow run is taken before the areas: `let (ground, shadows) = shadow_run(&sprites[..areas.map_or(first, |a| a.0) as usize]);`
+   - right after the `if shadows > ground { ... }` block, before the placed ghosts:
+     ```rust
+     // The supply areas over the ground and shadows, under everything else: blended in display values.
+     if let Some((a0, a1)) = areas {
+         let mut pass = begin(&mut encoder, "supply areas", &raw, false, 1);
+         self.sprites.draw_display(&mut pass, &self.camera_bind_group, a0..a1);
+     }
+     ```
+   - the "sprites" pass range becomes `shadows.max(areas.map_or(0, |a| a.1)).max(under.1)..over.0`.
+   - `Renderer::draw`'s doc: the order is "the ground sprites, then the shadows, then the supply areas
+     ([`SPRITE_AREA`]), then the placed ghosts, ...", and the areas are blended in display values.
+   - Also update the comment above `let lights = ...` to name the supply areas.
+5. graphics.rs pass constants: insert
+   ```rust
+   /// The sort key's pass for pole supply areas: after the shadows and before the placed ghosts, blended
+   /// in display values (see `SPRITE_AREA`).
+   const AREA_PASS: u8 = 2;
+   ```
+   and renumber `PLACED_GHOST_PASS` to 3, `OBJECT_PASS` to 4, `GHOST_PASS` to 5 and `LIGHT_PASS` to 6
+   (fix the numbers in their doc comments: the shadow pass's comment says ground is 0). `push_layer`'s
+   `flags` match gets `AREA_PASS => SPRITE_AREA,` (import `SPRITE_AREA` from `unleashed_render` where the
+   other flags come from).
+6. graphics.rs: a constant beside `place_supply_area`:
+   ```rust
+   /// How opaque a supply area is: measured in the game's window (2026-12-10, a display-value blend of the
+   /// radius picture over the ground fits all three channels at 0.27-0.28). The data has no value for it.
+   const SUPPLY_AREA_ALPHA: f32 = 0.275;
+   ```
+   `place_supply_area`: key `(AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, sub)`, and tint
+   `[layer.tint[0], layer.tint[1], layer.tint[2], layer.tint[3] * SUPPLY_AREA_ALPHA]`. Update its doc
+   comment (sort key, alpha, display values).
+7. Tests:
+   - graphics.rs `a_supply_area_is_a_square_of_twice_the_supply_distance`: the key is
+     `(AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 3)`, `sprite.flags & SPRITE_AREA != 0`, and
+     `sprite.tint == [1.0, 1.0, 1.0, 0.275]`.
+   - lib.rs tests: `area_run` over sprites with flags `[0, SPRITE_SHADOW, SPRITE_AREA, SPRITE_AREA, 0]`
+     is `Some((2, 4))`; over `[0, SPRITE_SHADOW, 0]` it is None. Use the module's existing `sprite(flags)`
+     helper.
+
+Out of scope: the held pole's own area (the game draws it teal; it stays as now apart from the new
+alpha); night lighting of the areas; the held preview; captures and cases.
+
+Acceptance: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` and
+`cargo fmt --check`, all clean (with `CARGO_TARGET_DIR` set to the worktree's own target dir).
+
+## WG4 (tools): Window grabs place the pointer from the player's real position
+
+Evidence: in grab r2n (`--at -1.5,-26.5`, entities scene) the game window's world centre was 14.5 px
+(0.45 tile) above where `pointer_pixel` assumes, while in na (`--at 0,-12`, open ground) it was within
+1 px. In both runs the character is drawn at the same pixel (about 960,521), so the window centres on
+the character, and the character evidently didn't end up exactly at `--at`. So the pointer hit the tile
+below the intended one (a held belt showed green on a south belt instead of the north belt it was
+meant for). The fix: the capture mod reports where the player actually stands after the teleport,
+and the grab places the pointer from that.
+
+Goal: `goto_done` carries the player's position after the teleport, and `grab_window` computes the
+pointer from it (logging when it differs from `--at`).
+
+Files: `tools/capture/unleashed-capture/control.lua`, `tools/capture/capture.py`.
+
+Steps:
+1. control.lua `goto_view` (~1003): return
+   `{ t = "goto_done", id = msg.id, x = player.position.x, y = player.position.y }`. In the protocol
+   comment (~29-31), the reply becomes `{"t":"goto_done", "id":N, "x":X, "y":Y}` (where the player
+   stands after the teleport).
+2. capture.py, before `grab_window`:
+   ```python
+   def view_centre(reply: dict, at: str) -> str:
+       """Where the game window is centred: the player's position from a goto reply ("X,Y"), else `at`."""
+       if "x" in reply and "y" in reply:
+           return f"{reply['x']},{reply['y']}"
+       return at
+   ```
+3. `grab_window`: after the goto reply's error check, `centre = view_centre(reply, args.at)`. If either
+   coordinate of `centre` differs from `args.at`'s by more than 0.01 tile:
+   `log(f"the player stands at {centre}, not {args.at}: the window is centred there")`.
+   The pointer becomes `pointer_pixel(centre, args.cursor or args.at, args.zoom)`. The returned dict gets
+   `"view_centre": [float(v) for v in centre.split(",")]`.
+
+Out of scope: look.py (it ignores the new reply fields); moving the player anywhere else.
+
+Acceptance:
+- `python3 -m py_compile tools/capture/capture.py`; `luac -p tools/capture/unleashed-capture/control.lua`.
+- `cd tools/capture && python3 -I -c` with `import sys; sys.path.insert(0, "."); import capture as c` and:
+  - `c.view_centre({"t": "goto_done", "x": -1.5, "y": -26.05}, "-1.5,-26.5") == "-1.5,-26.05"`
+  - `c.view_centre({"t": "goto_done"}, "1,2") == "1,2"`
+  - `c.pointer_pixel(c.view_centre({"x": -1.5, "y": -26.05}, "-1.5,-26.5"), "-1.5,-31.5", 1) == (960, 366)`
