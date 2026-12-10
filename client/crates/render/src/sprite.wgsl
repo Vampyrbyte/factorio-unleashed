@@ -177,6 +177,15 @@ fn fs_ghost(in: Out) -> @location(0) vec4<f32> {
     return vec4<f32>(colour * texel.a, texel.a);
 }
 
+// Overlays in display values (supply areas), drawn through the frame's non-sRGB view: the texel's
+// colour encoded back from the linear value the sampler gave, times the tint as written, premultiplied.
+@fragment
+fn fs_display(in: Out) -> @location(0) vec4<f32> {
+    let texel = masked_texel(in);
+    let a = texel.a * in.tint.a;
+    return vec4<f32>(srgb_encode(texel.rgb) * in.tint.rgb * a, a);
+}
+
 // The sRGB encoding of a linear colour, per channel: the light buffer holds display values.
 fn srgb_encode(x: vec3<f32>) -> vec3<f32> {
     let lo = x * 12.92;

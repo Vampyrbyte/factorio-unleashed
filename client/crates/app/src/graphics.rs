@@ -15,7 +15,7 @@ use unleashed_assets::{
     Visualisation, WorkingGraphics, resource_stage,
 };
 use unleashed_render::{
-    AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_GHOST, SPRITE_GHOST_UNDER, SPRITE_LIGHT, SPRITE_SHADOW,
+    AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_GHOST, SPRITE_GHOST_UNDER, SPRITE_LIGHT, SPRITE_SHADOW,
     SpriteInstance,
 };
 
@@ -181,20 +181,28 @@ fn indication_angle(pickup: [f64; 2], drop: [f64; 2]) -> f32 {
 /// renderer's shadow buffer.
 const SHADOW_PASS: u8 = 1;
 
-/// The sort key's pass for placed ghosts: after the shadows and before the objects, so the objects
+/// The sort key's pass for pole supply areas: after the shadows and before the placed ghosts, blended
+/// in display values (see `SPRITE_AREA`).
+const AREA_PASS: u8 = 2;
+
+/// The sort key's pass for placed ghosts: after the supply areas and before the objects, so the objects
 /// and the player cover them. Drawn into the renderer's ghost buffer and laid over the frame once.
-const PLACED_GHOST_PASS: u8 = 2;
+const PLACED_GHOST_PASS: u8 = 3;
 
 /// The sort key's pass for objects (and the boxes and marks drawn with them).
-const OBJECT_PASS: u8 = 3;
+const OBJECT_PASS: u8 = 4;
 
 /// The sort key's pass for ghost previews (build previews): after the objects and before the
 /// lights, drawn into the renderer's ghost buffer and laid over the frame once.
-const GHOST_PASS: u8 = 4;
+const GHOST_PASS: u8 = 5;
 
 /// The sort key's pass for lights: after everything else, and drawn into the renderer's light
 /// buffer (night only).
-const LIGHT_PASS: u8 = 5;
+const LIGHT_PASS: u8 = 6;
+
+/// How opaque a supply area is: measured in the game's window (2026-12-10, a display-value blend of the
+/// radius picture over the ground fits all three channels at 0.27-0.28). The data has no value for it.
+const SUPPLY_AREA_ALPHA: f32 = 0.275;
 
 /// Which pipe connections an entity draws: their pictures and covers (and, for a preview, a flow
 /// arrow at each). Pipe connections are only drawn where the entity's fluid boxes have them.
@@ -503,6 +511,7 @@ impl Graphics {
         // `draw_as_shadow` in the data.
         let flags = match key.0 {
             SHADOW_PASS => SPRITE_SHADOW,
+            AREA_PASS => SPRITE_AREA,
             LIGHT_PASS => SPRITE_LIGHT,
             _ => 0,
         };
@@ -1174,8 +1183,9 @@ impl Graphics {
     }
 
     /// Adds a pole's supply area: its `radius_visualisation_picture` stretched over the square of side
-    /// `2 * supply` (tiles) centred on `at`. Sort key `(OBJECT_PASS, RenderLayer::AirObject, i64::MIN,
-    /// i64::MIN, sub)`. Nothing when the database has no picture for `entity`.
+    /// `2 * supply` (tiles) centred on `at`, at `SUPPLY_AREA_ALPHA` and blended in display values
+    /// (`SPRITE_AREA`). Sort key `(AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, sub)`. Nothing
+    /// when the database has no picture for `entity`.
     pub fn place_supply_area(
         &mut self,
         entity: &str,
@@ -1188,8 +1198,9 @@ impl Graphics {
         let Some(db) = self.db.take() else { return };
         if let Some(layer) = db.power.radius_picture.get(entity) {
             let side = (2.0 * supply) as f32;
-            let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, sub);
-            self.push_layer(&layer.rect, (at[0], at[1]), [side, side], 0.0, layer.tint, key, out);
+            let key = (AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, sub);
+            let tint = [layer.tint[0], layer.tint[1], layer.tint[2], layer.tint[3] * SUPPLY_AREA_ALPHA];
+            self.push_layer(&layer.rect, (at[0], at[1]), [side, side], 0.0, tint, key, out);
         }
         self.db = Some(db);
     }
@@ -2129,19 +2140,20 @@ mod tests {
 
     #[test]
     fn passes_sort_ground_shadows_placed_ghosts_objects_previews_then_lights() {
-        const { assert!(SHADOW_PASS < PLACED_GHOST_PASS && PLACED_GHOST_PASS < OBJECT_PASS) };
-        const { assert!(OBJECT_PASS < GHOST_PASS && GHOST_PASS < LIGHT_PASS) };
+        const { assert!(SHADOW_PASS < AREA_PASS && AREA_PASS < PLACED_GHOST_PASS) };
+        const { assert!(PLACED_GHOST_PASS < OBJECT_PASS && OBJECT_PASS < GHOST_PASS && GHOST_PASS < LIGHT_PASS) };
         let mut keys: Vec<SortKey> = vec![
             (LIGHT_PASS, RenderLayer::Object, 0, 0, 0),
             (GHOST_PASS, RenderLayer::Object, 0, 0, 0),
             (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, i64::MIN + 1, 0),
             (PLACED_GHOST_PASS, RenderLayer::Object, 0, 0, 0),
+            (AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 0),
             (SHADOW_PASS, RenderLayer::Object, 0, 0, 0),
             (0, RenderLayer::Object, 0, 0, 0),
         ];
         keys.sort();
         let passes: Vec<u8> = keys.iter().map(|k| k.0).collect();
-        assert_eq!(passes, [0, SHADOW_PASS, PLACED_GHOST_PASS, OBJECT_PASS, GHOST_PASS, LIGHT_PASS]);
+        assert_eq!(passes, [0, SHADOW_PASS, AREA_PASS, PLACED_GHOST_PASS, OBJECT_PASS, GHOST_PASS, LIGHT_PASS]);
     }
 
     #[test]
@@ -2310,7 +2322,9 @@ mod tests {
         g.place_supply_area("pole", [4.5, 4.5], 2.5, 3, &mut out);
         assert_eq!(out.len(), 1, "one sprite");
         let (key, sprite) = &out[0];
-        assert_eq!(*key, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 3));
+        assert_eq!(*key, (AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 3));
+        assert!(sprite.flags & SPRITE_AREA != 0, "a display-value overlay");
+        assert_eq!(sprite.tint, [1.0, 1.0, 1.0, 0.275]);
         assert_eq!(sprite.size, [5.0, 5.0]);
 
         // An entity without a supply picture draws nothing.
