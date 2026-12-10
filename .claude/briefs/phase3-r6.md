@@ -69,3 +69,55 @@ Steps:
    the dump from how the existing tests build `multiplayer_selection`/`electricity`.
 
 Acceptance: `cargo test --workspace` passes, clippy clean, fmt clean.
+
+## HC1 (tools + client): Captures with an item in the hand
+
+Why: the user wants as much as possible checked automatically. Hand previews, pole supply areas,
+underground partners and pipe covers in the hand can only be compared today by a person in look.py.
+An ad-hoc measurement mod failed (it declared Factorio 2.0). This adds a supported way to capture
+both sides with the same item in the hand.
+
+Goal: `capture.py --hand ITEM [--cursor X,Y]` (and a case's optional `"hand"` / `"cursor"` in
+cases.json, used by harness.py) captures the game with ITEM in the player's cursor and the
+building preview shown, and the client's offscreen render with the same item in its hand and its
+preview at the cursor tile.
+
+Context: `tools/capture/unleashed-capture/control.lua` (`shot` ~54-82: `game.take_screenshot` with
+`show_cursor_building_preview = false`), `tools/capture/capture.py` (`add_session_args`/`parse_args`
+~61-100, `run_client` ~257, `take_screenshot` ~311, `main` ~365), `tools/capture/harness.py`
+(`run_case` ~60), `client/crates/app/src/main.rs` (`USAGE` ~74, option parsing ~139-210, the
+offscreen call ~865), `client/crates/app/src/offscreen.rs` (`Request` ~23, the loop ~69-120),
+`client/crates/app/src/game.rs` (`hand: Hand` ~164, `preview` ~168, `player_pose` ~564,
+`work_out_preview` ~621), `client/crates/app/src/main.rs` ~590-616 (how the window computes
+`game.preview` each frame; copy that call).
+
+Files: those four tool files and `main.rs`, `offscreen.rs`.
+
+Steps:
+1. control.lua `shot`: optional `msg.hand` (item name). When it is set and a valid item, put one of
+   it in the first connected player's cursor (`player.cursor_stack.set_stack{name = hand, count = 1}`;
+   if the mod already has a "the player" helper, use it) before `take_screenshot`, and pass
+   `show_cursor_building_preview = msg.hand ~= nil`. Clear the cursor on the next tick (after the
+   screenshot is taken: `game.set_wait_for_screenshots_to_finish` is already called; clear in an
+   on_tick handler the tick after). An unknown item returns `shot_error` "no item NAME".
+2. capture.py: `--hand ITEM` and `--cursor X,Y` (tiles, default: the view centre `--at`).
+   `take_screenshot(..., hand=None)` sends `"hand"` when given. `run_client(..., hand=None,
+   cursor=None)` passes `--hand ITEM --cursor X,Y` to the client when given. main passes them.
+3. harness.py `run_case`: a case's optional `"hand"` and `"cursor"` go to both. Add a sentence to the
+   `_doc` list in cases.json describing them.
+4. Client `main.rs`: options `--hand ITEM` and `--cursor X,Y` (tiles; parse like `--at`), stored in
+   `Opts` and passed in `offscreen::Request` (`hand: Option<String>`, `cursor: Option<DVec2>`).
+   Add both to USAGE (offscreen only).
+5. `offscreen.rs`: when `hand` is Some, set `game.hand.item = Some(item)`. Then each loop iteration,
+   before `game.scene`, set `game.preview = game.work_out_preview(cursor, me, false)` with `cursor`
+   (default `at`) and `me` = the player's position if `game.player_pose(tick)` gives one (as main.rs
+   does). Nothing changes when `hand` is None.
+6. Tests: a unit test for the `--hand`/`--cursor` option parsing if main.rs has parse tests (follow
+   them); otherwise none for the client. `python3 -m py_compile` on the two Python files.
+
+Out of scope: running Factorio (the coder doesn't); whether the game's screenshot draws the preview
+at a cursor position: a factorio-tester checks that after the merge.
+
+Acceptance: `cargo test --workspace`, clippy and fmt clean; `python3 -m py_compile
+tools/capture/capture.py tools/capture/harness.py`; `luac -p` (or `luajit -bl`) on control.lua if
+either is installed.
