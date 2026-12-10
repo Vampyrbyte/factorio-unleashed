@@ -33,6 +33,9 @@ pub const SPRITE_ADDITIVE: u32 = 8;
 pub const SPRITE_GHOST: u32 = 16;
 /// A placed ghost (with `SPRITE_GHOST`): laid over the frame before the objects, not after.
 pub const SPRITE_GHOST_UNDER: u32 = 32;
+/// An overlay blended in display values, through the frame's non-sRGB view (pole supply areas):
+/// drawn after the shadows and before the placed ghosts.
+pub const SPRITE_AREA: u32 = 64;
 
 /// One sprite to draw: `tile` + `offset` is its north-west corner, in tiles.
 #[repr(C)]
@@ -104,6 +107,7 @@ pub(crate) struct SpritePass {
     shadow_pipeline: wgpu::RenderPipeline,
     light_pipeline: wgpu::RenderPipeline,
     ghost_pipeline: wgpu::RenderPipeline,
+    display_pipeline: wgpu::RenderPipeline,
     /// Each chunk's shoreline effect maps, drawn into the water mask.
     effects: HashMap<(i32, i32), (wgpu::Buffer, u32)>,
 }
@@ -257,6 +261,14 @@ impl SpritePass {
         // frame once, see ghost_pass.rs).
         let ghost_pipeline =
             make_pipeline("ghosts", "fs_ghost", format, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        // Overlays in display values (supply areas): through the non-sRGB view, so the blend is on the encoded
+        // values the game blends.
+        let display_pipeline = make_pipeline(
+            "display overlays",
+            "fs_display",
+            format.remove_srgb_suffix(),
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
         let max_layers = device.limits().max_texture_array_layers;
         let texture = Self::make_texture(device, 2);
         let bind_group = Self::make_bind_group(device, &layout, &texture, &sampler);
@@ -281,6 +293,7 @@ impl SpritePass {
             shadow_pipeline,
             light_pipeline,
             ghost_pipeline,
+            display_pipeline,
             effects: HashMap::new(),
         }
     }
@@ -503,6 +516,11 @@ impl SpritePass {
     /// Draws the prepared ghost sprites in `range` into the ghost buffer.
     pub(crate) fn draw_ghosts(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, range: Range<u32>) {
         self.draw_with(&self.ghost_pipeline, pass, camera, range);
+    }
+
+    /// Draws the prepared display-value overlays in `range` (supply areas) through the frame's non-sRGB view.
+    pub(crate) fn draw_display(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, range: Range<u32>) {
+        self.draw_with(&self.display_pipeline, pass, camera, range);
     }
 
     fn draw_with(
