@@ -1351,8 +1351,9 @@ impl Graphics {
     }
 
     /// Adds the game's buildability mark (the red striped square) on tile `tile` (whole tiles) to `out`:
-    /// the picture centred on the tile's centre plus its shift, with sort key `sub` as the last part,
-    /// at the end of the object pass. Nothing when the database has no such picture.
+    /// the picture centred on the tile's centre plus its shift, with sort key `sub` as the last part.
+    /// It sorts last on the object pass's air-object layer but for the cursor boxes: over the build
+    /// preview, as the game draws it. Nothing when the database has no such picture.
     pub fn place_collision_mark(&mut self, tile: [i64; 2], sub: u16, out: &mut Vec<(SortKey, SpriteInstance)>) {
         let Some(db) = self.db.take() else { return };
         if let Some(layer) = &db.buildability_collision {
@@ -1522,7 +1523,7 @@ pub fn tint_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize, tint:
         if let Some(layer) = layer {
             key.1 = layer;
             // A preview's ground pieces (belts) go to the object pass, first on its layer: over the placed
-            // ghosts and the real belts, under the rest of the preview (and over its collision marks).
+            // ghosts and the real belts, under the rest of the preview and its collision marks.
             if key.0 == 0 {
                 key.0 = OBJECT_PASS;
                 key.2 = i64::MIN + 2;
@@ -1535,11 +1536,11 @@ pub fn tint_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize, tint:
 }
 
 /// Where the buildability mark on `tile` (whole tiles) goes: its centre (tiles), the tile's centre plus
-/// the picture's `shift`, and its sort key. The key starts at the bottom of the AirObject layer, so the
-/// marks draw under a preview on that layer (a blocked preview is drawn over its marks, as the game does).
+/// the picture's `shift`, and its sort key. The key sits just below the cursor boxes (`i64::MAX`), so the
+/// marks draw over a preview on the AirObject layer, as the game does, and under the cursor boxes.
 fn collision_mark_at(tile: [i64; 2], shift: [f32; 2], sub: u16) -> ((f64, f64), SortKey) {
     let centre = (tile[0] as f64 + 0.5 + shift[0] as f64, tile[1] as f64 + 0.5 + shift[1] as f64);
-    (centre, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, i64::MIN + 1, sub))
+    (centre, (OBJECT_PASS, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, sub))
 }
 
 /// As `tint_placed`, and the kept sprites are ghosts: each gets `SPRITE_GHOST` and a ghost pass, so
@@ -2137,17 +2138,20 @@ mod tests {
     fn collision_mark_sits_on_its_tiles_centre_plus_the_shift() {
         let (centre, key) = collision_mark_at([3, -2], [0.0, 0.0], 7);
         assert_eq!(centre, (3.5, -1.5));
-        assert_eq!(key, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, i64::MIN + 1, 7));
+        assert_eq!(key, (OBJECT_PASS, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, 7));
         let (centre, key) = collision_mark_at([3, -2], [0.25, -0.5], 0);
         assert_eq!(centre, (3.75, -2.0));
         assert_eq!(key.4, 0);
     }
 
     #[test]
-    fn collision_marks_sort_before_the_rest_of_the_air_object_layer() {
-        let (_, key) = collision_mark_at([0, 0], [0.0, 0.0], 0);
-        assert_eq!(key.1, RenderLayer::AirObject);
-        assert_eq!((key.2, key.3), (i64::MIN + 1, i64::MIN + 1));
+    fn collision_marks_sort_over_the_preview_under_the_cursor_boxes() {
+        let (_, mark) = collision_mark_at([0, 0], [0.0, 0.0], 0);
+        // A preview's ground piece (a belt), its body far down the map, and the cursor box.
+        let ground = (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 2, 0, u16::MAX);
+        let body = (OBJECT_PASS, RenderLayer::AirObject, 1_000_000 * 256, 1_000_000 * 256, u16::MAX);
+        let cursor = (OBJECT_PASS, RenderLayer::AirObject, i64::MAX, i64::MAX, 0);
+        assert!(ground < mark && body < mark && mark < cursor);
     }
 
     #[test]
@@ -2184,7 +2188,7 @@ mod tests {
         let mut keys: Vec<SortKey> = vec![
             (LIGHT_PASS, RenderLayer::Object, 0, 0, 0),
             (GHOST_PASS, RenderLayer::Object, 0, 0, 0),
-            (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, i64::MIN + 1, 0),
+            (OBJECT_PASS, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, 0),
             (PLACED_GHOST_PASS, RenderLayer::Object, 0, 0, 0),
             (AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 0),
             (SHADOW_PASS, RenderLayer::Object, 0, 0, 0),
