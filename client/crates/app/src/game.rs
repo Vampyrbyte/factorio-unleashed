@@ -1777,6 +1777,8 @@ impl Game {
         };
         // The held pole's own area takes the preview's tint (see `areas` above).
         let held_tint = match (&self.preview, tints) {
+            // Out of reach the held pole's area is drawn as any pole's: the too-far tint's colour is over 1.
+            (Some(p), Some(_)) if p.verdict == Verdict::TooFar && !p.ghost => None,
             (Some(p), Some(t)) => Some(preview_look(p.verdict, p.ghost, &t).tint),
             _ => None,
         };
@@ -2106,7 +2108,7 @@ fn head_turn_ghost(turn_ghost: bool, head_real: bool) -> bool {
 struct PreviewLook {
     /// The colour the picture is multiplied by.
     tint: [f32; 4],
-    /// Drawn in the ghost pass (a ghost build, or out of reach).
+    /// Drawn in the ghost pass (a ghost build).
     ghost: bool,
     /// A belt animates, as it would once placed.
     animated: bool,
@@ -2115,12 +2117,12 @@ struct PreviewLook {
 }
 
 /// The look of a build preview for the check's verdict and whether it is a ghost build. Blocked is
-/// red whether or not it is a ghost (and marked); out of reach is a lighter ghost; a ghost is the
-/// game's ghost blue; else buildable, green and animated.
+/// red whether or not it is a ghost (and marked); out of reach is the game's too-far tint, animated, not
+/// a ghost; a ghost is the game's ghost blue; else buildable, green and animated.
 fn preview_look(v: Verdict, ghost_build: bool, t: &PreviewTints) -> PreviewLook {
     match (v, ghost_build) {
         (Verdict::Blocked, _) => PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true },
-        (Verdict::TooFar, false) => PreviewLook { tint: t.too_far, ghost: true, animated: false, marks: false },
+        (Verdict::TooFar, false) => PreviewLook { tint: t.too_far, ghost: false, animated: true, marks: false },
         (Verdict::Buildable, false) => PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false },
         (_, true) => PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false },
     }
@@ -2703,7 +2705,7 @@ mod tests {
         let t = PreviewTints::default();
         let buildable = PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false };
         let blocked = PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true };
-        let too_far = PreviewLook { tint: t.too_far, ghost: true, animated: false, marks: false };
+        let too_far = PreviewLook { tint: t.too_far, ghost: false, animated: true, marks: false };
         let ghost = PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false };
         assert_eq!(preview_look(Verdict::Buildable, false, &t), buildable);
         assert_eq!(preview_look(Verdict::Blocked, false, &t), blocked);

@@ -68,7 +68,7 @@ pub struct PreviewTints {
     pub buildable: [f32; 4],
     /// Drawn where it is blocked.
     pub not_buildable: [f32; 4],
-    /// Drawn where it can go but is out of reach: a lighter ghost.
+    /// Drawn where it can go but is out of reach: the game's `buildable_too_far`, in straight alpha (see `straight`).
     pub too_far: [f32; 4],
     /// Drawn for a ghost: the game's light ghost blue, opaque.
     pub ghost: [f32; 4],
@@ -77,15 +77,24 @@ pub struct PreviewTints {
 impl Default for PreviewTints {
     fn default() -> Self {
         let ghost = [147.0 / 255.0, 168.0 / 255.0, 1.0, 1.0];
-        Self { buildable: [0.4, 1.0, 0.4, 1.0], not_buildable: [1.0, 0.4, 0.4, 1.0], too_far: lighter(ghost), ghost }
+        Self {
+            buildable: [0.4, 1.0, 0.4, 1.0],
+            not_buildable: [1.0, 0.4, 0.4, 1.0],
+            too_far: straight([0.6, 0.6, 0.3, 0.1]),
+            ghost,
+        }
     }
 }
 
-/// A colour with each of its red, green and blue moved three quarters of the way to 1, and opaque.
-/// Halfway left an out-of-reach preview only 0.07 brighter than a ghost (mean display luminance,
-/// estimated 2026-12-06 from the measured ghost model); three quarters gives 0.106.
-fn lighter(c: [f32; 4]) -> [f32; 4] {
-    [(c[0] + 3.0) / 4.0, (c[1] + 3.0) / 4.0, (c[2] + 3.0) / 4.0, 1.0]
+/// A tint the game applies to premultiplied colour, as the sprite shader takes it (straight alpha): the
+/// colour divided by the alpha, not clamped, so the shader's colour-times-alpha gives the game's colour
+/// back (`[0.6, 0.6, 0.3, 0.1]` becomes `[6, 6, 3, 0.1]`: 0.6x the sprite's colour, covering a tenth).
+/// An alpha of 0 leaves it as it is.
+fn straight(c: [f32; 4]) -> [f32; 4] {
+    if c[3] <= 0.0 {
+        return c;
+    }
+    [c[0] / c[3], c[1] / c[3], c[2] / c[3], c[3]]
 }
 
 /// Everything the hand and the preview need to know about what can be built.
@@ -298,8 +307,9 @@ fn placeable_items(proto: &Value) -> Vec<String> {
 }
 
 /// The preview and ghost tints from `utility-constants.default`: the entity preview's buildable and
-/// not-buildable, and the shader ghost's tint with its alpha forced to 1. The too-far tint is the
-/// lighter ghost (see `PreviewTints::default`). A missing or unreadable one keeps its default.
+/// not-buildable, the too-far tint, and the shader ghost's tint with its alpha forced to 1. The too-far
+/// tint is the preview's `buildable_too_far`, in straight alpha (see `straight`). A missing or unreadable
+/// one keeps its default.
 fn tints(dump: &Value) -> PreviewTints {
     let mut t = PreviewTints::default();
     let Some(d) = dump.get("utility-constants").and_then(|u| u.get("default")) else { return t };
@@ -311,9 +321,11 @@ fn tints(dump: &Value) -> PreviewTints {
     };
     read(preview.and_then(|p| p.get("buildable")), &mut t.buildable);
     read(preview.and_then(|p| p.get("not_buildable")), &mut t.not_buildable);
+    let mut too_far = [0.6, 0.6, 0.3, 0.1];
+    read(preview.and_then(|p| p.get("buildable_too_far")), &mut too_far);
+    t.too_far = straight(too_far);
     if let Some(c) = d.get("ghost_shader_tint").and_then(|g| g.get("ghost_tint")).and_then(colour) {
         t.ghost = [c[0], c[1], c[2], 1.0];
-        t.too_far = lighter(t.ghost);
     }
     t
 }
@@ -558,8 +570,8 @@ mod tests {
         assert!(near4(db.tints.not_buildable, [1.0, 0.4, 0.4, 1.0]));
         // The ghost is the shader ghost's colour, opaque whatever its alpha.
         assert!(near4(db.tints.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 1.0]));
-        // The too-far tint is the ghost moved three quarters of the way to white, not the preview's too-far tint.
-        assert!(near4(db.tints.too_far, [(3.0 + 147.0 / 255.0) / 4.0, (3.0 + 168.0 / 255.0) / 4.0, 1.0, 1.0]));
+        // The preview's too-far tint, its colour taken out of its alpha (unclamped).
+        assert!(db.tints.too_far.iter().zip([6.0, 6.0, 3.0, 0.1]).all(|(x, y)| (x - y).abs() < 1e-4));
     }
 
     #[test]
@@ -567,7 +579,15 @@ mod tests {
         let t = PreviewTints::default();
         assert!(near4(t.buildable, [0.4, 1.0, 0.4, 1.0]));
         assert!(near4(t.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 1.0]));
-        assert!(near4(t.too_far, [(3.0 + 147.0 / 255.0) / 4.0, (3.0 + 168.0 / 255.0) / 4.0, 1.0, 1.0]));
+        assert!(t.too_far.iter().zip([6.0, 6.0, 3.0, 0.1]).all(|(x, y)| (x - y).abs() < 1e-4));
+    }
+
+    #[test]
+    fn straight_takes_the_colour_out_of_the_alpha() {
+        assert!(near4(straight([0.4, 1.0, 0.4, 1.0]), [0.4, 1.0, 0.4, 1.0]));
+        assert!(near4(straight([0.0, 0.0, 0.0, 0.0]), [0.0; 4]));
+        let s = straight([0.2, 0.1, 0.05, 0.5]);
+        assert!(s.iter().zip([0.4, 0.2, 0.1, 0.5]).all(|(x, y)| (x - y).abs() < 1e-6));
     }
 
     #[test]
