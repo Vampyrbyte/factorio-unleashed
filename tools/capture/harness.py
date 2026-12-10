@@ -62,8 +62,10 @@ def run_case(args, case, out):
     out.mkdir(parents=True, exist_ok=True)
     at, zoom, size = case["at"], float(case.get("zoom", 1)), case.get("size", "1024x1024")
     try:
-        capture.run_client(args, out / "ours.png", at, zoom, size)
-        shot, tick = capture.take_screenshot(args, case["name"], at, zoom, size, int(case.get("water_tick", 0)))
+        hand = case.get("hand")
+        capture.run_client(args, out / "ours.png", at, zoom, size, hand=hand, cursor=case.get("cursor"))
+        shot, tick = capture.take_screenshot(args, case["name"], at, zoom, size, int(case.get("water_tick", 0)),
+                                             hand=hand)
         shutil.copyfile(shot, out / "game.png")
         scores = diff.score(out / "game.png", out / "ours.png", out)
     except (SystemExit, ValueError, OSError) as e:  # capture.py's failures exit; carry on with the rest

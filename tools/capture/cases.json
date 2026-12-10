@@ -6,6 +6,7 @@
   "at y 21). Each case: at (X,Y tiles), zoom (default 1), size (WxH, default 1024x1024), water_tick",
   "(default 0), optionally crop [x, y, w, h] for the report (default: the worst-scoring window), and look:",
   "what a person checks in it with look.py.",
+  "A case may also have `hand` (an item name) and `cursor` (X,Y tiles, default `at`): both sides are captured with that item in the hand and its building preview shown, the client's at `cursor`.",
   "A case with `play` (a list of steps) is played by a person in look.py: it isn't captured (harness.py skips it), and look.py prints the steps and the keys the client read from the running game's config (the case's `controls`, else the walking and mining ones). A play case's `setup` ({research, items, quickbar}) is applied to the player before the client opens."
  ],
  "scenes": [
