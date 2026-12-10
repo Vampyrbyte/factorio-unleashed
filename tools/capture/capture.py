@@ -101,6 +101,9 @@ def parse_args():
     ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics", "movers", "splitters", "ghosts", "ghosts-bare", "pipe-ends", "preview"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
+    ap.add_argument("--fast-replace-table", action="store_true",
+                    help="write the game's fast-replace table (belts, undergrounds, splitters held over each other, every facing) "
+                         "to fast_replace.json in the output folder, and take no screenshots")
     ap.add_argument("--water-tick", type=int, default=0, help="the game screenshot's water animation tick (default 0)")
     ap.add_argument("--daytime", type=float,
                     help="time of day, 0 noon to 0.5 midnight (default: the screenshot at noon, the surface as it is)")
@@ -636,6 +639,25 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     grab = None
     with session(args) as save:
+        if args.fast_replace_table:
+            x, y = (float(v) for v in args.at.split(","))
+            rel = "capture/fast-replace.json"
+            target = INSTANCE / "write" / "script-output" / rel
+            if target.exists():
+                target.unlink()
+            reply = request(args, {"t": "fast_replace", "x": x, "y": y, "path": rel},
+                            ("fast_replace_done", "shot_error"))
+            if reply["t"] == "shot_error":
+                sys.exit(f"the fast-replace table failed: {reply.get('error')}")
+            deadline = time.time() + args.timeout
+            while not target.exists() and time.time() < deadline:
+                time.sleep(0.25)
+            if not target.exists():
+                sys.exit(f"the fast-replace table never appeared at {target}")
+            shutil.copyfile(target, out / "fast_replace.json")
+            log(f"fast-replace table: {reply.get('rows')} rows in {out / 'fast_replace.json'}"
+                + (f" (failed: {reply['failed']})" if reply.get("failed") else ""))
+            return
         if args.scene:
             paint_scene(args, args.scene, args.scene_at or args.at)
         if args.daytime is not None:

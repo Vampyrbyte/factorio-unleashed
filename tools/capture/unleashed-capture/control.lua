@@ -26,6 +26,15 @@
 -- "splitters" three splitters fed and emptied by loaders on infinity chests: an output priority, a
 -- blocked output and saturated inputs.
 --
+-- The game's fast-replace table (capture.py --fast-replace-table):
+--   {"t":"fast_replace", "id":N, "x":X, "y":Y, "path":"capture/fast-replace.json"}
+-- clears a patch of grass at X,Y, places each layout of belts, undergrounds and splitters there, and
+-- holds a belt, underground or splitter over them in every facing and spot that touches them. It writes
+-- a JSON array of rows to script-output/<path>, and the reply is
+--   {"t":"fast_replace_done", "id":N, "path":PATH, "rows":COUNT, "failed":[...]}
+-- ("failed" lists the layouts that didn't place). A row's fast_replace and cursor are the game's
+-- answers, or "error: ..." if the call raised.
+
 -- Moving the player, for a person to look at a view (look.py):
 --   {"t":"goto", "id":N, "x":X, "y":Y, "zoom":Z}
 -- teleports the first player's character to X,Y and sets their zoom; the reply is
@@ -868,6 +877,182 @@ local function preview_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
 
+-- The layouts of placed belts, undergrounds and splitters for the fast-replace table. Each takes the
+-- placed direction and returns its entities, positioned relative to the table's centre.
+local FR_LAYOUT_NAMES = { "belt", "belt-pair", "underground-input", "underground-output", "splitter" }
+local FR_LAYOUTS = {
+  belt = function(pd)
+    return { { name = "transport-belt", position = { 0.5, 0.5 }, direction = pd } }
+  end,
+  ["belt-pair"] = function(pd)
+    local second = (pd == defines.direction.north or pd == defines.direction.south) and { 1.5, 0.5 } or { 0.5, 1.5 }
+    return {
+      { name = "transport-belt", position = { 0.5, 0.5 }, direction = pd },
+      { name = "transport-belt", position = second, direction = pd },
+    }
+  end,
+  ["underground-input"] = function(pd)
+    return { { name = "underground-belt", position = { 0.5, 0.5 }, direction = pd, type = "input" } }
+  end,
+  ["underground-output"] = function(pd)
+    return { { name = "underground-belt", position = { 0.5, 0.5 }, direction = pd, type = "output" } }
+  end,
+  splitter = function(pd)
+    local at = (pd == defines.direction.north or pd == defines.direction.south) and { 1.0, 0.5 } or { 0.5, 1.0 }
+    return { { name = "splitter", position = at, direction = pd } }
+  end,
+}
+local FR_HELD = { "transport-belt", "underground-belt", "splitter" }
+local FR_DIRS = { defines.direction.north, defines.direction.east, defines.direction.south, defines.direction.west }
+local FR_DIR_NAMES = {
+  [defines.direction.north] = "north", [defines.direction.east] = "east",
+  [defines.direction.south] = "south", [defines.direction.west] = "west",
+}
+
+-- A collision box as {left, top, right, bottom} offsets from the centre, turned for east and west.
+local function fr_box(name, dir)
+  local bb = prototypes.entity[name].collision_box
+  local l, t = bb.left_top.x, bb.left_top.y
+  local r, b = bb.right_bottom.x, bb.right_bottom.y
+  if dir == defines.direction.east or dir == defines.direction.west then
+    return { t, l, b, r }
+  end
+  return { l, t, r, b }
+end
+
+-- Whether two boxes ({left, top, right, bottom}) overlap, touching not counting.
+local function fr_overlaps(a, b)
+  return a[1] < b[3] and b[1] < a[3] and a[2] < b[4] and b[2] < a[4]
+end
+
+-- Whether a held entity may sit at the half-tile spot (hx, hy) (in half tiles from the centre). A 1x1
+-- entity needs both centre offsets to end in .5, a splitter across the belt needs the offset along
+-- its width whole and the other ending in .5.
+local function fr_spot_fits(held, hd, hx, hy)
+  if held == "splitter" then
+    if hd == defines.direction.north or hd == defines.direction.south then
+      return hx % 2 == 0 and hy % 2 == 1
+    end
+    return hx % 2 == 1 and hy % 2 == 0
+  end
+  return hx % 2 == 1 and hy % 2 == 1
+end
+
+-- Whether the held entity at (dx, dy) overlaps the box of any of the layout's entities.
+local function fr_touches(entries, held, hd, dx, dy)
+  local hb = fr_box(held, hd)
+  local hbox = { dx + hb[1], dy + hb[2], dx + hb[3], dy + hb[4] }
+  for _, en in ipairs(entries) do
+    local pb = fr_box(en.name, en.direction)
+    local px, py = en.position[1], en.position[2]
+    if fr_overlaps(hbox, { px + pb[1], py + pb[2], px + pb[3], py + pb[4] }) then
+      return true
+    end
+  end
+  return false
+end
+
+-- The game's fast-replace table: for each layout of placed belts, undergrounds and splitters, and each
+-- held belt, underground or splitter over them (facing each way, at each spot that touches them), whether
+-- the game fast-replaces there and lets the cursor build. Written to script-output/<msg.path>.
+local function fast_replace_table(msg)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local surface = game.surfaces["nauvis"]
+  local player = game.get_player(1)
+  if not player then
+    return { t = "shot_error", id = msg.id, error = "no player" }
+  end
+  if player.character then
+    player.teleport({ cx - 5.5, cy + 0.5 })
+  end
+
+  local area = { { cx - 3, cy - 3 }, { cx + 5, cy + 5 } }
+  -- Removes the test entities (not the character) from the area; tiles and decoratives are left alone.
+  local function wipe()
+    for _, e in pairs(surface.find_entities_filtered { area = area }) do
+      if e.type ~= "character" then e.destroy() end
+    end
+  end
+  wipe()
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 3, cy + 4 do
+    for x = cx - 3, cx + 4 do
+      tiles[#tiles + 1] = { name = "grass-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+
+  -- Places one layout's entities; false if any of them isn't made.
+  local function build(entries)
+    wipe()
+    for _, en in ipairs(entries) do
+      local e = surface.create_entity {
+        name = en.name, position = { cx + en.position[1], cy + en.position[2] },
+        direction = en.direction, type = en.type, force = "player",
+      }
+      if not e then return false end
+    end
+    return true
+  end
+
+  -- Asks the game about one held entity at one spot, both calls guarded.
+  local function probe(layout, pd, held, hd, dx, dy)
+    local pos = { cx + dx, cy + dy }
+    local function try(f)
+      local ok, v = pcall(f)
+      if ok then return v end
+      return "error: " .. tostring(v)
+    end
+    local fast = try(function()
+      return surface.can_fast_replace { name = held, position = pos, direction = hd, force = "player" }
+    end)
+    player.cursor_stack.set_stack { name = held, count = 1 }
+    local cursor = try(function()
+      return player.can_build_from_cursor { position = pos, direction = hd }
+    end)
+    return {
+      layout = layout, placed_dir = pd, held = held, held_dir = hd, dx = dx, dy = dy,
+      fast_replace = fast, cursor = cursor,
+    }
+  end
+
+  local rows, failed = {}, {}
+  for _, layout in ipairs(FR_LAYOUT_NAMES) do
+    for _, pd in ipairs(FR_DIRS) do
+      local entries = FR_LAYOUTS[layout](pd)
+      local pending, good = {}, true
+      for _, held in ipairs(FR_HELD) do
+        for _, hd in ipairs(FR_DIRS) do
+          for hx = -2, 6 do
+            for hy = -2, 6 do
+              local dx, dy = hx / 2, hy / 2
+              if good and fr_spot_fits(held, hd, hx, hy) and fr_touches(entries, held, hd, dx, dy) then
+                local ok, built = pcall(build, entries)
+                if ok and built then
+                  pending[#pending + 1] = probe(layout, pd, held, hd, dx, dy)
+                else
+                  good = false
+                end
+              end
+            end
+          end
+        end
+      end
+      if good then
+        for _, row in ipairs(pending) do rows[#rows + 1] = row end
+      else
+        failed[#failed + 1] = layout .. " " .. FR_DIR_NAMES[pd]
+      end
+    end
+  end
+
+  player.cursor_stack.clear()
+  wipe()
+  helpers.write_file(msg.path, helpers.table_to_json(rows), false)
+  return { t = "fast_replace_done", id = msg.id, path = msg.path, rows = #rows, failed = failed }
+end
+
 -- Things that keep moving: biters walking to and fro between two spots, a car driving a circle and a
 -- character walking a square. tick_movers keeps them going.
 local DIRS = {
@@ -1250,7 +1435,7 @@ local function play_setup(msg)
   return { t = "setup_done", id = msg.id, missing = missing }
 end
 
-local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup, hold = hold, gui = view_gui, mark = mark }
+local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup, hold = hold, gui = view_gui, mark = mark, fast_replace = fast_replace_table }
 
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)
