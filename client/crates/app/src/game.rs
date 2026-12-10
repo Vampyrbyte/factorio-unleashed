@@ -622,12 +622,20 @@ impl Game {
         if !self.playing {
             return None;
         }
+        let item = self.hand.item.as_deref()?;
+        let ghost = shift || count(&self.world.main_slots, item) == 0;
+        self.preview_as(at, me, ghost)
+    }
+
+    /// The hand's preview at `at` as `work_out_preview` makes it, a ghost or not as `ghost` says, also
+    /// while not playing: an offscreen capture with an item in the hand (`--hand`) shows the game's
+    /// real preview of the cursor's item, which its own inventory need not hold.
+    pub fn preview_as(&self, at: [f64; 2], me: Option<[f64; 2]>, ghost: bool) -> Option<Preview> {
         let db = building_of(self.graphics.as_ref())?;
         let item = self.hand.item.as_deref()?;
         let (entity, proto) = db.item_entity(item)?;
         let dir = self.hand.build_dir(proto);
         let pos = proto.snapped(at, dir);
-        let ghost = shift || count(&self.world.main_slots, item) == 0;
         let builder = match (me, self.character_build(db)) {
             (Some(pos), Some(proto)) => Some(Builder { pos, proto }),
             _ => None,

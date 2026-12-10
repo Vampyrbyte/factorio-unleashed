@@ -51,6 +51,9 @@ local function reply(port, who, msg)
   pcall(helpers.send_udp, port, helpers.table_to_json(msg), who)
 end
 
+-- The tick after which a hand put in the cursor for a screenshot is cleared.
+local clear_cursor_at = nil
+
 local function shot(msg, event)
   local surface = game.surfaces[msg.surface or "nauvis"]
   if not surface then
@@ -60,6 +63,18 @@ local function shot(msg, event)
   if path:find("%.%.") then
     return { t = "shot_error", id = msg.id, error = "bad path" }
   end
+  local hand = msg.hand
+  if hand ~= nil then
+    if not prototypes.item[hand] then
+      return { t = "shot_error", id = msg.id, error = "no item " .. tostring(hand) }
+    end
+    local player = game.get_player(1)
+    if not (player and player.connected) then
+      return { t = "shot_error", id = msg.id, error = "no player" }
+    end
+    player.cursor_stack.set_stack { name = hand, count = 1 }
+    clear_cursor_at = game.tick + 1
+  end
   game.take_screenshot {
     surface = surface,
     position = { tonumber(msg.x) or 0, tonumber(msg.y) or 0 },
@@ -68,7 +83,7 @@ local function shot(msg, event)
     path = path,
     show_gui = false,
     show_entity_info = false,
-    show_cursor_building_preview = false,
+    show_cursor_building_preview = hand ~= nil,
     anti_alias = false,
     hide_clouds = true,
     hide_fog = true,
@@ -1091,6 +1106,11 @@ script.on_event(defines.events.on_tick, function()
     hands_job = nil
   end
   burst_tick()
+  if clear_cursor_at and game.tick >= clear_cursor_at then
+    clear_cursor_at = nil
+    local player = game.connected_players[1]
+    if player then player.cursor_stack.clear() end
+  end
   if storage.movers then tick_movers() end
   if not script.active_mods["unleashed-bridge"] then
     pcall(helpers.recv_udp)

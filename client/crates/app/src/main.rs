@@ -74,6 +74,8 @@ Usage: unleashed [options]
   --offscreen OUT.png       No window: draw one view once it has loaded, write it to OUT.png, exit
                             (for comparing with the game's screenshots; see tools/capture)
     --at X,Y                  The view's centre in tiles (default 0,0)
+    --hand ITEM               Draw with ITEM in the hand and its building preview at the cursor
+    --cursor X,Y              The cursor's tile for --hand (default: the view's centre)
     --size WxH                The image size in pixels (default 1024x1024)
     --timeout SECONDS         Give up if the view hasn't loaded by then (default 60)
   --daytime D               Draw this time of day (0 noon, 0.5 midnight) instead of the game's
@@ -109,6 +111,10 @@ struct Options {
     timeout: f64,
     /// `--daytime`: draw this time of day instead of the game's.
     daytime: Option<f32>,
+    /// `--hand`: the item in the hand (offscreen only).
+    hand: Option<String>,
+    /// `--cursor`: where the hand's preview is, in tiles (offscreen only).
+    cursor: Option<DVec2>,
 }
 
 fn parse_args() -> Result<Options> {
@@ -132,6 +138,8 @@ fn parse_args() -> Result<Options> {
         size: (1024, 1024),
         timeout: 60.0,
         daytime: None,
+        hand: None,
+        cursor: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -181,6 +189,15 @@ fn parse_args() -> Result<Options> {
             "--offscreen" => {
                 let Some(v) = args.next() else { bail!("--offscreen needs an output path") };
                 opts.offscreen = Some(v.into());
+            }
+            "--hand" => {
+                let Some(v) = args.next() else { bail!("--hand needs an item name") };
+                opts.hand = Some(v);
+            }
+            "--cursor" => {
+                let Some(v) = args.next() else { bail!("--cursor needs X,Y") };
+                let Some((x, y)) = v.split_once(',') else { bail!("--cursor needs X,Y, got {v:?}") };
+                opts.cursor = Some(DVec2::new(x.trim().parse()?, y.trim().parse()?));
             }
             "--at" => {
                 let Some(v) = args.next() else { bail!("--at needs X,Y") };
@@ -873,6 +890,8 @@ fn main() -> Result<()> {
             binary: !opts.json,
             factorio: opts.factorio,
             daytime: opts.daytime,
+            hand: opts.hand,
+            cursor: opts.cursor,
         });
     }
     let event_loop = EventLoop::new()?;

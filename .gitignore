@@ -17,3 +17,5 @@ data-raw-dump.json
 /.claude/worktrees/
 /client/target-own/
 /target-own/
+/target-*/
+/client/target-*/

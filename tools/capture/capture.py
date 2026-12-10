@@ -92,6 +92,10 @@ def parse_args():
     ap.add_argument("--water-tick", type=int, default=0, help="the game screenshot's water animation tick (default 0)")
     ap.add_argument("--daytime", type=float,
                     help="time of day, 0 noon to 0.5 midnight (default: the screenshot at noon, the surface as it is)")
+    ap.add_argument("--hand", metavar="ITEM",
+                    help="capture with ITEM in the player's cursor and its building preview shown (both sides)")
+    ap.add_argument("--cursor", metavar="X,Y",
+                    help="with --hand: the client's preview tile (default: --at)")
     args = ap.parse_args()
     if args.burst is not None:
         if not args.game_only:
@@ -254,7 +258,7 @@ def session(args):
             game.stop()
 
 
-def run_client(args, out_png, at, zoom, size, daytime=None):
+def run_client(args, out_png, at, zoom, size, daytime=None, hand=None, cursor=None):
     """The client's offscreen render of a view, into out_png (its log beside it as client.log)."""
     cmd = [
         args.client, "--offscreen", out_png, "--at", at, "--zoom", str(zoom), "--size", size,
@@ -262,6 +266,8 @@ def run_client(args, out_png, at, zoom, size, daytime=None):
     ]
     if daytime is not None:
         cmd += ["--daytime", str(daytime)]
+    if hand is not None:
+        cmd += ["--hand", hand, "--cursor", cursor or at]
     log("client: " + " ".join(map(str, cmd)))
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout + 30)
     (out_png.parent / "client.log").write_text(r.stdout + r.stderr)
@@ -308,7 +314,7 @@ def set_daytime(args):
     time.sleep(1)  # lamps switch over the next ticks
 
 
-def take_screenshot(args, name, at, zoom, size, water_tick=0, daytime=0):
+def take_screenshot(args, name, at, zoom, size, water_tick=0, daytime=0, hand=None):
     """The game's screenshot of a view; returns its path (in the instance's script-output) and tick."""
     x, y = (float(v) for v in at.split(","))
     w, h = (int(v) for v in size.split("x"))
@@ -316,8 +322,11 @@ def take_screenshot(args, name, at, zoom, size, water_tick=0, daytime=0):
     target = INSTANCE / "write" / "script-output" / rel
     if target.exists():
         target.unlink()
-    reply = request(args, {"t": "shot", "x": x, "y": y, "zoom": zoom, "w": w, "h": h, "path": rel,
-                           "daytime": daytime, "water_tick": water_tick}, ("shot_queued", "shot_error"))
+    msg = {"t": "shot", "x": x, "y": y, "zoom": zoom, "w": w, "h": h, "path": rel,
+           "daytime": daytime, "water_tick": water_tick}
+    if hand is not None:
+        msg["hand"] = hand
+    reply = request(args, msg, ("shot_queued", "shot_error"))
     if reply["t"] == "shot_error":
         sys.exit(f"the screenshot failed: {reply.get('error')}")
     log(f"game screenshot queued at tick {reply.get('tick')}")
@@ -372,7 +381,7 @@ def main():
         if args.daytime is not None:
             set_daytime(args)
         if not args.game_only:
-            run_client(args, out / "ours.png", args.at, args.zoom, args.size, args.daytime)
+            run_client(args, out / "ours.png", args.at, args.zoom, args.size, args.daytime, args.hand, args.cursor)
         else:
             time.sleep(10 if args.burst else 3)  # let the game settle after loading (smoke needs time to fill the air)
         if args.burst:
@@ -387,7 +396,7 @@ def main():
                 log(f"background in {out / 'background.png'}")
             return
         shot, tick = take_screenshot(args, args.name, args.at, args.zoom, args.size, args.water_tick,
-                                     args.daytime or 0)
+                                     args.daytime or 0, args.hand)
         shutil.copyfile(shot, out / "game.png")
     (out / "capture.json").write_text(json.dumps({
         "save": str(save), "at": args.at, "zoom": args.zoom, "size": args.size, "game_tick": tick,

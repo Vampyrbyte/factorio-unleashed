@@ -32,6 +32,10 @@ pub struct Request {
     pub factorio: Option<PathBuf>,
     /// `--daytime`: draw this time of day instead of the game's.
     pub daytime: Option<f32>,
+    /// `--hand`: an item to hold, with its building preview shown.
+    pub hand: Option<String>,
+    /// `--cursor`: the preview's tile (default: `at`).
+    pub cursor: Option<DVec2>,
 }
 
 /// What's known of the view so far; the picture is taken once this stops changing.
@@ -71,6 +75,7 @@ pub fn run(req: Request) -> Result<()> {
     // Captures compare against the game's own frame of the same tick: movers are drawn at the tick.
     game.glide_movers = false;
     game.playing = false;
+    game.hand.item = req.hand.clone();
 
     let mut camera = Camera::new();
     camera.centre = req.at;
@@ -86,6 +91,11 @@ pub fn run(req: Request) -> Result<()> {
         // The camera stays where it was asked to be, whatever the session's player position.
         let _ = game.update(&mut renderer);
         game.follow_camera(view.centre, half_extent);
+        if req.hand.is_some() {
+            let me = game.player_pose(game.world.tick as f64).map(|p| p.pos);
+            let cursor = req.cursor.unwrap_or(req.at);
+            game.preview = game.preview_as(cursor.into(), me, false);
+        }
         let (sprites, boxes, _) = game.scene(view.centre, half_extent, game.world.tick as f64);
         let (n_sprites, n_boxes) = (sprites.len(), boxes.len());
         let progress = Progress {
@@ -116,6 +126,10 @@ pub fn run(req: Request) -> Result<()> {
         std::thread::sleep(Duration::from_millis(5));
     }
 
+    if req.hand.is_some() {
+        let me = game.player_pose(game.world.tick as f64).map(|p| p.pos);
+        game.preview = game.preview_as(req.cursor.unwrap_or(req.at).into(), me, false);
+    }
     let (sprites, boxes, lighting) = game.scene(view.centre, half_extent, game.world.tick as f64);
     renderer.set_lighting(lighting);
     let pixels = renderer.capture(&view, sprites, boxes)?;
