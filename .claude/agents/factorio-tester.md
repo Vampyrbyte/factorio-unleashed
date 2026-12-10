@@ -60,7 +60,7 @@ If something needs fixing, describe it and leave the fix to the caller.
   - `--nested` (capture.py and harness.py): runs the capture Factorio hidden in a headless
     gamescope on its own X display (nothing on the user's desktop, no `--output` check). With
     `--window-grab` the game's pointer is moved to the `--cursor` tile first. The log's "up hidden"
-    line gives the process group; with `--keep-open`, stop it with `kill -INT -- -<group>`.
+    line gives the process group; with `--keep-open`, stop it with `kill -INT <factorio pid>` first, then `kill -TERM -- -<group>` (signalling the whole group at once crashes Factorio).
     gamescope inherits the capture lock's file descriptor, so the lock stays held until it exits.
 - **Re-score two images:** `tools/capture/diff.py game.png ours.png [--out DIR]`.
 - **Metrics:** MAE (lower is better), the % of pixels off by more than 8 and more than 32
