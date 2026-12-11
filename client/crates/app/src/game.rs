@@ -19,7 +19,8 @@ use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
 use crate::graphics::{
-    BoxKind, Fluid, Graphics, Placed, SortKey, WireEnds, position_variation, splitter_tiles, stack_offsets,
+    BoxKind, Fluid, Graphics, Placed, SortKey, WireEnds, display_placed, position_variation, splitter_tiles,
+    stack_offsets,
 };
 use crate::ground::{NearGround, blocking_ids};
 use crate::hand::{Hand, Pipette, Slot, count, held_slot};
@@ -1817,6 +1818,7 @@ impl Game {
             // The build preview: the hand's entity at its spot, tinted by what the check said.
             if let (Some(p), Some(tints)) = (&self.preview, tints) {
                 let look = preview_look(p.verdict, p.ghost, &tints);
+                let preview_start = self.sorted.len();
                 let x = (p.pos[0] * FIXED_ONE).round() as i64;
                 let y = (p.pos[1] * FIXED_ONE).round() as i64;
                 // The preview's kind from the build data. An underground belt that would pair with one
@@ -1873,6 +1875,10 @@ impl Game {
                     }
                 }
                 g.place(&placed, &mut self.sorted);
+                // Out of reach, the preview (its caps too) blends in display values, as the game's too-far tint does.
+                if look.display {
+                    display_placed(&mut self.sorted[preview_start..]);
+                }
                 // An underground that would pair shows the gap to its partner, the partner's tile boxed.
                 // The gap is the belt's (or pipe's) picture, turned the way the belt runs, and tinted
                 // the max distance's tint at the max distance.
@@ -2114,17 +2120,25 @@ struct PreviewLook {
     animated: bool,
     /// Its blocked tiles get the collision mark.
     marks: bool,
+    /// Blended in display values (`display_placed`): out of reach.
+    display: bool,
 }
 
 /// The look of a build preview for the check's verdict and whether it is a ghost build. Blocked is
 /// red whether or not it is a ghost (and marked); out of reach is the game's too-far tint, animated, not
-/// a ghost; a ghost is the game's ghost blue; else buildable, green and animated.
+/// a ghost, and blended in display values; a ghost is the game's ghost blue; else buildable, green and animated.
 fn preview_look(v: Verdict, ghost_build: bool, t: &PreviewTints) -> PreviewLook {
     match (v, ghost_build) {
-        (Verdict::Blocked, _) => PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true },
-        (Verdict::TooFar, false) => PreviewLook { tint: t.too_far, ghost: false, animated: true, marks: false },
-        (Verdict::Buildable, false) => PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false },
-        (_, true) => PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false },
+        (Verdict::Blocked, _) => {
+            PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true, display: false }
+        }
+        (Verdict::TooFar, false) => {
+            PreviewLook { tint: t.too_far, ghost: false, animated: true, marks: false, display: true }
+        }
+        (Verdict::Buildable, false) => {
+            PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false, display: false }
+        }
+        (_, true) => PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false, display: false },
     }
 }
 
@@ -2703,10 +2717,10 @@ mod tests {
     #[test]
     fn the_preview_look_follows_the_verdict_and_ghosts() {
         let t = PreviewTints::default();
-        let buildable = PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false };
-        let blocked = PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true };
-        let too_far = PreviewLook { tint: t.too_far, ghost: false, animated: true, marks: false };
-        let ghost = PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false };
+        let buildable = PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false, display: false };
+        let blocked = PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true, display: false };
+        let too_far = PreviewLook { tint: t.too_far, ghost: false, animated: true, marks: false, display: true };
+        let ghost = PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false, display: false };
         assert_eq!(preview_look(Verdict::Buildable, false, &t), buildable);
         assert_eq!(preview_look(Verdict::Blocked, false, &t), blocked);
         // A blocked ghost build is drawn as blocked: red, not a ghost, marked.

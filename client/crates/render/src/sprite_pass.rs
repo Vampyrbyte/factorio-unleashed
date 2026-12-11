@@ -36,6 +36,9 @@ pub const SPRITE_GHOST_UNDER: u32 = 32;
 /// An overlay blended in display values, through the frame's non-sRGB view (pole supply areas):
 /// drawn after the shadows and before the placed ghosts.
 pub const SPRITE_AREA: u32 = 64;
+/// A build preview blended in display values through the frame's non-sRGB view (`fs_display`): the
+/// out-of-reach preview. Drawn after the objects and before the ghost previews.
+pub const SPRITE_DISPLAY: u32 = 128;
 
 /// One sprite to draw: `tile` + `offset` is its north-west corner, in tiles.
 #[repr(C)]
@@ -518,7 +521,8 @@ impl SpritePass {
         self.draw_with(&self.ghost_pipeline, pass, camera, range);
     }
 
-    /// Draws the prepared display-value overlays in `range` (supply areas) through the frame's non-sRGB view.
+    /// Draws the prepared sprites in `range` blended in display values, through the frame's non-sRGB view: the
+    /// supply areas ([`SPRITE_AREA`]) and the out-of-reach preview ([`SPRITE_DISPLAY`]).
     pub(crate) fn draw_display(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, range: Range<u32>) {
         self.draw_with(&self.display_pipeline, pass, camera, range);
     }
