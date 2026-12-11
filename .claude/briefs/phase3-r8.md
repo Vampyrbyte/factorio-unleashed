@@ -328,3 +328,44 @@ release build (before) and the FR2 release build (after), each `--nested --windo
 - the `ghosts` scene, cursor on a tile of the real east splitter: red with the box in both, before and after;
 - the `preview` scene case D (`--hand splitter` over the north pair): green in both, before and after.
 Report each crop's MAE against the game window before and after.
+
+## FR3 (client): an underground over the same underground is red, unmarked
+
+Evidence: the user (2026-12-11), in the game: an underground held over an underground of the same tier is red in
+all 4 facings, with no red striped box. Another tier over it is green in the same orientation (FR2 already:
+rel 0 over an entrance, rel 8 over an exit, which looks the same), else red WITH the box (FR2 already marks it).
+The game's table agrees on buildable/not (same tier: cursor false in every facing). A window-grab capture of this
+case (captures/ugug-in, ugug-out) showed green in the game and is not trusted; this fix is checked by play test.
+
+Goal: in `client/crates/app/src/placement.rs`, the same underground over the same underground is never built
+over, and its obstacle is not marked.
+
+Files: `client/crates/app/src/placement.rs` only.
+
+Steps:
+1. In `belt_replaces`, the `("underground-belt", "underground-belt")` arm becomes
+   `if named { Some(false) } else if e.belt_output { Some(rev) } else { Some(same) }`.
+   In its doc comment, replace "or both are the same underground (not measured: the old rule stands)" with
+   "The same underground over the same underground is never built over (the user, in the game)." and fix the
+   sentence's list so it reads "None when either isn't of the family, or their fast-replace groups differ (or are
+   None)."
+2. In `entity_obstacles`, the push in the `belt_replaces` hook becomes
+   ```rust
+   // Unmarked: the same entity facing the same way at our spot, or the same underground in any facing.
+   let unmarked = same && at_spot && (e.dir == dir || proto.kind == "underground-belt");
+   out.push((b, !unmarked));
+   ```
+3. Tests (tests module, using `belt_family`, `dir_at`, `entity`, `place` as FR2's tests do):
+   - `the_same_underground_over_an_underground_is_red_without_a_mark`: for `belt_output` false and then true
+     (a fresh world and db each time), `ug` (id 40) at (3.5, 3.5) dir 0. `ug` at (3.5, 3.5) is Blocked for
+     dirs 0, 4, 8 and 12, and `blocked_tiles(&w, &db, "ug", &db.entities["ug"], [3.5, 3.5], d, None)` is empty
+     for each of them.
+   - `another_tier_of_underground_the_wrong_way_is_marked`: `ug` (id 40) at (3.5, 3.5) dir 0, entrance:
+     `fast-ug` dir 4 is Blocked and `blocked_tiles(&w, &db, "fast-ug", &db.entities["fast-ug"], [3.5, 3.5], 4, None)`
+     is `vec![[3, 3]]`.
+   No existing test should change; if one fails, stop and report it instead of editing it.
+
+Out of scope: anything else in placement, the preview drawing, the bridge.
+
+Acceptance: `cd client && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --workspace`
+all pass (use `CARGO_TARGET_DIR=target-<worktree>`). Play test (look.py), not a capture.
