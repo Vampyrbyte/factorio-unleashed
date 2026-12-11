@@ -190,7 +190,8 @@ fn belt_replaces(
 /// doesn't know and entities whose masks don't collide are skipped. An entity of our fast-replace group
 /// inside our box is replaced (not an obstacle). The same entity facing another way at our spot is
 /// replaced too. The same entity facing the same way at our spot blocks, but is not marked. Belts,
-/// undergrounds and splitters follow the game's own table instead (`belt_replaces`).
+/// undergrounds and splitters follow the game's own table instead (`belt_replaces`): the same underground
+/// blocks in every facing, unmarked.
 #[allow(clippy::too_many_arguments)]
 fn obstacles(
     world: &World,
