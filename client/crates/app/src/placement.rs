@@ -147,8 +147,8 @@ fn replaces(proto: &BuildProto, ours: &Rect, other: &BuildProto, theirs: &Rect) 
 /// The belt family's fast-replace rule (types transport-belt, underground-belt and splitter), from the game's
 /// table (capture.py --fast-replace-table): whether `held` (named `held_name`, facing `dir`) is built over the
 /// placed `other` (named `other_name`, the entity `e`), `at_spot` when their centres are the same. None when
-/// either isn't of the family, their fast-replace groups differ (or are None), or both are the same
-/// underground (not measured: the old rule stands).
+/// either isn't of the family, or their fast-replace groups differ (or are None). The same underground over
+/// the same underground is never built over (the user, in the game).
 fn belt_replaces(
     held_name: &str,
     held: &BuildProto,
@@ -170,7 +170,7 @@ fn belt_replaces(
         ("transport-belt", "underground-belt") | ("underground-belt", "transport-belt") => Some(same || rev),
         ("underground-belt", "underground-belt") => {
             if named {
-                None
+                Some(false)
             } else if e.belt_output {
                 Some(rev)
             } else {
@@ -253,7 +253,9 @@ fn entity_obstacles(
         let at_spot = e.x == exact[0] && e.y == exact[1];
         if let Some(built_over) = belt_replaces(name, proto, dir, &eproto.name, theirs, e, at_spot) {
             if !built_over {
-                out.push((b, !(same && at_spot && e.dir == dir)));
+                // Unmarked: the same entity facing the same way at our spot, or the same underground in any facing.
+                let unmarked = same && at_spot && (e.dir == dir || proto.kind == "underground-belt");
+                out.push((b, !unmarked));
             }
             continue;
         }
@@ -759,6 +761,34 @@ mod tests {
         place(&mut w, exit);
         assert_eq!(dir_at(&w, &db, "fast-ug", [3.5, 3.5], 8), Verdict::Buildable);
         assert_eq!(dir_at(&w, &db, "fast-ug", [3.5, 3.5], 0), Verdict::Blocked);
+    }
+
+    #[test]
+    fn the_same_underground_over_an_underground_is_red_without_a_mark() {
+        for belt_output in [false, true] {
+            let mut w = world();
+            let mut db = db();
+            belt_family(&mut w, &mut db);
+            let mut ug = entity(40, 3.5, 3.5, 0);
+            ug.belt_output = belt_output;
+            place(&mut w, ug);
+            for d in [0, 4, 8, 12] {
+                assert_eq!(dir_at(&w, &db, "ug", [3.5, 3.5], d), Verdict::Blocked);
+                assert!(blocked_tiles(&w, &db, "ug", &db.entities["ug"], [3.5, 3.5], d, None).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn another_tier_of_underground_the_wrong_way_is_marked() {
+        let mut w = world();
+        let mut db = db();
+        belt_family(&mut w, &mut db);
+        let mut entrance = entity(40, 3.5, 3.5, 0);
+        entrance.belt_output = false;
+        place(&mut w, entrance);
+        assert_eq!(dir_at(&w, &db, "fast-ug", [3.5, 3.5], 4), Verdict::Blocked);
+        assert_eq!(blocked_tiles(&w, &db, "fast-ug", &db.entities["fast-ug"], [3.5, 3.5], 4, None), vec![[3, 3]]);
     }
 
     #[test]
