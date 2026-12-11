@@ -1435,9 +1435,50 @@ local function stop_machines(msg)
   return { t = "machines_stopped", id = msg.id }
 end
 
--- {"t":"setup","research":true,"items":[[name, count], ...],"quickbar":[name or "", ...]}: gets player 1
+-- Clears the tiles from cx-r to cx+r and cy-r to cy+r to plain grass, with no decoratives and no
+-- entities but characters.
+local function clear_square(surface, cx, cy, r)
+  local area = { { cx - r, cy - r }, { cx + r + 1, cy + r + 1 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - r, cy + r do
+    for x = cx - r, cx + r do
+      tiles[#tiles + 1] = { name = "grass-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+end
+
+-- Builds each entry of a setup's `place` list relative to the tile (cx, cy). An entry that doesn't
+-- build is added to `missing`.
+local function place_entities(surface, cx, cy, list, missing)
+  for _, p in ipairs(list or {}) do
+    local ok, e = pcall(function()
+      return surface.create_entity {
+        name = tostring(p.name),
+        position = { cx + (tonumber(p.dx) or 0) + 0.5, cy + (tonumber(p.dy) or 0) + 0.5 },
+        direction = tonumber(p.dir) or 0,
+        force = "player",
+        raise_built = true,
+        type = p.type,
+      }
+    end)
+    if not ok or not e then
+      missing[#missing + 1] = "place " .. tostring(p.name)
+    end
+  end
+end
+
+-- {"t":"setup","research":true,"items":[[name, count], ...],"quickbar":[name or "", ...],
+--  "clear":R,"place":[{"name":N,"dx":DX,"dy":DY,"dir":D,"type":T}, ...],"x":X,"y":Y}: gets player 1
 -- ready for a play case: every technology researched, the items in its character's main inventory, and
 -- the quickbar's first slots (page 1 first) set to the names given ("" leaves a slot alone).
+-- "clear" (a number R) clears the square of R tiles either side of the tile (X,Y) to grass, and "place"
+-- builds each entity at (X+DX, Y+DY), facing D (defines.direction: 0 north, 4 east, 8 south, 12 west,
+-- default 0); T, "input" or "output", is for undergrounds only. look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   local player = game.get_player(1)
   if not player then
@@ -1449,6 +1490,11 @@ local function play_setup(msg)
   end
   local inventory = player.character and player.character.get_main_inventory() or player.get_main_inventory()
   local missing = {}
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  if type(msg.clear) == "number" then
+    clear_square(player.surface, cx, cy, math.floor(msg.clear))
+  end
+  place_entities(player.surface, cx, cy, msg.place, missing)
   for _, it in ipairs(msg.items or {}) do
     local name, count = tostring(it[1]), tonumber(it[2]) or 1
     local ok, got = pcall(function() return inventory.insert { name = name, count = count } end)
