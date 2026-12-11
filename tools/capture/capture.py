@@ -159,6 +159,8 @@ def write_config(args, display_index):
         "[graphics]\n"
         f"preferred-display-index={display_index}\n"
         "full-screen=false\n"
+        # Screenshots already hide clouds; off in the live window too, so window grabs match.
+        "show-clouds=false\n"
     )
     return cfg
 
