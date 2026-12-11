@@ -308,15 +308,17 @@ Steps:
 1. In `parse_args`, after `ap.parse_args()`: when `args.setup_case` is set, load `TOOLS / "cases.json"`
    (`spec["cases"]`) and find the case with that `name`; `sys.exit` with the known names if there is none.
    Set `args.at = case["at"]` and `args.zoom = float(case.get("zoom", 1))`, and keep the case as
-   `args.setup_spec = case.get("setup") or {}`. Set `args.setup_spec = None` when no case is given.
+   `args.setup_spec = case.get("setup")` (None when the case has no setup). The case's `at` and `zoom` override
+   any --at or --zoom given; that is intended.
 2. In `main`, inside `with session(args)`, as the first thing after `--fast-replace-table`'s block and before
-   `if args.scene:`: when `args.setup_spec is not None`, call `move_player(args)`. Then
+   `if args.scene:`: when `args.setup_case` is set, call `move_player(args)`. Then, only when `args.setup_spec` is truthy (as
+   look.py skips the request for a case without setup),
    `reply = request(args, dict(args.setup_spec, t="setup", x=x, y=y), ("setup_done", "shot_error"))`, with x
    and y parsed from `args.at`. Exit with the error on `shot_error`. Store `missing = reply.get("missing") or []`
    and log `f"set up case {args.setup_case}" + (f" (not given: {', '.join(missing)})" if missing else "")`.
    Then `time.sleep(0.5)`, so the bridge sends the new entities.
-3. Add `"setup_case": args.setup_case, "setup_missing": missing` to `capture.json`. `missing` is None when
-   there is no case, so initialise it to None at the top of `main`.
+3. Add `"setup_case": args.setup_case, "setup_missing": missing` to `capture.json`. `missing` is None when no
+   setup request was sent (no case, or a case without setup), so initialise it to None at the top of `main`.
 
 Out of scope: look.py, harness.py, control.lua, cases.json.
 
