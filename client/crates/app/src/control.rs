@@ -126,6 +126,7 @@ impl Controls {
         self.drag.stop();
         self.belt_drag = None;
         self.pole_drag = None;
+        self.under_drag = None;
         self.turn_pending = None;
     }
 
