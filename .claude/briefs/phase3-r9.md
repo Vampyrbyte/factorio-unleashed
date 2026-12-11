@@ -286,3 +286,43 @@ Acceptance:
 - `git diff --stat` lists only the two files.
 - A live check goes to the tester (a setup with `clear: 6` and a chest at dx 2 shows the chest two tiles
   east of the player, on grass).
+
+## LP2 (capture tools): capture.py builds a look.py case's playground
+
+Goal: `capture.py --setup-case NAME` builds the playground of case NAME from cases.json, as look.py does, before
+its usual captures. A tester can then capture that scene from the game and from the client without look.py.
+
+Evidence: the tester could not check LP1's playgrounds, because only look.py (which is interactive) sends `setup`.
+
+Context: `tools/capture/capture.py`: `parse_args` (line 86), `main` (line 638), `move_player` (line 213),
+`request` (line 416). `tools/capture/look.py` `main` (line 134; the setup request at about line 158, which
+sends `dict(case["setup"], t="setup", x=x, y=y)` and reads `reply["missing"]`).
+
+Files: `tools/capture/capture.py` only.
+
+Interfaces: `ap.add_argument("--setup-case", metavar="NAME", help=...)`. The help says: build look.py case
+NAME's playground (its `setup`, from tools/capture/cases.json) at its `at` first; sets --at and --zoom from
+the case.
+
+Steps:
+1. In `parse_args`, after `ap.parse_args()`: when `args.setup_case` is set, load `TOOLS / "cases.json"`
+   (`spec["cases"]`) and find the case with that `name`; `sys.exit` with the known names if there is none.
+   Set `args.at = case["at"]` and `args.zoom = float(case.get("zoom", 1))`, and keep the case as
+   `args.setup_spec = case.get("setup") or {}`. Set `args.setup_spec = None` when no case is given.
+2. In `main`, inside `with session(args)`, as the first thing after `--fast-replace-table`'s block and before
+   `if args.scene:`: when `args.setup_spec is not None`, call `move_player(args)`. Then
+   `reply = request(args, dict(args.setup_spec, t="setup", x=x, y=y), ("setup_done", "shot_error"))`, with x
+   and y parsed from `args.at`. Exit with the error on `shot_error`. Store `missing = reply.get("missing") or []`
+   and log `f"set up case {args.setup_case}" + (f" (not given: {', '.join(missing)})" if missing else "")`.
+   Then `time.sleep(0.5)`, so the bridge sends the new entities.
+3. Add `"setup_case": args.setup_case, "setup_missing": missing` to `capture.json`. `missing` is None when
+   there is no case, so initialise it to None at the top of `main`.
+
+Out of scope: look.py, harness.py, control.lua, cases.json.
+
+Acceptance:
+- `python3 -m py_compile tools/capture/capture.py` passes.
+- `python3 tools/capture/capture.py --help` lists `--setup-case`.
+- `python3 tools/capture/capture.py --setup-case no-such-case` exits non-zero with a message naming the known
+  cases, before Factorio starts. This holds because step 1 runs in parse_args.
+- `git diff --stat` lists only capture.py.
