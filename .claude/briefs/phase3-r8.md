@@ -39,6 +39,8 @@ Interfaces:
   `{"layout":L, "placed_dir":PD, "held":H, "held_dir":HD, "dx":DX, "dy":DY, "fast_replace":B1, "cursor":B2}`.
   PD and HD are `defines.direction` values (0, 4, 8, 12). DX and DY are the held entity's centre minus
   (cx, cy) (see step 2). B1 and B2 are booleans, or the string `"error: <message>"` if the call raised.
+  (Added after FR1, branch fr1b: the held list has the fast tier too, and each row has `"placed_actual":PA`,
+  the direction the game gave the layout's first entity.)
 
 Steps (control.lua):
 1. Add `local function fast_replace_table(msg)` after `preview_scene`. Add it to the protocol comment at the
