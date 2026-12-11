@@ -159,6 +159,8 @@ def write_config(args, display_index):
         "[graphics]\n"
         f"preferred-display-index={display_index}\n"
         "full-screen=false\n"
+        # Off until the client draws cloud shadows: they darken the game's ground in patches.
+        "show-clouds=false\n"
     )
     return cfg
 
