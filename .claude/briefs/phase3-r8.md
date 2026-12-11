@@ -284,16 +284,18 @@ Steps:
    `fast-belt`, so both get it). Add a fixture fn:
    ```rust
    /// Adds the belt family's fixtures: "ug" and "fast-ug" (underground-belt), "splitter" and "fast-splitter"
-   /// (2x1, box x ±0.9, y ±0.4), all in the belts' fast-replace group "belt". Ids 40 to 43 in the world.
+   /// (2x1, box x ±0.9, y ±0.4), all in the belts' fast-replace group "belt". Ids in the world: 40 ug, 41 fast-ug,
+   /// 42 splitter, 43 fast-splitter.
    fn belt_family(w: &mut World, db: &mut BuildDb)
    ```
    (undergrounds: `proto(0.4, &["object", "water_tile"])` with kind "underground-belt", fast_replace
    Some("belt"); splitters: the same layers, kind "splitter", size [2, 1], collision_box [[-0.9, -0.4], [0.9, 0.4]],
    fast_replace Some("belt"); world EntityProto entries as `edge_fixtures` makes them). A helper
-   `fn dir_at(w, db, name, pos, dir) -> Verdict` calls `check(w, db, name, &db.entities[name], pos, dir, None, None)`.
+   `fn dir_at(w: &World, db: &BuildDb, name: &str, pos: [f64; 2], dir: u8) -> Verdict` calls
+   `check(w, db, name, &db.entities[name], pos, dir, None, None)` (no character, no reach).
    All positions are on grass (y 3.5 row). Each test builds a fresh world and db with `belt_family`.
    - `a_belt_goes_over_a_splitter_only_facing_its_way`: splitter (id 42) at (4.0, 3.5) dir 0. `belt` at
-     (3.5, 3.5): dir 0 Buildable; dir 4 and dir 8 Blocked. `blocked_tiles(.., "belt", .., [3.5, 3.5], 4, None)`
+     (3.5, 3.5): dir 0 Buildable; dir 4 and dir 8 Blocked. `blocked_tiles(&w, &db, "belt", &db.entities["belt"], [3.5, 3.5], 4, None)`
      is `vec![[3, 3]]`.
    - `belts_and_undergrounds_replace_each_other_the_same_or_reverse_way`: an underground (id 40) at (3.5, 3.5)
      dir 0, `belt_output` false, then again with `belt_output` true: `belt` dir 0 and 8 Buildable, dir 4 and 12
