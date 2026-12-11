@@ -125,9 +125,9 @@ def ask(proc):
 
 def write_results(path, results):
     lines = ["# Visual test", "", f"{time.strftime('%Y-%m-%d %H:%M')}", "",
-             "| case | at | zoom | verdict | note |", "|---|---|---|---|---|"]
+             "| case | title | at | zoom | verdict | note |", "|---|---|---|---|---|---|"]
     for r in results:
-        lines.append(f"| {r['name']} | {r['at']} | {r['zoom']} | {r['verdict']} | {r['note']} |")
+        lines.append(f"| {r['name']} | {r['title']} | {r['at']} | {r['zoom']} | {r['verdict']} | {r['note']} |")
     path.write_text("\n".join(lines) + "\n")
 
 
@@ -156,12 +156,16 @@ def main():
             x, y = (float(v) for v in case["at"].split(","))
             capture.request(args, {"t": "goto", "x": x, "y": y, "zoom": zoom}, ("goto_done", "shot_error"))
             if case.get("setup"):
-                reply = capture.request(args, dict(case["setup"], t="setup"), ("setup_done", "shot_error"))
+                # The case's spot goes with the setup, so it can clear and build round it.
+                reply = capture.request(args, dict(case["setup"], t="setup", x=x, y=y),
+                                        ("setup_done", "shot_error"))
                 if reply["t"] != "setup_done":
                     sys.exit(f"the case's setup failed: {reply.get('error')}")
                 missing = reply.get("missing") or []
                 capture.log("set up the player" + (f" (not given: {', '.join(missing)})" if missing else ""))
             print(f"\n[{i}/{len(cases)}] {case['name']} at {case['at']}, zoom {zoom}")
+            if case.get("title"):
+                print(f"  TEST: {case['title']}")
             if case.get("look"):
                 print(f"  look at: {case['look']}")
             print(f"  game left, client right on {args.output}; the client follows the player (your map key"
@@ -184,7 +188,8 @@ def main():
             if got is None:
                 break
             verdict, note = got
-            results.append({"name": case["name"], "at": case["at"], "zoom": zoom, "verdict": verdict, "note": note})
+            results.append({"name": case["name"], "title": case.get("title", ""), "at": case["at"], "zoom": zoom,
+                            "verdict": verdict, "note": note})
             write_results(run / "results.md", results)
 
     if results:
