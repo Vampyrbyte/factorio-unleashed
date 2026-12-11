@@ -144,11 +144,53 @@ fn replaces(proto: &BuildProto, ours: &Rect, other: &BuildProto, theirs: &Rect) 
         && theirs.max[1] <= ours.max[1] + SLACK
 }
 
+/// The belt family's fast-replace rule (types transport-belt, underground-belt and splitter), from the game's
+/// table (capture.py --fast-replace-table): whether `held` (named `held_name`, facing `dir`) is built over the
+/// placed `other` (named `other_name`, the entity `e`), `at_spot` when their centres are the same. None when
+/// either isn't of the family, their fast-replace groups differ (or are None), or both are the same
+/// underground (not measured: the old rule stands).
+fn belt_replaces(
+    held_name: &str,
+    held: &BuildProto,
+    dir: u8,
+    other_name: &str,
+    other: &BuildProto,
+    e: &Entity,
+    at_spot: bool,
+) -> Option<bool> {
+    if held.fast_replace.is_none() || held.fast_replace != other.fast_replace {
+        return None;
+    }
+    let rel = dir.wrapping_sub(e.dir) & 15;
+    let same = rel == 0;
+    let rev = rel == 8;
+    let named = held_name == other_name;
+    match (held.kind.as_str(), other.kind.as_str()) {
+        ("transport-belt", "transport-belt") => Some(!named || !same),
+        ("transport-belt", "underground-belt") | ("underground-belt", "transport-belt") => Some(same || rev),
+        ("underground-belt", "underground-belt") => {
+            if named {
+                None
+            } else if e.belt_output {
+                Some(rev)
+            } else {
+                Some(same)
+            }
+        }
+        ("splitter", "splitter") => Some(at_spot && if named { rev } else { same || rev }),
+        ("splitter", "transport-belt" | "underground-belt") | ("transport-belt" | "underground-belt", "splitter") => {
+            Some(same)
+        }
+        _ => None,
+    }
+}
+
 /// The boxes that are in the way of `ours`, each with whether it is marked (drawn as a collision mark):
 /// the static entities and the character that overlap it by the mask rules. Ghosts, entities the data
 /// doesn't know and entities whose masks don't collide are skipped. An entity of our fast-replace group
 /// inside our box is replaced (not an obstacle). The same entity facing another way at our spot is
-/// replaced too. The same entity facing the same way at our spot blocks, but is not marked.
+/// replaced too. The same entity facing the same way at our spot blocks, but is not marked. Belts,
+/// undergrounds and splitters follow the game's own table instead (`belt_replaces`).
 #[allow(clippy::too_many_arguments)]
 fn obstacles(
     world: &World,
@@ -209,6 +251,12 @@ fn entity_obstacles(
             continue;
         }
         let at_spot = e.x == exact[0] && e.y == exact[1];
+        if let Some(built_over) = belt_replaces(name, proto, dir, &eproto.name, theirs, e, at_spot) {
+            if !built_over {
+                out.push((b, !(same && at_spot && e.dir == dir)));
+            }
+            continue;
+        }
         // The same entity facing another way at our spot would turn it, so it is replaced.
         if same && at_spot && e.dir != dir {
             continue;
@@ -413,6 +461,7 @@ mod tests {
         let mut entities = HashMap::new();
         entities.insert("chest".to_string(), proto(0.35, &["object"]));
         let mut belt = proto(0.4, &["object", "water_tile"]);
+        belt.kind = "transport-belt".into();
         belt.fast_replace = Some("belt".into());
         entities.insert("belt".to_string(), belt.clone());
         let mut fast = belt;
@@ -621,6 +670,158 @@ mod tests {
         db.entities.insert("wide".into(), wide.clone());
         db.entities.insert("wide-fast".into(), wide);
         db.entities.insert("block".into(), proto(0.5, &["object"]));
+    }
+
+    /// Adds the belt family's fixtures: "ug" and "fast-ug" (underground-belt), "splitter" and
+    /// "fast-splitter" (2x1, box x -0.9 to 0.9, y -0.4 to 0.4), all in the belts' fast-replace group "belt".
+    /// Ids 40 to 43 in the world.
+    fn belt_family(w: &mut World, db: &mut BuildDb) {
+        for (id, name) in [(40, "ug"), (41, "fast-ug"), (42, "splitter"), (43, "fast-splitter")] {
+            w.entity_protos.insert(
+                id,
+                EntityProto { name: name.into(), kind: name.into(), selection: [0.0; 4], map_colour: [0, 0, 0] },
+            );
+        }
+        let underground = BuildProto {
+            kind: "underground-belt".into(),
+            fast_replace: Some("belt".into()),
+            ..proto(0.4, &["object", "water_tile"])
+        };
+        let splitter = BuildProto {
+            kind: "splitter".into(),
+            size: [2, 1],
+            fast_replace: Some("belt".into()),
+            collision_box: [[-0.9, -0.4], [0.9, 0.4]],
+            ..proto(0.5, &["object", "water_tile"])
+        };
+        db.entities.insert("ug".into(), underground.clone());
+        db.entities.insert("fast-ug".into(), underground);
+        db.entities.insert("splitter".into(), splitter.clone());
+        db.entities.insert("fast-splitter".into(), splitter);
+    }
+
+    /// The verdict for `name` at `pos` facing `dir`, with no character and no reach.
+    fn dir_at(w: &World, db: &BuildDb, name: &str, pos: [f64; 2], dir: u8) -> Verdict {
+        check(w, db, name, &db.entities[name], pos, dir, None, None)
+    }
+
+    #[test]
+    fn a_belt_goes_over_a_splitter_only_facing_its_way() {
+        let mut w = world();
+        let mut db = db();
+        belt_family(&mut w, &mut db);
+        place(&mut w, entity(42, 4.0, 3.5, 0));
+        assert_eq!(dir_at(&w, &db, "belt", [3.5, 3.5], 0), Verdict::Buildable);
+        assert_eq!(dir_at(&w, &db, "belt", [3.5, 3.5], 4), Verdict::Blocked);
+        assert_eq!(dir_at(&w, &db, "belt", [3.5, 3.5], 8), Verdict::Blocked);
+        assert_eq!(blocked_tiles(&w, &db, "belt", &db.entities["belt"], [3.5, 3.5], 4, None), vec![[3, 3]]);
+    }
+
+    #[test]
+    fn belts_and_undergrounds_replace_each_other_the_same_or_reverse_way() {
+        let mut w = world();
+        let mut db = db();
+        belt_family(&mut w, &mut db);
+        for belt_output in [false, true] {
+            let mut w = world();
+            belt_family(&mut w, &mut db);
+            let mut ug = entity(40, 3.5, 3.5, 0);
+            ug.belt_output = belt_output;
+            place(&mut w, ug);
+            assert_eq!(dir_at(&w, &db, "belt", [3.5, 3.5], 0), Verdict::Buildable);
+            assert_eq!(dir_at(&w, &db, "belt", [3.5, 3.5], 8), Verdict::Buildable);
+            assert_eq!(dir_at(&w, &db, "belt", [3.5, 3.5], 4), Verdict::Blocked);
+            assert_eq!(dir_at(&w, &db, "belt", [3.5, 3.5], 12), Verdict::Blocked);
+        }
+        let mut w = world();
+        belt_family(&mut w, &mut db);
+        place(&mut w, entity(21, 3.5, 3.5, 0));
+        assert_eq!(dir_at(&w, &db, "ug", [3.5, 3.5], 0), Verdict::Buildable);
+        assert_eq!(dir_at(&w, &db, "ug", [3.5, 3.5], 8), Verdict::Buildable);
+        assert_eq!(dir_at(&w, &db, "ug", [3.5, 3.5], 4), Verdict::Blocked);
+    }
+
+    #[test]
+    fn another_tier_of_underground_upgrades_an_entrance_its_way_and_an_exit_reversed() {
+        let mut w = world();
+        let mut db = db();
+        belt_family(&mut w, &mut db);
+        let mut entrance = entity(40, 3.5, 3.5, 0);
+        entrance.belt_output = false;
+        place(&mut w, entrance);
+        assert_eq!(dir_at(&w, &db, "fast-ug", [3.5, 3.5], 0), Verdict::Buildable);
+        assert_eq!(dir_at(&w, &db, "fast-ug", [3.5, 3.5], 8), Verdict::Blocked);
+
+        let mut w = world();
+        belt_family(&mut w, &mut db);
+        let mut exit = entity(40, 3.5, 3.5, 0);
+        exit.belt_output = true;
+        place(&mut w, exit);
+        assert_eq!(dir_at(&w, &db, "fast-ug", [3.5, 3.5], 8), Verdict::Buildable);
+        assert_eq!(dir_at(&w, &db, "fast-ug", [3.5, 3.5], 0), Verdict::Blocked);
+    }
+
+    #[test]
+    fn a_splitter_goes_over_belts_and_undergrounds_facing_its_way() {
+        let mut db = db();
+        let mut w = world();
+        belt_family(&mut w, &mut db);
+        place(&mut w, entity(21, 3.5, 3.5, 0));
+        place(&mut w, entity(21, 4.5, 3.5, 0));
+        assert_eq!(dir_at(&w, &db, "splitter", [4.0, 3.5], 0), Verdict::Buildable);
+        assert_eq!(dir_at(&w, &db, "splitter", [4.0, 3.5], 8), Verdict::Blocked);
+
+        let mut w = world();
+        belt_family(&mut w, &mut db);
+        place(&mut w, entity(21, 3.5, 3.5, 0));
+        assert_eq!(dir_at(&w, &db, "splitter", [4.0, 3.5], 0), Verdict::Buildable);
+
+        let mut w = world();
+        belt_family(&mut w, &mut db);
+        place(&mut w, entity(21, 3.5, 3.5, 0));
+        place(&mut w, entity(21, 4.5, 3.5, 4));
+        assert_eq!(dir_at(&w, &db, "splitter", [4.0, 3.5], 0), Verdict::Blocked);
+
+        let mut w = world();
+        belt_family(&mut w, &mut db);
+        place(&mut w, entity(40, 3.5, 3.5, 0));
+        assert_eq!(dir_at(&w, &db, "splitter", [4.0, 3.5], 0), Verdict::Buildable);
+        assert_eq!(dir_at(&w, &db, "splitter", [4.0, 3.5], 8), Verdict::Blocked);
+    }
+
+    #[test]
+    fn an_underground_goes_over_a_splitter_only_facing_its_way() {
+        let mut w = world();
+        let mut db = db();
+        belt_family(&mut w, &mut db);
+        place(&mut w, entity(42, 4.0, 3.5, 0));
+        assert_eq!(dir_at(&w, &db, "ug", [3.5, 3.5], 0), Verdict::Buildable);
+        assert_eq!(dir_at(&w, &db, "ug", [3.5, 3.5], 8), Verdict::Blocked);
+    }
+
+    #[test]
+    fn a_splitter_over_a_splitter_needs_the_exact_spot() {
+        let mut w = world();
+        let mut db = db();
+        belt_family(&mut w, &mut db);
+        place(&mut w, entity(42, 4.0, 3.5, 0));
+        assert_eq!(dir_at(&w, &db, "splitter", [4.0, 3.5], 8), Verdict::Buildable);
+        assert_eq!(dir_at(&w, &db, "splitter", [4.0, 3.5], 0), Verdict::Blocked);
+        assert!(blocked_tiles(&w, &db, "splitter", &db.entities["splitter"], [4.0, 3.5], 0, None).is_empty());
+        assert_eq!(dir_at(&w, &db, "splitter", [5.0, 3.5], 0), Verdict::Blocked);
+        assert_eq!(dir_at(&w, &db, "fast-splitter", [4.0, 3.5], 0), Verdict::Buildable);
+        assert_eq!(dir_at(&w, &db, "fast-splitter", [4.0, 3.5], 8), Verdict::Buildable);
+        assert_eq!(dir_at(&w, &db, "fast-splitter", [5.0, 3.5], 0), Verdict::Blocked);
+    }
+
+    #[test]
+    fn another_tier_of_belt_upgrades_a_belt_facing_its_way() {
+        let mut w = world();
+        let mut db = db();
+        belt_family(&mut w, &mut db);
+        place(&mut w, entity(21, 3.5, 3.5, 0));
+        assert_eq!(dir_at(&w, &db, "fast-belt", [3.5, 3.5], 0), Verdict::Buildable);
+        assert_eq!(dir_at(&w, &db, "belt", [3.5, 3.5], 0), Verdict::Blocked);
     }
 
     #[test]
