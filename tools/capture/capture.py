@@ -104,6 +104,9 @@ def parse_args():
     ap.add_argument("--fast-replace-table", action="store_true",
                     help="write the game's fast-replace table (belts, undergrounds, splitters held over each other, every facing) "
                          "to fast_replace.json in the output folder, and take no screenshots")
+    ap.add_argument("--setup-case", metavar="NAME",
+                    help="build look.py case NAME's playground (its `setup`, from tools/capture/cases.json) at its `at` "
+                         "first; sets --at and --zoom from the case")
     ap.add_argument("--water-tick", type=int, default=0, help="the game screenshot's water animation tick (default 0)")
     ap.add_argument("--daytime", type=float,
                     help="time of day, 0 noon to 0.5 midnight (default: the screenshot at noon, the surface as it is)")
@@ -116,6 +119,17 @@ def parse_args():
                          "hidden and --hand held, so cursor overlays such as pole supply areas show (the player's "
                          "character stands at the centre). Needs xwininfo, xprop and ImageMagick's import (X11/XWayland)")
     args = ap.parse_args()
+    args.setup_spec = None
+    if args.setup_case:
+        # The case's spot and zoom win over --at and --zoom: the playground is built where the case is.
+        spec = json.loads((TOOLS / "cases.json").read_text())
+        cases = {c["name"]: c for c in spec["cases"]}
+        case = cases.get(args.setup_case)
+        if case is None:
+            sys.exit(f"unknown case {args.setup_case!r}; the cases are {sorted(cases)}")
+        args.at = case["at"]
+        args.zoom = float(case.get("zoom", 1))
+        args.setup_spec = case.get("setup")
     if args.window_grab and args.burst is not None:
         ap.error("--window-grab doesn't go with --burst")
     if args.burst is not None:
@@ -640,6 +654,7 @@ def main():
     out = args.out or CACHE / "captures" / args.name
     out.mkdir(parents=True, exist_ok=True)
     grab = None
+    missing = None  # the setup's parts the mod couldn't build; None when no setup was sent
     with session(args) as save:
         if args.fast_replace_table:
             x, y = (float(v) for v in args.at.split(","))
@@ -661,6 +676,17 @@ def main():
             log(f"fast-replace table: {reply.get('rows')} rows in {out / 'fast_replace.json'}"
                 + (f" (failed: {reply['failed']})" if reply.get("failed") else ""))
             return
+        if args.setup_case:
+            # The player goes to the case's spot first, as look.py does, so the setup clears and builds round it.
+            move_player(args)
+            if args.setup_spec:
+                x, y = (float(v) for v in args.at.split(","))
+                reply = request(args, dict(args.setup_spec, t="setup", x=x, y=y), ("setup_done", "shot_error"))
+                if reply["t"] == "shot_error":
+                    sys.exit(f"the case's setup failed: {reply.get('error')}")
+                missing = reply.get("missing") or []
+                log(f"set up case {args.setup_case}" + (f" (not given: {', '.join(missing)})" if missing else ""))
+                time.sleep(0.5)  # the bridge sends the new entities
         if args.scene:
             paint_scene(args, args.scene, args.scene_at or args.at)
         if args.daytime is not None:
@@ -691,7 +717,7 @@ def main():
         grab = grab_window(args, out) if args.window_grab else None
     (out / "capture.json").write_text(json.dumps({
         "save": str(save), "at": args.at, "zoom": args.zoom, "size": args.size, "game_tick": tick,
-        "daytime": args.daytime, "window_grab": grab,
+        "daytime": args.daytime, "window_grab": grab, "setup_case": args.setup_case, "setup_missing": missing,
     }, indent=1))
     if args.game_only:
         log(f"game screenshot in {out / 'game.png'}")
