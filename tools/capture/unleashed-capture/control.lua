@@ -904,7 +904,11 @@ local FR_LAYOUTS = {
     return { { name = "splitter", position = at, direction = pd } }
   end,
 }
-local FR_HELD = { "transport-belt", "underground-belt", "splitter" }
+-- The held entities: the basic tier and the fast tier, to see whether tiers fast-replace each other.
+local FR_HELD = {
+  "transport-belt", "underground-belt", "splitter",
+  "fast-transport-belt", "fast-underground-belt", "fast-splitter",
+}
 local FR_DIRS = { defines.direction.north, defines.direction.east, defines.direction.south, defines.direction.west }
 local FR_DIR_NAMES = {
   [defines.direction.north] = "north", [defines.direction.east] = "east",
@@ -931,7 +935,7 @@ end
 -- entity needs both centre offsets to end in .5, a splitter across the belt needs the offset along
 -- its width whole and the other ending in .5.
 local function fr_spot_fits(held, hd, hx, hy)
-  if held == "splitter" then
+  if prototypes.entity[held].type == "splitter" then
     if hd == defines.direction.north or hd == defines.direction.south then
       return hx % 2 == 0 and hy % 2 == 1
     end
@@ -955,7 +959,7 @@ local function fr_touches(entries, held, hd, dx, dy)
 end
 
 -- The game's fast-replace table: for each layout of placed belts, undergrounds and splitters, and each
--- held belt, underground or splitter over them (facing each way, at each spot that touches them), whether
+-- held belt, underground or splitter of either tier over them (facing each way, at each spot that touches them), whether
 -- the game fast-replaces there and lets the cursor build. Written to script-output/<msg.path>.
 local function fast_replace_table(msg)
   -- A request sent again while the table was being made (capture.py resends every second) gets the
@@ -996,15 +1000,20 @@ local function fast_replace_table(msg)
     return { t = "shot_error", id = msg.id, error = "could not move the player next to the table area" }
   end
 
+  -- The direction the game gave the first placed entity of the last build (an underground's exit may
+  -- not keep the direction it was created with).
+  local placed_actual
   -- Places one layout's entities; false if any of them isn't made.
   local function build(entries)
     wipe()
+    placed_actual = nil
     for _, en in ipairs(entries) do
       local e = surface.create_entity {
         name = en.name, position = { cx + en.position[1], cy + en.position[2] },
         direction = en.direction, type = en.type, force = "player",
       }
       if not e then return false end
+      placed_actual = placed_actual or e.direction
     end
     return true
   end
@@ -1030,7 +1039,7 @@ local function fast_replace_table(msg)
       cursor = "error: " .. tostring(stack_err)
     end
     return {
-      layout = layout, placed_dir = pd, held = held, held_dir = hd, dx = dx, dy = dy,
+      layout = layout, placed_dir = pd, placed_actual = placed_actual, held = held, held_dir = hd, dx = dx, dy = dy,
       fast_replace = fast, cursor = cursor,
     }
   end
