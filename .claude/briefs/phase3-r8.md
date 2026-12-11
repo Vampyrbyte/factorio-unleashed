@@ -213,3 +213,116 @@ shows the re-export, `display_run` and the test. The tester then measures the to
 `q3` method (see the round's evidence). For each channel, compute "added light" = the preview's mean minus 0.9 ×
 the adjacent ground's mean, in the game window and in ours. Ours should move from about [42, 32, 17] (before) to
 within 6 levels of the game's in each channel (animation phase adds 1-2 levels of noise).
+
+## FR2 (client): the belt family's fast-replace rule, from the game's table
+
+Evidence: the game's table (`~/.cache/factorio-unleashed/captures/fr1b/fast_replace.json`, 864 rows, FR1 plus the
+fast tier; `fast_replace` and `cursor` agree in every row; `placed_actual` = `placed_dir` in every row, so an
+underground exit keeps its direction). By the held entity's facing relative to the placed one (`rel`, 0 same,
+8 reverse, 4/12 across), the held entity is built over the placed one when:
+
+| held ↓ / placed → | transport-belt | underground-belt | splitter |
+|---|---|---|---|
+| transport-belt | other name: any rel; same name: rel ≠ 0 | rel 0 or 8 | rel 0 |
+| underground-belt | rel 0 or 8 | other name: rel 0 over an entrance, rel 8 over an exit; same name: not measured | rel 0 |
+| splitter | rel 0 (each belt it covers) | rel 0 | at the exact spot only; other name: rel 0 or 8; same name: rel 8 |
+
+Where it isn't built over, the placed entity is an obstacle and is marked (the red striped box; game capture q2a:
+a north belt over an east splitter), except the same name, same facing, at the exact spot: unmarked, as now.
+Tiers behave alike, and mods add tiers, so the rule goes by the prototypes' types, never their names.
+
+Goal: `placement.rs` judges a belt, underground or splitter held over a placed belt, underground or splitter of
+the same fast-replace group by the table above, instead of by `replaces` (box inside box) and the same-name rule.
+
+Context: `client/crates/app/src/placement.rs`: `entity_obstacles` (the loop over entities round our box),
+`replaces`, `blocked_tiles` (skips unmarked obstacles), the tests module (`world()`, `db()`, `entity()`,
+`place()`, `at()`, `edge_fixtures`). `BuildProto.kind` is the prototype type
+(`unleashed_assets::building::BuildProto`). `Entity.belt_output` is true for an underground's exit.
+
+Files: `client/crates/app/src/placement.rs` only.
+
+Steps:
+1. Add, after `replaces`:
+   ```rust
+   /// The belt family's fast-replace rule (types transport-belt, underground-belt and splitter), from the game's
+   /// table (capture.py --fast-replace-table): whether `held` (named `held_name`, facing `dir`) is built over the
+   /// placed `other` (named `other_name`, the entity `e`), `at_spot` when their centres are the same. None when
+   /// either isn't of the family, their fast-replace groups differ (or are None), or both are the same
+   /// underground (not measured: the old rule stands).
+   fn belt_replaces(
+       held_name: &str,
+       held: &BuildProto,
+       dir: u8,
+       other_name: &str,
+       other: &BuildProto,
+       e: &Entity,
+       at_spot: bool,
+   ) -> Option<bool>
+   ```
+   Body: return None unless `held.fast_replace.is_some() && held.fast_replace == other.fast_replace`.
+   `let rel = dir.wrapping_sub(e.dir) & 15; let same = rel == 0; let rev = rel == 8; let named = held_name == other_name;`
+   then `match (held.kind.as_str(), other.kind.as_str())`:
+   - `("transport-belt", "transport-belt")` => `Some(!named || !same)`
+   - `("transport-belt", "underground-belt") | ("underground-belt", "transport-belt")` => `Some(same || rev)`
+   - `("underground-belt", "underground-belt")` => `if named { None } else if e.belt_output { Some(rev) } else { Some(same) }`
+   - `("splitter", "splitter")` => `Some(at_spot && if named { rev } else { same || rev })`
+   - `("splitter", "transport-belt" | "underground-belt") | ("transport-belt" | "underground-belt", "splitter")` => `Some(same)`
+   - `_` => `None`
+2. In `entity_obstacles`, right after `let at_spot = ...;`, insert:
+   ```rust
+   if let Some(built_over) = belt_replaces(name, proto, dir, &eproto.name, theirs, e, at_spot) {
+       if !built_over {
+           out.push((b, !(same && at_spot && e.dir == dir)));
+       }
+       continue;
+   }
+   ```
+   The existing same-name and `replaces` lines stay below it, for everything else.
+3. Update `obstacles`' doc comment: add "Belts, undergrounds and splitters follow the game's own table instead
+   (`belt_replaces`)."
+4. Tests (tests module). In `db()`, set `kind = "transport-belt"` on `belt` (before it is cloned into
+   `fast-belt`, so both get it). Add a fixture fn:
+   ```rust
+   /// Adds the belt family's fixtures: "ug" and "fast-ug" (underground-belt), "splitter" and "fast-splitter"
+   /// (2x1, box x ±0.9, y ±0.4), all in the belts' fast-replace group "belt". Ids 40 to 43 in the world.
+   fn belt_family(w: &mut World, db: &mut BuildDb)
+   ```
+   (undergrounds: `proto(0.4, &["object", "water_tile"])` with kind "underground-belt", fast_replace
+   Some("belt"); splitters: the same layers, kind "splitter", size [2, 1], collision_box [[-0.9, -0.4], [0.9, 0.4]],
+   fast_replace Some("belt"); world EntityProto entries as `edge_fixtures` makes them). A helper
+   `fn dir_at(w, db, name, pos, dir) -> Verdict` calls `check(w, db, name, &db.entities[name], pos, dir, None, None)`.
+   All positions are on grass (y 3.5 row). Each test builds a fresh world and db with `belt_family`.
+   - `a_belt_goes_over_a_splitter_only_facing_its_way`: splitter (id 42) at (4.0, 3.5) dir 0. `belt` at
+     (3.5, 3.5): dir 0 Buildable; dir 4 and dir 8 Blocked. `blocked_tiles(.., "belt", .., [3.5, 3.5], 4, None)`
+     is `vec![[3, 3]]`.
+   - `belts_and_undergrounds_replace_each_other_the_same_or_reverse_way`: an underground (id 40) at (3.5, 3.5)
+     dir 0, `belt_output` false, then again with `belt_output` true: `belt` dir 0 and 8 Buildable, dir 4 and 12
+     Blocked, both times. A `belt` (id 21) at (3.5, 3.5) dir 0: `ug` dir 0 and 8 Buildable, dir 4 Blocked.
+   - `another_tier_of_underground_upgrades_an_entrance_its_way_and_an_exit_reversed`: `ug` (id 40) at
+     (3.5, 3.5) dir 0. Entrance (`belt_output` false): `fast-ug` dir 0 Buildable, dir 8 Blocked. Exit
+     (`belt_output` true): `fast-ug` dir 8 Buildable, dir 0 Blocked.
+   - `a_splitter_goes_over_belts_and_undergrounds_facing_its_way`: belts (id 21) dir 0 at (3.5, 3.5) and
+     (4.5, 3.5): `splitter` at (4.0, 3.5) dir 0 Buildable, dir 8 Blocked. With only the belt at (3.5, 3.5): dir 0
+     Buildable. With the belt at (3.5, 3.5) dir 0 and one at (4.5, 3.5) dir 4: dir 0 Blocked. With an underground
+     (id 40) dir 0 at (3.5, 3.5) alone: dir 0 Buildable, dir 8 Blocked.
+   - `an_underground_goes_over_a_splitter_only_facing_its_way`: splitter (id 42) at (4.0, 3.5) dir 0: `ug` at
+     (3.5, 3.5) dir 0 Buildable, dir 8 Blocked.
+   - `a_splitter_over_a_splitter_needs_the_exact_spot`: splitter (id 42) at (4.0, 3.5) dir 0. `splitter` at
+     (4.0, 3.5): dir 8 Buildable; dir 0 Blocked with `blocked_tiles` empty (unmarked). `splitter` at (5.0, 3.5)
+     dir 0 Blocked. `fast-splitter` at (4.0, 3.5): dir 0 and dir 8 Buildable; at (5.0, 3.5) dir 0 Blocked.
+   - `another_tier_of_belt_upgrades_a_belt_facing_its_way`: belt (id 21) at (3.5, 3.5) dir 0: `fast-belt` dir 0
+     Buildable; `belt` dir 0 Blocked (unchanged rule).
+   Existing tests must pass unchanged (the "wide" fixtures are kind "test", so they keep the old rule).
+
+Out of scope: the same underground over the same underground (left to the old rule until the user checks it in
+game), loaders, lane splitters, other kinds, the bridge, hand.rs, the preview drawing.
+
+Acceptance: `cd client && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --workspace`
+all pass (use `CARGO_TARGET_DIR=target-<worktree>`). Then the tester, under the capture lock, with the phase3
+release build (before) and the FR2 release build (after), each `--nested --window-grab --hand transport-belt`
+(the hand faces north):
+- the `ghosts` scene, cursor on the real (bottom row) east underground entrance: the game is red with the striped
+  box; ours before is green (expected to be red with the box after);
+- the `ghosts` scene, cursor on a tile of the real east splitter: red with the box in both, before and after;
+- the `preview` scene case D (`--hand splitter` over the north pair): green in both, before and after.
+Report each crop's MAE against the game window before and after.
