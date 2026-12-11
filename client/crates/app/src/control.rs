@@ -10,6 +10,7 @@ use crate::hand::Drag;
 use crate::keybinds::{Control, Input, Keybinds, Mods};
 use crate::placement::Verdict;
 use crate::pole_drag::PoleDrag;
+use crate::underground_drag::UndergroundDrag;
 
 /// How a held build key builds: a Shift press ghosts, Ctrl+Shift super-forces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +91,8 @@ pub struct Controls {
     pub belt_drag: Option<BeltDrag>,
     /// A pole drag in progress (the build key held with power poles in the hand).
     pub pole_drag: Option<PoleDrag>,
+    /// An underground belt drag in progress (the build key held with underground belts in the hand).
+    pub under_drag: Option<UndergroundDrag>,
     /// A rotate key was pressed mid-drag with belts in the hand: the turn is made in the frame, where
     /// the preview and the character's position are known. The value is whether its builds are ghosts.
     pub turn_pending: Option<bool>,
@@ -123,6 +126,7 @@ impl Controls {
         self.drag.stop();
         self.belt_drag = None;
         self.pole_drag = None;
+        self.under_drag = None;
         self.turn_pending = None;
     }
 

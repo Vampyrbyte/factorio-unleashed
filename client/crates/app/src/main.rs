@@ -27,6 +27,7 @@ mod pole_drag;
 mod smoke;
 mod stats;
 mod terrain;
+mod underground_drag;
 mod underground_hand;
 mod wires;
 
@@ -45,6 +46,7 @@ use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
 use belt_drag::start_due;
+use belts::dir4;
 use camera::{Camera, PanKeys};
 use control::{BuildMode, Controls, build_due, ghost_builds};
 use game::{Game, pose_velocity};
@@ -53,6 +55,7 @@ use keybinds::{Control, Input, Keybinds, Mods};
 use placement::Preview;
 use pole_drag::PoleDrag;
 use stats::{FrameLog, FrameStats};
+use underground_drag::{Piece, UndergroundDrag};
 
 const USAGE: &str = "\
 Usage: unleashed [options]
@@ -805,12 +808,14 @@ fn turn_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
 
 /// Builds with the hand while a build key is held: at once for a press, else as a drag moves on to a
 /// spot it doesn't overlap, and only where the preview is buildable. Power poles are placed at their
-/// wire reach instead, not on every spot (see `pole_drag.rs`). A press is used up this frame, with or
-/// without a preview to build.
+/// wire reach instead, not on every spot (see `pole_drag.rs`). Underground belts are placed in pairs
+/// at their max distance (see `underground_drag.rs`). A press is used up this frame, with or without
+/// a preview to build.
 fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     let pressed = std::mem::take(&mut c.build_pressed);
     let (Some(mode), Some(p)) = (c.build, game.preview.as_ref()) else {
         c.pole_drag = None;
+        c.under_drag = None;
         return;
     };
     let super_forced = mode == BuildMode::SuperForced;
@@ -818,6 +823,7 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     // Power poles: a press builds, and a drag builds a pole each time the cursor leaves wire reach of
     // the last one (see `PoleDrag`). They never start a belt drag or use the plain drag's spacing.
     if let Some(reach) = game.pole_reach(&p.entity) {
+        c.under_drag = None;
         // A drag of another pole entity (the hand changed mid-drag) starts afresh.
         if c.pole_drag.as_ref().is_some_and(|d| d.entity() != p.entity) {
             c.pole_drag = None;
@@ -838,6 +844,43 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
         }
         return;
     }
+    // Underground belts: a press builds, and a drag places the pairs (see `UndergroundDrag`). Each
+    // piece is built on its own tile, so the preview's spot is replaced by the piece's.
+    if let Some(max) = game.underground_belt_reach(&p.entity) {
+        c.pole_drag = None;
+        c.belt_drag = None;
+        let tile = [p.pos[0].floor() as i64, p.pos[1].floor() as i64];
+        let dir = dir4(p.dir);
+        // A drag of another entity, or after the hand turned, starts afresh.
+        if c.under_drag.as_ref().is_some_and(|d| d.entity() != p.entity || d.dir() != dir) {
+            c.under_drag = None;
+        }
+        let can = start_due(p.verdict, p.ghost);
+        let start = UndergroundDrag::start(tile, dir, max, &p.entity, p.pair.is_some());
+        if pressed {
+            game.send(game.build_command(p, super_forced));
+            c.under_drag = can.then_some(start);
+        } else if let Some(drag) = c.under_drag.as_mut() {
+            let ghost = p.ghost;
+            let pieces = drag.step(tile, |t| {
+                game.preview_as([t[0] as f64 + 0.5, t[1] as f64 + 0.5], me, ghost)
+                    .is_some_and(|q| start_due(q.verdict, q.ghost))
+            });
+            for (t, piece) in pieces {
+                let at = Preview { pos: [t[0] as f64 + 0.5, t[1] as f64 + 0.5], ..p.clone() };
+                let mut command = game.build_command(&at, super_forced);
+                if let Command::Build { force_exit, .. } = &mut command {
+                    *force_exit = piece == Piece::BrokenExit;
+                }
+                game.send(command);
+            }
+        } else if can {
+            game.send(game.build_command(p, super_forced));
+            c.under_drag = Some(start);
+        }
+        return;
+    }
+    c.under_drag = None;
     c.pole_drag = None;
     // A belt drag stays on its line (see `BeltDrag`); a press starts it, and it ends with a hand of
     // something else.

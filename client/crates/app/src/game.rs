@@ -750,6 +750,13 @@ impl Game {
         self.graphics.as_ref()?.db.as_ref()?.power.wire_reach.get(entity).copied()
     }
 
+    /// The max distance of underground belt `entity` (its build data's `max_distance`, by type); None
+    /// for anything else, or without graphics data.
+    pub fn underground_belt_reach(&self, entity: &str) -> Option<u32> {
+        let e = building_of(self.graphics.as_ref())?.entities.get(entity)?;
+        (e.kind == "underground-belt").then_some(e.max_distance)
+    }
+
     /// Asks the bridge which poles the hand's pole would wire to at the preview's spot, for its item:
     /// once per item and spot, and again every `POLE_ASK_FRAMES` frames. Clears the answer while the
     /// hand holds no pole. Called once a frame, by `scene`.
@@ -787,6 +794,7 @@ impl Game {
             mirror: false,
             slot: if ghost { None } else { held_slot(&self.world.main_slots, item) },
             replace_exit: None,
+            force_exit: false,
         }
     }
 
@@ -2089,6 +2097,7 @@ fn build_json_of(p: &Preview, hand: &Hand, flippable: bool, slots: &[Slot], supe
         mirror: hand.mirror && flippable,
         slot: if p.ghost { None } else { held_slot(slots, &p.item) },
         replace_exit: None,
+        force_exit: false,
     }
 }
 
@@ -2803,7 +2812,7 @@ mod tests {
         let slots = [None, Some(("transport-belt".to_string(), 9))];
         let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, false);
-        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit } =
+        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, force_exit } =
             build_json_of(&p, &hand, false, &slots, false)
         else {
             panic!("not a build");
@@ -2813,6 +2822,7 @@ mod tests {
             ("transport-belt", 896, -128, 4, false, false, false, Some(2))
         );
         assert_eq!(replace_exit, None);
+        assert!(!force_exit);
     }
 
     #[test]
