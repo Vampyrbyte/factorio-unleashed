@@ -31,11 +31,13 @@
 -- "run" is a token unique to the caller's run, so a repeat of the same request is answered from the last
 -- reply (and a request from a later run isn't).
 -- clears a patch of grass at X,Y, places each layout of belts, undergrounds and splitters there, and
--- holds a belt, underground or splitter over them in every facing and spot that touches them. It writes
+-- holds a belt, underground or splitter (basic and fast tier) over them in every facing and spot that
+-- touches them. It writes
 -- a JSON array of rows to script-output/<path>, and the reply is
 --   {"t":"fast_replace_done", "id":N, "path":PATH, "rows":COUNT, "failed":[...]}
 -- ("failed" lists the layouts that didn't place, with the error). A row's fast_replace and cursor are the game's
--- answers, or "error: ..." if the call raised.
+-- answers, or "error: ..." if the call raised; placed_actual is the direction the game gave the layout's
+-- first entity (placed_dir is the one it was asked for).
 
 -- Moving the player, for a person to look at a view (look.py):
 --   {"t":"goto", "id":N, "x":X, "y":Y, "zoom":Z}
@@ -959,8 +961,8 @@ local function fr_touches(entries, held, hd, dx, dy)
 end
 
 -- The game's fast-replace table: for each layout of placed belts, undergrounds and splitters, and each
--- held belt, underground or splitter of either tier over them (facing each way, at each spot that touches them), whether
--- the game fast-replaces there and lets the cursor build. Written to script-output/<msg.path>.
+-- held belt, underground or splitter of either tier over them (facing each way, at each spot that
+-- touches them), whether the game fast-replaces there and lets the cursor build. Written to script-output/<msg.path>.
 local function fast_replace_table(msg)
   -- A request sent again while the table was being made (capture.py resends every second) gets the
   -- same reply, without running the table again. The run token tells a later run's request apart.
