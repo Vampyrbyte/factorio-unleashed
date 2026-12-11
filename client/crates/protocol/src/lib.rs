@@ -106,6 +106,7 @@ pub enum Command {
     /// `slot`: the main inventory slot (1-based) the hand takes it from.
     /// `replace_exit`: an underground exit at this position (1/256 tile, as `x`, `y`) is taken back
     /// first, so the build moves the exit (`rx`, `ry`).
+    /// `force_exit`: an underground belt is built as an exit even with no entrance behind it (`ex`).
     Build {
         item: String,
         x: i64,
@@ -116,6 +117,7 @@ pub enum Command {
         mirror: bool,
         slot: Option<u32>,
         replace_exit: Option<(i64, i64)>,
+        force_exit: bool,
     },
     /// Ask which poles an electric pole `item` would wire to at `x`, `y` (1/256 tile; the bridge
     /// snaps it). `id` is echoed back in the answer (`pwr`).
@@ -450,7 +452,7 @@ fn command_json(c: &Command) -> Vec<Value> {
             m["rev"] = json!(u8::from(*reverse));
             m
         }
-        Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit } => {
+        Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, force_exit } => {
             let mut m = json!({"t": "build", "item": item, "x": x, "y": y, "d": dir});
             if *ghost {
                 m["ghost"] = json!(1);
@@ -467,6 +469,9 @@ fn command_json(c: &Command) -> Vec<Value> {
             if let Some((rx, ry)) = replace_exit {
                 m["rx"] = json!(rx);
                 m["ry"] = json!(ry);
+            }
+            if *force_exit {
+                m["ex"] = json!(1);
             }
             m
         }
@@ -559,6 +564,7 @@ mod tests {
             mirror: false,
             slot: Some(3),
             replace_exit: None,
+            force_exit: false,
         };
         assert_eq!(
             command_json(&c),
@@ -578,10 +584,28 @@ mod tests {
             mirror: false,
             slot: None,
             replace_exit: Some((1280, 128)),
+            force_exit: false,
         };
         let m = &command_json(&c)[0];
         assert_eq!((m["rx"].as_i64(), m["ry"].as_i64()), (Some(1280), Some(128)));
         assert_eq!((m["x"].as_i64(), m["y"].as_i64()), (Some(1792), Some(128)));
+    }
+
+    #[test]
+    fn build_says_when_an_exit_is_forced() {
+        let c = Command::Build {
+            item: "underground-belt".into(),
+            x: 1792,
+            y: 128,
+            dir: 4,
+            ghost: false,
+            super_forced: false,
+            mirror: false,
+            slot: None,
+            replace_exit: None,
+            force_exit: true,
+        };
+        assert_eq!(command_json(&c)[0]["ex"], 1);
     }
 
     #[test]
@@ -596,11 +620,13 @@ mod tests {
             mirror: true,
             slot: None,
             replace_exit: None,
+            force_exit: false,
         };
         let m = &command_json(&c)[0];
         assert_eq!((m["ghost"].as_u64(), m["sf"].as_u64(), m["m"].as_u64()), (Some(1), Some(1), Some(1)));
         assert!(m.get("hs").is_none());
         assert!(m.get("rx").is_none() && m.get("ry").is_none());
+        assert!(m.get("ex").is_none());
     }
 
     #[test]
