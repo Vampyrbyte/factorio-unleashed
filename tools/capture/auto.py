@@ -178,7 +178,29 @@ def judge(case, before, after, log_text):
     else:
         tail = "\n".join(lines[start + 1:])
         reasons += [f"log: no {s!r} after {START!r}" for s in expect.get("log", []) if s not in tail]
+        if "hand" in expect:
+            got = client_hand(lines[start + 1:])
+            if got != expect["hand"]:
+                reasons.append(f"hand: {got!r}, expected {expect['hand']!r}")
     return reasons
+
+
+def client_hand(lines):
+    """The client's hand at the end, from its last `hand: ITEM (N in the inventory)` or `hand: empty` log line:
+    the item's name, "" when empty, None when no line says. The client keeps its hand itself, so the game's cursor
+    stays empty."""
+    hand = None
+    for line in lines:
+        _, sep, rest = line.partition("] hand: ")
+        if not sep:
+            _, sep, rest = line.partition("hand: ")
+            if not sep or not line.startswith("hand: "):
+                continue
+        rest = rest.strip()
+        if rest in ("flipped", "unflipped"):
+            continue
+        hand = "" if rest == "empty" else rest.split(" (")[0]
+    return hand
 
 
 def outcome(reasons):
@@ -338,6 +360,12 @@ def self_test():
     # A ghost must be asked for; a real entity doesn't match an expected ghost.
     ghost = {"expect": {"entities": [dict(belt_expect, ghost=True)]}}
     assert any(r.startswith("missing:") for r in judge(ghost, reply(), reply([belt]), started))
+    # The client's hand, from its log.
+    case = {"expect": {"entities": [], "hand": "transport-belt"}}
+    log = f"{START}\n[t INFO  unleashed] hand: transport-belt (5 in the inventory)\n"
+    assert judge(case, reply(), reply(), log) == []
+    assert judge(case, reply(), reply(), log + "[t INFO  unleashed] hand: empty\n") == ["hand: '', expected 'transport-belt'"]
+    assert judge(case, reply(), reply(), log + "[t INFO  unleashed] hand: flipped\n") == []
     print("self-test passed")
 
 
