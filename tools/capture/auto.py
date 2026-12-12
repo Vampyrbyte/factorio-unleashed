@@ -187,17 +187,13 @@ def judge(case, before, after, log_text):
 
 def client_hand(lines):
     """The client's hand at the end, from its last `hand: ITEM (N in the inventory)` or `hand: empty` log line:
-    the item's name, "" when empty, None when no line says. The client keeps its hand itself, so the game's cursor
-    stays empty."""
-    hand = None
+    the item's name, or "" when empty (the client starts empty, so no line means empty too). The client keeps its
+    hand itself, so the game's cursor stays empty."""
+    hand = ""
     for line in lines:
         _, sep, rest = line.partition("] hand: ")
-        if not sep:
-            _, sep, rest = line.partition("hand: ")
-            if not sep or not line.startswith("hand: "):
-                continue
         rest = rest.strip()
-        if rest in ("flipped", "unflipped"):
+        if not sep or rest in ("flipped", "unflipped"):
             continue
         hand = "" if rest == "empty" else rest.split(" (")[0]
     return hand
