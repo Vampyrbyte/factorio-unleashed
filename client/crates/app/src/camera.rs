@@ -224,6 +224,11 @@ impl Camera {
         self.centre + (p - viewport * 0.5) / self.pixels_per_tile()
     }
 
+    /// The window pixel showing world point `w`: the inverse of `screen_to_world`.
+    pub fn world_to_screen(&self, w: DVec2, viewport: DVec2) -> DVec2 {
+        (w - self.centre) * self.pixels_per_tile() + viewport * 0.5
+    }
+
     /// The view to render (at tick 0: the caller sets the animation time), snapped so world
     /// pixel edges fall on physical pixel edges: sprites stay crisp and don't shimmer while
     /// panning. `viewport` is the render target size in pixels.
@@ -258,6 +263,18 @@ mod tests {
             assert!((corner - corner.round()).abs().max_element() < 1e-6, "zoom {zoom}: corner {corner}");
             let moved_px = (view.centre - cam.centre) * view.pixels_per_tile;
             assert!(moved_px.abs().max_element() <= 0.5 + 1e-9);
+        }
+    }
+
+    #[test]
+    fn world_to_screen_undoes_screen_to_world() {
+        let mut cam = Camera::new();
+        cam.centre = DVec2::new(12.5, -7.25);
+        let p = DVec2::new(333.0, 901.5);
+        for zoom in [1.0, 2.0] {
+            cam.set_zoom(zoom);
+            let w = cam.screen_to_world(p, VIEWPORT);
+            assert!(cam.world_to_screen(w, VIEWPORT).distance(p) < 1e-9, "zoom {zoom}");
         }
     }
 

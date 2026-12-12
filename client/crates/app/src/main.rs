@@ -13,6 +13,7 @@ mod graphics;
 mod ground;
 mod hand;
 mod highlight;
+mod input_script;
 mod inserters;
 mod keybinds;
 mod lighting;
@@ -34,7 +35,7 @@ mod wires;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use glam::DVec2;
 use unleashed_protocol::Command;
 use unleashed_render::{Lighting, PresentMode, Renderer};
@@ -51,6 +52,7 @@ use camera::{Camera, PanKeys};
 use control::{BuildMode, Controls, build_due, ghost_builds};
 use game::{Game, pose_velocity};
 use hand::{Hand, Slot, count, footprint};
+use input_script::{Script, Step};
 use keybinds::{Control, Input, Keybinds, Mods};
 use placement::Preview;
 use pole_drag::PoleDrag;
@@ -69,6 +71,8 @@ Usage: unleashed [options]
   --stats-csv PATH          Write one CSV row per presented frame (timing, camera step) to PATH
   --exit-after SECONDS      Quit cleanly that long after the first frame is drawn (for tests)
   --bridge PORT             The bridge's UDP port (Factorio's --enable-lua-udp; default 34200)
+  --input-script PATH       Play a script of controls and mouse positions (JSON; for automated play tests)
+                            (starts once connected to the game with a character; give --exit-after too)
   --offline                 Don't connect to the bridge (test grid only)
   --factorio PATH           The Factorio install whose graphics to use (default: the running game's, else ~/factorio)
   --factorio-config PATH    The config.ini to read the keybinds from (default: the running game's)
@@ -118,6 +122,8 @@ struct Options {
     hand: Option<String>,
     /// `--cursor`: where the hand's preview is, in tiles (offscreen only).
     cursor: Option<DVec2>,
+    /// `--input-script`: the JSON script the client plays (see `input_script`).
+    input_script: Option<std::path::PathBuf>,
 }
 
 fn parse_args() -> Result<Options> {
@@ -143,6 +149,7 @@ fn parse_args() -> Result<Options> {
         daytime: None,
         hand: None,
         cursor: None,
+        input_script: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -185,6 +192,10 @@ fn parse_args() -> Result<Options> {
                 opts.factorio_config = Some(v.into());
             }
             "--spectate" => opts.spectate = true,
+            "--input-script" => {
+                let Some(v) = args.next() else { bail!("--input-script needs a path") };
+                opts.input_script = Some(v.into());
+            }
             "--bridge" => {
                 let Some(v) = args.next() else { bail!("--bridge needs a port") };
                 opts.bridge_port = v.parse()?;
@@ -291,16 +302,40 @@ struct App {
     keybinds: Keybinds,
     /// Held input and what was sent for it.
     controls: Controls,
+    /// `--input-script`: the steps the client plays, once the game is ready.
+    script: Option<Script>,
+    /// Whether the script has started (the character is in the world).
+    script_started: bool,
+    /// Whether the script's last step has been handed out and logged.
+    script_done: bool,
+    /// Script steps were applied and no frame has been drawn since.
+    script_undrawn: bool,
+    /// Where the script has put the mouse, in world tiles.
+    script_mouse: Option<DVec2>,
+    /// The controls the script holds down.
+    script_held: Vec<Control>,
+    /// Whether the script holds Shift.
+    script_shift: bool,
+    /// Set by an `exit` step: the client quits after this frame.
+    script_exit: bool,
     error: Option<anyhow::Error>,
 }
 
 impl App {
-    fn new(opts: Options) -> Self {
+    fn new(opts: Options, script: Option<Script>) -> Self {
         let mut camera = Camera::new();
         camera.auto_pan_px = opts.auto_pan_px;
         camera.set_zoom(opts.zoom);
         Self {
             opts,
+            script,
+            script_started: false,
+            script_done: false,
+            script_undrawn: false,
+            script_mouse: None,
+            script_held: Vec::new(),
+            script_shift: false,
+            script_exit: false,
             window: None,
             renderer: None,
             camera,
@@ -439,6 +474,96 @@ impl App {
         Mods { shift: self.modifiers.shift_key(), control: self.modifiers.control_key(), alt: self.modifiers.alt_key() }
     }
 
+    /// Plays the input script's steps for the frame about to be drawn (`--input-script`). Nothing
+    /// happens until the character is in the world, so the controls have something to act on.
+    /// `viewport` is the window size in pixels.
+    fn apply_script(&mut self, viewport: DVec2, now: Instant) {
+        if self.script.is_none() {
+            return;
+        }
+        let ready = self.game.as_ref().is_some_and(|g| g.playing && g.connected() && g.world.player.is_some());
+        if !self.script_started {
+            if !ready {
+                return;
+            }
+            log::info!("script: start");
+            self.script_started = true;
+        }
+        let Some(script) = self.script.as_mut() else { return };
+        // Steps wait for a drawn frame after the last ones, so a skipped frame can't swallow a tap's press.
+        let steps = if self.script_undrawn { Vec::new() } else { script.due(now) };
+        let done = script.done();
+        self.script_undrawn |= !steps.is_empty();
+        for step in steps {
+            log::info!("script: {step}");
+            self.script_step(step);
+        }
+        if let Some(p) = self.script_mouse {
+            self.cursor = self.camera.world_to_screen(p, viewport);
+            self.cursor_inside = true;
+        }
+        if done && !self.script_done {
+            self.script_done = true;
+            log::info!("script: done");
+        }
+    }
+
+    /// Acts on one step of the script (see `apply_script`).
+    fn script_step(&mut self, step: Step) {
+        match step {
+            Step::Press(c) => {
+                let Some(binding) = self.keybinds.bindings(c).first().copied() else {
+                    log::info!("script: no binding for {}", c.name());
+                    return;
+                };
+                if !self.script_held.contains(&c) {
+                    self.script_held.push(c);
+                }
+                self.set_script_modifiers();
+                self.input(binding.input, true);
+            }
+            Step::Release(c) => {
+                if let Some(binding) = self.keybinds.bindings(c).first().copied() {
+                    self.input(binding.input, false);
+                }
+                if let Some(i) = self.script_held.iter().position(|h| *h == c) {
+                    self.script_held.remove(i);
+                }
+                self.set_script_modifiers();
+            }
+            Step::Mouse(p) => self.script_mouse = Some(DVec2::from(p)),
+            Step::Shift(on) => {
+                self.script_shift = on;
+                self.set_script_modifiers();
+            }
+            Step::Exit => self.script_exit = true,
+            // `Script::due` turns a tap into a press and a release, and never hands out a wait.
+            Step::Tap(_) | Step::Wait(_) => {}
+        }
+    }
+
+    /// Sets the modifiers the script presses: Shift if the script holds it, or a control it holds
+    /// needs it (a held build-ghost keeps Shift down until it is released).
+    fn set_script_modifiers(&mut self) {
+        let (mut shift, mut control, mut alt) = (self.script_shift, false, false);
+        for c in &self.script_held {
+            if let Some(b) = self.keybinds.bindings(*c).first() {
+                shift |= b.mods.shift;
+                control |= b.mods.control;
+                alt |= b.mods.alt;
+            }
+        }
+        let mut state = ModifiersState::empty();
+        for (on, flag) in
+            [(shift, ModifiersState::SHIFT), (control, ModifiersState::CONTROL), (alt, ModifiersState::ALT)]
+        {
+            if on {
+                state |= flag;
+            }
+        }
+        self.modifiers = state;
+    }
+
     fn key(&mut self, code: KeyCode, pressed: bool, event_loop: &ActiveEventLoop) {
         match code {
             KeyCode::F11 if pressed => return self.toggle_fullscreen(),
@@ -561,6 +686,14 @@ impl App {
     }
 
     fn redraw(&mut self) -> Result<()> {
+        // The script acts on the frame about to be drawn, so it goes before the frame's state is read.
+        let viewport = self.renderer.as_ref().map(|r| {
+            let (w, h) = r.size();
+            DVec2::new(w as f64, h as f64)
+        });
+        if let Some(v) = viewport {
+            self.apply_script(v, Instant::now());
+        }
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
         // Wait for an image first, then gather the newest state: less latency than the other
         // way round (the wait is up to a frame).
@@ -569,6 +702,7 @@ impl App {
             window.request_redraw();
             return Ok(());
         };
+        self.script_undrawn = false;
         let now = Instant::now();
         let dt = stats::paced_dt((now - self.last_tick).as_secs_f64(), self.refresh).min(0.1);
         self.last_tick = now;
@@ -712,7 +846,8 @@ impl ApplicationHandler for App {
                     r.resize(size.width, size.height);
                 }
             }
-            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            // With a script, the window's own modifiers, pointer and focus don't disturb it.
+            WindowEvent::ModifiersChanged(m) if self.script.is_none() => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key
                     && !event.repeat
@@ -720,7 +855,7 @@ impl ApplicationHandler for App {
                     self.key(code, event.state == ElementState::Pressed, event_loop);
                 }
             }
-            WindowEvent::CursorMoved { position, .. } => {
+            WindowEvent::CursorMoved { position, .. } if self.script.is_none() => {
                 let p = DVec2::new(position.x, position.y);
                 if self.dragging {
                     self.camera.drag(p - self.cursor);
@@ -728,8 +863,8 @@ impl ApplicationHandler for App {
                 self.cursor = p;
                 self.cursor_inside = true;
             }
-            WindowEvent::CursorEntered { .. } => self.cursor_inside = true,
-            WindowEvent::CursorLeft { .. } => self.cursor_inside = false,
+            WindowEvent::CursorEntered { .. } if self.script.is_none() => self.cursor_inside = true,
+            WindowEvent::CursorLeft { .. } if self.script.is_none() => self.cursor_inside = false,
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
                 if matches!(button, MouseButton::Left | MouseButton::Middle) {
@@ -737,6 +872,8 @@ impl ApplicationHandler for App {
                 }
                 self.input(Input::Mouse(button), pressed);
             }
+            // A script holds its controls whatever the compositor's focus does.
+            WindowEvent::Focused(false) if self.script.is_some() => {}
             WindowEvent::Focused(false) => {
                 self.controls.release_all();
                 self.camera.keys = PanKeys::default();
@@ -767,7 +904,7 @@ impl ApplicationHandler for App {
                 if let Err(e) = self.redraw() {
                     self.error = Some(e);
                     event_loop.exit();
-                } else if self.exit_due(Instant::now()) {
+                } else if self.script_exit || self.exit_due(Instant::now()) {
                     event_loop.exit();
                 }
             }
@@ -937,9 +1074,18 @@ fn main() -> Result<()> {
             cursor: opts.cursor,
         });
     }
+    // Read and parse the script before the window opens, so a bad script ends the program at once.
+    let script = match &opts.input_script {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading the input script {}", path.display()))?;
+            Some(Script::parse(&text).with_context(|| format!("in the input script {}", path.display()))?)
+        }
+        None => None,
+    };
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new(opts);
+    let mut app = App::new(opts, script);
     event_loop.run_app(&mut app)?;
     match app.error {
         Some(e) => Err(e),
