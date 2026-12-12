@@ -85,4 +85,4 @@ Is every item it needs in `setup`?
 2. Old case text you found stale and fixed (or couldn't, and why).
 3. Anything blocked or unclear.
 4. Last, the command for the user, on its own line, with every case to run, e.g.:
-   `cd ~/repos/Factorio-Unleashed && tools/capture/look.py play-build-run-out play-build-pipette`
+   `cd ~/repos/Factorio-Unleashed && tools/capture/look.py play-build-run-out play-build-pipette-inserter`
