@@ -55,8 +55,14 @@ Steps:
    - `place`'s `(Some(tint), layer)` arm passes `keep_shadows` true only for a build preview: `layer.is_some()`, the
      same test the doc comment uses for "a preview's" ground pieces. Every other caller passes false: `ghost_placed`
      (ghosts keep no shadows), the call at ~767, and any other.
-   - `display_placed` (the out-of-reach restyle) drops `SPRITE_SHADOW` sprites from `out[start..]`. A faint
-     out-of-reach preview has no shadow.
+   - `tint_placed`'s callers: `place` (~628, as above), ~767 (false), `ghost_placed` (~1575, false), and the tests at
+     ~2131, ~2147, ~2151, ~2250 (false, unless the test is the new keep-shadows one). There are none outside
+     app/src/graphics.rs.
+   - `display_placed` (the out-of-reach restyle, ~1557, now `pub fn display_placed(out: &mut [(SortKey,
+     SpriteInstance)])`) becomes `pub fn display_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize)`. It drops
+     the `SPRITE_SHADOW` sprites from `start..` (a `kept` index and `truncate`, as `tint_placed` does), then restyles the
+     rest as now. Its caller game.rs ~1892 becomes `display_placed(&mut self.sorted, preview_start)`. Update the test at
+     ~2240 to the new call. A faint out-of-reach preview has no shadow.
 3. Tests:
    - Update `inserter_marks_run_from_the_pickup_to_the_drop` to the new centres. For pickup (0,-1) and drop (0,1.2),
      dir16 8 at (10,20), the line centre is (10, 21 - 0.39) and the arrow centre (10, 18.8 + 0.48), each with
@@ -113,3 +119,56 @@ Acceptance:
   --check` are clean (from `client/`).
 - `git diff --stat` lists only assets/src/graphics.rs.
 - The planner captures play-build-pump-red (held) and a placed pump against the game.
+
+## BG1 (Unleashed-Bridge): a ghost built over a different ghost replaces it
+
+Measured on 2026-12-12 with the automated play tests (tools/capture/auto.py, cases play-build-ghost-crossing and
+play-build-ghost-replace) against a scratch copy of the bridge:
+- A ghost underground built on a tile holding a ghost transport belt is refused with "Can't place that there".
+- In `build_ghost`, `can_place(... build_check_type.manual)` answers true there. It is `surface.create_entity` of the
+  new `entity-ghost` that fails (returns nil), because the old ghost is in the way. GR1 destroys the ghosts under a
+  build only after `create_entity` succeeds.
+- Destroying them first, when `placeable` is true, makes both cases pass. Switching the check to `manual_ghost`
+  doesn't help.
+
+Repo: /home/jim/repos/Unleashed-Bridge (branch main). Work in a worktree:
+`git -C /home/jim/repos/Unleashed-Bridge worktree add /home/jim/repos/Unleashed-Bridge-bg1 -b bg1-ghost-over-ghost main`.
+
+Files: `mod/scripts/building.lua`, `tests/fake_factorio.lua`, `tests/test_bridge.py` only.
+
+Context:
+- building.lua `local function build_ghost(c, proto, position, direction, mirror, super, old, force_exit)` (~453).
+  Near its end:
+  `local under = placeable and ghosts_under(surface, proto, position, direction, nil) or {}`
+  `if not placeable or not surface.create_entity(spec) then puppet.message(refusal(...)) else destroy_ghosts(under) end`.
+  `ghosts_under` (~212) and `destroy_ghosts` (~230, which sends the removals) are GR1's. The comment at ~209 says the
+  ghosts are replaced "only once the build has succeeded, so a refused build loses none".
+- tests/fake_factorio.lua `surface.create_entity = function(p)` (~4178). It refuses a non-ghost over a replaceable
+  entity (`elseif p.name ~= "entity-ghost" and replaceable(p) then return nil`), but lets a ghost be created over
+  another ghost, which the game does not.
+- Tests: tests/test_bridge.py has the GR1 tests (search for "ghost"). Run the suites with `tools/run-tests.sh` (a
+  `.venv` with requirements-dev.txt; create it in the worktree if missing, as README "Development" says).
+
+Steps:
+1. fake_factorio.lua `create_entity`: when `p.name == "entity-ghost"` and an existing `entity-ghost` overlaps the new
+   ghost's footprint (its inner prototype's tile size, turned for east/west; the same `bounds` test the file uses
+   elsewhere), return nil. Comment: "2.1.25 won't create a ghost over another ghost (measured 2026-12-12): the old one
+   must go first."
+2. building.lua `build_ghost`: when `placeable`, destroy the ghosts under the build before `create_entity`. `placeable`
+   already means the game's check passed with the ghosts there, so the create then succeeds. Update the GR1 comment
+   (~209) to say: a ghost build clears the ghosts under it just before it is created, since the game won't create a
+   ghost over a ghost, and only once the game's check has passed. A real build still replaces them only after it
+   has succeeded.
+3. Tests in test_bridge.py:
+   - A ghost underground built over a ghost transport belt leaves one ghost, the underground, and sends the belt
+     ghost's removal. This fails before step 2 with step 1 in place.
+   - A ghost that the check refuses (e.g. over a real chest) leaves the ghosts under it.
+   - The existing GR1 tests still pass.
+
+Out of scope: the real-build path, `super` (super-forced) ghosts, the client.
+
+Acceptance:
+- `tools/run-tests.sh` passes.
+- `git diff --stat main` lists only the three files.
+- Commit on branch bg1-ghost-over-ghost in the worktree. The planner re-runs the two auto cases with `--bridge-mod`
+  pointing at the worktree's `mod`.
