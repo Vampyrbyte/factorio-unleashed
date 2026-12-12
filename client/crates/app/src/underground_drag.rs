@@ -1,9 +1,10 @@
 //! Underground belts dragged with the build key held, in pairs: an entrance, then an exit on the
-//! farthest buildable tile within the max distance, then the next entrance, and so on. An exit with
-//! nothing buildable in reach is placed beyond it, unpaired (a broken exit). Letting go stops the
-//! drag. The next entrance goes on the first buildable tile after an exit, as soon as the cursor
-//! reaches it (the planner's rule; the game's is unstated). The caller sends the builds; this only
-//! says where they go.
+//! farthest tile within the max distance that is buildable and has a buildable tile after it for the
+//! next entrance (the user's rule: room for both, so a gap of one tile is skipped), then the next
+//! entrance, and so on. An exit with nothing buildable in reach is placed beyond it, unpaired (a
+//! broken exit). Letting go stops the drag. The next entrance goes on the first buildable tile after
+//! an exit, as soon as the cursor reaches it. The caller sends the builds; this only says where they
+//! go.
 
 use crate::belts::STEP;
 
@@ -70,8 +71,10 @@ impl UndergroundDrag {
                 if n - self.last <= max {
                     break;
                 }
-                // The exit goes on the farthest buildable tile in reach; else, beyond reach, a broken exit.
-                if let Some(k) = (self.last + 1..=self.last + max).rev().find(|&k| can(at(k))) {
+                // The exit goes on the farthest tile in reach that is buildable, with the tile after it
+                // free for the next entrance (k + 1 is at most n here, so that entrance is placed in this
+                // call). Else, beyond reach, a broken exit.
+                if let Some(k) = (self.last + 1..=self.last + max).rev().find(|&k| can(at(k)) && can(at(k + 1))) {
                     out.push((at(k), Piece::Exit));
                     self.last = k;
                 } else if let Some(k) = (self.last + max + 1..=n).find(|&k| can(at(k))) {
@@ -119,8 +122,24 @@ mod tests {
     #[test]
     fn blocked_farthest_tile_moves_exit_back() {
         let mut drag = east();
-        let got = run(&mut drag, &[[4, 0], [5, 0]], &[6]);
-        assert_eq!(got[0], vec![([3, 0], Piece::Exit), ([6, 0], Piece::Entrance)]);
+        let got = run(&mut drag, &[[4, 0], [5, 0]], &[6, 9]);
+        assert_eq!(got[0], vec![([2, 0], Piece::Exit), ([3, 0], Piece::Entrance)]);
+        assert_eq!(got[1], vec![([8, 0], Piece::Exit), ([9, 0], Piece::Entrance)]);
+    }
+
+    #[test]
+    fn a_gap_of_one_is_skipped() {
+        let mut drag = east();
+        let got = run(&mut drag, &[[2, 0], [4, 0], [5, 0]], &[6, 7]);
+        assert_eq!(got[0], vec![([6, 0], Piece::BrokenExit)]);
+        assert_eq!(got[1], vec![([7, 0], Piece::Entrance)]);
+    }
+
+    #[test]
+    fn the_exit_stops_one_before_a_single_wall() {
+        let mut drag = east();
+        let got = run(&mut drag, &[[5, 0]], &[6]);
+        assert_eq!(got[0], vec![([3, 0], Piece::Exit), ([4, 0], Piece::Entrance)]);
     }
 
     #[test]
