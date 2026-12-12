@@ -135,7 +135,9 @@ impl BeltDrag {
     /// happens at or behind the head. Free tiles get belts; an obstacle is crossed by an underground
     /// pair (the entrance on the last belt before it) once the cursor has passed it, if the exit is
     /// within `under`'s reach and enough are left. With fewer than 2 left the pair is ghosts instead
-    /// (`Step::GhostUnderground`), as the game places it. Otherwise it is skipped and a gap is left.
+    /// (`Step::GhostUnderground`), as the game places it, and the real belt on its entrance tile goes
+    /// back to the inventory (once per pair, unless that belt is a ghost). Otherwise it is skipped and
+    /// a gap is left.
     pub fn advance(&mut self, cursor: [i64; 2], spot: impl Fn([i64; 2]) -> Spot, under: Option<Under>) -> Vec<Step> {
         let step = STEP[self.dir as usize];
         let k = (cursor[0] - self.head[0]) * step[0] + (cursor[1] - self.head[1]) * step[1];
@@ -217,12 +219,17 @@ impl BeltDrag {
                         match (j + 1..=last + r).find(|&e| matches!(spot(tile(e)), Spot::Free | Spot::TooFar)) {
                             Some(e) if e > k => break,
                             Some(e) => {
-                                // The real belt on the entrance tile is taken back, so its belt is not built.
-                                if matches!(out.last(), Some(Step::Belt { tile: t, .. }) if *t == tile(last)) {
+                                // The entrance tile's real belt goes back to the inventory: a belt laid in this
+                                // call is not built, and one from an earlier call or a Same belt is taken back
+                                // by the bridge (`tb`). A ghost head belt has no real belt to take back.
+                                let popped = matches!(out.last(), Some(Step::Belt { tile: t, .. }) if *t == tile(last));
+                                if popped {
                                     out.pop();
-                                    if let Some(n) = self.belts_left {
-                                        self.belts_left = Some(n + 1);
-                                    }
+                                }
+                                if (popped || !(last == 0 && self.head_ghost))
+                                    && let Some(n) = self.belts_left
+                                {
+                                    self.belts_left = Some(n + 1);
                                 }
                                 out.push(Step::GhostUnderground { tile: tile(last), dir });
                                 out.push(Step::GhostUnderground { tile: tile(e), dir });
@@ -786,6 +793,18 @@ mod tests {
         let mut d = BeltDrag::start([0, 0], 1);
         let none = Some(Under { max_distance: 5, have: 0 });
         assert_eq!(d.advance([5, 0], line(&[2, 3], &[4], &[]), none), vec![gunder(1), gunder(4), belt(5)]);
+    }
+
+    #[test]
+    fn a_ghost_pair_gives_back_the_head_belt_built_earlier() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        let none = Some(Under { max_distance: 5, have: 0 });
+        d.limit_belts(2);
+        assert_eq!(d.advance([1, 0], line(&[2, 3], &[], &[]), none), vec![belt(1)]);
+        // The head belt at 1 goes back to the inventory: two belts are left again.
+        assert_eq!(d.advance([4, 0], line(&[2, 3], &[], &[]), none), vec![gunder(1), gunder(4)]);
+        assert_eq!(d.advance([6, 0], line(&[2, 3], &[], &[]), none), vec![belt(5), belt(6)]);
+        assert!(d.advance([7, 0], line(&[2, 3], &[], &[]), none).is_empty());
     }
 
     #[test]
