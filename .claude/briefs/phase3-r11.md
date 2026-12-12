@@ -37,3 +37,41 @@ Acceptance:
 - `CARGO_TARGET_DIR=target-fa1 cargo test -p unleashed` passes. `cargo clippy --workspace --all-targets` is clean.
 - `a_preview_draws_each_connections_cover_and_one_arrow` still passes, unchanged. That test covers a prototype
   without the flag, which keeps its arrow.
+
+## LP3 (capture tools): a play case's setup can place ghosts
+
+Goal: a `place` entry in a play case's `setup` with `"ghost": true` builds a ghost of that entity instead of
+the entity itself. look.py play cases and `capture.py --setup-case` can then pre-build scenes with ghosts.
+
+Evidence: the old play-build cases about ghosts and previews over ghosts (`play-build-preview-over-ghost`,
+`play-build-ghost-*`) ask the user to lay the ghosts by hand first, with tile coordinates. The case style is a
+pre-built playground (memory: look.py case style). `place` can only build real entities.
+
+Context: `tools/capture/unleashed-capture/control.lua`: `place_entities` (line 1457) calls
+`surface.create_entity` for each entry. The doc comment of `play_setup` (lines 1475-1481) lists the entry's
+fields. `tools/capture/cases.json` `_doc` (the last string of the list) describes `place` for case writers.
+The `preview` scene (`preview_scene`, ~line 843) already makes ghosts: `name = "entity-ghost", inner_name =
+"transport-belt"`.
+
+Files: `tools/capture/unleashed-capture/control.lua`, `tools/capture/cases.json` (`_doc` only).
+
+Interfaces: a `place` entry gains an optional `ghost` (boolean, default false).
+
+Steps:
+1. In `place_entities`, when `p.ghost` is true, call `create_entity` with `name = "entity-ghost"` and
+   `inner_name = tostring(p.name)`. Keep the same position, direction, force and `raise_built`, and pass `type =
+   p.type` as now. Otherwise the call is unchanged. An entry that doesn't build still adds `"place " .. name` to
+   `missing`. For a ghost, add `"place ghost " .. name`.
+2. Update the doc comment above `play_setup`: the entry is
+   `{"name":N,"dx":DX,"dy":DY,"dir":D,"type":T,"ghost":G}`, and G true builds a ghost of N.
+3. In cases.json's `_doc`, change `place` ([{name, dx, dy, dir, type}]) to ([{name, dx, dy, dir, type,
+   ghost}]) and add "; ghost true builds a ghost of the entity instead". Change nothing else in cases.json.
+
+Out of scope: look.py, capture.py, the bridge, the client.
+
+Acceptance:
+- `luac -p tools/capture/unleashed-capture/control.lua` passes, if luac is installed. Otherwise say so.
+- `python3 -c "import json; json.load(open('tools/capture/cases.json'))"` passes.
+- `git diff --stat` lists only those two files. In cases.json only the `_doc` line changes.
+- The planner checks it live: `capture.py --setup-case` on a case with a ghost entry, then reading the window
+  grab. The coder doesn't need to run Factorio.
