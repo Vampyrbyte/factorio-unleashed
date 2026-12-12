@@ -653,7 +653,7 @@ impl Graphics {
         let Some(db) = self.db.as_ref() else { return Vec::new() };
         let Some(boxes) = db.fluid.by_name.get(e.name) else { return Vec::new() };
         // The game shuts these boxes off until a recipe needs fluid, and the hand holds no recipe, so a
-        // preview draws no pipes.
+        // preview draws no pipes and no arrows (see `place_fluid_arrows`).
         if world.is_none() && boxes.off_without_recipe {
             return Vec::new();
         }
@@ -701,6 +701,11 @@ impl Graphics {
         let Fluid::Preview { mirror } = e.fluid else { return };
         let Some(db) = self.db.as_ref() else { return };
         let Some(boxes) = db.fluid.by_name.get(e.name) else { return };
+        // The game shuts these boxes off until a recipe needs fluid, and the hand holds no recipe, so there
+        // are no connections to show (captured 2026-12-12).
+        if boxes.off_without_recipe {
+            return;
+        }
         let (ex, ey) = (e.x as f64 / 256.0, e.y as f64 / 256.0);
         let mut arrows: Vec<(Layer, [f64; 2], u8)> = Vec::new();
         for c in boxes.conns.iter().filter(|c| !c.underground && !c.hide_info) {
@@ -2680,15 +2685,13 @@ mod tests {
     }
 
     #[test]
-    fn a_preview_of_a_prototype_with_boxes_off_without_a_recipe_draws_no_pipes() {
+    fn a_preview_of_a_prototype_with_boxes_off_without_a_recipe_draws_no_pipes_and_no_arrows() {
         let mut g = fluid_graphics();
         let mut out = Vec::new();
         let preview = Fluid::Preview { mirror: false };
         assert!(g.place(&fluid_placed("shut", preview, None), &mut out));
-        // Only the flow arrow (turned, so its rotation is not zero) is left: no picture and no cover.
-        let fluid = fluid_sprites(&out);
-        assert!(fluid.iter().all(|s| s.rotation != 0.0), "no picture or cover");
-        assert_eq!(fluid.len(), 1, "the arrow only");
+        // The boxes are off, so the preview has no picture, no cover and no arrow.
+        assert!(fluid_sprites(&out).is_empty(), "no picture, cover or arrow");
         // A placed one still draws its picture and cover.
         let open = [[0, 256]];
         let mut out = Vec::new();
