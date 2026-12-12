@@ -1822,6 +1822,11 @@ impl Game {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
+        // A held inserter boxes what it would take from and put into, as the game does.
+        let inserter_boxes: Vec<[f64; 4]> = match (&self.preview, self.graphics.as_ref().and_then(|g| g.db.as_ref())) {
+            (Some(p), Some(db)) => highlight::held_inserter_targets(&self.world, db, &p.entity, p.pos, p.dir),
+            _ => Vec::new(),
+        };
         if let Some(g) = self.graphics.as_mut() {
             let wire_ends: Vec<WireEnds> =
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
@@ -1929,6 +1934,9 @@ impl Game {
                 // An inserter also shows where it picks up and drops.
                 if kind == "inserter" {
                     g.place_inserter_marks(&p.entity, x, y, p.dir, &mut self.sorted);
+                    for (i, sel) in inserter_boxes.iter().enumerate() {
+                        g.place_cursor_box_kind(BoxKind::Related, *sel, 10 + 4 * i as u16, &mut self.sorted);
+                    }
                 }
                 // Where it is blocked, each tile of the footprint gets the game's collision mark.
                 if look.marks {

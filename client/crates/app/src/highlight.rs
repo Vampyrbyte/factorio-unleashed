@@ -131,6 +131,32 @@ pub fn secondary(world: &World, hovered: &Picked, facts: &impl Facts) -> Vec<Mar
     marks
 }
 
+/// The selection boxes of the entities a held inserter `name` at `pos` (tiles) facing `dir16` would take from and
+/// put into: pickup first, then drop; none for open ground or a resource, one box for one entity at both; empty if
+/// `name` is not an inserter.
+pub fn held_inserter_targets(world: &World, facts: &impl Facts, name: &str, pos: [f64; 2], dir16: u8) -> Vec<[f64; 4]> {
+    let Some((pickup, drop)) = facts.arm(name) else { return Vec::new() };
+    let turn = dir4(dir16);
+    let at = |[px, py]: [f32; 2]| {
+        let t = turn_quarter([px as f64, py as f64], turn);
+        [pos[0] + t[0], pos[1] + t[1]]
+    };
+    let mut keys: Vec<Key> = Vec::new();
+    let mut boxes: Vec<[f64; 4]> = Vec::new();
+    for p in [at(pickup), at(drop)] {
+        let Some(hit) = pick(world, p) else { continue };
+        if is_resource(world, &hit.target) {
+            continue;
+        }
+        let key = (hit.target.unit, hit.target.x, hit.target.y);
+        if !keys.contains(&key) {
+            keys.push(key);
+            boxes.push(hit.sel);
+        }
+    }
+    boxes
+}
+
 /// The entity the hovered target names, with its prototype. The chunk holding its position is
 /// searched: by unit when the unit isn't 0, else by prototype and position.
 pub(crate) fn find_hovered<'a>(world: &'a World, t: &Target) -> Option<(&'a Entity, &'a EntityProto)> {
@@ -334,6 +360,47 @@ mod tests {
         let hovered = pick(&w, [0.5, 0.5]).unwrap();
         let got = secondary(&w, &hovered, &TestFacts);
         assert_marks(&got, &[box_of([0.0, 1.0, 1.0, 2.0], false), arrows_of_i()]);
+    }
+
+    /// The world the held-inserter tests share: chest 1 at (0.5, 0.5) and chest 3 at (0.5, 2.5).
+    fn held_world() -> World {
+        let mut w = world();
+        place(&mut w, 10, 0.5, 0.5, 0, 1);
+        place(&mut w, 10, 0.5, 2.5, 0, 3);
+        w
+    }
+
+    #[test]
+    fn held_inserter_boxes_its_pickup_and_drop() {
+        let w = held_world();
+        let got = held_inserter_targets(&w, &TestFacts, "inserter", [0.5, 1.5], 0);
+        assert_eq!(got, vec![[0.0, 0.0, 1.0, 1.0], [0.0, 2.0, 1.0, 3.0]]);
+    }
+
+    #[test]
+    fn held_inserter_turned_round_swaps_them() {
+        let w = held_world();
+        let got = held_inserter_targets(&w, &TestFacts, "inserter", [0.5, 1.5], 8);
+        assert_eq!(got, vec![[0.0, 2.0, 1.0, 3.0], [0.0, 0.0, 1.0, 1.0]]);
+    }
+
+    #[test]
+    fn held_inserter_over_open_ground_boxes_nothing() {
+        let w = held_world();
+        assert!(held_inserter_targets(&w, &TestFacts, "inserter", [5.5, 1.5], 0).is_empty());
+    }
+
+    #[test]
+    fn held_inserter_does_not_box_ore() {
+        let mut w = world();
+        place(&mut w, 40, 0.5, 5.5, 0, 5);
+        assert!(held_inserter_targets(&w, &TestFacts, "inserter", [0.5, 4.5], 0).is_empty());
+    }
+
+    #[test]
+    fn a_held_non_inserter_boxes_nothing() {
+        let w = held_world();
+        assert!(held_inserter_targets(&w, &TestFacts, "wooden-chest", [0.5, 1.5], 0).is_empty());
     }
 
     #[test]
