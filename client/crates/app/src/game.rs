@@ -808,6 +808,7 @@ impl Game {
             slot: if ghost { None } else { held_slot(&self.world.main_slots, item) },
             replace_exit: None,
             force_exit: false,
+            take_belt: false,
         }
     }
 
@@ -878,6 +879,14 @@ impl Game {
             .filter_map(|step| match step {
                 Step::Belt { tile, dir } => Some(self.drag_build(&p.item, tile, dir, p.ghost, super_forced)),
                 Step::Underground { tile, dir } => Some(self.drag_build(under_item?, tile, dir, p.ghost, super_forced)),
+                // A ghost pair round an obstacle: the real belt on the entrance tile is taken back.
+                Step::GhostUnderground { tile, dir } => {
+                    let mut build = self.drag_build(under_item?, tile, dir, true, super_forced);
+                    if let Command::Build { take_belt, .. } = &mut build {
+                        *take_belt = true;
+                    }
+                    Some(build)
+                }
                 // The new exit goes on the tile, taking the old one (at `from`) back first.
                 Step::MoveExit { from, tile, dir } => {
                     let mut build = self.drag_build(under_item?, tile, dir, p.ghost, super_forced);
@@ -2119,6 +2128,7 @@ fn build_json_of(p: &Preview, hand: &Hand, flippable: bool, slots: &[Slot], supe
         slot: if p.ghost { None } else { held_slot(slots, &p.item) },
         replace_exit: None,
         force_exit: false,
+        take_belt: false,
     }
 }
 
@@ -2833,7 +2843,7 @@ mod tests {
         let slots = [None, Some(("transport-belt".to_string(), 9))];
         let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, false);
-        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, force_exit } =
+        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, force_exit, take_belt } =
             build_json_of(&p, &hand, false, &slots, false)
         else {
             panic!("not a build");
@@ -2844,6 +2854,7 @@ mod tests {
         );
         assert_eq!(replace_exit, None);
         assert!(!force_exit);
+        assert!(!take_belt);
     }
 
     #[test]
