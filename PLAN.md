@@ -835,6 +835,17 @@ user's look.py `play-build`.
 (`shore` failed). The map key should open a real map view (the map picture, radar coverage,
 zooming back in to the detailed view) instead of a free camera over the detailed view.
 
+**Play-test backlog (round 11, 2026-12-12).** 38 old play cases still needed in-game confirmation. Held-item
+previews were checked first with window-grab captures (`capture.py --nested --window-grab --hand ITEM --cursor
+X,Y`; the game's preview is only in window.png). These match the game: belts and splitters over belts and
+ghosts, inserter marks, pole areas and wires, and pump spots. Fixed and merged (briefs
+`.claude/briefs/phase3-r11.md`): FA1, a held machine whose fluid boxes are off without a recipe draws no flow
+arrows. OP1, a held offshore pump turns to face the water when the hand's facing doesn't fit; the order is
+clockwise from the hand's (the planner's choice, since the probes had one fitting facing each). LP3, a play
+case's `place` can build ghosts. The old cases are being rewritten in the current style (titles, pre-built
+playgrounds, 1–2 steps), all marked "needs play test". Note: `capture.py` runs the debug client unless
+`--client` is given.
+
 ## Phases
 
 0. **Fork + spike:**
