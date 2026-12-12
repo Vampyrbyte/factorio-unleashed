@@ -49,7 +49,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use belt_drag::start_due;
 use belts::dir4;
 use camera::{Camera, PanKeys};
-use control::{BuildMode, Controls, build_due, ghost_builds};
+use control::{BuildMode, Controls, build_due, ghost_builds, turn_ghost};
 use game::{Game, pose_velocity};
 use hand::{Hand, Slot, count, footprint};
 use input_script::{Script, Step};
@@ -663,8 +663,9 @@ impl App {
             // not change the turn, only whether its builds are ghosts. Otherwise the hand rotates, or
             // the hovered entity.
             if self.controls.belt_drag.is_some() && game.preview.is_some() && game.hand_holds_belt() {
-                // The preview's ghost already follows Shift (`ghost_builds`), so Shift needs no check here.
-                let ghost = game.preview.as_ref().is_some_and(|p| p.ghost);
+                // Shift from this key event as well as the preview's ghost (see `turn_ghost`).
+                let preview_ghost = game.preview.as_ref().is_some_and(|p| p.ghost);
+                let ghost = turn_ghost(self.controls.build, mods.shift, preview_ghost);
                 self.controls.turn_pending = Some(ghost);
             } else if !game.rotate_hand(reverse)
                 && let Some(h) = game.hovered

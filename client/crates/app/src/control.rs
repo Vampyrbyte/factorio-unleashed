@@ -50,6 +50,13 @@ pub fn ghost_builds(build: Option<BuildMode>, shift_now: bool) -> bool {
     }
 }
 
+/// Whether a rotate key's turn mid-drag builds ghosts: Shift at the key press or a ghost build mode
+/// (`ghost_builds`), or a preview that is already a ghost, e.g. a hand whose item the inventory has
+/// none of. The preview was made the frame before, so it can't see a Shift pressed with the key.
+pub fn turn_ghost(build: Option<BuildMode>, shift_now: bool, preview_ghost: bool) -> bool {
+    ghost_builds(build, shift_now) || preview_ghost
+}
+
 /// How often held input is repeated to the bridge (it drops a walk 0.5 s after the last).
 pub const REPEAT: Duration = Duration::from_millis(150);
 
@@ -298,6 +305,14 @@ mod tests {
         assert!(ghost_builds(Some(BuildMode::Normal), true));
         assert!(ghost_builds(Some(BuildMode::Ghost), false));
         assert!(ghost_builds(Some(BuildMode::SuperForced), false));
+    }
+
+    #[test]
+    fn a_turn_is_ghosts_with_shift_at_the_press_or_a_ghost_preview() {
+        assert!(!turn_ghost(Some(BuildMode::Normal), false, false));
+        assert!(turn_ghost(Some(BuildMode::Normal), true, false), "Shift pressed with the key");
+        assert!(turn_ghost(Some(BuildMode::Normal), false, true), "no items: the preview is a ghost");
+        assert!(turn_ghost(Some(BuildMode::Ghost), false, false));
     }
 
     #[test]
