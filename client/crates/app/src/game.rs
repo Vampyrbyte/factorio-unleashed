@@ -635,7 +635,11 @@ impl Game {
         let db = building_of(self.graphics.as_ref())?;
         let item = self.hand.item.as_deref()?;
         let (entity, proto) = db.item_entity(item)?;
-        let dir = self.hand.build_dir(proto);
+        let mut dir = self.hand.build_dir(proto);
+        // By type, as the game does: a held offshore pump turns to face the water.
+        if proto.kind == "offshore-pump" {
+            dir = place_spots::turn_to_fit(&self.world, db, proto, at, dir);
+        }
         let pos = proto.snapped(at, dir);
         let builder = match (me, self.character_build(db)) {
             (Some(pos), Some(proto)) => Some(Builder { pos, proto }),

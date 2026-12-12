@@ -41,6 +41,24 @@ pub fn spots(world: &World, db: &BuildDb, proto: &BuildProto, lo: [i64; 2], hi: 
     out
 }
 
+/// The facing a held offshore pump takes at `at`: `dir` if its tile rules pass there, else the first
+/// of the other facings, going clockwise from `dir`, that pass. If none passes, `dir` is kept.
+///
+/// The game turns a held offshore pump to face the water when the hand's facing doesn't fit
+/// (captured 2026-12-12). Only the tile rules are checked here; entities and the character are left
+/// to the placement check, as in `spots`.
+pub fn turn_to_fit(world: &World, db: &BuildDb, proto: &BuildProto, at: [f64; 2], dir: u8) -> u8 {
+    for turn in [0, 4, 8, 12] {
+        let d = (dir + turn) % 16;
+        let pos = proto.snapped(at, d);
+        let ours = placed_box(proto.collision_box, d, pos);
+        if tile_ok(world, db, proto, pos, d, &ours) {
+            return d;
+        }
+    }
+    dir
+}
+
 /// The whole chunks that cover the view from `lo` to `hi` (tiles): `[x0, y0, x1, y1]` in tiles, with
 /// `x1` and `y1` exclusive. The spots are worked out for this range, so the view's edges don't
 /// change the cache's key as it pans; the renderer clips what is outside the view.
@@ -179,6 +197,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_facing_that_fits_is_kept() {
+        let w = shore();
+        let db = db();
+        let proto = &db.entities["offshore-pump"];
+        assert_eq!(turn_to_fit(&w, &db, proto, [5.5, 0.5], 0), 0);
+    }
+
+    #[test]
+    fn a_pump_turns_clockwise_to_the_first_facing_that_fits() {
+        let w = shore();
+        let db = db();
+        let proto = &db.entities["offshore-pump"];
+        // Water lies north of the shore, so east, south and west don't fit and north, tried last, does.
+        assert_eq!(turn_to_fit(&w, &db, proto, [5.5, 0.5], 4), 0);
+        assert_eq!(turn_to_fit(&w, &db, proto, [5.5, 0.5], 8), 0);
+        assert_eq!(turn_to_fit(&w, &db, proto, [5.5, 0.5], 12), 0);
+    }
+
+    #[test]
+    fn with_no_facing_that_fits_the_hands_stays() {
+        let w = shore();
+        let db = db();
+        let proto = &db.entities["offshore-pump"];
+        assert_eq!(turn_to_fit(&w, &db, proto, [5.5, 5.5], 4), 4);
+        assert_eq!(turn_to_fit(&w, &db, proto, [5.5, -5.5], 8), 8);
     }
 
     #[test]
