@@ -1568,7 +1568,8 @@ local function state(msg)
   table.sort(entities, function(a, b)
     if a.dy ~= b.dy then return a.dy < b.dy end
     if a.dx ~= b.dx then return a.dx < b.dx end
-    return a.name < b.name
+    if a.name ~= b.name then return a.name < b.name end
+    return (not a.ghost) and b.ghost
   end)
   local inventory = {}
   local main = player.character and player.character.get_main_inventory() or player.get_main_inventory()
@@ -1577,7 +1578,8 @@ local function state(msg)
       inventory[it.name] = (inventory[it.name] or 0) + it.count
     end
   end
-  local cursor = player.cursor_stack.valid_for_read and player.cursor_stack.name or ""
+  local cs = player.cursor_stack
+  local cursor = (cs and cs.valid_for_read) and cs.name or ""
   return { t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor }
 end
 
