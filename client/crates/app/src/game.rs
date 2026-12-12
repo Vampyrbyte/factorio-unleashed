@@ -1889,7 +1889,7 @@ impl Game {
                 g.place(&placed, &mut self.sorted);
                 // Out of reach, the preview (its caps too) blends in display values, as the game's too-far tint does.
                 if look.display {
-                    display_placed(&mut self.sorted[preview_start..]);
+                    display_placed(&mut self.sorted, preview_start);
                 }
                 // An underground that would pair shows the gap to its partner, the partner's tile boxed.
                 // The gap is the belt's (or pipe's) picture, turned the way the belt runs, and tinted
@@ -1944,7 +1944,7 @@ impl Game {
                             boxes += 1;
                         }
                         highlight::Mark::Arrows { pickup, drop } => {
-                            g.place_indication(pickup, drop, 200 + 2 * arrows, &mut self.sorted);
+                            g.place_indication(pickup, drop, [0.0, 0.0], 1.0, 200 + 2 * arrows, &mut self.sorted);
                             arrows += 1;
                         }
                     }
