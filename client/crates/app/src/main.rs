@@ -757,6 +757,7 @@ impl App {
                 }
                 game.preview =
                     if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
+                game.keep_fitted_dir();
                 turn_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                 build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                 // The game stands the character while it mines.

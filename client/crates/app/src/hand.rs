@@ -91,6 +91,14 @@ impl Hand {
     pub fn build_dir(&self, proto: &BuildProto) -> u8 {
         if proto.rotation == 0 { 0 } else { self.dir - self.dir % proto.rotation }
     }
+
+    /// A held offshore pump keeps the facing its preview turned to (`fitted`, 16-way) to fit a shore, as the
+    /// game's cursor does; anything else is left as it is.
+    pub fn keep_fitted(&mut self, proto: &BuildProto, fitted: u8) {
+        if proto.kind == "offshore-pump" && fitted != self.build_dir(proto) {
+            self.set_dir(fitted);
+        }
+    }
 }
 
 /// What a pipette did.
@@ -299,5 +307,28 @@ mod tests {
         let hand = Hand { dir: 5, ..Hand::default() };
         assert_eq!(hand.build_dir(&proto(2, false)), 4);
         assert_eq!(hand.build_dir(&proto(0, false)), 0);
+    }
+
+    #[test]
+    fn a_held_pump_keeps_its_fitted_facing() {
+        let pump = BuildProto { kind: "offshore-pump".into(), ..proto(4, false) };
+        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false };
+        hand.keep_fitted(&pump, 0);
+        assert_eq!(hand.dir, 0);
+    }
+
+    #[test]
+    fn a_pump_that_did_not_turn_keeps_its_facing() {
+        let pump = BuildProto { kind: "offshore-pump".into(), ..proto(4, false) };
+        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false };
+        hand.keep_fitted(&pump, 4);
+        assert_eq!(hand.dir, 4);
+    }
+
+    #[test]
+    fn other_entities_do_not_keep_a_fitted_facing() {
+        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false };
+        hand.keep_fitted(&proto(4, false), 0);
+        assert_eq!(hand.dir, 4);
     }
 }
