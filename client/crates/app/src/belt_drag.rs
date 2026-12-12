@@ -38,6 +38,12 @@ pub enum Step {
         tile: [i64; 2],
         dir: u8,
     },
+    /// An underground of the pair round an obstacle, built as a ghost because the inventory has fewer
+    /// than 2 (the game's rule); a real belt on its tile is taken back.
+    GhostUnderground {
+        tile: [i64; 2],
+        dir: u8,
+    },
     /// Moves the drag's exit from `from` on to `tile`, past an obstacle on the same line. The old exit
     /// is taken back and the new one built in its place.
     MoveExit {
@@ -73,6 +79,8 @@ pub struct BeltDrag {
     tail: [i64; 2],
     /// Whether the tail is an underground entrance (an exit can't go on one).
     tail_entrance: bool,
+    /// The head exit is a ghost of a ghost pair (`Step::GhostUnderground`): it is not moved on.
+    head_exit_ghost: bool,
 }
 
 impl BeltDrag {
@@ -88,6 +96,7 @@ impl BeltDrag {
             entrance: None,
             tail: tile,
             tail_entrance: false,
+            head_exit_ghost: false,
         }
     }
 
@@ -125,7 +134,8 @@ impl BeltDrag {
     /// The builds for the cursor now on tile `cursor`. The cursor is projected on the line; nothing
     /// happens at or behind the head. Free tiles get belts; an obstacle is crossed by an underground
     /// pair (the entrance on the last belt before it) once the cursor has passed it, if the exit is
-    /// within `under`'s reach and enough are left; otherwise it is skipped and a gap is left.
+    /// within `under`'s reach and enough are left. With fewer than 2 left the pair is ghosts instead
+    /// (`Step::GhostUnderground`), as the game places it. Otherwise it is skipped and a gap is left.
     pub fn advance(&mut self, cursor: [i64; 2], spot: impl Fn([i64; 2]) -> Spot, under: Option<Under>) -> Vec<Step> {
         let step = STEP[self.dir as usize];
         let k = (cursor[0] - self.head[0]) * step[0] + (cursor[1] - self.head[1]) * step[1];
@@ -137,6 +147,7 @@ impl BeltDrag {
             self.budget = under.map(|u| u.have);
         }
         let mut exit_head = self.head_exit;
+        let mut ghost_exit = self.head_exit_ghost;
         let mut entrance = self.entrance;
         let head0 = self.head;
         let dir = self.dir;
@@ -147,6 +158,7 @@ impl BeltDrag {
             match spot(tile(j)) {
                 Spot::Same => {
                     exit_head = false;
+                    ghost_exit = false;
                     last = j;
                     j += 1;
                 }
@@ -158,6 +170,7 @@ impl BeltDrag {
                     }
                     out.push(Step::Belt { tile: tile(j), dir });
                     exit_head = false;
+                    ghost_exit = false;
                     entrance = None;
                     last = j;
                     j += 1;
@@ -167,7 +180,7 @@ impl BeltDrag {
                     // An exit this drag made moves on past the obstacle to the first free tile within
                     // its entrance's reach, as the game does. The entrance is `ent_j` tiles along the line.
                     let ent_j = entrance
-                        .filter(|_| exit_head)
+                        .filter(|_| exit_head && !ghost_exit)
                         .map(|ent| (ent[0] - head0[0]) * step[0] + (ent[1] - head0[1]) * step[1]);
                     let moved = ent_j.zip(under).and_then(|(ent_j, u)| {
                         (j + 1..=ent_j + u.max_distance as i64).find(|&e| spot(tile(e)) == Spot::Free)
@@ -193,6 +206,39 @@ impl BeltDrag {
                     let left = self.budget.unwrap_or(0);
                     let reach = under.filter(|_| left >= 2 && !exit_head).map(|u| u.max_distance as i64);
                     let exit = reach.and_then(|r| (j + 1..=last + r).find(|&e| spot(tile(e)) == Spot::Free));
+                    // The game's rule: with fewer than 2 undergrounds the pair is still placed, both ends as
+                    // ghosts. The exit may be out of reach, as a ghost's is.
+                    if exit.is_none()
+                        && !exit_head
+                        && left < 2
+                        && let Some(u) = under
+                    {
+                        let r = u.max_distance as i64;
+                        match (j + 1..=last + r).find(|&e| matches!(spot(tile(e)), Spot::Free | Spot::TooFar)) {
+                            Some(e) if e > k => break,
+                            Some(e) => {
+                                // The real belt on the entrance tile is taken back, so its belt is not built.
+                                if matches!(out.last(), Some(Step::Belt { tile: t, .. }) if *t == tile(last)) {
+                                    out.pop();
+                                    if let Some(n) = self.belts_left {
+                                        self.belts_left = Some(n + 1);
+                                    }
+                                }
+                                out.push(Step::GhostUnderground { tile: tile(last), dir });
+                                out.push(Step::GhostUnderground { tile: tile(e), dir });
+                                if last == 0 && self.tail == head0 {
+                                    self.tail_entrance = true;
+                                }
+                                exit_head = true;
+                                ghost_exit = true;
+                                entrance = Some(tile(last));
+                                last = e;
+                                j = e + 1;
+                                continue;
+                            }
+                            None => {} // The existing `match` below skips to the next free tile.
+                        }
+                    }
                     match exit {
                         Some(e) if e > k => break,
                         Some(e) => {
@@ -203,6 +249,7 @@ impl BeltDrag {
                             }
                             self.budget = Some(left - 2);
                             exit_head = true;
+                            ghost_exit = false;
                             entrance = Some(tile(last));
                             last = e;
                             j = e + 1;
@@ -217,6 +264,7 @@ impl BeltDrag {
         }
         self.head = tile(last);
         self.head_exit = exit_head;
+        self.head_exit_ghost = ghost_exit;
         self.entrance = entrance;
         out
     }
@@ -358,6 +406,10 @@ mod tests {
         Step::Underground { tile: [x, 0], dir: 1 }
     }
 
+    fn gunder(x: i64) -> Step {
+        Step::GhostUnderground { tile: [x, 0], dir: 1 }
+    }
+
     const BIG: Option<Under> = Some(Under { max_distance: 5, have: 10 });
 
     #[test]
@@ -450,10 +502,10 @@ mod tests {
     }
 
     #[test]
-    fn too_few_undergrounds_leave_a_gap() {
+    fn too_few_undergrounds_make_a_ghost_pair() {
         let mut d = BeltDrag::start([0, 0], 1);
         let one = Some(Under { max_distance: 5, have: 1 });
-        assert_eq!(d.advance([5, 0], line(&[2, 3], &[], &[]), one), vec![belt(1), belt(4), belt(5)]);
+        assert_eq!(d.advance([5, 0], line(&[2, 3], &[], &[]), one), vec![gunder(1), gunder(4), belt(5)]);
         let mut d = BeltDrag::start([0, 0], 1);
         assert_eq!(d.advance([5, 0], line(&[2, 3], &[], &[]), None), vec![belt(1), belt(4), belt(5)]);
     }
@@ -688,19 +740,71 @@ mod tests {
             d.advance_ghosts([5, 0], line(&[2, 3], &[], &[]), plenty),
             vec![belt(1), under(1), under(4), belt(5)]
         );
-        // The real drag has none to use: it leaves a gap, not a pair.
+        // The real drag has none to use: the pair is ghosts, and the belt on the entrance tile is not built.
         let none = Some(Under { max_distance: 5, have: 0 });
-        assert_eq!(d.advance([9, 0], line(&[7, 8], &[], &[]), none), vec![belt(6), belt(9)]);
+        assert_eq!(d.advance([9, 0], line(&[7, 8], &[], &[]), none), vec![gunder(6), gunder(9)]);
     }
 
     #[test]
     fn a_real_underground_does_not_limit_the_ghost_budget() {
         let mut d = BeltDrag::start([0, 0], 1);
         let none = Some(Under { max_distance: 5, have: 0 });
-        assert_eq!(d.advance([5, 0], line(&[2, 3], &[], &[]), none), vec![belt(1), belt(4), belt(5)]);
+        assert_eq!(d.advance([5, 0], line(&[2, 3], &[], &[]), none), vec![gunder(1), gunder(4), belt(5)]);
         // The ghost has its own budget: it makes the pair across the next obstacle.
         let plenty = Some(Under { max_distance: 5, have: u32::MAX });
         assert_eq!(d.advance_ghosts([9, 0], line(&[7, 8], &[], &[]), plenty), vec![belt(6), under(6), under(9)]);
+    }
+
+    #[test]
+    fn a_real_drag_with_one_underground_makes_a_ghost_pair() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        let one = Some(Under { max_distance: 5, have: 1 });
+        assert_eq!(d.advance([5, 0], line(&[2, 3], &[], &[]), one), vec![gunder(1), gunder(4), belt(5)]);
+        // The budget stays at 1, so the next obstacle gets a ghost pair too; belt(6) is taken back.
+        assert_eq!(d.advance([9, 0], line(&[2, 3, 7, 8], &[], &[]), one), vec![gunder(6), gunder(9)]);
+    }
+
+    #[test]
+    fn a_ghost_pair_takes_the_head_belt_built_earlier() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        let none = Some(Under { max_distance: 5, have: 0 });
+        assert_eq!(d.advance([1, 0], line(&[2, 3], &[], &[]), none), vec![belt(1)]);
+        assert_eq!(d.advance([4, 0], line(&[2, 3], &[], &[]), none), vec![gunder(1), gunder(4)]);
+    }
+
+    #[test]
+    fn a_ghost_pair_waits_for_the_cursor_to_reach_its_exit() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        let none = Some(Under { max_distance: 5, have: 0 });
+        // The exit at 4 is past the cursor: the drag stops before the pair and the belt at 1 stays.
+        assert_eq!(d.advance([3, 0], line(&[2, 3], &[], &[]), none), vec![belt(1)]);
+        assert_eq!(d.head(), [1, 0]);
+    }
+
+    #[test]
+    fn a_ghost_exit_may_be_out_of_reach() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        let none = Some(Under { max_distance: 5, have: 0 });
+        assert_eq!(d.advance([5, 0], line(&[2, 3], &[4], &[]), none), vec![gunder(1), gunder(4), belt(5)]);
+    }
+
+    #[test]
+    fn a_ghost_pair_gives_its_entrance_belt_back() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        let none = Some(Under { max_distance: 5, have: 0 });
+        d.limit_belts(2);
+        assert_eq!(d.advance([5, 0], line(&[2, 3], &[], &[]), none), vec![gunder(1), gunder(4), belt(5)]);
+        // Two belts: belt(1) was given back, so belt(5) and belt(6) use them and none is left for 7.
+        assert_eq!(d.advance([7, 0], line(&[2, 3], &[], &[]), none), vec![belt(6)]);
+    }
+
+    #[test]
+    fn a_ghost_exit_is_not_moved_on() {
+        let mut d = BeltDrag::start([0, 0], 1);
+        let none = Some(Under { max_distance: 5, have: 0 });
+        assert_eq!(d.advance([4, 0], line(&[2, 3, 5], &[], &[]), none), vec![gunder(1), gunder(4)]);
+        // The obstacle at 5 is skipped: no move of the ghost exit, and no second pair from it.
+        assert_eq!(d.advance([7, 0], line(&[2, 3, 5], &[], &[]), none), vec![belt(6), belt(7)]);
     }
 
     #[test]
