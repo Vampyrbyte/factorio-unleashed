@@ -75,3 +75,53 @@ Acceptance:
 - `git diff --stat` lists only those two files. In cases.json only the `_doc` line changes.
 - The planner checks it live: `capture.py --setup-case` on a case with a ghost entry, then reading the window
   grab. The coder doesn't need to run Factorio.
+
+## OP1 (client): a held offshore pump turns to face the water
+
+Goal: when the hand's facing doesn't fit an offshore pump's tile rules at the cursor, the build preview (and so
+the build sent) takes the first facing that fits, going clockwise from the hand's. If none fits, the hand's
+facing stays (red, as now). The hand's own facing does not change.
+
+Evidence: window grabs on 2026-12-12 (`capture.py --nested --window-grab --scene water --hand offshore-pump`,
+hand facing north). Water north of the cursor: the game keeps north, as we do. Water south, east or west: the
+game draws the pump green, turned to face the water. Ours stays north and is red. The bridge builds with
+`build_from_cursor` and `p.dir` (`build_json_of`, game.rs ~2094). Sending the turned facing makes the build match
+the preview. Each probe spot had only one facing that fits. The order among several (clockwise from the hand's)
+is the planner's choice.
+
+Context:
+- `client/crates/app/src/place_spots.rs`: `spots` uses `placed_box` and `tile_ok` from `crate::placement`. Its
+  tests have `shore()` (ground at y >= 0 in chunk (0, 0), water at y < 0 in chunk (0, -1)) and `db()` (the pump's
+  real tile rules).
+- `client/crates/app/src/game.rs` `preview_as` (~line 634): `let dir = self.hand.build_dir(proto);`, then
+  `let pos = proto.snapped(at, dir);`.
+
+Files: `client/crates/app/src/place_spots.rs`, `client/crates/app/src/game.rs`.
+
+Interfaces: in place_spots.rs,
+`pub fn turn_to_fit(world: &World, db: &BuildDb, proto: &BuildProto, at: [f64; 2], dir: u8) -> u8`.
+
+Steps:
+1. Add `turn_to_fit` to place_spots.rs. For `d` in `[dir, dir + 4, dir + 8, dir + 12]`, each `% 16`: take
+   `pos = proto.snapped(at, d)` and `ours = placed_box(proto.collision_box, d, pos)`, and return the first `d` with
+   `tile_ok(world, db, proto, pos, d, &ours)`. If none passes, return `dir`. Doc comment: the game turns a held
+   offshore pump to face the water when the hand's facing doesn't fit (captured 2026-12-12). Tile rules only;
+   entities and the character are left to the placement check, as in `spots`.
+2. In `preview_as`, make `dir` mutable: after `let mut dir = self.hand.build_dir(proto);`, add
+   `if proto.kind == "offshore-pump" { dir = place_spots::turn_to_fit(&self.world, db, proto, at, dir); }`.
+   It goes before `let pos = proto.snapped(at, dir);`. Comment: by type, as the game does for offshore pumps.
+   Everything after it (check, blocked tiles, `Preview.dir`, `size`) uses the turned `dir`, unchanged.
+3. Tests in place_spots.rs's `tests` module, with `shore()` and `db()`. The shore row is y = 0, and the tile
+   (5, 0) has water to its north:
+   - `a_facing_that_fits_is_kept`: `turn_to_fit(&w, &db, proto, [5.5, 0.5], 0) == 0`.
+   - `a_pump_turns_clockwise_to_the_first_facing_that_fits`: `turn_to_fit(&w, &db, proto, [5.5, 0.5], 4) == 0`
+     (east, south and west don't fit; north, tried last, fits). Also with 8 and 12 in place of 4, both `== 0`.
+   - `with_no_facing_that_fits_the_hands_stays`: inland at `[5.5, 5.5]`, `turn_to_fit(..., 4) == 4`. In the
+     water at `[5.5, -5.5]`, `turn_to_fit(..., 8) == 8`.
+
+Out of scope: other entity types; the spot squares (`spots`, unchanged); rotate (still turns the hand's
+facing); the bridge.
+
+Acceptance:
+- `CARGO_TARGET_DIR=target-op1 cargo test -p unleashed` passes. `cargo clippy --workspace --all-targets` is clean.
+- `git diff --stat` lists only the two files.
