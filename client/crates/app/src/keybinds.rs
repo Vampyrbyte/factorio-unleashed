@@ -108,6 +108,11 @@ impl Control {
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
+
+    /// The control with `config.ini` name `name` (as `name` gives it). None for an unknown name.
+    pub fn from_name(name: &str) -> Option<Control> {
+        Control::ALL.into_iter().find(|c| c.name() == name)
+    }
 }
 
 /// The modifier keys held with an input.
@@ -606,6 +611,13 @@ mod tests {
         assert!(kb.pressed(Control::Build, Input::Mouse(MouseButton::Left), Mods::default()));
         assert!(!kb.pressed(Control::Build, Input::Mouse(MouseButton::Left), shift()));
         assert!(kb.pressed(Control::BuildGhost, Input::Mouse(MouseButton::Left), shift()));
+    }
+
+    #[test]
+    fn controls_are_found_by_their_config_names() {
+        assert_eq!(Control::from_name("reverse-rotate"), Some(Control::ReverseRotate));
+        assert_eq!(Control::from_name("quick-bar-button-3"), Some(Control::QuickBar(3)));
+        assert_eq!(Control::from_name("nope"), None);
     }
 
     #[test]
