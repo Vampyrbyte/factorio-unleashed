@@ -173,6 +173,13 @@ pub enum BoxKind {
     NotAllowed,
 }
 
+/// A held inserter's markers, measured from the game (the data has none): drawn this far nearer the inserter
+/// than its pickup and drop points, at this share of the sprite's size. The line is inset `HELD_MARK_INSET_LINE`
+/// tiles from the pickup, the arrow `HELD_MARK_INSET_ARROW` tiles from the drop.
+const HELD_MARK_INSET_LINE: f64 = 0.39;
+const HELD_MARK_INSET_ARROW: f64 = 0.48;
+const HELD_MARK_SIZE: f32 = 0.75;
+
 /// The turn of an indication from `pickup` to `drop` (tiles): radians clockwise from north, so a
 /// drop to the south is PI and one to the east PI / 2.
 fn indication_angle(pickup: [f64; 2], drop: [f64; 2]) -> f32 {
@@ -625,7 +632,8 @@ impl Graphics {
         match (e.tint, e.layer) {
             // A build preview always has a layer (the hand's); a placed ghost has none.
             _ if e.ghost => ghost_placed(out, start, e.tint.unwrap_or([1.0; 4]), e.layer, e.layer.is_some()),
-            (Some(tint), layer) => tint_placed(out, start, tint, layer),
+            // A build preview keeps its shadows, as the game draws a held entity's; a ghost does not.
+            (Some(tint), layer) => tint_placed(out, start, tint, layer, layer.is_some()),
             (None, Some(layer)) => {
                 for (key, _) in &mut out[start..] {
                     key.1 = layer;
@@ -764,7 +772,7 @@ impl Graphics {
         if ghost {
             ghost_placed(out, first, tint.unwrap_or([1.0; 4]), None, preview);
         } else if let Some(tint) = tint {
-            tint_placed(out, first, tint, preview.then_some(RenderLayer::AirObject));
+            tint_placed(out, first, tint, preview.then_some(RenderLayer::AirObject), false);
         }
     }
 
@@ -1270,23 +1278,34 @@ impl Graphics {
     }
 
     /// Adds an inserter's indication: the indication line at `pickup` and the arrow at `drop` (tiles),
-    /// both turned by `indication_angle`. Sort keys `sub` (line) and `sub + 1` (arrow), as the cursor
-    /// box's. Each picture is skipped when the database has none.
+    /// both turned by `indication_angle`. The line's centre moves `inset[0]` tiles from `pickup` towards
+    /// `drop`, and the arrow's centre `inset[1]` tiles from `drop` towards `pickup`. Each picture is drawn
+    /// at `size` times its own size. Sort keys `sub` (line) and `sub + 1` (arrow), as the cursor box's.
+    /// Each picture is skipped when the database has none.
     pub fn place_indication(
         &mut self,
         pickup: [f64; 2],
         drop: [f64; 2],
+        inset: [f64; 2],
+        size: f32,
         sub: u16,
         out: &mut Vec<(SortKey, SpriteInstance)>,
     ) {
         let Some(db) = self.db.take() else { return };
         let rotation = indication_angle(pickup, drop);
-        let pictures = [(&db.indication_line, pickup, sub), (&db.indication_arrow, drop, sub + 1)];
+        let (dx, dy) = (drop[0] - pickup[0], drop[1] - pickup[1]);
+        let length = dx.hypot(dy);
+        // The unit vector from the pickup to the drop; with the two points together, nothing moves.
+        let unit = if length > 0.0 { [dx / length, dy / length] } else { [0.0, 0.0] };
+        let line_at = [pickup[0] + unit[0] * inset[0], pickup[1] + unit[1] * inset[0]];
+        let arrow_at = [drop[0] - unit[0] * inset[1], drop[1] - unit[1] * inset[1]];
+        let pictures = [(&db.indication_line, line_at, sub), (&db.indication_arrow, arrow_at, sub + 1)];
         for (layer, at, sub) in pictures {
             let Some(layer) = layer else { continue };
             let centre = (at[0] + layer.shift[0] as f64, at[1] + layer.shift[1] as f64);
             let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MAX, i64::MAX, sub);
-            self.push_layer(&layer.rect, centre, layer.size_tiles(), rotation, layer.tint, key, out);
+            let picture_size = layer.size_tiles().map(|s| s * size);
+            self.push_layer(&layer.rect, centre, picture_size, rotation, layer.tint, key, out);
         }
         self.db = Some(db);
     }
@@ -1356,7 +1375,8 @@ impl Graphics {
             };
             [ex + tx as f64, ey + ty as f64]
         };
-        self.place_indication(turn(arm.pickup), turn(arm.drop), 0, out);
+        let inset = [HELD_MARK_INSET_LINE, HELD_MARK_INSET_ARROW];
+        self.place_indication(turn(arm.pickup), turn(arm.drop), inset, HELD_MARK_SIZE, 0, out);
     }
 
     /// Adds the game's buildability mark (the red striped square) on tile `tile` (whole tiles) to `out`:
@@ -1517,25 +1537,38 @@ fn mark_additive(layer: &Layer, out: &mut [(SortKey, SpriteInstance)]) {
 }
 
 /// Turns the sprites `out[start..]` into a tinted entity's (a ghost or build preview): drops the
-/// shadows, lights and additive glow, multiplies each other's tint by `tint`, and with `layer` puts
+/// lights and additive glow, multiplies each other's tint by `tint`, and with `layer` puts
 /// them all on that render layer. The kept sprites keep their order. With `layer`, a sprite on the
 /// ground pass (a preview's belt) moves to the object pass, first on that layer: it draws over the
-/// placed ghosts and belts, under the rest of the preview.
-pub fn tint_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize, tint: [f32; 4], layer: Option<RenderLayer>) {
+/// placed ghosts and belts, under the rest of the preview. Shadows are dropped unless `keep_shadows`,
+/// and a kept shadow stays as it is (its tint, key and flags).
+pub fn tint_placed(
+    out: &mut Vec<(SortKey, SpriteInstance)>,
+    start: usize,
+    tint: [f32; 4],
+    layer: Option<RenderLayer>,
+    keep_shadows: bool,
+) {
     let mut kept = start;
     for i in start..out.len() {
         let (mut key, mut sprite) = out[i];
-        if sprite.flags & (SPRITE_SHADOW | SPRITE_LIGHT | SPRITE_ADDITIVE) != 0 {
+        if sprite.flags & (SPRITE_LIGHT | SPRITE_ADDITIVE) != 0 {
             continue;
         }
-        sprite.tint = std::array::from_fn(|c| sprite.tint[c] * tint[c]);
-        if let Some(layer) = layer {
-            key.1 = layer;
-            // A preview's ground pieces (belts) go to the object pass, first on its layer: over the placed
-            // ghosts and the real belts, under the rest of the preview and its collision marks.
-            if key.0 == 0 {
-                key.0 = OBJECT_PASS;
-                key.2 = i64::MIN + 2;
+        if sprite.flags & SPRITE_SHADOW != 0 {
+            if !keep_shadows {
+                continue;
+            }
+        } else {
+            sprite.tint = std::array::from_fn(|c| sprite.tint[c] * tint[c]);
+            if let Some(layer) = layer {
+                key.1 = layer;
+                // A preview's ground pieces (belts) go to the object pass, first on its layer: over the placed
+                // ghosts and the real belts, under the rest of the preview and its collision marks.
+                if key.0 == 0 {
+                    key.0 = OBJECT_PASS;
+                    key.2 = i64::MIN + 2;
+                }
             }
         }
         out[kept] = (key, sprite);
@@ -1552,13 +1585,22 @@ fn collision_mark_at(tile: [i64; 2], shift: [f32; 2], sub: u16) -> ((f64, f64), 
     (centre, (OBJECT_PASS, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, sub))
 }
 
-/// Moves a build preview's sprites to the display pass: blended in display values after the objects
-/// (the out-of-reach preview, see `SPRITE_DISPLAY`).
-pub fn display_placed(out: &mut [(SortKey, SpriteInstance)]) {
-    for (key, sprite) in out {
+/// Moves the build preview's sprites `out[start..]` to the display pass: blended in display values after
+/// the objects (the out-of-reach preview, see `SPRITE_DISPLAY`). Its shadows are dropped: a faint preview
+/// casts none.
+pub fn display_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize) {
+    let mut kept = start;
+    for i in start..out.len() {
+        let (mut key, mut sprite) = out[i];
+        if sprite.flags & SPRITE_SHADOW != 0 {
+            continue;
+        }
         key.0 = DISPLAY_PASS;
         sprite.flags |= SPRITE_DISPLAY;
+        out[kept] = (key, sprite);
+        kept += 1;
     }
+    out.truncate(kept);
 }
 
 /// As `tint_placed`, and the kept sprites are ghosts: each gets `SPRITE_GHOST` and a ghost pass, so
@@ -1572,7 +1614,7 @@ pub fn ghost_placed(
     layer: Option<RenderLayer>,
     preview: bool,
 ) {
-    tint_placed(out, start, tint, layer);
+    tint_placed(out, start, tint, layer, false);
     for (key, sprite) in &mut out[start..] {
         if preview {
             key.0 = GHOST_PASS;
@@ -2128,7 +2170,7 @@ mod tests {
             sprite_at(5, 0, [0.5, 1.0, 1.0, 1.0]),
         ];
         let a = (out[0].0, out[0].1.tint);
-        tint_placed(&mut out, 1, [1.0, 0.4, 0.4, 0.5], Some(RenderLayer::AirObject));
+        tint_placed(&mut out, 1, [1.0, 0.4, 0.4, 0.5], Some(RenderLayer::AirObject), false);
         assert_eq!(out.len(), 3);
         assert_eq!((out[0].0, out[0].1.tint), a);
         // The kept sprites keep their order: the plain one, then the one with its own tint. They were on the
@@ -2141,14 +2183,29 @@ mod tests {
     }
 
     #[test]
+    fn tint_placed_with_keep_shadows_keeps_a_shadow_as_it_is() {
+        let shadow = sprite_at(1, SPRITE_SHADOW, [0.5, 0.5, 0.5, 1.0]);
+        let mut out = vec![shadow, sprite_at(2, SPRITE_LIGHT, [1.0; 4]), sprite_at(3, 0, [1.0; 4])];
+        tint_placed(&mut out, 0, [1.0, 0.4, 0.4, 0.5], Some(RenderLayer::AirObject), true);
+        assert_eq!(out.len(), 2);
+        // The shadow keeps its key, flags and tint; the light is dropped.
+        assert_eq!(out[0].0, shadow.0);
+        assert_eq!(out[0].1.flags, SPRITE_SHADOW);
+        assert_eq!(out[0].1.tint, [0.5, 0.5, 0.5, 1.0]);
+        // The plain sprite is tinted and moves to the object pass as before.
+        assert_eq!(out[1].0, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 2, 3, 0));
+        assert_eq!(out[1].1.tint, [1.0, 0.4, 0.4, 0.5]);
+    }
+
+    #[test]
     fn tint_placed_moves_only_the_ground_pass_to_the_object_pass() {
         // An object-pass sprite keeps its pass, row and column; only its layer changes.
         let mut out = vec![((OBJECT_PASS, RenderLayer::Object, 7, 3, 1), SpriteInstance::default())];
-        tint_placed(&mut out, 0, [1.0; 4], Some(RenderLayer::AirObject));
+        tint_placed(&mut out, 0, [1.0; 4], Some(RenderLayer::AirObject), false);
         assert_eq!(out[0].0, (OBJECT_PASS, RenderLayer::AirObject, 7, 3, 1));
         // Without a layer a ground sprite keeps its pass and its row.
         let mut out = vec![((0, RenderLayer::Object, 9, 3, 0), SpriteInstance::default())];
-        tint_placed(&mut out, 0, [1.0; 4], None);
+        tint_placed(&mut out, 0, [1.0; 4], None, false);
         assert_eq!(out[0].0, (0, RenderLayer::Object, 9, 3, 0));
     }
 
@@ -2237,7 +2294,7 @@ mod tests {
                 SpriteInstance { flags: SPRITE_ADDITIVE, ..Default::default() },
             ),
         ];
-        display_placed(&mut out);
+        display_placed(&mut out, 0);
         assert_eq!(out[0].0, (DISPLAY_PASS, RenderLayer::AirObject, 10, 20, 0));
         assert_eq!(out[1].0, (DISPLAY_PASS, RenderLayer::AirObject, i64::MIN + 2, 0, 1));
         assert_eq!(out[0].1.flags, SPRITE_DISPLAY);
@@ -2245,9 +2302,23 @@ mod tests {
     }
 
     #[test]
+    fn display_placed_drops_the_shadows_of_an_out_of_reach_preview() {
+        // A sprite before the preview's start is left alone, shadow or not.
+        let before = sprite_at(0, SPRITE_SHADOW, [1.0; 4]);
+        let mut out = vec![before, sprite_at(1, SPRITE_SHADOW, [1.0; 4]), sprite_at(2, 0, [1.0; 4])];
+        display_placed(&mut out, 1);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].0, before.0);
+        assert_eq!(out[0].1.flags, SPRITE_SHADOW);
+        // The preview's own shadow is gone; the rest is in the display pass.
+        assert_eq!(out[1].0, (DISPLAY_PASS, RenderLayer::Object, 0, 2, 0));
+        assert_eq!(out[1].1.flags, SPRITE_DISPLAY);
+    }
+
+    #[test]
     fn tint_placed_without_a_layer_keeps_the_layers() {
         let mut out = vec![sprite_at(0, 0, [1.0; 4]), sprite_at(1, 0, [1.0; 4])];
-        tint_placed(&mut out, 0, [1.0, 0.5, 1.0, 1.0], None);
+        tint_placed(&mut out, 0, [1.0, 0.5, 1.0, 1.0], None, false);
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|(key, _)| key.1 == RenderLayer::Object));
         assert_eq!(out[1].1.tint, [1.0, 0.5, 1.0, 1.0]);
@@ -2491,16 +2562,48 @@ mod tests {
         assert_eq!((line.0.4, arrow.0.4), (0, 1));
         assert_eq!(line.0.1, RenderLayer::AirObject);
         let (lc, ac) = (centre(&line.1), centre(&arrow.1));
-        assert!((lc.0 - 10.0).abs() < 1e-5 && (lc.1 - 21.0).abs() < 1e-5, "line {lc:?}");
-        assert!((ac.0 - 10.0).abs() < 1e-5 && (ac.1 - 18.8).abs() < 1e-5, "arrow {ac:?}");
+        // The held markers sit nearer the inserter than the points, at 0.75 of the sprite's size.
+        assert!((lc.0 - 10.0).abs() < 1e-5 && (lc.1 - 20.61).abs() < 1e-5, "line {lc:?}");
+        assert!((ac.0 - 10.0).abs() < 1e-5 && (ac.1 - 19.28).abs() < 1e-5, "arrow {ac:?}");
+        let (line_full, arrow_full) = full_marks_size(&g);
+        assert!((line.1.size[0] - 0.75 * line_full[0]).abs() < 1e-6, "line size {:?}", line.1.size);
+        assert!((arrow.1.size[1] - 0.75 * arrow_full[1]).abs() < 1e-6, "arrow size {:?}", arrow.1.size);
         assert!(line.1.rotation.abs() < 1e-6 && arrow.1.rotation.abs() < 1e-6);
         // Facing west (dir16 12): the hand moves east, a quarter turn clockwise.
         let out = marks(&mut g, 12);
         assert!((out[1].1.rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
-        assert!((centre(&out[1].1).0 - 11.2).abs() < 1e-5);
+        assert!((centre(&out[1].1).0 - 10.72).abs() < 1e-5);
         // Facing north (dir16 0): south, half a turn.
         let out = marks(&mut g, 0);
         assert!((out[0].1.rotation.abs() - std::f32::consts::PI).abs() < 1e-6);
+    }
+
+    /// The full size (tiles) of the indication line and the arrow in `g`'s database.
+    fn full_marks_size(g: &Graphics) -> ([f32; 2], [f32; 2]) {
+        let db = g.db.as_ref().expect("the database");
+        let line = db.indication_line.as_ref().expect("a line").size_tiles();
+        let arrow = db.indication_arrow.as_ref().expect("an arrow").size_tiles();
+        (line, arrow)
+    }
+
+    #[test]
+    fn indication_without_an_inset_or_scale_sits_on_its_points() {
+        let mut g = inserter_graphics();
+        let mut out = Vec::new();
+        g.place_indication([10.0, 21.0], [10.0, 18.8], [0.0, 0.0], 1.0, 0, &mut out);
+        assert_eq!(out.len(), 2);
+        let (line_full, arrow_full) = full_marks_size(&g);
+        let centre = |s: &SpriteInstance| {
+            (
+                s.tile[0] as f64 + s.offset[0] as f64 + s.size[0] as f64 / 2.0,
+                s.tile[1] as f64 + s.offset[1] as f64 + s.size[1] as f64 / 2.0,
+            )
+        };
+        let (lc, ac) = (centre(&out[0].1), centre(&out[1].1));
+        assert!((lc.0 - 10.0).abs() < 1e-5 && (lc.1 - 21.0).abs() < 1e-5, "line {lc:?}");
+        assert!((ac.0 - 10.0).abs() < 1e-5 && (ac.1 - 18.8).abs() < 1e-5, "arrow {ac:?}");
+        assert_eq!(out[0].1.size, line_full);
+        assert_eq!(out[1].1.size, arrow_full);
     }
 
     #[test]
