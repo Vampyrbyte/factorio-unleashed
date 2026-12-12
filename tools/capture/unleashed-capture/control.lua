@@ -1453,32 +1453,38 @@ local function clear_square(surface, cx, cy, r)
 end
 
 -- Builds each entry of a setup's `place` list relative to the tile (cx, cy). An entry that doesn't
--- build is added to `missing`.
+-- build is added to `missing`. A ghost entry builds a ghost of the entity instead.
 local function place_entities(surface, cx, cy, list, missing)
   for _, p in ipairs(list or {}) do
+    local args = {
+      name = tostring(p.name),
+      position = { cx + (tonumber(p.dx) or 0) + 0.5, cy + (tonumber(p.dy) or 0) + 0.5 },
+      direction = tonumber(p.dir) or 0,
+      force = "player",
+      raise_built = true,
+      type = p.type,
+    }
+    if p.ghost == true then
+      args.name = "entity-ghost"
+      args.inner_name = tostring(p.name)
+    end
     local ok, e = pcall(function()
-      return surface.create_entity {
-        name = tostring(p.name),
-        position = { cx + (tonumber(p.dx) or 0) + 0.5, cy + (tonumber(p.dy) or 0) + 0.5 },
-        direction = tonumber(p.dir) or 0,
-        force = "player",
-        raise_built = true,
-        type = p.type,
-      }
+      return surface.create_entity(args)
     end)
     if not ok or not e then
-      missing[#missing + 1] = "place " .. tostring(p.name)
+      missing[#missing + 1] = (p.ghost == true and "place ghost " or "place ") .. tostring(p.name)
     end
   end
 end
 
 -- {"t":"setup","research":true,"items":[[name, count], ...],"quickbar":[name or "", ...],
---  "clear":R,"place":[{"name":N,"dx":DX,"dy":DY,"dir":D,"type":T}, ...],"x":X,"y":Y}: gets player 1
+--  "clear":R,"place":[{"name":N,"dx":DX,"dy":DY,"dir":D,"type":T,"ghost":G}, ...],"x":X,"y":Y}: gets player 1
 -- ready for a play case: every technology researched, the items in its character's main inventory, and
 -- the quickbar's first slots (page 1 first) set to the names given ("" leaves a slot alone).
 -- "clear" (a number R) clears the square of R tiles either side of the tile (X,Y) to grass, and "place"
 -- builds each entity at (X+DX, Y+DY), facing D (defines.direction: 0 north, 4 east, 8 south, 12 west,
--- default 0); T, "input" or "output", is for undergrounds only. look.py adds X and Y from the case's `at`.
+-- default 0); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead.
+-- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   local player = game.get_player(1)
   if not player then
