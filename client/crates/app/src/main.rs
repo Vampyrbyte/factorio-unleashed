@@ -72,6 +72,7 @@ Usage: unleashed [options]
   --exit-after SECONDS      Quit cleanly that long after the first frame is drawn (for tests)
   --bridge PORT             The bridge's UDP port (Factorio's --enable-lua-udp; default 34200)
   --input-script PATH       Play a script of controls and mouse positions (JSON; for automated play tests)
+                            (starts once connected to the game with a character; give --exit-after too)
   --offline                 Don't connect to the bridge (test grid only)
   --factorio PATH           The Factorio install whose graphics to use (default: the running game's, else ~/factorio)
   --factorio-config PATH    The config.ini to read the keybinds from (default: the running game's)
@@ -307,6 +308,8 @@ struct App {
     script_started: bool,
     /// Whether the script's last step has been handed out and logged.
     script_done: bool,
+    /// Script steps were applied and no frame has been drawn since.
+    script_undrawn: bool,
     /// Where the script has put the mouse, in world tiles.
     script_mouse: Option<DVec2>,
     /// The controls the script holds down.
@@ -328,6 +331,7 @@ impl App {
             script,
             script_started: false,
             script_done: false,
+            script_undrawn: false,
             script_mouse: None,
             script_held: Vec::new(),
             script_shift: false,
@@ -486,8 +490,10 @@ impl App {
             self.script_started = true;
         }
         let Some(script) = self.script.as_mut() else { return };
-        let steps = script.due(now);
+        // Steps wait for a drawn frame after the last ones, so a skipped frame can't swallow a tap's press.
+        let steps = if self.script_undrawn { Vec::new() } else { script.due(now) };
         let done = script.done();
+        self.script_undrawn |= !steps.is_empty();
         for step in steps {
             log::info!("script: {step}");
             self.script_step(step);
@@ -510,7 +516,9 @@ impl App {
                     log::info!("script: no binding for {}", c.name());
                     return;
                 };
-                self.script_held.push(c);
+                if !self.script_held.contains(&c) {
+                    self.script_held.push(c);
+                }
                 self.set_script_modifiers();
                 self.input(binding.input, true);
             }
@@ -694,6 +702,7 @@ impl App {
             window.request_redraw();
             return Ok(());
         };
+        self.script_undrawn = false;
         let now = Instant::now();
         let dt = stats::paced_dt((now - self.last_tick).as_secs_f64(), self.refresh).min(0.1);
         self.last_tick = now;
@@ -863,13 +872,13 @@ impl ApplicationHandler for App {
                 }
                 self.input(Input::Mouse(button), pressed);
             }
+            // A script holds its controls whatever the compositor's focus does.
+            WindowEvent::Focused(false) if self.script.is_some() => {}
             WindowEvent::Focused(false) => {
                 self.controls.release_all();
                 self.camera.keys = PanKeys::default();
                 self.dragging = false;
-                if self.script.is_none() {
-                    self.modifiers = ModifiersState::empty();
-                }
+                self.modifiers = ModifiersState::empty();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 // A wheel's notch is one step (at least one, for a fraction of one); a touchpad's pixels
