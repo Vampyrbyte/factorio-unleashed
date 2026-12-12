@@ -663,8 +663,9 @@ impl App {
             // not change the turn, only whether its builds are ghosts. Otherwise the hand rotates, or
             // the hovered entity.
             if self.controls.belt_drag.is_some() && game.preview.is_some() && game.hand_holds_belt() {
-                // The preview's ghost already follows Shift (`ghost_builds`), so Shift needs no check here.
-                let ghost = game.preview.as_ref().is_some_and(|p| p.ghost);
+                // Shift from this key event, not the preview's ghost: the preview was made last frame,
+                // before a Shift pressed in the same frame as the rotate key.
+                let ghost = ghost_builds(self.controls.build, mods.shift);
                 self.controls.turn_pending = Some(ghost);
             } else if !game.rotate_hand(reverse)
                 && let Some(h) = game.hovered
