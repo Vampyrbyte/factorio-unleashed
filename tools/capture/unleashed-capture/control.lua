@@ -1464,6 +1464,9 @@ local function place_entities(surface, cx, cy, list, missing)
       raise_built = true,
       type = p.type,
     }
+    if p.amount ~= nil then
+      args.amount = tonumber(p.amount)
+    end
     if p.ghost == true then
       args.name = "entity-ghost"
       args.inner_name = tostring(p.name)
@@ -1484,6 +1487,7 @@ end
 -- "clear" (a number R) clears the square of R tiles either side of the tile (X,Y) to grass, and "place"
 -- builds each entity at (X+DX, Y+DY), facing D (defines.direction: 0 north, 4 east, 8 south, 12 west,
 -- default 0); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead.
+-- A, a number, sets the amount of a resource such as iron-ore ("amount":A in an entry).
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   local player = game.get_player(1)
@@ -1519,7 +1523,67 @@ local function play_setup(msg)
   return { t = "setup_done", id = msg.id, missing = missing }
 end
 
-local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup, hold = hold, gui = view_gui, mark = mark, fast_replace = fast_replace_table }
+-- Rounds a number to the nearest 1/256, so that offsets compare cleanly in JSON.
+local function round256(v)
+  return math.floor(v * 256 + 0.5) / 256
+end
+
+-- {"t":"state","x":X,"y":Y,"r":R}: lists the player force's entities and ghosts within R tiles (default 10) of
+-- the tile (X,Y), counts the player's main inventory and names the item on the cursor. Each entity is
+-- {"name","type","ghost","dx","dy","dir"}, with dx and dy from the tile's centre. Undergrounds also get "io"
+-- ("input" or "output"), and "mirror":true is given only for a mirrored entity. The reply is
+-- {"t":"state","entities","inventory","cursor"}: an empty cursor is "", and an empty list or inventory arrives as [].
+local function state(msg)
+  local player = game.get_player(1)
+  if not player then
+    return { t = "shot_error", id = msg.id, error = "no player" }
+  end
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local r = math.floor(tonumber(msg.r) or 10)
+  local found = player.surface.find_entities_filtered {
+    area = { { cx - r, cy - r }, { cx + r + 1, cy + r + 1 } },
+    force = "player",
+  }
+  local entities = {}
+  for _, e in pairs(found) do
+    if e.type ~= "character" then
+      local ghost = e.type == "entity-ghost"
+      local item = {
+        name = ghost and e.ghost_name or e.name,
+        type = ghost and e.ghost_type or e.type,
+        ghost = ghost,
+        dx = round256(e.position.x - (cx + 0.5)),
+        dy = round256(e.position.y - (cy + 0.5)),
+        dir = e.direction,
+      }
+      if item.type == "underground-belt" then
+        local ok, io_type = pcall(function() return e.belt_to_ground_type end)
+        if ok and io_type then item.io = io_type end
+      end
+      local okm, mirrored = pcall(function() return e.mirroring end)
+      if okm and mirrored == true then item.mirror = true end
+      entities[#entities + 1] = item
+    end
+  end
+  table.sort(entities, function(a, b)
+    if a.dy ~= b.dy then return a.dy < b.dy end
+    if a.dx ~= b.dx then return a.dx < b.dx end
+    if a.name ~= b.name then return a.name < b.name end
+    return (not a.ghost) and b.ghost
+  end)
+  local inventory = {}
+  local main = player.character and player.character.get_main_inventory() or player.get_main_inventory()
+  if main then
+    for _, it in ipairs(main.get_contents()) do
+      inventory[it.name] = (inventory[it.name] or 0) + it.count
+    end
+  end
+  local cs = player.cursor_stack
+  local cursor = (cs and cs.valid_for_read) and cs.name or ""
+  return { t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor }
+end
+
+local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup, hold = hold, gui = view_gui, mark = mark, fast_replace = fast_replace_table, state = state }
 
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)
