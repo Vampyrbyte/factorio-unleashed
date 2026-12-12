@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Plays each case's `auto` script in the client and checks what the game's player built.
+
+    tools/capture/auto.py [CASE ...] [--cases FILE] [--out DIR] [--client-timeout SECONDS]
+                          [capture.py's session options: --factorio, --client, --port, ...]
+
+Starts the capture instance hidden in gamescope (as capture.py --nested does), with the bridge and the
+unleashed-capture mod, and paints the case file's scenes. Then, for each case (every case with `auto`, or
+the ones named):
+  1. the game's player goes to the case's `at`, and its `setup` is built there, if the case has one;
+  2. the mod's `state` request reads what the player's force has within `r` tiles of `at`, and the
+     player's inventory and cursor (before);
+  3. the client runs hidden, playing the case's `auto` script (`--input-script`), with the mouse
+     positions in tiles from `at`;
+  4. the state is read again (after), and the case is judged against its `expect`.
+
+Each case goes to OUT/<case>/ (script.json, client.log, state.json); the verdicts go to OUT/results.json.
+The default OUT is ~/.cache/factorio-unleashed/auto/<time>. The client's window is never on the desktop.
+Only one run at a time: they share the instance and its port (e.g. run it under `flock`).
+"""
+import argparse
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import capture
+
+TOOLS = Path(__file__).resolve().parent
+DEFAULT_RADIUS = 10  # tiles either side of `at` that a case looks at, unless its expect or setup says
+POSITION_TOLERANCE = 0.01  # tiles
+CLIENT_WINDOW = ["--backend", "headless", "--expose-wayland", "-W", "1280", "-H", "720", "-w", "1280", "-h", "720"]
+START = "script: start"  # the client's first log line for a script
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    capture.add_session_args(ap, client_default=capture.REPO / "client" / "target" / "release" / "unleashed")
+    ap.add_argument("cases", nargs="*", metavar="CASE",
+                    help="cases to run (default: every case with `auto`)")
+    ap.add_argument("--cases", dest="cases_file", type=Path, default=TOOLS / "cases.json")
+    ap.add_argument("--out", type=Path, help="output folder (default ~/.cache/factorio-unleashed/auto/<time>)")
+    ap.add_argument("--client-timeout", type=float, default=120,
+                    help="seconds the client may play one case before it is killed (default 120)")
+    args = ap.parse_args()
+    args.nested = True  # the game always runs hidden
+    return args
+
+
+def select_cases(spec, names):
+    """The cases to run: those named (each must have `auto`), else every case with `auto`."""
+    auto = [c for c in spec["cases"] if "auto" in c]
+    if not names:
+        return auto
+    known = {c["name"]: c for c in auto}
+    unknown = [n for n in names if n not in known]
+    if unknown:
+        sys.exit(f"no case with `auto` named {', '.join(unknown)}; the cases with auto are {[c['name'] for c in auto]}")
+    return [known[n] for n in names]
+
+
+def in_tiles(step, cx, cy):
+    """A script step for the client: a `mouse` in tiles from (cx, cy) becomes the world tile's centre."""
+    if "mouse" not in step:
+        return step
+    dx, dy = step["mouse"]
+    return dict(step, mouse=[cx + dx + 0.5, cy + dy + 0.5])
+
+
+def radius(case):
+    """How far from `at` the case looks: its expect's r, else its setup's clear, else DEFAULT_RADIUS."""
+    setup = case.get("setup") or {}
+    return int(case.get("expect", {}).get("r", setup.get("clear", DEFAULT_RADIUS)))
+
+
+def same_spot(a, b):
+    """Whether two entities (from the state reply) are the same thing in the same place and facing."""
+    return (a.get("name") == b.get("name") and a.get("ghost", False) == b.get("ghost", False)
+            and a.get("dir") == b.get("dir")
+            and abs(a["dx"] - b["dx"]) <= POSITION_TOLERANCE and abs(a["dy"] - b["dy"]) <= POSITION_TOLERANCE)
+
+
+def without(entities, known):
+    """`entities` minus one copy of each entity in `known` (the entities that were there before)."""
+    left = list(entities)
+    for k in known:
+        for i, e in enumerate(left):
+            if same_spot(e, k):
+                del left[i]
+                break
+    return left
+
+
+def entity_matches(want, got):
+    """Whether the actual entity `got` is what the expected entry `want` describes.
+
+    Name, dx and dy must match, and ghost (false unless the entry says so). dir, io and mirror are compared
+    only where the entry gives them.
+    """
+    if want["name"] != got.get("name"):
+        return False
+    if abs(want["dx"] - got["dx"]) > POSITION_TOLERANCE or abs(want["dy"] - got["dy"]) > POSITION_TOLERANCE:
+        return False
+    if want.get("ghost", False) != got.get("ghost", False):
+        return False
+    for key in ("dir", "io", "mirror"):
+        if key in want and want[key] != got.get(key, False if key == "mirror" else None):
+            return False
+    return True
+
+
+def match_entities(expected, actual):
+    """(expected entries with no match, actual entities with no match). Greedy, each actual used once."""
+    free = list(actual)
+    missing = []
+    for want in expected:
+        for i, got in enumerate(free):
+            if entity_matches(want, got):
+                del free[i]
+                break
+        else:
+            missing.append(want)
+    return missing, free
+
+
+def describe(e):
+    """A short label for an entity: name, position, and the flags it has."""
+    text = f"{e.get('name')} at {e.get('dx')},{e.get('dy')}"
+    if "dir" in e:
+        text += f" dir {e['dir']}"
+    if e.get("ghost"):
+        text += " ghost"
+    if "io" in e:
+        text += f" io {e['io']}"
+    if e.get("mirror"):
+        text += " mirror"
+    return text
+
+
+def judge(case, before, after, log_text):
+    """The reasons the case fails (an empty list means it passes).
+
+    before and after are the state replies; log_text is the client's log.
+    """
+    expect = case.get("expect", {})
+    reasons = []
+
+    before_entities = before.get("entities") or []
+    after_entities = after.get("entities") or []
+    if expect.get("new", False):
+        after_entities = without(after_entities, before_entities)
+    missing, extra = match_entities(expect.get("entities", []), after_entities)
+    reasons += [f"missing: {describe(w)}" for w in missing]
+    if expect.get("exact", True):
+        reasons += [f"extra: {describe(g)}" for g in extra]
+
+    # An empty table arrives as [], so these read as {} when empty.
+    inv_before = before.get("inventory") or {}
+    inv_after = after.get("inventory") or {}
+    for name, delta in (expect.get("inventory") or {}).items():
+        change = inv_after.get(name, 0) - inv_before.get(name, 0)
+        if change != delta:
+            reasons.append(f"inventory {name}: changed by {change}, expected {delta}")
+
+    if "cursor" in expect:
+        got = after.get("cursor") or ""
+        if got != expect["cursor"]:
+            reasons.append(f"cursor: {got!r}, expected {expect['cursor']!r}")
+
+    lines = log_text.splitlines()
+    start = next((i for i, line in enumerate(lines) if START in line), None)
+    if start is None:
+        reasons.append("script never started")
+    else:
+        tail = "\n".join(lines[start + 1:])
+        reasons += [f"log: no {s!r} after {START!r}" for s in expect.get("log", []) if s not in tail]
+    return reasons
+
+
+def outcome(reasons):
+    """The verdict for results.json."""
+    return {"pass": not reasons, "reasons": reasons}
+
+
+def run_case(args, case, folder):
+    """Plays one case and judges it; returns its verdict (see outcome)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    args.at = case["at"]
+    args.zoom = float(case.get("zoom", 1))
+    x, y = (float(v) for v in args.at.split(","))
+    cx, cy = math.floor(x), math.floor(y)
+    r = radius(case)
+
+    capture.move_player(args)
+    setup = case.get("setup")
+    if setup:
+        reply = capture.request(args, dict(setup, t="setup", x=x, y=y), ("setup_done", "shot_error"))
+        if reply["t"] == "shot_error":
+            return outcome([f"error: setup failed: {reply.get('error')}"])
+    time.sleep(0.5)  # the bridge sends the new entities
+
+    before = capture.request(args, {"t": "state", "x": x, "y": y, "r": r}, ("state", "shot_error"))
+    if before["t"] != "state":
+        return outcome([f"error: state failed: {before.get('error')}"])
+
+    steps = [{"wait_ms": 1000}] + [in_tiles(s, cx, cy) for s in case["auto"]] + [{"wait_ms": 1500}, {"exit": True}]
+    script = folder / "script.json"
+    script.write_text(json.dumps({"steps": steps}, indent=1) + "\n")
+
+    cmd = [
+        "gamescope", *CLIENT_WINDOW, "--", args.client, "--bridge", str(args.port), "--factorio", str(args.factorio),
+        "--zoom", str(args.zoom), "--input-script", str(script.resolve()),
+        "--exit-after", str(args.client_timeout),
+    ]
+    capture.log("client: " + " ".join(map(str, cmd)))
+    with open(folder / "client.log", "w") as client_log:
+        proc = subprocess.Popen(cmd, stdout=client_log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = proc.wait(timeout=args.client_timeout + 30)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)  # the client's group: gamescope and the client
+            proc.wait()
+            return outcome(["error: client timed out"])
+
+    time.sleep(1.0)  # the game acts on the last commands
+    after = capture.request(args, {"t": "state", "x": x, "y": y, "r": r}, ("state", "shot_error"))
+    (folder / "state.json").write_text(json.dumps({"before": before, "after": after}, indent=1) + "\n")
+    if after["t"] != "state":
+        return outcome([f"error: state failed: {after.get('error')}"])
+
+    reasons = judge(case, before, after, (folder / "client.log").read_text(errors="replace"))
+    if code != 0:
+        reasons.insert(0, f"error: client exited with {code}")
+    return outcome(reasons)
+
+
+def main():
+    args = parse_args()
+    spec = json.loads(args.cases_file.read_text())
+    chosen = select_cases(spec, args.cases)
+    if not chosen:
+        print(f"no case in {args.cases_file} has `auto` yet; nothing to run")
+        return
+
+    out = args.out or capture.CACHE / "auto" / time.strftime("%Y%m%d-%H%M%S")
+    out.mkdir(parents=True, exist_ok=True)
+    results = {}
+    with capture.session(args):
+        # All the scenes, whichever cases run, so the world is the same for a case either way.
+        for scene in spec.get("scenes", []):
+            capture.paint_scene(args, scene["name"], scene["at"])
+        for i, case in enumerate(chosen, 1):
+            capture.log(f"[{i}/{len(chosen)}] {case['name']}")
+            results[case["name"]] = run_case(args, case, out / case["name"])
+            verdict = results[case["name"]]
+            if verdict["pass"]:
+                print(f"PASS {case['name']}")
+            else:
+                print(f"FAIL {case['name']}: {'; '.join(verdict['reasons'])}")
+    (out / "results.json").write_text(json.dumps(results, indent=1) + "\n")
+
+    failed = [n for n, v in results.items() if not v["pass"]]
+    print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed; results in {out / 'results.json'}")
+    sys.exit(1 if failed else 0)
+
+
+def self_test():
+    """Plain asserts on judge() with small hand-made replies."""
+
+    def ent(name, dx, dy, dir=0, ghost=False, **extra):
+        return dict(name=name, type="entity", ghost=ghost, dx=dx, dy=dy, dir=dir, **extra)
+
+    def reply(entities=(), inventory=None, cursor=""):
+        return {"t": "state", "entities": list(entities), "inventory": inventory or [], "cursor": cursor}
+
+    belt = ent("transport-belt", 0.5, 0.5, dir=4)
+    pole = ent("small-electric-pole", -2.5, 1.5)
+    belt_expect = {"name": "transport-belt", "dx": 0.5, "dy": 0.5, "dir": 4}
+    pole_expect = {"name": "small-electric-pole", "dx": -2.5, "dy": 1.5}
+    started = f"{START}\nscript: press build\n"
+
+    # A pass: the belt is there, and nothing else.
+    case = {"expect": {"entities": [belt_expect]}}
+    assert judge(case, reply(), reply([belt]), started) == []
+
+    # A missing entity.
+    reasons = judge(case, reply(), reply(), started)
+    assert any(r.startswith("missing:") for r in reasons), reasons
+
+    # An extra entity fails when exact (the default).
+    reasons = judge(case, reply(), reply([belt, pole]), started)
+    assert any(r.startswith("extra:") for r in reasons), reasons
+
+    # Nothing is extra when exact is false.
+    loose = {"expect": {"entities": [belt_expect], "exact": False}}
+    assert judge(loose, reply(), reply([belt, pole]), started) == []
+
+    # new leaves out what was there before; without new the old belt is an extra.
+    fresh = {"expect": {"entities": [pole_expect], "new": True}}
+    assert judge(fresh, reply([belt]), reply([belt, pole]), started) == []
+    assert any(r.startswith("extra:") for r in judge(dict(fresh, expect={"entities": [pole_expect]}),
+                                                      reply([belt]), reply([belt, pole]), started))
+
+    # An empty inventory (as []) reads as nothing, so a delta of 0 passes.
+    zero = {"expect": {"inventory": {"coal": 0}}}
+    assert judge(zero, reply(), reply(), started) == []
+
+    # The inventory's change must equal the delta.
+    gain = {"expect": {"inventory": {"iron-plate": 5}}}
+    assert judge(gain, reply(inventory={"iron-plate": 0}), reply(inventory={"iron-plate": 5}), started) == []
+    reasons = judge({"expect": {"inventory": {"iron-plate": 4}}}, reply(), reply(inventory={"iron-plate": 5}),
+                    started)
+    assert any("iron-plate" in r for r in reasons), reasons
+
+    # A log substring missing after the start line fails; one there after it passes.
+    logged = {"expect": {"log": ["script: build"]}}
+    assert any("script: build" in r for r in judge(logged, reply(), reply(), started))
+    assert judge(logged, reply(), reply(), f"script: build\n{started}") != []
+    assert judge(logged, reply(), reply(), f"{started}script: build ok\n") == []
+
+    # No start line at all.
+    assert judge({}, reply(), reply(), "nothing here") == ["script never started"]
+
+    # A ghost must be asked for; a real entity doesn't match an expected ghost.
+    ghost = {"expect": {"entities": [dict(belt_expect, ghost=True)]}}
+    assert any(r.startswith("missing:") for r in judge(ghost, reply(), reply([belt]), started))
+    print("self-test passed")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+    else:
+        main()
