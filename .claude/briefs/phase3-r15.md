@@ -88,3 +88,94 @@ Acceptance:
   `tests/world/NN_*.py` slice in order; there is no single-slice runner), then restoring it) and passes with it.
   Indent each new call like the `take_held` line above it (6 spaces at ~625, 2 at ~711).
 - Commit on `sb1-build-slots` with a message starting `SB1:`.
+
+(SB1 rework, merged: a third call inside `if built ~= nil then` after `as_player.build`, tested in 05.)
+
+---
+
+## SB2 (bridge): placing or mining tiles sends the inventory slots at once
+
+Goal: a `tile` command that lays tiles, and a `tile_mine` command that mines any, send `slots` the same tick, so
+the client's hand count (and its emptying on the last tile) follows at once, as SB1 did for `build`.
+(`planners.superforced` only places ghosts and takes no item: nothing to do there.)
+
+Repo: /home/jim/repos/Unleashed-Bridge, branch `sb2-tile-slots` from `main` (483d8cf) in your own worktree
+(`git worktree add ../Unleashed-Bridge-sb2 -b sb2-tile-slots main`). Never `git checkout` in the main checkout.
+The worktree has no `.venv`: run tests with `PYTHON=/home/jim/repos/Unleashed-Bridge/.venv/bin/python`.
+
+Files: `mod/scripts/tiles.lua`, `tests/world/03_research_circuits_map.py`, `docs/PROTOCOL.md`.
+
+Context:
+- `inventory.send_slots_now()` (`mod/scripts/inventory.lua:252`) sends `slots` if they changed since the last
+  send. `control.lua` requires `scripts.inventory` (line 23) before `scripts.tiles` (line 145), and only
+  `control.lua` and `scripts/session.lua` require `scripts.tiles`, so `tiles.lua` requiring `scripts.inventory`
+  makes no cycle. Add the require at load time, as the last line of `tiles.lua`'s require block (lines 7-12).
+  `M.place` already has a local named `inventory` (~157): name the module `inventory_slots`.
+- `tiles.lua` `M.place(cmd)` ~192:
+  ```
+  if #tiles > 0 then
+    surface.set_tiles(tiles, true, false, true, true)
+    puppet.take_held(inventory, cmd.hs, item_name, #tiles, quality)  -- the held stack first (L7)
+    for name, count in pairs(refunds) do
+      give(c, { name = name, count = count })
+    end
+  elseif ...
+  ```
+- `tiles.lua` `M.mine(cmd)` ends:
+  ```
+  if #changed > 0 then
+    world.tiles_changed(surface, changed)
+  end
+  ```
+- Test, `tests/world/03_research_circuits_map.py` ~417 "tiles, capsules, the rail planner": `inv` is the
+  character's main inventory; the first `send({"t": "tile", "item": "concrete", "x": fixed(4.6), ...})` is
+  followed by `tick(2)` and `msgs = take()`; later `send({"t": "tile_mine", "x": fixed(4.5), ...})` and
+  `send({"t": "tile_mine", "x": fixed(8.5), ...})`, then `tick(2)` and `msgs = take()`. Helpers: `tick(n)`,
+  `take()`, `of_type(msgs, t)`, `check(cond, what)`, `g.game.tick`. A `slots` message is
+  `{"t": "slots", "l": {"main": [...]}}`, each entry `0` or `[name, count, ...]`.
+
+Steps:
+1. `tiles.lua`: `local inventory_slots = require("scripts.inventory")` as the last line of the require block.
+2. `M.place`: after the `for name, count in pairs(refunds) do ... end` loop, still inside `if #tiles > 0 then`,
+   add (4-space indent):
+   ```
+   -- SB2: the client's hand follows the count at once (it empties when the last tile is laid).
+   inventory_slots.send_slots_now()
+   ```
+3. `M.mine`: inside `if #changed > 0 then`, after `world.tiles_changed(surface, changed)`, add
+   `inventory_slots.send_slots_now()` (4-space indent).
+4. Test, in the "tiles" block of 03:
+   - Directly before the first `send({"t": "tile", "item": "concrete", "x": fixed(4.6), ...})` insert:
+     ```
+     while g.game.tick % 30 != 10:  # (SB2: well clear of inventory.tick's 30-tick report)
+         tick()
+     take()
+     ```
+   - After the check that follows that send (the one ending `..., the stone path under it comes back: {laid}")`)
+     insert:
+     ```
+     concrete_slots = [sum(v[1] for v in m["l"]["main"] if v != 0 and v[0] == "concrete") for m in of_type(msgs, "slots")]
+     check(concrete_slots and concrete_slots[-1] == inv.get_item_count("concrete"),
+           f"SB2: laying tiles sends the slots at once: {concrete_slots}")
+     ```
+   - Directly before the first `send({"t": "tile_mine", "x": fixed(4.5), ...})` insert the same three-line
+     `while ... tick() / take()` block (comment `SB2`).
+   - After the check that follows the two `tile_mine` sends, insert:
+     ```
+     mined_slots = [sum(v[1] for v in m["l"]["main"] if v != 0 and v[0] == "concrete") for m in of_type(msgs, "slots")]
+     check(mined_slots and mined_slots[-1] == inv.get_item_count("concrete"),
+           f"SB2: mining tiles sends the slots at once: {mined_slots}")
+     ```
+5. `docs/PROTOCOL.md`: at the end of the `tile` command row's description and of the `tile_mine` row's (before the
+   final ` |` of each), add ` The `slots` are sent at once after it (SB2).`
+
+Out of scope: the client, `build`, ghosts, `planners.lua`, `inventory.tick`.
+
+Acceptance:
+- `luac5.4 -p mod/scripts/tiles.lua` is clean.
+- `tools/run-tests.sh` passes every suite.
+- Revert check, once each: with step 2's call commented out, `.venv/bin/python tests/test_bridge.py` fails the
+  "SB2: laying tiles" check; with step 3's commented out, it fails "SB2: mining tiles"; restored, it passes.
+  (`tests/test_bridge.py` runs every `tests/world/NN_*.py` slice in order; there is no single-slice runner.)
+- Commit on `sb2-tile-slots`, message starting `SB2:` and ending with
+  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`; `git status` clean, no build output.
