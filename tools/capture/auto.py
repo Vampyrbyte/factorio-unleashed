@@ -219,11 +219,20 @@ def run_case(args, case, folder):
     capture.log("client: " + " ".join(map(str, cmd)))
     with open(folder / "client.log", "w") as client_log:
         proc = subprocess.Popen(cmd, stdout=client_log, stderr=subprocess.STDOUT, start_new_session=True)
+        code = None
         try:
             code = proc.wait(timeout=args.client_timeout + 30)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)  # the client's group: gamescope and the client
+            pass
+        finally:
+            # The client's group (gamescope and the client), on a timeout, Ctrl-C, or a client left behind.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             proc.wait()
+        if code is None:
+            (folder / "state.json").write_text(json.dumps({"before": before}, indent=1) + "\n")
             return outcome(["error: client timed out"])
 
     time.sleep(1.0)  # the game acts on the last commands
@@ -261,7 +270,8 @@ def main():
                 print(f"PASS {case['name']}")
             else:
                 print(f"FAIL {case['name']}: {'; '.join(verdict['reasons'])}")
-    (out / "results.json").write_text(json.dumps(results, indent=1) + "\n")
+            # After each case, so a run cut short still leaves what it found.
+            (out / "results.json").write_text(json.dumps(results, indent=1) + "\n")
 
     failed = [n for n, v in results.items() if not v["pass"]]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed; results in {out / 'results.json'}")
