@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Review sheet for the static play cases: the game and the client side by side, for a person to confirm.
 
-    tools/capture/sheet.py [CASE ...] [--cases FILE] [--client CLIENT] [--out DIR] [--size WxH]
+    tools/capture/sheet.py [CASE ...] [--client CLIENT] [--out DIR] [--size WxH]
 
 Every case in cases.json with a `still` (or the ones named) is captured once per still: capture.py takes the
 game's own window (--nested --window-grab, with the case's setup and the still's hand, cursor and scene) and
@@ -38,8 +38,6 @@ FONTS = {  # bold?: font files to try, in order; Pillow's built-in font is the f
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("names", nargs="*", metavar="CASE", help="cases to capture (default: every case with `still`)")
-    ap.add_argument("--cases", type=Path, default=TOOLS / "cases.json", dest="cases_file",
-                    help="the cases file (default tools/capture/cases.json)")
     ap.add_argument("--client", type=Path, default=capture.REPO / "client" / "target" / "release" / "unleashed",
                     help="the client to capture (default client/target/release/unleashed)")
     ap.add_argument("--out", type=Path,
@@ -50,8 +48,8 @@ def parse_args():
         w, h = (int(v) for v in args.size.lower().split("x"))
     except ValueError:
         ap.error(f"--size must be WxH, not {args.size!r}")
-    if w < 1 or h < 1:
-        ap.error("--size must be positive")
+    if not (1 <= w <= capture.NESTED_SIZE[0] and 1 <= h <= capture.NESTED_SIZE[1]):
+        ap.error(f"--size must be positive and at most the game window, {capture.NESTED_SIZE[0]}x{capture.NESTED_SIZE[1]}")
     args.view = (w, h)
     return args
 
@@ -128,7 +126,7 @@ def capture_still(args, name, case, index, still, scenes, shot):
         cmd += ["--hand", still["hand"]]
     if still.get("cursor"):
         dx, dy = still["cursor"]
-        cmd += ["--cursor", f"{cx + dx},{cy + dy}"]
+        cmd += ["--cursor", f"{cx + dx + 0.5},{cy + dy + 0.5}"]  # the tile's centre
     if still.get("scene"):
         scene = scenes.get(still["scene"])
         if scene is None:
@@ -173,7 +171,8 @@ def write_index(out, rows, failed):
 
 def main():
     args = parse_args()
-    spec = json.loads(args.cases_file.read_text())
+    # capture.py --setup-case reads this same file.
+    spec = json.loads((TOOLS / "cases.json").read_text())
     cases = {c["name"]: c for c in spec["cases"]}
     scenes = {s["name"]: s for s in spec.get("scenes", [])}
     have = [name for name, c in cases.items() if stills_of(c)]
@@ -188,7 +187,7 @@ def main():
         return
     if not args.client.exists():
         sys.exit(f"no client at {args.client}; build it first (cargo build --release)")
-    out =args.out or capture.CACHE / "sheet" / time.strftime("%Y%m%d-%H%M%S")
+    out = args.out or capture.CACHE / "sheet" / time.strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
 
     rows, failed = [], []  # rows: (label, image file name); failed: (label, why)
