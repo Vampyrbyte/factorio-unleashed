@@ -666,6 +666,15 @@ impl Game {
         })
     }
 
+    /// A held offshore pump keeps the facing its preview turned to fit the shore (by type, as the game does).
+    pub fn keep_fitted_dir(&mut self) {
+        let Some(p) = &self.preview else { return };
+        let Some(db) = building_of(self.graphics.as_ref()) else { return };
+        let Some((_, proto)) = db.item_entity(&p.item) else { return };
+        let (proto, dir) = (proto.clone(), p.dir);
+        self.hand.keep_fitted(&proto, dir);
+    }
+
     /// The partner an underground belt or pipe-to-ground would pair with at `pos` facing `dir` (16-way),
     /// found among the undergrounds of its name on the chunks in reach, real or ghost (see
     /// `underground_hand`). None for other kinds, or when there is none. Pipes use their fluid box's
