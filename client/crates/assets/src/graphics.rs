@@ -249,6 +249,8 @@ pub struct EntityGraphics {
     visualisations: Vec<Value>,
     /// Further parts drawn on top of the main picture (see `type_parts`).
     parts: Vec<Value>,
+    /// Parts drawn under the main picture (see `type_under_parts`).
+    under_parts: Vec<Value>,
     /// Lamps: what's drawn while lit (see `GraphicsDb::from_dump`).
     pub lamp: Option<crate::lighting::LampGraphics>,
     /// Machines: what their state changes (see `GraphicsDb::from_dump`).
@@ -437,6 +439,14 @@ fn type_parts(kind: &str) -> &'static [&'static str] {
     }
 }
 
+/// Further keys drawn under the main picture, for types whose picture stands on a base: the offshore pump's legs.
+fn type_under_parts(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "offshore-pump" => &["graphics_set.base_pictures"],
+        _ => &[],
+    }
+}
+
 fn get_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(v, |v, k| v.get(k))
 }
@@ -483,6 +493,7 @@ impl EntityGraphics {
                 .cloned()
                 .unwrap_or_default();
             let parts = type_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
+            let under_parts = type_under_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
             let g = Self {
                 source: source.clone(),
                 key,
@@ -497,6 +508,7 @@ impl EntityGraphics {
                 inserter,
                 visualisations,
                 parts,
+                under_parts,
                 lamp: None,
                 working: None,
                 rotation_speed,
@@ -522,6 +534,9 @@ impl EntityGraphics {
             let row = belt_row(Some(set), sel.belt, dir4(sel.dir16));
             let fc = frame_count(&self.source).max(1);
             return resolve_leaf(&self.source, LeafPick::Index(row * fc + sel.frame % fc), out);
+        }
+        for p in &self.under_parts {
+            resolve(p, sel, out);
         }
         let any = resolve(&self.source, sel, out);
         for p in &self.parts {
@@ -1351,6 +1366,51 @@ mod tests {
         assert_eq!((out[0].rect.x, out[0].rect.y), (0, 0));
         assert_eq!((out[1].rect.x, out[1].rect.y), (0, 96));
         assert_eq!(g.render_layer, RenderLayer::Object);
+    }
+
+    /// An offshore pump: a four-direction body (a picture and a shadow layer each, the pictures' `y`
+    /// being 0, 10, 20, 30 for north, east, south, west) and its legs (`y` 200, 210, 220, 230).
+    fn offshore_pump_proto() -> Value {
+        let body = |y: u32| {
+            json!({"layers": [
+                {"filename": "pump.png", "width": 32, "height": 32, "x": 0, "y": y},
+                {"filename": "pump.png", "width": 32, "height": 32, "x": 0, "y": y + 100, "draw_as_shadow": true}
+            ]})
+        };
+        let legs = |y: u32| json!({"filename": "legs.png", "width": 16, "height": 16, "x": 0, "y": y});
+        json!({
+            "type": "offshore-pump",
+            "name": "offshore-pump",
+            "graphics_set": {
+                "animation": {"north": body(0), "east": body(10), "south": body(20), "west": body(30)},
+                "base_pictures": {"north": legs(200), "east": legs(210), "south": legs(220), "west": legs(230)}
+            }
+        })
+    }
+
+    #[test]
+    fn offshore_pump_draws_its_legs_under_its_body() {
+        let g = EntityGraphics::from_prototype(&offshore_pump_proto()).expect("an offshore pump");
+        let mut north = Vec::new();
+        assert!(g.resolve(Selector { dir16: 0, ..Default::default() }, &mut north));
+        let ys: Vec<u32> = north.iter().map(|l| l.rect.y).collect();
+        assert_eq!(ys, vec![200, 0, 100]);
+
+        let mut east = Vec::new();
+        assert!(g.resolve(Selector { dir16: 4, ..Default::default() }, &mut east));
+        let ys: Vec<u32> = east.iter().map(|l| l.rect.y).collect();
+        assert_eq!(ys, vec![210, 10, 110]);
+    }
+
+    #[test]
+    fn other_types_with_base_pictures_draw_no_legs() {
+        let mut proto = offshore_pump_proto();
+        proto["type"] = json!("pump");
+        let g = EntityGraphics::from_prototype(&proto).expect("a picture");
+        let mut out = Vec::new();
+        assert!(g.resolve(Selector { dir16: 0, ..Default::default() }, &mut out));
+        let ys: Vec<u32> = out.iter().map(|l| l.rect.y).collect();
+        assert_eq!(ys, vec![0, 100]);
     }
 
     #[test]
