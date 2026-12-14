@@ -47,12 +47,15 @@ Steps:
 1. Add `local function inserter_stress_scene(msg, surface)` after `logistics_scene`. Let
    `cx, cy = math.floor(msg.x), math.floor(msg.y)` and `W = 44`. The grid spans x from `cx - 22` to
    `cx + 22` and y from `cy - 16` to `cy + 16`.
-   a. Clear entities except `character` and decoratives in `{{cx-24, cy-18}, {cx+24, cy+18}}`, and lay
+   a. Clear entities except `character` and decoratives in `{{cx-28, cy-18}, {cx+24, cy+18}}`, and lay
       `sand-1` there, exactly as `logistics_scene` does.
-   b. Call `ensure_research()`, so the stack bonus applies.
+   b. Give plain inserters a stack, so they collect (several picks per load, as in the user's cases):
+      `for name, t in pairs(game.forces.player.technologies) do if name:find("^inserter%-capacity%-bonus") then t.researched = true end end`.
+      Do not call `ensure_research()`: it grants no capacity bonus.
    c. Copy `put`, `tile`, `line` and `inserter` from `logistics_scene` into this function unchanged. They
       are local closures; do not refactor `logistics_scene`.
-   d. Belt serpentine: one closed loop of `transport-belt`. Rows `k = 0..15` lie at `y = cy - 15 + 2k`.
+   d. Belt serpentine: one closed loop of `transport-belt`. Rows `k = 0..15` lie at `y = cy - 15 + 2k`
+      (so `y0 = cy - 15` and `y15 = cy + 15`).
       Even `k` runs east from `x0 = cx - 22` to `x1 = cx + 21`; odd `k` runs west from `x1` to `x0`.
       - At the end of each row except the last, a south-facing belt at `(x1, y + 1)` for even `k`, or at
         `(x0, y + 1)` for odd `k`, joins it to the next row. Turn the row's last tile south too.
@@ -61,14 +64,16 @@ Steps:
       - Set the directions so items flow round the loop. A corner tile faces the way it leaves.
    e. Inserter rows sit at `y = cy - 14 + 2k` for `k = 0..14`, between belt rows `k` and `k + 1`. In each,
       for `x` from `x0 + 1` to `x1 - 1`:
-      - if `(x - x0) % 6 == 0`, put a `medium-electric-pole`;
+      - if `(x - x0) % 6 == 3`, put a `medium-electric-pole` (poles at x0+3, x0+9, …, x0+39 cover every
+        inserter column x0+1 … x0+42);
       - otherwise, `inserter("inserter", x, y, 0, -1)` for even `k` (picks from the north row) or
         `inserter("inserter", x, y, 0, 1)` for odd `k`.
-   f. Power: `put("electric-energy-interface", x0 - 3.0, y0 + 0.0)` with `power_production = 1e9` and
-      `electric_buffer_size = 1e9`, set as `logistics_scene` sets them. Add a `medium-electric-pole` at
-      `(x0 - 2, y0)` with `tile`, so it wires to the grid's first pole row. If `logistics_scene` uses
-      different names for those fields, copy its exact code.
-   g. Items: for every belt in the loop and both lines `i = 1, 2`, call
+   f. Power: `put("electric-energy-interface", x0 - 4.0, y0 + 2.0)`, then set `power_production = 1e9` and
+      `electric_buffer_size = 1e9` on it, as the other scenes do (control.lua 302-305). Add a
+      `medium-electric-pole` with `tile("medium-electric-pole", x0 - 2, y0 + 1)`; it wires to the pole at
+      `(x0 + 3, y0 + 1)`, 5 tiles away.
+   g. Items: after placing, loop over `surface.find_entities_filtered{area = {{cx-28, cy-18}, {cx+24, cy+18}},
+      name = "transport-belt"}`, and for both lines `i = 1, 2` of each, call
       `belt.get_transport_line(i).insert_at_back({name = "iron-plate", count = 1})` twice.
    h. Return `{ t = "scene_done", id = msg.id, placed = placed, failed = failed }`.
 2. In `scene(msg)`, add `if msg.name == "inserter_stress" then return inserter_stress_scene(msg, surface) end`
@@ -88,7 +93,7 @@ Acceptance:
 - The scene, the save and the measurement are checked by the tester:
   - it paints `inserter_stress` with `capture.py --scene inserter_stress --at X,Y --game-only`, or the
     tester's equivalent;
-  - `failed` is empty, the inserters move, and the loop keeps flowing after 60 s;
+  - `failed` is empty, the inserters (525) move and collect stacks, and the loop keeps flowing after 60 s;
   - it saves with `{"t":"save","name":"inserter-stress"}`;
   - it runs `CLIENT=client/target/release/unleashed tools/measure-bridge.sh <write-dir>/saves/_autosave-inserter-stress.zip 40`.
 
@@ -123,12 +128,16 @@ Steps:
 3. Collect check position. In the collect branch, where `st.collect_checked = now` is set (the hand is
    still), also set `st.cx, st.cy = px, py`. In `check`, where `st.collect_checked = nil` is set (~785),
    also set `st.cx, st.cy = nil, nil`. In `collect_leave`, clear `st.cx, st.cy` together with `st.collect_checked`.
-4. `collect_leave(st, now, from)` becomes:
+4. `collect_leave(st, now, from, left)` gets a fourth parameter: true only at the call where `left` was
+   detected (line 649: `collect_leave(st, now, st.collect_checked or st.collect_from, true)`). The timeout call
+   (line 663) is unchanged and passes nothing, so it behaves exactly as before (tick `from`, position
+   `st.hx or st.x`). The function becomes:
    ```lua
-   local function collect_leave(st, now, from)
-     local rx, ry = st.cx or st.hx or st.x, st.cy or st.hy or st.y
+   local function collect_leave(st, now, from, left)
+     local still = left and st.cx
+     local rx, ry = still and st.cx or st.hx or st.x, still and st.cy or st.hy or st.y
      local tick = from
-     if st.cx then
+     if still then
        -- (Where the hand is now, worked back at the prototype's speeds: it left its last still
        -- position that many ticks ago, but not before that check.)
        local p = st.e.held_stack_position
@@ -170,22 +179,36 @@ Steps:
 Out of scope: the client, `ih`, the scheduler and budget, non-collect set-offs.
 
 Acceptance (`tools/run-tests.sh` passes; new tests appended to `tests/world/14_inserter_set_off.py`):
-- **creep:** a hello with `"cv": 1`; `e = hand_inserter(30.5)`. The plan holds the hand at HOME with
-  1 plate at rel tick 1, then at `CREEP_2` (30.25, 30.2) with 2 plates at rel tick 5. Run 12 ticks.
+- **creep:** send a hello with `"so": 1, "cv": 1` (and the file's other hello fields). `e = hand_inserter(29.5)`,
+  then `tick(120); take()` as the other tests do. Plan: rel 10 holds 1 plate at HOME; rel 14 holds 2 at
+  `CREEP_2` (30.25, 30.2). Run 30 ticks. (Measured by the checker on the fake: this gives
+  `[8, unit, k2, 4096, 0, 4, …]`.)
   - `sets(msgs, unit, 8)` has exactly one record `r`.
   - Let `k1, k2` be the ticks of the two kind-1 records for the unit, and `gap = k2 - k1`.
   - `r[2] == k2`, `r[5] == gap`, `r[3] == floor(0.25 * 65536 / gap + 0.5)` and `r[4] == 0`.
   - Do not assume the gap is 4: a collect is checked every `O.chase` ticks.
-- **no creep without `cv`:** the same plan with the existing hello (no `cv`) gives no kind-8 records.
-- **set-off position:** a collect where the hand is still at `CREEP_1` (30.125, 30.2) at the last check, then
-  moves to `MOVED_TO` (30.5, 30.2) holding 2. The kind-7 record's `hx, hy` equal
-  `fixed(30.125), fixed(30.2)`. Before this change it was the first pick's position.
-  - If this fake inserter's geometry makes `left` false at `MOVED_TO`, take the move from the existing
-    set-off tests in this file that produce a kind 7 from a collect, and assert the same position rule.
+- **no creep without `cv`:** send a hello with `"so": 1` and no `cv`, and run the same plan on a new
+  `hand_inserter(28.5)`. There are no kind-8 records. If 28.5 gives no events at all (outside the focus),
+  use 31.5 and say so in the commit.
+- **set-off position:** with `so` on, a new hand. Plan:
+  - rel 10: a pick, 1 plate at HOME;
+  - the next tick the bridge checks it: the hand moves to `CREEP_1` (30.125, 30.2), still holding 1, with
+    no new pick (within MOVED of HOME, so still);
+  - at least one check later: it moves to `MOVED_TO` (30.5, 30.2), still holding 1.
+
+  Base the tick numbers on the existing test in this file that gets a kind 7 from a collect's `left`
+  (B, H or J). Keep each step before the collect's timeout.
+
+  The kind-7 record's `hx, hy` equal `fixed(30.125), fixed(30.2)`, the last still check's position. Before
+  this change it was the last pick's position, HOME.
 - **set-off tick:** in that test, the kind-7 tick is greater than or equal to the tick of the last check
   that found the hand still, and at most the detection tick.
-- Existing tests in the file still pass. Update any that asserted the old first-pick position or the
-  `from` tick, and list each one in the commit message.
+- Existing tests in the file still pass. On the fake, `gone` works out to 0, so a `left` set-off's tick
+  becomes the detection tick. The checker found that B (expected rel 18), H (18) and J (58) then give
+  20, 19 and 60.
+  - Change those tick checks to "at or after the last check that found the hand still, and at most the
+    detection tick", and list each one in the commit message.
+  - C and S (the timeout path) must still pass unchanged.
 
 ---
 
@@ -196,8 +219,8 @@ That leg's hand moves at the creep velocity for at most `gap` ticks, kept inside
 
 Context: `client/crates/app/src/inserters.rs`:
 - `Event` (20) and `Leg` (71);
-- `Hands::apply` (120): the dedup `seen` key is `(tick, kind, a, c)`, and the `_ =>` arm treats unknown
-  kinds like a sync;
+- `Hands::apply` (120): it returns false at once for kinds outside `1..=4 | 7` (the `matches!` at ~127),
+  then dedups on the `seen` key `(tick, kind, a, c)`;
 - `Hands::hand` (310): the `Target::Stay` branch uses `leg.from`;
 - `insert_leg` (381);
 - the tests from 660 on, with their helpers `event(kind, tick, a, b, c, hand, belt)` and `SPEC`.
@@ -210,7 +233,8 @@ Steps:
 1. `hello_fields`: add `m["cv"] = json!(1);`, and extend its test to expect `cv == 1`.
 2. `Leg`: add `creep: [f64; 2]` (tiles per tick) and `creep_ticks: f64`. Every place that builds a `Leg`
    sets them to `[0.0, 0.0]` and `0.0`.
-3. `apply`: before the kind match, after the dedup check, handle `e.kind == 8`:
+3. `apply`: add `8` to the `matches!` at ~127 (`1..=4 | 7 | 8`). Right after the dedup check, before the
+   kind match, handle `e.kind == 8`:
    - find the leg in `arm.legs` with `start == e.tick`, `kind == 1` and `to == Target::Stay`;
    - if one exists, set `creep = [e.a as f64 / 65536.0, e.b as f64 / 65536.0]` and
      `creep_ticks = e.c.max(0) as f64`;
@@ -222,12 +246,15 @@ Steps:
    /// Where a resting hand is `elapsed` ticks into its leg: moved at its creep for at most
    /// `creep_ticks`, inside its pickup tile.
    fn rest_point(leg: &Leg, spec: &ArmSpec, elapsed: f64) -> [f64; 2] {
-       let k = elapsed.min(leg.creep_ticks);
-       let p = [leg.from[0] + leg.creep[0] * k, leg.from[1] + leg.creep[1] * k];
        if leg.creep_ticks == 0.0 { return leg.from; }
-       let tx = spec.pickup[0].floor();
-       let ty = spec.pickup[1].floor();
-       [p[0].clamp(tx, tx + 1.0), p[1].clamp(ty, ty + 1.0)]
+       let k = elapsed.min(leg.creep_ticks);
+       let axis = |i: usize| {
+           let p = leg.from[i] + leg.creep[i] * k;
+           let lo = spec.pickup[i].floor();
+           // (The creep stops at the tile's edge, and never takes a hand already past an edge further out.)
+           p.clamp(lo.min(leg.from[i]), (lo + 1.0).max(leg.from[i]))
+       };
+       [axis(0), axis(1)]
    }
    ```
    The `Target::Stay` lift code uses `from` too.
@@ -236,7 +263,7 @@ Out of scope: the bridge, the blend (CL2), game.rs.
 
 Acceptance (new tests in `inserters.rs`, using the existing helpers and `SPEC`):
 - **`a_creep_moves_a_resting_hand_for_its_gap`:**
-  - Apply a set-off at 90 (as existing set-off tests do, so `set_offs` is on), then a pick
+  - Start from the existing `with_set_offs()` helper (a set-off at tick 10), then a pick
     `event(1, 100, 2, 7, 0, P, 0)`, where `P` is a point inside SPEC's pickup tile at least 0.3 tiles from
     every edge of that tile, then `event(8, 100, 2621, 0, 4, P, 0)` (0.04 tiles per tick in x, gap 4).
   - With `v = 2621.0 / 65536.0`: `hand(…, 102.0).pos` is `P + [2.0 * v, 0]` (±1e-9).
@@ -244,6 +271,9 @@ Acceptance (new tests in `inserters.rs`, using the existing helpers and `SPEC`):
   - Choose `P` so that `P.x + 4.0 * v` stays inside the tile, and assert that as part of the test setup.
 - **`a_creep_stays_inside_the_pickup_tile`:** the same with `e.a = 655360` (10 tiles per tick). The hand's x
   at 104 equals the tile's east edge `floor(SPEC.pickup[0]) + 1.0`.
+- **`a_creep_never_pulls_a_hand_back_into_the_tile`:** a pick at a `P` 0.3 tiles past the tile's north edge,
+  with creep `e.a = 0, e.b = 2621` (moving south, back in). At 100 the hand is at `P` exactly. At 104 it is
+  `P + [0, 4v]` (it may move inwards).
 - **`a_creep_without_its_pick_does_nothing`:** a kind 8 for a tick with no pick leg leaves the hand where
   it was (same `pos` as before the event), and `apply` returns true.
 - `cargo test -p unleashed` and `cargo test -p unleashed-protocol` pass. If the protocol crate has
@@ -281,13 +311,15 @@ Steps:
 1. `apply_at`:
    - If `spec` or `now` is None, return `self.apply(unit, e, spec)`.
    - Otherwise:
-     - let `before = self.hand(unit, spec, now)`, then `new = self.apply(unit, e, spec)`, then
-       `after = self.hand(unit, spec, now)`;
+     - let `before = self.hand(unit, spec, now)` (with any running blend), then
+       `new = self.apply(unit, e, spec)`, then set the arm's `blend = None` and let
+       `after = self.hand(unit, spec, now)` (without a blend);
      - if `new` and both are `Some`, let `d = before.pos - after.pos`;
      - if `0.01 < |d| <= BLEND_MAX`, set the arm's `blend = Some((d, now))`;
-     - otherwise leave `blend` as it is.
+     - otherwise set `blend` back to what it was before.
    - Return `new`.
-   - `hand()` here includes any blend still running, so blends chain without a jump.
+   - `before` includes any blend still running and `after` doesn't, so a new blend takes over from the drawn
+     position and blends chain without a jump.
 2. In `hand`, after computing `pos`: if the arm has `blend = Some((d, t0))` and `t0 <= t < t0 + BLEND_TICKS`,
    add `d * (1.0 - (t - t0) / BLEND_TICKS)` to `pos`. Leave `lift` and `held` unchanged.
 3. `game.rs`: in the `HandEvents` arm, replace the `apply` call with
@@ -297,11 +329,16 @@ Out of scope: the bridge, the clock, the other callers of `apply` (tests keep us
 
 Acceptance (new tests in `inserters.rs`):
 - **`a_late_event_glides`:**
-  - A hand resting at `A` from a pick at 100 (set-offs on).
+  - Start from `with_set_offs()` (a set-off at tick 10, so its swing is over well before 100), then a hand
+    resting at `A` from a pick at 100.
+  - The sync at the same tick replaces the pick's leg; that's expected.
   - `apply_at` a sync `event(4, 100, …)` placing it at `A + [0.3, 0]`, with `now = Some(103.0)`.
   - `hand(…, 103.0).pos == A` (±1e-6), and `hand(…, 105.0).pos == A + [0.15, 0]`.
   - `hand(…, 107.0).pos == A + [0.3, 0]`.
 - **`a_far_jump_snaps`:** the same with an offset of 5 tiles: `hand(…, 103.0).pos == A + [5.0, 0]`.
+- **`blends_chain_without_a_jump`:** after `a_late_event_glides`' first sync, `apply_at` a second sync at
+  101 placing it at `A + [0.6, 0]`, with `now = Some(105.0)`. `hand(…, 105.0).pos` equals what it was just
+  before (`A + [0.15, 0]`, ±1e-6).
 - **`no_clock_no_blend`:** `apply_at(..., None)` behaves like `apply`.
 - `cargo test -p unleashed` passes.
 
