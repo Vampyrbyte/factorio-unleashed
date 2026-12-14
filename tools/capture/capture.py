@@ -3,6 +3,7 @@
 
     tools/capture/capture.py [--save SAVE] [--at X,Y] [--zoom Z] [--size WxH] [--name NAME] [--out DIR]
                              [--scene transitions] [--daytime D] [--game-only] [--seed N]
+    tools/capture/capture.py --game-only --scene inserter_stress --census R [--census-wait S] [--save-as NAME]
 
 Runs a separate Factorio instance (its own config and write directory under
 ~/.cache/factorio-unleashed/capture, so the normal install's settings, mods and saves aren't touched)
@@ -117,8 +118,16 @@ def parse_args():
     ap.add_argument("--background", action="store_true",
                     help="with --burst and --scene machines: afterwards remove the machines, wait for their smoke to clear and "
                          "take the same view again (background.png), to measure the smoke against")
+    ap.add_argument("--census", type=int, metavar="R", default=None,
+                    help="with --game-only and --scene: count the busy inserters within R tiles of --at (5 counts, 2 s "
+                         "apart) into census.json in the output folder")
+    ap.add_argument("--census-wait", type=float, default=None,
+                    help="with --census: seconds to wait before the first count (default 30)")
+    ap.add_argument("--save-as", metavar="NAME", default=None,
+                    help="with --game-only: save the game as _autosave-NAME.zip in the instance's saves, once the "
+                         "screenshot is taken")
     ap.add_argument("--every", type=int, help="ticks between --burst screenshots (default 1)")
-    ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics", "movers", "splitters", "ghosts", "ghosts-bare", "pipe-ends", "preview"],
+    ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics", "movers", "splitters", "ghosts", "ghosts-bare", "pipe-ends", "preview", "inserter_stress"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
     ap.add_argument("--place", action="append", type=parse_place, default=[], metavar="NAME,DX,DY[,DIR]",
@@ -166,6 +175,20 @@ def parse_args():
         ap.error("--every needs --burst")
     if args.every is None:
         args.every = 1
+    if (args.census is not None or args.census_wait is not None or args.save_as) and not args.game_only:
+        ap.error("--census, --census-wait and --save-as need --game-only")
+    if args.census_wait is not None and args.census is None:
+        ap.error("--census-wait needs --census")
+    if args.census is not None and not args.scene:
+        ap.error("--census needs --scene")
+    if args.census is not None and args.census < 1:
+        ap.error("--census R must be at least 1")
+    if (args.census is not None or args.save_as) and args.fast_replace_table:
+        ap.error("--census and --save-as don't go with --fast-replace-table")
+    if args.save_as and args.burst is not None:
+        ap.error("--save-as doesn't go with --burst")
+    if args.save_as and not re.fullmatch(r"[A-Za-z0-9_-]+", args.save_as):
+        ap.error("--save-as: letters, digits, - and _ only")
     return args
 
 
@@ -471,11 +494,15 @@ def request(args, msg, answers):
 
 
 def paint_scene(args, scene, at):
+    """Paints a scene at `at` ("X,Y"); returns the mod's reply, whose `placed` is None for scenes that don't send it."""
     x, y = (float(v) for v in at.split(","))
     reply = request(args, {"t": "scene", "name": scene, "x": x, "y": y}, ("scene_done", "scene_error"))
     if reply["t"] == "scene_error":
         sys.exit(f"the scene failed: {reply.get('error')}")
-    log(f"painted scene {scene} at {at}" + (f" (failed: {reply['failed']})" if reply.get("failed") else ""))
+    placed = reply.get("placed")
+    log(f"painted scene {scene} at {at}" + (f" (placed {placed})" if placed is not None else "")
+        + (f" (failed: {reply['failed']})" if reply.get("failed") else ""))
+    return reply
 
 
 def set_daytime(args):
@@ -672,12 +699,54 @@ def grab_window(args, out: Path) -> dict:
             "pointer_computed": pointer_computed, "view_centre": view}
 
 
+def take_census(args, out):
+    """Five busy-inserter counts within --census tiles of the scene, 2 s apart, after --census-wait seconds.
+    Writes them to out/census.json and returns them as {"total", "busy"} dicts."""
+    time.sleep(args.census_wait if args.census_wait is not None else 30.0)
+    x, y = (float(v) for v in (args.scene_at or args.at).split(","))
+    census = []
+    for i in range(5):
+        if i:
+            time.sleep(2)
+        reply = request(args, {"t": "census", "x": x, "y": y, "r": args.census}, ("census", "shot_error"))
+        if reply["t"] == "shot_error":
+            sys.exit(f"census failed: {reply.get('error')}")
+        census.append({"total": reply["total"], "busy": reply["busy"]})
+        log(f"census: busy {reply['busy']} of {reply['total']}")
+    (out / "census.json").write_text(json.dumps(census, indent=1))
+    return census
+
+
+def save_game(args):
+    """Saves the game as _autosave-NAME.zip (NAME = --save-as) and waits until the file has stopped growing."""
+    path = INSTANCE / "write" / "saves" / f"_autosave-{args.save_as}.zip"
+    if path.exists():
+        path.unlink()  # so the file we wait for is this save, not an old one
+    reply = request(args, {"t": "save", "name": args.save_as}, ("saved", "shot_error"))
+    if reply["t"] == "shot_error":
+        sys.exit(f"the save failed: {reply.get('error')}")
+    deadline = time.time() + args.timeout
+    last_size, since = None, None
+    while time.time() < deadline:
+        if path.exists():
+            size = path.stat().st_size
+            if size != last_size:
+                last_size, since = size, time.time()
+            elif time.time() - since >= 1.0:
+                log(f"saved to {path}")
+                return path
+        time.sleep(0.25)
+    sys.exit(f"the save never appeared at {path}")
+
+
 def main():
     args = parse_args()
     out = args.out or CACHE / "captures" / args.name
     out.mkdir(parents=True, exist_ok=True)
     grab = None
     missing = None  # the setup's parts the mod couldn't build; None when no setup was sent
+    census = None  # the busy-inserter counts of --census; None when it isn't asked for
+    scene_placed = None  # how many entities the scene placed, when the scene says
     with session(args) as save:
         if args.fast_replace_table:
             x, y = (float(v) for v in args.at.split(","))
@@ -711,7 +780,7 @@ def main():
                 log(f"set up case {args.setup_case}" + (f" (not given: {', '.join(missing)})" if missing else ""))
                 time.sleep(0.5)  # the bridge sends the new entities
         if args.scene:
-            paint_scene(args, args.scene, args.scene_at or args.at)
+            scene_placed = paint_scene(args, args.scene, args.scene_at or args.at).get("placed")
         if args.place:
             x, y = (float(v) for v in args.at.split(","))
             reply = request(args, {"t": "setup", "x": x, "y": y, "place": args.place}, ("setup_done", "shot_error"))
@@ -731,6 +800,8 @@ def main():
             run_client(args, out / "ours.png", args.at, args.zoom, args.size, args.daytime, args.hand, args.cursor)
         else:
             time.sleep(10 if args.burst else 3)  # let the game settle after loading (smoke needs time to fill the air)
+        if args.census is not None:
+            census = take_census(args, out)
         if args.burst:
             if not args.game_only:
                 sys.exit("--burst needs --game-only")
@@ -745,10 +816,13 @@ def main():
         shot, tick = take_screenshot(args, args.name, args.at, args.zoom, args.size, args.water_tick,
                                      args.daytime or 0, args.hand)
         shutil.copyfile(shot, out / "game.png")
+        if args.save_as:
+            save_game(args)
         grab = grab_window(args, out) if args.window_grab else None
     (out / "capture.json").write_text(json.dumps({
         "save": str(save), "at": args.at, "zoom": args.zoom, "size": args.size, "game_tick": tick,
         "daytime": args.daytime, "window_grab": grab, "setup_case": args.setup_case, "setup_missing": missing,
+        "census": census, "scene_placed": scene_placed,
     }, indent=1))
     if args.game_only:
         log(f"game screenshot in {out / 'game.png'}")
