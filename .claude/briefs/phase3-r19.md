@@ -183,3 +183,47 @@ Acceptance:
    (release client, `--nested`; the script takes the capture lock itself, so no outer `flock`).
    Before (phase3): err mean 0.579 (unit 264) and 0.372 (unit 228). CL3 merges if the err mean of both
    falls, and report rest_jumps, swing_jumps and lags before and after.
+
+---
+
+## PS3 (Factorio-Unleashed capture tools): capture.py paints the stress scene, counts busy inserters and saves
+
+Goal: `capture.py --game-only --scene inserter_stress --census 30 --save-as inserter-stress` paints the scene,
+reports how many inserters are busy, and leaves a save for `measure-bridge.sh`, with no hand-made UDP calls.
+
+Context: `tools/capture/capture.py`: `parse_args` (106; the `--scene` choices at 121), `request(args, msg,
+answers)` (453), `paint_scene` (473), `main` (675; the `--game-only` settle sleep, then `take_screenshot`
+and `shutil.copyfile(shot, out / "game.png")`), `INSTANCE`, `log`. The mod's replies: `scene_done` with
+`placed` and `failed`; `census` → `{t="census", total, busy}` or `shot_error`; `save` → `{t="saved", name}`
+or `shot_error`, writing `INSTANCE / "write" / "saves" / f"_autosave-{NAME}.zip"`.
+
+Files: `tools/capture/capture.py`.
+
+Steps:
+1. Add `"inserter_stress"` to the `--scene` choices.
+2. `paint_scene`: include the reply's `placed` in its log line ("painted scene S at AT (placed N)"), and
+   return the reply.
+3. New options:
+   - `--census R` (int): after the scene is painted and the game has settled, wait `--census-wait` seconds
+     (float, default 30), then send `{"t": "census", "x": X, "y": Y, "r": R}` five times, 2 s apart, with
+     X,Y from `--scene-at` or `--at`; log each as "census: busy B of T"; write the five replies as a JSON
+     list of `{"total": T, "busy": B}` to `out / "census.json"`. A `shot_error` reply exits with its error.
+   - `--save-as NAME`: after the screenshot (`game.png`), send `{"t": "save", "name": NAME}`; on `saved`, wait
+     until `INSTANCE / "write" / "saves" / f"_autosave-{NAME}.zip"` exists (up to `args.timeout`), then
+     log "saved to PATH". `shot_error` or a timeout exits with a message.
+   - In `parse_args`, `--census`, `--census-wait` and `--save-as` need `--game-only` (`ap.error` otherwise);
+     `--census` needs `--scene`; `--save-as` must match `^[A-Za-z0-9_-]+$`.
+4. In `main`, run the census right after the `--game-only` settle sleep (before any burst), and the save
+   after `game.png` is copied. Add `"census": <the list or None>` and `"scene_placed": <placed or None>` to
+   `capture.json`.
+5. Update the module docstring's usage lines with the new options.
+
+Out of scope: the mod, other tools, the client.
+
+Acceptance:
+- `python3 -m py_compile tools/capture/capture.py` passes; `python3 tools/capture/capture.py --help` lists
+  `inserter_stress`, `--census`, `--census-wait`, `--save-as`.
+- `python3 tools/capture/capture.py --census 30` exits with the argparse error about `--game-only`;
+  `--game-only --census 30` (no `--scene`) exits with the error about `--scene`; `--game-only --save-as 'a b'`
+  exits with the name error. (None of these start Factorio: they fail in `parse_args`.)
+- By the tester: the full command in Goal, under the capture lock (capture.py does not take it itself).
