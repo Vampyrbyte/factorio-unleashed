@@ -18,6 +18,7 @@
 -- endless power source (electric-energy-interface), between a few machines. The reply is {"t":"scene_done", "id":N}.
 -- "machines" working and idle machines around X,Y, kept working by the mod, and a steam engine on its own network.
 -- "logistics" belts carrying items, fed and emptied by inserters, kept running by the mod.
+-- "inserter_stress" about 500 plain inserters on a closed belt loop, fed from its own belts.
 -- "movers" biters walking to and fro, a car driving a circle and a character walking a square,
 -- kept moving by the mod.
 -- "ghosts" / "ghosts-bare" ghosts beside real entities on grass, and the same without the ghosts.
@@ -660,6 +661,131 @@ local function logistics_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
 
+-- A self-feeding grid of about 500 plain inserters, for measuring the bridge's inserter cost. One belt
+-- serpentine of 16 rows, closed into a loop, with a row of inserters between each pair of belt rows,
+-- so the inserters carry items round the loop. The inserters get the capacity research, so they
+-- collect several stacks' worth of picks per load, and the belts start with iron plates. Tiles are
+-- given as their top-left corner, as in logistics_scene.
+local function inserter_stress_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local east, south, west, north = defines.direction.east, defines.direction.south, defines.direction.west,
+    defines.direction.north
+  local W = 44
+  local x0, x1 = cx - W // 2, cx - W // 2 + W - 1
+  local y0, y15 = cy - 15, cy + 15
+  local area = { { cx - 28, cy - 18 }, { cx + 24, cy + 18 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 18, cy + 18 do
+    for x = cx - 28, cx + 24 do
+      tiles[#tiles + 1] = { name = "sand-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  -- Plain inserters get a stack from the capacity research. ensure_research does not grant it.
+  for name, t in pairs(game.forces.player.technologies) do
+    if name:find("^inserter%-capacity%-bonus") then t.researched = true end
+  end
+
+  local placed, failed = 0, {}
+  local function put(name, px, py, direction, kind)
+    local e = surface.create_entity {
+      name = name, position = { px, py }, direction = direction, force = "player", type = kind,
+    }
+    if e then placed = placed + 1 else failed[#failed + 1] = name end
+    return e
+  end
+  -- An entity on tile (x, y).
+  local function tile(name, x, y, direction, kind)
+    return put(name, x + 0.5, y + 0.5, direction, kind)
+  end
+  -- Tiles from (x0, y0) to (x1, y1), in a straight line, all facing the same way.
+  local function line(name, x0, y0, x1, y1, direction)
+    local dx = x1 == x0 and 0 or (x1 > x0 and 1 or -1)
+    local dy = y1 == y0 and 0 or (y1 > y0 and 1 or -1)
+    local x, y = x0, y0
+    while true do
+      tile(name, x, y, direction)
+      if x == x1 and y == y1 then break end
+      x, y = x + dx, y + dy
+    end
+  end
+  -- An inserter on tile (x, y) that picks up from the offset (dx, dy) from it.
+  local function inserter(name, x, y, dx, dy)
+    for _, direction in ipairs(INSERTER_FACINGS) do
+      local e = surface.create_entity {
+        name = name, position = { x + 0.5, y + 0.5 }, direction = direction, force = "player",
+      }
+      if e then
+        local p, c = e.pickup_position, e.position
+        if (p.x - c.x) * dx + (p.y - c.y) * dy > 0 then
+          placed = placed + 1
+          return e
+        end
+        e.destroy()
+      end
+    end
+    failed[#failed + 1] = name
+    return nil
+  end
+
+  -- The serpentine. Even rows run east, odd rows west; each row's last tile turns south, and so does
+  -- the belt that joins it to the next row. Row 15 is odd and runs west to x0, then the loop goes
+  -- north along x0 - 1 and turns east into row 0.
+  for k = 0, 15 do
+    local y = y0 + 2 * k
+    if k % 2 == 0 then
+      line("transport-belt", x0, y, x1 - 1, y, east)
+      tile("transport-belt", x1, y, south)
+      tile("transport-belt", x1, y + 1, south)
+    elseif k < 15 then
+      line("transport-belt", x1, y, x0 + 1, y, west)
+      tile("transport-belt", x0, y, south)
+      tile("transport-belt", x0, y + 1, south)
+    else
+      line("transport-belt", x1, y, x0, y, west)
+    end
+  end
+  line("transport-belt", x0 - 1, y15, x0 - 1, y0 + 1, north)
+  tile("transport-belt", x0 - 1, y0, east)
+
+  -- Inserter rows between belt rows k and k + 1. Even rows pick from the north and drop south; odd
+  -- rows the other way. Every sixth column is a pole, so the poles cover every inserter.
+  for k = 0, 14 do
+    local y = y0 + 1 + 2 * k
+    for x = x0 + 1, x1 - 1 do
+      if (x - x0) % 6 == 3 then
+        tile("medium-electric-pole", x, y)
+      elseif k % 2 == 0 then
+        inserter("inserter", x, y, 0, -1)
+      else
+        inserter("inserter", x, y, 0, 1)
+      end
+    end
+  end
+
+  -- Power: a source that never runs dry, and a pole that wires to the grid's first pole.
+  local source = put("electric-energy-interface", x0 - 4.0, y0 + 2.0)
+  if source then
+    source.power_production = 1e9
+    source.electric_buffer_size = 1e9
+  end
+  tile("medium-electric-pole", x0 - 2, y0 + 1)
+
+  -- Two iron plates on each lane of each belt, so the loop starts full of items.
+  for _, belt in pairs(surface.find_entities_filtered { area = area, name = "transport-belt" }) do
+    for i = 1, 2 do
+      for _ = 1, 2 do
+        belt.get_transport_line(i).insert_at_back { name = "iron-plate", count = 1 }
+      end
+    end
+  end
+  return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
+end
+
 -- Splitters fed and emptied by loaders on infinity chests, one row each, all flowing east. Top: an
 -- output priority on the left (north) output, so the right one stays empty. Middle: the right (south)
 -- output ends in nothing, so it backs up and everything goes left. Bottom: both inputs saturated, both
@@ -1220,6 +1346,9 @@ local function scene(msg)
   if msg.name == "logistics" then
     return logistics_scene(msg, surface)
   end
+  if msg.name == "inserter_stress" then
+    return inserter_stress_scene(msg, surface)
+  end
   if msg.name == "movers" then
     return movers_scene(msg, surface)
   end
@@ -1583,7 +1712,19 @@ local function state(msg)
   return { t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor }
 end
 
-local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup, hold = hold, gui = view_gui, mark = mark, fast_replace = fast_replace_table, state = state }
+-- {"t":"save","id":N,"name":NAME} saves the game as saves/_autosave-NAME.zip in the write dir, so a run
+-- can start from it. The name is letters, digits, dashes and underscores only. The reply is
+-- {"t":"saved","id":N,"name":NAME}.
+local function save_game(msg)
+  local name = tostring(msg.name or "")
+  if not name:find("^[%w%-_]+$") then
+    return { t = "shot_error", id = msg.id, error = "bad name" }
+  end
+  game.auto_save(name)
+  return { t = "saved", id = msg.id, name = name }
+end
+
+local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup, hold = hold, gui = view_gui, mark = mark, fast_replace = fast_replace_table, state = state, save = save_game }
 
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)

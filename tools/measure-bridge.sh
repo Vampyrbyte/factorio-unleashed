@@ -11,6 +11,7 @@
 #   - the client's frame times and net->frame latency (datagram arrival to frame submission).
 #
 # CLIENT_ARGS adds client options (e.g. CLIENT_ARGS="--zoom 0.25").
+# CLIENT overrides the client binary (e.g. client/target/release/unleashed).
 # Needs: FACTORIO (default ~/factorio), the bridge repo's venv for rcon.py (BRIDGE, default
 # ../Unleashed-Bridge next to this repo), and a built client (cargo build in client/).
 # Nothing in ~/factorio is changed except the usual log; the save is copied first.
@@ -21,7 +22,7 @@ factorio=${FACTORIO:-$HOME/factorio}
 bridge=${BRIDGE:-$(cd "$repo/.." && pwd)/Unleashed-Bridge}
 save=${1:-$factorio/saves/unleashed-dev.zip}
 seconds=${2:-40}
-client=$repo/client/target/debug/unleashed
+client=${CLIENT:-$repo/client/target/debug/unleashed}
 port=${UDP_PORT:-34200}
 rcon_port=${RCON_PORT:-34198}
 
