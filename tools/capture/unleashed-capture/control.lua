@@ -18,7 +18,7 @@
 -- endless power source (electric-energy-interface), between a few machines. The reply is {"t":"scene_done", "id":N}.
 -- "machines" working and idle machines around X,Y, kept working by the mod, and a steam engine on its own network.
 -- "logistics" belts carrying items, fed and emptied by inserters, kept running by the mod.
--- "inserter_stress" about 500 plain inserters on a closed belt loop, fed from its own belts.
+-- "inserter_stress" about 560 plain inserters taking from loader-fed belts into chests that delete what they get.
 -- "movers" biters walking to and fro, a car driving a circle and a character walking a square,
 -- kept moving by the mod.
 -- "ghosts" / "ghosts-bare" ghosts beside real entities on grass, and the same without the ghosts.
@@ -661,26 +661,25 @@ local function logistics_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
 
--- A self-feeding grid of about 500 plain inserters, for measuring the bridge's inserter cost. One belt
--- serpentine of 16 rows, closed into a loop, with a row of inserters between each pair of belt rows,
--- so the inserters carry items round the loop. The inserters get the capacity research, so they
--- collect several stacks' worth of picks per load, and the belts start with iron plates. Tiles are
--- given as their top-left corner, as in logistics_scene.
+-- A grid of about 560 plain inserters, for measuring the bridge's inserter cost. Bands of three rows:
+-- a belt row, an inserter row and a chest row. Each belt is fed by a loader on an infinity chest that
+-- never runs dry, so the belts stay full, and each inserter picks from its belt into a chest that
+-- deletes what it gets, so nearly every inserter is working at any time. The inserters get the
+-- capacity research. Tiles are given as their top-left corner, as in logistics_scene.
 local function inserter_stress_scene(msg, surface)
   local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
-  local east, south, west, north = defines.direction.east, defines.direction.south, defines.direction.west,
-    defines.direction.north
-  local W = 44
-  local x0, x1 = cx - math.floor(W / 2), cx - math.floor(W / 2) + W - 1
-  local y0, y15 = cy - 15, cy + 15
-  local area = { { cx - 28, cy - 18 }, { cx + 24, cy + 18 } }
+  local east = defines.direction.east
+  -- Segments of SEG columns, NSEG of them in a band, and BANDS bands.
+  local SEG, NSEG, BANDS = 7, 8, 14
+  local x0, y0 = cx - 28, cy - 21
+  local area = { { cx - 34, cy - 30 }, { cx + 32, cy + 30 } }
   for _, e in pairs(surface.find_entities_filtered { area = area }) do
     if e.type ~= "character" then e.destroy() end
   end
   surface.destroy_decoratives { area = area }
   local tiles = {}
-  for y = cy - 18, cy + 18 do
-    for x = cx - 28, cx + 24 do
+  for y = area[1][2], area[2][2] do
+    for x = area[1][1], area[2][1] do
       tiles[#tiles + 1] = { name = "sand-1", position = { x, y } }
     end
   end
@@ -732,57 +731,45 @@ local function inserter_stress_scene(msg, surface)
     return nil
   end
 
-  -- The serpentine. Even rows run east, odd rows west; each row's last tile turns south, and so does
-  -- the belt that joins it to the next row. Row 15 is odd and runs west to x0, then the loop goes
-  -- north along x0 - 1 and turns east into row 0.
-  for k = 0, 15 do
-    local y = y0 + 2 * k
-    if k % 2 == 0 then
-      line("transport-belt", x0, y, x1 - 1, y, east)
-      tile("transport-belt", x1, y, south)
-      tile("transport-belt", x1, y + 1, south)
-    elseif k < 15 then
-      line("transport-belt", x1, y, x0 + 1, y, west)
-      tile("transport-belt", x0, y, south)
-      tile("transport-belt", x0, y + 1, south)
-    else
-      line("transport-belt", x1, y, x0, y, west)
-    end
+  -- An infinity chest that keeps a full stack of iron plates in it.
+  local function source(x, y)
+    local e = tile("infinity-chest", x, y)
+    if e then e.set_infinity_container_filter(1, { name = "iron-plate", count = 100, mode = "exactly" }) end
   end
-  line("transport-belt", x0 - 1, y15, x0 - 1, y0 + 1, north)
-  tile("transport-belt", x0 - 1, y0, east)
+  -- An infinity chest that deletes whatever goes in.
+  local function sink(x, y)
+    local e = tile("infinity-chest", x, y)
+    if e then e.remove_unfiltered_items = true end
+  end
 
-  -- Inserter rows between belt rows k and k + 1. Even rows pick from the north and drop south; odd
-  -- rows the other way. Every sixth column is a pole, so the poles cover every inserter.
-  for k = 0, 14 do
-    local y = y0 + 1 + 2 * k
-    for x = x0 + 1, x1 - 1 do
-      if (x - x0) % 6 == 3 then
-        tile("medium-electric-pole", x, y)
-      elseif k % 2 == 0 then
-        inserter("inserter", x, y, 0, -1)
-      else
-        inserter("inserter", x, y, 0, 1)
+  -- Each band: a belt row at yb, its inserter row at yb + 1 and its chest row at yb + 2. A segment
+  -- from xs has a source chest and a loader on the belt row, then five belts east (the last one runs
+  -- into the next segment's source, so the belt backs up full). On the inserter row a pole, then five
+  -- inserters picking from the belt and dropping south into five sinks.
+  for b = 0, BANDS - 1 do
+    local yb = y0 + 3 * b
+    for s = 0, NSEG - 1 do
+      local xs = x0 + SEG * s
+      source(xs, yb)
+      tile("loader-1x1", xs + 1, yb, east, "output")
+      line("transport-belt", xs + 2, yb, xs + 6, yb, east)
+      tile("medium-electric-pole", xs, yb + 1)
+      for x = xs + 2, xs + 6 do
+        inserter("inserter", x, yb + 1, 0, -1)
+        sink(x, yb + 2)
       end
     end
+    -- The end pole covers the last segment's inserters at offsets 4 to 6.
+    tile("medium-electric-pole", x0 + SEG * NSEG, yb + 1)
   end
 
-  -- Power: a source that never runs dry, and a pole that wires to the grid's first pole.
-  local source = put("electric-energy-interface", x0 - 4.0, y0 + 2.0)
-  if source then
-    source.power_production = 1e9
-    source.electric_buffer_size = 1e9
+  -- Power: a source that never runs dry, and a pole that wires to the first band's first pole.
+  local energy = put("electric-energy-interface", x0 - 4.0, y0 + 2.0)
+  if energy then
+    energy.power_production = 1e9
+    energy.electric_buffer_size = 1e9
   end
   tile("medium-electric-pole", x0 - 2, y0 + 1)
-
-  -- Two iron plates on each lane of each belt, so the loop starts full of items.
-  for _, belt in pairs(surface.find_entities_filtered { area = area, name = "transport-belt" }) do
-    for i = 1, 2 do
-      for _ = 1, 2 do
-        belt.get_transport_line(i).insert_at_back { name = "iron-plate", count = 1 }
-      end
-    end
-  end
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
 
@@ -1724,7 +1711,28 @@ local function save_game(msg)
   return { t = "saved", id = msg.id, name = name }
 end
 
-local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup, hold = hold, gui = view_gui, mark = mark, fast_replace = fast_replace_table, state = state, save = save_game }
+-- {"t":"census","id":N,"x":X,"y":Y,"r":R} counts the inserters in the square of half-size R (clamped to
+-- 1 to 200) around X,Y: total, and busy (working, or holding a stack). The reply is
+-- {"t":"census","id":N,"total":T,"busy":B}.
+local function census(msg)
+  local surface = game.surfaces[msg.surface or "nauvis"]
+  if not surface then
+    return { t = "shot_error", id = msg.id, error = "no surface" }
+  end
+  local x, y = tonumber(msg.x) or 0, tonumber(msg.y) or 0
+  local r = math.min(200, math.max(1, math.floor(tonumber(msg.r) or 1)))
+  local area = { { x - r, y - r }, { x + r, y + r } }
+  local total, busy = 0, 0
+  for _, e in pairs(surface.find_entities_filtered { area = area, type = "inserter" }) do
+    total = total + 1
+    if e.status == defines.entity_status.working or e.held_stack.valid_for_read then
+      busy = busy + 1
+    end
+  end
+  return { t = "census", id = msg.id, total = total, busy = busy }
+end
+
+local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup, hold = hold, gui = view_gui, mark = mark, fast_replace = fast_replace_table, state = state, save = save_game, census = census }
 
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)
