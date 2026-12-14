@@ -16,6 +16,10 @@ const SEEN: usize = 16;
 const HALF_TURN_SLACK: f64 = 0.05;
 /// A probe whose hand has turned less than this from its leg's start (radians) says nothing of the way round.
 const PROBE_MIN_TURN: f64 = 0.02;
+/// How long a late event's glide lasts, in ticks: the difference fades out over this.
+const BLEND_TICKS: f64 = 4.0;
+/// A change of the drawn hand bigger than this (tiles) is a real jump (placed, teleported) and snaps.
+const BLEND_MAX: f64 = 3.0;
 
 /// One `ie` record, in tiles.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,6 +105,9 @@ struct Arm {
     side: f64,
     /// Whether the last pick came off a belt (a set-off carries no belt, so its side needs this).
     pick_belt: bool,
+    /// A glide: the offset to add to the hand, and the animation tick it was made at. The offset
+    /// fades to nothing over `BLEND_TICKS` from that tick.
+    blend: Option<([f64; 2], f64)>,
 }
 
 /// The hands of every inserter the bridge has sent events for.
@@ -342,6 +349,38 @@ impl Hands {
         true
     }
 
+    /// `apply`, then, when the hand drawn at animation tick `now` moved by more than 0.01 and at most
+    /// `BLEND_MAX` tiles, keeps the difference as a glide that fades out over `BLEND_TICKS`, so a
+    /// late event shows as a short slide rather than a jump. A bigger change snaps. Without a spec
+    /// or a clock this is `apply`.
+    pub fn apply_at(&mut self, unit: u64, e: &Event, spec: Option<&ArmSpec>, now: Option<f64>) -> bool {
+        let (Some(s), Some(now)) = (spec, now) else {
+            return self.apply(unit, e, spec);
+        };
+        // The hand as drawn now, glide included, against where the event puts it with no glide.
+        let before = self.hand(unit, s, now);
+        let old = self.arms.get(&unit).and_then(|a| a.blend);
+        if let Some(arm) = self.arms.get_mut(&unit) {
+            arm.blend = None;
+        }
+        let new = self.apply(unit, e, Some(s));
+        let after = self.hand(unit, s, now);
+        let blend = match (before, after) {
+            (Some(b), Some(a)) if new => {
+                let d = [b.pos[0] - a.pos[0], b.pos[1] - a.pos[1]];
+                let len = d[0].hypot(d[1]);
+                (len > 0.01 && len <= BLEND_MAX).then_some((d, now))
+            }
+            _ => None,
+        };
+        // A new event replaces the old glide (its offset is relative to the old hand); an event that
+        // did nothing leaves it running.
+        if let Some(arm) = self.arms.get_mut(&unit) {
+            arm.blend = if new { blend } else { old };
+        }
+        new
+    }
+
     /// Drops an inserter's hand (it left the square, or was mined).
     pub fn forget(&mut self, unit: u64) {
         self.arms.remove(&unit);
@@ -404,7 +443,15 @@ impl Hands {
                 arc(spec.pickup, spec.drop, 1.0, a0).max(arc(spec.pickup, spec.drop, -1.0, a0))
             }
         };
-        Some(HandLook { pos: [spec.base[0] + r * a.cos(), spec.base[1] + r * a.sin()], held: leg.held, lift })
+        let mut pos = [spec.base[0] + r * a.cos(), spec.base[1] + r * a.sin()];
+        if let Some((d, t0)) = arm.blend
+            && t0 <= t
+            && t < t0 + BLEND_TICKS
+        {
+            let k = 1.0 - (t - t0) / BLEND_TICKS;
+            pos = [pos[0] + d[0] * k, pos[1] + d[1] * k];
+        }
+        Some(HandLook { pos, held: leg.held, lift })
     }
 
     /// The number of inserters with an arm.
@@ -1113,5 +1160,59 @@ mod tests {
         assert!(hands.apply(5, &event(8, 200, 2621, 0, 4, IN_TILE, 0), Some(&SPEC)));
         assert_near(hands.hand(5, &SPEC, 102.0).unwrap().pos, before);
         assert_near(hands.hand(5, &SPEC, 300.0).unwrap().pos, IN_TILE);
+    }
+
+    /// A hand resting at `IN_TILE` from a pick at 100, with set-offs seen: the start of the glide tests.
+    fn resting_at_in_tile() -> Hands {
+        let mut hands = with_set_offs();
+        hands.apply(5, &event(1, 100, 2, 7, 0, IN_TILE, 0), Some(&SPEC));
+        hands
+    }
+
+    #[test]
+    fn a_late_event_glides() {
+        let a = IN_TILE;
+        let mut hands = resting_at_in_tile();
+        let late = [a[0] + 0.3, a[1]];
+        assert!(hands.apply_at(5, &event(4, 100, 1, 7, 0, late, 0), Some(&SPEC), Some(103.0)));
+
+        // The drawn hand stays where it was, then slides the rest of the way over BLEND_TICKS.
+        assert_near(hands.hand(5, &SPEC, 103.0).unwrap().pos, a);
+        assert_near(hands.hand(5, &SPEC, 105.0).unwrap().pos, [a[0] + 0.15, a[1]]);
+        assert_near(hands.hand(5, &SPEC, 107.0).unwrap().pos, late);
+    }
+
+    #[test]
+    fn a_far_jump_snaps() {
+        let a = IN_TILE;
+        let mut hands = resting_at_in_tile();
+        let far = [a[0] + 5.0, a[1]];
+        hands.apply_at(5, &event(4, 100, 1, 7, 0, far, 0), Some(&SPEC), Some(103.0));
+        assert_near(hands.hand(5, &SPEC, 103.0).unwrap().pos, far);
+    }
+
+    #[test]
+    fn blends_chain_without_a_jump() {
+        let a = IN_TILE;
+        let mut hands = resting_at_in_tile();
+        hands.apply_at(5, &event(4, 100, 1, 7, 0, [a[0] + 0.3, a[1]], 0), Some(&SPEC), Some(103.0));
+        // A second sync, at 105, is taken from the hand as drawn there (A + 0.15): no jump.
+        let before = hands.hand(5, &SPEC, 105.0).unwrap().pos;
+        assert_near(before, [a[0] + 0.15, a[1]]);
+        hands.apply_at(5, &event(4, 101, 1, 7, 0, [a[0] + 0.6, a[1]], 0), Some(&SPEC), Some(105.0));
+        assert_near(hands.hand(5, &SPEC, 105.0).unwrap().pos, before);
+    }
+
+    #[test]
+    fn no_clock_no_blend() {
+        let a = IN_TILE;
+        let late = [a[0] + 0.3, a[1]];
+        let mut with_clock = resting_at_in_tile();
+        let mut without = resting_at_in_tile();
+        assert!(without.apply_at(5, &event(4, 100, 1, 7, 0, late, 0), Some(&SPEC), None));
+        with_clock.apply(5, &event(4, 100, 1, 7, 0, late, 0), Some(&SPEC));
+        assert_eq!(without.arms[&5].blend, None);
+        assert_near(without.hand(5, &SPEC, 103.0).unwrap().pos, late);
+        assert_eq!(without.hand(5, &SPEC, 103.0), with_clock.hand(5, &SPEC, 103.0));
     }
 }
