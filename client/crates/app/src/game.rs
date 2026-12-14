@@ -390,7 +390,8 @@ impl Game {
                                     hand: [e.hand[0] as f64 / 256.0, e.hand[1] as f64 / 256.0],
                                     belt: e.belt,
                                 };
-                                let new = self.hands.apply(e.unit, &event, self.arm_specs.get(&e.unit));
+                                let now = self.clock.map(|(t, _)| t);
+                                let new = self.hands.apply_at(e.unit, &event, self.arm_specs.get(&e.unit), now);
                                 if new && let Some(t) = self.hand_trace.as_mut() {
                                     t.event(self.world.tick, e.unit, &event);
                                 }
