@@ -83,6 +83,26 @@ def add_session_args(ap, client_default=REPO / "client" / "target" / "debug" / "
                          "xwininfo and xprop")
 
 
+def parse_place(spec):
+    """One --place value, NAME,DX,DY[,DIR], as a setup `place` entry {"name", "dx", "dy", "dir"} (ints; DIR
+    defaults to 0, north, in 16-way directions). Raises argparse.ArgumentTypeError when it doesn't parse."""
+    error = argparse.ArgumentTypeError(f"--place wants NAME,DX,DY[,DIR], got {spec!r}")
+    parts = spec.split(",")
+    if len(parts) not in (3, 4):
+        raise error
+    name = parts[0].strip()
+    if not name:
+        raise error
+    try:
+        dx, dy = int(parts[1]), int(parts[2])
+        direction = int(parts[3]) if len(parts) == 4 else 0
+    except ValueError:
+        raise error from None
+    if direction not in (0, 4, 8, 12):
+        raise error
+    return {"name": name, "dx": dx, "dy": dy, "dir": direction}
+
+
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_session_args(ap)
@@ -101,6 +121,9 @@ def parse_args():
     ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics", "movers", "splitters", "ghosts", "ghosts-bare", "pipe-ends", "preview"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
+    ap.add_argument("--place", action="append", type=parse_place, default=[], metavar="NAME,DX,DY[,DIR]",
+                    help="place an entity DX,DY tiles from --at (DIR 0/4/8/12: N/E/S/W), after any "
+                         "--setup-case and --scene; repeatable")
     ap.add_argument("--fast-replace-table", action="store_true",
                     help="write the game's fast-replace table (belts, undergrounds, splitters held over each other, every facing) "
                          "to fast_replace.json in the output folder, and take no screenshots")
@@ -689,6 +712,14 @@ def main():
                 time.sleep(0.5)  # the bridge sends the new entities
         if args.scene:
             paint_scene(args, args.scene, args.scene_at or args.at)
+        if args.place:
+            x, y = (float(v) for v in args.at.split(","))
+            reply = request(args, {"t": "setup", "x": x, "y": y, "place": args.place}, ("setup_done", "shot_error"))
+            if reply["t"] == "shot_error":
+                sys.exit(f"--place failed: {reply.get('error')}")
+            unplaced = reply.get("missing") or []  # not the setup's `missing`, which capture.json keeps
+            log(f"placed {len(args.place)} entities" + (f" (not placed: {', '.join(unplaced)})" if unplaced else ""))
+            time.sleep(0.5)  # the bridge sends the new entities
         if args.daytime is not None:
             set_daytime(args)
         # Our client's character (and so its build reach) is where the bridge says the player is.
