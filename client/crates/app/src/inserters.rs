@@ -247,6 +247,13 @@ impl Hands {
                     arm.side = side;
                     leg.side = side;
                 }
+                // A set-off's hold lasts as long as its swing takes the long way, not the short one.
+                if leg.kind == 7 {
+                    let ticks = turned_swing_ticks(spec, leg.from, target, leg.turn);
+                    if ticks > 0 {
+                        leg.busy_until = leg.start.saturating_add(ticks);
+                    }
+                }
                 leg
             }
             _ => {
@@ -429,6 +436,17 @@ fn swing_ticks(spec: &ArmSpec, from: [f64; 2], to: [f64; 2]) -> u64 {
     if ticks.is_finite() && ticks > 0.0 { ticks.ceil() as u64 } else { 0 }
 }
 
+/// Ticks for a hand to swing from `from` to `to` going the way `turn` says (`turned_delta`), at the
+/// prototype's speeds, as `swing_ticks` counts them. Zero when the time isn't finite and positive.
+fn turned_swing_ticks(spec: &ArmSpec, from: [f64; 2], to: [f64; 2], turn: f64) -> u64 {
+    let (a0, r0) = polar(from, spec.base);
+    let (a1, r1) = polar(to, spec.base);
+    let turn_ticks = turned_delta(wrap_angle(a1 - a0), turn).abs() / (spec.rotation_speed * TAU);
+    let reach = (r1 - r0).abs() / spec.extension_speed;
+    let ticks = turn_ticks.max(reach);
+    if ticks.is_finite() && ticks > 0.0 { ticks.ceil() as u64 } else { 0 }
+}
+
 /// A point's angle (y down, so a growing angle turns clockwise on screen) and distance from
 /// `base`.
 fn polar(p: [f64; 2], base: [f64; 2]) -> (f64, f64) {
@@ -583,6 +601,20 @@ mod tests {
         hands.apply(5, &event(4, 101, 1, 7, 0, [0.45, -1.2], 1), Some(&SPEC));
         assert_eq!(hands.arms[&5].legs[0].turn, 0.0);
         assert_near(hands.hand(5, &SPEC, 100.0 + quarter()).unwrap().pos, before);
+    }
+
+    #[test]
+    fn a_probe_that_turns_a_set_off_the_long_way_lengthens_its_swing() {
+        let mut hands = Hands::default();
+        // A set-off to the drop from off the line: its hold is the short way's length.
+        hands.apply(5, &event(7, 100, 1, 7, 1, [0.45, -1.2], 0), Some(&SPEC));
+        let before = hands.arms[&5].legs[0].busy_until;
+        assert_eq!(before, 132);
+        // Two ticks in, the hand is 0.176 rad round towards the west: the swing takes the long way.
+        hands.apply(5, &event(4, 102, 1, 7, 0, [0.234, -1.258], 1), Some(&SPEC));
+        let after = hands.arms[&5].legs[0].busy_until;
+        assert_eq!(after, 100 + 40);
+        assert!(after > before);
     }
 
     #[test]
