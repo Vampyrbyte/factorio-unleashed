@@ -14,6 +14,8 @@ const SEEN: usize = 16;
 /// Swings within this of half a turn go round the leg's own side (radians): the short way is the
 /// game's, but a half turn has none.
 const HALF_TURN_SLACK: f64 = 0.05;
+/// A probe whose hand has turned less than this from its leg's start (radians) says nothing of the way round.
+const PROBE_MIN_TURN: f64 = 0.02;
 
 /// One `ie` record, in tiles.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +76,9 @@ struct Leg {
     /// game's hand swings back the way it came, and one taking from a chest sweeps the other side
     /// each cycle (measured with `held_stack_position`; the bridge's `ie` probes say so too).
     side: f64,
+    /// Which way round the swing turns, as a probe saw the game's hand turn: +1 the angle grows
+    /// (clockwise on screen), -1 it shrinks, 0 not seen (the leg turns as `side` says).
+    turn: f64,
     held: Option<(u32, u32)>,
     /// The event kind that made the leg.
     kind: u8,
@@ -149,6 +154,7 @@ impl Hands {
                 from,
                 to: Target::Stay,
                 side: carried_side,
+                turn: 0.0,
                 held: held_now,
                 kind: e.kind,
                 busy_until: e.tick,
@@ -163,7 +169,16 @@ impl Hands {
                     None => -arm.side,
                 };
                 arm.side = side;
-                Leg { start: e.tick, from, to: Target::Drop, side, held: held_now, kind: 1, busy_until: e.tick }
+                Leg {
+                    start: e.tick,
+                    from,
+                    to: Target::Drop,
+                    side,
+                    turn: 0.0,
+                    held: held_now,
+                    kind: 1,
+                    busy_until: e.tick,
+                }
             }
             // The hand swings back the way it came (seen in the game, from belts and chests alike).
             2 => {
@@ -173,7 +188,16 @@ impl Hands {
                     None => arm.side,
                 };
                 arm.side = side;
-                Leg { start: e.tick, from, to: Target::Pickup, side, held: held_now, kind: 2, busy_until: e.tick }
+                Leg {
+                    start: e.tick,
+                    from,
+                    to: Target::Pickup,
+                    side,
+                    turn: 0.0,
+                    held: held_now,
+                    kind: 2,
+                    busy_until: e.tick,
+                }
             }
             // A set-off swings the hand from where it is: to the drop (1, the side a pick from a chest
             // or belt would have passed) or to the pickup (2, the side a drop would have).
@@ -200,19 +224,36 @@ impl Hands {
                     let target = if to == Target::Drop { s.drop } else { s.pickup };
                     e.tick.saturating_add(swing_ticks(s, from, target))
                 });
-                Leg { start: e.tick, from, to, side, held: held_now, kind: 7, busy_until }
+                Leg { start: e.tick, from, to, side, turn: 0.0, held: held_now, kind: 7, busy_until }
             }
             // A probe mid-swing: the side the hand is on. The swing in force keeps its start (its pick
             // or drop tick is exact; the probe's position has the hand's lift in it), turned to that side.
             4 if e.belt == 1 && matches!(in_force.map(|l| l.to), Some(Target::Pickup | Target::Drop)) => {
                 let Some(spec) = spec else { return true };
-                let side = side_of(spec, from);
-                if side == 0.0 {
+                let mut leg = in_force.expect("matched above");
+                let (a0, _) = polar(leg.from, spec.base);
+                let (ap, _) = polar(from, spec.base);
+                let seen = wrap_angle(ap - a0);
+                if seen.abs() < PROBE_MIN_TURN {
                     return true;
                 }
-                arm.side = side;
-                let mut leg = in_force.expect("matched above");
-                leg.side = side;
+                leg.turn = seen.signum();
+                // The side the swing passes: the middle of the turn taken that way.
+                let target = if leg.to == Target::Pickup { spec.pickup } else { spec.drop };
+                let (a1, _) = polar(target, spec.base);
+                let mid = a0 + turned_delta(wrap_angle(a1 - a0), leg.turn) / 2.0;
+                let side = side_of(spec, [spec.base[0] + mid.cos(), spec.base[1] + mid.sin()]);
+                if side != 0.0 {
+                    arm.side = side;
+                    leg.side = side;
+                }
+                // A set-off's hold lasts as long as its swing takes the long way, not the short one.
+                if leg.kind == 7 {
+                    let ticks = turned_swing_ticks(spec, leg.from, target, leg.turn);
+                    if ticks > 0 {
+                        leg.busy_until = leg.start.saturating_add(ticks);
+                    }
+                }
                 leg
             }
             _ => {
@@ -252,7 +293,7 @@ impl Hands {
                     }
                     None => carried_side,
                 };
-                Leg { start: e.tick, from, to, side, held: held_now, kind: e.kind, busy_until: e.tick }
+                Leg { start: e.tick, from, to, side, turn: 0.0, held: held_now, kind: e.kind, busy_until: e.tick }
             }
         };
         insert_leg(&mut arm.legs, leg);
@@ -281,7 +322,9 @@ impl Hands {
         let (a1, r1) = polar(target, spec.base);
 
         let short = wrap_angle(a1 - a0);
-        let delta = if short.abs() > PI - HALF_TURN_SLACK {
+        let delta = if leg.turn != 0.0 {
+            turned_delta(short, leg.turn)
+        } else if short.abs() > PI - HALF_TURN_SLACK {
             // A half turn: the way round whose middle is on the leg's side.
             let mid = |s: f64| {
                 let a = a0 + s * short.abs() / 2.0;
@@ -375,6 +418,12 @@ fn off_line_side(spec: &ArmSpec, from: [f64; 2], to: [f64; 2]) -> Option<f64> {
     (side != 0.0).then_some(side)
 }
 
+/// The turn from `a0` to its target given as `short` (wrapped, (-π, π]), going the way `turn` says
+/// (+1 / -1): `short` itself when `turn` is 0 or already goes that way.
+fn turned_delta(short: f64, turn: f64) -> f64 {
+    if turn == 0.0 || short * turn >= 0.0 { short } else { short + turn * TAU }
+}
+
 /// Ticks for a hand to swing from `from` to `to` at the prototype's speeds: as long as its turn or
 /// its reach takes, whichever is longer. A half turn counts the same either way round. Zero when
 /// the time isn't finite and positive (a speed of 0 or missing), so the window is empty.
@@ -384,6 +433,17 @@ fn swing_ticks(spec: &ArmSpec, from: [f64; 2], to: [f64; 2]) -> u64 {
     let turn = wrap_angle(a1 - a0).abs() / (spec.rotation_speed * TAU);
     let reach = (r1 - r0).abs() / spec.extension_speed;
     let ticks = turn.max(reach);
+    if ticks.is_finite() && ticks > 0.0 { ticks.ceil() as u64 } else { 0 }
+}
+
+/// Ticks for a hand to swing from `from` to `to` going the way `turn` says (`turned_delta`), at the
+/// prototype's speeds, as `swing_ticks` counts them. Zero when the time isn't finite and positive.
+fn turned_swing_ticks(spec: &ArmSpec, from: [f64; 2], to: [f64; 2], turn: f64) -> u64 {
+    let (a0, r0) = polar(from, spec.base);
+    let (a1, r1) = polar(to, spec.base);
+    let turn_ticks = turned_delta(wrap_angle(a1 - a0), turn).abs() / (spec.rotation_speed * TAU);
+    let reach = (r1 - r0).abs() / spec.extension_speed;
+    let ticks = turn_ticks.max(reach);
     if ticks.is_finite() && ticks > 0.0 { ticks.ceil() as u64 } else { 0 }
 }
 
@@ -517,6 +577,53 @@ mod tests {
         assert_near(quarter_in(&hands, 140), [-1.0, 0.0]);
         hands.apply(5, &event(1, 180, 1, 7, 0, [0.0, -1.0], 0), Some(&SPEC));
         assert_near(quarter_in(&hands, 180), [1.2, 0.0]);
+    }
+
+    #[test]
+    fn a_probe_turns_the_swing_the_long_way_round() {
+        let mut hands = Hands::default();
+        // A pick off the line to the drop: the short way, via the east.
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.45, -1.2], 107), Some(&SPEC));
+        assert!(hands.hand(5, &SPEC, 100.0 + quarter()).unwrap().pos[0] > 0.0);
+        // Two ticks in, the game's hand is 0.176 rad round towards the west: the swing goes that way.
+        hands.apply(5, &event(4, 102, 1, 7, 0, [0.234, -1.258], 1), Some(&SPEC));
+        assert!(hands.hand(5, &SPEC, 100.0 + quarter()).unwrap().pos[0] < 0.0);
+        assert_eq!(hands.arms[&5].legs.len(), 1);
+        assert_eq!(hands.arms[&5].legs[0].turn, -1.0);
+        assert_eq!(hands.arms[&5].side, 1.0);
+    }
+
+    #[test]
+    fn a_probe_that_has_not_turned_changes_nothing() {
+        let mut hands = Hands::default();
+        hands.apply(5, &event(1, 100, 1, 7, 0, [0.45, -1.2], 107), Some(&SPEC));
+        let before = hands.hand(5, &SPEC, 100.0 + quarter()).unwrap().pos;
+        hands.apply(5, &event(4, 101, 1, 7, 0, [0.45, -1.2], 1), Some(&SPEC));
+        assert_eq!(hands.arms[&5].legs[0].turn, 0.0);
+        assert_near(hands.hand(5, &SPEC, 100.0 + quarter()).unwrap().pos, before);
+    }
+
+    #[test]
+    fn a_probe_that_turns_a_set_off_the_long_way_lengthens_its_swing() {
+        let mut hands = Hands::default();
+        // A set-off to the drop from off the line: its hold is the short way's length.
+        hands.apply(5, &event(7, 100, 1, 7, 1, [0.45, -1.2], 0), Some(&SPEC));
+        let before = hands.arms[&5].legs[0].busy_until;
+        assert_eq!(before, 132);
+        // Two ticks in, the hand is 0.176 rad round towards the west: the swing takes the long way.
+        hands.apply(5, &event(4, 102, 1, 7, 0, [0.234, -1.258], 1), Some(&SPEC));
+        let after = hands.arms[&5].legs[0].busy_until;
+        assert_eq!(after, 100 + 40);
+        assert!(after > before);
+    }
+
+    #[test]
+    fn turned_delta_goes_the_way_the_turn_says() {
+        let close = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "got {got}, want {want}");
+        close(turned_delta(2.8, -1.0), 2.8 - TAU);
+        close(turned_delta(-2.8, 1.0), -2.8 + TAU);
+        close(turned_delta(2.8, 1.0), 2.8);
+        close(turned_delta(1.0, 0.0), 1.0);
     }
 
     #[test]
