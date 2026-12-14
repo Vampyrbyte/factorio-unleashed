@@ -123,6 +123,8 @@ pub struct Game {
     /// The geometry of each inserter drawn so far, by unit, for its hand's events (which side a swing
     /// passes: `Hands::apply`).
     arm_specs: HashMap<u64, ArmSpec>,
+    /// `--hand-trace`'s log of drawn hands and applied events (see `hand_trace`).
+    pub hand_trace: Option<crate::hand_trace::HandTrace>,
     /// The tick of the last `hands:` debug line.
     hand_log_tick: u64,
     /// The belt simulation's items in view, rebuilt each frame (see `scene`).
@@ -222,6 +224,7 @@ impl Game {
             belt_sim: Default::default(),
             hands: Default::default(),
             arm_specs: HashMap::new(),
+            hand_trace: None,
             hand_log_tick: 0,
             item_scratch: Vec::new(),
             smoke: Default::default(),
@@ -388,6 +391,9 @@ impl Game {
                                     belt: e.belt,
                                 };
                                 let new = self.hands.apply(e.unit, &event, self.arm_specs.get(&e.unit));
+                                if new && let Some(t) = self.hand_trace.as_mut() {
+                                    t.event(self.world.tick, e.unit, &event);
+                                }
                                 match e.kind {
                                     // A pick from a belt takes the item off it (once: the bridge repeats events).
                                     1 if new && e.belt != 0 => {
@@ -1035,6 +1041,7 @@ impl Game {
         half_extent: DVec2,
         ticks: f64,
     ) -> (&[SpriteInstance], &[BoxInstance], Lighting) {
+        let mut trace = self.hand_trace.take();
         self.boxes.clear();
         self.sorted.clear();
         self.ask_pole_wires();
@@ -1502,6 +1509,9 @@ impl Game {
                         Some(arm) if e.unit != 0 => {
                             let spec = arm_spec([e.x as f64 / 256.0, e.y as f64 / 256.0], crate::belts::dir4(dir), arm);
                             let hand = hands.hand(e.unit, &spec, ticks);
+                            if let (Some(t), Some(h)) = (trace.as_mut(), hand) {
+                                t.frame(ticks, w.tick, e.unit, h.pos, h.lift);
+                            }
                             arm_specs.insert(e.unit, spec);
                             let held = hand
                                 .and_then(|h| h.held)
@@ -1982,6 +1992,10 @@ impl Game {
         self.sorted.sort_by_key(|(k, _)| *k);
         self.sprites.clear();
         self.sprites.extend(self.sorted.iter().map(|(_, s)| *s));
+        if let Some(t) = trace.as_mut() {
+            t.flush();
+        }
+        self.hand_trace = trace;
         (&self.sprites, &self.boxes, lighting)
     }
 }
