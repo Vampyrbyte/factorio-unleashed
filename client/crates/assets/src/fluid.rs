@@ -29,8 +29,10 @@ pub struct FluidConn {
     pub picture: Option<Value>,
     pub covers: Option<Value>,
     /// The fluid box hides its connection info (`hide_connection_info`: pipes, tanks, pumps, valves):
-    /// a build preview draws no cover or flow arrow for it.
+    /// a build preview draws no cover for it (arrows: see `hide_arrow`).
     pub hide_info: bool,
+    /// No flow arrow for this connection in a build preview: its own `hide_connection_info` or its fluid box's.
+    pub hide_arrow: bool,
 }
 
 impl FluidConn {
@@ -112,6 +114,7 @@ fn read_box(bx: &Value, out: &mut Vec<FluidConn>) {
             Some("output") => Flow::Output,
             _ => Flow::InputOutput,
         };
+        let own = c.get("hide_connection_info").and_then(Value::as_bool).unwrap_or(false);
         out.push(FluidConn {
             pos,
             dir16: c.get("direction").and_then(Value::as_u64).unwrap_or(0) as u8,
@@ -121,6 +124,7 @@ fn read_box(bx: &Value, out: &mut Vec<FluidConn>) {
             picture: picture.clone(),
             covers: covers.clone(),
             hide_info,
+            hide_arrow: hide_info || own,
         });
     }
 }
@@ -203,6 +207,7 @@ mod tests {
             picture: None,
             covers: None,
             hide_info: false,
+            hide_arrow: false,
         };
         let (tile, to, d) = placed(&am2, [10.5, 10.5], 4, false);
         assert!(near2(tile, [11.5, 10.5]) && near2(to, [12.5, 10.5]) && d == 4);
@@ -227,6 +232,7 @@ mod tests {
             picture: None,
             covers: None,
             hide_info: false,
+            hide_arrow: false,
         };
         let (tile, to, d) = placed(&conn, [0.0, 0.0], 4, true);
         assert!(near2(tile, [1.0, -1.0]) && near2(to, [2.0, -1.0]) && d == 4);
@@ -246,6 +252,23 @@ mod tests {
         let db = FluidDb::from_dump(&dump);
         assert!(db.by_name["p"].conns[0].hide_info);
         assert!(!db.by_name["m"].conns[0].hide_info);
+        assert!(db.by_name["p"].conns[0].hide_arrow);
+        assert!(!db.by_name["m"].conns[0].hide_arrow);
+    }
+
+    #[test]
+    fn hide_arrow_is_read_per_connection() {
+        let dump = json!({"pump": {"p": {"fluid_box": {
+            "pipe_connections": [
+                {"flow_direction": "output", "direction": 0, "position": [0, -0.5]},
+                {"flow_direction": "input", "direction": 8, "position": [0, 0.5], "hide_connection_info": true}
+            ]
+        }}}});
+        let db = FluidDb::from_dump(&dump);
+        let conns = &db.by_name["p"].conns;
+        assert!(!conns[0].hide_arrow);
+        assert!(conns[1].hide_arrow);
+        assert!(!conns[0].hide_info && !conns[1].hide_info);
     }
 
     #[test]
