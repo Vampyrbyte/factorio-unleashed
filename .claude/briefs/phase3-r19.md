@@ -201,21 +201,42 @@ Files: `tools/capture/capture.py`.
 
 Steps:
 1. Add `"inserter_stress"` to the `--scene` choices.
-2. `paint_scene`: include the reply's `placed` in its log line ("painted scene S at AT (placed N)"), and
-   return the reply.
-3. New options:
-   - `--census R` (int): after the scene is painted and the game has settled, wait `--census-wait` seconds
-     (float, default 30), then send `{"t": "census", "x": X, "y": Y, "r": R}` five times, 2 s apart, with
-     X,Y from `--scene-at` or `--at`; log each as "census: busy B of T"; write the five replies as a JSON
-     list of `{"total": T, "busy": B}` to `out / "census.json"`. A `shot_error` reply exits with its error.
-   - `--save-as NAME`: after the screenshot (`game.png`), send `{"t": "save", "name": NAME}`; on `saved`, wait
-     until `INSTANCE / "write" / "saves" / f"_autosave-{NAME}.zip"` exists (up to `args.timeout`), then
-     log "saved to PATH". `shot_error` or a timeout exits with a message.
-   - In `parse_args`, `--census`, `--census-wait` and `--save-as` need `--game-only` (`ap.error` otherwise);
-     `--census` needs `--scene`; `--save-as` must match `^[A-Za-z0-9_-]+$`.
-4. In `main`, run the census right after the `--game-only` settle sleep (before any burst), and the save
-   after `game.png` is copied. Add `"census": <the list or None>` and `"scene_placed": <placed or None>` to
-   `capture.json`.
+2. `paint_scene`: return the reply. Take `placed = reply.get("placed")` and add " (placed N)" to its log line
+   only when `placed` is not None (several scenes reply without it).
+3. New options in `parse_args`: `--census` (`type=int`, `metavar="R"`, default None), `--census-wait`
+   (`type=float`, default None; `main` uses 30.0 when it is None), `--save-as` (`metavar="NAME"`, default None).
+   After the existing `--every` checks and before `return args`, check in this order:
+   ```python
+   if (args.census is not None or args.census_wait is not None or args.save_as) and not args.game_only:
+       ap.error("--census, --census-wait and --save-as need --game-only")
+   if args.census_wait is not None and args.census is None:
+       ap.error("--census-wait needs --census")
+   if args.census is not None and not args.scene:
+       ap.error("--census needs --scene")
+   if args.census is not None and args.census < 1:
+       ap.error("--census R must be at least 1")
+   if (args.census is not None or args.save_as) and args.fast_replace_table:
+       ap.error("--census and --save-as don't go with --fast-replace-table")
+   if args.save_as and args.burst is not None:
+       ap.error("--save-as doesn't go with --burst")
+   if args.save_as and not re.fullmatch(r"[A-Za-z0-9_-]+", args.save_as):
+       ap.error("--save-as: letters, digits, - and _ only")
+   ```
+   (import `re` if it isn't imported.)
+4. `main`: before the `with session(args)` block, next to `missing = None`, add `census = None` and
+   `scene_placed = None`. Set `scene_placed = paint_scene(...).get("placed")`.
+   - Census: right after the `--game-only` settle sleep (before any burst), when `args.census` is not None:
+     sleep `args.census_wait if args.census_wait is not None else 30.0`; then 5 times, 2 s apart, send
+     `request(args, {"t": "census", "x": X, "y": Y, "r": args.census}, ("census", "shot_error"))` with X,Y
+     from `args.scene_at or args.at`; a `shot_error` exits with `sys.exit(f"census failed: {reply.get('error')}")`;
+     log each as `census: busy B of T`; collect `{"total": T, "busy": B}` in `census`, and write that list
+     to `out / "census.json"` (indent=1).
+   - Save: after `shutil.copyfile(shot, out / "game.png")`, when `args.save_as`: let
+     `path = INSTANCE / "write" / "saves" / f"_autosave-{args.save_as}.zip"`; delete it if it exists; send
+     `request(args, {"t": "save", "name": args.save_as}, ("saved", "shot_error"))` (`shot_error` exits with
+     its error); then poll every 0.25 s until `path` exists and its size is the same on two polls 1 s apart,
+     up to `args.timeout` (exit with "the save never appeared at PATH" otherwise); log `saved to PATH`.
+   - Add `"census": census` and `"scene_placed": scene_placed` to the `capture.json` dict.
 5. Update the module docstring's usage lines with the new options.
 
 Out of scope: the mod, other tools, the client.
@@ -223,7 +244,8 @@ Out of scope: the mod, other tools, the client.
 Acceptance:
 - `python3 -m py_compile tools/capture/capture.py` passes; `python3 tools/capture/capture.py --help` lists
   `inserter_stress`, `--census`, `--census-wait`, `--save-as`.
-- `python3 tools/capture/capture.py --census 30` exits with the argparse error about `--game-only`;
-  `--game-only --census 30` (no `--scene`) exits with the error about `--scene`; `--game-only --save-as 'a b'`
-  exits with the name error. (None of these start Factorio: they fail in `parse_args`.)
+- Each of these exits with code 2 in `parse_args` (no Factorio started), stderr containing the quoted text:
+  `--census 30` → "need --game-only"; `--game-only --census 30` → "--census needs --scene";
+  `--game-only --census-wait 5` → "--census-wait needs --census"; `--game-only --save-as 'a b'` →
+  "letters, digits"; `--game-only --burst 2 --save-as x` → "doesn't go with --burst".
 - By the tester: the full command in Goal, under the capture lock (capture.py does not take it itself).
