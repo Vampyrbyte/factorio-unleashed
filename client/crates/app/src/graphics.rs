@@ -805,6 +805,7 @@ impl Graphics {
         let leaf_tint =
             (!g.colors.is_empty()).then(|| g.colors[tree_colour_index(e.variation, e.tree_colour, g.colors.len())]);
         let ground = render_layer <= RenderLayer::TransportBeltEndings;
+        let over_shadows = g.over_shadows;
         let arm = g.inserter.clone();
         let lamp = g.lamp.clone();
         let working = g.working.clone();
@@ -840,7 +841,7 @@ impl Graphics {
         let pass = |shadow: bool| {
             if shadow {
                 SHADOW_PASS
-            } else if ground {
+            } else if ground && !over_shadows {
                 0
             } else {
                 OBJECT_PASS
@@ -2713,6 +2714,12 @@ mod tests {
                     },
                 },
             },
+            "pipe-to-ground": {
+                "ptg": {
+                    "type": "pipe-to-ground", "name": "ptg", "selection_box": [[-0.5, -0.5], [0.5, 0.5]],
+                    "picture": pic("ptg.png"),
+                },
+            },
             "utility-sprites": {"default": {
                 "fluid_indication_arrow": pic("arrow.png"),
                 "fluid_indication_arrow_both_ways": pic("arrow-both.png"),
@@ -2801,6 +2808,20 @@ mod tests {
         let world = Fluid::World { joined: &[], open: &open, mirror: false };
         assert!(g.place(&fluid_placed("shut", world, None), &mut out));
         assert_eq!(fluid_sprites(&out).len(), 2, "the picture and the cover");
+    }
+
+    #[test]
+    fn a_placed_pipe_to_ground_is_drawn_after_shadows() {
+        let mut g = fluid_graphics();
+        let mut out = Vec::new();
+        assert!(g.place(&fluid_placed("ptg", Fluid::None, None), &mut out));
+        assert!(!out.is_empty());
+        for (key, _) in &out {
+            if key.0 != SHADOW_PASS {
+                assert_eq!(key.0, OBJECT_PASS, "a pipe-to-ground's picture is drawn after the shadows");
+                assert_eq!(key.1, RenderLayer::Floor);
+            }
+        }
     }
 
     #[test]
