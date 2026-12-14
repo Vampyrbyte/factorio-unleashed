@@ -498,7 +498,6 @@ fn hello_fields(m: &mut Value) {
     m["ie"] = json!(1);
     m["ho"] = json!(1);
     m["so"] = json!(1);
-    m["cv"] = json!(1);
 }
 
 #[cfg(test)]
@@ -515,7 +514,7 @@ mod tests {
         assert_eq!(m["ie"], 1);
         assert_eq!(m["ho"], 1);
         assert_eq!(m["so"], 1);
-        assert_eq!(m["cv"], 1);
+        assert!(m.get("cv").is_none());
     }
 
     #[test]
