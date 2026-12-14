@@ -671,7 +671,7 @@ local function inserter_stress_scene(msg, surface)
   local east, south, west, north = defines.direction.east, defines.direction.south, defines.direction.west,
     defines.direction.north
   local W = 44
-  local x0, x1 = cx - W // 2, cx - W // 2 + W - 1
+  local x0, x1 = cx - math.floor(W / 2), cx - math.floor(W / 2) + W - 1
   local y0, y15 = cy - 15, cy + 15
   local area = { { cx - 28, cy - 18 }, { cx + 24, cy + 18 } }
   for _, e in pairs(surface.find_entities_filtered { area = area }) do
