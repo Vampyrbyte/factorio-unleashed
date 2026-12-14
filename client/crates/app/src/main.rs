@@ -12,6 +12,7 @@ mod game;
 mod graphics;
 mod ground;
 mod hand;
+mod hand_trace;
 mod highlight;
 mod input_script;
 mod inserters;
@@ -69,6 +70,7 @@ Usage: unleashed [options]
   --zoom Z                  Start at zoom Z (1 = Factorio's default, 32 pixels per tile)
   --auto-pan PX_PER_SEC     Pan east at a constant speed (for judging smoothness)
   --stats-csv PATH          Write one CSV row per presented frame (timing, camera step) to PATH
+  --hand-trace PATH         Write one CSV row per drawn inserter hand and per hand event to PATH
   --exit-after SECONDS      Quit cleanly that long after the first frame is drawn (for tests)
   --bridge PORT             The bridge's UDP port (Factorio's --enable-lua-udp; default 34200)
   --input-script PATH       Play a script of controls and mouse positions (JSON; for automated play tests)
@@ -101,6 +103,8 @@ struct Options {
     auto_pan_px: f64,
     /// `--stats-csv`: the per-frame log's file.
     stats_csv: Option<std::path::PathBuf>,
+    /// `--hand-trace`: the inserter hand log's file, written by the game (see `hand_trace`).
+    hand_trace: Option<std::path::PathBuf>,
     /// `--exit-after`: quit this many seconds after the first frame.
     exit_after: Option<f64>,
     zoom: f64,
@@ -134,6 +138,7 @@ fn parse_args() -> Result<Options> {
         frame_latency: 2,
         auto_pan_px: 0.0,
         stats_csv: None,
+        hand_trace: None,
         exit_after: None,
         zoom: 1.0,
         bridge_port: unleashed_protocol::DEFAULT_BRIDGE_PORT,
@@ -172,6 +177,10 @@ fn parse_args() -> Result<Options> {
             "--stats-csv" => {
                 let Some(v) = args.next() else { bail!("--stats-csv needs a path") };
                 opts.stats_csv = Some(v.into());
+            }
+            "--hand-trace" => {
+                let Some(v) = args.next() else { bail!("--hand-trace needs a path") };
+                opts.hand_trace = Some(v.into());
             }
             "--exit-after" => {
                 let Some(v) = args.next() else { bail!("--exit-after needs seconds") };
@@ -427,6 +436,9 @@ impl App {
         if !self.opts.offline {
             let graphics = install.map(graphics::Graphics::new);
             let mut game = Game::connect(self.opts.bridge_port, !self.opts.json, graphics)?;
+            if let Some(path) = &self.opts.hand_trace {
+                game.hand_trace = Some(hand_trace::HandTrace::create(path)?);
+            }
             game.daytime = self.opts.daytime;
             game.playing = !self.opts.spectate;
             self.game = Some(game);
