@@ -239,6 +239,9 @@ pub struct EntityGraphics {
     /// `belt_animation_set` other than a transport belt).
     pub belt_under: Option<BeltUnder>,
     pub render_layer: RenderLayer,
+    /// Drawn after shadows even on a ground layer (pipes and pipes-to-ground: the game draws no shadow over
+    /// them, captured 2026-12-14).
+    pub over_shadows: bool,
     /// Trees: the colours their leaves are tinted with, one per tree (`colors`).
     pub colors: Vec<[f32; 4]>,
     /// Resources: the amounts at which the picture changes stage, richest first (`stage_counts`).
@@ -494,6 +497,7 @@ impl EntityGraphics {
                 .unwrap_or_default();
             let parts = type_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
             let under_parts = type_under_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
+            let over_shadows = matches!(kind, "pipe" | "pipe-to-ground");
             let g = Self {
                 source: source.clone(),
                 key,
@@ -503,6 +507,7 @@ impl EntityGraphics {
                 structure_anim,
                 belt_under,
                 render_layer,
+                over_shadows,
                 colors,
                 stage_counts,
                 inserter,
@@ -1262,6 +1267,19 @@ mod tests {
         assert_eq!(arm.extension_speed, 0.035);
         assert_eq!(&*arm.hand_closed.rect.file, "closed.png");
         assert!(arm.hand_closed_shadow.is_some());
+    }
+
+    #[test]
+    fn pipes_are_drawn_over_shadows() {
+        let pic = json!({"filename": "p.png", "width": 32, "height": 32});
+        let ptg = json!({"type": "pipe-to-ground", "name": "p", "picture": pic});
+        let g = EntityGraphics::from_prototype(&ptg).expect("a pipe-to-ground");
+        assert!(g.over_shadows);
+        assert_eq!(g.render_layer, RenderLayer::Floor);
+        let pipe = json!({"type": "pipe", "name": "p", "picture": pic});
+        assert!(EntityGraphics::from_prototype(&pipe).expect("a pipe").over_shadows);
+        let inserter = EntityGraphics::from_prototype(&inserter_proto(true)).expect("an inserter");
+        assert!(!inserter.over_shadows, "an inserter's shadows still darken the ground");
     }
 
     #[test]
