@@ -716,7 +716,7 @@ impl Graphics {
         }
         let (ex, ey) = (e.x as f64 / 256.0, e.y as f64 / 256.0);
         let mut arrows: Vec<(Layer, [f64; 2], u8)> = Vec::new();
-        for c in boxes.conns.iter().filter(|c| !c.underground && !c.hide_info) {
+        for c in boxes.conns.iter().filter(|c| !c.underground && !c.hide_arrow) {
             let (tile, next, d) = fluid::placed(c, [ex, ey], e.dir16, mirror);
             let (layer, turn) = match c.flow {
                 Flow::Input => (db.fluid_arrow.as_ref(), d + 8),
