@@ -9,7 +9,7 @@
 use crate::belts::STEP;
 
 /// What a drag piece is: an entrance, an exit with its entrance in reach, or an exit with none in
-/// reach (`BrokenExit`, built with `force_exit`).
+/// reach (`BrokenExit`, built with `exit` Some(true)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Piece {
     Entrance,
