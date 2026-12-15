@@ -75,7 +75,7 @@ Steps:
    ```lua
    -- (The creep: a pick that leaves the hand resting is checked again on the next collect check.)
    local client = storage.f3d.client
-   if client and client.cv and st.cap > 1 and cnt < st.cap then
+   if client and client.cv and st.cap > 1 and cnt < st.cap and st.mode ~= "to_drop" then
      st.kp, st.kx, st.ky, st.ks = now, px, py, false
      if st.kvx then
        emit(st, CREEP, now, math.floor(st.kvx * 65536 + 0.5), math.floor(st.kvy * 65536 + 0.5), 1, hx, hy, st.pu)
@@ -142,9 +142,10 @@ Steps:
    c. A creep, then back: a new hand, plan `{10: hold(K, 1, C1), 11: hold(K, 1, C2), 16: hold(K, 2, C3),
       17: hold(K, 2, HOME)}`, 30 ticks: kind 8 records c = 2 at start+12 (vx 2048), c = 1 at start+16 (vx
       2048), then c = 2 at start+18 with vx = 0, vy = 0 and hand x = fixed(30.0).
-   The hands: `hand_inserter(29.5, pickup=HOME)` for (a) (it replaces K8), `hand_inserter(27.5, pickup=HOME)`
-   for (b), `hand_inserter(26.5, pickup=HOME)` for (c); the "no creep" test keeps K9 at 28.5. Each new hand is
-   followed by `tick(120); take()` as K8 is now, and (a) is preceded by the `cv` hello as K8 is now.
+   The hands: `hand_inserter(29.5, pickup=HOME)` for (a) (it replaces K8), `hand_inserter(24.5, pickup=HOME)`
+   for (b), `hand_inserter(23.5, pickup=HOME)` for (c); the "no creep" test keeps K9 at 28.5. Each new hand is
+   followed by `tick(120); take()` as K8 is now, and (a) is preceded by the `cv` hello as K8 is now. (b) and (c) come
+   after (a) and before the "no creep without cv" hello (they need `cv`).
    Compare ticks as offsets from `start`, as the other slices do. If the first pick is seen on a different
    tick than planned (check with `sets(msgs, u, 1)`), the test fails with the list printed; don't loosen it.
 
@@ -212,13 +213,12 @@ Steps:
        // A correction: a pick's rest from where the hand is at the tick, creeping or (0, 0) going back.
        // Only while the hand rests after a pick; a swing or other rest in force ignores it.
        let Some(rest) = in_force.filter(|l| l.kind == 1 && l.to == Target::Stay) else { return false };
-       let leg = Leg { start: e.tick, from: e.hand, creep, ..rest };
+       let leg = Leg { start: e.tick, from: e.hand, creep, busy_until: e.tick, ..rest };
        insert_leg(&mut arm.legs, leg);
        return true;
    }
    ```
-   (`..rest` keeps `to: Stay`, `kind: 1`, `side`, `turn`, `held`; `busy_until` is set to `e.tick` explicitly:
-   write `busy_until: e.tick` in the literal too.)
+   (`..rest` keeps `to: Stay`, `kind: 1`, `side`, `turn`, `held`.)
 5. `hand()`: replace the `from` / `target` lines with:
    ```rust
    let creeps = leg.to == Target::Stay && leg.kind == 1 && leg.creep != [0.0, 0.0];
@@ -253,7 +253,8 @@ Steps:
       At 100.0 the hand is [0.3, -1.0]; at 108.0 it is [0.3 + 8.0 * 2048.0 / 65536.0, -1.0] = [0.55, -1.0].
    b. `a_creep_stops_at_the_pickup_tile_edge`: as (a) with velocity 8192 (0.125 a tick): at 110.0 the hand is
       [1.0, -1.0] (clamped at x = 1), and at 200.0 still [1.0, -1.0].
-   c. `a_creep_never_pulls_a_hand_back_into_the_tile`: pick at [1.2, -1.0] with velocity 2048: at 104.0 the
+   c. `a_creep_never_pulls_a_hand_back_into_the_tile`: `with_set_offs()`; pick `event(1, 100, 2, 7, 0, [1.2,
+      -1.0], 0)`, then `event(8, 100, 2048, 0, 1, [1.2, -1.0], 0)`: at 104.0 the
       hand is [1.2, -1.0] (already past the edge, the bound widens to 1.2).
    d. `a_creep_without_its_pick_is_ignored`: `with_set_offs()`, no pick; `apply(5, &event(8, 100, 2048, 0, 1,
       [0.3, -1.0], 0), ..)` returns false.
@@ -271,8 +272,8 @@ Steps:
 
 Out of scope: `apply_at` and the glide, swings, set-offs, the renderer, hand_trace.py.
 
-Acceptance: `cd client && CARGO_TARGET_DIR=target-<worktree> cargo test -p app inserters` and `cargo test -p
-protocol` pass (the crate names: check `client/crates/*/Cargo.toml` `name`; use the names there);
+Acceptance: `cd client && CARGO_TARGET_DIR=target-<worktree> cargo test -p unleashed inserters` and `cargo test -p
+unleashed-protocol` pass;
 `cargo clippy --workspace` adds no warnings in the changed files.
 
 ---
