@@ -24,8 +24,9 @@ const BLEND_MAX: f64 = 3.0;
 /// One `ie` record, in tiles.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Event {
-    /// 1 picked, 2 dropped, 3 status, 4 sync, 5 gone, 6 placed, 7 set off, 8 creep (not asked for
-    /// now, so it is ignored).
+    /// 1 picked, 2 dropped, 3 status, 4 sync, 5 gone, 6 placed, 7 set off, 8 creep (a collecting
+    /// hand that stays out after a pick creeps along its belt: `a`, `b` the velocity in 1/65536 tile
+    /// per tick, `c` 1 with its pick, 2 a correction from `hand` at `tick`).
     pub kind: u8,
     pub tick: u64,
     pub a: i64,
@@ -90,6 +91,9 @@ struct Leg {
     /// The tick a set-off's swing ends (its start for other legs): statuses' stays that start before
     /// it are dropped (`insert_leg`).
     busy_until: u64,
+    /// A pick's rest that creeps along the belt: the hand's velocity (tiles per tick) from `from` at
+    /// `start` (the bridge's kind 8). [0, 0]: no creep, the rest goes back to the pickup.
+    creep: [f64; 2],
 }
 
 /// The legs and recent events of one inserter.
@@ -131,8 +135,11 @@ impl Hands {
             return true;
         }
         // A set-off says which way the hand goes only with 1 (to the drop) or 2 (to the pickup).
-        if !matches!(e.kind, 1..=4 | 7) || (e.kind == 7 && !matches!(e.c, 1 | 2)) {
-            // Placed (6), kind 8 and unknown kinds don't move a hand.
+        if !matches!(e.kind, 1..=4 | 7 | 8)
+            || (e.kind == 7 && !matches!(e.c, 1 | 2))
+            || (e.kind == 8 && !matches!(e.c, 1 | 2))
+        {
+            // Placed (6), a kind 8 with no c and unknown kinds don't move a hand.
             return false;
         }
         let set_offs = self.set_offs || e.kind == 7;
@@ -155,6 +162,27 @@ impl Hands {
         if e.kind == 1 {
             arm.pick_belt = e.belt != 0;
         }
+        if e.kind == 8 {
+            let creep = [e.a as f64 / 65536.0, e.b as f64 / 65536.0];
+            if e.c == 1 {
+                // With its pick (same tick): the pick's rest creeps.
+                if let Some(leg) =
+                    arm.legs.iter_mut().find(|l| l.start == e.tick && l.kind == 1 && l.to == Target::Stay)
+                {
+                    leg.creep = creep;
+                    return true;
+                }
+                return false;
+            }
+            // A correction: a pick's rest from where the hand is at the tick, creeping or (0, 0) going back.
+            // Only while the hand rests after a pick; a swing or other rest in force ignores it.
+            let Some(rest) = in_force.filter(|l| l.kind == 1 && l.to == Target::Stay) else {
+                return false;
+            };
+            let leg = Leg { start: e.tick, from, creep, busy_until: e.tick, ..rest };
+            insert_leg(&mut arm.legs, leg);
+            return true;
+        }
         let leg = match e.kind {
             // With set-offs a pick or drop only fills or empties the hand: it stays until the set-off.
             1 | 2 if set_offs => Leg {
@@ -166,6 +194,7 @@ impl Hands {
                 held: held_now,
                 kind: e.kind,
                 busy_until: e.tick,
+                creep: [0.0, 0.0],
             },
             1 => {
                 // A half turn from a chest sweeps the other side from the last cycle's; from a belt the
@@ -186,6 +215,7 @@ impl Hands {
                     held: held_now,
                     kind: 1,
                     busy_until: e.tick,
+                    creep: [0.0, 0.0],
                 }
             }
             // The hand swings back the way it came (seen in the game, from belts and chests alike).
@@ -205,6 +235,7 @@ impl Hands {
                     held: held_now,
                     kind: 2,
                     busy_until: e.tick,
+                    creep: [0.0, 0.0],
                 }
             }
             // A set-off swings the hand from where it is: to the drop (1, the side a pick from a chest
@@ -232,7 +263,7 @@ impl Hands {
                     let target = if to == Target::Drop { s.drop } else { s.pickup };
                     e.tick.saturating_add(swing_ticks(s, from, target))
                 });
-                Leg { start: e.tick, from, to, side, turn: 0.0, held: held_now, kind: 7, busy_until }
+                Leg { start: e.tick, from, to, side, turn: 0.0, held: held_now, kind: 7, busy_until, creep: [0.0, 0.0] }
             }
             // A probe mid-swing: the side the hand is on. The swing in force keeps its start (its pick
             // or drop tick is exact; the probe's position has the hand's lift in it), turned to that side.
@@ -301,7 +332,17 @@ impl Hands {
                     }
                     None => carried_side,
                 };
-                Leg { start: e.tick, from, to, side, turn: 0.0, held: held_now, kind: e.kind, busy_until: e.tick }
+                Leg {
+                    start: e.tick,
+                    from,
+                    to,
+                    side,
+                    turn: 0.0,
+                    held: held_now,
+                    kind: e.kind,
+                    busy_until: e.tick,
+                    creep: [0.0, 0.0],
+                }
             }
         };
         insert_leg(&mut arm.legs, leg);
@@ -353,10 +394,13 @@ impl Hands {
             Some(leg) => (leg, (t - leg.start as f64).max(0.0)),
             None => (arm.legs.first()?, 0.0),
         };
-        let from = leg.from;
+        let creeps = leg.to == Target::Stay && leg.kind == 1 && leg.creep != [0.0, 0.0];
+        let from = if creeps { rest_point(leg, spec, elapsed) } else { leg.from };
         let target = match leg.to {
             Target::Pickup => spec.pickup,
             Target::Drop => spec.drop,
+            // A creeping rest is where the creep has taken it.
+            Target::Stay if creeps => from,
             // A hand resting after a pick goes back to the pickup, as the game's does (in 2-3 ticks), and
             // waits there for the next pick or the set-off.
             Target::Stay if leg.kind == 1 => spec.pickup,
@@ -444,6 +488,18 @@ fn insert_leg(legs: &mut Vec<Leg>, leg: Leg) {
     while legs.len() > MAX_LEGS {
         legs.remove(0);
     }
+}
+
+/// Where a creeping rest has the hand `elapsed` ticks after its start: from `leg.from` at `leg.creep`,
+/// each axis held inside the pickup tile, widened to take in `from` (a hand already past an edge isn't
+/// pulled back).
+fn rest_point(leg: &Leg, spec: &ArmSpec, elapsed: f64) -> [f64; 2] {
+    let axis = |i: usize| {
+        let p = leg.from[i] + leg.creep[i] * elapsed;
+        let lo = spec.pickup[i].floor();
+        p.clamp(lo.min(leg.from[i]), (lo + 1.0).max(leg.from[i]))
+    };
+    [axis(0), axis(1)]
 }
 
 /// Which side of the line from the pickup through the drop point `p` is: +1, -1, or 0 on it.
@@ -1082,12 +1138,72 @@ mod tests {
     }
 
     #[test]
-    fn a_kind_8_event_is_ignored() {
+    fn a_creep_with_its_pick_moves_the_rest_along_the_belt() {
         let mut hands = with_set_offs();
         hands.apply(5, &event(1, 100, 2, 7, 0, [0.3, -1.0], 0), Some(&SPEC));
-        let before = hands.hand(5, &SPEC, 102.0).unwrap().pos;
-        assert!(!hands.apply(5, &event(8, 100, 2621, 0, 4, [0.3, -1.0], 0), Some(&SPEC)));
-        assert_near(hands.hand(5, &SPEC, 102.0).unwrap().pos, before);
+        assert!(hands.apply(5, &event(8, 100, 2048, 0, 1, [0.3, -1.0], 0), Some(&SPEC)));
+        assert_near(hands.hand(5, &SPEC, 100.0).unwrap().pos, [0.3, -1.0]);
+        assert_near(hands.hand(5, &SPEC, 108.0).unwrap().pos, [0.3 + 8.0 * 2048.0 / 65536.0, -1.0]);
+    }
+
+    #[test]
+    fn a_creep_stops_at_the_pickup_tile_edge() {
+        let mut hands = with_set_offs();
+        hands.apply(5, &event(1, 100, 2, 7, 0, [0.3, -1.0], 0), Some(&SPEC));
+        hands.apply(5, &event(8, 100, 8192, 0, 1, [0.3, -1.0], 0), Some(&SPEC));
+        assert_near(hands.hand(5, &SPEC, 110.0).unwrap().pos, [1.0, -1.0]);
+        assert_near(hands.hand(5, &SPEC, 200.0).unwrap().pos, [1.0, -1.0]);
+    }
+
+    #[test]
+    fn a_creep_never_pulls_a_hand_back_into_the_tile() {
+        let mut hands = with_set_offs();
+        hands.apply(5, &event(1, 100, 2, 7, 0, [1.2, -1.0], 0), Some(&SPEC));
+        hands.apply(5, &event(8, 100, 2048, 0, 1, [1.2, -1.0], 0), Some(&SPEC));
+        assert_near(hands.hand(5, &SPEC, 104.0).unwrap().pos, [1.2, -1.0]);
+    }
+
+    #[test]
+    fn a_creep_without_its_pick_is_ignored() {
+        let mut hands = with_set_offs();
+        assert!(!hands.apply(5, &event(8, 100, 2048, 0, 1, [0.3, -1.0], 0), Some(&SPEC)));
+    }
+
+    #[test]
+    fn a_correction_starts_a_creep_from_where_the_hand_is() {
+        let mut hands = with_set_offs();
+        hands.apply(5, &event(1, 100, 2, 7, 0, [0.3, -1.0], 0), Some(&SPEC));
+        assert!(hands.apply(5, &event(8, 102, 2048, 0, 2, [0.31, -1.0], 0), Some(&SPEC)));
+        assert_near(hands.hand(5, &SPEC, 102.0).unwrap().pos, [0.31, -1.0]);
+        assert_near(hands.hand(5, &SPEC, 110.0).unwrap().pos, [0.31 + 0.25, -1.0]);
+        assert_eq!(hands.hand(5, &SPEC, 110.0).unwrap().held, Some((7, 2)));
+    }
+
+    #[test]
+    fn a_correction_with_no_velocity_goes_back_to_the_pickup() {
+        let mut hands = with_set_offs();
+        hands.apply(5, &event(1, 100, 2, 7, 0, [0.3, -1.0], 0), Some(&SPEC));
+        hands.apply(5, &event(8, 100, 2048, 0, 1, [0.3, -1.0], 0), Some(&SPEC));
+        assert!(hands.apply(5, &event(8, 102, 0, 0, 2, [0.35, -1.0], 0), Some(&SPEC)));
+        assert_near(hands.hand(5, &SPEC, 102.0).unwrap().pos, [0.35, -1.0]);
+        assert_near(hands.hand(5, &SPEC, 150.0).unwrap().pos, [0.0, -1.0]);
+    }
+
+    #[test]
+    fn a_correction_during_a_swing_is_ignored() {
+        let mut hands = with_set_offs();
+        hands.apply(5, &event(1, 100, 2, 7, 0, [0.3, -1.0], 0), Some(&SPEC));
+        hands.apply(5, &event(7, 104, 2, 7, 1, [0.3, -1.0], 0), Some(&SPEC));
+        let before = hands.hand(5, &SPEC, 106.0).unwrap().pos;
+        assert!(!hands.apply(5, &event(8, 106, 2048, 0, 2, [0.5, -0.5], 0), Some(&SPEC)));
+        assert_near(hands.hand(5, &SPEC, 106.0).unwrap().pos, before);
+    }
+
+    #[test]
+    fn a_kind_8_with_no_c_is_ignored() {
+        let mut hands = with_set_offs();
+        hands.apply(5, &event(1, 100, 2, 7, 0, [0.3, -1.0], 0), Some(&SPEC));
+        assert!(!hands.apply(5, &event(8, 100, 2048, 0, 4, [0.3, -1.0], 0), Some(&SPEC)));
     }
 
     /// A hand resting at `IN_TILE` after a status at the pick's tick (a status while resting rests
