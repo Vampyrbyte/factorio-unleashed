@@ -167,6 +167,10 @@ pub struct Game {
     pub hand: Hand,
     /// The hand's item and its inventory count when `hand_ran_out` last looked.
     hand_seen: Option<(String, u32)>,
+    /// The underground belt entrance last built from the hand: (entity name, tile, dir 0..3). A held
+    /// underground pairs only with it (the game ignores entrances already on the map). Cleared when an
+    /// exit is built.
+    pub last_entrance: Option<(String, [i64; 2], u8)>,
     /// The preview to draw this frame (set by main.rs, drawn by `scene`).
     pub preview: Option<Preview>,
     /// The blocking prototypes' collision boxes by id, and the (prototype count, database loaded) they
@@ -245,6 +249,7 @@ impl Game {
             hovered: None,
             hand: Hand::default(),
             hand_seen: None,
+            last_entrance: None,
             preview: None,
             blocking: HashMap::new(),
             blocking_for: 0,
@@ -684,8 +689,9 @@ impl Game {
 
     /// The partner an underground belt or pipe-to-ground would pair with at `pos` facing `dir` (16-way),
     /// found among the undergrounds of its name on the chunks in reach, real or ghost (see
-    /// `underground_hand`). None for other kinds, or when there is none. Pipes use their fluid box's
-    /// underground reach.
+    /// `underground_hand`). Belts pair only with `last_entrance` (it must still be on the map, real or
+    /// ghost, as `belt_partner` finds it); pipes pair with any partner facing back. None for other kinds,
+    /// or when there is none. Pipes use their fluid box's underground reach.
     fn underground_pair(&self, entity: &str, proto: &BuildProto, pos: [f64; 2], dir: u8) -> Option<u32> {
         if !matches!(proto.kind.as_str(), "underground-belt" | "pipe-to-ground") {
             return None;
@@ -700,7 +706,13 @@ impl Game {
         let found = undergrounds_in(&self.world.chunks, &ids, lo, hi);
         let facing = dir4(dir);
         match proto.kind.as_str() {
-            "underground-belt" => underground_hand::belt_partner(tile, facing, max, |t| found.get(&t).copied()),
+            "underground-belt" => underground_hand::just_placed_partner(
+                underground_hand::belt_partner(tile, facing, max, |t| found.get(&t).copied()),
+                entity,
+                tile,
+                facing,
+                self.last_entrance.as_ref(),
+            ),
             _ => underground_hand::pipe_partner(tile, facing, max, |t| found.get(&t).map(|f| f.1)),
         }
     }
@@ -814,7 +826,7 @@ impl Game {
             mirror: false,
             slot: if ghost { None } else { held_slot(&self.world.main_slots, item) },
             replace_exit: None,
-            force_exit: false,
+            exit: None,
             take_belt: false,
         }
     }
@@ -1867,8 +1879,8 @@ impl Game {
                 let preview_start = self.sorted.len();
                 let x = (p.pos[0] * FIXED_ONE).round() as i64;
                 let y = (p.pos[1] * FIXED_ONE).round() as i64;
-                // The preview's kind from the build data. An underground belt that would pair with one
-                // behind it shows as its exit; otherwise it shows an entrance.
+                // The preview's kind from the build data. An underground belt that would pair with the
+                // entrance just built shows as its exit; otherwise it shows an entrance.
                 let kind = g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).map(|b| b.kind.clone());
                 let kind = kind.unwrap_or_default();
                 let exit = kind == "underground-belt" && p.pair.is_some();
@@ -2142,7 +2154,7 @@ fn build_json_of(p: &Preview, hand: &Hand, flippable: bool, slots: &[Slot], supe
         mirror: hand.mirror && flippable,
         slot: if p.ghost { None } else { held_slot(slots, &p.item) },
         replace_exit: None,
-        force_exit: false,
+        exit: None,
         take_belt: false,
     }
 }
@@ -2858,7 +2870,7 @@ mod tests {
         let slots = [None, Some(("transport-belt".to_string(), 9))];
         let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, false);
-        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, force_exit, take_belt } =
+        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt } =
             build_json_of(&p, &hand, false, &slots, false)
         else {
             panic!("not a build");
@@ -2868,7 +2880,7 @@ mod tests {
             ("transport-belt", 896, -128, 4, false, false, false, Some(2))
         );
         assert_eq!(replace_exit, None);
-        assert!(!force_exit);
+        assert!(exit.is_none());
         assert!(!take_belt);
     }
 

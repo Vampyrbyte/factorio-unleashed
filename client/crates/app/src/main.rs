@@ -957,6 +957,13 @@ fn turn_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     }
 }
 
+/// Sets a `Command::Build`'s `exit` to Some(`exit`); other commands are left alone.
+fn set_exit(command: &mut Command, exit: bool) {
+    if let Command::Build { exit: e, .. } = command {
+        *e = Some(exit);
+    }
+}
+
 /// Builds with the hand while a build key is held: at once for a press, else as a drag moves on to a
 /// spot it doesn't overlap, and only where the preview is buildable. Power poles are placed at their
 /// wire reach instead, not on every spot (see `pole_drag.rs`). Underground belts are placed in pairs
@@ -1009,7 +1016,14 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
         let can = start_due(p.verdict, p.ghost);
         let start = UndergroundDrag::start(tile, dir, max, &p.entity, p.pair.is_some());
         if pressed {
-            game.send(game.build_command(p, super_forced));
+            // The build says which end it is: an exit when it pairs with the entrance just placed.
+            let exit = p.pair.is_some();
+            let mut command = game.build_command(p, super_forced);
+            set_exit(&mut command, exit);
+            game.send(command);
+            if can {
+                underground_hand::note_built(&mut game.last_entrance, &p.entity, tile, dir, exit);
+            }
             c.under_drag = can.then_some(start);
         } else if let Some(drag) = c.under_drag.as_mut() {
             let ghost = p.ghost;
@@ -1019,14 +1033,18 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
             });
             for (t, piece) in pieces {
                 let at = Preview { pos: [t[0] as f64 + 0.5, t[1] as f64 + 0.5], ..p.clone() };
+                let exit = piece != Piece::Entrance;
                 let mut command = game.build_command(&at, super_forced);
-                if let Command::Build { force_exit, .. } = &mut command {
-                    *force_exit = piece == Piece::BrokenExit;
-                }
+                set_exit(&mut command, exit);
                 game.send(command);
+                underground_hand::note_built(&mut game.last_entrance, &p.entity, t, dir, exit);
             }
         } else if can {
-            game.send(game.build_command(p, super_forced));
+            let exit = p.pair.is_some();
+            let mut command = game.build_command(p, super_forced);
+            set_exit(&mut command, exit);
+            game.send(command);
+            underground_hand::note_built(&mut game.last_entrance, &p.entity, tile, dir, exit);
             c.under_drag = Some(start);
         }
         return;

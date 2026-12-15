@@ -1,23 +1,49 @@
-//! Which underground the hand's one would pair with: an underground belt's exit for an entrance behind
-//! it, and a pipe-to-ground's partner facing back at it. The bridge pairs them the same way (its
+//! Which underground the hand's one would pair with. An underground belt pairs only with the entrance
+//! just built from the hand (`Game::last_entrance`): the game ignores entrances already on the map, and
+//! the build tells the bridge which end it is (`ex`). Pipes are unchanged: a pipe-to-ground's partner
+//! is a pipe-to-ground facing back at it, and the bridge pairs them the same way (its
 //! `underground_type`), so the preview can show the gap the game would show.
 
 use crate::belts::STEP;
 
+/// The tile `k` tiles behind `tile` against `dir` (0 north .. 3 west).
+pub fn behind(tile: [i64; 2], dir: u8, k: u32) -> [i64; 2] {
+    let (sx, sy) = STEP[dir as usize % 4];
+    [tile[0] - k as i64 * sx, tile[1] - k as i64 * sy]
+}
+
 /// Belts: looking back from `tile` against `dir` (0 north .. 3 west) up to `max` tiles, the nearest
 /// underground of the hand's name facing `dir` (`at` gives (is exit, dir 0..3) of one on a tile).
-/// Some(distance) when it is an entrance (the preview is its exit); None otherwise.
+/// Some(distance) when it is an entrance; None otherwise.
 pub fn belt_partner(tile: [i64; 2], dir: u8, max: u32, at: impl Fn([i64; 2]) -> Option<(bool, u8)>) -> Option<u32> {
-    let (sx, sy) = STEP[dir as usize % 4];
-    for k in 1..=max as i64 {
-        let here = [tile[0] - k * sx, tile[1] - k * sy];
+    for k in 1..=max {
+        let here = behind(tile, dir, k);
         if let Some((exit, d)) = at(here)
             && d == dir % 4
         {
-            return (!exit).then_some(k as u32);
+            return (!exit).then_some(k);
         }
     }
     None
+}
+
+/// `k` (a `belt_partner` distance) when the partner it points at is `last`, the entrance just built
+/// from the hand: same entity name, on the tile `k` behind `tile`, facing `dir`. None otherwise.
+pub fn just_placed_partner(
+    k: Option<u32>,
+    entity: &str,
+    tile: [i64; 2],
+    dir: u8,
+    last: Option<&(String, [i64; 2], u8)>,
+) -> Option<u32> {
+    let k = k?;
+    let (name, at, d) = last?;
+    (name == entity && *at == behind(tile, dir, k) && *d == dir % 4).then_some(k)
+}
+
+/// Notes an underground belt built from the hand: an entrance becomes `last`, an exit clears it.
+pub fn note_built(last: &mut Option<(String, [i64; 2], u8)>, entity: &str, tile: [i64; 2], dir: u8, exit: bool) {
+    *last = (!exit).then(|| (entity.to_string(), tile, dir % 4));
 }
 
 /// Pipes: looking from `tile` towards dir + 2 (its underground side) up to `max` tiles, the nearest
@@ -77,6 +103,40 @@ mod tests {
         // 6 tiles back, with a max of 5.
         let at = belts(&[([4, 0], false, 1)]);
         assert_eq!(belt_partner([10, 0], 1, 5, at), None);
+    }
+
+    #[test]
+    fn behind_steps_k_tiles_against_the_direction() {
+        assert_eq!(behind([2, -1], 1, 3), [-1, -1]);
+        assert_eq!(behind([0, 0], 0, 2), [0, 2]);
+        assert_eq!(behind([0, 0], 3, 1), [1, 0]);
+    }
+
+    #[test]
+    fn only_the_entrance_just_placed_pairs() {
+        let last = ("ub".to_string(), [-1, -1], 1);
+        assert_eq!(just_placed_partner(Some(3), "ub", [2, -1], 1, Some(&last)), Some(3));
+        // An entrance already on the map is ignored.
+        assert_eq!(just_placed_partner(Some(3), "ub", [2, -1], 1, None), None);
+        // Another entrance, nearer, is not the one just placed.
+        assert_eq!(just_placed_partner(Some(2), "ub", [2, -1], 1, Some(&last)), None);
+        // Another kind of underground.
+        assert_eq!(just_placed_partner(Some(3), "fast-ub", [2, -1], 1, Some(&last)), None);
+        assert_eq!(just_placed_partner(None, "ub", [2, -1], 1, Some(&last)), None);
+        // The entrance faces another way.
+        let other = ("ub".to_string(), [-1, -1], 3);
+        assert_eq!(just_placed_partner(Some(3), "ub", [2, -1], 1, Some(&other)), None);
+    }
+
+    #[test]
+    fn note_built_keeps_only_the_last_entrance() {
+        let mut last = None;
+        note_built(&mut last, "ub", [4, 0], 1, false);
+        assert_eq!(last, Some(("ub".to_string(), [4, 0], 1)));
+        note_built(&mut last, "ub", [8, 0], 1, true);
+        assert_eq!(last, None);
+        note_built(&mut last, "ub", [4, 0], 5, false);
+        assert_eq!(last, Some(("ub".to_string(), [4, 0], 1)));
     }
 
     #[test]
