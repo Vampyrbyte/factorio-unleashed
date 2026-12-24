@@ -848,7 +848,9 @@ pub fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
 
 /// A sheet (SpriteSheet in Sprite4Way, SpriteVariations or AnimationVariations): with
 /// `variation_count`, rows are variations and columns frames (or variations along the line when
-/// there's one frame); without, its frames are the four directions.
+/// there's one frame); without, its frames are the four directions. A sheet with two frames has
+/// one for north and south and one for east and west, as a storage tank's does; one frame is
+/// the same picture for every direction.
 fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
     if v.get("layers").is_some() {
         return resolve(v, sel, out);
@@ -871,7 +873,7 @@ fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
         }
         _ => {
             let dirs = num(v, "frames").unwrap_or(4.0) as u32;
-            LeafPick::Index(if dirs >= 4 { dir4(sel.dir16) } else { 0 })
+            LeafPick::Index(dir4(sel.dir16) % dirs.max(1))
         }
     };
     resolve_leaf(v, pick, out)
@@ -1792,5 +1794,33 @@ mod tests {
         let mut other = proto;
         other["type"] = json!("container");
         assert!(EntityGraphics::from_prototype(&other).expect("a container").window.is_none());
+    }
+
+    /// The x of each direction's picture (north, east, south, west, then north again) in a sheet of
+    /// `frames` pictures, side by side.
+    fn sheet_xs(frames: u32) -> Vec<u32> {
+        let v = json!({"sheets": [{"filename": "t.png", "width": 10, "height": 10, "frames": frames}]});
+        [0u8, 4, 8, 12]
+            .iter()
+            .map(|&dir16| {
+                let out = resolve_all(&v, Selector { dir16, ..Default::default() });
+                out[0].rect.x
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_two_frame_sheet_has_one_picture_for_north_south_and_one_for_east_west() {
+        assert_eq!(sheet_xs(2), vec![0, 10, 0, 10]);
+    }
+
+    #[test]
+    fn a_four_frame_sheet_has_a_picture_per_direction() {
+        assert_eq!(sheet_xs(4), vec![0, 10, 20, 30]);
+    }
+
+    #[test]
+    fn a_one_frame_sheet_is_the_same_picture_in_every_direction() {
+        assert_eq!(sheet_xs(1), vec![0, 0, 0, 0]);
     }
 }
