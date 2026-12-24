@@ -210,3 +210,29 @@ Acceptance (`smoke.rs` tests):
     without the 150 more, after leaving out the visitors' puffs (tell them apart by x: the visitors' `at` is 1000 tiles east; no wind). Both
     draws are over the cap here, so compare the kept puffs (`source`, `born`) of the first 150 instead of what is drawn.
 - fmt, clippy with no warnings, `cargo test --workspace`.
+
+---
+
+## SP4 (client): off-screen smoke doesn't thin the plumes on screen (fixes to SP3's review)
+
+Measured in SP3's review: puffs of engines out of view counted against the draw (90 to 90 engines: 75 of about 159 puffs drawn each);
+5 % of all puffs blinked as the count crossed `MAX_PUFFS`; and after a much bigger crowd, plumes at the end of the list went undrawn.
+
+File: `client/crates/app/src/smoke.rs`.
+
+Steps:
+1. `advance_to`: absent emitters' puffs go when `keep < 1.0` or when their number plus the expected total is over `0.95 * MAX_PUFFS`
+   (not `MAX_KEPT`). An engine coming back is filled in with the same puffs, so nothing is lost; say so in the comment.
+2. `Puff` gets `show: f64`, `r(9)` in `spawn`: the draw number, its own, so it is spread evenly whatever `keep` was at its birth.
+3. `puffs`: skip a puff when `p.show >= (0.95 * MAX_PUFFS as f64 / n as f64).min(1.0)`, with `n` the kept count. The stop at `MAX_PUFFS` stays.
+4. The `Smoke::keep` field goes, and the `smoke.keep = 1.0` lines in the tests; the hand-made puffs take `show: 0.0`.
+
+Acceptance:
+- Existing tests keep their numbers.
+- New, on what is drawn (count per emitter by its own x; no wind, no deviation; rate 0.3125, `duration` 600):
+  - 90 emitters at 1000, 90 others at 1001: at least 140 drawn for each new one;
+  - 80 emitters at 1000 to 1010 with 40 more at 1005 only: at 1010 at least 140 drawn for each of the 80;
+  - 103 emitters on every tick from 1000 to 1200: from one tick to the next at most 60 puffs older than one tick appear or go by the draw rule
+    (compare the sets of (source, born) that pass it, among the puffs kept on both ticks);
+  - 2000 emitters at 1000, then the first 400 of them at 1001: at least 10 drawn for each.
+- fmt, clippy with no warnings, `cargo test --workspace`.
