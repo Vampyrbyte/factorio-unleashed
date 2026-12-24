@@ -9,10 +9,14 @@ case takes the client's offscreen render and the game's screenshot of the view a
 (diff.py). Starting Factorio is most of a single capture's time, so one session for all of them keeps
 a run short.
 
-Each score is checked against baseline.json: a case regresses when a metric is worse than its
+Each score is checked against a baseline: a case regresses when a metric is worse than its
 baseline by more than the tolerance (the file's default, or the case's own). Regressions and failed
 cases make the exit status 1; a case clearly better than its baseline is pointed out, since the
 baseline should then follow it (--update-baseline writes this run's scores for the cases run).
+
+There are two baselines: baseline.json for a client on a GPU, and baseline-software.json for one on
+software Vulkan (llvmpipe, SwiftShader), which the client's log names. The two renderers differ a
+little in filtering and rounding, so scores only compare on the same kind. --baseline overrides both.
 
 Images stay out of the repository (they're the game's pictures): each run goes to
 ~/.cache/factorio-unleashed/harness/<time>/, with per-case folders (game.png, ours.png, diff.png,
@@ -23,7 +27,6 @@ newest run. Only one capture run at a time: they share the instance, its port an
 import argparse
 import json
 import math
-import shutil
 import sys
 import time
 from html import escape
@@ -44,17 +47,43 @@ METRICS = [  # name, label, True if higher is better
 ]
 DEFAULT_TOLERANCE = {"mae": 0.5, "over8": 1.0, "over32": 0.5, "psnr": 0.5}
 CROP = 384  # the report's crop of a large view, pixels
+SOFTWARE_RENDERERS = ("llvmpipe", "swiftshader")  # names of software Vulkan drivers, lower case
 
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     capture.add_session_args(ap, client_default=capture.REPO / "client" / "target" / "release" / "unleashed")
     ap.add_argument("--cases", type=Path, default=TOOLS / "cases.json")
-    ap.add_argument("--baseline", type=Path, default=TOOLS / "baseline.json")
+    ap.add_argument("--baseline", type=Path, default=None,
+                    help="(default: baseline.json, or baseline-software.json when the client renders in software)")
     ap.add_argument("--only", nargs="+", metavar="NAME", help="run only these cases")
     ap.add_argument("--update-baseline", action="store_true", help="write this run's scores as the baseline")
     ap.add_argument("--out", type=Path, help="run folder (default ~/.cache/factorio-unleashed/harness/<time>)")
     return ap.parse_args()
+
+
+def client_renderer(log):
+    """The renderer's name from the `offscreen GPU: NAME` line of a client log, or None."""
+    for line in log.splitlines():
+        if "offscreen GPU: " in line:
+            return line.split("offscreen GPU: ", 1)[1].strip()
+    return None
+
+
+def is_software(renderer):
+    """Whether a renderer name is a software Vulkan driver (None: unknown, so not)."""
+    return renderer is not None and any(s in renderer.lower() for s in SOFTWARE_RENDERERS)
+
+
+def session_renderer(run, cases):
+    """The first renderer named in the client logs of the cases that ran, in case order; None if there is none."""
+    for case in cases:
+        path = run / case["name"] / "client.log"
+        if path.exists():
+            renderer = client_renderer(path.read_text())
+            if renderer is not None:
+                return renderer
+    return None
 
 
 def run_case(args, case, out):
@@ -62,11 +91,8 @@ def run_case(args, case, out):
     out.mkdir(parents=True, exist_ok=True)
     at, zoom, size = case["at"], float(case.get("zoom", 1)), case.get("size", "1024x1024")
     try:
-        hand = case.get("hand")
-        capture.run_client(args, out / "ours.png", at, zoom, size, hand=hand, cursor=case.get("cursor"))
-        shot, tick = capture.take_screenshot(args, case["name"], at, zoom, size, int(case.get("water_tick", 0)),
-                                             hand=hand)
-        shutil.copyfile(shot, out / "game.png")
+        tick = capture.capture_pair(args, out, case["name"], at, zoom, size, int(case.get("water_tick", 0)),
+                                    hand=case.get("hand"), cursor=case.get("cursor"))
         scores = diff.score(out / "game.png", out / "ours.png", out)
     except (SystemExit, ValueError, OSError) as e:  # capture.py's failures exit; carry on with the rest
         return {"error": str(e)[-2000:]}
@@ -142,7 +168,7 @@ def summary(cases, results, baseline):
     return "\n".join(lines)
 
 
-def write_report(run, cases, results, baseline, took):
+def write_report(run, cases, results, baseline, took, renderer, baseline_name):
     rows, sections = [], []
     for case in cases:
         name = case["name"]
@@ -173,7 +199,8 @@ tr.regressed td, tr.fail td {{ background: #fdd; }} tr.better td {{ background: 
 img {{ max-width: 100%; image-rendering: pixelated; }}
 </style></head><body>
 <h1>Scene harness</h1>
-<p>{time.strftime('%Y-%m-%d %H:%M')}, {took:.0f} s. Scores with the baseline beneath.</p>
+<p>{time.strftime('%Y-%m-%d %H:%M')}, {took:.0f} s. renderer: {escape(renderer)}; baseline: {escape(baseline_name)}.
+Scores with the baseline beneath.</p>
 <table><tr><th>case</th><th>status</th>{head}</tr>{''.join(rows)}</table>
 {''.join(sections)}
 </body></html>
@@ -197,10 +224,6 @@ def main():
     cases = [c for c in spec["cases"] if "play" not in c and (not args.only or c["name"] in args.only)]
     if args.only and len(cases) != len(set(args.only)):
         sys.exit(f"unknown case in {args.only}; the cases are {[c['name'] for c in spec['cases']]}")
-    baseline = json.loads(args.baseline.read_text()) if args.baseline.exists() else {}
-    baseline.setdefault("tolerance", DEFAULT_TOLERANCE)
-    baseline.setdefault("cases", {})
-
     root = capture.CACHE / "harness"
     run = args.out or root / time.strftime("%Y%m%d-%H%M%S")
     run.mkdir(parents=True, exist_ok=True)
@@ -210,16 +233,35 @@ def main():
         # All the scenes, whichever cases run, so the world is the same for a case either way.
         for scene in spec.get("scenes", []):
             capture.paint_scene(args, scene["name"], scene["at"])
+        # The client draws the surface's time of day, and the screenshots are taken at noon: a long session would
+        # run into dusk, so the surface is frozen at noon for all of them.
+        capture.set_daytime(args, 0)
         for case in cases:
             capture.log(f"case {case['name']}")
             results[case["name"]] = {"scores": run_case(args, case, run / case["name"])}
     took = time.time() - started
 
+    renderer = session_renderer(run, cases)
+    if args.baseline is not None:
+        baseline_path = args.baseline
+    elif is_software(renderer):
+        baseline_path = TOOLS / "baseline-software.json"
+    else:
+        baseline_path = TOOLS / "baseline.json"
+    if renderer is None:
+        renderer = "unknown"
+    baseline = json.loads(baseline_path.read_text()) if baseline_path.exists() else {}
+    baseline.setdefault("_doc", "Expected scores per case in cases.json "
+                                "(harness.py; --update-baseline rewrites the scores).")
+    baseline.setdefault("tolerance", DEFAULT_TOLERANCE)
+    baseline.setdefault("cases", {})
+
     for case in cases:
         r = results[case["name"]]
         r["status"], r["why"] = judge(r["scores"], baseline["cases"].get(case["name"]), baseline["tolerance"])
-    (run / "results.json").write_text(json.dumps({"cases": cases, "results": results, "seconds": took}, indent=1))
-    write_report(run, cases, results, baseline, took)
+    (run / "results.json").write_text(json.dumps({"cases": cases, "results": results, "seconds": took,
+                                                  "renderer": renderer}, indent=1))
+    write_report(run, cases, results, baseline, took, renderer, baseline_path.name)
     if not args.out:
         latest = root / "latest"
         if latest.is_symlink() or latest.exists():
@@ -227,11 +269,12 @@ def main():
         latest.symlink_to(run.name)
 
     print("\n" + summary(cases, results, baseline) + "\n")
+    print(f"renderer: {renderer}; baseline: {baseline_path.name}")
     print(f"{len(cases)} cases in {took:.0f} s; report: {run / 'report.html'}")
     statuses = [r["status"] for r in results.values()]
     if args.update_baseline:
-        update_baseline(args.baseline, baseline, results)
-        print(f"baseline updated: {args.baseline}")
+        update_baseline(baseline_path, baseline, results)
+        print(f"baseline updated: {baseline_path}")
     elif "better" in statuses:
         print("some cases beat their baseline: --update-baseline to keep them there")
     sys.exit(1 if ("fail" in statuses or ("regressed" in statuses and not args.update_baseline)) else 0)

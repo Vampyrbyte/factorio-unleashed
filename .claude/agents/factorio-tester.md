@@ -40,7 +40,10 @@ If something needs fixing, describe it and leave the fix to the caller.
 
 - **Harness, the usual check:** `tools/capture/harness.py [--only NAME ...]`
   - Runs every case in `tools/capture/cases.json` in one session and scores each against
-    `tools/capture/baseline.json`. Exits 1 on a regression or a failed case.
+    `tools/capture/baseline.json`, or `baseline-software.json` when the client renders in software
+    (llvmpipe). Exits 1 on a regression or a failed case.
+  - The surface is frozen at noon and both pictures are of the same tick, so belts, items and arms should be
+    in phase: one that isn't is a finding, not noise.
   - Output goes to `~/.cache/factorio-unleashed/harness/<time>/` (`latest` links the newest
     run): `results.json`, `report.html`, and per case `game.png`, `ours.png`, `diff.png`
     (heatmap), `compare.png` (side by side) and `crop.png`.
