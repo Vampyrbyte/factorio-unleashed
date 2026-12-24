@@ -66,6 +66,8 @@ struct Puff {
     born: u64,
     /// A random number in [0, 1): the puff is kept while the share kept is above it (see `share_kept`).
     share: f64,
+    /// A random number in [0, 1): the puff is drawn while it is below the draw share (see `puffs`).
+    show: f64,
     /// Where it was puffed out, tiles.
     at: [f64; 2],
     /// Its height when it was puffed out, tiles.
@@ -152,8 +154,6 @@ pub struct Smoke {
     puffs: Vec<Puff>,
     /// The emitters given last time that have a look (on or off).
     seen: HashSet<u64>,
-    /// The share kept at the last `advance_to` (0 until then).
-    keep: f64,
     tick: Option<u64>,
     /// The current emitters' ids, sorted. Kept here to reuse its memory each tick.
     ids: Vec<u64>,
@@ -186,14 +186,14 @@ impl Smoke {
         self.ids.sort_unstable();
         let expected_total = expected(emitters, looks);
         let keep = share_kept(expected_total);
-        self.keep = keep;
 
         // Puffs that are gone, or cut by the share kept.
         self.puffs.retain(|p| p.share < keep && p.age(tick) < p.duration as u64);
-        // Puffs of emitters out of view or gone make room for the emitters in view, once the cap is near.
+        // Puffs of emitters out of view or gone make room for the emitters in view, once the draw is near
+        // its cap. An engine coming back is filled in with the same puffs, so nothing is lost.
         let ids = &self.ids;
         let absent = self.puffs.iter().filter(|p| ids.binary_search(&p.source).is_err()).count();
-        if keep < 1.0 || absent as f64 + expected_total > 0.95 * MAX_KEPT as f64 {
+        if keep < 1.0 || absent as f64 + expected_total > 0.95 * MAX_PUFFS as f64 {
             self.puffs.retain(|p| ids.binary_search(&p.source).is_ok());
         }
 
@@ -240,6 +240,7 @@ impl Smoke {
             let base = k * 16;
             let r = |i: u64| random(e.id, n, base + i);
             let share = r(8);
+            let show = r(9);
             let duration = ((look.duration as f64) * (1.0 - LIFE_SPREAD * r(7))).round().max(1.0) as u32;
             if share >= keep || now.saturating_sub(n) >= duration as u64 {
                 continue;
@@ -258,6 +259,7 @@ impl Smoke {
                 source: e.id,
                 born: n,
                 share,
+                show,
                 at,
                 height: e.height,
                 vz,
@@ -275,11 +277,10 @@ impl Smoke {
         let Some(tick) = self.tick else {
             return;
         };
-        let n = self.puffs.len() as f64;
-        let shown = if n <= MAX_PUFFS as f64 { self.keep } else { self.keep * 0.95 * MAX_PUFFS as f64 / n };
+        let shown = (0.95 * MAX_PUFFS as f64 / self.puffs.len() as f64).min(1.0);
         let start = out.len();
         for p in &self.puffs {
-            if p.share >= shown || out.len() - start >= MAX_PUFFS {
+            if p.show >= shown || out.len() - start >= MAX_PUFFS {
                 continue;
             }
             let Some(look) = looks.get(&*p.smoke) else {
@@ -978,6 +979,121 @@ mod tests {
         assert!(!alone.is_empty());
         assert_eq!(alone, kept(true));
     }
+
+    /// An engine of rate 0.3125 with a 600-tick life, at x = `id` (so the draw counts per engine by x).
+    fn engine(id: u64) -> Emitter {
+        Emitter { at: [id as f64, 0.0], ..emitter(id, 0.3125) }
+    }
+
+    fn long_looks() -> HashMap<String, SmokeLook> {
+        HashMap::from([("s".to_string(), SmokeLook { duration: 600, ..look() })])
+    }
+
+    /// The puffs drawn at `smoke`'s tick, by the x they are drawn at (each engine has its own x).
+    fn drawn_per_x(smoke: &Smoke, looks: &HashMap<String, SmokeLook>) -> HashMap<i64, usize> {
+        let mut out = Vec::new();
+        smoke.puffs(1.0, looks, &mut out);
+        let mut counts = HashMap::new();
+        for p in &out {
+            *counts.entry(p.pos[0].round() as i64).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// The (source, born) of the puffs in the air, and of those the draw rule passes (as `puffs` decides).
+    struct Shares {
+        kept: HashSet<(u64, u64)>,
+        pass: HashSet<(u64, u64)>,
+    }
+
+    fn shares(smoke: &Smoke) -> Shares {
+        let shown = (0.95 * MAX_PUFFS as f64 / smoke.puffs.len() as f64).min(1.0);
+        let mut kept = HashSet::new();
+        let mut pass = HashSet::new();
+        for p in &smoke.puffs {
+            kept.insert((p.source, p.born));
+            if p.show < shown {
+                pass.insert((p.source, p.born));
+            }
+        }
+        Shares { kept, pass }
+    }
+
+    #[test]
+    fn new_engines_out_of_view_do_not_thin_the_ones_on_screen() {
+        // A pan: 90 engines are replaced by 90 others, which come into view already working.
+        let looks = long_looks();
+        let old: Vec<Emitter> = (1..=90).map(engine).collect();
+        let new: Vec<Emitter> = (91..=180).map(engine).collect();
+        let mut smoke = Smoke::default();
+        smoke.advance_to(1000, &old, &looks);
+        smoke.advance_to(1001, &new, &looks);
+        let counts = drawn_per_x(&smoke, &looks);
+        for id in 91..=180i64 {
+            let n = counts.get(&id).copied().unwrap_or(0);
+            assert!(n >= 140, "engine {id} has {n} drawn");
+        }
+    }
+
+    #[test]
+    fn visitors_do_not_thin_the_engines_that_stay() {
+        // 40 visitors are in the list at tick 1005 only; the 80 that stay are drawn in full at 1010.
+        let looks = long_looks();
+        let stay: Vec<Emitter> = (1..=80).map(engine).collect();
+        let visitors: Vec<Emitter> = (81..=120).map(engine).collect();
+        let mut smoke = Smoke::default();
+        smoke.advance_to(1000, &stay, &looks);
+        for t in 1001..=1010 {
+            let mut now = stay.clone();
+            if t == 1005 {
+                now.extend(visitors.iter().cloned());
+            }
+            smoke.advance_to(t, &now, &looks);
+        }
+        let counts = drawn_per_x(&smoke, &looks);
+        for id in 1..=80i64 {
+            let n = counts.get(&id).copied().unwrap_or(0);
+            assert!(n >= 140, "engine {id} has {n} drawn");
+        }
+    }
+
+    #[test]
+    fn the_draw_rule_changes_few_puffs_a_tick_over_a_crowd() {
+        // 103 engines every tick: the puffs older than a tick that are kept on both ticks change draw rule rarely.
+        let looks = long_looks();
+        let crowd: Vec<Emitter> = (1..=103).map(engine).collect();
+        let mut smoke = Smoke::default();
+        smoke.advance_to(1000, &crowd, &looks);
+        let mut before = shares(&smoke);
+        for t in 1001..=1200 {
+            smoke.advance_to(t, &crowd, &looks);
+            let now = shares(&smoke);
+            let changed = now
+                .kept
+                .iter()
+                .filter(|&&(_, born)| born + 1 < t)
+                .filter(|key| before.kept.contains(key) && before.pass.contains(*key) != now.pass.contains(*key))
+                .count();
+            assert!(changed <= 60, "tick {t}: {changed} puffs changed");
+            before = now;
+        }
+    }
+
+    #[test]
+    fn engines_that_stay_keep_their_draw_when_a_bigger_crowd_leaves() {
+        // 2000 engines, then the first 400 alone: each of the 400 is drawn at least 10 times.
+        let looks = long_looks();
+        let all: Vec<Emitter> = (1..=2000).map(engine).collect();
+        let first: Vec<Emitter> = (1..=400).map(engine).collect();
+        let mut smoke = Smoke::default();
+        smoke.advance_to(1000, &all, &looks);
+        smoke.advance_to(1001, &first, &looks);
+        let counts = drawn_per_x(&smoke, &looks);
+        for id in 1..=400i64 {
+            let n = counts.get(&id).copied().unwrap_or(0);
+            assert!(n >= 10, "engine {id} has {n} drawn");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1075,6 +1191,7 @@ mod rate_tests {
             source: 1,
             born,
             share: 0.0,
+            show: 0.0,
             at: [0.0; 2],
             height: 0.0,
             vz,
@@ -1099,7 +1216,6 @@ mod rate_tests {
         young.vel = [0.0, -0.02];
         smoke.puffs.push(young);
         smoke.tick = Some(24);
-        smoke.keep = 1.0;
         let mut out = Vec::new();
         smoke.puffs(1.0, &looks, &mut out);
         assert_eq!(out.len(), 2);
@@ -1113,7 +1229,6 @@ mod rate_tests {
         let mut smoke = Smoke::default();
         smoke.puffs.push(rising(0.08, 0.965, 0));
         smoke.tick = Some(300);
-        smoke.keep = 1.0;
         let mut out = Vec::new();
         smoke.puffs(1.0, &looks, &mut out);
         let up = -out[0].pos[1];
