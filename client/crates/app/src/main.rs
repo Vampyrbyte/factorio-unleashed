@@ -340,11 +340,23 @@ struct App {
     script_shift: bool,
     /// Set by an `exit` step: the client quits after this frame.
     script_exit: bool,
+    /// The file name a `shot` step asked for: the frame drawn next is written under it.
+    script_shot: Option<String>,
+    /// The folder of the script, where `shot` files go.
+    script_dir: std::path::PathBuf,
+    /// The background writes of `shot` files, joined before the client quits.
+    script_writes: Vec<std::thread::JoinHandle<()>>,
     error: Option<anyhow::Error>,
 }
 
 impl App {
     fn new(opts: Options, script: Option<Script>) -> Self {
+        // The script's folder (the current one for a bare file name), where its screenshots go.
+        let script_dir = opts
+            .input_script
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
         let mut camera = Camera::new();
         camera.auto_pan_px = opts.auto_pan_px;
         camera.set_zoom(opts.zoom);
@@ -358,6 +370,9 @@ impl App {
             script_held: Vec::new(),
             script_shift: false,
             script_exit: false,
+            script_shot: None,
+            script_dir,
+            script_writes: Vec::new(),
             window: None,
             renderer: None,
             camera,
@@ -520,7 +535,10 @@ impl App {
         let done = script.done();
         self.script_undrawn |= !steps.is_empty();
         for step in steps {
-            log::info!("script: {step}");
+            // A shot is logged with its tick when the frame is taken (see `redraw`).
+            if !matches!(step, Step::Shot(_)) {
+                log::info!("script: {step}");
+            }
             self.script_step(step);
         }
         if let Some(p) = self.script_mouse {
@@ -561,6 +579,7 @@ impl App {
                 self.script_shift = on;
                 self.set_script_modifiers();
             }
+            Step::Shot(name) => self.script_shot = Some(name),
             Step::Exit => self.script_exit = true,
             // `Script::due` turns a tap into a press and a release, and never hands out a wait.
             Step::Tap(_) | Step::Wait(_) => {}
@@ -952,6 +971,22 @@ impl App {
         }
         self.last_view = Some((self.camera.centre, view.centre, zoom));
         renderer.set_lighting(lighting);
+        // A `shot` step takes the frame drawn now: read back here, and written in the background (joined before
+        // the client quits). Nothing is drawn of a frame that isn't shown, so the shot is blank too.
+        if let Some(name) = self.script_shot.take() {
+            let (cap_sprites, cap_boxes): (&[unleashed_render::SpriteInstance], &[unleashed_render::BoxInstance]) =
+                if shown { (sprites, boxes) } else { (&[], &[]) };
+            let pixels = renderer.capture(&view, cap_sprites, cap_boxes)?;
+            let (w, h) = renderer.size();
+            let image = image::RgbaImage::from_raw(w, h, pixels).context("the screenshot's size doesn't match")?;
+            let path = self.script_dir.join(&name);
+            self.script_writes.push(std::thread::spawn(move || {
+                if let Err(e) = image.save(&path) {
+                    log::error!("script: writing {}: {e}", path.display());
+                }
+            }));
+            log::info!("script: shot {name} at tick {ticks:.1}");
+        }
         if !shown {
             renderer.draw_blank(frame);
         } else {
@@ -1371,6 +1406,12 @@ fn main() -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App::new(opts, script);
     event_loop.run_app(&mut app)?;
+    // The screenshots of the script are written before the client quits.
+    for handle in app.script_writes.drain(..) {
+        if handle.join().is_err() {
+            log::error!("script: a screenshot's writer stopped");
+        }
+    }
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),

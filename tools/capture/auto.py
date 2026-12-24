@@ -499,6 +499,9 @@ def self_test():
         "gun: 'submachine-gun', expected 'shotgun'"]
     assert judge({"expect": {"gun": "shotgun"}}, reply(), reply(), started) == ["gun: '', expected 'shotgun'"]
     assert judge({"expect": {}}, reply(), armed, started) == []
+    # A screenshot step is the client's own: it passes through unchanged, with its file name.
+    assert in_tiles({"shot": "after.png"}, 3, -4) == {"shot": "after.png"}
+    assert in_tiles({"mouse": [1, 2]}, 3, -4) == {"mouse": [4.5, -1.5]}
     print("self-test passed")
 
 
