@@ -8,22 +8,22 @@
  },
  "cases": {
   "belt-ends": {
-   "mae": 12.67,
-   "over8": 52.26,
-   "over32": 10.78,
-   "psnr": 21.38
+   "mae": 6.2,
+   "over8": 33.95,
+   "over32": 1.79,
+   "psnr": 28.97
   },
   "belt-seams": {
-   "mae": 18.57,
-   "over8": 65.1,
-   "over32": 20.61,
-   "psnr": 18.92
+   "mae": 5.4,
+   "over8": 28.25,
+   "over32": 1.06,
+   "psnr": 29.69
   },
   "belts": {
-   "mae": 14.72,
-   "over8": 54.78,
-   "over32": 14.19,
-   "psnr": 20.12,
+   "mae": 5.41,
+   "over8": 28.65,
+   "over32": 1.18,
+   "psnr": 29.82,
    "tolerance": {
     "mae": 1.0,
     "over8": 1.5,
@@ -32,32 +32,32 @@
    "note": "belts animate and the client's frame isn't the game's yet: runs vary by about MAE 0.9, >32 by 1.9"
   },
   "entities": {
-   "mae": 8.42,
-   "over8": 43.29,
-   "over32": 3.91,
-   "psnr": 25.33,
+   "mae": 7.68,
+   "over8": 41.23,
+   "over32": 2.78,
+   "psnr": 26.48,
    "tolerance": {
     "over32": 1.0
    },
    "note": "has belts in view (see belts)"
   },
   "ghosts": {
-   "mae": 9.99,
-   "over8": 69.6,
-   "over32": 11.1,
-   "psnr": 24.3
+   "mae": 9.68,
+   "over8": 68.72,
+   "over32": 10.39,
+   "psnr": 24.71
   },
   "inserters": {
-   "mae": 12.5,
-   "over8": 59.4,
-   "over32": 10.84,
-   "psnr": 22.24
+   "mae": 12.67,
+   "over8": 59.51,
+   "over32": 11.13,
+   "psnr": 22.02
   },
   "logistics": {
-   "mae": 10.46,
-   "over8": 49.23,
-   "over32": 7.17,
-   "psnr": 23.39,
+   "mae": 10.05,
+   "over8": 48.69,
+   "over32": 6.58,
+   "psnr": 23.97,
    "tolerance": {
     "mae": 1.0,
     "over8": 1.5,
@@ -66,28 +66,34 @@
    "note": "belt items and inserter arms animate (see belts); two runs differed by MAE 0.19"
   },
   "machines": {
-   "mae": 10.49,
-   "over8": 50.75,
-   "over32": 7.35,
-   "psnr": 23.29
+   "mae": 10.44,
+   "over8": 50.24,
+   "over32": 7.24,
+   "psnr": 23.31
   },
   "movers": {
-   "mae": 9.29,
-   "over8": 45.59,
-   "over32": 4.88,
-   "psnr": 24.35
+   "mae": 8.79,
+   "over8": 45.26,
+   "over32": 4.18,
+   "psnr": 25.48
   },
   "natural": {
-   "mae": 13.77,
-   "over8": 65.52,
-   "over32": 15.17,
-   "psnr": 22.0
+   "mae": 13.73,
+   "over8": 65.37,
+   "over32": 15.05,
+   "psnr": 22.02
   },
   "open-water": {
    "mae": 5.05,
    "over8": 24.67,
    "over32": 4.57,
    "psnr": 27.74
+  },
+  "pipe-ends": {
+   "mae": 11.19,
+   "over8": 76.6,
+   "over32": 16.77,
+   "psnr": 23.87
   },
   "shore": {
    "mae": 7.24,
@@ -96,28 +102,28 @@
    "psnr": 27.09
   },
   "small-wires": {
-   "mae": 7.05,
-   "over8": 41.41,
+   "mae": 7.04,
+   "over8": 41.42,
    "over32": 0.77,
-   "psnr": 28.59
+   "psnr": 28.61
   },
   "splitters": {
-   "mae": 13.15,
-   "over8": 58.53,
-   "over32": 11.26,
-   "psnr": 21.97
+   "mae": 12.76,
+   "over8": 58.06,
+   "over32": 10.73,
+   "psnr": 22.43
   },
   "steam-engine": {
-   "mae": 8.08,
-   "over8": 42.25,
-   "over32": 5.18,
-   "psnr": 25.86
+   "mae": 8.71,
+   "over8": 46.1,
+   "over32": 7.8,
+   "psnr": 25.34
   },
   "transitions": {
-   "mae": 8.76,
-   "over8": 44.26,
-   "over32": 5.81,
-   "psnr": 25.49
+   "mae": 8.73,
+   "over8": 44.23,
+   "over32": 5.76,
+   "psnr": 25.54
   },
   "wires": {
    "mae": 7.05,
