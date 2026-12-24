@@ -293,6 +293,25 @@ pub struct EntityGraphics {
     /// Reactors: one patch per heat connection (`heat_buffer.connections`), drawn between the lower layer and
     /// the body. Empty when the prototype has no connection patches.
     pub heat_patches: Arc<[HeatPatch]>,
+    /// Heat connections (reactors, heat pipes, heaters): each one's tile offset and 16-way direction, the entity
+    /// facing north. Empty for other types (see [`heat_connections`]).
+    pub heat_connections: Vec<([f64; 2], u8)>,
+}
+
+/// The heat connections of a prototype: `heat_buffer.connections`, else the `connections` of a heat
+/// `energy_source`, else none. Each is its position and 16-way direction (0 when absent).
+fn heat_connections(proto: &Value) -> Vec<([f64; 2], u8)> {
+    let list = get_path(proto, "heat_buffer.connections").or_else(|| {
+        let source = proto.get("energy_source")?;
+        (source.get("type")?.as_str()? == "heat").then(|| source.get("connections")).flatten()
+    });
+    let Some(list) = list.and_then(Value::as_array) else { return Vec::new() };
+    list.iter()
+        .map(|c| {
+            let [x, y] = vec2(c.get("position"));
+            ([x as f64, y as f64], c.get("direction").and_then(Value::as_u64).unwrap_or(0) as u8)
+        })
+        .collect()
 }
 
 /// One heat connection of a reactor: its patch, joined or open, on the reactor's tile at `at`. The patches'
@@ -658,6 +677,7 @@ impl EntityGraphics {
                 lower_layers,
                 lower_on_ground,
                 heat_patches,
+                heat_connections: heat_connections(proto),
                 key,
                 belt,
                 belt_frames_per_tick,
@@ -880,7 +900,9 @@ pub fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
 
 /// A sheet (SpriteSheet in Sprite4Way, SpriteVariations or AnimationVariations): with
 /// `variation_count`, rows are variations and columns frames (or variations along the line when
-/// there's one frame); without, its frames are the four directions.
+/// there's one frame); without, its frames are the four directions. A sheet with two frames has
+/// one for north and south and one for east and west, as a storage tank's does; one frame is
+/// the same picture for every direction.
 fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
     if v.get("layers").is_some() {
         return resolve(v, sel, out);
@@ -903,7 +925,7 @@ fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
         }
         _ => {
             let dirs = num(v, "frames").unwrap_or(4.0) as u32;
-            LeafPick::Index(if dirs >= 4 { dir4(sel.dir16) } else { 0 })
+            LeafPick::Index(dir4(sel.dir16) % dirs.max(1))
         }
     };
     resolve_leaf(v, pick, out)
@@ -1833,6 +1855,35 @@ mod tests {
     }
 
     #[test]
+    fn heat_connections_come_from_the_heat_buffer_or_a_heat_source() {
+        let leaf = json!({"filename": "t.png", "width": 32, "height": 32});
+        let reactor = json!({
+            "type": "reactor", "name": "reactor", "picture": leaf.clone(),
+            "heat_buffer": {"connections": [
+                {"position": [-2, -2], "direction": 0},
+                {"position": {"x": 0, "y": 2}, "direction": 4},
+            ]},
+        });
+        let g = EntityGraphics::from_prototype(&reactor).expect("a reactor");
+        assert_eq!(g.heat_connections, vec![([-2.0, -2.0], 0), ([0.0, 2.0], 4)]);
+
+        let heat = json!({
+            "type": "heat-pipe", "name": "heat", "picture": leaf.clone(),
+            "energy_source": {"type": "heat", "connections": [{"position": [1, 0], "direction": 8}]},
+        });
+        let g = EntityGraphics::from_prototype(&heat).expect("a heat pipe");
+        assert_eq!(g.heat_connections, vec![([1.0, 0.0], 8)]);
+
+        // An electric source's connections are not heat connections.
+        let electric = json!({
+            "type": "lab", "name": "lab", "picture": leaf,
+            "energy_source": {"type": "electric", "connections": [{"position": [1, 0], "direction": 8}]},
+        });
+        let g = EntityGraphics::from_prototype(&electric).expect("a lab");
+        assert!(g.heat_connections.is_empty());
+    }
+
+    #[test]
     fn a_gate_reads_its_opening_speed_and_frames_and_a_wall_its_green_diode() {
         let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
         let gate = json!({
@@ -1891,5 +1942,33 @@ mod tests {
         let mut other = proto;
         other["type"] = json!("container");
         assert!(EntityGraphics::from_prototype(&other).expect("a container").window.is_none());
+    }
+
+    /// The x of each direction's picture (north, east, south, west, then north again) in a sheet of
+    /// `frames` pictures, side by side.
+    fn sheet_xs(frames: u32) -> Vec<u32> {
+        let v = json!({"sheets": [{"filename": "t.png", "width": 10, "height": 10, "frames": frames}]});
+        [0u8, 4, 8, 12]
+            .iter()
+            .map(|&dir16| {
+                let out = resolve_all(&v, Selector { dir16, ..Default::default() });
+                out[0].rect.x
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_two_frame_sheet_has_one_picture_for_north_south_and_one_for_east_west() {
+        assert_eq!(sheet_xs(2), vec![0, 10, 0, 10]);
+    }
+
+    #[test]
+    fn a_four_frame_sheet_has_a_picture_per_direction() {
+        assert_eq!(sheet_xs(4), vec![0, 10, 20, 30]);
+    }
+
+    #[test]
+    fn a_one_frame_sheet_is_the_same_picture_in_every_direction() {
+        assert_eq!(sheet_xs(1), vec![0, 0, 0, 0]);
     }
 }
