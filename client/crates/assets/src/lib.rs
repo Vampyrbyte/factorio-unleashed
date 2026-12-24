@@ -46,6 +46,50 @@ pub use tiles::{
 };
 pub use wires::{PoleWires, WirePictures, WireStyle};
 
+/// The deconstruction mark's scale when the dump gives none: its 64 px picture is 0.8 tiles wide in the game
+/// (measured at zooms 1, 2 and 4).
+const DECONSTRUCTION_MARK_SCALE: f32 = 0.4;
+
+/// The pictures of a damaged building's health bar (`utility-sprites`): one square per pip, by colour and
+/// grey for the empty ones.
+#[derive(Clone, Debug)]
+pub struct HealthPips {
+    pub green: Layer,
+    pub yellow: Layer,
+    pub red: Layer,
+    pub grey: Layer,
+}
+
+impl HealthPips {
+    /// The four pictures, or None unless all four are in the dump.
+    pub fn from_dump(dump: &Value) -> Option<Self> {
+        Some(Self {
+            green: cursor::utility_layer(dump, "health_bar_green_pip")?,
+            yellow: cursor::utility_layer(dump, "health_bar_yellow_pip")?,
+            red: cursor::utility_layer(dump, "health_bar_red_pip")?,
+            grey: cursor::utility_layer(dump, "bar_gray_pip")?,
+        })
+    }
+}
+
+/// The health bar's colour thresholds (`utility-constants.default.item_health_bar_colors`): the `threshold`
+/// of its second and third entries, 1/3 and 2/3 when the dump gives none.
+pub fn health_thresholds(dump: &Value) -> [f32; 2] {
+    let colours = dump
+        .get("utility-constants")
+        .and_then(|u| u.get("default"))
+        .and_then(|c| c.get("item_health_bar_colors"))
+        .and_then(Value::as_array);
+    let at = |i: usize, default: f32| {
+        colours
+            .and_then(|c| c.get(i))
+            .and_then(|e| e.get("threshold"))
+            .and_then(Value::as_f64)
+            .map_or(default, |t| t as f32)
+    };
+    [at(1, 1.0 / 3.0), at(2, 2.0 / 3.0)]
+}
+
 /// Every entity and tile prototype's graphics, by prototype name.
 #[derive(Default)]
 pub struct GraphicsDb {
@@ -99,6 +143,14 @@ pub struct GraphicsDb {
     pub indication_line: Option<Layer>,
     /// The red striped square marking a tile that blocks a build (`utility-sprites.buildability_collision`).
     pub buildability_collision: Option<Layer>,
+    /// The red cross on a building marked for deconstruction (`utility-sprites`). The dump gives it no
+    /// scale; the game draws it at `DECONSTRUCTION_MARK_SCALE`.
+    pub deconstruction_mark: Option<Layer>,
+    /// The health bar's pictures (`utility-sprites`), None unless all four are in the dump.
+    pub health_pips: Option<HealthPips>,
+    /// The health bar's colour thresholds: green from the second, yellow from the first (see
+    /// [`health_thresholds`]).
+    pub health_thresholds: [f32; 2],
     /// Electric poles' reach and which entities use electricity, see [`power::PowerDb`].
     pub power: power::PowerDb,
     /// An entity's fluid box connections, by prototype name, see [`fluid::FluidDb`].
@@ -147,6 +199,20 @@ impl GraphicsDb {
         db.indication_arrow = cursor::utility_layer(dump, "indication_arrow");
         db.indication_line = cursor::utility_layer(dump, "indication_line");
         db.buildability_collision = cursor::utility_layer(dump, "buildability_collision");
+        db.deconstruction_mark = cursor::utility_layer(dump, "deconstruction_mark").map(|mut mark| {
+            let scaled = dump
+                .get("utility-sprites")
+                .and_then(|s| s.get("default"))
+                .and_then(|s| s.get("deconstruction_mark"))
+                .and_then(|m| m.get("scale"))
+                .is_some();
+            if !scaled {
+                mark.scale = DECONSTRUCTION_MARK_SCALE;
+            }
+            mark
+        });
+        db.health_pips = HealthPips::from_dump(dump);
+        db.health_thresholds = health_thresholds(dump);
         db.power = power::PowerDb::from_dump(dump);
         db.fluid = fluid::FluidDb::from_dump(dump);
         db.fluid_arrow = cursor::utility_layer(dump, "fluid_indication_arrow");
@@ -265,6 +331,19 @@ mod tests {
     }
 
     #[test]
+    fn from_dump_reads_the_deconstruction_mark_at_its_measured_size_without_a_scale() {
+        let pic = json!({"filename": "__core__/graphics/utility/deconstruction-mark.png", "width": 64, "height": 64});
+        let dump = json!({"utility-sprites": {"default": {"deconstruction_mark": pic}}});
+        let mark = GraphicsDb::from_dump(&dump).deconstruction_mark.expect("the mark is read");
+        assert_eq!(mark.size_tiles(), [0.8, 0.8]);
+        let mut scaled = dump.clone();
+        scaled["utility-sprites"]["default"]["deconstruction_mark"]["scale"] = json!(1.0);
+        let mark = GraphicsDb::from_dump(&scaled).deconstruction_mark.expect("the mark is read");
+        assert_eq!(mark.size_tiles(), [2.0, 2.0], "a scale in the dump is used");
+        assert!(GraphicsDb::from_dump(&json!({})).deconstruction_mark.is_none());
+    }
+
+    #[test]
     fn from_dump_reads_the_underground_tints_with_their_defaults() {
         let dump = json!({"utility-constants": {"default": {
             "underground_belt_max_distance_tint": [1, 0, 0, 1],
@@ -304,5 +383,33 @@ mod tests {
         assert!(db.indication_line.is_some());
         let bare = GraphicsDb::from_dump(&json!({}));
         assert!(bare.indication_arrow.is_none() && bare.indication_line.is_none());
+    }
+
+    #[test]
+    fn from_dump_reads_the_health_pips_only_when_all_four_are_there() {
+        let pic = |file: &str| json!({"filename": file, "width": 7, "height": 7});
+        let all = json!({"utility-sprites": {"default": {
+            "health_bar_green_pip": pic("__core__/a.png"),
+            "health_bar_yellow_pip": pic("__core__/a.png"),
+            "health_bar_red_pip": pic("__core__/a.png"),
+            "bar_gray_pip": pic("__core__/a.png")}}});
+        let pips = HealthPips::from_dump(&all).expect("all four are read");
+        assert_eq!(pips.grey.rect.w, 7);
+        let mut missing = all.clone();
+        missing["utility-sprites"]["default"].as_object_mut().unwrap().remove("bar_gray_pip");
+        assert!(HealthPips::from_dump(&missing).is_none());
+        assert!(GraphicsDb::from_dump(&json!({})).health_pips.is_none());
+    }
+
+    #[test]
+    fn health_thresholds_are_the_second_and_third_entries_or_the_defaults() {
+        let dump = json!({"utility-constants": {"default": {"item_health_bar_colors": [
+            {"threshold": 0, "color": [0.78, 0, 0]},
+            {"threshold": 0.25, "color": [1, 0.85, 0]},
+            {"threshold": 0.75, "color": [0, 0.78, 0]}]}}});
+        assert_eq!(health_thresholds(&dump), [0.25, 0.75]);
+        let bare = health_thresholds(&json!({}));
+        assert!((bare[0] - 1.0 / 3.0).abs() < 1e-6 && (bare[1] - 2.0 / 3.0).abs() < 1e-6);
+        assert_eq!(GraphicsDb::from_dump(&dump).health_thresholds, [0.25, 0.75]);
     }
 }

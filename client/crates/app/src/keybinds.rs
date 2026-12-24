@@ -33,6 +33,24 @@ pub enum Control {
     Pipette,
     FlipHorizontal,
     FlipVertical,
+    /// Put the held stack into the entity (Ctrl + left click by default).
+    FastTransfer,
+    /// The same with half the stack (Ctrl + right click by default).
+    FastSplit,
+    /// Drop one item of the held stack on the spot under the cursor (Z by default).
+    DropCursor,
+    /// Copy the hovered entity's settings (Shift + right click by default).
+    CopySettings,
+    /// Paste the copied settings onto each entity the cursor comes to, with an empty hand (Shift + left click).
+    PasteSettings,
+    /// Make the floor brush one tile larger (KP_PLUS by default).
+    LargerFloor,
+    /// Make the floor brush one tile smaller (KP_MINUS by default).
+    SmallerFloor,
+    /// Undo the last action the bridge remembers (Ctrl + Z by default).
+    Undo,
+    /// Redo the last undone action (Ctrl + Y by default).
+    Redo,
     /// quick-bar-button-1 to 10: the number (1-10).
     QuickBar(u8),
 }
@@ -53,7 +71,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 28] = [
+    pub const ALL: [Control; 37] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -72,6 +90,15 @@ impl Control {
         Control::Pipette,
         Control::FlipHorizontal,
         Control::FlipVertical,
+        Control::FastTransfer,
+        Control::FastSplit,
+        Control::DropCursor,
+        Control::CopySettings,
+        Control::PasteSettings,
+        Control::LargerFloor,
+        Control::SmallerFloor,
+        Control::Undo,
+        Control::Redo,
         Control::QuickBar(1),
         Control::QuickBar(2),
         Control::QuickBar(3),
@@ -105,6 +132,15 @@ impl Control {
             Control::Pipette => "pipette",
             Control::FlipHorizontal => "flip-horizontal",
             Control::FlipVertical => "flip-vertical",
+            Control::FastTransfer => "fast-entity-transfer",
+            Control::FastSplit => "fast-entity-split",
+            Control::DropCursor => "drop-cursor",
+            Control::CopySettings => "copy-entity-settings",
+            Control::PasteSettings => "paste-entity-settings",
+            Control::LargerFloor => "larger-terrain-building-area",
+            Control::SmallerFloor => "smaller-terrain-building-area",
+            Control::Undo => "undo",
+            Control::Redo => "redo",
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
@@ -314,7 +350,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 28] = [
+const DEFAULTS: [(&str, &str, &str); 37] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -333,6 +369,15 @@ const DEFAULTS: [(&str, &str, &str); 28] = [
     ("pipette", "Q", ""),
     ("flip-horizontal", "H", ""),
     ("flip-vertical", "V", ""),
+    ("fast-entity-transfer", "CONTROL + mouse-button-1", ""),
+    ("fast-entity-split", "CONTROL + mouse-button-2", ""),
+    ("drop-cursor", "Z", ""),
+    ("copy-entity-settings", "SHIFT + mouse-button-2", ""),
+    ("paste-entity-settings", "SHIFT + mouse-button-1", ""),
+    ("larger-terrain-building-area", "KP_PLUS", ""),
+    ("smaller-terrain-building-area", "KP_MINUS", ""),
+    ("undo", "CONTROL + Z", ""),
+    ("redo", "CONTROL + Y", ""),
     ("quick-bar-button-1", "1", ""),
     ("quick-bar-button-2", "2", ""),
     ("quick-bar-button-3", "3", ""),
@@ -614,10 +659,79 @@ mod tests {
     }
 
     #[test]
+    fn the_fast_transfer_controls_default_to_ctrl_clicks() {
+        let kb = Keybinds::parse("");
+        let ctrl = Mods { control: true, ..Mods::default() };
+        assert_eq!(
+            kb.bindings(Control::FastTransfer),
+            &[Binding { mods: ctrl, input: Input::Mouse(MouseButton::Left) }]
+        );
+        assert_eq!(kb.bindings(Control::FastSplit), &[Binding { mods: ctrl, input: Input::Mouse(MouseButton::Right) }]);
+    }
+
+    #[test]
+    fn a_config_can_rebind_the_fast_transfer_controls() {
+        let kb = Keybinds::parse("[controls]\nfast-entity-split=SHIFT + F\n");
+        assert_eq!(kb.bindings(Control::FastSplit), &[Binding { mods: shift(), input: key(KeyCode::KeyF) }]);
+        assert!(kb.pressed(
+            Control::FastTransfer,
+            Input::Mouse(MouseButton::Left),
+            Mods { control: true, ..Mods::default() }
+        ));
+    }
+
+    #[test]
+    fn the_drop_control_defaults_to_z_and_is_read_by_its_config_name() {
+        let kb = Keybinds::parse("");
+        assert_eq!(kb.bindings(Control::DropCursor), &[Binding { mods: Mods::default(), input: key(KeyCode::KeyZ) }]);
+        assert_eq!(Control::from_name("drop-cursor"), Some(Control::DropCursor));
+    }
+
+    #[test]
+    fn the_settings_controls_default_to_shift_clicks() {
+        let kb = Keybinds::parse("");
+        assert_eq!(
+            kb.bindings(Control::CopySettings),
+            &[Binding { mods: shift(), input: Input::Mouse(MouseButton::Right) }]
+        );
+        assert_eq!(
+            kb.bindings(Control::PasteSettings),
+            &[Binding { mods: shift(), input: Input::Mouse(MouseButton::Left) }]
+        );
+        assert_eq!(Control::from_name("copy-entity-settings"), Some(Control::CopySettings));
+        assert_eq!(Control::from_name("paste-entity-settings"), Some(Control::PasteSettings));
+    }
+
+    #[test]
     fn controls_are_found_by_their_config_names() {
         assert_eq!(Control::from_name("reverse-rotate"), Some(Control::ReverseRotate));
         assert_eq!(Control::from_name("quick-bar-button-3"), Some(Control::QuickBar(3)));
         assert_eq!(Control::from_name("nope"), None);
+    }
+
+    #[test]
+    fn undo_and_redo_default_to_ctrl_z_and_ctrl_y() {
+        let kb = Keybinds::parse("");
+        let ctrl = Mods { control: true, ..Mods::default() };
+        assert_eq!(kb.bindings(Control::Undo), &[Binding { mods: ctrl, input: key(KeyCode::KeyZ) }]);
+        assert_eq!(kb.bindings(Control::Redo), &[Binding { mods: ctrl, input: key(KeyCode::KeyY) }]);
+        assert!(!kb.pressed(Control::DropCursor, key(KeyCode::KeyZ), ctrl), "Ctrl + Z is not a drop");
+        assert!(kb.pressed(Control::Undo, key(KeyCode::KeyZ), ctrl));
+        assert_eq!(Control::from_name("undo"), Some(Control::Undo));
+        assert_eq!(Control::from_name("redo"), Some(Control::Redo));
+    }
+
+    #[test]
+    fn the_floor_brush_keys_default_to_the_keypad_plus_and_minus() {
+        let kb = Keybinds::parse("");
+        assert_eq!(
+            kb.bindings(Control::LargerFloor),
+            &[Binding { mods: Mods::default(), input: key(KeyCode::NumpadAdd) }]
+        );
+        assert_eq!(
+            kb.bindings(Control::SmallerFloor),
+            &[Binding { mods: Mods::default(), input: key(KeyCode::NumpadSubtract) }]
+        );
     }
 
     #[test]

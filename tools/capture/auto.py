@@ -33,6 +33,7 @@ import capture
 TOOLS = Path(__file__).resolve().parent
 DEFAULT_RADIUS = 10  # tiles either side of `at` that a case looks at, unless its expect or setup says
 POSITION_TOLERANCE = 0.01  # tiles
+HEALTH_TOLERANCE = 0.02  # a fraction of full health, unless the expected entry says `health_within`
 CLIENT_WINDOW = ["--backend", "headless", "--expose-wayland", "-W", "1280", "-H", "720", "-w", "1280", "-h", "720"]
 START = "script: start"  # the client's first log line for a script
 
@@ -77,6 +78,16 @@ def radius(case):
     return int(case.get("expect", {}).get("r", setup.get("clear", DEFAULT_RADIUS)))
 
 
+def state_request(case, x, y, r):
+    """The `state` request for a case: its position and radius, and the floor spots its expect names (`floors`,
+    the [dx, dy] of each, left out when there are none)."""
+    request = {"t": "state", "x": x, "y": y, "r": r}
+    spots = [[dx, dy] for dx, dy, _ in case.get("expect", {}).get("floors", [])]
+    if spots:
+        request["floors"] = spots
+    return request
+
+
 def same_spot(a, b):
     """Whether two entities (from the state reply) are the same thing in the same place and facing."""
     return (a.get("name") == b.get("name") and a.get("ghost", False) == b.get("ghost", False)
@@ -99,7 +110,11 @@ def entity_matches(want, got):
     """Whether the actual entity `got` is what the expected entry `want` describes.
 
     Name, dx and dy must match, and ghost (false unless the entry says so). dir, io and mirror are compared
-    only where the entry gives them.
+    only where the entry gives them. contents (item name to count) must be equal where the entry gives it;
+    an entity with no contents counts as {}. recipe (a name) is compared where the entry gives it, and null
+    there means no recipe. marked (for deconstruction) is compared where the entry gives it, false when the
+    reply has none. health (a fraction of full health) is compared where the entry gives it, within 0.02 or
+    the entry's health_within; a reply without one counts as 1.
     """
     if want["name"] != got.get("name"):
         return False
@@ -109,6 +124,16 @@ def entity_matches(want, got):
         return False
     for key in ("dir", "io", "mirror"):
         if key in want and want[key] != got.get(key, False if key == "mirror" else None):
+            return False
+    if "contents" in want and (want["contents"] or {}) != (got.get("contents") or {}):
+        return False
+    if "recipe" in want and want["recipe"] != got.get("recipe"):
+        return False
+    if "marked" in want and bool(want["marked"]) != bool(got.get("marked", False)):
+        return False
+    if "health" in want:
+        tolerance = want.get("health_within", HEALTH_TOLERANCE)
+        if abs(want["health"] - got.get("health", 1)) > tolerance:
             return False
     return True
 
@@ -138,6 +163,14 @@ def describe(e):
         text += f" io {e['io']}"
     if e.get("mirror"):
         text += " mirror"
+    if "contents" in e:
+        text += " contents " + json.dumps(e["contents"] or {}, sort_keys=True)
+    if "recipe" in e:
+        text += f" recipe {e['recipe'] or 'none'}"
+    if "marked" in e:
+        text += " marked" if e["marked"] else " not marked"
+    if "health" in e:
+        text += f" health {e['health']}"
     return text
 
 
@@ -170,6 +203,13 @@ def judge(case, before, after, log_text):
         got = after.get("cursor") or ""
         if got != expect["cursor"]:
             reasons.append(f"cursor: {got!r}, expected {expect['cursor']!r}")
+
+    # Each floor spot: the tile name there after the script, in the order of the spots (the state's `floors`).
+    got_floors = after.get("floors") or []
+    for i, (dx, dy, name) in enumerate(expect.get("floors", [])):
+        actual = got_floors[i] if i < len(got_floors) else None
+        if actual != name:
+            reasons.append(f"floor at {dx},{dy}: {actual!r}, expected {name!r}")
 
     lines = log_text.splitlines()
     start = next((i for i, line in enumerate(lines) if START in line), None)
@@ -219,9 +259,12 @@ def run_case(args, case, folder):
         reply = capture.request(args, dict(setup, t="setup", x=x, y=y), ("setup_done", "shot_error"))
         if reply["t"] == "shot_error":
             return outcome([f"error: setup failed: {reply.get('error')}"])
+        # A scene that isn't as the case says proves nothing.
+        if reply.get("missing"):
+            return outcome([f"error: setup missing: {', '.join(map(str, reply['missing']))}"])
     time.sleep(0.5)  # the bridge sends the new entities
 
-    before = capture.request(args, {"t": "state", "x": x, "y": y, "r": r}, ("state", "shot_error"))
+    before = capture.request(args, state_request(case, x, y, r), ("state", "shot_error"))
     if before["t"] != "state":
         return outcome([f"error: state failed: {before.get('error')}"])
 
@@ -254,7 +297,7 @@ def run_case(args, case, folder):
             return outcome(["error: client timed out"])
 
     time.sleep(1.0)  # the game acts on the last commands
-    after = capture.request(args, {"t": "state", "x": x, "y": y, "r": r}, ("state", "shot_error"))
+    after = capture.request(args, state_request(case, x, y, r), ("state", "shot_error"))
     (folder / "state.json").write_text(json.dumps({"before": before, "after": after}, indent=1) + "\n")
     if after["t"] != "state":
         return outcome([f"error: state failed: {after.get('error')}"])
@@ -356,12 +399,74 @@ def self_test():
     # A ghost must be asked for; a real entity doesn't match an expected ghost.
     ghost = {"expect": {"entities": [dict(belt_expect, ghost=True)]}}
     assert any(r.startswith("missing:") for r in judge(ghost, reply(), reply([belt]), started))
+
+    # An expected contents must equal the entity's; an entity with none counts as {}.
+    chest_want = {"name": "steel-chest", "dx": 0.5, "dy": 0.5}
+    chest = ent("steel-chest", 0.5, 0.5)
+    stocked = dict(chest, contents={"explosives": 50})
+    assert judge({"expect": {"entities": [dict(chest_want, contents={"explosives": 50})]}},
+                 reply(), reply([stocked]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, contents={"explosives": 49})]}},
+                 reply(), reply([stocked]), started) != []
+    assert judge({"expect": {"entities": [dict(chest_want, contents={})]}}, reply(), reply([chest]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, contents={})]}}, reply(), reply([stocked]), started) != []
+    # Without contents in the entry, the entity's contents are not looked at.
+    assert judge({"expect": {"entities": [chest_want]}}, reply(), reply([stocked]), started) == []
     # The client's hand, from its log.
     case = {"expect": {"entities": [], "hand": "transport-belt"}}
     log = f"{START}\n[t INFO  unleashed] hand: transport-belt (5 in the inventory)\n"
     assert judge(case, reply(), reply(), log) == []
     assert judge(case, reply(), reply(), log + "[t INFO  unleashed] hand: empty\n") == ["hand: '', expected 'transport-belt'"]
     assert judge(case, reply(), reply(), log + "[t INFO  unleashed] hand: flipped\n") == []
+
+    # A recipe is compared where the entry gives it; null means none, and an entity without one has none.
+    machine = ent("assembling-machine-2", 0.5, 0.5, recipe="iron-gear-wheel")
+    bare = ent("assembling-machine-2", 0.5, 0.5)
+    machine_want = {"name": "assembling-machine-2", "dx": 0.5, "dy": 0.5}
+    gear = {"expect": {"entities": [dict(machine_want, recipe="iron-gear-wheel")], "exact": False}}
+    assert judge(gear, reply(), reply([machine]), started) == []
+    assert judge(gear, reply(), reply([bare]), started) != []
+    assert judge(gear, reply(), reply([ent("assembling-machine-2", 0.5, 0.5, recipe="copper-cable")]), started) != []
+    no_recipe = {"expect": {"entities": [dict(machine_want, recipe=None)]}}
+    assert judge(no_recipe, reply(), reply([bare]), started) == []
+    assert judge(no_recipe, reply(), reply([machine]), started) != []
+    # Floors: the names at the spots, in order; a missing one reads as None.
+    floors = {"expect": {"floors": [[4, -4, "concrete"], [0, -3, "grass-1"]]}}
+    assert judge(floors, reply(), dict(reply(), floors=["concrete", "grass-1"]), started) == []
+    assert judge(floors, reply(), dict(reply(), floors=["grass-1", "grass-1"]), started) == [
+        "floor at 4,-4: 'grass-1', expected 'concrete'"]
+    assert judge(floors, reply(), reply(), started) == [
+        "floor at 4,-4: None, expected 'concrete'", "floor at 0,-3: None, expected 'grass-1'"]
+    # The state asks for the spots, and only when there are some.
+    assert state_request(floors, -200.0, -280.0, 12) == {"t": "state", "x": -200.0, "y": -280.0, "r": 12,
+                                                         "floors": [[4, -4], [0, -3]]}
+    assert state_request({"expect": {}}, -200.0, -280.0, 12) == {"t": "state", "x": -200.0, "y": -280.0, "r": 12}
+    # Without recipe in the entry, the entity's recipe is not looked at.
+    assert judge({"expect": {"entities": [machine_want]}}, reply(), reply([machine]), started) == []
+    # marked is compared where the entry gives it; a reply without it counts as not marked.
+    marked_want = dict(chest_want, marked=True)
+    marked_chest = dict(chest, marked=True)
+    assert judge({"expect": {"entities": [marked_want]}}, reply(), reply([marked_chest]), started) == []
+    assert judge({"expect": {"entities": [marked_want]}}, reply(), reply([chest]), started) != []
+    assert judge({"expect": {"entities": [dict(chest_want, marked=False)]}}, reply(), reply([chest]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, marked=False)]}}, reply(), reply([marked_chest]),
+                 started) != []
+    assert judge({"expect": {"entities": [chest_want]}}, reply(), reply([marked_chest]), started) == []
+    assert describe(marked_chest) == "steel-chest at 0.5,0.5 dir 0 marked"
+    # health is compared where the entry gives it, within 0.02; a reply without one counts as 1.
+    damaged = dict(chest, health=0.4)
+    assert judge({"expect": {"entities": [dict(chest_want, health=0.4)]}}, reply(), reply([damaged]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, health=0.41)]}}, reply(), reply([damaged]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, health=0.45)]}}, reply(), reply([damaged]), started) != []
+    assert judge({"expect": {"entities": [dict(chest_want, health=0.4)]}}, reply(), reply([chest]), started) != []
+    assert judge({"expect": {"entities": [dict(chest_want, health=1)]}}, reply(), reply([chest]), started) == []
+    # health_within widens the tolerance where the entry gives it.
+    widened = {"expect": {"entities": [dict(chest_want, health=0.54, health_within=0.08)]}}
+    assert judge(widened, reply(), reply([dict(chest, health=0.47)]), started) == []
+    assert judge(widened, reply(), reply([damaged]), started) != []
+    # Without health in the entry, the entity's health is not looked at.
+    assert judge({"expect": {"entities": [chest_want]}}, reply(), reply([damaged]), started) == []
+    assert describe(damaged) == "steel-chest at 0.5,0.5 dir 0 health 0.4"
     print("self-test passed")
 
 
