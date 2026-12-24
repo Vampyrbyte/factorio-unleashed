@@ -53,8 +53,9 @@ use belt_drag::start_due;
 use belts::dir4;
 use camera::{Camera, PanKeys};
 use control::{BuildMode, Controls, EachEntity, FastDrag, build_due, fast_mode, ghost_builds, mines, turn_ghost};
+use floor_brush::FloorVerdict;
 use game::{Game, pose_velocity};
-use hand::{Hand, Slot, count, footprint};
+use hand::{Hand, Slot, count, footprint, held_slot};
 use input_script::{Script, Step};
 use keybinds::{Control, Input, Keybinds, Mods};
 use placement::Preview;
@@ -613,6 +614,9 @@ impl App {
         // transfer (Ctrl + click) is not mining, though the right button is the mine control too.
         if !spectate && kb.held(Control::Mine, input) {
             c.mine = pressed && !c.map && mines(kb, input, mods);
+            if !c.mine {
+                c.floor_mine = None;
+            }
         }
         if !spectate && kb.held(Control::PickItems, input) {
             c.pick = pressed && !c.map;
@@ -667,6 +671,7 @@ impl App {
                 self.follow = true;
             }
             self.controls.mine = false;
+            self.controls.floor_mine = None;
             self.controls.pick = false;
             self.controls.fast = None;
             self.controls.paste = None;
@@ -845,12 +850,17 @@ impl App {
                 if self.controls.build.is_some() {
                     game.forget_hand_left();
                 }
+                // A floor in the hand lays with the build key; it builds no entity, so `build_with_hand` gets no press.
+                if game.floor.is_some() {
+                    lay_with_hand(game, &mut self.controls);
+                }
                 build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                 fast_with_hand(game, &mut self.controls);
                 paste_with_hand(game, &mut self.controls);
                 // The game stands the character while it mines.
                 let mining = self.controls.mine && game.world.player_state.mining.is_some();
                 game.set_walk(ticks, if mining { None } else { self.controls.walk() });
+                mine_with_hand(game, &mut self.controls);
                 let target = game.hovered.map(|h| h.target);
                 for c in self.controls.due(now, target, (at - me).into()) {
                     game.send(c);
@@ -860,6 +870,7 @@ impl App {
                 game.preview = None;
                 game.floor = None;
                 self.controls.stop_building();
+                self.controls.floor_mine = None;
                 self.controls.fast = None;
                 self.controls.paste = None;
             }
@@ -1072,6 +1083,43 @@ fn set_exit(command: &mut Command, exit: bool) {
 /// wire reach instead, not on every spot (see `pole_drag.rs`). Underground belts are placed in pairs
 /// at their max distance (see `underground_drag.rs`). A press is used up this frame, with or without
 /// a preview to build.
+/// A floor in the hand, laid with the build key (a normal build only: a ghost build sends nothing). The press
+/// is taken in any case. A press lays the brush; held on, the brush's drag lays along the way it moves (see
+/// `floor_brush::laid`).
+fn lay_with_hand(game: &mut Game, c: &mut Controls) {
+    let pressed = std::mem::take(&mut c.build_pressed);
+    let Some(floor) = game.floor.as_ref() else { return };
+    if c.build != Some(BuildMode::Normal) {
+        return;
+    }
+    let buildable = floor.tiles.iter().any(|(_, v)| *v == FloorVerdict::Buildable);
+    let slot = held_slot(&game.world.main_slots, &floor.item);
+    for brush in floor_brush::laid(c.floor_drag, floor.origin, floor.n, pressed, buildable) {
+        let [x, y] = floor_brush::centre(brush, floor.n);
+        game.send(Command::LayFloor { item: floor.item.clone(), x, y, n: floor.n, turned: floor.turned, slot });
+    }
+    c.floor_drag = Some(floor.origin);
+}
+
+/// The mine key over a floor in the hand takes up the floors under the brush, not the ore under the cursor:
+/// on while the key is held and the cursor is on nothing or on ore (`Controls::floor_mining`). Its brush goes
+/// to the bridge at once and then along the drag.
+fn mine_with_hand(game: &mut Game, c: &mut Controls) {
+    let on_ore = game
+        .hovered
+        .is_none_or(|h| game.world.entity_protos.get(&h.target.proto).is_some_and(|p| p.kind == "resource"));
+    c.floor_mining = c.mine && on_ore && game.floor.is_some();
+    let Some(floor) = game.floor.as_ref().filter(|_| c.floor_mining) else {
+        c.floor_mine = None;
+        return;
+    };
+    for brush in floor_brush::mined(c.floor_mine, floor.origin, floor.n) {
+        let [x, y] = floor_brush::centre(brush, floor.n);
+        game.send(Command::MineFloor { x, y, n: floor.n });
+    }
+    c.floor_mine = Some(floor.origin);
+}
+
 fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     let pressed = std::mem::take(&mut c.build_pressed);
     let (Some(mode), Some(p)) = (c.build, game.preview.as_ref()) else {

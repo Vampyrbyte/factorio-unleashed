@@ -21,7 +21,6 @@ pub fn origin(at: [f64; 2], n: u32) -> [i64; 2] {
 
 /// The point to send for a brush with its north-west tile at `origin`: its centre, in 1/256 tile. For an
 /// odd size that is the middle tile's centre; for an even one, a tile corner.
-#[allow(dead_code)] // Used by the floor's input (the next commit).
 pub fn centre(origin: [i64; 2], n: u32) -> [i64; 2] {
     origin.map(|o| o * 256 + i64::from(n) * 128)
 }
@@ -58,13 +57,32 @@ pub fn verdict(floor: &FloorItem, tile: &str, id: u32, name: &str, distance: Opt
 
 /// The brushes from `last` to `now` (north-west tiles), so that a fast drag leaves no gap: `now` is the
 /// last, `last` is not among them, and they are at most `max(1, n / 2)` tiles apart on either axis.
-#[allow(dead_code)] // Used by the floor's input (the next commit).
 pub fn path(last: [i64; 2], now: [i64; 2], n: u32) -> Vec<[i64; 2]> {
     let step = i64::from((n / 2).max(1));
     let d = [now[0] - last[0], now[1] - last[1]];
     let far = d[0].abs().max(d[1].abs());
     let k = (far + step - 1) / step;
     (1..=k).map(|i| [0, 1].map(|a| last[a] + (d[a] * i).div_euclid(k))).collect()
+}
+
+/// The brushes a held build key lays at this frame. A press lays `now` whatever the tiles are. Held on, it
+/// lays along the drag from `last` (the brush laid before, None when the floor came into the hand while the
+/// key was down) while some tile of the brush is `buildable`, and nothing when there is no `last`.
+pub fn laid(last: Option<[i64; 2]>, now: [i64; 2], n: u32, pressed: bool, buildable: bool) -> Vec<[i64; 2]> {
+    match (pressed, last) {
+        (true, _) => vec![now],
+        (false, Some(last)) if buildable => path(last, now, n),
+        _ => Vec::new(),
+    }
+}
+
+/// The brushes a held mine key takes up at this frame: `now` at once, then each brush of the drag from `last`
+/// (the brush taken up before, None at the start).
+pub fn mined(last: Option<[i64; 2]>, now: [i64; 2], n: u32) -> Vec<[i64; 2]> {
+    match last {
+        Some(last) => path(last, now, n),
+        None => vec![now],
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +194,27 @@ mod tests {
     fn a_small_brush_moves_a_tile_at_a_time() {
         assert_eq!(path([0, 0], [10, 1], 2), (1..=10).map(|x| [x, if x == 10 { 1 } else { 0 }]).collect::<Vec<_>>());
         assert_eq!(path([0, 0], [-3, 0], 1), vec![[-1, 0], [-2, 0], [-3, 0]]);
+    }
+
+    #[test]
+    fn a_press_lays_its_brush_whatever_the_tiles_are() {
+        assert_eq!(laid(None, [4, 5], 2, true, false), vec![[4, 5]]);
+        assert_eq!(laid(Some([0, 0]), [4, 5], 2, true, false), vec![[4, 5]]);
+    }
+
+    #[test]
+    fn a_held_drag_lays_along_its_path_while_a_tile_is_buildable() {
+        assert_eq!(laid(Some([0, 0]), [2, 0], 2, false, true), vec![[1, 0], [2, 0]]);
+        assert!(laid(Some([0, 0]), [2, 0], 2, false, false).is_empty(), "no buildable tile: nothing");
+        assert!(laid(None, [2, 0], 2, false, true).is_empty(), "a floor that came in mid-hold: nothing");
+        assert!(laid(Some([2, 0]), [2, 0], 2, false, true).is_empty(), "no move: nothing");
+    }
+
+    #[test]
+    fn mining_takes_up_the_brush_at_once_then_along_the_drag() {
+        assert_eq!(mined(None, [-3, 1], 4), vec![[-3, 1]]);
+        assert_eq!(mined(Some([-3, 1]), [-3, 1], 4), Vec::<[i64; 2]>::new());
+        assert_eq!(mined(Some([-3, 1]), [-7, 1], 4), vec![[-5, 1], [-7, 1]]);
     }
 
     #[test]

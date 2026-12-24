@@ -172,6 +172,12 @@ pub struct Controls {
     /// A rotate key was pressed mid-drag with belts in the hand: the turn is made in the frame, where
     /// the preview and the character's position are known. The value is whether its builds are ghosts.
     pub turn_pending: Option<bool>,
+    /// The floor brush last laid (its north-west tile) while the build key is held (see `floor_brush::laid`).
+    pub floor_drag: Option<[i64; 2]>,
+    /// The floor brush last taken up (its north-west tile) while the mine key is held over a floor.
+    pub floor_mine: Option<[i64; 2]>,
+    /// The mine key takes up floors this frame, not ore: `due` sends no `Mine` then.
+    pub floor_mining: bool,
     sent_walk: Option<(Option<u8>, Instant)>,
     sent_mine: Option<(Option<Target>, Instant)>,
     sent_pick: Option<Instant>,
@@ -194,6 +200,8 @@ impl Controls {
         self.pick = false;
         self.fast = None;
         self.paste = None;
+        self.floor_mine = None;
+        self.floor_mining = false;
         self.stop_building();
     }
 
@@ -206,6 +214,7 @@ impl Controls {
         self.pole_drag = None;
         self.under_drag = None;
         self.turn_pending = None;
+        self.floor_drag = None;
     }
 
     /// A build input pressed or let go (not in the map view: the map view has no building). A press
@@ -247,7 +256,7 @@ impl Controls {
             }
         }
 
-        if self.mine {
+        if self.mine && !self.floor_mining {
             let due = match self.sent_mine {
                 Some((last, t)) => last != target || repeat(t),
                 None => true,
@@ -307,6 +316,38 @@ mod tests {
         assert_eq!(fast_mode(&kb, right, ctrl), Some(true));
         assert_eq!(fast_mode(&kb, left(), Mods::default()), None);
         assert_eq!(fast_mode(&kb, right, Mods::default()), None);
+    }
+
+    #[test]
+    fn stop_building_and_release_all_clear_the_floor_drags() {
+        let drags = || Controls {
+            build: Some(BuildMode::Normal),
+            floor_drag: Some([1, 2]),
+            floor_mine: Some([3, 4]),
+            floor_mining: true,
+            ..Default::default()
+        };
+        let mut c = drags();
+        c.stop_building();
+        assert_eq!(c.floor_drag, None);
+        assert_eq!((c.floor_mine, c.floor_mining), (Some([3, 4]), true), "the mine drag is the mine key's");
+        let mut c = drags();
+        c.release_all();
+        assert_eq!((c.floor_drag, c.floor_mine, c.floor_mining), (None, None, false));
+    }
+
+    #[test]
+    fn a_floor_under_the_mine_key_sends_no_mine_and_stops_one_sent_before() {
+        let t0 = Instant::now();
+        let mut c = Controls { mine: true, floor_mining: true, ..Default::default() };
+        assert!(c.due(t0, Some(tgt(1)), [0.0, 0.0]).is_empty(), "no mine for a floor");
+        c.floor_mining = false;
+        let sent = c.due(ms(t0, 10), Some(tgt(1)), [0.0, 0.0]);
+        assert!(matches!(sent.as_slice(), [Command::Mine { .. }]));
+        c.floor_mining = true;
+        let sent = c.due(ms(t0, 20), Some(tgt(1)), [0.0, 0.0]);
+        assert!(matches!(sent.as_slice(), [Command::MineStop]), "the mine before is stopped");
+        assert!(c.due(ms(t0, 30), Some(tgt(1)), [0.0, 0.0]).is_empty());
     }
 
     #[test]
