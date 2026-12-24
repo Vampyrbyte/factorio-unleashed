@@ -265,6 +265,14 @@ pub struct EntityGraphics {
     pub rotation_speed: Option<f32>,
     /// Characters, units and cars: their poses.
     pub mover: Option<Arc<MoverAnims>>,
+    /// Walls: the patch a joined gate draws on the wall (`pictures.gate_connection_patch`), one frame per side.
+    pub gate_patch: Option<Value>,
+    /// Walls: the diode a joined gate draws on the wall (`wall_diode_red`), one frame per side.
+    pub diode: Option<Value>,
+    /// Walls: the filling of a 2x2 block of walls (`pictures.filling`), by variation.
+    pub filling: Option<Value>,
+    /// Gates: the patch drawn over the gate when a wall is to its south (`wall_patch`).
+    pub wall_patch: Option<Value>,
 }
 
 /// An inserter's arm pictures (one layer each, shadows apart) and where its hand rests.
@@ -512,8 +520,21 @@ impl EntityGraphics {
             } else {
                 source.clone()
             };
+            // The extra pictures of walls and gates (see the fields).
+            let extra = |key: &str| get_path(proto, key).cloned();
+            let (gate_patch, diode, filling, wall_patch) = match kind {
+                "wall" => {
+                    (extra("pictures.gate_connection_patch"), extra("wall_diode_red"), extra("pictures.filling"), None)
+                }
+                "gate" => (None, None, None, extra("wall_patch")),
+                _ => (None, None, None, None),
+            };
             let g = Self {
                 source,
+                gate_patch,
+                diode,
+                filling,
+                wall_patch,
                 key,
                 belt,
                 belt_frames_per_tick,

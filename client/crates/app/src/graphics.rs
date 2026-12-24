@@ -35,6 +35,12 @@ type Resolved = Option<Arc<Vec<Layer>>>;
 /// cover, and the direction its pipe leads (see `Graphics::fluid_pictures`).
 type FluidKey = (Arc<str>, usize, bool, u8);
 
+/// A wall's or gate's extra picture by (prototype name, which picture, selector) (see `Graphics::extra_pictures`).
+type ExtraKey = (Arc<str>, &'static str, Selector);
+
+/// A wall's or gate's extra picture's layers, and the centre (tiles) they are drawn from before their shifts.
+type ExtraLayers = (Arc<Vec<Layer>>, (f64, f64));
+
 pub struct Graphics {
     install: Arc<Install>,
     loading: Option<Receiver<Result<GraphicsDb>>>,
@@ -54,6 +60,8 @@ pub struct Graphics {
     resolved_lights: HashMap<(Arc<str>, Selector), Resolved>,
     /// Pipe connections' pictures and covers, by `FluidKey` (see `fluid_layers`).
     fluid_pictures: HashMap<FluidKey, Arc<Vec<Layer>>>,
+    /// Walls' and gates' extra pictures, by (prototype name, which picture, selector) (see `extra_layers`).
+    extra_pictures: HashMap<ExtraKey, Arc<Vec<Layer>>>,
     /// Items' layers for each picture variation (without lights and shadows), by item name.
     item_layers: HashMap<Arc<str>, Vec<Arc<Vec<Layer>>>>,
     /// The picture each entity layer last drew, by (entity x, entity y, layer index). Drawn again
@@ -189,6 +197,16 @@ fn indication_angle(pickup: [f64; 2], drop: [f64; 2]) -> f32 {
 
 /// The sort key's pass for shadows: between the ground (0) and the placed ghosts, and drawn into the
 /// renderer's shadow buffer.
+/// The picture under a pipe's window piece, by the piece's name (the key of `vertical_window_background` in
+/// the pipe's pictures, or the horizontal one).
+fn window_background(piece: Option<&str>) -> Option<&'static str> {
+    match piece? {
+        "straight_vertical_window" => Some("vertical_window_background"),
+        "straight_horizontal_window" => Some("horizontal_window_background"),
+        _ => None,
+    }
+}
+
 const SHADOW_PASS: u8 = 1;
 
 /// The sort key's pass for pole supply areas: after the shadows and before the placed ghosts, blended
@@ -301,8 +319,6 @@ pub struct Placed<'a> {
     /// its neighbours (see `joints::joint_looks`); None: the usual pick.
     pub piece: Option<&'static str>,
     /// A wall's and a gate's extra pictures (see `WallExtras`).
-    // Not read until the extra pictures are drawn (JS2b).
-    #[allow(dead_code)]
     pub wall: WallExtras,
 }
 
@@ -330,6 +346,7 @@ impl Graphics {
             resolved: HashMap::new(),
             resolved_lights: HashMap::new(),
             fluid_pictures: HashMap::new(),
+            extra_pictures: HashMap::new(),
             item_layers: HashMap::new(),
             last_drawn: HashMap::new(),
         }
@@ -346,6 +363,7 @@ impl Graphics {
         self.resolved.clear();
         self.resolved_lights.clear();
         self.fluid_pictures.clear();
+        self.extra_pictures.clear();
         self.item_layers.clear();
         let install = self.install.clone();
         let mods = mods.clone();
@@ -666,6 +684,31 @@ impl Graphics {
         drawn
     }
 
+    /// The layers of a wall's or gate's extra picture `which` (`gate_patch`, `diode`, `filling` or `wall_patch`,
+    /// the fields of `EntityGraphics`) for `sel`. Cached by (name, which, selector). None when the prototype
+    /// has no such picture or it resolves to nothing.
+    fn extra_layers(&mut self, name: &str, which: &'static str, sel: Selector) -> Option<Arc<Vec<Layer>>> {
+        let key: ExtraKey = (Arc::<str>::from(name), which, sel);
+        if let Some(layers) = self.extra_pictures.get(&key) {
+            return Some(layers.clone());
+        }
+        let g = self.db.as_ref()?.entities.get(name)?;
+        let value = match which {
+            "gate_patch" => g.gate_patch.as_ref(),
+            "diode" => g.diode.as_ref(),
+            "filling" => g.filling.as_ref(),
+            _ => g.wall_patch.as_ref(),
+        }?;
+        let mut out = Vec::new();
+        unleashed_assets::graphics::resolve(value, sel, &mut out);
+        if out.is_empty() {
+            return None;
+        }
+        let layers = Arc::new(out);
+        self.extra_pictures.insert(key, layers.clone());
+        Some(layers)
+    }
+
     /// The pipe pictures and covers of `e`'s connections to draw (see `Fluid`), each as its layers and
     /// the centre (tiles) they sit on: the neighbouring tile the connection leads to, as the game draws
     /// them. Resolved layers are cached (see `fluid_pictures`). Owned, so the caller can draw them with
@@ -815,6 +858,12 @@ impl Graphics {
             piece: e.piece,
         };
         let Some(layers) = Self::resolve_layers(db, &mut self.resolved, e.name, sel) else { return false };
+        // A pipe's window background, from the same pictures as its piece (only when the prototype has one). It
+        // is drawn under the piece (see the loop below), on the piece's pass and layer.
+        let window = window_background(e.piece).filter(|key| g.source.get(*key).is_some());
+        let window_layers = window.and_then(|key| {
+            Self::resolve_layers(db, &mut self.resolved, e.name, Selector { piece: Some(key), ..Default::default() })
+        });
         let render_layer = match e.belt {
             BeltShape::Start | BeltShape::End => RenderLayer::TransportBeltEndings,
             _ => g.render_layer,
@@ -884,6 +933,12 @@ impl Graphics {
                 }
             }
         }
+        // The pipe's window background goes under its piece (see `window_layers`).
+        for layer in window_layers.iter().flat_map(|l| l.iter()) {
+            let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
+            let key = (pass(layer.kind == LayerKind::Shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, 0);
+            drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
+        }
         for (i, layer) in layers.iter().enumerate() {
             let shadow = layer.kind == LayerKind::Shadow;
             let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
@@ -906,6 +961,48 @@ impl Graphics {
                 None => progress,
             };
             drawn |= self.push_frame(layer, layer_at, centre, layer.size_tiles(), tint, key, last, out);
+        }
+        // A wall's extras (see `joints::joint_looks`): a joined gate's patch and diode on the wall, the block's
+        // filling half a tile west, and a gate's patch over the gate. In the entity's pass and layer, from
+        // sub-key 200 up, in this order.
+        let mut extras: Vec<ExtraLayers> = Vec::new();
+        for side in 0..4u8 {
+            if e.wall.gates & (1 << side) == 0 {
+                continue;
+            }
+            // One frame per side: the gate's side is the picture's direction.
+            let sel = Selector { dir16: side * 4, ..Default::default() };
+            for which in ["gate_patch", "diode"] {
+                if let Some(l) = self.extra_layers(e.name, which, sel) {
+                    extras.push((l, (ex, ey)));
+                }
+            }
+        }
+        if e.wall.filling
+            && let Some(l) =
+                self.extra_layers(e.name, "filling", Selector { variation: e.variation, ..Default::default() })
+        {
+            extras.push((l, (ex - 0.5, ey)));
+        }
+        if e.wall.patch
+            && let Some(l) = self.extra_layers(e.name, "wall_patch", Selector::default())
+        {
+            extras.push((l, (ex, ey)));
+        }
+        let mut extra_key = 200u16;
+        for (list, (cx, cy)) in &extras {
+            for layer in list.iter() {
+                let centre = (cx + layer.shift[0] as f64, cy + layer.shift[1] as f64);
+                let key = (
+                    pass(layer.kind == LayerKind::Shadow),
+                    layer.render_layer.unwrap_or(render_layer),
+                    e.y,
+                    e.x,
+                    extra_key,
+                );
+                extra_key += 1;
+                drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
+            }
         }
         // An inserter's arm: its hand where the bridge's events put it (`e.hand`), else resting over its
         // pickup position.
@@ -2055,6 +2152,142 @@ mod tests {
     /// Whether two screen points match to within a small error.
     fn near_point(a: (f64, f64), b: (f64, f64)) -> bool {
         (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9
+    }
+
+    /// Registers every picture leaf in `v` (at its first frame and its animation's frames) as ready.
+    fn ready_leaves(g: &mut Graphics, v: &serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if o.contains_key("filename") {
+                    let mut layers = Vec::new();
+                    unleashed_assets::graphics::resolve(v, Selector::default(), &mut layers);
+                    for l in layers {
+                        let frames = l.anim.iter().flat_map(|a| a.frames.clone());
+                        for rect in std::iter::once(l.rect).chain(frames) {
+                            let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
+                            g.regions.insert(rect, Region::Ready(region));
+                        }
+                    }
+                }
+                o.values().for_each(|x| ready_leaves(g, x));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| ready_leaves(g, x)),
+            _ => {}
+        }
+    }
+
+    /// A database with a pipe (its window and the window's background, tinted grey), a wall (a gate's patch
+    /// that casts a shadow, a diode, a filling) and a gate (its two animations, the vertical one tinted, and a
+    /// wall patch tinted). Every picture is ready.
+    fn joint_graphics() -> Graphics {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let tinted = |file: &str, tint: [f32; 4]| json!({"filename": file, "width": 32, "height": 32, "tint": tint});
+        let box_ = json!([[-0.5, -0.5], [0.5, 0.5]]);
+        let dump = json!({
+            "pipe": {"pipe": {
+                "type": "pipe", "name": "pipe", "selection_box": box_,
+                "pictures": {
+                    "single": leaf("pipe-single.png"),
+                    "straight_vertical": leaf("pipe-v.png"),
+                    "straight_vertical_window": leaf("pipe-v-window.png"),
+                    "vertical_window_background": tinted("pipe-bg.png", [0.5, 0.5, 0.5, 1.0]),
+                },
+            }},
+            "wall": {"wall": {
+                "type": "wall", "name": "wall", "selection_box": box_,
+                "pictures": {
+                    "single": leaf("wall-single.png"),
+                    "straight_vertical": leaf("wall-v.png"),
+                    "gate_connection_patch": {
+                        "filename": "patch.png", "width": 32, "height": 32, "draw_as_shadow": true,
+                    },
+                    "filling": leaf("filling.png"),
+                },
+                "wall_diode_red": leaf("diode.png"),
+            }},
+            "gate": {"gate": {
+                "type": "gate", "name": "gate", "selection_box": box_,
+                "horizontal_animation": leaf("gate-h.png"),
+                "vertical_animation": tinted("gate-v.png", [0.1, 0.2, 0.3, 1.0]),
+                "wall_patch": tinted("gate-patch.png", [0.25, 0.25, 0.25, 1.0]),
+            }},
+        });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        g.db = Some(GraphicsDb::from_dump(&dump));
+        ready_leaves(&mut g, &dump);
+        g
+    }
+
+    #[test]
+    fn a_pipe_window_draws_its_background_under_the_piece() {
+        let mut g = joint_graphics();
+        let mut out = Vec::new();
+        let window = Placed { piece: Some("straight_vertical_window"), ..fluid_placed("pipe", Fluid::None, None) };
+        assert!(g.place(&window, &mut out));
+        assert_eq!(out.len(), 2, "the background and the piece");
+        assert_eq!(out[0].1.tint, [0.5, 0.5, 0.5, 1.0], "the background is pushed first");
+        assert_eq!(out[1].1.tint, [1.0; 4], "then the piece");
+        assert_eq!(out[0].0, out[1].0, "the same key, so the stable sort keeps the background under");
+        // A piece without a window, or a prototype without a background, has no background.
+        let plain = Placed { piece: Some("straight_vertical"), ..fluid_placed("pipe", Fluid::None, None) };
+        let mut out = Vec::new();
+        assert!(g.place(&plain, &mut out));
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn a_wall_beside_a_gate_draws_the_patch_and_diode_after_its_piece() {
+        let mut g = joint_graphics();
+        let mut out = Vec::new();
+        // A gate to the east (its side bit is E).
+        let wall = WallExtras { gates: crate::joints::E, ..Default::default() };
+        let placed = Placed { piece: Some("straight_vertical"), wall, ..fluid_placed("wall", Fluid::None, None) };
+        assert!(g.place(&placed, &mut out));
+        let piece = out.iter().find(|(k, _)| k.4 == 0).expect("the wall's piece");
+        let extras: Vec<_> = out.iter().filter(|(k, _)| k.4 >= 200).collect();
+        assert_eq!(extras.len(), 2, "the patch and the diode");
+        assert_eq!(extras[0].0.0, SHADOW_PASS, "the patch casts its shadow in the shadow pass");
+        assert_eq!(extras[1].0.0, OBJECT_PASS, "the diode is drawn over the patch");
+        assert!(extras[1].0 > piece.0, "the diode sorts after the wall's piece");
+        assert!(near_point(centre_of(&extras[0].1), (3.5, 3.5)), "the patch is centred on the wall");
+        // Without a gate beside it, nothing extra is drawn.
+        let lone = Placed { piece: Some("straight_vertical"), ..fluid_placed("wall", Fluid::None, None) };
+        let mut out = Vec::new();
+        assert!(g.place(&lone, &mut out));
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn a_wall_block_draws_its_filling_half_a_tile_west() {
+        let mut g = joint_graphics();
+        let mut out = Vec::new();
+        let wall = WallExtras { filling: true, ..Default::default() };
+        let placed = Placed { piece: Some("straight_vertical"), wall, ..fluid_placed("wall", Fluid::None, None) };
+        assert!(g.place(&placed, &mut out));
+        let filling = out.iter().find(|(k, _)| k.4 == 200).expect("the filling, from sub-key 200");
+        assert!(near_point(centre_of(&filling.1), (3.0, 3.5)), "centre {:?}", centre_of(&filling.1));
+    }
+
+    #[test]
+    fn a_vertical_gate_takes_its_animation_and_its_patch_over_it() {
+        let mut g = joint_graphics();
+        let mut out = Vec::new();
+        let gate = Placed {
+            piece: Some("vertical_animation"),
+            wall: WallExtras { patch: true, ..Default::default() },
+            ..fluid_placed("gate", Fluid::None, None)
+        };
+        assert!(g.place(&gate, &mut out));
+        assert_eq!(out.len(), 2, "the gate and its patch");
+        assert_eq!(out[0].1.tint, [0.1, 0.2, 0.3, 1.0], "the vertical animation");
+        assert_eq!(out[1].1.tint, [0.25, 0.25, 0.25, 1.0], "the patch");
+        assert_eq!(out[1].0.4, 200, "over the gate");
+        // A horizontal gate draws its horizontal animation, untinted, and no patch.
+        let mut out = Vec::new();
+        let horizontal = Placed { piece: Some("horizontal_animation"), ..fluid_placed("gate", Fluid::None, None) };
+        assert!(g.place(&horizontal, &mut out));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1.tint, [1.0; 4]);
     }
 
     #[test]
