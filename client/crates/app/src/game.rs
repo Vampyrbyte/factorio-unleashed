@@ -26,7 +26,7 @@ use crate::ground::{NearGround, blocking_ids};
 use crate::hand::{Hand, Pipette, Slot, count, held_slot};
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
-use crate::joints::{Joints, S, heat_pipe_piece, pipe_piece, sides_led_into, wall_piece};
+use crate::joints::{E, Joints, N, S, W, heat_pipe_piece, pipe_piece, sides_led_into, wall_piece};
 use crate::lighting::{self, LitLamp};
 use crate::machines::{MachineLook, gate_frame};
 use crate::movers::{MoverLook, mover_look};
@@ -1171,6 +1171,8 @@ impl Game {
         self.belts.clear();
         self.ghost_belts.clear();
         self.joints.clear();
+        // The graphics' database, for a ghost's pipe connections (its own field, so it borrows alongside `self.joints`).
+        let db = self.graphics.as_ref().and_then(|g| g.db.as_ref());
         for cy in lo.y as i32 - 1..=hi.y as i32 + 1 {
             for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
                 let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
@@ -1183,6 +1185,15 @@ impl Game {
                     self.ghost_belts.add(&p.kind, e.x, e.y, crate::belts::dir4(e.dir));
                     // Pipes and walls, real or ghost, decide their neighbours' pieces.
                     self.joints.add_entity(e, &w.entity_protos, &w.states);
+                    // A ghost's own pipe connections, where a real pipe's cover towards it is drawn (see `cover_ends`).
+                    if e.ghost.is_some()
+                        && let Some(boxes) = db.and_then(|db| db.fluid.by_name.get(&p.name))
+                    {
+                        let pos = [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE];
+                        for c in boxes.conns.iter().filter(|c| !c.underground) {
+                            self.joints.add_ghost_end(fluid::placed(c, pos, e.dir, e.mirror).0);
+                        }
+                    }
                 }
             }
         }
@@ -1419,6 +1430,7 @@ impl Game {
                             piece: None,
                             wall: WallExtras::default(),
                             heat_joined: None,
+                            ghost_ends: &[],
                         };
                         g.place(&placed, &mut self.sorted);
                     }
@@ -1478,6 +1490,7 @@ impl Game {
                 piece,
                 wall,
                 heat_joined: (p.kind == "reactor").then_some(looks.heat_joined),
+                ghost_ends: looks.ghost_ends,
             };
             // Belts animate by the game tick, so every belt of a type is in step; a switched-off belt
             // (state 5) stands still. The caps below take the same frame.
@@ -1596,6 +1609,9 @@ impl Game {
                         }
                         _ => (None, None),
                     };
+                    // A pipe's cover towards a ghost is drawn with the ghost (see `cover_ends`).
+                    let kind = w.entity_protos.get(&e.proto).map_or("", |p| p.kind.as_str());
+                    let ghost_ends = cover_ends(e, kind, joints);
                     draw(
                         e.proto,
                         e.unit,
@@ -1616,6 +1632,7 @@ impl Game {
                             fluid: Fluid::World { joined: &e.fluid_joined, open: &e.fluid_open, mirror: e.mirror },
                             joined: e.joined,
                             heat_joined: e.heat_joined,
+                            ghost_ends: &ghost_ends,
                         },
                         None,
                         &mut self.boxes,
@@ -2424,6 +2441,7 @@ fn tinted<'a>(
         piece: None,
         wall: WallExtras::default(),
         heat_joined: None,
+        ghost_ends: &[],
     }
 }
 
@@ -2462,6 +2480,8 @@ struct EntityLooks<'a> {
     joined: u8,
     /// A reactor's joined heat connections (see `Entity::heat_joined`).
     heat_joined: u32,
+    /// The joined pipe connections that lead to a ghost (see `cover_ends`).
+    ghost_ends: &'a [[i64; 2]],
 }
 
 impl EntityLooks<'_> {
@@ -2473,7 +2493,30 @@ impl EntityLooks<'_> {
         fluid: Fluid::None,
         joined: 0,
         heat_joined: 0,
+        ghost_ends: &[],
     };
+}
+
+/// The offsets (1/256 tiles, of the neighbouring tile) of a real entity's joined pipe connections that lead to
+/// a ghost. A real pipe's cover towards a ghost is drawn with the ghost (see `Placed::ghost_ends`). A pipe's
+/// joined sides are its `joined` bits; other kinds use the bridge's joined offsets. Ghosts have none.
+fn cover_ends(e: &Entity, kind: &str, joints: &Joints) -> Vec<[i64; 2]> {
+    if e.ghost.is_some() {
+        return Vec::new();
+    }
+    let offsets: Vec<[i64; 2]> = if matches!(kind, "pipe" | "infinity-pipe") {
+        [(N, [0, -256]), (E, [256, 0]), (S, [0, 256]), (W, [-256, 0])]
+            .into_iter()
+            .filter(|&(side, _)| e.joined & side != 0)
+            .map(|(_, offset)| offset)
+            .collect()
+    } else {
+        e.fluid_joined.clone()
+    };
+    offsets
+        .into_iter()
+        .filter(|o| joints.meets_ghost([(e.x + o[0]) as f64 / FIXED_ONE, (e.y + o[1]) as f64 / FIXED_ONE]))
+        .collect()
 }
 
 /// The named piece and wall extras of an entity of `kind` at (x, y), facing `dir16`, joined to the sides
@@ -3364,5 +3407,31 @@ mod tests {
         // A held heat pipe takes no fluid ends: the pipe beside it doesn't count.
         let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false)]);
         assert_eq!(held_joined(&w, &db, "heat-pipe", 128, 128), 0);
+    }
+
+    #[test]
+    fn a_real_pipes_cover_is_drawn_only_towards_a_ghost() {
+        // A ghost pipe on tile (0, 1), south of the real pipe on tile (0, 0).
+        let mut joints = Joints::default();
+        joints.add_ghost_end([0.5, 1.5]);
+        let pipe = Entity { joined: S, ..under_at(0, 0, 1, None, false) };
+        assert_eq!(cover_ends(&pipe, "pipe", &joints), vec![[0, 256]], "a cover towards the ghost");
+        let beside = Entity { joined: E | S, ..pipe.clone() };
+        assert_eq!(cover_ends(&beside, "pipe", &joints), vec![[0, 256]], "only the side that meets the ghost");
+        assert_eq!(
+            cover_ends(&pipe, "pipe", &Joints::default()),
+            Vec::<[i64; 2]>::new(),
+            "a real pipe there: no cover"
+        );
+        let ghost = Entity { ghost: Some(1), ..pipe.clone() };
+        assert_eq!(cover_ends(&ghost, "pipe", &joints), Vec::<[i64; 2]>::new(), "a ghost has none");
+    }
+
+    #[test]
+    fn a_pipe_to_ground_with_a_ghost_to_the_south_has_its_cover_there() {
+        let mut joints = Joints::default();
+        joints.add_ghost_end([0.5, 1.5]);
+        let ground = Entity { fluid_joined: vec![[0, 256]], ..under_at(0, 0, 1, None, false) };
+        assert_eq!(cover_ends(&ground, "pipe-to-ground", &joints), vec![[0, 256]]);
     }
 }

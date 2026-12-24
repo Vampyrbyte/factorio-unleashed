@@ -5,7 +5,7 @@
 //! by tile, for the questions that look at neighbours (pipe windows, a wall's filling). Pure functions,
 //! tested without a game.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use unleashed_world::{Entity, EntityProto};
 
@@ -130,6 +130,8 @@ pub struct Joints {
     walls: HashMap<(i64, i64), u8>,
     /// Gates by tile: whether each is fully open.
     gates: HashMap<(i64, i64), bool>,
+    /// The tiles where a ghost has a pipe connection of its own. A real pipe joined to one draws its cover.
+    ghost_ends: HashSet<(i64, i64)>,
 }
 
 /// The tile a 1/256-tile position is in.
@@ -143,6 +145,17 @@ impl Joints {
         self.pipes.clear();
         self.walls.clear();
         self.gates.clear();
+        self.ghost_ends.clear();
+    }
+
+    /// Notes that a ghost has a pipe connection in the tile `at` (tiles).
+    pub fn add_ghost_end(&mut self, at: [f64; 2]) {
+        self.ghost_ends.insert((at[0].floor() as i64, at[1].floor() as i64));
+    }
+
+    /// Whether a ghost with a pipe connection stands in the tile `next` (tiles).
+    pub fn meets_ghost(&self, next: [f64; 2]) -> bool {
+        self.ghost_ends.contains(&(next[0].floor() as i64, next[1].floor() as i64))
     }
 
     /// Adds an entity, or a ghost by the prototype it stands for (`ghost`), with its joined sides. `protos` are
@@ -481,5 +494,17 @@ mod tests {
         put(&mut joints, "pipe", 3, 0, W);
         let (x, y) = at(2, 0);
         assert_eq!(pipe_piece(E | W, joints.window(x, y, E | W)), "straight_horizontal_window");
+    }
+
+    #[test]
+    fn a_ghost_end_is_met_in_its_whole_tile_only() {
+        let mut joints = Joints::default();
+        joints.add_ghost_end([5.2, 3.9]);
+        assert!(joints.meets_ghost([5.0, 3.0]), "the tile's corner");
+        assert!(joints.meets_ghost([5.99, 3.01]), "the tile's other corner");
+        assert!(!joints.meets_ghost([6.0, 3.0]), "the next tile");
+        assert!(!joints.meets_ghost([5.5, 2.99]), "the tile above");
+        joints.clear();
+        assert!(!joints.meets_ghost([5.5, 3.5]), "forgotten by clear");
     }
 }

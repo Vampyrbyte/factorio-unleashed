@@ -444,7 +444,8 @@ impl Renderer {
     /// given, then `boxes`. The test grid shows while there are no chunks.
     ///
     /// `sprites` are the ground sprites, then the shadows ([`SPRITE_SHADOW`]), then the supply areas
-    /// ([`SPRITE_AREA`]), then the placed ghosts ([`SPRITE_GHOST_UNDER`]), then the rest, then the display
+    /// ([`SPRITE_AREA`]), then any sprites without ghost flags that go under the placed ghosts (a pipe's cover
+    /// to a ghost, see `before_ghosts`), then the placed ghosts ([`SPRITE_GHOST_UNDER`]), then the rest, then the display
     /// previews ([`SPRITE_DISPLAY`]), then the ghost previews ([`SPRITE_GHOST`]), then the lights
     /// ([`SPRITE_LIGHT`]): the shadows are composited together and darken the frame once, between the ground
     /// and the rest. The supply areas are blended in display values, over the ground and shadows. The display
@@ -710,6 +711,12 @@ impl Renderer {
             let mut pass = begin(&mut encoder, "supply areas", &raw, false, 1);
             self.sprites.draw_display(&mut pass, &self.camera_bind_group, a0..a1);
         }
+        // Sprites that come just before the placed ghosts (covers under a ghost): drawn before them.
+        let before = before_ghosts(shadows, areas, under);
+        if !before.is_empty() {
+            let mut pass = begin(&mut encoder, "before ghosts", &target, false, 1);
+            self.sprites.draw(&mut pass, &self.camera_bind_group, before);
+        }
         // The placed ghosts go over the shadows and under the objects.
         if under.1 > under.0 {
             self.draw_ghost_layer(&mut encoder, &target, "placed ghosts", under.0..under.1);
@@ -825,6 +832,13 @@ fn area_run(sprites: &[SpriteInstance]) -> Option<(u32, u32)> {
     run_of(sprites, |s| s.flags & SPRITE_AREA != 0)
 }
 
+/// Where the sprites that come just before the placed ghosts start and end: after the shadows and the supply
+/// areas, up to the placed ghosts' run `under`. Empty when there are no placed ghosts before them.
+fn before_ghosts(shadows: u32, areas: Option<(u32, u32)>, under: (u32, u32)) -> Range<u32> {
+    let start = shadows.max(areas.map_or(0, |a| a.1));
+    start..under.0.max(start)
+}
+
 /// Where the display previews ([`SPRITE_DISPLAY`]) start and end in a frame's sprites, or None when there
 /// are none.
 fn display_run(sprites: &[SpriteInstance]) -> Option<(u32, u32)> {
@@ -916,6 +930,14 @@ mod tests {
         let frame = [sprite(0), sprite(SPRITE_SHADOW), sprite(SPRITE_AREA), sprite(SPRITE_AREA), sprite(0)];
         assert_eq!(area_run(&frame), Some((2, 4)));
         assert_eq!(area_run(&[sprite(0), sprite(SPRITE_SHADOW), sprite(0)]), None);
+    }
+
+    #[test]
+    fn before_ghosts_is_the_sprites_between_the_shadows_and_areas_and_the_placed_ghosts() {
+        assert_eq!(before_ghosts(3, None, (5, 9)), 3..5);
+        assert_eq!(before_ghosts(3, Some((3, 4)), (5, 9)), 4..5);
+        assert!(before_ghosts(3, None, (0, 0)).is_empty(), "no placed ghosts");
+        assert!(before_ghosts(5, None, (5, 9)).is_empty(), "the shadows reach the ghosts");
     }
 
     /// The identity table strip, 256 x 16: pixel (x, y) is the colour that input `(x % 16, y, x / 16)`

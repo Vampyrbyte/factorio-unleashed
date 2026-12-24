@@ -168,6 +168,10 @@ fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
 /// layer, row, column, and the layer's place in its entity.
 pub type SortKey = (u8, RenderLayer, i64, i64, u16);
 
+/// A pipe connection's picture to draw (see `fluid_layers`): its layers, the tile it leads to, whether it goes
+/// behind the entity, and whether it is a cover under a ghost.
+type FluidPicture = (Arc<Vec<Layer>>, [f64; 2], bool, bool);
+
 /// Which picture a cursor box is drawn with: the regular (yellow) one round the hovered entity, the
 /// white one round what is related to it, the green one round an underground's partner, the blue one for
 /// power, or the orange-red one round the ghosts a build would remove.
@@ -325,6 +329,10 @@ pub struct Placed<'a> {
     /// A reactor's joined heat connections, as bit i - 1 for connection i (see `Entity::heat_joined`). Some for a
     /// real reactor or a ghost of one; None elsewhere, and for a held preview, which draws no patches.
     pub heat_joined: Option<u32>,
+    /// The joined pipe connections that lead to a ghost, as offsets of the neighbouring tile in 1/256 tiles
+    /// (see `game::cover_ends`). Such a cover is drawn with the ghost, under it or over it by its side.
+    /// Empty for ghosts, previews and everything else.
+    pub ghost_ends: &'a [[i64; 2]],
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.
@@ -719,9 +727,10 @@ impl Graphics {
     /// The pipe pictures and covers of `e`'s connections to draw (see `Fluid`), each as its layers, the
     /// centre (tiles) they sit on (the neighbouring tile the connection leads to, as the game draws them),
     /// and whether they go behind the entity: a cover, or a picture with a negative draw order (see
-    /// `FluidConn::draw_orders`). Resolved layers are cached (see `fluid_pictures`). Owned, so the caller can
-    /// draw them with `&mut self`.
-    fn fluid_layers(&mut self, e: &Placed) -> Vec<(Arc<Vec<Layer>>, [f64; 2], bool)> {
+    /// `FluidConn::draw_orders`), and whether it is a cover that goes under a ghost: a joined cover to a ghost
+    /// to the south or east (see `under_ghost` in the drawing). Resolved layers are cached (see `fluid_pictures`).
+    /// Owned, so the caller can draw them with `&mut self`.
+    fn fluid_layers(&mut self, e: &Placed) -> Vec<FluidPicture> {
         let (mirror, world) = match e.fluid {
             Fluid::None => return Vec::new(),
             Fluid::Preview { mirror } => (mirror, None),
@@ -741,18 +750,19 @@ impl Graphics {
             let (_, next, d) = fluid::placed(c, [ex, ey], e.dir16, mirror);
             // The neighbouring tile as the bridge measures it: its offset from the entity, in 1/256 tiles.
             let offset = [((next[0] - ex) * 256.0).round() as i64, ((next[1] - ey) * 256.0).round() as i64];
-            // A preview shows its cover unless the connection hides its info.
+            // A preview shows its cover unless the connection hides its info. A joined one to a ghost shows it too.
             let cover = match world {
                 None => !c.hide_info,
+                Some(_) if e.ghost_ends.contains(&offset) => true,
                 Some((_, open)) if open.contains(&offset) => true,
                 Some((joined, _)) if joined.contains(&offset) => false,
                 Some(_) => continue,
             };
-            wanted.push((i, d, next, cover));
+            wanted.push((i, d, next, cover, e.ghost_ends.contains(&offset)));
         }
         let name: Arc<str> = Arc::from(e.name);
         let mut out = Vec::new();
-        for (i, d, next, cover) in wanted {
+        for (i, d, next, cover, ghost) in wanted {
             for is_cover in [false, true].into_iter().filter(|&is_cover| !is_cover || cover) {
                 let key = (name.clone(), i, is_cover, d);
                 let layers = match self.fluid_pictures.get(&key) {
@@ -764,7 +774,9 @@ impl Graphics {
                     }
                 };
                 let behind = is_cover || boxes.conns[i].draw_orders[crate::belts::dir4(d) as usize] < 0;
-                out.push((layers, next, behind));
+                // A cover to a ghost that leads east or south (d 4 or 8) is drawn just before the ghosts.
+                let under_ghost = is_cover && ghost && (d == 4 || d == 8);
+                out.push((layers, next, behind, under_ghost));
             }
         }
         out
@@ -1293,14 +1305,20 @@ impl Graphics {
         }
         // Pipe connections: their pictures and covers, on the entity's pass and layer (see `fluid_layers`).
         let mut k = 400u16;
-        for (picture, next, behind) in self.fluid_layers(e) {
+        for (picture, next, behind, under_ghost) in self.fluid_layers(e) {
             // A cover (or a picture the game draws under its machine) takes the row of the tile it sits on, so it
             // is drawn behind or in front of the machine by its row. Pipes to ground keep the entity's row.
             let row = if behind && !ground { (next[1] * 256.0).round() as i64 } else { e.y };
             for layer in picture.iter() {
                 let centre = (next[0] + layer.shift[0] as f64, next[1] + layer.shift[1] as f64);
-                let key =
-                    (pass(layer.kind == LayerKind::Shadow), layer.render_layer.unwrap_or(render_layer), row, e.x, k);
+                // A cover to a ghost to the south or east goes just before the placed ghosts, so the ghost shows
+                // through it. Its shadow keeps its own pass.
+                let shadow = layer.kind == LayerKind::Shadow;
+                let key = if under_ghost && !shadow {
+                    (PLACED_GHOST_PASS, RenderLayer::Decals, row, e.x, k)
+                } else {
+                    (pass(shadow), layer.render_layer.unwrap_or(render_layer), row, e.x, k)
+                };
                 k += 1;
                 drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
             }
@@ -2907,6 +2925,7 @@ mod tests {
             piece: None,
             wall: WallExtras::default(),
             heat_joined: None,
+            ghost_ends: &[],
         }
     }
 
@@ -3287,6 +3306,7 @@ mod tests {
             piece: None,
             wall: WallExtras::default(),
             heat_joined: None,
+            ghost_ends: &[],
         }
     }
 
@@ -3404,5 +3424,36 @@ mod tests {
                 assert_eq!(key.0, PLACED_GHOST_PASS, "{what}: drawn in the placed ghost pass");
             }
         }
+    }
+
+    #[test]
+    fn a_real_cover_to_a_ghost_to_the_south_is_drawn_just_before_the_placed_ghosts() {
+        let mut g = fluid_graphics();
+        let south = [[0, 256]];
+        // A real pipe joined to a ghost: its picture and its cover, the cover in the placed ghost pass.
+        let joined = Fluid::World { joined: &south, open: &[], mirror: false };
+        let real = Placed { ghost_ends: &south, ..fluid_placed("stub", joined, None) };
+        let mut out = Vec::new();
+        assert!(g.place(&real, &mut out));
+        assert_eq!(fluid_sprites(&out).len(), 2, "the picture and the cover");
+        let covers: Vec<&(SortKey, SpriteInstance)> =
+            out.iter().filter(|(key, _)| key.0 == PLACED_GHOST_PASS).collect();
+        assert_eq!(covers.len(), 1, "only the cover is in the placed ghost pass");
+        let (cover_key, cover) = covers[0];
+        assert_eq!(cover_key.1, RenderLayer::Decals);
+        assert_eq!(cover.flags & SPRITE_GHOST, 0, "a real cover, not a ghost sprite");
+        // The placed ghost's own sprites all sort after that cover.
+        let tint = [0.5, 1.0, 0.5, 0.6];
+        let open = Fluid::World { joined: &[], open: &south, mirror: false };
+        let mut ghost_out = Vec::new();
+        let ghost = Placed { ghost: true, layer: None, ..fluid_placed("stub", open, Some(tint)) };
+        assert!(g.place(&ghost, &mut ghost_out));
+        let first_ghost = ghost_out.iter().map(|(key, _)| *key).min().expect("the ghost's sprites");
+        assert!(*cover_key < first_ghost, "the cover sorts before the placed ghost");
+        // Joined alone, with no ghost to meet, the cover is not drawn.
+        let alone = fluid_placed("stub", Fluid::World { joined: &south, open: &[], mirror: false }, None);
+        let mut out = Vec::new();
+        assert!(g.place(&alone, &mut out));
+        assert_eq!(fluid_sprites(&out).len(), 1, "the picture only");
     }
 }
