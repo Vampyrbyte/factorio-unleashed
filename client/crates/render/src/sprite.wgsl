@@ -5,7 +5,8 @@ struct Camera {
     tile: vec2<i32>,
     frac: vec2<f32>,
     pixels_per_tile: f32,
-    _pad: f32,
+    // Game time in ticks, wrapped at SMEAR_WRAP (the placed ghosts' wobble reads it).
+    ticks: f32,
     viewport: vec2<f32>,
 }
 
@@ -17,6 +18,13 @@ const FLAG_MASKED: u32 = 2u;
 const FLAG_ADDITIVE: u32 = 8u;
 // A placed ghost (not a preview): drawn among the frame's sprites, blended as a translucent ghost (fs_sprite).
 const FLAG_GHOST_PLACED: u32 = 32u;
+
+// The placed ghosts' wobble. Measured on 2026-12-24 from 120 game screenshots a tick apart, on columns of
+// ghost chests: each thin row of a ghost shifts sideways by its own amount, rows of the world (not the
+// screen) shift alike, and the shift glides over about 40 ticks. Sizes are in 1/64 tile, one row.
+const SMEAR_ROWS: f32 = 64.0;        // rows per tile
+const SMEAR_MAX: f32 = 0.125;        // the largest shift, in tiles
+const SMEAR_WRAP: u32 = 65536u;      // ticks (lib.rs SMEAR_WRAP); a multiple of the time cells
 
 fn corner(i: u32) -> vec2<f32> {
     var c = array<vec2<f32>, 6>(
@@ -37,6 +45,50 @@ struct Out {
     // The frame's and the mask's uv rectangles (min.xy, max.xy), to keep samples inside them.
     @location(6) @interpolate(flat) uv_rect: vec4<f32>,
     @location(7) @interpolate(flat) mask_rect: vec4<f32>,
+    // The world row (in 1/64 tile, relative to cam.tile.y) that the pixel is on, and how far the uv (and the
+    // mask's uv) move for one tile to the right in the world: a placed ghost's wobble uses them.
+    @location(8) world_row: f32,
+    @location(9) @interpolate(flat) uv_per_tile: vec2<f32>,
+    @location(10) @interpolate(flat) mask_per_tile: vec2<f32>,
+}
+
+// A lattice value in -1..1 for a row cell, a time cell and a seed: a hash, so neighbours don't match.
+fn lattice(row: i32, time: u32, seed: u32) -> f32 {
+    var h = (u32(row) * 0x9E3779B1u) ^ (time * 0x85EBCA77u) ^ (seed * 0xC2B2AE3Du);
+    h ^= h >> 16u;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15u;
+    h *= 0x846CA68Bu;
+    h ^= h >> 16u;
+    return f32(h >> 8u) / 8388607.5 - 1.0;
+}
+
+// Smooth noise in -1..1 over the rows (cells of `rows` rows) and the game time (cells of `ticks` ticks,
+// wrapped at SMEAR_WRAP). Interpolates the four lattice values around the point, smoothstep in both directions.
+fn smear_noise(row: i32, rows: i32, ticks: u32, seed: u32) -> f32 {
+    let rp = f32(row) / f32(rows);
+    let rc = floor(rp);
+    let rf = rp - rc;
+    let rw = rf * rf * (3.0 - 2.0 * rf);
+    let tp = cam.ticks / f32(ticks);
+    let tc = floor(tp);
+    let tf = tp - tc;
+    let tw = tf * tf * (3.0 - 2.0 * tf);
+    let cells = SMEAR_WRAP / ticks;
+    let t0 = u32(tc) % cells;
+    let t1 = (t0 + 1u) % cells;
+    let r0 = i32(rc);
+    let a = mix(lattice(r0, t0, seed), lattice(r0, t1, seed), tw);
+    let b = mix(lattice(r0 + 1, t0, seed), lattice(r0 + 1, t1, seed), tw);
+    return mix(a, b, rw);
+}
+
+// The sideways shift of world row `row`, in tiles: a positive shift moves the picture right. Two noises of
+// the row and the time, one of them rectified (so most shifts are small, a few large), clamped to SMEAR_MAX.
+fn smear(row: i32) -> f32 {
+    let n = 0.42 * smear_noise(row, 4, 32u, 1u) + 0.58 * smear_noise(row, 16, 32u, 2u);
+    let e = abs(smear_noise(row, 16, 64u, 3u));
+    return clamp(n * (1.96 + 12.7 * e * e * e) / SMEAR_ROWS, -SMEAR_MAX, SMEAR_MAX);
 }
 
 @vertex
@@ -55,7 +107,11 @@ fn vs_main(
     @location(10) mask_layer: u32,
     @location(11) rotation: f32,
 ) -> Out {
-    let c = corner(vi);
+    var c = corner(vi);
+    if ((flags & FLAG_GHOST_PLACED) != 0u) {
+        // Grown by SMEAR_MAX on every side, so the wobble has room; the picture keeps its size and place.
+        c = (c - vec2<f32>(0.5)) * (1.0 + 2.0 * SMEAR_MAX / size) + vec2<f32>(0.5);
+    }
     // Turned about the sprite's centre (clockwise on screen: y points down).
     let local = (c - vec2<f32>(0.5)) * size;
     let cs = cos(rotation);
@@ -63,6 +119,8 @@ fn vs_main(
     let turned = vec2<f32>(local.x * cs - local.y * sn, local.x * sn + local.y * cs);
     let rel = vec2<f32>(tile - cam.tile) + offset + 0.5 * size + turned - cam.frac;
     let ndc = rel * cam.pixels_per_tile / (cam.viewport * 0.5);
+    // How the uv moves for one tile to the right: the sprite's own size, with the picture's sign if flipped.
+    let per_tile = vec2<f32>(cs, -sn) / size;
     var out: Out;
     out.pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
     out.uv = mix(uv_min, uv_max, c);
@@ -73,6 +131,9 @@ fn vs_main(
     out.mask_layer = mask_layer;
     out.uv_rect = vec4<f32>(min(uv_min, uv_max), max(uv_min, uv_max));
     out.mask_rect = vec4<f32>(min(mask_uv_min, mask_uv_max), max(mask_uv_min, mask_uv_max));
+    out.world_row = (rel.y + cam.frac.y) * SMEAR_ROWS;
+    out.uv_per_tile = per_tile * (uv_max - uv_min);
+    out.mask_per_tile = per_tile * (mask_uv_max - mask_uv_min);
     return out;
 }
 
@@ -82,8 +143,15 @@ fn vs_main(
 /// both half-cover a pixel there, which let the ground show through as a line.
 fn sharp(uv: vec2<f32>) -> vec2<f32> {
     let dims = vec2<f32>(textureDimensions(atlas));
+    return sharp_at(uv, fwidth(uv * dims));
+}
+
+/// `sharp` with the footprint (the uv's change per pixel, in texels) given, so that it can be taken
+/// before a branch, where derivatives aren't allowed.
+fn sharp_at(uv: vec2<f32>, footprint: vec2<f32>) -> vec2<f32> {
+    let dims = vec2<f32>(textureDimensions(atlas));
     let t = uv * dims;
-    let magnified = fwidth(t) < vec2<f32>(1.0);
+    let magnified = footprint < vec2<f32>(1.0);
     return select(t, floor(t) + 0.5, magnified) / dims;
 }
 
@@ -151,21 +219,53 @@ fn fs_terrain(in: Out) -> @location(0) vec4<f32> {
 const PLACED_GHOST_LIFT: vec3<f32> = vec3<f32>(-0.02, 0.26, 0.26);
 const PLACED_GHOST_GAIN: vec3<f32> = vec3<f32>(0.55, 1.17, 1.11);
 
+/// Whether `uv` lies inside `rect` (min.xy, max.xy), edges included.
+fn within(uv: vec2<f32>, rect: vec4<f32>) -> bool {
+    return all(uv >= rect.xy) && all(uv <= rect.zw);
+}
+
+/// A placed ghost's texel, with its rows shifted sideways by `smear`. The footprints are the unshifted
+/// uvs' (taken by the caller, before the branch). Outside the picture's own rectangle the texel is
+/// transparent, so the grown edge doesn't repeat the picture's last texels.
+fn smeared_texel(in: Out, footprint_uv: vec2<f32>, footprint_mask: vec2<f32>) -> vec4<f32> {
+    let shift = smear(i32(floor(in.world_row)) + cam.tile.y * i32(SMEAR_ROWS));
+    let uv = in.uv - shift * in.uv_per_tile;
+    let mask_uv = in.mask_uv - shift * in.mask_per_tile;
+    var texel = textureSampleLevel(atlas, atlas_sampler, inside(sharp_at(uv, footprint_uv), in.uv_rect), in.layer, 0.0);
+    if (!within(uv, in.uv_rect)) {
+        texel.a = 0.0;
+    }
+    let mask_value = textureSampleLevel(
+        atlas, atlas_sampler, inside(sharp_at(mask_uv, footprint_mask), in.mask_rect), in.mask_layer, 0.0).r;
+    // The mask outside its own rectangle is transparent too, as the picture is.
+    let mask = select(0.0, mask_value, within(mask_uv, in.mask_rect));
+    if ((in.flags & FLAG_MASKED) != 0u) {
+        texel.a *= mask;
+    }
+    return texel;
+}
+
 // The frame's sprites, premultiplied in display values: the colour is the texel encoded back from the linear
 // value the sampler gave, times the tint as written (not clamped: smoke and the too-far tint go over 1). An
-// additive sprite has alpha 0, so the blend adds it. A placed ghost (FLAG_GHOST_PLACED) takes its own colour.
+// additive sprite has alpha 0, so the blend adds it. A placed ghost (FLAG_GHOST_PLACED) takes its own colour,
+// from a texel whose rows wobble sideways (smeared_texel).
 @fragment
 fn fs_sprite(in: Out) -> @location(0) vec4<f32> {
-    let texel = masked_texel(in);
+    // The derivatives are taken here, in uniform control flow: they can't be taken inside the branch.
+    let plain = masked_texel(in);
+    let dims = vec2<f32>(textureDimensions(atlas));
+    let footprint_uv = fwidth(in.uv * dims);
+    let footprint_mask = fwidth(in.mask_uv * dims);
     if ((in.flags & FLAG_GHOST_PLACED) != 0u) {
+        let texel = smeared_texel(in, footprint_uv, footprint_mask);
         let d = srgb_encode(texel.rgb);
         let s = mix(vec3<f32>(dot(d, vec3<f32>(0.2126, 0.7152, 0.0722))), d, 0.5);
         let c = clamp(in.tint.rgb * (PLACED_GHOST_LIFT + PLACED_GHOST_GAIN * s), vec3<f32>(0.0), vec3<f32>(1.0));
         let a = texel.a * in.tint.a;
         return vec4<f32>(c * a, a);
     }
-    let a = texel.a * in.tint.a;
-    return vec4<f32>(srgb_encode(texel.rgb) * in.tint.rgb * a, select(a, 0.0, (in.flags & FLAG_ADDITIVE) != 0u));
+    let a = plain.a * in.tint.a;
+    return vec4<f32>(srgb_encode(plain.rgb) * in.tint.rgb * a, select(a, 0.0, (in.flags & FLAG_ADDITIVE) != 0u));
 }
 
 // Shadows go into the shadow buffer as coverage only (max-blended, so overlaps don't add up); the

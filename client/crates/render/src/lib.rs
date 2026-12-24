@@ -54,13 +54,18 @@ pub struct View {
     pub ticks: f64,
 }
 
+/// The game time, in ticks, at which the placed ghosts' wobble (sprite.wgsl) starts again. A multiple of
+/// the wobble's time cells (32 and 64 ticks), so the wrap has no jump.
+const SMEAR_WRAP: f64 = 65536.0;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CameraUniform {
     tile: [i32; 2],
     frac: [f32; 2],
     pixels_per_tile: f32,
-    _pad: f32,
+    /// Game time in ticks, wrapped at `SMEAR_WRAP`.
+    ticks: f32,
     viewport: [f32; 2],
 }
 
@@ -593,7 +598,7 @@ impl Renderer {
             tile: [tile.x as i32, tile.y as i32],
             frac: [(view.centre.x - tile.x) as f32, (view.centre.y - tile.y) as f32],
             pixels_per_tile: view.pixels_per_tile as f32,
-            _pad: 0.0,
+            ticks: view.ticks.rem_euclid(SMEAR_WRAP) as f32,
             viewport: [self.config.width as f32, self.config.height as f32],
         };
         self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
