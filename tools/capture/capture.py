@@ -9,8 +9,9 @@ Runs a separate Factorio instance (its own config and write directory under
 ~/.cache/factorio-unleashed/capture, so the normal install's settings, mods and saves aren't touched)
 with the bridge and the unleashed-capture mod, windowed on OUTPUT (default DP-2), on a copy of SAVE.
 Then:
-  1. the client draws the view offscreen once it has loaded (`unleashed --offscreen`): ours.png;
-  2. the capture mod takes the game's screenshot of the same view: game.png;
+  1. the client loads the view offscreen and says when it is ready (`unleashed --offscreen --sync`);
+  2. both pictures are taken at the same tick: the client draws the view then, ours.png, and the capture mod
+     takes the game's screenshot of the same view, game.png;
   3. diff.py compares them: diff.png (heatmap), compare.png (side by side), and a score.
 
 Without --save, a fixed-seed freeplay map is made once and reused (no intro dialog, no crash site).
@@ -24,7 +25,7 @@ fed and emptied by inserters, with a splitter, an underground pair, a side-load 
 driving a circle and a character walking a square, kept moving by the capture mod.
 --daytime sets the time of day (0 noon, 0.5 midnight; default noon): the capture mod sets and freezes it on the
 surface (so lamps light as they would then), the screenshot is taken at it, and the client draws it. The surface
-is frozen at that time of day, a long session would otherwise run into dusk. Both pictures are of the same tick:
+is frozen at that time of day. A long session would otherwise run into dusk. Both pictures are of the same tick:
 the client says when its view has settled, and the game's screenshot is taken SHOT_LEAD ticks later.
 --window-grab also saves window.png: a grab of the game's own window, with the GUI hidden, for overlays
 (such as pole supply areas) that the game's screenshot leaves out.
@@ -476,9 +477,13 @@ def parse_ready(line):
     return int(m[1]) if m else None
 
 
-def client_failure(log_path):
-    """The message for a failed client: the end of its log."""
-    return "the client failed:\n" + log_path.read_text()[-3000:]
+def client_failure(log_path, code):
+    """The message for a failed client: its exit code (or the signal that killed it), then the end of its log."""
+    if code < 0:
+        head = f"the client was killed (signal {-code}; the tool kills it after its --timeout + 30 s):\n"
+    else:
+        head = f"the client failed (exit code {code}):\n"
+    return head + log_path.read_text()[-3000:]
 
 
 def capture_pair(args, out, name, at, zoom, size, water_tick=0, daytime=None, hand=None, cursor=None):
@@ -504,11 +509,13 @@ def capture_pair(args, out, name, at, zoom, size, water_tick=0, daytime=None, ha
                 if ready is not None:
                     break
             if ready is None:
-                proc.wait()
-                sys.exit(client_failure(log_path))
+                sys.exit(client_failure(log_path, proc.wait()))
             shot_tick = ready + SHOT_LEAD
-            proc.stdin.write(f"{shot_tick + 1}\n")
-            proc.stdin.close()
+            try:
+                proc.stdin.write(f"{shot_tick + 1}\n")
+                proc.stdin.close()
+            except BrokenPipeError:  # the client has gone before it read its tick: say why, as when stdout ends
+                sys.exit(client_failure(log_path, proc.wait()))
             shot, tick = take_screenshot(args, name, at, zoom, size, water_tick, daytime or 0, hand, at_tick=shot_tick)
             shutil.copyfile(shot, out / "game.png")
             code = proc.wait()
@@ -518,7 +525,7 @@ def capture_pair(args, out, name, at, zoom, size, water_tick=0, daytime=None, ha
                 proc.kill()
             proc.wait()
     if code != 0:
-        sys.exit(client_failure(log_path))
+        sys.exit(client_failure(log_path, code))
     wrote = [l for l in log_path.read_text().splitlines() if "wrote" in l]
     if wrote:
         log("client " + wrote[-1].split("] ", 1)[-1])

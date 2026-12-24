@@ -1769,7 +1769,7 @@ script.on_event(defines.events.on_udp_packet_received, function(event)
   if not ok2 then
     answer = { t = "shot_error", id = msg.id, error = tostring(answer) }
   elseif answer == nil then
-    return -- a shot waiting for its tick: on_tick replies
+    return -- a shot waiting for its tick (on_tick replies), or an ignored burst
   end
   -- Sent by the server in multiplayer (instance 0), by the local game in single-player (as the bridge does).
   reply(event.source_port, game.is_multiplayer() and 0 or nil, answer)
