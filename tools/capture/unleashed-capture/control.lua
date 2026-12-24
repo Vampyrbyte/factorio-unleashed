@@ -1932,6 +1932,12 @@ local function place_entity(surface, cx, cy, p, missing)
   if not ok or not e then
     missing[#missing + 1] = (p.ghost == true and "place ghost " or "place ") .. tostring(p.name)
   else
+    if p.recipe ~= nil then
+      local recipe = tostring(p.recipe)
+      if not pcall(function() e.set_recipe(recipe) end) then
+        missing[#missing + 1] = "recipe " .. recipe
+      end
+    end
     if p.ghost ~= true then
       insert_items(e, p.insert, missing)
     end
@@ -1983,6 +1989,8 @@ end
 -- A `place` entry with "stack" (an item's name) and "dx", "dy" lays one of that item on the ground at (X+DX, Y+DY),
 -- as a dropped item lies; it has no "name".
 -- A `place` entity may have "insert": [[NAME, COUNT], ...], put into it after it is built (a chest's contents).
+-- A `place` entity may have "recipe": NAME, set on it with set_recipe after it is built (a crafting machine's
+-- recipe). One that can't be set is added to `missing` as "recipe NAME".
 -- Each item named in `items` is first taken out of the main inventory altogether, so the count it ends with is the
 -- setup's own, not what an earlier case left there.
 -- look.py adds X and Y from the case's `at`.
@@ -2056,7 +2064,9 @@ end
 -- the tile (X,Y), counts the player's main inventory and names the item on the cursor. Each entity is
 -- {"name","type","ghost","dx","dy","dir"}, with dx and dy from the tile's centre. Undergrounds also get "io"
 -- ("input" or "output"), and "mirror":true is given only for a mirrored entity. A real entity with items in its
--- inventories has "contents", {NAME: COUNT} over all of them (left out when it has none). The reply is
+-- inventories has "contents", {NAME: COUNT} over all of them (left out when it has none). An entity with a recipe
+-- (a crafting machine) has "recipe", the recipe's name; left out when it has none (get_recipe raises for an
+-- entity without one). The reply is
 -- {"t":"state","entities","inventory","cursor"}: an empty cursor is "", and an empty list or inventory arrives as [].
 local function state(msg)
   local player = game.get_player(1)
@@ -2091,6 +2101,8 @@ local function state(msg)
         local contents = contents_of(e)
         if next(contents) ~= nil then item.contents = contents end
       end
+      local okr, recipe = pcall(function() return e.get_recipe() end)
+      if okr and recipe then item.recipe = recipe.name end
       entities[#entities + 1] = item
     end
   end

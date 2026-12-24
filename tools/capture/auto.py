@@ -100,7 +100,8 @@ def entity_matches(want, got):
 
     Name, dx and dy must match, and ghost (false unless the entry says so). dir, io and mirror are compared
     only where the entry gives them. contents (item name to count) must be equal where the entry gives it;
-    an entity with no contents counts as {}.
+    an entity with no contents counts as {}. recipe (a name) is compared where the entry gives it, and null
+    there means no recipe.
     """
     if want["name"] != got.get("name"):
         return False
@@ -112,6 +113,8 @@ def entity_matches(want, got):
         if key in want and want[key] != got.get(key, False if key == "mirror" else None):
             return False
     if "contents" in want and (want["contents"] or {}) != (got.get("contents") or {}):
+        return False
+    if "recipe" in want and want["recipe"] != got.get("recipe"):
         return False
     return True
 
@@ -143,6 +146,8 @@ def describe(e):
         text += " mirror"
     if "contents" in e:
         text += " contents " + json.dumps(e["contents"] or {}, sort_keys=True)
+    if "recipe" in e:
+        text += f" recipe {e['recipe'] or 'none'}"
     return text
 
 
@@ -380,6 +385,20 @@ def self_test():
     assert judge(case, reply(), reply(), log) == []
     assert judge(case, reply(), reply(), log + "[t INFO  unleashed] hand: empty\n") == ["hand: '', expected 'transport-belt'"]
     assert judge(case, reply(), reply(), log + "[t INFO  unleashed] hand: flipped\n") == []
+
+    # A recipe is compared where the entry gives it; null means none, and an entity without one has none.
+    machine = ent("assembling-machine-2", 0.5, 0.5, recipe="iron-gear-wheel")
+    bare = ent("assembling-machine-2", 0.5, 0.5)
+    machine_want = {"name": "assembling-machine-2", "dx": 0.5, "dy": 0.5}
+    gear = {"expect": {"entities": [dict(machine_want, recipe="iron-gear-wheel")], "exact": False}}
+    assert judge(gear, reply(), reply([machine]), started) == []
+    assert judge(gear, reply(), reply([bare]), started) != []
+    assert judge(gear, reply(), reply([ent("assembling-machine-2", 0.5, 0.5, recipe="copper-cable")]), started) != []
+    no_recipe = {"expect": {"entities": [dict(machine_want, recipe=None)]}}
+    assert judge(no_recipe, reply(), reply([bare]), started) == []
+    assert judge(no_recipe, reply(), reply([machine]), started) != []
+    # Without recipe in the entry, the entity's recipe is not looked at.
+    assert judge({"expect": {"entities": [machine_want]}}, reply(), reply([machine]), started) == []
     print("self-test passed")
 
 
