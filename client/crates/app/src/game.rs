@@ -1350,8 +1350,8 @@ impl Game {
         let (sim_tick, _) = belt_time(ticks);
         // The preview and ghost tints, read before the graphics are borrowed mutably.
         let tints: Option<PreviewTints> = building_of(self.graphics.as_ref()).map(|db| db.tints);
-        // Ghosts in reach, as (prototype, x, y, dir, belt output): drawn tinted after the entities.
-        let mut ghosts: Vec<(u32, i64, i64, u8, bool)> = Vec::new();
+        // Ghosts in reach, as (prototype, entity): drawn tinted after the entities.
+        let mut ghosts: Vec<(u32, &Entity)> = Vec::new();
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
         // Decoratives in reach, at their tiles: they are on the ground pass (their render layer).
         if let Some(g) = graphics.as_mut() {
@@ -1485,7 +1485,7 @@ impl Game {
                 for e in &chunk.entities {
                     if let Some(id) = e.ghost {
                         // A ghost is drawn tinted, after the entities (not with its own look).
-                        ghosts.push((id, e.x, e.y, e.dir, e.belt_output));
+                        ghosts.push((id, e));
                         continue;
                     }
                     if e.unit != 0 && w.movers.contains_key(&e.unit) {
@@ -1624,10 +1624,16 @@ impl Game {
         }
         // Ghosts: their entity's picture, tinted as ghosts, in the ghost pass (not animated).
         if let (Some(g), Some(tints)) = (graphics.as_mut(), tints) {
-            for &(id, x, y, dir, belt_output) in &ghosts {
+            for &(id, e) in &ghosts {
                 let Some(p) = w.entity_protos.get(&id) else { continue };
-                let placed =
-                    Placed { ghost: true, ..tinted(&p.name, &p.kind, x, y, dir, belt_output, tints.ghost, None) };
+                let (x, y, dir, belt_output) = (e.x, e.y, e.dir, e.belt_output);
+                // Its pipe connections come from the bridge as a real entity's do (empty without them).
+                let fluid = Fluid::World { joined: &e.fluid_joined, open: &e.fluid_open, mirror: e.mirror };
+                let placed = Placed {
+                    ghost: true,
+                    fluid,
+                    ..tinted(&p.name, &p.kind, x, y, dir, belt_output, tints.ghost, None)
+                };
                 let (placed, caps) =
                     if p.kind == "transport-belt" { shape_belt(ghost_belts, placed) } else { (placed, [None, None]) };
                 for cap in caps.iter().flatten() {

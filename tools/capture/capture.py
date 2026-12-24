@@ -132,7 +132,7 @@ def parse_args():
                     help="with --game-only: save the game as _autosave-NAME.zip in the instance's saves, once the "
                          "screenshot is taken")
     ap.add_argument("--every", type=int, help="ticks between --burst screenshots (default 1)")
-    ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics", "movers", "splitters", "ghosts", "ghosts-bare", "pipe-ends", "preview", "inserter_stress"],
+    ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics", "movers", "splitters", "ghosts", "ghosts-bare", "pipe-ends", "pipe-joins", "preview", "inserter_stress"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
     ap.add_argument("--place", action="append", type=parse_place, default=[], metavar="NAME,DX,DY[,DIR]",
@@ -562,6 +562,9 @@ def paint_scene(args, scene, at):
     placed = reply.get("placed")
     log(f"painted scene {scene} at {at}" + (f" (placed {placed})" if placed is not None else "")
         + (f" (failed: {reply['failed']})" if reply.get("failed") else ""))
+    for e in reply.get("ends") or []:
+        log(f"  {e['name']}{' (ghost)' if e['ghost'] else ''} at {e['x']},{e['y']}: "
+            + (e.get("error") or f"{e['fluids']} fluid storages, {json.dumps(e['list'])}"))
     return reply
 
 

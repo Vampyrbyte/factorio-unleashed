@@ -25,6 +25,8 @@
 -- kept moving by the mod.
 -- "ghosts" / "ghosts-bare" ghosts beside real entities on grass, and the same without the ghosts.
 -- "pipe-ends" four lone pipes to ground facing each way, as ghosts and real.
+-- "pipe-joins" ghosts of fluid entities, lone and beside pipes and other ghosts; the reply's `ends` has the pipe
+-- connections the game reports for each.
 -- "preview" belts for held-item previews: a lone north belt, two north belts side by side, another lone north belt, an east belt, and north ghost belts (lone and a pair).
 -- "splitters" three splitters fed and emptied by loaders on infinity chests: an output priority, a
 -- blocked output and saturated inputs.
@@ -975,6 +977,78 @@ local function pipe_ends_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
 end
 
+-- What the game says of an entity's (or a ghost's) pipe connections: how many fluid storages it has, and each
+-- connection as its type, where it leads from the entity and what it is joined to; or the error.
+local function connections_of(e)
+  local ok, n = pcall(function() return e.fluids_count end)
+  if not ok then return { error = tostring(n) } end
+  local out = { fluids = n, list = {} }
+  for i = 1, n do
+    local okc, conns = pcall(function() return e.get_fluid_box_pipe_connections(i) end)
+    if not okc then return { fluids = n, error = tostring(conns) } end
+    for _, c in pairs(conns or {}) do
+      out.list[#out.list + 1] = {
+        type = c.connection_type, x = c.target_position.x - e.position.x, y = c.target_position.y - e.position.y,
+        joined = c.target ~= nil,
+      }
+    end
+  end
+  return out
+end
+
+-- Ghosts of fluid entities on grass. Row cy: a pipe-to-ground facing north with, on its open side, a ghost
+-- pipe-to-ground, a real pipe, a ghost pipe, and a ghost pipe beside a real pipe-to-ground. Row cy + 5: lone ghosts of
+-- a pump, a storage tank, a boiler and a chemical plant. Row cy + 10: the same, real.
+local function pipe_joins_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local area = { { cx - 2, cy - 4 }, { cx + 19, cy + 13 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 4, cy + 12 do
+    for x = cx - 2, cx + 18 do
+      tiles[#tiles + 1] = { name = "grass-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  local D = defines.direction
+  local made, failed = {}, {}
+  local function put(name, x, y, dir, ghost)
+    local at = { cx + x + 0.5, cy + y + 0.5 }
+    local e
+    if ghost then
+      e = surface.create_entity { name = "entity-ghost", inner_name = name, position = at, direction = dir, force = "player" }
+    else
+      e = surface.create_entity { name = name, position = at, direction = dir, force = "player" }
+    end
+    if e then made[#made + 1] = { e = e, name = name, ghost = ghost } else failed[#failed + 1] = name end
+  end
+  put("pipe-to-ground", 0, 0, D.north, true)
+  put("pipe-to-ground", 0, -1, D.south, true)
+  put("pipe-to-ground", 4, 0, D.north, true)
+  put("pipe", 4, -1, D.north, false)
+  put("pipe-to-ground", 8, 0, D.north, true)
+  put("pipe", 8, -1, D.north, true)
+  put("pipe-to-ground", 12, 0, D.north, false)
+  put("pipe", 12, -1, D.north, true)
+  for row = 0, 1 do
+    local y = 5 + 5 * row
+    put("pump", 0, y, D.north, row == 0)
+    put("storage-tank", 4, y, D.north, row == 0)
+    put("boiler", 9, y, D.north, row == 0)
+    put("chemical-plant", 14, y, D.north, row == 0)
+  end
+  local ends = {}
+  for _, m in ipairs(made) do
+    local c = connections_of(m.e)
+    c.name, c.ghost, c.x, c.y = m.name, m.ghost, m.e.position.x - cx, m.e.position.y - cy
+    ends[#ends + 1] = c
+  end
+  return { t = "scene_done", id = msg.id, placed = #made, failed = failed, ends = ends }
+end
+
 -- Belts for measuring the held-item preview (held items face north). Row cy + 0.5: a lone north belt
 -- (cx + 0.5), two north belts side by side (cx + 4.5, cx + 5.5) for a splitter held over both, another
 -- lone north belt (cx + 8.5), and an east belt (cx + 11.5) for an inserter held over a belt. Row cy + 3.5:
@@ -1370,6 +1444,9 @@ local function scene(msg)
   end
   if msg.name == "pipe-ends" then
     return pipe_ends_scene(msg, surface)
+  end
+  if msg.name == "pipe-joins" then
+    return pipe_joins_scene(msg, surface)
   end
   if msg.name == "preview" then
     return preview_scene(msg, surface)
