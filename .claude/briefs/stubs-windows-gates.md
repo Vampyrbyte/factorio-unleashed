@@ -28,7 +28,8 @@ parallel. RO2 is three commits: RO2a tank window, RO2b gates, RO2c reactor.
 
 **Files:** `mod/scripts/world_chunk.lua`, `docs/PROTOCOL.md`, `tests/fake_factorio.lua`, `tests/world/03_research_circuits_map.py`.
 
-1. `world_chunk.lua`, `heat_mask(entity)`: on a `reactor` and its ghost, a bitmask `hc`, omitted when 0: bit i - 1 is set when
+1. `world_chunk.lua`, `heat_mask(entity)`: on a `reactor` and its ghost, a bitmask `hc`, omitted when 0 (`extra_of_type`
+   adds it on its final path, after `with_joins`, when the type or `ghost_type` is `reactor`): bit i - 1 is set when
    connection i of the prototype's `heat_buffer_prototype.connections` (for a ghost, `ghost_prototype`'s) is joined. Joined: the
    tile beyond it (the reactor's position plus the connection's `position`, plus one tile along its `direction`) lies in one of
    `heat_neighbours`, tested on the neighbour's `bounding_box` rounded outwards as `heat_sides` does. Share that test with
@@ -63,18 +64,25 @@ and the files with `Entity {` or `Placed {` literals the compiler names.
 0), at the entity's position plus that centre. Tanks' ghosts and previews too, tinted like the rest.
 
 **RO2b, gates.**
-1. `EntityGraphics`, type "gate": `pub opening_speed: Option<f32>`, and the animation's frame count (the horizontal one's
-   first layer). Type "wall": `diode_green` (`wall_diode_green`) beside `diode`.
+1. `EntityGraphics`, type "gate": `pub opening_speed: Option<f32>`, and `pub gate_frames: u32` (`frame_count` of
+   `horizontal_animation.layers[0]`, at least 1). Type "wall": `diode_green` (`wall_diode_green`) beside `diode`.
 2. `machines.rs`: `GateClocks`, by unit number, like `RunClocks`: `open(&mut self, unit, state, speed, now) -> f64`, how far open
    the gate is (0 to 1). State 0 is 0 and state 2 is 1 at once; state 1 grows and state 3 shrinks by `speed` a tick from where
-   it was, clamped; a gate first seen opening starts at 0, first seen closing at 1. `forget_older` as the others, called beside
+   it was, clamped; a gate first seen opening starts at 0, first seen closing at 1. Each call moves
+   it by `(now - last).max(0) * speed` in the direction of the state passed now (as `RunClocks::advance` does with `runs`), then
+   stores `now`; a first call returns the starting value without moving. `forget_older` as the others, called beside
    theirs.
-3. `game.rs`: a real gate with a unit number gets a `MachineLook` whose `progress` is its frame:
-   `(open * frames).floor().min(frames - 1)`, as splitters get theirs (`state: 0`, `fade: 0.0`). Without a state: closed.
+3. `game.rs`: a real gate with a unit number gets a `MachineLook` whose `progress` is its frame, from
+   `machines.rs`'s new `pub fn gate_frame(open: f64, frames: u32) -> f64` = `(open * frames as f64).floor().min(frames as f64 - 1.0)`
+   (16 frames: 0 → 0, 0.5 → 8, 1 → 15), as splitters get theirs (`state: 0`, `fade: 0.0`). Without a state: closed. Without `opening_speed`: no `MachineLook`.
    The gate's `wall_patch` takes the same frame. Ghosts and previews stay closed.
 4. `Joints` also maps gates' tiles to whether they're fully open (`states` = 2). `WallExtras` gets `open: u8`: of the sides in
    `gates`, those whose gate is open; `place_inner` draws `diode_green` there instead of `diode`.
-   Ghosts of gates are never open.
+   Ghosts of gates are never open. `add_entity(e, protos, states: &HashMap<u64, i64>)` (the call in game.rs passes `&w.states`)
+   stores a real gate with `states.get(&e.unit) == Some(&2)` as open. New `pub fn open_gates(&self, x: i64, y: i64, gates: u8) -> u8`: the
+   bits of `gates` whose neighbouring tile (N, E, S, W) is an open gate; `joint_looks` sets `open` from it (`joined >> 4`).
+5. `extra_layers` ends in a catch-all arm for `wall_patch`: give it explicit arms for `"diode_green"` and, for tanks, `"window"`. The
+   extras loop passes `e.machine.map_or(0.0, |m| m.progress)` instead of `0.0` as progress (the other extras aren't animated).
 
 **RO2c, reactor.**
 1. `world`: `Entity` gets `pub heat_joined: u32` from `extra.hc` (0 without).
@@ -84,9 +92,10 @@ and the files with `Entity {` or `Placed {` literals the compiler names.
    `connection_patches_disconnected` (a sheet with `variation_count`; the disconnected one starts at `y`). Empty when a sheet is
    missing. The `heat_connection_patches_*` and `heat_lower_layer_picture` (the glow when hot) are not drawn yet.
 3. `Placed` gets `pub heat_joined: Option<u32>`: `Some` for real reactors and ghosts (from the bridge), `None` elsewhere, and
-   then no patches are drawn (a held preview, as now). `place_inner` pushes the patches before the main layers, sub-key 0, each
-   at the entity's position plus `at`; push order: lower layer, patches, body. Check that `under_parts` come before the
-   patches; if `resolve` puts them into the main layers, push the patches after those layers and before the body's.
+   then no patches are drawn (a held preview, as now). `EntityGraphics` gets `pub lower_layers: usize`, the number of layers `lower_layer_picture`
+   resolves to (0 for other types): `resolve` puts them first in the main layers' list. In `place_inner`'s main loop, push the patches
+   just before layer `i == lower_layers` (the body), with sub-key `lower_layers.saturating_sub(1)`, each at the entity's position
+   plus `at`. The stable sort then gives lower layer, patches, body.
 
 **Tests:** the window's centre and order; `GateClocks` through opening, reversal half way, first seen in each state; the gate's frame
 at 0, half and 1; a wall between an open and a closed gate gets one green and one red lamp; patch i at connection i, joined
