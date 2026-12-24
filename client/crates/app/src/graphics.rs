@@ -258,6 +258,14 @@ const SUPPLY_AREA_ALPHA: f32 = 0.275;
 /// A held pole's own supply area's alpha: measured in the game window (fit from two grounds).
 const HELD_AREA_ALPHA: f32 = 0.8;
 
+/// How dark an item's shadow on the ground is: its picture in black at this strength. Measured in the game
+/// (2026-12-24, the best of 108 fits over strengths 0.4 to 0.6 for a gear, a circuit and uranium).
+const GROUND_SHADOW_ALPHA: f32 = 0.5;
+
+/// How far an item's shadow on the ground lies right of and below the item, in tiles, on each axis. Measured in
+/// the game with the alpha above (the best of offsets 0 to 5 pixels).
+const GROUND_SHADOW_SHIFT: f64 = 1.0 / 32.0;
+
 /// Which pipe connections an entity draws: their pictures and covers (and, for a preview, a flow
 /// arrow at each). Pipe connections are only drawn where the entity's fluid boxes have them.
 #[derive(Clone, Copy, Default)]
@@ -1385,6 +1393,30 @@ impl Graphics {
         drawn
     }
 
+    /// Adds an item lying on the ground, centred on `centre` (tiles): its shadow, then its picture. The shadow is
+    /// the first layer of the picture in black, in the ground pass, so it lies under its own item and over the
+    /// item to the north. False when it has no picture or it is still loading.
+    pub fn place_ground_item(
+        &mut self,
+        name: &str,
+        variation: u32,
+        centre: (f64, f64),
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) -> bool {
+        let Some(layers) = self.item_layers(name, variation) else { return false };
+        let Some(layer) = layers.first() else { return false };
+        // Sorted by the spot's row and column, as belt items are: an item further south is drawn after this one.
+        let row = (centre.1 * 256.0) as i64;
+        let column = (centre.0 * 256.0) as i64;
+        let c = (
+            centre.0 + layer.shift[0] as f64 + GROUND_SHADOW_SHIFT,
+            centre.1 + layer.shift[1] as f64 + GROUND_SHADOW_SHIFT,
+        );
+        let shadow = (0, RenderLayer::Item, row, column, 0);
+        self.push_frame(layer, 0.0, c, layer.size_tiles(), [0.0, 0.0, 0.0, GROUND_SHADOW_ALPHA], shadow, None, out);
+        self.place_item(name, variation, centre, (0, RenderLayer::Item, row, column, 1), out)
+    }
+
     /// Adds the sprites of hanging copper wires and their shadows to `out`.
     pub fn place_wires(&mut self, wires: &[WireEnds], out: &mut Vec<(SortKey, SpriteInstance)>) {
         let Some(style) = self.db.as_ref().and_then(|db| db.wires.clone()) else { return };
@@ -2401,6 +2433,79 @@ mod tests {
         let mut out = Vec::new();
         assert!(g.place(&plain, &mut out));
         assert_eq!(out.len(), 1);
+    }
+
+    /// A graphics database with one item `gear` whose variations are the given layer lists, every picture ready.
+    fn ground_item_graphics(variations: Vec<Vec<Layer>>) -> Graphics {
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        for layer in variations.iter().flatten() {
+            g.regions.insert(
+                layer.rect.clone(),
+                Region::Ready(AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] }),
+            );
+        }
+        let gear = unleashed_assets::ItemGraphics { variations, module: None };
+        g.db = Some(GraphicsDb { items: HashMap::from([("gear".to_string(), gear)]), ..Default::default() });
+        g
+    }
+
+    /// A one-picture layer of `size` pixels, unshifted.
+    fn item_layer(file: &str, size: u32) -> Layer {
+        Layer {
+            rect: SpriteRect { file: Arc::from(file), x: 0, y: 0, w: size, h: size },
+            scale: 1.0,
+            shift: [0.0, 0.0],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            render_layer: None,
+            anim: None,
+        }
+    }
+
+    #[test]
+    fn a_ground_item_shadow_sorts_just_before_it_and_a_southern_item_after_both() {
+        let mut g = ground_item_graphics(vec![vec![item_layer("gear.png", 32)]]);
+        let mut north = Vec::new();
+        assert!(g.place_ground_item("gear", 0, (2.0, 3.0), &mut north));
+        let mut south = Vec::new();
+        assert!(g.place_ground_item("gear", 0, (2.0, 3.5), &mut south));
+        let (shadow, picture) = (north[0].0, north[1].0);
+        assert_eq!(shadow.0, 0, "the shadow is in the ground pass, not the shadow pass");
+        assert!(shadow < picture, "the shadow lies under its item");
+        assert!(picture < south[0].0, "an item further south is drawn after both");
+        assert!(north.iter().chain(&south).all(|(k, _)| k.0 < SHADOW_PASS), "everything is before the shadow pass");
+    }
+
+    #[test]
+    fn a_ground_item_shadow_is_black_at_half_strength_and_a_32nd_of_a_tile_down_right() {
+        let mut g = ground_item_graphics(vec![vec![item_layer("gear.png", 32)]]);
+        let mut out = Vec::new();
+        g.place_ground_item("gear", 0, (2.0, 3.0), &mut out);
+        assert_eq!(out.len(), 2);
+        let (_, shadow) = &out[0];
+        let (_, picture) = &out[1];
+        assert_eq!(shadow.tint, [0.0, 0.0, 0.0, GROUND_SHADOW_ALPHA]);
+        assert_eq!(picture.tint, [1.0; 4]);
+        // Each sprite's north-west corner: the tile plus the offset.
+        let corner =
+            |s: &SpriteInstance| (s.tile[0] as f64 + s.offset[0] as f64, s.tile[1] as f64 + s.offset[1] as f64);
+        let (sx, sy) = corner(shadow);
+        let (px, py) = corner(picture);
+        assert!((sx - px - 1.0 / 32.0).abs() < 1e-4 && (sy - py - 1.0 / 32.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_ground_item_has_one_shadow_however_many_layers_its_picture_has() {
+        let two = vec![item_layer("gear-a.png", 32), item_layer("gear-b.png", 32)];
+        let mut g = ground_item_graphics(vec![two]);
+        let mut out = Vec::new();
+        assert!(g.place_ground_item("gear", 0, (2.0, 3.0), &mut out));
+        assert_eq!(out.len(), 3, "one shadow, then the two pictures");
+        let subs: Vec<u16> = out.iter().map(|(k, _)| k.4).collect();
+        assert_eq!(subs, [0, 1, 2]);
     }
 
     /// A storage tank whose window background (tinted grey) lies under its picture, centred one tile north of

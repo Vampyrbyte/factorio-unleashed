@@ -1925,11 +1925,25 @@ local function place_entity(surface, cx, cy, p, missing)
   end
 end
 
--- Builds each entry of a setup's `place` list: an entity, or a tile entry (one with "tile", see place_floor).
+-- Lays one item on the ground at the entry's spot (one with "stack", the item's name; see play_setup).
+local function place_item_on_ground(surface, cx, cy, p, missing)
+  local position = { cx + (tonumber(p.dx) or 0) + 0.5, cy + (tonumber(p.dy) or 0) + 0.5 }
+  local ok, e = pcall(function()
+    return surface.create_entity { name = "item-on-ground", position = position, stack = { name = tostring(p.stack), count = 1 } }
+  end)
+  if not ok or not e then
+    missing[#missing + 1] = "place item " .. tostring(p.stack)
+  end
+end
+
+-- Builds each entry of a setup's `place` list: an entity, a tile entry (one with "tile", see place_floor), or an
+-- item on the ground (one with "stack", see place_item_on_ground).
 local function place_entities(surface, cx, cy, list, missing)
   for _, p in ipairs(list or {}) do
     if p.tile ~= nil then
       place_floor(surface, cx, cy, p, missing)
+    elseif p.stack ~= nil then
+      place_item_on_ground(surface, cx, cy, p, missing)
     else
       place_entity(surface, cx, cy, p, missing)
     end
@@ -1949,6 +1963,8 @@ end
 -- A `place` entry with "tile" (a tile name, such as water or landfill) and "x0", "x1", "y0", "y1" (tiles from
 -- the same (X,Y), both ends included) lays that tile over the rectangle, as the game does when a floor is laid;
 -- "after":N lays it N ticks later instead.
+-- A `place` entry with "stack" (an item's name) and "dx", "dy" lays one of that item on the ground at (X+DX, Y+DY),
+-- as a dropped item lies; it has no "name".
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   storage.blasts = nil -- an earlier case's explosives that are still to come

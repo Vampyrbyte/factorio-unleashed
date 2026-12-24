@@ -9,8 +9,8 @@ pub mod walk;
 use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
-    CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, NamedProtos,
-    ServerMsg, Sky, States,
+    CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, GroundItem,
+    NamedProtos, PickedUp, ServerMsg, Sky, States,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -275,6 +275,14 @@ pub struct World {
     pub mover_period: u32,
     /// The tick of the latest complete `mv` round (the tick its last part was sent at).
     pub movers_tick: u64,
+    /// Items lying on the ground round the focus, from the latest complete `gi` update, less the ones
+    /// `pku` has since taken off the ground.
+    pub ground_items: Vec<GroundItem>,
+    /// The tick of the newest `gi` update used, or of the newest pickup off the ground: an older update
+    /// is late and is ignored.
+    gi_tick: u64,
+    /// The tick of the `gi` update being collected, and its parts by part number (1 from).
+    gi_round: (u64, HashMap<u32, Vec<GroundItem>>),
     /// The quickbar's 100 slots (`qb`), "" for empty; empty until the bridge sends it.
     pub quickbar: Vec<String>,
     /// The quickbar's active page, 1-10 (1 until the bridge says).
@@ -315,6 +323,9 @@ impl Default for World {
             char_info: None,
             mover_period: 2,
             movers_tick: 0,
+            ground_items: Vec::new(),
+            gi_tick: 0,
+            gi_round: (0, HashMap::new()),
             quickbar: Vec::new(),
             quickbar_page: 1,
             main_slots: Vec::new(),
@@ -420,6 +431,10 @@ impl World {
                     self.movers_tick = tick.unwrap_or(self.tick);
                 }
             }
+            ServerMsg::GroundItems { part, parts, items } => {
+                self.ground_part(tick.unwrap_or(self.tick), *part, *parts, items);
+            }
+            ServerMsg::PickedUp(p) => self.ground_picked_up(p),
             ServerMsg::Sky(sky) => self.sky = Some(*sky),
             ServerMsg::Planet(day) => self.day = day.clone(),
             ServerMsg::States(st) => self.states(st),
@@ -438,7 +453,6 @@ impl World {
             ServerMsg::Slots { main: None } => {}
             // The client doesn't take these in yet (the app does).
             ServerMsg::HandEvents(_)
-            | ServerMsg::PickedUp(_)
             | ServerMsg::BeltSim(_)
             | ServerMsg::Notice(_)
             | ServerMsg::PoleWires { .. }
@@ -461,7 +475,40 @@ impl World {
         tiles + REACH_SLACK
     }
 
+    /// Takes in one part of a `gi` update sent on `tick`. A part of an older update is ignored, and a newer
+    /// one starts a new round, which drops the unfinished one: a lost part loses its update. When all the
+    /// parts are in, they replace `ground_items`.
+    fn ground_part(&mut self, tick: u64, part: u32, parts: u32, items: &[GroundItem]) {
+        let parts = parts.max(1);
+        if tick < self.gi_tick || tick < self.gi_round.0 || part == 0 || part > parts {
+            return;
+        }
+        if tick > self.gi_round.0 {
+            self.gi_round = (tick, HashMap::new());
+        }
+        self.gi_round.1.insert(part, items.to_vec());
+        if (1..=parts).all(|p| self.gi_round.1.contains_key(&p)) {
+            self.ground_items = (1..=parts).flat_map(|p| self.gi_round.1[&p].iter().copied()).collect();
+            self.gi_tick = tick;
+        }
+    }
+
+    /// Takes off the ground the items `pku` picked up off it (a record with key 0 and nothing of its stack left
+    /// there): the first ground item with the same id and spot. Each one removed moves `gi_tick` to the
+    /// pickup's tick, so an older update can't bring it back.
+    fn ground_picked_up(&mut self, p: &PickedUp) {
+        for pick in p.items.iter().filter(|i| i.key == 0 && i.left == 0) {
+            if let Some(at) = self.ground_items.iter().position(|g| g.item == pick.item && g.at == pick.at) {
+                self.ground_items.remove(at);
+                self.gi_tick = self.gi_tick.max(p.tick);
+            }
+        }
+    }
+
     fn clear_world(&mut self) {
+        self.ground_items.clear();
+        self.gi_round = (0, HashMap::new());
+        self.gi_tick = 0;
         self.states.clear();
         self.lamp_colours.clear();
         self.always_on.clear();
@@ -1235,5 +1282,101 @@ mod tests {
         w.apply(None, &ServerMsg::Removed(EntityRef { unit: 9, proto: 3, x: 256, y: 256 }));
         assert!(!w.states.contains_key(&9));
         assert!(!w.statuses.contains_key(&9));
+    }
+
+    /// Applies one line from the bridge.
+    fn feed(w: &mut World, line: &str) {
+        let env = unleashed_protocol::parse_line(line).unwrap();
+        w.apply(env.tick, &env.msg);
+    }
+
+    /// The item ids of the world's ground items, in order.
+    fn ground_ids(w: &World) -> Vec<u32> {
+        w.ground_items.iter().map(|g| g.item).collect()
+    }
+
+    #[test]
+    fn two_ground_parts_make_one_list_in_part_order() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":50,"part":2,"parts":2,"l":[2,0,0]}"#);
+        assert!(w.ground_items.is_empty(), "a part alone isn't an update");
+        feed(&mut w, r#"{"t":"gi","k":50,"part":1,"parts":2,"l":[1,256,0]}"#);
+        assert_eq!(
+            w.ground_items,
+            [GroundItem { item: 1, at: [256, 0] }, GroundItem { item: 2, at: [0, 0] }],
+            "part 1 first, whichever came first"
+        );
+    }
+
+    #[test]
+    fn a_lost_part_keeps_the_old_list_until_a_full_update_replaces_it() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":10,"part":1,"parts":2,"l":[1,0,0]}"#);
+        feed(&mut w, r#"{"t":"gi","k":10,"part":2,"parts":2,"l":[2,0,0]}"#);
+        assert_eq!(ground_ids(&w), [1, 2]);
+        // The part 2 of this update is lost: the list stays as it was.
+        feed(&mut w, r#"{"t":"gi","k":20,"part":1,"parts":2,"l":[3,0,0]}"#);
+        assert_eq!(ground_ids(&w), [1, 2]);
+        feed(&mut w, r#"{"t":"gi","k":30,"part":1,"parts":2,"l":[4,0,0]}"#);
+        feed(&mut w, r#"{"t":"gi","k":30,"part":2,"parts":2,"l":[5,0,0]}"#);
+        assert_eq!(ground_ids(&w), [4, 5]);
+    }
+
+    #[test]
+    fn an_empty_update_clears_the_ground_items() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":10,"part":1,"parts":1,"l":[1,0,0]}"#);
+        assert_eq!(ground_ids(&w), [1]);
+        feed(&mut w, r#"{"t":"gi","k":20,"part":1,"parts":1,"l":[]}"#);
+        assert!(w.ground_items.is_empty());
+        // An older update is late, and doesn't bring the item back.
+        feed(&mut w, r#"{"t":"gi","k":15,"part":1,"parts":1,"l":[1,0,0]}"#);
+        assert!(w.ground_items.is_empty());
+    }
+
+    #[test]
+    fn a_late_part_of_an_older_round_does_not_drop_the_newer_one() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":10,"part":1,"parts":2,"l":[1,0,0]}"#);
+        feed(&mut w, r#"{"t":"gi","k":20,"part":1,"parts":2,"l":[2,0,0]}"#);
+        feed(&mut w, r#"{"t":"gi","k":10,"part":2,"parts":2,"l":[3,0,0]}"#);
+        feed(&mut w, r#"{"t":"gi","k":20,"part":2,"parts":2,"l":[4,0,0]}"#);
+        assert_eq!(ground_ids(&w), [2, 4]);
+    }
+
+    #[test]
+    fn a_pickup_off_the_ground_removes_one_item_at_its_spot() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":100,"part":1,"parts":1,"l":[1,256,256,1,256,256,2,0,0]}"#);
+        assert_eq!(w.ground_items.len(), 3);
+        // Key 0 and nothing of the stack left: one of the two plates at (256, 256) goes.
+        feed(&mut w, r#"{"t":"pku","k":110,"l":[["iron-plate",1,256,256,0,0,0,1]]}"#);
+        assert_eq!(w.ground_items, [GroundItem { item: 1, at: [256, 256] }, GroundItem { item: 2, at: [0, 0] }]);
+        // A belt's key, or a stack with some left there, takes nothing.
+        feed(&mut w, r#"{"t":"pku","k":120,"l":[["iron-plate",1,256,256,817,18001,0,1]]}"#);
+        feed(&mut w, r#"{"t":"pku","k":120,"l":[["iron-plate",1,256,256,0,0,3,1]]}"#);
+        assert_eq!(w.ground_items.len(), 2);
+    }
+
+    #[test]
+    fn an_update_older_than_a_pickup_does_not_bring_the_item_back() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":100,"part":1,"parts":1,"l":[1,0,0]}"#);
+        feed(&mut w, r#"{"t":"pku","k":110,"l":[["iron-plate",1,0,0,0,0,0,1]]}"#);
+        assert!(w.ground_items.is_empty());
+        feed(&mut w, r#"{"t":"gi","k":100,"part":1,"parts":1,"l":[1,0,0]}"#);
+        assert!(w.ground_items.is_empty(), "the update is older than the pickup");
+        feed(&mut w, r#"{"t":"gi","k":120,"part":1,"parts":1,"l":[1,0,0]}"#);
+        assert_eq!(ground_ids(&w), [1], "a newer update shows it again");
+    }
+
+    #[test]
+    fn clearing_the_world_empties_the_ground_items_and_the_tick() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":100,"part":1,"parts":1,"l":[1,0,0]}"#);
+        w.apply(None, &welcome_message());
+        assert!(w.ground_items.is_empty());
+        feed(&mut w, r#"{"t":"gi","k":5,"part":1,"parts":1,"l":[2,0,0]}"#);
+        assert_eq!(ground_ids(&w), [2], "the new session's updates aren't late");
     }
 }

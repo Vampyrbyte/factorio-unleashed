@@ -450,7 +450,7 @@ impl Game {
                         _ => {}
                     }
                     // What the bridge's character picked up off belts (F): off the client's lanes at once,
-                    // as an inserter's take (ground items aren't drawn yet).
+                    // as an inserter's take.
                     if let ServerMsg::PickedUp(p) = &env.msg {
                         for item in p.items.iter().filter(|item| item.key != 0) {
                             self.belt_sim.take_picked(item.key, item.uid, item.left);
@@ -1744,6 +1744,18 @@ impl Game {
                 }
             }
         }
+        // Items lying on the ground, from the bridge's latest update: drawn as belt items are, and with a shadow.
+        if let Some(g) = graphics.as_mut() {
+            for item in &w.ground_items {
+                let [x, y] = [item.at[0] as f64 / FIXED_ONE, item.at[1] as f64 / FIXED_ONE];
+                if (x - centre.x).abs() > half_extent.x + 0.5 || (y - centre.y).abs() > half_extent.y + 0.5 {
+                    continue;
+                }
+                let Some(name) = w.item_protos.get(&item.item) else { continue };
+                let variation = ground_variation(item.item, item.at);
+                g.place_ground_item(name, variation, (x, y), &mut self.sorted);
+            }
+        }
         if hand_counts[0] > 0 && w.tick >= self.hand_log_tick + 60 {
             self.hand_log_tick = w.tick;
             log::debug!(
@@ -2755,6 +2767,18 @@ fn make_box(x: i64, y: i64, sel: [f32; 4], colour: [f32; 4]) -> BoxInstance {
     }
 }
 
+/// Which picture an item on the ground shows. The game's follows the order of creation, which isn't sent: this one
+/// is fixed by the item and its spot, so it stays the same while the item lies there.
+fn ground_variation(item: u32, at: [i64; 2]) -> u32 {
+    let mut v = item.wrapping_mul(0x9E37_79B1);
+    v ^= (at[0] as u32).wrapping_mul(0x85EB_CA6B);
+    v ^= v >> 13;
+    v ^= (at[1] as u32).wrapping_mul(0xC2B2_AE35);
+    v ^= v >> 16;
+    v = v.wrapping_mul(0x27D4_EB2F);
+    v ^ (v >> 15)
+}
+
 fn srgb_to_linear(c: u8) -> f32 {
     let c = c as f32 / 255.0;
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
@@ -3445,5 +3469,16 @@ mod tests {
         joints.add_ghost_end([0.5, 1.5], sort);
         let ground = Entity { fluid_joined: vec![[0, 256]], ..under_at(0, 0, 1, None, false) };
         assert_eq!(cover_ends(&ground, "pipe-to-ground", &joints), vec![([0, 256], sort)]);
+    }
+
+    #[test]
+    fn a_ground_items_picture_is_the_same_for_the_same_item_and_spot() {
+        assert_eq!(ground_variation(7, [256, -512]), ground_variation(7, [256, -512]));
+    }
+
+    #[test]
+    fn a_ground_item_along_a_row_shows_all_four_pictures() {
+        let shown: std::collections::HashSet<u32> = (0..32).map(|i| ground_variation(1, [i * 256, 0]) % 4).collect();
+        assert_eq!(shown.len(), 4, "coal has four pictures, and each shows somewhere along the row");
     }
 }
