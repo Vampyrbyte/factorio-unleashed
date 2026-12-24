@@ -754,7 +754,10 @@ impl App {
         // Drop: one item of the hand's stack on the spot under the cursor. A held drop key goes on (`redraw`).
         // The hand's last item running out is seen when the bridge's next slots arrive (`hand_ran_out`).
         if kb.pressed(Control::DropCursor, input, mods) {
-            self.controls.drop = Some(Instant::now());
+            // A wheel notch is never let go, so it drops one and holds nothing.
+            if !matches!(input, Input::WheelUp | Input::WheelDown) {
+                self.controls.drop = Some(Instant::now());
+            }
             if let Some(at) = spot {
                 drop_one(game, at);
             }

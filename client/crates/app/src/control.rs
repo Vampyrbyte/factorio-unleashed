@@ -212,7 +212,8 @@ impl Controls {
     }
 
     /// Whether a held drop is due at `now`. Then the next one is counted from when this one was due, so a late
-    /// frame doesn't slow the drops; a stall of more than two drops' time drops one, and counts on from `now`.
+    /// frame doesn't slow the drops. Once the drop after it is due as well (a stall), it drops one, and counts on
+    /// from `now`.
     pub fn drop_due(&mut self, now: Instant) -> bool {
         let Some(last) = self.drop else { return false };
         if now.saturating_duration_since(last) < DROP_EVERY {
@@ -220,7 +221,7 @@ impl Controls {
         }
         let due = last + DROP_EVERY;
         let behind = now.saturating_duration_since(due);
-        self.drop = Some(if behind > DROP_EVERY * 2 { now } else { due });
+        self.drop = Some(if behind >= DROP_EVERY { now } else { due });
         true
     }
 
@@ -360,11 +361,14 @@ mod tests {
     fn a_stall_drops_one_item_and_counts_on_from_it() {
         let t0 = Instant::now();
         let mut c = Controls { drop: Some(t0), ..Default::default() };
-        let late = t0 + Duration::from_secs(1);
-        assert!(c.drop_due(late));
-        assert!(!c.drop_due(late), "one drop for the stall");
-        assert!(!c.drop_due(late + Duration::from_micros(166_666)));
-        assert!(c.drop_due(late + Duration::from_micros(166_667)));
+        for stall in [Duration::from_millis(450), Duration::from_secs(1)] {
+            let late = t0 + stall;
+            c.drop = Some(t0);
+            assert!(c.drop_due(late));
+            assert!(!c.drop_due(late), "one drop for the stall");
+            assert!(!c.drop_due(late + Duration::from_micros(166_666)));
+            assert!(c.drop_due(late + Duration::from_micros(166_667)));
+        }
     }
 
     #[test]
