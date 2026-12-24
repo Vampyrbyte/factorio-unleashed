@@ -1406,11 +1406,7 @@ impl Graphics {
             // Drawn centred on the puff, without the animation's shift: the game's puffs are centred on
             // their source (measured for trivial-smoke).
             let centre = (p.pos[0], p.pos[1]);
-            // Smoke colours are premultiplied (`{0.4, 0.4, 0.4, 0.4}` is white at 40%): the tint takes the
-            // colour back out of the alpha.
-            let [r, g, b, a] = look.colour;
-            let un = |c: f32| if a > 0.0 { (c / a).min(1.0) } else { c };
-            let tint = [un(r), un(g), un(b), a * p.opacity as f32];
+            let tint = smoke_tint(look.colour, p.opacity as f32);
             let key = (
                 OBJECT_PASS,
                 RenderLayer::AirObject,
@@ -1724,6 +1720,14 @@ fn half_belt(inst: &mut SpriteInstance, dir4: u8, front: bool) {
     }
 }
 
+/// The tint of a puff of smoke of `colour`, `opacity` (0-1) as opaque as that. Smoke colours are premultiplied
+/// (`{0.4, 0.4, 0.4, 0.4}` is white at 40%), and the sprite shader applies the alpha itself: the colour is taken back out
+/// of it. Not limited to 1: a steam engine's `{0.5, 0.5, 0.5, 0.3}` lightens more than it covers.
+fn smoke_tint([r, g, b, a]: [f32; 4], opacity: f32) -> [f32; 4] {
+    let un = |c: f32| if a > 0.0 { c / a } else { c };
+    [un(r), un(g), un(b), a * opacity]
+}
+
 /// The two tiles a splitter's belts lie on, in 1/256 tiles: its position half a tile to either side,
 /// across its direction (`dir16`). The first is the one on the left of its direction of travel.
 pub fn splitter_tiles(x: i64, y: i64, dir16: u8) -> [(i64, i64); 2] {
@@ -1759,6 +1763,18 @@ mod tests {
 
     fn look(state: i64, fade: f32) -> MachineLook {
         MachineLook { state, fade, ..Default::default() }
+    }
+
+    #[test]
+    fn a_smoke_tint_times_its_alpha_is_the_smokes_colour() {
+        for colour in [[0.4, 0.4, 0.4, 0.4], [0.5, 0.5, 0.5, 0.3], [0.1, 0.2, 0.3, 0.6]] {
+            let t = smoke_tint(colour, 0.5);
+            assert!((t[3] - colour[3] * 0.5).abs() < 1e-6, "alpha of {colour:?}: {t:?}");
+            for c in 0..3 {
+                assert!((t[c] * t[3] - colour[c] * 0.5).abs() < 1e-6, "channel {c} of {colour:?}: {t:?}");
+            }
+        }
+        assert_eq!(smoke_tint([0.2, 0.3, 0.4, 0.0], 1.0), [0.2, 0.3, 0.4, 0.0]);
     }
 
     #[test]
