@@ -62,10 +62,11 @@ pub struct Entity {
     /// On an entity ghost: the prototype id of the entity it stands for (`extra.gh`).
     pub ghost: Option<u32>,
     /// Offsets (1/256 tiles from its position) of the neighbouring tiles its pipe connections are
-    /// joined to (`extra.fk`), empty without any.
+    /// joined to (`extra.fk`), empty without any. Also on an entity ghost of a fluid entity, as the
+    /// bridge sends them for a real one.
     pub fluid_joined: Vec<[i64; 2]>,
     /// Offsets of the neighbouring tiles its open pipe connections lead to (`extra.fo`), empty
-    /// without any.
+    /// without any. Also on an entity ghost of a fluid entity, as for `fluid_joined`.
     pub fluid_open: Vec<[i64; 2]>,
     /// Flipped (`extra.mr` is 1): its pipe connections are mirrored before they turn, as the game does.
     pub mirror: bool,

@@ -225,7 +225,7 @@ const HELD_AREA_ALPHA: f32 = 0.8;
 /// arrow at each). Pipe connections are only drawn where the entity's fluid boxes have them.
 #[derive(Clone, Copy, Default)]
 pub enum Fluid<'a> {
-    /// Nothing: pipes, ghosts and the like.
+    /// Nothing: no pipe connections are drawn (plain pipes and the like).
     #[default]
     None,
     /// A build preview: every normal connection, joined or not (but no cover or arrow where the
@@ -2864,6 +2864,32 @@ mod tests {
             let mut out = Vec::new();
             assert!(g.place(&fluid_placed("stub", fluid, None), &mut out));
             assert_eq!(fluid_sprites(&out).len(), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_placed_ghost_draws_its_connections_tinted_in_the_ghost_pass() {
+        let mut g = fluid_graphics();
+        let tint = [0.5, 1.0, 0.5, 0.6];
+        let open = [[0, 256]];
+        let cases: [(Fluid, usize, &str); 3] = [
+            (Fluid::World { joined: &[], open: &open, mirror: false }, 2, "open: the picture and the cover"),
+            (Fluid::World { joined: &open, open: &[], mirror: false }, 1, "joined: the picture only"),
+            (Fluid::World { joined: &[], open: &[], mirror: false }, 0, "neither: nothing"),
+        ];
+        for (fluid, want, what) in cases {
+            let mut out = Vec::new();
+            let ghost = Placed { ghost: true, layer: None, ..fluid_placed("stub", fluid, Some(tint)) };
+            assert!(g.place(&ghost, &mut out));
+            let sprites = fluid_sprites(&out);
+            assert_eq!(sprites.len(), want, "{what}");
+            for s in &sprites {
+                assert_eq!(s.tint, tint, "{what}: tinted as the ghost is");
+                assert_ne!(s.flags & SPRITE_GHOST, 0, "{what}: a ghost sprite");
+            }
+            for (key, _) in out.iter().filter(|(key, _)| key.4 >= 400) {
+                assert_eq!(key.0, PLACED_GHOST_PASS, "{what}: drawn in the placed ghost pass");
+            }
         }
     }
 }
