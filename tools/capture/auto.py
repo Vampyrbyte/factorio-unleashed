@@ -33,6 +33,7 @@ import capture
 TOOLS = Path(__file__).resolve().parent
 DEFAULT_RADIUS = 10  # tiles either side of `at` that a case looks at, unless its expect or setup says
 POSITION_TOLERANCE = 0.01  # tiles
+HEALTH_TOLERANCE = 0.02  # a fraction of full health, unless the expected entry says `health_within`
 CLIENT_WINDOW = ["--backend", "headless", "--expose-wayland", "-W", "1280", "-H", "720", "-w", "1280", "-h", "720"]
 START = "script: start"  # the client's first log line for a script
 
@@ -112,7 +113,8 @@ def entity_matches(want, got):
     only where the entry gives them. contents (item name to count) must be equal where the entry gives it;
     an entity with no contents counts as {}. recipe (a name) is compared where the entry gives it, and null
     there means no recipe. marked (for deconstruction) is compared where the entry gives it, false when the
-    reply has none.
+    reply has none. health (a fraction of full health) is compared where the entry gives it, within 0.02 or
+    the entry's health_within; a reply without one counts as 1.
     """
     if want["name"] != got.get("name"):
         return False
@@ -129,6 +131,10 @@ def entity_matches(want, got):
         return False
     if "marked" in want and bool(want["marked"]) != bool(got.get("marked", False)):
         return False
+    if "health" in want:
+        tolerance = want.get("health_within", HEALTH_TOLERANCE)
+        if abs(want["health"] - got.get("health", 1)) > tolerance:
+            return False
     return True
 
 
@@ -163,6 +169,8 @@ def describe(e):
         text += f" recipe {e['recipe'] or 'none'}"
     if "marked" in e:
         text += " marked" if e["marked"] else " not marked"
+    if "health" in e:
+        text += f" health {e['health']}"
     return text
 
 
@@ -442,6 +450,20 @@ def self_test():
                  started) != []
     assert judge({"expect": {"entities": [chest_want]}}, reply(), reply([marked_chest]), started) == []
     assert describe(marked_chest) == "steel-chest at 0.5,0.5 dir 0 marked"
+    # health is compared where the entry gives it, within 0.02; a reply without one counts as 1.
+    damaged = dict(chest, health=0.4)
+    assert judge({"expect": {"entities": [dict(chest_want, health=0.4)]}}, reply(), reply([damaged]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, health=0.41)]}}, reply(), reply([damaged]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, health=0.45)]}}, reply(), reply([damaged]), started) != []
+    assert judge({"expect": {"entities": [dict(chest_want, health=0.4)]}}, reply(), reply([chest]), started) != []
+    assert judge({"expect": {"entities": [dict(chest_want, health=1)]}}, reply(), reply([chest]), started) == []
+    # health_within widens the tolerance where the entry gives it.
+    widened = {"expect": {"entities": [dict(chest_want, health=0.54, health_within=0.08)]}}
+    assert judge(widened, reply(), reply([dict(chest, health=0.47)]), started) == []
+    assert judge(widened, reply(), reply([damaged]), started) != []
+    # Without health in the entry, the entity's health is not looked at.
+    assert judge({"expect": {"entities": [chest_want]}}, reply(), reply([damaged]), started) == []
+    assert describe(damaged) == "steel-chest at 0.5,0.5 dir 0 health 0.4"
     print("self-test passed")
 
 

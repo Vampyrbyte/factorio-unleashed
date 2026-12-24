@@ -1947,6 +1947,11 @@ local function place_entity(surface, cx, cy, p, missing)
     if p.ghost ~= true then
       insert_items(e, p.insert, missing)
     end
+    -- Its health, a fraction of its full health, once it's built (a ghost has none).
+    if tonumber(p.health) and p.ghost ~= true then
+      local ok = pcall(function() e.health = tonumber(p.health) * e.max_health end)
+      if not ok then missing[#missing + 1] = "health " .. tostring(p.name) end
+    end
     -- Marked for deconstruction, as the player's own order (the red cross); a ghost is not ordered.
     if p.marked == true and p.ghost ~= true then
       local ok, ordered = pcall(function() return e.order_deconstruction("player") end)
@@ -2003,6 +2008,8 @@ end
 -- A `place` entry with "stack" (an item's name) and "dx", "dy" lays one of that item on the ground at (X+DX, Y+DY),
 -- as a dropped item lies; it has no "name".
 -- A `place` entity may have "insert": [[NAME, COUNT], ...], put into it after it is built (a chest's contents).
+-- A `place` entity may have "health": F, a fraction (0 to 1) of its full health it's set to after it's built
+-- (a ghost has none).
 -- A `place` entity may have "recipe": NAME, set on it with set_recipe after it is built (a crafting machine's
 -- recipe). One that can't be set is added to `missing` as "recipe NAME".
 -- Each item named in `items` is first taken out of the main inventory altogether, so the count it ends with is the
@@ -2080,7 +2087,8 @@ end
 -- the tile (X,Y), counts the player's main inventory and names the item on the cursor. Each entity is
 -- {"name","type","ghost","dx","dy","dir"}, with dx and dy from the tile's centre. Undergrounds also get "io"
 -- ("input" or "output"), and "mirror":true is given only for a mirrored entity. "marked":true is given only for
--- an entity marked for deconstruction (to_be_deconstructed). A real entity with items in its
+-- an entity marked for deconstruction (to_be_deconstructed). "health":H, its health as a fraction of its full
+-- health to 2 places, is given only for a damaged real entity (not a ghost). A real entity with items in its
 -- inventories has "contents", {NAME: COUNT} over all of them (left out when it has none). An entity with a recipe
 -- (a crafting machine) has "recipe", the recipe's name; left out when it has none (get_recipe raises for an
 -- entity without one). With "floors", a list of [dx, dy], the reply has "floors": the name of the tile at
@@ -2125,6 +2133,10 @@ local function state(msg)
       end
       local okr, recipe = pcall(function() return e.get_recipe() end)
       if okr and recipe then item.recipe = recipe.name end
+      if not ghost then
+        local okh, ratio = pcall(function() return e.health / e.max_health end)
+        if okh and ratio and ratio < 1 then item.health = math.floor(ratio * 100 + 0.5) / 100 end
+      end
       entities[#entities + 1] = item
     end
   end
