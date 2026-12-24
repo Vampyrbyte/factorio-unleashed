@@ -24,12 +24,16 @@ branch `auto/tiles-laid`, from `auto/cliffs`). They can be built at the same tim
 4. `docs/PROTOCOL.md`: the `tiles` row says that a message holds one chunk's tiles, and that it comes after a snapshot of that chunk that was already on its way.
 
 **Tests** (in the tile section of `03_research_circuits_map.py`, in the style around it):
-- Tiles changed on both sides of a chunk border in one call give one `tiles` message per chunk, each with only that chunk's tiles.
-- A `tiles` message for a chunk whose snapshot waits in the outbox is received after that `chunk` message.
-- A tile changed while its chunk is being read (`s.snap` on that chunk, after step 0) leaves the client with the new tile: applying the messages in the order received (chunk runs, then `tiles`) gives it.
+- Tiles (31,3) and (32,3), changed in one `F.surface.set_tiles(..., True, False, True, True)` (chunks `0,0` and `1,0` are both subscribed there), give one `tiles` message per chunk, each with only that chunk's tiles.
+- A `tiles` message for a chunk whose snapshot waits in the outbox is received after that `chunk` message. To hold the snapshot: `lua.execute('settings.global["f3d-bytes-per-tick"].value = 1')`, resync `c` `[[0,0],[1,0]]`,
+  tick, keeping each `take()`, until `g.storage.f3d.outbox_chunks["1,0"]` is set (assert it), change tile (40,4), tick 40, then restore the value to 131072.
+- A tile changed while its chunk is being read leaves the client with the new tile: apply **every** `chunk` and `tiles` message strictly in the order received until the queue is drained. To stop mid-read: `send({"t":"budget","u":50})`,
+  `send({"t":"resync","full":0,"c":[[1,0]]})`, tick until `g.storage.f3d.snap` exists with `step >= 1` (assert it), change tile (41,5), tick 60, then `send({"t":"budget","u":300})`.
+- The second and third test must fail on the old `tiles_changed`: check that once by undoing the fix locally.
 - The existing `tile` and `tile_mine` checks still pass unchanged.
 
-**Acceptance:** `tools/run-tests.sh` has no failures beyond the 18 known ones in `tools/mock_server/test_mock_server.py`.
+**Acceptance:** `PYTHONPATH=/tmp/claude-1000/s/766660735125/scratchpad/pylibs PYTHON=/usr/bin/python3 tools/run-tests.sh` (several minutes) has no failures beyond the 18 known ones in
+`tools/mock_server/test_mock_server.py`.
 
 ## TL2 (client and capture tools): the floor changes as it is laid
 
@@ -51,9 +55,11 @@ branch `auto/tiles-laid`, from `auto/cliffs`). They can be built at the same tim
 4. `cases.json`: a case `play-tiles-laid`, status "needs play test", in the style of `play-cliff-blown-up`, and the new entry kind in the header's text on `place` (line 11).
    - `at` `-100,-300`, `setup`: `clear` 14, `research` true, `items` `[["wooden-chest", 10]]`, `quickbar` `["wooden-chest"]`, `place`:
      `{"tile": "water", "x0": -3, "x1": 3, "y0": -8, "y1": -4}`, `{"tile": "landfill", "x0": -3, "x1": 3, "y0": -8, "y1": -4, "after": 1500}`, `{"tile": "concrete", "x0": 5, "x1": 9, "y0": -4, "y1": 0, "after": 1500}`.
-   - `auto`: `[{"tap": "quick-bar-button-1"}, {"mouse": [0, -6]}, {"wait_ms": 40000}, {"press": "build"}, {"wait_ms": 100}, {"release": "build"}, {"wait_ms": 1000}]`; `expect`: `{"exact": false, "entities": [{"name": "wooden-chest", "dx": 0, "dy": -6}]}`.
+   - `auto`: `[{"tap": "quick-bar-button-1"}, {"mouse": [0, -2]}, {"wait_ms": 40000}, {"press": "build"}, {"wait_ms": 200}, {"mouse": [0, -6]}, {"wait_ms": 500}, {"release": "build"}, {"wait_ms": 1000}]`; `expect`:
+     `{"exact": false, "entities": [{"name": "wooden-chest", "dx": 0, "dy": -2}, {"name": "wooden-chest", "dx": 0, "dy": -6}]}`. The second chest is built by the held drag, which only builds where the client's own check says it can
+     (a press builds whatever it says), so a client that still sees water leaves it out.
    - `controls` `["quick-bar-button-1", "build"]`; title "Floors and landfill show as soon as they are laid, and can be built on"; two `play` steps: what changes 25 seconds in (the pond north of you is filled in with landfill, and a
-     square of concrete appears to the east of you, at the same moment in both windows, with clean edges), then taking wooden chests from quickbar 1 and building one in the middle of the filled pond.
+     square of concrete appears to the east of you, at the same moment in both windows, with clean edges), then taking wooden chests from quickbar 1 and building one in the middle of the filled pond (the held chest is green there, not red).
 
 **Tests:**
 - `messages.rs`: `{"t":"tiles","l":[-1,3,7,32,0,9]}` gives `[(-1, 3, 7), (32, 0, 9)]`; an empty `l` gives an empty list.
@@ -63,5 +69,5 @@ branch `auto/tiles-laid`, from `auto/cliffs`). They can be built at the same tim
 
 **Out of scope:** laying tiles from the client (`tile`, `tile_mine`: step 3 of the plan); tile ghosts.
 
-**Acceptance:** `cargo test`, `cargo clippy --all-targets`, `cargo fmt --check` clean, and the Python tests under `tools/capture` if any. Then the tester runs `auto.py play-tiles-laid` with the build from before (the chest must be
-refused: the client still sees water) and with the fix (it is built), and the full harness is unchanged.
+**Acceptance:** `cargo test`, `cargo clippy --all-targets`, `cargo fmt --check` clean, and the Python tests under `tools/capture` if any. Then the tester runs `auto.py play-tiles-laid` with the build from before (the second
+chest must be missing: the client still sees water) and with the fix (both are built), and the full harness is unchanged.
