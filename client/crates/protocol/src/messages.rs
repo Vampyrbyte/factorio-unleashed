@@ -54,6 +54,18 @@ pub struct ProtoRow(
 #[derive(Debug, Clone, Deserialize)]
 pub struct TileProtoRow(pub u32, pub String, pub u8, pub u8, pub u8);
 
+/// An item that lays a floor (`iuse`, kind "t").
+#[derive(Debug, Clone, PartialEq)]
+pub struct FloorItem {
+    pub item: String,
+    /// The tile it lays.
+    pub tile: String,
+    /// The other direction's tile (hazard concrete).
+    pub other: Option<String>,
+    /// The tile ids it may go on. The first tile (`tile`) is left out.
+    pub on: Vec<u32>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Parts<T> {
     pub part: u32,
@@ -201,6 +213,29 @@ pub struct CharInfo {
     /// Build distance, tenths of a tile.
     #[serde(default)]
     pub build: i64,
+}
+
+/// The character's guns (`guns`): one slot per gun slot, the selected one (1-based) and, in a vehicle,
+/// the vehicle's unit number.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Guns {
+    pub selected: u32,
+    pub slots: Vec<GunSlot>,
+    /// The vehicle's unit number when the guns are a vehicle's (`v`); None on foot.
+    pub vehicle: Option<u64>,
+}
+
+/// One gun slot: the gun's name and the ammo in its ammo slot ("" and 0 when empty).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GunSlot {
+    pub gun: String,
+    pub ammo: String,
+    /// The magazines in the ammo slot.
+    pub magazines: u32,
+    /// Rounds left in the magazine in use.
+    pub rounds: u32,
+    /// Rounds a full magazine holds.
+    pub magazine_size: u32,
 }
 
 /// A moving entity (`mv`): `[unit, proto, x, y, orientation?]`.
@@ -369,6 +404,13 @@ pub struct PickedUp {
     pub items: Vec<PickedItem>,
 }
 
+/// An item lying on the ground (`gi`): its `iprotos` id and where it lies, 1/256 tile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundItem {
+    pub item: u32,
+    pub at: [i64; 2],
+}
+
 /// One item `pku` took: off a belt's lane (`key`, the lane's item `uid`), or off the ground (`key` 0).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PickedItem {
@@ -484,8 +526,19 @@ pub enum ServerMsg {
     Welcome(Welcome),
     Protos(Parts<ProtoRow>),
     TileProtos(Parts<TileProtoRow>),
+    /// `iuse`: what items do besides building their entity, part by part: the items that lay a floor
+    /// (kind "t", `floors`) and the repair tools (kind "h", `repair_tools`, by item name). The other kinds
+    /// are not read here.
+    ItemUses {
+        part: u32,
+        parts: u32,
+        floors: Vec<FloorItem>,
+        repair_tools: Vec<String>,
+    },
     Ready,
     Chunk(ChunkMsg),
+    /// `tiles`: tiles that changed, as `(x, y, tile id)` in map tiles.
+    Tiles(Vec<(i32, i32, u32)>),
     Ents(EntsMsg),
     /// `add`: a new entity.
     Added(EntityRecord),
@@ -526,6 +579,26 @@ pub enum ServerMsg {
     HandEvents(Vec<HandEvent>),
     /// `pku`: what the bridge's character picked up (F) on one tick.
     PickedUp(PickedUp),
+    /// `fst`: after a fast transfer that put items in, how many of the hand's stack are left for the
+    /// drag `drag` (see `Command::Fast`).
+    FastLeft {
+        drag: u32,
+        left: u32,
+    },
+    /// `gi`: one part of an update of the items lying on the ground round the focus. `part` counts from 1 of
+    /// `parts`; each update replaces the last.
+    GroundItems {
+        part: u32,
+        parts: u32,
+        items: Vec<GroundItem>,
+    },
+    /// `hp`: one part of a round of damaged entities near the focus, as `(unit, health in thousandths)`.
+    /// Entities at full health are left out; each complete round replaces the last.
+    Health {
+        part: u32,
+        parts: u32,
+        list: Vec<(u64, u16)>,
+    },
     /// `bs`: one part of a belt simulation update.
     BeltSim(Box<BeltSimMsg>),
     /// `u.ss`: each machine's status, as `(unit, status)`.
@@ -547,8 +620,14 @@ pub enum ServerMsg {
     Slots {
         main: Option<Vec<Option<(String, u32)>>>,
     },
+    /// `guns`: the character's guns and their ammo (a vehicle's, when it sits in one).
+    Guns(Guns),
     /// `msg`: a line the bridge has for the player (why a mine was refused...).
     Notice(String),
+    /// `hist`: the bridge remembers an action (building, mining...) as `id`, for undo and redo (`Command::Undo`).
+    History {
+        id: u32,
+    },
     /// `pwr`: the answer to `Command::PoleWires`: the request's `id`, the snapped spot (1/256 tiles)
     /// and the unit numbers of the poles a pole there would wire to (none when the spot is blocked).
     PoleWires {
@@ -587,6 +666,12 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "welcome" => ServerMsg::Welcome(serde_json::from_value(v)?),
             "protos" => ServerMsg::Protos(serde_json::from_value(v)?),
             "tprotos" => ServerMsg::TileProtos(serde_json::from_value(v)?),
+            "iuse" => ServerMsg::ItemUses {
+                part: count(&v, "part"),
+                parts: count(&v, "parts"),
+                floors: floor_items(array(&v, "l")),
+                repair_tools: repair_tools(array(&v, "l")),
+            },
             "ready" => ServerMsg::Ready,
             "chunk" => ServerMsg::Chunk(serde_json::from_value(v)?),
             "ents" => {
@@ -653,13 +738,37 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "iprotos" => ServerMsg::ItemProtos(named_protos(&v)),
             "dprotos" => ServerMsg::DecorativeProtos(named_protos(&v)),
             "dec" => ServerMsg::Decoratives(decoratives(&v)?),
+            "tiles" => {
+                let list = records::<3>(array(&v, "l")).map(|[x, y, id]| (x as i32, y as i32, id as u32)).collect();
+                ServerMsg::Tiles(list)
+            }
             "ie" => ServerMsg::HandEvents(hand_events(&v)),
             "pku" => ServerMsg::PickedUp(picked_up(&v)),
+            "fst" => ServerMsg::FastLeft {
+                drag: v.get("g").and_then(Value::as_u64).unwrap_or(0) as u32,
+                left: v.get("left").and_then(Value::as_u64).unwrap_or(0) as u32,
+            },
+            "gi" => ServerMsg::GroundItems {
+                part: count(&v, "part"),
+                parts: count(&v, "parts"),
+                items: records::<3>(array(&v, "l"))
+                    .map(|[item, x, y]| GroundItem { item: item as u32, at: [x, y] })
+                    .collect(),
+            },
+            "hp" => ServerMsg::Health {
+                part: count(&v, "part"),
+                parts: count(&v, "parts"),
+                list: records::<2>(array(&v, "l"))
+                    .filter_map(|[unit, health]| Some((unit as u64, u16::try_from(health).ok()?)))
+                    .collect(),
+            },
             "bs" => ServerMsg::BeltSim(Box::new(belt_sim(&v))),
             "u.ss" => ServerMsg::Statuses(records::<2>(array(&v, "l")).map(|[u, s]| (u as u64, s as u8)).collect()),
             "u.md" => ServerMsg::Modules(modules(array(&v, "l"))),
             "u.wd" => wind(&v)?,
             "pwr" => pole_wires(&v)?,
+            "hist" => ServerMsg::History { id: v.get("h").and_then(Value::as_u64).context("hist: no `h`")? as u32 },
+            "guns" => guns(&v),
             "msg" => ServerMsg::Notice(v.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
             _ => ServerMsg::Other(t.clone()),
         })
@@ -735,6 +844,57 @@ fn named_protos(v: &Value) -> NamedProtos {
         })
         .collect();
     NamedProtos { part: count(v, "part"), parts: count(v, "parts"), list }
+}
+
+/// The floor rows of `iuse`: `[item, "t", tile, other tile or "", [tile ids]]`. Rows of other kinds and
+/// malformed rows are left out.
+fn floor_items(l: &[Value]) -> Vec<FloorItem> {
+    l.iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            if a.get(1)?.as_str()? != "t" {
+                return None;
+            }
+            let other = a.get(3)?.as_str()?;
+            let on: Option<Vec<u32>> =
+                a.get(4)?.as_array()?.iter().map(|id| u32::try_from(id.as_u64()?).ok()).collect();
+            Some(FloorItem {
+                item: a.first()?.as_str()?.to_string(),
+                tile: a.get(2)?.as_str()?.to_string(),
+                other: (!other.is_empty()).then(|| other.to_string()),
+                on: on?,
+            })
+        })
+        .collect()
+}
+
+/// `guns`: each row `[gun, ammo, magazines, rounds, magazine size]` (missing values 0 or ""), the selected
+/// slot (1 when absent) and the vehicle's unit number (`v`, when it has one).
+fn guns(v: &Value) -> ServerMsg {
+    let slots = array(v, "l")
+        .iter()
+        .map(|row| {
+            let a: &[Value] = row.as_array().map_or(&[], Vec::as_slice);
+            let text = |i: usize| a.get(i).and_then(Value::as_str).unwrap_or_default().to_owned();
+            let num = |i: usize| a.get(i).and_then(Value::as_u64).unwrap_or(0) as u32;
+            GunSlot { gun: text(0), ammo: text(1), magazines: num(2), rounds: num(3), magazine_size: num(4) }
+        })
+        .collect();
+    ServerMsg::Guns(Guns {
+        selected: v.get("sel").and_then(Value::as_u64).map_or(1, |s| s as u32),
+        slots,
+        vehicle: v.get("v").and_then(Value::as_u64),
+    })
+}
+
+/// The repair tool rows of `iuse`: `[item, "h", speed, durability]`, as the item names. Other rows are left out.
+fn repair_tools(l: &[Value]) -> Vec<String> {
+    l.iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            (a.get(1)?.as_str()? == "h").then(|| a.first()?.as_str().map(str::to_owned)).flatten()
+        })
+        .collect()
 }
 
 /// `dec`: a chunk's decoratives, flat in fours `[id, x, y, amount]`.
@@ -955,6 +1115,32 @@ mod tests {
     }
 
     #[test]
+    fn iuse_gives_the_floor_rows_only() {
+        let line = r#"{"t":"iuse","part":2,"parts":3,"l":[
+            ["concrete","t","concrete","",[3,7]],
+            ["hazard-concrete-left","t","hazard-concrete-left","hazard-concrete-right",[4]],
+            ["repair-pack","h",2,300],
+            ["bad","t","x","",[1,"no"]],
+            ["cliff-explosives","c","destroy-cliffs",10,1.5]]}"#;
+        let env = parse_line(line).unwrap();
+        let ServerMsg::ItemUses { part, parts, floors, repair_tools } = env.msg else { panic!("not item uses") };
+        assert_eq!((part, parts), (2, 3));
+        assert_eq!(repair_tools, ["repair-pack"]);
+        assert_eq!(
+            floors,
+            vec![
+                FloorItem { item: "concrete".into(), tile: "concrete".into(), other: None, on: vec![3, 7] },
+                FloorItem {
+                    item: "hazard-concrete-left".into(),
+                    tile: "hazard-concrete-left".into(),
+                    other: Some("hazard-concrete-right".into()),
+                    on: vec![4],
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn decoratives_come_in_fours() {
         let env = parse_line(r#"{"t":"dec","cx":-1,"cy":2,"l":[5,0,31,200,6,3,4,1]}"#).unwrap();
         let ServerMsg::Decoratives(d) = env.msg else { panic!("not decoratives") };
@@ -971,12 +1157,33 @@ mod tests {
     }
 
     #[test]
+    fn tiles_come_in_threes() {
+        let env = parse_line(r#"{"t":"tiles","l":[-1,3,7,32,0,9]}"#).unwrap();
+        let ServerMsg::Tiles(list) = env.msg else { panic!("not tiles") };
+        assert_eq!(list, [(-1, 3, 7), (32, 0, 9)]);
+    }
+
+    #[test]
+    fn empty_tiles_list_is_empty() {
+        let env = parse_line(r#"{"t":"tiles","l":[]}"#).unwrap();
+        let ServerMsg::Tiles(list) = env.msg else { panic!("not tiles") };
+        assert!(list.is_empty());
+    }
+
+    #[test]
     fn hand_events_come_in_nines() {
         let env = parse_line(r#"{"t":"ie","l":[1,77,1000,2,9,0,512,-256,33, 5,78,1001,0,0,0,0,0,0]}"#).unwrap();
         let ServerMsg::HandEvents(e) = env.msg else { panic!("not hand events") };
         assert_eq!(e.len(), 2);
         assert_eq!(e[0], HandEvent { kind: 1, unit: 77, tick: 1000, a: 2, b: 9, c: 0, hand: [512, -256], belt: 33 });
         assert_eq!((e[1].kind, e[1].unit, e[1].tick), (5, 78, 1001));
+    }
+
+    #[test]
+    fn fast_transfer_left_decodes() {
+        let env = parse_line(r#"{"t":"fst","r":12,"g":3,"left":2}"#).unwrap();
+        assert!(matches!(env.msg, ServerMsg::FastLeft { drag: 3, left: 2 }));
+        assert_eq!(env.r, Some(12));
     }
 
     #[test]
@@ -992,6 +1199,40 @@ mod tests {
                 PickedItem { item: 9, count: 5, at: [0, 0], key: 0, uid: 0, left: 0 },
             ]
         );
+    }
+
+    #[test]
+    fn health_round_decodes_units_and_thousandths() {
+        let line = r#"{"t":"hp","k":900,"part":2,"parts":2,"l":[41,250,42,1000,43,"x",44,70000]}"#;
+        let ServerMsg::Health { part, parts, list } = parse_line(line).unwrap().msg else { panic!("not hp") };
+        assert_eq!((part, parts), (2, 2));
+        // The record with a text field and the one too big for a u16 are skipped.
+        assert_eq!(list, [(41, 250), (42, 1000)]);
+        let empty = parse_line(r#"{"t":"hp","k":900,"l":[]}"#).unwrap();
+        let ServerMsg::Health { part, parts, list } = empty.msg else { panic!("not hp") };
+        assert_eq!((part, parts), (1, 1));
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn ground_items_decode_in_fixed_point() {
+        let line = r#"{"t":"gi","k":700,"part":2,"parts":3,"l":[1,256,-512,4,0,128,9,"bad",3]}"#;
+        let ServerMsg::GroundItems { part, parts, items } = parse_line(line).unwrap().msg else { panic!("not gi") };
+        assert_eq!((part, parts), (2, 3));
+        // The record with a text field is skipped; the other two are read as they are.
+        assert_eq!(items, [GroundItem { item: 1, at: [256, -512] }, GroundItem { item: 4, at: [0, 128] }]);
+    }
+
+    #[test]
+    fn an_empty_ground_items_update_and_missing_part_counts() {
+        let empty = parse_line(r#"{"t":"gi","k":700,"part":1,"parts":1,"l":[]}"#).unwrap();
+        let ServerMsg::GroundItems { part, parts, items } = empty.msg else { panic!("not gi") };
+        assert_eq!((part, parts), (1, 1));
+        assert!(items.is_empty());
+        let bare = parse_line(r#"{"t":"gi","k":700,"l":[7,0,0]}"#).unwrap();
+        let ServerMsg::GroundItems { part, parts, items } = bare.msg else { panic!("not gi") };
+        assert_eq!((part, parts), (1, 1), "a missing part and parts count as one part");
+        assert_eq!(items, [GroundItem { item: 7, at: [0, 0] }]);
     }
 
     #[test]
@@ -1054,6 +1295,44 @@ mod tests {
         let env = parse_line(r#"{"t":"u.ss","l":[7,3,8,1]}"#).unwrap();
         let ServerMsg::Statuses(s) = env.msg else { panic!("not statuses") };
         assert_eq!(s, [(7, 3), (8, 1)]);
+    }
+
+    #[test]
+    fn guns_come_per_slot_with_the_selected_one() {
+        let env = parse_line(
+            r#"{"t":"guns","sel":2,"l":[["submachine-gun","firearm-magazine",10,12,30],["","",0,0,0],["shotgun"]]}"#,
+        )
+        .unwrap();
+        let ServerMsg::Guns(g) = env.msg else { panic!("not guns") };
+        assert_eq!((g.selected, g.vehicle), (2, None));
+        assert_eq!(g.slots.len(), 3);
+        assert_eq!(
+            g.slots[0],
+            GunSlot {
+                gun: "submachine-gun".into(),
+                ammo: "firearm-magazine".into(),
+                magazines: 10,
+                rounds: 12,
+                magazine_size: 30
+            }
+        );
+        assert_eq!(g.slots[1], GunSlot::default());
+        // An older mod sends the first three values only.
+        assert_eq!(g.slots[2], GunSlot { gun: "shotgun".into(), ..GunSlot::default() });
+    }
+
+    #[test]
+    fn guns_in_a_vehicle_carry_its_unit_and_a_missing_selection_is_slot_one() {
+        let env = parse_line(r#"{"t":"guns","l":[["tank-cannon","",0,0,0]],"v":77}"#).unwrap();
+        let ServerMsg::Guns(g) = env.msg else { panic!("not guns") };
+        assert_eq!((g.selected, g.vehicle), (1, Some(77)));
+    }
+
+    #[test]
+    fn history_names_its_action() {
+        let env = parse_line(r#"{"t":"hist","h":42,"what":"build","r":3}"#).unwrap();
+        assert!(matches!(env.msg, ServerMsg::History { id: 42 }), "{:?}", env.msg);
+        assert!(parse_line(r#"{"t":"hist","what":"build"}"#).is_err());
     }
 
     #[test]
