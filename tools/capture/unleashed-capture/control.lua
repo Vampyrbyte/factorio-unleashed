@@ -1477,7 +1477,7 @@ local DIRS = {
   defines.direction.north, defines.direction.east, defines.direction.south, defines.direction.west,
 }
 
--- Removes the enemies within 150 tiles of (cx, cy), stops new nests and has the enemy and the player leave each
+-- Removes the enemies within 200 tiles of (cx, cy), stops new nests and has the enemy and the player leave each
 -- other alone, so that no attack disturbs a case.
 local function calm_enemies(surface, cx, cy)
   for _, e in pairs(surface.find_entities_filtered { force = "enemy", position = { cx, cy }, radius = 200 }) do
