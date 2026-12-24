@@ -1897,6 +1897,7 @@ end
 -- the entry's spot N ticks later.
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
+  storage.blasts = nil -- an earlier case's explosives that are still to come
   local player = game.get_player(1)
   if not player then
     return { t = "shot_error", id = msg.id, error = "no player" }

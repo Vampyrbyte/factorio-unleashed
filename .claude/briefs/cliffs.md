@@ -179,7 +179,7 @@ In the game the cliff's own shadow darkens its lower picture. Ours draws the low
 1. `lower_layers` is also counted for type `cliff` (the reactor's code: its `under_parts` resolved with the default `Selector`, lights left out). New field
    `pub lower_on_ground: bool`: the lower layers are drawn with the ground, under every shadow; true for `cliff` only. Doc comments of both say so.
 2. `app/src/graphics.rs`, the loop over `layers`: a layer with `i < lower_layers` of an entity whose `lower_on_ground` is true, and that isn't a shadow, gets pass 0. Its render
-   layer and the rest of its key stay.
+   layer and the rest of its key stay. (Since then: it goes on `RenderLayer::Floor`, so belts at a cliff's foot cover the rubble, as in the game.)
 
 **Tests:** `assets`: a cliff with `pictures_lower` has `lower_layers` 1 and `lower_on_ground`; one without has 0; a reactor has `lower_on_ground` false.
 
