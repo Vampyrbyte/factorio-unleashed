@@ -124,8 +124,8 @@ fn srgb_decode(x: vec3<f32>) -> vec3<f32> {
 // which blend in linear light. The game multiplies a sprite by its tint in display values (a tree's red
 // leaves are the grey leaves times the tint as written), but the atlas samples as linear and the frame is
 // encoded afterwards, so a plain multiply here lifts a tint's weak channels (a red's green by about 1.7x).
-// The other sprites blend in display values and use the tint as written (fs_sprite). The tint's hue (each channel over the brightest) is decoded; its brightness is kept,
-// so grey and premultiplied tints (fades, smoke) are unchanged.
+// The other sprites blend in display values and use the tint as written (fs_sprite). The tint's hue (each
+// channel over the brightest) is decoded; its brightness is kept, so a grey tint is unchanged.
 fn display_tint(rgb: vec3<f32>) -> vec3<f32> {
     let m = max(max(rgb.r, rgb.g), rgb.b);
     if m <= 0.0 {

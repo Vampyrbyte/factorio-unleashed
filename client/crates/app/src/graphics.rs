@@ -186,7 +186,8 @@ pub fn body_sort(g: Option<&EntityGraphics>, belt: BeltShape) -> BodySort {
 }
 
 /// A pipe connection's picture to draw (see `fluid_layers`): its layers, the tile it leads to, whether it goes
-/// behind the entity, and whether it is a cover under a ghost.
+/// behind the entity, and for a joined cover to a ghost, the ghost's sort key and whether the cover sorts just
+/// before the ghost's row.
 type FluidPicture = (Arc<Vec<Layer>>, [f64; 2], bool, Option<(BodySort, bool)>);
 
 /// Which picture a cursor box is drawn with: the regular (yellow) one round the hovered entity, the
@@ -741,9 +742,8 @@ impl Graphics {
     /// The pipe pictures and covers of `e`'s connections to draw (see `Fluid`), each as its layers, the
     /// centre (tiles) they sit on (the neighbouring tile the connection leads to, as the game draws them),
     /// and whether they go behind the entity: a cover, or a picture with a negative draw order (see
-    /// `FluidConn::draw_orders`), and whether it is a cover that goes under a ghost: a joined cover to a ghost
-    /// to a ghost: the ghost's sort key, and whether it sorts just before the ghost's row (a ghost to the south or east),
-    /// see the drawing. Resolved layers are cached (see `fluid_pictures`).
+    /// `FluidConn::draw_orders`). A joined cover to a ghost also has the ghost's sort key, and whether it sorts just
+    /// before the ghost's row (a ghost to the south or east). Resolved layers are cached (see `fluid_pictures`).
     /// Owned, so the caller can draw them with `&mut self`.
     fn fluid_layers(&mut self, e: &Placed) -> Vec<FluidPicture> {
         let (mirror, world) = match e.fluid {
