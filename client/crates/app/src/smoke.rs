@@ -350,7 +350,9 @@ impl Smoke {
         // frames; progress counts ticks, so it is turned into ticks here.
         let speed = look.layers.first().and_then(|l| l.anim.as_ref()).map_or(1.0, |a| a.speed as f64);
         let speed = if speed > 0.0 { speed } else { 1.0 };
-        let start = start_frame / speed;
+        // A start before the first frame (a rocket's trail starts at -2 with its random spread) is the first
+        // frame: a negative one would wrap round to the end of the animation when it is drawn.
+        let start = start_frame.max(0.0) / speed;
         let (duration, last_progress) = match look.length {
             // A puff of a smoke that plays once lives until its animation has played: from its start frame on.
             // Its life is not spread. Its progress stops short of the wrap back to the first frame.
@@ -1408,6 +1410,22 @@ mod rate_tests {
         assert_eq!(smoke.len(), MAX_KEPT);
         smoke.puff(&name, [0.0; 2], 0.0, 0.0, 10, 0, &looks);
         assert_eq!(smoke.len(), MAX_KEPT, "the cap holds");
+    }
+
+    #[test]
+    fn a_puff_started_before_the_first_frame_starts_at_the_first_frame() {
+        let look = look(60);
+        let looks = HashMap::from([("s".to_string(), look)]);
+        let name: Arc<str> = Arc::from("s");
+        let mut smoke = Smoke::default();
+        smoke.advance_to(10, &[], &looks);
+        smoke.puff(&name, [0.0; 2], 0.0, -5.0, 10, 3, &looks);
+        smoke.advance_to(11, &[], &looks);
+        let mut out = Vec::new();
+        smoke.puffs(1.0, &looks, &mut out);
+        assert_eq!(out.len(), 1);
+        // One tick old, so one tick into the animation: near the first frame, not the animation's end.
+        assert!(out[0].progress >= 0.0 && out[0].progress < 2.0, "progress {}", out[0].progress);
     }
 
     #[test]

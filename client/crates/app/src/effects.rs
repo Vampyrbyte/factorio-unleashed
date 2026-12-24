@@ -94,6 +94,11 @@ struct Flight {
     trail_at: u64,
     /// The tick of its newest position.
     newest: u64,
+    /// Its newest position, tiles.
+    pos: [f64; 2],
+    /// How far it moved between its last two positions, tiles. Its end can be that far from where the game
+    /// reports it, the reports coming every other tick.
+    step: f64,
 }
 
 /// What a pending start is: the end effects a projectile leaves for the client to play (its
@@ -113,13 +118,15 @@ struct Pending {
 }
 
 /// An explosion the client played, remembered so that the game's report of it isn't played again. It
-/// matches a report within `slack` ticks of `tick`.
+/// matches a report within `SAME_TILES` plus `reach` tiles of `pos`, and within `slack` ticks of `tick`.
+/// `reach` is 0 for a shot's own, and a projectile's step for its end's.
 #[derive(Clone, Debug)]
 struct Played {
     name: Arc<str>,
     pos: [f64; 2],
     tick: u64,
     slack: u64,
+    reach: f64,
 }
 
 /// Where a burst of explosions starts: the place, the turns (for rotating explosions), when they start,
@@ -210,8 +217,14 @@ impl Effects {
                 samples: 0,
                 trail_at: tick,
                 newest: tick,
+                pos: [0.0; 2],
+                step: 0.0,
             });
             let pos = [rec.x as f64 / 256.0, rec.y as f64 / 256.0];
+            if flight.samples > 0 {
+                flight.step = (pos[0] - flight.pos[0]).hypot(pos[1] - flight.pos[1]);
+            }
+            flight.pos = pos;
             flight.track.push(Sample { tick, pos, orientation: None });
             flight.samples += 1;
             flight.newest = tick;
@@ -235,6 +248,7 @@ impl Effects {
                     pos: at,
                     tick: flight.newest,
                     slack: END_SLACK,
+                    reach: flight.step,
                 });
             }
             self.pending.push(Pending { due, at, turns, seed: particle_seed(id, due, 0), what: Due::Ends(visible) });
@@ -258,9 +272,11 @@ impl Effects {
     /// explosions that are over. `projectile_tick`: the whole tick the projectiles are drawn at, so the trails
     /// are never laid ahead of them. The smoke of the explosions and trails goes to `smoke`.
     ///
-    /// Flights whose newest position is `STALE_FLIGHT` ticks old go without effects.
-    pub fn advance_to(&mut self, tick: u64, projectile_tick: u64, db: &GraphicsDb, smoke: &mut Smoke) {
-        self.flights.retain(|_, f| f.newest + STALE_FLIGHT >= tick);
+    /// Flights whose newest position is `STALE_FLIGHT` ticks older than `received` (the latest game tick the
+    /// client has) go without effects. `received` is not the clock: the clock runs ahead of the game when it is
+    /// slow or paused, and a live flight must not go for that.
+    pub fn advance_to(&mut self, tick: u64, projectile_tick: u64, received: u64, db: &GraphicsDb, smoke: &mut Smoke) {
+        self.flights.retain(|_, f| f.newest + STALE_FLIGHT >= received);
         let trail_to = tick.min(projectile_tick);
         for flight in self.flights.values_mut() {
             let Some(look) = db.projectiles.get(&*flight.name) else { continue };
@@ -392,7 +408,13 @@ impl Effects {
             let scale = look.scale as f64 + look.scale_deviation as f64 * (2.0 * r(4) - 1.0);
             let height = look.height as f64;
             if burst.remember {
-                self.played.push(Played { name: spawn.explosion.clone(), pos, tick: burst.tick, slack: SAME_TICKS });
+                self.played.push(Played {
+                    name: spawn.explosion.clone(),
+                    pos,
+                    tick: burst.tick,
+                    slack: SAME_TICKS,
+                    reach: 0.0,
+                });
             }
             if let Some(name) = &look.smoke {
                 // The puffs start half way through their smoke's animation (its frames, by the frame count).
@@ -430,7 +452,7 @@ impl Effects {
     fn take_played(&mut self, name: &str, pos: [f64; 2], tick: u64) -> bool {
         let found = self.played.iter().position(|p| {
             &*p.name == name
-                && (p.pos[0] - pos[0]).hypot(p.pos[1] - pos[1]) <= SAME_TILES
+                && (p.pos[0] - pos[0]).hypot(p.pos[1] - pos[1]) <= SAME_TILES + p.reach
                 && p.tick.abs_diff(tick) <= p.slack
         });
         match found {
@@ -572,7 +594,9 @@ mod tests {
     /// Advances to the animation clock `clock`, as the scene does: the whole ticks of the clock, and of the
     /// projectiles' time (two ticks behind it, as they are drawn).
     fn frame(effects: &mut Effects, db: &GraphicsDb, smoke: &mut Smoke, clock: f64) {
-        effects.advance_to(clock.floor() as u64, (clock - 2.0).floor().max(0.0) as u64, db, smoke);
+        // The tests' game is as far on as the clock (see `stale_is_measured_from_the_received_tick` for the rest).
+        let whole = clock.floor() as u64;
+        effects.advance_to(whole, (clock - 2.0).floor().max(0.0) as u64, whole, db, smoke);
     }
 
     /// Everything drawn at the animation clock `clock`, as the scene draws it (projectiles at two ticks before).
@@ -736,6 +760,31 @@ mod tests {
     }
 
     #[test]
+    fn a_rockets_end_is_matched_by_a_report_one_step_away_but_not_by_one_further() {
+        let db = db();
+        let mut effects = Effects::default();
+        let mut smoke = Smoke::default();
+        // Two positions two ticks apart, 1.7 tiles apart (0.85 a tick): the rocket's step is 1.7 tiles.
+        effects.flying(&rocket_at(5, 0), 10, true, &db);
+        effects.flying(&rocket_at(5, 435), 12, true, &db);
+        // It ends at 3.4 tiles. The game's report of the end is 2.5 tiles on (one step and 1.5 tiles allow 3.2),
+        // and another report 5 tiles on is an explosion of its own.
+        let ended = Flying {
+            ended: vec![(5, 870, 0)],
+            explosions: vec![("explosion".into(), 1510, 0), ("explosion".into(), 2150, 0)],
+            ..Default::default()
+        };
+        effects.flying(&ended, 13, true, &db);
+        frame(&mut effects, &db, &mut smoke, 15.0);
+        let (now, _) = drawn_at(&effects, &db, 15.0);
+        let mut xs: Vec<f64> = now.iter().filter(|e| &*e.name == "explosion").map(|e| e.pos[0]).collect();
+        xs.sort_by(f64::total_cmp);
+        assert_eq!(xs.len(), 2, "the client's end and the report 5 tiles on: {xs:?}");
+        assert!((xs[0] - 870.0 / 256.0).abs() < 1e-9, "the client's own end: {xs:?}");
+        assert!((xs[1] - 2150.0 / 256.0).abs() < 1e-9, "the far report: {xs:?}");
+    }
+
+    #[test]
     fn offscreen_an_end_starts_at_its_own_tick() {
         let db = db();
         let mut effects = Effects::default();
@@ -785,6 +834,24 @@ mod tests {
         frame(&mut effects, &db, &mut smoke, 22.0);
         assert!(drawn_at(&effects, &db, 22.0).1.is_empty());
         assert_eq!(effects.explosion_count(), 0);
+    }
+
+    #[test]
+    fn stale_is_measured_from_the_received_tick_not_the_clock() {
+        let db = db();
+        let mut effects = Effects::default();
+        let mut smoke = Smoke::default();
+        // Newest position at tick 100, the game's latest tick 100: the clock 19 ticks ahead (paused game).
+        effects.flying(&rocket_at(4, 0), 99, true, &db);
+        effects.flying(&rocket_at(4, 256), 100, true, &db);
+        effects.advance_to(119, 117, 100, &db, &mut smoke);
+        assert_eq!(drawn_at(&effects, &db, 119.0).1.len(), 1, "live: kept while the game is at its newest sample");
+        // Newest position 80, the game's latest tick 100: over STALE_FLIGHT behind, so it goes.
+        let mut late = Effects::default();
+        late.flying(&rocket_at(4, 0), 79, true, &db);
+        late.flying(&rocket_at(4, 256), 80, true, &db);
+        late.advance_to(81, 79, 100, &db, &mut smoke);
+        assert!(drawn_at(&late, &db, 81.0).1.is_empty(), "stale against the game's tick, it goes");
     }
 
     #[test]

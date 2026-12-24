@@ -233,6 +233,18 @@ mod tests {
     }
 
     #[test]
+    fn due_hands_out_every_shot_before_a_wait() {
+        let mut script =
+            Script::parse(r#"{"steps": [{"shot": "a.png"}, {"shot": "b.png"}, {"wait_ms": 100}, {"shot": "c.png"}]}"#)
+                .unwrap();
+        let t0 = Instant::now();
+        assert_eq!(script.due(t0), vec![Step::Shot("a.png".into()), Step::Shot("b.png".into())]);
+        assert!(script.due(t0 + Duration::from_millis(50)).is_empty());
+        assert_eq!(script.due(t0 + Duration::from_millis(100)), vec![Step::Shot("c.png".into())]);
+        assert!(script.done());
+    }
+
+    #[test]
     fn due_stops_at_a_wait_until_its_deadline() {
         let mut script = Script::parse(
             r#"{"steps": [{"press": "build"}, {"mouse": [1.5, 2.5]}, {"wait_ms": 100}, {"press": "rotate"}]}"#,

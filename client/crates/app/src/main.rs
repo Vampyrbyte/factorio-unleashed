@@ -340,8 +340,8 @@ struct App {
     script_shift: bool,
     /// Set by an `exit` step: the client quits after this frame.
     script_exit: bool,
-    /// The file name a `shot` step asked for: the frame drawn next is written under it.
-    script_shot: Option<String>,
+    /// The file names the `shot` steps asked for since the last frame: the frame drawn next is written under each.
+    script_shot: Vec<String>,
     /// The folder of the script, where `shot` files go.
     script_dir: std::path::PathBuf,
     /// The background writes of `shot` files, joined before the client quits.
@@ -370,7 +370,7 @@ impl App {
             script_held: Vec::new(),
             script_shift: false,
             script_exit: false,
-            script_shot: None,
+            script_shot: Vec::new(),
             script_dir,
             script_writes: Vec::new(),
             window: None,
@@ -579,7 +579,7 @@ impl App {
                 self.script_shift = on;
                 self.set_script_modifiers();
             }
-            Step::Shot(name) => self.script_shot = Some(name),
+            Step::Shot(name) => self.script_shot.push(name),
             Step::Exit => self.script_exit = true,
             // `Script::due` turns a tap into a press and a release, and never hands out a wait.
             Step::Tap(_) | Step::Wait(_) => {}
@@ -973,19 +973,24 @@ impl App {
         renderer.set_lighting(lighting);
         // A `shot` step takes the frame drawn now: read back here, and written in the background (joined before
         // the client quits). Nothing is drawn of a frame that isn't shown, so the shot is blank too.
-        if let Some(name) = self.script_shot.take() {
+        // Several shots with no wait between them take this one frame, each written under its own name.
+        let names = std::mem::take(&mut self.script_shot);
+        if !names.is_empty() {
             let (cap_sprites, cap_boxes): (&[unleashed_render::SpriteInstance], &[unleashed_render::BoxInstance]) =
                 if shown { (sprites, boxes) } else { (&[], &[]) };
             let pixels = renderer.capture(&view, cap_sprites, cap_boxes)?;
             let (w, h) = renderer.size();
             let image = image::RgbaImage::from_raw(w, h, pixels).context("the screenshot's size doesn't match")?;
-            let path = self.script_dir.join(&name);
-            self.script_writes.push(std::thread::spawn(move || {
-                if let Err(e) = image.save(&path) {
-                    log::error!("script: writing {}: {e}", path.display());
-                }
-            }));
-            log::info!("script: shot {name} at tick {ticks:.1}");
+            for name in names {
+                let copy = image.clone();
+                let path = self.script_dir.join(&name);
+                self.script_writes.push(std::thread::spawn(move || {
+                    if let Err(e) = copy.save(&path) {
+                        log::error!("script: writing {}: {e}", path.display());
+                    }
+                }));
+                log::info!("script: shot {name} at tick {ticks:.1}");
+            }
         }
         if !shown {
             renderer.draw_blank(frame);

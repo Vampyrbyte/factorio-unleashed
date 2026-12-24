@@ -90,6 +90,13 @@ fn runtime_tint(own: [f32; 4]) -> [f32; 4] {
     std::array::from_fn(|k| own[k] * player[k])
 }
 
+/// The tint of a runtime-tinted layer drawn by the ghost shader (placed ghosts, and previews drawn as ghosts):
+/// the layer's tint times the colour as it was before `runtime_tint`. The ghost shaders don't divide the colour's
+/// rgb by its alpha, so these keep the tint they had: with it, the masks would be twice as bright.
+fn ghost_runtime_tint(own: [f32; 4]) -> [f32; 4] {
+    std::array::from_fn(|k| own[k] * PLAYER_COLOUR[k])
+}
+
 /// How high an inserter's arm joins its platform, and how high its hand is held, in tiles (drawn as
 /// an upward offset; tuned against the game's screenshots).
 const ARM_BASE_HEIGHT: f64 = -0.05;
@@ -1084,6 +1091,8 @@ impl Graphics {
             let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
             let tint = match leaf_tint {
                 Some(c) if layer.leaves => std::array::from_fn(|k| layer.tint[k] * c[k]),
+                // A ghost (placed, or a preview drawn as one) keeps the tint of before; the others take the new.
+                _ if layer.runtime_tint && e.ghost => ghost_runtime_tint(layer.tint),
                 _ if layer.runtime_tint => runtime_tint(layer.tint),
                 _ => layer.tint,
             };
@@ -1980,6 +1989,23 @@ mod runtime_tint_tests {
         let full = blend(1.0, 1.0);
         assert!((full[0] - (0.869 + 0.5)).abs() < 1e-6);
         assert!((t[3] - 0.5).abs() < 1e-6, "the tint keeps the game's alpha");
+    }
+
+    #[test]
+    fn a_ghost_keeps_the_tint_it_had_and_other_passes_take_the_new_one() {
+        // Normal and too-far passes: the colour divided by its alpha (1.738, 1, 0.26), alpha 0.5.
+        let normal = runtime_tint([1.0; 4]);
+        for (got, want) in normal.iter().zip([1.738, 1.0, 0.26, 0.5]) {
+            assert!((got - want).abs() < 1e-5, "normal {normal:?}");
+        }
+        // Ghosts: the colour as it was, (0.869, 0.5, 0.13) at alpha 0.5, so not twice as bright.
+        let ghost = ghost_runtime_tint([1.0; 4]);
+        for (got, want) in ghost.iter().zip([0.869, 0.5, 0.13, 0.5]) {
+            assert!((got - want).abs() < 1e-5, "ghost {ghost:?}");
+        }
+        // A layer's own tint still multiplies in both.
+        assert!((ghost_runtime_tint([0.5; 4])[0] - 0.4345).abs() < 1e-5);
+        assert!((runtime_tint([0.5; 4])[0] - 0.869).abs() < 1e-5);
     }
 }
 

@@ -2138,7 +2138,10 @@ impl Game {
                 }
                 // The effects run on the animation clock's whole tick, and their trails stop at the projectiles'.
                 let projectile_tick = mover_time(ticks, PROJECTILE_LAG, glide).floor().max(0.0) as u64;
-                self.effects.advance_to(ticks.floor().max(0.0) as u64, projectile_tick, db, &mut self.smoke);
+                // Flights go stale against the latest tick the game has sent, not the clock (which runs ahead of it).
+                let received = self.world.tick;
+                let clock = ticks.floor().max(0.0) as u64;
+                self.effects.advance_to(clock, projectile_tick, received, db, &mut self.smoke);
                 self.smoke.advance_to(t, &self.emitters, &db.smokes);
                 self.smoke.puffs(frac, &db.smokes, &mut self.puff_scratch);
             }
