@@ -768,9 +768,11 @@ impl App {
         }
         if kb.pressed(Control::Undo, input, mods) {
             game.undo();
+            self.controls.split_build_press();
         }
         if kb.pressed(Control::Redo, input, mods) {
             game.redo();
+            self.controls.split_build_press();
         }
         // The count of the stack a fast transfer left is no longer known once the hand's item changed.
         if before.item != game.hand.item {

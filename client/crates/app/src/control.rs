@@ -237,6 +237,14 @@ impl Controls {
         self.press
     }
 
+    /// Undo or redo was pressed: a build key still held goes on as a new press. The bridge would add its next
+    /// builds to the action just undone otherwise, and they couldn't be undone.
+    pub fn split_build_press(&mut self) {
+        if self.build.is_some() {
+            self.build_press = self.next_press();
+        }
+    }
+
     /// Lets go of the build key: no build is held, and a drag's next build is due wherever it is.
     pub fn stop_building(&mut self) {
         self.build = None;
@@ -584,6 +592,17 @@ mod tests {
         assert_eq!(c.build, None);
         assert!(!c.build_pressed);
         assert!(c.drag.due([0.0, 0.0, 1.0, 1.0]), "the drag starts again after a release");
+    }
+
+    #[test]
+    fn an_undo_mid_drag_gives_the_rest_of_the_drag_a_new_number() {
+        let mut c = Controls { build: Some(BuildMode::Normal), press: 4, build_press: 4, ..Default::default() };
+        c.split_build_press();
+        assert_eq!(c.build_press, 5);
+        assert!(c.build.is_some(), "the drag goes on");
+        c.stop_building();
+        c.split_build_press();
+        assert_eq!(c.build_press, 5, "nothing held, nothing to split");
     }
 
     #[test]

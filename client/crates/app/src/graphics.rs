@@ -227,6 +227,9 @@ fn window_background(piece: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// How opaque the game draws the deconstruction mark: steady, the same at every zoom (measured, 0.61 to 0.65).
+const DECONSTRUCTION_MARK_ALPHA: f32 = 0.65;
+
 /// The sort key's pass for shadows: between the ground (0) and the objects, and drawn into the
 /// renderer's shadow buffer.
 const SHADOW_PASS: u8 = 1;
@@ -1671,13 +1674,14 @@ impl Graphics {
     }
 
     /// Adds the deconstruction mark (the red cross) of an entity marked for deconstruction, at (`x`, `y`)
-    /// (1/256 tiles): untinted, centred on the entity's position plus the picture's shift, on every building
+    /// (1/256 tiles): see-through (`DECONSTRUCTION_MARK_ALPHA`), centred on the entity's position plus the picture's shift, on every building
     /// the same size (see `deconstruction_mark_at`). Nothing when the database has no such picture.
     pub fn place_deconstruction_mark(&mut self, x: i64, y: i64, sub: u16, out: &mut Vec<(SortKey, SpriteInstance)>) {
         let Some(db) = self.db.take() else { return };
         if let Some(layer) = &db.deconstruction_mark {
             let (centre, key) = deconstruction_mark_at(x, y, layer.shift, sub);
-            self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, [1.0; 4], key, out);
+            let tint = [1.0, 1.0, 1.0, DECONSTRUCTION_MARK_ALPHA];
+            self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, tint, key, out);
         }
         self.db = Some(db);
     }
