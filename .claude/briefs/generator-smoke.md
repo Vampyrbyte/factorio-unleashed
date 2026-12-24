@@ -89,3 +89,76 @@ Acceptance:
   - the same calls twice give the same puffs (compare `drawn`).
 - `emitters_for` tests: updated for `on` and `rate`; one checks that `on: false` is passed on.
 - fmt, clippy with no warnings, `cargo test --workspace`.
+
+---
+
+## SP2 (client): puffs worked out from their birth, not stepped (fixes to SP1's review)
+
+Found in SP1's review, all from its design: 200 engines coming into view cost 71 ms in one frame (each prefill steps
+600 ticks), the cap left every engine past about the 103rd without smoke, and a plume depended on the tick its
+emitter came into view.
+
+Goal: a puff's whole flight follows from its birth, and the puffs born on a tick follow from the emitter's id and
+the tick alone. A plume is then the same whenever it comes into view, and filling one costs little.
+
+Context and files: `client/crates/app/src/smoke.rs` (whole file); `client/crates/app/src/game.rs` lines 130-136, comments only.
+Unchanged: the public signatures of `advance_to`, `puffs`, `set_wind`, `clear`, `len`; `Emitter`; `DrawnPuff`; `random`; `assets`.
+
+Interfaces (`smoke.rs`):
+- `struct Puff { smoke: Arc<str>, source: u64, born: u64, share: f64, at: [f64; 2], height: f64, vz: f64, vel: [f64; 2],
+  slowdown: f64, duration: u32, frame0: f64 }`: `at`, `height` and `vz` are those at its birth. No `prev`, `prev_height`, `age`.
+  - `fn age(&self, tick: u64) -> u64`: `tick.saturating_sub(self.born)`.
+  - `fn place(&self, a: f64) -> ([f64; 2], f64)`: its ground position and height `a` ticks after its birth: `at + vel * a`,
+    `height + vz * risen(slowdown, a)`.
+- `fn risen(slowdown: f64, a: f64) -> f64`: the sum of `slowdown^i` for i in 0..a: with `s = slowdown.max(0.0)`, `a` when
+  `(1.0 - s).abs() < 1e-9`, else `(1.0 - s.powf(a)) / (1.0 - s)`.
+- `fn births(e: &Emitter, n: u64) -> u64`: how many puffs `e` puffs out on tick `n`: 0 for `n` 0, else with
+  `whole = |t: u64| (random(e.id, 0, 1) + e.rate * t as f64).floor()`, `(whole(n) - whole(n - 1)).clamp(0.0, MAX_PUFFS as f64) as u64`.
+- `fn spawn(&mut self, n: u64, e: &Emitter, look: &SmokeLook, keep: f64, now: u64)` (method of `Smoke`): e's puffs of tick `n`
+  still in the air at `now`.
+- `fn share_kept(emitters: &[Emitter], looks: &HashMap<String, SmokeLook>) -> f64`.
+- `Smoke` fields: `wind`, `puffs`, `tick` and `ids` as now; `owed` becomes `seen: HashSet<u64>` (the emitters given last time that have a
+  look). `Smoke::step`, `begin`, `wait` go.
+
+Steps:
+1. `spawn`: for `k` in `0..births(e, n)`: the random numbers and formulas of today's `step`, with `base = k * 16` (they used
+   `k * 8`, all eight taken), and `share = r(8)`. Skip the puff when `share >= keep` or `now - n >= duration` (work out those two first).
+   Stop when `self.puffs.len() >= MAX_PUFFS`.
+2. `share_kept`: `total` = the sum over emitters that are `on` and have a look of
+   `rate.min(MAX_PUFFS as f64) * look.duration as f64 * (1.0 - LIFE_SPREAD / 2.0)`: about how many puffs they keep in the air.
+   Returns `(0.95 * MAX_PUFFS as f64 / total).min(1.0)`, and 1.0 when `total` is 0. So past the cap every plume thins alike.
+3. `advance_to(tick, ..)`:
+   - Further than `MAX_CATCH_UP` from the last tick, back or forward: `clear()` first.
+   - A tick not past the last one (after that) does nothing.
+   - `keep = share_kept(..)`. Remove the puffs with `share >= keep` and those with `age(tick) >= duration`.
+   - If `keep < 1.0`, also remove the puffs whose source isn't among the emitters given (out of view, or gone): the ones in view
+     need the room.
+   - For each emitter that is `on` and has a look: if its id is in `seen` (then the last tick is known), `spawn` for `n` from the last
+     tick + 1 to `tick`. If not, it came into view already working: remove the puffs whose `source` is its id, then `spawn` for `n` from
+     `tick.saturating_sub(look.duration as u64) + 1` to `tick`. Do that removal with one `retain` for all the new ones, not one each.
+   - `seen` becomes the ids of the emitters that have a look, on or off. Set the tick.
+4. `puffs(frac, ..)`: nothing without a tick. `a = (age as f64 - 1.0 + frac).clamp(0.0, duration)` as now; the position from `place(a)`
+   (y less the height). The rest is unchanged.
+5. Comments: rewrite the docs of the module, `MAX_PUFFS` (thinned alike beyond it), `MAX_CATCH_UP` (a jump further than this starts
+   afresh), `Smoke` and `advance_to` to say what now happens, short. In `advance_to`'s doc also: "`on` is the last state the bridge
+   sent, so a machine that stopped while out of the bridge's area can show a plume for a moment." The module's and `game.rs` 132-135's
+   "working machines" become machines, idle ones being `on: false`.
+
+Out of scope: clearing the smoke on a change of surface; the smoke constants.
+
+Acceptance (`smoke.rs` tests):
+- Tests that read `p.age` use `p.age(tick)`, those that read `p.pos` / `p.height` use `p.place(p.age(tick) as f64)`.
+- `the_puff_cap_holds_with_a_huge_frequency`: `len() <= MAX_PUFFS` and `> MAX_PUFFS / 2`.
+- `a_removed_emitter_loses_its_owed_puffs` becomes `a_removed_emitter_is_forgotten` on `seen`; `clear_forgets_..` checks `seen`.
+- `an_emitter_that_comes_back_has_at_most_a_full_plume` becomes `.._has_a_full_plume`: 70 to 100.
+- Every other existing test keeps its assertions and numbers.
+- New:
+  - `risen(1.0, 5.0)` is 5, `risen(0.5, 3.0)` is 1.75 and `risen(0.0, 3.0)` is 1 (within 1e-9).
+  - A plume doesn't depend on when it came into view: one `Smoke` first given the emitter (rate 0.3125, deviations set) at tick 1000, another
+    at 1007, both then called on every tick to 1300: at 1300 their `drawn(.., 0.5)`, sorted by position, are equal.
+  - A one-tick dropout (the emitter missing from the list at one `advance_to`) leaves the same puffs as no dropout.
+  - 400 emitters of rate 1.0 (over the cap: 85 puffs each on average) at a first `advance_to(1000, ..)`: at most `MAX_PUFFS` puffs, and every emitter
+    has at least 15. The same after `advance_to` on every tick to 1200.
+  - Emitters leaving make room: 400 such emitters at tick 1000, 400 with other ids at 1001: each of the new ones has at least 15.
+- Timing, reported and not asserted: in an optimised build, a first `advance_to` with 1000 emitters of rate 0.3125 and `duration` 600.
+- fmt, clippy with no warnings, `cargo test --workspace`.
