@@ -887,6 +887,7 @@ impl Graphics {
         let tank_window = g.window.as_ref().map(|w| w.1);
         // A reactor's heat patches, with its joined connections, drawn after its lower layer (see the loop below).
         let lower_layers = g.lower_layers;
+        let lower_on_ground = g.lower_on_ground;
         let heat = e.heat_joined.filter(|_| !g.heat_patches.is_empty()).map(|joined| (joined, g.heat_patches.clone()));
         let lamp = g.lamp.clone();
         let working = g.working.clone();
@@ -1004,7 +1005,10 @@ impl Graphics {
                 _ if layer.runtime_tint => std::array::from_fn(|k| layer.tint[k] * PLAYER_COLOUR[k]),
                 _ => layer.tint,
             };
-            let key = (pass(shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, i as u16);
+            // A cliff's lower layers are on the ground, under every shadow (the cliff's own shadow darkens them).
+            let on_ground = lower_on_ground && i < lower_layers && !shadow;
+            let layer_pass = if on_ground { 0 } else { pass(shadow) };
+            let key = (layer_pass, layer.render_layer.unwrap_or(render_layer), e.y, e.x, i as u16);
             // Keyed by place; a mover's key is its unit instead, so it stays put as it moves (and can't
             // clash with a placed entity: `i64::MIN` is never a y).
             let last = match e.mover {

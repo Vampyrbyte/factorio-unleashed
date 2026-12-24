@@ -284,9 +284,12 @@ pub struct EntityGraphics {
     /// Gates: the frames of the gate's animation (`frame_count` of its horizontal animation's first layer, at
     /// least 1). 1 for other types.
     pub gate_frames: u32,
-    /// Reactors: how many of the layers in front of the entity's main picture are its lower layer (see
-    /// `type_under_parts`), which are drawn first. 0 for other types.
+    /// Reactors and cliffs: how many of the layers in front of the entity's main picture are its lower layer (see
+    /// `type_under_parts`, and `pictures_lower` for cliffs), which are drawn first. 0 for other types.
     pub lower_layers: usize,
+    /// Cliffs: the lower layers are drawn with the ground, under every shadow, since the cliff's own shadow
+    /// darkens them. False for other types.
+    pub lower_on_ground: bool,
     /// Reactors: one patch per heat connection (`heat_buffer.connections`), drawn between the lower layer and
     /// the body. Empty when the prototype has no connection patches.
     pub heat_patches: Arc<[HeatPatch]>,
@@ -597,7 +600,8 @@ impl EntityGraphics {
                     under_parts.push(lower);
                 }
             }
-            let lower_layers = if kind == "reactor" {
+            let lower_on_ground = kind == "cliff";
+            let lower_layers = if matches!(kind, "reactor" | "cliff") {
                 let mut layers = Vec::new();
                 for p in &under_parts {
                     resolve(p, Selector::default(), &mut layers);
@@ -652,6 +656,7 @@ impl EntityGraphics {
                 opening_speed,
                 gate_frames,
                 lower_layers,
+                lower_on_ground,
                 heat_patches,
                 key,
                 belt,
@@ -1808,6 +1813,23 @@ mod tests {
         other["type"] = json!("boiler");
         let g = EntityGraphics::from_prototype(&other).expect("a boiler");
         assert_eq!((g.lower_layers, g.heat_patches.len()), (0, 0));
+        assert!(!g.lower_on_ground, "a boiler's lower layers are not on the ground");
+    }
+
+    #[test]
+    fn a_cliffs_lower_picture_is_a_lower_layer_on_the_ground() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let with_lower = json!({"type": "cliff", "orientations": {
+            "west_to_east": {"pictures": [leaf("w.png")], "pictures_lower": [leaf("wl.png")]},
+        }});
+        let g = EntityGraphics::from_prototype(&with_lower).expect("a cliff");
+        assert_eq!((g.lower_layers, g.lower_on_ground), (1, true));
+
+        let without = json!({"type": "cliff", "orientations": {
+            "west_to_east": {"pictures": [leaf("w.png")]},
+        }});
+        let g = EntityGraphics::from_prototype(&without).expect("a cliff");
+        assert_eq!((g.lower_layers, g.lower_on_ground), (0, true));
     }
 
     #[test]
