@@ -102,6 +102,10 @@ impl Ground for NearGround<'_> {
         false
     }
 
+    fn slope(&self, r: &Rect) -> Option<f64> {
+        self.cliffs.iter().find(|c| c.turn != 0.0 && c.overlaps(r)).map(|c| c.turn)
+    }
+
     fn speed_modifier(&self, pos: [f64; 2]) -> f64 {
         self.world
             .tile_at(pos[0], pos[1])
