@@ -88,7 +88,7 @@ Usage: unleashed [options]
     --size WxH                The image size in pixels (default 1024x1024)
     --timeout SECONDS         Give up if the view hasn't loaded by then (default 60)
     --sync                    Print \"ready TICK\" once the view has loaded, then draw the tick read from stdin
-  --daytime D              Draw this time of day (0 noon, 0.5 midnight) instead of the game's
+  --daytime D               Draw this time of day (0 noon, 0.5 midnight) instead of the game's
   --help                    Show this
 
 Keys: Factorio's own (from the config.ini the running game loaded): move, mine, pick up, rotate,

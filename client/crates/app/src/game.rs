@@ -191,9 +191,9 @@ pub struct Game {
     /// view's chunk-rounded tile bounds (`place_spots::view_chunks`), the world's `tiles_rev` they were
     /// worked out at, and the spots. Worked out again only when one of those changes.
     spot_cache: Option<SpotCache>,
-    /// The last tick to apply messages of (offscreen `--sync`): messages of later ticks wait. None: no limit.
+    /// The last tick to apply messages of (offscreen `--sync`): messages of later ticks are skipped. None: no limit.
     pub stop_at: Option<u64>,
-    /// A message of a later tick than `stop_at` has arrived, so the world is at `stop_at`.
+    /// A message of a later tick than `stop_at` has been skipped, so the world is at `stop_at`.
     stopped: bool,
 }
 
@@ -267,7 +267,7 @@ impl Game {
         })
     }
 
-    /// Whether a message of a later tick than `stop_at` has arrived (and was held back).
+    /// Whether a message of a later tick than `stop_at` has been skipped.
     pub fn stopped(&self) -> bool {
         self.stopped
     }
@@ -325,7 +325,8 @@ impl Game {
         for event in self.conn.poll() {
             match event {
                 NetEvent::Message(env) => {
-                    // Past the tick asked for (`--sync`): held back, and the rest of the queue with it.
+                    // Past the tick asked for (`--sync`): skipped, and so is every later message. Messages of
+                    // ticks up to `stop_at` still apply when they arrive late.
                     if past_stop(self.stop_at, self.stopped, env.tick) {
                         self.stopped = true;
                         continue;
@@ -2539,7 +2540,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn messages_past_the_stop_tick_are_held_back() {
+    fn messages_past_the_stop_tick_are_skipped() {
         assert!(!past_stop(None, false, Some(9)));
         assert!(!past_stop(Some(10), false, Some(10)));
         assert!(past_stop(Some(10), false, Some(11)));

@@ -6,8 +6,8 @@
 //! still loading, and nothing of that has changed for `SETTLE`.
 //!
 //! With `--sync`, the client prints `ready N` once the view has settled, then reads a tick from stdin
-//! and draws the world as the bridge had it at that tick (messages of later ticks wait). A caller can
-//! then take the game's own screenshot of the same tick.
+//! and draws the world as the bridge had it at that tick (messages of later ticks are skipped). A
+//! caller can then take the game's own screenshot of the same tick.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -166,7 +166,10 @@ pub fn run(req: Request) -> Result<()> {
             last_log = now;
         }
         if now - started > req.timeout {
-            bail!("the view didn't settle within {:?}: {progress:?}", req.timeout);
+            match target {
+                Some(t) => bail!("no message past tick {t} arrived within {:?}", req.timeout),
+                None => bail!("the view didn't settle within {:?}: {progress:?}", req.timeout),
+            }
         }
         std::thread::sleep(Duration::from_millis(5));
     }
