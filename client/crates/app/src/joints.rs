@@ -108,6 +108,8 @@ fn is_straight(sides: u8) -> bool {
 pub struct Joints {
     pipes: HashMap<(i64, i64), u8>,
     walls: HashMap<(i64, i64), u8>,
+    /// Gates by tile: whether each is fully open.
+    gates: HashMap<(i64, i64), bool>,
 }
 
 /// The tile a 1/256-tile position is in.
@@ -120,14 +122,30 @@ impl Joints {
     pub fn clear(&mut self) {
         self.pipes.clear();
         self.walls.clear();
+        self.gates.clear();
     }
 
     /// Adds an entity, or a ghost by the prototype it stands for (`ghost`), with its joined sides. `protos` are
-    /// the world's entity prototypes; an entity whose prototype is unknown is left out.
-    pub fn add_entity(&mut self, e: &Entity, protos: &HashMap<u32, EntityProto>) {
+    /// the world's entity prototypes; an entity whose prototype is unknown is left out. `states` are the
+    /// bridge's entity states by unit: a real gate in state 2 (fully open) counts as open.
+    pub fn add_entity(&mut self, e: &Entity, protos: &HashMap<u32, EntityProto>, states: &HashMap<u64, i64>) {
         if let Some(p) = protos.get(&e.ghost.unwrap_or(e.proto)) {
             self.add(&p.kind, e.x, e.y, e.joined);
+            if p.kind == "gate" {
+                // A ghost is never open.
+                let open = e.ghost.is_none() && states.get(&e.unit) == Some(&2);
+                self.gates.insert(tile(e.x, e.y), open);
+            }
         }
+    }
+
+    /// The bits of `gates` (N, E, S, W, as a wall's joined gates) whose neighbouring tile holds a fully open
+    /// gate, for the wall at (x, y). Those sides draw the green lamp.
+    pub fn open_gates(&self, x: i64, y: i64, gates: u8) -> u8 {
+        let (tx, ty) = tile(x, y);
+        [(N, 0, -1), (E, 1, 0), (S, 0, 1), (W, -1, 0)].into_iter().fold(0, |open, (side, dx, dy)| {
+            if gates & side != 0 && self.gates.get(&(tx + dx, ty + dy)) == Some(&true) { open | side } else { open }
+        })
     }
 
     /// Adds a thing of `kind` at (x, y) with its joined sides. Other kinds are ignored.
@@ -199,13 +217,14 @@ mod tests {
         // Prototype 10 is the ghost prototype: a ghost is its real prototype's kind (`ghost`).
         let protos =
             HashMap::from([(1, proto("pipe")), (2, proto("wall")), (3, proto("lamp")), (10, proto("entity-ghost"))]);
+        let none = HashMap::new();
         let mut joints = Joints::default();
-        joints.add_entity(&entity(1, None, 0, 0, E | W), &protos);
-        joints.add_entity(&entity(10, Some(1), 1, 0, N | S), &protos);
-        joints.add_entity(&entity(2, None, 2, 0, S), &protos);
-        joints.add_entity(&entity(10, Some(2), 3, 0, E), &protos);
-        joints.add_entity(&entity(3, None, 4, 0, E | W), &protos);
-        joints.add_entity(&entity(99, None, 5, 0, E | W), &protos);
+        joints.add_entity(&entity(1, None, 0, 0, E | W), &protos, &none);
+        joints.add_entity(&entity(10, Some(1), 1, 0, N | S), &protos, &none);
+        joints.add_entity(&entity(2, None, 2, 0, S), &protos, &none);
+        joints.add_entity(&entity(10, Some(2), 3, 0, E), &protos, &none);
+        joints.add_entity(&entity(3, None, 4, 0, E | W), &protos, &none);
+        joints.add_entity(&entity(99, None, 5, 0, E | W), &protos, &none);
         assert_eq!(joints.pipes.get(&(0, 0)), Some(&(E | W)), "a real pipe");
         assert_eq!(joints.pipes.get(&(1, 0)), Some(&(N | S)), "a ghost pipe, by its real kind");
         assert_eq!(joints.walls.get(&(2, 0)), Some(&S), "a wall");
@@ -380,6 +399,22 @@ mod tests {
         assert!(!filled(0, 0, E | S), "the top left wall");
         assert!(!filled(0, 1, N | E), "the bottom left wall");
         assert!(!filled(1, 1, N | W), "the bottom right wall");
+    }
+
+    #[test]
+    fn a_wall_is_lit_green_only_beside_a_fully_open_gate() {
+        // An open gate east of tile (1,0), a closed one west of it, and a ghost gate south of it (never open).
+        let protos = HashMap::from([(4, proto("gate")), (10, proto("entity-ghost"))]);
+        let open = HashMap::from([(1u64, 2i64)]);
+        let mut joints = Joints::default();
+        joints.add_entity(&entity(4, None, 2, 0, 0), &protos, &open);
+        joints.add_entity(&entity(4, None, 0, 0, 0), &protos, &HashMap::from([(1u64, 0i64)]));
+        joints.add_entity(&entity(10, Some(4), 1, 1, 0), &protos, &open);
+        let (x, y) = at(1, 0);
+        assert_eq!(joints.open_gates(x, y, E | W), E, "the open gate east, not the closed one west");
+        assert_eq!(joints.open_gates(x, y, N | E | S | W), E, "only the sides with a gate count");
+        assert_eq!(joints.open_gates(x, y, 0), 0);
+        assert_eq!(joints.open_gates(x, y, S), 0, "a ghost gate is never open");
     }
 
     #[test]

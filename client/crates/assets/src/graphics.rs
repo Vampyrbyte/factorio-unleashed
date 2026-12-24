@@ -276,6 +276,13 @@ pub struct EntityGraphics {
     /// Storage tanks: the window background under the tank's picture (`pictures.window_background`), and the
     /// centre of the prototype's `window_bounding_box`, in tiles from the tank's position.
     pub window: Option<(Value, [f32; 2])>,
+    /// Walls: the lamp a joined gate that is fully open draws on the wall (`wall_diode_green`), one frame per side.
+    pub diode_green: Option<Value>,
+    /// Gates: how far a gate opens or closes per tick, as a fraction of its animation (`opening_speed`).
+    pub opening_speed: Option<f32>,
+    /// Gates: the frames of the gate's animation (`frame_count` of its horizontal animation's first layer, at
+    /// least 1). 1 for other types.
+    pub gate_frames: u32,
 }
 
 /// An inserter's arm pictures (one layer each, shadows apart) and where its hand rests.
@@ -543,6 +550,15 @@ impl EntityGraphics {
                 _ => (None, None, None, None),
             };
             let window = (kind == "storage-tank").then(|| tank_window(proto)).flatten();
+            let diode_green = (kind == "wall").then(|| extra("wall_diode_green")).flatten();
+            let opening_speed = (kind == "gate").then(|| num(proto, "opening_speed")).flatten().map(|s| s as f32);
+            let gate_frames = match (kind == "gate").then(|| proto.get("horizontal_animation")).flatten() {
+                Some(h) => {
+                    let first = h.get("layers").and_then(Value::as_array).and_then(|l| l.first()).unwrap_or(h);
+                    frame_count(first).max(1)
+                }
+                None => 1,
+            };
             let g = Self {
                 source,
                 gate_patch,
@@ -550,6 +566,9 @@ impl EntityGraphics {
                 filling,
                 wall_patch,
                 window,
+                diode_green,
+                opening_speed,
+                gate_frames,
                 key,
                 belt,
                 belt_frames_per_tick,
@@ -1599,6 +1618,40 @@ mod tests {
             out[0].rect.x
         };
         assert_eq!((xs(0), xs(2), xs(4)), (0, 64, 32));
+    }
+
+    #[test]
+    fn a_gate_reads_its_opening_speed_and_frames_and_a_wall_its_green_diode() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let gate = json!({
+            "type": "gate", "name": "gate", "opening_speed": 0.0666,
+            "horizontal_animation": {"layers": [
+                {"filename": "g.png", "width": 32, "height": 32, "frame_count": 16, "line_length": 8},
+                {"filename": "g-shadow.png", "width": 32, "height": 32, "frame_count": 16, "draw_as_shadow": true}
+            ]},
+            "vertical_animation": leaf("v.png"),
+        });
+        let g = EntityGraphics::from_prototype(&gate).expect("a gate");
+        assert_eq!(g.opening_speed, Some(0.0666_f32));
+        assert_eq!(g.gate_frames, 16);
+        // A gate with no speed has none, and its frames default to one.
+        let mut bare = gate.clone();
+        bare.as_object_mut().expect("an object").remove("opening_speed");
+        bare["horizontal_animation"] = leaf("h.png");
+        let g = EntityGraphics::from_prototype(&bare).expect("a gate");
+        assert_eq!((g.opening_speed, g.gate_frames), (None, 1));
+
+        let wall = json!({
+            "type": "wall", "name": "wall",
+            "pictures": {"single": leaf("w.png")},
+            "wall_diode_red": leaf("red.png"),
+            "wall_diode_green": leaf("green.png"),
+        });
+        let g = EntityGraphics::from_prototype(&wall).expect("a wall");
+        assert_eq!(g.diode_green, Some(leaf("green.png")));
+        assert!(g.diode.is_some());
+        assert_eq!(g.opening_speed, None);
+        assert_eq!(g.gate_frames, 1, "walls have no gate frames");
     }
 
     #[test]

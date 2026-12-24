@@ -264,6 +264,8 @@ pub struct WallExtras {
     pub filling: bool,
     /// A vertical gate with a wall to its south: the gate draws its own patch over itself.
     pub patch: bool,
+    /// Of the sides in `gates`, those whose gate is fully open: their lamp is green, not red.
+    pub open: u8,
 }
 
 /// One entity to draw: prototype name, position in 1/256 tiles, direction, variation.
@@ -698,6 +700,7 @@ impl Graphics {
             "diode" => g.diode.as_ref(),
             "filling" => g.filling.as_ref(),
             "window" => g.window.as_ref().map(|w| &w.0),
+            "diode_green" => g.diode_green.as_ref(),
             _ => g.wall_patch.as_ref(),
         }?;
         let mut out = Vec::new();
@@ -988,7 +991,9 @@ impl Graphics {
             }
             // One frame per side: the gate's side is the picture's direction.
             let sel = Selector { dir16: side * 4, ..Default::default() };
-            for which in ["gate_patch", "diode"] {
+            // A fully open gate on this side lights the green lamp.
+            let lamp = if e.wall.open & (1 << side) != 0 { "diode_green" } else { "diode" };
+            for which in ["gate_patch", lamp] {
                 if let Some(l) = self.extra_layers(e.name, which, sel) {
                     extras.push((l, (ex, ey)));
                 }
@@ -1017,7 +1022,8 @@ impl Graphics {
                     extra_key,
                 );
                 extra_key += 1;
-                drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
+                // A gate's patch is animated with the gate (see `progress`); the others are single pictures.
+                drawn |= self.push_frame(layer, progress, centre, layer.size_tiles(), layer.tint, key, None, out);
             }
         }
         // An inserter's arm: its hand where the bridge's events put it (`e.hand`), else resting over its
@@ -2223,6 +2229,7 @@ mod tests {
                     "filling": leaf("filling.png"),
                 },
                 "wall_diode_red": leaf("diode.png"),
+                "wall_diode_green": tinted("diode-green.png", [0.0, 1.0, 0.0, 1.0]),
             }},
             "gate": {"gate": {
                 "type": "gate", "name": "gate", "selection_box": box_,
@@ -2375,6 +2382,29 @@ mod tests {
         let mut out = Vec::new();
         assert!(g.place(&lone, &mut out));
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn a_wall_between_an_open_and_a_closed_gate_has_one_green_and_one_red_lamp() {
+        let mut g = joint_graphics();
+        let mut out = Vec::new();
+        // Gates east (open) and west (closed): the east side's lamp is green, the west side's red.
+        let wall =
+            WallExtras { gates: crate::joints::E | crate::joints::W, open: crate::joints::E, ..Default::default() };
+        let placed = Placed { piece: Some("straight_vertical"), wall, ..fluid_placed("wall", Fluid::None, None) };
+        assert!(g.place(&placed, &mut out));
+        let extras: Vec<[f32; 4]> = out.iter().filter(|(k, _)| k.4 >= 200).map(|(_, s)| s.tint).collect();
+        // Each gate's patch and its lamp, the east side first.
+        assert_eq!(extras.len(), 4, "two patches and two lamps");
+        assert_eq!(extras.iter().filter(|t| **t == [0.0, 1.0, 0.0, 1.0]).count(), 1, "one green lamp");
+        assert_eq!(extras.iter().filter(|t| **t == [1.0; 4]).count(), 3, "two patches and the red lamp, untinted");
+        // A gate's lamps are never green while it is closed.
+        let closed = WallExtras { open: 0, ..wall };
+        let placed =
+            Placed { piece: Some("straight_vertical"), wall: closed, ..fluid_placed("wall", Fluid::None, None) };
+        let mut out = Vec::new();
+        assert!(g.place(&placed, &mut out));
+        assert!(out.iter().all(|(_, s)| s.tint != [0.0, 1.0, 0.0, 1.0]));
     }
 
     #[test]
