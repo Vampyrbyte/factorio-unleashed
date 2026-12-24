@@ -1340,6 +1340,7 @@ mod tests {
         feed(&mut w, r#"{"t":"gi","k":10,"part":1,"parts":2,"l":[1,0,0]}"#);
         feed(&mut w, r#"{"t":"gi","k":20,"part":1,"parts":2,"l":[2,0,0]}"#);
         feed(&mut w, r#"{"t":"gi","k":10,"part":2,"parts":2,"l":[3,0,0]}"#);
+        assert!(w.ground_items.is_empty(), "the older round's part is no part of the newer one");
         feed(&mut w, r#"{"t":"gi","k":20,"part":2,"parts":2,"l":[4,0,0]}"#);
         assert_eq!(ground_ids(&w), [2, 4]);
     }
