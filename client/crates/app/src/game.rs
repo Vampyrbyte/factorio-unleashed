@@ -10,7 +10,8 @@ use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints, ROLLING_STOC
 use unleashed_assets::collision::BoxTiles;
 use unleashed_assets::{BeltShape, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose};
 use unleashed_protocol::{
-    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, GunSlot, Guns, HeldStack, NetEvent, ServerMsg, Shot, Target,
+    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, Flying, GunSlot, Guns, HeldStack, NetEvent, ServerMsg, Shot,
+    Target,
 };
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
@@ -21,6 +22,7 @@ use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
 use crate::control::FastDrag;
+use crate::effects::{DrawnExplosion, DrawnProjectile, Effects};
 use crate::floor_brush::{self, FloorVerdict};
 use crate::graphics::{
     BodySort, BoxKind, Fluid, Graphics, Placed, SortKey, WallExtras, WireEnds, body_sort, display_placed,
@@ -245,6 +247,15 @@ pub struct Game {
     gun_ask: GunAsk,
     /// The player's last shot's aim (see `record_shot`); None until one, and after a new session.
     aim: Option<Aim>,
+    /// The explosions, projectiles and shell casings playing (see `effects`).
+    effects: Effects,
+    /// Shots not yet handed to the scene, with the tick they came at (see `update`).
+    pending_shots: Vec<(Shot, f64)>,
+    /// Flying messages not yet handed to the scene, with their tick.
+    pending_flying: Vec<(Flying, u64)>,
+    /// The explosions and projectiles to draw this frame (rebuilt each frame).
+    explosion_scratch: Vec<DrawnExplosion>,
+    projectile_scratch: Vec<DrawnProjectile>,
 }
 
 /// Frames between two asks about the same pole spot (the answer changes when poles are built).
@@ -327,6 +338,11 @@ impl Game {
             stopped: false,
             gun_ask: GunAsk::default(),
             aim: None,
+            effects: Effects::default(),
+            pending_shots: Vec::new(),
+            pending_flying: Vec::new(),
+            explosion_scratch: Vec::new(),
+            projectile_scratch: Vec::new(),
         })
     }
 
@@ -441,6 +457,12 @@ impl Game {
                             self.copied = None;
                             // Smoke and wind belong to the old surface.
                             self.smoke.clear();
+                            // So do the particles, explosions and projectiles, and the shots and flying not yet drawn.
+                            self.particles = Default::default();
+                            self.particle_tick = None;
+                            self.effects.clear();
+                            self.pending_shots.clear();
+                            self.pending_flying.clear();
                             // New prototypes (and ids) may come with the new session.
                             self.blocking_for = 0;
                         }
@@ -456,13 +478,18 @@ impl Game {
                             self.belt_sim = Default::default();
                             self.hands = Default::default();
                             self.arm_specs.clear();
-                            self.particles = Default::default();
-                            self.particle_tick = None;
                             self.foot_frames.clear();
                             self.last_pos.clear();
                             self.aim = None;
                         }
-                        ServerMsg::Shot(shot) => self.record_shot(shot, env.tick),
+                        ServerMsg::Shot(shot) => {
+                            self.record_shot(shot, env.tick);
+                            // The effects are made by the scene, at the animation clock (see `scene`).
+                            self.pending_shots.push((shot.clone(), env.tick.unwrap_or(self.world.tick) as f64));
+                        }
+                        ServerMsg::Flying(flying) => {
+                            self.pending_flying.push((flying.clone(), env.tick.unwrap_or(self.world.tick)));
+                        }
                         ServerMsg::Notice(text) => log::info!("bridge: {text}"),
                         ServerMsg::History { id } => self.undo_order.remember(*id),
                         ServerMsg::PoleWires { id, x, y, units } => {
@@ -2085,11 +2112,30 @@ impl Game {
         gate_clocks.forget_older(ticks - 600.0);
         // The smoke simulation runs at the animation clock, like the belts; its puffs are drawn after
         // the entities (the database is read first, then the graphics are borrowed).
+        // The shots and flying messages are taken here, so that without the data to draw them they are dropped.
+        let shots = std::mem::take(&mut self.pending_shots);
+        let flying = std::mem::take(&mut self.pending_flying);
         if let Some(g) = graphics.as_mut() {
             self.puff_scratch.clear();
             let (t, frac) = belt_time(ticks);
             if let Some(db) = g.db.as_ref() {
                 self.smoke.follow_wind(w.wind.map(|(speed, orientation)| (speed as f64, orientation as f64)));
+                // Shots fire from the character's drawn place (a mover's, else the player's), and the effects
+                // start at the later of the message's tick and the clock, when live. Their puffs are made
+                // before the smoke moves on.
+                for (shot, sent) in &shots {
+                    let from = if self.world.player.map(|(u, _)| u) == Some(shot.unit) {
+                        player_pose.map(|p| p.pos)
+                    } else {
+                        mover_poses.iter().find(|m| m.1 == shot.unit).map(|m| m.2.pos)
+                    };
+                    let start = if glide { sent.max(ticks) } else { *sent };
+                    self.effects.shot(shot, from, start, db, &mut self.particles, &mut self.smoke);
+                }
+                for (message, sent) in &flying {
+                    self.effects.flying(message, *sent, glide, db);
+                }
+                self.effects.advance_to(t, db, &mut self.smoke);
                 self.smoke.advance_to(t, &self.emitters, &db.smokes);
                 self.smoke.puffs(frac, &db.smokes, &mut self.puff_scratch);
             }
@@ -2236,8 +2282,21 @@ impl Game {
                 self.foot_frames.retain(|u, _| self.foot_seen.contains(u));
                 self.particle_tick = Some(t);
                 self.particles.drawn(frac, &db.particles, &mut self.particle_scratch);
+                // Explosions run on the clock; projectiles at the movers' time, as their tracks are.
+                self.explosion_scratch.clear();
+                self.projectile_scratch.clear();
+                let projectile_time = mover_time(ticks, self.world.mover_period, glide);
+                self.effects.drawn(
+                    ticks,
+                    projectile_time,
+                    db,
+                    &mut self.explosion_scratch,
+                    &mut self.projectile_scratch,
+                );
             }
             g.place_particles(&self.particle_scratch, &mut self.sorted);
+            g.place_explosions(&self.explosion_scratch, &mut self.sorted);
+            g.place_projectiles(&self.projectile_scratch, &mut self.sorted);
         }
         // While a build preview is shown, the hovered entity's marks and box aren't (the preview is).
         let hovered = if self.preview.is_some() { None } else { self.hovered };

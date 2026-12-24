@@ -1820,6 +1820,86 @@ impl Graphics {
         }
     }
 
+    /// Adds the explosions' pictures to `out`: each layer of the explosion's variation at its place, `height`
+    /// tiles up, turned when the explosion rotates. An explosion animates by its age in ticks (its first frame
+    /// before it starts). Its additive layers also go into the light pass at night.
+    pub fn place_explosions(
+        &mut self,
+        explosions: &[crate::effects::DrawnExplosion],
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let Some(db) = self.db.take() else { return };
+        for e in explosions {
+            let Some(look) = db.explosions.get(&*e.name) else { continue };
+            let Some(layers) = look.variations.get(e.variation) else { continue };
+            let row = (e.pos[1] * 256.0).floor() as i64;
+            let column = (e.pos[0] * 256.0).floor() as i64;
+            let turns = if look.rotate { e.turns } else { 0.0 };
+            let age = e.age.max(0.0);
+            for (k, layer) in layers.iter().enumerate() {
+                let shift = turned_shift(layer, turns);
+                let centre = (e.pos[0] + shift[0], e.pos[1] - e.height + shift[1]);
+                let size = layer.size_tiles().map(|s| s * e.scale as f32);
+                let key = (OBJECT_PASS, RenderLayer::Explosion, row, column, k as u16);
+                self.push_turned(layer, age, centre, size, layer.tint, turns, key, out);
+                if layer.additive && self.night {
+                    let key = (LIGHT_PASS, RenderLayer::Explosion, row, column, k as u16);
+                    self.push_turned(layer, age, centre, size, layer.tint, turns, key, out);
+                }
+            }
+        }
+        self.db = Some(db);
+    }
+
+    /// Adds the projectiles' pictures to `out`: the picture `height` tiles above the ground position, turned
+    /// with the projectile, and its shadow on the ground in the shadow pass. They animate by the time in ticks.
+    pub fn place_projectiles(
+        &mut self,
+        projectiles: &[crate::effects::DrawnProjectile],
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let Some(db) = self.db.take() else { return };
+        for p in projectiles {
+            let Some(look) = db.projectiles.get(&*p.name) else { continue };
+            let row = (p.pos[1] * 256.0).floor() as i64;
+            let column = (p.pos[0] * 256.0).floor() as i64;
+            for (k, layer) in look.shadow.iter().enumerate() {
+                let shift = turned_shift(layer, p.turns);
+                let centre = (p.pos[0] + shift[0], p.pos[1] + shift[1]);
+                let key = (SHADOW_PASS, RenderLayer::Projectile, row, column, k as u16);
+                self.push_turned(layer, p.ticks, centre, layer.size_tiles(), layer.tint, p.turns, key, out);
+            }
+            for (k, layer) in look.layers.iter().enumerate() {
+                let shift = turned_shift(layer, p.turns);
+                let centre = (p.pos[0] + shift[0], p.pos[1] - look.height as f64 + shift[1]);
+                let key = (OBJECT_PASS, RenderLayer::Projectile, row, column, k as u16);
+                self.push_turned(layer, p.ticks, centre, layer.size_tiles(), layer.tint, p.turns, key, out);
+            }
+        }
+        self.db = Some(db);
+    }
+
+    /// One layer of an effect, its frame at `progress` (ticks), with its sprite turned by `turns` (turns, 0
+    /// north). Nothing is pushed while its picture isn't ready.
+    #[allow(clippy::too_many_arguments)]
+    fn push_turned(
+        &mut self,
+        layer: &Layer,
+        progress: f64,
+        centre: (f64, f64),
+        size: [f32; 2],
+        tint: [f32; 4],
+        turns: f64,
+        key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        if self.push_frame(layer, progress, centre, size, tint, key, None, out)
+            && let Some((_, sprite)) = out.last_mut()
+        {
+            sprite.rotation = (turns * std::f64::consts::TAU) as f32;
+        }
+    }
+
     /// Sends this frame's sprite requests to the loader threads.
     pub fn flush(&mut self) {
         self.loader.flush();
@@ -1845,6 +1925,11 @@ fn pick_rect<'a>(
         return Some(fallback);
     }
     last.filter(|r| ready(r))
+}
+
+/// A layer's shift (tiles) turned by `turns`: an effect's offset turns with it. Zero turns leave it as it is.
+fn turned_shift(layer: &Layer, turns: f64) -> [f64; 2] {
+    crate::particles::turned([layer.shift[0] as f64, layer.shift[1] as f64], turns)
 }
 
 /// Marks the sprite pushed last to `out` as additive when `layer` is one (`blend_mode: additive`).

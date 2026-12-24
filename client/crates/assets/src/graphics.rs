@@ -393,6 +393,10 @@ pub enum RenderLayer {
     HigherObject,
     /// Wires between poles: above the buildings they hang from.
     Wires,
+    /// Explosions (shots' flashes and hits, and where projectiles end): above the wires.
+    Explosion,
+    /// Projectiles in flight: above the explosions.
+    Projectile,
     AirObject,
 }
 
@@ -412,7 +416,9 @@ impl RenderLayer {
             "object" | "object-under" => Self::Object,
             "higher-object-under" | "higher-object-above" | "elevated-object" => Self::HigherObject,
             "wires" | "wires-above" => Self::Wires,
-            "air-object" | "smoke" | "building-smoke" | "projectile" => Self::AirObject,
+            "explosion" => Self::Explosion,
+            "projectile" => Self::Projectile,
+            "air-object" | "smoke" | "building-smoke" => Self::AirObject,
             _ => return None,
         })
     }
@@ -1974,5 +1980,15 @@ mod tests {
     #[test]
     fn a_one_frame_sheet_is_the_same_picture_in_every_direction() {
         assert_eq!(sheet_xs(1), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn explosions_and_projectiles_draw_between_the_wires_and_the_air() {
+        assert_eq!(RenderLayer::parse("explosion"), Some(RenderLayer::Explosion));
+        assert_eq!(RenderLayer::parse("projectile"), Some(RenderLayer::Projectile));
+        assert_eq!(RenderLayer::parse("smoke"), Some(RenderLayer::AirObject));
+        assert!(RenderLayer::Wires < RenderLayer::Explosion);
+        assert!(RenderLayer::Explosion < RenderLayer::Projectile);
+        assert!(RenderLayer::Projectile < RenderLayer::AirObject);
     }
 }

@@ -310,7 +310,6 @@ impl Smoke {
     /// drifts with the wind when its look says so, and is drawn and fades as the others are. `seed` gives its
     /// random numbers and `start_frame` the frame it starts at. Nothing for an unknown smoke.
     #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)]
     pub fn puff(
         &mut self,
         name: &Arc<str>,

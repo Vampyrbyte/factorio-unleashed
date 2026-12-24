@@ -6,9 +6,6 @@
 //! Explosions the game reports are played too, unless the client played one like them just before (see
 //! `Effects::flying`): then the client's own is the one shown.
 
-// Wired into the scene in a later step; until then nothing calls it outside the tests.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -270,8 +267,9 @@ impl Effects {
         let (due, later): (Vec<Pending>, Vec<Pending>) = pending.into_iter().partition(|p| p.due <= tick);
         self.pending = later;
         for p in due {
-            let burst =
-                Burst { at: p.at, turns: p.turns, start: p.due as f64, tick: p.due, seed: p.seed, remember: false };
+            // A start that comes due late begins now, not in the past (where it would be over at once).
+            let start = tick.max(p.due) as f64;
+            let burst = Burst { at: p.at, turns: p.turns, start, tick: p.due, seed: p.seed, remember: false };
             match p.what {
                 Due::Ends(name) => {
                     if let Some(look) = db.projectiles.get(&*name) {
