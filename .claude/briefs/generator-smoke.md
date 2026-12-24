@@ -167,3 +167,46 @@ Acceptance (`smoke.rs` tests):
   - Emitters leaving make room: 400 such emitters at tick 1000, 400 with other ids at 1001: each of the new ones has at least 15.
 - Timing, reported and not asserted: in an optimised build, a first `advance_to` with 1000 emitters of rate 0.3125 and `duration` 600.
 - fmt, clippy with no warnings, `cargo test --workspace`.
+
+---
+
+## SP3 (client): thin what is drawn, not what is kept (fixes to SP2's review)
+
+Found in SP2's review: panning from 90 engines to 90 others left 76 of them without smoke (the old view's puffs held the cap,
+which only looks at the emitters given now); and near the cap, puffs dropped for a moment's crowding didn't come back when it ended.
+
+Goal: many more puffs are kept than drawn, and the crowd is thinned when drawing, so nothing is lost by it.
+
+Files: `client/crates/app/src/smoke.rs`; `client/crates/app/src/graphics.rs`, one comment in `place_particles`.
+
+Steps:
+1. `MAX_PUFFS` (16384) becomes the most puffs drawn at once: `puffs` thins every plume alike beyond it. New `const MAX_KEPT: usize = 131_072;`:
+   the most kept in the air (about 800 steam engines' plumes); beyond it the plumes are thinned as they are made. `births`, `spawn`
+   and `share_kept` use `MAX_KEPT` where they use `MAX_PUFFS` now.
+2. `Smoke` gets `keep: f64`, the `share_kept` of the last `advance_to` (0 until then).
+3. `puffs`: with `n = self.puffs.len()`, `shown` = `self.keep` when `n <= MAX_PUFFS`, else `self.keep * 0.95 * MAX_PUFFS as f64 / n as f64`. Skip the
+   puffs with `share >= shown`; stop after `MAX_PUFFS` appended by this call.
+4. `advance_to`: the puffs of emitters not given are removed when `keep < 1.0`, or when their number plus the expected total of the
+   given ones is over `0.95 * MAX_KEPT`. The expected total is what `share_kept` sums: move that sum into
+   `fn expected(emitters, looks) -> f64`, which `share_kept` then takes as its only argument (`share_kept(total: f64) -> f64`). Count the absent puffs
+   once, after the removals by share and age.
+5. `advance_to`'s doc: add that an emitter that drops out of the list and comes back counts as having worked all along, so
+   one that had just started then gets a full plume (accepted: rare).
+6. `place_particles`' comment: "as for smoke" goes; say the colour is limited to 1 there.
+
+Out of scope: everything else.
+
+Acceptance (`smoke.rs` tests):
+- `the_puff_cap_holds_with_a_huge_frequency`: `len()` at most `MAX_KEPT` and over half of it; `drawn(&smoke, 1.0).len()` at most `MAX_PUFFS` and
+  over half of it.
+- The tests with 400 emitters of rate 1.0 take 2000 (two sets of ids: 1..=2000 and 2001..=4000) and `MAX_KEPT`; the floor of 15 a plume stays.
+- `a_gap_simulates_only_the_last_catch_up_ticks` becomes `a_big_jump_starts_afresh_with_a_full_plume`, without the age assertion.
+- New:
+  - 90 emitters of rate 0.3125 and `duration` 600 at tick 1000, 90 others at 1001: every new one has at least 100 puffs kept. (Its own look in the
+    map, or a copy of `looks()` with the duration changed.)
+  - 1600 emitters of rate 1.0 at 1000 (over `MAX_KEPT`): the draw is at most `MAX_PUFFS`, and at least 95 % of the emitters have a puff in it: count
+    through a helper that applies the same `share` test, or give each emitter its own x and count the distinct x's drawn (no wind, no deviation).
+  - Crowding passes: 150 emitters of rate 0.3125, `duration` 600, at 1000 to 1010, with 150 more at 1005 only: `drawn` at 1010 equals that of a run
+    without the 150 more, after leaving out the visitors' puffs (tell them apart by x: the visitors' `at` is 1000 tiles east; no wind). Both
+    draws are over the cap here, so compare the kept puffs (`source`, `born`) of the first 150 instead of what is drawn.
+- fmt, clippy with no warnings, `cargo test --workspace`.
