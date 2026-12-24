@@ -117,9 +117,97 @@ impl RunClocks {
     }
 }
 
+/// How far each opening gate is open (0 closed, 1 fully open), by unit number. A gate moves at its
+/// `opening_speed` a tick while the bridge says it is opening or closing.
+#[derive(Default)]
+pub struct GateClocks {
+    /// Unit -> (how far open, the animation tick it was last looked at).
+    clocks: HashMap<u64, (f64, f64)>,
+}
+
+impl GateClocks {
+    /// Advances `unit`'s clock to `now` (animation ticks) and returns how far open it is. `state` is the
+    /// bridge's gate state (0 closed, 1 opening, 2 open, 3 closing); `speed` is the gate's opening speed.
+    /// A closed or open gate is at its end at once; an opening or closing one moves from where it was,
+    /// in the direction of `state` now. A gate first seen closing starts open, the rest start closed.
+    pub fn open(&mut self, unit: u64, state: i64, speed: f64, now: f64) -> f64 {
+        let clock = self.clocks.entry(unit).or_insert((if state == 3 { 1.0 } else { 0.0 }, now));
+        let step = (now - clock.1).max(0.0) * speed;
+        clock.0 = match state {
+            0 => 0.0,
+            2 => 1.0,
+            1 => (clock.0 + step).min(1.0),
+            3 => (clock.0 - step).max(0.0),
+            _ => clock.0,
+        };
+        clock.1 = clock.1.max(now);
+        clock.0
+    }
+
+    /// Forgets the clocks not looked at since `before` (animation ticks).
+    pub fn forget_older(&mut self, before: f64) {
+        self.clocks.retain(|_, clock| clock.1 >= before);
+    }
+}
+
+/// The frame of a gate's animation for how far it is open (0 to 1): frame `floor(open * frames)`, the last
+/// frame at fully open. 16 frames: 0 gives 0, 0.5 gives 8, 1 gives 15.
+pub fn gate_frame(open: f64, frames: u32) -> f64 {
+    (open * frames as f64).floor().min(frames as f64 - 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gate_opens_and_closes_at_its_speed_and_clamps() {
+        let mut clocks = GateClocks::default();
+        // Closed when first seen; opening at 0.1 a tick: half way after 5 ticks, fully open after 15.
+        assert!(close(clocks.open(1, 0, 0.1, 0.0), 0.0));
+        assert!(close(clocks.open(1, 1, 0.1, 5.0), 0.5));
+        assert!(close(clocks.open(1, 1, 0.1, 15.0), 1.0));
+        assert!(close(clocks.open(1, 1, 0.1, 40.0), 1.0), "clamped at fully open");
+        assert!(close(clocks.open(1, 2, 0.1, 41.0), 1.0), "open stays open");
+    }
+
+    #[test]
+    fn a_gate_reversed_half_way_turns_back_from_where_it_was() {
+        let mut clocks = GateClocks::default();
+        clocks.open(2, 1, 0.1, 0.0);
+        assert!(close(clocks.open(2, 1, 0.1, 5.0), 0.5));
+        // Closing from half way: 2 ticks at 0.1 take it to 0.3.
+        assert!(close(clocks.open(2, 3, 0.1, 7.0), 0.3));
+        assert!(close(clocks.open(2, 3, 0.1, 30.0), 0.0), "clamped at closed");
+        assert!(close(clocks.open(2, 0, 0.1, 31.0), 0.0));
+    }
+
+    #[test]
+    fn a_gate_first_seen_in_each_state_starts_where_it_is() {
+        let mut clocks = GateClocks::default();
+        assert!(close(clocks.open(1, 1, 0.1, 0.0), 0.0), "opening starts closed");
+        assert!(close(clocks.open(2, 3, 0.1, 0.0), 1.0), "closing starts open");
+        assert!(close(clocks.open(3, 2, 0.1, 0.0), 1.0), "open is open");
+        assert!(close(clocks.open(4, 0, 0.1, 0.0), 0.0), "closed is closed");
+    }
+
+    #[test]
+    fn a_gate_forgotten_starts_again() {
+        let mut clocks = GateClocks::default();
+        clocks.open(1, 1, 0.1, 0.0);
+        assert!(close(clocks.open(1, 1, 0.1, 5.0), 0.5));
+        clocks.forget_older(100.0);
+        assert!(close(clocks.open(1, 1, 0.1, 200.0), 0.0));
+    }
+
+    #[test]
+    fn a_gate_frame_is_the_frame_its_openness_shows() {
+        assert!(close(gate_frame(0.0, 16), 0.0));
+        assert!(close(gate_frame(0.5, 16), 8.0));
+        assert!(close(gate_frame(1.0, 16), 15.0), "the last frame when fully open");
+        assert!(close(gate_frame(0.99, 16), 15.0));
+        assert!(close(gate_frame(0.5, 1), 0.0), "one frame: always the first");
+    }
 
     #[test]
     fn a_run_clock_holds_its_frame_while_stopped() {

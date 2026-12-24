@@ -146,6 +146,7 @@ mod tests {
             fluid_open: vec![],
             mirror: false,
             joined: 0,
+            heat_joined: 0,
         };
         w.chunks.get_mut(&(0, 0)).unwrap().entities.push(e);
     }
@@ -206,6 +207,7 @@ mod tests {
             fluid_open: vec![],
             mirror: false,
             joined: 0,
+            heat_joined: 0,
         };
         w.chunks.get_mut(&(1, 0)).unwrap().entities.push(e);
         let db = db();

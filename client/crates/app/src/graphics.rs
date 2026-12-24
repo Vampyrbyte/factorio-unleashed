@@ -264,6 +264,8 @@ pub struct WallExtras {
     pub filling: bool,
     /// A vertical gate with a wall to its south: the gate draws its own patch over itself.
     pub patch: bool,
+    /// Of the sides in `gates`, those whose gate is fully open: their lamp is green, not red.
+    pub open: u8,
 }
 
 /// One entity to draw: prototype name, position in 1/256 tiles, direction, variation.
@@ -320,6 +322,9 @@ pub struct Placed<'a> {
     pub piece: Option<&'static str>,
     /// A wall's and a gate's extra pictures (see `WallExtras`).
     pub wall: WallExtras,
+    /// A reactor's joined heat connections, as bit i - 1 for connection i (see `Entity::heat_joined`). Some for a
+    /// real reactor or a ghost of one; None elsewhere, and for a held preview, which draws no patches.
+    pub heat_joined: Option<u32>,
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.
@@ -697,6 +702,8 @@ impl Graphics {
             "gate_patch" => g.gate_patch.as_ref(),
             "diode" => g.diode.as_ref(),
             "filling" => g.filling.as_ref(),
+            "window" => g.window.as_ref().map(|w| &w.0),
+            "diode_green" => g.diode_green.as_ref(),
             _ => g.wall_patch.as_ref(),
         }?;
         let mut out = Vec::new();
@@ -877,6 +884,10 @@ impl Graphics {
         let ground = render_layer <= RenderLayer::TransportBeltEndings;
         let over_shadows = g.over_shadows;
         let arm = g.inserter.clone();
+        let tank_window = g.window.as_ref().map(|w| w.1);
+        // A reactor's heat patches, with its joined connections, drawn after its lower layer (see the loop below).
+        let lower_layers = g.lower_layers;
+        let heat = e.heat_joined.filter(|_| !g.heat_patches.is_empty()).map(|joined| (joined, g.heat_patches.clone()));
         let lamp = g.lamp.clone();
         let working = g.working.clone();
         // The belt under a splitter, underground belt or loader: its straight piece, drawn at the entity's
@@ -941,7 +952,51 @@ impl Graphics {
             let key = (pass(layer.kind == LayerKind::Shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, 0);
             drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
         }
+        // A storage tank's window background, under its picture (see `EntityGraphics::window`): the centre of
+        // its window box from the tank's position, on the same pass and layer as the pipe's background.
+        if let Some([wx, wy]) = tank_window
+            && let Some(list) = self.extra_layers(e.name, "window", Selector::default())
+        {
+            for layer in list.iter() {
+                let centre = (ex + wx as f64 + layer.shift[0] as f64, ey + wy as f64 + layer.shift[1] as f64);
+                let key =
+                    (pass(layer.kind == LayerKind::Shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, 0);
+                drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
+            }
+        }
         for (i, layer) in layers.iter().enumerate() {
+            // A reactor's heat patches come after its lower layer and before its body. Each sits on its
+            // connection's tile; a joined connection's bit picks its joined patch, else the open one.
+            if i == lower_layers
+                && let Some((joined, patches)) = &heat
+            {
+                for (j, patch) in patches.iter().enumerate() {
+                    let list = if (joined >> j) & 1 == 1 { &patch.joined } else { &patch.open };
+                    for patch_layer in list {
+                        let centre = (
+                            ex + patch.at[0] as f64 + patch_layer.shift[0] as f64,
+                            ey + patch.at[1] as f64 + patch_layer.shift[1] as f64,
+                        );
+                        let key = (
+                            pass(false),
+                            patch_layer.render_layer.unwrap_or(render_layer),
+                            e.y,
+                            e.x,
+                            lower_layers.saturating_sub(1) as u16,
+                        );
+                        drawn |= self.push_frame(
+                            patch_layer,
+                            0.0,
+                            centre,
+                            patch_layer.size_tiles(),
+                            patch_layer.tint,
+                            key,
+                            None,
+                            out,
+                        );
+                    }
+                }
+            }
             let shadow = layer.kind == LayerKind::Shadow;
             let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
             let tint = match leaf_tint {
@@ -974,7 +1029,9 @@ impl Graphics {
             }
             // One frame per side: the gate's side is the picture's direction.
             let sel = Selector { dir16: side * 4, ..Default::default() };
-            for which in ["gate_patch", "diode"] {
+            // A fully open gate on this side lights the green lamp.
+            let lamp = if e.wall.open & (1 << side) != 0 { "diode_green" } else { "diode" };
+            for which in ["gate_patch", lamp] {
                 if let Some(l) = self.extra_layers(e.name, which, sel) {
                     extras.push((l, (ex, ey)));
                 }
@@ -1003,7 +1060,8 @@ impl Graphics {
                     extra_key,
                 );
                 extra_key += 1;
-                drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
+                // A gate's patch is animated with the gate (see `progress`); the others are single pictures.
+                drawn |= self.push_frame(layer, progress, centre, layer.size_tiles(), layer.tint, key, None, out);
             }
         }
         // An inserter's arm: its hand where the bridge's events put it (`e.hand`), else resting over its
@@ -2209,6 +2267,7 @@ mod tests {
                     "filling": leaf("filling.png"),
                 },
                 "wall_diode_red": leaf("diode.png"),
+                "wall_diode_green": tinted("diode-green.png", [0.0, 1.0, 0.0, 1.0]),
             }},
             "gate": {"gate": {
                 "type": "gate", "name": "gate", "selection_box": box_,
@@ -2308,6 +2367,106 @@ mod tests {
         assert_eq!(out.len(), 1);
     }
 
+    /// A storage tank whose window background (tinted grey) lies under its picture, centred one tile north of
+    /// the tank's position by its window box. Every picture is ready.
+    fn tank_graphics() -> Graphics {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let dump = json!({
+            "storage-tank": {"tank": {
+                "type": "storage-tank", "name": "tank", "selection_box": [[-1.0, -1.0], [1.0, 1.0]],
+                "pictures": {
+                    "picture": leaf("tank.png"),
+                    "window_background": {"filename": "tank-bg.png", "width": 32, "height": 32, "tint": [0.5, 0.5, 0.5, 1.0]},
+                },
+                "window_bounding_box": [[-1.0, -2.0], [1.0, 0.0]],
+            }},
+        });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        g.db = Some(GraphicsDb::from_dump(&dump));
+        ready_leaves(&mut g, &dump);
+        g
+    }
+
+    /// Registers every variation 0..`count` of a sheet's pictures as ready (`ready_leaves` only has the first).
+    fn ready_variations(g: &mut Graphics, v: &serde_json::Value, count: u32) {
+        for variation in 0..count {
+            let mut layers = Vec::new();
+            unleashed_assets::graphics::resolve(v, Selector { variation, ..Default::default() }, &mut layers);
+            for l in layers {
+                g.regions.insert(l.rect, Region::Ready(AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] }));
+            }
+        }
+    }
+
+    /// A reactor with a lower layer, a body, and two heat connections (at tiles (-2, 0) and (0, 2) from it) whose
+    /// joined and open patches are sheets of two variations, each tinted so a test can tell them apart. Every
+    /// picture is ready.
+    fn reactor_graphics() -> Graphics {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let tinted = |file: &str, tint: [f32; 4]| json!({"filename": file, "width": 32, "height": 32, "tint": tint});
+        let sheet = |file: &str, tint: [f32; 4]| json!({"sheet": {"filename": file, "width": 32, "height": 32, "variation_count": 2, "tint": tint}});
+        let dump = json!({
+            "reactor": {"reactor": {
+                "type": "reactor", "name": "reactor", "selection_box": [[-2.0, -2.0], [2.0, 2.0]],
+                "picture": leaf("body.png"),
+                "lower_layer_picture": tinted("lower.png", [0.1, 0.1, 0.1, 1.0]),
+                "heat_buffer": {"connections": [{"position": [-2, 0]}, {"position": {"x": 0, "y": 2}}]},
+                "connection_patches_connected": sheet("joined.png", [0.2, 0.2, 0.2, 1.0]),
+                "connection_patches_disconnected": sheet("open.png", [0.3, 0.3, 0.3, 1.0]),
+            }},
+        });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        g.db = Some(GraphicsDb::from_dump(&dump));
+        ready_leaves(&mut g, &dump);
+        ready_variations(&mut g, &dump["reactor"]["reactor"]["connection_patches_connected"], 2);
+        ready_variations(&mut g, &dump["reactor"]["reactor"]["connection_patches_disconnected"], 2);
+        g
+    }
+
+    #[test]
+    fn a_reactor_draws_its_patches_between_its_lower_layer_and_its_body() {
+        let mut g = reactor_graphics();
+        let tints = |out: &[(SortKey, SpriteInstance)]| out.iter().map(|(_, s)| s.tint).collect::<Vec<_>>();
+        let place = |g: &mut Graphics, heat_joined: Option<u32>| {
+            let mut out = Vec::new();
+            let placed = Placed { heat_joined, ..fluid_placed("reactor", Fluid::None, None) };
+            assert!(g.place(&placed, &mut out));
+            out
+        };
+        // Connection 0 joined, connection 1 open: the lower layer, then the patches, then the body.
+        let out = place(&mut g, Some(0b01));
+        let lower = [0.1, 0.1, 0.1, 1.0];
+        let (joined, open) = ([0.2, 0.2, 0.2, 1.0], [0.3, 0.3, 0.3, 1.0]);
+        assert_eq!(tints(&out), vec![lower, joined, open, [1.0; 4]]);
+        let keys: Vec<u16> = out.iter().map(|(k, _)| k.4).collect();
+        assert_eq!(keys, vec![0, 0, 0, 1], "the body after the lower layer's and the patches' sub-key");
+        assert!(near_point(centre_of(&out[1].1), (1.5, 3.5)), "connection 0 at (-2, 0) from the reactor's centre");
+        assert!(near_point(centre_of(&out[2].1), (3.5, 5.5)), "connection 1 at (0, 2)");
+
+        // The bits pick the patches: connection 1 joined, connection 0 open.
+        let out = place(&mut g, Some(0b10));
+        assert_eq!(tints(&out), vec![lower, open, joined, [1.0; 4]]);
+
+        // No connections joined: both open. A held preview (no heat_joined) draws no patches.
+        let out = place(&mut g, Some(0));
+        assert_eq!(tints(&out), vec![lower, open, open, [1.0; 4]]);
+        let out = place(&mut g, None);
+        assert_eq!(tints(&out), vec![lower, [1.0; 4]]);
+    }
+
+    #[test]
+    fn a_storage_tank_draws_its_window_background_under_the_picture() {
+        let mut g = tank_graphics();
+        let mut out = Vec::new();
+        assert!(g.place(&fluid_placed("tank", Fluid::None, None), &mut out));
+        assert_eq!(out.len(), 2, "the background and the picture");
+        assert_eq!(out[0].1.tint, [0.5, 0.5, 0.5, 1.0], "the background is pushed first");
+        assert_eq!(out[1].1.tint, [1.0; 4], "then the picture");
+        assert_eq!(out[0].0, out[1].0, "the same key, so the stable sort keeps the background under");
+        assert!(near_point(centre_of(&out[0].1), (3.5, 2.5)), "the window's centre, one tile north");
+        assert!(near_point(centre_of(&out[1].1), (3.5, 3.5)), "the picture on the tank's tile");
+    }
+
     #[test]
     fn a_wall_beside_a_gate_draws_the_patch_and_diode_after_its_piece() {
         let mut g = joint_graphics();
@@ -2328,6 +2487,29 @@ mod tests {
         let mut out = Vec::new();
         assert!(g.place(&lone, &mut out));
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn a_wall_between_an_open_and_a_closed_gate_has_one_green_and_one_red_lamp() {
+        let mut g = joint_graphics();
+        let mut out = Vec::new();
+        // Gates east (open) and west (closed): the east side's lamp is green, the west side's red.
+        let wall =
+            WallExtras { gates: crate::joints::E | crate::joints::W, open: crate::joints::E, ..Default::default() };
+        let placed = Placed { piece: Some("straight_vertical"), wall, ..fluid_placed("wall", Fluid::None, None) };
+        assert!(g.place(&placed, &mut out));
+        let extras: Vec<[f32; 4]> = out.iter().filter(|(k, _)| k.4 >= 200).map(|(_, s)| s.tint).collect();
+        // Each gate's patch and its lamp, the east side first.
+        assert_eq!(extras.len(), 4, "two patches and two lamps");
+        assert_eq!(extras.iter().filter(|t| **t == [0.0, 1.0, 0.0, 1.0]).count(), 1, "one green lamp");
+        assert_eq!(extras.iter().filter(|t| **t == [1.0; 4]).count(), 3, "two patches and the red lamp, untinted");
+        // A gate's lamps are never green while it is closed.
+        let closed = WallExtras { open: 0, ..wall };
+        let placed =
+            Placed { piece: Some("straight_vertical"), wall: closed, ..fluid_placed("wall", Fluid::None, None) };
+        let mut out = Vec::new();
+        assert!(g.place(&placed, &mut out));
+        assert!(out.iter().all(|(_, s)| s.tint != [0.0, 1.0, 0.0, 1.0]));
     }
 
     #[test]
@@ -2724,6 +2906,7 @@ mod tests {
             fluid: Fluid::None,
             piece: None,
             wall: WallExtras::default(),
+            heat_joined: None,
         }
     }
 
@@ -3103,6 +3286,7 @@ mod tests {
             fluid,
             piece: None,
             wall: WallExtras::default(),
+            heat_joined: None,
         }
     }
 

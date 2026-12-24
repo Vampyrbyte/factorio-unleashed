@@ -29,6 +29,7 @@
 -- connections the game reports for each.
 -- "joined-shapes" walls, gates, heat pipes and pipes joined in every way, some ghosts; the reply's `ends` has the
 -- neighbours the game gives each.
+-- "open-gates" gates held open between walls, and the same closed.
 -- "preview" belts for held-item previews: a lone north belt, two north belts side by side, another lone north belt, an east belt, and north ghost belts (lone and a pair).
 -- "splitters" three splitters fed and emptied by loaders on infinity chests: an output priority, a
 -- blocked output and saturated inputs.
@@ -1140,6 +1141,44 @@ local function joined_shapes_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = #made, failed = failed, ends = ends }
 end
 
+-- Gates held open, on grass: one across and one down, each between two walls, and the same two closed 7 tiles further
+-- east. The game opens them within 15 ticks.
+local function open_gates_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local area = { { cx - 2, cy - 3 }, { cx + 16, cy + 7 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 3, cy + 6 do
+    for x = cx - 2, cx + 15 do
+      tiles[#tiles + 1] = { name = "grass-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  local D = defines.direction
+  local placed, failed = 0, {}
+  local function put(name, x, y, dir)
+    local e = surface.create_entity {
+      name = name, position = { cx + x + 0.5, cy + y + 0.5 }, direction = dir, force = "player",
+    }
+    if e then placed = placed + 1 else failed[#failed + 1] = name end
+    return e
+  end
+  for i = 0, 1 do
+    local x = 7 * i
+    put("stone-wall", x, 0)
+    put("stone-wall", x + 2, 0)
+    put("stone-wall", x + 4, 0)
+    put("stone-wall", x + 4, 2)
+    for _, gate in ipairs { put("gate", x + 1, 0, D.east), put("gate", x + 4, 1, D.north) } do
+      if i == 0 then gate.request_to_open("player", 1000000) end
+    end
+  end
+  return { t = "scene_done", id = msg.id, placed = placed, failed = failed }
+end
+
 -- Belts for measuring the held-item preview (held items face north). Row cy + 0.5: a lone north belt
 -- (cx + 0.5), two north belts side by side (cx + 4.5, cx + 5.5) for a splitter held over both, another
 -- lone north belt (cx + 8.5), and an east belt (cx + 11.5) for an inserter held over a belt. Row cy + 3.5:
@@ -1538,6 +1577,9 @@ local function scene(msg)
   end
   if msg.name == "joined-shapes" then
     return joined_shapes_scene(msg, surface)
+  end
+  if msg.name == "open-gates" then
+    return open_gates_scene(msg, surface)
   end
   if msg.name == "pipe-joins" then
     return pipe_joins_scene(msg, surface)

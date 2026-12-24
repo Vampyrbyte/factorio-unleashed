@@ -273,6 +273,34 @@ pub struct EntityGraphics {
     pub filling: Option<Value>,
     /// Gates: the patch drawn over the gate when a wall is to its south (`wall_patch`).
     pub wall_patch: Option<Value>,
+    /// Storage tanks: the window background under the tank's picture (`pictures.window_background`), and the
+    /// centre of the prototype's `window_bounding_box`, in tiles from the tank's position.
+    pub window: Option<(Value, [f32; 2])>,
+    /// Walls: the lamp a joined gate that is fully open draws on the wall (`wall_diode_green`), one frame per side.
+    pub diode_green: Option<Value>,
+    /// Gates: how far a gate opens or closes per tick, as a fraction of its animation (`opening_speed`).
+    pub opening_speed: Option<f32>,
+    /// Gates: the frames of the gate's animation (`frame_count` of its horizontal animation's first layer, at
+    /// least 1). 1 for other types.
+    pub gate_frames: u32,
+    /// Reactors: how many of the layers in front of the entity's main picture are its lower layer (see
+    /// `type_under_parts`), which are drawn first. 0 for other types.
+    pub lower_layers: usize,
+    /// Reactors: one patch per heat connection (`heat_buffer.connections`), drawn between the lower layer and
+    /// the body. Empty when the prototype has no connection patches.
+    pub heat_patches: Arc<[HeatPatch]>,
+}
+
+/// One heat connection of a reactor: its patch, joined or open, on the reactor's tile at `at`. The patches'
+/// shadows are left out: they are part of the reactor's shadow, which is drawn already.
+#[derive(Clone, Debug)]
+pub struct HeatPatch {
+    /// The connection's position, in tiles from the reactor's position.
+    pub at: [f32; 2],
+    /// The patch when the connection is joined (`connection_patches_connected`, its variation i).
+    pub joined: Vec<Layer>,
+    /// The patch when it is not (`connection_patches_disconnected`, its variation i).
+    pub open: Vec<Layer>,
 }
 
 /// An inserter's arm pictures (one layer each, shadows apart) and where its hand rests.
@@ -458,12 +486,48 @@ fn type_parts(kind: &str) -> &'static [&'static str] {
 fn type_under_parts(kind: &str) -> &'static [&'static str] {
     match kind {
         "offshore-pump" => &["graphics_set.base_pictures"],
+        // A reactor's lower layer: the pipes' picture round its body.
+        "reactor" => &["lower_layer_picture"],
         _ => &[],
     }
 }
 
 fn get_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(v, |v, k| v.get(k))
+}
+
+/// A storage tank's window: its background picture and the centre of its window box (`[[x1, y1], [x2, y2]]`).
+/// None when either is missing.
+fn tank_window(proto: &Value) -> Option<(Value, [f32; 2])> {
+    let picture = get_path(proto, "pictures.window_background")?.clone();
+    let bounds = proto.get("window_bounding_box")?.as_array()?;
+    let (a, b) = (vec2(bounds.first()), vec2(bounds.get(1)));
+    Some((picture, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]))
+}
+
+/// A reactor's heat patches: one per entry of `heat_buffer.connections`, each with the variation of its
+/// index from the joined and the open connection sheets. Shadows are left out (see [`HeatPatch`]).
+fn heat_patches(proto: &Value) -> Vec<HeatPatch> {
+    let Some(connections) = get_path(proto, "heat_buffer.connections").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let variation = |key: &str, i: usize| {
+        let mut layers = Vec::new();
+        if let Some(v) = proto.get(key) {
+            resolve_variation(v, i as u32, &mut layers);
+        }
+        layers.retain(|l| l.kind != LayerKind::Shadow);
+        layers
+    };
+    connections
+        .iter()
+        .enumerate()
+        .map(|(i, c)| HeatPatch {
+            at: vec2(c.get("position")),
+            joined: variation("connection_patches_connected", i),
+            open: variation("connection_patches_disconnected", i),
+        })
+        .collect()
 }
 
 impl EntityGraphics {
@@ -508,7 +572,19 @@ impl EntityGraphics {
                 .cloned()
                 .unwrap_or_default();
             let parts = type_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
-            let under_parts = type_under_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
+            let under_parts: Vec<Value> =
+                type_under_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
+            let lower_layers = if kind == "reactor" {
+                let mut layers = Vec::new();
+                for p in &under_parts {
+                    resolve(p, Selector::default(), &mut layers);
+                }
+                // Lights are drawn apart, so they aren't among the layers the patches are put between.
+                layers.iter().filter(|l| l.kind != LayerKind::Light).count()
+            } else {
+                0
+            };
+            let heat_patches = if kind == "reactor" { heat_patches(proto) } else { Vec::new() }.into();
             let over_shadows = matches!(kind, "pipe" | "infinity-pipe" | "pipe-to-ground");
             // A gate's two animations under their names, so a piece can take one (see `Selector::piece`).
             let source = if kind == "gate" {
@@ -530,12 +606,28 @@ impl EntityGraphics {
                 "gate" => (None, None, None, extra("wall_patch")),
                 _ => (None, None, None, None),
             };
+            let window = (kind == "storage-tank").then(|| tank_window(proto)).flatten();
+            let diode_green = (kind == "wall").then(|| extra("wall_diode_green")).flatten();
+            let opening_speed = (kind == "gate").then(|| num(proto, "opening_speed")).flatten().map(|s| s as f32);
+            let gate_frames = match (kind == "gate").then(|| proto.get("horizontal_animation")).flatten() {
+                Some(h) => {
+                    let first = h.get("layers").and_then(Value::as_array).and_then(|l| l.first()).unwrap_or(h);
+                    frame_count(first).max(1)
+                }
+                None => 1,
+            };
             let g = Self {
                 source,
                 gate_patch,
                 diode,
                 filling,
                 wall_patch,
+                window,
+                diode_green,
+                opening_speed,
+                gate_frames,
+                lower_layers,
+                heat_patches,
                 key,
                 belt,
                 belt_frames_per_tick,
@@ -1585,5 +1677,120 @@ mod tests {
             out[0].rect.x
         };
         assert_eq!((xs(0), xs(2), xs(4)), (0, 64, 32));
+    }
+
+    #[test]
+    fn a_reactor_has_a_patch_per_heat_connection_joined_or_open() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        // Three connections, at tiles (-2, -2), (0, 2) and (2, 0); the joined and open sheets have 3 variations
+        // each, along one row.
+        let sheet = |file: &str| json!({"sheet": {"filename": file, "width": 32, "height": 32, "variation_count": 3}});
+        let proto = json!({
+            "type": "reactor", "name": "reactor",
+            "picture": leaf("body.png"),
+            // Its light is drawn apart, so it doesn't count as a lower layer.
+            "lower_layer_picture": {"layers": [
+                leaf("lower.png"),
+                {"filename": "glow.png", "width": 32, "height": 32, "draw_as_light": true},
+            ]},
+            "heat_buffer": {"connections": [
+                {"position": [-2, -2], "direction": 0},
+                {"position": {"x": 0, "y": 2}, "direction": 4},
+                {"position": [2, 0], "direction": 8},
+            ]},
+            "connection_patches_connected": sheet("joined.png"),
+            "connection_patches_disconnected": sheet("open.png"),
+        });
+        let g = EntityGraphics::from_prototype(&proto).expect("a reactor");
+        assert_eq!(g.lower_layers, 1, "the lower layer is drawn first");
+        assert_eq!(g.heat_patches.len(), 3);
+        assert_eq!(g.heat_patches[0].at, [-2.0, -2.0]);
+        assert_eq!(g.heat_patches[1].at, [0.0, 2.0], "a position as an object");
+        assert_eq!(g.heat_patches[2].at, [2.0, 0.0]);
+        // Patch i takes variation i of each sheet: one layer each, the i-th cell along the sheet.
+        for (i, patch) in g.heat_patches.iter().enumerate() {
+            assert_eq!(patch.joined.len(), 1);
+            assert_eq!(patch.joined[0].rect.x, 32 * i as u32);
+            assert_eq!(&*patch.joined[0].rect.file, "joined.png");
+            assert_eq!(&*patch.open[0].rect.file, "open.png");
+        }
+    }
+
+    #[test]
+    fn a_reactor_without_its_sheets_has_no_patches_and_other_types_no_lower_layer() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let proto = json!({
+            "type": "reactor", "name": "reactor", "picture": leaf("body.png"),
+            "heat_buffer": {"connections": [{"position": [0, 0]}]},
+        });
+        let g = EntityGraphics::from_prototype(&proto).expect("a reactor");
+        assert_eq!(g.heat_patches.len(), 1, "a patch per connection, even with no sheets");
+        assert!(g.heat_patches[0].joined.is_empty() && g.heat_patches[0].open.is_empty());
+
+        let mut other = proto;
+        other["type"] = json!("boiler");
+        let g = EntityGraphics::from_prototype(&other).expect("a boiler");
+        assert_eq!((g.lower_layers, g.heat_patches.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_gate_reads_its_opening_speed_and_frames_and_a_wall_its_green_diode() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let gate = json!({
+            "type": "gate", "name": "gate", "opening_speed": 0.0666,
+            "horizontal_animation": {"layers": [
+                {"filename": "g.png", "width": 32, "height": 32, "frame_count": 16, "line_length": 8},
+                {"filename": "g-shadow.png", "width": 32, "height": 32, "frame_count": 16, "draw_as_shadow": true}
+            ]},
+            "vertical_animation": leaf("v.png"),
+        });
+        let g = EntityGraphics::from_prototype(&gate).expect("a gate");
+        assert_eq!(g.opening_speed, Some(0.0666_f32));
+        assert_eq!(g.gate_frames, 16);
+        // A gate with no speed has none, and its frames default to one.
+        let mut bare = gate.clone();
+        bare.as_object_mut().expect("an object").remove("opening_speed");
+        bare["horizontal_animation"] = leaf("h.png");
+        let g = EntityGraphics::from_prototype(&bare).expect("a gate");
+        assert_eq!((g.opening_speed, g.gate_frames), (None, 1));
+
+        let wall = json!({
+            "type": "wall", "name": "wall",
+            "pictures": {"single": leaf("w.png")},
+            "wall_diode_red": leaf("red.png"),
+            "wall_diode_green": leaf("green.png"),
+        });
+        let g = EntityGraphics::from_prototype(&wall).expect("a wall");
+        assert_eq!(g.diode_green, Some(leaf("green.png")));
+        assert!(g.diode.is_some());
+        assert_eq!(g.opening_speed, None);
+        assert_eq!(g.gate_frames, 1, "walls have no gate frames");
+    }
+
+    #[test]
+    fn a_storage_tank_has_its_window_background_and_the_centre_of_its_window_box() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let proto = json!({
+            "type": "storage-tank", "name": "tank",
+            "pictures": {"picture": leaf("tank.png"), "window_background": leaf("window.png")},
+            "window_bounding_box": [[-1.0, -1.5], [1.0, 0.5]],
+        });
+        let g = EntityGraphics::from_prototype(&proto).expect("a tank");
+        let (picture, centre) = g.window.expect("a window");
+        assert_eq!(centre, [0.0, -0.5]);
+        assert_eq!(picture, leaf("window.png"));
+
+        // Without a background, or without a box, there is no window.
+        let mut no_background = proto.clone();
+        no_background["pictures"].as_object_mut().expect("an object").remove("window_background");
+        assert!(EntityGraphics::from_prototype(&no_background).expect("a tank").window.is_none());
+        let mut no_box = proto.clone();
+        no_box.as_object_mut().expect("an object").remove("window_bounding_box");
+        assert!(EntityGraphics::from_prototype(&no_box).expect("a tank").window.is_none());
+
+        // Only tanks have one: a pipe's background is read by its piece, not here.
+        let mut other = proto;
+        other["type"] = json!("container");
+        assert!(EntityGraphics::from_prototype(&other).expect("a container").window.is_none());
     }
 }

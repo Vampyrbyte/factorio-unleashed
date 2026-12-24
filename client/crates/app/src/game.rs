@@ -28,7 +28,7 @@ use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
 use crate::joints::{Joints, S, heat_pipe_piece, pipe_piece, wall_piece};
 use crate::lighting::{self, LitLamp};
-use crate::machines::MachineLook;
+use crate::machines::{MachineLook, gate_frame};
 use crate::movers::{MoverLook, mover_look};
 use crate::particles::{DrawnParticle, Particles, SpawnAt, foot_event, footprint_spawn, particle_seed, turned};
 use crate::pick::{self, Picked};
@@ -119,6 +119,8 @@ pub struct Game {
     machines: crate::machines::MachineClocks,
     /// Splitters' structure animations, which run while items move through them.
     splitter_clocks: crate::machines::RunClocks,
+    /// Gates' openness, which moves while they open or close.
+    gate_clocks: crate::machines::GateClocks,
     /// Belt lanes and their items, simulated from the bridge's `bs` messages.
     pub belt_sim: BeltSim,
     /// Inserter hands, replayed from the bridge's `ie` events.
@@ -233,6 +235,7 @@ impl Game {
             daytime: None,
             machines: Default::default(),
             splitter_clocks: Default::default(),
+            gate_clocks: Default::default(),
             belt_sim: Default::default(),
             hands: Default::default(),
             arm_specs: HashMap::new(),
@@ -1178,7 +1181,7 @@ impl Game {
                     }
                     self.ghost_belts.add(&p.kind, e.x, e.y, crate::belts::dir4(e.dir));
                     // Pipes and walls, real or ghost, decide their neighbours' pieces.
-                    self.joints.add_entity(e, &w.entity_protos);
+                    self.joints.add_entity(e, &w.entity_protos, &w.states);
                 }
             }
         }
@@ -1276,6 +1279,21 @@ impl Game {
                     .collect()
             })
             .unwrap_or_default();
+        // Gates' opening speed and frame count, by prototype (only gates with an opening speed).
+        let gate_protos: HashMap<u32, (f32, u32)> = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .map(|db| {
+                w.entity_protos
+                    .iter()
+                    .filter_map(|(&id, p)| {
+                        let g = db.entities.get(&p.name)?;
+                        Some((id, (g.opening_speed?, g.gate_frames)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         // Entities' smoke sources, by prototype (the emitters are rebuilt each frame). Each source's
         // `rate` is puffs per tick, already worked out by the assets crate (`unleashed_assets::smoke`).
         let smoke_sources: HashMap<u32, Vec<SmokeSource>> = self
@@ -1354,6 +1372,7 @@ impl Game {
         let arm_specs = &mut self.arm_specs;
         let machines = &mut self.machines;
         let splitter_clocks = &mut self.splitter_clocks;
+        let gate_clocks = &mut self.gate_clocks;
         let belt_sim = &self.belt_sim;
         let (sim_tick, _) = belt_time(ticks);
         // The preview and ghost tints, read before the graphics are borrowed mutably.
@@ -1398,6 +1417,7 @@ impl Game {
                             fluid: Fluid::None,
                             piece: None,
                             wall: WallExtras::default(),
+                            heat_joined: None,
                         };
                         g.place(&placed, &mut self.sorted);
                     }
@@ -1456,6 +1476,7 @@ impl Game {
                 fluid: looks.fluid,
                 piece,
                 wall,
+                heat_joined: (p.kind == "reactor").then_some(looks.heat_joined),
             };
             // Belts animate by the game tick, so every belt of a type is in step; a switched-off belt
             // (state 5) stands still. The caps below take the same frame.
@@ -1526,7 +1547,16 @@ impl Game {
                                     splitter_clocks.advance(e.unit, runs, f64::from(anim.progress_per_tick), ticks);
                                 Some(MachineLook { state: 0, progress, ticks: progress, fade: 0.0 })
                             }
-                            _ => None,
+                            // A gate's frame is how far it is open (its state from the bridge; closed without one).
+                            _ => match gate_protos.get(&e.proto) {
+                                Some(&(speed, frames)) if e.unit != 0 => {
+                                    let state = w.states.get(&e.unit).copied().unwrap_or(0);
+                                    let open = gate_clocks.open(e.unit, state, f64::from(speed), ticks);
+                                    let progress = gate_frame(open, frames);
+                                    Some(MachineLook { state: 0, progress, ticks: progress, fade: 0.0 })
+                                }
+                                _ => None,
+                            },
                         },
                     };
                     // The bridge's status, and the module looks in the machine's slots (0 or an unknown id:
@@ -1584,6 +1614,7 @@ impl Game {
                             amount: e.amount,
                             fluid: Fluid::World { joined: &e.fluid_joined, open: &e.fluid_open, mirror: e.mirror },
                             joined: e.joined,
+                            heat_joined: e.heat_joined,
                         },
                         None,
                         &mut self.boxes,
@@ -1651,6 +1682,8 @@ impl Game {
                     wall,
                     // A joined piece's picture is chosen by its place, as a real one's is.
                     variation: if piece.is_some() { position_variation(x, y) } else { 0 },
+                    // A ghost reactor's connections are the bridge's, as a real one's are.
+                    heat_joined: (p.kind == "reactor").then_some(e.heat_joined),
                     ..tinted(&p.name, &p.kind, x, y, dir, belt_output, tints.ghost, None)
                 };
                 let (placed, caps) =
@@ -1700,6 +1733,7 @@ impl Game {
         // Clocks not looked at for a while belong to machines that are gone (or out of view).
         machines.forget_older(ticks - 600.0);
         splitter_clocks.forget_older(ticks - 600.0);
+        gate_clocks.forget_older(ticks - 600.0);
         // The smoke simulation runs at the animation clock, like the belts; its puffs are drawn after
         // the entities (the database is read first, then the graphics are borrowed).
         if let Some(g) = graphics.as_mut() {
@@ -2372,6 +2406,7 @@ fn tinted<'a>(
         fluid: Fluid::None,
         piece: None,
         wall: WallExtras::default(),
+        heat_joined: None,
     }
 }
 
@@ -2408,11 +2443,20 @@ struct EntityLooks<'a> {
     fluid: Fluid<'a>,
     /// The sides the entity is joined to (see `Entity::joined`).
     joined: u8,
+    /// A reactor's joined heat connections (see `Entity::heat_joined`).
+    heat_joined: u32,
 }
 
 impl EntityLooks<'_> {
-    const NONE: Self =
-        Self { variation: None, tree_colour: None, belt_output: false, amount: None, fluid: Fluid::None, joined: 0 };
+    const NONE: Self = Self {
+        variation: None,
+        tree_colour: None,
+        belt_output: false,
+        amount: None,
+        fluid: Fluid::None,
+        joined: 0,
+        heat_joined: 0,
+    };
 }
 
 /// The named piece and wall extras of an entity of `kind` at (x, y), facing `dir16`, joined to the sides
@@ -2431,7 +2475,12 @@ fn joint_looks(
         "heat-pipe" => (Some(heat_pipe_piece(joined)), WallExtras::default()),
         "wall" => (
             Some(wall_piece(joined)),
-            WallExtras { gates: joined >> 4, filling: joints.filled(x, y, joined), patch: false },
+            WallExtras {
+                gates: joined >> 4,
+                filling: joints.filled(x, y, joined),
+                patch: false,
+                open: joints.open_gates(x, y, joined >> 4),
+            },
         ),
         // A gate's line runs north-south for directions 0 and 2 (dir4), east-west for 1 and 3.
         "gate" => {
@@ -2797,6 +2846,7 @@ mod tests {
             fluid_open: vec![],
             mirror: false,
             joined: 0,
+            heat_joined: 0,
         }
     }
 
@@ -3048,6 +3098,7 @@ mod tests {
             fluid_open: vec![],
             mirror: false,
             joined: 0,
+            heat_joined: 0,
         }
     }
 

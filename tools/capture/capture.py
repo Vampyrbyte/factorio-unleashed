@@ -132,7 +132,7 @@ def parse_args():
                     help="with --game-only: save the game as _autosave-NAME.zip in the instance's saves, once the "
                          "screenshot is taken")
     ap.add_argument("--every", type=int, help="ticks between --burst screenshots (default 1)")
-    ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics", "movers", "splitters", "ghosts", "ghosts-bare", "pipe-ends", "pipe-joins", "joined-shapes", "preview", "inserter_stress"],
+    ap.add_argument("--scene", choices=["transitions", "water", "entities", "wires", "lamps", "machines", "logistics", "movers", "splitters", "ghosts", "ghosts-bare", "pipe-ends", "pipe-joins", "joined-shapes", "open-gates", "preview", "inserter_stress"],
                     help="paint a test scene around --at first (the capture mod's; on the run's copy of the save)")
     ap.add_argument("--scene-at", help="where to paint the scene, X,Y (default: --at)")
     ap.add_argument("--place", action="append", type=parse_place, default=[], metavar="NAME,DX,DY[,DIR]",
