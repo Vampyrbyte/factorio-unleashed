@@ -160,6 +160,12 @@ pub enum Command {
         half: bool,
         held: Option<HeldStack>,
     },
+    /// Paste the settings `source` has (the copied entity) onto `target`: the bridge copies what the two
+    /// have in common, as the game does. `source` is sent as `f` (unit, proto, x, y).
+    PasteSettings {
+        source: Target,
+        target: Target,
+    },
 }
 
 pub struct Connection {
@@ -347,7 +353,8 @@ impl Session {
             | Command::Build { .. }
             | Command::PoleWires { .. }
             | Command::Fast { .. }
-            | Command::Drop { .. }) => command_json(&c),
+            | Command::Drop { .. }
+            | Command::PasteSettings { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -461,8 +468,8 @@ fn hint_ask_messages(sides: &[(u64, u8)]) -> Vec<Value> {
 }
 
 /// The message for each of the play commands (`walk`, `mine`, `mine_stop`, `pickup`,
-/// `pickup_stop`, `rotate`, `build`, `pole_wires`, `fast`). Any other command gives no message here (see
-/// `Session::command`).
+/// `pickup_stop`, `rotate`, `build`, `pole_wires`, `fast`, `drop`, `paste_settings`). Any other
+/// command gives no message here (see `Session::command`).
 fn command_json(c: &Command) -> Vec<Value> {
     let target = |t: &Target| json!({"u": t.unit, "p": t.proto, "x": t.x, "y": t.y});
     let fixed = |v: f64| (v * FIXED_ONE).round() as i64;
@@ -535,6 +542,11 @@ fn command_json(c: &Command) -> Vec<Value> {
             if let Some(slot) = slot {
                 m["hs"] = json!(slot);
             }
+            m
+        }
+        Command::PasteSettings { source, target: t } => {
+            let mut m = json!({"t": "paste_settings", "f": [source.unit, source.proto, source.x, source.y]});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
             m
         }
         _ => return Vec::new(),
@@ -768,6 +780,17 @@ mod tests {
             [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680, "hs": 3})]
         );
         assert_eq!(command_json(&drop(None)), [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680})]);
+    }
+
+    #[test]
+    fn paste_settings_says_the_source_then_the_target() {
+        let source = Target { unit: 7, proto: 3, x: 512, y: -256 };
+        let target = Target { unit: 8, proto: 3, x: 1280, y: -256 };
+        let c = Command::PasteSettings { source, target };
+        assert_eq!(
+            command_json(&c),
+            [json!({"t": "paste_settings", "f": [7, 3, 512, -256], "u": 8, "p": 3, "x": 1280, "y": -256})]
+        );
     }
 
     #[test]

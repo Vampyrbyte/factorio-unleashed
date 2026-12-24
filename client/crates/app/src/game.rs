@@ -182,6 +182,8 @@ pub struct Game {
     hand_left: Option<(String, u32)>,
     /// A fast transfer emptied the hand: taken once by `take_hand_given_away`.
     hand_given_away: bool,
+    /// The entity whose settings were copied (see `copy_settings`), for a paste to take them from.
+    copied: Option<Target>,
     /// The underground belt entrance last built from the hand: (entity name, tile, dir 0..3). A held
     /// underground pairs only with it (the game ignores entrances already on the map). Cleared when an
     /// exit is built.
@@ -274,6 +276,7 @@ impl Game {
             fast_item: None,
             hand_left: None,
             hand_given_away: false,
+            copied: None,
             last_entrance: None,
             preview: None,
             blocking: HashMap::new(),
@@ -386,6 +389,8 @@ impl Game {
                             self.tracks.clear();
                             self.predicted.clear();
                             self.walk.clear();
+                            // The copied entity belongs to the old session or surface.
+                            self.copied = None;
                             // Smoke and wind belong to the old surface.
                             self.smoke.clear();
                             // New prototypes (and ids) may come with the new session.
@@ -1047,9 +1052,26 @@ impl Game {
         self.hand_left = None;
     }
 
-    /// The hovered entity, when a fast transfer can be made with it (see `holds_items`).
-    pub fn fast_target(&self) -> Option<Target> {
-        self.hovered.map(|h| h.target).filter(|t| holds_items(&self.world, t))
+    /// The hovered entity, when it is something built (see `is_building`): what a fast transfer or a paste
+    /// acts on.
+    pub fn building_target(&self) -> Option<Target> {
+        self.hovered.map(|h| h.target).filter(|t| is_building(&self.world, t))
+    }
+
+    /// Copies the settings of the hovered entity (Shift + right click): it becomes `copied`, which a paste
+    /// takes them from. Nothing changes when the cursor is over nothing that is built.
+    pub fn copy_settings(&mut self) {
+        let Some(t) = self.building_target() else { return };
+        let Some((name, _)) = target_entity(&self.world, &t) else { return };
+        log::info!("settings: copied from {name}");
+        self.copied = Some(t);
+    }
+
+    /// The `paste_settings` command that pastes the copied entity's settings onto `target`. None without a
+    /// copied entity, or when `target` is that entity itself.
+    pub fn paste_command(&self, target: Target) -> Option<Command> {
+        let source = self.copied?;
+        (source != target).then_some(Command::PasteSettings { source, target })
     }
 
     /// The `fast` command for `drag` at `target`. A drag that began with an item puts the hand's stack in
@@ -2362,9 +2384,9 @@ fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
     Some((proto.name.clone(), e.dir))
 }
 
-/// Whether items can be put into the entity under `t` or taken from it by hand, as far as its type says: not for
-/// what grows or lies on the map, nor for a ghost. A fast transfer drag passes over those.
-fn holds_items(world: &World, t: &Target) -> bool {
+/// Whether the entity under `t` is something built, or a corpse with items, as far as its type says: not for
+/// what grows or lies on the map, nor for a ghost. A fast transfer drag and a paste pass over those.
+fn is_building(world: &World, t: &Target) -> bool {
     highlight::find_hovered(world, t).is_some_and(|(e, proto)| {
         // (A dead character's corpse does hold items: its type is `character-corpse`.)
         let without =
@@ -3455,11 +3477,11 @@ mod tests {
     #[test]
     fn a_fast_transfer_passes_over_ghosts_and_what_grows_on_the_map() {
         let mut w = chest_world();
-        assert!(holds_items(&w, &target(7, 3, 12.0, 12.0)), "a chest");
-        assert!(!holds_items(&w, &target(8, 9, 20.0, 12.0)), "a chest's ghost");
-        assert!(!holds_items(&w, &target(99, 3, 12.0, 12.0)), "nothing there");
+        assert!(is_building(&w, &target(7, 3, 12.0, 12.0)), "a chest");
+        assert!(!is_building(&w, &target(8, 9, 20.0, 12.0)), "a chest's ghost");
+        assert!(!is_building(&w, &target(99, 3, 12.0, 12.0)), "nothing there");
         w.entity_protos.get_mut(&3).unwrap().kind = "tree".into();
-        assert!(!holds_items(&w, &target(7, 3, 12.0, 12.0)), "a tree");
+        assert!(!is_building(&w, &target(7, 3, 12.0, 12.0)), "a tree");
     }
 
     #[test]

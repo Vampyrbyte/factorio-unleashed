@@ -51,7 +51,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use belt_drag::start_due;
 use belts::dir4;
 use camera::{Camera, PanKeys};
-use control::{BuildMode, Controls, FastDrag, build_due, fast_mode, ghost_builds, mines, turn_ghost};
+use control::{BuildMode, Controls, EachEntity, FastDrag, build_due, fast_mode, ghost_builds, mines, turn_ghost};
 use game::{Game, pose_velocity};
 use hand::{Hand, Slot, count, footprint};
 use input_script::{Script, Step};
@@ -620,6 +620,10 @@ impl App {
         if !pressed && (kb.held(Control::FastTransfer, input) || kb.held(Control::FastSplit, input)) {
             c.fast = None;
         }
+        // Letting go of a paste's input ends it, whatever the modifiers.
+        if !pressed && kb.held(Control::PasteSettings, input) {
+            c.paste = None;
+        }
         // A press of a fast transfer starts a drag with the hand's item (none: taking items out).
         if !spectate
             && pressed
@@ -630,8 +634,23 @@ impl App {
             c.fast = Some(FastDrag::start(half, game.hand.item.clone()));
             c.stop_building();
         }
+        // Copy and paste of settings: not while spectating or in the map view. A paste needs an empty
+        // hand; with an item in it, the press is a build as ever.
+        let mut pasting = false;
+        if !spectate
+            && !c.map
+            && let Some(game) = self.game.as_mut()
+        {
+            if pressed && kb.pressed(Control::CopySettings, input, mods) {
+                game.copy_settings();
+            }
+            if pressed && kb.pressed(Control::PasteSettings, input, mods) && game.hand.item.is_none() {
+                c.paste = Some(EachEntity::default());
+                pasting = true;
+            }
+        }
         self.sync_pan();
-        if !spectate {
+        if !spectate && !pasting {
             self.controls.build_input(&self.keybinds, input, mods, pressed);
         }
         if !pressed {
@@ -649,6 +668,7 @@ impl App {
             self.controls.mine = false;
             self.controls.pick = false;
             self.controls.fast = None;
+            self.controls.paste = None;
             self.controls.stop_building();
             self.sync_pan();
         }
@@ -820,6 +840,7 @@ impl App {
                 }
                 build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                 fast_with_hand(game, &mut self.controls);
+                paste_with_hand(game, &mut self.controls);
                 // The game stands the character while it mines.
                 let mining = self.controls.mine && game.world.player_state.mining.is_some();
                 game.set_walk(ticks, if mining { None } else { self.controls.walk() });
@@ -832,6 +853,7 @@ impl App {
                 game.preview = None;
                 self.controls.stop_building();
                 self.controls.fast = None;
+                self.controls.paste = None;
             }
             if self.follow
                 && let Some(pose) = pose
@@ -995,9 +1017,22 @@ fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
 /// `FastDrag::due`). The drag's first entity that gets a command starts it (`started`).
 fn fast_with_hand(game: &mut Game, c: &mut Controls) {
     let Some(drag) = c.fast.as_mut() else { return };
-    let Some(target) = drag.due(game.fast_target()) else { return };
+    let Some(target) = drag.due(game.building_target()) else { return };
     if let Some(command) = game.fast_command(drag, target) {
         drag.started = true;
+        game.send(command);
+    }
+}
+
+/// Sends a paste of settings for the entity under the cursor, while a paste is held with an empty hand and
+/// the paste is due there (see `EachEntity::due`). Nothing while the hand holds an item.
+fn paste_with_hand(game: &mut Game, c: &mut Controls) {
+    let Some(each) = c.paste.as_mut() else { return };
+    if game.hand.item.is_some() {
+        return;
+    }
+    let Some(target) = each.due(game.building_target()) else { return };
+    if let Some(command) = game.paste_command(target) {
         game.send(command);
     }
 }

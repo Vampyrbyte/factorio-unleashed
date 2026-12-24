@@ -39,6 +39,10 @@ pub enum Control {
     FastSplit,
     /// Drop one item of the held stack on the spot under the cursor (Z by default).
     DropCursor,
+    /// Copy the hovered entity's settings (Shift + right click by default).
+    CopySettings,
+    /// Paste the copied settings onto each entity the cursor comes to, with an empty hand (Shift + left click).
+    PasteSettings,
     /// quick-bar-button-1 to 10: the number (1-10).
     QuickBar(u8),
 }
@@ -59,7 +63,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 31] = [
+    pub const ALL: [Control; 33] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -81,6 +85,8 @@ impl Control {
         Control::FastTransfer,
         Control::FastSplit,
         Control::DropCursor,
+        Control::CopySettings,
+        Control::PasteSettings,
         Control::QuickBar(1),
         Control::QuickBar(2),
         Control::QuickBar(3),
@@ -117,6 +123,8 @@ impl Control {
             Control::FastTransfer => "fast-entity-transfer",
             Control::FastSplit => "fast-entity-split",
             Control::DropCursor => "drop-cursor",
+            Control::CopySettings => "copy-entity-settings",
+            Control::PasteSettings => "paste-entity-settings",
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
@@ -326,7 +334,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 31] = [
+const DEFAULTS: [(&str, &str, &str); 33] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -348,6 +356,8 @@ const DEFAULTS: [(&str, &str, &str); 31] = [
     ("fast-entity-transfer", "CONTROL + mouse-button-1", ""),
     ("fast-entity-split", "CONTROL + mouse-button-2", ""),
     ("drop-cursor", "Z", ""),
+    ("copy-entity-settings", "SHIFT + mouse-button-2", ""),
+    ("paste-entity-settings", "SHIFT + mouse-button-1", ""),
     ("quick-bar-button-1", "1", ""),
     ("quick-bar-button-2", "2", ""),
     ("quick-bar-button-3", "3", ""),
@@ -655,6 +665,21 @@ mod tests {
         let kb = Keybinds::parse("");
         assert_eq!(kb.bindings(Control::DropCursor), &[Binding { mods: Mods::default(), input: key(KeyCode::KeyZ) }]);
         assert_eq!(Control::from_name("drop-cursor"), Some(Control::DropCursor));
+    }
+
+    #[test]
+    fn the_settings_controls_default_to_shift_clicks() {
+        let kb = Keybinds::parse("");
+        assert_eq!(
+            kb.bindings(Control::CopySettings),
+            &[Binding { mods: shift(), input: Input::Mouse(MouseButton::Right) }]
+        );
+        assert_eq!(
+            kb.bindings(Control::PasteSettings),
+            &[Binding { mods: shift(), input: Input::Mouse(MouseButton::Left) }]
+        );
+        assert_eq!(Control::from_name("copy-entity-settings"), Some(Control::CopySettings));
+        assert_eq!(Control::from_name("paste-entity-settings"), Some(Control::PasteSettings));
     }
 
     #[test]

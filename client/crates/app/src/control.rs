@@ -20,6 +20,26 @@ pub enum BuildMode {
     SuperForced,
 }
 
+/// The entities a held key acts on as the cursor comes to them, each once until another one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EachEntity {
+    /// The entity last acted on.
+    last: Option<Target>,
+}
+
+impl EachEntity {
+    /// The entity to act on now: `target` when it isn't the last one, which it then becomes. The cursor over
+    /// nothing changes nothing.
+    pub fn due(&mut self, target: Option<Target>) -> Option<Target> {
+        let target = target?;
+        if self.last == Some(target) {
+            return None;
+        }
+        self.last = Some(target);
+        Some(target)
+    }
+}
+
 /// A fast transfer held down: Ctrl + click, dragged from entity to entity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FastDrag {
@@ -28,25 +48,19 @@ pub struct FastDrag {
     pub item: Option<String>,
     /// Whether an entity was sent yet: the first one names the stack's size.
     pub started: bool,
-    /// The entity last sent, so each is sent once as the cursor comes to it.
-    last: Option<Target>,
+    /// The entities sent, so each is sent once as the cursor comes to it.
+    each: EachEntity,
 }
 
 impl FastDrag {
     /// A drag that has sent nothing yet.
     pub fn start(half: bool, item: Option<String>) -> Self {
-        Self { half, item, started: false, last: None }
+        Self { half, item, started: false, each: EachEntity::default() }
     }
 
-    /// The entity to transfer with now: `target` when it isn't the one last sent, which it then becomes.
-    /// The cursor over nothing changes nothing.
+    /// The entity to transfer with now (see `EachEntity::due`).
     pub fn due(&mut self, target: Option<Target>) -> Option<Target> {
-        let target = target?;
-        if self.last == Some(target) {
-            return None;
-        }
-        self.last = Some(target);
-        Some(target)
+        self.each.due(target)
     }
 }
 
@@ -63,9 +77,12 @@ pub fn fast_mode(kb: &Keybinds, input: Input, mods: Mods) -> Option<bool> {
 }
 
 /// Whether a press of `input` with `mods` starts mining: the mine control whatever the modifiers, but
-/// not a fast transfer (Ctrl + right mouse button is both).
+/// not a fast transfer (Ctrl + right mouse button is both) nor a copy of settings (Shift + right mouse
+/// button by default).
 pub fn mines(kb: &Keybinds, input: Input, mods: Mods) -> bool {
-    kb.held(Control::Mine, input) && fast_mode(kb, input, mods).is_none()
+    kb.held(Control::Mine, input)
+        && fast_mode(kb, input, mods).is_none()
+        && !kb.pressed(Control::CopySettings, input, mods)
 }
 
 /// Whether the hand builds now: always for a press, whatever the preview says; else where the
@@ -150,6 +167,8 @@ pub struct Controls {
     pub under_drag: Option<UndergroundDrag>,
     /// A fast transfer held down (Ctrl + click), see `FastDrag`.
     pub fast: Option<FastDrag>,
+    /// A paste of settings held down with an empty hand (Shift + click), see `EachEntity`.
+    pub paste: Option<EachEntity>,
     /// A rotate key was pressed mid-drag with belts in the hand: the turn is made in the frame, where
     /// the preview and the character's position are known. The value is whether its builds are ghosts.
     pub turn_pending: Option<bool>,
@@ -174,6 +193,7 @@ impl Controls {
         self.mine = false;
         self.pick = false;
         self.fast = None;
+        self.paste = None;
         self.stop_building();
     }
 
@@ -256,6 +276,7 @@ impl Controls {
 mod tests {
     use super::*;
     use winit::event::MouseButton;
+    use winit::keyboard::KeyCode;
 
     fn ms(t0: Instant, n: u64) -> Instant {
         t0 + Duration::from_millis(n)
@@ -294,9 +315,35 @@ mod tests {
         let right = Input::Mouse(MouseButton::Right);
         let ctrl = Mods { control: true, ..Mods::default() };
         assert!(mines(&kb, right, Mods::default()), "a plain right click mines");
-        assert!(mines(&kb, right, shift()), "Shift doesn't stop mining");
+        assert!(!mines(&kb, right, shift()), "Shift + right click copies settings, it doesn't mine");
         assert!(!mines(&kb, right, ctrl), "Ctrl + right click is a split");
         assert!(!mines(&kb, left(), Mods::default()));
+    }
+
+    #[test]
+    fn mining_with_another_key_keeps_shift() {
+        let kb = Keybinds::parse("[controls]\nmine=G\n");
+        let g = Input::Key(KeyCode::KeyG);
+        assert!(mines(&kb, g, shift()), "Shift + G still mines");
+        assert!(mines(&kb, g, Mods::default()));
+    }
+
+    #[test]
+    fn each_entity_is_due_once_as_the_cursor_comes_to_it() {
+        let mut each = EachEntity::default();
+        assert_eq!(each.due(Some(tgt(1))), Some(tgt(1)));
+        assert_eq!(each.due(Some(tgt(1))), None, "still on the same entity");
+        assert_eq!(each.due(None), None, "over nothing changes nothing");
+        assert_eq!(each.due(Some(tgt(1))), None, "still the same entity after nothing");
+        assert_eq!(each.due(Some(tgt(2))), Some(tgt(2)));
+        assert_eq!(each.due(Some(tgt(1))), Some(tgt(1)), "back on an entity after another one");
+    }
+
+    #[test]
+    fn release_all_lets_go_of_a_paste() {
+        let mut c = Controls { paste: Some(EachEntity::default()), ..Default::default() };
+        c.release_all();
+        assert!(c.paste.is_none());
     }
 
     #[test]
