@@ -4,6 +4,7 @@
 pub mod building;
 pub mod collision;
 pub mod cursor;
+pub mod effects;
 pub mod fluid;
 pub mod graphics;
 pub mod install;
@@ -20,12 +21,13 @@ pub mod smoke;
 pub mod tiles;
 pub mod wires;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
 
 pub use collision::CollisionDb;
+pub use effects::{AmmoLook, EffectSpawn, ExplosionLook, GunLook, ProjectileLook, ShellSpawn, TrailSmoke};
 pub use graphics::{
     BeltShape, BeltUnder, EntityGraphics, InserterArm, Layer, LayerAnim, LayerKind, RenderLayer, Selector, SpriteRect,
     StructureAnim, resource_stage,
@@ -108,6 +110,14 @@ pub struct GraphicsDb {
     pub wires: Option<WireStyle>,
     /// Smoke looks (`trivial-smoke` prototypes), by name.
     pub smokes: HashMap<String, SmokeLook>,
+    /// Explosions (`explosion` prototypes), by name.
+    pub explosions: HashMap<String, ExplosionLook>,
+    /// Projectiles (`projectile` prototypes), by name.
+    pub projectiles: HashMap<String, ProjectileLook>,
+    /// Guns' attack parameters (`gun` prototypes), by name.
+    pub guns: HashMap<String, GunLook>,
+    /// Ammo (`ammo` prototypes), by name.
+    pub ammo: HashMap<String, AmmoLook>,
     /// Entities' smoke sources, by prototype name (entities with at least one).
     pub entity_smoke: HashMap<String, Vec<SmokeSource>>,
     /// Particle looks (`optimized-particle` prototypes), by name.
@@ -219,6 +229,9 @@ impl GraphicsDb {
         db.power = power::PowerDb::from_dump(dump);
         if let Some(guns) = types.get("gun").and_then(Value::as_object) {
             for (name, proto) in guns {
+                if let Some(g) = GunLook::from_prototype(proto) {
+                    db.guns.insert(name.clone(), g);
+                }
                 let factor = proto
                     .get("attack_parameters")
                     .and_then(|a| a.get("movement_slow_down_factor"))
@@ -256,6 +269,29 @@ impl GraphicsDb {
             for (name, proto) in smokes {
                 if let Some(s) = SmokeLook::from_prototype(proto) {
                     db.smokes.insert(name.clone(), s);
+                }
+            }
+        }
+        if let Some(explosions) = types.get("explosion").and_then(Value::as_object) {
+            for (name, proto) in explosions {
+                if let Some(e) = ExplosionLook::from_prototype(proto) {
+                    db.explosions.insert(name.clone(), e);
+                }
+            }
+        }
+        // Projectiles and ammo name the explosions they make, so they are read after them.
+        let explosion_names: HashSet<&str> = db.explosions.keys().map(String::as_str).collect();
+        if let Some(projectiles) = types.get("projectile").and_then(Value::as_object) {
+            for (name, proto) in projectiles {
+                if let Some(p) = ProjectileLook::from_prototype(proto, &explosion_names) {
+                    db.projectiles.insert(name.clone(), p);
+                }
+            }
+        }
+        if let Some(ammo) = types.get("ammo").and_then(Value::as_object) {
+            for (name, proto) in ammo {
+                if let Some(a) = AmmoLook::from_prototype(proto, &explosion_names) {
+                    db.ammo.insert(name.clone(), a);
                 }
             }
         }

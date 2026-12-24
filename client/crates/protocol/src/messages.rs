@@ -526,6 +526,8 @@ pub enum ServerMsg {
     Welcome(Welcome),
     /// `shot`: one round from a character (`unit`), with its gun and ammo, at the target (1/256 tiles).
     Shot(Shot),
+    /// `pj`: what is in flight, the explosions the game reports and the projectiles that ended.
+    Flying(Flying),
     Protos(Parts<ProtoRow>),
     TileProtos(Parts<TileProtoRow>),
     /// `iuse`: what items do besides building their entity, part by part: the items that lay a floor
@@ -649,6 +651,27 @@ pub struct Shot {
     pub unit: u64,
     pub gun: String,
     pub ammo: String,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// What is in flight (`pj`): the projectiles and streams flying, the explosions the game reports, and the
+/// projectiles that ended. Positions are in 1/256 tiles.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Flying {
+    /// Projectiles and streams in flight.
+    pub projectiles: Vec<FlyingRec>,
+    /// Explosions the game reports: prototype name and place.
+    pub explosions: Vec<(String, i32, i32)>,
+    /// Projectiles that ended: id and the place they ended at.
+    pub ended: Vec<(u64, i32, i32)>,
+}
+
+/// One projectile or stream in flight: its id, prototype name and place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlyingRec {
+    pub id: u64,
+    pub name: String,
     pub x: i32,
     pub y: i32,
 }
@@ -783,6 +806,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "hist" => ServerMsg::History { id: v.get("h").and_then(Value::as_u64).context("hist: no `h`")? as u32 },
             "guns" => guns(&v),
             "shot" => ServerMsg::Shot(shot(&v)?),
+            "pj" => ServerMsg::Flying(flying(&v)),
             "msg" => ServerMsg::Notice(v.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
             _ => ServerMsg::Other(t.clone()),
         })
@@ -796,6 +820,33 @@ fn shot(v: &Value) -> Result<Shot> {
     let int = |k: &str| v.get(k).and_then(Value::as_i64).with_context(|| format!("shot: no `{k}`"));
     let name = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     Ok(Shot { unit: int("u")? as u64, gun: name("g"), ammo: name("a"), x: int("x")? as i32, y: int("y")? as i32 })
+}
+
+/// A `pj`: `p` as `[id, name, x, y, ...]`, `x` as `[name, x, y, ...]` and `e` as `[id, x, y, ...]`, flat lists.
+/// An incomplete last record is left out. Beams (`b`) are not read.
+fn flying(v: &Value) -> Flying {
+    let int = |v: &Value| v.as_i64().map(|n| n as i32);
+    let projectiles = array(v, "p")
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter_map(|[id, name, x, y]| {
+            Some(FlyingRec { id: id.as_u64()?, name: name.as_str()?.to_string(), x: int(x)?, y: int(y)? })
+        })
+        .collect();
+    let explosions = array(v, "x")
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter_map(|[name, x, y]| Some((name.as_str()?.to_string(), int(x)?, int(y)?)))
+        .collect();
+    let ended = array(v, "e")
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter_map(|[id, x, y]| Some((id.as_u64()?, int(x)?, int(y)?)))
+        .collect();
+    Flying { projectiles, explosions, ended }
 }
 
 /// The entity a `del` or `mnd` names: `u` and `p` (0 when absent), `x` and `y` required.
@@ -1418,6 +1469,40 @@ mod tests {
         assert_eq!((s.gun.as_str(), s.ammo.as_str()), ("", ""));
         // A shot without its target is refused.
         assert!(parse_line(r#"{"t":"shot","u":5,"g":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn pj_reads_projectiles_explosions_and_ended_records() {
+        let env =
+            parse_line(r#"{"t":"pj","p":[7,"bullet",256,512,8,"rocket",0,0],"x":["explosion",10,20],"e":[7,300,400]}"#)
+                .unwrap();
+        let ServerMsg::Flying(f) = env.msg else { panic!("not pj") };
+        assert_eq!(
+            f.projectiles,
+            vec![
+                FlyingRec { id: 7, name: "bullet".into(), x: 256, y: 512 },
+                FlyingRec { id: 8, name: "rocket".into(), x: 0, y: 0 },
+            ]
+        );
+        assert_eq!(f.explosions, vec![("explosion".to_string(), 10, 20)]);
+        assert_eq!(f.ended, vec![(7, 300, 400)]);
+    }
+
+    #[test]
+    fn pj_leaves_out_an_incomplete_last_record() {
+        // Eleven projectile numbers: two records and three numbers left over; the ended list has two numbers left.
+        let env = parse_line(
+            r#"{"t":"pj","p":[7,"bullet",256,512,8,"rocket",0,0,9,"x",1],"x":["a",1,2,"b",3],"e":[7,300,400,8,1]}"#,
+        )
+        .unwrap();
+        let ServerMsg::Flying(f) = env.msg else { panic!("not pj") };
+        assert_eq!(f.projectiles.len(), 2);
+        assert_eq!(f.explosions, vec![("a".to_string(), 1, 2)]);
+        assert_eq!(f.ended, vec![(7, 300, 400)]);
+        // A message with none of the lists is empty.
+        let env = parse_line(r#"{"t":"pj"}"#).unwrap();
+        let ServerMsg::Flying(f) = env.msg else { panic!("not pj") };
+        assert_eq!(f, Flying::default());
     }
 
     #[test]

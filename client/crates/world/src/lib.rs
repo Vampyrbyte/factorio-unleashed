@@ -499,6 +499,7 @@ impl World {
             | ServerMsg::FastLeft { .. }
             | ServerMsg::History { .. }
             | ServerMsg::Shot(_)
+            | ServerMsg::Flying(_)
             | ServerMsg::Other(_) => {}
         }
     }
