@@ -141,5 +141,70 @@ picture, then the upper one, both of the same entry; a cliff without `pictures_l
 
 ---
 
+## CL5 (client): sliding along a slope
+
+Measured 2026-12-24: a character walked into each of the 20 pieces from 8 directions (45 ticks each). Walking north, east, south or west into a box turned by 0.125, the game moves
+it along the face by its step's projection on the face (0.148 tiles a tick becomes 0.074 on each axis). With the rule below the worst drift over a walk goes from 4.14 tiles to
+0.10, and 3 of 2880 steps differ instead of 1692. The tolerance is needed: without it 139 differ. All 21780 probed spots still agree with it.
+
+**Files:** `client/crates/world/src/walk.rs`, `client/crates/app/src/ground.rs`.
+
+**Steps:**
+1. `TurnedBox::overlaps`: the two conditions along the box's own axes compare with `1.0 / 256.0` less on their right side (a contact on the game's 1/256 grid isn't an
+   overlap). With `turn` 0 it still agrees with the tests there are.
+2. `trait Ground` gets `fn slope(&self, r: &Rect) -> Option<f64> { None }` (a default method): the `turn` of a turned box that `r` overlaps, None when it overlaps none or only
+   upright ones (`turn` 0). `NearGround` implements it from its cliffs (the first that fits).
+3. `step`: when the straight step and both single-axis tries are refused, and `g.slope` of the box at the straight step's target gives `turn`: with `c = cos(turn * TAU)`,
+   `s = sin(turn * TAU)`, for each `u` of `[c, s]` and `[-s, c]`: `d = v . u`; the try is `pos + d * u`, snapped, if `|d| > 1e-6`. The larger `|d|` first, `[c, s]` first when
+   they are equal (within 1e-9). The first that isn't blocked is taken, else the character stays. The doc comment says so.
+
+**Tests** (`walk.rs`, a ground with one `TurnedBox { centre: [0.75, 1.25], half: [0.70710678, 1.76776695], turn: 0.125 }`, speed 0.15, speed modifier 1, collision box half
+0.2; the game's own steps):
+- `dir` 4 from `[-0.78515625, 1.3203125]` gives `[-0.7109375, 1.24609375]`, then `[-0.63671875, 1.171875]`.
+- `dir` 0 from `[1.02734375, 2.390625]` gives `[1.1015625, 2.31640625]`, then `[1.17578125, 2.2421875]`.
+- `dir` 2 (into the face) from `[-0.59375, 2.8046875]` stays there.
+- With an upright box in the way (`slope` None) the character stops as before.
+
+**Out of scope:** the game's smaller last steps up to an obstacle, and its side step round a near corner: both are the same at buildings, and as they were.
+
+---
+
+## CL6 (client): shadows fall on the lower half
+
+In the game the cliff's own shadow darkens its lower picture. Ours draws the lower picture on the object pass, after the shadows, so its rubble is too bright.
+
+**Files:** `client/crates/assets/src/graphics.rs`, `client/crates/app/src/graphics.rs`.
+
+**Steps:**
+1. `lower_layers` is also counted for type `cliff` (the reactor's code: its `under_parts` resolved with the default `Selector`, lights left out). New field
+   `pub lower_on_ground: bool`: the lower layers are drawn with the ground, under every shadow; true for `cliff` only. Doc comments of both say so.
+2. `app/src/graphics.rs`, the loop over `layers`: a layer with `i < lower_layers` of an entity whose `lower_on_ground` is true, and that isn't a shadow, gets pass 0. Its render
+   layer and the rest of its key stay.
+
+**Tests:** `assets`: a cliff with `pictures_lower` has `lower_layers` 1 and `lower_on_ground`; one without has 0; a reactor has `lower_on_ground` false.
+
+---
+
+## CL7 (bridge, branch `auto/cliff-pictures`): blown-up cliffs
+
+Measured 2026-12-24 with a cliff explosive on the middle of a line of seven: the game raises `on_object_destroyed` for a cliff registered with
+`script.register_on_object_destroyed` (cliffs have no unit number). The two beside it stay, on the same spot, with a new `cliff_orientation` (`west-to-none`, `none-to-east`) and the
+same `graphics_variation`; nothing is raised for them.
+
+**Files:** `mod/scripts/world_chunk.lua`, `mod/scripts/tracker.lua`, `docs/PROTOCOL.md`, `tests/world/12_u2d_variants_wind.py`, and `tests/fake_factorio.lua` only if it needs it.
+
+**Steps:**
+1. `world_chunk.lua`: whenever a cliff's record is made (`natural_record` and `record_of`), it is registered as `stock_ghost` does, kept in `storage.f3d.cliffs[reg]` with the same
+   fields (`u` 0, `p`, `x`, `y`, `s`). The game gives an entity the same number each time, so a chunk sent again adds nothing.
+2. `tracker.on_object_destroyed`: a number in `cliffs` is taken out and sends the same `del` as a ghost's, if its spot is subscribed. Then every cliff within 6 tiles of the spot
+   (`find_entities_filtered`, type `cliff`) is sent as `upd` with `send_entity`. The ghosts' branch works as now.
+3. PROTOCOL.md, where `del` and `upd` are described: a destroyed cliff sends `del`, and `upd` for the cliffs near it, whose `co` may have changed.
+
+**Tests** (`12_u2d_variants_wind.py`): three cliffs in a line, 4 tiles apart, in a subscribed chunk that has been sent; the middle one is destroyed without a mod event, and the first's
+`cliff_orientation` set to `west-to-none`. Afterwards one `del` with the middle one's `p`, `x`, `y`, and `upd` records of the other two, the first with `co` `west-to-none`. A cliff outside every
+subscribed chunk sends nothing.
+
+---
+
 **Acceptance (every client commit):** `cargo fmt`, `cargo clippy --workspace --all-targets` without warnings, `cargo test --workspace`. Afterwards a tester captures the `cliffs`
 scene and a natural cliff line against the game, before and after.
