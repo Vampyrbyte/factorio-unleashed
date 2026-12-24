@@ -8,6 +8,7 @@ mod belt_sim;
 mod belts;
 mod camera;
 mod control;
+mod floor_brush;
 mod game;
 mod graphics;
 mod ground;
@@ -51,9 +52,10 @@ use winit::window::{Fullscreen, Window, WindowId};
 use belt_drag::start_due;
 use belts::dir4;
 use camera::{Camera, PanKeys};
-use control::{BuildMode, Controls, build_due, ghost_builds, turn_ghost};
+use control::{BuildMode, Controls, EachEntity, FastDrag, build_due, fast_mode, ghost_builds, mines, turn_ghost};
+use floor_brush::FloorVerdict;
 use game::{Game, pose_velocity};
-use hand::{Hand, Slot, count, footprint};
+use hand::{Hand, Slot, count, footprint, held_slot};
 use input_script::{Script, Step};
 use keybinds::{Control, Input, Keybinds, Mods};
 use placement::Preview;
@@ -608,15 +610,52 @@ impl App {
                 *flag = pressed;
             }
         }
-        // Mining and picking up are off in the map view, where a click drags the camera.
+        // Mining and picking up are off in the map view, where a click drags the camera. A fast
+        // transfer (Ctrl + click) is not mining, though the right button is the mine control too.
         if !spectate && kb.held(Control::Mine, input) {
-            c.mine = pressed && !c.map;
+            c.mine = pressed && !c.map && mines(kb, input, mods);
+            if !c.mine {
+                c.floor_mine = None;
+            }
         }
         if !spectate && kb.held(Control::PickItems, input) {
             c.pick = pressed && !c.map;
         }
+        // Letting go of a fast transfer's input ends the drag.
+        if !pressed && (kb.held(Control::FastTransfer, input) || kb.held(Control::FastSplit, input)) {
+            c.fast = None;
+        }
+        // Letting go of a paste's input ends it, whatever the modifiers.
+        if !pressed && kb.held(Control::PasteSettings, input) {
+            c.paste = None;
+        }
+        // A press of a fast transfer starts a drag with the hand's item (none: taking items out).
+        if !spectate
+            && pressed
+            && !c.map
+            && let Some(half) = fast_mode(kb, input, mods)
+            && let Some(game) = self.game.as_ref()
+        {
+            c.fast = Some(FastDrag::start(half, game.hand.item.clone()));
+            c.stop_building();
+        }
+        // Copy and paste of settings: not while spectating or in the map view. A paste needs an empty
+        // hand; with an item in it, the press is a build as ever.
+        let mut pasting = false;
+        if !spectate
+            && !c.map
+            && let Some(game) = self.game.as_mut()
+        {
+            if pressed && kb.pressed(Control::CopySettings, input, mods) {
+                game.copy_settings();
+            }
+            if pressed && kb.pressed(Control::PasteSettings, input, mods) && game.hand.item.is_none() {
+                c.paste = Some(EachEntity::default());
+                pasting = true;
+            }
+        }
         self.sync_pan();
-        if !spectate {
+        if !spectate && !pasting {
             self.controls.build_input(&self.keybinds, input, mods, pressed);
         }
         if !pressed {
@@ -632,7 +671,10 @@ impl App {
                 self.follow = true;
             }
             self.controls.mine = false;
+            self.controls.floor_mine = None;
             self.controls.pick = false;
+            self.controls.fast = None;
+            self.controls.paste = None;
             self.controls.stop_building();
             self.sync_pan();
         }
@@ -672,6 +714,11 @@ impl App {
                 game.flip_hand(vertical);
             }
         }
+        for (control, larger) in [(Control::LargerFloor, true), (Control::SmallerFloor, false)] {
+            if kb.pressed(control, input, mods) {
+                game.resize_floor(larger);
+            }
+        }
         for (control, reverse) in [(Control::Rotate, false), (Control::ReverseRotate, true)] {
             if !kb.pressed(control, input, mods) {
                 continue;
@@ -690,6 +737,22 @@ impl App {
             {
                 game.send(Command::Rotate { target: h.target, reverse });
             }
+        }
+        // Drop: one item of the hand's stack on the spot under the cursor, when the cursor is in the window.
+        // The hand's last item running out is seen when the bridge's next slots arrive (`hand_ran_out`).
+        if kb.pressed(Control::DropCursor, input, mods)
+            && self.cursor_inside
+            && let Some(r) = self.renderer.as_ref()
+        {
+            let (w, h) = r.size();
+            let at = self.camera.screen_to_world(self.cursor, DVec2::new(w as f64, h as f64));
+            if let Some(command) = game.drop_command(at.into()) {
+                game.send(command);
+            }
+        }
+        // The count of the stack a fast transfer left is no longer known once the hand's item changed.
+        if before.item != game.hand.item {
+            game.forget_hand_left();
         }
         if let Some(line) = hand_line(&before, &game.hand, &game.world.main_slots) {
             log::info!("{line}");
@@ -769,18 +832,39 @@ impl App {
                 // is read each frame, so letting go of it mid-drag makes real builds again.
                 let shift = ghost_builds(self.controls.build, self.modifiers.shift_key());
                 // Using up the hand's last item empties the hand and stops building, as in the game
-                // (not a ghost of it).
-                if game.hand_ran_out() {
+                // (not a ghost of it). A fast transfer that put the hand's last items in does the same.
+                // Both are asked, so neither is skipped.
+                let ran_out = game.hand_ran_out();
+                let given_away = game.take_hand_given_away();
+                if ran_out || given_away {
                     self.controls.stop_building();
+                    log::info!("hand: empty");
                 }
                 game.preview =
                     if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
+                game.floor = if self.controls.map { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos)) };
+                if game.floor.is_none() {
+                    // No floor in the hand: the next floor's drag starts afresh.
+                    self.controls.floor_drag = None;
+                }
                 game.keep_fitted_dir();
                 turn_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
+                // Building refills the hand from the inventory, so the count a fast transfer left is
+                // no longer known.
+                if self.controls.build.is_some() {
+                    game.forget_hand_left();
+                }
+                // A floor in the hand lays with the build key; it builds no entity, so `build_with_hand` gets no press.
+                if game.floor.is_some() {
+                    lay_with_hand(game, &mut self.controls, pose.map(|p| p.pos), self.modifiers.shift_key());
+                }
                 build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
+                fast_with_hand(game, &mut self.controls);
+                paste_with_hand(game, &mut self.controls);
                 // The game stands the character while it mines.
                 let mining = self.controls.mine && game.world.player_state.mining.is_some();
                 game.set_walk(ticks, if mining { None } else { self.controls.walk() });
+                mine_with_hand(game, &mut self.controls);
                 let target = game.hovered.map(|h| h.target);
                 for c in self.controls.due(now, target, (at - me).into()) {
                     game.send(c);
@@ -788,7 +872,12 @@ impl App {
             } else {
                 game.hovered = None;
                 game.preview = None;
+                game.floor = None;
+                self.controls.floor_drag = None;
                 self.controls.stop_building();
+                self.controls.floor_mine = None;
+                self.controls.fast = None;
+                self.controls.paste = None;
             }
             if self.follow
                 && let Some(pose) = pose
@@ -948,6 +1037,30 @@ fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
     None
 }
 
+/// Sends a fast transfer drag's command for the entity under the cursor, when the drag is due there (see
+/// `FastDrag::due`). The drag's first entity that gets a command starts it (`started`).
+fn fast_with_hand(game: &mut Game, c: &mut Controls) {
+    let Some(drag) = c.fast.as_mut() else { return };
+    let Some(target) = drag.due(game.building_target()) else { return };
+    if let Some(command) = game.fast_command(drag, target) {
+        drag.started = true;
+        game.send(command);
+    }
+}
+
+/// Sends a paste of settings for the entity under the cursor, while a paste is held with an empty hand and
+/// the paste is due there (see `EachEntity::due`). Nothing while the hand holds an item.
+fn paste_with_hand(game: &mut Game, c: &mut Controls) {
+    let Some(each) = c.paste.as_mut() else { return };
+    if game.hand.item.is_some() {
+        return;
+    }
+    let Some(target) = each.due(game.building_target()) else { return };
+    if let Some(command) = game.paste_command(target) {
+        game.send(command);
+    }
+}
+
 /// Makes a rotate key's turn pressed mid-drag (`Controls::turn_pending`): the drag and the hand turn
 /// towards the preview's tile, and the turn's builds are sent (see `Game::turn_belt_drag`). `me`: the
 /// character's position.
@@ -968,6 +1081,49 @@ fn set_exit(command: &mut Command, exit: bool) {
     if let Command::Build { exit: e, .. } = command {
         *e = Some(exit);
     }
+}
+
+/// A floor in the hand, laid with the build key. The press is taken in any case. A press lays its brush
+/// whatever the tiles are; held on, the drag lays each brush it moves over that has a buildable tile (see
+/// `floor_brush::laid`). Nothing is sent for ghost builds (Shift, or a ghost mode) or when the inventory has
+/// none of the item, but the drag still follows the brush, so letting go of Shift doesn't fill a line.
+fn lay_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, shift: bool) {
+    let pressed = std::mem::take(&mut c.build_pressed);
+    let Some(floor) = game.floor.as_ref() else { return };
+    if c.build.is_none() {
+        return;
+    }
+    let laying = !ghost_builds(c.build, shift);
+    let slot = held_slot(&game.world.main_slots, &floor.item);
+    // Each brush's verdicts come from the preview's own code, at the brush's centre, as the cursor there would give.
+    let brushes = floor_brush::laid(c.floor_drag, floor.origin, floor.n, pressed, laying && slot.is_some(), |brush| {
+        game.floor_preview(floor_brush::centre_at(brush, floor.n), me)
+            .is_some_and(|p| p.tiles.iter().any(|(_, v)| *v == FloorVerdict::Buildable))
+    });
+    for brush in brushes {
+        let [x, y] = floor_brush::centre(brush, floor.n);
+        game.send(Command::LayFloor { item: floor.item.clone(), x, y, n: floor.n, turned: floor.turned, slot });
+    }
+    c.floor_drag = Some(floor.origin);
+}
+
+/// The mine key over a floor in the hand takes up the floors under the brush, not the ore under the cursor:
+/// on while the key is held and the cursor is on nothing or on ore (`Controls::floor_mining`). Its brush goes
+/// to the bridge at once and then along the drag.
+fn mine_with_hand(game: &mut Game, c: &mut Controls) {
+    let on_ore = game
+        .hovered
+        .is_none_or(|h| game.world.entity_protos.get(&h.target.proto).is_some_and(|p| p.kind == "resource"));
+    c.floor_mining = c.mine && on_ore && game.floor.is_some();
+    let Some(floor) = game.floor.as_ref().filter(|_| c.floor_mining) else {
+        c.floor_mine = None;
+        return;
+    };
+    for brush in floor_brush::mined(c.floor_mine, floor.origin, floor.n) {
+        let [x, y] = floor_brush::centre(brush, floor.n);
+        game.send(Command::MineFloor { x, y, n: floor.n });
+    }
+    c.floor_mine = Some(floor.origin);
 }
 
 /// Builds with the hand while a build key is held: at once for a press, else as a drag moves on to a
