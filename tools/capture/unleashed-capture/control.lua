@@ -2111,15 +2111,17 @@ local function throw_blasts()
   end
 end
 
--- Lays the floors that are due (a setup's tile entry with "after").
+-- Lays the floors that are due (a setup's tile entry with "after"), in the order the setup lists them.
 local function lay_floors()
-  for i = #storage.floors, 1, -1 do
-    local f = storage.floors[i]
+  local waiting = {}
+  for _, f in ipairs(storage.floors) do
     if game.tick >= f.tick then
-      table.remove(storage.floors, i)
       lay_floor(f)
+    else
+      waiting[#waiting + 1] = f
     end
   end
+  storage.floors = waiting
 end
 
 -- Without the bridge nobody reads the socket: read it here then.
