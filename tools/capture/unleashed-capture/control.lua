@@ -3,11 +3,13 @@
 -- A request is a JSON datagram on the game's Lua UDP port (the bridge's; it ignores message types it
 -- doesn't know):
 --   {"t":"shot", "id":N, "x":X, "y":Y, "zoom":Z, "w":W, "h":H, "path":"capture/NAME.png",
---    "daytime":0, "water_tick":0}
+--    "daytime":0, "water_tick":0, "at":T}
 -- The screenshot is taken with no GUI, no alt-mode, no clouds or fog, at the given time of day, and
 -- written to script-output/<path>. The reply, to the sender, is
 --   {"t":"shot_queued", "id":N, "tick":T}
 -- as soon as it's queued: the file appears a little later (the caller waits for it).
+-- The optional "at":T takes the screenshot in the on_tick of tick T instead, and the reply comes then. A
+-- request sent again while it waits is ignored (no reply), and one for a tick that has passed is a shot_error.
 --
 -- A test scene, only when asked:
 --   {"t":"scene", "id":N, "name":"transitions", "x":X, "y":Y}
@@ -75,6 +77,11 @@ end
 -- The tick after which a hand put in the cursor for a screenshot is cleared.
 local clear_cursor_at = nil
 
+-- A shot with "at" waits for its tick: pending_shot is {msg, port} until on_tick takes it, and
+-- answered_shot is {id, port, answer} afterwards, so a request sent again (its reply was lost) gets the same answer.
+local pending_shot = nil
+local answered_shot = nil
+
 local function shot(msg, event)
   local surface = game.surfaces[msg.surface or "nauvis"]
   if not surface then
@@ -115,6 +122,25 @@ local function shot(msg, event)
   }
   game.set_wait_for_screenshots_to_finish()
   return { t = "shot_queued", id = msg.id, tick = game.tick, path = path }
+end
+
+-- The `shot` request, which may wait for its tick ("at"). It returns nil while it waits: the reply is sent by
+-- on_tick, and a request sent again before then gets no reply.
+local function shot_request(msg, event)
+  if msg.at == nil then return shot(msg) end
+  local port = event.source_port
+  if answered_shot and answered_shot.id == msg.id and answered_shot.port == port then
+    return answered_shot.answer
+  end
+  if pending_shot and pending_shot.msg.id == msg.id and pending_shot.port == port then
+    return nil
+  end
+  local at = tonumber(msg.at)
+  if not at or at <= game.tick then
+    return { t = "shot_error", id = msg.id, error = "tick " .. tostring(msg.at) .. " has passed (now " .. game.tick .. ")" }
+  end
+  pending_shot = { msg = msg, port = port }
+  return nil
 end
 
 -- Shapes that between them need every transition piece: single tile (O), bar (U), block (sides,
@@ -1732,7 +1758,7 @@ local function census(msg)
   return { t = "census", id = msg.id, total = total, busy = busy }
 end
 
-local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup, hold = hold, gui = view_gui, mark = mark, fast_replace = fast_replace_table, state = state, save = save_game, census = census }
+local HANDLERS = { stop_machines = stop_machines, burst = burst, shot = shot_request, scene = scene, ["goto"] = goto_view, daytime = set_daytime, hands = hands, setup = play_setup, hold = hold, gui = view_gui, mark = mark, fast_replace = fast_replace_table, state = state, save = save_game, census = census }
 
 script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok, msg = pcall(helpers.json_to_table, event.payload)
@@ -1742,6 +1768,8 @@ script.on_event(defines.events.on_udp_packet_received, function(event)
   local ok2, answer = pcall(HANDLERS[msg.t], msg, event)
   if not ok2 then
     answer = { t = "shot_error", id = msg.id, error = tostring(answer) }
+  elseif answer == nil then
+    return -- a shot waiting for its tick: on_tick replies
   end
   -- Sent by the server in multiplayer (instance 0), by the local game in single-player (as the bridge does).
   reply(event.source_port, game.is_multiplayer() and 0 or nil, answer)
@@ -1755,6 +1783,16 @@ script.on_event(defines.events.on_tick, function()
     hands_job = nil
   end
   burst_tick()
+  if pending_shot and game.tick >= tonumber(pending_shot.msg.at) then
+    local p = pending_shot
+    pending_shot = nil
+    local ok3, answer = pcall(shot, p.msg)
+    if not ok3 then
+      answer = { t = "shot_error", id = p.msg.id, error = tostring(answer) }
+    end
+    answered_shot = { id = p.msg.id, port = p.port, answer = answer }
+    reply(p.port, game.is_multiplayer() and 0 or nil, answer)
+  end
   if clear_cursor_at and game.tick >= clear_cursor_at then
     clear_cursor_at = nil
     local player = game.connected_players[1]

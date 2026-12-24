@@ -23,7 +23,6 @@ newest run. Only one capture run at a time: they share the instance, its port an
 import argparse
 import json
 import math
-import shutil
 import sys
 import time
 from html import escape
@@ -62,11 +61,8 @@ def run_case(args, case, out):
     out.mkdir(parents=True, exist_ok=True)
     at, zoom, size = case["at"], float(case.get("zoom", 1)), case.get("size", "1024x1024")
     try:
-        hand = case.get("hand")
-        capture.run_client(args, out / "ours.png", at, zoom, size, hand=hand, cursor=case.get("cursor"))
-        shot, tick = capture.take_screenshot(args, case["name"], at, zoom, size, int(case.get("water_tick", 0)),
-                                             hand=hand)
-        shutil.copyfile(shot, out / "game.png")
+        tick = capture.capture_pair(args, out, case["name"], at, zoom, size, int(case.get("water_tick", 0)),
+                                    hand=case.get("hand"), cursor=case.get("cursor"))
         scores = diff.score(out / "game.png", out / "ours.png", out)
     except (SystemExit, ValueError, OSError) as e:  # capture.py's failures exit; carry on with the rest
         return {"error": str(e)[-2000:]}
@@ -210,6 +206,9 @@ def main():
         # All the scenes, whichever cases run, so the world is the same for a case either way.
         for scene in spec.get("scenes", []):
             capture.paint_scene(args, scene["name"], scene["at"])
+        # The client draws the surface's time of day, and the screenshots are taken at noon: a long session would
+        # run into dusk, so the surface is frozen at noon for all of them.
+        capture.set_daytime(args, 0)
         for case in cases:
             capture.log(f"case {case['name']}")
             results[case["name"]] = {"scores": run_case(args, case, run / case["name"])}
