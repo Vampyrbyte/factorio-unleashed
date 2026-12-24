@@ -112,7 +112,6 @@
    "over32": 7.91,
    "psnr": 24.63,
    "tolerance": {
-    "over8": 1.5,
     "over32": 1.0
    },
    "note": "2026-12-24, four runs: the game's plume follows the wind, and the client draws none here yet: >32 varied by 0.62"
