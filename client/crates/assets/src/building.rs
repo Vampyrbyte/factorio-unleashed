@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::collision::{BoxTiles, box_of, layers, mask_value};
+use crate::collision::{BoxTiles, CliffBox, box_of, cliff_boxes, layers, mask_value};
 use crate::graphics::num;
 
 /// Item types the hand doesn't build with: rail planners (the rail planner is out of scope for now).
@@ -107,6 +107,8 @@ pub struct BuildDb {
     /// Entity -> the items that build it: its `placeable_by` items first (in their order), then the
     /// other items whose `place_result` is it, by name; no repeats.
     pub placed_by: HashMap<String, Vec<String>>,
+    /// Every cliff prototype's boxes by orientation, by name (see `cliff_boxes`).
+    pub cliffs: HashMap<String, HashMap<String, CliffBox>>,
     /// Tiles' collision layers, by name (empty for a tile without a mask).
     pub tile_layers: HashMap<String, HashSet<String>>,
     /// The preview and ghost tints.
@@ -207,6 +209,9 @@ impl BuildDb {
         for (name, proto) in types.get("tile").and_then(Value::as_object).into_iter().flatten() {
             let mask = proto.get("collision_mask").map(layers).unwrap_or_default();
             db.tile_layers.insert(name.clone(), mask);
+        }
+        for (name, proto) in types.get("cliff").and_then(Value::as_object).into_iter().flatten() {
+            db.cliffs.insert(name.clone(), cliff_boxes(proto));
         }
         db
     }
@@ -603,6 +608,16 @@ mod tests {
         assert_eq!(db.tile_layers["water"].len(), 6);
         assert!(db.tile_layers["water"].contains("water_tile"));
         assert_eq!(db.tile_layers["grass-1"], HashSet::from(["ground_tile".to_string()]));
+    }
+
+    #[test]
+    fn every_cliff_prototype_has_its_orientation_boxes() {
+        let dump = json!({"cliff": {"cliff": {"orientations": {
+            "east_to_south": {"collision_bounding_box": [[-0.2, -0.4], [1.7, 2.9], 0.125]},
+        }}}});
+        let db = BuildDb::from_dump(&dump);
+        assert_eq!(db.cliffs["cliff"]["east_to_south"].turn, 0.125);
+        assert!(!db.entities.contains_key("cliff"), "no collision box of its own, so not a building");
     }
 
     #[test]

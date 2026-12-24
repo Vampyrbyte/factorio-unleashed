@@ -3,7 +3,8 @@
 //!
 //! The check works from the collision boxes and masks in the data dump, the entities and tiles the
 //! bridge sent, and the character. It follows the game's rules as far as the client can see them;
-//! planet conditions and cliffs aren't checked (the bridge refuses those with a message).
+//! planet conditions aren't checked (the bridge refuses those with a message). Cliffs block the tiles
+//! their turned boxes cover.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
@@ -13,6 +14,8 @@ use unleashed_assets::building::{BuildDb, BuildProto, TileRule};
 use unleashed_protocol::FIXED_ONE;
 use unleashed_world::walk::Rect;
 use unleashed_world::{CHUNK_SIZE, Entity, World};
+
+use crate::ground::turned_cliff;
 
 /// What the check says about a spot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,7 +227,7 @@ fn entities_round<'w>(world: &'w World, ours: &Rect) -> impl Iterator<Item = &'w
 }
 
 /// The boxes of the static entities in the chunks round `ours` that are in the way, with whether each
-/// is marked (see `obstacles`).
+/// is marked (see `obstacles`). A cliff gives one marked tile per tile of `ours` its turned box covers.
 fn entity_obstacles(
     world: &World,
     db: &BuildDb,
@@ -244,6 +247,20 @@ fn entity_obstacles(
         let Some(theirs) = db.entities.get(&eproto.name) else { continue };
         let same = eproto.name == name;
         if !masks_collide(proto, theirs, same) {
+            continue;
+        }
+        // A cliff's box is its piece's, turned, so it blocks the tiles it covers rather than a box of its own.
+        if e.cliff.is_some()
+            && let Some(boxes) = db.cliffs.get(&eproto.name)
+        {
+            if let Some(cliff) = turned_cliff(boxes, e).filter(|c| c.overlaps(ours)) {
+                for (x, y) in tiles_in(ours) {
+                    let tile = Rect { min: [x as f64, y as f64], max: [x as f64 + 1.0, y as f64 + 1.0] };
+                    if cliff.overlaps(&tile) {
+                        out.push((tile, true));
+                    }
+                }
+            }
             continue;
         }
         let (ox, oy) = (e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE);
@@ -393,7 +410,10 @@ fn rule_fails(world: &World, db: &BuildDb, rule: &TileRule, x: i64, y: i64) -> b
 mod tests {
     use std::collections::HashMap;
 
+    use std::f64::consts::FRAC_1_SQRT_2;
     use unleashed_assets::building::TileRule;
+    use unleashed_assets::collision::CliffBox;
+
     use unleashed_world::{Chunk, Entity, EntityProto, TILES_PER_CHUNK, TileProto};
 
     use super::*;
@@ -444,6 +464,7 @@ mod tests {
             (25, "pipe"),
             (26, "box"),
             (27, "entity-ghost"),
+            (28, "cliff"),
         ] {
             w.entity_protos.insert(
                 id,
@@ -521,6 +542,21 @@ mod tests {
     /// The verdict for `name` at `pos` facing north, with no character and no reach.
     fn at(w: &World, db: &BuildDb, name: &str, pos: [f64; 2]) -> Verdict {
         check(w, db, name, &db.entities[name], pos, 0, None, None)
+    }
+
+    #[test]
+    fn a_cliff_blocks_the_tiles_its_turned_box_covers() {
+        let mut w = world();
+        let mut db = db();
+        db.entities.insert("cliff".into(), proto(0.5, &["object"]));
+        let east_to_south = CliffBox { centre: [0.75, 1.25], half: [FRAC_1_SQRT_2, 1.7678], turn: 0.125 };
+        db.cliffs.insert("cliff".into(), HashMap::from([("east_to_south".to_string(), east_to_south)]));
+        let mut cliff = entity(28, 4.0, 4.0, 0);
+        cliff.cliff = Some("east_to_south");
+        place(&mut w, cliff);
+        assert_eq!(at(&w, &db, "chest", [4.5, 5.5]), Verdict::Blocked);
+        assert_eq!(blocked_tiles(&w, &db, "chest", &db.entities["chest"], [4.5, 5.5], 0, None), vec![[4, 5]]);
+        assert_eq!(at(&w, &db, "chest", [3.5, 4.0]), Verdict::Buildable);
     }
 
     #[test]

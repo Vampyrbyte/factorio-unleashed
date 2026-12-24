@@ -31,6 +31,44 @@ impl Rect {
     }
 }
 
+/// A box turned about its own centre, in tiles (a cliff's collision box).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnedBox {
+    pub centre: [f64; 2],
+    /// Half its width and height, before the turn.
+    pub half: [f64; 2],
+    /// Clockwise, in turns.
+    pub turn: f64,
+}
+
+impl TurnedBox {
+    /// Whether it overlaps `r` with some area (touching doesn't count). Two boxes overlap when neither has
+    /// an axis that separates them: the upright ones' axes, then the turned box's own.
+    pub fn overlaps(&self, r: &Rect) -> bool {
+        let angle = self.turn * TAU;
+        let (s, c) = (angle.sin(), angle.cos());
+        let (abs_s, abs_c) = (s.abs(), c.abs());
+        let d = [(r.min[0] + r.max[0]) / 2.0 - self.centre[0], (r.min[1] + r.max[1]) / 2.0 - self.centre[1]];
+        let h = [(r.max[0] - r.min[0]) / 2.0, (r.max[1] - r.min[1]) / 2.0];
+        let b = self.half;
+        d[0].abs() < h[0] + b[0] * abs_c + b[1] * abs_s
+            && d[1].abs() < h[1] + b[0] * abs_s + b[1] * abs_c
+            && (d[0] * c + d[1] * s).abs() < b[0] + h[0] * abs_c + h[1] * abs_s
+            && (-d[0] * s + d[1] * c).abs() < b[1] + h[0] * abs_s + h[1] * abs_c
+    }
+
+    /// The smallest upright box round it.
+    pub fn bounds(&self) -> Rect {
+        let angle = self.turn * TAU;
+        let (abs_s, abs_c) = (angle.sin().abs(), angle.cos().abs());
+        let ext = [self.half[0] * abs_c + self.half[1] * abs_s, self.half[0] * abs_s + self.half[1] * abs_c];
+        Rect {
+            min: [self.centre[0] - ext[0], self.centre[1] - ext[1]],
+            max: [self.centre[0] + ext[0], self.centre[1] + ext[1]],
+        }
+    }
+}
+
 /// What the character walks on and into.
 pub trait Ground {
     /// Whether the box hits something that blocks a character (a building, a tree, water...).
@@ -268,6 +306,8 @@ impl WalkPredictor {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::FRAC_1_SQRT_2;
+
     use super::*;
 
     struct Test {
@@ -333,6 +373,37 @@ mod tests {
         let c = Rect { min: [0.5, 0.5], max: [2.0, 2.0] };
         assert!(!a.overlaps(&b));
         assert!(a.overlaps(&c));
+    }
+
+    #[test]
+    fn turned_box_overlaps_a_turned_box_by_its_own_axes() {
+        // An east-to-south cliff at the origin, turned 45 degrees.
+        let cliff = TurnedBox { centre: [0.75, 1.25], half: [FRAC_1_SQRT_2, 1.7678], turn: 0.125 };
+        let probe = |x: f64, y: f64| cliff.overlaps(&Rect { min: [x - 0.2, y - 0.2], max: [x + 0.2, y + 0.2] });
+        assert!(probe(1.5, 0.5));
+        assert!(probe(0.0, 2.0));
+        assert!(!probe(0.0, 0.0));
+        assert!(!probe(2.0, 2.5));
+    }
+
+    #[test]
+    fn unturned_turned_box_is_an_upright_box() {
+        let b = TurnedBox { centre: [0.0, 0.0], half: [1.0, 1.0], turn: 0.0 };
+        let r = |min: [f64; 2], max: [f64; 2]| Rect { min, max };
+        assert!(!b.overlaps(&r([1.0, 0.0], [2.0, 1.0])), "touching doesn't count");
+        assert!(b.overlaps(&r([0.5, 0.5], [1.5, 1.5])));
+        assert!(!b.overlaps(&r([2.0, 2.0], [3.0, 3.0])));
+    }
+
+    #[test]
+    fn bounds_of_a_turned_box_enclose_it() {
+        let cliff = TurnedBox { centre: [0.75, 1.25], half: [FRAC_1_SQRT_2, 1.7678], turn: 0.125 };
+        let bounds = cliff.bounds();
+        // Half the extent each way: 0.7071 x 0.7071 + 1.7678 x 0.7071 (about 1.75), on both axes.
+        assert!((bounds.min[0] - (0.75 - 1.75)).abs() < 0.01 && (bounds.max[0] - (0.75 + 1.75)).abs() < 0.01);
+        assert!((bounds.min[1] - (1.25 - 1.75)).abs() < 0.01 && (bounds.max[1] - (1.25 + 1.75)).abs() < 0.01);
+        let flat = TurnedBox { centre: [2.0, 2.0], half: [1.0, 0.5], turn: 0.0 };
+        assert_eq!(flat.bounds(), Rect { min: [1.0, 1.5], max: [3.0, 2.5] });
     }
 
     fn walking_east() -> WalkPredictor {
