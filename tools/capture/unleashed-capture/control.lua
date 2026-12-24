@@ -121,7 +121,7 @@ local function shot(msg, event)
     anti_alias = false,
     hide_clouds = true,
     hide_fog = true,
-    hide_health_bars = true,
+    hide_health_bars = false,
     daytime = tonumber(msg.daytime) or 0,
     water_tick = tonumber(msg.water_tick) or 0,
     force_render = true,
