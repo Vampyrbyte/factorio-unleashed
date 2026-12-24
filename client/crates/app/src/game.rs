@@ -1611,7 +1611,7 @@ impl Game {
                     };
                     // A pipe's cover towards a ghost is drawn with the ghost (see `cover_ends`).
                     let kind = w.entity_protos.get(&e.proto).map_or("", |p| p.kind.as_str());
-                    let ghost_ends = cover_ends(e, kind, joints);
+                    let ghost_ends = if joints.has_ghost_ends() { cover_ends(e, kind, joints) } else { Vec::new() };
                     draw(
                         e.proto,
                         e.unit,
@@ -1685,7 +1685,7 @@ impl Game {
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
             }
         }
-        // Ghosts: their entity's picture, tinted as ghosts, in the ghost pass (not animated).
+        // Ghosts: their entity's picture, tinted as ghosts (not animated).
         if let (Some(g), Some(tints)) = (graphics.as_mut(), tints) {
             for &(id, e) in &ghosts {
                 let Some(p) = w.entity_protos.get(&id) else { continue };

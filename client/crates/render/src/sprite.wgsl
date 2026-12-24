@@ -15,6 +15,8 @@ struct Camera {
 
 const FLAG_MASKED: u32 = 2u;
 const FLAG_ADDITIVE: u32 = 8u;
+// A placed ghost (not a preview): drawn among the frame's sprites, blended as a translucent ghost (fs_sprite).
+const FLAG_GHOST_PLACED: u32 = 32u;
 
 fn corner(i: u32) -> vec2<f32> {
     var c = array<vec2<f32>, 6>(
@@ -131,14 +133,38 @@ fn display_tint(rgb: vec3<f32>) -> vec3<f32> {
     return srgb_decode(min(rgb / m, vec3<f32>(1.0))) * m;
 }
 
-// The frame's sprites, premultiplied: an additive sprite has alpha 0, so the blend adds it. The tint's
-// hue is corrected first (`display_tint`).
+// The terrain's sprites, premultiplied: an additive sprite has alpha 0, so the blend adds it. The tint's
+// hue is corrected first (`display_tint`). Drawn through the sRGB view, so the blend is in linear light.
 @fragment
-fn fs_sprite(in: Out) -> @location(0) vec4<f32> {
+fn fs_terrain(in: Out) -> @location(0) vec4<f32> {
     let texel = masked_texel(in);
     let t = vec4<f32>(texel.rgb * display_tint(in.tint.rgb), texel.a * in.tint.a);
     let a = select(t.a, 0.0, (in.flags & FLAG_ADDITIVE) != 0u);
     return vec4<f32>(t.rgb * t.a, a);
+}
+
+// The placed ghost's colour, in display values: the game's ghost tint (the tint as written) times
+// LIFT + GAIN * s, with s halfway between the picture's grey luminance and its own colour (both in display
+// values). Measured on 2026-12-24 from the game's ghosts beside real ones, over dark, white and grass ground:
+// the game's ghosts are 0.63 opaque, so the tint's alpha is used as it is (see building.rs).
+const PLACED_GHOST_LIFT: vec3<f32> = vec3<f32>(-0.02, 0.26, 0.26);
+const PLACED_GHOST_GAIN: vec3<f32> = vec3<f32>(0.55, 1.17, 1.11);
+
+// The frame's sprites, premultiplied in display values: the colour is the texel encoded back from the linear
+// value the sampler gave, times the tint as written (not clamped: smoke and the too-far tint go over 1). An
+// additive sprite has alpha 0, so the blend adds it. A placed ghost (FLAG_GHOST_PLACED) takes its own colour.
+@fragment
+fn fs_sprite(in: Out) -> @location(0) vec4<f32> {
+    let texel = masked_texel(in);
+    if ((in.flags & FLAG_GHOST_PLACED) != 0u) {
+        let d = srgb_encode(texel.rgb);
+        let s = mix(vec3<f32>(dot(d, vec3<f32>(0.2126, 0.7152, 0.0722))), d, 0.5);
+        let c = clamp(in.tint.rgb * (PLACED_GHOST_LIFT + PLACED_GHOST_GAIN * s), vec3<f32>(0.0), vec3<f32>(1.0));
+        let a = texel.a * in.tint.a;
+        return vec4<f32>(c * a, a);
+    }
+    let a = texel.a * in.tint.a;
+    return vec4<f32>(srgb_encode(texel.rgb) * in.tint.rgb * a, select(a, 0.0, (in.flags & FLAG_ADDITIVE) != 0u));
 }
 
 // Shadows go into the shadow buffer as coverage only (max-blended, so overlaps don't add up); the

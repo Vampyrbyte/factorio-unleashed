@@ -158,6 +158,11 @@ impl Joints {
         self.ghost_ends.contains(&(next[0].floor() as i64, next[1].floor() as i64))
     }
 
+    /// Whether any ghost has a pipe connection in the view, so a real pipe may need to draw a cover to it.
+    pub fn has_ghost_ends(&self) -> bool {
+        !self.ghost_ends.is_empty()
+    }
+
     /// Adds an entity, or a ghost by the prototype it stands for (`ghost`), with its joined sides. `protos` are
     /// the world's entity prototypes; an entity whose prototype is unknown is left out. `states` are the
     /// bridge's entity states by unit: a real gate in state 2 (fully open) counts as open.

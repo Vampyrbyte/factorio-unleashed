@@ -15,7 +15,7 @@ use unleashed_assets::{
     Visualisation, WorkingGraphics, resource_stage,
 };
 use unleashed_render::{
-    AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_UNDER,
+    AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_PLACED,
     SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
 };
 
@@ -164,8 +164,8 @@ fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
     (mid, (vx * vx + vy * vy).sqrt() as f32, vx.atan2(-vy) as f32)
 }
 
-/// Sort key for one sprite: pass (ground, shadows, placed ghosts, objects, ghost previews, lights), render
-/// layer, row, column, and the layer's place in its entity.
+/// Sort key for one sprite: pass (ground, shadows, supply areas, objects, display previews, ghost previews,
+/// lights), render layer, row, column, and the layer's place in its entity.
 pub type SortKey = (u8, RenderLayer, i64, i64, u16);
 
 /// A pipe connection's picture to draw (see `fluid_layers`): its layers, the tile it leads to, whether it goes
@@ -209,32 +209,29 @@ fn window_background(piece: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// The sort key's pass for shadows: between the ground (0) and the placed ghosts, and drawn into the
+/// The sort key's pass for shadows: between the ground (0) and the objects, and drawn into the
 /// renderer's shadow buffer.
 const SHADOW_PASS: u8 = 1;
 
-/// The sort key's pass for pole supply areas: after the shadows and before the placed ghosts, blended
+/// The sort key's pass for pole supply areas: after the shadows and before the objects, blended
 /// in display values (see `SPRITE_AREA`).
 const AREA_PASS: u8 = 2;
 
-/// The sort key's pass for placed ghosts: after the supply areas and before the objects, so the objects
-/// and the player cover them. Drawn into the renderer's ghost buffer and laid over the frame once.
-const PLACED_GHOST_PASS: u8 = 3;
-
-/// The sort key's pass for objects (and the boxes and marks drawn with them).
-const OBJECT_PASS: u8 = 4;
+/// The sort key's pass for objects (and the boxes and marks drawn with them, and the placed ghosts, which
+/// sort among them by row and column).
+const OBJECT_PASS: u8 = 3;
 
 /// The sort key's pass for display previews (the out-of-reach preview): after the objects and before
 /// the ghost previews, blended in display values (see `SPRITE_DISPLAY`).
-const DISPLAY_PASS: u8 = 5;
+const DISPLAY_PASS: u8 = 4;
 
 /// The sort key's pass for ghost previews (build previews): after the display previews and before the
 /// lights, drawn into the renderer's ghost buffer and laid over the frame once.
-const GHOST_PASS: u8 = 6;
+const GHOST_PASS: u8 = 5;
 
 /// The sort key's pass for lights: after everything else, and drawn into the renderer's light
 /// buffer (night only).
-const LIGHT_PASS: u8 = 7;
+const LIGHT_PASS: u8 = 6;
 
 /// How opaque a supply area is: measured in the game's window (2026-12-10, a display-value blend of the
 /// radius picture over the ground fits all three channels at 0.27-0.28). The data has no value for it.
@@ -673,7 +670,7 @@ impl Graphics {
     }
 
     /// Draws one entity into `out`. Ghosts and build previews (`tint`, `layer`) are turned into
-    /// tinted pictures on their layer (see `tint_placed`), and a `ghost` goes into a ghost pass
+    /// tinted pictures on their layer (see `tint_placed`), and a `ghost` is blended as a ghost
     /// (see `ghost_placed`). False when nothing could be drawn yet.
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
         let start = out.len();
@@ -1309,16 +1306,13 @@ impl Graphics {
             // A cover (or a picture the game draws under its machine) takes the row of the tile it sits on, so it
             // is drawn behind or in front of the machine by its row. Pipes to ground keep the entity's row.
             let row = if behind && !ground { (next[1] * 256.0).round() as i64 } else { e.y };
+            // A cover to a ghost to the south or east sorts just before that ghost's row, so the ghost shows
+            // through it (the ghost's sprites sort by row, then column, as a real entity's do).
+            let row = if under_ghost && !ground { row - 1 } else { row };
             for layer in picture.iter() {
                 let centre = (next[0] + layer.shift[0] as f64, next[1] + layer.shift[1] as f64);
-                // A cover to a ghost to the south or east goes just before the placed ghosts, so the ghost shows
-                // through it. Its shadow keeps its own pass.
                 let shadow = layer.kind == LayerKind::Shadow;
-                let key = if under_ghost && !shadow {
-                    (PLACED_GHOST_PASS, RenderLayer::Decals, row, e.x, k)
-                } else {
-                    (pass(shadow), layer.render_layer.unwrap_or(render_layer), row, e.x, k)
-                };
+                let key = (pass(shadow), layer.render_layer.unwrap_or(render_layer), row, e.x, k);
                 k += 1;
                 drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
             }
@@ -1797,10 +1791,11 @@ pub fn display_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize) {
     out.truncate(kept);
 }
 
-/// As `tint_placed`, and the kept sprites are ghosts: each gets `SPRITE_GHOST` and a ghost pass, so
-/// they are drawn into the ghost buffer and laid over the frame once (translucent, no darker overlaps).
-/// A build preview (`preview`) goes after the objects, as its ghost pass says. A placed ghost goes
-/// before them, with `SPRITE_GHOST_UNDER`, so the objects and the player cover it.
+/// As `tint_placed`, and the kept sprites are ghosts. A build preview (`preview`) gets `SPRITE_GHOST` and
+/// a ghost pass, so it is drawn into the ghost buffer and laid over the frame once (translucent, no darker
+/// overlaps), after the objects. A placed ghost keeps its pass, layer and row, so it is drawn among the
+/// objects, and gets `SPRITE_GHOST_PLACED`; its column is one less, so on a real entity's spot it sorts just
+/// before that entity, and the entity and the player cover it.
 pub fn ghost_placed(
     out: &mut Vec<(SortKey, SpriteInstance)>,
     start: usize,
@@ -1814,8 +1809,8 @@ pub fn ghost_placed(
             key.0 = GHOST_PASS;
             sprite.flags |= SPRITE_GHOST;
         } else {
-            key.0 = PLACED_GHOST_PASS;
-            sprite.flags |= SPRITE_GHOST | SPRITE_GHOST_UNDER;
+            key.3 -= 1;
+            sprite.flags |= SPRITE_GHOST_PLACED;
         }
     }
 }
@@ -2772,7 +2767,7 @@ mod tests {
     }
 
     #[test]
-    fn ghost_placed_drops_shadows_and_puts_the_rest_in_the_ghost_pass() {
+    fn ghost_placed_drops_shadows_and_keeps_the_rest_on_its_pass_with_the_flag() {
         let plain = sprite_at(0, 0, [1.0; 4]);
         let mut out = vec![plain, sprite_at(1, SPRITE_SHADOW, [1.0; 4]), sprite_at(2, 0, [0.5, 1.0, 1.0, 1.0])];
         ghost_placed(&mut out, 1, [1.0, 0.4, 0.4, 0.5], None, false);
@@ -2781,9 +2776,10 @@ mod tests {
         assert_eq!(out[0].0, plain.0);
         assert_eq!(out[0].1.flags, 0);
         assert_eq!(out[0].1.tint, [1.0; 4]);
-        // The kept sprite: a placed ghost before the objects, its tint multiplied.
-        assert_eq!(out[1].0, (PLACED_GHOST_PASS, RenderLayer::Object, 0, 2, 0));
-        assert_eq!(out[1].1.flags, SPRITE_GHOST | SPRITE_GHOST_UNDER);
+        // The kept sprite: a placed ghost, on its own pass and layer and row, one column before its entity,
+        // its tint multiplied, and not a preview.
+        assert_eq!(out[1].0, (0, RenderLayer::Object, 0, 1, 0));
+        assert_eq!(out[1].1.flags, SPRITE_GHOST_PLACED);
         assert_eq!(out[1].1.tint, [0.5, 0.4, 0.4, 0.5]);
     }
 
@@ -2799,32 +2795,21 @@ mod tests {
     }
 
     #[test]
-    fn passes_sort_ground_shadows_placed_ghosts_objects_display_ghost_previews_then_lights() {
-        const { assert!(SHADOW_PASS < AREA_PASS && AREA_PASS < PLACED_GHOST_PASS) };
-        const {
-            assert!(
-                PLACED_GHOST_PASS < OBJECT_PASS
-                    && OBJECT_PASS < DISPLAY_PASS
-                    && DISPLAY_PASS < GHOST_PASS
-                    && GHOST_PASS < LIGHT_PASS
-            )
-        };
+    fn passes_sort_ground_shadows_areas_objects_display_ghost_previews_then_lights() {
+        const { assert!(SHADOW_PASS < AREA_PASS && AREA_PASS < OBJECT_PASS) };
+        const { assert!(OBJECT_PASS < DISPLAY_PASS && DISPLAY_PASS < GHOST_PASS && GHOST_PASS < LIGHT_PASS) };
         let mut keys: Vec<SortKey> = vec![
             (LIGHT_PASS, RenderLayer::Object, 0, 0, 0),
             (GHOST_PASS, RenderLayer::Object, 0, 0, 0),
             (DISPLAY_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 0),
             (OBJECT_PASS, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, 0),
-            (PLACED_GHOST_PASS, RenderLayer::Object, 0, 0, 0),
             (AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 0),
             (SHADOW_PASS, RenderLayer::Object, 0, 0, 0),
             (0, RenderLayer::Object, 0, 0, 0),
         ];
         keys.sort();
         let passes: Vec<u8> = keys.iter().map(|k| k.0).collect();
-        assert_eq!(
-            passes,
-            [0, SHADOW_PASS, AREA_PASS, PLACED_GHOST_PASS, OBJECT_PASS, DISPLAY_PASS, GHOST_PASS, LIGHT_PASS]
-        );
+        assert_eq!(passes, [0, SHADOW_PASS, AREA_PASS, OBJECT_PASS, DISPLAY_PASS, GHOST_PASS, LIGHT_PASS]);
     }
 
     #[test]
@@ -3081,8 +3066,9 @@ mod tests {
         let tint = [0.5, 1.0, 0.5, 0.6];
         assert!(g.place(&inserter_placed(Some(tint), None, true), &mut out));
         out.sort_by_key(|(k, _)| *k);
-        let first_object = out.iter().position(|(k, _)| k.0 == OBJECT_PASS).expect("the entity");
-        let last_ghost = out.iter().rposition(|(_, s)| s.flags & SPRITE_GHOST_UNDER != 0).expect("the ghost");
+        let first_object =
+            out.iter().position(|(k, s)| k.0 == OBJECT_PASS && s.flags & SPRITE_GHOST_PLACED == 0).expect("the entity");
+        let last_ghost = out.iter().rposition(|(_, s)| s.flags & SPRITE_GHOST_PLACED != 0).expect("the ghost");
         assert!(last_ghost < first_object, "the ghost's sprites come before the entity's");
     }
 
@@ -3401,7 +3387,7 @@ mod tests {
     }
 
     #[test]
-    fn a_placed_ghost_draws_its_connections_tinted_in_the_ghost_pass() {
+    fn a_placed_ghost_draws_its_connections_tinted_as_a_placed_ghost() {
         let mut g = fluid_graphics();
         let tint = [0.5, 1.0, 0.5, 0.6];
         let open = [[0, 256]];
@@ -3418,42 +3404,88 @@ mod tests {
             assert_eq!(sprites.len(), want, "{what}");
             for s in &sprites {
                 assert_eq!(s.tint, tint, "{what}: tinted as the ghost is");
-                assert_ne!(s.flags & SPRITE_GHOST, 0, "{what}: a ghost sprite");
+                assert_ne!(s.flags & SPRITE_GHOST_PLACED, 0, "{what}: a placed ghost sprite");
+                assert_eq!(s.flags & SPRITE_GHOST, 0, "{what}: not a preview");
             }
             for (key, _) in out.iter().filter(|(key, _)| key.4 >= 400) {
-                assert_eq!(key.0, PLACED_GHOST_PASS, "{what}: drawn in the placed ghost pass");
+                assert_ne!(key.0, GHOST_PASS, "{what}: not in the ghost buffer's pass");
             }
         }
     }
 
     #[test]
-    fn a_real_cover_to_a_ghost_to_the_south_is_drawn_just_before_the_placed_ghosts() {
+    fn a_placed_ghost_sorts_among_the_real_entities_by_row_then_column() {
+        let mut g = fluid_graphics();
+        let tint = [0.5, 1.0, 0.5, 0.6];
+        // The keys of a pump at tile (3, y), a real one or a placed ghost.
+        let mut keys = |y: i64, ghost: bool| {
+            let tint = ghost.then_some(tint);
+            let e = Placed {
+                x: 3 * 256 + 128,
+                y: y * 256 + 128,
+                ghost,
+                layer: None,
+                ..fluid_placed("pump", Fluid::None, tint)
+            };
+            let mut out = Vec::new();
+            assert!(g.place(&e, &mut out));
+            out.iter().map(|(k, _)| *k).collect::<Vec<SortKey>>()
+        };
+        let north = keys(2, false);
+        let ghost = keys(3, true);
+        let same = keys(3, false);
+        let south = keys(4, false);
+        let max = |v: &[SortKey]| *v.iter().max().expect("a sprite");
+        let min = |v: &[SortKey]| *v.iter().min().expect("a sprite");
+        assert!(max(&north) < min(&ghost), "a real one a tile north comes first");
+        assert!(max(&ghost) < min(&same), "a ghost sorts before a real one on its own spot");
+        assert!(max(&ghost) < min(&south), "a ghost comes before a real one a tile south");
+    }
+
+    #[test]
+    fn a_real_cover_to_a_ghost_to_the_south_sorts_just_before_the_placed_ghost() {
         let mut g = fluid_graphics();
         let south = [[0, 256]];
-        // A real pipe joined to a ghost: its picture and its cover, the cover in the placed ghost pass.
+        // A real pipe joined to a ghost one tile south of it: its picture and its cover.
         let joined = Fluid::World { joined: &south, open: &[], mirror: false };
         let real = Placed { ghost_ends: &south, ..fluid_placed("stub", joined, None) };
         let mut out = Vec::new();
         assert!(g.place(&real, &mut out));
         assert_eq!(fluid_sprites(&out).len(), 2, "the picture and the cover");
-        let covers: Vec<&(SortKey, SpriteInstance)> =
-            out.iter().filter(|(key, _)| key.0 == PLACED_GHOST_PASS).collect();
-        assert_eq!(covers.len(), 1, "only the cover is in the placed ghost pass");
-        let (cover_key, cover) = covers[0];
-        assert_eq!(cover_key.1, RenderLayer::Decals);
-        assert_eq!(cover.flags & SPRITE_GHOST, 0, "a real cover, not a ghost sprite");
-        // The placed ghost's own sprites all sort after that cover.
+        // The cover is the connection's last sprite: the entity's own picture, its pipe's picture, then the cover.
+        let cover = out.iter().filter(|(key, _)| key.4 >= 400).map(|(key, _)| *key).next_back().expect("the cover");
+        // The placed ghost, one tile further south, with its connection open to the real pipe.
         let tint = [0.5, 1.0, 0.5, 0.6];
         let open = Fluid::World { joined: &[], open: &south, mirror: false };
         let mut ghost_out = Vec::new();
-        let ghost = Placed { ghost: true, layer: None, ..fluid_placed("stub", open, Some(tint)) };
+        let ghost = Placed { ghost: true, layer: None, y: 4 * 256 + 128, ..fluid_placed("stub", open, Some(tint)) };
         assert!(g.place(&ghost, &mut ghost_out));
         let first_ghost = ghost_out.iter().map(|(key, _)| *key).min().expect("the ghost's sprites");
-        assert!(*cover_key < first_ghost, "the cover sorts before the placed ghost");
+        assert!(cover < first_ghost, "the real cover sorts before the placed ghost's sprites");
         // Joined alone, with no ghost to meet, the cover is not drawn.
         let alone = fluid_placed("stub", Fluid::World { joined: &south, open: &[], mirror: false }, None);
         let mut out = Vec::new();
         assert!(g.place(&alone, &mut out));
         assert_eq!(fluid_sprites(&out).len(), 1, "the picture only");
+    }
+
+    #[test]
+    fn a_real_cover_to_a_ghost_to_the_north_sorts_after_it() {
+        let mut g = fluid_graphics();
+        let north = [[0, -256]];
+        // A real pipe facing north (dir16 8), joined to a ghost one tile north of it.
+        let joined = Fluid::World { joined: &north, open: &[], mirror: false };
+        let real = Placed { ghost_ends: &north, dir16: 8, ..fluid_placed("stub", joined, None) };
+        let mut out = Vec::new();
+        assert!(g.place(&real, &mut out));
+        assert_eq!(fluid_sprites(&out).len(), 2, "the picture and the cover");
+        let cover = out.iter().filter(|(key, _)| key.4 >= 400).map(|(key, _)| *key).next_back().expect("the cover");
+        let tint = [0.5, 1.0, 0.5, 0.6];
+        let open = Fluid::World { joined: &[], open: &north, mirror: false };
+        let mut ghost_out = Vec::new();
+        let ghost = Placed { ghost: true, layer: None, y: 2 * 256 + 128, ..fluid_placed("stub", open, Some(tint)) };
+        assert!(g.place(&ghost, &mut ghost_out));
+        let last_ghost = ghost_out.iter().map(|(key, _)| *key).max().expect("the ghost's sprites");
+        assert!(last_ghost < cover, "the cover sorts after the placed ghost");
     }
 }
