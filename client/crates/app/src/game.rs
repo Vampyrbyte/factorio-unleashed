@@ -2355,8 +2355,10 @@ fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
 /// what grows or lies on the map, nor for a ghost. A fast transfer drag passes over those.
 fn holds_items(world: &World, t: &Target) -> bool {
     highlight::find_hovered(world, t).is_some_and(|(e, proto)| {
-        let natural = ["resource", "tree", "simple-entity", "cliff", "fish"].contains(&proto.kind.as_str());
-        e.ghost.is_none() && !natural
+        // (A dead character's corpse does hold items: its type is `character-corpse`.)
+        let without =
+            ["resource", "tree", "plant", "simple-entity", "cliff", "fish", "corpse", "rail-remnants", "tile-ghost"];
+        e.ghost.is_none() && !without.contains(&proto.kind.as_str())
     })
 }
 
