@@ -148,7 +148,11 @@ Out of scope: clearing the smoke on a change of surface; the smoke constants.
 
 Acceptance (`smoke.rs` tests):
 - Tests that read `p.age` use `p.age(tick)`, those that read `p.pos` / `p.height` use `p.place(p.age(tick) as f64)`.
-- `the_puff_cap_holds_with_a_huge_frequency`: `len() <= MAX_PUFFS` and `> MAX_PUFFS / 2`.
+- `the_puff_cap_holds_with_a_huge_frequency`: one first call, `advance_to(1000, ..)`; `len() <= MAX_PUFFS` and `> MAX_PUFFS / 2`.
+- `a_capped_emitter_does_not_burst_when_there_is_room` goes: nothing is owed any more, so nothing can burst.
+- The two tests that call `step` and their helper: `rising(vz, slowdown, born)` makes a `Puff` with `at: [0.0; 2]`, `height: 0.0`,
+  `share: 0.0` and that `born`. The spacing test pushes the old puff (`born` 0), then the young one (`born` 12), both with `vel: [0.0, -0.02]`,
+  and sets `smoke.tick = Some(24)`; the rise test has `born` 0 and `smoke.tick = Some(300)`. Their bounds stay.
 - `a_removed_emitter_loses_its_owed_puffs` becomes `a_removed_emitter_is_forgotten` on `seen`; `clear_forgets_..` checks `seen`.
 - `an_emitter_that_comes_back_has_at_most_a_full_plume` becomes `.._has_a_full_plume`: 70 to 100.
 - Every other existing test keeps its assertions and numbers.
@@ -156,7 +160,8 @@ Acceptance (`smoke.rs` tests):
   - `risen(1.0, 5.0)` is 5, `risen(0.5, 3.0)` is 1.75 and `risen(0.0, 3.0)` is 1 (within 1e-9).
   - A plume doesn't depend on when it came into view: one `Smoke` first given the emitter (rate 0.3125, deviations set) at tick 1000, another
     at 1007, both then called on every tick to 1300: at 1300 their `drawn(.., 0.5)`, sorted by position, are equal.
-  - A one-tick dropout (the emitter missing from the list at one `advance_to`) leaves the same puffs as no dropout.
+  - A one-tick dropout (the emitter missing from the list at one `advance_to`) leaves the same puffs as no dropout,
+    compared after the next `advance_to`, with the emitter back.
   - 400 emitters of rate 1.0 (over the cap: 85 puffs each on average) at a first `advance_to(1000, ..)`: at most `MAX_PUFFS` puffs, and every emitter
     has at least 15. The same after `advance_to` on every tick to 1200.
   - Emitters leaving make room: 400 such emitters at tick 1000, 400 with other ids at 1001: each of the new ones has at least 15.
