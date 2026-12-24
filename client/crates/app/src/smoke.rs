@@ -151,6 +151,8 @@ pub struct DrawnPuff {
 pub struct Smoke {
     /// The wind, tiles per tick (east, south): what moves smoke `affected_by_wind` (see `set_wind`).
     wind: [f64; 2],
+    /// Whether the bridge has sent the wind (see `follow_wind`).
+    wind_known: bool,
     puffs: Vec<Puff>,
     /// The emitters given last time that have a look (on or off).
     seen: HashSet<u64>,
@@ -315,6 +317,18 @@ impl Smoke {
     pub fn set_wind(&mut self, speed: f64, orientation: f64) {
         let a = orientation * std::f64::consts::TAU;
         self.wind = [speed * a.sin(), -speed * a.cos()];
+    }
+
+    /// Takes the bridge's wind (speed and orientation, as `set_wind`), or none while it hasn't come:
+    /// still air. Puffs keep the drift of the tick they were puffed out on, so when the wind comes the
+    /// ones made before it are forgotten, and `advance_to` fills every plume in again with the wind.
+    pub fn follow_wind(&mut self, wind: Option<(f64, f64)>) {
+        if wind.is_some() && !self.wind_known {
+            self.clear();
+        }
+        self.wind_known = wind.is_some();
+        let (speed, orientation) = wind.unwrap_or((0.0, 0.0));
+        self.set_wind(speed, orientation);
     }
 
     /// Forgets every puff and every emitter seen. The next `advance_to` starts afresh.
@@ -686,6 +700,34 @@ mod tests {
         // North: y goes negative.
         smoke.set_wind(0.01, 0.0);
         assert!(smoke.wind[0].abs() < 1e-12 && (smoke.wind[1] + 0.01).abs() < 1e-12, "{:?}", smoke.wind);
+    }
+
+    #[test]
+    fn a_plume_filled_in_before_the_wind_came_is_filled_in_again_with_it() {
+        let looks = looks();
+        let e = [emitter(1, 1.0)];
+        let drawn = |smoke: &Smoke| {
+            let mut out = Vec::new();
+            smoke.puffs(1.0, &looks, &mut out);
+            out.iter().map(|p| p.pos).collect::<Vec<_>>()
+        };
+        let wind = Some((0.02, 0.25));
+        let mut known = Smoke::default();
+        known.follow_wind(wind);
+        known.advance_to(1001, &e, &looks);
+
+        let mut late = Smoke::default();
+        late.follow_wind(None);
+        late.advance_to(1000, &e, &looks);
+        assert!(late.len() > 1, "a plume in still air");
+        late.follow_wind(wind);
+        late.advance_to(1001, &e, &looks);
+        assert_eq!(drawn(&late), drawn(&known), "as if the wind had been known all along");
+
+        // Later changes of the wind leave the puffs in the air alone.
+        let before = late.len();
+        late.follow_wind(Some((0.03, 0.5)));
+        assert_eq!(late.len(), before);
     }
 
     #[test]
