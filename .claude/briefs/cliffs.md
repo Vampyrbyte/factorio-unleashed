@@ -152,13 +152,13 @@ it along the face by its step's projection on the face (0.148 tiles a tick becom
 **Steps:**
 1. `TurnedBox::overlaps`: the two conditions along the box's own axes compare with `1.0 / 256.0` less on their right side (a contact on the game's 1/256 grid isn't an
    overlap). With `turn` 0 it still agrees with the tests there are.
-2. `trait Ground` gets `fn slope(&self, r: &Rect) -> Option<f64> { None }` (a default method): the `turn` of a turned box that `r` overlaps, None when it overlaps none or only
+2. `trait Ground` gets `fn slope(&self, _r: &Rect) -> Option<f64> { None }` (a default method): the `turn` of a turned box that `r` overlaps, None when it overlaps none or only
    upright ones (`turn` 0). `NearGround` implements it from its cliffs (the first that fits).
 3. `step`: when the straight step and both single-axis tries are refused, and `g.slope` of the box at the straight step's target gives `turn`: with `c = cos(turn * TAU)`,
    `s = sin(turn * TAU)`, for each `u` of `[c, s]` and `[-s, c]`: `d = v . u`; the try is `pos + d * u`, snapped, if `|d| > 1e-6`. The larger `|d|` first, `[c, s]` first when
    they are equal (within 1e-9). The first that isn't blocked is taken, else the character stays. The doc comment says so.
 
-**Tests** (`walk.rs`, a ground with one `TurnedBox { centre: [0.75, 1.25], half: [0.70710678, 1.76776695], turn: 0.125 }`, speed 0.15, speed modifier 1, collision box half
+**Tests** (`walk.rs`, a ground with one `TurnedBox { centre: [0.75, 1.25], half: [FRAC_1_SQRT_2, 1.76776695], turn: 0.125 }`, speed 0.15, speed modifier 1, collision box half
 0.2; the game's own steps):
 - `dir` 4 from `[-0.78515625, 1.3203125]` gives `[-0.7109375, 1.24609375]`, then `[-0.63671875, 1.171875]`.
 - `dir` 0 from `[1.02734375, 2.390625]` gives `[1.1015625, 2.31640625]`, then `[1.17578125, 2.2421875]`.
@@ -191,13 +191,16 @@ Measured 2026-12-24 with a cliff explosive on the middle of a line of seven: the
 `script.register_on_object_destroyed` (cliffs have no unit number). The two beside it stay, on the same spot, with a new `cliff_orientation` (`west-to-none`, `none-to-east`) and the
 same `graphics_variation`; nothing is raised for them.
 
-**Files:** `mod/scripts/world_chunk.lua`, `mod/scripts/tracker.lua`, `docs/PROTOCOL.md`, `tests/world/12_u2d_variants_wind.py`, and `tests/fake_factorio.lua` only if it needs it.
+**Files:** `mod/scripts/world_chunk.lua`, `mod/scripts/tracker.lua`, `docs/PROTOCOL.md`, `tests/world/12_u2d_variants_wind.py`, `tests/fake_factorio.lua` (add
+`cliff_orientation = "harness"` to `make_entity`'s `writable` table).
 
 **Steps:**
 1. `world_chunk.lua`: whenever a cliff's record is made (`natural_record` and `record_of`), it is registered as `stock_ghost` does, kept in `storage.f3d.cliffs[reg]` with the same
    fields (`u` 0, `p`, `x`, `y`, `s`). The game gives an entity the same number each time, so a chunk sent again adds nothing.
-2. `tracker.on_object_destroyed`: a number in `cliffs` is taken out and sends the same `del` as a ghost's, if its spot is subscribed. Then every cliff within 6 tiles of the spot
-   (`find_entities_filtered`, type `cliff`) is sent as `upd` with `send_entity`. The ghosts' branch works as now.
+2. `tracker.on_object_destroyed`: a number in `storage.f3d.cliffs` (nil until the first cliff: guard it as `stock_ghosts` is) is taken out. With
+   `surface = game.get_surface(g.s)` (nothing more if nil) and `spot = { x = g.x / 256, y = g.y / 256 }`: `world.bump(surface.index, spot)`, subscribed or not; the same `del`
+   as a ghost's if the spot is subscribed; then for each of `surface.find_entities_filtered({ position = spot, radius = 6, type = "cliff" })`: `world.touched(e)`, and
+   `send_entity("upd", e)` if `watched(e)`. The ghosts' branch works as now; its early `return` must not skip the cliffs' branch.
 3. PROTOCOL.md, where `del` and `upd` are described: a destroyed cliff sends `del`, and `upd` for the cliffs near it, whose `co` may have changed.
 
 **Tests** (`12_u2d_variants_wind.py`): three cliffs in a line, 4 tiles apart, in a subscribed chunk that has been sent; the middle one is destroyed without a mod event, and the first's
