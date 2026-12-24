@@ -123,23 +123,33 @@ Ours takes the cover off, and as a pipe-to-ground's own picture ends at the tile
 
 **Goal:** a real pipe, pipe-to-ground or machine shows its cover where it is joined to a ghost, under a ghost to the south or east and over one to the north or west.
 
-**Files:** `client/crates/app/src/joints.rs`, `client/crates/app/src/game.rs`, `client/crates/app/src/graphics.rs`.
+**Files:** `client/crates/app/src/joints.rs`, `client/crates/app/src/game.rs`, `client/crates/app/src/graphics.rs`,
+`client/crates/render/src/lib.rs`.
 
 **Interfaces:**
 - `Joints` gets `ghost_ends: HashSet<(i64, i64)>`: the tiles where a ghost has a pipe connection of its own (normal ones, not underground), emptied by `clear`.
-  `pub fn add_ghost_end(&mut self, at: [f64; 2])` (tiles; stores the tile it is in) and `pub fn meets_ghost(&self, next: [f64; 2]) -> bool`.
+  `pub fn add_ghost_end(&mut self, at: [f64; 2])` (tiles; stores the tile it is in, as `(at[0].floor() as i64, at[1].floor() as i64)`; `meets_ghost` floors the same way) and `pub fn meets_ghost(&self, next: [f64; 2]) -> bool`.
 - `Placed` gets `pub ghost_ends: &'a [[i64; 2]]`: the joined connections that lead to a ghost, as offsets of the neighbouring tile from the entity (1/256 tiles, like `Fluid::World`'s).
   Empty for ghosts, previews and everything else.
 
 **Steps:**
-1. `game.rs`, where `self.joints` is filled each frame: for a ghost whose prototype has fluid boxes in the graphics database (`fluid.by_name`), `add_ghost_end` with the tile each of its
-   connections starts from: for each that isn't underground, the connection's own position turned as `fluid::placed` turns it (with `e.dir`, `e.mirror`), not the tile it leads to.
-2. `game.rs`, drawing a real entity: `ghost_ends` is, of its joined connections, those whose neighbouring tile `meets_ghost`. Joined connections are `e.fluid_joined`; for a
-   `pipe` or `infinity-pipe` they are the sides in `e.joined`, as offsets of 256 to the north, east, south and west. No list is made when `Joints::ghost_ends` is empty.
-3. `graphics.rs`, `fluid_layers`: a connection whose offset is in `e.ghost_ends` is drawn with its cover, whatever `Fluid::World` says of it; the result also says whether it is
-   such a cover and leads south or east. A plain pipe's `Fluid::World` has empty lists, so only these connections are drawn for it.
+1. `game.rs`, where `self.joints` is filled each frame: before that loop, `let db = self.graphics.as_ref().and_then(|g| g.db.as_ref());` (a different field from `self.joints`, so it
+   borrows fine). Inside it, for a ghost (`e.ghost.is_some()`), with `p` its prototype as there, and `db.and_then(|db| db.fluid.by_name.get(&p.name))`: for each connection `c`
+   that isn't `underground`, `self.joints.add_ghost_end(fluid::placed(c, [e.x as f64 / 256.0, e.y as f64 / 256.0], e.dir, e.mirror).0)`.
+2. `game.rs`: add `fn cover_ends(e: &Entity, kind: &str, joints: &Joints) -> Vec<[i64; 2]>`. A ghost (`e.ghost.is_some()`) gives an empty list. The joined offsets are, for `pipe` and
+   `infinity-pipe`, `[0, -256]`, `[256, 0]`, `[0, 256]`, `[-256, 0]` for each of the bits `N`, `E`, `S`, `W` set in `e.joined`, and `e.fluid_joined` for every other kind. It returns
+   those `o` with `joints.meets_ghost([(e.x + o[0]) as f64 / 256.0, (e.y + o[1]) as f64 / 256.0])`. `EntityLooks` gets `ghost_ends: &'a [[i64; 2]]` (`&[]` in
+   `EntityLooks::NONE`). The real-entity loop computes `let ghost_ends = cover_ends(e, kind, joints);` (kind from `w.entity_protos.get(&e.proto)`, `""` when unknown) before the
+   `draw` call and passes `&ghost_ends`. `draw` sets `Placed::ghost_ends: looks.ghost_ends`. The `Placed` literals without `..` elsewhere get `&[]` (`game.rs` decoratives and
+   `tinted`; `graphics.rs` `inserter_placed` and `fluid_placed`).
+3. `graphics.rs`, `fluid_layers`: in the `cover` match, right after the `None` arm, add `Some(_) if e.ghost_ends.contains(&offset) => true,` (before the `open` and `joined` arms). The
+   result gets a fourth field, `under_ghost: bool`, true only for a layer list that is a cover (`is_cover`), of a connection in `e.ghost_ends`, whose `d` is 4 or 8.
 4. `graphics.rs`, drawing them: such a cover (not its shadow) that leads south or east gets the pass `PLACED_GHOST_PASS` and `RenderLayer::Decals`, without ghost flags, so it is drawn just before the
    ghosts. All others keep their key.
+5. `render/src/lib.rs`, `encode`: sprites without ghost flags may now sit just before the placed ghosts (after the shadows and supply areas), and must be drawn; today nothing draws that range.
+   Add `fn before_ghosts(shadows: u32, areas: Option<(u32, u32)>, under: (u32, u32)) -> Range<u32>`: `let start = shadows.max(areas.map_or(0, |a| a.1)); start..under.0.max(start)`.
+   After the supply areas are drawn and before `draw_ghost_layer(.., "placed ghosts", ..)`, if that range isn't empty, draw it with `self.sprites.draw` in
+   `begin(&mut encoder, "before ghosts", &target, false, 1)`. The main "sprites" pass stays as it is. Say in `draw`'s doc comment that such sprites may come before the placed ghosts.
 
 **Out of scope:** a ghost's open cover over a real entity north or west of it (ghosts are drawn before all real entities); the ghosts' brightness; the bridge.
 
@@ -147,7 +157,8 @@ Ours takes the cover off, and as a pipe-to-ground's own picture ends at the tile
 - `joints.rs`: `meets_ghost` is true for any point in a tile added, false for the next tile and after `clear`.
 - `graphics.rs` (the `stub` of `fluid_graphics`, whose connection leads south): joined and in `ghost_ends`: the picture and the cover, the cover's key in `PLACED_GHOST_PASS` with no
   `SPRITE_GHOST` flag, sorting before a placed ghost's; joined alone: the picture only, as now.
-- `game.rs`: the offsets for a real pipe with a ghost pipe south (joined bit south): `[[0, 256]]`; with a real pipe there: none; for a real pipe-to-ground facing a ghost
+- `render`: `before_ghosts(3, None, (5, 9))` is `3..5`; `before_ghosts(3, Some((3, 4)), (5, 9))` is `4..5`; `before_ghosts(3, None, (0, 0))` is empty; `before_ghosts(5, None, (5, 9))` is empty.
+- `game.rs`: `cover_ends` (with `add_ghost_end`): the offsets for a real pipe with a ghost pipe south (joined bit south): `[[0, 256]]`; with a real pipe there: none; for a real pipe-to-ground facing a ghost
   pipe-to-ground (`fluid_joined` `[[0, 256]]`): `[[0, 256]]`; a ghost gives none.
 
 **Acceptance:** as HS1 to HS3. A tester then captures the pairs again.
