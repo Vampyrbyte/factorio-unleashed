@@ -1864,6 +1864,7 @@ local function place_entities(surface, cx, cy, list, missing)
       force = "player",
       raise_built = true,
       type = p.type,
+      cliff_orientation = p.way,
     }
     if p.amount ~= nil then
       args.amount = tonumber(p.amount)
@@ -1877,6 +1878,9 @@ local function place_entities(surface, cx, cy, list, missing)
     end)
     if not ok or not e then
       missing[#missing + 1] = (p.ghost == true and "place ghost " or "place ") .. tostring(p.name)
+    elseif tonumber(p.blast_after) then
+      storage.blasts = storage.blasts or {}
+      table.insert(storage.blasts, { tick = game.tick + tonumber(p.blast_after), surface = surface.index, position = e.position })
     end
   end
 end
@@ -1888,7 +1892,9 @@ end
 -- "clear" (a number R) clears the square of R tiles either side of the tile (X,Y) to grass, and "place"
 -- builds each entity at (X+DX, Y+DY), facing D (defines.direction: 0 north, 4 east, 8 south, 12 west,
 -- default 0); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead.
--- A, a number, sets the amount of a resource such as iron-ore ("amount":A in an entry).
+-- A, a number, sets the amount of a resource such as iron-ore ("amount":A in an entry), and "way" the piece of a
+-- cliff ("west-to-east"), whose spot must be on the cliffs' grid of 4 tiles. "blast_after":N throws a cliff explosive at
+-- the entry's spot N ticks later.
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   local player = game.get_player(1)
@@ -2034,6 +2040,21 @@ script.on_event(defines.events.on_udp_packet_received, function(event)
   reply(event.source_port, game.is_multiplayer() and 0 or nil, answer)
 end)
 
+-- Throws the cliff explosives that are due (a setup entry's "blast_after").
+local function throw_blasts()
+  for i = #storage.blasts, 1, -1 do
+    local b = storage.blasts[i]
+    if game.tick >= b.tick then
+      table.remove(storage.blasts, i)
+      local at = b.position
+      local surface = game.get_surface(b.surface)
+      if surface then
+        surface.create_entity { name = "cliff-explosives", position = { at.x, at.y + 1 }, target = at, speed = 0.3, force = "player" }
+      end
+    end
+  end
+end
+
 -- Without the bridge nobody reads the socket: read it here then.
 script.on_event(defines.events.on_tick, function()
   local ok, err = pcall(hands_tick)
@@ -2058,6 +2079,7 @@ script.on_event(defines.events.on_tick, function()
     if player then player.cursor_stack.clear() end
   end
   if storage.movers then tick_movers() end
+  if storage.blasts then throw_blasts() end
   if not script.active_mods["unleashed-bridge"] then
     pcall(helpers.recv_udp)
   end
