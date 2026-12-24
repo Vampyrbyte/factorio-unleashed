@@ -1895,6 +1895,18 @@ local function place_floor(surface, cx, cy, p, missing)
   end
 end
 
+-- Puts a place entry's "insert" items ([[NAME, COUNT], ...]) into the entity e, as a chest is filled. What doesn't
+-- fit (or can't go in) is added to `missing` as "insert NAME".
+local function insert_items(e, list, missing)
+  for _, it in ipairs(list or {}) do
+    local name, count = tostring(it[1]), tonumber(it[2]) or 1
+    local ok, got = pcall(function() return e.insert { name = name, count = count } end)
+    if not ok or got < count then
+      missing[#missing + 1] = "insert " .. name
+    end
+  end
+end
+
 -- Builds one entity entry of a setup's `place` list relative to the tile (cx, cy). An entry that doesn't
 -- build is added to `missing`. A ghost entry builds a ghost of the entity instead.
 local function place_entity(surface, cx, cy, p, missing)
@@ -1919,9 +1931,14 @@ local function place_entity(surface, cx, cy, p, missing)
   end)
   if not ok or not e then
     missing[#missing + 1] = (p.ghost == true and "place ghost " or "place ") .. tostring(p.name)
-  elseif tonumber(p.blast_after) then
-    storage.blasts = storage.blasts or {}
-    table.insert(storage.blasts, { tick = game.tick + tonumber(p.blast_after), surface = surface.index, position = e.position })
+  else
+    if p.ghost ~= true then
+      insert_items(e, p.insert, missing)
+    end
+    if tonumber(p.blast_after) then
+      storage.blasts = storage.blasts or {}
+      table.insert(storage.blasts, { tick = game.tick + tonumber(p.blast_after), surface = surface.index, position = e.position })
+    end
   end
 end
 
@@ -1965,6 +1982,9 @@ end
 -- "after":N lays it N ticks later instead.
 -- A `place` entry with "stack" (an item's name) and "dx", "dy" lays one of that item on the ground at (X+DX, Y+DY),
 -- as a dropped item lies; it has no "name".
+-- A `place` entity may have "insert": [[NAME, COUNT], ...], put into it after it is built (a chest's contents).
+-- Each item named in `items` is first taken out of the main inventory altogether, so the count it ends with is the
+-- setup's own, not what an earlier case left there.
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   storage.blasts = nil -- an earlier case's explosives that are still to come
@@ -1984,6 +2004,11 @@ local function play_setup(msg)
     clear_square(player.surface, cx, cy, math.floor(msg.clear))
   end
   place_entities(player.surface, cx, cy, msg.place, missing)
+  for _, it in ipairs(msg.items or {}) do
+    local name = tostring(it[1])
+    local had = inventory.get_item_count(name)
+    if had > 0 then inventory.remove { name = name, count = had } end
+  end
   for _, it in ipairs(msg.items or {}) do
     local name, count = tostring(it[1]), tonumber(it[2]) or 1
     local ok, got = pcall(function() return inventory.insert { name = name, count = count } end)
@@ -2007,10 +2032,31 @@ local function round256(v)
   return math.floor(v * 256 + 0.5) / 256
 end
 
+-- The items in all of an entity's inventories, as {NAME = COUNT} (quality is left out). An inventory that is
+-- nil is skipped. An entity whose inventories can't be read counts as empty.
+local function contents_of(e)
+  local contents = {}
+  local ok = pcall(function()
+    for i = 1, e.get_max_inventory_index() do
+      local inv = e.get_inventory(i)
+      if inv then
+        for _, it in ipairs(inv.get_contents()) do
+          contents[it.name] = (contents[it.name] or 0) + it.count
+        end
+      end
+    end
+  end)
+  if not ok then
+    return {}
+  end
+  return contents
+end
+
 -- {"t":"state","x":X,"y":Y,"r":R}: lists the player force's entities and ghosts within R tiles (default 10) of
 -- the tile (X,Y), counts the player's main inventory and names the item on the cursor. Each entity is
 -- {"name","type","ghost","dx","dy","dir"}, with dx and dy from the tile's centre. Undergrounds also get "io"
--- ("input" or "output"), and "mirror":true is given only for a mirrored entity. The reply is
+-- ("input" or "output"), and "mirror":true is given only for a mirrored entity. A real entity with items in its
+-- inventories has "contents", {NAME: COUNT} over all of them (left out when it has none). The reply is
 -- {"t":"state","entities","inventory","cursor"}: an empty cursor is "", and an empty list or inventory arrives as [].
 local function state(msg)
   local player = game.get_player(1)
@@ -2041,6 +2087,10 @@ local function state(msg)
       end
       local okm, mirrored = pcall(function() return e.mirroring end)
       if okm and mirrored == true then item.mirror = true end
+      if not ghost then
+        local contents = contents_of(e)
+        if next(contents) ~= nil then item.contents = contents end
+      end
       entities[#entities + 1] = item
     end
   end
