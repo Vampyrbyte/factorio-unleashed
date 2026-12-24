@@ -215,6 +215,29 @@ pub struct CharInfo {
     pub build: i64,
 }
 
+/// The character's guns (`guns`): one slot per gun slot, the selected one (1-based) and, in a vehicle,
+/// the vehicle's unit number.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Guns {
+    pub selected: u32,
+    pub slots: Vec<GunSlot>,
+    /// The vehicle's unit number when the guns are a vehicle's (`v`); None on foot.
+    pub vehicle: Option<u64>,
+}
+
+/// One gun slot: the gun's name and the ammo in its ammo slot ("" and 0 when empty).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GunSlot {
+    pub gun: String,
+    pub ammo: String,
+    /// The magazines in the ammo slot.
+    pub magazines: u32,
+    /// Rounds left in the magazine in use.
+    pub rounds: u32,
+    /// Rounds a full magazine holds.
+    pub magazine_size: u32,
+}
+
 /// A moving entity (`mv`): `[unit, proto, x, y, orientation?]`.
 #[derive(Debug, Clone)]
 pub struct Mover {
@@ -597,6 +620,8 @@ pub enum ServerMsg {
     Slots {
         main: Option<Vec<Option<(String, u32)>>>,
     },
+    /// `guns`: the character's guns and their ammo (a vehicle's, when it sits in one).
+    Guns(Guns),
     /// `msg`: a line the bridge has for the player (why a mine was refused...).
     Notice(String),
     /// `hist`: the bridge remembers an action (building, mining...) as `id`, for undo and redo (`Command::Undo`).
@@ -743,6 +768,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "u.wd" => wind(&v)?,
             "pwr" => pole_wires(&v)?,
             "hist" => ServerMsg::History { id: v.get("h").and_then(Value::as_u64).context("hist: no `h`")? as u32 },
+            "guns" => guns(&v),
             "msg" => ServerMsg::Notice(v.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
             _ => ServerMsg::Other(t.clone()),
         })
@@ -842,7 +868,26 @@ fn floor_items(l: &[Value]) -> Vec<FloorItem> {
         .collect()
 }
 
-/// The repair tool rows of `iuse`: `[item, "h", speed, durability]`, as the item names. Other rows are left out.
+/// `guns`: each row `[gun, ammo, magazines, rounds, magazine size]` (missing values 0 or ""), the selected
+/// slot (1 when absent) and the vehicle's unit number (`v`, when it has one).
+fn guns(v: &Value) -> ServerMsg {
+    let slots = array(v, "l")
+        .iter()
+        .map(|row| {
+            let a: &[Value] = row.as_array().map_or(&[], Vec::as_slice);
+            let text = |i: usize| a.get(i).and_then(Value::as_str).unwrap_or_default().to_owned();
+            let num = |i: usize| a.get(i).and_then(Value::as_u64).unwrap_or(0) as u32;
+            GunSlot { gun: text(0), ammo: text(1), magazines: num(2), rounds: num(3), magazine_size: num(4) }
+        })
+        .collect();
+    ServerMsg::Guns(Guns {
+        selected: v.get("sel").and_then(Value::as_u64).map_or(1, |s| s as u32),
+        slots,
+        vehicle: v.get("v").and_then(Value::as_u64),
+    })
+}
+
+/// The repair tool rows of `iuse`:`[item, "h", speed, durability]`, as the item names. Other rows are left out.
 fn repair_tools(l: &[Value]) -> Vec<String> {
     l.iter()
         .filter_map(|row| {
@@ -1250,6 +1295,37 @@ mod tests {
         let env = parse_line(r#"{"t":"u.ss","l":[7,3,8,1]}"#).unwrap();
         let ServerMsg::Statuses(s) = env.msg else { panic!("not statuses") };
         assert_eq!(s, [(7, 3), (8, 1)]);
+    }
+
+    #[test]
+    fn guns_come_per_slot_with_the_selected_one() {
+        let env = parse_line(
+            r#"{"t":"guns","sel":2,"l":[["submachine-gun","firearm-magazine",10,12,30],["","",0,0,0],["shotgun"]]}"#,
+        )
+        .unwrap();
+        let ServerMsg::Guns(g) = env.msg else { panic!("not guns") };
+        assert_eq!((g.selected, g.vehicle), (2, None));
+        assert_eq!(g.slots.len(), 3);
+        assert_eq!(
+            g.slots[0],
+            GunSlot {
+                gun: "submachine-gun".into(),
+                ammo: "firearm-magazine".into(),
+                magazines: 10,
+                rounds: 12,
+                magazine_size: 30
+            }
+        );
+        assert_eq!(g.slots[1], GunSlot::default());
+        // An older mod sends the first three values only.
+        assert_eq!(g.slots[2], GunSlot { gun: "shotgun".into(), ..GunSlot::default() });
+    }
+
+    #[test]
+    fn guns_in_a_vehicle_carry_its_unit_and_a_missing_selection_is_slot_one() {
+        let env = parse_line(r#"{"t":"guns","l":[["tank-cannon","",0,0,0]],"v":77}"#).unwrap();
+        let ServerMsg::Guns(g) = env.msg else { panic!("not guns") };
+        assert_eq!((g.selected, g.vehicle), (1, Some(77)));
     }
 
     #[test]

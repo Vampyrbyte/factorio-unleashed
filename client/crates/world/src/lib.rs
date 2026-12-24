@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
     CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, FloorItem,
-    GroundItem, NamedProtos, PickedUp, ServerMsg, Sky, States,
+    GroundItem, Guns, NamedProtos, PickedUp, ServerMsg, Sky, States,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -302,6 +302,8 @@ pub struct World {
     pub quickbar_page: u32,
     /// The main inventory's slots (`slots`), None for an empty one.
     pub main_slots: Vec<Option<(String, u32)>>,
+    /// The character's guns and their ammo (`guns`); None until the bridge sends them, and after a new session.
+    pub guns: Option<Guns>,
 }
 
 impl Default for World {
@@ -346,6 +348,7 @@ impl Default for World {
             quickbar: Vec::new(),
             quickbar_page: 1,
             main_slots: Vec::new(),
+            guns: None,
         }
     }
 }
@@ -368,6 +371,7 @@ impl World {
                 self.prototypes_ready = false;
                 self.wind = None;
                 self.char_info = None;
+                self.guns = None;
                 self.clear_world();
                 self.player = Some((w.u, [w.x as f64 / FIXED_ONE, w.y as f64 / FIXED_ONE]));
             }
@@ -486,6 +490,7 @@ impl World {
             }
             ServerMsg::Slots { main: Some(main) } => self.main_slots = main.clone(),
             ServerMsg::Slots { main: None } => {}
+            ServerMsg::Guns(g) => self.guns = Some(g.clone()),
             // The client doesn't take these in yet (the app does).
             ServerMsg::HandEvents(_)
             | ServerMsg::BeltSim(_)
@@ -1115,6 +1120,16 @@ mod tests {
         w.apply(None, &welcome_message());
         assert_eq!(w.char_info, None);
         assert_eq!(w.run_factor(), 1.0);
+    }
+
+    #[test]
+    fn guns_are_kept_until_a_new_session() {
+        let mut w = World::default();
+        let guns = Guns { selected: 1, slots: Vec::new(), vehicle: None };
+        w.apply(None, &ServerMsg::Guns(guns.clone()));
+        assert_eq!(w.guns, Some(guns));
+        w.apply(None, &welcome_message());
+        assert_eq!(w.guns, None);
     }
 
     #[test]

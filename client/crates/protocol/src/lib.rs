@@ -202,6 +202,27 @@ pub enum Command {
         y: i64,
         n: u32,
     },
+    /// Shoot with the character's gun (`shoot`): at the enemies near it (the game picks the target),
+    /// at the aim point `x`, `y` (tiles, sent as 1/256 tile), or stop (`mode` None). Repeat every ~150 ms
+    /// while held: the bridge stops after 0.5 s without one.
+    Shoot {
+        mode: Option<ShootMode>,
+        x: f64,
+        y: f64,
+    },
+    /// Use the character's gun slot `slot` (1-based, `gun`).
+    Gun {
+        slot: u32,
+    },
+}
+
+/// What a `shoot` command aims at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShootMode {
+    /// The enemies near the character (Space): the game picks the target.
+    Enemies,
+    /// The aim point (the shoot-selected control).
+    Aim,
 }
 
 pub struct Connection {
@@ -395,7 +416,9 @@ impl Session {
             | Command::MineFloor { .. }
             | Command::Repair { .. }
             | Command::Undo { .. }
-            | Command::Redo { .. }) => command_json(&c),
+            | Command::Redo { .. }
+            | Command::Shoot { .. }
+            | Command::Gun { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -616,6 +639,15 @@ fn command_json(c: &Command) -> Vec<Value> {
             m
         }
         Command::MineFloor { x, y, n } => json!({"t": "tile_mine", "x": x, "y": y, "n": n}),
+        Command::Shoot { mode, x, y } => {
+            let m = match mode {
+                Some(ShootMode::Enemies) => 0,
+                Some(ShootMode::Aim) => 1,
+                None => -1,
+            };
+            json!({"t": "shoot", "m": m, "x": fixed(*x), "y": fixed(*y)})
+        }
+        Command::Gun { slot } => json!({"t": "gun", "i": slot}),
         _ => return Vec::new(),
     };
     vec![m]
@@ -946,5 +978,18 @@ mod tests {
         assert_eq!(command_json(&Command::MineStop), [json!({"t": "mine_stop"})]);
         assert_eq!(command_json(&Command::Pickup), [json!({"t": "pickup"})]);
         assert_eq!(command_json(&Command::PickupStop), [json!({"t": "pickup_stop"})]);
+    }
+
+    #[test]
+    fn shoot_says_its_mode_and_aim_point_or_stops() {
+        let at = |mode| Command::Shoot { mode, x: -8.5, y: 0.25 };
+        assert_eq!(command_json(&at(Some(ShootMode::Enemies))), [json!({"t": "shoot", "m": 0, "x": -2176, "y": 64})]);
+        assert_eq!(command_json(&at(Some(ShootMode::Aim))), [json!({"t": "shoot", "m": 1, "x": -2176, "y": 64})]);
+        assert_eq!(command_json(&at(None)), [json!({"t": "shoot", "m": -1, "x": -2176, "y": 64})]);
+    }
+
+    #[test]
+    fn gun_says_its_slot() {
+        assert_eq!(command_json(&Command::Gun { slot: 2 }), [json!({"t": "gun", "i": 2})]);
     }
 }
