@@ -23,23 +23,13 @@
    "mae": 5.41,
    "over8": 28.65,
    "over32": 1.18,
-   "psnr": 29.82,
-   "tolerance": {
-    "mae": 1.0,
-    "over8": 1.5,
-    "over32": 1.5
-   },
-   "note": "belts animate and the client's frame isn't the game's yet: runs vary by about MAE 0.9, >32 by 1.9"
+   "psnr": 29.82
   },
   "entities": {
    "mae": 7.68,
    "over8": 41.23,
    "over32": 2.78,
-   "psnr": 26.48,
-   "tolerance": {
-    "over32": 1.0
-   },
-   "note": "has belts in view (see belts)"
+   "psnr": 26.48
   },
   "ghosts": {
    "mae": 9.68,
@@ -57,13 +47,7 @@
    "mae": 10.05,
    "over8": 48.69,
    "over32": 6.58,
-   "psnr": 23.97,
-   "tolerance": {
-    "mae": 1.0,
-    "over8": 1.5,
-    "over32": 1.5
-   },
-   "note": "belt items and inserter arms animate (see belts); two runs differed by MAE 0.19"
+   "psnr": 23.97
   },
   "machines": {
    "mae": 10.44,
