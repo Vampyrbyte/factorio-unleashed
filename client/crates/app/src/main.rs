@@ -626,6 +626,10 @@ impl App {
             c.fast = None;
         }
         // Letting go of a paste's input ends it, whatever the modifiers.
+        // Letting go of the drop key's input stops the held drops.
+        if !pressed && kb.held(Control::DropCursor, input) {
+            c.drop = None;
+        }
         if !pressed && kb.held(Control::PasteSettings, input) {
             c.paste = None;
         }
@@ -675,6 +679,7 @@ impl App {
             self.controls.pick = false;
             self.controls.fast = None;
             self.controls.paste = None;
+            self.controls.drop = None;
             self.controls.stop_building();
             self.sync_pan();
         }
@@ -697,6 +702,14 @@ impl App {
     /// one, else the hovered entity). Logs a line when the hand's item or its flip changes.
     fn hand_keys(&mut self, input: Input, mods: Mods) {
         let kb = &self.keybinds;
+        // The spot a drop would go, under the cursor, when the cursor is in the window.
+        let spot: Option<[f64; 2]> = match self.renderer.as_ref() {
+            Some(r) if self.cursor_inside => {
+                let (w, h) = r.size();
+                Some(self.camera.screen_to_world(self.cursor, DVec2::new(w as f64, h as f64)).into())
+            }
+            _ => None,
+        };
         let Some(game) = self.game.as_mut() else { return };
         let before = game.hand.clone();
         for n in 1..=10 {
@@ -738,16 +751,12 @@ impl App {
                 game.send(Command::Rotate { target: h.target, reverse });
             }
         }
-        // Drop: one item of the hand's stack on the spot under the cursor, when the cursor is in the window.
+        // Drop: one item of the hand's stack on the spot under the cursor. A held drop key goes on (`redraw`).
         // The hand's last item running out is seen when the bridge's next slots arrive (`hand_ran_out`).
-        if kb.pressed(Control::DropCursor, input, mods)
-            && self.cursor_inside
-            && let Some(r) = self.renderer.as_ref()
-        {
-            let (w, h) = r.size();
-            let at = self.camera.screen_to_world(self.cursor, DVec2::new(w as f64, h as f64));
-            if let Some(command) = game.drop_command(at.into()) {
-                game.send(command);
+        if kb.pressed(Control::DropCursor, input, mods) {
+            self.controls.drop = Some(Instant::now());
+            if let Some(at) = spot {
+                drop_one(game, at);
             }
         }
         // The count of the stack a fast transfer left is no longer known once the hand's item changed.
@@ -791,6 +800,8 @@ impl App {
 
         let (w, h) = renderer.size();
         let viewport = DVec2::new(w as f64, h as f64);
+        let spot: Option<[f64; 2]> =
+            self.cursor_inside.then(|| self.camera.screen_to_world(self.cursor, viewport).into());
         let free = self.opts.spectate || self.controls.map || self.game.is_none();
         self.follow = !free;
         // Edge scrolling only fullscreen: in a window, the cursor crosses the edges on its way
@@ -860,6 +871,12 @@ impl App {
                 }
                 build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                 fast_with_hand(game, &mut self.controls);
+                // A held drop key drops again every `DROP_EVERY`, on the spot under the cursor in this frame.
+                if self.controls.drop_due(now)
+                    && let Some(at) = spot
+                {
+                    drop_one(game, at);
+                }
                 paste_with_hand(game, &mut self.controls);
                 // The game stands the character while it mines.
                 let mining = self.controls.mine && game.world.player_state.mining.is_some();
@@ -874,6 +891,7 @@ impl App {
                 game.preview = None;
                 game.floor = None;
                 self.controls.floor_drag = None;
+                self.controls.drop = None;
                 self.controls.stop_building();
                 self.controls.floor_mine = None;
                 self.controls.fast = None;
@@ -1035,6 +1053,13 @@ fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
         return Some(if after.mirror { "hand: flipped" } else { "hand: unflipped" }.to_string());
     }
     None
+}
+
+/// Drops one item of the hand's stack on the spot `at` (tiles): the drop key's press, and each drop while it is held.
+fn drop_one(game: &mut Game, at: [f64; 2]) {
+    if let Some(command) = game.drop_command(at) {
+        game.send(command);
+    }
 }
 
 /// Sends a fast transfer drag's command for the entity under the cursor, when the drag is due there (see

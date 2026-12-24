@@ -142,6 +142,9 @@ pub fn walk_dir(up: bool, down: bool, left: bool, right: bool) -> Option<u8> {
     }
 }
 
+/// The time between two drops while the drop key is held: 10 ticks (measured in the game).
+pub const DROP_EVERY: Duration = Duration::from_micros(166_667);
+
 /// Held input, and what was last sent for it.
 #[derive(Default)]
 pub struct Controls {
@@ -178,6 +181,8 @@ pub struct Controls {
     pub floor_mine: Option<[i64; 2]>,
     /// The mine key takes up floors this frame, not ore: `due` sends no `Mine` then.
     pub floor_mining: bool,
+    /// When the held drop key last dropped (see `drop_due`).
+    pub drop: Option<Instant>,
     sent_walk: Option<(Option<u8>, Instant)>,
     sent_mine: Option<(Option<Target>, Instant)>,
     sent_pick: Option<Instant>,
@@ -202,7 +207,21 @@ impl Controls {
         self.paste = None;
         self.floor_mine = None;
         self.floor_mining = false;
+        self.drop = None;
         self.stop_building();
+    }
+
+    /// Whether a held drop is due at `now`. Then the next one is counted from when this one was due, so a late
+    /// frame doesn't slow the drops; a stall of more than two drops' time drops one, and counts on from `now`.
+    pub fn drop_due(&mut self, now: Instant) -> bool {
+        let Some(last) = self.drop else { return false };
+        if now.saturating_duration_since(last) < DROP_EVERY {
+            return false;
+        }
+        let due = last + DROP_EVERY;
+        let behind = now.saturating_duration_since(due);
+        self.drop = Some(if behind > DROP_EVERY * 2 { now } else { due });
+        true
     }
 
     /// Lets go of the build key: no build is held, and a drag's next build is due wherever it is.
@@ -316,6 +335,45 @@ mod tests {
         assert_eq!(fast_mode(&kb, right, ctrl), Some(true));
         assert_eq!(fast_mode(&kb, left(), Mods::default()), None);
         assert_eq!(fast_mode(&kb, right, Mods::default()), None);
+    }
+
+    #[test]
+    fn a_held_drop_is_due_every_ten_ticks() {
+        let t0 = Instant::now();
+        let us = |n: u64| t0 + Duration::from_micros(n);
+        let mut c = Controls { drop: Some(t0), ..Default::default() };
+        assert!(!c.drop_due(us(166_666)), "not before 10 ticks");
+        assert!(c.drop_due(us(166_667)), "once at 10 ticks");
+        assert!(!c.drop_due(us(166_668)), "the next is 10 ticks on");
+    }
+
+    #[test]
+    fn a_held_drop_gives_six_a_second_at_sixty_frames() {
+        let t0 = Instant::now();
+        let mut c = Controls { drop: Some(t0), ..Default::default() };
+        // The press dropped at t0; the frames after it, 60 a second.
+        let drops = (1..=60).filter(|&i| c.drop_due(t0 + Duration::from_micros(16_667 * i))).count();
+        assert_eq!(drops, 6);
+    }
+
+    #[test]
+    fn a_stall_drops_one_item_and_counts_on_from_it() {
+        let t0 = Instant::now();
+        let mut c = Controls { drop: Some(t0), ..Default::default() };
+        let late = t0 + Duration::from_secs(1);
+        assert!(c.drop_due(late));
+        assert!(!c.drop_due(late), "one drop for the stall");
+        assert!(!c.drop_due(late + Duration::from_micros(166_666)));
+        assert!(c.drop_due(late + Duration::from_micros(166_667)));
+    }
+
+    #[test]
+    fn release_all_stops_a_held_drop() {
+        let t0 = Instant::now();
+        let mut c = Controls { drop: Some(t0), ..Default::default() };
+        c.release_all();
+        assert!(!c.drop_due(t0 + Duration::from_secs(1)));
+        assert_eq!(c.drop, None);
     }
 
     #[test]
