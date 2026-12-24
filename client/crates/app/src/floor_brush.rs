@@ -19,6 +19,11 @@ pub fn origin(at: [f64; 2], n: u32) -> [i64; 2] {
     })
 }
 
+/// The same point as `centre`, in tiles: where a cursor gives the brush `origin` (see `origin`).
+pub fn centre_at(origin: [i64; 2], n: u32) -> [f64; 2] {
+    centre(origin, n).map(|v| v as f64 / 256.0)
+}
+
 /// The point to send for a brush with its north-west tile at `origin`: its centre, in 1/256 tile. For an
 /// odd size that is the middle tile's centre; for an even one, a tile corner.
 pub fn centre(origin: [i64; 2], n: u32) -> [i64; 2] {
@@ -65,14 +70,23 @@ pub fn path(last: [i64; 2], now: [i64; 2], n: u32) -> Vec<[i64; 2]> {
     (1..=k).map(|i| [0, 1].map(|a| last[a] + (d[a] * i).div_euclid(k))).collect()
 }
 
-/// The brushes a held build key lays at this frame. A press lays `now` whatever the tiles are. Held on, it
-/// lays along the drag from `last` (the brush laid before, None when the floor came into the hand while the
-/// key was down) while some tile of the brush is `buildable`, and nothing when there is no `last`.
-pub fn laid(last: Option<[i64; 2]>, now: [i64; 2], n: u32, pressed: bool, buildable: bool) -> Vec<[i64; 2]> {
+/// The brushes a held build key lays at this frame. Nothing when `laying` is false (ghost builds, or the
+/// inventory has none of the item). A press lays `now` whatever the tiles are. Held on, it lays each brush of
+/// the drag from `last` (the brush laid before; None when the floor came into the hand while the key was
+/// down, so nothing) for which `buildable` says some tile is buildable.
+pub fn laid(
+    last: Option<[i64; 2]>,
+    now: [i64; 2],
+    n: u32,
+    pressed: bool,
+    laying: bool,
+    mut buildable: impl FnMut([i64; 2]) -> bool,
+) -> Vec<[i64; 2]> {
     match (pressed, last) {
+        _ if !laying => Vec::new(),
         (true, _) => vec![now],
-        (false, Some(last)) if buildable => path(last, now, n),
-        _ => Vec::new(),
+        (false, Some(last)) => path(last, now, n).into_iter().filter(|&brush| buildable(brush)).collect(),
+        (false, None) => Vec::new(),
     }
 }
 
@@ -134,10 +148,10 @@ mod tests {
     fn the_centre_gives_back_the_origin() {
         for n in 1..=5 {
             for o in [[-40, 7], [0, -1], [12, 0]] {
-                let c = centre(o, n).map(|v| v as f64 / 256.0);
-                assert_eq!(origin(c, n), o, "n {n}, origin {o:?}");
+                assert_eq!(origin(centre_at(o, n), n), o, "n {n}, origin {o:?}");
             }
         }
+        assert_eq!(centre_at([-198, -283], 2), [-197.0, -282.0]);
     }
 
     #[test]
@@ -198,16 +212,26 @@ mod tests {
 
     #[test]
     fn a_press_lays_its_brush_whatever_the_tiles_are() {
-        assert_eq!(laid(None, [4, 5], 2, true, false), vec![[4, 5]]);
-        assert_eq!(laid(Some([0, 0]), [4, 5], 2, true, false), vec![[4, 5]]);
+        assert_eq!(laid(None, [4, 5], 2, true, true, |_| false), vec![[4, 5]]);
+        assert_eq!(laid(Some([0, 0]), [4, 5], 2, true, true, |_| false), vec![[4, 5]]);
     }
 
     #[test]
-    fn a_held_drag_lays_along_its_path_while_a_tile_is_buildable() {
-        assert_eq!(laid(Some([0, 0]), [2, 0], 2, false, true), vec![[1, 0], [2, 0]]);
-        assert!(laid(Some([0, 0]), [2, 0], 2, false, false).is_empty(), "no buildable tile: nothing");
-        assert!(laid(None, [2, 0], 2, false, true).is_empty(), "a floor that came in mid-hold: nothing");
-        assert!(laid(Some([2, 0]), [2, 0], 2, false, true).is_empty(), "no move: nothing");
+    fn a_held_drag_lays_only_the_brushes_with_a_buildable_tile() {
+        // The brushes of the drag are [1,0] to [4,0]; only those from x 3 have a buildable tile.
+        let buildable = |brush: [i64; 2]| brush[0] >= 3;
+        assert_eq!(laid(Some([0, 0]), [4, 0], 2, false, true, buildable), vec![[3, 0], [4, 0]]);
+        assert!(laid(Some([0, 0]), [4, 0], 2, false, true, |_| false).is_empty(), "none buildable: nothing");
+        assert_eq!(laid(Some([0, 0]), [2, 0], 2, false, true, |_| true), vec![[1, 0], [2, 0]]);
+        assert!(laid(None, [2, 0], 2, false, true, |_| true).is_empty(), "a floor that came in mid-hold: nothing");
+        assert!(laid(Some([2, 0]), [2, 0], 2, false, true, |_| true).is_empty(), "no move: nothing");
+    }
+
+    #[test]
+    fn nothing_is_laid_when_not_laying_even_on_a_press() {
+        // Ghost builds, or none of the item in the inventory: the drag still follows, but nothing is sent.
+        assert!(laid(None, [4, 5], 2, true, false, |_| true).is_empty());
+        assert!(laid(Some([0, 0]), [4, 0], 2, false, false, |_| true).is_empty());
     }
 
     #[test]

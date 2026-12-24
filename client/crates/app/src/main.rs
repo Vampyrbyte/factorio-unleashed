@@ -843,6 +843,10 @@ impl App {
                 game.preview =
                     if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
                 game.floor = if self.controls.map { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos)) };
+                if game.floor.is_none() {
+                    // No floor in the hand: the next floor's drag starts afresh.
+                    self.controls.floor_drag = None;
+                }
                 game.keep_fitted_dir();
                 turn_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                 // Building refills the hand from the inventory, so the count a fast transfer left is
@@ -852,7 +856,7 @@ impl App {
                 }
                 // A floor in the hand lays with the build key; it builds no entity, so `build_with_hand` gets no press.
                 if game.floor.is_some() {
-                    lay_with_hand(game, &mut self.controls);
+                    lay_with_hand(game, &mut self.controls, pose.map(|p| p.pos), self.modifiers.shift_key());
                 }
                 build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                 fast_with_hand(game, &mut self.controls);
@@ -869,6 +873,7 @@ impl App {
                 game.hovered = None;
                 game.preview = None;
                 game.floor = None;
+                self.controls.floor_drag = None;
                 self.controls.stop_building();
                 self.controls.floor_mine = None;
                 self.controls.fast = None;
@@ -1078,23 +1083,24 @@ fn set_exit(command: &mut Command, exit: bool) {
     }
 }
 
-/// Builds with the hand while a build key is held: at once for a press, else as a drag moves on to a
-/// spot it doesn't overlap, and only where the preview is buildable. Power poles are placed at their
-/// wire reach instead, not on every spot (see `pole_drag.rs`). Underground belts are placed in pairs
-/// at their max distance (see `underground_drag.rs`). A press is used up this frame, with or without
-/// a preview to build.
-/// A floor in the hand, laid with the build key (a normal build only: a ghost build sends nothing). The press
-/// is taken in any case. A press lays the brush; held on, the brush's drag lays along the way it moves (see
-/// `floor_brush::laid`).
-fn lay_with_hand(game: &mut Game, c: &mut Controls) {
+/// A floor in the hand, laid with the build key. The press is taken in any case. A press lays its brush
+/// whatever the tiles are; held on, the drag lays each brush it moves over that has a buildable tile (see
+/// `floor_brush::laid`). Nothing is sent for ghost builds (Shift, or a ghost mode) or when the inventory has
+/// none of the item, but the drag still follows the brush, so letting go of Shift doesn't fill a line.
+fn lay_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, shift: bool) {
     let pressed = std::mem::take(&mut c.build_pressed);
     let Some(floor) = game.floor.as_ref() else { return };
-    if c.build != Some(BuildMode::Normal) {
+    if c.build.is_none() {
         return;
     }
-    let buildable = floor.tiles.iter().any(|(_, v)| *v == FloorVerdict::Buildable);
+    let laying = !ghost_builds(c.build, shift);
     let slot = held_slot(&game.world.main_slots, &floor.item);
-    for brush in floor_brush::laid(c.floor_drag, floor.origin, floor.n, pressed, buildable) {
+    // Each brush's verdicts come from the preview's own code, at the brush's centre, as the cursor there would give.
+    let brushes = floor_brush::laid(c.floor_drag, floor.origin, floor.n, pressed, laying && slot.is_some(), |brush| {
+        game.floor_preview(floor_brush::centre_at(brush, floor.n), me)
+            .is_some_and(|p| p.tiles.iter().any(|(_, v)| *v == FloorVerdict::Buildable))
+    });
+    for brush in brushes {
         let [x, y] = floor_brush::centre(brush, floor.n);
         game.send(Command::LayFloor { item: floor.item.clone(), x, y, n: floor.n, turned: floor.turned, slot });
     }
@@ -1120,6 +1126,11 @@ fn mine_with_hand(game: &mut Game, c: &mut Controls) {
     c.floor_mine = Some(floor.origin);
 }
 
+/// Builds with the hand while a build key is held: at once for a press, else as a drag moves on to a
+/// spot it doesn't overlap, and only where the preview is buildable. Power poles are placed at their
+/// wire reach instead, not on every spot (see `pole_drag.rs`). Underground belts are placed in pairs
+/// at their max distance (see `underground_drag.rs`). A press is used up this frame, with or without
+/// a preview to build.
 fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     let pressed = std::mem::take(&mut c.build_pressed);
     let (Some(mode), Some(p)) = (c.build, game.preview.as_ref()) else {

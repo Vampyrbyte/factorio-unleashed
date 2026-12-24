@@ -1999,6 +1999,7 @@ end
 -- recipe). One that can't be set is added to `missing` as "recipe NAME".
 -- Each item named in `items` is first taken out of the main inventory altogether, so the count it ends with is the
 -- setup's own, not what an earlier case left there.
+-- It also calms the enemies within 150 tiles of the spot (calm_enemies), so no attack disturbs the case.
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   storage.blasts = nil -- an earlier case's explosives that are still to come
