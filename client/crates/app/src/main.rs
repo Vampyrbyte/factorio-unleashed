@@ -781,6 +781,9 @@ impl App {
             game.redo();
             self.controls.split_build_press();
         }
+        if kb.pressed(Control::NextWeapon, input, mods) {
+            game.next_weapon();
+        }
         // The count of the stack a fast transfer left is no longer known once the hand's item changed.
         if before.item != game.hand.item {
             game.forget_hand_left();

@@ -153,6 +153,9 @@ pub struct GraphicsDb {
     pub health_thresholds: [f32; 2],
     /// Electric poles' reach and which entities use electricity, see [`power::PowerDb`].
     pub power: power::PowerDb,
+    /// Each gun's `attack_parameters.movement_slow_down_factor` (0 to 1), by gun name. Guns without one are
+    /// not in it: the walk is not slowed for them.
+    pub gun_slow_down: HashMap<String, f32>,
     /// An entity's fluid box connections, by prototype name, see [`fluid::FluidDb`].
     pub fluid: fluid::FluidDb,
     /// The arrow that shows which way fluid flows (`utility-sprites`).
@@ -214,6 +217,17 @@ impl GraphicsDb {
         db.health_pips = HealthPips::from_dump(dump);
         db.health_thresholds = health_thresholds(dump);
         db.power = power::PowerDb::from_dump(dump);
+        if let Some(guns) = types.get("gun").and_then(Value::as_object) {
+            for (name, proto) in guns {
+                let factor = proto
+                    .get("attack_parameters")
+                    .and_then(|a| a.get("movement_slow_down_factor"))
+                    .and_then(Value::as_f64);
+                if let Some(factor) = factor {
+                    db.gun_slow_down.insert(name.clone(), factor as f32);
+                }
+            }
+        }
         db.fluid = fluid::FluidDb::from_dump(dump);
         db.fluid_arrow = cursor::utility_layer(dump, "fluid_indication_arrow");
         db.fluid_arrow_both = cursor::utility_layer(dump, "fluid_indication_arrow_both_ways");
@@ -399,6 +413,18 @@ mod tests {
         missing["utility-sprites"]["default"].as_object_mut().unwrap().remove("bar_gray_pip");
         assert!(HealthPips::from_dump(&missing).is_none());
         assert!(GraphicsDb::from_dump(&json!({})).health_pips.is_none());
+    }
+
+    #[test]
+    fn gun_slow_downs_are_read_from_the_attack_parameters() {
+        let dump = json!({"gun": {
+            "submachine-gun": {"attack_parameters": {"movement_slow_down_factor": 0.7}},
+            "shotgun": {"attack_parameters": {"type": "projectile"}}
+        }});
+        let db = GraphicsDb::from_dump(&dump);
+        assert_eq!(db.gun_slow_down.len(), 1, "a gun without a factor is not kept");
+        assert!((db.gun_slow_down["submachine-gun"] - 0.7).abs() < 1e-6);
+        assert!(GraphicsDb::from_dump(&json!({})).gun_slow_down.is_empty());
     }
 
     #[test]

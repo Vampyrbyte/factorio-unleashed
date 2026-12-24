@@ -10,7 +10,7 @@ use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints, ROLLING_STOC
 use unleashed_assets::collision::BoxTiles;
 use unleashed_assets::{BeltShape, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose};
 use unleashed_protocol::{
-    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, HeldStack, NetEvent, ServerMsg, Target,
+    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, GunSlot, Guns, HeldStack, NetEvent, ServerMsg, Target,
 };
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
@@ -241,6 +241,8 @@ pub struct Game {
     pub stop_at: Option<u64>,
     /// A message of a later tick than `stop_at` has been skipped, so the world is at `stop_at`.
     stopped: bool,
+    /// The gun slot last asked for with `gun` (see `next_weapon`), until the bridge's next `guns`.
+    gun_asked: Option<u32>,
 }
 
 /// Frames between two asks about the same pole spot (the answer changes when poles are built).
@@ -321,6 +323,7 @@ impl Game {
             spot_cache: None,
             stop_at: None,
             stopped: false,
+            gun_asked: None,
         })
     }
 
@@ -400,7 +403,16 @@ impl Game {
                             g.prepare(&w.mods);
                         }
                     }
+                    // The selected gun's name before a `guns` message, to log a change of gun.
+                    let gun_before =
+                        matches!(env.msg, ServerMsg::Guns(_)).then(|| selected_gun_name(self.world.guns.as_ref()));
                     self.world.apply(env.tick, &env.msg);
+                    if let Some(before) = gun_before {
+                        self.gun_asked = None;
+                        if selected_gun_name(self.world.guns.as_ref()) != before {
+                            log::info!("{}", gun_line(self.world.guns.as_ref()));
+                        }
+                    }
                     match &env.msg {
                         ServerMsg::Movers { part, parts, .. } if part == parts => {
                             let movers = self.world.movers.iter().map(|(u, m)| {
@@ -1177,6 +1189,18 @@ impl Game {
         self.hand.quickbar(n, self.world.quickbar_page, &self.world.quickbar);
     }
 
+    /// C: asks the bridge for the next gun slot after the selected one (round to the first) that has a gun
+    /// (`gun`). Nothing without `guns`, or when no other slot has a gun. Two quick presses go two on: the slot
+    /// asked for counts until the bridge's next `guns`.
+    pub fn next_weapon(&mut self) {
+        let Some(guns) = self.world.guns.as_ref() else { return };
+        let from = self.gun_asked.unwrap_or(guns.selected);
+        if let Some(slot) = next_gun(guns, from) {
+            self.gun_asked = Some(slot);
+            self.send(Command::Gun { slot });
+        }
+    }
+
     /// Q: clear-cursor with an item in the hand empties it; else pipette over a hovered entity takes
     /// its item (a ghost: the entity it stands for), facing as it does.
     /// Does nothing without build data.
@@ -1260,12 +1284,14 @@ impl Game {
         }
     }
 
-    /// The controlled character's walking speed and collision box, from the data dump.
+    /// The controlled character's walking speed and collision box, from the data dump. Slowed while it
+    /// shoots with the selected gun (see `gun_factor`).
     fn walker(&self) -> Option<Walker> {
         let db = self.graphics.as_ref()?.db.as_ref()?;
         let (_, ep) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
         let c = db.collision.characters.get(&ep.name)?;
-        Some(walker_of(c.running_speed, c.collision_box, self.world.run_factor()))
+        let gun = gun_factor(&db.gun_slow_down, self.world.guns.as_ref(), self.world.player_state.shooting);
+        Some(walker_of(c.running_speed, c.collision_box, self.world.run_factor() * gun))
     }
 
     /// Whether the controlled character may be drawn from the walk prediction (it also needs a walker).
@@ -2789,6 +2815,50 @@ fn walker_of(running_speed: f64, collision_box: BoxTiles, run_factor: f64) -> Wa
     Walker { speed: running_speed * run_factor, collision_box }
 }
 
+/// The gun slot `from` (1-based) switches to: the next slot after it, round to the first, whose gun isn't
+/// empty. None when no other slot has a gun.
+pub fn next_gun(guns: &Guns, from: u32) -> Option<u32> {
+    let n = u32::try_from(guns.slots.len()).ok().filter(|&n| n > 0)?;
+    let start = from.saturating_sub(1) % n;
+    (1..=n)
+        .map(|step| (start + step) % n)
+        .find(|&i| !guns.slots[i as usize].gun.is_empty())
+        .map(|i| i + 1)
+        .filter(|&slot| slot != from)
+}
+
+/// The selected gun slot (1-based), None without one.
+fn selected_slot(guns: &Guns) -> Option<&GunSlot> {
+    guns.slots.get((guns.selected as usize).checked_sub(1)?)
+}
+
+/// The selected gun's name, "" for an empty slot, None without `guns`.
+fn selected_gun_name(guns: Option<&Guns>) -> Option<String> {
+    guns.and_then(selected_slot).map(|s| s.gun.clone())
+}
+
+/// The log line for the selected gun: `gun: NAME (AMMO xN)`, `gun: NAME (no ammo)` or `gun: none`.
+fn gun_line(guns: Option<&Guns>) -> String {
+    match guns.and_then(selected_slot) {
+        Some(slot) if !slot.gun.is_empty() && !slot.ammo.is_empty() && slot.magazines > 0 => {
+            format!("gun: {} ({} x{})", slot.gun, slot.ammo, slot.magazines)
+        }
+        Some(slot) if !slot.gun.is_empty() => format!("gun: {} (no ammo)", slot.gun),
+        _ => "gun: none".to_string(),
+    }
+}
+
+/// The factor the walking speed is multiplied by while shooting: 1 minus the selected gun's
+/// `movement_slow_down_factor` (`slow_down`, 0 for a gun not in it). 1 when not shooting, without `guns` or
+/// with an empty slot.
+fn gun_factor(slow_down: &HashMap<String, f32>, guns: Option<&Guns>, shooting: bool) -> f64 {
+    if !shooting {
+        return 1.0;
+    }
+    let Some(slot) = guns.and_then(selected_slot) else { return 1.0 };
+    1.0 - f64::from(slow_down.get(&slot.gun).copied().unwrap_or(0.0))
+}
+
 /// The animation time movers are drawn at: `mover_period` ticks behind the clock when gliding.
 fn mover_time(ticks: f64, period: u32, glide: bool) -> f64 {
     if glide { ticks - period as f64 } else { ticks }
@@ -3155,6 +3225,58 @@ mod tests {
         let w = walker_of(0.15, [[-0.2, -0.2], [0.2, 0.2]], 1.3);
         assert!((w.speed - 0.195).abs() < 1e-12);
         assert_eq!(w.collision_box, [[-0.2, -0.2], [0.2, 0.2]]);
+    }
+
+    fn gun_slot(gun: &str, ammo: &str, magazines: u32) -> GunSlot {
+        GunSlot { gun: gun.into(), ammo: ammo.into(), magazines, rounds: 0, magazine_size: 0 }
+    }
+
+    fn guns_of(selected: u32, names: &[&str]) -> Guns {
+        let slots = names.iter().map(|g| gun_slot(g, if g.is_empty() { "" } else { "ammo" }, 1)).collect();
+        Guns { selected, slots, vehicle: None }
+    }
+
+    #[test]
+    fn next_gun_goes_to_the_next_slot_with_a_gun_and_wraps() {
+        let guns = guns_of(1, &["submachine-gun", "shotgun", "", "rocket-launcher"]);
+        assert_eq!(next_gun(&guns, 1), Some(2));
+        assert_eq!(next_gun(&guns, 2), Some(4), "the empty slot 3 is skipped");
+        assert_eq!(next_gun(&guns, 4), Some(1), "round to the first");
+        // Two quick presses: the slot asked for counts until `guns` comes.
+        assert_eq!(next_gun(&guns, 2), Some(4));
+    }
+
+    #[test]
+    fn next_gun_is_none_when_there_is_no_other_gun() {
+        assert_eq!(next_gun(&guns_of(1, &["shotgun"]), 1), None);
+        assert_eq!(next_gun(&guns_of(1, &["shotgun", ""]), 1), None);
+        assert_eq!(next_gun(&guns_of(1, &["", ""]), 1), None);
+        assert_eq!(next_gun(&guns_of(1, &[]), 1), None);
+    }
+
+    #[test]
+    fn the_gun_log_names_the_gun_with_its_ammo_or_says_none() {
+        assert_eq!(gun_line(Some(&guns_of(1, &["submachine-gun"]))), "gun: submachine-gun (ammo x1)");
+        let empty_ammo = Guns { selected: 1, slots: vec![gun_slot("shotgun", "", 0)], vehicle: None };
+        assert_eq!(gun_line(Some(&empty_ammo)), "gun: shotgun (no ammo)");
+        assert_eq!(gun_line(Some(&guns_of(2, &["shotgun", ""]))), "gun: none");
+        assert_eq!(gun_line(None), "gun: none");
+    }
+
+    #[test]
+    fn shooting_slows_the_walk_by_the_selected_guns_factor() {
+        let table: HashMap<String, f32> =
+            [("submachine-gun", 0.7), ("rocket-launcher", 0.8)].into_iter().map(|(g, f)| (g.to_string(), f)).collect();
+        let walk = |guns: &Guns, shooting| {
+            let f = gun_factor(&table, Some(guns), shooting);
+            walker_of(0.15, [[-0.2, -0.2], [0.2, 0.2]], f).speed
+        };
+        assert!((walk(&guns_of(1, &["submachine-gun"]), true) - 0.045).abs() < 1e-6);
+        assert!((walk(&guns_of(1, &["rocket-launcher"]), true) - 0.03).abs() < 1e-6);
+        assert!((walk(&guns_of(1, &["shotgun"]), true) - 0.15).abs() < 1e-6, "a gun with no factor");
+        assert!((walk(&guns_of(1, &["submachine-gun"]), false) - 0.15).abs() < 1e-6, "not shooting");
+        assert_eq!(gun_factor(&table, None, true), 1.0, "no guns");
+        assert_eq!(gun_factor(&table, Some(&guns_of(2, &["submachine-gun", ""])), true), 1.0, "an empty slot");
     }
 
     #[test]
