@@ -8,8 +8,8 @@ Starts the capture instance hidden in gamescope (as capture.py --nested does), w
 unleashed-capture mod, and paints the case file's scenes. Then, for each case (every case with `auto`, or
 the ones named):
   1. the game's player goes to the case's `at`, and its `setup` is built there, if the case has one;
-  2. the mod's `state` request reads what the player's force has within `r` tiles of `at`, and the
-     player's inventory and cursor (before);
+  2. the mod's `state` request reads what the player's and the enemy's forces have within `r` tiles of `at`, and
+     the player's inventory, cursor and selected gun (before);
   3. the client runs hidden, playing the case's `auto` script (`--input-script`), with the mouse
      positions in tiles from `at`;
   4. the state is read again (after), and the case is judged against its `expect`.
@@ -114,7 +114,8 @@ def entity_matches(want, got):
     an entity with no contents counts as {}. recipe (a name) is compared where the entry gives it, and null
     there means no recipe. marked (for deconstruction) is compared where the entry gives it, false when the
     reply has none. health (a fraction of full health) is compared where the entry gives it, within 0.02 or
-    the entry's health_within; a reply without one counts as 1.
+    the entry's health_within; a reply without one counts as 1. force (a force's name) is compared where the
+    entry gives it; a reply without one counts as "player".
     """
     if want["name"] != got.get("name"):
         return False
@@ -135,6 +136,8 @@ def entity_matches(want, got):
         tolerance = want.get("health_within", HEALTH_TOLERANCE)
         if abs(want["health"] - got.get("health", 1)) > tolerance:
             return False
+    if "force" in want and want["force"] != got.get("force", "player"):
+        return False
     return True
 
 
@@ -171,6 +174,8 @@ def describe(e):
         text += " marked" if e["marked"] else " not marked"
     if "health" in e:
         text += f" health {e['health']}"
+    if "force" in e:
+        text += f" force {e['force']}"
     return text
 
 
@@ -188,8 +193,9 @@ def judge(case, before, after, log_text):
         after_entities = without(after_entities, before_entities)
     missing, extra = match_entities(expect.get("entities", []), after_entities)
     reasons += [f"missing: {describe(w)}" for w in missing]
+    # exact is about the player's entities: the enemy's (which state also lists) are no extras.
     if expect.get("exact", True):
-        reasons += [f"extra: {describe(g)}" for g in extra]
+        reasons += [f"extra: {describe(g)}" for g in extra if g.get("force", "player") == "player"]
 
     # An empty table arrives as [], so these read as {} when empty.
     inv_before = before.get("inventory") or {}
@@ -203,6 +209,12 @@ def judge(case, before, after, log_text):
         got = after.get("cursor") or ""
         if got != expect["cursor"]:
             reasons.append(f"cursor: {got!r}, expected {expect['cursor']!r}")
+
+    # The character's selected gun by name after the script ("" when there is none).
+    if "gun" in expect:
+        got = after.get("gun") or ""
+        if got != expect["gun"]:
+            reasons.append(f"gun: {got!r}, expected {expect['gun']!r}")
 
     # Each floor spot: the tile name there after the script, in the order of the spots (the state's `floors`).
     got_floors = after.get("floors") or []
@@ -467,6 +479,26 @@ def self_test():
     # Without health in the entry, the entity's health is not looked at.
     assert judge({"expect": {"entities": [chest_want]}}, reply(), reply([damaged]), started) == []
     assert describe(damaged) == "steel-chest at 0.5,0.5 dir 0 health 0.4"
+    # force is compared where the entry gives it; a reply without one counts as player.
+    turret_want = {"name": "gun-turret", "dx": 0.5, "dy": 0.5}
+    turret = ent("gun-turret", 0.5, 0.5)
+    foe = dict(turret, force="enemy")
+    assert judge({"expect": {"entities": [dict(turret_want, force="enemy")]}}, reply(), reply([foe]), started) == []
+    assert judge({"expect": {"entities": [dict(turret_want, force="enemy")]}}, reply(), reply([turret]), started) != []
+    assert judge({"expect": {"entities": [dict(turret_want, force="player")]}}, reply(), reply([turret]), started) == []
+    assert judge({"expect": {"entities": [dict(turret_want, force="player")]}}, reply(), reply([foe]), started) != []
+    assert judge({"expect": {"entities": [turret_want]}}, reply(), reply([turret]), started) == []
+    assert describe(foe) == "gun-turret at 0.5,0.5 dir 0 force enemy"
+    # exact leaves out the enemy's entities; the player's are still extras.
+    assert judge({"expect": {"entities": []}}, reply(), reply([foe]), started) == []
+    assert judge({"expect": {"entities": []}}, reply(), reply([turret]), started) != []
+    # gun: the selected gun's name after the script; a reply without one is "".
+    armed = dict(reply(), gun="submachine-gun")
+    assert judge({"expect": {"gun": "submachine-gun"}}, reply(), armed, started) == []
+    assert judge({"expect": {"gun": "shotgun"}}, reply(), armed, started) == [
+        "gun: 'submachine-gun', expected 'shotgun'"]
+    assert judge({"expect": {"gun": "shotgun"}}, reply(), reply(), started) == ["gun: '', expected 'shotgun'"]
+    assert judge({"expect": {}}, reply(), armed, started) == []
     print("self-test passed")
 
 

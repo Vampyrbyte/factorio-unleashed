@@ -1488,6 +1488,15 @@ local function calm_enemies(surface, cx, cy)
   game.forces.player.set_cease_fire(game.forces.enemy, true)
 end
 
+-- For a setup with "fight": the cease-fires between the player and the enemy are off, and the player's bullet damage
+-- and gun speed are back to none (an earlier case may have researched them). Called after calm_enemies.
+local function fight_enemies()
+  game.forces.enemy.set_cease_fire(game.forces.player, false)
+  game.forces.player.set_cease_fire(game.forces.enemy, false)
+  game.forces.player.set_ammo_damage_modifier("bullet", 0)
+  game.forces.player.set_gun_speed_modifier("bullet", 0)
+end
+
 -- The force the biters are on. It leaves the player and the enemy alone, and they it.
 local function critters_force()
   local critters = game.forces["capture-critters"] or game.create_force("capture-critters")
@@ -1920,7 +1929,7 @@ local function place_entity(surface, cx, cy, p, missing)
     name = tostring(p.name),
     position = { cx + (tonumber(p.dx) or 0) + 0.5, cy + (tonumber(p.dy) or 0) + 0.5 },
     direction = tonumber(p.dir) or 0,
-    force = "player",
+    force = p.force == "enemy" and "enemy" or "player",
     raise_built = true,
     type = p.type,
     cliff_orientation = p.way,
@@ -1991,6 +2000,32 @@ local function place_entities(surface, cx, cy, list, missing)
   end
 end
 
+-- Sets the character's guns (a setup's "guns": [[GUN, AMMO, COUNT], ...]): its gun and ammo slots are emptied, then
+-- each entry fills the next slot with one GUN and COUNT of AMMO (set_stack), and slot 1 is selected. An entry that
+-- can't be set is added to `missing` as "gun NAME" or "ammo NAME". No character: "guns" is missing.
+local function set_guns(player, list, missing)
+  local character = player.character
+  local guns = character and character.get_inventory(defines.inventory.character_guns)
+  local ammo = character and character.get_inventory(defines.inventory.character_ammo)
+  if not guns or not ammo then
+    missing[#missing + 1] = "guns"
+    return
+  end
+  guns.clear()
+  ammo.clear()
+  for i, entry in ipairs(list) do
+    local gun, bullets = tostring(entry[1]), tostring(entry[2])
+    local count = math.floor(tonumber(entry[3]) or 1)
+    if not pcall(function() guns[i].set_stack { name = gun, count = 1 } end) then
+      missing[#missing + 1] = "gun " .. gun
+    end
+    if not pcall(function() ammo[i].set_stack { name = bullets, count = count } end) then
+      missing[#missing + 1] = "ammo " .. bullets
+    end
+  end
+  character.selected_gun_index = 1
+end
+
 -- {"t":"setup","research":true,"items":[[name, count], ...],"quickbar":[name or "", ...],
 --  "clear":R,"place":[{"name":N,"dx":DX,"dy":DY,"dir":D,"type":T,"ghost":G}, ...],"x":X,"y":Y}: gets player 1
 -- ready for a play case: every technology researched, the items in its character's main inventory, and
@@ -2015,6 +2050,9 @@ end
 -- Each item named in `items` is first taken out of the main inventory altogether, so the count it ends with is the
 -- setup's own, not what an earlier case left there.
 -- It also calms the enemies within 150 tiles of the spot (calm_enemies), so no attack disturbs the case.
+-- A `place` entity may have "force": "enemy", built for the enemy force instead of the player's.
+-- "guns": [[GUN, AMMO, COUNT], ...] sets the character's guns (see set_guns). "fight": true turns the cease-fires
+-- between the player and the enemy off after calm_enemies, and sets the player's bullet modifiers to 0 (fight_enemies).
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   storage.blasts = nil -- an earlier case's explosives that are still to come
@@ -2034,6 +2072,7 @@ local function play_setup(msg)
     clear_square(player.surface, cx, cy, math.floor(msg.clear))
   end
   calm_enemies(player.surface, cx, cy)
+  if msg.fight then fight_enemies() end
   place_entities(player.surface, cx, cy, msg.place, missing)
   for _, it in ipairs(msg.items or {}) do
     local name = tostring(it[1])
@@ -2054,6 +2093,9 @@ local function play_setup(msg)
         missing[#missing + 1] = "quickbar " .. name
       end
     end
+  end
+  if type(msg.guns) == "table" then
+    set_guns(player, msg.guns, missing)
   end
   return { t = "setup_done", id = msg.id, missing = missing }
 end
@@ -2095,6 +2137,8 @@ end
 -- (X + dx, Y + dy) for each, in the same order (left out when the message has no list). The reply is
 -- {"t":"state","entities","inventory","cursor"}, plus "floors" when asked: an empty cursor is "", and an empty
 -- list or inventory arrives as [].
+-- The entities are the player's and the enemy's. An entity of the enemy has "force":"enemy"; the player's have no
+-- "force" field. "gun" is the name of the character's selected gun, left out when there is none.
 local function state(msg)
   local player = game.get_player(1)
   if not player then
@@ -2104,7 +2148,7 @@ local function state(msg)
   local r = math.floor(tonumber(msg.r) or 10)
   local found = player.surface.find_entities_filtered {
     area = { { cx - r, cy - r }, { cx + r + 1, cy + r + 1 } },
-    force = "player",
+    force = { "player", "enemy" },
   }
   local entities = {}
   for _, e in pairs(found) do
@@ -2118,6 +2162,7 @@ local function state(msg)
         dy = round256(e.position.y - (cy + 0.5)),
         dir = e.direction,
       }
+      if e.force.name ~= "player" then item.force = e.force.name end
       if item.type == "underground-belt" then
         local ok, io_type = pcall(function() return e.belt_to_ground_type end)
         if ok and io_type then item.io = io_type end
@@ -2163,7 +2208,13 @@ local function state(msg)
       floors[i] = tile.name
     end
   end
-  return { t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors }
+  local gun
+  local character = player.character
+  local guns = character and character.get_inventory(defines.inventory.character_guns)
+  local index = character and character.selected_gun_index
+  local slot = guns and index and guns[index]
+  if slot and slot.valid_for_read then gun = slot.name end
+  return { t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun }
 end
 
 -- {"t":"save","id":N,"name":NAME} saves the game as saves/_autosave-NAME.zip in the write dir, so a run
