@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use glam::DVec2;
-use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints};
+use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints, ROLLING_STOCK};
 use unleashed_assets::collision::BoxTiles;
 use unleashed_assets::{BeltShape, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose};
 use unleashed_protocol::{
@@ -1896,11 +1896,12 @@ impl Game {
             let dir16 = ((pose.orientation * 16.0).round() as u32 % 16) as u8;
             draw(*proto, 0, x, y, dir16, None, None, None, &[], None, None, EntityLooks::NONE, *look, &mut self.boxes);
         }
-        // A damaged mover's bar: its drawn position and its prototype's selection box, unturned.
+        // A damaged mover's bar: its drawn position and its prototype's selection box, unturned (measured: a
+        // car's stays level whichever way it faces). Rolling stock's runs along it: not drawn yet.
         if !w.health.is_empty() {
             for (proto, unit, pose, _) in &mover_poses {
                 let (Some(&ratio), Some(p)) = (w.health.get(unit), w.entity_protos.get(proto)) else { continue };
-                if ratio >= 1.0 {
+                if ratio >= 1.0 || ROLLING_STOCK.contains(&p.kind.as_str()) {
                     continue;
                 }
                 let [sx1, _, sx2, sy2] = p.selection.map(f64::from);

@@ -259,6 +259,9 @@ def run_case(args, case, folder):
         reply = capture.request(args, dict(setup, t="setup", x=x, y=y), ("setup_done", "shot_error"))
         if reply["t"] == "shot_error":
             return outcome([f"error: setup failed: {reply.get('error')}"])
+        # A scene that isn't as the case says proves nothing.
+        if reply.get("missing"):
+            return outcome([f"error: setup missing: {', '.join(map(str, reply['missing']))}"])
     time.sleep(0.5)  # the bridge sends the new entities
 
     before = capture.request(args, state_request(case, x, y, r), ("state", "shot_error"))

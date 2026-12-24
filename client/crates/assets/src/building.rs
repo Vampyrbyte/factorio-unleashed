@@ -13,8 +13,9 @@ use crate::graphics::num;
 /// Item types the hand doesn't build with: rail planners (the rail planner is out of scope for now).
 const NOT_HAND_PLACED_ITEM_TYPES: [&str; 1] = ["rail-planner"];
 
-/// Entity types the hand doesn't build with: rolling stock, which the bridge builds its own way.
-const NOT_HAND_PLACED_ENTITY_TYPES: [&str; 5] =
+/// Rolling stock, by prototype type. The hand does not build it (the bridge builds it its own way), and its health
+/// bar runs along the car, unlike every other.
+pub const ROLLING_STOCK: [&str; 5] =
     ["locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon", "infinity-cargo-wagon"];
 
 /// A tile rule: the tiles under one area of a building's footprint must (or must not) be some kind.
@@ -190,7 +191,7 @@ impl BuildDb {
                 let Some(place) = proto.get("place_result").and_then(Value::as_str).filter(|p| !p.is_empty()) else {
                     continue;
                 };
-                if kinds.get(place).is_some_and(|t| NOT_HAND_PLACED_ENTITY_TYPES.contains(t)) {
+                if kinds.get(place).is_some_and(|t| ROLLING_STOCK.contains(t)) {
                     continue;
                 }
                 db.places.insert(name.clone(), place.to_string());

@@ -12,10 +12,11 @@ Measured 2026-12-24 in the hidden game (2.1), logging health and the pack's dura
 - `floor(health ratio * pips)` pips from the left are lit, the others are grey. 99 % of a chest is 3 of 4; 10 % is none.
 - All lit pips have one colour, by the ratio: 67 % green, 66 % yellow, 34 % yellow, 33 % red. These are the thresholds of `utility-constants.default.item_health_bar_colors` (0, 1/3, 2/3).
 - The pictures are `utility-sprites.default.health_bar_green_pip`, `health_bar_yellow_pip`, `health_bar_red_pip` and `bar_gray_pip`: 7 x 7 px each of one sheet, black border included, opaque.
+- Cars and biters: the same row, from the selection box never turned, whichever way they face. A wagon's or locomotive's runs along it (19 pips, upright on the left of one that faces north). At night the rows darken with the scene.
 - The character stands idle while it repairs: ten screenshots over a second show no swing of the tool. (`PROTOCOL.md` tells the client to swing it on `rp`; ours doesn't.)
 - The row is over the buildings (an inserter's row is seen over the furnace in front of it) and under a pole's top (a splitter's row goes behind the pole).
 
-**Not built:** the row the game shows for a moment after a building is whole again (`time_to_show_full_health_bar`), shields (`shield_bar_pip`), a ghost's bar, the character's own bar (step 4), and the pole's top over a bar behind it: ours draws poles with the other objects, so the bar is over them.
+**Not built:** the row the game shows for a moment after a building is whole again (`time_to_show_full_health_bar`), shields (`shield_bar_pip`), a ghost's bar, the character's own bar (step 4), rolling stock's bar (phase 5, with the trains), and the pole's top over a bar behind it: ours draws poles with the other objects, so the bar is over them.
 
 ## RP1: bridge, damage that isn't forgotten
 
