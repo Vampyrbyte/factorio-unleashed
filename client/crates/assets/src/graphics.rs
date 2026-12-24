@@ -287,8 +287,8 @@ pub struct EntityGraphics {
     /// Reactors and cliffs: how many of the layers in front of the entity's main picture are its lower layer (see
     /// `type_under_parts`, and `pictures_lower` for cliffs), which are drawn first. 0 for other types.
     pub lower_layers: usize,
-    /// Cliffs: the lower layers are drawn with the ground, under every shadow, since the cliff's own shadow
-    /// darkens them. False for other types.
+    /// Cliffs: the lower layers are drawn with the ground, under every shadow (the cliff's own shadow darkens
+    /// them) and under belts (a belt is drawn over them). False for other types.
     pub lower_on_ground: bool,
     /// Reactors: one patch per heat connection (`heat_buffer.connections`), drawn between the lower layer and
     /// the body. Empty when the prototype has no connection patches.

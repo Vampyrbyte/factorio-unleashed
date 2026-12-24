@@ -1005,10 +1005,14 @@ impl Graphics {
                 _ if layer.runtime_tint => std::array::from_fn(|k| layer.tint[k] * PLAYER_COLOUR[k]),
                 _ => layer.tint,
             };
-            // A cliff's lower layers are on the ground, under every shadow (the cliff's own shadow darkens them).
+            // A cliff's lower layers are on the ground, under every shadow (the cliff's own shadow darkens them)
+            // and under the belts (the game draws a belt over a cliff's rubble), so they use the floor layer.
             let on_ground = lower_on_ground && i < lower_layers && !shadow;
-            let layer_pass = if on_ground { 0 } else { pass(shadow) };
-            let key = (layer_pass, layer.render_layer.unwrap_or(render_layer), e.y, e.x, i as u16);
+            let key = if on_ground {
+                (0, RenderLayer::Floor, e.y, e.x, i as u16)
+            } else {
+                (pass(shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, i as u16)
+            };
             // Keyed by place; a mover's key is its unit instead, so it stays put as it moves (and can't
             // clash with a placed entity: `i64::MIN` is never a y).
             let last = match e.mover {
@@ -2456,6 +2460,28 @@ mod tests {
         assert_eq!(tints(&out), vec![lower, open, open, [1.0; 4]]);
         let out = place(&mut g, None);
         assert_eq!(tints(&out), vec![lower, [1.0; 4]]);
+    }
+
+    #[test]
+    fn a_cliffs_lower_picture_is_on_the_floor_layer_and_its_upper_one_is_an_object() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let dump = json!({"cliff": {"cliff": {
+            "type": "cliff", "name": "cliff", "selection_box": [[-2.0, -0.5], [2.0, 0.5]],
+            "orientations": {"west_to_east": {
+                "pictures": [leaf("upper.png")],
+                "pictures_lower": [leaf("lower.png")],
+            }},
+        }}});
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        g.db = Some(GraphicsDb::from_dump(&dump));
+        ready_leaves(&mut g, &dump);
+        let mut out = Vec::new();
+        let placed = Placed { piece: Some("west_to_east"), ..fluid_placed("cliff", Fluid::None, None) };
+        assert!(g.place(&placed, &mut out));
+        // The lower picture under everything (ground pass, floor layer, so belts draw over it); the upper one in
+        // the object pass, after.
+        let keys: Vec<(u8, RenderLayer, u16)> = out.iter().map(|(k, _)| (k.0, k.1, k.4)).collect();
+        assert_eq!(keys, vec![(0, RenderLayer::Floor, 0), (OBJECT_PASS, RenderLayer::Object, 1)]);
     }
 
     #[test]
