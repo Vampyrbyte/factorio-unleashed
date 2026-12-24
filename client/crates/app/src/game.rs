@@ -19,8 +19,8 @@ use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
 use crate::graphics::{
-    BoxKind, Fluid, Graphics, Placed, SortKey, WallExtras, WireEnds, display_placed, position_variation,
-    splitter_tiles, stack_offsets,
+    BodySort, BoxKind, Fluid, Graphics, Placed, SortKey, WallExtras, WireEnds, body_sort, display_placed,
+    position_variation, splitter_tiles, stack_offsets,
 };
 use crate::ground::{NearGround, blocking_ids};
 use crate::hand::{Hand, Pipette, Slot, count, held_slot};
@@ -1191,7 +1191,8 @@ impl Game {
                     {
                         let pos = [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE];
                         for c in boxes.conns.iter().filter(|c| !c.underground) {
-                            self.joints.add_ghost_end(fluid::placed(c, pos, e.dir, e.mirror).0);
+                            let sort = body_sort(db.and_then(|db| db.entities.get(&p.name)), BeltShape::Straight);
+                            self.joints.add_ghost_end(fluid::placed(c, pos, e.dir, e.mirror).0, sort);
                         }
                     }
                 }
@@ -2481,7 +2482,7 @@ struct EntityLooks<'a> {
     /// A reactor's joined heat connections (see `Entity::heat_joined`).
     heat_joined: u32,
     /// The joined pipe connections that lead to a ghost (see `cover_ends`).
-    ghost_ends: &'a [[i64; 2]],
+    ghost_ends: &'a [([i64; 2], BodySort)],
 }
 
 impl EntityLooks<'_> {
@@ -2500,7 +2501,7 @@ impl EntityLooks<'_> {
 /// The offsets (1/256 tiles, of the neighbouring tile) of a real entity's joined pipe connections that lead to
 /// a ghost. A real pipe's cover towards a ghost is drawn with the ghost (see `Placed::ghost_ends`). A pipe's
 /// joined sides are its `joined` bits; other kinds use the bridge's joined offsets. Ghosts have none.
-fn cover_ends(e: &Entity, kind: &str, joints: &Joints) -> Vec<[i64; 2]> {
+fn cover_ends(e: &Entity, kind: &str, joints: &Joints) -> Vec<([i64; 2], BodySort)> {
     if e.ghost.is_some() {
         return Vec::new();
     }
@@ -2515,7 +2516,10 @@ fn cover_ends(e: &Entity, kind: &str, joints: &Joints) -> Vec<[i64; 2]> {
     };
     offsets
         .into_iter()
-        .filter(|o| joints.meets_ghost([(e.x + o[0]) as f64 / FIXED_ONE, (e.y + o[1]) as f64 / FIXED_ONE]))
+        .filter_map(|o| {
+            let next = [(e.x + o[0]) as f64 / FIXED_ONE, (e.y + o[1]) as f64 / FIXED_ONE];
+            joints.meets_ghost(next).map(|sort| (o, sort))
+        })
         .collect()
 }
 
@@ -3411,27 +3415,25 @@ mod tests {
 
     #[test]
     fn a_real_pipes_cover_is_drawn_only_towards_a_ghost() {
-        // A ghost pipe on tile (0, 1), south of the real pipe on tile (0, 0).
+        // A ghost pipe on tile (0, 1), south of the real pipe on tile (0, 0), on the object pass.
+        let sort = (3, RenderLayer::Object);
         let mut joints = Joints::default();
-        joints.add_ghost_end([0.5, 1.5]);
+        joints.add_ghost_end([0.5, 1.5], sort);
         let pipe = Entity { joined: S, ..under_at(0, 0, 1, None, false) };
-        assert_eq!(cover_ends(&pipe, "pipe", &joints), vec![[0, 256]], "a cover towards the ghost");
+        assert_eq!(cover_ends(&pipe, "pipe", &joints), vec![([0, 256], sort)], "a cover towards the ghost");
         let beside = Entity { joined: E | S, ..pipe.clone() };
-        assert_eq!(cover_ends(&beside, "pipe", &joints), vec![[0, 256]], "only the side that meets the ghost");
-        assert_eq!(
-            cover_ends(&pipe, "pipe", &Joints::default()),
-            Vec::<[i64; 2]>::new(),
-            "a real pipe there: no cover"
-        );
+        assert_eq!(cover_ends(&beside, "pipe", &joints), vec![([0, 256], sort)], "only the side that meets the ghost");
+        assert!(cover_ends(&pipe, "pipe", &Joints::default()).is_empty(), "a real pipe there: no cover");
         let ghost = Entity { ghost: Some(1), ..pipe.clone() };
-        assert_eq!(cover_ends(&ghost, "pipe", &joints), Vec::<[i64; 2]>::new(), "a ghost has none");
+        assert!(cover_ends(&ghost, "pipe", &joints).is_empty(), "a ghost has none");
     }
 
     #[test]
     fn a_pipe_to_ground_with_a_ghost_to_the_south_has_its_cover_there() {
+        let sort = (0, RenderLayer::Floor);
         let mut joints = Joints::default();
-        joints.add_ghost_end([0.5, 1.5]);
+        joints.add_ghost_end([0.5, 1.5], sort);
         let ground = Entity { fluid_joined: vec![[0, 256]], ..under_at(0, 0, 1, None, false) };
-        assert_eq!(cover_ends(&ground, "pipe-to-ground", &joints), vec![[0, 256]]);
+        assert_eq!(cover_ends(&ground, "pipe-to-ground", &joints), vec![([0, 256], sort)]);
     }
 }

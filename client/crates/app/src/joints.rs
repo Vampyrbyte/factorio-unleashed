@@ -5,9 +5,11 @@
 //! by tile, for the questions that look at neighbours (pipe windows, a wall's filling). Pure functions,
 //! tested without a game.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use unleashed_world::{Entity, EntityProto};
+
+use crate::graphics::BodySort;
 
 /// North, as the bridge's side bit.
 pub const N: u8 = 1;
@@ -130,8 +132,9 @@ pub struct Joints {
     walls: HashMap<(i64, i64), u8>,
     /// Gates by tile: whether each is fully open.
     gates: HashMap<(i64, i64), bool>,
-    /// The tiles where a ghost has a pipe connection of its own. A real pipe joined to one draws its cover.
-    ghost_ends: HashSet<(i64, i64)>,
+    /// The tiles where a ghost has a pipe connection of its own, with its body's sort key (pass and layer). A real
+    /// pipe joined to one draws its cover, sorted with the ghost.
+    ghost_ends: HashMap<(i64, i64), BodySort>,
 }
 
 /// The tile a 1/256-tile position is in.
@@ -148,14 +151,14 @@ impl Joints {
         self.ghost_ends.clear();
     }
 
-    /// Notes that a ghost has a pipe connection in the tile `at` (tiles).
-    pub fn add_ghost_end(&mut self, at: [f64; 2]) {
-        self.ghost_ends.insert((at[0].floor() as i64, at[1].floor() as i64));
+    /// Notes that a ghost whose body sorts as `sort` has a pipe connection in the tile `at` (tiles).
+    pub fn add_ghost_end(&mut self, at: [f64; 2], sort: BodySort) {
+        self.ghost_ends.insert((at[0].floor() as i64, at[1].floor() as i64), sort);
     }
 
-    /// Whether a ghost with a pipe connection stands in the tile `next` (tiles).
-    pub fn meets_ghost(&self, next: [f64; 2]) -> bool {
-        self.ghost_ends.contains(&(next[0].floor() as i64, next[1].floor() as i64))
+    /// The sort key of the ghost with a pipe connection in the tile `next` (tiles), if there is one.
+    pub fn meets_ghost(&self, next: [f64; 2]) -> Option<BodySort> {
+        self.ghost_ends.get(&(next[0].floor() as i64, next[1].floor() as i64)).copied()
     }
 
     /// Whether any ghost has a pipe connection in the view, so a real pipe may need to draw a cover to it.
@@ -503,13 +506,15 @@ mod tests {
 
     #[test]
     fn a_ghost_end_is_met_in_its_whole_tile_only() {
+        use unleashed_assets::RenderLayer;
         let mut joints = Joints::default();
-        joints.add_ghost_end([5.2, 3.9]);
-        assert!(joints.meets_ghost([5.0, 3.0]), "the tile's corner");
-        assert!(joints.meets_ghost([5.99, 3.01]), "the tile's other corner");
-        assert!(!joints.meets_ghost([6.0, 3.0]), "the next tile");
-        assert!(!joints.meets_ghost([5.5, 2.99]), "the tile above");
+        let sort = (0, RenderLayer::Floor);
+        joints.add_ghost_end([5.2, 3.9], sort);
+        assert_eq!(joints.meets_ghost([5.0, 3.0]), Some(sort), "the tile's corner");
+        assert_eq!(joints.meets_ghost([5.99, 3.01]), Some(sort), "the tile's other corner");
+        assert_eq!(joints.meets_ghost([6.0, 3.0]), None, "the next tile");
+        assert_eq!(joints.meets_ghost([5.5, 2.99]), None, "the tile above");
         joints.clear();
-        assert!(!joints.meets_ghost([5.5, 3.5]), "forgotten by clear");
+        assert_eq!(joints.meets_ghost([5.5, 3.5]), None, "forgotten by clear");
     }
 }
