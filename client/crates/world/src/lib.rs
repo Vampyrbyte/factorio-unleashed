@@ -230,8 +230,8 @@ pub struct World {
     pub statuses: HashMap<u64, u8>,
     /// The modules in each machine's slots by unit number (`u.md`: item ids, 0 an empty slot).
     pub modules: HashMap<u64, Vec<u32>>,
-    /// The wind as `(speed in tiles per tick, orientation in turns)` (`u.wd`). Kept when the
-    /// surface changes; cleared on a new session.
+    /// The wind as `(speed in tiles per tick, orientation in turns)` (`u.wd`). Cleared when the
+    /// surface changes and on a new session; the bridge sends it again after either.
     pub wind: Option<(f32, f32)>,
     /// The controlled character's state (`me`), beyond its position.
     pub player_state: PlayerState,
@@ -309,6 +309,7 @@ impl World {
             }
             ServerMsg::Surface(s) => {
                 self.surface = Some(s.surface.clone());
+                self.wind = None;
                 self.clear_world();
                 if let Some((u, _)) = self.player {
                     self.player = Some((u, [s.x as f64 / FIXED_ONE, s.y as f64 / FIXED_ONE]));
@@ -810,7 +811,7 @@ mod tests {
     }
 
     #[test]
-    fn wind_is_kept_across_a_surface_change_and_cleared_by_welcome() {
+    fn wind_is_cleared_by_a_surface_change_and_by_welcome() {
         let mut w = World::default();
         w.apply(None, &ServerMsg::Wind { speed: 0.02, orientation: 0.25 });
         assert_eq!(w.wind, Some((0.02, 0.25)));
@@ -818,6 +819,8 @@ mod tests {
             None,
             &ServerMsg::Surface(serde_json::from_value(json!({"surface": "nauvis", "si": 1, "x": 0, "y": 0})).unwrap()),
         );
+        assert_eq!(w.wind, None, "the old surface's wind goes with it");
+        w.apply(None, &ServerMsg::Wind { speed: 0.02, orientation: 0.25 });
         assert_eq!(w.wind, Some((0.02, 0.25)));
         w.apply(None, &welcome_message());
         assert_eq!(w.wind, None);

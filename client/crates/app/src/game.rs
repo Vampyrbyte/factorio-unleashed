@@ -372,6 +372,8 @@ impl Game {
                             self.tracks.clear();
                             self.predicted.clear();
                             self.walk.clear();
+                            // Smoke and wind belong to the old surface.
+                            self.smoke.clear();
                             // New prototypes (and ids) may come with the new session.
                             self.blocking_for = 0;
                         }
@@ -382,7 +384,6 @@ impl Game {
                             self.belt_sim = Default::default();
                             self.hands = Default::default();
                             self.arm_specs.clear();
-                            self.smoke.clear();
                             self.particles = Default::default();
                             self.particle_tick = None;
                             self.foot_frames.clear();
