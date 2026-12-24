@@ -102,6 +102,26 @@ fn is_straight(sides: u8) -> bool {
     matches!(sides & ALL, NS | EW)
 }
 
+/// The side of a tile that a connection leading `d` (16-way) into it comes from: a connection facing north
+/// comes from the south, and so on. Other directions give none.
+pub fn side_towards(d: u8) -> u8 {
+    match d {
+        0 => S,
+        4 => W,
+        8 => N,
+        12 => E,
+        _ => 0,
+    }
+}
+
+/// The sides of the tile at `at` (tiles) that the connections `ends` lead into: each end is the tile it
+/// leads to and its 16-way direction, and counts when that tile is `at`.
+pub fn sides_led_into(at: [f64; 2], ends: impl IntoIterator<Item = ([f64; 2], u8)>) -> u8 {
+    ends.into_iter()
+        .filter(|(next, _)| (next[0] - at[0]).abs() < 0.01 && (next[1] - at[1]).abs() < 0.01)
+        .fold(0, |sides, (_, d)| sides | side_towards(d))
+}
+
 /// The pipes, infinity pipes and walls of the view by tile, each with its joined sides. Fill it with
 /// real entities and ghosts, then ask about neighbours. Positions are in 1/256 tiles.
 #[derive(Default)]
@@ -428,5 +448,38 @@ mod tests {
         assert!(!joints.filled(x, y, N | W));
         let (x, y) = at(0, 1);
         assert!(!joints.filled(x, y, N | E));
+    }
+
+    #[test]
+    fn a_connection_comes_from_the_side_opposite_its_direction() {
+        assert_eq!(side_towards(0), S, "north leads into a tile from the south");
+        assert_eq!(side_towards(4), W);
+        assert_eq!(side_towards(8), N);
+        assert_eq!(side_towards(12), E);
+        assert_eq!(side_towards(2), 0, "other directions give no side");
+    }
+
+    #[test]
+    fn sides_led_into_counts_the_ends_on_the_tile() {
+        let here = [5.5, 3.5];
+        // A pipe to the west leads east into the tile, one to the east leads west into it.
+        let west = (here, 4);
+        let east = (here, 12);
+        assert_eq!(sides_led_into(here, [west, east]), E | W);
+        // An end a tile away leads into another tile (4.5), so it doesn't count.
+        let far = ([4.5, 3.5], 4);
+        assert_eq!(sides_led_into(here, [west, far]), W);
+        assert_eq!(sides_led_into(here, [far]), 0, "none");
+        assert_eq!(sides_led_into(here, []), 0);
+    }
+
+    #[test]
+    fn a_held_pipe_between_two_ends_has_a_straight_window() {
+        // Ends on tiles 1 and 3 join the held pipe on even tile 2: it is straight with a window.
+        let mut joints = Joints::default();
+        put(&mut joints, "pipe", 1, 0, E);
+        put(&mut joints, "pipe", 3, 0, W);
+        let (x, y) = at(2, 0);
+        assert_eq!(pipe_piece(E | W, joints.window(x, y, E | W)), "straight_horizontal_window");
     }
 }

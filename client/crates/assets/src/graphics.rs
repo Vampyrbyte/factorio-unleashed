@@ -289,6 +289,25 @@ pub struct EntityGraphics {
     /// Reactors: one patch per heat connection (`heat_buffer.connections`), drawn between the lower layer and
     /// the body. Empty when the prototype has no connection patches.
     pub heat_patches: Arc<[HeatPatch]>,
+    /// Heat connections (reactors, heat pipes, heaters): each one's tile offset and 16-way direction, the entity
+    /// facing north. Empty for other types (see [`heat_connections`]).
+    pub heat_connections: Vec<([f64; 2], u8)>,
+}
+
+/// The heat connections of a prototype: `heat_buffer.connections`, else the `connections` of a heat
+/// `energy_source`, else none. Each is its position and 16-way direction (0 when absent).
+fn heat_connections(proto: &Value) -> Vec<([f64; 2], u8)> {
+    let list = get_path(proto, "heat_buffer.connections").or_else(|| {
+        let source = proto.get("energy_source")?;
+        (source.get("type")?.as_str()? == "heat").then(|| source.get("connections")).flatten()
+    });
+    let Some(list) = list.and_then(Value::as_array) else { return Vec::new() };
+    list.iter()
+        .map(|c| {
+            let [x, y] = vec2(c.get("position"));
+            ([x as f64, y as f64], c.get("direction").and_then(Value::as_u64).unwrap_or(0) as u8)
+        })
+        .collect()
 }
 
 /// One heat connection of a reactor: its patch, joined or open, on the reactor's tile at `at`. The patches'
@@ -628,6 +647,7 @@ impl EntityGraphics {
                 gate_frames,
                 lower_layers,
                 heat_patches,
+                heat_connections: heat_connections(proto),
                 key,
                 belt,
                 belt_frames_per_tick,
@@ -1733,6 +1753,35 @@ mod tests {
         other["type"] = json!("boiler");
         let g = EntityGraphics::from_prototype(&other).expect("a boiler");
         assert_eq!((g.lower_layers, g.heat_patches.len()), (0, 0));
+    }
+
+    #[test]
+    fn heat_connections_come_from_the_heat_buffer_or_a_heat_source() {
+        let leaf = json!({"filename": "t.png", "width": 32, "height": 32});
+        let reactor = json!({
+            "type": "reactor", "name": "reactor", "picture": leaf.clone(),
+            "heat_buffer": {"connections": [
+                {"position": [-2, -2], "direction": 0},
+                {"position": {"x": 0, "y": 2}, "direction": 4},
+            ]},
+        });
+        let g = EntityGraphics::from_prototype(&reactor).expect("a reactor");
+        assert_eq!(g.heat_connections, vec![([-2.0, -2.0], 0), ([0.0, 2.0], 4)]);
+
+        let heat = json!({
+            "type": "heat-pipe", "name": "heat", "picture": leaf.clone(),
+            "energy_source": {"type": "heat", "connections": [{"position": [1, 0], "direction": 8}]},
+        });
+        let g = EntityGraphics::from_prototype(&heat).expect("a heat pipe");
+        assert_eq!(g.heat_connections, vec![([1.0, 0.0], 8)]);
+
+        // An electric source's connections are not heat connections.
+        let electric = json!({
+            "type": "lab", "name": "lab", "picture": leaf,
+            "energy_source": {"type": "electric", "connections": [{"position": [1, 0], "direction": 8}]},
+        });
+        let g = EntityGraphics::from_prototype(&electric).expect("a lab");
+        assert!(g.heat_connections.is_empty());
     }
 
     #[test]

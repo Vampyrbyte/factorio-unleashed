@@ -8,7 +8,7 @@ use anyhow::Result;
 use glam::DVec2;
 use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints};
 use unleashed_assets::collision::BoxTiles;
-use unleashed_assets::{BeltShape, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, pose};
+use unleashed_assets::{BeltShape, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose};
 use unleashed_protocol::{BeltSimMsg, Command, Connection, FIXED_ONE, NetEvent, ServerMsg, Target};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
@@ -26,7 +26,7 @@ use crate::ground::{NearGround, blocking_ids};
 use crate::hand::{Hand, Pipette, Slot, count, held_slot};
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
-use crate::joints::{Joints, S, heat_pipe_piece, pipe_piece, wall_piece};
+use crate::joints::{Joints, S, heat_pipe_piece, pipe_piece, sides_led_into, wall_piece};
 use crate::lighting::{self, LitLamp};
 use crate::machines::{MachineLook, gate_frame};
 use crate::movers::{MoverLook, mover_look};
@@ -1960,11 +1960,27 @@ impl Game {
                 // Flipped only when the hand is and the entity can be (as `build_json_of` sends it).
                 let flippable =
                     g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).is_some_and(|b| b.flippable);
-                // A held pipe or wall is drawn alone (no neighbours count); a held gate takes its direction's picture.
-                let (piece, wall) = joint_looks(&kind, x, y, p.dir, 0, &Joints::default());
+                // A held pipe or heat pipe is drawn as the piece it will be once built, joined to the pipes and
+                // connections round it (its neighbours keep their own pieces). A held wall or gate is drawn alone,
+                // and a held gate takes its direction's picture.
+                let held_joint = matches!(kind.as_str(), "pipe" | "infinity-pipe" | "heat-pipe");
+                let (piece, wall) = if held_joint {
+                    let joined = match g.db.as_ref() {
+                        Some(db) => held_joined(&self.world, db, &kind, x, y),
+                        None => 0,
+                    };
+                    joint_looks(&kind, x, y, p.dir, joined, joints)
+                } else {
+                    joint_looks(&kind, x, y, p.dir, 0, &Joints::default())
+                };
+                // A held pipe draws no fluid pictures: its pieces are the whole look.
+                let fluid = match kind.as_str() {
+                    "pipe" | "infinity-pipe" => Fluid::None,
+                    _ => Fluid::Preview { mirror: self.hand.mirror && flippable },
+                };
                 let mut placed = Placed {
                     ghost: look.ghost,
-                    fluid: Fluid::Preview { mirror: self.hand.mirror && flippable },
+                    fluid,
                     piece,
                     wall,
                     ..tinted(&p.entity, &kind, x, y, p.dir, exit, look.tint, Some(RenderLayer::AirObject))
@@ -2494,6 +2510,61 @@ fn joint_looks(
     }
 }
 
+/// The sides a held pipe or heat pipe at (x, y) (1/256 tiles) would be joined to: the ends of the pipes,
+/// heat connections or machines round it that lead into its tile. Other kinds have none. Entities more
+/// than 16 tiles away are left out.
+fn held_joined(w: &World, db: &GraphicsDb, kind: &str, x: i64, y: i64) -> u8 {
+    if !matches!(kind, "pipe" | "infinity-pipe" | "heat-pipe") {
+        return 0;
+    }
+    let size = CHUNK_SIZE as i64 * FIXED_ONE as i64;
+    let (cx, cy) = (x.div_euclid(size), y.div_euclid(size));
+    let reach = 16 * FIXED_ONE as i64;
+    let mut ends = Vec::new();
+    for (dx, dy) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (dx, dy))) {
+        let Some(chunk) = w.chunks.get(&((cx + dx) as i32, (cy + dy) as i32)) else { continue };
+        for e in &chunk.entities {
+            if (e.x - x).abs() > reach || (e.y - y).abs() > reach {
+                continue;
+            }
+            let Some(proto) = w.entity_protos.get(&e.ghost.unwrap_or(e.proto)) else { continue };
+            ends.extend(held_ends(db, kind, e, proto));
+        }
+    }
+    sides_led_into([x as f64 / FIXED_ONE, y as f64 / FIXED_ONE], ends)
+}
+
+/// The ends of one entity's connections that a held pipe or heat pipe of kind `held` could join: a held
+/// heat pipe takes heat connections, a held pipe takes fluid box connections. A fluid connection of an
+/// entity that is not a pipe counts only when the bridge says it is in use (`fluid_open`, `fluid_joined`).
+fn held_ends(db: &GraphicsDb, held: &str, e: &Entity, proto: &EntityProto) -> Vec<([f64; 2], u8)> {
+    let pos = [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE];
+    if held == "heat-pipe" {
+        let Some(graphics) = db.entities.get(&proto.name) else { return Vec::new() };
+        return graphics
+            .heat_connections
+            .iter()
+            .map(|&(at, dir)| {
+                let (_, next, dir) = fluid::placed_at(at, dir, pos, e.dir, e.mirror);
+                (next, dir)
+            })
+            .collect();
+    }
+    let Some(boxes) = db.fluid.by_name.get(&proto.name) else { return Vec::new() };
+    let pipe = matches!(proto.kind.as_str(), "pipe" | "infinity-pipe");
+    boxes
+        .conns
+        .iter()
+        .filter(|c| !c.underground)
+        .filter_map(|c| {
+            let (_, next, dir) = fluid::placed(c, pos, e.dir, e.mirror);
+            let offset =
+                [((next[0] - pos[0]) * FIXED_ONE).round() as i64, ((next[1] - pos[1]) * FIXED_ONE).round() as i64];
+            (pipe || e.fluid_open.contains(&offset) || e.fluid_joined.contains(&offset)).then_some((next, dir))
+        })
+        .collect()
+}
+
 /// An inserter's swing spec on the map: its base, and its pickup and drop points turned by its
 /// direction (`dir4`, 0 north .. 3 west), as the arm drawing turns the pickup point.
 fn arm_spec(pos: [f64; 2], dir4: u8, arm: &InserterArm) -> ArmSpec {
@@ -2645,10 +2716,12 @@ fn decorative_spot(tx: i64, ty: i64) -> (i64, i64, u32) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
     use unleashed_world::{Chunk, Entity};
 
     use super::*;
+    use crate::joints::{E, N, W};
 
     #[test]
     fn messages_past_the_stop_tick_are_skipped() {
@@ -3211,5 +3284,84 @@ mod tests {
         assert!(look("gate", 0, S).1.patch, "a wall south of a vertical gate");
         assert!(!look("gate", 4, S).1.patch, "a horizontal gate has no patch");
         assert_eq!(look("transport-belt", 0, N | S), (None, WallExtras::default()), "other kinds have no piece");
+    }
+
+    /// A world with the prototypes of `held_joined`'s tests (1 pipe, 2 ghost, 3 assembler, 4 heat pipe,
+    /// 5 reactor) and the entities `list` in its chunks, and the graphics database of their dump.
+    fn held_world(list: Vec<Entity>) -> (World, GraphicsDb) {
+        let mut w = World::default();
+        w.entity_protos.insert(1, proto("pipe", "pipe"));
+        w.entity_protos.insert(2, proto("entity-ghost", "entity-ghost"));
+        w.entity_protos.insert(3, proto("assembling-machine-1", "assembling-machine"));
+        w.entity_protos.insert(4, proto("heat-pipe", "heat-pipe"));
+        w.entity_protos.insert(5, proto("reactor", "reactor"));
+        w.chunks = chunks_of(list);
+        let boxed = json!([[-0.4, -0.4], [0.4, 0.4]]);
+        let picture = json!({"filename": "t.png", "width": 32, "height": 32});
+        let dump = json!({
+            "pipe": {"pipe": {"collision_box": boxed.clone(), "fluid_box": {"pipe_connections": [
+                {"position": [0, 0], "direction": 0}, {"position": [0, 0], "direction": 4},
+                {"position": [0, 0], "direction": 8}, {"position": [0, 0], "direction": 12},
+            ]}}},
+            "assembling-machine": {"assembling-machine-1": {"collision_box": boxed.clone(), "fluid_box": {
+                "pipe_connections": [{"flow_direction": "input", "direction": 8, "position": [0, 1]}]
+            }}},
+            "heat-pipe": {"heat-pipe": {"type": "heat-pipe", "collision_box": boxed.clone(), "picture": picture.clone(),
+                "heat_buffer": {"connections": [
+                    {"position": [0, 0], "direction": 0}, {"position": [0, 0], "direction": 4},
+                    {"position": [0, 0], "direction": 8}, {"position": [0, 0], "direction": 12},
+                ]}}},
+            "reactor": {"reactor": {"type": "reactor", "collision_box": boxed, "picture": picture,
+                "heat_buffer": {"connections": [{"position": [0, 1], "direction": 8}]}}},
+        });
+        (w, GraphicsDb::from_dump(&dump))
+    }
+
+    #[test]
+    fn a_held_pipe_joins_the_pipes_on_either_side() {
+        let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false), under_at(1, 0, 1, None, false)]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), E | W);
+        assert_eq!(held_joined(&w, &db, "infinity-pipe", 128, 128), E | W, "infinity pipes join the same way");
+    }
+
+    #[test]
+    fn a_ghost_pipe_joins_the_held_pipe_by_the_pipe_it_stands_for() {
+        // A ghost pipe to the north leads south into the held tile.
+        let (w, db) = held_world(vec![under_at(0, -1, 2, Some(1), false)]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), N);
+    }
+
+    #[test]
+    fn a_machine_connection_counts_only_when_the_bridge_says_it_is_in_use() {
+        // A machine on tile (0, -2), facing north, with its connection leading south into the held tile (0, 0).
+        let machine = Entity { dir: 0, ..under_at(0, -2, 3, None, false) };
+        let (w, db) = held_world(vec![machine.clone()]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), 0, "not in use");
+        let open = Entity { fluid_open: vec![[0, 512]], ..machine.clone() };
+        let (w, db) = held_world(vec![open]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), N, "its open connection leads in");
+        let joined = Entity { fluid_joined: vec![[0, 512]], ..machine };
+        let (w, db) = held_world(vec![joined]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), N, "or its joined one");
+    }
+
+    #[test]
+    fn a_held_wall_or_gate_is_joined_to_nothing() {
+        let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false), under_at(1, 0, 1, None, false)]);
+        assert_eq!(held_joined(&w, &db, "wall", 128, 128), 0);
+        assert_eq!(held_joined(&w, &db, "gate", 128, 128), 0);
+    }
+
+    #[test]
+    fn a_held_heat_pipe_joins_a_heat_pipe_and_a_connection_turned_east() {
+        // A heat pipe west of the held tile leads east into it. A reactor on tile (2, 0), turned east, has
+        // its connection at (1, 0) leading west into it.
+        let reactor = Entity { dir: 4, ..under_at(2, 0, 5, None, false) };
+        let (w, db) = held_world(vec![under_at(-1, 0, 4, None, false), reactor]);
+        assert_eq!(held_joined(&w, &db, "heat-pipe", 128, 128), E | W);
+        assert_eq!(heat_pipe_piece(held_joined(&w, &db, "heat-pipe", 128, 128)), "straight_horizontal");
+        // A held heat pipe takes no fluid ends: the pipe beside it doesn't count.
+        let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false)]);
+        assert_eq!(held_joined(&w, &db, "heat-pipe", 128, 128), 0);
     }
 }
