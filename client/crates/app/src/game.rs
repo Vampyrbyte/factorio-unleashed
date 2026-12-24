@@ -2105,7 +2105,7 @@ impl Game {
                 // (unit, prototype, pose, facing, running now)
                 self.particle_entries.clear();
                 for (proto, unit, pose, look) in &mover_poses {
-                    let running = look.is_some_and(|l| l.pose == pose::RUNNING || l.pose == pose::RUNNING_GUN);
+                    let running = look.is_some_and(|l| is_running(l.pose));
                     let facing = look.map_or(pose.orientation, |l| l.heading as f64 / 65536.0);
                     self.particle_entries.push((*unit, *proto, *pose, facing, running));
                 }
@@ -2114,7 +2114,7 @@ impl Game {
                     && w.player_state.vehicle.is_none()
                     && let Some(((pose, look), proto)) = player_pose.zip(player_look).zip(player_proto)
                 {
-                    let running = look.pose == pose::RUNNING || look.pose == pose::RUNNING_GUN;
+                    let running = is_running(look.pose);
                     self.particle_entries.push((unit, proto, pose, look.heading as f64 / 65536.0, running));
                 }
                 // Each mover's direction of travel, from where it was last seen to move from (a car in
@@ -2465,6 +2465,11 @@ impl Game {
         self.hand_trace = trace;
         (&self.sprites, &self.boxes, lighting)
     }
+}
+
+/// Whether a mover's pose is a walk: running, with a gun or mirrored (see `unleashed_assets::pose`).
+fn is_running(pose_id: u8) -> bool {
+    matches!(pose_id, pose::RUNNING | pose::RUNNING_GUN | pose::RUNNING_GUN_MIRRORED)
 }
 
 /// The look of the mover (or the player) of prototype `proto` at `pose`, from its prototype's animations.
@@ -3484,6 +3489,7 @@ mod tests {
             leaves: false,
             render_layer: None,
             anim: None,
+            mirrored: false,
         };
         InserterArm {
             hand_base: layer.clone(),

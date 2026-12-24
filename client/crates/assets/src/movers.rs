@@ -5,7 +5,7 @@
 //! Like the rest of the assets, nothing here is keyed on a prototype's name: the prototype's
 //! `type` says which fields hold the poses.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::graphics::{self, Layer, Selector, num};
 
@@ -18,6 +18,9 @@ pub mod pose {
     pub const RUNNING_GUN: u8 = 4;
     pub const MINING: u8 = 5;
     pub const ATTACK: u8 = 6;
+    /// A walk with a gun turned round to face west: the running-with-gun layers drawn mirrored, with their
+    /// shadow (see `MoverAnims::resolve`).
+    pub const RUNNING_GUN_MIRRORED: u8 = 7;
 }
 
 /// What kind of mover a prototype is.
@@ -33,6 +36,81 @@ fn first_layer(pose: &Value) -> &Value {
     pose.get("layers").and_then(|l| l.get(0)).unwrap_or(pose)
 }
 
+/// The mirrored walk with a gun: the running-with-gun layers that aren't shadows, with their shifts turned
+/// round. The shadow is added by `MoverAnims::resolve`.
+fn mirrored_run(run: &Value) -> Value {
+    let list: Vec<&Value> = match run.get("layers").and_then(Value::as_array) {
+        Some(layers) => layers.iter().collect(),
+        None => vec![run],
+    };
+    let layers: Vec<Value> = list
+        .into_iter()
+        .filter(|l| l.get("draw_as_shadow").and_then(Value::as_bool) != Some(true))
+        .map(|l| {
+            let mut mirrored = l.clone();
+            if let Some(x) = l.get("shift").and_then(|s| s.get(0)).and_then(Value::as_f64) {
+                let y = l.get("shift").and_then(|s| s.get(1)).and_then(Value::as_f64).unwrap_or(0.0);
+                mirrored["shift"] = json!([-x, y]);
+            }
+            mirrored
+        })
+        .collect();
+    json!({ "layers": layers })
+}
+
+/// Where a walk with a gun is in `running_with_gun`: the sheet's row, whether it is drawn mirrored (left to
+/// right) and whether it plays backwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GunRow {
+    /// The sheet's row, 0 to 17: its 18 directions, north first and clockwise.
+    pub row: u32,
+    /// Drawn mirrored left to right (the west walks and aims are the east ones turned round).
+    pub mirrored: bool,
+    /// Played in reverse.
+    pub backwards: bool,
+}
+
+const fn gun_row(row: u32, mirrored: bool, backwards: bool) -> GunRow {
+    GunRow { row, mirrored, backwards }
+}
+
+/// `GUN_ROWS[aim][walk]`, each in eight directions, north first and clockwise. The sheet has the aims north,
+/// north-east, east, south-east and south; the others are those mirrored. Walks that go against the aim are
+/// the ones played backwards.
+#[rustfmt::skip]
+const GUN_ROWS: [[GunRow; 8]; 8] = [
+    // Aim north.
+    [gun_row(0, false, false), gun_row(1, false, false), gun_row(2, false, false), gun_row(1, true, true),
+     gun_row(0, false, true), gun_row(1, false, true), gun_row(2, false, true), gun_row(1, true, false)],
+    // Aim north-east.
+    [gun_row(4, false, false), gun_row(5, false, false), gun_row(6, false, false), gun_row(3, false, false),
+     gun_row(4, false, true), gun_row(5, false, true), gun_row(6, false, true), gun_row(3, false, true)],
+    // Aim east.
+    [gun_row(7, false, false), gun_row(8, false, false), gun_row(9, false, false), gun_row(10, false, false),
+     gun_row(7, false, true), gun_row(8, false, true), gun_row(9, false, true), gun_row(10, false, true)],
+    // Aim south-east.
+    [gun_row(14, false, true), gun_row(11, false, true), gun_row(12, false, false), gun_row(13, false, false),
+     gun_row(14, false, false), gun_row(11, false, false), gun_row(12, false, true), gun_row(13, false, true)],
+    // Aim south.
+    [gun_row(17, false, true), gun_row(16, true, true), gun_row(15, false, false), gun_row(16, false, false),
+     gun_row(17, false, false), gun_row(16, true, false), gun_row(15, false, true), gun_row(16, false, true)],
+    // Aim south-west.
+    [gun_row(14, true, true), gun_row(13, true, true), gun_row(12, true, true), gun_row(11, true, false),
+     gun_row(14, true, false), gun_row(13, true, false), gun_row(12, true, false), gun_row(11, true, true)],
+    // Aim west.
+    [gun_row(7, true, false), gun_row(10, true, true), gun_row(9, true, true), gun_row(8, true, true),
+     gun_row(7, true, true), gun_row(10, true, false), gun_row(9, true, false), gun_row(8, true, false)],
+    // Aim north-west.
+    [gun_row(4, true, false), gun_row(3, true, true), gun_row(6, true, true), gun_row(5, true, true),
+     gun_row(4, true, true), gun_row(3, true, false), gun_row(6, true, false), gun_row(5, true, false)],
+];
+
+/// The picture of a walk with a gun: the `aim` and the walking direction, each in eight directions (0 north,
+/// clockwise). The caller rounds them to eight.
+pub fn running_gun_row(aim: u8, walk: u8) -> GunRow {
+    GUN_ROWS[(aim % 8) as usize][(walk % 8) as usize]
+}
+
 /// A mover's poses: each one's prototype data, and how far it travels per animation frame.
 #[derive(Clone, Debug)]
 pub struct MoverAnims {
@@ -42,6 +120,8 @@ pub struct MoverAnims {
     poses: Vec<(u8, Value)>,
     /// Drawn on top of every pose at the same orientation (cars: `turret_animation`).
     overlay: Option<Value>,
+    /// A character's shadow for the mirrored walk with a gun (`flipped_shadow_running_with_gun`), drawn as it is.
+    flipped_shadow: Option<Value>,
     /// Tiles travelled per animation frame for poses that follow distance. A character's is its
     /// `distance_per_frame` over the running animation's `animation_speed` (1 when missing), so its
     /// legs keep the pace the game gives them.
@@ -77,14 +157,21 @@ impl MoverAnims {
                     (pose::RUNNING_GUN, "running_with_gun"),
                     (pose::MINING, "mining_with_tool"),
                 ];
-                let poses: Vec<(u8, Value)> =
+                let mut poses: Vec<(u8, Value)> =
                     keys.iter().filter_map(|(p, k)| Some((*p, set.get(*k)?.clone()))).collect();
                 // The legs take one frame per `distance_per_frame / animation_speed` tiles: the running
                 // animation's speed is the one that counts.
                 let running = poses.iter().find(|(p, _)| *p == pose::RUNNING).map(|(_, v)| v);
                 let speed = running.and_then(|v| num(first_layer(v), "animation_speed")).filter(|s| *s > 0.0);
                 let distance_per_frame = num(proto, "distance_per_frame").unwrap_or(0.13) / speed.unwrap_or(1.0);
-                Self::finish(MoverKind::Character, poses, None, distance_per_frame)
+                if let Some(mirrored) =
+                    poses.iter().find(|(p, _)| *p == pose::RUNNING_GUN).map(|(_, v)| mirrored_run(v))
+                {
+                    poses.push((pose::RUNNING_GUN_MIRRORED, mirrored));
+                }
+                let mut anims = Self::finish(MoverKind::Character, poses, None, distance_per_frame)?;
+                anims.flipped_shadow = set.get("flipped_shadow_running_with_gun").cloned();
+                Some(anims)
             }
             "unit" => {
                 let run = proto.get("run_animation")?.clone();
@@ -124,6 +211,7 @@ impl MoverAnims {
             kind,
             poses,
             overlay,
+            flipped_shadow: None,
             distance_per_frame,
             keep_gun: 600.0,
             keep_aim: 100.0,
@@ -141,8 +229,16 @@ impl MoverAnims {
     /// missing falls back as `pose_value` says. Returns false when the pose didn't resolve.
     pub fn resolve(&self, sel: Selector, out: &mut Vec<Layer>) -> bool {
         let Some(value) = self.pose_value(sel.pose) else { return false };
+        let start = out.len();
         if !graphics::resolve(value, sel, out) {
             return false;
+        }
+        if sel.pose == pose::RUNNING_GUN_MIRRORED {
+            out[start..].iter_mut().for_each(|l| l.mirrored = true);
+            // The mirrored pose has no shadows of its own: its shadow is the flipped one, drawn as it is.
+            if let Some(shadow) = &self.flipped_shadow {
+                graphics::resolve(shadow, sel, out);
+            }
         }
         if let Some(overlay) = &self.overlay {
             graphics::resolve(overlay, sel, out);
@@ -342,5 +438,104 @@ mod leg_and_gun_tests {
         assert_eq!(MoverAnims::from_prototype(&proto).unwrap().gun_directions(), 18);
         let none = json!({"type": "character", "animations": [{"running": running(None)}]});
         assert_eq!(MoverAnims::from_prototype(&none).unwrap().gun_directions(), 1);
+    }
+}
+
+#[cfg(test)]
+mod gun_row_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::graphics::LayerKind;
+
+    /// (row, mirrored, backwards) of a walk with a gun.
+    fn row(aim: u8, walk: u8) -> (u32, bool, bool) {
+        let r = running_gun_row(aim, walk);
+        (r.row, r.mirrored, r.backwards)
+    }
+
+    #[test]
+    fn six_entries_by_hand() {
+        assert_eq!(row(0, 0), (0, false, false), "north, walking north");
+        assert_eq!(row(1, 6), (6, false, true), "north-east, walking west: backwards");
+        assert_eq!(row(2, 3), (10, false, false), "east, walking south-east");
+        assert_eq!(row(3, 0), (14, false, true), "south-east, walking north: backwards");
+        assert_eq!(row(4, 1), (16, true, true), "south, walking north-east: mirrored and backwards");
+        assert_eq!(row(6, 2), (9, true, true), "west, walking east: mirrored and backwards");
+    }
+
+    #[test]
+    fn every_entry_is_one_of_the_eighteen_rows() {
+        for aim in 0..8 {
+            for walk in 0..8 {
+                assert!(running_gun_row(aim, walk).row < 18, "aim {aim} walk {walk}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_west_is_the_east_turned_round() {
+        // Mirroring the aim and the walk gives the same row and direction, the other way round, except
+        // for the north and the south (which mirror onto themselves).
+        let mirror = |d: u8| (8 - d) % 8;
+        for aim in (0..8).filter(|a| *a != 0 && *a != 4) {
+            for walk in 0..8 {
+                let a = running_gun_row(aim, walk);
+                let b = running_gun_row(mirror(aim), mirror(walk));
+                assert_eq!((a.row, a.backwards), (b.row, b.backwards), "aim {aim} walk {walk}");
+                assert_ne!(a.mirrored, b.mirrored, "aim {aim} walk {walk}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_orientation_resolves_back_to_its_row() {
+        // An eighteen-direction picture: each direction one 4-pixel cell along a line.
+        let v = json!({"filename": "g.png", "width": 4, "height": 4, "direction_count": 18});
+        for row in 0..18u32 {
+            // The look's orientation for the row: row / 18 turns, in 1/65536 turns as `mover_look` makes it.
+            let code = (((row as f64 / 18.0 * 256.0).round() as u32 % 256) << 8) as u16;
+            let mut out = Vec::new();
+            graphics::resolve(&v, Selector { orientation: Some(code), ..Default::default() }, &mut out);
+            assert_eq!(out[0].rect.x, row * 4, "row {row}");
+        }
+    }
+
+    #[test]
+    fn the_mirrored_pose_turns_the_layers_and_keeps_the_flipped_shadow() {
+        let run = json!({"layers": [
+            {"filename": "body.png", "width": 4, "height": 4, "direction_count": 18, "shift": [0.5, -0.25]},
+            {"filename": "body-shadow.png", "width": 4, "height": 4, "direction_count": 18,
+             "draw_as_shadow": true, "shift": [0.9, 0]}]});
+        let flipped = json!({"layers": [
+            {"filename": "flip.png", "width": 4, "height": 4, "direction_count": 18,
+             "draw_as_shadow": true, "shift": [0.8, 0]}]});
+        let proto = json!({"type": "character", "animations": [{
+            "running_with_gun": run, "flipped_shadow_running_with_gun": flipped}]});
+        let anims = MoverAnims::from_prototype(&proto).expect("character");
+        assert!(anims.has(pose::RUNNING_GUN_MIRRORED));
+        let sel = Selector { pose: pose::RUNNING_GUN_MIRRORED, orientation: Some(0), ..Default::default() };
+        let mut out = Vec::new();
+        assert!(anims.resolve(sel, &mut out));
+        assert_eq!(out.len(), 2, "the body, then the flipped shadow");
+        assert_eq!(&*out[0].rect.file, "body.png");
+        assert!(out[0].mirrored);
+        assert_eq!(out[0].shift, [-0.5, -0.25]);
+        assert_eq!(&*out[1].rect.file, "flip.png");
+        assert_eq!(out[1].kind, LayerKind::Shadow);
+        assert!(!out[1].mirrored);
+        assert_eq!(out[1].shift, [0.8, 0.0]);
+    }
+
+    #[test]
+    fn the_running_gun_pose_is_never_mirrored() {
+        let run = json!({"layers": [{"filename": "body.png", "width": 4, "height": 4, "direction_count": 18}]});
+        let proto = json!({"type": "character", "animations": [{"running_with_gun": run}]});
+        let anims = MoverAnims::from_prototype(&proto).expect("character");
+        let mut out = Vec::new();
+        assert!(
+            anims.resolve(Selector { pose: pose::RUNNING_GUN, orientation: Some(0), ..Default::default() }, &mut out)
+        );
+        assert!(out.iter().all(|l| !l.mirrored));
     }
 }

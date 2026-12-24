@@ -35,7 +35,7 @@ pub use items::{ItemGraphics, ModuleLook};
 pub use lighting::{DaytimeLut, LampGraphics, LightDef};
 pub use loader::{Loaded, Pixels, SpriteLoader};
 pub use machines::{Visualisation, WorkingGraphics};
-pub use movers::{MoverAnims, MoverKind, pose};
+pub use movers::{GunRow, MoverAnims, MoverKind, pose, running_gun_row};
 pub use particles::{
     Footprint, MovementParticles, ParticleLook, ParticleSpawn, TileTrigger, footprint_for, trigger_for,
 };

@@ -717,6 +717,12 @@ impl Graphics {
         let pushed = self.push_layer(&chosen, centre, drawn_size, 0.0, tint, key, out);
         if pushed {
             mark_additive(layer, out);
+            // A mirrored layer shows its picture left to right: the sprite's u range is swapped.
+            if layer.mirrored
+                && let Some((_, sprite)) = out.last_mut()
+            {
+                std::mem::swap(&mut sprite.uv_min[0], &mut sprite.uv_max[0]);
+            }
             // Stored only when it changed: most layers draw the same picture frame after frame.
             if let Some(k) = last
                 && self.last_drawn.get(&k).map(|(r, _)| r) != Some(&chosen)
@@ -2186,6 +2192,7 @@ mod tests {
             leaves: false,
             render_layer: None,
             anim: None,
+            mirrored: false,
         }
     }
 
@@ -2546,6 +2553,7 @@ mod tests {
             leaves: false,
             render_layer: None,
             anim: None,
+            mirrored: false,
         }
     }
 
@@ -3223,6 +3231,7 @@ mod tests {
             leaves: false,
             render_layer: None,
             anim: None,
+            mirrored: false,
         };
         let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
         g.regions.insert(gap.rect.clone(), Region::Ready(region));
@@ -3251,6 +3260,7 @@ mod tests {
             leaves: false,
             render_layer: None,
             anim: None,
+            mirrored: false,
         };
         let power = unleashed_assets::power::PowerDb {
             radius_picture: HashMap::from([("pole".to_string(), picture.clone())]),
@@ -3295,6 +3305,7 @@ mod tests {
             leaves: false,
             render_layer: None,
             anim: None,
+            mirrored: false,
         };
         let (copper, shadow) = (strip("copper.png"), strip("shadow.png"));
         let look = |strip: &Layer| WireLook { strip: strip.clone(), sag: vec![0.0; 33] };

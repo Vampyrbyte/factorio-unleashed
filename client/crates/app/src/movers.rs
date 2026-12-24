@@ -1,7 +1,7 @@
 //! The looks of movers and the player: which pose they are in, which frame of a walk cycle, and
 //! their orientation. The poses themselves are the assets' (`unleashed_assets::pose`).
 
-use unleashed_assets::{MoverKind, pose};
+use unleashed_assets::{MoverKind, pose, running_gun_row};
 use unleashed_world::PlayerState;
 use unleashed_world::motion::Pose;
 
@@ -64,25 +64,30 @@ pub fn aim_orientation(from: [f64; 2], to: [f64; 2]) -> Option<f64> {
     (dx * dx + dy * dy > 0.0).then(|| (dx.atan2(-dy) / std::f64::consts::TAU).rem_euclid(1.0))
 }
 
+/// The directions of the running-with-gun sheet (its rows, see `running_gun_row`).
+const GUN_SHEET_DIRECTIONS: u32 = 18;
+
 /// The look of a mover of `kind` at `p`. `state`: the player's (`me`), None for other movers.
 /// `gun`: the character's gun when it has one (see `gun_pose`), None for other movers.
-/// `_gun_directions`: how many directions the running-with-gun pictures have (not used yet).
+/// `gun_directions`: how many directions the running-with-gun pictures have. With 18, a walk with a gun takes
+/// its picture from the table (`running_gun_row`).
 /// `facing`: an orientation (turns) that overrides `p.orientation`, for the player.
 #[allow(clippy::too_many_arguments)]
 pub fn mover_look(
     kind: MoverKind,
     distance_per_frame: f64,
-    _gun_directions: u32,
+    gun_directions: u32,
     p: &Pose,
     ticks: f64,
     state: Option<&PlayerState>,
     gun: Option<GunPose>,
     facing: Option<f64>,
 ) -> MoverLook {
-    let heading = orientation_code(facing.unwrap_or(p.orientation));
+    let walk = facing.unwrap_or(p.orientation);
+    let heading = orientation_code(walk);
     let dpf = if distance_per_frame > 0.0 { distance_per_frame } else { 1.0 };
     let walked = Some(p.distance / dpf);
-    let (pose, frame) = match kind {
+    let (mut pose, mut frame) = match kind {
         MoverKind::Character => {
             // Only ore, trees and rocks swing the tool (the bridge says which); a building is picked up standing.
             let mining = state.is_some_and(|s| s.mining.is_some() && s.mining_tool);
@@ -98,8 +103,19 @@ pub fn mover_look(
         MoverKind::Unit | MoverKind::Car => (pose::RUNNING, walked),
     };
     // A gun in hand points at its aim, when there is one.
-    let aimed = matches!(pose, pose::IDLE_GUN | pose::RUNNING_GUN).then(|| gun.and_then(|g| g.aim)).flatten();
-    let orientation = aimed.map_or(heading, orientation_code);
+    let aim = gun.and_then(|g| g.aim);
+    let mut orientation = match pose {
+        pose::IDLE_GUN | pose::RUNNING_GUN => aim.map_or(heading, orientation_code),
+        _ => heading,
+    };
+    // A walk with a gun on the 18-direction sheet takes its row from the table: the row of the aim (else of the
+    // walking direction) and the walking direction, each rounded to eight directions.
+    if pose == pose::RUNNING_GUN && gun_directions == GUN_SHEET_DIRECTIONS {
+        let row = running_gun_row(eighth(aim.unwrap_or(walk)), eighth(walk));
+        pose = if row.mirrored { pose::RUNNING_GUN_MIRRORED } else { pose::RUNNING_GUN };
+        frame = frame.map(|f| if row.backwards { -f } else { f });
+        orientation = orientation_code(row.row as f64 / GUN_SHEET_DIRECTIONS as f64);
+    }
     MoverLook { pose, frame, ticks, orientation, heading, unit: 0 }
 }
 
@@ -108,6 +124,11 @@ pub fn mover_look(
 /// movers turn.
 fn orientation_code(turns: f64) -> u16 {
     (((turns.rem_euclid(1.0) * 256.0).round() as u32 % 256) << 8) as u16
+}
+
+/// A direction in turns rounded to one of eight directions (0 north, clockwise).
+fn eighth(turns: f64) -> u8 {
+    ((turns.rem_euclid(1.0) * 8.0).round() as u8) % 8
 }
 
 /// How far past a frame's start (in frames) a distance-driven progress lands, so that rounding in
@@ -219,6 +240,54 @@ mod tests {
             None,
         );
         assert_eq!((l.pose, l.orientation), (pose::MINING, 16384));
+    }
+
+    /// A walk with a gun on the eighteen-direction sheet: the walk's heading `walk` and the gun's aim `aim`.
+    fn walk_with_gun(aim: Option<f64>, walk: f64, distance: f64) -> MoverLook {
+        let p = Pose { pos: [0.0, 0.0], orientation: walk, distance, speed: 0.15 };
+        mover_look(MoverKind::Character, 0.13, 18, &p, 0.0, None, Some(GunPose { aim }), None)
+    }
+
+    #[test]
+    fn a_walk_with_a_gun_takes_its_row_from_the_table() {
+        // Aiming south, walking north: row 17, backwards (the frames count down).
+        let back = walk_with_gun(Some(0.5), 0.0, 1.3);
+        assert_eq!((back.pose, back.orientation), (pose::RUNNING_GUN, 242 << 8));
+        assert!((back.frame.expect("frame") + 10.0).abs() < 1e-9);
+        // Aiming west, walking north: row 7, mirrored.
+        let mirrored = walk_with_gun(Some(0.75), 0.0, 1.3);
+        assert_eq!((mirrored.pose, mirrored.orientation), (pose::RUNNING_GUN_MIRRORED, 100 << 8));
+        assert!((mirrored.frame.expect("frame") - 10.0).abs() < 1e-9);
+        // The heading is the walking direction either way.
+        assert_eq!(back.heading, 0);
+    }
+
+    #[test]
+    fn the_table_uses_the_walking_direction_without_an_aim() {
+        // No aim: the walk itself is the aim, so walking east is row 9's (east, east): forwards.
+        let l = walk_with_gun(None, 0.25, 0.0);
+        assert_eq!((l.pose, l.orientation), (pose::RUNNING_GUN, (9 * 256 / 18) << 8));
+        assert_eq!(l.frame, Some(0.0));
+    }
+
+    #[test]
+    fn standing_with_a_gun_and_other_sheets_skip_the_table() {
+        // Standing: the gun points at its aim (no table).
+        let p = Pose { pos: [0.0, 0.0], orientation: 0.0, distance: 0.0, speed: 0.0 };
+        let stand = mover_look(MoverKind::Character, 0.13, 18, &p, 0.0, None, Some(GunPose { aim: Some(0.5) }), None);
+        assert_eq!((stand.pose, stand.orientation), (pose::IDLE_GUN, 32768));
+        // A sheet of eight directions: the aim, as before the table.
+        let p = Pose { pos: [0.0, 0.0], orientation: 0.0, distance: 0.0, speed: 0.15 };
+        let eight = mover_look(MoverKind::Character, 0.13, 8, &p, 0.0, None, Some(GunPose { aim: Some(0.5) }), None);
+        assert_eq!((eight.pose, eight.orientation), (pose::RUNNING_GUN, 32768));
+    }
+
+    #[test]
+    fn walking_directions_round_to_eight() {
+        assert_eq!(eighth(0.0), 0);
+        assert_eq!(eighth(0.26), 2);
+        assert_eq!(eighth(0.99), 0);
+        assert_eq!(eighth(-0.25), 6);
     }
 
     #[test]

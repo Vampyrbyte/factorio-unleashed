@@ -57,6 +57,9 @@ pub struct Layer {
     /// The layer the picture is drawn in, when it's not the entity's own (a beacon's bottom is
     /// `floor-mechanics`, under its module slots). None: the entity's render layer.
     pub render_layer: Option<RenderLayer>,
+    /// Drawn mirrored, left to right: the layers of a mirrored pose (a character aiming west with its eastern
+    /// pictures). False for every other layer.
+    pub mirrored: bool,
 }
 
 /// An animated layer's frames, in the order they play (after `frame_sequence` and `run_mode`).
@@ -1169,6 +1172,7 @@ fn resolve_leaf(v: &Value, pick: LeafPick, out: &mut Vec<Layer>) -> bool {
         leaves: false,
         render_layer: None,
         anim: None,
+        mirrored: false,
     });
     true
 }
