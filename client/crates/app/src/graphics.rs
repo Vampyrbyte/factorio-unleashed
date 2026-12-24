@@ -322,6 +322,9 @@ pub struct Placed<'a> {
     pub piece: Option<&'static str>,
     /// A wall's and a gate's extra pictures (see `WallExtras`).
     pub wall: WallExtras,
+    /// A reactor's joined heat connections, as bit i - 1 for connection i (see `Entity::heat_joined`). Some for a
+    /// real reactor or a ghost of one; None elsewhere, and for a held preview, which draws no patches.
+    pub heat_joined: Option<u32>,
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.
@@ -882,6 +885,9 @@ impl Graphics {
         let over_shadows = g.over_shadows;
         let arm = g.inserter.clone();
         let tank_window = g.window.as_ref().map(|w| w.1);
+        // A reactor's heat patches, with its joined connections, drawn after its lower layer (see the loop below).
+        let lower_layers = g.lower_layers;
+        let heat = e.heat_joined.filter(|_| !g.heat_patches.is_empty()).map(|joined| (joined, g.heat_patches.clone()));
         let lamp = g.lamp.clone();
         let working = g.working.clone();
         // The belt under a splitter, underground belt or loader: its straight piece, drawn at the entity's
@@ -959,6 +965,38 @@ impl Graphics {
             }
         }
         for (i, layer) in layers.iter().enumerate() {
+            // A reactor's heat patches come after its lower layer and before its body. Each sits on its
+            // connection's tile; a joined connection's bit picks its joined patch, else the open one.
+            if i == lower_layers
+                && let Some((joined, patches)) = &heat
+            {
+                for (j, patch) in patches.iter().enumerate() {
+                    let list = if (joined >> j) & 1 == 1 { &patch.joined } else { &patch.open };
+                    for patch_layer in list {
+                        let centre = (
+                            ex + patch.at[0] as f64 + patch_layer.shift[0] as f64,
+                            ey + patch.at[1] as f64 + patch_layer.shift[1] as f64,
+                        );
+                        let key = (
+                            pass(false),
+                            patch_layer.render_layer.unwrap_or(render_layer),
+                            e.y,
+                            e.x,
+                            lower_layers.saturating_sub(1) as u16,
+                        );
+                        drawn |= self.push_frame(
+                            patch_layer,
+                            0.0,
+                            centre,
+                            patch_layer.size_tiles(),
+                            patch_layer.tint,
+                            key,
+                            None,
+                            out,
+                        );
+                    }
+                }
+            }
             let shadow = layer.kind == LayerKind::Shadow;
             let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
             let tint = match leaf_tint {
@@ -2349,6 +2387,73 @@ mod tests {
         g
     }
 
+    /// Registers every variation 0..`count` of a sheet's pictures as ready (`ready_leaves` only has the first).
+    fn ready_variations(g: &mut Graphics, v: &serde_json::Value, count: u32) {
+        for variation in 0..count {
+            let mut layers = Vec::new();
+            unleashed_assets::graphics::resolve(v, Selector { variation, ..Default::default() }, &mut layers);
+            for l in layers {
+                g.regions.insert(l.rect, Region::Ready(AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] }));
+            }
+        }
+    }
+
+    /// A reactor with a lower layer, a body, and two heat connections (at tiles (-2, 0) and (0, 2) from it) whose
+    /// joined and open patches are sheets of two variations, each tinted so a test can tell them apart. Every
+    /// picture is ready.
+    fn reactor_graphics() -> Graphics {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let tinted = |file: &str, tint: [f32; 4]| json!({"filename": file, "width": 32, "height": 32, "tint": tint});
+        let sheet = |file: &str, tint: [f32; 4]| json!({"sheet": {"filename": file, "width": 32, "height": 32, "variation_count": 2, "tint": tint}});
+        let dump = json!({
+            "reactor": {"reactor": {
+                "type": "reactor", "name": "reactor", "selection_box": [[-2.0, -2.0], [2.0, 2.0]],
+                "picture": leaf("body.png"),
+                "lower_layer_picture": tinted("lower.png", [0.1, 0.1, 0.1, 1.0]),
+                "heat_buffer": {"connections": [{"position": [-2, 0]}, {"position": {"x": 0, "y": 2}}]},
+                "connection_patches_connected": sheet("joined.png", [0.2, 0.2, 0.2, 1.0]),
+                "connection_patches_disconnected": sheet("open.png", [0.3, 0.3, 0.3, 1.0]),
+            }},
+        });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        g.db = Some(GraphicsDb::from_dump(&dump));
+        ready_leaves(&mut g, &dump);
+        ready_variations(&mut g, &dump["reactor"]["reactor"]["connection_patches_connected"], 2);
+        ready_variations(&mut g, &dump["reactor"]["reactor"]["connection_patches_disconnected"], 2);
+        g
+    }
+
+    #[test]
+    fn a_reactor_draws_its_patches_between_its_lower_layer_and_its_body() {
+        let mut g = reactor_graphics();
+        let tints = |out: &[(SortKey, SpriteInstance)]| out.iter().map(|(_, s)| s.tint).collect::<Vec<_>>();
+        let place = |g: &mut Graphics, heat_joined: Option<u32>| {
+            let mut out = Vec::new();
+            let placed = Placed { heat_joined, ..fluid_placed("reactor", Fluid::None, None) };
+            assert!(g.place(&placed, &mut out));
+            out
+        };
+        // Connection 0 joined, connection 1 open: the lower layer, then the patches, then the body.
+        let out = place(&mut g, Some(0b01));
+        let lower = [0.1, 0.1, 0.1, 1.0];
+        let (joined, open) = ([0.2, 0.2, 0.2, 1.0], [0.3, 0.3, 0.3, 1.0]);
+        assert_eq!(tints(&out), vec![lower, joined, open, [1.0; 4]]);
+        let keys: Vec<u16> = out.iter().map(|(k, _)| k.4).collect();
+        assert_eq!(keys, vec![0, 0, 0, 1], "the body after the lower layer's and the patches' sub-key");
+        assert!(near_point(centre_of(&out[1].1), (1.5, 3.5)), "connection 0 at (-2, 0) from the reactor's centre");
+        assert!(near_point(centre_of(&out[2].1), (3.5, 5.5)), "connection 1 at (0, 2)");
+
+        // The bits pick the patches: connection 1 joined, connection 0 open.
+        let out = place(&mut g, Some(0b10));
+        assert_eq!(tints(&out), vec![lower, open, joined, [1.0; 4]]);
+
+        // No connections joined: both open. A held preview (no heat_joined) draws no patches.
+        let out = place(&mut g, Some(0));
+        assert_eq!(tints(&out), vec![lower, open, open, [1.0; 4]]);
+        let out = place(&mut g, None);
+        assert_eq!(tints(&out), vec![lower, [1.0; 4]]);
+    }
+
     #[test]
     fn a_storage_tank_draws_its_window_background_under_the_picture() {
         let mut g = tank_graphics();
@@ -2801,6 +2906,7 @@ mod tests {
             fluid: Fluid::None,
             piece: None,
             wall: WallExtras::default(),
+            heat_joined: None,
         }
     }
 
@@ -3180,6 +3286,7 @@ mod tests {
             fluid,
             piece: None,
             wall: WallExtras::default(),
+            heat_joined: None,
         }
     }
 

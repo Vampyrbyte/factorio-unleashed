@@ -1417,6 +1417,7 @@ impl Game {
                             fluid: Fluid::None,
                             piece: None,
                             wall: WallExtras::default(),
+                            heat_joined: None,
                         };
                         g.place(&placed, &mut self.sorted);
                     }
@@ -1475,6 +1476,7 @@ impl Game {
                 fluid: looks.fluid,
                 piece,
                 wall,
+                heat_joined: (p.kind == "reactor").then_some(looks.heat_joined),
             };
             // Belts animate by the game tick, so every belt of a type is in step; a switched-off belt
             // (state 5) stands still. The caps below take the same frame.
@@ -1612,6 +1614,7 @@ impl Game {
                             amount: e.amount,
                             fluid: Fluid::World { joined: &e.fluid_joined, open: &e.fluid_open, mirror: e.mirror },
                             joined: e.joined,
+                            heat_joined: e.heat_joined,
                         },
                         None,
                         &mut self.boxes,
@@ -1679,6 +1682,8 @@ impl Game {
                     wall,
                     // A joined piece's picture is chosen by its place, as a real one's is.
                     variation: if piece.is_some() { position_variation(x, y) } else { 0 },
+                    // A ghost reactor's connections are the bridge's, as a real one's are.
+                    heat_joined: (p.kind == "reactor").then_some(e.heat_joined),
                     ..tinted(&p.name, &p.kind, x, y, dir, belt_output, tints.ghost, None)
                 };
                 let (placed, caps) =
@@ -2403,6 +2408,7 @@ fn tinted<'a>(
         fluid: Fluid::None,
         piece: None,
         wall: WallExtras::default(),
+        heat_joined: None,
     }
 }
 
@@ -2439,11 +2445,20 @@ struct EntityLooks<'a> {
     fluid: Fluid<'a>,
     /// The sides the entity is joined to (see `Entity::joined`).
     joined: u8,
+    /// A reactor's joined heat connections (see `Entity::heat_joined`).
+    heat_joined: u32,
 }
 
 impl EntityLooks<'_> {
-    const NONE: Self =
-        Self { variation: None, tree_colour: None, belt_output: false, amount: None, fluid: Fluid::None, joined: 0 };
+    const NONE: Self = Self {
+        variation: None,
+        tree_colour: None,
+        belt_output: false,
+        amount: None,
+        fluid: Fluid::None,
+        joined: 0,
+        heat_joined: 0,
+    };
 }
 
 /// The named piece and wall extras of an entity of `kind` at (x, y), facing `dir16`, joined to the sides
@@ -2833,6 +2848,7 @@ mod tests {
             fluid_open: vec![],
             mirror: false,
             joined: 0,
+            heat_joined: 0,
         }
     }
 
@@ -3084,6 +3100,7 @@ mod tests {
             fluid_open: vec![],
             mirror: false,
             joined: 0,
+            heat_joined: 0,
         }
     }
 

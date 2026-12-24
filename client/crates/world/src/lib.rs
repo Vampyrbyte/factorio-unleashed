@@ -73,6 +73,9 @@ pub struct Entity {
     /// Which sides this entity is joined to, as N=1, E=2, S=4, W=8 (`extra.pc` for pipes, `extra.jn` for
     /// walls, gates and heat pipes; 0 without either). Never both on one entity.
     pub joined: u8,
+    /// Reactors: the heat connections joined to another entity, as bit i - 1 for connection i (`extra.hc`).
+    /// 0 without any, and on other entities.
+    pub heat_joined: u32,
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
@@ -141,6 +144,7 @@ impl From<&EntityRecord> for Entity {
             fluid_open: offsets("fo"),
             mirror: extra.and_then(|e| e.get("mr")).and_then(|m| m.as_u64()) == Some(1),
             joined,
+            heat_joined: extra.and_then(|e| e.get("hc")).and_then(|h| u32::try_from(h.as_u64()?).ok()).unwrap_or(0),
         }
     }
 }
@@ -606,6 +610,13 @@ mod tests {
 
     fn record(extra: Option<serde_json::Value>) -> EntityRecord {
         EntityRecord { unit: 1, proto: 2, x: 0, y: 0, dir: 0, extra }
+    }
+
+    #[test]
+    fn heat_joined_is_the_bridge_mask_or_zero() {
+        assert_eq!(Entity::from(&record(Some(json!({"hc": 10})))).heat_joined, 10);
+        assert_eq!(Entity::from(&record(None)).heat_joined, 0);
+        assert_eq!(Entity::from(&record(Some(json!({"hc": -1})))).heat_joined, 0, "not a mask");
     }
 
     #[test]
