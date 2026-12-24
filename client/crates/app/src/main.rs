@@ -16,6 +16,7 @@ mod hand_trace;
 mod highlight;
 mod input_script;
 mod inserters;
+mod joints;
 mod keybinds;
 mod lighting;
 mod machines;

@@ -70,6 +70,9 @@ pub struct Entity {
     pub fluid_open: Vec<[i64; 2]>,
     /// Flipped (`extra.mr` is 1): its pipe connections are mirrored before they turn, as the game does.
     pub mirror: bool,
+    /// Which sides this entity is joined to, as N=1, E=2, S=4, W=8 (`extra.pc` for pipes, `extra.jn` for
+    /// walls, gates and heat pipes; 0 without either). Never both on one entity.
+    pub joined: u8,
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
@@ -118,6 +121,9 @@ impl From<&EntityRecord> for Entity {
                 .map(|l| l.as_chunks::<2>().0.iter().filter_map(|p| Some([p[0].as_i64()?, p[1].as_i64()?])).collect())
                 .unwrap_or_default()
         };
+        // The joined sides: `pc` for pipes, `jn` for walls and heat pipes. The bridge sends one of them.
+        let side_bits = |key: &str| extra.and_then(|e| e.get(key)).and_then(|v| u8::try_from(v.as_u64()?).ok());
+        let joined = side_bits("pc").or_else(|| side_bits("jn")).unwrap_or(0);
         Self {
             unit: r.unit,
             proto: r.proto,
@@ -134,6 +140,7 @@ impl From<&EntityRecord> for Entity {
             fluid_joined: offsets("fk"),
             fluid_open: offsets("fo"),
             mirror: extra.and_then(|e| e.get("mr")).and_then(|m| m.as_u64()) == Some(1),
+            joined,
         }
     }
 }
@@ -1028,6 +1035,16 @@ mod tests {
         assert!(!Entity::from(&record(Some(json!({"mr": 0})))).mirror);
         assert!(!Entity::from(&record(Some(json!({"mr": "1"})))).mirror);
         assert!(!Entity::from(&record(None)).mirror);
+    }
+
+    #[test]
+    fn joined_sides_come_from_pc_or_jn() {
+        assert_eq!(Entity::from(&record(Some(json!({"pc": 3})))).joined, 3, "pipes send pc");
+        assert_eq!(Entity::from(&record(Some(json!({"jn": 130})))).joined, 130, "walls send jn");
+        assert_eq!(Entity::from(&record(Some(json!({"jn": 4})))).joined, 4, "heat pipes send jn");
+        assert_eq!(Entity::from(&record(Some(json!({"pc": 1, "jn": 2})))).joined, 1, "pc comes first");
+        assert_eq!(Entity::from(&record(Some(json!({"jn": 300})))).joined, 0, "a value past a byte is dropped");
+        assert_eq!(Entity::from(&record(None)).joined, 0);
     }
 
     #[test]

@@ -19,13 +19,14 @@ use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
 use crate::graphics::{
-    BoxKind, Fluid, Graphics, Placed, SortKey, WireEnds, display_placed, position_variation, splitter_tiles,
-    stack_offsets,
+    BoxKind, Fluid, Graphics, Placed, SortKey, WallExtras, WireEnds, display_placed, position_variation,
+    splitter_tiles, stack_offsets,
 };
 use crate::ground::{NearGround, blocking_ids};
 use crate::hand::{Hand, Pipette, Slot, count, held_slot};
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
+use crate::joints::{Joints, S, heat_pipe_piece, pipe_piece, wall_piece};
 use crate::lighting::{self, LitLamp};
 use crate::machines::MachineLook;
 use crate::movers::{MoverLook, mover_look};
@@ -94,6 +95,8 @@ pub struct Game {
     belts: crate::belts::Belts,
     /// The same, with the ghosts' belts too: a ghost belt takes its piece from these (rebuilt each frame).
     ghost_belts: crate::belts::Belts,
+    /// The pipes and walls near the view, with the ghosts' too, for their pieces (rebuilt each frame).
+    joints: Joints,
     sprites: Vec<SpriteInstance>,
     /// Chunks whose terrain needs building (new tiles, or pictures still loading).
     terrain_dirty: HashSet<(i32, i32)>,
@@ -217,6 +220,7 @@ impl Game {
             sorted: Vec::new(),
             belts: Default::default(),
             ghost_belts: Default::default(),
+            joints: Joints::default(),
             sprites: Vec::new(),
             terrain_dirty: HashSet::new(),
             terrain_db: false,
@@ -1162,6 +1166,7 @@ impl Game {
         // Belt-like things in reach, for belt pieces (one chunk more, for neighbours at the edge).
         self.belts.clear();
         self.ghost_belts.clear();
+        self.joints.clear();
         for cy in lo.y as i32 - 1..=hi.y as i32 + 1 {
             for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
                 let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
@@ -1172,6 +1177,8 @@ impl Game {
                         self.belts.add(&p.kind, e.x, e.y, crate::belts::dir4(e.dir));
                     }
                     self.ghost_belts.add(&p.kind, e.x, e.y, crate::belts::dir4(e.dir));
+                    // Pipes and walls, real or ghost, decide their neighbours' pieces.
+                    self.joints.add_entity(e, &w.entity_protos);
                 }
             }
         }
@@ -1342,6 +1349,7 @@ impl Game {
         let mut slot_looks: Vec<Option<ModuleLook>> = Vec::new();
         let belts = &self.belts;
         let ghost_belts = &self.ghost_belts;
+        let joints = &self.joints;
         let hands = &self.hands;
         let arm_specs = &mut self.arm_specs;
         let machines = &mut self.machines;
@@ -1388,6 +1396,8 @@ impl Game {
                             layer: None,
                             ghost: false,
                             fluid: Fluid::None,
+                            piece: None,
+                            wall: WallExtras::default(),
                         };
                         g.place(&placed, &mut self.sorted);
                     }
@@ -1418,6 +1428,7 @@ impl Game {
                 (Some(&speed), Some(m)) if m.working() => Some(radar_orientation(m.ticks, speed)),
                 _ => None,
             };
+            let (piece, wall) = joint_looks(&p.kind, x, y, dir16, looks.joined, joints);
             let mut placed = Placed {
                 name: &p.name,
                 x,
@@ -1443,6 +1454,8 @@ impl Game {
                 layer: None,
                 ghost: false,
                 fluid: looks.fluid,
+                piece,
+                wall,
             };
             // Belts animate by the game tick, so every belt of a type is in step; a switched-off belt
             // (state 5) stands still. The caps below take the same frame.
@@ -1570,6 +1583,7 @@ impl Game {
                             belt_output: e.belt_output,
                             amount: e.amount,
                             fluid: Fluid::World { joined: &e.fluid_joined, open: &e.fluid_open, mirror: e.mirror },
+                            joined: e.joined,
                         },
                         None,
                         &mut self.boxes,
@@ -1629,9 +1643,14 @@ impl Game {
                 let (x, y, dir, belt_output) = (e.x, e.y, e.dir, e.belt_output);
                 // Its pipe connections come from the bridge as a real entity's do (empty without them).
                 let fluid = Fluid::World { joined: &e.fluid_joined, open: &e.fluid_open, mirror: e.mirror };
+                let (piece, wall) = joint_looks(&p.kind, x, y, dir, e.joined, joints);
                 let placed = Placed {
                     ghost: true,
                     fluid,
+                    piece,
+                    wall,
+                    // A joined piece's picture is chosen by its place, as a real one's is.
+                    variation: if piece.is_some() { position_variation(x, y) } else { 0 },
                     ..tinted(&p.name, &p.kind, x, y, dir, belt_output, tints.ghost, None)
                 };
                 let (placed, caps) =
@@ -1907,9 +1926,13 @@ impl Game {
                 // Flipped only when the hand is and the entity can be (as `build_json_of` sends it).
                 let flippable =
                     g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).is_some_and(|b| b.flippable);
+                // A held pipe or wall is drawn alone (no neighbours count); a held gate takes its direction's picture.
+                let (piece, wall) = joint_looks(&kind, x, y, p.dir, 0, &Joints::default());
                 let mut placed = Placed {
                     ghost: look.ghost,
                     fluid: Fluid::Preview { mirror: self.hand.mirror && flippable },
+                    piece,
+                    wall,
                     ..tinted(&p.entity, &kind, x, y, p.dir, exit, look.tint, Some(RenderLayer::AirObject))
                 };
                 // A belt that can go there animates as it would once placed.
@@ -2347,6 +2370,8 @@ fn tinted<'a>(
         layer,
         ghost: false,
         fluid: Fluid::None,
+        piece: None,
+        wall: WallExtras::default(),
     }
 }
 
@@ -2381,11 +2406,43 @@ struct EntityLooks<'a> {
     belt_output: bool,
     amount: Option<u32>,
     fluid: Fluid<'a>,
+    /// The sides the entity is joined to (see `Entity::joined`).
+    joined: u8,
 }
 
 impl EntityLooks<'_> {
     const NONE: Self =
-        Self { variation: None, tree_colour: None, belt_output: false, amount: None, fluid: Fluid::None };
+        Self { variation: None, tree_colour: None, belt_output: false, amount: None, fluid: Fluid::None, joined: 0 };
+}
+
+/// The named piece and wall extras of an entity of `kind` at (x, y), facing `dir16`, joined to the sides
+/// `joined`, with the view's `joints` for the questions about neighbours. Only pipes, heat pipes, walls
+/// and gates have pieces; other kinds get none.
+fn joint_looks(
+    kind: &str,
+    x: i64,
+    y: i64,
+    dir16: u8,
+    joined: u8,
+    joints: &Joints,
+) -> (Option<&'static str>, WallExtras) {
+    match kind {
+        "pipe" | "infinity-pipe" => (Some(pipe_piece(joined, joints.window(x, y, joined))), WallExtras::default()),
+        "heat-pipe" => (Some(heat_pipe_piece(joined)), WallExtras::default()),
+        "wall" => (
+            Some(wall_piece(joined)),
+            WallExtras { gates: joined >> 4, filling: joints.filled(x, y, joined), patch: false },
+        ),
+        // A gate's line runs north-south for directions 0 and 2 (dir4), east-west for 1 and 3.
+        "gate" => {
+            let vertical = matches!(dir4(dir16), 0 | 2);
+            let piece = if vertical { "vertical_animation" } else { "horizontal_animation" };
+            // A wall to the south of a vertical gate (its joined south bit) draws the gate's own patch.
+            let patch = vertical && joined & S != 0;
+            (Some(piece), WallExtras { patch, ..WallExtras::default() })
+        }
+        _ => (None, WallExtras::default()),
+    }
 }
 
 /// An inserter's swing spec on the map: its base, and its pickup and drop points turned by its
@@ -2739,6 +2796,7 @@ mod tests {
             fluid_joined: vec![],
             fluid_open: vec![],
             mirror: false,
+            joined: 0,
         }
     }
 
@@ -2989,6 +3047,7 @@ mod tests {
             fluid_joined: vec![],
             fluid_open: vec![],
             mirror: false,
+            joined: 0,
         }
     }
 
@@ -3079,5 +3138,27 @@ mod tests {
         assert!(head_turn_ghost(true, false));
         assert!(!head_turn_ghost(false, false));
         assert!(!head_turn_ghost(false, true));
+    }
+
+    #[test]
+    fn joint_looks_gives_each_kind_its_piece() {
+        use crate::joints::{E, N, S, W};
+        let none = Joints::default();
+        let look = |kind, dir16, joined| joint_looks(kind, 128, 128, dir16, joined, &none);
+        assert_eq!(look("pipe", 0, N | E).0, Some("corner_up_right"));
+        // No pipes beside it in the view, so its straight run has a window.
+        assert_eq!(look("infinity-pipe", 0, E | W).0, Some("straight_horizontal_window"));
+        assert_eq!(look("pipe", 0, 0).0, Some("straight_vertical_single"));
+        assert_eq!(look("heat-pipe", 0, N | S).0, Some("straight_vertical"));
+        assert_eq!(look("heat-pipe", 0, 0).0, Some("single"));
+        assert_eq!(look("wall", 0, E | S | W).0, Some("t_up"));
+        assert_eq!(look("wall", 0, E | S | W | 0x20).1.gates, E, "a joined gate's side, from the high bits");
+        assert_eq!(look("gate", 0, 0).0, Some("vertical_animation"));
+        assert_eq!(look("gate", 8, 0).0, Some("vertical_animation"), "south is vertical too");
+        assert_eq!(look("gate", 4, 0).0, Some("horizontal_animation"));
+        assert_eq!(look("gate", 12, 0).0, Some("horizontal_animation"), "west is horizontal too");
+        assert!(look("gate", 0, S).1.patch, "a wall south of a vertical gate");
+        assert!(!look("gate", 4, S).1.patch, "a horizontal gate has no patch");
+        assert_eq!(look("transport-belt", 0, N | S), (None, WallExtras::default()), "other kinds have no piece");
     }
 }

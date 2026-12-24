@@ -129,6 +129,9 @@ pub struct Selector {
     pub stage: Option<u32>,
     /// A mover's pose (`movers::pose`); 0 the main picture.
     pub pose: u8,
+    /// A named piece of a picture object (a pipe's `straight_vertical`, a wall's `ending_left`): taken
+    /// when the object has it, else the object's usual pick. Set from the neighbours (`joints`).
+    pub piece: Option<&'static str>,
 }
 
 /// A transport belt piece, as its neighbours make it.
@@ -262,6 +265,14 @@ pub struct EntityGraphics {
     pub rotation_speed: Option<f32>,
     /// Characters, units and cars: their poses.
     pub mover: Option<Arc<MoverAnims>>,
+    /// Walls: the patch a joined gate draws on the wall (`pictures.gate_connection_patch`), one frame per side.
+    pub gate_patch: Option<Value>,
+    /// Walls: the diode a joined gate draws on the wall (`wall_diode_red`), one frame per side.
+    pub diode: Option<Value>,
+    /// Walls: the filling of a 2x2 block of walls (`pictures.filling`), by variation.
+    pub filling: Option<Value>,
+    /// Gates: the patch drawn over the gate when a wall is to its south (`wall_patch`).
+    pub wall_patch: Option<Value>,
 }
 
 /// An inserter's arm pictures (one layer each, shadows apart) and where its hand rests.
@@ -360,6 +371,7 @@ impl RenderLayer {
             // Their structures stand over the belt and its items; their belts are drawn separately.
             "underground-belt" | "splitter" | "lane-splitter" | "loader" | "loader-1x1" | "linked-belt" => Self::Object,
             "pipe"
+            | "infinity-pipe"
             | "pipe-to-ground"
             | "straight-rail"
             | "curved-rail-a"
@@ -497,9 +509,33 @@ impl EntityGraphics {
                 .unwrap_or_default();
             let parts = type_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
             let under_parts = type_under_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
-            let over_shadows = matches!(kind, "pipe" | "pipe-to-ground");
+            let over_shadows = matches!(kind, "pipe" | "infinity-pipe" | "pipe-to-ground");
+            // A gate's two animations under their names, so a piece can take one (see `Selector::piece`).
+            let source = if kind == "gate" {
+                let mut both = serde_json::Map::new();
+                both.insert("horizontal_animation".into(), source.clone());
+                if let Some(vertical) = proto.get("vertical_animation") {
+                    both.insert("vertical_animation".into(), vertical.clone());
+                }
+                Value::Object(both)
+            } else {
+                source.clone()
+            };
+            // The extra pictures of walls and gates (see the fields).
+            let extra = |key: &str| get_path(proto, key).cloned();
+            let (gate_patch, diode, filling, wall_patch) = match kind {
+                "wall" => {
+                    (extra("pictures.gate_connection_patch"), extra("wall_diode_red"), extra("pictures.filling"), None)
+                }
+                "gate" => (None, None, None, extra("wall_patch")),
+                _ => (None, None, None, None),
+            };
             let g = Self {
-                source: source.clone(),
+                source,
+                gate_patch,
+                diode,
+                filling,
+                wall_patch,
                 key,
                 belt,
                 belt_frames_per_tick,
@@ -611,6 +647,8 @@ const ALTERNATIVES: &[&str] = &[
     "single",
     "straight_vertical_single",
     "direction_in",
+    // A gate's pictures: the horizontal one when nothing says which (the probe in `from_prototype`).
+    "horizontal_animation",
 ];
 
 /// The layers of a picture (any prototype graphics value, such as a fluid box's `pipe_picture`) for
@@ -669,7 +707,11 @@ pub fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
                         };
                         d * frame_count(v).max(1)
                     }
-                    _ => 0,
+                    // A picture with variations (a wall's pieces): each variation's frames follow the last.
+                    _ => match num(v, "variation_count") {
+                        Some(n) if n > 1.0 => (sel.variation % n as u32) * frame_count(v).max(1),
+                        _ => 0,
+                    },
                 };
                 return resolve_animated(v, FrameBase::Index(base), out);
             }
@@ -699,6 +741,12 @@ pub fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
                     ..sel
                 };
                 return resolve(out_picture, facing, out);
+            }
+            // The named piece, when the object has it; a mod's picture without it takes the usual pick.
+            if let Some(piece) = sel.piece
+                && let Some(named) = o.get(piece)
+            {
+                return resolve(named, sel, out);
             }
             ALTERNATIVES.iter().filter_map(|k| o.get(*k)).any(|alt| resolve(alt, sel, out))
         }
@@ -1278,6 +1326,11 @@ mod tests {
         assert_eq!(g.render_layer, RenderLayer::Floor);
         let pipe = json!({"type": "pipe", "name": "p", "picture": pic});
         assert!(EntityGraphics::from_prototype(&pipe).expect("a pipe").over_shadows);
+        // An infinity pipe has the pipe's pictures, so it is drawn the same way.
+        let infinity = json!({"type": "infinity-pipe", "name": "p", "picture": pic});
+        let g = EntityGraphics::from_prototype(&infinity).expect("an infinity pipe");
+        assert!(g.over_shadows);
+        assert_eq!(g.render_layer, RenderLayer::Floor);
         let inserter = EntityGraphics::from_prototype(&inserter_proto(true)).expect("an inserter");
         assert!(!inserter.over_shadows, "an inserter's shadows still darken the ground");
     }
@@ -1486,5 +1539,51 @@ mod tests {
         let slots = RenderLayer::parse("lower-object").expect("a layer");
         assert!(bottom < slots && slots < top);
         assert_eq!(top, RenderLayer::Object);
+    }
+
+    /// The file names of a selection's layers, in order.
+    fn files(g: &EntityGraphics, sel: Selector) -> Vec<String> {
+        let mut out = Vec::new();
+        g.resolve(sel, &mut out);
+        out.iter().map(|l| l.rect.file.to_string()).collect()
+    }
+
+    #[test]
+    fn a_named_piece_is_taken_and_a_missing_one_falls_back() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let proto = json!({"type": "pipe", "pictures": {
+            "straight_vertical": leaf("v.png"),
+            "single": leaf("s.png"),
+        }});
+        let g = EntityGraphics::from_prototype(&proto).expect("a pipe");
+        let piece = |p| Selector { piece: Some(p), ..Default::default() };
+        assert_eq!(files(&g, piece("straight_vertical")), ["v.png"]);
+        assert_eq!(files(&g, Selector::default()), ["s.png"], "no piece: the usual pick");
+        assert_eq!(files(&g, piece("ending_up")), ["s.png"], "a piece the object lacks falls back");
+    }
+
+    #[test]
+    fn a_gate_resolves_both_animations_and_defaults_to_horizontal() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let proto = json!({"type": "gate", "horizontal_animation": leaf("h.png"), "vertical_animation": leaf("v.png")});
+        let g = EntityGraphics::from_prototype(&proto).expect("a gate");
+        assert_eq!(files(&g, Selector::default()), ["h.png"]);
+        assert_eq!(files(&g, Selector { piece: Some("vertical_animation"), ..Default::default() }), ["v.png"]);
+        assert_eq!(files(&g, Selector { piece: Some("horizontal_animation"), ..Default::default() }), ["h.png"]);
+    }
+
+    #[test]
+    fn a_leaf_with_variations_takes_its_variation_column() {
+        // Three variations of one frame, along one line: variation 2 is the third, variation 4 the second.
+        let proto = json!({"type": "wall", "pictures": {"single": {
+            "filename": "w.png", "width": 32, "height": 32, "variation_count": 3,
+        }}});
+        let g = EntityGraphics::from_prototype(&proto).expect("a wall");
+        let xs = |variation| {
+            let mut out = Vec::new();
+            g.resolve(Selector { variation, ..Default::default() }, &mut out);
+            out[0].rect.x
+        };
+        assert_eq!((xs(0), xs(2), xs(4)), (0, 64, 32));
     }
 }
