@@ -480,7 +480,8 @@ def parse_ready(line):
 def client_failure(log_path, code):
     """The message for a failed client: its exit code (or the signal that killed it), then the end of its log."""
     if code < 0:
-        head = f"the client was killed (signal {-code}; the tool kills it after its --timeout + 30 s):\n"
+        why = "; possibly by this tool, after its --timeout + 30 s" if -code == signal.SIGKILL else ""
+        head = f"the client was killed (signal {-code}{why}):\n"
     else:
         head = f"the client failed (exit code {code}):\n"
     return head + log_path.read_text()[-3000:]

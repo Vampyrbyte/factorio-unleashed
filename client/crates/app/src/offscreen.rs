@@ -167,8 +167,8 @@ pub fn run(req: Request) -> Result<()> {
         }
         if now - started > req.timeout {
             match target {
-                Some(t) => bail!("no message past tick {t} arrived within {:?}", req.timeout),
-                None => bail!("the view didn't settle within {:?}: {progress:?}", req.timeout),
+                Some(t) if !game.stopped() => bail!("no message past tick {t} arrived within {:?}", req.timeout),
+                _ => bail!("the view didn't settle within {:?}: {progress:?}", req.timeout),
             }
         }
         std::thread::sleep(Duration::from_millis(5));
