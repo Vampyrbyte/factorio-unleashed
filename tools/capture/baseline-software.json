@@ -1,0 +1,133 @@
+{
+ "_doc": "Expected scores per case in cases.json (harness.py; --update-baseline rewrites the scores).",
+ "tolerance": {
+  "mae": 0.5,
+  "over8": 1.0,
+  "over32": 0.5,
+  "psnr": 0.5
+ },
+ "cases": {
+  "belt-ends": {
+   "mae": 6.18,
+   "over8": 33.76,
+   "over32": 1.79,
+   "psnr": 28.98
+  },
+  "belt-seams": {
+   "mae": 5.4,
+   "over8": 28.24,
+   "over32": 1.06,
+   "psnr": 29.68
+  },
+  "belts": {
+   "mae": 5.42,
+   "over8": 28.44,
+   "over32": 1.16,
+   "psnr": 29.83
+  },
+  "entities": {
+   "mae": 7.68,
+   "over8": 41.15,
+   "over32": 2.79,
+   "psnr": 26.46
+  },
+  "ghosts": {
+   "mae": 9.63,
+   "over8": 68.78,
+   "over32": 10.35,
+   "psnr": 24.77
+  },
+  "inserters": {
+   "mae": 12.65,
+   "over8": 59.27,
+   "over32": 11.1,
+   "psnr": 22.03
+  },
+  "logistics": {
+   "mae": 10.04,
+   "over8": 48.8,
+   "over32": 6.56,
+   "psnr": 24.01
+  },
+  "machines": {
+   "mae": 10.42,
+   "over8": 50.28,
+   "over32": 7.23,
+   "psnr": 23.35
+  },
+  "movers": {
+   "mae": 8.81,
+   "over8": 45.26,
+   "over32": 4.28,
+   "psnr": 25.42
+  },
+  "natural": {
+   "mae": 13.76,
+   "over8": 65.73,
+   "over32": 14.99,
+   "psnr": 22.02
+  },
+  "open-water": {
+   "mae": 5.12,
+   "over8": 25.11,
+   "over32": 4.68,
+   "psnr": 27.62
+  },
+  "pipe-ends": {
+   "mae": 11.17,
+   "over8": 76.62,
+   "over32": 16.75,
+   "psnr": 23.87,
+   "tolerance": {
+    "over8": 1.5,
+    "over32": 1.25
+   },
+   "note": "2026-12-24, four runs: the game's own picture of the grass varies between sessions: >8 by 0.98, >32 by 0.85"
+  },
+  "shore": {
+   "mae": 7.22,
+   "over8": 38.13,
+   "over32": 3.45,
+   "psnr": 27.1
+  },
+  "small-wires": {
+   "mae": 7.03,
+   "over8": 41.15,
+   "over32": 0.76,
+   "psnr": 28.61
+  },
+  "splitters": {
+   "mae": 13.1,
+   "over8": 58.7,
+   "over32": 11.26,
+   "psnr": 22.09,
+   "tolerance": {
+    "over32": 0.75
+   },
+   "note": "2026-12-24, four runs: >32 varied by 0.44"
+  },
+  "steam-engine": {
+   "mae": 9.12,
+   "over8": 46.66,
+   "over32": 7.91,
+   "psnr": 24.63,
+   "tolerance": {
+    "over8": 1.5,
+    "over32": 1.0
+   },
+   "note": "2026-12-24, four runs: the game's plume follows the wind, and the client draws none here yet: >32 varied by 0.62"
+  },
+  "transitions": {
+   "mae": 8.72,
+   "over8": 43.94,
+   "over32": 5.74,
+   "psnr": 25.54
+  },
+  "wires": {
+   "mae": 7.02,
+   "over8": 39.34,
+   "over32": 1.5,
+   "psnr": 28.08
+  }
+ }
+}
