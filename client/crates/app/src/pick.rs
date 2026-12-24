@@ -1,7 +1,7 @@
 //! The static entity under a point of the map: what a click or the cursor picks.
 //!
 //! Only static entities are picked (movers aren't yet). Of those under the point, a building
-//! beats a resource, then the smaller selection box wins, then the lower unit number.
+//! beats a resource or a floor's ghost, then the smaller selection box wins, then the lower unit number.
 
 use unleashed_assets::CollisionDb;
 use unleashed_protocol::{FIXED_ONE, Target};
@@ -18,12 +18,12 @@ pub struct Picked {
 /// The static entity under `p` (tiles), if any.
 ///
 /// Only the chunk holding `p` and its eight neighbours are looked at. Among the entities whose
-/// selection box holds `p`, one that isn't a resource beats a resource, then the smaller box wins,
+/// selection box holds `p`, one that isn't a resource or a tile ghost beats one that is, then the smaller box wins,
 /// then the lower unit number.
 pub fn pick(world: &World, p: [f64; 2]) -> Option<Picked> {
     let size = CHUNK_SIZE as f64;
     let (cx, cy) = ((p[0] / size).floor() as i32, (p[1] / size).floor() as i32);
-    // Ranks a candidate by (is a resource, area, unit): the smallest key wins.
+    // Ranks a candidate by (lies on the ground, area, unit): the smallest key wins.
     let mut best: Option<((bool, f64, u64), Picked)> = None;
     for dx in -1..=1 {
         for dy in -1..=1 {
@@ -31,12 +31,12 @@ pub fn pick(world: &World, p: [f64; 2]) -> Option<Picked> {
             for e in &chunk.entities {
                 let Some(proto) = world.entity_protos.get(&e.proto) else { continue };
                 // A ghost is picked by the entity it stands for, and ranks as a building.
-                let (shape, resource) = match e.ghost {
+                let (shape, on_ground) = match e.ghost {
                     Some(stands_for) => match world.entity_protos.get(&stands_for) {
                         Some(s) => (s, false),
                         None => continue,
                     },
-                    None => (proto, proto.kind == "resource"),
+                    None => (proto, matches!(proto.kind.as_str(), "resource" | "tile-ghost")),
                 };
                 let b = turn_box(shape.selection.map(f64::from), e.dir);
                 let (ox, oy) = (e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE);
@@ -45,7 +45,7 @@ pub fn pick(world: &World, p: [f64; 2]) -> Option<Picked> {
                     continue;
                 }
                 let area = (sel[2] - sel[0]) * (sel[3] - sel[1]);
-                let key = (resource, area, e.unit);
+                let key = (on_ground, area, e.unit);
                 let picked = Picked { target: Target { unit: e.unit, proto: e.proto, x: e.x, y: e.y }, sel };
                 let better = match &best {
                     None => true,
@@ -60,7 +60,7 @@ pub fn pick(world: &World, p: [f64; 2]) -> Option<Picked> {
     best.map(|(_, p)| p)
 }
 
-/// Orders two candidates' keys (resource flag, area, unit): the one to pick first is `Less`.
+/// Orders two candidates' keys (on-the-ground flag, area, unit): the one to pick first is `Less`.
 fn rank(a: (bool, f64, u64), b: (bool, f64, u64)) -> std::cmp::Ordering {
     a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
 }
@@ -121,6 +121,7 @@ mod tests {
             mirror: false,
             joined: 0,
             heat_joined: 0,
+            cliff: None,
         };
         w.chunks.get_mut(&(0, 0)).unwrap().entities.push(e);
     }
@@ -139,6 +140,17 @@ mod tests {
         let got = pick(&w, [3.6, 3.4]).unwrap();
         assert_eq!(got.target.unit, 2);
         assert_eq!(got.sel, [3.0, 3.0, 4.0, 4.0]);
+    }
+
+    #[test]
+    fn picks_a_building_over_a_floors_ghost() {
+        let mut w = world();
+        w.entity_protos.get_mut(&13).unwrap().kind = "tile-ghost".into();
+        w.entity_protos.get_mut(&13).unwrap().selection = [-0.4, -0.4, 0.4, 0.4];
+        place(&mut w, 13, 3.5, 3.5, 1);
+        assert_eq!(pick(&w, [3.5, 3.5]).unwrap().target.unit, 1, "alone it is picked");
+        place(&mut w, 10, 3.5, 3.5, 2);
+        assert_eq!(pick(&w, [3.5, 3.5]).unwrap().target.unit, 2, "its smaller box doesn't win");
     }
 
     #[test]

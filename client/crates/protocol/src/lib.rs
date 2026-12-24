@@ -57,6 +57,18 @@ pub struct Target {
     pub y: i64,
 }
 
+/// The hand's stack a fast transfer puts in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldStack {
+    pub item: String,
+    /// The main inventory slot (1-based) it is in.
+    pub slot: u32,
+    /// Names the drag: the bridge counts the stack down over its entities.
+    pub drag: u32,
+    /// How many the hand holds, on a drag's first entity only.
+    pub count: Option<u32>,
+}
+
 /// What the caller asks the network thread to send.
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -130,6 +142,46 @@ pub enum Command {
         x: i64,
         y: i64,
         id: u32,
+    },
+    /// Drop one `item` of the hand's stack on the spot `x`, `y` (1/256 tile, as the build's). The bridge
+    /// puts it into the entity there if it takes it, else on a belt or on the ground. `slot`: the main
+    /// inventory slot (1-based) the hand holds it from (`hs`).
+    Drop {
+        item: String,
+        x: i64,
+        y: i64,
+        slot: Option<u32>,
+    },
+    /// Ctrl + click: put the hand's stack into `target` (`held`), or take what it has out (`held` None).
+    /// `half`: half the stack (the split control). `held` is sent with the hand's stack and its drag
+    /// (see `HeldStack`).
+    Fast {
+        target: Target,
+        half: bool,
+        held: Option<HeldStack>,
+    },
+    /// Paste the settings `source` has (the copied entity) onto `target`: the bridge copies what the two
+    /// have in common, as the game does. `source` is sent as `f` (unit, proto, x, y).
+    PasteSettings {
+        source: Target,
+        target: Target,
+    },
+    /// Lay the floor `item` on the `n` by `n` brush centred at `x`, `y` (1/256 tile). `turned`: the item's
+    /// other tile (`r`). `slot`: the main inventory slot (1-based) the hand takes it from (`hs`).
+    LayFloor {
+        item: String,
+        x: i64,
+        y: i64,
+        n: u32,
+        turned: bool,
+        slot: Option<u32>,
+    },
+    /// Take up the floors under the `n` by `n` brush centred at `x`, `y` (1/256 tile), as the mine key does
+    /// with a floor in the hand.
+    MineFloor {
+        x: i64,
+        y: i64,
+        n: u32,
     },
 }
 
@@ -316,7 +368,12 @@ impl Session {
             | Command::PickupStop
             | Command::Rotate { .. }
             | Command::Build { .. }
-            | Command::PoleWires { .. }) => command_json(&c),
+            | Command::PoleWires { .. }
+            | Command::Fast { .. }
+            | Command::Drop { .. }
+            | Command::PasteSettings { .. }
+            | Command::LayFloor { .. }
+            | Command::MineFloor { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -430,8 +487,8 @@ fn hint_ask_messages(sides: &[(u64, u8)]) -> Vec<Value> {
 }
 
 /// The message for each of the play commands (`walk`, `mine`, `mine_stop`, `pickup`,
-/// `pickup_stop`, `rotate`, `build`, `pole_wires`). Any other command gives no message here (see
-/// `Session::command`).
+/// `pickup_stop`, `rotate`, `build`, `pole_wires`, `fast`, `drop`, `paste_settings`). Any other
+/// command gives no message here (see `Session::command`).
 fn command_json(c: &Command) -> Vec<Value> {
     let target = |t: &Target| json!({"u": t.unit, "p": t.proto, "x": t.x, "y": t.y});
     let fixed = |v: f64| (v * FIXED_ONE).round() as i64;
@@ -485,6 +542,43 @@ fn command_json(c: &Command) -> Vec<Value> {
         Command::PoleWires { item, x, y, id } => {
             json!({"t": "pole_wires", "item": item, "x": x, "y": y, "i": id})
         }
+        Command::Fast { target: t, half, held } => {
+            let mut m = json!({"t": "fast"});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            m["half"] = json!(u8::from(*half));
+            if let Some(h) = held {
+                m["item"] = json!(h.item);
+                m["hs"] = json!(h.slot);
+                m["g"] = json!(h.drag);
+                if let Some(n) = h.count {
+                    m["n"] = json!(n);
+                }
+            }
+            m
+        }
+        Command::Drop { item, x, y, slot } => {
+            let mut m = json!({"t": "drop", "item": item, "x": x, "y": y});
+            if let Some(slot) = slot {
+                m["hs"] = json!(slot);
+            }
+            m
+        }
+        Command::PasteSettings { source, target: t } => {
+            let mut m = json!({"t": "paste_settings", "f": [source.unit, source.proto, source.x, source.y]});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            m
+        }
+        Command::LayFloor { item, x, y, n, turned, slot } => {
+            let mut m = json!({"t": "tile", "item": item, "x": x, "y": y, "n": n});
+            if *turned {
+                m["r"] = json!(1);
+            }
+            if let Some(slot) = slot {
+                m["hs"] = json!(slot);
+            }
+            m
+        }
+        Command::MineFloor { x, y, n } => json!({"t": "tile_mine", "x": x, "y": y, "n": n}),
         _ => return Vec::new(),
     };
     vec![m]
@@ -687,6 +781,65 @@ mod tests {
             command_json(&c),
             [json!({"t": "pole_wires", "item": "small-electric-pole", "x": 1280, "y": -512, "i": 9})]
         );
+    }
+
+    #[test]
+    fn fast_says_the_target_and_half_and_the_held_stack_only_when_given() {
+        let target = Target { unit: 7, proto: 3, x: 512, y: -256 };
+        let bare = Command::Fast { target, half: true, held: None };
+        assert_eq!(command_json(&bare), [json!({"t": "fast", "u": 7, "p": 3, "x": 512, "y": -256, "half": 1})]);
+        let held = |count| Command::Fast {
+            target,
+            half: false,
+            held: Some(HeldStack { item: "explosives".into(), slot: 4, drag: 2, count }),
+        };
+        assert_eq!(
+            command_json(&held(Some(50))),
+            [json!({"t": "fast", "u": 7, "p": 3, "x": 512, "y": -256, "half": 0,
+                "item": "explosives", "hs": 4, "g": 2, "n": 50})]
+        );
+        let later = &command_json(&held(None))[0];
+        assert_eq!((later["g"].as_u64(), later.get("n")), (Some(2), None));
+    }
+
+    #[test]
+    fn drop_says_what_where_and_which_slot_only_when_given() {
+        let drop = |slot| Command::Drop { item: "explosives".into(), x: -51200, y: -71680, slot };
+        assert_eq!(
+            command_json(&drop(Some(3))),
+            [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680, "hs": 3})]
+        );
+        assert_eq!(command_json(&drop(None)), [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680})]);
+    }
+
+    #[test]
+    fn paste_settings_says_the_source_then_the_target() {
+        let source = Target { unit: 7, proto: 3, x: 512, y: -256 };
+        let target = Target { unit: 8, proto: 3, x: 1280, y: -256 };
+        let c = Command::PasteSettings { source, target };
+        assert_eq!(
+            command_json(&c),
+            [json!({"t": "paste_settings", "f": [7, 3, 512, -256], "u": 8, "p": 3, "x": 1280, "y": -256})]
+        );
+    }
+
+    #[test]
+    fn lay_floor_says_what_where_size_and_slot_and_the_turn_only_when_set() {
+        let lay = |turned, slot| Command::LayFloor { item: "concrete".into(), x: -50688, y: 1024, n: 2, turned, slot };
+        assert_eq!(
+            command_json(&lay(false, None)),
+            [json!({"t": "tile", "item": "concrete", "x": -50688, "y": 1024, "n": 2})]
+        );
+        assert_eq!(
+            command_json(&lay(true, Some(4))),
+            [json!({"t": "tile", "item": "concrete", "x": -50688, "y": 1024, "n": 2, "r": 1, "hs": 4})]
+        );
+    }
+
+    #[test]
+    fn mine_floor_says_the_brush() {
+        let c = Command::MineFloor { x: 256, y: -512, n: 3 };
+        assert_eq!(command_json(&c), [json!({"t": "tile_mine", "x": 256, "y": -512, "n": 3})]);
     }
 
     #[test]

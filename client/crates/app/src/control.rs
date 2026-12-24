@@ -20,6 +20,71 @@ pub enum BuildMode {
     SuperForced,
 }
 
+/// The entities a held key acts on as the cursor comes to them, each once until another one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EachEntity {
+    /// The entity last acted on.
+    last: Option<Target>,
+}
+
+impl EachEntity {
+    /// The entity to act on now: `target` when it isn't the last one, which it then becomes. The cursor over
+    /// nothing changes nothing.
+    pub fn due(&mut self, target: Option<Target>) -> Option<Target> {
+        let target = target?;
+        if self.last == Some(target) {
+            return None;
+        }
+        self.last = Some(target);
+        Some(target)
+    }
+}
+
+/// A fast transfer held down: Ctrl + click, dragged from entity to entity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FastDrag {
+    pub half: bool,
+    /// The item the hand held at the press: it is put in. None: the hand was empty, and items are taken out.
+    pub item: Option<String>,
+    /// Whether an entity was sent yet: the first one names the stack's size.
+    pub started: bool,
+    /// The entities sent, so each is sent once as the cursor comes to it.
+    each: EachEntity,
+}
+
+impl FastDrag {
+    /// A drag that has sent nothing yet.
+    pub fn start(half: bool, item: Option<String>) -> Self {
+        Self { half, item, started: false, each: EachEntity::default() }
+    }
+
+    /// The entity to transfer with now (see `EachEntity::due`).
+    pub fn due(&mut self, target: Option<Target>) -> Option<Target> {
+        self.each.due(target)
+    }
+}
+
+/// The fast transfer a press of `input` with `mods` starts: Some(half). None when it isn't one of its
+/// controls.
+pub fn fast_mode(kb: &Keybinds, input: Input, mods: Mods) -> Option<bool> {
+    if kb.pressed(Control::FastTransfer, input, mods) {
+        Some(false)
+    } else if kb.pressed(Control::FastSplit, input, mods) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Whether a press of `input` with `mods` starts mining: the mine control whatever the modifiers, but
+/// not a fast transfer (Ctrl + right mouse button is both) nor a copy of settings (Shift + right mouse
+/// button by default).
+pub fn mines(kb: &Keybinds, input: Input, mods: Mods) -> bool {
+    kb.held(Control::Mine, input)
+        && fast_mode(kb, input, mods).is_none()
+        && !kb.pressed(Control::CopySettings, input, mods)
+}
+
 /// Whether the hand builds now: always for a press, whatever the preview says; else where the
 /// preview is buildable and the drag is due at `fp`.
 pub fn build_due(pressed: bool, verdict: Verdict, drag: &Drag, fp: [f64; 4]) -> bool {
@@ -77,6 +142,9 @@ pub fn walk_dir(up: bool, down: bool, left: bool, right: bool) -> Option<u8> {
     }
 }
 
+/// The time between two drops while the drop key is held: 10 ticks (measured in the game).
+pub const DROP_EVERY: Duration = Duration::from_micros(166_667);
+
 /// Held input, and what was last sent for it.
 #[derive(Default)]
 pub struct Controls {
@@ -100,9 +168,21 @@ pub struct Controls {
     pub pole_drag: Option<PoleDrag>,
     /// An underground belt drag in progress (the build key held with underground belts in the hand).
     pub under_drag: Option<UndergroundDrag>,
+    /// A fast transfer held down (Ctrl + click), see `FastDrag`.
+    pub fast: Option<FastDrag>,
+    /// A paste of settings held down with an empty hand (Shift + click), see `EachEntity`.
+    pub paste: Option<EachEntity>,
     /// A rotate key was pressed mid-drag with belts in the hand: the turn is made in the frame, where
     /// the preview and the character's position are known. The value is whether its builds are ghosts.
     pub turn_pending: Option<bool>,
+    /// The floor brush last laid (its north-west tile) while the build key is held (see `floor_brush::laid`).
+    pub floor_drag: Option<[i64; 2]>,
+    /// The floor brush last taken up (its north-west tile) while the mine key is held over a floor.
+    pub floor_mine: Option<[i64; 2]>,
+    /// The mine key takes up floors this frame, not ore: `due` sends no `Mine` then.
+    pub floor_mining: bool,
+    /// When the held drop key last dropped (see `drop_due`).
+    pub drop: Option<Instant>,
     sent_walk: Option<(Option<u8>, Instant)>,
     sent_mine: Option<(Option<Target>, Instant)>,
     sent_pick: Option<Instant>,
@@ -123,7 +203,26 @@ impl Controls {
         self.right = false;
         self.mine = false;
         self.pick = false;
+        self.fast = None;
+        self.paste = None;
+        self.floor_mine = None;
+        self.floor_mining = false;
+        self.drop = None;
         self.stop_building();
+    }
+
+    /// Whether a held drop is due at `now`. Then the next one is counted from when this one was due, so a late
+    /// frame doesn't slow the drops. Once the drop after it is due as well (a stall), it drops one, and counts on
+    /// from `now`.
+    pub fn drop_due(&mut self, now: Instant) -> bool {
+        let Some(last) = self.drop else { return false };
+        if now.saturating_duration_since(last) < DROP_EVERY {
+            return false;
+        }
+        let due = last + DROP_EVERY;
+        let behind = now.saturating_duration_since(due);
+        self.drop = Some(if behind >= DROP_EVERY { now } else { due });
+        true
     }
 
     /// Lets go of the build key: no build is held, and a drag's next build is due wherever it is.
@@ -135,6 +234,7 @@ impl Controls {
         self.pole_drag = None;
         self.under_drag = None;
         self.turn_pending = None;
+        self.floor_drag = None;
     }
 
     /// A build input pressed or let go (not in the map view: the map view has no building). A press
@@ -176,7 +276,7 @@ impl Controls {
             }
         }
 
-        if self.mine {
+        if self.mine && !self.floor_mining {
             let due = match self.sent_mine {
                 Some((last, t)) => last != target || repeat(t),
                 None => true,
@@ -205,6 +305,7 @@ impl Controls {
 mod tests {
     use super::*;
     use winit::event::MouseButton;
+    use winit::keyboard::KeyCode;
 
     fn ms(t0: Instant, n: u64) -> Instant {
         t0 + Duration::from_millis(n)
@@ -212,6 +313,147 @@ mod tests {
 
     fn tgt(unit: u64) -> Target {
         Target { unit, proto: 1, x: 0, y: 0 }
+    }
+
+    #[test]
+    fn a_fast_drag_sends_each_entity_once_as_the_cursor_comes_to_it() {
+        let mut d = FastDrag::start(false, Some("explosives".into()));
+        assert_eq!(d.due(Some(tgt(1))), Some(tgt(1)));
+        assert_eq!(d.due(Some(tgt(1))), None, "still on the same entity");
+        assert_eq!(d.due(None), None, "over nothing changes nothing");
+        assert_eq!(d.due(Some(tgt(1))), None, "still the same entity after nothing");
+        assert_eq!(d.due(Some(tgt(2))), Some(tgt(2)));
+        assert_eq!(d.due(Some(tgt(1))), Some(tgt(1)), "back on an entity after another one");
+        assert!(!d.started, "nothing sent yet: the caller sets it");
+    }
+
+    #[test]
+    fn fast_mode_tells_transfer_from_split_and_a_plain_click() {
+        let kb = Keybinds::parse("");
+        let ctrl = Mods { control: true, ..Mods::default() };
+        let right = Input::Mouse(MouseButton::Right);
+        assert_eq!(fast_mode(&kb, left(), ctrl), Some(false));
+        assert_eq!(fast_mode(&kb, right, ctrl), Some(true));
+        assert_eq!(fast_mode(&kb, left(), Mods::default()), None);
+        assert_eq!(fast_mode(&kb, right, Mods::default()), None);
+    }
+
+    #[test]
+    fn a_held_drop_is_due_every_ten_ticks() {
+        let t0 = Instant::now();
+        let us = |n: u64| t0 + Duration::from_micros(n);
+        let mut c = Controls { drop: Some(t0), ..Default::default() };
+        assert!(!c.drop_due(us(166_666)), "not before 10 ticks");
+        assert!(c.drop_due(us(166_667)), "once at 10 ticks");
+        assert!(!c.drop_due(us(166_668)), "the next is 10 ticks on");
+    }
+
+    #[test]
+    fn a_held_drop_gives_six_a_second_at_sixty_frames() {
+        let t0 = Instant::now();
+        let mut c = Controls { drop: Some(t0), ..Default::default() };
+        // The press dropped at t0; the frames after it, 60 a second.
+        let drops = (1..=60).filter(|&i| c.drop_due(t0 + Duration::from_micros(16_667 * i))).count();
+        assert_eq!(drops, 6);
+    }
+
+    #[test]
+    fn a_stall_drops_one_item_and_counts_on_from_it() {
+        let t0 = Instant::now();
+        let mut c = Controls { drop: Some(t0), ..Default::default() };
+        for stall in [Duration::from_millis(450), Duration::from_secs(1)] {
+            let late = t0 + stall;
+            c.drop = Some(t0);
+            assert!(c.drop_due(late));
+            assert!(!c.drop_due(late), "one drop for the stall");
+            assert!(!c.drop_due(late + Duration::from_micros(166_666)));
+            assert!(c.drop_due(late + Duration::from_micros(166_667)));
+        }
+    }
+
+    #[test]
+    fn release_all_stops_a_held_drop() {
+        let t0 = Instant::now();
+        let mut c = Controls { drop: Some(t0), ..Default::default() };
+        c.release_all();
+        assert!(!c.drop_due(t0 + Duration::from_secs(1)));
+        assert_eq!(c.drop, None);
+    }
+
+    #[test]
+    fn stop_building_and_release_all_clear_the_floor_drags() {
+        let drags = || Controls {
+            build: Some(BuildMode::Normal),
+            floor_drag: Some([1, 2]),
+            floor_mine: Some([3, 4]),
+            floor_mining: true,
+            ..Default::default()
+        };
+        let mut c = drags();
+        c.stop_building();
+        assert_eq!(c.floor_drag, None);
+        assert_eq!((c.floor_mine, c.floor_mining), (Some([3, 4]), true), "the mine drag is the mine key's");
+        let mut c = drags();
+        c.release_all();
+        assert_eq!((c.floor_drag, c.floor_mine, c.floor_mining), (None, None, false));
+    }
+
+    #[test]
+    fn a_floor_under_the_mine_key_sends_no_mine_and_stops_one_sent_before() {
+        let t0 = Instant::now();
+        let mut c = Controls { mine: true, floor_mining: true, ..Default::default() };
+        assert!(c.due(t0, Some(tgt(1)), [0.0, 0.0]).is_empty(), "no mine for a floor");
+        c.floor_mining = false;
+        let sent = c.due(ms(t0, 10), Some(tgt(1)), [0.0, 0.0]);
+        assert!(matches!(sent.as_slice(), [Command::Mine { .. }]));
+        c.floor_mining = true;
+        let sent = c.due(ms(t0, 20), Some(tgt(1)), [0.0, 0.0]);
+        assert!(matches!(sent.as_slice(), [Command::MineStop]), "the mine before is stopped");
+        assert!(c.due(ms(t0, 30), Some(tgt(1)), [0.0, 0.0]).is_empty());
+    }
+
+    #[test]
+    fn mines_is_the_mine_control_except_for_a_fast_transfer() {
+        let kb = Keybinds::parse("");
+        let right = Input::Mouse(MouseButton::Right);
+        let ctrl = Mods { control: true, ..Mods::default() };
+        assert!(mines(&kb, right, Mods::default()), "a plain right click mines");
+        assert!(!mines(&kb, right, shift()), "Shift + right click copies settings, it doesn't mine");
+        assert!(!mines(&kb, right, ctrl), "Ctrl + right click is a split");
+        assert!(!mines(&kb, left(), Mods::default()));
+    }
+
+    #[test]
+    fn mining_with_another_key_keeps_shift() {
+        let kb = Keybinds::parse("[controls]\nmine=G\n");
+        let g = Input::Key(KeyCode::KeyG);
+        assert!(mines(&kb, g, shift()), "Shift + G still mines");
+        assert!(mines(&kb, g, Mods::default()));
+    }
+
+    #[test]
+    fn each_entity_is_due_once_as_the_cursor_comes_to_it() {
+        let mut each = EachEntity::default();
+        assert_eq!(each.due(Some(tgt(1))), Some(tgt(1)));
+        assert_eq!(each.due(Some(tgt(1))), None, "still on the same entity");
+        assert_eq!(each.due(None), None, "over nothing changes nothing");
+        assert_eq!(each.due(Some(tgt(1))), None, "still the same entity after nothing");
+        assert_eq!(each.due(Some(tgt(2))), Some(tgt(2)));
+        assert_eq!(each.due(Some(tgt(1))), Some(tgt(1)), "back on an entity after another one");
+    }
+
+    #[test]
+    fn release_all_lets_go_of_a_paste() {
+        let mut c = Controls { paste: Some(EachEntity::default()), ..Default::default() };
+        c.release_all();
+        assert!(c.paste.is_none());
+    }
+
+    #[test]
+    fn release_all_lets_go_of_a_fast_drag() {
+        let mut c = Controls { fast: Some(FastDrag::start(true, None)), ..Default::default() };
+        c.release_all();
+        assert!(c.fast.is_none());
     }
 
     #[test]
