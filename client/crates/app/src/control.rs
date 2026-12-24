@@ -40,6 +40,36 @@ impl EachEntity {
     }
 }
 
+/// How often a held repair is sent again to the same building: 150 ms (the bridge's repair lasts 30 ticks).
+pub const REPAIR_EVERY: Duration = Duration::from_millis(150);
+
+/// A repair held down: the build key with a repair tool in the hand, over a damaged building.
+#[derive(Default)]
+pub struct RepairHold {
+    /// The building the last repair was sent for, and when it was sent.
+    last: Option<(Target, Instant)>,
+}
+
+impl RepairHold {
+    /// The repair to send now for `target` (the building under the cursor, None over nothing). `Some(Some(t))`
+    /// when `t` isn't the last one or `REPAIR_EVERY` has passed since it was sent; `Some(None)` once, when there
+    /// is no target now and there was one (the stop); else None.
+    pub fn due(&mut self, now: Instant, target: Option<Target>) -> Option<Option<Target>> {
+        match (target, self.last) {
+            (Some(t), Some((last, sent))) if last == t && now.saturating_duration_since(sent) < REPAIR_EVERY => None,
+            (Some(t), _) => {
+                self.last = Some((t, now));
+                Some(Some(t))
+            }
+            (None, Some(_)) => {
+                self.last = None;
+                Some(None)
+            }
+            (None, None) => None,
+        }
+    }
+}
+
 /// A fast transfer held down: Ctrl + click, dragged from entity to entity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FastDrag {
@@ -170,6 +200,8 @@ pub struct Controls {
     pub under_drag: Option<UndergroundDrag>,
     /// A fast transfer held down (Ctrl + click), see `FastDrag`.
     pub fast: Option<FastDrag>,
+    /// A repair held down (the build key with a repair tool over a damaged building), see `RepairHold`.
+    pub repair: RepairHold,
     /// A paste of settings held down with an empty hand (Shift + click), see `EachEntity`.
     pub paste: Option<EachEntity>,
     /// A rotate key was pressed mid-drag with belts in the hand: the turn is made in the frame, where
@@ -346,6 +378,28 @@ mod tests {
         assert_eq!(d.due(Some(tgt(2))), Some(tgt(2)));
         assert_eq!(d.due(Some(tgt(1))), Some(tgt(1)), "back on an entity after another one");
         assert!(!d.started, "nothing sent yet: the caller sets it");
+    }
+
+    #[test]
+    fn a_held_repair_is_sent_for_a_new_building_and_again_every_150_ms() {
+        let t0 = Instant::now();
+        let mut r = RepairHold::default();
+        assert_eq!(r.due(t0, Some(tgt(1))), Some(Some(tgt(1))), "a new building at once");
+        assert_eq!(r.due(ms(t0, 100), Some(tgt(1))), None, "the same one, before 150 ms");
+        assert_eq!(r.due(ms(t0, 150), Some(tgt(1))), Some(Some(tgt(1))), "again at 150 ms");
+        assert_eq!(r.due(ms(t0, 160), Some(tgt(2))), Some(Some(tgt(2))), "another building at once");
+        assert_eq!(r.due(ms(t0, 170), Some(tgt(1))), Some(Some(tgt(1))), "and back to the first at once");
+    }
+
+    #[test]
+    fn letting_go_or_leaving_the_building_stops_once() {
+        let t0 = Instant::now();
+        let mut r = RepairHold::default();
+        assert_eq!(r.due(t0, None), None, "nothing held, nothing to stop");
+        r.due(t0, Some(tgt(1)));
+        assert_eq!(r.due(ms(t0, 10), None), Some(None), "the stop, once");
+        assert_eq!(r.due(ms(t0, 20), None), None);
+        assert_eq!(r.due(ms(t0, 30), Some(tgt(1))), Some(Some(tgt(1))), "a new repair after a stop");
     }
 
     #[test]

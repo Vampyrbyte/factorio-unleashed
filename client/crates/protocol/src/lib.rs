@@ -178,6 +178,13 @@ pub enum Command {
     Redo {
         id: u32,
     },
+    /// Repair with the repair tool `item` (held: its `slot` in the main inventory, `hs`) the building at `target`,
+    /// held with the build key; `None` stops the repair (`{"t":"repair"}`). See PROTOCOL.md's `repair`.
+    Repair {
+        target: Option<Target>,
+        item: String,
+        slot: Option<u32>,
+    },
     /// Lay the floor `item` on the `n` by `n` brush centred at `x`, `y` (1/256 tile). `turned`: the item's
     /// other tile (`r`). `slot`: the main inventory slot (1-based) the hand takes it from (`hs`).
     LayFloor {
@@ -386,6 +393,7 @@ impl Session {
             | Command::PasteSettings { .. }
             | Command::LayFloor { .. }
             | Command::MineFloor { .. }
+            | Command::Repair { .. }
             | Command::Undo { .. }
             | Command::Redo { .. }) => command_json(&c),
         };
@@ -501,7 +509,7 @@ fn hint_ask_messages(sides: &[(u64, u8)]) -> Vec<Value> {
 }
 
 /// The message for each of the play commands (`walk`, `mine`, `mine_stop`, `pickup`,
-/// `pickup_stop`, `rotate`, `build`, `pole_wires`, `fast`, `drop`, `paste_settings`). Any other
+/// `pickup_stop`, `rotate`, `build`, `pole_wires`, `fast`, `drop`, `paste_settings`, `repair`). Any other
 /// command gives no message here (see `Session::command`).
 fn command_json(c: &Command) -> Vec<Value> {
     let target = |t: &Target| json!({"u": t.unit, "p": t.proto, "x": t.x, "y": t.y});
@@ -586,6 +594,15 @@ fn command_json(c: &Command) -> Vec<Value> {
             m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
             m
         }
+        Command::Repair { target: Some(t), item, slot } => {
+            let mut m = json!({"t": "repair", "item": item});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            if let Some(slot) = slot {
+                m["hs"] = json!(slot);
+            }
+            m
+        }
+        Command::Repair { target: None, .. } => json!({"t": "repair"}),
         Command::Undo { id } => json!({"t": "undo", "h": id}),
         Command::Redo { id } => json!({"t": "redo", "h": id}),
         Command::LayFloor { item, x, y, n, turned, slot } => {
@@ -706,6 +723,20 @@ mod tests {
     fn undo_and_redo_say_which_action() {
         assert_eq!(command_json(&Command::Undo { id: 12 }), [json!({"t": "undo", "h": 12})]);
         assert_eq!(command_json(&Command::Redo { id: 12 }), [json!({"t": "redo", "h": 12})]);
+    }
+
+    #[test]
+    fn repair_names_the_target_and_the_tool_or_stops() {
+        let target = Target { unit: 7, proto: 3, x: 256, y: -128 };
+        let c = Command::Repair { target: Some(target), item: "repair-pack".into(), slot: Some(4) };
+        assert_eq!(
+            command_json(&c),
+            [json!({"t": "repair", "u": 7, "p": 3, "x": 256, "y": -128, "item": "repair-pack", "hs": 4})]
+        );
+        let c = Command::Repair { target: Some(target), item: "repair-pack".into(), slot: None };
+        assert!(command_json(&c)[0].get("hs").is_none());
+        let stop = Command::Repair { target: None, item: String::new(), slot: None };
+        assert_eq!(command_json(&stop), [json!({"t": "repair"})]);
     }
 
     #[test]

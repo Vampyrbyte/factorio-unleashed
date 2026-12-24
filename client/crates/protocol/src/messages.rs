@@ -503,11 +503,14 @@ pub enum ServerMsg {
     Welcome(Welcome),
     Protos(Parts<ProtoRow>),
     TileProtos(Parts<TileProtoRow>),
-    /// `iuse`: the items that lay a floor (kind "t"), part by part. The other kinds are not read here.
-    FloorItems {
+    /// `iuse`: what items do besides building their entity, part by part: the items that lay a floor
+    /// (kind "t", `floors`) and the repair tools (kind "h", `repair_tools`, by item name). The other kinds
+    /// are not read here.
+    ItemUses {
         part: u32,
         parts: u32,
-        items: Vec<FloorItem>,
+        floors: Vec<FloorItem>,
+        repair_tools: Vec<String>,
     },
     Ready,
     Chunk(ChunkMsg),
@@ -638,10 +641,11 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "welcome" => ServerMsg::Welcome(serde_json::from_value(v)?),
             "protos" => ServerMsg::Protos(serde_json::from_value(v)?),
             "tprotos" => ServerMsg::TileProtos(serde_json::from_value(v)?),
-            "iuse" => ServerMsg::FloorItems {
+            "iuse" => ServerMsg::ItemUses {
                 part: count(&v, "part"),
                 parts: count(&v, "parts"),
-                items: floor_items(array(&v, "l")),
+                floors: floor_items(array(&v, "l")),
+                repair_tools: repair_tools(array(&v, "l")),
             },
             "ready" => ServerMsg::Ready,
             "chunk" => ServerMsg::Chunk(serde_json::from_value(v)?),
@@ -834,6 +838,16 @@ fn floor_items(l: &[Value]) -> Vec<FloorItem> {
                 other: (!other.is_empty()).then(|| other.to_string()),
                 on: on?,
             })
+        })
+        .collect()
+}
+
+/// The repair tool rows of `iuse`: `[item, "h", speed, durability]`, as the item names. Other rows are left out.
+fn repair_tools(l: &[Value]) -> Vec<String> {
+    l.iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            (a.get(1)?.as_str()? == "h").then(|| a.first()?.as_str().map(str::to_owned)).flatten()
         })
         .collect()
 }
@@ -1064,10 +1078,11 @@ mod tests {
             ["bad","t","x","",[1,"no"]],
             ["cliff-explosives","c","destroy-cliffs",10,1.5]]}"#;
         let env = parse_line(line).unwrap();
-        let ServerMsg::FloorItems { part, parts, items } = env.msg else { panic!("not floor items") };
+        let ServerMsg::ItemUses { part, parts, floors, repair_tools } = env.msg else { panic!("not item uses") };
         assert_eq!((part, parts), (2, 3));
+        assert_eq!(repair_tools, ["repair-pack"]);
         assert_eq!(
-            items,
+            floors,
             vec![
                 FloorItem { item: "concrete".into(), tile: "concrete".into(), other: None, on: vec![3, 7] },
                 FloorItem {

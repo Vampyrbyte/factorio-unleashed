@@ -229,6 +229,8 @@ pub struct World {
     pub tile_protos: HashMap<u32, TileProto>,
     /// The items that lay a floor, by item name (`iuse`, kind "t").
     pub floor_items: HashMap<String, FloorItem>,
+    /// The repair tools' item names (`iuse`, kind "h").
+    pub repair_tools: HashSet<String>,
     pub prototypes_ready: bool,
     pub chunks: HashMap<(i32, i32), Chunk>,
     /// The controlled character: unit number and position in tiles.
@@ -309,6 +311,7 @@ impl Default for World {
             entity_protos: HashMap::new(),
             tile_protos: HashMap::new(),
             floor_items: HashMap::new(),
+            repair_tools: HashSet::new(),
             prototypes_ready: false,
             chunks: HashMap::new(),
             player: None,
@@ -359,6 +362,7 @@ impl World {
                 self.entity_protos.clear();
                 self.tile_protos.clear();
                 self.floor_items.clear();
+                self.repair_tools.clear();
                 self.item_protos.clear();
                 self.decorative_protos.clear();
                 self.prototypes_ready = false;
@@ -396,10 +400,11 @@ impl World {
                 self.dirty_tiles.extend(self.chunks.keys().copied());
                 self.tiles_rev += 1;
             }
-            ServerMsg::FloorItems { items, .. } => {
-                for item in items {
+            ServerMsg::ItemUses { floors, repair_tools, .. } => {
+                for item in floors {
                     self.floor_items.insert(item.item.clone(), item.clone());
                 }
+                self.repair_tools.extend(repair_tools.iter().cloned());
             }
             ServerMsg::Ready => self.prototypes_ready = true,
             ServerMsg::Chunk(c) => self.chunk(c),
@@ -943,8 +948,8 @@ mod tests {
     fn floor_items_are_kept_by_item_until_the_welcome() {
         let mut w = World::default();
         let concrete = FloorItem { item: "concrete".into(), tile: "concrete".into(), other: None, on: vec![3] };
-        w.apply(None, &ServerMsg::FloorItems { part: 1, parts: 2, items: vec![concrete.clone()] });
-        w.apply(None, &ServerMsg::FloorItems { part: 2, parts: 2, items: vec![] });
+        w.apply(None, &ServerMsg::ItemUses { part: 1, parts: 2, floors: vec![concrete.clone()], repair_tools: vec![] });
+        w.apply(None, &ServerMsg::ItemUses { part: 2, parts: 2, floors: vec![], repair_tools: vec![] });
         assert_eq!(w.floor_items.get("concrete"), Some(&concrete));
         let welcome = serde_json::from_value(json!({
             "v": 1, "surface": "nauvis", "si": 1, "u": 2, "x": 0, "y": 0
@@ -952,6 +957,21 @@ mod tests {
         .unwrap();
         w.apply(None, &ServerMsg::Welcome(welcome));
         assert!(w.floor_items.is_empty());
+    }
+
+    #[test]
+    fn repair_tools_are_kept_by_item_until_the_welcome() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"iuse","part":1,"parts":2,"l":[["repair-pack","h",2,300]]}"#);
+        feed(&mut w, r#"{"t":"iuse","part":2,"parts":2,"l":[["concrete","t","concrete","",[3]]]}"#);
+        assert!(w.repair_tools.contains("repair-pack"));
+        assert!(!w.repair_tools.contains("concrete"), "a floor is not a repair tool");
+        let welcome = serde_json::from_value(json!({
+            "v": 1, "surface": "nauvis", "si": 1, "u": 2, "x": 0, "y": 0
+        }))
+        .unwrap();
+        w.apply(None, &ServerMsg::Welcome(welcome));
+        assert!(w.repair_tools.is_empty());
     }
 
     #[test]

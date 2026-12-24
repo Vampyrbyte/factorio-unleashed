@@ -54,7 +54,9 @@ use winit::window::{Fullscreen, Window, WindowId};
 use belt_drag::start_due;
 use belts::dir4;
 use camera::{Camera, PanKeys};
-use control::{BuildMode, Controls, EachEntity, FastDrag, build_due, fast_mode, ghost_builds, mines, turn_ghost};
+use control::{
+    BuildMode, Controls, EachEntity, FastDrag, RepairHold, build_due, fast_mode, ghost_builds, mines, turn_ghost,
+};
 use floor_brush::FloorVerdict;
 use game::{Game, pose_velocity};
 use hand::{Hand, Slot, count, footprint, held_slot};
@@ -886,6 +888,7 @@ impl App {
                     lay_with_hand(game, &mut self.controls, pose.map(|p| p.pos), self.modifiers.shift_key());
                 }
                 build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
+                repair_with_hand(game, &mut self.controls, now);
                 fast_with_hand(game, &mut self.controls);
                 // A held drop key drops again every `DROP_EVERY`, on the spot under the cursor in this frame.
                 if self.controls.drop_due(now)
@@ -912,6 +915,7 @@ impl App {
                 self.controls.floor_mine = None;
                 self.controls.fast = None;
                 self.controls.paste = None;
+                self.controls.repair = RepairHold::default();
             }
             if self.follow
                 && let Some(pose) = pose
@@ -1076,6 +1080,28 @@ fn drop_one(game: &mut Game, at: [f64; 2]) {
     if let Some(command) = game.drop_command(at) {
         game.send(command);
     }
+}
+
+/// Sends the repair due now (see `RepairHold::due`): with the build key held and a repair tool in the hand, the
+/// damaged building under the cursor is repaired, and letting go stops it. A repair tool has no preview, so
+/// `build_with_hand` builds nothing with it.
+fn repair_with_hand(game: &mut Game, c: &mut Controls, now: Instant) {
+    let target = match game.hand.item.as_deref() {
+        Some(item) if c.build.is_some() && game.world.repair_tools.contains(item) => {
+            game.building_target().filter(|t| game.world.health.contains_key(&t.unit))
+        }
+        _ => None,
+    };
+    let Some(due) = c.repair.due(now, target) else { return };
+    let command = match due {
+        Some(target) => {
+            let item = game.hand.item.clone().unwrap_or_default();
+            let slot = held_slot(&game.world.main_slots, &item);
+            Command::Repair { target: Some(target), item, slot }
+        }
+        None => Command::Repair { target: None, item: String::new(), slot: None },
+    };
+    game.send(command);
 }
 
 /// Sends a fast transfer drag's command for the entity under the cursor, when the drag is due there (see
