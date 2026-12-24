@@ -15,7 +15,7 @@ keep player's main inventory sorted"), so an emptied slot can hold another stack
 
 ## FT1 (bridge): a drag spends one stack
 
-**Files:** `mod/scripts/ui_actions.lua` (`M.fast`), `docs/PROTOCOL.md`, `tests/world/04_ui_logistics_space.py`.
+**Files:** `mod/scripts/ui_actions.lua` (`M.fast`), `tools/protocol.py`, `docs/PROTOCOL.md`, `tests/world/04_ui_logistics_space.py`.
 
 **Steps:**
 1. `fast` gets an optional `g`, a whole number over 0 that names a drag. It only matters with `item`.
@@ -26,7 +26,8 @@ keep player's main inventory sorted"), so an emptied slot can hold another stack
    - The items come off with `puppet.take_held` as now, with the command's `hs`.
    - A drag that starts out of reach or on nothing still leaves its record, so the next entity goes on with it: write the record before those checks.
 2. A command without `g` behaves exactly as today.
-3. `docs/PROTOCOL.md`: the `fast` row and a row for `fst` in the table of messages the bridge sends. The comment above `M.fast` too.
+3. `docs/PROTOCOL.md`: the `fast` row and a row for `fst` in the table of messages the bridge sends, with `R` in its second column. `tools/protocol.py`: `fst` in
+   `RELIABLE`, with a check that `g` and `left` are whole numbers, as other messages have (the test harness checks every message against it). The comment above `M.fast` too.
 
 **Tests** (beside "Ctrl+click with the held stack's slot (hs)", with `set_slot` / `slot_now` where they are defined, putting back what they change; two chests in reach):
 - stacks of 3 and 5 of an item: `g` 1, `n` 3 into the first chest moves 3 and says `left` 0; `g` 1 without `n` on the second chest moves nothing, although 5 are still in the inventory;
@@ -89,10 +90,19 @@ keep player's main inventory sorted"), so an emptied slot can hold another stack
    - The mine block keeps its release as it is; a press sets `c.mine` to `mines(..) && !c.map`.
    - A press for which `fast_mode` is Some, outside the map view and with a game, sets `controls.fast` with the item from `game.hand.item` and calls `stop_building`.
    - Letting go of the input of either control (`kb.held`, whatever the modifiers) clears `controls.fast`. So does the map view key, beside its `stop_building`.
-5. `game.rs`: the size of the hand's stack, known only after a fast transfer. `fast_drag: u32` (the last drag's number) and `hand_left: Option<(String, u32)>` (the item, and how many of it the hand still holds).
+5. `game.rs`: the size of the hand's stack, known only after a fast transfer. `fast_drag: u32` (the last drag's number), `fast_item: Option<String>` (the item it puts in, set with it) and `hand_left: Option<(String, u32)>` (the item, and how many of it the hand still holds).
    - `pub fn fast_command(&mut self, drag: &FastDrag, target: Target) -> Option<Command>`: taking (`drag.item` None): `held` None. Putting: None unless the hand still holds that item and `held_slot(&self.world.main_slots, item)` is Some. For
      an entity that is the drag's first, `fast_drag` goes up by one and `count` is `hand_left`'s number when it is about this item, else the count in that slot. The caller sets `drag.started` when it sends.
-   - `ServerMsg::FastLeft` with `drag == self.fast_drag`, while the hand holds an item: `left` over 0 sets `hand_left` to (the hand's item, `left`); 0 clears the hand and `hand_left`, sets `hand_seen` to None and `hand_given_away: bool` to true.
+   - The rules are two private functions:
+     ```rust
+     #[derive(Debug, PartialEq, Eq)]
+     enum FastLeft { Ignore, Keep(u32), Empty }
+     /// What the bridge's count of the stack left after a fast transfer does to the hand: nothing when it is about an earlier drag, or the hand holds another item by now.
+     fn fast_left(hand: Option<&str>, sent: Option<&str>, drag: u32, current: u32, left: u32) -> FastLeft;
+     /// How many a new drag starts with: what the hand is known to hold of `item`, else its slot's count.
+     fn drag_count(hand_left: Option<&(String, u32)>, item: &str, slot_count: u32) -> u32;
+     ```
+   - `ServerMsg::FastLeft`, by `fast_left` (`current` is `fast_drag`, `sent` is `fast_item`): `left` over 0 sets `hand_left` to (the hand's item, `left`); 0 clears the hand and `hand_left`, sets `hand_seen` to None and `hand_given_away: bool` to true.
      Handle it where `game.rs` handles `PickedUp`.
    - `pub fn take_hand_given_away(&mut self) -> bool` returns the flag and resets it.
    - `pub fn forget_hand_left(&mut self)` sets `hand_left` to None.
@@ -104,8 +114,8 @@ keep player's main inventory sorted"), so an emptied slot can hold another stack
    - The branch that isn't playing clears `controls.fast` too.
 
 **Tests:** the command's JSON without `held`, with a count and without one; reading `fst`; the two controls' defaults and a config that rebinds them; `fast_mode` for both controls and a plain click; `mines` for a plain right click, with Shift
-and with Ctrl; `FastDrag::due` (once per entity, nothing over nothing, again on coming back to an entity after another one). For `Game`, if its tests can make one as others there do: `fst` with 0 empties the hand, with some left keeps
-it and the next drag's count is that number, another drag's `fst` changes nothing. If they can't, put the rule in a small pure function and test that, as `ran_out` is.
+and with Ctrl; `FastDrag::due` (once per entity, nothing over nothing, again on coming back to an entity after another one). `fast_left`: none left empties, some left
+keeps, and an earlier drag's number, an empty hand or another item in it is ignored. `drag_count`: the known number, and the slot's count when nothing or another item is known.
 
 **Out of scope:** drawing the held item's icon at the cursor, flying text, sounds, and quality in the client's slots.
 
@@ -117,7 +127,7 @@ it and the next drag's count is that number, another drag's `fst` changes nothin
 
 **Steps:**
 1. `control.lua`: a `place` entry for an entity takes `"insert": [[ITEM, COUNT], ...]`, put in with `e.insert`; what doesn't fit is added to `missing` as "insert ITEM". Not for ghosts. In `state`, each real entity gets `contents`: item name to
-   count over all its inventories (`e.get_max_inventory_index()`, `e.get_inventory(i)`, `get_contents()`), left out when empty. Document both.
+   count over all its inventories (`e.get_max_inventory_index()`, `e.get_inventory(i)`, `get_contents()`; an index whose inventory is nil is skipped), left out when empty. Document both.
 2. `auto.py`: an expected entity may have `contents`; when it does, it must equal the entity's (missing counts as `{}`). `describe` shows it. Checked in the file's own `--self-test`.
 3. `cases.json`, a line each, all with status "needs play test", `clear` 12, `research` true, `at` `-200,-280`, `play` steps of one or two sentences that name the keys as the other cases do ("your fast entity transfer key") and place things
    relative to the player, `controls` with those used, `expect` with `"exact": false`. Every auto script starts with a mouse step and a wait of 500 ms, and ends with a wait of 500 ms. Stacks that must be known use items nothing else gives
