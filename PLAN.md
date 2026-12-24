@@ -363,8 +363,12 @@ the runs are repetitive, so they go to a cheaper model). It drives `tools/captur
 - **`capture.py`:** one view. A separate Factorio instance with the bridge and the
   `unleashed-capture` mod paints test scenes (`--scene`) and takes `take_screenshot` of the
   view; the client's `--offscreen` render of the same view is compared with it.
-- **`harness.py`:** every case in `cases.json` in one session, scored against
-  `baseline.json`, with a `report.html`.
+- **`harness.py`:** every case in `cases.json` in one session, scored against a baseline, with a
+  `report.html`. `baseline.json` is for a client on a GPU, `baseline-software.json` for one on software
+  Vulkan; the harness picks by the renderer the client logs.
+- **Same tick, at noon:** both tools freeze the surface at noon (or `--daytime`) and take the client's
+  frame and the game's screenshot of one agreed tick. The client's `--sync` says when its view is ready and
+  is then told the tick. A game shot in the `on_tick` of tick S goes with the client's frame at S + 1.
 - **`diff.py`:** MAE, the share of pixels off by >8 and >32, PSNR, a heatmap and a side by side.
 - **`look.py`:** the human check: the game and the client live side by side, case by case
   (the player is moved to each case), with a pass/fail and note per case. For what stills
@@ -691,8 +695,8 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     15.33 -> 15.72 (arms in a different phase), the rest unchanged.
   - Known differences: tree leaves are tinted by plain multiplying (the game's tree shader blends its
     light tints differently: ours come out bluer and less red); ore under the machines scene's drills is
-    sparser; the steam-engine case was once drawn at night late in a long harness session (not
-    reproduced); additive glow may be brighter at night; belts and the radar flicker while their frames
+    sparser; the steam-engine case was once drawn at night late in a long harness session (the surface
+    ran into dusk: fixed 2026-12-24 by freezing it at noon); additive glow may be brighter at night; belts and the radar flicker while their frames
     load (left as is).
 
 ## Phase 1: the rest (planned 2026-12-03)
