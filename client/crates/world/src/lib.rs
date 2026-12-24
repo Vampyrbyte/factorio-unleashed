@@ -16,6 +16,31 @@ use unleashed_protocol::{
 pub const CHUNK_SIZE: i32 = 32;
 pub const TILES_PER_CHUNK: usize = (CHUNK_SIZE * CHUNK_SIZE) as usize;
 
+/// The cliff pieces the dump names (the orientations of a cliff prototype, with underscores): the 12 pairs of
+/// different sides and the 8 that end in `none`.
+pub const CLIFF_PIECES: [&str; 20] = [
+    "north_to_south",
+    "south_to_north",
+    "east_to_west",
+    "west_to_east",
+    "north_to_east",
+    "north_to_west",
+    "south_to_east",
+    "south_to_west",
+    "east_to_north",
+    "east_to_south",
+    "west_to_north",
+    "west_to_south",
+    "none_to_north",
+    "none_to_east",
+    "none_to_south",
+    "none_to_west",
+    "north_to_none",
+    "east_to_none",
+    "south_to_none",
+    "west_to_none",
+];
+
 #[derive(Debug, Clone)]
 pub struct EntityProto {
     pub name: String,
@@ -76,6 +101,9 @@ pub struct Entity {
     /// Reactors: the heat connections joined to another entity, as bit i - 1 for connection i (`extra.hc`).
     /// 0 without any, and on other entities.
     pub heat_joined: u32,
+    /// A cliff's piece (`extra.co`, its hyphens as underscores), an entry of `CLIFF_PIECES`. None for other
+    /// entities, and for a name that isn't a piece.
+    pub cliff: Option<&'static str>,
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
@@ -127,6 +155,11 @@ impl From<&EntityRecord> for Entity {
         // The joined sides: `pc` for pipes, `jn` for walls and heat pipes. The bridge sends one of them.
         let side_bits = |key: &str| extra.and_then(|e| e.get(key)).and_then(|v| u8::try_from(v.as_u64()?).ok());
         let joined = side_bits("pc").or_else(|| side_bits("jn")).unwrap_or(0);
+        // A cliff's piece, as the dump names it with hyphens (`east-to-south`).
+        let cliff = extra.and_then(|e| e.get("co")).and_then(|c| c.as_str()).and_then(|c| {
+            let name = c.replace('-', "_");
+            CLIFF_PIECES.iter().copied().find(|p| *p == name.as_str())
+        });
         Self {
             unit: r.unit,
             proto: r.proto,
@@ -145,6 +178,7 @@ impl From<&EntityRecord> for Entity {
             mirror: extra.and_then(|e| e.get("mr")).and_then(|m| m.as_u64()) == Some(1),
             joined,
             heat_joined: extra.and_then(|e| e.get("hc")).and_then(|h| u32::try_from(h.as_u64()?).ok()).unwrap_or(0),
+            cliff,
         }
     }
 }
@@ -789,6 +823,14 @@ mod tests {
     fn zero_or_bad_variation_means_none() {
         let e = Entity::from(&record(Some(json!({"tv": 0, "tc": "x", "u": "i"}))));
         assert_eq!((e.variation, e.tree_colour, e.belt_output), (None, None, false));
+    }
+
+    #[test]
+    fn cliff_piece_comes_from_extra_co_with_underscores() {
+        let piece = |extra| Entity::from(&record(extra)).cliff;
+        assert_eq!(piece(Some(json!({"co": "none-to-south"}))), Some("none_to_south"));
+        assert_eq!(piece(Some(json!({"co": "sideways"}))), None, "not a piece");
+        assert_eq!(piece(None), None);
     }
 
     #[test]

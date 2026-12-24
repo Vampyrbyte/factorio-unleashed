@@ -1448,7 +1448,11 @@ impl Game {
                 (Some(&speed), Some(m)) if m.working() => Some(radar_orientation(m.ticks, speed)),
                 _ => None,
             };
-            let (piece, wall) = joint_looks(&p.kind, x, y, dir16, looks.joined, joints);
+            // A cliff's own piece (from the bridge) replaces the joints, which cliffs don't have.
+            let (piece, wall) = match looks.cliff {
+                Some(c) => (Some(c), WallExtras::default()),
+                None => joint_looks(&p.kind, x, y, dir16, looks.joined, joints),
+            };
             let mut placed = Placed {
                 name: &p.name,
                 x,
@@ -1615,6 +1619,7 @@ impl Game {
                             fluid: Fluid::World { joined: &e.fluid_joined, open: &e.fluid_open, mirror: e.mirror },
                             joined: e.joined,
                             heat_joined: e.heat_joined,
+                            cliff: e.cliff,
                         },
                         None,
                         &mut self.boxes,
@@ -2445,6 +2450,8 @@ struct EntityLooks<'a> {
     joined: u8,
     /// A reactor's joined heat connections (see `Entity::heat_joined`).
     heat_joined: u32,
+    /// A cliff's piece (see `Entity::cliff`).
+    cliff: Option<&'static str>,
 }
 
 impl EntityLooks<'_> {
@@ -2456,6 +2463,7 @@ impl EntityLooks<'_> {
         fluid: Fluid::None,
         joined: 0,
         heat_joined: 0,
+        cliff: None,
     };
 }
 
@@ -2847,6 +2855,7 @@ mod tests {
             mirror: false,
             joined: 0,
             heat_joined: 0,
+            cliff: None,
         }
     }
 
@@ -3099,6 +3108,7 @@ mod tests {
             mirror: false,
             joined: 0,
             heat_joined: 0,
+            cliff: None,
         }
     }
 

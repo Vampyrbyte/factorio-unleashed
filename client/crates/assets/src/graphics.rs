@@ -129,7 +129,8 @@ pub struct Selector {
     pub stage: Option<u32>,
     /// A mover's pose (`movers::pose`); 0 the main picture.
     pub pose: u8,
-    /// A named piece of a picture object (a pipe's `straight_vertical`, a wall's `ending_left`): taken
+    /// A named piece of a picture object (a pipe's `straight_vertical`, a wall's `ending_left`, a cliff's
+    /// `none_to_south`): taken
     /// when the object has it, else the object's usual pick. Set from the neighbours (`joints`).
     pub piece: Option<&'static str>,
 }
@@ -462,6 +463,7 @@ fn type_keys(kind: &str) -> Option<&'static [&'static str]> {
         "inserter" => &["platform_picture"],
         "transport-belt" => &["belt_animation_set.animation_set"],
         "lamp" => &["picture_off"],
+        "cliff" => &["orientations"],
         "rocket-silo" => &["base_day_sprite"],
         "character" => &["animations"],
         "ammo-turret" | "electric-turret" | "fluid-turret" => {
@@ -494,6 +496,20 @@ fn type_under_parts(kind: &str) -> &'static [&'static str] {
 
 fn get_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(v, |v, k| v.get(k))
+}
+
+/// A cliff's pictures by piece: each orientation's `pictures`, under the orientation's name (the piece a
+/// `Selector` names, see `Selector::piece`).
+fn cliff_pieces(proto: &Value) -> Value {
+    let mut pieces = serde_json::Map::new();
+    if let Some(orientations) = proto.get("orientations").and_then(Value::as_object) {
+        for (name, orientation) in orientations {
+            if let Some(pictures) = orientation.get("pictures") {
+                pieces.insert(name.clone(), pictures.clone());
+            }
+        }
+    }
+    Value::Object(pieces)
 }
 
 /// A storage tank's window: its background picture and the centre of its window box (`[[x1, y1], [x2, y2]]`).
@@ -594,6 +610,8 @@ impl EntityGraphics {
                     both.insert("vertical_animation".into(), vertical.clone());
                 }
                 Value::Object(both)
+            } else if kind == "cliff" {
+                cliff_pieces(proto)
             } else {
                 source.clone()
             };
@@ -741,6 +759,8 @@ const ALTERNATIVES: &[&str] = &[
     "direction_in",
     // A gate's pictures: the horizontal one when nothing says which (the probe in `from_prototype`).
     "horizontal_animation",
+    // A cliff's pictures without a piece: the west-to-east one.
+    "west_to_east",
 ];
 
 /// The layers of a picture (any prototype graphics value, such as a fluid box's `pipe_picture`) for
@@ -1662,6 +1682,26 @@ mod tests {
         assert_eq!(files(&g, Selector::default()), ["h.png"]);
         assert_eq!(files(&g, Selector { piece: Some("vertical_animation"), ..Default::default() }), ["v.png"]);
         assert_eq!(files(&g, Selector { piece: Some("horizontal_animation"), ..Default::default() }), ["h.png"]);
+    }
+
+    #[test]
+    fn a_cliff_takes_its_piece_and_its_picture_by_variation() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let proto = json!({"type": "cliff", "orientations": {
+            "west_to_east": {"pictures": [leaf("w0.png"), leaf("w1.png")]},
+            "none_to_south": {"pictures": [leaf("s0.png"), leaf("s1.png"), leaf("s2.png")]},
+        }});
+        let g = EntityGraphics::from_prototype(&proto).expect("a cliff");
+        let with = |piece, variation| {
+            let mut out = Vec::new();
+            g.resolve(Selector { piece, variation, ..Default::default() }, &mut out);
+            out.iter().map(|l| l.rect.file.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(with(Some("none_to_south"), 1), ["s1.png"]);
+        assert_eq!(with(Some("none_to_south"), 4), ["s1.png"], "variation modulo the count");
+        assert_eq!(with(Some("west_to_east"), 7), ["w1.png"]);
+        assert_eq!(with(None, 0), ["w0.png"], "no piece: west to east");
+        assert_eq!(with(Some("sideways"), 0), ["w0.png"], "a piece the cliff lacks falls back");
     }
 
     #[test]

@@ -147,6 +147,7 @@ mod tests {
             mirror: false,
             joined: 0,
             heat_joined: 0,
+            cliff: None,
         };
         w.chunks.get_mut(&(0, 0)).unwrap().entities.push(e);
     }
@@ -208,6 +209,7 @@ mod tests {
             mirror: false,
             joined: 0,
             heat_joined: 0,
+            cliff: None,
         };
         w.chunks.get_mut(&(1, 0)).unwrap().entities.push(e);
         let db = db();
