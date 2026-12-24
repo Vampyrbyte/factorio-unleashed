@@ -530,6 +530,37 @@ impl Graphics {
         }
     }
 
+    /// One tile of a floor preview: the floor `name`'s picture at world tile `tile`, tinted. It lies over the
+    /// ground's decoratives and under the floors-layer entities, belts and buildings. Nothing when the picture
+    /// is missing or not loaded yet.
+    pub fn place_floor_tile(
+        &mut self,
+        name: &str,
+        tile: [i64; 2],
+        tint: [f32; 4],
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let picture = self
+            .db
+            .as_ref()
+            .and_then(|db| db.tiles.get(name))
+            .and_then(|g| crate::terrain::one_tile_picture(g, tile[0], tile[1]));
+        let Some(rect) = picture else { return };
+        let crate::terrain::TileRegion::Ready(r) = self.tile_region(&rect) else { return };
+        // Sorted after the layer's other rows, by column and then by row (its low bits).
+        let key = (0, RenderLayer::Decorative, i64::MAX, tile[0], tile[1] as u16);
+        let sprite = SpriteInstance {
+            tile: [tile[0] as i32, tile[1] as i32],
+            size: [1.0, 1.0],
+            uv_min: r.uv_min,
+            uv_max: r.uv_max,
+            layer: r.layer,
+            tint,
+            ..Default::default()
+        };
+        out.push((key, sprite));
+    }
+
     /// Sprites requested from the loader and not back yet.
     pub fn pending(&self) -> usize {
         self.regions.values().filter(|r| matches!(r, Region::Requested)).count()

@@ -43,6 +43,10 @@ pub enum Control {
     CopySettings,
     /// Paste the copied settings onto each entity the cursor comes to, with an empty hand (Shift + left click).
     PasteSettings,
+    /// Make the floor brush one tile larger (KP_PLUS by default).
+    LargerFloor,
+    /// Make the floor brush one tile smaller (KP_MINUS by default).
+    SmallerFloor,
     /// quick-bar-button-1 to 10: the number (1-10).
     QuickBar(u8),
 }
@@ -63,7 +67,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 33] = [
+    pub const ALL: [Control; 35] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -87,6 +91,8 @@ impl Control {
         Control::DropCursor,
         Control::CopySettings,
         Control::PasteSettings,
+        Control::LargerFloor,
+        Control::SmallerFloor,
         Control::QuickBar(1),
         Control::QuickBar(2),
         Control::QuickBar(3),
@@ -125,6 +131,8 @@ impl Control {
             Control::DropCursor => "drop-cursor",
             Control::CopySettings => "copy-entity-settings",
             Control::PasteSettings => "paste-entity-settings",
+            Control::LargerFloor => "larger-terrain-building-area",
+            Control::SmallerFloor => "smaller-terrain-building-area",
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
@@ -334,7 +342,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 33] = [
+const DEFAULTS: [(&str, &str, &str); 35] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -358,6 +366,8 @@ const DEFAULTS: [(&str, &str, &str); 33] = [
     ("drop-cursor", "Z", ""),
     ("copy-entity-settings", "SHIFT + mouse-button-2", ""),
     ("paste-entity-settings", "SHIFT + mouse-button-1", ""),
+    ("larger-terrain-building-area", "KP_PLUS", ""),
+    ("smaller-terrain-building-area", "KP_MINUS", ""),
     ("quick-bar-button-1", "1", ""),
     ("quick-bar-button-2", "2", ""),
     ("quick-bar-button-3", "3", ""),
@@ -687,6 +697,19 @@ mod tests {
         assert_eq!(Control::from_name("reverse-rotate"), Some(Control::ReverseRotate));
         assert_eq!(Control::from_name("quick-bar-button-3"), Some(Control::QuickBar(3)));
         assert_eq!(Control::from_name("nope"), None);
+    }
+
+    #[test]
+    fn the_floor_brush_keys_default_to_the_keypad_plus_and_minus() {
+        let kb = Keybinds::parse("");
+        assert_eq!(
+            kb.bindings(Control::LargerFloor),
+            &[Binding { mods: Mods::default(), input: key(KeyCode::NumpadAdd) }]
+        );
+        assert_eq!(
+            kb.bindings(Control::SmallerFloor),
+            &[Binding { mods: Mods::default(), input: key(KeyCode::NumpadSubtract) }]
+        );
     }
 
     #[test]

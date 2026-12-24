@@ -1,13 +1,15 @@
 //! The floor brush: the square of tiles a floor laid (or taken up) by the hand covers, and what the floor
 //! can do on each of them. Pure: the game's state comes in as arguments.
 
-// Nothing calls this yet: the preview and the keys come in the next commit.
-#![allow(dead_code)]
-
 use unleashed_protocol::FloorItem;
 
 /// The largest brush, in tiles a side (the bridge's limit).
 pub const MAX_BRUSH: u32 = 32;
+
+/// The brush one size larger (`larger`) or smaller, kept in 1..=MAX_BRUSH.
+pub fn resized(n: u32, larger: bool) -> u32 {
+    if larger { (n + 1).min(MAX_BRUSH) } else { n.saturating_sub(1).max(1) }
+}
 
 /// The brush's north-west tile for the cursor at `at` (tiles), as the bridge's `M.brush` has it. An odd
 /// size centres on the tile under the cursor; an even one on the tile corner nearest it.
@@ -19,6 +21,7 @@ pub fn origin(at: [f64; 2], n: u32) -> [i64; 2] {
 
 /// The point to send for a brush with its north-west tile at `origin`: its centre, in 1/256 tile. For an
 /// odd size that is the middle tile's centre; for an even one, a tile corner.
+#[allow(dead_code)] // Used by the floor's input (the next commit).
 pub fn centre(origin: [i64; 2], n: u32) -> [i64; 2] {
     origin.map(|o| o * 256 + i64::from(n) * 128)
 }
@@ -55,6 +58,7 @@ pub fn verdict(floor: &FloorItem, tile: &str, id: u32, name: &str, distance: Opt
 
 /// The brushes from `last` to `now` (north-west tiles), so that a fast drag leaves no gap: `now` is the
 /// last, `last` is not among them, and they are at most `max(1, n / 2)` tiles apart on either axis.
+#[allow(dead_code)] // Used by the floor's input (the next commit).
 pub fn path(last: [i64; 2], now: [i64; 2], n: u32) -> Vec<[i64; 2]> {
     let step = i64::from((n / 2).max(1));
     let d = [now[0] - last[0], now[1] - last[1]];
@@ -78,6 +82,16 @@ mod tests {
             other: Some("hazard-concrete-right".into()),
             on: vec![4],
         }
+    }
+
+    #[test]
+    fn the_size_steps_by_one_within_the_limits() {
+        assert_eq!(resized(2, true), 3);
+        assert_eq!(resized(3, false), 2);
+        assert_eq!(resized(31, true), MAX_BRUSH);
+        assert_eq!(resized(MAX_BRUSH, true), MAX_BRUSH);
+        assert_eq!(resized(2, false), 1);
+        assert_eq!(resized(1, false), 1);
     }
 
     #[test]

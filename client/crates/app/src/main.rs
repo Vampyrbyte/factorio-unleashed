@@ -709,6 +709,11 @@ impl App {
                 game.flip_hand(vertical);
             }
         }
+        for (control, larger) in [(Control::LargerFloor, true), (Control::SmallerFloor, false)] {
+            if kb.pressed(control, input, mods) {
+                game.resize_floor(larger);
+            }
+        }
         for (control, reverse) in [(Control::Rotate, false), (Control::ReverseRotate, true)] {
             if !kb.pressed(control, input, mods) {
                 continue;
@@ -832,6 +837,7 @@ impl App {
                 }
                 game.preview =
                     if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
+                game.floor = if self.controls.map { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos)) };
                 game.keep_fitted_dir();
                 turn_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                 // Building refills the hand from the inventory, so the count a fast transfer left is
@@ -852,6 +858,7 @@ impl App {
             } else {
                 game.hovered = None;
                 game.preview = None;
+                game.floor = None;
                 self.controls.stop_building();
                 self.controls.fast = None;
                 self.controls.paste = None;

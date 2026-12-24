@@ -9,7 +9,9 @@ use glam::DVec2;
 use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints};
 use unleashed_assets::collision::BoxTiles;
 use unleashed_assets::{BeltShape, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose};
-use unleashed_protocol::{BeltSimMsg, Command, Connection, FIXED_ONE, HeldStack, NetEvent, ServerMsg, Target};
+use unleashed_protocol::{
+    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, HeldStack, NetEvent, ServerMsg, Target,
+};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
 use unleashed_world::walk::{WalkPredictor, Walker};
@@ -19,6 +21,7 @@ use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
 use crate::control::FastDrag;
+use crate::floor_brush::{self, FloorVerdict};
 use crate::graphics::{
     BodySort, BoxKind, Fluid, Graphics, Placed, SortKey, WallExtras, WireEnds, body_sort, display_placed,
     position_variation, splitter_tiles, stack_offsets,
@@ -79,6 +82,23 @@ fn reveal_now(
 /// The placement spots kept between frames (`Game::spot_cache`): the entity's name, the view's chunk
 /// bounds, the world's `tiles_rev` they were worked out at, and the spots.
 type SpotCache = (String, [i64; 4], u64, Vec<[f64; 2]>);
+
+/// The floor brush to draw this frame: what the hand's floor would do on each tile under the brush.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FloorPreview {
+    /// The item in the hand.
+    pub item: String,
+    /// The tile it lays: the other one when turned.
+    pub tile: String,
+    pub turned: bool,
+    /// The brush's size in tiles a side.
+    pub n: u32,
+    /// The brush's north-west tile.
+    pub origin: [i64; 2],
+    /// Each tile under the brush with its verdict. A tile the client doesn't know (its chunk isn't loaded) is
+    /// left out.
+    pub tiles: Vec<([i64; 2], FloorVerdict)>,
+}
 
 pub struct Game {
     reveal: Reveal,
@@ -190,6 +210,11 @@ pub struct Game {
     pub last_entrance: Option<(String, [i64; 2], u8)>,
     /// The preview to draw this frame (set by main.rs, drawn by `scene`).
     pub preview: Option<Preview>,
+    /// The floor brush to draw this frame (set by main.rs, drawn by `scene`), with a floor item in the hand.
+    pub floor: Option<FloorPreview>,
+    /// The floor brush's size in tiles a side (kept in 1..=MAX_BRUSH) and whether the hand's floor is turned.
+    floor_size: u32,
+    floor_turned: bool,
     /// The blocking prototypes' collision boxes by id, and the (prototype count, database loaded) they
     /// were built for.
     blocking: HashMap<u32, BoxTiles>,
@@ -279,6 +304,9 @@ impl Game {
             copied: None,
             last_entrance: None,
             preview: None,
+            floor: None,
+            floor_size: 2,
+            floor_turned: false,
             blocking: HashMap::new(),
             blocking_for: 0,
             pose_cache: None,
@@ -1145,9 +1173,54 @@ impl Game {
         }
     }
 
+    /// The floor item in the hand, if it lays a floor (see `World::floor_items`).
+    fn hand_floor(&self) -> Option<&FloorItem> {
+        self.world.floor_items.get(self.hand.item.as_deref()?)
+    }
+
+    /// The floor brush one tile larger (`larger`) or smaller, kept in 1..=MAX_BRUSH. Only with a floor item
+    /// in the hand.
+    pub fn resize_floor(&mut self, larger: bool) {
+        if self.hand_floor().is_none() {
+            return;
+        }
+        self.floor_size = floor_brush::resized(self.floor_size, larger);
+    }
+
+    /// The floor brush for the cursor at `at` (tiles), with the hand's floor: None unless the hand holds a
+    /// floor item. `me`: the character's position, for the reach (None: no character, nothing out of reach).
+    pub fn floor_preview(&self, at: [f64; 2], me: Option<[f64; 2]>) -> Option<FloorPreview> {
+        let item = self.hand.item.as_deref()?;
+        let floor = self.world.floor_items.get(item)?;
+        let turned = self.floor_turned && floor.other.is_some();
+        let tile = match (turned, &floor.other) {
+            (true, Some(other)) => other.clone(),
+            _ => floor.tile.clone(),
+        };
+        let n = self.floor_size;
+        let origin = floor_brush::origin(at, n);
+        let reach = self.world.build_reach();
+        let size = i64::from(n);
+        let tiles = (0..size)
+            .flat_map(|dy| (0..size).map(move |dx| [origin[0] + dx, origin[1] + dy]))
+            .filter_map(|t| {
+                let id = self.world.tile_at(t[0] as f64, t[1] as f64)?;
+                let name = self.world.tile_protos.get(&id)?.name.as_str();
+                let distance = me.map(|m| (t[0] as f64 + 0.5 - m[0]).hypot(t[1] as f64 + 0.5 - m[1]));
+                Some((t, floor_brush::verdict(floor, &tile, id, name, distance, reach)))
+            })
+            .collect();
+        Some(FloorPreview { item: item.to_string(), tile, turned, n, origin, tiles })
+    }
+
     /// Rotate with an item in the hand: true when the hand took it (see `Hand::rotate`). False
-    /// without build data or an item, so the caller rotates the hovered entity.
+    /// without build data or an item, so the caller rotates the hovered entity. A floor item turns to its
+    /// other tile when it has one, and the hand keeps it either way.
     pub fn rotate_hand(&mut self, reverse: bool) -> bool {
+        if let Some(has_other) = self.hand_floor().map(|f| f.other.is_some()) {
+            self.floor_turned ^= has_other;
+            return true;
+        }
         match building_of(self.graphics.as_ref()) {
             Some(db) => self.hand.rotate(reverse, db),
             None => false,
@@ -2096,6 +2169,18 @@ impl Game {
             // The placement spots of the hand's entity: on the ground pass, under the belts and buildings.
             if let Some((name, _, _, spots)) = &self.spot_cache {
                 g.place_spots(name, spots, &mut self.sorted);
+            }
+            // The floor brush: each tile under it in the tint of what the floor can do there.
+            if let (Some(f), Some(t)) = (&self.floor, tints) {
+                for (tile, verdict) in &f.tiles {
+                    let tint = match verdict {
+                        FloorVerdict::Buildable => t.floor_buildable,
+                        FloorVerdict::Blocked => t.floor_not_buildable,
+                        FloorVerdict::TooFar => t.floor_too_far,
+                        FloorVerdict::Same => t.floor_same,
+                    };
+                    g.place_floor_tile(&f.tile, *tile, tint, &mut self.sorted);
+                }
             }
             // The build preview: the hand's entity at its spot, tinted by what the check said.
             if let (Some(p), Some(tints)) = (&self.preview, tints) {
