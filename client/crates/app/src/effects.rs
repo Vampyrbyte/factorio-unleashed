@@ -37,6 +37,8 @@ const STALE_FLIGHT: u64 = 10;
 const MAX_TRAIL_CATCH_UP: u64 = 120;
 /// The y of a muzzle, shell and round's start is scaled by this (the game's measured 0.7071).
 const SQUASH: f64 = std::f64::consts::FRAC_1_SQRT_2;
+/// An explosion's own smoke puffs start this far (tiles, each way per axis, at random) from its place.
+const SMOKE_SPREAD: f64 = 0.2;
 
 /// An explosion playing: which variation, where, and when it started (game ticks).
 #[derive(Clone, Debug, PartialEq)]
@@ -393,9 +395,18 @@ impl Effects {
                 self.played.push(Played { name: spawn.explosion.clone(), pos, tick: burst.tick, slack: SAME_TICKS });
             }
             if let Some(name) = &look.smoke {
+                // The puffs start half way through their smoke's animation (its frames, by the frame count).
+                let start = db
+                    .smokes
+                    .get(&**name)
+                    .and_then(|s| s.layers.first())
+                    .and_then(|l| l.anim.as_ref())
+                    .map_or(0.0, |a| a.frames.len() as f64 / 2.0);
                 for k in 0..look.smoke_count as u64 {
                     let seed = particle_seed(burst.seed, i as u64, k);
-                    smoke.puff(name, pos, height, 0.0, burst.tick, seed, &db.smokes);
+                    let spread = |j: u64| SMOKE_SPREAD * (2.0 * random(seed, 5, j) - 1.0);
+                    let at = [pos[0] + spread(0), pos[1] + spread(1)];
+                    smoke.puff(name, at, height, start, burst.tick, seed, &db.smokes);
                 }
             }
             if self.explosions.len() >= MAX_EXPLOSIONS {
@@ -900,5 +911,41 @@ mod tests {
         // Something is drawn, so the comparison is not of two empty lists.
         assert!(!first_ex.is_empty() && !first_pr.is_empty());
         assert_eq!((first_ex, first_pr), run());
+    }
+
+    #[test]
+    fn an_explosions_own_puffs_start_half_way_through_their_smoke_near_its_place() {
+        let mut db = db();
+        let smoke = SmokeLook::from_prototype(&json!({"type": "trivial-smoke", "name": "smoke-fast", "duration": 60,
+            "animation": {"filename": "s.png", "width": 4, "height": 4, "frame_count": 16, "animation_speed": 0.25}}))
+        .expect("smoke");
+        db.smokes.insert("smoke-fast".into(), smoke);
+        let hit = db.explosions.get_mut("explosion-hit").expect("the hit");
+        hit.smoke = Some(Arc::from("smoke-fast"));
+        hit.smoke_count = 3;
+        let mut effects = Effects::default();
+        let mut particles = Particles::default();
+        let mut smoke = Smoke::default();
+        smoke.advance_to(100, &[], &db.smokes);
+        effects.shot(
+            &shot("submachine-gun", "firearm-magazine", [10.0, 0.0]),
+            Some([0.0; 2]),
+            100.0,
+            &db,
+            &mut particles,
+            &mut smoke,
+        );
+        let (now, _) = drawn_at(&effects, &db, 100.0);
+        let place = now.iter().find(|e| &*e.name == "explosion-hit").expect("the hit").pos;
+        smoke.advance_to(101, &[], &db.smokes);
+        let mut out = Vec::new();
+        smoke.puffs(0.0, &db.smokes, &mut out);
+        assert_eq!(out.len(), 3);
+        // Eight of sixteen frames in, at a quarter of a frame a tick: 32 ticks.
+        for p in &out {
+            assert!((p.progress - 32.0).abs() < 1e-9, "progress {}", p.progress);
+            // Across the ground the puffs start within 0.2 tiles of the explosion's place (x shown here).
+            assert!((p.pos[0] - place[0]).abs() <= 0.2 + 1e-9, "x {} from {}", p.pos[0], place[0]);
+        }
     }
 }

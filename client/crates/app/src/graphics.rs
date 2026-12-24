@@ -77,9 +77,18 @@ type KeptPicture = (SpriteRect, [f32; 2], bool);
 const LAST_DRAWN_LIMIT: usize = 100_000;
 
 /// The colour runtime-tinted layers (character, turret and vehicle masks) take: Factorio's default
-/// player colour, until the bridge sends the owner's. Its alpha is the game's 0.5, not 1: the colour
-/// isn't premultiplied, so the mask keeps half of the picture under it (a greyer car, as in the game).
+/// player colour, until the bridge sends the owner's. Its rgb is the colour as the game adds it, in
+/// full, times the mask's alpha; its alpha is the game's 0.5, so the mask keeps half of the picture under
+/// it (base * (1 - mask alpha * 0.5): a greyer car, as in the game). Premultiplied, like smoke's colours
+/// are read (see `smoke_tint`).
 const PLAYER_COLOUR: [f32; 4] = [0.869, 0.5, 0.13, 0.5];
+
+/// A runtime-tinted layer's tint: its own tint times the player colour, as a straight-alpha tint for the
+/// sprites (see `smoke_tint`), so the colour is added in full over the mask and not darkened by its alpha again.
+fn runtime_tint(own: [f32; 4]) -> [f32; 4] {
+    let player = smoke_tint(PLAYER_COLOUR, 1.0);
+    std::array::from_fn(|k| own[k] * player[k])
+}
 
 /// How high an inserter's arm joins its platform, and how high its hand is held, in tiles (drawn as
 /// an upward offset; tuned against the game's screenshots).
@@ -1075,7 +1084,7 @@ impl Graphics {
             let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
             let tint = match leaf_tint {
                 Some(c) if layer.leaves => std::array::from_fn(|k| layer.tint[k] * c[k]),
-                _ if layer.runtime_tint => std::array::from_fn(|k| layer.tint[k] * PLAYER_COLOUR[k]),
+                _ if layer.runtime_tint => runtime_tint(layer.tint),
                 _ => layer.tint,
             };
             // A cliff's lower layers are on the ground, under every shadow (the cliff's own shadow darkens them)
@@ -1946,6 +1955,32 @@ fn turned_shift(layer: &Layer, turns: f64) -> [f64; 2] {
 /// Whether an effect's layer is drawn again in the light pass: a glow layer (`draw_as_glow`) at night.
 fn draws_as_light(layer: &Layer, night: bool) -> bool {
     layer.kind == LayerKind::Glow && night
+}
+
+#[cfg(test)]
+mod runtime_tint_tests {
+    use super::*;
+
+    #[test]
+    fn a_player_coloured_mask_adds_the_colour_in_full_over_half_the_picture() {
+        let t = runtime_tint([1.0; 4]);
+        // The sprite blends premultiplied: the mask's pixel of alpha m adds its colour times m, and the base
+        // shows through by what is left, 1 - m * the tint's alpha.
+        let blend =
+            |m: f32, base: f32| -> [f32; 3] { std::array::from_fn(|k| m * t[k] * t[3] + base * (1.0 - m * t[3])) };
+        let colour = [0.869, 0.5, 0.13];
+        for m in [1.0_f32, 0.5] {
+            let out = blend(m, 0.2);
+            for k in 0..3 {
+                let want = m * colour[k] + 0.2 * (1.0 - 0.5 * m);
+                assert!((out[k] - want).abs() < 1e-6, "channel {k} at mask {m}: {} not {want}", out[k]);
+            }
+        }
+        // Fully masked over a white base: the colour plus half the white.
+        let full = blend(1.0, 1.0);
+        assert!((full[0] - (0.869 + 0.5)).abs() < 1e-6);
+        assert!((t[3] - 0.5).abs() < 1e-6, "the tint keeps the game's alpha");
+    }
 }
 
 #[cfg(test)]
