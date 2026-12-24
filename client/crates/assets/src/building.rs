@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::collision::{BoxTiles, box_of, layers, mask_value};
+use crate::collision::{BoxTiles, CliffBox, box_of, cliff_boxes, layers, mask_value};
 use crate::graphics::num;
 
 /// Item types the hand doesn't build with: rail planners (the rail planner is out of scope for now).
@@ -70,13 +70,17 @@ pub struct PreviewTints {
     pub not_buildable: [f32; 4],
     /// Drawn where it can go but is out of reach: the game's `buildable_too_far`, in straight alpha (see `straight`).
     pub too_far: [f32; 4],
-    /// Drawn for a ghost: the game's light ghost blue, opaque.
+    /// Drawn for a ghost: the game's light ghost blue, with the game's ghost alpha (about 0.63: a placed ghost
+    /// is see-through). A held ghost preview ignores the alpha.
     pub ghost: [f32; 4],
 }
 
+/// The game's ghost alpha, from `ghost_shimmer_settings`' tint, when the dump has none.
+const GHOST_ALPHA: f32 = 0.629;
+
 impl Default for PreviewTints {
     fn default() -> Self {
-        let ghost = [147.0 / 255.0, 168.0 / 255.0, 1.0, 1.0];
+        let ghost = [147.0 / 255.0, 168.0 / 255.0, 1.0, GHOST_ALPHA];
         Self {
             buildable: [0.4, 1.0, 0.4, 1.0],
             not_buildable: [1.0, 0.4, 0.4, 1.0],
@@ -107,6 +111,8 @@ pub struct BuildDb {
     /// Entity -> the items that build it: its `placeable_by` items first (in their order), then the
     /// other items whose `place_result` is it, by name; no repeats.
     pub placed_by: HashMap<String, Vec<String>>,
+    /// Every cliff prototype's boxes by orientation, by name (see `cliff_boxes`).
+    pub cliffs: HashMap<String, HashMap<String, CliffBox>>,
     /// Tiles' collision layers, by name (empty for a tile without a mask).
     pub tile_layers: HashMap<String, HashSet<String>>,
     /// The preview and ghost tints.
@@ -146,7 +152,7 @@ impl BuildDb {
         let mut kinds: HashMap<&str, &str> = HashMap::new();
         for (kind, protos) in types {
             for (name, proto) in protos.as_object().into_iter().flatten() {
-                if box_of_entity(proto).is_some() {
+                if box_of_entity(kind, proto).is_some() {
                     kinds.insert(name.as_str(), kind.as_str());
                 }
             }
@@ -208,6 +214,9 @@ impl BuildDb {
             let mask = proto.get("collision_mask").map(layers).unwrap_or_default();
             db.tile_layers.insert(name.clone(), mask);
         }
+        for (name, proto) in types.get("cliff").and_then(Value::as_object).into_iter().flatten() {
+            db.cliffs.insert(name.clone(), cliff_boxes(proto));
+        }
         db
     }
 
@@ -220,14 +229,21 @@ impl BuildDb {
     }
 }
 
-/// A prototype's collision box, when it has one the collision code reads.
-fn box_of_entity(proto: &Value) -> Option<BoxTiles> {
-    proto.get("collision_box").and_then(box_of)
+/// A prototype's collision box, when it has one the collision code reads. A cliff's box has a third element
+/// (its turn), which only its orientations use, so it is read from its two corners.
+fn box_of_entity(kind: &str, proto: &Value) -> Option<BoxTiles> {
+    let b = proto.get("collision_box")?;
+    if kind == "cliff"
+        && let Some(corners) = b.as_array().filter(|c| c.len() == 3)
+    {
+        return box_of(&Value::Array(corners[..2].to_vec()));
+    }
+    box_of(b)
 }
 
 /// A prototype's entry as a building (None when it has no collision box).
 fn build_proto(dump: &Value, kind: &str, proto: &Value) -> Option<BuildProto> {
-    let collision_box = box_of_entity(proto)?;
+    let collision_box = box_of_entity(kind, proto)?;
     let flags: Vec<&str> = proto
         .get("flags")
         .and_then(Value::as_array)
@@ -307,9 +323,9 @@ fn placeable_items(proto: &Value) -> Vec<String> {
 }
 
 /// The preview and ghost tints from `utility-constants.default`: the entity preview's buildable and
-/// not-buildable, the too-far tint, and the shader ghost's tint with its alpha forced to 1. The too-far
-/// tint is the preview's `buildable_too_far`, in straight alpha (see `straight`). A missing or unreadable
-/// one keeps its default.
+/// not-buildable, the too-far tint, and the shader ghost's tint, with the alpha of `ghost_shimmer_settings`'
+/// tint (its fourth number, read as it is). The too-far tint is the preview's `buildable_too_far`, in straight
+/// alpha (see `straight`). A missing or unreadable one keeps its default.
 fn tints(dump: &Value) -> PreviewTints {
     let mut t = PreviewTints::default();
     let Some(d) = dump.get("utility-constants").and_then(|u| u.get("default")) else { return t };
@@ -325,7 +341,17 @@ fn tints(dump: &Value) -> PreviewTints {
     read(preview.and_then(|p| p.get("buildable_too_far")), &mut too_far);
     t.too_far = straight(too_far);
     if let Some(c) = d.get("ghost_shader_tint").and_then(|g| g.get("ghost_tint")).and_then(colour) {
-        t.ghost = [c[0], c[1], c[2], 1.0];
+        t.ghost = [c[0], c[1], c[2], t.ghost[3]];
+    }
+    // The ghost's alpha: the shimmer tint's fourth number, read as it is (not through `colour`).
+    let alpha = d
+        .get("ghost_shimmer_settings")
+        .and_then(|g| g.get("tint"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.get(3))
+        .and_then(Value::as_f64);
+    if let Some(a) = alpha {
+        t.ghost[3] = a as f32;
     }
     t
 }
@@ -568,8 +594,8 @@ mod tests {
         // The buildable tint is the preview's, not the plain building's (building_no_tint is white).
         assert!(near4(db.tints.buildable, [0.4, 1.0, 0.4, 1.0]));
         assert!(near4(db.tints.not_buildable, [1.0, 0.4, 0.4, 1.0]));
-        // The ghost is the shader ghost's colour, opaque whatever its alpha.
-        assert!(near4(db.tints.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 1.0]));
+        // The ghost is the shader ghost's colour, with the shimmer tint's alpha (0.629 in the game's dump).
+        assert!(near4(db.tints.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 0.629]));
         // The preview's too-far tint, its colour taken out of its alpha (unclamped).
         assert!(db.tints.too_far.iter().zip([6.0, 6.0, 3.0, 0.1]).all(|(x, y)| (x - y).abs() < 1e-4));
     }
@@ -578,7 +604,7 @@ mod tests {
     fn the_default_tints_are_the_games() {
         let t = PreviewTints::default();
         assert!(near4(t.buildable, [0.4, 1.0, 0.4, 1.0]));
-        assert!(near4(t.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 1.0]));
+        assert!(near4(t.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 0.629]));
         assert!(t.too_far.iter().zip([6.0, 6.0, 3.0, 0.1]).all(|(x, y)| (x - y).abs() < 1e-4));
     }
 
@@ -588,6 +614,18 @@ mod tests {
         assert!(near4(straight([0.0, 0.0, 0.0, 0.0]), [0.0; 4]));
         let s = straight([0.2, 0.1, 0.05, 0.5]);
         assert!(s.iter().zip([0.4, 0.2, 0.1, 0.5]).all(|(x, y)| (x - y).abs() < 1e-6));
+    }
+
+    #[test]
+    fn the_ghost_alpha_is_the_shimmer_tints_fourth_number() {
+        let dump = json!({"utility-constants": {"default": {
+            "ghost_shimmer_settings": {"tint": [0.2, 0.4, 0.5, 0.3]},
+        }}});
+        let db = BuildDb::from_dump(&dump);
+        assert!(near4(db.tints.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 0.3]));
+        // Without the shimmer settings the alpha is the game's 0.629.
+        let bare = BuildDb::from_dump(&json!({"utility-constants": {"default": {}}}));
+        assert!(near4(bare.tints.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 0.629]));
     }
 
     #[test]
@@ -603,6 +641,30 @@ mod tests {
         assert_eq!(db.tile_layers["water"].len(), 6);
         assert!(db.tile_layers["water"].contains("water_tile"));
         assert_eq!(db.tile_layers["grass-1"], HashSet::from(["ground_tile".to_string()]));
+    }
+
+    #[test]
+    fn every_cliff_prototype_has_its_orientation_boxes() {
+        let dump = json!({"cliff": {"cliff": {
+            "collision_box": [[-0.99, -0.49], [0.99, 0.49], 0],
+            "orientations": {
+                "east_to_south": {"collision_bounding_box": [[-0.2, -0.4], [1.7, 2.9], 0.125]},
+            },
+        }}});
+        let db = BuildDb::from_dump(&dump);
+        assert_eq!(db.cliffs["cliff"]["east_to_south"].turn, 0.125);
+        assert_eq!(db.entities["cliff"].collision_box, [[-0.99, -0.49], [0.99, 0.49]]);
+    }
+
+    #[test]
+    fn a_three_element_box_is_read_only_for_cliffs() {
+        let dump = json!({
+            "cliff": {"cliff": {"collision_box": [[-0.99, -0.49], [0.99, 0.49], 0]}},
+            "container": {"odd": {"collision_box": [[-0.5, -0.5], [0.5, 0.5], 0]}},
+        });
+        let db = BuildDb::from_dump(&dump);
+        assert!(db.entities.contains_key("cliff"));
+        assert!(!db.entities.contains_key("odd"), "other types keep the strict two-corner box");
     }
 
     #[test]

@@ -23,7 +23,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
 pub use sprite_pass::{
-    AtlasRegion, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_UNDER, SPRITE_LIGHT,
+    AtlasRegion, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_PLACED, SPRITE_LIGHT,
     SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance,
 };
 pub use water_pass::{WaterEffect, WaterTile};
@@ -444,11 +444,12 @@ impl Renderer {
     /// given, then `boxes`. The test grid shows while there are no chunks.
     ///
     /// `sprites` are the ground sprites, then the shadows ([`SPRITE_SHADOW`]), then the supply areas
-    /// ([`SPRITE_AREA`]), then the placed ghosts ([`SPRITE_GHOST_UNDER`]), then the rest, then the display
-    /// previews ([`SPRITE_DISPLAY`]), then the ghost previews ([`SPRITE_GHOST`]), then the lights
+    /// ([`SPRITE_AREA`]), then the rest, placed ghosts ([`SPRITE_GHOST_PLACED`]) among them in their sort order,
+    /// then the display previews ([`SPRITE_DISPLAY`]), then the ghost previews ([`SPRITE_GHOST`]), then the lights
     /// ([`SPRITE_LIGHT`]): the shadows are composited together and darken the frame once, between the ground
-    /// and the rest. The supply areas are blended in display values, over the ground and shadows. The display
-    /// previews are blended in display values, over the objects. At night (see [`Renderer::set_lighting`])
+    /// and the rest. The sprites are blended in display values, as is the supply areas' overlay; the boxes are
+    /// drawn over them. The display previews are blended in display values, over the objects. The ghost previews
+    /// are laid over the frame once, in the frame's linear light. At night (see [`Renderer::set_lighting`])
     /// the frame is drawn into a night scene, and the lighting pass writes the frame from it, lifted by the
     /// lights.
     pub fn draw(&mut self, frame: Frame, view: &View, sprites: &[SpriteInstance], boxes: &[BoxInstance]) {
@@ -666,20 +667,20 @@ impl Renderer {
             format: Some(drawn.format().remove_srgb_suffix()),
             ..Default::default()
         });
-        // Ground sprites, the shadows over them, the supply areas over those, the placed ghosts over those, then
-        // the rest and boxes, then the display previews, then the ghost previews over those.
+        // Ground sprites, the shadows over them, the supply areas over those, then the rest (placed ghosts
+        // among them) and boxes, then the display previews, then the ghost previews over those.
         let lights = light_start(sprites);
-        let (under, over) = ghost_runs(sprites, lights);
+        let over = ghost_runs(sprites, lights);
         let display = display_run(&sprites[..over.0 as usize]);
         debug_assert!(
             display.is_none_or(|d| d.1 == over.0),
             "the display previews come right before the ghost previews"
         );
-        let first = if under.1 > under.0 { under.0 } else { over.0 };
-        let areas = area_run(&sprites[..first as usize]);
-        let (ground, shadows) = shadow_run(&sprites[..areas.map_or(first, |a| a.0) as usize]);
+        let end = rest_end(sprites, over.0);
+        let areas = area_run(&sprites[..end as usize]);
+        let (ground, shadows) = shadow_run(&sprites[..areas.map_or(end, |a| a.0) as usize]);
         {
-            let mut pass = begin(&mut encoder, "ground sprites", &target, false, 1);
+            let mut pass = begin(&mut encoder, "ground sprites", &raw, false, 1);
             self.sprites.draw(&mut pass, &self.camera_bind_group, 0..ground);
         }
         if shadows > ground {
@@ -710,17 +711,13 @@ impl Renderer {
             let mut pass = begin(&mut encoder, "supply areas", &raw, false, 1);
             self.sprites.draw_display(&mut pass, &self.camera_bind_group, a0..a1);
         }
-        // The placed ghosts go over the shadows and under the objects.
-        if under.1 > under.0 {
-            self.draw_ghost_layer(&mut encoder, &target, "placed ghosts", under.0..under.1);
+        // The rest of the sprites, the placed ghosts among them, then the boxes over them.
+        {
+            let mut pass = begin(&mut encoder, "sprites", &raw, false, 1);
+            self.sprites.draw(&mut pass, &self.camera_bind_group, shadows.max(areas.map_or(0, |a| a.1))..end);
         }
         {
-            let mut pass = begin(&mut encoder, "sprites", &target, false, 1);
-            self.sprites.draw(
-                &mut pass,
-                &self.camera_bind_group,
-                shadows.max(areas.map_or(0, |a| a.1)).max(under.1)..display.map_or(over.0, |d| d.0),
-            );
+            let mut pass = begin(&mut encoder, "boxes", &target, false, 1);
             self.world.draw_boxes(&mut pass, &self.camera_bind_group);
         }
         // The out-of-reach preview over the objects: blended in display values, as the game's too-far tint is.
@@ -820,7 +817,7 @@ fn light_start(sprites: &[SpriteInstance]) -> u32 {
 }
 
 /// Where the supply areas ([`SPRITE_AREA`]) start and end in a frame's sprites (ground, shadows, areas,
-/// placed ghosts, ...), or None when there are none.
+/// the rest, ...), or None when there are none.
 fn area_run(sprites: &[SpriteInstance]) -> Option<(u32, u32)> {
     run_of(sprites, |s| s.flags & SPRITE_AREA != 0)
 }
@@ -841,16 +838,20 @@ fn shadow_run(sprites: &[SpriteInstance]) -> (u32, u32) {
     (start as u32, end as u32)
 }
 
-/// The two ghost runs in a frame's sprites (ground, shadows, placed ghosts, objects, previews, lights):
-/// placed ghosts are the run with `SPRITE_GHOST_UNDER`, previews the run with `SPRITE_GHOST` and without
-/// `SPRITE_GHOST_UNDER`. A missing run is `(0, 0)` for placed ghosts and `(lights, lights)` for previews.
-fn ghost_runs(sprites: &[SpriteInstance], lights: u32) -> ((u32, u32), (u32, u32)) {
+/// Where the sprites before the display previews end: the display previews' start, or the ghost previews'
+/// start (`over`) when there are none. The ground, shadows and supply areas are looked for before this, so the
+/// display previews are never drawn twice.
+fn rest_end(sprites: &[SpriteInstance], over: u32) -> u32 {
+    display_run(&sprites[..over as usize]).map_or(over, |d| d.0)
+}
+
+/// Where the ghost previews ([`SPRITE_GHOST`]) start and end in a frame's sprites (ground, shadows, the rest,
+/// previews, lights). The placed ghosts are not in it: they are drawn among the frame's sprites. A missing run is
+/// `(lights, lights)`.
+fn ghost_runs(sprites: &[SpriteInstance], lights: u32) -> (u32, u32) {
     let lights = lights as usize;
-    let is_under = |s: &SpriteInstance| s.flags & SPRITE_GHOST_UNDER != 0;
-    let is_over = |s: &SpriteInstance| s.flags & (SPRITE_GHOST | SPRITE_GHOST_UNDER) == SPRITE_GHOST;
-    let under = run_of(&sprites[..lights], is_under).unwrap_or((0, 0));
-    let over = run_of(&sprites[..lights], is_over).unwrap_or((lights as u32, lights as u32));
-    (under, over)
+    let is_preview = |s: &SpriteInstance| s.flags & SPRITE_GHOST != 0;
+    run_of(&sprites[..lights], is_preview).unwrap_or((lights as u32, lights as u32))
 }
 
 /// Where the one run of sprites matching `is` starts and ends, or None when there is none. The run is
@@ -875,16 +876,28 @@ mod tests {
     }
 
     #[test]
-    fn ghost_runs_are_the_placed_ghosts_and_the_previews() {
-        // U: a placed ghost, G: a preview, S: a shadow, L: a light, 0: an object.
-        let under = SPRITE_GHOST | SPRITE_GHOST_UNDER;
-        let over = SPRITE_GHOST;
-        assert_eq!(ghost_runs(&[], 0), ((0, 0), (0, 0)));
+    fn ghost_runs_are_the_previews() {
+        // P: a placed ghost (drawn among the objects), G: a preview, S: a shadow, L: a light, 0: an object.
+        let placed = SPRITE_GHOST_PLACED;
+        let preview = SPRITE_GHOST;
+        assert_eq!(ghost_runs(&[], 0), (0, 0));
         let frame =
-            [sprite(SPRITE_SHADOW), sprite(under), sprite(under), sprite(0), sprite(over), sprite(SPRITE_LIGHT)];
-        assert_eq!(ghost_runs(&frame, 5), ((1, 3), (4, 5)));
-        assert_eq!(ghost_runs(&[sprite(0), sprite(over)], 2), ((0, 0), (1, 2)));
-        assert_eq!(ghost_runs(&[sprite(under), sprite(0)], 2), ((0, 1), (2, 2)));
+            [sprite(SPRITE_SHADOW), sprite(placed), sprite(0), sprite(preview), sprite(preview), sprite(SPRITE_LIGHT)];
+        assert_eq!(ghost_runs(&frame, 5), (3, 5));
+        assert_eq!(ghost_runs(&[sprite(0), sprite(placed)], 2), (2, 2), "placed ghosts are not previews");
+        assert_eq!(ghost_runs(&[sprite(0), sprite(preview)], 2), (1, 2));
+    }
+
+    #[test]
+    fn rest_end_stops_at_the_display_previews() {
+        // Ground, the display previews, then the ghost previews (over = 3).
+        let frame = [sprite(0), sprite(SPRITE_DISPLAY), sprite(SPRITE_DISPLAY), sprite(SPRITE_GHOST)];
+        assert_eq!(rest_end(&frame, 3), 1, "the display previews are not part of the rest");
+        // No display previews: the rest ends where the ghost previews start.
+        assert_eq!(rest_end(&[sprite(0), sprite(0), sprite(SPRITE_GHOST)], 2), 2);
+        // No shadows and no areas: the ground's search stops before the display previews too.
+        let shadows = shadow_run(&frame[..rest_end(&frame, 3) as usize]);
+        assert_eq!(shadows, (1, 1), "no shadow in the ground, and no display preview in it");
     }
 
     #[test]
