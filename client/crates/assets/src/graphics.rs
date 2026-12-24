@@ -498,13 +498,13 @@ fn get_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(v, |v, k| v.get(k))
 }
 
-/// A cliff's pictures by piece: each orientation's `pictures`, under the orientation's name (the piece a
-/// `Selector` names, see `Selector::piece`).
-fn cliff_pieces(proto: &Value) -> Value {
+/// A cliff's pictures by piece: each orientation's `list` (`pictures` or `pictures_lower`), under the
+/// orientation's name (the piece a `Selector` names, see `Selector::piece`).
+fn cliff_pieces(proto: &Value, list: &str) -> Value {
     let mut pieces = serde_json::Map::new();
     if let Some(orientations) = proto.get("orientations").and_then(Value::as_object) {
         for (name, orientation) in orientations {
-            if let Some(pictures) = orientation.get("pictures") {
+            if let Some(pictures) = orientation.get(list) {
                 pieces.insert(name.clone(), pictures.clone());
             }
         }
@@ -588,8 +588,15 @@ impl EntityGraphics {
                 .cloned()
                 .unwrap_or_default();
             let parts = type_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
-            let under_parts: Vec<Value> =
+            let mut under_parts: Vec<Value> =
                 type_under_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
+            // A cliff's lower picture (`pictures_lower`) is drawn under the upper one, by the same piece and entry.
+            if kind == "cliff" {
+                let lower = cliff_pieces(proto, "pictures_lower");
+                if lower.as_object().is_some_and(|o| !o.is_empty()) {
+                    under_parts.push(lower);
+                }
+            }
             let lower_layers = if kind == "reactor" {
                 let mut layers = Vec::new();
                 for p in &under_parts {
@@ -611,7 +618,7 @@ impl EntityGraphics {
                 }
                 Value::Object(both)
             } else if kind == "cliff" {
-                cliff_pieces(proto)
+                cliff_pieces(proto, "pictures")
             } else {
                 source.clone()
             };
@@ -1702,6 +1709,36 @@ mod tests {
         assert_eq!(with(Some("west_to_east"), 7), ["w1.png"]);
         assert_eq!(with(None, 0), ["w0.png"], "no piece: west to east");
         assert_eq!(with(Some("sideways"), 0), ["w0.png"], "a piece the cliff lacks falls back");
+    }
+
+    #[test]
+    fn a_cliffs_lower_picture_is_drawn_under_its_upper_one_by_the_same_entry() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let proto = json!({"type": "cliff", "orientations": {
+            "west_to_east": {
+                "pictures": [leaf("w0.png"), leaf("w1.png")],
+                "pictures_lower": [leaf("wl0.png"), leaf("wl1.png")],
+            },
+            "none_to_south": {
+                "pictures": [leaf("s0.png"), leaf("s1.png"), leaf("s2.png")],
+                "pictures_lower": [leaf("sl0.png"), leaf("sl1.png"), leaf("sl2.png")],
+            },
+        }});
+        let g = EntityGraphics::from_prototype(&proto).expect("a cliff");
+        let with = |piece, variation| {
+            let mut out = Vec::new();
+            g.resolve(Selector { piece, variation, ..Default::default() }, &mut out);
+            out.iter().map(|l| l.rect.file.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(with(Some("none_to_south"), 1), ["sl1.png", "s1.png"]);
+        assert_eq!(with(Some("west_to_east"), 7), ["wl1.png", "w1.png"]);
+        assert_eq!(with(None, 0), ["wl0.png", "w0.png"], "no piece: west to east, lower first");
+
+        let without = json!({"type": "cliff", "orientations": {
+            "west_to_east": {"pictures": [leaf("w0.png"), leaf("w1.png")]},
+        }});
+        let g = EntityGraphics::from_prototype(&without).expect("a cliff");
+        assert_eq!(files(&g, Selector::default()), ["w0.png"], "no lower pictures: the upper one alone");
     }
 
     #[test]
