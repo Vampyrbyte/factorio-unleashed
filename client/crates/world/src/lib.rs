@@ -372,6 +372,7 @@ impl World {
             }
             ServerMsg::Ready => self.prototypes_ready = true,
             ServerMsg::Chunk(c) => self.chunk(c),
+            ServerMsg::Tiles(l) => self.set_tiles(l),
             ServerMsg::Ents(e) => self.ents(e),
             ServerMsg::Added(r) | ServerMsg::Updated(r) => self.put_entity(r),
             ServerMsg::Removed(r) => {
@@ -499,6 +500,26 @@ impl World {
                 self.tiles_rev += 1;
             }
             None => log::warn!("chunk {key:?}: tile runs don't add up to {TILES_PER_CHUNK}"),
+        }
+    }
+
+    /// Tiles that changed in chunks we have; the others come with their chunk. A chunk with no tiles
+    /// yet is skipped too.
+    fn set_tiles(&mut self, tiles: &[(i32, i32, u32)]) {
+        let mut changed = false;
+        for &(x, y, id) in tiles {
+            let key = (x.div_euclid(CHUNK_SIZE), y.div_euclid(CHUNK_SIZE));
+            let Some(chunk) = self.chunks.get_mut(&key) else { continue };
+            let index = (y.rem_euclid(CHUNK_SIZE) * CHUNK_SIZE + x.rem_euclid(CHUNK_SIZE)) as usize;
+            let Some(slot) = chunk.tiles.get_mut(index) else { continue };
+            if *slot != id {
+                *slot = id;
+                self.dirty_tiles.insert(key);
+                changed = true;
+            }
+        }
+        if changed {
+            self.tiles_rev += 1;
         }
     }
 
@@ -667,6 +688,34 @@ mod tests {
         // A chunk without tiles, and one that is missing.
         assert_eq!(w.tile_at(1.0, 1.0), None);
         assert_eq!(w.tile_at(100.0, 1.0), None);
+    }
+
+    #[test]
+    fn set_tiles_changes_a_known_chunk_once_per_message() {
+        let mut w = World::default();
+        w.chunks.insert((-1, 0), Chunk { tiles: vec![0; TILES_PER_CHUNK], entities: vec![] });
+        // (-27, 2) is index 2 * 32 + 5 of chunk (-1, 0), and (-26, 2) the next tile.
+        w.set_tiles(&[(-27, 2, 7), (-26, 2, 9)]);
+        assert_eq!(w.tile_at(-26.5, 2.5), Some(7));
+        assert_eq!(w.tile_at(-25.5, 2.5), Some(9));
+        assert_eq!(w.take_dirty_tiles(), [(-1, 0)]);
+        assert_eq!(w.tiles_rev, 1, "two changes in one message count once");
+
+        // The same id again changes nothing.
+        w.set_tiles(&[(-27, 2, 7)]);
+        assert!(w.take_dirty_tiles().is_empty());
+        assert_eq!(w.tiles_rev, 1);
+    }
+
+    #[test]
+    fn set_tiles_ignores_missing_chunks_and_chunks_without_tiles() {
+        let mut w = World::default();
+        w.chunks.insert((0, 0), Chunk::default());
+        w.set_tiles(&[(100, 100, 5), (1, 1, 5)]);
+        assert!(w.take_dirty_tiles().is_empty());
+        assert_eq!(w.tiles_rev, 0);
+        assert!(!w.chunks.contains_key(&(3, 3)), "a missing chunk is not made");
+        assert_eq!(w.tile_at(1.0, 1.0), None);
     }
 
     #[test]

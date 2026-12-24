@@ -1853,34 +1853,85 @@ local function clear_square(surface, cx, cy, r)
   surface.set_tiles(tiles, true, false, false, false)
 end
 
--- Builds each entry of a setup's `place` list relative to the tile (cx, cy). An entry that doesn't
+-- Lays a floor's tile over its rectangle (f: tile, surface index, x0..x1 and y0..y1 in map tiles).
+-- The bridge hears of it, as it does of any tile change.
+local function lay_floor(f)
+  local surface = game.get_surface(f.surface)
+  if not surface then return end
+  local tiles = {}
+  for y = f.y0, f.y1 do
+    for x = f.x0, f.x1 do
+      tiles[#tiles + 1] = { name = f.tile, position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, true, true)
+end
+
+-- Lays the tile of a setup's tile entry {"tile":NAME,"x0":X0,"x1":X1,"y0":Y0,"y1":Y1,"after":N} over the
+-- tiles from (cx+X0, cy+Y0) to (cx+X1, cy+Y1), both ends included: at once, or N ticks later from storage.floors.
+-- An unknown tile name is added to `missing`.
+local function place_floor(surface, cx, cy, p, missing)
+  local name = tostring(p.tile)
+  if not prototypes.tile[name] then
+    missing[#missing + 1] = "place tile " .. name
+    return
+  end
+  local x0, x1 = tonumber(p.x0) or 0, tonumber(p.x1) or 0
+  local y0, y1 = tonumber(p.y0) or 0, tonumber(p.y1) or 0
+  local f = {
+    tile = name,
+    surface = surface.index,
+    x0 = cx + math.min(x0, x1),
+    x1 = cx + math.max(x0, x1),
+    y0 = cy + math.min(y0, y1),
+    y1 = cy + math.max(y0, y1),
+  }
+  if tonumber(p.after) then
+    f.tick = game.tick + tonumber(p.after)
+    storage.floors = storage.floors or {}
+    table.insert(storage.floors, f)
+  else
+    lay_floor(f)
+  end
+end
+
+-- Builds one entity entry of a setup's `place` list relative to the tile (cx, cy). An entry that doesn't
 -- build is added to `missing`. A ghost entry builds a ghost of the entity instead.
+local function place_entity(surface, cx, cy, p, missing)
+  local args = {
+    name = tostring(p.name),
+    position = { cx + (tonumber(p.dx) or 0) + 0.5, cy + (tonumber(p.dy) or 0) + 0.5 },
+    direction = tonumber(p.dir) or 0,
+    force = "player",
+    raise_built = true,
+    type = p.type,
+    cliff_orientation = p.way,
+  }
+  if p.amount ~= nil then
+    args.amount = tonumber(p.amount)
+  end
+  if p.ghost == true then
+    args.name = "entity-ghost"
+    args.inner_name = tostring(p.name)
+  end
+  local ok, e = pcall(function()
+    return surface.create_entity(args)
+  end)
+  if not ok or not e then
+    missing[#missing + 1] = (p.ghost == true and "place ghost " or "place ") .. tostring(p.name)
+  elseif tonumber(p.blast_after) then
+    storage.blasts = storage.blasts or {}
+    table.insert(storage.blasts, { tick = game.tick + tonumber(p.blast_after), surface = surface.index, position = e.position })
+  end
+end
+
+-- Builds each entry of a setup's `place` list: an entity, or a tile entry (one with "tile", see place_floor).
 local function place_entities(surface, cx, cy, list, missing)
   for _, p in ipairs(list or {}) do
-    local args = {
-      name = tostring(p.name),
-      position = { cx + (tonumber(p.dx) or 0) + 0.5, cy + (tonumber(p.dy) or 0) + 0.5 },
-      direction = tonumber(p.dir) or 0,
-      force = "player",
-      raise_built = true,
-      type = p.type,
-      cliff_orientation = p.way,
-    }
-    if p.amount ~= nil then
-      args.amount = tonumber(p.amount)
-    end
-    if p.ghost == true then
-      args.name = "entity-ghost"
-      args.inner_name = tostring(p.name)
-    end
-    local ok, e = pcall(function()
-      return surface.create_entity(args)
-    end)
-    if not ok or not e then
-      missing[#missing + 1] = (p.ghost == true and "place ghost " or "place ") .. tostring(p.name)
-    elseif tonumber(p.blast_after) then
-      storage.blasts = storage.blasts or {}
-      table.insert(storage.blasts, { tick = game.tick + tonumber(p.blast_after), surface = surface.index, position = e.position })
+    if p.tile ~= nil then
+      place_floor(surface, cx, cy, p, missing)
+    else
+      place_entity(surface, cx, cy, p, missing)
     end
   end
 end
@@ -1895,9 +1946,13 @@ end
 -- A, a number, sets the amount of a resource such as iron-ore ("amount":A in an entry), and "way" the piece of a
 -- cliff ("west-to-east"), whose spot must be on the cliffs' grid of 4 tiles. "blast_after":N throws a cliff explosive at
 -- the entry's spot N ticks later.
+-- A `place` entry with "tile" (a tile name, such as water or landfill) and "x0", "x1", "y0", "y1" (tiles from
+-- the same (X,Y), both ends included) lays that tile over the rectangle, as the game does when a floor is laid;
+-- "after":N lays it N ticks later instead.
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   storage.blasts = nil -- an earlier case's explosives that are still to come
+  storage.floors = nil -- and the floors still to come
   local player = game.get_player(1)
   if not player then
     return { t = "shot_error", id = msg.id, error = "no player" }
@@ -2056,6 +2111,17 @@ local function throw_blasts()
   end
 end
 
+-- Lays the floors that are due (a setup's tile entry with "after").
+local function lay_floors()
+  for i = #storage.floors, 1, -1 do
+    local f = storage.floors[i]
+    if game.tick >= f.tick then
+      table.remove(storage.floors, i)
+      lay_floor(f)
+    end
+  end
+end
+
 -- Without the bridge nobody reads the socket: read it here then.
 script.on_event(defines.events.on_tick, function()
   local ok, err = pcall(hands_tick)
@@ -2081,6 +2147,7 @@ script.on_event(defines.events.on_tick, function()
   end
   if storage.movers then tick_movers() end
   if storage.blasts then throw_blasts() end
+  if storage.floors then lay_floors() end
   if not script.active_mods["unleashed-bridge"] then
     pcall(helpers.recv_udp)
   end

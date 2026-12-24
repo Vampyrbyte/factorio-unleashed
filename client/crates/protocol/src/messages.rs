@@ -486,6 +486,8 @@ pub enum ServerMsg {
     TileProtos(Parts<TileProtoRow>),
     Ready,
     Chunk(ChunkMsg),
+    /// `tiles`: tiles that changed, as `(x, y, tile id)` in map tiles.
+    Tiles(Vec<(i32, i32, u32)>),
     Ents(EntsMsg),
     /// `add`: a new entity.
     Added(EntityRecord),
@@ -653,6 +655,10 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "iprotos" => ServerMsg::ItemProtos(named_protos(&v)),
             "dprotos" => ServerMsg::DecorativeProtos(named_protos(&v)),
             "dec" => ServerMsg::Decoratives(decoratives(&v)?),
+            "tiles" => {
+                let list = records::<3>(array(&v, "l")).map(|[x, y, id]| (x as i32, y as i32, id as u32)).collect();
+                ServerMsg::Tiles(list)
+            }
             "ie" => ServerMsg::HandEvents(hand_events(&v)),
             "pku" => ServerMsg::PickedUp(picked_up(&v)),
             "bs" => ServerMsg::BeltSim(Box::new(belt_sim(&v))),
@@ -968,6 +974,20 @@ mod tests {
     #[test]
     fn dec_needs_its_chunk() {
         assert!(parse_line(r#"{"t":"dec","cx":1,"l":[]}"#).is_err());
+    }
+
+    #[test]
+    fn tiles_come_in_threes() {
+        let env = parse_line(r#"{"t":"tiles","l":[-1,3,7,32,0,9]}"#).unwrap();
+        let ServerMsg::Tiles(list) = env.msg else { panic!("not tiles") };
+        assert_eq!(list, [(-1, 3, 7), (32, 0, 9)]);
+    }
+
+    #[test]
+    fn empty_tiles_list_is_empty() {
+        let env = parse_line(r#"{"t":"tiles","l":[]}"#).unwrap();
+        let ServerMsg::Tiles(list) = env.msg else { panic!("not tiles") };
+        assert!(list.is_empty());
     }
 
     #[test]
