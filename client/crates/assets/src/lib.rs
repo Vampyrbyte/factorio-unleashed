@@ -46,6 +46,10 @@ pub use tiles::{
 };
 pub use wires::{PoleWires, WirePictures, WireStyle};
 
+/// The deconstruction mark's scale when the dump gives none: its 64 px picture is 0.8 tiles wide in the game
+/// (measured at zooms 1, 2 and 4).
+const DECONSTRUCTION_MARK_SCALE: f32 = 0.4;
+
 /// Every entity and tile prototype's graphics, by prototype name.
 #[derive(Default)]
 pub struct GraphicsDb {
@@ -99,6 +103,9 @@ pub struct GraphicsDb {
     pub indication_line: Option<Layer>,
     /// The red striped square marking a tile that blocks a build (`utility-sprites.buildability_collision`).
     pub buildability_collision: Option<Layer>,
+    /// The red cross on a building marked for deconstruction (`utility-sprites`). The dump gives it no
+    /// scale; the game draws it at `DECONSTRUCTION_MARK_SCALE`.
+    pub deconstruction_mark: Option<Layer>,
     /// Electric poles' reach and which entities use electricity, see [`power::PowerDb`].
     pub power: power::PowerDb,
     /// An entity's fluid box connections, by prototype name, see [`fluid::FluidDb`].
@@ -147,6 +154,18 @@ impl GraphicsDb {
         db.indication_arrow = cursor::utility_layer(dump, "indication_arrow");
         db.indication_line = cursor::utility_layer(dump, "indication_line");
         db.buildability_collision = cursor::utility_layer(dump, "buildability_collision");
+        db.deconstruction_mark = cursor::utility_layer(dump, "deconstruction_mark").map(|mut mark| {
+            let scaled = dump
+                .get("utility-sprites")
+                .and_then(|s| s.get("default"))
+                .and_then(|s| s.get("deconstruction_mark"))
+                .and_then(|m| m.get("scale"))
+                .is_some();
+            if !scaled {
+                mark.scale = DECONSTRUCTION_MARK_SCALE;
+            }
+            mark
+        });
         db.power = power::PowerDb::from_dump(dump);
         db.fluid = fluid::FluidDb::from_dump(dump);
         db.fluid_arrow = cursor::utility_layer(dump, "fluid_indication_arrow");
@@ -262,6 +281,19 @@ mod tests {
         assert_eq!(mark.size_tiles(), [1.0, 1.0]);
         assert_eq!(mark.shift, [0.0, 0.0]);
         assert!(GraphicsDb::from_dump(&json!({})).buildability_collision.is_none());
+    }
+
+    #[test]
+    fn from_dump_reads_the_deconstruction_mark_at_its_measured_size_without_a_scale() {
+        let pic = json!({"filename": "__core__/graphics/utility/deconstruction-mark.png", "width": 64, "height": 64});
+        let dump = json!({"utility-sprites": {"default": {"deconstruction_mark": pic}}});
+        let mark = GraphicsDb::from_dump(&dump).deconstruction_mark.expect("the mark is read");
+        assert_eq!(mark.size_tiles(), [0.8, 0.8]);
+        let mut scaled = dump.clone();
+        scaled["utility-sprites"]["default"]["deconstruction_mark"]["scale"] = json!(1.0);
+        let mark = GraphicsDb::from_dump(&scaled).deconstruction_mark.expect("the mark is read");
+        assert_eq!(mark.size_tiles(), [2.0, 2.0], "a scale in the dump is used");
+        assert!(GraphicsDb::from_dump(&json!({})).deconstruction_mark.is_none());
     }
 
     #[test]

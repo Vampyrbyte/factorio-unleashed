@@ -106,6 +106,7 @@ pub fn run(req: Request) -> Result<()> {
             let me = game.player_pose(game.world.tick as f64).map(|p| p.pos);
             let cursor = req.cursor.unwrap_or(req.at);
             game.preview = game.preview_as(cursor.into(), me, false);
+            game.floor = game.floor_preview(cursor.into(), me);
         }
         let (sprites, boxes, _) = game.scene(view.centre, half_extent, game.world.tick as f64);
         let (n_sprites, n_boxes) = (sprites.len(), boxes.len());
@@ -178,6 +179,7 @@ pub fn run(req: Request) -> Result<()> {
     if req.hand.is_some() {
         let me = game.player_pose(ticks as f64).map(|p| p.pos);
         game.preview = game.preview_as(req.cursor.unwrap_or(req.at).into(), me, false);
+        game.floor = game.floor_preview(req.cursor.unwrap_or(req.at).into(), me);
     }
     let (sprites, boxes, lighting) = game.scene(view.centre, half_extent, ticks as f64);
     renderer.set_lighting(lighting);
