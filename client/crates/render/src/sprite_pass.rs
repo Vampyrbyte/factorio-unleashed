@@ -644,4 +644,24 @@ mod tests {
             assert_eq!(sprite_source(Some(raw)), include_str!("sprite.wgsl"), "value {raw:?}");
         }
     }
+
+    #[test]
+    fn default_shader_validates() {
+        validate(include_str!("sprite.wgsl"));
+    }
+
+    #[test]
+    fn smear_wrap_is_the_clients_and_a_multiple_of_the_time_cells() {
+        // A `const NAME: u32 = 123u;` line's number.
+        let constant = |name: &str| -> u32 {
+            let start = format!("const {name}: u32 = ");
+            let line = include_str!("sprite.wgsl").lines().find_map(|line| line.strip_prefix(start.as_str()));
+            let number = line.and_then(|rest| rest.split_once("u;")).expect(name).0;
+            number.parse().expect("a plain integer")
+        };
+        let wrap = constant("SMEAR_WRAP");
+        assert_eq!(f64::from(wrap), crate::SMEAR_WRAP);
+        assert_eq!(wrap % constant("SMEAR_TICKS"), 0);
+        assert_eq!(wrap % constant("SMEAR_BURST_TICKS"), 0);
+    }
 }
