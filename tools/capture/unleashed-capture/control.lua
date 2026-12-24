@@ -1477,6 +1477,17 @@ local DIRS = {
   defines.direction.north, defines.direction.east, defines.direction.south, defines.direction.west,
 }
 
+-- Removes the enemies within 150 tiles of (cx, cy), stops new nests and has the enemy and the player leave each
+-- other alone, so that no attack disturbs a case.
+local function calm_enemies(surface, cx, cy)
+  for _, e in pairs(surface.find_entities_filtered { force = "enemy", position = { cx, cy }, radius = 150 }) do
+    e.destroy()
+  end
+  game.map_settings.enemy_expansion.enabled = false
+  game.forces.enemy.set_cease_fire(game.forces.player, true)
+  game.forces.player.set_cease_fire(game.forces.enemy, true)
+end
+
 -- The force the biters are on. It leaves the player and the enemy alone, and they it.
 local function critters_force()
   local critters = game.forces["capture-critters"] or game.create_force("capture-critters")
@@ -1517,12 +1528,7 @@ local function movers_scene(msg, surface)
 
   -- The map's own biters, nests and worms nearby would attack the character and the car: gone, and
   -- the enemy at peace with the player for the scene.
-  for _, e in pairs(surface.find_entities_filtered { force = "enemy", position = { cx, cy }, radius = 150 }) do
-    e.destroy()
-  end
-  game.map_settings.enemy_expansion.enabled = false
-  game.forces.enemy.set_cease_fire(game.forces.player, true)
-  game.forces.player.set_cease_fire(game.forces.enemy, true)
+  calm_enemies(surface, cx, cy)
   local critters = critters_force()
   local biters = {}
   local function biter(name, x, y)
@@ -2011,6 +2017,7 @@ local function play_setup(msg)
   if type(msg.clear) == "number" then
     clear_square(player.surface, cx, cy, math.floor(msg.clear))
   end
+  calm_enemies(player.surface, cx, cy)
   place_entities(player.surface, cx, cy, msg.place, missing)
   for _, it in ipairs(msg.items or {}) do
     local name = tostring(it[1])
