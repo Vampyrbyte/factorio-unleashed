@@ -11,11 +11,11 @@ use unleashed_assets::fluid::{self, Flow};
 use unleashed_assets::machines::STATUS_COUNT;
 use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
-    BeltShape, GraphicsDb, Install, Layer, LayerKind, ModuleLook, RenderLayer, Selector, SpriteLoader, SpriteRect,
-    Visualisation, WorkingGraphics, resource_stage,
+    BeltShape, EntityGraphics, GraphicsDb, Install, Layer, LayerKind, ModuleLook, RenderLayer, Selector, SpriteLoader,
+    SpriteRect, Visualisation, WorkingGraphics, resource_stage,
 };
 use unleashed_render::{
-    AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_UNDER,
+    AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_PLACED,
     SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
 };
 
@@ -164,9 +164,31 @@ fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
     (mid, (vx * vx + vy * vy).sqrt() as f32, vx.atan2(-vy) as f32)
 }
 
-/// Sort key for one sprite: pass (ground, shadows, placed ghosts, objects, ghost previews, lights), render
-/// layer, row, column, and the layer's place in its entity.
+/// Sort key for one sprite: pass (ground, shadows, supply areas, objects, display previews, ghost previews,
+/// lights), render layer, row, column, and the layer's place in its entity.
 pub type SortKey = (u8, RenderLayer, i64, i64, u16);
+
+/// The sort key's pass and render layer of a body (an entity's own sprites), which its covers and ghosts sort
+/// against (see `body_sort`).
+pub type BodySort = (u8, RenderLayer);
+
+/// The pass and render layer a body's main picture is drawn with, at `belt` (a belt's ends go to the endings
+/// layer). Its pass is the ground when the layer is the ground's and the picture is not drawn over shadows,
+/// else the objects'. A body with no picture (`None`) is an object.
+pub fn body_sort(g: Option<&EntityGraphics>, belt: BeltShape) -> BodySort {
+    let Some(g) = g else { return (OBJECT_PASS, RenderLayer::Object) };
+    let render = match belt {
+        BeltShape::Start | BeltShape::End => RenderLayer::TransportBeltEndings,
+        _ => g.render_layer,
+    };
+    let ground = render <= RenderLayer::TransportBeltEndings;
+    (if ground && !g.over_shadows { 0 } else { OBJECT_PASS }, render)
+}
+
+/// A pipe connection's picture to draw (see `fluid_layers`): its layers, the tile it leads to, whether it goes
+/// behind the entity, and for a joined cover to a ghost, the ghost's sort key and whether the cover sorts just
+/// before the ghost's row.
+type FluidPicture = (Arc<Vec<Layer>>, [f64; 2], bool, Option<(BodySort, bool)>);
 
 /// Which picture a cursor box is drawn with: the regular (yellow) one round the hovered entity, the
 /// white one round what is related to it, the green one round an underground's partner, the blue one for
@@ -205,32 +227,29 @@ fn window_background(piece: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// The sort key's pass for shadows: between the ground (0) and the placed ghosts, and drawn into the
+/// The sort key's pass for shadows: between the ground (0) and the objects, and drawn into the
 /// renderer's shadow buffer.
 const SHADOW_PASS: u8 = 1;
 
-/// The sort key's pass for pole supply areas: after the shadows and before the placed ghosts, blended
+/// The sort key's pass for pole supply areas: after the shadows and before the objects, blended
 /// in display values (see `SPRITE_AREA`).
 const AREA_PASS: u8 = 2;
 
-/// The sort key's pass for placed ghosts: after the supply areas and before the objects, so the objects
-/// and the player cover them. Drawn into the renderer's ghost buffer and laid over the frame once.
-const PLACED_GHOST_PASS: u8 = 3;
-
-/// The sort key's pass for objects (and the boxes and marks drawn with them).
-const OBJECT_PASS: u8 = 4;
+/// The sort key's pass for objects (and the boxes and marks drawn with them, and the placed ghosts, which
+/// sort among them by row and column).
+const OBJECT_PASS: u8 = 3;
 
 /// The sort key's pass for display previews (the out-of-reach preview): after the objects and before
 /// the ghost previews, blended in display values (see `SPRITE_DISPLAY`).
-const DISPLAY_PASS: u8 = 5;
+const DISPLAY_PASS: u8 = 4;
 
 /// The sort key's pass for ghost previews (build previews): after the display previews and before the
 /// lights, drawn into the renderer's ghost buffer and laid over the frame once.
-const GHOST_PASS: u8 = 6;
+const GHOST_PASS: u8 = 5;
 
 /// The sort key's pass for lights: after everything else, and drawn into the renderer's light
 /// buffer (night only).
-const LIGHT_PASS: u8 = 7;
+const LIGHT_PASS: u8 = 6;
 
 /// How opaque a supply area is: measured in the game's window (2026-12-10, a display-value blend of the
 /// radius picture over the ground fits all three channels at 0.27-0.28). The data has no value for it.
@@ -325,6 +344,10 @@ pub struct Placed<'a> {
     /// A reactor's joined heat connections, as bit i - 1 for connection i (see `Entity::heat_joined`). Some for a
     /// real reactor or a ghost of one; None elsewhere, and for a held preview, which draws no patches.
     pub heat_joined: Option<u32>,
+    /// The joined pipe connections that lead to a ghost, as offsets of the neighbouring tile in 1/256 tiles
+    /// (see `game::cover_ends`). Such a cover is drawn with the ghost, under it or over it by its side.
+    /// Empty for ghosts, previews and everything else.
+    pub ghost_ends: &'a [([i64; 2], BodySort)],
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.
@@ -665,7 +688,7 @@ impl Graphics {
     }
 
     /// Draws one entity into `out`. Ghosts and build previews (`tint`, `layer`) are turned into
-    /// tinted pictures on their layer (see `tint_placed`), and a `ghost` goes into a ghost pass
+    /// tinted pictures on their layer (see `tint_placed`), and a `ghost` is blended as a ghost
     /// (see `ghost_placed`). False when nothing could be drawn yet.
     pub fn place(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
         let start = out.len();
@@ -719,9 +742,10 @@ impl Graphics {
     /// The pipe pictures and covers of `e`'s connections to draw (see `Fluid`), each as its layers, the
     /// centre (tiles) they sit on (the neighbouring tile the connection leads to, as the game draws them),
     /// and whether they go behind the entity: a cover, or a picture with a negative draw order (see
-    /// `FluidConn::draw_orders`). Resolved layers are cached (see `fluid_pictures`). Owned, so the caller can
-    /// draw them with `&mut self`.
-    fn fluid_layers(&mut self, e: &Placed) -> Vec<(Arc<Vec<Layer>>, [f64; 2], bool)> {
+    /// `FluidConn::draw_orders`). A joined cover to a ghost also has the ghost's sort key, and whether it sorts just
+    /// before the ghost's row (a ghost to the south or east). Resolved layers are cached (see `fluid_pictures`).
+    /// Owned, so the caller can draw them with `&mut self`.
+    fn fluid_layers(&mut self, e: &Placed) -> Vec<FluidPicture> {
         let (mirror, world) = match e.fluid {
             Fluid::None => return Vec::new(),
             Fluid::Preview { mirror } => (mirror, None),
@@ -741,18 +765,20 @@ impl Graphics {
             let (_, next, d) = fluid::placed(c, [ex, ey], e.dir16, mirror);
             // The neighbouring tile as the bridge measures it: its offset from the entity, in 1/256 tiles.
             let offset = [((next[0] - ex) * 256.0).round() as i64, ((next[1] - ey) * 256.0).round() as i64];
-            // A preview shows its cover unless the connection hides its info.
+            // A preview shows its cover unless the connection hides its info. A joined one to a ghost shows it too.
+            let ghost = e.ghost_ends.iter().find(|(o, _)| *o == offset).map(|(_, sort)| *sort);
             let cover = match world {
                 None => !c.hide_info,
+                Some(_) if ghost.is_some() => true,
                 Some((_, open)) if open.contains(&offset) => true,
                 Some((joined, _)) if joined.contains(&offset) => false,
                 Some(_) => continue,
             };
-            wanted.push((i, d, next, cover));
+            wanted.push((i, d, next, cover, ghost));
         }
         let name: Arc<str> = Arc::from(e.name);
         let mut out = Vec::new();
-        for (i, d, next, cover) in wanted {
+        for (i, d, next, cover, ghost) in wanted {
             for is_cover in [false, true].into_iter().filter(|&is_cover| !is_cover || cover) {
                 let key = (name.clone(), i, is_cover, d);
                 let layers = match self.fluid_pictures.get(&key) {
@@ -764,7 +790,10 @@ impl Graphics {
                     }
                 };
                 let behind = is_cover || boxes.conns[i].draw_orders[crate::belts::dir4(d) as usize] < 0;
-                out.push((layers, next, behind));
+                // A cover to a ghost takes the ghost's sort key; one that leads east or south (d 4 or 8) also sorts
+                // just before the ghost's row.
+                let to_ghost = if is_cover { ghost.map(|sort| (sort, d == 4 || d == 8)) } else { None };
+                out.push((layers, next, behind, to_ghost));
             }
         }
         out
@@ -873,16 +902,12 @@ impl Graphics {
         let window_layers = window.and_then(|key| {
             Self::resolve_layers(db, &mut self.resolved, e.name, Selector { piece: Some(key), ..Default::default() })
         });
-        let render_layer = match e.belt {
-            BeltShape::Start | BeltShape::End => RenderLayer::TransportBeltEndings,
-            _ => g.render_layer,
-        };
+        let (body_pass, render_layer) = body_sort(Some(g), e.belt);
         // A tree's leaf colour: the game's own colour index when the bridge sent one, else chosen per tree
         // like its variation.
         let leaf_tint =
             (!g.colors.is_empty()).then(|| g.colors[tree_colour_index(e.variation, e.tree_colour, g.colors.len())]);
         let ground = render_layer <= RenderLayer::TransportBeltEndings;
-        let over_shadows = g.over_shadows;
         let arm = g.inserter.clone();
         let tank_window = g.window.as_ref().map(|w| w.1);
         // A reactor's heat patches, with its joined connections, drawn after its lower layer (see the loop below).
@@ -919,15 +944,7 @@ impl Graphics {
             ),
             None => (layers, if self.night { self.light_layers(e.name, sel) } else { None }),
         };
-        let pass = |shadow: bool| {
-            if shadow {
-                SHADOW_PASS
-            } else if ground && !over_shadows {
-                0
-            } else {
-                OBJECT_PASS
-            }
-        };
+        let pass = |shadow: bool| if shadow { SHADOW_PASS } else { body_pass };
         let (ex, ey) = (e.x as f64 / 256.0, e.y as f64 / 256.0);
         let mut drawn = false;
         let tiles = if e.splitter { splitter_tiles(e.x, e.y, e.dir16).to_vec() } else { vec![(e.x, e.y)] };
@@ -1293,14 +1310,24 @@ impl Graphics {
         }
         // Pipe connections: their pictures and covers, on the entity's pass and layer (see `fluid_layers`).
         let mut k = 400u16;
-        for (picture, next, behind) in self.fluid_layers(e) {
+        for (picture, next, behind, to_ghost) in self.fluid_layers(e) {
             // A cover (or a picture the game draws under its machine) takes the row of the tile it sits on, so it
             // is drawn behind or in front of the machine by its row. Pipes to ground keep the entity's row.
             let row = if behind && !ground { (next[1] * 256.0).round() as i64 } else { e.y };
+            // A cover to a ghost to the south or east sorts just before that ghost's row, so the ghost shows
+            // through it (the ghost's sprites sort by row, then column, as a real entity's do).
+            let (row, ghost) = match to_ghost {
+                Some((sort, before)) => (if before && !ground { row - 1 } else { row }, Some(sort)),
+                None => (row, None),
+            };
             for layer in picture.iter() {
                 let centre = (next[0] + layer.shift[0] as f64, next[1] + layer.shift[1] as f64);
-                let key =
-                    (pass(layer.kind == LayerKind::Shadow), layer.render_layer.unwrap_or(render_layer), row, e.x, k);
+                let shadow = layer.kind == LayerKind::Shadow;
+                // A cover to a ghost is on the ghost's pass and layer, whichever way it leads; its shadow keeps its own.
+                let key = match ghost {
+                    Some((ghost_pass, ghost_layer)) if !shadow => (ghost_pass, ghost_layer, row, e.x, k),
+                    _ => (pass(shadow), layer.render_layer.unwrap_or(render_layer), row, e.x, k),
+                };
                 k += 1;
                 drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
             }
@@ -1779,10 +1806,11 @@ pub fn display_placed(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize) {
     out.truncate(kept);
 }
 
-/// As `tint_placed`, and the kept sprites are ghosts: each gets `SPRITE_GHOST` and a ghost pass, so
-/// they are drawn into the ghost buffer and laid over the frame once (translucent, no darker overlaps).
-/// A build preview (`preview`) goes after the objects, as its ghost pass says. A placed ghost goes
-/// before them, with `SPRITE_GHOST_UNDER`, so the objects and the player cover it.
+/// As `tint_placed`, and the kept sprites are ghosts. A build preview (`preview`) gets `SPRITE_GHOST` and
+/// a ghost pass, so it is drawn into the ghost buffer and laid over the frame once (translucent, no darker
+/// overlaps), after the objects. A placed ghost keeps its pass, layer and row, so it is drawn among the
+/// objects, and gets `SPRITE_GHOST_PLACED`; its column is one less, so on a real entity's spot it sorts just
+/// before that entity, which then covers it.
 pub fn ghost_placed(
     out: &mut Vec<(SortKey, SpriteInstance)>,
     start: usize,
@@ -1796,8 +1824,8 @@ pub fn ghost_placed(
             key.0 = GHOST_PASS;
             sprite.flags |= SPRITE_GHOST;
         } else {
-            key.0 = PLACED_GHOST_PASS;
-            sprite.flags |= SPRITE_GHOST | SPRITE_GHOST_UNDER;
+            key.3 -= 1;
+            sprite.flags |= SPRITE_GHOST_PLACED;
         }
     }
 }
@@ -2754,7 +2782,7 @@ mod tests {
     }
 
     #[test]
-    fn ghost_placed_drops_shadows_and_puts_the_rest_in_the_ghost_pass() {
+    fn ghost_placed_drops_shadows_and_keeps_the_rest_on_its_pass_with_the_flag() {
         let plain = sprite_at(0, 0, [1.0; 4]);
         let mut out = vec![plain, sprite_at(1, SPRITE_SHADOW, [1.0; 4]), sprite_at(2, 0, [0.5, 1.0, 1.0, 1.0])];
         ghost_placed(&mut out, 1, [1.0, 0.4, 0.4, 0.5], None, false);
@@ -2763,9 +2791,10 @@ mod tests {
         assert_eq!(out[0].0, plain.0);
         assert_eq!(out[0].1.flags, 0);
         assert_eq!(out[0].1.tint, [1.0; 4]);
-        // The kept sprite: a placed ghost before the objects, its tint multiplied.
-        assert_eq!(out[1].0, (PLACED_GHOST_PASS, RenderLayer::Object, 0, 2, 0));
-        assert_eq!(out[1].1.flags, SPRITE_GHOST | SPRITE_GHOST_UNDER);
+        // The kept sprite: a placed ghost, on its own pass and layer and row, one column before its entity,
+        // its tint multiplied, and not a preview.
+        assert_eq!(out[1].0, (0, RenderLayer::Object, 0, 1, 0));
+        assert_eq!(out[1].1.flags, SPRITE_GHOST_PLACED);
         assert_eq!(out[1].1.tint, [0.5, 0.4, 0.4, 0.5]);
     }
 
@@ -2781,32 +2810,21 @@ mod tests {
     }
 
     #[test]
-    fn passes_sort_ground_shadows_placed_ghosts_objects_display_ghost_previews_then_lights() {
-        const { assert!(SHADOW_PASS < AREA_PASS && AREA_PASS < PLACED_GHOST_PASS) };
-        const {
-            assert!(
-                PLACED_GHOST_PASS < OBJECT_PASS
-                    && OBJECT_PASS < DISPLAY_PASS
-                    && DISPLAY_PASS < GHOST_PASS
-                    && GHOST_PASS < LIGHT_PASS
-            )
-        };
+    fn passes_sort_ground_shadows_areas_objects_display_ghost_previews_then_lights() {
+        const { assert!(SHADOW_PASS < AREA_PASS && AREA_PASS < OBJECT_PASS) };
+        const { assert!(OBJECT_PASS < DISPLAY_PASS && DISPLAY_PASS < GHOST_PASS && GHOST_PASS < LIGHT_PASS) };
         let mut keys: Vec<SortKey> = vec![
             (LIGHT_PASS, RenderLayer::Object, 0, 0, 0),
             (GHOST_PASS, RenderLayer::Object, 0, 0, 0),
             (DISPLAY_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 0),
             (OBJECT_PASS, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, 0),
-            (PLACED_GHOST_PASS, RenderLayer::Object, 0, 0, 0),
             (AREA_PASS, RenderLayer::AirObject, i64::MIN, i64::MIN, 0),
             (SHADOW_PASS, RenderLayer::Object, 0, 0, 0),
             (0, RenderLayer::Object, 0, 0, 0),
         ];
         keys.sort();
         let passes: Vec<u8> = keys.iter().map(|k| k.0).collect();
-        assert_eq!(
-            passes,
-            [0, SHADOW_PASS, AREA_PASS, PLACED_GHOST_PASS, OBJECT_PASS, DISPLAY_PASS, GHOST_PASS, LIGHT_PASS]
-        );
+        assert_eq!(passes, [0, SHADOW_PASS, AREA_PASS, OBJECT_PASS, DISPLAY_PASS, GHOST_PASS, LIGHT_PASS]);
     }
 
     #[test]
@@ -2907,6 +2925,7 @@ mod tests {
             piece: None,
             wall: WallExtras::default(),
             heat_joined: None,
+            ghost_ends: &[],
         }
     }
 
@@ -3062,8 +3081,9 @@ mod tests {
         let tint = [0.5, 1.0, 0.5, 0.6];
         assert!(g.place(&inserter_placed(Some(tint), None, true), &mut out));
         out.sort_by_key(|(k, _)| *k);
-        let first_object = out.iter().position(|(k, _)| k.0 == OBJECT_PASS).expect("the entity");
-        let last_ghost = out.iter().rposition(|(_, s)| s.flags & SPRITE_GHOST_UNDER != 0).expect("the ghost");
+        let first_object =
+            out.iter().position(|(k, s)| k.0 == OBJECT_PASS && s.flags & SPRITE_GHOST_PLACED == 0).expect("the entity");
+        let last_ghost = out.iter().rposition(|(_, s)| s.flags & SPRITE_GHOST_PLACED != 0).expect("the ghost");
         assert!(last_ghost < first_object, "the ghost's sprites come before the entity's");
     }
 
@@ -3220,6 +3240,16 @@ mod tests {
                         "pipe_connections": [{"flow_direction": "input", "direction": 8, "position": [0, 0]}],
                     },
                 },
+                "floor-stub": {
+                    "type": "offshore-pump", "name": "floor-stub", "render_layer": "floor",
+                    "selection_box": [[-0.5, -0.5], [0.5, 0.5]],
+                    "picture": pic("stub.png"),
+                    "fluid_box": {
+                        "pipe_picture": sides("pipe"),
+                        "pipe_covers": sides("cover"),
+                        "pipe_connections": [{"flow_direction": "input", "direction": 8, "position": [0, 0]}],
+                    },
+                },
                 "shut": {
                     "type": "offshore-pump", "name": "shut", "selection_box": [[-0.5, -0.5], [0.5, 0.5]],
                     "picture": pic("shut.png"),
@@ -3287,6 +3317,7 @@ mod tests {
             piece: None,
             wall: WallExtras::default(),
             heat_joined: None,
+            ghost_ends: &[],
         }
     }
 
@@ -3381,7 +3412,7 @@ mod tests {
     }
 
     #[test]
-    fn a_placed_ghost_draws_its_connections_tinted_in_the_ghost_pass() {
+    fn a_placed_ghost_draws_its_connections_tinted_as_a_placed_ghost() {
         let mut g = fluid_graphics();
         let tint = [0.5, 1.0, 0.5, 0.6];
         let open = [[0, 256]];
@@ -3398,11 +3429,131 @@ mod tests {
             assert_eq!(sprites.len(), want, "{what}");
             for s in &sprites {
                 assert_eq!(s.tint, tint, "{what}: tinted as the ghost is");
-                assert_ne!(s.flags & SPRITE_GHOST, 0, "{what}: a ghost sprite");
+                assert_ne!(s.flags & SPRITE_GHOST_PLACED, 0, "{what}: a placed ghost sprite");
+                assert_eq!(s.flags & SPRITE_GHOST, 0, "{what}: not a preview");
             }
             for (key, _) in out.iter().filter(|(key, _)| key.4 >= 400) {
-                assert_eq!(key.0, PLACED_GHOST_PASS, "{what}: drawn in the placed ghost pass");
+                assert_ne!(key.0, GHOST_PASS, "{what}: not in the ghost buffer's pass");
             }
         }
+    }
+
+    #[test]
+    fn a_placed_ghost_sorts_among_the_real_entities_by_row_then_column() {
+        let mut g = fluid_graphics();
+        let tint = [0.5, 1.0, 0.5, 0.6];
+        // The keys of a pump at tile (3, y), a real one or a placed ghost.
+        let mut keys = |y: i64, ghost: bool| {
+            let tint = ghost.then_some(tint);
+            let e = Placed {
+                x: 3 * 256 + 128,
+                y: y * 256 + 128,
+                ghost,
+                layer: None,
+                ..fluid_placed("pump", Fluid::None, tint)
+            };
+            let mut out = Vec::new();
+            assert!(g.place(&e, &mut out));
+            out.iter().map(|(k, _)| *k).collect::<Vec<SortKey>>()
+        };
+        let north = keys(2, false);
+        let ghost = keys(3, true);
+        let same = keys(3, false);
+        let south = keys(4, false);
+        let max = |v: &[SortKey]| *v.iter().max().expect("a sprite");
+        let min = |v: &[SortKey]| *v.iter().min().expect("a sprite");
+        assert!(max(&north) < min(&ghost), "a real one a tile north comes first");
+        assert!(max(&ghost) < min(&same), "a ghost sorts before a real one on its own spot");
+        assert!(max(&ghost) < min(&south), "a ghost comes before a real one a tile south");
+    }
+
+    /// The sort key a ghost `name` gives its body, as the client takes it from the graphics.
+    fn ghost_sort(g: &Graphics, name: &str) -> BodySort {
+        body_sort(g.db.as_ref().and_then(|db| db.entities.get(name)), BeltShape::Straight)
+    }
+
+    /// The sort keys of a placed ghost `name` on tile (tx, ty), with no pipes of its own.
+    fn ghost_keys(g: &mut Graphics, name: &str, tile: (i64, i64)) -> Vec<SortKey> {
+        let tint = [0.5, 1.0, 0.5, 0.6];
+        let e = Placed {
+            x: tile.0 * 256 + 128,
+            y: tile.1 * 256 + 128,
+            ghost: true,
+            layer: None,
+            ..fluid_placed(name, Fluid::None, Some(tint))
+        };
+        let mut out = Vec::new();
+        assert!(g.place(&e, &mut out));
+        out.iter().map(|(key, _)| *key).collect()
+    }
+
+    /// The cover key of a real pipe `name` on tile (3, 3), facing `dir16`, joined to a ghost at `offset`
+    /// (1/256 tiles) whose body sorts as `sort`.
+    fn cover_key(g: &mut Graphics, name: &str, dir16: u8, offset: [i64; 2], sort: BodySort) -> SortKey {
+        let joined = [offset];
+        let ends = [(offset, sort)];
+        let fluid = Fluid::World { joined: &joined, open: &[], mirror: false };
+        let real = Placed { ghost_ends: &ends, dir16, ..fluid_placed(name, fluid, None) };
+        let mut out = Vec::new();
+        assert!(g.place(&real, &mut out));
+        // The entity's own picture, its pipe's picture, then the cover: the cover is the last connection sprite.
+        out.iter().filter(|(key, _)| key.4 >= 400).map(|(key, _)| *key).next_back().expect("the cover")
+    }
+
+    #[test]
+    fn a_real_cover_to_a_ghost_sorts_by_row_and_column_from_the_ghost_on_every_side() {
+        let mut g = fluid_graphics();
+        // (the connection's dir16, its offset, the ghost's tile, whether the cover comes before the ghost)
+        let cases = [
+            (0, [0, 256], (3, 4), true, "south"),
+            (12, [256, 0], (4, 3), true, "east"),
+            (8, [0, -256], (3, 2), false, "north"),
+            (4, [-256, 0], (2, 3), false, "west"),
+        ];
+        for (dir16, offset, tile, before, side) in cases {
+            let sort = ghost_sort(&g, "stub");
+            let cover = cover_key(&mut g, "stub", dir16, offset, sort);
+            let ghost = ghost_keys(&mut g, "stub", tile);
+            assert_eq!((cover.0, cover.1), sort, "{side}: the cover is on the ghost's pass and layer");
+            if before {
+                assert!(cover < *ghost.iter().min().expect("the ghost"), "{side}: before the ghost");
+            } else {
+                assert!(cover > *ghost.iter().max().expect("the ghost"), "{side}: after the ghost");
+            }
+        }
+    }
+
+    #[test]
+    fn a_real_object_cover_to_a_floor_ghost_sorts_on_the_ghosts_layer() {
+        let mut g = fluid_graphics();
+        // A real pipe (object layer) with a floor ghost to its south and to its east: the cover comes before them.
+        for (dir16, offset, tile) in [(0, [0, 256], (3, 4)), (12, [256, 0], (4, 3))] {
+            let sort = ghost_sort(&g, "floor-stub");
+            assert_eq!(sort.1, RenderLayer::Floor, "the floor ghost's body is on the floor");
+            let cover = cover_key(&mut g, "stub", dir16, offset, sort);
+            let ghost = ghost_keys(&mut g, "floor-stub", tile);
+            assert_eq!(cover.1, RenderLayer::Floor, "the cover takes the floor layer, not the object layer");
+            assert!(cover < *ghost.iter().min().expect("the ghost"), "the cover comes before the floor ghost");
+        }
+    }
+
+    #[test]
+    fn a_real_floor_cover_to_an_object_ghost_sorts_after_it_on_the_ghosts_layer() {
+        let mut g = fluid_graphics();
+        // A real floor pipe with an object ghost to its north: the cover sorts after the ghost, on its layer.
+        let sort = ghost_sort(&g, "stub");
+        let cover = cover_key(&mut g, "floor-stub", 8, [0, -256], sort);
+        let ghost = ghost_keys(&mut g, "stub", (3, 2));
+        assert_eq!(cover.1, RenderLayer::Object, "the cover takes the object layer, not the floor");
+        assert!(cover > *ghost.iter().max().expect("the ghost"), "the cover comes after the object ghost");
+    }
+
+    #[test]
+    fn a_real_cover_to_a_ghost_alone_is_not_drawn() {
+        let mut g = fluid_graphics();
+        let alone = fluid_placed("stub", Fluid::World { joined: &[[0, 256]], open: &[], mirror: false }, None);
+        let mut out = Vec::new();
+        assert!(g.place(&alone, &mut out));
+        assert_eq!(fluid_sprites(&out).len(), 1, "the picture only");
     }
 }
