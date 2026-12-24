@@ -589,6 +589,10 @@ pub enum ServerMsg {
     },
     /// `msg`: a line the bridge has for the player (why a mine was refused...).
     Notice(String),
+    /// `hist`: the bridge remembers an action (building, mining...) as `id`, for undo and redo (`Command::Undo`).
+    History {
+        id: u32,
+    },
     /// `pwr`: the answer to `Command::PoleWires`: the request's `id`, the snapped spot (1/256 tiles)
     /// and the unit numbers of the poles a pole there would wire to (none when the spot is blocked).
     PoleWires {
@@ -720,6 +724,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "u.md" => ServerMsg::Modules(modules(array(&v, "l"))),
             "u.wd" => wind(&v)?,
             "pwr" => pole_wires(&v)?,
+            "hist" => ServerMsg::History { id: v.get("h").and_then(Value::as_u64).context("hist: no `h`")? as u32 },
             "msg" => ServerMsg::Notice(v.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
             _ => ServerMsg::Other(t.clone()),
         })
@@ -1203,6 +1208,13 @@ mod tests {
         let env = parse_line(r#"{"t":"u.ss","l":[7,3,8,1]}"#).unwrap();
         let ServerMsg::Statuses(s) = env.msg else { panic!("not statuses") };
         assert_eq!(s, [(7, 3), (8, 1)]);
+    }
+
+    #[test]
+    fn history_names_its_action() {
+        let env = parse_line(r#"{"t":"hist","h":42,"what":"build","r":3}"#).unwrap();
+        assert!(matches!(env.msg, ServerMsg::History { id: 42 }), "{:?}", env.msg);
+        assert!(parse_line(r#"{"t":"hist","what":"build"}"#).is_err());
     }
 
     #[test]

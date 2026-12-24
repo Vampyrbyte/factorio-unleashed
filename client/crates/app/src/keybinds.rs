@@ -47,6 +47,10 @@ pub enum Control {
     LargerFloor,
     /// Make the floor brush one tile smaller (KP_MINUS by default).
     SmallerFloor,
+    /// Undo the last action the bridge remembers (Ctrl + Z by default).
+    Undo,
+    /// Redo the last undone action (Ctrl + Y by default).
+    Redo,
     /// quick-bar-button-1 to 10: the number (1-10).
     QuickBar(u8),
 }
@@ -67,7 +71,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 35] = [
+    pub const ALL: [Control; 37] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -93,6 +97,8 @@ impl Control {
         Control::PasteSettings,
         Control::LargerFloor,
         Control::SmallerFloor,
+        Control::Undo,
+        Control::Redo,
         Control::QuickBar(1),
         Control::QuickBar(2),
         Control::QuickBar(3),
@@ -133,6 +139,8 @@ impl Control {
             Control::PasteSettings => "paste-entity-settings",
             Control::LargerFloor => "larger-terrain-building-area",
             Control::SmallerFloor => "smaller-terrain-building-area",
+            Control::Undo => "undo",
+            Control::Redo => "redo",
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
@@ -342,7 +350,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 35] = [
+const DEFAULTS: [(&str, &str, &str); 37] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -368,6 +376,8 @@ const DEFAULTS: [(&str, &str, &str); 35] = [
     ("paste-entity-settings", "SHIFT + mouse-button-1", ""),
     ("larger-terrain-building-area", "KP_PLUS", ""),
     ("smaller-terrain-building-area", "KP_MINUS", ""),
+    ("undo", "CONTROL + Z", ""),
+    ("redo", "CONTROL + Y", ""),
     ("quick-bar-button-1", "1", ""),
     ("quick-bar-button-2", "2", ""),
     ("quick-bar-button-3", "3", ""),
@@ -697,6 +707,18 @@ mod tests {
         assert_eq!(Control::from_name("reverse-rotate"), Some(Control::ReverseRotate));
         assert_eq!(Control::from_name("quick-bar-button-3"), Some(Control::QuickBar(3)));
         assert_eq!(Control::from_name("nope"), None);
+    }
+
+    #[test]
+    fn undo_and_redo_default_to_ctrl_z_and_ctrl_y() {
+        let kb = Keybinds::parse("");
+        let ctrl = Mods { control: true, ..Mods::default() };
+        assert_eq!(kb.bindings(Control::Undo), &[Binding { mods: ctrl, input: key(KeyCode::KeyZ) }]);
+        assert_eq!(kb.bindings(Control::Redo), &[Binding { mods: ctrl, input: key(KeyCode::KeyY) }]);
+        assert!(!kb.pressed(Control::DropCursor, key(KeyCode::KeyZ), ctrl), "Ctrl + Z is not a drop");
+        assert!(kb.pressed(Control::Undo, key(KeyCode::KeyZ), ctrl));
+        assert_eq!(Control::from_name("undo"), Some(Control::Undo));
+        assert_eq!(Control::from_name("redo"), Some(Control::Redo));
     }
 
     #[test]

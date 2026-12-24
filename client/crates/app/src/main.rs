@@ -33,6 +33,7 @@ mod stats;
 mod terrain;
 mod underground_drag;
 mod underground_hand;
+mod undo_order;
 mod wires;
 
 use std::sync::Arc;
@@ -613,9 +614,12 @@ impl App {
         // Mining and picking up are off in the map view, where a click drags the camera. A fast
         // transfer (Ctrl + click) is not mining, though the right button is the mine control too.
         if !spectate && kb.held(Control::Mine, input) {
+            let was = c.mine;
             c.mine = pressed && !c.map && mines(kb, input, mods);
             if !c.mine {
                 c.floor_mine = None;
+            } else if !was {
+                c.mine_press = c.next_press();
             }
         }
         if !spectate && kb.held(Control::PickItems, input) {
@@ -761,6 +765,12 @@ impl App {
             if let Some(at) = spot {
                 drop_one(game, at);
             }
+        }
+        if kb.pressed(Control::Undo, input, mods) {
+            game.undo();
+        }
+        if kb.pressed(Control::Redo, input, mods) {
+            game.redo();
         }
         // The count of the stack a fast transfer left is no longer known once the hand's item changed.
         if before.item != game.hand.item {
@@ -1100,7 +1110,7 @@ fn turn_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     let Some(drag) = c.belt_drag.as_mut() else { return };
     let super_forced = c.build == Some(BuildMode::SuperForced);
     for command in game.turn_belt_drag(drag, cursor, me, ghost, super_forced) {
-        game.send(command);
+        send_build(game, c.build_press, command);
     }
 }
 
@@ -1109,6 +1119,19 @@ fn set_exit(command: &mut Command, exit: bool) {
     if let Command::Build { exit: e, .. } = command {
         *e = Some(exit);
     }
+}
+
+/// Sets a `Command::Build`'s `press` (the build key press it belongs to); other commands are left alone.
+fn set_press(command: &mut Command, press: u32) {
+    if let Command::Build { press: p, .. } = command {
+        *p = press;
+    }
+}
+
+/// Sends a build a build key press made, stamped with the press's number (see `set_press`).
+fn send_build(game: &Game, press: u32, mut command: Command) {
+    set_press(&mut command, press);
+    game.send(command);
 }
 
 /// A floor in the hand, laid with the build key. The press is taken in any case. A press lays its brush
@@ -1178,16 +1201,16 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
         }
         let can = start_due(p.verdict, p.ghost);
         if pressed {
-            game.send(game.build_command(p, super_forced));
+            send_build(game, c.build_press, game.build_command(p, super_forced));
             c.pole_drag = can.then(|| PoleDrag::start(p.pos, reach, &p.entity, p.ghost));
         } else if let Some(drag) = c.pole_drag.as_mut() {
             drag.set_ghost(p.ghost);
             if let Some(spot) = drag.step(p.pos, can) {
                 let at = Preview { pos: spot, ..p.clone() };
-                game.send(game.build_command(&at, super_forced));
+                send_build(game, c.build_press, game.build_command(&at, super_forced));
             }
         } else if can {
-            game.send(game.build_command(p, super_forced));
+            send_build(game, c.build_press, game.build_command(p, super_forced));
             c.pole_drag = Some(PoleDrag::start(p.pos, reach, &p.entity, p.ghost));
         }
         return;
@@ -1210,7 +1233,7 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
             let exit = p.pair.is_some();
             let mut command = game.build_command(p, super_forced);
             set_exit(&mut command, exit);
-            game.send(command);
+            send_build(game, c.build_press, command);
             if can {
                 underground_hand::note_built(&mut game.last_entrance, &p.entity, tile, dir, exit);
             }
@@ -1226,14 +1249,14 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
                 let exit = piece != Piece::Entrance;
                 let mut command = game.build_command(&at, super_forced);
                 set_exit(&mut command, exit);
-                game.send(command);
+                send_build(game, c.build_press, command);
                 underground_hand::note_built(&mut game.last_entrance, &p.entity, t, dir, exit);
             }
         } else if can {
             let exit = p.pair.is_some();
             let mut command = game.build_command(p, super_forced);
             set_exit(&mut command, exit);
-            game.send(command);
+            send_build(game, c.build_press, command);
             underground_hand::note_built(&mut game.last_entrance, &p.entity, tile, dir, exit);
             c.under_drag = Some(start);
         }
@@ -1251,7 +1274,7 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     if pressed || (c.belt_drag.is_none() && may_start) {
         // A press builds whatever the preview says; a belt drag that hasn't started waits for a
         // preview that can be built, and starts there.
-        game.send(game.build_command(p, super_forced));
+        send_build(game, c.build_press, game.build_command(p, super_forced));
         // A pipe-to-ground built by a press turns the hand round, so the next one faces back at it. A
         // press the preview refuses (as `start_due` judges it) builds nothing, so the hand stays.
         if pressed && start_due(p.verdict, p.ghost) && game.is_pipe_to_ground(&p.entity) {
@@ -1269,10 +1292,10 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     } else if let Some(drag) = c.belt_drag.as_mut() {
         let tile = [p.pos[0].floor() as i64, p.pos[1].floor() as i64];
         for command in game.drag_belts(drag, p, tile, me, super_forced) {
-            game.send(command);
+            send_build(game, c.build_press, command);
         }
     } else if start.is_none() && build_due(false, p.verdict, &c.drag, fp) {
-        game.send(game.build_command(p, super_forced));
+        send_build(game, c.build_press, game.build_command(p, super_forced));
         c.drag.built(fp);
     }
 }

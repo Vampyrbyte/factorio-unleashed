@@ -40,6 +40,7 @@ use crate::place_spots;
 use crate::placement::{self, Builder, Preview, Verdict};
 use crate::smoke::{DrawnPuff, Emitter, Smoke};
 use crate::underground_hand;
+use crate::undo_order::UndoOrder;
 use crate::wires;
 
 /// Extra chunks streamed beyond the edge of the view, so panning doesn't reveal unloaded ones.
@@ -208,6 +209,8 @@ pub struct Game {
     /// underground pairs only with it (the game ignores entrances already on the map). Cleared when an
     /// exit is built.
     pub last_entrance: Option<(String, [i64; 2], u8)>,
+    /// The actions the bridge remembers for undo and redo, newest last (see `undo_order`).
+    undo_order: UndoOrder,
     /// The preview to draw this frame (set by main.rs, drawn by `scene`).
     pub preview: Option<Preview>,
     /// The floor brush to draw this frame (set by main.rs, drawn by `scene`), with a floor item in the hand.
@@ -303,6 +306,7 @@ impl Game {
             hand_given_away: false,
             copied: None,
             last_entrance: None,
+            undo_order: UndoOrder::default(),
             preview: None,
             floor: None,
             floor_size: 2,
@@ -431,6 +435,8 @@ impl Game {
                             // Another inventory, maybe: how much of its stack the hand held is of the old one.
                             self.hand_left = None;
                             self.fast_item = None;
+                            // The bridge's undo list is its own, per session.
+                            self.undo_order.clear();
                             self.belt_sim = Default::default();
                             self.hands = Default::default();
                             self.arm_specs.clear();
@@ -440,6 +446,7 @@ impl Game {
                             self.last_pos.clear();
                         }
                         ServerMsg::Notice(text) => log::info!("bridge: {text}"),
+                        ServerMsg::History { id } => self.undo_order.remember(*id),
                         ServerMsg::PoleWires { id, x, y, units } => {
                             // Only the answer to the last question counts, and it is for that question's item.
                             if let Some((item, spot, frame)) = &self.pole_asked
@@ -907,6 +914,7 @@ impl Game {
             replace_exit: None,
             exit: None,
             take_belt: false,
+            press: 0,
         }
     }
 
@@ -1141,6 +1149,22 @@ impl Game {
         self.forget_hand_left();
         let [x, y] = fixed_spot(at);
         Some(Command::Drop { item, x, y, slot: Some(slot) })
+    }
+
+    /// Undoes the newest action the bridge remembers (Ctrl + Z). Logs when there is none.
+    pub fn undo(&mut self) {
+        match self.undo_order.undo() {
+            Some(id) => self.send(Command::Undo { id }),
+            None => log::info!("undo: nothing to undo"),
+        }
+    }
+
+    /// Redoes the newest undone action (Ctrl + Y). Logs when there is none.
+    pub fn redo(&mut self) {
+        match self.undo_order.redo() {
+            Some(id) => self.send(Command::Redo { id }),
+            None => log::info!("redo: nothing to redo"),
+        }
     }
 
     /// Quickbar key `n` (1-10): picks the item on the quickbar's page (see `Hand::quickbar`).
@@ -2496,6 +2520,7 @@ fn build_json_of(p: &Preview, hand: &Hand, flippable: bool, slots: &[Slot], supe
         replace_exit: None,
         exit: None,
         take_belt: false,
+        press: 0,
     }
 }
 
@@ -3449,8 +3474,9 @@ mod tests {
         let slots = [None, Some(("transport-belt".to_string(), 9))];
         let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, false);
-        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt } =
-            build_json_of(&p, &hand, false, &slots, false)
+        let Command::Build {
+            item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt, ..
+        } = build_json_of(&p, &hand, false, &slots, false)
         else {
             panic!("not a build");
         };

@@ -466,6 +466,7 @@ impl World {
             | ServerMsg::Notice(_)
             | ServerMsg::PoleWires { .. }
             | ServerMsg::FastLeft { .. }
+            | ServerMsg::History { .. }
             | ServerMsg::Other(_) => {}
         }
     }

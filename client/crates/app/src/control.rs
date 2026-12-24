@@ -183,6 +183,12 @@ pub struct Controls {
     pub floor_mining: bool,
     /// When the held drop key last dropped (see `drop_due`).
     pub drop: Option<Instant>,
+    /// The last key press number given (see `next_press`), from 0.
+    pub press: u32,
+    /// The number of the build key press the held build's builds belong to: the bridge makes one undo of them.
+    pub build_press: u32,
+    /// The number of the mine key press the mining belongs to (sent with every `Mine`).
+    pub mine_press: u32,
     sent_walk: Option<(Option<u8>, Instant)>,
     sent_mine: Option<(Option<Target>, Instant)>,
     sent_pick: Option<Instant>,
@@ -225,6 +231,12 @@ impl Controls {
         true
     }
 
+    /// The number of a new key press: one more than the last one given.
+    pub fn next_press(&mut self) -> u32 {
+        self.press = self.press.wrapping_add(1);
+        self.press
+    }
+
     /// Lets go of the build key: no build is held, and a drag's next build is due wherever it is.
     pub fn stop_building(&mut self) {
         self.build = None;
@@ -251,6 +263,7 @@ impl Controls {
         {
             self.build = Some(mode);
             self.build_pressed = true;
+            self.build_press = self.next_press();
         }
     }
 
@@ -282,7 +295,7 @@ impl Controls {
                 None => true,
             };
             if due {
-                out.push(Command::Mine { target, offset });
+                out.push(Command::Mine { target, offset, press: self.mine_press });
                 self.sent_mine = Some((target, now));
             }
         } else if self.sent_mine.take().is_some() {
@@ -571,6 +584,30 @@ mod tests {
         assert_eq!(c.build, None);
         assert!(!c.build_pressed);
         assert!(c.drag.due([0.0, 0.0, 1.0, 1.0]), "the drag starts again after a release");
+    }
+
+    #[test]
+    fn a_build_press_numbers_its_drag_and_the_next_press_another() {
+        let kb = Keybinds::parse("");
+        let mut c = Controls::default();
+        c.build_input(&kb, left(), Mods::default(), true);
+        let first = c.build_press;
+        assert_ne!(first, 0);
+        c.build_input(&kb, left(), Mods::default(), false);
+        assert_eq!(c.build_press, first, "the release keeps the drag's number");
+        c.build_input(&kb, left(), Mods::default(), true);
+        assert_ne!(c.build_press, first, "the next press has another");
+    }
+
+    #[test]
+    fn every_mine_carries_the_mine_press() {
+        let t0 = Instant::now();
+        let mut c = Controls { mine: true, mine_press: 5, ..Default::default() };
+        let v = c.due(t0, Some(tgt(1)), [0.0; 2]);
+        assert!(matches!(&v[..], [Command::Mine { press: 5, .. }]));
+        let mut c = Controls { mine: true, mine_press: 6, ..Default::default() };
+        let v = c.due(t0, None, [0.0; 2]);
+        assert!(matches!(&v[..], [Command::Mine { press: 6, target: None, .. }]));
     }
 
     #[test]

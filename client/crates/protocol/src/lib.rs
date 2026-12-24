@@ -100,9 +100,11 @@ pub enum Command {
     },
     /// Mine `target` (None: nothing named, the bridge mines what is at the point), the cursor being
     /// `offset` tiles from the character as the client draws it. Repeat every ~150 ms while held.
+    /// `press`: the mine key press it belongs to (`a`, from 1; 0 sends none). See `Command::Build`.
     Mine {
         target: Option<Target>,
         offset: [f64; 2],
+        press: u32,
     },
     MineStop,
     /// Pick up items in reach (Factorio's pick-items held). Repeat every ~150 ms while held.
@@ -122,6 +124,8 @@ pub enum Command {
     /// whatever lies behind it (`ex` 1 / 0); None lets the bridge pick from what is behind it (no `ex`).
     /// `take_belt`: a real transport belt on the build's tile is taken back into the character first (`tb`);
     /// a belt drag sends it with the ghost underground pair it puts round an obstacle.
+    /// `press`: the build key press it belongs to (`a`, from 1): one press's builds share it, so the bridge
+    /// makes them one undo. 0 sends none.
     Build {
         item: String,
         x: i64,
@@ -134,6 +138,7 @@ pub enum Command {
         replace_exit: Option<(i64, i64)>,
         exit: Option<bool>,
         take_belt: bool,
+        press: u32,
     },
     /// Ask which poles an electric pole `item` would wire to at `x`, `y` (1/256 tile; the bridge
     /// snaps it). `id` is echoed back in the answer (`pwr`).
@@ -165,6 +170,13 @@ pub enum Command {
     PasteSettings {
         source: Target,
         target: Target,
+    },
+    /// Undo the action the bridge remembers as `id` (`hist`), or redo it (`Redo`).
+    Undo {
+        id: u32,
+    },
+    Redo {
+        id: u32,
     },
     /// Lay the floor `item` on the `n` by `n` brush centred at `x`, `y` (1/256 tile). `turned`: the item's
     /// other tile (`r`). `slot`: the main inventory slot (1-based) the hand takes it from (`hs`).
@@ -373,7 +385,9 @@ impl Session {
             | Command::Drop { .. }
             | Command::PasteSettings { .. }
             | Command::LayFloor { .. }
-            | Command::MineFloor { .. }) => command_json(&c),
+            | Command::MineFloor { .. }
+            | Command::Undo { .. }
+            | Command::Redo { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -494,15 +508,18 @@ fn command_json(c: &Command) -> Vec<Value> {
     let fixed = |v: f64| (v * FIXED_ONE).round() as i64;
     let m = match c {
         Command::Walk { dir } => json!({"t": "walk", "d": dir.map_or(-1, i64::from)}),
-        Command::Mine { target: Some(t), offset } => {
+        Command::Mine { target: Some(t), offset, press } => {
             let mut m = json!({"t": "mine"});
             m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
             m["ox"] = json!(fixed(offset[0]));
             m["oy"] = json!(fixed(offset[1]));
+            with_press(&mut m, *press);
             m
         }
-        Command::Mine { target: None, offset } => {
-            json!({"t": "mine", "n": 1, "ox": fixed(offset[0]), "oy": fixed(offset[1])})
+        Command::Mine { target: None, offset, press } => {
+            let mut m = json!({"t": "mine", "n": 1, "ox": fixed(offset[0]), "oy": fixed(offset[1])});
+            with_press(&mut m, *press);
+            m
         }
         Command::MineStop => json!({"t": "mine_stop"}),
         Command::Pickup => json!({"t": "pickup"}),
@@ -513,8 +530,9 @@ fn command_json(c: &Command) -> Vec<Value> {
             m["rev"] = json!(u8::from(*reverse));
             m
         }
-        Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt } => {
+        Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt, press } => {
             let mut m = json!({"t": "build", "item": item, "x": x, "y": y, "d": dir});
+            with_press(&mut m, *press);
             if *ghost {
                 m["ghost"] = json!(1);
             }
@@ -568,6 +586,8 @@ fn command_json(c: &Command) -> Vec<Value> {
             m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
             m
         }
+        Command::Undo { id } => json!({"t": "undo", "h": id}),
+        Command::Redo { id } => json!({"t": "redo", "h": id}),
         Command::LayFloor { item, x, y, n, turned, slot } => {
             let mut m = json!({"t": "tile", "item": item, "x": x, "y": y, "n": n});
             if *turned {
@@ -582,6 +602,13 @@ fn command_json(c: &Command) -> Vec<Value> {
         _ => return Vec::new(),
     };
     vec![m]
+}
+
+/// Sets the `a` of a build or mine command to its key press, when it has one (0 has none).
+fn with_press(m: &mut Value, press: u32) {
+    if press != 0 {
+        m["a"] = json!(press);
+    }
 }
 
 /// The streams this client asks for in `hello`: decoratives, the belt simulation, inserter events,
@@ -635,15 +662,50 @@ mod tests {
 
     #[test]
     fn mine_without_a_target_names_nothing_and_gives_the_offset_in_fixed_point() {
-        let c = Command::Mine { target: None, offset: [1.5, -0.25] };
+        let c = Command::Mine { target: None, offset: [1.5, -0.25], press: 0 };
         assert_eq!(command_json(&c), [json!({"t": "mine", "n": 1, "ox": 384, "oy": -64})]);
+    }
+
+    #[test]
+    fn mine_says_its_key_press_only_when_it_has_one() {
+        let c = Command::Mine { target: None, offset: [0.0, 0.0], press: 4 };
+        assert_eq!(command_json(&c)[0]["a"], 4);
+        let target = Target { unit: 7, proto: 3, x: 256, y: -128 };
+        let c = Command::Mine { target: Some(target), offset: [0.0, 1.0], press: 0 };
+        assert!(command_json(&c)[0].get("a").is_none());
     }
 
     #[test]
     fn mine_with_a_target_names_its_identity() {
         let target = Target { unit: 7, proto: 3, x: 256, y: -128 };
-        let c = Command::Mine { target: Some(target), offset: [0.0, 1.0] };
+        let c = Command::Mine { target: Some(target), offset: [0.0, 1.0], press: 0 };
         assert_eq!(command_json(&c), [json!({"t": "mine", "u": 7, "p": 3, "x": 256, "y": -128, "ox": 0, "oy": 256})]);
+    }
+
+    #[test]
+    fn build_says_its_key_press_only_when_it_has_one() {
+        let build = |press| Command::Build {
+            item: "transport-belt".into(),
+            x: 0,
+            y: 0,
+            dir: 0,
+            ghost: false,
+            super_forced: false,
+            mirror: false,
+            slot: None,
+            replace_exit: None,
+            exit: None,
+            take_belt: false,
+            press,
+        };
+        assert_eq!(command_json(&build(3))[0]["a"], 3);
+        assert!(command_json(&build(0))[0].get("a").is_none());
+    }
+
+    #[test]
+    fn undo_and_redo_say_which_action() {
+        assert_eq!(command_json(&Command::Undo { id: 12 }), [json!({"t": "undo", "h": 12})]);
+        assert_eq!(command_json(&Command::Redo { id: 12 }), [json!({"t": "redo", "h": 12})]);
     }
 
     #[test]
@@ -669,6 +731,7 @@ mod tests {
             replace_exit: None,
             exit: None,
             take_belt: false,
+            press: 0,
         };
         assert_eq!(
             command_json(&c),
@@ -690,6 +753,7 @@ mod tests {
             replace_exit: Some((1280, 128)),
             exit: None,
             take_belt: false,
+            press: 0,
         };
         let m = &command_json(&c)[0];
         assert_eq!((m["rx"].as_i64(), m["ry"].as_i64()), (Some(1280), Some(128)));
@@ -710,6 +774,7 @@ mod tests {
             replace_exit: None,
             exit: Some(true),
             take_belt: false,
+            press: 0,
         };
         assert_eq!(command_json(&c)[0]["ex"], 1);
     }
@@ -728,6 +793,7 @@ mod tests {
             replace_exit: None,
             exit: Some(false),
             take_belt: false,
+            press: 0,
         };
         assert_eq!(command_json(&c)[0]["ex"], 0);
     }
@@ -746,6 +812,7 @@ mod tests {
             replace_exit: None,
             exit: None,
             take_belt,
+            press: 0,
         };
         let m = &command_json(&build(true))[0];
         assert_eq!((m["tb"].as_u64(), m["ghost"].as_u64()), (Some(1), Some(1)));
@@ -766,6 +833,7 @@ mod tests {
             replace_exit: None,
             exit: None,
             take_belt: false,
+            press: 0,
         };
         let m = &command_json(&c)[0];
         assert_eq!((m["ghost"].as_u64(), m["sf"].as_u64(), m["m"].as_u64()), (Some(1), Some(1), Some(1)));
