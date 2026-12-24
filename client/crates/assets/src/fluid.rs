@@ -159,8 +159,14 @@ fn step(dir16: u8) -> [f64; 2] {
 /// Connection `c` of an entity at `at` (tiles) facing `dir16` (0, 4, 8, 12), flipped first when
 /// `mirror`: (its tile's centre, the neighbouring tile it leads to, its direction).
 pub fn placed(c: &FluidConn, at: [f64; 2], dir16: u8, mirror: bool) -> ([f64; 2], [f64; 2], u8) {
-    let [mut x, mut y] = c.pos;
-    let mut d = c.dir16 % 16;
+    placed_at(c.pos, c.dir16, at, dir16, mirror)
+}
+
+/// As [`placed`], for any connection given by its offset `pos` and 16-way direction `dir` (a heat
+/// connection, say), with the entity's position `at`, facing `dir16`, and whether it is `mirror`ed.
+pub fn placed_at(pos: [f64; 2], dir: u8, at: [f64; 2], dir16: u8, mirror: bool) -> ([f64; 2], [f64; 2], u8) {
+    let [mut x, mut y] = pos;
+    let mut d = dir % 16;
     if mirror {
         x = -x;
         d = (16 - d) % 16;

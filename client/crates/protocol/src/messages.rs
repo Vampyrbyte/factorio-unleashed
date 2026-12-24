@@ -369,6 +369,13 @@ pub struct PickedUp {
     pub items: Vec<PickedItem>,
 }
 
+/// An item lying on the ground (`gi`): its `iprotos` id and where it lies, 1/256 tile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundItem {
+    pub item: u32,
+    pub at: [i64; 2],
+}
+
 /// One item `pku` took: off a belt's lane (`key`, the lane's item `uid`), or off the ground (`key` 0).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PickedItem {
@@ -486,6 +493,8 @@ pub enum ServerMsg {
     TileProtos(Parts<TileProtoRow>),
     Ready,
     Chunk(ChunkMsg),
+    /// `tiles`: tiles that changed, as `(x, y, tile id)` in map tiles.
+    Tiles(Vec<(i32, i32, u32)>),
     Ents(EntsMsg),
     /// `add`: a new entity.
     Added(EntityRecord),
@@ -526,6 +535,13 @@ pub enum ServerMsg {
     HandEvents(Vec<HandEvent>),
     /// `pku`: what the bridge's character picked up (F) on one tick.
     PickedUp(PickedUp),
+    /// `gi`: one part of an update of the items lying on the ground round the focus. `part` counts from 1 of
+    /// `parts`; each update replaces the last.
+    GroundItems {
+        part: u32,
+        parts: u32,
+        items: Vec<GroundItem>,
+    },
     /// `bs`: one part of a belt simulation update.
     BeltSim(Box<BeltSimMsg>),
     /// `u.ss`: each machine's status, as `(unit, status)`.
@@ -653,8 +669,19 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "iprotos" => ServerMsg::ItemProtos(named_protos(&v)),
             "dprotos" => ServerMsg::DecorativeProtos(named_protos(&v)),
             "dec" => ServerMsg::Decoratives(decoratives(&v)?),
+            "tiles" => {
+                let list = records::<3>(array(&v, "l")).map(|[x, y, id]| (x as i32, y as i32, id as u32)).collect();
+                ServerMsg::Tiles(list)
+            }
             "ie" => ServerMsg::HandEvents(hand_events(&v)),
             "pku" => ServerMsg::PickedUp(picked_up(&v)),
+            "gi" => ServerMsg::GroundItems {
+                part: count(&v, "part"),
+                parts: count(&v, "parts"),
+                items: records::<3>(array(&v, "l"))
+                    .map(|[item, x, y]| GroundItem { item: item as u32, at: [x, y] })
+                    .collect(),
+            },
             "bs" => ServerMsg::BeltSim(Box::new(belt_sim(&v))),
             "u.ss" => ServerMsg::Statuses(records::<2>(array(&v, "l")).map(|[u, s]| (u as u64, s as u8)).collect()),
             "u.md" => ServerMsg::Modules(modules(array(&v, "l"))),
@@ -971,6 +998,20 @@ mod tests {
     }
 
     #[test]
+    fn tiles_come_in_threes() {
+        let env = parse_line(r#"{"t":"tiles","l":[-1,3,7,32,0,9]}"#).unwrap();
+        let ServerMsg::Tiles(list) = env.msg else { panic!("not tiles") };
+        assert_eq!(list, [(-1, 3, 7), (32, 0, 9)]);
+    }
+
+    #[test]
+    fn empty_tiles_list_is_empty() {
+        let env = parse_line(r#"{"t":"tiles","l":[]}"#).unwrap();
+        let ServerMsg::Tiles(list) = env.msg else { panic!("not tiles") };
+        assert!(list.is_empty());
+    }
+
+    #[test]
     fn hand_events_come_in_nines() {
         let env = parse_line(r#"{"t":"ie","l":[1,77,1000,2,9,0,512,-256,33, 5,78,1001,0,0,0,0,0,0]}"#).unwrap();
         let ServerMsg::HandEvents(e) = env.msg else { panic!("not hand events") };
@@ -992,6 +1033,27 @@ mod tests {
                 PickedItem { item: 9, count: 5, at: [0, 0], key: 0, uid: 0, left: 0 },
             ]
         );
+    }
+
+    #[test]
+    fn ground_items_decode_in_fixed_point() {
+        let line = r#"{"t":"gi","k":700,"part":2,"parts":3,"l":[1,256,-512,4,0,128,9,"bad",3]}"#;
+        let ServerMsg::GroundItems { part, parts, items } = parse_line(line).unwrap().msg else { panic!("not gi") };
+        assert_eq!((part, parts), (2, 3));
+        // The record with a text field is skipped; the other two are read as they are.
+        assert_eq!(items, [GroundItem { item: 1, at: [256, -512] }, GroundItem { item: 4, at: [0, 128] }]);
+    }
+
+    #[test]
+    fn an_empty_ground_items_update_and_missing_part_counts() {
+        let empty = parse_line(r#"{"t":"gi","k":700,"part":1,"parts":1,"l":[]}"#).unwrap();
+        let ServerMsg::GroundItems { part, parts, items } = empty.msg else { panic!("not gi") };
+        assert_eq!((part, parts), (1, 1));
+        assert!(items.is_empty());
+        let bare = parse_line(r#"{"t":"gi","k":700,"l":[7,0,0]}"#).unwrap();
+        let ServerMsg::GroundItems { part, parts, items } = bare.msg else { panic!("not gi") };
+        assert_eq!((part, parts), (1, 1), "a missing part and parts count as one part");
+        assert_eq!(items, [GroundItem { item: 7, at: [0, 0] }]);
     }
 
     #[test]

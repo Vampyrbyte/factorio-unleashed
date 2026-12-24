@@ -110,9 +110,9 @@ pub fn foot_event(prev: Option<u32>, now: u32, count: u32, left: &[f32], right: 
     found
 }
 
-/// How much stronger than its picture a footprint is drawn: the picture is faint (black, at most
-/// 27% opaque) and the game's prints look darker (seen side by side). Ours, not the game's.
-const FOOTPRINT_STRENGTH: f32 = 2.0;
+/// How much stronger than its picture a footprint is drawn. The sprites blend in display values now (as the
+/// game's do), so the picture is drawn as it is: its black at most 27% opaque.
+const FOOTPRINT_STRENGTH: f32 = 1.0;
 
 /// A footprint's effect: just the particle (the rest is the effect's defaults).
 pub fn footprint_spawn(particle: &Arc<str>) -> ParticleSpawn {
