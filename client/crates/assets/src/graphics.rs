@@ -288,7 +288,7 @@ pub struct EntityGraphics {
     pub lower_layers: usize,
     /// Reactors: one patch per heat connection (`heat_buffer.connections`), drawn between the lower layer and
     /// the body. Empty when the prototype has no connection patches.
-    pub heat_patches: Vec<HeatPatch>,
+    pub heat_patches: Arc<[HeatPatch]>,
 }
 
 /// One heat connection of a reactor: its patch, joined or open, on the reactor's tile at `at`. The patches'
@@ -579,11 +579,12 @@ impl EntityGraphics {
                 for p in &under_parts {
                     resolve(p, Selector::default(), &mut layers);
                 }
-                layers.len()
+                // Lights are drawn apart, so they aren't among the layers the patches are put between.
+                layers.iter().filter(|l| l.kind != LayerKind::Light).count()
             } else {
                 0
             };
-            let heat_patches = if kind == "reactor" { heat_patches(proto) } else { Vec::new() };
+            let heat_patches = if kind == "reactor" { heat_patches(proto) } else { Vec::new() }.into();
             let over_shadows = matches!(kind, "pipe" | "infinity-pipe" | "pipe-to-ground");
             // A gate's two animations under their names, so a piece can take one (see `Selector::piece`).
             let source = if kind == "gate" {
@@ -1687,7 +1688,11 @@ mod tests {
         let proto = json!({
             "type": "reactor", "name": "reactor",
             "picture": leaf("body.png"),
-            "lower_layer_picture": leaf("lower.png"),
+            // Its light is drawn apart, so it doesn't count as a lower layer.
+            "lower_layer_picture": {"layers": [
+                leaf("lower.png"),
+                {"filename": "glow.png", "width": 32, "height": 32, "draw_as_light": true},
+            ]},
             "heat_buffer": {"connections": [
                 {"position": [-2, -2], "direction": 0},
                 {"position": {"x": 0, "y": 2}, "direction": 4},
