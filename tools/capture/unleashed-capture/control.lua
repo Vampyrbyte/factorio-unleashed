@@ -1480,13 +1480,24 @@ local DIRS = {
 -- Removes the enemies within 150 tiles of (cx, cy), stops new nests and has the enemy and the player leave each
 -- other alone, so that no attack disturbs a case.
 local function calm_enemies(surface, cx, cy)
-  for _, e in pairs(surface.find_entities_filtered { force = "enemy", position = { cx, cy }, radius = 150 }) do
+  for _, e in pairs(surface.find_entities_filtered { force = "enemy", position = { cx, cy }, radius = 200 }) do
     e.destroy()
   end
   game.map_settings.enemy_expansion.enabled = false
+  storage.calmed = true
   game.forces.enemy.set_cease_fire(game.forces.player, true)
   game.forces.player.set_cease_fire(game.forces.enemy, true)
 end
+
+-- The map grows while a scene is set up and played, and new chunks come with nests of their own: once a scene
+-- has been calmed they lose them too, else a "fight" case is attacked from there.
+script.on_event(defines.events.on_chunk_generated, function(event)
+  if storage.calmed then
+    for _, e in pairs(event.surface.find_entities_filtered { force = "enemy", area = event.area }) do
+      e.destroy()
+    end
+  end
+end)
 
 -- For a setup with "fight": the cease-fires between the player and the enemy are off, and the player's bullet damage
 -- and gun speed are back to none (an earlier case may have researched them). Called after calm_enemies.
@@ -2052,7 +2063,7 @@ end
 -- recipe). One that can't be set is added to `missing` as "recipe NAME".
 -- Each item named in `items` is first taken out of the main inventory altogether, so the count it ends with is the
 -- setup's own, not what an earlier case left there.
--- It also calms the enemies within 150 tiles of the spot (calm_enemies), so no attack disturbs the case.
+-- It also calms the enemies within 200 tiles of the spot (calm_enemies), so no attack disturbs the case.
 -- A `place` entity may have "force": "enemy", built for the enemy force instead of the player's.
 -- "guns": [[GUN, AMMO, COUNT], ...] sets the character's guns (see set_guns). "fight": true turns the cease-fires
 -- between the player and the enemy off after calm_enemies, and sets the player's bullet modifiers to 0 (fight_enemies).
