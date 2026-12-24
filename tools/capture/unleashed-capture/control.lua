@@ -1066,9 +1066,9 @@ local function shape_neighbours(e, key)
 end
 
 -- Things whose picture follows from their neighbours, on grass. Row cy: walls with gates across and down, a block of
--- walls, and walls beside ghost walls. Rows cy + 4 to cy + 9: heat pipes at a reactor and a heat exchanger, and beside
--- ghost heat pipes. Row cy + 12: pipe runs between pipes-to-ground, one starting a tile later than the other, and at a
--- storage tank; ghost pipes above it.
+-- walls, and walls beside ghost walls; below those, walls at a gate's flat side. Rows cy + 4 to cy + 10: heat pipes at
+-- a reactor and a heat exchanger, and beside ghost heat pipes. Row cy + 12: pipe runs between pipes-to-ground, one
+-- starting a tile later than the other, and at a storage tank; ghost pipes above it.
 local function joined_shapes_scene(msg, surface)
   local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
   local area = { { cx - 2, cy - 3 }, { cx + 24, cy + 17 } }
@@ -1101,6 +1101,10 @@ local function joined_shapes_scene(msg, surface)
   put("stone-wall", 19, 0, nil, true)
   put("stone-wall", 20, 0, nil, true)
   put("gate", 21, 0, D.east, true)
+  put("gate", 17, 4, D.north)
+  put("stone-wall", 18, 4)
+  put("stone-wall", 20, 4, nil, true)
+  put("gate", 21, 4, D.north, true)
   put("nuclear-reactor", 2, 7)
   for _, x in ipairs { 2, 3 } do put("heat-pipe", x, 4) end
   put("heat-pipe", 5, 6)

@@ -2,7 +2,7 @@
 
 Now the client draws every pipe, wall and heat pipe as a lone piece, and every gate across. The game picks the piece
 from what stands beside it. JS1 (bridge) sends the joined sides; JS2 (client) picks the pieces. They touch different
-repositories and can be built in parallel.
+repositories and can be built in parallel. JS2 is three steps built one after another, a commit each: JS2a, JS2b, JS2c.
 
 ## Measured in the game (capture scene `joined-shapes`, 2026-12-24)
 
@@ -24,7 +24,8 @@ repositories and can be built in parallel.
 - **Gates**: `vertical_animation` facing north or south, `horizontal_animation` facing east or west. A vertical gate
   with a wall to its south also draws its own `wall_patch`, over the gate and under that wall.
 - `LuaEntity.wall_neighbours` on a real wall or gate gives `{north=, east=, south=, west=}`: walls, gates and ghosts of them
-  (a gate also lists ITSELF on its two flat sides). On a ghost it is an error. `heat_neighbours` is a plain list, works
+  (a gate also lists ITSELF on its two flat sides, and a wall at a gate's flat side isn't listed, nor the gate by that
+  wall). On a ghost it is an error. `heat_neighbours` is a plain list, works
   on ghosts and lists ghosts; it has no sides.
 
 ---
@@ -73,6 +74,8 @@ repositories and can be built in parallel.
    - The entry also carries `wall = true` when the changed thing is a wall or gate. `refresh_joined_near` re-sends walls and
      gates (and their ghosts) for such an entry, and every other joined type (and ghosts) for the rest: a wall beside a
      pipe is not re-sent.
+   - `refresh_joined_near(surface, box, except, wall, sent)`: the direct call passes
+     `registry.is_wall(joined_type_of(entity))` and no `sent`.
    - **A ghost built or changed queues its look for the next tick** (`later`) instead of looking at once. Real entities
      stay as they are.
    - In `tick`, one `sent` set (by `unit_number`) for the whole pass over `pipe_refresh`, so each entity or ghost gets at
@@ -80,7 +83,8 @@ repositories and can be built in parallel.
    - `M.deconstructing`: as now, for all joined types.
 5. `PROTOCOL.md`: `pc` on ghosts, `jn`, and that neighbours are re-sent (in the entity record section that describes `pc`,
    `fk`, `fo`; correct the sentence saying plain pipes' ghosts have neither, which stays true for `fk` / `fo` only).
-6. `tests/fake_factorio.lua`: `wall_neighbours` (an error on ghosts; a gate lists itself on its flat sides), `heat_neighbours`
+6. `tests/fake_factorio.lua`: `wall_neighbours` (an error on ghosts; a gate lists itself on its flat sides; a gate
+   is listed, and lists walls, only along its line), `heat_neighbours`
    for heat pipes, a reactor and ghosts, as measured above.
 
 **Tests** (`03_research_circuits_map.py`; spots inside chunk (0,0))
@@ -105,8 +109,11 @@ repositories and can be built in parallel.
 **Repository:** worktree `/home/jim/repos/Factorio-Unleashed/.claude/worktrees/js`, branch `auto/joined-shapes`,
 `CARGO_TARGET_DIR=/home/jim/repos/Factorio-Unleashed/.claude/worktrees/js/client/target-js`.
 
-**Files:** `client/crates/world/src/lib.rs`, `client/crates/assets/src/graphics.rs`, `client/crates/app/src/joints.rs` (new),
-`client/crates/app/src/game.rs`, `client/crates/app/src/graphics.rs`, and the crate's module list.
+**Files:** `client/crates/world/src/lib.rs`, `client/crates/assets/src/graphics.rs`, `client/crates/assets/src/fluid.rs`, `client/crates/app/src/joints.rs` (new),
+`client/crates/app/src/game.rs`, `client/crates/app/src/graphics.rs`, `client/crates/app/src/main.rs` (module list), and the
+files with `Entity {` literals the compiler names (`place_spots.rs`, `pick.rs`, `highlight.rs`, `ground.rs`, `placement.rs`).
+
+**JS2a** is steps 1 to 6 (with `WallExtras` filled in but not drawn), **JS2b** steps 7 and 8, **JS2c** steps 9 and 10.
 
 **Steps**
 
@@ -115,6 +122,9 @@ repositories and can be built in parallel.
 2. `assets/graphics.rs`: `Selector` gets `pub piece: Option<&'static str>`. In `resolve`, in the `Value::Object` arm, right
    before the `ALTERNATIVES` line: when `piece` names a key of the object, resolve that key's value and return the result; else go
    on as now. So a mod's prototype without the piece still draws as today.
+   Also: a leaf with `variation_count` > 1 and no `direction_count` > 1 uses frame `variation % variation_count` times its
+   `frame_count` as its base (now always 0). Wall pieces and the filling are such leaves. Their shadows have `repeat_count`
+   instead, and stay at frame 0.
 3. `app/joints.rs`, pure functions with tests:
 
    ```rust
@@ -139,8 +149,9 @@ repositories and can be built in parallel.
    Walls: as measured above.
 
    `pub struct Joints`: two maps by tile (`x.div_euclid(256)`, `y.div_euclid(256)`): pipes (types "pipe" and
-   "infinity-pipe") and walls (type "wall"), each to its `joined`. `clear`, `add(kind, x, y, joined)`,
-   `window(x, y, sides) -> bool` (the measured rule; a neighbour that isn't in the pipe map isn't a straight pipe) and
+   "infinity-pipe") and walls (type "wall"), each to its `joined`. All its functions take `x`, `y` in 1/256 tiles: `clear`, `add(kind, x, y, joined)`,
+   `window(x, y, sides) -> bool` (the measured rule; a neighbour that isn't in the pipe map isn't a straight pipe; false
+   unless `sides` is exactly N+S or E+W; odd is `(x.div_euclid(256) + y.div_euclid(256)).rem_euclid(2) == 1`) and
    `filled(x, y, joined) -> bool`: whether this wall is the top right one of a 2x2 block (its W and S walls joined, and
    the wall to its west has its S wall joined).
    Fill one `Joints` with real entities AND ghosts (a ghost by its `ghost` prototype's kind) in the loop that fills
@@ -157,22 +168,29 @@ repositories and can be built in parallel.
    Held-item previews keep a lone piece, but a held gate takes its direction's picture.
    Ghosts' `variation` for these kinds is `position_variation(x, y)`, as for real ones.
 6. Gates: `EntityGraphics` holds only `horizontal_animation` as `source`. For type "gate", make `source` an object
-   with the prototype's `horizontal_animation` and `vertical_animation` under those names, and give `Selector::default()` (no
-   piece) the horizontal one, so previews elsewhere and icons don't change.
+   with the prototype's `horizontal_animation` and `vertical_animation` under those names, built before the `Self` literal. Add
+   `"horizontal_animation"` as the last entry of `ALTERNATIVES`, so `Selector::default()` (no piece) resolves the horizontal
+   one and the probe in `from_prototype` passes.
 7. Extra pictures. `EntityGraphics` gets, for type "wall": `gate_patch` (`pictures.gate_connection_patch`), `diode`
-   (`wall_diode_red`), `filling` (`pictures.filling`); for "gate": `wall_patch`. All `Option<Value>`. They are resolved
+   (`wall_diode_red`), `filling` (`pictures.filling`); for "gate": `wall_patch`. All `pub`, `Option<Value>`. They are resolved
    with the existing `resolve`: the patch and diode sheets hold one frame per side, so `Selector { dir16: side * 4 }`; the filling
    with the wall's variation; `wall_patch` at its first frame. Cache them by (name, which, selector) as
    `fluid_pictures` does.
-   In `place_inner`, draw them after the main layers with the entity's pass, render layer and row, and keys above the main layers'
-   (free slots; check the existing ranges: the pipe connections start at 400): per side patch then diode, then the filling half
-   a tile west. A wall's extras are part of the wall for tint and ghosts. The gate's `wall_patch` goes over the gate.
+   In `place_inner`, draw them after the main layers with pass `pass(layer.kind == LayerKind::Shadow)` as the pipe connections do, the
+   entity's render layer, row and column, and sub-keys from 200 counting up in draw order: for sides N, E, S, W the patch then the
+   diode, then the filling half a tile west; the gate's `wall_patch` also from 200. A wall's extras are part of the wall for tint and ghosts. The gate's `wall_patch` goes over the gate.
 8. Pipe windows: under a window piece draw `vertical_window_background` or `horizontal_window_background` from the same
-   `pictures`, if there. The fluid itself isn't drawn yet.
-9. Pipe covers: a cover (not the pipe picture) sorts at the row of the tile it covers, not the entity's. In the loop
-   that pushes `fluid_layers` (~1121), use `next` for the row and column of a cover's key, so `fluid_layers` must also say
-   whether an entry is a cover. A north cover then lies behind the machine and a south one in front.
-   Only for entities in the object pass; pipes-to-ground keep their key as now.
+   `pictures`, if there: push it before the main layers with the same pass, render layer, row and column and sub-key 0 (the
+   sort is stable, so push order keeps it underneath). The fluid itself isn't drawn yet.
+9. Pipe covers. In the game a cover belongs to the tile it covers: a north one lies behind the machine, a south one in
+   front. In the loop that pushes `fluid_layers` (~1121) a cover's key row is `(next[1] * 256.0).round() as i64` instead of
+   `e.y`; its column stays `e.x`. So `fluid_layers` must also say whether an entry is a cover. Only when `!ground`:
+   pipes-to-ground (on `Floor`) keep their keys.
+   A `pipe_picture` keeps the row `e.y`, except where its fluid box gives that direction a negative draw order
+   (`secondary_draw_orders.<north|east|south|west>`, else `secondary_draw_order`, else 1; the direction the pipe leads as
+   placed): the game draws it under the machine, so it takes the same row as a cover would. `FluidConn` gets
+   `pub draw_orders: [i32; 4]`. In vanilla that is only assembling machines 2 and 3, to the north. The picture is pushed before
+   its cover, so it stays under it.
 10. Infinity pipes draw over shadows and on the same layer as pipes (they have the same pictures): add the type where
     "pipe" is matched for `over_shadows` and `default_for`.
 
@@ -183,7 +201,9 @@ repositories and can be built in parallel.
 - `assets`: `resolve` takes the named piece, and falls back when the object lacks it; a gate resolves both animations.
 - `game.rs`: `joint_looks` for each kind.
 - `world`: `joined` from `pc` and from `jn`.
-- `graphics.rs`: a north cover's key sorts before its machine's body, a south one's after.
+- `graphics.rs`: a north cover's key sorts before its machine's body, a south one's after; a picture with a negative draw order
+  sorts before the body and before its cover; a wall's patch and diode come after its piece, and their shadow is in the shadow pass.
+- `fluid.rs`: `draw_orders` from `secondary_draw_orders`, from `secondary_draw_order`, and the default.
 
 **Checks:** `cargo fmt`, `cargo clippy --workspace --all-targets` without warnings, `cargo test --workspace`,
 `cargo build --release`, all with the target dir above. No captures: a tester does those.
@@ -192,6 +212,7 @@ repositories and can be built in parallel.
 
 ## Acceptance (tester, not the coders)
 
-- `joined-shapes` before MAE 13.16, >32 19.1 %: clearly better after, every piece the same as the game's by eye.
+- `joined-shapes` before MAE 13.27, >32 19.3 %: clearly better after, every piece the same as the game's by eye.
 - All 18 harness cases within tolerance, and none worse by more than its run-to-run variation.
-- The new client with the old bridge draws lone pieces as before (gates turn all the same).
+- With the old bridge, real pipes join (it already sends their `pc`); pipe ghosts, walls and heat pipes draw as lone pieces;
+  gates turn.
