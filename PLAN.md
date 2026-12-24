@@ -681,7 +681,8 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     working; **module visualisations** in beacon and machine slots; **status lights** take the bridge's
     status colour; **additive layers** are drawn by day (premultiplied blending, alpha 0).
   - **Machine smoke:** burner and generator smoke sources emit `trivial-smoke` puffs (`app/src/smoke.rs`),
-    rising straight up, light grey (smoke colours are premultiplied).
+    rising straight up (smoke colours are premultiplied; a colour stronger than its alpha, as the steam
+    engine's, lightens more than it covers: 2026-12-24).
   - **Checks:** `tools/capture/pan.py` (frame intervals and camera steps while auto-panning; passes
     offline at 60 Hz); the capture mod's `logistics` scene. The offscreen view settles with a 2% sprite
     wobble (moving items).
@@ -690,7 +691,7 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
     on one lane only (re-reads move it), inserters' picks take items off belts and their drops (`ho`)
     put them on, inserter arms bend at an elbow (two fixed-length segments), smoke drifts with the
     bridge's wind (`u.wd`) slowing by `movement_slow_down_factor` and `frequency` puffs per 106 ticks
-    (measured), trees and rocks take the game's variation and colour index (`extra.tv`,
+    (measured on furnaces and boilers; a generator's own `smoke` puffs per tick: 2026-12-24), trees and rocks take the game's variation and colour index (`extra.tv`,
     `extra.tc`). `harness.py` after it: `belts` 15.20 -> 7.88, `natural` 16.67 -> 14.01, `inserters`
     15.33 -> 15.72 (arms in a different phase), the rest unchanged.
   - Known differences: tree leaves are tinted by plain multiplying (the game's tree shader blends its

@@ -9,6 +9,11 @@ use serde_json::Value;
 
 use crate::graphics::{Layer, Selector, colour, num, resolve, vec2};
 
+/// Ticks per `frequency` puffs of an energy source's smoke. Measured in the game: a stone furnace (5) puffs
+/// every 21 ticks, a steel furnace (10) every 10.6, a boiler (15) every 7.1, from game screenshots one tick
+/// apart.
+const CYCLE_TICKS: f64 = 106.0;
+
 /// A `trivial-smoke` prototype's look and behaviour.
 #[derive(Clone, Debug)]
 pub struct SmokeLook {
@@ -39,8 +44,8 @@ pub struct SmokeLook {
 pub struct SmokeSource {
     /// The `trivial-smoke` prototype the puffs use (shared, so emitters can clone it cheaply).
     pub name: Arc<str>,
-    /// Puffs per second (Factorio's `frequency`).
-    pub frequency: f32,
+    /// Puffs per tick while the entity works.
+    pub rate: f32,
     /// Where puffs start, by direction (north, east, south, west), tiles from the entity.
     pub positions: [[f32; 2]; 4],
     /// How far from its start a puff may begin, in tiles.
@@ -81,9 +86,10 @@ impl SmokeLook {
 
 impl SmokeSource {
     /// A smoke source from one entry of an entity's `smoke` list. None without a name or frequency.
-    pub fn from_value(v: &Value) -> Option<Self> {
+    /// `per_tick` turns the entry's `frequency` into puffs per tick (see `entity_smoke`).
+    pub fn from_value(v: &Value, per_tick: f64) -> Option<Self> {
         let name: Arc<str> = Arc::from(v.get("name")?.as_str()?);
-        let frequency = num(v, "frequency")? as f32;
+        let rate = (num(v, "frequency")? * per_tick) as f32;
         let positions = match v.get("north_position") {
             // Each direction has its own key; a missing one is the north position turned clockwise.
             Some(_) => {
@@ -107,7 +113,7 @@ impl SmokeSource {
         };
         Some(Self {
             name,
-            frequency,
+            rate,
             positions,
             deviation: vec2(v.get("deviation")),
             vertical_speed: num(v, "starting_vertical_speed").unwrap_or(0.0) as f32,
@@ -121,9 +127,17 @@ impl SmokeSource {
 
 /// An entity prototype's smoke sources: its energy source's `smoke` list, then its own `smoke`
 /// list (a generator's). Empty when it has none. Invalid entries are skipped.
+///
+/// The two lists count puffs differently. An energy source's `frequency` is puffs per `CYCLE_TICKS`
+/// (measured on furnaces and boilers). A generator's own `frequency` is puffs per tick: the game's
+/// docs say so for some entities, and a steam engine's animation repeats every 32 ticks, so its
+/// 0.3125 is ten puffs a cycle, which is what the game shows.
 pub fn entity_smoke(proto: &Value) -> Vec<SmokeSource> {
-    let lists = [proto.get("energy_source").and_then(|e| e.get("smoke")), proto.get("smoke")];
-    lists.into_iter().flatten().filter_map(Value::as_array).flatten().filter_map(SmokeSource::from_value).collect()
+    let energy = proto.get("energy_source").and_then(|e| e.get("smoke")).and_then(Value::as_array);
+    let generator = proto.get("smoke").and_then(Value::as_array);
+    let from_energy = energy.into_iter().flatten().filter_map(|v| SmokeSource::from_value(v, 1.0 / CYCLE_TICKS));
+    let from_generator = generator.into_iter().flatten().filter_map(|v| SmokeSource::from_value(v, 1.0));
+    from_energy.chain(from_generator).collect()
 }
 
 #[cfg(test)]
@@ -134,27 +148,32 @@ mod tests {
 
     #[test]
     fn boiler_positions_are_read_per_direction() {
-        let src = SmokeSource::from_value(&json!({
-            "name": "smoke",
-            "frequency": 15,
-            "north_position": [-1.1875, -1.484375],
-            "south_position": [1.203125, -1],
-            "east_position": [0.625, -2.1875],
-            "west_position": [-0.59375, -0.265625]
-        }))
+        let src = SmokeSource::from_value(
+            &json!({
+                "name": "smoke",
+                "frequency": 15,
+                "north_position": [-1.1875, -1.484375],
+                "south_position": [1.203125, -1],
+                "east_position": [0.625, -2.1875],
+                "west_position": [-0.59375, -0.265625]
+            }),
+            1.0,
+        )
         .unwrap();
         assert_eq!(src.positions, [[-1.1875, -1.484375], [0.625, -2.1875], [1.203125, -1.0], [-0.59375, -0.265625]]);
     }
 
     #[test]
     fn a_missing_direction_is_the_north_position_turned() {
-        let src = SmokeSource::from_value(&json!({"name": "smoke", "frequency": 5, "north_position": [1, 2]})).unwrap();
+        let src =
+            SmokeSource::from_value(&json!({"name": "smoke", "frequency": 5, "north_position": [1, 2]}), 1.0).unwrap();
         assert_eq!(src.positions, [[1.0, 2.0], [-2.0, 1.0], [-1.0, -2.0], [2.0, -1.0]]);
     }
 
     #[test]
     fn a_plain_position_is_the_same_in_every_direction() {
-        let src = SmokeSource::from_value(&json!({"name": "smoke", "frequency": 3, "deviation": [0.1, 0.1]})).unwrap();
+        let src =
+            SmokeSource::from_value(&json!({"name": "smoke", "frequency": 3, "deviation": [0.1, 0.1]}), 1.0).unwrap();
         assert_eq!(src.positions, [[0.0, 0.0]; 4]);
         assert_eq!(src.deviation, [0.1, 0.1]);
         assert_eq!(src.vertical_speed, 0.0);
@@ -163,16 +182,17 @@ mod tests {
 
     #[test]
     fn a_source_needs_a_name_and_frequency() {
-        assert!(SmokeSource::from_value(&json!({"frequency": 1})).is_none());
-        assert!(SmokeSource::from_value(&json!({"name": "smoke"})).is_none());
+        assert!(SmokeSource::from_value(&json!({"frequency": 1}), 1.0).is_none());
+        assert!(SmokeSource::from_value(&json!({"name": "smoke"}), 1.0).is_none());
     }
 
     #[test]
     fn a_source_slows_its_rise_by_0_965_unless_it_says_otherwise() {
-        let plain = SmokeSource::from_value(&json!({"name": "smoke", "frequency": 5})).unwrap();
+        let plain = SmokeSource::from_value(&json!({"name": "smoke", "frequency": 5}), 1.0).unwrap();
         assert_eq!(plain.vertical_slowdown, 0.965);
         let own =
-            SmokeSource::from_value(&json!({"name": "smoke", "frequency": 5, "vertical_speed_slowdown": 0.9})).unwrap();
+            SmokeSource::from_value(&json!({"name": "smoke", "frequency": 5, "vertical_speed_slowdown": 0.9}), 1.0)
+                .unwrap();
         assert_eq!(own.vertical_slowdown, 0.9);
     }
 
@@ -182,8 +202,11 @@ mod tests {
             "energy_source": {"smoke": [{"name": "a", "frequency": 1}]},
             "smoke": [{"name": "b", "frequency": 2}, {"frequency": 4}]
         });
-        let names: Vec<String> = entity_smoke(&proto).into_iter().map(|s| s.name.to_string()).collect();
+        let srcs = entity_smoke(&proto);
+        let names: Vec<String> = srcs.iter().map(|s| s.name.to_string()).collect();
         assert_eq!(names, ["a", "b"]);
+        assert!((srcs[0].rate as f64 - 1.0 / 106.0).abs() < 1e-6, "energy rate {}", srcs[0].rate);
+        assert!((srcs[1].rate as f64 - 2.0).abs() < 1e-6, "generator rate {}", srcs[1].rate);
     }
 
     #[test]

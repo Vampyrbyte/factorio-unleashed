@@ -107,14 +107,14 @@
    "note": "2026-12-24, four runs: >32 varied by 0.44"
   },
   "steam-engine": {
-   "mae": 9.12,
-   "over8": 46.66,
-   "over32": 7.91,
-   "psnr": 24.63,
+   "mae": 8.41,
+   "over8": 46.61,
+   "over32": 4.6,
+   "psnr": 25.9,
    "tolerance": {
     "over32": 1.0
    },
-   "note": "2026-12-24, four runs: the game's plume follows the wind, and the client draws none here yet: >32 varied by 0.62"
+   "note": "2026-12-24, two full runs with the client's plume: >32 4.50 and 4.60; the plume follows the wind, and runs at an earlier tick (upright plume) gave 3.24 to 3.46"
   },
   "transitions": {
    "mae": 8.72,
