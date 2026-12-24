@@ -4,11 +4,13 @@ Branch `auto/held-shapes`. One coder, three commits in this order: HS1, HS2, HS3
 
 ## Measured in the game (captures with a held item, 2026-12-24)
 
-- A held pipe is drawn as the piece it will be once built: straight between two pipes (with the window it will have),
+- A held pipe is drawn as the piece it will be once built: straight between two pipes,
   an end beside one, the lone vertical piece on open ground. It never has pipe covers. It joins real pipes, a ghost
   pipe-to-ground's open end and a storage tank's open connection.
 - A held heat pipe is the same: a corner between two, an end beside one or beyond a reactor's connection, else the lone piece.
-- The neighbours keep their own pieces until it is built.
+- The neighbours keep their own pieces until it is built, and the held pipe's window follows them as they are now: held in the gap of a
+  long line on a tile whose x + y is even, it has a window (its neighbours are ends), though the built pipe has none there. So
+  `Joints::window` with the view's joints is right as it is.
 - A held wall and a held gate are drawn alone whatever stands beside them: as the client does now.
 - The storage tank's sheets (ghost and built) have `frames` 2: facing north and south take the first picture, east and west the
   second. The client takes the first for all four.
@@ -34,7 +36,8 @@ gives `rect.x` 0, 10, 0, 10. The same with `frames` 4 gives 0, 10, 20, 30, and w
 
 **Goal:** the build preview of a pipe or heat pipe is the piece it will be once built, without covers.
 
-**Files:** `client/crates/assets/src/graphics.rs`, `client/crates/app/src/joints.rs`, `client/crates/app/src/game.rs`.
+**Files:** `client/crates/assets/src/graphics.rs`, `client/crates/assets/src/fluid.rs`, `client/crates/app/src/joints.rs`,
+`client/crates/app/src/game.rs`.
 
 **Interfaces:**
 - `EntityGraphics` gets `pub heat_connections: Vec<([f64; 2], u8)>`: each heat connection's tile offset and 16-way direction, the entity
@@ -56,10 +59,12 @@ gives `rect.x` 0, 10, 0, 10. The same with `frames` 4 gives 0, 10, 20, 30, and w
      offset `((next - pos) * 256).round()` (as `fluid_layers` in the app's `graphics.rs` measures it): the bridge says which connections are in use.
    - Held heat pipes: the prototype's `heat_connections`, turned as `fluid::placed` turns a connection. Reuse `placed` by splitting its geometry out:
      in `client/crates/assets/src/fluid.rs`, `pub fn placed_at(pos: [f64; 2], dir: u8, at: [f64; 2], dir16: u8, mirror: bool) -> ([f64; 2], [f64; 2], u8)`,
-     which `placed` calls with `c.pos` and `c.dir16`. (So `fluid.rs` is changed too.)
+     (`pos`, `dir`: the connection's offset and direction; `at`, `dir16`, `mirror`: the entity's); `placed` becomes
+     `placed_at(c.pos, c.dir16, at, dir16, mirror)`.
    - Skip an entity more than 16 tiles from (x, y) on either axis before looking its prototype up.
    - An entity on the held tile itself has no end leading into its own tile, so it needs no special case.
-   Return `sides_led_into` of them.
+   `x`, `y` are the held position in 1/256 tiles, as the preview code has them; an entity's position in tiles is `e.x as f64 / 256.0` likewise.
+   Return `sides_led_into([x as f64 / 256.0, y as f64 / 256.0], ends)`.
 3. The build preview (`// A held pipe or wall is drawn alone`): `joined = held_joined(..)`, and `joint_looks(&kind, x, y, p.dir, joined, &self.joints)` for
    those three kinds. Every other kind keeps `0` and `Joints::default()`. Replace the comment with one that says what is drawn and
    that the neighbours keep their own pieces.
@@ -76,8 +81,11 @@ gives `rect.x` 0, 10, 0, 10. The same with `frames` 4 gives 0, 10, 20, 30, and w
   (ignored), and none (0).
 - `game.rs`: `held_joined` in a small world: a pipe west of the tile and one east give `E | W`; a ghost pipe to the north gives `N`; a machine whose
   connection leads into the tile counts only when that offset is in `fluid_open`; a held `"wall"` gives 0; a held heat pipe beside a
-  heat pipe and beyond a connection of an entity turned east. If a graphics database can't be put together in a test there, take the
-  part that collects the ends out into a function that takes the two lookups it needs, and test that.
+  heat pipe and beyond a connection of an entity turned east. Build the database with
+  `GraphicsDb::from_dump`: each prototype under its type, with `"collision_box": [[-0.4, -0.4], [0.4, 0.4]]`. A prototype whose
+  `heat_connections` are read (here and in the `assets` test) also needs `"type"` and
+  `"picture": {"filename": "t.png", "width": 32, "height": 32}`, or it gets no `EntityGraphics`.
+- `game.rs` or `joints.rs`: a held pipe between two pipe ends has the piece `straight_horizontal_window` on an even tile.
 
 ---
 
