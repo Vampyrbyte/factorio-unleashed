@@ -87,6 +87,7 @@ Usage: unleashed [options]
     --cursor X,Y              The cursor's tile for --hand (default: the view's centre)
     --size WxH                The image size in pixels (default 1024x1024)
     --timeout SECONDS         Give up if the view hasn't loaded by then (default 60)
+    --sync                    Print \"ready TICK\" once the view has loaded, then draw the tick read from stdin
   --daytime D               Draw this time of day (0 noon, 0.5 midnight) instead of the game's
   --help                    Show this
 
@@ -128,6 +129,8 @@ struct Options {
     cursor: Option<DVec2>,
     /// `--input-script`: the JSON script the client plays (see `input_script`).
     input_script: Option<std::path::PathBuf>,
+    /// `--sync`: the offscreen view waits for a tick on stdin and draws it (see `offscreen`).
+    sync: bool,
 }
 
 fn parse_args() -> Result<Options> {
@@ -155,6 +158,7 @@ fn parse_args() -> Result<Options> {
         hand: None,
         cursor: None,
         input_script: None,
+        sync: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -244,6 +248,7 @@ fn parse_args() -> Result<Options> {
                 let Some(v) = args.next() else { bail!("--frame-latency needs a value") };
                 opts.frame_latency = v.parse()?;
             }
+            "--sync" => opts.sync = true,
             other => bail!("unknown option {other:?}\n\n{USAGE}"),
         }
     }
@@ -1104,6 +1109,7 @@ fn main() -> Result<()> {
             daytime: opts.daytime,
             hand: opts.hand,
             cursor: opts.cursor,
+            sync: opts.sync,
         });
     }
     // Read and parse the script before the window opens, so a bad script ends the program at once.
