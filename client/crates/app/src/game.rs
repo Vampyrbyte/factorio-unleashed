@@ -8,8 +8,8 @@ use anyhow::Result;
 use glam::DVec2;
 use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints};
 use unleashed_assets::collision::BoxTiles;
-use unleashed_assets::{BeltShape, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, pose};
-use unleashed_protocol::{BeltSimMsg, Command, Connection, FIXED_ONE, NetEvent, ServerMsg, Target};
+use unleashed_assets::{BeltShape, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose};
+use unleashed_protocol::{BeltSimMsg, Command, Connection, FIXED_ONE, HeldStack, NetEvent, ServerMsg, Target};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
 use unleashed_world::walk::{WalkPredictor, Walker};
@@ -18,15 +18,16 @@ use unleashed_world::{CHUNK_SIZE, Chunk, Entity, EntityProto, PlayerState, World
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
+use crate::control::FastDrag;
 use crate::graphics::{
-    BoxKind, Fluid, Graphics, Placed, SortKey, WallExtras, WireEnds, display_placed, position_variation,
-    splitter_tiles, stack_offsets,
+    BodySort, BoxKind, Fluid, Graphics, Placed, SortKey, WallExtras, WireEnds, body_sort, display_placed,
+    position_variation, splitter_tiles, stack_offsets,
 };
 use crate::ground::{NearGround, blocking_ids};
 use crate::hand::{Hand, Pipette, Slot, count, held_slot};
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
-use crate::joints::{Joints, S, heat_pipe_piece, pipe_piece, wall_piece};
+use crate::joints::{E, Joints, N, S, W, heat_pipe_piece, pipe_piece, sides_led_into, wall_piece};
 use crate::lighting::{self, LitLamp};
 use crate::machines::{MachineLook, gate_frame};
 use crate::movers::{MoverLook, mover_look};
@@ -172,6 +173,17 @@ pub struct Game {
     pub hand: Hand,
     /// The hand's item and its inventory count when `hand_ran_out` last looked.
     hand_seen: Option<(String, u32)>,
+    /// The number of the last fast transfer drag (see `fast_command`).
+    fast_drag: u32,
+    /// The item the last fast drag put in (None for a drag that took items, or none yet).
+    fast_item: Option<String>,
+    /// The item the hand holds and how many of it are left, as the bridge counted them after a fast
+    /// transfer (None: not known). Only a fast drag's number is known: see `fast_command`.
+    hand_left: Option<(String, u32)>,
+    /// A fast transfer emptied the hand: taken once by `take_hand_given_away`.
+    hand_given_away: bool,
+    /// The entity whose settings were copied (see `copy_settings`), for a paste to take them from.
+    copied: Option<Target>,
     /// The underground belt entrance last built from the hand: (entity name, tile, dir 0..3). A held
     /// underground pairs only with it (the game ignores entrances already on the map). Cleared when an
     /// exit is built.
@@ -260,6 +272,11 @@ impl Game {
             hovered: None,
             hand: Hand::default(),
             hand_seen: None,
+            fast_drag: 0,
+            fast_item: None,
+            hand_left: None,
+            hand_given_away: false,
+            copied: None,
             last_entrance: None,
             preview: None,
             blocking: HashMap::new(),
@@ -372,6 +389,10 @@ impl Game {
                             self.tracks.clear();
                             self.predicted.clear();
                             self.walk.clear();
+                            // The copied entity belongs to the old session or surface.
+                            self.copied = None;
+                            // Smoke and wind belong to the old surface.
+                            self.smoke.clear();
                             // New prototypes (and ids) may come with the new session.
                             self.blocking_for = 0;
                         }
@@ -379,10 +400,12 @@ impl Game {
                     }
                     match &env.msg {
                         ServerMsg::Welcome(_) => {
+                            // Another inventory, maybe: how much of its stack the hand held is of the old one.
+                            self.hand_left = None;
+                            self.fast_item = None;
                             self.belt_sim = Default::default();
                             self.hands = Default::default();
                             self.arm_specs.clear();
-                            self.smoke.clear();
                             self.particles = Default::default();
                             self.particle_tick = None;
                             self.foot_frames.clear();
@@ -449,11 +472,15 @@ impl Game {
                         _ => {}
                     }
                     // What the bridge's character picked up off belts (F): off the client's lanes at once,
-                    // as an inserter's take (ground items aren't drawn yet).
+                    // as an inserter's take.
                     if let ServerMsg::PickedUp(p) = &env.msg {
                         for item in p.items.iter().filter(|item| item.key != 0) {
                             self.belt_sim.take_picked(item.key, item.uid, item.left);
                         }
+                    }
+                    // What the bridge counted of the hand's stack after a fast transfer put items in.
+                    if let ServerMsg::FastLeft { drag, left } = &env.msg {
+                        self.apply_fast_left(*drag, *left);
                     }
                     if let ServerMsg::Speeds(l) = &env.msg {
                         log::debug!("u.sp: {} crafting speeds {:?}", l.len(), &l[..l.len().min(8)]);
@@ -999,6 +1026,95 @@ impl Game {
         ran_out
     }
 
+    /// The `fst` answer: what the bridge says is left of the hand's stack after drag `drag` (see
+    /// `fast_left`). Empty: the hand is emptied, as the game does, and `take_hand_given_away` says so.
+    fn apply_fast_left(&mut self, drag: u32, left: u32) {
+        match fast_left(self.hand.item.as_deref(), self.fast_item.as_deref(), drag, self.fast_drag, left) {
+            FastLeft::Ignore => {}
+            FastLeft::Keep(n) => self.hand_left = self.hand.item.clone().map(|item| (item, n)),
+            FastLeft::Empty => {
+                self.hand.clear();
+                self.hand_left = None;
+                self.hand_seen = None;
+                self.hand_given_away = true;
+            }
+        }
+    }
+
+    /// Whether a fast transfer emptied the hand since the last call. Taken once.
+    pub fn take_hand_given_away(&mut self) -> bool {
+        std::mem::take(&mut self.hand_given_away)
+    }
+
+    /// Forgets how many of the hand's stack are left (building refills the hand from the inventory, so
+    /// the count no longer holds).
+    pub fn forget_hand_left(&mut self) {
+        self.hand_left = None;
+    }
+
+    /// The hovered entity, when it is something built (see `is_building`): what a fast transfer or a paste
+    /// acts on.
+    pub fn building_target(&self) -> Option<Target> {
+        self.hovered.map(|h| h.target).filter(|t| is_building(&self.world, t))
+    }
+
+    /// Copies the settings of the hovered entity (Shift + right click): it becomes `copied`, which a paste
+    /// takes them from. Nothing changes when the cursor is over nothing that is built.
+    pub fn copy_settings(&mut self) {
+        let Some(t) = self.building_target() else { return };
+        let Some((name, _)) = target_entity(&self.world, &t) else { return };
+        log::info!("settings: copied from {name}");
+        self.copied = Some(t);
+    }
+
+    /// The `paste_settings` command that pastes the copied entity's settings onto `target`. None without a
+    /// copied entity, or when `target` is that entity itself.
+    pub fn paste_command(&self, target: Target) -> Option<Command> {
+        let source = self.copied?;
+        (source != target).then_some(Command::PasteSettings { source, target })
+    }
+
+    /// The `fast` command for `drag` at `target`. A drag that began with an item puts the hand's stack in
+    /// (`held`), and gives None once the hand holds none of it. A drag that began with an empty hand takes
+    /// items out (`held` None). The first entity of a drag starts its number, and names the stack's size
+    /// (its count). The caller sets `drag.started` when it sends the command.
+    pub fn fast_command(&mut self, drag: &FastDrag, target: Target) -> Option<Command> {
+        let first = !drag.started;
+        let stack = match drag.item.as_deref() {
+            None => None,
+            Some(item) => {
+                if self.hand.item.as_deref() != Some(item) {
+                    return None;
+                }
+                let slot = held_slot(&self.world.main_slots, item)?;
+                let in_slot = self.world.main_slots.get(slot as usize - 1).and_then(Option::as_ref).map_or(0, |s| s.1);
+                Some((item.to_string(), slot, in_slot))
+            }
+        };
+        if first {
+            self.fast_drag += 1;
+            self.fast_item = drag.item.clone();
+        }
+        let held = stack.map(|(item, slot, in_slot)| HeldStack {
+            count: first.then(|| drag_count(self.hand_left.as_ref(), &item, in_slot)),
+            item,
+            slot,
+            drag: self.fast_drag,
+        });
+        Some(Command::Fast { target, half: drag.half, held })
+    }
+
+    /// The `drop` command for one item of the hand's stack, at `at` (tiles). None with an empty hand, or when
+    /// the main inventory holds none of its item (a hand that builds ghosts). The count the hand is known to
+    /// hold is forgotten: the bridge may refuse the drop and doesn't say how many are left.
+    pub fn drop_command(&mut self, at: [f64; 2]) -> Option<Command> {
+        let item = self.hand.item.clone()?;
+        let slot = held_slot(&self.world.main_slots, &item)?;
+        self.forget_hand_left();
+        let [x, y] = fixed_spot(at);
+        Some(Command::Drop { item, x, y, slot: Some(slot) })
+    }
+
     /// Quickbar key `n` (1-10): picks the item on the quickbar's page (see `Hand::quickbar`).
     /// Does nothing without build data.
     pub fn quickbar_key(&mut self, n: u8) {
@@ -1170,6 +1286,8 @@ impl Game {
         self.belts.clear();
         self.ghost_belts.clear();
         self.joints.clear();
+        // The graphics' database, for a ghost's pipe connections (its own field, so it borrows alongside `self.joints`).
+        let db = self.graphics.as_ref().and_then(|g| g.db.as_ref());
         for cy in lo.y as i32 - 1..=hi.y as i32 + 1 {
             for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
                 let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
@@ -1182,6 +1300,16 @@ impl Game {
                     self.ghost_belts.add(&p.kind, e.x, e.y, crate::belts::dir4(e.dir));
                     // Pipes and walls, real or ghost, decide their neighbours' pieces.
                     self.joints.add_entity(e, &w.entity_protos, &w.states);
+                    // A ghost's own pipe connections, where a real pipe's cover towards it is drawn (see `cover_ends`).
+                    if e.ghost.is_some()
+                        && let Some(boxes) = db.and_then(|db| db.fluid.by_name.get(&p.name))
+                    {
+                        let pos = [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE];
+                        for c in boxes.conns.iter().filter(|c| !c.underground) {
+                            let sort = body_sort(db.and_then(|db| db.entities.get(&p.name)), BeltShape::Straight);
+                            self.joints.add_ghost_end(fluid::placed(c, pos, e.dir, e.mirror).0, sort);
+                        }
+                    }
                 }
             }
         }
@@ -1418,6 +1546,7 @@ impl Game {
                             piece: None,
                             wall: WallExtras::default(),
                             heat_joined: None,
+                            ghost_ends: &[],
                         };
                         g.place(&placed, &mut self.sorted);
                     }
@@ -1448,7 +1577,11 @@ impl Game {
                 (Some(&speed), Some(m)) if m.working() => Some(radar_orientation(m.ticks, speed)),
                 _ => None,
             };
-            let (piece, wall) = joint_looks(&p.kind, x, y, dir16, looks.joined, joints);
+            // A cliff's own piece (from the bridge) replaces the joints, which cliffs don't have.
+            let (piece, wall) = match looks.cliff {
+                Some(c) => (Some(c), WallExtras::default()),
+                None => joint_looks(&p.kind, x, y, dir16, looks.joined, joints),
+            };
             let mut placed = Placed {
                 name: &p.name,
                 x,
@@ -1477,6 +1610,7 @@ impl Game {
                 piece,
                 wall,
                 heat_joined: (p.kind == "reactor").then_some(looks.heat_joined),
+                ghost_ends: looks.ghost_ends,
             };
             // Belts animate by the game tick, so every belt of a type is in step; a switched-off belt
             // (state 5) stands still. The caps below take the same frame.
@@ -1595,6 +1729,9 @@ impl Game {
                         }
                         _ => (None, None),
                     };
+                    // A pipe's cover towards a ghost is drawn with the ghost (see `cover_ends`).
+                    let kind = w.entity_protos.get(&e.proto).map_or("", |p| p.kind.as_str());
+                    let ghost_ends = if joints.has_ghost_ends() { cover_ends(e, kind, joints) } else { Vec::new() };
                     draw(
                         e.proto,
                         e.unit,
@@ -1615,6 +1752,8 @@ impl Game {
                             fluid: Fluid::World { joined: &e.fluid_joined, open: &e.fluid_open, mirror: e.mirror },
                             joined: e.joined,
                             heat_joined: e.heat_joined,
+                            cliff: e.cliff,
+                            ghost_ends: &ghost_ends,
                         },
                         None,
                         &mut self.boxes,
@@ -1667,7 +1806,7 @@ impl Game {
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
             }
         }
-        // Ghosts: their entity's picture, tinted as ghosts, in the ghost pass (not animated).
+        // Ghosts: their entity's picture, tinted as ghosts (not animated).
         if let (Some(g), Some(tints)) = (graphics.as_mut(), tints) {
             for &(id, e) in &ghosts {
                 let Some(p) = w.entity_protos.get(&id) else { continue };
@@ -1718,6 +1857,18 @@ impl Game {
                     let variation = (item.uid % 16) as u32;
                     g.place_item(name, variation, (x, y + dy), key, &mut self.sorted);
                 }
+            }
+        }
+        // Items lying on the ground, from the bridge's latest update: drawn as belt items are, and with a shadow.
+        if let Some(g) = graphics.as_mut() {
+            for item in &w.ground_items {
+                let [x, y] = [item.at[0] as f64 / FIXED_ONE, item.at[1] as f64 / FIXED_ONE];
+                if (x - centre.x).abs() > half_extent.x + 0.5 || (y - centre.y).abs() > half_extent.y + 0.5 {
+                    continue;
+                }
+                let Some(name) = w.item_protos.get(&item.item) else { continue };
+                let variation = ground_variation(item.item, item.at);
+                g.place_ground_item(name, variation, (x, y), &mut self.sorted);
             }
         }
         if hand_counts[0] > 0 && w.tick >= self.hand_log_tick + 60 {
@@ -1960,11 +2111,27 @@ impl Game {
                 // Flipped only when the hand is and the entity can be (as `build_json_of` sends it).
                 let flippable =
                     g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).is_some_and(|b| b.flippable);
-                // A held pipe or wall is drawn alone (no neighbours count); a held gate takes its direction's picture.
-                let (piece, wall) = joint_looks(&kind, x, y, p.dir, 0, &Joints::default());
+                // A held pipe or heat pipe is drawn as the piece it will be once built, joined to the pipes and
+                // connections round it (its neighbours keep their own pieces). A held wall or gate is drawn alone,
+                // and a held gate takes its direction's picture.
+                let held_joint = matches!(kind.as_str(), "pipe" | "infinity-pipe" | "heat-pipe");
+                let (piece, wall) = if held_joint {
+                    let joined = match g.db.as_ref() {
+                        Some(db) => held_joined(&self.world, db, &kind, x, y),
+                        None => 0,
+                    };
+                    joint_looks(&kind, x, y, p.dir, joined, joints)
+                } else {
+                    joint_looks(&kind, x, y, p.dir, 0, &Joints::default())
+                };
+                // A held pipe draws no fluid pictures: its pieces are the whole look.
+                let fluid = match kind.as_str() {
+                    "pipe" | "infinity-pipe" => Fluid::None,
+                    _ => Fluid::Preview { mirror: self.hand.mirror && flippable },
+                };
                 let mut placed = Placed {
                     ghost: look.ghost,
-                    fluid: Fluid::Preview { mirror: self.hand.mirror && flippable },
+                    fluid,
                     piece,
                     wall,
                     ..tinted(&p.entity, &kind, x, y, p.dir, exit, look.tint, Some(RenderLayer::AirObject))
@@ -2217,6 +2384,17 @@ fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
     Some((proto.name.clone(), e.dir))
 }
 
+/// Whether the entity under `t` is something built, or a corpse with items, as far as its type says: not for
+/// what grows or lies on the map, nor for a ghost. A fast transfer drag and a paste pass over those.
+fn is_building(world: &World, t: &Target) -> bool {
+    highlight::find_hovered(world, t).is_some_and(|(e, proto)| {
+        // (A dead character's corpse does hold items: its type is `character-corpse`.)
+        let without =
+            ["resource", "tree", "plant", "simple-entity", "cliff", "fish", "corpse", "rail-remnants", "tile-ghost"];
+        e.ghost.is_none() && !without.contains(&proto.kind.as_str())
+    })
+}
+
 /// The `build` command for `p`: the hand's item at the preview's spot (1/256 tile), facing `p.dir`.
 /// `mirror` only when the hand is flipped and the entity can be. A ghost takes nothing from the
 /// slots; a built entity takes its item from the first slot holding it.
@@ -2245,6 +2423,38 @@ fn tile_centre_fixed(tile: [i64; 2]) -> (i64, i64) {
 /// before and none now.
 fn ran_out(before: Option<&(String, u32)>, now: Option<&(String, u32)>) -> bool {
     matches!((before, now), (Some((a, n)), Some((b, 0))) if a == b && *n > 0)
+}
+
+/// What the bridge's count of a fast transfer's stack leaves to do with the hand.
+#[derive(Debug, PartialEq, Eq)]
+enum FastLeft {
+    /// Nothing: the count is about an earlier drag, the hand is empty, or it holds another item by now.
+    Ignore,
+    /// This many of the hand's item are left.
+    Keep(u32),
+    /// None left: the hand is empty.
+    Empty,
+}
+
+/// What the bridge's count of the stack left after a fast transfer does to the hand: nothing when it is
+/// about an earlier drag (`drag` is not `current`), or the hand holds another item by now (`hand` is not
+/// `sent`, the item that drag put in) or none. `left` 0 empties the hand.
+fn fast_left(hand: Option<&str>, sent: Option<&str>, drag: u32, current: u32, left: u32) -> FastLeft {
+    let about_the_hand = drag == current && hand.is_some() && hand == sent;
+    match (about_the_hand, left) {
+        (false, _) => FastLeft::Ignore,
+        (true, 0) => FastLeft::Empty,
+        (true, n) => FastLeft::Keep(n),
+    }
+}
+
+/// How many a new fast drag starts with: what the hand is known to hold of `item` (`hand_left`), else
+/// the count of its slot (`slot_count`).
+fn drag_count(hand_left: Option<&(String, u32)>, item: &str, slot_count: u32) -> u32 {
+    match hand_left {
+        Some((known, n)) if known == item => *n,
+        _ => slot_count,
+    }
 }
 
 /// Whether a mid-drag turn's head build is a ghost: only for a ghost turn onto a head that is not a
@@ -2407,6 +2617,7 @@ fn tinted<'a>(
         piece: None,
         wall: WallExtras::default(),
         heat_joined: None,
+        ghost_ends: &[],
     }
 }
 
@@ -2445,6 +2656,10 @@ struct EntityLooks<'a> {
     joined: u8,
     /// A reactor's joined heat connections (see `Entity::heat_joined`).
     heat_joined: u32,
+    /// A cliff's piece (see `Entity::cliff`).
+    cliff: Option<&'static str>,
+    /// The joined pipe connections that lead to a ghost (see `cover_ends`).
+    ghost_ends: &'a [([i64; 2], BodySort)],
 }
 
 impl EntityLooks<'_> {
@@ -2456,7 +2671,34 @@ impl EntityLooks<'_> {
         fluid: Fluid::None,
         joined: 0,
         heat_joined: 0,
+        cliff: None,
+        ghost_ends: &[],
     };
+}
+
+/// The offsets (1/256 tiles, of the neighbouring tile) of a real entity's joined pipe connections that lead to
+/// a ghost. A real pipe's cover towards a ghost is drawn with the ghost (see `Placed::ghost_ends`). A pipe's
+/// joined sides are its `joined` bits; other kinds use the bridge's joined offsets. Ghosts have none.
+fn cover_ends(e: &Entity, kind: &str, joints: &Joints) -> Vec<([i64; 2], BodySort)> {
+    if e.ghost.is_some() {
+        return Vec::new();
+    }
+    let offsets: Vec<[i64; 2]> = if matches!(kind, "pipe" | "infinity-pipe") {
+        [(N, [0, -256]), (E, [256, 0]), (S, [0, 256]), (W, [-256, 0])]
+            .into_iter()
+            .filter(|&(side, _)| e.joined & side != 0)
+            .map(|(_, offset)| offset)
+            .collect()
+    } else {
+        e.fluid_joined.clone()
+    };
+    offsets
+        .into_iter()
+        .filter_map(|o| {
+            let next = [(e.x + o[0]) as f64 / FIXED_ONE, (e.y + o[1]) as f64 / FIXED_ONE];
+            joints.meets_ghost(next).map(|sort| (o, sort))
+        })
+        .collect()
 }
 
 /// The named piece and wall extras of an entity of `kind` at (x, y), facing `dir16`, joined to the sides
@@ -2492,6 +2734,61 @@ fn joint_looks(
         }
         _ => (None, WallExtras::default()),
     }
+}
+
+/// The sides a held pipe or heat pipe at (x, y) (1/256 tiles) would be joined to: the ends of the pipes,
+/// heat connections or machines round it that lead into its tile. Other kinds have none. Entities more
+/// than 16 tiles away are left out.
+fn held_joined(w: &World, db: &GraphicsDb, kind: &str, x: i64, y: i64) -> u8 {
+    if !matches!(kind, "pipe" | "infinity-pipe" | "heat-pipe") {
+        return 0;
+    }
+    let size = CHUNK_SIZE as i64 * FIXED_ONE as i64;
+    let (cx, cy) = (x.div_euclid(size), y.div_euclid(size));
+    let reach = 16 * FIXED_ONE as i64;
+    let mut ends = Vec::new();
+    for (dx, dy) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (dx, dy))) {
+        let Some(chunk) = w.chunks.get(&((cx + dx) as i32, (cy + dy) as i32)) else { continue };
+        for e in &chunk.entities {
+            if (e.x - x).abs() > reach || (e.y - y).abs() > reach {
+                continue;
+            }
+            let Some(proto) = w.entity_protos.get(&e.ghost.unwrap_or(e.proto)) else { continue };
+            ends.extend(held_ends(db, kind, e, proto));
+        }
+    }
+    sides_led_into([x as f64 / FIXED_ONE, y as f64 / FIXED_ONE], ends)
+}
+
+/// The ends of one entity's connections that a held pipe or heat pipe of kind `held` could join: a held
+/// heat pipe takes heat connections, a held pipe takes fluid box connections. A fluid connection of an
+/// entity that is not a pipe counts only when the bridge says it is in use (`fluid_open`, `fluid_joined`).
+fn held_ends(db: &GraphicsDb, held: &str, e: &Entity, proto: &EntityProto) -> Vec<([f64; 2], u8)> {
+    let pos = [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE];
+    if held == "heat-pipe" {
+        let Some(graphics) = db.entities.get(&proto.name) else { return Vec::new() };
+        return graphics
+            .heat_connections
+            .iter()
+            .map(|&(at, dir)| {
+                let (_, next, dir) = fluid::placed_at(at, dir, pos, e.dir, e.mirror);
+                (next, dir)
+            })
+            .collect();
+    }
+    let Some(boxes) = db.fluid.by_name.get(&proto.name) else { return Vec::new() };
+    let pipe = matches!(proto.kind.as_str(), "pipe" | "infinity-pipe");
+    boxes
+        .conns
+        .iter()
+        .filter(|c| !c.underground)
+        .filter_map(|c| {
+            let (_, next, dir) = fluid::placed(c, pos, e.dir, e.mirror);
+            let offset =
+                [((next[0] - pos[0]) * FIXED_ONE).round() as i64, ((next[1] - pos[1]) * FIXED_ONE).round() as i64];
+            (pipe || e.fluid_open.contains(&offset) || e.fluid_joined.contains(&offset)).then_some((next, dir))
+        })
+        .collect()
 }
 
 /// An inserter's swing spec on the map: its base, and its pickup and drop points turned by its
@@ -2628,6 +2925,18 @@ fn make_box(x: i64, y: i64, sel: [f32; 4], colour: [f32; 4]) -> BoxInstance {
     }
 }
 
+/// Which picture an item on the ground shows. The game's follows the order of creation, which isn't sent: this one
+/// is fixed by the item and its spot, so it stays the same while the item lies there.
+fn ground_variation(item: u32, at: [i64; 2]) -> u32 {
+    let mut v = item.wrapping_mul(0x9E37_79B1);
+    v ^= (at[0] as u32).wrapping_mul(0x85EB_CA6B);
+    v ^= v >> 13;
+    v ^= (at[1] as u32).wrapping_mul(0xC2B2_AE35);
+    v ^= v >> 16;
+    v = v.wrapping_mul(0x27D4_EB2F);
+    v ^ (v >> 15)
+}
+
 fn srgb_to_linear(c: u8) -> f32 {
     let c = c as f32 / 255.0;
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
@@ -2645,10 +2954,34 @@ fn decorative_spot(tx: i64, ty: i64) -> (i64, i64, u32) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
     use unleashed_world::{Chunk, Entity};
 
     use super::*;
+    use crate::joints::{E, N, W};
+
+    #[test]
+    fn a_fast_transfer_count_of_none_left_empties_the_hand() {
+        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 0), FastLeft::Empty);
+        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 5), FastLeft::Keep(5));
+    }
+
+    #[test]
+    fn a_fast_transfer_count_about_another_drag_or_hand_is_ignored() {
+        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 1, 2, 0), FastLeft::Ignore, "an earlier drag");
+        assert_eq!(fast_left(None, Some("steel-plate"), 2, 2, 3), FastLeft::Ignore, "the hand is empty");
+        assert_eq!(fast_left(Some("coal"), Some("steel-plate"), 2, 2, 3), FastLeft::Ignore, "another item now");
+        assert_eq!(fast_left(Some("steel-plate"), None, 2, 2, 3), FastLeft::Ignore, "a drag that took items");
+    }
+
+    #[test]
+    fn a_new_drag_starts_with_the_known_count_or_the_slot_count() {
+        let known = ("steel-plate".to_string(), 13);
+        assert_eq!(drag_count(Some(&known), "steel-plate", 50), 13);
+        assert_eq!(drag_count(Some(&known), "explosives", 50), 50, "another item is known");
+        assert_eq!(drag_count(None, "steel-plate", 50), 50, "nothing is known");
+    }
 
     #[test]
     fn messages_past_the_stop_tick_are_skipped() {
@@ -2847,6 +3180,7 @@ mod tests {
             mirror: false,
             joined: 0,
             heat_joined: 0,
+            cliff: None,
         }
     }
 
@@ -3099,6 +3433,7 @@ mod tests {
             mirror: false,
             joined: 0,
             heat_joined: 0,
+            cliff: None,
         }
     }
 
@@ -3137,6 +3472,16 @@ mod tests {
     fn a_ghost_resolves_to_the_entity_it_stands_for_with_its_own_facing() {
         let w = chest_world();
         assert_eq!(target_entity(&w, &target(8, 9, 20.0, 12.0)), Some(("wooden-chest".into(), 4)));
+    }
+
+    #[test]
+    fn a_fast_transfer_passes_over_ghosts_and_what_grows_on_the_map() {
+        let mut w = chest_world();
+        assert!(is_building(&w, &target(7, 3, 12.0, 12.0)), "a chest");
+        assert!(!is_building(&w, &target(8, 9, 20.0, 12.0)), "a chest's ghost");
+        assert!(!is_building(&w, &target(99, 3, 12.0, 12.0)), "nothing there");
+        w.entity_protos.get_mut(&3).unwrap().kind = "tree".into();
+        assert!(!is_building(&w, &target(7, 3, 12.0, 12.0)), "a tree");
     }
 
     #[test]
@@ -3211,5 +3556,119 @@ mod tests {
         assert!(look("gate", 0, S).1.patch, "a wall south of a vertical gate");
         assert!(!look("gate", 4, S).1.patch, "a horizontal gate has no patch");
         assert_eq!(look("transport-belt", 0, N | S), (None, WallExtras::default()), "other kinds have no piece");
+    }
+
+    /// A world with the prototypes of `held_joined`'s tests (1 pipe, 2 ghost, 3 assembler, 4 heat pipe,
+    /// 5 reactor) and the entities `list` in its chunks, and the graphics database of their dump.
+    fn held_world(list: Vec<Entity>) -> (World, GraphicsDb) {
+        let mut w = World::default();
+        w.entity_protos.insert(1, proto("pipe", "pipe"));
+        w.entity_protos.insert(2, proto("entity-ghost", "entity-ghost"));
+        w.entity_protos.insert(3, proto("assembling-machine-1", "assembling-machine"));
+        w.entity_protos.insert(4, proto("heat-pipe", "heat-pipe"));
+        w.entity_protos.insert(5, proto("reactor", "reactor"));
+        w.chunks = chunks_of(list);
+        let boxed = json!([[-0.4, -0.4], [0.4, 0.4]]);
+        let picture = json!({"filename": "t.png", "width": 32, "height": 32});
+        let dump = json!({
+            "pipe": {"pipe": {"collision_box": boxed.clone(), "fluid_box": {"pipe_connections": [
+                {"position": [0, 0], "direction": 0}, {"position": [0, 0], "direction": 4},
+                {"position": [0, 0], "direction": 8}, {"position": [0, 0], "direction": 12},
+            ]}}},
+            "assembling-machine": {"assembling-machine-1": {"collision_box": boxed.clone(), "fluid_box": {
+                "pipe_connections": [{"flow_direction": "input", "direction": 8, "position": [0, 1]}]
+            }}},
+            "heat-pipe": {"heat-pipe": {"type": "heat-pipe", "collision_box": boxed.clone(), "picture": picture.clone(),
+                "heat_buffer": {"connections": [
+                    {"position": [0, 0], "direction": 0}, {"position": [0, 0], "direction": 4},
+                    {"position": [0, 0], "direction": 8}, {"position": [0, 0], "direction": 12},
+                ]}}},
+            "reactor": {"reactor": {"type": "reactor", "collision_box": boxed, "picture": picture,
+                "heat_buffer": {"connections": [{"position": [0, 1], "direction": 8}]}}},
+        });
+        (w, GraphicsDb::from_dump(&dump))
+    }
+
+    #[test]
+    fn a_held_pipe_joins_the_pipes_on_either_side() {
+        let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false), under_at(1, 0, 1, None, false)]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), E | W);
+        assert_eq!(held_joined(&w, &db, "infinity-pipe", 128, 128), E | W, "infinity pipes join the same way");
+    }
+
+    #[test]
+    fn a_ghost_pipe_joins_the_held_pipe_by_the_pipe_it_stands_for() {
+        // A ghost pipe to the north leads south into the held tile.
+        let (w, db) = held_world(vec![under_at(0, -1, 2, Some(1), false)]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), N);
+    }
+
+    #[test]
+    fn a_machine_connection_counts_only_when_the_bridge_says_it_is_in_use() {
+        // A machine on tile (0, -2), facing north, with its connection leading south into the held tile (0, 0).
+        let machine = Entity { dir: 0, ..under_at(0, -2, 3, None, false) };
+        let (w, db) = held_world(vec![machine.clone()]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), 0, "not in use");
+        let open = Entity { fluid_open: vec![[0, 512]], ..machine.clone() };
+        let (w, db) = held_world(vec![open]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), N, "its open connection leads in");
+        let joined = Entity { fluid_joined: vec![[0, 512]], ..machine };
+        let (w, db) = held_world(vec![joined]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), N, "or its joined one");
+    }
+
+    #[test]
+    fn a_held_wall_or_gate_is_joined_to_nothing() {
+        let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false), under_at(1, 0, 1, None, false)]);
+        assert_eq!(held_joined(&w, &db, "wall", 128, 128), 0);
+        assert_eq!(held_joined(&w, &db, "gate", 128, 128), 0);
+    }
+
+    #[test]
+    fn a_held_heat_pipe_joins_a_heat_pipe_and_a_connection_turned_east() {
+        // A heat pipe west of the held tile leads east into it. A reactor on tile (2, 0), turned east, has
+        // its connection at (1, 0) leading west into it.
+        let reactor = Entity { dir: 4, ..under_at(2, 0, 5, None, false) };
+        let (w, db) = held_world(vec![under_at(-1, 0, 4, None, false), reactor]);
+        assert_eq!(held_joined(&w, &db, "heat-pipe", 128, 128), E | W);
+        assert_eq!(heat_pipe_piece(held_joined(&w, &db, "heat-pipe", 128, 128)), "straight_horizontal");
+        // A held heat pipe takes no fluid ends: the pipe beside it doesn't count.
+        let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false)]);
+        assert_eq!(held_joined(&w, &db, "heat-pipe", 128, 128), 0);
+    }
+
+    #[test]
+    fn a_real_pipes_cover_is_drawn_only_towards_a_ghost() {
+        // A ghost pipe on tile (0, 1), south of the real pipe on tile (0, 0), on the object pass.
+        let sort = (3, RenderLayer::Object);
+        let mut joints = Joints::default();
+        joints.add_ghost_end([0.5, 1.5], sort);
+        let pipe = Entity { joined: S, ..under_at(0, 0, 1, None, false) };
+        assert_eq!(cover_ends(&pipe, "pipe", &joints), vec![([0, 256], sort)], "a cover towards the ghost");
+        let beside = Entity { joined: E | S, ..pipe.clone() };
+        assert_eq!(cover_ends(&beside, "pipe", &joints), vec![([0, 256], sort)], "only the side that meets the ghost");
+        assert!(cover_ends(&pipe, "pipe", &Joints::default()).is_empty(), "a real pipe there: no cover");
+        let ghost = Entity { ghost: Some(1), ..pipe.clone() };
+        assert!(cover_ends(&ghost, "pipe", &joints).is_empty(), "a ghost has none");
+    }
+
+    #[test]
+    fn a_pipe_to_ground_with_a_ghost_to_the_south_has_its_cover_there() {
+        let sort = (0, RenderLayer::Floor);
+        let mut joints = Joints::default();
+        joints.add_ghost_end([0.5, 1.5], sort);
+        let ground = Entity { fluid_joined: vec![[0, 256]], ..under_at(0, 0, 1, None, false) };
+        assert_eq!(cover_ends(&ground, "pipe-to-ground", &joints), vec![([0, 256], sort)]);
+    }
+
+    #[test]
+    fn a_ground_items_picture_is_the_same_for_the_same_item_and_spot() {
+        assert_eq!(ground_variation(7, [256, -512]), ground_variation(7, [256, -512]));
+    }
+
+    #[test]
+    fn a_ground_item_along_a_row_shows_all_four_pictures() {
+        let shown: std::collections::HashSet<u32> = (0..32).map(|i| ground_variation(1, [i * 256, 0]) % 4).collect();
+        assert_eq!(shown.len(), 4, "coal has four pictures, and each shows somewhere along the row");
     }
 }
