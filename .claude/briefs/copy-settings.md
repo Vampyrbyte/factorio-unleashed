@@ -29,7 +29,7 @@ One brief, client and capture tools, on branch `auto/copy-settings` (from `auto/
    ```
    `Controls` gets `pub paste: Option<EachEntity>`; `release_all` clears it. `mines` is also false for a press of the copy control.
 4. `game.rs`: `copied: Option<Target>`, the entity whose settings were copied.
-   - `pub fn copy_settings(&mut self)`: with `fast_target()` Some, `copied` becomes it, and `settings: copied from NAME` is logged at info. Otherwise nothing changes.
+   - `pub fn copy_settings(&mut self)`: with `fast_target()` Some, `copied` becomes it, and `settings: copied from NAME` is logged at info, NAME being the prototype name from `target_entity(&self.world, &t)`. Otherwise nothing changes.
    - `pub fn paste_command(&self, target: Target) -> Option<Command>`: None without `copied`, or when `target` is `copied`.
    - `copied` is cleared on `Welcome` and `Surface`.
    - `fast_target` now serves both; rename it `building_target`, and `holds_items` `is_building`, with comments that say so ("whether the entity under `t` is something built, or a corpse with items, as far as its type says"). No other change in them.
@@ -47,10 +47,10 @@ One brief, client and capture tools, on branch `auto/copy-settings` (from `auto/
      over the left of the three machines north of you. Then hold your paste entity settings key over the middle one, keep holding it, move to the right one, and let go." and "In Factorio's own window, hold the mouse over each machine: all three make iron gear
      wheels."
    - `play-settings-hand`: the first and second machine only, and 10 wooden chests on quickbar 1. Auto: mouse on the first, wait 500, tap `copy-entity-settings`, wait 300, tap quickbar 1, mouse on the second, wait 300, tap `paste-entity-settings`, wait 500. Expect
-     the second with recipe `null`. Controls: quickbar 1 and both. Title: "With an item in the hand, your paste settings key pastes nothing". Steps: "In our window, press your copy entity settings key over the left of the two machines north of you, press your
+     the first with recipe `iron-gear-wheel`, the second with recipe `null`, and `"log": ["settings: copied from assembling-machine-2"]`, so that the case fails when nothing was copied. Controls: quickbar 1 and both. Title: "With an item in the hand, your paste settings key pastes nothing". Steps: "In our window, press your copy entity settings key over the left of the two machines north of you, press your
      quickbar-1 key, and press your paste entity settings key over the right machine." and "In Factorio's own window, hold the mouse over the right machine: it still has no recipe."
 
-**Tests:** the command's JSON; the two defaults; `EachEntity::due` (the existing `FastDrag` tests keep passing); `mines` for Shift + right (now false; change the existing assertion), plain right (true) and a mine key that is rebound while Shift is held (still true);
+**Tests:** the command's JSON; the two defaults; `EachEntity::due` (the existing `FastDrag` tests keep passing); `mines` for Shift + right (now false; change the existing assertion), plain right (true) and, with `Keybinds::parse("[controls]\nmine=G\n")`, G with Shift (still true);
 `is_building` as `holds_items` was tested.
 
 **Out of scope:** undo of a paste, the yellow flash the game shows on the copied entity, sounds, and pasting onto ghosts.
