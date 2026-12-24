@@ -708,7 +708,7 @@ impl App {
             }
         }
         // Drop: one item of the hand's stack on the spot under the cursor, when the cursor is in the window.
-        // The hand's last item running out is seen in the next frame (`hand_ran_out`).
+        // The hand's last item running out is seen when the bridge's next slots arrive (`hand_ran_out`).
         if kb.pressed(Control::DropCursor, input, mods)
             && self.cursor_inside
             && let Some(r) = self.renderer.as_ref()
