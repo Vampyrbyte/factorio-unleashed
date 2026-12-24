@@ -104,6 +104,9 @@ pub struct Entity {
     /// A cliff's piece (`extra.co`, its hyphens as underscores), an entry of `CLIFF_PIECES`. None for other
     /// entities, and for a name that isn't a piece.
     pub cliff: Option<&'static str>,
+    /// Marked for deconstruction (`extra.d` is 1): the game draws a red cross on it. A record sent again
+    /// without `d` is not marked any more.
+    pub marked: bool,
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
@@ -179,6 +182,7 @@ impl From<&EntityRecord> for Entity {
             joined,
             heat_joined: extra.and_then(|e| e.get("hc")).and_then(|h| u32::try_from(h.as_u64()?).ok()).unwrap_or(0),
             cliff,
+            marked: extra.and_then(|e| e.get("d")).and_then(|d| d.as_u64()) == Some(1),
         }
     }
 }
@@ -954,6 +958,14 @@ mod tests {
         assert_eq!(piece(Some(json!({"co": "none-to-south"}))), Some("none_to_south"));
         assert_eq!(piece(Some(json!({"co": "sideways"}))), None, "not a piece");
         assert_eq!(piece(None), None);
+    }
+
+    #[test]
+    fn marked_for_deconstruction_comes_from_extra_d() {
+        assert!(Entity::from(&record(Some(json!({"d": 1})))).marked);
+        assert!(!Entity::from(&record(Some(json!({"d": 0})))).marked);
+        assert!(!Entity::from(&record(Some(json!({"tv": 2})))).marked, "a record without d is not marked");
+        assert!(!Entity::from(&record(None)).marked);
     }
 
     #[test]

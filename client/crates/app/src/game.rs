@@ -1604,6 +1604,8 @@ impl Game {
         let tints: Option<PreviewTints> = building_of(self.graphics.as_ref()).map(|db| db.tints);
         // Ghosts in reach, as (prototype, entity): drawn tinted after the entities.
         let mut ghosts: Vec<(u32, &Entity)> = Vec::new();
+        // Entities marked for deconstruction in reach, at their positions (1/256 tiles): ghosts too.
+        let mut marks: Vec<(i64, i64)> = Vec::new();
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
         // Decoratives in reach, at their tiles: they are on the ground pass (their render layer).
         if let Some(g) = graphics.as_mut() {
@@ -1748,6 +1750,9 @@ impl Game {
             for cx in lo.x as i32..=hi.x as i32 {
                 let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
                 for e in &chunk.entities {
+                    if e.marked {
+                        marks.push((e.x, e.y));
+                    }
                     if let Some(id) = e.ghost {
                         // A ghost is drawn tinted, after the entities (not with its own look).
                         ghosts.push((id, e));
@@ -1932,6 +1937,12 @@ impl Game {
                     g.place_under_cap(&p.name, lane, dir, shape, 0, Some(tints.ghost), true, false, &mut self.sorted);
                 }
                 g.place(&placed, &mut self.sorted);
+            }
+        }
+        // The marks for deconstruction, over the buildings, wires and ghosts (see `place_deconstruction_mark`).
+        if let Some(g) = graphics.as_mut() {
+            for (i, &(x, y)) in marks.iter().enumerate() {
+                g.place_deconstruction_mark(x, y, u16::try_from(i).unwrap_or(u16::MAX), &mut self.sorted);
             }
         }
         // Items on the belts, from the belt simulation at this frame's time. They're drawn after the
@@ -3291,6 +3302,7 @@ mod tests {
             joined: 0,
             heat_joined: 0,
             cliff: None,
+            marked: false,
         }
     }
 
@@ -3545,6 +3557,7 @@ mod tests {
             joined: 0,
             heat_joined: 0,
             cliff: None,
+            marked: false,
         }
     }
 

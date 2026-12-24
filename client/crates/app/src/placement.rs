@@ -530,6 +530,7 @@ mod tests {
             joined: 0,
             heat_joined: 0,
             cliff: None,
+            marked: false,
         }
     }
 

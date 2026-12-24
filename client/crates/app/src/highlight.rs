@@ -290,6 +290,7 @@ mod tests {
             joined: 0,
             heat_joined: 0,
             cliff: None,
+            marked: false,
         };
         w.chunks.get_mut(&(0, 0)).unwrap().entities.push(e);
     }

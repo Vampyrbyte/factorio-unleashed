@@ -1670,6 +1670,18 @@ impl Graphics {
         self.db = Some(db);
     }
 
+    /// Adds the deconstruction mark (the red cross) of an entity marked for deconstruction, at (`x`, `y`)
+    /// (1/256 tiles): untinted, centred on the entity's position plus the picture's shift, on every building
+    /// the same size (see `deconstruction_mark_at`). Nothing when the database has no such picture.
+    pub fn place_deconstruction_mark(&mut self, x: i64, y: i64, sub: u16, out: &mut Vec<(SortKey, SpriteInstance)>) {
+        let Some(db) = self.db.take() else { return };
+        if let Some(layer) = &db.deconstruction_mark {
+            let (centre, key) = deconstruction_mark_at(x, y, layer.shift, sub);
+            self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, [1.0; 4], key, out);
+        }
+        self.db = Some(db);
+    }
+
     /// Adds the puffs' sprites (their smoke's animation frame, scaled, tinted by its colour and
     /// faded by their opacity) on the air-object layer. A puff whose smoke has no picture is skipped.
     pub fn place_smoke(&mut self, puffs: &[crate::smoke::DrawnPuff], out: &mut Vec<(SortKey, SpriteInstance)>) {
@@ -1857,6 +1869,15 @@ pub fn tint_placed(
 fn collision_mark_at(tile: [i64; 2], shift: [f32; 2], sub: u16) -> ((f64, f64), SortKey) {
     let centre = (tile[0] as f64 + 0.5 + shift[0] as f64, tile[1] as f64 + 0.5 + shift[1] as f64);
     (centre, (OBJECT_PASS, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, sub))
+}
+
+/// Where the deconstruction mark of an entity at (`x`, `y`) (1/256 tiles) goes: its centre (tiles), the
+/// entity's position plus the picture's `shift`, and its sort key. The key is over the buildings and wires
+/// (the air-object layer, after the objects' rows), under the build preview's marks, the ghosts' pass and the
+/// lights.
+fn deconstruction_mark_at(x: i64, y: i64, shift: [f32; 2], sub: u16) -> ((f64, f64), SortKey) {
+    let centre = (x as f64 / 256.0 + shift[0] as f64, y as f64 / 256.0 + shift[1] as f64);
+    (centre, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, x, sub))
 }
 
 /// Moves the build preview's sprites `out[start..]` to the display pass: blended in display values after
@@ -2935,6 +2956,25 @@ mod tests {
         let (centre, key) = collision_mark_at([3, -2], [0.25, -0.5], 0);
         assert_eq!(centre, (3.75, -2.0));
         assert_eq!(key.4, 0);
+    }
+
+    #[test]
+    fn deconstruction_mark_sits_on_the_entitys_position_plus_the_shift() {
+        let (centre, key) = deconstruction_mark_at(256 * 3 + 128, -256, [0.0, 0.0], 4);
+        assert_eq!(centre, (3.5, -1.0));
+        assert_eq!(key, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, 256 * 3 + 128, 4));
+        let (centre, _) = deconstruction_mark_at(0, 0, [0.25, -0.5], 0);
+        assert_eq!(centre, (0.25, -0.5));
+    }
+
+    #[test]
+    fn deconstruction_marks_sort_over_the_buildings_under_the_preview() {
+        let (_, mark) = deconstruction_mark_at(0, 0, [0.0, 0.0], 0);
+        // A building's body (far down the map), a wire, and the build preview's collision mark.
+        let building = (OBJECT_PASS, RenderLayer::Object, 1_000_000 * 256, 1_000_000 * 256, u16::MAX);
+        let wire = (OBJECT_PASS, RenderLayer::Wires, 1_000_000 * 256, 1_000_000 * 256, u16::MAX);
+        let preview = (OBJECT_PASS, RenderLayer::AirObject, i64::MAX - 1, i64::MAX - 1, 0);
+        assert!(building < mark && wire < mark && mark < preview);
     }
 
     #[test]
