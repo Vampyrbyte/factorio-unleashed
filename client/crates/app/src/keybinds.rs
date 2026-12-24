@@ -33,6 +33,10 @@ pub enum Control {
     Pipette,
     FlipHorizontal,
     FlipVertical,
+    /// Put the held stack into the entity (Ctrl + left click by default).
+    FastTransfer,
+    /// The same with half the stack (Ctrl + right click by default).
+    FastSplit,
     /// quick-bar-button-1 to 10: the number (1-10).
     QuickBar(u8),
 }
@@ -53,7 +57,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 28] = [
+    pub const ALL: [Control; 30] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -72,6 +76,8 @@ impl Control {
         Control::Pipette,
         Control::FlipHorizontal,
         Control::FlipVertical,
+        Control::FastTransfer,
+        Control::FastSplit,
         Control::QuickBar(1),
         Control::QuickBar(2),
         Control::QuickBar(3),
@@ -105,6 +111,8 @@ impl Control {
             Control::Pipette => "pipette",
             Control::FlipHorizontal => "flip-horizontal",
             Control::FlipVertical => "flip-vertical",
+            Control::FastTransfer => "fast-entity-transfer",
+            Control::FastSplit => "fast-entity-split",
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
@@ -314,7 +322,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 28] = [
+const DEFAULTS: [(&str, &str, &str); 30] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -333,6 +341,8 @@ const DEFAULTS: [(&str, &str, &str); 28] = [
     ("pipette", "Q", ""),
     ("flip-horizontal", "H", ""),
     ("flip-vertical", "V", ""),
+    ("fast-entity-transfer", "CONTROL + mouse-button-1", ""),
+    ("fast-entity-split", "CONTROL + mouse-button-2", ""),
     ("quick-bar-button-1", "1", ""),
     ("quick-bar-button-2", "2", ""),
     ("quick-bar-button-3", "3", ""),
@@ -611,6 +621,28 @@ mod tests {
         assert!(kb.pressed(Control::Build, Input::Mouse(MouseButton::Left), Mods::default()));
         assert!(!kb.pressed(Control::Build, Input::Mouse(MouseButton::Left), shift()));
         assert!(kb.pressed(Control::BuildGhost, Input::Mouse(MouseButton::Left), shift()));
+    }
+
+    #[test]
+    fn the_fast_transfer_controls_default_to_ctrl_clicks() {
+        let kb = Keybinds::parse("");
+        let ctrl = Mods { control: true, ..Mods::default() };
+        assert_eq!(
+            kb.bindings(Control::FastTransfer),
+            &[Binding { mods: ctrl, input: Input::Mouse(MouseButton::Left) }]
+        );
+        assert_eq!(kb.bindings(Control::FastSplit), &[Binding { mods: ctrl, input: Input::Mouse(MouseButton::Right) }]);
+    }
+
+    #[test]
+    fn a_config_can_rebind_the_fast_transfer_controls() {
+        let kb = Keybinds::parse("[controls]\nfast-entity-split=SHIFT + F\n");
+        assert_eq!(kb.bindings(Control::FastSplit), &[Binding { mods: shift(), input: key(KeyCode::KeyF) }]);
+        assert!(kb.pressed(
+            Control::FastTransfer,
+            Input::Mouse(MouseButton::Left),
+            Mods { control: true, ..Mods::default() }
+        ));
     }
 
     #[test]

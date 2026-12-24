@@ -456,6 +456,7 @@ impl World {
             | ServerMsg::BeltSim(_)
             | ServerMsg::Notice(_)
             | ServerMsg::PoleWires { .. }
+            | ServerMsg::FastLeft { .. }
             | ServerMsg::Other(_) => {}
         }
     }

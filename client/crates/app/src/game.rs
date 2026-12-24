@@ -9,7 +9,7 @@ use glam::DVec2;
 use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints};
 use unleashed_assets::collision::BoxTiles;
 use unleashed_assets::{BeltShape, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose};
-use unleashed_protocol::{BeltSimMsg, Command, Connection, FIXED_ONE, NetEvent, ServerMsg, Target};
+use unleashed_protocol::{BeltSimMsg, Command, Connection, FIXED_ONE, HeldStack, NetEvent, ServerMsg, Target};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
 use unleashed_world::walk::{WalkPredictor, Walker};
@@ -18,6 +18,7 @@ use unleashed_world::{CHUNK_SIZE, Chunk, Entity, EntityProto, PlayerState, World
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
+use crate::control::FastDrag;
 use crate::graphics::{
     BodySort, BoxKind, Fluid, Graphics, Placed, SortKey, WallExtras, WireEnds, body_sort, display_placed,
     position_variation, splitter_tiles, stack_offsets,
@@ -172,6 +173,15 @@ pub struct Game {
     pub hand: Hand,
     /// The hand's item and its inventory count when `hand_ran_out` last looked.
     hand_seen: Option<(String, u32)>,
+    /// The number of the last fast transfer drag (see `fast_command`).
+    fast_drag: u32,
+    /// The item the last fast drag put in (None for a drag that took items, or none yet).
+    fast_item: Option<String>,
+    /// The item the hand holds and how many of it are left, as the bridge counted them after a fast
+    /// transfer (None: not known). Only a fast drag's number is known: see `fast_command`.
+    hand_left: Option<(String, u32)>,
+    /// A fast transfer emptied the hand: taken once by `take_hand_given_away`.
+    hand_given_away: bool,
     /// The underground belt entrance last built from the hand: (entity name, tile, dir 0..3). A held
     /// underground pairs only with it (the game ignores entrances already on the map). Cleared when an
     /// exit is built.
@@ -260,6 +270,10 @@ impl Game {
             hovered: None,
             hand: Hand::default(),
             hand_seen: None,
+            fast_drag: 0,
+            fast_item: None,
+            hand_left: None,
+            hand_given_away: false,
             last_entrance: None,
             preview: None,
             blocking: HashMap::new(),
@@ -455,6 +469,10 @@ impl Game {
                         for item in p.items.iter().filter(|item| item.key != 0) {
                             self.belt_sim.take_picked(item.key, item.uid, item.left);
                         }
+                    }
+                    // What the bridge counted of the hand's stack after a fast transfer put items in.
+                    if let ServerMsg::FastLeft { drag, left } = &env.msg {
+                        self.apply_fast_left(*drag, *left);
                     }
                     if let ServerMsg::Speeds(l) = &env.msg {
                         log::debug!("u.sp: {} crafting speeds {:?}", l.len(), &l[..l.len().min(8)]);
@@ -998,6 +1016,62 @@ impl Game {
             self.hand_seen = None;
         }
         ran_out
+    }
+
+    /// The `fst` answer: what the bridge says is left of the hand's stack after drag `drag` (see
+    /// `fast_left`). Empty: the hand is emptied, as the game does, and `take_hand_given_away` says so.
+    fn apply_fast_left(&mut self, drag: u32, left: u32) {
+        match fast_left(self.hand.item.as_deref(), self.fast_item.as_deref(), drag, self.fast_drag, left) {
+            FastLeft::Ignore => {}
+            FastLeft::Keep(n) => self.hand_left = self.hand.item.clone().map(|item| (item, n)),
+            FastLeft::Empty => {
+                self.hand.clear();
+                self.hand_left = None;
+                self.hand_seen = None;
+                self.hand_given_away = true;
+            }
+        }
+    }
+
+    /// Whether a fast transfer emptied the hand since the last call. Taken once.
+    pub fn take_hand_given_away(&mut self) -> bool {
+        std::mem::take(&mut self.hand_given_away)
+    }
+
+    /// Forgets how many of the hand's stack are left (building refills the hand from the inventory, so
+    /// the count no longer holds).
+    pub fn forget_hand_left(&mut self) {
+        self.hand_left = None;
+    }
+
+    /// The `fast` command for `drag` at `target`. A drag that began with an item puts the hand's stack in
+    /// (`held`), and gives None once the hand holds none of it. A drag that began with an empty hand takes
+    /// items out (`held` None). The first entity of a drag starts its number, and names the stack's size
+    /// (its count). The caller sets `drag.started` when it sends the command.
+    pub fn fast_command(&mut self, drag: &FastDrag, target: Target) -> Option<Command> {
+        let first = !drag.started;
+        let stack = match drag.item.as_deref() {
+            None => None,
+            Some(item) => {
+                if self.hand.item.as_deref() != Some(item) {
+                    return None;
+                }
+                let slot = held_slot(&self.world.main_slots, item)?;
+                let in_slot = self.world.main_slots.get(slot as usize - 1).and_then(Option::as_ref).map_or(0, |s| s.1);
+                Some((item.to_string(), slot, in_slot))
+            }
+        };
+        if first {
+            self.fast_drag += 1;
+            self.fast_item = drag.item.clone();
+        }
+        let held = stack.map(|(item, slot, in_slot)| HeldStack {
+            count: first.then(|| drag_count(self.hand_left.as_ref(), &item, in_slot)),
+            item,
+            slot,
+            drag: self.fast_drag,
+        });
+        Some(Command::Fast { target, half: drag.half, held })
     }
 
     /// Quickbar key `n` (1-10): picks the item on the quickbar's page (see `Hand::quickbar`).
@@ -2299,6 +2373,38 @@ fn ran_out(before: Option<&(String, u32)>, now: Option<&(String, u32)>) -> bool 
     matches!((before, now), (Some((a, n)), Some((b, 0))) if a == b && *n > 0)
 }
 
+/// What the bridge's count of a fast transfer's stack leaves to do with the hand.
+#[derive(Debug, PartialEq, Eq)]
+enum FastLeft {
+    /// Nothing: the count is about an earlier drag, the hand is empty, or it holds another item by now.
+    Ignore,
+    /// This many of the hand's item are left.
+    Keep(u32),
+    /// None left: the hand is empty.
+    Empty,
+}
+
+/// What the bridge's count of the stack left after a fast transfer does to the hand: nothing when it is
+/// about an earlier drag (`drag` is not `current`), or the hand holds another item by now (`hand` is not
+/// `sent`, the item that drag put in) or none. `left` 0 empties the hand.
+fn fast_left(hand: Option<&str>, sent: Option<&str>, drag: u32, current: u32, left: u32) -> FastLeft {
+    let about_the_hand = drag == current && hand.is_some() && hand == sent;
+    match (about_the_hand, left) {
+        (false, _) => FastLeft::Ignore,
+        (true, 0) => FastLeft::Empty,
+        (true, n) => FastLeft::Keep(n),
+    }
+}
+
+/// How many a new fast drag starts with: what the hand is known to hold of `item` (`hand_left`), else
+/// the count of its slot (`slot_count`).
+fn drag_count(hand_left: Option<&(String, u32)>, item: &str, slot_count: u32) -> u32 {
+    match hand_left {
+        Some((known, n)) if known == item => *n,
+        _ => slot_count,
+    }
+}
+
 /// Whether a mid-drag turn's head build is a ghost: only for a ghost turn onto a head that is not a
 /// real belt (a real head is turned by a real build over it, which costs nothing).
 fn head_turn_ghost(turn_ghost: bool, head_real: bool) -> bool {
@@ -2802,6 +2908,28 @@ mod tests {
 
     use super::*;
     use crate::joints::{E, N, W};
+
+    #[test]
+    fn a_fast_transfer_count_of_none_left_empties_the_hand() {
+        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 0), FastLeft::Empty);
+        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 5), FastLeft::Keep(5));
+    }
+
+    #[test]
+    fn a_fast_transfer_count_about_another_drag_or_hand_is_ignored() {
+        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 1, 2, 0), FastLeft::Ignore, "an earlier drag");
+        assert_eq!(fast_left(None, Some("steel-plate"), 2, 2, 3), FastLeft::Ignore, "the hand is empty");
+        assert_eq!(fast_left(Some("coal"), Some("steel-plate"), 2, 2, 3), FastLeft::Ignore, "another item now");
+        assert_eq!(fast_left(Some("steel-plate"), None, 2, 2, 3), FastLeft::Ignore, "a drag that took items");
+    }
+
+    #[test]
+    fn a_new_drag_starts_with_the_known_count_or_the_slot_count() {
+        let known = ("steel-plate".to_string(), 13);
+        assert_eq!(drag_count(Some(&known), "steel-plate", 50), 13);
+        assert_eq!(drag_count(Some(&known), "explosives", 50), 50, "another item is known");
+        assert_eq!(drag_count(None, "steel-plate", 50), 50, "nothing is known");
+    }
 
     #[test]
     fn messages_past_the_stop_tick_are_skipped() {

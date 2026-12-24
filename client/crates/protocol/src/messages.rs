@@ -535,6 +535,12 @@ pub enum ServerMsg {
     HandEvents(Vec<HandEvent>),
     /// `pku`: what the bridge's character picked up (F) on one tick.
     PickedUp(PickedUp),
+    /// `fst`: after a fast transfer that put items in, how many of the hand's stack are left for the
+    /// drag `drag` (see `Command::Fast`).
+    FastLeft {
+        drag: u32,
+        left: u32,
+    },
     /// `gi`: one part of an update of the items lying on the ground round the focus. `part` counts from 1 of
     /// `parts`; each update replaces the last.
     GroundItems {
@@ -675,6 +681,10 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             }
             "ie" => ServerMsg::HandEvents(hand_events(&v)),
             "pku" => ServerMsg::PickedUp(picked_up(&v)),
+            "fst" => ServerMsg::FastLeft {
+                drag: v.get("g").and_then(Value::as_u64).unwrap_or(0) as u32,
+                left: v.get("left").and_then(Value::as_u64).unwrap_or(0) as u32,
+            },
             "gi" => ServerMsg::GroundItems {
                 part: count(&v, "part"),
                 parts: count(&v, "parts"),
@@ -1018,6 +1028,13 @@ mod tests {
         assert_eq!(e.len(), 2);
         assert_eq!(e[0], HandEvent { kind: 1, unit: 77, tick: 1000, a: 2, b: 9, c: 0, hand: [512, -256], belt: 33 });
         assert_eq!((e[1].kind, e[1].unit, e[1].tick), (5, 78, 1001));
+    }
+
+    #[test]
+    fn fast_transfer_left_decodes() {
+        let env = parse_line(r#"{"t":"fst","r":12,"g":3,"left":2}"#).unwrap();
+        assert!(matches!(env.msg, ServerMsg::FastLeft { drag: 3, left: 2 }));
+        assert_eq!(env.r, Some(12));
     }
 
     #[test]
