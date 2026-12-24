@@ -4,8 +4,14 @@
 //! The view is fixed (`--at`, `--zoom`, `--size`), as `game.take_screenshot` takes it. The picture is
 //! taken once the world in view has settled: every chunk the view touches has its tiles, no sprite is
 //! still loading, and nothing of that has changed for `SETTLE`.
+//!
+//! With `--sync`, the client prints `ready N` once the view has settled, then reads a tick from stdin
+//! and draws the world as the bridge had it at that tick (messages of later ticks wait). A caller can
+//! then take the game's own screenshot of the same tick.
 
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -36,6 +42,8 @@ pub struct Request {
     pub hand: Option<String>,
     /// `--cursor`: the preview's tile (default: `at`).
     pub cursor: Option<DVec2>,
+    /// `--sync`: draw the tick read from stdin, once the view has settled (see the module docs).
+    pub sync: bool,
 }
 
 /// What's known of the view so far; the picture is taken once this stops changing.
@@ -87,6 +95,9 @@ pub fn run(req: Request) -> Result<()> {
     let started = Instant::now();
     let mut last: Option<(Progress, Instant)> = None;
     let mut last_log = Instant::now();
+    // `--sync`: the tick line from stdin (once asked for), and the tick it gave.
+    let mut asked: Option<Receiver<std::io::Result<String>>> = None;
+    let mut target: Option<u64> = None;
     loop {
         // The camera stays where it was asked to be, whatever the session's player position.
         let _ = game.update(&mut renderer);
@@ -111,10 +122,44 @@ pub fn run(req: Request) -> Result<()> {
         match last {
             Some((p, since)) if progress.same_as(&p) => {
                 if progress.complete() && now - since >= SETTLE {
-                    break;
+                    if !req.sync {
+                        break;
+                    }
+                    if asked.is_none() {
+                        println!("ready {}", game.world.tick);
+                        std::io::stdout().flush().context("flushing the ready line")?;
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let mut line = String::new();
+                            let read = std::io::stdin().read_line(&mut line).map(|_| line);
+                            let _ = tx.send(read);
+                        });
+                        asked = Some(rx);
+                    }
                 }
             }
             _ => last = Some((progress, now)),
+        }
+        if target.is_none()
+            && let Some(rx) = &asked
+        {
+            match rx.try_recv() {
+                Ok(read) => {
+                    let line = read.context("reading the tick from stdin")?;
+                    let tick = parse_tick(&line)?;
+                    if tick < game.world.tick {
+                        bail!("the world is at tick {}, already past the tick {tick} asked for", game.world.tick);
+                    }
+                    target = Some(tick);
+                    game.stop_at = Some(tick);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => bail!("reading the tick from stdin: the reader stopped"),
+            }
+        }
+        // With a tick asked for, the view is drawn once the world has reached it.
+        if target.is_some() && game.stopped() && progress.complete() {
+            break;
         }
         if now - last_log >= Duration::from_secs(2) {
             log::info!("waiting for the view: {progress:?}");
@@ -125,12 +170,13 @@ pub fn run(req: Request) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    let ticks = target.unwrap_or(game.world.tick);
 
     if req.hand.is_some() {
-        let me = game.player_pose(game.world.tick as f64).map(|p| p.pos);
+        let me = game.player_pose(ticks as f64).map(|p| p.pos);
         game.preview = game.preview_as(req.cursor.unwrap_or(req.at).into(), me, false);
     }
-    let (sprites, boxes, lighting) = game.scene(view.centre, half_extent, game.world.tick as f64);
+    let (sprites, boxes, lighting) = game.scene(view.centre, half_extent, ticks as f64);
     renderer.set_lighting(lighting);
     let pixels = renderer.capture(&view, sprites, boxes)?;
     let (w, h) = req.size;
@@ -142,10 +188,16 @@ pub fn run(req: Request) -> Result<()> {
         view.centre.x,
         view.centre.y,
         req.zoom,
-        game.world.tick,
+        ticks,
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+/// The tick a `--sync` client reads from stdin: a line holding a whole number, spaces and the line
+/// end aside.
+fn parse_tick(line: &str) -> Result<u64> {
+    line.trim().parse().with_context(|| format!("the tick on stdin isn't a number: {line:?}"))
 }
 
 /// The chunks the view touches, as (x, y) ranges.
@@ -172,4 +224,16 @@ fn chunks_with_tiles(game: &Game, centre: DVec2, half_extent: DVec2) -> usize {
         }
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tick_is_a_whole_number_on_its_line() {
+        assert_eq!(parse_tick("123\n").unwrap(), 123);
+        assert!(parse_tick("").is_err(), "an empty line (stdin closed) isn't a tick");
+        assert!(parse_tick("x").is_err());
+    }
 }

@@ -191,6 +191,10 @@ pub struct Game {
     /// view's chunk-rounded tile bounds (`place_spots::view_chunks`), the world's `tiles_rev` they were
     /// worked out at, and the spots. Worked out again only when one of those changes.
     spot_cache: Option<SpotCache>,
+    /// The last tick to apply messages of (offscreen `--sync`): messages of later ticks wait. None: no limit.
+    pub stop_at: Option<u64>,
+    /// A message of a later tick than `stop_at` has arrived, so the world is at `stop_at`.
+    stopped: bool,
 }
 
 /// Frames between two asks about the same pole spot (the answer changes when poles are built).
@@ -258,7 +262,14 @@ impl Game {
             pole_asked: None,
             frame: 0,
             spot_cache: None,
+            stop_at: None,
+            stopped: false,
         })
+    }
+
+    /// Whether a message of a later tick than `stop_at` has arrived (and was held back).
+    pub fn stopped(&self) -> bool {
+        self.stopped
     }
 
     /// The game time to animate by, in ticks with a fraction: runs at 60 per second between
@@ -314,6 +325,11 @@ impl Game {
         for event in self.conn.poll() {
             match event {
                 NetEvent::Message(env) => {
+                    // Past the tick asked for (`--sync`): held back, and the rest of the queue with it.
+                    if past_stop(self.stop_at, self.stopped, env.tick) {
+                        self.stopped = true;
+                        continue;
+                    }
                     self.oldest_applied = Some(self.oldest_applied.map_or(env.received, |t| t.min(env.received)));
                     if let ServerMsg::Welcome(w) = &env.msg {
                         self.connected = true;
@@ -2391,6 +2407,17 @@ pub fn belt_time(ticks: f64) -> (u64, f64) {
     (ticks.floor().max(0.0) as u64 + 1, ticks - ticks.floor())
 }
 
+/// Whether a message is not to be applied, given the last tick to apply (`stop_at`), whether a later
+/// message has already been held back (`stopped`), and the message's tick (None: a message without
+/// one, which follows the ones before it).
+fn past_stop(stop_at: Option<u64>, stopped: bool, tick: Option<u64>) -> bool {
+    match (stop_at, tick) {
+        (None, _) => false,
+        (Some(stop), Some(t)) => t > stop,
+        (Some(_), None) => stopped,
+    }
+}
+
 /// An entity's smoke emitters: one per smoke source, at its position for the entity's direction.
 /// Each source's id is its entity's unit times 8 plus its index, so it is stable between frames.
 fn emitters_for(unit: u64, pos: [f64; 2], dir4: usize, sources: &[SmokeSource], out: &mut Vec<Emitter>) {
@@ -2510,6 +2537,16 @@ mod tests {
     use unleashed_world::{Chunk, Entity};
 
     use super::*;
+
+    #[test]
+    fn messages_past_the_stop_tick_are_held_back() {
+        assert!(!past_stop(None, false, Some(9)));
+        assert!(!past_stop(Some(10), false, Some(10)));
+        assert!(past_stop(Some(10), false, Some(11)));
+        assert!(!past_stop(Some(10), true, Some(9)), "a message up to the stop tick still applies");
+        assert!(!past_stop(Some(10), false, None));
+        assert!(past_stop(Some(10), true, None));
+    }
 
     #[test]
     fn walker_speed_is_scaled_by_the_run_factor() {
