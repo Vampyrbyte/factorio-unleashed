@@ -652,20 +652,16 @@ mod tests {
 
     #[test]
     fn smear_wrap_is_the_clients_and_a_multiple_of_the_time_cells() {
-        let line = include_str!("sprite.wgsl")
-            .lines()
-            .find(|line| line.trim_start().starts_with("const SMEAR_WRAP: u32 = "))
-            .expect("sprite.wgsl has SMEAR_WRAP");
-        // The code before the comment, then the number before its `u` suffix.
-        let code = line.split("//").next().unwrap_or(line);
-        let value: u32 = code
-            .split('=')
-            .nth(1)
-            .and_then(|rest| rest.trim().trim_end_matches(';').trim_end_matches('u').parse().ok())
-            .expect("SMEAR_WRAP is a plain integer");
-        assert_eq!(f64::from(value), crate::SMEAR_WRAP);
-        // The wobble's time cells are 32 and 64 ticks; the wrap must cover a whole number of each.
-        assert_eq!(value % 32, 0);
-        assert_eq!(value % 64, 0);
+        // A `const NAME: u32 = 123u;` line's number.
+        let constant = |name: &str| -> u32 {
+            let start = format!("const {name}: u32 = ");
+            let line = include_str!("sprite.wgsl").lines().find_map(|line| line.strip_prefix(start.as_str()));
+            let number = line.and_then(|rest| rest.split_once("u;")).expect(name).0;
+            number.parse().expect("a plain integer")
+        };
+        let wrap = constant("SMEAR_WRAP");
+        assert_eq!(f64::from(wrap), crate::SMEAR_WRAP);
+        assert_eq!(wrap % constant("SMEAR_TICKS"), 0);
+        assert_eq!(wrap % constant("SMEAR_BURST_TICKS"), 0);
     }
 }

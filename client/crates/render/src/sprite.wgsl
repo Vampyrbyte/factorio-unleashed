@@ -25,6 +25,8 @@ const FLAG_GHOST_PLACED: u32 = 32u;
 const SMEAR_ROWS: f32 = 64.0;        // rows per tile
 const SMEAR_MAX: f32 = 0.125;        // the largest shift, in tiles
 const SMEAR_WRAP: u32 = 65536u;      // ticks (lib.rs SMEAR_WRAP); a multiple of the time cells
+const SMEAR_TICKS: u32 = 32u; // the time cell of the shifts
+const SMEAR_BURST_TICKS: u32 = 64u; // the time cell of the stronger bursts
 
 fn corner(i: u32) -> vec2<f32> {
     var c = array<vec2<f32>, 6>(
@@ -83,11 +85,12 @@ fn smear_noise(row: i32, rows: i32, ticks: u32, seed: u32) -> f32 {
     return mix(a, b, rw);
 }
 
-// The sideways shift of world row `row`, in tiles: a positive shift moves the picture right. Two noises of
-// the row and the time, one of them rectified (so most shifts are small, a few large), clamped to SMEAR_MAX.
+// The sideways shift of world row `row`, in tiles: a positive shift moves the picture right. Two
+// noises of the row and the time, added; a third, rectified and cubed, makes them stronger here and there
+// (so most shifts are small, a few large). Clamped to SMEAR_MAX.
 fn smear(row: i32) -> f32 {
-    let n = 0.42 * smear_noise(row, 4, 32u, 1u) + 0.58 * smear_noise(row, 16, 32u, 2u);
-    let e = abs(smear_noise(row, 16, 64u, 3u));
+    let n = 0.42 * smear_noise(row, 4, SMEAR_TICKS, 1u) + 0.58 * smear_noise(row, 16, SMEAR_TICKS, 2u);
+    let e = abs(smear_noise(row, 16, SMEAR_BURST_TICKS, 3u));
     return clamp(n * (1.96 + 12.7 * e * e * e) / SMEAR_ROWS, -SMEAR_MAX, SMEAR_MAX);
 }
 
@@ -228,7 +231,9 @@ fn within(uv: vec2<f32>, rect: vec4<f32>) -> bool {
 /// uvs' (taken by the caller, before the branch). Outside the picture's own rectangle the texel is
 /// transparent, so the grown edge doesn't repeat the picture's last texels.
 fn smeared_texel(in: Out, footprint_uv: vec2<f32>, footprint_mask: vec2<f32>) -> vec4<f32> {
-    let shift = smear(i32(floor(in.world_row)) + cam.tile.y * i32(SMEAR_ROWS));
+    // At 32 pixels per tile every pixel centre is exactly between two rows: the small step keeps rounding
+    // from picking a different one from pixel to pixel.
+    let shift = smear(i32(floor(in.world_row + 0.01)) + cam.tile.y * i32(SMEAR_ROWS));
     let uv = in.uv - shift * in.uv_per_tile;
     let mask_uv = in.mask_uv - shift * in.mask_per_tile;
     var texel = textureSampleLevel(atlas, atlas_sampler, inside(sharp_at(uv, footprint_uv), in.uv_rect), in.layer, 0.0);
