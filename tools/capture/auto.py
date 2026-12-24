@@ -77,6 +77,16 @@ def radius(case):
     return int(case.get("expect", {}).get("r", setup.get("clear", DEFAULT_RADIUS)))
 
 
+def state_request(case, x, y, r):
+    """The `state` request for a case: its position and radius, and the floor spots its expect names (`floors`,
+    the [dx, dy] of each, left out when there are none)."""
+    request = {"t": "state", "x": x, "y": y, "r": r}
+    spots = [[dx, dy] for dx, dy, _ in case.get("expect", {}).get("floors", [])]
+    if spots:
+        request["floors"] = spots
+    return request
+
+
 def same_spot(a, b):
     """Whether two entities (from the state reply) are the same thing in the same place and facing."""
     return (a.get("name") == b.get("name") and a.get("ghost", False) == b.get("ghost", False)
@@ -181,6 +191,13 @@ def judge(case, before, after, log_text):
         if got != expect["cursor"]:
             reasons.append(f"cursor: {got!r}, expected {expect['cursor']!r}")
 
+    # Each floor spot: the tile name there after the script, in the order of the spots (the state's `floors`).
+    got_floors = after.get("floors") or []
+    for i, (dx, dy, name) in enumerate(expect.get("floors", [])):
+        actual = got_floors[i] if i < len(got_floors) else None
+        if actual != name:
+            reasons.append(f"floor at {dx},{dy}: {actual!r}, expected {name!r}")
+
     lines = log_text.splitlines()
     start = next((i for i, line in enumerate(lines) if START in line), None)
     if start is None:
@@ -231,7 +248,7 @@ def run_case(args, case, folder):
             return outcome([f"error: setup failed: {reply.get('error')}"])
     time.sleep(0.5)  # the bridge sends the new entities
 
-    before = capture.request(args, {"t": "state", "x": x, "y": y, "r": r}, ("state", "shot_error"))
+    before = capture.request(args, state_request(case, x, y, r), ("state", "shot_error"))
     if before["t"] != "state":
         return outcome([f"error: state failed: {before.get('error')}"])
 
@@ -264,7 +281,7 @@ def run_case(args, case, folder):
             return outcome(["error: client timed out"])
 
     time.sleep(1.0)  # the game acts on the last commands
-    after = capture.request(args, {"t": "state", "x": x, "y": y, "r": r}, ("state", "shot_error"))
+    after = capture.request(args, state_request(case, x, y, r), ("state", "shot_error"))
     (folder / "state.json").write_text(json.dumps({"before": before, "after": after}, indent=1) + "\n")
     if after["t"] != "state":
         return outcome([f"error: state failed: {after.get('error')}"])
@@ -397,6 +414,17 @@ def self_test():
     no_recipe = {"expect": {"entities": [dict(machine_want, recipe=None)]}}
     assert judge(no_recipe, reply(), reply([bare]), started) == []
     assert judge(no_recipe, reply(), reply([machine]), started) != []
+    # Floors: the names at the spots, in order; a missing one reads as None.
+    floors = {"expect": {"floors": [[4, -4, "concrete"], [0, -3, "grass-1"]]}}
+    assert judge(floors, reply(), dict(reply(), floors=["concrete", "grass-1"]), started) == []
+    assert judge(floors, reply(), dict(reply(), floors=["grass-1", "grass-1"]), started) == [
+        "floor at 4,-4: 'grass-1', expected 'concrete'"]
+    assert judge(floors, reply(), reply(), started) == [
+        "floor at 4,-4: None, expected 'concrete'", "floor at 0,-3: None, expected 'grass-1'"]
+    # The state asks for the spots, and only when there are some.
+    assert state_request(floors, -200.0, -280.0, 12) == {"t": "state", "x": -200.0, "y": -280.0, "r": 12,
+                                                         "floors": [[4, -4], [0, -3]]}
+    assert state_request({"expect": {}}, -200.0, -280.0, 12) == {"t": "state", "x": -200.0, "y": -280.0, "r": 12}
     # Without recipe in the entry, the entity's recipe is not looked at.
     assert judge({"expect": {"entities": [machine_want]}}, reply(), reply([machine]), started) == []
     print("self-test passed")

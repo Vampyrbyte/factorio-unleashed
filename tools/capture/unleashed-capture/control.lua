@@ -2073,8 +2073,10 @@ end
 -- ("input" or "output"), and "mirror":true is given only for a mirrored entity. A real entity with items in its
 -- inventories has "contents", {NAME: COUNT} over all of them (left out when it has none). An entity with a recipe
 -- (a crafting machine) has "recipe", the recipe's name; left out when it has none (get_recipe raises for an
--- entity without one). The reply is
--- {"t":"state","entities","inventory","cursor"}: an empty cursor is "", and an empty list or inventory arrives as [].
+-- entity without one). With "floors", a list of [dx, dy], the reply has "floors": the name of the tile at
+-- (X + dx, Y + dy) for each, in the same order (left out when the message has no list). The reply is
+-- {"t":"state","entities","inventory","cursor"}, plus "floors" when asked: an empty cursor is "", and an empty
+-- list or inventory arrives as [].
 local function state(msg)
   local player = game.get_player(1)
   if not player then
@@ -2128,7 +2130,15 @@ local function state(msg)
   end
   local cs = player.cursor_stack
   local cursor = (cs and cs.valid_for_read) and cs.name or ""
-  return { t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor }
+  local floors
+  if type(msg.floors) == "table" then
+    floors = {}
+    for i, d in ipairs(msg.floors) do
+      local tile = player.surface.get_tile(cx + math.floor(tonumber(d[1]) or 0), cy + math.floor(tonumber(d[2]) or 0))
+      floors[i] = tile.name
+    end
+  end
+  return { t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors }
 end
 
 -- {"t":"save","id":N,"name":NAME} saves the game as saves/_autosave-NAME.zip in the write dir, so a run
