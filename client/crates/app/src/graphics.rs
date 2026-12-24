@@ -66,9 +66,12 @@ pub struct Graphics {
     /// Items' layers for each picture variation (without lights and shadows), by item name.
     item_layers: HashMap<Arc<str>, Vec<Arc<Vec<Layer>>>>,
     /// The picture each entity layer last drew, by (entity x, entity y, layer index). Drawn again
-    /// while the newer picture loads, so sprites don't flicker away.
-    last_drawn: HashMap<(i64, i64, u16), (SpriteRect, [f32; 2])>,
+    /// while the newer picture loads, so sprites don't flicker away. With its size and whether it was mirrored.
+    last_drawn: HashMap<(i64, i64, u16), KeptPicture>,
 }
+
+/// A picture drawn for an entity layer: its rectangle, the size it was drawn at, and whether it was mirrored.
+type KeptPicture = (SpriteRect, [f32; 2], bool);
 
 /// How many `last_drawn` entries are kept before the map is cleared.
 const LAST_DRAWN_LIMIT: usize = 100_000;
@@ -705,32 +708,36 @@ impl Graphics {
             self.request(&layer.rect);
         }
         let kept = last.and_then(|k| self.last_drawn.get(&k));
-        let kept_size = kept.map(|(_, s)| *s);
-        let Some(chosen) = pick_rect(rect, &layer.rect, kept.map(|(r, _)| r), |r| self.is_ready(r)).cloned() else {
+        let kept_size = kept.map(|(_, s, _)| *s);
+        let Some(chosen) = pick_rect(rect, &layer.rect, kept.map(|(r, _, _)| r), |r| self.is_ready(r)).cloned() else {
             return false;
         };
-        // The kept picture is drawn at the size it had.
+        // A kept picture is drawn at the size and with the mirroring it had; a picture of this layer
+        // with this layer's.
+        let from_kept = chosen != *rect && chosen != layer.rect;
         let drawn_size = match kept_size {
-            Some(s) if chosen != *rect && chosen != layer.rect => s,
+            Some(s) if from_kept => s,
             _ => size,
+        };
+        let mirrored = match kept {
+            Some((_, _, m)) if from_kept => *m,
+            _ => layer.mirrored,
         };
         let pushed = self.push_layer(&chosen, centre, drawn_size, 0.0, tint, key, out);
         if pushed {
             mark_additive(layer, out);
-            // A mirrored layer shows its picture left to right: the sprite's u range is swapped.
-            if layer.mirrored
-                && let Some((_, sprite)) = out.last_mut()
-            {
+            // A mirrored picture shows left to right: the sprite's u range is swapped.
+            if mirrored && let Some((_, sprite)) = out.last_mut() {
                 std::mem::swap(&mut sprite.uv_min[0], &mut sprite.uv_max[0]);
             }
             // Stored only when it changed: most layers draw the same picture frame after frame.
             if let Some(k) = last
-                && self.last_drawn.get(&k).map(|(r, _)| r) != Some(&chosen)
+                && self.last_drawn.get(&k).map(|(r, _, m)| (r, *m)) != Some((&chosen, mirrored))
             {
                 if self.last_drawn.len() > LAST_DRAWN_LIMIT {
                     self.last_drawn.clear();
                 }
-                self.last_drawn.insert(k, (chosen, drawn_size));
+                self.last_drawn.insert(k, (chosen, drawn_size, mirrored));
             }
         }
         pushed
@@ -1842,7 +1849,7 @@ impl Graphics {
                 let size = layer.size_tiles().map(|s| s * e.scale as f32);
                 let key = (OBJECT_PASS, RenderLayer::Explosion, row, column, k as u16);
                 self.push_turned(layer, age, centre, size, layer.tint, turns, key, out);
-                if layer.additive && self.night {
+                if draws_as_light(layer, self.night) {
                     let key = (LIGHT_PASS, RenderLayer::Explosion, row, column, k as u16);
                     self.push_turned(layer, age, centre, size, layer.tint, turns, key, out);
                 }
@@ -1874,6 +1881,10 @@ impl Graphics {
                 let centre = (p.pos[0] + shift[0], p.pos[1] - look.height as f64 + shift[1]);
                 let key = (OBJECT_PASS, RenderLayer::Projectile, row, column, k as u16);
                 self.push_turned(layer, p.ticks, centre, layer.size_tiles(), layer.tint, p.turns, key, out);
+                if draws_as_light(layer, self.night) {
+                    let key = (LIGHT_PASS, RenderLayer::Projectile, row, column, k as u16);
+                    self.push_turned(layer, p.ticks, centre, layer.size_tiles(), layer.tint, p.turns, key, out);
+                }
             }
         }
         self.db = Some(db);
@@ -1930,6 +1941,45 @@ fn pick_rect<'a>(
 /// A layer's shift (tiles) turned by `turns`: an effect's offset turns with it. Zero turns leave it as it is.
 fn turned_shift(layer: &Layer, turns: f64) -> [f64; 2] {
     crate::particles::turned([layer.shift[0] as f64, layer.shift[1] as f64], turns)
+}
+
+/// Whether an effect's layer is drawn again in the light pass: a glow layer (`draw_as_glow`) at night.
+fn draws_as_light(layer: &Layer, night: bool) -> bool {
+    layer.kind == LayerKind::Glow && night
+}
+
+#[cfg(test)]
+mod light_tests {
+    use super::*;
+
+    /// A plain layer, the one the tests change a field of.
+    fn test_layer() -> Layer {
+        Layer {
+            rect: unleashed_assets::SpriteRect { file: Arc::from("x.png"), x: 0, y: 0, w: 1, h: 1 },
+            scale: 1.0,
+            shift: [0.0; 2],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            render_layer: None,
+            anim: None,
+            mirrored: false,
+        }
+    }
+
+    #[test]
+    fn only_glow_layers_are_drawn_again_at_night() {
+        let layer = |kind| Layer { kind, ..test_layer() };
+        assert!(draws_as_light(&layer(LayerKind::Glow), true));
+        assert!(!draws_as_light(&layer(LayerKind::Glow), false), "not by day");
+        assert!(!draws_as_light(&layer(LayerKind::Normal), true), "a normal layer is not light");
+        assert!(!draws_as_light(&layer(LayerKind::Light), true), "a light layer is only in the light pass");
+        // An additive layer that isn't a glow one is not light either.
+        let additive = Layer { additive: true, ..test_layer() };
+        assert!(!draws_as_light(&additive, true));
+    }
 }
 
 /// Marks the sprite pushed last to `out` as additive when `layer` is one (`blend_mode: additive`).

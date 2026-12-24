@@ -22,7 +22,7 @@ use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
 use crate::control::FastDrag;
-use crate::effects::{DrawnExplosion, DrawnProjectile, Effects};
+use crate::effects::{DrawnExplosion, DrawnProjectile, Effects, PROJECTILE_LAG};
 use crate::floor_brush::{self, FloorVerdict};
 use crate::graphics::{
     BodySort, BoxKind, Fluid, Graphics, Placed, SortKey, WallExtras, WireEnds, body_sort, display_placed,
@@ -173,8 +173,9 @@ pub struct Game {
     particle_tick: Option<u64>,
     /// Each character's running frame (1-based) the last time it was looked at, by unit.
     foot_frames: HashMap<u64, u32>,
-    /// This frame's movers for particles (unit, prototype, pose, facing, running), reused each frame.
-    particle_entries: Vec<(u64, u32, Pose, f64, bool)>,
+    /// This frame's movers for particles (unit, prototype, pose, facing, and the running frame shown when they
+    /// run: negative when the row plays backwards; None when not running), reused each frame.
+    particle_entries: Vec<(u64, u32, Pose, f64, Option<f64>)>,
     /// The characters whose running frame was looked at this frame, reused each frame.
     foot_seen: HashSet<u64>,
     /// Each mover's last position and the direction it last moved in, by unit.
@@ -2135,7 +2136,9 @@ impl Game {
                 for (message, sent) in &flying {
                     self.effects.flying(message, *sent, glide, db);
                 }
-                self.effects.advance_to(t, db, &mut self.smoke);
+                // The effects run on the animation clock's whole tick, and their trails stop at the projectiles'.
+                let projectile_tick = mover_time(ticks, PROJECTILE_LAG, glide).floor().max(0.0) as u64;
+                self.effects.advance_to(ticks.floor().max(0.0) as u64, projectile_tick, db, &mut self.smoke);
                 self.smoke.advance_to(t, &self.emitters, &db.smokes);
                 self.smoke.puffs(frac, &db.smokes, &mut self.puff_scratch);
             }
@@ -2148,10 +2151,10 @@ impl Game {
                     Some(last) => last.max(t.saturating_sub(MAX_PARTICLE_TICKS)),
                     None => t,
                 };
-                // (unit, prototype, pose, facing, running now)
+                // (unit, prototype, pose, facing, running frame shown)
                 self.particle_entries.clear();
                 for (proto, unit, pose, look) in &mover_poses {
-                    let running = look.is_some_and(|l| is_running(l.pose));
+                    let running = look.filter(|l| is_running(l.pose)).map(|l| l.frame.unwrap_or(0.0));
                     let facing = look.map_or(pose.orientation, |l| l.heading as f64 / 65536.0);
                     self.particle_entries.push((*unit, *proto, *pose, facing, running));
                 }
@@ -2160,7 +2163,7 @@ impl Game {
                     && w.player_state.vehicle.is_none()
                     && let Some(((pose, look), proto)) = player_pose.zip(player_look).zip(player_proto)
                 {
-                    let running = is_running(look.pose);
+                    let running = is_running(look.pose).then(|| look.frame.unwrap_or(0.0));
                     self.particle_entries.push((unit, proto, pose, look.heading as f64 / 65536.0, running));
                 }
                 // Each mover's direction of travel, from where it was last seen to move from (a car in
@@ -2233,14 +2236,19 @@ impl Game {
                     }
                     let Some(anims) = db.entities.get(name).and_then(|e| e.mover.as_ref()) else { continue };
                     let frames = anims.running_frames();
-                    if !running || frames == 0 {
+                    let Some(shown) = running else { continue };
+                    if frames == 0 {
                         continue;
                     }
                     self.foot_seen.insert(unit);
-                    let dpf = if anims.distance_per_frame > 0.0 { anims.distance_per_frame } else { 1.0 };
-                    let now = ((pose.distance / dpf).floor() as i64 % frames as i64 + 1) as u32;
+                    // The frame the picture shows, so the feet fall as it runs: down, for a row the game plays
+                    // backwards (its frame is negative).
+                    let backwards = shown < 0.0;
+                    let now = ((shown.floor() as i64).rem_euclid(frames as i64) + 1) as u32;
                     let prev = self.foot_frames.insert(unit, now);
-                    let Some(right) = foot_event(prev, now, frames, &m.left_frames, &m.right_frames) else { continue };
+                    let Some(right) = foot_event(prev, now, frames, backwards, &m.left_frames, &m.right_frames) else {
+                        continue;
+                    };
                     let offset = if right { m.right_offset } else { m.left_offset };
                     let [dx, dy] = turned([offset[0] as f64, offset[1] as f64], facing);
                     let foot = [pose.pos[0] + dx, pose.pos[1] + dy];
@@ -2282,10 +2290,10 @@ impl Game {
                 self.foot_frames.retain(|u, _| self.foot_seen.contains(u));
                 self.particle_tick = Some(t);
                 self.particles.drawn(frac, &db.particles, &mut self.particle_scratch);
-                // Explosions run on the clock; projectiles at the movers' time, as their tracks are.
+                // Explosions run on the clock; projectiles two ticks behind it, as their messages are drawn.
                 self.explosion_scratch.clear();
                 self.projectile_scratch.clear();
-                let projectile_time = mover_time(ticks, self.world.mover_period, glide);
+                let projectile_time = mover_time(ticks, PROJECTILE_LAG, glide);
                 self.effects.drawn(
                     ticks,
                     projectile_time,

@@ -124,7 +124,7 @@ pub struct MoverAnims {
     flipped_shadow: Option<Value>,
     /// Tiles travelled per animation frame for poses that follow distance. A character's is its
     /// `distance_per_frame` over the running animation's `animation_speed` (1 when missing), so its
-    /// legs keep the pace the game gives them.
+    /// legs keep the pace the game gives them. A unit's is the same over its run animation.
     pub distance_per_frame: f64,
     /// Ticks a character keeps its gun up after its last shot (`ticks_to_keep_gun`, 600 when missing).
     pub keep_gun: f64,
@@ -175,11 +175,15 @@ impl MoverAnims {
             }
             "unit" => {
                 let run = proto.get("run_animation")?.clone();
+                // Units keep the same rule as characters: `distance_per_frame` over the run's `animation_speed`
+                // (1 when missing, as most unit runs have none).
+                let speed = num(first_layer(&run), "animation_speed").filter(|s| *s > 0.0);
+                let distance_per_frame = num(proto, "distance_per_frame").unwrap_or(0.125) / speed.unwrap_or(1.0);
                 let mut poses = vec![(pose::RUNNING, run.clone()), (pose::IDLE, run)];
                 if let Some(attack) = proto.get("attack_parameters").and_then(|a| a.get("animation")) {
                     poses.push((pose::ATTACK, attack.clone()));
                 }
-                Self::finish(MoverKind::Unit, poses, None, num(proto, "distance_per_frame").unwrap_or(0.125))
+                Self::finish(MoverKind::Unit, poses, None, distance_per_frame)
             }
             "car" => {
                 let animation = proto.get("animation")?;
@@ -324,6 +328,14 @@ mod tests {
         let sel = |pose| Selector { pose, ..Default::default() };
         assert_eq!(mover_layers(&anims, sel(pose::ATTACK)), layers_of(&a, Selector::default()));
         assert_eq!(mover_layers(&anims, sel(pose::IDLE)), layers_of(&r, Selector::default()));
+    }
+
+    #[test]
+    fn a_unit_run_with_an_animation_speed_takes_it_out_of_its_distance() {
+        let run = json!({"layers": [{"filename":"r.png","width":10,"height":10,"direction_count":8,"frame_count":4,"animation_speed":0.5}]});
+        let proto = json!({"type":"unit","distance_per_frame":0.125,"run_animation":run});
+        let anims = MoverAnims::from_prototype(&proto).expect("unit");
+        assert!((anims.distance_per_frame - 0.25).abs() < 1e-12);
     }
 
     #[test]

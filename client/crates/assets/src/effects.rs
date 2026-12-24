@@ -153,6 +153,9 @@ pub struct EffectSpawn {
     pub offsets: Vec<[f32; 2]>,
     /// How far the start varies, from the lowest offset to the highest, per axis (tiles).
     pub deviation: [[f32; 2]; 2],
+    /// The effect's `only_when_visible`: the client plays it only when the game doesn't. A projectile's
+    /// end effects without it are made by the game and reported to the client, not played by the client.
+    pub only_when_visible: bool,
 }
 
 /// What a gun's ammo does: the explosions at the muzzle when it is fired, and where it hits.
@@ -294,7 +297,8 @@ fn spawn_of(effect: &Value, explosions: &HashSet<&str>) -> Option<EffectSpawn> {
     let dev = effect.get("offset_deviation");
     let deviation =
         [pair(dev.and_then(|d| d.get(0))).unwrap_or([0.0; 2]), pair(dev.and_then(|d| d.get(1))).unwrap_or([0.0; 2])];
-    Some(EffectSpawn { explosion: Arc::from(name), offsets, deviation })
+    let only_when_visible = effect.get("only_when_visible").and_then(Value::as_bool).unwrap_or(false);
+    Some(EffectSpawn { explosion: Arc::from(name), offsets, deviation, only_when_visible })
 }
 
 /// The deliveries of a trigger (or a list of them): each trigger's `action_delivery`, one or a list.
@@ -423,6 +427,9 @@ mod tests {
                 {"type": "create-entity", "entity_name": "explosion-hit"}]}}});
         let look = ProjectileLook::from_prototype(&rocket, &set()).expect("projectile");
         assert_eq!(names(&look.end), ["explosion", "small-explosion-hit", "explosion-hit"]);
+        // Only the rocket's own `explosion` says it is only for when the player sees it.
+        let visible: Vec<bool> = look.end.iter().map(|s| s.only_when_visible).collect();
+        assert_eq!(visible, [true, false, false]);
     }
 
     #[test]

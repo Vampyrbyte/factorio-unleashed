@@ -194,9 +194,11 @@ impl Smoke {
         // Puffs of emitters out of view or gone make room for the emitters in view, once the draw is near
         // its cap. An engine coming back is filled in with the same puffs, so nothing is lost.
         let ids = &self.ids;
-        let absent = self.puffs.iter().filter(|p| ids.binary_search(&p.source).is_err()).count();
+        // Puffs without an emitter (see `puff`) are not any emitter's, so they stay.
+        let absent =
+            self.puffs.iter().filter(|p| p.source != u64::MAX && ids.binary_search(&p.source).is_err()).count();
         if keep < 1.0 || absent as f64 + expected_total > 0.95 * MAX_PUFFS as f64 {
-            self.puffs.retain(|p| ids.binary_search(&p.source).is_ok());
+            self.puffs.retain(|p| p.source == u64::MAX || ids.binary_search(&p.source).is_ok());
         }
 
         // The emitters that came into view already working lose their old puffs in one pass.
@@ -308,7 +310,8 @@ impl Smoke {
 
     /// Adds one puff of smoke `name` at `pos` (tiles), `height` tiles up, born at `tick` with no emitter. It
     /// drifts with the wind when its look says so, and is drawn and fades as the others are. `seed` gives its
-    /// random numbers and `start_frame` the frame it starts at. Nothing for an unknown smoke.
+    /// random numbers and `start_frame` the frame it starts at. Nothing for an unknown smoke, or once `MAX_KEPT`
+    /// puffs are kept (its emitter-less puffs count towards that like the others).
     #[allow(clippy::too_many_arguments)]
     pub fn puff(
         &mut self,
@@ -321,6 +324,9 @@ impl Smoke {
         looks: &HashMap<String, SmokeLook>,
     ) {
         let Some(look) = looks.get(&**name) else { return };
+        if self.puffs.len() >= MAX_KEPT {
+            return;
+        }
         let r = |i: u64| random(seed, tick, i);
         let duration = ((look.duration as f64) * (1.0 - LIFE_SPREAD * r(7))).round().max(1.0) as u32;
         self.puffs.push(Puff {
@@ -1329,5 +1335,33 @@ mod rate_tests {
         // An unknown smoke makes nothing.
         smoke.puff(&Arc::from("unknown"), [0.0; 2], 0.0, 0.0, 10, 7, &looks);
         assert_eq!(smoke.len(), 1);
+    }
+
+    #[test]
+    fn emitterless_puffs_survive_the_thinning_of_the_emitters_puffs() {
+        let looks = HashMap::from([("s".to_string(), look(600))]);
+        let name: Arc<str> = Arc::from("s");
+        let mut smoke = Smoke::default();
+        // Past the point where the emitters' puffs are thinned, the puffs without an emitter are not
+        // taken for absent emitters' and stay.
+        let count = (0.95 * MAX_PUFFS as f64) as usize + 10;
+        for k in 0..count {
+            smoke.puff(&name, [0.0; 2], 0.0, 0.0, 10, k as u64, &looks);
+        }
+        smoke.advance_to(11, &[], &looks);
+        assert_eq!(smoke.len(), count);
+    }
+
+    #[test]
+    fn no_emitterless_puff_is_made_past_the_cap() {
+        let looks = HashMap::from([("s".to_string(), look(600))]);
+        let name: Arc<str> = Arc::from("s");
+        let mut smoke = Smoke::default();
+        for k in 0..MAX_KEPT {
+            smoke.puff(&name, [0.0; 2], 0.0, 0.0, 10, k as u64, &looks);
+        }
+        assert_eq!(smoke.len(), MAX_KEPT);
+        smoke.puff(&name, [0.0; 2], 0.0, 0.0, 10, 0, &looks);
+        assert_eq!(smoke.len(), MAX_KEPT, "the cap holds");
     }
 }
