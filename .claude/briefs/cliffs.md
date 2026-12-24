@@ -124,5 +124,22 @@ overlap when all four hold:
 
 ---
 
+## CL4 (client): the lower half
+
+Measured 2026-12-24 in the same capture: each orientation also has `pictures_lower`, as many as its `pictures`. The game draws the same entry of both lists, both centred
+on the cliff, the lower one under the upper one (correlation 0.95 to 1.0 at offset 0 wherever enough of the lower picture shows). The client doesn't draw it.
+
+**Files:** `client/crates/assets/src/graphics.rs`.
+
+**Steps:**
+1. `cliff_pieces(proto, list: &str)`: the list to take (`"pictures"` or `"pictures_lower"`). The main source uses `"pictures"`.
+2. For type `cliff`, `under_parts` is `[cliff_pieces(proto, "pictures_lower")]`, left empty when no orientation has that list. The under parts are resolved with the same
+   `Selector` as the main picture; if they aren't, say so in the report instead of changing it for other types.
+
+**Tests:** the cliff test's prototype gets `pictures_lower` in both orientations (own file names, no shadow layer): the layers for a piece and variation are the lower
+picture, then the upper one, both of the same entry; a cliff without `pictures_lower` gives the upper one alone.
+
+---
+
 **Acceptance (every client commit):** `cargo fmt`, `cargo clippy --workspace --all-targets` without warnings, `cargo test --workspace`. Afterwards a tester captures the `cliffs`
 scene and a natural cliff line against the game, before and after.
