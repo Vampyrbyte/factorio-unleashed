@@ -16,6 +16,31 @@ use unleashed_protocol::{
 pub const CHUNK_SIZE: i32 = 32;
 pub const TILES_PER_CHUNK: usize = (CHUNK_SIZE * CHUNK_SIZE) as usize;
 
+/// The cliff pieces the dump names (the orientations of a cliff prototype, with underscores): the 12 pairs of
+/// different sides and the 8 that end in `none`.
+pub const CLIFF_PIECES: [&str; 20] = [
+    "north_to_south",
+    "south_to_north",
+    "east_to_west",
+    "west_to_east",
+    "north_to_east",
+    "north_to_west",
+    "south_to_east",
+    "south_to_west",
+    "east_to_north",
+    "east_to_south",
+    "west_to_north",
+    "west_to_south",
+    "none_to_north",
+    "none_to_east",
+    "none_to_south",
+    "none_to_west",
+    "north_to_none",
+    "east_to_none",
+    "south_to_none",
+    "west_to_none",
+];
+
 #[derive(Debug, Clone)]
 pub struct EntityProto {
     pub name: String,
@@ -76,6 +101,9 @@ pub struct Entity {
     /// Reactors: the heat connections joined to another entity, as bit i - 1 for connection i (`extra.hc`).
     /// 0 without any, and on other entities.
     pub heat_joined: u32,
+    /// A cliff's piece (`extra.co`, its hyphens as underscores), an entry of `CLIFF_PIECES`. None for other
+    /// entities, and for a name that isn't a piece.
+    pub cliff: Option<&'static str>,
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
@@ -127,6 +155,11 @@ impl From<&EntityRecord> for Entity {
         // The joined sides: `pc` for pipes, `jn` for walls and heat pipes. The bridge sends one of them.
         let side_bits = |key: &str| extra.and_then(|e| e.get(key)).and_then(|v| u8::try_from(v.as_u64()?).ok());
         let joined = side_bits("pc").or_else(|| side_bits("jn")).unwrap_or(0);
+        // A cliff's piece, as the dump names it with hyphens (`east-to-south`).
+        let cliff = extra.and_then(|e| e.get("co")).and_then(|c| c.as_str()).and_then(|c| {
+            let name = c.replace('-', "_");
+            CLIFF_PIECES.iter().copied().find(|p| *p == name.as_str())
+        });
         Self {
             unit: r.unit,
             proto: r.proto,
@@ -145,6 +178,7 @@ impl From<&EntityRecord> for Entity {
             mirror: extra.and_then(|e| e.get("mr")).and_then(|m| m.as_u64()) == Some(1),
             joined,
             heat_joined: extra.and_then(|e| e.get("hc")).and_then(|h| u32::try_from(h.as_u64()?).ok()).unwrap_or(0),
+            cliff,
         }
     }
 }
@@ -230,8 +264,8 @@ pub struct World {
     pub statuses: HashMap<u64, u8>,
     /// The modules in each machine's slots by unit number (`u.md`: item ids, 0 an empty slot).
     pub modules: HashMap<u64, Vec<u32>>,
-    /// The wind as `(speed in tiles per tick, orientation in turns)` (`u.wd`). Kept when the
-    /// surface changes; cleared on a new session.
+    /// The wind as `(speed in tiles per tick, orientation in turns)` (`u.wd`). Cleared when the
+    /// surface changes and on a new session; the bridge sends it again after either.
     pub wind: Option<(f32, f32)>,
     /// The controlled character's state (`me`), beyond its position.
     pub player_state: PlayerState,
@@ -309,6 +343,7 @@ impl World {
             }
             ServerMsg::Surface(s) => {
                 self.surface = Some(s.surface.clone());
+                self.wind = None;
                 self.clear_world();
                 if let Some((u, _)) = self.player {
                     self.player = Some((u, [s.x as f64 / FIXED_ONE, s.y as f64 / FIXED_ONE]));
@@ -337,6 +372,7 @@ impl World {
             }
             ServerMsg::Ready => self.prototypes_ready = true,
             ServerMsg::Chunk(c) => self.chunk(c),
+            ServerMsg::Tiles(l) => self.set_tiles(l),
             ServerMsg::Ents(e) => self.ents(e),
             ServerMsg::Added(r) | ServerMsg::Updated(r) => self.put_entity(r),
             ServerMsg::Removed(r) => {
@@ -464,6 +500,26 @@ impl World {
                 self.tiles_rev += 1;
             }
             None => log::warn!("chunk {key:?}: tile runs don't add up to {TILES_PER_CHUNK}"),
+        }
+    }
+
+    /// Tiles that changed in chunks we have; the others come with their chunk. A chunk with no tiles
+    /// yet is skipped too.
+    fn set_tiles(&mut self, tiles: &[(i32, i32, u32)]) {
+        let mut changed = false;
+        for &(x, y, id) in tiles {
+            let key = (x.div_euclid(CHUNK_SIZE), y.div_euclid(CHUNK_SIZE));
+            let Some(chunk) = self.chunks.get_mut(&key) else { continue };
+            let index = (y.rem_euclid(CHUNK_SIZE) * CHUNK_SIZE + x.rem_euclid(CHUNK_SIZE)) as usize;
+            let Some(slot) = chunk.tiles.get_mut(index) else { continue };
+            if *slot != id {
+                *slot = id;
+                self.dirty_tiles.insert(key);
+                changed = true;
+            }
+        }
+        if changed {
+            self.tiles_rev += 1;
         }
     }
 
@@ -635,6 +691,34 @@ mod tests {
     }
 
     #[test]
+    fn set_tiles_changes_a_known_chunk_once_per_message() {
+        let mut w = World::default();
+        w.chunks.insert((-1, 0), Chunk { tiles: vec![0; TILES_PER_CHUNK], entities: vec![] });
+        // (-27, 2) is index 2 * 32 + 5 of chunk (-1, 0), and (-26, 2) the next tile.
+        w.set_tiles(&[(-27, 2, 7), (-26, 2, 9)]);
+        assert_eq!(w.tile_at(-26.5, 2.5), Some(7));
+        assert_eq!(w.tile_at(-25.5, 2.5), Some(9));
+        assert_eq!(w.take_dirty_tiles(), [(-1, 0)]);
+        assert_eq!(w.tiles_rev, 1, "two changes in one message count once");
+
+        // The same id again changes nothing.
+        w.set_tiles(&[(-27, 2, 7)]);
+        assert!(w.take_dirty_tiles().is_empty());
+        assert_eq!(w.tiles_rev, 1);
+    }
+
+    #[test]
+    fn set_tiles_ignores_missing_chunks_and_chunks_without_tiles() {
+        let mut w = World::default();
+        w.chunks.insert((0, 0), Chunk::default());
+        w.set_tiles(&[(100, 100, 5), (1, 1, 5)]);
+        assert!(w.take_dirty_tiles().is_empty());
+        assert_eq!(w.tiles_rev, 0);
+        assert!(!w.chunks.contains_key(&(3, 3)), "a missing chunk is not made");
+        assert_eq!(w.tile_at(1.0, 1.0), None);
+    }
+
+    #[test]
     fn copper_wires_come_from_extra_w() {
         let e = Entity::from(&record(Some(json!({"w": [5, 9]}))));
         assert_eq!(e.copper, vec![5, 9]);
@@ -792,6 +876,14 @@ mod tests {
     }
 
     #[test]
+    fn cliff_piece_comes_from_extra_co_with_underscores() {
+        let piece = |extra| Entity::from(&record(extra)).cliff;
+        assert_eq!(piece(Some(json!({"co": "none-to-south"}))), Some("none_to_south"));
+        assert_eq!(piece(Some(json!({"co": "sideways"}))), None, "not a piece");
+        assert_eq!(piece(None), None);
+    }
+
+    #[test]
     fn resource_amount_comes_from_extra_a() {
         let e = Entity::from(&record(Some(json!({"a": 500}))));
         assert_eq!(e.amount, Some(500));
@@ -810,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn wind_is_kept_across_a_surface_change_and_cleared_by_welcome() {
+    fn wind_is_cleared_by_a_surface_change_and_by_welcome() {
         let mut w = World::default();
         w.apply(None, &ServerMsg::Wind { speed: 0.02, orientation: 0.25 });
         assert_eq!(w.wind, Some((0.02, 0.25)));
@@ -818,6 +910,8 @@ mod tests {
             None,
             &ServerMsg::Surface(serde_json::from_value(json!({"surface": "nauvis", "si": 1, "x": 0, "y": 0})).unwrap()),
         );
+        assert_eq!(w.wind, None, "the old surface's wind goes with it");
+        w.apply(None, &ServerMsg::Wind { speed: 0.02, orientation: 0.25 });
         assert_eq!(w.wind, Some((0.02, 0.25)));
         w.apply(None, &welcome_message());
         assert_eq!(w.wind, None);
