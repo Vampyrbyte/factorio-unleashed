@@ -29,9 +29,13 @@ The game's shader takes the shifts from a table that the engine fills while runn
    const SMEAR_MAX: f32 = 0.125;        // the largest shift, tiles
    const SMEAR_WRAP: u32 = 65536u;      // ticks (lib.rs SMEAR_WRAP); a multiple of the time cells
    ```
-3. `sprite.wgsl`, the noise. `lattice` is an integer hash of our own choosing (for example multiply and xorshift, u32) of row cell, time cell and seed, mapped to -1..1.
+3. `sprite.wgsl`, the noise. `lattice` is a hash of row cell, time cell and seed, in -1..1.
    ```
-   fn lattice(row: i32, time: u32, seed: u32) -> f32
+   fn lattice(row: i32, time: u32, seed: u32) -> f32 {
+       var h = (u32(row) * 0x9E3779B1u) ^ (time * 0x85EBCA77u) ^ (seed * 0xC2B2AE3Du);
+       h ^= h >> 16u; h *= 0x7FEB352Du; h ^= h >> 15u; h *= 0x846CA68Bu; h ^= h >> 16u;
+       return f32(h >> 8u) / 8388607.5 - 1.0;
+   }
    // Smooth noise: rows in cells of `rows`, ticks in cells of `ticks`, wrapped at SMEAR_WRAP.
    fn smear_noise(row: i32, rows: i32, ticks: u32, seed: u32) -> f32
    // The sideways shift of world row `row`, in tiles.
@@ -41,24 +45,28 @@ The game's shader takes the shifts from a table that the engine fills while runn
        return clamp(n * (1.96 + 12.7 * e * e * e) / SMEAR_ROWS, -SMEAR_MAX, SMEAR_MAX);
    }
    ```
-   `smear_noise` interpolates the four lattice values around the point with weights `f * f * (3 - 2 * f)` in both directions. The row cell is a floored division (rows are negative north of the origin), and the
-   time cells are taken modulo `SMEAR_WRAP / ticks`, so the wrap has no jump.
+   `smear_noise` reads the time from `cam.ticks` as f32, with its fraction, so it glides at display rate like the other animations: `let t = cam.ticks / f32(ticks);`, time cell `u32(floor(t))`, fraction
+   `fract(t)`, both cells (`cell` and `cell + 1u`) taken modulo `SMEAR_WRAP / ticks`. It interpolates the four lattice values around the point with weights `f * f * (3 - 2 * f)` in both directions. The row cell is a floored division (rows are negative north of the origin).
+   The wrap has no jump.
 4. `vs_main`: for a sprite with `FLAG_GHOST_PLACED`, the quad grows by `SMEAR_MAX` tiles on every side: `c` becomes `(c - 0.5) * (1 + 2 * SMEAR_MAX / size) + 0.5` before `local`, `uv` and `mask_uv` are worked out,
-   so the picture stays the same size and place. Two new outputs:
-   - `world_row: f32` (linear): `(rel.y + cam.frac.y) * SMEAR_ROWS`, the row relative to `cam.tile.y`. Fragment: `i32(floor(in.world_row)) + cam.tile.y * 64`.
-   - `per_tile: vec2<f32>` (flat): how far one tile to the right in the world moves across the picture, as a fraction of it: `vec2(cs, -sn) / size`. The uv shift is `per_tile * (uv_max - uv_min)`, and the mask's is
-     the same with the mask's corners, so pass those two products as flat `vec2`s instead (`uv_per_tile`, `mask_per_tile`). They keep the sign of a flipped picture (`uv_max < uv_min`).
+   so the picture stays the same size and place. Three new outputs:
+   - `@location(8) world_row: f32` (linear): `(rel.y + cam.frac.y) * SMEAR_ROWS`, the row relative to `cam.tile.y`. Fragment: `i32(floor(in.world_row)) + cam.tile.y * 64`.
+   - `@location(9) @interpolate(flat) uv_per_tile: vec2<f32>` and `@location(10) @interpolate(flat) mask_per_tile: vec2<f32>`: how far the uv moves for one tile to the right in the world. With the local
+     `per_tile = vec2(cs, -sn) / size` (the sprite's own size, not the grown one), they are `per_tile * (uv_max - uv_min)` and the same with the mask's corners. They keep the sign of a flipped picture.
    For other sprites `c` is unchanged.
-5. `fs_sprite`'s placed ghost branch takes its texel from a new `smeared_texel(in, footprint_uv, footprint_mask)` instead of `masked_texel`:
+5. `fs_sprite`, in this order (derivatives and `textureSample` need uniform control flow; naga does not check it in fragment shaders, so no test catches a mistake):
+   - `let plain = masked_texel(in);`, unconditionally, as now.
+   - The footprints `fwidth(in.uv * dims)` and `fwidth(in.mask_uv * dims)`, also before any branch (`dims` as in `sharp`).
+   - Only inside the placed ghost branch, the texel is `smeared_texel(in, footprint_uv, footprint_mask)`. The other path uses `plain`.
+   In `smeared_texel`:
    - `shift = smear(row)`; `uv = in.uv - shift * in.uv_per_tile`, and the mask likewise. The picture moves right for a positive shift.
    - If `uv` is outside `in.uv_rect`, alpha is 0: the grown edge must not repeat the picture's last texels.
    - `sharp` decides on `fwidth(uv)`. The shifted uv jumps between rows, so the decision uses the **unshifted** uv: split `sharp` into `sharp(uv)`, which calls `sharp_at(uv, fwidth(uv * dims))`, and `sharp_at(uv, footprint)`.
-     Take the ghost's footprints before any branch (derivatives need uniform control flow).
    - Sample with `textureSampleLevel(..., 0.0)`: the atlas has one mip level, and this is allowed inside a branch.
    `masked_texel` and the other entry points don't change.
 6. Correct the comments that say what `_pad` is, and the placed ghost's comment in `fs_sprite`.
 
-**Also in this branch, already written, to be committed as they are:** `game_shader.rs` (`set` takes arrays of vec4) and `game-shader-probe.rs` (`--set name=@file`), used for the experiments.
+**Already committed in this branch (fc69e27), not to be touched:** `game_shader.rs` (`set` takes arrays of vec4) and `game-shader-probe.rs` (`--set name=@file`), used for the experiments.
 
 **Out of scope:** the ghosts' colours; the held previews; the bridge.
 
