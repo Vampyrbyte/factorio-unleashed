@@ -33,6 +33,10 @@ pub struct FluidConn {
     pub hide_info: bool,
     /// No flow arrow for this connection in a build preview: its own `hide_connection_info` or its fluid box's.
     pub hide_arrow: bool,
+    /// The draw order of its picture, for a pipe leading north, east, south and west: the fluid box's
+    /// `secondary_draw_orders` for that way, else its `secondary_draw_order`, else 1. Negative draws
+    /// under the machine (assembling machines 2 and 3, to the north).
+    pub draw_orders: [i32; 4],
 }
 
 impl FluidConn {
@@ -98,6 +102,10 @@ fn read_box(bx: &Value, out: &mut Vec<FluidConn>) {
     let picture = bx.get("pipe_picture").cloned();
     let covers = bx.get("pipe_covers").cloned();
     let hide_info = bx.get("hide_connection_info").and_then(Value::as_bool).unwrap_or(false);
+    let all_ways = bx.get("secondary_draw_order").and_then(Value::as_i64).unwrap_or(1) as i32;
+    let ways = bx.get("secondary_draw_orders");
+    let draw_orders = ["north", "east", "south", "west"]
+        .map(|way| ways.and_then(|w| w.get(way)).and_then(Value::as_i64).map_or(all_ways, |o| o as i32));
     let Some(conns) = bx.get("pipe_connections").and_then(Value::as_array) else { return };
     for c in conns {
         let kind = c.get("connection_type").and_then(Value::as_str).unwrap_or("normal");
@@ -125,6 +133,7 @@ fn read_box(bx: &Value, out: &mut Vec<FluidConn>) {
             covers: covers.clone(),
             hide_info,
             hide_arrow: hide_info || own,
+            draw_orders,
         });
     }
 }
@@ -208,6 +217,7 @@ mod tests {
             covers: None,
             hide_info: false,
             hide_arrow: false,
+            draw_orders: [1; 4],
         };
         let (tile, to, d) = placed(&am2, [10.5, 10.5], 4, false);
         assert!(near2(tile, [11.5, 10.5]) && near2(to, [12.5, 10.5]) && d == 4);
@@ -233,6 +243,7 @@ mod tests {
             covers: None,
             hide_info: false,
             hide_arrow: false,
+            draw_orders: [1; 4],
         };
         let (tile, to, d) = placed(&conn, [0.0, 0.0], 4, true);
         assert!(near2(tile, [1.0, -1.0]) && near2(to, [2.0, -1.0]) && d == 4);
@@ -303,6 +314,27 @@ mod tests {
         assert!(ptg.conns[1].underground && ptg.conns[1].max_underground == 10 && ptg.conns[1].dir16 == 8);
         assert!(!db.by_name.contains_key("stone-wall"));
         assert!(FluidDb::from_dump(&json!([1, 2])).by_name.is_empty());
+    }
+
+    #[test]
+    fn draw_orders_come_from_the_fluid_box_per_way_then_all_ways_then_one() {
+        let conn = |box_: Value| {
+            let dump = json!({"assembling-machine-2": {"am": {"fluid_boxes": [box_]}}});
+            FluidDb::from_dump(&dump).by_name["am"].conns[0].draw_orders
+        };
+        let pipes = json!([{"position": [0, 0], "direction": 0}]);
+        // Per way: the north one is -1, the others fall back to the default of 1.
+        let per_way = json!({"secondary_draw_orders": {"north": -1}, "pipe_connections": pipes.clone()});
+        assert_eq!(conn(per_way), [-1, 1, 1, 1]);
+        // All ways at once, with one way overridden.
+        let all = json!({"secondary_draw_order": 2, "secondary_draw_orders": {"west": -1}, "pipe_connections": pipes.clone()});
+        assert_eq!(conn(all), [2, 2, 2, -1]);
+        // Neither: 1 for every way.
+        let none = json!({"pipe_connections": pipes.clone()});
+        assert_eq!(conn(none), [1; 4]);
+        // Only all ways: the same for every way.
+        let only_all = json!({"secondary_draw_order": -1, "pipe_connections": pipes.clone()});
+        assert_eq!(conn(only_all), [-1; 4]);
     }
 
     #[test]

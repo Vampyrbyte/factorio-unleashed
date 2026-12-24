@@ -709,11 +709,12 @@ impl Graphics {
         Some(layers)
     }
 
-    /// The pipe pictures and covers of `e`'s connections to draw (see `Fluid`), each as its layers and
-    /// the centre (tiles) they sit on: the neighbouring tile the connection leads to, as the game draws
-    /// them. Resolved layers are cached (see `fluid_pictures`). Owned, so the caller can draw them with
-    /// `&mut self`.
-    fn fluid_layers(&mut self, e: &Placed) -> Vec<(Arc<Vec<Layer>>, [f64; 2])> {
+    /// The pipe pictures and covers of `e`'s connections to draw (see `Fluid`), each as its layers, the
+    /// centre (tiles) they sit on (the neighbouring tile the connection leads to, as the game draws them),
+    /// and whether they go behind the entity: a cover, or a picture with a negative draw order (see
+    /// `FluidConn::draw_orders`). Resolved layers are cached (see `fluid_pictures`). Owned, so the caller can
+    /// draw them with `&mut self`.
+    fn fluid_layers(&mut self, e: &Placed) -> Vec<(Arc<Vec<Layer>>, [f64; 2], bool)> {
         let (mirror, world) = match e.fluid {
             Fluid::None => return Vec::new(),
             Fluid::Preview { mirror } => (mirror, None),
@@ -755,7 +756,8 @@ impl Graphics {
                         layers
                     }
                 };
-                out.push((layers, next));
+                let behind = is_cover || boxes.conns[i].draw_orders[crate::belts::dir4(d) as usize] < 0;
+                out.push((layers, next, behind));
             }
         }
         out
@@ -1233,11 +1235,14 @@ impl Graphics {
         }
         // Pipe connections: their pictures and covers, on the entity's pass and layer (see `fluid_layers`).
         let mut k = 400u16;
-        for (picture, next) in self.fluid_layers(e) {
+        for (picture, next, behind) in self.fluid_layers(e) {
+            // A cover (or a picture the game draws under its machine) takes the row of the tile it sits on, so it
+            // is drawn behind or in front of the machine by its row. Pipes to ground keep the entity's row.
+            let row = if behind && !ground { (next[1] * 256.0).round() as i64 } else { e.y };
             for layer in picture.iter() {
                 let centre = (next[0] + layer.shift[0] as f64, next[1] + layer.shift[1] as f64);
                 let key =
-                    (pass(layer.kind == LayerKind::Shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, k);
+                    (pass(layer.kind == LayerKind::Shadow), layer.render_layer.unwrap_or(render_layer), row, e.x, k);
                 k += 1;
                 drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
             }
@@ -2216,6 +2221,74 @@ mod tests {
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         g
+    }
+
+    /// A machine with a fluid input to the north, drawn under it (a negative draw order), and an output to
+    /// the south. Each box has a picture and a cover, tinted (0.1 .. 0.4) so a test can find them; the
+    /// machine's body is untinted. Every picture is ready.
+    fn machine_graphics() -> Graphics {
+        let tinted = |file: &str, tint: [f32; 4]| json!({"filename": file, "width": 32, "height": 32, "tint": tint});
+        let sides = |stem: &str, tint: [f32; 4]| {
+            json!({
+                "north": tinted(&format!("{stem}-n.png"), tint), "east": tinted(&format!("{stem}-e.png"), tint),
+                "south": tinted(&format!("{stem}-s.png"), tint), "west": tinted(&format!("{stem}-w.png"), tint),
+            })
+        };
+        let dump = json!({
+            "assembling-machine": {"am": {
+                "type": "assembling-machine", "name": "am", "selection_box": [[-1.5, -1.5], [1.5, 1.5]],
+                "picture": tinted("am.png", [1.0; 4]),
+                "fluid_boxes": [
+                    {
+                        "secondary_draw_orders": {"north": -1},
+                        "pipe_picture": sides("in-pipe", [0.1, 0.1, 0.1, 1.0]),
+                        "pipe_covers": sides("in-cover", [0.2, 0.2, 0.2, 1.0]),
+                        "pipe_connections": [{"flow_direction": "input", "direction": 0, "position": [0, -1]}],
+                    },
+                    {
+                        "pipe_picture": sides("out-pipe", [0.3, 0.3, 0.3, 1.0]),
+                        "pipe_covers": sides("out-cover", [0.4, 0.4, 0.4, 1.0]),
+                        "pipe_connections": [{"flow_direction": "output", "direction": 8, "position": [0, 1]}],
+                    },
+                ],
+            }},
+        });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        g.db = Some(GraphicsDb::from_dump(&dump));
+        ready_leaves(&mut g, &dump);
+        g
+    }
+
+    #[test]
+    fn a_cover_sorts_by_its_tile_and_a_picture_under_the_machine_with_it() {
+        let mut g = machine_graphics();
+        // Both connections lead two tiles out (the pipe's tile is one tile off the machine's centre, and the
+        // connection leads on from it), so their neighbouring tiles are 2 tiles north and south.
+        let open = [[0, -512], [0, 512]];
+        let am = fluid_placed("am", Fluid::World { joined: &[], open: &open, mirror: false }, None);
+        let mut out = Vec::new();
+        assert!(g.place(&am, &mut out));
+        let key_of = |tint: [f32; 4]| {
+            let found = out.iter().find(|(_, s)| s.tint == tint);
+            found.expect("a sprite with that tint").0
+        };
+        let body = key_of([1.0; 4]);
+        let north_pipe = key_of([0.1, 0.1, 0.1, 1.0]);
+        let north_cover = key_of([0.2, 0.2, 0.2, 1.0]);
+        let south_pipe = key_of([0.3, 0.3, 0.3, 1.0]);
+        let south_cover = key_of([0.4, 0.4, 0.4, 1.0]);
+        assert_eq!(body.2, am.y, "the body is keyed by the entity's row");
+        // The north cover lies behind the machine, the south one in front, each by its own tile's row.
+        assert_eq!(north_cover.2, am.y - 512);
+        assert!(north_cover < body, "a north cover sorts before the body");
+        assert_eq!(south_cover.2, am.y + 512);
+        assert!(south_cover > body, "a south cover sorts after the body");
+        // A picture the game draws under its machine (negative draw order) takes the cover's row, and is
+        // pushed before its cover, so it stays under it.
+        assert_eq!(north_pipe.2, am.y - 512, "under the machine, on the cover's row");
+        assert!(north_pipe < body && north_pipe < north_cover, "before the body and before its cover");
+        // A picture with the default draw order keeps the entity's row.
+        assert_eq!(south_pipe.2, am.y, "a picture drawn over its machine keeps the entity's row");
     }
 
     #[test]

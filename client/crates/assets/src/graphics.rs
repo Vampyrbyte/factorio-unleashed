@@ -371,6 +371,7 @@ impl RenderLayer {
             // Their structures stand over the belt and its items; their belts are drawn separately.
             "underground-belt" | "splitter" | "lane-splitter" | "loader" | "loader-1x1" | "linked-belt" => Self::Object,
             "pipe"
+            | "infinity-pipe"
             | "pipe-to-ground"
             | "straight-rail"
             | "curved-rail-a"
@@ -508,7 +509,7 @@ impl EntityGraphics {
                 .unwrap_or_default();
             let parts = type_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
             let under_parts = type_under_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
-            let over_shadows = matches!(kind, "pipe" | "pipe-to-ground");
+            let over_shadows = matches!(kind, "pipe" | "infinity-pipe" | "pipe-to-ground");
             // A gate's two animations under their names, so a piece can take one (see `Selector::piece`).
             let source = if kind == "gate" {
                 let mut both = serde_json::Map::new();
@@ -1325,6 +1326,11 @@ mod tests {
         assert_eq!(g.render_layer, RenderLayer::Floor);
         let pipe = json!({"type": "pipe", "name": "p", "picture": pic});
         assert!(EntityGraphics::from_prototype(&pipe).expect("a pipe").over_shadows);
+        // An infinity pipe has the pipe's pictures, so it is drawn the same way.
+        let infinity = json!({"type": "infinity-pipe", "name": "p", "picture": pic});
+        let g = EntityGraphics::from_prototype(&infinity).expect("an infinity pipe");
+        assert!(g.over_shadows);
+        assert_eq!(g.render_layer, RenderLayer::Floor);
         let inserter = EntityGraphics::from_prototype(&inserter_proto(true)).expect("an inserter");
         assert!(!inserter.over_shadows, "an inserter's shadows still darken the ground");
     }
