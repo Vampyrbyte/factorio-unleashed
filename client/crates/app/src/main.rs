@@ -669,6 +669,9 @@ impl App {
         if !spectate && !pasting {
             self.controls.build_input(&self.keybinds, input, mods, pressed);
         }
+        if !spectate {
+            self.controls.shoot_input(&self.keybinds, input, mods, pressed);
+        }
         if !pressed {
             return;
         }
@@ -686,6 +689,7 @@ impl App {
             self.controls.pick = false;
             self.controls.fast = None;
             self.controls.paste = None;
+            self.controls.shoot = None;
             self.controls.drop = None;
             self.controls.stop_building();
             self.sync_pan();
@@ -902,7 +906,7 @@ impl App {
                 game.set_walk(ticks, if mining { None } else { self.controls.walk() });
                 mine_with_hand(game, &mut self.controls);
                 let target = game.hovered.map(|h| h.target);
-                for c in self.controls.due(now, target, (at - me).into()) {
+                for c in self.controls.due(now, target, (at - me).into(), at.into()) {
                     game.send(c);
                 }
             } else {
@@ -915,6 +919,7 @@ impl App {
                 self.controls.floor_mine = None;
                 self.controls.fast = None;
                 self.controls.paste = None;
+                self.controls.shoot = None;
                 self.controls.repair = RepairHold::default();
             }
             if self.follow
