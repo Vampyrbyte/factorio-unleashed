@@ -57,10 +57,10 @@ impl<'a> NearGround<'a> {
                 for e in &chunk.entities {
                     // Cliffs aren't in `ids`: their box is their piece's, and ghosts are never cliffs.
                     let cliff = e
-                        .ghost
-                        .is_none()
-                        .then(|| world.entity_protos.get(&e.proto).and_then(|p| db.cliffs.get(&p.name)))
-                        .flatten()
+                        .cliff
+                        .filter(|_| e.ghost.is_none())
+                        .and_then(|_| world.entity_protos.get(&e.proto))
+                        .and_then(|p| db.cliffs.get(&p.name))
                         .and_then(|boxes| turned_cliff(boxes, e));
                     if let Some(c) = cliff {
                         if c.bounds().overlaps(&square) {

@@ -410,9 +410,8 @@ fn rule_fails(world: &World, db: &BuildDb, rule: &TileRule, x: i64, y: i64) -> b
 mod tests {
     use std::collections::HashMap;
 
-    use std::f64::consts::FRAC_1_SQRT_2;
+    use serde_json::json;
     use unleashed_assets::building::TileRule;
-    use unleashed_assets::collision::CliffBox;
 
     use unleashed_world::{Chunk, Entity, EntityProto, TILES_PER_CHUNK, TileProto};
 
@@ -547,10 +546,20 @@ mod tests {
     #[test]
     fn a_cliff_blocks_the_tiles_its_turned_box_covers() {
         let mut w = world();
-        let mut db = db();
-        db.entities.insert("cliff".into(), proto(0.5, &["object"]));
-        let east_to_south = CliffBox { centre: [0.75, 1.25], half: [FRAC_1_SQRT_2, 1.7678], turn: 0.125 };
-        db.cliffs.insert("cliff".into(), HashMap::from([("east_to_south".to_string(), east_to_south)]));
+        // A small dump as the game gives it: the cliff's box has its turn as a third element.
+        let dump = json!({
+            "tile": {"grass-1": {"collision_mask": {"layers": {"ground_tile": true}}}},
+            "container": {"chest": {
+                "collision_box": [[-0.35, -0.35], [0.35, 0.35]],
+                "collision_mask": {"layers": {"object": true}},
+            }},
+            "cliff": {"cliff": {
+                "collision_box": [[-0.99, -0.49], [0.99, 0.49], 0],
+                "collision_mask": {"layers": {"object": true}},
+                "orientations": {"east_to_south": {"collision_bounding_box": [[-0.2, -0.4], [1.7, 2.9], 0.125]}},
+            }},
+        });
+        let db = BuildDb::from_dump(&dump);
         let mut cliff = entity(28, 4.0, 4.0, 0);
         cliff.cliff = Some("east_to_south");
         place(&mut w, cliff);

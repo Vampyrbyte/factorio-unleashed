@@ -148,7 +148,7 @@ impl BuildDb {
         let mut kinds: HashMap<&str, &str> = HashMap::new();
         for (kind, protos) in types {
             for (name, proto) in protos.as_object().into_iter().flatten() {
-                if box_of_entity(proto).is_some() {
+                if box_of_entity(kind, proto).is_some() {
                     kinds.insert(name.as_str(), kind.as_str());
                 }
             }
@@ -225,14 +225,21 @@ impl BuildDb {
     }
 }
 
-/// A prototype's collision box, when it has one the collision code reads.
-fn box_of_entity(proto: &Value) -> Option<BoxTiles> {
-    proto.get("collision_box").and_then(box_of)
+/// A prototype's collision box, when it has one the collision code reads. A cliff's box has a third element
+/// (its turn), which only its orientations use, so it is read from its two corners.
+fn box_of_entity(kind: &str, proto: &Value) -> Option<BoxTiles> {
+    let b = proto.get("collision_box")?;
+    if kind == "cliff"
+        && let Some(corners) = b.as_array().filter(|c| c.len() == 3)
+    {
+        return box_of(&Value::Array(corners[..2].to_vec()));
+    }
+    box_of(b)
 }
 
 /// A prototype's entry as a building (None when it has no collision box).
 fn build_proto(dump: &Value, kind: &str, proto: &Value) -> Option<BuildProto> {
-    let collision_box = box_of_entity(proto)?;
+    let collision_box = box_of_entity(kind, proto)?;
     let flags: Vec<&str> = proto
         .get("flags")
         .and_then(Value::as_array)
@@ -612,12 +619,26 @@ mod tests {
 
     #[test]
     fn every_cliff_prototype_has_its_orientation_boxes() {
-        let dump = json!({"cliff": {"cliff": {"orientations": {
-            "east_to_south": {"collision_bounding_box": [[-0.2, -0.4], [1.7, 2.9], 0.125]},
-        }}}});
+        let dump = json!({"cliff": {"cliff": {
+            "collision_box": [[-0.99, -0.49], [0.99, 0.49], 0],
+            "orientations": {
+                "east_to_south": {"collision_bounding_box": [[-0.2, -0.4], [1.7, 2.9], 0.125]},
+            },
+        }}});
         let db = BuildDb::from_dump(&dump);
         assert_eq!(db.cliffs["cliff"]["east_to_south"].turn, 0.125);
-        assert!(!db.entities.contains_key("cliff"), "no collision box of its own, so not a building");
+        assert_eq!(db.entities["cliff"].collision_box, [[-0.99, -0.49], [0.99, 0.49]]);
+    }
+
+    #[test]
+    fn a_three_element_box_is_read_only_for_cliffs() {
+        let dump = json!({
+            "cliff": {"cliff": {"collision_box": [[-0.99, -0.49], [0.99, 0.49], 0]}},
+            "container": {"odd": {"collision_box": [[-0.5, -0.5], [0.5, 0.5], 0]}},
+        });
+        let db = BuildDb::from_dump(&dump);
+        assert!(db.entities.contains_key("cliff"));
+        assert!(!db.entities.contains_key("odd"), "other types keep the strict two-corner box");
     }
 
     #[test]
