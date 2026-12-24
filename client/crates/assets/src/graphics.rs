@@ -273,6 +273,9 @@ pub struct EntityGraphics {
     pub filling: Option<Value>,
     /// Gates: the patch drawn over the gate when a wall is to its south (`wall_patch`).
     pub wall_patch: Option<Value>,
+    /// Storage tanks: the window background under the tank's picture (`pictures.window_background`), and the
+    /// centre of the prototype's `window_bounding_box`, in tiles from the tank's position.
+    pub window: Option<(Value, [f32; 2])>,
 }
 
 /// An inserter's arm pictures (one layer each, shadows apart) and where its hand rests.
@@ -466,6 +469,15 @@ fn get_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(v, |v, k| v.get(k))
 }
 
+/// A storage tank's window: its background picture and the centre of its window box (`[[x1, y1], [x2, y2]]`).
+/// None when either is missing.
+fn tank_window(proto: &Value) -> Option<(Value, [f32; 2])> {
+    let picture = get_path(proto, "pictures.window_background")?.clone();
+    let bounds = proto.get("window_bounding_box")?.as_array()?;
+    let (a, b) = (vec2(bounds.first()), vec2(bounds.get(1)));
+    Some((picture, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]))
+}
+
 impl EntityGraphics {
     /// Finds a prototype's main picture. `None` when nothing drawable was found (the client then
     /// draws the prototype's box).
@@ -530,12 +542,14 @@ impl EntityGraphics {
                 "gate" => (None, None, None, extra("wall_patch")),
                 _ => (None, None, None, None),
             };
+            let window = (kind == "storage-tank").then(|| tank_window(proto)).flatten();
             let g = Self {
                 source,
                 gate_patch,
                 diode,
                 filling,
                 wall_patch,
+                window,
                 key,
                 belt,
                 belt_frames_per_tick,
@@ -1585,5 +1599,32 @@ mod tests {
             out[0].rect.x
         };
         assert_eq!((xs(0), xs(2), xs(4)), (0, 64, 32));
+    }
+
+    #[test]
+    fn a_storage_tank_has_its_window_background_and_the_centre_of_its_window_box() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let proto = json!({
+            "type": "storage-tank", "name": "tank",
+            "pictures": {"picture": leaf("tank.png"), "window_background": leaf("window.png")},
+            "window_bounding_box": [[-1.0, -1.5], [1.0, 0.5]],
+        });
+        let g = EntityGraphics::from_prototype(&proto).expect("a tank");
+        let (picture, centre) = g.window.expect("a window");
+        assert_eq!(centre, [0.0, -0.5]);
+        assert_eq!(picture, leaf("window.png"));
+
+        // Without a background, or without a box, there is no window.
+        let mut no_background = proto.clone();
+        no_background["pictures"].as_object_mut().expect("an object").remove("window_background");
+        assert!(EntityGraphics::from_prototype(&no_background).expect("a tank").window.is_none());
+        let mut no_box = proto.clone();
+        no_box.as_object_mut().expect("an object").remove("window_bounding_box");
+        assert!(EntityGraphics::from_prototype(&no_box).expect("a tank").window.is_none());
+
+        // Only tanks have one: a pipe's background is read by its piece, not here.
+        let mut other = proto;
+        other["type"] = json!("container");
+        assert!(EntityGraphics::from_prototype(&other).expect("a container").window.is_none());
     }
 }

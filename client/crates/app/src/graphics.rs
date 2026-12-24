@@ -697,6 +697,7 @@ impl Graphics {
             "gate_patch" => g.gate_patch.as_ref(),
             "diode" => g.diode.as_ref(),
             "filling" => g.filling.as_ref(),
+            "window" => g.window.as_ref().map(|w| &w.0),
             _ => g.wall_patch.as_ref(),
         }?;
         let mut out = Vec::new();
@@ -877,6 +878,7 @@ impl Graphics {
         let ground = render_layer <= RenderLayer::TransportBeltEndings;
         let over_shadows = g.over_shadows;
         let arm = g.inserter.clone();
+        let tank_window = g.window.as_ref().map(|w| w.1);
         let lamp = g.lamp.clone();
         let working = g.working.clone();
         // The belt under a splitter, underground belt or loader: its straight piece, drawn at the entity's
@@ -940,6 +942,18 @@ impl Graphics {
             let centre = (ex + layer.shift[0] as f64, ey + layer.shift[1] as f64);
             let key = (pass(layer.kind == LayerKind::Shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, 0);
             drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
+        }
+        // A storage tank's window background, under its picture (see `EntityGraphics::window`): the centre of
+        // its window box from the tank's position, on the same pass and layer as the pipe's background.
+        if let Some([wx, wy]) = tank_window
+            && let Some(list) = self.extra_layers(e.name, "window", Selector::default())
+        {
+            for layer in list.iter() {
+                let centre = (ex + wx as f64 + layer.shift[0] as f64, ey + wy as f64 + layer.shift[1] as f64);
+                let key =
+                    (pass(layer.kind == LayerKind::Shadow), layer.render_layer.unwrap_or(render_layer), e.y, e.x, 0);
+                drawn |= self.push_frame(layer, 0.0, centre, layer.size_tiles(), layer.tint, key, None, out);
+            }
         }
         for (i, layer) in layers.iter().enumerate() {
             let shadow = layer.kind == LayerKind::Shadow;
@@ -2306,6 +2320,39 @@ mod tests {
         let mut out = Vec::new();
         assert!(g.place(&plain, &mut out));
         assert_eq!(out.len(), 1);
+    }
+
+    /// A storage tank whose window background (tinted grey) lies under its picture, centred one tile north of
+    /// the tank's position by its window box. Every picture is ready.
+    fn tank_graphics() -> Graphics {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let dump = json!({
+            "storage-tank": {"tank": {
+                "type": "storage-tank", "name": "tank", "selection_box": [[-1.0, -1.0], [1.0, 1.0]],
+                "pictures": {
+                    "picture": leaf("tank.png"),
+                    "window_background": {"filename": "tank-bg.png", "width": 32, "height": 32, "tint": [0.5, 0.5, 0.5, 1.0]},
+                },
+                "window_bounding_box": [[-1.0, -2.0], [1.0, 0.0]],
+            }},
+        });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        g.db = Some(GraphicsDb::from_dump(&dump));
+        ready_leaves(&mut g, &dump);
+        g
+    }
+
+    #[test]
+    fn a_storage_tank_draws_its_window_background_under_the_picture() {
+        let mut g = tank_graphics();
+        let mut out = Vec::new();
+        assert!(g.place(&fluid_placed("tank", Fluid::None, None), &mut out));
+        assert_eq!(out.len(), 2, "the background and the picture");
+        assert_eq!(out[0].1.tint, [0.5, 0.5, 0.5, 1.0], "the background is pushed first");
+        assert_eq!(out[1].1.tint, [1.0; 4], "then the picture");
+        assert_eq!(out[0].0, out[1].0, "the same key, so the stable sort keeps the background under");
+        assert!(near_point(centre_of(&out[0].1), (3.5, 2.5)), "the window's centre, one tile north");
+        assert!(near_point(centre_of(&out[1].1), (3.5, 3.5)), "the picture on the tank's tile");
     }
 
     #[test]
