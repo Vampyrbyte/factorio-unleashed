@@ -887,7 +887,7 @@ fn guns(v: &Value) -> ServerMsg {
     })
 }
 
-/// The repair tool rows of `iuse`:`[item, "h", speed, durability]`, as the item names. Other rows are left out.
+/// The repair tool rows of `iuse`: `[item, "h", speed, durability]`, as the item names. Other rows are left out.
 fn repair_tools(l: &[Value]) -> Vec<String> {
     l.iter()
         .filter_map(|row| {

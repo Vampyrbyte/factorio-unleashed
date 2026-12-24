@@ -242,7 +242,7 @@ pub struct Game {
     /// A message of a later tick than `stop_at` has been skipped, so the world is at `stop_at`.
     stopped: bool,
     /// The gun slot last asked for with `gun` (see `next_weapon`), until the bridge's next `guns`.
-    gun_asked: Option<u32>,
+    gun_ask: GunAsk,
 }
 
 /// Frames between two asks about the same pole spot (the answer changes when poles are built).
@@ -323,7 +323,7 @@ impl Game {
             spot_cache: None,
             stop_at: None,
             stopped: false,
-            gun_asked: None,
+            gun_ask: GunAsk::default(),
         })
     }
 
@@ -408,7 +408,7 @@ impl Game {
                         matches!(env.msg, ServerMsg::Guns(_)).then(|| selected_gun_name(self.world.guns.as_ref()));
                     self.world.apply(env.tick, &env.msg);
                     if let Some(before) = gun_before {
-                        self.gun_asked = None;
+                        self.gun_ask.guns_came();
                         if selected_gun_name(self.world.guns.as_ref()) != before {
                             log::info!("{}", gun_line(self.world.guns.as_ref()));
                         }
@@ -1194,9 +1194,7 @@ impl Game {
     /// asked for counts until the bridge's next `guns`.
     pub fn next_weapon(&mut self) {
         let Some(guns) = self.world.guns.as_ref() else { return };
-        let from = self.gun_asked.unwrap_or(guns.selected);
-        if let Some(slot) = next_gun(guns, from) {
-            self.gun_asked = Some(slot);
+        if let Some(slot) = self.gun_ask.next(guns) {
             self.send(Command::Gun { slot });
         }
     }
@@ -1290,8 +1288,7 @@ impl Game {
         let db = self.graphics.as_ref()?.db.as_ref()?;
         let (_, ep) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
         let c = db.collision.characters.get(&ep.name)?;
-        let gun = gun_factor(&db.gun_slow_down, self.world.guns.as_ref(), self.world.player_state.shooting);
-        Some(walker_of(c.running_speed, c.collision_box, self.world.run_factor() * gun))
+        Some(walker_of(c.running_speed, c.collision_box, walk_factor(&self.world, &db.gun_slow_down)))
     }
 
     /// Whether the controlled character may be drawn from the walk prediction (it also needs a walker).
@@ -2827,6 +2824,35 @@ pub fn next_gun(guns: &Guns, from: u32) -> Option<u32> {
         .filter(|&slot| slot != from)
 }
 
+/// The slot last asked for with `gun`, kept until the bridge's next `guns` (its selection is the truth then).
+/// Two quick presses go two slots on, as the second asks from the slot the first asked for.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GunAsk {
+    asked: Option<u32>,
+}
+
+impl GunAsk {
+    /// The slot to switch to from `guns`: the next one after the slot asked for last (else the selected one),
+    /// which is then kept as asked. None when no other slot has a gun (nothing is kept then).
+    pub fn next(&mut self, guns: &Guns) -> Option<u32> {
+        let from = self.asked.unwrap_or(guns.selected);
+        let slot = next_gun(guns, from)?;
+        self.asked = Some(slot);
+        Some(slot)
+    }
+
+    /// A `guns` message came: what was asked for is no longer kept.
+    pub fn guns_came(&mut self) {
+        self.asked = None;
+    }
+}
+
+/// The walking multiplier: the world's run factor times the gun factor of its guns and shooting (see
+/// `gun_factor`), over the gun table `slow_down`.
+fn walk_factor(world: &World, slow_down: &HashMap<String, f32>) -> f64 {
+    world.run_factor() * gun_factor(slow_down, world.guns.as_ref(), world.player_state.shooting)
+}
+
 /// The selected gun slot (1-based), None without one.
 fn selected_slot(guns: &Guns) -> Option<&GunSlot> {
     guns.slots.get((guns.selected as usize).checked_sub(1)?)
@@ -3242,8 +3268,23 @@ mod tests {
         assert_eq!(next_gun(&guns, 1), Some(2));
         assert_eq!(next_gun(&guns, 2), Some(4), "the empty slot 3 is skipped");
         assert_eq!(next_gun(&guns, 4), Some(1), "round to the first");
-        // Two quick presses: the slot asked for counts until `guns` comes.
-        assert_eq!(next_gun(&guns, 2), Some(4));
+    }
+
+    #[test]
+    fn two_quick_presses_go_two_slots_on_until_guns_comes() {
+        let guns = guns_of(1, &["submachine-gun", "shotgun", "", "rocket-launcher"]);
+        let mut ask = GunAsk::default();
+        assert_eq!(ask.next(&guns), Some(2));
+        assert_eq!(ask.next(&guns), Some(4), "from the slot asked for, not the selected one");
+        ask.guns_came();
+        assert_eq!(ask.next(&guns), Some(2), "a guns message in between starts again from the selected slot");
+    }
+
+    #[test]
+    fn a_press_with_no_other_gun_keeps_nothing() {
+        let mut ask = GunAsk::default();
+        assert_eq!(ask.next(&guns_of(1, &["shotgun"])), None);
+        assert_eq!(ask, GunAsk::default());
     }
 
     #[test]
@@ -3261,6 +3302,21 @@ mod tests {
         assert_eq!(gun_line(Some(&empty_ammo)), "gun: shotgun (no ammo)");
         assert_eq!(gun_line(Some(&guns_of(2, &["shotgun", ""]))), "gun: none");
         assert_eq!(gun_line(None), "gun: none");
+    }
+
+    #[test]
+    fn the_walk_is_slowed_by_the_selected_gun_while_shooting_in_the_world() {
+        let table: HashMap<String, f32> = [("submachine-gun".to_string(), 0.7)].into_iter().collect();
+        let mut world = World::default();
+        world.apply(None, &ServerMsg::Guns(guns_of(1, &["submachine-gun"])));
+        world.player_state.shooting = true;
+        let speed = |world: &World| walker_of(0.15, [[-0.2, -0.2], [0.2, 0.2]], walk_factor(world, &table)).speed;
+        assert!((speed(&world) - 0.045).abs() < 1e-6, "the gun's slow-down applies");
+        world.player_state.shooting = false;
+        assert!((speed(&world) - 0.15).abs() < 1e-6, "not shooting: full speed");
+        world.player_state.shooting = true;
+        world.char_info = Some(unleashed_protocol::CharInfo { run: 1300, ..Default::default() });
+        assert!((speed(&world) - 0.15 * 1.3 * 0.3).abs() < 1e-6, "the run factor multiplies it");
     }
 
     #[test]

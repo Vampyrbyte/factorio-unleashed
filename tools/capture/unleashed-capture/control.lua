@@ -2016,10 +2016,13 @@ local function set_guns(player, list, missing)
   for i, entry in ipairs(list) do
     local gun, bullets = tostring(entry[1]), tostring(entry[2])
     local count = math.floor(tonumber(entry[3]) or 1)
-    if not pcall(function() guns[i].set_stack { name = gun, count = 1 } end) then
+    -- set_stack raises or returns false when the slot refuses the stack: either way it is missing.
+    local ok, set = pcall(function() return guns[i].set_stack { name = gun, count = 1 } end)
+    if not ok or set == false then
       missing[#missing + 1] = "gun " .. gun
     end
-    if not pcall(function() ammo[i].set_stack { name = bullets, count = count } end) then
+    ok, set = pcall(function() return ammo[i].set_stack { name = bullets, count = count } end)
+    if not ok or set == false then
       missing[#missing + 1] = "ammo " .. bullets
     end
   end

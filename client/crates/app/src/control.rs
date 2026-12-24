@@ -257,7 +257,8 @@ impl Controls {
     /// A shoot key pressed or let go. A press takes the mode of the shoot control it is bound to: the aim
     /// point with shoot-selected (Shift + Space), else the enemies with shoot-enemy (any modifiers). Nothing
     /// is taken while another shoot is held or in the map view. Letting go of the input that started it
-    /// ends the shoot; letting go of any other input changes nothing.
+    /// ends the shoot; letting go of any other input changes nothing. A wheel turn starts no shoot: it is never
+    /// let go, so the shoot would never end (as the drop key does).
     pub fn shoot_input(&mut self, kb: &Keybinds, input: Input, mods: Mods, pressed: bool) {
         if !pressed {
             if self.shoot.is_some_and(|(_, started)| started == input) {
@@ -265,7 +266,7 @@ impl Controls {
             }
             return;
         }
-        if self.map || self.shoot.is_some() {
+        if self.map || self.shoot.is_some() || matches!(input, Input::WheelUp | Input::WheelDown) {
             return;
         }
         if kb.pressed(Control::ShootSelected, input, mods) {
@@ -822,6 +823,15 @@ mod tests {
         let mut c = Controls::default();
         c.shoot_input(&kb, space(), ctrl_only(), true);
         assert_eq!(shots(&c.due(t0, None, [0.0; 2], [0.0; 2])), [Some(ShootMode::Enemies)]);
+    }
+
+    #[test]
+    fn a_wheel_turn_starts_no_shoot_even_when_bound_to_one() {
+        let kb = Keybinds::parse("[controls]\nshoot-enemy=mouse-wheel-up\n");
+        let mut c = Controls::default();
+        c.shoot_input(&kb, Input::WheelUp, Mods::default(), true);
+        assert_eq!(c.shoot, None, "a wheel is never let go, so it starts nothing");
+        assert!(shots(&c.due(Instant::now(), None, [0.0; 2], [0.0; 2])).is_empty());
     }
 
     #[test]
