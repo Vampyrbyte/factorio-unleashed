@@ -1,5 +1,7 @@
 # Shooting: what you see
 
+Five commits, in this order: SE1a, SE1b, SE2, SE3a, SE3b. Where a brief's "Details" differ from its steps, the details win.
+
 Three briefs on `auto/shoot-effects` in the client worktree `se` (from `auto/shoot`), one after the other: SE1 (the character with a gun), SE2 (messages and prototype data of effects), SE3 (playing and drawing them, and a case). The bridge needs no change.
 
 ## What the game does
@@ -10,7 +12,7 @@ Measured 2026-12-24 in the hidden game (2.1): 64 photographs of the character ai
 - Leg frames advance `distance / distance_per_frame * animation_speed` (0.69 frames a tick at 0.15 tiles a tick, 0.13 and 0.6), with and without a gun. The client leaves out `animation_speed`: its legs run 1.67 times too fast. (Units' run animations have no `animation_speed`: 1.)
 - `running_with_gun` has 18 directions: five aims (N, NE, E, SE, S) with 3, 4, 4, 4 and 3 walking directions. Aims to the west are the eastern ones mirrored, with the shadow from `flipped_shadow_running_with_gun` (drawn as it is, not mirrored). Rows, `m` mirrored, `-` played backwards:
 
-| aim \\ walk | N | NE | E | SE | S | SW | W | NW |
+| aim / walk | N | NE | E | SE | S | SW | W | NW |
 |---|---|---|---|---|---|---|---|---|
 | N | 0 | 1 | 2 | 1m- | 0- | 1- | 2- | 1m |
 | NE | 4 | 5 | 6 | 3 | 4- | 5- | 6- | 3- |
@@ -41,8 +43,17 @@ Measured 2026-12-24 in the hidden game (2.1): 64 photographs of the character ai
    - Standing with a gun: IDLE_GUN, at the aim when there is one, else at the facing.
    - Walking with a gun, when the pose has 18 directions: the table above, with the aim (else the walking direction itself) and the walking direction each rounded to 8. A const table in `assets/src/movers.rs` and `pub fn running_gun_row(aim: u8, walk: u8) -> GunRow { row: u32, mirrored: bool, backwards: bool }` (0..8, clockwise from north). The look's `orientation` is the row's (`row / 18` turns, which `resolve` turns back into the row: a test over all 18), and backwards negates `frame` (`rect_at` wraps negative frames).
    - Any other number of directions: as now, at the aim or else the facing.
-6. Mirrored: a further pose id `RUNNING_GUN_MIRRORED`, resolved from `running_with_gun`'s layers that aren't shadows with `Layer.mirrored = true` (new field, false everywhere else) and `shift.x` negated, then `flipped_shadow_running_with_gun` as it is. `Graphics` draws a mirrored layer's picture mirrored left to right. The coder first reads how `sprite.wgsl` and `push_layer` use the size, and picks the smallest way that works for them (a negative width, or a sprite flag), and says which.
+6. Mirrored: a further pose id `RUNNING_GUN_MIRRORED`, resolved from `running_with_gun`'s layers that aren't shadows with `Layer.mirrored = true` (new field, false everywhere else) and `shift.x` negated, then `flipped_shadow_running_with_gun` as it is. `Graphics` draws a mirrored layer's picture mirrored left to right. In `push_frame`, after `mark_additive(layer, out)`: when `layer.mirrored`, swap `uv_min[0]` and `uv_max[0]` of the sprite just pushed (`sprite.wgsl` takes such a rect already). `push_layer`, the size and the shader stay.
 7. Tests: the table's 64 entries against its own symmetry (a mirrored aim and walk give the same row and direction with `mirrored` turned round, except where the aim is N or S); six entries by hand; `gun_pose` at 0, 99, 100, 599 and 600 ticks; the leg speed 0.69 frames a tick at 0.15.
+
+**Details**
+- Two commits: **SE1a** leg speed, `Shot`, `keep_gun`/`keep_aim`, `Aim`, `gun_pose`, and `mover_look` with `GunPose` at today's directions; **SE1b** the table, `heading`, the mirrored pose and its drawing.
+- Further files: `assets/src/{lib,items,wires}.rs` and `app/src/smoke.rs` (literals of `Layer`; `pub use movers::{GunRow, running_gun_row}`).
+- `MoverAnims::gun_directions(&self) -> u32`: `direction_count` of the first layer of `RUNNING_GUN`, else 1. `mover_look(kind, distance_per_frame, gun_directions: u32, p, ticks, state: Option<&PlayerState>, gun: Option<GunPose>, facing: Option<f64>)`; `look_of` gets `gun` too, None for other movers. The walking direction is `facing.unwrap_or(p.orientation)`.
+- `MoverLook.heading: u16`: the walking or facing direction, as `orientation` is made today. The two places in `game.rs` that turn footsteps and footprints by the look's orientation use `heading`, and both tests for "running" count `RUNNING_GUN_MIRRORED`.
+- `pub const RUNNING_GUN_MIRRORED: u8 = 7`. `MoverAnims` keeps `flipped_shadow_running_with_gun` in a field of its own, used only by `resolve` for that pose; without it the mirrored pose has no shadow.
+- `Aim` is in `app/src/movers.rs`. The character's position is `world.player`'s; `tick = env.tick.unwrap_or(world.tick)`, always updated; `orientation = (dx.atan2(-dy) / TAU).rem_euclid(1.0)`; with dx = dy = 0 the old orientation stays (0 without one). `gun_pose` compares `ticks - aim.tick < keep`; a negative difference is recent.
+- Tests: no existing value changes (their data has no `animation_speed`); a new one with 0.6. Entries by hand (aim, walk): (N,N) 0, (NE,W) 6-, (E,SE) 10, (SE,N) 14-, (S,NE) 16m-, (W,E) 9m-. The symmetry test: with `mirror(d) = (8 - d) % 8`, for aims other than N and S, `(mirror(aim), mirror(walk))` has the same row and `backwards` and the other `mirrored`.
 
 ## SE2: messages and data
 
@@ -58,6 +69,12 @@ Measured 2026-12-24 in the hidden game (2.1): 64 photographs of the character ai
    - One reader walks `action` → `action_delivery` → `source_effects` / `target_effects`; each of the four, and `ammo_type`, may be one table or a list. Only deliveries of type `instant` give an ammo's target effects (a projectile brings its own `end`); source effects come from any. Effects inside a `nested-result` are followed for a projectile's `end`, not for an ammo's target.
 3. Tests with small JSON (a bullet, a rocket, one table and a list) and one over the real dump when it is there, as the existing dump tests do.
 
+**Details**
+- Signatures: `ExplosionLook::from_prototype(&Value) -> Option<Self>`, `GunLook::from_prototype(&Value) -> Option<Self>`, `ProjectileLook::from_prototype(&Value, explosions: &HashSet<&str>) -> Option<Self>`, `AmmoLook::from_prototype(&Value, explosions: &HashSet<&str>) -> Option<Self>`.
+- A variation whose every layer's file is `__core__/graphics/empty.png` is dropped. `ExplosionLook::length(&self, variation: usize) -> f64`: frames / speed of the variation's first layer in ticks, 1 when it has no `anim`.
+- `ShellSpawn { name: Arc<str>, center: [f32; 2], creation_distance: f32, direction: f32, direction_deviation: f32, speed: f32, speed_deviation: f32, height: f32, height_deviation: f32, vertical_speed: f32, vertical_speed_deviation: f32, starting_frame_speed: f32, starting_frame_speed_deviation: f32 }`; `creation_distance_orientation` is left out (no gun uses it).
+- No tests read the dump today, and none is added: no machine's paths in the repo. The coder checks the readers once against the dump with a throwaway test that isn't committed and reports: `guns["submachine-gun"].distance` 1.125; `ammo["firearm-magazine"]` one source and one target spawn; `projectiles["rocket"].end` has `explosion`; `shotgun-pellet`'s `small-explosion-hit`.
+
 ## SE3: playing and drawing
 
 **Files:** `app/src/effects.rs` (new), `app/src/{game,graphics,smoke,particles}.rs`, `tools/capture/cases.json`.
@@ -72,5 +89,19 @@ Measured 2026-12-24 in the hidden game (2.1): 64 photographs of the character ai
 3. `Graphics::place_explosions` and `place_projectiles`: object pass on the `explosion` render layer and `projectile` render layer (a layer the client's `RenderLayer` hasn't is added in the order of the prototype docs), `height` tiles up, rotation passed on, the glow at night as other Glow layers.
 4. Case `play-shoot-look`, "Shots, hits and shells look like the game's" after `play-next-weapon`: the setup of `play-shoot-enemy` with a rocket launcher and 10 rockets as a third gun, `controls` shoot-enemy and next-weapon, status "needs play test". Play: "In our window, hold your shoot-enemy key for a few seconds: muzzle flash and smoke at the gun, yellow hits on the turret, shell casings on the ground." / "Press next-weapon twice and shoot again: a rocket flies with a smoke trail and explodes."
 5. Tests: the measured muzzle positions (four of them, within 0.01); a shot plays one flash and one hit, gone after their time; `pj.x` for the same flash isn't played again, a second one is; a rocket's end plays its explosion; the same input twice gives the same result.
+
+**Details**
+- Two commits: **SE3a** `effects.rs`, `Smoke::puff` and the tests; **SE3b** render layers, `place_*`, the wiring in `game.rs`, the case. Further files: `app/src/main.rs` (`mod effects;`), `assets/src/graphics.rs` (render layers). `particles.rs` stays as it is.
+- `Effects`: `shot(&mut self, shot: &Shot, from: Option<[f64; 2]>, tick: f64, db: &GraphicsDb, particles: &mut Particles, smoke: &mut Smoke)`, `flying(&mut self, f: &Flying, tick: u64, live: bool, db: &GraphicsDb)`, `advance_to(&mut self, tick: u64, db: &GraphicsDb, smoke: &mut Smoke)` (trail puffs, ends that are due, explosions that are over), `drawn(&self, ticks: f64, projectile_time: f64, db: &GraphicsDb, explosions: &mut Vec<DrawnExplosion>, projectiles: &mut Vec<DrawnProjectile>)`, `clear()`. `DrawnExplosion { name: Arc<str>, variation: usize, pos: [f64; 2], height: f64, turns: f64, scale: f64, age: f64 }`, `DrawnProjectile { name: Arc<str>, pos: [f64; 2], turns: f64, ticks: f64 }`.
+- `Game::update` only queues `Shot` and `Flying` with their ticks; `scene` hands them over, where the drawn position of the player and the data are. Without the data yet they are dropped.
+- **When an explosion starts:** live (`glide_movers`), at the later of the message's tick and the animation clock of the frame that takes it, as a flash lasts 1.3 ticks and would else be missed; offscreen, at the message's tick. A negative age draws the first frame.
+- **Projectiles:** one `unleashed_world::motion::Track` per id, fed the positions with the message's tick, drawn at `mover_time(ticks, 2.0, glide_movers)`; one with a single sample isn't drawn while live. The turn is the track's orientation. Each `pj` is the whole set: an id in neither `projectiles` nor `ended` goes without effects; names not in `db.projectiles` (streams) are ignored. All of `pj` is drawn, whoever fired it.
+- **Ends:** live, a projectile goes and its `end` plays 2 ticks after the message's tick; offscreen at once. `ended` is handled before `explosions` of the same message, and what the client plays is remembered (name, place on the ground, tick) when the message is taken, for the rule against playing twice.
+- `Smoke::puff(&mut self, name: &Arc<str>, pos: [f64; 2], height: f64, start_frame: f64, tick: u64, seed: u64, looks: &HashMap<String, SmokeLook>)`: source `u64::MAX`, share, show and upward speed 0, slowdown 1, the wind's velocity when the look says so. An explosion's puffs and a trail's start at the explosion's or projectile's `height`.
+- **Shell:** `SpawnAt` with `origin` = the character's position + `center` + `creation_distance * (sin a, -cos a * 0.7071)`, `velocity` = `v * (sin b, -cos b)`, `b` the aim + `direction` ± `direction_deviation` turns, `v` = `speed` ± `speed_deviation` from `random`; `orientation` 0, no tints, not fixed. Its `ParticleSpawn`: `repeat_count` 1, probability 1, `initial_height`, `initial_vertical_speed` and `frame_speed` with their deviations from the shell's, `movement_multiplier` 1, `speed_from_center` 0, no offsets, tint 1. Spawned after `particles.advance_to(shot tick)`.
+- `RenderLayer` gets `Explosion` and `Projectile` between `Wires` and `AirObject`; `"explosion"` and `"projectile"` map to them. Smoke stays on `AirObject`.
+- `Graphics::place_explosions(&mut self, explosions: &[DrawnExplosion], out: &mut Vec<(SortKey, SpriteInstance)>)`, `place_projectiles` likewise. Through `push_frame`; when it returns true, the sprite's `rotation` is set to `turns * TAU`; `layer.shift` is turned with `particles::turned` first (explosions with `rotate`, projectiles with `rotatable`). Glow layers in the object pass, and once more in `LIGHT_PASS` when `self.night`. A projectile's shadow in `SHADOW_PASS` at its place on the ground.
+- The welcome and surface arm clears the effects; the particles and `particle_tick` too, which only the welcome does today.
+- The case has no `auto` and no `expect`.
 
 **Out of scope for all:** beams, streams and fire (flamethrower), dying enemies and blood, stickers, scorch marks, sounds, vehicles' and turrets' shots.
