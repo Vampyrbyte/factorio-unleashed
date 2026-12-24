@@ -172,8 +172,7 @@ HS4 draws the cover, but our ghosts hide it. Measured 2026-12-24 with the same g
 - The game's ghosts let 0.37 of what is under them through, the same in all three channels **in display values** (0.42/0.40/0.36 over a pipe cover too), so they are 0.63 opaque; the
   data's `utility-constants.default.ghost_shimmer_settings.tint` has alpha 0.629. Overlapping layers of ghosts add up (an assembling machine 2's upper half lets 0.14 = 0.37 squared through). Ours: one
   layer, 0.9 opaque, blended in linear light.
-- A ghost sorts among real entities as a real one does, by row, then column: a ghost pole covers the real chest behind it, a real pole covers the ghost chest behind it. That
-  alone also gives HS4's rule for covers (under a ghost to the south or east, over one to the north or west). Ours are all under the objects.
+- A ghost sorts among real entities as a real one does, by row, then column: a ghost pole covers the real chest behind it, a real pole covers the ghost chest behind it. That also gives HS4's rule for covers (under a ghost to the south or east, over one to the north or west). Ours are all under the objects.
 - A ghost's colour, in display values, is the game's ghost tint (147, 168, 255) times `LIFT + GAIN * s`, with `s` halfway between the picture's grey luminance and its own colour (both in
   display values), LIFT (-0.02, 0.26, 0.26), GAIN (0.55, 1.17, 1.11).
 - Blending **all** entity sprites in display values, with the tint multiplied as written, scores better on nearly every harness scene: mean difference, before -> trial: entities 7.66 -> 7.50, belts 5.40 -> 4.99
@@ -182,28 +181,47 @@ HS4 draws the cover, but our ghosts hide it. Measured 2026-12-24 with the same g
 
 **Goal:** that, in the client. The trial is `/tmp/claude-1000/s/766660735125/scratchpad/display-ghosts.diff` (rough: it hard-codes the ghost colours and leaves dead code).
 
-**Files:** `client/crates/render/src/sprite.wgsl`, `sprite_pass.rs`, `lib.rs`; `client/crates/app/src/graphics.rs`, `game.rs`, `joints.rs`; `client/crates/assets/src/building.rs`.
+**Files:** `client/crates/render/src/sprite.wgsl`, `sprite_pass.rs`, `lib.rs`, `ghost.wgsl`; `client/crates/app/src/graphics.rs`, `game.rs`, `joints.rs`, `particles.rs`; `client/crates/assets/src/building.rs`.
 
 **Steps:**
 1. `sprite.wgsl`, `sprite_pass.rs`: `fs_sprite` gives display values: `a = texel.a * tint.a`, colour `srgb_encode(texel.rgb) * tint.rgb * a` (not clamped: smoke and the too-far tint have factors over 1), alpha `a`, or 0 for
    an additive sprite. Its pipeline targets `format.remove_srgb_suffix()`. The chunks' terrain keeps today's shading and format: a second entry point `fs_terrain` (today's `fs_sprite` body) and `terrain_pipeline`, used by
    `draw_chunks` only.
 2. `render/src/lib.rs`, `encode`: the passes "ground sprites" and "sprites" draw through `raw`. The boxes get a pass of their own on `target`, right after "sprites".
-3. Placed ghosts are ordinary sprites of the frame with one flag. `SPRITE_GHOST_UNDER` becomes `SPRITE_GHOST_PLACED` (same bit), set **without** `SPRITE_GHOST`. In `fs_sprite`, a sprite with it gets the ghost colour above,
-   with `tint.rgb` as the ghost tint, clamped to 0..1, and alpha `texel.a * tint.a`. The constants go in the shader with a comment on how they were measured.
+3. Placed ghosts are ordinary sprites of the frame with one flag. `SPRITE_GHOST_UNDER` becomes `SPRITE_GHOST_PLACED` (same bit), set **without** `SPRITE_GHOST`. In `fs_sprite`, before the ordinary path:
+   ```
+   if ((in.flags & FLAG_GHOST_PLACED) != 0u) {
+       let d = srgb_encode(texel.rgb);
+       let s = mix(vec3<f32>(dot(d, vec3<f32>(0.2126, 0.7152, 0.0722))), d, 0.5);
+       let c = clamp(in.tint.rgb * (PLACED_GHOST_LIFT + PLACED_GHOST_GAIN * s), vec3<f32>(0.0), vec3<f32>(1.0));
+       let a = texel.a * in.tint.a;
+       return vec4<f32>(c * a, a);
+   }
+   ```
+   with `const FLAG_GHOST_PLACED: u32 = 32u;`, `PLACED_GHOST_LIFT = vec3<f32>(-0.02, 0.26, 0.26)`, `PLACED_GHOST_GAIN = vec3<f32>(0.55, 1.17, 1.11)`, and a comment on how they were measured.
 4. `building.rs`, `tints`: `ghost`'s alpha is `ghost_shimmer_settings.tint`'s fourth value (default 0.629) instead of 1. Held ghost previews don't use the alpha (`fs_ghost`), so they stay as they are.
-5. `graphics.rs`, `ghost_placed`: a placed ghost keeps the pass and layer its sprites have (no `PLACED_GHOST_PASS`); only the flag is set. Remove what is then unused: `PLACED_GHOST_PASS`, `under_ghost` and its special key (HS4 step 4),
-   `before_ghosts` and its pass (HS4 step 5), the placed run of `ghost_runs` (it returns the previews' run only) and the "placed ghosts" layer. Held previews keep their pass over everything.
-6. `game.rs`, `cover_ends`: return an empty list at once when no ghost has a connection in view (`Joints::has_ghost_ends`), before anything is collected, and look up the prototype's kind only then.
+   `PreviewTints::default().ghost` has alpha 0.629 too, and the field's and `tints`' doc comments no longer say opaque. Read the fourth value as the raw number at index 3 (the dump has
+   `[0.225995, 0.412745, 0.465686, 0.629]`), not through `colour`.
+5. `graphics.rs`, `ghost_placed`: a placed ghost keeps the pass and layer its sprites have (no `PLACED_GHOST_PASS`); only the flag is set. Remove what is then unused: `PLACED_GHOST_PASS`, HS4 step 4's `PLACED_GHOST_PASS` key,
+   `before_ghosts` and its pass (HS4 step 5), and the "placed ghosts" layer. Held previews keep their pass over everything.
+   - `ghost_runs` becomes `fn ghost_runs(sprites: &[SpriteInstance], lights: u32) -> (u32, u32)`: the run with `SPRITE_GHOST` before `lights`, `(lights, lights)` when there is none. In `encode`, `first`
+     becomes `over.0`, and the "sprites" range is `shadows.max(areas.map_or(0, |a| a.1))..display.map_or(over.0, |d| d.0)`.
+   - `under_ghost` stays: in the drawing, `let row = if under_ghost && !ground { row - 1 } else { row };`, and every cover takes the ordinary key `(pass(shadow), layer.render_layer.unwrap_or(render_layer), row,
+     e.x, k)`, so a machine's cover to a ghost on the south or east sorts just before that ghost's row.
+   - A placed ghost's sprites take column `key.3 - 1` in `ghost_placed`, so on a real entity's spot the whole ghost sorts before it on each layer, instead of interleaving by the last key part.
+6. `joints.rs`: `pub fn has_ghost_ends(&self) -> bool { !self.ghost_ends.is_empty() }`. `game.rs`, the real-entity loop: `let ghost_ends = if joints.has_ghost_ends() { let kind = ...; cover_ends(e, kind, joints) } else
+   { Vec::new() };`, with `kind` looked up as now. `cover_ends` itself is unchanged.
 7. Update the doc comments that say ghosts go under the objects, are laid over once, or that sprites blend in linear light (`draw`, the flags, `encode`, `ghost.wgsl`, `ghost_placed`).
+8. `particles.rs`: `FOOTPRINT_STRENGTH` becomes 1.0 (2.0 was set by eye for blending in linear light); its comment says the picture is drawn as it is now that sprites blend in display values.
 
 **Out of scope:** the held ghost preview's look, the ghosts' animated smear, their fainter shadows; terrain blending; the bridge.
 
 **Tests:**
-- `graphics.rs`: a placed ghost's sprites have the same pass, layer and row as the real entity's, the `SPRITE_GHOST_PLACED` flag, not `SPRITE_GHOST`, and no shadows; sorted, a ghost chest comes before a real chest one
-  tile south of it and after one a tile north; HS4's test: the cover to a ghost on the south sorts before that ghost's sprites, and with the pipe turned so that it leads north, after them.
-- `building.rs`: the alpha is read from `ghost_shimmer_settings`; without it, 0.629.
+- `graphics.rs`: a placed ghost's sprites have the same pass, layer and row as the real entity's, the `SPRITE_GHOST_PLACED` flag, not `SPRITE_GHOST`, and no shadows; sorted, a ghost `fluid_placed("pump", Fluid::None, ..)` comes before a real one a tile south of it, after one a tile north, and before one on its own spot (on the same layer).
+  HS4's test, with the ghost `stub` one tile further the way the connection leads (`y: 4 * 256 + 128`): the real cover sorts before all that ghost's sprites. With the real one at `dir16: 8`, `joined` and
+  `ghost_ends` `[[0, -256]]` and the ghost at `y: 2 * 256 + 128`, the cover sorts after them.
+- `building.rs`: the alpha is read from `ghost_shimmer_settings`; without it, 0.629. `the_default_tints_are_the_games` and the dump test expect 0.629.
 - `render`: the shader still validates; `ghost_runs` finds the previews' run.
-- Tests about the placed ghosts' pass that no longer hold are changed to the new rule, not deleted.
+- Tests about the placed ghosts' pass that no longer hold are changed to the new rule, not deleted (except `before_ghosts`'s test, which goes with the function).
 
 **Acceptance:** as HS1 to HS3. A tester then repeats the ghost captures, the harness and the automatic play tests.
