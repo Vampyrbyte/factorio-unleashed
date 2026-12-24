@@ -1491,9 +1491,11 @@ end
 
 -- The map grows while a scene is set up and played, and new chunks come with nests of their own: once a scene
 -- has been calmed they lose them too, else a "fight" case is attacked from there.
+-- Only what the map makes itself (worms are of type "turret"): the event may come after a setup has placed its targets.
 script.on_event(defines.events.on_chunk_generated, function(event)
   if storage.calmed then
-    for _, e in pairs(event.surface.find_entities_filtered { force = "enemy", area = event.area }) do
+    for _, e in pairs(event.surface.find_entities_filtered {
+      force = "enemy", area = event.area, type = { "unit", "unit-spawner", "turret" } }) do
       e.destroy()
     end
   end
