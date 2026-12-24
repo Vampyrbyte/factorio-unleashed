@@ -129,9 +129,9 @@ pub struct Game {
     hand_log_tick: u64,
     /// The belt simulation's items in view, rebuilt each frame (see `scene`).
     item_scratch: Vec<crate::belt_sim::DrawnItem>,
-    /// Machine smoke, simulated from the working machines' emitters (see `smoke`).
+    /// Machine smoke, simulated from the machines' emitters (see `smoke`).
     smoke: Smoke,
-    /// The smoke emitters of this frame's working machines (rebuilt each frame).
+    /// The smoke emitters of this frame's machines, on or idle (rebuilt each frame).
     emitters: Vec<Emitter>,
     /// The puffs to draw this frame (rebuilt each frame).
     puff_scratch: Vec<DrawnPuff>,
