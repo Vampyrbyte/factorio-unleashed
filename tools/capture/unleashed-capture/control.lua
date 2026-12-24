@@ -29,6 +29,7 @@
 -- connections the game reports for each.
 -- "joined-shapes" walls, gates, heat pipes and pipes joined in every way, some ghosts; the reply's `ends` has the
 -- neighbours the game gives each.
+-- "cliffs" every cliff piece, eight of each; the reply's `ends` has their orientations and positions.
 -- "open-gates" gates held open between walls, and the same closed.
 -- "preview" belts for held-item previews: a lone north belt, two north belts side by side, another lone north belt, an east belt, and north ghost belts (lone and a pair).
 -- "splitters" three splitters fed and emptied by loaders on infinity chests: an output priority, a
@@ -1141,6 +1142,48 @@ local function joined_shapes_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = #made, failed = failed, ends = ends }
 end
 
+local CLIFF_WAYS = {
+  "north-to-south", "west-to-east", "east-to-west", "south-to-north", "west-to-north", "north-to-east",
+  "east-to-south", "south-to-west", "west-to-south", "north-to-west", "east-to-north", "south-to-east",
+  "west-to-none", "none-to-east", "east-to-none", "none-to-west", "north-to-none", "none-to-south",
+  "south-to-none", "none-to-north",
+}
+
+-- Every cliff piece on its own, on grass: eight of each in a row, 8 tiles apart, in two blocks of ten rows. The
+-- reply's `ends` lists each with its orientation (`way`).
+local function cliffs_scene(msg, surface)
+  local cx, cy = 4 * math.floor((tonumber(msg.x) or 0) / 4), 4 * math.floor((tonumber(msg.y) or 0) / 4)
+  local area = { { cx - 4, cy - 4 }, { cx + 132, cy + 84 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.valid and e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 4, cy + 83 do
+    for x = cx - 4, cx + 131 do
+      tiles[#tiles + 1] = { name = "grass-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  local placed, failed, ends = 0, {}, {}
+  for i, way in ipairs(CLIFF_WAYS) do
+    local block, row = math.floor((i - 1) / 10), (i - 1) % 10
+    for col = 0, 7 do
+      local e = surface.create_entity {
+        name = "cliff", position = { cx + 64 * block + 8 * col + 2, cy + 8 * row + 2.5 }, cliff_orientation = way,
+      }
+      if e then
+        placed = placed + 1
+        ends[#ends + 1] = { name = "cliff", x = e.position.x, y = e.position.y, way = e.cliff_orientation,
+          variation = select(2, pcall(function() return e.graphics_variation end)) }
+      else
+        failed[#failed + 1] = way
+      end
+    end
+  end
+  return { t = "scene_done", id = msg.id, placed = placed, failed = failed, ends = ends }
+end
+
 -- Gates held open, on grass: one across and one down, each between two walls, and the same two closed 7 tiles further
 -- east. The game opens them within 15 ticks.
 local function open_gates_scene(msg, surface)
@@ -1577,6 +1620,9 @@ local function scene(msg)
   end
   if msg.name == "joined-shapes" then
     return joined_shapes_scene(msg, surface)
+  end
+  if msg.name == "cliffs" then
+    return cliffs_scene(msg, surface)
   end
   if msg.name == "open-gates" then
     return open_gates_scene(msg, surface)
