@@ -306,6 +306,40 @@ impl Smoke {
         }
     }
 
+    /// Adds one puff of smoke `name` at `pos` (tiles), `height` tiles up, born at `tick` with no emitter. It
+    /// drifts with the wind when its look says so, and is drawn and fades as the others are. `seed` gives its
+    /// random numbers and `start_frame` the frame it starts at. Nothing for an unknown smoke.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
+    pub fn puff(
+        &mut self,
+        name: &Arc<str>,
+        pos: [f64; 2],
+        height: f64,
+        start_frame: f64,
+        tick: u64,
+        seed: u64,
+        looks: &HashMap<String, SmokeLook>,
+    ) {
+        let Some(look) = looks.get(&**name) else { return };
+        let r = |i: u64| random(seed, tick, i);
+        let duration = ((look.duration as f64) * (1.0 - LIFE_SPREAD * r(7))).round().max(1.0) as u32;
+        self.puffs.push(Puff {
+            smoke: name.clone(),
+            source: u64::MAX,
+            born: tick,
+            share: r(8),
+            show: r(9),
+            at: pos,
+            height,
+            vz: 0.0,
+            vel: if look.affected_by_wind { self.wind } else { [0.0; 2] },
+            slowdown: 1.0,
+            duration,
+            frame0: start_frame,
+        });
+    }
+
     /// How many puffs are alive.
     #[cfg(test)]
     pub fn len(&self) -> usize {
@@ -1278,5 +1312,23 @@ mod rate_tests {
         let up = -out[0].pos[1];
         // 0.08 / (1 - 0.965) = 2.29 tiles.
         assert!((2.1..=2.4).contains(&up), "height {up} tiles");
+    }
+
+    #[test]
+    fn a_puff_without_an_emitter_is_drawn_where_it_is_made() {
+        let looks = HashMap::from([("s".to_string(), look(600))]);
+        let name: Arc<str> = Arc::from("s");
+        let mut smoke = Smoke::default();
+        smoke.advance_to(10, &[], &looks);
+        smoke.puff(&name, [3.0, 4.0], 1.5, 0.0, 10, 7, &looks);
+        assert_eq!(smoke.len(), 1);
+        let mut out = Vec::new();
+        smoke.puffs(0.0, &looks, &mut out);
+        assert_eq!(out.len(), 1);
+        // At its height: the picture is drawn `height` tiles above the ground spot.
+        assert!((out[0].pos[0] - 3.0).abs() < 1e-9 && (out[0].pos[1] - (4.0 - 1.5)).abs() < 1e-9, "{:?}", out[0].pos);
+        // An unknown smoke makes nothing.
+        smoke.puff(&Arc::from("unknown"), [0.0; 2], 0.0, 0.0, 10, 7, &looks);
+        assert_eq!(smoke.len(), 1);
     }
 }

@@ -1,0 +1,796 @@
+//! Shooting's effects: the explosions of a shot's flash and hit, projectiles in flight with their trails and
+//! the explosions where they end, and the shell casings a gun throws. Pure logic: `Game` hands over the
+//! messages (`shot`, `flying`) and the clock (`advance_to`), and the scene draws what `drawn` gives.
+//! Randomness is seeded by unit or id, tick and index, so the same input gives the same effects.
+//!
+//! Explosions the game reports are played too, unless the client played one like them just before (see
+//! `Effects::flying`): then the client's own is the one shown.
+
+// Wired into the scene in a later step; until then nothing calls it outside the tests.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::f64::consts::TAU;
+use std::sync::Arc;
+
+use unleashed_assets::{EffectSpawn, GraphicsDb, ParticleSpawn, ShellSpawn};
+use unleashed_protocol::{Flying, Shot};
+use unleashed_world::motion::{Sample, Track};
+
+use crate::movers::aim_orientation;
+use crate::particles::{Particles, SpawnAt, particle_seed};
+use crate::smoke::{Smoke, random};
+
+/// Most explosions playing at once: a new one past this takes the place of the oldest.
+pub const MAX_EXPLOSIONS: usize = 512;
+/// Ticks after its message that a projectile's end plays, while it is live.
+const END_DELAY: u64 = 2;
+/// A reported explosion is left out when the client played one of its name this close (tiles) this
+/// recently (ticks).
+const SAME_TILES: f64 = 1.5;
+const SAME_TICKS: u64 = 20;
+/// Most ticks of trail one `advance_to` makes up (further back is skipped).
+const MAX_TRAIL_CATCH_UP: u64 = 120;
+/// The y of a muzzle, shell and round's start is scaled by this (the game's measured 0.7071).
+const SQUASH: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+/// An explosion playing: which variation, where, and when it started (game ticks).
+#[derive(Clone, Debug, PartialEq)]
+struct Playing {
+    name: Arc<str>,
+    variation: usize,
+    pos: [f64; 2],
+    height: f64,
+    turns: f64,
+    scale: f64,
+    start: f64,
+    length: f64,
+}
+
+/// An explosion to draw this frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnExplosion {
+    /// The explosion's prototype name.
+    pub name: Arc<str>,
+    /// Which of its variations to draw.
+    pub variation: usize,
+    /// Ground position (tiles); drawn `height` tiles up.
+    pub pos: [f64; 2],
+    pub height: f64,
+    /// Turns (0 north, clockwise) for an explosion that rotates; 0 otherwise.
+    pub turns: f64,
+    pub scale: f64,
+    /// Ticks since it started. Negative before it starts: then it shows its first frame.
+    pub age: f64,
+}
+
+/// A projectile to draw this frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnProjectile {
+    /// The projectile's prototype name.
+    pub name: Arc<str>,
+    /// Ground position (tiles).
+    pub pos: [f64; 2],
+    /// Turns (0 north, clockwise) along its movement; 0 for one that doesn't rotate.
+    pub turns: f64,
+    /// Its animation time (ticks).
+    pub ticks: f64,
+}
+
+/// A projectile in flight: its id, prototype name, positions over time, and how far its trail is made.
+struct Flight {
+    id: u64,
+    name: Arc<str>,
+    track: Track,
+    /// Positions received. One alone isn't drawn while live: its direction isn't known yet.
+    samples: u32,
+    /// The tick the trail has been made up to.
+    trail_at: u64,
+}
+
+/// What a pending start is: a projectile's end effects, or a reported explosion.
+enum Due {
+    Ends(Arc<str>),
+    Report(Arc<str>),
+}
+
+/// Effects that start at `due` (a tick), at `at`.
+struct Pending {
+    due: u64,
+    at: [f64; 2],
+    turns: f64,
+    seed: u64,
+    what: Due,
+}
+
+/// An explosion the client played, remembered so that the game's report of it isn't played again.
+#[derive(Clone, Debug)]
+struct Played {
+    name: Arc<str>,
+    pos: [f64; 2],
+    tick: u64,
+}
+
+/// Where a burst of explosions starts: the place, the turns (for rotating explosions), when they start,
+/// and the seed of their random picks.
+#[derive(Clone, Copy)]
+struct Burst {
+    at: [f64; 2],
+    turns: f64,
+    start: f64,
+    tick: u64,
+    seed: u64,
+    /// Whether the client's own plays of these are remembered (see `Played`).
+    remember: bool,
+}
+
+/// The effects of shooting that are playing: explosions, projectiles in flight and what they leave.
+#[derive(Default)]
+pub struct Effects {
+    explosions: Vec<Playing>,
+    /// By projectile id (ordered, so that the same input draws the same way).
+    flights: BTreeMap<u64, Flight>,
+    /// Starts that are not due yet, in the order they were made.
+    pending: Vec<Pending>,
+    played: Vec<Played>,
+    /// Whether the last `flying` was live (projectiles are drawn only while live with two positions).
+    live: bool,
+}
+
+impl Effects {
+    /// Plays a round a character fired. `from`: where the character is (None: unknown, so only the target's
+    /// effects play). `tick`: when the effects start (the game tick, or the clock while live).
+    pub fn shot(
+        &mut self,
+        shot: &Shot,
+        from: Option<[f64; 2]>,
+        tick: f64,
+        db: &GraphicsDb,
+        particles: &mut Particles,
+        smoke: &mut Smoke,
+    ) {
+        let tick_u = tick.max(0.0) as u64;
+        let seed = particle_seed(shot.unit, tick_u, 0);
+        let target = [shot.x as f64 / 256.0, shot.y as f64 / 256.0];
+        let aim = from.and_then(|f| aim_orientation(f, target));
+        let gun = db.guns.get(&shot.gun);
+        let ammo = db.ammo.get(&shot.ammo);
+        if let (Some(f), Some(a), Some(g)) = (from, aim, gun) {
+            let (sin, cos) = (a * TAU).sin_cos();
+            // The round starts `distance` along the aim, from the gun's centre.
+            let muzzle = [
+                f[0] + g.centre[0] as f64 + g.distance as f64 * sin,
+                f[1] + g.centre[1] as f64 - g.distance as f64 * cos * SQUASH,
+            ];
+            if let Some(ammo) = ammo {
+                let burst = Burst { at: muzzle, turns: a, start: tick, tick: tick_u, seed, remember: true };
+                self.play(&ammo.source, burst, db, smoke);
+            }
+            if let Some(shell) = &g.shell {
+                throw_shell(shell, f, a, tick_u, seed, db, particles);
+            }
+        }
+        if let Some(ammo) = ammo {
+            let seed = particle_seed(shot.unit, tick_u, 1);
+            let burst =
+                Burst { at: target, turns: aim.unwrap_or(0.0), start: tick, tick: tick_u, seed, remember: true };
+            self.play(&ammo.target, burst, db, smoke);
+        }
+    }
+
+    /// The projectiles and explosions the bridge sent (`pj`), at `tick`. `live`: the view shows the game now.
+    ///
+    /// Every projectile it lists is fed its place (streams are not, and projectiles that are in neither its
+    /// `projectiles` nor its `ended` lose their effects). A projectile that ended plays its end effects
+    /// (`END_DELAY` ticks after the message while live, else at once). The explosions the game reports play
+    /// unless the client played one of that name within `SAME_TILES` and `SAME_TICKS`.
+    pub fn flying(&mut self, f: &Flying, tick: u64, live: bool, db: &GraphicsDb) {
+        self.live = live;
+        let mut listed = Vec::new();
+        for rec in &f.projectiles {
+            if !db.projectiles.contains_key(&*rec.name) {
+                continue;
+            }
+            let flight = self.flights.entry(rec.id).or_insert_with(|| Flight {
+                id: rec.id,
+                name: Arc::from(rec.name.as_str()),
+                track: Track::default(),
+                samples: 0,
+                trail_at: tick,
+            });
+            let pos = [rec.x as f64 / 256.0, rec.y as f64 / 256.0];
+            flight.track.push(Sample { tick, pos, orientation: None });
+            flight.samples += 1;
+            listed.push(rec.id);
+        }
+        // Ended ones first: their end effects are remembered before the reports of the same message are looked at.
+        for &(id, x, y) in &f.ended {
+            let Some(flight) = self.flights.remove(&id) else { continue };
+            let at = [x as f64 / 256.0, y as f64 / 256.0];
+            let turns = flight.track.at(tick as f64).map_or(0.0, |p| p.orientation);
+            let due = if live { tick + END_DELAY } else { tick };
+            if let Some(look) = db.projectiles.get(&*flight.name) {
+                for spawn in &look.end {
+                    self.played.push(Played { name: spawn.explosion.clone(), pos: at, tick: due });
+                }
+            }
+            self.pending.push(Pending {
+                due,
+                at,
+                turns,
+                seed: particle_seed(id, due, 0),
+                what: Due::Ends(flight.name),
+            });
+        }
+        self.flights.retain(|id, _| listed.contains(id));
+        for (name, x, y) in &f.explosions {
+            if !db.explosions.contains_key(name.as_str()) {
+                continue;
+            }
+            let at = [*x as f64 / 256.0, *y as f64 / 256.0];
+            if self.take_played(name, at, tick) {
+                continue;
+            }
+            let seed = particle_seed(*x as u64, tick, *y as u64);
+            let what = Due::Report(Arc::from(name.as_str()));
+            self.pending.push(Pending { due: tick, at, turns: 0.0, seed, what });
+        }
+    }
+
+    /// Plays what is due by `tick`, moves the trails on, and ends the explosions that are over. The smoke
+    /// of the explosions and trails goes to `smoke`.
+    pub fn advance_to(&mut self, tick: u64, db: &GraphicsDb, smoke: &mut Smoke) {
+        for flight in self.flights.values_mut() {
+            let Some(look) = db.projectiles.get(&*flight.name) else { continue };
+            let from = flight.trail_at.max(tick.saturating_sub(MAX_TRAIL_CATCH_UP));
+            for n in from + 1..=tick {
+                let Some(pose) = flight.track.at(n as f64) else { continue };
+                for (i, trail) in look.smoke.iter().enumerate() {
+                    // Puffs a tick at `frequency`: the whole ones between this tick and the last.
+                    let f = trail.frequency as f64;
+                    let r = random(flight.id, i as u64, 0);
+                    let count = ((f * n as f64 + r).floor() - (f * (n - 1) as f64 + r).floor()).max(0.0) as u64;
+                    for k in 0..count {
+                        let seed = particle_seed(flight.id, n, i as u64 * 16 + k);
+                        let jitter = |j: u64, d: f32| (2.0 * random(seed, j, 1) - 1.0) * d as f64;
+                        let local = [
+                            trail.position[0] as f64 + jitter(0, trail.deviation[0]),
+                            trail.position[1] as f64 + jitter(1, trail.deviation[1]),
+                        ];
+                        let turned = crate::particles::turned(local, pose.orientation);
+                        let place = [pose.pos[0] + turned[0], pose.pos[1] + turned[1]];
+                        let frame = trail.starting_frame as f64 + jitter(2, trail.starting_frame_deviation);
+                        smoke.puff(&trail.name, place, look.height as f64, frame, n, seed, &db.smokes);
+                    }
+                }
+            }
+            flight.trail_at = flight.trail_at.max(tick);
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let (due, later): (Vec<Pending>, Vec<Pending>) = pending.into_iter().partition(|p| p.due <= tick);
+        self.pending = later;
+        for p in due {
+            let burst =
+                Burst { at: p.at, turns: p.turns, start: p.due as f64, tick: p.due, seed: p.seed, remember: false };
+            match p.what {
+                Due::Ends(name) => {
+                    if let Some(look) = db.projectiles.get(&*name) {
+                        self.play(&look.end, burst, db, smoke);
+                    }
+                }
+                Due::Report(name) => {
+                    let spawn = EffectSpawn { explosion: name, offsets: vec![], deviation: [[0.0; 2]; 2] };
+                    self.play(std::slice::from_ref(&spawn), burst, db, smoke);
+                }
+            }
+        }
+        self.explosions.retain(|e| e.start + e.length > tick as f64);
+        self.played.retain(|p| p.tick + SAME_TICKS >= tick);
+    }
+
+    /// What to draw: the explosions playing at `ticks` (their animation clock), and the projectiles in flight
+    /// at `projectile_time`. Appended to the two lists.
+    pub fn drawn(
+        &self,
+        ticks: f64,
+        projectile_time: f64,
+        db: &GraphicsDb,
+        explosions: &mut Vec<DrawnExplosion>,
+        projectiles: &mut Vec<DrawnProjectile>,
+    ) {
+        for e in &self.explosions {
+            let age = ticks - e.start;
+            if age >= e.length {
+                continue;
+            }
+            explosions.push(DrawnExplosion {
+                name: e.name.clone(),
+                variation: e.variation,
+                pos: e.pos,
+                height: e.height,
+                turns: e.turns,
+                scale: e.scale,
+                age,
+            });
+        }
+        for flight in self.flights.values() {
+            if self.live && flight.samples < 2 {
+                continue;
+            }
+            let Some(look) = db.projectiles.get(&*flight.name) else { continue };
+            let Some(pose) = flight.track.at(projectile_time) else { continue };
+            let turns = if look.rotatable { pose.orientation } else { 0.0 };
+            projectiles.push(DrawnProjectile {
+                name: flight.name.clone(),
+                pos: pose.pos,
+                turns,
+                ticks: projectile_time,
+            });
+        }
+    }
+
+    /// Forgets everything playing (a new session or surface).
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// How many explosions are playing.
+    #[cfg(test)]
+    fn explosion_count(&self) -> usize {
+        self.explosions.len()
+    }
+
+    /// Starts the explosions of `spawns` at `burst`: each spawn's explosion (with a variation, a place and a
+    /// scale picked at random from the burst's seed and the spawn's index), and its smoke.
+    fn play(&mut self, spawns: &[EffectSpawn], burst: Burst, db: &GraphicsDb, smoke: &mut Smoke) {
+        for (i, spawn) in spawns.iter().enumerate() {
+            let Some(look) = db.explosions.get(&*spawn.explosion) else { continue };
+            let n = look.variations.len();
+            if n == 0 {
+                continue;
+            }
+            let r = |k: u64| random(burst.seed, i as u64, k);
+            let pick = |k: u64, len: usize| ((r(k) * len as f64) as usize).min(len - 1);
+            let offset = match spawn.offsets.len() {
+                0 => [0.0; 2],
+                len => {
+                    let o = spawn.offsets[pick(0, len)];
+                    [o[0] as f64, o[1] as f64]
+                }
+            };
+            let [[left, top], [right, bottom]] = spawn.deviation;
+            let pos = [
+                burst.at[0] + offset[0] + left as f64 + r(1) * (right - left) as f64,
+                burst.at[1] + offset[1] + top as f64 + r(2) * (bottom - top) as f64,
+            ];
+            let variation = pick(3, n);
+            let scale = look.scale as f64 + look.scale_deviation as f64 * (2.0 * r(4) - 1.0);
+            let height = look.height as f64;
+            if burst.remember {
+                self.played.push(Played { name: spawn.explosion.clone(), pos, tick: burst.tick });
+            }
+            if let Some(name) = &look.smoke {
+                for k in 0..look.smoke_count as u64 {
+                    let seed = particle_seed(burst.seed, i as u64, k);
+                    smoke.puff(name, pos, height, 0.0, burst.tick, seed, &db.smokes);
+                }
+            }
+            if self.explosions.len() >= MAX_EXPLOSIONS {
+                self.explosions.remove(0);
+            }
+            self.explosions.push(Playing {
+                name: spawn.explosion.clone(),
+                variation,
+                pos,
+                height,
+                turns: if look.rotate { burst.turns } else { 0.0 },
+                scale,
+                start: burst.start,
+                length: look.length(variation),
+            });
+        }
+    }
+
+    /// Takes the client's remembered play that the report of `name` at `pos` (tiles) and `tick` is of: true when
+    /// there was one (it is used up), false when the report is new.
+    fn take_played(&mut self, name: &str, pos: [f64; 2], tick: u64) -> bool {
+        let found = self.played.iter().position(|p| {
+            &*p.name == name
+                && (p.pos[0] - pos[0]).hypot(p.pos[1] - pos[1]) <= SAME_TILES
+                && p.tick.abs_diff(tick) <= SAME_TICKS
+        });
+        match found {
+            Some(i) => {
+                self.played.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Throws a gun's shell casing: it starts from the character (`from`) with the shell's centre and creation
+/// distance along the aim, and flies at the aim plus its direction, at its speed (both varied at random).
+fn throw_shell(
+    shell: &ShellSpawn,
+    from: [f64; 2],
+    aim: f64,
+    tick: u64,
+    seed: u64,
+    db: &GraphicsDb,
+    particles: &mut Particles,
+) {
+    let (sin, cos) = (aim * TAU).sin_cos();
+    let distance = shell.creation_distance as f64;
+    let origin =
+        [from[0] + shell.center[0] as f64 + distance * sin, from[1] + shell.center[1] as f64 - distance * cos * SQUASH];
+    let r = |k: u64| random(seed, 1, k);
+    let direction = aim + shell.direction as f64 + shell.direction_deviation as f64 * (2.0 * r(0) - 1.0);
+    let speed = shell.speed as f64 + shell.speed_deviation as f64 * (2.0 * r(1) - 1.0);
+    let (sin_d, cos_d) = (direction * TAU).sin_cos();
+    particles.advance_to(tick, &db.particles);
+    let spawn = shell_spawn(shell);
+    let at = SpawnAt {
+        spawn: &spawn,
+        origin,
+        orientation: 0.0,
+        velocity: [speed * sin_d, -speed * cos_d],
+        tile_tints: None,
+        fixed: None,
+        seed,
+    };
+    particles.spawn(at, &db.particles);
+}
+
+/// The particle effect of a shell casing: one particle, its start and speed from the shell.
+fn shell_spawn(shell: &ShellSpawn) -> ParticleSpawn {
+    ParticleSpawn {
+        particle: shell.name.clone(),
+        repeat_count: 1,
+        repeat_count_deviation: 0,
+        probability: 1.0,
+        initial_height: shell.height,
+        initial_height_deviation: shell.height_deviation,
+        initial_vertical_speed: shell.vertical_speed,
+        initial_vertical_speed_deviation: shell.vertical_speed_deviation,
+        speed_from_center: 0.0,
+        speed_from_center_deviation: 0.0,
+        frame_speed: shell.starting_frame_speed,
+        frame_speed_deviation: shell.starting_frame_speed_deviation,
+        movement_multiplier: 1.0,
+        offsets: vec![],
+        offset_deviation: [[0.0; 2]; 2],
+        rotate_offsets: false,
+        tint: [1.0; 4],
+        tile_tint: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use unleashed_assets::{AmmoLook, ExplosionLook, GunLook, ParticleLook, ProjectileLook, SmokeLook, TrailSmoke};
+    use unleashed_protocol::FlyingRec;
+
+    use super::*;
+
+    fn explosion(name: &str) -> ExplosionLook {
+        ExplosionLook::from_prototype(&json!({"type": "explosion", "name": name, "animations": {
+            "filename": "x.png", "width": 4, "height": 4, "frame_count": 4, "animation_speed": 1.0}}))
+        .expect("explosion")
+    }
+
+    fn spawn(name: &str, offset: [f32; 2]) -> EffectSpawn {
+        EffectSpawn { explosion: name.into(), offsets: vec![offset], deviation: [[0.0; 2]; 2] }
+    }
+
+    /// A small database: a submachine gun and a rocket launcher, their magazine and rocket, and the rocket.
+    fn db() -> GraphicsDb {
+        let mut db = GraphicsDb::default();
+        for name in ["explosion-gunshot", "explosion-hit", "explosion"] {
+            db.explosions.insert(name.to_string(), explosion(name));
+        }
+        db.guns.insert("submachine-gun".into(), GunLook { centre: [0.0; 2], distance: 1.125, shell: None });
+        db.guns.insert("rocket-launcher".into(), GunLook { centre: [-0.17, 0.0], distance: 0.6, shell: None });
+        db.ammo.insert(
+            "firearm-magazine".into(),
+            AmmoLook {
+                source: vec![spawn("explosion-gunshot", [0.0; 2])],
+                target: vec![spawn("explosion-hit", [0.0, 1.0])],
+            },
+        );
+        db.ammo.insert("rocket".into(), AmmoLook { source: vec![spawn("explosion-hit", [0.0; 2])], target: vec![] });
+        db.projectiles.insert(
+            "rocket".into(),
+            ProjectileLook {
+                layers: vec![],
+                shadow: vec![],
+                height: 1.0,
+                rotatable: true,
+                smoke: vec![],
+                end: vec![spawn("explosion", [0.0; 2])],
+            },
+        );
+        db
+    }
+
+    fn shot(gun: &str, ammo: &str, target: [f64; 2]) -> Shot {
+        Shot {
+            unit: 1,
+            gun: gun.into(),
+            ammo: ammo.into(),
+            x: (target[0] * 256.0).round() as i32,
+            y: (target[1] * 256.0).round() as i32,
+        }
+    }
+
+    /// Everything drawn at `ticks` (explosions and projectiles).
+    fn drawn_at(effects: &Effects, db: &GraphicsDb, ticks: f64) -> (Vec<DrawnExplosion>, Vec<DrawnProjectile>) {
+        let (mut ex, mut pr) = (Vec::new(), Vec::new());
+        effects.drawn(ticks, ticks, db, &mut ex, &mut pr);
+        (ex, pr)
+    }
+
+    fn named(list: &[DrawnExplosion], name: &str) -> usize {
+        list.iter().filter(|e| &*e.name == name).count()
+    }
+
+    /// Where the first explosion named `name` is, after a shot from the origin at `target`.
+    fn muzzle(gun: &str, ammo: &str, target: [f64; 2], name: &str) -> [f64; 2] {
+        let db = db();
+        let mut effects = Effects::default();
+        effects.shot(
+            &shot(gun, ammo, target),
+            Some([0.0; 2]),
+            0.0,
+            &db,
+            &mut Particles::default(),
+            &mut Smoke::default(),
+        );
+        let (ex, _) = drawn_at(&effects, &db, 0.0);
+        ex.iter().find(|e| &*e.name == name).expect("the flash").pos
+    }
+
+    #[test]
+    fn muzzles_are_where_the_game_puts_them() {
+        // Measured in the game: submachine gun east (1.125, 0), north (0, -0.79) and south-east (0.79, 0.56);
+        // rocket launcher north (-0.17, -0.42).
+        let within = |got: [f64; 2], want: [f64; 2]| (got[0] - want[0]).abs() < 0.01 && (got[1] - want[1]).abs() < 0.01;
+        let east = muzzle("submachine-gun", "firearm-magazine", [10.0, 0.0], "explosion-gunshot");
+        assert!(within(east, [1.125, 0.0]), "east: {east:?}");
+        let north = muzzle("submachine-gun", "firearm-magazine", [0.0, -10.0], "explosion-gunshot");
+        assert!(within(north, [0.0, -0.79]), "north: {north:?}");
+        let south_east = muzzle("submachine-gun", "firearm-magazine", [7.0710678, 7.0710678], "explosion-gunshot");
+        assert!(within(south_east, [0.79, 0.56]), "south-east: {south_east:?}");
+        let launcher = muzzle("rocket-launcher", "rocket", [0.0, -10.0], "explosion-hit");
+        assert!(within(launcher, [-0.17, -0.42]), "rocket launcher north: {launcher:?}");
+    }
+
+    #[test]
+    fn a_shot_plays_one_flash_and_one_hit_and_they_end() {
+        let db = db();
+        let mut effects = Effects::default();
+        let mut smoke = Smoke::default();
+        let mut particles = Particles::default();
+        effects.shot(
+            &shot("submachine-gun", "firearm-magazine", [10.0, 0.0]),
+            Some([0.0; 2]),
+            100.0,
+            &db,
+            &mut particles,
+            &mut smoke,
+        );
+        let (now, _) = drawn_at(&effects, &db, 100.0);
+        assert_eq!((named(&now, "explosion-gunshot"), named(&now, "explosion-hit")), (1, 1));
+        let hit = now.iter().find(|e| &*e.name == "explosion-hit").expect("the hit");
+        assert_eq!(hit.pos, [10.0, 1.0], "the hit is one tile south of the target");
+        // Four frames at speed 1: four ticks, then gone.
+        let (later, _) = drawn_at(&effects, &db, 103.0);
+        assert_eq!(later.len(), 2);
+        effects.advance_to(104, &db, &mut smoke);
+        assert!(drawn_at(&effects, &db, 104.0).0.is_empty());
+        assert_eq!(effects.explosion_count(), 0);
+    }
+
+    #[test]
+    fn a_reported_flash_the_client_played_is_not_played_again() {
+        let db = db();
+        let mut effects = Effects::default();
+        let mut smoke = Smoke::default();
+        effects.shot(
+            &shot("submachine-gun", "firearm-magazine", [10.0, 0.0]),
+            Some([0.0; 2]),
+            100.0,
+            &db,
+            &mut Particles::default(),
+            &mut smoke,
+        );
+        // The game reports the flash where the client played it, a tick later: it is the same one.
+        let report = Flying { explosions: vec![("explosion-gunshot".into(), 288, 0)], ..Default::default() };
+        effects.flying(&report, 101, true, &db);
+        effects.advance_to(101, &db, &mut smoke);
+        assert_eq!(named(&drawn_at(&effects, &db, 101.0).0, "explosion-gunshot"), 1);
+        // Another report of it, with nothing of the client's to match, is played.
+        effects.flying(&report, 101, true, &db);
+        effects.advance_to(101, &db, &mut smoke);
+        assert_eq!(named(&drawn_at(&effects, &db, 101.0).0, "explosion-gunshot"), 2);
+    }
+
+    #[test]
+    fn a_rocket_plays_its_explosion_where_it_ends() {
+        let db = db();
+        let mut effects = Effects::default();
+        let mut smoke = Smoke::default();
+        let rocket = |x: i32| Flying {
+            projectiles: vec![FlyingRec { id: 5, name: "rocket".into(), x, y: 0 }],
+            ..Default::default()
+        };
+        effects.flying(&rocket(0), 10, true, &db);
+        effects.flying(&rocket(512), 11, true, &db);
+        // Two tiles on, it ends at 1024 (4 tiles): its end plays two ticks after the message.
+        let ended = Flying { ended: vec![(5, 1024, 0)], ..Default::default() };
+        effects.flying(&ended, 12, true, &db);
+        effects.advance_to(13, &db, &mut smoke);
+        assert_eq!(named(&drawn_at(&effects, &db, 13.0).0, "explosion"), 0);
+        effects.advance_to(14, &db, &mut smoke);
+        let (now, projectiles) = drawn_at(&effects, &db, 14.0);
+        assert_eq!(named(&now, "explosion"), 1);
+        assert!(projectiles.is_empty(), "the rocket is gone once it ended");
+        assert_eq!(now.iter().find(|e| &*e.name == "explosion").expect("end").pos, [4.0, 0.0]);
+    }
+
+    #[test]
+    fn a_projectile_alone_is_not_drawn_while_live() {
+        let db = db();
+        let mut effects = Effects::default();
+        let one =
+            Flying { projectiles: vec![FlyingRec { id: 7, name: "rocket".into(), x: 0, y: 0 }], ..Default::default() };
+        effects.flying(&one, 10, true, &db);
+        assert!(drawn_at(&effects, &db, 10.0).1.is_empty());
+        effects.flying(&one, 10, false, &db);
+        assert_eq!(drawn_at(&effects, &db, 10.0).1.len(), 1, "offscreen it is drawn");
+    }
+
+    #[test]
+    fn a_projectile_no_longer_listed_loses_its_effects_without_an_end() {
+        let db = db();
+        let mut effects = Effects::default();
+        let mut smoke = Smoke::default();
+        let rocket =
+            Flying { projectiles: vec![FlyingRec { id: 9, name: "rocket".into(), x: 0, y: 0 }], ..Default::default() };
+        effects.flying(&rocket, 10, false, &db);
+        effects.flying(&Flying::default(), 11, false, &db);
+        effects.advance_to(20, &db, &mut smoke);
+        assert!(drawn_at(&effects, &db, 20.0).1.is_empty());
+        assert_eq!(effects.explosion_count(), 0, "it left without a report of its end");
+    }
+
+    #[test]
+    fn trails_leave_smoke_at_the_frequency_while_the_projectile_flies() {
+        let mut db = db();
+        db.smokes.insert(
+            "smoke-fast".into(),
+            SmokeLook::from_prototype(
+                &json!({"animation": {"filename": "s.png", "width": 4, "height": 4}, "duration": 60}),
+            )
+            .expect("smoke"),
+        );
+        if let Some(look) = db.projectiles.get_mut("rocket") {
+            look.smoke = vec![TrailSmoke {
+                name: "smoke-fast".into(),
+                frequency: 1.0,
+                position: [0.0; 2],
+                deviation: [0.0; 2],
+                starting_frame: 0.0,
+                starting_frame_deviation: 0.0,
+            }];
+        }
+        let mut effects = Effects::default();
+        let mut smoke = Smoke::default();
+        let rocket = |x: i32| Flying {
+            projectiles: vec![FlyingRec { id: 5, name: "rocket".into(), x, y: 0 }],
+            ..Default::default()
+        };
+        effects.flying(&rocket(0), 10, true, &db);
+        effects.flying(&rocket(256), 11, true, &db);
+        // One puff a tick for the ticks after its start: 11 and 12.
+        effects.advance_to(12, &db, &mut smoke);
+        assert_eq!(smoke.len(), 2);
+    }
+
+    #[test]
+    fn a_gun_with_a_shell_throws_one_casing() {
+        let mut db = db();
+        db.guns.insert(
+            "submachine-gun".into(),
+            GunLook {
+                centre: [0.0; 2],
+                distance: 1.125,
+                shell: Some(ShellSpawn {
+                    name: "shell-particle".into(),
+                    center: [0.0, 0.1],
+                    creation_distance: -0.5,
+                    direction: 0.25,
+                    direction_deviation: 0.1,
+                    speed: 0.1,
+                    speed_deviation: 0.03,
+                    height: 1.0,
+                    height_deviation: 0.0,
+                    vertical_speed: 0.0,
+                    vertical_speed_deviation: 0.0,
+                    starting_frame_speed: 0.4,
+                    starting_frame_speed_deviation: 0.1,
+                }),
+            },
+        );
+        db.particles.insert(
+            "shell-particle".into(),
+            ParticleLook {
+                variations: vec![vec![]],
+                shadows: vec![],
+                life_time: 20,
+                fade_away: 4,
+                movement_modifier: 1.0,
+                ground_modifier: 0.8,
+                vertical_acceleration: -0.004,
+                render_layer: unleashed_assets::RenderLayer::Object,
+                ground_layer: unleashed_assets::RenderLayer::LowerObject,
+                shadow_on_ground: true,
+            },
+        );
+        let mut effects = Effects::default();
+        let mut particles = Particles::default();
+        effects.shot(
+            &shot("submachine-gun", "firearm-magazine", [10.0, 0.0]),
+            Some([0.0; 2]),
+            100.0,
+            &db,
+            &mut particles,
+            &mut Smoke::default(),
+        );
+        assert_eq!(particles.len(), 1);
+    }
+
+    /// Runs one fixed sequence of messages and returns what it draws.
+    fn run() -> (Vec<DrawnExplosion>, Vec<DrawnProjectile>, usize) {
+        let db = db();
+        let mut effects = Effects::default();
+        let mut smoke = Smoke::default();
+        let mut particles = Particles::default();
+        effects.shot(
+            &shot("rocket-launcher", "rocket", [0.0, -10.0]),
+            Some([0.0; 2]),
+            50.0,
+            &db,
+            &mut particles,
+            &mut smoke,
+        );
+        effects.shot(
+            &shot("submachine-gun", "firearm-magazine", [10.0, 3.0]),
+            Some([0.0; 2]),
+            51.0,
+            &db,
+            &mut particles,
+            &mut smoke,
+        );
+        let fly = Flying {
+            projectiles: vec![FlyingRec { id: 3, name: "rocket".into(), x: 0, y: 0 }],
+            explosions: vec![("explosion".into(), 512, 512)],
+            ..Default::default()
+        };
+        effects.flying(&fly, 52, true, &db);
+        let moved = Flying {
+            projectiles: vec![FlyingRec { id: 3, name: "rocket".into(), x: 256, y: 0 }],
+            ..Default::default()
+        };
+        effects.flying(&moved, 53, true, &db);
+        effects.advance_to(54, &db, &mut smoke);
+        let (ex, pr) = drawn_at(&effects, &db, 54.0);
+        (ex, pr, particles.len())
+    }
+
+    #[test]
+    fn the_same_input_gives_the_same_effects() {
+        assert_eq!(run(), run());
+    }
+}
