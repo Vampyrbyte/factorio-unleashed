@@ -28,6 +28,11 @@ pub enum MoverKind {
     Car,
 }
 
+/// A pose's first layer: the pose's `layers`' first one, or the pose itself when it has no layers.
+fn first_layer(pose: &Value) -> &Value {
+    pose.get("layers").and_then(|l| l.get(0)).unwrap_or(pose)
+}
+
 /// A mover's poses: each one's prototype data, and how far it travels per animation frame.
 #[derive(Clone, Debug)]
 pub struct MoverAnims {
@@ -37,14 +42,31 @@ pub struct MoverAnims {
     poses: Vec<(u8, Value)>,
     /// Drawn on top of every pose at the same orientation (cars: `turret_animation`).
     overlay: Option<Value>,
-    /// Tiles travelled per animation frame for poses that follow distance.
+    /// Tiles travelled per animation frame for poses that follow distance. A character's is its
+    /// `distance_per_frame` over the running animation's `animation_speed` (1 when missing), so its
+    /// legs keep the pace the game gives them.
     pub distance_per_frame: f64,
+    /// Ticks a character keeps its gun up after its last shot (`ticks_to_keep_gun`, 600 when missing).
+    pub keep_gun: f64,
+    /// Ticks a character keeps its aim after its last shot (`ticks_to_keep_aiming_direction`, 100 when
+    /// missing).
+    pub keep_aim: f64,
 }
 
 impl MoverAnims {
     /// Reads a mover's poses from its prototype (`character`, `unit` or `car`). None for other
     /// types, and when no pose is found.
     pub fn from_prototype(proto: &Value) -> Option<Self> {
+        let anims = Self::read(proto)?;
+        Some(Self {
+            keep_gun: num(proto, "ticks_to_keep_gun").unwrap_or(600.0),
+            keep_aim: num(proto, "ticks_to_keep_aiming_direction").unwrap_or(100.0),
+            ..anims
+        })
+    }
+
+    /// The poses and distances of a mover of any kind (see `from_prototype`).
+    fn read(proto: &Value) -> Option<Self> {
         match proto.get("type")?.as_str()? {
             "character" => {
                 let set = proto.get("animations")?.get(0)?;
@@ -55,8 +77,14 @@ impl MoverAnims {
                     (pose::RUNNING_GUN, "running_with_gun"),
                     (pose::MINING, "mining_with_tool"),
                 ];
-                let poses = keys.iter().filter_map(|(p, k)| Some((*p, set.get(*k)?.clone()))).collect();
-                Self::finish(MoverKind::Character, poses, None, num(proto, "distance_per_frame").unwrap_or(0.13))
+                let poses: Vec<(u8, Value)> =
+                    keys.iter().filter_map(|(p, k)| Some((*p, set.get(*k)?.clone()))).collect();
+                // The legs take one frame per `distance_per_frame / animation_speed` tiles: the running
+                // animation's speed is the one that counts.
+                let running = poses.iter().find(|(p, _)| *p == pose::RUNNING).map(|(_, v)| v);
+                let speed = running.and_then(|v| num(first_layer(v), "animation_speed")).filter(|s| *s > 0.0);
+                let distance_per_frame = num(proto, "distance_per_frame").unwrap_or(0.13) / speed.unwrap_or(1.0);
+                Self::finish(MoverKind::Character, poses, None, distance_per_frame)
             }
             "unit" => {
                 let run = proto.get("run_animation")?.clone();
@@ -92,7 +120,21 @@ impl MoverAnims {
         overlay: Option<Value>,
         distance_per_frame: f64,
     ) -> Option<Self> {
-        (!poses.is_empty()).then_some(Self { kind, poses, overlay, distance_per_frame })
+        (!poses.is_empty()).then_some(Self {
+            kind,
+            poses,
+            overlay,
+            distance_per_frame,
+            keep_gun: 600.0,
+            keep_aim: 100.0,
+        })
+    }
+
+    /// How many directions the running-with-gun pictures have (`direction_count` of their first layer),
+    /// 1 without that pose.
+    pub fn gun_directions(&self) -> u32 {
+        let Some((_, v)) = self.poses.iter().find(|(p, _)| *p == pose::RUNNING_GUN) else { return 1 };
+        (num(first_layer(v), "direction_count").unwrap_or(1.0) as u32).max(1)
     }
 
     /// Appends the layers of pose `sel.pose` to `out`, then the overlay (if any). A pose that's
@@ -111,9 +153,7 @@ impl MoverAnims {
     /// The running pose's frame count (`frame_count` of its first layer), 0 without a running pose.
     pub fn running_frames(&self) -> u32 {
         let Some((_, v)) = self.poses.iter().find(|(p, _)| *p == pose::RUNNING) else { return 0 };
-        // Characters have `layers`, and a direction's picture may hold them under `animations`.
-        let first = v.get("layers").and_then(|l| l.get(0)).unwrap_or(v);
-        num(first, "frame_count").unwrap_or(1.0) as u32
+        num(first_layer(v), "frame_count").unwrap_or(1.0) as u32
     }
 
     /// Whether the mover has pose `pose` itself (no fallback).
@@ -254,5 +294,53 @@ mod running_frames_tests {
         let idle_only = json!({"type": "character", "animations": [{
             "idle": {"layers": [{"filename": "a.png", "width": 4, "height": 4}]}}]});
         assert_eq!(MoverAnims::from_prototype(&idle_only).unwrap().running_frames(), 0);
+    }
+}
+
+#[cfg(test)]
+mod leg_and_gun_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A character whose running pictures run at `speed` (no `animation_speed` when None).
+    fn running(speed: Option<f64>) -> Value {
+        let mut layer = json!({"filename": "r.png", "width": 4, "height": 4, "frame_count": 22});
+        if let Some(s) = speed {
+            layer["animation_speed"] = json!(s);
+        }
+        json!({"layers": [layer]})
+    }
+
+    #[test]
+    fn legs_take_the_running_animation_speed_into_account() {
+        let proto = json!({"type": "character", "distance_per_frame": 0.13, "animations": [{
+            "running": running(Some(0.6))}]});
+        let anims = MoverAnims::from_prototype(&proto).unwrap();
+        // 0.15 tiles a tick is 0.69 frames a tick, not the 1.15 the bare distance would give.
+        assert!((0.15 / anims.distance_per_frame - 0.69).abs() < 0.01);
+        let bare = json!({"type": "character", "distance_per_frame": 0.13, "animations": [{
+            "running": running(None)}]});
+        assert_eq!(MoverAnims::from_prototype(&bare).unwrap().distance_per_frame, 0.13);
+    }
+
+    #[test]
+    fn keep_times_come_from_the_character_or_their_defaults() {
+        let proto = json!({"type": "character", "animations": [{"idle": {}}],
+            "ticks_to_keep_gun": 300, "ticks_to_keep_aiming_direction": 50});
+        let anims = MoverAnims::from_prototype(&proto).unwrap();
+        assert_eq!((anims.keep_gun, anims.keep_aim), (300.0, 50.0));
+        let plain = json!({"type": "character", "animations": [{"idle": {}}]});
+        let anims = MoverAnims::from_prototype(&plain).unwrap();
+        assert_eq!((anims.keep_gun, anims.keep_aim), (600.0, 100.0));
+    }
+
+    #[test]
+    fn gun_directions_are_those_of_the_running_gun_pictures() {
+        let gun = json!({"layers": [{"filename": "g.png", "width": 4, "height": 4, "direction_count": 18}]});
+        let proto = json!({"type": "character", "animations": [{"running": running(None), "running_with_gun": gun}]});
+        assert_eq!(MoverAnims::from_prototype(&proto).unwrap().gun_directions(), 18);
+        let none = json!({"type": "character", "animations": [{"running": running(None)}]});
+        assert_eq!(MoverAnims::from_prototype(&none).unwrap().gun_directions(), 1);
     }
 }

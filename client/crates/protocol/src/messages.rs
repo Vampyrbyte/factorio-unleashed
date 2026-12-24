@@ -524,6 +524,8 @@ pub struct BeltSimMsg {
 #[derive(Debug, Clone)]
 pub enum ServerMsg {
     Welcome(Welcome),
+    /// `shot`: one round from a character (`unit`), with its gun and ammo, at the target (1/256 tiles).
+    Shot(Shot),
     Protos(Parts<ProtoRow>),
     TileProtos(Parts<TileProtoRow>),
     /// `iuse`: what items do besides building their entity, part by part: the items that lay a floor
@@ -638,6 +640,17 @@ pub enum ServerMsg {
     },
     /// A message type the client doesn't handle yet.
     Other(String),
+}
+
+/// One round a character fired (`shot`): the character's unit, the gun and ammo names ("" when unknown)
+/// and the target's position in 1/256 tiles.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shot {
+    pub unit: u64,
+    pub gun: String,
+    pub ammo: String,
+    pub x: i32,
+    pub y: i32,
 }
 
 /// A decoded message with its envelope: `k` the game tick it was sent on, `r` its reliable
@@ -769,12 +782,20 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "pwr" => pole_wires(&v)?,
             "hist" => ServerMsg::History { id: v.get("h").and_then(Value::as_u64).context("hist: no `h`")? as u32 },
             "guns" => guns(&v),
+            "shot" => ServerMsg::Shot(shot(&v)?),
             "msg" => ServerMsg::Notice(v.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
             _ => ServerMsg::Other(t.clone()),
         })
     };
     let msg = typed(v).with_context(|| format!("decoding `{t}`"))?;
     Ok(Envelope { received: std::time::Instant::now(), tick, r, msg })
+}
+
+/// A `shot`: `u`, `x` and `y` required; `g` and `a` are "" when absent.
+fn shot(v: &Value) -> Result<Shot> {
+    let int = |k: &str| v.get(k).and_then(Value::as_i64).with_context(|| format!("shot: no `{k}`"));
+    let name = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    Ok(Shot { unit: int("u")? as u64, gun: name("g"), ammo: name("a"), x: int("x")? as i32, y: int("y")? as i32 })
 }
 
 /// The entity a `del` or `mnd` names: `u` and `p` (0 when absent), `x` and `y` required.
@@ -1383,6 +1404,20 @@ mod tests {
         assert_eq!(m.u, 5);
         assert_eq!((m.x, m.y, m.d), (256, -512, 4));
         assert_eq!((m.w, m.a, m.sh, m.m, m.v, m.vs), (1, Some(125), 1, Some(40), Some(9), Some(-150)));
+    }
+
+    #[test]
+    fn shot_carries_the_unit_gun_ammo_and_target() {
+        let env =
+            parse_line(r#"{"t":"shot","u":5,"g":"submachine-gun","a":"firearm-magazine","x":-256,"y":512}"#).unwrap();
+        let ServerMsg::Shot(s) = env.msg else { panic!("not a shot") };
+        assert_eq!(s, Shot { unit: 5, gun: "submachine-gun".into(), ammo: "firearm-magazine".into(), x: -256, y: 512 });
+        // The gun and ammo may be missing: then they are empty.
+        let env = parse_line(r#"{"t":"shot","u":5,"x":0,"y":0}"#).unwrap();
+        let ServerMsg::Shot(s) = env.msg else { panic!("not a shot") };
+        assert_eq!((s.gun.as_str(), s.ammo.as_str()), ("", ""));
+        // A shot without its target is refused.
+        assert!(parse_line(r#"{"t":"shot","u":5,"g":"x"}"#).is_err());
     }
 
     #[test]

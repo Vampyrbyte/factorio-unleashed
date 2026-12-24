@@ -10,7 +10,7 @@ use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints, ROLLING_STOC
 use unleashed_assets::collision::BoxTiles;
 use unleashed_assets::{BeltShape, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose};
 use unleashed_protocol::{
-    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, GunSlot, Guns, HeldStack, NetEvent, ServerMsg, Target,
+    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, GunSlot, Guns, HeldStack, NetEvent, ServerMsg, Shot, Target,
 };
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
@@ -34,7 +34,7 @@ use crate::inserters::{ArmSpec, Event, HandLook, Hands};
 use crate::joints::{E, Joints, N, S, W, heat_pipe_piece, pipe_piece, sides_led_into, wall_piece};
 use crate::lighting::{self, LitLamp};
 use crate::machines::{MachineLook, gate_frame};
-use crate::movers::{MoverLook, mover_look};
+use crate::movers::{Aim, GunPose, MoverLook, aim_orientation, gun_pose, mover_look};
 use crate::particles::{DrawnParticle, Particles, SpawnAt, foot_event, footprint_spawn, particle_seed, turned};
 use crate::pick::{self, Picked};
 use crate::place_spots;
@@ -243,6 +243,8 @@ pub struct Game {
     stopped: bool,
     /// The gun slot last asked for with `gun` (see `next_weapon`), until the bridge's next `guns`.
     gun_ask: GunAsk,
+    /// The player's last shot's aim (see `record_shot`); None until one, and after a new session.
+    aim: Option<Aim>,
 }
 
 /// Frames between two asks about the same pole spot (the answer changes when poles are built).
@@ -324,6 +326,7 @@ impl Game {
             stop_at: None,
             stopped: false,
             gun_ask: GunAsk::default(),
+            aim: None,
         })
     }
 
@@ -457,7 +460,9 @@ impl Game {
                             self.particle_tick = None;
                             self.foot_frames.clear();
                             self.last_pos.clear();
+                            self.aim = None;
                         }
+                        ServerMsg::Shot(shot) => self.record_shot(shot, env.tick),
                         ServerMsg::Notice(text) => log::info!("bridge: {text}"),
                         ServerMsg::History { id } => self.undo_order.remember(*id),
                         ServerMsg::PoleWires { id, x, y, units } => {
@@ -1301,6 +1306,19 @@ impl Game {
         self.may_walk_predict() && self.walker().is_some()
     }
 
+    /// Turns the player's gun to a shot of its character (`shot`): the aim runs from the character to the target.
+    /// A target on the character keeps the last aim (or north without one).
+    fn record_shot(&mut self, shot: &Shot, tick: Option<u64>) {
+        let Some((unit, pos)) = self.world.player else { return };
+        if unit != shot.unit {
+            return;
+        }
+        let target = [shot.x as f64 / 256.0, shot.y as f64 / 256.0];
+        let old = self.aim.map(|a| a.orientation);
+        let orientation = aim_orientation(pos, target).or(old).unwrap_or(0.0);
+        self.aim = Some(Aim { tick: tick.unwrap_or(self.world.tick) as f64, orientation });
+    }
+
     /// The sprites and boxes the last `scene` built (so they can be taken again after other calls).
     pub fn last_scene(&self) -> (&[SpriteInstance], &[BoxInstance]) {
         (&self.sprites, &self.boxes)
@@ -1377,7 +1395,8 @@ impl Game {
                     (_, Some(t)) => t,
                     (_, None) => sent,
                 };
-                let look = look_of(self.graphics.as_ref(), &self.world.entity_protos, m.proto, &pose, mt, None, None);
+                let look =
+                    look_of(self.graphics.as_ref(), &self.world.entity_protos, m.proto, &pose, mt, None, None, None);
                 (m.proto, *u, pose, look.map(|l| MoverLook { unit: *u, ..l }))
             })
             .collect();
@@ -1386,7 +1405,7 @@ impl Game {
         // Facing the way the client walks while it asks to walk; else as the game says.
         let walk_facing = self.walk_predicted() && self.walk.asking();
         let player_look = player_pose.and_then(|pose| {
-            let (&proto, _) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
+            let (&proto, ep) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
             let state = &self.world.player_state;
             let facing = match state.angle {
                 _ if walk_facing => pose.orientation,
@@ -1395,8 +1414,20 @@ impl Game {
             };
             player_proto = Some(proto);
             let unit = self.world.player.map_or(0, |(u, _)| u);
-            look_of(self.graphics.as_ref(), &self.world.entity_protos, proto, &pose, ticks, Some(state), Some(facing))
-                .map(|l| MoverLook { unit, ..l })
+            // The gun is up while the character shoots and for its keep times after the last shot.
+            let keep = self.graphics.as_ref().and_then(|g| g.mover_anims(&ep.name));
+            let gun = keep.and_then(|a| gun_pose(self.aim, state.shooting, ticks, a.keep_gun, a.keep_aim));
+            look_of(
+                self.graphics.as_ref(),
+                &self.world.entity_protos,
+                proto,
+                &pose,
+                ticks,
+                Some(state),
+                gun,
+                Some(facing),
+            )
+            .map(|l| MoverLook { unit, ..l })
         });
         // The hand's entity's placement spots over the view, worked out before the world is borrowed.
         self.update_spots(centre, half_extent);
@@ -2075,7 +2106,7 @@ impl Game {
                 self.particle_entries.clear();
                 for (proto, unit, pose, look) in &mover_poses {
                     let running = look.is_some_and(|l| l.pose == pose::RUNNING || l.pose == pose::RUNNING_GUN);
-                    let facing = look.map_or(pose.orientation, |l| l.orientation as f64 / 65536.0);
+                    let facing = look.map_or(pose.orientation, |l| l.heading as f64 / 65536.0);
                     self.particle_entries.push((*unit, *proto, *pose, facing, running));
                 }
                 if let Some((unit, _)) = w.player
@@ -2084,7 +2115,7 @@ impl Game {
                     && let Some(((pose, look), proto)) = player_pose.zip(player_look).zip(player_proto)
                 {
                     let running = look.pose == pose::RUNNING || look.pose == pose::RUNNING_GUN;
-                    self.particle_entries.push((unit, proto, pose, look.orientation as f64 / 65536.0, running));
+                    self.particle_entries.push((unit, proto, pose, look.heading as f64 / 65536.0, running));
                 }
                 // Each mover's direction of travel, from where it was last seen to move from (a car in
                 // reverse throws its dust backwards).
@@ -2437,7 +2468,9 @@ impl Game {
 }
 
 /// The look of the mover (or the player) of prototype `proto` at `pose`, from its prototype's animations.
-/// None without graphics, or for a prototype with no animations.
+/// `gun`: the character's gun (see `gun_pose`), None for other movers. None without graphics, or for a
+/// prototype with no animations.
+#[allow(clippy::too_many_arguments)]
 fn look_of(
     graphics: Option<&Graphics>,
     protos: &HashMap<u32, EntityProto>,
@@ -2445,10 +2478,11 @@ fn look_of(
     pose: &Pose,
     ticks: f64,
     state: Option<&PlayerState>,
+    gun: Option<GunPose>,
     facing: Option<f64>,
 ) -> Option<MoverLook> {
     let anims = graphics?.mover_anims(&protos.get(&proto)?.name)?;
-    Some(mover_look(anims.kind, anims.distance_per_frame, pose, ticks, state, facing))
+    Some(mover_look(anims.kind, anims.distance_per_frame, anims.gun_directions(), pose, ticks, state, gun, facing))
 }
 
 /// The build data of the graphics database, when it is loaded.
