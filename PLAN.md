@@ -851,6 +851,32 @@ case's `place` can build ghosts. The old cases are being rewritten in the curren
 playgrounds, 1–2 steps), all marked "needs play test". Note: `capture.py` runs the debug client unless
 `--client` is given.
 
+### The rest of Phase 3 (planned 2026-12-24)
+
+**Goal:** a normal vanilla session played in our window, switching to Factorio's only for what needs a menu.
+The bridge already takes the commands for steps 3 and 4 (docs/PROTOCOL.md), so this is nearly all client work.
+
+1. **Close what's open:** the look.py failures of 2026-12-24 (held pipes and heat pipes don't look as in the game, a
+   rotated storage tank ghost's pipe covers are wrong), and the old surface's smoke and wind carrying over to a new one.
+2. **Show what changes around you:** cliffs (drawn, and blocking walking and building: the bridge sends their
+   orientation, `co`), tiles as they are laid (`tiles`), items on the ground (`gi`).
+3. **Finish what the hand can do:** fast transfer first (`fast`: a factory can then be run without menus), drop
+   (`drop`), laying and removing tiles (`tile`, `tile_mine`), undo and redo, copying and pasting machine settings,
+   repair, planet conditions in the build check.
+4. **Survive:** shooting and choosing the weapon (`shoot`, `gun`), throwing capsules and eating fish (`throw`), dying and
+   respawning (`respawn`), and simple shots and hits so it can be followed.
+5. **Finish:** an automatic test (`auto.py`) for every new action; the user plays about 30 minutes in our window only, and
+   what gets in the way is fixed; then a PR from `phase3` into `main`.
+
+**Decisions (with the user):**
+- The steps go in this order.
+- Driving waits for Phase 5: smooth driving needs its own prediction, as walking did.
+- Of the known visual differences only the ghosts' brightness and shimmer are done in this phase (seen all the
+  time while building). Loaders, fluid in pipe and tank windows, heat glow, shadows on open gates and the shore's
+  shadow come later.
+- Phase 4 has the drawn quickbar and inventory, crafting, machine windows, blueprints and planners, and the real map view.
+  Phase 5 has trains, rails and full combat effects; clouds are Phase 6.
+
 ## Phases
 
 0. **Fork + spike:**
