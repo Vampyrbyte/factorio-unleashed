@@ -27,6 +27,8 @@
 -- "pipe-ends" four lone pipes to ground facing each way, as ghosts and real.
 -- "pipe-joins" ghosts of fluid entities, lone and beside pipes and other ghosts; the reply's `ends` has the pipe
 -- connections the game reports for each.
+-- "joined-shapes" walls, gates, heat pipes and pipes joined in every way, some ghosts; the reply's `ends` has the
+-- neighbours the game gives each.
 -- "preview" belts for held-item previews: a lone north belt, two north belts side by side, another lone north belt, an east belt, and north ghost belts (lone and a pair).
 -- "splitters" three splitters fed and emptied by loaders on infinity chests: an output priority, a
 -- blocked output and saturated inputs.
@@ -1049,6 +1051,91 @@ local function pipe_joins_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = #made, failed = failed, ends = ends }
 end
 
+-- Which neighbours the game says a wall or gate, or an entity with a heat buffer, is joined to (also a ghost's): each
+-- as its name, whether it's a ghost, and its offset; for walls the side too. Or the error.
+local function shape_neighbours(e, key)
+  local ok, list = pcall(function() return e[key] end)
+  if not ok then return { error = tostring(list) } end
+  local out = {}
+  for side, n in pairs(list or {}) do
+    out[#out + 1] = {
+      side = tostring(side), name = n.name, x = n.position.x - e.position.x, y = n.position.y - e.position.y,
+    }
+  end
+  return out
+end
+
+-- Things whose picture follows from their neighbours, on grass. Row cy: walls with gates across and down, a block of
+-- walls, and walls beside ghost walls. Rows cy + 4 to cy + 9: heat pipes at a reactor and a heat exchanger, and beside
+-- ghost heat pipes. Row cy + 12: pipe runs between pipes-to-ground, one starting a tile later than the other, and at a
+-- storage tank; ghost pipes above it.
+local function joined_shapes_scene(msg, surface)
+  local cx, cy = math.floor(tonumber(msg.x) or 0), math.floor(tonumber(msg.y) or 0)
+  local area = { { cx - 2, cy - 3 }, { cx + 24, cy + 17 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 3, cy + 16 do
+    for x = cx - 2, cx + 23 do
+      tiles[#tiles + 1] = { name = "grass-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  local D = defines.direction
+  local made, failed = {}, {}
+  local function put(name, x, y, dir, ghost)
+    local spec = { name = name, position = { cx + x + 0.5, cy + y + 0.5 }, direction = dir, force = "player" }
+    if ghost then spec.name, spec.inner_name = "entity-ghost", name end
+    local e = surface.create_entity(spec)
+    if e then made[#made + 1] = { e = e, name = name, ghost = ghost } else failed[#failed + 1] = name end
+  end
+  for _, x in ipairs { 0, 1, 4, 5 } do put("stone-wall", x, 0) end
+  for _, x in ipairs { 2, 3 } do put("gate", x, 0, D.east) end
+  for _, y in ipairs { 0, 3 } do put("stone-wall", 8, y) end
+  for _, y in ipairs { 1, 2 } do put("gate", 8, y, D.north) end
+  for x = 11, 13 do for y = 0, 2 do put("stone-wall", x, y) end end
+  put("stone-wall", 16, 0)
+  put("stone-wall", 17, 0, nil, true)
+  put("stone-wall", 19, 0, nil, true)
+  put("stone-wall", 20, 0, nil, true)
+  put("gate", 21, 0, D.east, true)
+  put("nuclear-reactor", 2, 7)
+  for _, x in ipairs { 2, 3 } do put("heat-pipe", x, 4) end
+  put("heat-pipe", 5, 6)
+  put("heat-exchanger", 9, 7, D.north)
+  for _, y in ipairs { 9, 10 } do put("heat-pipe", 9, y) end
+  put("heat-pipe", 12, 5)
+  put("heat-pipe", 13, 5, nil, true)
+  put("heat-pipe", 12, 8, nil, true)
+  put("heat-pipe", 13, 8, nil, true)
+  for _, x0 in ipairs { 0, 7 } do
+    put("pipe-to-ground", x0, 12, D.east)
+    for x = x0 + 1, x0 + 4 do put("pipe", x, 12) end
+    put("pipe-to-ground", x0 + 5, 12, D.west)
+  end
+  put("storage-tank", 16, 13, D.north)
+  for x = 18, 21 do put("pipe", x, 14) end
+  for y = 8, 11 do put("pipe", 15, y) end
+  for x = 19, 21 do put("pipe", x, 9, nil, true) end
+  put("pipe", 22, 9)
+  local ends = {}
+  for _, m in ipairs(made) do
+    local t = m.ghost and m.e.ghost_type or m.e.type
+    local c = { name = m.name, ghost = m.ghost, x = m.e.position.x - cx, y = m.e.position.y - cy }
+    if t == "wall" or t == "gate" then
+      c.wall = shape_neighbours(m.e, "wall_neighbours")
+    elseif t == "heat-pipe" or t == "reactor" or m.name == "heat-exchanger" then
+      c.heat = shape_neighbours(m.e, "heat_neighbours")
+    else
+      c.pipes = connections_of(m.e)
+    end
+    ends[#ends + 1] = c
+  end
+  return { t = "scene_done", id = msg.id, placed = #made, failed = failed, ends = ends }
+end
+
 -- Belts for measuring the held-item preview (held items face north). Row cy + 0.5: a lone north belt
 -- (cx + 0.5), two north belts side by side (cx + 4.5, cx + 5.5) for a splitter held over both, another
 -- lone north belt (cx + 8.5), and an east belt (cx + 11.5) for an inserter held over a belt. Row cy + 3.5:
@@ -1444,6 +1531,9 @@ local function scene(msg)
   end
   if msg.name == "pipe-ends" then
     return pipe_ends_scene(msg, surface)
+  end
+  if msg.name == "joined-shapes" then
+    return joined_shapes_scene(msg, surface)
   end
   if msg.name == "pipe-joins" then
     return pipe_joins_scene(msg, surface)
