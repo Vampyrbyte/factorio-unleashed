@@ -31,10 +31,11 @@ pub const SPRITE_ADDITIVE: u32 = 8;
 /// Drawn into the ghost buffer, not the frame: a translucent layer laid over the frame once, so
 /// overlapping ghost pieces don't darken each other (see [`crate::Renderer::draw`]).
 pub const SPRITE_GHOST: u32 = 16;
-/// A placed ghost (with `SPRITE_GHOST`): laid over the frame before the objects, not after.
-pub const SPRITE_GHOST_UNDER: u32 = 32;
+/// A placed ghost (not a preview): drawn with the frame's sprites in its sort order, and blended as a
+/// translucent ghost by `fs_sprite` (`FLAG_GHOST_PLACED` in sprite.wgsl).
+pub const SPRITE_GHOST_PLACED: u32 = 32;
 /// An overlay blended in display values, through the frame's non-sRGB view (pole supply areas):
-/// drawn after the shadows and before the placed ghosts.
+/// drawn after the shadows and before the objects.
 pub const SPRITE_AREA: u32 = 64;
 /// A build preview blended in display values through the frame's non-sRGB view (`fs_display`): the
 /// out-of-reach preview. Drawn after the objects and before the ghost previews.
@@ -96,6 +97,8 @@ impl Page {
 
 pub(crate) struct SpritePass {
     pipeline: wgpu::RenderPipeline,
+    /// The terrain's pipeline: the chunks keep the frame's sRGB view and today's shading (`fs_terrain`).
+    terrain_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     texture: wgpu::Texture,
@@ -240,8 +243,16 @@ impl SpritePass {
                 cache: None,
             })
         };
-        // The frame's sprites come out premultiplied (fs_sprite), so additive ones can add onto it.
-        let pipeline = make_pipeline("sprites", "fs_sprite", format, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        // The frame's sprites come out premultiplied in display values (fs_sprite), through the non-sRGB view, so
+        // additive ones can add onto it.
+        let pipeline = make_pipeline(
+            "sprites",
+            "fs_sprite",
+            format.remove_srgb_suffix(),
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
+        let terrain_pipeline =
+            make_pipeline("terrain", "fs_terrain", format, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         // Effect maps into the water mask: the strongest value wins where pieces overlap.
         let max = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::One,
@@ -283,6 +294,7 @@ impl SpritePass {
         });
         Self {
             pipeline,
+            terrain_pipeline,
             layout,
             sampler,
             texture,
@@ -365,7 +377,7 @@ impl SpritePass {
         if self.chunks.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(&self.terrain_pipeline);
         pass.set_bind_group(0, camera, &[]);
         pass.set_bind_group(1, &self.bind_group, &[]);
         for cy in y.0..=y.1 {
@@ -631,5 +643,25 @@ mod tests {
         for raw in ["abc", "NaN", "inf", ""] {
             assert_eq!(sprite_source(Some(raw)), include_str!("sprite.wgsl"), "value {raw:?}");
         }
+    }
+
+    #[test]
+    fn default_shader_validates() {
+        validate(include_str!("sprite.wgsl"));
+    }
+
+    #[test]
+    fn smear_wrap_is_the_clients_and_a_multiple_of_the_time_cells() {
+        // A `const NAME: u32 = 123u;` line's number.
+        let constant = |name: &str| -> u32 {
+            let start = format!("const {name}: u32 = ");
+            let line = include_str!("sprite.wgsl").lines().find_map(|line| line.strip_prefix(start.as_str()));
+            let number = line.and_then(|rest| rest.split_once("u;")).expect(name).0;
+            number.parse().expect("a plain integer")
+        };
+        let wrap = constant("SMEAR_WRAP");
+        assert_eq!(f64::from(wrap), crate::SMEAR_WRAP);
+        assert_eq!(wrap % constant("SMEAR_TICKS"), 0);
+        assert_eq!(wrap % constant("SMEAR_BURST_TICKS"), 0);
     }
 }
