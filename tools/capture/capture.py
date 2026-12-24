@@ -9,8 +9,9 @@ Runs a separate Factorio instance (its own config and write directory under
 ~/.cache/factorio-unleashed/capture, so the normal install's settings, mods and saves aren't touched)
 with the bridge and the unleashed-capture mod, windowed on OUTPUT (default DP-2), on a copy of SAVE.
 Then:
-  1. the client draws the view offscreen once it has loaded (`unleashed --offscreen`): ours.png;
-  2. the capture mod takes the game's screenshot of the same view: game.png;
+  1. the client loads the view offscreen and says when it is ready (`unleashed --offscreen --sync`);
+  2. both pictures are taken at the same tick: the client draws the view then, ours.png, and the capture mod
+     takes the game's screenshot of the same view, game.png;
   3. diff.py compares them: diff.png (heatmap), compare.png (side by side), and a score.
 
 Without --save, a fixed-seed freeplay map is made once and reused (no intro dialog, no crash site).
@@ -22,8 +23,10 @@ grid of common entities; `wires` pairs of poles joined by copper wire at several
 kept working by the capture mod, and a steam engine on its own network. `logistics` belts carrying items,
 fed and emptied by inserters, with a splitter, an underground pair, a side-load and a turn. `movers` biters walking to and fro, a car
 driving a circle and a character walking a square, kept moving by the capture mod.
---daytime sets the time of day (0 noon, 0.5 midnight): the capture mod sets and freezes it on the
-surface (so lamps light as they would then), the screenshot is taken at it, and the client draws it.
+--daytime sets the time of day (0 noon, 0.5 midnight; default noon): the capture mod sets and freezes it on the
+surface (so lamps light as they would then), the screenshot is taken at it, and the client draws it. The surface
+is frozen at that time of day. A long session would otherwise run into dusk. Both pictures are of the same tick:
+the client says when its view has settled, and the game's screenshot is taken SHOT_LEAD ticks later.
 --window-grab also saves window.png: a grab of the game's own window, with the GUI hidden, for overlays
 (such as pole supply areas) that the game's screenshot leaves out.
 harness.py runs a list of views (cases.json) the same way, in one session.
@@ -43,6 +46,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -61,6 +65,7 @@ X11_WINDOW = re.compile(r'^\s*(0x[0-9a-fA-F]+) "([^"]*)"')
 NET_WM_PID = re.compile(r"_NET_WM_PID\(CARDINAL\) = (\d+)")
 NESTED_SIZE = (1920, 1080)  # the hidden game's window, in pixels
 XWAYLAND_DISPLAY = re.compile(r"Starting Xwayland on (:\d+)")
+SHOT_LEAD = 60  # ticks after the client is ready that both pictures are taken
 
 
 def log(msg):
@@ -141,7 +146,7 @@ def parse_args():
                          "first; sets --at and --zoom from the case")
     ap.add_argument("--water-tick", type=int, default=0, help="the game screenshot's water animation tick (default 0)")
     ap.add_argument("--daytime", type=float,
-                    help="time of day, 0 noon to 0.5 midnight (default: the screenshot at noon, the surface as it is)")
+                    help="time of day, 0 noon to 0.5 midnight (default: noon)")
     ap.add_argument("--hand", metavar="ITEM",
                     help="capture with ITEM in the player's cursor and its building preview shown (both sides)")
     ap.add_argument("--cursor", metavar="X,Y",
@@ -453,8 +458,8 @@ def session(args):
             game.stop()
 
 
-def run_client(args, out_png, at, zoom, size, daytime=None, hand=None, cursor=None):
-    """The client's offscreen render of a view, into out_png (its log beside it as client.log)."""
+def client_command(args, out_png, at, zoom, size, daytime=None, hand=None, cursor=None):
+    """The command line of the client's offscreen render of a view, into out_png."""
     cmd = [
         args.client, "--offscreen", out_png, "--at", at, "--zoom", str(zoom), "--size", size,
         "--bridge", str(args.port), "--factorio", args.factorio, "--timeout", str(args.timeout),
@@ -463,14 +468,68 @@ def run_client(args, out_png, at, zoom, size, daytime=None, hand=None, cursor=No
         cmd += ["--daytime", str(daytime)]
     if hand is not None:
         cmd += ["--hand", hand, "--cursor", cursor or at]
+    return cmd
+
+
+def parse_ready(line):
+    """The tick N of a `ready N` line from the client, or None for any other line."""
+    m = re.fullmatch(r"ready (\d+)", line.strip())
+    return int(m[1]) if m else None
+
+
+def client_failure(log_path, code):
+    """The message for a failed client: its exit code (or the signal that killed it), then the end of its log."""
+    if code < 0:
+        head = f"the client was killed (signal {-code}; the tool kills it after its --timeout + 30 s):\n"
+    else:
+        head = f"the client failed (exit code {code}):\n"
+    return head + log_path.read_text()[-3000:]
+
+
+def capture_pair(args, out, name, at, zoom, size, water_tick=0, daytime=None, hand=None, cursor=None):
+    """The client's render and the game's screenshot of a view, of the same tick: out/ours.png, out/game.png
+    and out/client.log. Returns the game's tick.
+
+    The client prints `ready N` once its view has settled, then reads the tick to draw from stdin. The game's
+    screenshot is taken SHOT_LEAD ticks after N. A game shot at tick S goes with the client's frame at tick S + 1:
+    a shot taken in on_tick shows the world before that tick's update, and so does the bridge's tick before it.
+    The client is told its tick before the game gets there.
+    """
+    cmd = client_command(args, out / "ours.png", at, zoom, size, daytime, hand, cursor) + ["--sync"]
     log("client: " + " ".join(map(str, cmd)))
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout + 30)
-    (out_png.parent / "client.log").write_text(r.stdout + r.stderr)
-    if r.returncode != 0:
-        sys.exit("the client failed:\n" + (r.stdout + r.stderr)[-3000:])
-    wrote = [l for l in (r.stdout + r.stderr).splitlines() if "wrote" in l]
+    log_path = out / "client.log"
+    with open(log_path, "w") as err:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
+        guard = threading.Timer(args.timeout + 30, proc.kill)  # a hang must not block the run for ever
+        guard.start()
+        try:
+            ready = None
+            for line in proc.stdout:
+                ready = parse_ready(line)
+                if ready is not None:
+                    break
+            if ready is None:
+                sys.exit(client_failure(log_path, proc.wait()))
+            shot_tick = ready + SHOT_LEAD
+            try:
+                proc.stdin.write(f"{shot_tick + 1}\n")
+                proc.stdin.close()
+            except BrokenPipeError:  # the client has gone before it read its tick: say why, as when stdout ends
+                sys.exit(client_failure(log_path, proc.wait()))
+            shot, tick = take_screenshot(args, name, at, zoom, size, water_tick, daytime or 0, hand, at_tick=shot_tick)
+            shutil.copyfile(shot, out / "game.png")
+            code = proc.wait()
+        finally:
+            guard.cancel()
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+    if code != 0:
+        sys.exit(client_failure(log_path, code))
+    wrote = [l for l in log_path.read_text().splitlines() if "wrote" in l]
     if wrote:
         log("client " + wrote[-1].split("] ", 1)[-1])
+    return tick
 
 
 def request(args, msg, answers):
@@ -505,16 +564,18 @@ def paint_scene(args, scene, at):
     return reply
 
 
-def set_daytime(args):
-    reply = request(args, {"t": "daytime", "daytime": args.daytime}, ("daytime_set", "shot_error"))
+def set_daytime(args, daytime):
+    reply = request(args, {"t": "daytime", "daytime": daytime}, ("daytime_set", "shot_error"))
     if reply["t"] != "daytime_set":
         sys.exit(f"setting the time of day failed: {reply.get('error')}")
-    log(f"time of day set to {args.daytime} (frozen)")
+    log(f"time of day set to {daytime} (frozen)")
     time.sleep(1)  # lamps switch over the next ticks
 
 
-def take_screenshot(args, name, at, zoom, size, water_tick=0, daytime=0, hand=None):
-    """The game's screenshot of a view; returns its path (in the instance's script-output) and tick."""
+def take_screenshot(args, name, at, zoom, size, water_tick=0, daytime=0, hand=None, at_tick=None):
+    """The game's screenshot of a view; returns its path (in the instance's script-output) and tick.
+
+    With at_tick, the screenshot is taken at that tick (the mod waits for it)."""
     x, y = (float(v) for v in at.split(","))
     w, h = (int(v) for v in size.split("x"))
     rel = f"capture/{name}.png"
@@ -525,6 +586,8 @@ def take_screenshot(args, name, at, zoom, size, water_tick=0, daytime=0, hand=No
            "daytime": daytime, "water_tick": water_tick}
     if hand is not None:
         msg["hand"] = hand
+    if at_tick is not None:
+        msg["at"] = at_tick
     reply = request(args, msg, ("shot_queued", "shot_error"))
     if reply["t"] == "shot_error":
         sys.exit(f"the screenshot failed: {reply.get('error')}")
@@ -789,16 +852,13 @@ def main():
             unplaced = reply.get("missing") or []  # not the setup's `missing`, which capture.json keeps
             log(f"placed {len(args.place)} entities" + (f" (not placed: {', '.join(unplaced)})" if unplaced else ""))
             time.sleep(0.5)  # the bridge sends the new entities
-        if args.daytime is not None:
-            set_daytime(args)
+        set_daytime(args, args.daytime or 0)
         # Our client's character (and so its build reach) is where the bridge says the player is.
         if args.window_grab or args.hand:
             move_player(args)
             time.sleep(0.5)  # the bridge sends the player's position every 2 ticks
             log(f"the game's player moved to {args.at}")
-        if not args.game_only:
-            run_client(args, out / "ours.png", args.at, args.zoom, args.size, args.daytime, args.hand, args.cursor)
-        else:
+        if args.game_only:
             time.sleep(10 if args.burst else 3)  # let the game settle after loading (smoke needs time to fill the air)
         if args.census is not None:
             census = take_census(args, out)
@@ -813,9 +873,13 @@ def main():
                 shutil.copyfile(shot, out / "background.png")
                 log(f"background in {out / 'background.png'}")
             return
-        shot, tick = take_screenshot(args, args.name, args.at, args.zoom, args.size, args.water_tick,
-                                     args.daytime or 0, args.hand)
-        shutil.copyfile(shot, out / "game.png")
+        if args.game_only:
+            shot, tick = take_screenshot(args, args.name, args.at, args.zoom, args.size, args.water_tick,
+                                         args.daytime or 0, args.hand)
+            shutil.copyfile(shot, out / "game.png")
+        else:
+            tick = capture_pair(args, out, args.name, args.at, args.zoom, args.size, args.water_tick,
+                                args.daytime, args.hand, args.cursor)
         if args.save_as:
             save_game(args)
         grab = grab_window(args, out) if args.window_grab else None
