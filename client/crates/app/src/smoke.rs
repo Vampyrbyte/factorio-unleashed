@@ -7,12 +7,9 @@ use std::sync::Arc;
 
 use unleashed_assets::SmokeLook;
 
-/// The most puffs alive at once; emitters skip spawning beyond it.
-pub const MAX_PUFFS: usize = 4096;
-/// Ticks per `frequency` puffs of a smoke source. Measured in the game: a stone furnace (5) puffs
-/// every 21 ticks, a steel furnace (10) every 10.6, a boiler (15) every 7.1, from game screenshots
-/// one tick apart.
-pub const SMOKE_CYCLE_TICKS: f64 = 106.0;
+/// The most puffs alive at once; emitters skip spawning beyond it. A steam engine keeps up to about
+/// 190 in the air.
+pub const MAX_PUFFS: usize = 16384;
 /// A puff reaches its `end_scale` after this fraction of its smoke's `spread_duration` (measured: the
 /// game's plumes are about twice as wide as drawing the growth over the whole spread gives).
 pub const GROW_FRACTION: f64 = 0.5;
@@ -38,8 +35,10 @@ pub struct Emitter {
     /// Where puffs start, tiles (the entity's position plus the source's position for its direction).
     pub at: [f64; 2],
     pub smoke: Arc<str>,
-    /// Puffs per `SMOKE_CYCLE_TICKS`.
-    pub frequency: f64,
+    /// Puffs per tick while it is on.
+    pub rate: f64,
+    /// Whether it puffs now. An emitter that is off is known but idle: its first puffs come when it starts.
+    pub on: bool,
     pub deviation: [f64; 2],
     pub vertical_speed: f64,
     pub vertical_speed_deviation: f64,
@@ -53,6 +52,8 @@ pub struct Emitter {
 #[derive(Clone, Debug)]
 struct Puff {
     smoke: Arc<str>,
+    /// The id of the emitter that puffed it.
+    source: u64,
     pos: [f64; 2],
     prev: [f64; 2],
     height: f64,
@@ -98,14 +99,18 @@ impl Smoke {
     /// Simulates to `tick`, emitting from `emitters` on every tick in between. A tick further
     /// than `MAX_CATCH_UP` behind the last one (a save load, a new session) clears the puffs
     /// first; a smaller step back does nothing.
+    ///
+    /// An emitter that is on and comes into view already working (no owed puffs yet, as after a
+    /// clear or a stop) gets the puffs it would have in the air had it been working all along, so
+    /// its plume is there at once.
     pub fn advance_to(&mut self, tick: u64, emitters: &[Emitter], looks: &HashMap<String, SmokeLook>) {
         let Some(now) = self.tick else {
-            self.tick = Some(tick);
+            self.begin(tick, emitters, looks);
             return;
         };
         if tick + MAX_CATCH_UP < now {
             self.clear();
-            self.tick = Some(tick);
+            self.begin(tick, emitters, looks);
             return;
         }
         if tick <= now {
@@ -113,10 +118,53 @@ impl Smoke {
         }
         // Far behind (say, after a pause): simulate only the last few ticks.
         let from = if tick - now > MAX_CATCH_UP { tick - MAX_CATCH_UP } else { now };
+        for e in emitters {
+            if e.on && !self.owed.contains_key(&e.id) {
+                self.prefill(from, e, looks);
+            }
+        }
         for n in from + 1..=tick {
             self.step(n, emitters, looks);
         }
         self.tick = Some(tick);
+    }
+
+    /// Starts the simulation at `tick`, with no puffs yet: the emitters that are on are prefilled,
+    /// the ones that are off wait.
+    fn begin(&mut self, tick: u64, emitters: &[Emitter], looks: &HashMap<String, SmokeLook>) {
+        for e in emitters {
+            if e.on {
+                self.prefill(tick, e, looks);
+            } else {
+                self.wait(e, looks);
+            }
+        }
+        self.tick = Some(tick);
+    }
+
+    /// Gives an idle emitter its owed start (the same random start as a new working one), if it has a look.
+    fn wait(&mut self, e: &Emitter, looks: &HashMap<String, SmokeLook>) {
+        if looks.contains_key(&*e.smoke) {
+            self.owed.entry(e.id).or_insert_with(|| random(e.id, 0, 1));
+        }
+    }
+
+    /// Adds the puffs `e` would have in the air at `tick` had it been working all along. Its puffs
+    /// from an earlier time in view are removed first. Its owed puffs carry on from the simulation.
+    fn prefill(&mut self, tick: u64, e: &Emitter, looks: &HashMap<String, SmokeLook>) {
+        let Some(look) = looks.get(&*e.smoke) else {
+            return;
+        };
+        self.puffs.retain(|p| p.source != e.id);
+        let mut fresh = Smoke { wind: self.wind, ..Default::default() };
+        for n in tick.saturating_sub(look.duration as u64) + 1..=tick {
+            fresh.step(n, std::slice::from_ref(e), looks);
+        }
+        if let Some(&due) = fresh.owed.get(&e.id) {
+            self.owed.insert(e.id, due);
+        }
+        let room = MAX_PUFFS.saturating_sub(self.puffs.len());
+        self.puffs.extend(fresh.puffs.into_iter().take(room));
     }
 
     /// Appends every puff to `out`, `frac` of the way from its previous tick to its current one.
@@ -190,9 +238,13 @@ impl Smoke {
                 self.owed.remove(&e.id);
                 continue;
             };
+            if !e.on {
+                self.wait(e, looks);
+                continue;
+            }
             // A new source starts at a random point between its puffs, so sources don't puff in step.
             let mut due = *self.owed.entry(e.id).or_insert_with(|| random(e.id, 0, 1));
-            due += e.frequency / SMOKE_CYCLE_TICKS;
+            due += e.rate;
             let mut k = 0;
             while due >= 1.0 && self.puffs.len() < MAX_PUFFS {
                 let base = k * 8;
@@ -209,6 +261,7 @@ impl Smoke {
                 ];
                 self.puffs.push(Puff {
                     smoke: e.smoke.clone(),
+                    source: e.id,
                     pos,
                     prev: pos,
                     height: e.height,
@@ -288,12 +341,14 @@ mod tests {
         HashMap::from([("s".to_string(), look())])
     }
 
-    fn emitter(id: u64, frequency: f64) -> Emitter {
+    /// An emitter that is on, puffing `rate` a tick.
+    fn emitter(id: u64, rate: f64) -> Emitter {
         Emitter {
             id,
             at: [0.0, 0.0],
             smoke: Arc::from("s"),
-            frequency,
+            rate,
+            on: true,
             deviation: [0.0, 0.0],
             vertical_speed: 0.1,
             vertical_speed_deviation: 0.0,
@@ -312,7 +367,7 @@ mod tests {
     #[test]
     fn a_frequency_of_one_a_tick_spawns_about_one_a_tick() {
         let mut smoke = Smoke::default();
-        let emitters = [emitter(1, SMOKE_CYCLE_TICKS)];
+        let emitters = [emitter(1, 1.0)];
         smoke.advance_to(0, &emitters, &looks());
         smoke.advance_to(10, &emitters, &looks());
         assert!((9..=11).contains(&smoke.len()), "got {}", smoke.len());
@@ -321,7 +376,7 @@ mod tests {
     #[test]
     fn puffs_expire_at_their_duration() {
         let mut smoke = Smoke::default();
-        let emitters = [emitter(1, SMOKE_CYCLE_TICKS)];
+        let emitters = [emitter(1, 1.0)];
         smoke.advance_to(0, &emitters, &looks());
         smoke.advance_to(200, &emitters, &looks());
         assert!(smoke.len() <= 101, "got {}", smoke.len());
@@ -330,8 +385,8 @@ mod tests {
     #[test]
     fn a_puff_at_age_ten_is_drawn_where_the_wind_and_rise_put_it() {
         let mut smoke = Smoke::default();
-        smoke.advance_to(0, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
-        smoke.advance_to(1, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
+        smoke.advance_to(0, &[emitter(1, 1.0)], &looks());
+        smoke.advance_to(1, &[emitter(1, 1.0)], &looks());
         assert_eq!(smoke.len(), 1);
         smoke.advance_to(11, &[], &looks());
         let out = drawn(&smoke, 1.0);
@@ -349,8 +404,8 @@ mod tests {
     #[test]
     fn a_puff_reaches_its_end_scale_after_a_fraction_of_the_spread() {
         let mut smoke = Smoke::default();
-        smoke.advance_to(0, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
-        smoke.advance_to(1, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
+        smoke.advance_to(0, &[emitter(1, 1.0)], &looks());
+        smoke.advance_to(1, &[emitter(1, 1.0)], &looks());
         smoke.advance_to(1 + (100.0 * GROW_FRACTION) as u64, &[], &looks());
         let out = drawn(&smoke, 1.0);
         assert_eq!(out.len(), 1);
@@ -361,7 +416,7 @@ mod tests {
     fn puffs_drift_a_little_differently_from_the_wind_and_each_other() {
         let mut smoke = Smoke::default();
         smoke.set_wind(0.02, 0.0);
-        let e = [emitter(1, SMOKE_CYCLE_TICKS)];
+        let e = [emitter(1, 1.0)];
         smoke.advance_to(0, &e, &looks());
         smoke.advance_to(20, &e, &looks());
         smoke.advance_to(30, &[], &looks());
@@ -388,7 +443,7 @@ mod tests {
     #[test]
     fn still_air_gives_no_drift() {
         let mut smoke = Smoke::default();
-        let e = [emitter(1, SMOKE_CYCLE_TICKS)];
+        let e = [emitter(1, 1.0)];
         smoke.advance_to(0, &e, &looks());
         smoke.advance_to(20, &e, &looks());
         assert!(smoke.puffs.iter().all(|p| p.pos == [0.0, 0.0]));
@@ -397,8 +452,8 @@ mod tests {
     #[test]
     fn a_puff_fades_away_over_its_last_ticks() {
         let mut smoke = Smoke::default();
-        smoke.advance_to(0, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
-        smoke.advance_to(1, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
+        smoke.advance_to(0, &[emitter(1, 1.0)], &looks());
+        smoke.advance_to(1, &[emitter(1, 1.0)], &looks());
         // The puff's own duration (its life varies): stop 25 ticks before it is gone.
         let duration = smoke.puffs[0].duration as u64;
         smoke.advance_to(duration - 24, &[], &looks());
@@ -412,7 +467,7 @@ mod tests {
     fn the_same_calls_give_the_same_puffs() {
         let run = || {
             let mut smoke = Smoke::default();
-            let mut e = emitter(7, 45.0);
+            let mut e = emitter(7, 45.0 / 106.0);
             e.deviation = [0.3, 0.2];
             e.vertical_speed_deviation = 0.05;
             e.frame_deviation = 20.0;
@@ -435,7 +490,7 @@ mod tests {
     #[test]
     fn an_emitter_without_a_look_spawns_nothing() {
         let mut smoke = Smoke::default();
-        let mut e = emitter(1, SMOKE_CYCLE_TICKS);
+        let mut e = emitter(1, 1.0);
         e.smoke = Arc::from("missing");
         smoke.advance_to(0, std::slice::from_ref(&e), &looks());
         smoke.advance_to(10, std::slice::from_ref(&e), &looks());
@@ -455,7 +510,7 @@ mod tests {
         // At half a puff a tick an emitter spawns every other tick; where it starts is random.
         let first_spawn = |id: u64| {
             let mut smoke = Smoke::default();
-            let e = [emitter(id, SMOKE_CYCLE_TICKS / 2.0)];
+            let e = [emitter(id, 0.5)];
             smoke.advance_to(0, &e, &looks());
             for t in 1..=2 {
                 smoke.advance_to(t, &e, &looks());
@@ -472,8 +527,8 @@ mod tests {
     #[test]
     fn a_removed_emitter_loses_its_owed_puffs() {
         let mut smoke = Smoke::default();
-        smoke.advance_to(0, &[emitter(1, 30.0)], &looks());
-        smoke.advance_to(1, &[emitter(1, 30.0)], &looks());
+        smoke.advance_to(0, &[emitter(1, 30.0 / 106.0)], &looks());
+        smoke.advance_to(1, &[emitter(1, 30.0 / 106.0)], &looks());
         assert!(smoke.owed.contains_key(&1));
         smoke.advance_to(2, &[], &looks());
         assert!(smoke.owed.is_empty());
@@ -482,7 +537,7 @@ mod tests {
     #[test]
     fn a_gap_simulates_only_the_last_catch_up_ticks() {
         let mut smoke = Smoke::default();
-        let e = [emitter(1, SMOKE_CYCLE_TICKS)];
+        let e = [emitter(1, 1.0)];
         smoke.advance_to(0, &e, &looks());
         smoke.advance_to(1000, &e, &looks());
         assert!(smoke.puffs.iter().all(|p| p.age <= MAX_CATCH_UP as u32));
@@ -494,8 +549,8 @@ mod tests {
     #[test]
     fn puffs_are_gone_at_their_duration() {
         let mut smoke = Smoke::default();
-        smoke.advance_to(0, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
-        smoke.advance_to(1, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
+        smoke.advance_to(0, &[emitter(1, 1.0)], &looks());
+        smoke.advance_to(1, &[emitter(1, 1.0)], &looks());
         let duration = smoke.puffs[0].duration as u64;
         smoke.advance_to(duration, &[], &looks());
         assert_eq!(smoke.len(), 1, "age {} is still alive", duration - 1);
@@ -506,8 +561,8 @@ mod tests {
     #[test]
     fn frac_zero_is_the_previous_tick() {
         let mut smoke = Smoke::default();
-        smoke.advance_to(0, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
-        smoke.advance_to(1, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
+        smoke.advance_to(0, &[emitter(1, 1.0)], &looks());
+        smoke.advance_to(1, &[emitter(1, 1.0)], &looks());
         smoke.advance_to(11, &[], &looks());
         let out = drawn(&smoke, 0.0);
         assert_eq!(out.len(), 1);
@@ -525,7 +580,7 @@ mod tests {
     #[test]
     fn a_small_step_back_does_nothing() {
         let mut smoke = Smoke::default();
-        let e = [emitter(1, SMOKE_CYCLE_TICKS)];
+        let e = [emitter(1, 1.0)];
         smoke.advance_to(400, &e, &looks());
         smoke.advance_to(410, &e, &looks());
         let before = smoke.len();
@@ -537,13 +592,14 @@ mod tests {
     #[test]
     fn a_big_step_back_starts_afresh() {
         let mut smoke = Smoke::default();
-        let e = [emitter(1, SMOKE_CYCLE_TICKS)];
+        let e = [emitter(1, 1.0)];
         smoke.advance_to(1000, &e, &looks());
         smoke.advance_to(1010, &e, &looks());
         assert!(smoke.len() > 0);
-        smoke.advance_to(500, &e, &looks());
+        // Seen idle at 500: it has no puffs, and it starts afresh when it turns on.
+        let off = Emitter { on: false, ..emitter(1, 1.0) };
+        smoke.advance_to(500, std::slice::from_ref(&off), &looks());
         assert_eq!(smoke.tick, Some(500));
-        assert!(smoke.owed.is_empty());
         assert_eq!(smoke.len(), 0);
         smoke.advance_to(501, &e, &looks());
         assert_eq!(smoke.len(), 1);
@@ -552,15 +608,16 @@ mod tests {
     #[test]
     fn clear_forgets_everything_and_the_tick() {
         let mut smoke = Smoke::default();
-        let e = [emitter(1, SMOKE_CYCLE_TICKS)];
+        let e = [emitter(1, 1.0)];
         smoke.advance_to(0, &e, &looks());
         smoke.advance_to(10, &e, &looks());
         smoke.clear();
         assert_eq!(smoke.len(), 0);
         assert!(smoke.owed.is_empty());
         assert_eq!(smoke.tick, None);
-        // The next call only sets the tick, as on a fresh Smoke.
-        smoke.advance_to(5, &e, &looks());
+        // The next call only sets the tick, as on a fresh Smoke (here the emitter is idle).
+        let off = Emitter { on: false, ..emitter(1, 1.0) };
+        smoke.advance_to(5, std::slice::from_ref(&off), &looks());
         assert_eq!(smoke.len(), 0);
     }
 
@@ -568,7 +625,7 @@ mod tests {
     fn a_capped_emitter_does_not_burst_when_there_is_room() {
         let mut smoke = Smoke::default();
         let big = emitter(2, 1.0e6);
-        let small = emitter(1, 600.0);
+        let small = emitter(1, 600.0 / 106.0);
         // The big emitter fills the cap on tick 1; its puffs all expire on tick 101.
         smoke.advance_to(0, &[big.clone(), small.clone()], &looks());
         smoke.advance_to(1, &[big, small.clone()], &looks());
@@ -598,7 +655,7 @@ mod tests {
         smoke.set_wind(0.02, 0.25);
         smoke.advance_to(0, &[], &looks);
         // One puff, then nothing more.
-        smoke.advance_to(1, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks);
+        smoke.advance_to(1, &[emitter(1, 1.0)], &looks);
         smoke.advance_to(90, &[], &looks);
         let mut out = Vec::new();
         smoke.puffs(1.0, &looks, &mut out);
@@ -616,14 +673,14 @@ mod tests {
         looks.get_mut("s").unwrap().duration = 2000;
         let mut smoke = Smoke::default();
         smoke.advance_to(0, &[], &looks);
-        smoke.advance_to(212, &[emitter(1, 10.0)], &looks);
+        smoke.advance_to(212, &[emitter(1, 10.0 / 106.0)], &looks);
         assert!((19..=21).contains(&smoke.len()), "{}", smoke.len());
     }
 
     #[test]
     fn puffs_differ_in_pace() {
         // 50 puffs from one emitter in one tick; one tick on, each has risen by its own speed.
-        let mut e = emitter(1, 50.0 * SMOKE_CYCLE_TICKS);
+        let mut e = emitter(1, 50.0);
         e.vertical_speed_deviation = 0.02;
         let mut smoke = Smoke::default();
         smoke.advance_to(0, std::slice::from_ref(&e), &looks());
@@ -643,7 +700,7 @@ mod tests {
 
     #[test]
     fn puffs_differ_in_life() {
-        let mut e = emitter(1, 50.0 * SMOKE_CYCLE_TICKS);
+        let mut e = emitter(1, 50.0);
         e.vertical_speed = 0.0;
         let mut smoke = Smoke::default();
         smoke.advance_to(0, std::slice::from_ref(&e), &looks());
@@ -659,12 +716,72 @@ mod tests {
     fn opacity_is_scaled() {
         // Past its fade-in and well before its fade-away: drawn at SMOKE_OPACITY.
         let mut smoke = Smoke::default();
-        smoke.advance_to(0, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
-        smoke.advance_to(1, &[emitter(1, SMOKE_CYCLE_TICKS)], &looks());
+        smoke.advance_to(0, &[emitter(1, 1.0)], &looks());
+        smoke.advance_to(1, &[emitter(1, 1.0)], &looks());
         smoke.advance_to(21, &[], &looks());
         let out = drawn(&smoke, 1.0);
         assert_eq!(out.len(), 1);
         assert!((out[0].opacity - SMOKE_OPACITY).abs() < 1e-9, "opacity {}", out[0].opacity);
+    }
+
+    #[test]
+    fn an_idle_emitter_puffs_nothing() {
+        let off = Emitter { on: false, ..emitter(1, 1.0) };
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, std::slice::from_ref(&off), &looks());
+        smoke.advance_to(10, std::slice::from_ref(&off), &looks());
+        assert_eq!(smoke.len(), 0);
+    }
+
+    #[test]
+    fn a_machine_seen_working_has_its_plume_at_once() {
+        // Its puffs of the last 100 ticks are in the air at the first frame (each lives 70 to 100 ticks).
+        let mut smoke = Smoke::default();
+        smoke.advance_to(1000, &[emitter(1, 1.0)], &looks());
+        assert!((70..=100).contains(&smoke.len()), "got {}", smoke.len());
+    }
+
+    #[test]
+    fn a_machine_seen_idle_then_working_starts_afresh() {
+        let off = Emitter { on: false, ..emitter(1, 1.0) };
+        let mut smoke = Smoke::default();
+        smoke.advance_to(1000, std::slice::from_ref(&off), &looks());
+        smoke.advance_to(1001, &[emitter(1, 1.0)], &looks());
+        assert!(smoke.len() <= 2, "got {}", smoke.len());
+    }
+
+    #[test]
+    fn an_emitter_that_joins_later_is_prefilled_too() {
+        let mut smoke = Smoke::default();
+        let e1 = emitter(1, 1.0);
+        let e2 = emitter(2, 1.0);
+        smoke.advance_to(1000, std::slice::from_ref(&e1), &looks());
+        smoke.advance_to(1001, &[e1, e2], &looks());
+        let joined = smoke.puffs.iter().filter(|p| p.source == 2).count();
+        assert!((70..=100).contains(&joined), "got {joined}");
+    }
+
+    #[test]
+    fn an_emitter_that_comes_back_has_at_most_a_full_plume() {
+        let mut smoke = Smoke::default();
+        smoke.advance_to(1000, &[emitter(1, 1.0)], &looks());
+        smoke.advance_to(1001, &[], &looks());
+        smoke.advance_to(1011, &[emitter(1, 1.0)], &looks());
+        assert!(smoke.len() <= 100, "got {}", smoke.len());
+    }
+
+    #[test]
+    fn prefilled_puffs_are_the_same_each_time() {
+        let run = || {
+            let mut smoke = Smoke::default();
+            let mut e = emitter(3, 1.0);
+            e.deviation = [0.3, 0.2];
+            e.vertical_speed_deviation = 0.05;
+            smoke.advance_to(1000, std::slice::from_ref(&e), &looks());
+            smoke.advance_to(1001, std::slice::from_ref(&e), &looks());
+            drawn(&smoke, 0.5)
+        };
+        assert_eq!(run(), run());
     }
 }
 
@@ -707,7 +824,8 @@ mod rate_tests {
             id: 1,
             at: [0.0, 0.0],
             smoke: Arc::from("s"),
-            frequency: 5.0,
+            rate: 5.0 / 106.0,
+            on: true,
             deviation: [0.1, 0.1],
             vertical_speed: 0.08,
             vertical_speed_deviation: 0.0,
@@ -733,7 +851,8 @@ mod rate_tests {
             id: 1,
             at: [0.0, 0.0],
             smoke: Arc::from("s"),
-            frequency: SMOKE_CYCLE_TICKS,
+            rate: 1.0,
+            on: true,
             deviation: [0.0, 0.0],
             vertical_speed: 0.1,
             vertical_speed_deviation: 0.0,
@@ -758,6 +877,7 @@ mod rate_tests {
     fn rising(vz: f64, slowdown: f64) -> Puff {
         Puff {
             smoke: Arc::from("s"),
+            source: 1,
             pos: [0.0; 2],
             prev: [0.0; 2],
             height: 0.0,
