@@ -14,6 +14,7 @@ mod graphics;
 mod ground;
 mod hand;
 mod hand_trace;
+mod health_bar;
 mod highlight;
 mod input_script;
 mod inserters;

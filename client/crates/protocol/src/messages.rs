@@ -566,6 +566,13 @@ pub enum ServerMsg {
         parts: u32,
         items: Vec<GroundItem>,
     },
+    /// `hp`: one part of a round of damaged entities near the focus, as `(unit, health in thousandths)`.
+    /// Entities at full health are left out; each complete round replaces the last.
+    Health {
+        part: u32,
+        parts: u32,
+        list: Vec<(u64, u16)>,
+    },
     /// `bs`: one part of a belt simulation update.
     BeltSim(Box<BeltSimMsg>),
     /// `u.ss`: each machine's status, as `(unit, status)`.
@@ -717,6 +724,13 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                 parts: count(&v, "parts"),
                 items: records::<3>(array(&v, "l"))
                     .map(|[item, x, y]| GroundItem { item: item as u32, at: [x, y] })
+                    .collect(),
+            },
+            "hp" => ServerMsg::Health {
+                part: count(&v, "part"),
+                parts: count(&v, "parts"),
+                list: records::<2>(array(&v, "l"))
+                    .filter_map(|[unit, health]| Some((unit as u64, u16::try_from(health).ok()?)))
                     .collect(),
             },
             "bs" => ServerMsg::BeltSim(Box::new(belt_sim(&v))),
@@ -1125,6 +1139,19 @@ mod tests {
                 PickedItem { item: 9, count: 5, at: [0, 0], key: 0, uid: 0, left: 0 },
             ]
         );
+    }
+
+    #[test]
+    fn health_round_decodes_units_and_thousandths() {
+        let line = r#"{"t":"hp","k":900,"part":2,"parts":2,"l":[41,250,42,1000,43,"x",44,70000]}"#;
+        let ServerMsg::Health { part, parts, list } = parse_line(line).unwrap().msg else { panic!("not hp") };
+        assert_eq!((part, parts), (2, 2));
+        // The record with a text field and the one too big for a u16 are skipped.
+        assert_eq!(list, [(41, 250), (42, 1000)]);
+        let empty = parse_line(r#"{"t":"hp","k":900,"l":[]}"#).unwrap();
+        let ServerMsg::Health { part, parts, list } = empty.msg else { panic!("not hp") };
+        assert_eq!((part, parts), (1, 1));
+        assert!(list.is_empty());
     }
 
     #[test]

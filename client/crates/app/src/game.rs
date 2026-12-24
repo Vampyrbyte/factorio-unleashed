@@ -28,6 +28,7 @@ use crate::graphics::{
 };
 use crate::ground::{NearGround, blocking_ids};
 use crate::hand::{Hand, Pipette, Slot, count, held_slot};
+use crate::health_bar;
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
 use crate::joints::{E, Joints, N, S, W, heat_pipe_piece, pipe_piece, sides_led_into, wall_piece};
@@ -1606,6 +1607,10 @@ impl Game {
         let mut ghosts: Vec<(u32, &Entity)> = Vec::new();
         // Entities marked for deconstruction in reach, at their positions (1/256 tiles): ghosts too.
         let mut marks: Vec<(i64, i64)> = Vec::new();
+        // Health bars in reach: each one's corner (the bottom left of its selection box), width and health ratio.
+        let mut bars: Vec<((f64, f64), f64, f32)> = Vec::new();
+        // The bars' colour thresholds, read before the graphics are borrowed.
+        let health_thresholds = self.graphics.as_ref().and_then(|g| g.db.as_ref()).map(|db| db.health_thresholds);
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
         // Decoratives in reach, at their tiles: they are on the ground pass (their render layer).
         if let Some(g) = graphics.as_mut() {
@@ -1753,6 +1758,18 @@ impl Game {
                     if e.marked {
                         marks.push((e.x, e.y));
                     }
+                    // A damaged building (not a ghost, nor a mover, which is boxed where it is drawn) gets a bar.
+                    if !w.health.is_empty()
+                        && e.ghost.is_none()
+                        && e.unit != 0
+                        && !w.movers.contains_key(&e.unit)
+                        && let Some(&ratio) = w.health.get(&e.unit)
+                        && ratio < 1.0
+                        && let Some(proto) = w.entity_protos.get(&e.proto)
+                    {
+                        let [x1, _, x2, y2] = highlight::selection(e, proto);
+                        bars.push(((x1, y2), x2 - x1, ratio));
+                    }
                     if let Some(id) = e.ghost {
                         // A ghost is drawn tinted, after the entities (not with its own look).
                         ghosts.push((id, e));
@@ -1879,6 +1896,17 @@ impl Game {
             let dir16 = ((pose.orientation * 16.0).round() as u32 % 16) as u8;
             draw(*proto, 0, x, y, dir16, None, None, None, &[], None, None, EntityLooks::NONE, *look, &mut self.boxes);
         }
+        // A damaged mover's bar: its drawn position and its prototype's selection box, unturned.
+        if !w.health.is_empty() {
+            for (proto, unit, pose, _) in &mover_poses {
+                let (Some(&ratio), Some(p)) = (w.health.get(unit), w.entity_protos.get(proto)) else { continue };
+                if ratio >= 1.0 {
+                    continue;
+                }
+                let [sx1, _, sx2, sy2] = p.selection.map(f64::from);
+                bars.push(((pose.pos[0] + sx1, pose.pos[1] + sy2), sx2 - sx1, ratio));
+            }
+        }
         // The controlled character, from its predicted pose (it isn't among the movers; in a vehicle it
         // is the vehicle's, drawn as a mover).
         if let Some((unit, _)) = w.player
@@ -1943,6 +1971,13 @@ impl Game {
         if let Some(g) = graphics.as_mut() {
             for (i, &(x, y)) in marks.iter().enumerate() {
                 g.place_deconstruction_mark(x, y, u16::try_from(i).unwrap_or(u16::MAX), &mut self.sorted);
+            }
+        }
+        // The health bars, over the entities and the marks (see `place_health_bar`).
+        if let (Some(g), Some(thresholds)) = (graphics.as_mut(), health_thresholds) {
+            for (i, &(corner, width, ratio)) in bars.iter().enumerate() {
+                let pips = health_bar::pips(width, ratio, thresholds);
+                g.place_health_bar(corner, &pips, u16::try_from(i).unwrap_or(u16::MAX), &mut self.sorted);
             }
         }
         // Items on the belts, from the belt simulation at this frame's time. They're drawn after the

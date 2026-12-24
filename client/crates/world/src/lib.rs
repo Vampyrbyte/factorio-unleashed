@@ -289,6 +289,11 @@ pub struct World {
     gi_tick: u64,
     /// The tick of the `gi` update being collected, and its parts by part number (1 from).
     gi_round: (u64, HashMap<u32, Vec<GroundItem>>),
+    /// The damaged entities near the focus by unit number, as a ratio of full health (0 to 1), from the
+    /// latest complete `hp` round.
+    pub health: HashMap<u64, f32>,
+    /// Entities seen in the `hp` round being collected, across its parts.
+    health_round: Vec<(u64, f32)>,
     /// The quickbar's 100 slots (`qb`), "" for empty; empty until the bridge sends it.
     pub quickbar: Vec<String>,
     /// The quickbar's active page, 1-10 (1 until the bridge says).
@@ -333,6 +338,8 @@ impl Default for World {
             ground_items: Vec::new(),
             gi_tick: 0,
             gi_round: (0, HashMap::new()),
+            health: HashMap::new(),
+            health_round: Vec::new(),
             quickbar: Vec::new(),
             quickbar_page: 1,
             main_slots: Vec::new(),
@@ -448,6 +455,16 @@ impl World {
                 self.ground_part(tick.unwrap_or(self.tick), *part, *parts, items);
             }
             ServerMsg::PickedUp(p) => self.ground_picked_up(p),
+            ServerMsg::Health { part, parts, list } => {
+                if *part == 1 {
+                    self.health_round.clear();
+                }
+                self.health_round
+                    .extend(list.iter().map(|&(unit, thousandths)| (unit, f32::from(thousandths) / 1000.0)));
+                if part == parts {
+                    self.health = self.health_round.drain(..).collect();
+                }
+            }
             ServerMsg::Sky(sky) => self.sky = Some(*sky),
             ServerMsg::Planet(day) => self.day = day.clone(),
             ServerMsg::States(st) => self.states(st),
@@ -524,6 +541,8 @@ impl World {
         self.ground_items.clear();
         self.gi_round = (0, HashMap::new());
         self.gi_tick = 0;
+        self.health.clear();
+        self.health_round.clear();
         self.states.clear();
         self.lamp_colours.clear();
         self.always_on.clear();
@@ -638,6 +657,7 @@ impl World {
             self.speeds.remove(&r.unit);
             self.statuses.remove(&r.unit);
             self.modules.remove(&r.unit);
+            self.health.remove(&r.unit);
         }
         removed
     }
@@ -1417,5 +1437,31 @@ mod tests {
         assert!(w.ground_items.is_empty());
         feed(&mut w, r#"{"t":"gi","k":5,"part":1,"parts":1,"l":[2,0,0]}"#);
         assert_eq!(ground_ids(&w), [2], "the new session's updates aren't late");
+    }
+
+    #[test]
+    fn a_complete_health_round_replaces_the_damaged_entities() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"hp","k":10,"part":1,"parts":2,"l":[41,250]}"#);
+        assert!(w.health.is_empty(), "a part alone isn't a round");
+        feed(&mut w, r#"{"t":"hp","k":10,"part":2,"parts":2,"l":[42,1000]}"#);
+        assert_eq!(w.health.get(&41), Some(&0.25));
+        assert_eq!(w.health.get(&42), Some(&1.0));
+        feed(&mut w, r#"{"t":"hp","k":20,"part":1,"parts":1,"l":[43,500]}"#);
+        assert_eq!(w.health.len(), 1, "a newer round replaces the last");
+        assert_eq!(w.health.get(&43), Some(&0.5));
+        feed(&mut w, r#"{"t":"hp","k":30,"part":1,"parts":1,"l":[]}"#);
+        assert!(w.health.is_empty(), "an empty round empties it");
+    }
+
+    #[test]
+    fn a_removed_entity_leaves_the_health_and_a_new_session_forgets_it() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"hp","k":10,"part":1,"parts":1,"l":[41,250,42,600]}"#);
+        feed(&mut w, r#"{"t":"del","k":11,"u":41,"p":1,"x":0,"y":0}"#);
+        assert_eq!(w.health.get(&41), None);
+        assert_eq!(w.health.get(&42), Some(&0.6));
+        w.apply(None, &welcome_message());
+        assert!(w.health.is_empty());
     }
 }

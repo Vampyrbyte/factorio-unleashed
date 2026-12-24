@@ -19,6 +19,7 @@ use unleashed_render::{
     SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
 };
 
+use crate::health_bar::{PIP, Pip};
 use crate::lighting::LitLamp;
 use crate::machines::MachineLook;
 
@@ -1682,6 +1683,33 @@ impl Graphics {
             let (centre, key) = deconstruction_mark_at(x, y, layer.shift, sub);
             let tint = [1.0, 1.0, 1.0, DECONSTRUCTION_MARK_ALPHA];
             self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, tint, key, out);
+        }
+        self.db = Some(db);
+    }
+
+    /// Adds a damaged building's health bar: one pip per entry of `pips`, from `corner` (the bottom left corner
+    /// of its selection box, tiles) going right and down, each a `PIP` square. Over the objects, in the order
+    /// given; `sub` is the bar's index in the frame. Nothing without the health pictures.
+    pub fn place_health_bar(
+        &mut self,
+        corner: (f64, f64),
+        pips: &[Pip],
+        sub: u16,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let Some(db) = self.db.take() else { return };
+        if let Some(health) = &db.health_pips {
+            for (i, pip) in pips.iter().enumerate() {
+                let layer = match pip {
+                    Pip::Green => &health.green,
+                    Pip::Yellow => &health.yellow,
+                    Pip::Red => &health.red,
+                    Pip::Grey => &health.grey,
+                };
+                let centre = (corner.0 + (i as f64 + 0.5) * PIP, corner.1 + 0.5 * PIP);
+                let key = (OBJECT_PASS, RenderLayer::HigherObject, i64::MIN, i64::MIN, sub);
+                self.push_layer(&layer.rect, centre, [PIP as f32; 2], 0.0, [1.0; 4], key, out);
+            }
         }
         self.db = Some(db);
     }
