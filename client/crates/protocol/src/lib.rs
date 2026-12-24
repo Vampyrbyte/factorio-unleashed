@@ -166,6 +166,23 @@ pub enum Command {
         source: Target,
         target: Target,
     },
+    /// Lay the floor `item` on the `n` by `n` brush centred at `x`, `y` (1/256 tile). `turned`: the item's
+    /// other tile (`r`). `slot`: the main inventory slot (1-based) the hand takes it from (`hs`).
+    LayFloor {
+        item: String,
+        x: i64,
+        y: i64,
+        n: u32,
+        turned: bool,
+        slot: Option<u32>,
+    },
+    /// Take up the floors under the `n` by `n` brush centred at `x`, `y` (1/256 tile), as the mine key does
+    /// with a floor in the hand.
+    MineFloor {
+        x: i64,
+        y: i64,
+        n: u32,
+    },
 }
 
 pub struct Connection {
@@ -354,7 +371,9 @@ impl Session {
             | Command::PoleWires { .. }
             | Command::Fast { .. }
             | Command::Drop { .. }
-            | Command::PasteSettings { .. }) => command_json(&c),
+            | Command::PasteSettings { .. }
+            | Command::LayFloor { .. }
+            | Command::MineFloor { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -549,6 +568,17 @@ fn command_json(c: &Command) -> Vec<Value> {
             m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
             m
         }
+        Command::LayFloor { item, x, y, n, turned, slot } => {
+            let mut m = json!({"t": "tile", "item": item, "x": x, "y": y, "n": n});
+            if *turned {
+                m["r"] = json!(1);
+            }
+            if let Some(slot) = slot {
+                m["hs"] = json!(slot);
+            }
+            m
+        }
+        Command::MineFloor { x, y, n } => json!({"t": "tile_mine", "x": x, "y": y, "n": n}),
         _ => return Vec::new(),
     };
     vec![m]
@@ -791,6 +821,25 @@ mod tests {
             command_json(&c),
             [json!({"t": "paste_settings", "f": [7, 3, 512, -256], "u": 8, "p": 3, "x": 1280, "y": -256})]
         );
+    }
+
+    #[test]
+    fn lay_floor_says_what_where_size_and_slot_and_the_turn_only_when_set() {
+        let lay = |turned, slot| Command::LayFloor { item: "concrete".into(), x: -50688, y: 1024, n: 2, turned, slot };
+        assert_eq!(
+            command_json(&lay(false, None)),
+            [json!({"t": "tile", "item": "concrete", "x": -50688, "y": 1024, "n": 2})]
+        );
+        assert_eq!(
+            command_json(&lay(true, Some(4))),
+            [json!({"t": "tile", "item": "concrete", "x": -50688, "y": 1024, "n": 2, "r": 1, "hs": 4})]
+        );
+    }
+
+    #[test]
+    fn mine_floor_says_the_brush() {
+        let c = Command::MineFloor { x: 256, y: -512, n: 3 };
+        assert_eq!(command_json(&c), [json!({"t": "tile_mine", "x": 256, "y": -512, "n": 3})]);
     }
 
     #[test]

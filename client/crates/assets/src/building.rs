@@ -73,6 +73,14 @@ pub struct PreviewTints {
     /// Drawn for a ghost: the game's light ghost blue, with the game's ghost alpha (about 0.63: a placed ghost
     /// is see-through). A held ghost preview ignores the alpha.
     pub ghost: [f32; 4],
+    /// Drawn for a floor tile where the floor can go (the game's `build_preview_tints.tile.buildable`).
+    pub floor_buildable: [f32; 4],
+    /// Drawn for a floor tile where the floor can't go (`not_buildable`).
+    pub floor_not_buildable: [f32; 4],
+    /// Drawn for a floor tile out of reach (`buildable_too_far`).
+    pub floor_too_far: [f32; 4],
+    /// Drawn for a floor tile that already has the floor (`ignorable`).
+    pub floor_same: [f32; 4],
 }
 
 /// The game's ghost alpha, from `ghost_shimmer_settings`' tint, when the dump has none.
@@ -86,6 +94,10 @@ impl Default for PreviewTints {
             not_buildable: [1.0, 0.4, 0.4, 1.0],
             too_far: straight([0.6, 0.6, 0.3, 0.1]),
             ghost,
+            floor_buildable: straight([0.5, 1.0, 0.5, 0.5]),
+            floor_not_buildable: straight([1.0, 0.5, 0.5, 0.5]),
+            floor_too_far: straight([1.0, 1.0, 0.5, 0.5]),
+            floor_same: straight([0.4, 0.5, 1.0, 0.5]),
         }
     }
 }
@@ -340,6 +352,17 @@ fn tints(dump: &Value) -> PreviewTints {
     let mut too_far = [0.6, 0.6, 0.3, 0.1];
     read(preview.and_then(|p| p.get("buildable_too_far")), &mut too_far);
     t.too_far = straight(too_far);
+    // The floor tints: the defaults are the game's values as the dump gives them, before `straight`.
+    let tile = d.get("build_preview_tints").and_then(|p| p.get("tile"));
+    let floor = |key: &str, default: [f32; 4]| {
+        let mut c = default;
+        read(tile.and_then(|p| p.get(key)), &mut c);
+        straight(c)
+    };
+    t.floor_buildable = floor("buildable", [0.5, 1.0, 0.5, 0.5]);
+    t.floor_not_buildable = floor("not_buildable", [1.0, 0.5, 0.5, 0.5]);
+    t.floor_too_far = floor("buildable_too_far", [1.0, 1.0, 0.5, 0.5]);
+    t.floor_same = floor("ignorable", [0.4, 0.5, 1.0, 0.5]);
     if let Some(c) = d.get("ghost_shader_tint").and_then(|g| g.get("ghost_tint")).and_then(colour) {
         t.ghost = [c[0], c[1], c[2], t.ghost[3]];
     }
@@ -408,6 +431,9 @@ mod tests {
                     "buildable": [0.4, 1, 0.4, 1],
                     "not_buildable": [1, 0.4, 0.4, 1],
                     "buildable_too_far": [0.6, 0.6, 0.3, 0.1]
+                }, "tile": {
+                    "buildable": [0.2, 0.8, 0.2, 0.5],
+                    "ignorable": [0.1, 0.2, 0.9, 0.5]
                 }},
                 "ghost_shader_tint": {"ghost_tint": [147, 168, 255, 77]}
             }},
@@ -598,6 +624,11 @@ mod tests {
         assert!(near4(db.tints.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 0.629]));
         // The preview's too-far tint, its colour taken out of its alpha (unclamped).
         assert!(db.tints.too_far.iter().zip([6.0, 6.0, 3.0, 0.1]).all(|(x, y)| (x - y).abs() < 1e-4));
+        // The floor tints from the tile constants (straight), and the defaults for the two they lack.
+        assert!(near4(db.tints.floor_buildable, [0.4, 1.6, 0.4, 0.5]));
+        assert!(near4(db.tints.floor_same, [0.2, 0.4, 1.8, 0.5]));
+        assert!(near4(db.tints.floor_not_buildable, [2.0, 1.0, 1.0, 0.5]));
+        assert!(near4(db.tints.floor_too_far, [2.0, 2.0, 1.0, 0.5]));
     }
 
     #[test]
@@ -606,6 +637,11 @@ mod tests {
         assert!(near4(t.buildable, [0.4, 1.0, 0.4, 1.0]));
         assert!(near4(t.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 0.629]));
         assert!(t.too_far.iter().zip([6.0, 6.0, 3.0, 0.1]).all(|(x, y)| (x - y).abs() < 1e-4));
+        // The floor defaults are the game's raw values, put through straight.
+        assert!(near4(t.floor_buildable, [1.0, 2.0, 1.0, 0.5]));
+        assert!(near4(t.floor_not_buildable, [2.0, 1.0, 1.0, 0.5]));
+        assert!(near4(t.floor_too_far, [2.0, 2.0, 1.0, 0.5]));
+        assert!(near4(t.floor_same, [0.8, 1.0, 2.0, 0.5]));
     }
 
     #[test]

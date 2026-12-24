@@ -54,6 +54,18 @@ pub struct ProtoRow(
 #[derive(Debug, Clone, Deserialize)]
 pub struct TileProtoRow(pub u32, pub String, pub u8, pub u8, pub u8);
 
+/// An item that lays a floor (`iuse`, kind "t").
+#[derive(Debug, Clone, PartialEq)]
+pub struct FloorItem {
+    pub item: String,
+    /// The tile it lays.
+    pub tile: String,
+    /// The other direction's tile (hazard concrete).
+    pub other: Option<String>,
+    /// The tile ids it may go on. The first tile (`tile`) is left out.
+    pub on: Vec<u32>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Parts<T> {
     pub part: u32,
@@ -491,6 +503,12 @@ pub enum ServerMsg {
     Welcome(Welcome),
     Protos(Parts<ProtoRow>),
     TileProtos(Parts<TileProtoRow>),
+    /// `iuse`: the items that lay a floor (kind "t"), part by part. The other kinds are not read here.
+    FloorItems {
+        part: u32,
+        parts: u32,
+        items: Vec<FloorItem>,
+    },
     Ready,
     Chunk(ChunkMsg),
     /// `tiles`: tiles that changed, as `(x, y, tile id)` in map tiles.
@@ -609,6 +627,11 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "welcome" => ServerMsg::Welcome(serde_json::from_value(v)?),
             "protos" => ServerMsg::Protos(serde_json::from_value(v)?),
             "tprotos" => ServerMsg::TileProtos(serde_json::from_value(v)?),
+            "iuse" => ServerMsg::FloorItems {
+                part: count(&v, "part"),
+                parts: count(&v, "parts"),
+                items: floor_items(array(&v, "l")),
+            },
             "ready" => ServerMsg::Ready,
             "chunk" => ServerMsg::Chunk(serde_json::from_value(v)?),
             "ents" => {
@@ -772,6 +795,28 @@ fn named_protos(v: &Value) -> NamedProtos {
         })
         .collect();
     NamedProtos { part: count(v, "part"), parts: count(v, "parts"), list }
+}
+
+/// The floor rows of `iuse`: `[item, "t", tile, other tile or "", [tile ids]]`. Rows of other kinds and
+/// malformed rows are left out.
+fn floor_items(l: &[Value]) -> Vec<FloorItem> {
+    l.iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            if a.get(1)?.as_str()? != "t" {
+                return None;
+            }
+            let other = a.get(3)?.as_str()?;
+            let on: Option<Vec<u32>> =
+                a.get(4)?.as_array()?.iter().map(|id| u32::try_from(id.as_u64()?).ok()).collect();
+            Some(FloorItem {
+                item: a.first()?.as_str()?.to_string(),
+                tile: a.get(2)?.as_str()?.to_string(),
+                other: (!other.is_empty()).then(|| other.to_string()),
+                on: on?,
+            })
+        })
+        .collect()
 }
 
 /// `dec`: a chunk's decoratives, flat in fours `[id, x, y, amount]`.
@@ -989,6 +1034,31 @@ mod tests {
                 .unwrap();
         let ServerMsg::ItemProtos(p) = env.msg else { panic!("not item protos") };
         assert_eq!(p, NamedProtos { part: 1, parts: 2, list: vec![(3, "iron-plate".into()), (4, "rail".into())] });
+    }
+
+    #[test]
+    fn iuse_gives_the_floor_rows_only() {
+        let line = r#"{"t":"iuse","part":2,"parts":3,"l":[
+            ["concrete","t","concrete","",[3,7]],
+            ["hazard-concrete-left","t","hazard-concrete-left","hazard-concrete-right",[4]],
+            ["repair-pack","h",2,300],
+            ["bad","t","x","",[1,"no"]],
+            ["cliff-explosives","c","destroy-cliffs",10,1.5]]}"#;
+        let env = parse_line(line).unwrap();
+        let ServerMsg::FloorItems { part, parts, items } = env.msg else { panic!("not floor items") };
+        assert_eq!((part, parts), (2, 3));
+        assert_eq!(
+            items,
+            vec![
+                FloorItem { item: "concrete".into(), tile: "concrete".into(), other: None, on: vec![3, 7] },
+                FloorItem {
+                    item: "hazard-concrete-left".into(),
+                    tile: "hazard-concrete-left".into(),
+                    other: Some("hazard-concrete-right".into()),
+                    on: vec![4],
+                },
+            ]
+        );
     }
 
     #[test]

@@ -9,8 +9,8 @@ pub mod walk;
 use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
-    CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, GroundItem,
-    NamedProtos, PickedUp, ServerMsg, Sky, States,
+    CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, FloorItem,
+    GroundItem, NamedProtos, PickedUp, ServerMsg, Sky, States,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -223,6 +223,8 @@ pub struct World {
     pub surface: Option<String>,
     pub entity_protos: HashMap<u32, EntityProto>,
     pub tile_protos: HashMap<u32, TileProto>,
+    /// The items that lay a floor, by item name (`iuse`, kind "t").
+    pub floor_items: HashMap<String, FloorItem>,
     pub prototypes_ready: bool,
     pub chunks: HashMap<(i32, i32), Chunk>,
     /// The controlled character: unit number and position in tiles.
@@ -297,6 +299,7 @@ impl Default for World {
             surface: None,
             entity_protos: HashMap::new(),
             tile_protos: HashMap::new(),
+            floor_items: HashMap::new(),
             prototypes_ready: false,
             chunks: HashMap::new(),
             player: None,
@@ -344,6 +347,7 @@ impl World {
                 self.surface = Some(w.surface.clone());
                 self.entity_protos.clear();
                 self.tile_protos.clear();
+                self.floor_items.clear();
                 self.item_protos.clear();
                 self.decorative_protos.clear();
                 self.prototypes_ready = false;
@@ -380,6 +384,11 @@ impl World {
                 // Tiles that arrived before their prototype need redrawing.
                 self.dirty_tiles.extend(self.chunks.keys().copied());
                 self.tiles_rev += 1;
+            }
+            ServerMsg::FloorItems { items, .. } => {
+                for item in items {
+                    self.floor_items.insert(item.item.clone(), item.clone());
+                }
             }
             ServerMsg::Ready => self.prototypes_ready = true,
             ServerMsg::Chunk(c) => self.chunk(c),
@@ -903,6 +912,21 @@ mod tests {
         assert!(w.decoratives.is_empty());
         assert!(w.statuses.is_empty());
         assert!(w.modules.is_empty());
+    }
+
+    #[test]
+    fn floor_items_are_kept_by_item_until_the_welcome() {
+        let mut w = World::default();
+        let concrete = FloorItem { item: "concrete".into(), tile: "concrete".into(), other: None, on: vec![3] };
+        w.apply(None, &ServerMsg::FloorItems { part: 1, parts: 2, items: vec![concrete.clone()] });
+        w.apply(None, &ServerMsg::FloorItems { part: 2, parts: 2, items: vec![] });
+        assert_eq!(w.floor_items.get("concrete"), Some(&concrete));
+        let welcome = serde_json::from_value(json!({
+            "v": 1, "surface": "nauvis", "si": 1, "u": 2, "x": 0, "y": 0
+        }))
+        .unwrap();
+        w.apply(None, &ServerMsg::Welcome(welcome));
+        assert!(w.floor_items.is_empty());
     }
 
     #[test]

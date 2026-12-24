@@ -8,6 +8,7 @@ mod belt_sim;
 mod belts;
 mod camera;
 mod control;
+mod floor_brush;
 mod game;
 mod graphics;
 mod ground;
