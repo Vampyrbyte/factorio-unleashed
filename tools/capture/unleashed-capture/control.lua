@@ -1947,6 +1947,13 @@ local function place_entity(surface, cx, cy, p, missing)
     if p.ghost ~= true then
       insert_items(e, p.insert, missing)
     end
+    -- Marked for deconstruction, as the player's own order (the red cross); a ghost is not ordered.
+    if p.marked == true and p.ghost ~= true then
+      local ok, ordered = pcall(function() return e.order_deconstruction("player") end)
+      if not ok or ordered ~= true then
+        missing[#missing + 1] = "mark " .. tostring(p.name)
+      end
+    end
     if tonumber(p.blast_after) then
       storage.blasts = storage.blasts or {}
       table.insert(storage.blasts, { tick = game.tick + tonumber(p.blast_after), surface = surface.index, position = e.position })
@@ -1985,7 +1992,8 @@ end
 -- the quickbar's first slots (page 1 first) set to the names given ("" leaves a slot alone).
 -- "clear" (a number R) clears the square of R tiles either side of the tile (X,Y) to grass, and "place"
 -- builds each entity at (X+DX, Y+DY), facing D (defines.direction: 0 north, 4 east, 8 south, 12 west,
--- default 0); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead.
+-- default 0); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead; M true
+-- orders the entity's deconstruction (its red cross, as the player's own mark), not for a ghost.
 -- A, a number, sets the amount of a resource such as iron-ore ("amount":A in an entry), and "way" the piece of a
 -- cliff ("west-to-east"), whose spot must be on the cliffs' grid of 4 tiles. "blast_after":N throws a cliff explosive at
 -- the entry's spot N ticks later.
@@ -2071,7 +2079,8 @@ end
 -- {"t":"state","x":X,"y":Y,"r":R}: lists the player force's entities and ghosts within R tiles (default 10) of
 -- the tile (X,Y), counts the player's main inventory and names the item on the cursor. Each entity is
 -- {"name","type","ghost","dx","dy","dir"}, with dx and dy from the tile's centre. Undergrounds also get "io"
--- ("input" or "output"), and "mirror":true is given only for a mirrored entity. A real entity with items in its
+-- ("input" or "output"), and "mirror":true is given only for a mirrored entity. "marked":true is given only for
+-- an entity marked for deconstruction (to_be_deconstructed). A real entity with items in its
 -- inventories has "contents", {NAME: COUNT} over all of them (left out when it has none). An entity with a recipe
 -- (a crafting machine) has "recipe", the recipe's name; left out when it has none (get_recipe raises for an
 -- entity without one). With "floors", a list of [dx, dy], the reply has "floors": the name of the tile at
@@ -2107,6 +2116,9 @@ local function state(msg)
       end
       local okm, mirrored = pcall(function() return e.mirroring end)
       if okm and mirrored == true then item.mirror = true end
+      -- Marked for deconstruction (the red cross). Read by pcall, as the other flags are: a ghost may not answer.
+      local okd, marked = pcall(function() return e.to_be_deconstructed() end)
+      if okd and marked == true then item.marked = true end
       if not ghost then
         local contents = contents_of(e)
         if next(contents) ~= nil then item.contents = contents end

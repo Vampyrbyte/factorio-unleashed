@@ -111,7 +111,8 @@ def entity_matches(want, got):
     Name, dx and dy must match, and ghost (false unless the entry says so). dir, io and mirror are compared
     only where the entry gives them. contents (item name to count) must be equal where the entry gives it;
     an entity with no contents counts as {}. recipe (a name) is compared where the entry gives it, and null
-    there means no recipe.
+    there means no recipe. marked (for deconstruction) is compared where the entry gives it, false when the
+    reply has none.
     """
     if want["name"] != got.get("name"):
         return False
@@ -125,6 +126,8 @@ def entity_matches(want, got):
     if "contents" in want and (want["contents"] or {}) != (got.get("contents") or {}):
         return False
     if "recipe" in want and want["recipe"] != got.get("recipe"):
+        return False
+    if "marked" in want and bool(want["marked"]) != bool(got.get("marked", False)):
         return False
     return True
 
@@ -158,6 +161,8 @@ def describe(e):
         text += " contents " + json.dumps(e["contents"] or {}, sort_keys=True)
     if "recipe" in e:
         text += f" recipe {e['recipe'] or 'none'}"
+    if "marked" in e:
+        text += " marked" if e["marked"] else " not marked"
     return text
 
 
@@ -427,6 +432,16 @@ def self_test():
     assert state_request({"expect": {}}, -200.0, -280.0, 12) == {"t": "state", "x": -200.0, "y": -280.0, "r": 12}
     # Without recipe in the entry, the entity's recipe is not looked at.
     assert judge({"expect": {"entities": [machine_want]}}, reply(), reply([machine]), started) == []
+    # marked is compared where the entry gives it; a reply without it counts as not marked.
+    marked_want = dict(chest_want, marked=True)
+    marked_chest = dict(chest, marked=True)
+    assert judge({"expect": {"entities": [marked_want]}}, reply(), reply([marked_chest]), started) == []
+    assert judge({"expect": {"entities": [marked_want]}}, reply(), reply([chest]), started) != []
+    assert judge({"expect": {"entities": [dict(chest_want, marked=False)]}}, reply(), reply([chest]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, marked=False)]}}, reply(), reply([marked_chest]),
+                 started) != []
+    assert judge({"expect": {"entities": [chest_want]}}, reply(), reply([marked_chest]), started) == []
+    assert describe(marked_chest) == "steel-chest at 0.5,0.5 dir 0 marked"
     print("self-test passed")
 
 
