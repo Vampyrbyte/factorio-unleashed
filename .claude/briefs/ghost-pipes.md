@@ -19,7 +19,7 @@ the client then draws them as now.
 
 Goal: an entity ghost of a fluid entity carries `fk` / `fo` as the real one does, and they follow what is built or removed beside it.
 
-Files: `mod/scripts/world_chunk.lua`, `mod/scripts/tracker.lua`, `docs/PROTOCOL.md`, `tests/fake_factorio.lua`,
+Files: `mod/scripts/world_chunk.lua`, `mod/scripts/tracker.lua`, `mod/scripts/building.lua`, `mod/control.lua`, `docs/PROTOCOL.md`, `tests/fake_factorio.lua`,
 `tests/world/03_research_circuits_map.py` (after the `pc` checks, about line 2285).
 
 Interfaces: `tracker.lua`: `local function fluid_type_of(entity)`: the type whose fluid boxes it has: `entity.ghost_type` for an `entity-ghost`,
@@ -33,12 +33,20 @@ Steps:
    - `fluid_neighbours_changed`: `registry.is_fluid(fluid_type_of(entity))` instead of `entity.type`. An invalid entity must still return first.
    - `refresh_pipes_near`: besides the entities of the fluid types, the entity ghosts in the same area whose `ghost_type` is a fluid type: one more
      `find_entities_filtered` with `type = "entity-ghost"`. `except` and `watched` apply to them too.
+   - `M.deconstructing`: in its `before` loop, `fluid_neighbours_changed(g, true)` for each ghost (looked at next tick).
    - The comments there: ghosts connect as real entities do.
+   `building.lua`, `destroy_ghosts`: `tracker.neighbours_change(g)` before `g.destroy()` (use the module as the file already requires it).
+   `control.lua`: register `defines.events.on_pre_ghost_deconstructed` (a player's own planner; payload `ghost`) where the other removal events are, calling
+   `tracker.neighbours_change(event.ghost)`; if a handler for that event exists already, add the call to it.
 3. `PROTOCOL.md`: in the `fk` / `fo` paragraph: also on entity ghosts of such entities and of pipes-to-ground; a ghost and what stands beside it can
    be joined both ways; ghosts built or removed re-send the neighbours too; plain pipes' ghosts have neither.
 4. `fake_factorio.lua`: a ghost of a pipe-to-ground (and of a plain pipe) gets `fluids_count` 1 and the connections a real one there would have.
    In the fake, a ghost counts as a target for a pipe or pipe-to-ground beside it, and the other way round, under the same facing rule. Reuse the
-   existing functions; don't copy them.
+   existing functions; don't copy them:
+   - `local kind = proto.type == "entity-ghost" and data.ghost_type or proto.type` chooses the `pipe` and `pipe-to-ground` connection functions and `box_count`
+     (for ghosts only of those two kinds: other ghosts keep 0);
+   - every neighbour test there compares the other entity's `ghost_type` (for a ghost) or `type`, and the underground search `ghost_name` or `name`;
+   - `on_pre_ghost_deconstructed` is added to the fake's defines.
 
 Out of scope: `pc` for ghosts; tile ghosts; anything a client draws.
 
@@ -47,6 +55,8 @@ Acceptance (in `03_research_circuits_map.py`, in the style of the `pc` checks, a
 - a real pipe built on its open side: the ghost gets an `upd` with `fk` `[0, -256]` and no `fo`;
 - the pipe removed: an `upd` with `fo` again;
 - a second pipe-to-ground ghost facing it: both say `fk`; that ghost removed: the first says `fo`;
+- of two facing ghosts, one removed by the client's deconstruct command: the other gets its `upd` with `fo`; the same through
+  `on_pre_ghost_deconstructed`;
 - a plain pipe's ghost has neither; a chest's ghost (or any without fluid boxes) has neither.
 - If other suites count messages and these new `upd`s change them, report which; don't loosen a check without saying so.
 - The suites of `tools/run-tests.sh` pass (run them with
