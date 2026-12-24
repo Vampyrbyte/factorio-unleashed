@@ -57,6 +57,18 @@ pub struct Target {
     pub y: i64,
 }
 
+/// The hand's stack a fast transfer puts in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldStack {
+    pub item: String,
+    /// The main inventory slot (1-based) it is in.
+    pub slot: u32,
+    /// Names the drag: the bridge counts the stack down over its entities.
+    pub drag: u32,
+    /// How many the hand holds, on a drag's first entity only.
+    pub count: Option<u32>,
+}
+
 /// What the caller asks the network thread to send.
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -130,6 +142,23 @@ pub enum Command {
         x: i64,
         y: i64,
         id: u32,
+    },
+    /// Drop one `item` of the hand's stack on the spot `x`, `y` (1/256 tile, as the build's). The bridge
+    /// puts it into the entity there if it takes it, else on a belt or on the ground. `slot`: the main
+    /// inventory slot (1-based) the hand holds it from (`hs`).
+    Drop {
+        item: String,
+        x: i64,
+        y: i64,
+        slot: Option<u32>,
+    },
+    /// Ctrl + click: put the hand's stack into `target` (`held`), or take what it has out (`held` None).
+    /// `half`: half the stack (the split control). `held` is sent with the hand's stack and its drag
+    /// (see `HeldStack`).
+    Fast {
+        target: Target,
+        half: bool,
+        held: Option<HeldStack>,
     },
 }
 
@@ -316,7 +345,9 @@ impl Session {
             | Command::PickupStop
             | Command::Rotate { .. }
             | Command::Build { .. }
-            | Command::PoleWires { .. }) => command_json(&c),
+            | Command::PoleWires { .. }
+            | Command::Fast { .. }
+            | Command::Drop { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -430,7 +461,7 @@ fn hint_ask_messages(sides: &[(u64, u8)]) -> Vec<Value> {
 }
 
 /// The message for each of the play commands (`walk`, `mine`, `mine_stop`, `pickup`,
-/// `pickup_stop`, `rotate`, `build`, `pole_wires`). Any other command gives no message here (see
+/// `pickup_stop`, `rotate`, `build`, `pole_wires`, `fast`). Any other command gives no message here (see
 /// `Session::command`).
 fn command_json(c: &Command) -> Vec<Value> {
     let target = |t: &Target| json!({"u": t.unit, "p": t.proto, "x": t.x, "y": t.y});
@@ -484,6 +515,27 @@ fn command_json(c: &Command) -> Vec<Value> {
         }
         Command::PoleWires { item, x, y, id } => {
             json!({"t": "pole_wires", "item": item, "x": x, "y": y, "i": id})
+        }
+        Command::Fast { target: t, half, held } => {
+            let mut m = json!({"t": "fast"});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            m["half"] = json!(u8::from(*half));
+            if let Some(h) = held {
+                m["item"] = json!(h.item);
+                m["hs"] = json!(h.slot);
+                m["g"] = json!(h.drag);
+                if let Some(n) = h.count {
+                    m["n"] = json!(n);
+                }
+            }
+            m
+        }
+        Command::Drop { item, x, y, slot } => {
+            let mut m = json!({"t": "drop", "item": item, "x": x, "y": y});
+            if let Some(slot) = slot {
+                m["hs"] = json!(slot);
+            }
+            m
         }
         _ => return Vec::new(),
     };
@@ -687,6 +739,35 @@ mod tests {
             command_json(&c),
             [json!({"t": "pole_wires", "item": "small-electric-pole", "x": 1280, "y": -512, "i": 9})]
         );
+    }
+
+    #[test]
+    fn fast_says_the_target_and_half_and_the_held_stack_only_when_given() {
+        let target = Target { unit: 7, proto: 3, x: 512, y: -256 };
+        let bare = Command::Fast { target, half: true, held: None };
+        assert_eq!(command_json(&bare), [json!({"t": "fast", "u": 7, "p": 3, "x": 512, "y": -256, "half": 1})]);
+        let held = |count| Command::Fast {
+            target,
+            half: false,
+            held: Some(HeldStack { item: "explosives".into(), slot: 4, drag: 2, count }),
+        };
+        assert_eq!(
+            command_json(&held(Some(50))),
+            [json!({"t": "fast", "u": 7, "p": 3, "x": 512, "y": -256, "half": 0,
+                "item": "explosives", "hs": 4, "g": 2, "n": 50})]
+        );
+        let later = &command_json(&held(None))[0];
+        assert_eq!((later["g"].as_u64(), later.get("n")), (Some(2), None));
+    }
+
+    #[test]
+    fn drop_says_what_where_and_which_slot_only_when_given() {
+        let drop = |slot| Command::Drop { item: "explosives".into(), x: -51200, y: -71680, slot };
+        assert_eq!(
+            command_json(&drop(Some(3))),
+            [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680, "hs": 3})]
+        );
+        assert_eq!(command_json(&drop(None)), [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680})]);
     }
 
     #[test]

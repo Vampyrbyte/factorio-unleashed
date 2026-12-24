@@ -51,7 +51,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use belt_drag::start_due;
 use belts::dir4;
 use camera::{Camera, PanKeys};
-use control::{BuildMode, Controls, build_due, ghost_builds, turn_ghost};
+use control::{BuildMode, Controls, FastDrag, build_due, fast_mode, ghost_builds, mines, turn_ghost};
 use game::{Game, pose_velocity};
 use hand::{Hand, Slot, count, footprint};
 use input_script::{Script, Step};
@@ -608,12 +608,27 @@ impl App {
                 *flag = pressed;
             }
         }
-        // Mining and picking up are off in the map view, where a click drags the camera.
+        // Mining and picking up are off in the map view, where a click drags the camera. A fast
+        // transfer (Ctrl + click) is not mining, though the right button is the mine control too.
         if !spectate && kb.held(Control::Mine, input) {
-            c.mine = pressed && !c.map;
+            c.mine = pressed && !c.map && mines(kb, input, mods);
         }
         if !spectate && kb.held(Control::PickItems, input) {
             c.pick = pressed && !c.map;
+        }
+        // Letting go of a fast transfer's input ends the drag.
+        if !pressed && (kb.held(Control::FastTransfer, input) || kb.held(Control::FastSplit, input)) {
+            c.fast = None;
+        }
+        // A press of a fast transfer starts a drag with the hand's item (none: taking items out).
+        if !spectate
+            && pressed
+            && !c.map
+            && let Some(half) = fast_mode(kb, input, mods)
+            && let Some(game) = self.game.as_ref()
+        {
+            c.fast = Some(FastDrag::start(half, game.hand.item.clone()));
+            c.stop_building();
         }
         self.sync_pan();
         if !spectate {
@@ -633,6 +648,7 @@ impl App {
             }
             self.controls.mine = false;
             self.controls.pick = false;
+            self.controls.fast = None;
             self.controls.stop_building();
             self.sync_pan();
         }
@@ -690,6 +706,22 @@ impl App {
             {
                 game.send(Command::Rotate { target: h.target, reverse });
             }
+        }
+        // Drop: one item of the hand's stack on the spot under the cursor, when the cursor is in the window.
+        // The hand's last item running out is seen when the bridge's next slots arrive (`hand_ran_out`).
+        if kb.pressed(Control::DropCursor, input, mods)
+            && self.cursor_inside
+            && let Some(r) = self.renderer.as_ref()
+        {
+            let (w, h) = r.size();
+            let at = self.camera.screen_to_world(self.cursor, DVec2::new(w as f64, h as f64));
+            if let Some(command) = game.drop_command(at.into()) {
+                game.send(command);
+            }
+        }
+        // The count of the stack a fast transfer left is no longer known once the hand's item changed.
+        if before.item != game.hand.item {
+            game.forget_hand_left();
         }
         if let Some(line) = hand_line(&before, &game.hand, &game.world.main_slots) {
             log::info!("{line}");
@@ -769,15 +801,25 @@ impl App {
                 // is read each frame, so letting go of it mid-drag makes real builds again.
                 let shift = ghost_builds(self.controls.build, self.modifiers.shift_key());
                 // Using up the hand's last item empties the hand and stops building, as in the game
-                // (not a ghost of it).
-                if game.hand_ran_out() {
+                // (not a ghost of it). A fast transfer that put the hand's last items in does the same.
+                // Both are asked, so neither is skipped.
+                let ran_out = game.hand_ran_out();
+                let given_away = game.take_hand_given_away();
+                if ran_out || given_away {
                     self.controls.stop_building();
+                    log::info!("hand: empty");
                 }
                 game.preview =
                     if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
                 game.keep_fitted_dir();
                 turn_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
+                // Building refills the hand from the inventory, so the count a fast transfer left is
+                // no longer known.
+                if self.controls.build.is_some() {
+                    game.forget_hand_left();
+                }
                 build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
+                fast_with_hand(game, &mut self.controls);
                 // The game stands the character while it mines.
                 let mining = self.controls.mine && game.world.player_state.mining.is_some();
                 game.set_walk(ticks, if mining { None } else { self.controls.walk() });
@@ -789,6 +831,7 @@ impl App {
                 game.hovered = None;
                 game.preview = None;
                 self.controls.stop_building();
+                self.controls.fast = None;
             }
             if self.follow
                 && let Some(pose) = pose
@@ -946,6 +989,17 @@ fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
         return Some(if after.mirror { "hand: flipped" } else { "hand: unflipped" }.to_string());
     }
     None
+}
+
+/// Sends a fast transfer drag's command for the entity under the cursor, when the drag is due there (see
+/// `FastDrag::due`). The drag's first entity that gets a command starts it (`started`).
+fn fast_with_hand(game: &mut Game, c: &mut Controls) {
+    let Some(drag) = c.fast.as_mut() else { return };
+    let Some(target) = drag.due(game.fast_target()) else { return };
+    if let Some(command) = game.fast_command(drag, target) {
+        drag.started = true;
+        game.send(command);
+    }
 }
 
 /// Makes a rotate key's turn pressed mid-drag (`Controls::turn_pending`): the drag and the hand turn
