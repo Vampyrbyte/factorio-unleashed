@@ -395,6 +395,9 @@ impl Game {
                     }
                     match &env.msg {
                         ServerMsg::Welcome(_) => {
+                            // Another inventory, maybe: how much of its stack the hand held is of the old one.
+                            self.hand_left = None;
+                            self.fast_item = None;
                             self.belt_sim = Default::default();
                             self.hands = Default::default();
                             self.arm_specs.clear();
@@ -1042,6 +1045,11 @@ impl Game {
     /// the count no longer holds).
     pub fn forget_hand_left(&mut self) {
         self.hand_left = None;
+    }
+
+    /// The hovered entity, when a fast transfer can be made with it (see `holds_items`).
+    pub fn fast_target(&self) -> Option<Target> {
+        self.hovered.map(|h| h.target).filter(|t| holds_items(&self.world, t))
     }
 
     /// The `fast` command for `drag` at `target`. A drag that began with an item puts the hand's stack in
@@ -2343,6 +2351,15 @@ fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
     Some((proto.name.clone(), e.dir))
 }
 
+/// Whether items can be put into the entity under `t` or taken from it by hand, as far as its type says: not for
+/// what grows or lies on the map, nor for a ghost. A fast transfer drag passes over those.
+fn holds_items(world: &World, t: &Target) -> bool {
+    highlight::find_hovered(world, t).is_some_and(|(e, proto)| {
+        let natural = ["resource", "tree", "simple-entity", "cliff", "fish"].contains(&proto.kind.as_str());
+        e.ghost.is_none() && !natural
+    })
+}
+
 /// The `build` command for `p`: the hand's item at the preview's spot (1/256 tile), facing `p.dir`.
 /// `mirror` only when the hand is flipped and the entity can be. A ghost takes nothing from the
 /// slots; a built entity takes its item from the first slot holding it.
@@ -3420,6 +3437,16 @@ mod tests {
     fn a_ghost_resolves_to_the_entity_it_stands_for_with_its_own_facing() {
         let w = chest_world();
         assert_eq!(target_entity(&w, &target(8, 9, 20.0, 12.0)), Some(("wooden-chest".into(), 4)));
+    }
+
+    #[test]
+    fn a_fast_transfer_passes_over_ghosts_and_what_grows_on_the_map() {
+        let mut w = chest_world();
+        assert!(holds_items(&w, &target(7, 3, 12.0, 12.0)), "a chest");
+        assert!(!holds_items(&w, &target(8, 9, 20.0, 12.0)), "a chest's ghost");
+        assert!(!holds_items(&w, &target(99, 3, 12.0, 12.0)), "nothing there");
+        w.entity_protos.get_mut(&3).unwrap().kind = "tree".into();
+        assert!(!holds_items(&w, &target(7, 3, 12.0, 12.0)), "a tree");
     }
 
     #[test]

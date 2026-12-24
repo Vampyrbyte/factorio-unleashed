@@ -983,7 +983,7 @@ fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
 /// `FastDrag::due`). The drag's first entity that gets a command starts it (`started`).
 fn fast_with_hand(game: &mut Game, c: &mut Controls) {
     let Some(drag) = c.fast.as_mut() else { return };
-    let Some(target) = drag.due(game.hovered.map(|h| h.target)) else { return };
+    let Some(target) = drag.due(game.fast_target()) else { return };
     if let Some(command) = game.fast_command(drag, target) {
         drag.started = true;
         game.send(command);
