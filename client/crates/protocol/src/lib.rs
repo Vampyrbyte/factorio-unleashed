@@ -143,6 +143,15 @@ pub enum Command {
         y: i64,
         id: u32,
     },
+    /// Drop one `item` of the hand's stack on the spot `x`, `y` (1/256 tile, as the build's). The bridge
+    /// puts it into the entity there if it takes it, else on a belt or on the ground. `slot`: the main
+    /// inventory slot (1-based) the hand holds it from (`hs`).
+    Drop {
+        item: String,
+        x: i64,
+        y: i64,
+        slot: Option<u32>,
+    },
     /// Ctrl + click: put the hand's stack into `target` (`held`), or take what it has out (`held` None).
     /// `half`: half the stack (the split control). `held` is sent with the hand's stack and its drag
     /// (see `HeldStack`).
@@ -337,7 +346,8 @@ impl Session {
             | Command::Rotate { .. }
             | Command::Build { .. }
             | Command::PoleWires { .. }
-            | Command::Fast { .. }) => command_json(&c),
+            | Command::Fast { .. }
+            | Command::Drop { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -517,6 +527,13 @@ fn command_json(c: &Command) -> Vec<Value> {
                 if let Some(n) = h.count {
                     m["n"] = json!(n);
                 }
+            }
+            m
+        }
+        Command::Drop { item, x, y, slot } => {
+            let mut m = json!({"t": "drop", "item": item, "x": x, "y": y});
+            if let Some(slot) = slot {
+                m["hs"] = json!(slot);
             }
             m
         }
@@ -741,6 +758,16 @@ mod tests {
         );
         let later = &command_json(&held(None))[0];
         assert_eq!((later["g"].as_u64(), later.get("n")), (Some(2), None));
+    }
+
+    #[test]
+    fn drop_says_what_where_and_which_slot_only_when_given() {
+        let drop = |slot| Command::Drop { item: "explosives".into(), x: -51200, y: -71680, slot };
+        assert_eq!(
+            command_json(&drop(Some(3))),
+            [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680, "hs": 3})]
+        );
+        assert_eq!(command_json(&drop(None)), [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680})]);
     }
 
     #[test]

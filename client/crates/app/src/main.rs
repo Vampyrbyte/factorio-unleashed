@@ -707,6 +707,18 @@ impl App {
                 game.send(Command::Rotate { target: h.target, reverse });
             }
         }
+        // Drop: one item of the hand's stack on the spot under the cursor, when the cursor is in the window.
+        // The hand's last item running out is seen in the next frame (`hand_ran_out`).
+        if kb.pressed(Control::DropCursor, input, mods)
+            && self.cursor_inside
+            && let Some(r) = self.renderer.as_ref()
+        {
+            let (w, h) = r.size();
+            let at = self.camera.screen_to_world(self.cursor, DVec2::new(w as f64, h as f64));
+            if let Some(command) = game.drop_command(at.into()) {
+                game.send(command);
+            }
+        }
         // The count of the stack a fast transfer left is no longer known once the hand's item changed.
         if before.item != game.hand.item {
             game.forget_hand_left();

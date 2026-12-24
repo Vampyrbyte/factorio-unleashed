@@ -415,6 +415,14 @@
     "In our window, press your quickbar-1 key, hold your fast entity transfer key over the steel chest north-west of you, keep holding it, move to the wooden chest north-east of you, and let go.",
     "In Factorio's own window, hold the mouse over each chest: the steel one holds 50 explosives, and the wooden one still holds its 10 stone bricks and no explosives."
   ]},
+  {"name": "play-drop-chest", "status": "needs play test", "title": "Your drop item key puts one item of the hand into the chest under the mouse", "at": "-200,-280", "setup": {"clear": 12, "research": true, "items": [["explosives", 5]], "quickbar": ["explosives"], "place": [{"name": "steel-chest", "dx": 0, "dy": -3, "dir": 0}]}, "auto": [{"mouse": [0, -3]}, {"wait_ms": 500}, {"tap": "quick-bar-button-1"}, {"wait_ms": 300}, {"tap": "drop-cursor"}, {"wait_ms": 300}, {"tap": "drop-cursor"}, {"wait_ms": 500}], "expect": {"exact": false, "entities": [{"name": "steel-chest", "dx": 0, "dy": -3, "contents": {"explosives": 2}}], "inventory": {"explosives": -2}, "hand": "explosives"}, "controls": ["quick-bar-button-1", "drop-cursor"], "play": [
+    "In our window, press your quickbar-1 key, hold the mouse over the chest north of you, and press your drop item key twice.",
+    "In Factorio's own window, hold the mouse over the chest: it holds 2 explosives."
+  ]},
+  {"name": "play-drop-ground", "status": "needs play test", "title": "Your drop item key lays one item on the ground under the mouse", "at": "-200,-280", "setup": {"clear": 12, "research": true, "items": [["explosives", 1]], "quickbar": ["explosives"]}, "auto": [{"mouse": [3, -3]}, {"wait_ms": 500}, {"tap": "quick-bar-button-1"}, {"wait_ms": 300}, {"tap": "drop-cursor"}, {"wait_ms": 500}], "expect": {"exact": false, "inventory": {"explosives": -1}, "hand": ""}, "controls": ["quick-bar-button-1", "drop-cursor"], "play": [
+    "In our window, press your quickbar-1 key, hold the mouse over bare ground near you, and press your drop item key once.",
+    "Look at that spot in both windows: one item lies there, the same size and in the same place, with a small shadow at its lower right."
+  ]},
   {"name": "play-tank-window", "title": "A storage tank's window is a plain grey background, with no ground showing through", "at": "-200,-410", "setup": {"clear": 8, "research": true, "place": [{"name": "storage-tank", "dx": -4, "dy": -2, "dir": 0}]}, "controls": [], "play": ["Stand still and look at the storage tank 4 tiles west and 2 tiles north of you. In both windows its window is a plain grey background, with no grass or ground showing through it."]}
  ]
 }

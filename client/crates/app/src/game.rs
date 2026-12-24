@@ -1082,6 +1082,17 @@ impl Game {
         Some(Command::Fast { target, half: drag.half, held })
     }
 
+    /// The `drop` command for one item of the hand's stack, at `at` (tiles). None with an empty hand, or when
+    /// the main inventory holds none of its item (a hand that builds ghosts). The count the hand is known to
+    /// hold is forgotten: the bridge may refuse the drop and doesn't say how many are left.
+    pub fn drop_command(&mut self, at: [f64; 2]) -> Option<Command> {
+        let item = self.hand.item.clone()?;
+        let slot = held_slot(&self.world.main_slots, &item)?;
+        self.forget_hand_left();
+        let [x, y] = fixed_spot(at);
+        Some(Command::Drop { item, x, y, slot: Some(slot) })
+    }
+
     /// Quickbar key `n` (1-10): picks the item on the quickbar's page (see `Hand::quickbar`).
     /// Does nothing without build data.
     pub fn quickbar_key(&mut self, n: u8) {

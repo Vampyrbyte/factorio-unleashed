@@ -37,6 +37,8 @@ pub enum Control {
     FastTransfer,
     /// The same with half the stack (Ctrl + right click by default).
     FastSplit,
+    /// Drop one item of the held stack on the spot under the cursor (Z by default).
+    DropCursor,
     /// quick-bar-button-1 to 10: the number (1-10).
     QuickBar(u8),
 }
@@ -57,7 +59,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 30] = [
+    pub const ALL: [Control; 31] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -78,6 +80,7 @@ impl Control {
         Control::FlipVertical,
         Control::FastTransfer,
         Control::FastSplit,
+        Control::DropCursor,
         Control::QuickBar(1),
         Control::QuickBar(2),
         Control::QuickBar(3),
@@ -113,6 +116,7 @@ impl Control {
             Control::FlipVertical => "flip-vertical",
             Control::FastTransfer => "fast-entity-transfer",
             Control::FastSplit => "fast-entity-split",
+            Control::DropCursor => "drop-cursor",
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
@@ -322,7 +326,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 30] = [
+const DEFAULTS: [(&str, &str, &str); 31] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -343,6 +347,7 @@ const DEFAULTS: [(&str, &str, &str); 30] = [
     ("flip-vertical", "V", ""),
     ("fast-entity-transfer", "CONTROL + mouse-button-1", ""),
     ("fast-entity-split", "CONTROL + mouse-button-2", ""),
+    ("drop-cursor", "Z", ""),
     ("quick-bar-button-1", "1", ""),
     ("quick-bar-button-2", "2", ""),
     ("quick-bar-button-3", "3", ""),
@@ -643,6 +648,13 @@ mod tests {
             Input::Mouse(MouseButton::Left),
             Mods { control: true, ..Mods::default() }
         ));
+    }
+
+    #[test]
+    fn the_drop_control_defaults_to_z_and_is_read_by_its_config_name() {
+        let kb = Keybinds::parse("");
+        assert_eq!(kb.bindings(Control::DropCursor), &[Binding { mods: Mods::default(), input: key(KeyCode::KeyZ) }]);
+        assert_eq!(Control::from_name("drop-cursor"), Some(Control::DropCursor));
     }
 
     #[test]
