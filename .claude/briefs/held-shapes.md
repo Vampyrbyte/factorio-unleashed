@@ -108,3 +108,46 @@ surface message; set again, None after the welcome.
 
 **Acceptance (every commit):** `cargo fmt`, `cargo clippy --workspace --all-targets` without warnings, `cargo test --workspace`. Afterwards a tester repeats the
 held-item captures and captures tanks in all four directions.
+
+---
+
+## HS4 (client): a real pipe that meets a ghost keeps its cover
+
+Found by the user in look.py (`play-ghost-pipe-cover-joins`), measured 2026-12-24 with 26 pairs of real and ghost pipes, pipes-to-ground, a pump, walls, heat pipes and machines:
+
+- The game's connections join a real pipe and a ghost, and the bridge's `fk` and `pc` say so. The pieces drawn are the joined ones, as now. But the **real** one's cover on that side is drawn
+  too, on the ghost's tile. A ghost to the south or east is drawn over that cover (it shows through); over a ghost to the north or west the cover is drawn on top.
+- A ghost's own cover towards a real pipe isn't drawn, nor are covers between two ghosts or two real ones. Walls and heat pipes look the same in both already.
+
+Ours takes the cover off, and as a pipe-to-ground's own picture ends at the tile's edge, the ghost looks cut off flat.
+
+**Goal:** a real pipe, pipe-to-ground or machine shows its cover where it is joined to a ghost, under a ghost to the south or east and over one to the north or west.
+
+**Files:** `client/crates/app/src/joints.rs`, `client/crates/app/src/game.rs`, `client/crates/app/src/graphics.rs`.
+
+**Interfaces:**
+- `Joints` gets `ghost_ends: HashSet<(i64, i64)>`: the tiles where a ghost has a pipe connection of its own (normal ones, not underground), emptied by `clear`.
+  `pub fn add_ghost_end(&mut self, at: [f64; 2])` (tiles; stores the tile it is in) and `pub fn meets_ghost(&self, next: [f64; 2]) -> bool`.
+- `Placed` gets `pub ghost_ends: &'a [[i64; 2]]`: the joined connections that lead to a ghost, as offsets of the neighbouring tile from the entity (1/256 tiles, like `Fluid::World`'s).
+  Empty for ghosts, previews and everything else.
+
+**Steps:**
+1. `game.rs`, where `self.joints` is filled each frame: for a ghost whose prototype has fluid boxes in the graphics database (`fluid.by_name`), `add_ghost_end` with the tile each of its
+   connections starts from: for each that isn't underground, the connection's own position turned as `fluid::placed` turns it (with `e.dir`, `e.mirror`), not the tile it leads to.
+2. `game.rs`, drawing a real entity: `ghost_ends` is, of its joined connections, those whose neighbouring tile `meets_ghost`. Joined connections are `e.fluid_joined`; for a
+   `pipe` or `infinity-pipe` they are the sides in `e.joined`, as offsets of 256 to the north, east, south and west. No list is made when `Joints::ghost_ends` is empty.
+3. `graphics.rs`, `fluid_layers`: a connection whose offset is in `e.ghost_ends` is drawn with its cover, whatever `Fluid::World` says of it; the result also says whether it is
+   such a cover and leads south or east. A plain pipe's `Fluid::World` has empty lists, so only these connections are drawn for it.
+4. `graphics.rs`, drawing them: such a cover (not its shadow) that leads south or east gets the pass `PLACED_GHOST_PASS` and `RenderLayer::Decals`, without ghost flags, so it is drawn just before the
+   ghosts. All others keep their key.
+
+**Out of scope:** a ghost's open cover over a real entity north or west of it (ghosts are drawn before all real entities); the ghosts' brightness; the bridge.
+
+**Tests:**
+- `joints.rs`: `meets_ghost` is true for any point in a tile added, false for the next tile and after `clear`.
+- `graphics.rs` (the `stub` of `fluid_graphics`, whose connection leads south): joined and in `ghost_ends`: the picture and the cover, the cover's key in `PLACED_GHOST_PASS` with no
+  `SPRITE_GHOST` flag, sorting before a placed ghost's; joined alone: the picture only, as now.
+- `game.rs`: the offsets for a real pipe with a ghost pipe south (joined bit south): `[[0, 256]]`; with a real pipe there: none; for a real pipe-to-ground facing a ghost
+  pipe-to-ground (`fluid_joined` `[[0, 256]]`): `[[0, 256]]`; a ghost gives none.
+
+**Acceptance:** as HS1 to HS3. A tester then captures the pairs again.
