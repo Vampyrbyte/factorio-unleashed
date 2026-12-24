@@ -148,6 +148,7 @@ mod tests {
             mirror: false,
             joined: 0,
             heat_joined: 0,
+            cliff: None,
         }
     }
 
