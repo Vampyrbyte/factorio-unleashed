@@ -19,8 +19,8 @@ repositories and can be built in parallel. JS2 is three steps built one after an
   right wall (then the picture's own shift), over the top two walls and under the bottom two.
 - **Wall beside a gate** (the gate's line leads into the wall): over the wall's piece, `pictures.gate_connection_patch`
   and over that `wall_diode_red`, each the frame of the gate's side (0 north, 1 east, 2 south, 3 west), at the wall's
-  centre plus the picture's shift. (Green is for an open gate. The client draws every gate closed: the bridge sends
-  no gate state.)
+  centre plus the picture's shift. (Green is for an open gate. The client draws every gate closed for now: the
+  bridge sends gates' state in `st`, but the client doesn't read it yet.)
 - **Gates**: `vertical_animation` facing north or south, `horizontal_animation` facing east or west. A vertical gate
   with a wall to its south also draws its own `wall_patch`, over the gate and under that wall.
 - `LuaEntity.wall_neighbours` on a real wall or gate gives `{north=, east=, south=, west=}`: walls, gates and ghosts of them
