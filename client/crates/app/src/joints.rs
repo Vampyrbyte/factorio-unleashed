@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use unleashed_world::{Entity, EntityProto};
+
 /// North, as the bridge's side bit.
 pub const N: u8 = 1;
 /// East, as the bridge's side bit.
@@ -120,9 +122,16 @@ impl Joints {
         self.walls.clear();
     }
 
-    /// Adds an entity (or ghost, by its ghost prototype's `kind`) with its joined sides. Other kinds are
-    /// ignored.
-    pub fn add(&mut self, kind: &str, x: i64, y: i64, joined: u8) {
+    /// Adds an entity, or a ghost by the prototype it stands for (`ghost`), with its joined sides. `protos` are
+    /// the world's entity prototypes; an entity whose prototype is unknown is left out.
+    pub fn add_entity(&mut self, e: &Entity, protos: &HashMap<u32, EntityProto>) {
+        if let Some(p) = protos.get(&e.ghost.unwrap_or(e.proto)) {
+            self.add(&p.kind, e.x, e.y, e.joined);
+        }
+    }
+
+    /// Adds a thing of `kind` at (x, y) with its joined sides. Other kinds are ignored.
+    fn add(&mut self, kind: &str, x: i64, y: i64, joined: u8) {
         match kind {
             "pipe" | "infinity-pipe" => {
                 self.pipes.insert(tile(x, y), joined);
@@ -170,6 +179,39 @@ mod tests {
     fn put(joints: &mut Joints, kind: &str, tx: i64, ty: i64, joined: u8) {
         let (x, y) = at(tx, ty);
         joints.add(kind, x, y, joined);
+    }
+
+    /// A world's prototype of `kind`, for `add_entity`.
+    fn proto(kind: &str) -> EntityProto {
+        EntityProto { name: kind.into(), kind: kind.into(), selection: [0.0; 4], map_colour: [0; 3] }
+    }
+
+    /// An entity (or a ghost, when `ghost` is its real prototype's id) of prototype `proto` on tile (tx, ty).
+    fn entity(proto: u32, ghost: Option<u32>, tx: i64, ty: i64, joined: u8) -> Entity {
+        let (x, y) = at(tx, ty);
+        let extra = ghost.map(|g| serde_json::json!({"gh": g}));
+        let record = unleashed_protocol::EntityRecord { unit: 1, proto, x, y, dir: 0, extra };
+        Entity { joined, ..Entity::from(&record) }
+    }
+
+    #[test]
+    fn add_entity_takes_real_pipes_and_ghosts_by_their_kind_and_skips_the_rest() {
+        // Prototype 10 is the ghost prototype: a ghost is its real prototype's kind (`ghost`).
+        let protos =
+            HashMap::from([(1, proto("pipe")), (2, proto("wall")), (3, proto("lamp")), (10, proto("entity-ghost"))]);
+        let mut joints = Joints::default();
+        joints.add_entity(&entity(1, None, 0, 0, E | W), &protos);
+        joints.add_entity(&entity(10, Some(1), 1, 0, N | S), &protos);
+        joints.add_entity(&entity(2, None, 2, 0, S), &protos);
+        joints.add_entity(&entity(10, Some(2), 3, 0, E), &protos);
+        joints.add_entity(&entity(3, None, 4, 0, E | W), &protos);
+        joints.add_entity(&entity(99, None, 5, 0, E | W), &protos);
+        assert_eq!(joints.pipes.get(&(0, 0)), Some(&(E | W)), "a real pipe");
+        assert_eq!(joints.pipes.get(&(1, 0)), Some(&(N | S)), "a ghost pipe, by its real kind");
+        assert_eq!(joints.walls.get(&(2, 0)), Some(&S), "a wall");
+        assert_eq!(joints.walls.get(&(3, 0)), Some(&E), "a ghost wall, by its real kind");
+        assert!(!joints.pipes.contains_key(&(4, 0)) && !joints.walls.contains_key(&(4, 0)), "a lamp adds nothing");
+        assert!(!joints.pipes.contains_key(&(5, 0)), "an unknown prototype adds nothing");
     }
 
     #[test]

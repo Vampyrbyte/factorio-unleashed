@@ -1178,7 +1178,7 @@ impl Game {
                     }
                     self.ghost_belts.add(&p.kind, e.x, e.y, crate::belts::dir4(e.dir));
                     // Pipes and walls, real or ghost, decide their neighbours' pieces.
-                    self.joints.add(&p.kind, e.x, e.y, e.joined);
+                    self.joints.add_entity(e, &w.entity_protos);
                 }
             }
         }

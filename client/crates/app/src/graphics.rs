@@ -195,8 +195,6 @@ fn indication_angle(pickup: [f64; 2], drop: [f64; 2]) -> f32 {
     dx.atan2(-dy) as f32
 }
 
-/// The sort key's pass for shadows: between the ground (0) and the placed ghosts, and drawn into the
-/// renderer's shadow buffer.
 /// The picture under a pipe's window piece, by the piece's name (the key of `vertical_window_background` in
 /// the pipe's pictures, or the horizontal one).
 fn window_background(piece: Option<&str>) -> Option<&'static str> {
@@ -207,6 +205,8 @@ fn window_background(piece: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// The sort key's pass for shadows: between the ground (0) and the placed ghosts, and drawn into the
+/// renderer's shadow buffer.
 const SHADOW_PASS: u8 = 1;
 
 /// The sort key's pass for pole supply areas: after the shadows and before the placed ghosts, blended
@@ -316,7 +316,7 @@ pub struct Placed<'a> {
     /// The pipe connections to draw (see `Fluid`).
     pub fluid: Fluid<'a>,
     /// The named piece of the picture (a pipe's `straight_vertical`, a gate's `vertical_animation`), from
-    /// its neighbours (see `joints::joint_looks`); None: the usual pick.
+    /// its neighbours (see `game::joint_looks`); None: the usual pick.
     pub piece: Option<&'static str>,
     /// A wall's and a gate's extra pictures (see `WallExtras`).
     pub wall: WallExtras,
@@ -964,7 +964,7 @@ impl Graphics {
             };
             drawn |= self.push_frame(layer, layer_at, centre, layer.size_tiles(), tint, key, last, out);
         }
-        // A wall's extras (see `joints::joint_looks`): a joined gate's patch and diode on the wall, the block's
+        // A wall's extras (see `game::joint_looks`): a joined gate's patch and diode on the wall, the block's
         // filling half a tile west, and a gate's patch over the gate. In the entity's pass and layer, from
         // sub-key 200 up, in this order.
         let mut extras: Vec<ExtraLayers> = Vec::new();
