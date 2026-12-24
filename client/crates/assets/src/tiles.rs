@@ -375,11 +375,13 @@ const LAYER_GROUPS: [(&str, i32); 6] =
 /// The group of a tile without a `layer_group`.
 const DEFAULT_GROUP: &str = "ground-natural";
 
-/// The first layer of a group; an unknown one counts as the default.
-fn group_start(group: &str) -> i32 {
+/// Layer `layer` of a group, counted over all groups; past the last one it starts again at the lowest, as documented.
+/// An unknown group counts as the default.
+fn draw_layer(group: &str, layer: i32) -> i32 {
     let at = |name: &str| LAYER_GROUPS.iter().position(|(n, _)| *n == name);
     let index = at(group).or_else(|| at(DEFAULT_GROUP)).unwrap_or(0);
-    LAYER_GROUPS[..index].iter().map(|(_, size)| size).sum()
+    let size = |groups: &[(&str, i32)]| groups.iter().map(|(_, size)| size).sum::<i32>();
+    (size(&LAYER_GROUPS[..index]) + layer).rem_euclid(size(&LAYER_GROUPS))
 }
 
 fn num(v: &Value, key: &str) -> Option<f64> {
@@ -391,7 +393,7 @@ impl TileGraphics {
     pub fn from_prototype(proto: &Value) -> Option<Self> {
         let variants = proto.get("variants")?;
         let group = proto.get("layer_group").and_then(Value::as_str).unwrap_or(DEFAULT_GROUP);
-        let layer = group_start(group) + num(proto, "layer").unwrap_or(0.0) as i32;
+        let layer = draw_layer(group, num(proto, "layer").unwrap_or(0.0) as i32);
         let pictures = Self::pictures(variants)?;
         let empty = variants.get("empty_transitions").and_then(Value::as_bool) == Some(true);
         let special = proto
@@ -487,5 +489,7 @@ mod tests {
         assert!(water < grass && grass < concrete, "{water} {grass} {concrete}");
         assert_eq!(grass, tile(26, Some("ground-natural")), "natural is the default");
         assert_eq!((water, grass, concrete), (67, 170, 413));
+        assert_eq!(tile(5, Some("no such group")), tile(5, None), "an unknown group is the default");
+        assert_eq!((tile(0, Some("top")), tile(1, Some("top"))), (528, 0), "past the top it starts again");
     }
 }
