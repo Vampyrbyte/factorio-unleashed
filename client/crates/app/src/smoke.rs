@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use unleashed_assets::SmokeLook;
 
-/// The most puffs drawn at once. Past it every plume is thinned alike when drawn (see `Smoke::puffs`).
+/// The most puffs drawn at once. Near it (past 95 %) every plume is thinned alike when drawn (see `Smoke::puffs`).
 /// A steam engine keeps up to about 190 in the air.
 pub const MAX_PUFFS: usize = 16384;
 /// The most puffs kept in the air: about 800 steam engines' plumes. Past it the plumes are thinned as
@@ -272,7 +272,7 @@ impl Smoke {
     }
 
     /// Appends the puffs to draw to `out`, `frac` of the way from the previous tick to the current one.
-    /// Past `MAX_PUFFS` in the air every plume is thinned alike, so at most `MAX_PUFFS` are drawn.
+    /// Past `0.95 * MAX_PUFFS` in the air every plume is thinned alike, so at most `MAX_PUFFS` are drawn.
     pub fn puffs(&self, frac: f64, looks: &HashMap<String, SmokeLook>, out: &mut Vec<DrawnPuff>) {
         let Some(tick) = self.tick else {
             return;
