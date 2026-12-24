@@ -287,6 +287,7 @@ mod tests {
             fluid_joined: vec![],
             fluid_open: vec![],
             mirror: false,
+            joined: 0,
         };
         w.chunks.get_mut(&(0, 0)).unwrap().entities.push(e);
     }

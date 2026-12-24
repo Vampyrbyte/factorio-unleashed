@@ -237,6 +237,17 @@ pub enum Fluid<'a> {
     World { joined: &'a [[i64; 2]], open: &'a [[i64; 2]], mirror: bool },
 }
 
+/// The extra pictures of a wall or gate, from its neighbours (see `joints`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WallExtras {
+    /// A wall's joined gates, as N/E/S/W bits: each gate's connection patch and diode go on the wall.
+    pub gates: u8,
+    /// The wall is the top right of a 2x2 block of walls, so the block's filling is drawn.
+    pub filling: bool,
+    /// A vertical gate with a wall to its south: the gate draws its own patch over itself.
+    pub patch: bool,
+}
+
 /// One entity to draw: prototype name, position in 1/256 tiles, direction, variation.
 pub struct Placed<'a> {
     pub name: &'a str,
@@ -286,6 +297,13 @@ pub struct Placed<'a> {
     pub ghost: bool,
     /// The pipe connections to draw (see `Fluid`).
     pub fluid: Fluid<'a>,
+    /// The named piece of the picture (a pipe's `straight_vertical`, a gate's `vertical_animation`), from
+    /// its neighbours (see `joints::joint_looks`); None: the usual pick.
+    pub piece: Option<&'static str>,
+    /// A wall's and a gate's extra pictures (see `WallExtras`).
+    // Not read until the extra pictures are drawn (JS2b).
+    #[allow(dead_code)]
+    pub wall: WallExtras,
 }
 
 /// A wire to draw, in tiles: the ends of the wire, and of its shadow.
@@ -794,6 +812,7 @@ impl Graphics {
             belt_output: e.belt_output,
             stage,
             pose: e.mover.map_or(0, |m| m.pose),
+            piece: e.piece,
         };
         let Some(layers) = Self::resolve_layers(db, &mut self.resolved, e.name, sel) else { return false };
         let render_layer = match e.belt {
@@ -2397,6 +2416,8 @@ mod tests {
             layer,
             ghost,
             fluid: Fluid::None,
+            piece: None,
+            wall: WallExtras::default(),
         }
     }
 
@@ -2774,6 +2795,8 @@ mod tests {
             layer: tint.map(|_| RenderLayer::AirObject),
             ghost: false,
             fluid,
+            piece: None,
+            wall: WallExtras::default(),
         }
     }
 

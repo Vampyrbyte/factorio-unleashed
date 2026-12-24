@@ -1,0 +1,355 @@
+//! Which piece of a pipe, heat pipe or wall to draw, from the sides each one is joined to.
+//!
+//! The bridge sends the joined sides (`pc` for pipes, `jn` for walls, gates and heat pipes); the game
+//! picks the picture from them, so the client does too. [`Joints`] holds the pipes and walls of the view
+//! by tile, for the questions that look at neighbours (pipe windows, a wall's filling). Pure functions,
+//! tested without a game.
+
+use std::collections::HashMap;
+
+/// North, as the bridge's side bit.
+pub const N: u8 = 1;
+/// East, as the bridge's side bit.
+pub const E: u8 = 2;
+/// South, as the bridge's side bit.
+pub const S: u8 = 4;
+/// West, as the bridge's side bit.
+pub const W: u8 = 8;
+
+const NS: u8 = N | S;
+const EW: u8 = E | W;
+const NE: u8 = N | E;
+const NW: u8 = N | W;
+const SE: u8 = S | E;
+const SW: u8 = S | W;
+const ES: u8 = E | S;
+const ESW: u8 = E | S | W;
+const NEW: u8 = N | E | W;
+const NES: u8 = N | E | S;
+const NSW: u8 = N | S | W;
+const ALL: u8 = N | E | S | W;
+
+/// The piece of a pipe with these joined sides (`sides`, N/E/S/W bits). `window` says the straight pipe
+/// has a window (see [`Joints::window`]); only a straight pipe can have one.
+pub fn pipe_piece(sides: u8, window: bool) -> &'static str {
+    match sides & ALL {
+        NS if window => "straight_vertical_window",
+        NS => "straight_vertical",
+        EW if window => "straight_horizontal_window",
+        EW => "straight_horizontal",
+        NE => "corner_up_right",
+        NW => "corner_up_left",
+        SE => "corner_down_right",
+        SW => "corner_down_left",
+        NEW => "t_up",
+        ESW => "t_down",
+        NES => "t_right",
+        NSW => "t_left",
+        ALL => "cross",
+        N => "ending_up",
+        S => "ending_down",
+        E => "ending_right",
+        W => "ending_left",
+        // No sides: a lone pipe.
+        _ => "straight_vertical_single",
+    }
+}
+
+/// The piece of a heat pipe with these joined sides. Heat pipes have no windows; their corners are named
+/// for the two sides they join in the other order.
+pub fn heat_pipe_piece(sides: u8) -> &'static str {
+    match sides & ALL {
+        NS => "straight_vertical",
+        EW => "straight_horizontal",
+        NE => "corner_right_up",
+        NW => "corner_left_up",
+        SE => "corner_right_down",
+        SW => "corner_left_down",
+        NEW => "t_up",
+        ESW => "t_down",
+        NES => "t_right",
+        NSW => "t_left",
+        ALL => "cross",
+        N => "ending_up",
+        S => "ending_down",
+        E => "ending_right",
+        W => "ending_left",
+        // No sides: a lone heat pipe.
+        _ => "single",
+    }
+}
+
+/// The piece of a wall joined to these sides. Only joined walls count: the high bits (gates) and the
+/// north side change nothing.
+pub fn wall_piece(joined: u8) -> &'static str {
+    match joined & ESW {
+        E => "ending_right",
+        S => "straight_vertical",
+        W => "ending_left",
+        EW => "straight_horizontal",
+        ES => "corner_right_down",
+        SW => "corner_left_down",
+        ESW => "t_up",
+        // No walls beside it: a lone wall.
+        _ => "single",
+    }
+}
+
+/// Whether a pipe's joined sides run straight through: exactly north and south, or east and west.
+fn is_straight(sides: u8) -> bool {
+    matches!(sides & ALL, NS | EW)
+}
+
+/// The pipes, infinity pipes and walls of the view by tile, each with its joined sides. Fill it with
+/// real entities and ghosts, then ask about neighbours. Positions are in 1/256 tiles.
+#[derive(Default)]
+pub struct Joints {
+    pipes: HashMap<(i64, i64), u8>,
+    walls: HashMap<(i64, i64), u8>,
+}
+
+/// The tile a 1/256-tile position is in.
+fn tile(x: i64, y: i64) -> (i64, i64) {
+    (x.div_euclid(256), y.div_euclid(256))
+}
+
+impl Joints {
+    /// Forgets everything.
+    pub fn clear(&mut self) {
+        self.pipes.clear();
+        self.walls.clear();
+    }
+
+    /// Adds an entity (or ghost, by its ghost prototype's `kind`) with its joined sides. Other kinds are
+    /// ignored.
+    pub fn add(&mut self, kind: &str, x: i64, y: i64, joined: u8) {
+        match kind {
+            "pipe" | "infinity-pipe" => {
+                self.pipes.insert(tile(x, y), joined);
+            }
+            "wall" => {
+                self.walls.insert(tile(x, y), joined);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the pipe at (x, y), joined to `sides`, has a window. Only a straight pipe (exactly north and
+    /// south, or east and west) can. It has one when its tile's x + y is odd, or when either pipe it joins
+    /// isn't a straight pipe too (an end, a corner, a tee, a pipe-to-ground or a machine).
+    pub fn window(&self, x: i64, y: i64, sides: u8) -> bool {
+        let (tx, ty) = tile(x, y);
+        let (a, b) = match sides & ALL {
+            NS => ((tx, ty - 1), (tx, ty + 1)),
+            EW => ((tx - 1, ty), (tx + 1, ty)),
+            _ => return false,
+        };
+        let straight = |t: (i64, i64)| self.pipes.get(&t).is_some_and(|j| is_straight(*j));
+        (tx + ty).rem_euclid(2) == 1 || !straight(a) || !straight(b)
+    }
+
+    /// Whether the wall at (x, y), joined to `joined`, is the top right wall of a 2x2 block of walls. Its
+    /// west and south walls are joined to it, and the wall to its west is joined to the one south of it.
+    /// That wall draws the block's filling.
+    pub fn filled(&self, x: i64, y: i64, joined: u8) -> bool {
+        let (tx, ty) = tile(x, y);
+        joined & W != 0 && joined & S != 0 && self.walls.get(&(tx - 1, ty)).is_some_and(|west| west & S != 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The centre of tile (tx, ty), in 1/256 tiles.
+    fn at(tx: i64, ty: i64) -> (i64, i64) {
+        (tx * 256 + 128, ty * 256 + 128)
+    }
+
+    /// Adds a thing of `kind` on tile (tx, ty) with its joined sides.
+    fn put(joints: &mut Joints, kind: &str, tx: i64, ty: i64, joined: u8) {
+        let (x, y) = at(tx, ty);
+        joints.add(kind, x, y, joined);
+    }
+
+    #[test]
+    fn pipe_pieces_follow_the_joined_sides() {
+        let cases = [
+            (0, "straight_vertical_single"),
+            (N | S, "straight_vertical"),
+            (E | W, "straight_horizontal"),
+            (N | E, "corner_up_right"),
+            (N | W, "corner_up_left"),
+            (S | E, "corner_down_right"),
+            (S | W, "corner_down_left"),
+            (N | E | W, "t_up"),
+            (E | S | W, "t_down"),
+            (N | E | S, "t_right"),
+            (N | S | W, "t_left"),
+            (ALL, "cross"),
+            (N, "ending_up"),
+            (S, "ending_down"),
+            (E, "ending_right"),
+            (W, "ending_left"),
+        ];
+        for (sides, piece) in cases {
+            assert_eq!(pipe_piece(sides, false), piece, "sides {sides:04b}");
+        }
+    }
+
+    #[test]
+    fn a_straight_pipe_with_a_window_takes_the_window_piece() {
+        assert_eq!(pipe_piece(N | S, true), "straight_vertical_window");
+        assert_eq!(pipe_piece(E | W, true), "straight_horizontal_window");
+        assert_eq!(pipe_piece(N | E, true), "corner_up_right", "only straight pipes have windows");
+    }
+
+    #[test]
+    fn heat_pipe_pieces_follow_the_joined_sides() {
+        let cases = [
+            (0, "single"),
+            (N | S, "straight_vertical"),
+            (E | W, "straight_horizontal"),
+            (N | E, "corner_right_up"),
+            (N | W, "corner_left_up"),
+            (S | E, "corner_right_down"),
+            (S | W, "corner_left_down"),
+            (N | E | W, "t_up"),
+            (E | S | W, "t_down"),
+            (N | E | S, "t_right"),
+            (N | S | W, "t_left"),
+            (ALL, "cross"),
+            (N, "ending_up"),
+            (S, "ending_down"),
+            (E, "ending_right"),
+            (W, "ending_left"),
+        ];
+        for (sides, piece) in cases {
+            assert_eq!(heat_pipe_piece(sides), piece, "sides {sides:04b}");
+        }
+    }
+
+    #[test]
+    fn wall_pieces_follow_the_joined_walls_and_ignore_north_and_gates() {
+        let cases = [
+            (0, "single"),
+            (S, "straight_vertical"),
+            (E, "ending_right"),
+            (W, "ending_left"),
+            (E | W, "straight_horizontal"),
+            (E | S, "corner_right_down"),
+            (W | S, "corner_left_down"),
+            (E | S | W, "t_up"),
+        ];
+        for (joined, piece) in cases {
+            assert_eq!(wall_piece(joined), piece, "joined {joined:08b}");
+            assert_eq!(wall_piece(joined | N), piece, "north changes nothing");
+            assert_eq!(wall_piece(joined | 0x80), piece, "a gate changes nothing");
+        }
+    }
+
+    #[test]
+    fn a_run_of_six_pipes_has_windows_by_the_tile_parity_inside_it() {
+        // Six pipes along a row, from tile x0: the ends are endings, so the pipes beside them always have
+        // a window. Between them a pipe has one only on an odd tile.
+        for x0 in [0, 1] {
+            let mut joints = Joints::default();
+            for i in 0..6 {
+                let sides = match i {
+                    0 => E,
+                    5 => W,
+                    _ => E | W,
+                };
+                put(&mut joints, "pipe", x0 + i, 0, sides);
+            }
+            let window = |i: i64| {
+                let (x, y) = at(x0 + i, 0);
+                joints.window(x, y, E | W)
+            };
+            for i in 1..5 {
+                let odd = (x0 + i).rem_euclid(2) == 1;
+                let beside_end = i == 1 || i == 4;
+                assert_eq!(window(i), odd || beside_end, "run from {x0}, pipe {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pipe_beside_something_that_is_not_a_straight_pipe_has_a_window() {
+        // An even tile with a straight pipe to the east and nothing (a machine, say) to the west.
+        let mut joints = Joints::default();
+        put(&mut joints, "pipe", 2, 0, E | W);
+        put(&mut joints, "pipe", 3, 0, E | W);
+        let (x, y) = at(2, 0);
+        assert!(joints.window(x, y, E | W), "the west side isn't a straight pipe");
+        // Both neighbours straight on an even tile: no window.
+        put(&mut joints, "pipe", 1, 0, E | W);
+        assert!(!joints.window(x, y, E | W), "both neighbours straight, even tile");
+    }
+
+    #[test]
+    fn a_window_needs_a_straight_pipe() {
+        let mut joints = Joints::default();
+        put(&mut joints, "pipe", 1, 0, E | W);
+        let (x, y) = at(1, 0);
+        assert!(!joints.window(x, y, N | E), "a corner has none");
+        assert!(!joints.window(x, y, 0), "a lone pipe has none");
+    }
+
+    #[test]
+    fn infinity_pipes_count_as_pipes_and_other_kinds_do_not() {
+        let mut joints = Joints::default();
+        put(&mut joints, "infinity-pipe", -1, 0, E | W);
+        put(&mut joints, "pipe", 0, 0, E | W);
+        put(&mut joints, "pipe", 1, 0, E | W);
+        let (x, y) = at(0, 0);
+        assert!(!joints.window(x, y, E | W), "an infinity pipe to the west is straight, so both sides are");
+        // A pipe-to-ground to the east is not in the map, so the pipe on tile 2 has a window.
+        put(&mut joints, "pipe-to-ground", 3, 0, E | W);
+        put(&mut joints, "pipe", 2, 0, E | W);
+        let (x, y) = at(2, 0);
+        assert!(joints.window(x, y, E | W), "a pipe-to-ground isn't a straight pipe");
+        // A gate is not a pipe either: the pipe on tile 4 has a window next to one.
+        put(&mut joints, "gate", 5, 0, E | W);
+        put(&mut joints, "pipe", 4, 0, E | W);
+        let (x, y) = at(4, 0);
+        assert!(joints.window(x, y, E | W), "a gate isn't a straight pipe");
+    }
+
+    /// Walls of a 2x2 block at tiles (0,0)..(1,1), joined as the game joins them.
+    fn block() -> Joints {
+        let mut joints = Joints::default();
+        let walls = [((0, 0), E | S), ((1, 0), W | S), ((0, 1), N | E), ((1, 1), N | W)];
+        for ((tx, ty), joined) in walls {
+            let (x, y) = at(tx, ty);
+            joints.add("wall", x, y, joined);
+        }
+        joints
+    }
+
+    #[test]
+    fn only_the_top_right_wall_of_a_block_is_filled() {
+        let joints = block();
+        let filled = |tx, ty, joined| {
+            let (x, y) = at(tx, ty);
+            joints.filled(x, y, joined)
+        };
+        assert!(filled(1, 0, W | S), "the top right wall");
+        assert!(!filled(0, 0, E | S), "the top left wall");
+        assert!(!filled(0, 1, N | E), "the bottom left wall");
+        assert!(!filled(1, 1, N | W), "the bottom right wall");
+    }
+
+    #[test]
+    fn an_l_of_three_walls_has_no_filling() {
+        // Walls at (0,0), (0,1) and (1,1): the top right tile (1,0) is empty, so nothing is filled.
+        let mut joints = Joints::default();
+        joints.add("wall", at(0, 0).0, at(0, 0).1, E | S);
+        joints.add("wall", at(0, 1).0, at(0, 1).1, N | E);
+        joints.add("wall", at(1, 1).0, at(1, 1).1, N | W);
+        let (x, y) = at(1, 1);
+        assert!(!joints.filled(x, y, N | W));
+        let (x, y) = at(0, 1);
+        assert!(!joints.filled(x, y, N | E));
+    }
+}
