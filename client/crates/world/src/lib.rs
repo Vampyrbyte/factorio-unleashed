@@ -9,12 +9,37 @@ pub mod walk;
 use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
-    CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, NamedProtos,
-    ServerMsg, Sky, States,
+    CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, FloorItem,
+    GroundItem, Guns, NamedProtos, PickedUp, ServerMsg, Sky, States,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
 pub const TILES_PER_CHUNK: usize = (CHUNK_SIZE * CHUNK_SIZE) as usize;
+
+/// The cliff pieces the dump names (the orientations of a cliff prototype, with underscores): the 12 pairs of
+/// different sides and the 8 that end in `none`.
+pub const CLIFF_PIECES: [&str; 20] = [
+    "north_to_south",
+    "south_to_north",
+    "east_to_west",
+    "west_to_east",
+    "north_to_east",
+    "north_to_west",
+    "south_to_east",
+    "south_to_west",
+    "east_to_north",
+    "east_to_south",
+    "west_to_north",
+    "west_to_south",
+    "none_to_north",
+    "none_to_east",
+    "none_to_south",
+    "none_to_west",
+    "north_to_none",
+    "east_to_none",
+    "south_to_none",
+    "west_to_none",
+];
 
 #[derive(Debug, Clone)]
 pub struct EntityProto {
@@ -76,6 +101,12 @@ pub struct Entity {
     /// Reactors: the heat connections joined to another entity, as bit i - 1 for connection i (`extra.hc`).
     /// 0 without any, and on other entities.
     pub heat_joined: u32,
+    /// A cliff's piece (`extra.co`, its hyphens as underscores), an entry of `CLIFF_PIECES`. None for other
+    /// entities, and for a name that isn't a piece.
+    pub cliff: Option<&'static str>,
+    /// Marked for deconstruction (`extra.d` is 1): the game draws a red cross on it. A record sent again
+    /// without `d` is not marked any more.
+    pub marked: bool,
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
@@ -127,6 +158,11 @@ impl From<&EntityRecord> for Entity {
         // The joined sides: `pc` for pipes, `jn` for walls and heat pipes. The bridge sends one of them.
         let side_bits = |key: &str| extra.and_then(|e| e.get(key)).and_then(|v| u8::try_from(v.as_u64()?).ok());
         let joined = side_bits("pc").or_else(|| side_bits("jn")).unwrap_or(0);
+        // A cliff's piece, as the dump names it with hyphens (`east-to-south`).
+        let cliff = extra.and_then(|e| e.get("co")).and_then(|c| c.as_str()).and_then(|c| {
+            let name = c.replace('-', "_");
+            CLIFF_PIECES.iter().copied().find(|p| *p == name.as_str())
+        });
         Self {
             unit: r.unit,
             proto: r.proto,
@@ -145,6 +181,8 @@ impl From<&EntityRecord> for Entity {
             mirror: extra.and_then(|e| e.get("mr")).and_then(|m| m.as_u64()) == Some(1),
             joined,
             heat_joined: extra.and_then(|e| e.get("hc")).and_then(|h| u32::try_from(h.as_u64()?).ok()).unwrap_or(0),
+            cliff,
+            marked: extra.and_then(|e| e.get("d")).and_then(|d| d.as_u64()) == Some(1),
         }
     }
 }
@@ -180,6 +218,17 @@ pub struct PlayerState {
     pub vehicle_speed: Option<f64>,
     /// Where the character is mining (tiles), while it mines.
     pub mining_at: Option<[f64; 2]>,
+    /// The character's health as a ratio of its maximum (0 to 1), only while it is hurt.
+    pub health: Option<f32>,
+}
+
+/// The controlled character is dead (`dead`): ticks until it respawns by itself (0: it waits for the
+/// Respawn button).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dead {
+    pub left: u32,
+    /// The latest tick that said so.
+    pub tick: u64,
 }
 
 /// The bridge's allowance on the build distance (it measures to the entity's centre).
@@ -189,10 +238,18 @@ pub struct World {
     pub surface: Option<String>,
     pub entity_protos: HashMap<u32, EntityProto>,
     pub tile_protos: HashMap<u32, TileProto>,
+    /// The items that lay a floor, by item name (`iuse`, kind "t").
+    pub floor_items: HashMap<String, FloorItem>,
+    /// The repair tools' item names (`iuse`, kind "h").
+    pub repair_tools: HashSet<String>,
     pub prototypes_ready: bool,
     pub chunks: HashMap<(i32, i32), Chunk>,
-    /// The controlled character: unit number and position in tiles.
+    /// The controlled character: unit number and position in tiles. None while it is dead.
     pub player: Option<(u64, [f64; 2])>,
+    /// Set while the controlled character is dead (`dead`).
+    pub dead: Option<Dead>,
+    /// The latest tick of an applied `me`, or of a welcome with a character: an older `dead` is late.
+    alive_tick: u64,
     /// The controlled character's direction (16-way).
     pub player_dir: u8,
     /// Moving things from `mv`, but the controlled character (drawn from its prediction).
@@ -230,8 +287,8 @@ pub struct World {
     pub statuses: HashMap<u64, u8>,
     /// The modules in each machine's slots by unit number (`u.md`: item ids, 0 an empty slot).
     pub modules: HashMap<u64, Vec<u32>>,
-    /// The wind as `(speed in tiles per tick, orientation in turns)` (`u.wd`). Kept when the
-    /// surface changes; cleared on a new session.
+    /// The wind as `(speed in tiles per tick, orientation in turns)` (`u.wd`). Cleared when the
+    /// surface changes and on a new session; the bridge sends it again after either.
     pub wind: Option<(f32, f32)>,
     /// The controlled character's state (`me`), beyond its position.
     pub player_state: PlayerState,
@@ -241,12 +298,27 @@ pub struct World {
     pub mover_period: u32,
     /// The tick of the latest complete `mv` round (the tick its last part was sent at).
     pub movers_tick: u64,
+    /// Items lying on the ground round the focus, from the latest complete `gi` update, less the ones
+    /// `pku` has since taken off the ground.
+    pub ground_items: Vec<GroundItem>,
+    /// The tick of the newest `gi` update used, or of the newest pickup off the ground: an older update
+    /// is late and is ignored.
+    gi_tick: u64,
+    /// The tick of the `gi` update being collected, and its parts by part number (1 from).
+    gi_round: (u64, HashMap<u32, Vec<GroundItem>>),
+    /// The damaged entities near the focus by unit number, as a ratio of full health (0 to 1), from the
+    /// latest complete `hp` round.
+    pub health: HashMap<u64, f32>,
+    /// Entities seen in the `hp` round being collected, across its parts.
+    health_round: Vec<(u64, f32)>,
     /// The quickbar's 100 slots (`qb`), "" for empty; empty until the bridge sends it.
     pub quickbar: Vec<String>,
     /// The quickbar's active page, 1-10 (1 until the bridge says).
     pub quickbar_page: u32,
     /// The main inventory's slots (`slots`), None for an empty one.
     pub main_slots: Vec<Option<(String, u32)>>,
+    /// The character's guns and their ammo (`guns`); None until the bridge sends them, and after a new session.
+    pub guns: Option<Guns>,
 }
 
 impl Default for World {
@@ -255,9 +327,13 @@ impl Default for World {
             surface: None,
             entity_protos: HashMap::new(),
             tile_protos: HashMap::new(),
+            floor_items: HashMap::new(),
+            repair_tools: HashSet::new(),
             prototypes_ready: false,
             chunks: HashMap::new(),
             player: None,
+            dead: None,
+            alive_tick: 0,
             player_dir: 0,
             movers: HashMap::new(),
             tick: 0,
@@ -281,9 +357,15 @@ impl Default for World {
             char_info: None,
             mover_period: 2,
             movers_tick: 0,
+            ground_items: Vec::new(),
+            gi_tick: 0,
+            gi_round: (0, HashMap::new()),
+            health: HashMap::new(),
+            health_round: Vec::new(),
             quickbar: Vec::new(),
             quickbar_page: 1,
             main_slots: Vec::new(),
+            guns: None,
         }
     }
 }
@@ -299,16 +381,30 @@ impl World {
                 self.surface = Some(w.surface.clone());
                 self.entity_protos.clear();
                 self.tile_protos.clear();
+                self.floor_items.clear();
+                self.repair_tools.clear();
                 self.item_protos.clear();
                 self.decorative_protos.clear();
                 self.prototypes_ready = false;
                 self.wind = None;
                 self.char_info = None;
+                self.guns = None;
                 self.clear_world();
-                self.player = Some((w.u, [w.x as f64 / FIXED_ONE, w.y as f64 / FIXED_ONE]));
+                // A welcome with a character brings it back. One without (`u` 0) keeps a `dead` we had, with its tick
+                // reset: a new session's ticks may be lower than the old one's.
+                let at = tick.unwrap_or(self.tick);
+                if w.u == 0 {
+                    self.dead = self.dead.map(|d| Dead { tick: 0, ..d });
+                    self.alive_tick = 0;
+                } else {
+                    self.dead = None;
+                    self.alive_tick = at;
+                }
+                self.player = (w.u != 0).then(|| (w.u, [w.x as f64 / FIXED_ONE, w.y as f64 / FIXED_ONE]));
             }
             ServerMsg::Surface(s) => {
                 self.surface = Some(s.surface.clone());
+                self.wind = None;
                 self.clear_world();
                 if let Some((u, _)) = self.player {
                     self.player = Some((u, [s.x as f64 / FIXED_ONE, s.y as f64 / FIXED_ONE]));
@@ -335,8 +431,15 @@ impl World {
                 self.dirty_tiles.extend(self.chunks.keys().copied());
                 self.tiles_rev += 1;
             }
+            ServerMsg::ItemUses { floors, repair_tools, .. } => {
+                for item in floors {
+                    self.floor_items.insert(item.item.clone(), item.clone());
+                }
+                self.repair_tools.extend(repair_tools.iter().cloned());
+            }
             ServerMsg::Ready => self.prototypes_ready = true,
             ServerMsg::Chunk(c) => self.chunk(c),
+            ServerMsg::Tiles(l) => self.set_tiles(l),
             ServerMsg::Ents(e) => self.ents(e),
             ServerMsg::Added(r) | ServerMsg::Updated(r) => self.put_entity(r),
             ServerMsg::Removed(r) => {
@@ -347,6 +450,15 @@ impl World {
             }
             ServerMsg::Mined { gone: false, .. } => {}
             ServerMsg::Me(m) => {
+                let at = tick.unwrap_or(self.tick);
+                // While dead, only a `me` sent after the `dead` brings the character back (a late one doesn't).
+                if let Some(dead) = self.dead {
+                    if tick.is_none() || at <= dead.tick {
+                        return;
+                    }
+                    self.dead = None;
+                }
+                self.alive_tick = self.alive_tick.max(at);
                 self.player = Some((m.u, [m.x as f64 / FIXED_ONE, m.y as f64 / FIXED_ONE]));
                 self.player_dir = m.d;
                 self.player_state = PlayerState {
@@ -361,7 +473,21 @@ impl World {
                         (Some(_), Some(x), Some(y)) => Some([x as f64 / FIXED_ONE, y as f64 / FIXED_ONE]),
                         _ => None,
                     },
+                    health: match (m.hp, m.mhp) {
+                        (Some(hp), Some(mhp)) if mhp > 0 && hp < mhp => Some(hp as f32 / mhp as f32),
+                        _ => None,
+                    },
                 };
+            }
+            ServerMsg::Dead { left, .. } => {
+                let at = tick.unwrap_or(self.tick);
+                // A late `dead`, older than the character's last sign of life or the last one said, is ignored.
+                if at < self.alive_tick || self.dead.is_some_and(|d| at < d.tick) {
+                    return;
+                }
+                self.dead = Some(Dead { left: *left, tick: at });
+                self.player = None;
+                self.player_state = PlayerState::default();
             }
             ServerMsg::CharInfo(c) => self.char_info = Some(*c),
             ServerMsg::Movers { part, parts, period, movers } => {
@@ -384,6 +510,20 @@ impl World {
                     self.movers_tick = tick.unwrap_or(self.tick);
                 }
             }
+            ServerMsg::GroundItems { part, parts, items } => {
+                self.ground_part(tick.unwrap_or(self.tick), *part, *parts, items);
+            }
+            ServerMsg::PickedUp(p) => self.ground_picked_up(p),
+            ServerMsg::Health { part, parts, list } => {
+                if *part == 1 {
+                    self.health_round.clear();
+                }
+                self.health_round
+                    .extend(list.iter().map(|&(unit, thousandths)| (unit, f32::from(thousandths) / 1000.0)));
+                if part == parts {
+                    self.health = self.health_round.drain(..).collect();
+                }
+            }
             ServerMsg::Sky(sky) => self.sky = Some(*sky),
             ServerMsg::Planet(day) => self.day = day.clone(),
             ServerMsg::States(st) => self.states(st),
@@ -400,12 +540,16 @@ impl World {
             }
             ServerMsg::Slots { main: Some(main) } => self.main_slots = main.clone(),
             ServerMsg::Slots { main: None } => {}
+            ServerMsg::Guns(g) => self.guns = Some(g.clone()),
             // The client doesn't take these in yet (the app does).
             ServerMsg::HandEvents(_)
-            | ServerMsg::PickedUp(_)
             | ServerMsg::BeltSim(_)
             | ServerMsg::Notice(_)
             | ServerMsg::PoleWires { .. }
+            | ServerMsg::FastLeft { .. }
+            | ServerMsg::History { .. }
+            | ServerMsg::Shot(_)
+            | ServerMsg::Flying(_)
             | ServerMsg::Other(_) => {}
         }
     }
@@ -425,7 +569,42 @@ impl World {
         tiles + REACH_SLACK
     }
 
+    /// Takes in one part of a `gi` update sent on `tick`. A part of an older update is ignored, and a newer
+    /// one starts a new round, which drops the unfinished one: a lost part loses its update. When all the
+    /// parts are in, they replace `ground_items`.
+    fn ground_part(&mut self, tick: u64, part: u32, parts: u32, items: &[GroundItem]) {
+        let parts = parts.max(1);
+        if tick < self.gi_tick || tick < self.gi_round.0 || part == 0 || part > parts {
+            return;
+        }
+        if tick > self.gi_round.0 {
+            self.gi_round = (tick, HashMap::new());
+        }
+        self.gi_round.1.insert(part, items.to_vec());
+        if (1..=parts).all(|p| self.gi_round.1.contains_key(&p)) {
+            self.ground_items = (1..=parts).flat_map(|p| self.gi_round.1[&p].iter().copied()).collect();
+            self.gi_tick = tick;
+        }
+    }
+
+    /// Takes off the ground the items `pku` picked up off it (a record with key 0 and nothing of its stack left
+    /// there): the first ground item with the same id and spot. Each one removed moves `gi_tick` to the
+    /// pickup's tick, so an older update can't bring it back.
+    fn ground_picked_up(&mut self, p: &PickedUp) {
+        for pick in p.items.iter().filter(|i| i.key == 0 && i.left == 0) {
+            if let Some(at) = self.ground_items.iter().position(|g| g.item == pick.item && g.at == pick.at) {
+                self.ground_items.remove(at);
+                self.gi_tick = self.gi_tick.max(p.tick);
+            }
+        }
+    }
+
     fn clear_world(&mut self) {
+        self.ground_items.clear();
+        self.gi_round = (0, HashMap::new());
+        self.gi_tick = 0;
+        self.health.clear();
+        self.health_round.clear();
         self.states.clear();
         self.lamp_colours.clear();
         self.always_on.clear();
@@ -464,6 +643,26 @@ impl World {
                 self.tiles_rev += 1;
             }
             None => log::warn!("chunk {key:?}: tile runs don't add up to {TILES_PER_CHUNK}"),
+        }
+    }
+
+    /// Tiles that changed in chunks we have; the others come with their chunk. A chunk with no tiles
+    /// yet is skipped too.
+    fn set_tiles(&mut self, tiles: &[(i32, i32, u32)]) {
+        let mut changed = false;
+        for &(x, y, id) in tiles {
+            let key = (x.div_euclid(CHUNK_SIZE), y.div_euclid(CHUNK_SIZE));
+            let Some(chunk) = self.chunks.get_mut(&key) else { continue };
+            let index = (y.rem_euclid(CHUNK_SIZE) * CHUNK_SIZE + x.rem_euclid(CHUNK_SIZE)) as usize;
+            let Some(slot) = chunk.tiles.get_mut(index) else { continue };
+            if *slot != id {
+                *slot = id;
+                self.dirty_tiles.insert(key);
+                changed = true;
+            }
+        }
+        if changed {
+            self.tiles_rev += 1;
         }
     }
 
@@ -520,6 +719,7 @@ impl World {
             self.speeds.remove(&r.unit);
             self.statuses.remove(&r.unit);
             self.modules.remove(&r.unit);
+            self.health.remove(&r.unit);
         }
         removed
     }
@@ -632,6 +832,34 @@ mod tests {
         // A chunk without tiles, and one that is missing.
         assert_eq!(w.tile_at(1.0, 1.0), None);
         assert_eq!(w.tile_at(100.0, 1.0), None);
+    }
+
+    #[test]
+    fn set_tiles_changes_a_known_chunk_once_per_message() {
+        let mut w = World::default();
+        w.chunks.insert((-1, 0), Chunk { tiles: vec![0; TILES_PER_CHUNK], entities: vec![] });
+        // (-27, 2) is index 2 * 32 + 5 of chunk (-1, 0), and (-26, 2) the next tile.
+        w.set_tiles(&[(-27, 2, 7), (-26, 2, 9)]);
+        assert_eq!(w.tile_at(-26.5, 2.5), Some(7));
+        assert_eq!(w.tile_at(-25.5, 2.5), Some(9));
+        assert_eq!(w.take_dirty_tiles(), [(-1, 0)]);
+        assert_eq!(w.tiles_rev, 1, "two changes in one message count once");
+
+        // The same id again changes nothing.
+        w.set_tiles(&[(-27, 2, 7)]);
+        assert!(w.take_dirty_tiles().is_empty());
+        assert_eq!(w.tiles_rev, 1);
+    }
+
+    #[test]
+    fn set_tiles_ignores_missing_chunks_and_chunks_without_tiles() {
+        let mut w = World::default();
+        w.chunks.insert((0, 0), Chunk::default());
+        w.set_tiles(&[(100, 100, 5), (1, 1, 5)]);
+        assert!(w.take_dirty_tiles().is_empty());
+        assert_eq!(w.tiles_rev, 0);
+        assert!(!w.chunks.contains_key(&(3, 3)), "a missing chunk is not made");
+        assert_eq!(w.tile_at(1.0, 1.0), None);
     }
 
     #[test]
@@ -774,6 +1002,36 @@ mod tests {
     }
 
     #[test]
+    fn floor_items_are_kept_by_item_until_the_welcome() {
+        let mut w = World::default();
+        let concrete = FloorItem { item: "concrete".into(), tile: "concrete".into(), other: None, on: vec![3] };
+        w.apply(None, &ServerMsg::ItemUses { part: 1, parts: 2, floors: vec![concrete.clone()], repair_tools: vec![] });
+        w.apply(None, &ServerMsg::ItemUses { part: 2, parts: 2, floors: vec![], repair_tools: vec![] });
+        assert_eq!(w.floor_items.get("concrete"), Some(&concrete));
+        let welcome = serde_json::from_value(json!({
+            "v": 1, "surface": "nauvis", "si": 1, "u": 2, "x": 0, "y": 0
+        }))
+        .unwrap();
+        w.apply(None, &ServerMsg::Welcome(welcome));
+        assert!(w.floor_items.is_empty());
+    }
+
+    #[test]
+    fn repair_tools_are_kept_by_item_until_the_welcome() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"iuse","part":1,"parts":2,"l":[["repair-pack","h",2,300]]}"#);
+        feed(&mut w, r#"{"t":"iuse","part":2,"parts":2,"l":[["concrete","t","concrete","",[3]]]}"#);
+        assert!(w.repair_tools.contains("repair-pack"));
+        assert!(!w.repair_tools.contains("concrete"), "a floor is not a repair tool");
+        let welcome = serde_json::from_value(json!({
+            "v": 1, "surface": "nauvis", "si": 1, "u": 2, "x": 0, "y": 0
+        }))
+        .unwrap();
+        w.apply(None, &ServerMsg::Welcome(welcome));
+        assert!(w.repair_tools.is_empty());
+    }
+
+    #[test]
     fn variation_tree_colour_and_belt_output_come_from_extra() {
         let e = Entity::from(&record(Some(json!({"tv": 3, "tc": 2, "u": "o"}))));
         assert_eq!((e.variation, e.tree_colour, e.belt_output), (Some(2), Some(1), true));
@@ -789,6 +1047,22 @@ mod tests {
     fn zero_or_bad_variation_means_none() {
         let e = Entity::from(&record(Some(json!({"tv": 0, "tc": "x", "u": "i"}))));
         assert_eq!((e.variation, e.tree_colour, e.belt_output), (None, None, false));
+    }
+
+    #[test]
+    fn cliff_piece_comes_from_extra_co_with_underscores() {
+        let piece = |extra| Entity::from(&record(extra)).cliff;
+        assert_eq!(piece(Some(json!({"co": "none-to-south"}))), Some("none_to_south"));
+        assert_eq!(piece(Some(json!({"co": "sideways"}))), None, "not a piece");
+        assert_eq!(piece(None), None);
+    }
+
+    #[test]
+    fn marked_for_deconstruction_comes_from_extra_d() {
+        assert!(Entity::from(&record(Some(json!({"d": 1})))).marked);
+        assert!(!Entity::from(&record(Some(json!({"d": 0})))).marked);
+        assert!(!Entity::from(&record(Some(json!({"tv": 2})))).marked, "a record without d is not marked");
+        assert!(!Entity::from(&record(None)).marked);
     }
 
     #[test]
@@ -810,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn wind_is_kept_across_a_surface_change_and_cleared_by_welcome() {
+    fn wind_is_cleared_by_a_surface_change_and_by_welcome() {
         let mut w = World::default();
         w.apply(None, &ServerMsg::Wind { speed: 0.02, orientation: 0.25 });
         assert_eq!(w.wind, Some((0.02, 0.25)));
@@ -818,6 +1092,8 @@ mod tests {
             None,
             &ServerMsg::Surface(serde_json::from_value(json!({"surface": "nauvis", "si": 1, "x": 0, "y": 0})).unwrap()),
         );
+        assert_eq!(w.wind, None, "the old surface's wind goes with it");
+        w.apply(None, &ServerMsg::Wind { speed: 0.02, orientation: 0.25 });
         assert_eq!(w.wind, Some((0.02, 0.25)));
         w.apply(None, &welcome_message());
         assert_eq!(w.wind, None);
@@ -853,6 +1129,7 @@ mod tests {
                 vehicle: Some(9),
                 vehicle_speed: Some(-0.15),
                 mining_at: None,
+                health: None,
             }
         );
         w.clear_world();
@@ -896,6 +1173,16 @@ mod tests {
         w.apply(None, &welcome_message());
         assert_eq!(w.char_info, None);
         assert_eq!(w.run_factor(), 1.0);
+    }
+
+    #[test]
+    fn guns_are_kept_until_a_new_session() {
+        let mut w = World::default();
+        let guns = Guns { selected: 1, slots: Vec::new(), vehicle: None };
+        w.apply(None, &ServerMsg::Guns(guns.clone()));
+        assert_eq!(w.guns, Some(guns));
+        w.apply(None, &welcome_message());
+        assert_eq!(w.guns, None);
     }
 
     #[test]
@@ -1141,5 +1428,207 @@ mod tests {
         w.apply(None, &ServerMsg::Removed(EntityRef { unit: 9, proto: 3, x: 256, y: 256 }));
         assert!(!w.states.contains_key(&9));
         assert!(!w.statuses.contains_key(&9));
+    }
+
+    /// Applies one line from the bridge.
+    fn feed(w: &mut World, line: &str) {
+        let env = unleashed_protocol::parse_line(line).unwrap();
+        w.apply(env.tick, &env.msg);
+    }
+
+    /// The item ids of the world's ground items, in order.
+    fn ground_ids(w: &World) -> Vec<u32> {
+        w.ground_items.iter().map(|g| g.item).collect()
+    }
+
+    #[test]
+    fn two_ground_parts_make_one_list_in_part_order() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":50,"part":2,"parts":2,"l":[2,0,0]}"#);
+        assert!(w.ground_items.is_empty(), "a part alone isn't an update");
+        feed(&mut w, r#"{"t":"gi","k":50,"part":1,"parts":2,"l":[1,256,0]}"#);
+        assert_eq!(
+            w.ground_items,
+            [GroundItem { item: 1, at: [256, 0] }, GroundItem { item: 2, at: [0, 0] }],
+            "part 1 first, whichever came first"
+        );
+    }
+
+    #[test]
+    fn a_lost_part_keeps_the_old_list_until_a_full_update_replaces_it() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":10,"part":1,"parts":2,"l":[1,0,0]}"#);
+        feed(&mut w, r#"{"t":"gi","k":10,"part":2,"parts":2,"l":[2,0,0]}"#);
+        assert_eq!(ground_ids(&w), [1, 2]);
+        // The part 2 of this update is lost: the list stays as it was.
+        feed(&mut w, r#"{"t":"gi","k":20,"part":1,"parts":2,"l":[3,0,0]}"#);
+        assert_eq!(ground_ids(&w), [1, 2]);
+        feed(&mut w, r#"{"t":"gi","k":30,"part":1,"parts":2,"l":[4,0,0]}"#);
+        feed(&mut w, r#"{"t":"gi","k":30,"part":2,"parts":2,"l":[5,0,0]}"#);
+        assert_eq!(ground_ids(&w), [4, 5]);
+    }
+
+    #[test]
+    fn an_empty_update_clears_the_ground_items() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":10,"part":1,"parts":1,"l":[1,0,0]}"#);
+        assert_eq!(ground_ids(&w), [1]);
+        feed(&mut w, r#"{"t":"gi","k":20,"part":1,"parts":1,"l":[]}"#);
+        assert!(w.ground_items.is_empty());
+        // An older update is late, and doesn't bring the item back.
+        feed(&mut w, r#"{"t":"gi","k":15,"part":1,"parts":1,"l":[1,0,0]}"#);
+        assert!(w.ground_items.is_empty());
+    }
+
+    #[test]
+    fn a_late_part_of_an_older_round_does_not_drop_the_newer_one() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":10,"part":1,"parts":2,"l":[1,0,0]}"#);
+        feed(&mut w, r#"{"t":"gi","k":20,"part":1,"parts":2,"l":[2,0,0]}"#);
+        feed(&mut w, r#"{"t":"gi","k":10,"part":2,"parts":2,"l":[3,0,0]}"#);
+        assert!(w.ground_items.is_empty(), "the older round's part is no part of the newer one");
+        feed(&mut w, r#"{"t":"gi","k":20,"part":2,"parts":2,"l":[4,0,0]}"#);
+        assert_eq!(ground_ids(&w), [2, 4]);
+    }
+
+    #[test]
+    fn a_pickup_off_the_ground_removes_one_item_at_its_spot() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":100,"part":1,"parts":1,"l":[1,256,256,1,256,256,2,0,0]}"#);
+        assert_eq!(w.ground_items.len(), 3);
+        // Key 0 and nothing of the stack left: one of the two plates at (256, 256) goes.
+        feed(&mut w, r#"{"t":"pku","k":110,"l":[["iron-plate",1,256,256,0,0,0,1]]}"#);
+        assert_eq!(w.ground_items, [GroundItem { item: 1, at: [256, 256] }, GroundItem { item: 2, at: [0, 0] }]);
+        // A belt's key, or a stack with some left there, takes nothing.
+        feed(&mut w, r#"{"t":"pku","k":120,"l":[["iron-plate",1,256,256,817,18001,0,1]]}"#);
+        feed(&mut w, r#"{"t":"pku","k":120,"l":[["iron-plate",1,256,256,0,0,3,1]]}"#);
+        assert_eq!(w.ground_items.len(), 2);
+    }
+
+    #[test]
+    fn an_update_older_than_a_pickup_does_not_bring_the_item_back() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":100,"part":1,"parts":1,"l":[1,0,0]}"#);
+        feed(&mut w, r#"{"t":"pku","k":110,"l":[["iron-plate",1,0,0,0,0,0,1]]}"#);
+        assert!(w.ground_items.is_empty());
+        feed(&mut w, r#"{"t":"gi","k":100,"part":1,"parts":1,"l":[1,0,0]}"#);
+        assert!(w.ground_items.is_empty(), "the update is older than the pickup");
+        feed(&mut w, r#"{"t":"gi","k":120,"part":1,"parts":1,"l":[1,0,0]}"#);
+        assert_eq!(ground_ids(&w), [1], "a newer update shows it again");
+    }
+
+    #[test]
+    fn clearing_the_world_empties_the_ground_items_and_the_tick() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"gi","k":100,"part":1,"parts":1,"l":[1,0,0]}"#);
+        w.apply(None, &welcome_message());
+        assert!(w.ground_items.is_empty());
+        feed(&mut w, r#"{"t":"gi","k":5,"part":1,"parts":1,"l":[2,0,0]}"#);
+        assert_eq!(ground_ids(&w), [2], "the new session's updates aren't late");
+    }
+
+    #[test]
+    fn a_complete_health_round_replaces_the_damaged_entities() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"hp","k":10,"part":1,"parts":2,"l":[41,250]}"#);
+        assert!(w.health.is_empty(), "a part alone isn't a round");
+        feed(&mut w, r#"{"t":"hp","k":10,"part":2,"parts":2,"l":[42,1000]}"#);
+        assert_eq!(w.health.get(&41), Some(&0.25));
+        assert_eq!(w.health.get(&42), Some(&1.0));
+        feed(&mut w, r#"{"t":"hp","k":20,"part":1,"parts":1,"l":[43,500]}"#);
+        assert_eq!(w.health.len(), 1, "a newer round replaces the last");
+        assert_eq!(w.health.get(&43), Some(&0.5));
+        feed(&mut w, r#"{"t":"hp","k":30,"part":1,"parts":1,"l":[]}"#);
+        assert!(w.health.is_empty(), "an empty round empties it");
+    }
+
+    #[test]
+    fn a_removed_entity_leaves_the_health_and_a_new_session_forgets_it() {
+        let mut w = World::default();
+        feed(&mut w, r#"{"t":"hp","k":10,"part":1,"parts":1,"l":[41,250,42,600]}"#);
+        feed(&mut w, r#"{"t":"del","k":11,"u":41,"p":1,"x":0,"y":0}"#);
+        assert_eq!(w.health.get(&41), None);
+        assert_eq!(w.health.get(&42), Some(&0.6));
+        w.apply(None, &welcome_message());
+        assert!(w.health.is_empty());
+    }
+
+    #[test]
+    fn a_welcome_without_a_character_keeps_dead_and_a_lower_dead_counts_after_it() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"dead","k":20,"left":600}"#);
+        let none = serde_json::from_value(json!({
+            "v": 1, "surface": "nauvis", "si": 1, "u": 0, "x": 0, "y": 0
+        }))
+        .map(ServerMsg::Welcome)
+        .unwrap();
+        w.apply(Some(5), &none);
+        assert_eq!(w.dead, Some(Dead { left: 600, tick: 0 }), "still dead, its tick reset");
+        apply_line(&mut w, r#"{"t":"dead","k":10,"left":0}"#);
+        assert_eq!(w.dead, Some(Dead { left: 0, tick: 10 }), "a lower tick of the new session counts");
+    }
+
+    /// Applies one message as the wire would give it (its tick from `k`).
+    fn apply_line(w: &mut World, line: &str) {
+        let env = unleashed_protocol::parse_line(line).unwrap();
+        w.apply(env.tick, &env.msg);
+    }
+
+    #[test]
+    fn dead_empties_the_player_and_a_late_me_does_not_bring_it_back() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"me","k":10,"u":5,"x":0,"y":0,"w":1}"#);
+        apply_line(&mut w, r#"{"t":"dead","k":20,"left":600}"#);
+        assert_eq!(w.player, None);
+        assert_eq!(w.player_state, PlayerState::default());
+        assert_eq!(w.dead, Some(Dead { left: 600, tick: 20 }));
+        // A `me` sent before the death is late; one with no tick can't be placed, so it is late too.
+        apply_line(&mut w, r#"{"t":"me","k":15,"u":5,"x":256,"y":0}"#);
+        apply_line(&mut w, r#"{"t":"me","u":5,"x":256,"y":0}"#);
+        assert_eq!((w.player, w.dead.is_some()), (None, true));
+        // One sent after it brings the character back.
+        apply_line(&mut w, r#"{"t":"me","k":25,"u":5,"x":256,"y":0}"#);
+        assert_eq!((w.player, w.dead), (Some((5, [1.0, 0.0])), None));
+    }
+
+    #[test]
+    fn a_dead_older_than_the_last_sign_of_life_is_ignored() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"me","k":50,"u":5,"x":0,"y":0}"#);
+        apply_line(&mut w, r#"{"t":"dead","k":40,"left":0}"#);
+        assert_eq!((w.player.is_some(), w.dead), (true, None));
+        // A newer one counts, and an older one after it is ignored too.
+        apply_line(&mut w, r#"{"t":"dead","k":60,"left":0}"#);
+        apply_line(&mut w, r#"{"t":"dead","k":55,"left":9}"#);
+        assert_eq!(w.dead, Some(Dead { left: 0, tick: 60 }));
+    }
+
+    #[test]
+    fn a_welcome_with_a_character_brings_it_back_and_one_without_has_no_player() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"dead","k":20,"left":0}"#);
+        w.apply(None, &welcome_message());
+        assert_eq!((w.player.map(|(u, _)| u), w.dead), (Some(2), None));
+        let mut w = World::default();
+        let none = serde_json::from_value(json!({
+            "v": 1, "surface": "nauvis", "si": 1, "u": 0, "x": 0, "y": 0
+        }))
+        .map(ServerMsg::Welcome)
+        .unwrap();
+        w.apply(None, &none);
+        assert_eq!((w.player, w.dead), (None, None));
+    }
+
+    #[test]
+    fn health_is_a_ratio_only_while_hurt() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"me","u":5,"x":0,"y":0,"hp":125,"mhp":250}"#);
+        assert_eq!(w.player_state.health, Some(0.5));
+        apply_line(&mut w, r#"{"t":"me","u":5,"x":0,"y":0,"hp":250,"mhp":250}"#);
+        assert_eq!(w.player_state.health, None, "full health is no bar");
+        apply_line(&mut w, r#"{"t":"me","u":5,"x":0,"y":0,"hp":10,"mhp":0}"#);
+        assert_eq!(w.player_state.health, None, "an unknown maximum is no bar");
+        apply_line(&mut w, r#"{"t":"me","u":5,"x":0,"y":0}"#);
+        assert_eq!(w.player_state.health, None);
     }
 }

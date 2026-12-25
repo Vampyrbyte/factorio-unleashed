@@ -32,6 +32,11 @@ pub const SPEED_SPREAD: f64 = 0.25;
 /// A puff lives up to this fraction shorter than its smoke's `duration`, chosen at random: "there
 /// needs to be some variance in the speed, and potentially also the life of a puff".
 pub const LIFE_SPREAD: f64 = 0.3;
+/// A puff without an emitter is carried at the wind's speed times a factor from this range, chosen at random.
+pub const PUFF_WIND_LOW: f64 = 0.55;
+pub const PUFF_WIND_HIGH: f64 = 1.1;
+/// A puff without an emitter also drifts at up to this many tiles a tick on each axis, chosen at random.
+pub const PUFF_DRIFT: f64 = 0.007;
 /// A jump of more ticks than this, back or forward, starts the smoke afresh (see `Smoke::advance_to`).
 const MAX_CATCH_UP: u64 = 300;
 
@@ -79,8 +84,17 @@ struct Puff {
     vel: [f64; 2],
     /// How much `vz` shrinks each tick (from the emitter).
     slowdown: f64,
+    /// How long it lives, ticks.
     duration: u32,
+    /// Where its animation starts, in ticks (its smoke's frames over the speed).
     frame0: f64,
+    /// The ticks the fade is counted over (a puff without an emitter fades over its smoke's full duration,
+    /// even when it expires sooner).
+    fade_span: f64,
+    /// The opacity it is drawn at (`SMOKE_OPACITY` for an emitter's, 1 for a puff without one).
+    opacity: f64,
+    /// The latest progress its animation may show: short of the animation's wrap back to its first frame.
+    last_progress: f64,
 }
 
 impl Puff {
@@ -194,9 +208,11 @@ impl Smoke {
         // Puffs of emitters out of view or gone make room for the emitters in view, once the draw is near
         // its cap. An engine coming back is filled in with the same puffs, so nothing is lost.
         let ids = &self.ids;
-        let absent = self.puffs.iter().filter(|p| ids.binary_search(&p.source).is_err()).count();
+        // Puffs without an emitter (see `puff`) are not any emitter's, so they stay.
+        let absent =
+            self.puffs.iter().filter(|p| p.source != u64::MAX && ids.binary_search(&p.source).is_err()).count();
         if keep < 1.0 || absent as f64 + expected_total > 0.95 * MAX_PUFFS as f64 {
-            self.puffs.retain(|p| ids.binary_search(&p.source).is_ok());
+            self.puffs.retain(|p| p.source == u64::MAX || ids.binary_search(&p.source).is_ok());
         }
 
         // The emitters that came into view already working lose their old puffs in one pass.
@@ -269,6 +285,9 @@ impl Smoke {
                 slowdown: e.vertical_slowdown,
                 duration,
                 frame0: e.frame_deviation * r(3),
+                fade_span: duration as f64,
+                opacity: SMOKE_OPACITY,
+                last_progress: f64::INFINITY,
             });
         }
     }
@@ -295,15 +314,77 @@ impl Smoke {
             let grown = if look.spread == 0 { 1.0 } else { (a / (look.spread as f64 * GROW_FRACTION)).min(1.0) };
             let scale = look.start_scale as f64 + (look.end_scale as f64 - look.start_scale as f64) * grown;
             let fade_in = if look.fade_in == 0 { 1.0 } else { (a / look.fade_in as f64).min(1.0) };
-            let fade_away = if look.fade_away == 0 { 1.0 } else { ((duration - a) / look.fade_away as f64).min(1.0) };
+            let fade_away =
+                if look.fade_away == 0 { 1.0 } else { ((p.fade_span - a) / look.fade_away as f64).min(1.0) };
             out.push(DrawnPuff {
                 smoke: p.smoke.clone(),
                 pos: [ground[0], ground[1] - height],
                 scale,
-                opacity: (fade_in * fade_away).clamp(0.0, 1.0) * SMOKE_OPACITY,
-                progress: a + p.frame0,
+                opacity: (fade_in * fade_away).clamp(0.0, 1.0) * p.opacity,
+                progress: (a + p.frame0).min(p.last_progress),
             });
         }
+    }
+
+    /// Adds one puff of smoke `name` at `pos` (tiles), `height` tiles up, born at `tick` with no emitter. It
+    /// drifts with the wind when its look says so, and is drawn and fades as the others are. `seed` gives its
+    /// random numbers and `start_frame` the frame it starts at. Nothing for an unknown smoke, or once `MAX_KEPT`
+    /// puffs are kept (its emitter-less puffs count towards that like the others).
+    #[allow(clippy::too_many_arguments)]
+    pub fn puff(
+        &mut self,
+        name: &Arc<str>,
+        pos: [f64; 2],
+        height: f64,
+        start_frame: f64,
+        tick: u64,
+        seed: u64,
+        looks: &HashMap<String, SmokeLook>,
+    ) {
+        let Some(look) = looks.get(&**name) else { return };
+        if self.puffs.len() >= MAX_KEPT {
+            return;
+        }
+        let r = |i: u64| random(seed, tick, i);
+        // The animation's speed in frames a tick (1 for a picture that doesn't animate). The start frame is in
+        // frames; progress counts ticks, so it is turned into ticks here.
+        let speed = look.layers.first().and_then(|l| l.anim.as_ref()).map_or(1.0, |a| a.speed as f64);
+        let speed = if speed > 0.0 { speed } else { 1.0 };
+        // A start before the first frame (a rocket's trail starts at -2 with its random spread) is the first
+        // frame: a negative one would wrap round to the end of the animation when it is drawn.
+        let start = start_frame.max(0.0) / speed;
+        let (duration, last_progress) = match look.length {
+            // A puff of a smoke that plays once lives until its animation has played: from its start frame on.
+            // Its life is not spread. Its progress stops short of the wrap back to the first frame.
+            Some(length) => ((length - start).max(1.0).floor() as u32, length - 1e-9),
+            None => {
+                let life = ((look.duration as f64) * (1.0 - LIFE_SPREAD * r(7))).round().max(1.0) as u32;
+                (life, f64::INFINITY)
+            }
+        };
+        // Its drift: the wind's speed times a random factor (when the smoke is affected by wind), and a little
+        // of its own on each axis, so that puffs of one plume fan out.
+        let factor = PUFF_WIND_LOW + (PUFF_WIND_HIGH - PUFF_WIND_LOW) * r(10);
+        let wind = if look.affected_by_wind { self.wind } else { [0.0; 2] };
+        let vel =
+            [wind[0] * factor + PUFF_DRIFT * (2.0 * r(11) - 1.0), wind[1] * factor + PUFF_DRIFT * (2.0 * r(12) - 1.0)];
+        self.puffs.push(Puff {
+            smoke: name.clone(),
+            source: u64::MAX,
+            born: tick,
+            share: r(8),
+            show: r(9),
+            at: pos,
+            height,
+            vz: 0.0,
+            vel,
+            slowdown: 1.0,
+            duration,
+            frame0: start,
+            fade_span: look.duration as f64,
+            opacity: 1.0,
+            last_progress,
+        });
     }
 
     /// How many puffs are alive.
@@ -368,6 +449,7 @@ mod tests {
             leaves: false,
             render_layer: None,
             anim: None,
+            mirrored: false,
         }
     }
 
@@ -382,6 +464,7 @@ mod tests {
             end_scale: 1.0,
             colour: [1.0; 4],
             cyclic: false,
+            length: None,
             affected_by_wind: true,
         }
     }
@@ -1156,6 +1239,7 @@ mod rate_tests {
                 leaves: false,
                 render_layer: None,
                 anim: None,
+                mirrored: false,
             }],
             duration,
             fade_in: 0,
@@ -1165,6 +1249,7 @@ mod rate_tests {
             end_scale: 1.0,
             colour: [1.0; 4],
             cyclic: false,
+            length: None,
             affected_by_wind: false,
         }
     }
@@ -1241,6 +1326,9 @@ mod rate_tests {
             slowdown,
             duration: 600,
             frame0: 0.0,
+            fade_span: 600.0,
+            opacity: SMOKE_OPACITY,
+            last_progress: f64::INFINITY,
         }
     }
 
@@ -1276,5 +1364,143 @@ mod rate_tests {
         let up = -out[0].pos[1];
         // 0.08 / (1 - 0.965) = 2.29 tiles.
         assert!((2.1..=2.4).contains(&up), "height {up} tiles");
+    }
+
+    #[test]
+    fn a_puff_without_an_emitter_is_drawn_where_it_is_made() {
+        let looks = HashMap::from([("s".to_string(), look(600))]);
+        let name: Arc<str> = Arc::from("s");
+        let mut smoke = Smoke::default();
+        smoke.advance_to(10, &[], &looks);
+        smoke.puff(&name, [3.0, 4.0], 1.5, 0.0, 10, 7, &looks);
+        assert_eq!(smoke.len(), 1);
+        let mut out = Vec::new();
+        smoke.puffs(0.0, &looks, &mut out);
+        assert_eq!(out.len(), 1);
+        // At its height: the picture is drawn `height` tiles above the ground spot.
+        assert!((out[0].pos[0] - 3.0).abs() < 1e-9 && (out[0].pos[1] - (4.0 - 1.5)).abs() < 1e-9, "{:?}", out[0].pos);
+        // An unknown smoke makes nothing.
+        smoke.puff(&Arc::from("unknown"), [0.0; 2], 0.0, 0.0, 10, 7, &looks);
+        assert_eq!(smoke.len(), 1);
+    }
+
+    #[test]
+    fn emitterless_puffs_survive_the_thinning_of_the_emitters_puffs() {
+        let looks = HashMap::from([("s".to_string(), look(600))]);
+        let name: Arc<str> = Arc::from("s");
+        let mut smoke = Smoke::default();
+        // Past the point where the emitters' puffs are thinned, the puffs without an emitter are not
+        // taken for absent emitters' and stay.
+        let count = (0.95 * MAX_PUFFS as f64) as usize + 10;
+        for k in 0..count {
+            smoke.puff(&name, [0.0; 2], 0.0, 0.0, 10, k as u64, &looks);
+        }
+        smoke.advance_to(11, &[], &looks);
+        assert_eq!(smoke.len(), count);
+    }
+
+    #[test]
+    fn no_emitterless_puff_is_made_past_the_cap() {
+        let looks = HashMap::from([("s".to_string(), look(600))]);
+        let name: Arc<str> = Arc::from("s");
+        let mut smoke = Smoke::default();
+        for k in 0..MAX_KEPT {
+            smoke.puff(&name, [0.0; 2], 0.0, 0.0, 10, k as u64, &looks);
+        }
+        assert_eq!(smoke.len(), MAX_KEPT);
+        smoke.puff(&name, [0.0; 2], 0.0, 0.0, 10, 0, &looks);
+        assert_eq!(smoke.len(), MAX_KEPT, "the cap holds");
+    }
+
+    #[test]
+    fn a_puff_started_before_the_first_frame_starts_at_the_first_frame() {
+        let look = look(60);
+        let looks = HashMap::from([("s".to_string(), look)]);
+        let name: Arc<str> = Arc::from("s");
+        let mut smoke = Smoke::default();
+        smoke.advance_to(10, &[], &looks);
+        smoke.puff(&name, [0.0; 2], 0.0, -5.0, 10, 3, &looks);
+        smoke.advance_to(11, &[], &looks);
+        let mut out = Vec::new();
+        smoke.puffs(1.0, &looks, &mut out);
+        assert_eq!(out.len(), 1);
+        // One tick old, so one tick into the animation: near the first frame, not the animation's end.
+        assert!(out[0].progress >= 0.0 && out[0].progress < 2.0, "progress {}", out[0].progress);
+    }
+
+    #[test]
+    fn a_puff_of_a_smoke_that_plays_once_lives_for_the_rest_of_its_animation() {
+        let mut look = look(600);
+        // 100 ticks to play once: a puff that starts at frame 20 (one frame a tick) lives 80 ticks.
+        look.length = Some(100.0);
+        let looks = HashMap::from([("s".to_string(), look)]);
+        let name: Arc<str> = Arc::from("s");
+        let mut smoke = Smoke::default();
+        smoke.advance_to(10, &[], &looks);
+        smoke.puff(&name, [0.0; 2], 0.0, 20.0, 10, 3, &looks);
+        smoke.advance_to(89, &[], &looks);
+        assert_eq!(smoke.len(), 1, "still playing at 79 ticks");
+        let mut out = Vec::new();
+        smoke.puffs(1.0, &looks, &mut out);
+        assert!(out[0].progress < 100.0, "progress {} short of the wrap", out[0].progress);
+        assert!(out[0].progress > 20.0, "progress {} past its start frame", out[0].progress);
+        smoke.advance_to(90, &[], &looks);
+        assert_eq!(smoke.len(), 0, "expired once the animation has played");
+    }
+
+    #[test]
+    fn a_puff_fades_over_its_smokes_full_duration_not_its_life() {
+        let mut look = look(100);
+        look.length = Some(80.0);
+        look.fade_away = 40;
+        let looks = HashMap::from([("s".to_string(), look)]);
+        let name: Arc<str> = Arc::from("s");
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, &[], &looks);
+        smoke.puff(&name, [0.0; 2], 0.0, 0.0, 0, 5, &looks);
+        smoke.advance_to(70, &[], &looks);
+        let mut out = Vec::new();
+        smoke.puffs(1.0, &looks, &mut out);
+        // (100 - 70) / 40 over the full duration; over its 80-tick life it would be (80 - 70) / 40.
+        assert!((out[0].opacity - 0.75).abs() < 1e-9, "opacity {}", out[0].opacity);
+    }
+
+    #[test]
+    fn a_puff_without_an_emitter_is_drawn_without_the_emitters_opacity() {
+        let looks = HashMap::from([("s".to_string(), look(600))]);
+        let name: Arc<str> = Arc::from("s");
+        let mut smoke = Smoke::default();
+        smoke.advance_to(0, &[], &looks);
+        smoke.puff(&name, [0.0; 2], 0.0, 0.0, 0, 9, &looks);
+        smoke.advance_to(1, &[], &looks);
+        let mut out = Vec::new();
+        smoke.puffs(0.0, &looks, &mut out);
+        assert!((out[0].opacity - 1.0).abs() < 1e-9, "opacity {}", out[0].opacity);
+    }
+
+    #[test]
+    fn a_puffs_drift_is_the_wind_times_a_factor_and_a_little_more() {
+        let mut look = look(600);
+        look.affected_by_wind = true;
+        let looks = HashMap::from([("s".to_string(), look)]);
+        let name: Arc<str> = Arc::from("s");
+        let mut smoke = Smoke::default();
+        // Blowing east (a quarter turn): the wind is along x.
+        smoke.set_wind(0.1, 0.25);
+        let wind = smoke.wind;
+        assert!(wind[0].abs() > 0.0, "the wind blows");
+        let mut factors = Vec::new();
+        for seed in 0..50 {
+            smoke.puff(&name, [0.0; 2], 0.0, 0.0, 0, seed, &looks);
+            let vel = smoke.puffs.last().expect("a puff").vel;
+            // The wind times a factor from 0.55 to 1.1, and up to PUFF_DRIFT an axis more.
+            let factor = vel[0] / wind[0];
+            let slack = PUFF_DRIFT / wind[0].abs();
+            assert!(factor >= PUFF_WIND_LOW - slack && factor <= PUFF_WIND_HIGH + slack, "factor {factor}");
+            assert!(vel[1].abs() <= PUFF_DRIFT + 1e-12, "drift across the wind {}", vel[1]);
+            factors.push(factor);
+        }
+        let (lo, hi) = factors.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &f| (lo.min(f), hi.max(f)));
+        assert!(hi - lo > 0.1, "the factors vary: {lo}..{hi}");
     }
 }

@@ -8,11 +8,15 @@ mod belt_sim;
 mod belts;
 mod camera;
 mod control;
+mod death_screen;
+mod effects;
+mod floor_brush;
 mod game;
 mod graphics;
 mod ground;
 mod hand;
 mod hand_trace;
+mod health_bar;
 mod highlight;
 mod input_script;
 mod inserters;
@@ -32,6 +36,7 @@ mod stats;
 mod terrain;
 mod underground_drag;
 mod underground_hand;
+mod undo_order;
 mod wires;
 
 use std::sync::Arc;
@@ -39,7 +44,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use glam::DVec2;
-use unleashed_protocol::Command;
+use unleashed_assets::DeathWords;
+use unleashed_protocol::{Command, Target};
 use unleashed_render::{Lighting, PresentMode, Renderer};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -51,9 +57,14 @@ use winit::window::{Fullscreen, Window, WindowId};
 use belt_drag::start_due;
 use belts::dir4;
 use camera::{Camera, PanKeys};
-use control::{BuildMode, Controls, build_due, ghost_builds, turn_ghost};
+use control::{
+    BuildMode, Controls, EachEntity, FastDrag, RepairHold, build_due, fast_mode, ghost_builds, mines_now, starts_use,
+    turn_ghost,
+};
+use death_screen::{Change, DeathScreen};
+use floor_brush::FloorVerdict;
 use game::{Game, pose_velocity};
-use hand::{Hand, Slot, count, footprint};
+use hand::{Hand, Slot, count, footprint, held_slot};
 use input_script::{Script, Step};
 use keybinds::{Control, Input, Keybinds, Mods};
 use placement::Preview;
@@ -333,11 +344,27 @@ struct App {
     script_shift: bool,
     /// Set by an `exit` step: the client quits after this frame.
     script_exit: bool,
+    /// The controlled character was dead when the last frame was drawn (for the `died` and `respawned` logs).
+    was_dead: bool,
+    /// The death screen: the picture over the frame while the character is dead, and the Respawn button.
+    death: DeathScreen,
+    /// The file names the `shot` steps asked for since the last frame: the frame drawn next is written under each.
+    script_shot: Vec<String>,
+    /// The folder of the script, where `shot` files go.
+    script_dir: std::path::PathBuf,
+    /// The background writes of `shot` files, joined before the client quits.
+    script_writes: Vec<std::thread::JoinHandle<()>>,
     error: Option<anyhow::Error>,
 }
 
 impl App {
     fn new(opts: Options, script: Option<Script>) -> Self {
+        // The script's folder (the current one for a bare file name), where its screenshots go.
+        let script_dir = opts
+            .input_script
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf);
         let mut camera = Camera::new();
         camera.auto_pan_px = opts.auto_pan_px;
         camera.set_zoom(opts.zoom);
@@ -351,6 +378,11 @@ impl App {
             script_held: Vec::new(),
             script_shift: false,
             script_exit: false,
+            was_dead: false,
+            death: DeathScreen::new(DeathWords::default(), None),
+            script_shot: Vec::new(),
+            script_dir,
+            script_writes: Vec::new(),
             window: None,
             renderer: None,
             camera,
@@ -439,9 +471,11 @@ impl App {
             }
             None => log::info!("keybinds: the defaults (no config.ini found)"),
         }
+        self.death = death_screen::load(install.as_ref());
         if !self.opts.offline {
             let graphics = install.map(graphics::Graphics::new);
-            let mut game = Game::connect(self.opts.bridge_port, !self.opts.json, graphics)?;
+            // A client that plays has a Respawn button (not one that only watches).
+            let mut game = Game::connect(self.opts.bridge_port, !self.opts.json, !self.opts.spectate, graphics)?;
             if let Some(path) = &self.opts.hand_trace {
                 game.hand_trace = Some(hand_trace::HandTrace::create(path)?);
             }
@@ -513,7 +547,10 @@ impl App {
         let done = script.done();
         self.script_undrawn |= !steps.is_empty();
         for step in steps {
-            log::info!("script: {step}");
+            // A shot is logged with its tick when the frame is taken (see `redraw`).
+            if !matches!(step, Step::Shot(_)) {
+                log::info!("script: {step}");
+            }
             self.script_step(step);
         }
         if let Some(p) = self.script_mouse {
@@ -550,10 +587,13 @@ impl App {
                 self.set_script_modifiers();
             }
             Step::Mouse(p) => self.script_mouse = Some(DVec2::from(p)),
+            // `cursor` keeps the pixel the last frame gave it.
+            Step::MouseStays => self.script_mouse = None,
             Step::Shift(on) => {
                 self.script_shift = on;
                 self.set_script_modifiers();
             }
+            Step::Shot(name) => self.script_shot.push(name),
             Step::Exit => self.script_exit = true,
             // `Script::due` turns a tap into a press and a release, and never hands out a wait.
             Step::Tap(_) | Step::Wait(_) => {}
@@ -595,6 +635,16 @@ impl App {
     /// Acts on a key, mouse button or wheel turn as the user's keybinds say.
     fn input(&mut self, input: Input, pressed: bool) {
         let mods = self.mods();
+        // While dead, only the Respawn button works (the plain left button, whatever the keybinds); other
+        // presses do nothing. Letting go still works.
+        if self.game.as_ref().is_some_and(|g| g.playing && g.world.dead.is_some()) {
+            if matches!(input, Input::Mouse(MouseButton::Left)) && !self.opts.spectate {
+                self.death_button(pressed);
+            }
+            if pressed {
+                return;
+            }
+        }
         let spectate = self.opts.spectate;
         let kb = &self.keybinds;
         let c = &mut self.controls;
@@ -608,16 +658,73 @@ impl App {
                 *flag = pressed;
             }
         }
-        // Mining and picking up are off in the map view, where a click drags the camera.
+        // With a capsule in the hand, the use-item control uses it, and that press doesn't mine (the right
+        // button is both by default). Not while spectating or in the map view.
+        let capsule = !spectate && !c.map && self.game.as_ref().is_some_and(|g| g.held_capsule().is_some());
+        // Mining and picking up are off in the map view, where a click drags the camera. A fast
+        // transfer (Ctrl + click) is not mining, though the right button is the mine control too.
         if !spectate && kb.held(Control::Mine, input) {
-            c.mine = pressed && !c.map;
+            let was = c.mine;
+            c.mine = pressed && !c.map && mines_now(kb, input, mods, capsule);
+            if !c.mine {
+                c.floor_mine = None;
+            } else if !was {
+                c.mine_press = c.next_press();
+            }
         }
         if !spectate && kb.held(Control::PickItems, input) {
             c.pick = pressed && !c.map;
         }
+        // Letting go of a fast transfer's input ends the drag.
+        if !pressed && (kb.held(Control::FastTransfer, input) || kb.held(Control::FastSplit, input)) {
+            c.fast = None;
+        }
+        // Letting go of a paste's input ends it, whatever the modifiers.
+        // Letting go of the drop key's input stops the held drops.
+        if !pressed && kb.held(Control::DropCursor, input) {
+            c.drop = None;
+        }
+        if !pressed && kb.held(Control::PasteSettings, input) {
+            c.paste = None;
+        }
+        // The use-item press with a capsule in the hand starts a use (see `UseHold`); letting go of its input ends it.
+        if pressed && starts_use(kb, input, mods, capsule) {
+            c.use_hold.press(input);
+        }
+        if !pressed {
+            c.use_hold.release(input);
+        }
+        // A press of a fast transfer starts a drag with the hand's item (none: taking items out).
+        if !spectate
+            && pressed
+            && !c.map
+            && let Some(half) = fast_mode(kb, input, mods)
+            && let Some(game) = self.game.as_ref()
+        {
+            c.fast = Some(FastDrag::start(half, game.hand.item.clone()));
+            c.stop_building();
+        }
+        // Copy and paste of settings: not while spectating or in the map view. A paste needs an empty
+        // hand; with an item in it, the press is a build as ever.
+        let mut pasting = false;
+        if !spectate
+            && !c.map
+            && let Some(game) = self.game.as_mut()
+        {
+            if pressed && kb.pressed(Control::CopySettings, input, mods) {
+                game.copy_settings();
+            }
+            if pressed && kb.pressed(Control::PasteSettings, input, mods) && game.hand.item.is_none() {
+                c.paste = Some(EachEntity::default());
+                pasting = true;
+            }
+        }
         self.sync_pan();
-        if !spectate {
+        if !spectate && !pasting {
             self.controls.build_input(&self.keybinds, input, mods, pressed);
+        }
+        if !spectate {
+            self.controls.shoot_input(&self.keybinds, input, mods, pressed);
         }
         if !pressed {
             return;
@@ -632,7 +739,13 @@ impl App {
                 self.follow = true;
             }
             self.controls.mine = false;
+            self.controls.floor_mine = None;
             self.controls.pick = false;
+            self.controls.fast = None;
+            self.controls.paste = None;
+            self.controls.shoot = None;
+            self.controls.drop = None;
+            self.controls.use_hold.stop();
             self.controls.stop_building();
             self.sync_pan();
         }
@@ -651,10 +764,32 @@ impl App {
         }
     }
 
+    /// The left button went down or up while the character is dead: the Respawn button asks for the respawn
+    /// when let go on it (see `DeathScreen::button`).
+    fn death_button(&mut self, pressed: bool) {
+        let (Some(renderer), Some(window)) = (self.renderer.as_ref(), self.window.as_ref()) else { return };
+        let dead = self.game.as_ref().and_then(|g| g.world.dead);
+        let cursor = (self.cursor.x, self.cursor.y);
+        if self.death.button(pressed, renderer.size(), window.scale_factor(), cursor, dead) {
+            log::info!("respawn asked");
+            if let Some(game) = self.game.as_ref() {
+                game.send(Command::Respawn);
+            }
+        }
+    }
+
     /// The hand's keys: quickbar, clear or pipette, flip, and rotate (the hand's item when it holds
     /// one, else the hovered entity). Logs a line when the hand's item or its flip changes.
     fn hand_keys(&mut self, input: Input, mods: Mods) {
         let kb = &self.keybinds;
+        // The spot a drop would go, under the cursor, when the cursor is in the window.
+        let spot: Option<[f64; 2]> = match self.renderer.as_ref() {
+            Some(r) if self.cursor_inside => {
+                let (w, h) = r.size();
+                Some(self.camera.screen_to_world(self.cursor, DVec2::new(w as f64, h as f64)).into())
+            }
+            _ => None,
+        };
         let Some(game) = self.game.as_mut() else { return };
         let before = game.hand.clone();
         for n in 1..=10 {
@@ -667,9 +802,18 @@ impl App {
         if clear || pipette {
             game.clear_or_pipette(clear, pipette);
         }
+        // With an item in the hand it flips (the hand's entity); with an empty hand the hovered entity.
         for (control, vertical) in [(Control::FlipHorizontal, false), (Control::FlipVertical, true)] {
             if kb.pressed(control, input, mods) {
-                game.flip_hand(vertical);
+                let hovered = game.hovered.map(|h| h.target);
+                if let Some(command) = flip_command(game.flip_hand(vertical), hovered, vertical) {
+                    game.send(command);
+                }
+            }
+        }
+        for (control, larger) in [(Control::LargerFloor, true), (Control::SmallerFloor, false)] {
+            if kb.pressed(control, input, mods) {
+                game.resize_floor(larger);
             }
         }
         for (control, reverse) in [(Control::Rotate, false), (Control::ReverseRotate, true)] {
@@ -690,6 +834,32 @@ impl App {
             {
                 game.send(Command::Rotate { target: h.target, reverse });
             }
+        }
+        // Drop: one item of the hand's stack on the spot under the cursor. A held drop key goes on (`redraw`).
+        // The hand's last item running out is seen when the bridge's next slots arrive (`hand_ran_out`).
+        if kb.pressed(Control::DropCursor, input, mods) {
+            // A wheel notch is never let go, so it drops one and holds nothing.
+            if !matches!(input, Input::WheelUp | Input::WheelDown) {
+                self.controls.drop = Some(Instant::now());
+            }
+            if let Some(at) = spot {
+                drop_one(game, at);
+            }
+        }
+        if kb.pressed(Control::Undo, input, mods) {
+            game.undo();
+            self.controls.split_build_press();
+        }
+        if kb.pressed(Control::Redo, input, mods) {
+            game.redo();
+            self.controls.split_build_press();
+        }
+        if kb.pressed(Control::NextWeapon, input, mods) {
+            game.next_weapon();
+        }
+        // The count of the stack a fast transfer left is no longer known once the hand's item changed.
+        if before.item != game.hand.item {
+            game.forget_hand_left();
         }
         if let Some(line) = hand_line(&before, &game.hand, &game.world.main_slots) {
             log::info!("{line}");
@@ -728,6 +898,8 @@ impl App {
 
         let (w, h) = renderer.size();
         let viewport = DVec2::new(w as f64, h as f64);
+        let spot: Option<[f64; 2]> =
+            self.cursor_inside.then(|| self.camera.screen_to_world(self.cursor, viewport).into());
         let free = self.opts.spectate || self.controls.map || self.game.is_none();
         self.follow = !free;
         // Edge scrolling only fullscreen: in a window, the cursor crosses the edges on its way
@@ -754,14 +926,31 @@ impl App {
         let mut shown = true;
         let mut applied = None;
         let mut ticks = 0.0;
+        let mut dead = None;
         if let Some(game) = self.game.as_mut() {
             ticks = game.animation_ticks(now);
             if let Some(p) = game.update(renderer) {
                 self.camera.jump_to(p);
             }
             applied = game.oldest_applied.take();
+            dead = game.world.dead;
+            // Dying lets go of the controls, closes the map and empties the hand, once.
+            let is_dead = game.world.dead.is_some();
+            if is_dead && !self.was_dead && game.playing {
+                log::info!("died");
+                self.controls.release_all();
+                self.controls.map = false;
+                self.dragging = false;
+                game.hand.clear();
+                // The held controls are all let go, so the camera's keys are none: as `sync_pan` gives.
+                self.camera.keys = PanKeys::default();
+            }
+            if !is_dead && self.was_dead && game.world.player.is_some() {
+                log::info!("respawned");
+            }
+            self.was_dead = is_dead;
             let pose = game.player_pose(ticks);
-            if game.playing && game.connected() {
+            if game.playing && game.connected() && !is_dead {
                 let at = self.camera.screen_to_world(self.cursor, viewport);
                 game.hovered = if self.cursor_inside { game.pick(at.into()) } else { None };
                 let me = pose.map_or(at, |p| DVec2::from(p.pos));
@@ -769,26 +958,64 @@ impl App {
                 // is read each frame, so letting go of it mid-drag makes real builds again.
                 let shift = ghost_builds(self.controls.build, self.modifiers.shift_key());
                 // Using up the hand's last item empties the hand and stops building, as in the game
-                // (not a ghost of it).
-                if game.hand_ran_out() {
+                // (not a ghost of it). A fast transfer that put the hand's last items in does the same.
+                // Both are asked, so neither is skipped.
+                let ran_out = game.hand_ran_out();
+                let given_away = game.take_hand_given_away();
+                if ran_out || given_away {
                     self.controls.stop_building();
+                    log::info!("hand: empty");
                 }
                 game.preview =
                     if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
+                game.floor = if self.controls.map { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos)) };
+                if game.floor.is_none() {
+                    // No floor in the hand: the next floor's drag starts afresh.
+                    self.controls.floor_drag = None;
+                }
                 game.keep_fitted_dir();
                 turn_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
+                // Building refills the hand from the inventory, so the count a fast transfer left is
+                // no longer known.
+                if self.controls.build.is_some() {
+                    game.forget_hand_left();
+                }
+                // A floor in the hand lays with the build key; it builds no entity, so `build_with_hand` gets no press.
+                if game.floor.is_some() {
+                    lay_with_hand(game, &mut self.controls, pose.map(|p| p.pos), self.modifiers.shift_key());
+                }
                 build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
+                repair_with_hand(game, &mut self.controls, now);
+                throw_with_hand(game, &mut self.controls, pose.map(|p| p.pos), spot, now);
+                fast_with_hand(game, &mut self.controls);
+                // A held drop key drops again every `DROP_EVERY`, on the spot under the cursor in this frame.
+                if self.controls.drop_due(now)
+                    && let Some(at) = spot
+                {
+                    drop_one(game, at);
+                }
+                paste_with_hand(game, &mut self.controls);
                 // The game stands the character while it mines.
                 let mining = self.controls.mine && game.world.player_state.mining.is_some();
                 game.set_walk(ticks, if mining { None } else { self.controls.walk() });
+                mine_with_hand(game, &mut self.controls);
                 let target = game.hovered.map(|h| h.target);
-                for c in self.controls.due(now, target, (at - me).into()) {
+                for c in self.controls.due(now, target, (at - me).into(), at.into()) {
                     game.send(c);
                 }
             } else {
                 game.hovered = None;
                 game.preview = None;
+                game.floor = None;
+                self.controls.floor_drag = None;
+                self.controls.drop = None;
                 self.controls.stop_building();
+                self.controls.floor_mine = None;
+                self.controls.fast = None;
+                self.controls.paste = None;
+                self.controls.shoot = None;
+                self.controls.use_hold.stop();
+                self.controls.repair = RepairHold::default();
             }
             if self.follow
                 && let Some(pose) = pose
@@ -816,6 +1043,36 @@ impl App {
         }
         self.last_view = Some((self.camera.centre, view.centre, zoom));
         renderer.set_lighting(lighting);
+        // The death screen: while the character is dead, the picture over the frame (not in --spectate).
+        if shown && !self.opts.spectate {
+            let cursor = (self.cursor.x, self.cursor.y);
+            match self.death.frame((w, h), window.scale_factor(), cursor, dead) {
+                Change::Set(overlay) => renderer.set_overlay(Some(&overlay)),
+                Change::Clear => renderer.set_overlay(None),
+                Change::Keep => {}
+            }
+        }
+        // A `shot` step takes the frame drawn now: read back here, and written in the background (joined before
+        // the client quits). Nothing is drawn of a frame that isn't shown, so the shot is blank too.
+        // Several shots with no wait between them take this one frame, each written under its own name.
+        let names = std::mem::take(&mut self.script_shot);
+        if !names.is_empty() {
+            let (cap_sprites, cap_boxes): (&[unleashed_render::SpriteInstance], &[unleashed_render::BoxInstance]) =
+                if shown { (sprites, boxes) } else { (&[], &[]) };
+            let pixels = renderer.capture(&view, cap_sprites, cap_boxes)?;
+            let (w, h) = renderer.size();
+            let image = image::RgbaImage::from_raw(w, h, pixels).context("the screenshot's size doesn't match")?;
+            for name in names {
+                let copy = image.clone();
+                let path = self.script_dir.join(&name);
+                self.script_writes.push(std::thread::spawn(move || {
+                    if let Err(e) = copy.save(&path) {
+                        log::error!("script: writing {}: {e}", path.display());
+                    }
+                }));
+                log::info!("script: shot {name} at tick {ticks:.1}");
+            }
+        }
         if !shown {
             renderer.draw_blank(frame);
         } else {
@@ -948,6 +1205,92 @@ fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
     None
 }
 
+/// The command for a flip key: nothing when the hand took it (`hand_took`, it holds an item), else a flip of
+/// the hovered entity `hovered` (none when nothing is under the cursor).
+fn flip_command(hand_took: bool, hovered: Option<Target>, vertical: bool) -> Option<Command> {
+    if hand_took {
+        return None;
+    }
+    hovered.map(|target| Command::Flip { target, vertical })
+}
+
+/// Drops one item of the hand's stack on the spot `at` (tiles): the drop key's press, and each drop while it is held.
+fn drop_one(game: &mut Game, at: [f64; 2]) {
+    if let Some(command) = game.drop_command(at) {
+        game.send(command);
+    }
+}
+
+/// Sends the repair due now (see `RepairHold::due`): with the build key held and a repair tool in the hand, the
+/// damaged building under the cursor is repaired, and letting go stops it. A repair tool has no preview, so
+/// `build_with_hand` builds nothing with it.
+fn repair_with_hand(game: &mut Game, c: &mut Controls, now: Instant) {
+    let target = match game.hand.item.as_deref() {
+        Some(item) if c.build.is_some() && game.world.repair_tools.contains(item) => {
+            game.building_target().filter(|t| game.world.health.contains_key(&t.unit))
+        }
+        _ => None,
+    };
+    let Some(due) = c.repair.due(now, target) else { return };
+    let command = match due {
+        Some(target) => {
+            let item = game.hand.item.clone().unwrap_or_default();
+            let slot = held_slot(&game.world.main_slots, &item);
+            Command::Repair { target: Some(target), item, slot }
+        }
+        None => Command::Repair { target: None, item: String::new(), slot: None },
+    };
+    game.send(command);
+}
+
+/// Uses the hand's capsule while its use key is held (see `UseHold::due`): a thrown capsule lands at `at`, the spot
+/// under the cursor (None outside the window: nothing is used); a fish is eaten by the character `me`. Nothing
+/// without a capsule in the hand or without `me`, which also ends the hold.
+fn throw_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, at: Option<[f64; 2]>, now: Instant) {
+    let (Some(capsule), Some(me)) = (game.held_capsule(), me) else {
+        c.use_hold.stop();
+        return;
+    };
+    let Some(at) = at else {
+        c.use_hold.outside(capsule);
+        return;
+    };
+    let distance = (at[0] - me[0]).hypot(at[1] - me[1]);
+    if !c.use_hold.due(now, capsule, distance) {
+        return;
+    }
+    let item = game.hand.item.clone().unwrap_or_default();
+    let slot = held_slot(&game.world.main_slots, &item);
+    let spot = if capsule.on_self { me } else { at };
+    log::info!("used {item}");
+    game.send(Command::Throw { item, x: spot[0], y: spot[1], slot });
+    game.forget_hand_left();
+}
+
+/// Sends a fast transfer drag's command for the entity under the cursor, when the drag is due there (see
+/// `FastDrag::due`). The drag's first entity that gets a command starts it (`started`).
+fn fast_with_hand(game: &mut Game, c: &mut Controls) {
+    let Some(drag) = c.fast.as_mut() else { return };
+    let Some(target) = drag.due(game.building_target()) else { return };
+    if let Some(command) = game.fast_command(drag, target) {
+        drag.started = true;
+        game.send(command);
+    }
+}
+
+/// Sends a paste of settings for the entity under the cursor, while a paste is held with an empty hand and
+/// the paste is due there (see `EachEntity::due`). Nothing while the hand holds an item.
+fn paste_with_hand(game: &mut Game, c: &mut Controls) {
+    let Some(each) = c.paste.as_mut() else { return };
+    if game.hand.item.is_some() {
+        return;
+    }
+    let Some(target) = each.due(game.building_target()) else { return };
+    if let Some(command) = game.paste_command(target) {
+        game.send(command);
+    }
+}
+
 /// Makes a rotate key's turn pressed mid-drag (`Controls::turn_pending`): the drag and the hand turn
 /// towards the preview's tile, and the turn's builds are sent (see `Game::turn_belt_drag`). `me`: the
 /// character's position.
@@ -959,7 +1302,7 @@ fn turn_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     let Some(drag) = c.belt_drag.as_mut() else { return };
     let super_forced = c.build == Some(BuildMode::SuperForced);
     for command in game.turn_belt_drag(drag, cursor, me, ghost, super_forced) {
-        game.send(command);
+        send_build(game, c.build_press, command);
     }
 }
 
@@ -968,6 +1311,62 @@ fn set_exit(command: &mut Command, exit: bool) {
     if let Command::Build { exit: e, .. } = command {
         *e = Some(exit);
     }
+}
+
+/// Sets a `Command::Build`'s `press` (the build key press it belongs to); other commands are left alone.
+fn set_press(command: &mut Command, press: u32) {
+    if let Command::Build { press: p, .. } = command {
+        *p = press;
+    }
+}
+
+/// Sends a build a build key press made, stamped with the press's number (see `set_press`).
+fn send_build(game: &Game, press: u32, mut command: Command) {
+    set_press(&mut command, press);
+    game.send(command);
+}
+
+/// A floor in the hand, laid with the build key. The press is taken in any case. A press lays its brush
+/// whatever the tiles are; held on, the drag lays each brush it moves over that has a buildable tile (see
+/// `floor_brush::laid`). Nothing is sent for ghost builds (Shift, or a ghost mode) or when the inventory has
+/// none of the item, but the drag still follows the brush, so letting go of Shift doesn't fill a line.
+fn lay_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, shift: bool) {
+    let pressed = std::mem::take(&mut c.build_pressed);
+    let Some(floor) = game.floor.as_ref() else { return };
+    if c.build.is_none() {
+        return;
+    }
+    let laying = !ghost_builds(c.build, shift);
+    let slot = held_slot(&game.world.main_slots, &floor.item);
+    // Each brush's verdicts come from the preview's own code, at the brush's centre, as the cursor there would give.
+    let brushes = floor_brush::laid(c.floor_drag, floor.origin, floor.n, pressed, laying && slot.is_some(), |brush| {
+        game.floor_preview(floor_brush::centre_at(brush, floor.n), me)
+            .is_some_and(|p| p.tiles.iter().any(|(_, v)| *v == FloorVerdict::Buildable))
+    });
+    for brush in brushes {
+        let [x, y] = floor_brush::centre(brush, floor.n);
+        game.send(Command::LayFloor { item: floor.item.clone(), x, y, n: floor.n, turned: floor.turned, slot });
+    }
+    c.floor_drag = Some(floor.origin);
+}
+
+/// The mine key over a floor in the hand takes up the floors under the brush, not the ore under the cursor:
+/// on while the key is held and the cursor is on nothing or on ore (`Controls::floor_mining`). Its brush goes
+/// to the bridge at once and then along the drag.
+fn mine_with_hand(game: &mut Game, c: &mut Controls) {
+    let on_ore = game
+        .hovered
+        .is_none_or(|h| game.world.entity_protos.get(&h.target.proto).is_some_and(|p| p.kind == "resource"));
+    c.floor_mining = c.mine && on_ore && game.floor.is_some();
+    let Some(floor) = game.floor.as_ref().filter(|_| c.floor_mining) else {
+        c.floor_mine = None;
+        return;
+    };
+    for brush in floor_brush::mined(c.floor_mine, floor.origin, floor.n) {
+        let [x, y] = floor_brush::centre(brush, floor.n);
+        game.send(Command::MineFloor { x, y, n: floor.n });
+    }
+    c.floor_mine = Some(floor.origin);
 }
 
 /// Builds with the hand while a build key is held: at once for a press, else as a drag moves on to a
@@ -994,16 +1393,16 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
         }
         let can = start_due(p.verdict, p.ghost);
         if pressed {
-            game.send(game.build_command(p, super_forced));
+            send_build(game, c.build_press, game.build_command(p, super_forced));
             c.pole_drag = can.then(|| PoleDrag::start(p.pos, reach, &p.entity, p.ghost));
         } else if let Some(drag) = c.pole_drag.as_mut() {
             drag.set_ghost(p.ghost);
             if let Some(spot) = drag.step(p.pos, can) {
                 let at = Preview { pos: spot, ..p.clone() };
-                game.send(game.build_command(&at, super_forced));
+                send_build(game, c.build_press, game.build_command(&at, super_forced));
             }
         } else if can {
-            game.send(game.build_command(p, super_forced));
+            send_build(game, c.build_press, game.build_command(p, super_forced));
             c.pole_drag = Some(PoleDrag::start(p.pos, reach, &p.entity, p.ghost));
         }
         return;
@@ -1026,7 +1425,7 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
             let exit = p.pair.is_some();
             let mut command = game.build_command(p, super_forced);
             set_exit(&mut command, exit);
-            game.send(command);
+            send_build(game, c.build_press, command);
             if can {
                 underground_hand::note_built(&mut game.last_entrance, &p.entity, tile, dir, exit);
             }
@@ -1042,14 +1441,14 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
                 let exit = piece != Piece::Entrance;
                 let mut command = game.build_command(&at, super_forced);
                 set_exit(&mut command, exit);
-                game.send(command);
+                send_build(game, c.build_press, command);
                 underground_hand::note_built(&mut game.last_entrance, &p.entity, t, dir, exit);
             }
         } else if can {
             let exit = p.pair.is_some();
             let mut command = game.build_command(p, super_forced);
             set_exit(&mut command, exit);
-            game.send(command);
+            send_build(game, c.build_press, command);
             underground_hand::note_built(&mut game.last_entrance, &p.entity, tile, dir, exit);
             c.under_drag = Some(start);
         }
@@ -1067,7 +1466,7 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     if pressed || (c.belt_drag.is_none() && may_start) {
         // A press builds whatever the preview says; a belt drag that hasn't started waits for a
         // preview that can be built, and starts there.
-        game.send(game.build_command(p, super_forced));
+        send_build(game, c.build_press, game.build_command(p, super_forced));
         // A pipe-to-ground built by a press turns the hand round, so the next one faces back at it. A
         // press the preview refuses (as `start_due` judges it) builds nothing, so the hand stays.
         if pressed && start_due(p.verdict, p.ghost) && game.is_pipe_to_ground(&p.entity) {
@@ -1085,10 +1484,10 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     } else if let Some(drag) = c.belt_drag.as_mut() {
         let tile = [p.pos[0].floor() as i64, p.pos[1].floor() as i64];
         for command in game.drag_belts(drag, p, tile, me, super_forced) {
-            game.send(command);
+            send_build(game, c.build_press, command);
         }
     } else if start.is_none() && build_due(false, p.verdict, &c.drag, fp) {
-        game.send(game.build_command(p, super_forced));
+        send_build(game, c.build_press, game.build_command(p, super_forced));
         c.drag.built(fp);
     }
 }
@@ -1126,6 +1525,12 @@ fn main() -> Result<()> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App::new(opts, script);
     event_loop.run_app(&mut app)?;
+    // The screenshots of the script are written before the client quits.
+    for handle in app.script_writes.drain(..) {
+        if handle.join().is_err() {
+            log::error!("script: a screenshot's writer stopped");
+        }
+    }
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),
@@ -1138,6 +1543,26 @@ mod tests {
 
     fn slots() -> Vec<Slot> {
         vec![Some(("transport-belt".into(), 30)), None, Some(("transport-belt".into(), 7))]
+    }
+
+    #[test]
+    fn a_flip_key_flips_the_hand_or_else_the_hovered_entity() {
+        let target = Target { unit: 7, proto: 3, x: 256, y: -128 };
+        // Command has no PartialEq, so the flip is matched.
+        let flip = |c: Option<Command>| match c {
+            Some(Command::Flip { target, vertical }) => Some((target, vertical)),
+            Some(_) => panic!("not a flip"),
+            None => None,
+        };
+        assert_eq!(flip(flip_command(true, Some(target), true)), None, "the hand took the key");
+        assert_eq!(flip(flip_command(true, None, false)), None);
+        assert_eq!(
+            flip(flip_command(false, Some(target), true)),
+            Some((target, true)),
+            "an empty hand flips the entity under the cursor"
+        );
+        assert_eq!(flip(flip_command(false, Some(target), false)), Some((target, false)));
+        assert_eq!(flip(flip_command(false, None, true)), None, "nothing under the cursor");
     }
 
     #[test]
