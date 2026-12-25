@@ -5,7 +5,11 @@
 //!
 //! The file is JSON: `{"steps": [...]}`, where each step is one of `{"wait_ms": N}`,
 //! `{"press": NAME}`, `{"release": NAME}`, `{"tap": NAME}`, `{"mouse": [X, Y]}` (world tiles),
-//! `{"shift": BOOL}` and `{"exit": true}`.
+//! `{"shift": BOOL}`, `{"shot": "NAME.png"}` and `{"exit": true}`.
+//!
+//! `shot` writes the frame drawn next, as `NAME.png` in the script's folder. NAME is a plain file name ending
+//! in `.png` (no folders), or the script is refused when it is read. The file is written in the background and
+//! the client waits for the writes before it quits.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -30,6 +34,8 @@ pub enum Step {
     Mouse([f64; 2]),
     /// Holds Shift (or lets it go) for the script's own input.
     Shift(bool),
+    /// Writes the frame drawn next to the script, as this plain `.png` file name.
+    Shot(String),
     /// Ends the client.
     Exit,
 }
@@ -43,6 +49,7 @@ impl fmt::Display for Step {
             Step::Tap(c) => write!(f, "tap {}", c.name()),
             Step::Mouse([x, y]) => write!(f, "mouse {x},{y}"),
             Step::Shift(on) => write!(f, "shift {}", if *on { "on" } else { "off" }),
+            Step::Shot(name) => write!(f, "shot {name}"),
             Step::Exit => write!(f, "exit"),
         }
     }
@@ -136,6 +143,7 @@ fn parse_step(v: &Value) -> Result<Step> {
             Step::Mouse([coord(&xy[0])?, coord(&xy[1])?])
         }
         "shift" => Step::Shift(value.as_bool().context("shift needs true or false")?),
+        "shot" => Step::Shot(png_name(value)?),
         "exit" => {
             if value.as_bool() != Some(true) {
                 bail!("exit needs true");
@@ -146,9 +154,38 @@ fn parse_step(v: &Value) -> Result<Step> {
     })
 }
 
+/// A screenshot's file name: a plain name ending in `.png`, with a stem, and no folders in it. Anything else is
+/// refused when the script is read.
+fn png_name(value: &Value) -> Result<String> {
+    let name = value.as_str().context("shot needs a file name")?;
+    let plain = !name.contains(['/', '\\']) && name.len() > ".png".len() && name.ends_with(".png") && name != "..";
+    if !plain {
+        bail!("shot needs a plain file name ending in .png (no folders), not {name:?}");
+    }
+    Ok(name.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shot_names_a_plain_png_file() {
+        let script = Script::parse(r#"{"steps": [{"shot": "after-shot.png"}]}"#).unwrap();
+        assert_eq!(script.steps, vec![Step::Shot("after-shot.png".into())]);
+        assert_eq!(Step::Shot("a.png".into()).to_string(), "shot a.png");
+    }
+
+    #[test]
+    fn a_shot_with_a_folder_or_another_name_is_refused() {
+        for bad in ["sub/a.png", "..\\\\a.png", "/tmp/a.png", "a.jpg", "a", ".png", "", "..", "a.png.bak"] {
+            let text = format!(r#"{{"steps": [{{"shot": "{bad}"}}]}}"#);
+            let err = Script::parse(&text).err().unwrap_or_else(|| panic!("{bad:?} should be refused"));
+            let message = format!("{err:#}");
+            assert!(message.contains("step 0"), "{message}");
+        }
+        assert!(Script::parse(r#"{"steps": [{"shot": 3}]}"#).is_err(), "a number isn't a name");
+    }
 
     #[test]
     fn parses_every_step_shape() {
@@ -193,6 +230,18 @@ mod tests {
         assert!(Script::parse(r#"{"steps": [{"press": "build", "release": "build"}]}"#).is_err());
         assert!(Script::parse(r#"{"steps": [{"mouse": [1]}]}"#).is_err());
         assert!(Script::parse(r#"{"steps": [{"jump": 1}]}"#).is_err());
+    }
+
+    #[test]
+    fn due_hands_out_every_shot_before_a_wait() {
+        let mut script =
+            Script::parse(r#"{"steps": [{"shot": "a.png"}, {"shot": "b.png"}, {"wait_ms": 100}, {"shot": "c.png"}]}"#)
+                .unwrap();
+        let t0 = Instant::now();
+        assert_eq!(script.due(t0), vec![Step::Shot("a.png".into()), Step::Shot("b.png".into())]);
+        assert!(script.due(t0 + Duration::from_millis(50)).is_empty());
+        assert_eq!(script.due(t0 + Duration::from_millis(100)), vec![Step::Shot("c.png".into())]);
+        assert!(script.done());
     }
 
     #[test]

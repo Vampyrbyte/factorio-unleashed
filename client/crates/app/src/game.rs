@@ -6,10 +6,15 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use glam::DVec2;
-use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints};
+use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints, ROLLING_STOCK};
 use unleashed_assets::collision::BoxTiles;
-use unleashed_assets::{BeltShape, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, pose};
-use unleashed_protocol::{BeltSimMsg, Command, Connection, FIXED_ONE, NetEvent, ServerMsg, Target};
+use unleashed_assets::{
+    BeltShape, CapsuleLook, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose,
+};
+use unleashed_protocol::{
+    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, Flying, GunSlot, Guns, HeldStack, NetEvent, ServerMsg, Shot,
+    Target,
+};
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
 use unleashed_world::walk::{WalkPredictor, Walker};
@@ -18,24 +23,29 @@ use unleashed_world::{CHUNK_SIZE, Chunk, Entity, EntityProto, PlayerState, World
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
+use crate::control::FastDrag;
+use crate::effects::{DrawnExplosion, DrawnProjectile, Effects, PROJECTILE_LAG};
+use crate::floor_brush::{self, FloorVerdict};
 use crate::graphics::{
-    BoxKind, Fluid, Graphics, Placed, SortKey, WallExtras, WireEnds, display_placed, position_variation,
-    splitter_tiles, stack_offsets,
+    BodySort, BoxKind, Fluid, Graphics, Placed, SortKey, WallExtras, WireEnds, body_sort, display_placed,
+    position_variation, splitter_tiles, stack_offsets,
 };
 use crate::ground::{NearGround, blocking_ids};
 use crate::hand::{Hand, Pipette, Slot, count, held_slot};
+use crate::health_bar;
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
-use crate::joints::{Joints, S, heat_pipe_piece, pipe_piece, wall_piece};
+use crate::joints::{E, Joints, N, S, W, heat_pipe_piece, pipe_piece, sides_led_into, wall_piece};
 use crate::lighting::{self, LitLamp};
 use crate::machines::{MachineLook, gate_frame};
-use crate::movers::{MoverLook, mover_look};
+use crate::movers::{Aim, GunPose, MoverLook, aim_orientation, gun_pose, mover_look};
 use crate::particles::{DrawnParticle, Particles, SpawnAt, foot_event, footprint_spawn, particle_seed, turned};
 use crate::pick::{self, Picked};
 use crate::place_spots;
 use crate::placement::{self, Builder, Preview, Verdict};
 use crate::smoke::{DrawnPuff, Emitter, Smoke};
 use crate::underground_hand;
+use crate::undo_order::UndoOrder;
 use crate::wires;
 
 /// Extra chunks streamed beyond the edge of the view, so panning doesn't reveal unloaded ones.
@@ -78,6 +88,23 @@ fn reveal_now(
 /// The placement spots kept between frames (`Game::spot_cache`): the entity's name, the view's chunk
 /// bounds, the world's `tiles_rev` they were worked out at, and the spots.
 type SpotCache = (String, [i64; 4], u64, Vec<[f64; 2]>);
+
+/// The floor brush to draw this frame: what the hand's floor would do on each tile under the brush.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FloorPreview {
+    /// The item in the hand.
+    pub item: String,
+    /// The tile it lays: the other one when turned.
+    pub tile: String,
+    pub turned: bool,
+    /// The brush's size in tiles a side.
+    pub n: u32,
+    /// The brush's north-west tile.
+    pub origin: [i64; 2],
+    /// Each tile under the brush with its verdict. A tile the client doesn't know (its chunk isn't loaded) is
+    /// left out.
+    pub tiles: Vec<([i64; 2], FloorVerdict)>,
+}
 
 pub struct Game {
     reveal: Reveal,
@@ -148,8 +175,9 @@ pub struct Game {
     particle_tick: Option<u64>,
     /// Each character's running frame (1-based) the last time it was looked at, by unit.
     foot_frames: HashMap<u64, u32>,
-    /// This frame's movers for particles (unit, prototype, pose, facing, running), reused each frame.
-    particle_entries: Vec<(u64, u32, Pose, f64, bool)>,
+    /// This frame's movers for particles (unit, prototype, pose, facing, and the running frame shown when they
+    /// run: negative when the row plays backwards; None when not running), reused each frame.
+    particle_entries: Vec<(u64, u32, Pose, f64, Option<f64>)>,
     /// The characters whose running frame was looked at this frame, reused each frame.
     foot_seen: HashSet<u64>,
     /// Each mover's last position and the direction it last moved in, by unit.
@@ -172,12 +200,30 @@ pub struct Game {
     pub hand: Hand,
     /// The hand's item and its inventory count when `hand_ran_out` last looked.
     hand_seen: Option<(String, u32)>,
+    /// The number of the last fast transfer drag (see `fast_command`).
+    fast_drag: u32,
+    /// The item the last fast drag put in (None for a drag that took items, or none yet).
+    fast_item: Option<String>,
+    /// The item the hand holds and how many of it are left, as the bridge counted them after a fast
+    /// transfer (None: not known). Only a fast drag's number is known: see `fast_command`.
+    hand_left: Option<(String, u32)>,
+    /// A fast transfer emptied the hand: taken once by `take_hand_given_away`.
+    hand_given_away: bool,
+    /// The entity whose settings were copied (see `copy_settings`), for a paste to take them from.
+    copied: Option<Target>,
     /// The underground belt entrance last built from the hand: (entity name, tile, dir 0..3). A held
     /// underground pairs only with it (the game ignores entrances already on the map). Cleared when an
     /// exit is built.
     pub last_entrance: Option<(String, [i64; 2], u8)>,
+    /// The actions the bridge remembers for undo and redo, newest last (see `undo_order`).
+    undo_order: UndoOrder,
     /// The preview to draw this frame (set by main.rs, drawn by `scene`).
     pub preview: Option<Preview>,
+    /// The floor brush to draw this frame (set by main.rs, drawn by `scene`), with a floor item in the hand.
+    pub floor: Option<FloorPreview>,
+    /// The floor brush's size in tiles a side (kept in 1..=MAX_BRUSH) and whether the hand's floor is turned.
+    floor_size: u32,
+    floor_turned: bool,
     /// The blocking prototypes' collision boxes by id, and the (prototype count, database loaded) they
     /// were built for.
     blocking: HashMap<u32, BoxTiles>,
@@ -200,6 +246,19 @@ pub struct Game {
     pub stop_at: Option<u64>,
     /// A message of a later tick than `stop_at` has been skipped, so the world is at `stop_at`.
     stopped: bool,
+    /// The gun slot last asked for with `gun` (see `next_weapon`), until the bridge's next `guns`.
+    gun_ask: GunAsk,
+    /// The player's last shot's aim (see `record_shot`); None until one, and after a new session.
+    aim: Option<Aim>,
+    /// The explosions, projectiles and shell casings playing (see `effects`).
+    effects: Effects,
+    /// Shots not yet handed to the scene, with the tick they came at (see `update`).
+    pending_shots: Vec<(Shot, f64)>,
+    /// Flying messages not yet handed to the scene, with their tick.
+    pending_flying: Vec<(Flying, u64)>,
+    /// The explosions and projectiles to draw this frame (rebuilt each frame).
+    explosion_scratch: Vec<DrawnExplosion>,
+    projectile_scratch: Vec<DrawnProjectile>,
 }
 
 /// Frames between two asks about the same pole spot (the answer changes when poles are built).
@@ -260,8 +319,17 @@ impl Game {
             hovered: None,
             hand: Hand::default(),
             hand_seen: None,
+            fast_drag: 0,
+            fast_item: None,
+            hand_left: None,
+            hand_given_away: false,
+            copied: None,
             last_entrance: None,
+            undo_order: UndoOrder::default(),
             preview: None,
+            floor: None,
+            floor_size: 2,
+            floor_turned: false,
             blocking: HashMap::new(),
             blocking_for: 0,
             pose_cache: None,
@@ -271,6 +339,13 @@ impl Game {
             spot_cache: None,
             stop_at: None,
             stopped: false,
+            gun_ask: GunAsk::default(),
+            aim: None,
+            effects: Effects::default(),
+            pending_shots: Vec::new(),
+            pending_flying: Vec::new(),
+            explosion_scratch: Vec::new(),
+            projectile_scratch: Vec::new(),
         })
     }
 
@@ -350,7 +425,16 @@ impl Game {
                             g.prepare(&w.mods);
                         }
                     }
+                    // The selected gun's name before a `guns` message, to log a change of gun.
+                    let gun_before =
+                        matches!(env.msg, ServerMsg::Guns(_)).then(|| selected_gun_name(self.world.guns.as_ref()));
                     self.world.apply(env.tick, &env.msg);
+                    if let Some(before) = gun_before {
+                        self.gun_ask.guns_came();
+                        if selected_gun_name(self.world.guns.as_ref()) != before {
+                            log::info!("{}", gun_line(self.world.guns.as_ref()));
+                        }
+                    }
                     match &env.msg {
                         ServerMsg::Movers { part, parts, .. } if part == parts => {
                             let movers = self.world.movers.iter().map(|(u, m)| {
@@ -372,6 +456,16 @@ impl Game {
                             self.tracks.clear();
                             self.predicted.clear();
                             self.walk.clear();
+                            // The copied entity belongs to the old session or surface.
+                            self.copied = None;
+                            // Smoke and wind belong to the old surface.
+                            self.smoke.clear();
+                            // So do the particles, explosions and projectiles, and the shots and flying not yet drawn.
+                            self.particles = Default::default();
+                            self.particle_tick = None;
+                            self.effects.clear();
+                            self.pending_shots.clear();
+                            self.pending_flying.clear();
                             // New prototypes (and ids) may come with the new session.
                             self.blocking_for = 0;
                         }
@@ -379,16 +473,28 @@ impl Game {
                     }
                     match &env.msg {
                         ServerMsg::Welcome(_) => {
+                            // Another inventory, maybe: how much of its stack the hand held is of the old one.
+                            self.hand_left = None;
+                            self.fast_item = None;
+                            // The bridge's undo list is its own, per session.
+                            self.undo_order.clear();
                             self.belt_sim = Default::default();
                             self.hands = Default::default();
                             self.arm_specs.clear();
-                            self.smoke.clear();
-                            self.particles = Default::default();
-                            self.particle_tick = None;
                             self.foot_frames.clear();
                             self.last_pos.clear();
+                            self.aim = None;
+                        }
+                        ServerMsg::Shot(shot) => {
+                            self.record_shot(shot, env.tick);
+                            // The effects are made by the scene, at the animation clock (see `scene`).
+                            self.pending_shots.push((shot.clone(), env.tick.unwrap_or(self.world.tick) as f64));
+                        }
+                        ServerMsg::Flying(flying) => {
+                            self.pending_flying.push((flying.clone(), env.tick.unwrap_or(self.world.tick)));
                         }
                         ServerMsg::Notice(text) => log::info!("bridge: {text}"),
+                        ServerMsg::History { id } => self.undo_order.remember(*id),
                         ServerMsg::PoleWires { id, x, y, units } => {
                             // Only the answer to the last question counts, and it is for that question's item.
                             if let Some((item, spot, frame)) = &self.pole_asked
@@ -449,11 +555,15 @@ impl Game {
                         _ => {}
                     }
                     // What the bridge's character picked up off belts (F): off the client's lanes at once,
-                    // as an inserter's take (ground items aren't drawn yet).
+                    // as an inserter's take.
                     if let ServerMsg::PickedUp(p) = &env.msg {
                         for item in p.items.iter().filter(|item| item.key != 0) {
                             self.belt_sim.take_picked(item.key, item.uid, item.left);
                         }
+                    }
+                    // What the bridge counted of the hand's stack after a fast transfer put items in.
+                    if let ServerMsg::FastLeft { drag, left } = &env.msg {
+                        self.apply_fast_left(*drag, *left);
                     }
                     if let ServerMsg::Speeds(l) = &env.msg {
                         log::debug!("u.sp: {} crafting speeds {:?}", l.len(), &l[..l.len().min(8)]);
@@ -852,6 +962,7 @@ impl Game {
             replace_exit: None,
             exit: None,
             take_belt: false,
+            press: 0,
         }
     }
 
@@ -999,6 +1110,118 @@ impl Game {
         ran_out
     }
 
+    /// The `fst` answer: what the bridge says is left of the hand's stack after drag `drag` (see
+    /// `fast_left`). Empty: the hand is emptied, as the game does, and `take_hand_given_away` says so.
+    fn apply_fast_left(&mut self, drag: u32, left: u32) {
+        match fast_left(self.hand.item.as_deref(), self.fast_item.as_deref(), drag, self.fast_drag, left) {
+            FastLeft::Ignore => {}
+            FastLeft::Keep(n) => self.hand_left = self.hand.item.clone().map(|item| (item, n)),
+            FastLeft::Empty => {
+                self.hand.clear();
+                self.hand_left = None;
+                self.hand_seen = None;
+                self.hand_given_away = true;
+            }
+        }
+    }
+
+    /// Whether a fast transfer emptied the hand since the last call. Taken once.
+    pub fn take_hand_given_away(&mut self) -> bool {
+        std::mem::take(&mut self.hand_given_away)
+    }
+
+    /// Forgets how many of the hand's stack are left (building refills the hand from the inventory, so
+    /// the count no longer holds).
+    pub fn forget_hand_left(&mut self) {
+        self.hand_left = None;
+    }
+
+    /// The hovered entity, when it is something built (see `is_building`): what a fast transfer or a paste
+    /// acts on.
+    pub fn building_target(&self) -> Option<Target> {
+        self.hovered.map(|h| h.target).filter(|t| is_building(&self.world, t))
+    }
+
+    /// Copies the settings of the hovered entity (Shift + right click): it becomes `copied`, which a paste
+    /// takes them from. Nothing changes when the cursor is over nothing that is built.
+    pub fn copy_settings(&mut self) {
+        let Some(t) = self.building_target() else { return };
+        let Some((name, _)) = target_entity(&self.world, &t) else { return };
+        log::info!("settings: copied from {name}");
+        self.copied = Some(t);
+    }
+
+    /// The `paste_settings` command that pastes the copied entity's settings onto `target`. None without a
+    /// copied entity, or when `target` is that entity itself.
+    pub fn paste_command(&self, target: Target) -> Option<Command> {
+        let source = self.copied?;
+        (source != target).then_some(Command::PasteSettings { source, target })
+    }
+
+    /// The `fast` command for `drag` at `target`. A drag that began with an item puts the hand's stack in
+    /// (`held`), and gives None once the hand holds none of it. A drag that began with an empty hand takes
+    /// items out (`held` None). The first entity of a drag starts its number, and names the stack's size
+    /// (its count). The caller sets `drag.started` when it sends the command.
+    pub fn fast_command(&mut self, drag: &FastDrag, target: Target) -> Option<Command> {
+        let first = !drag.started;
+        let stack = match drag.item.as_deref() {
+            None => None,
+            Some(item) => {
+                if self.hand.item.as_deref() != Some(item) {
+                    return None;
+                }
+                let slot = held_slot(&self.world.main_slots, item)?;
+                let in_slot = self.world.main_slots.get(slot as usize - 1).and_then(Option::as_ref).map_or(0, |s| s.1);
+                Some((item.to_string(), slot, in_slot))
+            }
+        };
+        if first {
+            self.fast_drag += 1;
+            self.fast_item = drag.item.clone();
+        }
+        let held = stack.map(|(item, slot, in_slot)| HeldStack {
+            count: first.then(|| drag_count(self.hand_left.as_ref(), &item, in_slot)),
+            item,
+            slot,
+            drag: self.fast_drag,
+        });
+        Some(Command::Fast { target, half: drag.half, held })
+    }
+
+    /// The `drop` command for one item of the hand's stack, at `at` (tiles). None with an empty hand, or when
+    /// the main inventory holds none of its item (a hand that builds ghosts). The count the hand is known to
+    /// hold is forgotten: the bridge may refuse the drop and doesn't say how many are left.
+    pub fn drop_command(&mut self, at: [f64; 2]) -> Option<Command> {
+        let item = self.hand.item.clone()?;
+        let slot = held_slot(&self.world.main_slots, &item)?;
+        self.forget_hand_left();
+        let [x, y] = fixed_spot(at);
+        Some(Command::Drop { item, x, y, slot: Some(slot) })
+    }
+
+    /// What the hand's item does as a capsule (see `CapsuleLook`). None with an empty hand, an item that
+    /// isn't a capsule, or no graphics.
+    pub fn held_capsule(&self) -> Option<CapsuleLook> {
+        let item = self.hand.item.as_deref()?;
+        self.graphics.as_ref()?.db.as_ref()?.capsules.get(item).copied()
+    }
+
+    /// Undoes the newest action the bridge remembers (Ctrl + Z). Logs when there is none.
+    pub fn undo(&mut self) {
+        match self.undo_order.undo() {
+            Some(id) => self.send(Command::Undo { id }),
+            None => log::info!("undo: nothing to undo"),
+        }
+    }
+
+    /// Redoes the newest undone action (Ctrl + Y). Logs when there is none.
+    pub fn redo(&mut self) {
+        match self.undo_order.redo() {
+            Some(id) => self.send(Command::Redo { id }),
+            None => log::info!("redo: nothing to redo"),
+        }
+    }
+
     /// Quickbar key `n` (1-10): picks the item on the quickbar's page (see `Hand::quickbar`).
     /// Does nothing without build data.
     pub fn quickbar_key(&mut self, n: u8) {
@@ -1006,6 +1229,16 @@ impl Game {
             return;
         }
         self.hand.quickbar(n, self.world.quickbar_page, &self.world.quickbar);
+    }
+
+    /// C: asks the bridge for the next gun slot after the selected one (round to the first) that has a gun
+    /// (`gun`). Nothing without `guns`, or when no other slot has a gun. Two quick presses go two on: the slot
+    /// asked for counts until the bridge's next `guns`.
+    pub fn next_weapon(&mut self) {
+        let Some(guns) = self.world.guns.as_ref() else { return };
+        if let Some(slot) = self.gun_ask.next(guns) {
+            self.send(Command::Gun { slot });
+        }
     }
 
     /// Q: clear-cursor with an item in the hand empties it; else pipette over a hovered entity takes
@@ -1029,9 +1262,54 @@ impl Game {
         }
     }
 
+    /// The floor item in the hand, if it lays a floor (see `World::floor_items`).
+    fn hand_floor(&self) -> Option<&FloorItem> {
+        self.world.floor_items.get(self.hand.item.as_deref()?)
+    }
+
+    /// The floor brush one tile larger (`larger`) or smaller, kept in 1..=MAX_BRUSH. Only with a floor item
+    /// in the hand.
+    pub fn resize_floor(&mut self, larger: bool) {
+        if self.hand_floor().is_none() {
+            return;
+        }
+        self.floor_size = floor_brush::resized(self.floor_size, larger);
+    }
+
+    /// The floor brush for the cursor at `at` (tiles), with the hand's floor: None unless the hand holds a
+    /// floor item. `me`: the character's position, for the reach (None: no character, nothing out of reach).
+    pub fn floor_preview(&self, at: [f64; 2], me: Option<[f64; 2]>) -> Option<FloorPreview> {
+        let item = self.hand.item.as_deref()?;
+        let floor = self.world.floor_items.get(item)?;
+        let turned = self.floor_turned && floor.other.is_some();
+        let tile = match (turned, &floor.other) {
+            (true, Some(other)) => other.clone(),
+            _ => floor.tile.clone(),
+        };
+        let n = self.floor_size;
+        let origin = floor_brush::origin(at, n);
+        let reach = self.world.build_reach();
+        let size = i64::from(n);
+        let tiles = (0..size)
+            .flat_map(|dy| (0..size).map(move |dx| [origin[0] + dx, origin[1] + dy]))
+            .filter_map(|t| {
+                let id = self.world.tile_at(t[0] as f64, t[1] as f64)?;
+                let name = self.world.tile_protos.get(&id)?.name.as_str();
+                let distance = me.map(|m| (t[0] as f64 + 0.5 - m[0]).hypot(t[1] as f64 + 0.5 - m[1]));
+                Some((t, floor_brush::verdict(floor, &tile, id, name, distance, reach)))
+            })
+            .collect();
+        Some(FloorPreview { item: item.to_string(), tile, turned, n, origin, tiles })
+    }
+
     /// Rotate with an item in the hand: true when the hand took it (see `Hand::rotate`). False
-    /// without build data or an item, so the caller rotates the hovered entity.
+    /// without build data or an item, so the caller rotates the hovered entity. A floor item turns to its
+    /// other tile when it has one, and the hand keeps it either way.
     pub fn rotate_hand(&mut self, reverse: bool) -> bool {
+        if let Some(has_other) = self.hand_floor().map(|f| f.other.is_some()) {
+            self.floor_turned ^= has_other;
+            return true;
+        }
         match building_of(self.graphics.as_ref()) {
             Some(db) => self.hand.rotate(reverse, db),
             None => false,
@@ -1046,12 +1324,13 @@ impl Game {
         }
     }
 
-    /// The controlled character's walking speed and collision box, from the data dump.
+    /// The controlled character's walking speed and collision box, from the data dump. Slowed while it
+    /// shoots with the selected gun (see `gun_factor`).
     fn walker(&self) -> Option<Walker> {
         let db = self.graphics.as_ref()?.db.as_ref()?;
         let (_, ep) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
         let c = db.collision.characters.get(&ep.name)?;
-        Some(walker_of(c.running_speed, c.collision_box, self.world.run_factor()))
+        Some(walker_of(c.running_speed, c.collision_box, walk_factor(&self.world, &db.gun_slow_down)))
     }
 
     /// Whether the controlled character may be drawn from the walk prediction (it also needs a walker).
@@ -1062,6 +1341,19 @@ impl Game {
     /// Whether the controlled character is drawn from the walk prediction.
     fn walk_predicted(&self) -> bool {
         self.may_walk_predict() && self.walker().is_some()
+    }
+
+    /// Turns the player's gun to a shot of its character (`shot`): the aim runs from the character to the target.
+    /// A target on the character keeps the last aim (or north without one).
+    fn record_shot(&mut self, shot: &Shot, tick: Option<u64>) {
+        let Some((unit, pos)) = self.world.player else { return };
+        if unit != shot.unit {
+            return;
+        }
+        let target = [shot.x as f64 / 256.0, shot.y as f64 / 256.0];
+        let old = self.aim.map(|a| a.orientation);
+        let orientation = aim_orientation(pos, target).or(old).unwrap_or(0.0);
+        self.aim = Some(Aim { tick: tick.unwrap_or(self.world.tick) as f64, orientation });
     }
 
     /// The sprites and boxes the last `scene` built (so they can be taken again after other calls).
@@ -1140,7 +1432,8 @@ impl Game {
                     (_, Some(t)) => t,
                     (_, None) => sent,
                 };
-                let look = look_of(self.graphics.as_ref(), &self.world.entity_protos, m.proto, &pose, mt, None, None);
+                let look =
+                    look_of(self.graphics.as_ref(), &self.world.entity_protos, m.proto, &pose, mt, None, None, None);
                 (m.proto, *u, pose, look.map(|l| MoverLook { unit: *u, ..l }))
             })
             .collect();
@@ -1149,7 +1442,7 @@ impl Game {
         // Facing the way the client walks while it asks to walk; else as the game says.
         let walk_facing = self.walk_predicted() && self.walk.asking();
         let player_look = player_pose.and_then(|pose| {
-            let (&proto, _) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
+            let (&proto, ep) = self.world.entity_protos.iter().find(|(_, ep)| ep.kind == "character")?;
             let state = &self.world.player_state;
             let facing = match state.angle {
                 _ if walk_facing => pose.orientation,
@@ -1158,8 +1451,20 @@ impl Game {
             };
             player_proto = Some(proto);
             let unit = self.world.player.map_or(0, |(u, _)| u);
-            look_of(self.graphics.as_ref(), &self.world.entity_protos, proto, &pose, ticks, Some(state), Some(facing))
-                .map(|l| MoverLook { unit, ..l })
+            // The gun is up while the character shoots and for its keep times after the last shot.
+            let keep = self.graphics.as_ref().and_then(|g| g.mover_anims(&ep.name));
+            let gun = keep.and_then(|a| gun_pose(self.aim, state.shooting, ticks, a.keep_gun, a.keep_aim));
+            look_of(
+                self.graphics.as_ref(),
+                &self.world.entity_protos,
+                proto,
+                &pose,
+                ticks,
+                Some(state),
+                gun,
+                Some(facing),
+            )
+            .map(|l| MoverLook { unit, ..l })
         });
         // The hand's entity's placement spots over the view, worked out before the world is borrowed.
         self.update_spots(centre, half_extent);
@@ -1170,6 +1475,8 @@ impl Game {
         self.belts.clear();
         self.ghost_belts.clear();
         self.joints.clear();
+        // The graphics' database, for a ghost's pipe connections (its own field, so it borrows alongside `self.joints`).
+        let db = self.graphics.as_ref().and_then(|g| g.db.as_ref());
         for cy in lo.y as i32 - 1..=hi.y as i32 + 1 {
             for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
                 let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
@@ -1182,6 +1489,16 @@ impl Game {
                     self.ghost_belts.add(&p.kind, e.x, e.y, crate::belts::dir4(e.dir));
                     // Pipes and walls, real or ghost, decide their neighbours' pieces.
                     self.joints.add_entity(e, &w.entity_protos, &w.states);
+                    // A ghost's own pipe connections, where a real pipe's cover towards it is drawn (see `cover_ends`).
+                    if e.ghost.is_some()
+                        && let Some(boxes) = db.and_then(|db| db.fluid.by_name.get(&p.name))
+                    {
+                        let pos = [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE];
+                        for c in boxes.conns.iter().filter(|c| !c.underground) {
+                            let sort = body_sort(db.and_then(|db| db.entities.get(&p.name)), BeltShape::Straight);
+                            self.joints.add_ghost_end(fluid::placed(c, pos, e.dir, e.mirror).0, sort);
+                        }
+                    }
                 }
             }
         }
@@ -1379,6 +1696,12 @@ impl Game {
         let tints: Option<PreviewTints> = building_of(self.graphics.as_ref()).map(|db| db.tints);
         // Ghosts in reach, as (prototype, entity): drawn tinted after the entities.
         let mut ghosts: Vec<(u32, &Entity)> = Vec::new();
+        // Entities marked for deconstruction in reach, at their positions (1/256 tiles): ghosts too.
+        let mut marks: Vec<(i64, i64)> = Vec::new();
+        // Health bars in reach: each one's corner (the bottom left of its selection box), width and health ratio.
+        let mut bars: Vec<((f64, f64), f64, f32)> = Vec::new();
+        // The bars' colour thresholds, read before the graphics are borrowed.
+        let health_thresholds = self.graphics.as_ref().and_then(|g| g.db.as_ref()).map(|db| db.health_thresholds);
         let mut graphics = self.graphics.as_mut().filter(|g| g.ready());
         // Decoratives in reach, at their tiles: they are on the ground pass (their render layer).
         if let Some(g) = graphics.as_mut() {
@@ -1418,6 +1741,7 @@ impl Game {
                             piece: None,
                             wall: WallExtras::default(),
                             heat_joined: None,
+                            ghost_ends: &[],
                         };
                         g.place(&placed, &mut self.sorted);
                     }
@@ -1448,7 +1772,11 @@ impl Game {
                 (Some(&speed), Some(m)) if m.working() => Some(radar_orientation(m.ticks, speed)),
                 _ => None,
             };
-            let (piece, wall) = joint_looks(&p.kind, x, y, dir16, looks.joined, joints);
+            // A cliff's own piece (from the bridge) replaces the joints, which cliffs don't have.
+            let (piece, wall) = match looks.cliff {
+                Some(c) => (Some(c), WallExtras::default()),
+                None => joint_looks(&p.kind, x, y, dir16, looks.joined, joints),
+            };
             let mut placed = Placed {
                 name: &p.name,
                 x,
@@ -1477,6 +1805,7 @@ impl Game {
                 piece,
                 wall,
                 heat_joined: (p.kind == "reactor").then_some(looks.heat_joined),
+                ghost_ends: looks.ghost_ends,
             };
             // Belts animate by the game tick, so every belt of a type is in step; a switched-off belt
             // (state 5) stands still. The caps below take the same frame.
@@ -1517,6 +1846,21 @@ impl Game {
             for cx in lo.x as i32..=hi.x as i32 {
                 let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
                 for e in &chunk.entities {
+                    if e.marked {
+                        marks.push((e.x, e.y));
+                    }
+                    // A damaged building (not a ghost, nor a mover, which is boxed where it is drawn) gets a bar.
+                    if !w.health.is_empty()
+                        && e.ghost.is_none()
+                        && e.unit != 0
+                        && !w.movers.contains_key(&e.unit)
+                        && let Some(&ratio) = w.health.get(&e.unit)
+                        && ratio < 1.0
+                        && let Some(proto) = w.entity_protos.get(&e.proto)
+                    {
+                        let [x1, _, x2, y2] = highlight::selection(e, proto);
+                        bars.push(((x1, y2), x2 - x1, ratio));
+                    }
                     if let Some(id) = e.ghost {
                         // A ghost is drawn tinted, after the entities (not with its own look).
                         ghosts.push((id, e));
@@ -1595,6 +1939,9 @@ impl Game {
                         }
                         _ => (None, None),
                     };
+                    // A pipe's cover towards a ghost is drawn with the ghost (see `cover_ends`).
+                    let kind = w.entity_protos.get(&e.proto).map_or("", |p| p.kind.as_str());
+                    let ghost_ends = if joints.has_ghost_ends() { cover_ends(e, kind, joints) } else { Vec::new() };
                     draw(
                         e.proto,
                         e.unit,
@@ -1615,6 +1962,8 @@ impl Game {
                             fluid: Fluid::World { joined: &e.fluid_joined, open: &e.fluid_open, mirror: e.mirror },
                             joined: e.joined,
                             heat_joined: e.heat_joined,
+                            cliff: e.cliff,
+                            ghost_ends: &ghost_ends,
                         },
                         None,
                         &mut self.boxes,
@@ -1637,6 +1986,18 @@ impl Game {
             let y = (pose.pos[1] * 256.0).round() as i64;
             let dir16 = ((pose.orientation * 16.0).round() as u32 % 16) as u8;
             draw(*proto, 0, x, y, dir16, None, None, None, &[], None, None, EntityLooks::NONE, *look, &mut self.boxes);
+        }
+        // A damaged mover's bar: its drawn position and its prototype's selection box, unturned (measured: a
+        // car's stays level whichever way it faces). Rolling stock's runs along it: not drawn yet.
+        if !w.health.is_empty() {
+            for (proto, unit, pose, _) in &mover_poses {
+                let (Some(&ratio), Some(p)) = (w.health.get(unit), w.entity_protos.get(proto)) else { continue };
+                if ratio >= 1.0 || ROLLING_STOCK.contains(&p.kind.as_str()) {
+                    continue;
+                }
+                let [sx1, _, sx2, sy2] = p.selection.map(f64::from);
+                bars.push(((pose.pos[0] + sx1, pose.pos[1] + sy2), sx2 - sx1, ratio));
+            }
         }
         // The controlled character, from its predicted pose (it isn't among the movers; in a vehicle it
         // is the vehicle's, drawn as a mover).
@@ -1667,7 +2028,7 @@ impl Game {
                 None => self.boxes.push(make_box(x, y, [-0.3, -0.6, 0.3, 0.2], [1.0, 0.45, 0.0, 1.0])),
             }
         }
-        // Ghosts: their entity's picture, tinted as ghosts, in the ghost pass (not animated).
+        // Ghosts: their entity's picture, tinted as ghosts (not animated).
         if let (Some(g), Some(tints)) = (graphics.as_mut(), tints) {
             for &(id, e) in &ghosts {
                 let Some(p) = w.entity_protos.get(&id) else { continue };
@@ -1698,6 +2059,19 @@ impl Game {
                 g.place(&placed, &mut self.sorted);
             }
         }
+        // The marks for deconstruction, over the buildings, wires and ghosts (see `place_deconstruction_mark`).
+        if let Some(g) = graphics.as_mut() {
+            for (i, &(x, y)) in marks.iter().enumerate() {
+                g.place_deconstruction_mark(x, y, u16::try_from(i).unwrap_or(u16::MAX), &mut self.sorted);
+            }
+        }
+        // The health bars, over the entities and the marks (see `place_health_bar`).
+        if let (Some(g), Some(thresholds)) = (graphics.as_mut(), health_thresholds) {
+            for (i, &(corner, width, ratio)) in bars.iter().enumerate() {
+                let pips = health_bar::pips(width, ratio, thresholds);
+                g.place_health_bar(corner, &pips, u16::try_from(i).unwrap_or(u16::MAX), &mut self.sorted);
+            }
+        }
         // Items on the belts, from the belt simulation at this frame's time. They're drawn after the
         // player and before the wires, on the ground pass (under the buildings' shadows).
         let (_, frac) = belt_time(ticks);
@@ -1720,6 +2094,18 @@ impl Game {
                 }
             }
         }
+        // Items lying on the ground, from the bridge's latest update: drawn as belt items are, and with a shadow.
+        if let Some(g) = graphics.as_mut() {
+            for item in &w.ground_items {
+                let [x, y] = [item.at[0] as f64 / FIXED_ONE, item.at[1] as f64 / FIXED_ONE];
+                if (x - centre.x).abs() > half_extent.x + 0.5 || (y - centre.y).abs() > half_extent.y + 0.5 {
+                    continue;
+                }
+                let Some(name) = w.item_protos.get(&item.item) else { continue };
+                let variation = ground_variation(item.item, item.at);
+                g.place_ground_item(name, variation, (x, y), &mut self.sorted);
+            }
+        }
         if hand_counts[0] > 0 && w.tick >= self.hand_log_tick + 60 {
             self.hand_log_tick = w.tick;
             log::debug!(
@@ -1736,11 +2122,35 @@ impl Game {
         gate_clocks.forget_older(ticks - 600.0);
         // The smoke simulation runs at the animation clock, like the belts; its puffs are drawn after
         // the entities (the database is read first, then the graphics are borrowed).
+        // The shots and flying messages are taken here, so that without the data to draw them they are dropped.
+        let shots = std::mem::take(&mut self.pending_shots);
+        let flying = std::mem::take(&mut self.pending_flying);
         if let Some(g) = graphics.as_mut() {
             self.puff_scratch.clear();
             let (t, frac) = belt_time(ticks);
             if let Some(db) = g.db.as_ref() {
                 self.smoke.follow_wind(w.wind.map(|(speed, orientation)| (speed as f64, orientation as f64)));
+                // Shots fire from the character's drawn place (a mover's, else the player's), and the effects
+                // start at the later of the message's tick and the clock, when live. Their puffs are made
+                // before the smoke moves on.
+                for (shot, sent) in &shots {
+                    let from = if self.world.player.map(|(u, _)| u) == Some(shot.unit) {
+                        player_pose.map(|p| p.pos)
+                    } else {
+                        mover_poses.iter().find(|m| m.1 == shot.unit).map(|m| m.2.pos)
+                    };
+                    let start = if glide { sent.max(ticks) } else { *sent };
+                    self.effects.shot(shot, from, start, db, &mut self.particles, &mut self.smoke);
+                }
+                for (message, sent) in &flying {
+                    self.effects.flying(message, *sent, glide, db);
+                }
+                // The effects run on the animation clock's whole tick, and their trails stop at the projectiles'.
+                let projectile_tick = mover_time(ticks, PROJECTILE_LAG, glide).floor().max(0.0) as u64;
+                // Flights go stale against the latest tick the game has sent, not the clock (which runs ahead of it).
+                let received = self.world.tick;
+                let clock = ticks.floor().max(0.0) as u64;
+                self.effects.advance_to(clock, projectile_tick, received, db, &mut self.smoke);
                 self.smoke.advance_to(t, &self.emitters, &db.smokes);
                 self.smoke.puffs(frac, &db.smokes, &mut self.puff_scratch);
             }
@@ -1753,11 +2163,11 @@ impl Game {
                     Some(last) => last.max(t.saturating_sub(MAX_PARTICLE_TICKS)),
                     None => t,
                 };
-                // (unit, prototype, pose, facing, running now)
+                // (unit, prototype, pose, facing, running frame shown)
                 self.particle_entries.clear();
                 for (proto, unit, pose, look) in &mover_poses {
-                    let running = look.is_some_and(|l| l.pose == pose::RUNNING || l.pose == pose::RUNNING_GUN);
-                    let facing = look.map_or(pose.orientation, |l| l.orientation as f64 / 65536.0);
+                    let running = look.filter(|l| is_running(l.pose)).map(|l| l.frame.unwrap_or(0.0));
+                    let facing = look.map_or(pose.orientation, |l| l.heading as f64 / 65536.0);
                     self.particle_entries.push((*unit, *proto, *pose, facing, running));
                 }
                 if let Some((unit, _)) = w.player
@@ -1765,8 +2175,8 @@ impl Game {
                     && w.player_state.vehicle.is_none()
                     && let Some(((pose, look), proto)) = player_pose.zip(player_look).zip(player_proto)
                 {
-                    let running = look.pose == pose::RUNNING || look.pose == pose::RUNNING_GUN;
-                    self.particle_entries.push((unit, proto, pose, look.orientation as f64 / 65536.0, running));
+                    let running = is_running(look.pose).then(|| look.frame.unwrap_or(0.0));
+                    self.particle_entries.push((unit, proto, pose, look.heading as f64 / 65536.0, running));
                 }
                 // Each mover's direction of travel, from where it was last seen to move from (a car in
                 // reverse throws its dust backwards).
@@ -1838,14 +2248,19 @@ impl Game {
                     }
                     let Some(anims) = db.entities.get(name).and_then(|e| e.mover.as_ref()) else { continue };
                     let frames = anims.running_frames();
-                    if !running || frames == 0 {
+                    let Some(shown) = running else { continue };
+                    if frames == 0 {
                         continue;
                     }
                     self.foot_seen.insert(unit);
-                    let dpf = if anims.distance_per_frame > 0.0 { anims.distance_per_frame } else { 1.0 };
-                    let now = ((pose.distance / dpf).floor() as i64 % frames as i64 + 1) as u32;
+                    // The frame the picture shows, so the feet fall as it runs: down, for a row the game plays
+                    // backwards (its frame is negative).
+                    let backwards = shown < 0.0;
+                    let now = ((shown.floor() as i64).rem_euclid(frames as i64) + 1) as u32;
                     let prev = self.foot_frames.insert(unit, now);
-                    let Some(right) = foot_event(prev, now, frames, &m.left_frames, &m.right_frames) else { continue };
+                    let Some(right) = foot_event(prev, now, frames, backwards, &m.left_frames, &m.right_frames) else {
+                        continue;
+                    };
                     let offset = if right { m.right_offset } else { m.left_offset };
                     let [dx, dy] = turned([offset[0] as f64, offset[1] as f64], facing);
                     let foot = [pose.pos[0] + dx, pose.pos[1] + dy];
@@ -1887,8 +2302,21 @@ impl Game {
                 self.foot_frames.retain(|u, _| self.foot_seen.contains(u));
                 self.particle_tick = Some(t);
                 self.particles.drawn(frac, &db.particles, &mut self.particle_scratch);
+                // Explosions run on the clock; projectiles two ticks behind it, as their messages are drawn.
+                self.explosion_scratch.clear();
+                self.projectile_scratch.clear();
+                let projectile_time = mover_time(ticks, PROJECTILE_LAG, glide);
+                self.effects.drawn(
+                    ticks,
+                    projectile_time,
+                    db,
+                    &mut self.explosion_scratch,
+                    &mut self.projectile_scratch,
+                );
             }
             g.place_particles(&self.particle_scratch, &mut self.sorted);
+            g.place_explosions(&self.explosion_scratch, &mut self.sorted);
+            g.place_projectiles(&self.projectile_scratch, &mut self.sorted);
         }
         // While a build preview is shown, the hovered entity's marks and box aren't (the preview is).
         let hovered = if self.preview.is_some() { None } else { self.hovered };
@@ -1932,6 +2360,8 @@ impl Game {
             (Some(p), Some(db)) => highlight::held_inserter_targets(&self.world, db, &p.entity, p.pos, p.dir),
             _ => Vec::new(),
         };
+        // A thrown capsule in the hand shows its reach as a circle round the character (see `range_circle`).
+        let capsule_reach = range_circle(self.playing, self.held_capsule(), player_pose.map(|p| p.pos));
         if let Some(g) = self.graphics.as_mut() {
             let wire_ends: Vec<WireEnds> =
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
@@ -1942,9 +2372,26 @@ impl Game {
                 let tint = if *held { held_tint } else { None };
                 g.place_supply_area(entity, *at, *supply, tint, sub as u16, &mut self.sorted);
             }
+            if let Some((centre, radius)) = capsule_reach
+                && let Some(colour) = g.db.as_ref().map(|db| db.capsule_range_colour)
+            {
+                g.place_disc(centre, radius, colour, &mut self.sorted);
+            }
             // The placement spots of the hand's entity: on the ground pass, under the belts and buildings.
             if let Some((name, _, _, spots)) = &self.spot_cache {
                 g.place_spots(name, spots, &mut self.sorted);
+            }
+            // The floor brush: each tile under it in the tint of what the floor can do there.
+            if let (Some(f), Some(t)) = (&self.floor, tints) {
+                for (tile, verdict) in &f.tiles {
+                    let tint = match verdict {
+                        FloorVerdict::Buildable => t.floor_buildable,
+                        FloorVerdict::Blocked => t.floor_not_buildable,
+                        FloorVerdict::TooFar => t.floor_too_far,
+                        FloorVerdict::Same => t.floor_same,
+                    };
+                    g.place_floor_tile(&f.tile, *tile, tint, &mut self.sorted);
+                }
             }
             // The build preview: the hand's entity at its spot, tinted by what the check said.
             if let (Some(p), Some(tints)) = (&self.preview, tints) {
@@ -1960,11 +2407,27 @@ impl Game {
                 // Flipped only when the hand is and the entity can be (as `build_json_of` sends it).
                 let flippable =
                     g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).is_some_and(|b| b.flippable);
-                // A held pipe or wall is drawn alone (no neighbours count); a held gate takes its direction's picture.
-                let (piece, wall) = joint_looks(&kind, x, y, p.dir, 0, &Joints::default());
+                // A held pipe or heat pipe is drawn as the piece it will be once built, joined to the pipes and
+                // connections round it (its neighbours keep their own pieces). A held wall or gate is drawn alone,
+                // and a held gate takes its direction's picture.
+                let held_joint = matches!(kind.as_str(), "pipe" | "infinity-pipe" | "heat-pipe");
+                let (piece, wall) = if held_joint {
+                    let joined = match g.db.as_ref() {
+                        Some(db) => held_joined(&self.world, db, &kind, x, y),
+                        None => 0,
+                    };
+                    joint_looks(&kind, x, y, p.dir, joined, joints)
+                } else {
+                    joint_looks(&kind, x, y, p.dir, 0, &Joints::default())
+                };
+                // A held pipe draws no fluid pictures: its pieces are the whole look.
+                let fluid = match kind.as_str() {
+                    "pipe" | "infinity-pipe" => Fluid::None,
+                    _ => Fluid::Preview { mirror: self.hand.mirror && flippable },
+                };
                 let mut placed = Placed {
                     ghost: look.ghost,
-                    fluid: Fluid::Preview { mirror: self.hand.mirror && flippable },
+                    fluid,
                     piece,
                     wall,
                     ..tinted(&p.entity, &kind, x, y, p.dir, exit, look.tint, Some(RenderLayer::AirObject))
@@ -2090,8 +2553,29 @@ impl Game {
     }
 }
 
+/// The range circle of a thrown capsule in the hand: its centre (the character's drawn position `me`) and radius
+/// (the capsule's range, tiles). None unless playing with a character and a capsule that is thrown (not used on
+/// the character) and has a range, e.g. a fish has none.
+fn range_circle(playing: bool, capsule: Option<CapsuleLook>, me: Option<[f64; 2]>) -> Option<([f64; 2], f64)> {
+    if !playing {
+        return None;
+    }
+    let capsule = capsule?;
+    if capsule.on_self || capsule.range <= 0.0 {
+        return None;
+    }
+    Some((me?, capsule.range))
+}
+
+/// Whether a mover's pose is a walk: running, with a gun or mirrored (see `unleashed_assets::pose`).
+fn is_running(pose_id: u8) -> bool {
+    matches!(pose_id, pose::RUNNING | pose::RUNNING_GUN | pose::RUNNING_GUN_MIRRORED)
+}
+
 /// The look of the mover (or the player) of prototype `proto` at `pose`, from its prototype's animations.
-/// None without graphics, or for a prototype with no animations.
+/// `gun`: the character's gun (see `gun_pose`), None for other movers. None without graphics, or for a
+/// prototype with no animations.
+#[allow(clippy::too_many_arguments)]
 fn look_of(
     graphics: Option<&Graphics>,
     protos: &HashMap<u32, EntityProto>,
@@ -2099,10 +2583,11 @@ fn look_of(
     pose: &Pose,
     ticks: f64,
     state: Option<&PlayerState>,
+    gun: Option<GunPose>,
     facing: Option<f64>,
 ) -> Option<MoverLook> {
     let anims = graphics?.mover_anims(&protos.get(&proto)?.name)?;
-    Some(mover_look(anims.kind, anims.distance_per_frame, pose, ticks, state, facing))
+    Some(mover_look(anims.kind, anims.distance_per_frame, anims.gun_directions(), pose, ticks, state, gun, facing))
 }
 
 /// The build data of the graphics database, when it is loaded.
@@ -2217,6 +2702,17 @@ fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
     Some((proto.name.clone(), e.dir))
 }
 
+/// Whether the entity under `t` is something built, or a corpse with items, as far as its type says: not for
+/// what grows or lies on the map, nor for a ghost. A fast transfer drag and a paste pass over those.
+fn is_building(world: &World, t: &Target) -> bool {
+    highlight::find_hovered(world, t).is_some_and(|(e, proto)| {
+        // (A dead character's corpse does hold items: its type is `character-corpse`.)
+        let without =
+            ["resource", "tree", "plant", "simple-entity", "cliff", "fish", "corpse", "rail-remnants", "tile-ghost"];
+        e.ghost.is_none() && !without.contains(&proto.kind.as_str())
+    })
+}
+
 /// The `build` command for `p`: the hand's item at the preview's spot (1/256 tile), facing `p.dir`.
 /// `mirror` only when the hand is flipped and the entity can be. A ghost takes nothing from the
 /// slots; a built entity takes its item from the first slot holding it.
@@ -2233,6 +2729,7 @@ fn build_json_of(p: &Preview, hand: &Hand, flippable: bool, slots: &[Slot], supe
         replace_exit: None,
         exit: None,
         take_belt: false,
+        press: 0,
     }
 }
 
@@ -2245,6 +2742,38 @@ fn tile_centre_fixed(tile: [i64; 2]) -> (i64, i64) {
 /// before and none now.
 fn ran_out(before: Option<&(String, u32)>, now: Option<&(String, u32)>) -> bool {
     matches!((before, now), (Some((a, n)), Some((b, 0))) if a == b && *n > 0)
+}
+
+/// What the bridge's count of a fast transfer's stack leaves to do with the hand.
+#[derive(Debug, PartialEq, Eq)]
+enum FastLeft {
+    /// Nothing: the count is about an earlier drag, the hand is empty, or it holds another item by now.
+    Ignore,
+    /// This many of the hand's item are left.
+    Keep(u32),
+    /// None left: the hand is empty.
+    Empty,
+}
+
+/// What the bridge's count of the stack left after a fast transfer does to the hand: nothing when it is
+/// about an earlier drag (`drag` is not `current`), or the hand holds another item by now (`hand` is not
+/// `sent`, the item that drag put in) or none. `left` 0 empties the hand.
+fn fast_left(hand: Option<&str>, sent: Option<&str>, drag: u32, current: u32, left: u32) -> FastLeft {
+    let about_the_hand = drag == current && hand.is_some() && hand == sent;
+    match (about_the_hand, left) {
+        (false, _) => FastLeft::Ignore,
+        (true, 0) => FastLeft::Empty,
+        (true, n) => FastLeft::Keep(n),
+    }
+}
+
+/// How many a new fast drag starts with: what the hand is known to hold of `item` (`hand_left`), else
+/// the count of its slot (`slot_count`).
+fn drag_count(hand_left: Option<&(String, u32)>, item: &str, slot_count: u32) -> u32 {
+    match hand_left {
+        Some((known, n)) if known == item => *n,
+        _ => slot_count,
+    }
 }
 
 /// Whether a mid-drag turn's head build is a ghost: only for a ghost turn onto a head that is not a
@@ -2407,6 +2936,7 @@ fn tinted<'a>(
         piece: None,
         wall: WallExtras::default(),
         heat_joined: None,
+        ghost_ends: &[],
     }
 }
 
@@ -2419,6 +2949,79 @@ const MAX_PARTICLE_TICKS: u64 = 10;
 /// multiplier, and its collision box.
 fn walker_of(running_speed: f64, collision_box: BoxTiles, run_factor: f64) -> Walker {
     Walker { speed: running_speed * run_factor, collision_box }
+}
+
+/// The gun slot `from` (1-based) switches to: the next slot after it, round to the first, whose gun isn't
+/// empty. None when no other slot has a gun.
+pub fn next_gun(guns: &Guns, from: u32) -> Option<u32> {
+    let n = u32::try_from(guns.slots.len()).ok().filter(|&n| n > 0)?;
+    let start = from.saturating_sub(1) % n;
+    (1..=n)
+        .map(|step| (start + step) % n)
+        .find(|&i| !guns.slots[i as usize].gun.is_empty())
+        .map(|i| i + 1)
+        .filter(|&slot| slot != from)
+}
+
+/// The slot last asked for with `gun`, kept until the bridge's next `guns` (its selection is the truth then).
+/// Two quick presses go two slots on, as the second asks from the slot the first asked for.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GunAsk {
+    asked: Option<u32>,
+}
+
+impl GunAsk {
+    /// The slot to switch to from `guns`: the next one after the slot asked for last (else the selected one),
+    /// which is then kept as asked. None when no other slot has a gun (nothing is kept then).
+    pub fn next(&mut self, guns: &Guns) -> Option<u32> {
+        let from = self.asked.unwrap_or(guns.selected);
+        let slot = next_gun(guns, from)?;
+        self.asked = Some(slot);
+        Some(slot)
+    }
+
+    /// A `guns` message came: what was asked for is no longer kept.
+    pub fn guns_came(&mut self) {
+        self.asked = None;
+    }
+}
+
+/// The walking multiplier: the world's run factor times the gun factor of its guns and shooting (see
+/// `gun_factor`), over the gun table `slow_down`.
+fn walk_factor(world: &World, slow_down: &HashMap<String, f32>) -> f64 {
+    world.run_factor() * gun_factor(slow_down, world.guns.as_ref(), world.player_state.shooting)
+}
+
+/// The selected gun slot (1-based), None without one.
+fn selected_slot(guns: &Guns) -> Option<&GunSlot> {
+    guns.slots.get((guns.selected as usize).checked_sub(1)?)
+}
+
+/// The selected gun's name, "" for an empty slot, None without `guns`.
+fn selected_gun_name(guns: Option<&Guns>) -> Option<String> {
+    guns.and_then(selected_slot).map(|s| s.gun.clone())
+}
+
+/// The log line for the selected gun: `gun: NAME (AMMO xN)`, `gun: NAME (no ammo)` or `gun: none`.
+fn gun_line(guns: Option<&Guns>) -> String {
+    match guns.and_then(selected_slot) {
+        Some(slot) if !slot.gun.is_empty() && !slot.ammo.is_empty() && slot.magazines > 0 => {
+            format!("gun: {} ({} x{})", slot.gun, slot.ammo, slot.magazines)
+        }
+        Some(slot) if !slot.gun.is_empty() => format!("gun: {} (no ammo)", slot.gun),
+        _ => "gun: none".to_string(),
+    }
+}
+
+/// The factor the walking speed is multiplied by while shooting: 1 minus the selected gun's
+/// `movement_slow_down_factor` (`slow_down`, 0 for a gun not in it). 1 when not shooting, without `guns` or
+/// with an empty slot.
+fn gun_factor(slow_down: &HashMap<String, f32>, guns: Option<&Guns>, shooting: bool) -> f64 {
+    if !shooting {
+        return 1.0;
+    }
+    let Some(slot) = guns.and_then(selected_slot) else { return 1.0 };
+    1.0 - f64::from(slow_down.get(&slot.gun).copied().unwrap_or(0.0))
 }
 
 /// The animation time movers are drawn at: `mover_period` ticks behind the clock when gliding.
@@ -2445,6 +3048,10 @@ struct EntityLooks<'a> {
     joined: u8,
     /// A reactor's joined heat connections (see `Entity::heat_joined`).
     heat_joined: u32,
+    /// A cliff's piece (see `Entity::cliff`).
+    cliff: Option<&'static str>,
+    /// The joined pipe connections that lead to a ghost (see `cover_ends`).
+    ghost_ends: &'a [([i64; 2], BodySort)],
 }
 
 impl EntityLooks<'_> {
@@ -2456,7 +3063,34 @@ impl EntityLooks<'_> {
         fluid: Fluid::None,
         joined: 0,
         heat_joined: 0,
+        cliff: None,
+        ghost_ends: &[],
     };
+}
+
+/// The offsets (1/256 tiles, of the neighbouring tile) of a real entity's joined pipe connections that lead to
+/// a ghost. A real pipe's cover towards a ghost is drawn with the ghost (see `Placed::ghost_ends`). A pipe's
+/// joined sides are its `joined` bits; other kinds use the bridge's joined offsets. Ghosts have none.
+fn cover_ends(e: &Entity, kind: &str, joints: &Joints) -> Vec<([i64; 2], BodySort)> {
+    if e.ghost.is_some() {
+        return Vec::new();
+    }
+    let offsets: Vec<[i64; 2]> = if matches!(kind, "pipe" | "infinity-pipe") {
+        [(N, [0, -256]), (E, [256, 0]), (S, [0, 256]), (W, [-256, 0])]
+            .into_iter()
+            .filter(|&(side, _)| e.joined & side != 0)
+            .map(|(_, offset)| offset)
+            .collect()
+    } else {
+        e.fluid_joined.clone()
+    };
+    offsets
+        .into_iter()
+        .filter_map(|o| {
+            let next = [(e.x + o[0]) as f64 / FIXED_ONE, (e.y + o[1]) as f64 / FIXED_ONE];
+            joints.meets_ghost(next).map(|sort| (o, sort))
+        })
+        .collect()
 }
 
 /// The named piece and wall extras of an entity of `kind` at (x, y), facing `dir16`, joined to the sides
@@ -2492,6 +3126,61 @@ fn joint_looks(
         }
         _ => (None, WallExtras::default()),
     }
+}
+
+/// The sides a held pipe or heat pipe at (x, y) (1/256 tiles) would be joined to: the ends of the pipes,
+/// heat connections or machines round it that lead into its tile. Other kinds have none. Entities more
+/// than 16 tiles away are left out.
+fn held_joined(w: &World, db: &GraphicsDb, kind: &str, x: i64, y: i64) -> u8 {
+    if !matches!(kind, "pipe" | "infinity-pipe" | "heat-pipe") {
+        return 0;
+    }
+    let size = CHUNK_SIZE as i64 * FIXED_ONE as i64;
+    let (cx, cy) = (x.div_euclid(size), y.div_euclid(size));
+    let reach = 16 * FIXED_ONE as i64;
+    let mut ends = Vec::new();
+    for (dx, dy) in (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (dx, dy))) {
+        let Some(chunk) = w.chunks.get(&((cx + dx) as i32, (cy + dy) as i32)) else { continue };
+        for e in &chunk.entities {
+            if (e.x - x).abs() > reach || (e.y - y).abs() > reach {
+                continue;
+            }
+            let Some(proto) = w.entity_protos.get(&e.ghost.unwrap_or(e.proto)) else { continue };
+            ends.extend(held_ends(db, kind, e, proto));
+        }
+    }
+    sides_led_into([x as f64 / FIXED_ONE, y as f64 / FIXED_ONE], ends)
+}
+
+/// The ends of one entity's connections that a held pipe or heat pipe of kind `held` could join: a held
+/// heat pipe takes heat connections, a held pipe takes fluid box connections. A fluid connection of an
+/// entity that is not a pipe counts only when the bridge says it is in use (`fluid_open`, `fluid_joined`).
+fn held_ends(db: &GraphicsDb, held: &str, e: &Entity, proto: &EntityProto) -> Vec<([f64; 2], u8)> {
+    let pos = [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE];
+    if held == "heat-pipe" {
+        let Some(graphics) = db.entities.get(&proto.name) else { return Vec::new() };
+        return graphics
+            .heat_connections
+            .iter()
+            .map(|&(at, dir)| {
+                let (_, next, dir) = fluid::placed_at(at, dir, pos, e.dir, e.mirror);
+                (next, dir)
+            })
+            .collect();
+    }
+    let Some(boxes) = db.fluid.by_name.get(&proto.name) else { return Vec::new() };
+    let pipe = matches!(proto.kind.as_str(), "pipe" | "infinity-pipe");
+    boxes
+        .conns
+        .iter()
+        .filter(|c| !c.underground)
+        .filter_map(|c| {
+            let (_, next, dir) = fluid::placed(c, pos, e.dir, e.mirror);
+            let offset =
+                [((next[0] - pos[0]) * FIXED_ONE).round() as i64, ((next[1] - pos[1]) * FIXED_ONE).round() as i64];
+            (pipe || e.fluid_open.contains(&offset) || e.fluid_joined.contains(&offset)).then_some((next, dir))
+        })
+        .collect()
 }
 
 /// An inserter's swing spec on the map: its base, and its pickup and drop points turned by its
@@ -2628,6 +3317,18 @@ fn make_box(x: i64, y: i64, sel: [f32; 4], colour: [f32; 4]) -> BoxInstance {
     }
 }
 
+/// Which picture an item on the ground shows. The game's follows the order of creation, which isn't sent: this one
+/// is fixed by the item and its spot, so it stays the same while the item lies there.
+fn ground_variation(item: u32, at: [i64; 2]) -> u32 {
+    let mut v = item.wrapping_mul(0x9E37_79B1);
+    v ^= (at[0] as u32).wrapping_mul(0x85EB_CA6B);
+    v ^= v >> 13;
+    v ^= (at[1] as u32).wrapping_mul(0xC2B2_AE35);
+    v ^= v >> 16;
+    v = v.wrapping_mul(0x27D4_EB2F);
+    v ^ (v >> 15)
+}
+
 fn srgb_to_linear(c: u8) -> f32 {
     let c = c as f32 / 255.0;
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
@@ -2645,10 +3346,34 @@ fn decorative_spot(tx: i64, ty: i64) -> (i64, i64, u32) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
     use unleashed_world::{Chunk, Entity};
 
     use super::*;
+    use crate::joints::{E, N, W};
+
+    #[test]
+    fn a_fast_transfer_count_of_none_left_empties_the_hand() {
+        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 0), FastLeft::Empty);
+        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 5), FastLeft::Keep(5));
+    }
+
+    #[test]
+    fn a_fast_transfer_count_about_another_drag_or_hand_is_ignored() {
+        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 1, 2, 0), FastLeft::Ignore, "an earlier drag");
+        assert_eq!(fast_left(None, Some("steel-plate"), 2, 2, 3), FastLeft::Ignore, "the hand is empty");
+        assert_eq!(fast_left(Some("coal"), Some("steel-plate"), 2, 2, 3), FastLeft::Ignore, "another item now");
+        assert_eq!(fast_left(Some("steel-plate"), None, 2, 2, 3), FastLeft::Ignore, "a drag that took items");
+    }
+
+    #[test]
+    fn a_new_drag_starts_with_the_known_count_or_the_slot_count() {
+        let known = ("steel-plate".to_string(), 13);
+        assert_eq!(drag_count(Some(&known), "steel-plate", 50), 13);
+        assert_eq!(drag_count(Some(&known), "explosives", 50), 50, "another item is known");
+        assert_eq!(drag_count(None, "steel-plate", 50), 50, "nothing is known");
+    }
 
     #[test]
     fn messages_past_the_stop_tick_are_skipped() {
@@ -2665,6 +3390,88 @@ mod tests {
         let w = walker_of(0.15, [[-0.2, -0.2], [0.2, 0.2]], 1.3);
         assert!((w.speed - 0.195).abs() < 1e-12);
         assert_eq!(w.collision_box, [[-0.2, -0.2], [0.2, 0.2]]);
+    }
+
+    fn gun_slot(gun: &str, ammo: &str, magazines: u32) -> GunSlot {
+        GunSlot { gun: gun.into(), ammo: ammo.into(), magazines, rounds: 0, magazine_size: 0 }
+    }
+
+    fn guns_of(selected: u32, names: &[&str]) -> Guns {
+        let slots = names.iter().map(|g| gun_slot(g, if g.is_empty() { "" } else { "ammo" }, 1)).collect();
+        Guns { selected, slots, vehicle: None }
+    }
+
+    #[test]
+    fn next_gun_goes_to_the_next_slot_with_a_gun_and_wraps() {
+        let guns = guns_of(1, &["submachine-gun", "shotgun", "", "rocket-launcher"]);
+        assert_eq!(next_gun(&guns, 1), Some(2));
+        assert_eq!(next_gun(&guns, 2), Some(4), "the empty slot 3 is skipped");
+        assert_eq!(next_gun(&guns, 4), Some(1), "round to the first");
+    }
+
+    #[test]
+    fn two_quick_presses_go_two_slots_on_until_guns_comes() {
+        let guns = guns_of(1, &["submachine-gun", "shotgun", "", "rocket-launcher"]);
+        let mut ask = GunAsk::default();
+        assert_eq!(ask.next(&guns), Some(2));
+        assert_eq!(ask.next(&guns), Some(4), "from the slot asked for, not the selected one");
+        ask.guns_came();
+        assert_eq!(ask.next(&guns), Some(2), "a guns message in between starts again from the selected slot");
+    }
+
+    #[test]
+    fn a_press_with_no_other_gun_keeps_nothing() {
+        let mut ask = GunAsk::default();
+        assert_eq!(ask.next(&guns_of(1, &["shotgun"])), None);
+        assert_eq!(ask, GunAsk::default());
+    }
+
+    #[test]
+    fn next_gun_is_none_when_there_is_no_other_gun() {
+        assert_eq!(next_gun(&guns_of(1, &["shotgun"]), 1), None);
+        assert_eq!(next_gun(&guns_of(1, &["shotgun", ""]), 1), None);
+        assert_eq!(next_gun(&guns_of(1, &["", ""]), 1), None);
+        assert_eq!(next_gun(&guns_of(1, &[]), 1), None);
+    }
+
+    #[test]
+    fn the_gun_log_names_the_gun_with_its_ammo_or_says_none() {
+        assert_eq!(gun_line(Some(&guns_of(1, &["submachine-gun"]))), "gun: submachine-gun (ammo x1)");
+        let empty_ammo = Guns { selected: 1, slots: vec![gun_slot("shotgun", "", 0)], vehicle: None };
+        assert_eq!(gun_line(Some(&empty_ammo)), "gun: shotgun (no ammo)");
+        assert_eq!(gun_line(Some(&guns_of(2, &["shotgun", ""]))), "gun: none");
+        assert_eq!(gun_line(None), "gun: none");
+    }
+
+    #[test]
+    fn the_walk_is_slowed_by_the_selected_gun_while_shooting_in_the_world() {
+        let table: HashMap<String, f32> = [("submachine-gun".to_string(), 0.7)].into_iter().collect();
+        let mut world = World::default();
+        world.apply(None, &ServerMsg::Guns(guns_of(1, &["submachine-gun"])));
+        world.player_state.shooting = true;
+        let speed = |world: &World| walker_of(0.15, [[-0.2, -0.2], [0.2, 0.2]], walk_factor(world, &table)).speed;
+        assert!((speed(&world) - 0.045).abs() < 1e-6, "the gun's slow-down applies");
+        world.player_state.shooting = false;
+        assert!((speed(&world) - 0.15).abs() < 1e-6, "not shooting: full speed");
+        world.player_state.shooting = true;
+        world.char_info = Some(unleashed_protocol::CharInfo { run: 1300, ..Default::default() });
+        assert!((speed(&world) - 0.15 * 1.3 * 0.3).abs() < 1e-6, "the run factor multiplies it");
+    }
+
+    #[test]
+    fn shooting_slows_the_walk_by_the_selected_guns_factor() {
+        let table: HashMap<String, f32> =
+            [("submachine-gun", 0.7), ("rocket-launcher", 0.8)].into_iter().map(|(g, f)| (g.to_string(), f)).collect();
+        let walk = |guns: &Guns, shooting| {
+            let f = gun_factor(&table, Some(guns), shooting);
+            walker_of(0.15, [[-0.2, -0.2], [0.2, 0.2]], f).speed
+        };
+        assert!((walk(&guns_of(1, &["submachine-gun"]), true) - 0.045).abs() < 1e-6);
+        assert!((walk(&guns_of(1, &["rocket-launcher"]), true) - 0.03).abs() < 1e-6);
+        assert!((walk(&guns_of(1, &["shotgun"]), true) - 0.15).abs() < 1e-6, "a gun with no factor");
+        assert!((walk(&guns_of(1, &["submachine-gun"]), false) - 0.15).abs() < 1e-6, "not shooting");
+        assert_eq!(gun_factor(&table, None, true), 1.0, "no guns");
+        assert_eq!(gun_factor(&table, Some(&guns_of(2, &["submachine-gun", ""])), true), 1.0, "an empty slot");
     }
 
     #[test]
@@ -2782,6 +3589,7 @@ mod tests {
             leaves: false,
             render_layer: None,
             anim: None,
+            mirrored: false,
         };
         InserterArm {
             hand_base: layer.clone(),
@@ -2847,6 +3655,8 @@ mod tests {
             mirror: false,
             joined: 0,
             heat_joined: 0,
+            cliff: None,
+            marked: false,
         }
     }
 
@@ -3030,8 +3840,9 @@ mod tests {
         let slots = [None, Some(("transport-belt".to_string(), 9))];
         let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, false);
-        let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt } =
-            build_json_of(&p, &hand, false, &slots, false)
+        let Command::Build {
+            item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt, ..
+        } = build_json_of(&p, &hand, false, &slots, false)
         else {
             panic!("not a build");
         };
@@ -3099,6 +3910,8 @@ mod tests {
             mirror: false,
             joined: 0,
             heat_joined: 0,
+            cliff: None,
+            marked: false,
         }
     }
 
@@ -3137,6 +3950,16 @@ mod tests {
     fn a_ghost_resolves_to_the_entity_it_stands_for_with_its_own_facing() {
         let w = chest_world();
         assert_eq!(target_entity(&w, &target(8, 9, 20.0, 12.0)), Some(("wooden-chest".into(), 4)));
+    }
+
+    #[test]
+    fn a_fast_transfer_passes_over_ghosts_and_what_grows_on_the_map() {
+        let mut w = chest_world();
+        assert!(is_building(&w, &target(7, 3, 12.0, 12.0)), "a chest");
+        assert!(!is_building(&w, &target(8, 9, 20.0, 12.0)), "a chest's ghost");
+        assert!(!is_building(&w, &target(99, 3, 12.0, 12.0)), "nothing there");
+        w.entity_protos.get_mut(&3).unwrap().kind = "tree".into();
+        assert!(!is_building(&w, &target(7, 3, 12.0, 12.0)), "a tree");
     }
 
     #[test]
@@ -3211,5 +4034,135 @@ mod tests {
         assert!(look("gate", 0, S).1.patch, "a wall south of a vertical gate");
         assert!(!look("gate", 4, S).1.patch, "a horizontal gate has no patch");
         assert_eq!(look("transport-belt", 0, N | S), (None, WallExtras::default()), "other kinds have no piece");
+    }
+
+    /// A world with the prototypes of `held_joined`'s tests (1 pipe, 2 ghost, 3 assembler, 4 heat pipe,
+    /// 5 reactor) and the entities `list` in its chunks, and the graphics database of their dump.
+    fn held_world(list: Vec<Entity>) -> (World, GraphicsDb) {
+        let mut w = World::default();
+        w.entity_protos.insert(1, proto("pipe", "pipe"));
+        w.entity_protos.insert(2, proto("entity-ghost", "entity-ghost"));
+        w.entity_protos.insert(3, proto("assembling-machine-1", "assembling-machine"));
+        w.entity_protos.insert(4, proto("heat-pipe", "heat-pipe"));
+        w.entity_protos.insert(5, proto("reactor", "reactor"));
+        w.chunks = chunks_of(list);
+        let boxed = json!([[-0.4, -0.4], [0.4, 0.4]]);
+        let picture = json!({"filename": "t.png", "width": 32, "height": 32});
+        let dump = json!({
+            "pipe": {"pipe": {"collision_box": boxed.clone(), "fluid_box": {"pipe_connections": [
+                {"position": [0, 0], "direction": 0}, {"position": [0, 0], "direction": 4},
+                {"position": [0, 0], "direction": 8}, {"position": [0, 0], "direction": 12},
+            ]}}},
+            "assembling-machine": {"assembling-machine-1": {"collision_box": boxed.clone(), "fluid_box": {
+                "pipe_connections": [{"flow_direction": "input", "direction": 8, "position": [0, 1]}]
+            }}},
+            "heat-pipe": {"heat-pipe": {"type": "heat-pipe", "collision_box": boxed.clone(), "picture": picture.clone(),
+                "heat_buffer": {"connections": [
+                    {"position": [0, 0], "direction": 0}, {"position": [0, 0], "direction": 4},
+                    {"position": [0, 0], "direction": 8}, {"position": [0, 0], "direction": 12},
+                ]}}},
+            "reactor": {"reactor": {"type": "reactor", "collision_box": boxed, "picture": picture,
+                "heat_buffer": {"connections": [{"position": [0, 1], "direction": 8}]}}},
+        });
+        (w, GraphicsDb::from_dump(&dump))
+    }
+
+    #[test]
+    fn a_held_pipe_joins_the_pipes_on_either_side() {
+        let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false), under_at(1, 0, 1, None, false)]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), E | W);
+        assert_eq!(held_joined(&w, &db, "infinity-pipe", 128, 128), E | W, "infinity pipes join the same way");
+    }
+
+    #[test]
+    fn a_ghost_pipe_joins_the_held_pipe_by_the_pipe_it_stands_for() {
+        // A ghost pipe to the north leads south into the held tile.
+        let (w, db) = held_world(vec![under_at(0, -1, 2, Some(1), false)]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), N);
+    }
+
+    #[test]
+    fn a_machine_connection_counts_only_when_the_bridge_says_it_is_in_use() {
+        // A machine on tile (0, -2), facing north, with its connection leading south into the held tile (0, 0).
+        let machine = Entity { dir: 0, ..under_at(0, -2, 3, None, false) };
+        let (w, db) = held_world(vec![machine.clone()]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), 0, "not in use");
+        let open = Entity { fluid_open: vec![[0, 512]], ..machine.clone() };
+        let (w, db) = held_world(vec![open]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), N, "its open connection leads in");
+        let joined = Entity { fluid_joined: vec![[0, 512]], ..machine };
+        let (w, db) = held_world(vec![joined]);
+        assert_eq!(held_joined(&w, &db, "pipe", 128, 128), N, "or its joined one");
+    }
+
+    #[test]
+    fn a_held_wall_or_gate_is_joined_to_nothing() {
+        let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false), under_at(1, 0, 1, None, false)]);
+        assert_eq!(held_joined(&w, &db, "wall", 128, 128), 0);
+        assert_eq!(held_joined(&w, &db, "gate", 128, 128), 0);
+    }
+
+    #[test]
+    fn a_held_heat_pipe_joins_a_heat_pipe_and_a_connection_turned_east() {
+        // A heat pipe west of the held tile leads east into it. A reactor on tile (2, 0), turned east, has
+        // its connection at (1, 0) leading west into it.
+        let reactor = Entity { dir: 4, ..under_at(2, 0, 5, None, false) };
+        let (w, db) = held_world(vec![under_at(-1, 0, 4, None, false), reactor]);
+        assert_eq!(held_joined(&w, &db, "heat-pipe", 128, 128), E | W);
+        assert_eq!(heat_pipe_piece(held_joined(&w, &db, "heat-pipe", 128, 128)), "straight_horizontal");
+        // A held heat pipe takes no fluid ends: the pipe beside it doesn't count.
+        let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false)]);
+        assert_eq!(held_joined(&w, &db, "heat-pipe", 128, 128), 0);
+    }
+
+    #[test]
+    fn a_real_pipes_cover_is_drawn_only_towards_a_ghost() {
+        // A ghost pipe on tile (0, 1), south of the real pipe on tile (0, 0), on the object pass.
+        let sort = (3, RenderLayer::Object);
+        let mut joints = Joints::default();
+        joints.add_ghost_end([0.5, 1.5], sort);
+        let pipe = Entity { joined: S, ..under_at(0, 0, 1, None, false) };
+        assert_eq!(cover_ends(&pipe, "pipe", &joints), vec![([0, 256], sort)], "a cover towards the ghost");
+        let beside = Entity { joined: E | S, ..pipe.clone() };
+        assert_eq!(cover_ends(&beside, "pipe", &joints), vec![([0, 256], sort)], "only the side that meets the ghost");
+        assert!(cover_ends(&pipe, "pipe", &Joints::default()).is_empty(), "a real pipe there: no cover");
+        let ghost = Entity { ghost: Some(1), ..pipe.clone() };
+        assert!(cover_ends(&ghost, "pipe", &joints).is_empty(), "a ghost has none");
+    }
+
+    #[test]
+    fn a_pipe_to_ground_with_a_ghost_to_the_south_has_its_cover_there() {
+        let sort = (0, RenderLayer::Floor);
+        let mut joints = Joints::default();
+        joints.add_ghost_end([0.5, 1.5], sort);
+        let ground = Entity { fluid_joined: vec![[0, 256]], ..under_at(0, 0, 1, None, false) };
+        assert_eq!(cover_ends(&ground, "pipe-to-ground", &joints), vec![([0, 256], sort)]);
+    }
+
+    #[test]
+    fn a_ground_items_picture_is_the_same_for_the_same_item_and_spot() {
+        assert_eq!(ground_variation(7, [256, -512]), ground_variation(7, [256, -512]));
+    }
+
+    #[test]
+    fn a_ground_item_along_a_row_shows_all_four_pictures() {
+        let shown: std::collections::HashSet<u32> = (0..32).map(|i| ground_variation(1, [i * 256, 0]) % 4).collect();
+        assert_eq!(shown.len(), 4, "coal has four pictures, and each shows somewhere along the row");
+    }
+
+    #[test]
+    fn a_thrown_capsule_in_hand_shows_its_range_round_the_character() {
+        let grenade = CapsuleLook { on_self: false, range: 15.0, cooldown: 30.0 };
+        let fish = CapsuleLook { on_self: true, range: 0.0, cooldown: 30.0 };
+        let me = Some([3.5, -2.0]);
+        assert_eq!(range_circle(true, Some(grenade), me), Some(([3.5, -2.0], 15.0)));
+        let cliffs = CapsuleLook { on_self: false, range: 10.0, cooldown: 60.0 };
+        assert_eq!(range_circle(true, Some(cliffs), me), Some(([3.5, -2.0], 10.0)));
+        assert_eq!(range_circle(true, Some(fish), me), None, "a fish has no circle");
+        assert_eq!(range_circle(true, None, me), None, "an empty hand or another item");
+        assert_eq!(range_circle(false, Some(grenade), me), None, "spectating");
+        assert_eq!(range_circle(true, Some(grenade), None), None, "no character");
+        let no_range = CapsuleLook { on_self: false, range: 0.0, cooldown: 0.0 };
+        assert_eq!(range_circle(true, Some(no_range), me), None, "a capsule with no range");
     }
 }
