@@ -35,6 +35,10 @@ pub struct SmokeLook {
     pub colour: [f32; 4],
     /// Whether the animation loops while the puff lasts.
     pub cyclic: bool,
+    /// For a smoke that isn't `cyclic`, the ticks its animation takes to play once (frames over
+    /// `animation_speed`). If `cyclic` is false then the smoke will expire when the animation has played
+    /// once, even if there would still be duration left. None when cyclic.
+    pub length: Option<f64>,
     /// Whether wind moves the puff.
     pub affected_by_wind: bool,
 }
@@ -69,16 +73,25 @@ impl SmokeLook {
         if !resolve(proto.get("animation")?, Selector::default(), &mut layers) || layers.is_empty() {
             return None;
         }
+        // A smoke's animation takes its frames over its `animation_speed`, once. A smoke that isn't cyclic expires
+        // when it has played once, even if its duration would last longer.
+        let cyclic = proto.get("cyclic").and_then(Value::as_bool).unwrap_or(false);
+        let length = match layers.first().and_then(|l| l.anim.as_ref()) {
+            Some(anim) if !cyclic && anim.speed > 0.0 => Some(anim.frames.len() as f64 / anim.speed as f64),
+            _ => None,
+        };
         Some(Self {
             layers,
             duration: num(proto, "duration")? as u32,
+            length: if cyclic { None } else { length },
             fade_in: num(proto, "fade_in_duration").unwrap_or(0.0) as u32,
             fade_away: num(proto, "fade_away_duration").unwrap_or(0.0) as u32,
             spread: num(proto, "spread_duration").unwrap_or(0.0) as u32,
             start_scale: num(proto, "start_scale").unwrap_or(1.0) as f32,
             end_scale: num(proto, "end_scale").unwrap_or(1.0) as f32,
-            colour: colour(proto.get("color")),
-            cyclic: proto.get("cyclic").and_then(Value::as_bool).unwrap_or(false),
+            // Without a `color`, the documented default (grey, a little see-through), not white.
+            colour: proto.get("color").map_or([0.375; 4], |c| colour(Some(c))),
+            cyclic,
             affected_by_wind: proto.get("affected_by_wind").and_then(Value::as_bool).unwrap_or(true),
         })
     }
@@ -216,6 +229,21 @@ mod tests {
 
     fn one_file_animation() -> Value {
         json!({"filename": "a.png", "width": 32, "height": 32, "frame_count": 60, "line_length": 5})
+    }
+
+    #[test]
+    fn a_smoke_without_a_colour_is_the_documented_grey_and_a_one_play_smoke_has_a_length() {
+        let animation = json!({"filename": "a.png", "width": 32, "height": 32, "frame_count": 16,
+            "animation_speed": 0.5});
+        let plain = json!({"type": "trivial-smoke", "name": "s", "duration": 60, "animation": animation});
+        let look = SmokeLook::from_prototype(&plain).unwrap();
+        assert_eq!(look.colour, [0.375; 4]);
+        // 16 frames at half a frame a tick: 32 ticks, though the duration is 60.
+        assert_eq!(look.length, Some(32.0));
+        let cyclic = json!({"type": "trivial-smoke", "name": "s", "duration": 60, "cyclic": true,
+            "animation": animation});
+        let looped = SmokeLook::from_prototype(&cyclic).unwrap();
+        assert_eq!(looped.length, None);
     }
 
     #[test]

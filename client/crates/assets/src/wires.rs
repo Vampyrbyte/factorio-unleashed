@@ -259,6 +259,7 @@ mod tests {
             leaves: false,
             render_layer: None,
             anim: None,
+            mirrored: false,
         }
     }
 
