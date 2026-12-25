@@ -68,7 +68,7 @@ use death_screen::{Change, DeathScreen};
 use floor_brush::FloorVerdict;
 use game::{Game, pose_velocity};
 use hand::{Hand, Slot, count, footprint};
-use input_script::{Script, Step};
+use input_script::{ClickKey, Script, Step};
 use keybinds::{Control, Input, Keybinds, Mods};
 use placement::Preview;
 use pole_drag::PoleDrag;
@@ -356,6 +356,8 @@ struct App {
     script_held: Vec<Control>,
     /// Whether the script holds Shift.
     script_shift: bool,
+    /// The key a script's click holds, from its press to its release.
+    script_click_key: Option<ClickKey>,
     /// Set by an `exit` step: the client quits after this frame.
     script_exit: bool,
     /// The controlled character was dead when the last frame was drawn (for the `died` and `respawned` logs).
@@ -403,6 +405,7 @@ impl App {
             script_mouse: None,
             script_held: Vec::new(),
             script_shift: false,
+            script_click_key: None,
             script_exit: false,
             was_dead: false,
             death: DeathScreen::new(DeathWords::default(), None),
@@ -626,13 +629,46 @@ impl App {
                 self.set_script_modifiers();
             }
             Step::Quickbar(slot) => self.script_quickbar(slot),
-            Step::MouseDown(b) => self.mouse_button(b, true),
-            Step::MouseUp(b) => self.mouse_button(b, false),
+            Step::Inventory(slot) => self.script_window(Role::Main, slot),
+            Step::Trash(slot) => self.script_window(Role::Trash, slot),
+            Step::MouseDown(b, key) => {
+                self.script_click_key = key;
+                self.set_script_modifiers();
+                self.mouse_button(b, true);
+            }
+            Step::MouseUp(b) => {
+                self.mouse_button(b, false);
+                self.script_click_key = None;
+                self.set_script_modifiers();
+            }
             Step::Shot(name) => self.script_shot.push(name),
             Step::Exit => self.script_exit = true,
             // `Script::due` turns a tap or a click into presses and releases, and never hands out a wait.
-            Step::Tap(_) | Step::Click(_) | Step::Wait(_) => {}
+            Step::Tap(_) | Step::Click(..) | Step::Wait(_) => {}
         }
+    }
+
+    /// Puts the script's mouse over slot `slot` of the character window's `role` (main inventory or trash), at the
+    /// slot's centre. Only while the window is open and shown: otherwise it logs an error and the mouse stays.
+    fn script_window(&mut self, role: Role, slot: u32) {
+        let name = role.name();
+        if !self.window_covers() {
+            log::info!("script: error: the character window isn't open, so {name} slot {slot} isn't under the mouse");
+            return;
+        }
+        let count = self.game.as_ref().map_or(0, |game| match role {
+            Role::Main => game.world.main_slots.len(),
+            Role::Trash => game.world.trash_slots.len(),
+        });
+        let Some(layout) = self.window_layout() else { return };
+        if slot as usize > count {
+            log::info!("script: error: {name} slot {slot} is past the {count} the character has");
+            return;
+        }
+        let [x, y, w, h] = layout.slot(role, slot);
+        self.script_mouse = None;
+        self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
+        self.cursor_inside = true;
     }
 
     /// Puts the script's mouse over slot `slot` (1 to 10) of the quickbar's top row, at the slot's centre, as a
@@ -658,6 +694,11 @@ impl App {
     /// needs it (a held build-ghost keeps Shift down until it is released).
     fn set_script_modifiers(&mut self) {
         let (mut shift, mut control, mut alt) = (self.script_shift, false, false);
+        match self.script_click_key {
+            Some(ClickKey::Shift) => shift = true,
+            Some(ClickKey::Ctrl) => control = true,
+            None => {}
+        }
         for c in &self.script_held {
             if let Some(b) = self.keybinds.bindings(*c).first() {
                 shift |= b.mods.shift;

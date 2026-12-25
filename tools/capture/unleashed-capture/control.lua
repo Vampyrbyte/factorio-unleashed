@@ -2085,7 +2085,8 @@ end
 -- A `place` entity may have "recipe": NAME, set on it with set_recipe after it is built (a crafting machine's
 -- recipe). One that can't be set is added to `missing` as "recipe NAME".
 -- Each item named in `items` is first taken out of the main inventory altogether, so the count it ends with is the
--- setup's own, not what an earlier case left there.
+-- setup's own, not what an earlier case left there. A setup with `items` also empties the character's trash and
+-- clears the filters of its main inventory's slots.
 -- It also calms the enemies within 200 tiles of the spot (calm_enemies), so no attack disturbs the case.
 -- A `place` entity may have "force": "enemy", built for the enemy force instead of the player's.
 -- "guns": [[GUN, AMMO, COUNT], ...] sets the character's guns (see set_guns). "fight": true turns the cease-fires
@@ -2136,6 +2137,14 @@ local function play_setup(msg)
     local ok, got = pcall(function() return inventory.insert { name = name, count = count } end)
     if not ok or got < count then
       missing[#missing + 1] = name
+    end
+  end
+  if msg.items ~= nil then
+    -- A setup with items starts the character's trash empty and with no slot filters, as the window's cases need.
+    local trash = player.character and player.character.get_inventory(defines.inventory.character_trash)
+    if trash then trash.clear() end
+    for i = 1, #inventory do
+      pcall(inventory.set_filter, i, nil)
     end
   end
   if msg.quickbar ~= nil then
@@ -2212,6 +2221,8 @@ end
 -- "character" is the character's unit number, 0 when there is none (a respawn gives a new one).
 -- "quickbar" is {"N": NAME} for each filled quickbar slot N (1 to 100: page 1's slots, then page 2's, ...), and
 -- "quickbar_pages" is the pages of rows 1 and 2 (a list). Both are read from the game, as the player has them.
+-- "trash" is {NAME: COUNT} for the character's trash slots; "slots" is {"N": [NAME, COUNT]} for each filled slot N of
+-- the main inventory; "filters" is {"N": NAME} for each main slot with a filter. All are read from the game.
 local function quickbar_state(player)
   local items = {}
   for i = 1, 100 do
@@ -2226,6 +2237,29 @@ local function quickbar_state(player)
     pages[row] = ok and page or row
   end
   return items, pages
+end
+
+-- The character's trash contents as {NAME: COUNT}, its main inventory's filled slots as {"N": [NAME, COUNT]}, and the
+-- main inventory's slot filters as {"N": NAME} (filtered slots only). Read by pcall where the game may refuse.
+local function inventory_state(player)
+  local character = player.character
+  local trash, slots, filters = {}, {}, {}
+  local main = character and character.get_main_inventory()
+  if main then
+    for i = 1, #main do
+      local stack = main[i]
+      if stack.valid_for_read then slots[tostring(i)] = { stack.name, stack.count } end
+      local okf, filter = pcall(main.get_filter, i)
+      if okf and filter then filters[tostring(i)] = filter end
+    end
+  end
+  local okt, tr = pcall(function() return character and character.get_inventory(defines.inventory.character_trash) end)
+  if okt and tr then
+    for _, it in ipairs(tr.get_contents()) do
+      trash[it.name] = (trash[it.name] or 0) + it.count
+    end
+  end
+  return trash, slots, filters
 end
 
 local function state(msg)
@@ -2305,9 +2339,11 @@ local function state(msg)
   if slot and slot.valid_for_read then gun = slot.name end
   local unit = character and character.unit_number or 0
   local quickbar, quickbar_pages = quickbar_state(player)
+  local trash, slots, filters = inventory_state(player)
   return {
     t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
-    character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages,
+    character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages, trash = trash, slots = slots,
+    filters = filters,
     -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.
     stands = character and { dx = round256(character.position.x - cx), dy = round256(character.position.y - cy) } or nil,
   }

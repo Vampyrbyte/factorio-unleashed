@@ -6,7 +6,10 @@
 //! The file is JSON: `{"steps": [...]}`, where each step is one of `{"wait_ms": N}`,
 //! `{"press": NAME}`, `{"release": NAME}`, `{"tap": NAME}`, `{"mouse": [X, Y]}` (world tiles),
 //! `{"mouse_stays": true}`, `{"shift": BOOL}`, `{"quickbar": N}` (the mouse over slot N, 1 to 10, of the quickbar's
-//! top row), `{"click": BUTTON}` (BUTTON is `left`, `right` or `middle`), `{"shot": "NAME.png"}` and `{"exit": true}`.
+//! top row), `{"inventory": N}` and `{"trash": N}` (the mouse over slot N of the character window's main inventory or
+//! its trash, while the window is open), `{"click": BUTTON}` (BUTTON is `left`, `right` or `middle`; with
+//! `"with": "shift"` or `"with": "ctrl"` added to the same step, that key is held from the press to the release),
+//! `{"shot": "NAME.png"}` and `{"exit": true}`.
 //!
 //! `shot` writes the frame drawn next, as `NAME.png` in the script's folder. NAME is a plain file name ending
 //! in `.png` (no folders), or the script is refused when it is read. The file is written in the background and
@@ -20,6 +23,13 @@ use serde_json::Value;
 use winit::event::MouseButton;
 
 use crate::keybinds::Control;
+
+/// A key a click's step holds with the button: Shift or Ctrl.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickKey {
+    Shift,
+    Ctrl,
+}
 
 /// One step of a script.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,10 +50,16 @@ pub enum Step {
     Shift(bool),
     /// Puts the mouse over slot N (1 to 10) of the quickbar's top row, as a player's would be, until a `Mouse`.
     Quickbar(u32),
-    /// Presses a mouse button and lets it go on the next frame, as a `Tap` does for a control.
-    Click(MouseButton),
-    /// Presses a mouse button. Handed out for a `Click`.
-    MouseDown(MouseButton),
+    /// Puts the mouse over slot N (1 to 10) of the character window's main inventory (`Trash`: its trash), as a
+    /// player's would be. Does nothing, with an error in the log, while the window isn't open.
+    Inventory(u32),
+    /// As `Inventory`, for the trash slots.
+    Trash(u32),
+    /// Presses a mouse button and lets it go on the next frame, as a `Tap` does for a control. With a key, that key
+    /// is held from the press to the release.
+    Click(MouseButton, Option<ClickKey>),
+    /// Presses a mouse button, holding a key if the click has one. Handed out for a `Click`.
+    MouseDown(MouseButton, Option<ClickKey>),
     /// Lets a mouse button go. Handed out for a `Click`, on the frame after its `MouseDown`.
     MouseUp(MouseButton),
     /// Writes the frame drawn next to the script, as this plain `.png` file name.
@@ -63,8 +79,10 @@ impl fmt::Display for Step {
             Step::MouseStays => write!(f, "mouse stays"),
             Step::Shift(on) => write!(f, "shift {}", if *on { "on" } else { "off" }),
             Step::Quickbar(slot) => write!(f, "quickbar {slot}"),
-            Step::Click(b) => write!(f, "click {}", button_name(*b)),
-            Step::MouseDown(b) => write!(f, "press {} mouse button", button_name(*b)),
+            Step::Inventory(slot) => write!(f, "inventory {slot}"),
+            Step::Trash(slot) => write!(f, "trash {slot}"),
+            Step::Click(b, key) => write!(f, "click {}{}", button_name(*b), key_suffix(*key)),
+            Step::MouseDown(b, key) => write!(f, "press {} mouse button{}", button_name(*b), key_suffix(*key)),
             Step::MouseUp(b) => write!(f, "release {} mouse button", button_name(*b)),
             Step::Shot(name) => write!(f, "shot {name}"),
             Step::Exit => write!(f, "exit"),
@@ -79,6 +97,15 @@ fn button_name(b: MouseButton) -> &'static str {
         MouseButton::Right => "right",
         MouseButton::Middle => "middle",
         _ => "other",
+    }
+}
+
+/// The text a click's key adds to its name in the log: " with shift", or nothing.
+fn key_suffix(key: Option<ClickKey>) -> &'static str {
+    match key {
+        None => "",
+        Some(ClickKey::Shift) => " with shift",
+        Some(ClickKey::Ctrl) => " with ctrl",
     }
 }
 
@@ -110,7 +137,7 @@ impl Script {
     /// The steps to apply at `now`: each step from the next one up to (not including) a wait whose
     /// deadline hasn't come. A wait's deadline is set when the wait is reached. A `Tap(c)` is returned
     /// as `Press(c)`, and `Release(c)` is returned first on the following call; a `Click(b)` is likewise
-    /// `MouseDown(b)`, then `MouseUp(b)`. Empty once all are done.
+    /// `MouseDown(b, key)`, then `MouseUp(b)`. Empty once all are done.
     pub fn due(&mut self, now: Instant) -> Vec<Step> {
         let mut out = Vec::new();
         if let Some(step) = self.pending_release.take() {
@@ -134,8 +161,8 @@ impl Script {
                     self.pending_release = Some(Step::Release(c));
                     break;
                 }
-                Step::Click(b) => {
-                    out.push(Step::MouseDown(b));
+                Step::Click(b, key) => {
+                    out.push(Step::MouseDown(b, key));
                     self.pending_release = Some(Step::MouseUp(b));
                     break;
                 }
@@ -151,9 +178,43 @@ impl Script {
     }
 }
 
-/// Reads one step: an object with one key.
+/// Reads a click: its button's name, and the key it holds (`with`, if the step has one).
+fn parse_click(button: &Value, with: Option<&Value>) -> Result<Step> {
+    let name = button.as_str().context("click needs left, right or middle")?;
+    let button = match name {
+        "left" => MouseButton::Left,
+        "right" => MouseButton::Right,
+        "middle" => MouseButton::Middle,
+        _ => bail!("click needs left, right or middle, not {name:?}"),
+    };
+    let key = match with {
+        None => None,
+        Some(value) => Some(match value.as_str() {
+            Some("shift") => ClickKey::Shift,
+            Some("ctrl") => ClickKey::Ctrl,
+            _ => bail!("with needs shift or ctrl, not {value}"),
+        }),
+    };
+    Ok(Step::Click(button, key))
+}
+
+/// A character window slot's number (from 1): the value of an `inventory` or `trash` step.
+fn window_slot(value: &Value, what: &str) -> Result<u32> {
+    value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n >= 1)
+        .with_context(|| format!("{what} needs a slot number from 1"))
+}
+
+/// Reads one step: an object with one key, or a click with its `with` key.
 fn parse_step(v: &Value) -> Result<Step> {
     let obj = v.as_object().context("a step is an object with one key")?;
+    if obj.len() == 2
+        && let (Some(button), Some(with)) = (obj.get("click"), obj.get("with"))
+    {
+        return parse_click(button, Some(with));
+    }
     let mut pairs = obj.iter();
     let (Some((key, value)), None) = (pairs.next(), pairs.next()) else {
         bail!("a step has one key, such as {{\"press\": NAME}}");
@@ -186,15 +247,9 @@ fn parse_step(v: &Value) -> Result<Step> {
             let slot = value.as_u64().filter(|n| (1..=10).contains(n)).context("quickbar needs a slot from 1 to 10")?;
             Step::Quickbar(slot as u32)
         }
-        "click" => {
-            let name = value.as_str().context("click needs left, right or middle")?;
-            Step::Click(match name {
-                "left" => MouseButton::Left,
-                "right" => MouseButton::Right,
-                "middle" => MouseButton::Middle,
-                _ => bail!("click needs left, right or middle, not {name:?}"),
-            })
-        }
+        "click" => parse_click(value, None)?,
+        "inventory" => Step::Inventory(window_slot(value, "inventory")?),
+        "trash" => Step::Trash(window_slot(value, "trash")?),
         "shot" => Step::Shot(png_name(value)?),
         "exit" => {
             if value.as_bool() != Some(true) {
@@ -325,10 +380,60 @@ mod tests {
     fn a_click_is_a_button_down_then_up_on_the_next_call() {
         let mut script = Script::parse(r#"{"steps": [{"click": "right"}, {"exit": true}]}"#).unwrap();
         let t0 = Instant::now();
-        assert_eq!(script.due(t0), vec![Step::MouseDown(MouseButton::Right)]);
+        assert_eq!(script.due(t0), vec![Step::MouseDown(MouseButton::Right, None)]);
         assert!(!script.done(), "the release is still to come");
         assert_eq!(script.due(t0), vec![Step::MouseUp(MouseButton::Right), Step::Exit]);
         assert!(script.done());
+    }
+
+    #[test]
+    fn a_click_with_a_key_holds_that_key_from_its_press_to_its_release() {
+        let mut script = Script::parse(
+            r#"{"steps": [{"click": "left", "with": "shift"}, {"click": "right", "with": "ctrl"}, {"exit": true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                Step::Click(MouseButton::Left, Some(ClickKey::Shift)),
+                Step::Click(MouseButton::Right, Some(ClickKey::Ctrl)),
+                Step::Exit,
+            ]
+        );
+        let t0 = Instant::now();
+        assert_eq!(script.due(t0), vec![Step::MouseDown(MouseButton::Left, Some(ClickKey::Shift))]);
+        // The release comes first, and the next click's press with it.
+        assert_eq!(
+            script.due(t0),
+            vec![Step::MouseUp(MouseButton::Left), Step::MouseDown(MouseButton::Right, Some(ClickKey::Ctrl))]
+        );
+        assert_eq!(script.due(t0), vec![Step::MouseUp(MouseButton::Right), Step::Exit]);
+    }
+
+    #[test]
+    fn a_key_is_refused_unless_it_is_shift_or_ctrl_on_a_click() {
+        for bad in [
+            r#"{"click": "left", "with": "alt"}"#,
+            r#"{"click": "left", "with": 1}"#,
+            r#"{"press": "build", "with": "shift"}"#,
+            r#"{"with": "shift"}"#,
+            r#"{"click": "left", "with": "shift", "wait_ms": 5}"#,
+        ] {
+            let text = format!(r#"{{"steps": [{bad}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn an_inventory_or_trash_step_is_a_slot_from_1() {
+        let script = Script::parse(r#"{"steps": [{"inventory": 1}, {"trash": 20}]}"#).unwrap();
+        assert_eq!(script.steps, vec![Step::Inventory(1), Step::Trash(20)]);
+        for bad in [r#"{"inventory": 0}"#, r#"{"trash": -1}"#, r#"{"inventory": "3"}"#, r#"{"trash": 1.5}"#] {
+            let text = format!(r#"{{"steps": [{bad}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} should be refused");
+        }
+        assert_eq!(Step::Inventory(3).to_string(), "inventory 3");
+        assert_eq!(Step::Trash(1).to_string(), "trash 1");
     }
 
     #[test]
@@ -341,8 +446,8 @@ mod tests {
             vec![
                 Step::Quickbar(1),
                 Step::Quickbar(10),
-                Step::Click(MouseButton::Left),
-                Step::Click(MouseButton::Middle),
+                Step::Click(MouseButton::Left, None),
+                Step::Click(MouseButton::Middle, None),
             ]
         );
         for bad in [r#"{"quickbar": 0}"#, r#"{"quickbar": 11}"#, r#"{"quickbar": "2"}"#, r#"{"quickbar": 1.5}"#] {
@@ -358,8 +463,13 @@ mod tests {
     #[test]
     fn the_new_steps_read_as_the_log_names_them() {
         assert_eq!(Step::Quickbar(3).to_string(), "quickbar 3");
-        assert_eq!(Step::Click(MouseButton::Left).to_string(), "click left");
-        assert_eq!(Step::MouseDown(MouseButton::Middle).to_string(), "press middle mouse button");
+        assert_eq!(Step::Click(MouseButton::Left, None).to_string(), "click left");
+        assert_eq!(Step::Click(MouseButton::Left, Some(ClickKey::Shift)).to_string(), "click left with shift");
+        assert_eq!(Step::MouseDown(MouseButton::Middle, None).to_string(), "press middle mouse button");
+        assert_eq!(
+            Step::MouseDown(MouseButton::Right, Some(ClickKey::Ctrl)).to_string(),
+            "press right mouse button with ctrl"
+        );
         assert_eq!(Step::MouseUp(MouseButton::Right).to_string(), "release right mouse button");
     }
 
