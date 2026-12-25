@@ -40,51 +40,82 @@ Panels are 424 wide, 12 apart, 12 from the window's edge; a title line of 40 abo
 
 **On a trash slot:** left with F puts it there; left with an empty hand takes the stack; Shift + left sends the stack back to the main inventory. The rest of the table goes for it as well (not measured), without filters.
 
-**Hand and window:** a click outside the window with F changes nothing. E closes the window and F stays in the hand; E again opens it. Q empties the hand (back into the inventory).
-Nothing in the world is acted on by clicks on the window.
+**Hand and window:** a click outside the window changes nothing, with or without F: while the window is open the mouse does nothing in the world (no build, mine, throw, fast transfer, hover or preview); walking and the other keys work.
+E closes the window and F stays in the hand; E again opens it. Q empties the hand (back into the inventory).
+
+**The game's `stack_transfers` from a script** (nothing open in the game): to the player, ammo goes to a free ammo slot and belts go nowhere (an empty list); to the trash inventory it reports a move but nothing moves. After a script's own move (`transfer_stack`) the game re-sorts within a few ticks.
+
+## IV0: the bridge's Shift and Ctrl clicks reach the trash (`Unleashed-Bridge`, `mod/scripts/inventory.lua`)
+
+`M.xfer` without `u`:
+1. From `main`: guns, ammo and armour go to their slots as now; what isn't taken there, and everything else, goes to the character's trash, when it has slots and room. From `trash`, `guns`, `ammo` and `armor`: into the main inventory as now.
+2. With a player: when `stack_transfers` answers with an empty list (nothing moved), go on with the bridge's own path below it instead of stopping there. An answer that isn't empty ends it as now.
+3. `all` and `allhalf` take the smaller half of each stack for `allhalf`, as `half_of` does. From an empty slot with no screen open: nothing (the game does nothing).
+4. "Nowhere to put that" stays for what moved nowhere.
+`PROTOCOL.md`'s `xfer` line says so. Tests in the existing style for: belts to the trash and back, half, all, allhalf (10,10,10,5: 17), ammo to a free ammo slot and to the trash when there is none, a full trash, no trash slots; with a player whose `stack_transfers` answers an empty list, and without a player.
 
 ## How our hand works
 
-The bridge has no hand: what the client holds stays in the inventory on the bridge's side, and `slots` shows it. So the window hides it. `Hand` gets
-`stack: Option<HeldStack>`, `pub struct HeldStack { pub role: Role, pub slot: u32, pub n: u32 }` (slot from 1), `enum Role { Main, Trash }`; None is today's meaning: all the character has of the item.
-- The window shows a slot's count less what the hand holds of it: with all of it held the slot is the hand's slot (orange, hand picture), with part of it the rest is shown.
-- Taking: no command, only `stack`. Putting: `move` from `(role, slot)` to the clicked slot, with `n` when it isn't the whole stack. One: `n` = 1, and `stack.n` falls by 1; at 0 the hand empties.
-- A click on the slot the hand's stack came from puts it back: no command, the hand empties; right adds one back (`n` - 1).
-- Merge that doesn't fit: the client can't know the rest before the bridge answers: `stack.n` becomes the count left from the item's stack size (`StackDb` or the item's `stack_size` in the dump; the space is the stack size less the slot's count).
-- Swap: `move` with no `n`; the hand then has the other item, `stack` = (the hand's old role and slot, the clicked stack's count). When the hand holds only part of a stack, no `move`: the old item just stays where it is and the hand takes the clicked stack.
-- **Finding it again:** when new `slots` arrive the game may have re-sorted. If the slot still has that item with at least `n`, nothing changes. Else the first slot of the role with that item and at least `n`; else the first with that item, `n` cut to its count; else the hand empties.
-  In the 1 s after a `move` or `xfer` was sent, a `slots` that doesn't have the item anywhere doesn't empty the hand yet.
-- Any use in the world (build, drop, throw, fast transfer, lay, repair) works as now with the item, sends `hs` = the stack's slot when it is in the main inventory, and sets `stack` to None. A stack held from the trash can't be used in the world: those actions do nothing.
-- The quickbar, number keys and the pipette set `stack` to None.
+The bridge has no hand: what the client holds stays in the inventory on the bridge's side, and `slots` shows it. So the window hides it. `Hand` gets `stack: Option<HandStack>`:
+
+```rust
+pub struct HandStack { pub role: Role, pub slot: u32, pub n: u32 }   // slot from 1; Role is protocol's
+```
+None is today's meaning: all the character has of the item.
+
+- **Set** by taking a stack in the window (`from_slot` becomes None then). **Reset** by `clear`, `take`, `quickbar` and `pipette`. While the window is open, None with an item in the hand is turned into the first main slot with the item and that slot's whole count
+  (on opening, and after a quickbar, number key or Q take). An item the character has none of stays None: the window hides nothing, a left click on a filled slot takes that stack, every other click with it does nothing.
+- **Shown:** a slot's count less what the hand holds of it. All of it held: the hand's slot (orange, hand picture). Part of it held: the rest.
+- **Waiting for the answer:** a click that sends a command changes neither the hand nor the slots. It leaves `Pending { after: hand state, since: Instant }`; the next `slots` message applies `after` and then the finding rule. No `slots` within 1 s (the bridge sends none when nothing changed): it is dropped and the hand stays as it was.
+  While it waits, clicks on slots are ignored. A click that sends nothing (taking, putting back) works at once. `now` is passed in, so that this can be tested.
+- **What each click sends, and the hand after it** (F of `n` from `(role, slot)`):
+  - take: nothing. Half: nothing, `n` = the bigger half.
+  - F's own slot: left puts all back (hand empty), right puts one back (`n` - 1, at 0 empty); nothing sent.
+  - left on an empty slot: `move` with `n` (0 when it is the whole stack); hand empty after.
+  - right on an empty slot or the same item with room: `move` with 1; `n` - 1 after.
+  - left on the same item with room `r` (`GuiDb::stack_sizes` less the slot's count): `move` with min(`n`, `r`); `n` less that after. No room (either button): nothing.
+  - left on another item: F is its whole slot: `move` with 0, after it the hand has the clicked item, all of it, at F's old role and slot. F is only part of its slot: nothing sent, the hand takes the clicked stack.
+  - onto a slot filtered to another item: nothing.
+  - Shift and Ctrl clicks: `xfer`; the hand stays. On an empty slot and on F's own slot: nothing. Ctrl on F's item elsewhere: nothing.
+  - middle: `inv_filter`, main slots only; the hand stays.
+- **Finding rule** (on every `slots`): the slot still has the item with at least `n`: nothing changes. Else the first slot of the role with the item and at least `n`; else the first with it, `n` cut to its count; else the other role in the same way; else the hand empties.
+- `hand_ran_out` (`game.rs`) is skipped while `stack` is set, and `hand_seen` is reset; the finding rule does its work.
+- **In the world:** `Game::hand_hs() -> Option<u32>` gives the stack's slot when it is in the main inventory, else what `held_slot` gives now. All places that send `hs` use it: drag build, fast transfer, drop, `build_json_of` (`game.rs`), repair, throw, floor laying (`main.rs`). `stack` stays; the finding rule keeps it right.
+  Closing the window with a stack held from the trash empties the hand.
 - The count beside the mouse is `stack.n`, else as now.
+- Quality isn't told apart yet (the client's slots leave it out): out of scope.
 
 ## IV1: data (`protocol`, `world`, `assets`)
 
 1. `ServerMsg::Slots` gets `trash: Option<Vec<Slot>>` and `filters: Vec<(u32, String)>` (from `fl`, empty when absent) beside `main`. `World::trash_slots`, `World::main_filters`. A role missing from `l` keeps what the world had, as `main` does now; `fl` always replaces when `main` is there.
 2. `Command::Move { from: Role, fi: u32, to: Role, ti: u32, n: u32 }` (`{"t":"move","from":"main","fi":4,"to":"trash","ti":1,"n":1}`, no `n` when 0), `Command::Transfer { from: Role, fi: u32, kind: TransferKind }`
-   (`{"t":"xfer","from":"main","fi":1,"k":"stack"}`; `Stack`, `Half`, `All`, `AllHalf` -> `stack`, `half`, `all`, `allhalf`), `Command::InventoryFilter { slot: u32, item: String }` (`{"t":"inv_filter","i":5,"item":"..."}`). `Role` lives in `protocol`.
-3. `GuiDb` gets `sprites: HashMap<String, Layer>` from `utility-sprites.default` (`filename`, `width`/`height` or `size`, `x`, `y`, `scale`, `tint`; those of another form are left out) and `stack_sizes: HashMap<String, u32>` (every item-like prototype with `stack_size`). Tested against the dump: `hand_black`, `empty_trash_slot`, `inventory_slot`, `filter_inventory_slot`, `inside_shallow_frame`, iron-plate 100.
+   (`{"t":"xfer","from":"main","fi":1,"k":"stack"}`; `Stack`, `Half`, `All`, `AllHalf` -> `stack`, `half`, `all`, `allhalf`), `Command::InventoryFilter { slot: u32, item: String }` (`{"t":"inv_filter","i":5,"item":"..."}`). `Role { Main, Trash }` lives in `protocol`. The name `HeldStack` is taken there: the hand's new type is `HandStack`.
+3. `GuiDb` gets `sprites: HashMap<String, Layer>` from `utility-sprites.default` (`filename`, `width`/`height` or `size`, `x`, `y`, `scale`, `tint`; those of another form are left out) and `stack_sizes: HashMap<String, u32>` (every item-like prototype with `stack_size`). Tested against the dump: `hand_black`, `empty_trash_slot` and `close` in `sprites`, `inventory_slot`, `filter_inventory_slot` and `close_button` in `buttons`, `inside_shallow_frame` in `frames`, iron-plate 100.
 
 ## IV2: the window (`app/src/inventory.rs`, `quickbar.rs`, `main.rs`, `keybinds.rs`)
 
-1. `Control::OpenCharacter`, `open-character-gui`, default E. It opens and closes the window. Escape closes an open window first; without one it does what it does now. The window closes on death. Not with `--spectate` or offscreen.
-2. `inventory::Layout::new(window, scale, main_slots, trash_slots, bar_height)`: pure, tested: the rectangles above and `hit(point) -> Option<Hit>` with `Hit::Slot { role, slot }` and `Hit::Window`. When the window with its margin is wider or higher than the space above the bar, its scale is made smaller to fit, never larger than `scale`.
-   More rows than fit the panel: the panel (and window) grows by 40 a row before that rule applies.
-3. Drawing with `Ui`: the window's frame `frame`, the panels, titles, slots, icons, counts, filters, the hand's slot; then the quickbar as now; the hand's item last of all, over both. The bar and the window draw into one quad list with one `Key` each, so that `set_ui` gets both.
-   Text: "Character" and "Trash slots" in English for now (the game's words come with the tooltips).
+1. `Control::OpenCharacter`, `open-character-gui`, default E. It opens and closes the window. Escape closes an open window; without one it does nothing, as now. The window closes on death. Not with `--spectate` or offscreen.
+2. `inventory::Layout::new(window, scale, main_slots, trash_slots, bar_height)`: pure, tested: the rectangles above and `hit(point) -> Option<Hit>` with `Hit::Slot { role, slot }` and `Hit::Window`. Its scale is min(`scale`, W / window width, (H - bar height) / window height); its origin is rounded down to whole pixels.
+   Without trash slots the window is 448 wide (one panel). The panels are 496 + 40 x max(0, main rows - 11, trash rows - 3) high, both the same.
+3. Drawing with `Ui`: the window's frame `frame`, the panels, titles, slots, icons, counts, filters, the hand's slot; then the quickbar as now; the hand's item last of all, over both. `Bar::update` and `Window::update` each keep their own quads and `Key` and say whether they changed; the hand's item becomes a third part of the same kind
+   (moved out of the bar's `draw`; its key has the item, `n` and the mouse). `main.rs` joins the three lists in that order (window, bar, hand) and calls `set_ui` once when any of them changed.
+   `HandStack` and `Hand::stack` are added here already (always None until IV3), and the drawing takes them into account. Until IV3 the window takes the mouse and does nothing with it.
+   The label "Trash slots" is `default-bold`, white. Text: "Character" and "Trash slots" in English for now (the game's words come with the tooltips).
 4. A close button (`close_button`, `utility-sprites` `close`, 24 x 24, its right edge at the last panel's right, middle on the title line) closes it.
 
 ## IV3: clicks (`app`)
 
-1. A pure `inventory::click(button, modifiers, hand, slot contents, filter, stack size) -> Vec<Action>`, tested row by row of the table, and the hand rules above in `hand.rs`, tested with sorted and unsorted `slots`.
-2. The window takes the mouse as the bar does (`Held`, `over_bar`): generalise that gate to "over the interface". Everything QB3b lists applies: held mining and floor drags pause, releases are swallowed, nothing is hovered beneath, drops do nothing. The bar works while the window is open: left on an empty bar slot with a stack held from the inventory sets the slot and the hand keeps it.
+1. Pure and tested row by row of the table and of "What each click sends":
+   `inventory::click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view: &SlotsView) -> Option<Click>`, with `SlotsView { main: &[Slot], trash: &[Slot], filters: &[(u32, String)], stack_sizes: &HashMap<String, u32> }`,
+   `struct Click { send: Option<Command>, after: HandAfter }`, `enum HandAfter { Same, Empty, Holds { item: String, stack: HandStack } }`, `enum Modifiers { None, Shift, Ctrl }` (both held: nothing). None is "nothing happens". `Button` is the quickbar's.
+   The finding rule and `Pending` are in `hand.rs`, tested with sorted and unsorted `slots`, a refused command, and a `slots` that comes late.
+2. The window takes the mouse as the bar does (`Held`, `over_bar`): while it is open, everywhere on the screen: generalise that gate to "the interface has the mouse". Everything QB3b lists applies: held mining and floor drags pause, releases are swallowed, nothing is hovered beneath, drops do nothing. The bar works while the window is open: left on an empty bar slot with a stack held from the inventory sets the slot and the hand keeps it.
 3. Movement and other keys work with the window open, as in the game.
 
 ## IV4: script, harness, cases
 
-1. Script step `{"inventory": N}` (main slot N) and `{"trash": N}`: the mouse over that slot; an error in the log and no move when the window isn't open. `click` takes an optional `"with": "shift" | "ctrl"`.
-2. `control.lua`: the state reply gains `trash` ({NAME: COUNT}), `slots` ({"N": [NAME, COUNT]} of the main inventory) and `filters` ({"N": NAME}); `expect` may have each. A setup with `items` also empties the trash and clears the filters.
-3. Cases: open, take a stack and build with it; half; one by one onto an empty slot; swap keeps every item; Shift + left to the trash and back; Ctrl + left; filter set and cleared; a click on the window builds and mines nothing beneath; E closes and the stack stays in the hand. Total items never change in any of them.
-   Whether the bridge's `xfer` goes to the trash with no screen open is not known: its code sends such stacks to the guns, ammo and armour when it has no player, and leaves it to the game when it has one. If the case fails there, that is the bridge's part to fix, in its own brief.
+1. Script step `{"inventory": N}` (main slot N) and `{"trash": N}`: the mouse over that slot; an error in the log and no move when the window isn't open. `click` takes an optional `"with": "shift" | "ctrl"` in the same step (the only step with two keys), held from the press to the release.
+2. `control.lua`: the state reply gains `trash` ({NAME: COUNT}), `slots` ({"N": [NAME, COUNT]} of the main inventory) and `filters` ({"N": NAME}); `expect` may have each, judged in `auto.py`: `trash` is the whole content by name, absolute; `slots` and `filters` are absolute for the slot numbers named, null for an empty slot or no filter, others unchecked. A setup with `items` also empties the trash and clears the filters.
+3. Cases: open, take a stack and build with it; half; one by one onto an empty slot; swap keeps every item; Shift + left to the trash and back; Ctrl + left; filter set and cleared; a click on the window builds and mines nothing beneath; E closes and the stack stays in the hand. Total items never change, but for the one that builds (-1).
 
 Checks for each: fmt, clippy, all tests; IV2 to IV4 also `build --release`, IV4 `auto.py --self-test`. No Factorio run by the coders. After IV2 a picture beside the game's.
