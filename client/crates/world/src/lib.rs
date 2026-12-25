@@ -313,10 +313,16 @@ pub struct World {
     health_round: Vec<(u64, f32)>,
     /// The quickbar's 100 slots (`qb`), "" for empty; empty until the bridge sends it.
     pub quickbar: Vec<String>,
-    /// The quickbar's active page, 1-10 (1 until the bridge says).
+    /// The quickbar's active page, 1-10 (1 until the bridge says): the top row's.
     pub quickbar_page: u32,
+    /// Each quickbar row's page, the top row first (`[quickbar_page]` until the bridge says more).
+    pub quickbar_pages: Vec<u32>,
     /// The main inventory's slots (`slots`), None for an empty one.
     pub main_slots: Vec<Option<(String, u32)>>,
+    /// The trash slots (`slots`' `trash`), None for an empty one; empty when the character has none.
+    pub trash_slots: Vec<Option<(String, u32)>>,
+    /// The main inventory's slot filters (`slots`' `fl`): (slot 1-based, item).
+    pub main_filters: Vec<(u32, String)>,
     /// The character's guns and their ammo (`guns`); None until the bridge sends them, and after a new session.
     pub guns: Option<Guns>,
 }
@@ -364,7 +370,10 @@ impl Default for World {
             health_round: Vec::new(),
             quickbar: Vec::new(),
             quickbar_page: 1,
+            quickbar_pages: vec![1],
             main_slots: Vec::new(),
+            trash_slots: Vec::new(),
+            main_filters: Vec::new(),
             guns: None,
         }
     }
@@ -534,12 +543,21 @@ impl World {
             ServerMsg::Statuses(l) => self.statuses.extend(l.iter().copied()),
             ServerMsg::Modules(l) => self.modules.extend(l.iter().cloned()),
             ServerMsg::Wind { speed, orientation } => self.wind = Some((*speed, *orientation)),
-            ServerMsg::Quickbar { page, items } => {
+            ServerMsg::Quickbar { page, pages, items } => {
                 self.quickbar = items.clone();
                 self.quickbar_page = *page;
+                self.quickbar_pages = pages.clone();
             }
-            ServerMsg::Slots { main: Some(main) } => self.main_slots = main.clone(),
-            ServerMsg::Slots { main: None } => {}
+            // The filters come with the main inventory, and replace the old ones whenever it is there (none sent: none).
+            ServerMsg::Slots { main, trash, filters } => {
+                if let Some(main) = main {
+                    self.main_slots = main.clone();
+                    self.main_filters = filters.clone();
+                }
+                if let Some(trash) = trash {
+                    self.trash_slots = trash.clone();
+                }
+            }
             ServerMsg::Guns(g) => self.guns = Some(g.clone()),
             // The client doesn't take these in yet (the app does).
             ServerMsg::HandEvents(_)
@@ -1405,6 +1423,15 @@ mod tests {
     }
 
     #[test]
+    fn quickbar_keeps_each_rows_page_and_the_top_rows_as_the_page() {
+        let mut w = World::default();
+        assert_eq!(w.quickbar_pages, [1]);
+        let qb = unleashed_protocol::parse_line(r#"{"t":"qb","p":3,"pg":[3,1,2,4],"l":[]}"#).unwrap();
+        w.apply(qb.tick, &qb.msg);
+        assert_eq!((w.quickbar_page, w.quickbar_pages.as_slice()), (3, [3, 1, 2, 4].as_slice()));
+    }
+
+    #[test]
     fn quickbar_and_main_inventory_are_kept_and_an_absent_main_keeps_the_old() {
         let mut w = World::default();
         assert_eq!(w.quickbar_page, 1);
@@ -1418,6 +1445,27 @@ mod tests {
         let none = unleashed_protocol::parse_line(r#"{"t":"slots","l":{}}"#).unwrap();
         w.apply(none.tick, &none.msg);
         assert_eq!(w.main_slots.len(), 2);
+    }
+
+    #[test]
+    fn trash_and_filters_follow_the_slots_message() {
+        let mut w = World::default();
+        let first = unleashed_protocol::parse_line(
+            r#"{"t":"slots","l":{"main":[["iron-plate",50]],"trash":[["stone",3]]},"fl":[[1,"iron-plate"]]}"#,
+        )
+        .unwrap();
+        w.apply(first.tick, &first.msg);
+        assert_eq!(w.trash_slots, vec![Some(("stone".to_string(), 3))]);
+        assert_eq!(w.main_filters, [(1, "iron-plate".to_string())]);
+        // A message with only the trash keeps the main inventory and its filters.
+        let trash = unleashed_protocol::parse_line(r#"{"t":"slots","l":{"trash":[0]}}"#).unwrap();
+        w.apply(trash.tick, &trash.msg);
+        assert_eq!((w.trash_slots.clone(), w.main_slots.len()), (vec![None], 1));
+        assert_eq!(w.main_filters.len(), 1, "no main, so the filters stay");
+        // A main inventory with no filters clears them, as the bridge sends none when there are none.
+        let cleared = unleashed_protocol::parse_line(r#"{"t":"slots","l":{"main":[0]}}"#).unwrap();
+        w.apply(cleared.tick, &cleared.msg);
+        assert!(w.main_filters.is_empty());
     }
 
     #[test]

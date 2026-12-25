@@ -8,6 +8,7 @@ pub mod death;
 pub mod effects;
 pub mod fluid;
 pub mod graphics;
+pub mod gui;
 pub mod install;
 pub mod items;
 pub mod lighting;
@@ -224,6 +225,8 @@ pub struct GraphicsDb {
     pub underground_sprite: HashMap<String, Layer>,
     /// Entities by name: the picture on each spot they could be placed (`placeable_position_visualization`).
     pub placeable_spot: HashMap<String, Layer>,
+    /// The interface's styles, fonts and item icons (see [`gui`]).
+    pub gui: gui::GuiDb,
 }
 
 /// Prototypes the game places in the world have a selection or collision box.
@@ -241,6 +244,7 @@ impl GraphicsDb {
         let mut db = Self::default();
         let Some(types) = dump.as_object() else { return db };
         db.wire_pictures = WirePictures::from_dump(dump);
+        db.gui = gui::GuiDb::from_dump(dump);
         db.daytime_lut = DaytimeLut::from_dump(dump);
         db.collision = CollisionDb::from_dump(dump);
         db.building = building::BuildDb::from_dump(dump);

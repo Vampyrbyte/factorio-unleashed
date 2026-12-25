@@ -626,14 +626,20 @@ pub enum ServerMsg {
         speed: f32,
         orientation: f32,
     },
-    /// `qb`: the quickbar: the active page (1-10) and its 100 slots' item names ("" empty).
+    /// `qb`: the quickbar: the active page (1-10) and its 100 slots' item names ("" empty). `pages` is each
+    /// row's page (1-10, the top row first, four rows); a row the bridge doesn't give is the page after the one
+    /// above, from `p` for the top row.
     Quickbar {
         page: u32,
+        pages: Vec<u32>,
         items: Vec<String>,
     },
-    /// `slots`: the main inventory's slots in order (None empty), when the message has `main`.
+    /// `slots`: the main inventory's slots in order (None empty), when the message has `main`; the trash slots
+    /// the same when it has `trash`; and the main inventory's slot filters (`fl`: slot, item), empty when there are none.
     Slots {
         main: Option<Vec<Option<(String, u32)>>>,
+        trash: Option<Vec<Option<(String, u32)>>>,
+        filters: Vec<(u32, String)>,
     },
     /// `guns`: the character's guns and their ammo (a vehicle's, when it sits in one).
     Guns(Guns),
@@ -750,11 +756,24 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                 },
             },
             "cinfo" => ServerMsg::CharInfo(serde_json::from_value(v)?),
-            "qb" => ServerMsg::Quickbar {
-                page: v.get("p").and_then(Value::as_u64).map_or(1, |p| p as u32),
-                items: array(&v, "l").iter().map(|item| item.as_str().unwrap_or_default().to_string()).collect(),
+            "qb" => {
+                let page = v.get("p").and_then(Value::as_u64).map_or(1, |p| p as u32);
+                let listed: Vec<u32> = array(&v, "pg").iter().filter_map(Value::as_u64).map(|p| p as u32).collect();
+                // A row the bridge doesn't give is the page after the one above (from `p` for the top row).
+                let pages = (0..4u32)
+                    .map(|row| listed.get(row as usize).copied().unwrap_or((page.clamp(1, 10) - 1 + row) % 10 + 1))
+                    .collect();
+                ServerMsg::Quickbar {
+                    page,
+                    pages,
+                    items: array(&v, "l").iter().map(|item| item.as_str().unwrap_or_default().to_string()).collect(),
+                }
+            }
+            "slots" => ServerMsg::Slots {
+                main: main_slots(&v, "main"),
+                trash: main_slots(&v, "trash"),
+                filters: slot_filters(&v),
             },
-            "slots" => ServerMsg::Slots { main: main_slots(&v) },
             "mv" => {
                 let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(1) as u32;
                 let list = v.get("l").and_then(Value::as_array).context("mv: no `l`")?;
@@ -879,12 +898,12 @@ fn entity_ref(v: &Value) -> Result<EntityRef> {
     })
 }
 
-/// `slots`' main inventory: `l.main`, each `[item, count, ...]` as `Some((item, count))`, anything
-/// else (an empty slot's `0`, a malformed entry) as `None`. `None` when there is no `main`.
-fn main_slots(v: &Value) -> Option<Vec<Option<(String, u32)>>> {
-    let main = v.get("l")?.get("main")?.as_array()?;
+/// `slots`' inventory `role` (`l.main` or `l.trash`): each `[item, count, ...]` as `Some((item, count))`, anything
+/// else (an empty slot's `0`, a malformed entry) as `None`. `None` when there is no such list.
+fn main_slots(v: &Value, role: &str) -> Option<Vec<Option<(String, u32)>>> {
+    let list = v.get("l")?.get(role)?.as_array()?;
     Some(
-        main.iter()
+        list.iter()
             .map(|slot| {
                 let a = slot.as_array()?;
                 let item = a.first()?.as_str()?.to_string();
@@ -893,6 +912,18 @@ fn main_slots(v: &Value) -> Option<Vec<Option<(String, u32)>>> {
             })
             .collect(),
     )
+}
+
+/// `slots`' filters `fl`: each `[slot, item]` (slot 1-based) as `(slot, item)`; malformed entries are left out.
+fn slot_filters(v: &Value) -> Vec<(u32, String)> {
+    array(v, "fl")
+        .iter()
+        .filter_map(|f| {
+            let a = f.as_array()?;
+            let slot = u32::try_from(a.first()?.as_u64()?).ok().filter(|slot| *slot >= 1)?;
+            Some((slot, a.get(1)?.as_str()?.to_string()))
+        })
+        .collect()
 }
 
 /// The array at `k`, or an empty slice when it's missing.
@@ -1575,11 +1606,35 @@ mod tests {
     #[test]
     fn qb_gives_the_page_and_its_item_names() {
         let env = parse_line(r#"{"t":"qb","p":2,"sel":0,"held":"","l":["iron-chest","",5]}"#).unwrap();
-        let ServerMsg::Quickbar { page, items } = env.msg else { panic!("not qb") };
+        let ServerMsg::Quickbar { page, pages, items } = env.msg else { panic!("not qb") };
         assert_eq!(page, 2);
+        assert_eq!(pages, [2, 3, 4, 5], "no pg: each row is the page after the one above");
         assert_eq!(items, ["iron-chest", "", ""]);
         let env = parse_line(r#"{"t":"qb","l":[]}"#).unwrap();
         assert!(matches!(env.msg, ServerMsg::Quickbar { page: 1, .. }));
+    }
+
+    #[test]
+    fn an_older_bridge_s_rows_are_the_pages_after_each_other_from_the_top_row() {
+        // Page 1 without pg: rows 1 and 2 are pages 1 and 2, not 1 and 1.
+        let env = parse_line(r#"{"t":"qb","p":1,"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!(pages, [1, 2, 3, 4]);
+        // Page 10 wraps to 1 after it.
+        let env = parse_line(r#"{"t":"qb","p":10,"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!(pages, [10, 1, 2, 3]);
+        // A short pg keeps its rows and fills the rest from the top row's page.
+        let env = parse_line(r#"{"t":"qb","p":4,"pg":[7],"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!(pages, [7, 5, 6, 7]);
+    }
+
+    #[test]
+    fn qb_gives_every_rows_page_when_it_has_them() {
+        let env = parse_line(r#"{"t":"qb","p":1,"pg":[1,2,3,4],"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { page, pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!((page, pages), (1, vec![1, 2, 3, 4]));
     }
 
     #[test]
@@ -1587,11 +1642,20 @@ mod tests {
         let env =
             parse_line(r#"{"t":"slots","l":{"main":[["iron-plate",50],0,["copper-cable",7,"rare"]],"guns":[0]}}"#)
                 .unwrap();
-        let ServerMsg::Slots { main } = env.msg else { panic!("not slots") };
+        let ServerMsg::Slots { main, trash, filters } = env.msg else { panic!("not slots") };
         let want = vec![Some(("iron-plate".to_string(), 50)), None, Some(("copper-cable".to_string(), 7))];
-        assert_eq!(main, Some(want));
+        assert_eq!((main, trash, filters.len()), (Some(want), None, 0));
         let env = parse_line(r#"{"t":"slots","l":{}}"#).unwrap();
-        assert!(matches!(env.msg, ServerMsg::Slots { main: None }));
+        assert!(matches!(env.msg, ServerMsg::Slots { main: None, trash: None, .. }));
+    }
+
+    #[test]
+    fn slots_gives_the_trash_and_the_filters_when_they_are_there() {
+        let line = r#"{"t":"slots","l":{"main":[0],"trash":[["stone",20],0]},"fl":[[1,"iron-plate"],[4,"coal"],"bad",[0,"x"]]}"#;
+        let ServerMsg::Slots { main, trash, filters } = parse_line(line).unwrap().msg else { panic!("not slots") };
+        assert_eq!(main, Some(vec![None]));
+        assert_eq!(trash, Some(vec![Some(("stone".to_string(), 20)), None]));
+        assert_eq!(filters, [(1, "iron-plate".to_string()), (4, "coal".to_string())], "malformed entries are left out");
     }
 
     #[test]
