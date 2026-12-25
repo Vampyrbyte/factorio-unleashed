@@ -246,6 +246,10 @@ impl UseHold {
         self.unseen = false;
         let cooldown = Duration::from_secs_f64(capsule.cooldown.max(0.0) / TICKS_PER_SECOND);
         let in_reach = if capsule.on_self { !self.used } else { distance <= capsule.range };
+        if !capsule.on_self && !in_reach {
+            // Out of range is a pause, not a late frame: the pace starts again with the next throw.
+            self.used = false;
+        }
         let cooled = self.last.is_none_or(|last| now.saturating_duration_since(last) >= cooldown);
         let throw = self.held.is_some() && in_reach && cooled;
         if throw {
@@ -985,6 +989,19 @@ mod tests {
         assert!(!h.due(ms(t0, 800), g, 16.0));
         assert!(h.due(ms(t0, 900), g, 15.0), "back in range (15 is in) at once, the cooldown passed");
         assert!(h.due(ms(t0, 1400), g, 5.0), "and held on");
+    }
+
+    #[test]
+    fn after_a_pause_out_of_range_the_next_throw_waits_a_whole_cooldown() {
+        let t0 = Instant::now();
+        let mut h = UseHold::default();
+        let g = CapsuleLook { on_self: false, range: 15.0, cooldown: 30.0 };
+        h.press(Input::Mouse(MouseButton::Right));
+        assert!(h.due(ms(t0, 0), g, 5.0));
+        assert!(!h.due(ms(t0, 850), g, 16.0), "out of range");
+        assert!(h.due(ms(t0, 900), g, 5.0), "at once back in range");
+        assert!(!h.due(ms(t0, 1300), g, 5.0), "not a catch-up throw");
+        assert!(h.due(ms(t0, 1400), g, 5.0));
     }
 
     #[test]
