@@ -1,8 +1,8 @@
 # Dying and respawning, and the character's own health bar
 
 The briefs, in this order:
-- **DR1** (bridge): branch `auto/respawn`, worktree `/home/jim/repos/Unleashed-Bridge-rs` (from `auto/shoot`).
-- **DR2** (client: health bar and being dead) , **DR3a** (client: the overlay pass), **DR3b** (client: the death screen) and **DR3c** (capture mod and cases): branch `auto/respawn`, worktree `/home/jim/repos/Factorio-Unleashed/.claude/worktrees/rs` (from `auto/throw`), `CARGO_TARGET_DIR=client/target-rs` (already filled). One commit each.
+- **DR1** (bridge): branch `auto/respawn`, worktree `Unleashed-Bridge-rs` (from `auto/shoot`).
+- **DR2** (client: health bar and being dead) , **DR3a** (client: the overlay pass), **DR3b** (client: the death screen) and **DR3c** (capture mod and cases): branch `auto/respawn`, worktree `rs` (from `auto/throw`), `CARGO_TARGET_DIR=client/target-rs` (already filled). One commit each.
 
 DR1 and the client's briefs touch different repositories.
 
@@ -31,7 +31,7 @@ DR1 and the client's briefs touch different repositories.
 10. `docs/PROTOCOL.md`: the `respawn` and `dead` rows and the paragraph after "When the client's character dies": in single-player with a client connected the game's window is skipped, the player waits as a spectator until `respawn`, the game then respawns them by its own rules; without a client they respawn by themselves; `on_player_died` isn't raised for other mods in that case, `on_player_respawned` is.
 11. Tests in `tests/test_bridge.py`, with what the fake needs in `tests/fake_factorio.lua` (spectator for `set_controller`, `ticks_to_respawn` as measured above, the corpse attributes): dying with a client: spectator, `dead` with `left` 0 and the place on the next tick and not before, no bridge-made character, however long it takes; `respawn` gives one new character by `ticks_to_respawn = 1`, a new `welcome` with its unit follows, `f3d_fallen` is cleared; two `respawn`s ask once; dying on a second surface: a client that connects then gets a welcome with that surface, and `dead` with the place; the corpse is the player's; without a client `on_pre_player_died` does nothing; a client that goes away while dead: the player respawns; multiplayer: `on_pre_player_died` does nothing and the existing respawn tests pass.
 
-Run all suites: `PYTHON=/usr/bin/python3 tools/run-tests.sh` with `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/tmp/claude-1000/s/766660735125/scratchpad/pylibs` (18 failures in `tools/mock_server/test_mock_server.py` are known).
+Run all suites: `PYTHON=/usr/bin/python3 tools/run-tests.sh` with `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH to the Python packages it needs` (18 failures in `tools/mock_server/test_mock_server.py` are known).
 
 Added after the first review: the hello's `rs` (1: the client shows a Respawn button while its character is dead), read where the hello's other fields are and documented in PROTOCOL.md's hello.
 
