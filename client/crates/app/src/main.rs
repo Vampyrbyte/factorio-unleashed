@@ -48,7 +48,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use glam::DVec2;
 use unleashed_assets::DeathWords;
-use unleashed_protocol::{Command, Target};
+use unleashed_protocol::{Command, Role, Target};
 use unleashed_render::{Lighting, PresentMode, Renderer};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -67,7 +67,7 @@ use control::{
 use death_screen::{Change, DeathScreen};
 use floor_brush::FloorVerdict;
 use game::{Game, pose_velocity};
-use hand::{Hand, Slot, count, footprint, held_slot};
+use hand::{Hand, Slot, count, footprint};
 use input_script::{Script, Step};
 use keybinds::{Control, Input, Keybinds, Mods};
 use placement::Preview;
@@ -963,6 +963,7 @@ impl App {
         }
         // Over the bar nothing in the world is hovered, previewed or acted on (the held actions wait).
         let over_ui = self.interface_hit();
+        let window_open = self.window_covers();
         // The held actions wait while the last cursor point is on the bar, also after the mouse has left the window.
         let held_over_ui = self.interface_point();
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
@@ -1085,6 +1086,12 @@ impl App {
                 // Using up the hand's last item empties the hand and stops building, as in the game
                 // (not a ghost of it). A fast transfer that put the hand's last items in does the same.
                 // Both are asked, so neither is skipped.
+                // A waiting window click gives up when no slots came in time. While the window is open the hand's item
+                // has its stack in the window (the first main slot with it), which its clicks need.
+                game.expire_hand_pending(Instant::now());
+                if window_open {
+                    game.hand.fix_stack(&game.world.main_slots);
+                }
                 let ran_out = game.hand_ran_out();
                 let given_away = game.take_hand_given_away();
                 if ran_out || given_away {
@@ -1277,9 +1284,28 @@ impl App {
         self.window_point()
     }
 
-    /// Whether the interface (the bar or the window) has the last cursor point: held actions wait then.
+    /// Whether the interface has the last cursor point: held actions wait then. The bar has its own spot; the
+    /// character window, while it is open, has the whole screen.
     fn interface_point(&self) -> bool {
-        self.bar_point().is_some() || self.window_point().is_some()
+        self.bar_point().is_some() || self.window_covers()
+    }
+
+    /// Whether the character window is open and can be seen: then it has the mouse everywhere.
+    fn window_covers(&self) -> bool {
+        self.inventory.is_open() && self.window_shown()
+    }
+
+    /// Closes the character window. A stack taken from the trash empties the hand: it can't be held outside.
+    fn close_window(&mut self) {
+        self.inventory.set_open(false);
+        let Some(game) = self.game.as_mut() else { return };
+        if game.hand.stack.is_some_and(|s| s.role == Role::Trash) {
+            let before = game.hand.clone();
+            game.hand.clear();
+            if let Some(line) = hand_line(&before, &game.hand, &game.world.main_slots) {
+                log::info!("{line}");
+            }
+        }
     }
 
     /// Whether the cursor is on the interface (the bar or the window), which takes the mouse then.
@@ -1294,12 +1320,12 @@ impl App {
             return false;
         }
         if self.inventory.is_open() && matches!(input, Input::Key(KeyCode::Escape)) {
-            self.inventory.set_open(false);
+            self.close_window();
             return true;
         }
         if self.keybinds.pressed(Control::OpenCharacter, input, mods) {
             if self.inventory.is_open() {
-                self.inventory.set_open(false);
+                self.close_window();
             } else if self.window_shown() {
                 self.inventory.set_open(true);
             }
@@ -1308,9 +1334,9 @@ impl App {
         false
     }
 
-    /// The character window's share of a mouse button or wheel input: a press over the window is the window's (its
-    /// close button closes it, anything else does nothing), and so is the release of a button it took. True when the
-    /// window took it.
+    /// The character window's share of a mouse button or wheel input. While it is open it has the mouse on the whole
+    /// screen: a press on its close button closes it, a press on a slot is a click there, and any other press does
+    /// nothing. The bar's presses are the bar's (`bar_input`), and so are their releases. True when the window took it.
     fn window_input(&mut self, input: Input, pressed: bool) -> bool {
         if !matches!(input, Input::Mouse(_) | Input::WheelUp | Input::WheelDown) {
             return false;
@@ -1318,15 +1344,83 @@ impl App {
         if !pressed {
             return self.inventory_held.release(&input);
         }
-        let Some(hit) = self.window_hit() else { return false };
-        // A wheel notch is never let go, so only a button is remembered.
-        if let Input::Mouse(_) = input {
-            self.inventory_held.press(input);
+        // The bar takes its own presses, also with the window open.
+        if self.bar_hit().is_some() {
+            return false;
         }
-        if hit == inventory::Hit::Close && input == Input::Mouse(MouseButton::Left) {
-            self.inventory.set_open(false);
+        let hit = self.window_hit();
+        let Input::Mouse(button) = input else {
+            // A wheel notch over the window does nothing there; elsewhere it still zooms.
+            return hit.is_some();
+        };
+        if hit.is_none() && !self.window_covers() {
+            return false;
+        }
+        // A press is remembered, so that its release is the window's too.
+        self.inventory_held.press(input);
+        match hit {
+            Some(inventory::Hit::Close) if button == MouseButton::Left => self.close_window(),
+            Some(inventory::Hit::Slot { role, slot }) => self.window_slot(button, (role, slot)),
+            _ => {}
         }
         true
+    }
+
+    /// A press on a slot of the character window: the click table (`inventory::click`) with the button, and Shift or
+    /// Ctrl held. A click that sends a command leaves the hand as it is until the bridge's `slots` come (or for a
+    /// second, then not at all); a click that sends nothing changes the hand at once, and ends such a wait.
+    fn window_slot(&mut self, button: MouseButton, at: (Role, u32)) {
+        let button = match button {
+            MouseButton::Left => quickbar::Button::Left,
+            MouseButton::Right => quickbar::Button::Right,
+            MouseButton::Middle => quickbar::Button::Middle,
+            _ => quickbar::Button::Other,
+        };
+        let mods = self.mods();
+        let with = match (mods.shift, mods.control, mods.alt) {
+            (false, false, false) => inventory::Modifiers::None,
+            (true, false, false) => inventory::Modifiers::Shift,
+            (false, true, false) => inventory::Modifiers::Ctrl,
+            _ => return,
+        };
+        let click = {
+            let Some(game) = self.game.as_ref() else { return };
+            let Some(gui) = game.gui_db() else { return };
+            let view = inventory::SlotsView {
+                main: &game.world.main_slots,
+                trash: &game.world.trash_slots,
+                filters: &game.world.main_filters,
+                stack_sizes: &gui.stack_sizes,
+            };
+            inventory::click(button, with, &game.hand, at, &view)
+        };
+        let Some(click) = click else { return };
+        let Some(game) = self.game.as_mut() else { return };
+        // The clicks that send a command wait while the bridge answers the last one.
+        if click.send.is_some() && game.hand_pending.is_some() {
+            return;
+        }
+        if click.send.is_none() && click.after == inventory::HandAfter::Same {
+            return;
+        }
+        log::info!("{}", inventory::click_line(at, button, with, &click));
+        let before = game.hand.clone();
+        match click.send {
+            Some(command) => {
+                let mut after = game.hand.clone();
+                inventory::apply(&mut after, &click.after);
+                game.send(command);
+                game.hand_pending = Some(hand::Pending { after, since: Instant::now() });
+            }
+            None => {
+                game.hand_pending = None;
+                inventory::apply(&mut game.hand, &click.after);
+            }
+        }
+        // As the bar's clicks do: the count a fast transfer left is forgotten once the hand's item changes.
+        if before.item != game.hand.item {
+            game.forget_hand_left();
+        }
     }
 
     /// The quickbar's hit under the cursor, while the bar is shown: the character plays and lives (not in
@@ -1544,7 +1638,7 @@ fn repair_with_hand(game: &mut Game, c: &mut Controls, now: Instant) {
     let command = match due {
         Some(target) => {
             let item = game.hand.item.clone().unwrap_or_default();
-            let slot = held_slot(&game.world.main_slots, &item);
+            let slot = game.hand_hs();
             Command::Repair { target: Some(target), item, slot }
         }
         None => Command::Repair { target: None, item: String::new(), slot: None },
@@ -1569,7 +1663,7 @@ fn throw_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, at: 
         return;
     }
     let item = game.hand.item.clone().unwrap_or_default();
-    let slot = held_slot(&game.world.main_slots, &item);
+    let slot = game.hand_hs();
     let spot = if capsule.on_self { me } else { at };
     log::info!("used {item}");
     game.send(Command::Throw { item, x: spot[0], y: spot[1], slot });
@@ -1646,7 +1740,7 @@ fn lay_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, shift:
         return;
     }
     let laying = !ghost_builds(c.build, shift);
-    let slot = held_slot(&game.world.main_slots, &floor.item);
+    let slot = hand::slot_of(&game.hand, &game.world.main_slots, &floor.item);
     // Each brush's verdicts come from the preview's own code, at the brush's centre, as the cursor there would give.
     let brushes = floor_brush::laid(c.floor_drag, floor.origin, floor.n, pressed, laying && slot.is_some(), |brush| {
         game.floor_preview(floor_brush::centre_at(brush, floor.n), me)

@@ -3,12 +3,15 @@
 //! styles, and is made again only when what it shows has changed. Clicks on its slots are not acted on yet: the
 //! window only takes the mouse over it.
 
+use std::collections::HashMap;
+
 use unleashed_assets::Layer;
 use unleashed_assets::gui::GuiDb;
-use unleashed_protocol::Role;
+use unleashed_protocol::{Command, Role, TransferKind};
 use unleashed_render::{Renderer, UiQuad};
 
 use crate::hand::{Hand, HandStack, Slot, count};
+use crate::quickbar::Button;
 use crate::ui::{Align, ICON, TextAt, Ui, WHITE};
 
 // The window's measures at interface scale 1 (px), as the game has them.
@@ -424,6 +427,274 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
     }
 }
 
+/// A click's modifier key: Shift or Ctrl, or none. Both, or Alt, make no click at all (the caller decides).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Modifiers {
+    None,
+    Shift,
+    Ctrl,
+}
+
+/// What the window's slots and filters hold, for a click: the main inventory, the trash, the main filters, and the
+/// stack size of each item.
+pub struct SlotsView<'a> {
+    pub main: &'a [Slot],
+    pub trash: &'a [Slot],
+    pub filters: &'a [(u32, String)],
+    pub stack_sizes: &'a HashMap<String, u32>,
+}
+
+/// What the hand is after a click.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandAfter {
+    /// The hand stays as it is.
+    Same,
+    /// The hand empties.
+    Empty,
+    /// The hand holds `item`, from the slot `stack` names, all or part of it.
+    Holds { item: String, stack: HandStack },
+}
+
+/// What a click does: the command it sends (None: nothing is sent) and the hand after it.
+#[derive(Debug)]
+pub struct Click {
+    pub send: Option<Command>,
+    pub after: HandAfter,
+}
+
+/// What a click reads: the slot clicked, what it holds and filters to, the hand's item and stack, and how many items
+/// the stack's own slot holds.
+struct Facts<'a> {
+    role: Role,
+    slot: u32,
+    here: Option<(&'a str, u32)>,
+    filter: Option<&'a str>,
+    held: Option<&'a str>,
+    stack: Option<HandStack>,
+    /// Whether the stack is the slot clicked.
+    own: bool,
+    in_slot: u32,
+    sizes: &'a HashMap<String, u32>,
+}
+
+/// The items a slot holding `c` of `item` can take more of, by the item's stack size (0 when it is not known).
+fn room(sizes: &HashMap<String, u32>, item: &str, c: u32) -> u32 {
+    sizes.get(item).copied().unwrap_or(0).saturating_sub(c)
+}
+
+/// Whether the slot's filter names another item than `held`, so that `held` can't go there.
+fn blocked(f: &Facts, held: &str) -> bool {
+    f.filter.is_some_and(|filter| filter != held)
+}
+
+/// The rest of the stack `s` the hand keeps after a move: `left` items of `item`, or nothing.
+fn rest(s: HandStack, item: &str, left: u32) -> HandAfter {
+    if left == 0 {
+        HandAfter::Empty
+    } else {
+        HandAfter::Holds { item: item.to_string(), stack: HandStack { n: left, ..s } }
+    }
+}
+
+/// The `move` of `n` of the stack `s` into the slot clicked (`n` 0: the whole stack).
+fn move_to(s: HandStack, f: &Facts, n: u32) -> Command {
+    Command::Move { from: s.role, fi: s.slot, to: f.role, ti: f.slot, n }
+}
+
+/// A click that sends nothing.
+fn only(after: HandAfter) -> Option<Click> {
+    Some(Click { send: None, after })
+}
+
+/// A click that sends `command`.
+fn sends(command: Command, after: HandAfter) -> Option<Click> {
+    Some(Click { send: Some(command), after })
+}
+
+/// A left click, as the table has it.
+fn left(f: &Facts) -> Option<Click> {
+    let (Some(s), Some(held)) = (f.stack, f.held) else {
+        // An empty hand (or an item the character has none of) takes the whole stack of a filled slot.
+        let (item, n) = f.here?;
+        return only(HandAfter::Holds { item: item.to_string(), stack: HandStack { role: f.role, slot: f.slot, n } });
+    };
+    if f.own {
+        return only(HandAfter::Empty);
+    }
+    let whole = s.n >= f.in_slot;
+    match f.here {
+        None if blocked(f, held) => None,
+        // An empty slot gets the stack; the whole stack goes as 0.
+        None => sends(move_to(s, f, if whole { 0 } else { s.n }), HandAfter::Empty),
+        // The same item merges as much as fits; what doesn't stays in the hand.
+        Some((item, c)) if item == held => {
+            let room = room(f.sizes, held, c);
+            if blocked(f, held) || room == 0 {
+                return None;
+            }
+            let moved = s.n.min(room);
+            sends(move_to(s, f, moved), rest(s, held, s.n - moved))
+        }
+        // Another item: a whole stack swaps with the slot's, and the hand holds the slot's stack.
+        Some((item, c)) if whole => {
+            if blocked(f, held) {
+                return None;
+            }
+            let stack = HandStack { role: s.role, slot: s.slot, n: c };
+            sends(move_to(s, f, 0), HandAfter::Holds { item: item.to_string(), stack })
+        }
+        // A part of a stack takes nothing away: the hand takes the slot's stack instead.
+        Some((item, c)) => {
+            only(HandAfter::Holds { item: item.to_string(), stack: HandStack { role: f.role, slot: f.slot, n: c } })
+        }
+    }
+}
+
+/// A right click, as the table has it.
+fn right(f: &Facts) -> Option<Click> {
+    let (Some(s), Some(held)) = (f.stack, f.held) else {
+        // An empty hand takes the bigger half of a filled slot (30 gives 15, 7 gives 4). A hand with an item the
+        // character has none of does nothing.
+        if f.held.is_some() {
+            return None;
+        }
+        let (item, c) = f.here?;
+        let n = c.div_ceil(2);
+        return only(HandAfter::Holds { item: item.to_string(), stack: HandStack { role: f.role, slot: f.slot, n } });
+    };
+    if f.own {
+        return only(rest(s, held, s.n.saturating_sub(1)));
+    }
+    match f.here {
+        None if blocked(f, held) => None,
+        None => sends(move_to(s, f, 1), rest(s, held, s.n.saturating_sub(1))),
+        Some((item, c)) if item == held && !blocked(f, held) && room(f.sizes, held, c) > 0 => {
+            sends(move_to(s, f, 1), rest(s, held, s.n.saturating_sub(1)))
+        }
+        _ => None,
+    }
+}
+
+/// A middle click, as the table has it: main slots only. A filled slot is filtered to its item, a filtered one is
+/// cleared; an empty one without a filter does nothing.
+fn middle(f: &Facts) -> Option<Click> {
+    if f.role != Role::Main {
+        return None;
+    }
+    let item = match (f.filter, f.here) {
+        (Some(_), _) => String::new(),
+        (None, Some((item, _))) => item.to_string(),
+        (None, None) => return None,
+    };
+    sends(Command::InventoryFilter { slot: f.slot, item }, HandAfter::Same)
+}
+
+/// A Shift or Ctrl click: the stack goes to the other inventory (`xfer`), and the hand stays. Nothing on an empty slot,
+/// on the stack's own slot, or (Ctrl) on the hand's item elsewhere.
+fn with_key(button: Button, with: Modifiers, f: &Facts) -> Option<Click> {
+    let kind = match (with, button) {
+        (Modifiers::Shift, Button::Left) => TransferKind::Stack,
+        (Modifiers::Shift, Button::Right) => TransferKind::Half,
+        (Modifiers::Ctrl, Button::Left) => TransferKind::All,
+        (Modifiers::Ctrl, Button::Right) => TransferKind::AllHalf,
+        _ => return None,
+    };
+    let (item, _) = f.here?;
+    if f.own || (with == Modifiers::Ctrl && f.held == Some(item)) {
+        return None;
+    }
+    sends(Command::Transfer { from: f.role, fi: f.slot, kind }, HandAfter::Same)
+}
+
+/// How many items the slot `slot` (1-based) of `slots` holds (0 when it is empty or there is no such slot).
+fn count_in(slots: &[Slot], slot: u32) -> u32 {
+    slot.checked_sub(1).and_then(|i| slots.get(i as usize)).and_then(Option::as_ref).map_or(0, |(_, n)| *n)
+}
+
+/// What a click on slot `at` of the window does, with the hand as it is (`Hand::shown_stack` is its stack): the
+/// table of the brief, row by row. None: nothing happens (the click is still the window's).
+pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view: &SlotsView) -> Option<Click> {
+    let (role, slot) = at;
+    let cells = match role {
+        Role::Main => view.main,
+        Role::Trash => view.trash,
+    };
+    let cell = cells.get((slot as usize).checked_sub(1)?)?;
+    let stack = hand.shown_stack(view.main);
+    let in_slot = match stack {
+        Some(s) => count_in(
+            match s.role {
+                Role::Main => view.main,
+                Role::Trash => view.trash,
+            },
+            s.slot,
+        ),
+        None => 0,
+    };
+    let f = Facts {
+        role,
+        slot,
+        here: cell.as_ref().map(|(item, n)| (item.as_str(), *n)),
+        filter: match role {
+            Role::Main => view.filters.iter().find(|(s, _)| *s == slot).map(|(_, item)| item.as_str()),
+            Role::Trash => None,
+        },
+        held: hand.item.as_deref(),
+        stack,
+        own: stack.is_some_and(|s| s.role == role && s.slot == slot),
+        in_slot,
+        sizes: view.stack_sizes,
+    };
+    match with {
+        Modifiers::None => match button {
+            Button::Left => left(&f),
+            Button::Right => right(&f),
+            Button::Middle => middle(&f),
+            Button::Other => None,
+        },
+        key => with_key(button, key, &f),
+    }
+}
+
+/// Makes the hand what a click left it.
+pub fn apply(hand: &mut Hand, after: &HandAfter) {
+    match after {
+        HandAfter::Same => {}
+        HandAfter::Empty => hand.clear(),
+        HandAfter::Holds { item, stack } => hand.hold(item.clone(), *stack),
+    }
+}
+
+/// The log line of a window click that does something: its slot, its button and modifier, and what it sent and what
+/// the hand is after it.
+pub fn click_line(at: (Role, u32), button: Button, with: Modifiers, click: &Click) -> String {
+    let (role, slot) = at;
+    let key = match with {
+        Modifiers::None => "",
+        Modifiers::Shift => "shift ",
+        Modifiers::Ctrl => "ctrl ",
+    };
+    let button = match button {
+        Button::Left => "left",
+        Button::Right => "right",
+        Button::Middle => "middle",
+        Button::Other => "other",
+    };
+    let sent = match &click.send {
+        None => "nothing sent",
+        Some(Command::Move { .. }) => "move sent",
+        Some(Command::Transfer { .. }) => "transfer sent",
+        Some(Command::InventoryFilter { .. }) => "filter sent",
+        Some(_) => "command sent",
+    };
+    let hand = match &click.after {
+        HandAfter::Same => "hand unchanged".to_string(),
+        HandAfter::Empty => "hand empty".to_string(),
+        HandAfter::Holds { item, stack } => format!("hand: {item} ({} of it)", stack.n),
+    };
+    format!("inventory: {key}{button} on {} {slot}, {sent}, {hand}", role.name())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +786,271 @@ mod tests {
         hand.stack = Some(HandStack { role: Role::Main, slot: 1, n: 12 });
         assert_eq!(hand_count(&hand, &main), 12, "the stack's count");
         assert_eq!(hand_count(&Hand::default(), &main), 0);
+    }
+
+    fn sizes() -> HashMap<String, u32> {
+        [("iron-plate".to_string(), 100), ("stone".to_string(), 50)].into_iter().collect()
+    }
+
+    fn item(name: &str, n: u32) -> Slot {
+        Some((name.into(), n))
+    }
+
+    /// A hand holding `n` of the main slot `slot`'s `name`, the window's stack.
+    fn hand_from(name: &str, slot: u32, n: u32) -> Hand {
+        Hand { item: Some(name.into()), stack: Some(HandStack { role: Role::Main, slot, n }), ..Hand::default() }
+    }
+
+    /// The click's send as text (the command's Debug) and its hand after, or None for no click.
+    fn run(
+        button: Button,
+        with: Modifiers,
+        hand: &Hand,
+        at: (Role, u32),
+        main: &[Slot],
+        trash: &[Slot],
+    ) -> Option<(String, HandAfter)> {
+        let filters = [(3, "stone".to_string())];
+        let sizes = sizes();
+        let view = SlotsView { main, trash, filters: &filters, stack_sizes: &sizes };
+        click(button, with, hand, at, &view).map(|c| (c.send.map_or(String::new(), |s| format!("{s:?}")), c.after))
+    }
+
+    fn main_click(button: Button, hand: &Hand, slot: u32, main: &[Slot]) -> Option<(String, HandAfter)> {
+        run(button, Modifiers::None, hand, (Role::Main, slot), main, &[])
+    }
+
+    fn holds(item: &str, slot: u32, n: u32) -> HandAfter {
+        HandAfter::Holds { item: item.into(), stack: HandStack { role: Role::Main, slot, n } }
+    }
+
+    #[test]
+    fn left_with_an_empty_hand_takes_a_filled_slot_whole_and_nothing_else() {
+        let main = [None, item("iron-plate", 30)];
+        let empty = Hand::default();
+        assert_eq!(main_click(Button::Left, &empty, 2, &main), Some((String::new(), holds("iron-plate", 2, 30))));
+        assert_eq!(main_click(Button::Left, &empty, 1, &main), None, "an empty slot: nothing");
+    }
+
+    #[test]
+    fn left_puts_a_whole_stack_in_an_empty_slot_as_move_0_and_a_part_with_its_count() {
+        let main = [item("iron-plate", 30), None];
+        let whole = hand_from("iron-plate", 1, 30);
+        let (send, after) = main_click(Button::Left, &whole, 2, &main).unwrap();
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 0 }");
+        assert_eq!(after, HandAfter::Empty);
+        let part = hand_from("iron-plate", 1, 10);
+        let (send, after) = main_click(Button::Left, &part, 2, &main).unwrap();
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 10 }");
+        assert_eq!(after, HandAfter::Empty);
+    }
+
+    #[test]
+    fn left_on_the_stack_s_own_slot_puts_all_back_and_sends_nothing() {
+        let main = [item("iron-plate", 30)];
+        assert_eq!(
+            main_click(Button::Left, &hand_from("iron-plate", 1, 12), 1, &main),
+            Some((String::new(), HandAfter::Empty))
+        );
+    }
+
+    #[test]
+    fn left_on_the_same_item_merges_what_fits_and_keeps_the_rest() {
+        let main = [item("iron-plate", 60), item("iron-plate", 70)];
+        // Room 30 in slot 2: 30 go, 30 stay in the hand from slot 1.
+        let (send, after) = main_click(Button::Left, &hand_from("iron-plate", 1, 60), 2, &main).unwrap();
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 30 }");
+        assert_eq!(after, holds("iron-plate", 1, 30));
+        // No room: nothing at all.
+        let full = [item("iron-plate", 60), item("iron-plate", 100)];
+        assert_eq!(main_click(Button::Left, &hand_from("iron-plate", 1, 60), 2, &full), None);
+    }
+
+    #[test]
+    fn left_with_a_whole_stack_swaps_and_holds_the_slot_s_stack_from_the_old_place() {
+        let main = [item("stone", 20), item("iron-plate", 40)];
+        let (send, after) = main_click(Button::Left, &hand_from("stone", 1, 20), 2, &main).unwrap();
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 0 }");
+        assert_eq!(after, holds("iron-plate", 1, 40), "the slot's stack, all of it, at the stack's old place");
+    }
+
+    #[test]
+    fn left_with_a_part_of_a_stack_sends_nothing_and_takes_the_slot_s_stack() {
+        let main = [item("stone", 20), item("iron-plate", 40)];
+        assert_eq!(
+            main_click(Button::Left, &hand_from("stone", 1, 5), 2, &main),
+            Some((String::new(), holds("iron-plate", 2, 40)))
+        );
+    }
+
+    #[test]
+    fn right_takes_the_bigger_half_of_a_filled_slot_only_with_an_empty_hand() {
+        let main = [item("stone", 7), item("iron-plate", 30)];
+        let empty = Hand::default();
+        assert_eq!(
+            main_click(Button::Right, &empty, 1, &main),
+            Some((String::new(), holds("stone", 1, 4))),
+            "7 gives 4"
+        );
+        assert_eq!(
+            main_click(Button::Right, &empty, 2, &main),
+            Some((String::new(), holds("iron-plate", 2, 15))),
+            "30 gives 15"
+        );
+        // With an item the character has none of in the hand, a right click does nothing.
+        let ghost = Hand { item: Some("copper-plate".into()), ..Hand::default() };
+        assert_eq!(main_click(Button::Right, &ghost, 2, &main), None);
+    }
+
+    #[test]
+    fn right_puts_one_into_an_empty_slot_or_a_room_for_the_same_item() {
+        let main = [item("iron-plate", 30), None];
+        let (send, after) = main_click(Button::Right, &hand_from("iron-plate", 1, 3), 2, &main).unwrap();
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 1 }");
+        assert_eq!(after, holds("iron-plate", 1, 2));
+        let stone = [item("stone", 50), item("stone", 50)];
+        assert_eq!(main_click(Button::Right, &hand_from("stone", 1, 1), 2, &stone), None, "no room (50 is the stack)");
+        let room = [item("stone", 50), item("stone", 49)];
+        assert!(main_click(Button::Right, &hand_from("stone", 1, 1), 2, &room).is_some(), "one more fits");
+    }
+
+    #[test]
+    fn right_on_the_own_slot_puts_one_back_and_empties_at_zero() {
+        let main = [item("iron-plate", 30)];
+        assert_eq!(
+            main_click(Button::Right, &hand_from("iron-plate", 1, 2), 1, &main),
+            Some((String::new(), holds("iron-plate", 1, 1)))
+        );
+        assert_eq!(
+            main_click(Button::Right, &hand_from("iron-plate", 1, 1), 1, &main),
+            Some((String::new(), HandAfter::Empty))
+        );
+    }
+
+    #[test]
+    fn right_on_another_item_does_nothing() {
+        let main = [item("stone", 7), item("iron-plate", 30)];
+        assert_eq!(main_click(Button::Right, &hand_from("iron-plate", 2, 30), 1, &main), None);
+    }
+
+    #[test]
+    fn middle_filters_a_filled_slot_to_its_item_and_clears_a_filter_on_any_slot() {
+        let main = [item("stone", 7), None, None];
+        // Slot 1 is filled and unfiltered: its item. Slot 3 has a filter (stone) and is empty: cleared.
+        assert_eq!(
+            main_click(Button::Middle, &hand_from("iron-plate", 2, 5), 1, &main),
+            Some(("InventoryFilter { slot: 1, item: \"stone\" }".into(), HandAfter::Same)),
+            "the slot's item, not the hand's"
+        );
+        assert_eq!(main_click(Button::Middle, &Hand::default(), 2, &main), None, "an empty slot: nothing");
+        assert_eq!(
+            main_click(Button::Middle, &Hand::default(), 3, &main),
+            Some(("InventoryFilter { slot: 3, item: \"\" }".into(), HandAfter::Same))
+        );
+        let trash = [item("stone", 3)];
+        assert_eq!(run(Button::Middle, Modifiers::None, &Hand::default(), (Role::Trash, 1), &[], &trash), None);
+    }
+
+    #[test]
+    fn shift_and_ctrl_send_the_transfer_and_leave_the_hand_alone() {
+        let main = [item("stone", 7), item("iron-plate", 30), None];
+        let empty = Hand::default();
+        let at = |button, with, slot| run(button, with, &empty, (Role::Main, slot), &main, &[]);
+        assert_eq!(
+            at(Button::Left, Modifiers::Shift, 1),
+            Some(("Transfer { from: Main, fi: 1, kind: Stack }".into(), HandAfter::Same))
+        );
+        assert_eq!(
+            at(Button::Right, Modifiers::Shift, 1),
+            Some(("Transfer { from: Main, fi: 1, kind: Half }".into(), HandAfter::Same))
+        );
+        assert_eq!(
+            at(Button::Left, Modifiers::Ctrl, 1),
+            Some(("Transfer { from: Main, fi: 1, kind: All }".into(), HandAfter::Same))
+        );
+        assert_eq!(
+            at(Button::Right, Modifiers::Ctrl, 1),
+            Some(("Transfer { from: Main, fi: 1, kind: AllHalf }".into(), HandAfter::Same))
+        );
+        assert_eq!(at(Button::Left, Modifiers::Shift, 3), None, "an empty slot: nothing");
+        assert_eq!(at(Button::Middle, Modifiers::Shift, 1), None, "middle with Shift: nothing");
+    }
+
+    #[test]
+    fn shift_on_the_stack_s_own_slot_and_ctrl_on_the_hand_s_item_elsewhere_do_nothing() {
+        let main = [item("iron-plate", 30), item("iron-plate", 9)];
+        let hand = hand_from("iron-plate", 1, 30);
+        assert_eq!(run(Button::Left, Modifiers::Shift, &hand, (Role::Main, 1), &main, &[]), None, "its own slot");
+        assert_eq!(run(Button::Left, Modifiers::Ctrl, &hand, (Role::Main, 2), &main, &[]), None, "the item elsewhere");
+        assert!(
+            run(Button::Left, Modifiers::Shift, &hand, (Role::Main, 2), &main, &[]).is_some(),
+            "Shift does send it"
+        );
+    }
+
+    #[test]
+    fn a_stack_goes_nowhere_on_a_slot_filtered_to_another_item() {
+        // Slot 3 is filtered to stone: iron can't go there, and neither can a part of a stack; a whole swap can't.
+        let main = [item("iron-plate", 30), None, item("stone", 4)];
+        let hand = hand_from("iron-plate", 1, 30);
+        assert_eq!(main_click(Button::Left, &hand, 3, &main), None);
+        assert_eq!(main_click(Button::Right, &hand, 3, &main), None);
+        let stone = [item("stone", 40), None, item("stone", 4)];
+        assert_eq!(
+            main_click(Button::Left, &hand_from("stone", 1, 40), 3, &stone).map(|c| c.1),
+            Some(HandAfter::Empty),
+            "stone may go"
+        );
+    }
+
+    #[test]
+    fn an_item_the_character_has_none_of_is_taken_only_by_a_left_click_on_a_filled_slot() {
+        let main = [item("stone", 7), None];
+        let ghost = Hand { item: Some("copper-plate".into()), ..Hand::default() };
+        assert_eq!(main_click(Button::Left, &ghost, 1, &main), Some((String::new(), holds("stone", 1, 7))));
+        assert_eq!(main_click(Button::Left, &ghost, 2, &main), None, "an empty slot: nothing");
+        assert_eq!(
+            main_click(Button::Middle, &ghost, 1, &main),
+            Some(("InventoryFilter { slot: 1, item: \"stone\" }".into(), HandAfter::Same))
+        );
+    }
+
+    #[test]
+    fn a_trash_slot_takes_a_stack_as_a_main_slot_does_but_is_never_filtered() {
+        let main = [item("iron-plate", 30)];
+        let trash = [None, item("stone", 9)];
+        let hand = hand_from("iron-plate", 1, 30);
+        assert_eq!(
+            run(Button::Left, Modifiers::None, &hand, (Role::Trash, 1), &main, &trash),
+            Some(("Move { from: Main, fi: 1, to: Trash, ti: 1, n: 0 }".into(), HandAfter::Empty))
+        );
+        assert_eq!(run(Button::Middle, Modifiers::None, &hand, (Role::Trash, 1), &main, &trash), None);
+    }
+
+    #[test]
+    fn apply_makes_the_hand_what_the_click_left_it() {
+        let mut hand = Hand { item: Some("stone".into()), from_slot: Some(2), ..Hand::default() };
+        apply(&mut hand, &holds("iron-plate", 4, 12));
+        assert_eq!(hand.item.as_deref(), Some("iron-plate"));
+        assert_eq!(hand.from_slot, None);
+        assert_eq!(hand.stack, Some(HandStack { role: Role::Main, slot: 4, n: 12 }));
+        apply(&mut hand, &HandAfter::Empty);
+        assert_eq!(hand, Hand::default());
+        apply(&mut hand, &HandAfter::Same);
+        assert_eq!(hand, Hand::default());
+    }
+
+    #[test]
+    fn the_log_line_names_the_slot_the_button_and_what_followed() {
+        let click = Click { send: None, after: holds("iron-plate", 2, 30) };
+        assert_eq!(
+            click_line((Role::Main, 2), Button::Left, Modifiers::None, &click),
+            "inventory: left on main 2, nothing sent, hand: iron-plate (30 of it)"
+        );
+        let shift = Click { send: None, after: HandAfter::Same };
+        assert_eq!(
+            click_line((Role::Trash, 1), Button::Left, Modifiers::Shift, &shift),
+            "inventory: shift left on trash 1, nothing sent, hand unchanged"
+        );
     }
 }

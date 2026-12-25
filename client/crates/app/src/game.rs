@@ -31,7 +31,7 @@ use crate::graphics::{
     position_variation, splitter_tiles, stack_offsets,
 };
 use crate::ground::{NearGround, blocking_ids};
-use crate::hand::{Hand, Pipette, Slot, count, held_slot};
+use crate::hand::{Hand, Pipette, Slot, count};
 use crate::health_bar;
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
@@ -198,6 +198,8 @@ pub struct Game {
     pub hovered: Option<Picked>,
     /// What the hand holds to build with (the quickbar, pipette, rotate and flip; see `hand`).
     pub hand: Hand,
+    /// A click of the character window waiting for the bridge's `slots` (see `hand::Pending`).
+    pub hand_pending: Option<crate::hand::Pending>,
     /// The hand's item and its inventory count when `hand_ran_out` last looked.
     hand_seen: Option<(String, u32)>,
     /// The number of the last fast transfer drag (see `fast_command`).
@@ -319,6 +321,7 @@ impl Game {
             playing: true,
             hovered: None,
             hand: Hand::default(),
+            hand_pending: None,
             hand_seen: None,
             fast_drag: 0,
             fast_item: None,
@@ -431,6 +434,16 @@ impl Game {
                         matches!(env.msg, ServerMsg::Guns(_)).then(|| selected_gun_name(self.world.guns.as_ref()));
                     let was_dead = self.world.dead.is_some();
                     self.world.apply(env.tick, &env.msg);
+                    // A window click's hand waits for the slots; they then settle the window's stack.
+                    if matches!(env.msg, ServerMsg::Slots { .. }) {
+                        crate::hand::slots_arrived(
+                            &mut self.hand,
+                            &mut self.hand_pending,
+                            &self.world.main_slots,
+                            &self.world.trash_slots,
+                            std::time::Instant::now(),
+                        );
+                    }
                     // The character was alive before this message and is dead after it.
                     let newly_dead = !was_dead && self.world.dead.is_some();
                     if let Some(before) = gun_before {
@@ -978,7 +991,7 @@ impl Game {
             ghost,
             super_forced,
             mirror: false,
-            slot: if ghost { None } else { held_slot(&self.world.main_slots, item) },
+            slot: if ghost { None } else { crate::hand::slot_of(&self.hand, &self.world.main_slots, item) },
             replace_exit: None,
             exit: None,
             take_belt: false,
@@ -1120,6 +1133,11 @@ impl Game {
     /// last call with the same item in the hand. The hand is then emptied (the game empties it rather
     /// than leaving a ghost of it). A hand that took an item there are none of (it builds ghosts) stays.
     pub fn hand_ran_out(&mut self) -> bool {
+        // A stack the window took is settled by its slots (`hand::settle`) instead.
+        if self.hand.stack.is_some() {
+            self.hand_seen = None;
+            return false;
+        }
         let now = self.hand.item.as_ref().map(|item| (item.clone(), count(&self.world.main_slots, item)));
         let before = std::mem::replace(&mut self.hand_seen, now.clone());
         let ran_out = ran_out(before.as_ref(), now.as_ref());
@@ -1128,6 +1146,18 @@ impl Game {
             self.hand_seen = None;
         }
         ran_out
+    }
+
+    /// The main inventory slot the hand's item is taken from in a command (the `hs`): the window stack's slot while it
+    /// holds the item, else the first slot with it. None with an empty hand.
+    pub fn hand_hs(&self) -> Option<u32> {
+        let item = self.hand.item.as_deref()?;
+        crate::hand::slot_of(&self.hand, &self.world.main_slots, item)
+    }
+
+    /// Drops a waiting window click whose `slots` did not come in time (see `hand::expire_pending`).
+    pub fn expire_hand_pending(&mut self, now: std::time::Instant) {
+        crate::hand::expire_pending(&mut self.hand_pending, now);
     }
 
     /// The `fst` answer: what the bridge says is left of the hand's stack after drag `drag` (see
@@ -1190,7 +1220,7 @@ impl Game {
                 if self.hand.item.as_deref() != Some(item) {
                     return None;
                 }
-                let slot = held_slot(&self.world.main_slots, item)?;
+                let slot = crate::hand::slot_of(&self.hand, &self.world.main_slots, item)?;
                 let in_slot = self.world.main_slots.get(slot as usize - 1).and_then(Option::as_ref).map_or(0, |s| s.1);
                 Some((item.to_string(), slot, in_slot))
             }
@@ -1213,7 +1243,7 @@ impl Game {
     /// hold is forgotten: the bridge may refuse the drop and doesn't say how many are left.
     pub fn drop_command(&mut self, at: [f64; 2]) -> Option<Command> {
         let item = self.hand.item.clone()?;
-        let slot = held_slot(&self.world.main_slots, &item)?;
+        let slot = self.hand_hs()?;
         self.forget_hand_left();
         let [x, y] = fixed_spot(at);
         Some(Command::Drop { item, x, y, slot: Some(slot) })
@@ -2781,7 +2811,7 @@ fn build_json_of(p: &Preview, hand: &Hand, mirrors: bool, slots: &[Slot], super_
         ghost: p.ghost,
         super_forced,
         mirror: hand.mirror && mirrors,
-        slot: if p.ghost { None } else { held_slot(slots, &p.item) },
+        slot: if p.ghost { None } else { crate::hand::slot_of(hand, slots, &p.item) },
         replace_exit: None,
         exit: None,
         take_belt: false,

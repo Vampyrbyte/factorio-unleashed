@@ -2,6 +2,8 @@
 //! choosing, turning and flipping it (the quickbar, pipette, rotate and flip keys), plus when a
 //! held build key builds again (`Drag`). Drawing and sending are elsewhere.
 
+use std::time::{Duration, Instant};
+
 use unleashed_assets::building::{BuildDb, BuildProto};
 use unleashed_protocol::Role;
 
@@ -103,6 +105,21 @@ impl Hand {
         Some(HandStack { role: Role::Main, slot: index as u32 + 1, n })
     }
 
+    /// Holds `item` taken from a slot of the character window: `stack` is where it came from and how much of it.
+    /// Taking it forgets the quickbar slot it came from, as any take does.
+    pub fn hold(&mut self, item: String, stack: HandStack) {
+        self.take(Some(item), None);
+        self.stack = Some(stack);
+    }
+
+    /// While the window is open, a hand without a stack takes the one the window shows (the first main slot with
+    /// its item, all of it). Nothing for an item the character has none of.
+    pub fn fix_stack(&mut self, main: &[Slot]) {
+        if self.stack.is_none() {
+            self.stack = self.shown_stack(main);
+        }
+    }
+
     /// Sets the direction (16ths), as a belt drag turns it towards the cursor.
     pub fn set_dir(&mut self, dir: u8) {
         self.dir = dir % 16;
@@ -177,6 +194,105 @@ pub fn count(slots: &[Slot], item: &str) -> u32 {
 /// The first slot (1-based) holding `item`: the stack the hand takes from (the build's `hs`).
 pub fn held_slot(slots: &[Slot], item: &str) -> Option<u32> {
     slots.iter().position(|slot| matches!(slot, Some((name, _)) if name.as_str() == item)).map(|i| i as u32 + 1)
+}
+
+/// How many of `item` the slot `slot` (1-based) of `slots` holds: 0 when it holds another item, or there is no slot.
+fn count_at(slots: &[Slot], slot: u32, item: &str) -> u32 {
+    slot.checked_sub(1)
+        .and_then(|i| slots.get(i as usize))
+        .and_then(Option::as_ref)
+        .filter(|(name, _)| name == item)
+        .map_or(0, |(_, n)| *n)
+}
+
+/// The main inventory slot (1-based) a build or drop of the item `item` takes from (the `hs` of the command). When
+/// `item` is the hand's, the window stack's slot counts, as long as that slot still holds the item; else the first
+/// slot holding `item`.
+pub fn slot_of(hand: &Hand, slots: &[Slot], item: &str) -> Option<u32> {
+    match hand.stack {
+        Some(stack)
+            if hand.item.as_deref() == Some(item)
+                && stack.role == Role::Main
+                && count_at(slots, stack.slot, item) > 0 =>
+        {
+            Some(stack.slot)
+        }
+        _ => held_slot(slots, item),
+    }
+}
+
+/// How long a click's command may wait for the bridge's `slots` before the hand stays as it was.
+pub const PENDING_WAIT: Duration = Duration::from_secs(1);
+
+/// A hand change waiting for the bridge: the hand as the click leaves it, and when its command was sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pending {
+    pub after: Hand,
+    pub since: Instant,
+}
+
+/// The finding rule: the window stack follows its item when the slots change. It stays when its own slot still holds
+/// at least `n` of the item; else the first slot of its role with the item and at least `n`; else the first with the
+/// item, with `n` cut to its count; else the same in the other role; else the hand empties.
+pub fn settle(hand: &mut Hand, main: &[Slot], trash: &[Slot]) {
+    let Some(stack) = hand.stack else { return };
+    let Some(item) = hand.item.clone() else {
+        hand.stack = None;
+        return;
+    };
+    let (own, other) = match stack.role {
+        Role::Main => (main, trash),
+        Role::Trash => (trash, main),
+    };
+    let n = stack.n;
+    let held_here = count_at(own, stack.slot, &item);
+    let found = if held_here > 0 && held_here >= n {
+        Some(stack)
+    } else {
+        let first = |slots: &[Slot], role: Role, full: bool| -> Option<HandStack> {
+            slots.iter().enumerate().find_map(|(i, slot)| match slot {
+                Some((name, c)) if name == &item && *c > 0 && (!full || *c >= n) => {
+                    Some(HandStack { role, slot: i as u32 + 1, n: if full { n } else { n.min(*c) } })
+                }
+                _ => None,
+            })
+        };
+        let roles = [(stack.role, own), (other_role(stack.role), other)];
+        roles
+            .iter()
+            .find_map(|(role, slots)| first(slots, *role, true))
+            .or_else(|| roles.iter().find_map(|(role, slots)| first(slots, *role, false)))
+    };
+    match found {
+        Some(stack) => hand.stack = Some(stack),
+        None => hand.clear(),
+    }
+}
+
+/// The other inventory role.
+fn other_role(role: Role) -> Role {
+    match role {
+        Role::Main => Role::Trash,
+        Role::Trash => Role::Main,
+    }
+}
+
+/// Applies a waiting hand when the bridge's `slots` come at `now`: the hand becomes what the click left, if it came
+/// within `PENDING_WAIT` (later, the hand stays as it was); then the finding rule.
+pub fn slots_arrived(hand: &mut Hand, pending: &mut Option<Pending>, main: &[Slot], trash: &[Slot], now: Instant) {
+    if let Some(p) = pending.take()
+        && now.saturating_duration_since(p.since) <= PENDING_WAIT
+    {
+        *hand = p.after;
+    }
+    settle(hand, main, trash);
+}
+
+/// Drops a waiting hand when no `slots` came within `PENDING_WAIT` of its command: the hand stays as it was.
+pub fn expire_pending(pending: &mut Option<Pending>, now: Instant) {
+    if pending.as_ref().is_some_and(|p| now.saturating_duration_since(p.since) > PENDING_WAIT) {
+        *pending = None;
+    }
 }
 
 /// The tiles an entity of turned size `size` covers at `pos`: [x1, y1, x2, y2].
@@ -499,5 +615,135 @@ mod tests {
         hand.stack = Some(HandStack { role: Role::Main, slot: 4, n: 1 });
         hand.clear();
         assert_eq!(hand.stack, None);
+    }
+
+    fn held(item: &str, slot: u32, n: u32) -> Hand {
+        Hand { item: Some(item.into()), stack: Some(HandStack { role: Role::Main, slot, n }), ..Hand::default() }
+    }
+
+    #[test]
+    fn the_stack_stays_while_its_slot_still_holds_its_count() {
+        let main = [slot("a", 30), slot("b", 4), slot("a", 9)];
+        let mut hand = held("a", 1, 12);
+        settle(&mut hand, &main, &[]);
+        assert_eq!(hand.stack, Some(HandStack { role: Role::Main, slot: 1, n: 12 }), "30 in the slot: 12 still held");
+        // The part held of a slot shows the same after it grows.
+        let mut hand = held("a", 3, 9);
+        settle(&mut hand, &main, &[]);
+        assert_eq!(hand.stack, Some(HandStack { role: Role::Main, slot: 3, n: 9 }));
+    }
+
+    #[test]
+    fn a_sorted_stack_follows_its_item_to_the_first_slot_with_enough() {
+        // The game re-sorted: the plates moved on, and slot 2 holds only 3 of them now.
+        let main = [slot("b", 4), slot("a", 3), slot("a", 30)];
+        let mut hand = held("a", 2, 7);
+        settle(&mut hand, &main, &[]);
+        assert_eq!(
+            hand.stack,
+            Some(HandStack { role: Role::Main, slot: 3, n: 7 }),
+            "slot 2 has only 3: the first with 7"
+        );
+        let mut hand = held("a", 1, 7);
+        settle(&mut hand, &main, &[]);
+        assert_eq!(hand.stack, Some(HandStack { role: Role::Main, slot: 3, n: 7 }), "slot 1 holds belts now");
+    }
+
+    #[test]
+    fn a_stack_too_big_for_every_slot_is_cut_to_the_first_slot_s_count() {
+        let main = [slot("a", 10), None, slot("a", 5)];
+        let mut hand = held("a", 3, 40);
+        settle(&mut hand, &main, &[]);
+        assert_eq!(hand.stack, Some(HandStack { role: Role::Main, slot: 1, n: 10 }));
+    }
+
+    #[test]
+    fn a_stack_looks_in_the_other_role_before_the_hand_empties() {
+        // The trash slot is gone, the item is in the main inventory.
+        let main = [None, slot("a", 3)];
+        let mut hand = Hand {
+            item: Some("a".into()),
+            stack: Some(HandStack { role: Role::Trash, slot: 1, n: 5 }),
+            ..Hand::default()
+        };
+        settle(&mut hand, &main, &[None]);
+        assert_eq!(hand.stack, Some(HandStack { role: Role::Main, slot: 2, n: 3 }));
+        // Nothing holds the item any more: the hand empties.
+        let mut hand = held("a", 1, 5);
+        settle(&mut hand, &[None], &[]);
+        assert_eq!(hand.item, None);
+        assert_eq!(hand.stack, None);
+    }
+
+    #[test]
+    fn settling_without_a_stack_changes_nothing() {
+        let mut hand = Hand { item: Some("a".into()), ..Hand::default() };
+        settle(&mut hand, &[slot("a", 5)], &[]);
+        assert_eq!(hand, Hand { item: Some("a".into()), ..Hand::default() });
+    }
+
+    #[test]
+    fn the_hand_s_slot_is_the_window_stack_s_while_it_holds_the_item() {
+        let main = [slot("b", 1), slot("a", 4), slot("a", 9)];
+        let hand = held("a", 3, 9);
+        assert_eq!(slot_of(&hand, &main, "a"), Some(3), "the stack's slot holds the item");
+        let gone = held("a", 1, 9);
+        assert_eq!(slot_of(&gone, &main, "a"), Some(2), "its slot holds another item: the first with the item");
+        assert_eq!(slot_of(&hand, &main, "b"), Some(1), "another item: the first slot with it");
+        let no_stack = Hand { item: Some("a".into()), ..Hand::default() };
+        assert_eq!(slot_of(&no_stack, &main, "a"), Some(2));
+    }
+
+    #[test]
+    fn holding_from_the_window_forgets_the_quickbar_slot() {
+        let mut hand = Hand { item: Some("a".into()), from_slot: Some(4), ..Hand::default() };
+        hand.hold("a".into(), HandStack { role: Role::Main, slot: 2, n: 6 });
+        assert_eq!(hand.from_slot, None);
+        assert_eq!(hand.stack, Some(HandStack { role: Role::Main, slot: 2, n: 6 }));
+    }
+
+    #[test]
+    fn fixing_the_stack_takes_the_first_main_slot_of_the_item_only_when_there_is_one() {
+        let main = [None, slot("a", 12), slot("a", 3)];
+        let mut hand = Hand { item: Some("a".into()), ..Hand::default() };
+        hand.fix_stack(&main);
+        assert_eq!(hand.stack, Some(HandStack { role: Role::Main, slot: 2, n: 12 }));
+        let mut hand = Hand { item: Some("z".into()), ..Hand::default() };
+        hand.fix_stack(&main);
+        assert_eq!(hand.stack, None, "an item the character has none of stays without a stack");
+    }
+
+    #[test]
+    fn a_waiting_hand_is_applied_by_slots_that_come_in_time() {
+        let t0 = Instant::now();
+        let mut hand = held("a", 1, 5);
+        let mut pending = Some(Pending { after: Hand::default(), since: t0 });
+        // The click left the hand empty: the slots that come in time make it so.
+        slots_arrived(&mut hand, &mut pending, &[slot("a", 5)], &[], t0 + Duration::from_millis(200));
+        assert_eq!(pending, None);
+        assert_eq!(hand, Hand::default(), "the click's hand, then the finding rule has nothing to do");
+    }
+
+    #[test]
+    fn slots_that_come_late_leave_the_waiting_hand_out_but_still_settle() {
+        let t0 = Instant::now();
+        let before = held("a", 1, 5);
+        let mut hand = before.clone();
+        let mut pending = Some(Pending { after: Hand::default(), since: t0 });
+        slots_arrived(&mut hand, &mut pending, &[slot("a", 9)], &[], t0 + Duration::from_millis(1500));
+        assert_eq!(pending, None);
+        assert_eq!(hand.stack, Some(HandStack { role: Role::Main, slot: 1, n: 5 }), "the hand stays as it was");
+    }
+
+    #[test]
+    fn a_refused_command_sends_no_slots_and_the_hand_stays_as_it_was() {
+        let t0 = Instant::now();
+        let hand = held("a", 1, 5);
+        let mut pending = Some(Pending { after: Hand::default(), since: t0 });
+        expire_pending(&mut pending, t0 + Duration::from_millis(900));
+        assert!(pending.is_some(), "not yet a second");
+        expire_pending(&mut pending, t0 + Duration::from_millis(1001));
+        assert_eq!(pending, None);
+        assert_eq!(hand, held("a", 1, 5), "nothing was applied");
     }
 }
