@@ -2065,7 +2065,8 @@ end
 -- {"t":"setup","research":true,"items":[[name, count], ...],"quickbar":[name or "", ...],
 --  "clear":R,"place":[{"name":N,"dx":DX,"dy":DY,"dir":D,"type":T,"ghost":G}, ...],"x":X,"y":Y}: gets player 1
 -- ready for a play case: every technology researched, the items in its character's main inventory, and
--- the quickbar's first slots (page 1 first) set to the names given ("" leaves a slot alone).
+-- the quickbar's first slots (page 1 first) set to the names given ("" leaves a slot alone). A setup with a
+-- "quickbar" key, even [], first clears all 100 quickbar slots and puts rows 1 and 2 on pages 1 and 2.
 -- "clear" (a number R) clears the square of R tiles either side of the tile (X,Y) to grass, and "place"
 -- builds each entity at (X+DX, Y+DY), facing D (defines.direction: 0 north, 4 east, 8 south, 12 west,
 -- default 0); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead; M true
@@ -2137,6 +2138,14 @@ local function play_setup(msg)
       missing[#missing + 1] = name
     end
   end
+  if msg.quickbar ~= nil then
+    -- A setup with a quickbar starts from an empty one: all 100 slots cleared, rows 1 and 2 on pages 1 and 2.
+    for i = 1, 100 do
+      pcall(player.set_quick_bar_slot, math.ceil(i / 10), (i - 1) % 10 + 1, nil)
+    end
+    pcall(player.set_active_quick_bar_page, 1, 1)
+    pcall(player.set_active_quick_bar_page, 2, 2)
+  end
   for i, name in ipairs(msg.quickbar or {}) do
     if name ~= "" then
       local page, slot = math.ceil(i / 10), (i - 1) % 10 + 1
@@ -2201,6 +2210,24 @@ end
 -- "force" field. "gun" is the name of the character's selected gun, left out when there is none.
 -- "stands" is {"dx","dy"}, the character's position in tiles from the tile's corner, left out without one.
 -- "character" is the character's unit number, 0 when there is none (a respawn gives a new one).
+-- "quickbar" is {"N": NAME} for each filled quickbar slot N (1 to 100: page 1's slots, then page 2's, ...), and
+-- "quickbar_pages" is the pages of rows 1 and 2 (a list). Both are read from the game, as the player has them.
+local function quickbar_state(player)
+  local items = {}
+  for i = 1, 100 do
+    local ok, slot = pcall(player.get_quick_bar_slot, math.ceil(i / 10), (i - 1) % 10 + 1)
+    -- An empty slot answers nil; one with something that isn't an item filter has no name.
+    local okn, name = pcall(function() return slot and slot.filter and slot.filter.name end)
+    if ok and okn and name then items[tostring(i)] = name end
+  end
+  local pages = {}
+  for row = 1, 2 do
+    local ok, page = pcall(player.get_active_quick_bar_page, row)
+    pages[row] = ok and page or row
+  end
+  return items, pages
+end
+
 local function state(msg)
   local player = game.get_player(1)
   if not player then
@@ -2277,9 +2304,10 @@ local function state(msg)
   local slot = guns and index and guns[index]
   if slot and slot.valid_for_read then gun = slot.name end
   local unit = character and character.unit_number or 0
+  local quickbar, quickbar_pages = quickbar_state(player)
   return {
     t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
-    character = unit,
+    character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages,
     -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.
     stands = character and { dx = round256(character.position.x - cx), dy = round256(character.position.y - cy) } or nil,
   }

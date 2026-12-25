@@ -16,18 +16,22 @@ pub struct Hand {
     pub dir: u8,
     /// Flipped (the build's `m`).
     pub mirror: bool,
+    /// The quickbar slot (1 to 100) the item was taken from by a click or a number key, so that placing it
+    /// in an empty slot moves it. None for anything else (Q, the pipette, the inventory).
+    pub from_slot: Option<u32>,
 }
 
 impl Hand {
     /// Quickbar key `key` (1-10) on page `page` (1-10) of `bar` (100 names): the slot's item, or an
     /// empty hand when the slot is empty, missing or holds the item already in the hand. A new item
-    /// starts unflipped; the direction is kept.
+    /// starts unflipped; the direction is kept. The item remembers its slot.
     pub fn quickbar(&mut self, key: u8, page: u32, bar: &[String]) {
         let index = (page.clamp(1, 10) - 1) as usize * 10 + (key.clamp(1, 10) - 1) as usize;
         match bar.get(index) {
             Some(name) if !name.is_empty() && self.item.as_deref() != Some(name.as_str()) => {
                 self.item = Some(name.clone());
                 self.mirror = false;
+                self.from_slot = Some(index as u32 + 1);
             }
             _ => self.clear(),
         }
@@ -47,13 +51,28 @@ impl Hand {
         self.item = Some(item.clone());
         self.dir = dir;
         self.mirror = mirror && db.entities.get(entity).is_some_and(|p| p.mirrors);
+        self.from_slot = None;
         Pipette::Took
+    }
+
+    /// Takes `item` (None empties the hand) from quickbar slot `from` (1 to 100), or from nowhere. A new item
+    /// starts unflipped; the same item keeps its flip, and the direction is kept.
+    pub fn take(&mut self, item: Option<String>, from: Option<u32>) {
+        if item.is_some() && self.item != item {
+            self.mirror = false;
+        }
+        if item.is_none() {
+            self.mirror = false;
+        }
+        self.item = item;
+        self.from_slot = from;
     }
 
     /// Empties the hand. The direction is kept, so the next item faces the same way.
     pub fn clear(&mut self) {
         self.item = None;
         self.mirror = false;
+        self.from_slot = None;
     }
 
     /// Sets the direction (16ths), as a belt drag turns it towards the cursor.
@@ -219,6 +238,24 @@ mod tests {
     }
 
     #[test]
+    fn an_item_remembers_its_quickbar_slot_until_it_is_taken_another_way() {
+        let bar: Vec<String> = (0..100).map(|i| if i == 12 { "belt".to_string() } else { String::new() }).collect();
+        let mut hand = Hand::default();
+        // Slot 13 is key 3 of page 2.
+        hand.quickbar(3, 2, &bar);
+        assert_eq!((hand.item.as_deref(), hand.from_slot), (Some("belt"), Some(13)));
+        hand.take(Some("belt".into()), None);
+        assert_eq!(hand.from_slot, None, "a take with no slot (Q) forgets it");
+        hand.clear();
+        hand.quickbar(3, 2, &bar);
+        hand.clear();
+        assert_eq!(hand.from_slot, None, "clearing forgets it");
+        hand.quickbar(3, 2, &bar);
+        hand.take(Some("belt".into()), Some(13));
+        assert_eq!(hand.from_slot, Some(13), "a take from a slot keeps it");
+    }
+
+    #[test]
     fn quickbar_picks_clears_and_keeps_direction() {
         let mut bar = vec![String::new(); 100];
         bar[12] = "belt-item".into();
@@ -258,7 +295,7 @@ mod tests {
     /// One flip of `item` facing `dir` from an unflipped hand: (direction, mirror) after it.
     fn after_flip(item: &str, dir: u8, vertical: bool) -> (u8, bool) {
         let db = db();
-        let mut hand = Hand { item: Some(item.into()), dir, mirror: false };
+        let mut hand = Hand { item: Some(item.into()), dir, mirror: false, from_slot: None };
         assert!(hand.flip(vertical, &db));
         (hand.dir, hand.mirror)
     }
@@ -275,7 +312,7 @@ mod tests {
         assert_eq!(after_flip("chem-item", 12, false), (4, true));
         // Mirror toggles at every flip.
         let db = db();
-        let mut hand = Hand { item: Some("chem-item".into()), dir: 4, mirror: false };
+        let mut hand = Hand { item: Some("chem-item".into()), dir: 4, mirror: false, from_slot: None };
         hand.flip(false, &db);
         assert!(hand.mirror);
         hand.flip(true, &db);
@@ -309,12 +346,12 @@ mod tests {
     #[test]
     fn flip_needs_an_item_and_an_item_that_builds_nothing_changes_nothing() {
         let db = db();
-        let mut hand = Hand { item: None, dir: 4, mirror: false };
+        let mut hand = Hand { item: None, dir: 4, mirror: false, from_slot: None };
         assert!(!hand.flip(true, &db), "an empty hand doesn't flip");
-        assert_eq!(hand, Hand { item: None, dir: 4, mirror: false });
-        let mut hand = Hand { item: Some("iron-plate".into()), dir: 4, mirror: false };
+        assert_eq!(hand, Hand { item: None, dir: 4, mirror: false, from_slot: None });
+        let mut hand = Hand { item: Some("iron-plate".into()), dir: 4, mirror: false, from_slot: None };
         assert!(hand.flip(true, &db), "any item in the hand counts");
-        assert_eq!(hand, Hand { item: Some("iron-plate".into()), dir: 4, mirror: false });
+        assert_eq!(hand, Hand { item: Some("iron-plate".into()), dir: 4, mirror: false, from_slot: None });
     }
 
     #[test]
@@ -327,13 +364,13 @@ mod tests {
         assert!(!hand.mirror);
 
         // None in the inventory: refused, the hand as it was.
-        let mut hand = Hand { item: Some("x".into()), dir: 2, mirror: true };
+        let mut hand = Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None };
         assert_eq!(hand.pipette("belt", 8, false, &db, &[]), Pipette::NoneHeld("belt-a".into()));
-        assert_eq!(hand, Hand { item: Some("x".into()), dir: 2, mirror: true });
+        assert_eq!(hand, Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None });
 
-        let mut hand = Hand { item: Some("x".into()), dir: 2, mirror: true };
+        let mut hand = Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None };
         assert_eq!(hand.pipette("tree", 8, false, &db, &[]), Pipette::NothingBuildsIt);
-        assert_eq!(hand, Hand { item: Some("x".into()), dir: 2, mirror: true });
+        assert_eq!(hand, Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None });
     }
 
     #[test]
@@ -388,7 +425,7 @@ mod tests {
     #[test]
     fn a_held_pump_keeps_its_fitted_facing() {
         let pump = BuildProto { kind: "offshore-pump".into(), ..proto(4, false, false) };
-        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false };
+        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false, from_slot: None };
         hand.keep_fitted(&pump, 0);
         assert_eq!(hand.dir, 0);
     }
@@ -396,14 +433,14 @@ mod tests {
     #[test]
     fn a_pump_that_did_not_turn_keeps_its_facing() {
         let pump = BuildProto { kind: "offshore-pump".into(), ..proto(4, false, false) };
-        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false };
+        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false, from_slot: None };
         hand.keep_fitted(&pump, 4);
         assert_eq!(hand.dir, 4);
     }
 
     #[test]
     fn other_entities_do_not_keep_a_fitted_facing() {
-        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false };
+        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false, from_slot: None };
         hand.keep_fitted(&proto(4, false, false), 0);
         assert_eq!(hand.dir, 4);
     }

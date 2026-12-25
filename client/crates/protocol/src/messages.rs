@@ -626,9 +626,12 @@ pub enum ServerMsg {
         speed: f32,
         orientation: f32,
     },
-    /// `qb`: the quickbar: the active page (1-10) and its 100 slots' item names ("" empty).
+    /// `qb`: the quickbar: the active page (1-10) and its 100 slots' item names ("" empty). `pages` is each
+    /// row's page (1-10, the top row first, four rows); a row the bridge doesn't give is the page after the one
+    /// above, from `p` for the top row.
     Quickbar {
         page: u32,
+        pages: Vec<u32>,
         items: Vec<String>,
     },
     /// `slots`: the main inventory's slots in order (None empty), when the message has `main`.
@@ -750,10 +753,19 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                 },
             },
             "cinfo" => ServerMsg::CharInfo(serde_json::from_value(v)?),
-            "qb" => ServerMsg::Quickbar {
-                page: v.get("p").and_then(Value::as_u64).map_or(1, |p| p as u32),
-                items: array(&v, "l").iter().map(|item| item.as_str().unwrap_or_default().to_string()).collect(),
-            },
+            "qb" => {
+                let page = v.get("p").and_then(Value::as_u64).map_or(1, |p| p as u32);
+                let listed: Vec<u32> = array(&v, "pg").iter().filter_map(Value::as_u64).map(|p| p as u32).collect();
+                // A row the bridge doesn't give is the page after the one above (from `p` for the top row).
+                let pages = (0..4u32)
+                    .map(|row| listed.get(row as usize).copied().unwrap_or((page.clamp(1, 10) - 1 + row) % 10 + 1))
+                    .collect();
+                ServerMsg::Quickbar {
+                    page,
+                    pages,
+                    items: array(&v, "l").iter().map(|item| item.as_str().unwrap_or_default().to_string()).collect(),
+                }
+            }
             "slots" => ServerMsg::Slots { main: main_slots(&v) },
             "mv" => {
                 let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(1) as u32;
@@ -1575,11 +1587,35 @@ mod tests {
     #[test]
     fn qb_gives_the_page_and_its_item_names() {
         let env = parse_line(r#"{"t":"qb","p":2,"sel":0,"held":"","l":["iron-chest","",5]}"#).unwrap();
-        let ServerMsg::Quickbar { page, items } = env.msg else { panic!("not qb") };
+        let ServerMsg::Quickbar { page, pages, items } = env.msg else { panic!("not qb") };
         assert_eq!(page, 2);
+        assert_eq!(pages, [2, 3, 4, 5], "no pg: each row is the page after the one above");
         assert_eq!(items, ["iron-chest", "", ""]);
         let env = parse_line(r#"{"t":"qb","l":[]}"#).unwrap();
         assert!(matches!(env.msg, ServerMsg::Quickbar { page: 1, .. }));
+    }
+
+    #[test]
+    fn an_older_bridge_s_rows_are_the_pages_after_each_other_from_the_top_row() {
+        // Page 1 without pg: rows 1 and 2 are pages 1 and 2, not 1 and 1.
+        let env = parse_line(r#"{"t":"qb","p":1,"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!(pages, [1, 2, 3, 4]);
+        // Page 10 wraps to 1 after it.
+        let env = parse_line(r#"{"t":"qb","p":10,"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!(pages, [10, 1, 2, 3]);
+        // A short pg keeps its rows and fills the rest from the top row's page.
+        let env = parse_line(r#"{"t":"qb","p":4,"pg":[7],"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!(pages, [7, 5, 6, 7]);
+    }
+
+    #[test]
+    fn qb_gives_every_rows_page_when_it_has_them() {
+        let env = parse_line(r#"{"t":"qb","p":1,"pg":[1,2,3,4],"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { page, pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!((page, pages), (1, vec![1, 2, 3, 4]));
     }
 
     #[test]

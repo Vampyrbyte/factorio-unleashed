@@ -5,7 +5,8 @@
 //!
 //! The file is JSON: `{"steps": [...]}`, where each step is one of `{"wait_ms": N}`,
 //! `{"press": NAME}`, `{"release": NAME}`, `{"tap": NAME}`, `{"mouse": [X, Y]}` (world tiles),
-//! `{"mouse_stays": true}`, `{"shift": BOOL}`, `{"shot": "NAME.png"}` and `{"exit": true}`.
+//! `{"mouse_stays": true}`, `{"shift": BOOL}`, `{"quickbar": N}` (the mouse over slot N, 1 to 10, of the quickbar's
+//! top row), `{"click": BUTTON}` (BUTTON is `left`, `right` or `middle`), `{"shot": "NAME.png"}` and `{"exit": true}`.
 //!
 //! `shot` writes the frame drawn next, as `NAME.png` in the script's folder. NAME is a plain file name ending
 //! in `.png` (no folders), or the script is refused when it is read. The file is written in the background and
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use winit::event::MouseButton;
 
 use crate::keybinds::Control;
 
@@ -36,6 +38,14 @@ pub enum Step {
     MouseStays,
     /// Holds Shift (or lets it go) for the script's own input.
     Shift(bool),
+    /// Puts the mouse over slot N (1 to 10) of the quickbar's top row, as a player's would be, until a `Mouse`.
+    Quickbar(u32),
+    /// Presses a mouse button and lets it go on the next frame, as a `Tap` does for a control.
+    Click(MouseButton),
+    /// Presses a mouse button. Handed out for a `Click`.
+    MouseDown(MouseButton),
+    /// Lets a mouse button go. Handed out for a `Click`, on the frame after its `MouseDown`.
+    MouseUp(MouseButton),
     /// Writes the frame drawn next to the script, as this plain `.png` file name.
     Shot(String),
     /// Ends the client.
@@ -52,9 +62,23 @@ impl fmt::Display for Step {
             Step::Mouse([x, y]) => write!(f, "mouse {x},{y}"),
             Step::MouseStays => write!(f, "mouse stays"),
             Step::Shift(on) => write!(f, "shift {}", if *on { "on" } else { "off" }),
+            Step::Quickbar(slot) => write!(f, "quickbar {slot}"),
+            Step::Click(b) => write!(f, "click {}", button_name(*b)),
+            Step::MouseDown(b) => write!(f, "press {} mouse button", button_name(*b)),
+            Step::MouseUp(b) => write!(f, "release {} mouse button", button_name(*b)),
             Step::Shot(name) => write!(f, "shot {name}"),
             Step::Exit => write!(f, "exit"),
         }
+    }
+}
+
+/// A mouse button's name in a script (`left`, `right` or `middle`).
+fn button_name(b: MouseButton) -> &'static str {
+    match b {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+        MouseButton::Middle => "middle",
+        _ => "other",
     }
 }
 
@@ -65,8 +89,8 @@ pub struct Script {
     next: usize,
     /// The time a wait ends, once a wait is reached.
     wait_until: Option<Instant>,
-    /// The control a tap has pressed, to be let go on the next call.
-    pending_release: Option<Control>,
+    /// The step that lets go of a tap or click, handed out on the next call.
+    pending_release: Option<Step>,
 }
 
 impl Script {
@@ -85,11 +109,12 @@ impl Script {
 
     /// The steps to apply at `now`: each step from the next one up to (not including) a wait whose
     /// deadline hasn't come. A wait's deadline is set when the wait is reached. A `Tap(c)` is returned
-    /// as `Press(c)`, and `Release(c)` is returned first on the following call. Empty once all are done.
+    /// as `Press(c)`, and `Release(c)` is returned first on the following call; a `Click(b)` is likewise
+    /// `MouseDown(b)`, then `MouseUp(b)`. Empty once all are done.
     pub fn due(&mut self, now: Instant) -> Vec<Step> {
         let mut out = Vec::new();
-        if let Some(c) = self.pending_release.take() {
-            out.push(Step::Release(c));
+        if let Some(step) = self.pending_release.take() {
+            out.push(step);
         }
         if let Some(until) = self.wait_until {
             if now < until {
@@ -106,7 +131,12 @@ impl Script {
                 }
                 Step::Tap(c) => {
                     out.push(Step::Press(c));
-                    self.pending_release = Some(c);
+                    self.pending_release = Some(Step::Release(c));
+                    break;
+                }
+                Step::Click(b) => {
+                    out.push(Step::MouseDown(b));
+                    self.pending_release = Some(Step::MouseUp(b));
                     break;
                 }
                 ref other => out.push(other.clone()),
@@ -115,7 +145,7 @@ impl Script {
         out
     }
 
-    /// Whether every step has been handed out, with any wait and tap release finished.
+    /// Whether every step has been handed out, with any wait and tap or click release finished.
     pub fn done(&self) -> bool {
         self.next >= self.steps.len() && self.pending_release.is_none() && self.wait_until.is_none()
     }
@@ -152,6 +182,19 @@ fn parse_step(v: &Value) -> Result<Step> {
             Step::MouseStays
         }
         "shift" => Step::Shift(value.as_bool().context("shift needs true or false")?),
+        "quickbar" => {
+            let slot = value.as_u64().filter(|n| (1..=10).contains(n)).context("quickbar needs a slot from 1 to 10")?;
+            Step::Quickbar(slot as u32)
+        }
+        "click" => {
+            let name = value.as_str().context("click needs left, right or middle")?;
+            Step::Click(match name {
+                "left" => MouseButton::Left,
+                "right" => MouseButton::Right,
+                "middle" => MouseButton::Middle,
+                _ => bail!("click needs left, right or middle, not {name:?}"),
+            })
+        }
         "shot" => Step::Shot(png_name(value)?),
         "exit" => {
             if value.as_bool() != Some(true) {
@@ -276,6 +319,48 @@ mod tests {
         assert!(!script.done(), "the release is still to come");
         assert_eq!(script.due(t0), vec![Step::Release(Control::Build), Step::Exit]);
         assert!(script.done());
+    }
+
+    #[test]
+    fn a_click_is_a_button_down_then_up_on_the_next_call() {
+        let mut script = Script::parse(r#"{"steps": [{"click": "right"}, {"exit": true}]}"#).unwrap();
+        let t0 = Instant::now();
+        assert_eq!(script.due(t0), vec![Step::MouseDown(MouseButton::Right)]);
+        assert!(!script.done(), "the release is still to come");
+        assert_eq!(script.due(t0), vec![Step::MouseUp(MouseButton::Right), Step::Exit]);
+        assert!(script.done());
+    }
+
+    #[test]
+    fn a_quickbar_step_is_a_slot_from_1_to_10_and_a_click_a_known_button() {
+        let script =
+            Script::parse(r#"{"steps": [{"quickbar": 1}, {"quickbar": 10}, {"click": "left"}, {"click": "middle"}]}"#)
+                .unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                Step::Quickbar(1),
+                Step::Quickbar(10),
+                Step::Click(MouseButton::Left),
+                Step::Click(MouseButton::Middle),
+            ]
+        );
+        for bad in [r#"{"quickbar": 0}"#, r#"{"quickbar": 11}"#, r#"{"quickbar": "2"}"#, r#"{"quickbar": 1.5}"#] {
+            let text = format!(r#"{{"steps": [{bad}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} should be refused");
+        }
+        for bad in [r#"{"click": "back"}"#, r#"{"click": 1}"#] {
+            let text = format!(r#"{{"steps": [{bad}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn the_new_steps_read_as_the_log_names_them() {
+        assert_eq!(Step::Quickbar(3).to_string(), "quickbar 3");
+        assert_eq!(Step::Click(MouseButton::Left).to_string(), "click left");
+        assert_eq!(Step::MouseDown(MouseButton::Middle).to_string(), "press middle mouse button");
+        assert_eq!(Step::MouseUp(MouseButton::Right).to_string(), "release right mouse button");
     }
 
     #[test]
