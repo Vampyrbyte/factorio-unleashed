@@ -1179,6 +1179,7 @@ impl Game {
             FastLeft::Keep(n) => {
                 if let Some(item) = self.hand.item.clone() {
                     self.hand.left_by_drag(&item, n);
+                    self.hand.forget_counts();
                     self.hand_left = Some((item, n));
                 }
                 self.cancel_hand_wait();

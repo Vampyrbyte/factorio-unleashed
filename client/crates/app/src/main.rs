@@ -1454,6 +1454,8 @@ impl App {
                 let mut after = game.hand.clone();
                 inventory::apply(&mut after, &click.after);
                 game.send(command);
+                // What a fast transfer left is out of date once the window moves some of it.
+                game.forget_hand_left();
                 game.hand_pending = Some(hand::Pending { after, since: Instant::now() });
             }
             None => {

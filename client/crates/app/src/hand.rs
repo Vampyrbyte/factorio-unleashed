@@ -151,6 +151,14 @@ impl Hand {
         }
     }
 
+    /// Forgets the counts the stack remembers, so that the next `slots` takes them anew and counts no use: after a
+    /// fast transfer's answer, whose items the slots may still show.
+    pub fn forget_counts(&mut self) {
+        if let Some(stack) = self.stack.as_mut() {
+            (stack.held, stack.total) = (0, 0);
+        }
+    }
+
     /// Takes the counts the stack's slot and its item's total have now, as the stack's `held` and `total`. Called
     /// wherever the hand's stack is set from the inventory as it is: a click's take, and a client's own move (so that
     /// its falls are not counted as use).
@@ -924,6 +932,7 @@ mod tests {
             for (left, in_slot) in [(15, 40), (10, 35)] {
                 if !slots_first {
                     hand.left_by_drag("a", left);
+                    hand.forget_counts();
                 }
                 settle(&mut hand, &[slot("a", in_slot)], &[]);
                 hand.left_by_drag("a", left);
@@ -933,6 +942,19 @@ mod tests {
             settle(&mut hand, &[slot("a", 34)], &[]);
             assert_eq!(hand.stack.map(|s| s.n), Some(9));
         }
+    }
+
+    #[test]
+    fn a_drag_that_uses_most_of_the_held_part_stays_at_its_own_slot() {
+        // 25 of slot 2's 50 are held, slot 1 has 30 more. A chest takes 15: the answer comes before the slots.
+        let mut hand = seen("a", 2, 25, 50, 80);
+        hand.left_by_drag("a", 10);
+        hand.forget_counts();
+        settle(&mut hand, &[slot("a", 30), slot("a", 35)], &[]);
+        assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 2, 10)), "no jump to slot 1");
+        // The counts were taken anew: one built afterwards is counted.
+        settle(&mut hand, &[slot("a", 30), slot("a", 34)], &[]);
+        assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 2, 9)));
     }
 
     #[test]
