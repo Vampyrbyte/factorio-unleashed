@@ -4,6 +4,7 @@
 pub mod building;
 pub mod collision;
 pub mod cursor;
+pub mod death;
 pub mod effects;
 pub mod fluid;
 pub mod graphics;
@@ -27,6 +28,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 pub use collision::CollisionDb;
+pub use death::{DeathWords, death_fonts, death_words};
 pub use effects::{AmmoLook, EffectSpawn, ExplosionLook, GunLook, ProjectileLook, ShellSpawn, TrailSmoke};
 pub use graphics::{
     BeltShape, BeltUnder, EntityGraphics, InserterArm, Layer, LayerAnim, LayerKind, RenderLayer, Selector, SpriteRect,

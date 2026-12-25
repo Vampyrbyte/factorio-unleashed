@@ -8,6 +8,7 @@ mod belt_sim;
 mod belts;
 mod camera;
 mod control;
+mod death_screen;
 mod effects;
 mod floor_brush;
 mod game;
@@ -43,6 +44,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use glam::DVec2;
+use unleashed_assets::DeathWords;
 use unleashed_protocol::Command;
 use unleashed_render::{Lighting, PresentMode, Renderer};
 use winit::application::ApplicationHandler;
@@ -59,6 +61,7 @@ use control::{
     BuildMode, Controls, EachEntity, FastDrag, RepairHold, build_due, fast_mode, ghost_builds, mines_now, starts_use,
     turn_ghost,
 };
+use death_screen::{Change, DeathScreen};
 use floor_brush::FloorVerdict;
 use game::{Game, pose_velocity};
 use hand::{Hand, Slot, count, footprint, held_slot};
@@ -343,6 +346,8 @@ struct App {
     script_exit: bool,
     /// The controlled character was dead when the last frame was drawn (for the `died` and `respawned` logs).
     was_dead: bool,
+    /// The death screen: the picture over the frame while the character is dead, and the Respawn button.
+    death: DeathScreen,
     /// The file names the `shot` steps asked for since the last frame: the frame drawn next is written under each.
     script_shot: Vec<String>,
     /// The folder of the script, where `shot` files go.
@@ -374,6 +379,7 @@ impl App {
             script_shift: false,
             script_exit: false,
             was_dead: false,
+            death: DeathScreen::new(DeathWords::default(), None),
             script_shot: Vec::new(),
             script_dir,
             script_writes: Vec::new(),
@@ -465,6 +471,7 @@ impl App {
             }
             None => log::info!("keybinds: the defaults (no config.ini found)"),
         }
+        self.death = death_screen::load(install.as_ref());
         if !self.opts.offline {
             let graphics = install.map(graphics::Graphics::new);
             let mut game = Game::connect(self.opts.bridge_port, !self.opts.json, graphics)?;
@@ -625,9 +632,15 @@ impl App {
     /// Acts on a key, mouse button or wheel turn as the user's keybinds say.
     fn input(&mut self, input: Input, pressed: bool) {
         let mods = self.mods();
-        // While dead a press does nothing (the Respawn button is the way back); letting go still works.
-        if pressed && self.game.as_ref().is_some_and(|g| g.world.dead.is_some()) {
-            return;
+        // While dead, only the Respawn button works (the plain left button, whatever the keybinds); other
+        // presses do nothing. Letting go still works.
+        if self.game.as_ref().is_some_and(|g| g.world.dead.is_some()) {
+            if matches!(input, Input::Mouse(MouseButton::Left)) && !self.opts.spectate {
+                self.death_button(pressed);
+            }
+            if pressed {
+                return;
+            }
         }
         let spectate = self.opts.spectate;
         let kb = &self.keybinds;
@@ -744,6 +757,20 @@ impl App {
                 // Following, zoom about the player (the centre), as the game does.
                 let anchor = if self.follow { DVec2::new(w as f64, h as f64) * 0.5 } else { self.cursor };
                 self.camera.zoom_at(steps, anchor);
+            }
+        }
+    }
+
+    /// The left button went down or up while the character is dead: the Respawn button asks for the respawn
+    /// when let go on it (see `DeathScreen::button`).
+    fn death_button(&mut self, pressed: bool) {
+        let (Some(renderer), Some(window)) = (self.renderer.as_ref(), self.window.as_ref()) else { return };
+        let dead = self.game.as_ref().and_then(|g| g.world.dead);
+        let cursor = (self.cursor.x, self.cursor.y);
+        if self.death.button(pressed, renderer.size(), window.scale_factor(), cursor, dead) {
+            log::info!("respawn asked");
+            if let Some(game) = self.game.as_ref() {
+                game.send(Command::Respawn);
             }
         }
     }
@@ -892,15 +919,17 @@ impl App {
         let mut shown = true;
         let mut applied = None;
         let mut ticks = 0.0;
+        let mut dead = None;
         if let Some(game) = self.game.as_mut() {
             ticks = game.animation_ticks(now);
             if let Some(p) = game.update(renderer) {
                 self.camera.jump_to(p);
             }
             applied = game.oldest_applied.take();
+            dead = game.world.dead;
             // Dying lets go of the controls, closes the map and empties the hand, once.
-            let dead = game.world.dead.is_some();
-            if dead && !self.was_dead {
+            let is_dead = game.world.dead.is_some();
+            if is_dead && !self.was_dead {
                 log::info!("died");
                 self.controls.release_all();
                 self.controls.map = false;
@@ -909,12 +938,12 @@ impl App {
                 // The held controls are all let go, so the camera's keys are none: as `sync_pan` gives.
                 self.camera.keys = PanKeys::default();
             }
-            if !dead && self.was_dead && game.world.player.is_some() {
+            if !is_dead && self.was_dead && game.world.player.is_some() {
                 log::info!("respawned");
             }
-            self.was_dead = dead;
+            self.was_dead = is_dead;
             let pose = game.player_pose(ticks);
-            if game.playing && game.connected() && !dead {
+            if game.playing && game.connected() && !is_dead {
                 let at = self.camera.screen_to_world(self.cursor, viewport);
                 game.hovered = if self.cursor_inside { game.pick(at.into()) } else { None };
                 let me = pose.map_or(at, |p| DVec2::from(p.pos));
@@ -1007,6 +1036,15 @@ impl App {
         }
         self.last_view = Some((self.camera.centre, view.centre, zoom));
         renderer.set_lighting(lighting);
+        // The death screen: while the character is dead, the picture over the frame (not in --spectate).
+        if shown && !self.opts.spectate {
+            let cursor = (self.cursor.x, self.cursor.y);
+            match self.death.frame((w, h), window.scale_factor(), cursor, dead) {
+                Change::Set(overlay) => renderer.set_overlay(Some(&overlay)),
+                Change::Clear => renderer.set_overlay(None),
+                Change::Keep => {}
+            }
+        }
         // A `shot` step takes the frame drawn now: read back here, and written in the background (joined before
         // the client quits). Nothing is drawn of a frame that isn't shown, so the shot is blank too.
         // Several shots with no wait between them take this one frame, each written under its own name.
