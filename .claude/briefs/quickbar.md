@@ -113,11 +113,21 @@ impl Renderer {
    `add_ui_picture` (so a stretched part never blends with its neighbour). A corner on screen is `corner * scale * interface scale` pixels (`scale` is 0.5
    for most). Letters are rasterised with `ab_glyph` at their final pixel size and added one by one. Positions are whole pixels.
 3. `app/src/quickbar.rs`, pure and tested without a GPU: `Layout::new(window: (u32, u32), scale: f64, rows: u32)`, its rectangles, and
-   `hit(point) -> Option<Hit>` with `Hit::Slot { row: u32, col: u32 }` (0 and 1 based), `Hit::Page { row: u32 }`, `Hit::Bar`;
-   `slot_index(pages, row, col) -> usize` is `(pages[row] - 1) * 10 + col`. The scale is the window's scale factor.
+   `hit(point) -> Option<Hit>` with `Hit::Slot { row: u32, col: u32 }` (both 0 based), `Hit::Page { row: u32 }`, `Hit::Bar`;
+   `slot_index(pages, row, col) -> usize` is `(pages[row] - 1) * 10 + col` (0 based). The scale is the window's scale factor.
 4. The bar is drawn from the world's quickbar, pages and slots, with hover, hand and counts as above; the item in the hand beside the mouse only
    while the mouse is over the bar. Only while following one's own character or in the map view: not with `--spectate`, not offscreen, not dead.
    The death screen stays as it is.
+
+### QB3a, second round (from the first picture beside the game's, 331c4f6)
+
+Positions, icons, faint items, colours and the selected look match. To fix, each seen in the picture:
+1. Text is too small. A font's `size` is its em size; `ab_glyph`'s `PxScale` is the height from ascent to descent. Scale by
+   `(ascent - descent) / units_per_em` of the face. The death screen keeps its own sizes.
+2. Pieces with `draw_type` `outer` are drawn inside the rectangle: the glow shows as a ring in a hovered slot, and the dark and light lines round the two inner
+   panels are missing. An outer piece's inner edge is the rectangle, moved by `shift * scale * interface scale` on each side; its corners and sides lie outside
+   that, and its middle isn't drawn.
+3. To confirm in the next picture: the count beside the mouse with the item in the hand (the mouse was too low to show it).
 
 ## QB3b: clicks (`protocol`, `app`)
 
