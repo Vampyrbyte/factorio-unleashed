@@ -41,8 +41,8 @@ pub struct Piece {
     pub tint: [f32; 4],
     /// Drawn outside the rectangle (`draw_type` `outer`).
     pub outer: bool,
-    /// The four `*_outer_border_shift` values, in top, right, bottom and left order. They are sheet pixels:
-    /// multiply by `scale` on screen, and add to that edge's coordinate (a plus is down or right).
+    /// The four `*_outer_border_shift` values, in top, right, bottom and left order. They are screen
+    /// pixels at interface scale 1, whatever `scale` is, added to that edge's coordinate (a plus is down or right).
     pub shift: [f32; 4],
 }
 

@@ -149,11 +149,25 @@ impl Ui {
     }
 
     /// A look over the rectangle `at` (window pixels: x, y, width, height) at interface scale `scale`: its
-    /// shadow, then its base, then its glow.
+    /// shadow, then its base. Its glow is [`Ui::glow`], drawn after the neighbours it falls on.
     pub fn look(&mut self, out: &mut Vec<UiQuad>, look: &Look, at: [f64; 4], scale: f64) {
-        for piece in [&look.shadow, &look.base, &look.glow].into_iter().flatten() {
+        for piece in [&look.shadow, &look.base].into_iter().flatten() {
             self.piece(out, piece, at, scale);
         }
+    }
+
+    /// The glow of a look over the rectangle `at`, if it has one.
+    pub fn glow(&mut self, out: &mut Vec<UiQuad>, look: &Look, at: [f64; 4], scale: f64) {
+        if let Some(piece) = &look.glow {
+            self.piece(out, piece, at, scale);
+        }
+    }
+
+    /// Asks for a look's pictures before it is first drawn, so that it shows at once when it is.
+    pub fn prepare(&mut self, look: &Look) {
+        let (mut unused, at) = (Vec::new(), [0.0, 0.0, 100.0, 100.0]);
+        self.look(&mut unused, look, at, 1.0);
+        self.glow(&mut unused, look, at, 1.0);
     }
 
     /// One piece over `at`: each part that has its picture is a quad. An outer piece is drawn round the rectangle
@@ -293,10 +307,11 @@ fn raster_glyph(face: &FontVec, px: f32, ch: char) -> Option<(Vec<u8>, f32, f32,
     Some((rgba, x0, y0, w, h))
 }
 
-/// A rectangle grown or shrunk by a piece's outer shifts (top, right, bottom and left, in sheet pixels, times `k`
-/// on screen; a plus is down or right).
-fn outer(at: [f64; 4], shift: [f32; 4], k: f64) -> [f64; 4] {
-    let [top, right, bottom, left] = shift.map(|s| f64::from(s) * k);
+/// A rectangle grown or shrunk by a piece's outer shifts (top, right, bottom and left, in pixels at
+/// interface scale 1; a plus is down or right). Measured: a slot's glow, shifted by 4, starts right at the slot's
+/// visible edge, 2 pixels further in than sheet pixels at the picture's scale of 0.5 would put it.
+fn outer(at: [f64; 4], shift: [f32; 4], scale: f64) -> [f64; 4] {
+    let [top, right, bottom, left] = shift.map(|s| f64::from(s) * scale);
     [at[0] + left, at[1] + top, at[2] + right - left, at[3] + bottom - top]
 }
 
@@ -319,7 +334,7 @@ fn split(start: u32, edge: u32, total: u32, middle: Option<(u32, u32)>) -> [(u32
 /// rectangle `at` moved by its shifts on each side, and no middle.
 fn outer_parts(p: &Piece, at: [f64; 4], scale: f64) -> Vec<([u32; 4], [f64; 4])> {
     let k = f64::from(p.scale) * scale;
-    let inner = outer(at, p.shift, k);
+    let inner = outer(at, p.shift, scale);
     let edge = f64::from(p.corner) * k;
     let frame = [inner[0] - edge, inner[1] - edge, inner[2] + 2.0 * edge, inner[3] + 2.0 * edge];
     nine_parts(p, frame, k, true)
@@ -419,19 +434,19 @@ mod tests {
 
     #[test]
     fn an_outer_piece_is_moved_by_its_shifts() {
-        // Top 4, right -4, bottom -4, left 4 sheet pixels at 1 screen pixel each: the shadow is inset by 4 on each side.
+        // Top 4, right -4, bottom -4, left 4 at interface scale 1: the shadow is inset by 4 on each side.
         let shifted = outer([10.0, 20.0, 100.0, 40.0], [4.0, -4.0, -4.0, 4.0], 1.0);
         assert_eq!(shifted, [14.0, 24.0, 92.0, 32.0]);
     }
 
     #[test]
     fn an_outer_piece_is_drawn_round_its_moved_rectangle_with_no_middle() {
-        // Corners of 8 sheet pixels (4 on screen) and the shifts of the test above, at half their size on screen
-        // (the piece's scale 0.5): the rectangle (10, 20, 100 x 40) moves in to (12, 22, 96 x 36).
+        // Corners of 8 sheet pixels (4 on screen) and the shifts of the test above, which don't take the piece's
+        // scale of 0.5: the rectangle (10, 20, 100 x 40) moves in to (14, 24, 92 x 32).
         let p = Piece { outer: true, shift: [4.0, -4.0, -4.0, 4.0], ..piece(312, 744, 8, None, None) };
         let parts = outer_parts(&p, [10.0, 20.0, 100.0, 40.0], 1.0);
         assert_eq!(parts.len(), 8, "four corners and four sides, no middle");
-        let inner = [12.0, 22.0, 96.0, 36.0];
+        let inner = [14.0, 24.0, 92.0, 32.0];
         for (_, r) in &parts {
             let outside = r[0] + r[2] <= inner[0]
                 || r[0] >= inner[0] + inner[2]
@@ -439,8 +454,8 @@ mod tests {
                 || r[1] >= inner[1] + inner[3];
             assert!(outside, "{r:?} lies over the moved rectangle");
         }
-        assert!(parts.iter().any(|(_, r)| *r == [8.0, 18.0, 4.0, 4.0]), "the top left corner, outside");
-        assert!(parts.iter().any(|(_, r)| *r == [12.0, 18.0, 96.0, 4.0]), "the top side spans the moved rectangle");
+        assert!(parts.iter().any(|(_, r)| *r == [10.0, 20.0, 4.0, 4.0]), "the top left corner, outside");
+        assert!(parts.iter().any(|(_, r)| *r == [14.0, 20.0, 92.0, 4.0]), "the top side spans the moved rectangle");
     }
 
     #[test]

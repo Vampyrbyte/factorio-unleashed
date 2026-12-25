@@ -20,9 +20,9 @@ measured colours: 45,44,45 with the lighter edge). On it `quick_bar_inner_panel`
 (56, 8, 404 x 40 rows). Slots `slot_button`, page buttons `quick_bar_page_button`, counts `count-font`, page numbers `default-bold`, black, centred.
 
 **How it looks:** a slot's icon is 32x32 in the middle, its count white at the bottom right with a dark outline. An item you
-have none of is drawn at 0.45 opacity (measured), without a count. Every slot with the hand's item has the `selected` look and no count.
+have none of is drawn at 0.45 opacity (measured), without a count. Every slot with the hand's item has the `selected` look, with its count as before (the hand's items included; seen with 7 belts and 21 machines).
 A hovered slot or page button is orange with a glow (`hovered_graphical_set`). The item in the hand hangs beside the mouse with its count: the icon's top left is
-at the mouse, 32x32. A count ends 2 pixels from the icon's right and its baseline is 3 above its bottom.
+at the mouse, 32x32. A count ends at the icon's right and its baseline is 2 above its bottom (measured against the game's digits). A hovered slot's glow is drawn over its neighbours.
 
 **What a click does** (hand, then slot):
 
@@ -125,7 +125,7 @@ Positions, icons, faint items, colours and the selected look match. To fix, each
 1. Text is too small. A font's `size` is its em size; `ab_glyph`'s `PxScale` is the height from ascent to descent. Scale by
    `(ascent - descent) / units_per_em` of the face. The death screen keeps its own sizes.
 2. Pieces with `draw_type` `outer` are drawn inside the rectangle: the glow shows as a ring in a hovered slot, and the dark and light lines round the two inner
-   panels are missing. An outer piece's inner edge is the rectangle, moved by `shift * scale * interface scale` on each side; its corners and sides lie outside
+   panels are missing. An outer piece's inner edge is the rectangle, moved by `shift * interface scale` on each side (measured: not times the picture's own `scale`); its corners and sides lie outside
    that, and its middle isn't drawn.
 3. To confirm in the next picture: the count beside the mouse with the item in the hand (the mouse was too low to show it).
 

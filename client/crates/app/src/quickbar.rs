@@ -235,12 +235,21 @@ fn draw(
     }
     let page_style = gui.buttons.get("quick_bar_page_button");
     let slot_style = gui.buttons.get("slot_button");
+    for style in [page_style, slot_style].into_iter().flatten() {
+        ui.prepare(&style.hovered);
+        ui.prepare(&style.selected);
+    }
+    // The hovered button's look and rectangle: its glow falls on its neighbours, so it is drawn after them.
+    let mut glow = None;
     for row in 0..layout.rows() {
         if let Some(style) = page_style {
             let hovered = key.hit == Some(Hit::Page { row });
             let look = if hovered { &style.hovered } else { &style.normal };
             let rect = layout.page(row);
             ui.look(out, look, rect, s);
+            if hovered {
+                glow = Some((look, rect));
+            }
             if let Some(font) = gui.fonts.get(&style.font) {
                 let page = view.pages.get(row as usize).copied().unwrap_or(1);
                 let at = TextAt {
@@ -267,6 +276,9 @@ fn draw(
                     &style.normal
                 };
                 ui.look(out, look, rect, s);
+                if hovered {
+                    glow = Some((look, rect));
+                }
             }
             if name.is_empty() {
                 continue;
@@ -276,10 +288,13 @@ fn draw(
             let icon_at = [rect[0] + 4.0 * s, rect[1] + 4.0 * s];
             let alpha = if count == 0 { FAINT } else { 1.0 };
             ui.icon(out, layers, icon_at, s, alpha);
-            if count > 0 && !in_hand {
+            if count > 0 {
                 count_text(ui, renderer, gui, out, icon_at, s, count);
             }
         }
+    }
+    if let Some((look, rect)) = glow {
+        ui.glow(out, look, rect, s);
     }
     if let (Some(_), Some(hand), Some(at)) = (key.hit, view.hand, key.cursor)
         && let Some(layers) = gui.icons.get(hand)
@@ -293,7 +308,7 @@ fn draw(
 }
 
 /// An item's count at the bottom right of its icon at `icon_at` (the 32 pixel box at interface scale `s`): its
-/// right edge 2 pixels inside the icon's, its baseline 3 pixels above the icon's bottom.
+/// right edge at the icon's, its baseline 2 pixels above the icon's bottom (measured).
 fn count_text(
     ui: &mut Ui,
     renderer: &mut Renderer,
@@ -304,12 +319,7 @@ fn count_text(
     count: u32,
 ) {
     let Some(font) = gui.fonts.get("count-font") else { return };
-    let at = TextAt {
-        x: icon_at[0] + (ICON - 2.0) * s,
-        y: icon_at[1] + (ICON - 3.0) * s,
-        align: Align::Right,
-        middle: false,
-    };
+    let at = TextAt { x: icon_at[0] + ICON * s, y: icon_at[1] + (ICON - 2.0) * s, align: Align::Right, middle: false };
     let outline = if font.border { s as f32 } else { 0.0 };
     ui.text(renderer, out, font, font.size * s as f32, &count.to_string(), at, WHITE, outline);
 }
