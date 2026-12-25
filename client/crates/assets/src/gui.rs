@@ -1,0 +1,597 @@
+//! The interface's pictures and fonts, read from the dump at run time: the `gui-style` buttons and frames
+//! (the quickbar is drawn with them), the `font` prototypes, and the items' icons. A style is its parent's
+//! fields with its own over them. Nothing here is copied from the game's files: the pictures are cut out
+//! of the install's sheets when they are drawn.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use serde_json::{Map, Value};
+
+use crate::Install;
+use crate::building::colour;
+use crate::death::font_from_info;
+use crate::graphics::{Layer, LayerKind, SpriteRect, num};
+
+/// An icon's pixels per tile at scale 1: an icon of `icon_size` pixels is scaled to this many.
+const ICON_PIXELS: f32 = 32.0;
+
+/// One part of a picture stretched over a rectangle: which pixels of the sheet, and how they are laid.
+/// Three forms, from the layer's fields: a corner piece (`position` and `corner_size`: a three by three
+/// picture whose middle is `centre`, or one pixel), a square (`position`, `size` and `border`: the edges
+/// are `corner` pixels wide), or a centre only (`center`: one stretched piece, `corner` 0).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Piece {
+    /// The sheet's file, `__core__/...`.
+    pub file: Arc<str>,
+    /// The top left of the piece in the sheet, in pixels.
+    pub x: u32,
+    pub y: u32,
+    /// The width of the edges and corners, in sheet pixels (0 for a centre only).
+    pub corner: u32,
+    /// The middle part's rectangle in the sheet (`x`, `y`, `w`, `h`), when the layer gives one.
+    pub centre: Option<[u32; 4]>,
+    /// The square's size in sheet pixels, for a square piece (None otherwise).
+    pub size: Option<[u32; 2]>,
+    /// Sheet pixels to screen pixels at interface scale 1 (`scale`, else the sheet's `default_sprite_scale`).
+    pub scale: f32,
+    /// The tint, RGBA 0-1 straight alpha (white when none).
+    pub tint: [f32; 4],
+    /// Drawn outside the rectangle (`draw_type` `outer`).
+    pub outer: bool,
+    /// The four `*_outer_border_shift` values, in top, right, bottom and left order. They are sheet pixels:
+    /// multiply by `scale` on screen, and add to that edge's coordinate (a plus is down or right).
+    pub shift: [f32; 4],
+}
+
+/// A look of a widget: its pictures for the base, the shadow and the glow (each may be missing).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Look {
+    pub base: Option<Piece>,
+    pub shadow: Option<Piece>,
+    pub glow: Option<Piece>,
+}
+
+/// A button style: its size in pixels, its font's prototype name and its look in each state.
+#[derive(Debug, Clone, Default)]
+pub struct ButtonStyle {
+    pub size: [f32; 2],
+    /// The font prototype's name (`font`); empty when the style gives none.
+    pub font: String,
+    pub normal: Look,
+    pub hovered: Look,
+    pub clicked: Look,
+    pub disabled: Look,
+    pub selected: Look,
+}
+
+/// A frame style: its padding (top, right, bottom and left, in pixels) and its look.
+#[derive(Debug, Clone, Default)]
+pub struct FrameStyle {
+    pub padding: [f32; 4],
+    pub look: Look,
+}
+
+/// A font prototype: the font file's name in the game's `info.json`, its size, and whether it has a border.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontStyle {
+    pub from: String,
+    pub size: f32,
+    pub border: bool,
+}
+
+/// Everything the interface draws with, by name.
+#[derive(Debug, Clone, Default)]
+pub struct GuiDb {
+    /// `button_style` entries of `gui-style.default` that can be read, by name.
+    pub buttons: HashMap<String, ButtonStyle>,
+    /// `frame_style` entries of `gui-style.default` that can be read, by name.
+    pub frames: HashMap<String, FrameStyle>,
+    /// `font` prototypes, by name.
+    pub fonts: HashMap<String, FontStyle>,
+    /// Items' icons (every prototype with a `stack_size` that has `icons` or `icon`), by name. Each layer is
+    /// one icon, drawn so that its whole is one tile at scale 1 (32 pixels).
+    pub icons: HashMap<String, Vec<Layer>>,
+}
+
+/// The sheet defaults of `gui-style.default`: the file a piece takes when it names none, and the scale
+/// it takes when it gives none.
+struct Sheet {
+    tileset: Option<String>,
+    scale: f32,
+}
+
+/// A piece from a layer (see [`Piece`]). None when the layer has no form it knows, or no file.
+fn piece(v: &Value, sheet: &Sheet) -> Option<Piece> {
+    let file: Arc<str> = v.get("filename").and_then(Value::as_str).or(sheet.tileset.as_deref())?.into();
+    let position = uint_pair(v.get("position"));
+    let (x, y, corner, centre, size) = if let (Some(p), Some(c)) = (position, num(v, "corner_size")) {
+        (p[0], p[1], c.max(0.0) as u32, rect(v.get("center")), None)
+    } else if let (Some(p), Some(s)) = (position, v.get("size").and_then(dims)) {
+        (p[0], p[1], num(v, "border").unwrap_or(0.0).max(0.0) as u32, None, Some(s))
+    } else if position.is_none()
+        && let Some(r) = rect(v.get("center"))
+    {
+        (r[0], r[1], 0, Some(r), None)
+    } else {
+        return None;
+    };
+    let edge = |key: &str| num(v, key).unwrap_or(0.0) as f32;
+    Some(Piece {
+        file,
+        x,
+        y,
+        corner,
+        centre,
+        size,
+        scale: num(v, "scale").map_or(sheet.scale, |s| s as f32),
+        tint: v.get("tint").and_then(colour).unwrap_or([1.0; 4]),
+        outer: v.get("draw_type").and_then(Value::as_str) == Some("outer"),
+        shift: [
+            edge("top_outer_border_shift"),
+            edge("right_outer_border_shift"),
+            edge("bottom_outer_border_shift"),
+            edge("left_outer_border_shift"),
+        ],
+    })
+}
+
+/// A look: `base`, `shadow` and `glow` when the value has any of them, else the value itself as `base`.
+fn look(v: Option<&Value>, sheet: &Sheet) -> Look {
+    let Some(v) = v else { return Look::default() };
+    let part = |key: &str| v.get(key).and_then(|p| piece(p, sheet));
+    if ["base", "shadow", "glow"].iter().any(|key| v.get(*key).is_some()) {
+        Look { base: part("base"), shadow: part("shadow"), glow: part("glow") }
+    } else {
+        Look { base: piece(v, sheet), ..Look::default() }
+    }
+}
+
+/// The two numbers of an `[x, y]` array, as sheet pixels (negative values are 0).
+fn uint_pair(v: Option<&Value>) -> Option<[u32; 2]> {
+    let a = v?.as_array()?;
+    match a.as_slice() {
+        [x, y] => Some([x.as_f64()?.max(0.0) as u32, y.as_f64()?.max(0.0) as u32]),
+        _ => None,
+    }
+}
+
+/// A `center` rectangle: its `position` and `size`, as `[x, y, w, h]`.
+fn rect(v: Option<&Value>) -> Option<[u32; 4]> {
+    let v = v?;
+    let p = uint_pair(v.get("position"))?;
+    let s = uint_pair(v.get("size"))?;
+    Some([p[0], p[1], s[0], s[1]])
+}
+
+/// A square's `size`: one number, or two (`[w, h]`).
+fn dims(v: &Value) -> Option<[u32; 2]> {
+    match v {
+        Value::Number(n) => {
+            let s = n.as_f64()?.max(0.0) as u32;
+            Some([s, s])
+        }
+        _ => uint_pair(Some(v)),
+    }
+}
+
+/// A style's size in pixels: `size` (one number or two), else `width` or `minimal_width` and `height` or
+/// `minimal_height`, else 0. None when `size` is not a number or two numbers.
+fn size_of(m: &Map<String, Value>) -> Option<[f32; 2]> {
+    let number = |a: &str, b: &str| m.get(a).or_else(|| m.get(b)).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    match m.get("size") {
+        Some(Value::Number(n)) => {
+            let s = n.as_f64()? as f32;
+            Some([s, s])
+        }
+        Some(Value::Array(a)) => match a.as_slice() {
+            [w, h] => Some([w.as_f64()? as f32, h.as_f64()? as f32]),
+            _ => None,
+        },
+        Some(_) => None,
+        None => Some([number("width", "minimal_width"), number("height", "minimal_height")]),
+    }
+}
+
+/// A style's padding, top, right, bottom and left: `padding` (one number, or four in that order), then
+/// `top_padding`, `right_padding`, `bottom_padding` and `left_padding` over it. None when one is not a number.
+fn padding_of(m: &Map<String, Value>) -> Option<[f32; 4]> {
+    let mut padding = [0.0; 4];
+    match m.get("padding") {
+        None => {}
+        Some(Value::Number(n)) => padding = [n.as_f64()? as f32; 4],
+        Some(Value::Array(a)) if a.len() == 4 => {
+            for (slot, v) in padding.iter_mut().zip(a) {
+                *slot = v.as_f64()? as f32;
+            }
+        }
+        Some(_) => return None,
+    }
+    for (slot, key) in padding.iter_mut().zip(["top_padding", "right_padding", "bottom_padding", "left_padding"]) {
+        if let Some(v) = m.get(key) {
+            *slot = v.as_f64()? as f32;
+        }
+    }
+    Some(padding)
+}
+
+/// A style with its parent chain merged in: the root's fields, each overridden by the fields of the styles
+/// below it. A missing parent ends the chain; a loop is cut where it closes.
+fn merged(styles: &Map<String, Value>, name: &str) -> Map<String, Value> {
+    let mut chain: Vec<&Map<String, Value>> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut current = name;
+    while seen.insert(current) {
+        let Some(obj) = styles.get(current).and_then(Value::as_object) else { break };
+        chain.push(obj);
+        let Some(parent) = obj.get("parent").and_then(Value::as_str) else { break };
+        current = parent;
+    }
+    let mut out = Map::new();
+    for obj in chain.iter().rev() {
+        for (key, value) in obj.iter() {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    out
+}
+
+impl ButtonStyle {
+    /// A merged `button_style`. None when a field it reads has the wrong type.
+    fn from_merged(m: &Map<String, Value>, sheet: &Sheet) -> Option<Self> {
+        let font = match m.get("font") {
+            None => String::new(),
+            Some(v) => v.as_str()?.to_string(),
+        };
+        Some(Self {
+            size: size_of(m)?,
+            font,
+            normal: look(m.get("default_graphical_set"), sheet),
+            hovered: look(m.get("hovered_graphical_set"), sheet),
+            clicked: look(m.get("clicked_graphical_set"), sheet),
+            disabled: look(m.get("disabled_graphical_set"), sheet),
+            selected: look(m.get("selected_graphical_set"), sheet),
+        })
+    }
+}
+
+impl FrameStyle {
+    /// A merged `frame_style`. None when a padding is not a number.
+    fn from_merged(m: &Map<String, Value>, sheet: &Sheet) -> Option<Self> {
+        Some(Self { padding: padding_of(m)?, look: look(m.get("graphical_set"), sheet) })
+    }
+}
+
+impl FontStyle {
+    /// A `font` prototype. None without a `from`.
+    fn from_prototype(proto: &Value) -> Option<Self> {
+        Some(Self {
+            from: proto.get("from")?.as_str()?.to_string(),
+            size: num(proto, "size").unwrap_or(0.0) as f32,
+            border: proto.get("border").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+}
+
+/// An icon's layer from one `IconData`-like value (`icon`, `icon_size`, `scale`, `shift`, `tint`), with the
+/// prototype's `icon_size` when it has none. None without an `icon` file.
+fn icon_layer(e: &Value, proto_size: Option<f64>) -> Option<Layer> {
+    let file = e.get("icon")?.as_str()?;
+    let size = num(e, "icon_size").or(proto_size).unwrap_or(64.0).max(1.0) as u32;
+    let shift = e.get("shift").and_then(Value::as_array).and_then(|a| match a.as_slice() {
+        [x, y] => Some([x.as_f64()? as f32 / ICON_PIXELS, y.as_f64()? as f32 / ICON_PIXELS]),
+        _ => None,
+    });
+    Some(Layer {
+        rect: SpriteRect { file: file.into(), x: 0, y: 0, w: size, h: size },
+        scale: num(e, "scale").map_or(ICON_PIXELS / size as f32, |s| s as f32),
+        shift: shift.unwrap_or([0.0, 0.0]),
+        kind: LayerKind::Normal,
+        tint: e.get("tint").and_then(colour).unwrap_or([1.0; 4]),
+        additive: false,
+        runtime_tint: false,
+        leaves: false,
+        render_layer: None,
+        anim: None,
+        mirrored: false,
+    })
+}
+
+/// The layers of an item's icon: one per `icons` entry, else its `icon`. None when neither gives a layer
+/// (`pictures` are not used).
+fn icon_layers(proto: &Value) -> Option<Vec<Layer>> {
+    let proto_size = num(proto, "icon_size");
+    if let Some(icons) = proto.get("icons").and_then(Value::as_array) {
+        let layers: Vec<Layer> = icons.iter().filter_map(|e| icon_layer(e, proto_size)).collect();
+        return (!layers.is_empty()).then_some(layers);
+    }
+    icon_layer(proto, proto_size).map(|layer| vec![layer])
+}
+
+impl GuiDb {
+    /// The interface's styles, fonts and icons from the dump. Styles or icons that can't be read are left out,
+    /// and each kind is logged once.
+    pub fn from_dump(dump: &Value) -> Self {
+        let mut db = Self::default();
+        let styles = dump.get("gui-style").and_then(|g| g.get("default")).and_then(Value::as_object);
+        let sheet = Sheet {
+            tileset: styles.and_then(|s| s.get("default_tileset")).and_then(Value::as_str).map(String::from),
+            scale: styles.and_then(|s| s.get("default_sprite_scale")).and_then(Value::as_f64).unwrap_or(1.0) as f32,
+        };
+        let empty = Map::new();
+        let all = styles.unwrap_or(&empty);
+        let mut left_out: Vec<String> = Vec::new();
+        for (name, v) in all.iter() {
+            let kind = v.get("type").and_then(Value::as_str);
+            if !matches!(kind, Some("button_style" | "frame_style")) {
+                continue;
+            }
+            let m = merged(all, name);
+            if kind == Some("button_style") {
+                match ButtonStyle::from_merged(&m, &sheet) {
+                    Some(b) => {
+                        db.buttons.insert(name.clone(), b);
+                    }
+                    None => left_out.push(name.clone()),
+                }
+            } else {
+                match FrameStyle::from_merged(&m, &sheet) {
+                    Some(f) => {
+                        db.frames.insert(name.clone(), f);
+                    }
+                    None => left_out.push(name.clone()),
+                }
+            }
+        }
+        if !left_out.is_empty() {
+            left_out.sort();
+            log::warn!("gui: {} styles left out: {}", left_out.len(), left_out.join(", "));
+        }
+        for (name, proto) in dump.get("font").and_then(Value::as_object).into_iter().flatten() {
+            if let Some(f) = FontStyle::from_prototype(proto) {
+                db.fonts.insert(name.clone(), f);
+            }
+        }
+        let mut no_icon = 0;
+        for protos in dump.as_object().into_iter().flat_map(|types| types.values()) {
+            for (name, proto) in protos.as_object().into_iter().flatten() {
+                if proto.get("stack_size").is_none() {
+                    continue;
+                }
+                match icon_layers(proto) {
+                    Some(layers) => {
+                        db.icons.insert(name.clone(), layers);
+                    }
+                    None => no_icon += 1,
+                }
+            }
+        }
+        if no_icon > 0 {
+            log::warn!("gui: {no_icon} items left out: no readable icon");
+        }
+        db
+    }
+}
+
+/// The file of the font `from` (its name in the game's `info.json`), in the install. An `Err` when the file
+/// or the font is missing.
+pub fn font_file(install: &Install, from: &str) -> Result<PathBuf> {
+    let path = install.resolve("__core__/locale/en/info.json")?;
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    install.resolve(&font_from_info(&text, from)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn sheet() -> Sheet {
+        Sheet { tileset: Some("__core__/gui.png".into()), scale: 0.5 }
+    }
+
+    fn near(a: [f32; 4], b: [f32; 4]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+    }
+
+    fn styles(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn a_corner_piece_has_a_position_and_a_corner_size() {
+        let p = piece(&json!({"position": [312, 744], "corner_size": 8}), &sheet()).unwrap();
+        assert_eq!(&*p.file, "__core__/gui.png");
+        assert_eq!((p.x, p.y, p.corner), (312, 744, 8));
+        assert_eq!((p.centre, p.size), (None, None));
+        assert_eq!(p.scale, 0.5, "the sheet's scale");
+        assert_eq!(p.tint, [1.0; 4]);
+        assert!(!p.outer);
+        assert_eq!(p.shift, [0.0; 4]);
+    }
+
+    #[test]
+    fn a_square_piece_has_a_size_and_its_border_as_the_corner() {
+        let v = json!({
+            "border": 4, "position": [0, 736], "size": 80, "draw_type": "outer",
+            "top_outer_border_shift": 4, "bottom_outer_border_shift": -4, "scale": 1, "filename": "other.png"
+        });
+        let p = piece(&v, &sheet()).unwrap();
+        assert_eq!((p.x, p.y, p.corner), (0, 736, 4));
+        assert_eq!(p.size, Some([80, 80]));
+        assert_eq!(&*p.file, "other.png", "its own file over the sheet's");
+        assert_eq!(p.scale, 1.0, "its own scale over the sheet's");
+        assert!(p.outer);
+        assert_eq!(p.shift, [4.0, 0.0, -4.0, 0.0], "top, right, bottom, left");
+    }
+
+    #[test]
+    fn a_centre_only_layer_is_one_stretched_piece() {
+        let p = piece(&json!({"center": {"position": [42, 8], "size": [1, 1]}}), &sheet()).unwrap();
+        assert_eq!((p.x, p.y, p.corner), (42, 8, 0));
+        assert_eq!(p.centre, Some([42, 8, 1, 1]));
+        assert_eq!(p.size, None);
+    }
+
+    #[test]
+    fn a_layer_of_no_known_form_is_none() {
+        assert!(piece(&json!({"filename": "a.png"}), &sheet()).is_none(), "no position, size or center");
+        assert!(piece(&json!({"position": [1, 2]}), &sheet()).is_none(), "a position alone");
+        let no_file = Sheet { tileset: None, scale: 0.5 };
+        assert!(piece(&json!({"position": [1, 2], "corner_size": 2}), &no_file).is_none(), "no file at all");
+    }
+
+    #[test]
+    fn a_tint_is_read_in_either_scale() {
+        let p = piece(&json!({"position": [0, 0], "corner_size": 1, "tint": [15, 7, 3, 100]}), &sheet()).unwrap();
+        assert!(near(p.tint, [15.0 / 255.0, 7.0 / 255.0, 3.0 / 255.0, 100.0 / 255.0]));
+    }
+
+    #[test]
+    fn a_look_is_its_three_parts_or_a_layer_given_as_base() {
+        let parts = look(
+            Some(
+                &json!({"base": {"position": [0, 0], "corner_size": 1}, "glow": {"center": {"position": [1, 1], "size": [1, 1]}}}),
+            ),
+            &sheet(),
+        );
+        assert!(parts.base.is_some() && parts.glow.is_some() && parts.shadow.is_none());
+        let direct = look(Some(&json!({"position": [0, 0], "corner_size": 1})), &sheet());
+        assert_eq!(direct.base, piece(&json!({"position": [0, 0], "corner_size": 1}), &sheet()));
+        assert_eq!(look(None, &sheet()).base, None);
+    }
+
+    #[test]
+    fn a_style_takes_its_parents_fields_and_its_own_over_them() {
+        let s = styles(json!({
+            "a": {"type": "button_style", "size": 40, "font": "x"},
+            "b": {"parent": "a", "size": 20},
+            "c": {"parent": "b", "font": "y"}
+        }));
+        let m = merged(&s, "c");
+        assert_eq!(m.get("size"), Some(&json!(20)), "the middle parent's size");
+        assert_eq!(m.get("font"), Some(&json!("y")), "its own font");
+        assert_eq!(m.get("type"), Some(&json!("button_style")), "the root's type");
+    }
+
+    #[test]
+    fn a_loop_or_a_missing_parent_ends_the_chain() {
+        let s = styles(json!({
+            "l1": {"parent": "l2", "size": 1},
+            "l2": {"parent": "l1", "font": "f"},
+            "g": {"parent": "ghost", "size": 8}
+        }));
+        let looped = merged(&s, "l1");
+        assert_eq!(looped.get("size"), Some(&json!(1)));
+        assert_eq!(looped.get("font"), Some(&json!("f")));
+        assert_eq!(merged(&s, "g").get("size"), Some(&json!(8)), "what there is");
+        assert!(merged(&s, "nothing").is_empty());
+    }
+
+    #[test]
+    fn a_button_takes_its_size_or_its_width_and_height() {
+        let sized = styles(json!({"size": 40}));
+        assert_eq!(size_of(&sized), Some([40.0, 40.0]));
+        let pair = styles(json!({"size": [30, 20]}));
+        assert_eq!(size_of(&pair), Some([30.0, 20.0]));
+        let minimal = styles(json!({"minimal_width": 468, "height": 12}));
+        assert_eq!(size_of(&minimal), Some([468.0, 12.0]));
+        assert_eq!(size_of(&styles(json!({}))), Some([0.0, 0.0]));
+        assert_eq!(size_of(&styles(json!({"size": "big"}))), None, "not a size: left out");
+    }
+
+    #[test]
+    fn a_frame_pads_all_round_then_each_side_over_it() {
+        assert_eq!(padding_of(&styles(json!({"padding": 2, "top_padding": 4}))), Some([4.0, 2.0, 2.0, 2.0]));
+        assert_eq!(padding_of(&styles(json!({"padding": [1, 2, 3, 4]}))), Some([1.0, 2.0, 3.0, 4.0]));
+        assert_eq!(padding_of(&styles(json!({}))), Some([0.0; 4]));
+        assert_eq!(padding_of(&styles(json!({"padding": "x"}))), None);
+    }
+
+    #[test]
+    fn icons_take_their_size_scale_shift_and_tint() {
+        let proto = json!({"stack_size": 50, "icon_size": 64, "icons": [
+            {"icon": "a.png", "icon_size": 32, "tint": [1, 0, 0, 1], "shift": [16, -8]},
+            {"icon": "b.png", "scale": 0.25}
+        ]});
+        let layers = icon_layers(&proto).unwrap();
+        assert_eq!(layers.len(), 2);
+        assert_eq!((layers[0].rect.w, layers[0].rect.h), (32, 32));
+        assert_eq!(layers[0].scale, 1.0, "32 over its 32 pixels");
+        assert_eq!(layers[0].shift, [0.5, -0.25]);
+        assert!(near(layers[0].tint, [1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(&*layers[1].rect.file, "b.png");
+        assert_eq!(layers[1].rect.w, 64, "the prototype's size");
+        assert_eq!(layers[1].scale, 0.25);
+        assert_eq!(layers[1].shift, [0.0, 0.0]);
+        assert!(near(layers[1].tint, [1.0; 4]));
+    }
+
+    #[test]
+    fn a_plain_icon_is_one_tile_and_pictures_are_not_used() {
+        let plain = json!({"stack_size": 1, "icon": "c.png"});
+        let layers = icon_layers(&plain).unwrap();
+        assert_eq!(layers[0].rect.w, 64);
+        assert_eq!(layers[0].scale, 0.5);
+        assert_eq!(layers[0].size_tiles(), [1.0, 1.0]);
+        assert!(icon_layers(&json!({"stack_size": 1, "pictures": [{"filename": "p.png"}]})).is_none());
+        assert!(icon_layers(&json!({"stack_size": 1, "icons": [{"tint": [1, 1, 1]}]})).is_none());
+    }
+
+    #[test]
+    fn the_db_reads_styles_fonts_and_icons_and_leaves_out_what_it_cannot() {
+        let dump = json!({
+            "gui-style": {"default": {
+                "default_tileset": "t.png",
+                "default_sprite_scale": 0.5,
+                "b": {"type": "button_style", "size": 40, "font": "default-bold", "default_graphical_set": {
+                    "base": {"border": 4, "position": [0, 0], "size": 80}}},
+                "bad": {"type": "button_style", "size": "x"},
+                "f": {"type": "frame_style", "parent": "missing", "padding": 3}
+            }},
+            "font": {"default-bold": {"type": "font", "from": "default-bold", "size": 14}},
+            "item": {"iron": {"stack_size": 100, "icon": "i.png"}, "nothing": {"stack_size": 1}}
+        });
+        let db = GuiDb::from_dump(&dump);
+        assert_eq!(db.buttons.len(), 1, "the unreadable one is left out");
+        let b = &db.buttons["b"];
+        assert_eq!((b.size, b.font.as_str()), ([40.0, 40.0], "default-bold"));
+        let base = b.normal.base.as_ref().unwrap();
+        assert_eq!((base.size, base.corner, &*base.file), (Some([80, 80]), 4, "t.png"));
+        assert_eq!(db.frames["f"].padding, [3.0; 4]);
+        assert_eq!(db.fonts["default-bold"], FontStyle { from: "default-bold".into(), size: 14.0, border: false });
+        assert_eq!(db.icons.len(), 1, "the item with no icon is left out");
+        assert!(db.icons.contains_key("iron"));
+        assert!(GuiDb::from_dump(&Value::Null).buttons.is_empty());
+    }
+
+    /// The real dump's quickbar styles, icons and leftovers. Reads the dump named by the environment variable
+    /// `UNLEASHED_DUMP` (a file of the game's data), and does nothing without it: run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the real dump: set UNLEASHED_DUMP"]
+    fn the_real_dump_gives_the_quickbar_its_styles() {
+        let Ok(path) = std::env::var("UNLEASHED_DUMP") else { return };
+        let dump: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let db = GuiDb::from_dump(&dump);
+        let styles = dump["gui-style"]["default"].as_object().unwrap();
+        let typed = |t: &str| styles.values().filter(|v| v.get("type").and_then(Value::as_str) == Some(t)).count();
+        println!("buttons {} of {}", db.buttons.len(), typed("button_style"));
+        println!("frames {} of {}", db.frames.len(), typed("frame_style"));
+        let stack_items = dump
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(Value::as_object)
+            .flat_map(|t| t.values())
+            .filter(|p| p.get("stack_size").is_some())
+            .count();
+        println!("icons {} of {} items with a stack size", db.icons.len(), stack_items);
+        println!("slot_button {:?}", db.buttons.get("slot_button"));
+        println!("quick_bar_inner_panel {:?}", db.frames.get("quick_bar_inner_panel"));
+        println!("quick_bar_page_button {:?}", db.buttons.get("quick_bar_page_button"));
+        println!("frame {:?}", db.frames.get("frame"));
+    }
+}

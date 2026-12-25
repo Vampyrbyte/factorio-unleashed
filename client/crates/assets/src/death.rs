@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::Install;
+use crate::gui::font_file;
 
 /// The death screen's words: its title and the Respawn button's label.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,11 +74,7 @@ pub fn death_words(install: &Install) -> Result<DeathWords> {
 /// The bold and the semibold font files the death screen draws with, from the install's `info.json`.
 /// An `Err` when the file or a font is missing.
 pub fn death_fonts(install: &Install) -> Result<(PathBuf, PathBuf)> {
-    let path = install.resolve("__core__/locale/en/info.json")?;
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let bold = install.resolve(&font_from_info(&text, "default-bold")?)?;
-    let semibold = install.resolve(&font_from_info(&text, "default-semibold")?)?;
-    Ok((bold, semibold))
+    Ok((font_file(install, "default-bold")?, font_file(install, "default-semibold")?))
 }
 
 #[cfg(test)]
