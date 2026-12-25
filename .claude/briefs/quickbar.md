@@ -164,6 +164,13 @@ Positions, icons, faint items, colours and the selected look match. To fix, each
 5. The held actions that wait over the bar keep their single `over_bar` gate in `redraw`; no separate function (a function of that one flag would add nothing). The mine's pause is the `due` flag (1).
 6. Auto case `play-quickbar-mines-nothing-beneath`: hold the mine key on open ground, move onto slot 1, wait, release. Twelve wooden chests stand under the bar at zoom 2 (dx -3 to -1, dy 3 to 6, which covers slot 1's tile for both an 800x600 and a 1280x720 window); all must stay and the inventory must not change. Zoom 2 keeps the chests within the bar's reach of 10 tiles.
 
+### QB3b, second review round (decisions)
+
+7. A floor mine taken up under the mine key is forgotten when the bar takes the mouse, whether or not a laying drag exists (`bar_cuts_floor` clears `floor_mine`). The way back in takes only its own brush. Tested.
+8. Held actions wait while the last cursor point is on the bar, also after the mouse has left the window from there (`bar_point`, read without the in-window check). Hover, highlight and the preview keep `over_bar` as before. The premise (a point on the bar's last pixel row is on the bar) is tested on `Layout::hit`; the App's choice itself has no unit test.
+9. `play-quickbar-click-empties-hand` expects the log line `hand: transport-belt` (the start of `hand_line`'s "hand: ITEM (N in the inventory)"), so clicks that do nothing fail.
+10. `play-quickbar-mines-nothing-beneath` adds iron ore (3 by 3, dx 4 to 6, dy -1 to 1, 500 each) and a play text for a person: walk to the ore on the right and hold the mine key; move down onto the right end of the bar and mining stops; back up onto the ore and mining goes on. The state reports only the `player` and `enemy` forces, so the neutral ore is not an extra under `exact`. The ore is 4 to 6 tiles away, beyond a character's resource reach of 2.7, so the person walks up to it; the auto run doesn't mine it.
+
 ## QB3c: script, harness, cases (`app/src/input_script.rs`, `tools/capture`)
 
 1. Steps `{"quickbar": N}` (1 to 10: the mouse over slot N of the top row; another number is an error; sets `cursor` and `cursor_inside` at once and clears

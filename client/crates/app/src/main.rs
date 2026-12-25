@@ -949,6 +949,8 @@ impl App {
         }
         // Over the bar nothing in the world is hovered, previewed or acted on (the held actions wait).
         let over_bar = self.bar_hit().is_some();
+        // The held actions wait while the last cursor point is on the bar, also after the mouse has left the window.
+        let held_over_bar = self.bar_point().is_some();
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
         // Wait for an image first, then gather the newest state: less latency than the other
         // way round (the wait is up to a frame).
@@ -1056,8 +1058,8 @@ impl App {
                 game.preview = if hidden { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
                 game.floor = if hidden { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos)) };
                 // The bar cuts a floor drag off; the bar's own frames don't end it as "no floor in the hand".
-                self.controls.bar_cuts_floor(over_bar);
-                if game.floor.is_none() && !over_bar {
+                self.controls.bar_cuts_floor(held_over_bar);
+                if game.floor.is_none() && !held_over_bar {
                     // No floor in the hand: the next floor's drag starts afresh.
                     self.controls.floor_drag = None;
                     self.controls.floor_resume = false;
@@ -1072,10 +1074,10 @@ impl App {
                 // A floor in the hand lays with the build key; it builds no entity, so `build_with_hand` gets no press.
                 // Over the bar these skip (building, repairing, throwing, transferring, dropping, pasting and
                 // mining); their held state stays, so they go on when the mouse leaves the bar.
-                if game.floor.is_some() && !over_bar {
+                if game.floor.is_some() && !held_over_bar {
                     lay_with_hand(game, &mut self.controls, pose.map(|p| p.pos), self.modifiers.shift_key());
                 }
-                if !over_bar {
+                if !held_over_bar {
                     build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                     repair_with_hand(game, &mut self.controls, now);
                     throw_with_hand(game, &mut self.controls, pose.map(|p| p.pos), spot, now);
@@ -1091,11 +1093,11 @@ impl App {
                 // The game stands the character while it mines.
                 let mining = self.controls.mine && game.world.player_state.mining.is_some();
                 game.set_walk(ticks, if mining { None } else { self.controls.walk() });
-                if !over_bar {
+                if !held_over_bar {
                     mine_with_hand(game, &mut self.controls);
                 }
                 let target = game.hovered.map(|h| h.target);
-                for c in self.controls.due(now, target, (at - me).into(), at.into(), over_bar) {
+                for c in self.controls.due(now, target, (at - me).into(), at.into(), held_over_bar) {
                     game.send(c);
                 }
             } else {
@@ -1203,11 +1205,21 @@ impl App {
     /// The quickbar's hit under the cursor, while the bar is shown: the character plays and lives (not in
     /// --spectate), the interface's styles are read, and the cursor is in the window and over the bar.
     fn bar_hit(&self) -> Option<quickbar::Hit> {
+        if !self.cursor_inside {
+            return None;
+        }
+        self.bar_point()
+    }
+
+    /// The quickbar's hit at the last cursor point, whether or not the cursor is still in the window: a held action
+    /// keeps waiting while the mouse is on the bar, even if it has left the window from there (`self.cursor` keeps
+    /// its last point). Hover uses `bar_hit`.
+    fn bar_point(&self) -> Option<quickbar::Hit> {
         let game = self.game.as_ref()?;
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
         let shown = !self.opts.spectate && game.playing && game.world.dead.is_none() && game.gui_db().is_some();
-        if !shown || !self.cursor_inside {
+        if !shown {
             return None;
         }
         let layout = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows);

@@ -531,6 +531,18 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_that_left_the_window_through_the_bar_is_still_on_it() {
+        // The bar sits on the window's bottom edge: a cursor that left the window downwards keeps its last point,
+        // inside the bar's last pixel row. Above the bar, or beside it, a point is not on the bar.
+        let l = layout(2);
+        let bar = l.bar();
+        let bottom = bar[1] + bar[3] - 1.0;
+        assert!(l.hit((bar[0] + 100.0, bottom)).is_some(), "the last pixel row of the bar");
+        assert_eq!(l.hit((bar[0] + 100.0, bar[1] - 1.0)), None, "just above the bar");
+        assert_eq!(l.hit((bar[0] - 1.0, bottom)), None, "left of the bar");
+    }
+
+    #[test]
     fn slot_index_follows_each_rows_page() {
         assert_eq!(slot_index(&[1, 2], 0, 0), 0);
         assert_eq!(slot_index(&[1, 2], 0, 9), 9);

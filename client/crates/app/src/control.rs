@@ -434,13 +434,18 @@ impl Controls {
         self.floor_resume = false;
     }
 
-    /// The quickbar took the mouse (`over_bar`) during a floor drag: the drag is forgotten, so nothing is joined
-    /// across the bar. The mouse's way back in, with the build key still held, lays the floor's brush as a
-    /// press does (see `floor_press`).
+    /// The quickbar took the mouse (`over_bar`): a floor drag is forgotten, so nothing is joined across the bar.
+    /// The mouse's way back in, with the build key still held, lays the floor's brush as a press does (see
+    /// `floor_press`). A floor mine taken up under the mine key is forgotten too, whether or not a drag was, so
+    /// the way back in takes only its own brush.
     pub fn bar_cuts_floor(&mut self, over_bar: bool) {
-        if over_bar && self.floor_drag.take().is_some() {
+        if !over_bar {
+            return;
+        }
+        if self.floor_drag.take().is_some() {
             self.floor_resume = true;
         }
+        self.floor_mine = None;
     }
 
     /// Whether the floor brush is laid as a press this frame: the build key was just pressed, or the bar cut off
@@ -895,6 +900,18 @@ mod tests {
         assert_eq!(c.floor_drag, None, "the drag is forgotten, so nothing is joined across the bar");
         assert!(c.floor_press(), "back on the ground the brush is laid as a press");
         assert!(!c.floor_press(), "used up");
+    }
+
+    #[test]
+    fn the_bar_forgets_a_floor_mine_so_the_way_back_in_takes_only_its_own_brush() {
+        // A floor mine with no laying drag: the bar still forgets it, and nothing is resumed.
+        let mut c = Controls { floor_mine: Some([3, 4]), mine: true, ..Default::default() };
+        c.bar_cuts_floor(false);
+        assert_eq!(c.floor_mine, Some([3, 4]), "off the bar nothing changes");
+        c.bar_cuts_floor(true);
+        assert_eq!(c.floor_mine, None);
+        assert!(!c.floor_press(), "no laying drag, so no resume");
+        assert!(c.mine, "the mine key is still held");
     }
 
     #[test]
