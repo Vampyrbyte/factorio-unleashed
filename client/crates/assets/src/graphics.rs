@@ -57,6 +57,9 @@ pub struct Layer {
     /// The layer the picture is drawn in, when it's not the entity's own (a beacon's bottom is
     /// `floor-mechanics`, under its module slots). None: the entity's render layer.
     pub render_layer: Option<RenderLayer>,
+    /// Drawn mirrored, left to right: the layers of a mirrored pose (a character aiming west with its eastern
+    /// pictures). False for every other layer.
+    pub mirrored: bool,
 }
 
 /// An animated layer's frames, in the order they play (after `frame_sequence` and `run_mode`).
@@ -129,7 +132,8 @@ pub struct Selector {
     pub stage: Option<u32>,
     /// A mover's pose (`movers::pose`); 0 the main picture.
     pub pose: u8,
-    /// A named piece of a picture object (a pipe's `straight_vertical`, a wall's `ending_left`): taken
+    /// A named piece of a picture object (a pipe's `straight_vertical`, a wall's `ending_left`, a cliff's
+    /// `none_to_south`): taken
     /// when the object has it, else the object's usual pick. Set from the neighbours (`joints`).
     pub piece: Option<&'static str>,
 }
@@ -283,12 +287,34 @@ pub struct EntityGraphics {
     /// Gates: the frames of the gate's animation (`frame_count` of its horizontal animation's first layer, at
     /// least 1). 1 for other types.
     pub gate_frames: u32,
-    /// Reactors: how many of the layers in front of the entity's main picture are its lower layer (see
-    /// `type_under_parts`), which are drawn first. 0 for other types.
+    /// Reactors and cliffs: how many of the layers in front of the entity's main picture are its lower layer (see
+    /// `type_under_parts`, and `pictures_lower` for cliffs), which are drawn first. 0 for other types.
     pub lower_layers: usize,
+    /// Cliffs: the lower layers are drawn with the ground, under every shadow (the cliff's own shadow darkens
+    /// them) and under belts (a belt is drawn over them). False for other types.
+    pub lower_on_ground: bool,
     /// Reactors: one patch per heat connection (`heat_buffer.connections`), drawn between the lower layer and
     /// the body. Empty when the prototype has no connection patches.
     pub heat_patches: Arc<[HeatPatch]>,
+    /// Heat connections (reactors, heat pipes, heaters): each one's tile offset and 16-way direction, the entity
+    /// facing north. Empty for other types (see [`heat_connections`]).
+    pub heat_connections: Vec<([f64; 2], u8)>,
+}
+
+/// The heat connections of a prototype: `heat_buffer.connections`, else the `connections` of a heat
+/// `energy_source`, else none. Each is its position and 16-way direction (0 when absent).
+fn heat_connections(proto: &Value) -> Vec<([f64; 2], u8)> {
+    let list = get_path(proto, "heat_buffer.connections").or_else(|| {
+        let source = proto.get("energy_source")?;
+        (source.get("type")?.as_str()? == "heat").then(|| source.get("connections")).flatten()
+    });
+    let Some(list) = list.and_then(Value::as_array) else { return Vec::new() };
+    list.iter()
+        .map(|c| {
+            let [x, y] = vec2(c.get("position"));
+            ([x as f64, y as f64], c.get("direction").and_then(Value::as_u64).unwrap_or(0) as u8)
+        })
+        .collect()
 }
 
 /// One heat connection of a reactor: its patch, joined or open, on the reactor's tile at `at`. The patches'
@@ -353,6 +379,8 @@ impl InserterArm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RenderLayer {
     Decals,
+    /// A range circle (a thrown capsule's reach): on the ground, above the decals and under the resources.
+    RadiusVisualization,
     Resource,
     /// Decoratives (grass, flowers, small rocks) and ground patches.
     Decorative,
@@ -367,6 +395,10 @@ pub enum RenderLayer {
     HigherObject,
     /// Wires between poles: above the buildings they hang from.
     Wires,
+    /// Explosions (shots' flashes and hits, and where projectiles end): above the wires.
+    Explosion,
+    /// Projectiles in flight: above the explosions.
+    Projectile,
     AirObject,
 }
 
@@ -374,6 +406,7 @@ impl RenderLayer {
     pub(crate) fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "decals" => Self::Decals,
+            "radius-visualization" | "lower-radius-visualization" => Self::RadiusVisualization,
             "corpse" | "remnants" | "decorative" | "ground-patch" | "ground-patch-higher" | "ground-patch-higher2" => {
                 Self::Decorative
             }
@@ -386,7 +419,9 @@ impl RenderLayer {
             "object" | "object-under" => Self::Object,
             "higher-object-under" | "higher-object-above" | "elevated-object" => Self::HigherObject,
             "wires" | "wires-above" => Self::Wires,
-            "air-object" | "smoke" | "building-smoke" | "projectile" => Self::AirObject,
+            "explosion" => Self::Explosion,
+            "projectile" => Self::Projectile,
+            "air-object" | "smoke" | "building-smoke" => Self::AirObject,
             _ => return None,
         })
     }
@@ -462,6 +497,7 @@ fn type_keys(kind: &str) -> Option<&'static [&'static str]> {
         "inserter" => &["platform_picture"],
         "transport-belt" => &["belt_animation_set.animation_set"],
         "lamp" => &["picture_off"],
+        "cliff" => &["orientations"],
         "rocket-silo" => &["base_day_sprite"],
         "character" => &["animations"],
         "ammo-turret" | "electric-turret" | "fluid-turret" => {
@@ -494,6 +530,20 @@ fn type_under_parts(kind: &str) -> &'static [&'static str] {
 
 fn get_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(v, |v, k| v.get(k))
+}
+
+/// A cliff's pictures by piece: each orientation's `list` (`pictures` or `pictures_lower`), under the
+/// orientation's name (the piece a `Selector` names, see `Selector::piece`).
+fn cliff_pieces(proto: &Value, list: &str) -> Value {
+    let mut pieces = serde_json::Map::new();
+    if let Some(orientations) = proto.get("orientations").and_then(Value::as_object) {
+        for (name, orientation) in orientations {
+            if let Some(pictures) = orientation.get(list) {
+                pieces.insert(name.clone(), pictures.clone());
+            }
+        }
+    }
+    Value::Object(pieces)
 }
 
 /// A storage tank's window: its background picture and the centre of its window box (`[[x1, y1], [x2, y2]]`).
@@ -572,9 +622,17 @@ impl EntityGraphics {
                 .cloned()
                 .unwrap_or_default();
             let parts = type_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
-            let under_parts: Vec<Value> =
+            let mut under_parts: Vec<Value> =
                 type_under_parts(kind).iter().filter_map(|k| get_path(proto, k).cloned()).collect();
-            let lower_layers = if kind == "reactor" {
+            // A cliff's lower picture (`pictures_lower`) is drawn under the upper one, by the same piece and entry.
+            if kind == "cliff" {
+                let lower = cliff_pieces(proto, "pictures_lower");
+                if lower.as_object().is_some_and(|o| !o.is_empty()) {
+                    under_parts.push(lower);
+                }
+            }
+            let lower_on_ground = kind == "cliff";
+            let lower_layers = if matches!(kind, "reactor" | "cliff") {
                 let mut layers = Vec::new();
                 for p in &under_parts {
                     resolve(p, Selector::default(), &mut layers);
@@ -594,6 +652,8 @@ impl EntityGraphics {
                     both.insert("vertical_animation".into(), vertical.clone());
                 }
                 Value::Object(both)
+            } else if kind == "cliff" {
+                cliff_pieces(proto, "pictures")
             } else {
                 source.clone()
             };
@@ -627,7 +687,9 @@ impl EntityGraphics {
                 opening_speed,
                 gate_frames,
                 lower_layers,
+                lower_on_ground,
                 heat_patches,
+                heat_connections: heat_connections(proto),
                 key,
                 belt,
                 belt_frames_per_tick,
@@ -741,6 +803,8 @@ const ALTERNATIVES: &[&str] = &[
     "direction_in",
     // A gate's pictures: the horizontal one when nothing says which (the probe in `from_prototype`).
     "horizontal_animation",
+    // A cliff's pictures without a piece: the west-to-east one.
+    "west_to_east",
 ];
 
 /// The layers of a picture (any prototype graphics value, such as a fluid box's `pipe_picture`) for
@@ -848,7 +912,9 @@ pub fn resolve(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
 
 /// A sheet (SpriteSheet in Sprite4Way, SpriteVariations or AnimationVariations): with
 /// `variation_count`, rows are variations and columns frames (or variations along the line when
-/// there's one frame); without, its frames are the four directions.
+/// there's one frame); without, its frames are the four directions. A sheet with two frames has
+/// one for north and south and one for east and west, as a storage tank's does; one frame is
+/// the same picture for every direction.
 fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
     if v.get("layers").is_some() {
         return resolve(v, sel, out);
@@ -871,7 +937,7 @@ fn resolve_sheet(v: &Value, sel: Selector, out: &mut Vec<Layer>) -> bool {
         }
         _ => {
             let dirs = num(v, "frames").unwrap_or(4.0) as u32;
-            LeafPick::Index(if dirs >= 4 { dir4(sel.dir16) } else { 0 })
+            LeafPick::Index(dir4(sel.dir16) % dirs.max(1))
         }
     };
     resolve_leaf(v, pick, out)
@@ -1115,6 +1181,7 @@ fn resolve_leaf(v: &Value, pick: LeafPick, out: &mut Vec<Layer>) -> bool {
         leaves: false,
         render_layer: None,
         anim: None,
+        mirrored: false,
     });
     true
 }
@@ -1665,6 +1732,56 @@ mod tests {
     }
 
     #[test]
+    fn a_cliff_takes_its_piece_and_its_picture_by_variation() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let proto = json!({"type": "cliff", "orientations": {
+            "west_to_east": {"pictures": [leaf("w0.png"), leaf("w1.png")]},
+            "none_to_south": {"pictures": [leaf("s0.png"), leaf("s1.png"), leaf("s2.png")]},
+        }});
+        let g = EntityGraphics::from_prototype(&proto).expect("a cliff");
+        let with = |piece, variation| {
+            let mut out = Vec::new();
+            g.resolve(Selector { piece, variation, ..Default::default() }, &mut out);
+            out.iter().map(|l| l.rect.file.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(with(Some("none_to_south"), 1), ["s1.png"]);
+        assert_eq!(with(Some("none_to_south"), 4), ["s1.png"], "variation modulo the count");
+        assert_eq!(with(Some("west_to_east"), 7), ["w1.png"]);
+        assert_eq!(with(None, 0), ["w0.png"], "no piece: west to east");
+        assert_eq!(with(Some("sideways"), 0), ["w0.png"], "a piece the cliff lacks falls back");
+    }
+
+    #[test]
+    fn a_cliffs_lower_picture_is_drawn_under_its_upper_one_by_the_same_entry() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let proto = json!({"type": "cliff", "orientations": {
+            "west_to_east": {
+                "pictures": [leaf("w0.png"), leaf("w1.png")],
+                "pictures_lower": [leaf("wl0.png"), leaf("wl1.png")],
+            },
+            "none_to_south": {
+                "pictures": [leaf("s0.png"), leaf("s1.png"), leaf("s2.png")],
+                "pictures_lower": [leaf("sl0.png"), leaf("sl1.png"), leaf("sl2.png")],
+            },
+        }});
+        let g = EntityGraphics::from_prototype(&proto).expect("a cliff");
+        let with = |piece, variation| {
+            let mut out = Vec::new();
+            g.resolve(Selector { piece, variation, ..Default::default() }, &mut out);
+            out.iter().map(|l| l.rect.file.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(with(Some("none_to_south"), 1), ["sl1.png", "s1.png"]);
+        assert_eq!(with(Some("west_to_east"), 7), ["wl1.png", "w1.png"]);
+        assert_eq!(with(None, 0), ["wl0.png", "w0.png"], "no piece: west to east, lower first");
+
+        let without = json!({"type": "cliff", "orientations": {
+            "west_to_east": {"pictures": [leaf("w0.png"), leaf("w1.png")]},
+        }});
+        let g = EntityGraphics::from_prototype(&without).expect("a cliff");
+        assert_eq!(files(&g, Selector::default()), ["w0.png"], "no lower pictures: the upper one alone");
+    }
+
+    #[test]
     fn a_leaf_with_variations_takes_its_variation_column() {
         // Three variations of one frame, along one line: variation 2 is the third, variation 4 the second.
         let proto = json!({"type": "wall", "pictures": {"single": {
@@ -1731,6 +1848,52 @@ mod tests {
         other["type"] = json!("boiler");
         let g = EntityGraphics::from_prototype(&other).expect("a boiler");
         assert_eq!((g.lower_layers, g.heat_patches.len()), (0, 0));
+        assert!(!g.lower_on_ground, "a boiler's lower layers are not on the ground");
+    }
+
+    #[test]
+    fn a_cliffs_lower_picture_is_a_lower_layer_on_the_ground() {
+        let leaf = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let with_lower = json!({"type": "cliff", "orientations": {
+            "west_to_east": {"pictures": [leaf("w.png")], "pictures_lower": [leaf("wl.png")]},
+        }});
+        let g = EntityGraphics::from_prototype(&with_lower).expect("a cliff");
+        assert_eq!((g.lower_layers, g.lower_on_ground), (1, true));
+
+        let without = json!({"type": "cliff", "orientations": {
+            "west_to_east": {"pictures": [leaf("w.png")]},
+        }});
+        let g = EntityGraphics::from_prototype(&without).expect("a cliff");
+        assert_eq!((g.lower_layers, g.lower_on_ground), (0, true));
+    }
+
+    #[test]
+    fn heat_connections_come_from_the_heat_buffer_or_a_heat_source() {
+        let leaf = json!({"filename": "t.png", "width": 32, "height": 32});
+        let reactor = json!({
+            "type": "reactor", "name": "reactor", "picture": leaf.clone(),
+            "heat_buffer": {"connections": [
+                {"position": [-2, -2], "direction": 0},
+                {"position": {"x": 0, "y": 2}, "direction": 4},
+            ]},
+        });
+        let g = EntityGraphics::from_prototype(&reactor).expect("a reactor");
+        assert_eq!(g.heat_connections, vec![([-2.0, -2.0], 0), ([0.0, 2.0], 4)]);
+
+        let heat = json!({
+            "type": "heat-pipe", "name": "heat", "picture": leaf.clone(),
+            "energy_source": {"type": "heat", "connections": [{"position": [1, 0], "direction": 8}]},
+        });
+        let g = EntityGraphics::from_prototype(&heat).expect("a heat pipe");
+        assert_eq!(g.heat_connections, vec![([1.0, 0.0], 8)]);
+
+        // An electric source's connections are not heat connections.
+        let electric = json!({
+            "type": "lab", "name": "lab", "picture": leaf,
+            "energy_source": {"type": "electric", "connections": [{"position": [1, 0], "direction": 8}]},
+        });
+        let g = EntityGraphics::from_prototype(&electric).expect("a lab");
+        assert!(g.heat_connections.is_empty());
     }
 
     #[test]
@@ -1792,5 +1955,43 @@ mod tests {
         let mut other = proto;
         other["type"] = json!("container");
         assert!(EntityGraphics::from_prototype(&other).expect("a container").window.is_none());
+    }
+
+    /// The x of each direction's picture (north, east, south, west, then north again) in a sheet of
+    /// `frames` pictures, side by side.
+    fn sheet_xs(frames: u32) -> Vec<u32> {
+        let v = json!({"sheets": [{"filename": "t.png", "width": 10, "height": 10, "frames": frames}]});
+        [0u8, 4, 8, 12]
+            .iter()
+            .map(|&dir16| {
+                let out = resolve_all(&v, Selector { dir16, ..Default::default() });
+                out[0].rect.x
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_two_frame_sheet_has_one_picture_for_north_south_and_one_for_east_west() {
+        assert_eq!(sheet_xs(2), vec![0, 10, 0, 10]);
+    }
+
+    #[test]
+    fn a_four_frame_sheet_has_a_picture_per_direction() {
+        assert_eq!(sheet_xs(4), vec![0, 10, 20, 30]);
+    }
+
+    #[test]
+    fn a_one_frame_sheet_is_the_same_picture_in_every_direction() {
+        assert_eq!(sheet_xs(1), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn explosions_and_projectiles_draw_between_the_wires_and_the_air() {
+        assert_eq!(RenderLayer::parse("explosion"), Some(RenderLayer::Explosion));
+        assert_eq!(RenderLayer::parse("projectile"), Some(RenderLayer::Projectile));
+        assert_eq!(RenderLayer::parse("smoke"), Some(RenderLayer::AirObject));
+        assert!(RenderLayer::Wires < RenderLayer::Explosion);
+        assert!(RenderLayer::Explosion < RenderLayer::Projectile);
+        assert!(RenderLayer::Projectile < RenderLayer::AirObject);
     }
 }

@@ -10,6 +10,7 @@
 pub mod game_shader;
 mod ghost_pass;
 mod light_pass;
+mod overlay_pass;
 mod shadow_pass;
 mod sprite_pass;
 mod water_pass;
@@ -23,8 +24,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
 pub use sprite_pass::{
-    AtlasRegion, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_UNDER, SPRITE_LIGHT,
-    SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance,
+    AtlasRegion, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISC, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_PLACED,
+    SPRITE_LIGHT, SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance,
 };
 pub use water_pass::{WaterEffect, WaterTile};
 pub use wgpu::PresentMode;
@@ -54,13 +55,18 @@ pub struct View {
     pub ticks: f64,
 }
 
+/// The game time, in ticks, at which the placed ghosts' wobble (sprite.wgsl) starts again. A multiple of
+/// the wobble's time cells (32 and 64 ticks), so the wrap has no jump.
+const SMEAR_WRAP: f64 = 65536.0;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CameraUniform {
     tile: [i32; 2],
     frac: [f32; 2],
     pixels_per_tile: f32,
-    _pad: f32,
+    /// Game time in ticks, wrapped at `SMEAR_WRAP`.
+    ticks: f32,
     viewport: [f32; 2],
 }
 
@@ -83,6 +89,18 @@ impl Lighting {
 /// An image acquired from the swapchain, to draw into with [`Renderer::draw`].
 pub struct Frame(wgpu::SurfaceTexture);
 
+/// A picture laid over the finished frame, in the window's pixels (not lit, not zoomed).
+#[derive(Clone, Debug)]
+pub struct Overlay {
+    /// How much the frame under it is darkened, 0 to 1.
+    pub dim: f32,
+    pub size: (u32, u32),
+    /// The picture's top left corner in the window.
+    pub at: (i32, i32),
+    /// Straight-alpha sRGB, RGBA8, `size` pixels.
+    pub rgba: Vec<u8>,
+}
+
 pub struct Renderer {
     /// The window's surface; `None` for an offscreen renderer.
     surface: Option<wgpu::Surface<'static>>,
@@ -97,6 +115,7 @@ pub struct Renderer {
     shadows: ShadowPass,
     ghosts: GhostPass,
     lights: LightPass,
+    overlay: overlay_pass::OverlayPass,
     /// The lighting for the next frames drawn or captured.
     lighting: Lighting,
     /// The game's water shader, once [`Renderer::enable_water`] succeeds.
@@ -255,6 +274,7 @@ impl Renderer {
         let shadows = ShadowPass::new(&device, config.format.remove_srgb_suffix());
         let ghosts = GhostPass::new(&device, config.format);
         let lights = LightPass::new(&device, &queue, config.format.remove_srgb_suffix());
+        let overlay = overlay_pass::OverlayPass::new(&device, config.format.remove_srgb_suffix());
 
         Self {
             world,
@@ -262,6 +282,7 @@ impl Renderer {
             shadows,
             ghosts,
             lights,
+            overlay,
             lighting: Lighting::default(),
             water: None,
             water_mask: None,
@@ -280,6 +301,12 @@ impl Renderer {
     /// Sets the lighting for the next frames drawn or captured.
     pub fn set_lighting(&mut self, lighting: Lighting) {
         self.lighting = lighting;
+    }
+
+    /// Sets the overlay drawn over the frames from now on (None: no overlay, and it costs nothing). It is
+    /// kept until the next call.
+    pub fn set_overlay(&mut self, overlay: Option<&Overlay>) {
+        self.overlay.set(&self.device, &self.queue, overlay);
     }
 
     /// Sets the night colour table: 256 x 16 RGBA8, as in the game's files (the pixel at (x, y) is
@@ -444,11 +471,12 @@ impl Renderer {
     /// given, then `boxes`. The test grid shows while there are no chunks.
     ///
     /// `sprites` are the ground sprites, then the shadows ([`SPRITE_SHADOW`]), then the supply areas
-    /// ([`SPRITE_AREA`]), then the placed ghosts ([`SPRITE_GHOST_UNDER`]), then the rest, then the display
-    /// previews ([`SPRITE_DISPLAY`]), then the ghost previews ([`SPRITE_GHOST`]), then the lights
+    /// ([`SPRITE_AREA`]), then the rest, placed ghosts ([`SPRITE_GHOST_PLACED`]) among them in their sort order,
+    /// then the display previews ([`SPRITE_DISPLAY`]), then the ghost previews ([`SPRITE_GHOST`]), then the lights
     /// ([`SPRITE_LIGHT`]): the shadows are composited together and darken the frame once, between the ground
-    /// and the rest. The supply areas are blended in display values, over the ground and shadows. The display
-    /// previews are blended in display values, over the objects. At night (see [`Renderer::set_lighting`])
+    /// and the rest. The sprites are blended in display values, as is the supply areas' overlay; the boxes are
+    /// drawn over them. The display previews are blended in display values, over the objects. The ghost previews
+    /// are laid over the frame once, in the frame's linear light. At night (see [`Renderer::set_lighting`])
     /// the frame is drawn into a night scene, and the lighting pass writes the frame from it, lifted by the
     /// lights.
     pub fn draw(&mut self, frame: Frame, view: &View, sprites: &[SpriteInstance], boxes: &[BoxInstance]) {
@@ -592,7 +620,7 @@ impl Renderer {
             tile: [tile.x as i32, tile.y as i32],
             frac: [(view.centre.x - tile.x) as f32, (view.centre.y - tile.y) as f32],
             pixels_per_tile: view.pixels_per_tile as f32,
-            _pad: 0.0,
+            ticks: view.ticks.rem_euclid(SMEAR_WRAP) as f32,
             viewport: [self.config.width as f32, self.config.height as f32],
         };
         self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -666,20 +694,20 @@ impl Renderer {
             format: Some(drawn.format().remove_srgb_suffix()),
             ..Default::default()
         });
-        // Ground sprites, the shadows over them, the supply areas over those, the placed ghosts over those, then
-        // the rest and boxes, then the display previews, then the ghost previews over those.
+        // Ground sprites, the shadows over them, the supply areas over those, then the rest (placed ghosts
+        // among them) and boxes, then the display previews, then the ghost previews over those.
         let lights = light_start(sprites);
-        let (under, over) = ghost_runs(sprites, lights);
+        let over = ghost_runs(sprites, lights);
         let display = display_run(&sprites[..over.0 as usize]);
         debug_assert!(
             display.is_none_or(|d| d.1 == over.0),
             "the display previews come right before the ghost previews"
         );
-        let first = if under.1 > under.0 { under.0 } else { over.0 };
-        let areas = area_run(&sprites[..first as usize]);
-        let (ground, shadows) = shadow_run(&sprites[..areas.map_or(first, |a| a.0) as usize]);
+        let end = rest_end(sprites, over.0);
+        let areas = area_run(&sprites[..end as usize]);
+        let (ground, shadows) = shadow_run(&sprites[..areas.map_or(end, |a| a.0) as usize]);
         {
-            let mut pass = begin(&mut encoder, "ground sprites", &target, false, 1);
+            let mut pass = begin(&mut encoder, "ground sprites", &raw, false, 1);
             self.sprites.draw(&mut pass, &self.camera_bind_group, 0..ground);
         }
         if shadows > ground {
@@ -710,17 +738,13 @@ impl Renderer {
             let mut pass = begin(&mut encoder, "supply areas", &raw, false, 1);
             self.sprites.draw_display(&mut pass, &self.camera_bind_group, a0..a1);
         }
-        // The placed ghosts go over the shadows and under the objects.
-        if under.1 > under.0 {
-            self.draw_ghost_layer(&mut encoder, &target, "placed ghosts", under.0..under.1);
+        // The rest of the sprites, the placed ghosts among them, then the boxes over them.
+        {
+            let mut pass = begin(&mut encoder, "sprites", &raw, false, 1);
+            self.sprites.draw(&mut pass, &self.camera_bind_group, shadows.max(areas.map_or(0, |a| a.1))..end);
         }
         {
-            let mut pass = begin(&mut encoder, "sprites", &target, false, 1);
-            self.sprites.draw(
-                &mut pass,
-                &self.camera_bind_group,
-                shadows.max(areas.map_or(0, |a| a.1)).max(under.1)..display.map_or(over.0, |d| d.0),
-            );
+            let mut pass = begin(&mut encoder, "boxes", &target, false, 1);
             self.world.draw_boxes(&mut pass, &self.camera_bind_group);
         }
         // The out-of-reach preview over the objects: blended in display values, as the game's too-far tint is.
@@ -758,6 +782,14 @@ impl Renderer {
             });
             let mut pass = begin(&mut encoder, "lighting", &frame_raw, false, 1);
             self.lights.apply(&self.device, &mut pass);
+        }
+        // The overlay over the finished frame, after the night's lighting, in display values.
+        if self.overlay.is_set() {
+            let frame_raw = frame.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(frame.format().remove_srgb_suffix()),
+                ..Default::default()
+            });
+            self.overlay.apply(&mut encoder, &frame_raw);
         }
         encoder
     }
@@ -820,7 +852,7 @@ fn light_start(sprites: &[SpriteInstance]) -> u32 {
 }
 
 /// Where the supply areas ([`SPRITE_AREA`]) start and end in a frame's sprites (ground, shadows, areas,
-/// placed ghosts, ...), or None when there are none.
+/// the rest, ...), or None when there are none.
 fn area_run(sprites: &[SpriteInstance]) -> Option<(u32, u32)> {
     run_of(sprites, |s| s.flags & SPRITE_AREA != 0)
 }
@@ -841,16 +873,20 @@ fn shadow_run(sprites: &[SpriteInstance]) -> (u32, u32) {
     (start as u32, end as u32)
 }
 
-/// The two ghost runs in a frame's sprites (ground, shadows, placed ghosts, objects, previews, lights):
-/// placed ghosts are the run with `SPRITE_GHOST_UNDER`, previews the run with `SPRITE_GHOST` and without
-/// `SPRITE_GHOST_UNDER`. A missing run is `(0, 0)` for placed ghosts and `(lights, lights)` for previews.
-fn ghost_runs(sprites: &[SpriteInstance], lights: u32) -> ((u32, u32), (u32, u32)) {
+/// Where the sprites before the display previews end: the display previews' start, or the ghost previews'
+/// start (`over`) when there are none. The ground, shadows and supply areas are looked for before this, so the
+/// display previews are never drawn twice.
+fn rest_end(sprites: &[SpriteInstance], over: u32) -> u32 {
+    display_run(&sprites[..over as usize]).map_or(over, |d| d.0)
+}
+
+/// Where the ghost previews ([`SPRITE_GHOST`]) start and end in a frame's sprites (ground, shadows, the rest,
+/// previews, lights). The placed ghosts are not in it: they are drawn among the frame's sprites. A missing run is
+/// `(lights, lights)`.
+fn ghost_runs(sprites: &[SpriteInstance], lights: u32) -> (u32, u32) {
     let lights = lights as usize;
-    let is_under = |s: &SpriteInstance| s.flags & SPRITE_GHOST_UNDER != 0;
-    let is_over = |s: &SpriteInstance| s.flags & (SPRITE_GHOST | SPRITE_GHOST_UNDER) == SPRITE_GHOST;
-    let under = run_of(&sprites[..lights], is_under).unwrap_or((0, 0));
-    let over = run_of(&sprites[..lights], is_over).unwrap_or((lights as u32, lights as u32));
-    (under, over)
+    let is_preview = |s: &SpriteInstance| s.flags & SPRITE_GHOST != 0;
+    run_of(&sprites[..lights], is_preview).unwrap_or((lights as u32, lights as u32))
 }
 
 /// Where the one run of sprites matching `is` starts and ends, or None when there is none. The run is
@@ -875,16 +911,28 @@ mod tests {
     }
 
     #[test]
-    fn ghost_runs_are_the_placed_ghosts_and_the_previews() {
-        // U: a placed ghost, G: a preview, S: a shadow, L: a light, 0: an object.
-        let under = SPRITE_GHOST | SPRITE_GHOST_UNDER;
-        let over = SPRITE_GHOST;
-        assert_eq!(ghost_runs(&[], 0), ((0, 0), (0, 0)));
+    fn ghost_runs_are_the_previews() {
+        // P: a placed ghost (drawn among the objects), G: a preview, S: a shadow, L: a light, 0: an object.
+        let placed = SPRITE_GHOST_PLACED;
+        let preview = SPRITE_GHOST;
+        assert_eq!(ghost_runs(&[], 0), (0, 0));
         let frame =
-            [sprite(SPRITE_SHADOW), sprite(under), sprite(under), sprite(0), sprite(over), sprite(SPRITE_LIGHT)];
-        assert_eq!(ghost_runs(&frame, 5), ((1, 3), (4, 5)));
-        assert_eq!(ghost_runs(&[sprite(0), sprite(over)], 2), ((0, 0), (1, 2)));
-        assert_eq!(ghost_runs(&[sprite(under), sprite(0)], 2), ((0, 1), (2, 2)));
+            [sprite(SPRITE_SHADOW), sprite(placed), sprite(0), sprite(preview), sprite(preview), sprite(SPRITE_LIGHT)];
+        assert_eq!(ghost_runs(&frame, 5), (3, 5));
+        assert_eq!(ghost_runs(&[sprite(0), sprite(placed)], 2), (2, 2), "placed ghosts are not previews");
+        assert_eq!(ghost_runs(&[sprite(0), sprite(preview)], 2), (1, 2));
+    }
+
+    #[test]
+    fn rest_end_stops_at_the_display_previews() {
+        // Ground, the display previews, then the ghost previews (over = 3).
+        let frame = [sprite(0), sprite(SPRITE_DISPLAY), sprite(SPRITE_DISPLAY), sprite(SPRITE_GHOST)];
+        assert_eq!(rest_end(&frame, 3), 1, "the display previews are not part of the rest");
+        // No display previews: the rest ends where the ghost previews start.
+        assert_eq!(rest_end(&[sprite(0), sprite(0), sprite(SPRITE_GHOST)], 2), 2);
+        // No shadows and no areas: the ground's search stops before the display previews too.
+        let shadows = shadow_run(&frame[..rest_end(&frame, 3) as usize]);
+        assert_eq!(shadows, (1, 1), "no shadow in the ground, and no display preview in it");
     }
 
     #[test]
@@ -977,5 +1025,60 @@ mod tests {
         renderer.set_night_lut(&black, 256, 16).expect("the table size");
         let dark = renderer.capture(&view, std::slice::from_ref(&sprite), &[]).expect("a dark capture");
         assert!(dark.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]), "unlit pixels aren't black");
+    }
+
+    /// Checks an overlay over a white 64 x 64 capture: a 16 x 16 picture at (8, 8), its left half opaque red
+    /// and its right half transparent. The picture's opaque pixels are exact; every other pixel is the
+    /// undimmed capture's colour halved, to a level, alpha kept.
+    fn check_overlay(renderer: &mut Renderer) {
+        let region = renderer.add_sprite(1, 1, &[255, 255, 255, 255]).expect("room in the atlas");
+        let sprite = SpriteInstance {
+            tile: [-1, -1],
+            size: [2.0, 2.0],
+            uv_min: region.uv_min,
+            uv_max: region.uv_max,
+            layer: region.layer,
+            tint: [1.0; 4],
+            ..Default::default()
+        };
+        let view = View { centre: glam::DVec2::ZERO, pixels_per_tile: 32.0, ticks: 0.0 };
+        let sprites = std::slice::from_ref(&sprite);
+        let base = renderer.capture(&view, sprites, &[]).expect("an undimmed capture");
+        let rgba: Vec<u8> =
+            (0..16 * 16).flat_map(|i| if i % 16 < 8 { [200, 10, 30, 255] } else { [0, 0, 0, 0] }).collect();
+        renderer.set_overlay(Some(&Overlay { dim: 0.5, size: (16, 16), at: (8, 8), rgba }));
+        let over = renderer.capture(&view, sprites, &[]).expect("a capture with the overlay");
+        renderer.set_overlay(None);
+        let back = renderer.capture(&view, sprites, &[]).expect("a capture after the overlay is cleared");
+        assert!(base == back, "clearing the overlay leaves the frame as it was");
+        for (i, px) in over.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i % 64, i / 64);
+            let opaque = (8..16).contains(&x) && (8..24).contains(&y);
+            if opaque {
+                assert_eq!(px[..3], [200, 10, 30], "the picture's opaque pixel at ({x}, {y})");
+            } else {
+                for c in 0..3 {
+                    let want = f32::from(base[i * 4 + c]) * 0.5;
+                    assert!((f32::from(px[c]) - want).abs() <= 1.0, "({x}, {y}) channel {c}: {} not {want}", px[c]);
+                }
+            }
+            assert_eq!(px[3], base[i * 4 + 3], "the alpha is kept at ({x}, {y})");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn overlay_dims_the_frame_and_lays_the_picture_over_it() {
+        let mut renderer = Renderer::new_offscreen((64, 64)).expect("a Vulkan adapter");
+        check_overlay(&mut renderer);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn overlay_works_at_night_too() {
+        let mut renderer = Renderer::new_offscreen((64, 64)).expect("a Vulkan adapter");
+        renderer.set_night_lut(&identity_strip(), 256, 16).expect("the table size");
+        renderer.set_lighting(Lighting { lut_weight: 1.0, grey: 0.0 });
+        check_overlay(&mut renderer);
     }
 }

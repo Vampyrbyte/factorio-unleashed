@@ -18,5 +18,6 @@ unleashed-protocol = { path = "../protocol" }
 unleashed-world = { path = "../world" }
 unleashed-assets = { path = "../assets" }
 serde_json.workspace = true
+ab_glyph.workspace = true
 
 [dev-dependencies]
