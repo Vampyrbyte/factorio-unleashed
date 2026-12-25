@@ -838,8 +838,9 @@ impl App {
     fn hand_keys(&mut self, input: Input, mods: Mods) {
         let kb = &self.keybinds;
         // The spot a drop would go, under the cursor, when the cursor is in the window.
+        // Over the quickbar there is no spot: a drop key there does nothing.
         let spot: Option<[f64; 2]> = match self.renderer.as_ref() {
-            Some(r) if self.cursor_inside => {
+            Some(r) if self.cursor_inside && self.bar_hit().is_none() => {
                 let (w, h) = r.size();
                 Some(self.camera.screen_to_world(self.cursor, DVec2::new(w as f64, h as f64)).into())
             }
@@ -1054,9 +1055,12 @@ impl App {
                 let hidden = self.controls.map || over_bar;
                 game.preview = if hidden { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
                 game.floor = if hidden { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos)) };
-                if game.floor.is_none() {
+                // The bar cuts a floor drag off; the bar's own frames don't end it as "no floor in the hand".
+                self.controls.bar_cuts_floor(over_bar);
+                if game.floor.is_none() && !over_bar {
                     // No floor in the hand: the next floor's drag starts afresh.
                     self.controls.floor_drag = None;
+                    self.controls.floor_resume = false;
                 }
                 game.keep_fitted_dir();
                 turn_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
@@ -1091,7 +1095,7 @@ impl App {
                     mine_with_hand(game, &mut self.controls);
                 }
                 let target = game.hovered.map(|h| h.target);
-                for c in self.controls.due(now, target, (at - me).into(), at.into()) {
+                for c in self.controls.due(now, target, (at - me).into(), at.into(), over_bar) {
                     game.send(c);
                 }
             } else {
@@ -1249,7 +1253,11 @@ impl App {
             && let Some(game) = self.game.as_mut()
         {
             let target = quickbar::Target { slot, item: &item, count };
-            let actions = quickbar::click(button, modified, game.hand.item.as_deref(), game.hand.from_slot, target);
+            // The item the hand's source slot holds now (the game window may have changed it since).
+            let from_now =
+                game.hand.from_slot.and_then(|s| game.world.quickbar.get(s as usize - 1).cloned()).unwrap_or_default();
+            let actions =
+                quickbar::click(button, modified, game.hand.item.as_deref(), game.hand.from_slot, &from_now, target);
             let before = game.hand.clone();
             game.apply_bar(&actions);
             // As the keys do: the count a fast transfer left is forgotten once the hand's item changes.
@@ -1487,7 +1495,7 @@ fn send_build(game: &Game, press: u32, mut command: Command) {
 /// `floor_brush::laid`). Nothing is sent for ghost builds (Shift, or a ghost mode) or when the inventory has
 /// none of the item, but the drag still follows the brush, so letting go of Shift doesn't fill a line.
 fn lay_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, shift: bool) {
-    let pressed = std::mem::take(&mut c.build_pressed);
+    let pressed = c.floor_press();
     let Some(floor) = game.floor.as_ref() else { return };
     if c.build.is_none() {
         return;

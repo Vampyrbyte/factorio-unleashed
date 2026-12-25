@@ -155,6 +155,15 @@ Positions, icons, faint items, colours and the selected look match. To fix, each
 6. `Control` for `rotate-active-quick-bars` (default X): with the shown rows' pages a, b, c it sends b, c, a.
 7. A bar click logs `hand_line` and calls `forget_hand_left` as `hand_keys` does.
 
+### QB3b, review round (decisions)
+
+1. A held mine stops over the bar: `Controls::due` gets an `over_bar` flag. Over the bar it sends no `Mine` and stops a running mine once (`MineStop`); the mine key stays held, so mining starts again (same press) when the mouse leaves the bar. Tested on `due`.
+2. A floor drag cut off by the bar starts afresh at the mouse's way back in, with the build key still held, as a new press does: its brush is laid there (`floor_press`). Nothing is joined across the bar. Tested.
+3. The drop key over the bar does nothing, pressed or held: no spot over the bar. Shooting is unchanged.
+4. A move (click on an empty slot with an item from another slot) clears the source slot only while that slot still holds the item in the hand; the hand empties either way. `click` takes the source slot's current item. Tested.
+5. The held actions that wait over the bar keep their single `over_bar` gate in `redraw`; no separate function (a function of that one flag would add nothing). The mine's pause is the `due` flag (1).
+6. Auto case `play-quickbar-mines-nothing-beneath`: hold the mine key on open ground, move onto slot 1, wait, release. Twelve wooden chests stand under the bar at zoom 2 (dx -3 to -1, dy 3 to 6, which covers slot 1's tile for both an 800x600 and a 1280x720 window); all must stay and the inventory must not change. Zoom 2 keeps the chests within the bar's reach of 10 tiles.
+
 ## QB3c: script, harness, cases (`app/src/input_script.rs`, `tools/capture`)
 
 1. Steps `{"quickbar": N}` (1 to 10: the mouse over slot N of the top row; another number is an error; sets `cursor` and `cursor_inside` at once and clears
