@@ -35,6 +35,13 @@ Run all suites: `PYTHON=/usr/bin/python3 tools/run-tests.sh` with `PYTHONDONTWRI
 
 Added after the first review: the hello's `rs` (1: the client shows a Respawn button while its character is dead), read where the hello's other fields are and documented in PROTOCOL.md's hello.
 
+After the bridge's review, in place of `asked` (steps 1, 5, 6 and 8):
+- `storage.f3d_fallen` is `{ index, tick }`. From the first `fallen_tick` after the death, the game's own countdown runs as a safety net: while the player has no character and `ticks_to_respawn` is nil, it is set to `FALLEN_TICKS` = 36000 (10 minutes). So the player also comes back in a save opened without this mod, and after a while with nobody at the button.
+- `ask_respawn()`: sets `ticks_to_respawn = 1` while there is no character and it is nil or above 1. Nothing remembers that it was asked: the button or the next tick asks again when it failed. A failed write is logged once per death.
+- `dead`'s `left` stays 0 all the while (the button works), whatever the countdown says.
+- The same-tick guard in `on_pre_player_died` goes.
+- Tests: a refused write is asked again and works later; the countdown is there on the tick after the death, `left` stays 0, the button brings it to 1, two presses respawn once; it runs out by itself: one respawn; the multiplayer test's hello says `rs` 1.
+
 ## DR2: the client knows it is dead, and shows its own health (one commit)
 
 1. `protocol/src/messages.rs`: the `me` message gains `hp: Option<u32>` and `mhp: Option<u32>`; `"dead"` parses to `ServerMsg::Dead { left: u32, at: Option<[i64; 2]> }` (`left` missing: 0; `at` from `x` and `y`, 1/256 tiles, None unless both are there). `protocol/src/lib.rs`: `Command::Respawn`, `{"t": "respawn"}`, sent as `Command::Gun` is and listed where it is.
