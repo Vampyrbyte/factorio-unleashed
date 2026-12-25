@@ -103,6 +103,13 @@ None is today's meaning: all the character has of the item.
    The label "Trash slots" is `default-bold`, white. Text: "Character" and "Trash slots" in English for now (the game's words come with the tooltips).
 4. A close button (`close_button`, `utility-sprites` `close`, 24 x 24, its right edge at the last panel's right, middle on the title line) closes it.
 
+### IV2, second round (from the first pictures beside the game's, 54642aa)
+
+Places, slots, icons, counts, hover and titles match. To fix:
+1. The panels are too dark (the frame's 45 grey instead of the game's lighter panel): `inside_shallow_frame`'s base is an `outer` piece with its own `center`. An outer piece with a `center` draws that centre over
+   its (moved) rectangle; without one the middle stays empty, as now for the shadows and glows.
+2. The empty trash slots' icon is too bright: draw it at 0.25 opacity (measured: 90 grey over the slot's 44, from a picture of 225).
+
 ## IV3: clicks (`app`)
 
 1. Pure and tested row by row of the table and of "What each click sends":
