@@ -435,6 +435,19 @@ fn draw(
     }
 }
 
+/// A count as the game shows it on a slot, cut off and never rounded (measured): the number below 1000; from 1000
+/// to 9999 one decimal and `k` (1049 is "1.0k", 1999 "1.9k"); from 10000 whole thousands (12345 is "12k"). A
+/// million and more isn't measured: whole thousands too.
+pub fn short_count(n: u32) -> String {
+    if n < 1000 {
+        n.to_string()
+    } else if n < 10_000 {
+        format!("{}.{}k", n / 1000, (n % 1000) / 100)
+    } else {
+        format!("{}k", n / 1000)
+    }
+}
+
 /// An item's count at the bottom right of its icon at `icon_at` (the 32 pixel box at interface scale `s`): its
 /// right edge at the icon's, its baseline 2 pixels above the icon's bottom (measured).
 fn count_text(
@@ -449,7 +462,7 @@ fn count_text(
     let Some(font) = gui.fonts.get("count-font") else { return };
     let at = TextAt { x: icon_at[0] + ICON * s, y: icon_at[1] + (ICON - 2.0) * s, align: Align::Right, middle: false };
     let outline = if font.border { s as f32 } else { 0.0 };
-    ui.text(renderer, out, font, font.size * s as f32, &count.to_string(), at, WHITE, outline);
+    ui.text(renderer, out, font, font.size * s as f32, &short_count(count), at, WHITE, outline);
 }
 
 #[cfg(test)]
@@ -515,6 +528,20 @@ mod tests {
         assert_eq!(slot_index(&[1, 2], 1, 0), 10, "a row on page 2 starts at slot 11");
         assert_eq!(slot_index(&[3], 4, 2), 2, "a row with no page is page 1");
         assert_eq!(slot_index(&[12], 0, 0), 90, "a page out of range is clamped to 10");
+    }
+
+    #[test]
+    fn counts_are_cut_off_as_the_game_shows_them() {
+        assert_eq!(short_count(0), "0");
+        assert_eq!(short_count(999), "999");
+        assert_eq!(short_count(1000), "1.0k");
+        assert_eq!(short_count(1049), "1.0k");
+        assert_eq!(short_count(1099), "1.0k");
+        assert_eq!(short_count(1999), "1.9k");
+        assert_eq!(short_count(9999), "9.9k");
+        assert_eq!(short_count(10000), "10k");
+        assert_eq!(short_count(12345), "12k");
+        assert_eq!(short_count(100501), "100k");
     }
 
     #[test]

@@ -627,7 +627,8 @@ pub enum ServerMsg {
         orientation: f32,
     },
     /// `qb`: the quickbar: the active page (1-10) and its 100 slots' item names ("" empty). `pages` is each
-    /// row's page (1-10, the top row first); `[page]` when the bridge sends none.
+    /// row's page (1-10, the top row first, four rows); a row the bridge doesn't give is the page after the one
+    /// above, from `p` for the top row.
     Quickbar {
         page: u32,
         pages: Vec<u32>,
@@ -755,9 +756,13 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "qb" => {
                 let page = v.get("p").and_then(Value::as_u64).map_or(1, |p| p as u32);
                 let listed: Vec<u32> = array(&v, "pg").iter().filter_map(Value::as_u64).map(|p| p as u32).collect();
+                // A row the bridge doesn't give is the page after the one above (from `p` for the top row).
+                let pages = (0..4u32)
+                    .map(|row| listed.get(row as usize).copied().unwrap_or((page.clamp(1, 10) - 1 + row) % 10 + 1))
+                    .collect();
                 ServerMsg::Quickbar {
                     page,
-                    pages: if listed.is_empty() { vec![page] } else { listed },
+                    pages,
                     items: array(&v, "l").iter().map(|item| item.as_str().unwrap_or_default().to_string()).collect(),
                 }
             }
@@ -1584,10 +1589,26 @@ mod tests {
         let env = parse_line(r#"{"t":"qb","p":2,"sel":0,"held":"","l":["iron-chest","",5]}"#).unwrap();
         let ServerMsg::Quickbar { page, pages, items } = env.msg else { panic!("not qb") };
         assert_eq!(page, 2);
-        assert_eq!(pages, [2], "no pg: the active page only");
+        assert_eq!(pages, [2, 3, 4, 5], "no pg: each row is the page after the one above");
         assert_eq!(items, ["iron-chest", "", ""]);
         let env = parse_line(r#"{"t":"qb","l":[]}"#).unwrap();
         assert!(matches!(env.msg, ServerMsg::Quickbar { page: 1, .. }));
+    }
+
+    #[test]
+    fn an_older_bridge_s_rows_are_the_pages_after_each_other_from_the_top_row() {
+        // Page 1 without pg: rows 1 and 2 are pages 1 and 2, not 1 and 1.
+        let env = parse_line(r#"{"t":"qb","p":1,"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!(pages, [1, 2, 3, 4]);
+        // Page 10 wraps to 1 after it.
+        let env = parse_line(r#"{"t":"qb","p":10,"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!(pages, [10, 1, 2, 3]);
+        // A short pg keeps its rows and fills the rest from the top row's page.
+        let env = parse_line(r#"{"t":"qb","p":4,"pg":[7],"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!(pages, [7, 5, 6, 7]);
     }
 
     #[test]

@@ -133,6 +133,13 @@ Positions, icons, faint items, colours and the selected look match. To fix, each
    (all black), so an interface drawn under the night lighting fails it; and a one pixel checker added before two atlas growths, then drawn 1:1,
    comes out exact in every pixel.
 
+5. Counts are shortened as measured in the game, cut off and never rounded: below 1000 the number; 1000 to 9999 one decimal and
+   `k` (1000 "1.0k", 1049 "1.0k", 1099 "1.0k", 1999 "1.9k", 9999 "9.9k"); from 10000 whole thousands (10000 "10k", 12345 "12k",
+   100501 "100k"). From a million on isn't measured: whole thousands. Used for slots and for the count beside the mouse. A pure
+   function, tested on these values.
+6. With an older bridge that sends no `pg`, the missing rows get `(p + row - 1) % 10 + 1` (row from 0): rows 1 and 2 are pages 1
+   and 2, not 1 and 1. Tested.
+
 ## QB3b: clicks (`protocol`, `app`)
 
 1. `Command::QuickbarSet { slot: u32, item: String }`, sent as `{"t":"qb_set","i":slot,"item":item}` (`""` clears), and `Command::QuickbarPage { row: u32, page: u32 }`,
