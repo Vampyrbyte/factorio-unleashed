@@ -587,6 +587,8 @@ impl App {
                 self.set_script_modifiers();
             }
             Step::Mouse(p) => self.script_mouse = Some(DVec2::from(p)),
+            // `cursor` keeps the pixel the last frame gave it.
+            Step::MouseStays => self.script_mouse = None,
             Step::Shift(on) => {
                 self.script_shift = on;
                 self.set_script_modifiers();

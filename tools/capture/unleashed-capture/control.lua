@@ -2199,6 +2199,7 @@ end
 -- list or inventory arrives as [].
 -- The entities are the player's and the enemy's. An entity of the enemy has "force":"enemy"; the player's have no
 -- "force" field. "gun" is the name of the character's selected gun, left out when there is none.
+-- "stands" is {"dx","dy"}, the character's position in tiles from the tile's corner, left out without one.
 -- "character" is the character's unit number, 0 when there is none (a respawn gives a new one).
 local function state(msg)
   local player = game.get_player(1)

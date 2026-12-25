@@ -5,7 +5,7 @@
 //!
 //! The file is JSON: `{"steps": [...]}`, where each step is one of `{"wait_ms": N}`,
 //! `{"press": NAME}`, `{"release": NAME}`, `{"tap": NAME}`, `{"mouse": [X, Y]}` (world tiles),
-//! `{"shift": BOOL}`, `{"shot": "NAME.png"}` and `{"exit": true}`.
+//! `{"mouse_stays": true}`, `{"shift": BOOL}`, `{"shot": "NAME.png"}` and `{"exit": true}`.
 //!
 //! `shot` writes the frame drawn next, as `NAME.png` in the script's folder. NAME is a plain file name ending
 //! in `.png` (no folders), or the script is refused when it is read. The file is written in the background and
@@ -30,8 +30,10 @@ pub enum Step {
     Release(Control),
     /// Presses a control and lets go on the next frame.
     Tap(Control),
-    /// Moves the mouse to this world position, in tiles.
+    /// Moves the mouse to this world position, in tiles, and keeps it there as the view moves.
     Mouse([f64; 2]),
+    /// From now on the mouse keeps its place on the screen instead, as a player's does while zooming.
+    MouseStays,
     /// Holds Shift (or lets it go) for the script's own input.
     Shift(bool),
     /// Writes the frame drawn next to the script, as this plain `.png` file name.
@@ -48,6 +50,7 @@ impl fmt::Display for Step {
             Step::Release(c) => write!(f, "release {}", c.name()),
             Step::Tap(c) => write!(f, "tap {}", c.name()),
             Step::Mouse([x, y]) => write!(f, "mouse {x},{y}"),
+            Step::MouseStays => write!(f, "mouse stays"),
             Step::Shift(on) => write!(f, "shift {}", if *on { "on" } else { "off" }),
             Step::Shot(name) => write!(f, "shot {name}"),
             Step::Exit => write!(f, "exit"),
@@ -142,6 +145,12 @@ fn parse_step(v: &Value) -> Result<Step> {
             let coord = |v: &Value| v.as_f64().context("mouse needs [X, Y] numbers");
             Step::Mouse([coord(&xy[0])?, coord(&xy[1])?])
         }
+        "mouse_stays" => {
+            if value.as_bool() != Some(true) {
+                bail!("mouse_stays needs true");
+            }
+            Step::MouseStays
+        }
         "shift" => Step::Shift(value.as_bool().context("shift needs true or false")?),
         "shot" => Step::Shot(png_name(value)?),
         "exit" => {
@@ -196,6 +205,7 @@ mod tests {
                 {"release": "build"},
                 {"tap": "rotate"},
                 {"mouse": [1.5, -2]},
+                {"mouse_stays": true},
                 {"shift": true},
                 {"exit": true}
             ]}"#,
@@ -209,6 +219,7 @@ mod tests {
                 Step::Release(Control::Build),
                 Step::Tap(Control::Rotate),
                 Step::Mouse([1.5, -2.0]),
+                Step::MouseStays,
                 Step::Shift(true),
                 Step::Exit,
             ]
