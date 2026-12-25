@@ -156,12 +156,15 @@ impl Ui {
         }
     }
 
-    /// One piece stretched over `at`: each part that has its picture is a quad. An outer piece's edges are moved
-    /// by its shifts first.
+    /// One piece over `at`: each part that has its picture is a quad. An outer piece is drawn round the rectangle
+    /// `at` moved by its shifts: its corners and sides lie outside that, and its middle is not drawn.
     fn piece(&mut self, out: &mut Vec<UiQuad>, piece: &Piece, at: [f64; 4], scale: f64) {
-        let k = f64::from(piece.scale) * scale;
-        let dst = if piece.outer { outer(at, piece.shift, k) } else { at };
-        for (src, rect) in nine_parts(piece, dst, k) {
+        let parts = if piece.outer {
+            outer_parts(piece, at, scale)
+        } else {
+            nine_parts(piece, at, f64::from(piece.scale) * scale, false)
+        };
+        for (src, rect) in parts {
             let sprite = SpriteRect { file: piece.file.clone(), x: src[0], y: src[1], w: src[2], h: src[3] };
             if let Some(region) = self.region(&sprite) {
                 out.push(quad(rect, region, piece.tint));
@@ -183,15 +186,16 @@ impl Ui {
         }
     }
 
-    /// One line of `text` in `font` at `px` pixels, placed by `at`, in `colour`. With `outline` pixels above 0 a
-    /// dark outline of that width goes round it. Nothing when the font can't be read.
+    /// One line of `text` in `font` with the em size `em` (pixels, the font's `size` times the scale), placed by
+    /// `at`, in `colour`. With `outline` pixels above 0 a dark outline of that width goes round it. Nothing when
+    /// the font can't be read.
     #[allow(clippy::too_many_arguments)]
     pub fn text(
         &mut self,
         renderer: &mut Renderer,
         out: &mut Vec<UiQuad>,
         font: &FontStyle,
-        px: f32,
+        em: f32,
         text: &str,
         at: TextAt,
         colour: [f32; 4],
@@ -200,7 +204,11 @@ impl Ui {
         if !self.load_font(&font.from) {
             return;
         }
-        let size = px.round().max(1.0);
+        let size = {
+            let Some(Some(face)) = self.fonts.get(&font.from) else { return };
+            let upem = face.units_per_em().filter(|u| *u > 0.0).unwrap_or(1.0);
+            text_px(em, face.ascent_unscaled(), face.descent_unscaled(), upem).round().max(1.0)
+        };
         // The pen's place of each character along the line, the line's width, and half of ascent plus descent.
         let (pens, width, half) = {
             let Some(Some(face)) = self.fonts.get(&font.from) else { return };
@@ -307,10 +315,27 @@ fn split(start: u32, edge: u32, total: u32, middle: Option<(u32, u32)>) -> [(u32
     [(start, edge), middle, (start + total.saturating_sub(edge), edge)]
 }
 
+/// The parts of an outer piece over `at` at window scale `scale`: its corners and sides, drawn outside the
+/// rectangle `at` moved by its shifts on each side, and no middle.
+fn outer_parts(p: &Piece, at: [f64; 4], scale: f64) -> Vec<([u32; 4], [f64; 4])> {
+    let k = f64::from(p.scale) * scale;
+    let inner = outer(at, p.shift, k);
+    let edge = f64::from(p.corner) * k;
+    let frame = [inner[0] - edge, inner[1] - edge, inner[2] + 2.0 * edge, inner[3] + 2.0 * edge];
+    nine_parts(p, frame, k, true)
+}
+
+/// The pixel size to rasterise a face at, from a font's em size and its metrics. ab_glyph's scale is the height
+/// from the ascent to the descent, so the em is scaled by that height over the units per em.
+pub fn text_px(em: f32, ascent: f32, descent: f32, units_per_em: f32) -> f32 {
+    em * (ascent - descent) / units_per_em
+}
+
 /// The nine parts of a piece stretched over `dst` (x, y, width, height, in pixels) when its sheet pixels are
 /// `k` screen pixels each: each part's sheet rectangle (x, y, w, h) with its screen rectangle. The corners keep
-/// their size (`corner` times `k`) and the middle takes the rest. Parts with no size are left out.
-pub fn nine_parts(p: &Piece, dst: [f64; 4], k: f64) -> Vec<([u32; 4], [f64; 4])> {
+/// their size (`corner` times `k`) and the middle takes the rest. Parts with no size are left out, and so is the
+/// middle when `skip_middle` is set.
+pub fn nine_parts(p: &Piece, dst: [f64; 4], k: f64, skip_middle: bool) -> Vec<([u32; 4], [f64; 4])> {
     let (x, y, c) = (p.x, p.y, p.corner);
     let mid_x = p.centre.map(|r| (r[0], r[2]));
     let mid_y = p.centre.map(|r| (r[1], r[3]));
@@ -331,7 +356,8 @@ pub fn nine_parts(p: &Piece, dst: [f64; 4], k: f64) -> Vec<([u32; 4], [f64; 4])>
     let mut parts = Vec::new();
     for (i, col) in cols.iter().enumerate() {
         for (j, row) in rows.iter().enumerate() {
-            if col.1 > 0 && row.1 > 0 && widths[i] > 0.0 && heights[j] > 0.0 {
+            let middle = i == 1 && j == 1;
+            if col.1 > 0 && row.1 > 0 && widths[i] > 0.0 && heights[j] > 0.0 && !(skip_middle && middle) {
                 parts.push(([col.0, row.0, col.1, row.1], [xs[i], ys[j], widths[i], heights[j]]));
             }
         }
@@ -367,7 +393,7 @@ mod tests {
     #[test]
     fn a_corner_piece_is_nine_parts_with_one_pixel_sides() {
         // Corners of 8 sheet pixels (4 on screen at scale 0.5), the sides 1 pixel wide and stretched.
-        let parts = nine_parts(&piece(312, 744, 8, None, None), [10.0, 20.0, 100.0, 40.0], 0.5);
+        let parts = nine_parts(&piece(312, 744, 8, None, None), [10.0, 20.0, 100.0, 40.0], 0.5, false);
         assert_eq!(parts.len(), 9);
         assert_eq!(parts[0], ([312, 744, 8, 8], [10.0, 20.0, 4.0, 4.0]), "the top left corner");
         assert_eq!(parts[4], ([320, 752, 1, 1], [14.0, 24.0, 92.0, 32.0]), "the middle stretches");
@@ -379,7 +405,7 @@ mod tests {
     #[test]
     fn a_square_piece_keeps_its_border_and_takes_the_rest_in_the_middle() {
         // The slot's base: an 80 pixel square at (0, 736) with 4-pixel edges, drawn 40 pixels on screen.
-        let parts = nine_parts(&piece(0, 736, 4, Some([80, 80]), None), [0.0, 0.0, 40.0, 40.0], 0.5);
+        let parts = nine_parts(&piece(0, 736, 4, Some([80, 80]), None), [0.0, 0.0, 40.0, 40.0], 0.5, false);
         assert_eq!(parts.len(), 9);
         assert_eq!(parts[4], ([4, 740, 72, 72], [2.0, 2.0, 36.0, 36.0]));
         assert_eq!(parts[8], ([76, 812, 4, 4], [38.0, 38.0, 2.0, 2.0]), "the bottom right edge");
@@ -387,7 +413,7 @@ mod tests {
 
     #[test]
     fn a_centre_only_piece_is_one_stretched_part() {
-        let parts = nine_parts(&piece(0, 0, 0, None, Some([42, 8, 1, 1])), [5.0, 5.0, 30.0, 30.0], 0.5);
+        let parts = nine_parts(&piece(0, 0, 0, None, Some([42, 8, 1, 1])), [5.0, 5.0, 30.0, 30.0], 0.5, false);
         assert_eq!(parts, [([42, 8, 1, 1], [5.0, 5.0, 30.0, 30.0])]);
     }
 
@@ -396,6 +422,33 @@ mod tests {
         // Top 4, right -4, bottom -4, left 4 sheet pixels at 1 screen pixel each: the shadow is inset by 4 on each side.
         let shifted = outer([10.0, 20.0, 100.0, 40.0], [4.0, -4.0, -4.0, 4.0], 1.0);
         assert_eq!(shifted, [14.0, 24.0, 92.0, 32.0]);
+    }
+
+    #[test]
+    fn an_outer_piece_is_drawn_round_its_moved_rectangle_with_no_middle() {
+        // Corners of 8 sheet pixels (4 on screen) and the shifts of the test above, at half their size on screen
+        // (the piece's scale 0.5): the rectangle (10, 20, 100 x 40) moves in to (12, 22, 96 x 36).
+        let p = Piece { outer: true, shift: [4.0, -4.0, -4.0, 4.0], ..piece(312, 744, 8, None, None) };
+        let parts = outer_parts(&p, [10.0, 20.0, 100.0, 40.0], 1.0);
+        assert_eq!(parts.len(), 8, "four corners and four sides, no middle");
+        let inner = [12.0, 22.0, 96.0, 36.0];
+        for (_, r) in &parts {
+            let outside = r[0] + r[2] <= inner[0]
+                || r[0] >= inner[0] + inner[2]
+                || r[1] + r[3] <= inner[1]
+                || r[1] >= inner[1] + inner[3];
+            assert!(outside, "{r:?} lies over the moved rectangle");
+        }
+        assert!(parts.iter().any(|(_, r)| *r == [8.0, 18.0, 4.0, 4.0]), "the top left corner, outside");
+        assert!(parts.iter().any(|(_, r)| *r == [12.0, 18.0, 96.0, 4.0]), "the top side spans the moved rectangle");
+    }
+
+    #[test]
+    fn a_font_size_is_its_em_scaled_to_the_ascent_to_descent_height() {
+        // Ascent 0.9 and descent -0.3 em: 1.2 em from top to bottom, so a 10 pixel em is 12 pixels of scale.
+        assert!((text_px(10.0, 0.9, -0.3, 1.0) - 12.0).abs() < 1e-4);
+        // The same metrics in 2000 units per em.
+        assert!((text_px(10.0, 1800.0, -600.0, 2000.0) - 12.0).abs() < 1e-4);
     }
 
     #[test]

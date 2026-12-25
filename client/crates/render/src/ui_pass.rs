@@ -443,9 +443,42 @@ mod tests {
     #[ignore = "needs a GPU"]
     fn quads_are_drawn_the_same_at_night() {
         let mut renderer = Renderer::new_offscreen((64, 64)).expect("a Vulkan adapter");
-        renderer.set_night_lut(&crate::tests::identity_strip(), 256, 16).expect("the table size");
+        // A table that changes every colour to black: the scene goes black, the interface must not.
+        let black = [0, 0, 0, 255].repeat(256 * 16);
+        renderer.set_night_lut(&black, 256, 16).expect("the table size");
         renderer.set_lighting(Lighting { lut_weight: 1.0, grey: 0.0 });
         check_quad(&mut renderer);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_checker_added_before_two_growths_is_exact_after_them() {
+        let mut renderer = Renderer::new_offscreen((64, 64)).expect("a Vulkan adapter");
+        // An 8 by 8 checker of single pixels, red and blue, added while the atlas has its first page.
+        let checker: Vec<u8> =
+            (0..64).flat_map(|i| if (i % 8 + i / 8) % 2 == 0 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect();
+        let region = renderer.add_ui_picture(8, 8, &checker).expect("room in the atlas");
+        // Big pictures, one page each, until the atlas has grown twice (layer 2 is in its fourth page).
+        let big = vec![128u8; 2000 * 2000 * 4];
+        let mut layer = 0;
+        while layer < 2 {
+            layer = renderer.add_ui_picture(2000, 2000, &big).expect("room in the atlas").layer;
+        }
+        let (view, sprite) = white(&mut renderer);
+        let sprites = std::slice::from_ref(&sprite);
+        let base = renderer.capture(&view, sprites, &[]).expect("an undrawn capture");
+        renderer.set_ui(&[UiQuad { at: [8.0, 8.0], size: [8.0, 8.0], region, tint: [1.0; 4] }]);
+        let over = renderer.capture(&view, sprites, &[]).expect("a capture with the quad");
+        for (i, px) in over.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i % 64, i / 64);
+            let inside = (8..16).contains(&x) && (8..16).contains(&y);
+            let want = if inside {
+                if ((x - 8) + (y - 8)) % 2 == 0 { [255, 0, 0] } else { [0, 0, 255] }
+            } else {
+                [base[i * 4], base[i * 4 + 1], base[i * 4 + 2]]
+            };
+            assert_eq!(px[..3], want, "the pixel at ({x}, {y})");
+        }
     }
 
     #[test]
