@@ -92,6 +92,40 @@ pub fn health_thresholds(dump: &Value) -> [f32; 2] {
     [at(1, 1.0 / 3.0), at(2, 2.0 / 3.0)]
 }
 
+/// What a capsule item does when used from the hand (`capsule_action`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapsuleLook {
+    /// Used on the character itself (`use-on-self`: a fish), not thrown.
+    pub on_self: bool,
+    /// How far it can be thrown, in tiles (`attack_parameters.range`; 0 for `on_self`).
+    pub range: f64,
+    /// Ticks between two uses (`attack_parameters.cooldown`).
+    pub cooldown: f64,
+}
+
+impl CapsuleLook {
+    /// Reads a prototype's `capsule_action`: `use-on-self`, `throw` and `destroy-cliffs` are kept, any other
+    /// type (remotes) is not. None too without `attack_parameters`. A missing range or cooldown is 0.
+    pub fn from_prototype(proto: &Value) -> Option<Self> {
+        let action = proto.get("capsule_action")?;
+        let on_self = match action.get("type")?.as_str()? {
+            "use-on-self" => true,
+            "throw" | "destroy-cliffs" => false,
+            _ => return None,
+        };
+        let attack = action.get("attack_parameters")?;
+        Some(Self {
+            on_self,
+            range: if on_self { 0.0 } else { graphics::num(attack, "range").unwrap_or(0.0) },
+            cooldown: graphics::num(attack, "cooldown").unwrap_or(0.0),
+        })
+    }
+}
+
+/// The colour of the range circle a thrown capsule shows (`utility-constants.default`, premultiplied), as the
+/// game has it when the dump gives none.
+pub const CAPSULE_RANGE_COLOUR: [f32; 4] = [0.05, 0.1, 0.05, 0.15];
+
 /// Every entity and tile prototype's graphics, by prototype name.
 #[derive(Default)]
 pub struct GraphicsDb {
@@ -131,6 +165,11 @@ pub struct GraphicsDb {
     /// The night colour table (256 x 16 RGBA8): filled by the caller (it reads the install, see
     /// [`lighting::load_lut`]).
     pub night_lut: Option<image::RgbaImage>,
+    /// Capsule items (any prototype with a `capsule_action`), by name: what using them from the hand does.
+    pub capsules: HashMap<String, CapsuleLook>,
+    /// The colour of the range circle a thrown capsule shows (premultiplied). Set by `from_dump`; zero
+    /// without a dump.
+    pub capsule_range_colour: [f32; 4],
     /// Entity prototypes with no drawable picture found, by type (for coverage reports).
     pub missing: BTreeMap<String, Vec<String>>,
     /// What blocks a character, and the tiles' walking speeds (see [`collision`]).
@@ -224,6 +263,11 @@ impl GraphicsDb {
             }
             mark
         });
+        db.capsule_range_colour = dump
+            .get("utility-constants")
+            .and_then(|u| u.get("default"))
+            .and_then(|c| c.get("capsule_range_visualization_color"))
+            .map_or(CAPSULE_RANGE_COLOUR, |c| graphics::colour(Some(c)));
         db.health_pips = HealthPips::from_dump(dump);
         db.health_thresholds = health_thresholds(dump);
         db.power = power::PowerDb::from_dump(dump);
@@ -318,6 +362,9 @@ impl GraphicsDb {
             for (name, proto) in protos {
                 if let Some(i) = ItemGraphics::from_prototype(proto) {
                     db.items.insert(name.clone(), i);
+                }
+                if let Some(c) = CapsuleLook::from_prototype(proto) {
+                    db.capsules.insert(name.clone(), c);
                 }
             }
         }
@@ -461,6 +508,45 @@ mod tests {
         assert_eq!(db.gun_slow_down.len(), 1, "a gun without a factor is not kept");
         assert!((db.gun_slow_down["submachine-gun"] - 0.7).abs() < 1e-6);
         assert!(GraphicsDb::from_dump(&json!({})).gun_slow_down.is_empty());
+    }
+
+    #[test]
+    fn capsules_are_read_by_their_action_type() {
+        let dump = json!({
+            "capsule": {
+                "grenade": {"capsule_action": {"type": "throw", "attack_parameters": {
+                    "cooldown": 30, "range": 15}}},
+                "cliff-explosives": {"capsule_action": {"type": "destroy-cliffs", "attack_parameters": {
+                    "cooldown": 60, "range": 10}}},
+                "raw-fish": {"capsule_action": {"type": "use-on-self", "attack_parameters": {
+                    "cooldown": 30, "range": 0}}},
+                "remote": {"capsule_action": {"type": "throw-remote"}},
+            },
+            "item": {"no-attack": {"capsule_action": {"type": "throw"}}},
+        });
+        let db = GraphicsDb::from_dump(&dump);
+        assert_eq!(db.capsules["grenade"], CapsuleLook { on_self: false, range: 15.0, cooldown: 30.0 });
+        assert_eq!(db.capsules["cliff-explosives"], CapsuleLook { on_self: false, range: 10.0, cooldown: 60.0 });
+        assert_eq!(db.capsules["raw-fish"], CapsuleLook { on_self: true, range: 0.0, cooldown: 30.0 });
+        assert!(!db.capsules.contains_key("remote"), "an action of another type is not kept");
+        assert!(!db.capsules.contains_key("no-attack"), "an action without attack parameters is not kept");
+        assert_eq!(db.capsules.len(), 3);
+    }
+
+    #[test]
+    fn a_missing_range_or_cooldown_is_zero() {
+        let proto = json!({"capsule_action": {"type": "throw", "attack_parameters": {}}});
+        assert_eq!(
+            CapsuleLook::from_prototype(&proto),
+            Some(CapsuleLook { on_self: false, range: 0.0, cooldown: 0.0 })
+        );
+    }
+
+    #[test]
+    fn the_range_colour_is_the_utility_constant_or_the_documented_default() {
+        let dump = json!({"utility-constants": {"default": {"capsule_range_visualization_color": [0.5, 0.25, 0, 1]}}});
+        assert_eq!(GraphicsDb::from_dump(&dump).capsule_range_colour, [0.5, 0.25, 0.0, 1.0]);
+        assert_eq!(GraphicsDb::from_dump(&json!({})).capsule_range_colour, [0.05, 0.1, 0.05, 0.15]);
     }
 
     #[test]

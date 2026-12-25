@@ -157,6 +157,15 @@ pub enum Command {
         y: i64,
         slot: Option<u32>,
     },
+    /// Use the hand's `item` (a capsule) on the spot `x`, `y` (tiles, sent as 1/256 tile): thrown there, or
+    /// eaten when it is used on the character (the bridge decides). `slot`: the main inventory slot (1-based)
+    /// the hand holds it from (`hs`).
+    Throw {
+        item: String,
+        x: f64,
+        y: f64,
+        slot: Option<u32>,
+    },
     /// Ctrl + click: put the hand's stack into `target` (`held`), or take what it has out (`held` None).
     /// `half`: half the stack (the split control). `held` is sent with the hand's stack and its drag
     /// (see `HeldStack`).
@@ -411,6 +420,7 @@ impl Session {
             | Command::PoleWires { .. }
             | Command::Fast { .. }
             | Command::Drop { .. }
+            | Command::Throw { .. }
             | Command::PasteSettings { .. }
             | Command::LayFloor { .. }
             | Command::MineFloor { .. }
@@ -607,6 +617,13 @@ fn command_json(c: &Command) -> Vec<Value> {
         }
         Command::Drop { item, x, y, slot } => {
             let mut m = json!({"t": "drop", "item": item, "x": x, "y": y});
+            if let Some(slot) = slot {
+                m["hs"] = json!(slot);
+            }
+            m
+        }
+        Command::Throw { item, x, y, slot } => {
+            let mut m = json!({"t": "throw", "item": item, "x": fixed(*x), "y": fixed(*y)});
             if let Some(slot) = slot {
                 m["hs"] = json!(slot);
             }
@@ -941,6 +958,16 @@ mod tests {
             [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680, "hs": 3})]
         );
         assert_eq!(command_json(&drop(None)), [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680})]);
+    }
+
+    #[test]
+    fn throw_says_what_where_in_fixed_point_and_which_slot_only_when_given() {
+        let throw = |slot| Command::Throw { item: "grenade".into(), x: -8.5, y: 0.25, slot };
+        assert_eq!(
+            command_json(&throw(Some(3))),
+            [json!({"t": "throw", "item": "grenade", "x": -2176, "y": 64, "hs": 3})]
+        );
+        assert_eq!(command_json(&throw(None)), [json!({"t": "throw", "item": "grenade", "x": -2176, "y": 64})]);
     }
 
     #[test]

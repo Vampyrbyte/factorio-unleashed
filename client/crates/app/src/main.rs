@@ -56,7 +56,8 @@ use belt_drag::start_due;
 use belts::dir4;
 use camera::{Camera, PanKeys};
 use control::{
-    BuildMode, Controls, EachEntity, FastDrag, RepairHold, build_due, fast_mode, ghost_builds, mines, turn_ghost,
+    BuildMode, Controls, EachEntity, FastDrag, RepairHold, build_due, fast_mode, ghost_builds, mines_now, starts_use,
+    turn_ghost,
 };
 use floor_brush::FloorVerdict;
 use game::{Game, pose_velocity};
@@ -634,11 +635,14 @@ impl App {
                 *flag = pressed;
             }
         }
+        // With a capsule in the hand, the use-item control uses it, and that press doesn't mine (the right
+        // button is both by default). Not while spectating or in the map view.
+        let capsule = !spectate && !c.map && self.game.as_ref().is_some_and(|g| g.held_capsule().is_some());
         // Mining and picking up are off in the map view, where a click drags the camera. A fast
         // transfer (Ctrl + click) is not mining, though the right button is the mine control too.
         if !spectate && kb.held(Control::Mine, input) {
             let was = c.mine;
-            c.mine = pressed && !c.map && mines(kb, input, mods);
+            c.mine = pressed && !c.map && mines_now(kb, input, mods, capsule);
             if !c.mine {
                 c.floor_mine = None;
             } else if !was {
@@ -659,6 +663,13 @@ impl App {
         }
         if !pressed && kb.held(Control::PasteSettings, input) {
             c.paste = None;
+        }
+        // The use-item press with a capsule in the hand starts a use (see `UseHold`); letting go of its input ends it.
+        if pressed && starts_use(kb, input, mods, capsule) {
+            c.use_hold.press(input);
+        }
+        if !pressed {
+            c.use_hold.release(input);
         }
         // A press of a fast transfer starts a drag with the hand's item (none: taking items out).
         if !spectate
@@ -711,6 +722,7 @@ impl App {
             self.controls.paste = None;
             self.controls.shoot = None;
             self.controls.drop = None;
+            self.controls.use_hold.stop();
             self.controls.stop_building();
             self.sync_pan();
         }
@@ -916,6 +928,7 @@ impl App {
                 }
                 build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                 repair_with_hand(game, &mut self.controls, now);
+                throw_with_hand(game, &mut self.controls, pose.map(|p| p.pos), spot, now);
                 fast_with_hand(game, &mut self.controls);
                 // A held drop key drops again every `DROP_EVERY`, on the spot under the cursor in this frame.
                 if self.controls.drop_due(now)
@@ -943,6 +956,7 @@ impl App {
                 self.controls.fast = None;
                 self.controls.paste = None;
                 self.controls.shoot = None;
+                self.controls.use_hold.stop();
                 self.controls.repair = RepairHold::default();
             }
             if self.follow
@@ -1151,6 +1165,27 @@ fn repair_with_hand(game: &mut Game, c: &mut Controls, now: Instant) {
         None => Command::Repair { target: None, item: String::new(), slot: None },
     };
     game.send(command);
+}
+
+/// Uses the hand's capsule while its use key is held (see `UseHold::due`): a thrown capsule lands at `at`, the spot
+/// under the cursor (None outside the window: nothing is used); a fish is eaten by the character `me`. Nothing
+/// without a capsule in the hand or without `me`, which also ends the hold.
+fn throw_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, at: Option<[f64; 2]>, now: Instant) {
+    let (Some(capsule), Some(me)) = (game.held_capsule(), me) else {
+        c.use_hold.stop();
+        return;
+    };
+    let Some(at) = at else { return };
+    let distance = (at[0] - me[0]).hypot(at[1] - me[1]);
+    if !c.use_hold.due(now, capsule, distance) {
+        return;
+    }
+    let item = game.hand.item.clone().unwrap_or_default();
+    let slot = held_slot(&game.world.main_slots, &item);
+    let spot = if capsule.on_self { me } else { at };
+    log::info!("used {item}");
+    game.send(Command::Throw { item, x: spot[0], y: spot[1], slot });
+    game.forget_hand_left();
 }
 
 /// Sends a fast transfer drag's command for the entity under the cursor, when the drag is due there (see

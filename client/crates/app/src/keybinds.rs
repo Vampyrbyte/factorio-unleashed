@@ -57,6 +57,8 @@ pub enum Control {
     ShootSelected,
     /// Switch to the next gun (C by default).
     NextWeapon,
+    /// Use the item in the hand: throw a capsule, or eat a fish (right mouse button by default, as mine).
+    UseItem,
     /// quick-bar-button-1 to 10: the number (1-10).
     QuickBar(u8),
 }
@@ -77,7 +79,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 40] = [
+    pub const ALL: [Control; 41] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -108,6 +110,7 @@ impl Control {
         Control::ShootEnemy,
         Control::ShootSelected,
         Control::NextWeapon,
+        Control::UseItem,
         Control::QuickBar(1),
         Control::QuickBar(2),
         Control::QuickBar(3),
@@ -153,6 +156,7 @@ impl Control {
             Control::ShootEnemy => "shoot-enemy",
             Control::ShootSelected => "shoot-selected",
             Control::NextWeapon => "next-weapon",
+            Control::UseItem => "use-item",
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
@@ -362,7 +366,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 40] = [
+const DEFAULTS: [(&str, &str, &str); 41] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -393,6 +397,7 @@ const DEFAULTS: [(&str, &str, &str); 40] = [
     ("shoot-enemy", "SPACE", ""),
     ("shoot-selected", "SHIFT + SPACE", ""),
     ("next-weapon", "C", ""),
+    ("use-item", "mouse-button-2", ""),
     ("quick-bar-button-1", "1", ""),
     ("quick-bar-button-2", "2", ""),
     ("quick-bar-button-3", "3", ""),
@@ -748,6 +753,18 @@ mod tests {
         assert!(kb.held(Control::ShootEnemy, key(KeyCode::Space)));
         assert!(kb.pressed(Control::ShootSelected, key(KeyCode::Space), shift()));
         assert!(!kb.pressed(Control::ShootSelected, key(KeyCode::Space), Mods::default()));
+    }
+
+    #[test]
+    fn the_use_item_key_defaults_to_the_right_button_and_is_read_by_its_name() {
+        let kb = Keybinds::parse("");
+        assert_eq!(
+            kb.bindings(Control::UseItem),
+            &[Binding { mods: Mods::default(), input: Input::Mouse(MouseButton::Right) }]
+        );
+        assert_eq!(Control::from_name("use-item"), Some(Control::UseItem));
+        let kb = Keybinds::parse("[controls]\nuse-item=F\n");
+        assert_eq!(kb.bindings(Control::UseItem), &[Binding { mods: Mods::default(), input: key(KeyCode::KeyF) }]);
     }
 
     #[test]

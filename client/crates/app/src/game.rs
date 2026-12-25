@@ -8,7 +8,9 @@ use anyhow::Result;
 use glam::DVec2;
 use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints, ROLLING_STOCK};
 use unleashed_assets::collision::BoxTiles;
-use unleashed_assets::{BeltShape, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose};
+use unleashed_assets::{
+    BeltShape, CapsuleLook, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose,
+};
 use unleashed_protocol::{
     BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, Flying, GunSlot, Guns, HeldStack, NetEvent, ServerMsg, Shot,
     Target,
@@ -1195,6 +1197,13 @@ impl Game {
         self.forget_hand_left();
         let [x, y] = fixed_spot(at);
         Some(Command::Drop { item, x, y, slot: Some(slot) })
+    }
+
+    /// What the hand's item does as a capsule (see `CapsuleLook`). None with an empty hand, an item that
+    /// isn't a capsule, or no graphics.
+    pub fn held_capsule(&self) -> Option<CapsuleLook> {
+        let item = self.hand.item.as_deref()?;
+        self.graphics.as_ref()?.db.as_ref()?.capsules.get(item).copied()
     }
 
     /// Undoes the newest action the bridge remembers (Ctrl + Z). Logs when there is none.

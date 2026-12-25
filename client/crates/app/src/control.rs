@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use unleashed_assets::CapsuleLook;
 use unleashed_protocol::{Command, ShootMode, Target};
 
 use crate::belt_drag::BeltDrag;
@@ -115,6 +116,18 @@ pub fn mines(kb: &Keybinds, input: Input, mods: Mods) -> bool {
         && !kb.pressed(Control::CopySettings, input, mods)
 }
 
+/// Whether a press of `input` with `mods` starts a use of the hand's capsule (`UseHold::press`): with a capsule in
+/// the hand (`capsule`), the use-item control with its modifiers. Such a press doesn't start mining.
+pub fn starts_use(kb: &Keybinds, input: Input, mods: Mods, capsule: bool) -> bool {
+    capsule && kb.pressed(Control::UseItem, input, mods)
+}
+
+/// Whether a press of `input` with `mods` starts mining, with a capsule in the hand (`capsule`) or not: the
+/// mine control, but not a use of the capsule (`starts_use`). The right button is both by default.
+pub fn mines_now(kb: &Keybinds, input: Input, mods: Mods, capsule: bool) -> bool {
+    mines(kb, input, mods) && !starts_use(kb, input, mods, capsule)
+}
+
 /// Whether the hand builds now: always for a press, whatever the preview says; else where the
 /// preview is buildable and the drag is due at `fp`.
 pub fn build_due(pressed: bool, verdict: Verdict, drag: &Drag, fp: [f64; 4]) -> bool {
@@ -175,6 +188,83 @@ pub fn walk_dir(up: bool, down: bool, left: bool, right: bool) -> Option<u8> {
 /// The time between two drops while the drop key is held: 10 ticks (measured in the game).
 pub const DROP_EVERY: Duration = Duration::from_micros(166_667);
 
+/// Ticks a second, as the game counts its cooldowns.
+const TICKS_PER_SECOND: f64 = 60.0;
+
+/// The use-item key held down with a capsule in the hand: a capsule is thrown at once, then again every
+/// cooldown while the key is held (once it is back in range); a fish is eaten once per press.
+#[derive(Default)]
+pub struct UseHold {
+    /// The input that started it, while it is held.
+    held: Option<Input>,
+    /// This press has used one already.
+    used: bool,
+    /// When the last one was used, over all presses.
+    last: Option<Instant>,
+    /// Let go before `due` saw the press: the next `due` still decides, once, and then forgets the hold.
+    let_go: bool,
+    /// Pressed, and `due` hasn't seen it yet.
+    unseen: bool,
+}
+
+impl UseHold {
+    /// The use-item input pressed. A wheel turn is never let go, so it is ignored, as is a press while another
+    /// press (or the same key again) holds it.
+    pub fn press(&mut self, input: Input) {
+        if matches!(input, Input::WheelUp | Input::WheelDown) || (self.held.is_some() && !self.let_go) {
+            return;
+        }
+        self.held = Some(input);
+        self.used = false;
+        self.let_go = false;
+        self.unseen = true;
+    }
+
+    /// The use-item input let go. Only the input that started the hold ends it.
+    pub fn release(&mut self, input: Input) {
+        if self.held != Some(input) {
+            return;
+        }
+        if self.unseen {
+            self.let_go = true;
+        } else {
+            self.held = None;
+        }
+    }
+
+    /// Forgets the hold (the window lost focus, the map view opened, nothing to use). The last use is kept, so the
+    /// cooldown still counts.
+    pub fn stop(&mut self) {
+        self.held = None;
+        self.let_go = false;
+        self.unseen = false;
+    }
+
+    /// Whether a use is due at `now` with `capsule` in the hand, `distance` tiles from the character to the cursor.
+    /// False when not held; a fish only once per press; a thrown one only within its range and after its cooldown.
+    pub fn due(&mut self, now: Instant, capsule: CapsuleLook, distance: f64) -> bool {
+        self.unseen = false;
+        let cooldown = Duration::from_secs_f64(capsule.cooldown.max(0.0) / TICKS_PER_SECOND);
+        let in_reach = if capsule.on_self { !self.used } else { distance <= capsule.range };
+        let cooled = self.last.is_none_or(|last| now.saturating_duration_since(last) >= cooldown);
+        let throw = self.held.is_some() && in_reach && cooled;
+        if throw {
+            // Late frames keep the pace: when this press has used one, the next is counted from when this one was
+            // due, unless a whole further cooldown has passed (as `Controls::drop_due`).
+            self.last = Some(match self.last {
+                Some(last) if self.used && now.saturating_duration_since(last + cooldown) < cooldown => last + cooldown,
+                _ => now,
+            });
+            self.used = true;
+        }
+        if self.let_go {
+            self.held = None;
+            self.let_go = false;
+        }
+        throw
+    }
+}
+
 /// Held input, and what was last sent for it.
 #[derive(Default)]
 pub struct Controls {
@@ -202,6 +292,8 @@ pub struct Controls {
     pub fast: Option<FastDrag>,
     /// A repair held down (the build key with a repair tool over a damaged building), see `RepairHold`.
     pub repair: RepairHold,
+    /// The use-item key held down with a capsule in the hand, see `UseHold`.
+    pub use_hold: UseHold,
     /// A paste of settings held down with an empty hand (Shift + click), see `EachEntity`.
     pub paste: Option<EachEntity>,
     /// A shoot held down: the mode it asks for and the input that started it. Set by `shoot_input`.
@@ -251,6 +343,7 @@ impl Controls {
         self.floor_mine = None;
         self.floor_mining = false;
         self.drop = None;
+        self.use_hold.stop();
         self.stop_building();
     }
 
@@ -858,6 +951,149 @@ mod tests {
         c.shoot_input(&kb, space(), Mods::default(), true);
         c.shoot_input(&kb, space(), Mods { shift: true, ..Mods::default() }, true);
         assert_eq!(c.shoot, Some((ShootMode::Enemies, space())));
+    }
+
+    fn grenade() -> CapsuleLook {
+        CapsuleLook { on_self: false, range: 15.0, cooldown: 30.0 }
+    }
+
+    fn fish() -> CapsuleLook {
+        CapsuleLook { on_self: true, range: 0.0, cooldown: 30.0 }
+    }
+
+    #[test]
+    fn a_held_capsule_is_thrown_at_the_press_then_every_cooldown() {
+        let t0 = Instant::now();
+        let g = grenade();
+        let mut h = UseHold::default();
+        h.press(left());
+        assert!(h.due(t0, g, 5.0), "at the press");
+        assert!(!h.due(ms(t0, 16), g, 5.0), "not before the cooldown");
+        assert!(h.due(ms(t0, 500), g, 5.0), "at 30 ticks");
+        assert!(!h.due(ms(t0, 700), g, 5.0));
+        assert!(h.due(ms(t0, 1000), g, 5.0), "at 60 ticks");
+    }
+
+    #[test]
+    fn nothing_is_thrown_out_of_range_and_one_is_thrown_at_once_back_in_range() {
+        let t0 = Instant::now();
+        let g = grenade();
+        let mut h = UseHold::default();
+        h.press(left());
+        assert!(h.due(t0, g, 5.0));
+        assert!(!h.due(ms(t0, 100), g, 16.0), "out of range");
+        assert!(!h.due(ms(t0, 800), g, 16.0));
+        assert!(h.due(ms(t0, 900), g, 15.0), "back in range (15 is in) at once, the cooldown passed");
+        assert!(h.due(ms(t0, 1400), g, 5.0), "and held on");
+    }
+
+    #[test]
+    fn a_press_within_the_cooldown_of_the_last_throw_waits_for_it() {
+        let t0 = Instant::now();
+        let g = grenade();
+        let mut h = UseHold::default();
+        h.press(left());
+        assert!(h.due(t0, g, 5.0));
+        h.release(left());
+        h.press(left());
+        assert!(!h.due(ms(t0, 100), g, 5.0), "second press waits");
+        assert!(h.due(ms(t0, 500), g, 5.0));
+    }
+
+    #[test]
+    fn a_fish_is_eaten_once_per_press_even_held() {
+        let t0 = Instant::now();
+        let f = fish();
+        let mut h = UseHold::default();
+        h.press(left());
+        assert!(h.due(t0, f, 0.0));
+        assert!(!h.due(ms(t0, 600), f, 0.0), "held: no second fish");
+        h.release(left());
+        h.press(left());
+        assert!(h.due(ms(t0, 700), f, 0.0), "a new press eats one");
+        assert!(!h.due(ms(t0, 1400), f, 0.0));
+    }
+
+    #[test]
+    fn a_press_and_release_before_the_first_due_throws_one() {
+        let t0 = Instant::now();
+        let g = grenade();
+        let mut h = UseHold::default();
+        h.press(left());
+        h.release(left());
+        assert!(h.due(t0, g, 5.0), "a click shorter than a frame still throws");
+        assert!(!h.due(ms(t0, 1000), g, 5.0), "only one");
+        let f = fish();
+        let mut h = UseHold::default();
+        h.press(left());
+        h.release(left());
+        assert!(h.due(t0, f, 0.0));
+        assert!(!h.due(ms(t0, 1000), f, 0.0));
+    }
+
+    #[test]
+    fn a_wheel_turn_is_ignored() {
+        let t0 = Instant::now();
+        let mut h = UseHold::default();
+        h.press(Input::WheelUp);
+        assert!(!h.due(t0, grenade(), 5.0));
+        h.press(Input::WheelDown);
+        assert!(!h.due(ms(t0, 100), grenade(), 5.0));
+    }
+
+    #[test]
+    fn letting_go_by_another_input_does_not_stop_the_hold() {
+        let t0 = Instant::now();
+        let g = grenade();
+        let mut h = UseHold::default();
+        h.press(left());
+        assert!(h.due(t0, g, 5.0));
+        h.release(Input::Key(KeyCode::KeyG));
+        assert!(h.due(ms(t0, 500), g, 5.0));
+        h.release(left());
+        assert!(!h.due(ms(t0, 1000), g, 5.0), "the input that started it stops it");
+    }
+
+    #[test]
+    fn a_stop_ends_the_hold_but_keeps_the_cooldown() {
+        let t0 = Instant::now();
+        let g = grenade();
+        let mut h = UseHold::default();
+        h.press(left());
+        assert!(h.due(t0, g, 5.0));
+        h.stop();
+        assert!(!h.due(ms(t0, 1000), g, 5.0), "stopped: nothing");
+        h.press(left());
+        assert!(!h.due(ms(t0, 100), g, 5.0), "the cooldown of the last throw still counts");
+        assert!(h.due(ms(t0, 500), g, 5.0));
+    }
+
+    #[test]
+    fn late_frames_keep_the_pace_and_a_long_stall_counts_on_from_it() {
+        let t0 = Instant::now();
+        let g = grenade();
+        let mut h = UseHold::default();
+        h.press(left());
+        assert!(h.due(t0, g, 5.0));
+        assert!(h.due(ms(t0, 560), g, 5.0), "a late frame still throws");
+        assert!(h.due(ms(t0, 1000), g, 5.0), "the next is due at 1000, counted from when the late one was due");
+        assert!(h.due(ms(t0, 2600), g, 5.0), "a stall throws one");
+        assert!(!h.due(ms(t0, 3000), g, 5.0), "and counts on from the stall");
+        assert!(h.due(ms(t0, 3100), g, 5.0));
+    }
+
+    #[test]
+    fn with_a_capsule_the_use_key_uses_it_and_does_not_mine() {
+        let kb = Keybinds::parse("");
+        let right = Input::Mouse(MouseButton::Right);
+        assert!(starts_use(&kb, right, Mods::default(), true));
+        assert!(!mines_now(&kb, right, Mods::default(), true), "a capsule in the hand: no mining");
+        assert!(mines_now(&kb, right, Mods::default(), false), "other items mine as ever");
+        assert!(!starts_use(&kb, right, Mods::default(), false));
+        assert!(!starts_use(&kb, right, shift(), true), "Shift + right is a copy of settings, not a use");
+        let moved = Keybinds::parse("[controls]\nmine=G\n");
+        assert!(mines_now(&moved, Input::Key(KeyCode::KeyG), Mods::default(), true), "mine on another key still mines");
+        assert!(starts_use(&moved, right, Mods::default(), true), "and the right button uses");
     }
 
     #[test]
