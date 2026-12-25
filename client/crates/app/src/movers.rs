@@ -163,6 +163,7 @@ mod tests {
             vehicle: None,
             vehicle_speed: None,
             mining_at: None,
+            health: None,
         }
     }
 

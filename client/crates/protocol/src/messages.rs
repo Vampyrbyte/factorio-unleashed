@@ -187,6 +187,11 @@ pub struct Me {
     /// 1 while mining something that swings the character's tool (ore, trees, rocks).
     #[serde(default)]
     pub tl: u8,
+    /// The character's health and its maximum (`hp`, `mhp`), when the bridge sends them.
+    #[serde(default)]
+    pub hp: Option<u32>,
+    #[serde(default)]
+    pub mhp: Option<u32>,
 }
 
 /// The character tab (`cinfo`): multipliers in thousandths, distances in tenths of a tile.
@@ -556,6 +561,12 @@ pub enum ServerMsg {
         gone: bool,
     },
     Me(Me),
+    /// `dead`: the controlled character died. `left`: ticks until it respawns by itself (0: it waits for
+    /// the Respawn button). `at`: where the character lay, in 1/256 tiles, when the bridge knows it.
+    Dead {
+        left: u32,
+        at: Option<[i64; 2]>,
+    },
     /// `cinfo`: the character tab (speed multipliers, reach).
     CharInfo(CharInfo),
     /// `mv`: one part of a round of movers. `period` is the ticks between rounds (`p`, 2 when
@@ -731,6 +742,13 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                 ServerMsg::Mined { target, gone: v.get("g").and_then(Value::as_i64) == Some(1) }
             }
             "me" => ServerMsg::Me(serde_json::from_value(v)?),
+            "dead" => ServerMsg::Dead {
+                left: v.get("left").and_then(Value::as_u64).unwrap_or(0) as u32,
+                at: match (v.get("x").and_then(Value::as_i64), v.get("y").and_then(Value::as_i64)) {
+                    (Some(x), Some(y)) => Some([x, y]),
+                    _ => None,
+                },
+            },
             "cinfo" => ServerMsg::CharInfo(serde_json::from_value(v)?),
             "qb" => ServerMsg::Quickbar {
                 page: v.get("p").and_then(Value::as_u64).map_or(1, |p| p as u32),
@@ -1510,6 +1528,26 @@ mod tests {
         let env = parse_line(r#"{"t":"me","u":5,"x":0,"y":0}"#).unwrap();
         let ServerMsg::Me(m) = env.msg else { panic!("not me") };
         assert_eq!((m.d, m.w, m.a, m.sh, m.m, m.v, m.vs), (0, 0, None, 0, None, None, None));
+    }
+
+    #[test]
+    fn me_carries_the_health_when_sent() {
+        let env = parse_line(r#"{"t":"me","u":5,"x":0,"y":0,"hp":125,"mhp":250}"#).unwrap();
+        let ServerMsg::Me(m) = env.msg else { panic!("not me") };
+        assert_eq!((m.hp, m.mhp), (Some(125), Some(250)));
+        let env = parse_line(r#"{"t":"me","u":5,"x":0,"y":0}"#).unwrap();
+        let ServerMsg::Me(m) = env.msg else { panic!("not me") };
+        assert_eq!((m.hp, m.mhp), (None, None));
+    }
+
+    #[test]
+    fn dead_carries_the_wait_and_the_place_when_there_is_one() {
+        let env = parse_line(r#"{"t":"dead","k":900,"left":600,"x":256,"y":-512}"#).unwrap();
+        assert_eq!(env.tick, Some(900));
+        assert!(matches!(env.msg, ServerMsg::Dead { left: 600, at: Some([256, -512]) }));
+        // No wait is the Respawn button's; one coordinate alone is no place.
+        let env = parse_line(r#"{"t":"dead","x":1}"#).unwrap();
+        assert!(matches!(env.msg, ServerMsg::Dead { left: 0, at: None }));
     }
 
     #[test]

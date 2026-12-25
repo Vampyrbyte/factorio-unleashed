@@ -218,6 +218,17 @@ pub struct PlayerState {
     pub vehicle_speed: Option<f64>,
     /// Where the character is mining (tiles), while it mines.
     pub mining_at: Option<[f64; 2]>,
+    /// The character's health as a ratio of its maximum (0 to 1), only while it is hurt.
+    pub health: Option<f32>,
+}
+
+/// The controlled character is dead (`dead`): ticks until it respawns by itself (0: it waits for the
+/// Respawn button).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dead {
+    pub left: u32,
+    /// The latest tick that said so.
+    pub tick: u64,
 }
 
 /// The bridge's allowance on the build distance (it measures to the entity's centre).
@@ -233,8 +244,12 @@ pub struct World {
     pub repair_tools: HashSet<String>,
     pub prototypes_ready: bool,
     pub chunks: HashMap<(i32, i32), Chunk>,
-    /// The controlled character: unit number and position in tiles.
+    /// The controlled character: unit number and position in tiles. None while it is dead.
     pub player: Option<(u64, [f64; 2])>,
+    /// Set while the controlled character is dead (`dead`).
+    pub dead: Option<Dead>,
+    /// The latest tick of an applied `me`, or of a welcome with a character: an older `dead` is late.
+    alive_tick: u64,
     /// The controlled character's direction (16-way).
     pub player_dir: u8,
     /// Moving things from `mv`, but the controlled character (drawn from its prediction).
@@ -317,6 +332,8 @@ impl Default for World {
             prototypes_ready: false,
             chunks: HashMap::new(),
             player: None,
+            dead: None,
+            alive_tick: 0,
             player_dir: 0,
             movers: HashMap::new(),
             tick: 0,
@@ -373,7 +390,11 @@ impl World {
                 self.char_info = None;
                 self.guns = None;
                 self.clear_world();
-                self.player = Some((w.u, [w.x as f64 / FIXED_ONE, w.y as f64 / FIXED_ONE]));
+                // A welcome without a character (`u` 0) leaves the player to a later `me`, or to nothing.
+                self.dead = None;
+                let at = tick.unwrap_or(self.tick);
+                self.alive_tick = if w.u == 0 { 0 } else { at };
+                self.player = (w.u != 0).then(|| (w.u, [w.x as f64 / FIXED_ONE, w.y as f64 / FIXED_ONE]));
             }
             ServerMsg::Surface(s) => {
                 self.surface = Some(s.surface.clone());
@@ -423,6 +444,15 @@ impl World {
             }
             ServerMsg::Mined { gone: false, .. } => {}
             ServerMsg::Me(m) => {
+                let at = tick.unwrap_or(self.tick);
+                // While dead, only a `me` sent after the `dead` brings the character back (a late one doesn't).
+                if let Some(dead) = self.dead {
+                    if tick.is_none() || at <= dead.tick {
+                        return;
+                    }
+                    self.dead = None;
+                }
+                self.alive_tick = self.alive_tick.max(at);
                 self.player = Some((m.u, [m.x as f64 / FIXED_ONE, m.y as f64 / FIXED_ONE]));
                 self.player_dir = m.d;
                 self.player_state = PlayerState {
@@ -437,7 +467,21 @@ impl World {
                         (Some(_), Some(x), Some(y)) => Some([x as f64 / FIXED_ONE, y as f64 / FIXED_ONE]),
                         _ => None,
                     },
+                    health: match (m.hp, m.mhp) {
+                        (Some(hp), Some(mhp)) if mhp > 0 && hp < mhp => Some(hp as f32 / mhp as f32),
+                        _ => None,
+                    },
                 };
+            }
+            ServerMsg::Dead { left, .. } => {
+                let at = tick.unwrap_or(self.tick);
+                // A late `dead`, older than the character's last sign of life or the last one said, is ignored.
+                if at < self.alive_tick || self.dead.is_some_and(|d| at < d.tick) {
+                    return;
+                }
+                self.dead = Some(Dead { left: *left, tick: at });
+                self.player = None;
+                self.player_state = PlayerState::default();
             }
             ServerMsg::CharInfo(c) => self.char_info = Some(*c),
             ServerMsg::Movers { part, parts, period, movers } => {
@@ -1079,6 +1123,7 @@ mod tests {
                 vehicle: Some(9),
                 vehicle_speed: Some(-0.15),
                 mining_at: None,
+                health: None,
             }
         );
         w.clear_world();
@@ -1500,5 +1545,69 @@ mod tests {
         assert_eq!(w.health.get(&42), Some(&0.6));
         w.apply(None, &welcome_message());
         assert!(w.health.is_empty());
+    }
+
+    /// Applies one message as the wire would give it (its tick from `k`).
+    fn apply_line(w: &mut World, line: &str) {
+        let env = unleashed_protocol::parse_line(line).unwrap();
+        w.apply(env.tick, &env.msg);
+    }
+
+    #[test]
+    fn dead_empties_the_player_and_a_late_me_does_not_bring_it_back() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"me","k":10,"u":5,"x":0,"y":0,"w":1}"#);
+        apply_line(&mut w, r#"{"t":"dead","k":20,"left":600}"#);
+        assert_eq!(w.player, None);
+        assert_eq!(w.player_state, PlayerState::default());
+        assert_eq!(w.dead, Some(Dead { left: 600, tick: 20 }));
+        // A `me` sent before the death is late; one with no tick can't be placed, so it is late too.
+        apply_line(&mut w, r#"{"t":"me","k":15,"u":5,"x":256,"y":0}"#);
+        apply_line(&mut w, r#"{"t":"me","u":5,"x":256,"y":0}"#);
+        assert_eq!((w.player, w.dead.is_some()), (None, true));
+        // One sent after it brings the character back.
+        apply_line(&mut w, r#"{"t":"me","k":25,"u":5,"x":256,"y":0}"#);
+        assert_eq!((w.player, w.dead), (Some((5, [1.0, 0.0])), None));
+    }
+
+    #[test]
+    fn a_dead_older_than_the_last_sign_of_life_is_ignored() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"me","k":50,"u":5,"x":0,"y":0}"#);
+        apply_line(&mut w, r#"{"t":"dead","k":40,"left":0}"#);
+        assert_eq!((w.player.is_some(), w.dead), (true, None));
+        // A newer one counts, and an older one after it is ignored too.
+        apply_line(&mut w, r#"{"t":"dead","k":60,"left":0}"#);
+        apply_line(&mut w, r#"{"t":"dead","k":55,"left":9}"#);
+        assert_eq!(w.dead, Some(Dead { left: 0, tick: 60 }));
+    }
+
+    #[test]
+    fn a_welcome_with_a_character_brings_it_back_and_one_without_has_no_player() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"dead","k":20,"left":0}"#);
+        w.apply(None, &welcome_message());
+        assert_eq!((w.player.map(|(u, _)| u), w.dead), (Some(2), None));
+        let mut w = World::default();
+        let none = serde_json::from_value(json!({
+            "v": 1, "surface": "nauvis", "si": 1, "u": 0, "x": 0, "y": 0
+        }))
+        .map(ServerMsg::Welcome)
+        .unwrap();
+        w.apply(None, &none);
+        assert_eq!((w.player, w.dead), (None, None));
+    }
+
+    #[test]
+    fn health_is_a_ratio_only_while_hurt() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"me","u":5,"x":0,"y":0,"hp":125,"mhp":250}"#);
+        assert_eq!(w.player_state.health, Some(0.5));
+        apply_line(&mut w, r#"{"t":"me","u":5,"x":0,"y":0,"hp":250,"mhp":250}"#);
+        assert_eq!(w.player_state.health, None, "full health is no bar");
+        apply_line(&mut w, r#"{"t":"me","u":5,"x":0,"y":0,"hp":10,"mhp":0}"#);
+        assert_eq!(w.player_state.health, None, "an unknown maximum is no bar");
+        apply_line(&mut w, r#"{"t":"me","u":5,"x":0,"y":0}"#);
+        assert_eq!(w.player_state.health, None);
     }
 }

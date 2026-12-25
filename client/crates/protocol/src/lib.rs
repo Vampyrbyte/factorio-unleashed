@@ -223,6 +223,8 @@ pub enum Command {
     Gun {
         slot: u32,
     },
+    /// Ask for the dead character's respawn (`respawn`): the bridge starts the game's own respawn.
+    Respawn,
 }
 
 /// What a `shoot` command aims at.
@@ -428,7 +430,8 @@ impl Session {
             | Command::Undo { .. }
             | Command::Redo { .. }
             | Command::Shoot { .. }
-            | Command::Gun { .. }) => command_json(&c),
+            | Command::Gun { .. }
+            | Command::Respawn) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -665,6 +668,7 @@ fn command_json(c: &Command) -> Vec<Value> {
             json!({"t": "shoot", "m": m, "x": fixed(*x), "y": fixed(*y)})
         }
         Command::Gun { slot } => json!({"t": "gun", "i": slot}),
+        Command::Respawn => json!({"t": "respawn"}),
         _ => return Vec::new(),
     };
     vec![m]
@@ -1018,5 +1022,10 @@ mod tests {
     #[test]
     fn gun_says_its_slot() {
         assert_eq!(command_json(&Command::Gun { slot: 2 }), [json!({"t": "gun", "i": 2})]);
+    }
+
+    #[test]
+    fn respawn_is_a_bare_command() {
+        assert_eq!(command_json(&Command::Respawn), [json!({"t": "respawn"})]);
     }
 }

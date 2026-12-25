@@ -13,6 +13,12 @@ pub enum Pip {
     Grey,
 }
 
+/// Where a health bar goes under a selection box `[x1, y1, x2, y2]` (tiles): its bottom left corner and its
+/// width. The bar hangs under the box, so its corner is the box's bottom left.
+pub fn corner_and_width(b: [f64; 4]) -> ((f64, f64), f64) {
+    ((b[0], b[3]), b[2] - b[0])
+}
+
 /// The pips of a bar `width` tiles wide for a health `ratio` (0 to 1). The number of pips is how many fit in
 /// the width; `floor(ratio * pips)` of them, from the left, are lit, in green from `thresholds[1]` up, yellow
 /// from `thresholds[0]` up and red below. The rest are grey.
@@ -40,6 +46,25 @@ mod tests {
     fn counts(width: f64, ratio: f32) -> (usize, usize) {
         let pips = pips(width, ratio, THRESHOLDS);
         (pips.len(), pips.iter().filter(|p| **p != Pip::Grey).count())
+    }
+
+    #[test]
+    fn the_bar_hangs_under_the_box_bottom_left() {
+        let ((x, y), width) = corner_and_width([0.6, 1.5, 1.4, 2.5]);
+        assert!((x - 0.6).abs() < 1e-9 && (y - 2.5).abs() < 1e-9 && (width - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_character_bar_lights_as_the_game_does() {
+        // The character's box is 0.8 tiles wide: three pips. Measured: 125 of 250 one yellow, 180 and 240 two
+        // green, 60 and 20 none (all grey).
+        let lit = |hp: f32| counts(0.8, hp / 250.0);
+        assert_eq!(lit(125.0), (3, 1));
+        assert_eq!(lit(180.0), (3, 2));
+        assert_eq!(lit(240.0), (3, 2));
+        assert_eq!(lit(60.0), (3, 0));
+        assert_eq!(lit(20.0), (3, 0));
+        assert_eq!(pips(0.8, 0.5, THRESHOLDS)[0], Pip::Yellow);
     }
 
     #[test]

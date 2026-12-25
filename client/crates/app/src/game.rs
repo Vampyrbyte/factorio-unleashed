@@ -428,6 +428,7 @@ impl Game {
                     // The selected gun's name before a `guns` message, to log a change of gun.
                     let gun_before =
                         matches!(env.msg, ServerMsg::Guns(_)).then(|| selected_gun_name(self.world.guns.as_ref()));
+                    let was_dead = self.world.dead.is_some();
                     self.world.apply(env.tick, &env.msg);
                     if let Some(before) = gun_before {
                         self.gun_ask.guns_came();
@@ -451,6 +452,12 @@ impl Game {
                                 self.predicted.push(Sample { tick, pos, orientation: None }, walking);
                                 self.walk.push(tick, pos, walking);
                             }
+                        }
+                        // The character died: its prediction goes, and the camera goes to where it lay.
+                        ServerMsg::Dead { at, .. } if !was_dead && self.world.dead.is_some() => {
+                            self.predicted.clear();
+                            self.walk.clear();
+                            jump_to = at.map(|[x, y]| DVec2::new(x as f64 / FIXED_ONE, y as f64 / FIXED_ONE));
                         }
                         ServerMsg::Welcome(_) | ServerMsg::Surface(_) => {
                             self.tracks.clear();
@@ -1858,8 +1865,8 @@ impl Game {
                         && ratio < 1.0
                         && let Some(proto) = w.entity_protos.get(&e.proto)
                     {
-                        let [x1, _, x2, y2] = highlight::selection(e, proto);
-                        bars.push(((x1, y2), x2 - x1, ratio));
+                        let (corner, width) = health_bar::corner_and_width(highlight::selection(e, proto));
+                        bars.push((corner, width, ratio));
                     }
                     if let Some(id) = e.ghost {
                         // A ghost is drawn tinted, after the entities (not with its own look).
@@ -1998,6 +2005,18 @@ impl Game {
                 let [sx1, _, sx2, sy2] = p.selection.map(f64::from);
                 bars.push(((pose.pos[0] + sx1, pose.pos[1] + sy2), sx2 - sx1, ratio));
             }
+        }
+        // The controlled character's own bar, while it is hurt: its selection box where it is drawn, as a
+        // mover's bar is (not in a vehicle, which is drawn as a mover).
+        if let Some(health) = w.player_state.health
+            && let Some(pose) = player_pose
+            && w.player_state.vehicle.is_none()
+            && let Some(p) = w.entity_protos.values().find(|p| p.kind == "character")
+        {
+            let [sx1, sy1, sx2, sy2] = p.selection.map(f64::from);
+            let [x, y] = pose.pos;
+            let (corner, width) = health_bar::corner_and_width([x + sx1, y + sy1, x + sx2, y + sy2]);
+            bars.push((corner, width, health));
         }
         // The controlled character, from its predicted pose (it isn't among the movers; in a vehicle it
         // is the vehicle's, drawn as a mover).

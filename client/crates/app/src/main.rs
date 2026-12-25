@@ -341,6 +341,8 @@ struct App {
     script_shift: bool,
     /// Set by an `exit` step: the client quits after this frame.
     script_exit: bool,
+    /// The controlled character was dead when the last frame was drawn (for the `died` and `respawned` logs).
+    was_dead: bool,
     /// The file names the `shot` steps asked for since the last frame: the frame drawn next is written under each.
     script_shot: Vec<String>,
     /// The folder of the script, where `shot` files go.
@@ -371,6 +373,7 @@ impl App {
             script_held: Vec::new(),
             script_shift: false,
             script_exit: false,
+            was_dead: false,
             script_shot: Vec::new(),
             script_dir,
             script_writes: Vec::new(),
@@ -622,6 +625,10 @@ impl App {
     /// Acts on a key, mouse button or wheel turn as the user's keybinds say.
     fn input(&mut self, input: Input, pressed: bool) {
         let mods = self.mods();
+        // While dead a press does nothing (the Respawn button is the way back); letting go still works.
+        if pressed && self.game.as_ref().is_some_and(|g| g.world.dead.is_some()) {
+            return;
+        }
         let spectate = self.opts.spectate;
         let kb = &self.keybinds;
         let c = &mut self.controls;
@@ -891,8 +898,23 @@ impl App {
                 self.camera.jump_to(p);
             }
             applied = game.oldest_applied.take();
+            // Dying lets go of the controls, closes the map and empties the hand, once.
+            let dead = game.world.dead.is_some();
+            if dead && !self.was_dead {
+                log::info!("died");
+                self.controls.release_all();
+                self.controls.map = false;
+                self.dragging = false;
+                game.hand.clear();
+                // The held controls are all let go, so the camera's keys are none: as `sync_pan` gives.
+                self.camera.keys = PanKeys::default();
+            }
+            if !dead && self.was_dead && game.world.player.is_some() {
+                log::info!("respawned");
+            }
+            self.was_dead = dead;
             let pose = game.player_pose(ticks);
-            if game.playing && game.connected() {
+            if game.playing && game.connected() && !dead {
                 let at = self.camera.screen_to_world(self.cursor, viewport);
                 game.hovered = if self.cursor_inside { game.pick(at.into()) } else { None };
                 let me = pose.map_or(at, |p| DVec2::from(p.pos));
