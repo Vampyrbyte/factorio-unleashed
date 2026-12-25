@@ -36,6 +36,8 @@ const TRASH_ROWS: u32 = 3;
 /// The close button's size (its middle is the title line's), and the close picture's size in it.
 const CLOSE: f64 = 24.0;
 const CLOSE_PICTURE: f64 = 16.0;
+/// The empty trash slot's picture is drawn at this opacity (measured: faint over the slot).
+const EMPTY_TRASH_ALPHA: f32 = 0.25;
 /// The title's colour (255, 230, 192).
 const TITLE_COLOUR: [f32; 4] = [1.0, 230.0 / 255.0, 192.0 / 255.0, 1.0];
 
@@ -326,11 +328,11 @@ fn fit(layer: &Layer, px: f64) -> Layer {
     fitted
 }
 
-/// A picture in the middle of `rect` (window pixels), at interface scale `s`.
-fn centred(ui: &mut Ui, out: &mut Vec<UiQuad>, layer: &Layer, rect: [f64; 4], s: f64) {
+/// A picture in the middle of `rect` (window pixels), at interface scale `s` and opacity `alpha`.
+fn centred(ui: &mut Ui, out: &mut Vec<UiQuad>, layer: &Layer, rect: [f64; 4], s: f64, alpha: f32) {
     let px = f64::from(layer.rect.w) * f64::from(layer.scale) * s;
     let at = [rect[0] + (rect[2] - px) / 2.0, rect[1] + (rect[3] - px) / 2.0];
-    ui.icon(out, std::slice::from_ref(layer), at, s, 1.0);
+    ui.icon(out, std::slice::from_ref(layer), at, s, alpha);
 }
 
 /// The quads of the window: its frame, the panels with their titles, the close button, then each slot with its item,
@@ -375,7 +377,7 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
         ui.slot_look(out, &mut glow, look, layout.close(), s, close_hovered);
     }
     if let Some(picture) = gui.sprites.get("close") {
-        centred(ui, out, &fit(picture, CLOSE_PICTURE), layout.close(), s);
+        centred(ui, out, &fit(picture, CLOSE_PICTURE), layout.close(), s, 1.0);
     }
     for (role, slot, item, filter) in cells(view) {
         let rect = layout.slot(role, slot);
@@ -393,7 +395,7 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
         }
         if held.selected {
             if let Some(hand) = gui.sprites.get("hand_black") {
-                centred(ui, out, &fit(hand, ICON), rect, s);
+                centred(ui, out, &fit(hand, ICON), rect, s, 1.0);
             }
             continue;
         }
@@ -411,7 +413,7 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
             }
             (None, None) if role == Role::Trash => {
                 if let Some(picture) = gui.sprites.get("empty_trash_slot") {
-                    centred(ui, out, &fit(picture, ICON), rect, s);
+                    centred(ui, out, &fit(picture, ICON), rect, s, EMPTY_TRASH_ALPHA);
                 }
             }
             (None, None) => {}

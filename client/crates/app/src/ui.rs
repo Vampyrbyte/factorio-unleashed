@@ -404,13 +404,21 @@ fn split(start: u32, edge: u32, total: u32, middle: Option<(u32, u32)>) -> [(u32
 }
 
 /// The parts of an outer piece over `at` at window scale `scale`: its corners and sides, drawn outside the
-/// rectangle `at` moved by its shifts on each side, and no middle.
+/// rectangle `at` moved by its shifts on each side. Its middle is drawn only when the piece has its own `center`
+/// (the game's panels do): that centre fills the moved rectangle.
 fn outer_parts(p: &Piece, at: [f64; 4], scale: f64) -> Vec<([u32; 4], [f64; 4])> {
     let k = f64::from(p.scale) * scale;
     let inner = outer(at, p.shift, scale);
     let edge = f64::from(p.corner) * k;
     let frame = [inner[0] - edge, inner[1] - edge, inner[2] + 2.0 * edge, inner[3] + 2.0 * edge];
-    nine_parts(p, frame, k, true)
+    let mut parts = nine_parts(p, frame, k, true);
+    if let Some([x, y, w, h]) = p.centre
+        && inner[2] > 0.0
+        && inner[3] > 0.0
+    {
+        parts.push(([x, y, w, h], inner));
+    }
+    parts
 }
 
 /// The pixel size to rasterise a face at, from a font's em size and its metrics. ab_glyph's scale is the height
@@ -529,6 +537,16 @@ mod tests {
         }
         assert!(parts.iter().any(|(_, r)| *r == [10.0, 20.0, 4.0, 4.0]), "the top left corner, outside");
         assert!(parts.iter().any(|(_, r)| *r == [14.0, 20.0, 92.0, 4.0]), "the top side spans the moved rectangle");
+    }
+
+    #[test]
+    fn an_outer_piece_with_its_own_centre_fills_the_moved_rectangle() {
+        // The same piece with a centre: the eight outside parts, and the centre over (14, 24, 92 x 32), not the frame.
+        let p =
+            Piece { outer: true, shift: [4.0, -4.0, -4.0, 4.0], ..piece(312, 744, 8, None, Some([320, 752, 1, 1])) };
+        let parts = outer_parts(&p, [10.0, 20.0, 100.0, 40.0], 1.0);
+        assert_eq!(parts.len(), 9);
+        assert_eq!(parts[8], ([320, 752, 1, 1], [14.0, 24.0, 92.0, 32.0]), "the centre over the moved rectangle");
     }
 
     #[test]
