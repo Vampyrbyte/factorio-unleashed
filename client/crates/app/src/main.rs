@@ -1175,7 +1175,10 @@ fn throw_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, at: 
         c.use_hold.stop();
         return;
     };
-    let Some(at) = at else { return };
+    let Some(at) = at else {
+        c.use_hold.outside(capsule);
+        return;
+    };
     let distance = (at[0] - me[0]).hypot(at[1] - me[1]);
     if !c.use_hold.due(now, capsule, distance) {
         return;

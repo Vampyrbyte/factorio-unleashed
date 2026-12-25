@@ -2069,7 +2069,8 @@ end
 -- It also calms the enemies within 200 tiles of the spot (calm_enemies), so no attack disturbs the case.
 -- A `place` entity may have "force": "enemy", built for the enemy force instead of the player's.
 -- "guns": [[GUN, AMMO, COUNT], ...] sets the character's guns (see set_guns). "fight": true turns the cease-fires
--- between the player and the enemy off after calm_enemies, and sets the player's bullet modifiers to 0 (fight_enemies).
+-- between the player and the enemy off after calm_enemies, and sets the player's bullet and grenade
+-- modifiers to 0 (fight_enemies).
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   storage.blasts = nil -- an earlier case's explosives that are still to come

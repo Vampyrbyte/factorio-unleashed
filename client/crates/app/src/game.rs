@@ -2553,7 +2553,6 @@ impl Game {
     }
 }
 
-/// Whether a mover's pose is a walk: running, with a gun or mirrored (see `unleashed_assets::pose`).
 /// The range circle of a thrown capsule in the hand: its centre (the character's drawn position `me`) and radius
 /// (the capsule's range, tiles). None unless playing with a character and a capsule that is thrown (not used on
 /// the character) and has a range, e.g. a fish has none.
@@ -2568,6 +2567,7 @@ fn range_circle(playing: bool, capsule: Option<CapsuleLook>, me: Option<[f64; 2]
     Some((me?, capsule.range))
 }
 
+/// Whether a mover's pose is a walk: running, with a gun or mirrored (see `unleashed_assets::pose`).
 fn is_running(pose_id: u8) -> bool {
     matches!(pose_id, pose::RUNNING | pose::RUNNING_GUN | pose::RUNNING_GUN_MIRRORED)
 }

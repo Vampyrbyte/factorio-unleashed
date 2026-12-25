@@ -240,15 +240,33 @@ impl UseHold {
         self.unseen = false;
     }
 
+    /// Nothing can be thrown now (out of range, or the cursor is outside the window). That is a pause, not a late
+    /// frame: the pace starts again with the next throw. A fish stays eaten for this press.
+    fn pause(&mut self, capsule: CapsuleLook) {
+        if !capsule.on_self {
+            self.used = false;
+        }
+    }
+
+    /// The cursor is outside the window with `capsule` in the hand: a pause, and a press already let go is forgotten,
+    /// so it isn't used when the cursor comes back.
+    pub fn outside(&mut self, capsule: CapsuleLook) {
+        self.pause(capsule);
+        self.unseen = false;
+        if self.let_go {
+            self.held = None;
+            self.let_go = false;
+        }
+    }
+
     /// Whether a use is due at `now` with `capsule` in the hand, `distance` tiles from the character to the cursor.
     /// False when not held; a fish only once per press; a thrown one only within its range and after its cooldown.
     pub fn due(&mut self, now: Instant, capsule: CapsuleLook, distance: f64) -> bool {
         self.unseen = false;
         let cooldown = Duration::from_secs_f64(capsule.cooldown.max(0.0) / TICKS_PER_SECOND);
         let in_reach = if capsule.on_self { !self.used } else { distance <= capsule.range };
-        if !capsule.on_self && !in_reach {
-            // Out of range is a pause, not a late frame: the pace starts again with the next throw.
-            self.used = false;
+        if !in_reach {
+            self.pause(capsule);
         }
         let cooled = self.last.is_none_or(|last| now.saturating_duration_since(last) >= cooldown);
         let throw = self.held.is_some() && in_reach && cooled;
@@ -1002,6 +1020,31 @@ mod tests {
         assert!(h.due(ms(t0, 900), g, 5.0), "at once back in range");
         assert!(!h.due(ms(t0, 1300), g, 5.0), "not a catch-up throw");
         assert!(h.due(ms(t0, 1400), g, 5.0));
+    }
+
+    #[test]
+    fn a_cursor_outside_the_window_pauses_and_drops_a_press_let_go_there() {
+        let t0 = Instant::now();
+        let right = Input::Mouse(MouseButton::Right);
+        let grenade = CapsuleLook { on_self: false, range: 15.0, cooldown: 30.0 };
+        let fish = CapsuleLook { on_self: true, range: 0.0, cooldown: 30.0 };
+        let mut h = UseHold::default();
+        h.press(right);
+        assert!(h.due(ms(t0, 0), grenade, 5.0));
+        h.outside(grenade);
+        assert!(h.due(ms(t0, 850), grenade, 5.0), "back in the window, still held");
+        assert!(!h.due(ms(t0, 1300), grenade, 5.0), "not a catch-up throw");
+        assert!(h.due(ms(t0, 1350), grenade, 5.0));
+        let mut h = UseHold::default();
+        h.press(right);
+        h.release(right);
+        h.outside(grenade);
+        assert!(!h.due(ms(t0, 3000), grenade, 5.0), "let go outside: forgotten");
+        let mut h = UseHold::default();
+        h.press(right);
+        assert!(h.due(ms(t0, 0), fish, 0.0));
+        h.outside(fish);
+        assert!(!h.due(ms(t0, 2000), fish, 0.0), "one fish a press");
     }
 
     #[test]
