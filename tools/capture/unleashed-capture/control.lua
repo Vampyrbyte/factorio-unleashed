@@ -1508,6 +1508,7 @@ local function fight_enemies()
   game.forces.player.set_cease_fire(game.forces.enemy, false)
   game.forces.player.set_ammo_damage_modifier("bullet", 0)
   game.forces.player.set_gun_speed_modifier("bullet", 0)
+  game.forces.player.set_ammo_damage_modifier("grenade", 0)
 end
 
 -- The force the biters are on. It leaves the player and the enemy alone, and they it.
