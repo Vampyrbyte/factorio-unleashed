@@ -1251,6 +1251,28 @@ impl Game {
         self.hand.quickbar(n, self.world.quickbar_page, &self.world.quickbar);
     }
 
+    /// Does the quickbar's actions (see `quickbar::click`): the hand's item changes at once, the slots are sent to
+    /// the bridge (`qb_set`), which sends the quickbar back.
+    pub fn apply_bar(&mut self, actions: &[crate::quickbar::Action]) {
+        use crate::quickbar::Action;
+        for action in actions {
+            match action {
+                Action::Take { item, from } => self.hand.take(Some(item.clone()), *from),
+                Action::EmptyHand => self.hand.clear(),
+                Action::SetSlot { slot, item } => self.send(Command::QuickbarSet { slot: *slot, item: item.clone() }),
+                Action::ClearSlot { slot } => self.send(Command::QuickbarSet { slot: *slot, item: String::new() }),
+            }
+        }
+    }
+
+    /// X: turns the shown rows (`rows`) to the next pages: each row takes the page of the row below, and the last
+    /// takes the top row's. Nothing with one row.
+    pub fn rotate_quickbar_pages(&mut self, rows: u32) {
+        for (row, page) in crate::quickbar::turned_pages(&self.world.quickbar_pages, rows) {
+            self.send(Command::QuickbarPage { row, page });
+        }
+    }
+
     /// C: asks the bridge for the next gun slot after the selected one (round to the first) that has a gun
     /// (`gun`). Nothing without `guns`, or when no other slot has a gun. Two quick presses go two on: the slot
     /// asked for counts until the bridge's next `guns`.
@@ -3924,7 +3946,7 @@ mod tests {
     #[test]
     fn a_build_command_takes_the_spot_facing_and_slot_of_the_preview() {
         let slots = [None, Some(("transport-belt".to_string(), 9))];
-        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
+        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false, from_slot: None };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, false);
         let Command::Build {
             item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt, ..
@@ -3950,7 +3972,7 @@ mod tests {
     #[test]
     fn a_ghost_build_is_super_forced_when_asked_and_takes_no_slot() {
         let slots = [None, Some(("transport-belt".to_string(), 9))];
-        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
+        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false, from_slot: None };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, true);
         let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, .. } =
             build_json_of(&p, &hand, false, &slots, true)
@@ -3966,7 +3988,7 @@ mod tests {
     #[test]
     fn a_flipped_hand_mirrors_only_an_entity_that_mirrors() {
         let slots: [Slot; 0] = [];
-        let hand = Hand { item: Some("pump".into()), dir: 0, mirror: true };
+        let hand = Hand { item: Some("pump".into()), dir: 0, mirror: true, from_slot: None };
         let p = preview("pump", "pump", [0.5, 0.5], 0, false);
         let mirrored = |mirrors| match build_json_of(&p, &hand, mirrors, &slots, false) {
             Command::Build { mirror, .. } => mirror,

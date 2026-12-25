@@ -231,6 +231,16 @@ pub enum Command {
     },
     /// Ask for the dead character's respawn (`respawn`): the bridge starts the game's own respawn.
     Respawn,
+    /// Put `item` in the quickbar's slot `slot` (1 to 100, page-major; "" clears it) (`qb_set`).
+    QuickbarSet {
+        slot: u32,
+        item: String,
+    },
+    /// Turn quickbar row `row` (1 to 4, the top first) to page `page` (1 to 10) (`qb_page`).
+    QuickbarPage {
+        row: u32,
+        page: u32,
+    },
 }
 
 /// What a `shoot` command aims at.
@@ -447,7 +457,9 @@ impl Session {
             | Command::Redo { .. }
             | Command::Shoot { .. }
             | Command::Gun { .. }
-            | Command::Respawn) => command_json(&c),
+            | Command::Respawn
+            | Command::QuickbarSet { .. }
+            | Command::QuickbarPage { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -691,6 +703,8 @@ fn command_json(c: &Command) -> Vec<Value> {
         }
         Command::Gun { slot } => json!({"t": "gun", "i": slot}),
         Command::Respawn => json!({"t": "respawn"}),
+        Command::QuickbarSet { slot, item } => json!({"t": "qb_set", "i": slot, "item": item}),
+        Command::QuickbarPage { row, page } => json!({"t": "qb_page", "r": row, "p": page}),
         _ => return Vec::new(),
     };
     vec![m]
@@ -1073,5 +1087,14 @@ mod tests {
     #[test]
     fn respawn_is_a_bare_command() {
         assert_eq!(command_json(&Command::Respawn), [json!({"t": "respawn"})]);
+    }
+
+    #[test]
+    fn the_quickbar_commands_say_their_slot_item_row_and_page() {
+        let set = Command::QuickbarSet { slot: 13, item: "iron-chest".into() };
+        assert_eq!(command_json(&set), [json!({"t": "qb_set", "i": 13, "item": "iron-chest"})]);
+        let clear = Command::QuickbarSet { slot: 1, item: String::new() };
+        assert_eq!(command_json(&clear), [json!({"t": "qb_set", "i": 1, "item": ""})]);
+        assert_eq!(command_json(&Command::QuickbarPage { row: 2, page: 7 }), [json!({"t": "qb_page", "r": 2, "p": 7})]);
     }
 }

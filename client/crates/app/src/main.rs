@@ -365,6 +365,8 @@ struct App {
     ui: Option<ui::Ui>,
     /// The quickbar, as it was last drawn.
     bar: quickbar::Bar,
+    /// The mouse buttons the bar took on a press: their releases are the bar's too, wherever the cursor is.
+    bar_held: quickbar::Held<Input>,
     /// The file names the `shot` steps asked for since the last frame: the frame drawn next is written under each.
     script_shot: Vec<String>,
     /// The folder of the script, where `shot` files go.
@@ -399,6 +401,7 @@ impl App {
             death: DeathScreen::new(DeathWords::default(), None),
             ui: None,
             bar: quickbar::Bar::default(),
+            bar_held: quickbar::Held::default(),
             script_shot: Vec::new(),
             script_dir,
             script_writes: Vec::new(),
@@ -664,6 +667,10 @@ impl App {
                 return;
             }
         }
+        // The quickbar takes the mouse and the wheel over it: nothing else of the world hears them.
+        if self.bar_input(input, pressed) {
+            return;
+        }
         let spectate = self.opts.spectate;
         let kb = &self.keybinds;
         let c = &mut self.controls;
@@ -768,6 +775,13 @@ impl App {
             self.controls.stop_building();
             self.sync_pan();
         }
+        if !spectate
+            && pressed
+            && self.keybinds.pressed(Control::RotateQuickBars, input, mods)
+            && let Some(game) = self.game.as_mut()
+        {
+            game.rotate_quickbar_pages(self.opts.quickbar_rows);
+        }
         if !spectate && !self.controls.map {
             self.hand_keys(input, mods);
         }
@@ -809,6 +823,8 @@ impl App {
             }
             _ => None,
         };
+        // The quickbar slot under the cursor, when it holds something: the pipette key over it is the Q rule there.
+        let over_slot = self.bar_slot().filter(|(_, item, _)| !item.is_empty());
         let Some(game) = self.game.as_mut() else { return };
         let before = game.hand.clone();
         for n in 1..=10 {
@@ -818,8 +834,14 @@ impl App {
         }
         let (clear, pipette) =
             (kb.pressed(Control::ClearCursor, input, mods), kb.pressed(Control::Pipette, input, mods));
-        if clear || pipette {
-            game.clear_or_pipette(clear, pipette);
+        match over_slot.as_ref() {
+            Some((slot, item, count)) if pipette => {
+                let target = quickbar::Target { slot: *slot, item, count: *count };
+                let actions = quickbar::q_over(game.hand.item.as_deref(), target);
+                game.apply_bar(&actions);
+            }
+            _ if clear || pipette => game.clear_or_pipette(clear, pipette),
+            _ => {}
         }
         // With an item in the hand it flips (the hand's entity); with an empty hand the hovered entity.
         for (control, vertical) in [(Control::FlipHorizontal, false), (Control::FlipVertical, true)] {
@@ -902,6 +924,8 @@ impl App {
         if let Some(v) = viewport {
             self.apply_script(v, Instant::now());
         }
+        // Over the bar nothing in the world is hovered, previewed or acted on (the held actions wait).
+        let over_bar = self.bar_hit().is_some();
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
         // Wait for an image first, then gather the newest state: less latency than the other
         // way round (the wait is up to a frame).
@@ -991,7 +1015,7 @@ impl App {
             let pose = game.player_pose(ticks);
             if game.playing && game.connected() && !is_dead {
                 let at = self.camera.screen_to_world(self.cursor, viewport);
-                game.hovered = if self.cursor_inside { game.pick(at.into()) } else { None };
+                game.hovered = if self.cursor_inside && !over_bar { game.pick(at.into()) } else { None };
                 let me = pose.map_or(at, |p| DVec2::from(p.pos));
                 // The preview: the hand's item at the cursor, a ghost while builds are ghosts. Shift
                 // is read each frame, so letting go of it mid-drag makes real builds again.
@@ -1005,9 +1029,9 @@ impl App {
                     self.controls.stop_building();
                     log::info!("hand: empty");
                 }
-                game.preview =
-                    if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
-                game.floor = if self.controls.map { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos)) };
+                let hidden = self.controls.map || over_bar;
+                game.preview = if hidden { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
+                game.floor = if hidden { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos)) };
                 if game.floor.is_none() {
                     // No floor in the hand: the next floor's drag starts afresh.
                     self.controls.floor_drag = None;
@@ -1020,24 +1044,30 @@ impl App {
                     game.forget_hand_left();
                 }
                 // A floor in the hand lays with the build key; it builds no entity, so `build_with_hand` gets no press.
-                if game.floor.is_some() {
+                // Over the bar these skip (building, repairing, throwing, transferring, dropping, pasting and
+                // mining); their held state stays, so they go on when the mouse leaves the bar.
+                if game.floor.is_some() && !over_bar {
                     lay_with_hand(game, &mut self.controls, pose.map(|p| p.pos), self.modifiers.shift_key());
                 }
-                build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
-                repair_with_hand(game, &mut self.controls, now);
-                throw_with_hand(game, &mut self.controls, pose.map(|p| p.pos), spot, now);
-                fast_with_hand(game, &mut self.controls);
-                // A held drop key drops again every `DROP_EVERY`, on the spot under the cursor in this frame.
-                if self.controls.drop_due(now)
-                    && let Some(at) = spot
-                {
-                    drop_one(game, at);
+                if !over_bar {
+                    build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
+                    repair_with_hand(game, &mut self.controls, now);
+                    throw_with_hand(game, &mut self.controls, pose.map(|p| p.pos), spot, now);
+                    fast_with_hand(game, &mut self.controls);
+                    // A held drop key drops again every `DROP_EVERY`, on the spot under the cursor in this frame.
+                    if self.controls.drop_due(now)
+                        && let Some(at) = spot
+                    {
+                        drop_one(game, at);
+                    }
+                    paste_with_hand(game, &mut self.controls);
                 }
-                paste_with_hand(game, &mut self.controls);
                 // The game stands the character while it mines.
                 let mining = self.controls.mine && game.world.player_state.mining.is_some();
                 game.set_walk(ticks, if mining { None } else { self.controls.walk() });
-                mine_with_hand(game, &mut self.controls);
+                if !over_bar {
+                    mine_with_hand(game, &mut self.controls);
+                }
                 let target = game.hovered.map(|h| h.target);
                 for c in self.controls.due(now, target, (at - me).into(), at.into()) {
                     game.send(c);
@@ -1143,6 +1173,75 @@ impl App {
     }
 }
 
+impl App {
+    /// The quickbar's hit under the cursor, while the bar is shown: the character plays and lives (not in
+    /// --spectate), the interface's styles are read, and the cursor is in the window and over the bar.
+    fn bar_hit(&self) -> Option<quickbar::Hit> {
+        let game = self.game.as_ref()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let shown = !self.opts.spectate && game.playing && game.world.dead.is_none() && game.gui_db().is_some();
+        if !shown || !self.cursor_inside {
+            return None;
+        }
+        let layout = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows);
+        layout.hit((self.cursor.x, self.cursor.y))
+    }
+
+    /// The quickbar slot under the cursor, when the cursor is over a slot of the shown bar: its number (1 to 100),
+    /// its item ("" when empty) and how many of the item the main inventory holds.
+    fn bar_slot(&self) -> Option<(u32, String, u32)> {
+        let quickbar::Hit::Slot { row, col } = self.bar_hit()? else { return None };
+        let game = self.game.as_ref()?;
+        let index = quickbar::slot_index(&game.world.quickbar_pages, row, col);
+        let item = game.world.quickbar.get(index).cloned().unwrap_or_default();
+        let count = hand::count(&game.world.main_slots, &item);
+        Some((index as u32 + 1, item, count))
+    }
+
+    /// The bar's share of a mouse button or wheel input. A press over the bar is the bar's (a click on a slot, or
+    /// nothing), and so is the release of a button it took, wherever the cursor is then. True when the bar took it.
+    fn bar_input(&mut self, input: Input, pressed: bool) -> bool {
+        if !matches!(input, Input::Mouse(_) | Input::WheelUp | Input::WheelDown) {
+            return false;
+        }
+        if !pressed {
+            return self.bar_held.release(&input);
+        }
+        if self.bar_hit().is_none() {
+            return false;
+        }
+        // A wheel notch is never let go, so only a button is remembered.
+        if let Input::Mouse(_) = input {
+            self.bar_held.press(input);
+        }
+        let button = match input {
+            Input::Mouse(MouseButton::Left) => quickbar::Button::Left,
+            Input::Mouse(MouseButton::Right) => quickbar::Button::Right,
+            Input::Mouse(MouseButton::Middle) => quickbar::Button::Middle,
+            _ => quickbar::Button::Other,
+        };
+        let mods = self.mods();
+        let modified = mods.shift || mods.control || mods.alt;
+        if let Some((slot, item, count)) = self.bar_slot()
+            && let Some(game) = self.game.as_mut()
+        {
+            let target = quickbar::Target { slot, item: &item, count };
+            let actions = quickbar::click(button, modified, game.hand.item.as_deref(), game.hand.from_slot, target);
+            let before = game.hand.clone();
+            game.apply_bar(&actions);
+            // As the keys do: the count a fast transfer left is forgotten once the hand's item changes.
+            if before.item != game.hand.item {
+                game.forget_hand_left();
+            }
+            if let Some(line) = hand_line(&before, &game.hand, &game.world.main_slots) {
+                log::info!("{line}");
+            }
+        }
+        true
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none()
@@ -1183,8 +1282,9 @@ impl ApplicationHandler for App {
             WindowEvent::CursorLeft { .. } if self.script.is_none() => self.cursor_inside = false,
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
+                // A press over the bar is the bar's, so it doesn't start a drag of the camera.
                 if matches!(button, MouseButton::Left | MouseButton::Middle) {
-                    self.dragging = pressed && self.free_camera();
+                    self.dragging = pressed && self.free_camera() && self.bar_hit().is_none();
                 }
                 self.input(Input::Mouse(button), pressed);
             }
@@ -1195,6 +1295,8 @@ impl ApplicationHandler for App {
                 self.camera.keys = PanKeys::default();
                 self.dragging = false;
                 self.modifiers = ModifiersState::empty();
+                // The bar forgets the buttons it took: their releases may never come.
+                self.bar_held.forget();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 // A wheel's notch is one step (at least one, for a fraction of one); a touchpad's pixels

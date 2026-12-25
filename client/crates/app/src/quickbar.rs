@@ -139,6 +139,134 @@ pub fn slot_index(pages: &[u32], row: u32, col: u32) -> usize {
     (page - 1) * SLOTS as usize + col as usize
 }
 
+/// The new pages of the quickbar's shown rows when X turns them: row `r` (from 1) takes the page of the row below,
+/// and the last takes the top row's. Nothing with fewer than two rows.
+pub fn turned_pages(pages: &[u32], rows: u32) -> Vec<(u32, u32)> {
+    let rows = (rows as usize).min(pages.len());
+    if rows < 2 {
+        return Vec::new();
+    }
+    (0..rows).map(|row| (row as u32 + 1, pages[(row + 1) % rows])).collect()
+}
+
+/// The mouse inputs the bar took on a press. Their releases are the bar's too, wherever the cursor is by then.
+#[derive(Debug)]
+pub struct Held<T>(Vec<T>);
+
+impl<T> Default for Held<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T: PartialEq> Held<T> {
+    /// Remembers an input the bar took.
+    pub fn press(&mut self, input: T) {
+        self.0.push(input);
+    }
+
+    /// True when the bar took `input` on its press (and forgets it): the release is the bar's.
+    pub fn release(&mut self, input: &T) -> bool {
+        match self.0.iter().position(|held| held == input) {
+            Some(i) => {
+                self.0.swap_remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Forgets all of them (the window lost focus, so their releases may never come).
+    pub fn forget(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// A mouse button as the bar sees it. The wheel and the other buttons are `Other`, which does nothing on a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+    Other,
+}
+
+/// A quickbar slot a click or key is over: its number (1 to 100), its item ("" when empty), and how many of
+/// the item the character has in its main inventory.
+#[derive(Clone, Copy, Debug)]
+pub struct Target<'a> {
+    pub slot: u32,
+    pub item: &'a str,
+    pub count: u32,
+}
+
+/// What a click or key does to the hand and the quickbar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// The hand takes `item`: from quickbar slot `from` (1 to 100) when it came from one.
+    Take { item: String, from: Option<u32> },
+    /// The hand empties.
+    EmptyHand,
+    /// The quickbar slot `slot` (1 to 100) gets `item`.
+    SetSlot { slot: u32, item: String },
+    /// The quickbar slot `slot` (1 to 100) is emptied.
+    ClearSlot { slot: u32 },
+}
+
+/// The actions of a mouse button on a quickbar slot, given the hand's item and the slot it came from (1 to 100,
+/// None for a Q take or none). `modified`: Shift, Ctrl or Alt was held, which does nothing here. Rows of the
+/// brief's table are marked in the tests.
+pub fn click(button: Button, modified: bool, hand: Option<&str>, from: Option<u32>, target: Target) -> Vec<Action> {
+    if modified {
+        return Vec::new();
+    }
+    let filled = !target.item.is_empty();
+    let take = || Action::Take { item: target.item.to_string(), from: Some(target.slot) };
+    match (button, hand) {
+        // Empty hand: a filled slot gives its item, if the character has some of it.
+        (Button::Left, None) if filled && target.count > 0 => vec![take()],
+        (Button::Left, None) => Vec::new(),
+        // A slot with the item in the hand empties the hand.
+        (Button::Left, Some(held)) if filled && target.item == held => vec![Action::EmptyHand],
+        // A filled slot of an item the character has none of empties the hand.
+        (Button::Left, Some(_)) if filled && target.count == 0 => vec![Action::EmptyHand],
+        // Another filled slot gives its item instead.
+        (Button::Left, Some(_)) if filled => vec![take()],
+        // An empty slot gets the item; from a quickbar slot, that one is emptied and so is the hand.
+        (Button::Left, Some(held)) => place(held, from, target.slot),
+        (Button::Right, Some(held)) if filled && target.item == held => vec![Action::EmptyHand],
+        // A filled slot empties; the hand stays.
+        (Button::Middle, _) if filled => vec![Action::ClearSlot { slot: target.slot }],
+        _ => Vec::new(),
+    }
+}
+
+/// Q over a filled slot (the pipette key over the bar): with an empty hand it takes the item (from no slot), with a
+/// full hand it only empties the hand. Nothing over an empty slot, or for an item the character has none of.
+pub fn q_over(hand: Option<&str>, target: Target) -> Vec<Action> {
+    if target.item.is_empty() {
+        return Vec::new();
+    }
+    match hand {
+        Some(_) => vec![Action::EmptyHand],
+        None if target.count > 0 => vec![Action::Take { item: target.item.to_string(), from: None }],
+        None => Vec::new(),
+    }
+}
+
+/// The hand's `held` item put in the empty quickbar slot `slot`. A hand that took it from another slot `from`
+/// empties that slot and itself; one that didn't keeps the item.
+fn place(held: &str, from: Option<u32>, slot: u32) -> Vec<Action> {
+    let mut out = vec![Action::SetSlot { slot, item: held.to_string() }];
+    if let Some(from) = from {
+        if from != slot {
+            out.push(Action::ClearSlot { slot: from });
+        }
+        out.push(Action::EmptyHand);
+    }
+    out
+}
+
 /// What the bar shows, read from the world and the window at one frame.
 pub struct View<'a> {
     /// The window's size in physical pixels, and its scale factor.
@@ -387,5 +515,140 @@ mod tests {
         assert_eq!(slot_index(&[1, 2], 1, 0), 10, "a row on page 2 starts at slot 11");
         assert_eq!(slot_index(&[3], 4, 2), 2, "a row with no page is page 1");
         assert_eq!(slot_index(&[12], 0, 0), 90, "a page out of range is clamped to 10");
+    }
+
+    #[test]
+    fn a_press_the_bar_took_has_its_release_swallowed_and_nothing_else() {
+        let mut held = Held::default();
+        held.press(1);
+        assert!(!held.release(&2), "a release of a button the bar didn't take passes on");
+        assert!(held.release(&1), "the release of the button the bar took is the bar's");
+        assert!(!held.release(&1), "and it is forgotten once let go");
+    }
+
+    #[test]
+    fn losing_focus_forgets_the_buttons_the_bar_took() {
+        let mut held = Held::default();
+        held.press(1);
+        held.press(3);
+        held.forget();
+        assert!(!held.release(&1));
+        assert!(!held.release(&3));
+    }
+
+    #[test]
+    fn x_turns_the_shown_rows_pages_each_to_the_row_below_and_the_last_to_the_top() {
+        assert_eq!(turned_pages(&[1, 2], 2), [(1, 2), (2, 1)], "pages 1, 2 become 2, 1");
+        assert_eq!(turned_pages(&[1, 2, 3, 4], 3), [(1, 2), (2, 3), (3, 1)], "only the shown rows turn");
+        assert_eq!(turned_pages(&[5, 6, 7], 9), [(1, 6), (2, 7), (3, 5)], "rows beyond the bridge's list are not");
+    }
+
+    #[test]
+    fn x_with_one_row_turns_nothing() {
+        assert!(turned_pages(&[1, 2], 1).is_empty());
+        assert!(turned_pages(&[1], 2).is_empty(), "a bridge that gives one page gives no turn");
+    }
+
+    /// A filled slot number 5 of `item`, with `count` of it in the inventory.
+    fn filled(item: &str, count: u32) -> Target<'_> {
+        Target { slot: 5, item, count }
+    }
+
+    const EMPTY: Target<'static> = Target { slot: 5, item: "", count: 0 };
+
+    #[test]
+    fn left_with_an_empty_hand_takes_a_filled_slot_s_item_from_that_slot() {
+        // Row: left, empty hand, filled slot.
+        assert_eq!(
+            click(Button::Left, false, None, None, filled("furnace", 29)),
+            [Action::Take { item: "furnace".into(), from: Some(5) }]
+        );
+    }
+
+    #[test]
+    fn left_with_an_empty_hand_does_nothing_for_an_empty_slot_or_an_item_none_is_held() {
+        // Rows: left, empty hand, empty slot; left, filled slot whose item you have none of (empty hand).
+        assert!(click(Button::Left, false, None, None, EMPTY).is_empty());
+        assert!(click(Button::Left, false, None, None, filled("furnace", 0)).is_empty());
+    }
+
+    #[test]
+    fn left_on_a_slot_with_the_item_in_the_hand_empties_the_hand() {
+        // Row: left, any slot with the item in the hand. The count doesn't matter.
+        assert_eq!(click(Button::Left, false, Some("belt"), Some(2), filled("belt", 0)), [Action::EmptyHand]);
+    }
+
+    #[test]
+    fn left_on_another_filled_slot_takes_its_item_instead() {
+        // Row: left, another filled slot, item in the hand.
+        assert_eq!(
+            click(Button::Left, false, Some("belt"), None, filled("furnace", 3)),
+            [Action::Take { item: "furnace".into(), from: Some(5) }]
+        );
+    }
+
+    #[test]
+    fn left_on_a_filled_slot_of_an_item_you_have_none_of_empties_the_hand() {
+        // Row: left, filled slot whose item you have none of (with an item in the hand).
+        assert_eq!(click(Button::Left, false, Some("belt"), None, filled("furnace", 0)), [Action::EmptyHand]);
+    }
+
+    #[test]
+    fn left_on_an_empty_slot_gives_it_the_item_and_the_hand_keeps_it_unless_it_came_from_a_slot() {
+        // Row: left, item in the hand, empty slot. Not from a slot (Q, or the inventory): the hand keeps it.
+        assert_eq!(
+            click(Button::Left, false, Some("belt"), None, EMPTY),
+            [Action::SetSlot { slot: 5, item: "belt".into() }]
+        );
+        // From another quickbar slot (by a click or its number key): that slot is emptied and so is the hand.
+        assert_eq!(
+            click(Button::Left, false, Some("belt"), Some(2), EMPTY),
+            [Action::SetSlot { slot: 5, item: "belt".into() }, Action::ClearSlot { slot: 2 }, Action::EmptyHand]
+        );
+    }
+
+    #[test]
+    fn right_empties_the_hand_only_on_a_slot_with_the_item_in_it() {
+        // Row: right, any slot with the item in the hand.
+        assert_eq!(click(Button::Right, false, Some("belt"), None, filled("belt", 4)), [Action::EmptyHand]);
+        // Rows: right, empty hand, filled slot (not here: nothing); right on another item (not in the table).
+        assert!(click(Button::Right, false, None, None, filled("belt", 4)).is_empty());
+        assert!(click(Button::Right, false, Some("belt"), None, filled("furnace", 4)).is_empty());
+    }
+
+    #[test]
+    fn middle_empties_a_filled_slot_and_the_hand_stays() {
+        // Row: middle, filled slot. Only the slot's action comes back, so the hand is left as it is.
+        assert_eq!(
+            click(Button::Middle, false, Some("belt"), None, filled("furnace", 4)),
+            [Action::ClearSlot { slot: 5 }]
+        );
+        assert!(click(Button::Middle, false, None, None, EMPTY).is_empty());
+    }
+
+    #[test]
+    fn shift_or_ctrl_or_another_button_does_nothing() {
+        // Rows: Shift or Ctrl + left on an empty slot; any other button or modifier: nothing.
+        assert!(click(Button::Left, true, None, None, EMPTY).is_empty());
+        assert!(click(Button::Left, true, Some("belt"), None, filled("furnace", 4)).is_empty());
+        assert!(click(Button::Other, false, Some("belt"), None, filled("belt", 4)).is_empty());
+    }
+
+    #[test]
+    fn q_over_a_filled_slot_takes_with_an_empty_hand_and_only_empties_a_full_one() {
+        // Row: Q over a filled slot. The take has no source slot: the hand keeps it when it moves.
+        assert_eq!(q_over(None, filled("belt", 4)), [Action::Take { item: "belt".into(), from: None }]);
+        assert_eq!(q_over(Some("furnace"), filled("belt", 4)), [Action::EmptyHand]);
+        assert!(q_over(None, filled("belt", 0)).is_empty(), "an item you have none of isn't taken");
+        assert!(q_over(None, EMPTY).is_empty());
+    }
+
+    #[test]
+    fn a_hand_that_took_from_the_same_slot_it_places_in_empties_at_it() {
+        // The same slot it came from: nothing to clear there, the hand still empties.
+        assert_eq!(
+            click(Button::Left, false, Some("belt"), Some(5), EMPTY),
+            [Action::SetSlot { slot: 5, item: "belt".into() }, Action::EmptyHand]
+        );
     }
 }
