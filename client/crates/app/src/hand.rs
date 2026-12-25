@@ -295,6 +295,12 @@ pub fn expire_pending(pending: &mut Option<Pending>, now: Instant) {
     }
 }
 
+/// Drops a waiting hand because the player changed the hand another way (a number key, a bar click, Q or the
+/// pipette). Its `after` is then older than the hand, so the `slots` that come later must not put it back.
+pub fn cancel_pending(pending: &mut Option<Pending>) {
+    *pending = None;
+}
+
 /// The tiles an entity of turned size `size` covers at `pos`: [x1, y1, x2, y2].
 pub fn footprint(pos: [f64; 2], size: [u32; 2]) -> [f64; 4] {
     let (w, h) = (size[0] as f64 / 2.0, size[1] as f64 / 2.0);
@@ -745,5 +751,30 @@ mod tests {
         expire_pending(&mut pending, t0 + Duration::from_millis(1001));
         assert_eq!(pending, None);
         assert_eq!(hand, held("a", 1, 5), "nothing was applied");
+    }
+
+    #[test]
+    fn a_cancelled_wait_does_not_put_back_the_clicks_hand() {
+        let t0 = Instant::now();
+        // A window click left the hand empty and waits; a number key then takes another item into the hand.
+        let mut pending = Some(Pending { after: Hand::default(), since: t0 });
+        let mut hand = Hand { item: Some("b".into()), ..Hand::default() };
+        cancel_pending(&mut pending);
+        assert_eq!(pending, None);
+        // The slots that come in time find the newer hand and keep it; the old `after` is gone.
+        slots_arrived(&mut hand, &mut pending, &[slot("b", 4)], &[], t0 + Duration::from_millis(200));
+        assert_eq!(hand.item.as_deref(), Some("b"));
+        assert_eq!(hand.stack, None, "the newer hand had no stack, and none is made up from the old one");
+    }
+
+    #[test]
+    fn a_cancel_after_the_wait_has_ended_does_nothing_more_to_the_hand() {
+        let t0 = Instant::now();
+        let mut pending = None;
+        cancel_pending(&mut pending);
+        assert_eq!(pending, None);
+        let mut hand = held("a", 1, 5);
+        slots_arrived(&mut hand, &mut pending, &[slot("a", 5)], &[], t0);
+        assert_eq!(hand, held("a", 1, 5));
     }
 }

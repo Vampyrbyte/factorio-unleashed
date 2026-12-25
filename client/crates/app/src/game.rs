@@ -1278,13 +1278,24 @@ impl Game {
         if building_of(self.graphics.as_ref()).is_none() {
             return;
         }
+        let before = self.hand.clone();
         self.hand.quickbar(n, self.world.quickbar_page, &self.world.quickbar);
+        self.cancel_hand_pending_if_moved(&before);
+    }
+
+    /// Cancels a waiting window click when the hand is no longer `before`: the change came from another key or click,
+    /// so the click's `after` must not overwrite it when the `slots` arrive.
+    fn cancel_hand_pending_if_moved(&mut self, before: &Hand) {
+        if self.hand != *before {
+            crate::hand::cancel_pending(&mut self.hand_pending);
+        }
     }
 
     /// Does the quickbar's actions (see `quickbar::click`): the hand's item changes at once, the slots are sent to
     /// the bridge (`qb_set`), which sends the quickbar back.
     pub fn apply_bar(&mut self, actions: &[crate::quickbar::Action]) {
         use crate::quickbar::Action;
+        let before = self.hand.clone();
         for action in actions {
             match action {
                 Action::Take { item, from } => self.hand.take(Some(item.clone()), *from),
@@ -1293,6 +1304,7 @@ impl Game {
                 Action::ClearSlot { slot } => self.send(Command::QuickbarSet { slot: *slot, item: String::new() }),
             }
         }
+        self.cancel_hand_pending_if_moved(&before);
     }
 
     /// X: turns the shown rows (`rows`) to the next pages: each row takes the page of the row below, and the last
@@ -1317,6 +1329,13 @@ impl Game {
     /// its item (a ghost: the entity it stands for), facing as it does.
     /// Does nothing without build data.
     pub fn clear_or_pipette(&mut self, clear: bool, pipette: bool) {
+        let before = self.hand.clone();
+        self.clear_or_pipette_now(clear, pipette);
+        self.cancel_hand_pending_if_moved(&before);
+    }
+
+    /// The hand's part of `clear_or_pipette`, without the cancel of a waiting click.
+    fn clear_or_pipette_now(&mut self, clear: bool, pipette: bool) {
         let Some(db) = building_of(self.graphics.as_ref()) else { return };
         if clear && self.hand.item.is_some() {
             self.hand.clear();
