@@ -142,6 +142,15 @@ impl Hand {
         }
     }
 
+    /// The window stack after a fast transfer: `left` of `item` remain of it, as the bridge says.
+    pub fn left_by_drag(&mut self, item: &str, left: u32) {
+        if self.item.as_deref() == Some(item)
+            && let Some(stack) = self.stack.as_mut()
+        {
+            stack.n = left;
+        }
+    }
+
     /// Takes the counts the stack's slot and its item's total have now, as the stack's `held` and `total`. Called
     /// wherever the hand's stack is set from the inventory as it is: a click's take, and a client's own move (so that
     /// its falls are not counted as use).
@@ -258,19 +267,6 @@ pub fn slot_of(hand: &Hand, slots: &[Slot], item: &str) -> Option<u32> {
 /// The count a fast drag from the window stack starts with: the stack's `n`, as far as its slot (`in_slot`) still has it.
 pub fn window_drag_count(stack: &HandStack, in_slot: u32) -> u32 {
     stack.n.min(in_slot)
-}
-
-/// The window stack after a fast drag that was sent `sent` of it, and of which the bridge says `left` remain: what went
-/// in is taken off `n`. Its remembered counts go down as well, unless `slots` came since the drag began (their falls
-/// already took them off, see `settle`).
-pub fn after_fast_drag(stack: HandStack, sent: u32, left: u32, slots_seen: bool) -> HandStack {
-    let went = sent.saturating_sub(left);
-    let mut after = HandStack { n: stack.n.saturating_sub(went), ..stack };
-    if !slots_seen {
-        after.held = after.held.saturating_sub(went);
-        after.total = after.total.saturating_sub(went);
-    }
-    after
 }
 
 /// How long a click's command may wait for the bridge's `slots` before the hand stays as it was.
@@ -918,19 +914,32 @@ mod tests {
     }
 
     #[test]
-    fn twenty_five_of_fifty_put_into_a_chest_leave_the_stack_at_twenty_five() {
-        // A fast drag of a whole stack of 50 into a chest that takes 25: the stack is down to 25, in its slot.
-        let stack = HandStack { held: 50, total: 50, ..HandStack::new(Role::Main, 1, 50) };
-        assert_eq!(window_drag_count(&stack, 50), 50, "sent: the whole stack");
-        let after = after_fast_drag(stack, 50, 25, false);
-        assert_eq!((after.slot, after.n), (1, 25));
-        assert_eq!((after.held, after.total), (25, 25), "the counts seen fall with it, as the slots would show");
-        // With slots that came since the drag began, their falls already took the 25 off: only n goes down.
-        let late = after_fast_drag(stack, 50, 25, true);
-        assert_eq!((late.n, late.held, late.total), (25, 50, 50));
-        // A half stack held sends only its half.
-        let half = HandStack::new(Role::Main, 1, 25);
-        assert_eq!(window_drag_count(&half, 50), 25);
+    fn a_fast_drag_leaves_what_the_bridge_says_over_several_chests() {
+        // 25 of a slot's 50 are held. The first chest takes 10 and the second 5; the bridge says 15, then 10 left.
+        // Its `slots` come before or after its answers: the hand is at what the bridge said either way.
+        let stack = HandStack::new(Role::Main, 1, 25);
+        assert_eq!(window_drag_count(&stack, 50), 25, "sent: the half held");
+        for slots_first in [true, false] {
+            let mut hand = seen("a", 1, 25, 50, 50);
+            for (left, in_slot) in [(15, 40), (10, 35)] {
+                if !slots_first {
+                    hand.left_by_drag("a", left);
+                }
+                settle(&mut hand, &[slot("a", in_slot)], &[]);
+                hand.left_by_drag("a", left);
+                assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 1, left)), "slots first: {slots_first}");
+            }
+            // What is used in the world afterwards comes off that.
+            settle(&mut hand, &[slot("a", 34)], &[]);
+            assert_eq!(hand.stack.map(|s| s.n), Some(9));
+        }
+    }
+
+    #[test]
+    fn what_a_drag_left_of_another_item_says_nothing_about_the_hand() {
+        let mut hand = seen("a", 1, 25, 50, 50);
+        hand.left_by_drag("b", 3);
+        assert_eq!(hand.stack.map(|s| s.n), Some(25));
     }
 
     #[test]

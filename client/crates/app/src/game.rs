@@ -212,10 +212,6 @@ pub struct Game {
     /// The hand emptied (a fast transfer, or the window's slots using up its last items): taken once by
     /// `take_hand_given_away`, which stops building.
     hand_given_away: bool,
-    /// The count the last fast drag was sent with, from a window stack (see `fast_command`). None until a drag.
-    fast_count: Option<u32>,
-    /// Whether `slots` came since the last fast drag began: then a drag's fall is already in the window stack.
-    fast_seen_slots: bool,
     /// The entity whose settings were copied (see `copy_settings`), for a paste to take them from.
     copied: Option<Target>,
     /// The underground belt entrance last built from the hand: (entity name, tile, dir 0..3). A held
@@ -332,8 +328,6 @@ impl Game {
             fast_item: None,
             hand_left: None,
             hand_given_away: false,
-            fast_count: None,
-            fast_seen_slots: false,
             copied: None,
             last_entrance: None,
             undo_order: UndoOrder::default(),
@@ -456,7 +450,10 @@ impl Game {
                         if had_item && self.hand.item.is_none() {
                             self.hand_given_away = true;
                         }
-                        self.fast_seen_slots = true;
+                        // After a fast transfer the bridge has said what is left: that holds, not the slots' falls.
+                        if let Some((item, left)) = &self.hand_left {
+                            self.hand.left_by_drag(item, *left);
+                        }
                     }
                     // The character was alive before this message and is dead after it.
                     let newly_dead = !was_dead && self.world.dead.is_some();
@@ -1180,8 +1177,10 @@ impl Game {
         match fast_left(self.hand.item.as_deref(), self.fast_item.as_deref(), drag, self.fast_drag, left) {
             FastLeft::Ignore => {}
             FastLeft::Keep(n) => {
-                self.hand_left = self.hand.item.clone().map(|item| (item, n));
-                self.fast_went_in(left);
+                if let Some(item) = self.hand.item.clone() {
+                    self.hand.left_by_drag(&item, n);
+                    self.hand_left = Some((item, n));
+                }
                 self.cancel_hand_wait();
             }
             FastLeft::Empty => {
@@ -1192,14 +1191,6 @@ impl Game {
                 self.cancel_hand_wait();
             }
         }
-    }
-
-    /// Lowers the window stack by what the last fast drag put in: the count it was sent with, less what the bridge
-    /// says is left. Once `slots` came since the drag began, their falls already did this (`hand::settle`), so only
-    /// the counts remembered are brought down when they came first.
-    fn fast_went_in(&mut self, left: u32) {
-        let (Some(stack), Some(sent)) = (self.hand.stack, self.fast_count) else { return };
-        self.hand.stack = Some(crate::hand::after_fast_drag(stack, sent, left, self.fast_seen_slots));
     }
 
     /// Drops a waiting window click, as the hand changed another way: its `after` is out of date.
@@ -1266,7 +1257,6 @@ impl Game {
         if first {
             self.fast_drag += 1;
             self.fast_item = drag.item.clone();
-            self.fast_seen_slots = false;
         }
         // A window stack's count is what the hand's stack holds, as far as its slot has it; else what is known.
         let window = self.hand.stack;
@@ -1279,9 +1269,6 @@ impl Game {
             slot,
             drag: self.fast_drag,
         });
-        if first {
-            self.fast_count = held.as_ref().and_then(|h| h.count);
-        }
         Some(Command::Fast { target, half: drag.half, held })
     }
 

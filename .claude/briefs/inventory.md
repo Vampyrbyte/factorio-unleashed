@@ -123,8 +123,8 @@ Places, slots, icons, counts, hover and titles match. To fix:
 
 1. **Fast transfer with a window stack.** `fast_command` (`game.rs`) counts a drag from the hand's stack as `min(stack.n, what its slot has)`
    (`hand::window_drag_count`), not `hand_left`. A take in the window forgets `hand_left`, also for the same item. The `fst` answer
-   lowers `stack.n` by what went in: the count the drag was sent with, less `left` (`hand::after_fast_drag`). Its remembered counts go down too,
-   unless `slots` came since the drag began (their falls already took the count off).
+   says what is left of the hand's stack: `stack.n` is that number, and stays it through the `slots` that follow, until the hand is used otherwise
+   (`Hand::left_by_drag`, `hand_left`). No differences are worked out: a drag over several chests sends one answer for each.
 2. **The hand's count falls with use.** `HandStack` remembers `held` (its slot's count) and `total` (the item's total in its role) as last seen.
    On every `slots`, when the stack's own slot still holds the item, or is empty now, and both `held` and `total` fell, `n` falls by the smaller
    of the two falls (`hand::used_since`). At 0 the hand refills with the first main slot with the item, its whole count; with none, the hand
@@ -140,10 +140,9 @@ Places, slots, icons, counts, hover and titles match. To fix:
    (through `take_hand_given_away`).
 
 Tests: five of nine held, used one by one, refills at zero; three stacks of 50 (49 in the same slot, then the next stack); a use and a re-sort
-in the same slots (the finding rule); 25 of 50 into a chest (`window_drag_count`, `after_fast_drag`, with and without slots seen); the last item
+in the same slots (the finding rule); 25 of 50 into a chest (`window_drag_count`), a drag over two chests with the slots before and after the answers; the last item
 used; a turned hand keeps its direction through a waiting click; a client move is no use.
-Not done: the two optional cases (half a stack, window shut, Ctrl+click on a chest; building with a half stack). They need the world's fast transfer
-drag, which the harness can't check yet; left for a later step.
+Half stacks in the world are the cases `play-inventory-half-into-chest` and `play-inventory-build-with-half`.
 
 ## IV4: script, harness, cases
 
