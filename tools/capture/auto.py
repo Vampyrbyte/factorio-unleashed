@@ -222,6 +222,12 @@ def judge(case, before, after, log_text):
         if not now or now == was:
             reasons.append(f"respawned: character {now} after, {was} before: no new one")
 
+    # Where the character stands after the script: tiles from `at`, within `within` tiles on each axis.
+    if "stands" in expect:
+        want, got = expect["stands"], after.get("stands")
+        if not got or any(abs(got[k] - want[k]) > want["within"] for k in ("dx", "dy")):
+            reasons.append(f"stands: {got}, expected {want}")
+
     # Each floor spot: the tile name there after the script, in the order of the spots (the state's `floors`).
     got_floors = after.get("floors") or []
     for i, (dx, dy, name) in enumerate(expect.get("floors", [])):
@@ -512,6 +518,11 @@ def self_test():
         "respawned: character 5 after, 5 before: no new one"]
     assert judge(respawned, dict(reply(), character=5), reply(), started) == [
         "respawned: character 0 after, 5 before: no new one"]
+    # stands: the character's place after the script, within the entry's tolerance on both axes; none fails.
+    stands = {"expect": {"stands": {"dx": -3, "dy": 0, "within": 0.1}}}
+    assert judge(stands, reply(), dict(reply(), stands={"dx": -2.95, "dy": 0.05}), started) == []
+    assert judge(stands, reply(), dict(reply(), stands={"dx": -3, "dy": 0.2}), started) != []
+    assert judge(stands, reply(), reply(), started) != []
     assert judge({"expect": {}}, dict(reply(), character=5), reply(), started) == []
     # A screenshot step is the client's own: it passes through unchanged, with its file name.
     assert in_tiles({"shot": "after.png"}, 3, -4) == {"shot": "after.png"}

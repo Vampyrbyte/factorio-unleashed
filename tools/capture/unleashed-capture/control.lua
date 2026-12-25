@@ -2279,6 +2279,8 @@ local function state(msg)
   return {
     t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
     character = unit,
+    -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.
+    stands = character and { dx = round256(character.position.x - cx), dy = round256(character.position.y - cy) } or nil,
   }
 end
 
