@@ -209,8 +209,13 @@ pub struct Game {
     /// The item the hand holds and how many of it are left, as the bridge counted them after a fast
     /// transfer (None: not known). Only a fast drag's number is known: see `fast_command`.
     hand_left: Option<(String, u32)>,
-    /// A fast transfer emptied the hand: taken once by `take_hand_given_away`.
+    /// The hand emptied (a fast transfer, or the window's slots using up its last items): taken once by
+    /// `take_hand_given_away`, which stops building.
     hand_given_away: bool,
+    /// The count the last fast drag was sent with, from a window stack (see `fast_command`). None until a drag.
+    fast_count: Option<u32>,
+    /// Whether `slots` came since the last fast drag began: then a drag's fall is already in the window stack.
+    fast_seen_slots: bool,
     /// The entity whose settings were copied (see `copy_settings`), for a paste to take them from.
     copied: Option<Target>,
     /// The underground belt entrance last built from the hand: (entity name, tile, dir 0..3). A held
@@ -327,6 +332,8 @@ impl Game {
             fast_item: None,
             hand_left: None,
             hand_given_away: false,
+            fast_count: None,
+            fast_seen_slots: false,
             copied: None,
             last_entrance: None,
             undo_order: UndoOrder::default(),
@@ -436,6 +443,7 @@ impl Game {
                     self.world.apply(env.tick, &env.msg);
                     // A window click's hand waits for the slots; they then settle the window's stack.
                     if matches!(env.msg, ServerMsg::Slots { .. }) {
+                        let had_item = self.hand.item.is_some();
                         crate::hand::slots_arrived(
                             &mut self.hand,
                             &mut self.hand_pending,
@@ -443,6 +451,12 @@ impl Game {
                             &self.world.trash_slots,
                             std::time::Instant::now(),
                         );
+                        // The window stack's last item went: the hand is empty, and building stops (as a fast
+                        // transfer's emptying does, see `take_hand_given_away`).
+                        if had_item && self.hand.item.is_none() {
+                            self.hand_given_away = true;
+                        }
+                        self.fast_seen_slots = true;
                     }
                     // The character was alive before this message and is dead after it.
                     let newly_dead = !was_dead && self.world.dead.is_some();
@@ -1165,17 +1179,41 @@ impl Game {
     fn apply_fast_left(&mut self, drag: u32, left: u32) {
         match fast_left(self.hand.item.as_deref(), self.fast_item.as_deref(), drag, self.fast_drag, left) {
             FastLeft::Ignore => {}
-            FastLeft::Keep(n) => self.hand_left = self.hand.item.clone().map(|item| (item, n)),
+            FastLeft::Keep(n) => {
+                self.hand_left = self.hand.item.clone().map(|item| (item, n));
+                self.fast_went_in(left);
+                self.cancel_hand_wait();
+            }
             FastLeft::Empty => {
                 self.hand.clear();
                 self.hand_left = None;
                 self.hand_seen = None;
                 self.hand_given_away = true;
+                self.cancel_hand_wait();
             }
         }
     }
 
-    /// Whether a fast transfer emptied the hand since the last call. Taken once.
+    /// Lowers the window stack by what the last fast drag put in: the count it was sent with, less what the bridge
+    /// says is left. Once `slots` came since the drag began, their falls already did this (`hand::settle`), so only
+    /// the counts remembered are brought down when they came first.
+    fn fast_went_in(&mut self, left: u32) {
+        let (Some(stack), Some(sent)) = (self.hand.stack, self.fast_count) else { return };
+        self.hand.stack = Some(crate::hand::after_fast_drag(stack, sent, left, self.fast_seen_slots));
+    }
+
+    /// Drops a waiting window click, as the hand changed another way: its `after` is out of date.
+    pub fn cancel_hand_wait(&mut self) {
+        crate::hand::cancel_pending(&mut self.hand_pending);
+    }
+
+    /// Takes the counts of the window stack from the slots as they are now (see `Hand::remember_counts`).
+    pub fn hand_counts_taken(&mut self) {
+        self.hand.remember_counts(&self.world.main_slots, &self.world.trash_slots);
+    }
+
+    /// Whether the hand emptied since the last call (a fast transfer, or the window's slots used up its last
+    /// items). Taken once; the caller stops building.
     pub fn take_hand_given_away(&mut self) -> bool {
         std::mem::take(&mut self.hand_given_away)
     }
@@ -1228,13 +1266,22 @@ impl Game {
         if first {
             self.fast_drag += 1;
             self.fast_item = drag.item.clone();
+            self.fast_seen_slots = false;
         }
+        // A window stack's count is what the hand's stack holds, as far as its slot has it; else what is known.
+        let window = self.hand.stack;
         let held = stack.map(|(item, slot, in_slot)| HeldStack {
-            count: first.then(|| drag_count(self.hand_left.as_ref(), &item, in_slot)),
+            count: first.then(|| match window {
+                Some(s) => crate::hand::window_drag_count(&s, in_slot),
+                None => drag_count(self.hand_left.as_ref(), &item, in_slot),
+            }),
             item,
             slot,
             drag: self.fast_drag,
         });
+        if first {
+            self.fast_count = held.as_ref().and_then(|h| h.count);
+        }
         Some(Command::Fast { target, half: drag.half, held })
     }
 
@@ -1283,11 +1330,14 @@ impl Game {
         self.cancel_hand_pending_if_moved(&before);
     }
 
-    /// Cancels a waiting window click when the hand is no longer `before`: the change came from another key or click,
-    /// so the click's `after` must not overwrite it when the `slots` arrive.
+    /// Cancels a waiting window click when the hand's item, stack or quickbar slot is no longer `before`'s: the change
+    /// came from another key or click, so the click's `after` must not overwrite it when the `slots` arrive. A turn or
+    /// a flip is not such a change.
     fn cancel_hand_pending_if_moved(&mut self, before: &Hand) {
-        if self.hand != *before {
-            crate::hand::cancel_pending(&mut self.hand_pending);
+        let moved =
+            self.hand.item != before.item || self.hand.stack != before.stack || self.hand.from_slot != before.from_slot;
+        if moved {
+            self.cancel_hand_wait();
         }
     }
 

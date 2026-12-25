@@ -516,7 +516,7 @@ fn left(f: &Facts) -> Option<Click> {
     let (Some(s), Some(held)) = (f.stack, f.held) else {
         // An empty hand (or an item the character has none of) takes the whole stack of a filled slot.
         let (item, n) = f.here?;
-        return only(HandAfter::Holds { item: item.to_string(), stack: HandStack { role: f.role, slot: f.slot, n } });
+        return only(HandAfter::Holds { item: item.to_string(), stack: HandStack::new(f.role, f.slot, n) });
     };
     if f.own {
         return only(HandAfter::Empty);
@@ -540,13 +540,11 @@ fn left(f: &Facts) -> Option<Click> {
             if blocked(f, held) {
                 return None;
             }
-            let stack = HandStack { role: s.role, slot: s.slot, n: c };
+            let stack = HandStack::new(s.role, s.slot, c);
             sends(move_to(s, f, 0), HandAfter::Holds { item: item.to_string(), stack })
         }
         // A part of a stack takes nothing away: the hand takes the slot's stack instead.
-        Some((item, c)) => {
-            only(HandAfter::Holds { item: item.to_string(), stack: HandStack { role: f.role, slot: f.slot, n: c } })
-        }
+        Some((item, c)) => only(HandAfter::Holds { item: item.to_string(), stack: HandStack::new(f.role, f.slot, c) }),
     }
 }
 
@@ -560,7 +558,7 @@ fn right(f: &Facts) -> Option<Click> {
         }
         let (item, c) = f.here?;
         let n = c.div_ceil(2);
-        return only(HandAfter::Holds { item: item.to_string(), stack: HandStack { role: f.role, slot: f.slot, n } });
+        return only(HandAfter::Holds { item: item.to_string(), stack: HandStack::new(f.role, f.slot, n) });
     };
     if f.own {
         return only(rest(s, held, s.n.saturating_sub(1)));
@@ -764,11 +762,11 @@ mod tests {
 
     #[test]
     fn a_slot_shows_what_is_left_once_the_hand_has_its_part() {
-        let part = Some(HandStack { role: Role::Main, slot: 3, n: 7 });
+        let part = Some(HandStack::new(Role::Main, 3, 7));
         assert_eq!(shown(part, Role::Main, 3, 30), Shown { count: 23, selected: false }, "part held: the rest");
         assert_eq!(shown(part, Role::Main, 4, 30), Shown { count: 30, selected: false }, "another slot");
         assert_eq!(shown(part, Role::Trash, 3, 30), Shown { count: 30, selected: false }, "another inventory");
-        let all = Some(HandStack { role: Role::Main, slot: 3, n: 30 });
+        let all = Some(HandStack::new(Role::Main, 3, 30));
         assert_eq!(shown(all, Role::Main, 3, 30), Shown { count: 0, selected: true }, "all held: the selected slot");
         assert_eq!(
             shown(all, Role::Main, 3, 0),
@@ -783,7 +781,7 @@ mod tests {
         let main: Vec<Slot> = vec![Some(("iron-plate".into(), 30)), None, Some(("iron-plate".into(), 20))];
         let mut hand = Hand { item: Some("iron-plate".into()), ..Hand::default() };
         assert_eq!(hand_count(&hand, &main), 50, "all the character has");
-        hand.stack = Some(HandStack { role: Role::Main, slot: 1, n: 12 });
+        hand.stack = Some(HandStack::new(Role::Main, 1, 12));
         assert_eq!(hand_count(&hand, &main), 12, "the stack's count");
         assert_eq!(hand_count(&Hand::default(), &main), 0);
     }
@@ -798,7 +796,7 @@ mod tests {
 
     /// A hand holding `n` of the main slot `slot`'s `name`, the window's stack.
     fn hand_from(name: &str, slot: u32, n: u32) -> Hand {
-        Hand { item: Some(name.into()), stack: Some(HandStack { role: Role::Main, slot, n }), ..Hand::default() }
+        Hand { item: Some(name.into()), stack: Some(HandStack::new(Role::Main, slot, n)), ..Hand::default() }
     }
 
     /// The click's send as text (the command's Debug) and its hand after, or None for no click.
@@ -821,7 +819,7 @@ mod tests {
     }
 
     fn holds(item: &str, slot: u32, n: u32) -> HandAfter {
-        HandAfter::Holds { item: item.into(), stack: HandStack { role: Role::Main, slot, n } }
+        HandAfter::Holds { item: item.into(), stack: HandStack::new(Role::Main, slot, n) }
     }
 
     #[test]
@@ -1033,7 +1031,7 @@ mod tests {
         apply(&mut hand, &holds("iron-plate", 4, 12));
         assert_eq!(hand.item.as_deref(), Some("iron-plate"));
         assert_eq!(hand.from_slot, None);
-        assert_eq!(hand.stack, Some(HandStack { role: Role::Main, slot: 4, n: 12 }));
+        assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 4, 12)));
         apply(&mut hand, &HandAfter::Empty);
         assert_eq!(hand, Hand::default());
         apply(&mut hand, &HandAfter::Same);

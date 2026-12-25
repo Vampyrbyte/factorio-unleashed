@@ -119,6 +119,32 @@ Places, slots, icons, counts, hover and titles match. To fix:
 2. The window takes the mouse as the bar does (`Held`, `over_bar`): while it is open, everywhere on the screen: generalise that gate to "the interface has the mouse". Everything QB3b lists applies: held mining and floor drags pause, releases are swallowed, nothing is hovered beneath, drops do nothing. The bar works while the window is open: left on an empty bar slot with a stack held from the inventory sets the slot and the hand keeps it.
 3. Movement and other keys work with the window open, as in the game.
 
+### IV3, review round (decided after the review of IV0 to IV3)
+
+1. **Fast transfer with a window stack.** `fast_command` (`game.rs`) counts a drag from the hand's stack as `min(stack.n, what its slot has)`
+   (`hand::window_drag_count`), not `hand_left`. A take in the window forgets `hand_left`, also for the same item. The `fst` answer
+   lowers `stack.n` by what went in: the count the drag was sent with, less `left` (`hand::after_fast_drag`). Its remembered counts go down too,
+   unless `slots` came since the drag began (their falls already took the count off).
+2. **The hand's count falls with use.** `HandStack` remembers `held` (its slot's count) and `total` (the item's total in its role) as last seen.
+   On every `slots`, when the stack's own slot still holds the item, or is empty now, and both `held` and `total` fell, `n` falls by the smaller
+   of the two falls (`hand::used_since`). At 0 the hand refills with the first main slot with the item, its whole count; with none, the hand
+   empties. Otherwise the finding rule as before (a re-sort leaves the total alone, so it is no use). The counts seen are taken again after every
+   settle, after a take, and after a waiting click's `after` is applied (the client's own move or transfer is not a use). A whole stack of 50 with
+   one built is 49 in the same slot.
+   Reading taken: "the own slot still has the item" includes "is empty now", because a stack's last item used must still refill (step 2 says so).
+3. **Focus loss** forgets the window's held buttons (`inventory_held.forget()`), beside `bar_held.forget()`.
+4. **The waiting click** (`hand_pending`) is dropped by every other change of the hand: closing the window, a bar click, a number key, Q, the pipette,
+   death, and an `fst` answer (`cancel_hand_wait`). A change counts when the item, the stack or the quickbar slot changes; a turn or a flip does not.
+   When the click's `after` is applied, only its item, stack and quickbar slot are set: the direction and the flip stay the hand's own.
+5. **An emptied hand** (the finding rule or the use rule empties it) does what `hand_ran_out` does: building stops and "hand: empty" is logged
+   (through `take_hand_given_away`).
+
+Tests: five of nine held, used one by one, refills at zero; three stacks of 50 (49 in the same slot, then the next stack); a use and a re-sort
+in the same slots (the finding rule); 25 of 50 into a chest (`window_drag_count`, `after_fast_drag`, with and without slots seen); the last item
+used; a turned hand keeps its direction through a waiting click; a client move is no use.
+Not done: the two optional cases (half a stack, window shut, Ctrl+click on a chest; building with a half stack). They need the world's fast transfer
+drag, which the harness can't check yet; left for a later step.
+
 ## IV4: script, harness, cases
 
 1. Script step `{"inventory": N}` (main slot N) and `{"trash": N}`: the mouse over that slot; an error in the log and no move when the window isn't open. `click` takes an optional `"with": "shift" | "ctrl"` in the same step (the only step with two keys), held from the press to the release.

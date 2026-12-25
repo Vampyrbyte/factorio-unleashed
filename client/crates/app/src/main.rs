@@ -1109,6 +1109,7 @@ impl App {
                 self.inventory.set_open(false);
                 self.dragging = false;
                 game.hand.clear();
+                game.cancel_hand_wait();
                 // The held controls are all let go, so the camera's keys are none: as `sync_pan` gives.
                 self.camera.keys = PanKeys::default();
             }
@@ -1340,6 +1341,8 @@ impl App {
     fn close_window(&mut self) {
         self.inventory.set_open(false);
         let Some(game) = self.game.as_mut() else { return };
+        // A click waiting for its slots is dropped: the window that sent it is shut.
+        game.cancel_hand_wait();
         if game.hand.stack.is_some_and(|s| s.role == Role::Trash) {
             let before = game.hand.clone();
             game.hand.clear();
@@ -1456,6 +1459,10 @@ impl App {
             None => {
                 game.hand_pending = None;
                 inventory::apply(&mut game.hand, &click.after);
+                // A take is the window's own look at the slots: its counts are taken now, and a fast transfer's
+                // count is forgotten, as the stack now is another one.
+                game.hand_counts_taken();
+                game.forget_hand_left();
             }
         }
         // As the bar's clicks do: the count a fast transfer left is forgotten once the hand's item changes.
@@ -1592,8 +1599,9 @@ impl ApplicationHandler for App {
                 self.camera.keys = PanKeys::default();
                 self.dragging = false;
                 self.modifiers = ModifiersState::empty();
-                // The bar forgets the buttons it took: their releases may never come.
+                // The bar and the window forget the buttons they took: their releases may never come.
                 self.bar_held.forget();
+                self.inventory_held.forget();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 // A wheel's notch is one step (at least one, for a fraction of one); a touchpad's pixels
