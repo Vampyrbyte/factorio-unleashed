@@ -2250,7 +2250,10 @@ local function inventory_state(player)
       local stack = main[i]
       if stack.valid_for_read then slots[tostring(i)] = { stack.name, stack.count } end
       local okf, filter = pcall(main.get_filter, i)
-      if okf and filter then filters[tostring(i)] = filter end
+      if okf and filter then
+        local name = type(filter) == "table" and filter.name or filter
+        filters[tostring(i)] = type(name) == "string" and name or name.name
+      end
     end
   end
   local okt, tr = pcall(function() return character and character.get_inventory(defines.inventory.character_trash) end)
