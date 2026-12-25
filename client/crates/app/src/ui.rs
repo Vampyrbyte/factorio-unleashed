@@ -9,12 +9,18 @@ use std::sync::Arc;
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use anyhow::anyhow;
-use unleashed_assets::gui::{FontStyle, Look, Piece, font_file};
+use unleashed_assets::gui::{FontStyle, GuiDb, Look, Piece, font_file};
 use unleashed_assets::{Install, Layer, SpriteLoader, SpriteRect};
 use unleashed_render::{Renderer, UiQuad, UiRegion};
 
 /// An item's icon box at interface scale 1 (px).
 pub const ICON: f64 = 32.0;
+
+/// How faint an item is drawn when the character has none of it (measured).
+pub const FAINT: f32 = 0.45;
+
+/// An item's icon in a slot: its top left this many interface pixels in from the slot's.
+pub const SLOT_INSET: f64 = 4.0;
 
 /// The text colours the interface uses.
 pub const WHITE: [f32; 4] = [1.0; 4];
@@ -24,8 +30,6 @@ pub const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Align {
     /// `x` is the line's left edge.
-    // No text on the bar starts at its left edge yet; the interface's other texts may.
-    #[allow(dead_code)]
     Left,
     /// `x` is the line's middle.
     Centre,
@@ -156,6 +160,45 @@ impl Ui {
         }
     }
 
+    /// A slot's look over `at`. A hovered slot's glow is kept in `glow` to be drawn last (see [`Ui::glow`]), since it
+    /// falls on its neighbours.
+    pub fn slot_look<'a>(
+        &mut self,
+        out: &mut Vec<UiQuad>,
+        glow: &mut Option<(&'a Look, [f64; 4])>,
+        look: &'a Look,
+        at: [f64; 4],
+        scale: f64,
+        hovered: bool,
+    ) {
+        self.look(out, look, at, scale);
+        if hovered {
+            *glow = Some((look, at));
+        }
+    }
+
+    /// An item in a slot at `at` (window pixels) at interface scale `scale`: its icon `layers` in the slot's 32 pixel
+    /// box, [`SLOT_INSET`] in from the top left, faint when `count` is 0 (the character has none of it), and the
+    /// count when there is one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn item_in_slot(
+        &mut self,
+        renderer: &mut Renderer,
+        out: &mut Vec<UiQuad>,
+        gui: &GuiDb,
+        layers: &[Layer],
+        at: [f64; 4],
+        scale: f64,
+        count: u32,
+    ) {
+        let icon_at = [at[0] + SLOT_INSET * scale, at[1] + SLOT_INSET * scale];
+        let alpha = if count == 0 { FAINT } else { 1.0 };
+        self.icon(out, layers, icon_at, scale, alpha);
+        if count > 0 {
+            count_text(self, renderer, gui, out, icon_at, scale, count);
+        }
+    }
+
     /// The glow of a look over the rectangle `at`, if it has one.
     pub fn glow(&mut self, out: &mut Vec<UiQuad>, look: &Look, at: [f64; 4], scale: f64) {
         if let Some(piece) = &look.glow {
@@ -281,6 +324,36 @@ impl Ui {
         self.glyphs.insert(key, glyph);
         glyph
     }
+}
+
+/// A count as the game shows it on a slot, cut off and never rounded (measured): the number below 1000; from 1000
+/// to 9999 one decimal and `k` (1049 is "1.0k", 1999 "1.9k"); from 10000 whole thousands (12345 is "12k"). A
+/// million and more isn't measured: whole thousands too.
+pub fn short_count(n: u32) -> String {
+    if n < 1000 {
+        n.to_string()
+    } else if n < 10_000 {
+        format!("{}.{}k", n / 1000, (n % 1000) / 100)
+    } else {
+        format!("{}k", n / 1000)
+    }
+}
+
+/// An item's count at the bottom right of its icon at `icon_at` (the 32 pixel box at interface scale `s`): its
+/// right edge at the icon's, its baseline 2 pixels above the icon's bottom (measured).
+pub fn count_text(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    out: &mut Vec<unleashed_render::UiQuad>,
+    icon_at: [f64; 2],
+    s: f64,
+    count: u32,
+) {
+    let Some(font) = gui.fonts.get("count-font") else { return };
+    let at = TextAt { x: icon_at[0] + ICON * s, y: icon_at[1] + (ICON - 2.0) * s, align: Align::Right, middle: false };
+    let outline = if font.border { s as f32 } else { 0.0 };
+    ui.text(renderer, out, font, font.size * s as f32, &short_count(count), at, WHITE, outline);
 }
 
 /// The eight neighbours, in steps of the outline's width: where a text's dark outline is drawn.
@@ -464,6 +537,20 @@ mod tests {
         assert!((text_px(10.0, 0.9, -0.3, 1.0) - 12.0).abs() < 1e-4);
         // The same metrics in 2000 units per em.
         assert!((text_px(10.0, 1800.0, -600.0, 2000.0) - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn counts_are_cut_off_as_the_game_shows_them() {
+        assert_eq!(short_count(0), "0");
+        assert_eq!(short_count(999), "999");
+        assert_eq!(short_count(1000), "1.0k");
+        assert_eq!(short_count(1049), "1.0k");
+        assert_eq!(short_count(1099), "1.0k");
+        assert_eq!(short_count(1999), "1.9k");
+        assert_eq!(short_count(9999), "9.9k");
+        assert_eq!(short_count(10000), "10k");
+        assert_eq!(short_count(12345), "12k");
+        assert_eq!(short_count(100501), "100k");
     }
 
     #[test]

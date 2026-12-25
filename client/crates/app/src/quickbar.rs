@@ -3,10 +3,10 @@
 //! goes through `ui` with the interface's styles, and is made again only when what it shows has changed.
 
 use unleashed_assets::gui::GuiDb;
-use unleashed_render::Renderer;
+use unleashed_render::{Renderer, UiQuad};
 
 use crate::hand::{Slot, count};
-use crate::ui::{Align, BLACK, ICON, TextAt, Ui, WHITE};
+use crate::ui::{Align, BLACK, TextAt, Ui, count_text};
 
 /// The fewest and most rows the bar can have (`--quickbar-rows`).
 pub const MIN_ROWS: u32 = 1;
@@ -31,8 +31,6 @@ const SLOTS_W: f64 = 404.0;
 const GROUP_GAP: f64 = 4.0;
 /// The slots in a row, and each page's slot count (the quickbar's ten pages of ten).
 const SLOTS: u32 = 10;
-/// How faint an item is drawn when the character has none of it.
-const FAINT: f32 = 0.45;
 
 /// Where things sit on the bar, at one window size, scale and row count. Rectangles are (x, y, width, height)
 /// in window pixels.
@@ -305,8 +303,6 @@ struct Key {
     items: Vec<String>,
     pages: Vec<u32>,
     counts: Vec<u32>,
-    /// The mouse, only while the item in the hand is drawn beside it.
-    cursor: Option<(f64, f64)>,
     /// The interface's pictures that have arrived (a picture arriving changes the drawing).
     arrivals: u64,
 }
@@ -315,17 +311,27 @@ struct Key {
 #[derive(Default)]
 pub struct Bar {
     drawn: Option<Key>,
+    quads: Vec<UiQuad>,
 }
 
 impl Bar {
     /// Draws the bar for `view` when `show` (and the interface's styles are there), or clears it. Call once a
-    /// frame, after the interface has been updated.
-    pub fn update(&mut self, ui: &mut Ui, renderer: &mut Renderer, gui: Option<&GuiDb>, show: bool, view: &View) {
+    /// frame, after the interface has been updated. True when the drawing changed; [`Bar::quads`] is then what
+    /// it is now.
+    pub fn update(
+        &mut self,
+        ui: &mut Ui,
+        renderer: &mut Renderer,
+        gui: Option<&GuiDb>,
+        show: bool,
+        view: &View,
+    ) -> bool {
         let Some(gui) = gui.filter(|_| show) else {
-            if self.drawn.take().is_some() {
-                renderer.set_ui(&[]);
+            if self.drawn.take().is_none() {
+                return false;
             }
-            return;
+            self.quads.clear();
+            return true;
         };
         let layout = Layout::new(view.window, view.scale, view.rows);
         let hit = view.cursor.and_then(|p| layout.hit(p));
@@ -339,20 +345,24 @@ impl Bar {
             items: view.items.to_vec(),
             pages: view.pages.to_vec(),
             counts,
-            cursor: if hit.is_some() && view.hand.is_some() { view.cursor } else { None },
             arrivals: ui.arrivals,
         };
         if self.drawn.as_ref() == Some(&key) {
-            return;
+            return false;
         }
-        let mut quads = Vec::new();
-        draw(ui, renderer, gui, &layout, view, &key, &mut quads);
-        renderer.set_ui(&quads);
+        self.quads.clear();
+        draw(ui, renderer, gui, &layout, view, &key, &mut self.quads);
         self.drawn = Some(key);
+        true
+    }
+
+    /// The bar's quads as they were last drawn.
+    pub fn quads(&self) -> &[UiQuad] {
+        &self.quads
     }
 }
 
-/// The quads of the bar: its frame, the panels, each row's page button and slots, then the item in the hand.
+/// The quads of the bar: its frame, the panels, each row's page button and slots.
 fn draw(
     ui: &mut Ui,
     renderer: &mut Renderer,
@@ -360,7 +370,7 @@ fn draw(
     layout: &Layout,
     view: &View,
     key: &Key,
-    out: &mut Vec<unleashed_render::UiQuad>,
+    out: &mut Vec<UiQuad>,
 ) {
     let s = layout.scale();
     if let Some(frame) = gui.frames.get("quick_bar_slot_window_frame") {
@@ -383,10 +393,7 @@ fn draw(
             let hovered = key.hit == Some(Hit::Page { row });
             let look = if hovered { &style.hovered } else { &style.normal };
             let rect = layout.page(row);
-            ui.look(out, look, rect, s);
-            if hovered {
-                glow = Some((look, rect));
-            }
+            ui.slot_look(out, &mut glow, look, rect, s, hovered);
             if let Some(font) = gui.fonts.get(&style.font) {
                 let page = view.pages.get(row as usize).copied().unwrap_or(1);
                 let at = TextAt {
@@ -412,66 +419,75 @@ fn draw(
                 } else {
                     &style.normal
                 };
-                ui.look(out, look, rect, s);
-                if hovered {
-                    glow = Some((look, rect));
-                }
+                ui.slot_look(out, &mut glow, look, rect, s, hovered);
             }
             if name.is_empty() {
                 continue;
             }
             let Some(layers) = gui.icons.get(name) else { continue };
             let count = key.counts.get(index).copied().unwrap_or(0);
-            let icon_at = [rect[0] + 4.0 * s, rect[1] + 4.0 * s];
-            let alpha = if count == 0 { FAINT } else { 1.0 };
-            ui.icon(out, layers, icon_at, s, alpha);
-            if count > 0 {
-                count_text(ui, renderer, gui, out, icon_at, s, count);
-            }
+            ui.item_in_slot(renderer, out, gui, layers, rect, s, count);
         }
     }
     if let Some((look, rect)) = glow {
         ui.glow(out, look, rect, s);
     }
-    if let (Some(_), Some(hand), Some(at)) = (key.hit, view.hand, key.cursor)
-        && let Some(layers) = gui.icons.get(hand)
-    {
-        ui.icon(out, layers, [at.0, at.1], s, 1.0);
-        let held = count(view.main, hand);
-        if held > 0 {
-            count_text(ui, renderer, gui, out, [at.0, at.1], s, held);
-        }
-    }
 }
 
-/// A count as the game shows it on a slot, cut off and never rounded (measured): the number below 1000; from 1000
-/// to 9999 one decimal and `k` (1049 is "1.0k", 1999 "1.9k"); from 10000 whole thousands (12345 is "12k"). A
-/// million and more isn't measured: whole thousands too.
-pub fn short_count(n: u32) -> String {
-    if n < 1000 {
-        n.to_string()
-    } else if n < 10_000 {
-        format!("{}.{}k", n / 1000, (n % 1000) / 100)
-    } else {
-        format!("{}k", n / 1000)
-    }
+/// The item in the hand, drawn beside the mouse with its count while the mouse is over the interface (the bar or
+/// the character window). Its quads are drawn over both.
+#[derive(Default)]
+pub struct HandItem {
+    drawn: Option<HandKey>,
+    quads: Vec<UiQuad>,
 }
 
-/// An item's count at the bottom right of its icon at `icon_at` (the 32 pixel box at interface scale `s`): its
-/// right edge at the icon's, its baseline 2 pixels above the icon's bottom (measured).
-fn count_text(
-    ui: &mut Ui,
-    renderer: &mut Renderer,
-    gui: &GuiDb,
-    out: &mut Vec<unleashed_render::UiQuad>,
-    icon_at: [f64; 2],
-    s: f64,
+/// What the hand's item was last drawn from.
+#[derive(Clone, Debug, PartialEq)]
+struct HandKey {
+    item: String,
     count: u32,
-) {
-    let Some(font) = gui.fonts.get("count-font") else { return };
-    let at = TextAt { x: icon_at[0] + ICON * s, y: icon_at[1] + (ICON - 2.0) * s, align: Align::Right, middle: false };
-    let outline = if font.border { s as f32 } else { 0.0 };
-    ui.text(renderer, out, font, font.size * s as f32, &short_count(count), at, WHITE, outline);
+    at: [f64; 2],
+    arrivals: u64,
+}
+
+impl HandItem {
+    /// Draws `shown` (the item, the count to show and the point its top left hangs at, in window pixels) at window
+    /// scale `scale`; nothing when `shown` is None. True when the drawing changed.
+    pub fn update(
+        &mut self,
+        ui: &mut Ui,
+        renderer: &mut Renderer,
+        gui: Option<&GuiDb>,
+        shown: Option<(&str, u32, [f64; 2])>,
+        scale: f64,
+    ) -> bool {
+        let (Some(gui), Some((item, count, at))) = (gui, shown) else {
+            if self.drawn.take().is_none() {
+                return false;
+            }
+            self.quads.clear();
+            return true;
+        };
+        let key = HandKey { item: item.to_string(), count, at, arrivals: ui.arrivals };
+        if self.drawn.as_ref() == Some(&key) {
+            return false;
+        }
+        self.quads.clear();
+        if let Some(layers) = gui.icons.get(item) {
+            ui.icon(&mut self.quads, layers, at, scale, 1.0);
+            if count > 0 {
+                count_text(ui, renderer, gui, &mut self.quads, at, scale, count);
+            }
+        }
+        self.drawn = Some(key);
+        true
+    }
+
+    /// The hand's quads as they were last drawn.
+    pub fn quads(&self) -> &[UiQuad] {
+        &self.quads
+    }
 }
 
 #[cfg(test)]
@@ -549,20 +565,6 @@ mod tests {
         assert_eq!(slot_index(&[1, 2], 1, 0), 10, "a row on page 2 starts at slot 11");
         assert_eq!(slot_index(&[3], 4, 2), 2, "a row with no page is page 1");
         assert_eq!(slot_index(&[12], 0, 0), 90, "a page out of range is clamped to 10");
-    }
-
-    #[test]
-    fn counts_are_cut_off_as_the_game_shows_them() {
-        assert_eq!(short_count(0), "0");
-        assert_eq!(short_count(999), "999");
-        assert_eq!(short_count(1000), "1.0k");
-        assert_eq!(short_count(1049), "1.0k");
-        assert_eq!(short_count(1099), "1.0k");
-        assert_eq!(short_count(1999), "1.9k");
-        assert_eq!(short_count(9999), "9.9k");
-        assert_eq!(short_count(10000), "10k");
-        assert_eq!(short_count(12345), "12k");
-        assert_eq!(short_count(100501), "100k");
     }
 
     #[test]

@@ -3946,7 +3946,7 @@ mod tests {
     #[test]
     fn a_build_command_takes_the_spot_facing_and_slot_of_the_preview() {
         let slots = [None, Some(("transport-belt".to_string(), 9))];
-        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false, from_slot: None };
+        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false, from_slot: None, stack: None };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, false);
         let Command::Build {
             item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt, ..
@@ -3972,7 +3972,7 @@ mod tests {
     #[test]
     fn a_ghost_build_is_super_forced_when_asked_and_takes_no_slot() {
         let slots = [None, Some(("transport-belt".to_string(), 9))];
-        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false, from_slot: None };
+        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false, from_slot: None, stack: None };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, true);
         let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, .. } =
             build_json_of(&p, &hand, false, &slots, true)
@@ -3988,7 +3988,7 @@ mod tests {
     #[test]
     fn a_flipped_hand_mirrors_only_an_entity_that_mirrors() {
         let slots: [Slot; 0] = [];
-        let hand = Hand { item: Some("pump".into()), dir: 0, mirror: true, from_slot: None };
+        let hand = Hand { item: Some("pump".into()), dir: 0, mirror: true, from_slot: None, stack: None };
         let p = preview("pump", "pump", [0.5, 0.5], 0, false);
         let mirrored = |mirrors| match build_json_of(&p, &hand, mirrors, &slots, false) {
             Command::Build { mirror, .. } => mirror,

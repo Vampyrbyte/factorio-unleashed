@@ -20,6 +20,7 @@ mod health_bar;
 mod highlight;
 mod input_script;
 mod inserters;
+mod inventory;
 mod joints;
 mod keybinds;
 mod lighting;
@@ -367,6 +368,12 @@ struct App {
     bar: quickbar::Bar,
     /// The mouse buttons the bar took on a press: their releases are the bar's too, wherever the cursor is.
     bar_held: quickbar::Held<Input>,
+    /// The character window (E): whether it is open, and what it was last drawn from.
+    inventory: inventory::Window,
+    /// The mouse buttons the window took on a press: their releases are its too, wherever the cursor is then.
+    inventory_held: quickbar::Held<Input>,
+    /// The item in the hand beside the mouse, as it was last drawn.
+    hand_item: quickbar::HandItem,
     /// The file names the `shot` steps asked for since the last frame: the frame drawn next is written under each.
     script_shot: Vec<String>,
     /// The folder of the script, where `shot` files go.
@@ -402,6 +409,9 @@ impl App {
             ui: None,
             bar: quickbar::Bar::default(),
             bar_held: quickbar::Held::default(),
+            inventory: inventory::Window::default(),
+            inventory_held: quickbar::Held::default(),
+            hand_item: quickbar::HandItem::default(),
             script_shot: Vec::new(),
             script_dir,
             script_writes: Vec::new(),
@@ -639,7 +649,7 @@ impl App {
     /// A mouse button going down or up. A press over the bar is the bar's, so it doesn't start a drag of the camera.
     fn mouse_button(&mut self, button: MouseButton, pressed: bool) {
         if matches!(button, MouseButton::Left | MouseButton::Middle) {
-            self.dragging = pressed && self.free_camera() && self.bar_hit().is_none();
+            self.dragging = pressed && self.free_camera() && !self.interface_hit();
         }
         self.input(Input::Mouse(button), pressed);
     }
@@ -689,7 +699,11 @@ impl App {
                 return;
             }
         }
-        // The quickbar takes the mouse and the wheel over it: nothing else of the world hears them.
+        // The character window takes its keys and the mouse over it, then the quickbar takes the mouse and the wheel
+        // over it: nothing else of the world hears them.
+        if self.inventory_keys(input, pressed, mods) || self.window_input(input, pressed) {
+            return;
+        }
         if self.bar_input(input, pressed) {
             return;
         }
@@ -840,7 +854,7 @@ impl App {
         // The spot a drop would go, under the cursor, when the cursor is in the window.
         // Over the quickbar there is no spot: a drop key there does nothing.
         let spot: Option<[f64; 2]> = match self.renderer.as_ref() {
-            Some(r) if self.cursor_inside && self.bar_hit().is_none() => {
+            Some(r) if self.cursor_inside && !self.interface_point() => {
                 let (w, h) = r.size();
                 Some(self.camera.screen_to_world(self.cursor, DVec2::new(w as f64, h as f64)).into())
             }
@@ -948,9 +962,9 @@ impl App {
             self.apply_script(v, Instant::now());
         }
         // Over the bar nothing in the world is hovered, previewed or acted on (the held actions wait).
-        let over_bar = self.bar_hit().is_some();
+        let over_ui = self.interface_hit();
         // The held actions wait while the last cursor point is on the bar, also after the mouse has left the window.
-        let held_over_bar = self.bar_point().is_some();
+        let held_over_ui = self.interface_point();
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
         // Wait for an image first, then gather the newest state: less latency than the other
         // way round (the wait is up to a frame).
@@ -1020,7 +1034,29 @@ impl App {
                     cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
                 };
                 let show = !self.opts.spectate && dead.is_none() && game.playing;
-                self.bar.update(ui, renderer, game.gui_db(), show, &view);
+                let mut changed = self.bar.update(ui, renderer, game.gui_db(), show, &view);
+                let window_view = inventory::View {
+                    window: renderer.size(),
+                    scale: window.scale_factor(),
+                    bar_height: quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows)
+                        .bar()[3],
+                    main: &game.world.main_slots,
+                    trash: &game.world.trash_slots,
+                    filters: &game.world.main_filters,
+                    hand: &game.hand,
+                    cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
+                };
+                let inventory_shown = window_can_show(game, self.opts.spectate, self.opts.offscreen.is_some());
+                changed |= self.inventory.update(ui, renderer, game.gui_db(), inventory_shown, &window_view);
+                // The item in the hand hangs at the mouse while the mouse is over the interface.
+                let held_item = game.hand.item.as_deref().zip(over_ui.then_some([self.cursor.x, self.cursor.y]));
+                let shown =
+                    held_item.map(|(item, at)| (item, inventory::hand_count(&game.hand, &game.world.main_slots), at));
+                changed |= self.hand_item.update(ui, renderer, game.gui_db(), shown, window.scale_factor());
+                if changed {
+                    let quads = [self.inventory.quads(), self.bar.quads(), self.hand_item.quads()].concat();
+                    renderer.set_ui(&quads);
+                }
             }
             // Dying lets go of the controls, closes the map and empties the hand, once.
             let is_dead = game.world.dead.is_some();
@@ -1028,6 +1064,7 @@ impl App {
                 log::info!("died");
                 self.controls.release_all();
                 self.controls.map = false;
+                self.inventory.set_open(false);
                 self.dragging = false;
                 game.hand.clear();
                 // The held controls are all let go, so the camera's keys are none: as `sync_pan` gives.
@@ -1040,7 +1077,7 @@ impl App {
             let pose = game.player_pose(ticks);
             if game.playing && game.connected() && !is_dead {
                 let at = self.camera.screen_to_world(self.cursor, viewport);
-                game.hovered = if self.cursor_inside && !over_bar { game.pick(at.into()) } else { None };
+                game.hovered = if self.cursor_inside && !over_ui { game.pick(at.into()) } else { None };
                 let me = pose.map_or(at, |p| DVec2::from(p.pos));
                 // The preview: the hand's item at the cursor, a ghost while builds are ghosts. Shift
                 // is read each frame, so letting go of it mid-drag makes real builds again.
@@ -1054,12 +1091,12 @@ impl App {
                     self.controls.stop_building();
                     log::info!("hand: empty");
                 }
-                let hidden = self.controls.map || over_bar;
+                let hidden = self.controls.map || over_ui;
                 game.preview = if hidden { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
                 game.floor = if hidden { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos)) };
                 // The bar cuts a floor drag off; the bar's own frames don't end it as "no floor in the hand".
-                self.controls.bar_cuts_floor(held_over_bar);
-                if game.floor.is_none() && !held_over_bar {
+                self.controls.bar_cuts_floor(held_over_ui);
+                if game.floor.is_none() && !held_over_ui {
                     // No floor in the hand: the next floor's drag starts afresh.
                     self.controls.floor_drag = None;
                     self.controls.floor_resume = false;
@@ -1074,10 +1111,10 @@ impl App {
                 // A floor in the hand lays with the build key; it builds no entity, so `build_with_hand` gets no press.
                 // Over the bar these skip (building, repairing, throwing, transferring, dropping, pasting and
                 // mining); their held state stays, so they go on when the mouse leaves the bar.
-                if game.floor.is_some() && !held_over_bar {
+                if game.floor.is_some() && !held_over_ui {
                     lay_with_hand(game, &mut self.controls, pose.map(|p| p.pos), self.modifiers.shift_key());
                 }
-                if !held_over_bar {
+                if !held_over_ui {
                     build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
                     repair_with_hand(game, &mut self.controls, now);
                     throw_with_hand(game, &mut self.controls, pose.map(|p| p.pos), spot, now);
@@ -1093,11 +1130,11 @@ impl App {
                 // The game stands the character while it mines.
                 let mining = self.controls.mine && game.world.player_state.mining.is_some();
                 game.set_walk(ticks, if mining { None } else { self.controls.walk() });
-                if !held_over_bar {
+                if !held_over_ui {
                     mine_with_hand(game, &mut self.controls);
                 }
                 let target = game.hovered.map(|h| h.target);
-                for c in self.controls.due(now, target, (at - me).into(), at.into(), held_over_bar) {
+                for c in self.controls.due(now, target, (at - me).into(), at.into(), held_over_ui) {
                     game.send(c);
                 }
             } else {
@@ -1202,6 +1239,96 @@ impl App {
 }
 
 impl App {
+    /// Whether the character window can be seen: the character plays and lives, the interface's styles are read, and
+    /// it is not --spectate or offscreen.
+    fn window_shown(&self) -> bool {
+        self.game.as_ref().is_some_and(|game| window_can_show(game, self.opts.spectate, self.opts.offscreen.is_some()))
+    }
+
+    /// The character window's layout now: the window's size, the bar's height and the slots the character has.
+    fn window_layout(&self) -> Option<inventory::Layout> {
+        let game = self.game.as_ref()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let bar = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar();
+        Some(inventory::Layout::new(
+            renderer.size(),
+            window.scale_factor(),
+            game.world.main_slots.len() as u32,
+            game.world.trash_slots.len() as u32,
+            bar[3],
+        ))
+    }
+
+    /// The window's hit at the last cursor point, while the window is open and shown; whether or not the cursor is
+    /// still in the window (a held button keeps waiting, as the bar's does).
+    fn window_point(&self) -> Option<inventory::Hit> {
+        if !self.inventory.is_open() || !self.window_shown() {
+            return None;
+        }
+        self.window_layout()?.hit((self.cursor.x, self.cursor.y))
+    }
+
+    /// The window's hit under the cursor.
+    fn window_hit(&self) -> Option<inventory::Hit> {
+        if !self.cursor_inside {
+            return None;
+        }
+        self.window_point()
+    }
+
+    /// Whether the interface (the bar or the window) has the last cursor point: held actions wait then.
+    fn interface_point(&self) -> bool {
+        self.bar_point().is_some() || self.window_point().is_some()
+    }
+
+    /// Whether the cursor is on the interface (the bar or the window), which takes the mouse then.
+    fn interface_hit(&self) -> bool {
+        self.cursor_inside && self.interface_point()
+    }
+
+    /// E opens the character window where it can be seen, and closes it anywhere; Escape closes it. True when the key
+    /// was the window's (nothing else does with these keys then). Keys on release are never the window's.
+    fn inventory_keys(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
+        if !pressed || self.opts.spectate || self.opts.offscreen.is_some() {
+            return false;
+        }
+        if self.inventory.is_open() && matches!(input, Input::Key(KeyCode::Escape)) {
+            self.inventory.set_open(false);
+            return true;
+        }
+        if self.keybinds.pressed(Control::OpenCharacter, input, mods) {
+            if self.inventory.is_open() {
+                self.inventory.set_open(false);
+            } else if self.window_shown() {
+                self.inventory.set_open(true);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// The character window's share of a mouse button or wheel input: a press over the window is the window's (its
+    /// close button closes it, anything else does nothing), and so is the release of a button it took. True when the
+    /// window took it.
+    fn window_input(&mut self, input: Input, pressed: bool) -> bool {
+        if !matches!(input, Input::Mouse(_) | Input::WheelUp | Input::WheelDown) {
+            return false;
+        }
+        if !pressed {
+            return self.inventory_held.release(&input);
+        }
+        let Some(hit) = self.window_hit() else { return false };
+        // A wheel notch is never let go, so only a button is remembered.
+        if let Input::Mouse(_) = input {
+            self.inventory_held.press(input);
+        }
+        if hit == inventory::Hit::Close && input == Input::Mouse(MouseButton::Left) {
+            self.inventory.set_open(false);
+        }
+        true
+    }
+
     /// The quickbar's hit under the cursor, while the bar is shown: the character plays and lives (not in
     /// --spectate), the interface's styles are read, and the cursor is in the window and over the bar.
     fn bar_hit(&self) -> Option<quickbar::Hit> {
@@ -1368,6 +1495,12 @@ impl ApplicationHandler for App {
 
 /// The log line for a change to the hand: its item (with how many the inventory holds) or its flip,
 /// None when neither changed.
+/// Whether the character window can be seen in `game`: the character plays and lives, the interface's styles are read,
+/// and the run is not --spectate or offscreen.
+fn window_can_show(game: &Game, spectate: bool, offscreen: bool) -> bool {
+    !spectate && !offscreen && game.playing && game.world.dead.is_none() && game.gui_db().is_some()
+}
+
 fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
     if before.item != after.item {
         return Some(match &after.item {

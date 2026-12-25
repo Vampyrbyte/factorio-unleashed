@@ -3,9 +3,19 @@
 //! held build key builds again (`Drag`). Drawing and sending are elsewhere.
 
 use unleashed_assets::building::{BuildDb, BuildProto};
+use unleashed_protocol::Role;
 
 /// A main inventory slot as the world keeps it.
 pub type Slot = Option<(String, u32)>;
+
+/// The stack the hand took from one slot of the character window: the inventory `role`, its slot (1-based) and how
+/// many of the slot's items it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandStack {
+    pub role: Role,
+    pub slot: u32,
+    pub n: u32,
+}
 
 /// What the hand holds.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -19,6 +29,8 @@ pub struct Hand {
     /// The quickbar slot (1 to 100) the item was taken from by a click or a number key, so that placing it
     /// in an empty slot moves it. None for anything else (Q, the pipette, the inventory).
     pub from_slot: Option<u32>,
+    /// The stack taken from a slot of the character window. None: the hand holds all the character has of its item.
+    pub stack: Option<HandStack>,
 }
 
 impl Hand {
@@ -32,6 +44,7 @@ impl Hand {
                 self.item = Some(name.clone());
                 self.mirror = false;
                 self.from_slot = Some(index as u32 + 1);
+                self.stack = None;
             }
             _ => self.clear(),
         }
@@ -52,6 +65,7 @@ impl Hand {
         self.dir = dir;
         self.mirror = mirror && db.entities.get(entity).is_some_and(|p| p.mirrors);
         self.from_slot = None;
+        self.stack = None;
         Pipette::Took
     }
 
@@ -66,6 +80,7 @@ impl Hand {
         }
         self.item = item;
         self.from_slot = from;
+        self.stack = None;
     }
 
     /// Empties the hand. The direction is kept, so the next item faces the same way.
@@ -73,6 +88,19 @@ impl Hand {
         self.item = None;
         self.mirror = false;
         self.from_slot = None;
+        self.stack = None;
+    }
+
+    /// The stack the window shows the hand holds: `stack` when it is set, else the first main slot with the item,
+    /// with that slot's whole count. None when the hand is empty or the character has none of the item.
+    pub fn shown_stack(&self, main: &[Slot]) -> Option<HandStack> {
+        if self.stack.is_some() {
+            return self.stack;
+        }
+        let item = self.item.as_deref()?;
+        let index = main.iter().position(|slot| matches!(slot, Some((name, n)) if name == item && *n > 0))?;
+        let n = main[index].as_ref().map_or(0, |(_, n)| *n);
+        Some(HandStack { role: Role::Main, slot: index as u32 + 1, n })
     }
 
     /// Sets the direction (16ths), as a belt drag turns it towards the cursor.
@@ -295,7 +323,7 @@ mod tests {
     /// One flip of `item` facing `dir` from an unflipped hand: (direction, mirror) after it.
     fn after_flip(item: &str, dir: u8, vertical: bool) -> (u8, bool) {
         let db = db();
-        let mut hand = Hand { item: Some(item.into()), dir, mirror: false, from_slot: None };
+        let mut hand = Hand { item: Some(item.into()), dir, mirror: false, from_slot: None, stack: None };
         assert!(hand.flip(vertical, &db));
         (hand.dir, hand.mirror)
     }
@@ -312,7 +340,7 @@ mod tests {
         assert_eq!(after_flip("chem-item", 12, false), (4, true));
         // Mirror toggles at every flip.
         let db = db();
-        let mut hand = Hand { item: Some("chem-item".into()), dir: 4, mirror: false, from_slot: None };
+        let mut hand = Hand { item: Some("chem-item".into()), dir: 4, mirror: false, from_slot: None, stack: None };
         hand.flip(false, &db);
         assert!(hand.mirror);
         hand.flip(true, &db);
@@ -346,12 +374,12 @@ mod tests {
     #[test]
     fn flip_needs_an_item_and_an_item_that_builds_nothing_changes_nothing() {
         let db = db();
-        let mut hand = Hand { item: None, dir: 4, mirror: false, from_slot: None };
+        let mut hand = Hand { item: None, dir: 4, mirror: false, from_slot: None, stack: None };
         assert!(!hand.flip(true, &db), "an empty hand doesn't flip");
-        assert_eq!(hand, Hand { item: None, dir: 4, mirror: false, from_slot: None });
-        let mut hand = Hand { item: Some("iron-plate".into()), dir: 4, mirror: false, from_slot: None };
+        assert_eq!(hand, Hand { item: None, dir: 4, mirror: false, from_slot: None, stack: None });
+        let mut hand = Hand { item: Some("iron-plate".into()), dir: 4, mirror: false, from_slot: None, stack: None };
         assert!(hand.flip(true, &db), "any item in the hand counts");
-        assert_eq!(hand, Hand { item: Some("iron-plate".into()), dir: 4, mirror: false, from_slot: None });
+        assert_eq!(hand, Hand { item: Some("iron-plate".into()), dir: 4, mirror: false, from_slot: None, stack: None });
     }
 
     #[test]
@@ -364,13 +392,13 @@ mod tests {
         assert!(!hand.mirror);
 
         // None in the inventory: refused, the hand as it was.
-        let mut hand = Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None };
+        let mut hand = Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None, stack: None };
         assert_eq!(hand.pipette("belt", 8, false, &db, &[]), Pipette::NoneHeld("belt-a".into()));
-        assert_eq!(hand, Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None });
+        assert_eq!(hand, Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None, stack: None });
 
-        let mut hand = Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None };
+        let mut hand = Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None, stack: None };
         assert_eq!(hand.pipette("tree", 8, false, &db, &[]), Pipette::NothingBuildsIt);
-        assert_eq!(hand, Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None });
+        assert_eq!(hand, Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None, stack: None });
     }
 
     #[test]
@@ -425,7 +453,7 @@ mod tests {
     #[test]
     fn a_held_pump_keeps_its_fitted_facing() {
         let pump = BuildProto { kind: "offshore-pump".into(), ..proto(4, false, false) };
-        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false, from_slot: None };
+        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false, from_slot: None, stack: None };
         hand.keep_fitted(&pump, 0);
         assert_eq!(hand.dir, 0);
     }
@@ -433,15 +461,43 @@ mod tests {
     #[test]
     fn a_pump_that_did_not_turn_keeps_its_facing() {
         let pump = BuildProto { kind: "offshore-pump".into(), ..proto(4, false, false) };
-        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false, from_slot: None };
+        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false, from_slot: None, stack: None };
         hand.keep_fitted(&pump, 4);
         assert_eq!(hand.dir, 4);
     }
 
     #[test]
     fn other_entities_do_not_keep_a_fitted_facing() {
-        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false, from_slot: None };
+        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false, from_slot: None, stack: None };
         hand.keep_fitted(&proto(4, false, false), 0);
         assert_eq!(hand.dir, 4);
+    }
+
+    #[test]
+    fn the_shown_stack_is_the_first_slot_with_the_item_and_its_whole_count() {
+        let main: Vec<Slot> = vec![None, Some(("iron-plate".into(), 30)), Some(("iron-plate".into(), 50))];
+        let mut hand = Hand { item: Some("iron-plate".into()), ..Hand::default() };
+        assert_eq!(hand.shown_stack(&main), Some(HandStack { role: Role::Main, slot: 2, n: 30 }));
+        hand.stack = Some(HandStack { role: Role::Main, slot: 3, n: 7 });
+        assert_eq!(hand.shown_stack(&main), Some(HandStack { role: Role::Main, slot: 3, n: 7 }), "a set stack is kept");
+        hand.item = Some("copper-plate".into());
+        hand.stack = None;
+        assert_eq!(hand.shown_stack(&main), None, "an item the character has none of");
+        hand.item = None;
+        assert_eq!(hand.shown_stack(&main), None, "an empty hand");
+    }
+
+    #[test]
+    fn taking_from_anywhere_else_forgets_the_window_stack() {
+        let mut hand = Hand {
+            item: Some("iron-plate".into()),
+            stack: Some(HandStack { role: Role::Trash, slot: 1, n: 5 }),
+            ..Hand::default()
+        };
+        hand.take(Some("stone".into()), None);
+        assert_eq!(hand.stack, None);
+        hand.stack = Some(HandStack { role: Role::Main, slot: 4, n: 1 });
+        hand.clear();
+        assert_eq!(hand.stack, None);
     }
 }
