@@ -2090,6 +2090,7 @@ end
 -- "guns": [[GUN, AMMO, COUNT], ...] sets the character's guns (see set_guns). "fight": true turns the cease-fires
 -- between the player and the enemy off after calm_enemies, and sets the player's bullet and grenade
 -- modifiers to 0 (fight_enemies).
+-- Every setup first gives the character its full health back (max_health).
 -- "character_health": N keeps the character's health at most N (its full health is 250) while it stands within
 -- half a tile of where the setup ran (keep_health). It ends when the character moves, dies or another setup runs.
 -- A setup without a character (an earlier case died) is refused: its respawn is asked for (ticks_to_respawn 1),
@@ -2108,6 +2109,9 @@ local function play_setup(msg)
     local why = "no character (an earlier case died): asked for its respawn, run the case again"
     return { t = "shot_error", id = msg.id, error = why }
   end
+  -- Every setup starts the character at full health (a case that hurt it leaves it hurt); character_health below
+  -- may lower it again.
+  player.character.health = player.character.max_health
   if msg.research then
     game.forces.player.research_all_technologies()
     storage.all_researched = true

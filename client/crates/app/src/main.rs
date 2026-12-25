@@ -474,7 +474,8 @@ impl App {
         self.death = death_screen::load(install.as_ref());
         if !self.opts.offline {
             let graphics = install.map(graphics::Graphics::new);
-            let mut game = Game::connect(self.opts.bridge_port, !self.opts.json, graphics)?;
+            // A client that plays has a Respawn button (not one that only watches).
+            let mut game = Game::connect(self.opts.bridge_port, !self.opts.json, !self.opts.spectate, graphics)?;
             if let Some(path) = &self.opts.hand_trace {
                 game.hand_trace = Some(hand_trace::HandTrace::create(path)?);
             }
@@ -634,7 +635,7 @@ impl App {
         let mods = self.mods();
         // While dead, only the Respawn button works (the plain left button, whatever the keybinds); other
         // presses do nothing. Letting go still works.
-        if self.game.as_ref().is_some_and(|g| g.world.dead.is_some()) {
+        if self.game.as_ref().is_some_and(|g| g.playing && g.world.dead.is_some()) {
             if matches!(input, Input::Mouse(MouseButton::Left)) && !self.opts.spectate {
                 self.death_button(pressed);
             }
@@ -929,7 +930,7 @@ impl App {
             dead = game.world.dead;
             // Dying lets go of the controls, closes the map and empties the hand, once.
             let is_dead = game.world.dead.is_some();
-            if is_dead && !self.was_dead {
+            if is_dead && !self.was_dead && game.playing {
                 log::info!("died");
                 self.controls.release_all();
                 self.controls.map = false;

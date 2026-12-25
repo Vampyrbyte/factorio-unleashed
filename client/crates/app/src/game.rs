@@ -265,8 +265,9 @@ pub struct Game {
 const POLE_ASK_FRAMES: u64 = 60;
 
 impl Game {
-    pub fn connect(bridge_port: u16, binary: bool, graphics: Option<Graphics>) -> Result<Self> {
-        let conn = Connection::start(bridge_port, binary)?;
+    /// Connects to the bridge on `bridge_port`. `rs`: this client has a Respawn button (see `Connection::start`).
+    pub fn connect(bridge_port: u16, binary: bool, rs: bool, graphics: Option<Graphics>) -> Result<Self> {
+        let conn = Connection::start(bridge_port, binary, rs)?;
         log::info!("listening on 127.0.0.1:{} for the bridge on port {bridge_port}", conn.local_port);
         Ok(Self {
             reveal: Reveal::Waiting { since: None, connected_at: None },
@@ -430,6 +431,8 @@ impl Game {
                         matches!(env.msg, ServerMsg::Guns(_)).then(|| selected_gun_name(self.world.guns.as_ref()));
                     let was_dead = self.world.dead.is_some();
                     self.world.apply(env.tick, &env.msg);
+                    // The character was alive before this message and is dead after it.
+                    let newly_dead = !was_dead && self.world.dead.is_some();
                     if let Some(before) = gun_before {
                         self.gun_ask.guns_came();
                         if selected_gun_name(self.world.guns.as_ref()) != before {
@@ -453,11 +456,10 @@ impl Game {
                                 self.walk.push(tick, pos, walking);
                             }
                         }
-                        // The character died: its prediction goes, and the camera goes to where it lay.
-                        ServerMsg::Dead { at, .. } if !was_dead && self.world.dead.is_some() => {
+                        // The character died: its prediction goes (the camera's jump is `message_jump`'s).
+                        ServerMsg::Dead { .. } if newly_dead => {
                             self.predicted.clear();
                             self.walk.clear();
-                            jump_to = at.map(|[x, y]| DVec2::new(x as f64 / FIXED_ONE, y as f64 / FIXED_ONE));
                         }
                         ServerMsg::Welcome(_) | ServerMsg::Surface(_) => {
                             self.tracks.clear();
@@ -575,8 +577,9 @@ impl Game {
                     if let ServerMsg::Speeds(l) = &env.msg {
                         log::debug!("u.sp: {} crafting speeds {:?}", l.len(), &l[..l.len().min(8)]);
                     }
-                    if let ServerMsg::Welcome(_) | ServerMsg::Surface(_) = &env.msg {
-                        jump_to = self.world.player.map(|(_, p)| DVec2::from(p));
+                    let player = self.world.player.map(|(_, p)| p);
+                    if let Some(j) = message_jump(&env.msg, newly_dead, self.playing, player) {
+                        jump_to = Some(j);
                     }
                 }
                 NetEvent::Lost => self.connected = false,
@@ -3363,6 +3366,19 @@ fn decorative_spot(tx: i64, ty: i64) -> (i64, i64, u32) {
     (tx * 256 + 128 + jx, ty * 256 + 128 + jy, (h >> 16) % 60)
 }
 
+/// Where the camera jumps for a message: the place of a character that newly died (while playing), or the
+/// player's place after a welcome or a surface change (`player`, when there is one). None otherwise, so an
+/// earlier jump in the same round of messages stays.
+fn message_jump(msg: &ServerMsg, newly_dead: bool, playing: bool, player: Option<[f64; 2]>) -> Option<DVec2> {
+    match msg {
+        ServerMsg::Dead { at, .. } if newly_dead && playing => {
+            at.map(|[x, y]| DVec2::new(x as f64 / FIXED_ONE, y as f64 / FIXED_ONE))
+        }
+        ServerMsg::Welcome(_) | ServerMsg::Surface(_) => player.map(DVec2::from),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -3371,6 +3387,45 @@ mod tests {
 
     use super::*;
     use crate::joints::{E, N, W};
+
+    #[test]
+    fn a_death_jumps_to_its_place_once_and_a_welcome_without_a_character_keeps_it() {
+        let mut w = World::default();
+        let mut jump = None;
+        let mut newly = 0;
+        let poll = [
+            r#"{"t":"dead","k":20,"left":600,"x":256,"y":512}"#,
+            r#"{"t":"welcome","k":5,"v":1,"surface":"nauvis","si":1,"u":0,"x":0,"y":0}"#,
+            r#"{"t":"dead","k":10,"left":0}"#,
+        ];
+        for line in poll {
+            let env = unleashed_protocol::parse_line(line).unwrap();
+            let was_dead = w.dead.is_some();
+            w.apply(env.tick, &env.msg);
+            let now_newly = !was_dead && w.dead.is_some();
+            newly += usize::from(now_newly);
+            if let Some(j) = message_jump(&env.msg, now_newly, true, w.player.map(|(_, p)| p)) {
+                jump = Some(j);
+            }
+            assert!(w.dead.is_some(), "still dead after {line}");
+        }
+        assert_eq!(newly, 1, "newly dead only once");
+        assert_eq!(jump, Some(DVec2::new(1.0, 2.0)), "the camera stays on the corpse");
+    }
+
+    #[test]
+    fn the_camera_jumps_to_a_new_death_only_while_playing() {
+        let dead = unleashed_protocol::parse_line(r#"{"t":"dead","left":0,"x":256,"y":512}"#).unwrap();
+        assert_eq!(message_jump(&dead.msg, true, true, None), Some(DVec2::new(1.0, 2.0)));
+        assert_eq!(message_jump(&dead.msg, true, false, None), None, "spectating: no jump");
+        assert_eq!(message_jump(&dead.msg, false, true, None), None, "not a new death");
+        let none = unleashed_protocol::parse_line(r#"{"t":"dead","left":0}"#).unwrap();
+        assert_eq!(message_jump(&none.msg, true, true, None), None, "no place, no jump");
+        let welcome =
+            unleashed_protocol::parse_line(r#"{"t":"welcome","v":1,"surface":"n","si":1,"u":2,"x":4,"y":-8}"#).unwrap();
+        assert_eq!(message_jump(&welcome.msg, false, false, Some([4.0, -8.0])), Some(DVec2::new(4.0, -8.0)));
+        assert_eq!(message_jump(&welcome.msg, false, false, None), None, "no player: no jump, the earlier one stays");
+    }
 
     #[test]
     fn a_fast_transfer_count_of_none_left_empties_the_hand() {

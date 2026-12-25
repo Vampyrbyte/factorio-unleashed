@@ -390,10 +390,16 @@ impl World {
                 self.char_info = None;
                 self.guns = None;
                 self.clear_world();
-                // A welcome without a character (`u` 0) leaves the player to a later `me`, or to nothing.
-                self.dead = None;
+                // A welcome with a character brings it back. One without (`u` 0) keeps a `dead` we had, with its tick
+                // reset: a new session's ticks may be lower than the old one's.
                 let at = tick.unwrap_or(self.tick);
-                self.alive_tick = if w.u == 0 { 0 } else { at };
+                if w.u == 0 {
+                    self.dead = self.dead.map(|d| Dead { tick: 0, ..d });
+                    self.alive_tick = 0;
+                } else {
+                    self.dead = None;
+                    self.alive_tick = at;
+                }
                 self.player = (w.u != 0).then(|| (w.u, [w.x as f64 / FIXED_ONE, w.y as f64 / FIXED_ONE]));
             }
             ServerMsg::Surface(s) => {
@@ -1545,6 +1551,21 @@ mod tests {
         assert_eq!(w.health.get(&42), Some(&0.6));
         w.apply(None, &welcome_message());
         assert!(w.health.is_empty());
+    }
+
+    #[test]
+    fn a_welcome_without_a_character_keeps_dead_and_a_lower_dead_counts_after_it() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"dead","k":20,"left":600}"#);
+        let none = serde_json::from_value(json!({
+            "v": 1, "surface": "nauvis", "si": 1, "u": 0, "x": 0, "y": 0
+        }))
+        .map(ServerMsg::Welcome)
+        .unwrap();
+        w.apply(Some(5), &none);
+        assert_eq!(w.dead, Some(Dead { left: 600, tick: 0 }), "still dead, its tick reset");
+        apply_line(&mut w, r#"{"t":"dead","k":10,"left":0}"#);
+        assert_eq!(w.dead, Some(Dead { left: 0, tick: 10 }), "a lower tick of the new session counts");
     }
 
     /// Applies one message as the wire would give it (its tick from `k`).

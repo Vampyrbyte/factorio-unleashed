@@ -245,8 +245,9 @@ pub struct Connection {
 
 impl Connection {
     /// Binds the first free client port and starts the network thread. With `binary`, asks the
-    /// bridge for binary frames (cheaper for the game to write) instead of JSON text.
-    pub fn start(bridge_port: u16, binary: bool) -> Result<Self> {
+    /// bridge for binary frames (cheaper for the game to write) instead of JSON text. With `rs`, says in
+    /// `hello` that this client has a Respawn button (see `Session::hello`).
+    pub fn start(bridge_port: u16, binary: bool, rs: bool) -> Result<Self> {
         let socket = CLIENT_PORTS
             .clone()
             .find_map(|p| UdpSocket::bind((Ipv4Addr::LOCALHOST, p)).ok())
@@ -258,7 +259,7 @@ impl Connection {
         let (commands, command_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("net".into())
-            .spawn(move || Session::new(socket, bridge, binary, event_tx, command_rx).run())?;
+            .spawn(move || Session::new(socket, bridge, binary, rs, event_tx, command_rx).run())?;
         Ok(Self { events, commands, thread: Some(thread), local_port })
     }
 
@@ -297,6 +298,9 @@ struct Session {
     sid: String,
     /// Ask for binary frames (`bin` in hello) rather than JSON text.
     binary: bool,
+    /// Says in hello (`rs`: 1) that this client has a Respawn button, so the bridge leaves a dead character's
+    /// respawn to it.
+    rs: bool,
     welcomed: bool,
     last_hello: Option<Instant>,
     last_datagram: Instant,
@@ -316,6 +320,7 @@ impl Session {
         socket: UdpSocket,
         bridge: SocketAddr,
         binary: bool,
+        rs: bool,
         events: Sender<NetEvent>,
         commands: Receiver<Command>,
     ) -> Self {
@@ -326,6 +331,7 @@ impl Session {
             events,
             commands,
             binary,
+            rs,
             sid: format!("unleashed-{}-{:x}", std::process::id(), nanos),
             welcomed: false,
             last_hello: None,
@@ -385,6 +391,9 @@ impl Session {
         let mut m = json!({"t": "hello", "v": PROTOCOL_VERSION, "sid": self.sid, "w": self.welcomed as u8, "b": 1});
         if self.binary {
             m["bin"] = json!(binary::WIRE_VERSION);
+        }
+        if self.rs {
+            m["rs"] = json!(1);
         }
         hello_fields(&mut m);
         m
@@ -696,6 +705,21 @@ fn hello_fields(m: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session that sends nothing, for its hello.
+    fn session(rs: bool) -> Session {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let bridge = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let (events, _) = mpsc::channel();
+        let (_, commands) = mpsc::channel();
+        Session::new(socket, bridge, false, rs, events, commands)
+    }
+
+    #[test]
+    fn hello_says_rs_only_when_the_client_has_a_respawn_button() {
+        assert_eq!(session(true).hello()["rs"], 1);
+        assert!(session(false).hello().get("rs").is_none(), "left out when false");
+    }
 
     #[test]
     fn hello_asks_for_the_new_streams() {
