@@ -129,6 +129,10 @@ Positions, icons, faint items, colours and the selected look match. To fix, each
    that, and its middle isn't drawn.
 3. To confirm in the next picture: the count beside the mouse with the item in the hand (the mouse was too low to show it).
 
+4. Two stronger tests in `render/src/ui_pass.rs` (from the QB2 review): `quads_are_drawn_the_same_at_night` uses a colour table that changes colours
+   (all black), so an interface drawn under the night lighting fails it; and a one pixel checker added before two atlas growths, then drawn 1:1,
+   comes out exact in every pixel.
+
 ## QB3b: clicks (`protocol`, `app`)
 
 1. `Command::QuickbarSet { slot: u32, item: String }`, sent as `{"t":"qb_set","i":slot,"item":item}` (`""` clears), and `Command::QuickbarPage { row: u32, page: u32 }`,
