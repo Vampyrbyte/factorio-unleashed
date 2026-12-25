@@ -40,6 +40,9 @@ pub const SPRITE_AREA: u32 = 64;
 /// A build preview blended in display values through the frame's non-sRGB view (`fs_display`): the
 /// out-of-reach preview. Drawn after the objects and before the ghost previews.
 pub const SPRITE_DISPLAY: u32 = 128;
+/// A disc that touches the quad's sides (uv 0 to 1 over it), in the tint with no texel: a range circle. Drawn by
+/// `fs_sprite` (`FLAG_DISC` in sprite.wgsl), outside the circle transparent.
+pub const SPRITE_DISC: u32 = 256;
 
 /// One sprite to draw: `tile` + `offset` is its north-west corner, in tiles.
 #[repr(C)]

@@ -379,6 +379,8 @@ impl InserterArm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RenderLayer {
     Decals,
+    /// A range circle (a thrown capsule's reach): on the ground, above the decals and under the resources.
+    RadiusVisualization,
     Resource,
     /// Decoratives (grass, flowers, small rocks) and ground patches.
     Decorative,
@@ -404,6 +406,7 @@ impl RenderLayer {
     pub(crate) fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "decals" => Self::Decals,
+            "radius-visualization" | "lower-radius-visualization" => Self::RadiusVisualization,
             "corpse" | "remnants" | "decorative" | "ground-patch" | "ground-patch-higher" | "ground-patch-higher2" => {
                 Self::Decorative
             }

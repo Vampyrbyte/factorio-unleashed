@@ -15,8 +15,8 @@ use unleashed_assets::{
     SpriteRect, Visualisation, WorkingGraphics, resource_stage,
 };
 use unleashed_render::{
-    AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_PLACED,
-    SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
+    AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISC, SPRITE_DISPLAY, SPRITE_GHOST,
+    SPRITE_GHOST_PLACED, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
 };
 
 use crate::health_bar::{PIP, Pip};
@@ -1590,6 +1590,38 @@ impl Graphics {
         self.db = Some(db);
     }
 
+    /// Adds a range circle: a disc of `radius` tiles round `centre` (tiles), in `colour` (premultiplied, as the
+    /// game gives it, and blended in display values). It lies on the ground: sort key
+    /// `(0, RenderLayer::RadiusVisualization, 0, 0, 0)`, above the decals and under the resources and belts.
+    pub fn place_disc(
+        &mut self,
+        centre: [f64; 2],
+        radius: f64,
+        colour: [f32; 4],
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let key = (0, RenderLayer::RadiusVisualization, 0, 0, 0);
+        // North-west corner half a size back from the centre, as `push_layer` gives it.
+        let cx = centre[0] - radius;
+        let cy = centre[1] - radius;
+        let (tx, ty) = (cx.floor(), cy.floor());
+        let size = (2.0 * radius) as f32;
+        out.push((
+            key,
+            SpriteInstance {
+                tile: [tx as i32, ty as i32],
+                offset: [(cx - tx) as f32, (cy - ty) as f32],
+                size: [size, size],
+                uv_min: [0.0, 0.0],
+                uv_max: [1.0, 1.0],
+                layer: 0,
+                flags: SPRITE_DISC,
+                tint: smoke_tint(colour, 1.0),
+                ..Default::default()
+            },
+        ));
+    }
+
     /// Adds an inserter's indication: the indication line at `pickup` and the arrow at `drop` (tiles),
     /// both turned by `indication_angle`. The line's centre moves `inset[0]` tiles from `pickup` towards
     /// `drop`, and the arrow's centre `inset[1]` tiles from `drop` towards `pickup`. Each picture is drawn
@@ -2296,6 +2328,29 @@ mod tests {
 
     fn look(state: i64, fade: f32) -> MachineLook {
         MachineLook { state, fade, ..Default::default() }
+    }
+
+    #[test]
+    fn a_range_circle_is_a_disc_round_its_centre_in_the_colour_above_the_decals_and_under_the_resources() {
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let colour = [0.05, 0.1, 0.05, 0.15];
+        let mut out = Vec::new();
+        g.place_disc([3.5, -2.25], 15.0, colour, &mut out);
+        assert_eq!(out.len(), 1);
+        let (key, s) = out[0];
+        assert!(RenderLayer::Decals < key.1 && key.1 < RenderLayer::Resource, "{key:?}");
+        assert_eq!(key.0, 0, "the ground pass");
+        assert_eq!(s.flags, SPRITE_DISC);
+        assert_eq!(s.size, [30.0, 30.0]);
+        assert_eq!((s.uv_min, s.uv_max, s.layer), ([0.0, 0.0], [1.0, 1.0], 0));
+        // The quad's centre is the disc's centre.
+        let centre = [s.tile[0] as f64 + s.offset[0] as f64 + 15.0, s.tile[1] as f64 + s.offset[1] as f64 + 15.0];
+        assert!((centre[0] - 3.5).abs() < 1e-6 && (centre[1] + 2.25).abs() < 1e-6, "{centre:?}");
+        // Blended with its alpha, the tint gives the colour as written (premultiplied).
+        for c in 0..3 {
+            assert!((s.tint[c] * s.tint[3] - colour[c]).abs() < 1e-6, "channel {c}: {:?}", s.tint);
+        }
+        assert!((s.tint[3] - colour[3]).abs() < 1e-6);
     }
 
     #[test]

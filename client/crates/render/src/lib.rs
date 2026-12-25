@@ -23,8 +23,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
 pub use sprite_pass::{
-    AtlasRegion, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_PLACED, SPRITE_LIGHT,
-    SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance,
+    AtlasRegion, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISC, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_PLACED,
+    SPRITE_LIGHT, SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance,
 };
 pub use water_pass::{WaterEffect, WaterTile};
 pub use wgpu::PresentMode;

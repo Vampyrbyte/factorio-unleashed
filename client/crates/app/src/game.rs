@@ -2360,6 +2360,8 @@ impl Game {
             (Some(p), Some(db)) => highlight::held_inserter_targets(&self.world, db, &p.entity, p.pos, p.dir),
             _ => Vec::new(),
         };
+        // A thrown capsule in the hand shows its reach as a circle round the character (see `range_circle`).
+        let capsule_reach = range_circle(self.playing, self.held_capsule(), player_pose.map(|p| p.pos));
         if let Some(g) = self.graphics.as_mut() {
             let wire_ends: Vec<WireEnds> =
                 spans.iter().map(|s| WireEnds { a: s.a, b: s.b, shadow_a: s.shadow_a, shadow_b: s.shadow_b }).collect();
@@ -2369,6 +2371,11 @@ impl Game {
             for (sub, (entity, at, supply, held)) in areas.iter().enumerate() {
                 let tint = if *held { held_tint } else { None };
                 g.place_supply_area(entity, *at, *supply, tint, sub as u16, &mut self.sorted);
+            }
+            if let Some((centre, radius)) = capsule_reach
+                && let Some(colour) = g.db.as_ref().map(|db| db.capsule_range_colour)
+            {
+                g.place_disc(centre, radius, colour, &mut self.sorted);
             }
             // The placement spots of the hand's entity: on the ground pass, under the belts and buildings.
             if let Some((name, _, _, spots)) = &self.spot_cache {
@@ -2547,6 +2554,20 @@ impl Game {
 }
 
 /// Whether a mover's pose is a walk: running, with a gun or mirrored (see `unleashed_assets::pose`).
+/// The range circle of a thrown capsule in the hand: its centre (the character's drawn position `me`) and radius
+/// (the capsule's range, tiles). None unless playing with a character and a capsule that is thrown (not used on
+/// the character) and has a range, e.g. a fish has none.
+fn range_circle(playing: bool, capsule: Option<CapsuleLook>, me: Option<[f64; 2]>) -> Option<([f64; 2], f64)> {
+    if !playing {
+        return None;
+    }
+    let capsule = capsule?;
+    if capsule.on_self || capsule.range <= 0.0 {
+        return None;
+    }
+    Some((me?, capsule.range))
+}
+
 fn is_running(pose_id: u8) -> bool {
     matches!(pose_id, pose::RUNNING | pose::RUNNING_GUN | pose::RUNNING_GUN_MIRRORED)
 }
@@ -4127,5 +4148,21 @@ mod tests {
     fn a_ground_item_along_a_row_shows_all_four_pictures() {
         let shown: std::collections::HashSet<u32> = (0..32).map(|i| ground_variation(1, [i * 256, 0]) % 4).collect();
         assert_eq!(shown.len(), 4, "coal has four pictures, and each shows somewhere along the row");
+    }
+
+    #[test]
+    fn a_thrown_capsule_in_hand_shows_its_range_round_the_character() {
+        let grenade = CapsuleLook { on_self: false, range: 15.0, cooldown: 30.0 };
+        let fish = CapsuleLook { on_self: true, range: 0.0, cooldown: 30.0 };
+        let me = Some([3.5, -2.0]);
+        assert_eq!(range_circle(true, Some(grenade), me), Some(([3.5, -2.0], 15.0)));
+        let cliffs = CapsuleLook { on_self: false, range: 10.0, cooldown: 60.0 };
+        assert_eq!(range_circle(true, Some(cliffs), me), Some(([3.5, -2.0], 10.0)));
+        assert_eq!(range_circle(true, Some(fish), me), None, "a fish has no circle");
+        assert_eq!(range_circle(true, None, me), None, "an empty hand or another item");
+        assert_eq!(range_circle(false, Some(grenade), me), None, "spectating");
+        assert_eq!(range_circle(true, Some(grenade), None), None, "no character");
+        let no_range = CapsuleLook { on_self: false, range: 0.0, cooldown: 0.0 };
+        assert_eq!(range_circle(true, Some(no_range), me), None, "a capsule with no range");
     }
 }

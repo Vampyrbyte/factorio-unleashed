@@ -18,6 +18,8 @@ const FLAG_MASKED: u32 = 2u;
 const FLAG_ADDITIVE: u32 = 8u;
 // A placed ghost (not a preview): drawn among the frame's sprites, blended as a translucent ghost (fs_sprite).
 const FLAG_GHOST_PLACED: u32 = 32u;
+// A disc that touches the quad's sides, in the tint, with no texel (a range circle: `place_disc`).
+const FLAG_DISC: u32 = 256u;
 
 // The placed ghosts' wobble. Measured on 2026-12-24 from 120 game screenshots a tick apart, on columns of
 // ghost chests: each thin row of a ghost shifts sideways by its own amount, rows of the world (not the
@@ -261,6 +263,13 @@ fn fs_sprite(in: Out) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(atlas));
     let footprint_uv = fwidth(in.uv * dims);
     let footprint_mask = fwidth(in.mask_uv * dims);
+    if ((in.flags & FLAG_DISC) != 0u) {
+        // The uv runs 0 to 1 over the quad, so the disc's centre is (0.5, 0.5). Hard-edged, premultiplied.
+        if (distance(in.uv, vec2<f32>(0.5, 0.5)) > 0.5) {
+            return vec4<f32>(0.0);
+        }
+        return vec4<f32>(in.tint.rgb * in.tint.a, in.tint.a);
+    }
     if ((in.flags & FLAG_GHOST_PLACED) != 0u) {
         let texel = smeared_texel(in, footprint_uv, footprint_mask);
         let d = srgb_encode(texel.rgb);
