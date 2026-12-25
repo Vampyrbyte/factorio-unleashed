@@ -10,6 +10,7 @@
 pub mod game_shader;
 mod ghost_pass;
 mod light_pass;
+mod overlay_pass;
 mod shadow_pass;
 mod sprite_pass;
 mod water_pass;
@@ -88,6 +89,18 @@ impl Lighting {
 /// An image acquired from the swapchain, to draw into with [`Renderer::draw`].
 pub struct Frame(wgpu::SurfaceTexture);
 
+/// A picture laid over the finished frame, in the window's pixels (not lit, not zoomed).
+#[derive(Clone, Debug)]
+pub struct Overlay {
+    /// How much the frame under it is darkened, 0 to 1.
+    pub dim: f32,
+    pub size: (u32, u32),
+    /// The picture's top left corner in the window.
+    pub at: (i32, i32),
+    /// Straight-alpha sRGB, RGBA8, `size` pixels.
+    pub rgba: Vec<u8>,
+}
+
 pub struct Renderer {
     /// The window's surface; `None` for an offscreen renderer.
     surface: Option<wgpu::Surface<'static>>,
@@ -102,6 +115,7 @@ pub struct Renderer {
     shadows: ShadowPass,
     ghosts: GhostPass,
     lights: LightPass,
+    overlay: overlay_pass::OverlayPass,
     /// The lighting for the next frames drawn or captured.
     lighting: Lighting,
     /// The game's water shader, once [`Renderer::enable_water`] succeeds.
@@ -260,6 +274,7 @@ impl Renderer {
         let shadows = ShadowPass::new(&device, config.format.remove_srgb_suffix());
         let ghosts = GhostPass::new(&device, config.format);
         let lights = LightPass::new(&device, &queue, config.format.remove_srgb_suffix());
+        let overlay = overlay_pass::OverlayPass::new(&device, config.format.remove_srgb_suffix());
 
         Self {
             world,
@@ -267,6 +282,7 @@ impl Renderer {
             shadows,
             ghosts,
             lights,
+            overlay,
             lighting: Lighting::default(),
             water: None,
             water_mask: None,
@@ -285,6 +301,12 @@ impl Renderer {
     /// Sets the lighting for the next frames drawn or captured.
     pub fn set_lighting(&mut self, lighting: Lighting) {
         self.lighting = lighting;
+    }
+
+    /// Sets the overlay drawn over the frames from now on (None: no overlay, and it costs nothing). It is
+    /// kept until the next call.
+    pub fn set_overlay(&mut self, overlay: Option<&Overlay>) {
+        self.overlay.set(&self.device, &self.queue, overlay);
     }
 
     /// Sets the night colour table: 256 x 16 RGBA8, as in the game's files (the pixel at (x, y) is
@@ -761,6 +783,14 @@ impl Renderer {
             let mut pass = begin(&mut encoder, "lighting", &frame_raw, false, 1);
             self.lights.apply(&self.device, &mut pass);
         }
+        // The overlay over the finished frame, after the night's lighting, in display values.
+        if self.overlay.is_set() {
+            let frame_raw = frame.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(frame.format().remove_srgb_suffix()),
+                ..Default::default()
+            });
+            self.overlay.apply(&mut encoder, &frame_raw);
+        }
         encoder
     }
 }
@@ -995,5 +1025,60 @@ mod tests {
         renderer.set_night_lut(&black, 256, 16).expect("the table size");
         let dark = renderer.capture(&view, std::slice::from_ref(&sprite), &[]).expect("a dark capture");
         assert!(dark.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]), "unlit pixels aren't black");
+    }
+
+    /// Checks an overlay over a white 64 x 64 capture: a 16 x 16 picture at (8, 8), its left half opaque red
+    /// and its right half transparent. The picture's opaque pixels are exact; every other pixel is the
+    /// undimmed capture's colour halved, to a level, alpha kept.
+    fn check_overlay(renderer: &mut Renderer) {
+        let region = renderer.add_sprite(1, 1, &[255, 255, 255, 255]).expect("room in the atlas");
+        let sprite = SpriteInstance {
+            tile: [-1, -1],
+            size: [2.0, 2.0],
+            uv_min: region.uv_min,
+            uv_max: region.uv_max,
+            layer: region.layer,
+            tint: [1.0; 4],
+            ..Default::default()
+        };
+        let view = View { centre: glam::DVec2::ZERO, pixels_per_tile: 32.0, ticks: 0.0 };
+        let sprites = std::slice::from_ref(&sprite);
+        let base = renderer.capture(&view, sprites, &[]).expect("an undimmed capture");
+        let rgba: Vec<u8> =
+            (0..16 * 16).flat_map(|i| if i % 16 < 8 { [200, 10, 30, 255] } else { [0, 0, 0, 0] }).collect();
+        renderer.set_overlay(Some(&Overlay { dim: 0.5, size: (16, 16), at: (8, 8), rgba }));
+        let over = renderer.capture(&view, sprites, &[]).expect("a capture with the overlay");
+        renderer.set_overlay(None);
+        let back = renderer.capture(&view, sprites, &[]).expect("a capture after the overlay is cleared");
+        assert!(base == back, "clearing the overlay leaves the frame as it was");
+        for (i, px) in over.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i % 64, i / 64);
+            let opaque = (8..16).contains(&x) && (8..24).contains(&y);
+            if opaque {
+                assert_eq!(px[..3], [200, 10, 30], "the picture's opaque pixel at ({x}, {y})");
+            } else {
+                for c in 0..3 {
+                    let want = f32::from(base[i * 4 + c]) * 0.5;
+                    assert!((f32::from(px[c]) - want).abs() <= 1.0, "({x}, {y}) channel {c}: {} not {want}", px[c]);
+                }
+            }
+            assert_eq!(px[3], base[i * 4 + 3], "the alpha is kept at ({x}, {y})");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn overlay_dims_the_frame_and_lays_the_picture_over_it() {
+        let mut renderer = Renderer::new_offscreen((64, 64)).expect("a Vulkan adapter");
+        check_overlay(&mut renderer);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn overlay_works_at_night_too() {
+        let mut renderer = Renderer::new_offscreen((64, 64)).expect("a Vulkan adapter");
+        renderer.set_night_lut(&identity_strip(), 256, 16).expect("the table size");
+        renderer.set_lighting(Lighting { lut_weight: 1.0, grey: 0.0 });
+        check_overlay(&mut renderer);
     }
 }
