@@ -210,6 +210,17 @@ def judge(case, before, after, log_text):
         if got != expect["cursor"]:
             reasons.append(f"cursor: {got!r}, expected {expect['cursor']!r}")
 
+    # The quickbar after the script: each named slot (1 to 100) holds the item named, and "" must be empty. The
+    # state's quickbar is {"N": NAME} for the filled slots, and [] when there are none.
+    got_bar = after.get("quickbar") or {}
+    for slot, want in (expect.get("quickbar") or {}).items():
+        got = got_bar.get(str(slot), "")
+        if got != want:
+            reasons.append(f"quickbar {slot}: {got!r}, expected {want!r}")
+    # The pages of rows 1 and 2 after the script, as [row 1's page, row 2's page].
+    if "quickbar_pages" in expect and after.get("quickbar_pages") != expect["quickbar_pages"]:
+        reasons.append(f"quickbar_pages: {after.get('quickbar_pages')}, expected {expect['quickbar_pages']}")
+
     # The character's selected gun by name after the script ("" when there is none).
     if "gun" in expect:
         got = after.get("gun") or ""
@@ -524,6 +535,19 @@ def self_test():
     assert judge(stands, reply(), dict(reply(), stands={"dx": -3, "dy": 0.2}), started) != []
     assert judge(stands, reply(), reply(), started) != []
     assert judge({"expect": {}}, dict(reply(), character=5), reply(), started) == []
+    # The quickbar: a named slot holds its item, "" must be empty; no quickbar is [] (or none at all).
+    bar = {"expect": {"quickbar": {"1": "", "2": "transport-belt"}}}
+    assert judge(bar, reply(), dict(reply(), quickbar={"1": "transport-belt", "2": "transport-belt"}), started) == [
+        "quickbar 1: 'transport-belt', expected ''"]
+    assert judge(bar, reply(), dict(reply(), quickbar={"2": "transport-belt"}), started) == []
+    assert judge(bar, reply(), dict(reply(), quickbar=[]), started) == ["quickbar 2: '', expected 'transport-belt'"]
+    assert judge(bar, reply(), reply(), started) == ["quickbar 2: '', expected 'transport-belt'"]
+    # The pages of rows 1 and 2 are compared as they are named.
+    pages = {"expect": {"quickbar_pages": [2, 1]}}
+    assert judge(pages, reply(), dict(reply(), quickbar_pages=[2, 1]), started) == []
+    assert judge(pages, reply(), dict(reply(), quickbar_pages=[1, 2]), started) == [
+        "quickbar_pages: [1, 2], expected [2, 1]"]
+    assert judge(pages, reply(), reply(), started) == ["quickbar_pages: None, expected [2, 1]"]
     # A screenshot step is the client's own: it passes through unchanged, with its file name.
     assert in_tiles({"shot": "after.png"}, 3, -4) == {"shot": "after.png"}
     assert in_tiles({"mouse": [1, 2]}, 3, -4) == {"mouse": [4.5, -1.5]}

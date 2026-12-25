@@ -615,11 +615,33 @@ impl App {
                 self.script_shift = on;
                 self.set_script_modifiers();
             }
+            Step::Quickbar(slot) => self.script_quickbar(slot),
+            Step::MouseDown(b) => self.mouse_button(b, true),
+            Step::MouseUp(b) => self.mouse_button(b, false),
             Step::Shot(name) => self.script_shot.push(name),
             Step::Exit => self.script_exit = true,
-            // `Script::due` turns a tap into a press and a release, and never hands out a wait.
-            Step::Tap(_) | Step::Wait(_) => {}
+            // `Script::due` turns a tap or a click into presses and releases, and never hands out a wait.
+            Step::Tap(_) | Step::Click(_) | Step::Wait(_) => {}
         }
+    }
+
+    /// Puts the script's mouse over slot `slot` (1 to 10) of the quickbar's top row, at the slot's centre, as a
+    /// player's mouse would be. The mouse stays there until a `mouse` step. Does nothing before the window exists.
+    fn script_quickbar(&mut self, slot: u32) {
+        let (Some(renderer), Some(window)) = (self.renderer.as_ref(), self.window.as_ref()) else { return };
+        let layout = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows);
+        let [x, y, w, h] = layout.slot(0, slot - 1);
+        self.script_mouse = None;
+        self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
+        self.cursor_inside = true;
+    }
+
+    /// A mouse button going down or up. A press over the bar is the bar's, so it doesn't start a drag of the camera.
+    fn mouse_button(&mut self, button: MouseButton, pressed: bool) {
+        if matches!(button, MouseButton::Left | MouseButton::Middle) {
+            self.dragging = pressed && self.free_camera() && self.bar_hit().is_none();
+        }
+        self.input(Input::Mouse(button), pressed);
     }
 
     /// Sets the modifiers the script presses: Shift if the script holds it, or a control it holds
@@ -1280,14 +1302,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorEntered { .. } if self.script.is_none() => self.cursor_inside = true,
             WindowEvent::CursorLeft { .. } if self.script.is_none() => self.cursor_inside = false,
-            WindowEvent::MouseInput { state, button, .. } => {
-                let pressed = state == ElementState::Pressed;
-                // A press over the bar is the bar's, so it doesn't start a drag of the camera.
-                if matches!(button, MouseButton::Left | MouseButton::Middle) {
-                    self.dragging = pressed && self.free_camera() && self.bar_hit().is_none();
-                }
-                self.input(Input::Mouse(button), pressed);
-            }
+            WindowEvent::MouseInput { state, button, .. } => self.mouse_button(button, state == ElementState::Pressed),
             // A script holds its controls whatever the compositor's focus does.
             WindowEvent::Focused(false) if self.script.is_some() => {}
             WindowEvent::Focused(false) => {
