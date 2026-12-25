@@ -905,12 +905,12 @@ impl Game {
         db.entities.get(&ep.name)
     }
 
-    /// The `build` command for `p` (see `build_json_of`): whether the entity can be flipped is read
-    /// from the build data.
+    /// The `build` command for `p` (see `build_json_of`): whether the entity mirrors is read from the
+    /// build data.
     pub fn build_command(&self, p: &Preview, super_forced: bool) -> Command {
-        let flippable =
-            building_of(self.graphics.as_ref()).and_then(|db| db.entities.get(&p.entity)).is_some_and(|e| e.flippable);
-        build_json_of(p, &self.hand, flippable, &self.world.main_slots, super_forced)
+        let mirrors =
+            building_of(self.graphics.as_ref()).and_then(|db| db.entities.get(&p.entity)).is_some_and(|e| e.mirrors);
+        build_json_of(p, &self.hand, mirrors, &self.world.main_slots, super_forced)
     }
 
     /// A belt drag starting at the preview `p`, when it is a transport belt (by type).
@@ -1264,8 +1264,9 @@ impl Game {
             return;
         }
         let Some(hovered) = self.hovered else { return };
+        let flipped = highlight::find_hovered(&self.world, &hovered.target).is_some_and(|(e, _)| e.mirror);
         if let Some((name, dir)) = target_entity(&self.world, &hovered.target)
-            && let Pipette::NoneHeld(item) = self.hand.pipette(&name, dir, db, &self.world.main_slots)
+            && let Pipette::NoneHeld(item) = self.hand.pipette(&name, dir, flipped, db, &self.world.main_slots)
         {
             // The game refuses it with an error sound.
             log::info!("pipette: no {item} in the inventory");
@@ -1326,11 +1327,12 @@ impl Game {
         }
     }
 
-    /// Flip the hand's entity: horizontally, or vertically (see `Hand::flip`). Does nothing without
-    /// build data.
-    pub fn flip_hand(&mut self, vertical: bool) {
-        if let Some(db) = building_of(self.graphics.as_ref()) {
-            self.hand.flip(vertical, db);
+    /// Flip the hand's entity: horizontally, or vertically (see `Hand::flip`). True when the hand took
+    /// it: it holds an item. False without build data or an item, so the caller flips the hovered entity.
+    pub fn flip_hand(&mut self, vertical: bool) -> bool {
+        match building_of(self.graphics.as_ref()) {
+            Some(db) => self.hand.flip(vertical, db),
+            None => false,
         }
     }
 
@@ -2426,9 +2428,9 @@ impl Game {
                 let kind = g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).map(|b| b.kind.clone());
                 let kind = kind.unwrap_or_default();
                 let exit = kind == "underground-belt" && p.pair.is_some();
-                // Flipped only when the hand is and the entity can be (as `build_json_of` sends it).
-                let flippable =
-                    g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).is_some_and(|b| b.flippable);
+                // Flipped only when the hand is and the entity mirrors (as `build_json_of` sends it).
+                let mirrors =
+                    g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).is_some_and(|b| b.mirrors);
                 // A held pipe or heat pipe is drawn as the piece it will be once built, joined to the pipes and
                 // connections round it (its neighbours keep their own pieces). A held wall or gate is drawn alone,
                 // and a held gate takes its direction's picture.
@@ -2445,7 +2447,7 @@ impl Game {
                 // A held pipe draws no fluid pictures: its pieces are the whole look.
                 let fluid = match kind.as_str() {
                     "pipe" | "infinity-pipe" => Fluid::None,
-                    _ => Fluid::Preview { mirror: self.hand.mirror && flippable },
+                    _ => Fluid::Preview { mirror: self.hand.mirror && mirrors },
                 };
                 let mut placed = Placed {
                     ghost: look.ghost,
@@ -2736,9 +2738,9 @@ fn is_building(world: &World, t: &Target) -> bool {
 }
 
 /// The `build` command for `p`: the hand's item at the preview's spot (1/256 tile), facing `p.dir`.
-/// `mirror` only when the hand is flipped and the entity can be. A ghost takes nothing from the
+/// `mirror` only when the hand is flipped and the entity mirrors. A ghost takes nothing from the
 /// slots; a built entity takes its item from the first slot holding it.
-fn build_json_of(p: &Preview, hand: &Hand, flippable: bool, slots: &[Slot], super_forced: bool) -> Command {
+fn build_json_of(p: &Preview, hand: &Hand, mirrors: bool, slots: &[Slot], super_forced: bool) -> Command {
     Command::Build {
         item: p.item.clone(),
         x: (p.pos[0] * FIXED_ONE).round() as i64,
@@ -2746,7 +2748,7 @@ fn build_json_of(p: &Preview, hand: &Hand, flippable: bool, slots: &[Slot], supe
         dir: p.dir,
         ghost: p.ghost,
         super_forced,
-        mirror: hand.mirror && flippable,
+        mirror: hand.mirror && mirrors,
         slot: if p.ghost { None } else { held_slot(slots, &p.item) },
         replace_exit: None,
         exit: None,
@@ -3952,11 +3954,11 @@ mod tests {
     }
 
     #[test]
-    fn a_flipped_hand_mirrors_only_a_flippable_entity() {
+    fn a_flipped_hand_mirrors_only_an_entity_that_mirrors() {
         let slots: [Slot; 0] = [];
         let hand = Hand { item: Some("pump".into()), dir: 0, mirror: true };
         let p = preview("pump", "pump", [0.5, 0.5], 0, false);
-        let mirrored = |flippable| match build_json_of(&p, &hand, flippable, &slots, false) {
+        let mirrored = |mirrors| match build_json_of(&p, &hand, mirrors, &slots, false) {
             Command::Build { mirror, .. } => mirror,
             _ => panic!("not a build"),
         };

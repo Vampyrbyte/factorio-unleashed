@@ -115,6 +115,12 @@ pub enum Command {
         target: Target,
         reverse: bool,
     },
+    /// Flip the entity as the game does (`vertical`: top to bottom, else left to right): the direction
+    /// reflected, and mirrored where its prototype mirrors.
+    Flip {
+        target: Target,
+        vertical: bool,
+    },
     /// Build one `item` at `x`, `y` (1/256 tile; the bridge snaps it) facing `dir` (16-way).
     /// `ghost`: an entity ghost instead; `super_forced`: a super-forced ghost; `mirror`: flipped;
     /// `slot`: the main inventory slot (1-based) the hand takes it from.
@@ -427,6 +433,7 @@ impl Session {
             | Command::Pickup
             | Command::PickupStop
             | Command::Rotate { .. }
+            | Command::Flip { .. }
             | Command::Build { .. }
             | Command::PoleWires { .. }
             | Command::Fast { .. }
@@ -581,6 +588,12 @@ fn command_json(c: &Command) -> Vec<Value> {
             let mut m = json!({"t": "rotate"});
             m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
             m["rev"] = json!(u8::from(*reverse));
+            m
+        }
+        Command::Flip { target: t, vertical } => {
+            let mut m = json!({"t": "flip"});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            m["v"] = json!(u8::from(*vertical));
             m
         }
         Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt, press } => {
@@ -823,6 +836,15 @@ mod tests {
         assert_eq!(command_json(&c), [json!({"t": "rotate", "u": 7, "p": 3, "x": 256, "y": -128, "rev": 1})]);
         let c = Command::Rotate { target, reverse: false };
         assert_eq!(command_json(&c)[0]["rev"], 0);
+    }
+
+    #[test]
+    fn flip_says_which_way() {
+        let target = Target { unit: 7, proto: 3, x: 256, y: -128 };
+        let c = Command::Flip { target, vertical: true };
+        assert_eq!(command_json(&c), [json!({"t": "flip", "u": 7, "p": 3, "x": 256, "y": -128, "v": 1})]);
+        let c = Command::Flip { target, vertical: false };
+        assert_eq!(command_json(&c)[0]["v"], 0);
     }
 
     #[test]

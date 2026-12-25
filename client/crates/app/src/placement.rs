@@ -430,7 +430,8 @@ mod tests {
             tiles_only: false,
             not_self: false,
             tile_rules: vec![],
-            flippable: false,
+            mirrors: false,
+            chiral_half: false,
             related_underground: None,
             max_distance: 0,
         }

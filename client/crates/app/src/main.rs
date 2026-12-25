@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use glam::DVec2;
 use unleashed_assets::DeathWords;
-use unleashed_protocol::Command;
+use unleashed_protocol::{Command, Target};
 use unleashed_render::{Lighting, PresentMode, Renderer};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -800,9 +800,13 @@ impl App {
         if clear || pipette {
             game.clear_or_pipette(clear, pipette);
         }
+        // With an item in the hand it flips (the hand's entity); with an empty hand the hovered entity.
         for (control, vertical) in [(Control::FlipHorizontal, false), (Control::FlipVertical, true)] {
             if kb.pressed(control, input, mods) {
-                game.flip_hand(vertical);
+                let hovered = game.hovered.map(|h| h.target);
+                if let Some(command) = flip_command(game.flip_hand(vertical), hovered, vertical) {
+                    game.send(command);
+                }
             }
         }
         for (control, larger) in [(Control::LargerFloor, true), (Control::SmallerFloor, false)] {
@@ -1199,6 +1203,15 @@ fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
     None
 }
 
+/// The command for a flip key: nothing when the hand took it (`hand_took`, it holds an item), else a flip of
+/// the hovered entity `hovered` (none when nothing is under the cursor).
+fn flip_command(hand_took: bool, hovered: Option<Target>, vertical: bool) -> Option<Command> {
+    if hand_took {
+        return None;
+    }
+    hovered.map(|target| Command::Flip { target, vertical })
+}
+
 /// Drops one item of the hand's stack on the spot `at` (tiles): the drop key's press, and each drop while it is held.
 fn drop_one(game: &mut Game, at: [f64; 2]) {
     if let Some(command) = game.drop_command(at) {
@@ -1528,6 +1541,26 @@ mod tests {
 
     fn slots() -> Vec<Slot> {
         vec![Some(("transport-belt".into(), 30)), None, Some(("transport-belt".into(), 7))]
+    }
+
+    #[test]
+    fn a_flip_key_flips_the_hand_or_else_the_hovered_entity() {
+        let target = Target { unit: 7, proto: 3, x: 256, y: -128 };
+        // Command has no PartialEq, so the flip is matched.
+        let flip = |c: Option<Command>| match c {
+            Some(Command::Flip { target, vertical }) => Some((target, vertical)),
+            Some(_) => panic!("not a flip"),
+            None => None,
+        };
+        assert_eq!(flip(flip_command(true, Some(target), true)), None, "the hand took the key");
+        assert_eq!(flip(flip_command(true, None, false)), None);
+        assert_eq!(
+            flip(flip_command(false, Some(target), true)),
+            Some((target, true)),
+            "an empty hand flips the entity under the cursor"
+        );
+        assert_eq!(flip(flip_command(false, Some(target), false)), Some((target, false)));
+        assert_eq!(flip(flip_command(false, None, true)), None, "nothing under the cursor");
     }
 
     #[test]

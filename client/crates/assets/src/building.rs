@@ -53,9 +53,11 @@ pub struct BuildProto {
     pub not_self: bool,
     /// The tile rules that decide where it can stand.
     pub tile_rules: Vec<TileRule>,
-    /// It has fluid boxes (`fluid_box`, `fluid_boxes`, `input_fluid_box` or `output_fluid_box`):
-    /// flipping changes it.
-    pub flippable: bool,
+    /// Flipping mirrors it as well as turning it: `use_mirroring` of the prototype, or the game's default for
+    /// its type when there is none (see `mirrors_by_default`).
+    pub mirrors: bool,
+    /// A storage tank with `two_direction_only`: flipping only moves it between facing north and facing east.
+    pub chiral_half: bool,
     /// Transport belts: `related_underground_belt` (the underground a drag crosses obstacles with).
     pub related_underground: Option<String>,
     /// Underground belts: `max_distance` (the farthest exit from the entrance, in tiles); 0 otherwise.
@@ -306,9 +308,8 @@ fn build_proto(dump: &Value, kind: &str, proto: &Value) -> Option<BuildProto> {
         tiles_only: flag_of("colliding_with_tiles_only"),
         not_self: flag_of("not_colliding_with_itself"),
         tile_rules,
-        flippable: ["fluid_box", "fluid_boxes", "input_fluid_box", "output_fluid_box"]
-            .iter()
-            .any(|k| proto.get(k).is_some()),
+        mirrors: proto.get("use_mirroring").and_then(Value::as_bool).unwrap_or_else(|| mirrors_by_default(kind, proto)),
+        chiral_half: kind == "storage-tank" && proto.get("two_direction_only").and_then(Value::as_bool) == Some(true),
         related_underground: proto
             .get("related_underground_belt")
             .and_then(Value::as_str)
@@ -316,6 +317,16 @@ fn build_proto(dump: &Value, kind: &str, proto: &Value) -> Option<BuildProto> {
             .map(String::from),
         max_distance: num(proto, "max_distance").map_or(0, |d| d.max(0.0) as u32),
     })
+}
+
+/// Whether a prototype without `use_mirroring` mirrors (the prototype docs' defaults): inserters and mining
+/// drills do; crafting machines do when they have a `vector_to_place_result`; nothing else does.
+fn mirrors_by_default(kind: &str, proto: &Value) -> bool {
+    match kind {
+        "inserter" | "mining-drill" => true,
+        "assembling-machine" | "furnace" | "rocket-silo" => proto.get("vector_to_place_result").is_some(),
+        _ => false,
+    }
 }
 
 /// A footprint's size along one axis, in tiles: `tile_width` when given, else the box's extent
@@ -528,7 +539,7 @@ mod tests {
         assert_eq!(a.rotation, 4);
         assert_eq!(a.fast_replace.as_deref(), Some("assembling-machine"));
         assert_eq!(a.layers, HashSet::from(["object".to_string(), "item".to_string()]));
-        assert!(!a.flippable);
+        assert!(!a.mirrors && !a.chiral_half);
         assert!(!a.tiles_only && !a.not_self);
         assert_eq!(a.snapped([10.2, -3.9], 0), [10.5, -3.5]);
     }
@@ -575,15 +586,39 @@ mod tests {
     }
 
     #[test]
-    fn fluid_boxes_make_it_flippable_even_when_empty() {
+    fn mirroring_comes_from_use_mirroring_or_the_type_default() {
         let mut dump = fixture();
-        dump["assembling-machine"]["pipe-ish"] = json!({
-            "collision_box": [[-0.4, -0.4], [0.4, 0.4]],
-            "fluid_boxes": []
-        });
+        let box_ = json!([[-0.4, -0.4], [0.4, 0.4]]);
+        dump["assembling-machine"]["chem"] = json!({"collision_box": box_, "use_mirroring": true});
+        dump["assembling-machine"]["no-mirror"] = json!({"collision_box": box_, "use_mirroring": false});
+        dump["assembling-machine"]["vec"] = json!({"collision_box": box_, "vector_to_place_result": [0, -1]});
+        dump["inserter"] = json!({"burner-ish": {"collision_box": box_}});
+        dump["mining-drill"] = json!({"drill": {"collision_box": box_}});
+        dump["pump"] = json!({"pump": {"collision_box": box_}});
         let db = BuildDb::from_dump(&dump);
-        assert!(entity(&db, "pipe-ish").flippable);
-        assert!(!entity(&db, "assembling-machine-1").flippable);
+        assert!(entity(&db, "chem").mirrors, "use_mirroring true");
+        assert!(!entity(&db, "no-mirror").mirrors, "use_mirroring false wins");
+        assert!(entity(&db, "vec").mirrors, "a crafting machine with a vector to place its result");
+        assert!(!entity(&db, "assembling-machine-1").mirrors, "a machine with neither");
+        assert!(entity(&db, "burner-ish").mirrors, "inserters mirror by default");
+        assert!(entity(&db, "drill").mirrors, "mining drills mirror by default");
+        assert!(!entity(&db, "pump").mirrors, "other types don't");
+    }
+
+    #[test]
+    fn a_storage_tank_with_two_directions_is_chiral_half() {
+        let mut dump = fixture();
+        let box_ = json!([[-0.4, -0.4], [0.4, 0.4]]);
+        dump["storage-tank"] = json!({
+            "tank": {"collision_box": box_, "two_direction_only": true},
+            "tank-any": {"collision_box": box_}
+        });
+        dump["assembling-machine"]["fake-tank"] = json!({"collision_box": box_, "two_direction_only": true});
+        let db = BuildDb::from_dump(&dump);
+        assert!(entity(&db, "tank").chiral_half);
+        assert!(!entity(&db, "tank-any").chiral_half, "without two_direction_only");
+        assert!(!entity(&db, "fake-tank").chiral_half, "only a storage tank");
+        assert!(!entity(&db, "tank").mirrors, "a tank doesn't mirror");
     }
 
     #[test]

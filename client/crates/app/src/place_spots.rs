@@ -119,7 +119,8 @@ mod tests {
                 },
                 TileRule { area: [[-1.0, -2.0], [1.0, -1.0]], required: set(&["water_tile"]), colliding: set(&[]) },
             ],
-            flippable: false,
+            mirrors: false,
+            chiral_half: false,
             related_underground: None,
             max_distance: 0,
         };
