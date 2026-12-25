@@ -2043,6 +2043,25 @@ local function set_guns(player, list, missing)
   character.selected_gun_index = 1
 end
 
+-- A setup's "character_health" (see play_setup): the character's health is kept at most the setup's number while
+-- the character stands within half a tile of the spot it had then. Called from play_setup and on every tick.
+local function keep_health()
+  local keep = storage.health_keep
+  local character = keep.character
+  if not character.valid then
+    storage.health_keep = nil
+    return
+  end
+  local dx, dy = character.position.x - keep.at.x, character.position.y - keep.at.y
+  if dx * dx + dy * dy > 0.25 then
+    storage.health_keep = nil
+    return
+  end
+  if character.health > keep.health then
+    character.health = keep.health
+  end
+end
+
 -- {"t":"setup","research":true,"items":[[name, count], ...],"quickbar":[name or "", ...],
 --  "clear":R,"place":[{"name":N,"dx":DX,"dy":DY,"dir":D,"type":T,"ghost":G}, ...],"x":X,"y":Y}: gets player 1
 -- ready for a play case: every technology researched, the items in its character's main inventory, and
@@ -2071,13 +2090,23 @@ end
 -- "guns": [[GUN, AMMO, COUNT], ...] sets the character's guns (see set_guns). "fight": true turns the cease-fires
 -- between the player and the enemy off after calm_enemies, and sets the player's bullet and grenade
 -- modifiers to 0 (fight_enemies).
+-- "character_health": N keeps the character's health at most N (its full health is 250) while it stands within
+-- half a tile of where the setup ran (keep_health). It ends when the character moves, dies or another setup runs.
+-- A setup without a character (an earlier case died) is refused: its respawn is asked for (ticks_to_respawn 1),
+-- and the reply says to run the case again.
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   storage.blasts = nil -- an earlier case's explosives that are still to come
   storage.floors = nil -- and the floors still to come
+  storage.health_keep = nil -- and the character's health kept
   local player = game.get_player(1)
   if not player then
     return { t = "shot_error", id = msg.id, error = "no player" }
+  end
+  if not player.character then
+    player.ticks_to_respawn = 1
+    local why = "no character (an earlier case died): asked for its respawn, run the case again"
+    return { t = "shot_error", id = msg.id, error = why }
   end
   if msg.research then
     game.forces.player.research_all_technologies()
@@ -2114,6 +2143,15 @@ local function play_setup(msg)
   end
   if type(msg.guns) == "table" then
     set_guns(player, msg.guns, missing)
+  end
+  if msg.character_health ~= nil then
+    local health = tonumber(msg.character_health)
+    if health and player.character then
+      storage.health_keep = { character = player.character, at = player.character.position, health = health }
+      keep_health()
+    else
+      missing[#missing + 1] = "character_health"
+    end
   end
   return { t = "setup_done", id = msg.id, missing = missing }
 end
@@ -2157,6 +2195,7 @@ end
 -- list or inventory arrives as [].
 -- The entities are the player's and the enemy's. An entity of the enemy has "force":"enemy"; the player's have no
 -- "force" field. "gun" is the name of the character's selected gun, left out when there is none.
+-- "character" is the character's unit number, 0 when there is none (a respawn gives a new one).
 local function state(msg)
   local player = game.get_player(1)
   if not player then
@@ -2232,7 +2271,11 @@ local function state(msg)
   local index = character and character.selected_gun_index
   local slot = guns and index and guns[index]
   if slot and slot.valid_for_read then gun = slot.name end
-  return { t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun }
+  local unit = character and character.unit_number or 0
+  return {
+    t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
+    character = unit,
+  }
 end
 
 -- {"t":"save","id":N,"name":NAME} saves the game as saves/_autosave-NAME.zip in the write dir, so a run
@@ -2339,6 +2382,7 @@ script.on_event(defines.events.on_tick, function()
   if storage.movers then tick_movers() end
   if storage.blasts then throw_blasts() end
   if storage.floors then lay_floors() end
+  if storage.health_keep then keep_health() end
   if not script.active_mods["unleashed-bridge"] then
     pcall(helpers.recv_udp)
   end

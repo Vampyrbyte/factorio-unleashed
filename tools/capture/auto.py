@@ -216,6 +216,12 @@ def judge(case, before, after, log_text):
         if got != expect["gun"]:
             reasons.append(f"gun: {got!r}, expected {expect['gun']!r}")
 
+    # The player's character after the script is another one (it died and respawned): a new unit number, and one.
+    if expect.get("respawned", False):
+        was, now = before.get("character") or 0, after.get("character") or 0
+        if not now or now == was:
+            reasons.append(f"respawned: character {now} after, {was} before: no new one")
+
     # Each floor spot: the tile name there after the script, in the order of the spots (the state's `floors`).
     got_floors = after.get("floors") or []
     for i, (dx, dy, name) in enumerate(expect.get("floors", [])):
@@ -499,6 +505,14 @@ def self_test():
         "gun: 'submachine-gun', expected 'shotgun'"]
     assert judge({"expect": {"gun": "shotgun"}}, reply(), reply(), started) == ["gun: '', expected 'shotgun'"]
     assert judge({"expect": {}}, reply(), armed, started) == []
+    # respawned: the character after the script is another one, and there is one.
+    respawned = {"expect": {"respawned": True}}
+    assert judge(respawned, dict(reply(), character=5), dict(reply(), character=6), started) == []
+    assert judge(respawned, dict(reply(), character=5), dict(reply(), character=5), started) == [
+        "respawned: character 5 after, 5 before: no new one"]
+    assert judge(respawned, dict(reply(), character=5), reply(), started) == [
+        "respawned: character 0 after, 5 before: no new one"]
+    assert judge({"expect": {}}, dict(reply(), character=5), reply(), started) == []
     # A screenshot step is the client's own: it passes through unchanged, with its file name.
     assert in_tiles({"shot": "after.png"}, 3, -4) == {"shot": "after.png"}
     assert in_tiles({"mouse": [1, 2]}, 3, -4) == {"mouse": [4.5, -1.5]}
