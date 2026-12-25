@@ -2132,6 +2132,13 @@ local function play_setup(msg)
     local had = inventory.get_item_count(name)
     if had > 0 then inventory.remove { name = name, count = had } end
   end
+  if msg.only_items then
+    -- Nothing but the setup's items: what earlier cases left would shift the sorted slot numbers.
+    for i = 1, #inventory do
+      pcall(inventory.set_filter, i, nil)
+    end
+    inventory.clear()
+  end
   for _, it in ipairs(msg.items or {}) do
     local name, count = tostring(it[1]), tonumber(it[2]) or 1
     local ok, got = pcall(function() return inventory.insert { name = name, count = count } end)
