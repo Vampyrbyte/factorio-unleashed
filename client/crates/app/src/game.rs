@@ -710,6 +710,16 @@ impl Game {
         self.graphics.as_ref().is_none_or(|g| g.ready())
     }
 
+    /// The install the graphics were read from (None without one): the interface's pictures come from it too.
+    pub fn interface_install(&self) -> Option<std::sync::Arc<unleashed_assets::Install>> {
+        self.graphics.as_ref().map(|g| g.install())
+    }
+
+    /// The interface's styles, once the graphics data is read (None until then, and without an install).
+    pub fn gui_db(&self) -> Option<&unleashed_assets::gui::GuiDb> {
+        self.graphics.as_ref()?.db.as_ref().map(|db| &db.gui)
+    }
+
     /// Sprites requested and still loading.
     pub fn pending_sprites(&self) -> usize {
         self.graphics.as_ref().map_or(0, |g| g.pending())

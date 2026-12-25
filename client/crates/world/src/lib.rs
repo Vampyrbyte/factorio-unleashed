@@ -313,8 +313,10 @@ pub struct World {
     health_round: Vec<(u64, f32)>,
     /// The quickbar's 100 slots (`qb`), "" for empty; empty until the bridge sends it.
     pub quickbar: Vec<String>,
-    /// The quickbar's active page, 1-10 (1 until the bridge says).
+    /// The quickbar's active page, 1-10 (1 until the bridge says): the top row's.
     pub quickbar_page: u32,
+    /// Each quickbar row's page, the top row first (`[quickbar_page]` until the bridge says more).
+    pub quickbar_pages: Vec<u32>,
     /// The main inventory's slots (`slots`), None for an empty one.
     pub main_slots: Vec<Option<(String, u32)>>,
     /// The character's guns and their ammo (`guns`); None until the bridge sends them, and after a new session.
@@ -364,6 +366,7 @@ impl Default for World {
             health_round: Vec::new(),
             quickbar: Vec::new(),
             quickbar_page: 1,
+            quickbar_pages: vec![1],
             main_slots: Vec::new(),
             guns: None,
         }
@@ -534,9 +537,10 @@ impl World {
             ServerMsg::Statuses(l) => self.statuses.extend(l.iter().copied()),
             ServerMsg::Modules(l) => self.modules.extend(l.iter().cloned()),
             ServerMsg::Wind { speed, orientation } => self.wind = Some((*speed, *orientation)),
-            ServerMsg::Quickbar { page, items } => {
+            ServerMsg::Quickbar { page, pages, items } => {
                 self.quickbar = items.clone();
                 self.quickbar_page = *page;
+                self.quickbar_pages = pages.clone();
             }
             ServerMsg::Slots { main: Some(main) } => self.main_slots = main.clone(),
             ServerMsg::Slots { main: None } => {}
@@ -1402,6 +1406,15 @@ mod tests {
         w.apply(env.tick, &env.msg);
         assert_eq!(w.char_info.map(|c| c.build), Some(100));
         assert_eq!(w.build_reach(), 11.5);
+    }
+
+    #[test]
+    fn quickbar_keeps_each_rows_page_and_the_top_rows_as_the_page() {
+        let mut w = World::default();
+        assert_eq!(w.quickbar_pages, [1]);
+        let qb = unleashed_protocol::parse_line(r#"{"t":"qb","p":3,"pg":[3,1,2,4],"l":[]}"#).unwrap();
+        w.apply(qb.tick, &qb.msg);
+        assert_eq!((w.quickbar_page, w.quickbar_pages.as_slice()), (3, [3, 1, 2, 4].as_slice()));
     }
 
     #[test]

@@ -31,9 +31,11 @@ mod pick;
 mod place_spots;
 mod placement;
 mod pole_drag;
+mod quickbar;
 mod smoke;
 mod stats;
 mod terrain;
+mod ui;
 mod underground_drag;
 mod underground_hand;
 mod undo_order;
@@ -91,6 +93,7 @@ Usage: unleashed [options]
   --factorio PATH           The Factorio install whose graphics to use (default: the running game's, else ~/factorio)
   --factorio-config PATH    The config.ini to read the keybinds from (default: the running game's)
   --spectate                Only watch: send no input, free camera (--auto-pan implies it)
+  --quickbar-rows N         The quickbar's rows, 1 to 4 (default 2)
   --json                    Ask the bridge for JSON text instead of binary frames (for debugging)
   --offscreen OUT.png       No window: draw one view once it has loaded, write it to OUT.png, exit
                             (for comparing with the game's screenshots; see tools/capture)
@@ -129,6 +132,8 @@ struct Options {
     factorio_config: Option<std::path::PathBuf>,
     /// `--spectate`: no input is sent and the camera is free.
     spectate: bool,
+    /// `--quickbar-rows`: the quickbar's rows (1 to 4).
+    quickbar_rows: u32,
     offscreen: Option<std::path::PathBuf>,
     at: DVec2,
     size: (u32, u32),
@@ -162,6 +167,7 @@ fn parse_args() -> Result<Options> {
         factorio: None,
         factorio_config: None,
         spectate: false,
+        quickbar_rows: quickbar::DEFAULT_ROWS,
         offscreen: None,
         at: DVec2::ZERO,
         size: (1024, 1024),
@@ -217,6 +223,13 @@ fn parse_args() -> Result<Options> {
                 opts.factorio_config = Some(v.into());
             }
             "--spectate" => opts.spectate = true,
+            "--quickbar-rows" => {
+                let Some(v) = args.next() else { bail!("--quickbar-rows needs a value") };
+                opts.quickbar_rows = match v.parse::<u32>() {
+                    Ok(n) if (quickbar::MIN_ROWS..=quickbar::MAX_ROWS).contains(&n) => n,
+                    _ => bail!("--quickbar-rows needs 1 to 4, not {v}"),
+                };
+            }
             "--input-script" => {
                 let Some(v) = args.next() else { bail!("--input-script needs a path") };
                 opts.input_script = Some(v.into());
@@ -348,6 +361,10 @@ struct App {
     was_dead: bool,
     /// The death screen: the picture over the frame while the character is dead, and the Respawn button.
     death: DeathScreen,
+    /// The interface's pictures and fonts, once the install is known (the quickbar's pictures come from it).
+    ui: Option<ui::Ui>,
+    /// The quickbar, as it was last drawn.
+    bar: quickbar::Bar,
     /// The file names the `shot` steps asked for since the last frame: the frame drawn next is written under each.
     script_shot: Vec<String>,
     /// The folder of the script, where `shot` files go.
@@ -380,6 +397,8 @@ impl App {
             script_exit: false,
             was_dead: false,
             death: DeathScreen::new(DeathWords::default(), None),
+            ui: None,
+            bar: quickbar::Bar::default(),
             script_shot: Vec::new(),
             script_dir,
             script_writes: Vec::new(),
@@ -934,6 +953,26 @@ impl App {
             }
             applied = game.oldest_applied.take();
             dead = game.world.dead;
+            // The quickbar: over the frame while the character plays and lives (not in --spectate, not dead).
+            if self.ui.is_none() {
+                self.ui = game.interface_install().map(ui::Ui::new);
+            }
+            if let Some(ui) = self.ui.as_mut() {
+                ui.update(renderer);
+                ui.flush();
+                let view = quickbar::View {
+                    window: renderer.size(),
+                    scale: window.scale_factor(),
+                    rows: self.opts.quickbar_rows,
+                    items: &game.world.quickbar,
+                    pages: &game.world.quickbar_pages,
+                    main: &game.world.main_slots,
+                    hand: game.hand.item.as_deref(),
+                    cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
+                };
+                let show = !self.opts.spectate && dead.is_none() && game.playing;
+                self.bar.update(ui, renderer, game.gui_db(), show, &view);
+            }
             // Dying lets go of the controls, closes the map and empties the hand, once.
             let is_dead = game.world.dead.is_some();
             if is_dead && !self.was_dead && game.playing {
