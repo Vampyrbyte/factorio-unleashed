@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::Install;
 use crate::building::colour;
@@ -107,6 +107,8 @@ struct Sheet {
 fn piece(v: &Value, sheet: &Sheet) -> Option<Piece> {
     let file: Arc<str> = v.get("filename").and_then(Value::as_str).or(sheet.tileset.as_deref())?.into();
     let position = uint_pair(v.get("position"));
+    // A centre-only layer takes what it gives no tint or scale of its own from its `center`.
+    let mut centre_only: Option<&Value> = None;
     let (x, y, corner, centre, size) = if let (Some(p), Some(c)) = (position, num(v, "corner_size")) {
         (p[0], p[1], c.max(0.0) as u32, rect(v.get("center")), None)
     } else if let (Some(p), Some(s)) = (position, v.get("size").and_then(dims)) {
@@ -114,6 +116,7 @@ fn piece(v: &Value, sheet: &Sheet) -> Option<Piece> {
     } else if position.is_none()
         && let Some(r) = rect(v.get("center"))
     {
+        centre_only = v.get("center");
         (r[0], r[1], 0, Some(r), None)
     } else {
         return None;
@@ -126,8 +129,8 @@ fn piece(v: &Value, sheet: &Sheet) -> Option<Piece> {
         corner,
         centre,
         size,
-        scale: num(v, "scale").map_or(sheet.scale, |s| s as f32),
-        tint: v.get("tint").and_then(colour).unwrap_or([1.0; 4]),
+        scale: num(v, "scale").or(centre_only.and_then(|c| num(c, "scale"))).map_or(sheet.scale, |s| s as f32),
+        tint: tint_of(v, centre_only),
         outer: v.get("draw_type").and_then(Value::as_str) == Some("outer"),
         shift: [
             edge("top_outer_border_shift"),
@@ -136,6 +139,17 @@ fn piece(v: &Value, sheet: &Sheet) -> Option<Piece> {
             edge("left_outer_border_shift"),
         ],
     })
+}
+
+/// A layer's tint: its own, multiplied with its `center`'s when it is centre-only (`centre`), else white. The
+/// layer's own tint alone when the `center` gives none.
+fn tint_of(layer: &Value, centre: Option<&Value>) -> [f32; 4] {
+    let own = layer.get("tint").and_then(colour);
+    let inner = centre.and_then(|c| c.get("tint")).and_then(colour);
+    match (own, inner) {
+        (Some(a), Some(b)) => [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]],
+        (a, b) => a.or(b).unwrap_or([1.0; 4]),
+    }
 }
 
 /// A look: `base`, `shadow` and `glow` when the value has any of them, else the value itself as `base`.
@@ -177,61 +191,119 @@ fn dims(v: &Value) -> Option<[u32; 2]> {
     }
 }
 
-/// A style's size in pixels: `size` (one number or two), else `width` or `minimal_width` and `height` or
-/// `minimal_height`, else 0. None when `size` is not a number or two numbers.
-fn size_of(m: &Map<String, Value>) -> Option<[f32; 2]> {
-    let number = |a: &str, b: &str| m.get(a).or_else(|| m.get(b)).and_then(Value::as_f64).unwrap_or(0.0) as f32;
-    match m.get("size") {
-        Some(Value::Number(n)) => {
-            let s = n.as_f64()? as f32;
-            Some([s, s])
+/// The keys of a style's four side paddings: top, right, bottom and left.
+const PADDING_SIDES: [&str; 4] = ["top_padding", "right_padding", "bottom_padding", "left_padding"];
+
+/// A `padding` shorthand as the four sides: one number, or four in that order. None for anything else.
+fn padding_sides(v: &Value) -> Option<[f64; 4]> {
+    match v {
+        Value::Number(n) => Some([n.as_f64()?; 4]),
+        Value::Array(a) if a.len() == 4 => {
+            let mut sides = [0.0; 4];
+            for (slot, v) in sides.iter_mut().zip(a) {
+                *slot = v.as_f64()?;
+            }
+            Some(sides)
         }
-        Some(Value::Array(a)) => match a.as_slice() {
-            [w, h] => Some([w.as_f64()? as f32, h.as_f64()? as f32]),
-            _ => None,
-        },
-        Some(_) => None,
-        None => Some([number("width", "minimal_width"), number("height", "minimal_height")]),
+        _ => None,
     }
 }
 
-/// A style's padding, top, right, bottom and left: `padding` (one number, or four in that order), then
-/// `top_padding`, `right_padding`, `bottom_padding` and `left_padding` over it. None when one is not a number.
-fn padding_of(m: &Map<String, Value>) -> Option<[f32; 4]> {
-    let mut padding = [0.0; 4];
-    match m.get("padding") {
-        None => {}
-        Some(Value::Number(n)) => padding = [n.as_f64()? as f32; 4],
-        Some(Value::Array(a)) if a.len() == 4 => {
-            for (slot, v) in padding.iter_mut().zip(a) {
-                *slot = v.as_f64()? as f32;
+/// A `size` shorthand as `[width, height]`: one number, or two. None for anything else.
+fn size_pair(v: &Value) -> Option<[f64; 2]> {
+    match v {
+        Value::Number(n) => Some([n.as_f64()?; 2]),
+        Value::Array(a) if a.len() == 2 => Some([a[0].as_f64()?, a[1].as_f64()?]),
+        _ => None,
+    }
+}
+
+/// A style's own fields with its shorthands spelt out: `padding` into the four sides, and `size` into `width`,
+/// `height`, `minimal_width` and `minimal_height`. A field the style gives itself beats a shorthand on the same
+/// level. A shorthand that can't be read is kept, so the style reads as unreadable.
+fn expand(obj: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Some(p) = obj.get("padding") {
+        match padding_sides(p) {
+            Some(sides) => {
+                for (key, side) in PADDING_SIDES.iter().zip(sides) {
+                    out.insert((*key).to_string(), json!(side));
+                }
+            }
+            None => {
+                out.insert("padding".to_string(), p.clone());
             }
         }
-        Some(_) => return None,
     }
-    for (slot, key) in padding.iter_mut().zip(["top_padding", "right_padding", "bottom_padding", "left_padding"]) {
+    if let Some(s) = obj.get("size") {
+        match size_pair(s) {
+            Some([w, h]) => {
+                for (key, v) in [("width", w), ("height", h), ("minimal_width", w), ("minimal_height", h)] {
+                    out.insert(key.to_string(), json!(v));
+                }
+            }
+            None => {
+                out.insert("size".to_string(), s.clone());
+            }
+        }
+    }
+    for (key, value) in obj {
+        if key != "padding" && key != "size" {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    out
+}
+
+/// A style's size in pixels, from its expanded `width` or `minimal_width` and `height` or `minimal_height`, else 0.
+/// None when a `size` is left unexpanded (it was not a number or two numbers).
+fn size_of(m: &Map<String, Value>) -> Option<[f32; 2]> {
+    if m.contains_key("size") {
+        return None;
+    }
+    let number = |a: &str, b: &str| m.get(a).or_else(|| m.get(b)).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    Some([number("width", "minimal_width"), number("height", "minimal_height")])
+}
+
+/// A style's padding, top, right, bottom and left, from its expanded side paddings (0 when unset). None when a
+/// `padding` was left unexpanded, or a side is not a number.
+fn padding_of(m: &Map<String, Value>) -> Option<[f32; 4]> {
+    if m.contains_key("padding") {
+        return None;
+    }
+    let mut out = [0.0; 4];
+    for (slot, key) in out.iter_mut().zip(PADDING_SIDES) {
         if let Some(v) = m.get(key) {
             *slot = v.as_f64()? as f32;
         }
     }
-    Some(padding)
+    Some(out)
 }
 
-/// A style with its parent chain merged in: the root's fields, each overridden by the fields of the styles
-/// below it. A missing parent ends the chain; a loop is cut where it closes.
+/// A style with its parent chain merged in, each level expanded first (see [`expand`]). The root's fields come
+/// first, each overridden by the fields of the styles below it. A missing parent ends the chain; a loop is cut
+/// where it closes. A style with no parent inherits the root of its type (`button` or `frame`).
 fn merged(styles: &Map<String, Value>, name: &str) -> Map<String, Value> {
-    let mut chain: Vec<&Map<String, Value>> = Vec::new();
-    let mut seen = HashSet::new();
-    let mut current = name;
+    let mut chain: Vec<Map<String, Value>> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut current: &str = name;
     while seen.insert(current) {
         let Some(obj) = styles.get(current).and_then(Value::as_object) else { break };
-        chain.push(obj);
-        let Some(parent) = obj.get("parent").and_then(Value::as_str) else { break };
-        current = parent;
+        chain.push(expand(obj));
+        match obj.get("parent").and_then(Value::as_str) {
+            Some(parent) => current = parent,
+            None => {
+                current = match obj.get("type").and_then(Value::as_str) {
+                    Some("button_style") => "button",
+                    Some("frame_style") => "frame",
+                    _ => break,
+                };
+            }
+        }
     }
     let mut out = Map::new();
     for obj in chain.iter().rev() {
-        for (key, value) in obj.iter() {
+        for (key, value) in obj {
             out.insert(key.clone(), value.clone());
         }
     }
@@ -275,11 +347,11 @@ impl FontStyle {
     }
 }
 
-/// An icon's layer from one `IconData`-like value (`icon`, `icon_size`, `scale`, `shift`, `tint`), with the
-/// prototype's `icon_size` when it has none. None without an `icon` file.
-fn icon_layer(e: &Value, proto_size: Option<f64>) -> Option<Layer> {
+/// An icon's layer from one `IconData`-like value (`icon`, `icon_size`, `scale`, `shift`, `tint`). Its `icon_size`
+/// is 64 when it has none (an entry of `icons` never takes its prototype's). None without an `icon` file.
+fn icon_layer(e: &Value) -> Option<Layer> {
     let file = e.get("icon")?.as_str()?;
-    let size = num(e, "icon_size").or(proto_size).unwrap_or(64.0).max(1.0) as u32;
+    let size = num(e, "icon_size").unwrap_or(64.0).max(1.0) as u32;
     let shift = e.get("shift").and_then(Value::as_array).and_then(|a| match a.as_slice() {
         [x, y] => Some([x.as_f64()? as f32 / ICON_PIXELS, y.as_f64()? as f32 / ICON_PIXELS]),
         _ => None,
@@ -302,12 +374,12 @@ fn icon_layer(e: &Value, proto_size: Option<f64>) -> Option<Layer> {
 /// The layers of an item's icon: one per `icons` entry, else its `icon`. None when neither gives a layer
 /// (`pictures` are not used).
 fn icon_layers(proto: &Value) -> Option<Vec<Layer>> {
-    let proto_size = num(proto, "icon_size");
     if let Some(icons) = proto.get("icons").and_then(Value::as_array) {
-        let layers: Vec<Layer> = icons.iter().filter_map(|e| icon_layer(e, proto_size)).collect();
+        let layers: Vec<Layer> = icons.iter().filter_map(icon_layer).collect();
         return (!layers.is_empty()).then_some(layers);
     }
-    icon_layer(proto, proto_size).map(|layer| vec![layer])
+    // The prototype's own `icon` takes the prototype's `icon_size`, which is its own field.
+    icon_layer(proto).map(|layer| vec![layer])
 }
 
 impl GuiDb {
@@ -472,7 +544,7 @@ mod tests {
             "c": {"parent": "b", "font": "y"}
         }));
         let m = merged(&s, "c");
-        assert_eq!(m.get("size"), Some(&json!(20)), "the middle parent's size");
+        assert_eq!(size_of(&m), Some([20.0, 20.0]), "the middle parent's size");
         assert_eq!(m.get("font"), Some(&json!("y")), "its own font");
         assert_eq!(m.get("type"), Some(&json!("button_style")), "the root's type");
     }
@@ -485,35 +557,86 @@ mod tests {
             "g": {"parent": "ghost", "size": 8}
         }));
         let looped = merged(&s, "l1");
-        assert_eq!(looped.get("size"), Some(&json!(1)));
+        assert_eq!(size_of(&looped), Some([1.0, 1.0]));
         assert_eq!(looped.get("font"), Some(&json!("f")));
-        assert_eq!(merged(&s, "g").get("size"), Some(&json!(8)), "what there is");
+        assert_eq!(size_of(&merged(&s, "g")), Some([8.0, 8.0]), "what there is");
         assert!(merged(&s, "nothing").is_empty());
     }
 
     #[test]
     fn a_button_takes_its_size_or_its_width_and_height() {
-        let sized = styles(json!({"size": 40}));
+        let sized = expand(&styles(json!({"size": 40})));
         assert_eq!(size_of(&sized), Some([40.0, 40.0]));
-        let pair = styles(json!({"size": [30, 20]}));
+        let pair = expand(&styles(json!({"size": [30, 20]})));
         assert_eq!(size_of(&pair), Some([30.0, 20.0]));
-        let minimal = styles(json!({"minimal_width": 468, "height": 12}));
+        let minimal = expand(&styles(json!({"minimal_width": 468, "height": 12})));
         assert_eq!(size_of(&minimal), Some([468.0, 12.0]));
-        assert_eq!(size_of(&styles(json!({}))), Some([0.0, 0.0]));
-        assert_eq!(size_of(&styles(json!({"size": "big"}))), None, "not a size: left out");
+        assert_eq!(size_of(&expand(&styles(json!({})))), Some([0.0, 0.0]));
+        assert_eq!(size_of(&expand(&styles(json!({"size": "big"})))), None, "not a size: left out");
     }
 
     #[test]
     fn a_frame_pads_all_round_then_each_side_over_it() {
-        assert_eq!(padding_of(&styles(json!({"padding": 2, "top_padding": 4}))), Some([4.0, 2.0, 2.0, 2.0]));
-        assert_eq!(padding_of(&styles(json!({"padding": [1, 2, 3, 4]}))), Some([1.0, 2.0, 3.0, 4.0]));
-        assert_eq!(padding_of(&styles(json!({}))), Some([0.0; 4]));
-        assert_eq!(padding_of(&styles(json!({"padding": "x"}))), None);
+        let padded = |v: Value| padding_of(&expand(&styles(v)));
+        assert_eq!(padded(json!({"padding": 2, "top_padding": 4})), Some([4.0, 2.0, 2.0, 2.0]));
+        assert_eq!(padded(json!({"padding": [1, 2, 3, 4]})), Some([1.0, 2.0, 3.0, 4.0]));
+        assert_eq!(padded(json!({})), Some([0.0; 4]));
+        assert_eq!(padded(json!({"padding": "x"})), None);
+    }
+
+    #[test]
+    fn shorthands_are_spelt_out_at_each_level_before_merging() {
+        // A child's padding beats its parent's side; a side of the child's own beats its own padding.
+        let s = styles(json!({
+            "p": {"padding": 2},
+            "c": {"parent": "p", "padding": 5},
+            "t": {"top_padding": 9},
+            "u": {"parent": "t", "padding": 5},
+            "o": {"padding": 5, "top_padding": 1},
+            "w": {"width": 100},
+            "z": {"parent": "w", "size": 40}
+        }));
+        assert_eq!(padding_of(&merged(&s, "c")), Some([5.0; 4]));
+        assert_eq!(padding_of(&merged(&s, "u")), Some([5.0; 4]), "the child's padding beats the parent's top");
+        assert_eq!(padding_of(&merged(&s, "o")), Some([1.0, 5.0, 5.0, 5.0]));
+        assert_eq!(size_of(&merged(&s, "z")), Some([40.0, 40.0]), "a child's size beats the parent's width");
+        assert!(!merged(&s, "z").contains_key("size"), "the shorthand is gone once spelt out");
+    }
+
+    #[test]
+    fn a_style_without_a_parent_inherits_the_root_of_its_type() {
+        let s = styles(json!({
+            "button": {"type": "button_style", "size": 40, "font": "root-font"},
+            "x": {"type": "button_style"},
+            "frame": {"type": "frame_style", "padding": 4, "graphical_set": {"base": {"position": [0, 0], "corner_size": 8}}},
+            "q": {"type": "frame_style", "padding": 0},
+            "r": {"type": "frame_style", "parent": "q"}
+        }));
+        let x = merged(&s, "x");
+        assert_eq!(x.get("font"), Some(&json!("root-font")), "the button root's font");
+        assert_eq!(size_of(&x), Some([40.0, 40.0]));
+        assert_eq!(padding_of(&merged(&s, "q")), Some([0.0; 4]), "its own padding beats the root's");
+        assert_eq!(merged(&s, "q").get("graphical_set"), s["frame"].get("graphical_set"));
+        assert_eq!(padding_of(&merged(&s, "r")), Some([0.0; 4]), "a parent's padding, not the root's");
+        assert_eq!(merged(&s, "button").get("font"), Some(&json!("root-font")), "a root has no root above it");
+    }
+
+    #[test]
+    fn a_centre_only_piece_takes_its_centre_s_tint_and_scale_when_it_gives_none() {
+        let centre = json!({"position": [1, 2], "size": [1, 1], "tint": [0.5, 0.5, 0.5, 1], "scale": 0.25});
+        let both = piece(&json!({"center": centre, "tint": [1, 0, 0, 1], "scale": 1}), &sheet()).unwrap();
+        assert!(near(both.tint, [0.5, 0.0, 0.0, 1.0]), "the tints multiply");
+        assert_eq!(both.scale, 1.0, "the layer's scale wins");
+        let own_centre_only = piece(&json!({"center": centre}), &sheet()).unwrap();
+        assert!(near(own_centre_only.tint, [0.5, 0.5, 0.5, 1.0]));
+        assert_eq!(own_centre_only.scale, 0.25, "the centre's scale");
+        let plain = piece(&json!({"center": {"position": [1, 2], "size": [1, 1]}}), &sheet()).unwrap();
+        assert_eq!((plain.scale, plain.tint), (0.5, [1.0; 4]), "the sheet's scale, white");
     }
 
     #[test]
     fn icons_take_their_size_scale_shift_and_tint() {
-        let proto = json!({"stack_size": 50, "icon_size": 64, "icons": [
+        let proto = json!({"stack_size": 50, "icon_size": 32, "icons": [
             {"icon": "a.png", "icon_size": 32, "tint": [1, 0, 0, 1], "shift": [16, -8]},
             {"icon": "b.png", "scale": 0.25}
         ]});
@@ -524,7 +647,7 @@ mod tests {
         assert_eq!(layers[0].shift, [0.5, -0.25]);
         assert!(near(layers[0].tint, [1.0, 0.0, 0.0, 1.0]));
         assert_eq!(&*layers[1].rect.file, "b.png");
-        assert_eq!(layers[1].rect.w, 64, "the prototype's size");
+        assert_eq!(layers[1].rect.w, 64, "an entry without an icon_size is 64, not the prototype's 32");
         assert_eq!(layers[1].scale, 0.25);
         assert_eq!(layers[1].shift, [0.0, 0.0]);
         assert!(near(layers[1].tint, [1.0; 4]));
@@ -589,9 +712,40 @@ mod tests {
             .filter(|p| p.get("stack_size").is_some())
             .count();
         println!("icons {} of {} items with a stack size", db.icons.len(), stack_items);
-        println!("slot_button {:?}", db.buttons.get("slot_button"));
-        println!("quick_bar_inner_panel {:?}", db.frames.get("quick_bar_inner_panel"));
-        println!("quick_bar_page_button {:?}", db.buttons.get("quick_bar_page_button"));
-        println!("frame {:?}", db.frames.get("frame"));
+        // Nothing left out: every style and icon the dump has is read.
+        assert_eq!(db.buttons.len(), typed("button_style"));
+        assert_eq!(db.frames.len(), typed("frame_style"));
+        assert_eq!(db.icons.len(), stack_items);
+
+        // slot_button: a square of 80 pixels with edges of 4, 40 pixels on screen.
+        let slot = &db.buttons["slot_button"];
+        assert_eq!(slot.size, [40.0, 40.0]);
+        let base = slot.normal.base.as_ref().expect("slot_button's base");
+        assert_eq!((base.corner, base.size, base.centre), (4, Some([80, 80]), None), "a square piece");
+
+        // quick_bar_inner_panel: no padding, a centre-only base and an outer corner shadow.
+        let panel = &db.frames["quick_bar_inner_panel"];
+        assert_eq!(panel.padding, [0.0; 4]);
+        let base = panel.look.base.as_ref().expect("the panel's base");
+        assert_eq!((base.corner, base.size, base.centre), (0, None, Some([42, 8, 1, 1])), "a centre-only piece");
+        let shadow = panel.look.shadow.as_ref().expect("the panel's shadow");
+        assert_eq!((shadow.corner, shadow.outer), (8, true), "an outer corner piece");
+
+        // quick_bar_page_button: 40 pixels, a corner piece.
+        let page = &db.buttons["quick_bar_page_button"];
+        assert_eq!(page.size, [40.0, 40.0]);
+        let base = page.normal.base.as_ref().expect("the page button's base");
+        assert_eq!((base.corner, base.size, base.centre), (8, None, None), "a corner piece");
+
+        // frame: its padding and corner picture, which quick_bar_slot_window_frame inherits.
+        let frame = &db.frames["frame"];
+        assert_eq!(frame.padding, [4.0, 8.0, 8.0, 8.0]);
+        let picture = frame.look.base.as_ref().expect("the frame's base");
+        assert_eq!((picture.corner, picture.x, picture.y), (8, 0, 0));
+        assert_eq!(
+            db.frames["quick_bar_slot_window_frame"].look.base.as_ref(),
+            Some(picture),
+            "the slot window frame takes the frame's picture"
+        );
     }
 }
