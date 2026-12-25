@@ -1,7 +1,7 @@
 # Phase 4, step 1: the drawing base and the quickbar
 
 - **QB0** (bridge): branch `auto/quickbar` from `auto/flip`. One commit.
-- **QB1** (client, `assets`), **QB2** (client, `render`), then **QB3** (client, `app` and `protocol`): branch `auto/quickbar` from
+- **QB1** (client, `assets`), **QB2** (client, `render`), **QB3a** (drawing the bar), **QB3b** (clicks), **QB3c** (script, harness, cases): branch `auto/quickbar` from
   `phase4` plus the plan. One commit each, in this order. QB0 can run beside QB1 and QB2.
 
 Only the quickbar's two parts are built here (page buttons and slots). The shortcut bar, the item picker, the list of pages, tooltips,
@@ -9,43 +9,47 @@ half stacks and the hand's own count come with later steps.
 
 ## Measured in the game (2.1, 2026-12-25, interface scale 1, window 1856x1016, real clicks)
 
-**Where things are** (pixels, from the window's left and top; the bar's outer frame spans x 670 to 1137 and y 920 to 1016,
-468 x 96, at the bottom):
-- Page buttons 40x40, centres x 698, rows at y 948 and 988. Slots 40x40, centres x 746 + 40 (n - 1), with 4 more pixels after slot 5.
-- The bar and the shortcut bar are centred together at the bottom (892 wide). Without a shortcut bar ours is centred alone.
+**Where things are** (pixels at scale 1, from the bar's top left; the bar is 468 wide and `16 + 40 rows` high, at the bottom of the window):
+- Page button of row r (0 at the top): (8, 8 + 40 r), 40x40. Slot n (1 to 10) of row r: (56 + 40 (n - 1), plus 4 when n > 5; 8 + 40 r), 40x40.
+- The game's API row 1 is the top row.
+- Ours is centred alone: `x0 = floor((window_w - 468 s) / 2)`, `y0 = window_h - (16 + 40 rows) s`. (In the game the shortcut bar stands beside it.)
+- How many rows are shown can't be read from the game (it reports a page for every row up to 5): an option `--quickbar-rows N` (1 to 4, default 2, the game's own default).
 
-**Styles** (`gui-style.default` of the dump): the frame `quick_bar_slot_window_frame`, the inner panels `quick_bar_inner_panel`, the slots
-`slot_button`, the page buttons `quick_bar_page_button`, the counts `count-font` (default-bold, 13, with a border), the page numbers
-`default-bold` 14.
+**Styles** (`gui-style.default` of the dump): the bar's background and edge are those of the style `frame` (`quick_bar_slot_window_frame` has no picture;
+measured colours: 45,44,45 with the lighter edge). On it `quick_bar_inner_panel` over the page buttons (8, 8, 40 x 40 rows) and over the slots
+(56, 8, 404 x 40 rows). Slots `slot_button`, page buttons `quick_bar_page_button`, counts `count-font`, page numbers `default-bold`, black, centred.
 
 **How it looks:** a slot's icon is 32x32 in the middle, its count white at the bottom right with a dark outline. An item you
-have none of is drawn darker, without a count. The slot of the item in the hand has an orange background and no count.
-A hovered slot or page button is orange with a glow (`hovered_graphical_set`). The item in the hand hangs beside the mouse with its count.
+have none of is drawn at 0.45 opacity (measured), without a count. Every slot with the hand's item has the `selected` look and no count.
+A hovered slot or page button is orange with a glow (`hovered_graphical_set`). The item in the hand hangs beside the mouse with its count: the icon's top left is
+at the mouse, 32x32. A count ends 2 pixels from the icon's right and its baseline is 3 above its bottom.
 
 **What a click does** (hand, then slot):
 
 | click | result |
 |---|---|
 | left, empty hand, filled slot | takes that item in the hand (all of one stack, 29 of 29 furnaces) |
-| left, the slot of the item in the hand | the hand is emptied |
+| left, any slot with the item in the hand | the hand is emptied |
 | left, another filled slot, item in the hand | takes that slot's item instead |
-| left, item in the hand, empty slot | the slot gets the item. Taken from a quickbar slot: that slot is emptied (the item moves) and so is the hand. Taken with Q: the hand keeps it and no slot is emptied |
-| left, filled slot whose item you have none of | nothing |
+| left, item in the hand, empty slot | the slot gets the item. Taken from a quickbar slot, by a click or its number key: that slot is emptied (the item moves) and so is the hand. Taken with Q: the hand keeps it and no slot is emptied |
+| left, filled slot whose item you have none of | the hand is emptied (an empty hand: nothing) |
 | left, empty hand, empty slot | the item picker opens (not here: nothing) |
 | right, empty hand, filled slot | takes half (4 of 7) (not here: nothing) |
-| right, the slot of the item in the hand | the hand is emptied |
-| middle, filled slot | the slot is emptied |
+| right, any slot with the item in the hand | the hand is emptied |
+| middle, filled slot | the slot is emptied; the hand stays |
 | Shift or Ctrl + left on an empty slot | nothing |
-| Q over a filled slot | takes that item, as the pipette does |
+| Q over a filled slot | with an empty hand takes that item; with a full hand only empties it |
 | wheel over the bar | nothing seen |
+| any other button or modifier | not measured: nothing |
 
 **Pages:** each row has its own page. X (`rotate-active-quick-bars`) turned pages 1,2 into 2,1. Shift+1 put page 1 in the top row.
 The page buttons open the list of pages (not here: nothing).
 
 ## QB0: the bridge sends every row's page
 
-1. `mod/scripts/inventory.lua`: `qb` gets `pg`, a list: `get_active_quick_bar_page(row)` for rows 1, 2, ... up to 4, ending at the first
-   that is nil (or raises); without a quickbar player it is `[page]`. `p` stays. The signature that decides on resending includes `pg`.
+1. `mod/scripts/inventory.lua`: `qb` gets `pg`, a list of 4: `get_active_quick_bar_page(row)` for rows 1 to 4 (measured: it answers for all of
+   them, shown or not); a row it doesn't answer for, or without a quickbar player, is `(p + row - 2) % 10 + 1`. `p` stays. The signature that decides on resending
+   is made in two places (`send_quickbar` and the tick): one shared helper, with `pg` in it.
 2. `qb_page` takes an optional `r` (the row, 1 to 4; 1 when absent). Rows above 1 only with a quickbar player. `qb.page` follows row 1 only.
 3. `docs/PROTOCOL.md`, both rows. Tests beside the present quickbar tests; the fake's `get_active_quick_bar_page` gets rows.
 
@@ -56,7 +60,7 @@ New `assets/src/gui.rs`, filled in `GraphicsDb::from_dump` as `pub gui: GuiDb`:
 ```rust
 /// One part of a picture stretched over a rectangle: which pixels of the sheet, and how they are laid.
 pub struct Piece { pub file: Arc<str>, pub x: u32, pub y: u32, pub corner: u32, pub centre: Option<[u32; 4]>, pub size: Option<[u32; 2]>,
-    pub scale: f32, pub tint: [f32; 4], pub outer: bool, pub shift: [f32; 4] }
+    pub scale: f32, pub tint: [f32; 4], pub outer: bool, pub shift: [f32; 4] }  // see step 2 for the three forms
 pub struct Look { pub base: Option<Piece>, pub shadow: Option<Piece>, pub glow: Option<Piece> }
 pub struct ButtonStyle { pub size: [f32; 2], pub font: String, pub normal: Look, pub hovered: Look, pub clicked: Look, pub disabled: Look, pub selected: Look }
 pub struct FrameStyle { pub padding: [f32; 4], pub look: Look }
@@ -71,9 +75,14 @@ pub struct GuiDb { pub buttons: HashMap<String, ButtonStyle>, pub frames: HashMa
    and between them sides one pixel wide (so the whole is `2 corner_size + 1`); `center` replaces the middle. With `border` and
    `size` (the slots): the picture is `size` square, its outer `border` pixels are the edges. `filename` or the style sheet's
    `default_tileset`; `scale` or `default_sprite_scale`; `draw_type` `outer` is drawn outside the rectangle;
-   the four `*_outer_border_shift` in `shift` (top, right, bottom, left). Colours as `colour()` reads them. A look given directly as a layer is `base`.
+   the four `*_outer_border_shift` in `shift` (top, right, bottom, left): sheet pixels, times `scale` on screen, added to that edge's coordinate (+ is
+   down or right). Colours as `colour()` reads them. A look given directly as a layer is `base`.
+   A layer with only `center` is one stretched piece: `centre = [x, y, w, h]`, `corner` 0. The three forms: corner (`x`, `y`, `corner`), square (`x`, `y`, `size`, `corner` =
+   its border), centre only. Any other form is None. `padding` is top, right, bottom, left; `padding` first, then `top_padding` and so on over it. `size` is `size`, else
+   `width`/`height`, else `minimal_width`/`minimal_height`, else 0.
 3. `icons`: every prototype with `stack_size`, from `icons` or `icon` (never `pictures`, unlike `ItemGraphics`), each entry with its
-   `icon_size` (64 when absent), `tint`, `scale` and `shift` as the prototype docs define them (`IconData`), so that the whole icon is 32 pixels at scale 1.
+   `icon_size` (64 when absent), `tint`, `scale` and `shift` as the prototype docs define them (`IconData`), so that the whole icon is 32 pixels at scale 1:
+   `layer.scale = entry.scale`, else `32 / icon_size`; `layer.shift = entry.shift / 32`; drawn pixels are the size in tiles times 32 times the interface scale.
 4. Font files: `font_file(install, from) -> Result<PathBuf>` through `font_from_info`, as `death_fonts` does; `death_fonts` uses it.
 5. Tests with small made-up dumps: parent chain, loop, both kinds of piece, icon tints and shifts, the defaults.
 
@@ -91,31 +100,48 @@ impl Renderer {
 }
 ```
 
-1. Its own atlas (display values, linear filter, 2048 pages, the sprite pass's packer reused, not copied); `Rgba8Unorm`, so colours aren't
+1. Its own atlas (display values, linear filter, 2048 pages, the sprite pass's `Page` and `place` made `pub(crate)` with the page size as an argument: 4096 there, 2048 here; the same 1 pixel extruded edge); `Rgba8Unorm`, so colours aren't
    changed on the way. `set_ui` keeps the quads until the next call; an empty list draws nothing.
 2. A picture is added once and kept; when a page is full, a new one; None at the device's limit.
 3. Tests: shader validation without a GPU, and the ignored GPU tests as the overlay has: a quad's pixels exact, order, alpha, day and night alike.
 
-## QB3: the quickbar (`app`, `protocol`)
+## QB3a: drawing the bar (`protocol`, `world`, `app`)
 
-1. `protocol`: `ServerMsg::Quickbar` gets `pages: Vec<u32>` (from `pg`, else `[p]`); `Command::QuickbarSet { slot: u32, item: String }` (`qb_set`) and
-   `Command::QuickbarPage { row: u32, page: u32 }` (`qb_page` with `r`). `World::quickbar_pages`; `quickbar_page` stays the first row's.
-2. `app/src/ui.rs`: the drawing helper. It owns the pictures it has added and turns calls into `UiQuad`s: a `Look` over a rectangle (shadow,
-   then base, then glow; nine parts, corners unscaled), an icon, and one line of text (left, centre or right; with the border as a dark outline).
-   Letters are rasterised with `ab_glyph` at their final pixel size and added one by one. Positions are whole pixels.
-3. `app/src/quickbar.rs`: a pure part, tested without a GPU: `Layout::new(window, scale, rows)` with `hit(point) -> Option<Hit>` (`Hit::Slot(1..=100)`,
-   `Hit::Page(row)`, `Hit::Bar`), and `click(...)` giving the table above as a list of actions (take item, empty the hand, set slot, clear slot).
-   The scale is the window's scale factor.
-4. `Hand` gets `from_slot: Option<u32>`: the quickbar slot its item was taken from (a click or a number key); None after the pipette or anything else.
-5. Input: a press over the bar goes to the bar and nowhere else (no building, mining, shooting, throwing, map drag); its release is
-   swallowed too. A hold begun in the world goes on. While the mouse is over the bar, nothing in the world is hovered or previewed.
-   Q over a filled slot takes the item. X swaps as measured: with rows showing pages a, b, c it sends b, c, a.
-6. The item in the hand is drawn beside the mouse with its count while the mouse is over the bar. In the world the present preview stays.
-7. Drawn only while following one's own character or in the map view: not with `--spectate`, not offscreen, not while dead.
-8. The input script gets `{"cursor": ["quickbar", N]}`: the mouse over slot N of the first row. It is a press like any other from there.
-9. Auto cases: take with a click and build; click again empties the hand; set an empty slot (the item moves); middle click clears; a click on the bar builds and mines nothing
-   beneath it; X changes the page. Expect gets `quickbar: {"N": "item or empty"}`, from the game's own slots.
-10. The death screen stays as it is in this piece; it moves onto `ui.rs` with the next one.
+1. `protocol`: `ServerMsg::Quickbar` gets `pages: Vec<u32>` (from `pg`, else `[p]`). `World::quickbar_pages`; `quickbar_page` stays the first row's.
+2. `app/src/ui.rs`: the drawing helper. It owns the pictures it has added and turns calls into `UiQuad`s: a `Look` over a rectangle (shadow, base, glow),
+   an icon, one line of text (left, centre or right; with the border as a one pixel dark outline). Each of the nine parts is its own
+   `add_ui_picture` (so a stretched part never blends with its neighbour). A corner on screen is `corner * scale * interface scale` pixels (`scale` is 0.5
+   for most). Letters are rasterised with `ab_glyph` at their final pixel size and added one by one. Positions are whole pixels.
+3. `app/src/quickbar.rs`, pure and tested without a GPU: `Layout::new(window: (u32, u32), scale: f64, rows: u32)`, its rectangles, and
+   `hit(point) -> Option<Hit>` with `Hit::Slot { row: u32, col: u32 }` (0 and 1 based), `Hit::Page { row: u32 }`, `Hit::Bar`;
+   `slot_index(pages, row, col) -> usize` is `(pages[row] - 1) * 10 + col`. The scale is the window's scale factor.
+4. The bar is drawn from the world's quickbar, pages and slots, with hover, hand and counts as above; the item in the hand beside the mouse only
+   while the mouse is over the bar. Only while following one's own character or in the map view: not with `--spectate`, not offscreen, not dead.
+   The death screen stays as it is.
 
-Checks for each: fmt, clippy, all tests; QB3 also `auto.py --self-test` and `build --release`. No Factorio run by the coders. After QB3 a picture of
+## QB3b: clicks (`protocol`, `app`)
+
+1. `Command::QuickbarSet { slot: u32, item: String }`, sent as `{"t":"qb_set","i":slot,"item":item}` (`""` clears), and `Command::QuickbarPage { row: u32, page: u32 }`,
+   `{"t":"qb_page","r":row,"p":page}` (row from 1).
+2. `quickbar.rs`: `click(button, hit_item, ...)` gives the table above as a list of actions (take item, empty the hand, set slot, clear slot), tested row by row.
+3. `Hand` gets `from_slot: Option<u32>` (1 to 100): set by a click or a number key, None by `clear`, the pipette and everything else.
+4. Input: in `App::input` after the dead check and before movement and mining. Over the bar, mouse buttons and wheel notches go to the bar
+   and nowhere else (the wheel does nothing there); which buttons it took is remembered, their releases are swallowed, and the memory is cleared when
+   the window loses focus. `window_event` sets `dragging` before `input`: it asks the bar too. Keys act as before, except the pipette key over a filled slot.
+   All of it works in the map view too.
+5. While the mouse is over the bar nothing in the world is hovered or previewed, and `redraw` skips held building, mining, dropping, throwing, fast transfer, pasting and
+   repairing without ending them: they go on when the mouse leaves the bar with the button still down.
+6. `Control` for `rotate-active-quick-bars` (default X): with the shown rows' pages a, b, c it sends b, c, a.
+7. A bar click logs `hand_line` and calls `forget_hand_left` as `hand_keys` does.
+
+## QB3c: script, harness, cases (`app/src/input_script.rs`, `tools/capture`)
+
+1. Steps `{"quickbar": N}` (1 to 10: the mouse over slot N of the top row; another number is an error; sets `cursor` and `cursor_inside` at once and clears
+   `script_mouse`) and `{"click": "left" | "right" | "middle"}` (press, and release on the next frame, as `tap`).
+2. `control.lua`: a setup with `quickbar` first clears all 100 slots and puts rows 1 and 2 on pages 1 and 2. The state reply gains `quickbar`
+   (`{"N": item}`, filled slots of 1 to 100) and `quickbar_pages` (rows 1 and 2). `auto.py`: both in `expect`; for `quickbar` a named slot with `""` must be empty.
+3. Cases: take with a click and build; click again empties the hand and nothing is built; an item moved to an empty slot; middle click clears; a click on the bar builds and mines nothing
+   beneath it; X swaps the pages. Titles and play text in the other cases' style, marked as needing a play test.
+
+Checks for each: fmt, clippy, all tests; QB3b and QB3c also `build --release`, QB3c `auto.py --self-test`. No Factorio run by the coders. After QB3a a picture of
 our bar beside the game's, at the same size, goes to the user.
