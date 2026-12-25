@@ -241,6 +241,68 @@ pub enum Command {
         row: u32,
         page: u32,
     },
+    /// Move `n` of the stack in `from`'s slot `fi` (1-based) into `to`'s slot `ti` (1-based): `n` 0 moves the whole
+    /// stack (`move`, no `n` sent then).
+    Move {
+        from: Role,
+        fi: u32,
+        to: Role,
+        ti: u32,
+        n: u32,
+    },
+    /// Factorio's Shift or Ctrl click on slot `fi` (1-based) of `from` (`xfer`): see `TransferKind`.
+    Transfer {
+        from: Role,
+        fi: u32,
+        kind: TransferKind,
+    },
+    /// Set the main inventory slot `slot`'s filter (1-based) to `item`; "" clears it (`inv_filter`).
+    InventoryFilter {
+        slot: u32,
+        item: String,
+    },
+}
+
+/// A character inventory the window shows: the main inventory, or the trash slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Main,
+    Trash,
+}
+
+impl Role {
+    /// The role's name in the protocol (`from`, `to`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Main => "main",
+            Role::Trash => "trash",
+        }
+    }
+}
+
+/// What a Shift or Ctrl click on a slot does (`xfer`'s `k`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferKind {
+    /// Shift + left: the whole stack.
+    Stack,
+    /// Shift + right: the smaller half, at least 1.
+    Half,
+    /// Ctrl + left: every stack of that item.
+    All,
+    /// Ctrl + right: the smaller half of each of its stacks.
+    AllHalf,
+}
+
+impl TransferKind {
+    /// The kind's name in the protocol (`k`).
+    pub fn name(self) -> &'static str {
+        match self {
+            TransferKind::Stack => "stack",
+            TransferKind::Half => "half",
+            TransferKind::All => "all",
+            TransferKind::AllHalf => "allhalf",
+        }
+    }
 }
 
 /// What a `shoot` command aims at.
@@ -459,7 +521,10 @@ impl Session {
             | Command::Gun { .. }
             | Command::Respawn
             | Command::QuickbarSet { .. }
-            | Command::QuickbarPage { .. }) => command_json(&c),
+            | Command::QuickbarPage { .. }
+            | Command::Move { .. }
+            | Command::Transfer { .. }
+            | Command::InventoryFilter { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -705,6 +770,15 @@ fn command_json(c: &Command) -> Vec<Value> {
         Command::Respawn => json!({"t": "respawn"}),
         Command::QuickbarSet { slot, item } => json!({"t": "qb_set", "i": slot, "item": item}),
         Command::QuickbarPage { row, page } => json!({"t": "qb_page", "r": row, "p": page}),
+        Command::Move { from, fi, to, ti, n } => {
+            let mut m = json!({"t": "move", "from": from.name(), "fi": fi, "to": to.name(), "ti": ti});
+            if *n > 0 {
+                m["n"] = json!(n);
+            }
+            m
+        }
+        Command::Transfer { from, fi, kind } => json!({"t": "xfer", "from": from.name(), "fi": fi, "k": kind.name()}),
+        Command::InventoryFilter { slot, item } => json!({"t": "inv_filter", "i": slot, "item": item}),
         _ => return Vec::new(),
     };
     vec![m]
@@ -1096,5 +1170,25 @@ mod tests {
         let clear = Command::QuickbarSet { slot: 1, item: String::new() };
         assert_eq!(command_json(&clear), [json!({"t": "qb_set", "i": 1, "item": ""})]);
         assert_eq!(command_json(&Command::QuickbarPage { row: 2, page: 7 }), [json!({"t": "qb_page", "r": 2, "p": 7})]);
+    }
+
+    #[test]
+    fn the_inventory_commands_say_their_roles_slots_and_kinds() {
+        let whole = Command::Move { from: Role::Main, fi: 4, to: Role::Trash, ti: 1, n: 0 };
+        assert_eq!(command_json(&whole), [json!({"t": "move", "from": "main", "fi": 4, "to": "trash", "ti": 1})]);
+        let one = Command::Move { from: Role::Trash, fi: 2, to: Role::Main, ti: 9, n: 1 };
+        assert_eq!(command_json(&one), [json!({"t": "move", "from": "trash", "fi": 2, "to": "main", "ti": 9, "n": 1})]);
+        let shift = Command::Transfer { from: Role::Main, fi: 1, kind: TransferKind::Stack };
+        assert_eq!(command_json(&shift), [json!({"t": "xfer", "from": "main", "fi": 1, "k": "stack"})]);
+        for (kind, name) in
+            [(TransferKind::Half, "half"), (TransferKind::All, "all"), (TransferKind::AllHalf, "allhalf")]
+        {
+            let c = Command::Transfer { from: Role::Main, fi: 3, kind };
+            assert_eq!(command_json(&c), [json!({"t": "xfer", "from": "main", "fi": 3, "k": name})]);
+        }
+        let set = Command::InventoryFilter { slot: 5, item: "iron-plate".into() };
+        assert_eq!(command_json(&set), [json!({"t": "inv_filter", "i": 5, "item": "iron-plate"})]);
+        let clear = Command::InventoryFilter { slot: 5, item: String::new() };
+        assert_eq!(command_json(&clear), [json!({"t": "inv_filter", "i": 5, "item": ""})]);
     }
 }

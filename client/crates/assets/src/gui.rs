@@ -94,6 +94,10 @@ pub struct GuiDb {
     /// Items' icons (every prototype with a `stack_size` that has `icons` or `icon`), by name. Each layer is
     /// one icon, drawn so that its whole is one tile at scale 1 (32 pixels).
     pub icons: HashMap<String, Vec<Layer>>,
+    /// The `utility-sprites` `default` entries of the form [`sprite_layer`] reads, by name (`hand_black`, `close`...).
+    pub sprites: HashMap<String, Layer>,
+    /// Each item's `stack_size`, by item name.
+    pub stack_sizes: HashMap<String, u32>,
 }
 
 /// The sheet defaults of `gui-style.default`: the file a piece takes when it names none, and the scale
@@ -371,6 +375,36 @@ fn icon_layer(e: &Value) -> Option<Layer> {
     })
 }
 
+/// A utility sprite's layer from its `filename`, its `width` and `height` (or a square `size`), its `x` and `y` (0
+/// when absent), `scale` (1 when absent) and `tint`. None for any other form. Drawn at its own size: `w * scale`
+/// pixels at interface scale 1.
+fn sprite_layer(e: &Value) -> Option<Layer> {
+    let file = e.get("filename")?.as_str()?;
+    let (w, h) = match (num(e, "width"), num(e, "height")) {
+        (Some(w), Some(h)) => (w, h),
+        _ => (num(e, "size")?, num(e, "size")?),
+    };
+    Some(Layer {
+        rect: SpriteRect {
+            file: file.into(),
+            x: num(e, "x").unwrap_or(0.0).max(0.0) as u32,
+            y: num(e, "y").unwrap_or(0.0).max(0.0) as u32,
+            w: w.max(1.0) as u32,
+            h: h.max(1.0) as u32,
+        },
+        scale: num(e, "scale").unwrap_or(1.0) as f32,
+        shift: [0.0; 2],
+        kind: LayerKind::Normal,
+        tint: e.get("tint").and_then(colour).unwrap_or([1.0; 4]),
+        additive: false,
+        runtime_tint: false,
+        leaves: false,
+        render_layer: None,
+        anim: None,
+        mirrored: false,
+    })
+}
+
 /// The layers of an item's icon: one per `icons` entry, else its `icon`. None when neither gives a layer
 /// (`pictures` are not used).
 fn icon_layers(proto: &Value) -> Option<Vec<Layer>> {
@@ -426,12 +460,18 @@ impl GuiDb {
                 db.fonts.insert(name.clone(), f);
             }
         }
+        for (name, e) in
+            dump.get("utility-sprites").and_then(|u| u.get("default")).and_then(Value::as_object).into_iter().flatten()
+        {
+            if let Some(layer) = sprite_layer(e) {
+                db.sprites.insert(name.clone(), layer);
+            }
+        }
         let mut no_icon = 0;
         for protos in dump.as_object().into_iter().flat_map(|types| types.values()) {
             for (name, proto) in protos.as_object().into_iter().flatten() {
-                if proto.get("stack_size").is_none() {
-                    continue;
-                }
+                let Some(stack) = proto.get("stack_size").and_then(Value::as_u64) else { continue };
+                db.stack_sizes.insert(name.clone(), stack as u32);
                 match icon_layers(proto) {
                     Some(layers) => {
                         db.icons.insert(name.clone(), layers);
@@ -688,7 +728,32 @@ mod tests {
         assert_eq!(db.fonts["default-bold"], FontStyle { from: "default-bold".into(), size: 14.0, border: false });
         assert_eq!(db.icons.len(), 1, "the item with no icon is left out");
         assert!(db.icons.contains_key("iron"));
+        assert_eq!(db.stack_sizes.get("iron"), Some(&100));
+        assert_eq!(db.stack_sizes.get("nothing"), Some(&1), "an item with no icon still has its stack size");
         assert!(GuiDb::from_dump(&Value::Null).buttons.is_empty());
+    }
+
+    #[test]
+    fn a_utility_sprite_is_read_from_its_size_or_width_and_height() {
+        let dump = json!({
+            "utility-sprites": {"default": {
+                "hand_black": {"type": "sprite", "filename": "h.png", "width": 64, "height": 32, "scale": 0.5, "x": 4},
+                "empty_trash_slot": {"type": "sprite", "filename": "t.png", "size": 64},
+                "tinted": {"filename": "c.png", "size": 16, "tint": [255, 0, 0, 255]},
+                "no_size": {"filename": "n.png"},
+                "half_size": {"filename": "n.png", "width": 16},
+                "no_file": {"size": 16}
+            }}
+        });
+        let db = GuiDb::from_dump(&dump);
+        assert_eq!(db.sprites.len(), 3, "the three of a readable form");
+        let hand = &db.sprites["hand_black"];
+        assert_eq!((hand.rect.w, hand.rect.h, hand.rect.x, hand.rect.y), (64, 32, 4, 0));
+        assert_eq!(hand.scale, 0.5);
+        let trash = &db.sprites["empty_trash_slot"];
+        assert_eq!((trash.rect.w, trash.rect.h, trash.scale), (64, 64, 1.0), "a square size, scale 1 when absent");
+        assert_eq!(db.sprites["tinted"].tint, [1.0, 0.0, 0.0, 1.0]);
+        assert!(GuiDb::from_dump(&Value::Null).sprites.is_empty());
     }
 
     /// The real dump's quickbar styles, icons and leftovers. Reads the dump named by the environment variable
@@ -716,6 +781,15 @@ mod tests {
         assert_eq!(db.buttons.len(), typed("button_style"));
         assert_eq!(db.frames.len(), typed("frame_style"));
         assert_eq!(db.icons.len(), stack_items);
+        // The inventory window's pictures, buttons and frame, and an item's stack size.
+        for name in ["hand_black", "empty_trash_slot", "close"] {
+            assert!(db.sprites.contains_key(name), "sprite {name}");
+        }
+        for name in ["inventory_slot", "filter_inventory_slot", "close_button"] {
+            assert!(db.buttons.contains_key(name), "button {name}");
+        }
+        assert!(db.frames.contains_key("inside_shallow_frame"));
+        assert_eq!(db.stack_sizes.get("iron-plate"), Some(&100));
 
         // slot_button: a square of 80 pixels with edges of 4, 40 pixels on screen.
         let slot = &db.buttons["slot_button"];
