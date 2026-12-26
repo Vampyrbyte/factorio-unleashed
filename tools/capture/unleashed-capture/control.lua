@@ -2093,7 +2093,8 @@ end
 -- "quickbar" key, even [], first clears all 100 quickbar slots and puts rows 1 and 2 on pages 1 and 2.
 -- "clear" (a number R) clears the square of R tiles either side of the tile (X,Y) to grass, and "place"
 -- builds each entity at (X+DX, Y+DY), facing D (defines.direction: 0 north, 4 east, 8 south, 12 west,
--- default 0); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead; M true
+-- default 0); "insert" ([[NAME, COUNT], ...]) puts those items into the entity once it is built (a chest's
+-- contents); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead; M true
 -- orders the entity's deconstruction (its red cross, as the player's own mark), not for a ghost.
 -- A, a number, sets the amount of a resource such as iron-ore ("amount":A in an entry), and "way" the piece of a
 -- cliff ("west-to-east"), whose spot must be on the cliffs' grid of 4 tiles. "blast_after":N throws a cliff explosive at

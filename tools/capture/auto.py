@@ -323,7 +323,7 @@ def run_case(args, case, folder):
     capture.move_player(args)
     setup = case.get("setup")
     if setup:
-        reply = capture.request(args, dict(setup, t="setup", x=x, y=y), ("setup_done", "shot_error"))
+        reply = capture.request(args, setup_request(setup, x, y), ("setup_done", "shot_error"))
         if reply["t"] == "shot_error":
             return outcome([f"error: setup failed: {reply.get('error')}"])
         # A scene that isn't as the case says proves nothing.
@@ -406,8 +406,20 @@ def main():
     sys.exit(1 if failed else 0)
 
 
+def setup_request(setup, x, y):
+    """The `setup` request for a case's `setup` at (x, y). Its entries, such as a `place` entry's `insert`, go to the
+    bridge as the case gives them."""
+    return dict(setup, t="setup", x=x, y=y)
+
+
 def self_test():
     """Plain asserts on judge() with small hand-made replies."""
+
+    # A case's place entry with insert reaches the bridge's setup request unchanged, so a chest is filled.
+    place = {"name": "iron-chest", "dx": 1, "dy": 0, "insert": [["iron-plate", 20]]}
+    request = setup_request({"clear": 4, "place": [place]}, 10.0, -3.0)
+    assert request == {"clear": 4, "place": [place], "t": "setup", "x": 10.0, "y": -3.0}, request
+    assert request["place"][0]["insert"] == [["iron-plate", 20]]
 
     def ent(name, dx, dy, dir=0, ghost=False, **extra):
         return dict(name=name, type="entity", ghost=ghost, dx=dx, dy=dy, dir=dir, **extra)
