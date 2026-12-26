@@ -2062,6 +2062,30 @@ local function keep_health()
   end
 end
 
+-- Cancels everything in the character's crafting queue, from its last entry, as a player's cancel does: the
+-- ingredients go back to the character (and the prerequisites with them). Errors are left out (pcall).
+local function cancel_crafting(character)
+  local ok, queue = pcall(function() return character.crafting_queue end)
+  if not ok or not queue then return end
+  for i = #queue, 1, -1 do
+    pcall(character.cancel_crafting, { index = i, count = queue[i].count })
+  end
+end
+
+-- The character's crafting queue as [[NAME, COUNT, PREREQUISITE], ...] in the queue's order (the entry being made
+-- first). Empty when there is none.
+local function queue_state(character)
+  local out = {}
+  local ok, queue = pcall(function() return character and character.crafting_queue end)
+  if ok and queue then
+    for _, entry in ipairs(queue) do
+      local recipe = type(entry.recipe) == "table" and entry.recipe.name or entry.recipe
+      out[#out + 1] = { tostring(recipe), entry.count, entry.prerequisite and true or false }
+    end
+  end
+  return out
+end
+
 -- {"t":"setup","research":true,"items":[[name, count], ...],"quickbar":[name or "", ...],
 --  "clear":R,"place":[{"name":N,"dx":DX,"dy":DY,"dir":D,"type":T,"ghost":G}, ...],"x":X,"y":Y}: gets player 1
 -- ready for a play case: every technology researched, the items in its character's main inventory, and
@@ -2086,7 +2110,9 @@ end
 -- recipe). One that can't be set is added to `missing` as "recipe NAME".
 -- Each item named in `items` is first taken out of the main inventory altogether, so the count it ends with is the
 -- setup's own, not what an earlier case left there. A setup with `items` also empties the character's trash and
--- clears the filters of its main inventory's slots.
+-- clears the filters of its main inventory's slots. It also cancels the character's crafting queue (cancel_crafting).
+-- Every setup sets the character's crafting speed modifier to its "craft_speed" (a number; 0 when none), so -0.99
+-- keeps the crafts from finishing while the case runs.
 -- It also calms the enemies within 200 tiles of the spot (calm_enemies), so no attack disturbs the case.
 -- A `place` entity may have "force": "enemy", built for the enemy force instead of the player's.
 -- "guns": [[GUN, AMMO, COUNT], ...] sets the character's guns (see set_guns). "fight": true turns the cease-fires
@@ -2127,6 +2153,11 @@ local function play_setup(msg)
   calm_enemies(player.surface, cx, cy)
   if msg.fight then fight_enemies() end
   place_entities(player.surface, cx, cy, msg.place, missing)
+  -- Every setup crafts at the game's speed unless it says otherwise (craft_speed; a case sets -0.99 to keep crafts
+  -- from finishing while it runs). A setup with items first cancels the character's crafting queue, so that the
+  -- ingredients come back before the items are counted.
+  pcall(function() player.character.character_crafting_speed_modifier = tonumber(msg.craft_speed) or 0 end)
+  if msg.items ~= nil then cancel_crafting(player.character) end
   for _, it in ipairs(msg.items or {}) do
     local name = tostring(it[1])
     local had = inventory.get_item_count(name)
@@ -2230,6 +2261,7 @@ end
 -- "quickbar_pages" is the pages of rows 1 and 2 (a list). Both are read from the game, as the player has them.
 -- "trash" is {NAME: COUNT} for the character's trash slots; "slots" is {"N": [NAME, COUNT]} for each filled slot N of
 -- the main inventory; "filters" is {"N": NAME} for each main slot with a filter. All are read from the game.
+-- "queue" is the character's crafting queue as [[NAME, COUNT, PREREQUISITE], ...] (see queue_state).
 local function quickbar_state(player)
   local items = {}
   for i = 1, 100 do
@@ -2353,7 +2385,7 @@ local function state(msg)
   return {
     t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
     character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages, trash = trash, slots = slots,
-    filters = filters,
+    filters = filters, queue = queue_state(character),
     -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.
     stands = character and { dx = round256(character.position.x - cx), dy = round256(character.position.y - cy) } or nil,
   }

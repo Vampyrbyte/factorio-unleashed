@@ -245,6 +245,14 @@ def judge(case, before, after, log_text):
         if got != want:
             reasons.append(f"filter {slot}: {got!r}, expected {want!r}")
 
+    # The character's crafting queue after the script: the whole list, in order, as [NAME, COUNT, PREREQUISITE]
+    # (the entry being made first). An empty queue arrives as [] or {}.
+    if "queue" in expect:
+        got = [list(entry) for entry in (after.get("queue") or [])]
+        want = [list(entry) for entry in expect["queue"]]
+        if got != want:
+            reasons.append(f"queue: {got}, expected {want}")
+
     # The character's selected gun by name after the script ("" when there is none).
     if "gun" in expect:
         got = after.get("gun") or ""
@@ -596,6 +604,18 @@ def self_test():
     assert judge(filters_want, reply(), wrong_filter, started) == ["filter 4: 'wood', expected None"]
     assert judge(filters_want, reply(), dict(reply(), filters=[]), started) == [
         "filter 3: None, expected 'burner-mining-drill'"]
+    # The crafting queue is the whole list, in order: name, count and prerequisite each count; empty is [] or {}.
+    queue_want = {"expect": {"queue": [["iron-gear-wheel", 1, True], ["transport-belt", 1, False]]}}
+    queue_got = [["iron-gear-wheel", 1, True], ["transport-belt", 1, False]]
+    assert judge(queue_want, reply(), dict(reply(), queue=queue_got), started) == []
+    assert judge(queue_want, reply(), dict(reply(), queue=[["iron-gear-wheel", 2, True], ["transport-belt", 1, False]]),
+                 started) == ["queue: [['iron-gear-wheel', 2, True], ['transport-belt', 1, False]], "
+                              "expected [['iron-gear-wheel', 1, True], ['transport-belt', 1, False]]"]
+    swapped = [["transport-belt", 1, False], ["iron-gear-wheel", 1, True]]
+    assert judge(queue_want, reply(), dict(reply(), queue=swapped), started) != [], "the order counts"
+    assert judge({"expect": {"queue": []}}, reply(), dict(reply(), queue=[]), started) == []
+    assert judge({"expect": {"queue": []}}, reply(), dict(reply(), queue={}), started) == []
+    assert judge({"expect": {"queue": []}}, reply(), dict(reply(), queue=queue_got), started) != []
     # A screenshot step is the client's own: it passes through unchanged, with its file name.
     assert in_tiles({"shot": "after.png"}, 3, -4) == {"shot": "after.png"}
     assert in_tiles({"mouse": [1, 2]}, 3, -4) == {"mouse": [4.5, -1.5]}
