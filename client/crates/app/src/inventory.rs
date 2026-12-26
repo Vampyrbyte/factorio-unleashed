@@ -825,6 +825,12 @@ pub struct SlotsView<'a> {
     pub trash: &'a [Slot],
     pub filters: &'a [(u32, String)],
     pub stack_sizes: &'a HashMap<String, u32>,
+    /// The open chest's slots (empty when none is open), and its unit (None when none is open): every move and
+    /// transfer of a chest window names the unit.
+    pub chest: &'a [Slot],
+    pub unit: Option<u64>,
+    /// The chest's limit (its bar): the chest's slots after it are over the limit. None: no limit.
+    pub bar: Option<u32>,
 }
 
 /// What the hand is after a click.
@@ -858,6 +864,10 @@ struct Facts<'a> {
     own: bool,
     in_slot: u32,
     sizes: &'a HashMap<String, u32>,
+    /// The unit of the open chest, named by every move and transfer (None: no chest is open).
+    unit: Option<u64>,
+    /// Whether the slot is a chest's slot over its limit: a click may only put the hand's stack into an empty one.
+    over: bool,
 }
 
 /// The items a slot holding `c` of `item` can take more of, by the item's stack size (0 when it is not known).
@@ -881,7 +891,7 @@ fn rest(s: HandStack, item: &str, left: u32) -> HandAfter {
 
 /// The `move` of `n` of the stack `s` into the slot clicked (`n` 0: the whole stack).
 fn move_to(s: HandStack, f: &Facts, n: u32) -> Command {
-    Command::Move { from: s.role, fi: s.slot, to: f.role, ti: f.slot, n, unit: None }
+    Command::Move { from: s.role, fi: s.slot, to: f.role, ti: f.slot, n, unit: f.unit }
 }
 
 /// A click that sends nothing.
@@ -907,8 +917,10 @@ fn left(f: &Facts) -> Option<Click> {
     let whole = s.n >= f.in_slot;
     match f.here {
         None if blocked(f, held) => None,
-        // An empty slot gets the stack; the whole stack goes as 0.
+        // An empty slot gets the stack; the whole stack goes as 0. Over a chest's limit too: the stack goes there.
         None => sends(move_to(s, f, if whole { 0 } else { s.n }), HandAfter::Empty),
+        // Over a chest's limit nothing merges into or swaps with a slot's stack (taking one is still a take).
+        Some((item, _)) if f.over && (item == held || whole) => None,
         // The same item merges as much as fits; what doesn't stays in the hand.
         Some((item, c)) if item == held => {
             let room = room(f.sizes, held, c);
@@ -947,9 +959,9 @@ fn right(f: &Facts) -> Option<Click> {
         return only(rest(s, held, s.n.saturating_sub(1)));
     }
     match f.here {
-        None if blocked(f, held) => None,
+        None if blocked(f, held) || f.over => None,
         None => sends(move_to(s, f, 1), rest(s, held, s.n.saturating_sub(1))),
-        Some((item, c)) if item == held && !blocked(f, held) && room(f.sizes, held, c) > 0 => {
+        Some((item, c)) if item == held && !blocked(f, held) && !f.over && room(f.sizes, held, c) > 0 => {
             sends(move_to(s, f, 1), rest(s, held, s.n.saturating_sub(1)))
         }
         _ => None,
@@ -980,11 +992,17 @@ fn with_key(button: Button, with: Modifiers, f: &Facts) -> Option<Click> {
         (Modifiers::Ctrl, Button::Right) => TransferKind::AllHalf,
         _ => return None,
     };
-    let (item, _) = f.here?;
-    if f.own || (with == Modifiers::Ctrl && f.held == Some(item)) {
+    if f.own {
         return None;
     }
-    sends(Command::Transfer { from: f.role, fi: f.slot, kind, unit: None }, HandAfter::Same)
+    match f.here {
+        Some((item, _)) if with == Modifiers::Ctrl && f.held == Some(item) => return None,
+        Some(_) => {}
+        // Ctrl on an empty slot moves everything (or the smaller halves) to the other side, while a chest is open.
+        None if with == Modifiers::Ctrl && f.unit.is_some() => {}
+        None => return None,
+    }
+    sends(Command::Transfer { from: f.role, fi: f.slot, kind, unit: f.unit }, HandAfter::Same)
 }
 
 /// How many items the slot `slot` (1-based) of `slots` holds (0 when it is empty or there is no such slot).
@@ -996,25 +1014,14 @@ fn count_in(slots: &[Slot], slot: u32) -> u32 {
 /// table of the brief, row by row. None: nothing happens (the click is still the window's).
 pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view: &SlotsView) -> Option<Click> {
     let (role, slot) = at;
-    let cells: &[Slot] = match role {
+    let slots = |role: Role| match role {
         Role::Main => view.main,
         Role::Trash => view.trash,
-        // No chest is open yet (CH3 gives its slots): a click on one does nothing.
-        Role::Chest => &[],
+        Role::Chest => view.chest,
     };
-    let cell = cells.get((slot as usize).checked_sub(1)?)?;
+    let cell = slots(role).get((slot as usize).checked_sub(1)?)?;
     let stack = hand.shown_stack(view.main);
-    let in_slot = match stack {
-        Some(s) => count_in(
-            match s.role {
-                Role::Main => view.main,
-                Role::Trash => view.trash,
-                Role::Chest => &[],
-            },
-            s.slot,
-        ),
-        None => 0,
-    };
+    let in_slot = stack.map_or(0, |s| count_in(slots(s.role), s.slot));
     let f = Facts {
         role,
         slot,
@@ -1028,6 +1035,8 @@ pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view
         own: stack.is_some_and(|s| s.role == role && s.slot == slot),
         in_slot,
         sizes: view.stack_sizes,
+        unit: view.unit,
+        over: role == Role::Chest && view.bar.is_some_and(|bar| slot > bar),
     };
     match with {
         Modifiers::None => match button {
@@ -1037,6 +1046,18 @@ pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view
             Button::Other => None,
         },
         key => with_key(button, key, &f),
+    }
+}
+
+/// Which parts a click's command takes: (the character's slots, the open chest's). A move from or to the chest takes
+/// both, and a chest window's transfer names its chest, so it takes both too. Other commands take the character's.
+pub fn touches(command: &Command) -> (bool, bool) {
+    match command {
+        Command::Move { from, to, .. } => {
+            (*from != Role::Chest || *to != Role::Chest, *from == Role::Chest || *to == Role::Chest)
+        }
+        Command::Transfer { unit, .. } => (true, unit.is_some()),
+        _ => (true, false),
     }
 }
 
@@ -1252,7 +1273,7 @@ mod tests {
     ) -> Option<(String, HandAfter)> {
         let filters = [(3, "stone".to_string())];
         let sizes = sizes();
-        let view = SlotsView { main, trash, filters: &filters, stack_sizes: &sizes };
+        let view = SlotsView { main, trash, filters: &filters, stack_sizes: &sizes, chest: &[], unit: None, bar: None };
         click(button, with, hand, at, &view).map(|c| (c.send.map_or(String::new(), |s| format!("{s:?}")), c.after))
     }
 
@@ -1262,6 +1283,110 @@ mod tests {
 
     fn holds(item: &str, slot: u32, n: u32) -> HandAfter {
         HandAfter::Holds { item: item.into(), stack: HandStack::new(Role::Main, slot, n) }
+    }
+
+    /// A click in a chest window with the chest open as unit 7 and its limit `bar`: the send as text and the hand after.
+    fn chest_run(
+        button: Button,
+        with: Modifiers,
+        hand: &Hand,
+        at: (Role, u32),
+        main: &[Slot],
+        chest: &[Slot],
+        bar: Option<u32>,
+    ) -> Option<(String, HandAfter)> {
+        let sizes = sizes();
+        let view = SlotsView { main, trash: &[], filters: &[], stack_sizes: &sizes, chest, unit: Some(7), bar };
+        click(button, with, hand, at, &view).map(|c| (c.send.map_or(String::new(), |s| format!("{s:?}")), c.after))
+    }
+
+    #[test]
+    fn a_chest_window_names_its_unit_in_every_move_and_transfer() {
+        let main = [item("iron-plate", 30), None];
+        let chest = [item("iron-plate", 50), None];
+        let empty = Hand::default();
+        // Shift + left on a main slot sends the stack to the chest, as a transfer that names the chest.
+        let shift = chest_run(Button::Left, Modifiers::Shift, &empty, (Role::Main, 1), &main, &chest, None);
+        assert_eq!(shift, Some(("Transfer { from: Main, fi: 1, kind: Stack, unit: Some(7) }".into(), HandAfter::Same)));
+        // Ctrl + left on an empty chest slot takes everything out of the chest, and a right press the smaller halves.
+        let ctrl = chest_run(Button::Left, Modifiers::Ctrl, &empty, (Role::Chest, 2), &main, &chest, None);
+        assert_eq!(ctrl, Some(("Transfer { from: Chest, fi: 2, kind: All, unit: Some(7) }".into(), HandAfter::Same)));
+        let ctrl_right = chest_run(Button::Right, Modifiers::Ctrl, &empty, (Role::Main, 2), &main, &chest, None);
+        assert_eq!(
+            ctrl_right,
+            Some(("Transfer { from: Main, fi: 2, kind: AllHalf, unit: Some(7) }".into(), HandAfter::Same))
+        );
+        // Without a chest open, Ctrl on an empty slot does nothing, as before.
+        assert_eq!(run(Button::Left, Modifiers::Ctrl, &empty, (Role::Main, 2), &main, &[]), None);
+    }
+
+    #[test]
+    fn a_chest_stack_goes_home_to_an_empty_main_slot_with_its_unit() {
+        let main = [None, item("iron-plate", 3)];
+        let chest = [item("iron-plate", 50), None];
+        let hand = Hand {
+            item: Some("iron-plate".into()),
+            stack: Some(HandStack::new(Role::Chest, 1, 50)),
+            ..Hand::default()
+        };
+        // The whole stack from the chest to the empty main slot 1 is a move of 0; the hand is then empty.
+        let (send, after) =
+            chest_run(Button::Left, Modifiers::None, &hand, (Role::Main, 1), &main, &chest, None).unwrap();
+        assert_eq!(send, "Move { from: Chest, fi: 1, to: Main, ti: 1, n: 0, unit: Some(7) }");
+        assert_eq!(after, HandAfter::Empty);
+        // A part of it (20 of the 50) moves as 20, which is all the hand holds: the hand is then empty.
+        let part = Hand { stack: Some(HandStack::new(Role::Chest, 1, 20)), ..hand.clone() };
+        let (send, after) =
+            chest_run(Button::Left, Modifiers::None, &part, (Role::Main, 1), &main, &chest, None).unwrap();
+        assert_eq!(send, "Move { from: Chest, fi: 1, to: Main, ti: 1, n: 20, unit: Some(7) }");
+        assert_eq!(after, HandAfter::Empty);
+    }
+
+    #[test]
+    fn over_the_chest_limit_only_an_empty_slot_takes_the_hands_stack_with_a_left_press() {
+        let main = [item("iron-plate", 30), None];
+        let chest = [None, None, item("iron-plate", 9)];
+        let hand = hand_from("iron-plate", 1, 30);
+        // Slot 3 is over a limit of 2: a left press on the empty one 3 is refused, the stack goes to the empty slot 3
+        // only with a left press; the filled one takes no merge and no swap.
+        let empty_over = chest_run(Button::Left, Modifiers::None, &hand, (Role::Chest, 2), &main, &chest, Some(1));
+        assert_eq!(
+            empty_over.map(|(send, _)| send).as_deref(),
+            Some("Move { from: Main, fi: 1, to: Chest, ti: 2, n: 0, unit: Some(7) }")
+        );
+        let filled_over = chest_run(Button::Left, Modifiers::None, &hand, (Role::Chest, 3), &main, &chest, Some(1));
+        assert_eq!(filled_over, None, "a merge over the limit is refused");
+        let right_over = chest_run(Button::Right, Modifiers::None, &hand, (Role::Chest, 2), &main, &chest, Some(1));
+        assert_eq!(right_over, None, "a right press puts nothing over the limit");
+        // Within the limit, the same placement is the table's.
+        let within = chest_run(Button::Right, Modifiers::None, &hand, (Role::Chest, 1), &main, &chest, Some(1));
+        assert_eq!(
+            within.map(|(send, _)| send).as_deref(),
+            Some("Move { from: Main, fi: 1, to: Chest, ti: 1, n: 1, unit: Some(7) }")
+        );
+        // Taking from an over-limit slot is still a take.
+        let take = chest_run(Button::Left, Modifiers::None, &Hand::default(), (Role::Chest, 3), &main, &chest, Some(1));
+        assert_eq!(take, Some((String::new(), holds_chest("iron-plate", 3, 9))));
+    }
+
+    fn holds_chest(item: &str, slot: u32, n: u32) -> HandAfter {
+        HandAfter::Holds { item: item.into(), stack: HandStack::new(Role::Chest, slot, n) }
+    }
+
+    #[test]
+    fn a_move_or_transfer_takes_the_character_and_the_chest_when_the_chest_is_in_it() {
+        let moved = |from, to| Command::Move { from, fi: 1, to, ti: 2, n: 0, unit: None };
+        assert_eq!(touches(&moved(Role::Main, Role::Main)), (true, false));
+        assert_eq!(touches(&moved(Role::Chest, Role::Main)), (true, true));
+        assert_eq!(touches(&moved(Role::Main, Role::Chest)), (true, true));
+        assert_eq!(
+            touches(&Command::Transfer { from: Role::Main, fi: 1, kind: TransferKind::All, unit: Some(7) }),
+            (true, true)
+        );
+        assert_eq!(
+            touches(&Command::Transfer { from: Role::Main, fi: 1, kind: TransferKind::All, unit: None }),
+            (true, false)
+        );
     }
 
     #[test]

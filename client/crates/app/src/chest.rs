@@ -57,6 +57,46 @@ pub enum Hit {
     Window,
 }
 
+/// What a press on the limit button, or on a chest slot while aiming, is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarTarget {
+    /// The limit button.
+    Button,
+    /// The chest's slot N (1-based).
+    Slot(u32),
+}
+
+/// What a press does to the limit: nothing, the aim starts or stops, or a `set_bar` goes to the bridge with `n` (the
+/// number of usable slots; the whole chest when the limit is taken away).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarPress {
+    Nothing,
+    /// The aim starts: nothing is sent.
+    Aim,
+    /// The aim ends without a limit: a click elsewhere or on the button while aiming.
+    Stop,
+    /// The limit is set: `set_bar` with `n`, the slots before the clicked one.
+    Set(u32),
+    /// The limit is taken away: `set_bar` with `n` (the chest's slot count, which the caller passes as `slots`).
+    Clear(u32),
+}
+
+/// What a left or right press on `target` does to the limit. `limit` is the limit set (None: no limit), `slots` the
+/// chest's slot count, `aiming` whether the aim is on. A left press on the button takes a set limit away (without
+/// aiming), else starts the aim, or stops it when aiming; a right press on it does nothing. While aiming, a press on a
+/// slot sets the limit there, whichever button, and so ends the aim; else a slot press does nothing.
+pub fn press_bar(limit: Option<u32>, slots: u32, aiming: bool, target: BarTarget, left: bool) -> BarPress {
+    let set = limit.is_some_and(|bar| bar < slots);
+    match target {
+        BarTarget::Button if !left => BarPress::Nothing,
+        BarTarget::Button if set => BarPress::Clear(slots),
+        BarTarget::Button if aiming => BarPress::Stop,
+        BarTarget::Button => BarPress::Aim,
+        BarTarget::Slot(slot) if aiming => BarPress::Set(slot.saturating_sub(1)),
+        BarTarget::Slot(_) => BarPress::Nothing,
+    }
+}
+
 /// The limit button's aiming: the slots from `from` (1-based) to the last are drawn as over the limit. None when not
 /// aiming.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -674,6 +714,23 @@ mod tests {
         assert_eq!(l.hit(centre(l.close())), Some(Hit::Close));
         assert_eq!(l.hit(centre(l.preview())), Some(Hit::Window), "the preview is the window's");
         assert_eq!(l.hit((0.0, 0.0)), None, "outside the window");
+    }
+
+    #[test]
+    fn the_limit_button_aims_sets_and_takes_away() {
+        // No limit: a left press starts the aim, and a second one stops it; a right press does nothing.
+        assert_eq!(press_bar(None, 32, false, BarTarget::Button, true), BarPress::Aim);
+        assert_eq!(press_bar(None, 32, true, BarTarget::Button, true), BarPress::Stop);
+        assert_eq!(press_bar(None, 32, false, BarTarget::Button, false), BarPress::Nothing);
+        // While aiming, a slot press sets the limit before it, either button; without the aim it does nothing.
+        assert_eq!(press_bar(None, 32, true, BarTarget::Slot(21), true), BarPress::Set(20));
+        assert_eq!(press_bar(None, 32, true, BarTarget::Slot(21), false), BarPress::Set(20));
+        assert_eq!(press_bar(None, 32, false, BarTarget::Slot(21), true), BarPress::Nothing);
+        // A limit set: a left press takes it away with the whole chest, a right press does nothing.
+        assert_eq!(press_bar(Some(20), 32, false, BarTarget::Button, true), BarPress::Clear(32));
+        assert_eq!(press_bar(Some(20), 32, false, BarTarget::Button, false), BarPress::Nothing);
+        // A limit as large as the chest is no limit: the button starts the aim.
+        assert_eq!(press_bar(Some(32), 32, false, BarTarget::Button, true), BarPress::Aim);
     }
 
     #[test]

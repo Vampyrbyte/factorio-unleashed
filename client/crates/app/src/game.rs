@@ -31,7 +31,7 @@ use crate::graphics::{
     position_variation, splitter_tiles, stack_offsets,
 };
 use crate::ground::{NearGround, blocking_ids};
-use crate::hand::{Hand, Pipette, Slot, count};
+use crate::hand::{Hand, Pipette, Slot, Slots, count};
 use crate::health_bar;
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
@@ -444,11 +444,11 @@ impl Game {
                     // A window click's hand waits for the slots; they then settle the window's stack.
                     if matches!(env.msg, ServerMsg::Slots { .. }) {
                         let had_item = self.hand.item.is_some();
-                        crate::hand::slots_arrived(
+                        crate::hand::answered(
                             &mut self.hand,
                             &mut self.hand_pending,
-                            &self.world.main_slots,
-                            &self.world.trash_slots,
+                            &slots_of(&self.world),
+                            crate::hand::Answer::Slots,
                             std::time::Instant::now(),
                         );
                         // The window stack's last item went: the hand is empty, and building stops (as a fast
@@ -1217,7 +1217,7 @@ impl Game {
 
     /// Takes the counts of the window stack from the slots as they are now (see `Hand::remember_counts`).
     pub fn hand_counts_taken(&mut self) {
-        self.hand.remember_counts(&self.world.main_slots, &self.world.trash_slots);
+        self.hand.remember_slots(&slots_of(&self.world));
     }
 
     /// Whether the hand emptied since the last call (a fast transfer, or the window's slots used up its last
@@ -2883,6 +2883,16 @@ fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
 
 /// Whether the entity under `t` is something built, or a corpse with items, as far as its type says: not for
 /// what grows or lies on the map, nor for a ghost. A fast transfer drag and a paste pass over those.
+/// The slots a hand stack can be in now: the character's main inventory and trash, and the chest of the world's screen
+/// (none when the screen has no chest).
+pub fn slots_of(world: &World) -> Slots<'_> {
+    Slots {
+        main: &world.main_slots,
+        trash: &world.trash_slots,
+        chest: world.screen.as_ref().and_then(crate::chest::chest_slots).unwrap_or(&[]),
+    }
+}
+
 fn is_building(world: &World, t: &Target) -> bool {
     highlight::find_hovered(world, t).is_some_and(|(e, proto)| {
         // (A dead character's corpse does hold items: its type is `character-corpse`.)

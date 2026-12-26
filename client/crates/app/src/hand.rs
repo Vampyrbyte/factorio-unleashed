@@ -10,6 +10,26 @@ use unleashed_protocol::Role;
 /// A main inventory slot as the world keeps it.
 pub type Slot = Option<(String, u32)>;
 
+/// The slots a hand stack can be in: the character's main inventory and trash, and the open chest (`chest` empty when
+/// no chest window is open).
+#[derive(Debug, Clone, Copy)]
+pub struct Slots<'a> {
+    pub main: &'a [Slot],
+    pub trash: &'a [Slot],
+    pub chest: &'a [Slot],
+}
+
+impl<'a> Slots<'a> {
+    /// The slots of `role`.
+    pub fn get(&self, role: Role) -> &'a [Slot] {
+        match role {
+            Role::Main => self.main,
+            Role::Trash => self.trash,
+            Role::Chest => self.chest,
+        }
+    }
+}
+
 /// The stack the hand took from one slot of the character window: the inventory `role`, its slot (1-based) and how
 /// many of the slot's items it holds.
 #[derive(Debug, Clone, Copy)]
@@ -163,13 +183,13 @@ impl Hand {
     /// wherever the hand's stack is set from the inventory as it is: a click's take, and a client's own move (so that
     /// its falls are not counted as use).
     pub fn remember_counts(&mut self, main: &[Slot], trash: &[Slot]) {
+        self.remember_slots(&Slots { main, trash, chest: &[] });
+    }
+
+    /// As `remember_counts`, with the open chest's slots too.
+    pub fn remember_slots(&mut self, slots: &Slots) {
         let (Some(stack), Some(item)) = (self.stack, self.item.as_deref()) else { return };
-        let own = match stack.role {
-            Role::Main => main,
-            Role::Trash => trash,
-            // No chest is open yet (its slots come with CH3), so there are none to count.
-            Role::Chest => &[],
-        };
+        let own = slots.get(stack.role);
         self.stack = Some(HandStack { held: count_at(own, stack.slot, item), total: count(own, item), ..stack });
     }
 
@@ -263,6 +283,8 @@ fn count_at(slots: &[Slot], slot: u32, item: &str) -> u32 {
 /// slot holding `item`.
 pub fn slot_of(hand: &Hand, slots: &[Slot], item: &str) -> Option<u32> {
     match hand.stack {
+        // A chest's stack names no main slot: the build takes the item from where the bridge finds it.
+        Some(stack) if hand.item.as_deref() == Some(item) && stack.role == Role::Chest => None,
         Some(stack)
             if hand.item.as_deref() == Some(item)
                 && stack.role == Role::Main
@@ -274,6 +296,21 @@ pub fn slot_of(hand: &Hand, slots: &[Slot], item: &str) -> Option<u32> {
     }
 }
 
+/// The main slot (1-based) a chest stack goes to when the chest window closes with it in the hand: the first empty
+/// slot that has no filter, or whose filter is the hand's item. None when there is none.
+pub fn home_slot(hand: &Hand, main: &[Slot], filters: &[(u32, String)]) -> Option<u32> {
+    let item = hand.item.as_deref()?;
+    (1..=main.len() as u32).find(|&slot| {
+        let filter = filters.iter().find(|(s, _)| *s == slot).map(|(_, name)| name.as_str());
+        slot_empty(main, slot) && filter.is_none_or(|name| name == item)
+    })
+}
+
+/// Whether the slot `slot` (1-based) of `slots` is empty (or there is no such slot).
+fn slot_empty(slots: &[Slot], slot: u32) -> bool {
+    entry(slots, slot).is_none_or(Option::is_none)
+}
+
 /// The count a fast drag from the window stack starts with: the stack's `n`, as far as its slot (`in_slot`) still has it.
 pub fn window_drag_count(stack: &HandStack, in_slot: u32) -> u32 {
     stack.n.min(in_slot)
@@ -282,11 +319,40 @@ pub fn window_drag_count(stack: &HandStack, in_slot: u32) -> u32 {
 /// How long a click's command may wait for the bridge's `slots` before the hand stays as it was.
 pub const PENDING_WAIT: Duration = Duration::from_secs(1);
 
-/// A hand change waiting for the bridge: the hand as the click leaves it, and when its command was sent.
+/// A hand change waiting for the bridge: the hand as the click leaves it, and when its command was sent. A click with
+/// a part in the character's slots needs their `slots` (`need_slots`); one with a part in the open chest needs the
+/// chest's list to change from `chest_before` (the list when it was sent: a `gui` sent before the bridge saw the
+/// click has it unchanged). The hand takes `after` once every answer it needs has come (see `answered`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pending {
     pub after: Hand,
     pub since: Instant,
+    pub need_slots: bool,
+    pub chest_before: Option<Vec<Slot>>,
+    slots_came: bool,
+    chest_came: bool,
+}
+
+impl Pending {
+    /// A wait for `after`, from a command sent at `since`, that needs the slots when `need_slots` and the chest's list
+    /// to change when `chest_before` is Some.
+    pub fn new(after: Hand, since: Instant, need_slots: bool, chest_before: Option<Vec<Slot>>) -> Self {
+        Self { after, since, need_slots, chest_before, slots_came: false, chest_came: false }
+    }
+
+    /// Whether every answer the wait needs has come.
+    fn met(&self) -> bool {
+        (!self.need_slots || self.slots_came) && (self.chest_before.is_none() || self.chest_came)
+    }
+}
+
+/// What the bridge sent that a waiting click may need.
+#[derive(Debug, Clone, Copy)]
+pub enum Answer<'a> {
+    /// The character's slots (a `slots` message).
+    Slots,
+    /// The open chest's list, as its `gui` has it now.
+    Chest(&'a [Slot]),
 }
 
 /// The slot `slot` (1-based) of `slots`, when there is such a slot.
@@ -322,19 +388,23 @@ fn first_whole(main: &[Slot], item: &str) -> Option<HandStack> {
 /// stays when its own slot still holds at least `n` of the item; else the first slot of its role with the item and at
 /// least `n`; else the first with the item, with `n` cut to its count; else the same in the other role; else the hand
 /// empties. The counts seen are taken again afterwards.
-pub fn settle(hand: &mut Hand, main: &[Slot], trash: &[Slot]) {
+#[cfg(test)]
+fn settle(hand: &mut Hand, main: &[Slot], trash: &[Slot]) {
+    settle_slots(hand, &Slots { main, trash, chest: &[] });
+}
+
+/// The finding rule over `slots` (see `settle`). A chest's stack has no use: machines use a chest's items, not the
+/// hand's, so only the character's stacks count their falls.
+fn settle_slots(hand: &mut Hand, slots: &Slots) {
     let Some(stack) = hand.stack else { return };
     let Some(item) = hand.item.clone() else {
         hand.stack = None;
         return;
     };
-    let (own, other) = match stack.role {
-        Role::Main => (main, trash),
-        Role::Trash => (trash, main),
-        // No chest is open yet (its slots come with CH3), so there are none to count.
-        Role::Chest => (&[][..], main),
-    };
-    let used = used_since(stack, own, &item);
+    let main = slots.main;
+    let own = slots.get(stack.role);
+    let other = slots.get(other_role(stack.role));
+    let used = if stack.role == Role::Chest { None } else { used_since(stack, own, &item) };
     let n = used.map_or(stack.n, |fell| stack.n.saturating_sub(fell));
     let held_here = count_at(own, stack.slot, &item);
     let found = if used.is_some() && n == 0 {
@@ -360,7 +430,7 @@ pub fn settle(hand: &mut Hand, main: &[Slot], trash: &[Slot]) {
         Some(stack) => hand.stack = Some(stack),
         None => hand.clear(),
     }
-    hand.remember_counts(main, trash);
+    hand.remember_slots(slots);
 }
 
 /// The other inventory role.
@@ -375,19 +445,42 @@ fn other_role(role: Role) -> Role {
 /// the click left, if it came within `PENDING_WAIT` (later, the hand stays as it was). Its direction and flip are the
 /// hand's own and stay. The counts are then taken again, as the click's move is the client's own, not a use; then the
 /// finding rule.
-pub fn slots_arrived(hand: &mut Hand, pending: &mut Option<Pending>, main: &[Slot], trash: &[Slot], now: Instant) {
-    if let Some(p) = pending.take()
+#[cfg(test)]
+fn slots_arrived(hand: &mut Hand, pending: &mut Option<Pending>, main: &[Slot], trash: &[Slot], now: Instant) {
+    answered(hand, pending, &Slots { main, trash, chest: &[] }, Answer::Slots, now);
+}
+
+/// Lets a `slots` or a chest `gui` (`answer`) that came at `now` settle the hand, with the slots as they now are. A
+/// waiting click takes what it left once every answer it needs has come within `PENDING_WAIT`; until then nothing
+/// settles, and a wait that has run out is dropped. Without a waiting click the window stack settles (see `settle`).
+pub fn answered(hand: &mut Hand, pending: &mut Option<Pending>, slots: &Slots, answer: Answer, now: Instant) {
+    if let Some(p) = pending.as_mut()
         && now.saturating_duration_since(p.since) <= PENDING_WAIT
     {
-        hand.item = p.after.item;
-        hand.stack = p.after.stack;
-        hand.from_slot = p.after.from_slot;
+        match answer {
+            Answer::Slots => p.slots_came = true,
+            Answer::Chest(list) => {
+                if p.chest_before.as_deref().is_some_and(|before| before != list) {
+                    p.chest_came = true;
+                }
+            }
+        }
+        if !p.met() {
+            return;
+        }
+        let after = p.after.clone();
+        *pending = None;
+        hand.item = after.item;
+        hand.stack = after.stack;
+        hand.from_slot = after.from_slot;
         if hand.item.is_none() {
             hand.mirror = false;
         }
-        hand.remember_counts(main, trash);
+        hand.remember_slots(slots);
+    } else {
+        *pending = None;
     }
-    settle(hand, main, trash);
+    settle_slots(hand, slots);
 }
 
 /// Drops a waiting hand when no `slots` came within `PENDING_WAIT` of its command: the hand stays as it was.
@@ -815,7 +908,7 @@ mod tests {
     fn a_waiting_hand_is_applied_by_slots_that_come_in_time() {
         let t0 = Instant::now();
         let mut hand = held("a", 1, 5);
-        let mut pending = Some(Pending { after: Hand::default(), since: t0 });
+        let mut pending = Some(Pending::new(Hand::default(), t0, true, None));
         // The click left the hand empty: the slots that come in time make it so.
         slots_arrived(&mut hand, &mut pending, &[slot("a", 5)], &[], t0 + Duration::from_millis(200));
         assert_eq!(pending, None);
@@ -823,11 +916,72 @@ mod tests {
     }
 
     #[test]
+    fn a_chest_stack_has_no_use_so_it_finds_the_character_in_full() {
+        // The chest's 4 fell to 2 (a machine used them). A character's stack would count that fall as a use and keep 2
+        // in the chest; a chest's stack has no use, so it looks for 4 in the character's slots and finds them.
+        let chest = [slot("a", 2)];
+        let main = [slot("a", 10)];
+        let mut hand =
+            Hand { item: Some("a".into()), stack: Some(HandStack::new(Role::Chest, 1, 4)), ..Hand::default() };
+        settle_slots(&mut hand, &Slots { main: &main, trash: &[], chest: &chest });
+        assert_eq!(hand.stack.map(|s| (s.role, s.slot, s.n)), Some((Role::Main, 1, 4)));
+    }
+
+    #[test]
+    fn a_click_into_the_chest_waits_for_the_slots_and_the_chests_list_whichever_comes_first() {
+        let t0 = Instant::now();
+        let after = Hand { item: Some("a".into()), stack: Some(HandStack::new(Role::Chest, 1, 4)), ..Hand::default() };
+        let before = [slot("a", 4)];
+        let changed = [slot("a", 2)];
+        let main = [slot("a", 6)];
+        let at = |ms| t0 + Duration::from_millis(ms);
+        fn window<'a>(main: &'a [Slot], chest: &'a [Slot]) -> Slots<'a> {
+            Slots { main, trash: &[], chest }
+        }
+        // An unchanged chest list (sent before the bridge saw the click) and the slots leave the hand waiting.
+        let mut hand = Hand::default();
+        let mut pending = Some(Pending::new(after.clone(), t0, true, Some(before.to_vec())));
+        answered(&mut hand, &mut pending, &window(&main, &before), Answer::Chest(&before), at(100));
+        answered(&mut hand, &mut pending, &window(&main, &before), Answer::Slots, at(200));
+        assert!(pending.is_some() && hand.item.is_none(), "the chest list has not changed: still waiting");
+        // The slots first, then the changed list: the hand takes what the click left once both came.
+        let mut hand = Hand::default();
+        let mut pending = Some(Pending::new(after.clone(), t0, true, Some(before.to_vec())));
+        answered(&mut hand, &mut pending, &window(&main, &changed), Answer::Slots, at(100));
+        assert!(pending.is_some() && hand.item.is_none(), "the slots came, the chest's list hasn't");
+        answered(&mut hand, &mut pending, &window(&main, &changed), Answer::Chest(&changed), at(200));
+        assert!(pending.is_none(), "both came");
+        assert_eq!(hand.item.as_deref(), Some("a"));
+        // The changed list first, then the slots: the same result.
+        let mut hand = Hand::default();
+        let mut pending = Some(Pending::new(after, t0, true, Some(before.to_vec())));
+        answered(&mut hand, &mut pending, &window(&main, &changed), Answer::Chest(&changed), at(100));
+        assert!(pending.is_some(), "the list came, the slots haven't");
+        answered(&mut hand, &mut pending, &window(&main, &changed), Answer::Slots, at(200));
+        assert!(pending.is_none());
+        assert_eq!(hand.item.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_home_slot_is_the_first_empty_slot_with_no_filter_or_the_items_filter() {
+        let held = Hand { item: Some("a".into()), ..Hand::default() };
+        let main = [slot("b", 1), None, None];
+        // Slot 2 is empty but filtered to another item: the first empty slot without a filter is slot 3.
+        assert_eq!(home_slot(&held, &main, &[(2, "c".into())]), Some(3));
+        // A filter to the hand's item makes slot 2 the home.
+        assert_eq!(home_slot(&held, &main, &[(2, "a".into())]), Some(2));
+        assert_eq!(home_slot(&held, &[slot("b", 1)], &[]), None, "no empty slot: none");
+        // A chest stack's slot names no main slot to build from.
+        let chest = Hand { stack: Some(HandStack::new(Role::Chest, 1, 4)), ..held };
+        assert_eq!(slot_of(&chest, &main, "a"), None);
+    }
+
+    #[test]
     fn slots_that_come_late_leave_the_waiting_hand_out_but_still_settle() {
         let t0 = Instant::now();
         let before = held("a", 1, 5);
         let mut hand = before.clone();
-        let mut pending = Some(Pending { after: Hand::default(), since: t0 });
+        let mut pending = Some(Pending::new(Hand::default(), t0, true, None));
         slots_arrived(&mut hand, &mut pending, &[slot("a", 9)], &[], t0 + Duration::from_millis(1500));
         assert_eq!(pending, None);
         assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 1, 5)), "the hand stays as it was");
@@ -837,7 +991,7 @@ mod tests {
     fn a_refused_command_sends_no_slots_and_the_hand_stays_as_it_was() {
         let t0 = Instant::now();
         let hand = held("a", 1, 5);
-        let mut pending = Some(Pending { after: Hand::default(), since: t0 });
+        let mut pending = Some(Pending::new(Hand::default(), t0, true, None));
         expire_pending(&mut pending, t0 + Duration::from_millis(900));
         assert!(pending.is_some(), "not yet a second");
         expire_pending(&mut pending, t0 + Duration::from_millis(1001));
@@ -849,7 +1003,7 @@ mod tests {
     fn a_cancelled_wait_does_not_put_back_the_clicks_hand() {
         let t0 = Instant::now();
         // A window click left the hand empty and waits; a number key then takes another item into the hand.
-        let mut pending = Some(Pending { after: Hand::default(), since: t0 });
+        let mut pending = Some(Pending::new(Hand::default(), t0, true, None));
         let mut hand = Hand { item: Some("b".into()), ..Hand::default() };
         cancel_pending(&mut pending);
         assert_eq!(pending, None);
@@ -983,7 +1137,7 @@ mod tests {
         hand.dir = 6;
         hand.mirror = true;
         let after = Hand { item: Some("b".into()), stack: Some(HandStack::new(Role::Main, 2, 3)), ..Hand::default() };
-        let mut pending = Some(Pending { after, since: t0 });
+        let mut pending = Some(Pending::new(after, t0, true, None));
         slots_arrived(&mut hand, &mut pending, &[None, slot("b", 3)], &[], t0 + Duration::from_millis(200));
         assert_eq!(hand.item.as_deref(), Some("b"));
         assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 2, 3)));
@@ -998,7 +1152,7 @@ mod tests {
         let t0 = Instant::now();
         let mut hand = seen("a", 1, 50, 50, 50);
         let after = Hand { item: Some("a".into()), stack: Some(HandStack::new(Role::Main, 1, 49)), ..Hand::default() };
-        let mut pending = Some(Pending { after, since: t0 });
+        let mut pending = Some(Pending::new(after, t0, true, None));
         slots_arrived(&mut hand, &mut pending, &[slot("a", 49)], &[], t0 + Duration::from_millis(200));
         assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 1, 49)));
         let stack = hand.stack.expect("the stack stays");
