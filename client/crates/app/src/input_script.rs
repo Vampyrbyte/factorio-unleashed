@@ -9,6 +9,8 @@
 //! top row), `{"inventory": N}` and `{"trash": N}` (the mouse over slot N of the character window's main inventory or
 //! its trash, while the window is open), `{"click": BUTTON}` (BUTTON is `left`, `right` or `middle`; with
 //! `"with": "shift"` or `"with": "ctrl"` added to the same step, that key is held from the press to the release),
+//! `{"recipe": NAME}` (the mouse over that recipe's cell in the crafting panel, its group's tab open and its row in
+//! view) and `{"craft_tab": GROUP}` (the mouse over that group's tab, while the window is open),
 //! `{"shot": "NAME.png"}` and `{"exit": true}`.
 //!
 //! `shot` writes the frame drawn next, as `NAME.png` in the script's folder. NAME is a plain file name ending
@@ -55,6 +57,11 @@ pub enum Step {
     Inventory(u32),
     /// As `Inventory`, for the trash slots.
     Trash(u32),
+    /// Puts the mouse over the crafting panel's cell of recipe NAME, as a player's would be. Does nothing, with an error
+    /// in the log, unless the window is open, the recipe's group is open and its row is in view.
+    Recipe(String),
+    /// Puts the mouse over the crafting panel's tab of group NAME, while the window is open.
+    CraftTab(String),
     /// Presses a mouse button and lets it go on the next frame, as a `Tap` does for a control. With a key, that key
     /// is held from the press to the release.
     Click(MouseButton, Option<ClickKey>),
@@ -81,6 +88,8 @@ impl fmt::Display for Step {
             Step::Quickbar(slot) => write!(f, "quickbar {slot}"),
             Step::Inventory(slot) => write!(f, "inventory {slot}"),
             Step::Trash(slot) => write!(f, "trash {slot}"),
+            Step::Recipe(name) => write!(f, "recipe {name}"),
+            Step::CraftTab(group) => write!(f, "craft_tab {group}"),
             Step::Click(b, key) => write!(f, "click {}{}", button_name(*b), key_suffix(*key)),
             Step::MouseDown(b, key) => write!(f, "press {} mouse button{}", button_name(*b), key_suffix(*key)),
             Step::MouseUp(b) => write!(f, "release {} mouse button", button_name(*b)),
@@ -207,6 +216,15 @@ fn window_slot(value: &Value, what: &str) -> Result<u32> {
         .with_context(|| format!("{what} needs a slot number from 1"))
 }
 
+/// A name given as a string (a recipe's or a group's): the value of a `recipe` or `craft_tab` step.
+fn name_of(value: &Value, what: &str) -> Result<String> {
+    let name = value.as_str().with_context(|| format!("{what} needs a name"))?;
+    if name.is_empty() {
+        bail!("{what} needs a name");
+    }
+    Ok(name.to_string())
+}
+
 /// Reads one step: an object with one key, or a click with its `with` key.
 fn parse_step(v: &Value) -> Result<Step> {
     let obj = v.as_object().context("a step is an object with one key")?;
@@ -250,6 +268,8 @@ fn parse_step(v: &Value) -> Result<Step> {
         "click" => parse_click(value, None)?,
         "inventory" => Step::Inventory(window_slot(value, "inventory")?),
         "trash" => Step::Trash(window_slot(value, "trash")?),
+        "recipe" => Step::Recipe(name_of(value, "recipe")?),
+        "craft_tab" => Step::CraftTab(name_of(value, "craft_tab")?),
         "shot" => Step::Shot(png_name(value)?),
         "exit" => {
             if value.as_bool() != Some(true) {
@@ -422,6 +442,16 @@ mod tests {
             let text = format!(r#"{{"steps": [{bad}]}}"#);
             assert!(Script::parse(&text).is_err(), "{bad} should be refused");
         }
+    }
+
+    #[test]
+    fn a_recipe_or_craft_tab_step_is_a_name() {
+        let script = Script::parse(r#"{"steps": [{"recipe": "iron-chest"}, {"craft_tab": "logistics"}]}"#).unwrap();
+        assert_eq!(script.steps, vec![Step::Recipe("iron-chest".into()), Step::CraftTab("logistics".into())]);
+        for bad in [r#"{"recipe": ""}"#, r#"{"craft_tab": 3}"#] {
+            assert!(Script::parse(&format!("{{\"steps\": [{bad}]}}")).is_err(), "{bad}");
+        }
+        assert_eq!(Step::Recipe("iron-chest".into()).to_string(), "recipe iron-chest");
     }
 
     #[test]

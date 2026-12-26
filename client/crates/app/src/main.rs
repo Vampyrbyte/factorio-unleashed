@@ -8,6 +8,7 @@ mod belt_sim;
 mod belts;
 mod camera;
 mod control;
+mod crafting;
 mod death_screen;
 mod effects;
 mod floor_brush;
@@ -631,6 +632,8 @@ impl App {
             Step::Quickbar(slot) => self.script_quickbar(slot),
             Step::Inventory(slot) => self.script_window(Role::Main, slot),
             Step::Trash(slot) => self.script_window(Role::Trash, slot),
+            Step::Recipe(name) => self.script_recipe(&name),
+            Step::CraftTab(group) => self.script_craft_tab(&group),
             Step::MouseDown(b, key) => {
                 self.script_click_key = key;
                 self.set_script_modifiers();
@@ -666,6 +669,62 @@ impl App {
             return;
         }
         let [x, y, w, h] = layout.slot(role, slot);
+        self.script_mouse = None;
+        self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
+        self.cursor_inside = true;
+    }
+
+    /// Puts the script's mouse over the crafting panel's cell of recipe `name`, at the cell's centre. Only while the
+    /// window is open, the recipe's group is open and its row is in view; otherwise it logs an error and the mouse stays.
+    fn script_recipe(&mut self, name: &str) {
+        if !self.window_covers() {
+            log::info!("script: error: the character window isn't open, so recipe {name} isn't under the mouse");
+            return;
+        }
+        let Some(layout) = self.window_layout() else { return };
+        let Some(grid) = self.crafting_grid(&layout) else { return };
+        let Some(game) = self.game.as_ref() else { return };
+        let pages = crafting::pages(&game.world.recipes);
+        let Some(page) = self.inventory.crafting().page(&pages) else {
+            log::info!("script: error: there are no recipes, so recipe {name} isn't under the mouse");
+            return;
+        };
+        let found = pages[page]
+            .rows
+            .iter()
+            .enumerate()
+            .find_map(|(row, cells)| cells.iter().position(|recipe| recipe.name == name).map(|col| (row, col)));
+        let Some((row, col)) = found else {
+            log::info!("script: error: recipe {name} isn't in the open group, so it isn't under the mouse");
+            return;
+        };
+        let scroll = self.inventory.crafting().scroll(pages[page].rows.len());
+        if row < scroll || row >= scroll + crafting::VISIBLE_ROWS {
+            log::info!("script: error: recipe {name} isn't in view, so it isn't under the mouse");
+            return;
+        }
+        let [x, y, w, h] = grid.cell(row, col);
+        self.script_mouse = None;
+        self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
+        self.cursor_inside = true;
+    }
+
+    /// Puts the script's mouse over the crafting panel's tab of group `group`, at the tab's centre. Only while the
+    /// window is open; otherwise, or with no such group, it logs an error and the mouse stays.
+    fn script_craft_tab(&mut self, group: &str) {
+        if !self.window_covers() {
+            log::info!("script: error: the character window isn't open, so tab {group} isn't under the mouse");
+            return;
+        }
+        let Some(layout) = self.window_layout() else { return };
+        let Some(grid) = self.crafting_grid(&layout) else { return };
+        let Some(game) = self.game.as_ref() else { return };
+        let pages = crafting::pages(&game.world.recipes);
+        let Some(n) = pages.iter().position(|page| page.group == group) else {
+            log::info!("script: error: there is no crafting tab {group}");
+            return;
+        };
+        let [x, y, w, h] = grid.tab(n);
         self.script_mouse = None;
         self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
         self.cursor_inside = true;
@@ -1087,6 +1146,9 @@ impl App {
                     filters: &game.world.main_filters,
                     hand: &game.hand,
                     cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
+                    recipes: &game.world.recipes,
+                    recipes_rev: game.world.recipes_rev,
+                    craftable: &game.world.craftable,
                 };
                 let inventory_shown = window_can_show(game, self.opts.spectate, self.opts.offscreen.is_some());
                 changed |= self.inventory.update(ui, renderer, game.gui_db(), inventory_shown, &window_view);
@@ -1294,7 +1356,8 @@ impl App {
         self.game.as_ref().is_some_and(|game| window_can_show(game, self.opts.spectate, self.opts.offscreen.is_some()))
     }
 
-    /// The character window's layout now: the window's size, the bar's height and the slots the character has.
+    /// The character window's layout now: the window's size, the bar's height, the slots the character has and the
+    /// crafting panel's group tabs.
     fn window_layout(&self) -> Option<inventory::Layout> {
         let game = self.game.as_ref()?;
         let renderer = self.renderer.as_ref()?;
@@ -1306,7 +1369,14 @@ impl App {
             game.world.main_slots.len() as u32,
             game.world.trash_slots.len() as u32,
             bar[3],
+            crafting::pages(&game.world.recipes).len(),
         ))
+    }
+
+    /// The crafting panel's grid now, for the window's layout.
+    fn crafting_grid(&self, layout: &inventory::Layout) -> Option<crafting::Grid> {
+        let game = self.game.as_ref()?;
+        Some(inventory::crafting_grid(layout, &game.world.recipes, self.inventory.crafting()))
     }
 
     /// The window's hit at the last cursor point, while the window is open and shown; whether or not the cursor is
@@ -1315,7 +1385,9 @@ impl App {
         if !self.inventory.is_open() || !self.window_shown() {
             return None;
         }
-        self.window_layout()?.hit((self.cursor.x, self.cursor.y))
+        let layout = self.window_layout()?;
+        let grid = self.crafting_grid(&layout)?;
+        layout.hit((self.cursor.x, self.cursor.y), &grid)
     }
 
     /// The window's hit under the cursor.
@@ -1394,7 +1466,11 @@ impl App {
         }
         let hit = self.window_hit();
         let Input::Mouse(button) = input else {
-            // A wheel notch over the window does nothing there; elsewhere it still zooms.
+            // A wheel notch over the recipe grid scrolls it; over the rest of the window it does nothing there.
+            // Elsewhere it still zooms.
+            if hit.is_some() {
+                self.scroll_crafting(matches!(input, Input::WheelUp));
+            }
             return hit.is_some();
         };
         if hit.is_none() && !self.window_covers() {
@@ -1405,9 +1481,83 @@ impl App {
         match hit {
             Some(inventory::Hit::Close) if button == MouseButton::Left => self.close_window(),
             Some(inventory::Hit::Slot { role, slot }) => self.window_slot(button, (role, slot)),
+            Some(inventory::Hit::Crafting(hit)) => self.crafting_press(button, hit),
             _ => {}
         }
         true
+    }
+
+    /// The Shift and Ctrl keys as a click's modifier: None when neither or Shift or Ctrl alone is held. Alt, or
+    /// both, makes no click at all.
+    fn window_modifiers(&self) -> Option<inventory::Modifiers> {
+        let mods = self.mods();
+        match (mods.shift, mods.control, mods.alt) {
+            (false, false, false) => Some(inventory::Modifiers::None),
+            (true, false, false) => Some(inventory::Modifiers::Shift),
+            (false, true, false) => Some(inventory::Modifiers::Ctrl),
+            _ => None,
+        }
+    }
+
+    /// Scrolls the crafting panel's recipe grid one row up (`up`) or down, when the cursor is over the grid's recess
+    /// and the open page has more rows than fit.
+    fn scroll_crafting(&mut self, up: bool) {
+        let Some(layout) = self.window_layout() else { return };
+        let Some(game) = self.game.as_ref() else { return };
+        let grid = inventory::crafting_grid(&layout, &game.world.recipes, self.inventory.crafting());
+        if !grid.over_recess((self.cursor.x, self.cursor.y)) {
+            return;
+        }
+        let pages = crafting::pages(&game.world.recipes);
+        let Some(page) = self.inventory.crafting().page(&pages) else { return };
+        let by = if up { -1 } else { 1 };
+        let rows = pages[page].rows.len();
+        self.inventory.crafting_mut().scroll_by(by, rows);
+    }
+
+    /// A press on the crafting panel. A tab opens its group (left button only). A recipe's cell makes the recipe as the
+    /// click table says (`crafting::click`), unless nothing can be made of it: `Craft` is sent, and the hand and the
+    /// slots stay as they are until the bridge's answers.
+    fn crafting_press(&mut self, button: MouseButton, hit: crafting::Hit) {
+        let button = match button {
+            MouseButton::Left => quickbar::Button::Left,
+            MouseButton::Right => quickbar::Button::Right,
+            MouseButton::Middle => quickbar::Button::Middle,
+            _ => quickbar::Button::Other,
+        };
+        let Some(with) = self.window_modifiers() else { return };
+        let Some(game) = self.game.as_ref() else { return };
+        let pages = crafting::pages(&game.world.recipes);
+        match hit {
+            crafting::Hit::Tab(n) => {
+                if button != quickbar::Button::Left {
+                    return;
+                }
+                let Some(page) = pages.get(n) else { return };
+                let group = page.group.to_string();
+                log::info!("crafting: tab {group}");
+                self.inventory.crafting_mut().open(&group);
+            }
+            crafting::Hit::Recipe { row, col } => {
+                let Some(recipe) =
+                    self.inventory.crafting().page(&pages).and_then(|i| pages[i].rows.get(row)?.get(col))
+                else {
+                    return;
+                };
+                let name = recipe.name.clone();
+                let can = game.world.craftable.get(&name).copied().unwrap_or(0);
+                let Some(n) = crafting::click(button, with, can) else { return };
+                let press = crafting::press_name(button, with);
+                if can == 0 {
+                    log::info!("crafting: {press} on {name}, nothing to make it from");
+                    return;
+                }
+                log::info!("crafting: {press} on {name}, craft {n}");
+                if let Some(game) = self.game.as_mut() {
+                    game.send(Command::Craft { recipe: name, n });
+                }
+            }
+        }
     }
 
     /// A press on a slot of the character window: the click table (`inventory::click`) with the button, and Shift or
@@ -1420,13 +1570,7 @@ impl App {
             MouseButton::Middle => quickbar::Button::Middle,
             _ => quickbar::Button::Other,
         };
-        let mods = self.mods();
-        let with = match (mods.shift, mods.control, mods.alt) {
-            (false, false, false) => inventory::Modifiers::None,
-            (true, false, false) => inventory::Modifiers::Shift,
-            (false, true, false) => inventory::Modifiers::Ctrl,
-            _ => return,
-        };
+        let Some(with) = self.window_modifiers() else { return };
         let click = {
             let Some(game) = self.game.as_ref() else { return };
             let Some(gui) = game.gui_db() else { return };

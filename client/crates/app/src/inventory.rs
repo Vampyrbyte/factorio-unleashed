@@ -7,9 +7,11 @@ use std::collections::HashMap;
 
 use unleashed_assets::Layer;
 use unleashed_assets::gui::GuiDb;
-use unleashed_protocol::{Command, Role, TransferKind};
+use unleashed_assets::gui::Look;
+use unleashed_protocol::{Command, Recipe, Role, TransferKind};
 use unleashed_render::{Renderer, UiQuad};
 
+use crate::crafting::{self, Page};
 use crate::hand::{Hand, HandStack, Slot, count};
 use crate::quickbar::Button;
 use crate::ui::{Align, ICON, TextAt, Ui, WHITE};
@@ -41,6 +43,8 @@ const CLOSE: f64 = 24.0;
 const CLOSE_PICTURE: f64 = 16.0;
 /// The empty trash slot's picture is drawn at this opacity (measured: faint over the slot).
 const EMPTY_TRASH_ALPHA: f32 = 0.25;
+/// A group tab's icon is 64 pixels square at interface scale 1.
+const TAB_ICON: f64 = 64.0;
 /// The title's colour (255, 230, 192).
 const TITLE_COLOUR: [f32; 4] = [1.0, 230.0 / 255.0, 192.0 / 255.0, 1.0];
 
@@ -51,6 +55,8 @@ pub enum Hit {
     Slot { role: Role, slot: u32 },
     /// The close button.
     Close,
+    /// A group tab or a recipe cell of the crafting panel.
+    Crafting(crafting::Hit),
     /// The window's frame or panels, between or around the slots.
     Window,
 }
@@ -65,7 +71,7 @@ pub struct Layout {
     /// The window's size at scale 1 (px).
     w: f64,
     h: f64,
-    /// The panels: one, or two when the character has trash slots.
+    /// The panels: the character's, the trash's when there are trash slots, and the crafting panel last.
     panels: u32,
     main: u32,
     trash: u32,
@@ -75,13 +81,22 @@ pub struct Layout {
 
 impl Layout {
     /// The window for `main_slots` and `trash_slots` in a `window` of pixels at window scale `scale`, above a bar that is
-    /// `bar_height` pixels high at the bottom. It shrinks to fit the window's width and the space above the bar, and is
-    /// centred in that space, its origin rounded down to whole pixels.
-    pub fn new(window: (u32, u32), scale: f64, main_slots: u32, trash_slots: u32, bar_height: f64) -> Self {
-        let panels = if trash_slots > 0 { 2 } else { 1 };
+    /// `bar_height` pixels high at the bottom, with the crafting panel's `tabs` group tabs. It shrinks to fit the window's
+    /// width and the space above the bar, and is centred in that space, its origin rounded down to whole pixels.
+    pub fn new(
+        window: (u32, u32),
+        scale: f64,
+        main_slots: u32,
+        trash_slots: u32,
+        bar_height: f64,
+        tabs: usize,
+    ) -> Self {
+        // The character's panel, the trash's when there are trash slots, and the crafting panel.
+        let panels = if trash_slots > 0 { 3 } else { 2 };
         let main_extra = main_slots.div_ceil(COLUMNS).saturating_sub(MAIN_ROWS);
         let trash_extra = if trash_slots > 0 { trash_slots.div_ceil(COLUMNS).saturating_sub(TRASH_ROWS) } else { 0 };
-        let panel_h = PANEL_H + SLOT * f64::from(main_extra.max(trash_extra));
+        let tab_rows = crafting::tab_rows(tabs) as f64;
+        let panel_h = PANEL_H + SLOT * f64::from(main_extra.max(trash_extra)) + crafting::TAB_H * (tab_rows - 1.0);
         let w = 2.0 * EDGE + f64::from(panels) * PANEL_W + f64::from(panels - 1) * GAP;
         let h = TITLE + panel_h + EDGE;
         let (width, height) = (f64::from(window.0), f64::from(window.1));
@@ -105,7 +120,7 @@ impl Layout {
         self.scale
     }
 
-    /// The panels in the window: one, or two with trash slots.
+    /// The panels in the window: the character's, the trash's when there are trash slots, and the crafting panel.
     pub fn panels(&self) -> u32 {
         self.panels
     }
@@ -141,6 +156,16 @@ impl Layout {
         self.point(Self::panel_x(0), TITLE_MIDDLE)
     }
 
+    /// The crafting panel's title: its left edge, on the title line's middle.
+    pub fn crafting_title(&self) -> [f64; 2] {
+        self.point(Self::panel_x(self.panels - 1), TITLE_MIDDLE)
+    }
+
+    /// The crafting panel's rectangle (the last panel).
+    pub fn crafting(&self) -> [f64; 4] {
+        self.panel(self.panels - 1)
+    }
+
     /// The trash label: the trash panel's inner left, on the label's middle.
     pub fn trash_label(&self) -> [f64; 2] {
         self.point(Self::panel_x(1) + INNER, TITLE + TRASH_LABEL)
@@ -163,8 +188,9 @@ impl Layout {
         self.at(Self::panel_x(panel) + INNER + SLOT * col, TITLE + top + SLOT * row, SLOT, SLOT)
     }
 
-    /// What the point is over: the close button, a slot, the window's frame (else nothing, outside the window).
-    pub fn hit(&self, point: (f64, f64)) -> Option<Hit> {
+    /// What the point is over: the close button, a slot, the crafting panel's tabs and cells (`grid`), the window's
+    /// frame (else nothing, outside the window).
+    pub fn hit(&self, point: (f64, f64), grid: &crafting::Grid) -> Option<Hit> {
         if !inside(self.window(), point) {
             return None;
         }
@@ -176,7 +202,7 @@ impl Layout {
                 return Some(Hit::Slot { role, slot });
             }
         }
-        Some(Hit::Window)
+        Some(grid.hit(point).map_or(Hit::Window, Hit::Crafting))
     }
 }
 
@@ -216,6 +242,19 @@ pub fn hand_count(hand: &Hand, main: &[Slot]) -> u32 {
     }
 }
 
+/// The grid of the crafting panel for `layout`: the open page's rows, and the first row in view. `recipes` are the
+/// world's, sorted.
+pub fn crafting_grid(layout: &Layout, recipes: &[Recipe], panel: &crafting::Panel) -> crafting::Grid {
+    grid_for(layout, &crafting::pages(recipes), panel)
+}
+
+/// [`crafting_grid`] for pages already worked out.
+fn grid_for(layout: &Layout, pages: &[Page], panel: &crafting::Panel) -> crafting::Grid {
+    let rows: Vec<usize> = panel.page(pages).map(|i| pages[i].rows.iter().map(Vec::len).collect()).unwrap_or_default();
+    let scroll = panel.scroll(rows.len());
+    crafting::Grid::new(layout.crafting(), layout.scale(), pages.len(), &rows, scroll)
+}
+
 /// What the window shows, read from the world and the hand at one frame.
 pub struct View<'a> {
     /// The window's size in physical pixels, and its scale factor.
@@ -230,6 +269,10 @@ pub struct View<'a> {
     pub hand: &'a Hand,
     /// The mouse in window pixels, None when it is outside the window.
     pub cursor: Option<(f64, f64)>,
+    /// The world's recipes (sorted), how many times their list has changed, and how many of each can be made now.
+    pub recipes: &'a [Recipe],
+    pub recipes_rev: u64,
+    pub craftable: &'a HashMap<String, u32>,
 }
 
 /// What the window was last drawn from: drawing again only when one of these has changed.
@@ -242,14 +285,18 @@ struct Key {
     main: Vec<Slot>,
     trash: Vec<Slot>,
     filters: Vec<(u32, String)>,
+    crafting: crafting::Panel,
+    craftable: HashMap<String, u32>,
+    recipes_rev: u64,
     /// The interface's pictures that have arrived (a picture arriving changes the drawing).
     arrivals: u64,
 }
 
-/// The window's state: whether it is open, and what it was last drawn from.
+/// The window's state: whether it is open, the crafting panel's, and what it was last drawn from.
 #[derive(Default)]
 pub struct Window {
     open: bool,
+    crafting: crafting::Panel,
     drawn: Option<Key>,
     quads: Vec<UiQuad>,
 }
@@ -258,6 +305,16 @@ impl Window {
     /// Whether the window is open.
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// The crafting panel's state: the open group and the scroll.
+    pub fn crafting(&self) -> &crafting::Panel {
+        &self.crafting
+    }
+
+    /// The crafting panel's state, to open a group or scroll.
+    pub fn crafting_mut(&mut self) -> &mut crafting::Panel {
+        &mut self.crafting
     }
 
     /// Opens or closes the window.
@@ -282,16 +339,27 @@ impl Window {
             self.quads.clear();
             return true;
         };
-        let layout =
-            Layout::new(view.window, view.scale, view.main.len() as u32, view.trash.len() as u32, view.bar_height);
+        let pages = crafting::pages(view.recipes);
+        let layout = Layout::new(
+            view.window,
+            view.scale,
+            view.main.len() as u32,
+            view.trash.len() as u32,
+            view.bar_height,
+            pages.len(),
+        );
+        let grid = grid_for(&layout, &pages, &self.crafting);
         let key = Key {
             layout,
-            hit: view.cursor.and_then(|p| layout.hit(p)),
+            hit: view.cursor.and_then(|p| layout.hit(p, &grid)),
             stack: view.hand.shown_stack(view.main),
             hand: view.hand.item.clone(),
             main: view.main.to_vec(),
             trash: view.trash.to_vec(),
             filters: view.filters.to_vec(),
+            crafting: self.crafting.clone(),
+            craftable: view.craftable.clone(),
+            recipes_rev: view.recipes_rev,
             arrivals: ui.arrivals,
         };
         if self.drawn.as_ref() == Some(&key) {
@@ -355,6 +423,9 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
         let [x, y] = layout.title();
         let at = TextAt { x, y, align: Align::Left, middle: true };
         ui.text(renderer, out, font, font.size * s as f32, "Character", at, TITLE_COLOUR, 0.0);
+        let [x, y] = layout.crafting_title();
+        let at = TextAt { x, y, align: Align::Left, middle: true };
+        ui.text(renderer, out, font, font.size * s as f32, "Crafting", at, TITLE_COLOUR, 0.0);
     }
     if !view.trash.is_empty()
         && let Some(font) = gui.fonts.get("default-bold")
@@ -422,8 +493,76 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
             (None, None) => {}
         }
     }
+    draw_crafting(ui, renderer, gui, key, view.recipes, out, &mut glow);
     if let Some((look, rect)) = glow {
         ui.glow(out, look, rect, s);
+    }
+}
+
+/// The crafting panel: the recess, the group tabs with their icons, and the recipes' slots with their icons and the
+/// counts of what can be made. A hovered tab or cell's look is kept in `glow` (drawn last, with the slots').
+fn draw_crafting<'a>(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &'a GuiDb,
+    key: &Key,
+    recipes: &[Recipe],
+    out: &mut Vec<UiQuad>,
+    glow: &mut Option<(&'a Look, [f64; 4])>,
+) {
+    let layout = &key.layout;
+    let s = layout.scale();
+    let pages = crafting::pages(recipes);
+    let grid = grid_for(layout, &pages, &key.crafting);
+    let open = key.crafting.page(&pages);
+    if let Some(frame) = gui.frames.get("deep_frame_in_shallow_frame") {
+        ui.look(out, &frame.look, grid.recess(), s);
+    }
+    let tab_style = gui.buttons.get("filter_group_button_tab_slightly_larger");
+    let slot_style = gui.buttons.get("slot");
+    for style in [tab_style, slot_style].into_iter().flatten() {
+        ui.prepare(&style.hovered);
+    }
+    if let Some(style) = tab_style {
+        ui.prepare(&style.selected);
+    }
+    for (n, page) in pages.iter().enumerate() {
+        let rect = grid.tab(n);
+        let hovered = key.hit == Some(Hit::Crafting(crafting::Hit::Tab(n)));
+        let look = tab_style.map(|style| {
+            if open == Some(n) {
+                &style.selected
+            } else if hovered {
+                &style.hovered
+            } else {
+                &style.normal
+            }
+        });
+        if let Some(look) = look {
+            ui.slot_look(out, glow, look, rect, s, hovered && open != Some(n));
+        }
+        if let Some(layers) = gui.group_icons.get(page.group) {
+            let at = [rect[0] + (rect[2] - TAB_ICON * s) / 2.0, rect[1] + (rect[3] - TAB_ICON * s) / 2.0];
+            ui.icon(out, layers, at, 2.0 * s, 1.0);
+        }
+    }
+    let Some(i) = open else { return };
+    let page = &pages[i];
+    let scroll = key.crafting.scroll(page.rows.len());
+    let visible = page.rows.iter().enumerate().skip(scroll).take(crafting::VISIBLE_ROWS);
+    for (row, recipes) in visible {
+        for (col, recipe) in recipes.iter().enumerate() {
+            let rect = grid.cell(row, col);
+            let hovered = key.hit == Some(Hit::Crafting(crafting::Hit::Recipe { row, col }));
+            if let Some(style) = slot_style {
+                let look = if hovered { &style.hovered } else { &style.normal };
+                ui.slot_look(out, glow, look, rect, s, hovered);
+            }
+            let can = key.craftable.get(&recipe.name).copied().unwrap_or(0);
+            if let Some(layers) = gui.recipe_icons.get(&recipe.name) {
+                ui.item_in_slot(renderer, out, gui, layers, rect, s, can);
+            }
+        }
     }
 }
 
@@ -702,62 +841,100 @@ mod tests {
     }
 
     #[test]
-    fn one_panel_is_448_wide_and_two_are_884_and_both_are_centred_above_the_bar() {
-        // The character alone: 80 slots, 8 rows, no trash: 448 x 548, the bar 96 pixels high at the bottom.
-        let one = Layout::new((1856, 1016), 1.0, 80, 0, 96.0);
-        assert_eq!(one.window(), [704.0, 186.0, 448.0, 548.0]);
-        assert_eq!(one.panel(0), [716.0, 226.0, 424.0, 496.0]);
-        // With the trash slots as well: 884 wide, centred.
-        let two = Layout::new((1856, 1016), 1.0, 80, 20, 96.0);
-        assert_eq!(two.window(), [486.0, 186.0, 884.0, 548.0]);
-        assert_eq!(two.panel(1), [486.0 + 448.0, 226.0, 424.0, 496.0]);
+    fn the_character_and_crafting_panels_make_884_wide_and_with_trash_1320_both_centred_above_the_bar() {
+        // The character alone: 80 slots, 8 rows, no trash: 884 x 548 with the crafting panel last, the bar 96 high.
+        let one = Layout::new((1856, 1016), 1.0, 80, 0, 96.0, 1);
+        assert_eq!(one.window(), [486.0, 186.0, 884.0, 548.0]);
+        assert_eq!(one.panel(0), [498.0, 226.0, 424.0, 496.0]);
+        assert_eq!(one.crafting(), [934.0, 226.0, 424.0, 496.0], "the crafting panel, the last");
+        assert_eq!(one.panels(), 2);
+        // With the trash slots as well: 1320 wide, centred, the trash in the middle.
+        let two = Layout::new((1856, 1016), 1.0, 80, 20, 96.0, 1);
+        assert_eq!(two.window(), [268.0, 186.0, 1320.0, 548.0]);
+        assert_eq!(two.panel(1), [268.0 + 448.0, 226.0, 424.0, 496.0]);
+        assert_eq!(
+            two.crafting(),
+            [1152.0, 226.0, 424.0, 496.0],
+            "the third panel: 884 pixels in from the window's left"
+        );
+        assert_eq!(two.panels(), 3);
+    }
+
+    #[test]
+    fn the_crafting_panel_gets_a_row_of_tabs_per_six_groups_and_the_panels_grow_with_them() {
+        // Up to six tabs: the same height. Seven: a second tab row, so every panel is 72 higher.
+        assert_eq!(Layout::new((1856, 1016), 1.0, 80, 0, 96.0, 6).window()[3], 548.0);
+        assert_eq!(Layout::new((1856, 1016), 1.0, 80, 0, 96.0, 7).window()[3], 620.0);
+        assert_eq!(Layout::new((1856, 1016), 1.0, 80, 0, 96.0, 7).panel(0)[3], 568.0);
+        // Nothing yet (before the first list): the first tab row's height.
+        assert_eq!(Layout::new((1856, 1016), 1.0, 80, 0, 96.0, 0).window()[3], 548.0);
+    }
+
+    #[test]
+    fn the_crafting_title_and_close_button_are_on_the_crafting_panel() {
+        let l = Layout::new((1856, 1016), 1.0, 80, 20, 96.0, 1);
+        assert_eq!(l.crafting_title(), [1152.0, 186.0 + 20.0]);
+        assert_eq!(
+            l.close()[0] + l.close()[2],
+            l.crafting()[0] + l.crafting()[2],
+            "the close button on its right edge"
+        );
     }
 
     #[test]
     fn slots_are_ten_to_a_row_from_each_panel_s_corner() {
-        let l = Layout::new((1856, 1016), 1.0, 80, 20, 96.0);
-        assert!(near(l.slot(Role::Main, 1), [510.0, 271.0, 40.0, 40.0]), "the first main slot");
-        assert!(near(l.slot(Role::Main, 11), [510.0, 311.0, 40.0, 40.0]), "the first of the second row");
-        assert!(near(l.slot(Role::Trash, 1), [486.0 + 448.0 + 12.0, 186.0 + 40.0 + 365.0, 40.0, 40.0]));
+        let l = Layout::new((1856, 1016), 1.0, 80, 20, 96.0, 1);
+        assert!(near(l.slot(Role::Main, 1), [292.0, 271.0, 40.0, 40.0]), "the first main slot");
+        assert!(near(l.slot(Role::Main, 11), [292.0, 311.0, 40.0, 40.0]), "the first of the second row");
+        assert!(near(l.slot(Role::Trash, 1), [268.0 + 448.0 + 12.0, 186.0 + 40.0 + 365.0, 40.0, 40.0]));
     }
 
     #[test]
     fn a_tall_inventory_makes_both_panels_taller_by_a_row_each_beyond_the_room() {
         // 120 main slots are 12 rows: one row more than fits; the window grows by 40.
-        assert_eq!(Layout::new((1856, 1016), 1.0, 120, 0, 96.0).window()[3], 588.0);
+        assert_eq!(Layout::new((1856, 1016), 1.0, 120, 0, 96.0, 1).window()[3], 588.0);
         // Trash of 40 is 4 rows: one more than the 3 that fit, so the window grows too.
-        assert_eq!(Layout::new((1856, 1016), 1.0, 80, 40, 96.0).window()[3], 588.0);
+        assert_eq!(Layout::new((1856, 1016), 1.0, 80, 40, 96.0, 1).window()[3], 588.0);
         // Within the room: no change.
-        assert_eq!(Layout::new((1856, 1016), 1.0, 110, 30, 96.0).window()[3], 548.0);
+        assert_eq!(Layout::new((1856, 1016), 1.0, 110, 30, 96.0, 1).window()[3], 548.0);
     }
 
     #[test]
     fn the_window_shrinks_to_fit_the_width_or_the_space_above_the_bar() {
         // 884 wide in 800: scaled to 800 / 884.
-        let narrow = Layout::new((800, 600), 1.0, 80, 20, 96.0);
+        let narrow = Layout::new((800, 600), 1.0, 80, 0, 96.0, 1);
         assert!((narrow.scale() - 800.0 / 884.0).abs() < 1e-9);
         assert!(narrow.window()[2] <= 800.0 + 1e-9);
+        // With trash, 1320 wide: 800 / 1320.
+        assert!((Layout::new((800, 600), 1.0, 80, 20, 96.0, 1).scale() - 800.0 / 1320.0).abs() < 1e-9);
         // 548 high in the 504 above a 96 pixel bar in 600: scaled to 504 / 548.
-        let short = Layout::new((1856, 600), 1.0, 80, 0, 96.0);
+        let short = Layout::new((1856, 600), 1.0, 80, 0, 96.0, 1);
         assert!((short.scale() - 504.0 / 548.0).abs() < 1e-9);
         assert!(short.window()[1] >= 0.0 && short.window()[1] + short.window()[3] <= 504.0 + 1e-9);
         // A smaller scale is kept as it is.
-        assert_eq!(Layout::new((1856, 1016), 0.5, 80, 0, 96.0).scale(), 0.5);
+        assert_eq!(Layout::new((1856, 1016), 0.5, 80, 0, 96.0, 1).scale(), 0.5);
     }
 
     #[test]
     fn the_hit_test_finds_slots_the_close_button_and_the_frame() {
-        let l = Layout::new((1856, 1016), 1.0, 80, 20, 96.0);
+        let l = Layout::new((1856, 1016), 1.0, 80, 20, 96.0, 2);
+        let grid = crafting::Grid::new(l.crafting(), l.scale(), 2, &[10, 10], 0);
         let centre = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
-        assert_eq!(l.hit(centre(l.slot(Role::Main, 1))), Some(Hit::Slot { role: Role::Main, slot: 1 }));
-        assert_eq!(l.hit(centre(l.slot(Role::Main, 80))), Some(Hit::Slot { role: Role::Main, slot: 80 }));
-        assert_eq!(l.hit(centre(l.slot(Role::Trash, 20))), Some(Hit::Slot { role: Role::Trash, slot: 20 }));
-        assert_eq!(l.hit(centre(l.close())), Some(Hit::Close));
-        assert_eq!(l.hit((l.window()[0] + 2.0, l.window()[1] + 2.0)), Some(Hit::Window), "the frame's corner");
-        assert_eq!(l.hit((10.0, 10.0)), None, "outside the window");
+        let hit = |p: (f64, f64)| l.hit(p, &grid);
+        assert_eq!(hit(centre(l.slot(Role::Main, 1))), Some(Hit::Slot { role: Role::Main, slot: 1 }));
+        assert_eq!(hit(centre(l.slot(Role::Main, 80))), Some(Hit::Slot { role: Role::Main, slot: 80 }));
+        assert_eq!(hit(centre(l.slot(Role::Trash, 20))), Some(Hit::Slot { role: Role::Trash, slot: 20 }));
+        assert_eq!(hit(centre(l.close())), Some(Hit::Close));
+        assert_eq!(hit((l.window()[0] + 2.0, l.window()[1] + 2.0)), Some(Hit::Window), "the frame's corner");
+        assert_eq!(hit((10.0, 10.0)), None, "outside the window");
+        // The crafting panel's tabs and cells, and the panel's own space between them.
+        assert_eq!(hit(centre(grid.tab(1))), Some(Hit::Crafting(crafting::Hit::Tab(1))));
+        assert_eq!(hit(centre(grid.cell(0, 0))), Some(Hit::Crafting(crafting::Hit::Recipe { row: 0, col: 0 })));
+        assert_eq!(hit(centre(grid.cell(0, 10 - 1))), Some(Hit::Crafting(crafting::Hit::Recipe { row: 0, col: 9 })));
         // A slot number past the inventory's is not a slot.
-        let small = Layout::new((1856, 1016), 1.0, 5, 0, 96.0);
-        assert_eq!(small.hit(centre(small.slot(Role::Main, 6))), Some(Hit::Window), "the empty place of slot 6");
+        let small = Layout::new((1856, 1016), 1.0, 5, 0, 96.0, 1);
+        let none = crafting::Grid::new(small.crafting(), small.scale(), 0, &[], 0);
+        assert_eq!(small.hit(centre(small.slot(Role::Main, 6)), &none), Some(Hit::Window), "the empty place of slot 6");
     }
 
     #[test]
