@@ -64,6 +64,14 @@ No room below: it goes above, its bottom at the slot's top. Never past the windo
 5. `piece()` in `gui.rs` multiplies the tint's alpha by the layer's `opacity` (1 when it has none); tested. Without it the boxes are opaque.
 6. Drawing at the bar's scale (not the shrunk window's), with its own key (what is hovered, the counts it shows, words loaded, arrivals), its quads after the hand's item's. The hovered thing comes from the window's, the queue's and the bar's hits (a quickbar slot with an item: the item's box).
 
+### TT2, second round (from the first pictures beside the game's)
+
+Places, texts, colours and order match. To fix:
+1. A body ends 13 below the last text line's middle, not 8 (a row: 2 below its 36): the edge cuts the last line now.
+2. A recipe's box and its product's box are equally wide: the wider of the two.
+3. The crafting time has the game's clock before it (`utility-sprites` `clock`, 16 x 16, 1 before the number), and the "s" is bold with the number.
+4. A tab's box is dark: frame `tooltip_frame`, the name `default`, white, one line; 26 high.
+
 ## TT3: search (`crafting.rs`, `inventory.rs`, `keybinds.rs`, `main.rs`)
 
 1. `Control::FocusSearch`, `focus-search`, default Ctrl + F; only while the window is open.
