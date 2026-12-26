@@ -14,7 +14,7 @@ One title: the entity's name, style and place as "Character" in the character wi
   The measured character has 90 slots, nine rows. Iron chest: 32 slots and the X are four rows; the panel is 408 high because of the character's nine rows (36 + 360 + 12); with 80 slots both sides come to 368. Steel chest: 48 and the X, five rows, also 408.
 - Preview: a floor of 32 x 32 squares, a light square's middle at the preview's middle, alternating light and dark; dark goes from grey 33 at the top to 76 at the bottom, light is 12 more. The entity in the middle.
 - Lamp: `utility-sprites` `status_working` (green) for "Normal", `status_not_working` (red) for a requester chest "Out of logistic network".
-- Slots over the limit: style `red_inventory_slot` (orange-red), also hovered. The button: `inventory_limit_slot_button` with the picture `set_bar_slot`; its `selected` look while aiming or while a limit is set, hovered its `hovered` look.
+- Slots over the limit: style `closed_inventory_slot` (orange-red), also hovered. The button: `inventory_limit_slot_button` with the picture `set_bar_slot`; its `selected` look while aiming or while a limit is set, hovered its `hovered` look.
 
 **Clicks on slots, with a chest open.** The table of `inventory.md` holds for chest slots and main slots, with these differences:
 

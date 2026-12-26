@@ -434,7 +434,7 @@ fn grey(value: f64) -> [f32; 4] {
 /// The look of a chest slot: the red style when it is over the limit (its hovered look when hovered), else the
 /// character's slot look.
 fn chest_look(gui: &GuiDb, over: bool, hovered: bool, selected: bool) -> Option<&Look> {
-    if over && let Some(style) = gui.buttons.get("red_inventory_slot") {
+    if over && let Some(style) = gui.buttons.get("closed_inventory_slot") {
         return Some(if hovered { &style.hovered } else { &style.normal });
     }
     inventory::character_look(gui, false, hovered, selected)
@@ -564,7 +564,7 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
     }
     let slot_style = gui.buttons.get("inventory_slot");
     let limit_style = gui.buttons.get("inventory_limit_slot_button");
-    let red_style = gui.buttons.get("red_inventory_slot");
+    let red_style = gui.buttons.get("closed_inventory_slot");
     let hovered_styles = [gui.buttons.get("close_button"), slot_style, gui.buttons.get("filter_inventory_slot")];
     for style in hovered_styles.into_iter().chain([red_style, limit_style]).flatten() {
         ui.prepare(&style.hovered);
