@@ -1231,6 +1231,7 @@ impl App {
                     scale: window.scale_factor(),
                     target: tip_target,
                     recipes: &game.world.recipes,
+                    recipes_rev: game.world.recipes_rev,
                     main: &game.world.main_slots,
                 };
                 changed |= self.tooltip.update(ui, renderer, game.gui_db().zip(game.words()), &tip_view);
@@ -1623,8 +1624,8 @@ impl App {
         if !pressed {
             return self.inventory_held.release(&input);
         }
-        // Any press but on the search field ends the typing, also one on the bar or the queue.
-        if !matches!(self.window_hit(), Some(inventory::Hit::Field)) {
+        // A mouse press but one on the search field ends the typing, also one on the bar or the queue.
+        if ends_typing(input, matches!(self.window_hit(), Some(inventory::Hit::Field))) {
             self.inventory.search_set_typing(false);
         }
         // The bar takes its own presses, also with the window open.
@@ -1720,7 +1721,7 @@ impl App {
                 self.set_search_text(next);
             }
             _ => {
-                let next = with_typed(self.inventory.search_text(), text.unwrap_or(""));
+                let next = with_typed(self.inventory.search_text(), typed_chars(text, self.modifiers).unwrap_or(""));
                 self.set_search_text(next);
             }
         }
@@ -2091,10 +2092,6 @@ impl ApplicationHandler for App {
     }
 }
 
-/// The log line for a change to the hand: its item (with how many the inventory holds) or its flip,
-/// None when neither changed.
-/// Whether the character window can be seen in `game`: the character plays and lives, the interface's styles are read,
-/// and the run is not --spectate or offscreen.
 /// What a `tip:` line names: the kind and the name in the data (`item iron-plate`), or `none`.
 fn tip_name(subject: Option<&tooltip::Subject>) -> String {
     match subject {
@@ -2103,6 +2100,16 @@ fn tip_name(subject: Option<&tooltip::Subject>) -> String {
         Some(tooltip::Subject::Group(name)) => format!("group {name}"),
         None => "none".to_string(),
     }
+}
+
+/// Whether a press ends the typing in the search field: a mouse press that isn't on the field. A wheel turn doesn't.
+fn ends_typing(input: Input, on_field: bool) -> bool {
+    matches!(input, Input::Mouse(_)) && !on_field
+}
+
+/// The text a key press types: none while Ctrl, Alt or Super is held (the press is still the field's).
+fn typed_chars(text: Option<&str>, held: ModifiersState) -> Option<&str> {
+    if held.intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER) { None } else { text }
 }
 
 /// The search text with what was typed added: its characters that aren't control characters, up to the most a
@@ -2118,10 +2125,14 @@ fn with_typed(text: &str, typed: &str) -> String {
     next
 }
 
+/// Whether the character window can be seen in `game`: the character plays and lives, the interface's styles are read,
+/// and the run is not --spectate or offscreen.
 fn window_can_show(game: &Game, spectate: bool, offscreen: bool) -> bool {
     !spectate && !offscreen && game.playing && game.world.dead.is_none() && game.gui_db().is_some()
 }
 
+/// The log line for a change to the hand: its item (with how many the inventory holds) or its flip,
+/// None when neither changed.
 fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
     if before.item != after.item {
         return Some(match &after.item {
@@ -2477,6 +2488,23 @@ mod tests {
         assert_eq!(tip_name(Some(&tooltip::Subject::Recipe("transport-belt".into()))), "recipe transport-belt");
         assert_eq!(tip_name(Some(&tooltip::Subject::Group("combat".into()))), "group combat");
         assert_eq!(tip_name(None), "none");
+    }
+
+    #[test]
+    fn only_a_mouse_press_off_the_field_ends_the_typing() {
+        assert!(ends_typing(Input::Mouse(MouseButton::Left), false));
+        assert!(!ends_typing(Input::Mouse(MouseButton::Left), true), "the field's own press");
+        assert!(!ends_typing(Input::WheelUp, false), "a wheel turn");
+        assert!(!ends_typing(Input::WheelDown, false), "a wheel turn");
+    }
+
+    #[test]
+    fn no_text_is_typed_with_ctrl_alt_or_super_held() {
+        assert_eq!(typed_chars(Some("e"), ModifiersState::empty()), Some("e"));
+        assert_eq!(typed_chars(Some("e"), ModifiersState::SHIFT), Some("e"), "shift types capitals");
+        assert_eq!(typed_chars(Some("e"), ModifiersState::CONTROL), None);
+        assert_eq!(typed_chars(Some("e"), ModifiersState::ALT), None);
+        assert_eq!(typed_chars(Some("e"), ModifiersState::SUPER), None);
     }
 
     #[test]

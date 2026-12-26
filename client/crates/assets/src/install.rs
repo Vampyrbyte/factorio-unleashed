@@ -173,23 +173,36 @@ fn dump_folder(install: &Install, mods: &BTreeMap<String, String>) -> Result<Pat
     Ok(cache_dir()?.join("dumps").join(format!("{:016x}", key.0)))
 }
 
-/// Runs `factorio <flag>` with the install's data and mods, in the client's work folder, and returns that folder's
-/// `script-output` once every file in `made` is there. `locale` sets the config's `[general] locale=`, when given.
+/// Runs `factorio <flag>` with the install's data and mods, in the client's work folder of this process
+/// (`dump-work-<pid>`), and calls `read` with that folder's `script-output` once every file in `made` is there. The
+/// folder is removed afterwards, whatever `read` gave. `locale` sets the config's `[general] locale=`, when given.
 /// Blocks while Factorio runs, so call it off the render thread.
-fn run_dump(install: &Install, flag: &str, locale: Option<&str>, made: &[String]) -> Result<PathBuf> {
-    let work = cache_dir()?.join("dump-work");
-    std::fs::create_dir_all(&work)?;
+fn run_dump<T>(
+    install: &Install,
+    flag: &str,
+    locale: Option<&str>,
+    made: &[String],
+    read: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    let work = cache_dir()?.join(format!("dump-work-{}", std::process::id()));
+    // A folder left by an earlier process with the same id must not pass its files for this run's.
+    let _ = std::fs::remove_dir_all(&work);
+    let result = dump_into(install, &work, flag, locale, made).and_then(|written| read(&written));
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+/// The run of [`run_dump`] in `work`: the config is written there, and the output folder is returned once the files
+/// in `made` are there.
+fn dump_into(install: &Install, work: &Path, flag: &str, locale: Option<&str>, made: &[String]) -> Result<PathBuf> {
+    std::fs::create_dir_all(work)?;
     let config = work.join("config.ini");
     let mut text = format!("[path]\nread-data={}\nwrite-data={}\n", install.data_dir().display(), work.display());
     if let Some(locale) = locale {
         text.push_str(&format!("[general]\nlocale={locale}\n"));
     }
     std::fs::write(&config, text)?;
-    // Files left by an earlier run must not pass for this one's.
     let written = work.join("script-output");
-    for file in made {
-        let _ = std::fs::remove_file(written.join(file));
-    }
     let out = Command::new(install.binary())
         .arg("--config")
         .arg(&config)
@@ -206,6 +219,32 @@ fn run_dump(install: &Install, flag: &str, locale: Option<&str>, made: &[String]
     Ok(written)
 }
 
+/// A temporary name beside `path`, for a file that is written whole and then renamed into place.
+fn temp_beside(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp-{}", std::process::id()));
+    path.with_file_name(name)
+}
+
+/// Writes `bytes` to `path` through a temporary file beside it, renamed into place, so that no reader sees part of it.
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = temp_beside(path);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).with_context(|| format!("putting {} in place", path.display()))
+}
+
+/// Copies `from` to `path` the same way as [`write_whole`].
+fn copy_whole(from: &Path, path: &Path) -> Result<()> {
+    let tmp = temp_beside(path);
+    std::fs::copy(from, &tmp)?;
+    std::fs::rename(&tmp, path).with_context(|| format!("putting {} in place", path.display()))
+}
+
+/// Whether a cached dump file can be read as JSON. A file that can't is made again.
+fn cached_is_readable(path: &Path) -> bool {
+    path.is_file() && load_dump(path).is_ok()
+}
+
 /// The data dump for this install and mod set: from the cache, or made now. `mods` is the
 /// running game's active mods and versions (the bridge's `welcome` says them). Blocks while
 /// Factorio runs (seconds for vanilla), so call it off the render thread.
@@ -218,36 +257,42 @@ pub fn ensure_dump(install: &Install, mods: &BTreeMap<String, String>) -> Result
     }
     log::info!("prototype data: running factorio --dump-data for {} mods", mods.len());
     let started = std::time::Instant::now();
-    let written = run_dump(install, "--dump-data", None, &["data-raw-dump.json".to_string()])?;
-    let made = written.join("data-raw-dump.json");
     std::fs::create_dir_all(&dir)?;
-    std::fs::rename(&made, &dump).or_else(|_| std::fs::copy(&made, &dump).map(|_| ()))?;
-    std::fs::write(dir.join("mods.txt"), mods.iter().map(|(n, v)| format!("{n} {v}\n")).collect::<String>())?;
+    run_dump(install, "--dump-data", None, &["data-raw-dump.json".to_string()], |written| {
+        copy_whole(&written.join("data-raw-dump.json"), &dump)
+    })?;
+    write_whole(&dir.join("mods.txt"), mods.iter().map(|(n, v)| format!("{n} {v}\n")).collect::<String>().as_bytes())?;
     log::info!("prototype data: made in {:.1}s, cached {}", started.elapsed().as_secs_f64(), dump.display());
     Ok(dump)
 }
 
 /// The prototype names and descriptions in `language` (`words-<language>.json`, beside the data dump): from the
-/// cache, or made now by `factorio --dump-prototype-locale` and joined from its four kinds of file. Call it after
-/// [`ensure_dump`] has made the cache folder's data, off the render thread.
+/// cache, or made now by `factorio --dump-prototype-locale` and joined from its four kinds of file. A cached file
+/// that can't be read is made again. Call it after [`ensure_dump`] has made the cache folder's data, off the render
+/// thread.
 pub fn ensure_words(install: &Install, mods: &BTreeMap<String, String>, language: &str) -> Result<PathBuf> {
     let dir = dump_folder(install, mods)?;
     let words = dir.join(format!("words-{language}.json"));
-    if words.is_file() {
+    if cached_is_readable(&words) {
         log::info!("prototype words: cached {}", words.display());
         return Ok(words);
+    }
+    if words.is_file() {
+        log::warn!("prototype words: the cached {} can't be read, making it again", words.display());
     }
     log::info!("prototype words: running factorio --dump-prototype-locale in {language}");
     let started = std::time::Instant::now();
     let kinds = ["item", "recipe", "fluid", "item-group"];
     let files: Vec<String> = kinds.iter().map(|kind| format!("{kind}-locale.json")).collect();
-    let written = run_dump(install, "--dump-prototype-locale", Some(language), &files)?;
-    let mut joined = serde_json::Map::new();
-    for (kind, file) in kinds.iter().zip(&files) {
-        joined.insert(kind.to_string(), load_dump(&written.join(file))?);
-    }
+    let joined = run_dump(install, "--dump-prototype-locale", Some(language), &files, |written| {
+        let mut joined = serde_json::Map::new();
+        for (kind, file) in kinds.iter().zip(&files) {
+            joined.insert(kind.to_string(), load_dump(&written.join(file))?);
+        }
+        Ok(serde_json::to_vec(&serde_json::Value::Object(joined))?)
+    })?;
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(&words, serde_json::to_vec(&serde_json::Value::Object(joined))?)?;
+    write_whole(&words, &joined)?;
     log::info!("prototype words: made in {:.1}s, cached {}", started.elapsed().as_secs_f64(), words.display());
     Ok(words)
 }
@@ -306,5 +351,28 @@ mod tests {
     #[test]
     fn config_dir_from_without_the_line() {
         assert_eq!(config_dir_from("nothing", Path::new("/f"), Path::new("/h")), None);
+    }
+
+    #[test]
+    fn a_file_is_put_in_place_through_a_temporary_name_beside_it() {
+        let path = Path::new("/cache/dumps/abc/words-en.json");
+        let tmp = temp_beside(path);
+        assert_eq!(tmp.parent(), path.parent(), "the same folder, so the rename is one step");
+        assert_ne!(tmp, path);
+        assert!(tmp.to_string_lossy().starts_with("/cache/dumps/abc/words-en.json.tmp-"));
+    }
+
+    #[test]
+    fn a_cached_file_that_is_not_json_is_not_readable() {
+        let dir = std::env::temp_dir().join(format!("unleashed-install-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.json");
+        let bad = dir.join("bad.json");
+        write_whole(&good, br#"{"item": {}}"#).unwrap();
+        write_whole(&bad, b"{\"item\": ").unwrap();
+        assert!(cached_is_readable(&good));
+        assert!(!cached_is_readable(&bad), "a file that doesn't parse is made again");
+        assert!(!cached_is_readable(&dir.join("missing.json")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

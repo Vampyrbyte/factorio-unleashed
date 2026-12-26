@@ -232,15 +232,12 @@ impl Ui {
 
     /// The width in pixels of `text` in `font` at the em size `em`, with the same pens as [`Ui::text`]. 0 when the
     /// font can't be read.
-    // The info boxes measure and wrap their lines with these.
-    #[allow(dead_code)]
     pub fn text_width(&mut self, font: &FontStyle, em: f32, text: &str) -> f32 {
         self.layout(&font.from, em, text).map_or(0.0, |line| line.width)
     }
 
     /// `text` in lines no wider than `width` pixels in `font` at the em size `em`, broken at spaces (see
     /// [`wrap_words`]).
-    #[allow(dead_code)]
     pub fn wrap(&mut self, font: &FontStyle, em: f32, text: &str, width: f32) -> Vec<String> {
         wrap_words(text, width, |line| self.text_width(font, em, line))
     }
@@ -411,12 +408,16 @@ pub fn first_face(found: &[bool]) -> usize {
     found.iter().position(|&has| has).unwrap_or(0)
 }
 
-/// The text in lines no wider than `width` as `measure` gives their widths, broken at spaces. A word too wide for a
-/// line is cut where the next character no longer fits, and a character too wide for any line is a line of its own.
-/// Text without spaces is cut the same way. Empty text is one empty line.
-// The info boxes wrap their lines with this (see `Ui::wrap`).
-#[allow(dead_code)]
+/// The text in lines no wider than `width` as `measure` gives their widths. Each paragraph (a part between newlines)
+/// is wrapped on its own, and an empty paragraph is an empty line. A paragraph is broken at spaces. A word too wide
+/// for a line is cut where the next character no longer fits, and a character too wide for any line is a line of its
+/// own. Text without spaces is cut the same way. Empty text is one empty line.
 pub fn wrap_words(text: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
+    text.split('\n').flat_map(|paragraph| wrap_paragraph(paragraph, width, &mut measure)).collect()
+}
+
+/// [`wrap_words`] for one paragraph: no newlines in `text`.
+fn wrap_paragraph(text: &str, width: f32, measure: &mut impl FnMut(&str) -> f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     for word in text.split(' ') {
@@ -723,6 +724,14 @@ mod tests {
     #[test]
     fn empty_text_is_one_empty_line() {
         assert_eq!(wrap_words("", 10.0, chars), [""]);
+    }
+
+    #[test]
+    fn each_paragraph_is_wrapped_on_its_own_and_an_empty_one_is_a_line() {
+        assert_eq!(wrap_words("aa bb\ncc", 5.0, chars), ["aa bb", "cc"], "a new line always breaks");
+        assert_eq!(wrap_words("a\n\nb", 10.0, chars), ["a", "", "b"], "an empty paragraph is an empty line");
+        assert_eq!(wrap_words("a\n", 10.0, chars), ["a", ""], "a trailing newline ends a line");
+        assert_eq!(wrap_words("aa bb\nc", 2.0, chars), ["aa", "bb", "c"]);
     }
 
     #[test]

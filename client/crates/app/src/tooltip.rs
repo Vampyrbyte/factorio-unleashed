@@ -24,7 +24,6 @@ const NAME_H: f64 = 26.0;
 const LINE_H: f64 = 20.0;
 const ROW_H: f64 = 36.0;
 const LINE_PART_H: f64 = 8.0;
-const GAP_H: f64 = 5.0;
 /// The body ends this far below a text's bottom (13 below its last line's middle), and below any other part's
 /// bottom by `PART_END` (a row: 2 below its 36).
 const TEXT_END: f64 = 3.0;
@@ -89,9 +88,6 @@ pub enum Part {
     Line,
     /// The thin grey rule across a recipe's rows, from the indent.
     Rule,
-    /// Blank space.
-    #[allow(dead_code)]
-    Gap,
 }
 
 /// What a box says: its parts in order. The first part is the title when it is a `Title`.
@@ -141,10 +137,7 @@ pub fn recipe_tip(recipe: &Recipe, recipes: &[Recipe], words: &Words, counts: &H
         for (ingredient, state) in recipe.ingredients.iter().zip(states) {
             let (amount, colour) = match state {
                 State::Enough => (format!("{} ×", amount(ingredient.amount)), RowColour::White),
-                State::Makeable => {
-                    let have = counts.get(&ingredient.name).copied().unwrap_or(0.0);
-                    (format!("{} ×", amount((ingredient.amount - have).max(0.0))), RowColour::Orange)
-                }
+                State::Makeable => (format!("{} ×", amount(ingredient.amount)), RowColour::Orange),
                 State::Missing { have } => {
                     (format!("{}/{} ×", amount(have), amount(ingredient.amount)), RowColour::Red)
                 }
@@ -203,85 +196,163 @@ pub enum State {
     Missing { have: f64 },
 }
 
-/// How many steps of making an item by hand a chain may have.
+/// How many steps of making an item by hand a chain may have, and how many recipes one ingredient's chain may visit
+/// (past that, the ingredient is missing).
 const MAX_DEPTH: usize = 8;
+const MAX_VISITS: usize = 2000;
 
 /// The state of each of a recipe's ingredients, in the recipe's order, from what the inventory holds (`have`). An
 /// earlier ingredient takes what it needs, and what is left goes to the later ones. What is missing is made by the
 /// first of `recipes` that has the item as a product, with its own ingredients taken the same way (at most
-/// [`MAX_DEPTH`] steps, never the same recipe twice in one chain). A try that fails gives back what it took. Fluids
-/// are always missing, and so is what can't be made: it takes what there is.
+/// [`MAX_DEPTH`] steps, never the same recipe twice in one chain, and at most [`MAX_VISITS`] recipes visited). An item
+/// being made may not be used up to make itself. A try that fails gives back what it took. Fluids are always
+/// missing, and so is what can't be made: it takes what there is.
 pub fn ingredient_state(recipe: &Recipe, recipes: &[Recipe], have: &HashMap<String, f64>) -> Vec<State> {
-    let mut left = have.clone();
+    ingredient_state_within(recipe, recipes, have, MAX_VISITS)
+}
+
+/// [`ingredient_state`] with at most `visits` recipes visited for each missing ingredient.
+fn ingredient_state_within(
+    recipe: &Recipe,
+    recipes: &[Recipe],
+    have: &HashMap<String, f64>,
+    visits: usize,
+) -> Vec<State> {
+    let mut maker = Maker::new(recipes, have, visits);
+    let own = recipes.iter().position(|r| r.name == recipe.name);
     let mut states = Vec::new();
     for part in &recipe.ingredients {
         if part.fluid {
             states.push(State::Missing { have: 0.0 });
             continue;
         }
-        let here = left.get(&part.name).copied().unwrap_or(0.0);
+        let here = maker.have(&part.name);
         if here >= part.amount {
-            left.insert(part.name.clone(), here - part.amount);
+            maker.set(&part.name, here - part.amount);
             states.push(State::Enough);
             continue;
         }
-        let snapshot = left.clone();
-        let mut chain = vec![recipe.name.clone()];
-        if make(&part.name, part.amount, &mut left, recipes, 0, &mut chain) {
+        let mark = maker.mark();
+        maker.chain = own.into_iter().collect();
+        maker.visited = 0;
+        if maker.make(&part.name, part.amount, 0) {
             states.push(State::Makeable);
         } else {
-            left = snapshot;
-            left.insert(part.name.clone(), 0.0);
+            maker.undo(mark);
+            maker.set(&part.name, 0.0);
             states.push(State::Missing { have: here });
         }
     }
     states
 }
 
-/// Takes `need` of `item` from `left`, making what is missing by the first recipe (not in `chain`) that makes it.
-/// True when it is done. False leaves `left` as the caller gave it, or with the caller's own take of `item` only
-/// when the caller restores it.
-fn make(
-    item: &str,
-    need: f64,
-    left: &mut HashMap<String, f64>,
-    recipes: &[Recipe],
-    depth: usize,
-    chain: &mut Vec<String>,
-) -> bool {
-    let here = left.get(item).copied().unwrap_or(0.0);
-    if here >= need {
-        left.insert(item.to_string(), here - need);
-        return true;
-    }
-    if depth >= MAX_DEPTH {
-        return false;
-    }
-    let Some((recipe, made)) =
-        recipes.iter().filter(|r| !chain.contains(&r.name)).find_map(|r| yield_of(r, item).map(|made| (r, made)))
-    else {
-        return false;
-    };
-    let crafts = ((need - here) / made).ceil();
-    let snapshot = left.clone();
-    chain.push(recipe.name.clone());
-    let done = recipe
-        .ingredients
-        .iter()
-        .all(|part| !part.fluid && make(&part.name, part.amount * crafts, left, recipes, depth + 1, chain));
-    chain.pop();
-    if done {
-        // The surplus of the crafts is dropped: what was there is taken.
-        left.insert(item.to_string(), 0.0);
-    } else {
-        *left = snapshot;
-    }
-    done
+/// The state of making items for one ingredient list: what the inventory holds, the recipes that make each item, and
+/// a log of each change, so that a failed try is undone by its log instead of a copy.
+struct Maker<'a> {
+    recipes: &'a [Recipe],
+    /// The recipes that make each item (as an item product), in the recipes' order, with what one craft makes.
+    makers: HashMap<&'a str, Vec<(usize, f64)>>,
+    left: HashMap<String, f64>,
+    /// Each change to `left`: the item and its value before the change.
+    log: Vec<(String, f64)>,
+    /// The recipes in the chain being tried (by index), and the items being made in it.
+    chain: Vec<usize>,
+    making: Vec<String>,
+    /// The recipes visited for the ingredient being made, and the most that may be.
+    visited: usize,
+    limit: usize,
 }
 
-/// How many of `item` one craft of `recipe` makes, if it makes it (an item product with an amount).
-fn yield_of(recipe: &Recipe, item: &str) -> Option<f64> {
-    recipe.products.iter().find(|p| !p.fluid && p.name == item).map(|p| p.amount).filter(|a| *a > 0.0)
+impl<'a> Maker<'a> {
+    fn new(recipes: &'a [Recipe], have: &HashMap<String, f64>, limit: usize) -> Maker<'a> {
+        let mut makers: HashMap<&'a str, Vec<(usize, f64)>> = HashMap::new();
+        for (index, recipe) in recipes.iter().enumerate() {
+            for product in recipe.products.iter().filter(|p| !p.fluid && p.amount > 0.0) {
+                let list = makers.entry(product.name.as_str()).or_default();
+                if !list.iter().any(|(i, _)| *i == index) {
+                    list.push((index, product.amount));
+                }
+            }
+        }
+        Maker {
+            recipes,
+            makers,
+            left: have.clone(),
+            log: Vec::new(),
+            chain: Vec::new(),
+            making: Vec::new(),
+            visited: 0,
+            limit,
+        }
+    }
+
+    fn have(&self, item: &str) -> f64 {
+        self.left.get(item).copied().unwrap_or(0.0)
+    }
+
+    /// Sets what is left of `item`, keeping its old value in the log.
+    fn set(&mut self, item: &str, value: f64) {
+        let old = self.have(item);
+        self.log.push((item.to_string(), old));
+        self.left.insert(item.to_string(), value);
+    }
+
+    /// The log's length now: what `undo` goes back to.
+    fn mark(&self) -> usize {
+        self.log.len()
+    }
+
+    /// Undoes every change after `mark`, newest first.
+    fn undo(&mut self, mark: usize) {
+        while self.log.len() > mark {
+            if let Some((item, old)) = self.log.pop() {
+                self.left.insert(item, old);
+            }
+        }
+    }
+
+    /// Takes `need` of `item`, making what is missing by the first recipe (not in the chain) that makes it. True when
+    /// it is done; a try that fails is undone by the caller (with `undo`). An item being made is never taken.
+    fn make(&mut self, item: &str, need: f64, depth: usize) -> bool {
+        if self.making.iter().any(|m| m == item) {
+            return false;
+        }
+        let here = self.have(item);
+        if here >= need {
+            self.set(item, here - need);
+            return true;
+        }
+        if depth >= MAX_DEPTH {
+            return false;
+        }
+        let Some((index, made)) =
+            self.makers.get(item).and_then(|list| list.iter().find(|(i, _)| !self.chain.contains(i)).copied())
+        else {
+            return false;
+        };
+        self.visited += 1;
+        if self.visited > self.limit {
+            return false;
+        }
+        let crafts = ((need - here) / made).ceil();
+        let mark = self.mark();
+        let recipes = self.recipes;
+        self.chain.push(index);
+        self.making.push(item.to_string());
+        let done = recipes[index]
+            .ingredients
+            .iter()
+            .all(|part| !part.fluid && self.make(&part.name, part.amount * crafts, depth + 1));
+        self.chain.pop();
+        self.making.pop();
+        if done {
+            // The surplus of the crafts is dropped: what was there is taken.
+            self.set(item, 0.0);
+        } else {
+            self.undo(mark);
+        }
+        done
+    }
 }
 
 /// Where a box goes: its top left, in window pixels, for a box of `size` (window pixels) at `anchor` (a rectangle
@@ -363,7 +434,6 @@ fn height_of(part: &Part, lines: usize) -> f64 {
         Part::Name(_) => NAME_H,
         Part::Row { .. } => ROW_H,
         Part::Line | Part::Rule => LINE_PART_H,
-        Part::Gap => GAP_H,
     }
 }
 
@@ -384,7 +454,7 @@ fn content_width(part: &Part, lines: &[String], m: &mut impl Measure) -> f64 {
             INDENT + CLOCK + CLOCK_GAP + m.width(Face::Bold, number) + m.width(Face::Plain, &rest)
         }
         Part::Rule => INDENT,
-        Part::Line | Part::Gap | Part::Name(_) => 0.0,
+        Part::Line | Part::Name(_) => 0.0,
     }
 }
 
@@ -453,6 +523,7 @@ struct Key {
     scale: f64,
     /// What the inventory holds, by item (the counts the recipes' rows show).
     have: Vec<(String, u32)>,
+    recipes_rev: u64,
     arrivals: u64,
 }
 
@@ -472,6 +543,8 @@ pub struct View<'a> {
     pub target: Option<Target>,
     /// The hand-craftable recipes (the world's) and the character's main inventory.
     pub recipes: &'a [Recipe],
+    /// The revision of `recipes`: a new list draws the box again.
+    pub recipes_rev: u64,
     pub main: &'a [Slot],
 }
 
@@ -500,6 +573,7 @@ impl Tooltip {
             window: view.window,
             scale: view.scale,
             have: counts_of(view.main).into_iter().collect(),
+            recipes_rev: view.recipes_rev,
             arrivals: ui.arrivals,
         };
         if self.drawn.as_ref() == Some(&key) {
@@ -541,7 +615,27 @@ fn tips_for(
     }
 }
 
-/// Draws the boxes of `target`: each placed where its anchor says, the product's box 5 lower than the recipe's.
+/// Where the boxes of a stack go (window pixels): the boxes, as `sizes` (each as wide as the widest, the same width),
+/// are one box of their total height, placed by [`place`] at `anchor`, and stacked top to bottom `gap` apart.
+pub fn stack_at(anchor: [f64; 4], sizes: &[[f64; 2]], gap: f64, shift: f64, window: (u32, u32)) -> Vec<[f64; 2]> {
+    if sizes.is_empty() {
+        return Vec::new();
+    }
+    let width = sizes.iter().map(|size| size[0]).fold(0.0, f64::max);
+    let height = sizes.iter().map(|size| size[1]).sum::<f64>() + gap * (sizes.len() - 1) as f64;
+    let [x, mut y] = place(anchor, [width, height], shift, window);
+    sizes
+        .iter()
+        .map(|size| {
+            let at = [x, y];
+            y += size[1] + gap;
+            at
+        })
+        .collect()
+}
+
+/// Draws the boxes of `target`: the recipe's box, and its product's box below it (`PRODUCT_GAP` apart), placed as one
+/// stack so that they never overlap.
 fn draw_target(
     ui: &mut Ui,
     renderer: &mut Renderer,
@@ -553,17 +647,13 @@ fn draw_target(
 ) {
     let s = view.scale;
     let counts: HashMap<String, f64> = counts_of(view.main).into_iter().map(|(k, v)| (k, f64::from(v))).collect();
-    let mut anchor = target.anchor;
-    let mut shift = target.shift;
     let tips = tips_for(&target.subject, words, gui, view.recipes, &counts);
     let mut laid: Vec<Laid> = tips.iter().map(|tip| lay_out(tip, &mut Faces { ui: &mut *ui, gui, scale: s })).collect();
     same_width(&mut laid);
-    for (tip, laid) in tips.iter().zip(&laid) {
-        let size = [laid.width * s, laid.height() * s];
-        let at = place(anchor, size, shift, view.window);
+    let sizes: Vec<[f64; 2]> = laid.iter().map(|l| [l.width * s, l.height() * s]).collect();
+    let ats = stack_at(target.anchor, &sizes, PRODUCT_GAP * s, target.shift, view.window);
+    for ((tip, laid), at) in tips.iter().zip(&laid).zip(ats) {
         draw_tip(ui, renderer, gui, tip, laid, at, s, out);
-        anchor = [at[0], at[1] + size[1] + PRODUCT_GAP * s, 0.0, 0.0];
-        shift = 0.0;
     }
 }
 
@@ -712,7 +802,7 @@ fn draw_tip(
                 let w = width - (INDENT + SIDE) * s;
                 fill(ui, renderer, out, [left, y + (top + 3.0) * s, w, s], RULE);
             }
-            Part::Title(_) | Part::Name(_) | Part::Gap => {}
+            Part::Title(_) | Part::Name(_) => {}
         }
     }
 }
@@ -821,19 +911,19 @@ mod tests {
     }
 
     #[test]
-    fn rows_lines_and_gaps_have_their_heights() {
+    fn rows_and_lines_have_their_heights() {
         let row = Part::Row {
             icon: IconOf::Item("x".into()),
             amount: "1 ×".into(),
             name: "n".into(),
             colour: RowColour::White,
         };
-        let tip = Tip { parts: vec![Part::Heading("H".into()), row, Part::Line, Part::Gap, Part::Rule] };
+        let tip = Tip { parts: vec![Part::Heading("H".into()), row, Part::Line, Part::Rule] };
         let laid = lay_out(&tip, &mut Fake);
         let tops: Vec<f64> = laid.parts.iter().map(|p| p.top).collect();
-        assert_eq!(tops, [4.0, 24.0, 60.0, 68.0, 73.0]);
-        // The parts end at 81; the last is a rule 8 high, so the body ends 2 below that bottom, at 83.
-        assert_eq!(laid.body_h, 81.0 + PART_END);
+        assert_eq!(tops, [4.0, 24.0, 60.0, 68.0]);
+        // The parts end at 76; the last is a rule 8 high, so the body ends 2 below that bottom, at 78.
+        assert_eq!(laid.body_h, 76.0 + PART_END);
     }
 
     #[test]
@@ -867,6 +957,18 @@ mod tests {
         // Without a description, and without a stack size, the item has its title alone.
         let bare = item_tip("gear", &words, &HashMap::new());
         assert_eq!(bare.parts, [Part::Title("gear".into())]);
+    }
+
+    #[test]
+    fn a_stack_at_the_bottom_goes_above_its_slot_without_overlap() {
+        let window = (1000, 800);
+        // A queue slot at the bottom: the recipe's box (50 high) and its product's (40) stack 5 apart above it.
+        let slot = [100.0, 760.0, 40.0, 40.0];
+        let ats = stack_at(slot, &[[200.0, 50.0], [120.0, 40.0]], 5.0, 8.0, window);
+        assert_eq!(ats, [[148.0, 665.0], [148.0, 720.0]], "the stack's bottom is the slot's top");
+        assert!(ats[1][1] >= ats[0][1] + 50.0 + 5.0 - 1e-9, "the product's box starts below the recipe's");
+        assert!(ats[1][1] + 40.0 <= slot[1] + 1e-9, "the product's box ends above the slot");
+        assert!(stack_at(slot, &[], 5.0, 8.0, window).is_empty());
     }
 
     #[test]
@@ -1005,14 +1107,53 @@ mod tests {
     }
 
     #[test]
-    fn a_makeable_row_shows_what_is_missing_in_orange() {
-        // Two gears are needed and one is held: the second is made from two plates, so it is orange, and 1 is missing.
+    fn a_makeable_row_shows_the_amount_the_recipe_needs_in_orange() {
+        // Two gears are needed and one is held: the second is made from two plates, so it is orange, and the row
+        // shows the 2 the recipe needs (what is missing is 1, but that is not what the row says).
         let gear = recipe("gear", 0.5, &[("iron-plate", 2.0)], &[("gear", 1.0)]);
         let top = recipe("top", 1.0, &[("gear", 2.0)], &[("top", 1.0)]);
         let recipes = [gear];
         let tip = recipe_tip(&top, &recipes, &Words::default(), &have(&[("iron-plate", 2.0), ("gear", 1.0)]));
         let Part::Row { amount, colour, .. } = &tip.parts[2] else { panic!("the row") };
-        assert_eq!((amount.as_str(), *colour), ("1 ×", RowColour::Orange), "2 gears needed, 1 held: 1 missing");
+        assert_eq!((amount.as_str(), *colour), ("2 ×", RowColour::Orange), "2 gears needed, 1 held");
+    }
+
+    #[test]
+    fn an_orange_row_shows_its_need_when_an_earlier_ingredient_took_some() {
+        // The first gear takes one of the two held, so the second needs 2 and has 1: it is made from two plates, and
+        // its row shows the 2 it needs.
+        let gear = recipe("gear", 0.5, &[("iron-plate", 2.0)], &[("gear", 1.0)]);
+        let top = recipe("top", 1.0, &[("gear", 1.0), ("gear", 2.0)], &[("top", 1.0)]);
+        let recipes = [gear];
+        let tip = recipe_tip(&top, &recipes, &Words::default(), &have(&[("iron-plate", 2.0), ("gear", 2.0)]));
+        let Part::Row { amount, colour, .. } = &tip.parts[3] else { panic!("the second row") };
+        assert_eq!((amount.as_str(), *colour), ("2 ×", RowColour::Orange));
+    }
+
+    #[test]
+    fn a_chain_past_its_visit_limit_is_missing() {
+        // x from y, y from z, z from plate: three recipes visited for x. Three visits make it; two do not.
+        let top = recipe("top", 1.0, &[("x", 1.0)], &[("top", 1.0)]);
+        let recipes = [
+            recipe("make-x", 1.0, &[("y", 1.0)], &[("x", 1.0)]),
+            recipe("make-y", 1.0, &[("z", 1.0)], &[("y", 1.0)]),
+            recipe("make-z", 1.0, &[("plate", 1.0)], &[("z", 1.0)]),
+        ];
+        let held = have(&[("plate", 1.0)]);
+        assert_eq!(ingredient_state_within(&top, &recipes, &held, 3), [State::Makeable]);
+        assert_eq!(ingredient_state_within(&top, &recipes, &held, 2), [State::Missing { have: 0.0 }]);
+        assert_eq!(ingredient_state(&top, &recipes, &held), [State::Makeable], "the game's limit is far above");
+    }
+
+    #[test]
+    fn an_item_being_made_is_not_used_up_to_make_itself() {
+        // A from B and B from A, one A held and two needed: the held A may not make the B that makes the A.
+        let top = recipe("top", 1.0, &[("a", 2.0)], &[("top", 1.0)]);
+        let recipes =
+            [recipe("make-a", 1.0, &[("b", 1.0)], &[("a", 1.0)]), recipe("make-b", 1.0, &[("a", 1.0)], &[("b", 1.0)])];
+        assert_eq!(ingredient_state(&top, &recipes, &have(&[("a", 1.0)])), [State::Missing { have: 1.0 }]);
+        // With the second A held, nothing needs making.
+        assert_eq!(ingredient_state(&top, &recipes, &have(&[("a", 2.0)])), [State::Enough]);
     }
 
     #[test]

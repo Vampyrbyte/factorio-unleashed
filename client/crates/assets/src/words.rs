@@ -59,13 +59,31 @@ impl Words {
     }
 
     /// The words of the joined dump: `{"item": {"names": {}, "descriptions": {}}, "recipe": .., "fluid": ..,
-    /// "item-group": ..}`. Names are taken as they are; descriptions are made [`plain`].
+    /// "item-group": ..}`. All the names are read first, so that a linked name (`[item=x]`) in a name or a description
+    /// shows the name of `x` in the language; then each name and description is made [`plain`].
     fn from_dump(value: &Value) -> Self {
+        let raw = |kind: &str| -> HashMap<String, String> {
+            let names = value.get(kind).and_then(|s| s.get("names")).and_then(Value::as_object);
+            names
+                .into_iter()
+                .flatten()
+                .map(|(proto, name)| (proto.clone(), name.as_str().unwrap_or(proto.as_str()).to_string()))
+                .collect()
+        };
+        let (items, recipes, fluids) = (raw("item"), raw("recipe"), raw("fluid"));
+        let linked = |tag: &str, proto: &str| -> Option<String> {
+            match tag {
+                "item" => items.get(proto).cloned(),
+                "recipe" => recipes.get(proto).cloned(),
+                "fluid" => fluids.get(proto).cloned(),
+                _ => None,
+            }
+        };
         Self {
-            items: kind_words(value, "item"),
-            recipes: kind_words(value, "recipe"),
-            fluids: kind_words(value, "fluid"),
-            groups: kind_words(value, "item-group"),
+            items: kind_words(value, "item", &linked),
+            recipes: kind_words(value, "recipe", &linked),
+            fluids: kind_words(value, "fluid", &linked),
+            groups: kind_words(value, "item-group", &linked),
             ui: HashMap::new(),
         }
     }
@@ -96,25 +114,30 @@ impl Words {
     }
 }
 
-/// The names and descriptions of one kind of the joined dump. A name that isn't a string is the prototype's name.
-fn kind_words(value: &Value, kind: &str) -> HashMap<String, Word> {
+/// The names and descriptions of one kind of the joined dump, made plain with `linked`. A name that isn't a string
+/// is the prototype's name.
+fn kind_words(value: &Value, kind: &str, linked: &dyn Fn(&str, &str) -> Option<String>) -> HashMap<String, Word> {
     let section = value.get(kind);
     let names = section.and_then(|s| s.get("names")).and_then(Value::as_object);
     let descriptions = section.and_then(|s| s.get("descriptions")).and_then(Value::as_object);
     let mut words = HashMap::new();
     for (proto, name) in names.into_iter().flatten() {
-        let name = name.as_str().unwrap_or(proto.as_str()).to_string();
-        let description =
-            descriptions.and_then(|d| d.get(proto)).and_then(Value::as_str).map(plain).unwrap_or_default();
+        let name = plain(name.as_str().unwrap_or(proto.as_str()), linked);
+        let description = descriptions
+            .and_then(|d| d.get(proto))
+            .and_then(Value::as_str)
+            .map(|text| plain(text, linked))
+            .unwrap_or_default();
         words.insert(proto.clone(), Word { name, description });
     }
     words
 }
 
 /// The text with its rich text taken away. Colour and font tags are removed; `[item=x]`, `[fluid=x]` and
-/// `[recipe=x]`, and the tags that name an entity, a technology, a signal and the like, become `x`. Any other
-/// bracketed text stays. A literal `\n` is a new line, and a line with [`NO_KEY_MARKER`] is left out.
-pub fn plain(text: &str) -> String {
+/// `[recipe=x]` become the name `linked` gives `x` in that kind (`x` itself when it gives none), and the tags that
+/// name an entity, a technology, a signal and the like become `x`. Any other bracketed text stays. A literal `\n` is
+/// a new line, and a line with [`NO_KEY_MARKER`] is left out.
+pub fn plain(text: &str, linked: &dyn Fn(&str, &str) -> Option<String>) -> String {
     let text = text.replace("\\n", "\n");
     let kept: Vec<&str> = text.split('\n').filter(|line| !line.contains(NO_KEY_MARKER)).collect();
     let text = kept.join("\n");
@@ -127,8 +150,8 @@ pub fn plain(text: &str) -> String {
         let after = &rest[1..];
         let Some(end) = after.find(']') else { break };
         let inner = &after[..end];
-        match tag_text(inner) {
-            Some(shown) => out.push_str(shown),
+        match tag_text(inner, linked) {
+            Some(shown) => out.push_str(&shown),
             None => {
                 out.push('[');
                 out.push_str(inner);
@@ -141,13 +164,17 @@ pub fn plain(text: &str) -> String {
     out
 }
 
-/// What a tag's inside shows: `Some("")` for a colour or font tag, the value for a tag of [`VALUE_TAGS`], else None.
-fn tag_text(inner: &str) -> Option<&str> {
+/// What a tag's inside shows: `Some("")` for a colour or font tag, the linked name for an item, fluid or recipe tag
+/// (see [`plain`]), the value for another tag of [`VALUE_TAGS`], else None.
+fn tag_text(inner: &str, linked: &dyn Fn(&str, &str) -> Option<String>) -> Option<String> {
     match inner.split_once('=') {
-        Some(("color" | "font", _)) => Some(""),
-        Some((tag, value)) if VALUE_TAGS.contains(&tag) => Some(value),
+        Some(("color" | "font", _)) => Some(String::new()),
+        Some((tag @ ("item" | "fluid" | "recipe"), value)) => {
+            Some(linked(tag, value).unwrap_or_else(|| value.to_string()))
+        }
+        Some((tag, value)) if VALUE_TAGS.contains(&tag) => Some(value.to_string()),
         Some(_) => None,
-        None if matches!(inner, "/color" | "/font") => Some(""),
+        None if matches!(inner, "/color" | "/font") => Some(String::new()),
         None => None,
     }
 }
@@ -189,7 +216,7 @@ mod tests {
     fn dump() -> Value {
         json!({
             "item": {
-                "names": {"plate": "Plate", "gear": "Gear", "bad": 3},
+                "names": {"plate": "Plate", "gear": "Gear", "bad": 3, "tinted": "[color=1,0,0]Tinted[/color] item"},
                 "descriptions": {"plate": "A [color=1,0,0]flat[/color] [item=gear] piece.\\nSecond line."}
             },
             "recipe": {"names": {"belt": "Belt"}, "descriptions": {}},
@@ -204,6 +231,7 @@ mod tests {
         assert_eq!(words.item("plate"), "Plate");
         assert_eq!(words.item("gear"), "Gear");
         assert_eq!(words.item("bad"), "bad", "a name that isn't a string is the prototype's");
+        assert_eq!(words.item("tinted"), "Tinted item", "a name is made plain too");
         assert_eq!(words.item("missing"), "missing", "no entry: the name asked for");
         assert_eq!(words.recipe("belt"), "Belt");
         assert_eq!(words.fluid("water"), "Water");
@@ -214,32 +242,46 @@ mod tests {
     #[test]
     fn descriptions_are_made_plain() {
         let words = Words::from_dump(&dump());
-        assert_eq!(words.items["plate"].description, "A flat gear piece.\nSecond line.");
+        assert_eq!(words.items["plate"].description, "A flat Gear piece.\nSecond line.", "the linked item's name");
         assert_eq!(words.items["gear"].description, "", "no description: empty");
+    }
+
+    /// The linked names of the tests: only `iron-plate` (an item) and `pipe` (a fluid) have one.
+    fn linked(tag: &str, proto: &str) -> Option<String> {
+        match (tag, proto) {
+            ("item", "iron-plate") => Some("Iron plate".into()),
+            ("fluid", "pipe") => Some("Pipe fluid".into()),
+            _ => None,
+        }
     }
 
     #[test]
     fn plain_takes_colour_and_font_tags_away() {
-        assert_eq!(plain("[color=1,0.5,0]Iron[/color] plate"), "Iron plate");
-        assert_eq!(plain("[font=default-bold]Bold[/font]"), "Bold");
+        assert_eq!(plain("[color=1,0.5,0]Iron[/color] plate", &linked), "Iron plate");
+        assert_eq!(plain("[font=default-bold]Bold[/font]", &linked), "Bold");
     }
 
     #[test]
-    fn plain_shows_the_name_of_a_linked_thing() {
-        assert_eq!(plain("[item=iron-plate] and [recipe=belt]"), "iron-plate and belt");
-        assert_eq!(plain("[entity=pipe] [virtual-signal=signal-A] [img=item/gear]"), "pipe signal-A item/gear");
+    fn plain_shows_the_name_of_a_linked_thing_in_the_language() {
+        // A linked item or fluid shows its name from the lookup; one it doesn't know shows the value.
+        assert_eq!(plain("[item=iron-plate] and [recipe=belt]", &linked), "Iron plate and belt");
+        assert_eq!(plain("[fluid=pipe] [item=gear]", &linked), "Pipe fluid gear");
+        assert_eq!(
+            plain("[entity=pipe] [virtual-signal=signal-A] [img=item/gear]", &linked),
+            "pipe signal-A item/gear"
+        );
     }
 
     #[test]
     fn plain_keeps_other_brackets_and_a_lone_bracket() {
-        assert_eq!(plain("[unknown=x] and [/item] stay"), "[unknown=x] and [/item] stay");
-        assert_eq!(plain("open [ bracket"), "open [ bracket");
+        assert_eq!(plain("[unknown=x] and [/item] stay", &linked), "[unknown=x] and [/item] stay");
+        assert_eq!(plain("open [ bracket", &linked), "open [ bracket");
     }
 
     #[test]
     fn plain_makes_new_lines_and_leaves_out_key_lines() {
-        assert_eq!(plain("one\\ntwo"), "one\ntwo");
-        assert_eq!(plain("Press X\nKEY-CODE-NOT-DEFINE-IN-HEADLESS-MODE\nKept"), "Press X\nKept");
+        assert_eq!(plain("one\\ntwo", &linked), "one\ntwo");
+        assert_eq!(plain("Press X\nKEY-CODE-NOT-DEFINE-IN-HEADLESS-MODE\nKept", &linked), "Press X\nKept");
     }
 
     #[test]
