@@ -11,8 +11,8 @@ One title: the entity's name, style and place as "Character" in the character wi
 - Left panel: "Character" (style `default`, white) with its middle 18 below the panel's top, 12 in; slots from (12, 36), ten to a row.
 - Right panel: the status lamp (16 x 16) with its middle at (20, 18) and the status text (`default`, white) from x = 32 on the same line. The preview: 400 x 152 at (12, 36). The slots from (12, 196), ten to a row.
   After the last slot, as one more cell, the limit button, when the chest has a limit (`bar` sent).
-  Iron chest: 32 slots and the X are four rows; the panel is 408 high because of the character's nine rows (36 + 360 + 12). Steel chest: 48 and the X, five rows, also 408.
-- Preview: a floor of 32 x 32 squares, one square's middle at the preview's middle, alternating light and dark; dark goes from grey 33 at the top to 76 at the bottom, light is 12 more. The entity in the middle.
+  The measured character has 90 slots, nine rows. Iron chest: 32 slots and the X are four rows; the panel is 408 high because of the character's nine rows (36 + 360 + 12); with 80 slots both sides come to 368. Steel chest: 48 and the X, five rows, also 408.
+- Preview: a floor of 32 x 32 squares, a light square's middle at the preview's middle, alternating light and dark; dark goes from grey 33 at the top to 76 at the bottom, light is 12 more. The entity in the middle.
 - Lamp: `utility-sprites` `status_working` (green) for "Normal", `status_not_working` (red) for a requester chest "Out of logistic network".
 - Slots over the limit: style `red_inventory_slot` (orange-red), also hovered. The button: `inventory_limit_slot_button` with the picture `set_bar_slot`; its `selected` look while aiming or while a limit is set, hovered its `hovered` look.
 
@@ -51,7 +51,7 @@ A chest isn't sorted: a stack stays where it was put. E closes the window (not o
 2. The status text is looked up in `words.ui` with (`entity-status`, the bridge's status with `_` as `-`), not with `ui()`, which gives the key when it is missing; missing: no text. No status: `normal`. `normal` and `working` have the lamp `status_working`, every other status `status_not_working`.
 3. The preview: the floor's squares are fills, each one grey (by its middle's height), cut to 400 x 152. The entity: `Graphics::entity_picture(name)` (`resolve_layers` with `Selector::default()`), reached through `Game`, drawn by a new `Ui::picture(out, layers, middle, s)`: a layer's size is `[rect.w, rect.h] * layer.scale * s`, centred on `middle + shift * 32 * s`; shadow layers are left out.
 4. Tooltips for chest slots as for main slots; `tooltip::Subject` gets `Text(String)`, a dark box as a tab's, for the limit button: `ui("gui", "set-inventory-bar-title")`.
-Tests: every measured place for 80 + 32 and 80 + 48 slots, no `bar`, a small window that shrinks it, hits.
+Tests: every measured place for 90 + 32 and 90 + 48 slots, 80 + 32 is 368 high, no `bar`, a small window that shrinks it, hits.
 
 ## CH2b: opening and closing (`app`)
 
