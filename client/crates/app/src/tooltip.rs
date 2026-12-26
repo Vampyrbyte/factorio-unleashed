@@ -10,6 +10,7 @@ use unleashed_protocol::{Part as Ingredient, Recipe};
 use unleashed_render::{Renderer, UiQuad};
 
 use crate::hand::Slot;
+use crate::inventory::fit;
 use crate::ui::{Align, BLACK, TextAt, Ui, WHITE};
 
 /// The box's side padding: a line's text is this far from its edges (px at interface scale 1).
@@ -18,10 +19,19 @@ const SIDE: f64 = 8.0;
 const TOP_PAD: f64 = 4.0;
 /// The heights of the parts (px at interface scale 1).
 const TITLE_H: f64 = 30.0;
+/// A dark box's one line (a group's name): 26 high.
+const NAME_H: f64 = 26.0;
 const LINE_H: f64 = 20.0;
 const ROW_H: f64 = 36.0;
 const LINE_PART_H: f64 = 8.0;
 const GAP_H: f64 = 5.0;
+/// The body ends this far below a text's bottom (13 below its last line's middle), and below any other part's
+/// bottom by `PART_END` (a row: 2 below its 36).
+const TEXT_END: f64 = 3.0;
+const PART_END: f64 = 2.0;
+/// The game's clock before a crafting time's number: 16 across, and 1 px to the number (px at scale 1).
+const CLOCK: f64 = 16.0;
+const CLOCK_GAP: f64 = 1.0;
 /// Texts wrap at this width, and a recipe's rows and crafting time start this far in.
 const WRAP: f64 = 356.0;
 const INDENT: f64 = 44.0;
@@ -63,6 +73,8 @@ pub enum RowColour {
 pub enum Part {
     /// The box's title, on its own band above the body.
     Title(String),
+    /// A dark box's one line of text, in the default face: a crafting group's tab. Such a box has no body.
+    Name(String),
     /// A text, wrapped at 356 pixels.
     Text(String),
     /// A label and its value on one line ("Stack size: 100").
@@ -71,7 +83,7 @@ pub enum Part {
     Heading(String),
     /// An ingredient or a product: its icon, its amount ("1 ×") and its name, in a colour.
     Row { icon: IconOf, amount: String, name: String, colour: RowColour },
-    /// A crafting time: its number is drawn bold ("0.5 s Crafting time").
+    /// A crafting time, with the clock before it: its number and unit are drawn bold ("0.5 s Crafting time").
     Time(String),
     /// The body line: a dark pixel above a light one, across the box.
     Line,
@@ -153,9 +165,9 @@ pub fn recipe_tip(recipe: &Recipe, recipes: &[Recipe], words: &Words, counts: &H
     Tip { parts }
 }
 
-/// The box of a crafting group: its name, as its one title.
+/// The box of a crafting group: its name, as the one line of a dark box.
 pub fn group_tip(group: &str, words: &Words) -> Tip {
-    Tip { parts: vec![Part::Title(words.group(group).to_string())] }
+    Tip { parts: vec![Part::Name(words.group(group).to_string())] }
 }
 
 /// A row for an ingredient or a product: its icon and name (an item's or a fluid's) with its amount and colour.
@@ -348,6 +360,7 @@ fn height_of(part: &Part, lines: usize) -> f64 {
     match part {
         Part::Text(_) => LINE_H * lines as f64,
         Part::Title(_) | Part::Pair { .. } | Part::Heading(_) | Part::Time(_) => LINE_H,
+        Part::Name(_) => NAME_H,
         Part::Row { .. } => ROW_H,
         Part::Line | Part::Rule => LINE_PART_H,
         Part::Gap => GAP_H,
@@ -367,37 +380,54 @@ fn content_width(part: &Part, lines: &[String], m: &mut impl Measure) -> f64 {
             INDENT + m.width(Face::Bold, amount) + m.width(Face::Plain, &format!(" {name}"))
         }
         Part::Time(text) => {
-            let (number, rest) = split_number(text);
-            INDENT + m.width(Face::Bold, number) + m.width(Face::Plain, &rest)
+            let (number, rest) = split_time(text);
+            INDENT + CLOCK + CLOCK_GAP + m.width(Face::Bold, number) + m.width(Face::Plain, &rest)
         }
         Part::Rule => INDENT,
-        Part::Line | Part::Gap => 0.0,
+        Part::Line | Part::Gap | Part::Name(_) => 0.0,
     }
 }
 
-/// A time's text split into its number (drawn bold) and the rest, which keeps its leading space.
-fn split_number(text: &str) -> (&str, String) {
-    match text.split_once(' ') {
-        Some((number, rest)) => (number, format!(" {rest}")),
+/// A time's text split into its number and unit, which are drawn bold ("0.5 s"), and the rest, which keeps its
+/// leading space. The unit is the second word: a text with fewer words is all bold.
+fn split_time(text: &str) -> (&str, String) {
+    match text.match_indices(' ').nth(1) {
+        Some((i, _)) => (&text[..i], text[i..].to_string()),
         None => (text, String::new()),
     }
 }
 
+/// Makes every box as wide as the widest of them: a recipe's box and its product's box.
+pub fn same_width(laid: &mut [Laid]) {
+    let widest = laid.iter().map(|l| l.width).fold(0.0, f64::max);
+    for l in laid {
+        l.width = widest;
+    }
+}
+
 /// Lays a box out: its width (the widest part's text plus the padding on each side), the title band and the body.
-/// The body starts 4 below the title band; each part is as high as [`height_of`]; the body ends 8 below the last
-/// part's middle, so its bottom is that middle plus 8.
+/// The body starts 4 below the title band; each part is as high as [`height_of`]. The body ends `TEXT_END` below a
+/// text's bottom and `PART_END` below any other last part's bottom.
 pub fn lay_out(tip: &Tip, m: &mut impl Measure) -> Laid {
     let mut width: f64 = 0.0;
     let mut title_h = 0.0;
     let mut first = 0;
-    if let Some(Part::Title(text)) = tip.parts.first() {
-        width = width.max(m.width(Face::Bold, text));
-        title_h = TITLE_H;
-        first = 1;
+    match tip.parts.first() {
+        Some(Part::Title(text)) => {
+            width = width.max(m.width(Face::Bold, text));
+            title_h = TITLE_H;
+            first = 1;
+        }
+        Some(Part::Name(text)) => {
+            width = width.max(m.width(Face::Plain, text));
+            title_h = NAME_H;
+            first = 1;
+        }
+        _ => {}
     }
     let mut top = title_h + TOP_PAD;
-    // The last part's height, and how far its last line's middle is above its bottom.
-    let mut last = None;
+    // The absolute height the body ends at, once a part is laid.
+    let mut end = None;
     let mut parts = Vec::new();
     for (index, part) in tip.parts.iter().enumerate().skip(first) {
         let lines = match part {
@@ -406,12 +436,12 @@ pub fn lay_out(tip: &Tip, m: &mut impl Measure) -> Laid {
         };
         let h = height_of(part, lines.len());
         width = width.max(content_width(part, &lines, m));
-        let to_middle = if matches!(part, Part::Text(_)) { LINE_H / 2.0 } else { h / 2.0 };
+        let below = if matches!(part, Part::Text(_)) { TEXT_END } else { PART_END };
         parts.push(Placed { top, part: index, lines });
+        end = Some(top + h + below);
         top += h;
-        last = Some(to_middle);
     }
-    let body_h = last.map_or(0.0, |to_middle| top - title_h - to_middle + SIDE);
+    let body_h = end.map_or(0.0, |end| end - title_h);
     Laid { width: width + 2.0 * SIDE, title_h, body_h, parts }
 }
 
@@ -525,11 +555,13 @@ fn draw_target(
     let counts: HashMap<String, f64> = counts_of(view.main).into_iter().map(|(k, v)| (k, f64::from(v))).collect();
     let mut anchor = target.anchor;
     let mut shift = target.shift;
-    for tip in tips_for(&target.subject, words, gui, view.recipes, &counts) {
-        let laid = lay_out(&tip, &mut Faces { ui: &mut *ui, gui, scale: s });
+    let tips = tips_for(&target.subject, words, gui, view.recipes, &counts);
+    let mut laid: Vec<Laid> = tips.iter().map(|tip| lay_out(tip, &mut Faces { ui: &mut *ui, gui, scale: s })).collect();
+    same_width(&mut laid);
+    for (tip, laid) in tips.iter().zip(&laid) {
         let size = [laid.width * s, laid.height() * s];
         let at = place(anchor, size, shift, view.window);
-        draw_tip(ui, renderer, gui, &tip, &laid, at, s, out);
+        draw_tip(ui, renderer, gui, tip, laid, at, s, out);
         anchor = [at[0], at[1] + size[1] + PRODUCT_GAP * s, 0.0, 0.0];
         shift = 0.0;
     }
@@ -604,8 +636,11 @@ fn draw_tip(
 ) {
     let [x, y] = at;
     let width = laid.width * s;
+    // A group's dark box is one band in its own frame; the others have a title band in the light frame.
+    let dark = matches!(tip.parts.first(), Some(Part::Name(_)));
+    let band = if dark { "tooltip_frame" } else { "tooltip_title_frame_light" };
     if laid.title_h > 0.0
-        && let Some(frame) = gui.frames.get("tooltip_title_frame_light")
+        && let Some(frame) = gui.frames.get(band)
     {
         ui.look(out, &frame.look, [x, y, width, laid.title_h * s], s);
     }
@@ -614,9 +649,10 @@ fn draw_tip(
     {
         ui.look(out, &frame.look, [x, y + laid.title_h * s, width, laid.body_h * s], s);
     }
-    if let Some(Part::Title(text)) = tip.parts.first().filter(|_| laid.title_h > 0.0) {
-        let middle = 14.0;
-        put(ui, renderer, gui, out, Face::Bold, text, (SIDE, middle), BLACK, s, at);
+    match tip.parts.first().filter(|_| laid.title_h > 0.0) {
+        Some(Part::Title(text)) => put(ui, renderer, gui, out, Face::Bold, text, (SIDE, 14.0), BLACK, s, at),
+        Some(Part::Name(text)) => put(ui, renderer, gui, out, Face::Plain, text, (SIDE, NAME_H / 2.0), WHITE, s, at),
+        _ => {}
     }
     for placed in &laid.parts {
         let top = placed.top;
@@ -655,9 +691,15 @@ fn draw_tip(
                 put(ui, renderer, gui, out, Face::Plain, &format!(" {name}"), (x, row_middle), rgb, s, at);
             }
             Part::Time(text) => {
-                let (number, rest) = split_number(text);
-                put(ui, renderer, gui, out, Face::Bold, number, (INDENT, middle), WHITE, s, at);
-                let x = INDENT + width_of(ui, gui, s, Face::Bold, number);
+                if let Some(picture) = gui.sprites.get("clock") {
+                    let clock = [fit(picture, CLOCK)];
+                    let clock_at = [x + INDENT * s, y + (top + (LINE_H - CLOCK) / 2.0) * s];
+                    ui.icon(out, &clock, clock_at, s, 1.0);
+                }
+                let (number, rest) = split_time(text);
+                let number_x = INDENT + CLOCK + CLOCK_GAP;
+                put(ui, renderer, gui, out, Face::Bold, number, (number_x, middle), WHITE, s, at);
+                let x = number_x + width_of(ui, gui, s, Face::Bold, number);
                 put(ui, renderer, gui, out, Face::Plain, &rest, (x, middle), WHITE, s, at);
             }
             Part::Line => {
@@ -670,7 +712,7 @@ fn draw_tip(
                 let w = width - (INDENT + SIDE) * s;
                 fill(ui, renderer, out, [left, y + (top + 3.0) * s, w, s], RULE);
             }
-            Part::Title(_) | Part::Gap => {}
+            Part::Title(_) | Part::Name(_) | Part::Gap => {}
         }
     }
 }
@@ -757,9 +799,9 @@ mod tests {
             parts: vec![Part::Title("Iron".into()), Part::Pair { label: "Stack size".into(), value: "100".into() }],
         };
         let laid = lay_out(&tip, &mut Fake);
-        // The title band is 30; the body is 4 + 20 + (8 - 10) = 22 under it.
-        assert_eq!((laid.title_h, laid.body_h), (30.0, 22.0));
-        assert_eq!(laid.height(), 52.0);
+        // The title band is 30; the pair is 34 to 54 and the body ends 2 below it, at 56: 26 under the band.
+        assert_eq!((laid.title_h, laid.body_h), (30.0, 26.0));
+        assert_eq!(laid.height(), 56.0);
         // The widest line is the label with its colon ("Stack size:", 11 characters) and the value with its space
         // (" 100", 4): 15 characters of 6 pixels, plus 16. The title is 4 characters.
         assert_eq!(laid.width, 15.0 * 6.0 + 16.0);
@@ -774,8 +816,8 @@ mod tests {
         let lines = &laid.parts[0].lines;
         assert!(lines.len() > 1, "a long text wraps");
         assert!(lines.iter().all(|l| l.chars().count() as f64 * 6.0 <= WRAP), "no line wider than 356");
-        // The body: 4 above the lines, each 20, and 8 below the last line's middle (10 above the line's bottom).
-        assert_eq!(laid.body_h, 20.0 * lines.len() as f64 + 2.0);
+        // The body: 4 above the lines, each 20, and 13 below the last line's middle (3 below its bottom).
+        assert_eq!(laid.body_h, 20.0 * lines.len() as f64 + 7.0);
     }
 
     #[test]
@@ -790,8 +832,8 @@ mod tests {
         let laid = lay_out(&tip, &mut Fake);
         let tops: Vec<f64> = laid.parts.iter().map(|p| p.top).collect();
         assert_eq!(tops, [4.0, 24.0, 60.0, 68.0, 73.0]);
-        // The parts end at 81; the last is a rule 8 high, so the body ends 8 below its middle (4 below its top).
-        assert_eq!(laid.body_h, 81.0 + SIDE - 4.0);
+        // The parts end at 81; the last is a rule 8 high, so the body ends 2 below that bottom, at 83.
+        assert_eq!(laid.body_h, 81.0 + PART_END);
     }
 
     #[test]
@@ -828,9 +870,52 @@ mod tests {
     }
 
     #[test]
-    fn a_group_is_its_title() {
+    fn a_group_is_its_name_in_a_dark_box() {
         let words = Words::default();
-        assert_eq!(group_tip("logistics", &words).parts, [Part::Title("logistics".into())]);
+        assert_eq!(group_tip("logistics", &words).parts, [Part::Name("logistics".into())]);
+        // One line: 26 high, and the name's width with the padding on each side.
+        let laid = lay_out(&group_tip("logistics", &words), &mut Fake);
+        assert_eq!((laid.title_h, laid.body_h, laid.height()), (26.0, 0.0, 26.0));
+        assert_eq!(laid.width, 9.0 * 6.0 + 16.0);
+    }
+
+    #[test]
+    fn a_text_ends_13_below_its_last_line_and_a_row_2_below_its_bottom() {
+        // A one-line text at 34 (the band 30 and the 4 above): its middle at 44, so the body ends 13 below, at 57.
+        let text = Tip { parts: vec![Part::Title("T".into()), Part::Text("a".into())] };
+        assert_eq!(lay_out(&text, &mut Fake).body_h, 57.0 - 30.0);
+        // A row at 34 is 36 high, so its bottom is 70 and the body ends 2 below it, at 72.
+        let row = Part::Row {
+            icon: IconOf::Item("x".into()),
+            amount: "1 ×".into(),
+            name: "n".into(),
+            colour: RowColour::White,
+        };
+        assert_eq!(lay_out(&Tip { parts: vec![Part::Title("T".into()), row] }, &mut Fake).body_h, 72.0 - 30.0);
+    }
+
+    #[test]
+    fn a_recipe_and_its_product_boxes_are_as_wide_as_the_wider() {
+        let words = words(&[("gear", "Iron gear wheel")]);
+        let rec = recipe("gear-r", 0.5, &[("plate", 2.0)], &[("gear", 1.0)]);
+        let mut laid = [
+            lay_out(&recipe_tip(&rec, &[], &words, &HashMap::new()), &mut Fake),
+            lay_out(&item_tip("gear", &words, &HashMap::new()), &mut Fake),
+        ];
+        assert_ne!(laid[0].width, laid[1].width, "the two boxes differ before");
+        let wider = laid[0].width.max(laid[1].width);
+        same_width(&mut laid);
+        assert_eq!([laid[0].width, laid[1].width], [wider, wider]);
+    }
+
+    #[test]
+    fn a_time_is_the_clock_then_the_bold_number_and_unit_then_the_rest() {
+        assert_eq!(split_time("0.5 s Crafting time"), ("0.5 s", " Crafting time".to_string()));
+        assert_eq!(split_time("2 s"), ("2 s", String::new()));
+        assert_eq!(split_time("0.5"), ("0.5", String::new()), "no unit: all bold");
+        // The clock (16) and its gap (1) come before the 5 bold characters and the 14 plain ones.
+        let laid = lay_out(&Tip { parts: vec![Part::Time("0.5 s Crafting time".into())] }, &mut Fake);
+        assert_eq!(laid.width, INDENT + CLOCK + CLOCK_GAP + 5.0 * 6.0 + 14.0 * 6.0 + 16.0);
     }
 
     #[test]

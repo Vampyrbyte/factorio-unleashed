@@ -485,7 +485,7 @@ fn cells<'a>(view: &View<'a>) -> Vec<Cell<'a>> {
 }
 
 /// A copy of a sprite's layer drawn `px` pixels wide at interface scale 1.
-fn fit(layer: &Layer, px: f64) -> Layer {
+pub fn fit(layer: &Layer, px: f64) -> Layer {
     let mut fitted = layer.clone();
     fitted.scale = (px / f64::from(layer.rect.w.max(1))) as f32;
     fitted
