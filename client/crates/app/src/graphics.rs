@@ -44,6 +44,8 @@ type ExtraLayers = (Arc<Vec<Layer>>, (f64, f64));
 
 pub struct Graphics {
     install: Arc<Install>,
+    /// The language the words are in (the running game's, see `Install::language`).
+    language: String,
     loading: Option<Receiver<Result<GraphicsDb>>>,
     /// The mod set the database was made for.
     mods: Option<BTreeMap<String, String>>,
@@ -390,12 +392,14 @@ pub struct WireEnds {
 }
 
 impl Graphics {
-    pub fn new(install: Install) -> Self {
+    /// Graphics read from `install`, with the words in `language`.
+    pub fn new(install: Install, language: String) -> Self {
         let install = Arc::new(install);
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
         Self {
             loader: SpriteLoader::new(install.clone(), workers),
             install,
+            language,
             loading: None,
             mods: None,
             db: None,
@@ -425,6 +429,7 @@ impl Graphics {
         self.extra_pictures.clear();
         self.item_layers.clear();
         let install = self.install.clone();
+        let language = self.language.clone();
         let mods = mods.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -434,6 +439,15 @@ impl Graphics {
                     let started = std::time::Instant::now();
                     let dump = unleashed_assets::ensure_dump(&install, &mods)?;
                     let mut db = GraphicsDb::from_dump(&unleashed_assets::load_dump(&dump)?);
+                    // The names are a warning when they can't be made: the prototype names are shown then.
+                    let names = match unleashed_assets::ensure_words(&install, &mods, &language) {
+                        Ok(path) => Some(path),
+                        Err(e) => {
+                            log::warn!("prototype names not made, the prototype names are shown: {e:#}");
+                            None
+                        }
+                    };
+                    db.words = unleashed_assets::Words::load(&install, &language, names.as_deref());
                     if let Some(file) = db.daytime_lut.as_ref().and_then(|l| l.night_file.clone()) {
                         match unleashed_assets::lighting::load_lut(&install, &file) {
                             Ok(img) => db.night_lut = Some(img),
@@ -527,6 +541,11 @@ impl Graphics {
     /// A prototype's mover animations, if it has any (characters, units, cars).
     pub fn mover_anims(&self, name: &str) -> Option<Arc<unleashed_assets::MoverAnims>> {
         self.db.as_ref()?.entities.get(name)?.mover.clone()
+    }
+
+    /// The install the pictures are read from.
+    pub fn install(&self) -> Arc<Install> {
+        self.install.clone()
     }
 
     pub fn ready(&self) -> bool {
@@ -2332,7 +2351,7 @@ mod tests {
 
     #[test]
     fn a_range_circle_is_a_disc_round_its_centre_in_the_colour_above_the_decals_and_under_the_resources() {
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         let colour = [0.05, 0.1, 0.05, 0.15];
         let mut out = Vec::new();
         g.place_disc([3.5, -2.25], 15.0, colour, &mut out);
@@ -2686,7 +2705,7 @@ mod tests {
                 "wall_patch": tinted("gate-patch.png", [0.25, 0.25, 0.25, 1.0]),
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         g
@@ -2722,7 +2741,7 @@ mod tests {
                 ],
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         g
@@ -2779,7 +2798,7 @@ mod tests {
 
     /// A graphics database with one item `gear` whose variations are the given layer lists, every picture ready.
     fn ground_item_graphics(variations: Vec<Vec<Layer>>) -> Graphics {
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         for layer in variations.iter().flatten() {
             g.regions.insert(
                 layer.rect.clone(),
@@ -2865,7 +2884,7 @@ mod tests {
                 "window_bounding_box": [[-1.0, -2.0], [1.0, 0.0]],
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         g
@@ -2899,7 +2918,7 @@ mod tests {
                 "connection_patches_disconnected": sheet("open.png", [0.3, 0.3, 0.3, 1.0]),
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         ready_variations(&mut g, &dump["reactor"]["reactor"]["connection_patches_connected"], 2);
@@ -2948,7 +2967,7 @@ mod tests {
                 "pictures_lower": [leaf("lower.png")],
             }},
         }}});
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         let mut out = Vec::new();
@@ -3375,7 +3394,7 @@ mod tests {
         }}, "utility-sprites": {"default": {
             "indication_line": pic("line.png"), "indication_arrow": pic("arrow.png"),
         }}});
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         let db = GraphicsDb::from_dump(&dump);
         let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
         let ent = db.entities.get("inserter").expect("the inserter");
@@ -3470,7 +3489,7 @@ mod tests {
 
     #[test]
     fn a_gap_is_one_picture_per_tile_strictly_between_the_entrance_and_the_partner() {
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         let gap = Layer {
             rect: SpriteRect { file: std::sync::Arc::from("gap.png"), x: 0, y: 0, w: 32, h: 32 },
             scale: 1.0,
@@ -3517,7 +3536,7 @@ mod tests {
             radius_picture: HashMap::from([("pole".to_string(), picture.clone())]),
             ..Default::default()
         };
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.regions
             .insert(picture.rect.clone(), Region::Ready(AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] }));
         g.db = Some(GraphicsDb { power, ..Default::default() });
@@ -3560,7 +3579,7 @@ mod tests {
         };
         let (copper, shadow) = (strip("copper.png"), strip("shadow.png"));
         let look = |strip: &Layer| WireLook { strip: strip.clone(), sag: vec![0.0; 33] };
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         let db = GraphicsDb {
             wires: Some(WireStyle { copper: look(&copper), shadow: look(&shadow) }),
             ..Default::default()
@@ -3781,7 +3800,7 @@ mod tests {
                 "fluid_indication_arrow_both_ways": pic("arrow-both.png"),
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_fluid_pictures(&mut g);
         g

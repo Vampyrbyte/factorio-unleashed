@@ -5,7 +5,15 @@
 //!
 //! The file is JSON: `{"steps": [...]}`, where each step is one of `{"wait_ms": N}`,
 //! `{"press": NAME}`, `{"release": NAME}`, `{"tap": NAME}`, `{"mouse": [X, Y]}` (world tiles),
-//! `{"mouse_stays": true}`, `{"shift": BOOL}`, `{"shot": "NAME.png"}` and `{"exit": true}`.
+//! `{"mouse_stays": true}`, `{"shift": BOOL}`, `{"quickbar": N}` (the mouse over slot N, 1 to 10, of the quickbar's
+//! top row), `{"inventory": N}` and `{"trash": N}` (the mouse over slot N of the character window's main inventory or
+//! its trash, while the window is open), `{"click": BUTTON}` (BUTTON is `left`, `right` or `middle`; with
+//! `"with": "shift"` or `"with": "ctrl"` added to the same step, that key is held from the press to the release),
+//! `{"recipe": NAME}` (the mouse over that recipe's cell in the crafting panel, its group's tab open and its row in
+//! view), `{"craft_tab": GROUP}` (the mouse over that group's tab, while the window is open) and `{"queue": N}` (the
+//! mouse over entry N, from 1, of the crafting queue),
+//! `{"type": TEXT}` (the text typed one character at a time into the open search field, as a player's keys would),
+//! `{"key": "escape"}` (Escape, as a player's key would be), `{"shot": "NAME.png"}` and `{"exit": true}`.
 //!
 //! `shot` writes the frame drawn next, as `NAME.png` in the script's folder. NAME is a plain file name ending
 //! in `.png` (no folders), or the script is refused when it is read. The file is written in the background and
@@ -16,8 +24,17 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use winit::event::MouseButton;
+use winit::keyboard::KeyCode;
 
 use crate::keybinds::Control;
+
+/// A key a click's step holds with the button: Shift or Ctrl.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickKey {
+    Shift,
+    Ctrl,
+}
 
 /// One step of a script.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +53,33 @@ pub enum Step {
     MouseStays,
     /// Holds Shift (or lets it go) for the script's own input.
     Shift(bool),
+    /// Puts the mouse over slot N (1 to 10) of the quickbar's top row, as a player's would be, until a `Mouse`.
+    Quickbar(u32),
+    /// Puts the mouse over slot N (1 to 10) of the character window's main inventory (`Trash`: its trash), as a
+    /// player's would be. Does nothing, with an error in the log, while the window isn't open.
+    Inventory(u32),
+    /// As `Inventory`, for the trash slots.
+    Trash(u32),
+    /// Puts the mouse over the crafting panel's cell of recipe NAME, as a player's would be. Does nothing, with an error
+    /// in the log, unless the window is open, the recipe's group is open and its row is in view.
+    Recipe(String),
+    /// Puts the mouse over the crafting panel's tab of group NAME, while the window is open.
+    CraftTab(String),
+    /// Puts the mouse over the crafting queue's entry N (from 1), as a player's would be.
+    Queue(u32),
+    /// Presses a mouse button and lets it go on the next frame, as a `Tap` does for a control. With a key, that key
+    /// is held from the press to the release.
+    Click(MouseButton, Option<ClickKey>),
+    /// Presses a mouse button, holding a key if the click has one. Handed out for a `Click`.
+    MouseDown(MouseButton, Option<ClickKey>),
+    /// Lets a mouse button go. Handed out for a `Click`, on the frame after its `MouseDown`.
+    MouseUp(MouseButton),
+    /// Types this text into the open search field, one character at a time. Logs an error, and types nothing, while
+    /// the keyboard isn't in the field.
+    Type(String),
+    /// Presses Escape, as a player's key would: it goes to the search field while the keyboard is in it, else to
+    /// the window. Only Escape is read from a script.
+    Key(KeyCode),
     /// Writes the frame drawn next to the script, as this plain `.png` file name.
     Shot(String),
     /// Ends the client.
@@ -52,9 +96,39 @@ impl fmt::Display for Step {
             Step::Mouse([x, y]) => write!(f, "mouse {x},{y}"),
             Step::MouseStays => write!(f, "mouse stays"),
             Step::Shift(on) => write!(f, "shift {}", if *on { "on" } else { "off" }),
+            Step::Quickbar(slot) => write!(f, "quickbar {slot}"),
+            Step::Inventory(slot) => write!(f, "inventory {slot}"),
+            Step::Trash(slot) => write!(f, "trash {slot}"),
+            Step::Recipe(name) => write!(f, "recipe {name}"),
+            Step::CraftTab(group) => write!(f, "craft_tab {group}"),
+            Step::Queue(slot) => write!(f, "queue {slot}"),
+            Step::Type(text) => write!(f, "type {text:?}"),
+            Step::Key(_) => write!(f, "key escape"),
+            Step::Click(b, key) => write!(f, "click {}{}", button_name(*b), key_suffix(*key)),
+            Step::MouseDown(b, key) => write!(f, "press {} mouse button{}", button_name(*b), key_suffix(*key)),
+            Step::MouseUp(b) => write!(f, "release {} mouse button", button_name(*b)),
             Step::Shot(name) => write!(f, "shot {name}"),
             Step::Exit => write!(f, "exit"),
         }
+    }
+}
+
+/// A mouse button's name in a script (`left`, `right` or `middle`).
+fn button_name(b: MouseButton) -> &'static str {
+    match b {
+        MouseButton::Left => "left",
+        MouseButton::Right => "right",
+        MouseButton::Middle => "middle",
+        _ => "other",
+    }
+}
+
+/// The text a click's key adds to its name in the log: " with shift", or nothing.
+fn key_suffix(key: Option<ClickKey>) -> &'static str {
+    match key {
+        None => "",
+        Some(ClickKey::Shift) => " with shift",
+        Some(ClickKey::Ctrl) => " with ctrl",
     }
 }
 
@@ -65,8 +139,8 @@ pub struct Script {
     next: usize,
     /// The time a wait ends, once a wait is reached.
     wait_until: Option<Instant>,
-    /// The control a tap has pressed, to be let go on the next call.
-    pending_release: Option<Control>,
+    /// The step that lets go of a tap or click, handed out on the next call.
+    pending_release: Option<Step>,
 }
 
 impl Script {
@@ -85,11 +159,12 @@ impl Script {
 
     /// The steps to apply at `now`: each step from the next one up to (not including) a wait whose
     /// deadline hasn't come. A wait's deadline is set when the wait is reached. A `Tap(c)` is returned
-    /// as `Press(c)`, and `Release(c)` is returned first on the following call. Empty once all are done.
+    /// as `Press(c)`, and `Release(c)` is returned first on the following call; a `Click(b)` is likewise
+    /// `MouseDown(b, key)`, then `MouseUp(b)`. Empty once all are done.
     pub fn due(&mut self, now: Instant) -> Vec<Step> {
         let mut out = Vec::new();
-        if let Some(c) = self.pending_release.take() {
-            out.push(Step::Release(c));
+        if let Some(step) = self.pending_release.take() {
+            out.push(step);
         }
         if let Some(until) = self.wait_until {
             if now < until {
@@ -106,7 +181,12 @@ impl Script {
                 }
                 Step::Tap(c) => {
                     out.push(Step::Press(c));
-                    self.pending_release = Some(c);
+                    self.pending_release = Some(Step::Release(c));
+                    break;
+                }
+                Step::Click(b, key) => {
+                    out.push(Step::MouseDown(b, key));
+                    self.pending_release = Some(Step::MouseUp(b));
                     break;
                 }
                 ref other => out.push(other.clone()),
@@ -115,15 +195,58 @@ impl Script {
         out
     }
 
-    /// Whether every step has been handed out, with any wait and tap release finished.
+    /// Whether every step has been handed out, with any wait and tap or click release finished.
     pub fn done(&self) -> bool {
         self.next >= self.steps.len() && self.pending_release.is_none() && self.wait_until.is_none()
     }
 }
 
-/// Reads one step: an object with one key.
+/// Reads a click: its button's name, and the key it holds (`with`, if the step has one).
+fn parse_click(button: &Value, with: Option<&Value>) -> Result<Step> {
+    let name = button.as_str().context("click needs left, right or middle")?;
+    let button = match name {
+        "left" => MouseButton::Left,
+        "right" => MouseButton::Right,
+        "middle" => MouseButton::Middle,
+        _ => bail!("click needs left, right or middle, not {name:?}"),
+    };
+    let key = match with {
+        None => None,
+        Some(value) => Some(match value.as_str() {
+            Some("shift") => ClickKey::Shift,
+            Some("ctrl") => ClickKey::Ctrl,
+            _ => bail!("with needs shift or ctrl, not {value}"),
+        }),
+    };
+    Ok(Step::Click(button, key))
+}
+
+/// A character window slot's number (from 1): the value of an `inventory` or `trash` step.
+fn window_slot(value: &Value, what: &str) -> Result<u32> {
+    value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n >= 1)
+        .with_context(|| format!("{what} needs a slot number from 1"))
+}
+
+/// A name given as a string (a recipe's or a group's): the value of a `recipe` or `craft_tab` step.
+fn name_of(value: &Value, what: &str) -> Result<String> {
+    let name = value.as_str().with_context(|| format!("{what} needs a name"))?;
+    if name.is_empty() {
+        bail!("{what} needs a name");
+    }
+    Ok(name.to_string())
+}
+
+/// Reads one step: an object with one key, or a click with its `with` key.
 fn parse_step(v: &Value) -> Result<Step> {
     let obj = v.as_object().context("a step is an object with one key")?;
+    if obj.len() == 2
+        && let (Some(button), Some(with)) = (obj.get("click"), obj.get("with"))
+    {
+        return parse_click(button, Some(with));
+    }
     let mut pairs = obj.iter();
     let (Some((key, value)), None) = (pairs.next(), pairs.next()) else {
         bail!("a step has one key, such as {{\"press\": NAME}}");
@@ -152,6 +275,23 @@ fn parse_step(v: &Value) -> Result<Step> {
             Step::MouseStays
         }
         "shift" => Step::Shift(value.as_bool().context("shift needs true or false")?),
+        "quickbar" => {
+            let slot = value.as_u64().filter(|n| (1..=10).contains(n)).context("quickbar needs a slot from 1 to 10")?;
+            Step::Quickbar(slot as u32)
+        }
+        "click" => parse_click(value, None)?,
+        "inventory" => Step::Inventory(window_slot(value, "inventory")?),
+        "trash" => Step::Trash(window_slot(value, "trash")?),
+        "recipe" => Step::Recipe(name_of(value, "recipe")?),
+        "craft_tab" => Step::CraftTab(name_of(value, "craft_tab")?),
+        "queue" => Step::Queue(window_slot(value, "queue")?),
+        "type" => Step::Type(value.as_str().context("type needs the text to type")?.to_string()),
+        "key" => {
+            if value.as_str() != Some("escape") {
+                bail!("key needs escape, not {value}");
+            }
+            Step::Key(KeyCode::Escape)
+        }
         "shot" => Step::Shot(png_name(value)?),
         "exit" => {
             if value.as_bool() != Some(true) {
@@ -279,12 +419,132 @@ mod tests {
     }
 
     #[test]
+    fn a_click_is_a_button_down_then_up_on_the_next_call() {
+        let mut script = Script::parse(r#"{"steps": [{"click": "right"}, {"exit": true}]}"#).unwrap();
+        let t0 = Instant::now();
+        assert_eq!(script.due(t0), vec![Step::MouseDown(MouseButton::Right, None)]);
+        assert!(!script.done(), "the release is still to come");
+        assert_eq!(script.due(t0), vec![Step::MouseUp(MouseButton::Right), Step::Exit]);
+        assert!(script.done());
+    }
+
+    #[test]
+    fn a_click_with_a_key_holds_that_key_from_its_press_to_its_release() {
+        let mut script = Script::parse(
+            r#"{"steps": [{"click": "left", "with": "shift"}, {"click": "right", "with": "ctrl"}, {"exit": true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                Step::Click(MouseButton::Left, Some(ClickKey::Shift)),
+                Step::Click(MouseButton::Right, Some(ClickKey::Ctrl)),
+                Step::Exit,
+            ]
+        );
+        let t0 = Instant::now();
+        assert_eq!(script.due(t0), vec![Step::MouseDown(MouseButton::Left, Some(ClickKey::Shift))]);
+        // The release comes first, and the next click's press with it.
+        assert_eq!(
+            script.due(t0),
+            vec![Step::MouseUp(MouseButton::Left), Step::MouseDown(MouseButton::Right, Some(ClickKey::Ctrl))]
+        );
+        assert_eq!(script.due(t0), vec![Step::MouseUp(MouseButton::Right), Step::Exit]);
+    }
+
+    #[test]
+    fn a_key_is_refused_unless_it_is_shift_or_ctrl_on_a_click() {
+        for bad in [
+            r#"{"click": "left", "with": "alt"}"#,
+            r#"{"click": "left", "with": 1}"#,
+            r#"{"press": "build", "with": "shift"}"#,
+            r#"{"with": "shift"}"#,
+            r#"{"click": "left", "with": "shift", "wait_ms": 5}"#,
+        ] {
+            let text = format!(r#"{{"steps": [{bad}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_recipe_or_craft_tab_step_is_a_name() {
+        let script = Script::parse(r#"{"steps": [{"recipe": "iron-chest"}, {"craft_tab": "logistics"}]}"#).unwrap();
+        assert_eq!(script.steps, vec![Step::Recipe("iron-chest".into()), Step::CraftTab("logistics".into())]);
+        for bad in [r#"{"recipe": ""}"#, r#"{"craft_tab": 3}"#] {
+            assert!(Script::parse(&format!("{{\"steps\": [{bad}]}}")).is_err(), "{bad}");
+        }
+        assert_eq!(Step::Recipe("iron-chest".into()).to_string(), "recipe iron-chest");
+        let queue = Script::parse(r#"{"steps": [{"queue": 2}]}"#).unwrap();
+        assert_eq!(queue.steps, vec![Step::Queue(2)]);
+        assert!(Script::parse(r#"{"steps": [{"queue": 0}]}"#).is_err());
+    }
+
+    #[test]
+    fn an_inventory_or_trash_step_is_a_slot_from_1() {
+        let script = Script::parse(r#"{"steps": [{"inventory": 1}, {"trash": 20}]}"#).unwrap();
+        assert_eq!(script.steps, vec![Step::Inventory(1), Step::Trash(20)]);
+        for bad in [r#"{"inventory": 0}"#, r#"{"trash": -1}"#, r#"{"inventory": "3"}"#, r#"{"trash": 1.5}"#] {
+            let text = format!(r#"{{"steps": [{bad}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} should be refused");
+        }
+        assert_eq!(Step::Inventory(3).to_string(), "inventory 3");
+        assert_eq!(Step::Trash(1).to_string(), "trash 1");
+    }
+
+    #[test]
+    fn a_quickbar_step_is_a_slot_from_1_to_10_and_a_click_a_known_button() {
+        let script =
+            Script::parse(r#"{"steps": [{"quickbar": 1}, {"quickbar": 10}, {"click": "left"}, {"click": "middle"}]}"#)
+                .unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                Step::Quickbar(1),
+                Step::Quickbar(10),
+                Step::Click(MouseButton::Left, None),
+                Step::Click(MouseButton::Middle, None),
+            ]
+        );
+        for bad in [r#"{"quickbar": 0}"#, r#"{"quickbar": 11}"#, r#"{"quickbar": "2"}"#, r#"{"quickbar": 1.5}"#] {
+            let text = format!(r#"{{"steps": [{bad}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} should be refused");
+        }
+        for bad in [r#"{"click": "back"}"#, r#"{"click": 1}"#] {
+            let text = format!(r#"{{"steps": [{bad}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn the_new_steps_read_as_the_log_names_them() {
+        assert_eq!(Step::Quickbar(3).to_string(), "quickbar 3");
+        assert_eq!(Step::Click(MouseButton::Left, None).to_string(), "click left");
+        assert_eq!(Step::Click(MouseButton::Left, Some(ClickKey::Shift)).to_string(), "click left with shift");
+        assert_eq!(Step::MouseDown(MouseButton::Middle, None).to_string(), "press middle mouse button");
+        assert_eq!(
+            Step::MouseDown(MouseButton::Right, Some(ClickKey::Ctrl)).to_string(),
+            "press right mouse button with ctrl"
+        );
+        assert_eq!(Step::MouseUp(MouseButton::Right).to_string(), "release right mouse button");
+    }
+
+    #[test]
     fn done_once_the_last_step_is_handed_out() {
         let mut script = Script::parse(r#"{"steps": [{"shift": false}]}"#).unwrap();
         assert!(!script.done());
         assert_eq!(script.due(Instant::now()), vec![Step::Shift(false)]);
         assert!(script.done());
         assert!(script.due(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn a_type_step_is_text_and_a_key_step_is_escape_only() {
+        let script = Script::parse(r#"{"steps": [{"type": "gear"}, {"key": "escape"}]}"#).unwrap();
+        assert_eq!(script.steps, vec![Step::Type("gear".into()), Step::Key(KeyCode::Escape)]);
+        assert_eq!(Step::Type("gear".into()).to_string(), "type \"gear\"");
+        assert_eq!(Step::Key(KeyCode::Escape).to_string(), "key escape");
+        assert!(Script::parse(r#"{"steps": [{"key": "enter"}]}"#).is_err(), "only escape");
+        assert!(Script::parse(r#"{"steps": [{"type": 5}]}"#).is_err(), "text needs a string");
     }
 
     #[test]
