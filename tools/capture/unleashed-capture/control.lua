@@ -2339,26 +2339,42 @@ local function machine_state(surface, x, y)
   }
   local e = found[1]
   if not e then return nil, nil end
-  local function places(ids)
+  -- The slots of the first of these inventories that this version of the game and this entity have.
+  local function places(names)
     local out = {}
-    for _, id in ipairs(ids) do
-      local okc, inv = pcall(function() return e.get_inventory(id) end)
-      if okc and inv then
+    for _, name in ipairs(names or {}) do
+      local ok, inv = pcall(function() return e.get_inventory(defines.inventory[name]) end)
+      if ok and inv then
         for i = 1, #inv do
           local stack = inv[i]
           if stack.valid_for_read then out[tostring(i)] = { stack.name, stack.count } end
         end
+        return out
       end
     end
     return out
   end
-  local ids = defines.inventory
+  local names = ({
+    ["assembling-machine"] = {
+      input = { "crafter_input", "assembling_machine_input" },
+      output = { "crafter_output", "assembling_machine_output" },
+      modules = { "crafter_modules", "assembling_machine_modules" },
+    },
+    furnace = {
+      input = { "crafter_input", "furnace_source" },
+      output = { "crafter_output", "furnace_result" },
+      modules = { "crafter_modules", "furnace_modules" },
+    },
+    lab = { input = { "lab_input" }, modules = { "lab_modules" } },
+    ["mining-drill"] = { modules = { "mining_drill_modules" } },
+    boiler = {},
+  })[e.type]
   local slots = {
-    input = places({ ids.assembling_machine_input, ids.furnace_source, ids.lab_input }),
-    output = places({ ids.assembling_machine_output, ids.furnace_result }),
-    fuel = places({ ids.fuel }),
-    burnt = places({ ids.burnt_result }),
-    modules = places({ ids.assembling_machine_modules, ids.furnace_modules }),
+    input = places(names.input),
+    output = places(names.output),
+    fuel = places({ "fuel" }),
+    burnt = places({ "burnt_result" }),
+    modules = places(names.modules),
   }
   local okr, recipe = pcall(function() return e.get_recipe() end)
   return slots, (okr and recipe) and recipe.name or ""
