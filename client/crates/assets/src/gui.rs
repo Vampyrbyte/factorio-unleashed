@@ -88,7 +88,7 @@ pub struct FontStyle {
 /// Everything the interface draws with, by name.
 #[derive(Debug, Clone, Default)]
 pub struct GuiDb {
-    /// `button_style` entries of `gui-style.default` that can be read, by name.
+    /// `button_style` and `tab_style` entries of `gui-style.default` that can be read, by name.
     pub buttons: HashMap<String, ButtonStyle>,
     /// `frame_style` entries of `gui-style.default` that can be read, by name.
     pub frames: HashMap<String, FrameStyle>,
@@ -440,14 +440,19 @@ fn results_of(proto: &Value) -> Vec<(String, String)> {
     proto.get("result").and_then(Value::as_str).map(|n| vec![("item".to_string(), n.to_string())]).unwrap_or_default()
 }
 
-/// The icon of the prototype `name` of type `kind` (`item` or `fluid`) in the dump. None when it has no readable icon.
-fn prototype_icon(dump: &Value, kind: &str, name: &str) -> Option<Vec<Layer>> {
+/// The icon of the prototype `name` of type `kind` in the dump. An `item` is looked up in `items` (the icons of
+/// every prototype with a stack size, whatever its type: a locomotive is an `item-with-entity-data`). Any other
+/// kind (a fluid) is read from the dump. None when it has no readable icon.
+fn prototype_icon(dump: &Value, items: &HashMap<String, Vec<Layer>>, kind: &str, name: &str) -> Option<Vec<Layer>> {
+    if kind == "item" {
+        return items.get(name).cloned();
+    }
     icon_layers(dump.get(kind)?.get(name)?)
 }
 
 /// A recipe's icon: its own, else its `main_product`'s (the type from its result, else an item or a fluid), else
 /// its first result's. None when none of them has a readable icon.
-fn recipe_icon(dump: &Value, proto: &Value) -> Option<Vec<Layer>> {
+fn recipe_icon(dump: &Value, items: &HashMap<String, Vec<Layer>>, proto: &Value) -> Option<Vec<Layer>> {
     if let Some(layers) = icon_layers(proto) {
         return Some(layers);
     }
@@ -458,11 +463,11 @@ fn recipe_icon(dump: &Value, proto: &Value) -> Option<Vec<Layer>> {
                 Some((kind, _)) => vec![kind.as_str()],
                 None => vec!["item", "fluid"],
             };
-            kinds.into_iter().find_map(|kind| prototype_icon(dump, kind, main))
+            kinds.into_iter().find_map(|kind| prototype_icon(dump, items, kind, main))
         }
         None => {
             let (kind, name) = results.first()?;
-            prototype_icon(dump, kind, name)
+            prototype_icon(dump, items, kind, name)
         }
     }
 }
@@ -482,11 +487,12 @@ impl GuiDb {
         let mut left_out: Vec<String> = Vec::new();
         for (name, v) in all.iter() {
             let kind = v.get("type").and_then(Value::as_str);
-            if !matches!(kind, Some("button_style" | "frame_style")) {
+            if !matches!(kind, Some("button_style" | "tab_style" | "frame_style")) {
                 continue;
             }
             let m = merged(all, name);
-            if kind == Some("button_style") {
+            // A tab style reads as a button: its size is its height and minimal width (it has no `size`).
+            if matches!(kind, Some("button_style" | "tab_style")) {
                 match ButtonStyle::from_merged(&m, &sheet) {
                     Some(b) => {
                         db.buttons.insert(name.clone(), b);
@@ -544,7 +550,7 @@ impl GuiDb {
             }
         }
         for (name, proto) in dump.get("recipe").and_then(Value::as_object).into_iter().flatten() {
-            match recipe_icon(dump, proto) {
+            match recipe_icon(dump, &db.icons, proto) {
                 Some(layers) => {
                     db.recipe_icons.insert(name.clone(), layers);
                 }
@@ -620,6 +626,38 @@ mod tests {
         assert_eq!((p.x, p.y, p.corner), (42, 8, 0));
         assert_eq!(p.centre, Some([42, 8, 1, 1]));
         assert_eq!(p.size, None);
+    }
+
+    #[test]
+    fn a_base_given_part_by_part_is_its_centre_only() {
+        // The tab styles give their base as nine parts; only the centre is read, as one stretched piece.
+        let base = json!({
+            "left_top": {"position": [0, 17], "size": [8, 8]},
+            "left": {"position": [0, 25], "size": [8, 1]},
+            "center": {"position": [8, 25], "size": [1, 1]},
+            "right_bottom": {"position": [9, 25], "size": [8, 8]}
+        });
+        let p = piece(&base, &sheet()).unwrap();
+        assert_eq!((p.x, p.y, p.corner, p.size), (8, 25, 0, None));
+        assert_eq!(p.centre, Some([8, 25, 1, 1]));
+    }
+
+    #[test]
+    fn a_tab_style_is_a_button_with_its_height_and_its_selected_look() {
+        let dump = json!({
+            "gui-style": {"default": {
+                "default_tileset": "__core__/gui.png",
+                "tab": {"type": "tab_style", "height": 72, "minimal_width": 71, "left_padding": 3,
+                    "default_graphical_set": {"base": {"position": [0, 0], "corner_size": 8}},
+                    "selected_graphical_set": {"base": {"center": {"position": [76, 8], "size": [1, 1]}}}}
+            }}
+        });
+        let db = GuiDb::from_dump(&dump);
+        let tab = &db.buttons["tab"];
+        assert_eq!(tab.size, [71.0, 72.0], "no size: its minimal width and its height");
+        let selected = tab.selected.base.as_ref().expect("the selected base");
+        assert_eq!((selected.x, selected.y, selected.corner), (76, 8, 0), "a centre-only piece");
+        assert!(tab.normal.base.is_some());
     }
 
     #[test]
@@ -810,7 +848,8 @@ mod tests {
     #[test]
     fn a_recipe_takes_its_own_icon_or_its_main_products_or_its_first_result_s() {
         let dump = json!({
-            "item": {"plate": {"icon": "plate.png"}, "gear": {"icon": "gear.png"}},
+            "item": {"plate": {"icon": "plate.png", "stack_size": 100}, "gear": {"icon": "gear.png", "stack_size": 100}},
+            "item-with-entity-data": {"loco": {"icon": "loco.png", "stack_size": 5}},
             "fluid": {"oil": {"icon": "oil.png", "icon_size": 32}},
             "item-group": {"logistics": {"icon": "group.png", "icon_size": 128}, "bare": {"order": "a"}},
             "recipe": {
@@ -821,10 +860,12 @@ mod tests {
                 "first": {"results": [{"type": "fluid", "name": "oil", "amount": 5}, {"type": "item", "name": "gear"}]},
                 "old_form": {"result": "plate"},
                 "nothing": {"results": [{"type": "item", "name": "missing"}]},
-                "blank_main": {"main_product": "", "results": [{"type": "item", "name": "gear"}]}
+                "blank_main": {"main_product": "", "results": [{"type": "item", "name": "gear"}]},
+                "train": {"results": [{"type": "item", "name": "loco", "amount": 1}]}
             }
         });
         let db = GuiDb::from_dump(&dump);
+        assert_eq!(&*db.recipe_icons["train"][0].rect.file, "loco.png", "an item of another type has its icon");
         assert_eq!(&*db.recipe_icons["own"][0].rect.file, "own.png", "its own icon first");
         assert_eq!(&*db.recipe_icons["main"][0].rect.file, "gear.png", "the main product's");
         assert_eq!(&*db.recipe_icons["fluid_main"][0].rect.file, "oil.png", "a fluid's own icon");
@@ -832,7 +873,7 @@ mod tests {
         assert_eq!(&*db.recipe_icons["old_form"][0].rect.file, "plate.png", "a bare result is an item");
         assert_eq!(&*db.recipe_icons["blank_main"][0].rect.file, "gear.png", "an empty main product is none");
         assert!(!db.recipe_icons.contains_key("nothing"), "no readable icon: left out");
-        assert_eq!(db.recipe_icons.len(), 6);
+        assert_eq!(db.recipe_icons.len(), 7);
         assert_eq!(&*db.group_icons["logistics"][0].rect.file, "group.png");
         assert!(!db.group_icons.contains_key("bare"));
     }
@@ -907,7 +948,7 @@ mod tests {
             .count();
         println!("icons {} of {} items with a stack size", db.icons.len(), stack_items);
         // Nothing left out: every style and icon the dump has is read.
-        assert_eq!(db.buttons.len(), typed("button_style"));
+        assert_eq!(db.buttons.len(), typed("button_style") + typed("tab_style"));
         assert_eq!(db.frames.len(), typed("frame_style"));
         assert_eq!(db.icons.len(), stack_items);
         // The inventory window's pictures, buttons and frame, and an item's stack size.
@@ -922,6 +963,12 @@ mod tests {
         // A recipe's icon from its result, and an item group's.
         assert!(db.recipe_icons.contains_key("iron-chest"), "a recipe with no icon of its own");
         assert!(db.group_icons.contains_key("logistics"));
+        // An item of another type (a locomotive is item-with-entity-data) has its icon, and so does its recipe.
+        assert!(db.icons.contains_key("locomotive"), "an item-with-entity-data's icon");
+        assert!(db.recipe_icons.contains_key("locomotive"), "the locomotive's recipe has an icon");
+        // The crafting tab's open look: the grey selected base of filter_group_tab, given part by part.
+        let tab = &db.buttons["filter_group_tab"];
+        assert!(tab.selected.base.is_some(), "filter_group_tab has a selected base");
 
         // slot_button: a square of 80 pixels with edges of 4, 40 pixels on screen.
         let slot = &db.buttons["slot_button"];

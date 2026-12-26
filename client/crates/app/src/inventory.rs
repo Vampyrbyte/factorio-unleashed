@@ -530,6 +530,8 @@ fn draw_crafting<'a>(
         ui.look(out, &frame.look, grid.recess(), s);
     }
     let tab_style = gui.buttons.get("filter_group_button_tab_slightly_larger");
+    // The open tab takes the game's dark grey look, the selected base of its tab style (filter_group_tab).
+    let open_look = gui.buttons.get("filter_group_tab").map(|style| &style.selected);
     let slot_style = gui.buttons.get("slot");
     for style in [tab_style, slot_style].into_iter().flatten() {
         ui.prepare(&style.hovered);
@@ -537,12 +539,15 @@ fn draw_crafting<'a>(
     if let Some(style) = tab_style {
         ui.prepare(&style.selected);
     }
+    if let Some(look) = open_look {
+        ui.prepare(look);
+    }
     for (n, page) in pages.iter().enumerate() {
         let rect = grid.tab(n);
         let hovered = key.hit == Some(Hit::Crafting(crafting::Hit::Tab(n)));
         let look = tab_style.map(|style| {
             if open == Some(n) {
-                &style.selected
+                open_look.unwrap_or(&style.selected)
             } else if hovered {
                 &style.hovered
             } else {
