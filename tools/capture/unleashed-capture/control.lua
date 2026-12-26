@@ -2329,6 +2329,41 @@ local function chest_state(surface, x, y)
   return slots, (okb and bar) and bar - 1 or nil
 end
 
+-- The machine at [dx, dy] of the request, as its places: {role: {"N": [NAME, COUNT]}} for input, output, fuel, burnt
+-- and modules (a place with nothing is left out), and its recipe's name ("" for none). Each inventory is read by pcall,
+-- as a type may not have it. Nil when there is no entity there.
+local function machine_state(surface, x, y)
+  local found = surface.find_entities_filtered {
+    area = { { x, y }, { x + 1, y + 1 } },
+    type = { "assembling-machine", "furnace", "lab", "mining-drill", "boiler" },
+  }
+  local e = found[1]
+  if not e then return nil, nil end
+  local function places(ids)
+    local out = {}
+    for _, id in ipairs(ids) do
+      local okc, inv = pcall(function() return e.get_inventory(id) end)
+      if okc and inv then
+        for i = 1, #inv do
+          local stack = inv[i]
+          if stack.valid_for_read then out[tostring(i)] = { stack.name, stack.count } end
+        end
+      end
+    end
+    return out
+  end
+  local ids = defines.inventory
+  local slots = {
+    input = places({ ids.assembling_machine_input, ids.furnace_source, ids.lab_input }),
+    output = places({ ids.assembling_machine_output, ids.furnace_result }),
+    fuel = places({ ids.fuel }),
+    burnt = places({ ids.burnt_result }),
+    modules = places({ ids.assembling_machine_modules, ids.furnace_modules }),
+  }
+  local okr, recipe = pcall(function() return e.get_recipe() end)
+  return slots, (okr and recipe) and recipe.name or ""
+end
+
 local function state(msg)
   local player = game.get_player(1)
   if not player then
@@ -2413,8 +2448,15 @@ local function state(msg)
     chest_slots, chest_bar = chest_state(player.surface, cx + math.floor(tonumber(msg.chest[1]) or 0),
       cy + math.floor(tonumber(msg.chest[2]) or 0))
   end
+  -- The machine at [dx, dy] of the request, when it is asked for: its places and its recipe.
+  local machine_slots, machine_recipe
+  if type(msg.machine) == "table" then
+    machine_slots, machine_recipe = machine_state(player.surface, cx + math.floor(tonumber(msg.machine[1]) or 0),
+      cy + math.floor(tonumber(msg.machine[2]) or 0))
+  end
   return {
     t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
+    machine_slots = machine_slots, machine_recipe = machine_recipe,
     character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages, trash = trash, slots = slots,
     filters = filters, queue = queue_state(character), chest_slots = chest_slots, chest_bar = chest_bar,
     -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.

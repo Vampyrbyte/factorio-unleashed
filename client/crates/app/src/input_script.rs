@@ -27,6 +27,8 @@ use serde_json::Value;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
+use unleashed_protocol::Role;
+
 use crate::keybinds::Control;
 
 /// A key a click's step holds with the button: Shift or Ctrl.
@@ -65,6 +67,12 @@ pub enum Step {
     Chest(u32),
     /// Puts the mouse over the open chest window's limit button. As `Chest`.
     Limit,
+    /// Puts the mouse over slot N (from 1) of the open machine window's joined place of role ROLE (`input`, `output`,
+    /// `fuel`, `burnt` or `modules`). As `Chest`: an error in the log while no machine window is open or the place is
+    /// not one of its own.
+    Machine(Role, u32),
+    /// Puts the mouse over the open machine window's change-recipe button. As `Chest`.
+    ChangeRecipe,
     /// Puts the mouse over the crafting panel's cell of recipe NAME, as a player's would be. Does nothing, with an error
     /// in the log, unless the window is open, the recipe's group is open and its row is in view.
     Recipe(String),
@@ -106,6 +114,8 @@ impl fmt::Display for Step {
             Step::Trash(slot) => write!(f, "trash {slot}"),
             Step::Chest(slot) => write!(f, "chest {slot}"),
             Step::Limit => write!(f, "limit"),
+            Step::Machine(role, slot) => write!(f, "machine {} {slot}", role.name()),
+            Step::ChangeRecipe => write!(f, "change_recipe"),
             Step::Recipe(name) => write!(f, "recipe {name}"),
             Step::CraftTab(group) => write!(f, "craft_tab {group}"),
             Step::Queue(slot) => write!(f, "queue {slot}"),
@@ -295,6 +305,24 @@ fn parse_step(v: &Value) -> Result<Step> {
                 bail!("limit needs true");
             }
             Step::Limit
+        }
+        "machine" => {
+            let pair = value.as_array().filter(|a| a.len() == 2).context("machine needs [ROLE, N]")?;
+            let role = match pair[0].as_str() {
+                Some("input") => Role::Input,
+                Some("output") => Role::Output,
+                Some("fuel") => Role::Fuel,
+                Some("burnt") => Role::Burnt,
+                Some("modules") => Role::Modules,
+                _ => bail!("machine needs a role: input, output, fuel, burnt or modules"),
+            };
+            Step::Machine(role, window_slot(&pair[1], "machine")?)
+        }
+        "change_recipe" => {
+            if value.as_bool() != Some(true) {
+                bail!("change_recipe needs true");
+            }
+            Step::ChangeRecipe
         }
         "recipe" => Step::Recipe(name_of(value, "recipe")?),
         "craft_tab" => Step::CraftTab(name_of(value, "craft_tab")?),
@@ -515,6 +543,23 @@ mod tests {
         }
         assert_eq!(Step::Chest(4).to_string(), "chest 4");
         assert_eq!(Step::Limit.to_string(), "limit");
+    }
+
+    #[test]
+    fn a_machine_step_is_a_role_and_a_slot_and_change_recipe_is_true() {
+        let script = Script::parse(r#"{"steps": [{"machine": ["input", 2]}, {"change_recipe": true}]}"#).unwrap();
+        assert_eq!(script.steps, vec![Step::Machine(Role::Input, 2), Step::ChangeRecipe]);
+        for bad in [
+            r#"{"machine": ["chest", 1]}"#,
+            r#"{"machine": ["input", 0]}"#,
+            r#"{"machine": ["input"]}"#,
+            r#"{"change_recipe": false}"#,
+        ] {
+            let text = format!(r#"{{"steps": [{bad}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} should be refused");
+        }
+        assert_eq!(Step::Machine(Role::Modules, 3).to_string(), "machine modules 3");
+        assert_eq!(Step::ChangeRecipe.to_string(), "change_recipe");
     }
 
     #[test]

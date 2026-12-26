@@ -676,6 +676,8 @@ impl App {
             Step::Trash(slot) => self.script_window(Role::Trash, slot),
             Step::Chest(slot) => self.script_chest(slot),
             Step::Limit => self.script_limit(),
+            Step::Machine(role, slot) => self.script_machine(role, slot),
+            Step::ChangeRecipe => self.script_change_recipe(),
             Step::Recipe(name) => self.script_recipe(&name),
             Step::CraftTab(group) => self.script_craft_tab(&group),
             Step::Queue(slot) => self.script_queue(slot),
@@ -753,7 +755,33 @@ impl App {
         self.script_at(rect);
     }
 
-    /// Puts the script's mouse over the open chest window's limit button. Only while the window is shown and has a
+    /// Puts the script's mouse over slot `slot` (from 1) of the open machine window's place `role`. Only while a machine
+    /// window is shown and the place is one of its own; otherwise it logs an error and the mouse stays.
+    fn script_machine(&mut self, role: Role, slot: u32) {
+        let Some(screen) = self.chest_screen() else {
+            log::info!("script: error: no machine window is open, so {} {slot} isn't under the mouse", role.name());
+            return;
+        };
+        let parts = Parts::of(screen);
+        if parts.index(role, slot).is_none() {
+            log::info!("script: error: the machine has no {} slot {slot}, so it isn't under the mouse", role.name());
+            return;
+        }
+        let Some(rect) = self.chest_layout().and_then(|layout| layout.slot(role, slot)) else { return };
+        self.script_at(rect);
+    }
+
+    /// Puts the script's mouse over the open machine window's change-recipe button. Only while a machine window with
+    /// the button is shown; otherwise it logs an error and the mouse stays.
+    fn script_change_recipe(&mut self) {
+        let Some(rect) = self.chest_layout().and_then(|layout| layout.recipe) else {
+            log::info!("script: error: no machine window with a recipe button is open");
+            return;
+        };
+        self.script_at(rect);
+    }
+
+    /// Puts the script's mouse over the open machine window's limit button. Only while the window is shown and has a
     /// limit button (its bar is sent); otherwise it logs an error and the mouse stays.
     fn script_limit(&mut self) {
         let Some(layout) = self.chest_layout() else {
@@ -767,9 +795,46 @@ impl App {
         self.script_at(rect);
     }
 
+    /// Puts the script's mouse over the recipe `name` in the open recipe chooser: its group's tab is opened first, and
+    /// the cell must then be in view. Otherwise it logs an error and the mouse stays.
+    fn script_chooser_recipe(&mut self, name: &str) {
+        let Some(game) = self.game.as_ref() else { return };
+        let Some(index) = game.world.recipes.iter().position(|r| r.name == name) else {
+            log::info!("script: error: there is no recipe {name}, so it isn't under the mouse");
+            return;
+        };
+        let group = game.world.recipes[index].group.clone();
+        self.chooser_panel.open(&group);
+        let pages = crafting::pages(&game.world.recipes, |_| true);
+        let found = self.chooser_panel.page(&pages).and_then(|page| {
+            pages[page]
+                .rows
+                .iter()
+                .enumerate()
+                .find_map(|(row, cells)| cells.iter().position(|&i| i == index).map(|col| (row, col)))
+        });
+        let Some((row, col)) = found else {
+            log::info!("script: error: recipe {name} isn't in the open group, so it isn't under the mouse");
+            return;
+        };
+        let scroll = self.chooser_panel.scroll(pages[self.chooser_panel.page(&pages).unwrap_or(0)].rows.len());
+        if row < scroll || row >= scroll + crafting::VISIBLE_ROWS {
+            log::info!("script: error: recipe {name} isn't in view, so it isn't under the mouse");
+            return;
+        }
+        let Some((rect, scale)) = self.chooser_geometry() else { return };
+        let grid = chooser::grid(rect, scale, &pages, &self.chooser_panel);
+        let [x, y, w, h] = grid.cell(row, col);
+        self.script_at([x, y, w, h]);
+    }
+
     /// Puts the script's mouse over the crafting panel's cell of recipe `name`, at the cell's centre. Only while the
     /// window is open, the recipe's group is open and its row is in view; otherwise it logs an error and the mouse stays.
     fn script_recipe(&mut self, name: &str) {
+        if self.chooser_screen().is_some() {
+            self.script_chooser_recipe(name);
+            return;
+        }
         if !self.character_covers() {
             log::info!("script: error: the character window isn't open, so recipe {name} isn't under the mouse");
             return;

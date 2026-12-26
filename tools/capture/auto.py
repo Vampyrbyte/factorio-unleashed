@@ -89,6 +89,9 @@ def state_request(case, x, y, r):
     # A chest is asked for by its spot, `chest` = [dx, dy] in the case's expect, when the expect names its slots or limit.
     if "chest" in expect and ("chest_slots" in expect or "chest_bar" in expect):
         request["chest"] = list(expect["chest"])
+    # A machine is asked for by its spot too, `machine` = [dx, dy], when the expect names its slots or recipe.
+    if "machine" in expect and ("machine_slots" in expect or "machine_recipe" in expect):
+        request["machine"] = list(expect["machine"])
     return request
 
 
@@ -252,6 +255,21 @@ def judge(case, before, after, log_text):
             reasons.append(f"chest slot {slot}: {got}, expected {list(want)}")
     if "chest_bar" in expect and after.get("chest_bar") != expect["chest_bar"]:
         reasons.append(f"chest_bar: {after.get('chest_bar')}, expected {expect['chest_bar']}")
+
+    # The machine's places after the script: each named role's slots, as {"N": [NAME, COUNT]} or null for an empty
+    # place; the places not named are not looked at. The machine's recipe is "" for none.
+    if "machine_slots" in expect:
+        got_all = after.get("machine_slots") or {}
+        for role, places in expect["machine_slots"].items():
+            got_role = got_all.get(role) or {}
+            for number, want in places.items():
+                got = got_role.get(number)
+                if want is None and got is not None:
+                    reasons.append(f"machine {role} {number}: {got}, expected empty")
+                elif want is not None and got != list(want):
+                    reasons.append(f"machine {role} {number}: {got}, expected {list(want)}")
+    if "machine_recipe" in expect and after.get("machine_recipe") != expect["machine_recipe"]:
+        reasons.append(f"machine_recipe: {after.get('machine_recipe')!r}, expected {expect['machine_recipe']!r}")
 
     # The main inventory's slot filters after the script: each named slot's item, or null for no filter.
     got_filters = after.get("filters") or {}
@@ -535,6 +553,17 @@ def self_test():
     assert state_request(floors, -200.0, -280.0, 12) == {"t": "state", "x": -200.0, "y": -280.0, "r": 12,
                                                          "floors": [[4, -4], [0, -3]]}
     assert state_request({"expect": {}}, -200.0, -280.0, 12) == {"t": "state", "x": -200.0, "y": -280.0, "r": 12}
+    # A machine is asked for by its spot when the expect names its slots or recipe, and not otherwise.
+    machine_case = {"expect": {"machine": [-3, -3], "machine_recipe": ""}}
+    assert state_request(machine_case, 1.0, 2.0, 5)["machine"] == [-3, -3]
+    assert "machine" not in state_request({"expect": {"machine": [-3, -3]}}, 1.0, 2.0, 5)
+    gear_in = {"expect": {"machine": [0, 0], "machine_slots": {"input": {"1": ["iron-plate", 10]}}}}
+    assert judge(gear_in, reply(), dict(reply(), machine_slots={"input": {"1": ["iron-plate", 10]}}), started) == []
+    assert judge(gear_in, reply(), dict(reply(), machine_slots={"input": {"1": ["iron-plate", 9]}}), started) != []
+    assert judge(gear_in, reply(), reply(), started) != [], "a place that is missing is empty, not 10 plates"
+    empty_out = {"expect": {"machine_slots": {"output": {"1": None}}, "machine_recipe": None}}
+    assert judge(empty_out, reply(), dict(reply(), machine_slots={"output": {}}, machine_recipe=""), started) != []
+    assert judge({"expect": {"machine_recipe": ""}}, reply(), dict(reply(), machine_recipe=""), started) == []
     # Without recipe in the entry, the entity's recipe is not looked at.
     assert judge({"expect": {"entities": [machine_want]}}, reply(), reply([machine]), started) == []
     # marked is compared where the entry gives it; a reply without it counts as not marked.
