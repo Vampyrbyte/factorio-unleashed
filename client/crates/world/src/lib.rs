@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
     CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, FloorItem,
-    GroundItem, Guns, NamedProtos, PickedUp, ServerMsg, Sky, States,
+    GroundItem, Guns, NamedProtos, PickedUp, QueueEntry, Recipe, ServerMsg, Sky, States,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -325,6 +325,26 @@ pub struct World {
     pub main_filters: Vec<(u32, String)>,
     /// The character's guns and their ammo (`guns`); None until the bridge sends them, and after a new session.
     pub guns: Option<Guns>,
+    /// The hand-craftable recipes (`rdet`), sorted by group, subgroup and order, then name. Replaced only when a
+    /// whole list has come (see [`World::recipe_part`]).
+    pub recipes: Vec<Recipe>,
+    /// Counts every complete recipe list, and a new session, so that a cache of the recipes knows when to work again.
+    pub recipes_rev: u64,
+    /// The parts of a recipe list still coming (`rdet`), when one has started.
+    recipe_round: Option<RecipeRound>,
+    /// How many of each recipe the character could craft now (`craftable`, non-zero only).
+    pub craftable: HashMap<String, u32>,
+    /// The crafting queue (`cq`), the entry being made first.
+    pub craft_queue: Vec<QueueEntry>,
+    /// The progress of the queue's first entry, in thousandths (`cq`'s `pr`).
+    pub craft_progress: u32,
+}
+
+/// A recipe list being collected from its parts: how many parts it has, the last part that came, and the recipes so far.
+struct RecipeRound {
+    parts: u32,
+    last: u32,
+    list: Vec<Recipe>,
 }
 
 impl Default for World {
@@ -375,6 +395,12 @@ impl Default for World {
             trash_slots: Vec::new(),
             main_filters: Vec::new(),
             guns: None,
+            recipes: Vec::new(),
+            recipes_rev: 0,
+            recipe_round: None,
+            craftable: HashMap::new(),
+            craft_queue: Vec::new(),
+            craft_progress: 0,
         }
     }
 }
@@ -398,6 +424,12 @@ impl World {
                 self.wind = None;
                 self.char_info = None;
                 self.guns = None;
+                self.recipes.clear();
+                self.recipe_round = None;
+                self.recipes_rev += 1;
+                self.craftable.clear();
+                self.craft_queue.clear();
+                self.craft_progress = 0;
                 self.clear_world();
                 // A welcome with a character brings it back. One without (`u` 0) keeps a `dead` we had, with its tick
                 // reset: a new session's ticks may be lower than the old one's.
@@ -559,6 +591,12 @@ impl World {
                 }
             }
             ServerMsg::Guns(g) => self.guns = Some(g.clone()),
+            ServerMsg::RecipeDetails { part, parts, recipes } => self.recipe_part(*part, *parts, recipes),
+            ServerMsg::Craftable(list) => self.craftable = list.iter().cloned().collect(),
+            ServerMsg::CraftQueue { progress, entries } => {
+                self.craft_progress = *progress;
+                self.craft_queue = entries.clone();
+            }
             // The client doesn't take these in yet (the app does).
             ServerMsg::HandEvents(_)
             | ServerMsg::BeltSim(_)
@@ -614,6 +652,29 @@ impl World {
                 self.ground_items.remove(at);
                 self.gi_tick = self.gi_tick.max(p.tick);
             }
+        }
+    }
+
+    /// One part of a recipe list (`rdet`). Part 1 starts a new list; each part must follow the last one of the same
+    /// list, else the unfinished list is dropped. The list replaces `recipes` (sorted) when its last part has come,
+    /// and until then `recipes` stays as it was.
+    fn recipe_part(&mut self, part: u32, parts: u32, recipes: &[Recipe]) {
+        let fits = (1..=parts).contains(&part);
+        let round = match self.recipe_round.take() {
+            _ if !fits => None,
+            _ if part == 1 => Some(RecipeRound { parts, last: 0, list: Vec::new() }),
+            Some(r) if r.parts == parts && part == r.last + 1 => Some(r),
+            _ => None,
+        };
+        let Some(mut round) = round else { return };
+        round.last = part;
+        round.list.extend(recipes.iter().cloned());
+        if part == parts {
+            round.list.sort_by(|a, b| order_key(a).cmp(&order_key(b)));
+            self.recipes = round.list;
+            self.recipes_rev += 1;
+        } else {
+            self.recipe_round = Some(round);
         }
     }
 
@@ -820,11 +881,31 @@ impl World {
     }
 }
 
+/// The sort key of a recipe: its group's order and name, its subgroup's, then its own order and name.
+fn order_key(r: &Recipe) -> [&str; 6] {
+    [&r.group_order, &r.group, &r.subgroup_order, &r.subgroup, &r.order, &r.name]
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A recipe row as `rdet` sends it, with the group and order given and no parts.
+    fn recipe_line(name: &str, group: &str, group_order: &str, subgroup: &str, order: &str) -> String {
+        format!(r#"["{name}",1,["crafting"],"{group}","{group_order}","{subgroup}","a","{order}",{{}},[]]"#)
+    }
+
+    /// Applies an `rdet` with the given rows as part `part` of `parts`.
+    fn rdet(w: &mut World, part: u32, parts: u32, rows: &[String]) {
+        let line = format!(r#"{{"t":"rdet","part":{part},"parts":{parts},"l":[{}]}}"#, rows.join(","));
+        apply_line(w, &line);
+    }
+
+    fn names(w: &World) -> Vec<&str> {
+        w.recipes.iter().map(|r| r.name.as_str()).collect()
+    }
 
     fn record(extra: Option<serde_json::Value>) -> EntityRecord {
         EntityRecord { unit: 1, proto: 2, x: 0, y: 0, dir: 0, extra }
@@ -1678,5 +1759,106 @@ mod tests {
         assert_eq!(w.player_state.health, None, "an unknown maximum is no bar");
         apply_line(&mut w, r#"{"t":"me","u":5,"x":0,"y":0}"#);
         assert_eq!(w.player_state.health, None);
+    }
+
+    #[test]
+    fn a_recipe_list_comes_in_parts_and_is_sorted_when_it_is_whole() {
+        let mut w = World::default();
+        let rows = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        rdet(&mut w, 1, 2, &rows(&[&recipe_line("gear", "intermediate", "b", "x", "b")]));
+        assert!(w.recipes.is_empty(), "not whole yet");
+        assert_eq!(w.recipes_rev, 0);
+        rdet(&mut w, 2, 2, &rows(&[&recipe_line("chest", "logistics", "a", "s", "a")]));
+        assert_eq!(names(&w), ["chest", "gear"], "by group order, then subgroup, then order");
+        assert_eq!(w.recipes_rev, 1);
+    }
+
+    #[test]
+    fn recipes_order_by_group_then_subgroup_then_order_then_name() {
+        let mut w = World::default();
+        let rows = [
+            recipe_line("c", "g2", "b", "s", "a"),
+            recipe_line("b", "g1", "a", "s2", "a"),
+            recipe_line("a2", "g1", "a", "s1", "b"),
+            recipe_line("a1", "g1", "a", "s1", "b"),
+            recipe_line("z", "g1", "a", "s1", "a"),
+        ];
+        rdet(&mut w, 1, 1, &rows);
+        assert_eq!(names(&w), ["z", "a1", "a2", "b", "c"]);
+    }
+
+    #[test]
+    fn a_part_that_does_not_follow_drops_the_unfinished_list() {
+        let mut w = World::default();
+        let one = [recipe_line("first", "g", "a", "s", "a")];
+        rdet(&mut w, 1, 3, &one);
+        rdet(&mut w, 3, 3, &one);
+        rdet(&mut w, 2, 3, &one);
+        assert!(w.recipes.is_empty(), "the list was dropped at part 3, so part 2 starts nothing");
+        assert_eq!(w.recipes_rev, 0);
+        rdet(&mut w, 1, 1, &[recipe_line("only", "g", "a", "s", "a")]);
+        assert_eq!(names(&w), ["only"]);
+    }
+
+    #[test]
+    fn a_part_of_another_list_size_or_out_of_range_is_dropped() {
+        let mut w = World::default();
+        rdet(&mut w, 1, 2, &[recipe_line("a", "g", "a", "s", "a")]);
+        rdet(&mut w, 2, 3, &[recipe_line("b", "g", "a", "s", "a")]);
+        rdet(&mut w, 5, 2, &[recipe_line("c", "g", "a", "s", "a")]);
+        assert!(w.recipes.is_empty());
+        rdet(&mut w, 1, 1, &[recipe_line("d", "g", "a", "s", "a")]);
+        assert_eq!(names(&w), ["d"]);
+    }
+
+    #[test]
+    fn a_new_list_keeps_the_old_one_until_it_is_whole() {
+        let mut w = World::default();
+        rdet(&mut w, 1, 1, &[recipe_line("old", "g", "a", "s", "a")]);
+        rdet(&mut w, 1, 2, &[recipe_line("new", "g", "a", "s", "a")]);
+        assert_eq!(names(&w), ["old"], "the old list stays while the new one comes");
+        assert_eq!(w.recipes_rev, 1);
+        rdet(&mut w, 2, 2, &[]);
+        assert_eq!(names(&w), ["new"]);
+        assert_eq!(w.recipes_rev, 2);
+    }
+
+    #[test]
+    fn a_new_session_empties_the_recipes_and_the_queue_but_a_surface_change_keeps_them() {
+        let mut w = World::default();
+        rdet(&mut w, 1, 1, &[recipe_line("a", "g", "a", "s", "a")]);
+        apply_line(&mut w, r#"{"t":"craftable","l":[["a",3]]}"#);
+        apply_line(&mut w, r#"{"t":"cq","pr":500,"l":[[1,"a",2,0]]}"#);
+        w.clear_world();
+        assert_eq!((names(&w), w.craftable.len(), w.craft_queue.len()), (vec!["a"], 1, 1));
+        let rev = w.recipes_rev;
+        w.apply(None, &welcome_message());
+        assert!(w.recipes.is_empty());
+        assert!(w.craftable.is_empty() && w.craft_queue.is_empty());
+        assert_eq!(w.craft_progress, 0);
+        assert_eq!(w.recipes_rev, rev + 1);
+    }
+
+    #[test]
+    fn a_new_session_drops_an_unfinished_list() {
+        let mut w = World::default();
+        rdet(&mut w, 1, 2, &[recipe_line("a", "g", "a", "s", "a")]);
+        w.apply(None, &welcome_message());
+        rdet(&mut w, 2, 2, &[]);
+        assert!(w.recipes.is_empty());
+    }
+
+    #[test]
+    fn craftable_and_the_queue_are_replaced_each_time() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"craftable","l":[["a",3],["b",1]]}"#);
+        apply_line(&mut w, r#"{"t":"craftable","l":[["b",2]]}"#);
+        assert_eq!(w.craftable.len(), 1);
+        assert_eq!(w.craftable.get("b"), Some(&2));
+        apply_line(&mut w, r#"{"t":"cq","pr":250,"l":[[3,"a",6,0],[4,"g",2,1]]}"#);
+        assert_eq!((w.craft_progress, w.craft_queue.len()), (250, 2));
+        assert_eq!((w.craft_queue[1].index, w.craft_queue[1].prerequisite), (4, true));
+        apply_line(&mut w, r#"{"t":"cq","l":{}}"#);
+        assert_eq!((w.craft_progress, w.craft_queue.is_empty()), (0, true));
     }
 }

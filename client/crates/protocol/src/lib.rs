@@ -261,6 +261,16 @@ pub enum Command {
         slot: u32,
         item: String,
     },
+    /// Craft `n` of `recipe` by hand (`craft`): as many as can be made when `n` is more (the bridge caps it).
+    Craft {
+        recipe: String,
+        n: u32,
+    },
+    /// Take `n` off the crafting queue's entry `i` (its index in `cq`), and give back what it had used (`cancel_craft`).
+    CancelCraft {
+        i: u32,
+        n: u32,
+    },
 }
 
 /// A character inventory the window shows: the main inventory, or the trash slots.
@@ -524,7 +534,9 @@ impl Session {
             | Command::QuickbarPage { .. }
             | Command::Move { .. }
             | Command::Transfer { .. }
-            | Command::InventoryFilter { .. }) => command_json(&c),
+            | Command::InventoryFilter { .. }
+            | Command::Craft { .. }
+            | Command::CancelCraft { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -779,6 +791,8 @@ fn command_json(c: &Command) -> Vec<Value> {
         }
         Command::Transfer { from, fi, kind } => json!({"t": "xfer", "from": from.name(), "fi": fi, "k": kind.name()}),
         Command::InventoryFilter { slot, item } => json!({"t": "inv_filter", "i": slot, "item": item}),
+        Command::Craft { recipe, n } => json!({"t": "craft", "recipe": recipe, "n": n}),
+        Command::CancelCraft { i, n } => json!({"t": "cancel_craft", "i": i, "n": n}),
         _ => return Vec::new(),
     };
     vec![m]
@@ -1190,5 +1204,13 @@ mod tests {
         assert_eq!(command_json(&set), [json!({"t": "inv_filter", "i": 5, "item": "iron-plate"})]);
         let clear = Command::InventoryFilter { slot: 5, item: String::new() };
         assert_eq!(command_json(&clear), [json!({"t": "inv_filter", "i": 5, "item": ""})]);
+    }
+
+    #[test]
+    fn the_crafting_commands_say_their_recipe_count_and_index() {
+        let craft = Command::Craft { recipe: "iron-chest".into(), n: 5 };
+        assert_eq!(command_json(&craft), [json!({"t": "craft", "recipe": "iron-chest", "n": 5})]);
+        let cancel = Command::CancelCraft { i: 3, n: 1 };
+        assert_eq!(command_json(&cancel), [json!({"t": "cancel_craft", "i": 3, "n": 1})]);
     }
 }

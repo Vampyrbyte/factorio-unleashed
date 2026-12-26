@@ -65,6 +65,9 @@ pub struct ButtonStyle {
     pub clicked: Look,
     pub disabled: Look,
     pub selected: Look,
+    /// The colour of the progress pie drawn over the button (`pie_progress_color`), RGBA 0-1; None when the style
+    /// gives none.
+    pub pie: Option<[f32; 4]>,
 }
 
 /// A frame style: its padding (top, right, bottom and left, in pixels) and its look.
@@ -98,6 +101,10 @@ pub struct GuiDb {
     pub sprites: HashMap<String, Layer>,
     /// Each item's `stack_size`, by item name.
     pub stack_sizes: HashMap<String, u32>,
+    /// Each recipe's icon (see [`recipe_icon`]), by recipe name. Recipes with no readable icon are left out.
+    pub recipe_icons: HashMap<String, Vec<Layer>>,
+    /// Each item group's icon (`item-group`), by group name. Groups with no readable icon are left out.
+    pub group_icons: HashMap<String, Vec<Layer>>,
 }
 
 /// The sheet defaults of `gui-style.default`: the file a piece takes when it names none, and the scale
@@ -329,6 +336,7 @@ impl ButtonStyle {
             clicked: look(m.get("clicked_graphical_set"), sheet),
             disabled: look(m.get("disabled_graphical_set"), sheet),
             selected: look(m.get("selected_graphical_set"), sheet),
+            pie: m.get("pie_progress_color").and_then(colour),
         })
     }
 }
@@ -416,6 +424,49 @@ fn icon_layers(proto: &Value) -> Option<Vec<Layer>> {
     icon_layer(proto).map(|layer| vec![layer])
 }
 
+/// A recipe's results as `(type, name)`: its `results`, else its `result`, which is an item. Entries without a name
+/// are left out; a missing type is an item.
+fn results_of(proto: &Value) -> Vec<(String, String)> {
+    if let Some(list) = proto.get("results").and_then(Value::as_array) {
+        return list
+            .iter()
+            .filter_map(|r| {
+                let name = r.get("name")?.as_str()?;
+                let kind = r.get("type").and_then(Value::as_str).unwrap_or("item");
+                Some((kind.to_string(), name.to_string()))
+            })
+            .collect();
+    }
+    proto.get("result").and_then(Value::as_str).map(|n| vec![("item".to_string(), n.to_string())]).unwrap_or_default()
+}
+
+/// The icon of the prototype `name` of type `kind` (`item` or `fluid`) in the dump. None when it has no readable icon.
+fn prototype_icon(dump: &Value, kind: &str, name: &str) -> Option<Vec<Layer>> {
+    icon_layers(dump.get(kind)?.get(name)?)
+}
+
+/// A recipe's icon: its own, else its `main_product`'s (the type from its result, else an item or a fluid), else
+/// its first result's. None when none of them has a readable icon.
+fn recipe_icon(dump: &Value, proto: &Value) -> Option<Vec<Layer>> {
+    if let Some(layers) = icon_layers(proto) {
+        return Some(layers);
+    }
+    let results = results_of(proto);
+    match proto.get("main_product").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+        Some(main) => {
+            let kinds: Vec<&str> = match results.iter().find(|(_, name)| name == main) {
+                Some((kind, _)) => vec![kind.as_str()],
+                None => vec!["item", "fluid"],
+            };
+            kinds.into_iter().find_map(|kind| prototype_icon(dump, kind, main))
+        }
+        None => {
+            let (kind, name) = results.first()?;
+            prototype_icon(dump, kind, name)
+        }
+    }
+}
+
 impl GuiDb {
     /// The interface's styles, fonts and icons from the dump. Styles or icons that can't be read are left out,
     /// and each kind is logged once.
@@ -482,6 +533,29 @@ impl GuiDb {
         }
         if no_icon > 0 {
             log::warn!("gui: {no_icon} items left out: no readable icon");
+        }
+        let (mut no_group, mut no_recipe) = (0, 0);
+        for (name, proto) in dump.get("item-group").and_then(Value::as_object).into_iter().flatten() {
+            match icon_layers(proto) {
+                Some(layers) => {
+                    db.group_icons.insert(name.clone(), layers);
+                }
+                None => no_group += 1,
+            }
+        }
+        for (name, proto) in dump.get("recipe").and_then(Value::as_object).into_iter().flatten() {
+            match recipe_icon(dump, proto) {
+                Some(layers) => {
+                    db.recipe_icons.insert(name.clone(), layers);
+                }
+                None => no_recipe += 1,
+            }
+        }
+        if no_group > 0 {
+            log::warn!("gui: {no_group} item groups left out: no readable icon");
+        }
+        if no_recipe > 0 {
+            log::warn!("gui: {no_recipe} recipes left out: no readable icon");
         }
         db
     }
@@ -734,6 +808,61 @@ mod tests {
     }
 
     #[test]
+    fn a_recipe_takes_its_own_icon_or_its_main_products_or_its_first_result_s() {
+        let dump = json!({
+            "item": {"plate": {"icon": "plate.png"}, "gear": {"icon": "gear.png"}},
+            "fluid": {"oil": {"icon": "oil.png", "icon_size": 32}},
+            "item-group": {"logistics": {"icon": "group.png", "icon_size": 128}, "bare": {"order": "a"}},
+            "recipe": {
+                "own": {"icon": "own.png", "icon_size": 64, "results": [{"type": "item", "name": "plate", "amount": 1}]},
+                "main": {"main_product": "gear", "results": [
+                    {"type": "item", "name": "plate", "amount": 1}, {"type": "item", "name": "gear", "amount": 1}]},
+                "fluid_main": {"main_product": "oil", "results": [{"type": "fluid", "name": "oil", "amount": 5}]},
+                "first": {"results": [{"type": "fluid", "name": "oil", "amount": 5}, {"type": "item", "name": "gear"}]},
+                "old_form": {"result": "plate"},
+                "nothing": {"results": [{"type": "item", "name": "missing"}]},
+                "blank_main": {"main_product": "", "results": [{"type": "item", "name": "gear"}]}
+            }
+        });
+        let db = GuiDb::from_dump(&dump);
+        assert_eq!(&*db.recipe_icons["own"][0].rect.file, "own.png", "its own icon first");
+        assert_eq!(&*db.recipe_icons["main"][0].rect.file, "gear.png", "the main product's");
+        assert_eq!(&*db.recipe_icons["fluid_main"][0].rect.file, "oil.png", "a fluid's own icon");
+        assert_eq!(&*db.recipe_icons["first"][0].rect.file, "oil.png", "the first result's");
+        assert_eq!(&*db.recipe_icons["old_form"][0].rect.file, "plate.png", "a bare result is an item");
+        assert_eq!(&*db.recipe_icons["blank_main"][0].rect.file, "gear.png", "an empty main product is none");
+        assert!(!db.recipe_icons.contains_key("nothing"), "no readable icon: left out");
+        assert_eq!(db.recipe_icons.len(), 6);
+        assert_eq!(&*db.group_icons["logistics"][0].rect.file, "group.png");
+        assert!(!db.group_icons.contains_key("bare"));
+    }
+
+    #[test]
+    fn a_main_product_not_among_the_results_is_an_item_or_a_fluid() {
+        let dump = json!({
+            "fluid": {"water": {"icon": "water.png"}},
+            "recipe": {"r": {"main_product": "water", "results": [{"type": "item", "name": "x"}]}}
+        });
+        assert_eq!(&*GuiDb::from_dump(&dump).recipe_icons["r"][0].rect.file, "water.png");
+    }
+
+    #[test]
+    fn a_button_style_has_its_pie_colour_or_inherits_it() {
+        let dump = json!({
+            "gui-style": {"default": {
+                "slot": {"type": "button_style", "size": 40,
+                    "pie_progress_color": [0.98, 0.66, 0.22, 0.5]},
+                "child": {"type": "button_style", "parent": "slot"},
+                "plain": {"type": "button_style", "size": 40}
+            }}
+        });
+        let db = GuiDb::from_dump(&dump);
+        assert_eq!(db.buttons["slot"].pie, Some([0.98, 0.66, 0.22, 0.5]));
+        assert_eq!(db.buttons["child"].pie, Some([0.98, 0.66, 0.22, 0.5]), "inherited through the parent");
+        assert_eq!(db.buttons["plain"].pie, None);
+    }
+
+    #[test]
     fn a_utility_sprite_is_read_from_its_size_or_width_and_height() {
         let dump = json!({
             "utility-sprites": {"default": {
@@ -790,6 +919,9 @@ mod tests {
         }
         assert!(db.frames.contains_key("inside_shallow_frame"));
         assert_eq!(db.stack_sizes.get("iron-plate"), Some(&100));
+        // A recipe's icon from its result, and an item group's.
+        assert!(db.recipe_icons.contains_key("iron-chest"), "a recipe with no icon of its own");
+        assert!(db.group_icons.contains_key("logistics"));
 
         // slot_button: a square of 80 pixels with edges of 4, 40 pixels on screen.
         let slot = &db.buttons["slot_button"];
