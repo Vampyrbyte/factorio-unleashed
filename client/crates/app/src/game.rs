@@ -744,6 +744,11 @@ impl Game {
         self.graphics.as_ref()?.db.as_ref().map(|db| &db.gui)
     }
 
+    /// The words in the player's language, once the graphics data is read (None until then, and without an install).
+    pub fn words(&self) -> Option<&unleashed_assets::Words> {
+        self.graphics.as_ref()?.db.as_ref().map(|db| &db.words)
+    }
+
     /// Sprites requested and still loading.
     pub fn pending_sprites(&self) -> usize {
         self.graphics.as_ref().map_or(0, |g| g.pending())

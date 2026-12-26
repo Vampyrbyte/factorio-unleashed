@@ -368,6 +368,8 @@ struct App {
     death: DeathScreen,
     /// The interface's pictures and fonts, once the install is known (the quickbar's pictures come from it).
     ui: Option<ui::Ui>,
+    /// The language of the interface and the names: the running game's (see `Install::language`).
+    language: String,
     /// The quickbar, as it was last drawn.
     bar: quickbar::Bar,
     /// The mouse buttons the bar took on a press: their releases are the bar's too, wherever the cursor is.
@@ -414,6 +416,7 @@ impl App {
             was_dead: false,
             death: DeathScreen::new(DeathWords::default(), None),
             ui: None,
+            language: "en".to_string(),
             bar: quickbar::Bar::default(),
             bar_held: quickbar::Held::default(),
             inventory: inventory::Window::default(),
@@ -504,6 +507,9 @@ impl App {
         } else {
             (None, "")
         };
+        // The language is the running game's, from the same config as the keybinds.
+        self.language = install.as_ref().map_or_else(|| "en".to_string(), |i| i.language(config.as_deref()));
+        log::info!("language: {}", self.language);
         match config {
             Some(path) => {
                 log::info!("keybinds from {} ({why})", path.display());
@@ -513,7 +519,8 @@ impl App {
         }
         self.death = death_screen::load(install.as_ref());
         if !self.opts.offline {
-            let graphics = install.map(graphics::Graphics::new);
+            let language = self.language.clone();
+            let graphics = install.map(|install| graphics::Graphics::new(install, language));
             // A client that plays has a Respawn button (not one that only watches).
             let mut game = Game::connect(self.opts.bridge_port, !self.opts.json, !self.opts.spectate, graphics)?;
             if let Some(path) = &self.opts.hand_trace {
@@ -1152,6 +1159,7 @@ impl App {
                     &game.world.craft_queue,
                     game.world.craft_progress,
                 );
+                let no_words = unleashed_assets::Words::default();
                 let window_view = inventory::View {
                     window: renderer.size(),
                     scale: window.scale_factor(),
@@ -1165,6 +1173,7 @@ impl App {
                     recipes: &game.world.recipes,
                     recipes_rev: game.world.recipes_rev,
                     craftable: &game.world.craftable,
+                    words: game.words().unwrap_or(&no_words),
                 };
                 let inventory_shown = window_can_show(game, self.opts.spectate, self.opts.offscreen.is_some());
                 changed |= self.inventory.update(ui, renderer, game.gui_db(), inventory_shown, &window_view);

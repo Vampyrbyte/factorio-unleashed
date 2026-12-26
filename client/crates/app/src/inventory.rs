@@ -5,9 +5,9 @@
 
 use std::collections::HashMap;
 
-use unleashed_assets::Layer;
 use unleashed_assets::gui::GuiDb;
 use unleashed_assets::gui::Look;
+use unleashed_assets::{Layer, Words};
 use unleashed_protocol::{Command, Recipe, Role, TransferKind};
 use unleashed_render::{Renderer, UiQuad};
 
@@ -267,6 +267,8 @@ pub struct View<'a> {
     pub recipes: &'a [Recipe],
     pub recipes_rev: u64,
     pub craftable: &'a HashMap<String, u32>,
+    /// The words the labels are shown in (the panels' titles and the trash's label).
+    pub words: &'a Words,
 }
 
 /// What the window was last drawn from: drawing again only when one of these has changed.
@@ -432,17 +434,20 @@ fn draw(
     if let Some(font) = gui.fonts.get("heading-1") {
         let [x, y] = layout.title();
         let at = TextAt { x, y, align: Align::Left, middle: true };
-        ui.text(renderer, out, font, font.size * s as f32, "Character", at, TITLE_COLOUR, 0.0);
+        let title = view.words.ui("gui", "character");
+        ui.text(renderer, out, font, font.size * s as f32, title, at, TITLE_COLOUR, 0.0);
         let [x, y] = layout.crafting_title();
         let at = TextAt { x, y, align: Align::Left, middle: true };
-        ui.text(renderer, out, font, font.size * s as f32, "Crafting", at, TITLE_COLOUR, 0.0);
+        let title = view.words.ui("gui", "crafting");
+        ui.text(renderer, out, font, font.size * s as f32, title, at, TITLE_COLOUR, 0.0);
     }
     if !view.trash.is_empty()
         && let Some(font) = gui.fonts.get("default-bold")
     {
         let [x, y] = layout.trash_label();
         let at = TextAt { x, y, align: Align::Left, middle: true };
-        ui.text(renderer, out, font, font.size * s as f32, "Trash slots", at, WHITE, 0.0);
+        let label = view.words.ui("gui-logistic", "trash-slots");
+        ui.text(renderer, out, font, font.size * s as f32, label, at, WHITE, 0.0);
     }
     let close_style = gui.buttons.get("close_button");
     let slot_style = gui.buttons.get("inventory_slot");

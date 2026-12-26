@@ -11,6 +11,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::death::cfg_value;
+
 pub struct Install {
     pub root: PathBuf,
 }
@@ -64,6 +66,17 @@ impl Install {
         home.join(".factorio/config/config.ini")
     }
 
+    /// The language the interface and the names are in: `[general] locale=` of `config` (the running game's, as
+    /// the keybinds are read), else the locale variables, else English. See [`language_from`].
+    pub fn language(&self, config: Option<&Path>) -> String {
+        let configured =
+            config.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|text| cfg_value(&text, "general", "locale"));
+        let locale =
+            ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|var| std::env::var(var).ok().filter(|v| !v.is_empty()));
+        let folders = self.data_dir().join("core/locale");
+        language_from(configured.as_deref(), locale.as_deref(), |name| folders.join(name).is_dir())
+    }
+
     /// Resolves a Factorio file path such as `__base__/graphics/entity/x.png`. Mods in folders are
     /// supported; zipped mods are not yet.
     pub fn resolve(&self, path: &str) -> Result<PathBuf> {
@@ -83,6 +96,31 @@ impl Install {
 
 fn home() -> Result<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from).context("HOME isn't set")
+}
+
+/// The language for the interface: the configured `locale` when it is set and not `auto`; else the first
+/// locale variable that is set (`locale`), as its folder name (`de_DE.UTF-8` is `de-DE`, else `de`); else
+/// `en`. `has_folder` tells whether the game has a locale folder of that name.
+pub fn language_from(configured: Option<&str>, locale: Option<&str>, has_folder: impl Fn(&str) -> bool) -> String {
+    if let Some(name) = configured.filter(|v| !v.is_empty() && *v != "auto") {
+        return name.to_string();
+    }
+    locale.into_iter().flat_map(locale_candidates).find(|name| has_folder(name)).unwrap_or_else(|| "en".to_string())
+}
+
+/// The folder names a locale variable can mean, most exact first: `de_DE.UTF-8` gives `de-DE` and `de`. The
+/// encoding and modifier (`.UTF-8`, `@euro`) are left out, and so is anything that isn't a plain name.
+pub fn locale_candidates(value: &str) -> Vec<String> {
+    let base = value.split(['.', '@']).next().unwrap_or("");
+    let mut names = Vec::new();
+    if let Some((lang, country)) = base.split_once('_') {
+        names.push(format!("{lang}-{country}"));
+    }
+    if let Some(lang) = base.split('_').next() {
+        names.push(lang.to_string());
+    }
+    names.retain(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    names
 }
 
 /// The config folder `config-path.cfg`'s text names: its `config-path=` value with
@@ -121,10 +159,9 @@ impl Fnv {
     }
 }
 
-/// The data dump for this install and mod set: from the cache, or made now. `mods` is the
-/// running game's active mods and versions (the bridge's `welcome` says them). Blocks while
-/// Factorio runs (seconds for vanilla), so call it off the render thread.
-pub fn ensure_dump(install: &Install, mods: &BTreeMap<String, String>) -> Result<PathBuf> {
+/// The cache folder of the data dump and the words for this install and mod set (`dumps/<key>`). Its key is the
+/// game version, the mods and the mod settings. Nothing is made.
+fn dump_folder(install: &Install, mods: &BTreeMap<String, String>) -> Result<PathBuf> {
     let mut key = Fnv::new();
     key.write(install.version()?.as_bytes());
     for (name, version) in mods {
@@ -133,45 +170,86 @@ pub fn ensure_dump(install: &Install, mods: &BTreeMap<String, String>) -> Result
     }
     let settings = install.mods_dir().join("mod-settings.dat");
     key.write(&std::fs::read(&settings).unwrap_or_default());
+    Ok(cache_dir()?.join("dumps").join(format!("{:016x}", key.0)))
+}
 
-    let dir = cache_dir()?.join("dumps").join(format!("{:016x}", key.0));
+/// Runs `factorio <flag>` with the install's data and mods, in the client's work folder, and returns that folder's
+/// `script-output` once every file in `made` is there. `locale` sets the config's `[general] locale=`, when given.
+/// Blocks while Factorio runs, so call it off the render thread.
+fn run_dump(install: &Install, flag: &str, locale: Option<&str>, made: &[String]) -> Result<PathBuf> {
+    let work = cache_dir()?.join("dump-work");
+    std::fs::create_dir_all(&work)?;
+    let config = work.join("config.ini");
+    let mut text = format!("[path]\nread-data={}\nwrite-data={}\n", install.data_dir().display(), work.display());
+    if let Some(locale) = locale {
+        text.push_str(&format!("[general]\nlocale={locale}\n"));
+    }
+    std::fs::write(&config, text)?;
+    // Files left by an earlier run must not pass for this one's.
+    let written = work.join("script-output");
+    for file in made {
+        let _ = std::fs::remove_file(written.join(file));
+    }
+    let out = Command::new(install.binary())
+        .arg("--config")
+        .arg(&config)
+        .arg("--mod-directory")
+        .arg(install.mods_dir())
+        .arg(flag)
+        .output()
+        .with_context(|| format!("starting factorio {flag}"))?;
+    if !out.status.success() || !made.iter().all(|file| written.join(file).is_file()) {
+        let log = String::from_utf8_lossy(&out.stdout);
+        let tail: Vec<&str> = log.lines().rev().take(15).collect();
+        bail!("factorio {flag} failed ({}):\n{}", out.status, tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+    }
+    Ok(written)
+}
+
+/// The data dump for this install and mod set: from the cache, or made now. `mods` is the
+/// running game's active mods and versions (the bridge's `welcome` says them). Blocks while
+/// Factorio runs (seconds for vanilla), so call it off the render thread.
+pub fn ensure_dump(install: &Install, mods: &BTreeMap<String, String>) -> Result<PathBuf> {
+    let dir = dump_folder(install, mods)?;
     let dump = dir.join("data-raw-dump.json");
     if dump.is_file() {
         log::info!("prototype data: cached {}", dump.display());
         return Ok(dump);
     }
     log::info!("prototype data: running factorio --dump-data for {} mods", mods.len());
-    let work = cache_dir()?.join("dump-work");
-    std::fs::create_dir_all(&work)?;
-    let config = work.join("config.ini");
-    std::fs::write(
-        &config,
-        format!("[path]\nread-data={}\nwrite-data={}\n", install.data_dir().display(), work.display()),
-    )?;
     let started = std::time::Instant::now();
-    let out = Command::new(install.binary())
-        .arg("--config")
-        .arg(&config)
-        .arg("--mod-directory")
-        .arg(install.mods_dir())
-        .arg("--dump-data")
-        .output()
-        .context("starting factorio --dump-data")?;
-    let made = work.join("script-output/data-raw-dump.json");
-    if !out.status.success() || !made.is_file() {
-        let log = String::from_utf8_lossy(&out.stdout);
-        let tail: Vec<&str> = log.lines().rev().take(15).collect();
-        bail!(
-            "factorio --dump-data failed ({}):\n{}",
-            out.status,
-            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
-        );
-    }
+    let written = run_dump(install, "--dump-data", None, &["data-raw-dump.json".to_string()])?;
+    let made = written.join("data-raw-dump.json");
     std::fs::create_dir_all(&dir)?;
     std::fs::rename(&made, &dump).or_else(|_| std::fs::copy(&made, &dump).map(|_| ()))?;
     std::fs::write(dir.join("mods.txt"), mods.iter().map(|(n, v)| format!("{n} {v}\n")).collect::<String>())?;
     log::info!("prototype data: made in {:.1}s, cached {}", started.elapsed().as_secs_f64(), dump.display());
     Ok(dump)
+}
+
+/// The prototype names and descriptions in `language` (`words-<language>.json`, beside the data dump): from the
+/// cache, or made now by `factorio --dump-prototype-locale` and joined from its four kinds of file. Call it after
+/// [`ensure_dump`] has made the cache folder's data, off the render thread.
+pub fn ensure_words(install: &Install, mods: &BTreeMap<String, String>, language: &str) -> Result<PathBuf> {
+    let dir = dump_folder(install, mods)?;
+    let words = dir.join(format!("words-{language}.json"));
+    if words.is_file() {
+        log::info!("prototype words: cached {}", words.display());
+        return Ok(words);
+    }
+    log::info!("prototype words: running factorio --dump-prototype-locale in {language}");
+    let started = std::time::Instant::now();
+    let kinds = ["item", "recipe", "fluid", "item-group"];
+    let files: Vec<String> = kinds.iter().map(|kind| format!("{kind}-locale.json")).collect();
+    let written = run_dump(install, "--dump-prototype-locale", Some(language), &files)?;
+    let mut joined = serde_json::Map::new();
+    for (kind, file) in kinds.iter().zip(&files) {
+        joined.insert(kind.to_string(), load_dump(&written.join(file))?);
+    }
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(&words, serde_json::to_vec(&serde_json::Value::Object(joined))?)?;
+    log::info!("prototype words: made in {:.1}s, cached {}", started.elapsed().as_secs_f64(), words.display());
+    Ok(words)
 }
 
 /// Reads a dump file.
@@ -197,6 +275,32 @@ mod tests {
     fn config_dir_from_system_write_data() {
         let cfg = "config-path=__PATH__system-write-data__/config";
         assert_eq!(config_dir_from(cfg, Path::new("/f"), Path::new("/h")), Some(PathBuf::from("/h/.factorio/config")));
+    }
+
+    #[test]
+    fn a_locale_variable_names_its_folder_most_exact_first() {
+        assert_eq!(locale_candidates("de_DE.UTF-8"), ["de-DE", "de"]);
+        assert_eq!(locale_candidates("pt_BR"), ["pt-BR", "pt"]);
+        assert_eq!(locale_candidates("fr@euro"), ["fr"]);
+        assert_eq!(locale_candidates("C"), ["C"]);
+        assert!(locale_candidates("").is_empty());
+        assert!(locale_candidates("../x").is_empty(), "only plain names are folders");
+    }
+
+    #[test]
+    fn the_language_is_the_configured_one_then_the_locale_then_english() {
+        let folders = ["en", "de", "pt-BR", "pt"];
+        let has = |name: &str| folders.contains(&name);
+        assert_eq!(language_from(Some("fr"), Some("de_DE"), has), "fr", "a set locale= wins, folder or not");
+        assert_eq!(language_from(Some("auto"), Some("de_DE.UTF-8"), has), "de");
+        assert_eq!(language_from(Some(""), Some("pt_BR"), has), "pt-BR");
+        assert_eq!(
+            language_from(None, Some("pt_PT"), has),
+            "pt",
+            "the language's own folder when the country's is missing"
+        );
+        assert_eq!(language_from(None, Some("C"), has), "en");
+        assert_eq!(language_from(None, None, has), "en");
     }
 
     #[test]
