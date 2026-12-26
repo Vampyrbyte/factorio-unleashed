@@ -70,7 +70,7 @@ pub struct HeldStack {
 }
 
 /// What the caller asks the network thread to send.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Stream the square of chunks around `centre` reaching `radius` chunks out.
     Subscribe {

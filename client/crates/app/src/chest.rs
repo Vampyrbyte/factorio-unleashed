@@ -6,16 +6,19 @@
 
 use std::time::{Duration, Instant};
 
-use unleashed_assets::gui::{GuiDb, Look};
+use unleashed_assets::gui::{BarStyle, GuiDb, Look};
 use unleashed_assets::{Layer, Words};
 use unleashed_protocol::{GuiState, Role};
 use unleashed_render::{Renderer, UiQuad};
+use unleashed_world::Parts;
 
+use crate::craft_queue;
 use crate::hand::{Hand, HandStack, Slot};
 use crate::inventory::{
     self, CLOSE, COLUMNS, EDGE, GAP, INNER, PANEL_W, SLOT, SlotDraw, TITLE, TITLE_COLOUR, TITLE_MIDDLE,
 };
 use crate::inventory::{inside, shown};
+use crate::machine::{self, BarKind, Class, Machine, Tone};
 use crate::ui::{ICON, Ui, WHITE};
 
 // The window's measures at interface scale 1 (px), as the game has them.
@@ -142,11 +145,26 @@ impl Layout {
     /// pixels at window scale `scale`, above a bar that is `bar_height` pixels high at the bottom. It shrinks to fit the
     /// window's width and the space above the bar, and is centred in that space, as the character window is.
     pub fn new(window: (u32, u32), scale: f64, character: u32, chest: u32, limit: bool, bar_height: f64) -> Self {
-        // A panel is as tall as its taller content: the character's rows, or the preview and the chest's slots.
+        // The chest's slots (and the limit button) below the preview.
         let cells = chest + u32::from(limit);
+        let below = SLOTS_TOP + SLOT * f64::from(cells.div_ceil(COLUMNS));
+        Self::sized(window, scale, character, below, chest, limit, bar_height)
+    }
+
+    /// The window with the right panel's content `below` the preview as tall as `below` (from the panel's top, as the
+    /// machine's rows are), with `chest` slots and the limit button when `limit`. The rest is as [`Layout::new`].
+    pub fn sized(
+        window: (u32, u32),
+        scale: f64,
+        character: u32,
+        below: f64,
+        chest: u32,
+        limit: bool,
+        bar_height: f64,
+    ) -> Self {
+        // A panel is as tall as its taller content: the character's rows, or the right panel's.
         let left = TOP + SLOT * f64::from(character.div_ceil(COLUMNS));
-        let right = SLOTS_TOP + SLOT * f64::from(cells.div_ceil(COLUMNS));
-        let panel_h = left.max(right) + BELOW;
+        let panel_h = left.max(below) + BELOW;
         let w = 2.0 * EDGE + 2.0 * PANEL_W + GAP;
         let h = TITLE + panel_h + EDGE;
         let (width, height) = (f64::from(window.0), f64::from(window.1));
@@ -237,6 +255,17 @@ impl Layout {
         }
     }
 
+    /// A rectangle given in the right panel's coordinates (interface pixels from its top left, as the machine's rows
+    /// are), in window pixels.
+    pub fn right_at(&self, x: f64, y: f64, w: f64, h: f64) -> [f64; 4] {
+        self.at(Self::panel_x(1) + x, TITLE + y, w, h)
+    }
+
+    /// A point given in the right panel's coordinates, in window pixels.
+    pub fn right_point(&self, x: f64, y: f64) -> [f64; 2] {
+        self.point(Self::panel_x(1) + x, TITLE + y)
+    }
+
     /// The limit button: the cell after the chest's last slot, when the window has one.
     pub fn limit_button(&self) -> Option<[f64; 4]> {
         self.limit.then(|| self.cell(Self::panel_x(1) + INNER, TITLE + SLOTS_TOP, self.chest))
@@ -249,8 +278,9 @@ impl Layout {
     }
 
     /// What the point is over: the close button, the limit button, a slot (the chest's, else the character's), else
-    /// the window's frame. None outside the window.
-    pub fn hit(&self, point: (f64, f64)) -> Option<Hit> {
+    /// the window's frame. `chest` gives each chest slot's rectangle (None: no slot there), in order from the first.
+    /// None outside the window.
+    pub fn hit(&self, point: (f64, f64), chest: &[Option<[f64; 4]>]) -> Option<Hit> {
         if !inside(self.window(), point) {
             return None;
         }
@@ -260,10 +290,11 @@ impl Layout {
         if self.limit_button().is_some_and(|rect| inside(rect, point)) {
             return Some(Hit::Limit);
         }
-        for (role, n) in [(Role::Chest, self.chest), (Role::Main, self.character)] {
-            if let Some(slot) = (1..=n).find(|slot| inside(self.slot(role, *slot), point)) {
-                return Some(Hit::Slot { role, slot });
-            }
+        if let Some(slot) = chest.iter().position(|rect| rect.is_some_and(|r| inside(r, point))) {
+            return Some(Hit::Slot { role: Role::Chest, slot: slot as u32 + 1 });
+        }
+        if let Some(slot) = (1..=self.character).find(|slot| inside(self.slot(Role::Main, *slot), point)) {
+            return Some(Hit::Slot { role: Role::Main, slot });
         }
         Some(Hit::Window)
     }
@@ -313,14 +344,19 @@ impl Session {
         self.open.map(|(unit, _)| unit)
     }
 
-    /// Applies a `gui` for `unit` that arrived at `now`: `has_chest` when its screen has a chest, `closed` when the
-    /// bridge closed it. A window opens only on the screen a press waited for, within [`OPEN_WAIT`]; the open window
-    /// takes its own screen's messages, and nothing else's.
-    pub fn gui(&mut self, unit: u64, has_chest: bool, closed: bool, now: Instant) -> Event {
+    /// When the open window's screen last sent a `gui` (None when no window is open).
+    pub fn since(&self) -> Option<Instant> {
+        self.open.map(|(_, at)| at)
+    }
+
+    /// Applies a `gui` for `unit` that arrived at `now`: `has_window` when its screen has a window (see
+    /// [`has_window`]), `closed` when the bridge closed it. A window opens only on the screen a press waited for, within
+    /// [`OPEN_WAIT`]; the open window takes its own screen's messages, and nothing else's.
+    pub fn gui(&mut self, unit: u64, has_window: bool, closed: bool, now: Instant) -> Event {
         if let Some((open, _)) = self.open
             && open == unit
         {
-            if closed || !has_chest {
+            if closed || !has_window {
                 self.open = None;
                 return Event::Closed;
             }
@@ -329,7 +365,7 @@ impl Session {
         }
         match self.waiting {
             Some((waited, since))
-                if waited == unit && !closed && has_chest && now.duration_since(since) <= OPEN_WAIT =>
+                if waited == unit && !closed && has_window && now.duration_since(since) <= OPEN_WAIT =>
             {
                 self.waiting = None;
                 self.open = Some((unit, now));
@@ -369,6 +405,12 @@ impl Session {
 /// The chest's slots of an open screen: its `chest` role, None when the screen has none.
 pub fn chest_slots(screen: &GuiState) -> Option<&[Slot]> {
     screen.slots.iter().find(|(role, _)| role == "chest").map(|(_, list)| list.as_slice())
+}
+
+/// Whether an open screen has a window: a container with a chest, or an entity of a type with a machine window (`kind`
+/// is its prototype's type, None when unknown).
+pub fn has_window(screen: &GuiState, kind: Option<&str>) -> bool {
+    chest_slots(screen).is_some() || kind.and_then(machine::Kind::of).is_some()
 }
 
 /// The status text of the bridge's `status` (its `_` read as `-`), from the interface's `entity-status` section. None
@@ -463,6 +505,9 @@ struct Key {
     picture: bool,
     /// The interface's pictures that have arrived (a picture arriving changes the drawing).
     arrivals: u64,
+    /// The machine's rows, with its bars' fill rounded to whole pixels (so that a bar drawn moves the drawing only
+    /// when its width changes).
+    machine: Option<Machine>,
 }
 
 /// The chest window's drawing state: what it last drew, so that it isn't drawn again while nothing changes.
@@ -494,6 +539,11 @@ pub struct View<'a> {
     /// The words the title and the status are shown in.
     pub words: &'a Words,
     pub aim: Aim,
+    /// The machine's rows, for a machine's screen (its `chest` slots are then its joined list, see `parts`); None for a
+    /// chest.
+    pub machine: Option<&'a Machine>,
+    /// The screen's joined slot list's places (`chest` is that list).
+    pub parts: &'a Parts,
 }
 
 impl Window {
@@ -507,17 +557,20 @@ impl Window {
             self.quads.clear();
             return true;
         };
-        let layout = Layout::new(
+        let geometry = Geometry::new(
             view.window,
             view.scale,
             view.main.len() as u32,
+            view.bar_height,
+            view.machine,
+            view.parts,
             view.chest.len() as u32,
             view.bar.is_some(),
-            view.bar_height,
         );
+        let layout = geometry.layout;
         let key = Key {
             layout,
-            hit: view.cursor.and_then(|p| layout.hit(p)),
+            hit: view.cursor.and_then(|p| geometry.hit(p)),
             stack: view.hand.shown_stack(view.main),
             main: view.main.to_vec(),
             filters: view.filters.to_vec(),
@@ -529,6 +582,7 @@ impl Window {
             title: view.words.entity(view.name).to_string(),
             picture: view.picture.is_some(),
             arrivals: ui.arrivals,
+            machine: view.machine.map(|m| quantised(m, layout.scale())),
         };
         if self.drawn.as_ref() == Some(&key) {
             return false;
@@ -543,6 +597,78 @@ impl Window {
     pub fn quads(&self) -> &[UiQuad] {
         &self.quads
     }
+}
+
+/// A chest window's layout, and where its chest slots are in window pixels: a chest's grid, or a machine's cells in
+/// the order of its joined list (None where a place has no cell).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Geometry {
+    pub layout: Layout,
+    pub rects: Vec<Option<[f64; 4]>>,
+}
+
+impl Geometry {
+    /// The geometry of the window with `character` main slots and `chest` slots of a screen, in a window of `window`
+    /// pixels at scale `scale` above a bar `bar_height` high. A machine's rows (`machine`) set the right panel's height
+    /// and its cells are the chest's slots; without one the chest's grid is, with the limit button when `limit`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        window: (u32, u32),
+        scale: f64,
+        character: u32,
+        bar_height: f64,
+        machine: Option<&Machine>,
+        parts: &Parts,
+        chest: u32,
+        limit: bool,
+    ) -> Self {
+        let layout = match machine {
+            Some(m) => Layout::sized(window, scale, character, m.bottom, 0, false, bar_height),
+            None => Layout::new(window, scale, character, chest, limit, bar_height),
+        };
+        let rects = (1..=chest)
+            .map(|index| match machine {
+                None => Some(layout.slot(Role::Chest, index)),
+                Some(m) => {
+                    let (role, slot) = parts.place(index)?;
+                    let cell = m.cells.iter().find(|c| c.slot == Some((role, slot)))?;
+                    let [x, y, w, h] = cell.rect;
+                    Some(layout.right_at(x, y, w, h))
+                }
+            })
+            .collect();
+        Self { layout, rects }
+    }
+
+    /// What the point is over (see [`Layout::hit`]).
+    pub fn hit(&self, point: (f64, f64)) -> Option<Hit> {
+        self.layout.hit(point, &self.rects)
+    }
+
+    /// The limit button's rectangle, when the window has one (a machine's never has).
+    pub fn limit_button(&self) -> Option<[f64; 4]> {
+        self.layout.limit_button()
+    }
+
+    /// The rectangle of slot `slot` (1-based) of `role`: a chest slot's from [`Geometry::rects`], else the character's.
+    pub fn slot(&self, role: Role, slot: u32) -> Option<[f64; 4]> {
+        match role {
+            Role::Chest => self.rects.get((slot as usize).checked_sub(1)?).copied().flatten(),
+            _ => Some(self.layout.slot(role, slot)),
+        }
+    }
+}
+
+/// The machine with its bars' fill rounded to whole pixels at layout scale `s`.
+fn quantised(machine: &Machine, s: f64) -> Machine {
+    let mut m = machine.clone();
+    for bar in &mut m.bars {
+        let width = bar.rect[2] * s;
+        if width > 0.0 {
+            bar.fill = (bar.fill * width).round() / width;
+        }
+    }
+    m
 }
 
 /// The count a slot's item shows: its stack's count, 0 when empty.
@@ -591,7 +717,10 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
         let cell = SlotDraw { role: Role::Main, rect, look, hovered, item, filter, held };
         inventory::slot_cell(ui, renderer, out, gui, &mut glow, s, cell);
     }
-    for (i, item) in view.chest.iter().enumerate() {
+    if let Some(machine) = view.machine {
+        draw_machine(ui, renderer, gui, view, key, machine, layout, out);
+    }
+    for (i, item) in view.chest.iter().enumerate().filter(|_| view.machine.is_none()) {
         let slot = i as u32 + 1;
         let hovered = key.hit == Some(Hit::Slot { role: Role::Chest, slot });
         let held = shown(key.stack, Role::Chest, slot, count_of(item));
@@ -600,7 +729,7 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
         let cell = SlotDraw { role: Role::Chest, rect, look, hovered, item, filter: None, held };
         inventory::slot_cell(ui, renderer, out, gui, &mut glow, s, cell);
     }
-    if let Some(rect) = layout.limit_button() {
+    if let Some(rect) = layout.limit_button().filter(|_| view.machine.is_none()) {
         // Selected while aiming or while a limit is set (the selected look wins over the hovered one).
         let set = key.bar.is_some_and(|bar| (bar as usize) < key.chest.len());
         let selected = set || key.aim.on;
@@ -636,6 +765,217 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
     }
 }
 
+/// The bar style of a bar kind (`progressbar_style` by its prototype's name).
+fn bar_style(gui: &GuiDb, kind: BarKind) -> Option<&BarStyle> {
+    let name = match kind {
+        BarKind::Production => "production_progressbar",
+        BarKind::Bonus => "bonus_progressbar",
+        BarKind::Burning => "burning_progressbar",
+        BarKind::Research => "progressbar",
+    };
+    gui.bars.get(name)
+}
+
+/// The look of a machine's cell: red or yellow for a tone, else the character's slot look.
+fn machine_look(gui: &GuiDb, tone: Tone, hovered: bool, selected: bool) -> Option<&Look> {
+    let name = match tone {
+        Tone::Normal => return inventory::character_look(gui, false, hovered, selected),
+        Tone::Red => "red_slot_button",
+        Tone::Yellow => "yellow_slot_button",
+    };
+    let style = gui.buttons.get(name)?;
+    Some(if hovered { &style.hovered } else { &style.normal })
+}
+
+/// The machine's rows under the preview: the dividers, the recipe line and its button, the lab's box, the drill's mined
+/// thing, the bars (with their percents), and each cell with what it holds, its tone, its pie and the faint picture of
+/// what it is for. The hovered cell's glow comes last.
+#[allow(clippy::too_many_arguments)]
+fn draw_machine(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    view: &View,
+    key: &Key,
+    machine: &Machine,
+    layout: &Layout,
+    out: &mut Vec<UiQuad>,
+) {
+    let s = layout.scale();
+    let white = ui.white(renderer);
+    // What each cell holds, kept for the whole drawing (the glow of a slot borrows its item).
+    let items: Vec<Slot> = machine
+        .cells
+        .iter()
+        .map(|cell| {
+            let index = cell.slot.and_then(|(role, slot)| view.parts.index(role, slot));
+            index.and_then(|i| view.chest.get(i as usize - 1)).cloned().flatten()
+        })
+        .collect();
+    let mut glow = None;
+    let (left, right) = (machine::LEFT, machine::RIGHT);
+    if let Some(white) = white {
+        for top in &machine.dividers {
+            Ui::fill(out, layout.right_at(left, top + 1.0, right - left, 1.0), white, grey(21.0));
+            Ui::fill(out, layout.right_at(left, top + 2.0, right - left, 1.0), white, grey(88.0));
+        }
+    }
+    let font_default = gui.fonts.get("default");
+    if let Some(line) = &machine.recipe {
+        let middle = line.top + line.height / 2.0;
+        match &line.name {
+            Some(name) => {
+                if let Some(layers) = gui.recipe_icons.get(name) {
+                    let at = layout.right_point(machine::ICON_X, line.top + (line.height - machine::ICON) / 2.0);
+                    ui.icon(out, layers, at, s, 1.0);
+                }
+                if let Some(font) = gui.fonts.get("default-semibold") {
+                    let at = layout.right_point(machine::NAME_X, middle);
+                    inventory::label(ui, renderer, out, font, at, view.words.recipe(name), WHITE, s);
+                }
+            }
+            None => {
+                if let Some(font) = font_default {
+                    let text = view.words.ui("gui-assembling-machine", "no-recipe-set");
+                    inventory::label(
+                        ui,
+                        renderer,
+                        out,
+                        font,
+                        layout.right_point(machine::ICON_X, middle),
+                        text,
+                        WHITE,
+                        s,
+                    );
+                }
+            }
+        }
+        if line.button {
+            let rect = layout.right_at(machine::BUTTON_X, line.top, machine::CELL, machine::CELL);
+            if let Some(style) = gui.buttons.get("slot_sized_button") {
+                ui.slot_look(out, &mut glow, &style.normal, rect, s, false);
+            }
+            if let Some(picture) = gui.sprites.get("change_recipe") {
+                inventory::centred(ui, out, &inventory::fit(picture, machine::ICON), rect, s, 1.0);
+            }
+        }
+    }
+    if let Some(research) = &machine.research {
+        let top = research.top;
+        if let Some(style) = gui.buttons.get("lab_research_info_button") {
+            ui.look(out, &style.normal, layout.right_at(left, top, machine::BOX_W, machine::BOX_H), s);
+        }
+        let name = research.name.as_deref();
+        if let Some(tech) = name.and_then(|n| gui.technologies.get(n)) {
+            let (x, y) = machine::BOX_ICON;
+            let at = layout.right_point(x - machine::ICON / 2.0, top + y - machine::ICON / 2.0);
+            ui.icon(out, &tech.icon, at, s, 1.0);
+        }
+        let title = match name {
+            Some(name) => view.words.technology(name),
+            None => view.words.ui("entity-status", "no-research-in-progress"),
+        };
+        if let Some(font) = gui.fonts.get("default-bold") {
+            let (x, y) = machine::BOX_NAME;
+            inventory::label(ui, renderer, out, font, layout.right_point(x, top + y), title, WHITE, s);
+        }
+        if let Some(font) = font_default {
+            let text = format!("{}%", research.percent);
+            let (x, y) = machine::BOX_PERCENT;
+            let width = ui.text_width(font, font.size * s as f32, &text) as f64;
+            let at = layout.right_point(x, top + y);
+            inventory::label(ui, renderer, out, font, [at[0] - width / 2.0, at[1]], &text, WHITE, s);
+        }
+    }
+    if let Some(mined) = &machine.mined {
+        let row = if machine.bars.iter().any(|b| b.kind == BarKind::Bonus) { 36.0 } else { 24.0 };
+        match mined {
+            machine::Mined::Resource(name) => {
+                if let Some(layers) = gui.resource_icons.get(name) {
+                    let at = layout.right_point(machine::MINED_X, machine::TOP + (row - machine::ICON) / 2.0);
+                    ui.icon(out, layers, at, s, 1.0);
+                }
+            }
+            machine::Mined::Fluid(text) => {
+                if let Some(font) = font_default {
+                    let at = layout.right_point(machine::MINED_X, machine::TOP + row / 2.0);
+                    inventory::label(ui, renderer, out, font, at, text, WHITE, s);
+                }
+            }
+        }
+    }
+    for bar in &machine.bars {
+        let rect = layout.right_at(bar.rect[0], bar.rect[1], bar.rect[2], bar.rect[3]);
+        let style = bar_style(gui, bar.kind);
+        if let Some(style) = style {
+            ui.look(out, &style.background, rect, s);
+        }
+        let filled = rect[2] * bar.fill.clamp(0.0, 1.0);
+        if let (Some(white), Some(style), true) = (white, style, filled > 0.0) {
+            Ui::fill(out, [rect[0], rect[1], filled, rect[3]], white, style.colour);
+        }
+        if let (Some(percent), Some(font), Some(style)) = (bar.percent, font_default, style)
+            && bar.kind == BarKind::Production
+        {
+            let text = format!("{percent}%");
+            let width = ui.text_width(font, font.size * s as f32, &text) as f64;
+            let right = rect[0] + rect[2] - 8.0 * s;
+            let colour = if rect[0] + filled >= right { style.filled_font_colour } else { WHITE };
+            let at = [right - width, rect[1] + rect[3] / 2.0];
+            inventory::label(ui, renderer, out, font, at, &text, colour, s);
+        }
+    }
+    for (cell, item) in machine.cells.iter().zip(&items) {
+        let rect = layout.right_at(cell.rect[0], cell.rect[1], cell.rect[2], cell.rect[3]);
+        let index = cell.slot.and_then(|(role, slot)| view.parts.index(role, slot));
+        let have = match (&cell.fluid, item) {
+            (Some((_, amount)), _) => *amount,
+            (None, Some((_, n))) => *n,
+            (None, None) => 0,
+        };
+        let hovered = index.is_some_and(|i| key.hit == Some(Hit::Slot { role: Role::Chest, slot: i }));
+        let tone = machine::tone(cell, have, Some(key.status.as_str()));
+        let held = shown(key.stack, Role::Chest, index.unwrap_or(0), count_of(item));
+        let look = machine_look(gui, tone, hovered, held.selected);
+        let draw_cell = SlotDraw { role: Role::Chest, rect, look, hovered, item, filter: None, held };
+        inventory::slot_cell(ui, renderer, out, gui, &mut glow, s, draw_cell);
+        if let Some((name, amount)) = &cell.fluid
+            && let Some(layers) = gui.fluid_icons.get(name)
+        {
+            ui.item_in_slot(renderer, out, gui, layers, rect, s, *amount);
+        }
+        if let (None, None, Some(want)) = (&cell.fluid, item, &cell.want) {
+            let icons = if want.fluid { gui.fluid_icons.get(&want.name) } else { gui.icons.get(&want.name) };
+            if let Some(layers) = icons {
+                ui.item_in_slot(renderer, out, gui, layers, rect, s, 0);
+            }
+        }
+        if item.is_none() && cell.fluid.is_none() && cell.want.is_none() {
+            let picture = match cell.class {
+                Class::Module => gui.sprites.get("empty_module_slot"),
+                Class::Fuel => gui.empty_fuel.as_ref(),
+                _ => None,
+            };
+            if let Some(picture) = picture {
+                inventory::centred(ui, out, &inventory::fit(picture, ICON), rect, s, EMPTY_ALPHA);
+            }
+        }
+        if let (Some(left), Some(white)) = (cell.pie, white)
+            && let Some(tint) = gui.buttons.get("inventory_slot").and_then(|style| style.pie)
+        {
+            for strip in craft_queue::pie(rect, left) {
+                Ui::fill(out, strip, white, tint);
+            }
+        }
+    }
+    if let Some((look, rect)) = glow {
+        ui.glow(out, look, rect, s);
+    }
+}
+
+/// The picture of an empty module or fuel slot is drawn at this opacity (measured).
+const EMPTY_ALPHA: f32 = 0.25;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,6 +993,11 @@ mod tests {
 
     /// The window of 90 character slots (the measured character's) and 32 chest slots without a limit, at scale 1 and
     /// room to spare.
+    /// The chest's grid of `n` slots in window pixels, as a chest window gives it.
+    fn grid(l: &Layout, n: u32) -> Vec<Option<[f64; 4]>> {
+        (1..=n).map(|slot| Some(l.slot(Role::Chest, slot))).collect()
+    }
+
     fn iron() -> Layout {
         Layout::new((1856, 1016), 1.0, 90, 32, false, 0.0)
     }
@@ -714,12 +1059,13 @@ mod tests {
     #[test]
     fn the_hit_test_finds_the_slots_the_buttons_and_the_frame() {
         let l = Layout::new((1856, 1016), 1.0, 80, 48, true, 0.0);
-        assert_eq!(l.hit(centre(l.slot(Role::Main, 7))), Some(Hit::Slot { role: Role::Main, slot: 7 }));
-        assert_eq!(l.hit(centre(l.slot(Role::Chest, 48))), Some(Hit::Slot { role: Role::Chest, slot: 48 }));
-        assert_eq!(l.hit(centre(l.limit_button().unwrap())), Some(Hit::Limit));
-        assert_eq!(l.hit(centre(l.close())), Some(Hit::Close));
-        assert_eq!(l.hit(centre(l.preview())), Some(Hit::Window), "the preview is the window's");
-        assert_eq!(l.hit((0.0, 0.0)), None, "outside the window");
+        assert_eq!(l.hit(centre(l.slot(Role::Main, 7)), &[]), Some(Hit::Slot { role: Role::Main, slot: 7 }));
+        let rects = grid(&l, 48);
+        assert_eq!(l.hit(centre(l.slot(Role::Chest, 48)), &rects), Some(Hit::Slot { role: Role::Chest, slot: 48 }));
+        assert_eq!(l.hit(centre(l.limit_button().unwrap()), &[]), Some(Hit::Limit));
+        assert_eq!(l.hit(centre(l.close()), &[]), Some(Hit::Close));
+        assert_eq!(l.hit(centre(l.preview()), &[]), Some(Hit::Window), "the preview is the window's");
+        assert_eq!(l.hit((0.0, 0.0), &[]), None, "outside the window");
     }
 
     #[test]
@@ -880,5 +1226,60 @@ mod tests {
         assert_eq!(chest_slots(&screen), Some(&[Some(("stone".to_string(), 3)), None][..]));
         let none = GuiState { slots: vec![("trash".into(), vec![])], ..screen };
         assert_eq!(chest_slots(&none), None);
+    }
+
+    #[test]
+    fn a_machine_with_no_slot_at_all_still_has_its_window() {
+        let crafter = GuiState { kind: "crafter".into(), ..Default::default() };
+        assert!(has_window(&crafter, Some("assembling-machine")), "a crafter with no slots has a window");
+        assert!(!has_window(&crafter, Some("container")), "a type with no window");
+        assert!(!has_window(&crafter, None), "an unknown type");
+        let chest = GuiState { slots: vec![("chest".into(), vec![])], ..Default::default() };
+        assert!(has_window(&chest, None), "a container with a chest role");
+    }
+
+    #[test]
+    fn a_machine_s_cells_are_its_chest_rectangles_and_its_height_the_right_panel() {
+        let machine = Machine::new(
+            &GuiState {
+                craft: Some(unleashed_protocol::Craft {
+                    ingredients: vec![unleashed_protocol::Part {
+                        fluid: false,
+                        name: "iron-plate".into(),
+                        amount: 1.0,
+                    }],
+                    products: Vec::new(),
+                    seconds: 1.0,
+                }),
+                slots: vec![("input".into(), vec![None])],
+                ..Default::default()
+            },
+            machine::Kind::Crafter,
+            0.0,
+            None,
+            &[],
+        );
+        let parts = Parts::of(&GuiState { slots: vec![("input".into(), vec![None])], ..Default::default() });
+        let geometry = Geometry::new((1856, 1016), 1.0, 90, 96.0, Some(&machine), &parts, 1, false);
+        assert_eq!(geometry.rects.len(), 1);
+        let input = geometry.rects[0].expect("the input slot has a cell");
+        let panel = geometry.layout.panel(1);
+        assert_eq!(input[0], panel[0] + 12.0 * geometry.layout.scale(), "the cell starts at x 12 of the right panel");
+        assert_eq!(geometry.hit((input[0] + 2.0, input[1] + 2.0)), Some(Hit::Slot { role: Role::Chest, slot: 1 }));
+        assert_eq!(geometry.slot(Role::Chest, 1), Some(input));
+        assert_eq!(geometry.slot(Role::Chest, 2), None, "no such place");
+        let plain = Geometry::new((1856, 1016), 1.0, 90, 96.0, None, &Parts::default(), 0, false);
+        assert!(plain.rects.is_empty());
+    }
+
+    #[test]
+    fn a_bar_is_redrawn_only_when_its_width_in_pixels_changes() {
+        let mut machine =
+            Machine::new(&GuiState { progress: Some(500), ..Default::default() }, machine::Kind::Drill, 0.0, None, &[]);
+        let before = quantised(&machine, 1.0);
+        machine.bars[0].fill = 0.5004;
+        assert_eq!(quantised(&machine, 1.0), before, "a sub-pixel move keeps the drawing");
+        machine.bars[0].fill = 0.6;
+        assert_ne!(quantised(&machine, 1.0), before, "a whole pixel moves it");
     }
 }

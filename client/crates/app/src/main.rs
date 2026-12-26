@@ -27,6 +27,7 @@ mod inventory;
 mod joints;
 mod keybinds;
 mod lighting;
+mod machine;
 mod machines;
 mod movers;
 mod offscreen;
@@ -74,10 +75,12 @@ use game::{Game, pose_velocity, slots_of};
 use hand::{Hand, Slot, count, footprint};
 use input_script::{ClickKey, Script, Step};
 use keybinds::{Control, Input, Keybinds, Mods};
+use machine::{Kind, Machine};
 use placement::Preview;
 use pole_drag::PoleDrag;
 use stats::{FrameLog, FrameStats};
 use underground_drag::{Piece, UndergroundDrag};
+use unleashed_world::{Parts, screen_slots};
 
 const USAGE: &str = "\
 Usage: unleashed [options]
@@ -700,8 +703,8 @@ impl App {
                 log::info!("script: error: the chest window has no {name} slot {slot}");
                 return;
             }
-            let Some(layout) = self.chest_layout() else { return };
-            self.script_at(layout.slot(Role::Main, slot));
+            let Some(rect) = self.chest_layout().and_then(|layout| layout.slot(Role::Main, slot)) else { return };
+            self.script_at(rect);
             return;
         }
         if !self.character_covers() {
@@ -731,17 +734,17 @@ impl App {
     /// Puts the script's mouse over chest slot `slot` (from 1) of the open chest window. Only while the window is shown
     /// and the slot is one of its chest's; otherwise it logs an error and the mouse stays.
     fn script_chest(&mut self, slot: u32) {
-        let Some(screen) = self.chest_screen() else {
+        if self.chest_screen().is_none() {
             log::info!("script: error: no chest window is open, so chest slot {slot} isn't under the mouse");
             return;
         };
-        let count = chest::chest_slots(screen).map_or(0, |slots| slots.len());
+        let count = self.game.as_ref().map_or(0, |game| game.world.screen_slots.len());
         if slot as usize > count {
             log::info!("script: error: chest slot {slot} is past the {count} the chest has");
             return;
         }
-        let Some(layout) = self.chest_layout() else { return };
-        self.script_at(layout.slot(Role::Chest, slot));
+        let Some(rect) = self.chest_layout().and_then(|layout| layout.slot(Role::Chest, slot)) else { return };
+        self.script_at(rect);
     }
 
     /// Puts the script's mouse over the open chest window's limit button. Only while the window is shown and has a
@@ -1306,6 +1309,9 @@ impl App {
                     None => None,
                 };
                 let screen = shown_chest(game, &self.chest_session, shown);
+                let elapsed = self.chest_session.since().map_or(0.0, |at| at.elapsed().as_secs_f64());
+                let chest_machine = screen.and_then(|s| machine_rows(game, s, elapsed));
+                let chest_parts = screen.map(Parts::of).unwrap_or_default();
                 let chest_view = screen.map(|s| chest::View {
                     window: renderer.size(),
                     scale: window.scale_factor(),
@@ -1315,7 +1321,9 @@ impl App {
                     filters: &game.world.main_filters,
                     hand: &game.hand,
                     cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
-                    chest: chest::chest_slots(s).unwrap_or_default(),
+                    chest: &game.world.screen_slots,
+                    machine: chest_machine.as_ref(),
+                    parts: &chest_parts,
                     status: s.status.as_deref(),
                     bar: s.bar,
                     name: &name,
@@ -1560,7 +1568,19 @@ enum GateHit {
 /// `shown` (the character's window is shut and can be seen).
 fn shown_chest<'a>(game: &'a Game, session: &chest::Session, shown: bool) -> Option<&'a unleashed_protocol::GuiState> {
     let screen = game.world.screen.as_ref()?;
-    (shown && session.open_unit() == Some(screen.unit) && chest::chest_slots(screen).is_some()).then_some(screen)
+    let kind = game.world.entity_protos.get(&screen.proto).map(|p| p.kind.as_str());
+    (shown && session.open_unit() == Some(screen.unit) && chest::has_window(screen, kind)).then_some(screen)
+}
+
+/// The machine window's rows for the open screen `screen`, with the bars at `elapsed` seconds after its last `gui`.
+/// None for a chest, or an entity of a type with no machine window. The research (`rs`) and its packs are the lab's.
+fn machine_rows(game: &Game, screen: &unleashed_protocol::GuiState, elapsed: f64) -> Option<Machine> {
+    let kind = Kind::of(&game.world.entity_protos.get(&screen.proto)?.kind)?;
+    let research = game.world.research.as_ref().map(|(name, progress)| (name.as_str(), *progress));
+    let packs = research
+        .and_then(|(name, _)| game.gui_db()?.technologies.get(name))
+        .map_or_else(Vec::new, |tech| tech.packs.clone());
+    Some(Machine::new(screen, kind, elapsed, research, &packs))
 }
 
 /// Closes the chest window in `game` from the client's side: sends `close` to the bridge, forgets the screen and logs
@@ -1568,6 +1588,7 @@ fn shown_chest<'a>(game: &'a Game, session: &chest::Session, shown: bool) -> Opt
 fn end_chest(game: &mut Game) {
     game.send(Command::CloseScreen);
     game.world.screen = None;
+    game.world.screen_slots.clear();
     log::info!("window: chest closed");
 }
 
@@ -1583,7 +1604,9 @@ fn chest_stack_home(game: &mut Game, unit: u64) {
         Instant::now(),
     );
     if let Some(command) = plan.send {
-        game.send(command);
+        // The screen's joined places become the bridge's roles and slots before it is cleared (see `Parts::wire`).
+        let parts = game.world.screen.as_ref().map(Parts::of).unwrap_or_default();
+        game.send(parts.wire(command));
     }
     game.hand = plan.hand;
     game.hand_pending = plan.pending;
@@ -1597,6 +1620,7 @@ fn chest_gone(game: &mut Game) {
     }
     game.hand_pending = None;
     game.world.screen = None;
+    game.world.screen_slots.clear();
     log::info!("window: chest closed");
 }
 
@@ -1606,20 +1630,20 @@ fn chest_gone(game: &mut Game) {
 /// screen answers a waiting click (see `hand::answered`); a screen that went away, or is another unit's, ends it.
 fn chest_frame(game: &mut Game, session: &mut chest::Session, now: Instant) {
     for (at, gui) in game.take_screen_events() {
-        let has_chest = chest::chest_slots(&gui).is_some();
-        let event = session.gui(gui.unit, has_chest, gui.closed, at);
+        let kind = game.world.entity_protos.get(&gui.proto).map(|p| p.kind.as_str());
+        let event = session.gui(gui.unit, chest::has_window(&gui, kind), gui.closed, at);
         match event {
             chest::Event::Opened | chest::Event::Kept => {
                 if event == chest::Event::Opened {
                     let name = game.world.entity_protos.get(&gui.proto).map_or("", |p| p.name.as_str());
                     log::info!("window: chest {name} open");
                 }
-                let list = chest::chest_slots(&gui).unwrap_or(&[]);
+                let list = screen_slots(&gui);
                 hand::answered(
                     &mut game.hand,
                     &mut game.hand_pending,
                     &slots_of(&game.world),
-                    hand::Answer::Chest(list),
+                    hand::Answer::Chest(&list),
                     at,
                 );
             }
@@ -1676,20 +1700,23 @@ impl App {
         shown_chest(self.game.as_ref()?, &self.chest_session, shown)
     }
 
-    /// The chest window's layout now, while it is shown (see [`App::chest_screen`]).
-    fn chest_layout(&self) -> Option<chest::Layout> {
+    /// The chest window's geometry now, while it is shown (see [`App::chest_screen`]).
+    fn chest_layout(&self) -> Option<chest::Geometry> {
         let game = self.game.as_ref()?;
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
         let screen = self.chest_screen()?;
         let bar = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar();
-        Some(chest::Layout::new(
+        let machine = machine_rows(game, screen, 0.0);
+        Some(chest::Geometry::new(
             renderer.size(),
             window.scale_factor(),
             game.world.main_slots.len() as u32,
-            chest::chest_slots(screen)?.len() as u32,
-            screen.bar.is_some(),
             bar[3],
+            machine.as_ref(),
+            &Parts::of(screen),
+            game.world.screen_slots.len() as u32,
+            screen.bar.is_some(),
         ))
     }
 
@@ -1736,13 +1763,13 @@ impl App {
         let mouse = (self.cursor.x, self.cursor.y);
         // The chest window is over the character's (it is shown only with the character window shut).
         if let Some(layout) = self.chest_layout() {
-            let screen = self.chest_screen()?;
+            self.chest_screen()?;
             return match layout.hit(mouse)? {
                 chest::Hit::Slot { role: Role::Chest, slot } => {
-                    let (name, _) = chest::chest_slots(screen)?.get(slot as usize - 1)?.as_ref()?;
+                    let (name, _) = self.game.as_ref()?.world.screen_slots.get(slot as usize - 1)?.as_ref()?;
                     Some(tooltip::Target {
                         subject: tooltip::Subject::Item(name.clone()),
-                        anchor: layout.slot(Role::Chest, slot),
+                        anchor: layout.slot(Role::Chest, slot)?,
                         shift: 0.0,
                     })
                 }
@@ -1750,7 +1777,7 @@ impl App {
                     let (name, _) = game.world.main_slots.get(slot as usize - 1)?.as_ref()?;
                     Some(tooltip::Target {
                         subject: tooltip::Subject::Item(name.clone()),
-                        anchor: layout.slot(role, slot),
+                        anchor: layout.slot(role, slot)?,
                         shift: 0.0,
                     })
                 }
@@ -2207,7 +2234,11 @@ impl App {
         let Some(with) = self.window_modifiers() else { return };
         // The open chest's screen, while its window is shown: its slots, its unit and its limit.
         let chest = self.chest_screen();
-        let chest_list: &[Slot] = chest.and_then(chest::chest_slots).unwrap_or(&[]);
+        let chest_list: Vec<Slot> = match (chest, self.game.as_ref()) {
+            (Some(_), Some(game)) => game.world.screen_slots.clone(),
+            _ => Vec::new(),
+        };
+        let chest_parts = chest.map(Parts::of).unwrap_or_default();
         let click = {
             let Some(game) = self.game.as_ref() else { return };
             let Some(gui) = game.gui_db() else { return };
@@ -2216,12 +2247,12 @@ impl App {
                 trash: &game.world.trash_slots,
                 filters: &game.world.main_filters,
                 stack_sizes: &gui.stack_sizes,
-                chest: chest_list,
+                chest: &chest_list,
                 unit: chest.map(|screen| screen.unit),
             };
             inventory::click(button, with, &game.hand, at, &view)
         };
-        let chest_now = chest_list.to_vec();
+        let chest_now = chest_list.clone();
         let Some(click) = click else { return };
         let Some(game) = self.game.as_mut() else { return };
         // The clicks that send a command wait while the bridge answers the last one.
@@ -2242,7 +2273,7 @@ impl App {
                 let (need_slots, with_chest) = inventory::touches(&command);
                 let chest_before = with_chest.then_some(chest_now);
                 let named = inventory::chest_slot_of(&command);
-                game.send(command);
+                game.send(chest_parts.wire(command));
                 // What a fast transfer left is out of date once the window moves some of it.
                 game.forget_hand_left();
                 game.hand_pending =

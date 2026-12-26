@@ -4,6 +4,8 @@
 //! the latest message. No prediction (PLAN.md, "Presentation first").
 
 pub mod motion;
+pub mod screen;
+pub use screen::{Parts, screen_slots};
 pub mod walk;
 
 use std::collections::{HashMap, HashSet};
@@ -343,6 +345,8 @@ pub struct World {
     pub craft_progress: u32,
     /// The technology being researched and its progress in thousandths (`rs`); None when none is.
     pub research: Option<(String, u32)>,
+    /// The open screen's joined slot list (see [`screen_slots`]); empty when no screen is open.
+    pub screen_slots: Vec<Option<(String, u32)>>,
 }
 
 /// A recipe list being collected from its parts: how many parts it has, the last part that came, and the recipes so far.
@@ -408,6 +412,7 @@ impl Default for World {
             craft_queue: Vec::new(),
             craft_progress: 0,
             research: None,
+            screen_slots: Vec::new(),
         }
     }
 }
@@ -432,6 +437,7 @@ impl World {
                 self.char_info = None;
                 self.guns = None;
                 self.screen = None;
+                self.screen_slots.clear();
                 self.recipes.clear();
                 self.recipe_round = None;
                 self.recipes_rev += 1;
@@ -604,6 +610,7 @@ impl World {
             ServerMsg::Gui(gui) if gui.closed => {
                 if self.screen.as_ref().is_some_and(|s| s.unit == gui.unit) {
                     self.screen = None;
+                    self.screen_slots.clear();
                 }
             }
             ServerMsg::Gui(gui) => {
@@ -616,6 +623,7 @@ impl World {
                 if let Some(list) = next.recipes.as_mut() {
                     sort_recipes(list);
                 }
+                self.screen_slots = screen_slots(&next);
                 self.screen = Some(next);
             }
             ServerMsg::Research { current, progress } => {
