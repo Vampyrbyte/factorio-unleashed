@@ -1127,7 +1127,7 @@ impl App {
             dead = game.world.dead;
             // The quickbar: over the frame while the character plays and lives (not in --spectate, not dead).
             if self.ui.is_none() {
-                self.ui = game.interface_install().map(ui::Ui::new);
+                self.ui = game.interface_install().map(|install| ui::Ui::new(install, self.language.clone()));
             }
             if let Some(ui) = self.ui.as_mut() {
                 ui.update(renderer);

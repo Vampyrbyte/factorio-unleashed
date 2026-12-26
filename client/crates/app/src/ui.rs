@@ -5,11 +5,12 @@
 //! its own picture, with a dark outline when the font has a border). Positions are whole pixels.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
+use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont};
 use anyhow::anyhow;
-use unleashed_assets::gui::{FontStyle, GuiDb, Look, Piece, font_file};
+use unleashed_assets::gui::{FontStyle, GuiDb, Look, Piece, font_files};
 use unleashed_assets::{Install, Layer, SpriteLoader, SpriteRect};
 use unleashed_render::{Renderer, UiQuad, UiRegion};
 
@@ -68,28 +69,49 @@ struct Glyph {
     h: f32,
 }
 
+/// One character of a laid-out line: the face that draws it (an index into its font's faces) and where its pen is.
+struct Pen {
+    ch: char,
+    face: usize,
+    x: f32,
+}
+
+/// A line laid out in a font: its characters' pens, its width, each face's pixel size, and half of the first
+/// face's ascent plus descent (the middle of the line, from its baseline).
+struct Layout {
+    pens: Vec<Pen>,
+    width: f32,
+    sizes: Vec<f32>,
+    half: f32,
+}
+
 /// The interface's pictures and fonts, with the loader that reads them.
 pub struct Ui {
     install: Arc<Install>,
+    /// The language whose `info.json` names the fonts (see `font_files`).
+    language: String,
     loader: SpriteLoader,
     pictures: HashMap<SpriteRect, Picture>,
     /// How many pictures have arrived: a drawing made without them is to be made again when this moves.
     pub arrivals: u64,
-    /// The font files by their `from` name (None when one can't be read: its text isn't drawn).
-    fonts: HashMap<String, Option<FontVec>>,
-    /// The glyph pictures by font, size in pixels and character.
-    glyphs: HashMap<(String, u32, char), Option<Glyph>>,
+    /// The faces of each font file by the font's `from` name, in order (None when none can be read: its text isn't
+    /// drawn).
+    fonts: HashMap<String, Option<Vec<FontVec>>>,
+    /// The glyph pictures by font, face, size in pixels and character.
+    glyphs: HashMap<(String, usize, u32, char), Option<Glyph>>,
     /// The white picture for plain fills, added to the atlas on first use (None inside: the atlas has no room).
     white: Option<Option<UiRegion>>,
 }
 
 impl Ui {
-    /// A helper that reads its pictures from `install` with the same loader threads as the sprites.
-    pub fn new(install: Arc<Install>) -> Self {
+    /// A helper that reads its pictures from `install` with the same loader threads as the sprites, and its fonts
+    /// as `language` names them.
+    pub fn new(install: Arc<Install>, language: String) -> Self {
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
         Self {
             loader: SpriteLoader::new(install.clone(), workers),
             install,
+            language,
             pictures: HashMap::new(),
             arrivals: 0,
             fonts: HashMap::new(),
@@ -148,22 +170,79 @@ impl Ui {
         }
     }
 
-    /// Loads the font file `from` once. False when it can't be read.
+    /// Loads the font `from` once: each of its files, in order. False when no file can be read.
     fn load_font(&mut self, from: &str) -> bool {
         if !self.fonts.contains_key(from) {
-            let loaded = font_file(&self.install, from)
-                .and_then(|path| std::fs::read(&path).map_err(|e| anyhow!("{}: {e}", path.display())))
-                .and_then(|bytes| FontVec::try_from_vec(bytes).map_err(|e| anyhow!("{from}: {e}")));
-            let font = match loaded {
-                Ok(font) => Some(font),
+            let faces = match font_files(&self.install, &self.language, from) {
+                Ok(paths) => paths
+                    .iter()
+                    .filter_map(|path| match read_face(path) {
+                        Ok(face) => Some(face),
+                        Err(e) => {
+                            log::warn!("interface font file left out: {e:#}");
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>(),
                 Err(e) => {
                     log::warn!("interface font not loaded, no text in it: {e:#}");
-                    None
+                    Vec::new()
                 }
             };
-            self.fonts.insert(from.to_string(), font);
+            self.fonts.insert(from.to_string(), (!faces.is_empty()).then_some(faces));
         }
         self.fonts.get(from).is_some_and(Option::is_some)
+    }
+
+    /// The pens of `text` in the font `from` at the em size `em`: each character is drawn from the first file that
+    /// has it, and kerned only against a character of the same file. None when the font can't be read.
+    fn layout(&mut self, from: &str, em: f32, text: &str) -> Option<Layout> {
+        if !self.load_font(from) {
+            return None;
+        }
+        let faces = self.fonts.get(from)?.as_ref()?;
+        let sizes: Vec<f32> = faces
+            .iter()
+            .map(|face| {
+                let upem = face.units_per_em().filter(|u| *u > 0.0).unwrap_or(1.0);
+                text_px(em, face.ascent_unscaled(), face.descent_unscaled(), upem).round().max(1.0)
+            })
+            .collect();
+        let mut pens = Vec::new();
+        let mut x = 0.0_f32;
+        let mut last: Option<(usize, GlyphId)> = None;
+        for ch in text.chars() {
+            let found: Vec<bool> = faces.iter().map(|face| face.glyph_id(ch).0 != 0).collect();
+            let index = first_face(&found);
+            let face = &faces[index];
+            let id = face.glyph_id(ch);
+            let scaled = face.as_scaled(PxScale::from(sizes[index]));
+            if let Some((prev_index, prev)) = last
+                && prev_index == index
+            {
+                x += scaled.kern(prev, id);
+            }
+            pens.push(Pen { ch, face: index, x });
+            x += scaled.h_advance(id);
+            last = Some((index, id));
+        }
+        let first = faces.first()?.as_scaled(PxScale::from(sizes[0]));
+        Some(Layout { pens, width: x, sizes, half: (first.ascent() + first.descent()) / 2.0 })
+    }
+
+    /// The width in pixels of `text` in `font` at the em size `em`, with the same pens as [`Ui::text`]. 0 when the
+    /// font can't be read.
+    // The info boxes measure and wrap their lines with these.
+    #[allow(dead_code)]
+    pub fn text_width(&mut self, font: &FontStyle, em: f32, text: &str) -> f32 {
+        self.layout(&font.from, em, text).map_or(0.0, |line| line.width)
+    }
+
+    /// `text` in lines no wider than `width` pixels in `font` at the em size `em`, broken at spaces (see
+    /// [`wrap_words`]).
+    #[allow(dead_code)]
+    pub fn wrap(&mut self, font: &FontStyle, em: f32, text: &str, width: f32) -> Vec<String> {
+        wrap_words(text, width, |line| self.text_width(font, em, line))
     }
 
     /// A look over the rectangle `at` (window pixels: x, y, width, height) at interface scale `scale`: its
@@ -272,42 +351,18 @@ impl Ui {
         colour: [f32; 4],
         outline: f32,
     ) {
-        if !self.load_font(&font.from) {
-            return;
-        }
-        let size = {
-            let Some(Some(face)) = self.fonts.get(&font.from) else { return };
-            let upem = face.units_per_em().filter(|u| *u > 0.0).unwrap_or(1.0);
-            text_px(em, face.ascent_unscaled(), face.descent_unscaled(), upem).round().max(1.0)
-        };
-        // The pen's place of each character along the line, the line's width, and half of ascent plus descent.
-        let (pens, width, half) = {
-            let Some(Some(face)) = self.fonts.get(&font.from) else { return };
-            let scaled = face.as_scaled(PxScale::from(size));
-            let mut pens = Vec::new();
-            let mut x = 0.0_f32;
-            let mut last = None;
-            for ch in text.chars() {
-                let id = face.glyph_id(ch);
-                if let Some(prev) = last {
-                    x += scaled.kern(prev, id);
-                }
-                pens.push((ch, x));
-                x += scaled.h_advance(id);
-                last = Some(id);
-            }
-            (pens, x, (scaled.ascent() + scaled.descent()) / 2.0)
-        };
+        let Some(line) = self.layout(&font.from, em, text) else { return };
         let (ax, ay) = (at.x as f32, at.y as f32);
         let left = match at.align {
             Align::Left => ax,
-            Align::Centre => ax - width / 2.0,
-            Align::Right => ax - width,
+            Align::Centre => ax - line.width / 2.0,
+            Align::Right => ax - line.width,
         };
-        let baseline = if at.middle { ay + half } else { ay };
-        for (ch, pen) in pens {
-            let Some(glyph) = self.glyph(renderer, &font.from, size as u32, ch) else { continue };
-            let (x, y) = (left + pen, baseline);
+        let baseline = if at.middle { ay + line.half } else { ay };
+        for pen in &line.pens {
+            let px = line.sizes[pen.face] as u32;
+            let Some(glyph) = self.glyph(renderer, &font.from, pen.face, px, pen.ch) else { continue };
+            let (x, y) = (left + pen.x, baseline);
             if outline > 0.0 {
                 for (dx, dy) in OUTLINE {
                     let at = [
@@ -324,20 +379,73 @@ impl Ui {
         }
     }
 
-    /// The glyph's picture for `ch` at `px` pixels, rasterised and added to the atlas once. None for a glyph with
-    /// no outline (a space) or a font that can't give it.
-    fn glyph(&mut self, renderer: &mut Renderer, from: &str, px: u32, ch: char) -> Option<Glyph> {
-        let key = (from.to_string(), px, ch);
+    /// The glyph's picture for `ch` at `px` pixels from face `face` of the font `from`, rasterised and added to the
+    /// atlas once. None for a glyph with no outline (a space) or a face that can't give it.
+    fn glyph(&mut self, renderer: &mut Renderer, from: &str, face: usize, px: u32, ch: char) -> Option<Glyph> {
+        let key = (from.to_string(), face, px, ch);
         if let Some(glyph) = self.glyphs.get(&key) {
             return *glyph;
         }
-        let raster = self.fonts.get(from).and_then(Option::as_ref).and_then(|face| raster_glyph(face, px as f32, ch));
+        let raster = self
+            .fonts
+            .get(from)
+            .and_then(Option::as_ref)
+            .and_then(|faces| faces.get(face))
+            .and_then(|face| raster_glyph(face, px as f32, ch));
         let glyph = raster.and_then(|(rgba, left, top, w, h)| {
             renderer.add_ui_picture(w, h, &rgba).map(|region| Glyph { region, left, top, w: w as f32, h: h as f32 })
         });
         self.glyphs.insert(key, glyph);
         glyph
     }
+}
+
+/// A font file read into a face.
+fn read_face(path: &Path) -> anyhow::Result<FontVec> {
+    let bytes = std::fs::read(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    FontVec::try_from_vec(bytes).map_err(|e| anyhow!("{}: {e}", path.display()))
+}
+
+/// The face that draws a character, from which faces have it: the first that does, the first face when none does.
+pub fn first_face(found: &[bool]) -> usize {
+    found.iter().position(|&has| has).unwrap_or(0)
+}
+
+/// The text in lines no wider than `width` as `measure` gives their widths, broken at spaces. A word too wide for a
+/// line is cut where the next character no longer fits, and a character too wide for any line is a line of its own.
+/// Text without spaces is cut the same way. Empty text is one empty line.
+// The info boxes wrap their lines with this (see `Ui::wrap`).
+#[allow(dead_code)]
+pub fn wrap_words(text: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let joined = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        if measure(&joined) <= width {
+            line = joined;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        // The word on its own: whole when it fits, else cut where the next character would not.
+        let mut piece = String::new();
+        for ch in word.chars() {
+            let mut next = piece.clone();
+            next.push(ch);
+            if !piece.is_empty() && measure(&next) > width {
+                lines.push(std::mem::take(&mut piece));
+                piece.push(ch);
+            } else {
+                piece = next;
+            }
+        }
+        line = piece;
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 /// A count as the game shows it on a slot, cut off and never rounded (measured): the number below 1000; from 1000
@@ -583,6 +691,38 @@ mod tests {
         assert_eq!(short_count(10000), "10k");
         assert_eq!(short_count(12345), "12k");
         assert_eq!(short_count(100501), "100k");
+    }
+
+    #[test]
+    fn a_character_is_drawn_from_the_first_file_that_has_it() {
+        assert_eq!(first_face(&[false, true, true]), 1);
+        assert_eq!(first_face(&[true, false]), 0);
+        assert_eq!(first_face(&[false, false]), 0, "none has it: the first file");
+        assert_eq!(first_face(&[]), 0);
+    }
+
+    /// Each character is as wide as one unit, so the widths are the character counts.
+    fn chars(s: &str) -> f32 {
+        s.chars().count() as f32
+    }
+
+    #[test]
+    fn text_wraps_at_spaces_while_the_words_fit() {
+        assert_eq!(wrap_words("aa bb cc", 5.0, chars), ["aa bb", "cc"]);
+        assert_eq!(wrap_words("one two", 100.0, chars), ["one two"]);
+        assert_eq!(wrap_words("aa bb", 2.0, chars), ["aa", "bb"]);
+    }
+
+    #[test]
+    fn a_word_too_wide_for_a_line_is_cut() {
+        assert_eq!(wrap_words("aaaaaaaaaa", 4.0, chars), ["aaaa", "aaaa", "aa"]);
+        assert_eq!(wrap_words("a bbbbbbbb c", 4.0, chars), ["a", "bbbb", "bbbb", "c"]);
+        assert_eq!(wrap_words("abcdef", 1.0, chars), ["a", "b", "c", "d", "e", "f"]);
+    }
+
+    #[test]
+    fn empty_text_is_one_empty_line() {
+        assert_eq!(wrap_words("", 10.0, chars), [""]);
     }
 
     #[test]

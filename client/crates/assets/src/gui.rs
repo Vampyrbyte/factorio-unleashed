@@ -7,12 +7,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 
 use crate::Install;
 use crate::building::colour;
-use crate::death::font_from_info;
+use crate::death::fonts_from_info;
 use crate::graphics::{Layer, LayerKind, SpriteRect, num};
 
 /// An icon's pixels per tile at scale 1: an icon of `icon_size` pixels is scaled to this many.
@@ -567,12 +567,30 @@ impl GuiDb {
     }
 }
 
-/// The file of the font `from` (its name in the game's `info.json`), in the install. An `Err` when the file
-/// or the font is missing.
-pub fn font_file(install: &Install, from: &str) -> Result<PathBuf> {
+/// The files of the font `from` (its name in the game's `info.json`) for `language`, in the install, in order: a
+/// character is drawn from the first that has it. The language's own list is taken when its `info.json` has the
+/// font (see [`font_list`]). A file that can't be found is left out. An `Err` when no file is left or `en`'s
+/// `info.json` can't be read.
+pub fn font_files(install: &Install, language: &str, from: &str) -> Result<Vec<PathBuf>> {
     let path = install.resolve("__core__/locale/en/info.json")?;
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    install.resolve(&font_from_info(&text, from)?)
+    let en = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let own = install
+        .resolve(&format!("__core__/locale/{language}/info.json"))
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    let names = font_list(own.as_deref(), &en, from)?;
+    let files: Vec<PathBuf> = names
+        .iter()
+        .filter_map(|name| install.resolve(name).map_err(|e| log::warn!("font file left out: {e:#}")).ok())
+        .collect();
+    ensure!(!files.is_empty(), "no font file for \"{from}\"");
+    Ok(files)
+}
+
+/// The font file names (`__core__/...`) of `from`: from the language's `info.json` text when it has that font, else
+/// from `en`'s text. Most languages' files have no `font` part at all, so `en`'s is the usual one.
+pub fn font_list(language_info: Option<&str>, en_info: &str, from: &str) -> Result<Vec<String>> {
+    language_info.and_then(|text| fonts_from_info(text, from).ok()).map_or_else(|| fonts_from_info(en_info, from), Ok)
 }
 
 #[cfg(test)]
@@ -666,6 +684,25 @@ mod tests {
         assert!(piece(&json!({"position": [1, 2]}), &sheet()).is_none(), "a position alone");
         let no_file = Sheet { tileset: None, scale: 0.5 };
         assert!(piece(&json!({"position": [1, 2], "corner_size": 2}), &no_file).is_none(), "no file at all");
+    }
+
+    #[test]
+    fn a_language_without_the_font_takes_english_s_files() {
+        let en = r#"{"font": {"default": ["__core__/fonts/En.ttf"], "default-bold": ["__core__/fonts/EnBold.ttf"]}}"#;
+        let no_font = r#"{"completed": true}"#;
+        assert_eq!(font_list(Some(no_font), en, "default").unwrap(), ["__core__/fonts/En.ttf"]);
+        assert_eq!(font_list(None, en, "default-bold").unwrap(), ["__core__/fonts/EnBold.ttf"]);
+        let other = r#"{"font": {"default": ["__core__/fonts/Xx.ttf", "__core__/fonts/Yy.ttf"]}}"#;
+        assert_eq!(
+            font_list(Some(other), en, "default").unwrap(),
+            ["__core__/fonts/Xx.ttf", "__core__/fonts/Yy.ttf"],
+            "the language's own list"
+        );
+        assert_eq!(font_list(Some(other), en, "default-bold").unwrap(), ["__core__/fonts/EnBold.ttf"]);
+        let empty = r#"{"font": {"default": []}}"#;
+        assert_eq!(font_list(Some(empty), en, "default").unwrap(), ["__core__/fonts/En.ttf"]);
+        assert!(font_list(None, en, "missing").is_err());
+        assert!(font_list(Some("not json"), "not json", "default").is_err());
     }
 
     #[test]
