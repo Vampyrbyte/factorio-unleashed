@@ -1412,4 +1412,71 @@ mod tests {
         assert!(pending.is_none(), "the list shows the item: the wait ends");
         assert_eq!(hand.stack.map(|s| s.n), Some(2));
     }
+
+    /// A module swap's messages (the slots and the list) in either order, with a list that first shows the wrong item:
+    /// the wait ends once both have come and the list holds the item.
+    #[test]
+    fn a_module_swap_ends_with_either_message_last() {
+        let t0 = Instant::now();
+        let after = Hand {
+            item: Some("speed-module".into()),
+            stack: Some(HandStack::new(Role::Main, 1, 2)),
+            ..Hand::default()
+        };
+        let before = [slot("productivity-module", 1), None];
+        let main = [slot("speed-module", 2)];
+        let wrong = [None, None];
+        let right = [slot("speed-module", 1), None];
+        let swap = || {
+            Some(
+                Pending::new(after.clone(), t0, true, Some(before.to_vec()))
+                    .naming(Some(1))
+                    .wanting(Some("speed-module".into())),
+            )
+        };
+        let held = || Hand {
+            item: Some("speed-module".into()),
+            stack: Some(HandStack::new(Role::Main, 1, 3)),
+            ..Hand::default()
+        };
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        // Slots first, then the list with the wrong item, then the right one.
+        let (mut hand, mut pending) = (held(), swap());
+        let slots = Slots { main: &main, trash: &[], chest: &wrong, machine: true };
+        answered(&mut hand, &mut pending, &slots, Answer::Slots, at(10));
+        assert!(pending.is_some(), "the slots alone do not end the swap");
+        answered(&mut hand, &mut pending, &slots, Answer::Chest(&wrong), at(20));
+        assert!(pending.is_some(), "a list with the wrong item does not");
+        let slots = Slots { main: &main, trash: &[], chest: &right, machine: true };
+        answered(&mut hand, &mut pending, &slots, Answer::Chest(&right), at(30));
+        assert!(pending.is_none(), "slots, then the right list, end it");
+        // The right list first, then the slots.
+        let (mut hand, mut pending) = (held(), swap());
+        answered(&mut hand, &mut pending, &slots, Answer::Chest(&right), at(10));
+        assert!(pending.is_some(), "the list alone does not end it");
+        answered(&mut hand, &mut pending, &slots, Answer::Slots, at(20));
+        assert!(pending.is_none(), "the list, then the slots, end it");
+        assert_eq!(hand.stack.map(|s| s.n), Some(2));
+    }
+
+    /// Closing with a fuel stack in the hand: the stack goes home from the fuel slot it came from (`from: fuel`), as
+    /// the bridge names the machine's own slot.
+    #[test]
+    fn closing_with_a_fuel_stack_sends_it_home_from_fuel() {
+        use unleashed_protocol::{Command, GuiState, Role};
+        use unleashed_world::Parts;
+        let screen = GuiState { slots: vec![("fuel".into(), vec![slot("coal", 5)])], ..Default::default() };
+        let mut hand =
+            Hand { item: Some("coal".into()), stack: Some(HandStack::new(Role::Chest, 1, 5)), ..Hand::default() };
+        hand.remember_slots(&Slots { main: &[], trash: &[], chest: &[], machine: false });
+        let plan = chest_home(None, &hand, &[None], &[], 7, Instant::now());
+        let send = plan.send.expect("the stack goes home");
+        assert!(matches!(send, Command::Move { from: Role::Chest, .. }), "the client names the chest place");
+        let wired = Parts::of(&screen).wire(send);
+        assert_eq!(
+            wired,
+            Command::Move { from: Role::Fuel, fi: 1, to: Role::Main, ti: 1, n: 5, unit: Some(7) },
+            "the bridge gets the fuel slot"
+        );
+    }
 }

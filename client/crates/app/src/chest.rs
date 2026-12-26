@@ -120,6 +120,14 @@ impl Aim {
     }
 }
 
+/// The filled part of a bar at `rect` (window pixels) for `fill` (0 to 1), from its left edge: None when it is less
+/// than a pixel wide, so nothing is drawn for an empty bar. A narrow fill is drawn at its own width, so its look's
+/// corners squash rather than run over the rest of the bar.
+pub fn bar_fill(rect: [f64; 4], fill: f64) -> Option<[f64; 4]> {
+    let width = rect[2] * fill.clamp(0.0, 1.0);
+    (width >= 1.0).then_some([rect[0], rect[1], width, rect[3]])
+}
+
 /// Whether the chest's slot `slot` (1-based) is over the limit: numbered above `bar` (the limit, when one is sent), or
 /// marked by the aim.
 pub fn over_limit(slot: u32, bar: Option<u32>, aim: Aim) -> bool {
@@ -920,10 +928,9 @@ fn draw_machine(
         let style = bar_style(gui, bar.kind);
         if let Some(style) = style {
             ui.look(out, &style.background, rect, s);
-        }
-        let filled = rect[2] * bar.fill.clamp(0.0, 1.0);
-        if let (Some(white), Some(style), true) = (white, style, filled > 0.0) {
-            Ui::fill(out, [rect[0], rect[1], filled, rect[3]], white, style.colour);
+            if let Some(fill) = bar_fill(rect, bar.fill) {
+                ui.look_tinted(out, &style.bar, fill, s, style.colour);
+            }
         }
         if let (Some(percent), Some(font), Some(style)) = (bar.percent, font_default, style)
             && bar.kind == BarKind::Production
@@ -931,6 +938,7 @@ fn draw_machine(
             let text = format!("{percent}%");
             let width = ui.text_width(font, font.size * s as f32, &text) as f64;
             let right = rect[0] + rect[2] - 8.0 * s;
+            let filled = rect[2] * bar.fill.clamp(0.0, 1.0);
             let colour = if rect[0] + filled >= right { style.filled_font_colour } else { WHITE };
             let at = [right - width, rect[1] + rect[3] / 2.0];
             inventory::label(ui, renderer, out, font, at, &text, colour, s);
@@ -1296,5 +1304,14 @@ mod tests {
         assert_eq!(quantised(&machine, 1.0), before, "a sub-pixel move keeps the drawing");
         machine.bars[0].fill = 0.6;
         assert_ne!(quantised(&machine, 1.0), before, "a whole pixel moves it");
+    }
+
+    #[test]
+    fn a_bar_s_fill_is_its_left_part_and_nothing_under_a_pixel() {
+        let bar = [10.0, 20.0, 200.0, 24.0];
+        assert_eq!(bar_fill(bar, 0.0), None, "an empty bar has no fill");
+        assert_eq!(bar_fill(bar, 0.004), None, "less than a pixel is nothing");
+        assert_eq!(bar_fill(bar, 0.5), Some([10.0, 20.0, 100.0, 24.0]), "half the width, from the left");
+        assert_eq!(bar_fill(bar, 2.0), Some(bar), "a full bar is the whole bar");
     }
 }

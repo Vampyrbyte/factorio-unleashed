@@ -2304,11 +2304,11 @@ impl App {
                 // A second command (a module swap) is judged in place of the first, and a put from the character into a
                 // machine waits for the slots only: what was put may be used up before the next `gui`.
                 let judged = then.as_ref().unwrap_or(&command);
-                let (need_slots, with_chest) = inventory::touches(judged);
-                let put_machine = accepts.is_some() && matches!(judged, Command::Move { to: Role::Chest, .. });
+                let (need_slots, _) = inventory::touches(judged);
                 // A module swap's second command names the item it puts in, which the machine's list must show.
                 let want = then.as_ref().and_then(|_| game.hand.item.clone());
-                let chest_before = (with_chest && (!put_machine || want.is_some())).then_some(chest_now);
+                let waits = inventory::waits_on_chest(judged, accepts.is_some(), want.is_some());
+                let chest_before = waits.then_some(chest_now);
                 let named = inventory::chest_slot_of(judged);
                 game.send(chest_parts.wire(command));
                 if let Some(then) = then {

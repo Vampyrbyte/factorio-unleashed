@@ -250,6 +250,18 @@ impl Ui {
         }
     }
 
+    /// The same look as [`Ui::look`], with each picture's tint multiplied by `colour` (a bar's fill, for the game's
+    /// progress bar look).
+    pub fn look_tinted(&mut self, out: &mut Vec<UiQuad>, look: &Look, at: [f64; 4], scale: f64, colour: [f32; 4]) {
+        for piece in [&look.shadow, &look.base].into_iter().flatten() {
+            let mut tinted = piece.clone();
+            for (channel, c) in tinted.tint.iter_mut().zip(colour) {
+                *channel *= c;
+            }
+            self.piece(out, &tinted, at, scale);
+        }
+    }
+
     /// A slot's look over `at`. A hovered slot's glow is kept in `glow` to be drawn last (see [`Ui::glow`]), since it
     /// falls on its neighbours.
     pub fn slot_look<'a>(

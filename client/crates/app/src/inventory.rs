@@ -1108,6 +1108,15 @@ pub fn touches(command: &Command) -> (bool, bool) {
     }
 }
 
+/// Whether a click's wait needs the chest's list to change, as well as the slots: a transfer or a move with the chest
+/// does, except a put from the character into a machine, which waits for the slots only (what was put may be used up
+/// before the next `gui`). A module swap (`wanting`) waits for the list too, to show the item it puts in.
+pub fn waits_on_chest(judged: &Command, machine: bool, wanting: bool) -> bool {
+    let (_, with_chest) = touches(judged);
+    let put = machine && matches!(judged, Command::Move { to: Role::Chest, .. });
+    with_chest && (!put || wanting)
+}
+
 /// The chest slot (1-based) a move names, when it is one from or to the chest: only its change answers the move's wait.
 /// None for other commands (a transfer may change any slot).
 pub fn chest_slot_of(command: &Command) -> Option<u32> {
@@ -1793,6 +1802,31 @@ mod tests {
             machine_run(Button::Left, Modifiers::None, &empty, (Role::Chest, 2), &main, &chest, &accepts).unwrap();
         assert_eq!(taken.after, holds_chest("iron-gear-wheel", 2, 4));
         assert_eq!(taken.send, None);
+    }
+
+    #[test]
+    fn a_put_into_a_machine_waits_for_the_slots_only_unless_a_swap_wants_its_item() {
+        let put = Command::Move { from: Role::Main, fi: 1, to: Role::Chest, ti: 2, n: 0, unit: Some(7) };
+        assert!(!waits_on_chest(&put, true, false), "a put into a machine waits for the slots only");
+        assert!(waits_on_chest(&put, false, false), "a put into a chest waits for its list too");
+        assert!(waits_on_chest(&put, true, true), "a swap's put waits for the item in the list");
+        let take = Command::Move { from: Role::Chest, fi: 2, to: Role::Main, ti: 1, n: 0, unit: Some(7) };
+        assert!(waits_on_chest(&take, true, false), "a take from a machine waits for its list");
+    }
+
+    #[test]
+    fn one_ore_goes_into_a_furnace_that_takes_it_at_once() {
+        let main = [item("iron-ore", 50), None];
+        let ore =
+            Hand { item: Some("iron-ore".into()), stack: Some(HandStack::new(Role::Main, 1, 50)), ..Hand::default() };
+        let chest = [None];
+        let click = machine_run(Button::Left, Modifiers::None, &ore, (Role::Chest, 1), &main, &chest, &[Accept::Any])
+            .expect("the furnace takes the ore");
+        assert_eq!(
+            click.send,
+            Some(Command::Move { from: Role::Main, fi: 1, to: Role::Chest, ti: 1, n: 0, unit: Some(7) })
+        );
+        assert!(!waits_on_chest(click.send.as_ref().unwrap(), true, false), "it waits for the slots only");
     }
 
     #[test]
