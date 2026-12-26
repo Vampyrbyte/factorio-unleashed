@@ -38,6 +38,8 @@ const STATUS_X: f64 = 32.0;
 /// The floor's squares (pixels), and its greys: dark goes from `DARK_TOP` at the preview's top to `DARK_BOTTOM` at
 /// its bottom, and light is `LIGHT_MORE` lighter.
 const SQUARE: f64 = 32.0;
+/// A square is drawn in strips this high (at scale 1), each with the grey of its own middle, so the grey runs smoothly.
+const STRIP: f64 = 8.0;
 const DARK_TOP: f64 = 33.0;
 const DARK_BOTTOM: f64 = 76.0;
 const LIGHT_MORE: f64 = 12.0;
@@ -344,20 +346,31 @@ pub struct Square {
     pub grey: f64,
 }
 
-/// The floor under the preview `rect` (window pixels): squares of 32 pixels, one's middle at the preview's middle, the
-/// middle one light and the others alternating. Dark goes from grey 33 at the preview's top to 76 at its bottom, by the
-/// square's middle; light is 12 more. Each square is cut to the preview.
-pub fn floor(rect: [f64; 4]) -> Vec<Square> {
+/// The floor under the preview `rect` (window pixels) at layout scale `s`: squares of 32 pixels (times `s`), one's
+/// middle at the preview's middle, the middle one light and the others alternating. Each square is drawn in strips
+/// of 8 pixels (times `s`), and a strip's grey is that of its own middle: dark goes from grey 33 at the preview's top
+/// to 76 at its bottom; light is 12 more. Each strip is cut to the preview.
+pub fn floor(rect: [f64; 4], s: f64) -> Vec<Square> {
+    let square = SQUARE * s;
+    let strip = STRIP * s;
     let (mx, my) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+    // Enough squares each way to reach the preview's edges, whatever its size.
+    let reach_x = (rect[2] / (2.0 * square)).ceil() as i32 + 1;
+    let reach_y = (rect[3] / (2.0 * square)).ceil() as i32 + 1;
     let mut squares = Vec::new();
-    for i in -8..=8i32 {
-        for j in -5..=5i32 {
-            let (cx, cy) = (mx + f64::from(i) * SQUARE, my + f64::from(j) * SQUARE);
-            let Some(part) = clip([cx - SQUARE / 2.0, cy - SQUARE / 2.0, SQUARE, SQUARE], rect) else { continue };
-            let t = ((cy - rect[1]) / rect[3]).clamp(0.0, 1.0);
-            let dark = DARK_TOP + (DARK_BOTTOM - DARK_TOP) * t;
-            let grey = if (i + j).rem_euclid(2) == 0 { dark + LIGHT_MORE } else { dark };
-            squares.push(Square { rect: part, grey });
+    for i in -reach_x..=reach_x {
+        for j in -reach_y..=reach_y {
+            let (cx, cy) = (mx + f64::from(i) * square, my + f64::from(j) * square);
+            let top = cy - square / 2.0;
+            let light = (i + j).rem_euclid(2) == 0;
+            for k in 0..(square / strip).round() as i32 {
+                let y = top + f64::from(k) * strip;
+                let Some(part) = clip([cx - square / 2.0, y, square, strip], rect) else { continue };
+                let t = ((y + strip / 2.0 - rect[1]) / rect[3]).clamp(0.0, 1.0);
+                let dark = DARK_TOP + (DARK_BOTTOM - DARK_TOP) * t;
+                let grey = if light { dark + LIGHT_MORE } else { dark };
+                squares.push(Square { rect: part, grey });
+            }
         }
     }
     squares
@@ -562,7 +575,7 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
     }
     let preview = layout.preview();
     if let Some(white) = ui.white(renderer) {
-        for square in floor(preview) {
+        for square in floor(preview, s) {
             Ui::fill(out, square.rect, white, grey(square.grey));
         }
     }
@@ -677,16 +690,34 @@ mod tests {
     #[test]
     fn the_floor_covers_the_preview_with_squares_of_two_greys() {
         let preview = [460.0, 76.0, 400.0, 152.0];
-        let squares = floor(preview);
+        let squares = floor(preview, 1.0);
         let area: f64 = squares.iter().map(|s| s.rect[2] * s.rect[3]).sum();
         assert!((area - 400.0 * 152.0).abs() < 1e-6, "the squares tile the preview exactly, cut to it");
         assert!(squares.iter().all(|s| s.rect[0] >= 460.0 && s.rect[0] + s.rect[2] <= 860.0));
-        // The middle square is light at the preview's middle (dark 33 to 76, half way: 54.5, and 12 more); the one to
-        // its right is dark.
+        // The middle square is light at the preview's middle: its strip at y 144 to 152 has the grey of its middle,
+        // 148, which is 72 of the 152 down the preview (dark 33 to 76), and 12 more; the one to its right is dark.
+        let dark_at = |y: f64| 33.0 + 43.0 * (y - 76.0) / 152.0;
         let at = |x: f64, y: f64| squares.iter().find(|s| inside(s.rect, (x, y))).unwrap().grey;
-        assert!((at(660.0, 152.0) - 66.5).abs() < 1e-9, "the middle square is light");
-        assert!((at(692.0, 152.0) - 54.5).abs() < 1e-9, "its neighbour is dark");
+        assert!((at(660.0, 150.0) - (dark_at(148.0) + 12.0)).abs() < 1e-9, "the middle square is light");
+        assert!((at(692.0, 150.0) - dark_at(148.0)).abs() < 1e-9, "its neighbour is dark");
         assert!(at(470.0, 80.0) < at(470.0, 220.0), "dark is darker at the top than at the bottom");
+    }
+
+    #[test]
+    fn the_grey_changes_within_a_square_and_the_floor_shrinks_with_the_layout() {
+        let preview = [460.0, 76.0, 400.0, 152.0];
+        let squares = floor(preview, 1.0);
+        // The middle square's four strips are 8 high and each has its own grey, going darker downwards.
+        let strips: Vec<&Square> =
+            squares.iter().filter(|s| s.rect[0] == 644.0 && s.rect[1] >= 136.0 && s.rect[1] < 168.0).collect();
+        assert_eq!(strips.len(), 4);
+        assert!(strips.iter().all(|s| s.rect[3] == 8.0));
+        assert!(strips.windows(2).all(|w| w[0].grey < w[1].grey), "the grey runs smoothly down the square");
+        // At scale 0.5 the squares and strips are half as big, and they still cover the preview.
+        let small = floor(preview, 0.5);
+        let area: f64 = small.iter().map(|s| s.rect[2] * s.rect[3]).sum();
+        assert!((area - 400.0 * 152.0).abs() < 1e-6, "the small squares tile the preview too");
+        assert!(small.iter().all(|s| s.rect[2] <= 16.0 && s.rect[3] <= 4.0));
     }
 
     #[test]
