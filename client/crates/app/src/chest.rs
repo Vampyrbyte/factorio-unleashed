@@ -875,7 +875,7 @@ mod tests {
             status: None,
             slots: vec![("trash".into(), vec![]), ("chest".into(), vec![Some(("stone".into(), 3)), None])],
             bar: None,
-            closed: false,
+            ..Default::default()
         };
         assert_eq!(chest_slots(&screen), Some(&[Some(("stone".to_string(), 3)), None][..]));
         let none = GuiState { slots: vec![("trash".into(), vec![])], ..screen };

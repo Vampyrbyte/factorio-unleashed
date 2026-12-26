@@ -77,6 +77,24 @@ pub struct FrameStyle {
     pub look: Look,
 }
 
+/// A progress bar's style (`progressbar_style`): the background and the filled part's looks, the filled part's
+/// colour and the colour of the text where the filled part covers it (RGBA 0-1).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BarStyle {
+    pub background: Look,
+    pub bar: Look,
+    pub colour: [f32; 4],
+    pub filled_font_colour: [f32; 4],
+}
+
+/// A technology: its icon (one tile, as an item's) and the names of the packs its research takes (`unit`'s
+/// ingredients; empty without a unit).
+#[derive(Debug, Clone, Default)]
+pub struct Technology {
+    pub icon: Vec<Layer>,
+    pub packs: Vec<String>,
+}
+
 /// A text field's style (`textbox_style`): its font's prototype name, its width in pixels (0 when the style gives
 /// none), and its look when it is not active and when it is (the keyboard is in it).
 #[derive(Debug, Clone, Default)]
@@ -117,6 +135,56 @@ pub struct GuiDb {
     pub recipe_icons: HashMap<String, Vec<Layer>>,
     /// Each item group's icon (`item-group`), by group name. Groups with no readable icon are left out.
     pub group_icons: HashMap<String, Vec<Layer>>,
+    /// Each `progressbar_style` (one without a parent inherits `progressbar`), by name.
+    pub bars: HashMap<String, BarStyle>,
+    /// Each technology's icon and packs, by name.
+    pub technologies: HashMap<String, Technology>,
+    /// Each fluid's icon, drawn as an item's icon is (one tile at scale 1), by fluid name.
+    pub fluid_icons: HashMap<String, Vec<Layer>>,
+    /// Each resource's icon, drawn as an item's icon is, by resource name.
+    pub resource_icons: HashMap<String, Vec<Layer>>,
+    /// The empty fuel slot's picture: `burner-usage` `fuel`'s `empty_slot_sprite`.
+    pub empty_fuel: Option<Layer>,
+}
+
+/// A bar colour, RGBA 0-1, from `[r, g, b]` (or with `a`) or an object with any of `r`, `g`, `b` and `a`. A missing
+/// r, g or b is 0 and a missing alpha is 1; when any value is over 1, all are of 255. None for any other form.
+fn bar_colour(v: &Value) -> Option<[f32; 4]> {
+    let raw: [Option<f64>; 4] = match v {
+        Value::Array(a) => std::array::from_fn(|i| a.get(i).and_then(Value::as_f64)),
+        Value::Object(o) => ["r", "g", "b", "a"].map(|k| o.get(k).and_then(Value::as_f64)),
+        _ => return None,
+    };
+    let scale = if raw.iter().flatten().any(|c| *c > 1.0) { 255.0 } else { 1.0 };
+    let channel = |i: usize, missing: f64| raw[i].map_or(missing, |c| c / scale) as f32;
+    Some([channel(0, 0.0), channel(1, 0.0), channel(2, 0.0), channel(3, 1.0)])
+}
+
+impl BarStyle {
+    /// A merged `progressbar_style`. Its colours are read as [`bar_colour`]; a style without a colour is white.
+    fn from_merged(m: &Map<String, Value>, sheet: &Sheet) -> Self {
+        Self {
+            background: look(m.get("bar_background"), sheet),
+            bar: look(m.get("bar"), sheet),
+            colour: m.get("color").and_then(bar_colour).unwrap_or([1.0; 4]),
+            filled_font_colour: m.get("filled_font_color").and_then(bar_colour).unwrap_or([0.0, 0.0, 0.0, 1.0]),
+        }
+    }
+}
+
+/// The pack names of a technology's `unit` ingredients: each `[name, count]`, or an object with a `name`. Other
+/// entries are left out; no unit gives none.
+fn technology_packs(proto: &Value) -> Vec<String> {
+    let Some(list) = proto.get("unit").and_then(|u| u.get("ingredients")).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|pack| match pack {
+            Value::Array(a) => a.first()?.as_str().map(str::to_string),
+            Value::Object(o) => o.get("name")?.as_str().map(str::to_string),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The sheet defaults of `gui-style.default`: the file a piece takes when it names none, and the scale
@@ -323,6 +391,7 @@ fn merged(styles: &Map<String, Value>, name: &str) -> Map<String, Value> {
                     Some("button_style") => "button",
                     Some("frame_style") => "frame",
                     Some("textbox_style") => "textbox",
+                    Some("progressbar_style") => "progressbar",
                     _ => break,
                 };
             }
@@ -594,6 +663,32 @@ impl GuiDb {
                 }
                 None => no_recipe += 1,
             }
+        }
+        for (name, proto) in dump.get("fluid").and_then(Value::as_object).into_iter().flatten() {
+            if let Some(layers) = icon_layers(proto) {
+                db.fluid_icons.insert(name.clone(), layers);
+            }
+        }
+        for (name, proto) in dump.get("resource").and_then(Value::as_object).into_iter().flatten() {
+            if let Some(layers) = icon_layers(proto) {
+                db.resource_icons.insert(name.clone(), layers);
+            }
+        }
+        for (name, proto) in dump.get("technology").and_then(Value::as_object).into_iter().flatten() {
+            let icon = icon_layers(proto).unwrap_or_default();
+            db.technologies.insert(name.clone(), Technology { icon, packs: technology_packs(proto) });
+        }
+        db.empty_fuel = dump
+            .get("burner-usage")
+            .and_then(|b| b.get("fuel"))
+            .and_then(|f| f.get("empty_slot_sprite"))
+            .and_then(sprite_layer);
+        let bar_names = all
+            .iter()
+            .filter(|(_, v)| v.get("type").and_then(Value::as_str) == Some("progressbar_style"))
+            .map(|(name, _)| name);
+        for name in bar_names {
+            db.bars.insert(name.clone(), BarStyle::from_merged(&merged(all, name), &sheet));
         }
         if no_group > 0 {
             log::warn!("gui: {no_group} item groups left out: no readable icon");
@@ -984,6 +1079,48 @@ mod tests {
     }
 
     #[test]
+    fn a_bar_colour_misses_channels_as_zero_and_scales_either_way() {
+        assert_eq!(bar_colour(&json!({"g": 1})), Some([0.0, 1.0, 0.0, 1.0]), "missing r and b are 0");
+        assert_eq!(bar_colour(&json!([43, 227, 39])), Some([43.0 / 255.0, 227.0 / 255.0, 39.0 / 255.0, 1.0]));
+        assert_eq!(bar_colour(&json!([0.8, 0.1, 0.8])), Some([0.8, 0.1, 0.8, 1.0]));
+        assert_eq!(bar_colour(&json!("red")), None);
+    }
+
+    #[test]
+    fn a_bar_style_without_a_parent_inherits_the_progressbar_and_keeps_its_own_colour() {
+        let dump = json!({
+            "gui-style": {"default": {
+                "default_tileset": "__core__/gui.png",
+                "progressbar": {"type": "progressbar_style", "color": {"g": 1}, "bar_background": {"base": {"position": [1, 2], "corner_size": 8}}, "bar": {"position": [3, 4], "corner_size": 8}},
+                "bonus_progressbar": {"type": "progressbar_style", "color": [0.8, 0.1, 0.8]},
+                "plain_bar": {"type": "progressbar_style"}
+            }}
+        });
+        let db = GuiDb::from_dump(&dump);
+        let bonus = &db.bars["bonus_progressbar"];
+        assert_eq!(bonus.colour, [0.8, 0.1, 0.8, 1.0]);
+        assert!(bonus.bar.base.is_some(), "the bar's look is inherited from progressbar");
+        assert!(bonus.background.base.is_some());
+        assert_eq!(db.bars["plain_bar"].colour, [0.0, 1.0, 0.0, 1.0], "no colour of its own: progressbar's");
+        assert_eq!(bonus.filled_font_colour, [0.0, 0.0, 0.0, 1.0], "no filled font colour is black");
+    }
+
+    #[test]
+    fn a_technology_has_its_icon_and_the_packs_of_its_unit() {
+        let dump = json!({
+            "technology": {
+                "automation-2": {"icon": "t.png", "icon_size": 256,
+                    "unit": {"count": 40, "ingredients": [["automation-science-pack", 1], {"name": "logistic-science-pack", "count": 1}, [3]]}},
+                "steam-power": {"icon": "s.png", "icon_size": 256}
+            }
+        });
+        let db = GuiDb::from_dump(&dump);
+        assert_eq!(db.technologies["automation-2"].packs, ["automation-science-pack", "logistic-science-pack"]);
+        assert_eq!(db.technologies["automation-2"].icon.len(), 1);
+        assert!(db.technologies["steam-power"].packs.is_empty(), "no unit: no packs");
+    }
+
+    #[test]
     fn a_button_style_has_its_pie_colour_or_inherits_it() {
         let dump = json!({
             "gui-style": {"default": {
@@ -1068,6 +1205,20 @@ mod tests {
         // The crafting tab's open look: the grey selected base of filter_group_tab, given part by part.
         let tab = &db.buttons["filter_group_tab"];
         assert!(tab.selected.base.is_some(), "filter_group_tab has a selected base");
+        // The machine window's bars (the craft, bonus, burning and lab bars), its slot looks, the recipe button and
+        // its sprites, the empty fuel picture, and a lab's pack of research (automation-2 takes two).
+        for name in ["production_progressbar", "bonus_progressbar", "burning_progressbar", "progressbar"] {
+            assert!(db.bars.contains_key(name), "bar {name}");
+        }
+        assert_eq!(db.bars["production_progressbar"].filled_font_colour, [0.0, 0.0, 0.0, 1.0]);
+        for name in ["red_slot_button", "yellow_slot_button", "slot_sized_button", "lab_research_info_button"] {
+            assert!(db.buttons.contains_key(name), "button {name}");
+        }
+        for name in ["change_recipe", "empty_module_slot"] {
+            assert!(db.sprites.contains_key(name), "sprite {name}");
+        }
+        assert!(db.empty_fuel.is_some(), "the empty fuel slot's picture");
+        assert_eq!(db.technologies["automation-2"].packs.len(), 2, "automation-2's two packs");
 
         // slot_button: a square of 80 pixels with edges of 4, 40 pixels on screen.
         let slot = &db.buttons["slot_button"];

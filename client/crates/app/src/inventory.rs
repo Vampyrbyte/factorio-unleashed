@@ -198,8 +198,8 @@ impl Layout {
         let (panel, top) = match role {
             Role::Main => (0, MAIN_TOP),
             Role::Trash => (1, TRASH_TOP),
-            // The chest's slots have no place in this window (chest.rs lays them out).
-            Role::Chest => (0, MAIN_TOP),
+            // The chest's and the machines' slots have no place in this window (chest.rs lays them out).
+            Role::Chest | Role::Input | Role::Output | Role::Fuel | Role::Burnt | Role::Modules => (0, MAIN_TOP),
         };
         self.at(Self::panel_x(panel) + INNER + SLOT * col, TITLE + top + SLOT * row, SLOT, SLOT)
     }
@@ -1012,6 +1012,7 @@ pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view
         Role::Main => view.main,
         Role::Trash => view.trash,
         Role::Chest => view.chest,
+        Role::Input | Role::Output | Role::Fuel | Role::Burnt | Role::Modules => &[],
     };
     let cell = slots(role).get((slot as usize).checked_sub(1)?)?;
     let stack = hand.shown_stack(view.main);
@@ -1022,7 +1023,7 @@ pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view
         here: cell.as_ref().map(|(item, n)| (item.as_str(), *n)),
         filter: match role {
             Role::Main => view.filters.iter().find(|(s, _)| *s == slot).map(|(_, item)| item.as_str()),
-            Role::Trash | Role::Chest => None,
+            Role::Trash | Role::Chest | Role::Input | Role::Output | Role::Fuel | Role::Burnt | Role::Modules => None,
         },
         held: hand.item.as_deref(),
         stack,

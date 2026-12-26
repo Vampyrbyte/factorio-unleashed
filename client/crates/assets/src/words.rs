@@ -35,6 +35,8 @@ pub struct Words {
     pub groups: HashMap<String, Word>,
     /// Entity prototypes' names (the `entity` kind of the dump).
     pub entities: HashMap<String, Word>,
+    /// Technologies' names (the `technology` kind of the dump).
+    pub technologies: HashMap<String, Word>,
     pub ui: HashMap<(String, String), String>,
 }
 
@@ -87,6 +89,7 @@ impl Words {
             fluids: kind_words(value, "fluid", &linked),
             groups: kind_words(value, "item-group", &linked),
             entities: kind_words(value, "entity", &linked),
+            technologies: kind_words(value, "technology", &linked),
             ui: HashMap::new(),
         }
     }
@@ -114,6 +117,11 @@ impl Words {
     /// An entity prototype's name in the language, or `name` itself when there is none.
     pub fn entity<'a>(&'a self, name: &'a str) -> &'a str {
         self.entities.get(name).map_or(name, |w| w.name.as_str())
+    }
+
+    /// A technology's name in the language, or `name` itself when there is none.
+    pub fn technology<'a>(&'a self, name: &'a str) -> &'a str {
+        self.technologies.get(name).map_or(name, |w| w.name.as_str())
     }
 
     /// The interface's string `key` in `[section]`, or `key` itself when the install gives none.
@@ -230,7 +238,8 @@ mod tests {
             "recipe": {"names": {"belt": "Belt"}, "descriptions": {}},
             "fluid": {"names": {"water": "Water"}, "descriptions": {}},
             "item-group": {"names": {"logistics": "Logistics"}, "descriptions": {}},
-            "entity": {"names": {"pipe": "Pipe", "chest": 7}, "descriptions": {"chest": "Holds [item=gear]."}}
+            "entity": {"names": {"pipe": "Pipe", "chest": 7}, "descriptions": {"chest": "Holds [item=gear]."}},
+            "technology": {"names": {"automation-2": "Automation 2"}, "descriptions": {}}
         })
     }
 
@@ -250,6 +259,8 @@ mod tests {
         assert_eq!(words.entity("chest"), "chest", "a name that isn't a string is the prototype's");
         assert_eq!(words.entity("plate"), "plate", "an item's name is not an entity's");
         assert_eq!(words.entities["chest"].description, "Holds Gear.");
+        assert_eq!(words.technology("automation-2"), "Automation 2");
+        assert_eq!(words.technology("pipe"), "pipe", "no technology: the name asked for");
     }
 
     #[test]

@@ -26,6 +26,8 @@ impl<'a> Slots<'a> {
             Role::Main => self.main,
             Role::Trash => self.trash,
             Role::Chest => self.chest,
+            // The machine roles are for the wire only: they have no slots of their own here.
+            Role::Input | Role::Output | Role::Fuel | Role::Burnt | Role::Modules => &[],
         }
     }
 }
@@ -508,7 +510,7 @@ fn settle_slots(hand: &mut Hand, slots: &Slots) {
 fn other_role(role: Role) -> Role {
     match role {
         Role::Main => Role::Trash,
-        Role::Trash | Role::Chest => Role::Main,
+        Role::Trash | Role::Chest | Role::Input | Role::Output | Role::Fuel | Role::Burnt | Role::Modules => Role::Main,
     }
 }
 

@@ -250,7 +250,17 @@ pub type SlotList = Vec<Option<(String, u32)>>;
 /// status (`status`, None when the bridge gives none), its inventories by role (`slots`, each as `slots` gives its
 /// list), and the limit on its slots (`bar`: how many machines may use; the slot count when none is set).
 /// `closed` with the unit `u`: the screen of that unit was closed, and the other fields are left out.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// The machine fields (every one absent or empty when the bridge doesn't send it): `recipe` (`recipe`, the current
+/// recipe's name), `fixed` (`fixed`: the recipe can't be changed), `craft` (`rd`: the recipe's ingredients,
+/// products and seconds), `previous` (`rp`: a furnace's last recipe while it has none), `progress` (`pr` for a
+/// crafter, else a drill's `mp`, thousandths), `rate` (`ps`: thousandths of a craft a second of game time),
+/// `bonus` (`pb` with `bp`: the productivity bonus and its progress, thousandths), `burning` (`bn`: the fuel left
+/// in the burning item, thousandths), `target` (`mt`: a drill's mined entity), `yield_rate` (`mr`: a fluid
+/// resource's yield, hundredths a second), `fluids` (`fb`: each box's fluid and amount), `packs` (`ld`: each
+/// slot's pack durability left, thousandths), `recipes` (`rl` with `rg`: the recipes the machine can make) and
+/// `lab` (`li`: the packs a lab takes).
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GuiState {
     pub unit: u64,
     pub proto: u32,
@@ -259,6 +269,29 @@ pub struct GuiState {
     pub slots: Vec<(String, SlotList)>,
     pub bar: Option<u32>,
     pub closed: bool,
+    pub recipe: Option<String>,
+    pub fixed: bool,
+    pub craft: Option<Craft>,
+    pub previous: Option<String>,
+    pub progress: Option<u32>,
+    pub rate: Option<u32>,
+    pub bonus: Option<(u32, u32)>,
+    pub burning: Option<u32>,
+    pub target: Option<String>,
+    pub yield_rate: Option<u32>,
+    pub fluids: Vec<(String, u32)>,
+    pub packs: Vec<(u32, u32)>,
+    pub recipes: Option<Vec<Recipe>>,
+    pub lab: Option<Vec<String>>,
+}
+
+/// A machine's recipe as its window shows it (`rd`): the ingredients and products (averaged, as `rdet`'s are) and the
+/// crafting time in seconds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Craft {
+    pub ingredients: Vec<Part>,
+    pub products: Vec<Part>,
+    pub seconds: f64,
 }
 
 /// A moving entity (`mv`): `[unit, proto, x, y, orientation?]`.
@@ -705,6 +738,11 @@ pub enum ServerMsg {
         progress: u32,
         entries: Vec<QueueEntry>,
     },
+    /// `rs`: the technology being researched (`cur`, None for `""`) and its progress in thousandths (`pr`).
+    Research {
+        current: Option<String>,
+        progress: u32,
+    },
     /// `guns`: the character's guns and their ammo (a vehicle's, when it sits in one).
     Guns(Guns),
     /// `gui`: the open machine screen, or its closing (see [`GuiState`]).
@@ -914,6 +952,10 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "cq" => ServerMsg::CraftQueue {
                 progress: v.get("pr").and_then(Value::as_u64).unwrap_or(0) as u32,
                 entries: queue_entries(&v),
+            },
+            "rs" => ServerMsg::Research {
+                current: v.get("cur").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_owned),
+                progress: v.get("pr").and_then(Value::as_u64).unwrap_or(0) as u32,
             },
             "guns" => guns(&v),
             "gui" => ServerMsg::Gui(Box::new(gui(&v))),
@@ -1171,15 +1213,92 @@ fn gui(v: &Value) -> GuiState {
         }
         None => Vec::new(),
     };
+    let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let num = |k: &str| v.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    // A productivity bonus is sent only when above zero; its progress is 0 when not sent.
+    let bonus = num("pb").filter(|pb| *pb > 0).map(|pb| (pb, num("bp").unwrap_or(0)));
     GuiState {
         unit: v.get("u").and_then(Value::as_u64).unwrap_or(0),
         proto: v.get("p").and_then(Value::as_u64).unwrap_or(0) as u32,
         kind: v.get("kind").and_then(Value::as_str).unwrap_or_default().to_owned(),
         status: v.get("status").and_then(Value::as_str).map(str::to_owned),
         slots,
-        bar: v.get("bar").and_then(Value::as_u64).and_then(|b| u32::try_from(b).ok()),
+        bar: num("bar"),
         closed: v.get("closed").and_then(Value::as_bool).unwrap_or(false),
+        recipe: text("recipe"),
+        fixed: num("fixed").is_some_and(|f| f != 0),
+        craft: v.get("rd").and_then(machine_craft),
+        previous: text("rp"),
+        progress: num("pr").or(num("mp")),
+        rate: num("ps"),
+        bonus,
+        burning: num("bn"),
+        target: text("mt"),
+        yield_rate: num("mr"),
+        fluids: array(v, "fb")
+            .iter()
+            .filter_map(|b| {
+                let a = b.as_array()?;
+                Some((a.first()?.as_str()?.to_string(), u32::try_from(a.get(1)?.as_u64()?).ok()?))
+            })
+            .collect(),
+        packs: array(v, "ld")
+            .iter()
+            .filter_map(|row| {
+                let a = row.as_array()?;
+                Some((u32::try_from(a.first()?.as_u64()?).ok()?, u32::try_from(a.get(1)?.as_u64()?).ok()?))
+            })
+            .collect(),
+        recipes: machine_recipes(v),
+        lab: list(v, "li").map(|l| l.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
     }
+}
+
+/// A list field as its entries: an empty object (`{}`) is an empty list, and a field that is no list is None.
+fn list<'a>(v: &'a Value, key: &str) -> Option<&'a [Value]> {
+    match v.get(key)? {
+        Value::Array(a) => Some(a.as_slice()),
+        Value::Object(o) if o.is_empty() => Some(&[]),
+        _ => None,
+    }
+}
+
+/// `rd`: a machine's recipe, `{i, o, e}` (ingredients, products, seconds). None when `e` is missing or a part is
+/// malformed; a missing `i` or `o` is none of them.
+fn machine_craft(rd: &Value) -> Option<Craft> {
+    let part_list = |k: &str| rd.get(k).map_or(Some(Vec::new()), parts);
+    Some(Craft { ingredients: part_list("i")?, products: part_list("o")?, seconds: rd.get("e")?.as_f64()? })
+}
+
+/// `rl` with `rg`: the names of the recipes a machine can make, and each one's `rg` entry `[group, group order,
+/// subgroup order + " " + subgroup, order]`. Both must come and be as long as each other; a malformed entry or
+/// unequal lists give None. The subgroup's entry is kept whole, in `subgroup` and `subgroup_order` alike.
+fn machine_recipes(v: &Value) -> Option<Vec<Recipe>> {
+    let names = list(v, "rl")?;
+    let groups = list(v, "rg")?;
+    if names.len() != groups.len() {
+        return None;
+    }
+    names
+        .iter()
+        .zip(groups)
+        .map(|(name, group)| {
+            let g = group.as_array()?;
+            let text = |i: usize| Some(g.get(i)?.as_str()?.to_string());
+            let subgroup = text(2)?;
+            Some(Recipe {
+                name: name.as_str()?.to_string(),
+                energy: 0.0,
+                group: text(0)?,
+                group_order: text(1)?,
+                subgroup_order: subgroup.clone(),
+                subgroup,
+                order: text(3)?,
+                ingredients: Vec::new(),
+                products: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 /// The repair tool rows of `iuse`: `[item, "h", speed, durability]`, as the item names. Other rows are left out.
@@ -1839,23 +1958,66 @@ mod tests {
         let ServerMsg::Gui(gui) = parse_line(r#"{"t":"gui","u":5,"closed":true}"#).unwrap().msg else {
             panic!("not gui")
         };
-        assert_eq!(
-            *gui,
-            GuiState {
-                unit: 5,
-                proto: 0,
-                kind: String::new(),
-                status: None,
-                slots: Vec::new(),
-                bar: None,
-                closed: true,
-            }
-        );
+        assert_eq!(*gui, GuiState { unit: 5, closed: true, ..Default::default() });
         let ServerMsg::Gui(gui) = parse_line(r#"{"t":"gui","u":6,"slots":[],"bar":70000000000}"#).unwrap().msg else {
             panic!("not gui")
         };
         assert!(gui.slots.is_empty());
         assert_eq!(gui.bar, None, "a limit too big for a u32 is none");
+    }
+
+    #[test]
+    fn gui_reads_a_crafter_s_recipe_window_fields() {
+        let line = r#"{"t":"gui","u":3,"p":7,"kind":"crafter","status":"working","recipe":"gear","fixed":1,
+            "rd":{"i":[["item","iron-plate",2]],"o":[["item","iron-gear-wheel",1]],"e":0.5},
+            "pr":250,"ps":1500,"pb":100,"bp":40,"bn":700,"fb":[["water",20,100,15]],
+            "rl":["gear","pipe"],"rg":[["intermediate-products","a","a iron","a"],["intermediate-products","a","a iron","b"]]}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.recipe.as_deref(), Some("gear"));
+        assert!(gui.fixed);
+        let craft = gui.craft.expect("rd is read");
+        assert_eq!(craft.seconds, 0.5);
+        assert_eq!(craft.ingredients[0].name, "iron-plate");
+        assert_eq!(craft.products[0].name, "iron-gear-wheel");
+        assert_eq!(
+            (gui.progress, gui.rate, gui.bonus, gui.burning),
+            (Some(250), Some(1500), Some((100, 40)), Some(700))
+        );
+        assert_eq!(gui.fluids, [("water".to_string(), 20)]);
+        let recipes = gui.recipes.expect("rl with rg");
+        assert_eq!(recipes.len(), 2);
+        assert_eq!(recipes[1].name, "pipe");
+        assert_eq!(recipes[1].order, "b");
+        assert_eq!(recipes[1].subgroup, "a iron", "the subgroup entry is kept whole");
+        assert_eq!(recipes[1].subgroup_order, "a iron");
+    }
+
+    #[test]
+    fn gui_reads_a_lab_a_drill_and_unequal_recipe_lists() {
+        let lab = r#"{"t":"gui","u":4,"kind":"lab","li":["automation-science-pack"],"ld":[[1,500]],"rl":{},"rg":{}}"#;
+        let ServerMsg::Gui(gui) = parse_line(lab).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.lab, Some(vec!["automation-science-pack".to_string()]));
+        assert_eq!(gui.packs, [(1, 500)]);
+        assert_eq!(gui.recipes, Some(Vec::new()), "an empty list may come as {{}}");
+        let drill = r#"{"t":"gui","u":5,"kind":"other","mp":300,"mt":"iron-ore","mr":0,"rl":["a"],"rg":[]}"#;
+        let ServerMsg::Gui(gui) = parse_line(drill).unwrap().msg else { panic!("not gui") };
+        assert_eq!((gui.progress, gui.target.as_deref(), gui.yield_rate), (Some(300), Some("iron-ore"), Some(0)));
+        assert_eq!(gui.recipes, None, "unequal lists: no recipes");
+        assert_eq!(gui.packs, [], "no ld: none");
+    }
+
+    #[test]
+    fn rs_gives_the_research_and_an_empty_name_is_none() {
+        let ServerMsg::Research { current, progress } =
+            parse_line(r#"{"t":"rs","cur":"automation-2","pr":420}"#).unwrap().msg
+        else {
+            panic!("not rs")
+        };
+        assert_eq!((current.as_deref(), progress), (Some("automation-2"), 420));
+        let ServerMsg::Research { current, .. } = parse_line(r#"{"t":"rs","cur":"","pr":0}"#).unwrap().msg else {
+            panic!("not rs")
+        };
+        assert_eq!(current, None);
     }
 
     #[test]

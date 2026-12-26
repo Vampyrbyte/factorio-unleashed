@@ -285,15 +285,28 @@ pub enum Command {
         i: u32,
         n: u32,
     },
+    /// Set the open machine's recipe (`set_recipe`), or clear it with None (sent as `""`). `unit` is the screen's.
+    SetRecipe {
+        unit: u64,
+        recipe: Option<String>,
+    },
 }
 
-/// An inventory the window shows: a character's main inventory or trash slots, or the open chest's slots.
+/// An inventory the window shows: a character's main inventory or trash slots, or an open screen's slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Main,
     Trash,
     /// The open machine screen's chest (`gui`'s `chest` role).
     Chest,
+    /// A machine's ingredient slots (`input`), its product slots (`output`), its fuel (`fuel`), its burnt results
+    /// (`burnt`) and its module slots (`modules`). These are for the wire only: the client's slot lists treat
+    /// them as empty (see the machine window's joined list).
+    Input,
+    Output,
+    Fuel,
+    Burnt,
+    Modules,
 }
 
 impl Role {
@@ -303,6 +316,11 @@ impl Role {
             Role::Main => "main",
             Role::Trash => "trash",
             Role::Chest => "chest",
+            Role::Input => "input",
+            Role::Output => "output",
+            Role::Fuel => "fuel",
+            Role::Burnt => "burnt",
+            Role::Modules => "modules",
         }
     }
 }
@@ -556,7 +574,8 @@ impl Session {
             | Command::SetBar { .. }
             | Command::InventoryFilter { .. }
             | Command::Craft { .. }
-            | Command::CancelCraft { .. }) => command_json(&c),
+            | Command::CancelCraft { .. }
+            | Command::SetRecipe { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -829,6 +848,9 @@ fn command_json(c: &Command) -> Vec<Value> {
         Command::InventoryFilter { slot, item } => json!({"t": "inv_filter", "i": slot, "item": item}),
         Command::Craft { recipe, n } => json!({"t": "craft", "recipe": recipe, "n": n}),
         Command::CancelCraft { i, n } => json!({"t": "cancel_craft", "i": i, "n": n}),
+        Command::SetRecipe { unit, recipe } => {
+            json!({"t": "set_recipe", "u": unit, "recipe": recipe.clone().unwrap_or_default()})
+        }
         _ => return Vec::new(),
     };
     vec![m]
@@ -1255,6 +1277,20 @@ mod tests {
         );
         assert_eq!(command_json(&Command::CloseScreen), [json!({"t": "close"})]);
         assert_eq!(command_json(&Command::SetBar { unit: 7, n: 16 }), [json!({"t": "set_bar", "u": 7, "n": 16})]);
+    }
+
+    #[test]
+    fn set_recipe_sends_the_recipe_or_an_empty_string_for_none() {
+        let set = Command::SetRecipe { unit: 9, recipe: Some("gear".into()) };
+        assert_eq!(command_json(&set), [json!({"t": "set_recipe", "u": 9, "recipe": "gear"})]);
+        let clear = Command::SetRecipe { unit: 9, recipe: None };
+        assert_eq!(command_json(&clear), [json!({"t": "set_recipe", "u": 9, "recipe": ""})]);
+    }
+
+    #[test]
+    fn the_machine_roles_have_their_protocol_names() {
+        let names = [Role::Input, Role::Output, Role::Fuel, Role::Burnt, Role::Modules].map(Role::name);
+        assert_eq!(names, ["input", "output", "fuel", "burnt", "modules"]);
     }
 
     #[test]

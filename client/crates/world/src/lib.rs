@@ -341,6 +341,8 @@ pub struct World {
     pub craft_queue: Vec<QueueEntry>,
     /// The progress of the queue's first entry, in thousandths (`cq`'s `pr`).
     pub craft_progress: u32,
+    /// The technology being researched and its progress in thousandths (`rs`); None when none is.
+    pub research: Option<(String, u32)>,
 }
 
 /// A recipe list being collected from its parts: how many parts it has, the last part that came, and the recipes so far.
@@ -405,6 +407,7 @@ impl Default for World {
             craftable: HashMap::new(),
             craft_queue: Vec::new(),
             craft_progress: 0,
+            research: None,
         }
     }
 }
@@ -435,6 +438,7 @@ impl World {
                 self.craftable.clear();
                 self.craft_queue.clear();
                 self.craft_progress = 0;
+                self.research = None;
                 self.clear_world();
                 // A welcome with a character brings it back. One without (`u` 0) keeps a `dead` we had, with its tick
                 // reset: a new session's ticks may be lower than the old one's.
@@ -602,7 +606,21 @@ impl World {
                     self.screen = None;
                 }
             }
-            ServerMsg::Gui(gui) => self.screen = Some((**gui).clone()),
+            ServerMsg::Gui(gui) => {
+                let mut next = (**gui).clone();
+                // The recipe list and a lab's packs come only now and then: the same unit's last ones stay until then.
+                if let Some(old) = self.screen.as_ref().filter(|s| s.unit == gui.unit) {
+                    next.recipes = next.recipes.or_else(|| old.recipes.clone());
+                    next.lab = next.lab.or_else(|| old.lab.clone());
+                }
+                if let Some(list) = next.recipes.as_mut() {
+                    sort_recipes(list);
+                }
+                self.screen = Some(next);
+            }
+            ServerMsg::Research { current, progress } => {
+                self.research = current.as_ref().map(|name| (name.clone(), *progress));
+            }
             ServerMsg::RecipeDetails { part, parts, recipes } => self.recipe_part(*part, *parts, recipes),
             ServerMsg::Craftable(list) => self.craftable = list.iter().cloned().collect(),
             ServerMsg::CraftQueue { progress, entries } => {
@@ -682,7 +700,7 @@ impl World {
         round.last = part;
         round.list.extend(recipes.iter().cloned());
         if part == parts {
-            round.list.sort_by(|a, b| order_key(a).cmp(&order_key(b)));
+            sort_recipes(&mut round.list);
             self.recipes = round.list;
             self.recipes_rev += 1;
         } else {
@@ -896,6 +914,12 @@ impl World {
 /// The sort key of a recipe: its group's order and name, its subgroup's, then its own order and name.
 fn order_key(r: &Recipe) -> [&str; 6] {
     [&r.group_order, &r.group, &r.subgroup_order, &r.subgroup, &r.order, &r.name]
+}
+
+/// Sorts recipes by group, subgroup and order, then name (byte order): the order the crafting panel and the
+/// recipe chooser show them in.
+pub fn sort_recipes(list: &mut [Recipe]) {
+    list.sort_by(|a, b| order_key(a).cmp(&order_key(b)));
 }
 
 #[cfg(test)]
@@ -1576,6 +1600,42 @@ mod tests {
         w.apply(open.tick, &open.msg);
         w.apply(None, &welcome_message());
         assert!(w.screen.is_none(), "a new session clears it");
+    }
+
+    #[test]
+    fn a_screen_keeps_the_last_recipes_and_packs_of_its_unit_until_new_ones_come() {
+        let mut w = World::default();
+        let list = unleashed_protocol::parse_line(
+            r#"{"t":"gui","u":5,"kind":"crafter","rl":["b","a"],"rg":[["g","1","s","1"],["g","1","s","1"]]}"#,
+        )
+        .unwrap();
+        w.apply(list.tick, &list.msg);
+        let sorted: Vec<&str> =
+            w.screen.as_ref().unwrap().recipes.as_ref().unwrap().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(sorted, ["a", "b"], "the list is sorted as rdet's is");
+        let plain = unleashed_protocol::parse_line(r#"{"t":"gui","u":5,"kind":"crafter","pr":10}"#).unwrap();
+        w.apply(plain.tick, &plain.msg);
+        assert_eq!(w.screen.as_ref().unwrap().recipes.as_ref().map(Vec::len), Some(2), "kept without rl");
+        let other = unleashed_protocol::parse_line(r#"{"t":"gui","u":6,"kind":"lab","li":["x"]}"#).unwrap();
+        w.apply(other.tick, &other.msg);
+        assert_eq!(w.screen.as_ref().unwrap().recipes, None, "another unit's list is not kept");
+        let lab = unleashed_protocol::parse_line(r#"{"t":"gui","u":6,"kind":"lab"}"#).unwrap();
+        w.apply(lab.tick, &lab.msg);
+        assert_eq!(w.screen.as_ref().unwrap().lab, Some(vec!["x".to_string()]), "kept without li");
+    }
+
+    #[test]
+    fn research_is_the_current_technology_and_its_progress_until_a_new_session() {
+        let mut w = World::default();
+        let rs = unleashed_protocol::parse_line(r#"{"t":"rs","cur":"automation-2","pr":420}"#).unwrap();
+        w.apply(rs.tick, &rs.msg);
+        assert_eq!(w.research, Some(("automation-2".to_string(), 420)));
+        let none = unleashed_protocol::parse_line(r#"{"t":"rs","cur":"","pr":0}"#).unwrap();
+        w.apply(none.tick, &none.msg);
+        assert_eq!(w.research, None);
+        w.apply(rs.tick, &rs.msg);
+        w.apply(None, &welcome_message());
+        assert_eq!(w.research, None, "a new session clears it");
     }
 
     #[test]

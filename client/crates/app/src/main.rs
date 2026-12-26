@@ -711,7 +711,7 @@ impl App {
         let count = self.game.as_ref().map_or(0, |game| match role {
             Role::Main => game.world.main_slots.len(),
             Role::Trash => game.world.trash_slots.len(),
-            Role::Chest => 0,
+            Role::Chest | Role::Input | Role::Output | Role::Fuel | Role::Burnt | Role::Modules => 0,
         });
         let Some(layout) = self.window_layout() else { return };
         if slot as usize > count {
@@ -1770,7 +1770,9 @@ impl App {
                         Role::Main => &game.world.main_slots,
                         Role::Trash => &game.world.trash_slots,
                         // A chest's tooltip comes with its window.
-                        Role::Chest => return None,
+                        Role::Chest | Role::Input | Role::Output | Role::Fuel | Role::Burnt | Role::Modules => {
+                            return None;
+                        }
                     };
                     let (name, _) = slots.get(slot as usize - 1)?.as_ref()?;
                     Some(tooltip::Target {
