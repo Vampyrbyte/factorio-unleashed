@@ -320,7 +320,8 @@ pub struct HomePlan {
 /// What closing the chest window does with the hand, given the click waiting for the bridge (`waiting`, whose `after`
 /// is the hand the click leaves). A chest stack goes to its home slot (`home_slot`), with a `move` of its own count,
 /// and the hand holds it there once the slots show it; without a home it empties. A waiting click that needs the slots
-/// keeps waiting for them, with the hand it leaves; one that didn't touch the character's slots gives its hand at once.
+/// keeps waiting for them, with the hand it leaves; one that didn't touch the character's slots, or whose slots have come
+/// already, gives its hand at once.
 pub fn chest_home(
     waiting: Option<&Pending>,
     hand: &Hand,
@@ -349,7 +350,7 @@ pub fn chest_home(
         return HomePlan { send: Some(send), hand: gone, pending: Some(Pending::new(landed, now, true, None)) };
     }
     match waiting {
-        Some(p) if p.need_slots => HomePlan {
+        Some(p) if p.need_slots && !p.slots_came => HomePlan {
             send: None,
             hand: hand.clone(),
             pending: Some(Pending::new(p.after.clone(), p.since, true, None)),
@@ -1080,6 +1081,12 @@ mod tests {
         let waiting = Pending::new(after.clone(), t0, false, Some(vec![None]));
         let plan = chest_home(Some(&waiting), &hand, &main, &[], 7, t0);
         assert!(plan.send.is_none() && plan.hand == after && plan.pending.is_none());
+        // The slots came before the close, the chest's list didn't: nothing more comes, so the hand is the click's.
+        let mut waiting = Pending::new(Hand::default(), t0, true, Some(vec![None]));
+        waiting.slots_came = true;
+        let plan = chest_home(Some(&waiting), &hand, &main, &[], 7, t0);
+        assert!(plan.send.is_none() && plan.pending.is_none());
+        assert_eq!(plan.hand, Hand::default());
     }
 
     #[test]
