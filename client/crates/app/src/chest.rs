@@ -22,8 +22,6 @@ use crate::ui::{ICON, Ui, WHITE};
 const TOP: f64 = 36.0;
 /// The line of a panel's title (the "Character" label, the status) has its middle this far below the panel's top.
 const LINE: f64 = 18.0;
-/// The character's panel has this many rows (the game's nine), however few slots the character has.
-const CHARACTER_ROWS: u32 = 9;
 /// The chest's slots start this far below the right panel's top, under the preview.
 const SLOTS_TOP: f64 = 196.0;
 /// The space below the taller of a panel's two contents.
@@ -98,7 +96,7 @@ impl Layout {
     pub fn new(window: (u32, u32), scale: f64, character: u32, chest: u32, limit: bool, bar_height: f64) -> Self {
         // A panel is as tall as its taller content: the character's rows, or the preview and the chest's slots.
         let cells = chest + u32::from(limit);
-        let left = TOP + SLOT * f64::from(character.div_ceil(COLUMNS).max(CHARACTER_ROWS));
+        let left = TOP + SLOT * f64::from(character.div_ceil(COLUMNS));
         let right = SLOTS_TOP + SLOT * f64::from(cells.div_ceil(COLUMNS));
         let panel_h = left.max(right) + BELOW;
         let w = 2.0 * EDGE + 2.0 * PANEL_W + GAP;
@@ -250,7 +248,7 @@ pub struct Square {
 }
 
 /// The floor under the preview `rect` (window pixels): squares of 32 pixels, one's middle at the preview's middle, the
-/// middle one dark and the others alternating. Dark goes from grey 33 at the preview's top to 76 at its bottom, by the
+/// middle one light and the others alternating. Dark goes from grey 33 at the preview's top to 76 at its bottom, by the
 /// square's middle; light is 12 more. Each square is cut to the preview.
 pub fn floor(rect: [f64; 4]) -> Vec<Square> {
     let (mx, my) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
@@ -261,7 +259,7 @@ pub fn floor(rect: [f64; 4]) -> Vec<Square> {
             let Some(part) = clip([cx - SQUARE / 2.0, cy - SQUARE / 2.0, SQUARE, SQUARE], rect) else { continue };
             let t = ((cy - rect[1]) / rect[3]).clamp(0.0, 1.0);
             let dark = DARK_TOP + (DARK_BOTTOM - DARK_TOP) * t;
-            let grey = if (i + j).rem_euclid(2) == 0 { dark } else { dark + LIGHT_MORE };
+            let grey = if (i + j).rem_euclid(2) == 0 { dark + LIGHT_MORE } else { dark };
             squares.push(Square { rect: part, grey });
         }
     }
@@ -497,21 +495,32 @@ mod tests {
         (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)
     }
 
-    /// The window of 80 character slots and 32 chest slots without a limit, at scale 1 and room to spare.
+    /// The window of 90 character slots (the measured character's) and 32 chest slots without a limit, at scale 1 and
+    /// room to spare.
     fn iron() -> Layout {
-        Layout::new((1856, 1016), 1.0, 80, 32, false, 0.0)
+        Layout::new((1856, 1016), 1.0, 90, 32, false, 0.0)
     }
 
     #[test]
-    fn the_panels_are_408_high_with_the_character_nine_rows() {
+    fn the_panels_are_408_high_with_the_measured_character() {
         let l = iron();
         assert_eq!(l.window()[2..], [884.0, 460.0], "two panels, the edges and the gap; the title line and the edge");
-        assert_eq!(rel(&l, l.panel(0)), [12.0, 40.0, 424.0, 408.0]);
+        assert_eq!(rel(&l, l.panel(0)), [12.0, 40.0, 424.0, 408.0], "nine rows of character slots: 36 + 360 + 12");
         assert_eq!(rel(&l, l.panel(1)), [448.0, 40.0, 424.0, 408.0]);
         // Steel: 48 slots and the limit button are five rows, and the panel is the same height.
-        let steel = Layout::new((1856, 1016), 1.0, 80, 48, true, 0.0);
+        let steel = Layout::new((1856, 1016), 1.0, 90, 48, true, 0.0);
         assert_eq!(steel.panel(1)[3], 408.0);
         assert_eq!(rel(&steel, steel.limit_button().unwrap()), [780.0, 396.0, 40.0, 40.0]);
+        // 90 character slots and 48 chest slots without the limit: both sides are 396 high, so the panel is 408.
+        let big = Layout::new((1856, 1016), 1.0, 90, 48, false, 0.0);
+        assert_eq!(big.panel(0)[3], 408.0);
+    }
+
+    #[test]
+    fn with_80_character_slots_the_panel_is_368_high() {
+        let l = Layout::new((1856, 1016), 1.0, 80, 32, false, 0.0);
+        assert_eq!(l.panel(0)[3], 368.0, "eight rows of character slots: 36 + 320 + 12, the chest's side the same");
+        assert_eq!(l.window()[3], 40.0 + 368.0 + 12.0);
     }
 
     #[test]
@@ -575,10 +584,11 @@ mod tests {
         let area: f64 = squares.iter().map(|s| s.rect[2] * s.rect[3]).sum();
         assert!((area - 400.0 * 152.0).abs() < 1e-6, "the squares tile the preview exactly, cut to it");
         assert!(squares.iter().all(|s| s.rect[0] >= 460.0 && s.rect[0] + s.rect[2] <= 860.0));
-        // The middle square is dark at the preview's middle (grey 33 to 76, half way: 54.5); the one to its right is light.
+        // The middle square is light at the preview's middle (dark 33 to 76, half way: 54.5, and 12 more); the one to
+        // its right is dark.
         let at = |x: f64, y: f64| squares.iter().find(|s| inside(s.rect, (x, y))).unwrap().grey;
-        assert!((at(660.0, 152.0) - 54.5).abs() < 1e-9, "the middle square");
-        assert!((at(692.0, 152.0) - 66.5).abs() < 1e-9, "its neighbour is 12 lighter");
+        assert!((at(660.0, 152.0) - 66.5).abs() < 1e-9, "the middle square is light");
+        assert!((at(692.0, 152.0) - 54.5).abs() < 1e-9, "its neighbour is dark");
         assert!(at(470.0, 80.0) < at(470.0, 220.0), "dark is darker at the top than at the bottom");
     }
 
