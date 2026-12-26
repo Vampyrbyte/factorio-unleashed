@@ -12,7 +12,8 @@
 //! `{"recipe": NAME}` (the mouse over that recipe's cell in the crafting panel, its group's tab open and its row in
 //! view), `{"craft_tab": GROUP}` (the mouse over that group's tab, while the window is open) and `{"queue": N}` (the
 //! mouse over entry N, from 1, of the crafting queue),
-//! `{"shot": "NAME.png"}` and `{"exit": true}`.
+//! `{"type": TEXT}` (the text typed one character at a time into the open search field, as a player's keys would),
+//! `{"key": "escape"}` (Escape, as a player's key would be), `{"shot": "NAME.png"}` and `{"exit": true}`.
 //!
 //! `shot` writes the frame drawn next, as `NAME.png` in the script's folder. NAME is a plain file name ending
 //! in `.png` (no folders), or the script is refused when it is read. The file is written in the background and
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use winit::event::MouseButton;
+use winit::keyboard::KeyCode;
 
 use crate::keybinds::Control;
 
@@ -72,6 +74,12 @@ pub enum Step {
     MouseDown(MouseButton, Option<ClickKey>),
     /// Lets a mouse button go. Handed out for a `Click`, on the frame after its `MouseDown`.
     MouseUp(MouseButton),
+    /// Types this text into the open search field, one character at a time. Logs an error, and types nothing, while
+    /// the keyboard isn't in the field.
+    Type(String),
+    /// Presses Escape, as a player's key would: it goes to the search field while the keyboard is in it, else to
+    /// the window. Only Escape is read from a script.
+    Key(KeyCode),
     /// Writes the frame drawn next to the script, as this plain `.png` file name.
     Shot(String),
     /// Ends the client.
@@ -94,6 +102,8 @@ impl fmt::Display for Step {
             Step::Recipe(name) => write!(f, "recipe {name}"),
             Step::CraftTab(group) => write!(f, "craft_tab {group}"),
             Step::Queue(slot) => write!(f, "queue {slot}"),
+            Step::Type(text) => write!(f, "type {text:?}"),
+            Step::Key(_) => write!(f, "key escape"),
             Step::Click(b, key) => write!(f, "click {}{}", button_name(*b), key_suffix(*key)),
             Step::MouseDown(b, key) => write!(f, "press {} mouse button{}", button_name(*b), key_suffix(*key)),
             Step::MouseUp(b) => write!(f, "release {} mouse button", button_name(*b)),
@@ -275,6 +285,13 @@ fn parse_step(v: &Value) -> Result<Step> {
         "recipe" => Step::Recipe(name_of(value, "recipe")?),
         "craft_tab" => Step::CraftTab(name_of(value, "craft_tab")?),
         "queue" => Step::Queue(window_slot(value, "queue")?),
+        "type" => Step::Type(value.as_str().context("type needs the text to type")?.to_string()),
+        "key" => {
+            if value.as_str() != Some("escape") {
+                bail!("key needs escape, not {value}");
+            }
+            Step::Key(KeyCode::Escape)
+        }
         "shot" => Step::Shot(png_name(value)?),
         "exit" => {
             if value.as_bool() != Some(true) {
@@ -518,6 +535,16 @@ mod tests {
         assert_eq!(script.due(Instant::now()), vec![Step::Shift(false)]);
         assert!(script.done());
         assert!(script.due(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn a_type_step_is_text_and_a_key_step_is_escape_only() {
+        let script = Script::parse(r#"{"steps": [{"type": "gear"}, {"key": "escape"}]}"#).unwrap();
+        assert_eq!(script.steps, vec![Step::Type("gear".into()), Step::Key(KeyCode::Escape)]);
+        assert_eq!(Step::Type("gear".into()).to_string(), "type \"gear\"");
+        assert_eq!(Step::Key(KeyCode::Escape).to_string(), "key escape");
+        assert!(Script::parse(r#"{"steps": [{"key": "enter"}]}"#).is_err(), "only escape");
+        assert!(Script::parse(r#"{"steps": [{"type": 5}]}"#).is_err(), "text needs a string");
     }
 
     #[test]

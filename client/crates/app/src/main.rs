@@ -385,6 +385,8 @@ struct App {
     hand_item: quickbar::HandItem,
     /// The info box of what the mouse is over, drawn over everything.
     tooltip: tooltip::Tooltip,
+    /// The thing last logged as hovered (`tip:` lines in the log), for a script's checks.
+    tip_logged: Option<tooltip::Subject>,
     /// The file names the `shot` steps asked for since the last frame: the frame drawn next is written under each.
     script_shot: Vec<String>,
     /// The folder of the script, where `shot` files go.
@@ -427,6 +429,7 @@ impl App {
             craft_queue: craft_queue::Queue::default(),
             hand_item: quickbar::HandItem::default(),
             tooltip: tooltip::Tooltip::default(),
+            tip_logged: None,
             script_shot: Vec::new(),
             script_dir,
             script_writes: Vec::new(),
@@ -650,6 +653,8 @@ impl App {
             Step::Recipe(name) => self.script_recipe(&name),
             Step::CraftTab(group) => self.script_craft_tab(&group),
             Step::Queue(slot) => self.script_queue(slot),
+            Step::Type(text) => self.script_type(&text),
+            Step::Key(code) => self.script_key(code),
             Step::MouseDown(b, key) => {
                 self.script_click_key = key;
                 self.set_script_modifiers();
@@ -740,6 +745,38 @@ impl App {
         self.script_mouse = None;
         self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
         self.cursor_inside = true;
+    }
+
+    /// Types `text` into the search field, one character at a time, as the keyboard would. Logs an error, and types
+    /// nothing, unless the keyboard is in the field.
+    fn script_type(&mut self, text: &str) {
+        if !self.window_covers() || !self.inventory.search_typing() {
+            log::info!("script: error: nothing is typing, so {text:?} isn't typed");
+            return;
+        }
+        for c in text.chars() {
+            let mut buf = [0u8; 4];
+            self.typed(None, Some(c.encode_utf8(&mut buf)));
+        }
+    }
+
+    /// Presses `code` (Escape) as a player's key would: the search field takes it while the keyboard is in it, else
+    /// the key goes to the window and its keybinds as a real press and release do.
+    fn script_key(&mut self, code: KeyCode) {
+        if !self.typed(Some(code), None) {
+            self.input(Input::Key(code), true);
+            self.input(Input::Key(code), false);
+        }
+    }
+
+    /// Logs a `tip:` line when the hovered thing changes: its kind and its name in the data, or `none`. A change of
+    /// counts alone isn't logged.
+    fn log_tip(&mut self, subject: Option<tooltip::Subject>) {
+        if subject == self.tip_logged {
+            return;
+        }
+        log::info!("tip: {}", tip_name(subject.as_ref()));
+        self.tip_logged = subject;
     }
 
     /// Puts the script's mouse over slot `slot` (1 to 10) of the quickbar's top row, at the slot's centre, as a
@@ -1079,6 +1116,7 @@ impl App {
         // The held actions wait while the last cursor point is on the bar, also after the mouse has left the window.
         let held_over_ui = self.interface_point();
         let tip_target = self.tooltip_target();
+        self.log_tip(tip_target.as_ref().map(|target| target.subject.clone()));
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
         // Wait for an image first, then gather the newest state: less latency than the other
         // way round (the wait is up to a frame).
@@ -1656,25 +1694,27 @@ impl App {
         self.inventory.search_set_text(text);
     }
 
-    /// The search field's share of a key press: while the keyboard is in the field, the press goes there (true), so
-    /// that no control acts. F11, F10 and Ctrl + Q keep working, and the focus-search key does nothing. Escape closes
-    /// the search, Backspace takes the last character off, and the other keys add their characters (the control
-    /// characters aren't added), up to the most a search takes.
-    fn typed(&mut self, code: KeyCode, text: Option<&str>) -> bool {
+    /// The search field's share of a key press (`code`, or none for a script's typed text): while the keyboard is in
+    /// the field, the press goes there (true), so that no control acts. F11, F10 and Ctrl + Q keep working, and the
+    /// focus-search key does nothing. Escape closes the search, Backspace takes the last character off, and the other
+    /// presses add their `text` (the control characters aren't added), up to the most a search takes.
+    fn typed(&mut self, code: Option<KeyCode>, text: Option<&str>) -> bool {
         if !self.window_covers() || !self.inventory.search_typing() {
             return false;
         }
-        match code {
-            KeyCode::F11 | KeyCode::F10 => return false,
-            KeyCode::KeyQ if self.modifiers.control_key() => return false,
-            _ => {}
+        if let Some(code) = code {
+            match code {
+                KeyCode::F11 | KeyCode::F10 => return false,
+                KeyCode::KeyQ if self.modifiers.control_key() => return false,
+                _ => {}
+            }
+            if self.keybinds.pressed(Control::FocusSearch, Input::Key(code), self.mods()) {
+                return true;
+            }
         }
-        if self.keybinds.pressed(Control::FocusSearch, Input::Key(code), self.mods()) {
-            return true;
-        }
         match code {
-            KeyCode::Escape => self.inventory.search_close(),
-            KeyCode::Backspace => {
+            Some(KeyCode::Escape) => self.inventory.search_close(),
+            Some(KeyCode::Backspace) => {
                 let mut next = self.inventory.search_text().to_string();
                 next.pop();
                 self.set_search_text(next);
@@ -1990,7 +2030,7 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     // A press (a repeat too) goes to the search field first, while the keyboard is in it.
-                    let typed = event.state == ElementState::Pressed && self.typed(code, event.text.as_deref());
+                    let typed = event.state == ElementState::Pressed && self.typed(Some(code), event.text.as_deref());
                     if !typed && !event.repeat {
                         self.key(code, event.state == ElementState::Pressed, event_loop);
                     }
@@ -2055,6 +2095,16 @@ impl ApplicationHandler for App {
 /// None when neither changed.
 /// Whether the character window can be seen in `game`: the character plays and lives, the interface's styles are read,
 /// and the run is not --spectate or offscreen.
+/// What a `tip:` line names: the kind and the name in the data (`item iron-plate`), or `none`.
+fn tip_name(subject: Option<&tooltip::Subject>) -> String {
+    match subject {
+        Some(tooltip::Subject::Item(name)) => format!("item {name}"),
+        Some(tooltip::Subject::Recipe(name)) => format!("recipe {name}"),
+        Some(tooltip::Subject::Group(name)) => format!("group {name}"),
+        None => "none".to_string(),
+    }
+}
+
 /// The search text with what was typed added: its characters that aren't control characters, up to the most a
 /// search takes (`crafting::SEARCH_MAX`). What is already there is kept.
 fn with_typed(text: &str, typed: &str) -> String {
@@ -2420,6 +2470,14 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tip_line_names_the_kind_and_the_data_name_or_none() {
+        assert_eq!(tip_name(Some(&tooltip::Subject::Item("iron-plate".into()))), "item iron-plate");
+        assert_eq!(tip_name(Some(&tooltip::Subject::Recipe("transport-belt".into()))), "recipe transport-belt");
+        assert_eq!(tip_name(Some(&tooltip::Subject::Group("combat".into()))), "group combat");
+        assert_eq!(tip_name(None), "none");
+    }
 
     #[test]
     fn typed_text_is_added_without_control_characters_and_up_to_the_limit() {
