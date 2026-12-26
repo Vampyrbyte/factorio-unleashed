@@ -25,25 +25,26 @@ pub fn tab_rows(tabs: usize) -> usize {
     tabs.div_ceil(TABS_PER_ROW).max(1)
 }
 
-/// One group of the crafting panel: its name and its rows of recipes, in the order the game shows them. A subgroup
-/// starts a new row, and a row holds at most [`COLUMNS`] recipes.
+/// One group of the crafting panel: its name and its rows of recipes, in the order the game shows them. A row holds
+/// the indices of its recipes in the list the page was made from (the world's, sorted), so a page is kept while the
+/// list is. A subgroup starts a new row, and a row holds at most [`COLUMNS`] recipes.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Page<'a> {
-    pub group: &'a str,
-    pub rows: Vec<Vec<&'a Recipe>>,
+pub struct Page {
+    pub group: String,
+    pub rows: Vec<Vec<usize>>,
 }
 
 /// The pages of `recipes`, which come sorted by group, subgroup, order and name (as the world keeps them). A group
 /// is a page only when it has a recipe.
-pub fn pages(recipes: &[Recipe]) -> Vec<Page<'_>> {
+pub fn pages(recipes: &[Recipe]) -> Vec<Page> {
     let mut pages: Vec<Page> = Vec::new();
     let mut prev: Option<&Recipe> = None;
-    for recipe in recipes {
+    for (index, recipe) in recipes.iter().enumerate() {
         let new_group = prev.is_none_or(|p| p.group != recipe.group);
         let new_subgroup = new_group || prev.is_some_and(|p| p.subgroup != recipe.subgroup);
         prev = Some(recipe);
         if new_group {
-            pages.push(Page { group: &recipe.group, rows: Vec::new() });
+            pages.push(Page { group: recipe.group.clone(), rows: Vec::new() });
         }
         let Some(page) = pages.last_mut() else { continue };
         let full = page.rows.last().is_none_or(|row| row.len() >= COLUMNS);
@@ -51,10 +52,32 @@ pub fn pages(recipes: &[Recipe]) -> Vec<Page<'_>> {
             page.rows.push(Vec::new());
         }
         if let Some(row) = page.rows.last_mut() {
-            row.push(recipe);
+            row.push(index);
         }
     }
     pages
+}
+
+/// The pages of the recipe list, made again only when the list has changed (its `recipes_rev`).
+#[derive(Debug, Default)]
+pub struct PageCache {
+    rev: Option<u64>,
+    pages: Vec<Page>,
+}
+
+impl PageCache {
+    /// Makes the pages of `recipes` when `rev` is not the revision they were made from.
+    pub fn update(&mut self, recipes: &[Recipe], rev: u64) {
+        if self.rev != Some(rev) {
+            self.pages = pages(recipes);
+            self.rev = Some(rev);
+        }
+    }
+
+    /// The pages as last updated.
+    pub fn pages(&self) -> &[Page] {
+        &self.pages
+    }
 }
 
 /// What the mouse is over in the crafting panel: a group tab (its index among the pages), or a recipe cell: its row
@@ -92,9 +115,10 @@ impl Grid {
         GRID_TOP + TAB_H * (tab_rows(self.tabs) - 1) as f64
     }
 
-    /// Tabs in tab row `row`: up to six, sharing the width equally.
-    fn tabs_in_row(&self, row: usize) -> usize {
-        self.tabs.saturating_sub(row * TABS_PER_ROW).clamp(1, TABS_PER_ROW)
+    /// The width of a tab in interface pixels: the panel's width shared by the tabs of a row, which is up to six (so
+    /// with more tabs each is a sixth, in every row).
+    fn tab_width(&self) -> f64 {
+        self.width / self.tabs.clamp(1, TABS_PER_ROW) as f64
     }
 
     /// A rectangle given in interface pixels from the panel's top left, in window pixels.
@@ -107,10 +131,10 @@ impl Grid {
         (self.scale > 0.0).then(|| [(point.0 - self.origin[0]) / self.scale, (point.1 - self.origin[1]) / self.scale])
     }
 
-    /// Tab `n`'s rectangle in window pixels. The tabs go in rows of six from the top; each row's tabs share the width.
+    /// Tab `n`'s rectangle in window pixels. The tabs go in rows of six from the top, from the panel's left.
     pub fn tab(&self, n: usize) -> [f64; 4] {
         let row = n / TABS_PER_ROW;
-        let w = self.width / self.tabs_in_row(row) as f64;
+        let w = self.tab_width();
         self.at(w * (n % TABS_PER_ROW) as f64, TAB_H * row as f64, w, TAB_H)
     }
 
@@ -143,9 +167,8 @@ impl Grid {
         let tab_bottom = TAB_H * tab_rows(self.tabs) as f64;
         if y >= 0.0 && y < tab_bottom && x >= 0.0 && x < self.width {
             let row = (y / TAB_H) as usize;
-            let in_row = self.tabs_in_row(row);
-            let col = ((x / (self.width / in_row as f64)) as usize).min(in_row - 1);
-            let n = row * TABS_PER_ROW + col;
+            let col = (x / self.tab_width()) as usize;
+            let n = row * TABS_PER_ROW + col.min(TABS_PER_ROW - 1);
             return (n < self.tabs).then_some(Hit::Tab(n));
         }
         if inside(self.recess_local(), [x, y]) {
@@ -248,10 +271,10 @@ mod tests {
     }
 
     /// Names of a page's rows, as "a b|c" (row by row, `|` between rows).
-    fn rows_of(page: &Page) -> String {
+    fn rows_of(page: &Page, recipes: &[Recipe]) -> String {
         page.rows
             .iter()
-            .map(|row| row.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(" "))
+            .map(|row| row.iter().map(|&i| recipes[i].name.as_str()).collect::<Vec<_>>().join(" "))
             .collect::<Vec<_>>()
             .join("|")
     }
@@ -271,11 +294,12 @@ mod tests {
         let mut list: Vec<Recipe> = (1..=11).map(|i| recipe(&format!("a{i:02}"), "g", "s")).collect();
         list.push(recipe("b1", "g", "t"));
         list.push(recipe("c1", "h", "u"));
-        let pages = pages(&list);
-        assert_eq!(pages.iter().map(|p| p.group).collect::<Vec<_>>(), ["g", "h"]);
-        assert_eq!(rows_of(&pages[0]).split('|').map(|row| row.split(' ').count()).collect::<Vec<_>>(), [10, 1, 1]);
-        assert!(rows_of(&pages[0]).ends_with("|b1"), "a new subgroup goes on a new row");
-        assert_eq!(rows_of(&pages[1]), "c1");
+        let made = pages(&list);
+        assert_eq!(made.iter().map(|p| p.group.as_str()).collect::<Vec<_>>(), ["g", "h"]);
+        let first = rows_of(&made[0], &list);
+        assert_eq!(first.split('|').map(|row| row.split(' ').count()).collect::<Vec<_>>(), [10, 1, 1]);
+        assert!(first.ends_with("|b1"), "a new subgroup goes on a new row");
+        assert_eq!(rows_of(&made[1], &list), "c1");
     }
 
     #[test]
@@ -288,11 +312,13 @@ mod tests {
         // Four tabs: each a quarter of the 424 pixels (of 848 window pixels at scale 2).
         let grid = Grid::new(panel(), 2.0, 4, &[], 0);
         assert_eq!(grid.tab(1), [10.0 + 212.0, 20.0, 212.0, 144.0]);
-        // Eight tabs: six in the first row, two in the second, each half of the width.
+        // More than six tabs: each is a sixth in every row, so the second row's tabs don't stretch.
         let grid = Grid::new(panel(), 2.0, 8, &[], 0);
-        assert_eq!(grid.tab(0)[2], 848.0 / 6.0, "the first row: a sixth each");
-        assert_eq!(grid.tab(7), [10.0 + 424.0, 20.0 + 144.0, 424.0, 144.0], "the second row: half each");
-        assert_eq!(grid.hit((646.0, 236.0)), Some(Hit::Tab(7)), "the middle of the second row's right tab");
+        let sixth = 848.0 / 6.0;
+        assert_eq!(grid.tab(0), [10.0, 20.0, sixth, 144.0], "the first row: a sixth each");
+        assert_eq!(grid.tab(7), [10.0 + sixth, 20.0 + 144.0, sixth, 144.0], "the second row: a sixth too");
+        let centre = (10.0 + sixth * 1.5, 20.0 + 144.0 + 72.0);
+        assert_eq!(grid.hit(centre), Some(Hit::Tab(7)), "the middle of the second row's second tab");
     }
 
     #[test]
@@ -359,6 +385,20 @@ mod tests {
         assert_eq!(press_name(Left, Modifiers::None), "left");
         assert_eq!(press_name(Right, Modifiers::Shift), "shift+right");
         assert_eq!(press_name(Left, Modifiers::Ctrl), "ctrl+left");
+    }
+
+    #[test]
+    fn the_page_cache_is_made_again_only_when_the_revision_changes() {
+        let mut cache = PageCache::default();
+        let first = [recipe("a", "g", "s")];
+        cache.update(&first, 1);
+        assert_eq!(cache.pages().len(), 1);
+        // The same revision keeps the pages, whatever the list now is.
+        cache.update(&[recipe("a", "g", "s"), recipe("b", "h", "s")], 1);
+        assert_eq!(cache.pages().len(), 1, "same revision: not made again");
+        cache.update(&[recipe("a", "g", "s"), recipe("b", "h", "s")], 2);
+        assert_eq!(cache.pages().len(), 2);
+        assert_eq!(cache.pages()[1].rows, [vec![1]], "the indices of the list");
     }
 
     #[test]

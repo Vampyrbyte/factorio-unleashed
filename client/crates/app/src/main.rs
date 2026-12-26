@@ -8,6 +8,7 @@ mod belt_sim;
 mod belts;
 mod camera;
 mod control;
+mod craft_queue;
 mod crafting;
 mod death_screen;
 mod effects;
@@ -375,6 +376,8 @@ struct App {
     inventory: inventory::Window,
     /// The mouse buttons the window took on a press: their releases are its too, wherever the cursor is then.
     inventory_held: quickbar::Held<Input>,
+    /// The crafting queue at the bottom left, as it was last drawn.
+    craft_queue: craft_queue::Queue,
     /// The item in the hand beside the mouse, as it was last drawn.
     hand_item: quickbar::HandItem,
     /// The file names the `shot` steps asked for since the last frame: the frame drawn next is written under each.
@@ -415,6 +418,7 @@ impl App {
             bar_held: quickbar::Held::default(),
             inventory: inventory::Window::default(),
             inventory_held: quickbar::Held::default(),
+            craft_queue: craft_queue::Queue::default(),
             hand_item: quickbar::HandItem::default(),
             script_shot: Vec::new(),
             script_dir,
@@ -634,6 +638,7 @@ impl App {
             Step::Trash(slot) => self.script_window(Role::Trash, slot),
             Step::Recipe(name) => self.script_recipe(&name),
             Step::CraftTab(group) => self.script_craft_tab(&group),
+            Step::Queue(slot) => self.script_queue(slot),
             Step::MouseDown(b, key) => {
                 self.script_click_key = key;
                 self.set_script_modifiers();
@@ -682,18 +687,16 @@ impl App {
             return;
         }
         let Some(layout) = self.window_layout() else { return };
-        let Some(grid) = self.crafting_grid(&layout) else { return };
+        let grid = self.crafting_grid(&layout);
         let Some(game) = self.game.as_ref() else { return };
-        let pages = crafting::pages(&game.world.recipes);
-        let Some(page) = self.inventory.crafting().page(&pages) else {
+        let pages = self.inventory.crafting_pages();
+        let Some(page) = self.inventory.crafting().page(pages) else {
             log::info!("script: error: there are no recipes, so recipe {name} isn't under the mouse");
             return;
         };
-        let found = pages[page]
-            .rows
-            .iter()
-            .enumerate()
-            .find_map(|(row, cells)| cells.iter().position(|recipe| recipe.name == name).map(|col| (row, col)));
+        let found = pages[page].rows.iter().enumerate().find_map(|(row, cells)| {
+            cells.iter().position(|&i| game.world.recipes.get(i).is_some_and(|r| r.name == name)).map(|col| (row, col))
+        });
         let Some((row, col)) = found else {
             log::info!("script: error: recipe {name} isn't in the open group, so it isn't under the mouse");
             return;
@@ -717,10 +720,8 @@ impl App {
             return;
         }
         let Some(layout) = self.window_layout() else { return };
-        let Some(grid) = self.crafting_grid(&layout) else { return };
-        let Some(game) = self.game.as_ref() else { return };
-        let pages = crafting::pages(&game.world.recipes);
-        let Some(n) = pages.iter().position(|page| page.group == group) else {
+        let grid = self.crafting_grid(&layout);
+        let Some(n) = self.inventory.crafting_pages().iter().position(|page| page.group == group) else {
             log::info!("script: error: there is no crafting tab {group}");
             return;
         };
@@ -1136,6 +1137,21 @@ impl App {
                 };
                 let show = !self.opts.spectate && dead.is_none() && game.playing;
                 let mut changed = self.bar.update(ui, renderer, game.gui_db(), show, &view);
+                let queue_layout = craft_queue::Layout::new(
+                    renderer.size(),
+                    window.scale_factor(),
+                    quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar()[0],
+                    game.world.craft_queue.len(),
+                );
+                changed |= self.craft_queue.update(
+                    ui,
+                    renderer,
+                    game.gui_db(),
+                    show,
+                    queue_layout,
+                    &game.world.craft_queue,
+                    game.world.craft_progress,
+                );
                 let window_view = inventory::View {
                     window: renderer.size(),
                     scale: window.scale_factor(),
@@ -1158,7 +1174,9 @@ impl App {
                     held_item.map(|(item, at)| (item, inventory::hand_count(&game.hand, &game.world.main_slots), at));
                 changed |= self.hand_item.update(ui, renderer, game.gui_db(), shown, window.scale_factor());
                 if changed {
-                    let quads = [self.inventory.quads(), self.bar.quads(), self.hand_item.quads()].concat();
+                    let quads =
+                        [self.inventory.quads(), self.bar.quads(), self.craft_queue.quads(), self.hand_item.quads()]
+                            .concat();
                     renderer.set_ui(&quads);
                 }
             }
@@ -1349,6 +1367,14 @@ impl App {
     }
 }
 
+/// What the mouse is over on the interface's gate: a quickbar slot, or a slot of the crafting queue (by its place in the
+/// queue, from 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateHit {
+    Bar(quickbar::Hit),
+    Queue(usize),
+}
+
 impl App {
     /// Whether the character window can be seen: the character plays and lives, the interface's styles are read, and
     /// it is not --spectate or offscreen.
@@ -1369,14 +1395,13 @@ impl App {
             game.world.main_slots.len() as u32,
             game.world.trash_slots.len() as u32,
             bar[3],
-            crafting::pages(&game.world.recipes).len(),
+            self.inventory.crafting_pages().len(),
         ))
     }
 
     /// The crafting panel's grid now, for the window's layout.
-    fn crafting_grid(&self, layout: &inventory::Layout) -> Option<crafting::Grid> {
-        let game = self.game.as_ref()?;
-        Some(inventory::crafting_grid(layout, &game.world.recipes, self.inventory.crafting()))
+    fn crafting_grid(&self, layout: &inventory::Layout) -> crafting::Grid {
+        inventory::crafting_grid(layout, self.inventory.crafting_pages(), self.inventory.crafting())
     }
 
     /// The window's hit at the last cursor point, while the window is open and shown; whether or not the cursor is
@@ -1386,7 +1411,7 @@ impl App {
             return None;
         }
         let layout = self.window_layout()?;
-        let grid = self.crafting_grid(&layout)?;
+        let grid = self.crafting_grid(&layout);
         layout.hit((self.cursor.x, self.cursor.y), &grid)
     }
 
@@ -1401,7 +1426,7 @@ impl App {
     /// Whether the interface has the last cursor point: held actions wait then. The bar has its own spot; the
     /// character window, while it is open, has the whole screen.
     fn interface_point(&self) -> bool {
-        self.bar_point().is_some() || self.window_covers()
+        self.gate_point().is_some() || self.window_covers()
     }
 
     /// Whether the character window is open and can be seen: then it has the mouse everywhere.
@@ -1461,7 +1486,7 @@ impl App {
             return self.inventory_held.release(&input);
         }
         // The bar takes its own presses, also with the window open.
-        if self.bar_hit().is_some() {
+        if self.gate_hit().is_some() {
             return false;
         }
         let hit = self.window_hit();
@@ -1503,13 +1528,12 @@ impl App {
     /// and the open page has more rows than fit.
     fn scroll_crafting(&mut self, up: bool) {
         let Some(layout) = self.window_layout() else { return };
-        let Some(game) = self.game.as_ref() else { return };
-        let grid = inventory::crafting_grid(&layout, &game.world.recipes, self.inventory.crafting());
+        let grid = self.crafting_grid(&layout);
         if !grid.over_recess((self.cursor.x, self.cursor.y)) {
             return;
         }
-        let pages = crafting::pages(&game.world.recipes);
-        let Some(page) = self.inventory.crafting().page(&pages) else { return };
+        let pages = self.inventory.crafting_pages();
+        let Some(page) = self.inventory.crafting().page(pages) else { return };
         let by = if up { -1 } else { 1 };
         let rows = pages[page].rows.len();
         self.inventory.crafting_mut().scroll_by(by, rows);
@@ -1527,23 +1551,20 @@ impl App {
         };
         let Some(with) = self.window_modifiers() else { return };
         let Some(game) = self.game.as_ref() else { return };
-        let pages = crafting::pages(&game.world.recipes);
+        let pages = self.inventory.crafting_pages();
         match hit {
             crafting::Hit::Tab(n) => {
                 if button != quickbar::Button::Left {
                     return;
                 }
                 let Some(page) = pages.get(n) else { return };
-                let group = page.group.to_string();
+                let group = page.group.clone();
                 log::info!("crafting: tab {group}");
                 self.inventory.crafting_mut().open(&group);
             }
             crafting::Hit::Recipe { row, col } => {
-                let Some(recipe) =
-                    self.inventory.crafting().page(&pages).and_then(|i| pages[i].rows.get(row)?.get(col))
-                else {
-                    return;
-                };
+                let index = self.inventory.crafting().page(pages).and_then(|i| pages[i].rows.get(row)?.get(col));
+                let Some(recipe) = index.and_then(|&i| game.world.recipes.get(i)) else { return };
                 let name = recipe.name.clone();
                 let can = game.world.craftable.get(&name).copied().unwrap_or(0);
                 let Some(n) = crafting::click(button, with, can) else { return };
@@ -1617,18 +1638,27 @@ impl App {
         }
     }
 
-    /// The quickbar's hit under the cursor, while the bar is shown: the character plays and lives (not in
-    /// --spectate), the interface's styles are read, and the cursor is in the window and over the bar.
-    fn bar_hit(&self) -> Option<quickbar::Hit> {
+    /// The gate's hit under the cursor, while the bar or the queue is shown: the cursor is in the window and over one of
+    /// their slots.
+    fn gate_hit(&self) -> Option<GateHit> {
         if !self.cursor_inside {
             return None;
         }
-        self.bar_point()
+        self.gate_point()
     }
 
-    /// The quickbar's hit at the last cursor point, whether or not the cursor is still in the window: a held action
-    /// keeps waiting while the mouse is on the bar, even if it has left the window from there (`self.cursor` keeps
-    /// its last point). Hover uses `bar_hit`.
+    /// The gate's hit at the last cursor point, whether or not the cursor is still in the window: a held action keeps
+    /// waiting while the mouse is on the queue or the bar, even if it has left the window from there (`self.cursor`
+    /// keeps its last point). Hover uses `gate_hit`. The queue's slots come first.
+    fn gate_point(&self) -> Option<GateHit> {
+        if let Some(n) = self.queue_point() {
+            return Some(GateHit::Queue(n));
+        }
+        self.bar_point().map(GateHit::Bar)
+    }
+
+    /// The quickbar's hit at the last cursor point, while the bar is shown: the character plays and lives (not in
+    /// --spectate), and the interface's styles are read.
     fn bar_point(&self) -> Option<quickbar::Hit> {
         let game = self.game.as_ref()?;
         let renderer = self.renderer.as_ref()?;
@@ -1641,10 +1671,70 @@ impl App {
         layout.hit((self.cursor.x, self.cursor.y))
     }
 
+    /// Whether the crafting queue is shown: the bar is, and the queue has an entry.
+    fn queue_visible(&self) -> bool {
+        self.game.as_ref().is_some_and(|game| {
+            !self.opts.spectate
+                && game.playing
+                && game.world.dead.is_none()
+                && game.gui_db().is_some()
+                && !game.world.craft_queue.is_empty()
+        })
+    }
+
+    /// The queue's layout now: its entries, beside the quickbar's left edge.
+    fn queue_layout(&self) -> Option<craft_queue::Layout> {
+        let game = self.game.as_ref()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let bar = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar();
+        Some(craft_queue::Layout::new(renderer.size(), window.scale_factor(), bar[0], game.world.craft_queue.len()))
+    }
+
+    /// The queue's slot under the cursor, while the queue is shown.
+    fn queue_point(&self) -> Option<usize> {
+        if !self.queue_visible() {
+            return None;
+        }
+        self.queue_layout()?.hit((self.cursor.x, self.cursor.y))
+    }
+
+    /// A press on a queue slot: the click table (`crafting::click`) takes that many off the entry, at most what it has,
+    /// and sends `CancelCraft` for the entry's index. Other presses do nothing.
+    fn queue_press(&mut self, button: quickbar::Button, n: usize) {
+        let Some(with) = self.window_modifiers() else { return };
+        let Some(game) = self.game.as_ref() else { return };
+        let Some(entry) = game.world.craft_queue.get(n).cloned() else { return };
+        let Some(take) = crafting::click(button, with, entry.count).map(|take| take.min(entry.count)) else { return };
+        if take == 0 {
+            return;
+        }
+        let press = crafting::press_name(button, with);
+        log::info!("queue: {press} on {} ({}), cancel {take}", entry.index, entry.recipe);
+        if let Some(game) = self.game.as_mut() {
+            game.send(Command::CancelCraft { i: entry.index, n: take });
+        }
+    }
+
+    /// Puts the script's mouse over the queue's slot `slot` (from 1), at the slot's centre. Does nothing, with an error in
+    /// the log, while the queue is not shown or has no such entry.
+    fn script_queue(&mut self, slot: u32) {
+        let entries = self.game.as_ref().map_or(0, |game| game.world.craft_queue.len());
+        if !self.queue_visible() || slot as usize > entries {
+            log::info!("script: error: there is no crafting queue entry {slot} under the mouse");
+            return;
+        }
+        let Some(layout) = self.queue_layout() else { return };
+        let [x, y, w, h] = layout.slot(slot as usize - 1);
+        self.script_mouse = None;
+        self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
+        self.cursor_inside = true;
+    }
+
     /// The quickbar slot under the cursor, when the cursor is over a slot of the shown bar: its number (1 to 100),
     /// its item ("" when empty) and how many of the item the main inventory holds.
     fn bar_slot(&self) -> Option<(u32, String, u32)> {
-        let quickbar::Hit::Slot { row, col } = self.bar_hit()? else { return None };
+        let GateHit::Bar(quickbar::Hit::Slot { row, col }) = self.gate_hit()? else { return None };
         let game = self.game.as_ref()?;
         let index = quickbar::slot_index(&game.world.quickbar_pages, row, col);
         let item = game.world.quickbar.get(index).cloned().unwrap_or_default();
@@ -1661,9 +1751,7 @@ impl App {
         if !pressed {
             return self.bar_held.release(&input);
         }
-        if self.bar_hit().is_none() {
-            return false;
-        }
+        let Some(hit) = self.gate_hit() else { return false };
         // A wheel notch is never let go, so only a button is remembered.
         if let Input::Mouse(_) = input {
             self.bar_held.press(input);
@@ -1674,6 +1762,10 @@ impl App {
             Input::Mouse(MouseButton::Middle) => quickbar::Button::Middle,
             _ => quickbar::Button::Other,
         };
+        if let GateHit::Queue(n) = hit {
+            self.queue_press(button, n);
+            return true;
+        }
         let mods = self.mods();
         let modified = mods.shift || mods.control || mods.alt;
         if let Some((slot, item, count)) = self.bar_slot()

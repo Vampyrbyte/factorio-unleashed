@@ -1,7 +1,7 @@
-//! The character window: the main inventory and the trash slots as the game shows them, the hand's stack marked in its
-//! slot, and a close button. The layout and the hit test are pure; the drawing goes through `ui` with the interface's
-//! styles, and is made again only when what it shows has changed. Clicks on its slots are not acted on yet: the
-//! window only takes the mouse over it.
+//! The character window: the main inventory, the trash slots and the crafting panel as the game shows them, the hand's
+//! stack marked in its slot, and a close button. The layout and the hit test are pure; the drawing goes through `ui`
+//! with the interface's styles, and is made again only when what it shows has changed. The clicks are the window's
+//! input in `main.rs` (the slots' table is `click`, the crafting panel's is `crafting::click`).
 
 use std::collections::HashMap;
 
@@ -242,14 +242,8 @@ pub fn hand_count(hand: &Hand, main: &[Slot]) -> u32 {
     }
 }
 
-/// The grid of the crafting panel for `layout`: the open page's rows, and the first row in view. `recipes` are the
-/// world's, sorted.
-pub fn crafting_grid(layout: &Layout, recipes: &[Recipe], panel: &crafting::Panel) -> crafting::Grid {
-    grid_for(layout, &crafting::pages(recipes), panel)
-}
-
-/// [`crafting_grid`] for pages already worked out.
-fn grid_for(layout: &Layout, pages: &[Page], panel: &crafting::Panel) -> crafting::Grid {
+/// The grid of the crafting panel for `layout`, from the pages: the open page's rows, and the first row in view.
+pub fn crafting_grid(layout: &Layout, pages: &[Page], panel: &crafting::Panel) -> crafting::Grid {
     let rows: Vec<usize> = panel.page(pages).map(|i| pages[i].rows.iter().map(Vec::len).collect()).unwrap_or_default();
     let scroll = panel.scroll(rows.len());
     crafting::Grid::new(layout.crafting(), layout.scale(), pages.len(), &rows, scroll)
@@ -292,11 +286,12 @@ struct Key {
     arrivals: u64,
 }
 
-/// The window's state: whether it is open, the crafting panel's, and what it was last drawn from.
+/// The window's state: whether it is open, the crafting panel's and its pages, and what it was last drawn from.
 #[derive(Default)]
 pub struct Window {
     open: bool,
     crafting: crafting::Panel,
+    pages: crafting::PageCache,
     drawn: Option<Key>,
     quads: Vec<UiQuad>,
 }
@@ -317,6 +312,11 @@ impl Window {
         &mut self.crafting
     }
 
+    /// The crafting panel's pages, as last made from the recipes (see [`Window::update`]).
+    pub fn crafting_pages(&self) -> &[Page] {
+        self.pages.pages()
+    }
+
     /// Opens or closes the window.
     pub fn set_open(&mut self, open: bool) {
         self.open = open;
@@ -332,6 +332,8 @@ impl Window {
         show: bool,
         view: &View,
     ) -> bool {
+        // The pages follow the recipes whether or not the window is drawn, so that a click sees the current ones.
+        self.pages.update(view.recipes, view.recipes_rev);
         let Some(gui) = gui.filter(|_| show && self.open) else {
             if self.drawn.take().is_none() {
                 return false;
@@ -339,7 +341,7 @@ impl Window {
             self.quads.clear();
             return true;
         };
-        let pages = crafting::pages(view.recipes);
+        let pages = self.pages.pages();
         let layout = Layout::new(
             view.window,
             view.scale,
@@ -348,7 +350,7 @@ impl Window {
             view.bar_height,
             pages.len(),
         );
-        let grid = grid_for(&layout, &pages, &self.crafting);
+        let grid = crafting_grid(&layout, pages, &self.crafting);
         let key = Key {
             layout,
             hit: view.cursor.and_then(|p| layout.hit(p, &grid)),
@@ -366,7 +368,7 @@ impl Window {
             return false;
         }
         self.quads.clear();
-        draw(ui, renderer, gui, view, &key, &mut self.quads);
+        draw(ui, renderer, gui, view, &key, pages, &mut self.quads);
         self.drawn = Some(key);
         true
     }
@@ -408,7 +410,15 @@ fn centred(ui: &mut Ui, out: &mut Vec<UiQuad>, layer: &Layer, rect: [f64; 4], s:
 
 /// The quads of the window: its frame, the panels with their titles, the close button, then each slot with its item,
 /// its filter, the hand's picture, and the glow of the hovered slot last.
-fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Key, out: &mut Vec<UiQuad>) {
+fn draw(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    view: &View,
+    key: &Key,
+    pages: &[Page],
+    out: &mut Vec<UiQuad>,
+) {
     let layout = &key.layout;
     let s = layout.scale();
     if let Some(frame) = gui.frames.get("frame") {
@@ -493,7 +503,7 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
             (None, None) => {}
         }
     }
-    draw_crafting(ui, renderer, gui, key, view.recipes, out, &mut glow);
+    draw_crafting(ui, renderer, gui, key, pages, view.recipes, out, &mut glow);
     if let Some((look, rect)) = glow {
         ui.glow(out, look, rect, s);
     }
@@ -501,20 +511,21 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
 
 /// The crafting panel: the recess, the group tabs with their icons, and the recipes' slots with their icons and the
 /// counts of what can be made. A hovered tab or cell's look is kept in `glow` (drawn last, with the slots').
+#[allow(clippy::too_many_arguments)]
 fn draw_crafting<'a>(
     ui: &mut Ui,
     renderer: &mut Renderer,
     gui: &'a GuiDb,
     key: &Key,
+    pages: &[Page],
     recipes: &[Recipe],
     out: &mut Vec<UiQuad>,
     glow: &mut Option<(&'a Look, [f64; 4])>,
 ) {
     let layout = &key.layout;
     let s = layout.scale();
-    let pages = crafting::pages(recipes);
-    let grid = grid_for(layout, &pages, &key.crafting);
-    let open = key.crafting.page(&pages);
+    let grid = crafting_grid(layout, pages, &key.crafting);
+    let open = key.crafting.page(pages);
     if let Some(frame) = gui.frames.get("deep_frame_in_shallow_frame") {
         ui.look(out, &frame.look, grid.recess(), s);
     }
@@ -541,7 +552,7 @@ fn draw_crafting<'a>(
         if let Some(look) = look {
             ui.slot_look(out, glow, look, rect, s, hovered && open != Some(n));
         }
-        if let Some(layers) = gui.group_icons.get(page.group) {
+        if let Some(layers) = gui.group_icons.get(&page.group) {
             let at = [rect[0] + (rect[2] - TAB_ICON * s) / 2.0, rect[1] + (rect[3] - TAB_ICON * s) / 2.0];
             ui.icon(out, layers, at, 2.0 * s, 1.0);
         }
@@ -550,8 +561,9 @@ fn draw_crafting<'a>(
     let page = &pages[i];
     let scroll = key.crafting.scroll(page.rows.len());
     let visible = page.rows.iter().enumerate().skip(scroll).take(crafting::VISIBLE_ROWS);
-    for (row, recipes) in visible {
-        for (col, recipe) in recipes.iter().enumerate() {
+    for (row, cells) in visible {
+        for (col, &index) in cells.iter().enumerate() {
+            let Some(recipe) = recipes.get(index) else { continue };
             let rect = grid.cell(row, col);
             let hovered = key.hit == Some(Hit::Crafting(crafting::Hit::Recipe { row, col }));
             if let Some(style) = slot_style {

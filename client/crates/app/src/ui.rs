@@ -79,6 +79,8 @@ pub struct Ui {
     fonts: HashMap<String, Option<FontVec>>,
     /// The glyph pictures by font, size in pixels and character.
     glyphs: HashMap<(String, u32, char), Option<Glyph>>,
+    /// The white picture for plain fills, added to the atlas on first use (None inside: the atlas has no room).
+    white: Option<Option<UiRegion>>,
 }
 
 impl Ui {
@@ -92,7 +94,19 @@ impl Ui {
             arrivals: 0,
             fonts: HashMap::new(),
             glyphs: HashMap::new(),
+            white: None,
         }
+    }
+
+    /// The white 1 by 1 picture, added to the atlas the first time it is asked for. A fill is a quad of it in a tint
+    /// (see [`Ui::fill`]). None when the atlas has no room.
+    pub fn white(&mut self, renderer: &mut Renderer) -> Option<UiRegion> {
+        *self.white.get_or_insert_with(|| renderer.add_ui_picture(1, 1, &[255, 255, 255, 255]))
+    }
+
+    /// A quad of `rect` (window pixels) in `tint` over the white picture `white` (see [`Ui::white`]).
+    pub fn fill(out: &mut Vec<UiQuad>, rect: [f64; 4], white: UiRegion, tint: [f32; 4]) {
+        out.push(quad(rect, white, tint));
     }
 
     /// Adds the pictures that arrived since the last call to the atlas. Call once a frame.
