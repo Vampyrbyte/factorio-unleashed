@@ -334,8 +334,8 @@ pub enum Event {
 /// time of its last `gui`. Times are passed in, so that the waits can be tested.
 #[derive(Debug, Default)]
 pub struct Session {
-    /// Whether the last screen's entity is a machine (set by the frame before each `gui`), so that its closing is
-    /// logged as a machine's, after the world has dropped the screen.
+    /// Whether the open window's entity is a machine (set by the frame from each `gui` that opens or keeps the window),
+    /// so that its closing is logged as a machine's, after the world has dropped the screen.
     pub machine: bool,
     /// The entity a press asked to open, and when the press was sent.
     waiting: Option<(u64, Instant)>,
@@ -954,7 +954,7 @@ fn draw_machine(
             }
             // The fluid's rate is written as a slot's count is: in the count font, at the icon's corner.
             machine::Mined::Fluid(text) => {
-                let at = layout.right_point(machine::MINED_X, machine::TOP + row / 2.0);
+                let at = layout.right_point(machine::MINED_X, machine::TOP + (row - machine::ICON) / 2.0);
                 count_text(ui, renderer, gui, out, at, s, text);
             }
         }

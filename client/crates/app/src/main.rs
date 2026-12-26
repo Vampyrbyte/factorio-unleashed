@@ -1745,14 +1745,14 @@ fn chest_gone(game: &mut Game, machine: bool) {
 fn chest_frame(game: &mut Game, session: &mut chest::Session, now: Instant) {
     for (at, gui) in game.take_screen_events() {
         let kind = game.world.entity_protos.get(&gui.proto).map(|p| p.kind.as_str());
-        session.machine = kind.and_then(Kind::of).is_some();
         let event = session.gui(gui.unit, chest::has_window(&gui, kind), gui.closed, at);
         match event {
             chest::Event::Opened | chest::Event::Kept => {
+                // Kept for the closing's log: the bridge's closing message doesn't name the entity's prototype.
+                session.machine = kind.and_then(Kind::of).is_some();
                 if event == chest::Event::Opened {
                     let name = game.world.entity_protos.get(&gui.proto).map_or("", |p| p.name.as_str());
-                    let kind = game.world.entity_protos.get(&gui.proto).map(|p| p.kind.as_str());
-                    let what = if kind.and_then(Kind::of).is_some() { "machine" } else { "chest" };
+                    let what = if session.machine { "machine" } else { "chest" };
                     log::info!("window: {what} {name} open");
                 }
                 let list = screen_slots(&gui);
