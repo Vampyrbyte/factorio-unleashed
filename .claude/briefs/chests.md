@@ -36,40 +36,49 @@ A chest isn't sorted: a stack stays where it was put. E closes the window (not o
 
 ## CH1: data (`protocol`, `world`, `assets`)
 
-1. `ServerMsg::Gui(Box<GuiState>)` from `gui`: `GuiState { unit: u64, proto: u32, kind: String, status: Option<String>, slots: Vec<(String, Vec<Slot>)>, bar: Option<u32>, closed: bool }`. `slots` is an object from role to a list in the form of the `slots` message (reuse its reading); an empty object may come as `{}` or `[]`.
-   `{"t":"gui","u":5,"closed":true}` has only `unit` and `closed`. Other fields are ignored. An unknown role is kept by its name.
-2. `World::screen: Option<GuiState>`: the last one; `closed` for the same unit clears it. `World::screen_at` isn't needed: the app keeps the time (CH2.4).
-3. `Role::Chest` (`chest`). `Command::Open { target: Target }` (`{"t":"open","u":..,"p":..,"x":..,"y":..}`, written as `fast` writes its target), `Command::CloseScreen` (`close`), `Command::SetBar { unit: u64, n: u32 }` (`set_bar`, `n` slots stay open; the inventory's size: no limit).
+1. `ServerMsg::Gui(Box<GuiState>)` from `gui`: `GuiState { unit: u64, proto: u32, kind: String, status: Option<String>, slots: Vec<(String, Vec<Option<(String, u32)>>)>, bar: Option<u32>, closed: bool }`. Wire keys `u`, `p`, `kind`, `status`, `slots`, `bar`, `closed`.
+   `slots` is an object from role to a list in the form of the `slots` message (its reading function, factored to take the list); an empty object may come as `{}` or `[]`. `{"t":"gui","u":5,"closed":true}` has only `unit` and `closed` (`proto` 0, `kind` empty). Other fields are ignored; an unknown role is kept by its name.
+2. `World::screen: Option<GuiState>`: the last one; `closed` for the same unit clears it, and so does `welcome`.
+3. `Role::Chest` (`chest`). `Command::Open { target: Target }` (`{"t":"open","u":..,"p":..,"x":..,"y":..}`, written as `fast` writes its target), `Command::CloseScreen` (`close`), `Command::SetBar { unit: u64, n: u32 }` (`set_bar`).
    `Command::Move` and `Command::Transfer` get `unit: Option<u64>`, sent as `u` when there. All of these are as reliable as `Move` is now.
-4. `Words::entity(name)`: names of entities from the same dump (`entity-locale.json`), kept in the words file. A cached words file without entities is made again once (as an unreadable one is now). The status text is `ui("entity-status", key)`, `key` being the bridge's status with `_` as `-`; when the words have no such key the line shows no text and the lamp only.
-   The bridge's name for a chest out of a network differs from the words' key (`out-of-logistic-network`): map `not_connected_to_logistic_network`, should it come, to it.
+4. `bar` is how many slots machines may use; the bridge sends it for every chest that can have a limit, and it equals the number of slots when none is set. So: the limit button shows when `bar` is there; a limit is set when `bar` is less than the slots; slots numbered above `bar` are over the limit; a click on slot k sends `n` = k - 1; taking the limit away sends `n` = the slots.
+5. `Words` gets `entities` and `entity(name)`: add `"entity"` to `ensure_words`' `kinds`. A cached words file is accepted only when it parses and has the key `"entity"` (else it is made again once, as an unreadable one is now).
+6. `sprite_layer` (`assets/src/gui.rs`) accepts `size` as one number or as `[w, h]`, so that `status_working` and `status_not_working` are in `sprites`. Test.
 
-## CH2: the window (`app`)
+## CH2a: the window's layout and drawing (`app`)
 
-1. **One window, two kinds.** `inventory::Window` keeps `open: bool` for the character's; new module `app/src/chest.rs` has the chest window: `Layout` (pure: panels, slots by role, limit button, close, `hit`), `Aim`, its own `Key` and drawing. What both draw (a panel, a slot with the hand's part, the close button, titles) is shared by functions, not copied. Only one of the two is open at a time.
-   Everything that asks "does the window have the mouse" (`window_covers` and what uses it) covers both. The search and crafting exist only in the character's.
-2. **Opening.** New control `OpenGui` (`open-gui`, default left mouse button). A press opens the hovered entity when: its prototype type is `container` or `logistic-container`, it has a unit number, no window is open, the mouse isn't on the interface, not in the map view, not dead, not spectating, and the hand is empty or holds an item that neither builds, lays a floor, repairs nor is a capsule.
-   It sends `open` and does nothing else; the window opens with the first `gui` that has `slots.chest`. A second press while waiting sends again. A press that opens doesn't start anything else (building, mining, the free camera's drag stays as it is).
-3. **Closing:** E, Escape, the close button, death, `closed` from the bridge, and no `gui` for 3 s. All but the bridge's send `close`. E with the chest window open only closes it.
-4. The app gives `Window` the time of the last `gui` for the 3 s; tested with passed-in times.
-5. Tooltips for chest slots as for main slots, and for the limit button the text `ui("gui", "set-inventory-bar-title")` if the words have it (find its section in the install's `core.cfg`; a dark box as a tab's).
+1. **One window, two kinds.** `inventory::Window` keeps `open: bool` for the character's; the new module `app/src/chest.rs` has the chest window: `Layout` (pure: panels, slots by role, limit button, close, `hit`), its own hit type, `Aim`, `Key` and drawing. What both draw (a panel, a slot with the hand's part, the close button, titles) is shared by functions, not copied. Only one of the two is open at a time.
+2. The status text is looked up in `words.ui` with (`entity-status`, the bridge's status with `_` as `-`), not with `ui()`, which gives the key when it is missing; missing: no text. No status: `normal`. `normal` and `working` have the lamp `status_working`, every other status `status_not_working`.
+3. The preview: the floor's squares are fills, each one grey (by its middle's height), cut to 400 x 152. The entity: `Graphics::entity_picture(name)` (`resolve_layers` with `Selector::default()`), reached through `Game`, drawn by a new `Ui::picture(out, layers, middle, s)`: a layer's size is `[rect.w, rect.h] * layer.scale * s`, centred on `middle + shift * 32 * s`; shadow layers are left out.
+4. Tooltips for chest slots as for main slots; `tooltip::Subject` gets `Text(String)`, a dark box as a tab's, for the limit button: `ui("gui", "set-inventory-bar-title")`.
+Tests: every measured place for 80 + 32 and 80 + 48 slots, no `bar`, a small window that shrinks it, hits.
+
+## CH2b: opening and closing (`app`)
+
+1. **Opening.** New control `OpenGui` (`open-gui`, default left mouse button). In `input()`, after `bar_input` and before `build_input`: a press opens `game.building_target()` when its prototype type is `container` or `logistic-container`, its `unit` isn't 0, no window is open, not in the map view, not dead, not spectating, and the hand is empty or its item does nothing on a left click.
+   That last test is a `Game` method: `building.item_entity(item)` is None, `floor_items` has no such key, `repair_tools` doesn't contain it, and `held_capsule()` is None. A press that opens returns there and starts nothing else.
+2. It sends `open` and sets `waiting: Option<(u64, Instant)>`. The window opens only on a `gui` message received after that, for that unit, with a `chest` role. 1 s without: `waiting` is dropped. A second press sends again. A `gui` when nothing is waiting and no chest window is open is ignored (one still on its way must not open a closed window), and one for another unit too.
+3. **Closing:** E, Escape, the close button, death (the direct `set_open(false)` in `main.rs` as well), `closed` from the bridge, and no `gui` for 3 s. All but the bridge's send `close`. All set `World::screen` to None. E with the chest window open only closes it. The 3 s are tested with passed-in times.
+4. `window_covers`, `window_input`, the wheel, the tooltip's hover and `script_window` ask the chest window first; it takes the wheel and does nothing with it. The search exists only in the character's window.
+5. Log lines, with the prototype's name: `window: chest iron-chest open`, `window: chest closed`.
 
 ## CH3: clicks
 
 1. `SlotsView` gets `chest: &[Slot]` and `unit: Option<u64>`; `click` handles `Role::Chest`: `unit` goes with every `Move` and `Transfer` while a chest is open. Ctrl on an empty slot sends `All`/`AllHalf` when a chest is open, and nothing otherwise as now. With a chest open the character's trash isn't shown.
-2. **The hand's stack from a chest.** `HandStack::role` can be `Chest`. `settle` and `slots_arrived` take `Slots { main, trash, chest }` with `get(role)`. For a chest stack:
-   - no "use" rule (`used_since` is only for the character's): machines use a chest's items, not the hand. The finding rule applies within the chest, then main; `n` is cut to what is there.
-   - `slot_of` gives none for it, so nothing builds from it (the window is open anyway).
-3. **Waiting for the answer.** `Pending` remembers which messages it needs: `slots` when main or trash takes part in the click, `gui` when the chest does. It is applied when all it needs have come since it was made; until then `settle` isn't run. After 1 s it is dropped as now. (`gui` also comes every half second: one that was sent before the bridge saw the click gives a stale count for a moment. That is all right, because the finding rule repairs it with the next one; a test shows it.)
-4. **Closing with a chest stack in the hand:** before `close`, `move` it into the first empty main slot (`n` as for a part or a whole stack); the hand then holds that slot's stack once `slots` has come (`Pending` with only `slots`, kept through the closing). Without an empty main slot the hand empties. When the bridge closed the window, the hand empties.
+2. **The hand's stack from a chest.** `struct Slots<'a> { main, trash, chest: &'a [Slot] }` with `get(role)`, taken by `settle`, `slots_arrived`, `remember_counts` and `fix_stack` (`chest` empty when none is open). For a chest stack:
+   - no "use" rule (`used_since` is only for the character's): machines use a chest's items, not the hand. The finding rule looks in the chest, then in main; `n` is cut to what is there.
+   - `slot_of` gives None when the item is the stack's and its role is `Chest` (not the first main slot).
+3. **Waiting for the answer.** `Pending { after, since, need_slots: bool, chest_before: Option<Vec<Slot>> }`: `need_slots` when main or trash takes part in the click, `chest_before` when the chest does. A `slots` message answers the first (the bridge sends it only on a change). A `gui` answers the second only when its chest list differs from `chest_before`: one sent before the bridge saw the click is unchanged.
+   `after` is applied when both are met; until then neither message runs `settle`. After 1 s it is dropped as now. Without a waiting click `settle` runs after each `gui` as after each `slots`. Tests: an unchanged `gui` leaves the hand waiting; `slots` before `gui` and the other way round; a swap between chest and main.
+4. **Closing with a chest stack in the hand** (`pending.after`'s stack when a click is waiting): the target is the first empty main slot without a filter, or whose filter is that item. Send `move` (`n` as for a part or a whole stack), then `close`. Clear the hand at once and set a `Pending` (only `need_slots`) that holds the main slot's stack; this closing must not call `cancel_hand_wait` afterwards.
+   Without a target slot, or when the bridge closed the window, the hand empties.
 5. The limit button as measured: `chest::press_bar`, `chest::Aim`, pure and tested. After `set_bar` the drawing follows the next `gui`.
 
 ## CH4: script and cases
 
 1. Script steps `{"chest": N}` (the mouse over chest slot N) and `{"limit": true}` (over the limit button), as `{"inventory": N}`: an error in the log when no chest window is open. `{"inventory": N}` works in both windows. Opening is `{"mouse": ..}` and `{"click": "left"}`.
-   Log lines: `window: chest NAME open`, `window: chest closed`.
-2. `control.lua`: the state reply has the setup chest's content by slot (`chest_slots`, as `slots`) and `chest_bar`; `expect` may name both, judged in `auto.py`. Look first at what the reply has for chests already, and use it.
-3. Cases (chest pre-filled, character at the known ground): open and take a stack; half and one by one; Shift + left both ways; Ctrl + left on an empty chest slot takes all; Ctrl + left on an empty main slot gives all up to the limit; set the limit, then remove it; E with a stack in the hand keeps it and it can be built from; walking out of reach closes the window; a click with a belt in the hand builds or does nothing but opens nothing.
+2. State request and reply (`control.lua`, `auto.py`): as with `floors`, the request gets `chest: [dx, dy]`, sent when `expect` names `chest_slots` or `chest_bar`; the reply has `chest_slots` in the shape of `slots`, and `chest_bar` = `get_bar() - 1`. A case's `place` entry pre-fills its chest with `insert`.
+3. Cases (chest pre-filled, character at the known ground): open and take a stack; half and one by one; Shift + left both ways; Ctrl + left on an empty chest slot takes all; Ctrl + left on an empty main slot gives all up to the limit; set the limit, then remove it; E with a stack in the hand keeps it and it can be built from; walking out of reach closes the window; a click with a belt in the hand opens nothing.
    Items in chest and character together never change (but for the one built).
 
-Checks for each: fmt, clippy, all tests; CH2 to CH4 also `cargo build --release`, CH4 `auto.py --self-test`. No Factorio run by the coder. One commit for each of CH1 to CH4.
+Checks for each: fmt, clippy, all tests; CH2a to CH4 also `cargo build --release`, CH4 `auto.py --self-test`. No Factorio run by the coder. One commit for each part (CH1, CH2a, CH2b, CH3, CH4).
