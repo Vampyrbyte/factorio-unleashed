@@ -60,6 +60,11 @@ pub enum Step {
     Inventory(u32),
     /// As `Inventory`, for the trash slots.
     Trash(u32),
+    /// Puts the mouse over slot N (from 1) of the open chest window's chest. Does nothing, with an error in the log,
+    /// while no chest window is open.
+    Chest(u32),
+    /// Puts the mouse over the open chest window's limit button. As `Chest`.
+    Limit,
     /// Puts the mouse over the crafting panel's cell of recipe NAME, as a player's would be. Does nothing, with an error
     /// in the log, unless the window is open, the recipe's group is open and its row is in view.
     Recipe(String),
@@ -99,6 +104,8 @@ impl fmt::Display for Step {
             Step::Quickbar(slot) => write!(f, "quickbar {slot}"),
             Step::Inventory(slot) => write!(f, "inventory {slot}"),
             Step::Trash(slot) => write!(f, "trash {slot}"),
+            Step::Chest(slot) => write!(f, "chest {slot}"),
+            Step::Limit => write!(f, "limit"),
             Step::Recipe(name) => write!(f, "recipe {name}"),
             Step::CraftTab(group) => write!(f, "craft_tab {group}"),
             Step::Queue(slot) => write!(f, "queue {slot}"),
@@ -282,6 +289,13 @@ fn parse_step(v: &Value) -> Result<Step> {
         "click" => parse_click(value, None)?,
         "inventory" => Step::Inventory(window_slot(value, "inventory")?),
         "trash" => Step::Trash(window_slot(value, "trash")?),
+        "chest" => Step::Chest(window_slot(value, "chest")?),
+        "limit" => {
+            if value.as_bool() != Some(true) {
+                bail!("limit needs true");
+            }
+            Step::Limit
+        }
         "recipe" => Step::Recipe(name_of(value, "recipe")?),
         "craft_tab" => Step::CraftTab(name_of(value, "craft_tab")?),
         "queue" => Step::Queue(window_slot(value, "queue")?),
@@ -489,6 +503,18 @@ mod tests {
         }
         assert_eq!(Step::Inventory(3).to_string(), "inventory 3");
         assert_eq!(Step::Trash(1).to_string(), "trash 1");
+    }
+
+    #[test]
+    fn a_chest_step_is_a_slot_from_1_and_a_limit_step_is_true() {
+        let script = Script::parse(r#"{"steps": [{"chest": 2}, {"limit": true}]}"#).unwrap();
+        assert_eq!(script.steps, vec![Step::Chest(2), Step::Limit]);
+        for bad in [r#"{"chest": 0}"#, r#"{"chest": "2"}"#, r#"{"limit": false}"#, r#"{"limit": 1}"#] {
+            let text = format!(r#"{{"steps": [{bad}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} should be refused");
+        }
+        assert_eq!(Step::Chest(4).to_string(), "chest 4");
+        assert_eq!(Step::Limit.to_string(), "limit");
     }
 
     #[test]

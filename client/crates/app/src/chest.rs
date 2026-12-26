@@ -4,6 +4,8 @@
 //! styles, and is made again only when what it shows has changed. The panels, title line and slots are the character
 //! window's (see `inventory`), and so are the frame, the close button and the slots' drawing.
 
+use std::time::{Duration, Instant};
+
 use unleashed_assets::gui::{GuiDb, Look};
 use unleashed_assets::{Layer, Words};
 use unleashed_protocol::{GuiState, Role};
@@ -218,6 +220,101 @@ impl Layout {
             }
         }
         Some(Hit::Window)
+    }
+}
+
+/// How long a press that asked for a chest waits for the screen's `gui` before it is given up.
+pub const OPEN_WAIT: Duration = Duration::from_secs(1);
+/// How long an open chest window may go without a `gui` of its screen before it closes.
+pub const SILENT_CLOSE: Duration = Duration::from_secs(3);
+
+/// What a `gui` message did to the chest window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// The window opened, for the press that asked for it.
+    Opened,
+    /// The open window's screen came again: it stays open.
+    Kept,
+    /// The open window's screen closed (the bridge closed it, or it has no chest now).
+    Closed,
+    /// Nothing for the window: no press waits for it and no window is open for it.
+    Ignored,
+}
+
+/// The chest window's open state: the press waiting for its screen, and the unit whose chest window is open, with the
+/// time of its last `gui`. Times are passed in, so that the waits can be tested.
+#[derive(Debug, Default)]
+pub struct Session {
+    /// The entity a press asked to open, and when the press was sent.
+    waiting: Option<(u64, Instant)>,
+    /// The unit whose chest window is open, and when its screen's last `gui` came.
+    open: Option<(u64, Instant)>,
+}
+
+impl Session {
+    /// A press asked to open the entity `unit`'s chest at `now`: its `gui` must come within [`OPEN_WAIT`].
+    pub fn press(&mut self, unit: u64, now: Instant) {
+        self.waiting = Some((unit, now));
+    }
+
+    /// Whether a press is waiting for its screen (for the tests: the app only needs [`Session::gui`]).
+    #[cfg(test)]
+    pub fn waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    /// The unit whose chest window is open, if one is.
+    pub fn open_unit(&self) -> Option<u64> {
+        self.open.map(|(unit, _)| unit)
+    }
+
+    /// Applies a `gui` for `unit` that arrived at `now`: `has_chest` when its screen has a chest, `closed` when the
+    /// bridge closed it. A window opens only on the screen a press waited for, within [`OPEN_WAIT`]; the open window
+    /// takes its own screen's messages, and nothing else's.
+    pub fn gui(&mut self, unit: u64, has_chest: bool, closed: bool, now: Instant) -> Event {
+        if let Some((open, _)) = self.open
+            && open == unit
+        {
+            if closed || !has_chest {
+                self.open = None;
+                return Event::Closed;
+            }
+            self.open = Some((unit, now));
+            return Event::Kept;
+        }
+        match self.waiting {
+            Some((waited, since))
+                if waited == unit && !closed && has_chest && now.duration_since(since) <= OPEN_WAIT =>
+            {
+                self.waiting = None;
+                self.open = Some((unit, now));
+                Event::Opened
+            }
+            _ => Event::Ignored,
+        }
+    }
+
+    /// Drops a press that has waited longer than [`OPEN_WAIT`] at `now`.
+    pub fn expire_press(&mut self, now: Instant) {
+        if self.waiting.is_some_and(|(_, since)| now.duration_since(since) > OPEN_WAIT) {
+            self.waiting = None;
+        }
+    }
+
+    /// Whether the open window's screen has sent no `gui` for longer than [`SILENT_CLOSE`] at `now`.
+    pub fn silent(&self, now: Instant) -> bool {
+        self.open.is_some_and(|(_, last)| now.duration_since(last) > SILENT_CLOSE)
+    }
+
+    /// Forgets the open window (its screen is gone), keeping a press that waits.
+    pub fn forget_open(&mut self) {
+        self.open = None;
+    }
+
+    /// Closes the window and drops a waiting press.
+    pub fn close(&mut self) {
+        self.open = None;
+        self.waiting = None;
     }
 }
 
@@ -611,6 +708,67 @@ mod tests {
         assert_eq!(lamp_picture("normal"), "status_working");
         assert_eq!(lamp_picture("working"), "status_working");
         assert_eq!(lamp_picture("out_of_logistic_network"), "status_not_working");
+    }
+
+    #[test]
+    fn a_window_opens_only_on_the_screen_a_press_waited_for_within_a_second() {
+        let t0 = Instant::now();
+        let mut s = Session::default();
+        assert_eq!(s.gui(5, true, false, t0), Event::Ignored, "nothing waits: a gui is ignored");
+        s.press(5, t0);
+        assert_eq!(s.gui(9, true, false, t0), Event::Ignored, "another unit's screen");
+        assert_eq!(s.gui(5, false, false, t0), Event::Ignored, "no chest in it");
+        assert_eq!(s.gui(5, true, true, t0), Event::Ignored, "a closing");
+        assert!(s.waiting());
+        assert_eq!(s.gui(5, true, false, t0 + Duration::from_millis(900)), Event::Opened);
+        assert_eq!(s.open_unit(), Some(5));
+        assert!(!s.waiting());
+        let mut late = Session::default();
+        late.press(5, t0);
+        assert_eq!(
+            late.gui(5, true, false, t0 + Duration::from_millis(1500)),
+            Event::Ignored,
+            "after a second: too late"
+        );
+    }
+
+    #[test]
+    fn an_open_window_takes_its_own_screen_and_closes_on_its_closing_or_no_chest() {
+        let t0 = Instant::now();
+        let mut s = Session::default();
+        s.press(5, t0);
+        s.gui(5, true, false, t0);
+        assert_eq!(s.gui(7, true, false, t0), Event::Ignored, "another unit's gui doesn't open or keep it");
+        assert_eq!(s.gui(5, true, false, t0 + Duration::from_secs(1)), Event::Kept);
+        assert_eq!(s.gui(9, true, true, t0), Event::Ignored, "another unit's closing");
+        assert_eq!(s.gui(5, true, true, t0), Event::Closed, "its own closing");
+        assert_eq!(s.open_unit(), None);
+        s.press(5, t0);
+        s.gui(5, true, false, t0);
+        assert_eq!(s.gui(5, false, false, t0), Event::Closed, "its screen has no chest any more");
+    }
+
+    #[test]
+    fn a_silent_window_closes_after_three_seconds_and_a_stale_press_is_dropped() {
+        let t0 = Instant::now();
+        let mut s = Session::default();
+        s.press(5, t0);
+        s.gui(5, true, false, t0);
+        assert!(!s.silent(t0 + Duration::from_secs(3)), "three seconds is not more than three");
+        assert!(s.silent(t0 + Duration::from_millis(3100)));
+        s.gui(5, true, false, t0 + Duration::from_secs(2));
+        assert!(!s.silent(t0 + Duration::from_secs(4)), "a gui restarts the wait");
+        let mut p = Session::default();
+        p.press(5, t0);
+        p.expire_press(t0 + Duration::from_millis(999));
+        assert!(p.waiting());
+        p.expire_press(t0 + Duration::from_millis(1001));
+        assert!(!p.waiting(), "a press waiting over a second is dropped");
+        p.press(6, t0);
+        p.forget_open();
+        assert!(p.waiting(), "forgetting the window keeps a press");
+        p.close();
+        assert!(!p.waiting() && p.open_unit().is_none());
     }
 
     #[test]

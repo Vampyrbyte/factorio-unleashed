@@ -62,6 +62,9 @@ pub enum Control {
     RotateQuickBars,
     /// Open or close the character window (E by default).
     OpenCharacter,
+    /// Open the chest of the entity under the cursor, when it is a chest and the hand does nothing on a click (left
+    /// mouse button by default).
+    OpenGui,
     /// Use the item in the hand: throw a capsule, or eat a fish (right mouse button by default, as mine).
     UseItem,
     /// Put the keyboard into the character window's search field (Ctrl + F by default), while the window is open.
@@ -86,7 +89,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 44] = [
+    pub const ALL: [Control; 45] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -119,6 +122,7 @@ impl Control {
         Control::NextWeapon,
         Control::RotateQuickBars,
         Control::OpenCharacter,
+        Control::OpenGui,
         Control::UseItem,
         Control::FocusSearch,
         Control::QuickBar(1),
@@ -168,6 +172,7 @@ impl Control {
             Control::NextWeapon => "next-weapon",
             Control::RotateQuickBars => "rotate-active-quick-bars",
             Control::OpenCharacter => "open-character-gui",
+            Control::OpenGui => "open-gui",
             Control::UseItem => "use-item",
             Control::FocusSearch => "focus-search",
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
@@ -379,7 +384,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 44] = [
+const DEFAULTS: [(&str, &str, &str); 45] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -412,6 +417,7 @@ const DEFAULTS: [(&str, &str, &str); 44] = [
     ("next-weapon", "C", ""),
     ("rotate-active-quick-bars", "X", ""),
     ("open-character-gui", "E", ""),
+    ("open-gui", "mouse-button-1", ""),
     ("use-item", "mouse-button-2", ""),
     ("focus-search", "CONTROL + F", ""),
     ("quick-bar-button-1", "1", ""),

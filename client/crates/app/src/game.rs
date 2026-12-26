@@ -200,6 +200,8 @@ pub struct Game {
     pub hand: Hand,
     /// A click of the character window waiting for the bridge's `slots` (see `hand::Pending`).
     pub hand_pending: Option<crate::hand::Pending>,
+    /// The `gui` messages applied since the caller last took them, with when they came (see `take_screen_events`).
+    screen_events: Vec<(std::time::Instant, unleashed_protocol::GuiState)>,
     /// The hand's item and its inventory count when `hand_ran_out` last looked.
     hand_seen: Option<(String, u32)>,
     /// The number of the last fast transfer drag (see `fast_command`).
@@ -323,6 +325,7 @@ impl Game {
             hovered: None,
             hand: Hand::default(),
             hand_pending: None,
+            screen_events: Vec::new(),
             hand_seen: None,
             fast_drag: 0,
             fast_item: None,
@@ -435,6 +438,9 @@ impl Game {
                         matches!(env.msg, ServerMsg::Guns(_)).then(|| selected_gun_name(self.world.guns.as_ref()));
                     let was_dead = self.world.dead.is_some();
                     self.world.apply(env.tick, &env.msg);
+                    if let ServerMsg::Gui(gui) = &env.msg {
+                        self.screen_events.push((std::time::Instant::now(), (**gui).clone()));
+                    }
                     // A window click's hand waits for the slots; they then settle the window's stack.
                     if matches!(env.msg, ServerMsg::Slots { .. }) {
                         let had_item = self.hand.item.is_some();
@@ -1292,6 +1298,26 @@ impl Game {
         self.forget_hand_left();
         let [x, y] = fixed_spot(at);
         Some(Command::Drop { item, x, y, slot: Some(slot) })
+    }
+
+    /// The `gui` messages applied since the last call, in order, with when each came. The chest window takes them.
+    pub fn take_screen_events(&mut self) -> Vec<(std::time::Instant, unleashed_protocol::GuiState)> {
+        std::mem::take(&mut self.screen_events)
+    }
+
+    /// Whether a left click with the hand does nothing: the hand is empty, or its item lays no entity, no floor, repairs
+    /// nothing and is no capsule (so that a click on a chest may open it).
+    pub fn hand_click_is_nothing(&self) -> bool {
+        let Some(item) = self.hand.item.as_deref() else { return true };
+        let builds = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .is_some_and(|db| db.building.item_entity(item).is_some());
+        !builds
+            && !self.world.floor_items.contains_key(item)
+            && !self.world.repair_tools.contains(item)
+            && self.held_capsule().is_none()
     }
 
     /// What the hand's item does as a capsule (see `CapsuleLook`). None with an empty hand, an item that

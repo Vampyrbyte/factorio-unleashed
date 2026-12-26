@@ -381,6 +381,10 @@ struct App {
     /// The chest window of an open machine screen, shown while the character window is shut: what it was last drawn
     /// from.
     chest: chest::Window,
+    /// The chest window's open state: the press waiting for its screen, and the unit whose window is open.
+    chest_session: chest::Session,
+    /// The mouse buttons the chest window took on a press: their releases are its too.
+    chest_held: quickbar::Held<Input>,
     /// The mouse buttons the window took on a press: their releases are its too, wherever the cursor is then.
     inventory_held: quickbar::Held<Input>,
     /// The crafting queue at the bottom left, as it was last drawn.
@@ -430,6 +434,8 @@ impl App {
             bar_held: quickbar::Held::default(),
             inventory: inventory::Window::default(),
             chest: chest::Window::default(),
+            chest_session: chest::Session::default(),
+            chest_held: quickbar::Held::default(),
             inventory_held: quickbar::Held::default(),
             craft_queue: craft_queue::Queue::default(),
             hand_item: quickbar::HandItem::default(),
@@ -655,6 +661,8 @@ impl App {
             Step::Quickbar(slot) => self.script_quickbar(slot),
             Step::Inventory(slot) => self.script_window(Role::Main, slot),
             Step::Trash(slot) => self.script_window(Role::Trash, slot),
+            Step::Chest(slot) => self.script_chest(slot),
+            Step::Limit => self.script_limit(),
             Step::Recipe(name) => self.script_recipe(&name),
             Step::CraftTab(group) => self.script_craft_tab(&group),
             Step::Queue(slot) => self.script_queue(slot),
@@ -681,7 +689,18 @@ impl App {
     /// slot's centre. Only while the window is open and shown: otherwise it logs an error and the mouse stays.
     fn script_window(&mut self, role: Role, slot: u32) {
         let name = role.name();
-        if !self.window_covers() {
+        if self.chest_screen().is_some() {
+            // The chest window has the character's main inventory on its left, and no trash.
+            let Some(game) = self.game.as_ref() else { return };
+            if role != Role::Main || slot as usize > game.world.main_slots.len() {
+                log::info!("script: error: the chest window has no {name} slot {slot}");
+                return;
+            }
+            let Some(layout) = self.chest_layout() else { return };
+            self.script_at(layout.slot(Role::Main, slot));
+            return;
+        }
+        if !self.character_covers() {
             log::info!("script: error: the character window isn't open, so {name} slot {slot} isn't under the mouse");
             return;
         }
@@ -695,16 +714,50 @@ impl App {
             log::info!("script: error: {name} slot {slot} is past the {count} the character has");
             return;
         }
-        let [x, y, w, h] = layout.slot(role, slot);
+        self.script_at(layout.slot(role, slot));
+    }
+
+    /// Puts the script's mouse over the centre of the rectangle `[x, y, w, h]`, as a player's would be.
+    fn script_at(&mut self, [x, y, w, h]: [f64; 4]) {
         self.script_mouse = None;
         self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
         self.cursor_inside = true;
     }
 
+    /// Puts the script's mouse over chest slot `slot` (from 1) of the open chest window. Only while the window is shown
+    /// and the slot is one of its chest's; otherwise it logs an error and the mouse stays.
+    fn script_chest(&mut self, slot: u32) {
+        let Some(screen) = self.chest_screen() else {
+            log::info!("script: error: no chest window is open, so chest slot {slot} isn't under the mouse");
+            return;
+        };
+        let count = chest::chest_slots(screen).map_or(0, |slots| slots.len());
+        if slot as usize > count {
+            log::info!("script: error: chest slot {slot} is past the {count} the chest has");
+            return;
+        }
+        let Some(layout) = self.chest_layout() else { return };
+        self.script_at(layout.slot(Role::Chest, slot));
+    }
+
+    /// Puts the script's mouse over the open chest window's limit button. Only while the window is shown and has a
+    /// limit button (its bar is sent); otherwise it logs an error and the mouse stays.
+    fn script_limit(&mut self) {
+        let Some(layout) = self.chest_layout() else {
+            log::info!("script: error: no chest window is open, so the limit button isn't under the mouse");
+            return;
+        };
+        let Some(rect) = layout.limit_button() else {
+            log::info!("script: error: the chest window has no limit button");
+            return;
+        };
+        self.script_at(rect);
+    }
+
     /// Puts the script's mouse over the crafting panel's cell of recipe `name`, at the cell's centre. Only while the
     /// window is open, the recipe's group is open and its row is in view; otherwise it logs an error and the mouse stays.
     fn script_recipe(&mut self, name: &str) {
-        if !self.window_covers() {
+        if !self.character_covers() {
             log::info!("script: error: the character window isn't open, so recipe {name} isn't under the mouse");
             return;
         }
@@ -737,7 +790,7 @@ impl App {
     /// Puts the script's mouse over the crafting panel's tab of group `group`, at the tab's centre. Only while the
     /// window is open; otherwise, or with no such group, it logs an error and the mouse stays.
     fn script_craft_tab(&mut self, group: &str) {
-        if !self.window_covers() {
+        if !self.character_covers() {
             log::info!("script: error: the character window isn't open, so tab {group} isn't under the mouse");
             return;
         }
@@ -756,7 +809,7 @@ impl App {
     /// Types `text` into the search field, one character at a time, as the keyboard would. Logs an error, and types
     /// nothing, unless the keyboard is in the field.
     fn script_type(&mut self, text: &str) {
-        if !self.window_covers() || !self.inventory.search_typing() {
+        if !self.character_covers() || !self.inventory.search_typing() {
             log::info!("script: error: nothing is typing, so {text:?} isn't typed");
             return;
         }
@@ -856,10 +909,18 @@ impl App {
         }
         // The character window takes its keys and the mouse over it, then the quickbar takes the mouse and the wheel
         // over it: nothing else of the world hears them.
-        if self.inventory_keys(input, pressed, mods) || self.window_input(input, pressed) {
+        // The chest window comes first: it is shown only with the character window shut.
+        if self.chest_input(input, pressed, mods)
+            || self.inventory_keys(input, pressed, mods)
+            || self.window_input(input, pressed)
+        {
             return;
         }
         if self.bar_input(input, pressed) {
+            return;
+        }
+        // Asking for a chest starts nothing else with the press.
+        if self.open_chest(input, pressed, mods) {
             return;
         }
         let spectate = self.opts.spectate;
@@ -1172,6 +1233,7 @@ impl App {
             if let Some(p) = game.update(renderer) {
                 self.camera.jump_to(p);
             }
+            chest_frame(game, &mut self.chest_session, Instant::now());
             applied = game.oldest_applied.take();
             dead = game.world.dead;
             // The quickbar: over the frame while the character plays and lives (not in --spectate, not dead).
@@ -1228,18 +1290,16 @@ impl App {
                 let inventory_shown = window_can_show(game, self.opts.spectate, self.opts.offscreen.is_some());
                 changed |= self.inventory.update(ui, renderer, game.gui_db(), inventory_shown, &window_view);
                 // The chest window: the open screen's chest, while the character's window is shut and can be seen.
-                let chest_on = inventory_shown
-                    && !self.inventory.is_open()
-                    && game.world.screen.as_ref().is_some_and(|s| chest::chest_slots(s).is_some());
-                let name = game
-                    .world
-                    .screen
-                    .as_ref()
+                let shown = inventory_shown && !self.inventory.is_open();
+                let name = shown_chest(game, &self.chest_session, shown)
                     .and_then(|s| game.world.entity_protos.get(&s.proto))
                     .map(|p| p.name.clone())
                     .unwrap_or_default();
-                let picture = if chest_on { game.entity_picture(&name) } else { None };
-                let screen = game.world.screen.as_ref().filter(|_| chest_on);
+                let picture = match shown_chest(game, &self.chest_session, shown) {
+                    Some(_) => game.entity_picture(&name),
+                    None => None,
+                };
+                let screen = shown_chest(game, &self.chest_session, shown);
                 let chest_view = screen.map(|s| chest::View {
                     window: renderer.size(),
                     scale: window.scale_factor(),
@@ -1292,6 +1352,10 @@ impl App {
                 self.controls.release_all();
                 self.controls.map = false;
                 self.inventory.set_open(false);
+                if self.chest_session.open_unit().is_some() {
+                    end_chest(game);
+                }
+                self.chest_session.close();
                 self.dragging = false;
                 game.hand.clear();
                 game.cancel_hand_wait();
@@ -1480,6 +1544,50 @@ enum GateHit {
     Queue(usize),
 }
 
+/// The open screen, when the chest window is shown: the screen of the unit the window opened for, with a chest, while
+/// `shown` (the character's window is shut and can be seen).
+fn shown_chest<'a>(game: &'a Game, session: &chest::Session, shown: bool) -> Option<&'a unleashed_protocol::GuiState> {
+    let screen = game.world.screen.as_ref()?;
+    (shown && session.open_unit() == Some(screen.unit) && chest::chest_slots(screen).is_some()).then_some(screen)
+}
+
+/// Closes the chest window in `game` from the client's side: sends `close` to the bridge, forgets the screen and logs
+/// the closing.
+fn end_chest(game: &mut Game) {
+    game.send(Command::CloseScreen);
+    game.world.screen = None;
+    log::info!("window: chest closed");
+}
+
+/// Applies the frame's `gui` messages to the chest window's session, and its timeouts: a window opens or closes (the
+/// bridge's closing, or a screen with no chest), a press that waited over a second is dropped, and an open window
+/// whose screen has been silent for three seconds closes (the client sends `close`).
+fn chest_frame(game: &mut Game, session: &mut chest::Session, now: Instant) {
+    for (at, gui) in game.take_screen_events() {
+        let has_chest = chest::chest_slots(&gui).is_some();
+        match session.gui(gui.unit, has_chest, gui.closed, at) {
+            chest::Event::Opened => {
+                let name = game.world.entity_protos.get(&gui.proto).map_or("", |p| p.name.as_str());
+                log::info!("window: chest {name} open");
+            }
+            chest::Event::Closed => {
+                game.world.screen = None;
+                log::info!("window: chest closed");
+            }
+            chest::Event::Kept | chest::Event::Ignored => {}
+        }
+    }
+    session.expire_press(now);
+    if session.silent(now) {
+        session.forget_open();
+        end_chest(game);
+    }
+    // A screen of another unit takes the place of the window's: the window ends without a `close`.
+    if game.world.screen.as_ref().map(|s| s.unit) != session.open_unit() {
+        session.forget_open();
+    }
+}
+
 impl App {
     /// Whether the character window can be seen: the character plays and lives, the interface's styles are read, and
     /// it is not --spectate or offscreen.
@@ -1504,11 +1612,11 @@ impl App {
         ))
     }
 
-    /// The open screen, when the chest window is shown: its chest is there, and the character's window is shut and can
-    /// be seen.
+    /// The open screen, when the chest window is shown (see [`shown_chest`]): the character's window is shut and can be
+    /// seen.
     fn chest_screen(&self) -> Option<&unleashed_protocol::GuiState> {
-        let screen = self.game.as_ref()?.world.screen.as_ref()?;
-        (!self.inventory.is_open() && self.window_shown() && chest::chest_slots(screen).is_some()).then_some(screen)
+        let shown = self.window_shown() && !self.inventory.is_open();
+        shown_chest(self.game.as_ref()?, &self.chest_session, shown)
     }
 
     /// The chest window's layout now, while it is shown (see [`App::chest_screen`]).
@@ -1569,7 +1677,35 @@ impl App {
         let window = self.window.as_ref()?;
         let scale = window.scale_factor();
         let mouse = (self.cursor.x, self.cursor.y);
-        if self.window_covers() {
+        // The chest window is over the character's (it is shown only with the character window shut).
+        if let Some(layout) = self.chest_layout() {
+            let screen = self.chest_screen()?;
+            return match layout.hit(mouse)? {
+                chest::Hit::Slot { role: Role::Chest, slot } => {
+                    let (name, _) = chest::chest_slots(screen)?.get(slot as usize - 1)?.as_ref()?;
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Item(name.clone()),
+                        anchor: layout.slot(Role::Chest, slot),
+                        shift: 0.0,
+                    })
+                }
+                chest::Hit::Slot { role, slot } => {
+                    let (name, _) = game.world.main_slots.get(slot as usize - 1)?.as_ref()?;
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Item(name.clone()),
+                        anchor: layout.slot(role, slot),
+                        shift: 0.0,
+                    })
+                }
+                chest::Hit::Limit => Some(tooltip::Target {
+                    subject: tooltip::Subject::Text(game.words()?.ui("gui", "set-inventory-bar-title").to_string()),
+                    anchor: layout.limit_button()?,
+                    shift: 0.0,
+                }),
+                _ => None,
+            };
+        }
+        if self.character_covers() {
             let layout = self.window_layout()?;
             return match self.window_point()? {
                 inventory::Hit::Slot { role, slot } => {
@@ -1608,33 +1744,6 @@ impl App {
                 _ => None,
             };
         }
-        if let Some(layout) = self.chest_layout() {
-            let screen = self.chest_screen()?;
-            return match layout.hit(mouse)? {
-                chest::Hit::Slot { role: Role::Chest, slot } => {
-                    let (name, _) = chest::chest_slots(screen)?.get(slot as usize - 1)?.as_ref()?;
-                    Some(tooltip::Target {
-                        subject: tooltip::Subject::Item(name.clone()),
-                        anchor: layout.slot(Role::Chest, slot),
-                        shift: 0.0,
-                    })
-                }
-                chest::Hit::Slot { role, slot } => {
-                    let (name, _) = game.world.main_slots.get(slot as usize - 1)?.as_ref()?;
-                    Some(tooltip::Target {
-                        subject: tooltip::Subject::Item(name.clone()),
-                        anchor: layout.slot(role, slot),
-                        shift: 0.0,
-                    })
-                }
-                chest::Hit::Limit => Some(tooltip::Target {
-                    subject: tooltip::Subject::Text(game.words()?.ui("gui", "set-inventory-bar-title").to_string()),
-                    anchor: layout.limit_button()?,
-                    shift: 0.0,
-                }),
-                _ => None,
-            };
-        }
         if let Some(n) = self.queue_point() {
             let entry = game.world.craft_queue.get(n)?;
             return Some(tooltip::Target {
@@ -1651,11 +1760,84 @@ impl App {
     }
 
     /// Whether the character window is open and can be seen: then it has the mouse everywhere.
-    fn window_covers(&self) -> bool {
+    fn character_covers(&self) -> bool {
         self.inventory.is_open() && self.window_shown()
     }
 
+    /// Whether a window of the interface is open and can be seen (the character's or the chest's): then it has the mouse
+    /// everywhere.
+    fn window_covers(&self) -> bool {
+        self.character_covers() || self.chest_screen().is_some()
+    }
+
     /// Closes the character window. A stack taken from the trash empties the hand: it can't be held outside.
+    /// Closes the chest window from the client's side (its close button, E, Escape, or the screen's silence): sends
+    /// `close` to the bridge when it is open, and drops a press that waits for it.
+    fn close_chest(&mut self) {
+        let open = self.chest_session.open_unit().is_some();
+        self.chest_session.close();
+        if let Some(game) = self.game.as_mut().filter(|_| open) {
+            end_chest(game);
+        }
+    }
+
+    /// The chest window's hit at the cursor, while it is shown.
+    fn chest_point(&self) -> Option<chest::Hit> {
+        if !self.cursor_inside {
+            return None;
+        }
+        self.chest_layout()?.hit((self.cursor.x, self.cursor.y))
+    }
+
+    /// The chest window's share of an input, while it is shown. It has the mouse on the whole screen and takes the
+    /// wheel, and does nothing with it; a press on its close button closes it. E and Escape close it too. The bar's
+    /// presses are the bar's (`bar_input`), and so are their releases. True when the window took it.
+    fn chest_input(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
+        if !pressed && matches!(input, Input::Mouse(_)) {
+            return self.chest_held.release(&input);
+        }
+        if self.chest_screen().is_none() || !pressed {
+            return false;
+        }
+        if matches!(input, Input::Key(KeyCode::Escape)) || self.keybinds.pressed(Control::OpenCharacter, input, mods) {
+            self.close_chest();
+            return true;
+        }
+        if !matches!(input, Input::Mouse(_) | Input::WheelUp | Input::WheelDown) || self.gate_hit().is_some() {
+            return false;
+        }
+        let Input::Mouse(button) = input else { return true };
+        self.chest_held.press(input);
+        if matches!(self.chest_point(), Some(chest::Hit::Close)) && button == MouseButton::Left {
+            self.close_chest();
+        }
+        true
+    }
+
+    /// Asks the bridge to open the chest under the cursor, when the open-gui control is pressed with no window open,
+    /// the cursor on a container, and the hand doing nothing on a click (so the press is the chest's). The window opens
+    /// with the screen the bridge sends back (see `chest::Session`). True when the press asked.
+    fn open_chest(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
+        if !pressed || !self.keybinds.pressed(Control::OpenGui, input, mods) {
+            return false;
+        }
+        if self.controls.map || self.inventory.is_open() || self.chest_session.open_unit().is_some() {
+            return false;
+        }
+        if !self.window_shown() {
+            return false;
+        }
+        let Some(game) = self.game.as_mut() else { return false };
+        let Some(target) = game.building_target().filter(|t| t.unit != 0) else { return false };
+        let kind = game.world.entity_protos.get(&target.proto).map(|p| p.kind.as_str());
+        if !matches!(kind, Some("container" | "logistic-container")) || !game.hand_click_is_nothing() {
+            return false;
+        }
+        game.send(Command::Open { target });
+        self.chest_session.press(target.unit, Instant::now());
+        true
+    }
+
     fn close_window(&mut self) {
         self.inventory.set_open(false);
         let Some(game) = self.game.as_mut() else { return };
@@ -1732,7 +1914,7 @@ impl App {
             }
             return hit.is_some();
         };
-        if hit.is_none() && !self.window_covers() {
+        if hit.is_none() && !self.character_covers() {
             return false;
         }
         // A press is remembered, so that its release is the window's too.
@@ -1791,7 +1973,7 @@ impl App {
     /// focus-search key does nothing. Escape closes the search, Backspace takes the last character off, and the other
     /// presses add their `text` (the control characters aren't added), up to the most a search takes.
     fn typed(&mut self, code: Option<KeyCode>, text: Option<&str>) -> bool {
-        if !self.window_covers() || !self.inventory.search_typing() {
+        if !self.character_covers() || !self.inventory.search_typing() {
             return false;
         }
         if let Some(code) = code {
