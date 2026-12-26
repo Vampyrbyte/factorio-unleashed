@@ -2062,13 +2062,39 @@ local function keep_health()
   end
 end
 
+-- Cancels everything in the character's crafting queue, from its last entry, as a player's cancel does: the
+-- ingredients go back to the character (and the prerequisites with them). Errors are left out (pcall).
+local function cancel_crafting(character)
+  local ok, queue = pcall(function() return character.crafting_queue end)
+  if not ok or not queue then return end
+  for i = #queue, 1, -1 do
+    pcall(character.cancel_crafting, { index = i, count = queue[i].count })
+  end
+end
+
+-- The character's crafting queue as [[NAME, COUNT, PREREQUISITE], ...] in the queue's order (the entry being made
+-- first). Empty when there is none.
+local function queue_state(character)
+  local out = {}
+  local ok, queue = pcall(function() return character and character.crafting_queue end)
+  if ok and queue then
+    for _, entry in ipairs(queue) do
+      local recipe = type(entry.recipe) == "table" and entry.recipe.name or entry.recipe
+      out[#out + 1] = { tostring(recipe), entry.count, entry.prerequisite and true or false }
+    end
+  end
+  return out
+end
+
 -- {"t":"setup","research":true,"items":[[name, count], ...],"quickbar":[name or "", ...],
 --  "clear":R,"place":[{"name":N,"dx":DX,"dy":DY,"dir":D,"type":T,"ghost":G}, ...],"x":X,"y":Y}: gets player 1
 -- ready for a play case: every technology researched, the items in its character's main inventory, and
--- the quickbar's first slots (page 1 first) set to the names given ("" leaves a slot alone).
+-- the quickbar's first slots (page 1 first) set to the names given ("" leaves a slot alone). A setup with a
+-- "quickbar" key, even [], first clears all 100 quickbar slots and puts rows 1 and 2 on pages 1 and 2.
 -- "clear" (a number R) clears the square of R tiles either side of the tile (X,Y) to grass, and "place"
 -- builds each entity at (X+DX, Y+DY), facing D (defines.direction: 0 north, 4 east, 8 south, 12 west,
--- default 0); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead; M true
+-- default 0); "insert" ([[NAME, COUNT], ...]) puts those items into the entity once it is built (a chest's
+-- contents); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead; M true
 -- orders the entity's deconstruction (its red cross, as the player's own mark), not for a ghost.
 -- A, a number, sets the amount of a resource such as iron-ore ("amount":A in an entry), and "way" the piece of a
 -- cliff ("west-to-east"), whose spot must be on the cliffs' grid of 4 tiles. "blast_after":N throws a cliff explosive at
@@ -2084,7 +2110,10 @@ end
 -- A `place` entity may have "recipe": NAME, set on it with set_recipe after it is built (a crafting machine's
 -- recipe). One that can't be set is added to `missing` as "recipe NAME".
 -- Each item named in `items` is first taken out of the main inventory altogether, so the count it ends with is the
--- setup's own, not what an earlier case left there.
+-- setup's own, not what an earlier case left there. A setup with `items` also empties the character's trash and
+-- clears the filters of its main inventory's slots. It also cancels the character's crafting queue (cancel_crafting).
+-- Every setup sets the character's crafting speed modifier to its "craft_speed" (a number; 0 when none), so -0.99
+-- keeps the crafts from finishing while the case runs.
 -- It also calms the enemies within 200 tiles of the spot (calm_enemies), so no attack disturbs the case.
 -- A `place` entity may have "force": "enemy", built for the enemy force instead of the player's.
 -- "guns": [[GUN, AMMO, COUNT], ...] sets the character's guns (see set_guns). "fight": true turns the cease-fires
@@ -2125,10 +2154,22 @@ local function play_setup(msg)
   calm_enemies(player.surface, cx, cy)
   if msg.fight then fight_enemies() end
   place_entities(player.surface, cx, cy, msg.place, missing)
+  -- Every setup crafts at the game's speed unless it says otherwise (craft_speed; a case sets -0.99 to keep crafts
+  -- from finishing while it runs). A setup with items first cancels the character's crafting queue, so that the
+  -- ingredients come back before the items are counted.
+  pcall(function() player.character.character_crafting_speed_modifier = tonumber(msg.craft_speed) or 0 end)
+  if msg.items ~= nil then cancel_crafting(player.character) end
   for _, it in ipairs(msg.items or {}) do
     local name = tostring(it[1])
     local had = inventory.get_item_count(name)
     if had > 0 then inventory.remove { name = name, count = had } end
+  end
+  if msg.only_items then
+    -- Nothing but the setup's items: what earlier cases left would shift the sorted slot numbers.
+    for i = 1, #inventory do
+      pcall(inventory.set_filter, i, nil)
+    end
+    inventory.clear()
   end
   for _, it in ipairs(msg.items or {}) do
     local name, count = tostring(it[1]), tonumber(it[2]) or 1
@@ -2136,6 +2177,22 @@ local function play_setup(msg)
     if not ok or got < count then
       missing[#missing + 1] = name
     end
+  end
+  if msg.items ~= nil then
+    -- A setup with items starts the character's trash empty and with no slot filters, as the window's cases need.
+    local trash = player.character and player.character.get_inventory(defines.inventory.character_trash)
+    if trash then trash.clear() end
+    for i = 1, #inventory do
+      pcall(inventory.set_filter, i, nil)
+    end
+  end
+  if msg.quickbar ~= nil then
+    -- A setup with a quickbar starts from an empty one: all 100 slots cleared, rows 1 and 2 on pages 1 and 2.
+    for i = 1, 100 do
+      pcall(player.set_quick_bar_slot, math.ceil(i / 10), (i - 1) % 10 + 1, nil)
+    end
+    pcall(player.set_active_quick_bar_page, 1, 1)
+    pcall(player.set_active_quick_bar_page, 2, 2)
   end
   for i, name in ipairs(msg.quickbar or {}) do
     if name ~= "" then
@@ -2201,6 +2258,128 @@ end
 -- "force" field. "gun" is the name of the character's selected gun, left out when there is none.
 -- "stands" is {"dx","dy"}, the character's position in tiles from the tile's corner, left out without one.
 -- "character" is the character's unit number, 0 when there is none (a respawn gives a new one).
+-- "quickbar" is {"N": NAME} for each filled quickbar slot N (1 to 100: page 1's slots, then page 2's, ...), and
+-- "quickbar_pages" is the pages of rows 1 and 2 (a list). Both are read from the game, as the player has them.
+-- "trash" is {NAME: COUNT} for the character's trash slots; "slots" is {"N": [NAME, COUNT]} for each filled slot N of
+-- the main inventory; "filters" is {"N": NAME} for each main slot with a filter. All are read from the game.
+-- "queue" is the character's crafting queue as [[NAME, COUNT, PREREQUISITE], ...] (see queue_state).
+-- With "chest", a [dx, dy], the reply has "chest_slots" ({"N": [NAME, COUNT]} for the filled slots of the chest at
+-- (X + dx, Y + dy), as "slots" does) and "chest_bar" (the chest's limit as its usable slots: get_bar() - 1). Both are
+-- left out when the request has no "chest", and nil when there is no chest there.
+local function quickbar_state(player)
+  local items = {}
+  for i = 1, 100 do
+    local ok, slot = pcall(player.get_quick_bar_slot, math.ceil(i / 10), (i - 1) % 10 + 1)
+    -- An empty slot answers nil; one with something that isn't an item filter has no name.
+    local okn, name = pcall(function() return slot and slot.filter and slot.filter.name end)
+    if ok and okn and name then items[tostring(i)] = name end
+  end
+  local pages = {}
+  for row = 1, 2 do
+    local ok, page = pcall(player.get_active_quick_bar_page, row)
+    pages[row] = ok and page or row
+  end
+  return items, pages
+end
+
+-- The character's trash contents as {NAME: COUNT}, its main inventory's filled slots as {"N": [NAME, COUNT]}, and the
+-- main inventory's slot filters as {"N": NAME} (filtered slots only). Read by pcall where the game may refuse.
+local function inventory_state(player)
+  local character = player.character
+  local trash, slots, filters = {}, {}, {}
+  local main = character and character.get_main_inventory()
+  if main then
+    for i = 1, #main do
+      local stack = main[i]
+      if stack.valid_for_read then slots[tostring(i)] = { stack.name, stack.count } end
+      local okf, filter = pcall(main.get_filter, i)
+      if okf and filter then
+        local name = type(filter) == "table" and filter.name or filter
+        filters[tostring(i)] = type(name) == "string" and name or name.name
+      end
+    end
+  end
+  local okt, tr = pcall(function() return character and character.get_inventory(defines.inventory.character_trash) end)
+  if okt and tr then
+    for _, it in ipairs(tr.get_contents()) do
+      trash[it.name] = (trash[it.name] or 0) + it.count
+    end
+  end
+  return trash, slots, filters
+end
+
+-- The chest at the tile (x, y) as its filled slots {"N": [NAME, COUNT]} and its limit: get_bar() - 1, the slots that
+-- take items (the whole chest's count when there is no limit). Both nil when no container is there. Read by pcall,
+-- as the other inventories are.
+local function chest_state(surface, x, y)
+  local found = surface.find_entities_filtered {
+    area = { { x, y }, { x + 1, y + 1 } },
+    type = { "container", "logistic-container" },
+  }
+  local e = found[1]
+  if not e then return nil, nil end
+  local slots = {}
+  local okc, inv = pcall(function() return e.get_inventory(defines.inventory.chest) end)
+  if not okc or not inv then return {}, nil end
+  for i = 1, #inv do
+    local stack = inv[i]
+    if stack.valid_for_read then slots[tostring(i)] = { stack.name, stack.count } end
+  end
+  local okb, bar = pcall(function() return inv.get_bar() end)
+  return slots, (okb and bar) and bar - 1 or nil
+end
+
+-- The machine at [dx, dy] of the request, as its places: {role: {"N": [NAME, COUNT]}} for input, output, fuel, burnt
+-- and modules (a place with nothing is left out), and its recipe's name ("" for none). Each inventory is read by pcall,
+-- as a type may not have it. Nil when there is no entity there.
+local function machine_state(surface, x, y)
+  local found = surface.find_entities_filtered {
+    area = { { x, y }, { x + 1, y + 1 } },
+    type = { "assembling-machine", "furnace", "lab", "mining-drill", "boiler" },
+  }
+  local e = found[1]
+  if not e then return nil, nil end
+  -- The slots of the first of these inventories that this version of the game and this entity have.
+  local function places(names)
+    local out = {}
+    for _, name in ipairs(names or {}) do
+      local ok, inv = pcall(function() return e.get_inventory(defines.inventory[name]) end)
+      if ok and inv then
+        for i = 1, #inv do
+          local stack = inv[i]
+          if stack.valid_for_read then out[tostring(i)] = { stack.name, stack.count } end
+        end
+        return out
+      end
+    end
+    return out
+  end
+  local names = ({
+    ["assembling-machine"] = {
+      input = { "crafter_input", "assembling_machine_input" },
+      output = { "crafter_output", "assembling_machine_output" },
+      modules = { "crafter_modules", "assembling_machine_modules" },
+    },
+    furnace = {
+      input = { "crafter_input", "furnace_source" },
+      output = { "crafter_output", "furnace_result" },
+      modules = { "crafter_modules", "furnace_modules" },
+    },
+    lab = { input = { "lab_input" }, modules = { "lab_modules" } },
+    ["mining-drill"] = { modules = { "mining_drill_modules" } },
+    boiler = {},
+  })[e.type]
+  local slots = {
+    input = places(names.input),
+    output = places(names.output),
+    fuel = places({ "fuel" }),
+    burnt = places({ "burnt_result" }),
+    modules = places(names.modules),
+  }
+  local okr, recipe = pcall(function() return e.get_recipe() end)
+  return slots, (okr and recipe) and recipe.name or ""
+end
+
 local function state(msg)
   local player = game.get_player(1)
   if not player then
@@ -2277,9 +2456,25 @@ local function state(msg)
   local slot = guns and index and guns[index]
   if slot and slot.valid_for_read then gun = slot.name end
   local unit = character and character.unit_number or 0
+  local quickbar, quickbar_pages = quickbar_state(player)
+  local trash, slots, filters = inventory_state(player)
+  -- The chest at [dx, dy] of the request, when it is asked for: its slots and its limit.
+  local chest_slots, chest_bar
+  if type(msg.chest) == "table" then
+    chest_slots, chest_bar = chest_state(player.surface, cx + math.floor(tonumber(msg.chest[1]) or 0),
+      cy + math.floor(tonumber(msg.chest[2]) or 0))
+  end
+  -- The machine at [dx, dy] of the request, when it is asked for: its places and its recipe.
+  local machine_slots, machine_recipe
+  if type(msg.machine) == "table" then
+    machine_slots, machine_recipe = machine_state(player.surface, cx + math.floor(tonumber(msg.machine[1]) or 0),
+      cy + math.floor(tonumber(msg.machine[2]) or 0))
+  end
   return {
     t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
-    character = unit,
+    machine_slots = machine_slots, machine_recipe = machine_recipe,
+    character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages, trash = trash, slots = slots,
+    filters = filters, queue = queue_state(character), chest_slots = chest_slots, chest_bar = chest_bar,
     -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.
     stands = character and { dx = round256(character.position.x - cx), dy = round256(character.position.y - cy) } or nil,
   }

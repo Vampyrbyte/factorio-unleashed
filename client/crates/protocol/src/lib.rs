@@ -70,7 +70,7 @@ pub struct HeldStack {
 }
 
 /// What the caller asks the network thread to send.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Stream the square of chunks around `centre` reaching `radius` chunks out.
     Subscribe {
@@ -231,6 +231,123 @@ pub enum Command {
     },
     /// Ask for the dead character's respawn (`respawn`): the bridge starts the game's own respawn.
     Respawn,
+    /// Put `item` in the quickbar's slot `slot` (1 to 100, page-major; "" clears it) (`qb_set`).
+    QuickbarSet {
+        slot: u32,
+        item: String,
+    },
+    /// Turn quickbar row `row` (1 to 4, the top first) to page `page` (1 to 10) (`qb_page`).
+    QuickbarPage {
+        row: u32,
+        page: u32,
+    },
+    /// Move `n` of the stack in `from`'s slot `fi` (1-based) into `to`'s slot `ti` (1-based): `n` 0 moves the whole
+    /// stack (`move`, no `n` sent then). `unit`: the open screen's entity (sent as `u`) when a role is its `chest`.
+    Move {
+        from: Role,
+        fi: u32,
+        to: Role,
+        ti: u32,
+        n: u32,
+        unit: Option<u64>,
+    },
+    /// Factorio's Shift or Ctrl click on slot `fi` (1-based) of `from` (`xfer`): see `TransferKind`. `unit` as for
+    /// `Move`.
+    Transfer {
+        from: Role,
+        fi: u32,
+        kind: TransferKind,
+        unit: Option<u64>,
+    },
+    /// Open the machine screen of the entity `target` (`open`), within the character's reach.
+    Open {
+        target: Target,
+    },
+    /// Close the open machine screen (`close`).
+    CloseScreen,
+    /// Set the open chest's limit: machines may use its first `n` slots (`set_bar`).
+    SetBar {
+        unit: u64,
+        n: u32,
+    },
+    /// Set the main inventory slot `slot`'s filter (1-based) to `item`; "" clears it (`inv_filter`).
+    InventoryFilter {
+        slot: u32,
+        item: String,
+    },
+    /// Craft `n` of `recipe` by hand (`craft`): as many as can be made when `n` is more (the bridge caps it).
+    Craft {
+        recipe: String,
+        n: u32,
+    },
+    /// Take `n` off the crafting queue's entry `i` (its index in `cq`), and give back what it had used (`cancel_craft`).
+    CancelCraft {
+        i: u32,
+        n: u32,
+    },
+    /// Set the open machine's recipe (`set_recipe`), or clear it with None (sent as `""`). `unit` is the screen's.
+    SetRecipe {
+        unit: u64,
+        recipe: Option<String>,
+    },
+}
+
+/// An inventory the window shows: a character's main inventory or trash slots, or an open screen's slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Main,
+    Trash,
+    /// The open machine screen's chest (`gui`'s `chest` role).
+    Chest,
+    /// A machine's ingredient slots (`input`), its product slots (`output`), its fuel (`fuel`), its burnt results
+    /// (`burnt`) and its module slots (`modules`). These are for the wire only: the client's slot lists treat
+    /// them as empty (see the machine window's joined list).
+    Input,
+    Output,
+    Fuel,
+    Burnt,
+    Modules,
+}
+
+impl Role {
+    /// The role's name in the protocol (`from`, `to`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Main => "main",
+            Role::Trash => "trash",
+            Role::Chest => "chest",
+            Role::Input => "input",
+            Role::Output => "output",
+            Role::Fuel => "fuel",
+            Role::Burnt => "burnt",
+            Role::Modules => "modules",
+        }
+    }
+}
+
+/// What a Shift or Ctrl click on a slot does (`xfer`'s `k`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferKind {
+    /// Shift + left: the whole stack.
+    Stack,
+    /// Shift + right: the smaller half, at least 1.
+    Half,
+    /// Ctrl + left: every stack of that item.
+    All,
+    /// Ctrl + right: the smaller half of each of its stacks.
+    AllHalf,
+}
+
+impl TransferKind {
+    /// The kind's name in the protocol (`k`).
+    pub fn name(self) -> &'static str {
+        match self {
+            TransferKind::Stack => "stack",
+            TransferKind::Half => "half",
+            TransferKind::All => "all",
+            TransferKind::AllHalf => "allhalf",
+        }
+    }
 }
 
 /// What a `shoot` command aims at.
@@ -447,7 +564,18 @@ impl Session {
             | Command::Redo { .. }
             | Command::Shoot { .. }
             | Command::Gun { .. }
-            | Command::Respawn) => command_json(&c),
+            | Command::Respawn
+            | Command::QuickbarSet { .. }
+            | Command::QuickbarPage { .. }
+            | Command::Move { .. }
+            | Command::Transfer { .. }
+            | Command::Open { .. }
+            | Command::CloseScreen
+            | Command::SetBar { .. }
+            | Command::InventoryFilter { .. }
+            | Command::Craft { .. }
+            | Command::CancelCraft { .. }
+            | Command::SetRecipe { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -691,6 +819,38 @@ fn command_json(c: &Command) -> Vec<Value> {
         }
         Command::Gun { slot } => json!({"t": "gun", "i": slot}),
         Command::Respawn => json!({"t": "respawn"}),
+        Command::QuickbarSet { slot, item } => json!({"t": "qb_set", "i": slot, "item": item}),
+        Command::QuickbarPage { row, page } => json!({"t": "qb_page", "r": row, "p": page}),
+        Command::Move { from, fi, to, ti, n, unit } => {
+            let mut m = json!({"t": "move", "from": from.name(), "fi": fi, "to": to.name(), "ti": ti});
+            if *n > 0 {
+                m["n"] = json!(n);
+            }
+            if let Some(unit) = unit {
+                m["u"] = json!(unit);
+            }
+            m
+        }
+        Command::Transfer { from, fi, kind, unit } => {
+            let mut m = json!({"t": "xfer", "from": from.name(), "fi": fi, "k": kind.name()});
+            if let Some(unit) = unit {
+                m["u"] = json!(unit);
+            }
+            m
+        }
+        Command::Open { target: t } => {
+            let mut m = json!({"t": "open"});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            m
+        }
+        Command::CloseScreen => json!({"t": "close"}),
+        Command::SetBar { unit, n } => json!({"t": "set_bar", "u": unit, "n": n}),
+        Command::InventoryFilter { slot, item } => json!({"t": "inv_filter", "i": slot, "item": item}),
+        Command::Craft { recipe, n } => json!({"t": "craft", "recipe": recipe, "n": n}),
+        Command::CancelCraft { i, n } => json!({"t": "cancel_craft", "i": i, "n": n}),
+        Command::SetRecipe { unit, recipe } => {
+            json!({"t": "set_recipe", "u": unit, "recipe": recipe.clone().unwrap_or_default()})
+        }
         _ => return Vec::new(),
     };
     vec![m]
@@ -1073,5 +1233,79 @@ mod tests {
     #[test]
     fn respawn_is_a_bare_command() {
         assert_eq!(command_json(&Command::Respawn), [json!({"t": "respawn"})]);
+    }
+
+    #[test]
+    fn the_quickbar_commands_say_their_slot_item_row_and_page() {
+        let set = Command::QuickbarSet { slot: 13, item: "iron-chest".into() };
+        assert_eq!(command_json(&set), [json!({"t": "qb_set", "i": 13, "item": "iron-chest"})]);
+        let clear = Command::QuickbarSet { slot: 1, item: String::new() };
+        assert_eq!(command_json(&clear), [json!({"t": "qb_set", "i": 1, "item": ""})]);
+        assert_eq!(command_json(&Command::QuickbarPage { row: 2, page: 7 }), [json!({"t": "qb_page", "r": 2, "p": 7})]);
+    }
+
+    #[test]
+    fn the_inventory_commands_say_their_roles_slots_and_kinds() {
+        let whole = Command::Move { from: Role::Main, fi: 4, to: Role::Trash, ti: 1, n: 0, unit: None };
+        assert_eq!(command_json(&whole), [json!({"t": "move", "from": "main", "fi": 4, "to": "trash", "ti": 1})]);
+        let one = Command::Move { from: Role::Trash, fi: 2, to: Role::Main, ti: 9, n: 1, unit: None };
+        assert_eq!(command_json(&one), [json!({"t": "move", "from": "trash", "fi": 2, "to": "main", "ti": 9, "n": 1})]);
+        let shift = Command::Transfer { from: Role::Main, fi: 1, kind: TransferKind::Stack, unit: None };
+        assert_eq!(command_json(&shift), [json!({"t": "xfer", "from": "main", "fi": 1, "k": "stack"})]);
+        for (kind, name) in
+            [(TransferKind::Half, "half"), (TransferKind::All, "all"), (TransferKind::AllHalf, "allhalf")]
+        {
+            let c = Command::Transfer { from: Role::Main, fi: 3, kind, unit: None };
+            assert_eq!(command_json(&c), [json!({"t": "xfer", "from": "main", "fi": 3, "k": name})]);
+        }
+        let chest_move = Command::Move { from: Role::Chest, fi: 2, to: Role::Main, ti: 1, n: 0, unit: Some(7) };
+        assert_eq!(
+            command_json(&chest_move),
+            [json!({"t": "move", "from": "chest", "fi": 2, "to": "main", "ti": 1, "u": 7})],
+            "the unit goes with a chest's move"
+        );
+        let chest_shift = Command::Transfer { from: Role::Chest, fi: 4, kind: TransferKind::Half, unit: Some(7) };
+        assert_eq!(command_json(&chest_shift), [json!({"t": "xfer", "from": "chest", "fi": 4, "k": "half", "u": 7})]);
+    }
+
+    #[test]
+    fn the_screen_commands_say_their_target_and_limit() {
+        let target = Target { unit: 7, proto: 3, x: 512, y: -256 };
+        assert_eq!(
+            command_json(&Command::Open { target }),
+            [json!({"t": "open", "u": 7, "p": 3, "x": 512, "y": -256})]
+        );
+        assert_eq!(command_json(&Command::CloseScreen), [json!({"t": "close"})]);
+        assert_eq!(command_json(&Command::SetBar { unit: 7, n: 16 }), [json!({"t": "set_bar", "u": 7, "n": 16})]);
+    }
+
+    #[test]
+    fn set_recipe_sends_the_recipe_or_an_empty_string_for_none() {
+        let set = Command::SetRecipe { unit: 9, recipe: Some("gear".into()) };
+        assert_eq!(command_json(&set), [json!({"t": "set_recipe", "u": 9, "recipe": "gear"})]);
+        let clear = Command::SetRecipe { unit: 9, recipe: None };
+        assert_eq!(command_json(&clear), [json!({"t": "set_recipe", "u": 9, "recipe": ""})]);
+    }
+
+    #[test]
+    fn the_machine_roles_have_their_protocol_names() {
+        let names = [Role::Input, Role::Output, Role::Fuel, Role::Burnt, Role::Modules].map(Role::name);
+        assert_eq!(names, ["input", "output", "fuel", "burnt", "modules"]);
+    }
+
+    #[test]
+    fn the_inventory_filters_say_their_slot_and_item() {
+        let set = Command::InventoryFilter { slot: 5, item: "iron-plate".into() };
+        assert_eq!(command_json(&set), [json!({"t": "inv_filter", "i": 5, "item": "iron-plate"})]);
+        let clear = Command::InventoryFilter { slot: 5, item: String::new() };
+        assert_eq!(command_json(&clear), [json!({"t": "inv_filter", "i": 5, "item": ""})]);
+    }
+
+    #[test]
+    fn the_crafting_commands_say_their_recipe_count_and_index() {
+        let craft = Command::Craft { recipe: "iron-chest".into(), n: 5 };
+        assert_eq!(command_json(&craft), [json!({"t": "craft", "recipe": "iron-chest", "n": 5})]);
+        let cancel = Command::CancelCraft { i: 3, n: 1 };
+        assert_eq!(command_json(&cancel), [json!({"t": "cancel_craft", "i": 3, "n": 1})]);
     }
 }
