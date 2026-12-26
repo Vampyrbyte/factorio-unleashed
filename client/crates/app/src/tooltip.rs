@@ -102,6 +102,8 @@ pub enum Subject {
     Item(String),
     Recipe(String),
     Group(String),
+    /// A line of text in a dark box, as a crafting group's tab has (the chest's limit button).
+    Text(String),
 }
 
 /// A box to show: what it is about, and where it hangs. `anchor` is a rectangle in window pixels (a slot's, or a
@@ -602,6 +604,7 @@ fn tips_for(
     match subject {
         Subject::Item(name) => vec![item_tip(name, words, &gui.stack_sizes)],
         Subject::Group(group) => vec![group_tip(group, words)],
+        Subject::Text(text) => vec![Tip { parts: vec![Part::Name(text.clone())] }],
         Subject::Recipe(name) => {
             let Some(recipe) = recipes.iter().find(|r| &r.name == name) else { return Vec::new() };
             let mut tips = vec![recipe_tip(recipe, recipes, words, counts)];
@@ -969,6 +972,13 @@ mod tests {
         assert!(ats[1][1] >= ats[0][1] + 50.0 + 5.0 - 1e-9, "the product's box starts below the recipe's");
         assert!(ats[1][1] + 40.0 <= slot[1] + 1e-9, "the product's box ends above the slot");
         assert!(stack_at(slot, &[], 5.0, 8.0, window).is_empty());
+    }
+
+    #[test]
+    fn a_text_subject_is_its_text_in_a_dark_box_too() {
+        let tips =
+            tips_for(&Subject::Text("Set limit".into()), &Words::default(), &GuiDb::default(), &[], &HashMap::new());
+        assert_eq!(tips, [Tip { parts: vec![Part::Name("Set limit".into())] }]);
     }
 
     #[test]

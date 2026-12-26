@@ -749,6 +749,11 @@ impl Game {
         self.graphics.as_ref()?.db.as_ref().map(|db| &db.words)
     }
 
+    /// An entity's picture layers for a window, once the graphics data is read (None until then, and without an install).
+    pub fn entity_picture(&mut self, name: &str) -> Option<std::sync::Arc<Vec<unleashed_assets::Layer>>> {
+        self.graphics.as_mut()?.entity_picture(name)
+    }
+
     /// Sprites requested and still loading.
     pub fn pending_sprites(&self) -> usize {
         self.graphics.as_ref().map_or(0, |g| g.pending())

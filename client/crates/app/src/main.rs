@@ -7,6 +7,7 @@ mod belt_drag;
 mod belt_sim;
 mod belts;
 mod camera;
+mod chest;
 mod control;
 mod craft_queue;
 mod crafting;
@@ -377,6 +378,9 @@ struct App {
     bar_held: quickbar::Held<Input>,
     /// The character window (E): whether it is open, and what it was last drawn from.
     inventory: inventory::Window,
+    /// The chest window of an open machine screen, shown while the character window is shut: what it was last drawn
+    /// from.
+    chest: chest::Window,
     /// The mouse buttons the window took on a press: their releases are its too, wherever the cursor is then.
     inventory_held: quickbar::Held<Input>,
     /// The crafting queue at the bottom left, as it was last drawn.
@@ -425,6 +429,7 @@ impl App {
             bar: quickbar::Bar::default(),
             bar_held: quickbar::Held::default(),
             inventory: inventory::Window::default(),
+            chest: chest::Window::default(),
             inventory_held: quickbar::Held::default(),
             craft_queue: craft_queue::Queue::default(),
             hand_item: quickbar::HandItem::default(),
@@ -1222,6 +1227,37 @@ impl App {
                 };
                 let inventory_shown = window_can_show(game, self.opts.spectate, self.opts.offscreen.is_some());
                 changed |= self.inventory.update(ui, renderer, game.gui_db(), inventory_shown, &window_view);
+                // The chest window: the open screen's chest, while the character's window is shut and can be seen.
+                let chest_on = inventory_shown
+                    && !self.inventory.is_open()
+                    && game.world.screen.as_ref().is_some_and(|s| chest::chest_slots(s).is_some());
+                let name = game
+                    .world
+                    .screen
+                    .as_ref()
+                    .and_then(|s| game.world.entity_protos.get(&s.proto))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                let picture = if chest_on { game.entity_picture(&name) } else { None };
+                let screen = game.world.screen.as_ref().filter(|_| chest_on);
+                let chest_view = screen.map(|s| chest::View {
+                    window: renderer.size(),
+                    scale: window.scale_factor(),
+                    bar_height: quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows)
+                        .bar()[3],
+                    main: &game.world.main_slots,
+                    filters: &game.world.main_filters,
+                    hand: &game.hand,
+                    cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
+                    chest: chest::chest_slots(s).unwrap_or_default(),
+                    status: s.status.as_deref(),
+                    bar: s.bar,
+                    name: &name,
+                    picture: picture.as_deref().map(Vec::as_slice),
+                    words: game.words().unwrap_or(&no_words),
+                    aim: chest::Aim::default(),
+                });
+                changed |= self.chest.update(ui, renderer, game.gui_db(), chest_view.as_ref());
                 // The item in the hand hangs at the mouse while the mouse is over the interface.
                 let held_item = game.hand.item.as_deref().zip(over_ui.then_some([self.cursor.x, self.cursor.y]));
                 let shown =
@@ -1239,6 +1275,7 @@ impl App {
                 if changed {
                     let quads = [
                         self.inventory.quads(),
+                        self.chest.quads(),
                         self.bar.quads(),
                         self.craft_queue.quads(),
                         self.hand_item.quads(),
@@ -1467,6 +1504,30 @@ impl App {
         ))
     }
 
+    /// The open screen, when the chest window is shown: its chest is there, and the character's window is shut and can
+    /// be seen.
+    fn chest_screen(&self) -> Option<&unleashed_protocol::GuiState> {
+        let screen = self.game.as_ref()?.world.screen.as_ref()?;
+        (!self.inventory.is_open() && self.window_shown() && chest::chest_slots(screen).is_some()).then_some(screen)
+    }
+
+    /// The chest window's layout now, while it is shown (see [`App::chest_screen`]).
+    fn chest_layout(&self) -> Option<chest::Layout> {
+        let game = self.game.as_ref()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let screen = self.chest_screen()?;
+        let bar = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar();
+        Some(chest::Layout::new(
+            renderer.size(),
+            window.scale_factor(),
+            game.world.main_slots.len() as u32,
+            chest::chest_slots(screen)?.len() as u32,
+            screen.bar.is_some(),
+            bar[3],
+        ))
+    }
+
     /// The crafting panel's grid now, for the window's layout.
     fn crafting_grid(&self, layout: &inventory::Layout) -> crafting::Grid {
         inventory::crafting_grid(layout, self.inventory.crafting_pages(), self.inventory.crafting())
@@ -1544,6 +1605,33 @@ impl App {
                         shift: 0.0,
                     })
                 }
+                _ => None,
+            };
+        }
+        if let Some(layout) = self.chest_layout() {
+            let screen = self.chest_screen()?;
+            return match layout.hit(mouse)? {
+                chest::Hit::Slot { role: Role::Chest, slot } => {
+                    let (name, _) = chest::chest_slots(screen)?.get(slot as usize - 1)?.as_ref()?;
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Item(name.clone()),
+                        anchor: layout.slot(Role::Chest, slot),
+                        shift: 0.0,
+                    })
+                }
+                chest::Hit::Slot { role, slot } => {
+                    let (name, _) = game.world.main_slots.get(slot as usize - 1)?.as_ref()?;
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Item(name.clone()),
+                        anchor: layout.slot(role, slot),
+                        shift: 0.0,
+                    })
+                }
+                chest::Hit::Limit => Some(tooltip::Target {
+                    subject: tooltip::Subject::Text(game.words()?.ui("gui", "set-inventory-bar-title").to_string()),
+                    anchor: layout.limit_button()?,
+                    shift: 0.0,
+                }),
                 _ => None,
             };
         }
@@ -2101,6 +2189,7 @@ fn tip_name(subject: Option<&tooltip::Subject>) -> String {
         Some(tooltip::Subject::Item(name)) => format!("item {name}"),
         Some(tooltip::Subject::Recipe(name)) => format!("recipe {name}"),
         Some(tooltip::Subject::Group(name)) => format!("group {name}"),
+        Some(tooltip::Subject::Text(text)) => format!("text {text}"),
         None => "none".to_string(),
     }
 }

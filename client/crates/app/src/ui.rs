@@ -11,7 +11,7 @@ use std::sync::Arc;
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont};
 use anyhow::anyhow;
 use unleashed_assets::gui::{FontStyle, GuiDb, Look, Piece, font_files};
-use unleashed_assets::{Install, Layer, SpriteLoader, SpriteRect};
+use unleashed_assets::{Install, Layer, LayerKind, SpriteLoader, SpriteRect};
 use unleashed_render::{Renderer, UiQuad, UiRegion};
 
 /// An item's icon box at interface scale 1 (px).
@@ -330,6 +330,20 @@ impl Ui {
             let mut tint = layer.tint;
             tint[3] *= alpha;
             out.push(quad([x, y, size, size], region, tint));
+        }
+    }
+
+    /// An entity's picture: its `layers` (shadows left out), each drawn at its own size, `rect` pixels times its scale
+    /// and `s`, its middle at `middle` (window pixels) moved by its shift in 32 pixel steps. Used for a machine's
+    /// picture in a window, at interface scale `s`.
+    pub fn picture(&mut self, out: &mut Vec<UiQuad>, layers: &[Layer], middle: [f64; 2], s: f64) {
+        for layer in layers.iter().filter(|layer| layer.kind != LayerKind::Shadow) {
+            let Some(region) = self.region(&layer.rect) else { continue };
+            let w = f64::from(layer.rect.w) * f64::from(layer.scale) * s;
+            let h = f64::from(layer.rect.h) * f64::from(layer.scale) * s;
+            let x = middle[0] + f64::from(layer.shift[0]) * ICON * s - w / 2.0;
+            let y = middle[1] + f64::from(layer.shift[1]) * ICON * s - h / 2.0;
+            out.push(quad([x, y, w, h], region, layer.tint));
         }
     }
 

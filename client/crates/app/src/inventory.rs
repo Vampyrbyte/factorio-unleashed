@@ -18,18 +18,18 @@ use crate::ui::{Align, BLACK, ICON, TextAt, Ui, WHITE};
 // The window's measures at interface scale 1 (px), as the game has them.
 
 /// The gap from the window's edge to a panel, and between two panels.
-const EDGE: f64 = 12.0;
-const GAP: f64 = 12.0;
+pub const EDGE: f64 = 12.0;
+pub const GAP: f64 = 12.0;
 /// A panel's width, and its height with up to 11 rows of main slots and 3 of trash (each row beyond adds a row).
-const PANEL_W: f64 = 424.0;
+pub const PANEL_W: f64 = 424.0;
 const PANEL_H: f64 = 496.0;
 /// The title line above the panels, and the middle of its text below the window's top.
-const TITLE: f64 = 40.0;
-const TITLE_MIDDLE: f64 = 20.0;
+pub const TITLE: f64 = 40.0;
+pub const TITLE_MIDDLE: f64 = 20.0;
 /// A slot's size, the slots per row, and the panel's inner margin.
-const SLOT: f64 = 40.0;
-const COLUMNS: u32 = 10;
-const INNER: f64 = 12.0;
+pub const SLOT: f64 = 40.0;
+pub const COLUMNS: u32 = 10;
+pub const INNER: f64 = 12.0;
 /// Where the main slots start in their panel, and the trash label's middle and the trash slots' top, in the panel.
 const MAIN_TOP: f64 = 45.0;
 const TRASH_LABEL: f64 = 347.0;
@@ -38,8 +38,8 @@ const TRASH_TOP: f64 = 365.0;
 const MAIN_ROWS: u32 = 11;
 const TRASH_ROWS: u32 = 3;
 /// The close button's size (its middle is the title line's), and the close picture's size in it.
-const CLOSE: f64 = 24.0;
-const CLOSE_PICTURE: f64 = 16.0;
+pub const CLOSE: f64 = 24.0;
+pub const CLOSE_PICTURE: f64 = 16.0;
 /// The empty trash slot's picture is drawn at this opacity (measured: faint over the slot).
 const EMPTY_TRASH_ALPHA: f32 = 0.25;
 /// A group tab's icon is 64 pixels square at interface scale 1.
@@ -56,7 +56,7 @@ const DISABLED_ICON_ALPHA: f32 = 0.5;
 /// The "Nothing found" band's colour (84, 36, 36).
 const BAND: [f32; 4] = [84.0 / 255.0, 36.0 / 255.0, 36.0 / 255.0, 1.0];
 /// The title's colour (255, 230, 192).
-const TITLE_COLOUR: [f32; 4] = [1.0, 230.0 / 255.0, 192.0 / 255.0, 1.0];
+pub const TITLE_COLOUR: [f32; 4] = [1.0, 230.0 / 255.0, 192.0 / 255.0, 1.0];
 
 /// What the mouse is over in the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,7 +243,7 @@ impl Layout {
 }
 
 /// Whether the point is inside the rectangle (x, y, width, height).
-fn inside(r: [f64; 4], p: (f64, f64)) -> bool {
+pub fn inside(r: [f64; 4], p: (f64, f64)) -> bool {
     p.0 >= r[0] && p.0 < r[0] + r[2] && p.1 >= r[1] && p.1 < r[1] + r[3]
 }
 
@@ -494,10 +494,126 @@ pub fn fit(layer: &Layer, px: f64) -> Layer {
 }
 
 /// A picture in the middle of `rect` (window pixels), at interface scale `s` and opacity `alpha`.
-fn centred(ui: &mut Ui, out: &mut Vec<UiQuad>, layer: &Layer, rect: [f64; 4], s: f64, alpha: f32) {
+pub fn centred(ui: &mut Ui, out: &mut Vec<UiQuad>, layer: &Layer, rect: [f64; 4], s: f64, alpha: f32) {
     let px = f64::from(layer.rect.w) * f64::from(layer.scale) * s;
     let at = [rect[0] + (rect[2] - px) / 2.0, rect[1] + (rect[3] - px) / 2.0];
     ui.icon(out, std::slice::from_ref(layer), at, s, alpha);
+}
+
+/// The window's frame over `window` and the insets of its `panels` (window pixels), at interface scale `s`.
+pub fn frame(ui: &mut Ui, out: &mut Vec<UiQuad>, gui: &GuiDb, window: [f64; 4], panels: &[[f64; 4]], s: f64) {
+    if let Some(frame) = gui.frames.get("frame") {
+        ui.look(out, &frame.look, window, s);
+    }
+    if let Some(panel) = gui.frames.get("inside_shallow_frame") {
+        for rect in panels {
+            ui.look(out, &panel.look, *rect, s);
+        }
+    }
+}
+
+/// A line of `text` in `font`, left aligned on its middle at `at` (window pixels), in `colour`, at interface scale `s`.
+#[allow(clippy::too_many_arguments)]
+pub fn label(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    out: &mut Vec<UiQuad>,
+    font: &FontStyle,
+    at: [f64; 2],
+    text: &str,
+    colour: [f32; 4],
+    s: f64,
+) {
+    let at = TextAt { x: at[0], y: at[1], align: Align::Left, middle: true };
+    ui.text(renderer, out, font, font.size * s as f32, text, at, colour, 0.0);
+}
+
+/// The close button over `rect` (window pixels): its look, hovered when `hovered` (its glow is kept in `glow`, drawn
+/// last), and its picture.
+pub fn close_button<'a>(
+    ui: &mut Ui,
+    out: &mut Vec<UiQuad>,
+    gui: &'a GuiDb,
+    glow: &mut Option<(&'a Look, [f64; 4])>,
+    rect: [f64; 4],
+    hovered: bool,
+    s: f64,
+) {
+    if let Some(style) = gui.buttons.get("close_button") {
+        let look = if hovered { &style.hovered } else { &style.normal };
+        ui.slot_look(out, glow, look, rect, s, hovered);
+    }
+    if let Some(picture) = gui.sprites.get("close") {
+        centred(ui, out, &fit(picture, CLOSE_PICTURE), rect, s, 1.0);
+    }
+}
+
+/// The look of a character's slot (its button style): the filter's style when it has a filter, the hovered look when
+/// `hovered`, the selected look when the hand's stack is all of it (`selected`), else the normal look. None when the
+/// interface has no such style.
+pub fn character_look(gui: &GuiDb, filtered: bool, hovered: bool, selected: bool) -> Option<&Look> {
+    let slot_style = gui.buttons.get("inventory_slot");
+    let filter_style = gui.buttons.get("filter_inventory_slot");
+    let base = if filtered { filter_style.or(slot_style) } else { slot_style };
+    match (base, slot_style) {
+        (Some(style), _) if hovered => Some(&style.hovered),
+        (_, Some(style)) if selected => Some(&style.selected),
+        (Some(style), _) => Some(&style.normal),
+        (None, _) => None,
+    }
+}
+
+/// One slot as a window draws it: its role and rectangle (window pixels), its look, whether the mouse is over it, its
+/// item, its filter and the hand's part of it (see [`shown`]).
+pub struct SlotDraw<'a> {
+    pub role: Role,
+    pub rect: [f64; 4],
+    pub look: Option<&'a Look>,
+    pub hovered: bool,
+    pub item: &'a Slot,
+    pub filter: Option<&'a str>,
+    pub held: Shown,
+}
+
+/// Draws a slot: its look (its glow kept in `glow` when hovered), then the hand's picture over it when the hand's stack
+/// is all of it, else its item (faint when only its filter shows), or the empty trash picture.
+pub fn slot_cell<'a>(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    out: &mut Vec<UiQuad>,
+    gui: &'a GuiDb,
+    glow: &mut Option<(&'a Look, [f64; 4])>,
+    s: f64,
+    cell: SlotDraw<'a>,
+) {
+    if let Some(look) = cell.look {
+        ui.slot_look(out, glow, look, cell.rect, s, cell.hovered);
+    }
+    if cell.held.selected {
+        if let Some(hand) = gui.sprites.get("hand_black") {
+            centred(ui, out, &fit(hand, ICON), cell.rect, s, 1.0);
+        }
+        return;
+    }
+    match (cell.item, cell.filter) {
+        (Some((name, _)), _) => {
+            if let Some(layers) = gui.icons.get(name) {
+                ui.item_in_slot(renderer, out, gui, layers, cell.rect, s, cell.held.count);
+            }
+        }
+        // A filter on an empty slot shows its item faint, as the quickbar does for items you have none of.
+        (None, Some(name)) => {
+            if let Some(layers) = gui.icons.get(name) {
+                ui.item_in_slot(renderer, out, gui, layers, cell.rect, s, 0);
+            }
+        }
+        (None, None) if cell.role == Role::Trash => {
+            if let Some(picture) = gui.sprites.get("empty_trash_slot") {
+                centred(ui, out, &fit(picture, ICON), cell.rect, s, EMPTY_TRASH_ALPHA);
+            }
+        }
+        (None, None) => {}
+    }
 }
 
 /// The quads of the window: its frame, the panels with their titles, the close button, then each slot with its item,
@@ -513,14 +629,8 @@ fn draw(
 ) {
     let layout = &key.layout;
     let s = layout.scale();
-    if let Some(frame) = gui.frames.get("frame") {
-        ui.look(out, &frame.look, layout.window(), s);
-    }
-    if let Some(panel) = gui.frames.get("inside_shallow_frame") {
-        for p in 0..layout.panels() {
-            ui.look(out, &panel.look, layout.panel(p), s);
-        }
-    }
+    let panels: Vec<[f64; 4]> = (0..layout.panels()).map(|p| layout.panel(p)).collect();
+    frame(ui, out, gui, layout.window(), &panels, s);
     if let Some(style) = gui.buttons.get("frame_action_button") {
         let look = if key.crafting.search.is_some() {
             &style.selected
@@ -542,27 +652,21 @@ fn draw(
         }
     }
     if let Some(font) = gui.fonts.get("heading-1") {
-        let [x, y] = layout.title();
-        let at = TextAt { x, y, align: Align::Left, middle: true };
         let title = view.words.ui("gui", "character");
-        ui.text(renderer, out, font, font.size * s as f32, title, at, TITLE_COLOUR, 0.0);
-        let [x, y] = layout.crafting_title();
-        let at = TextAt { x, y, align: Align::Left, middle: true };
+        label(ui, renderer, out, font, layout.title(), title, TITLE_COLOUR, s);
         let title = view.words.ui("gui", "crafting");
-        ui.text(renderer, out, font, font.size * s as f32, title, at, TITLE_COLOUR, 0.0);
+        label(ui, renderer, out, font, layout.crafting_title(), title, TITLE_COLOUR, s);
     }
     if !view.trash.is_empty()
         && let Some(font) = gui.fonts.get("default-bold")
     {
-        let [x, y] = layout.trash_label();
-        let at = TextAt { x, y, align: Align::Left, middle: true };
-        let label = view.words.ui("gui-logistic", "trash-slots");
-        ui.text(renderer, out, font, font.size * s as f32, label, at, WHITE, 0.0);
+        let text = view.words.ui("gui-logistic", "trash-slots");
+        label(ui, renderer, out, font, layout.trash_label(), text, WHITE, s);
     }
-    let close_style = gui.buttons.get("close_button");
     let slot_style = gui.buttons.get("inventory_slot");
-    let filter_style = gui.buttons.get("filter_inventory_slot");
-    for style in [close_style, slot_style, filter_style].into_iter().flatten() {
+    for style in
+        [gui.buttons.get("close_button"), slot_style, gui.buttons.get("filter_inventory_slot")].into_iter().flatten()
+    {
         ui.prepare(&style.hovered);
     }
     if let Some(style) = slot_style {
@@ -570,53 +674,13 @@ fn draw(
     }
     // The hovered button's glow falls on its neighbours, so it is drawn last.
     let mut glow = None;
-    let close_hovered = key.hit == Some(Hit::Close);
-    if let Some(style) = close_style {
-        let look = if close_hovered { &style.hovered } else { &style.normal };
-        ui.slot_look(out, &mut glow, look, layout.close(), s, close_hovered);
-    }
-    if let Some(picture) = gui.sprites.get("close") {
-        centred(ui, out, &fit(picture, CLOSE_PICTURE), layout.close(), s, 1.0);
-    }
+    close_button(ui, out, gui, &mut glow, layout.close(), key.hit == Some(Hit::Close), s);
     for (role, slot, item, filter) in cells(view) {
-        let rect = layout.slot(role, slot);
-        let held = shown(key.stack, role, slot, item.as_ref().map_or(0, |(_, n)| *n));
         let hovered = key.hit == Some(Hit::Slot { role, slot });
-        let base = if filter.is_some() { filter_style.or(slot_style) } else { slot_style };
-        let look = match (base, slot_style) {
-            (Some(style), _) if hovered => Some(&style.hovered),
-            (_, Some(style)) if held.selected => Some(&style.selected),
-            (Some(style), _) => Some(&style.normal),
-            (None, _) => None,
-        };
-        if let Some(look) = look {
-            ui.slot_look(out, &mut glow, look, rect, s, hovered);
-        }
-        if held.selected {
-            if let Some(hand) = gui.sprites.get("hand_black") {
-                centred(ui, out, &fit(hand, ICON), rect, s, 1.0);
-            }
-            continue;
-        }
-        match (item, filter) {
-            (Some((name, _)), _) => {
-                if let Some(layers) = gui.icons.get(name) {
-                    ui.item_in_slot(renderer, out, gui, layers, rect, s, held.count);
-                }
-            }
-            // A filter on an empty slot shows its item faint, as the quickbar does for items you have none of.
-            (None, Some(name)) => {
-                if let Some(layers) = gui.icons.get(name) {
-                    ui.item_in_slot(renderer, out, gui, layers, rect, s, 0);
-                }
-            }
-            (None, None) if role == Role::Trash => {
-                if let Some(picture) = gui.sprites.get("empty_trash_slot") {
-                    centred(ui, out, &fit(picture, ICON), rect, s, EMPTY_TRASH_ALPHA);
-                }
-            }
-            (None, None) => {}
-        }
+        let held = shown(key.stack, role, slot, item.as_ref().map_or(0, |(_, n)| *n));
+        let look = character_look(gui, filter.is_some(), hovered, held.selected);
+        let rect = layout.slot(role, slot);
+        slot_cell(ui, renderer, out, gui, &mut glow, s, SlotDraw { role, rect, look, hovered, item, filter, held });
     }
     draw_crafting(ui, renderer, gui, key, pages, view, out, &mut glow);
     if let Some((look, rect)) = glow {

@@ -538,6 +538,13 @@ impl Graphics {
         }
     }
 
+    /// An entity's picture layers for a window (its default pose, direction and variation), cached. None when it has no
+    /// graphics, or they are not read yet.
+    pub fn entity_picture(&mut self, name: &str) -> Option<Arc<Vec<Layer>>> {
+        let db = self.db.as_ref()?;
+        Self::resolve_layers(db, &mut self.resolved, name, Selector::default())
+    }
+
     /// A prototype's mover animations, if it has any (characters, units, cars).
     pub fn mover_anims(&self, name: &str) -> Option<Arc<unleashed_assets::MoverAnims>> {
         self.db.as_ref()?.entities.get(name)?.mover.clone()
