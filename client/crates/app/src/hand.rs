@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use unleashed_assets::building::{BuildDb, BuildProto};
-use unleashed_protocol::Role;
+use unleashed_protocol::{Command, Role};
 
 /// A main inventory slot as the world keeps it.
 pub type Slot = Option<(String, u32)>;
@@ -306,6 +306,59 @@ pub fn home_slot(hand: &Hand, main: &[Slot], filters: &[(u32, String)]) -> Optio
     })
 }
 
+/// What closing the chest window does with the hand (see `chest_home`).
+#[derive(Debug)]
+pub struct HomePlan {
+    /// The `move` that puts a chest stack in the character's inventory, when one is sent.
+    pub send: Option<Command>,
+    /// The hand after the close, as far as it is known now.
+    pub hand: Hand,
+    /// A wait for the character's slots that the hand takes over, when one is still needed.
+    pub pending: Option<Pending>,
+}
+
+/// What closing the chest window does with the hand, given the click waiting for the bridge (`waiting`, whose `after`
+/// is the hand the click leaves). A chest stack goes to its home slot (`home_slot`), with a `move` of its own count,
+/// and the hand holds it there once the slots show it; without a home it empties. A waiting click that needs the slots
+/// keeps waiting for them, with the hand it leaves; one that didn't touch the character's slots gives its hand at once.
+pub fn chest_home(
+    waiting: Option<&Pending>,
+    hand: &Hand,
+    main: &[Slot],
+    filters: &[(u32, String)],
+    unit: u64,
+    now: Instant,
+) -> HomePlan {
+    let base = waiting.map_or_else(|| hand.clone(), |p| p.after.clone());
+    if let (Some(stack), Some(item)) = (base.stack.filter(|s| s.role == Role::Chest), base.item.clone()) {
+        let mut gone = hand.clone();
+        gone.clear();
+        let Some(target) = home_slot(&base, main, filters) else {
+            return HomePlan { send: None, hand: gone, pending: None };
+        };
+        let mut landed = gone.clone();
+        landed.hold(item, HandStack::new(Role::Main, target, stack.n));
+        let send = Command::Move {
+            from: Role::Chest,
+            fi: stack.slot,
+            to: Role::Main,
+            ti: target,
+            n: stack.n,
+            unit: Some(unit),
+        };
+        return HomePlan { send: Some(send), hand: gone, pending: Some(Pending::new(landed, now, true, None)) };
+    }
+    match waiting {
+        Some(p) if p.need_slots => HomePlan {
+            send: None,
+            hand: hand.clone(),
+            pending: Some(Pending::new(p.after.clone(), p.since, true, None)),
+        },
+        Some(p) => HomePlan { send: None, hand: p.after.clone(), pending: None },
+        None => HomePlan { send: None, hand: hand.clone(), pending: None },
+    }
+}
+
 /// Whether the slot `slot` (1-based) of `slots` is empty (or there is no such slot).
 fn slot_empty(slots: &[Slot], slot: u32) -> bool {
     entry(slots, slot).is_none_or(Option::is_none)
@@ -329,6 +382,9 @@ pub struct Pending {
     pub since: Instant,
     pub need_slots: bool,
     pub chest_before: Option<Vec<Slot>>,
+    /// The chest slot (1-based) the command names, when it is a move: only its change answers the wait. None (a
+    /// transfer, which may change any slot): any change of the list does.
+    pub chest_slot: Option<u32>,
     slots_came: bool,
     chest_came: bool,
 }
@@ -337,12 +393,26 @@ impl Pending {
     /// A wait for `after`, from a command sent at `since`, that needs the slots when `need_slots` and the chest's list
     /// to change when `chest_before` is Some.
     pub fn new(after: Hand, since: Instant, need_slots: bool, chest_before: Option<Vec<Slot>>) -> Self {
-        Self { after, since, need_slots, chest_before, slots_came: false, chest_came: false }
+        Self { after, since, need_slots, chest_before, chest_slot: None, slots_came: false, chest_came: false }
+    }
+
+    /// The same wait, naming the chest slot `slot` of the command (see `chest_slot`).
+    pub fn naming(mut self, slot: Option<u32>) -> Self {
+        self.chest_slot = slot;
+        self
     }
 
     /// Whether every answer the wait needs has come.
     fn met(&self) -> bool {
         (!self.need_slots || self.slots_came) && (self.chest_before.is_none() || self.chest_came)
+    }
+}
+
+/// Whether the chest's list `now` differs from `before` in the slot `slot` (1-based) when one is named, else anywhere.
+fn changed(before: &[Slot], now: &[Slot], slot: Option<u32>) -> bool {
+    match slot {
+        Some(slot) => entry(before, slot) != entry(now, slot),
+        None => before != now,
     }
 }
 
@@ -460,7 +530,7 @@ pub fn answered(hand: &mut Hand, pending: &mut Option<Pending>, slots: &Slots, a
         match answer {
             Answer::Slots => p.slots_came = true,
             Answer::Chest(list) => {
-                if p.chest_before.as_deref().is_some_and(|before| before != list) {
+                if p.chest_before.as_deref().is_some_and(|before| changed(before, list, p.chest_slot)) {
                     p.chest_came = true;
                 }
             }
@@ -960,6 +1030,87 @@ mod tests {
         answered(&mut hand, &mut pending, &window(&main, &changed), Answer::Slots, at(200));
         assert!(pending.is_none());
         assert_eq!(hand.item.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn closing_after_a_swap_moves_the_chest_stack_home_by_its_own_count_and_waits_for_the_slots() {
+        let t0 = Instant::now();
+        let main = [slot("c", 4), None];
+        let old = Hand { item: Some("c".into()), stack: Some(HandStack::new(Role::Main, 1, 4)), ..Hand::default() };
+        // The swap left the chest's 30 iron in the hand: they go to the first empty slot, 2, and the hand waits for it.
+        let after =
+            Hand { item: Some("iron".into()), stack: Some(HandStack::new(Role::Chest, 1, 30)), ..Hand::default() };
+        let waiting = Pending::new(after, t0, true, Some(vec![slot("iron", 30), None]));
+        let plan = chest_home(Some(&waiting), &old, &main, &[], 7, t0);
+        assert_eq!(
+            format!("{:?}", plan.send),
+            "Some(Move { from: Chest, fi: 1, to: Main, ti: 2, n: 30, unit: Some(7) })"
+        );
+        assert!(plan.hand.item.is_none(), "the hand is empty until the slots show the stack");
+        let pending = plan.pending.expect("it waits for the slots");
+        assert!(pending.need_slots && pending.chest_before.is_none());
+        assert_eq!(pending.after.stack.map(|s| (s.role, s.slot, s.n)), Some((Role::Main, 2, 30)));
+    }
+
+    #[test]
+    fn closing_after_a_put_into_the_character_keeps_waiting_for_the_slots_with_its_hand() {
+        let t0 = Instant::now();
+        let main = [None, None];
+        let old = Hand::default();
+        let after =
+            Hand { item: Some("iron".into()), stack: Some(HandStack::new(Role::Main, 1, 20)), ..Hand::default() };
+        let waiting = Pending::new(after.clone(), t0, true, Some(vec![slot("iron", 20)]));
+        let plan = chest_home(Some(&waiting), &old, &main, &[], 7, t0);
+        assert!(plan.send.is_none(), "a main stack goes nowhere on the close");
+        assert_eq!(plan.hand, old, "the hand stays as it was until the slots come");
+        let pending = plan.pending.expect("the wait for the slots is taken over");
+        assert_eq!(pending.after, after);
+        assert!(pending.need_slots && pending.chest_before.is_none());
+    }
+
+    #[test]
+    fn closing_with_a_main_stack_in_the_hand_and_nothing_waiting_changes_nothing() {
+        let t0 = Instant::now();
+        let main = [slot("c", 4), None];
+        let hand = Hand { item: Some("c".into()), stack: Some(HandStack::new(Role::Main, 1, 4)), ..Hand::default() };
+        let plan = chest_home(None, &hand, &main, &[], 7, t0);
+        assert!(plan.send.is_none() && plan.hand == hand && plan.pending.is_none());
+        // A wait that touched no character slot (a chest-only click) hands over its hand at once.
+        let after = Hand { item: Some("c".into()), stack: Some(HandStack::new(Role::Main, 1, 4)), ..Hand::default() };
+        let waiting = Pending::new(after.clone(), t0, false, Some(vec![None]));
+        let plan = chest_home(Some(&waiting), &hand, &main, &[], 7, t0);
+        assert!(plan.send.is_none() && plan.hand == after && plan.pending.is_none());
+    }
+
+    #[test]
+    fn closing_with_no_free_main_slot_empties_the_chest_stack_out_of_the_hand() {
+        let t0 = Instant::now();
+        let main = [slot("c", 4)];
+        let hand =
+            Hand { item: Some("iron".into()), stack: Some(HandStack::new(Role::Chest, 1, 30)), ..Hand::default() };
+        let plan = chest_home(None, &hand, &main, &[], 7, t0);
+        assert!(plan.send.is_none());
+        assert!(plan.hand.item.is_none() && plan.pending.is_none());
+    }
+
+    #[test]
+    fn a_move_names_its_chest_slot_and_only_that_slot_answers_its_wait() {
+        let t0 = Instant::now();
+        let before = [slot("iron", 10), None];
+        // The inserter took from slot 1 and left the named slot 2 as it was: that is no answer to a move of slot 2.
+        let other_changed = [slot("iron", 4), None];
+        let named_changed = [slot("iron", 10), slot("copper", 1)];
+        let main = [slot("a", 1)];
+        let after =
+            Hand { item: Some("copper".into()), stack: Some(HandStack::new(Role::Chest, 2, 1)), ..Hand::default() };
+        let mut hand = Hand::default();
+        let mut pending = Some(Pending::new(after, t0, false, Some(before.to_vec())).naming(Some(2)));
+        let slots = |chest| Slots { main: &main, trash: &[], chest };
+        answered(&mut hand, &mut pending, &slots(&other_changed), Answer::Chest(&other_changed), t0);
+        assert!(pending.is_some(), "another slot changed: the move is not answered");
+        answered(&mut hand, &mut pending, &slots(&named_changed), Answer::Chest(&named_changed), t0);
+        assert!(pending.is_none(), "the named slot changed: answered");
+        assert_eq!(hand.item.as_deref(), Some("copper"));
     }
 
     #[test]

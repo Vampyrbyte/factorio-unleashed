@@ -71,7 +71,7 @@ use control::{
 use death_screen::{Change, DeathScreen};
 use floor_brush::FloorVerdict;
 use game::{Game, pose_velocity, slots_of};
-use hand::{Hand, HandStack, Slot, count, footprint};
+use hand::{Hand, Slot, count, footprint};
 use input_script::{ClickKey, Script, Step};
 use keybinds::{Control, Input, Keybinds, Mods};
 use placement::Preview;
@@ -1358,10 +1358,16 @@ impl App {
                 self.controls.release_all();
                 self.controls.map = false;
                 self.inventory.set_open(false);
-                if self.chest_session.open_unit().is_some() {
-                    end_chest(game);
-                }
+                // The chest window goes, and a press waiting for its screen is dropped: `close` is sent for either.
+                let was_open = self.chest_session.open_unit().is_some();
+                let waiting = self.chest_session.waiting();
                 self.chest_session.close();
+                self.chest_aiming = false;
+                if was_open {
+                    end_chest(game);
+                } else if waiting {
+                    game.send(Command::CloseScreen);
+                }
                 self.dragging = false;
                 game.hand.clear();
                 game.cancel_hand_wait();
@@ -1565,30 +1571,39 @@ fn end_chest(game: &mut Game) {
     log::info!("window: chest closed");
 }
 
-/// Puts the hand's chest stack into the character's inventory as the chest closes from the client's side: a `move` of
-/// it to the first home slot (`hand::home_slot`), sent before the `close`. The hand then waits for that slot to show
-/// the stack, and no longer holds the chest's. Without a home slot the hand empties.
+/// Puts the hand's chest stack into the character's inventory as the chest closes from the client's side, as
+/// `hand::chest_home` decides: a `move` to the first home slot, sent before the `close`, and the hand waits for it.
 fn chest_stack_home(game: &mut Game, unit: u64) {
-    let Some(stack) = game.hand.stack.filter(|s| s.role == Role::Chest) else { return };
-    let Some(item) = game.hand.item.clone() else { return };
-    let Some(target) = hand::home_slot(&game.hand, &game.world.main_slots, &game.world.main_filters) else {
+    let plan = hand::chest_home(
+        game.hand_pending.as_ref(),
+        &game.hand,
+        &game.world.main_slots,
+        &game.world.main_filters,
+        unit,
+        Instant::now(),
+    );
+    if let Some(command) = plan.send {
+        game.send(command);
+    }
+    game.hand = plan.hand;
+    game.hand_pending = plan.pending;
+}
+
+/// Ends the chest window's screen as the bridge's `closed` does, or a screen that went away: a chest stack leaves the
+/// hand, a waiting click is dropped, and the closing is logged. Nothing is sent to the bridge.
+fn chest_gone(game: &mut Game) {
+    if game.hand.stack.is_some_and(|s| s.role == Role::Chest) {
         game.hand.clear();
-        return;
-    };
-    // The whole stack goes as 0, as a whole stack's `move` does.
-    let in_slot = slots_of(&game.world).chest.get(stack.slot as usize - 1).and_then(Option::as_ref);
-    let n = if in_slot.is_some_and(|(_, c)| stack.n >= *c) { 0 } else { stack.n };
-    game.send(Command::Move { from: Role::Chest, fi: stack.slot, to: Role::Main, ti: target, n, unit: Some(unit) });
-    let mut after = Hand::default();
-    after.hold(item, HandStack::new(Role::Main, target, stack.n));
-    game.hand.clear();
-    game.hand_pending = Some(hand::Pending::new(after, Instant::now(), true, None));
+    }
+    game.hand_pending = None;
+    game.world.screen = None;
+    log::info!("window: chest closed");
 }
 
 /// Applies the frame's `gui` messages to the chest window's session, and its timeouts: a window opens or closes (the
-/// bridge's closing, or a screen with no chest), a press that waited over a second is dropped, and an open window
-/// whose screen has been silent for three seconds closes (the client sends `close`). The window's screen answers a
-/// waiting click (see `hand::answered`), and settles the hand's stack when no click waits.
+/// bridge's closing, or a screen with no chest), a press that waited over a second is dropped (its `close` is sent),
+/// and an open window whose screen has been silent for three seconds closes (the client sends `close`). The window's
+/// screen answers a waiting click (see `hand::answered`); a screen that went away, or is another unit's, ends it.
 fn chest_frame(game: &mut Game, session: &mut chest::Session, now: Instant) {
     for (at, gui) in game.take_screen_events() {
         let has_chest = chest::chest_slots(&gui).is_some();
@@ -1608,18 +1623,13 @@ fn chest_frame(game: &mut Game, session: &mut chest::Session, now: Instant) {
                     at,
                 );
             }
-            chest::Event::Closed => {
-                // The bridge closed it: the chest's stack in the hand is no longer anywhere the hand can put it.
-                if game.hand.stack.is_some_and(|s| s.role == Role::Chest) {
-                    game.hand.clear();
-                }
-                game.world.screen = None;
-                log::info!("window: chest closed");
-            }
+            chest::Event::Closed => chest_gone(game),
             chest::Event::Ignored => {}
         }
     }
-    session.expire_press(now);
+    if session.expire_press(now) {
+        game.send(Command::CloseScreen);
+    }
     if session.silent(now) {
         if let Some(unit) = session.open_unit() {
             chest_stack_home(game, unit);
@@ -1627,9 +1637,11 @@ fn chest_frame(game: &mut Game, session: &mut chest::Session, now: Instant) {
         session.forget_open();
         end_chest(game);
     }
-    // A screen of another unit takes the place of the window's: the window ends without a `close`.
-    if game.world.screen.as_ref().map(|s| s.unit) != session.open_unit() {
+    if let Some(unit) = session.open_unit()
+        && game.world.screen.as_ref().map(|s| s.unit) != Some(unit)
+    {
         session.forget_open();
+        chest_gone(game);
     }
 }
 
@@ -1757,7 +1769,7 @@ impl App {
                     let slots = match role {
                         Role::Main => &game.world.main_slots,
                         Role::Trash => &game.world.trash_slots,
-                        // A chest's tooltip comes with its window (CH2a).
+                        // A chest's tooltip comes with its window.
                         Role::Chest => return None,
                     };
                     let (name, _) = slots.get(slot as usize - 1)?.as_ref()?;
@@ -1815,7 +1827,6 @@ impl App {
         self.character_covers() || self.chest_screen().is_some()
     }
 
-    /// Closes the character window. A stack taken from the trash empties the hand: it can't be held outside.
     /// Closes the chest window from the client's side (its close button, E, Escape, or the screen's silence): sends
     /// `close` to the bridge when it is open, and drops a press that waits for it.
     fn close_chest(&mut self) {
@@ -1835,7 +1846,18 @@ impl App {
             Some(chest::Hit::Slot { role: Role::Chest, slot }) if self.chest_aiming => Some(slot),
             _ => None,
         };
-        chest::Aim { from }
+        chest::Aim { from, on: self.chest_aiming }
+    }
+
+    /// Drops a chest press still waiting for its screen, and sends `close` for it: the window it asked for is not
+    /// opening now. Nothing when no press waits.
+    fn drop_chest_press(&mut self) {
+        if self.chest_session.waiting() {
+            self.chest_session.close();
+            if let Some(game) = self.game.as_ref() {
+                game.send(Command::CloseScreen);
+            }
+        }
     }
 
     /// A left or right press on the limit button, or on a chest slot while aiming: what it does to the limit
@@ -1896,7 +1918,13 @@ impl App {
             Some(chest::Hit::Slot { role: Role::Chest, slot }) if self.chest_aiming && aim_key => {
                 self.chest_bar(chest::BarTarget::Slot(slot), left);
             }
-            Some(chest::Hit::Slot { role, slot }) => self.window_slot(button, (role, slot)),
+            // A plain press on any other slot ends the aim, and does its own work.
+            Some(chest::Hit::Slot { role, slot }) => {
+                if plain {
+                    self.chest_aiming = false;
+                }
+                self.window_slot(button, (role, slot));
+            }
             // A press elsewhere ends the aim, but a Shift or Ctrl press doesn't.
             _ if plain => self.chest_aiming = false,
             _ => {}
@@ -1929,6 +1957,7 @@ impl App {
         true
     }
 
+    /// Closes the character window. A stack taken from the trash empties the hand: it can't be held outside.
     fn close_window(&mut self) {
         self.inventory.set_open(false);
         let Some(game) = self.game.as_mut() else { return };
@@ -1971,6 +2000,8 @@ impl App {
             if self.inventory.is_open() {
                 self.close_window();
             } else if self.window_shown() {
+                // A chest press still waiting for its screen is dropped, so that no chest window opens with it.
+                self.drop_chest_press();
                 self.inventory.set_open(true);
             }
             return true;
@@ -2208,10 +2239,12 @@ impl App {
                 // when the chest does (as it was when the command went).
                 let (need_slots, with_chest) = inventory::touches(&command);
                 let chest_before = with_chest.then_some(chest_now);
+                let named = inventory::chest_slot_of(&command);
                 game.send(command);
                 // What a fast transfer left is out of date once the window moves some of it.
                 game.forget_hand_left();
-                game.hand_pending = Some(hand::Pending::new(after, Instant::now(), need_slots, chest_before));
+                game.hand_pending =
+                    Some(hand::Pending::new(after, Instant::now(), need_slots, chest_before).naming(named));
             }
             None => {
                 game.hand_pending = None;
@@ -2432,6 +2465,7 @@ impl ApplicationHandler for App {
                 // The bar and the window forget the buttons they took: their releases may never come.
                 self.bar_held.forget();
                 self.inventory_held.forget();
+                self.chest_held.forget();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 // A wheel's notch is one step (at least one, for a fraction of one); a touchpad's pixels

@@ -2881,8 +2881,6 @@ fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
     Some((proto.name.clone(), e.dir))
 }
 
-/// Whether the entity under `t` is something built, or a corpse with items, as far as its type says: not for
-/// what grows or lies on the map, nor for a ghost. A fast transfer drag and a paste pass over those.
 /// The slots a hand stack can be in now: the character's main inventory and trash, and the chest of the world's screen
 /// (none when the screen has no chest).
 pub fn slots_of(world: &World) -> Slots<'_> {
@@ -2893,6 +2891,8 @@ pub fn slots_of(world: &World) -> Slots<'_> {
     }
 }
 
+/// Whether the entity under `t` is something built, or a corpse with items, as far as its type says: not for
+/// what grows or lies on the map, nor for a ghost. A fast transfer drag and a paste pass over those.
 fn is_building(world: &World, t: &Target) -> bool {
     highlight::find_hovered(world, t).is_some_and(|(e, proto)| {
         // (A dead character's corpse does hold items: its type is `character-corpse`.)

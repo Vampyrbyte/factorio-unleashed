@@ -198,7 +198,7 @@ impl Layout {
         let (panel, top) = match role {
             Role::Main => (0, MAIN_TOP),
             Role::Trash => (1, TRASH_TOP),
-            // The chest's slots have no place in this window (chest.rs lays them out, CH2a).
+            // The chest's slots have no place in this window (chest.rs lays them out).
             Role::Chest => (0, MAIN_TOP),
         };
         self.at(Self::panel_x(panel) + INNER + SLOT * col, TITLE + top + SLOT * row, SLOT, SLOT)
@@ -1054,6 +1054,16 @@ pub fn touches(command: &Command) -> (bool, bool) {
     }
 }
 
+/// The chest slot (1-based) a move names, when it is one from or to the chest: only its change answers the move's wait.
+/// None for other commands (a transfer may change any slot).
+pub fn chest_slot_of(command: &Command) -> Option<u32> {
+    match command {
+        Command::Move { from: Role::Chest, fi, .. } => Some(*fi),
+        Command::Move { to: Role::Chest, ti, .. } => Some(*ti),
+        _ => None,
+    }
+}
+
 /// Makes the hand what a click left it.
 pub fn apply(hand: &mut Hand, after: &HandAfter) {
     match after {
@@ -1412,6 +1422,16 @@ mod tests {
         answered(&mut hand_now, &mut pending, &slots(&chest_after), Answer::Slots, at(200));
         assert!(pending.is_none());
         landed(&hand_now);
+    }
+
+    #[test]
+    fn a_move_names_its_chest_slot_and_a_transfer_names_none() {
+        let moved = |from, to| Command::Move { from, fi: 4, to, ti: 9, n: 0, unit: None };
+        assert_eq!(chest_slot_of(&moved(Role::Chest, Role::Main)), Some(4));
+        assert_eq!(chest_slot_of(&moved(Role::Main, Role::Chest)), Some(9));
+        assert_eq!(chest_slot_of(&moved(Role::Main, Role::Main)), None);
+        let transfer = Command::Transfer { from: Role::Chest, fi: 1, kind: TransferKind::All, unit: Some(7) };
+        assert_eq!(chest_slot_of(&transfer), None);
     }
 
     #[test]

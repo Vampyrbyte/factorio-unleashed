@@ -240,7 +240,6 @@ fn copy_whole(from: &Path, path: &Path) -> Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("putting {} in place", path.display()))
 }
 
-/// Whether a cached dump file can be read as JSON. A file that can't is made again.
 /// Whether a cached words file can be used: it parses and has the `entity` kind, which a file made before the
 /// entities were dumped lacks (it is then made again).
 fn cached_words_readable(path: &Path) -> bool {

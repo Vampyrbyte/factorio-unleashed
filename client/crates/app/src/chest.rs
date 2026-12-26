@@ -88,6 +88,8 @@ pub enum BarPress {
 pub fn press_bar(limit: Option<u32>, slots: u32, aiming: bool, target: BarTarget, left: bool) -> BarPress {
     let set = limit.is_some_and(|bar| bar < slots);
     match target {
+        // A right press on the button ends an aim, and does nothing else.
+        BarTarget::Button if !left && aiming => BarPress::Stop,
         BarTarget::Button if !left => BarPress::Nothing,
         BarTarget::Button if set => BarPress::Clear(slots),
         BarTarget::Button if aiming => BarPress::Stop,
@@ -102,6 +104,8 @@ pub fn press_bar(limit: Option<u32>, slots: u32, aiming: bool, target: BarTarget
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Aim {
     pub from: Option<u32>,
+    /// Whether the aim is on: the limit button then looks selected, whether or not a slot is hovered.
+    pub on: bool,
 }
 
 impl Aim {
@@ -299,8 +303,7 @@ impl Session {
         self.waiting = Some((unit, now));
     }
 
-    /// Whether a press is waiting for its screen (for the tests: the app only needs [`Session::gui`]).
-    #[cfg(test)]
+    /// Whether a press is waiting for its screen.
     pub fn waiting(&self) -> bool {
         self.waiting.is_some()
     }
@@ -336,11 +339,14 @@ impl Session {
         }
     }
 
-    /// Drops a press that has waited longer than [`OPEN_WAIT`] at `now`.
-    pub fn expire_press(&mut self, now: Instant) {
-        if self.waiting.is_some_and(|(_, since)| now.duration_since(since) > OPEN_WAIT) {
+    /// Drops a press that has waited longer than [`OPEN_WAIT`] at `now`. True when it dropped one, so that its
+    /// window's `close` can be sent.
+    pub fn expire_press(&mut self, now: Instant) -> bool {
+        let expired = self.waiting.is_some_and(|(_, since)| now.duration_since(since) > OPEN_WAIT);
+        if expired {
             self.waiting = None;
         }
+        expired
     }
 
     /// Whether the open window's screen has sent no `gui` for longer than [`SILENT_CLOSE`] at `now`.
@@ -597,7 +603,7 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
     if let Some(rect) = layout.limit_button() {
         // Selected while aiming or while a limit is set (the selected look wins over the hovered one).
         let set = key.bar.is_some_and(|bar| (bar as usize) < key.chest.len());
-        let selected = set || key.aim.from.is_some();
+        let selected = set || key.aim.on;
         let hovered = key.hit == Some(Hit::Limit);
         if let Some(style) = limit_style {
             let look = if selected {
@@ -722,6 +728,7 @@ mod tests {
         assert_eq!(press_bar(None, 32, false, BarTarget::Button, true), BarPress::Aim);
         assert_eq!(press_bar(None, 32, true, BarTarget::Button, true), BarPress::Stop);
         assert_eq!(press_bar(None, 32, false, BarTarget::Button, false), BarPress::Nothing);
+        assert_eq!(press_bar(None, 32, true, BarTarget::Button, false), BarPress::Stop, "a right press ends the aim");
         // While aiming, a slot press sets the limit before it, either button; without the aim it does nothing.
         assert_eq!(press_bar(None, 32, true, BarTarget::Slot(21), true), BarPress::Set(20));
         assert_eq!(press_bar(None, 32, true, BarTarget::Slot(21), false), BarPress::Set(20));
@@ -738,7 +745,7 @@ mod tests {
         assert!(over_limit(21, Some(20), Aim::default()));
         assert!(!over_limit(20, Some(20), Aim::default()), "the bar's last slot is usable");
         assert!(!over_limit(21, None, Aim::default()), "no limit: nothing is over");
-        let aim = Aim { from: Some(25) };
+        let aim = Aim { from: Some(25), on: false };
         assert!(over_limit(25, None, aim), "the aimed slot and those after it");
         assert!(over_limit(40, None, aim));
         assert!(!over_limit(24, None, aim));
