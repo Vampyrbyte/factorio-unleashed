@@ -683,7 +683,40 @@ fn draw(
         let rect = layout.slot(role, slot);
         slot_cell(ui, renderer, out, gui, &mut glow, s, SlotDraw { role, rect, look, hovered, item, filter, held });
     }
-    draw_crafting(ui, renderer, gui, key, pages, view, out, &mut glow);
+    let grid = crafting_grid(layout, pages, &key.crafting);
+    let open = key.crafting.page(pages);
+    let scroll = open.map_or(0, |i| key.crafting.scroll(pages[i].rows.len()));
+    let hovered = match key.hit {
+        Some(Hit::Crafting(hit)) => Some(hit),
+        _ => None,
+    };
+    draw_crafting(
+        ui,
+        renderer,
+        gui,
+        &grid,
+        pages,
+        open,
+        scroll,
+        hovered,
+        view.recipes,
+        |name| Some(key.craftable.get(name).copied().unwrap_or(0)),
+        s,
+        out,
+        &mut glow,
+    );
+    // The "nothing found" band of an empty search, over the grid, in the character window.
+    if open.is_none() && !key.crafting.search_text().is_empty() {
+        if let Some(white) = ui.white(renderer) {
+            Ui::fill(out, grid.band(), white, BAND);
+        }
+        if let Some(font) = gui.fonts.get("default-bold") {
+            let [x, y, w, h] = grid.band();
+            let at = TextAt { x: x + w / 2.0, y: y + h / 2.0, align: Align::Centre, middle: true };
+            let text = view.words.ui("gui", "nothing-found");
+            ui.text(renderer, out, font, font.size * s as f32, text, at, WHITE, 0.0);
+        }
+    }
     if let Some((look, rect)) = glow {
         ui.glow(out, look, rect, s);
     }
@@ -718,25 +751,26 @@ fn field_text(
     }
 }
 
-/// The crafting panel: the recess, the group tabs with their icons, and the recipes' slots with their icons and the
-/// counts of what can be made. A hovered tab or cell's look is kept in `glow` (drawn last, with the slots'). With
-/// nothing found in the search, the "Nothing found" band is drawn in the grid's first row.
+/// The crafting grid's tabs and recipe cells, drawn the same in the character window and the recipe chooser: `grid`
+/// (its places), the `pages` with the open one `open` and its first row in view `scroll`, the hovered place
+/// `hovered`, and each recipe's icon from `recipes`. `count` gives a recipe's count (its icon is faint at 0); None
+/// draws the icon alone, with the normal look. The "nothing found" band is the caller's.
 #[allow(clippy::too_many_arguments)]
-fn draw_crafting<'a>(
+pub fn draw_crafting<'a>(
     ui: &mut Ui,
     renderer: &mut Renderer,
     gui: &'a GuiDb,
-    key: &Key,
+    grid: &crafting::Grid,
     pages: &[Page],
-    view: &View,
+    open: Option<usize>,
+    scroll: usize,
+    hovered: Option<crafting::Hit>,
+    recipes: &[Recipe],
+    count: impl Fn(&str) -> Option<u32>,
+    s: f64,
     out: &mut Vec<UiQuad>,
     glow: &mut Option<(&'a Look, [f64; 4])>,
 ) {
-    let recipes = view.recipes;
-    let layout = &key.layout;
-    let s = layout.scale();
-    let grid = crafting_grid(layout, pages, &key.crafting);
-    let open = key.crafting.page(pages);
     if let Some(frame) = gui.frames.get("deep_frame_in_shallow_frame") {
         ui.look(out, &frame.look, grid.recess(), s);
     }
@@ -755,7 +789,7 @@ fn draw_crafting<'a>(
     }
     for (n, page) in pages.iter().enumerate() {
         let rect = grid.tab(n);
-        let hovered = key.hit == Some(Hit::Crafting(crafting::Hit::Tab(n)));
+        let hovered = hovered == Some(crafting::Hit::Tab(n));
         let disabled = grid.is_disabled(n);
         let look = tab_style.map(|style| {
             if disabled {
@@ -777,35 +811,23 @@ fn draw_crafting<'a>(
             ui.icon(out, layers, at, 2.0 * s, alpha);
         }
     }
-    let Some(i) = open else {
-        if !key.crafting.search_text().is_empty() {
-            if let Some(white) = ui.white(renderer) {
-                Ui::fill(out, grid.band(), white, BAND);
-            }
-            if let Some(font) = gui.fonts.get("default-bold") {
-                let [x, y, w, h] = grid.band();
-                let at = TextAt { x: x + w / 2.0, y: y + h / 2.0, align: Align::Centre, middle: true };
-                let text = view.words.ui("gui", "nothing-found");
-                ui.text(renderer, out, font, font.size * s as f32, text, at, WHITE, 0.0);
-            }
-        }
-        return;
-    };
+    let Some(i) = open else { return };
     let page = &pages[i];
-    let scroll = key.crafting.scroll(page.rows.len());
     let visible = page.rows.iter().enumerate().skip(scroll).take(crafting::VISIBLE_ROWS);
     for (row, cells) in visible {
         for (col, &index) in cells.iter().enumerate() {
             let Some(recipe) = recipes.get(index) else { continue };
             let rect = grid.cell(row, col);
-            let hovered = key.hit == Some(Hit::Crafting(crafting::Hit::Recipe { row, col }));
+            let hovered = hovered == Some(crafting::Hit::Recipe { row, col });
             if let Some(style) = slot_style {
                 let look = if hovered { &style.hovered } else { &style.normal };
                 ui.slot_look(out, glow, look, rect, s, hovered);
             }
-            let can = key.craftable.get(&recipe.name).copied().unwrap_or(0);
             if let Some(layers) = gui.recipe_icons.get(&recipe.name) {
-                ui.item_in_slot(renderer, out, gui, layers, rect, s, can);
+                match count(&recipe.name) {
+                    Some(can) => ui.item_in_slot(renderer, out, gui, layers, rect, s, can),
+                    None => ui.icon_in_slot(out, layers, rect, s),
+                }
             }
         }
     }

@@ -19,7 +19,7 @@ use crate::inventory::{
 };
 use crate::inventory::{inside, shown};
 use crate::machine::{self, BarKind, Class, Machine, Tone};
-use crate::ui::{ICON, Ui, WHITE};
+use crate::ui::{ICON, Ui, WHITE, count_text};
 
 // The window's measures at interface scale 1 (px), as the game has them.
 
@@ -332,6 +332,9 @@ pub enum Event {
 /// time of its last `gui`. Times are passed in, so that the waits can be tested.
 #[derive(Debug, Default)]
 pub struct Session {
+    /// Whether the last screen's entity is a machine (set by the frame before each `gui`), so that its closing is
+    /// logged as a machine's, after the world has dropped the screen.
+    pub machine: bool,
     /// The entity a press asked to open, and when the press was sent.
     waiting: Option<(u64, Instant)>,
     /// The unit whose chest window is open, and when its screen's last `gui` came.
@@ -874,8 +877,10 @@ fn draw_machine(
         }
         if line.button {
             let rect = layout.right_at(machine::BUTTON_X, line.top, machine::CELL, machine::CELL);
+            let hovered = key.hit == Some(Hit::Recipe);
             if let Some(style) = gui.buttons.get("slot_sized_button") {
-                ui.slot_look(out, &mut glow, &style.normal, rect, s, false);
+                let look = if hovered { &style.hovered } else { &style.normal };
+                ui.slot_look(out, &mut glow, look, rect, s, hovered);
             }
             if let Some(picture) = gui.sprites.get("change_recipe") {
                 inventory::centred(ui, out, &inventory::fit(picture, machine::ICON), rect, s, 1.0);
@@ -918,11 +923,10 @@ fn draw_machine(
                     ui.icon(out, layers, at, s, 1.0);
                 }
             }
+            // The fluid's rate is written as a slot's count is: in the count font, at the icon's corner.
             machine::Mined::Fluid(text) => {
-                if let Some(font) = font_default {
-                    let at = layout.right_point(machine::MINED_X, machine::TOP + row / 2.0);
-                    inventory::label(ui, renderer, out, font, at, text, WHITE, s);
-                }
+                let at = layout.right_point(machine::MINED_X, machine::TOP + row / 2.0);
+                count_text(ui, renderer, gui, out, at, s, text);
             }
         }
     }

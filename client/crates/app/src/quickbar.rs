@@ -6,7 +6,7 @@ use unleashed_assets::gui::GuiDb;
 use unleashed_render::{Renderer, UiQuad};
 
 use crate::hand::{Slot, count};
-use crate::ui::{Align, BLACK, TextAt, Ui, count_text};
+use crate::ui::{Align, BLACK, TextAt, Ui, count_text, short_count};
 
 /// The fewest and most rows the bar can have (`--quickbar-rows`).
 pub const MIN_ROWS: u32 = 1;
@@ -477,7 +477,7 @@ impl HandItem {
         if let Some(layers) = gui.icons.get(item) {
             ui.icon(&mut self.quads, layers, at, scale, 1.0);
             if count > 0 {
-                count_text(ui, renderer, gui, &mut self.quads, at, scale, count);
+                count_text(ui, renderer, gui, &mut self.quads, at, scale, &short_count(count));
             }
         }
         self.drawn = Some(key);

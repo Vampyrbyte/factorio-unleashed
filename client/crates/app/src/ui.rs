@@ -297,8 +297,14 @@ impl Ui {
         let alpha = if count == 0 { FAINT } else { 1.0 };
         self.icon(out, layers, icon_at, scale, alpha);
         if count > 0 {
-            count_text(self, renderer, gui, out, icon_at, scale, count);
+            count_text(self, renderer, gui, out, icon_at, scale, &short_count(count));
         }
+    }
+
+    /// An item's icon alone in a slot at `at` (no count, no faintness), as the recipe chooser's cells have it.
+    pub fn icon_in_slot(&mut self, out: &mut Vec<UiQuad>, layers: &[Layer], at: [f64; 4], scale: f64) {
+        let icon_at = [at[0] + SLOT_INSET * scale, at[1] + SLOT_INSET * scale];
+        self.icon(out, layers, icon_at, scale, 1.0);
     }
 
     /// The glow of a look over the rectangle `at`, if it has one.
@@ -497,12 +503,12 @@ pub fn count_text(
     out: &mut Vec<unleashed_render::UiQuad>,
     icon_at: [f64; 2],
     s: f64,
-    count: u32,
+    text: &str,
 ) {
     let Some(font) = gui.fonts.get("count-font") else { return };
     let at = TextAt { x: icon_at[0] + ICON * s, y: icon_at[1] + (ICON - 2.0) * s, align: Align::Right, middle: false };
     let outline = if font.border { s as f32 } else { 0.0 };
-    ui.text(renderer, out, font, font.size * s as f32, &short_count(count), at, WHITE, outline);
+    ui.text(renderer, out, font, font.size * s as f32, text, at, WHITE, outline);
 }
 
 /// The eight neighbours, in steps of the outline's width: where a text's dark outline is drawn.
