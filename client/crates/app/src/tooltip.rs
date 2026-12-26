@@ -11,6 +11,7 @@ use unleashed_render::{Renderer, UiQuad};
 
 use crate::hand::Slot;
 use crate::inventory::fit;
+use crate::machine::{Cell, Class};
 use crate::ui::{Align, BLACK, TextAt, Ui, WHITE};
 
 /// The box's side padding: a line's text is this far from its edges (px at interface scale 1).
@@ -104,6 +105,8 @@ pub enum Subject {
     Group(String),
     /// A line of text in a dark box, as a crafting group's tab has (the chest's limit button).
     Text(String),
+    /// A title and nothing else: a fluid, an empty module slot, the change-recipe button, a recipe without its data.
+    Title(String),
 }
 
 /// A box to show: what it is about, and where it hangs. `anchor` is a rectangle in window pixels (a slot's, or a
@@ -158,6 +161,27 @@ pub fn recipe_tip(recipe: &Recipe, recipes: &[Recipe], words: &Words, counts: &H
         }
     }
     Tip { parts }
+}
+
+/// The subject of a machine's cell that holds nothing (or a fluid's cell, full or not): a fluid's name, the title
+/// "module" for an empty module slot, or the item the cell is for (its box as in a chest). None when there is nothing
+/// to say, as for an empty fuel or burnt-result cell.
+pub fn cell_subject(cell: &Cell, words: &Words) -> Option<Subject> {
+    if let Some((name, _)) = &cell.fluid {
+        return Some(Subject::Title(words.fluid(name).to_string()));
+    }
+    if cell.class == Class::Module {
+        return Some(Subject::Title(words.ui("gui", "module").to_string()));
+    }
+    match &cell.want {
+        Some(want) if !want.fluid => Some(Subject::Item(want.name.clone())),
+        _ => None,
+    }
+}
+
+/// The subject of a machine's change-recipe button: its title.
+pub fn change_recipe_subject(words: &Words) -> Subject {
+    Subject::Title(words.ui("gui-assembling-machine", "change-recipe").to_string())
 }
 
 /// The box of a crafting group: its name, as the one line of a dark box.
@@ -605,8 +629,12 @@ fn tips_for(
         Subject::Item(name) => vec![item_tip(name, words, &gui.stack_sizes)],
         Subject::Group(group) => vec![group_tip(group, words)],
         Subject::Text(text) => vec![Tip { parts: vec![Part::Name(text.clone())] }],
+        Subject::Title(text) => vec![Tip { parts: vec![Part::Title(text.clone())] }],
+        // A recipe the world doesn't list (a machine's, say) has no ingredients to show: its name alone.
         Subject::Recipe(name) => {
-            let Some(recipe) = recipes.iter().find(|r| &r.name == name) else { return Vec::new() };
+            let Some(recipe) = recipes.iter().find(|r| &r.name == name) else {
+                return vec![Tip { parts: vec![Part::Title(words.recipe(name).to_string())] }];
+            };
             let mut tips = vec![recipe_tip(recipe, recipes, words, counts)];
             if let [product] = recipe.products.as_slice()
                 && !product.fluid
@@ -860,6 +888,87 @@ mod tests {
             );
         }
         words
+    }
+
+    /// A machine cell with `class`, its want (an item of `name`, when given) and its fluid's amount (a fluid's cell).
+    fn cell(class: Class, want: Option<(&str, bool)>, fluid: Option<(&str, u32)>) -> Cell {
+        Cell {
+            rect: [0.0, 0.0, 40.0, 40.0],
+            class,
+            slot: None,
+            want: want.map(|(name, fluid)| crate::machine::Want { name: name.into(), fluid, amount: 1.0 }),
+            fluid: fluid.map(|(name, amount)| (name.to_string(), amount)),
+            pie: None,
+            needed: false,
+        }
+    }
+
+    #[test]
+    fn an_empty_ingredient_product_or_pack_cell_has_its_items_box() {
+        let plate = cell(Class::Ingredient, Some(("iron-plate", false)), None);
+        assert_eq!(cell_subject(&plate, &words(&[])), Some(Subject::Item("iron-plate".into())));
+        let gear = cell(Class::Product, Some(("iron-gear-wheel", false)), None);
+        assert_eq!(cell_subject(&gear, &words(&[])), Some(Subject::Item("iron-gear-wheel".into())));
+        let pack = cell(Class::Pack, Some(("automation-science-pack", false)), None);
+        assert_eq!(cell_subject(&pack, &words(&[])), Some(Subject::Item("automation-science-pack".into())));
+    }
+
+    #[test]
+    fn an_empty_fuel_or_burnt_result_cell_has_no_box() {
+        assert_eq!(cell_subject(&cell(Class::Fuel, None, None), &words(&[])), None);
+        assert_eq!(cell_subject(&cell(Class::Burnt, None, None), &words(&[])), None);
+        assert_eq!(
+            cell_subject(&cell(Class::Ingredient, None, None), &words(&[])),
+            None,
+            "a furnace's cell, no recipe"
+        );
+    }
+
+    #[test]
+    fn a_fluid_cell_is_titled_with_the_fluid_full_or_not() {
+        let mut words = words(&[]);
+        words.fluids.insert(
+            "water".into(),
+            unleashed_assets::words::Word { name: "Made-up water".into(), description: String::new() },
+        );
+        let empty = cell(Class::Ingredient, Some(("water", true)), Some(("water", 0)));
+        let full = cell(Class::Product, Some(("crude-oil", true)), Some(("crude-oil", 100)));
+        assert_eq!(cell_subject(&empty, &words), Some(Subject::Title("Made-up water".into())));
+        assert_eq!(cell_subject(&full, &words), Some(Subject::Title("crude-oil".into())), "no word: the name");
+    }
+
+    #[test]
+    fn an_empty_module_slot_is_titled_module() {
+        let mut words = words(&[]);
+        words.ui.insert(("gui".into(), "module".into()), "Made-up module".into());
+        let slot = cell(Class::Module, None, None);
+        assert_eq!(cell_subject(&slot, &words), Some(Subject::Title("Made-up module".into())));
+    }
+
+    #[test]
+    fn the_change_recipe_button_is_titled_from_the_words() {
+        let mut words = words(&[]);
+        words.ui.insert(("gui-assembling-machine".into(), "change-recipe".into()), "Made-up change".into());
+        assert_eq!(change_recipe_subject(&words), Subject::Title("Made-up change".into()));
+    }
+
+    #[test]
+    fn a_recipe_the_world_does_not_list_is_its_name_alone() {
+        let mut words = words(&[]);
+        words.recipes.insert(
+            "made-up-recipe".into(),
+            unleashed_assets::words::Word { name: "Made-up recipe".into(), description: String::new() },
+        );
+        let tips = tips_for(&Subject::Recipe("made-up-recipe".into()), &words, &GuiDb::default(), &[], &HashMap::new());
+        assert_eq!(tips, vec![Tip { parts: vec![Part::Title("Made-up recipe".into())] }]);
+    }
+
+    #[test]
+    fn a_title_only_box_has_its_title_band_and_no_body() {
+        let tip = Tip { parts: vec![Part::Title("Made-up".into())] };
+        let laid = lay_out(&tip, &mut Fake);
+        assert_eq!(laid.title_h, TITLE_H);
+        assert_eq!(laid.body_h, 0.0, "nothing under the title");
     }
 
     #[test]
@@ -1177,6 +1286,7 @@ mod tests {
         let two = recipe("two", 0.5, &[("iron-plate", 2.0)], &[("gear", 1.0), ("pipe", 1.0)]);
         let tips = tips_for(&Subject::Recipe("two".into()), &words, &gui, &[two], &HashMap::new());
         assert_eq!(tips.len(), 1, "two products: none");
-        assert!(tips_for(&Subject::Recipe("missing".into()), &words, &gui, &recipes, &HashMap::new()).is_empty());
+        let missing = tips_for(&Subject::Recipe("missing".into()), &words, &gui, &recipes, &HashMap::new());
+        assert_eq!(missing.len(), 1, "a recipe the world doesn't list: its name alone, no product box");
     }
 }

@@ -1907,13 +1907,23 @@ impl App {
             self.chest_screen()?;
             return match layout.hit(mouse)? {
                 chest::Hit::Slot { role: Role::Chest, slot } => {
-                    let (name, _) = self.game.as_ref()?.world.screen_slots.get(slot as usize - 1)?.as_ref()?;
-                    Some(tooltip::Target {
-                        subject: tooltip::Subject::Item(name.clone()),
-                        anchor: layout.slot(Role::Chest, slot)?,
-                        shift: 0.0,
-                    })
+                    let subject = match game.world.screen_slots.get(slot as usize - 1)? {
+                        Some((name, _)) => tooltip::Subject::Item(name.clone()),
+                        // An empty machine cell: what it is for, or nothing (a chest's cells, a fuel cell).
+                        None => tooltip::cell_subject(&self.machine_cell(slot)?, game.words()?)?,
+                    };
+                    Some(tooltip::Target { subject, anchor: layout.slot(Role::Chest, slot)?, shift: 0.0 })
                 }
+                chest::Hit::Fluid(cell) => {
+                    let fluid = layout.fluids.iter().find(|f| f.cell == cell)?;
+                    let subject = tooltip::Subject::Title(game.words()?.fluid(&fluid.name).to_string());
+                    Some(tooltip::Target { subject, anchor: fluid.rect, shift: 0.0 })
+                }
+                chest::Hit::Recipe => Some(tooltip::Target {
+                    subject: tooltip::change_recipe_subject(game.words()?),
+                    anchor: layout.recipe?,
+                    shift: 0.0,
+                }),
                 chest::Hit::Slot { role, slot } => {
                     let (name, _) = game.world.main_slots.get(slot as usize - 1)?.as_ref()?;
                     Some(tooltip::Target {
@@ -2050,6 +2060,14 @@ impl App {
         }
     }
 
+    /// The machine's cell of the chest window's joined place `slot` (1-based), while the open screen is a machine.
+    fn machine_cell(&self, slot: u32) -> Option<machine::Cell> {
+        let game = self.game.as_ref()?;
+        let screen = self.chest_screen()?;
+        let place = Parts::of(screen).place(slot)?;
+        machine_rows(game, screen, 0.0)?.cells.into_iter().find(|cell| cell.slot == Some(place))
+    }
+
     /// The chest window's hit at the cursor, while it is shown.
     fn chest_point(&self) -> Option<chest::Hit> {
         if !self.cursor_inside {
@@ -2175,6 +2193,8 @@ impl App {
             Some(chest::Hit::Close) if left => self.close_chest(),
             Some(chest::Hit::Limit) => self.chest_bar(chest::BarTarget::Button, left),
             Some(chest::Hit::Recipe) if left => self.change_recipe(),
+            // A fluid's cell does nothing with any button or modifier, and leaves an aim as it is.
+            Some(chest::Hit::Fluid(_)) => {}
             // While aiming, a plain left or right press on a chest slot sets the limit; Shift and Ctrl clicks are the
             // table's, and leave the aim as it is.
             Some(chest::Hit::Slot { role: Role::Chest, slot }) if self.chest_aiming && aim_key => {
@@ -2801,6 +2821,7 @@ fn tip_name(subject: Option<&tooltip::Subject>) -> String {
         Some(tooltip::Subject::Recipe(name)) => format!("recipe {name}"),
         Some(tooltip::Subject::Group(name)) => format!("group {name}"),
         Some(tooltip::Subject::Text(text)) => format!("text {text}"),
+        Some(tooltip::Subject::Title(text)) => format!("title {text}"),
         None => "none".to_string(),
     }
 }

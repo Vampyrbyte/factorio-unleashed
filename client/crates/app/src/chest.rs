@@ -60,6 +60,8 @@ pub enum Hit {
     Window,
     /// A machine's change-recipe button (its recipe line's).
     Recipe,
+    /// A machine's fluid cell, by its index in the machine's cells. A fluid's cell is no slot: a press does nothing.
+    Fluid(usize),
 }
 
 /// What a press on the limit button, or on a chest slot while aiming, is.
@@ -612,6 +614,14 @@ impl Window {
     }
 }
 
+/// A machine's fluid cell as the window hits it: its index in the machine's cells, its name and its rectangle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FluidCell {
+    pub cell: usize,
+    pub name: String,
+    pub rect: [f64; 4],
+}
+
 /// A chest window's layout, and where its chest slots are in window pixels: a chest's grid, or a machine's cells in
 /// the order of its joined list (None where a place has no cell).
 #[derive(Clone, Debug, PartialEq)]
@@ -620,6 +630,8 @@ pub struct Geometry {
     pub rects: Vec<Option<[f64; 4]>>,
     /// The change-recipe button's rectangle, when the machine's recipe line has one.
     pub recipe: Option<[f64; 4]>,
+    /// A machine's fluid cells (none for a chest).
+    pub fluids: Vec<FluidCell>,
 }
 
 impl Geometry {
@@ -656,15 +668,32 @@ impl Geometry {
             .and_then(|m| m.recipe.as_ref())
             .filter(|line| line.button)
             .map(|line| layout.right_at(machine::BUTTON_X, line.top, machine::CELL, machine::CELL));
-        Self { layout, rects, recipe }
+        let fluids = machine.map_or_else(Vec::new, |m| {
+            m.cells
+                .iter()
+                .enumerate()
+                .filter_map(|(cell, c)| {
+                    let (name, _) = c.fluid.as_ref()?;
+                    let [x, y, w, h] = c.rect;
+                    Some(FluidCell { cell, name: name.clone(), rect: layout.right_at(x, y, w, h) })
+                })
+                .collect()
+        });
+        Self { layout, rects, recipe, fluids }
     }
 
-    /// What the point is over (see [`Layout::hit`]), the recipe button first.
+    /// What the point is over (see [`Layout::hit`]), the recipe button first, then a fluid's cell (the window's own
+    /// hit where there is none).
     pub fn hit(&self, point: (f64, f64)) -> Option<Hit> {
         if self.recipe.is_some_and(|rect| inside(rect, point)) {
             return Some(Hit::Recipe);
         }
-        self.layout.hit(point, &self.rects)
+        match self.layout.hit(point, &self.rects) {
+            Some(Hit::Window) => {
+                Some(self.fluids.iter().find(|f| inside(f.rect, point)).map_or(Hit::Window, |f| Hit::Fluid(f.cell)))
+            }
+            hit => hit,
+        }
     }
 
     /// The limit button's rectangle, when the window has one (a machine's never has).
@@ -951,7 +980,7 @@ fn draw_machine(
             inventory::label(ui, renderer, out, font, at, &text, colour, s);
         }
     }
-    for (cell, item) in machine.cells.iter().zip(&items) {
+    for (position, (cell, item)) in machine.cells.iter().zip(&items).enumerate() {
         let rect = layout.right_at(cell.rect[0], cell.rect[1], cell.rect[2], cell.rect[3]);
         let index = cell.slot.and_then(|(role, slot)| view.parts.index(role, slot));
         let have = match (&cell.fluid, item) {
@@ -959,7 +988,11 @@ fn draw_machine(
             (None, Some((_, n))) => *n,
             (None, None) => 0,
         };
-        let hovered = index.is_some_and(|i| key.hit == Some(Hit::Slot { role: Role::Chest, slot: i }));
+        // A fluid's cell has no slot: it is hovered as its own hit.
+        let hovered = match index {
+            Some(i) => key.hit == Some(Hit::Slot { role: Role::Chest, slot: i }),
+            None => cell.fluid.is_some() && key.hit == Some(Hit::Fluid(position)),
+        };
         let tone = machine::tone(cell, have, Some(key.status.as_str()));
         let held = shown(key.stack, Role::Chest, index.unwrap_or(0), count_of(item));
         let look = machine_look(gui, tone, hovered, held.selected);
@@ -1302,6 +1335,24 @@ mod tests {
         assert_eq!(button[0], panel[0] + 372.0 * geometry.layout.scale(), "the button at x 372 of the right panel");
         let plain = Geometry::new((1856, 1016), 1.0, 90, 96.0, None, &Parts::default(), 0, false);
         assert!(plain.rects.is_empty());
+    }
+
+    #[test]
+    fn a_fluid_cell_is_its_own_hit_and_not_the_window() {
+        let fluid = unleashed_protocol::Part { fluid: true, name: "water".into(), amount: 1.0 };
+        let crafter = GuiState {
+            craft: Some(unleashed_protocol::Craft { ingredients: vec![fluid], products: Vec::new(), seconds: 1.0 }),
+            ..Default::default()
+        };
+        let machine = Machine::new(&crafter, machine::Kind::Crafter, 0.0, None, &[]);
+        let geometry = Geometry::new((1856, 1016), 1.0, 90, 96.0, Some(&machine), &Parts::default(), 0, false);
+        assert_eq!(geometry.fluids.len(), 1);
+        assert_eq!(geometry.fluids[0].name, "water");
+        assert_eq!(geometry.fluids[0].cell, 0, "the machine's first cell");
+        let rect = geometry.fluids[0].rect;
+        assert_eq!(geometry.hit(centre(rect)), Some(Hit::Fluid(0)), "the fluid's cell is its own hit");
+        let frame = geometry.layout.window();
+        assert_eq!(geometry.hit((frame[0] + 2.0, frame[1] + 2.0)), Some(Hit::Window), "the frame is the window's");
     }
 
     #[test]
