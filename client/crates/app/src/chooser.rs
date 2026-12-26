@@ -190,6 +190,8 @@ struct Key {
     panel: Panel,
     generation: u64,
     title: String,
+    /// The pictures that have come (`Ui::arrivals`): cells drawn without theirs are drawn again.
+    arrivals: u64,
 }
 
 /// The chooser's drawn quads, made again only when what it shows has changed.
@@ -218,6 +220,7 @@ impl Window {
             panel: view.panel.clone(),
             generation: view.pages.generation(),
             title: view.title.to_string(),
+            arrivals: ui.arrivals,
         };
         if self.drawn.as_ref() == Some(&key) {
             return false;
