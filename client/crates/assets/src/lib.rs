@@ -8,6 +8,7 @@ pub mod death;
 pub mod effects;
 pub mod fluid;
 pub mod graphics;
+pub mod gui;
 pub mod install;
 pub mod items;
 pub mod lighting;
@@ -21,6 +22,7 @@ pub mod shaders;
 pub mod smoke;
 pub mod tiles;
 pub mod wires;
+pub mod words;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -34,7 +36,7 @@ pub use graphics::{
     BeltShape, BeltUnder, EntityGraphics, InserterArm, Layer, LayerAnim, LayerKind, RenderLayer, Selector, SpriteRect,
     StructureAnim, resource_stage,
 };
-pub use install::{Install, cache_dir, ensure_dump, load_dump};
+pub use install::{Install, cache_dir, ensure_dump, ensure_words, load_dump};
 pub use items::{ItemGraphics, ModuleLook};
 pub use lighting::{DaytimeLut, LampGraphics, LightDef};
 pub use loader::{Loaded, Pixels, SpriteLoader};
@@ -49,6 +51,7 @@ pub use tiles::{
     Transition, pick_weighted,
 };
 pub use wires::{PoleWires, WirePictures, WireStyle};
+pub use words::Words;
 
 /// The deconstruction mark's scale when the dump gives none: its 64 px picture is 0.8 tiles wide in the game
 /// (measured at zooms 1, 2 and 4).
@@ -131,6 +134,8 @@ pub const CAPSULE_RANGE_COLOUR: [f32; 4] = [0.05, 0.1, 0.05, 0.15];
 /// Every entity and tile prototype's graphics, by prototype name.
 #[derive(Default)]
 pub struct GraphicsDb {
+    /// The words in the player's language: prototype names and descriptions, and the interface's strings.
+    pub words: Words,
     pub entities: HashMap<String, EntityGraphics>,
     pub tiles: HashMap<String, TileGraphics>,
     /// Items (every prototype with a `stack_size`), by name: how they look on belts and in hands.
@@ -224,6 +229,8 @@ pub struct GraphicsDb {
     pub underground_sprite: HashMap<String, Layer>,
     /// Entities by name: the picture on each spot they could be placed (`placeable_position_visualization`).
     pub placeable_spot: HashMap<String, Layer>,
+    /// The interface's styles, fonts and item icons (see [`gui`]).
+    pub gui: gui::GuiDb,
 }
 
 /// Prototypes the game places in the world have a selection or collision box.
@@ -241,6 +248,7 @@ impl GraphicsDb {
         let mut db = Self::default();
         let Some(types) = dump.as_object() else { return db };
         db.wire_pictures = WirePictures::from_dump(dump);
+        db.gui = gui::GuiDb::from_dump(dump);
         db.daytime_lut = DaytimeLut::from_dump(dump);
         db.collision = CollisionDb::from_dump(dump);
         db.building = building::BuildDb::from_dump(dump);

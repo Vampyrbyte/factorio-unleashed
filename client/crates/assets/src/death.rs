@@ -3,10 +3,11 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use crate::Install;
+use crate::gui::font_files;
 
 /// The death screen's words: its title and the Respawn button's label.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,15 +53,21 @@ pub fn words_from_cfg(text: &str) -> Result<DeathWords> {
     Ok(DeathWords { title: get("lost")?, respawn: get("respawn")? })
 }
 
+/// The font files (`__core__/...`) of `font."{key}"` in the game's `info.json` text, in order. An `Err` when the
+/// text isn't JSON or the font has no file.
+pub fn fonts_from_info(text: &str, key: &str) -> Result<Vec<String>> {
+    let info: Value = serde_json::from_str(text).context("reading info.json")?;
+    let files: Vec<String> = info["font"][key]
+        .as_array()
+        .map(|files| files.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    ensure!(!files.is_empty(), "info.json has no font \"{key}\"");
+    Ok(files)
+}
+
 /// The first font file (`__core__/...`) of `font."{key}"` in the game's `info.json` text.
 pub fn font_from_info(text: &str, key: &str) -> Result<String> {
-    let info: Value = serde_json::from_str(text).context("reading info.json")?;
-    info["font"][key]
-        .as_array()
-        .and_then(|files| files.first())
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .with_context(|| format!("info.json has no font \"{key}\""))
+    fonts_from_info(text, key).map(|mut files| files.swap_remove(0))
 }
 
 /// The death screen's words, from the install's `core.cfg`. An `Err` when the file or a key is missing.
@@ -70,14 +77,13 @@ pub fn death_words(install: &Install) -> Result<DeathWords> {
     words_from_cfg(&text)
 }
 
-/// The bold and the semibold font files the death screen draws with, from the install's `info.json`.
+/// The bold and the semibold font files the death screen draws with (the first of each in `en`'s `info.json`).
 /// An `Err` when the file or a font is missing.
 pub fn death_fonts(install: &Install) -> Result<(PathBuf, PathBuf)> {
-    let path = install.resolve("__core__/locale/en/info.json")?;
-    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let bold = install.resolve(&font_from_info(&text, "default-bold")?)?;
-    let semibold = install.resolve(&font_from_info(&text, "default-semibold")?)?;
-    Ok((bold, semibold))
+    let first = |from: &str| -> Result<PathBuf> {
+        font_files(install, "en", from)?.into_iter().next().with_context(|| format!("no font \"{from}\""))
+    };
+    Ok((first("default-bold")?, first("default-semibold")?))
 }
 
 #[cfg(test)]
@@ -112,5 +118,12 @@ mod tests {
         assert!(font_from_info(info, "empty").is_err());
         assert!(font_from_info(info, "missing").is_err());
         assert!(font_from_info("not json", "default-bold").is_err());
+    }
+
+    #[test]
+    fn a_font_has_all_its_files_in_order() {
+        let info = r#"{"font": {"default": ["__core__/fonts/A.ttf", "__core__/fonts/B.ttf"]}}"#;
+        assert_eq!(fonts_from_info(info, "default").unwrap(), ["__core__/fonts/A.ttf", "__core__/fonts/B.ttf"]);
+        assert!(fonts_from_info(info, "missing").is_err());
     }
 }

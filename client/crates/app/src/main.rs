@@ -7,7 +7,10 @@ mod belt_drag;
 mod belt_sim;
 mod belts;
 mod camera;
+mod chest;
 mod control;
+mod craft_queue;
+mod crafting;
 mod death_screen;
 mod effects;
 mod floor_brush;
@@ -20,6 +23,7 @@ mod health_bar;
 mod highlight;
 mod input_script;
 mod inserters;
+mod inventory;
 mod joints;
 mod keybinds;
 mod lighting;
@@ -31,9 +35,12 @@ mod pick;
 mod place_spots;
 mod placement;
 mod pole_drag;
+mod quickbar;
 mod smoke;
 mod stats;
 mod terrain;
+mod tooltip;
+mod ui;
 mod underground_drag;
 mod underground_hand;
 mod undo_order;
@@ -45,7 +52,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use glam::DVec2;
 use unleashed_assets::DeathWords;
-use unleashed_protocol::{Command, Target};
+use unleashed_protocol::{Command, Role, Target};
 use unleashed_render::{Lighting, PresentMode, Renderer};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -63,9 +70,9 @@ use control::{
 };
 use death_screen::{Change, DeathScreen};
 use floor_brush::FloorVerdict;
-use game::{Game, pose_velocity};
-use hand::{Hand, Slot, count, footprint, held_slot};
-use input_script::{Script, Step};
+use game::{Game, pose_velocity, slots_of};
+use hand::{Hand, Slot, count, footprint};
+use input_script::{ClickKey, Script, Step};
 use keybinds::{Control, Input, Keybinds, Mods};
 use placement::Preview;
 use pole_drag::PoleDrag;
@@ -91,6 +98,7 @@ Usage: unleashed [options]
   --factorio PATH           The Factorio install whose graphics to use (default: the running game's, else ~/factorio)
   --factorio-config PATH    The config.ini to read the keybinds from (default: the running game's)
   --spectate                Only watch: send no input, free camera (--auto-pan implies it)
+  --quickbar-rows N         The quickbar's rows, 1 to 4 (default 2)
   --json                    Ask the bridge for JSON text instead of binary frames (for debugging)
   --offscreen OUT.png       No window: draw one view once it has loaded, write it to OUT.png, exit
                             (for comparing with the game's screenshots; see tools/capture)
@@ -129,6 +137,8 @@ struct Options {
     factorio_config: Option<std::path::PathBuf>,
     /// `--spectate`: no input is sent and the camera is free.
     spectate: bool,
+    /// `--quickbar-rows`: the quickbar's rows (1 to 4).
+    quickbar_rows: u32,
     offscreen: Option<std::path::PathBuf>,
     at: DVec2,
     size: (u32, u32),
@@ -162,6 +172,7 @@ fn parse_args() -> Result<Options> {
         factorio: None,
         factorio_config: None,
         spectate: false,
+        quickbar_rows: quickbar::DEFAULT_ROWS,
         offscreen: None,
         at: DVec2::ZERO,
         size: (1024, 1024),
@@ -217,6 +228,13 @@ fn parse_args() -> Result<Options> {
                 opts.factorio_config = Some(v.into());
             }
             "--spectate" => opts.spectate = true,
+            "--quickbar-rows" => {
+                let Some(v) = args.next() else { bail!("--quickbar-rows needs a value") };
+                opts.quickbar_rows = match v.parse::<u32>() {
+                    Ok(n) if (quickbar::MIN_ROWS..=quickbar::MAX_ROWS).contains(&n) => n,
+                    _ => bail!("--quickbar-rows needs 1 to 4, not {v}"),
+                };
+            }
             "--input-script" => {
                 let Some(v) = args.next() else { bail!("--input-script needs a path") };
                 opts.input_script = Some(v.into());
@@ -342,12 +360,44 @@ struct App {
     script_held: Vec<Control>,
     /// Whether the script holds Shift.
     script_shift: bool,
+    /// The key a script's click holds, from its press to its release.
+    script_click_key: Option<ClickKey>,
     /// Set by an `exit` step: the client quits after this frame.
     script_exit: bool,
     /// The controlled character was dead when the last frame was drawn (for the `died` and `respawned` logs).
     was_dead: bool,
     /// The death screen: the picture over the frame while the character is dead, and the Respawn button.
     death: DeathScreen,
+    /// The interface's pictures and fonts, once the install is known (the quickbar's pictures come from it).
+    ui: Option<ui::Ui>,
+    /// The language of the interface and the names: the running game's (see `Install::language`).
+    language: String,
+    /// The quickbar, as it was last drawn.
+    bar: quickbar::Bar,
+    /// The mouse buttons the bar took on a press: their releases are the bar's too, wherever the cursor is.
+    bar_held: quickbar::Held<Input>,
+    /// The character window (E): whether it is open, and what it was last drawn from.
+    inventory: inventory::Window,
+    /// The chest window of an open machine screen, shown while the character window is shut: what it was last drawn
+    /// from.
+    chest: chest::Window,
+    /// The chest window's open state: the press waiting for its screen, and the unit whose window is open.
+    chest_session: chest::Session,
+    /// The mouse buttons the chest window took on a press: their releases are its too.
+    chest_held: quickbar::Held<Input>,
+    /// Whether the chest's limit is being aimed (the button was pressed with no limit set): the slots from the hovered
+    /// one to the last are drawn as over the limit.
+    chest_aiming: bool,
+    /// The mouse buttons the window took on a press: their releases are its too, wherever the cursor is then.
+    inventory_held: quickbar::Held<Input>,
+    /// The crafting queue at the bottom left, as it was last drawn.
+    craft_queue: craft_queue::Queue,
+    /// The item in the hand beside the mouse, as it was last drawn.
+    hand_item: quickbar::HandItem,
+    /// The info box of what the mouse is over, drawn over everything.
+    tooltip: tooltip::Tooltip,
+    /// The thing last logged as hovered (`tip:` lines in the log), for a script's checks.
+    tip_logged: Option<tooltip::Subject>,
     /// The file names the `shot` steps asked for since the last frame: the frame drawn next is written under each.
     script_shot: Vec<String>,
     /// The folder of the script, where `shot` files go.
@@ -377,9 +427,24 @@ impl App {
             script_mouse: None,
             script_held: Vec::new(),
             script_shift: false,
+            script_click_key: None,
             script_exit: false,
             was_dead: false,
             death: DeathScreen::new(DeathWords::default(), None),
+            ui: None,
+            language: "en".to_string(),
+            bar: quickbar::Bar::default(),
+            bar_held: quickbar::Held::default(),
+            inventory: inventory::Window::default(),
+            chest: chest::Window::default(),
+            chest_session: chest::Session::default(),
+            chest_held: quickbar::Held::default(),
+            chest_aiming: false,
+            inventory_held: quickbar::Held::default(),
+            craft_queue: craft_queue::Queue::default(),
+            hand_item: quickbar::HandItem::default(),
+            tooltip: tooltip::Tooltip::default(),
+            tip_logged: None,
             script_shot: Vec::new(),
             script_dir,
             script_writes: Vec::new(),
@@ -464,6 +529,9 @@ impl App {
         } else {
             (None, "")
         };
+        // The language is the running game's, from the same config as the keybinds.
+        self.language = install.as_ref().map_or_else(|| "en".to_string(), |i| i.language(config.as_deref()));
+        log::info!("language: {}", self.language);
         match config {
             Some(path) => {
                 log::info!("keybinds from {} ({why})", path.display());
@@ -473,7 +541,8 @@ impl App {
         }
         self.death = death_screen::load(install.as_ref());
         if !self.opts.offline {
-            let graphics = install.map(graphics::Graphics::new);
+            let language = self.language.clone();
+            let graphics = install.map(|install| graphics::Graphics::new(install, language));
             // A client that plays has a Respawn button (not one that only watches).
             let mut game = Game::connect(self.opts.bridge_port, !self.opts.json, !self.opts.spectate, graphics)?;
             if let Some(path) = &self.opts.hand_trace {
@@ -593,17 +662,214 @@ impl App {
                 self.script_shift = on;
                 self.set_script_modifiers();
             }
+            Step::Quickbar(slot) => self.script_quickbar(slot),
+            Step::Inventory(slot) => self.script_window(Role::Main, slot),
+            Step::Trash(slot) => self.script_window(Role::Trash, slot),
+            Step::Chest(slot) => self.script_chest(slot),
+            Step::Limit => self.script_limit(),
+            Step::Recipe(name) => self.script_recipe(&name),
+            Step::CraftTab(group) => self.script_craft_tab(&group),
+            Step::Queue(slot) => self.script_queue(slot),
+            Step::Type(text) => self.script_type(&text),
+            Step::Key(code) => self.script_key(code),
+            Step::MouseDown(b, key) => {
+                self.script_click_key = key;
+                self.set_script_modifiers();
+                self.mouse_button(b, true);
+            }
+            Step::MouseUp(b) => {
+                self.mouse_button(b, false);
+                self.script_click_key = None;
+                self.set_script_modifiers();
+            }
             Step::Shot(name) => self.script_shot.push(name),
             Step::Exit => self.script_exit = true,
-            // `Script::due` turns a tap into a press and a release, and never hands out a wait.
-            Step::Tap(_) | Step::Wait(_) => {}
+            // `Script::due` turns a tap or a click into presses and releases, and never hands out a wait.
+            Step::Tap(_) | Step::Click(..) | Step::Wait(_) => {}
         }
+    }
+
+    /// Puts the script's mouse over slot `slot` of the character window's `role` (main inventory or trash), at the
+    /// slot's centre. Only while the window is open and shown: otherwise it logs an error and the mouse stays.
+    fn script_window(&mut self, role: Role, slot: u32) {
+        let name = role.name();
+        if self.chest_screen().is_some() {
+            // The chest window has the character's main inventory on its left, and no trash.
+            let Some(game) = self.game.as_ref() else { return };
+            if role != Role::Main || slot as usize > game.world.main_slots.len() {
+                log::info!("script: error: the chest window has no {name} slot {slot}");
+                return;
+            }
+            let Some(layout) = self.chest_layout() else { return };
+            self.script_at(layout.slot(Role::Main, slot));
+            return;
+        }
+        if !self.character_covers() {
+            log::info!("script: error: the character window isn't open, so {name} slot {slot} isn't under the mouse");
+            return;
+        }
+        let count = self.game.as_ref().map_or(0, |game| match role {
+            Role::Main => game.world.main_slots.len(),
+            Role::Trash => game.world.trash_slots.len(),
+            Role::Chest => 0,
+        });
+        let Some(layout) = self.window_layout() else { return };
+        if slot as usize > count {
+            log::info!("script: error: {name} slot {slot} is past the {count} the character has");
+            return;
+        }
+        self.script_at(layout.slot(role, slot));
+    }
+
+    /// Puts the script's mouse over the centre of the rectangle `[x, y, w, h]`, as a player's would be.
+    fn script_at(&mut self, [x, y, w, h]: [f64; 4]) {
+        self.script_mouse = None;
+        self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
+        self.cursor_inside = true;
+    }
+
+    /// Puts the script's mouse over chest slot `slot` (from 1) of the open chest window. Only while the window is shown
+    /// and the slot is one of its chest's; otherwise it logs an error and the mouse stays.
+    fn script_chest(&mut self, slot: u32) {
+        let Some(screen) = self.chest_screen() else {
+            log::info!("script: error: no chest window is open, so chest slot {slot} isn't under the mouse");
+            return;
+        };
+        let count = chest::chest_slots(screen).map_or(0, |slots| slots.len());
+        if slot as usize > count {
+            log::info!("script: error: chest slot {slot} is past the {count} the chest has");
+            return;
+        }
+        let Some(layout) = self.chest_layout() else { return };
+        self.script_at(layout.slot(Role::Chest, slot));
+    }
+
+    /// Puts the script's mouse over the open chest window's limit button. Only while the window is shown and has a
+    /// limit button (its bar is sent); otherwise it logs an error and the mouse stays.
+    fn script_limit(&mut self) {
+        let Some(layout) = self.chest_layout() else {
+            log::info!("script: error: no chest window is open, so the limit button isn't under the mouse");
+            return;
+        };
+        let Some(rect) = layout.limit_button() else {
+            log::info!("script: error: the chest window has no limit button");
+            return;
+        };
+        self.script_at(rect);
+    }
+
+    /// Puts the script's mouse over the crafting panel's cell of recipe `name`, at the cell's centre. Only while the
+    /// window is open, the recipe's group is open and its row is in view; otherwise it logs an error and the mouse stays.
+    fn script_recipe(&mut self, name: &str) {
+        if !self.character_covers() {
+            log::info!("script: error: the character window isn't open, so recipe {name} isn't under the mouse");
+            return;
+        }
+        let Some(layout) = self.window_layout() else { return };
+        let grid = self.crafting_grid(&layout);
+        let Some(game) = self.game.as_ref() else { return };
+        let pages = self.inventory.crafting_pages();
+        let Some(page) = self.inventory.crafting().page(pages) else {
+            log::info!("script: error: there are no recipes, so recipe {name} isn't under the mouse");
+            return;
+        };
+        let found = pages[page].rows.iter().enumerate().find_map(|(row, cells)| {
+            cells.iter().position(|&i| game.world.recipes.get(i).is_some_and(|r| r.name == name)).map(|col| (row, col))
+        });
+        let Some((row, col)) = found else {
+            log::info!("script: error: recipe {name} isn't in the open group, so it isn't under the mouse");
+            return;
+        };
+        let scroll = self.inventory.crafting().scroll(pages[page].rows.len());
+        if row < scroll || row >= scroll + crafting::VISIBLE_ROWS {
+            log::info!("script: error: recipe {name} isn't in view, so it isn't under the mouse");
+            return;
+        }
+        let [x, y, w, h] = grid.cell(row, col);
+        self.script_mouse = None;
+        self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
+        self.cursor_inside = true;
+    }
+
+    /// Puts the script's mouse over the crafting panel's tab of group `group`, at the tab's centre. Only while the
+    /// window is open; otherwise, or with no such group, it logs an error and the mouse stays.
+    fn script_craft_tab(&mut self, group: &str) {
+        if !self.character_covers() {
+            log::info!("script: error: the character window isn't open, so tab {group} isn't under the mouse");
+            return;
+        }
+        let Some(layout) = self.window_layout() else { return };
+        let grid = self.crafting_grid(&layout);
+        let Some(n) = self.inventory.crafting_pages().iter().position(|page| page.group == group) else {
+            log::info!("script: error: there is no crafting tab {group}");
+            return;
+        };
+        let [x, y, w, h] = grid.tab(n);
+        self.script_mouse = None;
+        self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
+        self.cursor_inside = true;
+    }
+
+    /// Types `text` into the search field, one character at a time, as the keyboard would. Logs an error, and types
+    /// nothing, unless the keyboard is in the field.
+    fn script_type(&mut self, text: &str) {
+        if !self.character_covers() || !self.inventory.search_typing() {
+            log::info!("script: error: nothing is typing, so {text:?} isn't typed");
+            return;
+        }
+        for c in text.chars() {
+            let mut buf = [0u8; 4];
+            self.typed(None, Some(c.encode_utf8(&mut buf)));
+        }
+    }
+
+    /// Presses `code` (Escape) as a player's key would: the search field takes it while the keyboard is in it, else
+    /// the key goes to the window and its keybinds as a real press and release do.
+    fn script_key(&mut self, code: KeyCode) {
+        if !self.typed(Some(code), None) {
+            self.input(Input::Key(code), true);
+            self.input(Input::Key(code), false);
+        }
+    }
+
+    /// Logs a `tip:` line when the hovered thing changes: its kind and its name in the data, or `none`. A change of
+    /// counts alone isn't logged.
+    fn log_tip(&mut self, subject: Option<tooltip::Subject>) {
+        if subject == self.tip_logged {
+            return;
+        }
+        log::info!("tip: {}", tip_name(subject.as_ref()));
+        self.tip_logged = subject;
+    }
+
+    /// Puts the script's mouse over slot `slot` (1 to 10) of the quickbar's top row, at the slot's centre, as a
+    /// player's mouse would be. The mouse stays there until a `mouse` step. Does nothing before the window exists.
+    fn script_quickbar(&mut self, slot: u32) {
+        let (Some(renderer), Some(window)) = (self.renderer.as_ref(), self.window.as_ref()) else { return };
+        let layout = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows);
+        let [x, y, w, h] = layout.slot(0, slot - 1);
+        self.script_mouse = None;
+        self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
+        self.cursor_inside = true;
+    }
+
+    /// A mouse button going down or up. A press over the bar is the bar's, so it doesn't start a drag of the camera.
+    fn mouse_button(&mut self, button: MouseButton, pressed: bool) {
+        if matches!(button, MouseButton::Left | MouseButton::Middle) {
+            self.dragging = pressed && self.free_camera() && !self.interface_hit();
+        }
+        self.input(Input::Mouse(button), pressed);
     }
 
     /// Sets the modifiers the script presses: Shift if the script holds it, or a control it holds
     /// needs it (a held build-ghost keeps Shift down until it is released).
     fn set_script_modifiers(&mut self) {
         let (mut shift, mut control, mut alt) = (self.script_shift, false, false);
+        match self.script_click_key {
+            Some(ClickKey::Shift) => shift = true,
+            Some(ClickKey::Ctrl) => control = true,
+            None => {}
+        }
         for c in &self.script_held {
             if let Some(b) = self.keybinds.bindings(*c).first() {
                 shift |= b.mods.shift;
@@ -644,6 +910,22 @@ impl App {
             if pressed {
                 return;
             }
+        }
+        // The character window takes its keys and the mouse over it, then the quickbar takes the mouse and the wheel
+        // over it: nothing else of the world hears them.
+        // The chest window comes first: it is shown only with the character window shut.
+        if self.chest_input(input, pressed, mods)
+            || self.inventory_keys(input, pressed, mods)
+            || self.window_input(input, pressed)
+        {
+            return;
+        }
+        if self.bar_input(input, pressed) {
+            return;
+        }
+        // Asking for a chest starts nothing else with the press.
+        if self.open_chest(input, pressed, mods) {
+            return;
         }
         let spectate = self.opts.spectate;
         let kb = &self.keybinds;
@@ -749,6 +1031,13 @@ impl App {
             self.controls.stop_building();
             self.sync_pan();
         }
+        if !spectate
+            && pressed
+            && self.keybinds.pressed(Control::RotateQuickBars, input, mods)
+            && let Some(game) = self.game.as_mut()
+        {
+            game.rotate_quickbar_pages(self.opts.quickbar_rows);
+        }
         if !spectate && !self.controls.map {
             self.hand_keys(input, mods);
         }
@@ -783,13 +1072,16 @@ impl App {
     fn hand_keys(&mut self, input: Input, mods: Mods) {
         let kb = &self.keybinds;
         // The spot a drop would go, under the cursor, when the cursor is in the window.
+        // Over the quickbar there is no spot: a drop key there does nothing.
         let spot: Option<[f64; 2]> = match self.renderer.as_ref() {
-            Some(r) if self.cursor_inside => {
+            Some(r) if self.cursor_inside && !self.interface_point() => {
                 let (w, h) = r.size();
                 Some(self.camera.screen_to_world(self.cursor, DVec2::new(w as f64, h as f64)).into())
             }
             _ => None,
         };
+        // The quickbar slot under the cursor, when it holds something: the pipette key over it is the Q rule there.
+        let over_slot = self.bar_slot().filter(|(_, item, _)| !item.is_empty());
         let Some(game) = self.game.as_mut() else { return };
         let before = game.hand.clone();
         for n in 1..=10 {
@@ -799,8 +1091,14 @@ impl App {
         }
         let (clear, pipette) =
             (kb.pressed(Control::ClearCursor, input, mods), kb.pressed(Control::Pipette, input, mods));
-        if clear || pipette {
-            game.clear_or_pipette(clear, pipette);
+        match over_slot.as_ref() {
+            Some((slot, item, count)) if pipette => {
+                let target = quickbar::Target { slot: *slot, item, count: *count };
+                let actions = quickbar::q_over(game.hand.item.as_deref(), target);
+                game.apply_bar(&actions);
+            }
+            _ if clear || pipette => game.clear_or_pipette(clear, pipette),
+            _ => {}
         }
         // With an item in the hand it flips (the hand's entity); with an empty hand the hovered entity.
         for (control, vertical) in [(Control::FlipHorizontal, false), (Control::FlipVertical, true)] {
@@ -883,6 +1181,15 @@ impl App {
         if let Some(v) = viewport {
             self.apply_script(v, Instant::now());
         }
+        // Over the bar nothing in the world is hovered, previewed or acted on (the held actions wait).
+        let over_ui = self.interface_hit();
+        let window_open = self.window_covers();
+        // The held actions wait while the last cursor point is on the bar, also after the mouse has left the window.
+        let held_over_ui = self.interface_point();
+        let tip_target = self.tooltip_target();
+        self.log_tip(tip_target.as_ref().map(|target| target.subject.clone()));
+        // The aim's marks follow the hovered chest slot; read before the renderer and the game are borrowed.
+        let chest_aim = self.chest_aim();
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
         // Wait for an image first, then gather the newest state: less latency than the other
         // way round (the wait is up to a frame).
@@ -932,16 +1239,138 @@ impl App {
             if let Some(p) = game.update(renderer) {
                 self.camera.jump_to(p);
             }
+            chest_frame(game, &mut self.chest_session, Instant::now());
             applied = game.oldest_applied.take();
             dead = game.world.dead;
+            // The quickbar: over the frame while the character plays and lives (not in --spectate, not dead).
+            if self.ui.is_none() {
+                self.ui = game.interface_install().map(|install| ui::Ui::new(install, self.language.clone()));
+            }
+            if let Some(ui) = self.ui.as_mut() {
+                ui.update(renderer);
+                ui.flush();
+                let view = quickbar::View {
+                    window: renderer.size(),
+                    scale: window.scale_factor(),
+                    rows: self.opts.quickbar_rows,
+                    items: &game.world.quickbar,
+                    pages: &game.world.quickbar_pages,
+                    main: &game.world.main_slots,
+                    hand: game.hand.item.as_deref(),
+                    cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
+                };
+                let show = !self.opts.spectate && dead.is_none() && game.playing;
+                let mut changed = self.bar.update(ui, renderer, game.gui_db(), show, &view);
+                let queue_layout = craft_queue::Layout::new(
+                    renderer.size(),
+                    window.scale_factor(),
+                    quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar()[0],
+                    game.world.craft_queue.len(),
+                );
+                changed |= self.craft_queue.update(
+                    ui,
+                    renderer,
+                    game.gui_db(),
+                    show,
+                    queue_layout,
+                    &game.world.craft_queue,
+                    game.world.craft_progress,
+                );
+                let no_words = unleashed_assets::Words::default();
+                let window_view = inventory::View {
+                    window: renderer.size(),
+                    scale: window.scale_factor(),
+                    bar_height: quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows)
+                        .bar()[3],
+                    main: &game.world.main_slots,
+                    trash: &game.world.trash_slots,
+                    filters: &game.world.main_filters,
+                    hand: &game.hand,
+                    cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
+                    recipes: &game.world.recipes,
+                    recipes_rev: game.world.recipes_rev,
+                    craftable: &game.world.craftable,
+                    words: game.words().unwrap_or(&no_words),
+                    words_loaded: game.words().is_some(),
+                };
+                let inventory_shown = window_can_show(game, self.opts.spectate, self.opts.offscreen.is_some());
+                changed |= self.inventory.update(ui, renderer, game.gui_db(), inventory_shown, &window_view);
+                // The chest window: the open screen's chest, while the character's window is shut and can be seen.
+                let shown = inventory_shown && !self.inventory.is_open();
+                let name = shown_chest(game, &self.chest_session, shown)
+                    .and_then(|s| game.world.entity_protos.get(&s.proto))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+                let picture = match shown_chest(game, &self.chest_session, shown) {
+                    Some(_) => game.entity_picture(&name),
+                    None => None,
+                };
+                let screen = shown_chest(game, &self.chest_session, shown);
+                let chest_view = screen.map(|s| chest::View {
+                    window: renderer.size(),
+                    scale: window.scale_factor(),
+                    bar_height: quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows)
+                        .bar()[3],
+                    main: &game.world.main_slots,
+                    filters: &game.world.main_filters,
+                    hand: &game.hand,
+                    cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
+                    chest: chest::chest_slots(s).unwrap_or_default(),
+                    status: s.status.as_deref(),
+                    bar: s.bar,
+                    name: &name,
+                    picture: picture.as_deref().map(Vec::as_slice),
+                    words: game.words().unwrap_or(&no_words),
+                    aim: chest_aim,
+                });
+                changed |= self.chest.update(ui, renderer, game.gui_db(), chest_view.as_ref());
+                // The item in the hand hangs at the mouse while the mouse is over the interface.
+                let held_item = game.hand.item.as_deref().zip(over_ui.then_some([self.cursor.x, self.cursor.y]));
+                let shown =
+                    held_item.map(|(item, at)| (item, inventory::hand_count(&game.hand, &game.world.main_slots), at));
+                changed |= self.hand_item.update(ui, renderer, game.gui_db(), shown, window.scale_factor());
+                let tip_view = tooltip::View {
+                    window: renderer.size(),
+                    scale: window.scale_factor(),
+                    target: tip_target,
+                    recipes: &game.world.recipes,
+                    recipes_rev: game.world.recipes_rev,
+                    main: &game.world.main_slots,
+                };
+                changed |= self.tooltip.update(ui, renderer, game.gui_db().zip(game.words()), &tip_view);
+                if changed {
+                    let quads = [
+                        self.inventory.quads(),
+                        self.chest.quads(),
+                        self.bar.quads(),
+                        self.craft_queue.quads(),
+                        self.hand_item.quads(),
+                        self.tooltip.quads(),
+                    ]
+                    .concat();
+                    renderer.set_ui(&quads);
+                }
+            }
             // Dying lets go of the controls, closes the map and empties the hand, once.
             let is_dead = game.world.dead.is_some();
             if is_dead && !self.was_dead && game.playing {
                 log::info!("died");
                 self.controls.release_all();
                 self.controls.map = false;
+                self.inventory.set_open(false);
+                // The chest window goes, and a press waiting for its screen is dropped: `close` is sent for either.
+                let was_open = self.chest_session.open_unit().is_some();
+                let waiting = self.chest_session.waiting();
+                self.chest_session.close();
+                self.chest_aiming = false;
+                if was_open {
+                    end_chest(game);
+                } else if waiting {
+                    game.send(Command::CloseScreen);
+                }
                 self.dragging = false;
                 game.hand.clear();
+                game.cancel_hand_wait();
                 // The held controls are all let go, so the camera's keys are none: as `sync_pan` gives.
                 self.camera.keys = PanKeys::default();
             }
@@ -952,7 +1381,7 @@ impl App {
             let pose = game.player_pose(ticks);
             if game.playing && game.connected() && !is_dead {
                 let at = self.camera.screen_to_world(self.cursor, viewport);
-                game.hovered = if self.cursor_inside { game.pick(at.into()) } else { None };
+                game.hovered = if self.cursor_inside && !over_ui { game.pick(at.into()) } else { None };
                 let me = pose.map_or(at, |p| DVec2::from(p.pos));
                 // The preview: the hand's item at the cursor, a ghost while builds are ghosts. Shift
                 // is read each frame, so letting go of it mid-drag makes real builds again.
@@ -960,18 +1389,27 @@ impl App {
                 // Using up the hand's last item empties the hand and stops building, as in the game
                 // (not a ghost of it). A fast transfer that put the hand's last items in does the same.
                 // Both are asked, so neither is skipped.
+                // A waiting window click gives up when no slots came in time. While the window is open the hand's item
+                // has its stack in the window (the first main slot with it), which its clicks need.
+                game.expire_hand_pending(Instant::now());
+                if window_open {
+                    game.hand.fix_stack(&game.world.main_slots);
+                }
                 let ran_out = game.hand_ran_out();
                 let given_away = game.take_hand_given_away();
                 if ran_out || given_away {
                     self.controls.stop_building();
                     log::info!("hand: empty");
                 }
-                game.preview =
-                    if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
-                game.floor = if self.controls.map { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos)) };
-                if game.floor.is_none() {
+                let hidden = self.controls.map || over_ui;
+                game.preview = if hidden { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
+                game.floor = if hidden { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos)) };
+                // The bar cuts a floor drag off; the bar's own frames don't end it as "no floor in the hand".
+                self.controls.bar_cuts_floor(held_over_ui);
+                if game.floor.is_none() && !held_over_ui {
                     // No floor in the hand: the next floor's drag starts afresh.
                     self.controls.floor_drag = None;
+                    self.controls.floor_resume = false;
                 }
                 game.keep_fitted_dir();
                 turn_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
@@ -981,26 +1419,32 @@ impl App {
                     game.forget_hand_left();
                 }
                 // A floor in the hand lays with the build key; it builds no entity, so `build_with_hand` gets no press.
-                if game.floor.is_some() {
+                // Over the bar these skip (building, repairing, throwing, transferring, dropping, pasting and
+                // mining); their held state stays, so they go on when the mouse leaves the bar.
+                if game.floor.is_some() && !held_over_ui {
                     lay_with_hand(game, &mut self.controls, pose.map(|p| p.pos), self.modifiers.shift_key());
                 }
-                build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
-                repair_with_hand(game, &mut self.controls, now);
-                throw_with_hand(game, &mut self.controls, pose.map(|p| p.pos), spot, now);
-                fast_with_hand(game, &mut self.controls);
-                // A held drop key drops again every `DROP_EVERY`, on the spot under the cursor in this frame.
-                if self.controls.drop_due(now)
-                    && let Some(at) = spot
-                {
-                    drop_one(game, at);
+                if !held_over_ui {
+                    build_with_hand(game, &mut self.controls, pose.map(|p| p.pos));
+                    repair_with_hand(game, &mut self.controls, now);
+                    throw_with_hand(game, &mut self.controls, pose.map(|p| p.pos), spot, now);
+                    fast_with_hand(game, &mut self.controls);
+                    // A held drop key drops again every `DROP_EVERY`, on the spot under the cursor in this frame.
+                    if self.controls.drop_due(now)
+                        && let Some(at) = spot
+                    {
+                        drop_one(game, at);
+                    }
+                    paste_with_hand(game, &mut self.controls);
                 }
-                paste_with_hand(game, &mut self.controls);
                 // The game stands the character while it mines.
                 let mining = self.controls.mine && game.world.player_state.mining.is_some();
                 game.set_walk(ticks, if mining { None } else { self.controls.walk() });
-                mine_with_hand(game, &mut self.controls);
+                if !held_over_ui {
+                    mine_with_hand(game, &mut self.controls);
+                }
                 let target = game.hovered.map(|h| h.target);
-                for c in self.controls.due(now, target, (at - me).into(), at.into()) {
+                for c in self.controls.due(now, target, (at - me).into(), at.into(), held_over_ui) {
                     game.send(c);
                 }
             } else {
@@ -1104,6 +1548,872 @@ impl App {
     }
 }
 
+/// What the mouse is over on the interface's gate: a quickbar slot, or a slot of the crafting queue (by its place in the
+/// queue, from 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateHit {
+    Bar(quickbar::Hit),
+    Queue(usize),
+}
+
+/// The open screen, when the chest window is shown: the screen of the unit the window opened for, with a chest, while
+/// `shown` (the character's window is shut and can be seen).
+fn shown_chest<'a>(game: &'a Game, session: &chest::Session, shown: bool) -> Option<&'a unleashed_protocol::GuiState> {
+    let screen = game.world.screen.as_ref()?;
+    (shown && session.open_unit() == Some(screen.unit) && chest::chest_slots(screen).is_some()).then_some(screen)
+}
+
+/// Closes the chest window in `game` from the client's side: sends `close` to the bridge, forgets the screen and logs
+/// the closing.
+fn end_chest(game: &mut Game) {
+    game.send(Command::CloseScreen);
+    game.world.screen = None;
+    log::info!("window: chest closed");
+}
+
+/// Puts the hand's chest stack into the character's inventory as the chest closes from the client's side, as
+/// `hand::chest_home` decides: a `move` to the first home slot, sent before the `close`, and the hand waits for it.
+fn chest_stack_home(game: &mut Game, unit: u64) {
+    let plan = hand::chest_home(
+        game.hand_pending.as_ref(),
+        &game.hand,
+        &game.world.main_slots,
+        &game.world.main_filters,
+        unit,
+        Instant::now(),
+    );
+    if let Some(command) = plan.send {
+        game.send(command);
+    }
+    game.hand = plan.hand;
+    game.hand_pending = plan.pending;
+}
+
+/// Ends the chest window's screen as the bridge's `closed` does, or a screen that went away: a chest stack leaves the
+/// hand, a waiting click is dropped, and the closing is logged. Nothing is sent to the bridge.
+fn chest_gone(game: &mut Game) {
+    if game.hand.stack.is_some_and(|s| s.role == Role::Chest) {
+        game.hand.clear();
+    }
+    game.hand_pending = None;
+    game.world.screen = None;
+    log::info!("window: chest closed");
+}
+
+/// Applies the frame's `gui` messages to the chest window's session, and its timeouts: a window opens or closes (the
+/// bridge's closing, or a screen with no chest), a press that waited over a second is dropped (its `close` is sent),
+/// and an open window whose screen has been silent for three seconds closes (the client sends `close`). The window's
+/// screen answers a waiting click (see `hand::answered`); a screen that went away, or is another unit's, ends it.
+fn chest_frame(game: &mut Game, session: &mut chest::Session, now: Instant) {
+    for (at, gui) in game.take_screen_events() {
+        let has_chest = chest::chest_slots(&gui).is_some();
+        let event = session.gui(gui.unit, has_chest, gui.closed, at);
+        match event {
+            chest::Event::Opened | chest::Event::Kept => {
+                if event == chest::Event::Opened {
+                    let name = game.world.entity_protos.get(&gui.proto).map_or("", |p| p.name.as_str());
+                    log::info!("window: chest {name} open");
+                }
+                let list = chest::chest_slots(&gui).unwrap_or(&[]);
+                hand::answered(
+                    &mut game.hand,
+                    &mut game.hand_pending,
+                    &slots_of(&game.world),
+                    hand::Answer::Chest(list),
+                    at,
+                );
+            }
+            chest::Event::Closed => chest_gone(game),
+            chest::Event::Ignored => {}
+        }
+    }
+    if session.expire_press(now) {
+        game.send(Command::CloseScreen);
+    }
+    if session.silent(now) {
+        if let Some(unit) = session.open_unit() {
+            chest_stack_home(game, unit);
+        }
+        session.forget_open();
+        end_chest(game);
+    }
+    if let Some(unit) = session.open_unit()
+        && game.world.screen.as_ref().map(|s| s.unit) != Some(unit)
+    {
+        session.forget_open();
+        chest_gone(game);
+    }
+}
+
+impl App {
+    /// Whether the character window can be seen: the character plays and lives, the interface's styles are read, and
+    /// it is not --spectate or offscreen.
+    fn window_shown(&self) -> bool {
+        self.game.as_ref().is_some_and(|game| window_can_show(game, self.opts.spectate, self.opts.offscreen.is_some()))
+    }
+
+    /// The character window's layout now: the window's size, the bar's height, the slots the character has and the
+    /// crafting panel's group tabs.
+    fn window_layout(&self) -> Option<inventory::Layout> {
+        let game = self.game.as_ref()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let bar = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar();
+        Some(inventory::Layout::new(
+            renderer.size(),
+            window.scale_factor(),
+            game.world.main_slots.len() as u32,
+            game.world.trash_slots.len() as u32,
+            bar[3],
+            self.inventory.crafting_pages().len(),
+        ))
+    }
+
+    /// The open screen, when the chest window is shown (see [`shown_chest`]): the character's window is shut and can be
+    /// seen.
+    fn chest_screen(&self) -> Option<&unleashed_protocol::GuiState> {
+        let shown = self.window_shown() && !self.inventory.is_open();
+        shown_chest(self.game.as_ref()?, &self.chest_session, shown)
+    }
+
+    /// The chest window's layout now, while it is shown (see [`App::chest_screen`]).
+    fn chest_layout(&self) -> Option<chest::Layout> {
+        let game = self.game.as_ref()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let screen = self.chest_screen()?;
+        let bar = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar();
+        Some(chest::Layout::new(
+            renderer.size(),
+            window.scale_factor(),
+            game.world.main_slots.len() as u32,
+            chest::chest_slots(screen)?.len() as u32,
+            screen.bar.is_some(),
+            bar[3],
+        ))
+    }
+
+    /// The crafting panel's grid now, for the window's layout.
+    fn crafting_grid(&self, layout: &inventory::Layout) -> crafting::Grid {
+        inventory::crafting_grid(layout, self.inventory.crafting_pages(), self.inventory.crafting())
+    }
+
+    /// The window's hit at the last cursor point, while the window is open and shown; whether or not the cursor is
+    /// still in the window (a held button keeps waiting, as the bar's does).
+    fn window_point(&self) -> Option<inventory::Hit> {
+        if !self.inventory.is_open() || !self.window_shown() {
+            return None;
+        }
+        let layout = self.window_layout()?;
+        let grid = self.crafting_grid(&layout);
+        layout.hit((self.cursor.x, self.cursor.y), &grid, self.inventory.searching())
+    }
+
+    /// The window's hit under the cursor.
+    fn window_hit(&self) -> Option<inventory::Hit> {
+        if !self.cursor_inside {
+            return None;
+        }
+        self.window_point()
+    }
+
+    /// Whether the interface has the last cursor point: held actions wait then. The bar has its own spot; the
+    /// character window, while it is open, has the whole screen.
+    fn interface_point(&self) -> bool {
+        self.gate_point().is_some() || self.window_covers()
+    }
+
+    /// What the mouse is over, for its info box: nothing while an item is in the hand. With the character window
+    /// open, its slots, recipes and group tabs; else the queue's entries and the bar's filled slots.
+    fn tooltip_target(&self) -> Option<tooltip::Target> {
+        let game = self.game.as_ref()?;
+        if game.hand.item.is_some() || !self.cursor_inside {
+            return None;
+        }
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let scale = window.scale_factor();
+        let mouse = (self.cursor.x, self.cursor.y);
+        // The chest window is over the character's (it is shown only with the character window shut).
+        if let Some(layout) = self.chest_layout() {
+            let screen = self.chest_screen()?;
+            return match layout.hit(mouse)? {
+                chest::Hit::Slot { role: Role::Chest, slot } => {
+                    let (name, _) = chest::chest_slots(screen)?.get(slot as usize - 1)?.as_ref()?;
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Item(name.clone()),
+                        anchor: layout.slot(Role::Chest, slot),
+                        shift: 0.0,
+                    })
+                }
+                chest::Hit::Slot { role, slot } => {
+                    let (name, _) = game.world.main_slots.get(slot as usize - 1)?.as_ref()?;
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Item(name.clone()),
+                        anchor: layout.slot(role, slot),
+                        shift: 0.0,
+                    })
+                }
+                chest::Hit::Limit => Some(tooltip::Target {
+                    subject: tooltip::Subject::Text(game.words()?.ui("gui", "set-inventory-bar-title").to_string()),
+                    anchor: layout.limit_button()?,
+                    shift: 0.0,
+                }),
+                _ => None,
+            };
+        }
+        if self.character_covers() {
+            let layout = self.window_layout()?;
+            return match self.window_point()? {
+                inventory::Hit::Slot { role, slot } => {
+                    let slots = match role {
+                        Role::Main => &game.world.main_slots,
+                        Role::Trash => &game.world.trash_slots,
+                        // A chest's tooltip comes with its window.
+                        Role::Chest => return None,
+                    };
+                    let (name, _) = slots.get(slot as usize - 1)?.as_ref()?;
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Item(name.clone()),
+                        anchor: layout.slot(role, slot),
+                        shift: 0.0,
+                    })
+                }
+                inventory::Hit::Crafting(crafting::Hit::Recipe { row, col }) => {
+                    let pages = self.inventory.crafting_pages();
+                    let page = self.inventory.crafting().page(pages)?;
+                    let index = *pages[page].rows.get(row)?.get(col)?;
+                    let recipe = game.world.recipes.get(index)?;
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Recipe(recipe.name.clone()),
+                        anchor: self.crafting_grid(&layout).cell(row, col),
+                        shift: tooltip::SLOT_SHIFT * scale,
+                    })
+                }
+                inventory::Hit::Crafting(crafting::Hit::Tab(n)) => {
+                    let group = self.inventory.crafting_pages().get(n)?.group.clone();
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Group(group),
+                        anchor: tooltip::group_anchor(mouse, scale),
+                        shift: 0.0,
+                    })
+                }
+                _ => None,
+            };
+        }
+        if let Some(n) = self.queue_point() {
+            let entry = game.world.craft_queue.get(n)?;
+            return Some(tooltip::Target {
+                subject: tooltip::Subject::Recipe(entry.recipe.clone()),
+                anchor: self.queue_layout()?.slot(n),
+                shift: tooltip::SLOT_SHIFT * scale,
+            });
+        }
+        let quickbar::Hit::Slot { row, col } = self.bar_point()? else { return None };
+        let index = quickbar::slot_index(&game.world.quickbar_pages, row, col);
+        let name = game.world.quickbar.get(index).filter(|name| !name.is_empty())?;
+        let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows);
+        Some(tooltip::Target { subject: tooltip::Subject::Item(name.clone()), anchor: bar.slot(row, col), shift: 0.0 })
+    }
+
+    /// Whether the character window is open and can be seen: then it has the mouse everywhere.
+    fn character_covers(&self) -> bool {
+        self.inventory.is_open() && self.window_shown()
+    }
+
+    /// Whether a window of the interface is open and can be seen (the character's or the chest's): then it has the mouse
+    /// everywhere.
+    fn window_covers(&self) -> bool {
+        self.character_covers() || self.chest_screen().is_some()
+    }
+
+    /// Closes the chest window from the client's side (its close button, E, Escape, or the screen's silence): sends
+    /// `close` to the bridge when it is open, and drops a press that waits for it.
+    fn close_chest(&mut self) {
+        let unit = self.chest_session.open_unit();
+        self.chest_aiming = false;
+        self.chest_session.close();
+        if let (Some(unit), Some(game)) = (unit, self.game.as_mut()) {
+            chest_stack_home(game, unit);
+            end_chest(game);
+        }
+    }
+
+    /// The chest's aim as the window draws it: while aiming, the slots from the hovered chest slot to the last are over
+    /// the limit (none when the cursor is over no chest slot).
+    fn chest_aim(&self) -> chest::Aim {
+        let from = match self.chest_point() {
+            Some(chest::Hit::Slot { role: Role::Chest, slot }) if self.chest_aiming => Some(slot),
+            _ => None,
+        };
+        chest::Aim { from, on: self.chest_aiming }
+    }
+
+    /// Drops a chest press still waiting for its screen, and sends `close` for it: the window it asked for is not
+    /// opening now. Nothing when no press waits.
+    fn drop_chest_press(&mut self) {
+        if self.chest_session.waiting() {
+            self.chest_session.close();
+            if let Some(game) = self.game.as_ref() {
+                game.send(Command::CloseScreen);
+            }
+        }
+    }
+
+    /// A left or right press on the limit button, or on a chest slot while aiming: what it does to the limit
+    /// (`chest::press_bar`). A limit is sent as `set_bar` to the chest's unit.
+    fn chest_bar(&mut self, target: chest::BarTarget, left: bool) {
+        let Some(screen) = self.chest_screen() else { return };
+        let (unit, limit) = (screen.unit, screen.bar);
+        let slots = chest::chest_slots(screen).map_or(0, |list| list.len() as u32);
+        match chest::press_bar(limit, slots, self.chest_aiming, target, left) {
+            chest::BarPress::Nothing => {}
+            chest::BarPress::Aim => self.chest_aiming = true,
+            chest::BarPress::Stop => self.chest_aiming = false,
+            chest::BarPress::Set(n) | chest::BarPress::Clear(n) => {
+                self.chest_aiming = false;
+                if let Some(game) = self.game.as_ref() {
+                    game.send(Command::SetBar { unit, n });
+                }
+                log::info!("window: chest limit {n}");
+            }
+        }
+    }
+
+    /// The chest window's hit at the cursor, while it is shown.
+    fn chest_point(&self) -> Option<chest::Hit> {
+        if !self.cursor_inside {
+            return None;
+        }
+        self.chest_layout()?.hit((self.cursor.x, self.cursor.y))
+    }
+
+    /// The chest window's share of an input, while it is shown. It has the mouse on the whole screen and takes the
+    /// wheel, and does nothing with it; a press on its close button closes it. E and Escape close it too. The bar's
+    /// presses are the bar's (`bar_input`), and so are their releases. True when the window took it.
+    fn chest_input(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
+        if !pressed && matches!(input, Input::Mouse(_)) {
+            return self.chest_held.release(&input);
+        }
+        if self.chest_screen().is_none() || !pressed {
+            return false;
+        }
+        if matches!(input, Input::Key(KeyCode::Escape)) || self.keybinds.pressed(Control::OpenCharacter, input, mods) {
+            self.close_chest();
+            return true;
+        }
+        if !matches!(input, Input::Mouse(_) | Input::WheelUp | Input::WheelDown) || self.gate_hit().is_some() {
+            return false;
+        }
+        let Input::Mouse(button) = input else { return true };
+        self.chest_held.press(input);
+        let left = button == MouseButton::Left;
+        let plain = matches!(self.window_modifiers(), Some(inventory::Modifiers::None));
+        let aim_key = plain && (left || button == MouseButton::Right);
+        match self.chest_point() {
+            Some(chest::Hit::Close) if left => self.close_chest(),
+            Some(chest::Hit::Limit) => self.chest_bar(chest::BarTarget::Button, left),
+            // While aiming, a plain left or right press on a chest slot sets the limit; Shift and Ctrl clicks are the
+            // table's, and leave the aim as it is.
+            Some(chest::Hit::Slot { role: Role::Chest, slot }) if self.chest_aiming && aim_key => {
+                self.chest_bar(chest::BarTarget::Slot(slot), left);
+            }
+            // A plain press on any other slot ends the aim, and does its own work.
+            Some(chest::Hit::Slot { role, slot }) => {
+                if plain {
+                    self.chest_aiming = false;
+                }
+                self.window_slot(button, (role, slot));
+            }
+            // A press elsewhere ends the aim, but a Shift or Ctrl press doesn't.
+            _ if plain => self.chest_aiming = false,
+            _ => {}
+        }
+        true
+    }
+
+    /// Asks the bridge to open the chest under the cursor, when the open-gui control is pressed with no window open,
+    /// the cursor on a container, and the hand doing nothing on a click (so the press is the chest's). The window opens
+    /// with the screen the bridge sends back (see `chest::Session`). True when the press asked.
+    fn open_chest(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
+        if !pressed || !self.keybinds.pressed(Control::OpenGui, input, mods) {
+            return false;
+        }
+        if self.controls.map || self.inventory.is_open() || self.chest_session.open_unit().is_some() {
+            return false;
+        }
+        if !self.window_shown() {
+            return false;
+        }
+        let Some(game) = self.game.as_mut() else { return false };
+        let Some(target) = game.building_target().filter(|t| t.unit != 0) else { return false };
+        let kind = game.world.entity_protos.get(&target.proto).map(|p| p.kind.as_str());
+        if !matches!(kind, Some("container" | "logistic-container")) || !game.hand_click_is_nothing() {
+            return false;
+        }
+        game.send(Command::Open { target });
+        self.chest_session.press(target.unit, Instant::now());
+        self.chest_aiming = false;
+        true
+    }
+
+    /// Closes the character window. A stack taken from the trash empties the hand: it can't be held outside.
+    fn close_window(&mut self) {
+        self.inventory.set_open(false);
+        let Some(game) = self.game.as_mut() else { return };
+        // A click waiting for its slots is dropped: the window that sent it is shut.
+        game.cancel_hand_wait();
+        if game.hand.stack.is_some_and(|s| s.role == Role::Trash) {
+            let before = game.hand.clone();
+            game.hand.clear();
+            if let Some(line) = hand_line(&before, &game.hand, &game.world.main_slots) {
+                log::info!("{line}");
+            }
+        }
+    }
+
+    /// Whether the cursor is on the interface (the bar or the window), which takes the mouse then.
+    fn interface_hit(&self) -> bool {
+        self.cursor_inside && self.interface_point()
+    }
+
+    /// E opens the character window where it can be seen, and closes it anywhere; Escape closes it. True when the key
+    /// was the window's (nothing else does with these keys then). Keys on release are never the window's.
+    fn inventory_keys(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
+        if !pressed || self.opts.spectate || self.opts.offscreen.is_some() {
+            return false;
+        }
+        if self.inventory.is_open() && matches!(input, Input::Key(KeyCode::Escape)) {
+            // Escape closes the search first; the window only when there is none.
+            if self.inventory.searching() {
+                self.inventory.search_close();
+            } else {
+                self.close_window();
+            }
+            return true;
+        }
+        if self.inventory.is_open() && self.keybinds.pressed(Control::FocusSearch, input, mods) {
+            self.focus_search();
+            return true;
+        }
+        if self.keybinds.pressed(Control::OpenCharacter, input, mods) {
+            if self.inventory.is_open() {
+                self.close_window();
+            } else if self.window_shown() {
+                // A chest press still waiting for its screen is dropped, so that no chest window opens with it.
+                self.drop_chest_press();
+                self.inventory.set_open(true);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// The character window's share of a mouse button or wheel input. While it is open it has the mouse on the whole
+    /// screen: a press on its close button closes it, a press on a slot is a click there, and any other press does
+    /// nothing. The bar's presses are the bar's (`bar_input`), and so are their releases. True when the window took it.
+    fn window_input(&mut self, input: Input, pressed: bool) -> bool {
+        if !matches!(input, Input::Mouse(_) | Input::WheelUp | Input::WheelDown) {
+            return false;
+        }
+        if !pressed {
+            return self.inventory_held.release(&input);
+        }
+        // A mouse press but one on the search field ends the typing, also one on the bar or the queue.
+        if ends_typing(input, matches!(self.window_hit(), Some(inventory::Hit::Field))) {
+            self.inventory.search_set_typing(false);
+        }
+        // The bar takes its own presses, also with the window open.
+        if self.gate_hit().is_some() {
+            return false;
+        }
+        let hit = self.window_hit();
+        let Input::Mouse(button) = input else {
+            // A wheel notch over the recipe grid scrolls it; over the rest of the window it does nothing there.
+            // Elsewhere it still zooms.
+            if hit.is_some() {
+                self.scroll_crafting(matches!(input, Input::WheelUp));
+            }
+            return hit.is_some();
+        };
+        if hit.is_none() && !self.character_covers() {
+            return false;
+        }
+        // A press is remembered, so that its release is the window's too.
+        self.inventory_held.press(input);
+        match hit {
+            Some(inventory::Hit::Close) if button == MouseButton::Left => self.close_window(),
+            Some(inventory::Hit::Search) if button == MouseButton::Left => self.toggle_search(),
+            Some(inventory::Hit::Field) => self.focus_search(),
+            Some(inventory::Hit::Slot { role, slot }) => self.window_slot(button, (role, slot)),
+            Some(inventory::Hit::Crafting(hit)) => self.crafting_press(button, hit),
+            _ => {}
+        }
+        true
+    }
+
+    /// Lets go of the controls and the camera's keys, as typing starts (the held buttons and modifiers stay).
+    fn release_for_typing(&mut self) {
+        self.controls.release_all();
+        self.camera.keys = PanKeys::default();
+    }
+
+    /// Opens the search, or puts the keyboard in its field when it is open. Typing starts only when it wasn't.
+    fn focus_search(&mut self) {
+        if !self.inventory.search_typing() {
+            self.release_for_typing();
+        }
+        self.inventory.search_open();
+    }
+
+    /// The search button: opens the search when it is shut, closes it when it is open.
+    fn toggle_search(&mut self) {
+        if self.inventory.searching() {
+            self.inventory.search_close();
+        } else {
+            self.focus_search();
+        }
+    }
+
+    /// Sets the search text, and logs it with how many recipes it finds (by their names in the language).
+    fn set_search_text(&mut self, text: String) {
+        if text == self.inventory.search_text() {
+            return;
+        }
+        let no_words = unleashed_assets::Words::default();
+        let found = self.game.as_ref().map_or(0, |game| {
+            let words = game.words().unwrap_or(&no_words);
+            let needle = text.to_lowercase();
+            game.world.recipes.iter().filter(|r| words.recipe(&r.name).to_lowercase().contains(&needle)).count()
+        });
+        log::info!("search: \"{text}\": {found} found");
+        self.inventory.search_set_text(text);
+    }
+
+    /// The search field's share of a key press (`code`, or none for a script's typed text): while the keyboard is in
+    /// the field, the press goes there (true), so that no control acts. F11, F10 and Ctrl + Q keep working, and the
+    /// focus-search key does nothing. Escape closes the search, Backspace takes the last character off, and the other
+    /// presses add their `text` (the control characters aren't added), up to the most a search takes.
+    fn typed(&mut self, code: Option<KeyCode>, text: Option<&str>) -> bool {
+        if !self.character_covers() || !self.inventory.search_typing() {
+            return false;
+        }
+        if let Some(code) = code {
+            match code {
+                KeyCode::F11 | KeyCode::F10 => return false,
+                KeyCode::KeyQ if self.modifiers.control_key() => return false,
+                _ => {}
+            }
+            if self.keybinds.pressed(Control::FocusSearch, Input::Key(code), self.mods()) {
+                return true;
+            }
+        }
+        match code {
+            Some(KeyCode::Escape) => self.inventory.search_close(),
+            Some(KeyCode::Backspace) => {
+                let mut next = self.inventory.search_text().to_string();
+                next.pop();
+                self.set_search_text(next);
+            }
+            _ => {
+                let next = with_typed(self.inventory.search_text(), typed_chars(text, self.modifiers).unwrap_or(""));
+                self.set_search_text(next);
+            }
+        }
+        true
+    }
+
+    /// The Shift and Ctrl keys as a click's modifier: None when neither or Shift or Ctrl alone is held. Alt, or
+    /// both, makes no click at all.
+    fn window_modifiers(&self) -> Option<inventory::Modifiers> {
+        let mods = self.mods();
+        match (mods.shift, mods.control, mods.alt) {
+            (false, false, false) => Some(inventory::Modifiers::None),
+            (true, false, false) => Some(inventory::Modifiers::Shift),
+            (false, true, false) => Some(inventory::Modifiers::Ctrl),
+            _ => None,
+        }
+    }
+
+    /// Scrolls the crafting panel's recipe grid one row up (`up`) or down, when the cursor is over the grid's recess
+    /// and the open page has more rows than fit.
+    fn scroll_crafting(&mut self, up: bool) {
+        let Some(layout) = self.window_layout() else { return };
+        let grid = self.crafting_grid(&layout);
+        if !grid.over_recess((self.cursor.x, self.cursor.y)) {
+            return;
+        }
+        let pages = self.inventory.crafting_pages();
+        let Some(page) = self.inventory.crafting().page(pages) else { return };
+        let by = if up { -1 } else { 1 };
+        let rows = pages[page].rows.len();
+        self.inventory.crafting_mut().scroll_by(by, rows);
+    }
+
+    /// A press on the crafting panel. A tab opens its group (left button only). A recipe's cell makes the recipe as the
+    /// click table says (`crafting::click`), unless nothing can be made of it: `Craft` is sent, and the hand and the
+    /// slots stay as they are until the bridge's answers.
+    fn crafting_press(&mut self, button: MouseButton, hit: crafting::Hit) {
+        let button = match button {
+            MouseButton::Left => quickbar::Button::Left,
+            MouseButton::Right => quickbar::Button::Right,
+            MouseButton::Middle => quickbar::Button::Middle,
+            _ => quickbar::Button::Other,
+        };
+        let Some(with) = self.window_modifiers() else { return };
+        let Some(game) = self.game.as_ref() else { return };
+        let pages = self.inventory.crafting_pages();
+        match hit {
+            crafting::Hit::Tab(n) => {
+                if button != quickbar::Button::Left {
+                    return;
+                }
+                let Some(page) = pages.get(n) else { return };
+                let group = page.group.clone();
+                log::info!("crafting: tab {group}");
+                self.inventory.crafting_mut().open(&group);
+            }
+            crafting::Hit::Recipe { row, col } => {
+                let index = self.inventory.crafting().page(pages).and_then(|i| pages[i].rows.get(row)?.get(col));
+                let Some(recipe) = index.and_then(|&i| game.world.recipes.get(i)) else { return };
+                let name = recipe.name.clone();
+                let can = game.world.craftable.get(&name).copied().unwrap_or(0);
+                let Some(n) = crafting::click(button, with, can) else { return };
+                let press = crafting::press_name(button, with);
+                if can == 0 {
+                    log::info!("crafting: {press} on {name}, nothing to make it from");
+                    return;
+                }
+                log::info!("crafting: {press} on {name}, craft {n}");
+                if let Some(game) = self.game.as_mut() {
+                    game.send(Command::Craft { recipe: name, n });
+                }
+            }
+        }
+    }
+
+    /// A press on a slot of the character window: the click table (`inventory::click`) with the button, and Shift or
+    /// Ctrl held. A click that sends a command leaves the hand as it is until the bridge's `slots` come (or for a
+    /// second, then not at all); a click that sends nothing changes the hand at once, and ends such a wait.
+    fn window_slot(&mut self, button: MouseButton, at: (Role, u32)) {
+        let button = match button {
+            MouseButton::Left => quickbar::Button::Left,
+            MouseButton::Right => quickbar::Button::Right,
+            MouseButton::Middle => quickbar::Button::Middle,
+            _ => quickbar::Button::Other,
+        };
+        let Some(with) = self.window_modifiers() else { return };
+        // The open chest's screen, while its window is shown: its slots, its unit and its limit.
+        let chest = self.chest_screen();
+        let chest_list: &[Slot] = chest.and_then(chest::chest_slots).unwrap_or(&[]);
+        let click = {
+            let Some(game) = self.game.as_ref() else { return };
+            let Some(gui) = game.gui_db() else { return };
+            let view = inventory::SlotsView {
+                main: &game.world.main_slots,
+                trash: &game.world.trash_slots,
+                filters: &game.world.main_filters,
+                stack_sizes: &gui.stack_sizes,
+                chest: chest_list,
+                unit: chest.map(|screen| screen.unit),
+            };
+            inventory::click(button, with, &game.hand, at, &view)
+        };
+        let chest_now = chest_list.to_vec();
+        let Some(click) = click else { return };
+        let Some(game) = self.game.as_mut() else { return };
+        // The clicks that send a command wait while the bridge answers the last one.
+        if click.send.is_some() && game.hand_pending.is_some() {
+            return;
+        }
+        if click.send.is_none() && click.after == inventory::HandAfter::Same {
+            return;
+        }
+        log::info!("{}", inventory::click_line(at, button, with, &click));
+        let before = game.hand.clone();
+        match click.send {
+            Some(command) => {
+                let mut after = game.hand.clone();
+                inventory::apply(&mut after, &click.after);
+                // The answers the hand waits for: the character's slots when a part of them moves, and the chest's list
+                // when the chest does (as it was when the command went).
+                let (need_slots, with_chest) = inventory::touches(&command);
+                let chest_before = with_chest.then_some(chest_now);
+                let named = inventory::chest_slot_of(&command);
+                game.send(command);
+                // What a fast transfer left is out of date once the window moves some of it.
+                game.forget_hand_left();
+                game.hand_pending =
+                    Some(hand::Pending::new(after, Instant::now(), need_slots, chest_before).naming(named));
+            }
+            None => {
+                game.hand_pending = None;
+                inventory::apply(&mut game.hand, &click.after);
+                // A take is the window's own look at the slots: its counts are taken now, and a fast transfer's
+                // count is forgotten, as the stack now is another one.
+                game.hand_counts_taken();
+                game.forget_hand_left();
+            }
+        }
+        // As the bar's clicks do: the count a fast transfer left is forgotten once the hand's item changes.
+        if before.item != game.hand.item {
+            game.forget_hand_left();
+        }
+    }
+
+    /// The gate's hit under the cursor, while the bar or the queue is shown: the cursor is in the window and over one of
+    /// their slots.
+    fn gate_hit(&self) -> Option<GateHit> {
+        if !self.cursor_inside {
+            return None;
+        }
+        self.gate_point()
+    }
+
+    /// The gate's hit at the last cursor point, whether or not the cursor is still in the window: a held action keeps
+    /// waiting while the mouse is on the queue or the bar, even if it has left the window from there (`self.cursor`
+    /// keeps its last point). Hover uses `gate_hit`. The queue's slots come first.
+    fn gate_point(&self) -> Option<GateHit> {
+        if let Some(n) = self.queue_point() {
+            return Some(GateHit::Queue(n));
+        }
+        self.bar_point().map(GateHit::Bar)
+    }
+
+    /// The quickbar's hit at the last cursor point, while the bar is shown: the character plays and lives (not in
+    /// --spectate), and the interface's styles are read.
+    fn bar_point(&self) -> Option<quickbar::Hit> {
+        let game = self.game.as_ref()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let shown = !self.opts.spectate && game.playing && game.world.dead.is_none() && game.gui_db().is_some();
+        if !shown {
+            return None;
+        }
+        let layout = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows);
+        layout.hit((self.cursor.x, self.cursor.y))
+    }
+
+    /// Whether the crafting queue is shown: the bar is, and the queue has an entry.
+    fn queue_visible(&self) -> bool {
+        self.game.as_ref().is_some_and(|game| {
+            !self.opts.spectate
+                && game.playing
+                && game.world.dead.is_none()
+                && game.gui_db().is_some()
+                && !game.world.craft_queue.is_empty()
+        })
+    }
+
+    /// The queue's layout now: its entries, beside the quickbar's left edge.
+    fn queue_layout(&self) -> Option<craft_queue::Layout> {
+        let game = self.game.as_ref()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let bar = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar();
+        Some(craft_queue::Layout::new(renderer.size(), window.scale_factor(), bar[0], game.world.craft_queue.len()))
+    }
+
+    /// The queue's slot under the cursor, while the queue is shown.
+    fn queue_point(&self) -> Option<usize> {
+        if !self.queue_visible() {
+            return None;
+        }
+        self.queue_layout()?.hit((self.cursor.x, self.cursor.y))
+    }
+
+    /// A press on a queue slot: the click table (`crafting::click`) takes that many off the entry, at most what it has,
+    /// and sends `CancelCraft` for the entry's index. Other presses do nothing.
+    fn queue_press(&mut self, button: quickbar::Button, n: usize) {
+        let Some(with) = self.window_modifiers() else { return };
+        let Some(game) = self.game.as_ref() else { return };
+        let Some(entry) = game.world.craft_queue.get(n).cloned() else { return };
+        let Some(take) = crafting::click(button, with, entry.count).map(|take| take.min(entry.count)) else { return };
+        if take == 0 {
+            return;
+        }
+        let press = crafting::press_name(button, with);
+        log::info!("queue: {press} on {} ({}), cancel {take}", entry.index, entry.recipe);
+        if let Some(game) = self.game.as_mut() {
+            game.send(Command::CancelCraft { i: entry.index, n: take });
+        }
+    }
+
+    /// Puts the script's mouse over the queue's slot `slot` (from 1), at the slot's centre. Does nothing, with an error in
+    /// the log, while the queue is not shown or has no such entry.
+    fn script_queue(&mut self, slot: u32) {
+        let entries = self.game.as_ref().map_or(0, |game| game.world.craft_queue.len());
+        if !self.queue_visible() || slot as usize > entries {
+            log::info!("script: error: there is no crafting queue entry {slot} under the mouse");
+            return;
+        }
+        let Some(layout) = self.queue_layout() else { return };
+        let [x, y, w, h] = layout.slot(slot as usize - 1);
+        self.script_mouse = None;
+        self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
+        self.cursor_inside = true;
+    }
+
+    /// The quickbar slot under the cursor, when the cursor is over a slot of the shown bar: its number (1 to 100),
+    /// its item ("" when empty) and how many of the item the main inventory holds.
+    fn bar_slot(&self) -> Option<(u32, String, u32)> {
+        let GateHit::Bar(quickbar::Hit::Slot { row, col }) = self.gate_hit()? else { return None };
+        let game = self.game.as_ref()?;
+        let index = quickbar::slot_index(&game.world.quickbar_pages, row, col);
+        let item = game.world.quickbar.get(index).cloned().unwrap_or_default();
+        let count = hand::count(&game.world.main_slots, &item);
+        Some((index as u32 + 1, item, count))
+    }
+
+    /// The bar's share of a mouse button or wheel input. A press over the bar is the bar's (a click on a slot, or
+    /// nothing), and so is the release of a button it took, wherever the cursor is then. True when the bar took it.
+    fn bar_input(&mut self, input: Input, pressed: bool) -> bool {
+        if !matches!(input, Input::Mouse(_) | Input::WheelUp | Input::WheelDown) {
+            return false;
+        }
+        if !pressed {
+            return self.bar_held.release(&input);
+        }
+        let Some(hit) = self.gate_hit() else { return false };
+        // A wheel notch is never let go, so only a button is remembered.
+        if let Input::Mouse(_) = input {
+            self.bar_held.press(input);
+        }
+        let button = match input {
+            Input::Mouse(MouseButton::Left) => quickbar::Button::Left,
+            Input::Mouse(MouseButton::Right) => quickbar::Button::Right,
+            Input::Mouse(MouseButton::Middle) => quickbar::Button::Middle,
+            _ => quickbar::Button::Other,
+        };
+        if let GateHit::Queue(n) = hit {
+            self.queue_press(button, n);
+            return true;
+        }
+        let mods = self.mods();
+        let modified = mods.shift || mods.control || mods.alt;
+        if let Some((slot, item, count)) = self.bar_slot()
+            && let Some(game) = self.game.as_mut()
+        {
+            let target = quickbar::Target { slot, item: &item, count };
+            // The item the hand's source slot holds now (the game window may have changed it since).
+            let from_now =
+                game.hand.from_slot.and_then(|s| game.world.quickbar.get(s as usize - 1).cloned()).unwrap_or_default();
+            let actions =
+                quickbar::click(button, modified, game.hand.item.as_deref(), game.hand.from_slot, &from_now, target);
+            let before = game.hand.clone();
+            game.apply_bar(&actions);
+            // As the keys do: the count a fast transfer left is forgotten once the hand's item changes.
+            if before.item != game.hand.item {
+                game.forget_hand_left();
+            }
+            if let Some(line) = hand_line(&before, &game.hand, &game.world.main_slots) {
+                log::info!("{line}");
+            }
+        }
+        true
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none()
@@ -1126,10 +2436,12 @@ impl ApplicationHandler for App {
             // With a script, the window's own modifiers, pointer and focus don't disturb it.
             WindowEvent::ModifiersChanged(m) if self.script.is_none() => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } => {
-                if let PhysicalKey::Code(code) = event.physical_key
-                    && !event.repeat
-                {
-                    self.key(code, event.state == ElementState::Pressed, event_loop);
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    // A press (a repeat too) goes to the search field first, while the keyboard is in it.
+                    let typed = event.state == ElementState::Pressed && self.typed(Some(code), event.text.as_deref());
+                    if !typed && !event.repeat {
+                        self.key(code, event.state == ElementState::Pressed, event_loop);
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } if self.script.is_none() => {
@@ -1142,13 +2454,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorEntered { .. } if self.script.is_none() => self.cursor_inside = true,
             WindowEvent::CursorLeft { .. } if self.script.is_none() => self.cursor_inside = false,
-            WindowEvent::MouseInput { state, button, .. } => {
-                let pressed = state == ElementState::Pressed;
-                if matches!(button, MouseButton::Left | MouseButton::Middle) {
-                    self.dragging = pressed && self.free_camera();
-                }
-                self.input(Input::Mouse(button), pressed);
-            }
+            WindowEvent::MouseInput { state, button, .. } => self.mouse_button(button, state == ElementState::Pressed),
             // A script holds its controls whatever the compositor's focus does.
             WindowEvent::Focused(false) if self.script.is_some() => {}
             WindowEvent::Focused(false) => {
@@ -1156,6 +2462,10 @@ impl ApplicationHandler for App {
                 self.camera.keys = PanKeys::default();
                 self.dragging = false;
                 self.modifiers = ModifiersState::empty();
+                // The bar and the window forget the buttons they took: their releases may never come.
+                self.bar_held.forget();
+                self.inventory_held.forget();
+                self.chest_held.forget();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 // A wheel's notch is one step (at least one, for a fraction of one); a touchpad's pixels
@@ -1188,6 +2498,46 @@ impl ApplicationHandler for App {
             _ => {}
         }
     }
+}
+
+/// What a `tip:` line names: the kind and the name in the data (`item iron-plate`), or `none`.
+fn tip_name(subject: Option<&tooltip::Subject>) -> String {
+    match subject {
+        Some(tooltip::Subject::Item(name)) => format!("item {name}"),
+        Some(tooltip::Subject::Recipe(name)) => format!("recipe {name}"),
+        Some(tooltip::Subject::Group(name)) => format!("group {name}"),
+        Some(tooltip::Subject::Text(text)) => format!("text {text}"),
+        None => "none".to_string(),
+    }
+}
+
+/// Whether a press ends the typing in the search field: a mouse press that isn't on the field. A wheel turn doesn't.
+fn ends_typing(input: Input, on_field: bool) -> bool {
+    matches!(input, Input::Mouse(_)) && !on_field
+}
+
+/// The text a key press types: none while Ctrl, Alt or Super is held (the press is still the field's).
+fn typed_chars(text: Option<&str>, held: ModifiersState) -> Option<&str> {
+    if held.intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER) { None } else { text }
+}
+
+/// The search text with what was typed added: its characters that aren't control characters, up to the most a
+/// search takes (`crafting::SEARCH_MAX`). What is already there is kept.
+fn with_typed(text: &str, typed: &str) -> String {
+    let mut next = text.to_string();
+    for c in typed.chars().filter(|c| !c.is_control()) {
+        if next.chars().count() >= crafting::SEARCH_MAX {
+            break;
+        }
+        next.push(c);
+    }
+    next
+}
+
+/// Whether the character window can be seen in `game`: the character plays and lives, the interface's styles are read,
+/// and the run is not --spectate or offscreen.
+fn window_can_show(game: &Game, spectate: bool, offscreen: bool) -> bool {
+    !spectate && !offscreen && game.playing && game.world.dead.is_none() && game.gui_db().is_some()
 }
 
 /// The log line for a change to the hand: its item (with how many the inventory holds) or its flip,
@@ -1235,7 +2585,7 @@ fn repair_with_hand(game: &mut Game, c: &mut Controls, now: Instant) {
     let command = match due {
         Some(target) => {
             let item = game.hand.item.clone().unwrap_or_default();
-            let slot = held_slot(&game.world.main_slots, &item);
+            let slot = game.hand_hs();
             Command::Repair { target: Some(target), item, slot }
         }
         None => Command::Repair { target: None, item: String::new(), slot: None },
@@ -1260,7 +2610,7 @@ fn throw_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, at: 
         return;
     }
     let item = game.hand.item.clone().unwrap_or_default();
-    let slot = held_slot(&game.world.main_slots, &item);
+    let slot = game.hand_hs();
     let spot = if capsule.on_self { me } else { at };
     log::info!("used {item}");
     game.send(Command::Throw { item, x: spot[0], y: spot[1], slot });
@@ -1331,13 +2681,13 @@ fn send_build(game: &Game, press: u32, mut command: Command) {
 /// `floor_brush::laid`). Nothing is sent for ghost builds (Shift, or a ghost mode) or when the inventory has
 /// none of the item, but the drag still follows the brush, so letting go of Shift doesn't fill a line.
 fn lay_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, shift: bool) {
-    let pressed = std::mem::take(&mut c.build_pressed);
+    let pressed = c.floor_press();
     let Some(floor) = game.floor.as_ref() else { return };
     if c.build.is_none() {
         return;
     }
     let laying = !ghost_builds(c.build, shift);
-    let slot = held_slot(&game.world.main_slots, &floor.item);
+    let slot = hand::slot_of(&game.hand, &game.world.main_slots, &floor.item);
     // Each brush's verdicts come from the preview's own code, at the brush's centre, as the cursor there would give.
     let brushes = floor_brush::laid(c.floor_drag, floor.origin, floor.n, pressed, laying && slot.is_some(), |brush| {
         game.floor_preview(floor_brush::centre_at(brush, floor.n), me)
@@ -1540,6 +2890,40 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tip_line_names_the_kind_and_the_data_name_or_none() {
+        assert_eq!(tip_name(Some(&tooltip::Subject::Item("iron-plate".into()))), "item iron-plate");
+        assert_eq!(tip_name(Some(&tooltip::Subject::Recipe("transport-belt".into()))), "recipe transport-belt");
+        assert_eq!(tip_name(Some(&tooltip::Subject::Group("combat".into()))), "group combat");
+        assert_eq!(tip_name(None), "none");
+    }
+
+    #[test]
+    fn only_a_mouse_press_off_the_field_ends_the_typing() {
+        assert!(ends_typing(Input::Mouse(MouseButton::Left), false));
+        assert!(!ends_typing(Input::Mouse(MouseButton::Left), true), "the field's own press");
+        assert!(!ends_typing(Input::WheelUp, false), "a wheel turn");
+        assert!(!ends_typing(Input::WheelDown, false), "a wheel turn");
+    }
+
+    #[test]
+    fn no_text_is_typed_with_ctrl_alt_or_super_held() {
+        assert_eq!(typed_chars(Some("e"), ModifiersState::empty()), Some("e"));
+        assert_eq!(typed_chars(Some("e"), ModifiersState::SHIFT), Some("e"), "shift types capitals");
+        assert_eq!(typed_chars(Some("e"), ModifiersState::CONTROL), None);
+        assert_eq!(typed_chars(Some("e"), ModifiersState::ALT), None);
+        assert_eq!(typed_chars(Some("e"), ModifiersState::SUPER), None);
+    }
+
+    #[test]
+    fn typed_text_is_added_without_control_characters_and_up_to_the_limit() {
+        assert_eq!(with_typed("ge", "ar\u{7}"), "gear", "a bell is not a character");
+        assert_eq!(with_typed("", "\u{8}"), "", "nothing typed: nothing added");
+        let long = "x".repeat(crafting::SEARCH_MAX - 1);
+        assert_eq!(with_typed(&long, "yz").chars().count(), crafting::SEARCH_MAX, "at most the limit");
+        assert_eq!(with_typed(&"x".repeat(crafting::SEARCH_MAX), "y").len(), crafting::SEARCH_MAX);
+    }
 
     fn slots() -> Vec<Slot> {
         vec![Some(("transport-belt".into(), 30)), None, Some(("transport-belt".into(), 7))]
