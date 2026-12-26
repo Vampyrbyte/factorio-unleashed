@@ -77,6 +77,16 @@ pub struct FrameStyle {
     pub look: Look,
 }
 
+/// A text field's style (`textbox_style`): its font's prototype name, its width in pixels (0 when the style gives
+/// none), and its look when it is not active and when it is (the keyboard is in it).
+#[derive(Debug, Clone, Default)]
+pub struct FieldStyle {
+    pub font: String,
+    pub width: f32,
+    pub default: Look,
+    pub active: Look,
+}
+
 /// A font prototype: the font file's name in the game's `info.json`, its size, and whether it has a border.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontStyle {
@@ -94,6 +104,8 @@ pub struct GuiDb {
     pub frames: HashMap<String, FrameStyle>,
     /// `font` prototypes, by name.
     pub fonts: HashMap<String, FontStyle>,
+    /// `textbox_style` entries of `gui-style.default` that can be read, by name.
+    pub fields: HashMap<String, FieldStyle>,
     /// Items' icons (every prototype with a `stack_size` that has `icons` or `icon`), by name. Each layer is
     /// one icon, drawn so that its whole is one tile at scale 1 (32 pixels).
     pub icons: HashMap<String, Vec<Layer>>,
@@ -310,6 +322,7 @@ fn merged(styles: &Map<String, Value>, name: &str) -> Map<String, Value> {
                 current = match obj.get("type").and_then(Value::as_str) {
                     Some("button_style") => "button",
                     Some("frame_style") => "frame",
+                    Some("textbox_style") => "textbox",
                     _ => break,
                 };
             }
@@ -348,6 +361,18 @@ impl FrameStyle {
     /// A merged `frame_style`. None when a padding is not a number.
     fn from_merged(m: &Map<String, Value>, sheet: &Sheet) -> Option<Self> {
         Some(Self { padding: padding_of(m)?, look: look(m.get("graphical_set"), sheet) })
+    }
+}
+
+impl FieldStyle {
+    /// A merged `textbox_style`. None without a font.
+    fn from_merged(m: &Map<String, Value>, sheet: &Sheet) -> Option<Self> {
+        Some(Self {
+            font: m.get("font")?.as_str()?.to_string(),
+            width: m.get("width").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            default: look(m.get("default_background"), sheet),
+            active: look(m.get("active_background"), sheet),
+        })
     }
 }
 
@@ -490,12 +515,19 @@ impl GuiDb {
         let mut left_out: Vec<String> = Vec::new();
         for (name, v) in all.iter() {
             let kind = v.get("type").and_then(Value::as_str);
-            if !matches!(kind, Some("button_style" | "tab_style" | "frame_style")) {
+            if !matches!(kind, Some("button_style" | "tab_style" | "frame_style" | "textbox_style")) {
                 continue;
             }
             let m = merged(all, name);
+            if kind == Some("textbox_style") {
+                match FieldStyle::from_merged(&m, &sheet) {
+                    Some(f) => {
+                        db.fields.insert(name.clone(), f);
+                    }
+                    None => left_out.push(name.clone()),
+                }
             // A tab style reads as a button: its size is its height and minimal width (it has no `size`).
-            if matches!(kind, Some("button_style" | "tab_style")) {
+            } else if matches!(kind, Some("button_style" | "tab_style")) {
                 match ButtonStyle::from_merged(&m, &sheet) {
                     Some(b) => {
                         db.buttons.insert(name.clone(), b);
@@ -824,6 +856,18 @@ mod tests {
         assert_eq!(own_centre_only.scale, 0.25, "the centre's scale");
         let plain = piece(&json!({"center": {"position": [1, 2], "size": [1, 1]}}), &sheet()).unwrap();
         assert_eq!((plain.scale, plain.tint), (0.5, [1.0; 4]), "the sheet's scale, white");
+    }
+
+    #[test]
+    fn a_text_field_without_a_parent_inherits_the_textbox_root() {
+        let s = styles(json!({
+            "textbox": {"type": "textbox_style", "font": "default", "active_background": {"base": {"position": [265, 0], "corner_size": 8}}},
+            "search": {"type": "textbox_style", "width": 104}
+        }));
+        let m = merged(&s, "search");
+        assert_eq!(m.get("width"), Some(&json!(104)), "its own width");
+        assert_eq!(m.get("font"), Some(&json!("default")), "the root's font");
+        assert!(m.get("active_background").is_some(), "the root's look");
     }
 
     #[test]

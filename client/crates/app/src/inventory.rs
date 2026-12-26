@@ -5,16 +5,15 @@
 
 use std::collections::HashMap;
 
-use unleashed_assets::gui::GuiDb;
-use unleashed_assets::gui::Look;
+use unleashed_assets::gui::{FontStyle, GuiDb, Look};
 use unleashed_assets::{Layer, Words};
 use unleashed_protocol::{Command, Recipe, Role, TransferKind};
 use unleashed_render::{Renderer, UiQuad};
 
-use crate::crafting::{self, Page};
+use crate::crafting::{self, Page, Search};
 use crate::hand::{Hand, HandStack, Slot, count};
 use crate::quickbar::Button;
-use crate::ui::{Align, ICON, TextAt, Ui, WHITE};
+use crate::ui::{Align, BLACK, ICON, TextAt, Ui, WHITE};
 
 // The window's measures at interface scale 1 (px), as the game has them.
 
@@ -45,6 +44,17 @@ const CLOSE_PICTURE: f64 = 16.0;
 const EMPTY_TRASH_ALPHA: f32 = 0.25;
 /// A group tab's icon is 64 pixels square at interface scale 1.
 const TAB_ICON: f64 = 64.0;
+/// The search button, its field and the gap between them and the close button, at interface scale 1 (px). The
+/// field's text is inset this far from its left and right edges.
+const SEARCH: f64 = 24.0;
+const FIELD_W: f64 = 104.0;
+const FIELD_H: f64 = 24.0;
+const SEARCH_GAP: f64 = 8.0;
+const FIELD_INSET: f64 = 3.0;
+/// A disabled group's icon is drawn at this opacity (the game's grey).
+const DISABLED_ICON_ALPHA: f32 = 0.5;
+/// The "Nothing found" band's colour (84, 36, 36).
+const BAND: [f32; 4] = [84.0 / 255.0, 36.0 / 255.0, 36.0 / 255.0, 1.0];
 /// The title's colour (255, 230, 192).
 const TITLE_COLOUR: [f32; 4] = [1.0, 230.0 / 255.0, 192.0 / 255.0, 1.0];
 
@@ -57,6 +67,10 @@ pub enum Hit {
     Close,
     /// A group tab or a recipe cell of the crafting panel.
     Crafting(crafting::Hit),
+    /// The search button, which opens or closes the search.
+    Search,
+    /// The search field, while the search is open: a press puts the keyboard in it.
+    Field,
     /// The window's frame or panels, between or around the slots.
     Window,
 }
@@ -188,14 +202,34 @@ impl Layout {
         self.at(Self::panel_x(panel) + INNER + SLOT * col, TITLE + top + SLOT * row, SLOT, SLOT)
     }
 
-    /// What the point is over: the close button, a slot, the crafting panel's tabs and cells (`grid`), the window's
-    /// frame (else nothing, outside the window).
-    pub fn hit(&self, point: (f64, f64), grid: &crafting::Grid) -> Option<Hit> {
+    /// The search button: left of the close button, 8 apart, on the title line's middle.
+    pub fn search_button(&self) -> [f64; 4] {
+        let right = Self::panel_x(self.panels - 1) + PANEL_W;
+        let x = right - CLOSE - SEARCH_GAP - SEARCH;
+        self.at(x, TITLE_MIDDLE - SEARCH / 2.0, SEARCH, SEARCH)
+    }
+
+    /// The search field: left of the search button, 8 apart, on the same line.
+    pub fn field(&self) -> [f64; 4] {
+        let right = Self::panel_x(self.panels - 1) + PANEL_W;
+        let left = right - CLOSE - SEARCH_GAP - SEARCH - SEARCH_GAP - FIELD_W;
+        self.at(left, TITLE_MIDDLE - FIELD_H / 2.0, FIELD_W, FIELD_H)
+    }
+
+    /// What the point is over: the close button, the search button, the search field (while `searching`), a slot,
+    /// the crafting panel's tabs and cells (`grid`), the window's frame (else nothing, outside the window).
+    pub fn hit(&self, point: (f64, f64), grid: &crafting::Grid, searching: bool) -> Option<Hit> {
         if !inside(self.window(), point) {
             return None;
         }
         if inside(self.close(), point) {
             return Some(Hit::Close);
+        }
+        if inside(self.search_button(), point) {
+            return Some(Hit::Search);
+        }
+        if searching && inside(self.field(), point) {
+            return Some(Hit::Field);
         }
         for (role, n) in [(Role::Main, self.main), (Role::Trash, self.trash)] {
             if let Some(slot) = (1..=n).find(|slot| inside(self.slot(role, *slot), point)) {
@@ -246,7 +280,8 @@ pub fn hand_count(hand: &Hand, main: &[Slot]) -> u32 {
 pub fn crafting_grid(layout: &Layout, pages: &[Page], panel: &crafting::Panel) -> crafting::Grid {
     let rows: Vec<usize> = panel.page(pages).map(|i| pages[i].rows.iter().map(Vec::len).collect()).unwrap_or_default();
     let scroll = panel.scroll(rows.len());
-    crafting::Grid::new(layout.crafting(), layout.scale(), pages.len(), &rows, scroll)
+    let disabled = pages.iter().map(|page| page.rows.is_empty()).collect();
+    crafting::Grid::new(layout.crafting(), layout.scale(), pages.len(), &rows, scroll).disabled(disabled)
 }
 
 /// What the window shows, read from the world and the hand at one frame.
@@ -267,8 +302,10 @@ pub struct View<'a> {
     pub recipes: &'a [Recipe],
     pub recipes_rev: u64,
     pub craftable: &'a HashMap<String, u32>,
-    /// The words the labels are shown in (the panels' titles and the trash's label).
+    /// The words the labels are shown in (the panels' titles and the trash's label), and whether they are loaded (the
+    /// search finds recipes by their names in them).
     pub words: &'a Words,
+    pub words_loaded: bool,
 }
 
 /// What the window was last drawn from: drawing again only when one of these has changed.
@@ -319,9 +356,59 @@ impl Window {
         self.pages.pages()
     }
 
-    /// Opens or closes the window.
+    /// Opens or closes the window. Closing the window ends the search.
     pub fn set_open(&mut self, open: bool) {
         self.open = open;
+        if !open {
+            self.search_close();
+        }
+    }
+
+    /// Whether the search is open (its field is shown).
+    pub fn searching(&self) -> bool {
+        self.crafting.search.is_some()
+    }
+
+    /// Whether the keyboard is in the search field: typing goes there.
+    pub fn search_typing(&self) -> bool {
+        self.crafting.search.as_ref().is_some_and(|search| search.typing)
+    }
+
+    /// The search text ("" without a search).
+    pub fn search_text(&self) -> &str {
+        self.crafting.search_text()
+    }
+
+    /// Opens the search with the keyboard in its field, or puts the keyboard back in the open field.
+    pub fn search_open(&mut self) {
+        match self.crafting.search.as_mut() {
+            Some(search) => search.typing = true,
+            None => {
+                self.crafting.search = Some(Search { text: String::new(), typing: true });
+                log::info!("search: open");
+            }
+        }
+    }
+
+    /// Puts the keyboard in the search field (`true`) or takes it out (`false`). Nothing without a search.
+    pub fn search_set_typing(&mut self, typing: bool) {
+        if let Some(search) = self.crafting.search.as_mut() {
+            search.typing = typing;
+        }
+    }
+
+    /// Changes the search text (see [`crafting::Panel::set_search_text`]).
+    pub fn search_set_text(&mut self, text: String) {
+        self.crafting.set_search_text(text);
+    }
+
+    /// Closes the search: its field goes, the text is cleared and every group is shown again. Nothing when it is
+    /// not open.
+    pub fn search_close(&mut self) {
+        if self.crafting.search.take().is_some() {
+            self.crafting.scroll = 0;
+            log::info!("search: closed");
+        }
     }
 
     /// Draws the window for `view` when it is open and `show`, or clears it. Call once a frame, after the interface
@@ -335,7 +422,7 @@ impl Window {
         view: &View,
     ) -> bool {
         // The pages follow the recipes whether or not the window is drawn, so that a click sees the current ones.
-        self.pages.update(view.recipes, view.recipes_rev);
+        self.pages.update(view.recipes, view.recipes_rev, self.crafting.search_text(), view.words, view.words_loaded);
         let Some(gui) = gui.filter(|_| show && self.open) else {
             if self.drawn.take().is_none() {
                 return false;
@@ -353,9 +440,10 @@ impl Window {
             pages.len(),
         );
         let grid = crafting_grid(&layout, pages, &self.crafting);
+        let searching = self.crafting.search.is_some();
         let key = Key {
             layout,
-            hit: view.cursor.and_then(|p| layout.hit(p, &grid)),
+            hit: view.cursor.and_then(|p| layout.hit(p, &grid, searching)),
             stack: view.hand.shown_stack(view.main),
             hand: view.hand.item.clone(),
             main: view.main.to_vec(),
@@ -429,6 +517,26 @@ fn draw(
     if let Some(panel) = gui.frames.get("inside_shallow_frame") {
         for p in 0..layout.panels() {
             ui.look(out, &panel.look, layout.panel(p), s);
+        }
+    }
+    if let Some(style) = gui.buttons.get("frame_action_button") {
+        let look = if key.crafting.search.is_some() {
+            &style.selected
+        } else if key.hit == Some(Hit::Search) {
+            &style.hovered
+        } else {
+            &style.normal
+        };
+        ui.look(out, look, layout.search_button(), s);
+        if let Some(picture) = gui.sprites.get("search") {
+            centred(ui, out, &fit(picture, CLOSE_PICTURE), layout.search_button(), s, 1.0);
+        }
+    }
+    if let (Some(search), Some(field)) = (key.crafting.search.as_ref(), gui.fields.get("search_popup_textfield")) {
+        let rect = layout.field();
+        ui.look(out, if search.typing { &field.active } else { &field.default }, rect, s);
+        if let Some(font) = gui.fonts.get(&field.font) {
+            field_text(ui, renderer, font, out, rect, &search.text, search.typing, s);
         }
     }
     if let Some(font) = gui.fonts.get("heading-1") {
@@ -508,14 +616,44 @@ fn draw(
             (None, None) => {}
         }
     }
-    draw_crafting(ui, renderer, gui, key, pages, view.recipes, out, &mut glow);
+    draw_crafting(ui, renderer, gui, key, pages, view, out, &mut glow);
     if let Some((look, rect)) = glow {
         ui.glow(out, look, rect, s);
     }
 }
 
+/// The search field's text, the end of it when it is too wide, and its caret (1 pixel) after it while the keyboard is in
+/// it. `rect` is the field in window pixels.
+#[allow(clippy::too_many_arguments)]
+fn field_text(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    font: &FontStyle,
+    out: &mut Vec<UiQuad>,
+    rect: [f64; 4],
+    text: &str,
+    typing: bool,
+    s: f64,
+) {
+    let em = font.size * s as f32;
+    let avail = rect[2] - 2.0 * FIELD_INSET * s;
+    let starts = text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len()));
+    let shown = starts.map(|i| &text[i..]).find(|t| f64::from(ui.text_width(font, em, t)) <= avail).unwrap_or("");
+    let x = rect[0] + FIELD_INSET * s;
+    let middle = rect[1] + rect[3] / 2.0;
+    if !shown.is_empty() {
+        let at = TextAt { x, y: middle, align: Align::Left, middle: true };
+        ui.text(renderer, out, font, em, shown, at, BLACK, 0.0);
+    }
+    if typing && let Some(white) = ui.white(renderer) {
+        let width = f64::from(ui.text_width(font, em, shown));
+        Ui::fill(out, [x + width, rect[1] + 4.0 * s, s, rect[3] - 8.0 * s], white, BLACK);
+    }
+}
+
 /// The crafting panel: the recess, the group tabs with their icons, and the recipes' slots with their icons and the
-/// counts of what can be made. A hovered tab or cell's look is kept in `glow` (drawn last, with the slots').
+/// counts of what can be made. A hovered tab or cell's look is kept in `glow` (drawn last, with the slots'). With
+/// nothing found in the search, the "Nothing found" band is drawn in the grid's first row.
 #[allow(clippy::too_many_arguments)]
 fn draw_crafting<'a>(
     ui: &mut Ui,
@@ -523,10 +661,11 @@ fn draw_crafting<'a>(
     gui: &'a GuiDb,
     key: &Key,
     pages: &[Page],
-    recipes: &[Recipe],
+    view: &View,
     out: &mut Vec<UiQuad>,
     glow: &mut Option<(&'a Look, [f64; 4])>,
 ) {
+    let recipes = view.recipes;
     let layout = &key.layout;
     let s = layout.scale();
     let grid = crafting_grid(layout, pages, &key.crafting);
@@ -550,8 +689,11 @@ fn draw_crafting<'a>(
     for (n, page) in pages.iter().enumerate() {
         let rect = grid.tab(n);
         let hovered = key.hit == Some(Hit::Crafting(crafting::Hit::Tab(n)));
+        let disabled = grid.is_disabled(n);
         let look = tab_style.map(|style| {
-            if open == Some(n) {
+            if disabled {
+                &style.disabled
+            } else if open == Some(n) {
                 open_look.unwrap_or(&style.selected)
             } else if hovered {
                 &style.hovered
@@ -564,10 +706,24 @@ fn draw_crafting<'a>(
         }
         if let Some(layers) = gui.group_icons.get(&page.group) {
             let at = [rect[0] + (rect[2] - TAB_ICON * s) / 2.0, rect[1] + (rect[3] - TAB_ICON * s) / 2.0];
-            ui.icon(out, layers, at, 2.0 * s, 1.0);
+            let alpha = if disabled { DISABLED_ICON_ALPHA } else { 1.0 };
+            ui.icon(out, layers, at, 2.0 * s, alpha);
         }
     }
-    let Some(i) = open else { return };
+    let Some(i) = open else {
+        if !key.crafting.search_text().is_empty() {
+            if let Some(white) = ui.white(renderer) {
+                Ui::fill(out, grid.band(), white, BAND);
+            }
+            if let Some(font) = gui.fonts.get("default-bold") {
+                let [x, y, w, h] = grid.band();
+                let at = TextAt { x: x + w / 2.0, y: y + h / 2.0, align: Align::Centre, middle: true };
+                let text = view.words.ui("gui", "nothing-found");
+                ui.text(renderer, out, font, font.size * s as f32, text, at, WHITE, 0.0);
+            }
+        }
+        return;
+    };
     let page = &pages[i];
     let scroll = key.crafting.scroll(page.rows.len());
     let visible = page.rows.iter().enumerate().skip(scroll).take(crafting::VISIBLE_ROWS);
@@ -942,7 +1098,7 @@ mod tests {
         let l = Layout::new((1856, 1016), 1.0, 80, 20, 96.0, 2);
         let grid = crafting::Grid::new(l.crafting(), l.scale(), 2, &[10, 10], 0);
         let centre = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
-        let hit = |p: (f64, f64)| l.hit(p, &grid);
+        let hit = |p: (f64, f64)| l.hit(p, &grid, false);
         assert_eq!(hit(centre(l.slot(Role::Main, 1))), Some(Hit::Slot { role: Role::Main, slot: 1 }));
         assert_eq!(hit(centre(l.slot(Role::Main, 80))), Some(Hit::Slot { role: Role::Main, slot: 80 }));
         assert_eq!(hit(centre(l.slot(Role::Trash, 20))), Some(Hit::Slot { role: Role::Trash, slot: 20 }));
@@ -956,7 +1112,25 @@ mod tests {
         // A slot number past the inventory's is not a slot.
         let small = Layout::new((1856, 1016), 1.0, 5, 0, 96.0, 1);
         let none = crafting::Grid::new(small.crafting(), small.scale(), 0, &[], 0);
-        assert_eq!(small.hit(centre(small.slot(Role::Main, 6)), &none), Some(Hit::Window), "the empty place of slot 6");
+        assert_eq!(
+            small.hit(centre(small.slot(Role::Main, 6)), &none, false),
+            Some(Hit::Window),
+            "the empty place of slot 6"
+        );
+    }
+
+    #[test]
+    fn the_search_button_is_left_of_the_close_button_and_the_field_left_of_that() {
+        let l = Layout::new((1856, 1016), 1.0, 80, 20, 96.0, 2);
+        let grid = crafting::Grid::new(l.crafting(), l.scale(), 2, &[10, 10], 0);
+        let centre = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        let (button, field) = (l.search_button(), l.field());
+        assert_eq!(l.close()[0] - (button[0] + button[2]), SEARCH_GAP, "8 between the button and the close button");
+        assert_eq!(button[0] - (field[0] + field[2]), SEARCH_GAP, "8 between the field and the button");
+        assert_eq!((field[2], field[3]), (FIELD_W, FIELD_H), "104 by 24");
+        assert_eq!(l.hit(centre(button), &grid, false), Some(Hit::Search));
+        assert_eq!(l.hit(centre(field), &grid, false), Some(Hit::Window), "no field while the search is shut");
+        assert_eq!(l.hit(centre(field), &grid, true), Some(Hit::Field));
     }
 
     #[test]

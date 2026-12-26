@@ -1179,6 +1179,7 @@ impl App {
                     recipes_rev: game.world.recipes_rev,
                     craftable: &game.world.craftable,
                     words: game.words().unwrap_or(&no_words),
+                    words_loaded: game.words().is_some(),
                 };
                 let inventory_shown = window_can_show(game, self.opts.spectate, self.opts.offscreen.is_some());
                 changed |= self.inventory.update(ui, renderer, game.gui_db(), inventory_shown, &window_view);
@@ -1439,7 +1440,7 @@ impl App {
         }
         let layout = self.window_layout()?;
         let grid = self.crafting_grid(&layout);
-        layout.hit((self.cursor.x, self.cursor.y), &grid)
+        layout.hit((self.cursor.x, self.cursor.y), &grid, self.inventory.searching())
     }
 
     /// The window's hit under the cursor.
@@ -1551,7 +1552,16 @@ impl App {
             return false;
         }
         if self.inventory.is_open() && matches!(input, Input::Key(KeyCode::Escape)) {
-            self.close_window();
+            // Escape closes the search first; the window only when there is none.
+            if self.inventory.searching() {
+                self.inventory.search_close();
+            } else {
+                self.close_window();
+            }
+            return true;
+        }
+        if self.inventory.is_open() && self.keybinds.pressed(Control::FocusSearch, input, mods) {
+            self.focus_search();
             return true;
         }
         if self.keybinds.pressed(Control::OpenCharacter, input, mods) {
@@ -1575,6 +1585,10 @@ impl App {
         if !pressed {
             return self.inventory_held.release(&input);
         }
+        // Any press but on the search field ends the typing, also one on the bar or the queue.
+        if !matches!(self.window_hit(), Some(inventory::Hit::Field)) {
+            self.inventory.search_set_typing(false);
+        }
         // The bar takes its own presses, also with the window open.
         if self.gate_hit().is_some() {
             return false;
@@ -1595,9 +1609,80 @@ impl App {
         self.inventory_held.press(input);
         match hit {
             Some(inventory::Hit::Close) if button == MouseButton::Left => self.close_window(),
+            Some(inventory::Hit::Search) if button == MouseButton::Left => self.toggle_search(),
+            Some(inventory::Hit::Field) => self.focus_search(),
             Some(inventory::Hit::Slot { role, slot }) => self.window_slot(button, (role, slot)),
             Some(inventory::Hit::Crafting(hit)) => self.crafting_press(button, hit),
             _ => {}
+        }
+        true
+    }
+
+    /// Lets go of the controls and the camera's keys, as typing starts (the held buttons and modifiers stay).
+    fn release_for_typing(&mut self) {
+        self.controls.release_all();
+        self.camera.keys = PanKeys::default();
+    }
+
+    /// Opens the search, or puts the keyboard in its field when it is open. Typing starts only when it wasn't.
+    fn focus_search(&mut self) {
+        if !self.inventory.search_typing() {
+            self.release_for_typing();
+        }
+        self.inventory.search_open();
+    }
+
+    /// The search button: opens the search when it is shut, closes it when it is open.
+    fn toggle_search(&mut self) {
+        if self.inventory.searching() {
+            self.inventory.search_close();
+        } else {
+            self.focus_search();
+        }
+    }
+
+    /// Sets the search text, and logs it with how many recipes it finds (by their names in the language).
+    fn set_search_text(&mut self, text: String) {
+        if text == self.inventory.search_text() {
+            return;
+        }
+        let no_words = unleashed_assets::Words::default();
+        let found = self.game.as_ref().map_or(0, |game| {
+            let words = game.words().unwrap_or(&no_words);
+            let needle = text.to_lowercase();
+            game.world.recipes.iter().filter(|r| words.recipe(&r.name).to_lowercase().contains(&needle)).count()
+        });
+        log::info!("search: \"{text}\": {found} found");
+        self.inventory.search_set_text(text);
+    }
+
+    /// The search field's share of a key press: while the keyboard is in the field, the press goes there (true), so
+    /// that no control acts. F11, F10 and Ctrl + Q keep working, and the focus-search key does nothing. Escape closes
+    /// the search, Backspace takes the last character off, and the other keys add their characters (the control
+    /// characters aren't added), up to the most a search takes.
+    fn typed(&mut self, code: KeyCode, text: Option<&str>) -> bool {
+        if !self.window_covers() || !self.inventory.search_typing() {
+            return false;
+        }
+        match code {
+            KeyCode::F11 | KeyCode::F10 => return false,
+            KeyCode::KeyQ if self.modifiers.control_key() => return false,
+            _ => {}
+        }
+        if self.keybinds.pressed(Control::FocusSearch, Input::Key(code), self.mods()) {
+            return true;
+        }
+        match code {
+            KeyCode::Escape => self.inventory.search_close(),
+            KeyCode::Backspace => {
+                let mut next = self.inventory.search_text().to_string();
+                next.pop();
+                self.set_search_text(next);
+            }
+            _ => {
+                let next = with_typed(self.inventory.search_text(), text.unwrap_or(""));
+                self.set_search_text(next);
+            }
         }
         true
     }
@@ -1903,10 +1988,12 @@ impl ApplicationHandler for App {
             // With a script, the window's own modifiers, pointer and focus don't disturb it.
             WindowEvent::ModifiersChanged(m) if self.script.is_none() => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } => {
-                if let PhysicalKey::Code(code) = event.physical_key
-                    && !event.repeat
-                {
-                    self.key(code, event.state == ElementState::Pressed, event_loop);
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    // A press (a repeat too) goes to the search field first, while the keyboard is in it.
+                    let typed = event.state == ElementState::Pressed && self.typed(code, event.text.as_deref());
+                    if !typed && !event.repeat {
+                        self.key(code, event.state == ElementState::Pressed, event_loop);
+                    }
                 }
             }
             WindowEvent::CursorMoved { position, .. } if self.script.is_none() => {
@@ -1968,6 +2055,19 @@ impl ApplicationHandler for App {
 /// None when neither changed.
 /// Whether the character window can be seen in `game`: the character plays and lives, the interface's styles are read,
 /// and the run is not --spectate or offscreen.
+/// The search text with what was typed added: its characters that aren't control characters, up to the most a
+/// search takes (`crafting::SEARCH_MAX`). What is already there is kept.
+fn with_typed(text: &str, typed: &str) -> String {
+    let mut next = text.to_string();
+    for c in typed.chars().filter(|c| !c.is_control()) {
+        if next.chars().count() >= crafting::SEARCH_MAX {
+            break;
+        }
+        next.push(c);
+    }
+    next
+}
+
 fn window_can_show(game: &Game, spectate: bool, offscreen: bool) -> bool {
     !spectate && !offscreen && game.playing && game.world.dead.is_none() && game.gui_db().is_some()
 }
@@ -2320,6 +2420,15 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_text_is_added_without_control_characters_and_up_to_the_limit() {
+        assert_eq!(with_typed("ge", "ar\u{7}"), "gear", "a bell is not a character");
+        assert_eq!(with_typed("", "\u{8}"), "", "nothing typed: nothing added");
+        let long = "x".repeat(crafting::SEARCH_MAX - 1);
+        assert_eq!(with_typed(&long, "yz").chars().count(), crafting::SEARCH_MAX, "at most the limit");
+        assert_eq!(with_typed(&"x".repeat(crafting::SEARCH_MAX), "y").len(), crafting::SEARCH_MAX);
+    }
 
     fn slots() -> Vec<Slot> {
         vec![Some(("transport-belt".into(), 30)), None, Some(("transport-belt".into(), 7))]

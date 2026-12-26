@@ -2,6 +2,7 @@
 //! places of the tabs and cells, and what a click does with a recipe or a queue entry. All of it is pure and tested;
 //! the drawing is in `inventory`.
 
+use unleashed_assets::Words;
 use unleashed_protocol::Recipe;
 
 use crate::inventory::Modifiers;
@@ -20,6 +21,16 @@ pub const TAB_H: f64 = 72.0;
 const GRID_TOP: f64 = 84.0;
 const GRID_LEFT: f64 = 12.0;
 
+/// The most characters the search field takes.
+pub const SEARCH_MAX: usize = 100;
+
+/// The search field's text, and whether the keyboard is in it (typing goes there, not to the controls).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Search {
+    pub text: String,
+    pub typing: bool,
+}
+
 /// The rows of tabs a panel with `tabs` group tabs needs: at least one, six tabs to a row.
 pub fn tab_rows(tabs: usize) -> usize {
     tabs.div_ceil(TABS_PER_ROW).max(1)
@@ -34,23 +45,27 @@ pub struct Page {
     pub rows: Vec<Vec<usize>>,
 }
 
-/// The pages of `recipes`, which come sorted by group, subgroup, order and name (as the world keeps them). A group
-/// is a page only when it has a recipe.
-pub fn pages(recipes: &[Recipe]) -> Vec<Page> {
+/// The pages of `recipes`, which come sorted by group, subgroup, order and name (as the world keeps them). Every
+/// group has a page, found or not; only the recipes `found` accepts go into its rows, and a subgroup with none
+/// makes no row. A page with no rows is a group with nothing found.
+pub fn pages(recipes: &[Recipe], found: impl Fn(&Recipe) -> bool) -> Vec<Page> {
     let mut pages: Vec<Page> = Vec::new();
-    let mut prev: Option<&Recipe> = None;
+    // The subgroup of the last recipe that went into a row, in the group's page.
+    let mut shown: Option<&str> = None;
     for (index, recipe) in recipes.iter().enumerate() {
-        let new_group = prev.is_none_or(|p| p.group != recipe.group);
-        let new_subgroup = new_group || prev.is_some_and(|p| p.subgroup != recipe.subgroup);
-        prev = Some(recipe);
-        if new_group {
+        if pages.last().is_none_or(|p| p.group != recipe.group) {
             pages.push(Page { group: recipe.group.clone(), rows: Vec::new() });
+            shown = None;
+        }
+        if !found(recipe) {
+            continue;
         }
         let Some(page) = pages.last_mut() else { continue };
         let full = page.rows.last().is_none_or(|row| row.len() >= COLUMNS);
-        if new_subgroup || full {
+        if shown != Some(recipe.subgroup.as_str()) || full {
             page.rows.push(Vec::new());
         }
+        shown = Some(recipe.subgroup.as_str());
         if let Some(row) = page.rows.last_mut() {
             row.push(index);
         }
@@ -58,19 +73,24 @@ pub fn pages(recipes: &[Recipe]) -> Vec<Page> {
     pages
 }
 
-/// The pages of the recipe list, made again only when the list has changed (its `recipes_rev`).
+/// The pages of the recipe list, made again only when the list, the search text or whether the words are loaded
+/// has changed.
 #[derive(Debug, Default)]
 pub struct PageCache {
-    rev: Option<u64>,
+    key: Option<(u64, String, bool)>,
     pages: Vec<Page>,
 }
 
 impl PageCache {
-    /// Makes the pages of `recipes` when `rev` is not the revision they were made from.
-    pub fn update(&mut self, recipes: &[Recipe], rev: u64) {
-        if self.rev != Some(rev) {
-            self.pages = pages(recipes);
-            self.rev = Some(rev);
+    /// Makes the pages of `recipes` for the search `text`, when `rev`, `text` or `loaded` is not what they were made
+    /// from. A recipe is found when its name in `words` (its prototype name without them) has `text` in it, in lower
+    /// case.
+    pub fn update(&mut self, recipes: &[Recipe], rev: u64, text: &str, words: &Words, loaded: bool) {
+        let key = (rev, text.to_string(), loaded);
+        if self.key.as_ref() != Some(&key) {
+            let needle = text.to_lowercase();
+            self.pages = pages(recipes, |recipe| words.recipe(&recipe.name).to_lowercase().contains(&needle));
+            self.key = Some(key);
         }
     }
 
@@ -100,6 +120,8 @@ pub struct Grid {
     tabs: usize,
     row_lens: Vec<usize>,
     scroll: usize,
+    /// Which tabs can't be opened (their groups have nothing found); the others are all open.
+    disabled: Vec<bool>,
 }
 
 impl Grid {
@@ -107,7 +129,26 @@ impl Grid {
     /// tabs, the open page's `row_lens` (the recipes in each of its rows) and the first row in view `scroll`.
     pub fn new(panel: [f64; 4], scale: f64, tabs: usize, row_lens: &[usize], scroll: usize) -> Self {
         let width = if scale > 0.0 { panel[2] / scale } else { 0.0 };
-        Self { origin: [panel[0], panel[1]], scale, width, tabs, row_lens: row_lens.to_vec(), scroll }
+        Self {
+            origin: [panel[0], panel[1]],
+            scale,
+            width,
+            tabs,
+            row_lens: row_lens.to_vec(),
+            scroll,
+            disabled: Vec::new(),
+        }
+    }
+
+    /// The same grid with the tabs `disabled` says disabled (one flag per tab, from the first).
+    pub fn disabled(mut self, disabled: Vec<bool>) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Whether tab `n` is disabled.
+    pub fn is_disabled(&self, n: usize) -> bool {
+        self.disabled.get(n).copied().unwrap_or(false)
     }
 
     /// The top of the recipe grid in interface pixels: below the tab rows.
@@ -145,6 +186,12 @@ impl Grid {
         self.at(GRID_LEFT + CELL * col as f64, y, CELL, CELL)
     }
 
+    /// The first row of the recess, where the "Nothing found" band goes, in window pixels.
+    pub fn band(&self) -> [f64; 4] {
+        let [x, y, w, _] = self.recess_local();
+        self.at(x, y, w, CELL)
+    }
+
     /// The recess behind the grid's cells, in window pixels.
     pub fn recess(&self) -> [f64; 4] {
         let [x, y, w, h] = self.recess_local();
@@ -169,7 +216,7 @@ impl Grid {
             let row = (y / TAB_H) as usize;
             let col = (x / self.tab_width()) as usize;
             let n = row * TABS_PER_ROW + col.min(TABS_PER_ROW - 1);
-            return (n < self.tabs).then_some(Hit::Tab(n));
+            return (n < self.tabs && !self.is_disabled(n)).then_some(Hit::Tab(n));
         }
         if inside(self.recess_local(), [x, y]) {
             let [left, top, _, _] = self.recess_local();
@@ -215,23 +262,40 @@ pub fn press_name(button: Button, with: Modifiers) -> String {
     format!("{key}{name}")
 }
 
-/// The panel's state: the group open, by name (kept while the window is shut; the first group is shown when it is
-/// gone or none was chosen), and the scroll in rows of the open page.
+/// The panel's state: the group open, by name (kept while the window is shut; the first group with something is
+/// shown when it is gone or none was chosen), the scroll in rows of the open page, and the search.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Panel {
     /// The chosen group's name; None until one is opened.
     pub group: Option<String>,
     /// The first row in view, in rows of the open page.
     pub scroll: usize,
+    /// The search, while it is open (its field is shown); None without one.
+    pub search: Option<Search>,
 }
 
 impl Panel {
-    /// The index of the open page among `pages`: the chosen group's, else the first. None without pages.
+    /// The index of the open page among `pages`: the chosen group's when it has rows, else the first with rows. None
+    /// when no page has a row.
     pub fn page(&self, pages: &[Page]) -> Option<usize> {
-        self.group
+        let chosen = self
+            .group
             .as_deref()
-            .and_then(|group| pages.iter().position(|page| page.group == group))
-            .or((!pages.is_empty()).then_some(0))
+            .and_then(|group| pages.iter().position(|page| page.group == group && !page.rows.is_empty()));
+        chosen.or_else(|| pages.iter().position(|page| !page.rows.is_empty()))
+    }
+
+    /// The search text ("" without a search).
+    pub fn search_text(&self) -> &str {
+        self.search.as_ref().map_or("", |search| search.text.as_str())
+    }
+
+    /// Changes the search text (when there is a search), and the scroll goes back to the top.
+    pub fn set_search_text(&mut self, text: String) {
+        if let Some(search) = self.search.as_mut() {
+            search.text = text;
+        }
+        self.scroll = 0;
     }
 
     /// Opens the tab of `group`: its scroll starts at its first row.
@@ -294,7 +358,7 @@ mod tests {
         let mut list: Vec<Recipe> = (1..=11).map(|i| recipe(&format!("a{i:02}"), "g", "s")).collect();
         list.push(recipe("b1", "g", "t"));
         list.push(recipe("c1", "h", "u"));
-        let made = pages(&list);
+        let made = pages(&list, |_| true);
         assert_eq!(made.iter().map(|p| p.group.as_str()).collect::<Vec<_>>(), ["g", "h"]);
         let first = rows_of(&made[0], &list);
         assert_eq!(first.split('|').map(|row| row.split(' ').count()).collect::<Vec<_>>(), [10, 1, 1]);
@@ -304,7 +368,7 @@ mod tests {
 
     #[test]
     fn no_recipes_no_pages() {
-        assert!(pages(&[]).is_empty());
+        assert!(pages(&[], |_| true).is_empty());
     }
 
     #[test]
@@ -390,13 +454,14 @@ mod tests {
     #[test]
     fn the_page_cache_is_made_again_only_when_the_revision_changes() {
         let mut cache = PageCache::default();
+        let words = Words::default();
         let first = [recipe("a", "g", "s")];
-        cache.update(&first, 1);
+        cache.update(&first, 1, "", &words, false);
         assert_eq!(cache.pages().len(), 1);
         // The same revision keeps the pages, whatever the list now is.
-        cache.update(&[recipe("a", "g", "s"), recipe("b", "h", "s")], 1);
+        cache.update(&[recipe("a", "g", "s"), recipe("b", "h", "s")], 1, "", &words, false);
         assert_eq!(cache.pages().len(), 1, "same revision: not made again");
-        cache.update(&[recipe("a", "g", "s"), recipe("b", "h", "s")], 2);
+        cache.update(&[recipe("a", "g", "s"), recipe("b", "h", "s")], 2, "", &words, false);
         assert_eq!(cache.pages().len(), 2);
         assert_eq!(cache.pages()[1].rows, [vec![1]], "the indices of the list");
     }
@@ -404,7 +469,7 @@ mod tests {
     #[test]
     fn the_panel_opens_the_chosen_group_or_the_first() {
         let list = [recipe("a", "first", "s"), recipe("b", "second", "s")];
-        let pages = pages(&list);
+        let pages = pages(&list, |_| true);
         let mut panel = Panel::default();
         assert_eq!(panel.page(&pages), Some(0), "none chosen: the first");
         panel.open("second");
@@ -416,7 +481,7 @@ mod tests {
 
     #[test]
     fn opening_a_tab_starts_its_scroll_and_the_scroll_stays_in_the_rows() {
-        let mut panel = Panel { group: None, scroll: 5 };
+        let mut panel = Panel { group: None, scroll: 5, search: None };
         panel.open("g");
         assert_eq!((panel.group.as_deref(), panel.scroll), (Some("g"), 0));
         panel.scroll_by(3, 12);
@@ -427,5 +492,64 @@ mod tests {
         assert_eq!(panel.scroll, 0, "a page that fits does not scroll");
         panel.scroll = 9;
         assert_eq!(panel.scroll(10), 0, "cut to what there is");
+    }
+
+    #[test]
+    fn a_search_keeps_the_groups_and_only_the_found_recipes_in_rows() {
+        let list =
+            [recipe("gear", "g", "s"), recipe("belt", "g", "t"), recipe("pipe", "g", "u"), recipe("chest", "h", "v")];
+        let made = pages(&list, |r| r.name != "belt" && r.name != "chest");
+        assert_eq!(made.iter().map(|p| p.group.as_str()).collect::<Vec<_>>(), ["g", "h"], "every group is a page");
+        assert_eq!(rows_of(&made[0], &list), "gear|pipe", "a subgroup with nothing found makes no row");
+        assert!(made[1].rows.is_empty(), "a group with nothing found has no rows");
+    }
+
+    #[test]
+    fn the_page_is_the_chosen_group_with_rows_else_the_first_with_rows_else_none() {
+        let list = [recipe("gear", "g", "s"), recipe("chest", "h", "v")];
+        let made = pages(&list, |r| r.name == "chest");
+        let mut panel = Panel::default();
+        assert_eq!(panel.page(&made), Some(1), "the first with rows");
+        panel.open("g");
+        assert_eq!(panel.page(&made), Some(1), "the chosen group has no rows: the first with some");
+        assert_eq!(panel.group.as_deref(), Some("g"), "the chosen group is kept");
+        assert_eq!(panel.page(&pages(&list, |_| false)), None, "nothing found: no page");
+    }
+
+    #[test]
+    fn a_disabled_tab_can_not_be_hit() {
+        let grid = Grid::new([0.0, 0.0, 848.0, 992.0], 1.0, 2, &[], 0).disabled(vec![false, true]);
+        assert!(grid.is_disabled(1) && !grid.is_disabled(0));
+        let [x, y, w, h] = grid.tab(1);
+        assert_eq!(grid.hit((x + w / 2.0, y + h / 2.0)), None, "a disabled tab is not a hit");
+        let [x, y, w, h] = grid.tab(0);
+        assert_eq!(grid.hit((x + w / 2.0, y + h / 2.0)), Some(Hit::Tab(0)));
+    }
+
+    #[test]
+    fn the_search_text_is_found_in_lower_case_with_the_words_names() {
+        let mut cache = PageCache::default();
+        let list = [recipe("iron-gear-wheel", "g", "s"), recipe("belt", "g", "t")];
+        let mut words = Words::default();
+        words.recipes.insert(
+            "belt".to_string(),
+            unleashed_assets::words::Word { name: "Transport Belt".to_string(), description: String::new() },
+        );
+        cache.update(&list, 1, "GEAR", &words, true);
+        assert_eq!(rows_of(&cache.pages()[0], &list), "iron-gear-wheel");
+        cache.update(&list, 1, "port be", &words, true);
+        assert_eq!(rows_of(&cache.pages()[0], &list), "belt", "the words' name, lower case");
+        cache.update(&list, 1, "belt fast", &words, true);
+        assert!(cache.pages()[0].rows.is_empty(), "a space in the text must be in the name");
+    }
+
+    #[test]
+    fn a_change_of_the_text_goes_back_to_the_top_and_only_with_a_search() {
+        let mut panel = Panel { group: None, scroll: 4, search: Some(Search::default()) };
+        panel.set_search_text("gear".into());
+        assert_eq!((panel.search_text(), panel.scroll), ("gear", 0));
+        let mut shut = Panel { group: None, scroll: 4, search: None };
+        shut.set_search_text("gear".into());
+        assert_eq!((shut.search_text(), shut.scroll), ("", 0), "no search: nothing typed");
     }
 }
