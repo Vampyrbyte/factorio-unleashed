@@ -673,7 +673,10 @@ impl Geometry {
     pub fn slot(&self, role: Role, slot: u32) -> Option<[f64; 4]> {
         match role {
             Role::Chest => self.rects.get((slot as usize).checked_sub(1)?).copied().flatten(),
-            _ => Some(self.layout.slot(role, slot)),
+            Role::Main => Some(self.layout.slot(Role::Main, slot)),
+            // The machine's own places are the window's chest cells (see `Parts`); a role the window has no place for
+            // is None, not the character's slot.
+            Role::Trash | Role::Input | Role::Output | Role::Fuel | Role::Burnt | Role::Modules => None,
         }
     }
 }
@@ -1281,6 +1284,8 @@ mod tests {
         let parts = Parts::of(&GuiState { slots: vec![("input".into(), vec![None])], ..Default::default() });
         let geometry = Geometry::new((1856, 1016), 1.0, 90, 96.0, Some(&machine), &parts, 1, false);
         assert_eq!(geometry.rects.len(), 1);
+        assert_eq!(geometry.slot(Role::Input, 1), None, "a machine's place is not a window role");
+        assert!(geometry.slot(Role::Main, 1).is_some(), "the character's slots are still there");
         let input = geometry.rects[0].expect("the input slot has a cell");
         let panel = geometry.layout.panel(1);
         assert_eq!(input[0], panel[0] + 12.0 * geometry.layout.scale(), "the cell starts at x 12 of the right panel");

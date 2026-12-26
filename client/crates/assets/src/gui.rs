@@ -131,6 +131,8 @@ pub struct GuiDb {
     pub sprites: HashMap<String, Layer>,
     /// Each item's `stack_size`, by item name.
     pub stack_sizes: HashMap<String, u32>,
+    /// The names of the module items (the prototypes of the `module` type): what a machine's module slot takes.
+    pub modules: HashSet<String>,
     /// Each recipe's icon (see [`recipe_icon`]), by recipe name. Recipes with no readable icon are left out.
     pub recipe_icons: HashMap<String, Vec<Layer>>,
     /// Each item group's icon (`item-group`), by group name. Groups with no readable icon are left out.
@@ -630,6 +632,9 @@ impl GuiDb {
             if let Some(layer) = sprite_layer(e) {
                 db.sprites.insert(name.clone(), layer);
             }
+        }
+        for name in dump.get("module").and_then(Value::as_object).into_iter().flat_map(|m| m.keys()) {
+            db.modules.insert(name.clone());
         }
         let mut no_icon = 0;
         for protos in dump.as_object().into_iter().flat_map(|types| types.values()) {
@@ -1164,6 +1169,20 @@ mod tests {
     /// The real dump's quickbar styles, icons and leftovers. Reads the dump named by the environment variable
     /// `UNLEASHED_DUMP` (a file of the game's data), and does nothing without it: run with `--ignored --nocapture`.
     #[test]
+    fn the_module_set_is_the_prototypes_of_the_module_type() {
+        // A module by its type, under any name; an item of another type is not one, and a mod's module counts too.
+        let dump = serde_json::json!({
+            "module": { "speed-module": { "name": "speed-module" }, "mod-module": { "name": "mod-module" } },
+            "item": { "iron-plate": { "name": "iron-plate", "stack_size": 100 } }
+        });
+        let db = GuiDb::from_dump(&dump);
+        assert_eq!(db.modules.len(), 2);
+        assert!(db.modules.contains("mod-module"));
+        assert!(!db.modules.contains("iron-plate"));
+        assert!(GuiDb::from_dump(&Value::Null).modules.is_empty());
+    }
+
+    #[test]
     #[ignore = "needs the real dump: set UNLEASHED_DUMP"]
     fn the_real_dump_gives_the_quickbar_its_styles() {
         let Ok(path) = std::env::var("UNLEASHED_DUMP") else { return };
@@ -1196,6 +1215,10 @@ mod tests {
         }
         assert!(db.frames.contains_key("inside_shallow_frame"));
         assert_eq!(db.stack_sizes.get("iron-plate"), Some(&100));
+        // The module items (by their type): there are some, and a vanilla one is among them.
+        assert!(!db.modules.is_empty(), "the dump's module prototypes");
+        assert!(db.modules.contains("speed-module"), "a vanilla module");
+        assert!(!db.modules.contains("iron-plate"), "an item of another type is no module");
         // A recipe's icon from its result, and an item group's.
         assert!(db.recipe_icons.contains_key("iron-chest"), "a recipe with no icon of its own");
         assert!(db.group_icons.contains_key("logistics"));

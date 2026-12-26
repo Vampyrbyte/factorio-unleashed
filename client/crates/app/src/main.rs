@@ -767,7 +767,9 @@ impl App {
             log::info!("script: error: the machine has no {} slot {slot}, so it isn't under the mouse", role.name());
             return;
         }
-        let Some(rect) = self.chest_layout().and_then(|layout| layout.slot(role, slot)) else { return };
+        // The place's cell is the window's chest cell with its index in the joined list.
+        let Some(index) = parts.index(role, slot) else { return };
+        let Some(rect) = self.chest_layout().and_then(|layout| layout.slot(Role::Chest, index)) else { return };
         self.script_at(rect);
     }
 
@@ -2470,6 +2472,7 @@ impl App {
                 trash: &game.world.trash_slots,
                 filters: &game.world.main_filters,
                 stack_sizes: &gui.stack_sizes,
+                modules: &gui.modules,
                 chest: &chest_list,
                 unit: chest.map(|screen| screen.unit),
                 accepts: accepts.as_deref(),

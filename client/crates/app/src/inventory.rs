@@ -3,7 +3,7 @@
 //! with the interface's styles, and is made again only when what it shows has changed. The clicks are the window's
 //! input in `main.rs` (the slots' table is `click`, the crafting panel's is `crafting::click`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use unleashed_assets::gui::{FontStyle, GuiDb, Look};
 use unleashed_assets::{Layer, Words};
@@ -832,6 +832,8 @@ pub struct SlotsView<'a> {
     pub unit: Option<u64>,
     /// What each of the open machine's joined slots takes (one per slot, see [`Accept`]); None for a chest.
     pub accepts: Option<&'a [Accept]>,
+    /// The names of the module items: the only held items a machine's module slot takes.
+    pub modules: &'a HashSet<String>,
 }
 
 /// What the hand is after a click.
@@ -874,6 +876,8 @@ struct Facts<'a> {
     accept: Option<&'a Accept>,
     /// Whether the hand's stack comes from a product or burnt-result slot of a machine.
     from_product: bool,
+    /// The module items (see [`SlotsView::modules`]).
+    modules: &'a HashSet<String>,
 }
 
 /// The items a slot holding `c` of `item` can take more of, by the item's stack size (0 when it is not known).
@@ -917,6 +921,8 @@ fn refused(f: &Facts, held: &str) -> bool {
     let at_machine = match f.accept {
         Some(Accept::Nothing) => true,
         Some(Accept::Only(name)) => name != held,
+        // A module slot takes modules and nothing else, filled or empty.
+        Some(Accept::Module) => !f.modules.contains(held),
         _ => false,
     };
     at_machine || (f.from_product && f.role != Role::Chest && f.here.is_some_and(|(item, _)| item != held))
@@ -1070,6 +1076,7 @@ pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view
     let from_product = stack.is_some_and(|s| accept_of(s.role, s.slot) == Some(&Accept::Nothing));
     let f = Facts {
         accept: accept_of(role, slot),
+        modules: view.modules,
         from_product,
         role,
         slot,
@@ -1113,7 +1120,8 @@ pub fn touches(command: &Command) -> (bool, bool) {
 /// before the next `gui`). A module swap (`wanting`) waits for the list too, to show the item it puts in.
 pub fn waits_on_chest(judged: &Command, machine: bool, wanting: bool) -> bool {
     let (_, with_chest) = touches(judged);
-    let put = machine && matches!(judged, Command::Move { to: Role::Chest, .. });
+    // A put is a move into the machine from the character's side (not from the machine's own list).
+    let put = machine && matches!(judged, Command::Move { from, to: Role::Chest, .. } if *from != Role::Chest);
     with_chest && (!put || wanting)
 }
 
@@ -1339,8 +1347,16 @@ mod tests {
     ) -> Option<(String, HandAfter)> {
         let filters = [(3, "stone".to_string())];
         let sizes = sizes();
-        let view =
-            SlotsView { main, trash, filters: &filters, stack_sizes: &sizes, chest: &[], unit: None, accepts: None };
+        let view = SlotsView {
+            main,
+            trash,
+            filters: &filters,
+            stack_sizes: &sizes,
+            chest: &[],
+            unit: None,
+            accepts: None,
+            modules: &HashSet::new(),
+        };
         click(button, with, hand, at, &view).map(|c| (c.send.map_or(String::new(), |s| format!("{s:?}")), c.after))
     }
 
@@ -1362,8 +1378,16 @@ mod tests {
         chest: &[Slot],
     ) -> Option<(String, HandAfter)> {
         let sizes = sizes();
-        let view =
-            SlotsView { main, trash: &[], filters: &[], stack_sizes: &sizes, chest, unit: Some(7), accepts: None };
+        let view = SlotsView {
+            main,
+            trash: &[],
+            filters: &[],
+            stack_sizes: &sizes,
+            chest,
+            unit: Some(7),
+            accepts: None,
+            modules: &HashSet::new(),
+        };
         click(button, with, hand, at, &view).map(|c| (c.send.map_or(String::new(), |s| format!("{s:?}")), c.after))
     }
 
@@ -1459,6 +1483,7 @@ mod tests {
             chest: &chest_before,
             unit: Some(7),
             accepts: None,
+            modules: &HashSet::new(),
         };
         // The click swaps the whole chest stack with main slot 1: the hand is to hold the iron, from the chest's slot 1.
         let click = click(Button::Left, Modifiers::None, &hand, (Role::Main, 1), &view).unwrap();
@@ -1746,6 +1771,11 @@ mod tests {
         );
     }
 
+    /// The module items the tests' machines take.
+    fn module_names() -> HashSet<String> {
+        ["speed-module", "productivity-module"].into_iter().map(String::from).collect()
+    }
+
     /// A click on a machine's joined slot `at` (a `Chest` place), with the machine's `accepts` and its list.
     fn machine_run(
         button: Button,
@@ -1765,6 +1795,7 @@ mod tests {
             chest,
             unit: Some(7),
             accepts: Some(accepts),
+            modules: &module_names(),
         };
         click(button, with, hand, at, &view)
     }
@@ -1812,6 +1843,55 @@ mod tests {
         assert!(waits_on_chest(&put, true, true), "a swap's put waits for the item in the list");
         let take = Command::Move { from: Role::Chest, fi: 2, to: Role::Main, ti: 1, n: 0, unit: Some(7) };
         assert!(waits_on_chest(&take, true, false), "a take from a machine waits for its list");
+    }
+
+    #[test]
+    fn a_module_slot_takes_only_modules_filled_or_empty() {
+        let main = [item("iron-plate", 5), None];
+        let chest = [None, item("speed-module", 1)];
+        let accepts = [Accept::Module, Accept::Module];
+        let plate =
+            Hand { item: Some("iron-plate".into()), stack: Some(HandStack::new(Role::Main, 1, 5)), ..Hand::default() };
+        for button in [Button::Left, Button::Right] {
+            assert!(machine_run(button, Modifiers::None, &plate, (Role::Chest, 1), &main, &chest, &accepts).is_none());
+            assert!(machine_run(button, Modifiers::None, &plate, (Role::Chest, 2), &main, &chest, &accepts).is_none());
+        }
+        // A module of the set goes in as before.
+        let module = Hand {
+            item: Some("speed-module".into()),
+            stack: Some(HandStack::new(Role::Main, 1, 1)),
+            ..Hand::default()
+        };
+        assert!(
+            machine_run(
+                Button::Left,
+                Modifiers::None,
+                &module,
+                (Role::Chest, 1),
+                &[item("speed-module", 1)],
+                &[None],
+                &accepts
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_module_moved_from_one_machine_slot_to_another_waits_for_the_machine_list() {
+        let chest = [item("speed-module", 1), item("productivity-module", 1)];
+        let accepts = [Accept::Module, Accept::Module];
+        let held = Hand {
+            item: Some("speed-module".into()),
+            stack: Some(HandStack::new(Role::Chest, 1, 1)),
+            ..Hand::default()
+        };
+        let click = machine_run(Button::Left, Modifiers::None, &held, (Role::Chest, 2), &[None], &chest, &accepts)
+            .expect("a module goes over the other one");
+        assert_eq!(
+            click.send,
+            Some(Command::Move { from: Role::Chest, fi: 1, to: Role::Chest, ti: 2, n: 0, unit: Some(7) })
+        );
+        assert!(waits_on_chest(click.send.as_ref().unwrap(), true, false), "it waits for the machine's list");
     }
 
     #[test]

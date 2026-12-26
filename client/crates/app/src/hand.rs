@@ -1150,10 +1150,21 @@ mod tests {
             Hand { item: Some("copper".into()), stack: Some(HandStack::new(Role::Chest, 2, 1)), ..Hand::default() };
         let mut hand = Hand::default();
         let mut pending = Some(Pending::new(after, t0, false, Some(before.to_vec())).naming(Some(2)));
-        let slots = |chest| Slots { main: &main, trash: &[], chest, machine: false };
-        answered(&mut hand, &mut pending, &slots(&other_changed), Answer::Chest(&other_changed), t0);
+        answered(
+            &mut hand,
+            &mut pending,
+            &Slots { main: &main, trash: &[], chest: &other_changed, machine: true },
+            Answer::Chest(&other_changed),
+            t0,
+        );
         assert!(pending.is_some(), "another slot changed: the move is not answered");
-        answered(&mut hand, &mut pending, &slots(&named_changed), Answer::Chest(&named_changed), t0);
+        answered(
+            &mut hand,
+            &mut pending,
+            &Slots { main: &main, trash: &[], chest: &named_changed, machine: true },
+            Answer::Chest(&named_changed),
+            t0,
+        );
         assert!(pending.is_none(), "the named slot changed: answered");
         assert_eq!(hand.item.as_deref(), Some("copper"));
     }
@@ -1457,6 +1468,92 @@ mod tests {
         answered(&mut hand, &mut pending, &slots, Answer::Slots, at(20));
         assert!(pending.is_none(), "the list, then the slots, end it");
         assert_eq!(hand.stack.map(|s| s.n), Some(2));
+    }
+
+    /// A machine-to-machine move's wait: a `gui` that still shows the list before the move (stale) leaves the hand as it
+    /// was, and the wait ends only when the list changes at the named slot.
+    #[test]
+    fn a_stale_list_does_not_settle_a_machine_to_machine_move() {
+        let t0 = Instant::now();
+        let before = [slot("speed-module", 1), slot("productivity-module", 1)];
+        let after = Hand {
+            item: Some("productivity-module".into()),
+            stack: Some(HandStack::new(Role::Chest, 2, 1)),
+            ..Hand::default()
+        };
+        let mut hand = Hand {
+            item: Some("speed-module".into()),
+            stack: Some(HandStack::new(Role::Chest, 1, 1)),
+            ..Hand::default()
+        };
+        let mut pending = Some(Pending::new(after, t0, false, Some(before.to_vec())).naming(Some(2)));
+        let stale = Slots { main: &[], trash: &[], chest: &before, machine: true };
+        answered(&mut hand, &mut pending, &stale, Answer::Chest(&before), t0);
+        assert!(pending.is_some(), "the stale list does not end the wait");
+        assert_eq!(hand.item.as_deref(), Some("speed-module"), "and the hand keeps its module");
+        let moved = [None, slot("speed-module", 1)];
+        let changed = Slots { main: &[], trash: &[], chest: &moved, machine: true };
+        answered(&mut hand, &mut pending, &changed, Answer::Chest(&moved), t0);
+        assert!(pending.is_none(), "the list changed at the named slot: the wait ends");
+    }
+
+    /// A module swap's messages in the order slots(1), gui(1), slots(2), gui(2): the first `slots` does not settle the
+    /// hand, and the module is counted once.
+    #[test]
+    fn a_swap_in_four_messages_settles_once_with_the_last_gui() {
+        let t0 = Instant::now();
+        let after = Hand {
+            item: Some("speed-module".into()),
+            stack: Some(HandStack::new(Role::Main, 1, 2)),
+            ..Hand::default()
+        };
+        let before = [slot("productivity-module", 1), None];
+        let mut pending = Some(
+            Pending::new(after, t0, true, Some(before.to_vec())).naming(Some(1)).wanting(Some("speed-module".into())),
+        );
+        let mut hand = Hand {
+            item: Some("speed-module".into()),
+            stack: Some(HandStack::new(Role::Main, 1, 3)),
+            ..Hand::default()
+        };
+        let main = [slot("speed-module", 2)];
+        let intermediate = [None, None];
+        let done = [slot("speed-module", 1), None];
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        answered(
+            &mut hand,
+            &mut pending,
+            &Slots { main: &main, trash: &[], chest: &intermediate, machine: true },
+            Answer::Slots,
+            at(1),
+        );
+        assert!(pending.is_some(), "the first slots alone settles nothing");
+        assert_eq!(hand.stack.map(|s| s.n), Some(3), "and the hand keeps its count");
+        answered(
+            &mut hand,
+            &mut pending,
+            &Slots { main: &main, trash: &[], chest: &intermediate, machine: true },
+            Answer::Chest(&intermediate),
+            at(2),
+        );
+        assert!(pending.is_some(), "a list without the item does not end it");
+        answered(
+            &mut hand,
+            &mut pending,
+            &Slots { main: &main, trash: &[], chest: &done, machine: true },
+            Answer::Slots,
+            at(3),
+        );
+        assert!(pending.is_some(), "the second slots comes before the list with the item");
+        answered(
+            &mut hand,
+            &mut pending,
+            &Slots { main: &main, trash: &[], chest: &done, machine: true },
+            Answer::Chest(&done),
+            at(4),
+        );
+        assert!(pending.is_none(), "the list with the item ends the wait");
+        assert_eq!(hand.stack.map(|s| s.n), Some(2), "the module counted once");
     }
 
     /// Closing with a fuel stack in the hand: the stack goes home from the fuel slot it came from (`from: fuel`), as
