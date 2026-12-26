@@ -25,7 +25,8 @@ One title: the entity's name, style and place as "Character" in the character wi
 | Ctrl + left / right on a filled slot | every stack of that item / the smaller half of each, to the other side |
 | Ctrl + left / right on an empty slot | everything / the smaller half of every stack, to the other side (what fits; the limit holds) |
 | middle on a chest slot | nothing |
-| left with F on an empty slot over the limit | the stack goes there |
+| any plain left or right click on a slot over the limit | as on any other slot: put, put one, merge, swap, take (measured with the limit at 3) |
+| Shift + left to a chest whose slots below the limit are full | nothing: only transfers and machines stop at the limit |
 
 A chest isn't sorted: a stack stays where it was put. E closes the window (not opening the character's), and a stack taken from the chest stays in the hand. Escape closes it too.
 
@@ -77,7 +78,7 @@ Tests: every measured place for 90 + 32 and 90 + 48 slots, 80 + 32 is 368 high, 
 ## CH4: script and cases
 
 1. Script steps `{"chest": N}` (the mouse over chest slot N) and `{"limit": true}` (over the limit button), as `{"inventory": N}`: an error in the log when no chest window is open. `{"inventory": N}` works in both windows. Opening is `{"mouse": ..}` and `{"click": "left"}`.
-2. State request and reply (`control.lua`, `auto.py`): as with `floors`, the request gets `chest: [dx, dy]`, sent when `expect` names `chest_slots` or `chest_bar`; the reply has `chest_slots` in the shape of `slots`, and `chest_bar` = `get_bar() - 1`. A case's `place` entry pre-fills its chest with `insert`.
+2. State request and reply (`control.lua`, `auto.py`): as with `floors`, the request gets `chest: [dx, dy]`, sent when `expect` names `chest_slots` or `chest_bar`; the reply has `chest_slots` in the shape of `slots`, and `chest_bar` = `get_bar() - 1`. A case's `place` entry pre-fills its chest with `insert` (`[[NAME, COUNT], ...]`, there already).
 3. Cases (chest pre-filled, character at the known ground): open and take a stack; half and one by one; Shift + left both ways; Ctrl + left on an empty chest slot takes all; Ctrl + left on an empty main slot gives all up to the limit; set the limit, then remove it; E with a stack in the hand keeps it and it can be built from; walking out of reach closes the window; a click with a belt in the hand opens nothing.
    Items in chest and character together never change (but for the one built).
 
