@@ -829,8 +829,6 @@ pub struct SlotsView<'a> {
     /// transfer of a chest window names the unit.
     pub chest: &'a [Slot],
     pub unit: Option<u64>,
-    /// The chest's limit (its bar): the chest's slots after it are over the limit. None: no limit.
-    pub bar: Option<u32>,
 }
 
 /// What the hand is after a click.
@@ -866,8 +864,6 @@ struct Facts<'a> {
     sizes: &'a HashMap<String, u32>,
     /// The unit of the open chest, named by every move and transfer (None: no chest is open).
     unit: Option<u64>,
-    /// Whether the slot is a chest's slot over its limit: a click may only put the hand's stack into an empty one.
-    over: bool,
 }
 
 /// The items a slot holding `c` of `item` can take more of, by the item's stack size (0 when it is not known).
@@ -917,10 +913,8 @@ fn left(f: &Facts) -> Option<Click> {
     let whole = s.n >= f.in_slot;
     match f.here {
         None if blocked(f, held) => None,
-        // An empty slot gets the stack; the whole stack goes as 0. Over a chest's limit too: the stack goes there.
+        // An empty slot gets the stack; the whole stack goes as 0.
         None => sends(move_to(s, f, if whole { 0 } else { s.n }), HandAfter::Empty),
-        // Over a chest's limit nothing merges into or swaps with a slot's stack (taking one is still a take).
-        Some((item, _)) if f.over && (item == held || whole) => None,
         // The same item merges as much as fits; what doesn't stays in the hand.
         Some((item, c)) if item == held => {
             let room = room(f.sizes, held, c);
@@ -959,9 +953,9 @@ fn right(f: &Facts) -> Option<Click> {
         return only(rest(s, held, s.n.saturating_sub(1)));
     }
     match f.here {
-        None if blocked(f, held) || f.over => None,
+        None if blocked(f, held) => None,
         None => sends(move_to(s, f, 1), rest(s, held, s.n.saturating_sub(1))),
-        Some((item, c)) if item == held && !blocked(f, held) && !f.over && room(f.sizes, held, c) > 0 => {
+        Some((item, c)) if item == held && !blocked(f, held) && room(f.sizes, held, c) > 0 => {
             sends(move_to(s, f, 1), rest(s, held, s.n.saturating_sub(1)))
         }
         _ => None,
@@ -1036,7 +1030,6 @@ pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view
         in_slot,
         sizes: view.stack_sizes,
         unit: view.unit,
-        over: role == Role::Chest && view.bar.is_some_and(|bar| slot > bar),
     };
     match with {
         Modifiers::None => match button {
@@ -1273,7 +1266,7 @@ mod tests {
     ) -> Option<(String, HandAfter)> {
         let filters = [(3, "stone".to_string())];
         let sizes = sizes();
-        let view = SlotsView { main, trash, filters: &filters, stack_sizes: &sizes, chest: &[], unit: None, bar: None };
+        let view = SlotsView { main, trash, filters: &filters, stack_sizes: &sizes, chest: &[], unit: None };
         click(button, with, hand, at, &view).map(|c| (c.send.map_or(String::new(), |s| format!("{s:?}")), c.after))
     }
 
@@ -1293,10 +1286,9 @@ mod tests {
         at: (Role, u32),
         main: &[Slot],
         chest: &[Slot],
-        bar: Option<u32>,
     ) -> Option<(String, HandAfter)> {
         let sizes = sizes();
-        let view = SlotsView { main, trash: &[], filters: &[], stack_sizes: &sizes, chest, unit: Some(7), bar };
+        let view = SlotsView { main, trash: &[], filters: &[], stack_sizes: &sizes, chest, unit: Some(7) };
         click(button, with, hand, at, &view).map(|c| (c.send.map_or(String::new(), |s| format!("{s:?}")), c.after))
     }
 
@@ -1306,12 +1298,12 @@ mod tests {
         let chest = [item("iron-plate", 50), None];
         let empty = Hand::default();
         // Shift + left on a main slot sends the stack to the chest, as a transfer that names the chest.
-        let shift = chest_run(Button::Left, Modifiers::Shift, &empty, (Role::Main, 1), &main, &chest, None);
+        let shift = chest_run(Button::Left, Modifiers::Shift, &empty, (Role::Main, 1), &main, &chest);
         assert_eq!(shift, Some(("Transfer { from: Main, fi: 1, kind: Stack, unit: Some(7) }".into(), HandAfter::Same)));
         // Ctrl + left on an empty chest slot takes everything out of the chest, and a right press the smaller halves.
-        let ctrl = chest_run(Button::Left, Modifiers::Ctrl, &empty, (Role::Chest, 2), &main, &chest, None);
+        let ctrl = chest_run(Button::Left, Modifiers::Ctrl, &empty, (Role::Chest, 2), &main, &chest);
         assert_eq!(ctrl, Some(("Transfer { from: Chest, fi: 2, kind: All, unit: Some(7) }".into(), HandAfter::Same)));
-        let ctrl_right = chest_run(Button::Right, Modifiers::Ctrl, &empty, (Role::Main, 2), &main, &chest, None);
+        let ctrl_right = chest_run(Button::Right, Modifiers::Ctrl, &empty, (Role::Main, 2), &main, &chest);
         assert_eq!(
             ctrl_right,
             Some(("Transfer { from: Main, fi: 2, kind: AllHalf, unit: Some(7) }".into(), HandAfter::Same))
@@ -1330,47 +1322,96 @@ mod tests {
             ..Hand::default()
         };
         // The whole stack from the chest to the empty main slot 1 is a move of 0; the hand is then empty.
-        let (send, after) =
-            chest_run(Button::Left, Modifiers::None, &hand, (Role::Main, 1), &main, &chest, None).unwrap();
+        let (send, after) = chest_run(Button::Left, Modifiers::None, &hand, (Role::Main, 1), &main, &chest).unwrap();
         assert_eq!(send, "Move { from: Chest, fi: 1, to: Main, ti: 1, n: 0, unit: Some(7) }");
         assert_eq!(after, HandAfter::Empty);
         // A part of it (20 of the 50) moves as 20, which is all the hand holds: the hand is then empty.
         let part = Hand { stack: Some(HandStack::new(Role::Chest, 1, 20)), ..hand.clone() };
-        let (send, after) =
-            chest_run(Button::Left, Modifiers::None, &part, (Role::Main, 1), &main, &chest, None).unwrap();
+        let (send, after) = chest_run(Button::Left, Modifiers::None, &part, (Role::Main, 1), &main, &chest).unwrap();
         assert_eq!(send, "Move { from: Chest, fi: 1, to: Main, ti: 1, n: 20, unit: Some(7) }");
         assert_eq!(after, HandAfter::Empty);
     }
 
     #[test]
-    fn over_the_chest_limit_only_an_empty_slot_takes_the_hands_stack_with_a_left_press() {
+    fn over_the_chest_limit_a_click_puts_takes_merges_and_swaps_as_elsewhere() {
+        // The limit only stops transfers and machines (the bridge's part): a plain click does all it does elsewhere.
         let main = [item("iron-plate", 30), None];
-        let chest = [None, None, item("iron-plate", 9)];
+        let chest = [None, None, item("iron-plate", 9), item("copper-plate", 4)];
         let hand = hand_from("iron-plate", 1, 30);
-        // Slot 3 is over a limit of 2: a left press on the empty one 3 is refused, the stack goes to the empty slot 3
-        // only with a left press; the filled one takes no merge and no swap.
-        let empty_over = chest_run(Button::Left, Modifiers::None, &hand, (Role::Chest, 2), &main, &chest, Some(1));
+        let put = chest_run(Button::Left, Modifiers::None, &hand, (Role::Chest, 2), &main, &chest);
         assert_eq!(
-            empty_over.map(|(send, _)| send).as_deref(),
+            put.map(|(send, _)| send).as_deref(),
             Some("Move { from: Main, fi: 1, to: Chest, ti: 2, n: 0, unit: Some(7) }")
         );
-        let filled_over = chest_run(Button::Left, Modifiers::None, &hand, (Role::Chest, 3), &main, &chest, Some(1));
-        assert_eq!(filled_over, None, "a merge over the limit is refused");
-        let right_over = chest_run(Button::Right, Modifiers::None, &hand, (Role::Chest, 2), &main, &chest, Some(1));
-        assert_eq!(right_over, None, "a right press puts nothing over the limit");
-        // Within the limit, the same placement is the table's.
-        let within = chest_run(Button::Right, Modifiers::None, &hand, (Role::Chest, 1), &main, &chest, Some(1));
+        let merge = chest_run(Button::Right, Modifiers::None, &hand, (Role::Chest, 3), &main, &chest);
         assert_eq!(
-            within.map(|(send, _)| send).as_deref(),
-            Some("Move { from: Main, fi: 1, to: Chest, ti: 1, n: 1, unit: Some(7) }")
+            merge.map(|(send, _)| send).as_deref(),
+            Some("Move { from: Main, fi: 1, to: Chest, ti: 3, n: 1, unit: Some(7) }")
         );
-        // Taking from an over-limit slot is still a take.
-        let take = chest_run(Button::Left, Modifiers::None, &Hand::default(), (Role::Chest, 3), &main, &chest, Some(1));
+        let swap = chest_run(Button::Left, Modifiers::None, &hand, (Role::Chest, 4), &main, &chest);
+        assert_eq!(
+            swap.map(|(send, _)| send).as_deref(),
+            Some("Move { from: Main, fi: 1, to: Chest, ti: 4, n: 0, unit: Some(7) }")
+        );
+        let take = chest_run(Button::Left, Modifiers::None, &Hand::default(), (Role::Chest, 3), &main, &chest);
         assert_eq!(take, Some((String::new(), holds_chest("iron-plate", 3, 9))));
     }
 
     fn holds_chest(item: &str, slot: u32, n: u32) -> HandAfter {
         HandAfter::Holds { item: item.into(), stack: HandStack::new(Role::Chest, slot, n) }
+    }
+
+    #[test]
+    fn a_chest_stack_swapped_with_a_main_slot_lands_when_both_answers_have_come_in_either_order() {
+        use crate::hand::{Answer, Pending, Slots, answered};
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let main_before = [item("iron-plate", 30), None];
+        let chest_before = [item("copper-plate", 4), None];
+        let main_after = [item("copper-plate", 4), None];
+        let chest_after = [item("iron-plate", 30), None];
+        let hand = Hand {
+            item: Some("copper-plate".into()),
+            stack: Some(HandStack::new(Role::Chest, 1, 4)),
+            ..Hand::default()
+        };
+        let sizes = sizes();
+        let view = SlotsView {
+            main: &main_before,
+            trash: &[],
+            filters: &[],
+            stack_sizes: &sizes,
+            chest: &chest_before,
+            unit: Some(7),
+        };
+        // The click swaps the whole chest stack with main slot 1: the hand is to hold the iron, from the chest's slot 1.
+        let click = click(Button::Left, Modifiers::None, &hand, (Role::Main, 1), &view).unwrap();
+        let command = click.send.clone().unwrap();
+        let mut after = hand.clone();
+        apply(&mut after, &click.after);
+        assert_eq!(touches(&command), (true, true));
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let landed = |hand: &Hand| {
+            assert_eq!(hand.item.as_deref(), Some("iron-plate"));
+            assert_eq!(hand.stack.map(|s| (s.role, s.slot, s.n)), Some((Role::Chest, 1, 30)));
+        };
+        // The slots first, then the chest's list.
+        let mut hand_now = hand.clone();
+        let mut pending = Some(Pending::new(after.clone(), t0, true, Some(chest_before.to_vec())));
+        let slots = |chest| Slots { main: &main_after, trash: &[], chest };
+        answered(&mut hand_now, &mut pending, &slots(&chest_before), Answer::Slots, at(100));
+        assert!(pending.is_some() && hand_now.item.as_deref() == Some("copper-plate"), "the chest hasn't answered");
+        answered(&mut hand_now, &mut pending, &slots(&chest_after), Answer::Chest(&chest_after), at(200));
+        assert!(pending.is_none());
+        landed(&hand_now);
+        // The chest's list first, then the slots.
+        let mut hand_now = hand.clone();
+        let mut pending = Some(Pending::new(after, t0, true, Some(chest_before.to_vec())));
+        answered(&mut hand_now, &mut pending, &slots(&chest_after), Answer::Chest(&chest_after), at(100));
+        assert!(pending.is_some() && hand_now.item.as_deref() == Some("copper-plate"), "the slots haven't answered");
+        answered(&mut hand_now, &mut pending, &slots(&chest_after), Answer::Slots, at(200));
+        assert!(pending.is_none());
+        landed(&hand_now);
     }
 
     #[test]

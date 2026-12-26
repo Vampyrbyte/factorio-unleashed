@@ -2185,7 +2185,6 @@ impl App {
                 stack_sizes: &gui.stack_sizes,
                 chest: chest_list,
                 unit: chest.map(|screen| screen.unit),
-                bar: chest.and_then(|screen| screen.bar),
             };
             inventory::click(button, with, &game.hand, at, &view)
         };
