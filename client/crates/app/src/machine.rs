@@ -4,6 +4,7 @@
 //! row is at 196, below the preview).
 
 use unleashed_protocol::{GuiState, Part, Role};
+use unleashed_world::Parts;
 
 /// The first row's top, below the preview.
 pub const TOP: f64 = 196.0;
@@ -223,6 +224,42 @@ pub fn fluid_rate(hundredths: u32) -> String {
     let text = format!("{:.1}", f64::from(hundredths) / 100.0);
     let text = text.strip_suffix(".0").map_or(text.clone(), str::to_string);
     format!("{text}/s")
+}
+
+/// What a machine's joined slot takes from a click (see `inventory::SlotsView::accepts`): anything (the bridge
+/// decides), nothing (a product or a burnt result), only one item (a crafter's ingredient or a lab's pack), or a module
+/// (room for one, whatever the stack size).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Accept {
+    Any,
+    Nothing,
+    Only(String),
+    Module,
+}
+
+impl Machine {
+    /// What each place of the screen's joined list takes, in the order of `parts`. Products and burnt results take
+    /// nothing; a crafter's and a lab's ingredient and pack slots take only what they are for (an item; a fluid's
+    /// place has none); module slots take a module; the rest is left to the bridge.
+    pub fn accepts(&self, parts: &Parts) -> Vec<Accept> {
+        (1..=parts.len())
+            .map(|index| {
+                let Some((role, slot)) = parts.place(index) else { return Accept::Any };
+                match role {
+                    Role::Output | Role::Burnt => Accept::Nothing,
+                    Role::Modules => Accept::Module,
+                    Role::Input if matches!(self.kind, Kind::Crafter | Kind::Lab) => self
+                        .cells
+                        .iter()
+                        .find(|c| c.slot == Some((role, slot)))
+                        .and_then(|c| c.want.as_ref())
+                        .filter(|w| !w.fluid)
+                        .map_or(Accept::Any, |w| Accept::Only(w.name.clone())),
+                    _ => Accept::Any,
+                }
+            })
+            .collect()
+    }
 }
 
 /// The lines of one machine's rows, as they are laid one under the other from [`TOP`].
@@ -731,5 +768,29 @@ mod tests {
         assert_eq!(fluid_rate(990), "9.9/s");
         assert_eq!(fluid_rate(1200), "12/s");
         assert_eq!(fluid_rate(0), "0/s");
+    }
+
+    #[test]
+    fn a_machine_s_places_say_what_they_take() {
+        let gui = GuiState {
+            craft: Some(Craft {
+                ingredients: vec![Part { fluid: false, name: "iron-plate".into(), amount: 1.0 }],
+                products: vec![Part { fluid: false, name: "gear".into(), amount: 1.0 }],
+                seconds: 0.5,
+            }),
+            slots: vec![("input".into(), vec![None]), ("output".into(), vec![None]), ("modules".into(), vec![None])],
+            ..Default::default()
+        };
+        let parts = Parts::of(&gui);
+        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[]);
+        assert_eq!(
+            m.accepts(&parts),
+            vec![Accept::Only("iron-plate".into()), Accept::Nothing, Accept::Module],
+            "an ingredient takes its item, a product nothing, a module one"
+        );
+        // A furnace's input takes anything: the bridge decides.
+        let furnace = GuiState { slots: vec![("input".into(), vec![None])], ..Default::default() };
+        let f = Machine::new(&furnace, Kind::Furnace, 0.0, None, &[]);
+        assert_eq!(f.accepts(&Parts::of(&furnace)), vec![Accept::Any]);
     }
 }

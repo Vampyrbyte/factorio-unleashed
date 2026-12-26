@@ -58,6 +58,8 @@ pub enum Hit {
     Close,
     /// The frame, the panels or the preview.
     Window,
+    /// A machine's change-recipe button (its recipe line's).
+    Recipe,
 }
 
 /// What a press on the limit button, or on a chest slot while aiming, is.
@@ -605,6 +607,8 @@ impl Window {
 pub struct Geometry {
     pub layout: Layout,
     pub rects: Vec<Option<[f64; 4]>>,
+    /// The change-recipe button's rectangle, when the machine's recipe line has one.
+    pub recipe: Option<[f64; 4]>,
 }
 
 impl Geometry {
@@ -637,11 +641,18 @@ impl Geometry {
                 }
             })
             .collect();
-        Self { layout, rects }
+        let recipe = machine
+            .and_then(|m| m.recipe.as_ref())
+            .filter(|line| line.button)
+            .map(|line| layout.right_at(machine::BUTTON_X, line.top, machine::CELL, machine::CELL));
+        Self { layout, rects, recipe }
     }
 
-    /// What the point is over (see [`Layout::hit`]).
+    /// What the point is over (see [`Layout::hit`]), the recipe button first.
     pub fn hit(&self, point: (f64, f64)) -> Option<Hit> {
+        if self.recipe.is_some_and(|rect| inside(rect, point)) {
+            return Some(Hit::Recipe);
+        }
         self.layout.hit(point, &self.rects)
     }
 
@@ -1268,6 +1279,10 @@ mod tests {
         assert_eq!(geometry.hit((input[0] + 2.0, input[1] + 2.0)), Some(Hit::Slot { role: Role::Chest, slot: 1 }));
         assert_eq!(geometry.slot(Role::Chest, 1), Some(input));
         assert_eq!(geometry.slot(Role::Chest, 2), None, "no such place");
+        // A crafter's recipe line has its button, which is the window's own hit.
+        let button = geometry.recipe.expect("the recipe line has its button");
+        assert_eq!(geometry.hit(centre(button)), Some(Hit::Recipe));
+        assert_eq!(button[0], panel[0] + 372.0 * geometry.layout.scale(), "the button at x 372 of the right panel");
         let plain = Geometry::new((1856, 1016), 1.0, 90, 96.0, None, &Parts::default(), 0, false);
         assert!(plain.rects.is_empty());
     }

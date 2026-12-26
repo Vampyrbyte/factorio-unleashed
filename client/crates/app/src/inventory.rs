@@ -12,6 +12,7 @@ use unleashed_render::{Renderer, UiQuad};
 
 use crate::crafting::{self, Page, Search};
 use crate::hand::{Hand, HandStack, Slot, count};
+use crate::machine::Accept;
 use crate::quickbar::Button;
 use crate::ui::{Align, BLACK, ICON, TextAt, Ui, WHITE};
 
@@ -829,6 +830,8 @@ pub struct SlotsView<'a> {
     /// transfer of a chest window names the unit.
     pub chest: &'a [Slot],
     pub unit: Option<u64>,
+    /// What each of the open machine's joined slots takes (one per slot, see [`Accept`]); None for a chest.
+    pub accepts: Option<&'a [Accept]>,
 }
 
 /// What the hand is after a click.
@@ -847,6 +850,9 @@ pub enum HandAfter {
 pub struct Click {
     pub send: Option<Command>,
     pub after: HandAfter,
+    /// A second command, sent right after `send` (a machine's module swap: the slot's module goes out, then one
+    /// comes in).
+    pub then: Option<Command>,
 }
 
 /// What a click reads: the slot clicked, what it holds and filters to, the hand's item and stack, and how many items
@@ -864,6 +870,10 @@ struct Facts<'a> {
     sizes: &'a HashMap<String, u32>,
     /// The unit of the open chest, named by every move and transfer (None: no chest is open).
     unit: Option<u64>,
+    /// What the clicked slot takes (None for a character's slot or a chest's).
+    accept: Option<&'a Accept>,
+    /// Whether the hand's stack comes from a product or burnt-result slot of a machine.
+    from_product: bool,
 }
 
 /// The items a slot holding `c` of `item` can take more of, by the item's stack size (0 when it is not known).
@@ -892,12 +902,24 @@ fn move_to(s: HandStack, f: &Facts, n: u32) -> Command {
 
 /// A click that sends nothing.
 fn only(after: HandAfter) -> Option<Click> {
-    Some(Click { send: None, after })
+    Some(Click { send: None, after, then: None })
 }
 
 /// A click that sends `command`.
 fn sends(command: Command, after: HandAfter) -> Option<Click> {
-    Some(Click { send: Some(command), after })
+    Some(Click { send: Some(command), after, then: None })
+}
+
+/// Whether the slot clicked refuses the `held` item, as the machine's table has it: a product or burnt result takes
+/// nothing, an ingredient or pack takes only what it is for, and a product's stack goes nowhere on a character's slot
+/// that holds another item.
+fn refused(f: &Facts, held: &str) -> bool {
+    let at_machine = match f.accept {
+        Some(Accept::Nothing) => true,
+        Some(Accept::Only(name)) => name != held,
+        _ => false,
+    };
+    at_machine || (f.from_product && f.role != Role::Chest && f.here.is_some_and(|(item, _)| item != held))
 }
 
 /// A left click, as the table has it.
@@ -909,6 +931,25 @@ fn left(f: &Facts) -> Option<Click> {
     };
     if f.own {
         return only(HandAfter::Empty);
+    }
+    if refused(f, held) {
+        return None;
+    }
+    // A module slot takes one module, whatever the stack size: an empty one gets one, and a full one (of the same
+    // item) none.
+    if f.accept == Some(&Accept::Module) {
+        match f.here {
+            None => return sends(move_to(s, f, 1), rest(s, held, s.n.saturating_sub(1))),
+            Some((item, _)) if item == held => return None,
+            Some(_) if s.n > 1 => {
+                // Another module is in the slot: it goes to the character, then one of the hand's comes in (two commands).
+                let out = Command::Transfer { from: f.role, fi: f.slot, kind: TransferKind::Stack, unit: f.unit };
+                let one = move_to(s, f, 1);
+                let after = rest(s, held, s.n - 1);
+                return Some(Click { send: Some(out), after, then: Some(one) });
+            }
+            Some(_) => {}
+        }
     }
     let whole = s.n >= f.in_slot;
     match f.here {
@@ -951,6 +992,9 @@ fn right(f: &Facts) -> Option<Click> {
     };
     if f.own {
         return only(rest(s, held, s.n.saturating_sub(1)));
+    }
+    if refused(f, held) || (f.accept == Some(&Accept::Module) && f.here.is_some()) {
+        return None;
     }
     match f.here {
         None if blocked(f, held) => None,
@@ -1017,7 +1061,16 @@ pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view
     let cell = slots(role).get((slot as usize).checked_sub(1)?)?;
     let stack = hand.shown_stack(view.main);
     let in_slot = stack.map_or(0, |s| count_in(slots(s.role), s.slot));
+    let accept_of = |place: Role, n: u32| -> Option<&Accept> {
+        if place != Role::Chest {
+            return None;
+        }
+        view.accepts?.get((n as usize).checked_sub(1)?)
+    };
+    let from_product = stack.is_some_and(|s| accept_of(s.role, s.slot) == Some(&Accept::Nothing));
     let f = Facts {
+        accept: accept_of(role, slot),
+        from_product,
         role,
         slot,
         here: cell.as_ref().map(|(item, n)| (item.as_str(), *n)),
@@ -1277,7 +1330,8 @@ mod tests {
     ) -> Option<(String, HandAfter)> {
         let filters = [(3, "stone".to_string())];
         let sizes = sizes();
-        let view = SlotsView { main, trash, filters: &filters, stack_sizes: &sizes, chest: &[], unit: None };
+        let view =
+            SlotsView { main, trash, filters: &filters, stack_sizes: &sizes, chest: &[], unit: None, accepts: None };
         click(button, with, hand, at, &view).map(|c| (c.send.map_or(String::new(), |s| format!("{s:?}")), c.after))
     }
 
@@ -1299,7 +1353,8 @@ mod tests {
         chest: &[Slot],
     ) -> Option<(String, HandAfter)> {
         let sizes = sizes();
-        let view = SlotsView { main, trash: &[], filters: &[], stack_sizes: &sizes, chest, unit: Some(7) };
+        let view =
+            SlotsView { main, trash: &[], filters: &[], stack_sizes: &sizes, chest, unit: Some(7), accepts: None };
         click(button, with, hand, at, &view).map(|c| (c.send.map_or(String::new(), |s| format!("{s:?}")), c.after))
     }
 
@@ -1394,6 +1449,7 @@ mod tests {
             stack_sizes: &sizes,
             chest: &chest_before,
             unit: Some(7),
+            accepts: None,
         };
         // The click swaps the whole chest stack with main slot 1: the hand is to hold the iron, from the chest's slot 1.
         let click = click(Button::Left, Modifiers::None, &hand, (Role::Main, 1), &view).unwrap();
@@ -1409,7 +1465,7 @@ mod tests {
         // The slots first, then the chest's list.
         let mut hand_now = hand.clone();
         let mut pending = Some(Pending::new(after.clone(), t0, true, Some(chest_before.to_vec())));
-        let slots = |chest| Slots { main: &main_after, trash: &[], chest };
+        let slots = |chest| Slots { main: &main_after, trash: &[], chest, machine: false };
         answered(&mut hand_now, &mut pending, &slots(&chest_before), Answer::Slots, at(100));
         assert!(pending.is_some() && hand_now.item.as_deref() == Some("copper-plate"), "the chest hasn't answered");
         answered(&mut hand_now, &mut pending, &slots(&chest_after), Answer::Chest(&chest_after), at(200));
@@ -1669,15 +1725,152 @@ mod tests {
 
     #[test]
     fn the_log_line_names_the_slot_the_button_and_what_followed() {
-        let click = Click { send: None, after: holds("iron-plate", 2, 30) };
+        let click = Click { send: None, after: holds("iron-plate", 2, 30), then: None };
         assert_eq!(
             click_line((Role::Main, 2), Button::Left, Modifiers::None, &click),
             "inventory: left on main 2, nothing sent, hand: iron-plate (30 of it)"
         );
-        let shift = Click { send: None, after: HandAfter::Same };
+        let shift = Click { send: None, after: HandAfter::Same, then: None };
         assert_eq!(
             click_line((Role::Trash, 1), Button::Left, Modifiers::Shift, &shift),
             "inventory: shift left on trash 1, nothing sent, hand unchanged"
         );
+    }
+
+    /// A click on a machine's joined slot `at` (a `Chest` place), with the machine's `accepts` and its list.
+    fn machine_run(
+        button: Button,
+        with: Modifiers,
+        hand: &Hand,
+        at: (Role, u32),
+        main: &[Slot],
+        chest: &[Slot],
+        accepts: &[Accept],
+    ) -> Option<Click> {
+        let sizes = sizes();
+        let view = SlotsView {
+            main,
+            trash: &[],
+            filters: &[],
+            stack_sizes: &sizes,
+            chest,
+            unit: Some(7),
+            accepts: Some(accepts),
+        };
+        click(button, with, hand, at, &view)
+    }
+
+    /// A hand holding `n` of `name` from machine place `slot` of the chest role.
+    fn hand_from_machine(name: &str, slot: u32, n: u32) -> Hand {
+        Hand { item: Some(name.into()), stack: Some(HandStack::new(Role::Chest, slot, n)), ..Hand::default() }
+    }
+
+    #[test]
+    fn a_machine_takes_a_put_only_where_its_table_lets_it() {
+        let main = [item("iron-plate", 30), item("gear", 5)];
+        let chest = [None, item("iron-gear-wheel", 4), None];
+        let accepts = [Accept::Only("iron-plate".into()), Accept::Nothing, Accept::Module];
+        let empty = Hand::default();
+        let plate =
+            Hand { item: Some("iron-plate".into()), stack: Some(HandStack::new(Role::Main, 1, 30)), ..Hand::default() };
+        // An ingredient takes its item: a whole stack from the character goes in as a move to the chest.
+        let c = machine_run(Button::Left, Modifiers::None, &plate, (Role::Chest, 1), &main, &chest, &accepts).unwrap();
+        assert_eq!(
+            c.send,
+            Some(Command::Move { from: Role::Main, fi: 1, to: Role::Chest, ti: 1, n: 0, unit: Some(7) })
+        );
+        // A product takes nothing: no click on an output slot with a stack in the hand.
+        let gears =
+            Hand { item: Some("gear".into()), stack: Some(HandStack::new(Role::Main, 2, 5)), ..Hand::default() };
+        assert!(
+            machine_run(Button::Left, Modifiers::None, &gears, (Role::Chest, 2), &main, &chest, &accepts).is_none()
+        );
+        // Another item is refused by an ingredient slot, and nothing is sent for it.
+        let gears_in = machine_run(Button::Left, Modifiers::None, &gears, (Role::Chest, 1), &main, &chest, &accepts);
+        assert!(gears_in.is_none(), "an ingredient takes its own item only");
+        // An empty hand takes a product as usual.
+        let taken =
+            machine_run(Button::Left, Modifiers::None, &empty, (Role::Chest, 2), &main, &chest, &accepts).unwrap();
+        assert_eq!(taken.after, holds_chest("iron-gear-wheel", 2, 4));
+        assert_eq!(taken.send, None);
+    }
+
+    #[test]
+    fn a_module_goes_one_at_a_time_into_an_empty_slot_and_never_onto_a_full_one() {
+        let main = [item("speed-module", 3), None];
+        let chest = [None, item("productivity-module", 1)];
+        let accepts = [Accept::Module, Accept::Module];
+        let hand = Hand {
+            item: Some("speed-module".into()),
+            stack: Some(HandStack::new(Role::Main, 1, 3)),
+            ..Hand::default()
+        };
+        let empty =
+            machine_run(Button::Left, Modifiers::None, &hand, (Role::Chest, 1), &main, &chest, &accepts).unwrap();
+        assert_eq!(
+            empty.send,
+            Some(Command::Move { from: Role::Main, fi: 1, to: Role::Chest, ti: 1, n: 1, unit: Some(7) })
+        );
+        assert_eq!(empty.then, None, "one module, one command");
+        let full_same = [item("speed-module", 1), None];
+        let refused = machine_run(Button::Left, Modifiers::None, &hand, (Role::Chest, 1), &main, &full_same, &accepts);
+        assert!(refused.is_none(), "a full module slot of the same item takes no more");
+    }
+
+    #[test]
+    fn a_module_on_another_module_is_two_commands_and_a_single_one_is_a_swap() {
+        let main = [item("speed-module", 3), None];
+        let chest = [item("productivity-module", 1), None];
+        let accepts = [Accept::Module, Accept::Module];
+        let hand = Hand {
+            item: Some("speed-module".into()),
+            stack: Some(HandStack::new(Role::Main, 1, 3)),
+            ..Hand::default()
+        };
+        let swap =
+            machine_run(Button::Left, Modifiers::None, &hand, (Role::Chest, 1), &main, &chest, &accepts).unwrap();
+        assert_eq!(
+            swap.send,
+            Some(Command::Transfer { from: Role::Chest, fi: 1, kind: TransferKind::Stack, unit: Some(7) }),
+            "the module in the slot goes to the character first"
+        );
+        assert_eq!(
+            swap.then,
+            Some(Command::Move { from: Role::Main, fi: 1, to: Role::Chest, ti: 1, n: 1, unit: Some(7) }),
+            "then one of the hand's"
+        );
+        assert_eq!(
+            swap.after,
+            HandAfter::Holds { item: "speed-module".into(), stack: HandStack::new(Role::Main, 1, 2) }
+        );
+        // A single module in the hand over another one: the slot's module goes out, and the hand's comes in whole.
+        let single = Hand {
+            item: Some("speed-module".into()),
+            stack: Some(HandStack::new(Role::Main, 1, 1)),
+            ..Hand::default()
+        };
+        let whole = [item("speed-module", 1), None];
+        let one =
+            machine_run(Button::Left, Modifiers::None, &single, (Role::Chest, 1), &whole, &chest, &accepts).unwrap();
+        assert_eq!(one.then, None, "one command for a single module");
+        assert_eq!(
+            one.send,
+            Some(Command::Move { from: Role::Main, fi: 1, to: Role::Chest, ti: 1, n: 0, unit: Some(7) })
+        );
+        // A right click on a module slot that holds one does nothing.
+        assert!(
+            machine_run(Button::Right, Modifiers::None, &hand, (Role::Chest, 1), &main, &chest, &accepts).is_none()
+        );
+    }
+
+    #[test]
+    fn a_click_on_the_machine_stack_s_own_slot_empties_the_hand() {
+        // A stack from a machine's slot is the window's own on that slot: a click there puts it down.
+        let chest = [item("iron-plate", 10)];
+        let accepts = [Accept::Any];
+        let hand = hand_from_machine("iron-plate", 1, 10);
+        let own = machine_run(Button::Left, Modifiers::None, &hand, (Role::Chest, 1), &[], &chest, &accepts).unwrap();
+        assert_eq!(own.after, HandAfter::Empty);
+        assert_eq!(own.send, None);
     }
 }

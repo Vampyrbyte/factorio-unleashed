@@ -2882,13 +2882,16 @@ fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
 }
 
 /// The slots a hand stack can be in now: the character's main inventory and trash, and the chest of the world's screen
-/// (none when the screen has no chest).
+/// (none when the screen has no chest). A machine's screen gives its joined slots instead (see `Slots::machine`).
 pub fn slots_of(world: &World) -> Slots<'_> {
-    Slots {
-        main: &world.main_slots,
-        trash: &world.trash_slots,
-        chest: world.screen.as_ref().and_then(crate::chest::chest_slots).unwrap_or(&[]),
-    }
+    let machine = world.screen.as_ref().is_some_and(|s| {
+        world.entity_protos.get(&s.proto).is_some_and(|p| crate::machine::Kind::of(&p.kind).is_some())
+    });
+    let chest = match &world.screen {
+        Some(_) if machine => world.screen_slots.as_slice(),
+        screen => screen.as_ref().and_then(crate::chest::chest_slots).unwrap_or(&[]),
+    };
+    Slots { main: &world.main_slots, trash: &world.trash_slots, chest, machine }
 }
 
 /// Whether the entity under `t` is something built, or a corpse with items, as far as its type says: not for

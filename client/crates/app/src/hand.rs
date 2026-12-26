@@ -17,6 +17,8 @@ pub struct Slots<'a> {
     pub main: &'a [Slot],
     pub trash: &'a [Slot],
     pub chest: &'a [Slot],
+    /// Whether `chest` is a machine's joined slots: a stack from one stays on its own slot (see `settle_slots`).
+    pub machine: bool,
 }
 
 impl<'a> Slots<'a> {
@@ -185,7 +187,7 @@ impl Hand {
     /// wherever the hand's stack is set from the inventory as it is: a click's take, and a client's own move (so that
     /// its falls are not counted as use).
     pub fn remember_counts(&mut self, main: &[Slot], trash: &[Slot]) {
-        self.remember_slots(&Slots { main, trash, chest: &[] });
+        self.remember_slots(&Slots { main, trash, chest: &[], machine: false });
     }
 
     /// As `remember_counts`, with the open chest's slots too.
@@ -388,6 +390,9 @@ pub struct Pending {
     /// The chest slot (1-based) the command names, when it is a move: only its change answers the wait. None (a
     /// transfer, which may change any slot): any change of the list does.
     pub chest_slot: Option<u32>,
+    /// The item the named chest slot must hold for the list to answer (a module put of the hand's item). None: any
+    /// change of the named slot answers.
+    pub want_item: Option<String>,
     slots_came: bool,
     chest_came: bool,
 }
@@ -396,12 +401,27 @@ impl Pending {
     /// A wait for `after`, from a command sent at `since`, that needs the slots when `need_slots` and the chest's list
     /// to change when `chest_before` is Some.
     pub fn new(after: Hand, since: Instant, need_slots: bool, chest_before: Option<Vec<Slot>>) -> Self {
-        Self { after, since, need_slots, chest_before, chest_slot: None, slots_came: false, chest_came: false }
+        Self {
+            after,
+            since,
+            need_slots,
+            chest_before,
+            chest_slot: None,
+            want_item: None,
+            slots_came: false,
+            chest_came: false,
+        }
     }
 
     /// The same wait, naming the chest slot `slot` of the command (see `chest_slot`).
     pub fn naming(mut self, slot: Option<u32>) -> Self {
         self.chest_slot = slot;
+        self
+    }
+
+    /// The same wait, where the list answers only once the named slot holds `item` (see `want_item`).
+    pub fn wanting(mut self, item: Option<String>) -> Self {
+        self.want_item = item;
         self
     }
 
@@ -463,7 +483,7 @@ fn first_whole(main: &[Slot], item: &str) -> Option<HandStack> {
 /// empties. The counts seen are taken again afterwards.
 #[cfg(test)]
 fn settle(hand: &mut Hand, main: &[Slot], trash: &[Slot]) {
-    settle_slots(hand, &Slots { main, trash, chest: &[] });
+    settle_slots(hand, &Slots { main, trash, chest: &[], machine: false });
 }
 
 /// The finding rule over `slots` (see `settle`). A chest's stack has no use: machines use a chest's items, not the
@@ -474,6 +494,16 @@ fn settle_slots(hand: &mut Hand, slots: &Slots) {
         hand.stack = None;
         return;
     };
+    if stack.role == Role::Chest && slots.machine {
+        // A machine's slot changes by itself: the stack stays on its own slot with what is there, or the hand empties.
+        let held = count_at(slots.chest, stack.slot, &item);
+        match held {
+            0 => hand.clear(),
+            _ => hand.stack = Some(HandStack { n: stack.n.min(held), ..stack }),
+        }
+        hand.remember_slots(slots);
+        return;
+    }
     let main = slots.main;
     let own = slots.get(stack.role);
     let other = slots.get(other_role(stack.role));
@@ -520,7 +550,7 @@ fn other_role(role: Role) -> Role {
 /// finding rule.
 #[cfg(test)]
 fn slots_arrived(hand: &mut Hand, pending: &mut Option<Pending>, main: &[Slot], trash: &[Slot], now: Instant) {
-    answered(hand, pending, &Slots { main, trash, chest: &[] }, Answer::Slots, now);
+    answered(hand, pending, &Slots { main, trash, chest: &[], machine: false }, Answer::Slots, now);
 }
 
 /// Lets a `slots` or a chest `gui` (`answer`) that came at `now` settle the hand, with the slots as they now are. A
@@ -533,7 +563,13 @@ pub fn answered(hand: &mut Hand, pending: &mut Option<Pending>, slots: &Slots, a
         match answer {
             Answer::Slots => p.slots_came = true,
             Answer::Chest(list) => {
-                if p.chest_before.as_deref().is_some_and(|before| changed(before, list, p.chest_slot)) {
+                let holds = |list: &[Slot]| {
+                    p.want_item.as_deref().is_none_or(|want| {
+                        entry(list, p.chest_slot.unwrap_or(0))
+                            .is_some_and(|s| s.as_ref().is_some_and(|(n, _)| n == want))
+                    })
+                };
+                if p.chest_before.as_deref().is_some_and(|before| changed(before, list, p.chest_slot)) && holds(list) {
                     p.chest_came = true;
                 }
             }
@@ -996,7 +1032,7 @@ mod tests {
         let main = [slot("a", 10)];
         let mut hand =
             Hand { item: Some("a".into()), stack: Some(HandStack::new(Role::Chest, 1, 4)), ..Hand::default() };
-        settle_slots(&mut hand, &Slots { main: &main, trash: &[], chest: &chest });
+        settle_slots(&mut hand, &Slots { main: &main, trash: &[], chest: &chest, machine: false });
         assert_eq!(hand.stack.map(|s| (s.role, s.slot, s.n)), Some((Role::Main, 1, 4)));
     }
 
@@ -1009,7 +1045,7 @@ mod tests {
         let main = [slot("a", 6)];
         let at = |ms| t0 + Duration::from_millis(ms);
         fn window<'a>(main: &'a [Slot], chest: &'a [Slot]) -> Slots<'a> {
-            Slots { main, trash: &[], chest }
+            Slots { main, trash: &[], chest, machine: false }
         }
         // An unchanged chest list (sent before the bridge saw the click) and the slots leave the hand waiting.
         let mut hand = Hand::default();
@@ -1114,7 +1150,7 @@ mod tests {
             Hand { item: Some("copper".into()), stack: Some(HandStack::new(Role::Chest, 2, 1)), ..Hand::default() };
         let mut hand = Hand::default();
         let mut pending = Some(Pending::new(after, t0, false, Some(before.to_vec())).naming(Some(2)));
-        let slots = |chest| Slots { main: &main, trash: &[], chest };
+        let slots = |chest| Slots { main: &main, trash: &[], chest, machine: false };
         answered(&mut hand, &mut pending, &slots(&other_changed), Answer::Chest(&other_changed), t0);
         assert!(pending.is_some(), "another slot changed: the move is not answered");
         answered(&mut hand, &mut pending, &slots(&named_changed), Answer::Chest(&named_changed), t0);
@@ -1317,5 +1353,63 @@ mod tests {
         assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 1, 49)));
         let stack = hand.stack.expect("the stack stays");
         assert_eq!((stack.held, stack.total), (49, 49), "the counts are taken again after the move");
+    }
+
+    #[test]
+    fn a_machine_stack_stays_on_its_own_slot_and_empties_when_that_slot_is_empty() {
+        let main = [slot("iron-plate", 50)];
+        let mut hand = Hand {
+            item: Some("iron-plate".into()),
+            stack: Some(HandStack::new(Role::Chest, 2, 10)),
+            ..Hand::default()
+        };
+        let chest = [slot("iron-plate", 30), slot("iron-plate", 4)];
+        settle_slots(&mut hand, &Slots { main: &main, trash: &[], chest: &chest, machine: true });
+        assert_eq!(
+            hand.stack.map(|s| (s.role, s.slot, s.n)),
+            Some((Role::Chest, 2, 4)),
+            "cut to what the slot holds, and not moved to the slot with more"
+        );
+        // A product that is made while the hand holds some keeps the hand's count.
+        let grown = [slot("iron-plate", 30), slot("iron-plate", 9)];
+        settle_slots(&mut hand, &Slots { main: &main, trash: &[], chest: &grown, machine: true });
+        assert_eq!(hand.stack.map(|s| s.n), Some(4), "more made does not change the hand's count");
+        // The machine used up its items: the hand empties, though the character has the item too.
+        let used = [slot("iron-plate", 30), None];
+        settle_slots(&mut hand, &Slots { main: &main, trash: &[], chest: &used, machine: true });
+        assert_eq!(hand.stack, None, "an empty slot empties the hand");
+        assert_eq!(hand.item, None);
+    }
+
+    #[test]
+    fn a_module_swap_waits_until_the_list_shows_the_item_it_puts_in() {
+        let t0 = Instant::now();
+        let after = Hand {
+            item: Some("speed-module".into()),
+            stack: Some(HandStack::new(Role::Main, 1, 2)),
+            ..Hand::default()
+        };
+        let before = [slot("productivity-module", 1), None];
+        let mut pending = Some(
+            Pending::new(after, t0, false, Some(before.to_vec())).naming(Some(1)).wanting(Some("speed-module".into())),
+        );
+        let mut hand = Hand {
+            item: Some("speed-module".into()),
+            stack: Some(HandStack::new(Role::Main, 1, 3)),
+            ..Hand::default()
+        };
+        // The hand's two modules are still in the character's slot, as the swap has them.
+        let main = [slot("speed-module", 2)];
+        // The slot changed, but not to the item the swap puts in: the wait goes on.
+        let cleared = [None, None];
+        let slots = Slots { main: &main, trash: &[], chest: &cleared, machine: true };
+        answered(&mut hand, &mut pending, &slots, Answer::Chest(&cleared), t0);
+        assert!(pending.is_some(), "a list without the item does not answer");
+        // The item is there: the wait ends and the hand keeps the swap's count.
+        let put = [slot("speed-module", 1), None];
+        let slots = Slots { main: &main, trash: &[], chest: &put, machine: true };
+        answered(&mut hand, &mut pending, &slots, Answer::Chest(&put), t0);
+        assert!(pending.is_none(), "the list shows the item: the wait ends");
+        assert_eq!(hand.stack.map(|s| s.n), Some(2));
     }
 }

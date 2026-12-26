@@ -75,7 +75,7 @@ use game::{Game, pose_velocity, slots_of};
 use hand::{Hand, Slot, count, footprint};
 use input_script::{ClickKey, Script, Step};
 use keybinds::{Control, Input, Keybinds, Mods};
-use machine::{Kind, Machine};
+use machine::{Accept, Kind, Machine};
 use placement::Preview;
 use pole_drag::PoleDrag;
 use stats::{FrameLog, FrameStats};
@@ -1587,9 +1587,20 @@ fn machine_rows(game: &Game, screen: &unleashed_protocol::GuiState, elapsed: f64
 /// the closing.
 fn end_chest(game: &mut Game) {
     game.send(Command::CloseScreen);
+    log_closed(game);
     game.world.screen = None;
     game.world.screen_slots.clear();
-    log::info!("window: chest closed");
+}
+
+/// Logs the chest window's closing, as a machine's or a chest's.
+fn log_closed(game: &Game) {
+    let machine = game
+        .world
+        .screen
+        .as_ref()
+        .and_then(|s| game.world.entity_protos.get(&s.proto))
+        .is_some_and(|p| Kind::of(&p.kind).is_some());
+    log::info!("window: {} closed", if machine { "machine" } else { "chest" });
 }
 
 /// Puts the hand's chest stack into the character's inventory as the chest closes from the client's side, as
@@ -1619,9 +1630,9 @@ fn chest_gone(game: &mut Game) {
         game.hand.clear();
     }
     game.hand_pending = None;
+    log_closed(game);
     game.world.screen = None;
     game.world.screen_slots.clear();
-    log::info!("window: chest closed");
 }
 
 /// Applies the frame's `gui` messages to the chest window's session, and its timeouts: a window opens or closes (the
@@ -1636,7 +1647,9 @@ fn chest_frame(game: &mut Game, session: &mut chest::Session, now: Instant) {
             chest::Event::Opened | chest::Event::Kept => {
                 if event == chest::Event::Opened {
                     let name = game.world.entity_protos.get(&gui.proto).map_or("", |p| p.name.as_str());
-                    log::info!("window: chest {name} open");
+                    let kind = game.world.entity_protos.get(&gui.proto).map(|p| p.kind.as_str());
+                    let what = if kind.and_then(Kind::of).is_some() { "machine" } else { "chest" };
+                    log::info!("window: {what} {name} open");
                 }
                 let list = screen_slots(&gui);
                 hand::answered(
@@ -1942,6 +1955,7 @@ impl App {
         match self.chest_point() {
             Some(chest::Hit::Close) if left => self.close_chest(),
             Some(chest::Hit::Limit) => self.chest_bar(chest::BarTarget::Button, left),
+            Some(chest::Hit::Recipe) if left => self.change_recipe(),
             // While aiming, a plain left or right press on a chest slot sets the limit; Shift and Ctrl clicks are the
             // table's, and leave the aim as it is.
             Some(chest::Hit::Slot { role: Role::Chest, slot }) if self.chest_aiming && aim_key => {
@@ -1964,6 +1978,15 @@ impl App {
     /// Asks the bridge to open the chest under the cursor, when the open-gui control is pressed with no window open,
     /// the cursor on a container, and the hand doing nothing on a click (so the press is the chest's). The window opens
     /// with the screen the bridge sends back (see `chest::Session`). True when the press asked.
+    /// Sends the change-recipe button of the open machine: a stack of the machine's from the hand goes home first (as
+    /// at a closing), then the recipe is cleared. The chooser comes with the next `gui`.
+    fn change_recipe(&mut self) {
+        let Some(unit) = self.chest_session.open_unit() else { return };
+        let Some(game) = self.game.as_mut() else { return };
+        chest_stack_home(game, unit);
+        game.send(Command::SetRecipe { unit, recipe: None });
+    }
+
     fn open_chest(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
         if !pressed || !self.keybinds.pressed(Control::OpenGui, input, mods) {
             return false;
@@ -1977,7 +2000,8 @@ impl App {
         let Some(game) = self.game.as_mut() else { return false };
         let Some(target) = game.building_target().filter(|t| t.unit != 0) else { return false };
         let kind = game.world.entity_protos.get(&target.proto).map(|p| p.kind.as_str());
-        if !matches!(kind, Some("container" | "logistic-container")) || !game.hand_click_is_nothing() {
+        let machine = kind.and_then(Kind::of).is_some();
+        if !(matches!(kind, Some("container" | "logistic-container")) || machine) || !game.hand_click_is_nothing() {
             return false;
         }
         game.send(Command::Open { target });
@@ -2239,6 +2263,11 @@ impl App {
             _ => Vec::new(),
         };
         let chest_parts = chest.map(Parts::of).unwrap_or_default();
+        // A machine's places say what they take; a chest's take anything.
+        let accepts: Option<Vec<Accept>> = match (chest, self.game.as_ref()) {
+            (Some(screen), Some(game)) => machine_rows(game, screen, 0.0).map(|m| m.accepts(&chest_parts)),
+            _ => None,
+        };
         let click = {
             let Some(game) = self.game.as_ref() else { return };
             let Some(gui) = game.gui_db() else { return };
@@ -2249,6 +2278,7 @@ impl App {
                 stack_sizes: &gui.stack_sizes,
                 chest: &chest_list,
                 unit: chest.map(|screen| screen.unit),
+                accepts: accepts.as_deref(),
             };
             inventory::click(button, with, &game.hand, at, &view)
         };
@@ -2264,20 +2294,31 @@ impl App {
         }
         log::info!("{}", inventory::click_line(at, button, with, &click));
         let before = game.hand.clone();
+        let then = click.then;
         match click.send {
             Some(command) => {
                 let mut after = game.hand.clone();
                 inventory::apply(&mut after, &click.after);
                 // The answers the hand waits for: the character's slots when a part of them moves, and the chest's list
                 // when the chest does (as it was when the command went).
-                let (need_slots, with_chest) = inventory::touches(&command);
-                let chest_before = with_chest.then_some(chest_now);
-                let named = inventory::chest_slot_of(&command);
+                // A second command (a module swap) is judged in place of the first, and a put from the character into a
+                // machine waits for the slots only: what was put may be used up before the next `gui`.
+                let judged = then.as_ref().unwrap_or(&command);
+                let (need_slots, with_chest) = inventory::touches(judged);
+                let put_machine = accepts.is_some() && matches!(judged, Command::Move { to: Role::Chest, .. });
+                // A module swap's second command names the item it puts in, which the machine's list must show.
+                let want = then.as_ref().and_then(|_| game.hand.item.clone());
+                let chest_before = (with_chest && (!put_machine || want.is_some())).then_some(chest_now);
+                let named = inventory::chest_slot_of(judged);
                 game.send(chest_parts.wire(command));
+                if let Some(then) = then {
+                    game.send(chest_parts.wire(then));
+                }
                 // What a fast transfer left is out of date once the window moves some of it.
                 game.forget_hand_left();
-                game.hand_pending =
-                    Some(hand::Pending::new(after, Instant::now(), need_slots, chest_before).naming(named));
+                game.hand_pending = Some(
+                    hand::Pending::new(after, Instant::now(), need_slots, chest_before).naming(named).wanting(want),
+                );
             }
             None => {
                 game.hand_pending = None;
