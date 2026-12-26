@@ -13,6 +13,7 @@ mod light_pass;
 mod overlay_pass;
 mod shadow_pass;
 mod sprite_pass;
+mod ui_pass;
 mod water_pass;
 mod world_pass;
 
@@ -27,6 +28,7 @@ pub use sprite_pass::{
     AtlasRegion, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISC, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_PLACED,
     SPRITE_LIGHT, SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance,
 };
+pub use ui_pass::{UiQuad, UiRegion};
 pub use water_pass::{WaterEffect, WaterTile};
 pub use wgpu::PresentMode;
 pub use world_pass::BoxInstance;
@@ -116,6 +118,8 @@ pub struct Renderer {
     ghosts: GhostPass,
     lights: LightPass,
     overlay: overlay_pass::OverlayPass,
+    /// The interface's pictures and their quads (see [`Renderer::set_ui`]).
+    ui: ui_pass::UiPass,
     /// The lighting for the next frames drawn or captured.
     lighting: Lighting,
     /// The game's water shader, once [`Renderer::enable_water`] succeeds.
@@ -275,6 +279,7 @@ impl Renderer {
         let ghosts = GhostPass::new(&device, config.format);
         let lights = LightPass::new(&device, &queue, config.format.remove_srgb_suffix());
         let overlay = overlay_pass::OverlayPass::new(&device, config.format.remove_srgb_suffix());
+        let ui = ui_pass::UiPass::new(&device, config.format.remove_srgb_suffix());
 
         Self {
             world,
@@ -283,6 +288,7 @@ impl Renderer {
             ghosts,
             lights,
             overlay,
+            ui,
             lighting: Lighting::default(),
             water: None,
             water_mask: None,
@@ -307,6 +313,19 @@ impl Renderer {
     /// kept until the next call.
     pub fn set_overlay(&mut self, overlay: Option<&Overlay>) {
         self.overlay.set(&self.device, &self.queue, overlay);
+    }
+
+    /// Adds an interface picture (straight-alpha sRGB RGBA8, `w` by `h`) to the interface atlas, and returns where
+    /// it is: the region its quads draw. Kept for the renderer's life, so it is added once. None for an empty
+    /// picture, one too big for a page (2048 pixels), or when the device has no room for another page.
+    pub fn add_ui_picture(&mut self, w: u32, h: u32, rgba: &[u8]) -> Option<UiRegion> {
+        self.ui.add(&self.device, &self.queue, w, h, rgba)
+    }
+
+    /// Sets the interface's quads, drawn over the lit scene from now on in the order given (later ones over earlier
+    /// ones), and under the overlay. Kept until the next call; an empty list draws nothing.
+    pub fn set_ui(&mut self, quads: &[UiQuad]) {
+        self.ui.set(&self.device, &self.queue, quads);
     }
 
     /// Sets the night colour table: 256 x 16 RGBA8, as in the game's files (the pixel at (x, y) is
@@ -783,6 +802,14 @@ impl Renderer {
             let mut pass = begin(&mut encoder, "lighting", &frame_raw, false, 1);
             self.lights.apply(&self.device, &mut pass);
         }
+        // The interface's quads over the lit scene and under the overlay, in display values.
+        {
+            let frame_raw = frame.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(frame.format().remove_srgb_suffix()),
+                ..Default::default()
+            });
+            self.ui.draw(&self.queue, &mut encoder, &frame_raw, size);
+        }
         // The overlay over the finished frame, after the night's lighting, in display values.
         if self.overlay.is_set() {
             let frame_raw = frame.create_view(&wgpu::TextureViewDescriptor {
@@ -968,7 +995,7 @@ mod tests {
 
     /// The identity table strip, 256 x 16: pixel (x, y) is the colour that input `(x % 16, y, x / 16)`
     /// maps to.
-    fn identity_strip() -> Vec<u8> {
+    pub(crate) fn identity_strip() -> Vec<u8> {
         (0..256 * 16)
             .flat_map(|i| {
                 let (x, y) = (i % 256, i / 256);

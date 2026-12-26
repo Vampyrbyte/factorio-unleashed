@@ -529,6 +529,11 @@ impl Graphics {
         self.db.as_ref()?.entities.get(name)?.mover.clone()
     }
 
+    /// The install the pictures are read from.
+    pub fn install(&self) -> Arc<Install> {
+        self.install.clone()
+    }
+
     pub fn ready(&self) -> bool {
         self.db.is_some()
     }

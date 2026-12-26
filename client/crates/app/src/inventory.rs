@@ -1,0 +1,1248 @@
+//! The character window: the main inventory, the trash slots and the crafting panel as the game shows them, the hand's
+//! stack marked in its slot, and a close button. The layout and the hit test are pure; the drawing goes through `ui`
+//! with the interface's styles, and is made again only when what it shows has changed. The clicks are the window's
+//! input in `main.rs` (the slots' table is `click`, the crafting panel's is `crafting::click`).
+
+use std::collections::HashMap;
+
+use unleashed_assets::Layer;
+use unleashed_assets::gui::GuiDb;
+use unleashed_assets::gui::Look;
+use unleashed_protocol::{Command, Recipe, Role, TransferKind};
+use unleashed_render::{Renderer, UiQuad};
+
+use crate::crafting::{self, Page};
+use crate::hand::{Hand, HandStack, Slot, count};
+use crate::quickbar::Button;
+use crate::ui::{Align, ICON, TextAt, Ui, WHITE};
+
+// The window's measures at interface scale 1 (px), as the game has them.
+
+/// The gap from the window's edge to a panel, and between two panels.
+const EDGE: f64 = 12.0;
+const GAP: f64 = 12.0;
+/// A panel's width, and its height with up to 11 rows of main slots and 3 of trash (each row beyond adds a row).
+const PANEL_W: f64 = 424.0;
+const PANEL_H: f64 = 496.0;
+/// The title line above the panels, and the middle of its text below the window's top.
+const TITLE: f64 = 40.0;
+const TITLE_MIDDLE: f64 = 20.0;
+/// A slot's size, the slots per row, and the panel's inner margin.
+const SLOT: f64 = 40.0;
+const COLUMNS: u32 = 10;
+const INNER: f64 = 12.0;
+/// Where the main slots start in their panel, and the trash label's middle and the trash slots' top, in the panel.
+const MAIN_TOP: f64 = 45.0;
+const TRASH_LABEL: f64 = 347.0;
+const TRASH_TOP: f64 = 365.0;
+/// The rows the panels' height has room for: the main inventory's, and the trash's.
+const MAIN_ROWS: u32 = 11;
+const TRASH_ROWS: u32 = 3;
+/// The close button's size (its middle is the title line's), and the close picture's size in it.
+const CLOSE: f64 = 24.0;
+const CLOSE_PICTURE: f64 = 16.0;
+/// The empty trash slot's picture is drawn at this opacity (measured: faint over the slot).
+const EMPTY_TRASH_ALPHA: f32 = 0.25;
+/// A group tab's icon is 64 pixels square at interface scale 1.
+const TAB_ICON: f64 = 64.0;
+/// The title's colour (255, 230, 192).
+const TITLE_COLOUR: [f32; 4] = [1.0, 230.0 / 255.0, 192.0 / 255.0, 1.0];
+
+/// What the mouse is over in the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    /// A slot of an inventory: its role and its number (1-based).
+    Slot { role: Role, slot: u32 },
+    /// The close button.
+    Close,
+    /// A group tab or a recipe cell of the crafting panel.
+    Crafting(crafting::Hit),
+    /// The window's frame or panels, between or around the slots.
+    Window,
+}
+
+/// Where things sit in the window, at one window size, scale and slot count. Rectangles are (x, y, width, height) in
+/// window pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    scale: f64,
+    x0: f64,
+    y0: f64,
+    /// The window's size at scale 1 (px).
+    w: f64,
+    h: f64,
+    /// The panels: the character's, the trash's when there are trash slots, and the crafting panel last.
+    panels: u32,
+    main: u32,
+    trash: u32,
+    /// A panel's height at scale 1 (px).
+    panel_h: f64,
+}
+
+impl Layout {
+    /// The window for `main_slots` and `trash_slots` in a `window` of pixels at window scale `scale`, above a bar that is
+    /// `bar_height` pixels high at the bottom, with the crafting panel's `tabs` group tabs. It shrinks to fit the window's
+    /// width and the space above the bar, and is centred in that space, its origin rounded down to whole pixels.
+    pub fn new(
+        window: (u32, u32),
+        scale: f64,
+        main_slots: u32,
+        trash_slots: u32,
+        bar_height: f64,
+        tabs: usize,
+    ) -> Self {
+        // The character's panel, the trash's when there are trash slots, and the crafting panel.
+        let panels = if trash_slots > 0 { 3 } else { 2 };
+        let main_extra = main_slots.div_ceil(COLUMNS).saturating_sub(MAIN_ROWS);
+        let trash_extra = if trash_slots > 0 { trash_slots.div_ceil(COLUMNS).saturating_sub(TRASH_ROWS) } else { 0 };
+        let tab_rows = crafting::tab_rows(tabs) as f64;
+        let panel_h = PANEL_H + SLOT * f64::from(main_extra.max(trash_extra)) + crafting::TAB_H * (tab_rows - 1.0);
+        let w = 2.0 * EDGE + f64::from(panels) * PANEL_W + f64::from(panels - 1) * GAP;
+        let h = TITLE + panel_h + EDGE;
+        let (width, height) = (f64::from(window.0), f64::from(window.1));
+        let room = (height - bar_height).max(0.0);
+        let s = scale.min(width / w).min(room / h).max(0.0);
+        Self {
+            scale: s,
+            x0: ((width - w * s) / 2.0).floor(),
+            y0: ((room - h * s) / 2.0).floor(),
+            w,
+            h,
+            panels,
+            main: main_slots,
+            trash: trash_slots,
+            panel_h,
+        }
+    }
+
+    /// The window scale the window is laid out at.
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// The panels in the window: the character's, the trash's when there are trash slots, and the crafting panel.
+    pub fn panels(&self) -> u32 {
+        self.panels
+    }
+
+    /// The window's own rectangle.
+    pub fn window(&self) -> [f64; 4] {
+        self.at(0.0, 0.0, self.w, self.h)
+    }
+
+    /// A point given in interface pixels from the window's top left, in window pixels.
+    fn point(&self, x: f64, y: f64) -> [f64; 2] {
+        [self.x0 + x * self.scale, self.y0 + y * self.scale]
+    }
+
+    /// A rectangle given in interface pixels from the window's top left, in window pixels.
+    fn at(&self, x: f64, y: f64, w: f64, h: f64) -> [f64; 4] {
+        let [px, py] = self.point(x, y);
+        [px, py, w * self.scale, h * self.scale]
+    }
+
+    /// The left edge of panel `panel` (0 for the character's, 1 for the trash's).
+    fn panel_x(panel: u32) -> f64 {
+        EDGE + f64::from(panel) * (PANEL_W + GAP)
+    }
+
+    /// Panel `panel`'s rectangle.
+    pub fn panel(&self, panel: u32) -> [f64; 4] {
+        self.at(Self::panel_x(panel), TITLE, PANEL_W, self.panel_h)
+    }
+
+    /// The character panel's title: its left edge, on the title line's middle.
+    pub fn title(&self) -> [f64; 2] {
+        self.point(Self::panel_x(0), TITLE_MIDDLE)
+    }
+
+    /// The crafting panel's title: its left edge, on the title line's middle.
+    pub fn crafting_title(&self) -> [f64; 2] {
+        self.point(Self::panel_x(self.panels - 1), TITLE_MIDDLE)
+    }
+
+    /// The crafting panel's rectangle (the last panel).
+    pub fn crafting(&self) -> [f64; 4] {
+        self.panel(self.panels - 1)
+    }
+
+    /// The trash label: the trash panel's inner left, on the label's middle.
+    pub fn trash_label(&self) -> [f64; 2] {
+        self.point(Self::panel_x(1) + INNER, TITLE + TRASH_LABEL)
+    }
+
+    /// The close button: its right edge at the last panel's right, its middle on the title line's.
+    pub fn close(&self) -> [f64; 4] {
+        let right = Self::panel_x(self.panels - 1) + PANEL_W;
+        self.at(right - CLOSE, TITLE_MIDDLE - CLOSE / 2.0, CLOSE, CLOSE)
+    }
+
+    /// The rectangle of slot `slot` (1-based) of `role`: ten to a row, from the panel's inner corner.
+    pub fn slot(&self, role: Role, slot: u32) -> [f64; 4] {
+        let index = slot.saturating_sub(1);
+        let (row, col) = (f64::from(index / COLUMNS), f64::from(index % COLUMNS));
+        let (panel, top) = match role {
+            Role::Main => (0, MAIN_TOP),
+            Role::Trash => (1, TRASH_TOP),
+        };
+        self.at(Self::panel_x(panel) + INNER + SLOT * col, TITLE + top + SLOT * row, SLOT, SLOT)
+    }
+
+    /// What the point is over: the close button, a slot, the crafting panel's tabs and cells (`grid`), the window's
+    /// frame (else nothing, outside the window).
+    pub fn hit(&self, point: (f64, f64), grid: &crafting::Grid) -> Option<Hit> {
+        if !inside(self.window(), point) {
+            return None;
+        }
+        if inside(self.close(), point) {
+            return Some(Hit::Close);
+        }
+        for (role, n) in [(Role::Main, self.main), (Role::Trash, self.trash)] {
+            if let Some(slot) = (1..=n).find(|slot| inside(self.slot(role, *slot), point)) {
+                return Some(Hit::Slot { role, slot });
+            }
+        }
+        Some(grid.hit(point).map_or(Hit::Window, Hit::Crafting))
+    }
+}
+
+/// Whether the point is inside the rectangle (x, y, width, height).
+fn inside(r: [f64; 4], p: (f64, f64)) -> bool {
+    p.0 >= r[0] && p.0 < r[0] + r[2] && p.1 >= r[1] && p.1 < r[1] + r[3]
+}
+
+/// What a slot shows: the count left in it once the hand's stack is taken out of it, and whether the stack is all of
+/// what it had, so that the slot is the selected one (orange, with the hand's picture and no item).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub count: u32,
+    pub selected: bool,
+}
+
+/// What the slot `slot` of `role` shows, holding `count` items, with the hand's `stack` taken out of it.
+pub fn shown(stack: Option<HandStack>, role: Role, slot: u32, count: u32) -> Shown {
+    match stack {
+        Some(s) if s.role == role && s.slot == slot && count > 0 => {
+            if s.n >= count {
+                Shown { count: 0, selected: true }
+            } else {
+                Shown { count: count - s.n, selected: false }
+            }
+        }
+        _ => Shown { count, selected: false },
+    }
+}
+
+/// The count the hand's item shows beside the mouse: the hand's stack's, else all the character has of the item.
+pub fn hand_count(hand: &Hand, main: &[Slot]) -> u32 {
+    match (hand.stack, hand.item.as_deref()) {
+        (Some(stack), _) => stack.n,
+        (None, Some(item)) => count(main, item),
+        (None, None) => 0,
+    }
+}
+
+/// The grid of the crafting panel for `layout`, from the pages: the open page's rows, and the first row in view.
+pub fn crafting_grid(layout: &Layout, pages: &[Page], panel: &crafting::Panel) -> crafting::Grid {
+    let rows: Vec<usize> = panel.page(pages).map(|i| pages[i].rows.iter().map(Vec::len).collect()).unwrap_or_default();
+    let scroll = panel.scroll(rows.len());
+    crafting::Grid::new(layout.crafting(), layout.scale(), pages.len(), &rows, scroll)
+}
+
+/// What the window shows, read from the world and the hand at one frame.
+pub struct View<'a> {
+    /// The window's size in physical pixels, and its scale factor.
+    pub window: (u32, u32),
+    pub scale: f64,
+    /// The bar's height in window pixels: the window fits above it.
+    pub bar_height: f64,
+    /// The main inventory's slots and the trash slots, and the main inventory's filters.
+    pub main: &'a [Slot],
+    pub trash: &'a [Slot],
+    pub filters: &'a [(u32, String)],
+    pub hand: &'a Hand,
+    /// The mouse in window pixels, None when it is outside the window.
+    pub cursor: Option<(f64, f64)>,
+    /// The world's recipes (sorted), how many times their list has changed, and how many of each can be made now.
+    pub recipes: &'a [Recipe],
+    pub recipes_rev: u64,
+    pub craftable: &'a HashMap<String, u32>,
+}
+
+/// What the window was last drawn from: drawing again only when one of these has changed.
+#[derive(Clone, Debug, PartialEq)]
+struct Key {
+    layout: Layout,
+    hit: Option<Hit>,
+    stack: Option<HandStack>,
+    hand: Option<String>,
+    main: Vec<Slot>,
+    trash: Vec<Slot>,
+    filters: Vec<(u32, String)>,
+    crafting: crafting::Panel,
+    craftable: HashMap<String, u32>,
+    recipes_rev: u64,
+    /// The interface's pictures that have arrived (a picture arriving changes the drawing).
+    arrivals: u64,
+}
+
+/// The window's state: whether it is open, the crafting panel's and its pages, and what it was last drawn from.
+#[derive(Default)]
+pub struct Window {
+    open: bool,
+    crafting: crafting::Panel,
+    pages: crafting::PageCache,
+    drawn: Option<Key>,
+    quads: Vec<UiQuad>,
+}
+
+impl Window {
+    /// Whether the window is open.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// The crafting panel's state: the open group and the scroll.
+    pub fn crafting(&self) -> &crafting::Panel {
+        &self.crafting
+    }
+
+    /// The crafting panel's state, to open a group or scroll.
+    pub fn crafting_mut(&mut self) -> &mut crafting::Panel {
+        &mut self.crafting
+    }
+
+    /// The crafting panel's pages, as last made from the recipes (see [`Window::update`]).
+    pub fn crafting_pages(&self) -> &[Page] {
+        self.pages.pages()
+    }
+
+    /// Opens or closes the window.
+    pub fn set_open(&mut self, open: bool) {
+        self.open = open;
+    }
+
+    /// Draws the window for `view` when it is open and `show`, or clears it. Call once a frame, after the interface
+    /// has been updated. True when the drawing changed; [`Window::quads`] is then what it is now.
+    pub fn update(
+        &mut self,
+        ui: &mut Ui,
+        renderer: &mut Renderer,
+        gui: Option<&GuiDb>,
+        show: bool,
+        view: &View,
+    ) -> bool {
+        // The pages follow the recipes whether or not the window is drawn, so that a click sees the current ones.
+        self.pages.update(view.recipes, view.recipes_rev);
+        let Some(gui) = gui.filter(|_| show && self.open) else {
+            if self.drawn.take().is_none() {
+                return false;
+            }
+            self.quads.clear();
+            return true;
+        };
+        let pages = self.pages.pages();
+        let layout = Layout::new(
+            view.window,
+            view.scale,
+            view.main.len() as u32,
+            view.trash.len() as u32,
+            view.bar_height,
+            pages.len(),
+        );
+        let grid = crafting_grid(&layout, pages, &self.crafting);
+        let key = Key {
+            layout,
+            hit: view.cursor.and_then(|p| layout.hit(p, &grid)),
+            stack: view.hand.shown_stack(view.main),
+            hand: view.hand.item.clone(),
+            main: view.main.to_vec(),
+            trash: view.trash.to_vec(),
+            filters: view.filters.to_vec(),
+            crafting: self.crafting.clone(),
+            craftable: view.craftable.clone(),
+            recipes_rev: view.recipes_rev,
+            arrivals: ui.arrivals,
+        };
+        if self.drawn.as_ref() == Some(&key) {
+            return false;
+        }
+        self.quads.clear();
+        draw(ui, renderer, gui, view, &key, pages, &mut self.quads);
+        self.drawn = Some(key);
+        true
+    }
+
+    /// The window's quads as they were last drawn.
+    pub fn quads(&self) -> &[UiQuad] {
+        &self.quads
+    }
+}
+
+/// A slot of the window: its role and number (1-based), its item, and the filter set on it.
+type Cell<'a> = (Role, u32, &'a Slot, Option<&'a str>);
+
+/// Every slot of the window in order: the main inventory's, then the trash's.
+fn cells<'a>(view: &View<'a>) -> Vec<Cell<'a>> {
+    let filters = view.filters;
+    let main = view.main.iter().enumerate().map(|(i, slot)| {
+        let n = i as u32 + 1;
+        let filter = filters.iter().find(|(f, _)| *f == n).map(|(_, item)| item.as_str());
+        (Role::Main, n, slot, filter)
+    });
+    let trash = view.trash.iter().enumerate().map(|(i, slot)| (Role::Trash, i as u32 + 1, slot, None));
+    main.chain(trash).collect()
+}
+
+/// A copy of a sprite's layer drawn `px` pixels wide at interface scale 1.
+fn fit(layer: &Layer, px: f64) -> Layer {
+    let mut fitted = layer.clone();
+    fitted.scale = (px / f64::from(layer.rect.w.max(1))) as f32;
+    fitted
+}
+
+/// A picture in the middle of `rect` (window pixels), at interface scale `s` and opacity `alpha`.
+fn centred(ui: &mut Ui, out: &mut Vec<UiQuad>, layer: &Layer, rect: [f64; 4], s: f64, alpha: f32) {
+    let px = f64::from(layer.rect.w) * f64::from(layer.scale) * s;
+    let at = [rect[0] + (rect[2] - px) / 2.0, rect[1] + (rect[3] - px) / 2.0];
+    ui.icon(out, std::slice::from_ref(layer), at, s, alpha);
+}
+
+/// The quads of the window: its frame, the panels with their titles, the close button, then each slot with its item,
+/// its filter, the hand's picture, and the glow of the hovered slot last.
+fn draw(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    view: &View,
+    key: &Key,
+    pages: &[Page],
+    out: &mut Vec<UiQuad>,
+) {
+    let layout = &key.layout;
+    let s = layout.scale();
+    if let Some(frame) = gui.frames.get("frame") {
+        ui.look(out, &frame.look, layout.window(), s);
+    }
+    if let Some(panel) = gui.frames.get("inside_shallow_frame") {
+        for p in 0..layout.panels() {
+            ui.look(out, &panel.look, layout.panel(p), s);
+        }
+    }
+    if let Some(font) = gui.fonts.get("heading-1") {
+        let [x, y] = layout.title();
+        let at = TextAt { x, y, align: Align::Left, middle: true };
+        ui.text(renderer, out, font, font.size * s as f32, "Character", at, TITLE_COLOUR, 0.0);
+        let [x, y] = layout.crafting_title();
+        let at = TextAt { x, y, align: Align::Left, middle: true };
+        ui.text(renderer, out, font, font.size * s as f32, "Crafting", at, TITLE_COLOUR, 0.0);
+    }
+    if !view.trash.is_empty()
+        && let Some(font) = gui.fonts.get("default-bold")
+    {
+        let [x, y] = layout.trash_label();
+        let at = TextAt { x, y, align: Align::Left, middle: true };
+        ui.text(renderer, out, font, font.size * s as f32, "Trash slots", at, WHITE, 0.0);
+    }
+    let close_style = gui.buttons.get("close_button");
+    let slot_style = gui.buttons.get("inventory_slot");
+    let filter_style = gui.buttons.get("filter_inventory_slot");
+    for style in [close_style, slot_style, filter_style].into_iter().flatten() {
+        ui.prepare(&style.hovered);
+    }
+    if let Some(style) = slot_style {
+        ui.prepare(&style.selected);
+    }
+    // The hovered button's glow falls on its neighbours, so it is drawn last.
+    let mut glow = None;
+    let close_hovered = key.hit == Some(Hit::Close);
+    if let Some(style) = close_style {
+        let look = if close_hovered { &style.hovered } else { &style.normal };
+        ui.slot_look(out, &mut glow, look, layout.close(), s, close_hovered);
+    }
+    if let Some(picture) = gui.sprites.get("close") {
+        centred(ui, out, &fit(picture, CLOSE_PICTURE), layout.close(), s, 1.0);
+    }
+    for (role, slot, item, filter) in cells(view) {
+        let rect = layout.slot(role, slot);
+        let held = shown(key.stack, role, slot, item.as_ref().map_or(0, |(_, n)| *n));
+        let hovered = key.hit == Some(Hit::Slot { role, slot });
+        let base = if filter.is_some() { filter_style.or(slot_style) } else { slot_style };
+        let look = match (base, slot_style) {
+            (Some(style), _) if hovered => Some(&style.hovered),
+            (_, Some(style)) if held.selected => Some(&style.selected),
+            (Some(style), _) => Some(&style.normal),
+            (None, _) => None,
+        };
+        if let Some(look) = look {
+            ui.slot_look(out, &mut glow, look, rect, s, hovered);
+        }
+        if held.selected {
+            if let Some(hand) = gui.sprites.get("hand_black") {
+                centred(ui, out, &fit(hand, ICON), rect, s, 1.0);
+            }
+            continue;
+        }
+        match (item, filter) {
+            (Some((name, _)), _) => {
+                if let Some(layers) = gui.icons.get(name) {
+                    ui.item_in_slot(renderer, out, gui, layers, rect, s, held.count);
+                }
+            }
+            // A filter on an empty slot shows its item faint, as the quickbar does for items you have none of.
+            (None, Some(name)) => {
+                if let Some(layers) = gui.icons.get(name) {
+                    ui.item_in_slot(renderer, out, gui, layers, rect, s, 0);
+                }
+            }
+            (None, None) if role == Role::Trash => {
+                if let Some(picture) = gui.sprites.get("empty_trash_slot") {
+                    centred(ui, out, &fit(picture, ICON), rect, s, EMPTY_TRASH_ALPHA);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    draw_crafting(ui, renderer, gui, key, pages, view.recipes, out, &mut glow);
+    if let Some((look, rect)) = glow {
+        ui.glow(out, look, rect, s);
+    }
+}
+
+/// The crafting panel: the recess, the group tabs with their icons, and the recipes' slots with their icons and the
+/// counts of what can be made. A hovered tab or cell's look is kept in `glow` (drawn last, with the slots').
+#[allow(clippy::too_many_arguments)]
+fn draw_crafting<'a>(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &'a GuiDb,
+    key: &Key,
+    pages: &[Page],
+    recipes: &[Recipe],
+    out: &mut Vec<UiQuad>,
+    glow: &mut Option<(&'a Look, [f64; 4])>,
+) {
+    let layout = &key.layout;
+    let s = layout.scale();
+    let grid = crafting_grid(layout, pages, &key.crafting);
+    let open = key.crafting.page(pages);
+    if let Some(frame) = gui.frames.get("deep_frame_in_shallow_frame") {
+        ui.look(out, &frame.look, grid.recess(), s);
+    }
+    let tab_style = gui.buttons.get("filter_group_button_tab_slightly_larger");
+    // The open tab takes the game's dark grey look, the selected base of its tab style (filter_group_tab).
+    let open_look = gui.buttons.get("filter_group_tab").map(|style| &style.selected);
+    let slot_style = gui.buttons.get("slot");
+    for style in [tab_style, slot_style].into_iter().flatten() {
+        ui.prepare(&style.hovered);
+    }
+    if let Some(style) = tab_style {
+        ui.prepare(&style.selected);
+    }
+    if let Some(look) = open_look {
+        ui.prepare(look);
+    }
+    for (n, page) in pages.iter().enumerate() {
+        let rect = grid.tab(n);
+        let hovered = key.hit == Some(Hit::Crafting(crafting::Hit::Tab(n)));
+        let look = tab_style.map(|style| {
+            if open == Some(n) {
+                open_look.unwrap_or(&style.selected)
+            } else if hovered {
+                &style.hovered
+            } else {
+                &style.normal
+            }
+        });
+        if let Some(look) = look {
+            ui.slot_look(out, glow, look, rect, s, hovered && open != Some(n));
+        }
+        if let Some(layers) = gui.group_icons.get(&page.group) {
+            let at = [rect[0] + (rect[2] - TAB_ICON * s) / 2.0, rect[1] + (rect[3] - TAB_ICON * s) / 2.0];
+            ui.icon(out, layers, at, 2.0 * s, 1.0);
+        }
+    }
+    let Some(i) = open else { return };
+    let page = &pages[i];
+    let scroll = key.crafting.scroll(page.rows.len());
+    let visible = page.rows.iter().enumerate().skip(scroll).take(crafting::VISIBLE_ROWS);
+    for (row, cells) in visible {
+        for (col, &index) in cells.iter().enumerate() {
+            let Some(recipe) = recipes.get(index) else { continue };
+            let rect = grid.cell(row, col);
+            let hovered = key.hit == Some(Hit::Crafting(crafting::Hit::Recipe { row, col }));
+            if let Some(style) = slot_style {
+                let look = if hovered { &style.hovered } else { &style.normal };
+                ui.slot_look(out, glow, look, rect, s, hovered);
+            }
+            let can = key.craftable.get(&recipe.name).copied().unwrap_or(0);
+            if let Some(layers) = gui.recipe_icons.get(&recipe.name) {
+                ui.item_in_slot(renderer, out, gui, layers, rect, s, can);
+            }
+        }
+    }
+}
+
+/// A click's modifier key: Shift or Ctrl, or none. Both, or Alt, make no click at all (the caller decides).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Modifiers {
+    None,
+    Shift,
+    Ctrl,
+}
+
+/// What the window's slots and filters hold, for a click: the main inventory, the trash, the main filters, and the
+/// stack size of each item.
+pub struct SlotsView<'a> {
+    pub main: &'a [Slot],
+    pub trash: &'a [Slot],
+    pub filters: &'a [(u32, String)],
+    pub stack_sizes: &'a HashMap<String, u32>,
+}
+
+/// What the hand is after a click.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandAfter {
+    /// The hand stays as it is.
+    Same,
+    /// The hand empties.
+    Empty,
+    /// The hand holds `item`, from the slot `stack` names, all or part of it.
+    Holds { item: String, stack: HandStack },
+}
+
+/// What a click does: the command it sends (None: nothing is sent) and the hand after it.
+#[derive(Debug)]
+pub struct Click {
+    pub send: Option<Command>,
+    pub after: HandAfter,
+}
+
+/// What a click reads: the slot clicked, what it holds and filters to, the hand's item and stack, and how many items
+/// the stack's own slot holds.
+struct Facts<'a> {
+    role: Role,
+    slot: u32,
+    here: Option<(&'a str, u32)>,
+    filter: Option<&'a str>,
+    held: Option<&'a str>,
+    stack: Option<HandStack>,
+    /// Whether the stack is the slot clicked.
+    own: bool,
+    in_slot: u32,
+    sizes: &'a HashMap<String, u32>,
+}
+
+/// The items a slot holding `c` of `item` can take more of, by the item's stack size (0 when it is not known).
+fn room(sizes: &HashMap<String, u32>, item: &str, c: u32) -> u32 {
+    sizes.get(item).copied().unwrap_or(0).saturating_sub(c)
+}
+
+/// Whether the slot's filter names another item than `held`, so that `held` can't go there.
+fn blocked(f: &Facts, held: &str) -> bool {
+    f.filter.is_some_and(|filter| filter != held)
+}
+
+/// The rest of the stack `s` the hand keeps after a move: `left` items of `item`, or nothing.
+fn rest(s: HandStack, item: &str, left: u32) -> HandAfter {
+    if left == 0 {
+        HandAfter::Empty
+    } else {
+        HandAfter::Holds { item: item.to_string(), stack: HandStack { n: left, ..s } }
+    }
+}
+
+/// The `move` of `n` of the stack `s` into the slot clicked (`n` 0: the whole stack).
+fn move_to(s: HandStack, f: &Facts, n: u32) -> Command {
+    Command::Move { from: s.role, fi: s.slot, to: f.role, ti: f.slot, n }
+}
+
+/// A click that sends nothing.
+fn only(after: HandAfter) -> Option<Click> {
+    Some(Click { send: None, after })
+}
+
+/// A click that sends `command`.
+fn sends(command: Command, after: HandAfter) -> Option<Click> {
+    Some(Click { send: Some(command), after })
+}
+
+/// A left click, as the table has it.
+fn left(f: &Facts) -> Option<Click> {
+    let (Some(s), Some(held)) = (f.stack, f.held) else {
+        // An empty hand (or an item the character has none of) takes the whole stack of a filled slot.
+        let (item, n) = f.here?;
+        return only(HandAfter::Holds { item: item.to_string(), stack: HandStack::new(f.role, f.slot, n) });
+    };
+    if f.own {
+        return only(HandAfter::Empty);
+    }
+    let whole = s.n >= f.in_slot;
+    match f.here {
+        None if blocked(f, held) => None,
+        // An empty slot gets the stack; the whole stack goes as 0.
+        None => sends(move_to(s, f, if whole { 0 } else { s.n }), HandAfter::Empty),
+        // The same item merges as much as fits; what doesn't stays in the hand.
+        Some((item, c)) if item == held => {
+            let room = room(f.sizes, held, c);
+            if blocked(f, held) || room == 0 {
+                return None;
+            }
+            let moved = s.n.min(room);
+            sends(move_to(s, f, moved), rest(s, held, s.n - moved))
+        }
+        // Another item: a whole stack swaps with the slot's, and the hand holds the slot's stack.
+        Some((item, c)) if whole => {
+            if blocked(f, held) {
+                return None;
+            }
+            let stack = HandStack::new(s.role, s.slot, c);
+            sends(move_to(s, f, 0), HandAfter::Holds { item: item.to_string(), stack })
+        }
+        // A part of a stack takes nothing away: the hand takes the slot's stack instead.
+        Some((item, c)) => only(HandAfter::Holds { item: item.to_string(), stack: HandStack::new(f.role, f.slot, c) }),
+    }
+}
+
+/// A right click, as the table has it.
+fn right(f: &Facts) -> Option<Click> {
+    let (Some(s), Some(held)) = (f.stack, f.held) else {
+        // An empty hand takes the bigger half of a filled slot (30 gives 15, 7 gives 4). A hand with an item the
+        // character has none of does nothing.
+        if f.held.is_some() {
+            return None;
+        }
+        let (item, c) = f.here?;
+        let n = c.div_ceil(2);
+        return only(HandAfter::Holds { item: item.to_string(), stack: HandStack::new(f.role, f.slot, n) });
+    };
+    if f.own {
+        return only(rest(s, held, s.n.saturating_sub(1)));
+    }
+    match f.here {
+        None if blocked(f, held) => None,
+        None => sends(move_to(s, f, 1), rest(s, held, s.n.saturating_sub(1))),
+        Some((item, c)) if item == held && !blocked(f, held) && room(f.sizes, held, c) > 0 => {
+            sends(move_to(s, f, 1), rest(s, held, s.n.saturating_sub(1)))
+        }
+        _ => None,
+    }
+}
+
+/// A middle click, as the table has it: main slots only. A filled slot is filtered to its item, a filtered one is
+/// cleared; an empty one without a filter does nothing.
+fn middle(f: &Facts) -> Option<Click> {
+    if f.role != Role::Main {
+        return None;
+    }
+    let item = match (f.filter, f.here) {
+        (Some(_), _) => String::new(),
+        (None, Some((item, _))) => item.to_string(),
+        (None, None) => return None,
+    };
+    sends(Command::InventoryFilter { slot: f.slot, item }, HandAfter::Same)
+}
+
+/// A Shift or Ctrl click: the stack goes to the other inventory (`xfer`), and the hand stays. Nothing on an empty slot,
+/// on the stack's own slot, or (Ctrl) on the hand's item elsewhere.
+fn with_key(button: Button, with: Modifiers, f: &Facts) -> Option<Click> {
+    let kind = match (with, button) {
+        (Modifiers::Shift, Button::Left) => TransferKind::Stack,
+        (Modifiers::Shift, Button::Right) => TransferKind::Half,
+        (Modifiers::Ctrl, Button::Left) => TransferKind::All,
+        (Modifiers::Ctrl, Button::Right) => TransferKind::AllHalf,
+        _ => return None,
+    };
+    let (item, _) = f.here?;
+    if f.own || (with == Modifiers::Ctrl && f.held == Some(item)) {
+        return None;
+    }
+    sends(Command::Transfer { from: f.role, fi: f.slot, kind }, HandAfter::Same)
+}
+
+/// How many items the slot `slot` (1-based) of `slots` holds (0 when it is empty or there is no such slot).
+fn count_in(slots: &[Slot], slot: u32) -> u32 {
+    slot.checked_sub(1).and_then(|i| slots.get(i as usize)).and_then(Option::as_ref).map_or(0, |(_, n)| *n)
+}
+
+/// What a click on slot `at` of the window does, with the hand as it is (`Hand::shown_stack` is its stack): the
+/// table of the brief, row by row. None: nothing happens (the click is still the window's).
+pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view: &SlotsView) -> Option<Click> {
+    let (role, slot) = at;
+    let cells = match role {
+        Role::Main => view.main,
+        Role::Trash => view.trash,
+    };
+    let cell = cells.get((slot as usize).checked_sub(1)?)?;
+    let stack = hand.shown_stack(view.main);
+    let in_slot = match stack {
+        Some(s) => count_in(
+            match s.role {
+                Role::Main => view.main,
+                Role::Trash => view.trash,
+            },
+            s.slot,
+        ),
+        None => 0,
+    };
+    let f = Facts {
+        role,
+        slot,
+        here: cell.as_ref().map(|(item, n)| (item.as_str(), *n)),
+        filter: match role {
+            Role::Main => view.filters.iter().find(|(s, _)| *s == slot).map(|(_, item)| item.as_str()),
+            Role::Trash => None,
+        },
+        held: hand.item.as_deref(),
+        stack,
+        own: stack.is_some_and(|s| s.role == role && s.slot == slot),
+        in_slot,
+        sizes: view.stack_sizes,
+    };
+    match with {
+        Modifiers::None => match button {
+            Button::Left => left(&f),
+            Button::Right => right(&f),
+            Button::Middle => middle(&f),
+            Button::Other => None,
+        },
+        key => with_key(button, key, &f),
+    }
+}
+
+/// Makes the hand what a click left it.
+pub fn apply(hand: &mut Hand, after: &HandAfter) {
+    match after {
+        HandAfter::Same => {}
+        HandAfter::Empty => hand.clear(),
+        HandAfter::Holds { item, stack } => hand.hold(item.clone(), *stack),
+    }
+}
+
+/// The log line of a window click that does something: its slot, its button and modifier, and what it sent and what
+/// the hand is after it.
+pub fn click_line(at: (Role, u32), button: Button, with: Modifiers, click: &Click) -> String {
+    let (role, slot) = at;
+    let key = match with {
+        Modifiers::None => "",
+        Modifiers::Shift => "shift ",
+        Modifiers::Ctrl => "ctrl ",
+    };
+    let button = match button {
+        Button::Left => "left",
+        Button::Right => "right",
+        Button::Middle => "middle",
+        Button::Other => "other",
+    };
+    let sent = match &click.send {
+        None => "nothing sent",
+        Some(Command::Move { .. }) => "move sent",
+        Some(Command::Transfer { .. }) => "transfer sent",
+        Some(Command::InventoryFilter { .. }) => "filter sent",
+        Some(_) => "command sent",
+    };
+    let hand = match &click.after {
+        HandAfter::Same => "hand unchanged".to_string(),
+        HandAfter::Empty => "hand empty".to_string(),
+        HandAfter::Holds { item, stack } => format!("hand: {item} ({} of it)", stack.n),
+    };
+    format!("inventory: {key}{button} on {} {slot}, {sent}, {hand}", role.name())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn near(a: [f64; 4], b: [f64; 4]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
+    }
+
+    #[test]
+    fn the_character_and_crafting_panels_make_884_wide_and_with_trash_1320_both_centred_above_the_bar() {
+        // The character alone: 80 slots, 8 rows, no trash: 884 x 548 with the crafting panel last, the bar 96 high.
+        let one = Layout::new((1856, 1016), 1.0, 80, 0, 96.0, 1);
+        assert_eq!(one.window(), [486.0, 186.0, 884.0, 548.0]);
+        assert_eq!(one.panel(0), [498.0, 226.0, 424.0, 496.0]);
+        assert_eq!(one.crafting(), [934.0, 226.0, 424.0, 496.0], "the crafting panel, the last");
+        assert_eq!(one.panels(), 2);
+        // With the trash slots as well: 1320 wide, centred, the trash in the middle.
+        let two = Layout::new((1856, 1016), 1.0, 80, 20, 96.0, 1);
+        assert_eq!(two.window(), [268.0, 186.0, 1320.0, 548.0]);
+        assert_eq!(two.panel(1), [268.0 + 448.0, 226.0, 424.0, 496.0]);
+        assert_eq!(
+            two.crafting(),
+            [1152.0, 226.0, 424.0, 496.0],
+            "the third panel: 884 pixels in from the window's left"
+        );
+        assert_eq!(two.panels(), 3);
+    }
+
+    #[test]
+    fn the_crafting_panel_gets_a_row_of_tabs_per_six_groups_and_the_panels_grow_with_them() {
+        // Up to six tabs: the same height. Seven: a second tab row, so every panel is 72 higher.
+        assert_eq!(Layout::new((1856, 1016), 1.0, 80, 0, 96.0, 6).window()[3], 548.0);
+        assert_eq!(Layout::new((1856, 1016), 1.0, 80, 0, 96.0, 7).window()[3], 620.0);
+        assert_eq!(Layout::new((1856, 1016), 1.0, 80, 0, 96.0, 7).panel(0)[3], 568.0);
+        // Nothing yet (before the first list): the first tab row's height.
+        assert_eq!(Layout::new((1856, 1016), 1.0, 80, 0, 96.0, 0).window()[3], 548.0);
+    }
+
+    #[test]
+    fn the_crafting_title_and_close_button_are_on_the_crafting_panel() {
+        let l = Layout::new((1856, 1016), 1.0, 80, 20, 96.0, 1);
+        assert_eq!(l.crafting_title(), [1152.0, 186.0 + 20.0]);
+        assert_eq!(
+            l.close()[0] + l.close()[2],
+            l.crafting()[0] + l.crafting()[2],
+            "the close button on its right edge"
+        );
+    }
+
+    #[test]
+    fn slots_are_ten_to_a_row_from_each_panel_s_corner() {
+        let l = Layout::new((1856, 1016), 1.0, 80, 20, 96.0, 1);
+        assert!(near(l.slot(Role::Main, 1), [292.0, 271.0, 40.0, 40.0]), "the first main slot");
+        assert!(near(l.slot(Role::Main, 11), [292.0, 311.0, 40.0, 40.0]), "the first of the second row");
+        assert!(near(l.slot(Role::Trash, 1), [268.0 + 448.0 + 12.0, 186.0 + 40.0 + 365.0, 40.0, 40.0]));
+    }
+
+    #[test]
+    fn a_tall_inventory_makes_both_panels_taller_by_a_row_each_beyond_the_room() {
+        // 120 main slots are 12 rows: one row more than fits; the window grows by 40.
+        assert_eq!(Layout::new((1856, 1016), 1.0, 120, 0, 96.0, 1).window()[3], 588.0);
+        // Trash of 40 is 4 rows: one more than the 3 that fit, so the window grows too.
+        assert_eq!(Layout::new((1856, 1016), 1.0, 80, 40, 96.0, 1).window()[3], 588.0);
+        // Within the room: no change.
+        assert_eq!(Layout::new((1856, 1016), 1.0, 110, 30, 96.0, 1).window()[3], 548.0);
+    }
+
+    #[test]
+    fn the_window_shrinks_to_fit_the_width_or_the_space_above_the_bar() {
+        // 884 wide in 800: scaled to 800 / 884.
+        let narrow = Layout::new((800, 600), 1.0, 80, 0, 96.0, 1);
+        assert!((narrow.scale() - 800.0 / 884.0).abs() < 1e-9);
+        assert!(narrow.window()[2] <= 800.0 + 1e-9);
+        // With trash, 1320 wide: 800 / 1320.
+        assert!((Layout::new((800, 600), 1.0, 80, 20, 96.0, 1).scale() - 800.0 / 1320.0).abs() < 1e-9);
+        // 548 high in the 504 above a 96 pixel bar in 600: scaled to 504 / 548.
+        let short = Layout::new((1856, 600), 1.0, 80, 0, 96.0, 1);
+        assert!((short.scale() - 504.0 / 548.0).abs() < 1e-9);
+        assert!(short.window()[1] >= 0.0 && short.window()[1] + short.window()[3] <= 504.0 + 1e-9);
+        // A smaller scale is kept as it is.
+        assert_eq!(Layout::new((1856, 1016), 0.5, 80, 0, 96.0, 1).scale(), 0.5);
+    }
+
+    #[test]
+    fn the_hit_test_finds_slots_the_close_button_and_the_frame() {
+        let l = Layout::new((1856, 1016), 1.0, 80, 20, 96.0, 2);
+        let grid = crafting::Grid::new(l.crafting(), l.scale(), 2, &[10, 10], 0);
+        let centre = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        let hit = |p: (f64, f64)| l.hit(p, &grid);
+        assert_eq!(hit(centre(l.slot(Role::Main, 1))), Some(Hit::Slot { role: Role::Main, slot: 1 }));
+        assert_eq!(hit(centre(l.slot(Role::Main, 80))), Some(Hit::Slot { role: Role::Main, slot: 80 }));
+        assert_eq!(hit(centre(l.slot(Role::Trash, 20))), Some(Hit::Slot { role: Role::Trash, slot: 20 }));
+        assert_eq!(hit(centre(l.close())), Some(Hit::Close));
+        assert_eq!(hit((l.window()[0] + 2.0, l.window()[1] + 2.0)), Some(Hit::Window), "the frame's corner");
+        assert_eq!(hit((10.0, 10.0)), None, "outside the window");
+        // The crafting panel's tabs and cells, and the panel's own space between them.
+        assert_eq!(hit(centre(grid.tab(1))), Some(Hit::Crafting(crafting::Hit::Tab(1))));
+        assert_eq!(hit(centre(grid.cell(0, 0))), Some(Hit::Crafting(crafting::Hit::Recipe { row: 0, col: 0 })));
+        assert_eq!(hit(centre(grid.cell(0, 10 - 1))), Some(Hit::Crafting(crafting::Hit::Recipe { row: 0, col: 9 })));
+        // A slot number past the inventory's is not a slot.
+        let small = Layout::new((1856, 1016), 1.0, 5, 0, 96.0, 1);
+        let none = crafting::Grid::new(small.crafting(), small.scale(), 0, &[], 0);
+        assert_eq!(small.hit(centre(small.slot(Role::Main, 6)), &none), Some(Hit::Window), "the empty place of slot 6");
+    }
+
+    #[test]
+    fn a_slot_shows_what_is_left_once_the_hand_has_its_part() {
+        let part = Some(HandStack::new(Role::Main, 3, 7));
+        assert_eq!(shown(part, Role::Main, 3, 30), Shown { count: 23, selected: false }, "part held: the rest");
+        assert_eq!(shown(part, Role::Main, 4, 30), Shown { count: 30, selected: false }, "another slot");
+        assert_eq!(shown(part, Role::Trash, 3, 30), Shown { count: 30, selected: false }, "another inventory");
+        let all = Some(HandStack::new(Role::Main, 3, 30));
+        assert_eq!(shown(all, Role::Main, 3, 30), Shown { count: 0, selected: true }, "all held: the selected slot");
+        assert_eq!(
+            shown(all, Role::Main, 3, 0),
+            Shown { count: 0, selected: false },
+            "an empty slot is never selected"
+        );
+        assert_eq!(shown(None, Role::Main, 3, 30), Shown { count: 30, selected: false });
+    }
+
+    #[test]
+    fn the_hand_shows_its_stack_s_count_or_all_the_character_has() {
+        let main: Vec<Slot> = vec![Some(("iron-plate".into(), 30)), None, Some(("iron-plate".into(), 20))];
+        let mut hand = Hand { item: Some("iron-plate".into()), ..Hand::default() };
+        assert_eq!(hand_count(&hand, &main), 50, "all the character has");
+        hand.stack = Some(HandStack::new(Role::Main, 1, 12));
+        assert_eq!(hand_count(&hand, &main), 12, "the stack's count");
+        assert_eq!(hand_count(&Hand::default(), &main), 0);
+    }
+
+    fn sizes() -> HashMap<String, u32> {
+        [("iron-plate".to_string(), 100), ("stone".to_string(), 50)].into_iter().collect()
+    }
+
+    fn item(name: &str, n: u32) -> Slot {
+        Some((name.into(), n))
+    }
+
+    /// A hand holding `n` of the main slot `slot`'s `name`, the window's stack.
+    fn hand_from(name: &str, slot: u32, n: u32) -> Hand {
+        Hand { item: Some(name.into()), stack: Some(HandStack::new(Role::Main, slot, n)), ..Hand::default() }
+    }
+
+    /// The click's send as text (the command's Debug) and its hand after, or None for no click.
+    fn run(
+        button: Button,
+        with: Modifiers,
+        hand: &Hand,
+        at: (Role, u32),
+        main: &[Slot],
+        trash: &[Slot],
+    ) -> Option<(String, HandAfter)> {
+        let filters = [(3, "stone".to_string())];
+        let sizes = sizes();
+        let view = SlotsView { main, trash, filters: &filters, stack_sizes: &sizes };
+        click(button, with, hand, at, &view).map(|c| (c.send.map_or(String::new(), |s| format!("{s:?}")), c.after))
+    }
+
+    fn main_click(button: Button, hand: &Hand, slot: u32, main: &[Slot]) -> Option<(String, HandAfter)> {
+        run(button, Modifiers::None, hand, (Role::Main, slot), main, &[])
+    }
+
+    fn holds(item: &str, slot: u32, n: u32) -> HandAfter {
+        HandAfter::Holds { item: item.into(), stack: HandStack::new(Role::Main, slot, n) }
+    }
+
+    #[test]
+    fn left_with_an_empty_hand_takes_a_filled_slot_whole_and_nothing_else() {
+        let main = [None, item("iron-plate", 30)];
+        let empty = Hand::default();
+        assert_eq!(main_click(Button::Left, &empty, 2, &main), Some((String::new(), holds("iron-plate", 2, 30))));
+        assert_eq!(main_click(Button::Left, &empty, 1, &main), None, "an empty slot: nothing");
+    }
+
+    #[test]
+    fn left_puts_a_whole_stack_in_an_empty_slot_as_move_0_and_a_part_with_its_count() {
+        let main = [item("iron-plate", 30), None];
+        let whole = hand_from("iron-plate", 1, 30);
+        let (send, after) = main_click(Button::Left, &whole, 2, &main).unwrap();
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 0 }");
+        assert_eq!(after, HandAfter::Empty);
+        let part = hand_from("iron-plate", 1, 10);
+        let (send, after) = main_click(Button::Left, &part, 2, &main).unwrap();
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 10 }");
+        assert_eq!(after, HandAfter::Empty);
+    }
+
+    #[test]
+    fn left_on_the_stack_s_own_slot_puts_all_back_and_sends_nothing() {
+        let main = [item("iron-plate", 30)];
+        assert_eq!(
+            main_click(Button::Left, &hand_from("iron-plate", 1, 12), 1, &main),
+            Some((String::new(), HandAfter::Empty))
+        );
+    }
+
+    #[test]
+    fn left_on_the_same_item_merges_what_fits_and_keeps_the_rest() {
+        let main = [item("iron-plate", 60), item("iron-plate", 70)];
+        // Room 30 in slot 2: 30 go, 30 stay in the hand from slot 1.
+        let (send, after) = main_click(Button::Left, &hand_from("iron-plate", 1, 60), 2, &main).unwrap();
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 30 }");
+        assert_eq!(after, holds("iron-plate", 1, 30));
+        // No room: nothing at all.
+        let full = [item("iron-plate", 60), item("iron-plate", 100)];
+        assert_eq!(main_click(Button::Left, &hand_from("iron-plate", 1, 60), 2, &full), None);
+    }
+
+    #[test]
+    fn left_with_a_whole_stack_swaps_and_holds_the_slot_s_stack_from_the_old_place() {
+        let main = [item("stone", 20), item("iron-plate", 40)];
+        let (send, after) = main_click(Button::Left, &hand_from("stone", 1, 20), 2, &main).unwrap();
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 0 }");
+        assert_eq!(after, holds("iron-plate", 1, 40), "the slot's stack, all of it, at the stack's old place");
+    }
+
+    #[test]
+    fn left_with_a_part_of_a_stack_sends_nothing_and_takes_the_slot_s_stack() {
+        let main = [item("stone", 20), item("iron-plate", 40)];
+        assert_eq!(
+            main_click(Button::Left, &hand_from("stone", 1, 5), 2, &main),
+            Some((String::new(), holds("iron-plate", 2, 40)))
+        );
+    }
+
+    #[test]
+    fn right_takes_the_bigger_half_of_a_filled_slot_only_with_an_empty_hand() {
+        let main = [item("stone", 7), item("iron-plate", 30)];
+        let empty = Hand::default();
+        assert_eq!(
+            main_click(Button::Right, &empty, 1, &main),
+            Some((String::new(), holds("stone", 1, 4))),
+            "7 gives 4"
+        );
+        assert_eq!(
+            main_click(Button::Right, &empty, 2, &main),
+            Some((String::new(), holds("iron-plate", 2, 15))),
+            "30 gives 15"
+        );
+        // With an item the character has none of in the hand, a right click does nothing.
+        let ghost = Hand { item: Some("copper-plate".into()), ..Hand::default() };
+        assert_eq!(main_click(Button::Right, &ghost, 2, &main), None);
+    }
+
+    #[test]
+    fn right_puts_one_into_an_empty_slot_or_a_room_for_the_same_item() {
+        let main = [item("iron-plate", 30), None];
+        let (send, after) = main_click(Button::Right, &hand_from("iron-plate", 1, 3), 2, &main).unwrap();
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 1 }");
+        assert_eq!(after, holds("iron-plate", 1, 2));
+        let stone = [item("stone", 50), item("stone", 50)];
+        assert_eq!(main_click(Button::Right, &hand_from("stone", 1, 1), 2, &stone), None, "no room (50 is the stack)");
+        let room = [item("stone", 50), item("stone", 49)];
+        assert!(main_click(Button::Right, &hand_from("stone", 1, 1), 2, &room).is_some(), "one more fits");
+    }
+
+    #[test]
+    fn right_on_the_own_slot_puts_one_back_and_empties_at_zero() {
+        let main = [item("iron-plate", 30)];
+        assert_eq!(
+            main_click(Button::Right, &hand_from("iron-plate", 1, 2), 1, &main),
+            Some((String::new(), holds("iron-plate", 1, 1)))
+        );
+        assert_eq!(
+            main_click(Button::Right, &hand_from("iron-plate", 1, 1), 1, &main),
+            Some((String::new(), HandAfter::Empty))
+        );
+    }
+
+    #[test]
+    fn right_on_another_item_does_nothing() {
+        let main = [item("stone", 7), item("iron-plate", 30)];
+        assert_eq!(main_click(Button::Right, &hand_from("iron-plate", 2, 30), 1, &main), None);
+    }
+
+    #[test]
+    fn middle_filters_a_filled_slot_to_its_item_and_clears_a_filter_on_any_slot() {
+        let main = [item("stone", 7), None, None];
+        // Slot 1 is filled and unfiltered: its item. Slot 3 has a filter (stone) and is empty: cleared.
+        assert_eq!(
+            main_click(Button::Middle, &hand_from("iron-plate", 2, 5), 1, &main),
+            Some(("InventoryFilter { slot: 1, item: \"stone\" }".into(), HandAfter::Same)),
+            "the slot's item, not the hand's"
+        );
+        assert_eq!(main_click(Button::Middle, &Hand::default(), 2, &main), None, "an empty slot: nothing");
+        assert_eq!(
+            main_click(Button::Middle, &Hand::default(), 3, &main),
+            Some(("InventoryFilter { slot: 3, item: \"\" }".into(), HandAfter::Same))
+        );
+        let trash = [item("stone", 3)];
+        assert_eq!(run(Button::Middle, Modifiers::None, &Hand::default(), (Role::Trash, 1), &[], &trash), None);
+    }
+
+    #[test]
+    fn shift_and_ctrl_send_the_transfer_and_leave_the_hand_alone() {
+        let main = [item("stone", 7), item("iron-plate", 30), None];
+        let empty = Hand::default();
+        let at = |button, with, slot| run(button, with, &empty, (Role::Main, slot), &main, &[]);
+        assert_eq!(
+            at(Button::Left, Modifiers::Shift, 1),
+            Some(("Transfer { from: Main, fi: 1, kind: Stack }".into(), HandAfter::Same))
+        );
+        assert_eq!(
+            at(Button::Right, Modifiers::Shift, 1),
+            Some(("Transfer { from: Main, fi: 1, kind: Half }".into(), HandAfter::Same))
+        );
+        assert_eq!(
+            at(Button::Left, Modifiers::Ctrl, 1),
+            Some(("Transfer { from: Main, fi: 1, kind: All }".into(), HandAfter::Same))
+        );
+        assert_eq!(
+            at(Button::Right, Modifiers::Ctrl, 1),
+            Some(("Transfer { from: Main, fi: 1, kind: AllHalf }".into(), HandAfter::Same))
+        );
+        assert_eq!(at(Button::Left, Modifiers::Shift, 3), None, "an empty slot: nothing");
+        assert_eq!(at(Button::Middle, Modifiers::Shift, 1), None, "middle with Shift: nothing");
+    }
+
+    #[test]
+    fn shift_on_the_stack_s_own_slot_and_ctrl_on_the_hand_s_item_elsewhere_do_nothing() {
+        let main = [item("iron-plate", 30), item("iron-plate", 9)];
+        let hand = hand_from("iron-plate", 1, 30);
+        assert_eq!(run(Button::Left, Modifiers::Shift, &hand, (Role::Main, 1), &main, &[]), None, "its own slot");
+        assert_eq!(run(Button::Left, Modifiers::Ctrl, &hand, (Role::Main, 2), &main, &[]), None, "the item elsewhere");
+        assert!(
+            run(Button::Left, Modifiers::Shift, &hand, (Role::Main, 2), &main, &[]).is_some(),
+            "Shift does send it"
+        );
+    }
+
+    #[test]
+    fn a_stack_goes_nowhere_on_a_slot_filtered_to_another_item() {
+        // Slot 3 is filtered to stone: iron can't go there, and neither can a part of a stack; a whole swap can't.
+        let main = [item("iron-plate", 30), None, item("stone", 4)];
+        let hand = hand_from("iron-plate", 1, 30);
+        assert_eq!(main_click(Button::Left, &hand, 3, &main), None);
+        assert_eq!(main_click(Button::Right, &hand, 3, &main), None);
+        let stone = [item("stone", 40), None, item("stone", 4)];
+        assert_eq!(
+            main_click(Button::Left, &hand_from("stone", 1, 40), 3, &stone).map(|c| c.1),
+            Some(HandAfter::Empty),
+            "stone may go"
+        );
+    }
+
+    #[test]
+    fn an_item_the_character_has_none_of_is_taken_only_by_a_left_click_on_a_filled_slot() {
+        let main = [item("stone", 7), None];
+        let ghost = Hand { item: Some("copper-plate".into()), ..Hand::default() };
+        assert_eq!(main_click(Button::Left, &ghost, 1, &main), Some((String::new(), holds("stone", 1, 7))));
+        assert_eq!(main_click(Button::Left, &ghost, 2, &main), None, "an empty slot: nothing");
+        assert_eq!(
+            main_click(Button::Middle, &ghost, 1, &main),
+            Some(("InventoryFilter { slot: 1, item: \"stone\" }".into(), HandAfter::Same))
+        );
+    }
+
+    #[test]
+    fn a_trash_slot_takes_a_stack_as_a_main_slot_does_but_is_never_filtered() {
+        let main = [item("iron-plate", 30)];
+        let trash = [None, item("stone", 9)];
+        let hand = hand_from("iron-plate", 1, 30);
+        assert_eq!(
+            run(Button::Left, Modifiers::None, &hand, (Role::Trash, 1), &main, &trash),
+            Some(("Move { from: Main, fi: 1, to: Trash, ti: 1, n: 0 }".into(), HandAfter::Empty))
+        );
+        assert_eq!(run(Button::Middle, Modifiers::None, &hand, (Role::Trash, 1), &main, &trash), None);
+    }
+
+    #[test]
+    fn apply_makes_the_hand_what_the_click_left_it() {
+        let mut hand = Hand { item: Some("stone".into()), from_slot: Some(2), ..Hand::default() };
+        apply(&mut hand, &holds("iron-plate", 4, 12));
+        assert_eq!(hand.item.as_deref(), Some("iron-plate"));
+        assert_eq!(hand.from_slot, None);
+        assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 4, 12)));
+        apply(&mut hand, &HandAfter::Empty);
+        assert_eq!(hand, Hand::default());
+        apply(&mut hand, &HandAfter::Same);
+        assert_eq!(hand, Hand::default());
+    }
+
+    #[test]
+    fn the_log_line_names_the_slot_the_button_and_what_followed() {
+        let click = Click { send: None, after: holds("iron-plate", 2, 30) };
+        assert_eq!(
+            click_line((Role::Main, 2), Button::Left, Modifiers::None, &click),
+            "inventory: left on main 2, nothing sent, hand: iron-plate (30 of it)"
+        );
+        let shift = Click { send: None, after: HandAfter::Same };
+        assert_eq!(
+            click_line((Role::Trash, 1), Button::Left, Modifiers::Shift, &shift),
+            "inventory: shift left on trash 1, nothing sent, hand unchanged"
+        );
+    }
+}
