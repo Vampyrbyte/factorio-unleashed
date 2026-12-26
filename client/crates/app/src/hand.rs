@@ -167,6 +167,8 @@ impl Hand {
         let own = match stack.role {
             Role::Main => main,
             Role::Trash => trash,
+            // No chest is open yet (its slots come with CH3), so there are none to count.
+            Role::Chest => &[],
         };
         self.stack = Some(HandStack { held: count_at(own, stack.slot, item), total: count(own, item), ..stack });
     }
@@ -329,6 +331,8 @@ pub fn settle(hand: &mut Hand, main: &[Slot], trash: &[Slot]) {
     let (own, other) = match stack.role {
         Role::Main => (main, trash),
         Role::Trash => (trash, main),
+        // No chest is open yet (its slots come with CH3), so there are none to count.
+        Role::Chest => (&[][..], main),
     };
     let used = used_since(stack, own, &item);
     let n = used.map_or(stack.n, |fell| stack.n.saturating_sub(fell));
@@ -363,7 +367,7 @@ pub fn settle(hand: &mut Hand, main: &[Slot], trash: &[Slot]) {
 fn other_role(role: Role) -> Role {
     match role {
         Role::Main => Role::Trash,
-        Role::Trash => Role::Main,
+        Role::Trash | Role::Chest => Role::Main,
     }
 }
 

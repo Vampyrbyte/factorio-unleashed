@@ -241,8 +241,15 @@ fn copy_whole(from: &Path, path: &Path) -> Result<()> {
 }
 
 /// Whether a cached dump file can be read as JSON. A file that can't is made again.
-fn cached_is_readable(path: &Path) -> bool {
-    path.is_file() && load_dump(path).is_ok()
+/// Whether a cached words file can be used: it parses and has the `entity` kind, which a file made before the
+/// entities were dumped lacks (it is then made again).
+fn cached_words_readable(path: &Path) -> bool {
+    path.is_file() && load_dump(path).is_ok_and(|words| words_have_entities(&words))
+}
+
+/// Whether a joined words value has the `entity` kind (see [`cached_words_readable`]).
+fn words_have_entities(words: &serde_json::Value) -> bool {
+    words.get("entity").is_some()
 }
 
 /// The data dump for this install and mod set: from the cache, or made now. `mods` is the
@@ -273,16 +280,16 @@ pub fn ensure_dump(install: &Install, mods: &BTreeMap<String, String>) -> Result
 pub fn ensure_words(install: &Install, mods: &BTreeMap<String, String>, language: &str) -> Result<PathBuf> {
     let dir = dump_folder(install, mods)?;
     let words = dir.join(format!("words-{language}.json"));
-    if cached_is_readable(&words) {
+    if cached_words_readable(&words) {
         log::info!("prototype words: cached {}", words.display());
         return Ok(words);
     }
     if words.is_file() {
-        log::warn!("prototype words: the cached {} can't be read, making it again", words.display());
+        log::warn!("prototype words: the cached {} can't be read or has no entities, making it again", words.display());
     }
     log::info!("prototype words: running factorio --dump-prototype-locale in {language}");
     let started = std::time::Instant::now();
-    let kinds = ["item", "recipe", "fluid", "item-group"];
+    let kinds = ["item", "recipe", "fluid", "item-group", "entity"];
     let files: Vec<String> = kinds.iter().map(|kind| format!("{kind}-locale.json")).collect();
     let joined = run_dump(install, "--dump-prototype-locale", Some(language), &files, |written| {
         let mut joined = serde_json::Map::new();
@@ -306,6 +313,15 @@ pub fn load_dump(path: &Path) -> Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_words_need_the_entity_kind() {
+        let old = serde_json::json!({"item": {"names": {}}, "recipe": {"names": {}}});
+        assert!(!words_have_entities(&old), "a cache from before the entities is made again");
+        let new = serde_json::json!({"item": {}, "entity": {"names": {"pipe": "Pipe"}}});
+        assert!(words_have_entities(&new));
+        assert!(!cached_words_readable(Path::new("/nonexistent/words-en.json")));
+    }
 
     #[test]
     fn config_dir_from_executable_path() {
@@ -363,16 +379,19 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_file_that_is_not_json_is_not_readable() {
+    fn a_cached_words_file_needs_json_and_the_entities() {
         let dir = std::env::temp_dir().join(format!("unleashed-install-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let good = dir.join("good.json");
         let bad = dir.join("bad.json");
-        write_whole(&good, br#"{"item": {}}"#).unwrap();
+        let old = dir.join("old.json");
+        write_whole(&good, br#"{"item": {}, "entity": {}}"#).unwrap();
         write_whole(&bad, b"{\"item\": ").unwrap();
-        assert!(cached_is_readable(&good));
-        assert!(!cached_is_readable(&bad), "a file that doesn't parse is made again");
-        assert!(!cached_is_readable(&dir.join("missing.json")));
+        write_whole(&old, br#"{"item": {}}"#).unwrap();
+        assert!(cached_words_readable(&good));
+        assert!(!cached_words_readable(&bad), "a file that doesn't parse is made again");
+        assert!(!cached_words_readable(&old), "a file without entities is made again");
+        assert!(!cached_words_readable(&dir.join("missing.json")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

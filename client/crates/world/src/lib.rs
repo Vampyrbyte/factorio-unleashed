@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
     CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, FloorItem,
-    GroundItem, Guns, NamedProtos, PickedUp, QueueEntry, Recipe, ServerMsg, Sky, States,
+    GroundItem, GuiState, Guns, NamedProtos, PickedUp, QueueEntry, Recipe, ServerMsg, Sky, States,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -325,6 +325,9 @@ pub struct World {
     pub main_filters: Vec<(u32, String)>,
     /// The character's guns and their ammo (`guns`); None until the bridge sends them, and after a new session.
     pub guns: Option<Guns>,
+    /// The open machine screen (`gui`), the last one the bridge sent; None when none is open. A `closed` for its
+    /// unit clears it, and so does a new session.
+    pub screen: Option<GuiState>,
     /// The hand-craftable recipes (`rdet`), sorted by group, subgroup and order, then name. Replaced only when a
     /// whole list has come (see [`World::recipe_part`]).
     pub recipes: Vec<Recipe>,
@@ -395,6 +398,7 @@ impl Default for World {
             trash_slots: Vec::new(),
             main_filters: Vec::new(),
             guns: None,
+            screen: None,
             recipes: Vec::new(),
             recipes_rev: 0,
             recipe_round: None,
@@ -424,6 +428,7 @@ impl World {
                 self.wind = None;
                 self.char_info = None;
                 self.guns = None;
+                self.screen = None;
                 self.recipes.clear();
                 self.recipe_round = None;
                 self.recipes_rev += 1;
@@ -591,6 +596,13 @@ impl World {
                 }
             }
             ServerMsg::Guns(g) => self.guns = Some(g.clone()),
+            // The last screen replaces the one before. Its closing ends the screen only when it is the same unit's.
+            ServerMsg::Gui(gui) if gui.closed => {
+                if self.screen.as_ref().is_some_and(|s| s.unit == gui.unit) {
+                    self.screen = None;
+                }
+            }
+            ServerMsg::Gui(gui) => self.screen = Some((**gui).clone()),
             ServerMsg::RecipeDetails { part, parts, recipes } => self.recipe_part(*part, *parts, recipes),
             ServerMsg::Craftable(list) => self.craftable = list.iter().cloned().collect(),
             ServerMsg::CraftQueue { progress, entries } => {
@@ -1547,6 +1559,23 @@ mod tests {
         let cleared = unleashed_protocol::parse_line(r#"{"t":"slots","l":{"main":[0]}}"#).unwrap();
         w.apply(cleared.tick, &cleared.msg);
         assert!(w.main_filters.is_empty());
+    }
+
+    #[test]
+    fn the_open_screen_is_the_last_gui_until_its_unit_closes_or_a_new_session() {
+        let mut w = World::default();
+        let open = unleashed_protocol::parse_line(r#"{"t":"gui","u":5,"p":3,"kind":"container","bar":4}"#).unwrap();
+        w.apply(open.tick, &open.msg);
+        assert_eq!(w.screen.as_ref().map(|s| (s.unit, s.bar)), Some((5, Some(4))));
+        let other = unleashed_protocol::parse_line(r#"{"t":"gui","u":9,"closed":true}"#).unwrap();
+        w.apply(other.tick, &other.msg);
+        assert!(w.screen.is_some(), "another unit's closing keeps it");
+        let closed = unleashed_protocol::parse_line(r#"{"t":"gui","u":5,"closed":true}"#).unwrap();
+        w.apply(closed.tick, &closed.msg);
+        assert!(w.screen.is_none(), "the same unit's closing clears it");
+        w.apply(open.tick, &open.msg);
+        w.apply(None, &welcome_message());
+        assert!(w.screen.is_none(), "a new session clears it");
     }
 
     #[test]

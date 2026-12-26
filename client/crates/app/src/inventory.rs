@@ -198,6 +198,8 @@ impl Layout {
         let (panel, top) = match role {
             Role::Main => (0, MAIN_TOP),
             Role::Trash => (1, TRASH_TOP),
+            // The chest's slots have no place in this window (chest.rs lays them out, CH2a).
+            Role::Chest => (0, MAIN_TOP),
         };
         self.at(Self::panel_x(panel) + INNER + SLOT * col, TITLE + top + SLOT * row, SLOT, SLOT)
     }
@@ -815,7 +817,7 @@ fn rest(s: HandStack, item: &str, left: u32) -> HandAfter {
 
 /// The `move` of `n` of the stack `s` into the slot clicked (`n` 0: the whole stack).
 fn move_to(s: HandStack, f: &Facts, n: u32) -> Command {
-    Command::Move { from: s.role, fi: s.slot, to: f.role, ti: f.slot, n }
+    Command::Move { from: s.role, fi: s.slot, to: f.role, ti: f.slot, n, unit: None }
 }
 
 /// A click that sends nothing.
@@ -918,7 +920,7 @@ fn with_key(button: Button, with: Modifiers, f: &Facts) -> Option<Click> {
     if f.own || (with == Modifiers::Ctrl && f.held == Some(item)) {
         return None;
     }
-    sends(Command::Transfer { from: f.role, fi: f.slot, kind }, HandAfter::Same)
+    sends(Command::Transfer { from: f.role, fi: f.slot, kind, unit: None }, HandAfter::Same)
 }
 
 /// How many items the slot `slot` (1-based) of `slots` holds (0 when it is empty or there is no such slot).
@@ -930,9 +932,11 @@ fn count_in(slots: &[Slot], slot: u32) -> u32 {
 /// table of the brief, row by row. None: nothing happens (the click is still the window's).
 pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view: &SlotsView) -> Option<Click> {
     let (role, slot) = at;
-    let cells = match role {
+    let cells: &[Slot] = match role {
         Role::Main => view.main,
         Role::Trash => view.trash,
+        // No chest is open yet (CH3 gives its slots): a click on one does nothing.
+        Role::Chest => &[],
     };
     let cell = cells.get((slot as usize).checked_sub(1)?)?;
     let stack = hand.shown_stack(view.main);
@@ -941,6 +945,7 @@ pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view
             match s.role {
                 Role::Main => view.main,
                 Role::Trash => view.trash,
+                Role::Chest => &[],
             },
             s.slot,
         ),
@@ -952,7 +957,7 @@ pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view
         here: cell.as_ref().map(|(item, n)| (item.as_str(), *n)),
         filter: match role {
             Role::Main => view.filters.iter().find(|(s, _)| *s == slot).map(|(_, item)| item.as_str()),
-            Role::Trash => None,
+            Role::Trash | Role::Chest => None,
         },
         held: hand.item.as_deref(),
         stack,
@@ -1208,11 +1213,11 @@ mod tests {
         let main = [item("iron-plate", 30), None];
         let whole = hand_from("iron-plate", 1, 30);
         let (send, after) = main_click(Button::Left, &whole, 2, &main).unwrap();
-        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 0 }");
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 0, unit: None }");
         assert_eq!(after, HandAfter::Empty);
         let part = hand_from("iron-plate", 1, 10);
         let (send, after) = main_click(Button::Left, &part, 2, &main).unwrap();
-        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 10 }");
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 10, unit: None }");
         assert_eq!(after, HandAfter::Empty);
     }
 
@@ -1230,7 +1235,7 @@ mod tests {
         let main = [item("iron-plate", 60), item("iron-plate", 70)];
         // Room 30 in slot 2: 30 go, 30 stay in the hand from slot 1.
         let (send, after) = main_click(Button::Left, &hand_from("iron-plate", 1, 60), 2, &main).unwrap();
-        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 30 }");
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 30, unit: None }");
         assert_eq!(after, holds("iron-plate", 1, 30));
         // No room: nothing at all.
         let full = [item("iron-plate", 60), item("iron-plate", 100)];
@@ -1241,7 +1246,7 @@ mod tests {
     fn left_with_a_whole_stack_swaps_and_holds_the_slot_s_stack_from_the_old_place() {
         let main = [item("stone", 20), item("iron-plate", 40)];
         let (send, after) = main_click(Button::Left, &hand_from("stone", 1, 20), 2, &main).unwrap();
-        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 0 }");
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 0, unit: None }");
         assert_eq!(after, holds("iron-plate", 1, 40), "the slot's stack, all of it, at the stack's old place");
     }
 
@@ -1277,7 +1282,7 @@ mod tests {
     fn right_puts_one_into_an_empty_slot_or_a_room_for_the_same_item() {
         let main = [item("iron-plate", 30), None];
         let (send, after) = main_click(Button::Right, &hand_from("iron-plate", 1, 3), 2, &main).unwrap();
-        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 1 }");
+        assert_eq!(send, "Move { from: Main, fi: 1, to: Main, ti: 2, n: 1, unit: None }");
         assert_eq!(after, holds("iron-plate", 1, 2));
         let stone = [item("stone", 50), item("stone", 50)];
         assert_eq!(main_click(Button::Right, &hand_from("stone", 1, 1), 2, &stone), None, "no room (50 is the stack)");
@@ -1329,19 +1334,19 @@ mod tests {
         let at = |button, with, slot| run(button, with, &empty, (Role::Main, slot), &main, &[]);
         assert_eq!(
             at(Button::Left, Modifiers::Shift, 1),
-            Some(("Transfer { from: Main, fi: 1, kind: Stack }".into(), HandAfter::Same))
+            Some(("Transfer { from: Main, fi: 1, kind: Stack, unit: None }".into(), HandAfter::Same))
         );
         assert_eq!(
             at(Button::Right, Modifiers::Shift, 1),
-            Some(("Transfer { from: Main, fi: 1, kind: Half }".into(), HandAfter::Same))
+            Some(("Transfer { from: Main, fi: 1, kind: Half, unit: None }".into(), HandAfter::Same))
         );
         assert_eq!(
             at(Button::Left, Modifiers::Ctrl, 1),
-            Some(("Transfer { from: Main, fi: 1, kind: All }".into(), HandAfter::Same))
+            Some(("Transfer { from: Main, fi: 1, kind: All, unit: None }".into(), HandAfter::Same))
         );
         assert_eq!(
             at(Button::Right, Modifiers::Ctrl, 1),
-            Some(("Transfer { from: Main, fi: 1, kind: AllHalf }".into(), HandAfter::Same))
+            Some(("Transfer { from: Main, fi: 1, kind: AllHalf, unit: None }".into(), HandAfter::Same))
         );
         assert_eq!(at(Button::Left, Modifiers::Shift, 3), None, "an empty slot: nothing");
         assert_eq!(at(Button::Middle, Modifiers::Shift, 1), None, "middle with Shift: nothing");
@@ -1393,7 +1398,7 @@ mod tests {
         let hand = hand_from("iron-plate", 1, 30);
         assert_eq!(
             run(Button::Left, Modifiers::None, &hand, (Role::Trash, 1), &main, &trash),
-            Some(("Move { from: Main, fi: 1, to: Trash, ti: 1, n: 0 }".into(), HandAfter::Empty))
+            Some(("Move { from: Main, fi: 1, to: Trash, ti: 1, n: 0, unit: None }".into(), HandAfter::Empty))
         );
         assert_eq!(run(Button::Middle, Modifiers::None, &hand, (Role::Trash, 1), &main, &trash), None);
     }

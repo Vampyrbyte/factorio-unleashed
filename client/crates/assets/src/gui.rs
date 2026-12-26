@@ -411,14 +411,17 @@ fn icon_layer(e: &Value) -> Option<Layer> {
     })
 }
 
-/// A utility sprite's layer from its `filename`, its `width` and `height` (or a square `size`), its `x` and `y` (0
-/// when absent), `scale` (1 when absent) and `tint`. None for any other form. Drawn at its own size: `w * scale`
-/// pixels at interface scale 1.
+/// A utility sprite's layer from its `filename`, its `width` and `height` (or a `size`: one number for a square, or
+/// `[w, h]`), its `x` and `y` (0 when absent), `scale` (1 when absent) and `tint`. None for any other form. Drawn at
+/// its own size: `w * scale` pixels at interface scale 1.
 fn sprite_layer(e: &Value) -> Option<Layer> {
     let file = e.get("filename")?.as_str()?;
     let (w, h) = match (num(e, "width"), num(e, "height")) {
         (Some(w), Some(h)) => (w, h),
-        _ => (num(e, "size")?, num(e, "size")?),
+        _ => {
+            let [w, h] = size_pair(e.get("size")?)?;
+            (w, h)
+        }
     };
     Some(Layer {
         rect: SpriteRect {
@@ -1005,11 +1008,13 @@ mod tests {
                 "tinted": {"filename": "c.png", "size": 16, "tint": [255, 0, 0, 255]},
                 "no_size": {"filename": "n.png"},
                 "half_size": {"filename": "n.png", "width": 16},
-                "no_file": {"size": 16}
+                "no_file": {"size": 16},
+                "pair": {"filename": "p.png", "size": [16, 8]}
             }}
         });
         let db = GuiDb::from_dump(&dump);
-        assert_eq!(db.sprites.len(), 3, "the three of a readable form");
+        assert_eq!(db.sprites.len(), 4, "the four of a readable form");
+        assert_eq!((db.sprites["pair"].rect.w, db.sprites["pair"].rect.h), (16, 8), "size as [w, h]");
         let hand = &db.sprites["hand_black"];
         assert_eq!((hand.rect.w, hand.rect.h, hand.rect.x, hand.rect.y), (64, 32, 4, 0));
         assert_eq!(hand.scale, 0.5);
@@ -1045,7 +1050,8 @@ mod tests {
         assert_eq!(db.frames.len(), typed("frame_style"));
         assert_eq!(db.icons.len(), stack_items);
         // The inventory window's pictures, buttons and frame, and an item's stack size.
-        for name in ["hand_black", "empty_trash_slot", "close"] {
+        // The chest window's lamp (its status light) comes as a size pair.
+        for name in ["hand_black", "empty_trash_slot", "close", "status_working", "status_not_working"] {
             assert!(db.sprites.contains_key(name), "sprite {name}");
         }
         for name in ["inventory_slot", "filter_inventory_slot", "close_button"] {

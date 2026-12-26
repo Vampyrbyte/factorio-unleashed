@@ -242,19 +242,33 @@ pub enum Command {
         page: u32,
     },
     /// Move `n` of the stack in `from`'s slot `fi` (1-based) into `to`'s slot `ti` (1-based): `n` 0 moves the whole
-    /// stack (`move`, no `n` sent then).
+    /// stack (`move`, no `n` sent then). `unit`: the open screen's entity (sent as `u`) when a role is its `chest`.
     Move {
         from: Role,
         fi: u32,
         to: Role,
         ti: u32,
         n: u32,
+        unit: Option<u64>,
     },
-    /// Factorio's Shift or Ctrl click on slot `fi` (1-based) of `from` (`xfer`): see `TransferKind`.
+    /// Factorio's Shift or Ctrl click on slot `fi` (1-based) of `from` (`xfer`): see `TransferKind`. `unit` as for
+    /// `Move`.
     Transfer {
         from: Role,
         fi: u32,
         kind: TransferKind,
+        unit: Option<u64>,
+    },
+    /// Open the machine screen of the entity `target` (`open`), within the character's reach.
+    Open {
+        target: Target,
+    },
+    /// Close the open machine screen (`close`).
+    CloseScreen,
+    /// Set the open chest's limit: machines may use its first `n` slots (`set_bar`).
+    SetBar {
+        unit: u64,
+        n: u32,
     },
     /// Set the main inventory slot `slot`'s filter (1-based) to `item`; "" clears it (`inv_filter`).
     InventoryFilter {
@@ -273,11 +287,13 @@ pub enum Command {
     },
 }
 
-/// A character inventory the window shows: the main inventory, or the trash slots.
+/// An inventory the window shows: a character's main inventory or trash slots, or the open chest's slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Main,
     Trash,
+    /// The open machine screen's chest (`gui`'s `chest` role).
+    Chest,
 }
 
 impl Role {
@@ -286,6 +302,7 @@ impl Role {
         match self {
             Role::Main => "main",
             Role::Trash => "trash",
+            Role::Chest => "chest",
         }
     }
 }
@@ -534,6 +551,9 @@ impl Session {
             | Command::QuickbarPage { .. }
             | Command::Move { .. }
             | Command::Transfer { .. }
+            | Command::Open { .. }
+            | Command::CloseScreen
+            | Command::SetBar { .. }
             | Command::InventoryFilter { .. }
             | Command::Craft { .. }
             | Command::CancelCraft { .. }) => command_json(&c),
@@ -782,14 +802,30 @@ fn command_json(c: &Command) -> Vec<Value> {
         Command::Respawn => json!({"t": "respawn"}),
         Command::QuickbarSet { slot, item } => json!({"t": "qb_set", "i": slot, "item": item}),
         Command::QuickbarPage { row, page } => json!({"t": "qb_page", "r": row, "p": page}),
-        Command::Move { from, fi, to, ti, n } => {
+        Command::Move { from, fi, to, ti, n, unit } => {
             let mut m = json!({"t": "move", "from": from.name(), "fi": fi, "to": to.name(), "ti": ti});
             if *n > 0 {
                 m["n"] = json!(n);
             }
+            if let Some(unit) = unit {
+                m["u"] = json!(unit);
+            }
             m
         }
-        Command::Transfer { from, fi, kind } => json!({"t": "xfer", "from": from.name(), "fi": fi, "k": kind.name()}),
+        Command::Transfer { from, fi, kind, unit } => {
+            let mut m = json!({"t": "xfer", "from": from.name(), "fi": fi, "k": kind.name()});
+            if let Some(unit) = unit {
+                m["u"] = json!(unit);
+            }
+            m
+        }
+        Command::Open { target: t } => {
+            let mut m = json!({"t": "open"});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            m
+        }
+        Command::CloseScreen => json!({"t": "close"}),
+        Command::SetBar { unit, n } => json!({"t": "set_bar", "u": unit, "n": n}),
         Command::InventoryFilter { slot, item } => json!({"t": "inv_filter", "i": slot, "item": item}),
         Command::Craft { recipe, n } => json!({"t": "craft", "recipe": recipe, "n": n}),
         Command::CancelCraft { i, n } => json!({"t": "cancel_craft", "i": i, "n": n}),
@@ -1188,18 +1224,41 @@ mod tests {
 
     #[test]
     fn the_inventory_commands_say_their_roles_slots_and_kinds() {
-        let whole = Command::Move { from: Role::Main, fi: 4, to: Role::Trash, ti: 1, n: 0 };
+        let whole = Command::Move { from: Role::Main, fi: 4, to: Role::Trash, ti: 1, n: 0, unit: None };
         assert_eq!(command_json(&whole), [json!({"t": "move", "from": "main", "fi": 4, "to": "trash", "ti": 1})]);
-        let one = Command::Move { from: Role::Trash, fi: 2, to: Role::Main, ti: 9, n: 1 };
+        let one = Command::Move { from: Role::Trash, fi: 2, to: Role::Main, ti: 9, n: 1, unit: None };
         assert_eq!(command_json(&one), [json!({"t": "move", "from": "trash", "fi": 2, "to": "main", "ti": 9, "n": 1})]);
-        let shift = Command::Transfer { from: Role::Main, fi: 1, kind: TransferKind::Stack };
+        let shift = Command::Transfer { from: Role::Main, fi: 1, kind: TransferKind::Stack, unit: None };
         assert_eq!(command_json(&shift), [json!({"t": "xfer", "from": "main", "fi": 1, "k": "stack"})]);
         for (kind, name) in
             [(TransferKind::Half, "half"), (TransferKind::All, "all"), (TransferKind::AllHalf, "allhalf")]
         {
-            let c = Command::Transfer { from: Role::Main, fi: 3, kind };
+            let c = Command::Transfer { from: Role::Main, fi: 3, kind, unit: None };
             assert_eq!(command_json(&c), [json!({"t": "xfer", "from": "main", "fi": 3, "k": name})]);
         }
+        let chest_move = Command::Move { from: Role::Chest, fi: 2, to: Role::Main, ti: 1, n: 0, unit: Some(7) };
+        assert_eq!(
+            command_json(&chest_move),
+            [json!({"t": "move", "from": "chest", "fi": 2, "to": "main", "ti": 1, "u": 7})],
+            "the unit goes with a chest's move"
+        );
+        let chest_shift = Command::Transfer { from: Role::Chest, fi: 4, kind: TransferKind::Half, unit: Some(7) };
+        assert_eq!(command_json(&chest_shift), [json!({"t": "xfer", "from": "chest", "fi": 4, "k": "half", "u": 7})]);
+    }
+
+    #[test]
+    fn the_screen_commands_say_their_target_and_limit() {
+        let target = Target { unit: 7, proto: 3, x: 512, y: -256 };
+        assert_eq!(
+            command_json(&Command::Open { target }),
+            [json!({"t": "open", "u": 7, "p": 3, "x": 512, "y": -256})]
+        );
+        assert_eq!(command_json(&Command::CloseScreen), [json!({"t": "close"})]);
+        assert_eq!(command_json(&Command::SetBar { unit: 7, n: 16 }), [json!({"t": "set_bar", "u": 7, "n": 16})]);
+    }
+
+    #[test]
+    fn the_inventory_filters_say_their_slot_and_item() {
         let set = Command::InventoryFilter { slot: 5, item: "iron-plate".into() };
         assert_eq!(command_json(&set), [json!({"t": "inv_filter", "i": 5, "item": "iron-plate"})]);
         let clear = Command::InventoryFilter { slot: 5, item: String::new() };

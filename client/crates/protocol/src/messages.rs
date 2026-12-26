@@ -243,6 +243,24 @@ pub struct GunSlot {
     pub magazine_size: u32,
 }
 
+/// One inventory's slots as `slots` gives them: `Some((item, count))` for a stack, None for an empty slot.
+pub type SlotList = Vec<Option<(String, u32)>>;
+
+/// The open machine screen (`gui`): the entity's unit, prototype id and kind (`container` for a chest...), its
+/// status (`status`, None when the bridge gives none), its inventories by role (`slots`, each as `slots` gives its
+/// list), and the limit on its slots (`bar`: how many machines may use; the slot count when none is set).
+/// `closed` with the unit `u`: the screen of that unit was closed, and the other fields are left out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuiState {
+    pub unit: u64,
+    pub proto: u32,
+    pub kind: String,
+    pub status: Option<String>,
+    pub slots: Vec<(String, SlotList)>,
+    pub bar: Option<u32>,
+    pub closed: bool,
+}
+
 /// A moving entity (`mv`): `[unit, proto, x, y, orientation?]`.
 #[derive(Debug, Clone)]
 pub struct Mover {
@@ -689,6 +707,8 @@ pub enum ServerMsg {
     },
     /// `guns`: the character's guns and their ammo (a vehicle's, when it sits in one).
     Guns(Guns),
+    /// `gui`: the open machine screen, or its closing (see [`GuiState`]).
+    Gui(Box<GuiState>),
     /// `msg`: a line the bridge has for the player (why a mine was refused...).
     Notice(String),
     /// `hist`: the bridge remembers an action (building, mining...) as `id`, for undo and redo (`Command::Undo`).
@@ -896,6 +916,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                 entries: queue_entries(&v),
             },
             "guns" => guns(&v),
+            "gui" => ServerMsg::Gui(Box::new(gui(&v))),
             "shot" => ServerMsg::Shot(shot(&v)?),
             "pj" => ServerMsg::Flying(flying(&v)),
             "msg" => ServerMsg::Notice(v.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
@@ -956,16 +977,20 @@ fn entity_ref(v: &Value) -> Result<EntityRef> {
 /// else (an empty slot's `0`, a malformed entry) as `None`. `None` when there is no such list.
 fn main_slots(v: &Value, role: &str) -> Option<Vec<Option<(String, u32)>>> {
     let list = v.get("l")?.get(role)?.as_array()?;
-    Some(
-        list.iter()
-            .map(|slot| {
-                let a = slot.as_array()?;
-                let item = a.first()?.as_str()?.to_string();
-                let count = u32::try_from(a.get(1)?.as_u64()?).ok()?;
-                Some((item, count))
-            })
-            .collect(),
-    )
+    Some(slot_list(list))
+}
+
+/// One inventory's slot list, as `slots` gives it: each `[item, count, ...]` as `Some((item, count))`, anything
+/// else (an empty slot's `0`, a malformed entry) as `None`.
+fn slot_list(list: &[Value]) -> SlotList {
+    list.iter()
+        .map(|slot| {
+            let a = slot.as_array()?;
+            let item = a.first()?.as_str()?.to_string();
+            let count = u32::try_from(a.get(1)?.as_u64()?).ok()?;
+            Some((item, count))
+        })
+        .collect()
 }
 
 /// `slots`' filters `fl`: each `[slot, item]` (slot 1-based) as `(slot, item)`; malformed entries are left out.
@@ -1135,6 +1160,26 @@ fn guns(v: &Value) -> ServerMsg {
         slots,
         vehicle: v.get("v").and_then(Value::as_u64),
     })
+}
+
+/// `gui`: the screen's unit, prototype, kind, status, `slots` (an object from role to a slot list; `{}` or `[]`
+/// for none, and a role whose list is not one is left out), and `bar`. A missing field is 0, "" or None.
+fn gui(v: &Value) -> GuiState {
+    let slots = match v.get("slots").and_then(Value::as_object) {
+        Some(roles) => {
+            roles.iter().filter_map(|(role, list)| Some((role.clone(), slot_list(list.as_array()?)))).collect()
+        }
+        None => Vec::new(),
+    };
+    GuiState {
+        unit: v.get("u").and_then(Value::as_u64).unwrap_or(0),
+        proto: v.get("p").and_then(Value::as_u64).unwrap_or(0) as u32,
+        kind: v.get("kind").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        status: v.get("status").and_then(Value::as_str).map(str::to_owned),
+        slots,
+        bar: v.get("bar").and_then(Value::as_u64).and_then(|b| u32::try_from(b).ok()),
+        closed: v.get("closed").and_then(Value::as_bool).unwrap_or(false),
+    }
 }
 
 /// The repair tool rows of `iuse`: `[item, "h", speed, durability]`, as the item names. Other rows are left out.
@@ -1776,6 +1821,41 @@ mod tests {
         assert_eq!((main, trash, filters.len()), (Some(want), None, 0));
         let env = parse_line(r#"{"t":"slots","l":{}}"#).unwrap();
         assert!(matches!(env.msg, ServerMsg::Slots { main: None, trash: None, .. }));
+    }
+
+    #[test]
+    fn gui_gives_the_screen_its_slots_limit_and_status() {
+        let line = r#"{"t":"gui","u":5,"p":12,"kind":"container","status":"normal","inv":{},"slots":{"chest":[["iron-plate",50],0],"trash":[]},"bar":1}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!((gui.unit, gui.proto, gui.kind.as_str()), (5, 12, "container"));
+        assert_eq!((gui.status.as_deref(), gui.bar, gui.closed), (Some("normal"), Some(1), false));
+        let chest = vec![Some(("iron-plate".to_string(), 50)), None];
+        assert!(gui.slots.contains(&("chest".to_string(), chest)), "the chest's slots by role");
+        assert!(gui.slots.contains(&("trash".to_string(), Vec::new())), "an empty list is kept");
+    }
+
+    #[test]
+    fn gui_closed_has_only_its_unit_and_an_empty_slots_object_is_none() {
+        let ServerMsg::Gui(gui) = parse_line(r#"{"t":"gui","u":5,"closed":true}"#).unwrap().msg else {
+            panic!("not gui")
+        };
+        assert_eq!(
+            *gui,
+            GuiState {
+                unit: 5,
+                proto: 0,
+                kind: String::new(),
+                status: None,
+                slots: Vec::new(),
+                bar: None,
+                closed: true,
+            }
+        );
+        let ServerMsg::Gui(gui) = parse_line(r#"{"t":"gui","u":6,"slots":[],"bar":70000000000}"#).unwrap().msg else {
+            panic!("not gui")
+        };
+        assert!(gui.slots.is_empty());
+        assert_eq!(gui.bar, None, "a limit too big for a u32 is none");
     }
 
     #[test]
