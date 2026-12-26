@@ -82,9 +82,13 @@ def state_request(case, x, y, r):
     """The `state` request for a case: its position and radius, and the floor spots its expect names (`floors`,
     the [dx, dy] of each, left out when there are none)."""
     request = {"t": "state", "x": x, "y": y, "r": r}
-    spots = [[dx, dy] for dx, dy, _ in case.get("expect", {}).get("floors", [])]
+    expect = case.get("expect", {})
+    spots = [[dx, dy] for dx, dy, _ in expect.get("floors", [])]
     if spots:
         request["floors"] = spots
+    # A chest is asked for by its spot, `chest` = [dx, dy] in the case's expect, when the expect names its slots or limit.
+    if "chest" in expect and ("chest_slots" in expect or "chest_bar" in expect):
+        request["chest"] = list(expect["chest"])
     return request
 
 
@@ -237,6 +241,17 @@ def judge(case, before, after, log_text):
             reasons.append(f"slot {slot}: {got}, expected empty")
         elif want is not None and got != list(want):
             reasons.append(f"slot {slot}: {got}, expected {list(want)}")
+
+    # The chest's slots after the script, as `slots` (null for an empty slot), and its limit as its usable slots.
+    got_chest = after.get("chest_slots") or {}
+    for slot, want in (expect.get("chest_slots") or {}).items():
+        got = got_chest.get(str(slot))
+        if want is None and got is not None:
+            reasons.append(f"chest slot {slot}: {got}, expected empty")
+        elif want is not None and got != list(want):
+            reasons.append(f"chest slot {slot}: {got}, expected {list(want)}")
+    if "chest_bar" in expect and after.get("chest_bar") != expect["chest_bar"]:
+        reasons.append(f"chest_bar: {after.get('chest_bar')}, expected {expect['chest_bar']}")
 
     # The main inventory's slot filters after the script: each named slot's item, or null for no filter.
     got_filters = after.get("filters") or {}
@@ -628,6 +643,14 @@ def self_test():
     assert judge({"expect": {"queue": []}}, reply(), dict(reply(), queue=[]), started) == []
     assert judge({"expect": {"queue": []}}, reply(), dict(reply(), queue={}), started) == []
     assert judge({"expect": {"queue": []}}, reply(), dict(reply(), queue=queue_got), started) != []
+    # A chest's state request is asked for by its spot when the expect names its slots or limit; nothing else is.
+    assert state_request({"expect": {"chest": [-3, -3], "chest_slots": {"1": None}}}, 1.0, 2.0, 5)["chest"] == [-3, -3]
+    assert "chest" not in state_request({"expect": {"chest_bar": 3}}, 1.0, 2.0, 5)
+    chest_case = {"expect": {"chest_slots": {"1": ["iron-plate", 60], "2": None}, "chest_bar": 2}}
+    right = dict(reply(), chest_slots={"1": ["iron-plate", 60]}, chest_bar=2)
+    assert judge(chest_case, reply(), right, started) == [], "the chest as expected"
+    assert judge(chest_case, reply(), dict(reply(), chest_slots={}, chest_bar=32), started) == [
+        "chest slot 1: None, expected ['iron-plate', 60]", "chest_bar: 32, expected 2"], "a chest that is empty"
     # A screenshot step is the client's own: it passes through unchanged, with its file name.
     assert in_tiles({"shot": "after.png"}, 3, -4) == {"shot": "after.png"}
     assert in_tiles({"mouse": [1, 2]}, 3, -4) == {"mouse": [4.5, -1.5]}

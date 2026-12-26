@@ -2263,6 +2263,9 @@ end
 -- "trash" is {NAME: COUNT} for the character's trash slots; "slots" is {"N": [NAME, COUNT]} for each filled slot N of
 -- the main inventory; "filters" is {"N": NAME} for each main slot with a filter. All are read from the game.
 -- "queue" is the character's crafting queue as [[NAME, COUNT, PREREQUISITE], ...] (see queue_state).
+-- With "chest", a [dx, dy], the reply has "chest_slots" ({"N": [NAME, COUNT]} for the filled slots of the chest at
+-- (X + dx, Y + dy), as "slots" does) and "chest_bar" (the chest's limit as its usable slots: get_bar() - 1). Both are
+-- left out when the request has no "chest", and nil when there is no chest there.
 local function quickbar_state(player)
   local items = {}
   for i = 1, 100 do
@@ -2303,6 +2306,27 @@ local function inventory_state(player)
     end
   end
   return trash, slots, filters
+end
+
+-- The chest at the tile (x, y) as its filled slots {"N": [NAME, COUNT]} and its limit: get_bar() - 1, the slots that
+-- take items (the whole chest's count when there is no limit). Both nil when no container is there. Read by pcall,
+-- as the other inventories are.
+local function chest_state(surface, x, y)
+  local found = surface.find_entities_filtered {
+    area = { { x, y }, { x + 1, y + 1 } },
+    type = { "container", "logistic-container" },
+  }
+  local e = found[1]
+  if not e then return nil, nil end
+  local slots = {}
+  local okc, inv = pcall(function() return e.get_inventory(defines.inventory.chest) end)
+  if not okc or not inv then return {}, nil end
+  for i = 1, #inv do
+    local stack = inv[i]
+    if stack.valid_for_read then slots[tostring(i)] = { stack.name, stack.count } end
+  end
+  local okb, bar = pcall(function() return inv.get_bar() end)
+  return slots, (okb and bar) and bar - 1 or nil
 end
 
 local function state(msg)
@@ -2383,10 +2407,16 @@ local function state(msg)
   local unit = character and character.unit_number or 0
   local quickbar, quickbar_pages = quickbar_state(player)
   local trash, slots, filters = inventory_state(player)
+  -- The chest at [dx, dy] of the request, when it is asked for: its slots and its limit.
+  local chest_slots, chest_bar
+  if type(msg.chest) == "table" then
+    chest_slots, chest_bar = chest_state(player.surface, cx + math.floor(tonumber(msg.chest[1]) or 0),
+      cy + math.floor(tonumber(msg.chest[2]) or 0))
+  end
   return {
     t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
     character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages, trash = trash, slots = slots,
-    filters = filters, queue = queue_state(character),
+    filters = filters, queue = queue_state(character), chest_slots = chest_slots, chest_bar = chest_bar,
     -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.
     stands = character and { dx = round256(character.position.x - cx), dy = round256(character.position.y - cy) } or nil,
   }
