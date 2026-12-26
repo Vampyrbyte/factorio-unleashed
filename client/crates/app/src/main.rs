@@ -8,6 +8,7 @@ mod belt_sim;
 mod belts;
 mod camera;
 mod chest;
+mod chooser;
 mod control;
 mod craft_queue;
 mod crafting;
@@ -384,6 +385,9 @@ struct App {
     /// The chest window of an open machine screen, shown while the character window is shut: what it was last drawn
     /// from.
     chest: chest::Window,
+    /// The recipe chooser's drawing, and the panel of its groups (kept while the machine window is open).
+    chooser: chooser::Window,
+    chooser_panel: crafting::Panel,
     /// The chest window's open state: the press waiting for its screen, and the unit whose window is open.
     chest_session: chest::Session,
     /// The mouse buttons the chest window took on a press: their releases are its too.
@@ -440,6 +444,8 @@ impl App {
             bar_held: quickbar::Held::default(),
             inventory: inventory::Window::default(),
             chest: chest::Window::default(),
+            chooser: chooser::Window::default(),
+            chooser_panel: crafting::Panel::default(),
             chest_session: chest::Session::default(),
             chest_held: quickbar::Held::default(),
             chest_aiming: false,
@@ -1332,6 +1338,25 @@ impl App {
                     aim: chest_aim,
                 });
                 changed |= self.chest.update(ui, renderer, game.gui_db(), chest_view.as_ref());
+                // The recipe chooser, over a crafter with no recipe; its panel starts anew for each opening.
+                if screen.is_none() {
+                    self.chooser_panel = crafting::Panel::default();
+                }
+                let chooser_kind = screen.and_then(|s| game.world.entity_protos.get(&s.proto)).map(|p| p.kind.as_str());
+                let chooser_on = screen.filter(|s| chooser::shown(s, chooser_kind)).is_some();
+                let chooser_pages = crafting::pages(&game.world.recipes, |_| true);
+                let chooser_view = chooser_on.then(|| chooser::View {
+                    window: renderer.size(),
+                    scale: window.scale_factor(),
+                    bar_height: quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows)
+                        .bar()[3],
+                    recipes: &game.world.recipes,
+                    pages: &chooser_pages,
+                    panel: &self.chooser_panel,
+                    cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
+                    title: game.words().map_or("", |w| w.ui("gui-assembling-machine", "select-recipe")),
+                });
+                changed |= self.chooser.update(ui, renderer, game.gui_db(), chooser_view.as_ref());
                 // The item in the hand hangs at the mouse while the mouse is over the interface.
                 let held_item = game.hand.item.as_deref().zip(over_ui.then_some([self.cursor.x, self.cursor.y]));
                 let shown =
@@ -1350,6 +1375,7 @@ impl App {
                     let quads = [
                         self.inventory.quads(),
                         self.chest.quads(),
+                        self.chooser.quads(),
                         self.bar.quads(),
                         self.craft_queue.quads(),
                         self.hand_item.quads(),
@@ -1774,6 +1800,29 @@ impl App {
         let window = self.window.as_ref()?;
         let scale = window.scale_factor();
         let mouse = (self.cursor.x, self.cursor.y);
+        // The recipe chooser's cells and tabs have the crafting panel's boxes (see `chooser_point`).
+        if let Some((rect, _)) = self.chooser_geometry() {
+            let (hit, pages) = self.chooser_point()?;
+            let grid = chooser::grid(rect, scale, &pages, &self.chooser_panel);
+            return match hit {
+                chooser::Hit::Crafting(crafting::Hit::Recipe { row, col }) => {
+                    let page = self.chooser_panel.page(&pages)?;
+                    let index = *pages[page].rows.get(row)?.get(col)?;
+                    let recipe = game.world.recipes.get(index)?;
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Recipe(recipe.name.clone()),
+                        anchor: grid.cell(row, col),
+                        shift: tooltip::SLOT_SHIFT * scale,
+                    })
+                }
+                chooser::Hit::Crafting(crafting::Hit::Tab(n)) => Some(tooltip::Target {
+                    subject: tooltip::Subject::Group(pages.get(n)?.group.clone()),
+                    anchor: tooltip::group_anchor(mouse, scale),
+                    shift: 0.0,
+                }),
+                _ => None,
+            };
+        }
         // The chest window is over the character's (it is shown only with the character window shut).
         if let Some(layout) = self.chest_layout() {
             self.chest_screen()?;
@@ -1933,6 +1982,83 @@ impl App {
     /// The chest window's share of an input, while it is shown. It has the mouse on the whole screen and takes the
     /// wheel, and does nothing with it; a press on its close button closes it. E and Escape close it too. The bar's
     /// presses are the bar's (`bar_input`), and so are their releases. True when the window took it.
+    /// The chooser shown over the open screen, when it is shown (see [`chooser::shown`]).
+    fn chooser_screen(&self) -> Option<&unleashed_protocol::GuiState> {
+        let screen = self.chest_screen()?;
+        let kind = self.game.as_ref()?.world.entity_protos.get(&screen.proto).map(|p| p.kind.as_str());
+        chooser::shown(screen, kind).then_some(screen)
+    }
+
+    /// The chooser's window rectangle and scale now, while it is shown.
+    fn chooser_geometry(&self) -> Option<([f64; 4], f64)> {
+        self.chooser_screen()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let scale = window.scale_factor();
+        let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows).bar();
+        Some((chooser::window(renderer.size(), scale, bar[3]), scale))
+    }
+
+    /// The chooser's hit at the cursor, and the pages it was made from (`chooser_pages`), while it is shown.
+    fn chooser_point(&self) -> Option<(chooser::Hit, Vec<crafting::Page>)> {
+        if !self.cursor_inside {
+            return None;
+        }
+        let (rect, scale) = self.chooser_geometry()?;
+        let game = self.game.as_ref()?;
+        let pages = crafting::pages(&game.world.recipes, |_| true);
+        let grid = chooser::grid(rect, scale, &pages, &self.chooser_panel);
+        let hit = chooser::hit((self.cursor.x, self.cursor.y), rect, scale, &grid)?;
+        Some((hit, pages))
+    }
+
+    /// The chooser's share of an input, while it is shown: it has the mouse, and takes the wheel over its grid (its
+    /// groups scroll). A press on its close button closes the whole machine window; a press on a tab opens it; a plain
+    /// left press on a recipe chooses it (`set_recipe`). Nothing else, and no slot of the window, is clicked.
+    fn chooser_input(&mut self, input: Input) -> bool {
+        let point = self.chooser_point();
+        match input {
+            Input::WheelUp | Input::WheelDown => {
+                let Some((chooser::Hit::Crafting(_) | chooser::Hit::Window, pages)) = point else { return true };
+                let by = if input == Input::WheelUp { -1 } else { 1 };
+                if let Some(page) = self.chooser_panel.page(&pages) {
+                    let rows = pages[page].rows.len();
+                    self.chooser_panel.scroll_by(by, rows);
+                }
+            }
+            Input::Mouse(button) => {
+                let button = match button {
+                    MouseButton::Left => quickbar::Button::Left,
+                    MouseButton::Right => quickbar::Button::Right,
+                    MouseButton::Middle => quickbar::Button::Middle,
+                    _ => quickbar::Button::Other,
+                };
+                let with = self.window_modifiers().unwrap_or(inventory::Modifiers::None);
+                match point {
+                    Some((chooser::Hit::Close, _)) if button == quickbar::Button::Left => self.close_chest(),
+                    Some((chooser::Hit::Crafting(hit), pages)) => {
+                        let Some(game) = self.game.as_ref() else { return true };
+                        let action =
+                            chooser::click(button, with, hit, &pages, &self.chooser_panel, &game.world.recipes);
+                        match action {
+                            chooser::Action::Nothing => {}
+                            chooser::Action::Open(group) => self.chooser_panel.open(&group),
+                            chooser::Action::Choose(recipe) => {
+                                if let Some(unit) = self.chest_session.open_unit() {
+                                    game.send(Command::SetRecipe { unit, recipe: Some(recipe.clone()) });
+                                    log::info!("window: machine recipe {recipe} chosen");
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
     fn chest_input(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
         if !pressed && matches!(input, Input::Mouse(_)) {
             return self.chest_held.release(&input);
@@ -1943,6 +2069,9 @@ impl App {
         if matches!(input, Input::Key(KeyCode::Escape)) || self.keybinds.pressed(Control::OpenCharacter, input, mods) {
             self.close_chest();
             return true;
+        }
+        if self.chooser_screen().is_some() && matches!(input, Input::Mouse(_) | Input::WheelUp | Input::WheelDown) {
+            return self.chooser_input(input);
         }
         if !matches!(input, Input::Mouse(_) | Input::WheelUp | Input::WheelDown) || self.gate_hit().is_some() {
             return false;
