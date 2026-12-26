@@ -38,6 +38,7 @@ mod quickbar;
 mod smoke;
 mod stats;
 mod terrain;
+mod tooltip;
 mod ui;
 mod underground_drag;
 mod underground_hand;
@@ -382,6 +383,8 @@ struct App {
     craft_queue: craft_queue::Queue,
     /// The item in the hand beside the mouse, as it was last drawn.
     hand_item: quickbar::HandItem,
+    /// The info box of what the mouse is over, drawn over everything.
+    tooltip: tooltip::Tooltip,
     /// The file names the `shot` steps asked for since the last frame: the frame drawn next is written under each.
     script_shot: Vec<String>,
     /// The folder of the script, where `shot` files go.
@@ -423,6 +426,7 @@ impl App {
             inventory_held: quickbar::Held::default(),
             craft_queue: craft_queue::Queue::default(),
             hand_item: quickbar::HandItem::default(),
+            tooltip: tooltip::Tooltip::default(),
             script_shot: Vec::new(),
             script_dir,
             script_writes: Vec::new(),
@@ -1074,6 +1078,7 @@ impl App {
         let window_open = self.window_covers();
         // The held actions wait while the last cursor point is on the bar, also after the mouse has left the window.
         let held_over_ui = self.interface_point();
+        let tip_target = self.tooltip_target();
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
         // Wait for an image first, then gather the newest state: less latency than the other
         // way round (the wait is up to a frame).
@@ -1182,10 +1187,23 @@ impl App {
                 let shown =
                     held_item.map(|(item, at)| (item, inventory::hand_count(&game.hand, &game.world.main_slots), at));
                 changed |= self.hand_item.update(ui, renderer, game.gui_db(), shown, window.scale_factor());
+                let tip_view = tooltip::View {
+                    window: renderer.size(),
+                    scale: window.scale_factor(),
+                    target: tip_target,
+                    recipes: &game.world.recipes,
+                    main: &game.world.main_slots,
+                };
+                changed |= self.tooltip.update(ui, renderer, game.gui_db().zip(game.words()), &tip_view);
                 if changed {
-                    let quads =
-                        [self.inventory.quads(), self.bar.quads(), self.craft_queue.quads(), self.hand_item.quads()]
-                            .concat();
+                    let quads = [
+                        self.inventory.quads(),
+                        self.bar.quads(),
+                        self.craft_queue.quads(),
+                        self.hand_item.quads(),
+                        self.tooltip.quads(),
+                    ]
+                    .concat();
                     renderer.set_ui(&quads);
                 }
             }
@@ -1436,6 +1454,69 @@ impl App {
     /// character window, while it is open, has the whole screen.
     fn interface_point(&self) -> bool {
         self.gate_point().is_some() || self.window_covers()
+    }
+
+    /// What the mouse is over, for its info box: nothing while an item is in the hand. With the character window
+    /// open, its slots, recipes and group tabs; else the queue's entries and the bar's filled slots.
+    fn tooltip_target(&self) -> Option<tooltip::Target> {
+        let game = self.game.as_ref()?;
+        if game.hand.item.is_some() || !self.cursor_inside {
+            return None;
+        }
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let scale = window.scale_factor();
+        let mouse = (self.cursor.x, self.cursor.y);
+        if self.window_covers() {
+            let layout = self.window_layout()?;
+            return match self.window_point()? {
+                inventory::Hit::Slot { role, slot } => {
+                    let slots = match role {
+                        Role::Main => &game.world.main_slots,
+                        Role::Trash => &game.world.trash_slots,
+                    };
+                    let (name, _) = slots.get(slot as usize - 1)?.as_ref()?;
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Item(name.clone()),
+                        anchor: layout.slot(role, slot),
+                        shift: 0.0,
+                    })
+                }
+                inventory::Hit::Crafting(crafting::Hit::Recipe { row, col }) => {
+                    let pages = self.inventory.crafting_pages();
+                    let page = self.inventory.crafting().page(pages)?;
+                    let index = *pages[page].rows.get(row)?.get(col)?;
+                    let recipe = game.world.recipes.get(index)?;
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Recipe(recipe.name.clone()),
+                        anchor: self.crafting_grid(&layout).cell(row, col),
+                        shift: tooltip::SLOT_SHIFT * scale,
+                    })
+                }
+                inventory::Hit::Crafting(crafting::Hit::Tab(n)) => {
+                    let group = self.inventory.crafting_pages().get(n)?.group.clone();
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Group(group),
+                        anchor: tooltip::group_anchor(mouse, scale),
+                        shift: 0.0,
+                    })
+                }
+                _ => None,
+            };
+        }
+        if let Some(n) = self.queue_point() {
+            let entry = game.world.craft_queue.get(n)?;
+            return Some(tooltip::Target {
+                subject: tooltip::Subject::Recipe(entry.recipe.clone()),
+                anchor: self.queue_layout()?.slot(n),
+                shift: tooltip::SLOT_SHIFT * scale,
+            });
+        }
+        let quickbar::Hit::Slot { row, col } = self.bar_point()? else { return None };
+        let index = quickbar::slot_index(&game.world.quickbar_pages, row, col);
+        let name = game.world.quickbar.get(index).filter(|name| !name.is_empty())?;
+        let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows);
+        Some(tooltip::Target { subject: tooltip::Subject::Item(name.clone()), anchor: bar.slot(row, col), shift: 0.0 })
     }
 
     /// Whether the character window is open and can be seen: then it has the mouse everywhere.

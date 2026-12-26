@@ -133,6 +133,9 @@ fn piece(v: &Value, sheet: &Sheet) -> Option<Piece> {
         return None;
     };
     let edge = |key: &str| num(v, key).unwrap_or(0.0) as f32;
+    // The layer's opacity (a graphical set's, such as a frame's) multiplies the tint's alpha.
+    let mut tint = tint_of(v, centre_only);
+    tint[3] *= num(v, "opacity").unwrap_or(1.0) as f32;
     Some(Piece {
         file,
         x,
@@ -141,7 +144,7 @@ fn piece(v: &Value, sheet: &Sheet) -> Option<Piece> {
         centre,
         size,
         scale: num(v, "scale").or(centre_only.and_then(|c| num(c, "scale"))).map_or(sheet.scale, |s| s as f32),
-        tint: tint_of(v, centre_only),
+        tint,
         outer: v.get("draw_type").and_then(Value::as_str) == Some("outer"),
         shift: [
             edge("top_outer_border_shift"),
@@ -821,6 +824,15 @@ mod tests {
         assert_eq!(own_centre_only.scale, 0.25, "the centre's scale");
         let plain = piece(&json!({"center": {"position": [1, 2], "size": [1, 1]}}), &sheet()).unwrap();
         assert_eq!((plain.scale, plain.tint), (0.5, [1.0; 4]), "the sheet's scale, white");
+    }
+
+    #[test]
+    fn a_layer_opacity_multiplies_the_tint_alpha() {
+        let faded =
+            piece(&json!({"position": [1, 2], "corner_size": 4, "tint": [1, 0, 0, 0.5], "opacity": 0.5}), &sheet());
+        assert!(near(faded.unwrap().tint, [1.0, 0.0, 0.0, 0.25]));
+        let plain = piece(&json!({"position": [1, 2], "corner_size": 4}), &sheet()).unwrap();
+        assert_eq!(plain.tint, [1.0; 4], "no opacity: the tint as it was");
     }
 
     #[test]

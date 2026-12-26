@@ -1,0 +1,946 @@
+//! The info boxes: the small pictures that show what the mouse is over (an item, a recipe, a crafting group), as the
+//! game shows them. What a box says comes from the prototype data, the words and the inventory. The text of a box is
+//! made here as parts (`Tip`), laid out and placed by pure functions that are tested, and drawn through `ui`.
+
+use std::collections::{BTreeMap, HashMap};
+
+use unleashed_assets::Words;
+use unleashed_assets::gui::GuiDb;
+use unleashed_protocol::{Part as Ingredient, Recipe};
+use unleashed_render::{Renderer, UiQuad};
+
+use crate::hand::Slot;
+use crate::ui::{Align, BLACK, TextAt, Ui, WHITE};
+
+/// The box's side padding: a line's text is this far from its edges (px at interface scale 1).
+const SIDE: f64 = 8.0;
+/// The gap above a body's first line, which is then 14 from the body's top to its middle.
+const TOP_PAD: f64 = 4.0;
+/// The heights of the parts (px at interface scale 1).
+const TITLE_H: f64 = 30.0;
+const LINE_H: f64 = 20.0;
+const ROW_H: f64 = 36.0;
+const LINE_PART_H: f64 = 8.0;
+const GAP_H: f64 = 5.0;
+/// Texts wrap at this width, and a recipe's rows and crafting time start this far in.
+const WRAP: f64 = 356.0;
+const INDENT: f64 = 44.0;
+/// Where a row's icon's top sits in its row.
+const ROW_ICON_TOP: f64 = 2.0;
+/// The distance from a recipe's box to its product's box, and the group box's offset from the mouse (px at scale 1).
+pub const PRODUCT_GAP: f64 = 5.0;
+pub const GROUP_OFFSET: [f64; 2] = [20.0, 22.0];
+/// The distance from a slot to the box of a recipe or a queue entry (px at scale 1).
+pub const SLOT_SHIFT: f64 = 8.0;
+
+/// The label colour (255, 230, 192), and the colours of a row (248, 167, 56 orange; 254, 141, 141 red).
+const LABEL: [f32; 4] = [1.0, 230.0 / 255.0, 192.0 / 255.0, 1.0];
+const ORANGE: [f32; 4] = [248.0 / 255.0, 167.0 / 255.0, 56.0 / 255.0, 1.0];
+const RED: [f32; 4] = [254.0 / 255.0, 141.0 / 255.0, 141.0 / 255.0, 1.0];
+/// The thin rule between a recipe's ingredients and its time (118 grey).
+const RULE: [f32; 4] = [118.0 / 255.0, 118.0 / 255.0, 118.0 / 255.0, 1.0];
+/// The two pixels of a body line: a dark one above a light one. Our own picks: the game's are not measured.
+const DARK: [f32; 4] = [0.0, 0.0, 0.0, 0.6];
+const LIGHT: [f32; 4] = [1.0, 1.0, 1.0, 0.2];
+
+/// The icon a row shows: an item's, or a fluid's (which has none for now).
+#[derive(Clone, Debug, PartialEq)]
+pub enum IconOf {
+    Item(String),
+    Fluid(String),
+}
+
+/// A row's colour: white when enough is in the inventory, orange when it can be made by hand, red when it can't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowColour {
+    White,
+    Orange,
+    Red,
+}
+
+/// One part of an info box. Labels are given without their colon: the box adds it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
+    /// The box's title, on its own band above the body.
+    Title(String),
+    /// A text, wrapped at 356 pixels.
+    Text(String),
+    /// A label and its value on one line ("Stack size: 100").
+    Pair { label: String, value: String },
+    /// A heading ("Ingredients:").
+    Heading(String),
+    /// An ingredient or a product: its icon, its amount ("1 ×") and its name, in a colour.
+    Row { icon: IconOf, amount: String, name: String, colour: RowColour },
+    /// A crafting time: its number is drawn bold ("0.5 s Crafting time").
+    Time(String),
+    /// The body line: a dark pixel above a light one, across the box.
+    Line,
+    /// The thin grey rule across a recipe's rows, from the indent.
+    Rule,
+    /// Blank space.
+    #[allow(dead_code)]
+    Gap,
+}
+
+/// What a box says: its parts in order. The first part is the title when it is a `Title`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tip {
+    pub parts: Vec<Part>,
+}
+
+/// What a box is about, as the mouse sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Subject {
+    Item(String),
+    Recipe(String),
+    Group(String),
+}
+
+/// A box to show: what it is about, and where it hangs. `anchor` is a rectangle in window pixels (a slot's, or a
+/// point's with no size); the box goes to the anchor's right (plus `shift`) and below, else above. Window pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub subject: Subject,
+    pub anchor: [f64; 4],
+    pub shift: f64,
+}
+
+/// The box of an item: its name, its description when it has one, and its stack size.
+pub fn item_tip(name: &str, words: &Words, stack_sizes: &HashMap<String, u32>) -> Tip {
+    let mut parts = vec![Part::Title(words.item(name).to_string())];
+    let description = words.items.get(name).map_or("", |word| word.description.as_str());
+    if !description.is_empty() {
+        parts.push(Part::Text(description.to_string()));
+    }
+    if let Some(n) = stack_sizes.get(name) {
+        parts.push(Part::Pair { label: words.ui("description", "stack-size").to_string(), value: n.to_string() });
+    }
+    Tip { parts }
+}
+
+/// The box of a recipe: its name with "(Recipe)", its ingredients with what the inventory holds of each (`counts`),
+/// its crafting time and its products. `recipes` are the hand-craftable ones, which can make what is missing.
+pub fn recipe_tip(recipe: &Recipe, recipes: &[Recipe], words: &Words, counts: &HashMap<String, f64>) -> Tip {
+    let title = format!("{} ({})", words.recipe(&recipe.name), words.ui("description", "recipe"));
+    let mut parts = vec![Part::Title(title)];
+    if !recipe.ingredients.is_empty() {
+        parts.push(Part::Heading(words.ui("description", "ingredients").to_string()));
+        let states = ingredient_state(recipe, recipes, counts);
+        for (ingredient, state) in recipe.ingredients.iter().zip(states) {
+            let (amount, colour) = match state {
+                State::Enough => (format!("{} ×", amount(ingredient.amount)), RowColour::White),
+                State::Makeable => {
+                    let have = counts.get(&ingredient.name).copied().unwrap_or(0.0);
+                    (format!("{} ×", amount((ingredient.amount - have).max(0.0))), RowColour::Orange)
+                }
+                State::Missing { have } => {
+                    (format!("{}/{} ×", amount(have), amount(ingredient.amount)), RowColour::Red)
+                }
+            };
+            parts.push(row_of(ingredient, amount, colour, words));
+        }
+        parts.push(Part::Rule);
+    }
+    parts.push(Part::Time(format!("{} {}", seconds(recipe.energy), words.ui("description", "crafting-time"))));
+    if !recipe.products.is_empty() {
+        parts.push(Part::Line);
+        parts.push(Part::Heading(words.ui("description", "products").to_string()));
+        for product in &recipe.products {
+            let amount = format!("{} ×", amount(product.amount));
+            parts.push(row_of(product, amount, RowColour::White, words));
+        }
+    }
+    Tip { parts }
+}
+
+/// The box of a crafting group: its name, as its one title.
+pub fn group_tip(group: &str, words: &Words) -> Tip {
+    Tip { parts: vec![Part::Title(words.group(group).to_string())] }
+}
+
+/// A row for an ingredient or a product: its icon and name (an item's or a fluid's) with its amount and colour.
+fn row_of(part: &Ingredient, amount: String, colour: RowColour, words: &Words) -> Part {
+    let (icon, name) = if part.fluid {
+        (IconOf::Fluid(part.name.clone()), words.fluid(&part.name))
+    } else {
+        (IconOf::Item(part.name.clone()), words.item(&part.name))
+    };
+    Part::Row { icon, amount, name: name.to_string(), colour }
+}
+
+/// An amount as the game writes it: a whole number plain, else up to two decimals without trailing zeros.
+pub fn amount(x: f64) -> String {
+    if (x - x.round()).abs() < 1e-9 {
+        format!("{}", x.round() as i64)
+    } else {
+        format!("{:.2}", x).trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// A crafting time in seconds: "0.5 s", "2 s".
+pub fn seconds(x: f64) -> String {
+    format!("{} s", amount(x))
+}
+
+/// What one ingredient has: enough in the inventory, or what is missing can be made by hand, or neither (with what
+/// there is).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum State {
+    Enough,
+    Makeable,
+    Missing { have: f64 },
+}
+
+/// How many steps of making an item by hand a chain may have.
+const MAX_DEPTH: usize = 8;
+
+/// The state of each of a recipe's ingredients, in the recipe's order, from what the inventory holds (`have`). An
+/// earlier ingredient takes what it needs, and what is left goes to the later ones. What is missing is made by the
+/// first of `recipes` that has the item as a product, with its own ingredients taken the same way (at most
+/// [`MAX_DEPTH`] steps, never the same recipe twice in one chain). A try that fails gives back what it took. Fluids
+/// are always missing, and so is what can't be made: it takes what there is.
+pub fn ingredient_state(recipe: &Recipe, recipes: &[Recipe], have: &HashMap<String, f64>) -> Vec<State> {
+    let mut left = have.clone();
+    let mut states = Vec::new();
+    for part in &recipe.ingredients {
+        if part.fluid {
+            states.push(State::Missing { have: 0.0 });
+            continue;
+        }
+        let here = left.get(&part.name).copied().unwrap_or(0.0);
+        if here >= part.amount {
+            left.insert(part.name.clone(), here - part.amount);
+            states.push(State::Enough);
+            continue;
+        }
+        let snapshot = left.clone();
+        let mut chain = vec![recipe.name.clone()];
+        if make(&part.name, part.amount, &mut left, recipes, 0, &mut chain) {
+            states.push(State::Makeable);
+        } else {
+            left = snapshot;
+            left.insert(part.name.clone(), 0.0);
+            states.push(State::Missing { have: here });
+        }
+    }
+    states
+}
+
+/// Takes `need` of `item` from `left`, making what is missing by the first recipe (not in `chain`) that makes it.
+/// True when it is done. False leaves `left` as the caller gave it, or with the caller's own take of `item` only
+/// when the caller restores it.
+fn make(
+    item: &str,
+    need: f64,
+    left: &mut HashMap<String, f64>,
+    recipes: &[Recipe],
+    depth: usize,
+    chain: &mut Vec<String>,
+) -> bool {
+    let here = left.get(item).copied().unwrap_or(0.0);
+    if here >= need {
+        left.insert(item.to_string(), here - need);
+        return true;
+    }
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    let Some((recipe, made)) =
+        recipes.iter().filter(|r| !chain.contains(&r.name)).find_map(|r| yield_of(r, item).map(|made| (r, made)))
+    else {
+        return false;
+    };
+    let crafts = ((need - here) / made).ceil();
+    let snapshot = left.clone();
+    chain.push(recipe.name.clone());
+    let done = recipe
+        .ingredients
+        .iter()
+        .all(|part| !part.fluid && make(&part.name, part.amount * crafts, left, recipes, depth + 1, chain));
+    chain.pop();
+    if done {
+        // The surplus of the crafts is dropped: what was there is taken.
+        left.insert(item.to_string(), 0.0);
+    } else {
+        *left = snapshot;
+    }
+    done
+}
+
+/// How many of `item` one craft of `recipe` makes, if it makes it (an item product with an amount).
+fn yield_of(recipe: &Recipe, item: &str) -> Option<f64> {
+    recipe.products.iter().find(|p| !p.fluid && p.name == item).map(|p| p.amount).filter(|a| *a > 0.0)
+}
+
+/// Where a box goes: its top left, in window pixels, for a box of `size` (window pixels) at `anchor` (a rectangle
+/// in window pixels) moved right by `shift`. Its top is the anchor's bottom, or its bottom is the anchor's top when
+/// there is no room below. It is moved left to stay in the window's width, and up to its top.
+pub fn place(anchor: [f64; 4], size: [f64; 2], shift: f64, window: (u32, u32)) -> [f64; 2] {
+    let (width, height) = (f64::from(window.0), f64::from(window.1));
+    let mut x = anchor[0] + anchor[2] + shift;
+    let mut y = anchor[1] + anchor[3];
+    if y + size[1] > height {
+        y = anchor[1] - size[1];
+    }
+    if x + size[0] > width {
+        x = width - size[0];
+    }
+    [x.max(0.0), y.max(0.0)]
+}
+
+/// The anchor of a group's box: a point at the mouse's offset (window pixels, at interface scale `scale`).
+pub fn group_anchor(mouse: (f64, f64), scale: f64) -> [f64; 4] {
+    [mouse.0 + GROUP_OFFSET[0] * scale, mouse.1 + GROUP_OFFSET[1] * scale, 0.0, 0.0]
+}
+
+/// The faces a box's text is set in: the bold, the semibold and the plain font.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Face {
+    Bold,
+    Semibold,
+    Plain,
+}
+
+impl Face {
+    /// The font prototype's name in the interface's styles.
+    fn name(self) -> &'static str {
+        match self {
+            Face::Bold => "default-bold",
+            Face::Semibold => "default-semibold",
+            Face::Plain => "default",
+        }
+    }
+}
+
+/// How text is measured for a layout: its width in interface pixels, and its wrapping at a width.
+pub trait Measure {
+    fn width(&mut self, face: Face, text: &str) -> f64;
+    fn wrap(&mut self, face: Face, text: &str, width: f64) -> Vec<String>;
+}
+
+/// A part laid out: its top (in the box's pixels, title included), and for a text its wrapped lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placed {
+    pub top: f64,
+    pub part: usize,
+    pub lines: Vec<String>,
+}
+
+/// A box laid out at interface scale 1: its width, the title band's height (0 without a title), the body's height
+/// (0 without body parts), and its parts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Laid {
+    pub width: f64,
+    pub title_h: f64,
+    pub body_h: f64,
+    pub parts: Vec<Placed>,
+}
+
+impl Laid {
+    /// The box's whole height: the title band and the body.
+    pub fn height(&self) -> f64 {
+        self.title_h + self.body_h
+    }
+}
+
+/// The height of a part (`lines` for a text).
+fn height_of(part: &Part, lines: usize) -> f64 {
+    match part {
+        Part::Text(_) => LINE_H * lines as f64,
+        Part::Title(_) | Part::Pair { .. } | Part::Heading(_) | Part::Time(_) => LINE_H,
+        Part::Row { .. } => ROW_H,
+        Part::Line | Part::Rule => LINE_PART_H,
+        Part::Gap => GAP_H,
+    }
+}
+
+/// The width a part's text needs, from the indent for a row, the time and the rule. Without the box's padding.
+fn content_width(part: &Part, lines: &[String], m: &mut impl Measure) -> f64 {
+    match part {
+        Part::Title(text) => m.width(Face::Bold, text),
+        Part::Text(_) => lines.iter().map(|line| m.width(Face::Plain, line)).fold(0.0, f64::max),
+        Part::Pair { label, value } => {
+            m.width(Face::Semibold, &format!("{label}:")) + m.width(Face::Plain, &format!(" {value}"))
+        }
+        Part::Heading(text) => m.width(Face::Bold, &format!("{text}:")),
+        Part::Row { amount, name, .. } => {
+            INDENT + m.width(Face::Bold, amount) + m.width(Face::Plain, &format!(" {name}"))
+        }
+        Part::Time(text) => {
+            let (number, rest) = split_number(text);
+            INDENT + m.width(Face::Bold, number) + m.width(Face::Plain, &rest)
+        }
+        Part::Rule => INDENT,
+        Part::Line | Part::Gap => 0.0,
+    }
+}
+
+/// A time's text split into its number (drawn bold) and the rest, which keeps its leading space.
+fn split_number(text: &str) -> (&str, String) {
+    match text.split_once(' ') {
+        Some((number, rest)) => (number, format!(" {rest}")),
+        None => (text, String::new()),
+    }
+}
+
+/// Lays a box out: its width (the widest part's text plus the padding on each side), the title band and the body.
+/// The body starts 4 below the title band; each part is as high as [`height_of`]; the body ends 8 below the last
+/// part's middle, so its bottom is that middle plus 8.
+pub fn lay_out(tip: &Tip, m: &mut impl Measure) -> Laid {
+    let mut width: f64 = 0.0;
+    let mut title_h = 0.0;
+    let mut first = 0;
+    if let Some(Part::Title(text)) = tip.parts.first() {
+        width = width.max(m.width(Face::Bold, text));
+        title_h = TITLE_H;
+        first = 1;
+    }
+    let mut top = title_h + TOP_PAD;
+    // The last part's height, and how far its last line's middle is above its bottom.
+    let mut last = None;
+    let mut parts = Vec::new();
+    for (index, part) in tip.parts.iter().enumerate().skip(first) {
+        let lines = match part {
+            Part::Text(text) => m.wrap(Face::Plain, text, WRAP),
+            _ => Vec::new(),
+        };
+        let h = height_of(part, lines.len());
+        width = width.max(content_width(part, &lines, m));
+        let to_middle = if matches!(part, Part::Text(_)) { LINE_H / 2.0 } else { h / 2.0 };
+        parts.push(Placed { top, part: index, lines });
+        top += h;
+        last = Some(to_middle);
+    }
+    let body_h = last.map_or(0.0, |to_middle| top - title_h - to_middle + SIDE);
+    Laid { width: width + 2.0 * SIDE, title_h, body_h, parts }
+}
+
+/// What the box drawing was last made from: drawing again only when one of these has changed.
+#[derive(Clone, Debug, PartialEq)]
+struct Key {
+    target: Target,
+    window: (u32, u32),
+    scale: f64,
+    /// What the inventory holds, by item (the counts the recipes' rows show).
+    have: Vec<(String, u32)>,
+    arrivals: u64,
+}
+
+/// The info box's drawing state: what it last drew, so that it isn't drawn again while nothing changes.
+#[derive(Default)]
+pub struct Tooltip {
+    drawn: Option<Key>,
+    quads: Vec<UiQuad>,
+}
+
+/// What the box shows at one frame: the target, the window and its scale, the inventory and the recipes.
+pub struct View<'a> {
+    /// The window's size in physical pixels, and the bar's scale.
+    pub window: (u32, u32),
+    pub scale: f64,
+    /// What the mouse is over, None for no box.
+    pub target: Option<Target>,
+    /// The hand-craftable recipes (the world's) and the character's main inventory.
+    pub recipes: &'a [Recipe],
+    pub main: &'a [Slot],
+}
+
+/// The inventory's contents by item name, for the recipes' rows.
+fn counts_of(main: &[Slot]) -> BTreeMap<String, u32> {
+    let mut counts = BTreeMap::new();
+    for (name, n) in main.iter().flatten() {
+        *counts.entry(name.clone()).or_insert(0) += n;
+    }
+    counts
+}
+
+impl Tooltip {
+    /// Draws the box for `view` (with the game's `gui` and `words`), or clears it. Call once a frame, after the
+    /// interface has been updated. True when the drawing changed; [`Tooltip::quads`] is then what it is now.
+    pub fn update(&mut self, ui: &mut Ui, renderer: &mut Renderer, db: Option<(&GuiDb, &Words)>, view: &View) -> bool {
+        let (Some((gui, words)), Some(target)) = (db, view.target.as_ref()) else {
+            if self.drawn.take().is_none() {
+                return false;
+            }
+            self.quads.clear();
+            return true;
+        };
+        let key = Key {
+            target: target.clone(),
+            window: view.window,
+            scale: view.scale,
+            have: counts_of(view.main).into_iter().collect(),
+            arrivals: ui.arrivals,
+        };
+        if self.drawn.as_ref() == Some(&key) {
+            return false;
+        }
+        self.quads.clear();
+        draw_target(ui, renderer, gui, words, view, target, &mut self.quads);
+        self.drawn = Some(key);
+        true
+    }
+
+    /// The box's quads as they were last drawn.
+    pub fn quads(&self) -> &[UiQuad] {
+        &self.quads
+    }
+}
+
+/// The boxes for a subject: its own, and for a recipe with one product that is an item, that item's box.
+fn tips_for(
+    subject: &Subject,
+    words: &Words,
+    gui: &GuiDb,
+    recipes: &[Recipe],
+    counts: &HashMap<String, f64>,
+) -> Vec<Tip> {
+    match subject {
+        Subject::Item(name) => vec![item_tip(name, words, &gui.stack_sizes)],
+        Subject::Group(group) => vec![group_tip(group, words)],
+        Subject::Recipe(name) => {
+            let Some(recipe) = recipes.iter().find(|r| &r.name == name) else { return Vec::new() };
+            let mut tips = vec![recipe_tip(recipe, recipes, words, counts)];
+            if let [product] = recipe.products.as_slice()
+                && !product.fluid
+            {
+                tips.push(item_tip(&product.name, words, &gui.stack_sizes));
+            }
+            tips
+        }
+    }
+}
+
+/// Draws the boxes of `target`: each placed where its anchor says, the product's box 5 lower than the recipe's.
+fn draw_target(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    words: &Words,
+    view: &View,
+    target: &Target,
+    out: &mut Vec<UiQuad>,
+) {
+    let s = view.scale;
+    let counts: HashMap<String, f64> = counts_of(view.main).into_iter().map(|(k, v)| (k, f64::from(v))).collect();
+    let mut anchor = target.anchor;
+    let mut shift = target.shift;
+    for tip in tips_for(&target.subject, words, gui, view.recipes, &counts) {
+        let laid = lay_out(&tip, &mut Faces { ui: &mut *ui, gui, scale: s });
+        let size = [laid.width * s, laid.height() * s];
+        let at = place(anchor, size, shift, view.window);
+        draw_tip(ui, renderer, gui, &tip, &laid, at, s, out);
+        anchor = [at[0], at[1] + size[1] + PRODUCT_GAP * s, 0.0, 0.0];
+        shift = 0.0;
+    }
+}
+
+/// The text of a face at `scale`, measured in interface pixels (0 when the style is missing).
+fn width_of(ui: &mut Ui, gui: &GuiDb, scale: f64, face: Face, text: &str) -> f64 {
+    match gui.fonts.get(face.name()) {
+        Some(font) => f64::from(ui.text_width(font, font.size * scale as f32, text)) / scale,
+        None => 0.0,
+    }
+}
+
+/// The interface's text measured with the game's fonts at a scale.
+struct Faces<'a> {
+    ui: &'a mut Ui,
+    gui: &'a GuiDb,
+    scale: f64,
+}
+
+impl Measure for Faces<'_> {
+    fn width(&mut self, face: Face, text: &str) -> f64 {
+        width_of(self.ui, self.gui, self.scale, face, text)
+    }
+
+    fn wrap(&mut self, face: Face, text: &str, width: f64) -> Vec<String> {
+        match self.gui.fonts.get(face.name()) {
+            Some(font) => self.ui.wrap(font, font.size * self.scale as f32, text, (width * self.scale) as f32),
+            None => vec![text.to_string()],
+        }
+    }
+}
+
+/// One line of `text` in `face` at interface pixels `x` and `middle` from the box's top left `at` (window pixels).
+#[allow(clippy::too_many_arguments)]
+fn put(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    out: &mut Vec<UiQuad>,
+    face: Face,
+    text: &str,
+    (x, middle): (f64, f64),
+    colour: [f32; 4],
+    s: f64,
+    at: [f64; 2],
+) {
+    let Some(font) = gui.fonts.get(face.name()) else { return };
+    let line = TextAt { x: at[0] + x * s, y: at[1] + middle * s, align: Align::Left, middle: true };
+    ui.text(renderer, out, font, font.size * s as f32, text, line, colour, 0.0);
+}
+
+/// A filled rectangle (window pixels) in `colour`, when the white picture is there.
+fn fill(ui: &mut Ui, renderer: &mut Renderer, out: &mut Vec<UiQuad>, rect: [f64; 4], colour: [f32; 4]) {
+    if let Some(white) = ui.white(renderer) {
+        Ui::fill(out, rect, white, colour);
+    }
+}
+
+/// The quads of one box at `at` (window pixels): its title band and body frames, then each part's text, icons and
+/// lines.
+#[allow(clippy::too_many_arguments)]
+fn draw_tip(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    tip: &Tip,
+    laid: &Laid,
+    at: [f64; 2],
+    s: f64,
+    out: &mut Vec<UiQuad>,
+) {
+    let [x, y] = at;
+    let width = laid.width * s;
+    if laid.title_h > 0.0
+        && let Some(frame) = gui.frames.get("tooltip_title_frame_light")
+    {
+        ui.look(out, &frame.look, [x, y, width, laid.title_h * s], s);
+    }
+    if laid.body_h > 0.0
+        && let Some(frame) = gui.frames.get("tooltip_panel_background")
+    {
+        ui.look(out, &frame.look, [x, y + laid.title_h * s, width, laid.body_h * s], s);
+    }
+    if let Some(Part::Title(text)) = tip.parts.first().filter(|_| laid.title_h > 0.0) {
+        let middle = 14.0;
+        put(ui, renderer, gui, out, Face::Bold, text, (SIDE, middle), BLACK, s, at);
+    }
+    for placed in &laid.parts {
+        let top = placed.top;
+        let middle = top + LINE_H / 2.0;
+        match &tip.parts[placed.part] {
+            Part::Text(_) => {
+                for (i, line) in placed.lines.iter().enumerate() {
+                    let middle = top + LINE_H * i as f64 + LINE_H / 2.0;
+                    put(ui, renderer, gui, out, Face::Plain, line, (SIDE, middle), WHITE, s, at);
+                }
+            }
+            Part::Pair { label, value } => {
+                let label = format!("{label}:");
+                put(ui, renderer, gui, out, Face::Semibold, &label, (SIDE, middle), LABEL, s, at);
+                let x = SIDE + width_of(ui, gui, s, Face::Semibold, &label) + width_of(ui, gui, s, Face::Plain, " ");
+                put(ui, renderer, gui, out, Face::Plain, value, (x, middle), WHITE, s, at);
+            }
+            Part::Heading(text) => {
+                put(ui, renderer, gui, out, Face::Bold, &format!("{text}:"), (SIDE, middle), LABEL, s, at);
+            }
+            Part::Row { icon, amount, name, colour } => {
+                let rgb = match colour {
+                    RowColour::White => WHITE,
+                    RowColour::Orange => ORANGE,
+                    RowColour::Red => RED,
+                };
+                let row_middle = top + ROW_H / 2.0;
+                if let IconOf::Item(item) = icon
+                    && let Some(layers) = gui.icons.get(item)
+                {
+                    let icon_at = [x + SIDE * s, y + (top + ROW_ICON_TOP) * s];
+                    ui.icon(out, layers, icon_at, s, 1.0);
+                }
+                put(ui, renderer, gui, out, Face::Bold, amount, (INDENT, row_middle), rgb, s, at);
+                let x = INDENT + width_of(ui, gui, s, Face::Bold, amount);
+                put(ui, renderer, gui, out, Face::Plain, &format!(" {name}"), (x, row_middle), rgb, s, at);
+            }
+            Part::Time(text) => {
+                let (number, rest) = split_number(text);
+                put(ui, renderer, gui, out, Face::Bold, number, (INDENT, middle), WHITE, s, at);
+                let x = INDENT + width_of(ui, gui, s, Face::Bold, number);
+                put(ui, renderer, gui, out, Face::Plain, &rest, (x, middle), WHITE, s, at);
+            }
+            Part::Line => {
+                let (left, w) = (x + SIDE * s, width - 2.0 * SIDE * s);
+                fill(ui, renderer, out, [left, y + (top + 3.0) * s, w, s], DARK);
+                fill(ui, renderer, out, [left, y + (top + 4.0) * s, w, s], LIGHT);
+            }
+            Part::Rule => {
+                let left = x + INDENT * s;
+                let w = width - (INDENT + SIDE) * s;
+                fill(ui, renderer, out, [left, y + (top + 3.0) * s, w, s], RULE);
+            }
+            Part::Title(_) | Part::Gap => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A measure where every character is 6 pixels wide and a wrap cuts at spaces (as the real one does).
+    struct Fake;
+
+    impl Measure for Fake {
+        fn width(&mut self, _: Face, text: &str) -> f64 {
+            text.chars().count() as f64 * 6.0
+        }
+
+        fn wrap(&mut self, _: Face, text: &str, width: f64) -> Vec<String> {
+            crate::ui::wrap_words(text, width as f32, |line| line.chars().count() as f32 * 6.0)
+        }
+    }
+
+    fn recipe(name: &str, energy: f64, ingredients: &[(&str, f64)], products: &[(&str, f64)]) -> Recipe {
+        let parts = |list: &[(&str, f64)]| {
+            list.iter()
+                .map(|(name, amount)| Ingredient { fluid: false, name: name.to_string(), amount: *amount })
+                .collect()
+        };
+        Recipe {
+            name: name.into(),
+            energy,
+            group: String::new(),
+            group_order: String::new(),
+            subgroup: String::new(),
+            subgroup_order: String::new(),
+            order: String::new(),
+            ingredients: parts(ingredients),
+            products: parts(products),
+        }
+    }
+
+    fn have(items: &[(&str, f64)]) -> HashMap<String, f64> {
+        items.iter().map(|(name, n)| (name.to_string(), *n)).collect()
+    }
+
+    /// Words with the names given (the prototype's name is the word's name when none is given).
+    fn words(names: &[(&str, &str)]) -> Words {
+        let mut words = Words::default();
+        for (proto, name) in names {
+            words.items.insert(
+                proto.to_string(),
+                unleashed_assets::words::Word { name: name.to_string(), description: String::new() },
+            );
+        }
+        words
+    }
+
+    #[test]
+    fn amounts_are_whole_or_two_decimals_without_trailing_zeros() {
+        assert_eq!([amount(8.0), amount(0.0), amount(1000.0)], ["8", "0", "1000"]);
+        assert_eq!([amount(0.5), amount(2.25), amount(1.333), amount(2.9999)], ["0.5", "2.25", "1.33", "3"]);
+        assert_eq!([seconds(0.5), seconds(2.0)], ["0.5 s", "2 s"]);
+    }
+
+    #[test]
+    fn a_box_is_below_the_anchor_then_above_then_moved_left_then_down_to_the_top() {
+        let window = (1000, 800);
+        let slot = [100.0, 100.0, 40.0, 40.0];
+        // Below the slot's bottom, to its right.
+        assert_eq!(place(slot, [200.0, 50.0], 0.0, window), [140.0, 140.0]);
+        // No room below: its bottom at the slot's top.
+        assert_eq!(place([100.0, 700.0, 40.0, 40.0], [200.0, 150.0], 0.0, window), [140.0, 550.0]);
+        // The shift is added to the right, and the box is moved left when it would pass the window's right edge.
+        assert_eq!(place([900.0, 100.0, 40.0, 40.0], [200.0, 50.0], 8.0, window), [800.0, 140.0]);
+        assert_eq!(place([900.0, 100.0, 40.0, 40.0], [100.0, 50.0], 8.0, window), [900.0, 140.0]);
+        // A box that has no room above either is put at the window's top.
+        assert_eq!(place([100.0, 20.0, 40.0, 40.0], [200.0, 900.0], 0.0, window), [140.0, 0.0]);
+        // A point with no size: the box's top left is the point.
+        assert_eq!(place(group_anchor((300.0, 200.0), 2.0), [50.0, 20.0], 0.0, window), [340.0, 244.0]);
+    }
+
+    #[test]
+    fn a_title_and_a_pair_make_the_bands_and_the_padding_round_them() {
+        let tip = Tip {
+            parts: vec![Part::Title("Iron".into()), Part::Pair { label: "Stack size".into(), value: "100".into() }],
+        };
+        let laid = lay_out(&tip, &mut Fake);
+        // The title band is 30; the body is 4 + 20 + (8 - 10) = 22 under it.
+        assert_eq!((laid.title_h, laid.body_h), (30.0, 22.0));
+        assert_eq!(laid.height(), 52.0);
+        // The widest line is the label with its colon ("Stack size:", 11 characters) and the value with its space
+        // (" 100", 4): 15 characters of 6 pixels, plus 16. The title is 4 characters.
+        assert_eq!(laid.width, 15.0 * 6.0 + 16.0);
+        assert_eq!(laid.parts, [Placed { top: 34.0, part: 1, lines: Vec::new() }]);
+    }
+
+    #[test]
+    fn a_text_wraps_at_356_and_each_line_is_20_high() {
+        let long = "word ".repeat(100);
+        let tip = Tip { parts: vec![Part::Title("T".into()), Part::Text(long.trim().to_string())] };
+        let laid = lay_out(&tip, &mut Fake);
+        let lines = &laid.parts[0].lines;
+        assert!(lines.len() > 1, "a long text wraps");
+        assert!(lines.iter().all(|l| l.chars().count() as f64 * 6.0 <= WRAP), "no line wider than 356");
+        // The body: 4 above the lines, each 20, and 8 below the last line's middle (10 above the line's bottom).
+        assert_eq!(laid.body_h, 20.0 * lines.len() as f64 + 2.0);
+    }
+
+    #[test]
+    fn rows_lines_and_gaps_have_their_heights() {
+        let row = Part::Row {
+            icon: IconOf::Item("x".into()),
+            amount: "1 ×".into(),
+            name: "n".into(),
+            colour: RowColour::White,
+        };
+        let tip = Tip { parts: vec![Part::Heading("H".into()), row, Part::Line, Part::Gap, Part::Rule] };
+        let laid = lay_out(&tip, &mut Fake);
+        let tops: Vec<f64> = laid.parts.iter().map(|p| p.top).collect();
+        assert_eq!(tops, [4.0, 24.0, 60.0, 68.0, 73.0]);
+        // The parts end at 81; the last is a rule 8 high, so the body ends 8 below its middle (4 below its top).
+        assert_eq!(laid.body_h, 81.0 + SIDE - 4.0);
+    }
+
+    #[test]
+    fn a_row_is_indented_to_44_in_its_width() {
+        let row = Part::Row {
+            icon: IconOf::Item("x".into()),
+            amount: "1 ×".into(),
+            name: "n".into(),
+            colour: RowColour::Red,
+        };
+        let laid = lay_out(&Tip { parts: vec![row] }, &mut Fake);
+        // "1 ×" (3) then " n" (2) after the indent of 44, and the padding on both sides.
+        assert_eq!(laid.width, INDENT + 5.0 * 6.0 + 16.0);
+    }
+
+    #[test]
+    fn an_item_has_its_name_its_description_and_its_stack_size() {
+        let mut words = words(&[("plate", "Iron plate")]);
+        words.items.get_mut("plate").unwrap().description = "A plate.".into();
+        let sizes = HashMap::from([("plate".to_string(), 100)]);
+        let tip = item_tip("plate", &words, &sizes);
+        assert_eq!(
+            tip.parts,
+            [
+                Part::Title("Iron plate".into()),
+                Part::Text("A plate.".into()),
+                Part::Pair { label: "stack-size".into(), value: "100".into() },
+            ],
+            "no words for the label: its key"
+        );
+        // Without a description, and without a stack size, the item has its title alone.
+        let bare = item_tip("gear", &words, &HashMap::new());
+        assert_eq!(bare.parts, [Part::Title("gear".into())]);
+    }
+
+    #[test]
+    fn a_group_is_its_title() {
+        let words = Words::default();
+        assert_eq!(group_tip("logistics", &words).parts, [Part::Title("logistics".into())]);
+    }
+
+    #[test]
+    fn the_belt_is_plate_white_and_gear_red_as_measured() {
+        // The belt takes 1 plate, then 1 gear. With 2 plates and no gear: the plate is there, and the gear needs 2
+        // plates the belt's own plate has taken.
+        let belt = recipe("belt", 0.5, &[("iron-plate", 1.0), ("gear", 1.0)], &[("belt", 2.0)]);
+        let recipes = [recipe("gear", 0.5, &[("iron-plate", 2.0)], &[("gear", 1.0)]), belt.clone()];
+        let states = ingredient_state(&belt, &recipes, &have(&[("iron-plate", 2.0)]));
+        assert_eq!(states, [State::Enough, State::Missing { have: 0.0 }]);
+    }
+
+    #[test]
+    fn a_pump_with_plates_and_no_pipe_is_pipe_orange_and_steel_and_engine_red() {
+        let pump = recipe("pump", 2.0, &[("engine", 1.0), ("steel", 1.0), ("pipe", 1.0)], &[("pump", 1.0)]);
+        let recipes = [
+            recipe("pipe", 0.5, &[("iron-plate", 1.0)], &[("pipe", 1.0)]),
+            recipe("engine", 10.0, &[("steel", 1.0), ("gear", 1.0)], &[("engine", 1.0)]),
+        ];
+        let states = ingredient_state(&pump, &recipes, &have(&[("iron-plate", 1000.0)]));
+        assert_eq!(
+            states,
+            [State::Missing { have: 0.0 }, State::Missing { have: 0.0 }, State::Makeable],
+            "the engine and the steel are red, the pipe is made"
+        );
+    }
+
+    #[test]
+    fn two_ingredients_that_each_need_two_plates_share_the_plates_in_order() {
+        let x = recipe("x", 1.0, &[("a", 1.0), ("b", 1.0)], &[("x", 1.0)]);
+        let recipes =
+            [recipe("a", 1.0, &[("plate", 2.0)], &[("a", 1.0)]), recipe("b", 1.0, &[("plate", 2.0)], &[("b", 1.0)])];
+        // Three plates: a takes two and is made; b has one plate left, not two.
+        let states = ingredient_state(&x, &recipes, &have(&[("plate", 3.0)]));
+        assert_eq!(states, [State::Makeable, State::Missing { have: 0.0 }]);
+    }
+
+    #[test]
+    fn a_loop_of_two_recipes_is_missing_not_made() {
+        let top = recipe("top", 1.0, &[("a", 1.0)], &[("top", 1.0)]);
+        let recipes =
+            [recipe("make-a", 1.0, &[("b", 1.0)], &[("a", 1.0)]), recipe("make-b", 1.0, &[("a", 1.0)], &[("b", 1.0)])];
+        assert_eq!(ingredient_state(&top, &recipes, &HashMap::new()), [State::Missing { have: 0.0 }]);
+    }
+
+    #[test]
+    fn a_missing_ingredient_takes_what_there_is_and_a_fluid_is_missing() {
+        let top = recipe("top", 1.0, &[("gear", 3.0)], &[("top", 1.0)]);
+        let recipes = [recipe("gear", 1.0, &[("plate", 2.0)], &[("gear", 1.0)])];
+        // One plate: no gear can be made (2 plates), so the 1 gear it has is shown as what there is.
+        let states = ingredient_state(&top, &recipes, &have(&[("gear", 2.0), ("plate", 1.0)]));
+        assert_eq!(states, [State::Missing { have: 2.0 }]);
+        let fluid = Recipe { ingredients: vec![Ingredient { fluid: true, name: "water".into(), amount: 1.0 }], ..top };
+        assert_eq!(ingredient_state(&fluid, &[], &have(&[("water", 9.0)])), [State::Missing { have: 0.0 }]);
+    }
+
+    #[test]
+    fn a_recipe_box_has_its_ingredients_coloured_its_time_and_its_product() {
+        let belt = recipe("belt", 0.5, &[("iron-plate", 1.0), ("gear", 1.0)], &[("belt", 2.0)]);
+        let recipes = [recipe("gear", 0.5, &[("iron-plate", 2.0)], &[("gear", 1.0)]), belt.clone()];
+        let counts = have(&[("iron-plate", 2.0)]);
+        let tip = recipe_tip(&belt, &recipes, &Words::default(), &counts);
+        assert_eq!(tip.parts[0], Part::Title("belt (recipe)".into()));
+        assert_eq!(tip.parts[1], Part::Heading("ingredients".into()));
+        assert_eq!(
+            tip.parts[2],
+            Part::Row {
+                icon: IconOf::Item("iron-plate".into()),
+                amount: "1 ×".into(),
+                name: "iron-plate".into(),
+                colour: RowColour::White,
+            }
+        );
+        assert_eq!(
+            tip.parts[3],
+            Part::Row {
+                icon: IconOf::Item("gear".into()),
+                amount: "0/1 ×".into(),
+                name: "gear".into(),
+                colour: RowColour::Red,
+            }
+        );
+        assert_eq!(tip.parts[4], Part::Rule);
+        assert_eq!(tip.parts[5], Part::Time("0.5 s crafting-time".into()));
+        assert_eq!(tip.parts[6], Part::Line);
+        assert_eq!(tip.parts[7], Part::Heading("products".into()));
+    }
+
+    #[test]
+    fn a_makeable_row_shows_what_is_missing_in_orange() {
+        // Two gears are needed and one is held: the second is made from two plates, so it is orange, and 1 is missing.
+        let gear = recipe("gear", 0.5, &[("iron-plate", 2.0)], &[("gear", 1.0)]);
+        let top = recipe("top", 1.0, &[("gear", 2.0)], &[("top", 1.0)]);
+        let recipes = [gear];
+        let tip = recipe_tip(&top, &recipes, &Words::default(), &have(&[("iron-plate", 2.0), ("gear", 1.0)]));
+        let Part::Row { amount, colour, .. } = &tip.parts[2] else { panic!("the row") };
+        assert_eq!((amount.as_str(), *colour), ("1 ×", RowColour::Orange), "2 gears needed, 1 held: 1 missing");
+    }
+
+    #[test]
+    fn the_product_box_is_only_for_one_item_product() {
+        let gear = recipe("gear", 0.5, &[("iron-plate", 2.0)], &[("gear", 1.0)]);
+        let recipes = [gear.clone()];
+        let gui = GuiDb::default();
+        let words = Words::default();
+        let tips = tips_for(&Subject::Recipe("gear".into()), &words, &gui, &recipes, &HashMap::new());
+        assert_eq!(tips.len(), 2, "one item product: its box follows");
+        let two = recipe("two", 0.5, &[("iron-plate", 2.0)], &[("gear", 1.0), ("pipe", 1.0)]);
+        let tips = tips_for(&Subject::Recipe("two".into()), &words, &gui, &[two], &HashMap::new());
+        assert_eq!(tips.len(), 1, "two products: none");
+        assert!(tips_for(&Subject::Recipe("missing".into()), &words, &gui, &recipes, &HashMap::new()).is_empty());
+    }
+}
