@@ -19,6 +19,7 @@ use crate::inventory::{
 };
 use crate::inventory::{inside, shown};
 use crate::machine::{self, BarKind, Class, Machine, Tone};
+use crate::settings::{self, Part};
 use crate::ui::{ICON, Ui, WHITE, count_text};
 
 // The window's measures at interface scale 1 (px), as the game has them.
@@ -66,6 +67,8 @@ pub enum Hit {
     Recipe,
     /// A machine's fluid cell, by its index in the machine's cells. A fluid's cell is no slot: a press does nothing.
     Fluid(usize),
+    /// A part of an inserter's or a splitter's settings (see `settings::Part`).
+    Setting(Part),
 }
 
 /// What a press on the limit button, or on a chest slot while aiming, is.
@@ -555,6 +558,8 @@ struct Key {
     name: String,
     title: String,
     picture: bool,
+    /// The filter slot whose item picker is open (see `View::picking`).
+    picking: Option<u32>,
     /// The interface's pictures that have arrived (a picture arriving changes the drawing).
     arrivals: u64,
     /// The machine's rows, with its bars' fill rounded to whole pixels (so that a bar drawn moves the drawing only
@@ -598,6 +603,8 @@ pub struct View<'a> {
     pub machine: Option<&'a Machine>,
     /// The screen's joined slot list's places (`chest` is that list).
     pub parts: &'a Parts,
+    /// The filter slot whose item picker is open, if any (the picker's own window is drawn by its module).
+    pub picking: Option<u32>,
 }
 
 impl Window {
@@ -636,6 +643,7 @@ impl Window {
             name: view.name.to_string(),
             title: view.words.entity(view.name).to_string(),
             picture: view.picture.is_some(),
+            picking: view.picking,
             arrivals: ui.arrivals,
             machine: view.machine.map(|m| quantised(m, layout.scale())),
         };
@@ -672,6 +680,8 @@ pub struct Geometry {
     pub recipe: Option<[f64; 4]>,
     /// A machine's fluid cells (none for a chest).
     pub fluids: Vec<FluidCell>,
+    /// An inserter's or a splitter's settings parts, with their rectangles (window pixels).
+    pub settings: Vec<(Part, [f64; 4])>,
 }
 
 impl Geometry {
@@ -719,7 +729,25 @@ impl Geometry {
                 })
                 .collect()
         });
-        Self { layout, rects, recipe, fluids }
+        let settings = machine.and_then(|m| m.settings.as_ref()).map_or_else(Vec::new, |s| {
+            s.parts().into_iter().map(|(part, [x, y, w, h])| (part, layout.right_at(x, y, w, h))).collect()
+        });
+        Self { layout, rects, recipe, fluids, settings }
+    }
+
+    /// The window pixels' point in the right panel's coordinates (interface pixels from its top left): the inverse of
+    /// [`Layout::right_at`]. Zero when the window has no scale.
+    pub fn panel_point(&self, point: (f64, f64)) -> [f64; 2] {
+        let l = &self.layout;
+        if l.scale <= 0.0 {
+            return [0.0, 0.0];
+        }
+        [(point.0 - l.x0) / l.scale - l.panel_x(1), (point.1 - l.y0) / l.scale - TITLE]
+    }
+
+    /// A settings part's rectangle in window pixels, when the window has it.
+    pub fn setting(&self, part: Part) -> Option<[f64; 4]> {
+        self.settings.iter().find(|(p, _)| *p == part).map(|(_, rect)| *rect)
     }
 
     /// What the point is over (see [`Layout::hit`]), the recipe button first, then a fluid's cell (the window's own
@@ -730,6 +758,9 @@ impl Geometry {
         }
         match self.layout.hit(point, &self.rects) {
             Some(Hit::Window) => {
+                if let Some((part, _)) = self.settings.iter().find(|(_, rect)| inside(*rect, point)) {
+                    return Some(Hit::Setting(*part));
+                }
                 Some(self.fluids.iter().find(|f| inside(f.rect, point)).map_or(Hit::Window, |f| Hit::Fluid(f.cell)))
             }
             hit => hit,
@@ -929,6 +960,13 @@ fn draw_machine(
             Ui::fill(out, layout.right_at(left, top + 2.0, right - left, 1.0), white, grey(88.0));
         }
     }
+    if let Some(settings) = &machine.settings {
+        let hovered = match key.hit {
+            Some(Hit::Setting(part)) => Some(part),
+            _ => None,
+        };
+        settings::draw_settings(ui, renderer, gui, view.words, settings, layout, hovered, key.picking, out, &mut glow);
+    }
     let font_default = gui.fonts.get("default");
     if let Some(line) = &machine.recipe {
         let middle = line.top + line.height / 2.0;
@@ -1110,7 +1148,7 @@ fn draw_machine(
 }
 
 /// The picture of an empty module or fuel slot is drawn at this opacity (measured).
-const EMPTY_ALPHA: f32 = 0.25;
+pub(crate) const EMPTY_ALPHA: f32 = 0.25;
 
 #[cfg(test)]
 mod tests {
@@ -1413,6 +1451,7 @@ mod tests {
             None,
             &[],
             None,
+            &crate::settings::Widths::default(),
         );
         let parts = Parts::of(&GuiState { slots: vec![("input".into(), vec![None])], ..Default::default() });
         let geometry = Geometry::new((1856, 1016), 1.0, 90, 96.0, Some(&machine), &parts, 1, false);
@@ -1440,7 +1479,8 @@ mod tests {
             craft: Some(unleashed_protocol::Craft { ingredients: vec![fluid], products: Vec::new(), seconds: 1.0 }),
             ..Default::default()
         };
-        let machine = Machine::new(&crafter, machine::Kind::Crafter, 0.0, None, &[], None);
+        let machine =
+            Machine::new(&crafter, machine::Kind::Crafter, 0.0, None, &[], None, &crate::settings::Widths::default());
         let geometry = Geometry::new((1856, 1016), 1.0, 90, 96.0, Some(&machine), &Parts::default(), 0, false);
         assert_eq!(geometry.fluids.len(), 1);
         assert_eq!(geometry.fluids[0].name, "water");
@@ -1460,6 +1500,7 @@ mod tests {
             None,
             &[],
             None,
+            &crate::settings::Widths::default(),
         );
         let before = quantised(&machine, 1.0);
         machine.bars[0].fill = 0.5004;
@@ -1493,10 +1534,35 @@ mod tests {
             None,
             &[],
             Some(heat),
+            &crate::settings::Widths::default(),
         );
         assert!(boiler.alone);
         let geometry = Geometry::new((1856, 1016), 1.0, 80, 96.0, Some(&boiler), &Parts::default(), 0, false);
         assert_eq!(geometry.slot(Role::Main, 1), None, "no character slots alone");
         assert_eq!(geometry.layout.window(), [704.0, 318.0, 448.0, 284.0]);
+    }
+
+    #[test]
+    fn an_inserter_s_box_is_hit_as_its_setting_and_the_panel_point_undoes_the_right_panel_position() {
+        use crate::settings::{Part, Widths};
+        use unleashed_protocol::InserterSettings;
+        let now = InserterSettings {
+            hand: None,
+            filters: vec![String::new(); 5],
+            use_filters: false,
+            blacklist: false,
+            size: 0,
+            max: 3,
+        };
+        let gui = GuiState { inserter: Some(now), ..Default::default() };
+        let widths = Widths { use_filters: 60.0, whitelist: 57.0, hand_size: 80.0, ..Default::default() };
+        let m = Machine::new(&gui, machine::Kind::Inserter, 0.0, None, &[], None, &widths);
+        let geometry = Geometry::new((1856, 1016), 1.0, 0, 0.0, Some(&m), &Parts::default(), 0, false);
+        let [x, y, w, h] = geometry.setting(Part::UseFilters).expect("the use filters box");
+        assert_eq!(geometry.hit((x + 3.0, y + h / 2.0)), Some(Hit::Setting(Part::UseFilters)));
+        assert_eq!(geometry.hit((x + w - 1.0, y + h - 1.0)), Some(Hit::Setting(Part::UseFilters)), "its text too");
+        let [px, py] = geometry.layout.right_point(30.0, 50.0);
+        let back = geometry.panel_point((px, py));
+        assert!((back[0] - 30.0).abs() < 1e-9 && (back[1] - 50.0).abs() < 1e-9, "{back:?}");
     }
 }

@@ -7,6 +7,8 @@ use unleashed_assets::gui::HeatRange;
 use unleashed_protocol::{GuiState, Part, Role};
 use unleashed_world::Parts;
 
+use crate::settings::{Settings, Widths};
+
 /// The first row's top, below the preview.
 pub const TOP: f64 = 196.0;
 /// A cell's side; a row of cells is one cell high.
@@ -38,6 +40,10 @@ const PROGRESS_H: f64 = 24.0;
 const BAR_H: f64 = 8.0;
 /// A heat bar's width (the content's full width).
 const HEAT_W: f64 = 400.0;
+/// An inserter's filter row's and size row's heights, and a splitter's input row's.
+const FILTERS_H: f64 = 44.0;
+const SIZE_H: f64 = 28.0;
+const SPLIT_INPUT_H: f64 = 20.0;
 /// A vehicle's gun part: its height, the gun's offset in its cell, and the trunk's label and cells below its top.
 const GUN_PART_H: f64 = 72.0;
 const GUN_INSET: f64 = 4.0;
@@ -57,6 +63,8 @@ pub enum Kind {
     Reactor,
     Turret,
     Vehicle,
+    Inserter,
+    Splitter,
 }
 
 impl Kind {
@@ -71,6 +79,8 @@ impl Kind {
             "reactor" => Some(Kind::Reactor),
             "ammo-turret" => Some(Kind::Turret),
             "car" => Some(Kind::Vehicle),
+            "inserter" => Some(Kind::Inserter),
+            "splitter" | "lane-splitter" => Some(Kind::Splitter),
             _ => None,
         }
     }
@@ -200,8 +210,10 @@ pub struct Machine {
     pub guns: Vec<Gun>,
     /// The middle of the "Trunk" line, when there is a trunk.
     pub trunk_label: Option<f64>,
-    /// Whether the window has this one panel only, without the character's (a heat exchanger's).
+    /// Whether the window has this one panel only, without the character's (a heat exchanger's, a splitter's).
     pub alone: bool,
+    /// An inserter's or a splitter's settings rows (None when the screen sent none).
+    pub settings: Option<Settings>,
 }
 
 /// Whether the screen has a role (the bridge sends the roles an entity has).
@@ -349,6 +361,7 @@ impl Machine {
         research: Option<(&str, u32)>,
         research_packs: &[String],
         heat: Option<HeatRange>,
+        widths: &Widths,
     ) -> Self {
         let working = gui.status.as_deref() == Some("working");
         let mut m = Machine {
@@ -364,6 +377,7 @@ impl Machine {
             guns: Vec::new(),
             trunk_label: None,
             alone: false,
+            settings: None,
         };
         let mut rows = Rows { dividers: Vec::new(), bottom: TOP };
         match kind {
@@ -478,6 +492,35 @@ impl Machine {
                 rows.end(TOP, CELL);
             }
             Kind::Vehicle => m.vehicle_rows(gui, &mut rows),
+            Kind::Inserter => {
+                if let Some(now) = gui.inserter.clone() {
+                    let mut end = rows.end(TOP, CELL);
+                    if has(gui, "fuel") {
+                        let fuel = rows.next(end, true);
+                        end = m.fuel_row(gui, &mut rows, fuel);
+                    }
+                    let filters = if now.filters.is_empty() {
+                        None
+                    } else {
+                        let top = rows.next(end, true);
+                        end = rows.end(top, FILTERS_H);
+                        Some(top)
+                    };
+                    let size = rows.next(end, true);
+                    rows.end(size, SIZE_H);
+                    m.settings = Some(Settings::Inserter { hand: TOP, filters, size, now, widths: *widths });
+                }
+            }
+            Kind::Splitter => {
+                // A splitter's window is its own panel alone, with or without its settings.
+                m.alone = true;
+                if let Some(now) = gui.splitter.clone() {
+                    let end = rows.end(TOP, SPLIT_INPUT_H);
+                    let output = rows.next(end, true);
+                    rows.end(output, CELL);
+                    m.settings = Some(Settings::Splitter { input: TOP, output, now, widths: *widths });
+                }
+            }
         }
         m.dividers = rows.dividers;
         m.bottom = rows.bottom;
@@ -677,6 +720,7 @@ fn part_cell(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings;
     use unleashed_protocol::Craft;
 
     fn part(name: &str, amount: f64) -> Part {
@@ -709,7 +753,7 @@ mod tests {
             slots: vec![slots("modules", 2)],
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.recipe.as_ref().map(|r| r.top), Some(196.0));
         assert_eq!(m.dividers, [244.0, 304.0]);
         assert_eq!(m.cells[0].rect, [12.0, 256.0, 40.0, 40.0], "the ingredient from x 12");
@@ -729,12 +773,12 @@ mod tests {
             progress: Some(500),
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None, &Widths::default());
         let bar = &m.bars[0];
         assert_eq!(bar.rect, [60.0, 264.0, 304.0, 24.0], "from 8 past the ingredient to 8 short of the product");
         assert_eq!((bar.percent, bar.fill), (Some(50), 0.5));
         gui.bonus = Some((100, 40));
-        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.bars[0].rect[1], 258.0, "at 2 into the row with a bonus");
         assert_eq!(m.bars[1].rect[1], 286.0, "the bonus bar at 30 into the row");
         assert_eq!(m.bars[1].fill, 0.04);
@@ -746,7 +790,7 @@ mod tests {
             slots: vec![slots("input", 1), slots("output", 1), slots("fuel", 1), slots("burnt", 0)],
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Furnace, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Furnace, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.recipe.as_ref().map(|r| (r.top, r.height, r.name.is_none())), Some((196.0, 28.0, true)));
         assert_eq!(m.dividers, [232.0, 292.0], "the craft row at 244 is 40 high: its divider 8 after");
         assert!(m.cells.iter().any(|c| c.class == Class::Fuel && c.rect[1] == 304.0), "the fuel row at 304");
@@ -769,12 +813,12 @@ mod tests {
             slots: vec![slots("input", 1), slots("output", 1), slots("fuel", 1)],
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Furnace, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Furnace, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.dividers, [236.0, 296.0]);
         assert_eq!(m.recipe.as_ref().map(|r| r.height), Some(32.0));
         assert!(m.cells.iter().any(|c| c.class == Class::Fuel && c.rect[1] == 308.0));
         let previous = GuiState { previous: Some("gear".into()), ..Default::default() };
-        let m = Machine::new(&previous, Kind::Furnace, 0.0, None, &[], None);
+        let m = Machine::new(&previous, Kind::Furnace, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.recipe.as_ref().and_then(|r| r.name.clone()), Some("gear".to_string()));
     }
 
@@ -787,7 +831,7 @@ mod tests {
             ..Default::default()
         };
         let needed = ["logistic-science-pack".to_string()];
-        let m = Machine::new(&gui, Kind::Lab, 0.0, Some(("automation-2", 250)), &needed, None);
+        let m = Machine::new(&gui, Kind::Lab, 0.0, Some(("automation-2", 250)), &needed, None, &Widths::default());
         assert!(m.dividers.is_empty());
         assert_eq!(m.research.as_ref().map(|r| (r.top, r.percent)), Some((196.0, 25)));
         let packs: Vec<&Cell> = m.cells.iter().filter(|c| c.class == Class::Pack).collect();
@@ -802,14 +846,14 @@ mod tests {
     #[test]
     fn a_lab_without_research_shows_none_at_zero() {
         let gui = GuiState { lab: Some(vec![]), ..Default::default() };
-        let m = Machine::new(&gui, Kind::Lab, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Lab, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.research, Some(ResearchBox { top: 196.0, name: None, percent: 0 }));
     }
 
     #[test]
     fn a_drill_without_a_target_has_bars_to_404_and_no_icon() {
         let gui = GuiState { progress: Some(300), ..Default::default() };
-        let m = Machine::new(&gui, Kind::Drill, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Drill, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.bars[0].rect, [12.0, 196.0, 392.0, 24.0]);
         assert_eq!(m.mined, None);
         assert_eq!(m.bottom, 220.0);
@@ -824,7 +868,7 @@ mod tests {
             slots: vec![slots("fuel", 1)],
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Drill, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Drill, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.dividers, [240.0]);
         assert!(m.cells.iter().any(|c| c.rect[1] == 252.0), "the fuel row at 252");
         assert_eq!(m.mined, Some(Mined::Resource("iron-ore".into())));
@@ -834,7 +878,7 @@ mod tests {
     #[test]
     fn a_fluid_drill_shows_its_rate() {
         let gui = GuiState { target: Some("crude-oil".into()), yield_rate: Some(990), ..Default::default() };
-        let m = Machine::new(&gui, Kind::Drill, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Drill, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.mined, Some(Mined::Fluid("9.9/s".into())));
     }
 
@@ -842,7 +886,7 @@ mod tests {
     fn a_boiler_has_its_fuel_row_at_the_top() {
         let gui =
             GuiState { slots: vec![slots("fuel", 1), slots("burnt", 1)], burning: Some(250), ..Default::default() };
-        let m = Machine::new(&gui, Kind::Boiler, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Boiler, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.bottom, 236.0);
         assert_eq!(m.bars[0].fill, 0.25);
         assert!(m.cells.iter().any(|c| c.class == Class::Burnt && c.rect[0] == 372.0));
@@ -859,7 +903,7 @@ mod tests {
             fluids: vec![("water".into(), 25), ("steam".into(), 5), ("steam".into(), 7)],
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.cells[0].slot, None);
         assert_eq!(m.cells[0].fluid, Some(("water".into(), 25)));
         assert_eq!(m.cells[1].fluid, Some(("steam".into(), 7)), "a product's is the last of its name");
@@ -883,7 +927,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None, &Widths::default());
         let (ingredient, product) = (&m.cells[0], &m.cells[1]);
         assert_eq!(tone(ingredient, 1, Some("item_ingredient_shortage")), Tone::Red, "one of two is red too");
         assert_eq!(tone(ingredient, 2, Some("item_ingredient_shortage")), Tone::Normal);
@@ -895,7 +939,7 @@ mod tests {
     #[test]
     fn a_lab_pack_the_research_needs_is_red_while_it_is_missing() {
         let gui = GuiState { lab: Some(vec!["red".into(), "blue".into()]), ..Default::default() };
-        let m = Machine::new(&gui, Kind::Lab, 0.0, Some(("t", 0)), &["blue".to_string()], None);
+        let m = Machine::new(&gui, Kind::Lab, 0.0, Some(("t", 0)), &["blue".to_string()], None, &Widths::default());
         let (red, blue) = (&m.cells[0], &m.cells[1]);
         assert_eq!(tone(blue, 0, Some("missing_science_packs")), Tone::Red);
         assert_eq!(tone(blue, 1, Some("missing_science_packs")), Tone::Normal);
@@ -921,7 +965,7 @@ mod tests {
             ..Default::default()
         };
         let parts = Parts::of(&gui);
-        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None, &Widths::default());
         assert_eq!(
             m.accepts(&parts),
             vec![Accept::Only("iron-plate".into()), Accept::Nothing, Accept::Module],
@@ -929,7 +973,7 @@ mod tests {
         );
         // A furnace's input takes anything: the bridge decides.
         let furnace = GuiState { slots: vec![("input".into(), vec![None])], ..Default::default() };
-        let f = Machine::new(&furnace, Kind::Furnace, 0.0, None, &[], None);
+        let f = Machine::new(&furnace, Kind::Furnace, 0.0, None, &[], None, &Widths::default());
         assert_eq!(f.accepts(&Parts::of(&furnace)), vec![Accept::Any]);
     }
 
@@ -942,7 +986,7 @@ mod tests {
             ..Default::default()
         };
         let heat = HeatRange { start: 15.0, max: 1000.0 };
-        let m = Machine::new(&gui, Kind::Reactor, 0.0, None, &[], Some(heat));
+        let m = Machine::new(&gui, Kind::Reactor, 0.0, None, &[], Some(heat), &Widths::default());
         assert_eq!(m.bars[0].rect, [60.0, 212.0, 304.0, 8.0], "the burning bar between the fuel and the burnt");
         assert_eq!(m.bars[1].rect, [12.0, 244.0, 400.0, 24.0], "the heat bar 8 under the fuel row, no divider");
         assert_eq!(m.bars[1].kind, BarKind::Heat);
@@ -956,26 +1000,42 @@ mod tests {
     #[test]
     fn a_reactor_without_fuel_has_its_heat_bar_at_the_top_and_none_below_the_range_start() {
         let gui = GuiState { temperature: Some(1500), ..Default::default() };
-        let m = Machine::new(&gui, Kind::Reactor, 0.0, None, &[], Some(HeatRange { start: 15.0, max: 1000.0 }));
+        let m = Machine::new(
+            &gui,
+            Kind::Reactor,
+            0.0,
+            None,
+            &[],
+            Some(HeatRange { start: 15.0, max: 1000.0 }),
+            &Widths::default(),
+        );
         assert_eq!(m.bars[0].rect, [12.0, 196.0, 400.0, 24.0]);
         assert_eq!(m.bottom, 220.0);
         let cold = GuiState { temperature: Some(1500), ..Default::default() };
-        let m = Machine::new(&cold, Kind::Reactor, 0.0, None, &[], None);
+        let m = Machine::new(&cold, Kind::Reactor, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.bars[0].fill, 0.0, "no range: nothing filled");
-        let none = Machine::new(&GuiState::default(), Kind::Reactor, 0.0, None, &[], None);
+        let none = Machine::new(&GuiState::default(), Kind::Reactor, 0.0, None, &[], None, &Widths::default());
         assert!(none.bars.is_empty(), "no temperature: no heat bar");
     }
 
     #[test]
     fn a_heat_boiler_is_its_heat_bar_alone_and_a_fuel_boiler_is_not() {
         let heat = GuiState { temperature: Some(1500), ..Default::default() };
-        let m = Machine::new(&heat, Kind::Boiler, 0.0, None, &[], Some(HeatRange { start: 15.0, max: 1000.0 }));
+        let m = Machine::new(
+            &heat,
+            Kind::Boiler,
+            0.0,
+            None,
+            &[],
+            Some(HeatRange { start: 15.0, max: 1000.0 }),
+            &Widths::default(),
+        );
         assert_eq!(m.bars[0].rect, [12.0, 196.0, 400.0, 24.0]);
         assert_eq!(m.bars[0].fill, 0.0, "15 is the start of the range");
         assert!(m.alone);
         assert_eq!(m.bottom, 220.0);
         let fuel = GuiState { slots: vec![slots("fuel", 1)], temperature: Some(1500), ..Default::default() };
-        let m = Machine::new(&fuel, Kind::Boiler, 0.0, None, &[], None);
+        let m = Machine::new(&fuel, Kind::Boiler, 0.0, None, &[], None, &Widths::default());
         assert!(!m.alone, "a boiler with fuel is not alone");
         assert!(m.bars.iter().all(|b| b.kind != BarKind::Heat), "and has no heat bar");
     }
@@ -983,7 +1043,7 @@ mod tests {
     #[test]
     fn an_ammo_turret_has_its_ammo_cells_from_the_left() {
         let gui = GuiState { slots: vec![slots("turret_ammo", 1)], ..Default::default() };
-        let m = Machine::new(&gui, Kind::Turret, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Turret, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.cells.len(), 1);
         assert_eq!(m.cells[0].rect, [12.0, 196.0, 40.0, 40.0]);
         assert_eq!(m.cells[0].class, Class::Ammo);
@@ -998,7 +1058,7 @@ mod tests {
             guns: vec!["pistol".into()],
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Vehicle, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Vehicle, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.dividers, [244.0, 336.0]);
         assert_eq!(m.guns, [Gun { rect: [16.0, 256.0, 32.0, 32.0], item: "pistol".into() }]);
         let ammo = m.cells.iter().find(|c| c.class == Class::Ammo).unwrap();
@@ -1015,11 +1075,100 @@ mod tests {
     #[test]
     fn a_car_without_fuel_and_guns_has_no_dividers_and_its_trunk_at_the_top() {
         let gui = GuiState { slots: vec![slots("trunk", 10)], ..Default::default() };
-        let m = Machine::new(&gui, Kind::Vehicle, 0.0, None, &[], None);
+        let m = Machine::new(&gui, Kind::Vehicle, 0.0, None, &[], None, &Widths::default());
         assert!(m.dividers.is_empty());
         assert_eq!(m.trunk_label, Some(206.0));
         assert_eq!(m.cells[0].rect, [12.0, 224.0, 40.0, 40.0]);
         assert!(m.guns.is_empty());
+    }
+
+    #[test]
+    fn an_inserter_s_filter_row_and_size_row_sit_under_the_hand_with_dividers() {
+        use unleashed_protocol::InserterSettings;
+        let now = InserterSettings {
+            hand: None,
+            filters: vec![String::new(); 5],
+            use_filters: false,
+            blacklist: false,
+            size: 0,
+            max: 3,
+        };
+        let gui = GuiState { inserter: Some(now), ..Default::default() };
+        let widths = Widths { whitelist: 57.0, use_filters: 60.0, hand_size: 80.0, ..Default::default() };
+        let m = Machine::new(&gui, Kind::Inserter, 0.0, None, &[], None, &widths);
+        assert_eq!(m.dividers, [244.0, 308.0]);
+        assert_eq!(m.bottom, 348.0);
+        assert!(!m.alone);
+        let s = m.settings.as_ref().expect("the settings rows");
+        assert_eq!(s.part(settings::Part::Filter(1)), Some([212.0, 258.0, 40.0, 40.0]));
+        assert_eq!(s.part(settings::Part::Slider), Some([164.0, 324.0, 160.0, 20.0]));
+    }
+
+    #[test]
+    fn a_burner_inserter_has_its_fuel_row_between_the_hand_and_the_filters() {
+        use unleashed_protocol::InserterSettings;
+        let now = InserterSettings {
+            hand: Some(("iron-plate".into(), 2)),
+            filters: vec![String::new(); 5],
+            use_filters: true,
+            blacklist: true,
+            size: 2,
+            max: 3,
+        };
+        let gui = GuiState { inserter: Some(now), slots: vec![slots("fuel", 1)], ..Default::default() };
+        let m = Machine::new(&gui, Kind::Inserter, 0.0, None, &[], None, &Widths::default());
+        assert_eq!(m.dividers, [244.0, 304.0, 368.0]);
+        assert!(m.cells.iter().any(|c| c.class == Class::Fuel && c.rect[1] == 256.0), "the fuel row at 256");
+        assert_eq!(m.bottom, 408.0);
+        let s = m.settings.as_ref().expect("the settings rows");
+        assert_eq!(s.part(settings::Part::Filter(1)).map(|r| r[1]), Some(318.0), "the filters at 316 plus 2");
+        assert_eq!(s.size_at(244.0), Some(2), "the override is on at 2");
+    }
+
+    #[test]
+    fn an_inserter_without_filter_slots_has_no_filter_row_and_its_size_row_under_the_hand() {
+        use unleashed_protocol::InserterSettings;
+        let now =
+            InserterSettings { hand: None, filters: Vec::new(), use_filters: false, blacklist: false, size: 0, max: 1 };
+        let gui = GuiState { inserter: Some(now), ..Default::default() };
+        let m = Machine::new(&gui, Kind::Inserter, 0.0, None, &[], None, &Widths::default());
+        assert_eq!(m.dividers, [244.0]);
+        assert_eq!(m.bottom, 284.0);
+        let s = m.settings.as_ref().expect("the settings rows");
+        assert_eq!(s.part(settings::Part::Mode), None, "no filter row, no mode");
+    }
+
+    #[test]
+    fn a_splitter_has_its_two_rows_with_a_divider_and_is_alone() {
+        use unleashed_protocol::{Side, SplitterSettings};
+        let now = SplitterSettings { input: Side::Left, output: Side::None, filter: String::new() };
+        let gui = GuiState { splitter: Some(now), ..Default::default() };
+        let widths = Widths { input: 74.0, output: 85.0, left: 24.0, ..Default::default() };
+        let m = Machine::new(&gui, Kind::Splitter, 0.0, None, &[], None, &widths);
+        assert!(m.alone, "a splitter is its panel alone");
+        assert_eq!(m.dividers, [224.0]);
+        assert_eq!(m.bottom, 276.0);
+        let s = m.settings.as_ref().expect("the settings rows");
+        assert_eq!(
+            s.part(settings::Part::Switch(settings::Which::Input, Side::Left)),
+            Some([163.0, 198.0, 11.0, 16.0])
+        );
+        assert_eq!(
+            s.part(settings::Part::Switch(settings::Which::Output, Side::Right)),
+            Some([184.0, 248.0, 11.0, 16.0])
+        );
+        assert_eq!(s.part(settings::Part::Filter(1)), Some([372.0, 236.0, 40.0, 40.0]));
+    }
+
+    #[test]
+    fn a_screen_without_settings_has_no_rows_and_a_splitter_is_still_alone() {
+        let inserter = Machine::new(&GuiState::default(), Kind::Inserter, 0.0, None, &[], None, &Widths::default());
+        assert!(inserter.settings.is_none() && inserter.dividers.is_empty());
+        assert_eq!(inserter.bottom, TOP);
+        let splitter = Machine::new(&GuiState::default(), Kind::Splitter, 0.0, None, &[], None, &Widths::default());
+        assert!(splitter.settings.is_none() && splitter.alone);
+        assert_eq!(Kind::of("lane-splitter"), Some(Kind::Splitter));
+        assert_eq!(Kind::of("inserter"), Some(Kind::Inserter));
     }
 
     #[test]

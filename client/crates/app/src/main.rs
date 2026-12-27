@@ -38,6 +38,7 @@ mod place_spots;
 mod placement;
 mod pole_drag;
 mod quickbar;
+mod settings;
 mod smoke;
 mod stats;
 mod terrain;
@@ -395,6 +396,10 @@ struct App {
     chest_session: chest::Session,
     /// The mouse buttons the chest window took on a press: their releases are its too.
     chest_held: quickbar::Held<Input>,
+    /// The widths of an inserter's or a splitter's window words, measured while its screen is open.
+    setting_widths: settings::Widths,
+    /// The hand size a slider drag sent last, while the left button is held on the slider (None: not sliding).
+    sliding: Option<u32>,
     /// Whether the chest's limit is being aimed (the button was pressed with no limit set): the slots from the hovered
     /// one to the last are drawn as over the limit.
     chest_aiming: bool,
@@ -453,6 +458,8 @@ impl App {
             chooser_was_shown: false,
             chest_session: chest::Session::default(),
             chest_held: quickbar::Held::default(),
+            setting_widths: settings::Widths::default(),
+            sliding: None,
             chest_aiming: false,
             inventory_held: quickbar::Held::default(),
             craft_queue: craft_queue::Queue::default(),
@@ -1281,6 +1288,8 @@ impl App {
         let held_over_ui = self.interface_point();
         let tip_target = self.tooltip_target();
         self.log_tip(tip_target.as_ref().map(|target| target.subject.clone()));
+        // A slider drag sends the size under the pointer, before the window is drawn with it.
+        self.slide_frame();
         // The aim's marks follow the hovered chest slot; read before the renderer and the game are borrowed.
         let chest_aim = self.chest_aim();
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
@@ -1400,7 +1409,13 @@ impl App {
                 };
                 let screen = shown_chest(game, &self.chest_session, shown);
                 let elapsed = self.chest_session.since().map_or(0.0, |at| at.elapsed().as_secs_f64());
-                let chest_machine = screen.and_then(|s| machine_rows(game, s, elapsed));
+                // An inserter's or a splitter's words are measured while its window is open, before its rows are laid.
+                if screen.is_some_and(|s| settings_screen(game, s))
+                    && let (Some(db), Some(words)) = (game.gui_db(), game.words())
+                {
+                    self.setting_widths = settings::Widths::measure(ui, db, words);
+                }
+                let chest_machine = screen.and_then(|s| machine_rows(game, s, elapsed, &self.setting_widths));
                 let chest_parts = screen.map(Parts::of).unwrap_or_default();
                 // A crafter waiting for its chooser shows neither its window nor its slots (the chooser takes the mouse).
                 let chooser_kind = screen.and_then(|s| game.world.entity_protos.get(&s.proto)).map(|p| p.kind.as_str());
@@ -1429,6 +1444,7 @@ impl App {
                     picture: picture.as_deref().map(Vec::as_slice),
                     words: game.words().unwrap_or(&no_words),
                     aim: chest_aim,
+                    picking: None,
                 });
                 changed |= self.chest.update(ui, renderer, game.gui_db(), chest_view.as_ref());
                 // The recipe chooser over a crafter with no recipe. Its pages follow the screen's list, and its panel
@@ -1697,7 +1713,12 @@ fn shown_chest<'a>(game: &'a Game, session: &chest::Session, shown: bool) -> Opt
 
 /// The machine window's rows for the open screen `screen`, with the bars at `elapsed` seconds after its last `gui`.
 /// None for a chest, or an entity of a type with no machine window. The research (`rs`) and its packs are the lab's.
-fn machine_rows(game: &Game, screen: &unleashed_protocol::GuiState, elapsed: f64) -> Option<Machine> {
+fn machine_rows(
+    game: &Game,
+    screen: &unleashed_protocol::GuiState,
+    elapsed: f64,
+    widths: &settings::Widths,
+) -> Option<Machine> {
     let proto = game.world.entity_protos.get(&screen.proto)?;
     let kind = Kind::of(&proto.kind)?;
     let research = game.world.research.as_ref().map(|(name, progress)| (name.as_str(), *progress));
@@ -1705,7 +1726,13 @@ fn machine_rows(game: &Game, screen: &unleashed_protocol::GuiState, elapsed: f64
         .and_then(|(name, _)| game.gui_db()?.technologies.get(name))
         .map_or_else(Vec::new, |tech| tech.packs.clone());
     let heat = game.gui_db().and_then(|db| db.heat.get(&proto.name)).copied();
-    Some(Machine::new(screen, kind, elapsed, research, &packs, heat))
+    Some(Machine::new(screen, kind, elapsed, research, &packs, heat, widths))
+}
+
+/// Whether the screen is an inserter's or a splitter's, whose window has settings rows (see `settings`).
+fn settings_screen(game: &Game, screen: &unleashed_protocol::GuiState) -> bool {
+    let kind = game.world.entity_protos.get(&screen.proto).and_then(|p| Kind::of(&p.kind));
+    matches!(kind, Some(Kind::Inserter | Kind::Splitter))
 }
 
 /// Closes the chest window in `game` from the client's side: sends `close` to the bridge, forgets the screen and logs
@@ -1846,7 +1873,7 @@ impl App {
         let window = self.window.as_ref()?;
         let screen = self.chest_screen()?;
         let bar = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar();
-        let machine = machine_rows(game, screen, 0.0);
+        let machine = machine_rows(game, screen, 0.0, &self.setting_widths);
         Some(chest::Geometry::new(
             renderer.size(),
             window.scale_factor(),
@@ -1959,6 +1986,15 @@ impl App {
                     anchor: layout.limit_button()?,
                     shift: 0.0,
                 }),
+                // A filter slot with an item shows its item, while the hand is empty.
+                chest::Hit::Setting(part @ settings::Part::Filter(n)) if game.hand.item.is_none() => {
+                    let item = self.chest_settings()?.filter(n)?.to_string();
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Item(item),
+                        anchor: layout.setting(part)?,
+                        shift: 0.0,
+                    })
+                }
                 _ => None,
             };
         }
@@ -2095,7 +2131,85 @@ impl App {
         let game = self.game.as_ref()?;
         let screen = self.chest_screen()?;
         let place = Parts::of(screen).place(slot)?;
-        machine_rows(game, screen, 0.0)?.cells.into_iter().find(|cell| cell.slot == Some(place))
+        machine_rows(game, screen, 0.0, &self.setting_widths)?.cells.into_iter().find(|cell| cell.slot == Some(place))
+    }
+
+    /// The settings of the open inserter or splitter's window, while it is shown.
+    fn chest_settings(&self) -> Option<settings::Settings> {
+        let game = self.game.as_ref()?;
+        let screen = self.chest_screen()?;
+        machine_rows(game, screen, 0.0, &self.setting_widths)?.settings
+    }
+
+    /// The open screen's unit, and the hand size its slider has at the pointer. None when the open window has no slider
+    /// that is on (see `settings::Settings::size_at`).
+    fn slider_size(&self) -> Option<(u64, u32)> {
+        let unit = self.chest_screen()?.unit;
+        let layout = self.chest_layout()?;
+        let x = layout.panel_point((self.cursor.x, self.cursor.y))[0];
+        let size = self.chest_settings()?.size_at(x)?;
+        Some((unit, size))
+    }
+
+    /// Sends a settings command, and logs its line.
+    fn send_setting(&self, command: Command) {
+        if let Some(line) = settings::log_line(&command) {
+            log::info!("{line}");
+        }
+        if let Some(game) = self.game.as_ref() {
+            game.send(command);
+        }
+    }
+
+    /// A setting's press (see `settings::press`): sends its command, starts a slide, or does nothing (the picker is
+    /// S2's). Alt, or Shift with Ctrl, makes no click.
+    fn setting_click(&mut self, part: settings::Part, button: MouseButton) {
+        let Some(with) = self.window_modifiers() else { return };
+        let (Some(settings), Some(screen)) = (self.chest_settings(), self.chest_screen()) else { return };
+        let unit = screen.unit;
+        let button = match button {
+            MouseButton::Left => quickbar::Button::Left,
+            MouseButton::Right => quickbar::Button::Right,
+            MouseButton::Middle => quickbar::Button::Middle,
+            _ => quickbar::Button::Other,
+        };
+        let held = self.game.as_ref().and_then(|game| game.hand.item.clone());
+        match settings::press(&settings, unit, part, button, with, held.as_deref()) {
+            settings::Action::Nothing | settings::Action::Pick(_) => {}
+            settings::Action::Send(command) => self.send_setting(command),
+            settings::Action::Slide => {
+                if let Some((unit, size)) = self.slider_size() {
+                    self.sliding = Some(size);
+                    self.send_setting(Command::SetInserter {
+                        unit,
+                        filters: None,
+                        blacklist: None,
+                        use_filters: None,
+                        size: Some(size),
+                    });
+                }
+            }
+        }
+    }
+
+    /// While the left button is held on an inserter's slider, sends the size under the pointer whenever it changes. Ends
+    /// when there is no slider that is on (the window is shut, or its override is off).
+    fn slide_frame(&mut self) {
+        let Some(last) = self.sliding else { return };
+        match self.slider_size() {
+            Some((unit, size)) if size != last => {
+                self.sliding = Some(size);
+                self.send_setting(Command::SetInserter {
+                    unit,
+                    filters: None,
+                    blacklist: None,
+                    use_filters: None,
+                    size: Some(size),
+                });
+            }
+            Some(_) => {}
+            None => self.sliding = None,
+        }
     }
 
     /// The chest window's hit at the cursor, while it is shown.
@@ -2199,6 +2313,9 @@ impl App {
 
     fn chest_input(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
         if !pressed && matches!(input, Input::Mouse(_)) {
+            if input == Input::Mouse(MouseButton::Left) {
+                self.sliding = None;
+            }
             return self.chest_held.release(&input);
         }
         if self.chest_screen().is_none() || !pressed {
@@ -2236,6 +2353,13 @@ impl App {
                     self.chest_aiming = false;
                 }
                 self.window_slot(button, (role, slot));
+            }
+            // A setting of an inserter or a splitter: what it sends, as the table says (see `settings::press`).
+            Some(chest::Hit::Setting(part)) => {
+                if plain {
+                    self.chest_aiming = false;
+                }
+                self.setting_click(part, button);
             }
             // A press elsewhere ends the aim, but a Shift or Ctrl press doesn't.
             _ if plain => self.chest_aiming = false,
@@ -2534,7 +2658,9 @@ impl App {
         let chest_parts = chest.map(Parts::of).unwrap_or_default();
         // A machine's places say what they take; a chest's take anything.
         let accepts: Option<Vec<Accept>> = match (chest, self.game.as_ref()) {
-            (Some(screen), Some(game)) => machine_rows(game, screen, 0.0).map(|m| m.accepts(&chest_parts)),
+            (Some(screen), Some(game)) => {
+                machine_rows(game, screen, 0.0, &self.setting_widths).map(|m| m.accepts(&chest_parts))
+            }
             _ => None,
         };
         let click = {
@@ -2810,6 +2936,7 @@ impl ApplicationHandler for App {
                 self.bar_held.forget();
                 self.inventory_held.forget();
                 self.chest_held.forget();
+                self.sliding = None;
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 // A wheel's notch is one step (at least one, for a fraction of one); a touchpad's pixels
