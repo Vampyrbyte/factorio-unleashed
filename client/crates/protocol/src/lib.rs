@@ -320,6 +320,20 @@ pub enum Command {
         unit: u64,
         fluid: String,
     },
+    /// Press one of a storage tank's or pipe's flush buttons (`flush`).
+    Flush {
+        unit: u64,
+        what: Flush,
+    },
+}
+
+/// What a flush button empties: the entity's own fluid, its pipeline, or the whole fluid system (of one fluid when
+/// the system's row was pressed, else all of it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Flush {
+    This,
+    Pipeline,
+    System(Option<String>),
 }
 
 /// An inventory the window shows: a character's main inventory or trash slots, or an open screen's slots.
@@ -618,7 +632,8 @@ impl Session {
             | Command::SetInserter { .. }
             | Command::SetSplitter { .. }
             | Command::SetTargets { .. }
-            | Command::SetPump { .. }) => command_json(&c),
+            | Command::SetPump { .. }
+            | Command::Flush { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -924,6 +939,18 @@ fn command_json(c: &Command) -> Vec<Value> {
             m
         }
         Command::SetPump { unit, fluid } => json!({"t": "set_pump", "u": unit, "f": fluid}),
+        Command::Flush { unit, what } => {
+            let (pipe, fluid) = match what {
+                Flush::This => (0, None),
+                Flush::Pipeline => (1, None),
+                Flush::System(fluid) => (2, fluid.as_deref()),
+            };
+            let mut m = json!({"t": "flush", "u": unit, "pipe": pipe});
+            if let Some(fluid) = fluid {
+                m["f"] = json!(fluid);
+            }
+            m
+        }
         Command::SetTargets { unit, list, ignore } => {
             let mut m = json!({"t": "set_targets", "u": unit});
             if let Some(list) = list {
@@ -1416,6 +1443,18 @@ mod tests {
         assert_eq!(command_json(&ignore), [json!({"t": "set_targets", "u": 6, "ign": 1})]);
         let empty = Command::SetTargets { unit: 6, list: Some(Vec::new()), ignore: Some(false) };
         assert_eq!(command_json(&empty), [json!({"t": "set_targets", "u": 6, "l": [], "ign": 0})]);
+    }
+
+    #[test]
+    fn flush_sends_the_pipe_and_the_fluid_of_a_system_row() {
+        let this = Command::Flush { unit: 2, what: Flush::This };
+        assert_eq!(command_json(&this), [json!({"t": "flush", "u": 2, "pipe": 0})]);
+        let pipeline = Command::Flush { unit: 2, what: Flush::Pipeline };
+        assert_eq!(command_json(&pipeline), [json!({"t": "flush", "u": 2, "pipe": 1})]);
+        let all = Command::Flush { unit: 2, what: Flush::System(None) };
+        assert_eq!(command_json(&all), [json!({"t": "flush", "u": 2, "pipe": 2})]);
+        let row = Command::Flush { unit: 2, what: Flush::System(Some("water".into())) };
+        assert_eq!(command_json(&row), [json!({"t": "flush", "u": 2, "pipe": 2, "f": "water"})]);
     }
 
     #[test]

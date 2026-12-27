@@ -205,6 +205,8 @@ pub struct GuiDb {
     pub technologies: HashMap<String, Technology>,
     /// Each fluid's icon, drawn as an item's icon is (one tile at scale 1), by fluid name.
     pub fluid_icons: HashMap<String, Vec<Layer>>,
+    /// Each fluid's `base_color` (RGB, 0-1), by fluid name: a storage tank's or pipe's bar is drawn in it.
+    pub fluid_colours: HashMap<String, [f32; 3]>,
     /// Each resource's icon, drawn as an item's icon is, by resource name.
     pub resource_icons: HashMap<String, Vec<Layer>>,
     /// The empty fuel slot's picture: `burner-usage` `fuel`'s `empty_slot_sprite`.
@@ -974,6 +976,9 @@ impl GuiDb {
             if let Some(layers) = icon_layers(proto) {
                 db.fluid_icons.insert(name.clone(), layers);
             }
+            if let Some([r, g, b, _]) = proto.get("base_color").and_then(crate::building::colour) {
+                db.fluid_colours.insert(name.clone(), [r, g, b]);
+            }
             if let Some(place) = fluid_place(name, proto, dump) {
                 db.fluids.push(place);
             }
@@ -1439,6 +1444,23 @@ mod tests {
     }
 
     #[test]
+    fn a_fluid_s_base_colour_is_read_in_either_scale_and_shape() {
+        let dump = json!({
+            "fluid": {
+                "water": {"base_color": {"r": 0.37, "g": 0.6, "b": 0.8}},
+                "steam": {"base_color": [204, 204, 204]},
+                "crude-oil": {"base_color": [0.1, 0.1, 0.1, 0.5]},
+                "uncoloured": {}
+            }
+        });
+        let db = GuiDb::from_dump(&dump);
+        assert_eq!(db.fluid_colours["water"], [0.37, 0.6, 0.8]);
+        assert_eq!(db.fluid_colours["steam"], [0.8, 0.8, 0.8], "0-255 is divided by 255");
+        assert_eq!(db.fluid_colours["crude-oil"], [0.1, 0.1, 0.1], "the alpha is not kept");
+        assert!(!db.fluid_colours.contains_key("uncoloured"), "a fluid with no colour is left out");
+    }
+
+    #[test]
     fn the_db_reads_styles_fonts_and_icons_and_leaves_out_what_it_cannot() {
         let dump = json!({
             "gui-style": {"default": {
@@ -1784,6 +1806,10 @@ mod tests {
         }
         assert!(db.empty_fuel.is_some(), "the empty fuel slot's picture");
         assert_eq!(db.technologies["automation-2"].packs.len(), 2, "automation-2's two packs");
+        // The storage tank's and pipe's flush buttons and the trash can's picture.
+        assert!(db.buttons.contains_key("tool_button_flush_fluid"), "the flush button");
+        assert!(db.sprites.contains_key("trash"), "the trash utility sprite");
+        assert!(!db.fluid_colours.is_empty(), "the fluids' base colours");
 
         // slot_button: a square of 80 pixels with edges of 4, 40 pixels on screen.
         let slot = &db.buttons["slot_button"];

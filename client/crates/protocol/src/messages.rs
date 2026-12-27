@@ -296,6 +296,22 @@ pub struct GuiState {
     pub targets: Option<TurretTargets>,
     /// A pump's fluid filter (`pf`: the fluid's name, "" for none), for its window.
     pub pump_filter: Option<String>,
+    /// A storage tank's or pipe's fluid and pipeline (`tk`), for its window.
+    pub tank: Option<TankState>,
+}
+
+/// A storage tank's or pipe's fluid (`tk`): the fluid its window shows and the amount in the entity and its pipeline.
+/// Amounts are in thousandths; `temperature` is in tenths of a degree (absent for a filter or none); `system` is the
+/// fluid system's contents, the most first (absent when Factorio's walk gave up).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TankState {
+    pub fluid: String,
+    pub amount: u64,
+    pub capacity: u64,
+    pub temperature: Option<i32>,
+    pub pipeline: u64,
+    pub pipeline_capacity: u64,
+    pub system: Option<Vec<(String, u64)>>,
 }
 
 /// A machine's recipe as its window shows it (`rd`): the ingredients and products (averaged, as `rdet`'s are) and the
@@ -1330,7 +1346,31 @@ fn gui(v: &Value) -> GuiState {
         splitter: v.get("spl").and_then(splitter_settings),
         targets: v.get("tgt").and_then(turret_targets),
         pump_filter: text("pf"),
+        tank: v.get("tk").and_then(tank_state),
     }
+}
+
+/// `tk`: a storage tank's or pipe's fluid. Missing amounts are 0; `s` is the fluid system's contents as `[fluid,
+/// amount]` pairs, `{}` for none, and absent when there is none to show.
+fn tank_state(v: &Value) -> Option<TankState> {
+    let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let system = list(v, "s").map(|rows| {
+        rows.iter()
+            .filter_map(|row| {
+                let a = row.as_array()?;
+                Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_u64()?))
+            })
+            .collect()
+    });
+    Some(TankState {
+        fluid: v.get("f").and_then(Value::as_str).unwrap_or_default().to_string(),
+        amount: num("a"),
+        capacity: num("c"),
+        temperature: v.get("t").and_then(Value::as_i64).and_then(|t| i32::try_from(t).ok()),
+        pipeline: num("pa"),
+        pipeline_capacity: num("pc"),
+        system,
+    })
 }
 
 /// `tgt`: a turret's priority targets. `l` is the list of entity names (`{}` for none) and `ign` 1 when the unlisted
@@ -2172,6 +2212,34 @@ mod tests {
         let chest = r#"{"t":"gui","u":5,"kind":"container","slots":{"chest":[]}}"#;
         let ServerMsg::Gui(gui) = parse_line(chest).unwrap().msg else { panic!("not gui") };
         assert_eq!((gui.inserter, gui.splitter), (None, None));
+    }
+
+    #[test]
+    fn gui_reads_a_tank_s_fluid_and_its_system() {
+        let line = r#"{"t":"gui","u":4,"kind":"other","tk":{"f":"water","a":12345678,"c":25000,"t":150,"pa":12345678,"pc":25000,"s":[["crude-oil",43000],["water",12500]]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(
+            gui.tank,
+            Some(TankState {
+                fluid: "water".into(),
+                amount: 12345678,
+                capacity: 25000,
+                temperature: Some(150),
+                pipeline: 12345678,
+                pipeline_capacity: 25000,
+                system: Some(vec![("crude-oil".into(), 43000), ("water".into(), 12500)]),
+            })
+        );
+        let empty = r#"{"t":"gui","u":4,"kind":"other","tk":{"f":"","a":0,"c":25000,"pa":0,"pc":25000,"s":{}}}"#;
+        let ServerMsg::Gui(gui) = parse_line(empty).unwrap().msg else { panic!("not gui") };
+        let tank = gui.tank.unwrap();
+        assert_eq!((tank.fluid.as_str(), tank.temperature, tank.system), ("", None, Some(Vec::new())));
+        let no_system = r#"{"t":"gui","u":4,"kind":"other","tk":{"f":"water","a":5,"c":25000,"pa":5,"pc":25000}}"#;
+        let ServerMsg::Gui(gui) = parse_line(no_system).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.tank.map(|t| t.system), Some(None), "without s there is no system to show");
+        let missing = r#"{"t":"gui","u":4,"kind":"other"}"#;
+        let ServerMsg::Gui(gui) = parse_line(missing).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.tank, None);
     }
 
     #[test]
