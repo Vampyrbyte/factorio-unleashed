@@ -968,7 +968,8 @@ impl App {
                 }
                 game.preview =
                     if self.controls.map { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
-                game.floor = if self.controls.map { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos)) };
+                game.floor =
+                    if self.controls.map { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos), shift) };
                 if game.floor.is_none() {
                     // No floor in the hand: the next floor's drag starts afresh.
                     self.controls.floor_drag = None;
@@ -1340,7 +1341,7 @@ fn lay_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, shift:
     let slot = held_slot(&game.world.main_slots, &floor.item);
     // Each brush's verdicts come from the preview's own code, at the brush's centre, as the cursor there would give.
     let brushes = floor_brush::laid(c.floor_drag, floor.origin, floor.n, pressed, laying && slot.is_some(), |brush| {
-        game.floor_preview(floor_brush::centre_at(brush, floor.n), me)
+        game.floor_preview(floor_brush::centre_at(brush, floor.n), me, false)
             .is_some_and(|p| p.tiles.iter().any(|(_, v)| *v == FloorVerdict::Buildable))
     });
     for brush in brushes {

@@ -101,6 +101,8 @@ pub struct FloorPreview {
     pub n: u32,
     /// The brush's north-west tile.
     pub origin: [i64; 2],
+    /// The builds are ghosts: nothing is out of reach.
+    pub ghost: bool,
     /// Each tile under the brush with its verdict. A tile the client doesn't know (its chunk isn't loaded) is
     /// left out.
     pub tiles: Vec<([i64; 2], FloorVerdict)>,
@@ -1289,7 +1291,9 @@ impl Game {
 
     /// The floor brush for the cursor at `at` (tiles), with the hand's floor: None unless the hand holds a
     /// floor item. `me`: the character's position, for the reach (None: no character, nothing out of reach).
-    pub fn floor_preview(&self, at: [f64; 2], me: Option<[f64; 2]>) -> Option<FloorPreview> {
+    /// `shift`: Shift held, so the builds are ghosts (as in `work_out_preview`); so is an item the inventory
+    /// has none of. The tiles' verdicts are the same either way.
+    pub fn floor_preview(&self, at: [f64; 2], me: Option<[f64; 2]>, shift: bool) -> Option<FloorPreview> {
         let item = self.hand.item.as_deref()?;
         let floor = self.world.floor_items.get(item)?;
         let turned = self.floor_turned && floor.other.is_some();
@@ -1299,6 +1303,7 @@ impl Game {
         };
         let n = self.floor_size;
         let origin = floor_brush::origin(at, n);
+        let ghost = shift || count(&self.world.main_slots, item) == 0;
         let reach = self.world.build_reach();
         let size = i64::from(n);
         let tiles = (0..size)
@@ -1310,7 +1315,7 @@ impl Game {
                 Some((t, floor_brush::verdict(floor, &tile, id, name, distance, reach)))
             })
             .collect();
-        Some(FloorPreview { item: item.to_string(), tile, turned, n, origin, tiles })
+        Some(FloorPreview { item: item.to_string(), tile, turned, n, origin, ghost, tiles })
     }
 
     /// Rotate with an item in the hand: true when the hand took it (see `Hand::rotate`). False
@@ -2408,12 +2413,7 @@ impl Game {
             // The floor brush: each tile under it in the tint of what the floor can do there.
             if let (Some(f), Some(t)) = (&self.floor, tints) {
                 for (tile, verdict) in &f.tiles {
-                    let tint = match verdict {
-                        FloorVerdict::Buildable => t.floor_buildable,
-                        FloorVerdict::Blocked => t.floor_not_buildable,
-                        FloorVerdict::TooFar => t.floor_too_far,
-                        FloorVerdict::Same => t.floor_same,
-                    };
+                    let tint = floor_tint(*verdict, f.ghost, &t);
                     g.place_floor_tile(&f.tile, *tile, tint, &mut self.sorted);
                 }
             }
@@ -2450,7 +2450,6 @@ impl Game {
                     _ => Fluid::Preview { mirror: self.hand.mirror && mirrors },
                 };
                 let mut placed = Placed {
-                    ghost: look.ghost,
                     fluid,
                     piece,
                     wall,
@@ -2486,7 +2485,7 @@ impl Game {
                             shape,
                             placed.frame,
                             Some(look.tint),
-                            look.ghost,
+                            false,
                             true,
                             &mut self.sorted,
                         );
@@ -2811,8 +2810,6 @@ fn head_turn_ghost(turn_ghost: bool, head_real: bool) -> bool {
 struct PreviewLook {
     /// The colour the picture is multiplied by.
     tint: [f32; 4],
-    /// Drawn in the ghost pass (a ghost build).
-    ghost: bool,
     /// A belt animates, as it would once placed.
     animated: bool,
     /// Its blocked tiles get the collision mark.
@@ -2822,20 +2819,26 @@ struct PreviewLook {
 }
 
 /// The look of a build preview for the check's verdict and whether it is a ghost build. Blocked is
-/// red whether or not it is a ghost (and marked); out of reach is the game's too-far tint, animated, not
-/// a ghost, and blended in display values; a ghost is the game's ghost blue; else buildable, green and animated.
+/// red whether or not it is a ghost (and marked). Out of reach is the game's too-far tint, animated and
+/// blended in display values, unless it is a ghost build: a ghost build's preview is the buildable look
+/// (green, animated) whatever the reach, as the game draws it. Else buildable, green and animated.
 fn preview_look(v: Verdict, ghost_build: bool, t: &PreviewTints) -> PreviewLook {
     match (v, ghost_build) {
-        (Verdict::Blocked, _) => {
-            PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true, display: false }
-        }
-        (Verdict::TooFar, false) => {
-            PreviewLook { tint: t.too_far, ghost: false, animated: true, marks: false, display: true }
-        }
-        (Verdict::Buildable, false) => {
-            PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false, display: false }
-        }
-        (_, true) => PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false, display: false },
+        (Verdict::Blocked, _) => PreviewLook { tint: t.not_buildable, animated: true, marks: true, display: false },
+        (Verdict::TooFar, false) => PreviewLook { tint: t.too_far, animated: true, marks: false, display: true },
+        _ => PreviewLook { tint: t.buildable, animated: true, marks: false, display: false },
+    }
+}
+
+/// The tint of one floor tile's preview: what the floor can do there. Out of reach it is the too-far
+/// tint, unless the builds are ghosts (nothing is out of reach for them): then the buildable tint.
+fn floor_tint(v: FloorVerdict, ghost: bool, t: &PreviewTints) -> [f32; 4] {
+    match v {
+        FloorVerdict::Buildable => t.floor_buildable,
+        FloorVerdict::Blocked => t.floor_not_buildable,
+        FloorVerdict::TooFar if ghost => t.floor_buildable,
+        FloorVerdict::TooFar => t.floor_too_far,
+        FloorVerdict::Same => t.floor_same,
     }
 }
 
@@ -3830,16 +3833,30 @@ mod tests {
     #[test]
     fn the_preview_look_follows_the_verdict_and_ghosts() {
         let t = PreviewTints::default();
-        let buildable = PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false, display: false };
-        let blocked = PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true, display: false };
-        let too_far = PreviewLook { tint: t.too_far, ghost: false, animated: true, marks: false, display: true };
-        let ghost = PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false, display: false };
+        let buildable = PreviewLook { tint: t.buildable, animated: true, marks: false, display: false };
+        let blocked = PreviewLook { tint: t.not_buildable, animated: true, marks: true, display: false };
+        let too_far = PreviewLook { tint: t.too_far, animated: true, marks: false, display: true };
         assert_eq!(preview_look(Verdict::Buildable, false, &t), buildable);
         assert_eq!(preview_look(Verdict::Blocked, false, &t), blocked);
-        // A blocked ghost build is drawn as blocked: red, not a ghost, marked.
-        assert_eq!(preview_look(Verdict::Blocked, true, &t), blocked);
         assert_eq!(preview_look(Verdict::TooFar, false, &t), too_far);
-        assert_eq!(preview_look(Verdict::Buildable, true, &t), ghost);
+        // A ghost build is drawn as a buildable preview, in reach or not: the game's ghost blue is only for
+        // ghosts already placed.
+        assert_eq!(preview_look(Verdict::Buildable, true, &t), buildable);
+        assert_eq!(preview_look(Verdict::TooFar, true, &t), buildable);
+        // A blocked ghost build is drawn as blocked: red, marked.
+        assert_eq!(preview_look(Verdict::Blocked, true, &t), blocked);
+    }
+
+    #[test]
+    fn a_floor_out_of_reach_as_a_ghost_is_drawn_buildable() {
+        let t = PreviewTints::default();
+        assert_eq!(floor_tint(FloorVerdict::TooFar, true, &t), t.floor_buildable);
+        assert_eq!(floor_tint(FloorVerdict::TooFar, false, &t), t.floor_too_far);
+        assert_eq!(floor_tint(FloorVerdict::Blocked, true, &t), t.floor_not_buildable);
+        assert_eq!(floor_tint(FloorVerdict::Blocked, false, &t), t.floor_not_buildable);
+        assert_eq!(floor_tint(FloorVerdict::Same, true, &t), t.floor_same);
+        assert_eq!(floor_tint(FloorVerdict::Same, false, &t), t.floor_same);
+        assert_eq!(floor_tint(FloorVerdict::Buildable, true, &t), t.floor_buildable);
     }
 
     #[test]
