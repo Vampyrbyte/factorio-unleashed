@@ -1170,19 +1170,7 @@ impl Game {
     /// last call with the same item in the hand. The hand is then emptied (the game empties it rather
     /// than leaving a ghost of it). A hand that took an item there are none of (it builds ghosts) stays.
     pub fn hand_ran_out(&mut self) -> bool {
-        // A stack the window took is settled by its slots (`hand::settle`) instead.
-        if self.hand.stack.is_some() {
-            self.hand_seen = None;
-            return false;
-        }
-        let now = self.hand.item.as_ref().map(|item| (item.clone(), count(&self.world.main_slots, item)));
-        let before = std::mem::replace(&mut self.hand_seen, now.clone());
-        let ran_out = ran_out(before.as_ref(), now.as_ref());
-        if ran_out {
-            self.hand.clear();
-            self.hand_seen = None;
-        }
-        ran_out
+        crate::hand::ran_out_step(&mut self.hand, &mut self.hand_seen, &self.world.main_slots)
     }
 
     /// The main inventory slot the hand's item is taken from in a command (the `hs`): the window stack's slot while it
@@ -1213,10 +1201,9 @@ impl Game {
             }
             FastLeft::Empty => {
                 self.hand_left = None;
-                self.hand_left = None;
                 // The window stack named the slot the bridge has now emptied: the item refills from the first main
-                // slot with it (see `hand::slot_of`), once the window's slots settle.
-                self.hand.stack = None;
+                // slot with it (see `hand::fast_emptied`), once the window's slots settle.
+                crate::hand::fast_emptied(&mut self.hand, &mut self.hand_seen, &self.world.main_slots);
                 self.fast_spent = true;
                 self.cancel_hand_wait();
             }
@@ -2979,12 +2966,6 @@ fn tile_centre_fixed(tile: [i64; 2]) -> (i64, i64) {
     (((tile[0] as f64 + 0.5) * FIXED_ONE).round() as i64, ((tile[1] as f64 + 0.5) * FIXED_ONE).round() as i64)
 }
 
-/// Whether the hand's item ran out between two looks (item and inventory count): the same item, some
-/// before and none now.
-fn ran_out(before: Option<&(String, u32)>, now: Option<&(String, u32)>) -> bool {
-    matches!((before, now), (Some((a, n)), Some((b, 0))) if a == b && *n > 0)
-}
-
 /// Whether a fast drag sends `first`'s entity or a later one. A drag that puts items in (`puts_in`) stops
 /// once its stack has all gone in (`spent`); the first entity always goes on, and a drag that takes items
 /// out is not stopped by it.
@@ -4348,18 +4329,6 @@ mod tests {
         assert!(!p.splitter);
         assert!(!p.underground);
         assert!(!p.belt_output);
-    }
-
-    #[test]
-    fn the_hand_runs_out_only_when_its_count_drops_to_none() {
-        let belt = |n: u32| Some(("transport-belt".to_string(), n));
-        assert!(ran_out(belt(1).as_ref(), belt(0).as_ref()));
-        assert!(!ran_out(belt(2).as_ref(), belt(1).as_ref()));
-        // Taken with none to hand (a ghost cursor): it stays.
-        assert!(!ran_out(belt(0).as_ref(), belt(0).as_ref()));
-        assert!(!ran_out(None, belt(0).as_ref()));
-        // Another item with none of it isn't this one running out.
-        assert!(!ran_out(Some(("inserter".to_string(), 3)).as_ref(), belt(0).as_ref()));
     }
 
     #[test]

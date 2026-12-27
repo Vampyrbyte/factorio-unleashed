@@ -621,6 +621,42 @@ pub fn cancel_pending(pending: &mut Option<Pending>) {
     *pending = None;
 }
 
+/// The `fst` answer that the stack has all gone in (see `Game::apply_fast_left`): the hand keeps its item but forgets
+/// the window stack it named, so that it refills from the first main slot with the item (see `slot_of`). `seen` is
+/// set to the item's count in `main` as they are now (at least 1), so that `ran_out_step` sees the count fall to 0
+/// once the slots show it, even when they come in the same update.
+pub fn fast_emptied(hand: &mut Hand, seen: &mut Option<(String, u32)>, main: &[Slot]) {
+    hand.stack = None;
+    *seen = hand.item.clone().map(|item| {
+        let n = count(main, &item).max(1);
+        (item, n)
+    });
+}
+
+/// Whether the hand's item has just run out, and the step that looks for it (see `Game::hand_ran_out`). A stack the
+/// window took is settled by its slots (`settle_slots`) instead. Else the hand's item and its count in `main` are
+/// compared with `seen`, which is then set to them; the hand empties when the count fell from some to none.
+pub fn ran_out_step(hand: &mut Hand, seen: &mut Option<(String, u32)>, main: &[Slot]) -> bool {
+    if hand.stack.is_some() {
+        *seen = None;
+        return false;
+    }
+    let now = hand.item.as_ref().map(|item| (item.clone(), count(main, item)));
+    let before = std::mem::replace(seen, now.clone());
+    let ran_out = ran_out(before.as_ref(), now.as_ref());
+    if ran_out {
+        hand.clear();
+        *seen = None;
+    }
+    ran_out
+}
+
+/// Whether the hand's item ran out between two looks (item and inventory count): the same item, some
+/// before and none now.
+fn ran_out(before: Option<&(String, u32)>, now: Option<&(String, u32)>) -> bool {
+    matches!((before, now), (Some((a, n)), Some((b, 0))) if a == b && *n > 0)
+}
+
 /// The tiles an entity of turned size `size` covers at `pos`: [x1, y1, x2, y2].
 pub fn footprint(pos: [f64; 2], size: [u32; 2]) -> [f64; 4] {
     let (w, h) = (size[0] as f64 / 2.0, size[1] as f64 / 2.0);
@@ -1593,32 +1629,133 @@ mod tests {
         );
     }
 
+    /// A hand holding the window stack of `old`'s first slot (of 50 explosives), as a click on that slot leaves it.
+    fn window_stack_hand(old: &[Slot]) -> Hand {
+        let mut hand = Hand::default();
+        hand.hold("explosives".into(), HandStack::new(Role::Main, 1, 50));
+        hand.remember_counts(old, &[]);
+        hand
+    }
+
     #[test]
-    fn a_refilled_hand_keeps_its_item_once_its_window_stack_is_forgotten() {
-        // Two stacks of 50 explosives. A fast transfer put slot 1's whole stack in and left 0: the hand forgets the
-        // window stack, and the window (still open) takes the old slots' first stack before the `slots` come.
+    fn the_hand_runs_out_only_when_its_count_drops_to_none() {
+        let belt = |n: u32| Some(("transport-belt".to_string(), n));
+        assert!(ran_out(belt(1).as_ref(), belt(0).as_ref()));
+        assert!(!ran_out(belt(2).as_ref(), belt(1).as_ref()));
+        // Taken with none to hand (a ghost cursor): it stays.
+        assert!(!ran_out(belt(0).as_ref(), belt(0).as_ref()));
+        assert!(!ran_out(None, belt(0).as_ref()));
+        // Another item with none of it isn't this one running out.
+        assert!(!ran_out(Some(("inserter".to_string(), 3)).as_ref(), belt(0).as_ref()));
+    }
+
+    #[test]
+    fn a_stack_put_in_refills_the_hand_when_the_slots_come_in_the_same_update() {
+        // fst (left 0) and then the slots, with no frame between: the hand refills from slot 2, or empties.
         let old = [slot("explosives", 50), slot("explosives", 50)];
-        let mut hand = Hand { item: Some("explosives".into()), ..Hand::default() };
-        hand.stack = Some(HandStack::new(Role::Main, 1, 50));
-        hand.remember_counts(&old, &[]);
-        hand.stack = None;
-        hand.fix_stack(&old);
-        // The `slots` now: slot 1 empty, slot 2 holding the other stack. The hand refills from it.
+        let mut hand = window_stack_hand(&old);
+        let mut seen = None;
+        fast_emptied(&mut hand, &mut seen, &old);
         let now = [None, slot("explosives", 50)];
-        let slots = Slots { main: &now, trash: &[], chest: &[], machine: false };
-        answered(&mut hand, &mut None, &slots, Answer::Slots, Instant::now());
+        answered(
+            &mut hand,
+            &mut None,
+            &Slots { main: &now, trash: &[], chest: &[], machine: false },
+            Answer::Slots,
+            Instant::now(),
+        );
+        assert!(!ran_out_step(&mut hand, &mut seen, &now));
         assert_eq!(hand.item.as_deref(), Some("explosives"), "the hand refills from slot 2");
         assert_eq!(slot_of(&hand, &now, "explosives"), Some(2));
 
-        // The same, with no other stack: the hand is emptied.
-        let mut hand = Hand { item: Some("explosives".into()), ..Hand::default() };
-        hand.stack = Some(HandStack::new(Role::Main, 1, 50));
-        hand.remember_counts(&old[..1], &[]);
-        hand.stack = None;
-        hand.fix_stack(&old[..1]);
-        let none = [None, None];
-        let slots = Slots { main: &none, trash: &[], chest: &[], machine: false };
-        answered(&mut hand, &mut None, &slots, Answer::Slots, Instant::now());
+        let old = [slot("explosives", 50)];
+        let mut hand = window_stack_hand(&old);
+        let mut seen = None;
+        fast_emptied(&mut hand, &mut seen, &old);
+        let none = [None];
+        answered(
+            &mut hand,
+            &mut None,
+            &Slots { main: &none, trash: &[], chest: &[], machine: false },
+            Answer::Slots,
+            Instant::now(),
+        );
+        assert!(ran_out_step(&mut hand, &mut seen, &none));
         assert_eq!(hand.item, None, "no stack left: the hand is empty");
+    }
+
+    #[test]
+    fn a_stack_put_in_refills_the_hand_after_a_frame_with_the_window_open() {
+        // fst, a frame with the window open (fix_stack on the old slots), then the slots.
+        let old = [slot("explosives", 50), slot("explosives", 50)];
+        let mut hand = window_stack_hand(&old);
+        let mut seen = None;
+        fast_emptied(&mut hand, &mut seen, &old);
+        hand.fix_stack(&old);
+        assert!(!ran_out_step(&mut hand, &mut seen, &old), "the window's stack is settled by its slots");
+        let now = [None, slot("explosives", 50)];
+        answered(
+            &mut hand,
+            &mut None,
+            &Slots { main: &now, trash: &[], chest: &[], machine: false },
+            Answer::Slots,
+            Instant::now(),
+        );
+        assert!(!ran_out_step(&mut hand, &mut seen, &now));
+        assert_eq!(hand.item.as_deref(), Some("explosives"), "the hand refills from slot 2");
+        assert_eq!(slot_of(&hand, &now, "explosives"), Some(2));
+
+        let old = [slot("explosives", 50)];
+        let mut hand = window_stack_hand(&old);
+        let mut seen = None;
+        fast_emptied(&mut hand, &mut seen, &old);
+        hand.fix_stack(&old);
+        assert!(!ran_out_step(&mut hand, &mut seen, &old));
+        let none = [None];
+        answered(
+            &mut hand,
+            &mut None,
+            &Slots { main: &none, trash: &[], chest: &[], machine: false },
+            Answer::Slots,
+            Instant::now(),
+        );
+        assert!(!ran_out_step(&mut hand, &mut seen, &none), "settled already: the hand emptied in the slots' answer");
+        assert_eq!(hand.item, None, "no stack left: the hand is empty");
+    }
+
+    #[test]
+    fn a_stack_put_in_refills_the_hand_after_a_frame_with_the_window_closed() {
+        // fst, a frame with the window closed (no fix_stack), then the slots.
+        let old = [slot("explosives", 50), slot("explosives", 50)];
+        let mut hand = window_stack_hand(&old);
+        let mut seen = None;
+        fast_emptied(&mut hand, &mut seen, &old);
+        assert!(!ran_out_step(&mut hand, &mut seen, &old));
+        let now = [None, slot("explosives", 50)];
+        answered(
+            &mut hand,
+            &mut None,
+            &Slots { main: &now, trash: &[], chest: &[], machine: false },
+            Answer::Slots,
+            Instant::now(),
+        );
+        assert!(!ran_out_step(&mut hand, &mut seen, &now));
+        assert_eq!(hand.item.as_deref(), Some("explosives"), "the hand keeps the item from slot 2");
+
+        let old = [slot("explosives", 50)];
+        let mut hand = window_stack_hand(&old);
+        let mut seen = None;
+        fast_emptied(&mut hand, &mut seen, &old);
+        assert!(!ran_out_step(&mut hand, &mut seen, &old));
+        let none = [None];
+        answered(
+            &mut hand,
+            &mut None,
+            &Slots { main: &none, trash: &[], chest: &[], machine: false },
+            Answer::Slots,
+            Instant::now(),
+        );
+        assert!(ran_out_step(&mut hand, &mut seen, &none), "the count fell from 50 to none: the hand empties");
+        assert_eq!(hand.item, None);
     }
 }
