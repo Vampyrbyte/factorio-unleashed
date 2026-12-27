@@ -42,7 +42,7 @@ Checkbox: a plain left press on its box or text turns it over. Pump slot: left w
 
 **Which entities are targets.** Visible (not `hidden`, not `parameter`) entities that are military targets, and train cars. Compared with every tab of the game's picker. The game's flag for each entity was read from the running game:
 - The prototype's own `is_military_target` when it has one.
-- Without it, true for the types `ammo-turret`, `electric-turret`, `fluid-turret`, `artillery-turret`, `turret`, `unit`, `unit-spawner`, `character`, `car`, `spider-vehicle`, `spider-unit`, `combat-robot`, `construction-robot`, `logistic-robot`, `land-mine`, `simple-entity-with-force`; false for the rest.
+- Without it, true for the types `ammo-turret`, `electric-turret`, `fluid-turret`, `artillery-turret`, `turret`, `unit`, `unit-spawner`, `character`, `car`, `spider-vehicle`, `combat-robot`, `construction-robot`, `logistic-robot`, `land-mine`, `simple-entity-with-force`; false for the rest. (`logistic-robot` is taken to be like `construction-robot`: the base game's only one sets the flag itself.)
 - Always listed: `locomotive`, `cargo-wagon`, `fluid-wagon`, `artillery-wagon`.
 
 *Place in the picker:* the entity's own `subgroup` and `order`. An entity with no `subgroup` takes that of the item whose `place_result` it is (the first by name); one with no `order` takes `"z-"` and that item's order. With neither: subgroup `other`, order "".
