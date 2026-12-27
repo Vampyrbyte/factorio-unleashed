@@ -878,6 +878,52 @@ The bridge already takes the commands for steps 3 and 4 (docs/PROTOCOL.md), so t
 - Phase 4 has the drawn quickbar and inventory, crafting, machine windows, blueprints and planners, and the real map view.
   Phase 5 has trains, rails and full combat effects; clouds are Phase 6.
 
+## Phase 4: the interface (planned 2026-12-25)
+
+Goal: play without Factorio's own window for the everyday things: the quickbar and inventory, crafting, machine
+windows, blueprints and planners, the map. Work goes on the `phase4` branch, which starts from everything of phase 3
+that waits for the user's play test; fixes from that test go to `phase3` and are merged into `phase4`.
+
+**What is there already (checked 2026-12-25):**
+- The bridge streams nearly all of it: every inventory slot (`slots`), the quickbar (`qb`), recipes, what can be
+  crafted and the queue (`recipes`, `craftable`, `cq`), technologies (`techs`), the open machine (`gui`), blueprints
+  (`bp`, `bpl`, `clip`), the map (`chart`, `tags`), and takes the commands for them (`move`, `xfer`, `sort`, `craft`,
+  `open`, `set_recipe`, `blueprint`, `decon`, `upgrade`, `copy`, `paste`, `map`...). The client reads only
+  the quickbar and the main inventory so far.
+- The look is data: the prototype dump has the game's 591 interface styles, its fonts and `utility-sprites`; the
+  pictures and fonts are in the install. Measured in the game at scale 1: slots are 40 pixels, ten to a row, for the
+  quickbar, the inventory and the recipes alike.
+- Names and descriptions: `factorio --dump-prototype-locale` writes them for the mods in use, in the game's language.
+
+**Rules for the whole phase:**
+- Styles, pictures, fonts and words are read from the install and the dumps at run time, never copied into the repo.
+- Windows show what the bridge says, never a guess. A click may show its effect at once only where the hand already
+  works that way (the item count in the hand); everything else follows the game's answer.
+- Plausible, not pixel-perfect: the right styles, sizes and order of things; our own simple layout code.
+- What a click does is measured in the game (left, right, Shift, Ctrl) before it is built.
+- Clicks and keys go to the window under the mouse first, to the world only when no window takes them.
+- Every new action gets an automatic case, and every window a picture beside the game's for the user.
+
+**Steps, one PR or a few each:**
+1. **The base:** panels, slots, buttons, text and item icons drawn on the graphics card from the game's styles (stretched
+   nine-part pictures, a sheet of letters and one of icons), interface scale, tooltips, clicks and hover. First used for
+   the **quickbar**: its rows, counts, greyed items you have none of, the page buttons, picking with the mouse, and setting and
+   clearing slots. The death screen moves onto it.
+2. **Inventory and crafting:** the character window (E): slots with every click the game has, sorting, filters, the
+   guns, ammo and armour, trash; the item in the hand beside the mouse; the recipe list with its groups, counts and
+   tooltips, crafting 1, 5 or all, the queue and cancelling; search.
+3. **Chests and machines:** open what is under the mouse; chest, furnace, assembling machine (with the recipe chooser),
+   lab, drill, boiler, inserter filters, splitter priorities, turret and car; modules; progress, status and power.
+   Train, circuit and logistic windows come after these, by how often they are met.
+4. **Blueprints and planners:** copy, cut and paste; deconstruct and upgrade areas; making, placing, turning and flipping
+   blueprints; books, the library (read only first) and exchange strings; the shortcut bar that starts them.
+5. **The map:** the real map view on M with zoom from the world into the map, the minimap, tags, and
+   building ghosts and marking from it. Then the research screen and alerts.
+6. **Finish:** the gaps in the automatic tests; the user plays an hour without Factorio's window; a PR into `main`.
+
+**Not in this phase:** driving and trains' schedules beyond opening them (phase 5), Space Age's screens, mods' own
+windows (`mgui`), settings and menus, chat, statistics windows (candidates for after step 6).
+
 ## Phases
 
 0. **Fork + spike:**
