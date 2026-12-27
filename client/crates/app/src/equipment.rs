@@ -731,6 +731,11 @@ fn draw_grid(
     let layout = &geometry.layout;
     let s = layout.scale();
     let held = key.placing.and_then(|p| equipment_of(gui, view.hand.item.as_deref()?).map(|look| (p, look)));
+    // The grid stands in a deep frame, whose dark ground shows between the cells.
+    if let Some(frame) = gui.frames.get("deep_frame_in_shallow_frame") {
+        let ground = layout.right_at(LEFT, GRID_TOP, CELL * f64::from(geometry.w), CELL * f64::from(geometry.h));
+        ui.look(out, &frame.look, ground, s);
+    }
     let white = ui.white(renderer);
     let slot = gui.sprites.get("equipment_slot").map(|p| inventory::fit(p, CELL));
     let collision = gui.sprites.get("equipment_collision").map(|p| inventory::fit(p, CELL));
