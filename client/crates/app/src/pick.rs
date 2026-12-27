@@ -1,6 +1,6 @@
-//! The static entity under a point of the map: what a click or the cursor picks.
+//! The entity under a point of the map: what a click or the cursor picks.
 //!
-//! Only static entities are picked (movers aren't yet). Of those under the point, a building
+//! The static entities are picked, and the cars (the only movers that are picked). Of those under the point, a building
 //! beats a resource or a floor's ghost, then the smaller selection box wins, then the lower unit number.
 
 use unleashed_assets::CollisionDb;
@@ -15,7 +15,8 @@ pub struct Picked {
     pub sel: [f64; 4],
 }
 
-/// The static entity under `p` (tiles), if any.
+/// The entity under `p` (tiles), if any: a static entity, or a car (its box turned as it stands, see
+/// [`car_box`]).
 ///
 /// Only the chunk holding `p` and its eight neighbours are looked at. Among the entities whose
 /// selection box holds `p`, one that isn't a resource or a tile ghost beats one that is, then the smaller box wins,
@@ -57,7 +58,48 @@ pub fn pick(world: &World, p: [f64; 2]) -> Option<Picked> {
             }
         }
     }
+    // A car is a building-like box: it ranks by its area, as the others do, and is never on the ground.
+    for (&unit, mover) in &world.movers {
+        let Some(proto) = world.entity_protos.get(&mover.proto) else { continue };
+        if proto.kind != "car" {
+            continue;
+        }
+        let (ox, oy) = (mover.x as f64 / FIXED_ONE, mover.y as f64 / FIXED_ONE);
+        let orientation = mover.orientation.unwrap_or(0);
+        let selection = proto.selection.map(f64::from);
+        if !in_turned_box(selection, [ox, oy], orientation, p) {
+            continue;
+        }
+        let sel = car_box(selection, [ox, oy], orientation);
+        let area = (sel[2] - sel[0]) * (sel[3] - sel[1]);
+        let key = (false, area, unit);
+        let target = Target { unit, proto: mover.proto, x: mover.x, y: mover.y };
+        let better = match &best {
+            None => true,
+            Some((k, _)) => rank(key, *k).is_lt(),
+        };
+        if better {
+            best = Some((key, Picked { target, sel }));
+        }
+    }
     best.map(|(_, p)| p)
+}
+
+/// A car's selection box in the world (`[x1, y1, x2, y2]` tiles): its north-facing box turned to the nearest quarter of
+/// its `orientation` (thousandths of a turn clockwise from north), at its position `o`.
+fn car_box(selection: [f64; 4], o: [f64; 2], orientation: u32) -> [f64; 4] {
+    let dir = ((((orientation + 125) / 250) % 4) * 4) as u8;
+    let b = turn_box(selection, dir);
+    [b[0] + o[0], b[1] + o[1], b[2] + o[0], b[3] + o[1]]
+}
+
+/// Whether `p` (tiles) is in a car's box `selection` (north-facing) at `o`, facing `orientation`: the point is turned
+/// back by that orientation round `o`, and then tested against the box as it is drawn turned to any angle.
+fn in_turned_box(selection: [f64; 4], o: [f64; 2], orientation: u32, p: [f64; 2]) -> bool {
+    let a = f64::from(orientation) / 1000.0 * std::f64::consts::TAU;
+    let (dx, dy) = (p[0] - o[0], p[1] - o[1]);
+    let (x, y) = (dx * a.cos() + dy * a.sin(), -dx * a.sin() + dy * a.cos());
+    x >= selection[0] && x <= selection[2] && y >= selection[1] && y <= selection[3]
 }
 
 /// Orders two candidates' keys (on-the-ground flag, area, unit): the one to pick first is `Less`.
@@ -74,7 +116,7 @@ pub fn turn_box(b: [f64; 4], dir: u8) -> [f64; 4] {
 
 #[cfg(test)]
 mod tests {
-    use unleashed_world::{Chunk, Entity, EntityProto, TILES_PER_CHUNK, TileProto};
+    use unleashed_world::{Chunk, Entity, EntityProto, Mover, TILES_PER_CHUNK, TileProto};
 
     use super::*;
 
@@ -90,6 +132,8 @@ mod tests {
             (12, "furnace", "furnace", [-1.0, -1.0, 1.0, 1.0]),
             (13, "transport-belt", "transport-belt", [-0.5, -0.5, 0.5, 0.5]),
             (14, "entity-ghost", "entity-ghost", [0.0, 0.0, 0.0, 0.0]),
+            (15, "car", "car", [-0.7, -1.0, 0.7, 1.0]),
+            (16, "character", "character", [-0.7, -1.0, 0.7, 1.0]),
         ];
         for (id, name, kind, selection) in protos {
             let selection = selection.map(|v| v as f32);
@@ -199,6 +243,38 @@ mod tests {
         place(&mut w, 14, 3.5, 3.5, 2);
         w.chunks.get_mut(&(0, 0)).unwrap().entities[1].ghost = Some(11);
         assert_eq!(pick(&w, [3.5, 3.5]).unwrap().target.unit, 2);
+    }
+
+    /// Puts a mover of prototype `proto` at (x, y) tiles, facing `orientation` (None: north).
+    fn place_mover(w: &mut World, proto: u32, x: f64, y: f64, unit: u64, orientation: Option<u32>) {
+        let m = Mover { proto, x: (x * 256.0).round() as i64, y: (y * 256.0).round() as i64, orientation };
+        w.movers.insert(unit, m);
+    }
+
+    #[test]
+    fn a_car_is_picked_by_its_box_as_it_faces() {
+        let mut w = world();
+        place_mover(&mut w, 15, 10.0, 10.0, 1, Some(0));
+        assert_eq!(pick(&w, [10.6, 10.9]).unwrap().target.unit, 1);
+        assert!(pick(&w, [10.9, 10.6]).is_none(), "the box is narrow across the car when it faces north");
+        // Facing east (a quarter turn clockwise), the box is wide across: the other way round.
+        place_mover(&mut w, 15, 10.0, 10.0, 1, Some(250));
+        assert!(pick(&w, [10.6, 10.9]).is_none());
+        let got = pick(&w, [10.9, 10.6]).unwrap();
+        assert_eq!(got.target, Target { unit: 1, proto: 15, x: 2560, y: 2560 });
+        for (a, b) in got.sel.iter().zip([9.0, 9.3, 11.0, 10.7]) {
+            assert!((a - b).abs() < 0.001, "the box turned to the east: {:?}", got.sel);
+        }
+    }
+
+    #[test]
+    fn a_character_is_never_picked_and_a_smaller_building_under_a_car_wins() {
+        let mut w = world();
+        place_mover(&mut w, 16, 10.0, 10.0, 1, None);
+        assert!(pick(&w, [10.0, 10.0]).is_none(), "a character is not picked");
+        place_mover(&mut w, 15, 10.0, 10.0, 2, None);
+        place(&mut w, 10, 10.0, 10.0, 3);
+        assert_eq!(pick(&w, [10.3, 10.3]).unwrap().target.unit, 3, "the chest's box is smaller");
     }
 
     #[test]

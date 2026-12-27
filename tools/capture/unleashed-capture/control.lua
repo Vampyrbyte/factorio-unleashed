@@ -2335,7 +2335,7 @@ end
 local function machine_state(surface, x, y)
   local found = surface.find_entities_filtered {
     area = { { x, y }, { x + 1, y + 1 } },
-    type = { "assembling-machine", "furnace", "lab", "mining-drill", "boiler" },
+    type = { "assembling-machine", "furnace", "lab", "mining-drill", "boiler", "reactor", "ammo-turret", "car" },
   }
   local e = found[1]
   if not e then return nil, nil end
@@ -2368,13 +2368,21 @@ local function machine_state(surface, x, y)
     lab = { input = { "lab_input" }, modules = { "lab_modules" } },
     ["mining-drill"] = { modules = { "mining_drill_modules" } },
     boiler = {},
+    reactor = {},
+    ["ammo-turret"] = { turret_ammo = { "turret_ammo" } },
+    car = { car_ammo = { "car_ammo" }, trunk = { "car_trunk" } },
   })[e.type]
+  -- An ammo turret's ammo is the inventory number of its fuel, so it has no fuel or burnt slots of its own.
+  local turret = e.type == "ammo-turret"
   local slots = {
     input = places(names.input),
     output = places(names.output),
-    fuel = places({ "fuel" }),
-    burnt = places({ "burnt_result" }),
+    fuel = turret and {} or places({ "fuel" }),
+    burnt = turret and {} or places({ "burnt_result" }),
     modules = places(names.modules),
+    turret_ammo = places(names.turret_ammo),
+    car_ammo = places(names.car_ammo),
+    trunk = places(names.trunk),
   }
   local okr, recipe = pcall(function() return e.get_recipe() end)
   return slots, (okr and recipe) and recipe.name or ""

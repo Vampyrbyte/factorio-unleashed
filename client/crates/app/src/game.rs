@@ -2873,9 +2873,18 @@ fn ghost_belt_in(
     })
 }
 
+/// The prototype of the car (kind `car`) that the mover `unit` is, None for any other mover or unit.
+fn car_proto(world: &World, unit: u64) -> Option<&EntityProto> {
+    let mover = world.movers.get(&unit)?;
+    world.entity_protos.get(&mover.proto).filter(|p| p.kind == "car")
+}
+
 /// The entity a hovered target is: its prototype's name and facing, found by `find_hovered`. A ghost
-/// is the entity it stands for.
+/// is the entity it stands for. A car is its prototype's name, facing north.
 fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
+    if let Some(car) = car_proto(world, t.unit) {
+        return Some((car.name.clone(), 0));
+    }
     let (e, _) = highlight::find_hovered(world, t)?;
     let proto = world.entity_protos.get(&e.ghost.unwrap_or(e.proto))?;
     Some((proto.name.clone(), e.dir))
@@ -2895,8 +2904,11 @@ pub fn slots_of(world: &World) -> Slots<'_> {
 }
 
 /// Whether the entity under `t` is something built, or a corpse with items, as far as its type says: not for
-/// what grows or lies on the map, nor for a ghost. A fast transfer drag and a paste pass over those.
+/// what grows or lies on the map, nor for a ghost. A car is built. A fast transfer drag and a paste pass over those.
 fn is_building(world: &World, t: &Target) -> bool {
+    if car_proto(world, t.unit).is_some() {
+        return true;
+    }
     highlight::find_hovered(world, t).is_some_and(|(e, proto)| {
         // (A dead character's corpse does hold items: its type is `character-corpse`.)
         let without =
@@ -4204,6 +4216,22 @@ mod tests {
         assert!(!is_building(&w, &target(99, 3, 12.0, 12.0)), "nothing there");
         w.entity_protos.get_mut(&3).unwrap().kind = "tree".into();
         assert!(!is_building(&w, &target(7, 3, 12.0, 12.0)), "a tree");
+    }
+
+    #[test]
+    fn a_car_is_built_and_named_facing_north_and_another_mover_is_not() {
+        let mut w = chest_world();
+        w.entity_protos.insert(5, proto("car", "car"));
+        w.entity_protos.insert(6, proto("character", "character"));
+        w.movers.insert(40, unleashed_world::Mover { proto: 5, x: 2560, y: 2560, orientation: Some(250) });
+        w.movers.insert(41, unleashed_world::Mover { proto: 6, x: 2560, y: 2560, orientation: None });
+        assert!(is_building(&w, &target(40, 5, 10.0, 10.0)), "a car");
+        assert_eq!(
+            target_entity(&w, &target(40, 5, 10.0, 10.0)),
+            Some(("car".into(), 0)),
+            "facing north, whatever its turn"
+        );
+        assert!(!is_building(&w, &target(41, 6, 10.0, 10.0)), "a character is not built");
     }
 
     #[test]

@@ -21,6 +21,12 @@ pub enum BuildMode {
     SuperForced,
 }
 
+/// Whether two targets name the same entity: the same non-zero unit (a moving car's position changes), else equal in
+/// full (an entity with no unit is its prototype and position).
+pub fn same_entity(a: &Target, b: &Target) -> bool {
+    (a.unit != 0 && a.unit == b.unit) || a == b
+}
+
 /// The entities a held key acts on as the cursor comes to them, each once until another one.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EachEntity {
@@ -29,11 +35,11 @@ pub struct EachEntity {
 }
 
 impl EachEntity {
-    /// The entity to act on now: `target` when it isn't the last one, which it then becomes. The cursor over
-    /// nothing changes nothing.
+    /// The entity to act on now: `target` when it isn't the last one (see [`same_entity`]), which it then becomes. The
+    /// cursor over nothing changes nothing.
     pub fn due(&mut self, target: Option<Target>) -> Option<Target> {
         let target = target?;
-        if self.last == Some(target) {
+        if self.last.as_ref().is_some_and(|last| same_entity(last, &target)) {
             return None;
         }
         self.last = Some(target);
@@ -57,7 +63,11 @@ impl RepairHold {
     /// is no target now and there was one (the stop); else None.
     pub fn due(&mut self, now: Instant, target: Option<Target>) -> Option<Option<Target>> {
         match (target, self.last) {
-            (Some(t), Some((last, sent))) if last == t && now.saturating_duration_since(sent) < REPAIR_EVERY => None,
+            (Some(t), Some((last, sent)))
+                if same_entity(&last, &t) && now.saturating_duration_since(sent) < REPAIR_EVERY =>
+            {
+                None
+            }
             (Some(t), _) => {
                 self.last = Some((t, now));
                 Some(Some(t))
@@ -709,6 +719,18 @@ mod tests {
         assert_eq!(each.due(Some(tgt(1))), None, "still the same entity after nothing");
         assert_eq!(each.due(Some(tgt(2))), Some(tgt(2)));
         assert_eq!(each.due(Some(tgt(1))), Some(tgt(1)), "back on an entity after another one");
+    }
+
+    #[test]
+    fn a_moving_entity_with_the_same_unit_is_due_once() {
+        let at = |unit, x| Target { unit, proto: 1, x, y: 0 };
+        let mut each = EachEntity::default();
+        assert_eq!(each.due(Some(at(7, 0))), Some(at(7, 0)));
+        assert_eq!(each.due(Some(at(7, 5))), None, "the same car, moved on");
+        assert_eq!(each.due(Some(at(8, 5))), Some(at(8, 5)), "another one");
+        let mut unitless = EachEntity::default();
+        assert_eq!(unitless.due(Some(at(0, 0))), Some(at(0, 0)));
+        assert_eq!(unitless.due(Some(at(0, 5))), Some(at(0, 5)), "without a unit, another place is another entity");
     }
 
     #[test]
