@@ -20,12 +20,12 @@ use crate::ui::Ui;
 pub const WIDTH: f64 = 448.0;
 pub const HEIGHT: f64 = 548.0;
 /// The panel's inset from the window's left, right and bottom edges, its top below the title line, and its size.
-const INSET: f64 = 12.0;
+pub const INSET: f64 = 12.0;
 const TITLE: f64 = 40.0;
 const PANEL_W: f64 = 424.0;
 const PANEL_H: f64 = 496.0;
 /// The title line's middle, and the close button's size (both at interface scale 1, px).
-const TITLE_MIDDLE: f64 = 20.0;
+pub const TITLE_MIDDLE: f64 = 20.0;
 const CLOSE: f64 = 24.0;
 
 /// What the mouse is over in the chooser: its close button, the panel's crafting grid (a tab or a recipe cell), the
@@ -103,7 +103,7 @@ fn rows(pages: &[Page]) -> usize {
 }
 
 /// The height added by the tab rows past the first, at scale `scale`.
-fn extra(rows: usize, scale: f64) -> f64 {
+pub fn extra(rows: usize, scale: f64) -> f64 {
     crafting::TAB_H * (rows as f64 - 1.0) * scale
 }
 
@@ -276,6 +276,8 @@ fn draw(
         hovered,
         view.pages.recipes(),
         |_| None,
+        &gui.recipe_icons,
+        None,
         s,
         out,
         &mut glow,

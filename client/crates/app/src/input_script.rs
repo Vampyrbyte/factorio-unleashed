@@ -9,6 +9,7 @@
 //! top row), `{"inventory": N}` and `{"trash": N}` (the mouse over slot N of the character window's main inventory or
 //! its trash, while the window is open), `{"click": BUTTON}` (BUTTON is `left`, `right` or `middle`; with
 //! `"with": "shift"` or `"with": "ctrl"` added to the same step, that key is held from the press to the release),
+//! `{"pick": ITEM}` (the mouse over that item's cell in the open item picker, its tab open and its row in view),
 //! `{"setting": NAME}` (the mouse over a part of the open inserter's or splitter's window: `use_filters`, `filter_mode`,
 //! `whitelist`, `blacklist`, `hand_size`, `input_priority`, `output_priority`, `input_left`, `input_middle`, `input_right`,
 //! `output_left`, `output_middle` or `output_right`; `["filter", N]` for filter slot N, and `["size", N]` for the place of
@@ -146,6 +147,9 @@ pub enum Step {
     /// Puts the mouse over the crafting panel's cell of recipe NAME, as a player's would be. Does nothing, with an error
     /// in the log, unless the window is open, the recipe's group is open and its row is in view.
     Recipe(String),
+    /// Puts the mouse over the item picker's cell of item NAME, its group's tab open and its row in view. Does nothing,
+    /// with an error in the log, unless a picker is open and lists the item in view.
+    Pick(String),
     /// Puts the mouse over the crafting panel's tab of group NAME, while the window is open.
     CraftTab(String),
     /// Puts the mouse over the crafting queue's entry N (from 1), as a player's would be.
@@ -188,6 +192,7 @@ impl fmt::Display for Step {
             Step::ChangeRecipe => write!(f, "change_recipe"),
             Step::Setting(spot) => write!(f, "setting {spot}"),
             Step::Recipe(name) => write!(f, "recipe {name}"),
+            Step::Pick(name) => write!(f, "pick {name}"),
             Step::CraftTab(group) => write!(f, "craft_tab {group}"),
             Step::Queue(slot) => write!(f, "queue {slot}"),
             Step::Type(text) => write!(f, "type {text:?}"),
@@ -400,6 +405,7 @@ fn parse_step(v: &Value) -> Result<Step> {
         }
         "setting" => Step::Setting(setting_spot(value)?),
         "recipe" => Step::Recipe(name_of(value, "recipe")?),
+        "pick" => Step::Pick(name_of(value, "pick")?),
         "craft_tab" => Step::CraftTab(name_of(value, "craft_tab")?),
         "queue" => Step::Queue(window_slot(value, "queue")?),
         "type" => Step::Type(value.as_str().context("type needs the text to type")?.to_string()),
@@ -643,6 +649,14 @@ mod tests {
         let queue = Script::parse(r#"{"steps": [{"queue": 2}]}"#).unwrap();
         assert_eq!(queue.steps, vec![Step::Queue(2)]);
         assert!(Script::parse(r#"{"steps": [{"queue": 0}]}"#).is_err());
+    }
+
+    #[test]
+    fn a_pick_step_is_an_item_name() {
+        let script = Script::parse(r#"{"steps": [{"pick": "iron-chest"}]}"#).unwrap();
+        assert_eq!(script.steps, vec![Step::Pick("iron-chest".into())]);
+        assert!(Script::parse(r#"{"steps": [{"pick": ""}]}"#).is_err());
+        assert_eq!(Step::Pick("iron-chest".into()).to_string(), "pick iron-chest");
     }
 
     #[test]

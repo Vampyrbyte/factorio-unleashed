@@ -34,6 +34,7 @@ mod movers;
 mod offscreen;
 mod particles;
 mod pick;
+mod picker;
 mod place_spots;
 mod placement;
 mod pole_drag;
@@ -400,6 +401,10 @@ struct App {
     setting_widths: settings::Widths,
     /// The hand size a slider drag sent last, while the left button is held on the slider (None: not sliding).
     sliding: Option<u32>,
+    /// The item picker's lists and drawing, and the picker open now (over a filter slot, see `picker`).
+    picker_items: picker::Items,
+    picker_window: picker::Window,
+    picker: Option<picker::Open>,
     /// Whether the chest's limit is being aimed (the button was pressed with no limit set): the slots from the hovered
     /// one to the last are drawn as over the limit.
     chest_aiming: bool,
@@ -460,6 +465,9 @@ impl App {
             chest_held: quickbar::Held::default(),
             setting_widths: settings::Widths::default(),
             sliding: None,
+            picker_items: picker::Items::default(),
+            picker_window: picker::Window::default(),
+            picker: None,
             chest_aiming: false,
             inventory_held: quickbar::Held::default(),
             craft_queue: craft_queue::Queue::default(),
@@ -692,6 +700,7 @@ impl App {
             Step::ChangeRecipe => self.script_change_recipe(),
             Step::Setting(spot) => self.script_setting(spot),
             Step::Recipe(name) => self.script_recipe(&name),
+            Step::Pick(name) => self.script_pick(&name),
             Step::CraftTab(group) => self.script_craft_tab(&group),
             Step::Queue(slot) => self.script_queue(slot),
             Step::Type(text) => self.script_type(&text),
@@ -840,6 +849,171 @@ impl App {
             return;
         };
         self.script_at(rect);
+    }
+
+    /// The picker's pieces of a frame: its lists are kept up to date, and it is dropped when its window or slot is gone
+    /// (the window closed, another unit's, or the slot can't take a filter now). Called before the frame is drawn.
+    fn picker_frame(&mut self) {
+        if let Some(game) = self.game.as_ref() {
+            self.picker_items.update(game.gui_db());
+        }
+        let Some(open) = self.picker.as_ref() else { return };
+        let (unit, slot) = (open.unit, open.slot);
+        let kept = self.chest_screen().is_some_and(|screen| screen.unit == unit)
+            && self.chest_settings().is_some_and(|s| settings::set_filter(&s, unit, slot, "").is_some());
+        if !kept {
+            self.picker = None;
+        }
+    }
+
+    /// The rectangle of the picker's filter slot in window pixels, while a picker is open and its window is shown.
+    fn picker_slot(&self) -> Option<[f64; 4]> {
+        let slot = self.picker.as_ref()?.slot;
+        self.chest_layout()?.setting(settings::Part::Filter(slot))
+    }
+
+    /// The item the picker's slot holds, if any.
+    fn picker_chosen(&self) -> Option<String> {
+        let slot = self.picker.as_ref()?.slot;
+        self.chest_settings()?.filter(slot).map(String::from)
+    }
+
+    /// The picker's window rectangle and the window scale, while a picker is open over a slot that is shown.
+    fn picker_geometry(&self) -> Option<([f64; 4], f64)> {
+        let slot = self.picker_slot()?;
+        let renderer = self.renderer.as_ref()?;
+        let scale = self.window.as_ref()?.scale_factor();
+        let rows = crafting::tab_rows(self.picker_items.pages().len());
+        Some((picker::window(slot, renderer.size(), scale, rows), scale))
+    }
+
+    /// The picker's hit at the cursor, while it is open. None outside its window (or with the cursor off the window).
+    fn picker_point(&self) -> Option<chooser::Hit> {
+        if !self.cursor_inside {
+            return None;
+        }
+        let (rect, scale) = self.picker_geometry()?;
+        let open = self.picker.as_ref()?;
+        let grid = chooser::grid(rect, scale, self.picker_items.pages(), &open.panel);
+        chooser::hit((self.cursor.x, self.cursor.y), rect, scale, &grid)
+    }
+
+    /// Opens the item picker for filter `slot` of the open inserter or splitter, with the item the slot holds.
+    fn open_picker(&mut self, slot: u32) {
+        let (Some(unit), Some(settings)) = (self.chest_screen().map(|s| s.unit), self.chest_settings()) else {
+            return;
+        };
+        self.picker = Some(picker::Open::new(unit, slot, settings.filter(slot), &self.picker_items));
+    }
+
+    /// The picker's share of an input, while it is open: it has the mouse and the wheel, and no other key. Escape and
+    /// the open-character control close it alone. A press on its close button closes it, a tab opens, and an item
+    /// sets the slot's filter and closes it; a press elsewhere closes it. The wheel scrolls its grid. True when taken.
+    fn picker_input(&mut self, input: Input, mods: Mods) -> bool {
+        if matches!(input, Input::Mouse(_)) {
+            self.chest_held.press(input);
+        }
+        if matches!(input, Input::Key(KeyCode::Escape)) || self.keybinds.pressed(Control::OpenCharacter, input, mods) {
+            self.picker = None;
+            return true;
+        }
+        let point = self.picker_point();
+        match input {
+            Input::WheelUp | Input::WheelDown => {
+                if let Some(chooser::Hit::Crafting(_) | chooser::Hit::Window) = point
+                    && let Some(open) = self.picker.as_mut()
+                {
+                    let by = if input == Input::WheelUp { -1 } else { 1 };
+                    let pages = self.picker_items.pages();
+                    if let Some(page) = open.panel.page(pages) {
+                        open.panel.scroll_by(by, pages[page].rows.len());
+                    }
+                }
+                true
+            }
+            Input::Mouse(button) => {
+                let button = match button {
+                    MouseButton::Left => quickbar::Button::Left,
+                    MouseButton::Right => quickbar::Button::Right,
+                    MouseButton::Middle => quickbar::Button::Middle,
+                    _ => quickbar::Button::Other,
+                };
+                let with = self.window_modifiers().unwrap_or(inventory::Modifiers::None);
+                let plain = button == quickbar::Button::Left && with == inventory::Modifiers::None;
+                match point {
+                    None => self.picker = None,
+                    Some(chooser::Hit::Close) if plain => self.picker = None,
+                    Some(chooser::Hit::Crafting(hit)) => self.picker_click(button, with, hit),
+                    Some(_) => {}
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// What a click on the picker's grid does (see `picker::click`): it opens the tab, or sets the filter to the item
+    /// and closes the picker.
+    fn picker_click(&mut self, button: quickbar::Button, with: inventory::Modifiers, hit: crafting::Hit) {
+        let Some(open) = self.picker.as_mut() else { return };
+        match picker::click(button, with, hit, &self.picker_items, &open.panel) {
+            chooser::Action::Nothing => {}
+            chooser::Action::Open(group) => open.panel.open(&group),
+            chooser::Action::Choose(item) => {
+                let (unit, slot) = (open.unit, open.slot);
+                self.picker = None;
+                if let Some(command) = self.chest_settings().and_then(|s| settings::set_filter(&s, unit, slot, &item)) {
+                    self.send_setting(command);
+                }
+            }
+        }
+    }
+
+    /// The info box of the item picker under the mouse: an item's cell (its name) or a group's tab, placed as the
+    /// chooser's are. Nothing else has one while the picker is open.
+    fn picker_target(&self, mouse: (f64, f64), scale: f64) -> Option<tooltip::Target> {
+        let open = self.picker.as_ref()?;
+        let (rect, _) = self.picker_geometry()?;
+        let pages = self.picker_items.pages();
+        let grid = chooser::grid(rect, scale, pages, &open.panel);
+        match self.picker_point()? {
+            chooser::Hit::Crafting(crafting::Hit::Recipe { row, col }) => {
+                let page = open.panel.page(pages)?;
+                let index = *pages[page].rows.get(row)?.get(col)?;
+                let item = self.picker_items.list().get(index)?;
+                Some(tooltip::Target {
+                    subject: tooltip::Subject::Item(item.name.clone()),
+                    anchor: grid.cell(row, col),
+                    shift: tooltip::SLOT_SHIFT * scale,
+                })
+            }
+            chooser::Hit::Crafting(crafting::Hit::Tab(n)) => Some(tooltip::Target {
+                subject: tooltip::Subject::Group(pages.get(n)?.group.clone()),
+                anchor: tooltip::group_anchor(mouse, scale),
+                shift: 0.0,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Puts the script's mouse over the item picker's cell of item `name`: its group's tab is opened and its row is
+    /// scrolled into view first. Otherwise it logs an error and the mouse stays.
+    fn script_pick(&mut self, name: &str) {
+        let Some(open) = self.picker.as_mut() else {
+            log::info!("script: error: no item picker is open, so item {name} isn't under the mouse");
+            return;
+        };
+        let Some((group, row, col)) = picker::find(&self.picker_items, Some(name)) else {
+            log::info!("script: error: there is no item {name} to pick, so it isn't under the mouse");
+            return;
+        };
+        open.panel.open(&group);
+        picker::scroll_to(&mut open.panel, row);
+        let Some((rect, scale)) = self.picker_geometry() else { return };
+        let Some(open) = self.picker.as_ref() else { return };
+        let grid = chooser::grid(rect, scale, self.picker_items.pages(), &open.panel);
+        let [x, y, w, h] = grid.cell(row, col);
+        self.script_at([x, y, w, h]);
     }
 
     /// Puts the script's mouse over the recipe `name` in the open recipe chooser: its group's tab is opened first, and
@@ -1311,6 +1485,10 @@ impl App {
         self.log_tip(tip_target.as_ref().map(|target| target.subject.clone()));
         // A slider drag sends the size under the pointer, before the window is drawn with it.
         self.slide_frame();
+        // The picker is dropped when its window is gone, and its lists are kept, before the frame is drawn.
+        self.picker_frame();
+        let picker_slot = self.picker_slot();
+        let picker_chosen = self.picker_chosen();
         // The aim's marks follow the hovered chest slot; read before the renderer and the game are borrowed.
         let chest_aim = self.chest_aim();
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
@@ -1442,6 +1620,9 @@ impl App {
                 let chooser_kind = screen.and_then(|s| game.world.entity_protos.get(&s.proto)).map(|p| p.kind.as_str());
                 let waiting = screen.is_some_and(|s| chooser::waiting(s, chooser_kind));
                 let chooser_on = screen.is_some_and(|s| chooser::shown(s, chooser_kind));
+                // While the picker is open, nothing of the chest window is under the mouse.
+                let chest_mouse =
+                    (picker_slot.is_none() && self.cursor_inside).then_some((self.cursor.x, self.cursor.y));
                 let chest_view = screen.filter(|_| !waiting).map(|s| chest::View {
                     window: renderer.size(),
                     scale: window.scale_factor(),
@@ -1450,7 +1631,7 @@ impl App {
                     main: &game.world.main_slots,
                     filters: &game.world.main_filters,
                     hand: &game.hand,
-                    cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
+                    cursor: chest_mouse,
                     chest: &game.world.screen_slots,
                     machine: chest_machine.as_ref(),
                     parts: &chest_parts,
@@ -1465,7 +1646,7 @@ impl App {
                     picture: picture.as_deref().map(Vec::as_slice),
                     words: game.words().unwrap_or(&no_words),
                     aim: chest_aim,
-                    picking: None,
+                    picking: picker_slot.and(self.picker.as_ref()).map(|p| p.slot),
                 });
                 changed |= self.chest.update(ui, renderer, game.gui_db(), chest_view.as_ref());
                 // The recipe chooser over a crafter with no recipe. Its pages follow the screen's list, and its panel
@@ -1488,6 +1669,21 @@ impl App {
                     title: game.words().map_or("", |w| w.ui("gui-assembling-machine", "select-recipe")),
                 });
                 changed |= self.chooser.update(ui, renderer, game.gui_db(), chooser_view.as_ref());
+                // The item picker over a filter slot of an inserter or a splitter, drawn after the chooser's quads.
+                let picker_view = match (self.picker.as_ref(), picker_slot) {
+                    (Some(open), Some(slot)) => Some(picker::View {
+                        size: renderer.size(),
+                        scale: window.scale_factor(),
+                        slot,
+                        items: &self.picker_items,
+                        panel: &open.panel,
+                        chosen: picker_chosen.as_deref(),
+                        cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
+                        title: game.words().map_or("", |w| w.ui("gui", "set-filter")),
+                    }),
+                    _ => None,
+                };
+                changed |= self.picker_window.update(ui, renderer, game.gui_db(), picker_view.as_ref());
                 // The item in the hand hangs at the mouse while the mouse is over the interface.
                 let held_item = game.hand.item.as_deref().zip(over_ui.then_some([self.cursor.x, self.cursor.y]));
                 let shown =
@@ -1507,6 +1703,7 @@ impl App {
                         self.inventory.quads(),
                         self.chest.quads(),
                         self.chooser.quads(),
+                        self.picker_window.quads(),
                         self.bar.quads(),
                         self.craft_queue.quads(),
                         self.hand_item.quads(),
@@ -1948,6 +2145,10 @@ impl App {
         let window = self.window.as_ref()?;
         let scale = window.scale_factor();
         let mouse = (self.cursor.x, self.cursor.y);
+        // While the item picker is open, only its items and groups have boxes.
+        if self.picker.is_some() {
+            return self.picker_target(mouse, scale);
+        }
         // The recipe chooser's cells and tabs have the crafting panel's boxes (see `chooser_point`).
         if let Some((rect, _)) = self.chooser_geometry() {
             let hit = self.chooser_point()?;
@@ -2196,7 +2397,8 @@ impl App {
         };
         let held = self.game.as_ref().and_then(|game| game.hand.item.clone());
         match settings::press(&settings, unit, part, button, with, held.as_deref()) {
-            settings::Action::Nothing | settings::Action::Pick(_) => {}
+            settings::Action::Nothing => {}
+            settings::Action::Pick(slot) => self.open_picker(slot),
             settings::Action::Send(command) => self.send_setting(command),
             settings::Action::Slide => {
                 if let Some((unit, size)) = self.slider_size() {
@@ -2341,6 +2543,10 @@ impl App {
         }
         if self.chest_screen().is_none() || !pressed {
             return false;
+        }
+        // An open picker takes the mouse and the wheel first; its own Escape and open-character close it alone.
+        if self.picker.is_some() {
+            return self.picker_input(input, mods);
         }
         if matches!(input, Input::Key(KeyCode::Escape)) || self.keybinds.pressed(Control::OpenCharacter, input, mods) {
             self.close_chest();

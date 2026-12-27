@@ -709,6 +709,8 @@ fn draw(
         hovered,
         view.recipes,
         |name| Some(key.craftable.get(name).copied().unwrap_or(0)),
+        &gui.recipe_icons,
+        None,
         s,
         out,
         &mut glow,
@@ -775,6 +777,8 @@ pub fn draw_crafting<'a>(
     hovered: Option<crafting::Hit>,
     recipes: &[Recipe],
     count: impl Fn(&str) -> Option<u32>,
+    icons: &HashMap<String, Vec<Layer>>,
+    chosen: Option<&str>,
     s: f64,
     out: &mut Vec<UiQuad>,
     glow: &mut Option<(&'a Look, [f64; 4])>,
@@ -826,12 +830,13 @@ pub fn draw_crafting<'a>(
         for (col, &index) in cells.iter().enumerate() {
             let Some(recipe) = recipes.get(index) else { continue };
             let rect = grid.cell(row, col);
-            let hovered = hovered == Some(crafting::Hit::Recipe { row, col });
+            // The hovered cell and the chosen one (the slot's item, in a picker) are drawn with the hovered look.
+            let hovered = hovered == Some(crafting::Hit::Recipe { row, col }) || chosen == Some(recipe.name.as_str());
             if let Some(style) = slot_style {
                 let look = if hovered { &style.hovered } else { &style.normal };
                 ui.slot_look(out, glow, look, rect, s, hovered);
             }
-            if let Some(layers) = gui.recipe_icons.get(&recipe.name) {
+            if let Some(layers) = icons.get(&recipe.name) {
                 match count(&recipe.name) {
                     Some(can) => ui.item_in_slot(renderer, out, gui, layers, rect, s, can),
                     None => ui.icon_in_slot(out, layers, rect, s),

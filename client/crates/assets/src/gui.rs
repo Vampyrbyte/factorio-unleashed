@@ -155,6 +155,17 @@ pub struct FontStyle {
     pub border: bool,
 }
 
+/// An item's place in the item lists: its group and subgroup, and their orders.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemPlace {
+    pub name: String,
+    pub group: String,
+    pub group_order: String,
+    pub subgroup: String,
+    pub subgroup_order: String,
+    pub order: String,
+}
+
 /// Everything the interface draws with, by name.
 #[derive(Debug, Clone, Default)]
 pub struct GuiDb {
@@ -173,6 +184,8 @@ pub struct GuiDb {
     pub sprites: HashMap<String, Layer>,
     /// Each item's `stack_size`, by item name.
     pub stack_sizes: HashMap<String, u32>,
+    /// The items a player can choose (the picker's), in no set order: see [`item_place`].
+    pub items: Vec<ItemPlace>,
     /// The names of the module items (the prototypes of the `module` type): what a machine's module slot takes.
     pub modules: HashSet<String>,
     /// Each recipe's icon (see [`recipe_icon`]), by recipe name. Recipes with no readable icon are left out.
@@ -712,6 +725,32 @@ fn recipe_icon(dump: &Value, items: &HashMap<String, Vec<Layer>>, proto: &Value)
     }
 }
 
+/// An item's place in the item lists, or None when a player can't choose it: it is hidden, a parameter, only in the
+/// cursor, or its subgroup or group is not in the dump. A missing subgroup is `other`, and a missing order is "".
+fn item_place(name: &str, proto: &Value, dump: &Value) -> Option<ItemPlace> {
+    let flag = |key: &str| proto.get(key).and_then(Value::as_bool) == Some(true);
+    let cursor_only = proto
+        .get("flags")
+        .and_then(Value::as_array)
+        .is_some_and(|flags| flags.iter().any(|f| f.as_str() == Some("only-in-cursor")));
+    if flag("hidden") || flag("parameter") || cursor_only {
+        return None;
+    }
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let subgroup = proto.get("subgroup").and_then(Value::as_str).unwrap_or("other");
+    let sub = dump.get("item-subgroup")?.get(subgroup)?;
+    let group = text(sub, "group");
+    let group_proto = dump.get("item-group")?.get(&group)?;
+    Some(ItemPlace {
+        name: name.to_string(),
+        group_order: text(group_proto, "order"),
+        group,
+        subgroup: subgroup.to_string(),
+        subgroup_order: text(sub, "order"),
+        order: text(proto, "order"),
+    })
+}
+
 impl GuiDb {
     /// The interface's styles, fonts and icons from the dump. Styles or icons that can't be read are left out,
     /// and each kind is logged once.
@@ -779,6 +818,9 @@ impl GuiDb {
             for (name, proto) in protos.as_object().into_iter().flatten() {
                 let Some(stack) = proto.get("stack_size").and_then(Value::as_u64) else { continue };
                 db.stack_sizes.insert(name.clone(), stack as u32);
+                if let Some(place) = item_place(name, proto, dump) {
+                    db.items.push(place);
+                }
                 match icon_layers(proto) {
                     Some(layers) => {
                         db.icons.insert(name.clone(), layers);
@@ -1167,6 +1209,42 @@ mod tests {
     }
 
     #[test]
+    fn the_items_a_player_can_choose_are_listed_with_their_places() {
+        let dump = json!({
+            "item-group": {"logistics": {"order": "b"}},
+            "item-subgroup": {
+                "belt": {"group": "logistics", "order": "a"},
+                "other": {"group": "logistics", "order": "z"}
+            },
+            "item": {
+                "belt": {"stack_size": 100, "subgroup": "belt", "order": "a"},
+                "plain": {"stack_size": 50},
+                "hidden-one": {"stack_size": 1, "hidden": true, "subgroup": "belt"},
+                "param": {"stack_size": 1, "parameter": true, "subgroup": "belt"},
+                "cursor": {"stack_size": 1, "flags": ["only-in-cursor"], "subgroup": "belt"},
+                "no-group": {"stack_size": 1, "subgroup": "gone"},
+                "not-stack": {"subgroup": "belt"}
+            }
+        });
+        let db = GuiDb::from_dump(&dump);
+        let mut names: Vec<&str> = db.items.iter().map(|p| p.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["belt", "plain"], "hidden, parameter, cursor-only, groupless and unstacked are out");
+        let plain = db.items.iter().find(|p| p.name == "plain").unwrap();
+        let expected = ItemPlace {
+            name: "plain".into(),
+            group: "logistics".into(),
+            group_order: "b".into(),
+            subgroup: "other".into(),
+            subgroup_order: "z".into(),
+            order: String::new(),
+        };
+        assert_eq!(plain, &expected, "no subgroup is other, and missing orders are empty");
+        let belt = db.items.iter().find(|p| p.name == "belt").unwrap();
+        assert_eq!((belt.subgroup.as_str(), belt.order.as_str()), ("belt", "a"));
+    }
+
+    #[test]
     fn the_db_reads_styles_fonts_and_icons_and_leaves_out_what_it_cannot() {
         let dump = json!({
             "gui-style": {"default": {
@@ -1464,6 +1542,13 @@ mod tests {
         // A recipe's icon from its result, and an item group's.
         assert!(db.recipe_icons.contains_key("iron-chest"), "a recipe with no icon of its own");
         assert!(db.group_icons.contains_key("logistics"));
+        // The items a player can choose: iron-chest is in logistics, and a hidden item and a parameter are no choice.
+        let chest = db.items.iter().find(|p| p.name == "iron-chest").expect("iron-chest is a choice");
+        assert_eq!(chest.group, "logistics");
+        assert!(
+            !db.items.iter().any(|p| p.name == "red-wire" || p.name == "parameter-0"),
+            "no hidden item, no parameter"
+        );
         // An item of another type (a locomotive is item-with-entity-data) has its icon, and so does its recipe.
         assert!(db.icons.contains_key("locomotive"), "an item-with-entity-data's icon");
         assert!(db.recipe_icons.contains_key("locomotive"), "the locomotive's recipe has an icon");
