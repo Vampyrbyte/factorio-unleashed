@@ -36,7 +36,7 @@ All places and clicks were measured in the game (hidden game, 1856x1016, interfa
 
 **An empty pipeline with a filter** (a pipe on a boiler's water side) shows the filter's fluid, its icon and name, 0 % and N/A.
 
-**Buttons.** Style `tool_button_flush_fluid` (its parent chain gives the red looks), the `trash` utility sprite, 20 by 20 in the middle. Disabled look and the icon at `FAINT` when: button 1, the entity holds no fluid; 2, the pipeline holds none; 3, the system holds none.
+**Buttons.** Style `tool_button_flush_fluid` (its parent chain gives the red looks), the `trash` utility sprite, 18 by 18 in the middle. Disabled look, and `trash_white` at 0.21 in place of the icon, when: button 1, the entity holds no fluid; 2, the pipeline holds none; 3, the system holds none.
 
 **Clicks.** A left press and release on the same enabled button, or on the same system slot, whatever modifiers are held and whatever is in the hand. Right and middle do nothing. Pressing and letting go elsewhere does nothing.
 
@@ -56,7 +56,7 @@ All places and clicks were measured in the game (hidden game, 1856x1016, interfa
 `mod/scripts/fluid_system.lua` (new), required by `entity_ui.lua`.
 
 1. `M.walk(e)`: the system of `e`'s fluid box 1 as a list of `{e = entity, i = box index}`, one entry for each pipeline and one for each box outside a pipeline; nil without fluid boxes or past the limit. Breadth first:
-   - A box with `has_fluid_segment(i)` stands for its whole pipeline, known by `get_fluid_segment_id(i)`. What joins it: the entities of a type in `registry.fluid_types()` other than `pipe`, `pipe-to-ground`, `storage-tank` and `infinity-pipe` found in `get_fluid_segment_extent_bounding_box(i)` widened by 1 on each side, on `e.surface`; for each of their boxes without a segment, the box joins when one of its `get_fluid_box_neighbours` (each `{entity, index}`) has this segment's id. No pipe is walked one by one.
+   - A box with `has_fluid_segment(i)` stands for its whole pipeline, known by `get_fluid_segment_id(i)`. What joins it: the entities whose prototype has a fluid box, of a type other than `pipe`, `pipe-to-ground`, `storage-tank` and `infinity-pipe` found in `get_fluid_segment_extent_bounding_box(i)` widened by 1 on each side, on `e.surface`; for each of their boxes without a segment, the box joins when one of its `get_fluid_box_neighbours` (each `{entity, index}`) has this segment's id. No pipe is walked one by one.
    - A box without a segment is known by its unit number and index. What joins it: each of its `get_fluid_box_neighbours`, a pipeline when it has a segment, else a box.
    - *Limit:* 300 entities looked at in all (found in areas, counted each time). Past it the walk stops and gives nil.
 2. `M.contents(e)`: `[[fluid, amount in thousandths], ...]`, the amounts of equal fluids added up, the most first, ties by name; nil when the walk gives nil.

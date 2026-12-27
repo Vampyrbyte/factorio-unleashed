@@ -14,7 +14,7 @@ use crate::chest::{EMPTY_ALPHA, Layout};
 use crate::inventory::{self, Modifiers};
 use crate::picker::Source;
 use crate::quickbar::Button;
-use crate::ui::{BLACK, FAINT, ICON, SLOT_INSET, Ui, WHITE};
+use crate::ui::{BLACK, ICON, SLOT_INSET, Ui, WHITE};
 
 /// A checkbox's box, its text's x, and the space from the box's right edge to the text's (the box's width is 22 with
 /// the text's space, so the checkbox is 22 plus the text's width).
@@ -77,7 +77,9 @@ const TANK_ICON: f64 = 32.0;
 const TANK_NAME_X: f64 = 52.0;
 const TANK_PERCENT_END: f64 = 412.0;
 const TANK_BAR: [f64; 4] = [52.0, 24.0, 360.0, 8.0];
-const TANK_TRASH: f64 = 20.0;
+const TANK_TRASH: f64 = 18.0;
+/// How strong a disabled flush button's white bin is (measured).
+const TANK_TRASH_OFF: f32 = 0.21;
 /// The gap between a label and its value.
 const VALUE_GAP: f64 = 8.0;
 
@@ -1193,9 +1195,10 @@ impl<'a> Painter<'a, '_> {
             &b.normal
         };
         self.look(look, at, hovered);
-        if let Some(picture) = gui.sprites.get("trash") {
+        // The style turns the picture's colours over when it is disabled: the white bin, faint.
+        let (picture, alpha) = if enabled { ("trash", 1.0) } else { ("trash_white", TANK_TRASH_OFF) };
+        if let Some(picture) = gui.sprites.get(picture) {
             let fitted = inventory::fit(picture, TANK_TRASH);
-            let alpha = if enabled { 1.0 } else { FAINT };
             inventory::centred(self.ui, self.out, &fitted, at, self.s, alpha);
         }
     }
