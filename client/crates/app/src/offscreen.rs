@@ -78,7 +78,9 @@ pub fn run(req: Request) -> Result<()> {
     let mut renderer = Renderer::new_offscreen(req.size)?;
     log::info!("offscreen GPU: {}", renderer.adapter_summary());
     let install = unleashed_assets::Install::find(req.factorio.clone()).context("finding the Factorio install")?;
-    let mut game = Game::connect(req.bridge_port, req.binary, false, Some(Graphics::new(install)))?;
+    // No config is read here, so the language is the locale variables' (the captures' own config is not known).
+    let language = install.language(None);
+    let mut game = Game::connect(req.bridge_port, req.binary, false, Some(Graphics::new(install, language)))?;
     game.daytime = req.daytime;
     // Captures compare against the game's own frame of the same tick: movers are drawn at the tick.
     game.glide_movers = false;
@@ -106,7 +108,7 @@ pub fn run(req: Request) -> Result<()> {
             let me = game.player_pose(game.world.tick as f64).map(|p| p.pos);
             let cursor = req.cursor.unwrap_or(req.at);
             game.preview = game.preview_as(cursor.into(), me, false);
-            game.floor = game.floor_preview(cursor.into(), me);
+            game.floor = game.floor_preview(cursor.into(), me, false);
         }
         let (sprites, boxes, _) = game.scene(view.centre, half_extent, game.world.tick as f64);
         let (n_sprites, n_boxes) = (sprites.len(), boxes.len());
@@ -179,7 +181,7 @@ pub fn run(req: Request) -> Result<()> {
     if req.hand.is_some() {
         let me = game.player_pose(ticks as f64).map(|p| p.pos);
         game.preview = game.preview_as(req.cursor.unwrap_or(req.at).into(), me, false);
-        game.floor = game.floor_preview(req.cursor.unwrap_or(req.at).into(), me);
+        game.floor = game.floor_preview(req.cursor.unwrap_or(req.at).into(), me, false);
     }
     let (sprites, boxes, lighting) = game.scene(view.centre, half_extent, ticks as f64);
     renderer.set_lighting(lighting);

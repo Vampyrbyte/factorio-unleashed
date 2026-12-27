@@ -21,6 +21,12 @@ pub enum BuildMode {
     SuperForced,
 }
 
+/// Whether two targets name the same entity: the same non-zero unit (a moving car's position changes), else equal in
+/// full (an entity with no unit is its prototype and position).
+pub fn same_entity(a: &Target, b: &Target) -> bool {
+    (a.unit != 0 && a.unit == b.unit) || a == b
+}
+
 /// The entities a held key acts on as the cursor comes to them, each once until another one.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EachEntity {
@@ -29,11 +35,11 @@ pub struct EachEntity {
 }
 
 impl EachEntity {
-    /// The entity to act on now: `target` when it isn't the last one, which it then becomes. The cursor over
-    /// nothing changes nothing.
+    /// The entity to act on now: `target` when it isn't the last one (see [`same_entity`]), which it then becomes. The
+    /// cursor over nothing changes nothing.
     pub fn due(&mut self, target: Option<Target>) -> Option<Target> {
         let target = target?;
-        if self.last == Some(target) {
+        if self.last.as_ref().is_some_and(|last| same_entity(last, &target)) {
             return None;
         }
         self.last = Some(target);
@@ -57,7 +63,11 @@ impl RepairHold {
     /// is no target now and there was one (the stop); else None.
     pub fn due(&mut self, now: Instant, target: Option<Target>) -> Option<Option<Target>> {
         match (target, self.last) {
-            (Some(t), Some((last, sent))) if last == t && now.saturating_duration_since(sent) < REPAIR_EVERY => None,
+            (Some(t), Some((last, sent)))
+                if same_entity(&last, &t) && now.saturating_duration_since(sent) < REPAIR_EVERY =>
+            {
+                None
+            }
             (Some(t), _) => {
                 self.last = Some((t, now));
                 Some(Some(t))
@@ -163,6 +173,15 @@ pub fn ghost_builds(build: Option<BuildMode>, shift_now: bool) -> bool {
 /// none of. The preview was made the frame before, so it can't see a Shift pressed with the key.
 pub fn turn_ghost(build: Option<BuildMode>, shift_now: bool, preview_ghost: bool) -> bool {
     ghost_builds(build, shift_now) || preview_ghost
+}
+
+/// Whether two mining targets are the same: both none, or the same entity (see `same_entity`).
+fn same_mine(a: Option<Target>, b: Option<Target>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_entity(&a, &b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// How often held input is repeated to the bridge (it drops a walk 0.5 s after the last).
@@ -325,6 +344,8 @@ pub struct Controls {
     pub turn_pending: Option<bool>,
     /// The floor brush last laid (its north-west tile) while the build key is held (see `floor_brush::laid`).
     pub floor_drag: Option<[i64; 2]>,
+    /// A floor drag the quickbar cut off: the next floor press lays its brush (see `bar_cuts_floor`, `floor_press`).
+    pub floor_resume: bool,
     /// The floor brush last taken up (its north-west tile) while the mine key is held over a floor.
     pub floor_mine: Option<[i64; 2]>,
     /// The mine key takes up floors this frame, not ore: `due` sends no `Mine` then.
@@ -339,6 +360,8 @@ pub struct Controls {
     pub mine_press: u32,
     sent_walk: Option<(Option<u8>, Instant)>,
     sent_mine: Option<(Option<Target>, Instant)>,
+    /// Whether the mine last sent was for a car (see `due`): its mining is stopped once the cursor leaves it.
+    sent_mine_car: bool,
     sent_pick: Option<Instant>,
     /// The shoot last sent (its mode and when), for the repeats and the one stop after it ends.
     sent_shoot: Option<(ShootMode, Instant)>,
@@ -429,6 +452,29 @@ impl Controls {
         self.under_drag = None;
         self.turn_pending = None;
         self.floor_drag = None;
+        self.floor_resume = false;
+    }
+
+    /// The quickbar took the mouse (`over_bar`): a floor drag is forgotten, so nothing is joined across the bar.
+    /// The mouse's way back in, with the build key still held, lays the floor's brush as a press does (see
+    /// `floor_press`). A floor mine taken up under the mine key is forgotten too, whether or not a drag was, so
+    /// the way back in takes only its own brush.
+    pub fn bar_cuts_floor(&mut self, over_bar: bool) {
+        if !over_bar {
+            return;
+        }
+        if self.floor_drag.take().is_some() {
+            self.floor_resume = true;
+        }
+        self.floor_mine = None;
+    }
+
+    /// Whether the floor brush is laid as a press this frame: the build key was just pressed, or the bar cut off
+    /// a floor drag (`bar_cuts_floor`). Both are used up.
+    pub fn floor_press(&mut self) -> bool {
+        let pressed = std::mem::take(&mut self.build_pressed);
+        let resumed = std::mem::take(&mut self.floor_resume);
+        pressed || resumed
     }
 
     /// A build input pressed or let go (not in the map view: the map view has no building). A press
@@ -450,9 +496,20 @@ impl Controls {
     }
 
     /// The commands due at `now` given the walk, the hovered target, the cursor's offset from the
-    /// character and the aim point (tiles), updating what was sent.
+    /// character and the aim point (tiles), updating what was sent. `over_bar`: the mouse is over the quickbar,
+    /// so the mine waits (a mine sent before is stopped once, and the held key starts it again after the bar).
+    /// `car`: whether the target is a car (by its prototype's type). The bridge goes on mining a car when the mine
+    /// is repeated without it, so when the cursor leaves the car being mined, one stop is sent and the press goes on.
     /// The bridge gets the held walk even while mining: it goes on once mining stops, as in Factorio.
-    pub fn due(&mut self, now: Instant, target: Option<Target>, offset: [f64; 2], aim: [f64; 2]) -> Vec<Command> {
+    pub fn due(
+        &mut self,
+        now: Instant,
+        target: Option<Target>,
+        offset: [f64; 2],
+        aim: [f64; 2],
+        over_bar: bool,
+        car: bool,
+    ) -> Vec<Command> {
         let w = self.walk();
         let mut out = Vec::new();
         let repeat = |t: Instant| now.saturating_duration_since(t) >= REPEAT;
@@ -471,16 +528,23 @@ impl Controls {
             }
         }
 
-        if self.mine && !self.floor_mining {
+        if self.mine && !self.floor_mining && !over_bar {
+            let last = self.sent_mine.and_then(|(last, _)| last);
+            if self.sent_mine_car && !same_mine(last, target) {
+                out.push(Command::MineStop);
+                self.sent_mine = None;
+            }
             let due = match self.sent_mine {
-                Some((last, t)) => last != target || repeat(t),
+                Some((last, t)) => !same_mine(last, target) || repeat(t),
                 None => true,
             };
             if due {
                 out.push(Command::Mine { target, offset, press: self.mine_press });
                 self.sent_mine = Some((target, now));
+                self.sent_mine_car = car;
             }
         } else if self.sent_mine.take().is_some() {
+            self.sent_mine_car = false;
             out.push(Command::MineStop);
         }
 
@@ -638,14 +702,14 @@ mod tests {
     fn a_floor_under_the_mine_key_sends_no_mine_and_stops_one_sent_before() {
         let t0 = Instant::now();
         let mut c = Controls { mine: true, floor_mining: true, ..Default::default() };
-        assert!(c.due(t0, Some(tgt(1)), [0.0, 0.0], [0.0; 2]).is_empty(), "no mine for a floor");
+        assert!(c.due(t0, Some(tgt(1)), [0.0, 0.0], [0.0; 2], false, false).is_empty(), "no mine for a floor");
         c.floor_mining = false;
-        let sent = c.due(ms(t0, 10), Some(tgt(1)), [0.0, 0.0], [0.0; 2]);
+        let sent = c.due(ms(t0, 10), Some(tgt(1)), [0.0, 0.0], [0.0; 2], false, false);
         assert!(matches!(sent.as_slice(), [Command::Mine { .. }]));
         c.floor_mining = true;
-        let sent = c.due(ms(t0, 20), Some(tgt(1)), [0.0, 0.0], [0.0; 2]);
+        let sent = c.due(ms(t0, 20), Some(tgt(1)), [0.0, 0.0], [0.0; 2], false, false);
         assert!(matches!(sent.as_slice(), [Command::MineStop]), "the mine before is stopped");
-        assert!(c.due(ms(t0, 30), Some(tgt(1)), [0.0, 0.0], [0.0; 2]).is_empty());
+        assert!(c.due(ms(t0, 30), Some(tgt(1)), [0.0, 0.0], [0.0; 2], false, false).is_empty());
     }
 
     #[test]
@@ -679,6 +743,57 @@ mod tests {
     }
 
     #[test]
+    fn a_moving_entity_with_the_same_unit_is_due_once() {
+        let at = |unit, x| Target { unit, proto: 1, x, y: 0 };
+        let mut each = EachEntity::default();
+        assert_eq!(each.due(Some(at(7, 0))), Some(at(7, 0)));
+        assert_eq!(each.due(Some(at(7, 5))), None, "the same car, moved on");
+        assert_eq!(each.due(Some(at(8, 5))), Some(at(8, 5)), "another one");
+        let mut unitless = EachEntity::default();
+        assert_eq!(unitless.due(Some(at(0, 0))), Some(at(0, 0)));
+        assert_eq!(unitless.due(Some(at(0, 5))), Some(at(0, 5)), "without a unit, another place is another entity");
+    }
+
+    #[test]
+    fn a_car_being_mined_is_stopped_once_when_the_cursor_leaves_it() {
+        let t0 = Instant::now();
+        let at = |unit, x| Target { unit, proto: 1, x, y: 0 };
+        let mut c = Controls { mine: true, ..Default::default() };
+        let v = c.due(t0, Some(at(5, 0)), [0.0; 2], [0.0; 2], false, true);
+        assert!(matches!(v[..], [Command::Mine { target: Some(t), .. }] if t.unit == 5));
+        assert!(c.due(ms(t0, 10), Some(at(5, 0)), [0.0; 2], [0.0; 2], false, true).is_empty());
+        assert!(c.due(ms(t0, 20), Some(at(5, 40)), [0.0; 2], [0.0; 2], false, true).is_empty(), "the car, moved on");
+        let v = c.due(ms(t0, 30), None, [0.0; 2], [0.0; 2], false, false);
+        assert!(matches!(v[..], [Command::MineStop, Command::Mine { target: None, .. }]), "one stop, then the press");
+        assert!(c.due(ms(t0, 40), None, [0.0; 2], [0.0; 2], false, false).is_empty(), "no more stops");
+    }
+
+    #[test]
+    fn a_car_being_mined_is_stopped_for_another_car_and_a_building_is_not() {
+        let t0 = Instant::now();
+        let at = |unit| Target { unit, proto: 1, x: 0, y: 0 };
+        let mut c = Controls { mine: true, ..Default::default() };
+        c.due(t0, Some(at(5)), [0.0; 2], [0.0; 2], false, true);
+        let v = c.due(ms(t0, 10), Some(at(6)), [0.0; 2], [0.0; 2], false, true);
+        assert!(matches!(v[..], [Command::MineStop, Command::Mine { target: Some(t), .. }] if t.unit == 6));
+        let mut b = Controls { mine: true, ..Default::default() };
+        b.due(t0, Some(at(1)), [0.0; 2], [0.0; 2], false, false);
+        let v = b.due(ms(t0, 10), None, [0.0; 2], [0.0; 2], false, false);
+        assert!(matches!(v[..], [Command::Mine { target: None, .. }]), "a building left: as before, no stop");
+    }
+
+    #[test]
+    fn a_held_mine_on_a_moving_car_repeats_at_repeat_and_sends_the_newest_place() {
+        let t0 = Instant::now();
+        let at = |x| Target { unit: 5, proto: 1, x, y: 0 };
+        let mut c = Controls { mine: true, ..Default::default() };
+        c.due(t0, Some(at(0)), [0.0; 2], [0.0; 2], false, true);
+        assert!(c.due(ms(t0, 50), Some(at(100)), [0.0; 2], [0.0; 2], false, true).is_empty(), "same car: not due");
+        let v = c.due(ms(t0, 160), Some(at(200)), [0.0; 2], [0.0; 2], false, true);
+        assert!(matches!(v[..], [Command::Mine { target: Some(t), .. }] if t.x == 200), "at REPEAT, the newest place");
+    }
+
+    #[test]
     fn release_all_lets_go_of_a_paste() {
         let mut c = Controls { paste: Some(EachEntity::default()), ..Default::default() };
         c.release_all();
@@ -707,51 +822,51 @@ mod tests {
         let mut c = Controls { up: true, ..Default::default() };
         let walk = |d| vec![Command::Walk { dir: d }];
         let got = |v: Vec<Command>| format!("{v:?}");
-        assert_eq!(got(c.due(t0, None, [0.0; 2], [0.0; 2])), got(walk(Some(0))));
-        assert!(c.due(ms(t0, 100), None, [0.0; 2], [0.0; 2]).is_empty());
-        assert_eq!(got(c.due(ms(t0, 160), None, [0.0; 2], [0.0; 2])), got(walk(Some(0))));
+        assert_eq!(got(c.due(t0, None, [0.0; 2], [0.0; 2], false, false)), got(walk(Some(0))));
+        assert!(c.due(ms(t0, 100), None, [0.0; 2], [0.0; 2], false, false).is_empty());
+        assert_eq!(got(c.due(ms(t0, 160), None, [0.0; 2], [0.0; 2], false, false)), got(walk(Some(0))));
         c.up = false;
-        assert_eq!(got(c.due(ms(t0, 200), None, [0.0; 2], [0.0; 2])), got(walk(None)));
-        assert!(c.due(ms(t0, 400), None, [0.0; 2], [0.0; 2]).is_empty());
+        assert_eq!(got(c.due(ms(t0, 200), None, [0.0; 2], [0.0; 2], false, false)), got(walk(None)));
+        assert!(c.due(ms(t0, 400), None, [0.0; 2], [0.0; 2], false, false).is_empty());
     }
 
     #[test]
     fn map_view_stands_still() {
         let t0 = Instant::now();
         let mut c = Controls { up: true, ..Default::default() };
-        assert_eq!(c.due(t0, None, [0.0; 2], [0.0; 2]).len(), 1);
+        assert_eq!(c.due(t0, None, [0.0; 2], [0.0; 2], false, false).len(), 1);
         c.map = true;
         assert_eq!(c.walk(), None);
-        let v = c.due(ms(t0, 10), None, [0.0; 2], [0.0; 2]);
+        let v = c.due(ms(t0, 10), None, [0.0; 2], [0.0; 2], false, false);
         assert!(matches!(v[..], [Command::Walk { dir: None }]));
-        assert!(c.due(ms(t0, 500), None, [0.0; 2], [0.0; 2]).is_empty());
+        assert!(c.due(ms(t0, 500), None, [0.0; 2], [0.0; 2], false, false).is_empty());
     }
 
     #[test]
     fn mine_follows_the_target_and_stops() {
         let t0 = Instant::now();
         let mut c = Controls { mine: true, ..Default::default() };
-        let v = c.due(t0, Some(tgt(1)), [1.0, 2.0], [0.0; 2]);
+        let v = c.due(t0, Some(tgt(1)), [1.0, 2.0], [0.0; 2], false, false);
         assert!(matches!(&v[..], [Command::Mine { target: Some(t), .. }] if t.unit == 1));
-        assert!(c.due(ms(t0, 20), Some(tgt(1)), [1.0, 2.0], [0.0; 2]).is_empty());
-        let v = c.due(ms(t0, 50), Some(tgt(2)), [1.0, 2.0], [0.0; 2]);
+        assert!(c.due(ms(t0, 20), Some(tgt(1)), [1.0, 2.0], [0.0; 2], false, false).is_empty());
+        let v = c.due(ms(t0, 50), Some(tgt(2)), [1.0, 2.0], [0.0; 2], false, false);
         assert!(matches!(&v[..], [Command::Mine { target: Some(t), .. }] if t.unit == 2));
         c.mine = false;
-        let v = c.due(ms(t0, 60), None, [0.0; 2], [0.0; 2]);
+        let v = c.due(ms(t0, 60), None, [0.0; 2], [0.0; 2], false, false);
         assert!(matches!(v[..], [Command::MineStop]));
-        assert!(c.due(ms(t0, 70), None, [0.0; 2], [0.0; 2]).is_empty());
+        assert!(c.due(ms(t0, 70), None, [0.0; 2], [0.0; 2], false, false).is_empty());
     }
 
     #[test]
     fn pick_repeats_and_stops() {
         let t0 = Instant::now();
         let mut c = Controls { pick: true, ..Default::default() };
-        assert!(matches!(c.due(t0, None, [0.0; 2], [0.0; 2])[..], [Command::Pickup]));
-        assert!(c.due(ms(t0, 100), None, [0.0; 2], [0.0; 2]).is_empty());
-        assert!(matches!(c.due(ms(t0, 150), None, [0.0; 2], [0.0; 2])[..], [Command::Pickup]));
+        assert!(matches!(c.due(t0, None, [0.0; 2], [0.0; 2], false, false)[..], [Command::Pickup]));
+        assert!(c.due(ms(t0, 100), None, [0.0; 2], [0.0; 2], false, false).is_empty());
+        assert!(matches!(c.due(ms(t0, 150), None, [0.0; 2], [0.0; 2], false, false)[..], [Command::Pickup]));
         c.pick = false;
-        assert!(matches!(c.due(ms(t0, 160), None, [0.0; 2], [0.0; 2])[..], [Command::PickupStop]));
-        assert!(c.due(ms(t0, 200), None, [0.0; 2], [0.0; 2]).is_empty());
+        assert!(matches!(c.due(ms(t0, 160), None, [0.0; 2], [0.0; 2], false, false)[..], [Command::PickupStop]));
+        assert!(c.due(ms(t0, 200), None, [0.0; 2], [0.0; 2], false, false).is_empty());
     }
 
     fn left() -> Input {
@@ -834,13 +949,79 @@ mod tests {
     }
 
     #[test]
+    fn over_the_bar_a_held_mine_stops_once_and_starts_again_after() {
+        let t0 = Instant::now();
+        let mut c = Controls { mine: true, mine_press: 3, ..Default::default() };
+        let v = c.due(t0, Some(tgt(1)), [1.0, 0.0], [0.0; 2], false, false);
+        assert!(matches!(&v[..], [Command::Mine { press: 3, .. }]));
+        // Over the bar: the mine is stopped once, and no mine goes while the mouse is there.
+        let v = c.due(ms(t0, 10), None, [0.0; 2], [0.0; 2], true, false);
+        assert!(matches!(&v[..], [Command::MineStop]));
+        assert!(c.due(ms(t0, 20), None, [0.0; 2], [0.0; 2], true, false).is_empty());
+        assert!(
+            c.due(ms(t0, 2000), None, [0.0; 2], [0.0; 2], true, false).is_empty(),
+            "not even after the repeat time"
+        );
+        assert!(c.mine, "the mine key is still held");
+        // Off the bar, with the key still held: mining starts again, with the same press.
+        let v = c.due(ms(t0, 2010), Some(tgt(1)), [1.0, 0.0], [0.0; 2], false, false);
+        assert!(matches!(&v[..], [Command::Mine { press: 3, .. }]));
+    }
+
+    #[test]
+    fn a_mine_never_sent_over_the_bar_sends_no_stop() {
+        let t0 = Instant::now();
+        let mut c = Controls { mine: true, ..Default::default() };
+        assert!(c.due(t0, None, [0.0; 2], [0.0; 2], true, false).is_empty());
+    }
+
+    #[test]
+    fn a_floor_drag_cut_off_by_the_bar_lays_as_a_press_when_the_mouse_is_back() {
+        let mut c = Controls { build: Some(BuildMode::Normal), floor_drag: Some([1, 2]), ..Default::default() };
+        c.bar_cuts_floor(false);
+        assert_eq!(c.floor_drag, Some([1, 2]), "off the bar nothing changes");
+        assert!(!c.floor_resume);
+        c.bar_cuts_floor(true);
+        assert_eq!(c.floor_drag, None, "the drag is forgotten, so nothing is joined across the bar");
+        assert!(c.floor_press(), "back on the ground the brush is laid as a press");
+        assert!(!c.floor_press(), "used up");
+    }
+
+    #[test]
+    fn the_bar_forgets_a_floor_mine_so_the_way_back_in_takes_only_its_own_brush() {
+        // A floor mine with no laying drag: the bar still forgets it, and nothing is resumed.
+        let mut c = Controls { floor_mine: Some([3, 4]), mine: true, ..Default::default() };
+        c.bar_cuts_floor(false);
+        assert_eq!(c.floor_mine, Some([3, 4]), "off the bar nothing changes");
+        c.bar_cuts_floor(true);
+        assert_eq!(c.floor_mine, None);
+        assert!(!c.floor_press(), "no laying drag, so no resume");
+        assert!(c.mine, "the mine key is still held");
+    }
+
+    #[test]
+    fn a_floor_press_is_the_build_press_or_the_resume_and_letting_go_forgets_the_resume() {
+        let mut c = Controls { build_pressed: true, ..Default::default() };
+        assert!(c.floor_press());
+        assert!(!c.floor_press());
+        let mut c = Controls {
+            build: Some(BuildMode::Normal),
+            floor_drag: Some([0, 0]),
+            floor_resume: true,
+            ..Default::default()
+        };
+        c.stop_building();
+        assert!(!c.floor_press(), "letting go of the build key forgets a cut-off drag");
+    }
+
+    #[test]
     fn every_mine_carries_the_mine_press() {
         let t0 = Instant::now();
         let mut c = Controls { mine: true, mine_press: 5, ..Default::default() };
-        let v = c.due(t0, Some(tgt(1)), [0.0; 2], [0.0; 2]);
+        let v = c.due(t0, Some(tgt(1)), [0.0; 2], [0.0; 2], false, false);
         assert!(matches!(&v[..], [Command::Mine { press: 5, .. }]));
         let mut c = Controls { mine: true, mine_press: 6, ..Default::default() };
-        let v = c.due(t0, None, [0.0; 2], [0.0; 2]);
+        let v = c.due(t0, None, [0.0; 2], [0.0; 2], false, false);
         assert!(matches!(&v[..], [Command::Mine { press: 6, target: None, .. }]));
     }
 
@@ -919,12 +1100,12 @@ mod tests {
         let mut c = Controls::default();
         let t0 = Instant::now();
         c.shoot_input(&kb, space(), Mods::default(), true);
-        assert_eq!(shots(&c.due(t0, None, [0.0; 2], [0.0; 2])), [Some(ShootMode::Enemies)]);
-        assert!(shots(&c.due(ms(t0, 100), None, [0.0; 2], [0.0; 2])).is_empty(), "not before REPEAT");
-        assert_eq!(shots(&c.due(ms(t0, 150), None, [0.0; 2], [0.0; 2])), [Some(ShootMode::Enemies)]);
+        assert_eq!(shots(&c.due(t0, None, [0.0; 2], [0.0; 2], false, false)), [Some(ShootMode::Enemies)]);
+        assert!(shots(&c.due(ms(t0, 100), None, [0.0; 2], [0.0; 2], false, false)).is_empty(), "not before REPEAT");
+        assert_eq!(shots(&c.due(ms(t0, 150), None, [0.0; 2], [0.0; 2], false, false)), [Some(ShootMode::Enemies)]);
         c.shoot_input(&kb, space(), Mods::default(), false);
-        assert_eq!(shots(&c.due(ms(t0, 160), None, [0.0; 2], [0.0; 2])), [None]);
-        assert!(shots(&c.due(ms(t0, 300), None, [0.0; 2], [0.0; 2])).is_empty(), "one stop only");
+        assert_eq!(shots(&c.due(ms(t0, 160), None, [0.0; 2], [0.0; 2], false, false)), [None]);
+        assert!(shots(&c.due(ms(t0, 300), None, [0.0; 2], [0.0; 2], false, false)).is_empty(), "one stop only");
     }
 
     #[test]
@@ -933,11 +1114,11 @@ mod tests {
         let t0 = Instant::now();
         let mut c = Controls::default();
         c.shoot_input(&kb, space(), Mods { shift: true, ..Mods::default() }, true);
-        let v = c.due(t0, None, [0.0; 2], [-8.5, 0.25]);
+        let v = c.due(t0, None, [0.0; 2], [-8.5, 0.25], false, false);
         assert!(matches!(&v[..], [Command::Shoot { mode: Some(ShootMode::Aim), x, y }] if *x == -8.5 && *y == 0.25));
         let mut c = Controls::default();
         c.shoot_input(&kb, space(), ctrl_only(), true);
-        assert_eq!(shots(&c.due(t0, None, [0.0; 2], [0.0; 2])), [Some(ShootMode::Enemies)]);
+        assert_eq!(shots(&c.due(t0, None, [0.0; 2], [0.0; 2], false, false)), [Some(ShootMode::Enemies)]);
     }
 
     #[test]
@@ -946,7 +1127,7 @@ mod tests {
         let mut c = Controls::default();
         c.shoot_input(&kb, Input::WheelUp, Mods::default(), true);
         assert_eq!(c.shoot, None, "a wheel is never let go, so it starts nothing");
-        assert!(shots(&c.due(Instant::now(), None, [0.0; 2], [0.0; 2])).is_empty());
+        assert!(shots(&c.due(Instant::now(), None, [0.0; 2], [0.0; 2], false, false)).is_empty());
     }
 
     #[test]
@@ -957,10 +1138,10 @@ mod tests {
         c.shoot_input(&kb, space(), Mods { shift: true, ..Mods::default() }, true);
         c.shoot_input(&kb, Input::Key(KeyCode::ShiftLeft), Mods::default(), false);
         assert_eq!(c.shoot, Some((ShootMode::Aim, space())));
-        assert_eq!(shots(&c.due(t0, None, [0.0; 2], [0.0; 2])), [Some(ShootMode::Aim)]);
+        assert_eq!(shots(&c.due(t0, None, [0.0; 2], [0.0; 2], false, false)), [Some(ShootMode::Aim)]);
         c.shoot_input(&kb, space(), Mods::default(), false);
         assert_eq!(c.shoot, None);
-        assert_eq!(shots(&c.due(ms(t0, 10), None, [0.0; 2], [0.0; 2])), [None]);
+        assert_eq!(shots(&c.due(ms(t0, 10), None, [0.0; 2], [0.0; 2], false, false)), [None]);
     }
 
     #[test]
@@ -1162,9 +1343,9 @@ mod tests {
         let t0 = Instant::now();
         let mut c = Controls::default();
         c.shoot_input(&kb, space(), Mods::default(), true);
-        assert_eq!(shots(&c.due(t0, None, [0.0; 2], [0.0; 2])), [Some(ShootMode::Enemies)]);
+        assert_eq!(shots(&c.due(t0, None, [0.0; 2], [0.0; 2], false, false)), [Some(ShootMode::Enemies)]);
         c.release_all();
-        assert_eq!(shots(&c.due(ms(t0, 10), None, [0.0; 2], [0.0; 2])), [None]);
-        assert!(shots(&c.due(ms(t0, 300), None, [0.0; 2], [0.0; 2])).is_empty());
+        assert_eq!(shots(&c.due(ms(t0, 10), None, [0.0; 2], [0.0; 2], false, false)), [None]);
+        assert!(shots(&c.due(ms(t0, 300), None, [0.0; 2], [0.0; 2], false, false)).is_empty());
     }
 }
