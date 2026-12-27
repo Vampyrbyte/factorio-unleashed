@@ -11,8 +11,8 @@ use unleashed_assets::fluid::{self, Flow};
 use unleashed_assets::machines::STATUS_COUNT;
 use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
-    BeltShape, EntityGraphics, GraphicsDb, Install, Layer, LayerKind, ModuleLook, RenderLayer, Selector, SpriteLoader,
-    SpriteRect, Visualisation, WorkingGraphics, resource_stage,
+    BeltShape, BeltUnder, EntityGraphics, GraphicsDb, InserterArm, Install, Layer, LayerKind, ModuleLook, MoverKind,
+    RenderLayer, Selector, SpriteLoader, SpriteRect, Visualisation, WorkingGraphics, pose, resource_stage,
 };
 use unleashed_render::{
     AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISC, SPRITE_DISPLAY, SPRITE_GHOST,
@@ -22,6 +22,7 @@ use unleashed_render::{
 use crate::health_bar::{PIP, Pip};
 use crate::lighting::LitLamp;
 use crate::machines::MachineLook;
+use crate::ui::PictureLayer;
 
 enum Region {
     Requested,
@@ -44,6 +45,8 @@ type ExtraLayers = (Arc<Vec<Layer>>, (f64, f64));
 
 pub struct Graphics {
     install: Arc<Install>,
+    /// The language the words are in (the running game's, see `Install::language`).
+    language: String,
     loading: Option<Receiver<Result<GraphicsDb>>>,
     /// The mod set the database was made for.
     mods: Option<BTreeMap<String, String>>,
@@ -68,6 +71,9 @@ pub struct Graphics {
     /// The picture each entity layer last drew, by (entity x, entity y, layer index). Drawn again
     /// while the newer picture loads, so sprites don't flicker away. With its size and whether it was mirrored.
     last_drawn: HashMap<(i64, i64, u16), KeptPicture>,
+    /// The water effects turned on, by name, in the order the renderer has them (a tile's water
+    /// effect is its place here). Empty: water is drawn as pictures.
+    pub water_effects: Vec<String>,
 }
 
 /// A picture drawn for an entity layer: its rectangle, the size it was drawn at, and whether it was mirrored.
@@ -101,6 +107,8 @@ fn ghost_runtime_tint(own: [f32; 4]) -> [f32; 4] {
 /// an upward offset; tuned against the game's screenshots).
 const ARM_BASE_HEIGHT: f64 = -0.05;
 const ARM_HAND_HEIGHT: f64 = 0.0;
+/// How dark a shadow picture is drawn: `STRENGTH` in the renderer's `shadow.wgsl`.
+const SHADOW_STRENGTH: f32 = 0.46;
 /// How high the hand is lifted half way through a swing, in tiles (the game's held stack rises about
 /// 0.5 to 0.65 tiles there, measured with `held_stack_position`).
 const ARM_HAND_LIFT: f64 = 0.6;
@@ -182,6 +190,70 @@ fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
     let (vx, vy) = (to.0 - from.0, to.1 - from.1);
     let mid = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
     (mid, (vx * vx + vy * vy).sqrt() as f32, vx.atan2(-vy) as f32)
+}
+
+/// The arm of an inserter's preview: the world's arm for a north-facing inserter whose empty hand rests at its pickup
+/// place: its shadows, on the ground with a straight arm, and then its base piece and hand piece, with the
+/// world's points and lengths (`arm_points`, `segment`, `hand_piece`). A north arm has no turn, so its pictures are not
+/// turned. The shadows (they go under the platform) are made ordinary layers as dark as the world's, so the preview
+/// draws them.
+fn preview_arm(arm: &InserterArm) -> (Vec<PictureLayer>, Vec<PictureLayer>) {
+    let base = (0.0, 0.0);
+    let hand = (f64::from(arm.pickup[0]), f64::from(arm.pickup[1]));
+    let reach = [arm.pickup, arm.drop].iter().map(|p| f64::from(p[0]).hypot(f64::from(p[1]))).fold(0.0, f64::max);
+    let points = arm_points(base, ARM_BASE_HEIGHT, hand, ARM_HAND_HEIGHT, reach);
+    let (vx, vy) = (hand.0 - base.0, hand.1 - base.1);
+    let length = vx.hypot(vy).max(1e-6);
+    let at = |l: &Layer, (x, y): (f64, f64), height: Option<f32>| PictureLayer {
+        layer: Layer { shift: [x as f32, y as f32], kind: LayerKind::Normal, ..l.clone() },
+        height,
+    };
+    let shadow =
+        |l: &Layer| Layer { tint: [l.tint[0], l.tint[1], l.tint[2], l.tint[3] * SHADOW_STRENGTH], ..l.clone() };
+    let mut shadows = Vec::new();
+    if let Some(l) = &arm.hand_base_shadow {
+        let (mid, len, _) = segment(base, hand);
+        shadows.push(at(&shadow(l), mid, Some(len)));
+    }
+    // The empty hand's shadow keeps its own length: its tip is at the hand and the rest hangs back.
+    if let Some(l) = &arm.hand_open_shadow {
+        let back = l.size_tiles()[1] as f64 / 2.0 / length;
+        shadows.push(at(&shadow(l), (hand.0 - vx * back, hand.1 - vy * back), None));
+    }
+    let (mid, len, _) = segment(points.base, points.elbow);
+    let base_piece = at(&arm.hand_base, mid, Some(len));
+    let hand_len = arm.hand_open.size_tiles()[1] as f64;
+    let (mid, len, _) = hand_piece(points.elbow, points.base, points.hand, hand_len);
+    (shadows, vec![base_piece, at(&arm.hand_open, mid, Some(len))])
+}
+
+/// The belts of a splitter's preview, first frame, as the world draws a lone splitter facing north: on each of its two
+/// tiles the straight belt, then the caps (the start cap on the tile behind, the end cap on the tile ahead, which a lone
+/// splitter's belts have, see `under_caps`). The caps go over the belts, and both lie under the splitter's picture.
+fn preview_splitter_belts(under: &BeltUnder) -> Vec<Layer> {
+    // Places the layers on `tile` (1/256 tiles): their shifts are from the tile.
+    let place = |tile: (i64, i64), layers: Vec<Layer>| -> Vec<Layer> {
+        layers
+            .into_iter()
+            .map(|l| Layer { shift: [tile.0 as f32 / 256.0 + l.shift[0], tile.1 as f32 / 256.0 + l.shift[1]], ..l })
+            .collect()
+    };
+    let lanes = splitter_tiles(0, 0, 0);
+    let mut out = Vec::new();
+    for lane in lanes {
+        let mut straight = Vec::new();
+        under.resolve(0, 0, &mut straight);
+        out.extend(place(lane, straight));
+    }
+    let (sx, sy) = crate::belts::STEP[0];
+    for lane in lanes {
+        for (shape, sign) in [(BeltShape::Start, -1), (BeltShape::End, 1)] {
+            let mut cap = Vec::new();
+            under.resolve_cap(shape, 0, 0, &mut cap);
+            out.extend(place((lane.0 + sign * sx * 256, lane.1 + sign * sy * 256), cap));
+        }
+    }
+    out
 }
 
 /// Sort key for one sprite: pass (ground, shadows, supply areas, objects, display previews, ghost previews,
@@ -390,12 +462,14 @@ pub struct WireEnds {
 }
 
 impl Graphics {
-    pub fn new(install: Install) -> Self {
+    /// Graphics read from `install`, with the words in `language`.
+    pub fn new(install: Install, language: String) -> Self {
         let install = Arc::new(install);
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
         Self {
             loader: SpriteLoader::new(install.clone(), workers),
             install,
+            language,
             loading: None,
             mods: None,
             db: None,
@@ -408,6 +482,7 @@ impl Graphics {
             extra_pictures: HashMap::new(),
             item_layers: HashMap::new(),
             last_drawn: HashMap::new(),
+            water_effects: Vec::new(),
         }
     }
 
@@ -425,6 +500,7 @@ impl Graphics {
         self.extra_pictures.clear();
         self.item_layers.clear();
         let install = self.install.clone();
+        let language = self.language.clone();
         let mods = mods.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -434,6 +510,15 @@ impl Graphics {
                     let started = std::time::Instant::now();
                     let dump = unleashed_assets::ensure_dump(&install, &mods)?;
                     let mut db = GraphicsDb::from_dump(&unleashed_assets::load_dump(&dump)?);
+                    // The names are a warning when they can't be made: the prototype names are shown then.
+                    let names = match unleashed_assets::ensure_words(&install, &mods, &language) {
+                        Ok(path) => Some(path),
+                        Err(e) => {
+                            log::warn!("prototype names not made, the prototype names are shown: {e:#}");
+                            None
+                        }
+                    };
+                    db.words = unleashed_assets::Words::load(&install, &language, names.as_deref());
                     if let Some(file) = db.daytime_lut.as_ref().and_then(|l| l.night_file.clone()) {
                         match unleashed_assets::lighting::load_lut(&install, &file) {
                             Ok(img) => db.night_lut = Some(img),
@@ -497,36 +582,86 @@ impl Graphics {
         }
     }
 
-    /// Turns on the game's water shader in `renderer`, from the database's `water` tile effect
-    /// and the shader pair in the install. Logs and leaves water as pictures when it can't.
-    pub fn enable_water(&self, renderer: &mut Renderer) {
-        let result = (|| -> anyhow::Result<()> {
+    /// Turns on the game's water shader in `renderer`: one pass for each plain water effect of the
+    /// database (see `TileEffect::is_plain_water`), sorted by name, with the shader pair in the
+    /// install. An effect without a readable noise texture is left out. Logs and leaves water as
+    /// pictures when none is left.
+    pub fn enable_water(&mut self, renderer: &mut Renderer) {
+        self.water_effects.clear();
+        let result = (|| -> anyhow::Result<Vec<String>> {
             let db = self.db.as_ref().context("no graphics database")?;
-            let effect =
-                db.tile_effects.values().find(|e| e.shader == "water").context("no water tile effect in the data")?;
-            let noise_file = effect.noise_texture().context("the water effect has no noise texture")?;
-            let noise = image::open(self.install.resolve(noise_file)?)?.to_rgba8();
+            let mut plain: Vec<(&String, &unleashed_assets::TileEffect)> =
+                db.tile_effects.iter().filter(|(_, e)| e.is_plain_water()).collect();
+            plain.sort_by(|a, b| a.0.cmp(b.0));
+            // The noise images first, so that the effects can borrow them.
+            let mut loaded = Vec::new();
+            for (name, effect) in plain {
+                let noise = (|| -> anyhow::Result<image::RgbaImage> {
+                    let file = effect.noise_texture().context("no noise texture")?;
+                    Ok(image::open(self.install.resolve(file)?)?.to_rgba8())
+                })();
+                match noise {
+                    Ok(noise) => loaded.push((name.clone(), effect, noise)),
+                    Err(e) => log::warn!("water effect {name} left out: {e:#}"),
+                }
+            }
+            anyhow::ensure!(!loaded.is_empty(), "no water tile effect in the data");
             let shaders = unleashed_assets::shaders::GameShaders::new(&self.install)?;
             let (vert, frag) = shaders.pair("tiles-water-effect", "tiles-water-effect")?;
-            renderer.enable_water(
-                &vert,
-                &frag,
-                &unleashed_render::WaterEffect {
+            let effects: Vec<unleashed_render::WaterEffect> = loaded
+                .iter()
+                .map(|(name, effect, noise)| unleashed_render::WaterEffect {
+                    name,
                     uniforms: effect.uniforms(),
                     tick_scale: effect.tick_scale(),
                     noise: (noise.width(), noise.height(), noise.as_raw()),
-                },
-            )
+                })
+                .collect();
+            renderer.enable_water(&vert, &frag, &effects)?;
+            Ok(loaded.into_iter().map(|(name, _, _)| name).collect())
         })();
         match result {
-            Ok(()) => log::info!("water: the game's water shader"),
+            Ok(names) => {
+                log::info!("water: the game's water shader ({})", names.join(", "));
+                self.water_effects = names;
+            }
             Err(e) => log::warn!("water drawn as pictures: {e:#}"),
+        }
+    }
+
+    /// An entity's picture layers for a window (its default pose, direction and variation), cached. None when it has no
+    /// graphics, or they are not read yet. A car's is its running pose: the default pose leaves out its turret. An
+    /// inserter's picture has its arm (see `preview_arm`) over its platform; a splitter's (not a lane splitter's) has its belts under it (see
+    /// `preview_splitter_belts`).
+    pub fn entity_picture(&mut self, name: &str) -> Option<Vec<PictureLayer>> {
+        let db = self.db.as_ref()?;
+        let g = db.entities.get(name)?;
+        let car = g.mover.as_ref().is_some_and(|m| m.kind == MoverKind::Car);
+        let pose = if car { pose::RUNNING } else { Selector::default().pose };
+        let selector = Selector { pose, dir16: platform_dir16(0, g.inserter.is_some()), ..Default::default() };
+        let layers = Self::resolve_layers(db, &mut self.resolved, name, selector)?;
+        let own = layers.iter().cloned().map(PictureLayer::from);
+        if let Some(arm) = &g.inserter {
+            let (shadows, pieces) = preview_arm(arm);
+            return Some(shadows.into_iter().chain(own).chain(pieces).collect());
+        }
+        let splitter = db.building.entities.get(name).is_some_and(|b| b.kind == "splitter");
+        match &g.belt_under {
+            Some(under) if splitter => {
+                Some(preview_splitter_belts(under).into_iter().map(PictureLayer::from).chain(own).collect())
+            }
+            _ => Some(own.collect()),
         }
     }
 
     /// A prototype's mover animations, if it has any (characters, units, cars).
     pub fn mover_anims(&self, name: &str) -> Option<Arc<unleashed_assets::MoverAnims>> {
         self.db.as_ref()?.entities.get(name)?.mover.clone()
+    }
+
+    /// The install the pictures are read from.
+    pub fn install(&self) -> Arc<Install> {
+        self.install.clone()
     }
 
     pub fn ready(&self) -> bool {
@@ -2332,7 +2467,7 @@ mod tests {
 
     #[test]
     fn a_range_circle_is_a_disc_round_its_centre_in_the_colour_above_the_decals_and_under_the_resources() {
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         let colour = [0.05, 0.1, 0.05, 0.15];
         let mut out = Vec::new();
         g.place_disc([3.5, -2.25], 15.0, colour, &mut out);
@@ -2686,7 +2821,7 @@ mod tests {
                 "wall_patch": tinted("gate-patch.png", [0.25, 0.25, 0.25, 1.0]),
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         g
@@ -2722,7 +2857,7 @@ mod tests {
                 ],
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         g
@@ -2779,7 +2914,7 @@ mod tests {
 
     /// A graphics database with one item `gear` whose variations are the given layer lists, every picture ready.
     fn ground_item_graphics(variations: Vec<Vec<Layer>>) -> Graphics {
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         for layer in variations.iter().flatten() {
             g.regions.insert(
                 layer.rect.clone(),
@@ -2865,7 +3000,7 @@ mod tests {
                 "window_bounding_box": [[-1.0, -2.0], [1.0, 0.0]],
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         g
@@ -2899,7 +3034,7 @@ mod tests {
                 "connection_patches_disconnected": sheet("open.png", [0.3, 0.3, 0.3, 1.0]),
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         ready_variations(&mut g, &dump["reactor"]["reactor"]["connection_patches_connected"], 2);
@@ -2948,7 +3083,7 @@ mod tests {
                 "pictures_lower": [leaf("lower.png")],
             }},
         }}});
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         let mut out = Vec::new();
@@ -3151,6 +3286,60 @@ mod tests {
         assert!(near_point(mid, (0.0, -1.0)));
         assert!((length - 2.0).abs() < 1e-6);
         assert!(rotation.abs() < 1e-6);
+    }
+
+    /// A one-tile picture of `kind` (a 32 by 32 image at scale 1).
+    fn tile_picture(kind: LayerKind) -> Layer {
+        let rect = SpriteRect { file: "p.png".into(), x: 0, y: 0, w: 32, h: 32 };
+        Layer {
+            rect,
+            scale: 1.0,
+            shift: [0.0; 2],
+            kind,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            anim: None,
+            render_layer: None,
+            mirrored: false,
+        }
+    }
+
+    #[test]
+    fn an_inserter_preview_arm_is_its_shadows_then_its_two_pieces_straight_up() {
+        let arm = InserterArm {
+            hand_base: tile_picture(LayerKind::Normal),
+            hand_open: tile_picture(LayerKind::Normal),
+            hand_closed: tile_picture(LayerKind::Normal),
+            hand_base_shadow: Some(tile_picture(LayerKind::Shadow)),
+            hand_open_shadow: Some(tile_picture(LayerKind::Shadow)),
+            hand_closed_shadow: None,
+            pickup: [0.0, -1.0],
+            drop: [0.0, 1.2],
+            rotation_speed: 0.01,
+            extension_speed: 0.03,
+        };
+        let (shadows, pieces) = preview_arm(&arm);
+        assert_eq!((shadows.len(), pieces.len()), (2, 2), "two shadows; the base piece and the hand piece");
+        assert!(shadows.iter().all(|l| l.layer.tint == [1.0, 1.0, 1.0, SHADOW_STRENGTH]), "as dark as in the world");
+        let out = [shadows, pieces].concat();
+        assert!(out.iter().all(|l| l.layer.kind == LayerKind::Normal), "the shadows are drawn by the preview too");
+        // The shadows lie on the ground, from the base (0, 0) to the hand (0, -1): their middles at -0.5.
+        assert_eq!(out[0].layer.shift, [0.0, -0.5]);
+        assert_eq!(out[0].height, Some(1.0), "the straight arm's shadow is as long as the way to the hand");
+        assert_eq!(out[1].layer.shift, [0.0, -0.5], "the empty hand's shadow ends at the hand");
+        // The pieces rise from the base to the elbow and to the hand, straight up: no turn, so no sideways shift.
+        for PictureLayer { layer: piece, .. } in &out[2..] {
+            assert!(piece.shift[0].abs() < 1e-6, "a north arm stands straight");
+            assert!(piece.shift[1] < 0.05 && piece.shift[1] > -1.0, "between the base and the hand: {:?}", piece.shift);
+        }
+        // The hand piece ends at the hand, whatever its picture's length.
+        let hand = &out[3];
+        let tip = hand.layer.shift[1] - hand.height.unwrap() / 2.0;
+        assert!((tip + 1.0).abs() < 1e-6, "the hand's tip is at the pickup place: {tip}");
+        let bare = InserterArm { hand_base_shadow: None, hand_open_shadow: None, ..arm };
+        assert!(preview_arm(&bare).0.is_empty(), "no shadows, no shadow layers");
     }
 
     #[test]
@@ -3375,7 +3564,7 @@ mod tests {
         }}, "utility-sprites": {"default": {
             "indication_line": pic("line.png"), "indication_arrow": pic("arrow.png"),
         }}});
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         let db = GraphicsDb::from_dump(&dump);
         let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
         let ent = db.entities.get("inserter").expect("the inserter");
@@ -3470,7 +3659,7 @@ mod tests {
 
     #[test]
     fn a_gap_is_one_picture_per_tile_strictly_between_the_entrance_and_the_partner() {
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         let gap = Layer {
             rect: SpriteRect { file: std::sync::Arc::from("gap.png"), x: 0, y: 0, w: 32, h: 32 },
             scale: 1.0,
@@ -3517,7 +3706,7 @@ mod tests {
             radius_picture: HashMap::from([("pole".to_string(), picture.clone())]),
             ..Default::default()
         };
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.regions
             .insert(picture.rect.clone(), Region::Ready(AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] }));
         g.db = Some(GraphicsDb { power, ..Default::default() });
@@ -3560,7 +3749,7 @@ mod tests {
         };
         let (copper, shadow) = (strip("copper.png"), strip("shadow.png"));
         let look = |strip: &Layer| WireLook { strip: strip.clone(), sag: vec![0.0; 33] };
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         let db = GraphicsDb {
             wires: Some(WireStyle { copper: look(&copper), shadow: look(&shadow) }),
             ..Default::default()
@@ -3781,7 +3970,7 @@ mod tests {
                 "fluid_indication_arrow_both_ways": pic("arrow-both.png"),
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_fluid_pictures(&mut g);
         g
