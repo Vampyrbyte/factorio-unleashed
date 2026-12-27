@@ -132,7 +132,7 @@ pub fn temperature_text(word: &str, unit: &str, hundredths: u32) -> String
    Mention the cars in the function's comment.
 2. **`is_building`** in `game.rs`: also true when `t.unit` is in `world.movers` and that mover's prototype is of kind `car`.
 3. **`target_entity`** in `game.rs`: a car's mover gives its prototype's name and direction 0 (so Q over a car takes the car's item).
-4. **`highlight.rs`** needs no code: a hovered car has no marks (`find_hovered` finds no entity). An inserter's pickup or drop box round a car standing there is now drawn, which is intended.
+4. **`highlight.rs`** needs no code: a hovered car has no marks (`find_hovered` finds no entity). An inserter's pickup and drop boxes still pass over a car standing there (a follow-up).
 5. **A moving car is one entity.** `Target` holds the position, so a driving car would count as a new entity at each message, and a held Ctrl+click or paste would act again and again. In `control.rs` add `fn same_entity(a: &Target, b: &Target) -> bool`: the same non-zero `unit`, else equal in full. Use it in `EachEntity::due` and `RepairHold::due` instead of `==`; both still return the newest target.
 6. **`machine_state`** in `control.lua` (what the automatic checks read back): add the types `reactor`, `ammo-turret` and `car` to its search, and to its table by type: `reactor = {}`, `["ammo-turret"] = { turret_ammo = { "turret_ammo" } }`, `car = { car_ammo = { "car_ammo" }, trunk = { "car_trunk" } }`. The slots gain `turret_ammo`, `car_ammo` and `trunk`, each `places(names.<the same>)`. `fuel` and `burnt` are `{}` for an `ammo-turret` (its ammo has the same inventory number as fuel).
 
@@ -146,3 +146,8 @@ pub fn temperature_text(word: &str, unit: &str, hundredths: u32) -> String
 
 **Acceptance (both):** in `client/`, `cargo fmt --check`, `cargo clippy --workspace --all-targets` without warnings, `cargo test --workspace`. No other behaviour changes: a chest's, furnace's or assembler's window is as before. Commit V1 and V2 separately. No Factorio runs.
 The writer of this brief adds the automatic cases and compares pictures afterwards.
+
+## Added after the first review (V3, V4)
+
+- A car is picked where the scene drew it (`Game::drawn_cars`, `pick::pick_with_cars`), its command carries the place from `mv`; a paste takes a moved source's present place; mining a car stops when the cursor leaves it.
+- The preview is zoomed out for big entities: `min(1, 0.8 * 400 / (w * 32), 0.8 * 152 / (h * 32))` by the selection box. Measured on the reactor (0.76); the rule for other sizes is taken from that one.
