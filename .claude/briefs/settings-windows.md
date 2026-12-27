@@ -56,8 +56,8 @@ Builds on `machine-windows.md` (same frame, slots, bars, clicks). New here: chec
 `set_splitter` sets only the fields it is given: whether the game itself couples filter and output priority when they are set by script is to be checked, else the client sends both.
 To check before the brief is written: the largest hand size, and whether the client has the item list with groups and order (the picker needs it; recipes' groups are not enough).
 
-## Proposed order
+## Order
 
-1. Reactor, heat exchanger, turret ammo and vehicles' fuel, ammo and trunk: rows and roles for the machine window, no new controls.
-2. Checkbox, switch, slider and the picker, with splitters and inserters.
+1. Reactor, heat exchanger, ammo turret, car and tank: `reactor-turret-car-windows.md`.
+2. Checkbox, switch, slider and the picker, with splitters and inserters (this brief). The splitter's window has one panel (`Layout`'s `alone`).
 3. Later: target priorities, a tank's logistics and equipment, storage tank, pump.
