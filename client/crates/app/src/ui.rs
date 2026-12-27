@@ -85,6 +85,20 @@ struct Layout {
     half: f32,
 }
 
+/// A layer of an entity's picture in a window. `height` is how high it is drawn, in tiles, when that isn't its picture's
+/// own height: an inserter's arm is stretched between its ends.
+#[derive(Clone, Debug)]
+pub struct PictureLayer {
+    pub layer: Layer,
+    pub height: Option<f32>,
+}
+
+impl From<Layer> for PictureLayer {
+    fn from(layer: Layer) -> Self {
+        Self { layer, height: None }
+    }
+}
+
 /// The interface's pictures and fonts, with the loader that reads them.
 pub struct Ui {
     install: Arc<Install>,
@@ -352,13 +366,14 @@ impl Ui {
     }
 
     /// An entity's picture: its `layers` (shadows left out), each drawn at its own size, `rect` pixels times its scale
-    /// and `s`, its middle at `middle` (window pixels) moved by its shift in 32 pixel steps. Used for a machine's
+    /// and `s` (as high as its `height` says, when it has one), its middle at `middle` (window pixels) moved by its shift in 32 pixel steps. Used for a machine's
     /// picture in a window, at interface scale `s`.
-    pub fn picture(&mut self, out: &mut Vec<UiQuad>, layers: &[Layer], middle: [f64; 2], s: f64) {
-        for layer in layers.iter().filter(|layer| layer.kind != LayerKind::Shadow) {
+    pub fn picture(&mut self, out: &mut Vec<UiQuad>, layers: &[PictureLayer], middle: [f64; 2], s: f64) {
+        for PictureLayer { layer, height } in layers.iter().filter(|l| l.layer.kind != LayerKind::Shadow) {
             let Some(region) = self.region(&layer.rect) else { continue };
             let w = f64::from(layer.rect.w) * f64::from(layer.scale) * s;
-            let h = f64::from(layer.rect.h) * f64::from(layer.scale) * s;
+            let h =
+                height.map_or(f64::from(layer.rect.h) * f64::from(layer.scale), |tiles| f64::from(tiles) * ICON) * s;
             let x = middle[0] + f64::from(layer.shift[0]) * ICON * s - w / 2.0;
             let y = middle[1] + f64::from(layer.shift[1]) * ICON * s - h / 2.0;
             out.push(quad([x, y, w, h], region, layer.tint));

@@ -760,7 +760,7 @@ impl Game {
     }
 
     /// An entity's picture layers for a window, once the graphics data is read (None until then, and without an install).
-    pub fn entity_picture(&mut self, name: &str) -> Option<std::sync::Arc<Vec<unleashed_assets::Layer>>> {
+    pub fn entity_picture(&mut self, name: &str) -> Option<Vec<crate::ui::PictureLayer>> {
         self.graphics.as_mut()?.entity_picture(name)
     }
 

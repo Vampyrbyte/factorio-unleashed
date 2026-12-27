@@ -22,6 +22,7 @@ use unleashed_render::{
 use crate::health_bar::{PIP, Pip};
 use crate::lighting::LitLamp;
 use crate::machines::MachineLook;
+use crate::ui::PictureLayer;
 
 enum Region {
     Requested,
@@ -188,30 +189,34 @@ fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
 
 /// The arm of an inserter's preview: the world's arm for a north-facing inserter whose empty hand rests at its pickup
 /// place. First its shadows, on the ground with a straight arm, then the base piece and the hand piece, with the
-/// world's points (`arm_points`, `segment`, `hand_piece`). A north arm has no turn, so its pictures are not turned, and
-/// each piece keeps its picture's own length (a preview layer can't be stretched). The shadows are made ordinary
-/// layers, so the preview draws them.
-fn preview_arm(arm: &InserterArm) -> Vec<Layer> {
+/// world's points and lengths (`arm_points`, `segment`, `hand_piece`). A north arm has no turn, so its pictures are not
+/// turned. The shadows are made ordinary layers, so the preview draws them.
+fn preview_arm(arm: &InserterArm) -> Vec<PictureLayer> {
     let base = (0.0, 0.0);
     let hand = (f64::from(arm.pickup[0]), f64::from(arm.pickup[1]));
     let reach = [arm.pickup, arm.drop].iter().map(|p| f64::from(p[0]).hypot(f64::from(p[1]))).fold(0.0, f64::max);
     let points = arm_points(base, ARM_BASE_HEIGHT, hand, ARM_HAND_HEIGHT, reach);
     let (vx, vy) = (hand.0 - base.0, hand.1 - base.1);
     let length = vx.hypot(vy).max(1e-6);
-    let at =
-        |l: &Layer, (x, y): (f64, f64)| Layer { shift: [x as f32, y as f32], kind: LayerKind::Normal, ..l.clone() };
+    let at = |l: &Layer, (x, y): (f64, f64), height: Option<f32>| PictureLayer {
+        layer: Layer { shift: [x as f32, y as f32], kind: LayerKind::Normal, ..l.clone() },
+        height,
+    };
     let mut out = Vec::new();
     if let Some(l) = &arm.hand_base_shadow {
-        out.push(at(l, segment(base, hand).0));
+        let (mid, len, _) = segment(base, hand);
+        out.push(at(l, mid, Some(len)));
     }
     // The empty hand's shadow keeps its own length: its tip is at the hand and the rest hangs back.
     if let Some(l) = &arm.hand_open_shadow {
         let back = l.size_tiles()[1] as f64 / 2.0 / length;
-        out.push(at(l, (hand.0 - vx * back, hand.1 - vy * back)));
+        out.push(at(l, (hand.0 - vx * back, hand.1 - vy * back), None));
     }
-    out.push(at(&arm.hand_base, segment(points.base, points.elbow).0));
+    let (mid, len, _) = segment(points.base, points.elbow);
+    out.push(at(&arm.hand_base, mid, Some(len)));
     let hand_len = arm.hand_open.size_tiles()[1] as f64;
-    out.push(at(&arm.hand_open, hand_piece(points.elbow, points.base, points.hand, hand_len).0));
+    let (mid, len, _) = hand_piece(points.elbow, points.base, points.hand, hand_len);
+    out.push(at(&arm.hand_open, mid, Some(len)));
     out
 }
 
@@ -600,24 +605,22 @@ impl Graphics {
     /// graphics, or they are not read yet. A car's is its running pose: the default pose leaves out its turret. An
     /// inserter's picture has its arm (see `preview_arm`) after its platform; a splitter's has its belts under it (see
     /// `preview_splitter_belts`).
-    pub fn entity_picture(&mut self, name: &str) -> Option<Arc<Vec<Layer>>> {
+    pub fn entity_picture(&mut self, name: &str) -> Option<Vec<PictureLayer>> {
         let db = self.db.as_ref()?;
-        let car = db.entities.get(name)?.mover.as_ref().is_some_and(|m| m.kind == MoverKind::Car);
-        let selector = if car { Selector { pose: pose::RUNNING, ..Default::default() } } else { Selector::default() };
-        let layers = Self::resolve_layers(db, &mut self.resolved, name, selector)?;
         let g = db.entities.get(name)?;
+        let car = g.mover.as_ref().is_some_and(|m| m.kind == MoverKind::Car);
+        let pose = if car { pose::RUNNING } else { Selector::default().pose };
+        let selector = Selector { pose, dir16: platform_dir16(0, g.inserter.is_some()), ..Default::default() };
+        let layers = Self::resolve_layers(db, &mut self.resolved, name, selector)?;
+        let own = layers.iter().cloned().map(PictureLayer::from);
         if let Some(arm) = &g.inserter {
-            let mut out = layers.to_vec();
-            out.extend(preview_arm(arm));
-            return Some(Arc::new(out));
+            return Some(own.chain(preview_arm(arm)).collect());
         }
         match (&g.structure_anim, &g.belt_under) {
             (Some(_), Some(under)) => {
-                let mut out = preview_splitter_belts(under);
-                out.extend(layers.iter().cloned());
-                Some(Arc::new(out))
+                Some(preview_splitter_belts(under).into_iter().map(PictureLayer::from).chain(own).collect())
             }
-            _ => Some(layers),
+            _ => Some(own.collect()),
         }
     }
 
@@ -3289,15 +3292,20 @@ mod tests {
         };
         let out = preview_arm(&arm);
         assert_eq!(out.len(), 4, "two shadows, then the base piece and the hand piece");
-        assert!(out.iter().all(|l| l.kind == LayerKind::Normal), "the shadows are drawn by the preview too");
+        assert!(out.iter().all(|l| l.layer.kind == LayerKind::Normal), "the shadows are drawn by the preview too");
         // The shadows lie on the ground, from the base (0, 0) to the hand (0, -1): their middles at -0.5.
-        assert_eq!(out[0].shift, [0.0, -0.5]);
-        assert_eq!(out[1].shift, [0.0, -0.5], "the empty hand's shadow ends at the hand");
+        assert_eq!(out[0].layer.shift, [0.0, -0.5]);
+        assert_eq!(out[0].height, Some(1.0), "the straight arm's shadow is as long as the way to the hand");
+        assert_eq!(out[1].layer.shift, [0.0, -0.5], "the empty hand's shadow ends at the hand");
         // The pieces rise from the base to the elbow and to the hand, straight up: no turn, so no sideways shift.
-        for piece in &out[2..] {
+        for PictureLayer { layer: piece, .. } in &out[2..] {
             assert!(piece.shift[0].abs() < 1e-6, "a north arm stands straight");
             assert!(piece.shift[1] < 0.05 && piece.shift[1] > -1.0, "between the base and the hand: {:?}", piece.shift);
         }
+        // The hand piece ends at the hand, whatever its picture's length.
+        let hand = &out[3];
+        let tip = hand.layer.shift[1] - hand.height.unwrap() / 2.0;
+        assert!((tip + 1.0).abs() < 1e-6, "the hand's tip is at the pickup place: {tip}");
         let bare = InserterArm { hand_base_shadow: None, hand_open_shadow: None, ..arm };
         assert_eq!(preview_arm(&bare).len(), 2, "no shadows, no shadow layers");
     }

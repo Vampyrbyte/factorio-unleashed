@@ -6,8 +6,8 @@
 
 use std::time::{Duration, Instant};
 
+use unleashed_assets::Words;
 use unleashed_assets::gui::{BarStyle, GuiDb, Look};
-use unleashed_assets::{Layer, Words};
 use unleashed_protocol::{GuiState, Role};
 use unleashed_render::{Renderer, UiQuad};
 use unleashed_world::Parts;
@@ -20,7 +20,7 @@ use crate::inventory::{
 use crate::inventory::{inside, shown};
 use crate::machine::{self, BarKind, Class, Machine, Tone};
 use crate::settings::{self, Part};
-use crate::ui::{ICON, Ui, WHITE, count_text};
+use crate::ui::{ICON, PictureLayer, Ui, WHITE, count_text};
 
 // The window's measures at interface scale 1 (px), as the game has them.
 
@@ -594,7 +594,7 @@ pub struct View<'a> {
     /// its picture's layers once they are read.
     pub name: &'a str,
     pub size: [f64; 2],
-    pub picture: Option<&'a [Layer]>,
+    pub picture: Option<&'a [PictureLayer]>,
     /// The words the title and the status are shown in.
     pub words: &'a Words,
     pub aim: Aim,

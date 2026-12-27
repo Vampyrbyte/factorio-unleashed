@@ -1647,7 +1647,7 @@ impl App {
                         .entity_protos
                         .get(&s.proto)
                         .map_or([1.0, 1.0], |p| chest::selection_size(p.selection)),
-                    picture: picture.as_deref().map(Vec::as_slice),
+                    picture: picture.as_deref(),
                     words: game.words().unwrap_or(&no_words),
                     aim: chest_aim,
                     picking: picker_slot.and(self.picker.as_ref()).map(|p| p.slot),
