@@ -1563,7 +1563,10 @@ impl App {
                     mine_with_hand(game, &mut self.controls);
                 }
                 let target = game.hovered.map(|h| h.target);
-                for c in self.controls.due(now, target, (at - me).into(), at.into(), held_over_ui) {
+                // A car is mined only while the cursor is on it (see `Controls::due`): told by its prototype's type.
+                let car =
+                    target.is_some_and(|t| game.world.entity_protos.get(&t.proto).is_some_and(|p| p.kind == "car"));
+                for c in self.controls.due(now, target, (at - me).into(), at.into(), held_over_ui, car) {
                     game.send(c);
                 }
             } else {

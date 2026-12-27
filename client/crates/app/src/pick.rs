@@ -1,11 +1,21 @@
 //! The entity under a point of the map: what a click or the cursor picks.
 //!
-//! The static entities are picked, and the cars (the only movers that are picked). Of those under the point, a building
-//! beats a resource or a floor's ghost, then the smaller selection box wins, then the lower unit number.
+//! The static entities are picked, and the cars (the only movers that are picked), where the scene draws them. Of those
+//! under the point, a building beats a resource or a floor's ghost, then the smaller selection box wins, then the lower
+//! unit number.
 
 use unleashed_assets::CollisionDb;
 use unleashed_protocol::{FIXED_ONE, Target};
 use unleashed_world::{CHUNK_SIZE, World};
+
+/// A car as the scene drew it: its unit, its drawn position in tiles and its drawn orientation (thousandths of a turn
+/// clockwise from north). Its prototype and place in `World::movers` are looked up by the unit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawnCar {
+    pub unit: u64,
+    pub pos: [f64; 2],
+    pub orientation: u32,
+}
 
 /// The entity a point picks, and where its selection box lies.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -15,13 +25,19 @@ pub struct Picked {
     pub sel: [f64; 4],
 }
 
-/// The entity under `p` (tiles), if any: a static entity, or a car (its box turned as it stands, see
-/// [`car_box`]).
+/// The static entity under `p` (tiles), if any: the chunks' entities only, as `highlight` looks at them. See
+/// [`pick_with_cars`] for the cars too.
+pub fn pick(world: &World, p: [f64; 2]) -> Option<Picked> {
+    pick_with_cars(world, p, &[])
+}
+
+/// The entity under `p` (tiles), if any: a static entity, or one of the `cars` as they are drawn (its box turned as it
+/// stands, see [`car_box`]). A car is picked only while it is in `World::movers`, and its target has its place there.
 ///
 /// Only the chunk holding `p` and its eight neighbours are looked at. Among the entities whose
 /// selection box holds `p`, one that isn't a resource or a tile ghost beats one that is, then the smaller box wins,
 /// then the lower unit number.
-pub fn pick(world: &World, p: [f64; 2]) -> Option<Picked> {
+pub fn pick_with_cars(world: &World, p: [f64; 2], cars: &[DrawnCar]) -> Option<Picked> {
     let size = CHUNK_SIZE as f64;
     let (cx, cy) = ((p[0] / size).floor() as i32, (p[1] / size).floor() as i32);
     // Ranks a candidate by (lies on the ground, area, unit): the smallest key wins.
@@ -59,21 +75,17 @@ pub fn pick(world: &World, p: [f64; 2]) -> Option<Picked> {
         }
     }
     // A car is a building-like box: it ranks by its area, as the others do, and is never on the ground.
-    for (&unit, mover) in &world.movers {
-        let Some(proto) = world.entity_protos.get(&mover.proto) else { continue };
-        if proto.kind != "car" {
-            continue;
-        }
-        let (ox, oy) = (mover.x as f64 / FIXED_ONE, mover.y as f64 / FIXED_ONE);
-        let orientation = mover.orientation.unwrap_or(0);
+    for car in cars {
+        let Some(mover) = world.movers.get(&car.unit) else { continue };
+        let Some(proto) = world.entity_protos.get(&mover.proto).filter(|p| p.kind == "car") else { continue };
         let selection = proto.selection.map(f64::from);
-        if !in_turned_box(selection, [ox, oy], orientation, p) {
+        if !in_turned_box(selection, car.pos, car.orientation, p) {
             continue;
         }
-        let sel = car_box(selection, [ox, oy], orientation);
+        let sel = car_box(selection, car.pos, car.orientation);
         let area = (sel[2] - sel[0]) * (sel[3] - sel[1]);
-        let key = (false, area, unit);
-        let target = Target { unit, proto: mover.proto, x: mover.x, y: mover.y };
+        let key = (false, area, car.unit);
+        let target = Target { unit: car.unit, proto: mover.proto, x: mover.x, y: mover.y };
         let better = match &best {
             None => true,
             Some((k, _)) => rank(key, *k).is_lt(),
@@ -245,22 +257,28 @@ mod tests {
         assert_eq!(pick(&w, [3.5, 3.5]).unwrap().target.unit, 2);
     }
 
-    /// Puts a mover of prototype `proto` at (x, y) tiles, facing `orientation` (None: north).
+    /// Puts a mover of prototype `proto` at (x, y) tiles in `World::movers`, facing `orientation` (None: north).
     fn place_mover(w: &mut World, proto: u32, x: f64, y: f64, unit: u64, orientation: Option<u32>) {
         let m = Mover { proto, x: (x * 256.0).round() as i64, y: (y * 256.0).round() as i64, orientation };
         w.movers.insert(unit, m);
     }
 
+    /// A car drawn at (x, y) tiles facing `orientation` (thousandths of a turn).
+    fn drawn(unit: u64, x: f64, y: f64, orientation: u32) -> DrawnCar {
+        DrawnCar { unit, pos: [x, y], orientation }
+    }
+
     #[test]
     fn a_car_is_picked_by_its_box_as_it_faces() {
         let mut w = world();
-        place_mover(&mut w, 15, 10.0, 10.0, 1, Some(0));
-        assert_eq!(pick(&w, [10.6, 10.9]).unwrap().target.unit, 1);
-        assert!(pick(&w, [10.9, 10.6]).is_none(), "the box is narrow across the car when it faces north");
+        place_mover(&mut w, 15, 10.0, 10.0, 1, None);
+        let north = [drawn(1, 10.0, 10.0, 0)];
+        assert_eq!(pick_with_cars(&w, [10.6, 10.9], &north).unwrap().target.unit, 1);
+        assert!(pick_with_cars(&w, [10.9, 10.6], &north).is_none(), "narrow across the car when it faces north");
         // Facing east (a quarter turn clockwise), the box is wide across: the other way round.
-        place_mover(&mut w, 15, 10.0, 10.0, 1, Some(250));
-        assert!(pick(&w, [10.6, 10.9]).is_none());
-        let got = pick(&w, [10.9, 10.6]).unwrap();
+        let east = [drawn(1, 10.0, 10.0, 250)];
+        assert!(pick_with_cars(&w, [10.6, 10.9], &east).is_none());
+        let got = pick_with_cars(&w, [10.9, 10.6], &east).unwrap();
         assert_eq!(got.target, Target { unit: 1, proto: 15, x: 2560, y: 2560 });
         for (a, b) in got.sel.iter().zip([9.0, 9.3, 11.0, 10.7]) {
             assert!((a - b).abs() < 0.001, "the box turned to the east: {:?}", got.sel);
@@ -268,13 +286,30 @@ mod tests {
     }
 
     #[test]
-    fn a_character_is_never_picked_and_a_smaller_building_under_a_car_wins() {
+    fn a_car_is_picked_where_it_is_drawn_and_its_target_has_its_place_in_movers() {
+        let mut w = world();
+        // The `mv` place is (10, 10); the scene draws the car at (12, 12).
+        place_mover(&mut w, 15, 10.0, 10.0, 1, Some(0));
+        let drawn_at = [drawn(1, 12.0, 12.0, 0)];
+        let got = pick_with_cars(&w, [12.0, 12.0], &drawn_at).unwrap();
+        assert_eq!(got.target, Target { unit: 1, proto: 15, x: 2560, y: 2560 }, "the target keeps the mv place");
+        for (a, b) in got.sel.iter().zip([11.3, 11.0, 12.7, 13.0]) {
+            assert!((a - b).abs() < 0.001, "the box follows the drawn place: {:?}", got.sel);
+        }
+        assert!(pick_with_cars(&w, [10.0, 10.0], &drawn_at).is_none(), "not where only the mv place is");
+        assert!(pick(&w, [12.0, 12.0]).is_none(), "the chunks' pick never has a car");
+    }
+
+    #[test]
+    fn a_car_not_in_movers_or_a_character_is_never_picked() {
         let mut w = world();
         place_mover(&mut w, 16, 10.0, 10.0, 1, None);
-        assert!(pick(&w, [10.0, 10.0]).is_none(), "a character is not picked");
+        assert!(pick_with_cars(&w, [10.0, 10.0], &[drawn(1, 10.0, 10.0, 0)]).is_none(), "a character is not picked");
+        assert!(pick_with_cars(&w, [10.0, 10.0], &[drawn(9, 10.0, 10.0, 0)]).is_none(), "no mover of unit 9");
         place_mover(&mut w, 15, 10.0, 10.0, 2, None);
         place(&mut w, 10, 10.0, 10.0, 3);
-        assert_eq!(pick(&w, [10.3, 10.3]).unwrap().target.unit, 3, "the chest's box is smaller");
+        let cars = [drawn(2, 10.0, 10.0, 0)];
+        assert_eq!(pick_with_cars(&w, [10.3, 10.3], &cars).unwrap().target.unit, 3, "the chest's box is smaller");
     }
 
     #[test]

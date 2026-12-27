@@ -23,7 +23,7 @@ use unleashed_world::{CHUNK_SIZE, Chunk, Entity, EntityProto, PlayerState, World
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
-use crate::control::FastDrag;
+use crate::control::{FastDrag, same_entity};
 use crate::effects::{DrawnExplosion, DrawnProjectile, Effects, PROJECTILE_LAG};
 use crate::floor_brush::{self, FloorVerdict};
 use crate::graphics::{
@@ -40,7 +40,7 @@ use crate::lighting::{self, LitLamp};
 use crate::machines::{MachineLook, gate_frame};
 use crate::movers::{Aim, GunPose, MoverLook, aim_orientation, gun_pose, mover_look};
 use crate::particles::{DrawnParticle, Particles, SpawnAt, foot_event, footprint_spawn, particle_seed, turned};
-use crate::pick::{self, Picked};
+use crate::pick::{self, DrawnCar, Picked};
 use crate::place_spots;
 use crate::placement::{self, Builder, Preview, Verdict};
 use crate::smoke::{DrawnPuff, Emitter, Smoke};
@@ -216,6 +216,8 @@ pub struct Game {
     hand_given_away: bool,
     /// The entity whose settings were copied (see `copy_settings`), for a paste to take them from.
     copied: Option<Target>,
+    /// The cars as the last `scene` drew them, for picking them where they are seen (see `pick::pick_with_cars`).
+    drawn_cars: Vec<DrawnCar>,
     /// The underground belt entrance last built from the hand: (entity name, tile, dir 0..3). A held
     /// underground pairs only with it (the game ignores entrances already on the map). Cleared when an
     /// exit is built.
@@ -332,6 +334,7 @@ impl Game {
             hand_left: None,
             hand_given_away: false,
             copied: None,
+            drawn_cars: Vec::new(),
             last_entrance: None,
             undo_order: UndoOrder::default(),
             preview: None,
@@ -495,8 +498,9 @@ impl Game {
                             self.tracks.clear();
                             self.predicted.clear();
                             self.walk.clear();
-                            // The copied entity belongs to the old session or surface.
+                            // The copied entity belongs to the old session or surface, and so do the cars drawn.
                             self.copied = None;
+                            self.drawn_cars.clear();
                             // Smoke and wind belong to the old surface.
                             self.smoke.clear();
                             // So do the particles, explosions and projectiles, and the shots and flying not yet drawn.
@@ -817,9 +821,9 @@ impl Game {
         self.conn.send(c);
     }
 
-    /// The static entity under `p` (tiles).
+    /// The entity under `p` (tiles): a static entity, or a car as the last scene drew it.
     pub fn pick(&self, p: [f64; 2]) -> Option<Picked> {
-        pick::pick(&self.world, p)
+        pick::pick_with_cars(&self.world, p, &self.drawn_cars)
     }
 
     /// The preview for the cursor at `at` (tiles): None without an item that builds something, without
@@ -1250,8 +1254,8 @@ impl Game {
     /// The `paste_settings` command that pastes the copied entity's settings onto `target`. None without a
     /// copied entity, or when `target` is that entity itself.
     pub fn paste_command(&self, target: Target) -> Option<Command> {
-        let source = self.copied?;
-        (source != target).then_some(Command::PasteSettings { source, target })
+        let source = paste_source(&self.world, self.copied?, target)?;
+        Some(Command::PasteSettings { source, target })
     }
 
     /// The `fast` command for `drag` at `target`. A drag that began with an item puts the hand's stack in
@@ -1602,6 +1606,16 @@ impl Game {
                 let look =
                     look_of(self.graphics.as_ref(), &self.world.entity_protos, m.proto, &pose, mt, None, None, None);
                 (m.proto, *u, pose, look.map(|l| MoverLook { unit: *u, ..l }))
+            })
+            .collect();
+        // The cars as they are drawn, for picking them (see `pick`).
+        self.drawn_cars = mover_poses
+            .iter()
+            .filter(|(proto, ..)| self.world.entity_protos.get(proto).is_some_and(|p| p.kind == "car"))
+            .map(|(_, unit, pose, _)| DrawnCar {
+                unit: *unit,
+                pos: pose.pos,
+                orientation: (pose.orientation.rem_euclid(1.0) * 1000.0).round() as u32 % 1000,
             })
             .collect();
         // The controlled character's look, from its predicted pose. Its prototype is the one it's drawn with.
@@ -2870,6 +2884,18 @@ fn ghost_belt_in(
         }
         let at = [(e.x as f64 / FIXED_ONE).floor() as i64, (e.y as f64 / FIXED_ONE).floor() as i64];
         (at == tile).then(|| dir4(e.dir))
+    })
+}
+
+/// The entity a paste takes its settings from: `source`, with the place it has in `world.movers` when it is a mover (a car
+/// moves). None when `source` is `target` itself (the same entity, see `same_entity`).
+pub fn paste_source(world: &World, source: Target, target: Target) -> Option<Target> {
+    if same_entity(&source, &target) {
+        return None;
+    }
+    Some(match world.movers.get(&source.unit) {
+        Some(mover) => Target { x: mover.x, y: mover.y, ..source },
+        None => source,
     })
 }
 
@@ -4232,6 +4258,19 @@ mod tests {
             "facing north, whatever its turn"
         );
         assert!(!is_building(&w, &target(41, 6, 10.0, 10.0)), "a character is not built");
+    }
+
+    #[test]
+    fn a_paste_from_a_moved_car_takes_its_place_and_is_not_onto_itself() {
+        let mut w = chest_world();
+        w.entity_protos.insert(5, proto("car", "car"));
+        w.movers.insert(40, unleashed_world::Mover { proto: 5, x: 3000, y: 2000, orientation: None });
+        let copied = target(40, 5, 10.0, 10.0);
+        let got = paste_source(&w, copied, target(7, 3, 12.0, 12.0)).expect("another entity");
+        assert_eq!((got.unit, got.x, got.y), (40, 3000, 2000), "the car's current place, not where it was copied");
+        assert_eq!(paste_source(&w, copied, target(40, 5, 12.0, 12.0)), None, "the car itself, moved or not");
+        let chest = target(7, 3, 12.0, 12.0);
+        assert_eq!(paste_source(&w, chest, target(8, 9, 20.0, 12.0)), Some(chest), "a building keeps its place");
     }
 
     #[test]
