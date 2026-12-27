@@ -3,8 +3,8 @@
 Goal: a left click on an inserter or a splitter opens a window like the game's; its filters, priorities and hand size are set with the mouse.
 By prototype type: `inserter`; `splitter` and `lane-splitter`.
 Not here (later): spoil priority, circuit and search buttons, the picker's search, typing in the number box, target priorities, a priority arrow or filter icon in the preview, clicks on the inserter's hand slot.
-Client and capture tools only. The bridge sends all of this already; its own branch makes it answer a setting at once (needs no client change).
-Builds on `machine-windows.md` and `reactor-turret-car-windows.md` (rows, cells, `Layout`'s `alone`). Two tasks, one after the other on one branch, one commit each: S1 (windows and settings), S2 (picker).
+Client and capture tools only. The bridge sends all of this already, and answers a setting with a `gui` on the next tick.
+Builds on `machine-windows.md` and `reactor-turret-car-windows.md` (rows, cells, `Layout`'s `alone`). Two tasks, one after the other on one branch: S1 (windows and settings) in three commits (S1a: steps 1 and 2; S1b: steps 3 to 9; S1c: steps 10 and 11, each with its tests), then S2 (picker) in one.
 
 ## Measured in the game (1856x1016, interface scale 1)
 
@@ -35,7 +35,7 @@ A divider stands between each two rows. `w` is the left word's width in the swit
 - Switch: style `switch`: `default_background`, over it the knob 14 by 14, 1 below the switch's top, at x 2 (left), 9 (middle), 16 (right). Hovered: `hover_background` and the knob's hovered set. The chosen side's word is in `active_label`'s font and colour, the other in `inactive_label`'s; with the knob in the middle both are inactive. While "Use filters" is off, both words keep their fonts and are white at half opacity.
 - Filter slots: `slot_button`'s looks over the frame style `slot_button_deep_frame`'s look (its rectangle is that of all the slots); normal, hovered, and `selected` while the picker is open for it. While filters are off: `yellow_slot_button`'s `disabled` look, no hover, and a set filter's icon at half opacity.
   The splitter's filter slot is the same without the frame, never off.
-- Slider: style `notched_slider`. With the size `v` (1 to `max`) the knob's middle is `c = 170 + 148 * (v - 1) / (max - 1)` (170 when `max` is 1). A notch for each whole size, 2 by 8, its middle at that size's `c`, at T+4. The bar: `full_bar` from 164 to `c`, `empty_bar` from `c` to 324. The knob `[c - 6, T+7, 12, 17]` last. While the override is off: `v` is `max` and the `_disabled` bars and knob are used.
+- Slider: style `notched_slider`. With the size `v` (1 to `max`) the knob's middle is `c = 170 + 148 * (v - 1) / (max - 1)` (170 when `max` is 1). A notch for each whole size, 2 by 8, its middle at that size's `c`, at T+4. The bar: `full_bar` from 164 to `c`, `empty_bar` from `c` to 324 (its caps 4 wide at either end, the middle between them; nothing when it is under 8 wide). The knob `[c - 6, T+7, 12, 17]` last. While the override is off: `v` is `max` and the `_disabled` bars and knob are used.
 - Number box: field style `slider_value_textfield`: `default` look with black text; while off its disabled look, and the text in grey 0.5 at half opacity.
 
 **Clicks.** Plain means without Shift, Ctrl or Alt. What isn't listed does nothing.
@@ -105,7 +105,9 @@ pub struct SwitchStyle {
     pub active_font: String, pub active_colour: [f32; 4], pub inactive_font: String, pub inactive_colour: [f32; 4],
 }
 pub struct SliderStyle {
-    pub full: Look, pub full_disabled: Look, pub empty: Look, pub empty_disabled: Look, pub notch: Look,
+    pub full: Look, pub full_disabled: Look,
+    /// The empty bar's left cap, middle and right cap (the middle has the bar's shadow).
+    pub empty: [Look; 3], pub empty_disabled: [Look; 3], pub notch: Look,
     pub knob: Look, pub knob_hovered: Look, pub knob_disabled: Look,
 }
 // FieldStyle: + pub disabled: Look (`disabled_background`)
@@ -162,6 +164,7 @@ pub fn new(gui, kind, elapsed, research, research_packs, heat, widths: &Widths) 
 **Steps**
 1. **Protocol.** Decode `ins` and `spl` as above. `filters` is cut or filled with "" to `n`; `max` missing or 0 is 1; an unknown side is `None`. `command_json`: `set_inserter` and `set_splitter` with only the fields that are `Some` (booleans as `use` 0/1 and `m` `whitelist`/`blacklist`). Add both to the match near `Command::SetRecipe` that sends them.
 2. **Styles.** With the existing `merged` and `look`. `checkmark` is a `{position, size}`, which `look` reads as a base. The slider's knob is `button`'s sets, the switch's too; a missing style gives `None`.
+   The empty bars' `base` is `{left, center, right}`, each `{position, size}`, which `look` would read as its centre alone: read each of the three with `look` as a base of its own, and give the middle one the bar's `shadow`.
 3. **`settings.rs`.** `Widths::measure` uses `ui.text_width(font, font.size, text)` with the checkbox's font for the checkbox texts, `active_font` for the four switch words, `default` for "Filter"; 0 without a style or font. Words: `gui-inserter` `use-filters`, `override-stack-size`, `whitelist`, `blacklist`; `gui-splitter` `input-priority`, `output-priority`, `left`, `right`; `gui-inserter` `filter`.
    Rectangles of `parts()`: a checkbox's is `[12, middle - 10, 22 + text width, 20]`; a word's is its width by 20 on its middle; the inserter's switch is one part (`Mode`), a splitter's is three (`Switch`, 11, 10 and 11 wide); the slider's is `[164, T+4, 160, 20]`.
    `size_at`: `round((x - 170) / 148 * (max - 1)) + 1`, kept within 1 to `max`.
@@ -170,11 +173,13 @@ pub fn new(gui, kind, elapsed, research, research_packs, heat, widths: &Widths) 
    `accepts` needs no change.
 5. **`main.rs`.** `App` keeps `setting_widths: settings::Widths`, measured in the frame before `machine_rows` while the open screen has `inserter` or `splitter`; `machine_rows` takes it (all its callers).
 6. **`chest.rs`.** `Geometry::new` fills `settings`; `Geometry::hit` gives `Hit::Setting(part)` where the layout's hit is `Window` and a part's rectangle has the point. Draw the rows in `draw_machine` through a new `draw_settings` in `settings.rs`, which takes the layout, the hovered part and the slot the picker is open for (`None` in S1, a field `picking: Option<u32>` of `View` and `Key`). `right_at`, `right_point`, `ui.look`, `ui.slot_look`, `inventory::label`, `inventory::centred`, `ui.item_in_slot` as the other rows use them. The hovered glow is drawn last.
+   A filter's icon: `ui.icon` with `gui.icons[name]` at the slot's top left plus `ui::SLOT_INSET` (times the scale), opacity 1, or 0.5 while the filters are off; no count.
+   The hand cell: `inventory::character_look(gui, false, false, false)`, never hovered and no part; with an item `ui.item_in_slot` with its count, else `gui.sprites["empty_inserter_hand_slot"]` through `inventory::fit` and `centred` at `chest.rs`'s `EMPTY_ALPHA` (make it `pub(crate)`).
 7. **Input.** In `chest_input`: `Hit::Setting(part)` calls `press` with the held item (`game.hand.item`) and acts. `Slide`: `App` gets `sliding: Option<u32>` (the size sent last). The press sends the size at the pointer; while `sliding` is some, each frame sends the size at the pointer when it differs from the last sent. It ends when the left button is let go, the window loses the focus, or no window with a slider that is on is open. With modifiers other than the listed ones nothing is sent. `Pick(n)` does nothing yet in S1.
    Each command logs one line: `window: inserter set`, `window: splitter set`, with the changed fields.
 8. **Tooltip.** Over a filter slot with an item (hand empty): that item's box, as a chest slot's. Nothing for the other parts.
 9. **Preview.** `entity_picture` stays as it is.
-10. **Script steps** (`input_script.rs`): `{"setting": NAME}` puts the mouse on the middle of a part: `use_filters`, `filter_mode`, `whitelist`, `blacklist`, `hand_size`, `input_priority`, `output_priority`, `input_left`, `input_middle`, `input_right`, `output_left`, `output_middle`, `output_right`; `{"setting": ["filter", N]}` a filter slot; `{"setting": ["size", N]}` the slider's place for size N (its knob's middle, at the bar's middle). An unknown name or a number below 1 is refused when the script is read; a part the window hasn't got logs an error like `script_machine`'s. `Step::Setting(SettingSpot)` with `enum SettingSpot { Part(Part), Size(u32) }`. Mention it in the module's comment.
+10. **Script steps** (`input_script.rs`): `{"setting": NAME}` puts the mouse on the middle of a part: `use_filters`, `filter_mode`, `whitelist`, `blacklist`, `hand_size`, `input_priority`, `output_priority`, `input_left`, `input_middle`, `input_right`, `output_left`, `output_middle`, `output_right`; `{"setting": ["filter", N]}` a filter slot; `{"setting": ["size", N]}` the slider's place for size N (its knob's middle, at the bar's middle). An unknown name or a number below 1 is refused when the script is read; a part the window hasn't got logs an error like `script_machine`'s. `Step::Setting(SettingSpot)` with `enum SettingSpot { Part(Part), Size(u32) }`; its text is `setting use_filters`, `setting filter 2`, `setting size 3`. Mention it in the module's comment.
 11. **Checks' state.** `machine_state` in `control.lua` also finds `inserter` and `splitter` (both with an empty table of names) and returns a third value, sent as `machine_settings`: for an inserter `{filters = {["1"] = NAME, ...} (set ones only), use = bool, mode = STRING, size = NUMBER}`, for a splitter `{input = STRING, output = STRING, filter = NAME or ""}`, else nil. `get_filter` and `splitter_filter` may give a string or a table whose `name` is a string or a prototype: take the name. `auto.py`: `expect.machine_settings` is a table; each field named in it must equal the reply's (an empty `{}` or `[]` count as equal); `state_request` asks for the machine when it is there; add a self-test beside `gear_in`'s, and describe the field where `machine_slots` is described.
 
 **Tests** (unit tests beside the code)
@@ -210,6 +215,15 @@ pub struct Open { pub unit: u64, pub slot: u32, pub panel: Panel }
 impl Open { pub fn new(unit: u64, slot: u32, item: Option<&str>, items: &Items) -> Self; }
 /// The picker's window, over `slot` (window pixels), inside a window of `size` pixels.
 pub fn window(slot: [f64; 4], size: (u32, u32), scale: f64, tab_rows: usize) -> [f64; 4];
+pub struct View<'a> {
+    pub size: (u32, u32), pub scale: f64,
+    /// The slot it was opened for, in window pixels.
+    pub slot: [f64; 4],
+    pub items: &'a Items, pub panel: &'a Panel,
+    /// The slot's item, if it has one.
+    pub chosen: Option<&'a str>,
+    pub cursor: Option<(f64, f64)>, pub title: &'a str,
+}
 #[derive(Default)] pub struct Window { .. }     // update(ui, renderer, gui, view: Option<&View>) -> bool, quads(), as chooser::Window
 ```
 
@@ -220,7 +234,8 @@ pub fn window(slot: [f64; 4], size: (u32, u32), scale: f64, tab_rows: usize) -> 
 4. **`draw_crafting`** gets two more parameters: the icons to use (`&HashMap<String, Vec<Layer>>`; the present callers pass `&gui.recipe_icons`, the picker `&gui.icons`) and `chosen: Option<&str>` (that cell is drawn with the hovered look; the present callers pass `None`).
 5. **`window`.** `x = slot.x`, `y = slot.y - h`; then `x` at most `size.0 - w`, both at least 0. The size is the chooser's with its tab rows.
 6. **`Open::new`.** With an item: its group's tab, scrolled just far enough that its row is in view; without: the first tab, at the top.
-7. **`main.rs`.** `App.picker: Option<picker::Open>`. `Action::Pick(n)` opens it. It is dropped when the open unit is another one or none, or its slot can't be set any more (`set_filter` gives `None`), or the window closes. `chest::View::picking` is its slot.
+7. **`main.rs`.** `App.picker: Option<picker::Open>`. `Action::Pick(n)` opens it. It is dropped when the open unit is another one or none, or its slot can't be set any more (`set_filter` gives `None`), or the window closes. `chest::View::picking` is its slot. The title is `words.ui("gui", "set-filter")`. `items.update(game.gui_db())` runs each frame before it can be opened.
+   While it is open `chest::View::cursor` is `None`, so nothing under or beside it lights up.
    Input while it is open, before everything else of the chest window, for a press: Escape or the open-character control closes the picker only. The wheel over it scrolls, elsewhere it does nothing; both are taken. A mouse press outside it closes it and is taken, also over the quickbar. Inside: its close button (plain left) closes it; a tab (plain left) opens; an item (plain left) sends `set_filter` and closes it. Releases go through `chest_held` as the chooser's do.
    Its quads come right after the chooser's.
 8. **Tooltip.** While it is open only its cells (`Subject::Item`) and tabs (`Subject::Group`) have boxes, placed as the chooser's.
