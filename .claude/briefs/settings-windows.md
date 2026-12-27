@@ -33,7 +33,7 @@ A divider stands between each two rows. `w` is the left word's width in the swit
 **Looks**
 - Checkbox: style `checkbox`: `default_graphical_set`; hovered `hovered_graphical_set`; on `selected_graphical_set`, on and hovered `selected_hovered_graphical_set`, with `checkmark` over it when on. The text is white in the style's font.
 - Switch: style `switch`: `default_background`, over it the knob 14 by 14, 1 below the switch's top, at x 2 (left), 9 (middle), 16 (right). Hovered: `hover_background` and the knob's hovered set. The chosen side's word is in `active_label`'s font and colour, the other in `inactive_label`'s; with the knob in the middle both are inactive. While "Use filters" is off, both words keep their fonts and are white at half opacity.
-- Filter slots: `slot_button`'s looks over the frame style `slot_button_deep_frame`'s look (its rectangle is that of all the slots); normal, hovered, and `selected` while the picker is open for it. While filters are off: `yellow_slot_button`'s `disabled` look, no hover, and a set filter's icon at half opacity.
+- Filter slots: `slot_button`'s looks over the frame style `slot_button_deep_frame`'s look (its rectangle is that of all the slots); normal, hovered, and `selected` while the picker is open for it. While filters are off: `slot_button`'s own `disabled` look (it comes from its parent `button`), no hover, and a set filter's icon at half opacity.
   The splitter's filter slot is the same without the frame, never off.
 - Slider: style `notched_slider`. With the size `v` (1 to `max`) the knob's middle is `c = 170 + 148 * (v - 1) / (max - 1)` (170 when `max` is 1). A notch for each whole size, 2 by 8, its middle at that size's `c`, at T+4. The bar: `full_bar` from 164 to `c`, `empty_bar` from `c` to 324 (its caps 4 wide at either end, the middle between them; nothing when it is under 8 wide). The knob `[c - 6, T+7, 12, 17]` last. While the override is off: `v` is `max` and the `_disabled` bars and knob are used.
 - Number box: field style `slider_value_textfield`: `default` look with black text; while off its disabled look, and the text in grey 0.5 at half opacity.
@@ -58,7 +58,7 @@ A divider stands between each two rows. `w` is the left word's width in the swit
 Two couplings of the splitter, always sent in one command: a filter set while the output priority is `none` also sends `o: "left"`; the output priority set to `none` also sends `f: ""`. (Clearing the filter leaves the priority.)
 
 **The picker.** A window of the recipe chooser's size and parts (448 by 548, one tab row), titled "Set the filter".
-- Its bottom left corner is at the clicked slot's top left, then it is moved into the window (never above or left of 0, nor past the right edge).
+- Its bottom left corner is at the clicked slot's top left, then it is moved into the window (never above or left of 0, past the right edge, or over the quickbar at the bottom; it shrinks when it doesn't fit).
 - Tabs: the item groups that have items to show. The grid: items in the game's order, a new row for each subgroup, ten to a row.
 - Opened on a set slot, that item's cell has the hovered look (`selected`).
 - A plain left click on an item sets it and closes the picker. Escape closes only the picker. A click outside it closes only the picker and does nothing else.
@@ -253,3 +253,21 @@ pub struct View<'a> {
 
 **Acceptance (both):** in `client/`, `cargo fmt --check`, `cargo clippy --workspace --all-targets` without warnings, `cargo test --workspace`; `python3 -B tools/capture/auto.py --self-test`. No other window's behaviour changes. Commit S1 and S2 separately. No Factorio runs.
 The writer of this brief adds the automatic cases and compares pictures afterwards.
+
+---
+
+## S3: After the first pictures and the first review
+
+One commit for the previews (3 and 4), one for the rest.
+
+1. **Off filter slots** take `slot_button`'s `disabled` look, not the yellow button's (they came out orange).
+2. **The filter slots' frame** is drawn over exactly the slots' rectangle (`[412 - 40 n, T+2, 40 n, 40]`); it was some 4 px too high and too low.
+3. **An inserter's preview has its arm**, as the world draws a north-facing inserter whose empty hand rests at its pickup place: lower arm, upper arm, open hand and their shadows, in the world's order with the platform. Take the places from what the world's arms use (`arm_points` and its pieces in `graphics.rs`), not from new numbers. A north-facing arm stands straight, so its layers need no turning.
+4. **A splitter's preview has its belts**, as the world draws a lone splitter facing north (both halves' belts with their start and end caps, first frame, under the splitter's picture). A lane splitter may stay as it is if its belts need more.
+   Both previews are made in `Graphics::entity_picture`, by the prototype's type and fields. Not here: the filter's icon and the priority arrow on the previews.
+5. **Modifiers in the picker**: with Alt, or Shift and Ctrl together (`window_modifiers()` is `None`), a press inside it is taken and does nothing. The same in `chooser_input`.
+6. **The slider's last place**: letting go of the button first sends the size at the pointer when it differs from the last sent.
+7. **The chosen cell** in the picker keeps the hovered look but gives no glow while another cell is hovered.
+8. **The picker fits its window**: its scale is the least of the window's scale, `width / 448` and `(height - bar height) / its height`; its bottom never goes below the quickbar's top. `picker::window` takes the bar's height and returns the rectangle and the scale; drawing, hits and tooltips use that scale. Tests: (800, 600) with a bar of 96 at scale 1 gives scale 504/548 and y 0; the tests at (1856, 1016) stay.
+9. **`machine_state`** in `control.lua` also takes `lane-splitter`, as a splitter.
+10. **Tidying**: remove `Settings::hit` and `part` if only tests use them (test through `parts()`); one helper for the slider's command; one function from `MouseButton` to `quickbar::Button`, used by all the places that match it; the two comments that still say the picker is S2's.
