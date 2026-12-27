@@ -288,6 +288,10 @@ pub struct GuiState {
     pub temperature: Option<u32>,
     /// A vehicle's gun items, in the order of its ammo slots (`guns`).
     pub guns: Vec<String>,
+    /// An inserter's settings (`ins`), for its window.
+    pub inserter: Option<InserterSettings>,
+    /// A splitter's settings (`spl`), for its window.
+    pub splitter: Option<SplitterSettings>,
 }
 
 /// A machine's recipe as its window shows it (`rd`): the ingredients and products (averaged, as `rdet`'s are) and the
@@ -297,6 +301,58 @@ pub struct Craft {
     pub ingredients: Vec<Part>,
     pub products: Vec<Part>,
     pub seconds: f64,
+}
+
+/// A splitter's or a priority's side: `left`, `none` or `right`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    None,
+    Right,
+}
+
+impl Side {
+    /// The side's protocol name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Side::Left => "left",
+            Side::None => "none",
+            Side::Right => "right",
+        }
+    }
+
+    /// The side of a protocol name. An unknown name is `None`.
+    fn of(text: &str) -> Side {
+        match text {
+            "left" => Side::Left,
+            "right" => Side::Right,
+            _ => Side::None,
+        }
+    }
+}
+
+/// An inserter's settings (`ins`): its hand, its filter slots, whether the filters are used and are a blacklist, its
+/// hand size override and the most it can be set to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InserterSettings {
+    /// What the hand holds: an item and its count (None when empty).
+    pub hand: Option<(String, u32)>,
+    /// The filter items, one for each filter slot (`""` for none).
+    pub filters: Vec<String>,
+    pub use_filters: bool,
+    pub blacklist: bool,
+    /// The hand size override (`st`): 0 when it is off.
+    pub size: u32,
+    /// The largest hand size (at least 1).
+    pub max: u32,
+}
+
+/// A splitter's settings (`spl`): its input and output priorities and its filter item (`""` for none).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplitterSettings {
+    pub input: Side,
+    pub output: Side,
+    pub filter: String,
 }
 
 /// A moving entity (`mv`): `[unit, proto, x, y, orientation?]`.
@@ -1258,7 +1314,40 @@ fn gui(v: &Value) -> GuiState {
         lab: list(v, "li").map(|l| l.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
         temperature: num("tc"),
         guns: array(v, "guns").iter().filter_map(|g| g.as_str().map(str::to_owned)).collect(),
+        inserter: v.get("ins").and_then(inserter_settings),
+        splitter: v.get("spl").and_then(splitter_settings),
     }
+}
+
+/// `ins`: an inserter's settings. The filters are cut or filled with `""` to `n`; `max` missing or 0 is 1; `h` is the
+/// hand's item and count when it holds some. Missing `use` or `m` is off and whitelist.
+fn inserter_settings(v: &Value) -> Option<InserterSettings> {
+    let n = v.get("n").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let listed = list(v, "f").unwrap_or(&[]);
+    let filters = (0..n).map(|i| listed.get(i).and_then(Value::as_str).unwrap_or_default().to_string()).collect();
+    let hand = v.get("h").and_then(Value::as_array).and_then(|h| match h.as_slice() {
+        [item, count] => Some((item.as_str()?.to_string(), u32::try_from(count.as_u64()?).ok()?)),
+        _ => None,
+    });
+    let max = v.get("max").and_then(Value::as_u64).unwrap_or(0).max(1) as u32;
+    Some(InserterSettings {
+        hand,
+        filters,
+        use_filters: v.get("use").and_then(Value::as_u64).is_some_and(|u| u != 0),
+        blacklist: v.get("m").and_then(Value::as_str) == Some("blacklist"),
+        size: v.get("st").and_then(Value::as_u64).unwrap_or(0) as u32,
+        max,
+    })
+}
+
+/// `spl`: a splitter's settings. A missing or unknown side is none; the filter is `""` when missing.
+fn splitter_settings(v: &Value) -> Option<SplitterSettings> {
+    let side = |k: &str| v.get(k).and_then(Value::as_str).map_or(Side::None, Side::of);
+    Some(SplitterSettings {
+        input: side("i"),
+        output: side("o"),
+        filter: v.get("f").and_then(Value::as_str).unwrap_or_default().to_string(),
+    })
 }
 
 /// A list field as its entries: an empty object (`{}`) is an empty list, and a field that is no list is None.
@@ -2022,6 +2111,46 @@ mod tests {
         assert_eq!((gui.progress, gui.target.as_deref(), gui.yield_rate), (Some(300), Some("iron-ore"), Some(0)));
         assert_eq!(gui.recipes, None, "unequal lists: no recipes");
         assert_eq!(gui.packs, [], "no ld: none");
+    }
+
+    #[test]
+    fn gui_reads_an_inserter_s_settings_with_its_filters_cut_or_filled_to_n() {
+        let line = r#"{"t":"gui","u":4,"kind":"inserter","ins":{"n":5,"f":["iron-plate"],"use":1,"m":"blacklist",
+            "st":2,"max":3,"h":["iron-plate",2],"sp":0}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        let want = InserterSettings {
+            hand: Some(("iron-plate".into(), 2)),
+            filters: vec!["iron-plate".into(), String::new(), String::new(), String::new(), String::new()],
+            use_filters: true,
+            blacklist: true,
+            size: 2,
+            max: 3,
+        };
+        assert_eq!(gui.inserter, Some(want), "one filter is filled to five");
+        let cut = r#"{"t":"gui","u":4,"kind":"inserter","ins":{"n":2,"f":["a","b","c"]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(cut).unwrap().msg else { panic!("not gui") };
+        let settings = gui.inserter.unwrap();
+        assert_eq!(settings.filters, ["a", "b"], "three are cut to two");
+        assert_eq!((settings.hand, settings.use_filters, settings.size, settings.max), (None, false, 0, 1));
+        let empty = r#"{"t":"gui","u":4,"kind":"inserter","ins":{"n":5,"f":{}}}"#;
+        let ServerMsg::Gui(gui) = parse_line(empty).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.inserter.unwrap().filters, [""; 5], "an empty object is an empty list");
+    }
+
+    #[test]
+    fn gui_reads_a_splitter_s_sides_and_filter_and_a_chest_has_neither() {
+        let line = r#"{"t":"gui","u":6,"kind":"splitter","spl":{"i":"left","o":"none","f":"iron-plate"}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        let want = SplitterSettings { input: Side::Left, output: Side::None, filter: "iron-plate".into() };
+        assert_eq!(gui.splitter, Some(want));
+        assert_eq!(gui.inserter, None);
+        let odd = r#"{"t":"gui","u":6,"kind":"splitter","spl":{"i":"up","f":""}}"#;
+        let ServerMsg::Gui(gui) = parse_line(odd).unwrap().msg else { panic!("not gui") };
+        let settings = gui.splitter.unwrap();
+        assert_eq!((settings.input, settings.output), (Side::None, Side::None), "an unknown or missing side is none");
+        let chest = r#"{"t":"gui","u":5,"kind":"container","slots":{"chest":[]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(chest).unwrap().msg else { panic!("not gui") };
+        assert_eq!((gui.inserter, gui.splitter), (None, None));
     }
 
     #[test]

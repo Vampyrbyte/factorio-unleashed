@@ -96,13 +96,55 @@ pub struct Technology {
 }
 
 /// A text field's style (`textbox_style`): its font's prototype name, its width in pixels (0 when the style gives
-/// none), and its look when it is not active and when it is (the keyboard is in it).
+/// none), and its look when it is not active, when it is (the keyboard is in it) and when it is disabled.
 #[derive(Debug, Clone, Default)]
 pub struct FieldStyle {
     pub font: String,
     pub width: f32,
     pub default: Look,
     pub active: Look,
+    pub disabled: Look,
+}
+
+/// A checkbox's style (`checkbox`): its font's prototype name, its look when it is off and hovered, when it is on
+/// and when it is on and hovered, and the mark drawn over it when it is on.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CheckStyle {
+    pub font: String,
+    pub normal: Look,
+    pub hovered: Look,
+    pub selected: Look,
+    pub selected_hovered: Look,
+    pub mark: Look,
+}
+
+/// A switch's style (`switch`): its background (and the hovered one), its knob (the `button` it has, in its look
+/// when it is not hovered and when it is), and the fonts and colours of its chosen and other sides' words.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SwitchStyle {
+    pub background: Look,
+    pub hover_background: Look,
+    pub knob: Look,
+    pub knob_hovered: Look,
+    pub active_font: String,
+    pub active_colour: [f32; 4],
+    pub inactive_font: String,
+    pub inactive_colour: [f32; 4],
+}
+
+/// A notched slider's style (`notched_slider`): its full and empty bars (the empty one's left cap, middle and right
+/// cap, the middle with the bar's shadow), its notch, and its knob's looks.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SliderStyle {
+    pub full: Look,
+    pub full_disabled: Look,
+    /// The empty bar's left cap, middle and right cap (the middle has the bar's shadow).
+    pub empty: [Look; 3],
+    pub empty_disabled: [Look; 3],
+    pub notch: Look,
+    pub knob: Look,
+    pub knob_hovered: Look,
+    pub knob_disabled: Look,
 }
 
 /// A font prototype: the font file's name in the game's `info.json`, its size, and whether it has a border.
@@ -149,6 +191,12 @@ pub struct GuiDb {
     pub empty_fuel: Option<Layer>,
     /// Each `reactor`'s and heat-driven `boiler`'s temperature range, by entity name.
     pub heat: HashMap<String, HeatRange>,
+    /// The `checkbox` style, when it can be read.
+    pub checkbox: Option<CheckStyle>,
+    /// The `switch` style, when it can be read.
+    pub switch: Option<SwitchStyle>,
+    /// The `notched_slider` style, when it can be read.
+    pub slider: Option<SliderStyle>,
 }
 
 /// What a heat bar runs from and to, in degrees.
@@ -461,7 +509,79 @@ impl FieldStyle {
             width: m.get("width").and_then(Value::as_f64).unwrap_or(0.0) as f32,
             default: look(m.get("default_background"), sheet),
             active: look(m.get("active_background"), sheet),
+            disabled: look(m.get("disabled_background"), sheet),
         })
+    }
+}
+
+/// A font name and a colour from a label style's `font` and `font_color` (white and the default font when missing).
+fn label_font(v: Option<&Value>) -> (String, [f32; 4]) {
+    let font = v.and_then(|l| l.get("font")).and_then(Value::as_str).unwrap_or_default().to_string();
+    let colour = v.and_then(|l| l.get("font_color")).and_then(colour).unwrap_or([1.0; 4]);
+    (font, colour)
+}
+
+impl CheckStyle {
+    /// A merged `checkbox`. None when its font is not a string.
+    fn from_merged(m: &Map<String, Value>, sheet: &Sheet) -> Option<Self> {
+        Some(Self {
+            font: match m.get("font") {
+                None => String::new(),
+                Some(v) => v.as_str()?.to_string(),
+            },
+            normal: look(m.get("default_graphical_set"), sheet),
+            hovered: look(m.get("hovered_graphical_set"), sheet),
+            selected: look(m.get("selected_graphical_set"), sheet),
+            selected_hovered: look(m.get("selected_hovered_graphical_set"), sheet),
+            mark: look(m.get("checkmark"), sheet),
+        })
+    }
+}
+
+impl SwitchStyle {
+    /// A merged `switch`. Its knob is the looks of the `button` it has.
+    fn from_merged(m: &Map<String, Value>, sheet: &Sheet) -> Self {
+        let button = m.get("button");
+        let (active_font, active_colour) = label_font(m.get("active_label"));
+        let (inactive_font, inactive_colour) = label_font(m.get("inactive_label"));
+        Self {
+            background: look(m.get("default_background"), sheet),
+            hover_background: look(m.get("hover_background"), sheet),
+            knob: look(button.and_then(|b| b.get("default_graphical_set")), sheet),
+            knob_hovered: look(button.and_then(|b| b.get("hovered_graphical_set")), sheet),
+            active_font,
+            active_colour,
+            inactive_font,
+            inactive_colour,
+        }
+    }
+}
+
+/// The three parts of an empty bar's base (its left cap, middle and right cap), each read as a look of its own. The
+/// middle one has the bar's shadow.
+fn bar_ends(bar: Option<&Value>, sheet: &Sheet) -> [Look; 3] {
+    let base = bar.and_then(|b| b.get("base"));
+    let part = |key: &str| look(base.and_then(|b| b.get(key)), sheet);
+    let mut middle = part("center");
+    middle.shadow = look(bar.and_then(|b| b.get("shadow")), sheet).base;
+    [part("left"), middle, part("right")]
+}
+
+impl SliderStyle {
+    /// A merged `notched_slider`. Its knob is the looks of the `button` it has.
+    fn from_merged(m: &Map<String, Value>, sheet: &Sheet) -> Self {
+        let button = m.get("button");
+        let knob = |key: &str| look(button.and_then(|b| b.get(key)), sheet);
+        Self {
+            full: look(m.get("full_bar"), sheet),
+            full_disabled: look(m.get("full_bar_disabled"), sheet),
+            empty: bar_ends(m.get("empty_bar"), sheet),
+            empty_disabled: bar_ends(m.get("empty_bar_disabled"), sheet),
+            notch: look(m.get("notch"), sheet),
+            knob: knob("default_graphical_set"),
+            knob_hovered: knob("hovered_graphical_set"),
+            knob_disabled: knob("disabled_graphical_set"),
+        }
     }
 }
 
@@ -712,6 +832,11 @@ impl GuiDb {
                 db.heat.insert(name.clone(), range);
             }
         }
+        // The checkbox, switch and slider styles, each merged with its parents when it has any.
+        let named = |name: &str| all.get(name).map(|_| merged(all, name));
+        db.checkbox = named("checkbox").and_then(|m| CheckStyle::from_merged(&m, &sheet));
+        db.switch = named("switch").map(|m| SwitchStyle::from_merged(&m, &sheet));
+        db.slider = named("notched_slider").map(|m| SliderStyle::from_merged(&m, &sheet));
         db.empty_fuel = dump
             .get("burner-usage")
             .and_then(|b| b.get("fuel"))
@@ -1229,6 +1354,72 @@ mod tests {
         assert!(db.modules.contains("mod-module"));
         assert!(!db.modules.contains("iron-plate"));
         assert!(GuiDb::from_dump(&Value::Null).modules.is_empty());
+    }
+
+    #[test]
+    fn the_checkbox_switch_and_slider_styles_are_read_with_their_parents_and_none_without() {
+        let dump = json!({
+            "gui-style": {"default": {
+                "default_tileset": "__core__/gui.png",
+                "checkbox": {
+                    "type": "checkbox_style", "font": "default",
+                    "default_graphical_set": {"position": [0, 132], "size": 28},
+                    "checkmark": {"position": [112, 132], "size": 28}
+                },
+                "switch": {
+                    "type": "switch_style",
+                    "active_label": {"type": "label_style", "font": "default-bold", "font_color": [241, 190, 100]},
+                    "inactive_label": {"type": "label_style", "font": "default", "font_color": [1, 1, 1]},
+                    "default_background": {"position": [0, 96], "size": [64, 32]},
+                    "button": {
+                        "type": "button_style",
+                        "default_graphical_set": {"position": [128, 96], "size": 28},
+                        "hovered_graphical_set": {"position": [156, 96], "size": 28}
+                    }
+                },
+                "slider": {
+                    "type": "slider_style",
+                    "full_bar": {"base": {"position": [73, 72], "corner_size": 8}},
+                    "empty_bar": {
+                        "base": {
+                            "left": {"position": [56, 72], "size": [8, 8]},
+                            "right": {"position": [65, 72], "size": [8, 8]},
+                            "center": {"position": [64, 72], "size": [1, 8]}
+                        },
+                        "shadow": {"position": [200, 128], "corner_size": 8}
+                    }
+                },
+                "notched_slider": {
+                    "type": "slider_style", "parent": "slider",
+                    "notch": {"base": {"position": [138, 200], "size": [4, 16]}},
+                    "button": {
+                        "type": "button_style",
+                        "default_graphical_set": {"position": [64, 48], "size": [40, 24]}
+                    }
+                }
+            }}
+        });
+        let db = GuiDb::from_dump(&dump);
+        let check = db.checkbox.as_ref().expect("the checkbox");
+        assert_eq!(check.font, "default");
+        assert_eq!(check.normal.base.as_ref().map(|p| p.size), Some(Some([28, 28])), "a square piece");
+        assert_eq!(check.mark.base.as_ref().map(|p| (p.x, p.y)), Some((112, 132)), "the checkmark is a base");
+        assert!(check.hovered.base.is_none(), "no hovered set given");
+        let switch = db.switch.as_ref().expect("the switch");
+        assert_eq!(switch.active_font, "default-bold");
+        assert!(near(switch.active_colour, [241.0 / 255.0, 190.0 / 255.0, 100.0 / 255.0, 1.0]));
+        assert_eq!((switch.inactive_font.as_str(), switch.inactive_colour), ("default", [1.0; 4]));
+        assert!(switch.background.base.is_some());
+        assert!(switch.knob.base.is_some() && switch.knob_hovered.base.is_some(), "the button's sets");
+        let slider = db.slider.as_ref().expect("the slider");
+        assert!(slider.full.base.is_some(), "the full bar is the parent's");
+        assert!(slider.empty[0].base.is_some() && slider.empty[2].base.is_some(), "both caps");
+        assert!(slider.empty[0].shadow.is_none(), "only the middle has the shadow");
+        assert!(slider.empty[1].shadow.is_some(), "the middle has the bar's shadow");
+        assert!(slider.notch.base.is_some() && slider.knob.base.is_some());
+        assert!(slider.knob_disabled.base.is_none(), "no disabled knob given");
+        let none = GuiDb::from_dump(&json!({"gui-style": {"default": {"default_tileset": "__core__/gui.png"}}}));
+        assert!(none.checkbox.is_none() && none.switch.is_none() && none.slider.is_none());
     }
 
     /// The real dump's quickbar styles, icons and leftovers. Reads the dump named by the environment variable

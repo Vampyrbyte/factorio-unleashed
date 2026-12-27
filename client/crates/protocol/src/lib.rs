@@ -290,6 +290,24 @@ pub enum Command {
         unit: u64,
         recipe: Option<String>,
     },
+    /// Change the open inserter's settings (`set_inserter`). Only the fields given are changed: `filters` is the whole
+    /// list, `blacklist` the mode (true is a blacklist), `use_filters` whether the filters are used and `size` the hand
+    /// size override (0 for none).
+    SetInserter {
+        unit: u64,
+        filters: Option<Vec<String>>,
+        blacklist: Option<bool>,
+        use_filters: Option<bool>,
+        size: Option<u32>,
+    },
+    /// Change the open splitter's priorities and filter (`set_splitter`). Only the fields given are changed; `filter`
+    /// is `""` for none.
+    SetSplitter {
+        unit: u64,
+        input: Option<Side>,
+        output: Option<Side>,
+        filter: Option<String>,
+    },
 }
 
 /// An inventory the window shows: a character's main inventory or trash slots, or an open screen's slots.
@@ -584,7 +602,9 @@ impl Session {
             | Command::InventoryFilter { .. }
             | Command::Craft { .. }
             | Command::CancelCraft { .. }
-            | Command::SetRecipe { .. }) => command_json(&c),
+            | Command::SetRecipe { .. }
+            | Command::SetInserter { .. }
+            | Command::SetSplitter { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -859,6 +879,35 @@ fn command_json(c: &Command) -> Vec<Value> {
         Command::CancelCraft { i, n } => json!({"t": "cancel_craft", "i": i, "n": n}),
         Command::SetRecipe { unit, recipe } => {
             json!({"t": "set_recipe", "u": unit, "recipe": recipe.clone().unwrap_or_default()})
+        }
+        Command::SetInserter { unit, filters, blacklist, use_filters, size } => {
+            let mut m = json!({"t": "set_inserter", "u": unit});
+            if let Some(filters) = filters {
+                m["f"] = json!(filters);
+            }
+            if let Some(blacklist) = blacklist {
+                m["m"] = json!(if *blacklist { "blacklist" } else { "whitelist" });
+            }
+            if let Some(use_filters) = use_filters {
+                m["use"] = json!(u8::from(*use_filters));
+            }
+            if let Some(size) = size {
+                m["st"] = json!(size);
+            }
+            m
+        }
+        Command::SetSplitter { unit, input, output, filter } => {
+            let mut m = json!({"t": "set_splitter", "u": unit});
+            if let Some(input) = input {
+                m["i"] = json!(input.name());
+            }
+            if let Some(output) = output {
+                m["o"] = json!(output.name());
+            }
+            if let Some(filter) = filter {
+                m["f"] = json!(filter);
+            }
+            m
         }
         _ => return Vec::new(),
     };
@@ -1294,6 +1343,44 @@ mod tests {
         assert_eq!(command_json(&set), [json!({"t": "set_recipe", "u": 9, "recipe": "gear"})]);
         let clear = Command::SetRecipe { unit: 9, recipe: None };
         assert_eq!(command_json(&clear), [json!({"t": "set_recipe", "u": 9, "recipe": ""})]);
+    }
+
+    #[test]
+    fn set_inserter_sends_only_the_fields_given() {
+        let one = Command::SetInserter { unit: 4, filters: None, blacklist: None, use_filters: None, size: Some(2) };
+        assert_eq!(command_json(&one), [json!({"t": "set_inserter", "u": 4, "st": 2})]);
+        let all = Command::SetInserter {
+            unit: 4,
+            filters: Some(vec!["iron-plate".into(), String::new()]),
+            blacklist: Some(true),
+            use_filters: Some(true),
+            size: Some(0),
+        };
+        assert_eq!(
+            command_json(&all),
+            [json!({"t": "set_inserter", "u": 4, "f": ["iron-plate", ""], "m": "blacklist", "use": 1, "st": 0})]
+        );
+        let off = Command::SetInserter {
+            unit: 4,
+            filters: None,
+            blacklist: Some(false),
+            use_filters: Some(false),
+            size: None,
+        };
+        assert_eq!(command_json(&off), [json!({"t": "set_inserter", "u": 4, "m": "whitelist", "use": 0})]);
+    }
+
+    #[test]
+    fn set_splitter_sends_the_sides_and_the_filter_given() {
+        let one = Command::SetSplitter { unit: 5, input: Some(Side::None), output: None, filter: None };
+        assert_eq!(command_json(&one), [json!({"t": "set_splitter", "u": 5, "i": "none"})]);
+        let all = Command::SetSplitter {
+            unit: 5,
+            input: Some(Side::Right),
+            output: Some(Side::Left),
+            filter: Some(String::new()),
+        };
+        assert_eq!(command_json(&all), [json!({"t": "set_splitter", "u": 5, "i": "right", "o": "left", "f": ""})]);
     }
 
     #[test]
