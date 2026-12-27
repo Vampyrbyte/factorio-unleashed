@@ -29,6 +29,7 @@
 -- connections the game reports for each.
 -- "joined-shapes" walls, gates, heat pipes and pipes joined in every way, some ghosts; the reply's `ends` has the
 -- neighbours the game gives each.
+-- "cliffs" every cliff piece, eight of each; the reply's `ends` has their orientations and positions.
 -- "open-gates" gates held open between walls, and the same closed.
 -- "preview" belts for held-item previews: a lone north belt, two north belts side by side, another lone north belt, an east belt, and north ghost belts (lone and a pair).
 -- "splitters" three splitters fed and emptied by loaders on infinity chests: an output priority, a
@@ -120,7 +121,7 @@ local function shot(msg, event)
     anti_alias = false,
     hide_clouds = true,
     hide_fog = true,
-    hide_health_bars = true,
+    hide_health_bars = false,
     daytime = tonumber(msg.daytime) or 0,
     water_tick = tonumber(msg.water_tick) or 0,
     force_render = true,
@@ -1141,6 +1142,48 @@ local function joined_shapes_scene(msg, surface)
   return { t = "scene_done", id = msg.id, placed = #made, failed = failed, ends = ends }
 end
 
+local CLIFF_WAYS = {
+  "north-to-south", "west-to-east", "east-to-west", "south-to-north", "west-to-north", "north-to-east",
+  "east-to-south", "south-to-west", "west-to-south", "north-to-west", "east-to-north", "south-to-east",
+  "west-to-none", "none-to-east", "east-to-none", "none-to-west", "north-to-none", "none-to-south",
+  "south-to-none", "none-to-north",
+}
+
+-- Every cliff piece on its own, on grass: eight of each in a row, 8 tiles apart, in two blocks of ten rows. The
+-- reply's `ends` lists each with its orientation (`way`).
+local function cliffs_scene(msg, surface)
+  local cx, cy = 4 * math.floor((tonumber(msg.x) or 0) / 4), 4 * math.floor((tonumber(msg.y) or 0) / 4)
+  local area = { { cx - 4, cy - 4 }, { cx + 132, cy + 84 } }
+  for _, e in pairs(surface.find_entities_filtered { area = area }) do
+    if e.valid and e.type ~= "character" then e.destroy() end
+  end
+  surface.destroy_decoratives { area = area }
+  local tiles = {}
+  for y = cy - 4, cy + 83 do
+    for x = cx - 4, cx + 131 do
+      tiles[#tiles + 1] = { name = "grass-1", position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, false, false)
+  local placed, failed, ends = 0, {}, {}
+  for i, way in ipairs(CLIFF_WAYS) do
+    local block, row = math.floor((i - 1) / 10), (i - 1) % 10
+    for col = 0, 7 do
+      local e = surface.create_entity {
+        name = "cliff", position = { cx + 64 * block + 8 * col + 2, cy + 8 * row + 2.5 }, cliff_orientation = way,
+      }
+      if e then
+        placed = placed + 1
+        ends[#ends + 1] = { name = "cliff", x = e.position.x, y = e.position.y, way = e.cliff_orientation,
+          variation = select(2, pcall(function() return e.graphics_variation end)) }
+      else
+        failed[#failed + 1] = way
+      end
+    end
+  end
+  return { t = "scene_done", id = msg.id, placed = placed, failed = failed, ends = ends }
+end
+
 -- Gates held open, on grass: one across and one down, each between two walls, and the same two closed 7 tiles further
 -- east. The game opens them within 15 ticks.
 local function open_gates_scene(msg, surface)
@@ -1434,6 +1477,40 @@ local DIRS = {
   defines.direction.north, defines.direction.east, defines.direction.south, defines.direction.west,
 }
 
+-- Removes the enemies within 200 tiles of (cx, cy), stops new nests and has the enemy and the player leave each
+-- other alone, so that no attack disturbs a case.
+local function calm_enemies(surface, cx, cy)
+  for _, e in pairs(surface.find_entities_filtered { force = "enemy", position = { cx, cy }, radius = 200 }) do
+    e.destroy()
+  end
+  game.map_settings.enemy_expansion.enabled = false
+  storage.calmed = true
+  game.forces.enemy.set_cease_fire(game.forces.player, true)
+  game.forces.player.set_cease_fire(game.forces.enemy, true)
+end
+
+-- The map grows while a scene is set up and played, and new chunks come with nests of their own: once a scene
+-- has been calmed they lose them too, else a "fight" case is attacked from there.
+-- Only what the map makes itself (worms are of type "turret"): the event may come after a setup has placed its targets.
+script.on_event(defines.events.on_chunk_generated, function(event)
+  if storage.calmed then
+    for _, e in pairs(event.surface.find_entities_filtered {
+      force = "enemy", area = event.area, type = { "unit", "unit-spawner", "turret" } }) do
+      e.destroy()
+    end
+  end
+end)
+
+-- For a setup with "fight": the cease-fires between the player and the enemy are off, and the player's bullet damage
+-- and gun speed are back to none (an earlier case may have researched them). Called after calm_enemies.
+local function fight_enemies()
+  game.forces.enemy.set_cease_fire(game.forces.player, false)
+  game.forces.player.set_cease_fire(game.forces.enemy, false)
+  game.forces.player.set_ammo_damage_modifier("bullet", 0)
+  game.forces.player.set_gun_speed_modifier("bullet", 0)
+  game.forces.player.set_ammo_damage_modifier("grenade", 0)
+end
+
 -- The force the biters are on. It leaves the player and the enemy alone, and they it.
 local function critters_force()
   local critters = game.forces["capture-critters"] or game.create_force("capture-critters")
@@ -1474,12 +1551,7 @@ local function movers_scene(msg, surface)
 
   -- The map's own biters, nests and worms nearby would attack the character and the car: gone, and
   -- the enemy at peace with the player for the scene.
-  for _, e in pairs(surface.find_entities_filtered { force = "enemy", position = { cx, cy }, radius = 150 }) do
-    e.destroy()
-  end
-  game.map_settings.enemy_expansion.enabled = false
-  game.forces.enemy.set_cease_fire(game.forces.player, true)
-  game.forces.player.set_cease_fire(game.forces.enemy, true)
+  calm_enemies(surface, cx, cy)
   local critters = critters_force()
   local biters = {}
   local function biter(name, x, y)
@@ -1577,6 +1649,9 @@ local function scene(msg)
   end
   if msg.name == "joined-shapes" then
     return joined_shapes_scene(msg, surface)
+  end
+  if msg.name == "cliffs" then
+    return cliffs_scene(msg, surface)
   end
   if msg.name == "open-gates" then
     return open_gates_scene(msg, surface)
@@ -1807,31 +1882,183 @@ local function clear_square(surface, cx, cy, r)
   surface.set_tiles(tiles, true, false, false, false)
 end
 
--- Builds each entry of a setup's `place` list relative to the tile (cx, cy). An entry that doesn't
+-- Lays a floor's tile over its rectangle (f: tile, surface index, x0..x1 and y0..y1 in map tiles).
+-- The bridge hears of it, as it does of any tile change.
+local function lay_floor(f)
+  local surface = game.get_surface(f.surface)
+  if not surface then return end
+  local tiles = {}
+  for y = f.y0, f.y1 do
+    for x = f.x0, f.x1 do
+      tiles[#tiles + 1] = { name = f.tile, position = { x, y } }
+    end
+  end
+  surface.set_tiles(tiles, true, false, true, true)
+end
+
+-- Lays the tile of a setup's tile entry {"tile":NAME,"x0":X0,"x1":X1,"y0":Y0,"y1":Y1,"after":N} over the
+-- tiles from (cx+X0, cy+Y0) to (cx+X1, cy+Y1), both ends included: at once, or N ticks later from storage.floors.
+-- An unknown tile name is added to `missing`.
+local function place_floor(surface, cx, cy, p, missing)
+  local name = tostring(p.tile)
+  if not prototypes.tile[name] then
+    missing[#missing + 1] = "place tile " .. name
+    return
+  end
+  local x0, x1 = tonumber(p.x0) or 0, tonumber(p.x1) or 0
+  local y0, y1 = tonumber(p.y0) or 0, tonumber(p.y1) or 0
+  local f = {
+    tile = name,
+    surface = surface.index,
+    x0 = cx + math.min(x0, x1),
+    x1 = cx + math.max(x0, x1),
+    y0 = cy + math.min(y0, y1),
+    y1 = cy + math.max(y0, y1),
+  }
+  if tonumber(p.after) then
+    f.tick = game.tick + tonumber(p.after)
+    storage.floors = storage.floors or {}
+    table.insert(storage.floors, f)
+  else
+    lay_floor(f)
+  end
+end
+
+-- Puts a place entry's "insert" items ([[NAME, COUNT], ...]) into the entity e, as a chest is filled. What doesn't
+-- fit (or can't go in) is added to `missing` as "insert NAME".
+local function insert_items(e, list, missing)
+  for _, it in ipairs(list or {}) do
+    local name, count = tostring(it[1]), tonumber(it[2]) or 1
+    local ok, got = pcall(function() return e.insert { name = name, count = count } end)
+    if not ok or got < count then
+      missing[#missing + 1] = "insert " .. name
+    end
+  end
+end
+
+-- Builds one entity entry of a setup's `place` list relative to the tile (cx, cy). An entry that doesn't
 -- build is added to `missing`. A ghost entry builds a ghost of the entity instead.
+local function place_entity(surface, cx, cy, p, missing)
+  local args = {
+    name = tostring(p.name),
+    position = { cx + (tonumber(p.dx) or 0) + 0.5, cy + (tonumber(p.dy) or 0) + 0.5 },
+    direction = tonumber(p.dir) or 0,
+    force = p.force == "enemy" and "enemy" or "player",
+    raise_built = true,
+    type = p.type,
+    cliff_orientation = p.way,
+  }
+  if p.amount ~= nil then
+    args.amount = tonumber(p.amount)
+  end
+  if p.ghost == true then
+    args.name = "entity-ghost"
+    args.inner_name = tostring(p.name)
+  end
+  local ok, e = pcall(function()
+    return surface.create_entity(args)
+  end)
+  if not ok or not e then
+    missing[#missing + 1] = (p.ghost == true and "place ghost " or "place ") .. tostring(p.name)
+  else
+    if p.recipe ~= nil then
+      local recipe = tostring(p.recipe)
+      if not pcall(function() e.set_recipe(recipe) end) then
+        missing[#missing + 1] = "recipe " .. recipe
+      end
+    end
+    if p.ghost ~= true then
+      insert_items(e, p.insert, missing)
+    end
+    -- Its health, a fraction of its full health, once it's built (a ghost has none).
+    if tonumber(p.health) and p.ghost ~= true then
+      local ok = pcall(function() e.health = tonumber(p.health) * e.max_health end)
+      if not ok then missing[#missing + 1] = "health " .. tostring(p.name) end
+    end
+    -- Marked for deconstruction, as the player's own order (the red cross); a ghost is not ordered.
+    if p.marked == true and p.ghost ~= true then
+      local ok, ordered = pcall(function() return e.order_deconstruction("player") end)
+      if not ok or ordered ~= true then
+        missing[#missing + 1] = "mark " .. tostring(p.name)
+      end
+    end
+    if tonumber(p.blast_after) then
+      storage.blasts = storage.blasts or {}
+      table.insert(storage.blasts, { tick = game.tick + tonumber(p.blast_after), surface = surface.index, position = e.position })
+    end
+  end
+end
+
+-- Lays one item on the ground at the entry's spot (one with "stack", the item's name; see play_setup).
+local function place_item_on_ground(surface, cx, cy, p, missing)
+  local position = { cx + (tonumber(p.dx) or 0) + 0.5, cy + (tonumber(p.dy) or 0) + 0.5 }
+  local ok, e = pcall(function()
+    return surface.create_entity { name = "item-on-ground", position = position, stack = { name = tostring(p.stack), count = 1 } }
+  end)
+  if not ok or not e then
+    missing[#missing + 1] = "place item " .. tostring(p.stack)
+  end
+end
+
+-- Builds each entry of a setup's `place` list: an entity, a tile entry (one with "tile", see place_floor), or an
+-- item on the ground (one with "stack", see place_item_on_ground).
 local function place_entities(surface, cx, cy, list, missing)
   for _, p in ipairs(list or {}) do
-    local args = {
-      name = tostring(p.name),
-      position = { cx + (tonumber(p.dx) or 0) + 0.5, cy + (tonumber(p.dy) or 0) + 0.5 },
-      direction = tonumber(p.dir) or 0,
-      force = "player",
-      raise_built = true,
-      type = p.type,
-    }
-    if p.amount ~= nil then
-      args.amount = tonumber(p.amount)
+    if p.tile ~= nil then
+      place_floor(surface, cx, cy, p, missing)
+    elseif p.stack ~= nil then
+      place_item_on_ground(surface, cx, cy, p, missing)
+    else
+      place_entity(surface, cx, cy, p, missing)
     end
-    if p.ghost == true then
-      args.name = "entity-ghost"
-      args.inner_name = tostring(p.name)
+  end
+end
+
+-- Sets the character's guns (a setup's "guns": [[GUN, AMMO, COUNT], ...]): its gun and ammo slots are emptied, then
+-- each entry fills the next slot with one GUN and COUNT of AMMO (set_stack), and slot 1 is selected. An entry that
+-- can't be set is added to `missing` as "gun NAME" or "ammo NAME". No character: "guns" is missing.
+local function set_guns(player, list, missing)
+  local character = player.character
+  local guns = character and character.get_inventory(defines.inventory.character_guns)
+  local ammo = character and character.get_inventory(defines.inventory.character_ammo)
+  if not guns or not ammo then
+    missing[#missing + 1] = "guns"
+    return
+  end
+  guns.clear()
+  ammo.clear()
+  for i, entry in ipairs(list) do
+    local gun, bullets = tostring(entry[1]), tostring(entry[2])
+    local count = math.floor(tonumber(entry[3]) or 1)
+    -- set_stack raises or returns false when the slot refuses the stack: either way it is missing.
+    local ok, set = pcall(function() return guns[i].set_stack { name = gun, count = 1 } end)
+    if not ok or set == false then
+      missing[#missing + 1] = "gun " .. gun
     end
-    local ok, e = pcall(function()
-      return surface.create_entity(args)
-    end)
-    if not ok or not e then
-      missing[#missing + 1] = (p.ghost == true and "place ghost " or "place ") .. tostring(p.name)
+    ok, set = pcall(function() return ammo[i].set_stack { name = bullets, count = count } end)
+    if not ok or set == false then
+      missing[#missing + 1] = "ammo " .. bullets
     end
+  end
+  character.selected_gun_index = 1
+end
+
+-- A setup's "character_health" (see play_setup): the character's health is kept at most the setup's number while
+-- the character stands within half a tile of the spot it had then. Called from play_setup and on every tick.
+local function keep_health()
+  local keep = storage.health_keep
+  local character = keep.character
+  if not character.valid then
+    storage.health_keep = nil
+    return
+  end
+  local dx, dy = character.position.x - keep.at.x, character.position.y - keep.at.y
+  if dx * dx + dy * dy > 0.25 then
+    storage.health_keep = nil
+    return
+  end
+  if character.health > keep.health then
+    character.health = keep.health
   end
 end
 
@@ -1841,14 +2068,50 @@ end
 -- the quickbar's first slots (page 1 first) set to the names given ("" leaves a slot alone).
 -- "clear" (a number R) clears the square of R tiles either side of the tile (X,Y) to grass, and "place"
 -- builds each entity at (X+DX, Y+DY), facing D (defines.direction: 0 north, 4 east, 8 south, 12 west,
--- default 0); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead.
--- A, a number, sets the amount of a resource such as iron-ore ("amount":A in an entry).
+-- default 0); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead; M true
+-- orders the entity's deconstruction (its red cross, as the player's own mark), not for a ghost.
+-- A, a number, sets the amount of a resource such as iron-ore ("amount":A in an entry), and "way" the piece of a
+-- cliff ("west-to-east"), whose spot must be on the cliffs' grid of 4 tiles. "blast_after":N throws a cliff explosive at
+-- the entry's spot N ticks later.
+-- A `place` entry with "tile" (a tile name, such as water or landfill) and "x0", "x1", "y0", "y1" (tiles from
+-- the same (X,Y), both ends included) lays that tile over the rectangle, as the game does when a floor is laid;
+-- "after":N lays it N ticks later instead.
+-- A `place` entry with "stack" (an item's name) and "dx", "dy" lays one of that item on the ground at (X+DX, Y+DY),
+-- as a dropped item lies; it has no "name".
+-- A `place` entity may have "insert": [[NAME, COUNT], ...], put into it after it is built (a chest's contents).
+-- A `place` entity may have "health": F, a fraction (0 to 1) of its full health it's set to after it's built
+-- (a ghost has none).
+-- A `place` entity may have "recipe": NAME, set on it with set_recipe after it is built (a crafting machine's
+-- recipe). One that can't be set is added to `missing` as "recipe NAME".
+-- Each item named in `items` is first taken out of the main inventory altogether, so the count it ends with is the
+-- setup's own, not what an earlier case left there.
+-- It also calms the enemies within 200 tiles of the spot (calm_enemies), so no attack disturbs the case.
+-- A `place` entity may have "force": "enemy", built for the enemy force instead of the player's.
+-- "guns": [[GUN, AMMO, COUNT], ...] sets the character's guns (see set_guns). "fight": true turns the cease-fires
+-- between the player and the enemy off after calm_enemies, and sets the player's bullet and grenade
+-- modifiers to 0 (fight_enemies).
+-- Every setup first gives the character its full health back (max_health).
+-- "character_health": N keeps the character's health at most N (its full health is 250) while it stands within
+-- half a tile of where the setup ran (keep_health). It ends when the character moves, dies or another setup runs.
+-- A setup without a character (an earlier case died) is refused: its respawn is asked for (ticks_to_respawn 1),
+-- and the reply says to run the case again.
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
+  storage.blasts = nil -- an earlier case's explosives that are still to come
+  storage.floors = nil -- and the floors still to come
+  storage.health_keep = nil -- and the character's health kept
   local player = game.get_player(1)
   if not player then
     return { t = "shot_error", id = msg.id, error = "no player" }
   end
+  if not player.character then
+    player.ticks_to_respawn = 1
+    local why = "no character (an earlier case died): asked for its respawn, run the case again"
+    return { t = "shot_error", id = msg.id, error = why }
+  end
+  -- Every setup starts the character at full health (a case that hurt it leaves it hurt); character_health below
+  -- may lower it again.
+  player.character.health = player.character.max_health
   if msg.research then
     game.forces.player.research_all_technologies()
     storage.all_researched = true
@@ -1859,7 +2122,14 @@ local function play_setup(msg)
   if type(msg.clear) == "number" then
     clear_square(player.surface, cx, cy, math.floor(msg.clear))
   end
+  calm_enemies(player.surface, cx, cy)
+  if msg.fight then fight_enemies() end
   place_entities(player.surface, cx, cy, msg.place, missing)
+  for _, it in ipairs(msg.items or {}) do
+    local name = tostring(it[1])
+    local had = inventory.get_item_count(name)
+    if had > 0 then inventory.remove { name = name, count = had } end
+  end
   for _, it in ipairs(msg.items or {}) do
     local name, count = tostring(it[1]), tonumber(it[2]) or 1
     local ok, got = pcall(function() return inventory.insert { name = name, count = count } end)
@@ -1875,6 +2145,18 @@ local function play_setup(msg)
       end
     end
   end
+  if type(msg.guns) == "table" then
+    set_guns(player, msg.guns, missing)
+  end
+  if msg.character_health ~= nil then
+    local health = tonumber(msg.character_health)
+    if health and player.character then
+      storage.health_keep = { character = player.character, at = player.character.position, health = health }
+      keep_health()
+    else
+      missing[#missing + 1] = "character_health"
+    end
+  end
   return { t = "setup_done", id = msg.id, missing = missing }
 end
 
@@ -1883,11 +2165,42 @@ local function round256(v)
   return math.floor(v * 256 + 0.5) / 256
 end
 
+-- The items in all of an entity's inventories, as {NAME = COUNT} (quality is left out). An inventory that is
+-- nil is skipped. An entity whose inventories can't be read counts as empty.
+local function contents_of(e)
+  local contents = {}
+  local ok = pcall(function()
+    for i = 1, e.get_max_inventory_index() do
+      local inv = e.get_inventory(i)
+      if inv then
+        for _, it in ipairs(inv.get_contents()) do
+          contents[it.name] = (contents[it.name] or 0) + it.count
+        end
+      end
+    end
+  end)
+  if not ok then
+    return {}
+  end
+  return contents
+end
+
 -- {"t":"state","x":X,"y":Y,"r":R}: lists the player force's entities and ghosts within R tiles (default 10) of
 -- the tile (X,Y), counts the player's main inventory and names the item on the cursor. Each entity is
 -- {"name","type","ghost","dx","dy","dir"}, with dx and dy from the tile's centre. Undergrounds also get "io"
--- ("input" or "output"), and "mirror":true is given only for a mirrored entity. The reply is
--- {"t":"state","entities","inventory","cursor"}: an empty cursor is "", and an empty list or inventory arrives as [].
+-- ("input" or "output"), and "mirror":true is given only for a mirrored entity. "marked":true is given only for
+-- an entity marked for deconstruction (to_be_deconstructed). "health":H, its health as a fraction of its full
+-- health to 2 places, is given only for a damaged real entity (not a ghost). A real entity with items in its
+-- inventories has "contents", {NAME: COUNT} over all of them (left out when it has none). An entity with a recipe
+-- (a crafting machine) has "recipe", the recipe's name; left out when it has none (get_recipe raises for an
+-- entity without one). With "floors", a list of [dx, dy], the reply has "floors": the name of the tile at
+-- (X + dx, Y + dy) for each, in the same order (left out when the message has no list). The reply is
+-- {"t":"state","entities","inventory","cursor"}, plus "floors" when asked: an empty cursor is "", and an empty
+-- list or inventory arrives as [].
+-- The entities are the player's and the enemy's. An entity of the enemy has "force":"enemy"; the player's have no
+-- "force" field. "gun" is the name of the character's selected gun, left out when there is none.
+-- "stands" is {"dx","dy"}, the character's position in tiles from the tile's corner, left out without one.
+-- "character" is the character's unit number, 0 when there is none (a respawn gives a new one).
 local function state(msg)
   local player = game.get_player(1)
   if not player then
@@ -1897,7 +2210,7 @@ local function state(msg)
   local r = math.floor(tonumber(msg.r) or 10)
   local found = player.surface.find_entities_filtered {
     area = { { cx - r, cy - r }, { cx + r + 1, cy + r + 1 } },
-    force = "player",
+    force = { "player", "enemy" },
   }
   local entities = {}
   for _, e in pairs(found) do
@@ -1911,12 +2224,26 @@ local function state(msg)
         dy = round256(e.position.y - (cy + 0.5)),
         dir = e.direction,
       }
+      if e.force.name ~= "player" then item.force = e.force.name end
       if item.type == "underground-belt" then
         local ok, io_type = pcall(function() return e.belt_to_ground_type end)
         if ok and io_type then item.io = io_type end
       end
       local okm, mirrored = pcall(function() return e.mirroring end)
       if okm and mirrored == true then item.mirror = true end
+      -- Marked for deconstruction (the red cross). Read by pcall, as the other flags are: a ghost may not answer.
+      local okd, marked = pcall(function() return e.to_be_deconstructed() end)
+      if okd and marked == true then item.marked = true end
+      if not ghost then
+        local contents = contents_of(e)
+        if next(contents) ~= nil then item.contents = contents end
+      end
+      local okr, recipe = pcall(function() return e.get_recipe() end)
+      if okr and recipe then item.recipe = recipe.name end
+      if not ghost then
+        local okh, ratio = pcall(function() return e.health / e.max_health end)
+        if okh and ratio and ratio < 1 then item.health = math.floor(ratio * 100 + 0.5) / 100 end
+      end
       entities[#entities + 1] = item
     end
   end
@@ -1935,7 +2262,27 @@ local function state(msg)
   end
   local cs = player.cursor_stack
   local cursor = (cs and cs.valid_for_read) and cs.name or ""
-  return { t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor }
+  local floors
+  if type(msg.floors) == "table" then
+    floors = {}
+    for i, d in ipairs(msg.floors) do
+      local tile = player.surface.get_tile(cx + math.floor(tonumber(d[1]) or 0), cy + math.floor(tonumber(d[2]) or 0))
+      floors[i] = tile.name
+    end
+  end
+  local gun
+  local character = player.character
+  local guns = character and character.get_inventory(defines.inventory.character_guns)
+  local index = character and character.selected_gun_index
+  local slot = guns and index and guns[index]
+  if slot and slot.valid_for_read then gun = slot.name end
+  local unit = character and character.unit_number or 0
+  return {
+    t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
+    character = unit,
+    -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.
+    stands = character and { dx = round256(character.position.x - cx), dy = round256(character.position.y - cy) } or nil,
+  }
 end
 
 -- {"t":"save","id":N,"name":NAME} saves the game as saves/_autosave-NAME.zip in the write dir, so a run
@@ -1988,6 +2335,34 @@ script.on_event(defines.events.on_udp_packet_received, function(event)
   reply(event.source_port, game.is_multiplayer() and 0 or nil, answer)
 end)
 
+-- Throws the cliff explosives that are due (a setup entry's "blast_after").
+local function throw_blasts()
+  for i = #storage.blasts, 1, -1 do
+    local b = storage.blasts[i]
+    if game.tick >= b.tick then
+      table.remove(storage.blasts, i)
+      local at = b.position
+      local surface = game.get_surface(b.surface)
+      if surface then
+        surface.create_entity { name = "cliff-explosives", position = { at.x, at.y + 1 }, target = at, speed = 0.3, force = "player" }
+      end
+    end
+  end
+end
+
+-- Lays the floors that are due (a setup's tile entry with "after"), in the order the setup lists them.
+local function lay_floors()
+  local waiting = {}
+  for _, f in ipairs(storage.floors) do
+    if game.tick >= f.tick then
+      lay_floor(f)
+    else
+      waiting[#waiting + 1] = f
+    end
+  end
+  storage.floors = waiting
+end
+
 -- Without the bridge nobody reads the socket: read it here then.
 script.on_event(defines.events.on_tick, function()
   local ok, err = pcall(hands_tick)
@@ -2012,6 +2387,9 @@ script.on_event(defines.events.on_tick, function()
     if player then player.cursor_stack.clear() end
   end
   if storage.movers then tick_movers() end
+  if storage.blasts then throw_blasts() end
+  if storage.floors then lay_floors() end
+  if storage.health_keep then keep_health() end
   if not script.active_mods["unleashed-bridge"] then
     pcall(helpers.recv_udp)
   end

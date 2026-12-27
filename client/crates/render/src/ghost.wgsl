@@ -1,6 +1,7 @@
 // Lays the ghost buffer over the frame, once: every ghost piece went into it (sprite.wgsl's
 // fs_ghost), so where they overlap they don't add up. Drawn through the frame's own view, so the
-// blend is in linear light, as the sprites' are.
+// blend is in linear light. (The sprites are blended in display values: see sprite.wgsl's fs_sprite.)
+// Only the build previews come here; a placed ghost is an ordinary sprite.
 
 @group(0) @binding(0) var ghosts: texture_2d<f32>;
 

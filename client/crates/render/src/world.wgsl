@@ -8,7 +8,7 @@ struct Camera {
     tile: vec2<i32>,
     frac: vec2<f32>,
     pixels_per_tile: f32,
-    _pad: f32,
+    ticks: f32,
     viewport: vec2<f32>,
 }
 

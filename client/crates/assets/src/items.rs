@@ -120,6 +120,7 @@ fn icon_layer(file: &str, size: u32) -> Layer {
         leaves: false,
         render_layer: None,
         anim: None,
+        mirrored: false,
     }
 }
 
