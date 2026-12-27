@@ -919,10 +919,16 @@ that waits for the user's play test; fixes from that test go to `phase3` and are
    blueprints; books, the library (read only first) and exchange strings; the shortcut bar that starts them.
 5. **The map:** the real map view on M with zoom from the world into the map, the minimap, tags, and
    building ghosts and marking from it. Then the research screen and alerts.
-6. **Finish:** the gaps in the automatic tests; the user plays an hour without Factorio's window; a PR into `main`.
+6. **Factorio hidden, and its own undo (added 2026-12-27; Linux only):** our client starts Factorio without a window to
+   see, then undo and redo become the game's own: what the bridge builds and mines is on the player's undo list, and our undo and
+   redo keys are passed to the hidden game. Tested in a hidden game: it undid and redid building, floors, ghosts, mining, rotating,
+   marks, upgrades and pasted settings from that list. To solve: a drag must count as one undo (the bridge's builds are one item
+   each), and floors taken up aren't recorded. To test: rails, wires, modules, blueprints. The bridge's own history stays
+   for a character without a player (a server nobody is connected to, a second client).
+7. **Finish:** the gaps in the automatic tests; the user plays an hour without Factorio's window; a PR into `main`.
 
 **Not in this phase:** driving and trains' schedules beyond opening them (phase 5), Space Age's screens, mods' own
-windows (`mgui`), settings and menus, chat, statistics windows (candidates for after step 6).
+windows (`mgui`), settings and menus, chat, statistics windows (candidates for after step 7).
 
 ## Phases
 
