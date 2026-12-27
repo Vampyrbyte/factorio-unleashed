@@ -727,7 +727,15 @@ impl App {
         let count = self.game.as_ref().map_or(0, |game| match role {
             Role::Main => game.world.main_slots.len(),
             Role::Trash => game.world.trash_slots.len(),
-            Role::Chest | Role::Input | Role::Output | Role::Fuel | Role::Burnt | Role::Modules => 0,
+            Role::Chest
+            | Role::Input
+            | Role::Output
+            | Role::Fuel
+            | Role::Burnt
+            | Role::Modules
+            | Role::TurretAmmo
+            | Role::CarAmmo
+            | Role::Trunk => 0,
         });
         let Some(layout) = self.window_layout() else { return };
         if slot as usize > count {
@@ -1678,12 +1686,14 @@ fn shown_chest<'a>(game: &'a Game, session: &chest::Session, shown: bool) -> Opt
 /// The machine window's rows for the open screen `screen`, with the bars at `elapsed` seconds after its last `gui`.
 /// None for a chest, or an entity of a type with no machine window. The research (`rs`) and its packs are the lab's.
 fn machine_rows(game: &Game, screen: &unleashed_protocol::GuiState, elapsed: f64) -> Option<Machine> {
-    let kind = Kind::of(&game.world.entity_protos.get(&screen.proto)?.kind)?;
+    let proto = game.world.entity_protos.get(&screen.proto)?;
+    let kind = Kind::of(&proto.kind)?;
     let research = game.world.research.as_ref().map(|(name, progress)| (name.as_str(), *progress));
     let packs = research
         .and_then(|(name, _)| game.gui_db()?.technologies.get(name))
         .map_or_else(Vec::new, |tech| tech.packs.clone());
-    Some(Machine::new(screen, kind, elapsed, research, &packs))
+    let heat = game.gui_db().and_then(|db| db.heat.get(&proto.name)).copied();
+    Some(Machine::new(screen, kind, elapsed, research, &packs, heat))
 }
 
 /// Closes the chest window in `game` from the client's side: sends `close` to the bridge, forgets the screen and logs
@@ -1948,7 +1958,15 @@ impl App {
                         Role::Main => &game.world.main_slots,
                         Role::Trash => &game.world.trash_slots,
                         // A chest's tooltip comes with its window.
-                        Role::Chest | Role::Input | Role::Output | Role::Fuel | Role::Burnt | Role::Modules => {
+                        Role::Chest
+                        | Role::Input
+                        | Role::Output
+                        | Role::Fuel
+                        | Role::Burnt
+                        | Role::Modules
+                        | Role::TurretAmmo
+                        | Role::CarAmmo
+                        | Role::Trunk => {
                             return None;
                         }
                     };

@@ -5,7 +5,17 @@
 use unleashed_protocol::{Command, GuiState, Role, SlotList};
 
 /// The roles of a screen's joined list, in order.
-pub const JOINED_ROLES: [Role; 6] = [Role::Chest, Role::Input, Role::Output, Role::Fuel, Role::Burnt, Role::Modules];
+pub const JOINED_ROLES: [Role; 9] = [
+    Role::Chest,
+    Role::Input,
+    Role::Output,
+    Role::Fuel,
+    Role::Burnt,
+    Role::Modules,
+    Role::TurretAmmo,
+    Role::CarAmmo,
+    Role::Trunk,
+];
 
 /// The protocol name of a joined role (`gui`'s `slots` keys).
 fn key(role: Role) -> &'static str {
@@ -143,6 +153,22 @@ mod tests {
             let (role, slot) = parts.place(index).unwrap();
             assert_eq!(parts.index(role, slot), Some(index), "the round trip of {index}");
         }
+    }
+
+    #[test]
+    fn a_car_s_places_are_its_fuel_its_ammo_and_its_trunk() {
+        let car = Parts::of(&screen(vec![("trunk", 80), ("fuel", 1), ("car_ammo", 1)]));
+        assert_eq!(car.len(), 82);
+        assert_eq!(car.place(1), Some((Role::Fuel, 1)));
+        assert_eq!(car.place(2), Some((Role::CarAmmo, 1)));
+        assert_eq!(car.place(3), Some((Role::Trunk, 1)));
+        assert_eq!(car.place(82), Some((Role::Trunk, 80)));
+        let from_trunk = Command::Move { from: Role::Chest, fi: 3, to: Role::Main, ti: 1, n: 0, unit: None };
+        assert_eq!(
+            car.wire(from_trunk),
+            Command::Move { from: Role::Trunk, fi: 1, to: Role::Main, ti: 1, n: 0, unit: None },
+            "a joined place 3 is the trunk's slot 1"
+        );
     }
 
     #[test]

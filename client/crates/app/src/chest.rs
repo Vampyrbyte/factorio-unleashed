@@ -150,6 +150,8 @@ pub struct Layout {
     character: u32,
     chest: u32,
     limit: bool,
+    /// Whether the window has the right panel only, without the character's (see [`Layout::sized`]).
+    alone: bool,
 }
 
 impl Layout {
@@ -160,11 +162,13 @@ impl Layout {
         // The chest's slots (and the limit button) below the preview.
         let cells = chest + u32::from(limit);
         let below = SLOTS_TOP + SLOT * f64::from(cells.div_ceil(COLUMNS));
-        Self::sized(window, scale, character, below, chest, limit, bar_height)
+        Self::sized(window, scale, character, below, chest, limit, bar_height, false)
     }
 
     /// The window with the right panel's content `below` the preview as tall as `below` (from the panel's top, as the
-    /// machine's rows are), with `chest` slots and the limit button when `limit`. The rest is as [`Layout::new`].
+    /// machine's rows are), with `chest` slots and the limit button when `limit`. The rest is as [`Layout::new`]. When
+    /// `alone`, the window has the right panel only, with no character's slots (none are hit).
+    #[allow(clippy::too_many_arguments)]
     pub fn sized(
         window: (u32, u32),
         scale: f64,
@@ -173,11 +177,14 @@ impl Layout {
         chest: u32,
         limit: bool,
         bar_height: f64,
+        alone: bool,
     ) -> Self {
-        // A panel is as tall as its taller content: the character's rows, or the right panel's.
+        // A panel is as tall as its taller content: the character's rows, or the right panel's. Alone, the character's
+        // rows are none.
+        let character = if alone { 0 } else { character };
         let left = TOP + SLOT * f64::from(character.div_ceil(COLUMNS));
         let panel_h = left.max(below) + BELOW;
-        let w = 2.0 * EDGE + 2.0 * PANEL_W + GAP;
+        let w = if alone { 2.0 * EDGE + PANEL_W } else { 2.0 * EDGE + 2.0 * PANEL_W + GAP };
         let h = TITLE + panel_h + EDGE;
         let (width, height) = (f64::from(window.0), f64::from(window.1));
         let room = (height - bar_height).max(0.0);
@@ -192,7 +199,13 @@ impl Layout {
             character,
             chest,
             limit,
+            alone,
         }
+    }
+
+    /// Whether the window has the right panel only, without the character's.
+    pub fn alone(&self) -> bool {
+        self.alone
     }
 
     /// The window scale the window is laid out at.
@@ -216,39 +229,41 @@ impl Layout {
         [px, py, w * self.scale, h * self.scale]
     }
 
-    /// The left edge of panel `panel` (0 for the character's, 1 for the chest's).
-    fn panel_x(panel: u32) -> f64 {
-        EDGE + f64::from(panel) * (PANEL_W + GAP)
+    /// The left edge of panel `panel` (0 for the character's, 1 for the chest's). Alone, the chest's panel is the only
+    /// one, at the left edge.
+    fn panel_x(&self, panel: u32) -> f64 {
+        let index = if self.alone { panel.saturating_sub(1) } else { panel };
+        EDGE + f64::from(index) * (PANEL_W + GAP)
     }
 
     /// Panel `panel`'s rectangle (0 the character's, 1 the chest's).
     pub fn panel(&self, panel: u32) -> [f64; 4] {
-        self.at(Self::panel_x(panel), TITLE, PANEL_W, self.panel_h)
+        self.at(self.panel_x(panel), TITLE, PANEL_W, self.panel_h)
     }
 
-    /// The title, the entity's name: the character panel's left edge, on the title line's middle.
+    /// The title, the entity's name: the left panel's edge (the chest's, when alone), on the title line's middle.
     pub fn title(&self) -> [f64; 2] {
-        self.point(Self::panel_x(0), TITLE_MIDDLE)
+        self.point(self.panel_x(if self.alone { 1 } else { 0 }), TITLE_MIDDLE)
     }
 
     /// The "Character" label: the character panel's inner left, on the line under its top.
     pub fn character_label(&self) -> [f64; 2] {
-        self.point(Self::panel_x(0) + INNER, TITLE + LINE)
+        self.point(self.panel_x(0) + INNER, TITLE + LINE)
     }
 
     /// The status lamp (16 by 16), its middle at (20, 18) of the chest panel.
     pub fn lamp(&self) -> [f64; 4] {
-        self.at(Self::panel_x(1) + LAMP_X - LAMP / 2.0, TITLE + LINE - LAMP / 2.0, LAMP, LAMP)
+        self.at(self.panel_x(1) + LAMP_X - LAMP / 2.0, TITLE + LINE - LAMP / 2.0, LAMP, LAMP)
     }
 
     /// The status text's left edge, on the line under the chest panel's top, 32 in.
     pub fn status_text(&self) -> [f64; 2] {
-        self.point(Self::panel_x(1) + STATUS_X, TITLE + LINE)
+        self.point(self.panel_x(1) + STATUS_X, TITLE + LINE)
     }
 
     /// The preview: 400 by 152 at (12, 36) of the chest panel.
     pub fn preview(&self) -> [f64; 4] {
-        self.at(Self::panel_x(1) + INNER, TITLE + TOP, PREVIEW_W, PREVIEW_H)
+        self.at(self.panel_x(1) + INNER, TITLE + TOP, PREVIEW_W, PREVIEW_H)
     }
 
     /// The cell `index` (0-based) of a grid of ten to a row, from the top left (`x`, `top`) in interface pixels.
@@ -262,30 +277,30 @@ impl Layout {
     pub fn slot(&self, role: Role, slot: u32) -> [f64; 4] {
         let index = slot.saturating_sub(1);
         match role {
-            Role::Chest => self.cell(Self::panel_x(1) + INNER, TITLE + SLOTS_TOP, index),
-            _ => self.cell(Self::panel_x(0) + INNER, TITLE + TOP, index),
+            Role::Chest => self.cell(self.panel_x(1) + INNER, TITLE + SLOTS_TOP, index),
+            _ => self.cell(self.panel_x(0) + INNER, TITLE + TOP, index),
         }
     }
 
     /// A rectangle given in the right panel's coordinates (interface pixels from its top left, as the machine's rows
     /// are), in window pixels.
     pub fn right_at(&self, x: f64, y: f64, w: f64, h: f64) -> [f64; 4] {
-        self.at(Self::panel_x(1) + x, TITLE + y, w, h)
+        self.at(self.panel_x(1) + x, TITLE + y, w, h)
     }
 
     /// A point given in the right panel's coordinates, in window pixels.
     pub fn right_point(&self, x: f64, y: f64) -> [f64; 2] {
-        self.point(Self::panel_x(1) + x, TITLE + y)
+        self.point(self.panel_x(1) + x, TITLE + y)
     }
 
     /// The limit button: the cell after the chest's last slot, when the window has one.
     pub fn limit_button(&self) -> Option<[f64; 4]> {
-        self.limit.then(|| self.cell(Self::panel_x(1) + INNER, TITLE + SLOTS_TOP, self.chest))
+        self.limit.then(|| self.cell(self.panel_x(1) + INNER, TITLE + SLOTS_TOP, self.chest))
     }
 
     /// The close button: its right edge at the chest panel's right, its middle on the title line's.
     pub fn close(&self) -> [f64; 4] {
-        let right = Self::panel_x(1) + PANEL_W;
+        let right = self.panel_x(1) + PANEL_W;
         self.at(right - CLOSE, TITLE_MIDDLE - CLOSE / 2.0, CLOSE, CLOSE)
     }
 
@@ -650,7 +665,7 @@ impl Geometry {
         limit: bool,
     ) -> Self {
         let layout = match machine {
-            Some(m) => Layout::sized(window, scale, character, m.bottom, 0, false, bar_height),
+            Some(m) => Layout::sized(window, scale, character, m.bottom, 0, false, bar_height, m.alone),
             None => Layout::new(window, scale, character, chest, limit, bar_height),
         };
         let rects = (1..=chest)
@@ -705,10 +720,18 @@ impl Geometry {
     pub fn slot(&self, role: Role, slot: u32) -> Option<[f64; 4]> {
         match role {
             Role::Chest => self.rects.get((slot as usize).checked_sub(1)?).copied().flatten(),
-            Role::Main => Some(self.layout.slot(Role::Main, slot)),
+            Role::Main => (!self.layout.alone()).then(|| self.layout.slot(Role::Main, slot)),
             // The machine's own places are the window's chest cells (see `Parts`); a role the window has no place for
             // is None, not the character's slot.
-            Role::Trash | Role::Input | Role::Output | Role::Fuel | Role::Burnt | Role::Modules => None,
+            Role::Trash
+            | Role::Input
+            | Role::Output
+            | Role::Fuel
+            | Role::Burnt
+            | Role::Modules
+            | Role::TurretAmmo
+            | Role::CarAmmo
+            | Role::Trunk => None,
         }
     }
 }
@@ -736,14 +759,18 @@ fn count_of(item: &Slot) -> u32 {
 fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Key, out: &mut Vec<UiQuad>) {
     let layout = &key.layout;
     let s = layout.scale();
-    let panels = [layout.panel(0), layout.panel(1)];
+    // Alone, the chest's panel is the window's only one.
+    let panels: Vec<[f64; 4]> =
+        if layout.alone() { vec![layout.panel(1)] } else { vec![layout.panel(0), layout.panel(1)] };
     inventory::frame(ui, out, gui, layout.window(), &panels, s);
     if let Some(font) = gui.fonts.get("heading-1") {
         inventory::label(ui, renderer, out, font, layout.title(), &key.title, TITLE_COLOUR, s);
     }
     if let Some(font) = gui.fonts.get("default") {
-        let text = view.words.ui("gui", "character");
-        inventory::label(ui, renderer, out, font, layout.character_label(), text, WHITE, s);
+        if !layout.alone() {
+            let text = view.words.ui("gui", "character");
+            inventory::label(ui, renderer, out, font, layout.character_label(), text, WHITE, s);
+        }
         if let Some(text) = status_text(view.words, &key.status) {
             inventory::label(ui, renderer, out, font, layout.status_text(), text, WHITE, s);
         }
@@ -761,7 +788,7 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
     // The hovered button's glow falls on its neighbours, so it is drawn last.
     let mut glow = None;
     inventory::close_button(ui, out, gui, &mut glow, layout.close(), key.hit == Some(Hit::Close), s);
-    for (i, item) in view.main.iter().enumerate() {
+    for (i, item) in view.main.iter().enumerate().filter(|_| !layout.alone()) {
         let slot = i as u32 + 1;
         let filter = view.filters.iter().find(|(f, _)| *f == slot).map(|(_, item)| item.as_str());
         let hovered = key.hit == Some(Hit::Slot { role: Role::Main, slot });
@@ -826,6 +853,7 @@ fn bar_style(gui: &GuiDb, kind: BarKind) -> Option<&BarStyle> {
         BarKind::Bonus => "bonus_progressbar",
         BarKind::Burning => "burning_progressbar",
         BarKind::Research => "progressbar",
+        BarKind::Heat => "heat_progressbar",
     };
     gui.bars.get(name)
 }
@@ -979,6 +1007,27 @@ fn draw_machine(
             let at = [right - width, rect[1] + rect[3] / 2.0];
             inventory::label(ui, renderer, out, font, at, &text, colour, s);
         }
+        // A heat bar's temperature is written as a production bar's percent is, in white.
+        if let (BarKind::Heat, Some(tc), Some(font)) = (bar.kind, machine.temperature, font_default) {
+            let text = machine::temperature_text(
+                view.words.ui("description", "temperature"),
+                view.words.ui("", "si-unit-degree-celsius"),
+                tc,
+            );
+            let width = ui.text_width(font, font.size * s as f32, &text) as f64;
+            let right = rect[0] + rect[2] - 8.0 * s;
+            let at = [right - width, rect[1] + rect[3] / 2.0];
+            inventory::label(ui, renderer, out, font, at, &text, WHITE, s);
+        }
+    }
+    for gun in &machine.guns {
+        if let Some(layers) = gui.icons.get(&gun.item) {
+            ui.icon(out, layers, layout.right_point(gun.rect[0], gun.rect[1]), s, 1.0);
+        }
+    }
+    if let (Some(y), Some(font)) = (machine.trunk_label, font_default) {
+        let text = view.words.ui("gui-car", "trunk");
+        inventory::label(ui, renderer, out, font, layout.right_point(left, y), text, WHITE, s);
     }
     for (position, (cell, item)) in machine.cells.iter().zip(&items).enumerate() {
         let rect = layout.right_at(cell.rect[0], cell.rect[1], cell.rect[2], cell.rect[3]);
@@ -1013,6 +1062,7 @@ fn draw_machine(
             let picture = match cell.class {
                 Class::Module => gui.sprites.get("empty_module_slot"),
                 Class::Fuel => gui.empty_fuel.as_ref(),
+                Class::Ammo => gui.sprites.get("empty_ammo_slot"),
                 _ => None,
             };
             if let Some(picture) = picture {
@@ -1317,6 +1367,7 @@ mod tests {
             0.0,
             None,
             &[],
+            None,
         );
         let parts = Parts::of(&GuiState { slots: vec![("input".into(), vec![None])], ..Default::default() });
         let geometry = Geometry::new((1856, 1016), 1.0, 90, 96.0, Some(&machine), &parts, 1, false);
@@ -1344,7 +1395,7 @@ mod tests {
             craft: Some(unleashed_protocol::Craft { ingredients: vec![fluid], products: Vec::new(), seconds: 1.0 }),
             ..Default::default()
         };
-        let machine = Machine::new(&crafter, machine::Kind::Crafter, 0.0, None, &[]);
+        let machine = Machine::new(&crafter, machine::Kind::Crafter, 0.0, None, &[], None);
         let geometry = Geometry::new((1856, 1016), 1.0, 90, 96.0, Some(&machine), &Parts::default(), 0, false);
         assert_eq!(geometry.fluids.len(), 1);
         assert_eq!(geometry.fluids[0].name, "water");
@@ -1357,8 +1408,14 @@ mod tests {
 
     #[test]
     fn a_bar_is_redrawn_only_when_its_width_in_pixels_changes() {
-        let mut machine =
-            Machine::new(&GuiState { progress: Some(500), ..Default::default() }, machine::Kind::Drill, 0.0, None, &[]);
+        let mut machine = Machine::new(
+            &GuiState { progress: Some(500), ..Default::default() },
+            machine::Kind::Drill,
+            0.0,
+            None,
+            &[],
+            None,
+        );
         let before = quantised(&machine, 1.0);
         machine.bars[0].fill = 0.5004;
         assert_eq!(quantised(&machine, 1.0), before, "a sub-pixel move keeps the drawing");
@@ -1373,5 +1430,28 @@ mod tests {
         assert_eq!(bar_fill(bar, 0.004), None, "less than a pixel is nothing");
         assert_eq!(bar_fill(bar, 0.5), Some([10.0, 20.0, 100.0, 24.0]), "half the width, from the left");
         assert_eq!(bar_fill(bar, 2.0), Some(bar), "a full bar is the whole bar");
+    }
+
+    #[test]
+    fn a_window_alone_has_the_chest_panel_only_and_no_character_slots() {
+        let l = Layout::sized((1856, 1016), 1.0, 80, 220.0, 0, false, 96.0, true);
+        assert_eq!(l.window(), [704.0, 318.0, 448.0, 284.0], "448 wide, and 284 high with its panel of 232");
+        assert_eq!(l.panel(1), [716.0, 358.0, 424.0, 232.0]);
+        assert_eq!(l.title()[0], 716.0, "the title at the panel's left edge");
+        assert_eq!(l.close()[0] + l.close()[2], 1140.0, "the close button ends at the panel's right");
+        assert_eq!(l.hit((748.0, 414.0), &[]), Some(Hit::Window), "a character's slot would be here");
+        let heat = unleashed_assets::gui::HeatRange { start: 15.0, max: 500.0 };
+        let boiler = Machine::new(
+            &GuiState { temperature: Some(1500), ..Default::default() },
+            machine::Kind::Boiler,
+            0.0,
+            None,
+            &[],
+            Some(heat),
+        );
+        assert!(boiler.alone);
+        let geometry = Geometry::new((1856, 1016), 1.0, 80, 96.0, Some(&boiler), &Parts::default(), 0, false);
+        assert_eq!(geometry.slot(Role::Main, 1), None, "no character slots alone");
+        assert_eq!(geometry.layout.window(), [704.0, 318.0, 448.0, 284.0]);
     }
 }

@@ -147,6 +147,24 @@ pub struct GuiDb {
     pub resource_icons: HashMap<String, Vec<Layer>>,
     /// The empty fuel slot's picture: `burner-usage` `fuel`'s `empty_slot_sprite`.
     pub empty_fuel: Option<Layer>,
+    /// Each `reactor`'s and heat-driven `boiler`'s temperature range, by entity name.
+    pub heat: HashMap<String, HeatRange>,
+}
+
+/// What a heat bar runs from and to, in degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeatRange {
+    pub start: f64,
+    pub max: f64,
+}
+
+/// A heat range from a prototype's heat part (`heat_buffer`, or a heat boiler's `energy_source`): it starts at its
+/// `default_temperature` (15 when it has none) and runs to its `max_temperature`. None without a maximum, or when the
+/// maximum is not above the start.
+fn heat_range(part: &Value) -> Option<HeatRange> {
+    let start = part.get("default_temperature").and_then(Value::as_f64).unwrap_or(15.0);
+    let max = part.get("max_temperature").and_then(Value::as_f64)?;
+    (max > start).then_some(HeatRange { start, max })
 }
 
 /// A bar colour, RGBA 0-1, from `[r, g, b]` (or with `a`) or an object with any of `r`, `g`, `b` and `a`. A missing
@@ -683,6 +701,17 @@ impl GuiDb {
             let icon = icon_layers(proto).unwrap_or_default();
             db.technologies.insert(name.clone(), Technology { icon, packs: technology_packs(proto) });
         }
+        for (name, proto) in dump.get("reactor").and_then(Value::as_object).into_iter().flatten() {
+            if let Some(range) = proto.get("heat_buffer").and_then(heat_range) {
+                db.heat.insert(name.clone(), range);
+            }
+        }
+        for (name, proto) in dump.get("boiler").and_then(Value::as_object).into_iter().flatten() {
+            let source = proto.get("energy_source").filter(|s| s.get("type").and_then(Value::as_str) == Some("heat"));
+            if let Some(range) = source.and_then(heat_range) {
+                db.heat.insert(name.clone(), range);
+            }
+        }
         db.empty_fuel = dump
             .get("burner-usage")
             .and_then(|b| b.get("fuel"))
@@ -1168,6 +1197,28 @@ mod tests {
 
     /// The real dump's quickbar styles, icons and leftovers. Reads the dump named by the environment variable
     /// `UNLEASHED_DUMP` (a file of the game's data), and does nothing without it: run with `--ignored --nocapture`.
+    #[test]
+    fn a_reactor_and_a_heat_boiler_have_their_heat_range_and_a_burner_boiler_none() {
+        let dump = serde_json::json!({
+            "reactor": {
+                "nuclear-reactor": { "heat_buffer": { "max_temperature": 1000 } },
+                "hot-reactor": { "heat_buffer": { "default_temperature": 20, "max_temperature": 500 } },
+                "cold-reactor": { "heat_buffer": { "max_temperature": 10 } }
+            },
+            "boiler": {
+                "burner-boiler": { "energy_source": { "type": "burner", "max_temperature": 1000 } },
+                "heat-boiler": { "energy_source": { "type": "heat", "default_temperature": 15, "max_temperature": 500 } }
+            }
+        });
+        let db = GuiDb::from_dump(&dump);
+        assert_eq!(db.heat["nuclear-reactor"], HeatRange { start: 15.0, max: 1000.0 }, "no default: 15");
+        assert_eq!(db.heat["hot-reactor"], HeatRange { start: 20.0, max: 500.0 });
+        assert!(!db.heat.contains_key("cold-reactor"), "a maximum not above the start is left out");
+        assert!(!db.heat.contains_key("burner-boiler"), "a burner boiler has no heat range");
+        assert_eq!(db.heat["heat-boiler"], HeatRange { start: 15.0, max: 500.0 });
+        assert!(GuiDb::from_dump(&Value::Null).heat.is_empty());
+    }
+
     #[test]
     fn the_module_set_is_the_prototypes_of_the_module_type() {
         // A module by its type, under any name; an item of another type is not one, and a mod's module counts too.

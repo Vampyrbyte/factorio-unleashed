@@ -11,8 +11,8 @@ use unleashed_assets::fluid::{self, Flow};
 use unleashed_assets::machines::STATUS_COUNT;
 use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
-    BeltShape, EntityGraphics, GraphicsDb, Install, Layer, LayerKind, ModuleLook, RenderLayer, Selector, SpriteLoader,
-    SpriteRect, Visualisation, WorkingGraphics, resource_stage,
+    BeltShape, EntityGraphics, GraphicsDb, Install, Layer, LayerKind, ModuleLook, MoverKind, RenderLayer, Selector,
+    SpriteLoader, SpriteRect, Visualisation, WorkingGraphics, pose, resource_stage,
 };
 use unleashed_render::{
     AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISC, SPRITE_DISPLAY, SPRITE_GHOST,
@@ -539,10 +539,12 @@ impl Graphics {
     }
 
     /// An entity's picture layers for a window (its default pose, direction and variation), cached. None when it has no
-    /// graphics, or they are not read yet.
+    /// graphics, or they are not read yet. A car's is its running pose: the default pose leaves out its turret.
     pub fn entity_picture(&mut self, name: &str) -> Option<Arc<Vec<Layer>>> {
         let db = self.db.as_ref()?;
-        Self::resolve_layers(db, &mut self.resolved, name, Selector::default())
+        let car = db.entities.get(name)?.mover.as_ref().is_some_and(|m| m.kind == MoverKind::Car);
+        let selector = if car { Selector { pose: pose::RUNNING, ..Default::default() } } else { Selector::default() };
+        Self::resolve_layers(db, &mut self.resolved, name, selector)
     }
 
     /// A prototype's mover animations, if it has any (characters, units, cars).

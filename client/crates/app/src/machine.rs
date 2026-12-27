@@ -1,8 +1,9 @@
 //! The machine window's rows: what a machine's screen shows below its preview, for a crafter, a furnace, a lab, a
-//! drill and a boiler. Pure: [`Machine::new`] makes the rows' cells, bars, dividers and lines from the screen, and
-//! `chest.rs` draws them. Positions are the game's, at interface scale 1, from the right panel's top left (the first
-//! row is at 196, below the preview).
+//! drill, a boiler, a reactor, an ammo turret and a car. Pure: [`Machine::new`] makes the rows' cells, bars, dividers
+//! and lines from the screen, and `chest.rs` draws them. Positions are the game's, at interface scale 1, from the right
+//! panel's top left (the first row is at 196, below the preview).
 
+use unleashed_assets::gui::HeatRange;
 use unleashed_protocol::{GuiState, Part, Role};
 use unleashed_world::Parts;
 
@@ -35,6 +36,15 @@ pub const BOX_PERCENT: (f64, f64) = (379.0, 38.0);
 /// The craft and drill bar's height, and a bar's height of the fuel and the bonus.
 const PROGRESS_H: f64 = 24.0;
 const BAR_H: f64 = 8.0;
+/// A heat bar's width (the content's full width).
+const HEAT_W: f64 = 400.0;
+/// A vehicle's gun part: its height, the gun's offset in its cell, and the trunk's label and cells below its top.
+const GUN_PART_H: f64 = 72.0;
+const GUN_INSET: f64 = 4.0;
+const TRUNK_LABEL: f64 = 10.0;
+const TRUNK_CELLS: f64 = 28.0;
+/// The trunk's cells to a row.
+const TRUNK_ROW: u32 = 10;
 
 /// What kind of machine a screen is, from its prototype's type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +54,9 @@ pub enum Kind {
     Lab,
     Drill,
     Boiler,
+    Reactor,
+    Turret,
+    Vehicle,
 }
 
 impl Kind {
@@ -55,12 +68,16 @@ impl Kind {
             "lab" => Some(Kind::Lab),
             "mining-drill" => Some(Kind::Drill),
             "boiler" => Some(Kind::Boiler),
+            "reactor" => Some(Kind::Reactor),
+            "ammo-turret" => Some(Kind::Turret),
+            "car" => Some(Kind::Vehicle),
             _ => None,
         }
     }
 }
 
-/// What a cell is for: an ingredient, a product, a fuel, a burnt result, a module or a lab's pack.
+/// What a cell is for: an ingredient, a product, a fuel, a burnt result, a module, a lab's pack, an ammo (a turret's
+/// or a vehicle's gun ammo) or a vehicle's trunk slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     Ingredient,
@@ -69,6 +86,8 @@ pub enum Class {
     Burnt,
     Module,
     Pack,
+    Ammo,
+    Trunk,
 }
 
 /// What a craft (or a lab's pack) needs or makes: an item or a fluid, and its amount for one craft.
@@ -115,6 +134,8 @@ pub enum BarKind {
     Burning,
     /// A lab's research progress (its percent is written in the box).
     Research,
+    /// A reactor's or heat boiler's temperature (its text is written in it, from `Machine::temperature`).
+    Heat,
 }
 
 /// A bar: its rectangle, the filled part (0 to 1) and the whole percent written in it, when it has one.
@@ -151,6 +172,13 @@ pub struct ResearchBox {
     pub percent: u32,
 }
 
+/// A vehicle's gun: its rectangle (over its ammo cell) and the gun item's name (its icon is drawn).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gun {
+    pub rect: [f64; 4],
+    pub item: String,
+}
+
 /// A machine's window content, below the preview: its dividers, cells, bars and lines, and the bottom of its rows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Machine {
@@ -166,6 +194,14 @@ pub struct Machine {
     pub mined: Option<Mined>,
     /// A lab's research box.
     pub research: Option<ResearchBox>,
+    /// The temperature written in the heat bar, in hundredths of a degree.
+    pub temperature: Option<u32>,
+    /// A vehicle's guns, each over its ammo cell.
+    pub guns: Vec<Gun>,
+    /// The middle of the "Trunk" line, when there is a trunk.
+    pub trunk_label: Option<f64>,
+    /// Whether the window has this one panel only, without the character's (a heat exchanger's).
+    pub alone: bool,
 }
 
 /// Whether the screen has a role (the bridge sends the roles an entity has).
@@ -226,6 +262,12 @@ pub fn fluid_rate(hundredths: u32) -> String {
     format!("{text}/s")
 }
 
+/// A heat bar's text from the word, the unit and a temperature in hundredths of a degree, with two decimals:
+/// `Temperature: 129.73 °C`.
+pub fn temperature_text(word: &str, unit: &str, hundredths: u32) -> String {
+    format!("{word}: {:.2} {unit}", f64::from(hundredths) / 100.0)
+}
+
 /// What a machine's joined slot takes from a click (see `inventory::SlotsView::accepts`): anything (the bridge
 /// decides), nothing (a product or a burnt result), only one item (a crafter's ingredient or a lab's pack), or a module
 /// (room for one, whatever the stack size).
@@ -268,6 +310,14 @@ struct Rows {
     bottom: f64,
 }
 
+/// The top of the next part of a vehicle's rows: [`TOP`] for the first (`end` None), else under a divider after `end`.
+fn part_top(rows: &mut Rows, end: Option<f64>) -> f64 {
+    match end {
+        Some(end) => rows.next(end, true),
+        None => TOP,
+    }
+}
+
 impl Rows {
     /// The bottom of a row at `top` of `height`, which is then the content's bottom.
     fn end(&mut self, top: f64, height: f64) -> f64 {
@@ -290,13 +340,15 @@ impl Rows {
 impl Machine {
     /// Lays out a machine's window. `elapsed` is the seconds since the screen's last `gui`, for the bars' progress
     /// between messages. `research` is the research in progress (`rs`), and `research_packs` the packs it needs (the
-    /// lab's cells the research needs are marked).
+    /// lab's cells the research needs are marked). `heat` is the entity's temperature range (see `GuiDb::heat`), for
+    /// its heat bar.
     pub fn new(
         gui: &GuiState,
         kind: Kind,
         elapsed: f64,
         research: Option<(&str, u32)>,
         research_packs: &[String],
+        heat: Option<HeatRange>,
     ) -> Self {
         let working = gui.status.as_deref() == Some("working");
         let mut m = Machine {
@@ -308,6 +360,10 @@ impl Machine {
             recipe: None,
             mined: None,
             research: None,
+            temperature: None,
+            guns: Vec::new(),
+            trunk_label: None,
+            alone: false,
         };
         let mut rows = Rows { dividers: Vec::new(), bottom: TOP };
         match kind {
@@ -393,13 +449,96 @@ impl Machine {
                     m.module_row(gui, &mut rows, modules);
                 }
             }
-            Kind::Boiler => {
-                m.fuel_row(gui, &mut rows, TOP);
+            Kind::Boiler => match gui.temperature {
+                // A heat boiler has no fuel: its heat bar is its window, alone.
+                Some(tc) if !has(gui, "fuel") => {
+                    m.alone = true;
+                    m.heat_row(tc, &mut rows, TOP, heat);
+                }
+                _ => {
+                    m.fuel_row(gui, &mut rows, TOP);
+                }
+            },
+            Kind::Reactor => {
+                let top = if has(gui, "fuel") {
+                    let end = m.fuel_row(gui, &mut rows, TOP);
+                    rows.next(end, false)
+                } else {
+                    TOP
+                };
+                if let Some(tc) = gui.temperature {
+                    m.heat_row(tc, &mut rows, top, heat);
+                }
             }
+            Kind::Turret => {
+                for i in 0..role_len(gui, "turret_ammo") {
+                    let rect = [LEFT + CELL * i as f64, TOP, CELL, CELL];
+                    m.cells.push(Cell::plain(rect, Class::Ammo, Some((Role::TurretAmmo, i + 1))));
+                }
+                rows.end(TOP, CELL);
+            }
+            Kind::Vehicle => m.vehicle_rows(gui, &mut rows),
         }
         m.dividers = rows.dividers;
         m.bottom = rows.bottom;
         m
+    }
+
+    /// The heat bar at `top` for a temperature `tc` (hundredths of a degree), filled from `heat`'s range (empty when
+    /// there is none). Returns the bar's end.
+    fn heat_row(&mut self, tc: u32, rows: &mut Rows, top: f64, heat: Option<HeatRange>) -> f64 {
+        self.temperature = Some(tc);
+        let fill = heat
+            .filter(|h| h.max > h.start)
+            .map_or(0.0, |h| ((f64::from(tc) / 100.0 - h.start) / (h.max - h.start)).clamp(0.0, 1.0));
+        self.bars.push(Bar { rect: [LEFT, top, HEAT_W, PROGRESS_H], kind: BarKind::Heat, fill, percent: None });
+        rows.end(top, PROGRESS_H)
+    }
+
+    /// A vehicle's rows: its fuel row, its guns with their ammo, and its trunk, each after the one before with a divider
+    /// between (none before the first), as many of them as the screen has.
+    fn vehicle_rows(&mut self, gui: &GuiState, rows: &mut Rows) {
+        let mut end = None;
+        if has(gui, "fuel") {
+            let top = part_top(rows, end);
+            end = Some(self.fuel_row(gui, rows, top));
+        }
+        if has(gui, "car_ammo") {
+            let top = part_top(rows, end);
+            end = Some(self.gun_row(gui, rows, top));
+        }
+        if has(gui, "trunk") {
+            let top = part_top(rows, end);
+            self.trunk_part(gui, rows, top);
+        }
+    }
+
+    /// The gun part at `top`: each gun's icon over its ammo cell (the cells from the left, the guns for as many of them
+    /// as there are guns), 72 high. Returns the part's end.
+    fn gun_row(&mut self, gui: &GuiState, rows: &mut Rows, top: f64) -> f64 {
+        let ammo = role_len(gui, "car_ammo");
+        for (i, item) in gui.guns.iter().take(ammo as usize).enumerate() {
+            let rect = [LEFT + CELL * i as f64 + GUN_INSET, top, ICON, ICON];
+            self.guns.push(Gun { rect, item: item.clone() });
+        }
+        for i in 0..ammo {
+            let rect = [LEFT + CELL * i as f64, top + ICON, CELL, CELL];
+            self.cells.push(Cell::plain(rect, Class::Ammo, Some((Role::CarAmmo, i + 1))));
+        }
+        rows.end(top, GUN_PART_H)
+    }
+
+    /// The trunk part at `top`: the "Trunk" line, then the trunk's cells ten to a row. Returns the part's end.
+    fn trunk_part(&mut self, gui: &GuiState, rows: &mut Rows, top: f64) -> f64 {
+        self.trunk_label = Some(top + TRUNK_LABEL);
+        let cells_top = top + TRUNK_CELLS;
+        let trunk = role_len(gui, "trunk");
+        for i in 0..trunk {
+            let (row, col) = (i / TRUNK_ROW, i % TRUNK_ROW);
+            let rect = [LEFT + CELL * f64::from(col), cells_top + CELL * f64::from(row), CELL, CELL];
+            self.cells.push(Cell::plain(rect, Class::Trunk, Some((Role::Trunk, i + 1))));
+        }
+        rows.end(cells_top, CELL * f64::from(trunk.div_ceil(TRUNK_ROW)))
     }
 
     /// The craft row at `top`: a cell for each ingredient from the left and each product ending at the right, and the
@@ -570,7 +709,7 @@ mod tests {
             slots: vec![slots("modules", 2)],
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[]);
+        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None);
         assert_eq!(m.recipe.as_ref().map(|r| r.top), Some(196.0));
         assert_eq!(m.dividers, [244.0, 304.0]);
         assert_eq!(m.cells[0].rect, [12.0, 256.0, 40.0, 40.0], "the ingredient from x 12");
@@ -590,12 +729,12 @@ mod tests {
             progress: Some(500),
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[]);
+        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None);
         let bar = &m.bars[0];
         assert_eq!(bar.rect, [60.0, 264.0, 304.0, 24.0], "from 8 past the ingredient to 8 short of the product");
         assert_eq!((bar.percent, bar.fill), (Some(50), 0.5));
         gui.bonus = Some((100, 40));
-        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[]);
+        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None);
         assert_eq!(m.bars[0].rect[1], 258.0, "at 2 into the row with a bonus");
         assert_eq!(m.bars[1].rect[1], 286.0, "the bonus bar at 30 into the row");
         assert_eq!(m.bars[1].fill, 0.04);
@@ -607,7 +746,7 @@ mod tests {
             slots: vec![slots("input", 1), slots("output", 1), slots("fuel", 1), slots("burnt", 0)],
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Furnace, 0.0, None, &[]);
+        let m = Machine::new(&gui, Kind::Furnace, 0.0, None, &[], None);
         assert_eq!(m.recipe.as_ref().map(|r| (r.top, r.height, r.name.is_none())), Some((196.0, 28.0, true)));
         assert_eq!(m.dividers, [232.0, 292.0], "the craft row at 244 is 40 high: its divider 8 after");
         assert!(m.cells.iter().any(|c| c.class == Class::Fuel && c.rect[1] == 304.0), "the fuel row at 304");
@@ -630,12 +769,12 @@ mod tests {
             slots: vec![slots("input", 1), slots("output", 1), slots("fuel", 1)],
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Furnace, 0.0, None, &[]);
+        let m = Machine::new(&gui, Kind::Furnace, 0.0, None, &[], None);
         assert_eq!(m.dividers, [236.0, 296.0]);
         assert_eq!(m.recipe.as_ref().map(|r| r.height), Some(32.0));
         assert!(m.cells.iter().any(|c| c.class == Class::Fuel && c.rect[1] == 308.0));
         let previous = GuiState { previous: Some("gear".into()), ..Default::default() };
-        let m = Machine::new(&previous, Kind::Furnace, 0.0, None, &[]);
+        let m = Machine::new(&previous, Kind::Furnace, 0.0, None, &[], None);
         assert_eq!(m.recipe.as_ref().and_then(|r| r.name.clone()), Some("gear".to_string()));
     }
 
@@ -648,7 +787,7 @@ mod tests {
             ..Default::default()
         };
         let needed = ["logistic-science-pack".to_string()];
-        let m = Machine::new(&gui, Kind::Lab, 0.0, Some(("automation-2", 250)), &needed);
+        let m = Machine::new(&gui, Kind::Lab, 0.0, Some(("automation-2", 250)), &needed, None);
         assert!(m.dividers.is_empty());
         assert_eq!(m.research.as_ref().map(|r| (r.top, r.percent)), Some((196.0, 25)));
         let packs: Vec<&Cell> = m.cells.iter().filter(|c| c.class == Class::Pack).collect();
@@ -663,14 +802,14 @@ mod tests {
     #[test]
     fn a_lab_without_research_shows_none_at_zero() {
         let gui = GuiState { lab: Some(vec![]), ..Default::default() };
-        let m = Machine::new(&gui, Kind::Lab, 0.0, None, &[]);
+        let m = Machine::new(&gui, Kind::Lab, 0.0, None, &[], None);
         assert_eq!(m.research, Some(ResearchBox { top: 196.0, name: None, percent: 0 }));
     }
 
     #[test]
     fn a_drill_without_a_target_has_bars_to_404_and_no_icon() {
         let gui = GuiState { progress: Some(300), ..Default::default() };
-        let m = Machine::new(&gui, Kind::Drill, 0.0, None, &[]);
+        let m = Machine::new(&gui, Kind::Drill, 0.0, None, &[], None);
         assert_eq!(m.bars[0].rect, [12.0, 196.0, 392.0, 24.0]);
         assert_eq!(m.mined, None);
         assert_eq!(m.bottom, 220.0);
@@ -685,7 +824,7 @@ mod tests {
             slots: vec![slots("fuel", 1)],
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Drill, 0.0, None, &[]);
+        let m = Machine::new(&gui, Kind::Drill, 0.0, None, &[], None);
         assert_eq!(m.dividers, [240.0]);
         assert!(m.cells.iter().any(|c| c.rect[1] == 252.0), "the fuel row at 252");
         assert_eq!(m.mined, Some(Mined::Resource("iron-ore".into())));
@@ -695,7 +834,7 @@ mod tests {
     #[test]
     fn a_fluid_drill_shows_its_rate() {
         let gui = GuiState { target: Some("crude-oil".into()), yield_rate: Some(990), ..Default::default() };
-        let m = Machine::new(&gui, Kind::Drill, 0.0, None, &[]);
+        let m = Machine::new(&gui, Kind::Drill, 0.0, None, &[], None);
         assert_eq!(m.mined, Some(Mined::Fluid("9.9/s".into())));
     }
 
@@ -703,7 +842,7 @@ mod tests {
     fn a_boiler_has_its_fuel_row_at_the_top() {
         let gui =
             GuiState { slots: vec![slots("fuel", 1), slots("burnt", 1)], burning: Some(250), ..Default::default() };
-        let m = Machine::new(&gui, Kind::Boiler, 0.0, None, &[]);
+        let m = Machine::new(&gui, Kind::Boiler, 0.0, None, &[], None);
         assert_eq!(m.bottom, 236.0);
         assert_eq!(m.bars[0].fill, 0.25);
         assert!(m.cells.iter().any(|c| c.class == Class::Burnt && c.rect[0] == 372.0));
@@ -720,7 +859,7 @@ mod tests {
             fluids: vec![("water".into(), 25), ("steam".into(), 5), ("steam".into(), 7)],
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[]);
+        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None);
         assert_eq!(m.cells[0].slot, None);
         assert_eq!(m.cells[0].fluid, Some(("water".into(), 25)));
         assert_eq!(m.cells[1].fluid, Some(("steam".into(), 7)), "a product's is the last of its name");
@@ -744,7 +883,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[]);
+        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None);
         let (ingredient, product) = (&m.cells[0], &m.cells[1]);
         assert_eq!(tone(ingredient, 1, Some("item_ingredient_shortage")), Tone::Red, "one of two is red too");
         assert_eq!(tone(ingredient, 2, Some("item_ingredient_shortage")), Tone::Normal);
@@ -756,7 +895,7 @@ mod tests {
     #[test]
     fn a_lab_pack_the_research_needs_is_red_while_it_is_missing() {
         let gui = GuiState { lab: Some(vec!["red".into(), "blue".into()]), ..Default::default() };
-        let m = Machine::new(&gui, Kind::Lab, 0.0, Some(("t", 0)), &["blue".to_string()]);
+        let m = Machine::new(&gui, Kind::Lab, 0.0, Some(("t", 0)), &["blue".to_string()], None);
         let (red, blue) = (&m.cells[0], &m.cells[1]);
         assert_eq!(tone(blue, 0, Some("missing_science_packs")), Tone::Red);
         assert_eq!(tone(blue, 1, Some("missing_science_packs")), Tone::Normal);
@@ -782,7 +921,7 @@ mod tests {
             ..Default::default()
         };
         let parts = Parts::of(&gui);
-        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[]);
+        let m = Machine::new(&gui, Kind::Crafter, 0.0, None, &[], None);
         assert_eq!(
             m.accepts(&parts),
             vec![Accept::Only("iron-plate".into()), Accept::Nothing, Accept::Module],
@@ -790,7 +929,102 @@ mod tests {
         );
         // A furnace's input takes anything: the bridge decides.
         let furnace = GuiState { slots: vec![("input".into(), vec![None])], ..Default::default() };
-        let f = Machine::new(&furnace, Kind::Furnace, 0.0, None, &[]);
+        let f = Machine::new(&furnace, Kind::Furnace, 0.0, None, &[], None);
         assert_eq!(f.accepts(&Parts::of(&furnace)), vec![Accept::Any]);
+    }
+
+    #[test]
+    fn a_reactor_has_its_fuel_row_and_its_heat_bar_under_it() {
+        let gui = GuiState {
+            slots: vec![slots("fuel", 1), slots("burnt", 1)],
+            burning: Some(500),
+            temperature: Some(12973),
+            ..Default::default()
+        };
+        let heat = HeatRange { start: 15.0, max: 1000.0 };
+        let m = Machine::new(&gui, Kind::Reactor, 0.0, None, &[], Some(heat));
+        assert_eq!(m.bars[0].rect, [60.0, 212.0, 304.0, 8.0], "the burning bar between the fuel and the burnt");
+        assert_eq!(m.bars[1].rect, [12.0, 244.0, 400.0, 24.0], "the heat bar 8 under the fuel row, no divider");
+        assert_eq!(m.bars[1].kind, BarKind::Heat);
+        assert!((m.bars[1].fill - 0.11648).abs() < 0.0001, "(129.73 - 15) / (1000 - 15)");
+        assert_eq!(m.bars[1].percent, None);
+        assert!(m.dividers.is_empty());
+        assert_eq!(m.bottom, 268.0);
+        assert_eq!(m.temperature, Some(12973));
+    }
+
+    #[test]
+    fn a_reactor_without_fuel_has_its_heat_bar_at_the_top_and_none_below_the_range_start() {
+        let gui = GuiState { temperature: Some(1500), ..Default::default() };
+        let m = Machine::new(&gui, Kind::Reactor, 0.0, None, &[], Some(HeatRange { start: 15.0, max: 1000.0 }));
+        assert_eq!(m.bars[0].rect, [12.0, 196.0, 400.0, 24.0]);
+        assert_eq!(m.bottom, 220.0);
+        let cold = GuiState { temperature: Some(1500), ..Default::default() };
+        let m = Machine::new(&cold, Kind::Reactor, 0.0, None, &[], None);
+        assert_eq!(m.bars[0].fill, 0.0, "no range: nothing filled");
+        let none = Machine::new(&GuiState::default(), Kind::Reactor, 0.0, None, &[], None);
+        assert!(none.bars.is_empty(), "no temperature: no heat bar");
+    }
+
+    #[test]
+    fn a_heat_boiler_is_its_heat_bar_alone_and_a_fuel_boiler_is_not() {
+        let heat = GuiState { temperature: Some(1500), ..Default::default() };
+        let m = Machine::new(&heat, Kind::Boiler, 0.0, None, &[], Some(HeatRange { start: 15.0, max: 1000.0 }));
+        assert_eq!(m.bars[0].rect, [12.0, 196.0, 400.0, 24.0]);
+        assert_eq!(m.bars[0].fill, 0.0, "15 is the start of the range");
+        assert!(m.alone);
+        assert_eq!(m.bottom, 220.0);
+        let fuel = GuiState { slots: vec![slots("fuel", 1)], temperature: Some(1500), ..Default::default() };
+        let m = Machine::new(&fuel, Kind::Boiler, 0.0, None, &[], None);
+        assert!(!m.alone, "a boiler with fuel is not alone");
+        assert!(m.bars.iter().all(|b| b.kind != BarKind::Heat), "and has no heat bar");
+    }
+
+    #[test]
+    fn an_ammo_turret_has_its_ammo_cells_from_the_left() {
+        let gui = GuiState { slots: vec![slots("turret_ammo", 1)], ..Default::default() };
+        let m = Machine::new(&gui, Kind::Turret, 0.0, None, &[], None);
+        assert_eq!(m.cells.len(), 1);
+        assert_eq!(m.cells[0].rect, [12.0, 196.0, 40.0, 40.0]);
+        assert_eq!(m.cells[0].class, Class::Ammo);
+        assert_eq!(m.cells[0].slot, Some((Role::TurretAmmo, 1)));
+        assert_eq!(m.bottom, 236.0);
+    }
+
+    #[test]
+    fn a_car_has_its_fuel_its_guns_and_ammo_and_its_trunk_with_dividers_between() {
+        let gui = GuiState {
+            slots: vec![slots("fuel", 1), slots("car_ammo", 1), slots("trunk", 80)],
+            guns: vec!["pistol".into()],
+            ..Default::default()
+        };
+        let m = Machine::new(&gui, Kind::Vehicle, 0.0, None, &[], None);
+        assert_eq!(m.dividers, [244.0, 336.0]);
+        assert_eq!(m.guns, [Gun { rect: [16.0, 256.0, 32.0, 32.0], item: "pistol".into() }]);
+        let ammo = m.cells.iter().find(|c| c.class == Class::Ammo).unwrap();
+        assert_eq!(ammo.rect, [12.0, 288.0, 40.0, 40.0]);
+        assert_eq!(ammo.slot, Some((Role::CarAmmo, 1)));
+        assert_eq!(m.trunk_label, Some(358.0));
+        let first = m.cells.iter().find(|c| c.slot == Some((Role::Trunk, 1))).unwrap();
+        assert_eq!(first.rect, [12.0, 376.0, 40.0, 40.0]);
+        let last = m.cells.iter().find(|c| c.slot == Some((Role::Trunk, 80))).unwrap();
+        assert_eq!(last.rect, [372.0, 656.0, 40.0, 40.0], "the eighth row, the tenth cell");
+        assert_eq!(m.bottom, 696.0);
+    }
+
+    #[test]
+    fn a_car_without_fuel_and_guns_has_no_dividers_and_its_trunk_at_the_top() {
+        let gui = GuiState { slots: vec![slots("trunk", 10)], ..Default::default() };
+        let m = Machine::new(&gui, Kind::Vehicle, 0.0, None, &[], None);
+        assert!(m.dividers.is_empty());
+        assert_eq!(m.trunk_label, Some(206.0));
+        assert_eq!(m.cells[0].rect, [12.0, 224.0, 40.0, 40.0]);
+        assert!(m.guns.is_empty());
+    }
+
+    #[test]
+    fn a_temperature_is_written_with_two_decimals() {
+        assert_eq!(temperature_text("Temperature", "°C", 12973), "Temperature: 129.73 °C");
+        assert_eq!(temperature_text("Temperature", "°C", 1500), "Temperature: 15.00 °C");
     }
 }

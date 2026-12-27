@@ -307,6 +307,11 @@ pub enum Role {
     Fuel,
     Burnt,
     Modules,
+    /// An ammo turret's ammo (`turret_ammo`).
+    TurretAmmo,
+    /// A car's or tank's gun ammo (`car_ammo`) and its trunk (`trunk`).
+    CarAmmo,
+    Trunk,
 }
 
 impl Role {
@@ -321,6 +326,9 @@ impl Role {
             Role::Fuel => "fuel",
             Role::Burnt => "burnt",
             Role::Modules => "modules",
+            Role::TurretAmmo => "turret_ammo",
+            Role::CarAmmo => "car_ammo",
+            Role::Trunk => "trunk",
         }
     }
 }
@@ -1291,6 +1299,8 @@ mod tests {
     fn the_machine_roles_have_their_protocol_names() {
         let names = [Role::Input, Role::Output, Role::Fuel, Role::Burnt, Role::Modules].map(Role::name);
         assert_eq!(names, ["input", "output", "fuel", "burnt", "modules"]);
+        let vehicles = [Role::TurretAmmo, Role::CarAmmo, Role::Trunk].map(Role::name);
+        assert_eq!(vehicles, ["turret_ammo", "car_ammo", "trunk"]);
     }
 
     #[test]

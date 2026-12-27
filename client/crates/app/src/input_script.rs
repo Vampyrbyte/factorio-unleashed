@@ -68,7 +68,7 @@ pub enum Step {
     /// Puts the mouse over the open chest window's limit button. As `Chest`.
     Limit,
     /// Puts the mouse over slot N (from 1) of the open machine window's joined place of role ROLE (`input`, `output`,
-    /// `fuel`, `burnt` or `modules`). As `Chest`: an error in the log while no machine window is open or the place is
+    /// `fuel`, `burnt`, `modules`, `turret_ammo`, `car_ammo` or `trunk`). As `Chest`: an error in the log while no machine window is open or the place is
     /// not one of its own.
     Machine(Role, u32),
     /// Puts the mouse over the open machine window's change-recipe button. As `Chest`.
@@ -314,7 +314,10 @@ fn parse_step(v: &Value) -> Result<Step> {
                 Some("fuel") => Role::Fuel,
                 Some("burnt") => Role::Burnt,
                 Some("modules") => Role::Modules,
-                _ => bail!("machine needs a role: input, output, fuel, burnt or modules"),
+                Some("turret_ammo") => Role::TurretAmmo,
+                Some("car_ammo") => Role::CarAmmo,
+                Some("trunk") => Role::Trunk,
+                _ => bail!("machine needs a role: input, output, fuel, burnt, modules, turret_ammo, car_ammo or trunk"),
             };
             Step::Machine(role, window_slot(&pair[1], "machine")?)
         }
@@ -560,6 +563,13 @@ mod tests {
         }
         assert_eq!(Step::Machine(Role::Modules, 3).to_string(), "machine modules 3");
         assert_eq!(Step::ChangeRecipe.to_string(), "change_recipe");
+    }
+
+    #[test]
+    fn a_machine_step_takes_a_vehicle_role() {
+        let script = Script::parse(r#"{"steps": [{"machine": ["trunk", 3]}]}"#).unwrap();
+        assert_eq!(script.steps, vec![Step::Machine(Role::Trunk, 3)]);
+        assert_eq!(Step::Machine(Role::CarAmmo, 1).to_string(), "machine car_ammo 1");
     }
 
     #[test]

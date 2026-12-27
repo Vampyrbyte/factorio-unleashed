@@ -259,7 +259,8 @@ pub type SlotList = Vec<Option<(String, u32)>>;
 /// in the burning item, thousandths), `target` (`mt`: a drill's mined entity), `yield_rate` (`mr`: a fluid
 /// resource's yield, hundredths a second), `fluids` (`fb`: each box's fluid and amount), `packs` (`ld`: each
 /// slot's pack durability left, thousandths), `recipes` (`rl` with `rg`: the recipes the machine can make) and
-/// `lab` (`li`: the packs a lab takes).
+/// `lab` (`li`: the packs a lab takes), `temperature` (`tc`: a reactor's or heat boiler's, hundredths of a degree) and
+/// `guns` (a vehicle's gun items, in the order of its ammo slots).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GuiState {
     pub unit: u64,
@@ -283,6 +284,10 @@ pub struct GuiState {
     pub packs: Vec<(u32, u32)>,
     pub recipes: Option<Vec<Recipe>>,
     pub lab: Option<Vec<String>>,
+    /// The temperature in hundredths of a degree (`tc`): a reactor's or a heat boiler's.
+    pub temperature: Option<u32>,
+    /// A vehicle's gun items, in the order of its ammo slots (`guns`).
+    pub guns: Vec<String>,
 }
 
 /// A machine's recipe as its window shows it (`rd`): the ingredients and products (averaged, as `rdet`'s are) and the
@@ -1251,6 +1256,8 @@ fn gui(v: &Value) -> GuiState {
             .collect(),
         recipes: machine_recipes(v),
         lab: list(v, "li").map(|l| l.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
+        temperature: num("tc"),
+        guns: array(v, "guns").iter().filter_map(|g| g.as_str().map(str::to_owned)).collect(),
     }
 }
 
@@ -1990,6 +1997,17 @@ mod tests {
         assert_eq!(recipes[1].order, "b");
         assert_eq!(recipes[1].subgroup, "a iron", "the subgroup entry is kept whole");
         assert_eq!(recipes[1].subgroup_order, "a iron");
+    }
+
+    #[test]
+    fn gui_reads_a_temperature_and_a_vehicle_s_guns() {
+        let line = r#"{"t":"gui","u":8,"kind":"car","tc":12973,"guns":["a","b"]}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.temperature, Some(12973));
+        assert_eq!(gui.guns, ["a".to_string(), "b".to_string()]);
+        let plain = r#"{"t":"gui","u":9,"kind":"car","guns":{}}"#;
+        let ServerMsg::Gui(gui) = parse_line(plain).unwrap().msg else { panic!("not gui") };
+        assert_eq!((gui.temperature, gui.guns.is_empty()), (None, true), "without them: none, and empty");
     }
 
     #[test]
