@@ -13,7 +13,7 @@ pub const COLUMNS: usize = 10;
 /// Rows of the grid in view at once (the grid is 10 by 10 cells).
 pub const VISIBLE_ROWS: usize = 10;
 /// A cell's size, and the most tabs in a tab row, at interface scale 1 (px).
-const CELL: f64 = 40.0;
+pub const CELL: f64 = 40.0;
 const TABS_PER_ROW: usize = 6;
 /// A tab row's height, at interface scale 1 (px).
 pub const TAB_H: f64 = 72.0;
@@ -34,6 +34,20 @@ pub struct Search {
 /// The rows of tabs a panel with `tabs` group tabs needs: at least one, six tabs to a row.
 pub fn tab_rows(tabs: usize) -> usize {
     tabs.div_ceil(TABS_PER_ROW).max(1)
+}
+
+/// A grid's places: its tab rows (0 for a grid with no tabs) and the rows of recipes in view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub tab_rows: usize,
+    pub rows: usize,
+}
+
+impl Shape {
+    /// The shape of a panel with `tabs` group tabs and the ten rows in view that the character's and the chooser's have.
+    pub fn full(tabs: usize) -> Self {
+        Self { tab_rows: tab_rows(tabs), rows: VISIBLE_ROWS }
+    }
 }
 
 /// One group of the crafting panel: its name and its rows of recipes, in the order the game shows them. A row holds
@@ -117,6 +131,7 @@ pub struct Grid {
     scale: f64,
     /// The panel's width in interface pixels.
     width: f64,
+    shape: Shape,
     tabs: usize,
     row_lens: Vec<usize>,
     scroll: usize,
@@ -125,14 +140,15 @@ pub struct Grid {
 }
 
 impl Grid {
-    /// The grid of the panel `panel` (x, y, width, height in window pixels) at window scale `scale`, with `tabs` group
-    /// tabs, the open page's `row_lens` (the recipes in each of its rows) and the first row in view `scroll`.
-    pub fn new(panel: [f64; 4], scale: f64, tabs: usize, row_lens: &[usize], scroll: usize) -> Self {
+    /// The grid of the panel `panel` (x, y, width, height in window pixels) at window scale `scale`, with `shape`,
+    /// `tabs` group tabs, the open page's `row_lens` (the recipes in each of its rows) and the first row in view `scroll`.
+    pub fn new(panel: [f64; 4], scale: f64, shape: Shape, tabs: usize, row_lens: &[usize], scroll: usize) -> Self {
         let width = if scale > 0.0 { panel[2] / scale } else { 0.0 };
         Self {
             origin: [panel[0], panel[1]],
             scale,
             width,
+            shape,
             tabs,
             row_lens: row_lens.to_vec(),
             scroll,
@@ -151,9 +167,19 @@ impl Grid {
         self.disabled.get(n).copied().unwrap_or(false)
     }
 
-    /// The top of the recipe grid in interface pixels: below the tab rows.
+    /// The top of the recipe grid in interface pixels: below the tab rows (with none, 72 higher than with one).
     fn grid_top(&self) -> f64 {
-        GRID_TOP + TAB_H * (tab_rows(self.tabs) - 1) as f64
+        GRID_TOP + TAB_H * (self.shape.tab_rows as f64 - 1.0)
+    }
+
+    /// How many rows of recipes are in view.
+    pub fn rows(&self) -> usize {
+        self.shape.rows
+    }
+
+    /// How many tabs are drawn and can be hit: all of them, or none when the grid has no tab rows.
+    pub fn tab_count(&self) -> usize {
+        if self.shape.tab_rows == 0 { 0 } else { self.tabs }
     }
 
     /// The width of a tab in interface pixels: the panel's width shared by the tabs of a row, which is up to six (so
@@ -200,7 +226,7 @@ impl Grid {
 
     /// The recess in interface pixels from the panel's top left: x, y, width, height.
     fn recess_local(&self) -> [f64; 4] {
-        [GRID_LEFT, self.grid_top(), CELL * COLUMNS as f64, CELL * VISIBLE_ROWS as f64]
+        [GRID_LEFT, self.grid_top(), CELL * COLUMNS as f64, CELL * self.shape.rows as f64]
     }
 
     /// Whether the point is over the recipe grid's recess (where the wheel scrolls).
@@ -211,7 +237,7 @@ impl Grid {
     /// What the point is over in the panel: a tab, or a recipe's cell (only where a recipe is). None elsewhere.
     pub fn hit(&self, point: (f64, f64)) -> Option<Hit> {
         let [x, y] = self.local(point)?;
-        let tab_bottom = TAB_H * tab_rows(self.tabs) as f64;
+        let tab_bottom = TAB_H * self.shape.tab_rows as f64;
         if y >= 0.0 && y < tab_bottom && x >= 0.0 && x < self.width {
             let row = (y / TAB_H) as usize;
             let col = (x / self.tab_width()) as usize;
@@ -304,15 +330,16 @@ impl Panel {
         self.scroll = 0;
     }
 
-    /// The scroll for a page of `rows` rows: the stored one, cut to the rows out of view.
-    pub fn scroll(&self, rows: usize) -> usize {
-        self.scroll.min(rows.saturating_sub(VISIBLE_ROWS))
+    /// The scroll for a page of `rows` rows with `visible` in view: the stored one, cut to the rows out of view.
+    pub fn scroll(&self, rows: usize, visible: usize) -> usize {
+        self.scroll.min(rows.saturating_sub(visible))
     }
 
-    /// Moves the scroll by `by` rows (up is negative) on a page of `rows` rows, within what is out of view.
-    pub fn scroll_by(&mut self, by: isize, rows: usize) {
-        let most = rows.saturating_sub(VISIBLE_ROWS) as isize;
-        self.scroll = (self.scroll(rows) as isize + by).clamp(0, most) as usize;
+    /// Moves the scroll by `by` rows (up is negative) on a page of `rows` rows with `visible` in view, within what is out
+    /// of view.
+    pub fn scroll_by(&mut self, by: isize, rows: usize, visible: usize) {
+        let most = rows.saturating_sub(visible) as isize;
+        self.scroll = (self.scroll(rows, visible) as isize + by).clamp(0, most) as usize;
     }
 }
 
@@ -374,10 +401,10 @@ mod tests {
     #[test]
     fn the_tabs_share_the_width_of_their_row() {
         // Four tabs: each a quarter of the 424 pixels (of 848 window pixels at scale 2).
-        let grid = Grid::new(panel(), 2.0, 4, &[], 0);
+        let grid = Grid::new(panel(), 2.0, Shape::full(4), 4, &[], 0);
         assert_eq!(grid.tab(1), [10.0 + 212.0, 20.0, 212.0, 144.0]);
         // More than six tabs: each is a sixth in every row, so the second row's tabs don't stretch.
-        let grid = Grid::new(panel(), 2.0, 8, &[], 0);
+        let grid = Grid::new(panel(), 2.0, Shape::full(8), 8, &[], 0);
         let sixth = 848.0 / 6.0;
         assert_eq!(grid.tab(0), [10.0, 20.0, sixth, 144.0], "the first row: a sixth each");
         assert_eq!(grid.tab(7), [10.0 + sixth, 20.0 + 144.0, sixth, 144.0], "the second row: a sixth too");
@@ -388,16 +415,16 @@ mod tests {
     #[test]
     fn the_grid_starts_below_the_tab_rows() {
         // One tab row: the recess at 84 pixels; two tab rows: at 156.
-        let one = Grid::new(panel(), 2.0, 6, &[], 0);
+        let one = Grid::new(panel(), 2.0, Shape::full(6), 6, &[], 0);
         assert_eq!(one.recess(), [10.0 + 24.0, 20.0 + 168.0, 800.0, 800.0]);
-        let two = Grid::new(panel(), 2.0, 7, &[], 0);
+        let two = Grid::new(panel(), 2.0, Shape::full(7), 7, &[], 0);
         assert_eq!(two.recess()[1], 20.0 + 2.0 * (84.0 + 72.0));
         assert!(!one.over_recess((10.0 + 24.0 + 1.0, 20.0 + 100.0)), "above the grid is the tabs' row");
     }
 
     #[test]
     fn a_cell_is_40_and_the_scroll_moves_the_rows_up() {
-        let grid = Grid::new(panel(), 1.0, 1, &[10, 10, 10], 1);
+        let grid = Grid::new(panel(), 1.0, Shape::full(1), 1, &[10, 10, 10], 1);
         assert_eq!(grid.cell(1, 0), [10.0 + 12.0, 20.0 + 84.0, 40.0, 40.0], "row 1 is the first in view");
         assert_eq!(grid.cell(0, 0)[1], 20.0 + 84.0 - 40.0, "the row above the view is out of it");
         let cell = grid.cell(2, 9);
@@ -406,7 +433,7 @@ mod tests {
 
     #[test]
     fn a_click_finds_a_tab_or_a_filled_cell_and_nothing_else() {
-        let grid = Grid::new(panel(), 1.0, 2, &[10, 3], 0);
+        let grid = Grid::new(panel(), 1.0, Shape::full(2), 2, &[10, 3], 0);
         let at = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
         let scaled = |g: &Grid, r: [f64; 4]| g.hit(at(r));
         assert_eq!(scaled(&grid, grid.tab(1)), Some(Hit::Tab(1)));
@@ -421,7 +448,7 @@ mod tests {
     #[test]
     fn with_a_scroll_the_row_is_counted_from_the_first_page_row() {
         let rows = [10usize; 12];
-        let grid = Grid::new(panel(), 1.0, 1, &rows, 2);
+        let grid = Grid::new(panel(), 1.0, Shape::full(1), 1, &rows, 2);
         // The first row in view is row 2; the cell below it is row 3.
         let [x, y, w, h] = grid.cell(2, 4);
         let centre = (x + w / 2.0, y + h / 2.0);
@@ -484,14 +511,14 @@ mod tests {
         let mut panel = Panel { group: None, scroll: 5, search: None };
         panel.open("g");
         assert_eq!((panel.group.as_deref(), panel.scroll), (Some("g"), 0));
-        panel.scroll_by(3, 12);
+        panel.scroll_by(3, 12, VISIBLE_ROWS);
         assert_eq!(panel.scroll, 2, "12 rows, 10 in view: 2 out of view");
-        panel.scroll_by(-5, 12);
+        panel.scroll_by(-5, 12, VISIBLE_ROWS);
         assert_eq!(panel.scroll, 0, "not above the top");
-        panel.scroll_by(1, 8);
+        panel.scroll_by(1, 8, VISIBLE_ROWS);
         assert_eq!(panel.scroll, 0, "a page that fits does not scroll");
         panel.scroll = 9;
-        assert_eq!(panel.scroll(10), 0, "cut to what there is");
+        assert_eq!(panel.scroll(10, VISIBLE_ROWS), 0, "cut to what there is");
     }
 
     #[test]
@@ -517,8 +544,30 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_with_no_tab_rows_has_no_tabs_and_a_recess_of_the_rows_it_is_given() {
+        let shape = Shape { tab_rows: 0, rows: 3 };
+        let grid = Grid::new(panel(), 1.0, shape, 2, &[10, 3, 1], 0);
+        assert_eq!(grid.tab_count(), 0, "no tab is drawn or hit");
+        assert_eq!(grid.recess()[3], 120.0, "three rows of 40");
+        assert_eq!(grid.recess()[1], 20.0 + 12.0, "from 12 below the panel's top");
+        let [x, y, w, h] = grid.cell(0, 0);
+        assert_eq!(grid.hit((x + w / 2.0, y + h / 2.0)), Some(Hit::Recipe { row: 0, col: 0 }));
+        assert_eq!(grid.hit((10.0 + 2.0, 20.0 + 2.0)), None, "where a tab would be is nothing");
+        assert!(!grid.over_recess((x + w / 2.0, grid.cell(3, 0)[1] + 20.0)), "the fourth row is out of the recess");
+    }
+
+    #[test]
+    fn a_grid_of_three_rows_with_a_tab_row_has_no_cell_below_its_third_row() {
+        let grid = Grid::new(panel(), 1.0, Shape { tab_rows: 1, rows: 3 }, 1, &[10, 10, 10, 10], 0);
+        let [x, y, w, h] = grid.cell(3, 0);
+        assert_eq!(grid.hit((x + w / 2.0, y + h / 2.0)), None, "the fourth row is out of the recess");
+        let [x, y, w, h] = grid.cell(2, 0);
+        assert_eq!(grid.hit((x + w / 2.0, y + h / 2.0)), Some(Hit::Recipe { row: 2, col: 0 }));
+    }
+
+    #[test]
     fn a_disabled_tab_can_not_be_hit() {
-        let grid = Grid::new([0.0, 0.0, 848.0, 992.0], 1.0, 2, &[], 0).disabled(vec![false, true]);
+        let grid = Grid::new([0.0, 0.0, 848.0, 992.0], 1.0, Shape::full(2), 2, &[], 0).disabled(vec![false, true]);
         assert!(grid.is_disabled(1) && !grid.is_disabled(0));
         let [x, y, w, h] = grid.tab(1);
         assert_eq!(grid.hit((x + w / 2.0, y + h / 2.0)), None, "a disabled tab is not a hit");

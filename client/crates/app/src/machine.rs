@@ -7,7 +7,7 @@ use unleashed_assets::gui::HeatRange;
 use unleashed_protocol::{GuiState, Part, Role};
 use unleashed_world::Parts;
 
-use crate::settings::{Settings, Widths};
+use crate::settings::{self, Settings, Widths};
 
 /// The first row's top, below the preview.
 pub const TOP: f64 = 196.0;
@@ -77,7 +77,7 @@ impl Kind {
             "mining-drill" => Some(Kind::Drill),
             "boiler" => Some(Kind::Boiler),
             "reactor" => Some(Kind::Reactor),
-            "ammo-turret" => Some(Kind::Turret),
+            "ammo-turret" | "electric-turret" | "fluid-turret" => Some(Kind::Turret),
             "car" => Some(Kind::Vehicle),
             "inserter" => Some(Kind::Inserter),
             "splitter" | "lane-splitter" => Some(Kind::Splitter),
@@ -489,7 +489,13 @@ impl Machine {
                     let rect = [LEFT + CELL * i as f64, TOP, CELL, CELL];
                     m.cells.push(Cell::plain(rect, Class::Ammo, Some((Role::TurretAmmo, i + 1))));
                 }
-                rows.end(TOP, CELL);
+                let ammo_end = rows.end(TOP, CELL);
+                // The targets come under the ammo after a divider (a gun turret's), else first.
+                if let Some(now) = gui.targets.clone() {
+                    let top = if has(gui, "turret_ammo") { rows.next(ammo_end, true) } else { TOP };
+                    rows.end(top, settings::TARGETS_H);
+                    m.settings = Some(Settings::Turret { top, now, widths: *widths });
+                }
             }
             Kind::Vehicle => m.vehicle_rows(gui, &mut rows),
             Kind::Inserter => {
@@ -1043,6 +1049,35 @@ mod tests {
         let m = Machine::new(&fuel, Kind::Boiler, 0.0, None, &[], None, &Widths::default());
         assert!(!m.alone, "a boiler with fuel is not alone");
         assert!(m.bars.iter().all(|b| b.kind != BarKind::Heat), "and has no heat bar");
+    }
+
+    #[test]
+    fn a_gun_turret_has_its_targets_under_its_ammo_after_a_divider() {
+        use unleashed_protocol::TurretTargets;
+        let gui = GuiState {
+            slots: vec![slots("turret_ammo", 1)],
+            targets: Some(TurretTargets { list: vec!["small-biter".into()], ignore: false }),
+            ..Default::default()
+        };
+        let m = Machine::new(&gui, Kind::Turret, 0.0, None, &[], None, &Widths::default());
+        assert_eq!(m.dividers, [244.0]);
+        assert_eq!(m.bottom, 353.0, "the targets' block of 97 from 256");
+        let s = m.settings.as_ref().expect("the targets");
+        assert_eq!(part_of(s, settings::Part::Target(2)), Some([52.0, 284.0, 40.0, 40.0]));
+    }
+
+    #[test]
+    fn an_electric_turret_has_its_targets_first_and_no_divider() {
+        use unleashed_protocol::TurretTargets;
+        let gui = GuiState { targets: Some(TurretTargets { list: Vec::new(), ignore: true }), ..Default::default() };
+        let m = Machine::new(&gui, Kind::Turret, 0.0, None, &[], None, &Widths::default());
+        assert!(m.dividers.is_empty() && m.cells.is_empty());
+        assert_eq!(m.bottom, 293.0, "the block from 196 is 97 high");
+        assert_eq!(Kind::of("electric-turret"), Some(Kind::Turret));
+        assert_eq!(Kind::of("fluid-turret"), Some(Kind::Turret));
+        let no_targets = GuiState::default();
+        let bare = Machine::new(&no_targets, Kind::Turret, 0.0, None, &[], None, &Widths::default());
+        assert!(bare.settings.is_none(), "no tgt: no targets");
     }
 
     #[test]

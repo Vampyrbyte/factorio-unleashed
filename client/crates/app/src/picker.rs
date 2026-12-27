@@ -1,18 +1,63 @@
-//! The item picker: the window a filter slot of an inserter or a splitter opens when it is pressed with an empty hand.
-//! It lists every item a player can choose, grouped as the crafting panel groups them (the same tabs, rows and cells as
-//! the recipe chooser), and a click on an item sets the slot's filter to it. Its window sits over the slot it was
-//! opened for, and its places are the chooser's, so it draws with the chooser's helpers.
+//! The item picker: the window a filter slot of an inserter or a splitter opens when it is pressed with an empty hand,
+//! and a turret's target slot, or a pump's fluid slot. It lists what the slot can take, grouped as the crafting panel
+//! groups them (the same tabs, rows and cells as the recipe chooser), and a click on a cell sets the slot. Its window
+//! sits over the slot it was opened for, and its places are the chooser's, so it draws with the chooser's helpers.
 
+use std::collections::HashMap;
+
+use unleashed_assets::Layer;
 use unleashed_assets::gui::{GuiDb, ItemPlace};
 use unleashed_protocol::Recipe;
 use unleashed_render::{Renderer, UiQuad};
 use unleashed_world::sort_recipes;
 
 use crate::chooser;
-use crate::crafting::{self, Page, Panel};
+use crate::crafting::{self, Page, Panel, Shape, VISIBLE_ROWS};
 use crate::inventory::{self, Modifiers};
 use crate::quickbar::Button;
 use crate::ui::Ui;
+
+/// The fluid picker shows at least this many rows, so that a short list still has room.
+const FLUID_ROWS: usize = 5;
+
+/// What the picker lists: the items (an inserter's or a splitter's filters), a turret's targets, or the fluids (a
+/// pump's filter). A source has its own lists, pictures and places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Items,
+    Targets,
+    Fluids,
+}
+
+impl Source {
+    /// The position of the source's lists among the three (see `App`).
+    pub fn index(self) -> usize {
+        match self {
+            Source::Items => 0,
+            Source::Targets => 1,
+            Source::Fluids => 2,
+        }
+    }
+}
+
+/// The source's pictures by name: its items' icons, the targets' entity icons, or the fluids' icons.
+pub fn icons(source: Source, gui: &GuiDb) -> &HashMap<String, Vec<Layer>> {
+    match source {
+        Source::Items => &gui.icons,
+        Source::Targets => &gui.target_icons,
+        Source::Fluids => &gui.fluid_icons,
+    }
+}
+
+/// The places of a picker of `source` whose pages are `pages`: the tab rows (none for the fluids, which are one group)
+/// and the rows in view, the most any of its groups has (at most ten; at least five for the fluids).
+pub fn shape(source: Source, pages: &[Page]) -> Shape {
+    let rows = pages.iter().map(|page| page.rows.len()).max().unwrap_or(0).min(VISIBLE_ROWS);
+    match source {
+        Source::Fluids => Shape { tab_rows: 0, rows: rows.max(FLUID_ROWS) },
+        Source::Items | Source::Targets => Shape { tab_rows: crafting::tab_rows(pages.len()), rows },
+    }
+}
 
 /// The items a player can choose, as recipes without parts (their names are the items'), sorted, and their pages. They
 /// are made again only when the number of items changes.
@@ -24,11 +69,15 @@ pub struct Items {
 }
 
 impl Items {
-    /// Makes the lists from the interface's items, when their number is not the one made last. Without an interface
-    /// there are no items.
-    pub fn update(&mut self, gui: Option<&GuiDb>) {
+    /// Makes the lists of `source` from the interface's places for it, when their number is not the one made last.
+    /// Without an interface there are no items.
+    pub fn update(&mut self, source: Source, gui: Option<&GuiDb>) {
         let places: &[ItemPlace] = match gui {
-            Some(gui) => &gui.items,
+            Some(gui) => match source {
+                Source::Items => &gui.items,
+                Source::Targets => &gui.targets,
+                Source::Fluids => &gui.fluids,
+            },
             None => &[],
         };
         if self.count == Some(places.len()) {
@@ -82,34 +131,37 @@ pub fn find(items: &Items, name: Option<&str>) -> Option<(String, usize, usize)>
     Some((group.clone(), row, col))
 }
 
-/// Scrolls `panel` just far enough that `row` of the open page is in view: it moves up to the row when the row is above
-/// the view, down to make it the last row when it is below, and not at all when it is in view.
-pub fn scroll_to(panel: &mut Panel, row: usize) {
+/// Scrolls `panel` just far enough that `row` of the open page is in view, with `visible` rows in view: it moves up to
+/// the row when the row is above the view, down to make it the last row when it is below, and not at all when it is in
+/// view.
+pub fn scroll_to(panel: &mut Panel, row: usize, visible: usize) {
     let top = panel.scroll;
     if row < top {
         panel.scroll = row;
-    } else if row >= top + crafting::VISIBLE_ROWS {
-        panel.scroll = row + 1 - crafting::VISIBLE_ROWS;
+    } else if row >= top + visible {
+        panel.scroll = row + 1 - visible;
     }
 }
 
-/// An open picker: the screen's unit, the filter slot it was opened for (from 1), and its panel (the open tab and the
-/// scroll).
+/// An open picker: the source of its cells, the screen's unit, the slot it was opened for (from 1), and its panel (the
+/// open tab and the scroll).
 pub struct Open {
+    pub source: Source,
     pub unit: u64,
     pub slot: u32,
     pub panel: Panel,
 }
 
 impl Open {
-    /// The picker for filter `slot` of `unit`, with the item the slot holds (`item`) shown in its group's tab, scrolled
-    /// to its row. Without one, or when the item is not listed, the first tab is open at the top.
-    pub fn new(unit: u64, slot: u32, item: Option<&str>, items: &Items) -> Self {
+    /// The picker of `source` for slot `slot` of `unit`, with the item the slot holds (`item`) shown in its group's tab,
+    /// scrolled to its row. Without one, or when the item is not listed, the first tab is open at the top.
+    pub fn new(source: Source, unit: u64, slot: u32, item: Option<&str>, items: &Items) -> Self {
         let mut panel = Panel::default();
+        let rows = shape(source, items.pages()).rows;
         match find(items, item) {
             Some((group, row, _)) => {
                 panel.open(&group);
-                scroll_to(&mut panel, row);
+                scroll_to(&mut panel, row, rows);
             }
             None => {
                 if let Some(first) = items.pages().first() {
@@ -117,26 +169,30 @@ impl Open {
                 }
             }
         }
-        Self { unit, slot, panel }
+        Self { source, unit, slot, panel }
     }
 }
 
 /// The picker's window over `slot` (its rectangle in window pixels), inside a window of `size` pixels with a quickbar
-/// `bar_height` high at the bottom, at window scale `scale`, with `tab_rows` tab rows. Returns the window's rectangle and
-/// the scale it is drawn at: the window's scale, or less when the chooser's size doesn't fit (its width in the window, its
-/// height above the bar). It is placed with its top left at the slot's and moved up by its height and in from the right
-/// edge, so that it stays on the window; at least 0 on each side.
-pub fn window(slot: [f64; 4], size: (u32, u32), scale: f64, bar_height: f64, tab_rows: usize) -> ([f64; 4], f64) {
-    let height = chooser::HEIGHT + chooser::extra(tab_rows, 1.0);
-    let fit = scale.min(f64::from(size.0) / chooser::WIDTH).min((f64::from(size.1) - bar_height) / height);
+/// `bar_height` high at the bottom, at window scale `scale`, with the places of `shape`. Returns the window's rectangle
+/// and the scale it is drawn at: the window's scale, or less when the chooser's size doesn't fit (its width in the
+/// window, its height above the bar). Its top left is at the slot's bottom left when the whole height fits between
+/// there and the quickbar's top, else its bottom left is at the slot's top left. Then it is moved in from the right
+/// edge and kept on the window: at least 0 on each side.
+pub fn window(slot: [f64; 4], size: (u32, u32), scale: f64, bar_height: f64, shape: Shape) -> ([f64; 4], f64) {
+    let height = chooser::height(shape);
+    let room = f64::from(size.1) - bar_height;
+    let fit = scale.min(f64::from(size.0) / chooser::WIDTH).min(room / height);
     let (w, h) = (chooser::WIDTH * fit, height * fit);
+    let below = slot[1] + slot[3];
+    let y = if below + h <= room { below } else { slot[1] - h };
     let x = slot[0].min(f64::from(size.0) - w).max(0.0);
-    let y = (slot[1] - h).max(0.0);
-    ([x, y, w, h], fit)
+    ([x, y.max(0.0), w, h], fit)
 }
 
-/// What the picker shows at one frame: the window's size and scale, the slot it is over (window pixels), the items, the
-/// panel's state, the item the slot holds (if any), the mouse and the title.
+/// What the picker shows at one frame: the window's size and scale, the slot it is over (window pixels), the source and
+/// its items and pictures, the panel's state, the item the slot holds (if any), the names it can not take (the targets
+/// in other slots), the mouse and the title.
 pub struct View<'a> {
     pub size: (u32, u32),
     pub scale: f64,
@@ -144,10 +200,14 @@ pub struct View<'a> {
     pub bar_height: f64,
     /// The slot it was opened for, in window pixels.
     pub slot: [f64; 4],
+    pub source: Source,
     pub items: &'a Items,
+    pub icons: &'a HashMap<String, Vec<Layer>>,
     pub panel: &'a Panel,
     /// The slot's item, if it has one.
     pub chosen: Option<&'a str>,
+    /// The names that can not be chosen here (drawn red, and a click on them does nothing).
+    pub taken: &'a [String],
     pub cursor: Option<(f64, f64)>,
     /// The title's words (`set-filter`).
     pub title: &'a str,
@@ -160,10 +220,13 @@ struct Key {
     scale: f64,
     bar_height: f64,
     slot: [f64; 4],
+    source: Source,
+    shape: Shape,
     hit: Option<chooser::Hit>,
     panel: Panel,
     count: usize,
     chosen: Option<String>,
+    taken: Vec<String>,
     title: String,
     /// The pictures that have come (`Ui::arrivals`): cells drawn without theirs are drawn again.
     arrivals: u64,
@@ -184,18 +247,21 @@ impl Window {
             self.quads.clear();
             return changed;
         };
-        let rows = crafting::tab_rows(view.items.pages().len());
-        let (rect, scale) = window(view.slot, view.size, view.scale, view.bar_height, rows);
-        let grid = chooser::grid(rect, scale, view.items.pages(), view.panel);
+        let shape = shape(view.source, view.items.pages());
+        let (rect, scale) = window(view.slot, view.size, view.scale, view.bar_height, shape);
+        let grid = chooser::grid(rect, scale, view.items.pages(), view.panel, shape);
         let key = Key {
             size: view.size,
             scale: view.scale,
             bar_height: view.bar_height,
             slot: view.slot,
+            source: view.source,
+            shape,
             hit: view.cursor.and_then(|p| chooser::hit(p, rect, scale, &grid)),
             panel: view.panel.clone(),
             count: view.items.list().len(),
             chosen: view.chosen.map(String::from),
+            taken: view.taken.to_vec(),
             title: view.title.to_string(),
             arrivals: ui.arrivals,
         };
@@ -214,8 +280,8 @@ impl Window {
     }
 }
 
-/// Draws the picker: its frame and panel, its title and close button, and the crafting grid's tabs and items, the
-/// chosen item drawn as the hovered one.
+/// Draws the picker: its frame and panel, its title and close button, and the crafting grid's tabs and cells, the
+/// chosen cell drawn as the hovered one and the taken ones red.
 fn draw(
     ui: &mut Ui,
     renderer: &mut Renderer,
@@ -225,9 +291,9 @@ fn draw(
     grid: &crafting::Grid,
     out: &mut Vec<UiQuad>,
 ) {
-    let rows = crafting::tab_rows(view.items.pages().len());
-    let (rect, s) = window(view.slot, view.size, view.scale, view.bar_height, rows);
-    inventory::frame(ui, out, gui, rect, &[chooser::panel(rect, s, rows)], s);
+    let shape = key.shape;
+    let (rect, s) = window(view.slot, view.size, view.scale, view.bar_height, shape);
+    inventory::frame(ui, out, gui, rect, &[chooser::panel(rect, s, shape)], s);
     if let Some(font) = gui.fonts.get("heading-1") {
         let at = [rect[0] + chooser::INSET * s, rect[1] + chooser::TITLE_MIDDLE * s];
         inventory::label(ui, renderer, out, font, at, view.title, inventory::TITLE_COLOUR, s);
@@ -237,7 +303,7 @@ fn draw(
     inventory::close_button(ui, out, gui, &mut glow, chooser::close(rect, s), hovered_close, s);
     let pages = view.items.pages();
     let open = key.panel.page(pages);
-    let scroll = open.map_or(0, |i| key.panel.scroll(pages[i].rows.len()));
+    let scroll = open.map_or(0, |i| key.panel.scroll(pages[i].rows.len(), shape.rows));
     let hovered = match key.hit {
         Some(chooser::Hit::Crafting(hit)) => Some(hit),
         _ => None,
@@ -253,8 +319,9 @@ fn draw(
         hovered,
         view.items.list(),
         |_| None,
-        &gui.icons,
+        view.icons,
         view.chosen,
+        view.taken,
         s,
         out,
         &mut glow,
@@ -266,8 +333,15 @@ fn draw(
 }
 
 /// What a plain left click on the picker's grid `hit` does: it opens a tab, or chooses the item its cell names on the
-/// open page. Any other button or modifier does nothing.
-pub fn click(button: Button, with: Modifiers, hit: crafting::Hit, items: &Items, panel: &Panel) -> chooser::Action {
+/// open page. A name in `taken` is not chosen. Any other button or modifier does nothing.
+pub fn click(
+    button: Button,
+    with: Modifiers,
+    hit: crafting::Hit,
+    items: &Items,
+    panel: &Panel,
+    taken: &[String],
+) -> chooser::Action {
     if button != Button::Left || with != Modifiers::None {
         return chooser::Action::Nothing;
     }
@@ -280,7 +354,10 @@ pub fn click(button: Button, with: Modifiers, hit: crafting::Hit, items: &Items,
             let Some(&index) = items.pages()[page].rows.get(row).and_then(|cells| cells.get(col)) else {
                 return chooser::Action::Nothing;
             };
-            items.list().get(index).map_or(chooser::Action::Nothing, |item| chooser::Action::Choose(item.name.clone()))
+            match items.list().get(index) {
+                Some(item) if !taken.contains(&item.name) => chooser::Action::Choose(item.name.clone()),
+                _ => chooser::Action::Nothing,
+            }
         }
     }
 }
@@ -304,9 +381,11 @@ mod tests {
     fn items_of(places: Vec<ItemPlace>) -> Items {
         let gui = GuiDb { items: places, ..Default::default() };
         let mut items = Items::default();
-        items.update(Some(&gui));
+        items.update(Source::Items, Some(&gui));
         items
     }
+
+    const FULL: Shape = Shape { tab_rows: 1, rows: 10 };
 
     #[test]
     fn two_subgroups_give_two_rows_in_the_subgroups_order() {
@@ -330,47 +409,95 @@ mod tests {
     fn the_items_are_made_again_only_when_their_number_changes() {
         let mut items = items_of(vec![place("a", "g", "s", "a")]);
         let gui = GuiDb { items: vec![place("b", "g", "s", "a")], ..Default::default() };
-        items.update(Some(&gui));
+        items.update(Source::Items, Some(&gui));
         assert_eq!(items.list()[0].name, "a", "the same number keeps the list made last");
         let gui = GuiDb { items: vec![place("b", "g", "s", "a"), place("c", "g", "s", "b")], ..Default::default() };
-        items.update(Some(&gui));
+        items.update(Source::Items, Some(&gui));
         assert_eq!(items.list().len(), 2, "a new number makes them again");
-        items.update(None);
+        items.update(Source::Items, None);
         assert!(items.list().is_empty(), "no interface, no items");
     }
 
     #[test]
+    fn each_source_has_its_own_places_from_the_interface() {
+        let gui = GuiDb {
+            targets: vec![place("gun-turret", "combat", "turret", "a")],
+            fluids: vec![place("water", "fluids", "fluid", "a"), place("steam", "fluids", "fluid", "b")],
+            ..Default::default()
+        };
+        let mut targets = Items::default();
+        targets.update(Source::Targets, Some(&gui));
+        assert_eq!(targets.list().len(), 1);
+        let mut fluids = Items::default();
+        fluids.update(Source::Fluids, Some(&gui));
+        assert_eq!(fluids.list().iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["water", "steam"]);
+    }
+
+    #[test]
     fn the_window_is_the_chooser_s_size_above_the_slot_and_on_the_window() {
-        let at = |slot: [f64; 4], rows| window(slot, (1856, 1016), 1.0, 96.0, rows);
-        assert_eq!(at([1088.0, 566.0, 40.0, 40.0], 1), ([1088.0, 18.0, 448.0, 548.0], 1.0));
-        assert_eq!(at([1146.0, 528.0, 40.0, 40.0], 1).0[1], 0.0, "no higher than the top");
-        assert_eq!(at([1700.0, 566.0, 40.0, 40.0], 1).0[0], 1408.0, "no further right than the edge");
-        assert_eq!(at([1088.0, 566.0, 40.0, 40.0], 2).0[3], 620.0, "each tab row adds 72");
+        let at = |slot: [f64; 4], shape| window(slot, (1856, 1016), 1.0, 96.0, shape);
+        assert_eq!(at([1088.0, 566.0, 40.0, 40.0], FULL), ([1088.0, 18.0, 448.0, 548.0], 1.0));
+        assert_eq!(at([1146.0, 528.0, 40.0, 40.0], FULL).0[1], 0.0, "no higher than the top");
+        assert_eq!(at([1700.0, 566.0, 40.0, 40.0], FULL).0[0], 1408.0, "no further right than the edge");
+        let two = Shape { tab_rows: 2, rows: 10 };
+        assert_eq!(at([1088.0, 566.0, 40.0, 40.0], two).0[3], 620.0, "each tab row adds 72");
     }
 
     #[test]
     fn the_window_shrinks_to_fit_above_the_quickbar_and_within_the_width() {
         // 800 by 600 with a bar of 96: the height is the limit (504 of the 548), and the window is at the top.
-        let (rect, scale) = window([100.0, 300.0, 40.0, 40.0], (800, 600), 1.0, 96.0, 1);
+        let (rect, scale) = window([100.0, 300.0, 40.0, 40.0], (800, 600), 1.0, 96.0, FULL);
         assert!((scale - 504.0 / 548.0).abs() < 1e-9);
         assert_eq!(rect[1], 0.0, "from the top");
         assert!((rect[1] + rect[3] - 504.0).abs() < 1e-9, "its bottom is the quickbar's top");
         assert!((rect[2] - 448.0 * scale).abs() < 1e-9, "and as wide as its scale");
         // A narrow window: the width is the limit.
-        let (_, narrow) = window([10.0, 500.0, 40.0, 40.0], (400, 1016), 1.0, 96.0, 1);
+        let (_, narrow) = window([10.0, 500.0, 40.0, 40.0], (400, 1016), 1.0, 96.0, FULL);
         assert!((narrow - 400.0 / 448.0).abs() < 1e-9);
         // The window's own scale is the most it is drawn at.
-        assert_eq!(window([1088.0, 566.0, 40.0, 40.0], (1856, 1016), 0.5, 96.0, 1).1, 0.5);
+        assert_eq!(window([1088.0, 566.0, 40.0, 40.0], (1856, 1016), 0.5, 96.0, FULL).1, 0.5);
+    }
+
+    #[test]
+    fn a_window_of_three_rows_and_one_tab_row_is_448_by_268_and_with_no_tabs_276_for_five() {
+        let three = Shape { tab_rows: 1, rows: 3 };
+        let (rect, _) = window([946.0, 554.0, 40.0, 40.0], (1856, 1016), 1.0, 96.0, three);
+        assert_eq!(rect, [946.0, 594.0, 448.0, 268.0]);
+        let fluids = Shape { tab_rows: 0, rows: 5 };
+        let (rect, _) = window([946.0, 554.0, 40.0, 40.0], (1856, 1016), 1.0, 96.0, fluids);
+        assert_eq!((rect[2], rect[3]), (448.0, 276.0));
+    }
+
+    #[test]
+    fn with_no_tab_rows_the_first_cell_is_72_higher_in_its_window_than_with_one() {
+        let items = items_of((0..5).map(|i| place(&format!("f{i}"), "g", &format!("s{i}"), "a")).collect());
+        let pages = items.pages();
+        let slot = [946.0, 554.0, 40.0, 40.0];
+        let offset = |shape: Shape| {
+            let (rect, scale) = window(slot, (1856, 1016), 1.0, 96.0, shape);
+            let grid = chooser::grid(rect, scale, pages, &Panel::default(), shape);
+            grid.cell(0, 0)[1] - rect[1]
+        };
+        assert_eq!(offset(Shape { tab_rows: 1, rows: 5 }) - offset(Shape { tab_rows: 0, rows: 5 }), 72.0);
+    }
+
+    #[test]
+    fn the_shape_is_the_most_rows_of_a_group_at_most_ten_and_fluids_have_no_tabs_and_five_rows() {
+        let fifteen = items_of((0..15).map(|i| place(&format!("i{i:02}"), "g", &format!("s{i:02}"), "a")).collect());
+        assert_eq!(shape(Source::Items, fifteen.pages()), Shape { tab_rows: 1, rows: 10 });
+        let two = items_of(vec![place("a", "g", "s", "a"), place("b", "h", "s", "a")]);
+        assert_eq!(shape(Source::Targets, two.pages()), Shape { tab_rows: 1, rows: 1 });
+        assert_eq!(shape(Source::Fluids, two.pages()), Shape { tab_rows: 0, rows: 5 }, "at least five");
     }
 
     #[test]
     fn a_picker_opened_on_an_item_shows_its_tab() {
         let places = vec![place("a", "ga", "s", "a"), place("b", "gb", "s", "a"), place("c", "gc", "s", "a")];
         let items = items_of(places);
-        let open = Open::new(1, 1, Some("c"), &items);
+        let open = Open::new(Source::Items, 1, 1, Some("c"), &items);
         assert_eq!(open.panel.group.as_deref(), Some("gc"), "the third tab");
         assert_eq!(open.panel.scroll, 0);
-        let first = Open::new(1, 1, None, &items);
+        let first = Open::new(Source::Items, 1, 1, None, &items);
         assert_eq!(first.panel.group.as_deref(), Some("ga"), "without an item the first tab");
     }
 
@@ -379,7 +506,7 @@ mod tests {
         // Fifteen subgroups of one item each: one row each.
         let places = (0..15).map(|i| place(&format!("i{i:02}"), "g", &format!("s{i:02}"), "a")).collect();
         let items = items_of(places);
-        let open = Open::new(1, 3, Some("i14"), &items);
+        let open = Open::new(Source::Items, 1, 3, Some("i14"), &items);
         assert_eq!(open.panel.scroll, 5);
         assert_eq!(open.slot, 3);
         assert_eq!(find(&items, Some("i14")), Some(("g".into(), 14, 0)));
@@ -390,12 +517,29 @@ mod tests {
         let items = items_of(vec![place("a", "ga", "s", "a"), place("b", "gb", "s", "a")]);
         let panel = Panel::default();
         let cell = crafting::Hit::Recipe { row: 0, col: 0 };
-        assert_eq!(click(Button::Left, Modifiers::None, cell, &items, &panel), chooser::Action::Choose("a".into()));
         assert_eq!(
-            click(Button::Left, Modifiers::None, crafting::Hit::Tab(1), &items, &panel),
+            click(Button::Left, Modifiers::None, cell, &items, &panel, &[]),
+            chooser::Action::Choose("a".into())
+        );
+        assert_eq!(
+            click(Button::Left, Modifiers::None, crafting::Hit::Tab(1), &items, &panel, &[]),
             chooser::Action::Open("gb".into())
         );
-        assert_eq!(click(Button::Right, Modifiers::None, cell, &items, &panel), chooser::Action::Nothing);
-        assert_eq!(click(Button::Left, Modifiers::Shift, cell, &items, &panel), chooser::Action::Nothing);
+        assert_eq!(click(Button::Right, Modifiers::None, cell, &items, &panel, &[]), chooser::Action::Nothing);
+        assert_eq!(click(Button::Left, Modifiers::Shift, cell, &items, &panel, &[]), chooser::Action::Nothing);
+    }
+
+    #[test]
+    fn a_taken_cell_can_not_be_chosen() {
+        let items = items_of(vec![place("a", "ga", "s", "a"), place("b", "ga", "t", "a")]);
+        let panel = Panel { group: Some("ga".into()), scroll: 0, search: None };
+        let taken = ["a".to_string()];
+        let first = crafting::Hit::Recipe { row: 0, col: 0 };
+        assert_eq!(click(Button::Left, Modifiers::None, first, &items, &panel, &taken), chooser::Action::Nothing);
+        let second = crafting::Hit::Recipe { row: 1, col: 0 };
+        assert_eq!(
+            click(Button::Left, Modifiers::None, second, &items, &panel, &taken),
+            chooser::Action::Choose("b".into())
+        );
     }
 }

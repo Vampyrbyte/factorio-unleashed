@@ -191,6 +191,8 @@ pub struct GuiDb {
     pub targets: Vec<ItemPlace>,
     /// Each target's icon (see `targets`), by entity name.
     pub target_icons: HashMap<String, Vec<Layer>>,
+    /// The fluids a pump's filter can take, in no set order: see [`fluid_place`].
+    pub fluids: Vec<ItemPlace>,
     /// The names of the module items (the prototypes of the `module` type): what a machine's module slot takes.
     pub modules: HashSet<String>,
     /// Each recipe's icon (see [`recipe_icon`]), by recipe name. Recipes with no readable icon are left out.
@@ -741,8 +743,24 @@ fn item_place(name: &str, proto: &Value, dump: &Value) -> Option<ItemPlace> {
     if flag("hidden") || flag("parameter") || cursor_only {
         return None;
     }
-    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
     let subgroup = proto.get("subgroup").and_then(Value::as_str).unwrap_or("other");
+    place_in(name, subgroup, proto, dump)
+}
+
+/// A fluid's place in the lists, or None when it is hidden or a parameter. A missing subgroup is `fluid`.
+fn fluid_place(name: &str, proto: &Value, dump: &Value) -> Option<ItemPlace> {
+    let flag = |key: &str| proto.get(key).and_then(Value::as_bool) == Some(true);
+    if flag("hidden") || flag("parameter") {
+        return None;
+    }
+    let subgroup = proto.get("subgroup").and_then(Value::as_str).unwrap_or("fluid");
+    place_in(name, subgroup, proto, dump)
+}
+
+/// The place of `name` (its prototype `proto`) in `subgroup`, with the subgroup's and its group's orders. None when the
+/// subgroup or its group is not in the dump.
+fn place_in(name: &str, subgroup: &str, proto: &Value, dump: &Value) -> Option<ItemPlace> {
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
     let sub = dump.get("item-subgroup")?.get(subgroup)?;
     let group = text(sub, "group");
     let group_proto = dump.get("item-group")?.get(&group)?;
@@ -955,6 +973,9 @@ impl GuiDb {
         for (name, proto) in dump.get("fluid").and_then(Value::as_object).into_iter().flatten() {
             if let Some(layers) = icon_layers(proto) {
                 db.fluid_icons.insert(name.clone(), layers);
+            }
+            if let Some(place) = fluid_place(name, proto, dump) {
+                db.fluids.push(place);
             }
         }
         for (name, proto) in dump.get("resource").and_then(Value::as_object).into_iter().flatten() {
@@ -1392,6 +1413,29 @@ mod tests {
         assert_eq!((big.subgroup.as_str(), big.order.as_str()), ("enemies", "a"), "its own subgroup and order");
         let loco = db.targets.iter().find(|p| p.name == "locomotive").unwrap();
         assert_eq!((loco.group.as_str(), loco.order.as_str()), ("logistics", "z-c"));
+    }
+
+    #[test]
+    fn the_fluids_a_pump_can_take_are_listed_with_their_places() {
+        let dump = json!({
+            "item-group": {"fluids": {"order": "f"}},
+            "item-subgroup": {"fluid": {"group": "fluids", "order": "a"}},
+            "fluid": {
+                "water": {"icon": "w.png", "order": "a[water]"},
+                "steam": {"subgroup": "fluid", "order": "b[steam]", "icon": "s.png"},
+                "hidden-fluid": {"hidden": true, "icon": "h.png"},
+                "param-fluid": {"parameter": true, "icon": "p.png"}
+            }
+        });
+        let db = GuiDb::from_dump(&dump);
+        let mut names: Vec<&str> = db.fluids.iter().map(|p| p.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["steam", "water"], "a hidden fluid and a parameter are no choice");
+        let water = db.fluids.iter().find(|p| p.name == "water").unwrap();
+        assert_eq!(
+            (water.group.as_str(), water.subgroup.as_str(), water.order.as_str()),
+            ("fluids", "fluid", "a[water]")
+        );
     }
 
     #[test]

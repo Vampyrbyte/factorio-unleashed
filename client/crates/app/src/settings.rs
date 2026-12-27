@@ -6,11 +6,12 @@
 
 use unleashed_assets::Words;
 use unleashed_assets::gui::{CheckStyle, FontStyle, GuiDb, Look, SwitchStyle};
-use unleashed_protocol::{Command, InserterSettings, Side, SplitterSettings};
+use unleashed_protocol::{Command, InserterSettings, Side, SplitterSettings, TurretTargets};
 use unleashed_render::{Renderer, UiQuad};
 
 use crate::chest::{EMPTY_ALPHA, Layout};
 use crate::inventory::{self, Modifiers};
+use crate::picker::Source;
 use crate::quickbar::Button;
 use crate::ui::{BLACK, ICON, SLOT_INSET, Ui, WHITE};
 
@@ -51,6 +52,15 @@ const NUMBER_X: f64 = 332.0;
 const NUMBER: (f64, f64) = (80.0, 28.0);
 /// The "Filter" word's right edge.
 const FILTER_END: f64 = 364.0;
+/// A turret's target slots: at most this many (the empty one after the list included), at the slots' top (from the
+/// row's top) and the checkbox's middle from it.
+const MAX_TARGETS: usize = 10;
+const TARGET_SLOTS_TOP: f64 = 28.0;
+const TARGET_BOX_MIDDLE: f64 = 87.0;
+/// The slots' frame's width: ten slots, whatever is in them.
+const TARGET_FRAME_W: f64 = 400.0;
+/// A turret's targets' block: its height (the row block is 97 high).
+pub const TARGETS_H: f64 = 97.0;
 
 /// The widths of the words the places depend on, in interface pixels, rounded up. Each is 0 when its font or style is
 /// missing.
@@ -65,6 +75,7 @@ pub struct Widths {
     pub left: f64,
     pub right: f64,
     pub filter: f64,
+    pub ignore_unlisted: f64,
 }
 
 impl Widths {
@@ -88,6 +99,7 @@ impl Widths {
             left: width(bold, "gui-splitter", "left"),
             right: width(bold, "gui-splitter", "right"),
             filter: width(plain, "gui-inserter", "filter"),
+            ignore_unlisted: width(check, "gui-turret", "priority-ignore-unlisted"),
         }
     }
 }
@@ -120,6 +132,10 @@ pub enum Part {
     SideWord(Which, Side),
     /// A filter slot, from 1 (a splitter's is 1).
     Filter(u32),
+    /// A turret's target slot, from 1: the listed targets, then the empty slot after them.
+    Target(u32),
+    /// A turret's "Ignore unlisted targets" box or text.
+    IgnoreUnlisted,
 }
 
 /// The settings' rows of a window: their tops, and what they show.
@@ -130,6 +146,8 @@ pub enum Settings {
     Inserter { hand: f64, filters: Option<f64>, size: f64, now: InserterSettings, widths: Widths },
     /// A splitter: its input row's top, its output row's top, what it holds and the widths of its words.
     Splitter { input: f64, output: f64, now: SplitterSettings, widths: Widths },
+    /// A turret: its targets' row's top (the slots and the checkbox are in it), what it targets and the widths.
+    Turret { top: f64, now: TurretTargets, widths: Widths },
 }
 
 /// The hand size the slider has at `x` (right panel pixels) for the largest size `max`, from 1 to `max`.
@@ -183,6 +201,57 @@ impl Settings {
         match self {
             Settings::Inserter { filters, size, now, widths, .. } => inserter_parts(*filters, *size, now, widths),
             Settings::Splitter { input, output, widths, .. } => splitter_parts(*input, *output, widths),
+            Settings::Turret { top, now, widths } => turret_parts(*top, now, widths),
+        }
+    }
+
+    /// The item (or entity or fluid name) the picker of `source` shows as chosen in slot `n`, if the slot has one.
+    pub fn chosen(&self, source: Source, n: u32) -> Option<&str> {
+        match source {
+            Source::Targets => self.target(n),
+            Source::Items | Source::Fluids => self.filter(n),
+        }
+    }
+
+    /// The target of slot `n` (from 1) of a turret, if it has one.
+    pub fn target(&self, n: u32) -> Option<&str> {
+        match self {
+            Settings::Turret { now, .. } => now.list.get((n as usize).checked_sub(1)?).map(String::as_str),
+            _ => None,
+        }
+    }
+
+    /// The names the picker of `source` can not take for slot `n`: a turret's targets in its other slots.
+    pub fn taken(&self, source: Source, n: u32) -> Vec<String> {
+        match (self, source) {
+            (Settings::Turret { now, .. }, Source::Targets) => now
+                .list
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i + 1 != n as usize)
+                .map(|(_, name)| name.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the picker of `source` can still set slot `n`: a turret's target slots up to the first empty one (at
+    /// most ten), or a filter slot while the filters are on.
+    pub fn can_pick(&self, source: Source, n: u32) -> bool {
+        match (self, source) {
+            (Settings::Turret { now, .. }, Source::Targets) => {
+                n >= 1 && (n as usize) <= (now.list.len() + 1).min(MAX_TARGETS)
+            }
+            (Settings::Turret { .. }, _) | (_, Source::Targets) => false,
+            _ => filter_allowed(self, n),
+        }
+    }
+
+    /// The source of the picker a filter slot opens: a pump's fluids, else the items.
+    pub fn filter_source(&self) -> Source {
+        match self {
+            Settings::Turret { .. } => Source::Targets,
+            _ => Source::Items,
         }
     }
 
@@ -191,6 +260,7 @@ impl Settings {
         let item = match self {
             Settings::Inserter { now, .. } => now.filters.get((n as usize).checked_sub(1)?)?.as_str(),
             Settings::Splitter { now, .. } => (n == 1).then_some(now.filter.as_str())?,
+            Settings::Turret { .. } => return None,
         };
         (!item.is_empty()).then_some(item)
     }
@@ -230,6 +300,17 @@ fn inserter_parts(filters: Option<f64>, size: f64, now: &InserterSettings, w: &W
     out
 }
 
+/// A turret's parts: its target slots (the listed ones and the empty one after them, ten at most) and its checkbox.
+fn turret_parts(top: f64, now: &TurretTargets, w: &Widths) -> Vec<(Part, [f64; 4])> {
+    let mut out = Vec::new();
+    for n in 1..=(now.list.len() + 1).min(MAX_TARGETS) {
+        let x = LEFT + SLOT * (n - 1) as f64;
+        out.push((Part::Target(n as u32), [x, top + TARGET_SLOTS_TOP, SLOT, SLOT]));
+    }
+    out.push((Part::IgnoreUnlisted, checkbox_rect(top + TARGET_BOX_MIDDLE, w.ignore_unlisted)));
+    out
+}
+
 /// A splitter's parts: each priority's box, switch and side words, and its filter slot.
 fn splitter_parts(input: f64, output: f64, w: &Widths) -> Vec<(Part, [f64; 4])> {
     let mut out = Vec::new();
@@ -259,6 +340,9 @@ pub enum Action {
     Pick(u32),
     /// Start sliding the hand size: the caller sends the size at the pointer, and again as it changes.
     Slide,
+    /// A plain left press on a turret's target slot with an empty hand: the picker opens for it when the button is let go
+    /// on the same slot (the caller decides, see `App`).
+    PickOnRelease(u32),
 }
 
 /// Whether the filters of the window are in use: an inserter's "Use filters" is on, a splitter's filter always is.
@@ -266,6 +350,7 @@ fn filters_on(settings: &Settings) -> bool {
     match settings {
         Settings::Inserter { now, .. } => now.use_filters,
         Settings::Splitter { .. } => true,
+        Settings::Turret { .. } => false,
     }
 }
 
@@ -274,7 +359,13 @@ fn slot_count(settings: &Settings) -> u32 {
     match settings {
         Settings::Inserter { now, .. } => now.filters.len() as u32,
         Settings::Splitter { .. } => 1,
+        Settings::Turret { .. } => 0,
     }
+}
+
+/// Whether slot `n` of the window is a filter slot that takes an item now.
+fn filter_allowed(settings: &Settings, n: u32) -> bool {
+    n != 0 && n <= slot_count(settings) && filters_on(settings)
 }
 
 /// The command that sets a priority to `side`. Setting an output priority to none also clears its filter, in the same
@@ -289,11 +380,21 @@ fn set_side(unit: u64, which: Which, side: Side) -> Command {
     }
 }
 
+/// The command that sets slot `n` of the picker of `source` to `name` (a filter's "" clears it): a turret's target, else a
+/// filter. None when the slot can not take it.
+pub fn set_chosen(settings: &Settings, source: Source, unit: u64, n: u32, name: &str) -> Option<Command> {
+    match (settings, source) {
+        (Settings::Turret { now, .. }, Source::Targets) => set_target(now, unit, n, name),
+        (_, Source::Targets) => None,
+        _ => set_filter(settings, unit, n, name),
+    }
+}
+
 /// The command that puts `item` ("" clears) in filter slot `n` (from 1) of the open inserter or splitter `unit`. None
 /// when nothing changes hands: the filters are off, or there is no such slot. A filter set while the output priority is
 /// none also sets that priority to left, in the same command.
 pub fn set_filter(settings: &Settings, unit: u64, n: u32, item: &str) -> Option<Command> {
-    if n == 0 || n > slot_count(settings) || !filters_on(settings) {
+    if !filter_allowed(settings, n) {
         return None;
     }
     match settings {
@@ -306,7 +407,52 @@ pub fn set_filter(settings: &Settings, unit: u64, n: u32, item: &str) -> Option<
             let output = (!item.is_empty() && now.output == Side::None).then_some(Side::Left);
             Some(Command::SetSplitter { unit, input: None, output, filter: Some(item.to_string()) })
         }
+        Settings::Turret { .. } => None,
     }
+}
+
+/// The command that puts `name` in target slot `n` (from 1) of the turret `unit`, whose targets are `now`: it replaces
+/// the target there, or appends one to the list when the slot is the first empty one. None when the name is listed in
+/// another slot, or the slot is past the first empty one.
+pub fn set_target(now: &TurretTargets, unit: u64, n: u32, name: &str) -> Option<Command> {
+    let index = (n as usize).checked_sub(1)?;
+    if index > now.list.len() || index >= MAX_TARGETS {
+        return None;
+    }
+    if now.list.iter().enumerate().any(|(i, target)| target == name && i != index) {
+        return None;
+    }
+    let mut list = now.list.clone();
+    if index == list.len() {
+        list.push(name.to_string());
+    } else {
+        list[index] = name.to_string();
+    }
+    Some(Command::SetTargets { unit, list: Some(list), ignore: None })
+}
+
+/// The command that removes target slot `n` (from 1) of the turret `unit`: the targets after it move up. None when the
+/// slot has no target.
+pub fn remove_target(now: &TurretTargets, unit: u64, n: u32) -> Option<Command> {
+    let index = (n as usize).checked_sub(1)?;
+    if index >= now.list.len() {
+        return None;
+    }
+    let mut list = now.list.clone();
+    list.remove(index);
+    Some(Command::SetTargets { unit, list: Some(list), ignore: None })
+}
+
+/// The command that swaps the targets of the slots `a` and `b` (from 1) of the turret `unit`. None unless both slots
+/// have a target and they are not the same slot.
+pub fn swap_targets(now: &TurretTargets, unit: u64, a: u32, b: u32) -> Option<Command> {
+    let (a, b) = ((a as usize).checked_sub(1)?, (b as usize).checked_sub(1)?);
+    if a == b || a >= now.list.len() || b >= now.list.len() {
+        return None;
+    }
+    let mut list = now.list.clone();
+    list.swap(a, b);
+    Some(Command::SetTargets { unit, list: Some(list), ignore: None })
 }
 
 /// The command that sets the hand size of the inserter `unit` to `size` (a place on its slider).
@@ -374,6 +520,26 @@ pub fn press(
         (Settings::Splitter { now, .. }, Part::SideWord(which, side)) if plain && side_of(now, which) != Side::None => {
             Action::Send(set_side(unit, which, side))
         }
+        (Settings::Turret { now, .. }, Part::Target(n)) => target_press(now, unit, n, button, with, held),
+        (Settings::Turret { now, .. }, Part::IgnoreUnlisted) if plain => {
+            let ignore = Some(!now.ignore);
+            Action::Send(Command::SetTargets { unit, list: None, ignore })
+        }
+        _ => Action::Nothing,
+    }
+}
+
+/// A press on target slot `n` of a turret: with an item in the hand nothing; a plain left press opens the picker (on
+/// the release, see [`Action::PickOnRelease`]); a right press, plain or with Shift, removes the target there.
+fn target_press(now: &TurretTargets, unit: u64, n: u32, button: Button, with: Modifiers, held: Option<&str>) -> Action {
+    if held.is_some_and(|item| !item.is_empty()) {
+        return Action::Nothing;
+    }
+    match (button, with) {
+        (Button::Left, Modifiers::None) => Action::PickOnRelease(n),
+        (Button::Right, Modifiers::None | Modifiers::Shift) => {
+            remove_target(now, unit, n).map_or(Action::Nothing, Action::Send)
+        }
         _ => Action::Nothing,
     }
 }
@@ -382,7 +548,7 @@ pub fn press(
 /// hand sets the item, and with an empty hand opens the picker. Nothing while the filters are off, or for any other
 /// press.
 fn filter_press(settings: &Settings, unit: u64, n: u32, button: Button, with: Modifiers, held: Option<&str>) -> Action {
-    if n == 0 || n > slot_count(settings) || !filters_on(settings) {
+    if !filter_allowed(settings, n) {
         return Action::Nothing;
     }
     if button == Button::Right && matches!(with, Modifiers::None | Modifiers::Shift) {
@@ -397,7 +563,8 @@ fn filter_press(settings: &Settings, unit: u64, n: u32, button: Button, with: Mo
     }
 }
 
-/// The log line of a settings command: `window: inserter set` or `window: splitter set`, with the fields it changes.
+/// The log line of a settings command: `window: inserter set`, `window: splitter set` or `window: turret set`, with the
+/// fields it changes.
 /// None for any other command.
 pub fn log_line(command: &Command) -> Option<String> {
     match command {
@@ -430,6 +597,16 @@ pub fn log_line(command: &Command) -> Option<String> {
             }
             Some(format!("window: splitter set {}", fields.join(" ")).trim_end().to_string())
         }
+        Command::SetTargets { list, ignore, .. } => {
+            let mut fields = Vec::new();
+            if let Some(list) = list {
+                fields.push(format!("l=[{}]", list.join(",")));
+            }
+            if let Some(ignore) = ignore {
+                fields.push(format!("ign={}", u8::from(*ignore)));
+            }
+            Some(format!("window: turret set {}", fields.join(" ")).trim_end().to_string())
+        }
         _ => None,
     }
 }
@@ -446,6 +623,9 @@ fn prepare(ui: &mut Ui, gui: &GuiDb) {
     if let Some(sl) = &gui.slider {
         looks.extend([&sl.full, &sl.full_disabled, &sl.notch, &sl.knob, &sl.knob_hovered, &sl.knob_disabled]);
         looks.extend(sl.empty.iter().chain(&sl.empty_disabled));
+    }
+    if let Some(b) = gui.buttons.get("red_slot_button") {
+        looks.push(&b.normal);
     }
     if let Some(b) = gui.buttons.get("slot_button") {
         looks.extend([&b.normal, &b.hovered, &b.selected]);
@@ -490,6 +670,7 @@ pub fn draw_settings<'a>(
         Settings::Splitter { input, output, now, widths } => {
             p.splitter(words, *input, *output, now, widths);
         }
+        Settings::Turret { top, now, .. } => p.turret(words, *top, now),
     }
 }
 
@@ -765,6 +946,47 @@ impl<'a> Painter<'a, '_> {
         self.filter_slots(output, std::slice::from_ref(&now.filter), true, false);
         let font = gui.fonts.get("default");
         self.text(font, FILTER_END - w.filter, output + 20.0, words.ui("gui-inserter", "filter"), WHITE);
+    }
+
+    /// A turret's rows at `top`: "Target priorities", the frame over ten slots, the targets' slots with their entities'
+    /// icons (the listed ones and the empty one after them), and the "Ignore unlisted targets" checkbox.
+    fn turret(&mut self, words: &Words, top: f64, now: &TurretTargets) {
+        let gui = self.gui;
+        let font = gui.fonts.get("default-semibold");
+        self.text(font, LEFT, top + 10.0, words.ui("gui-turret", "priority-list"), WHITE);
+        if let Some(style) = gui.frames.get("slot_button_deep_frame") {
+            // The frame's outer border lies outside the rectangle it is drawn in, so the rectangle is shrunk by it.
+            let edge = style.look.base.as_ref().map_or(0.0, |b| f64::from(b.corner) * f64::from(b.scale) * self.s);
+            let rect = self.rect([LEFT, top + TARGET_SLOTS_TOP, TARGET_FRAME_W, SLOT]);
+            self.ui.look(self.out, &style.look, inside_border(rect, edge), self.s);
+        }
+        let slot_looks = gui.buttons.get("slot_button");
+        for n in 1..=(now.list.len() + 1).min(MAX_TARGETS) {
+            let n = n as u32;
+            let at = self.rect([LEFT + SLOT * (n - 1) as f64, top + TARGET_SLOTS_TOP, SLOT, SLOT]);
+            let hovered = self.hovered == Some(Part::Target(n));
+            let look = slot_looks.map(|b| {
+                if self.picking == Some(n) {
+                    &b.selected
+                } else if hovered {
+                    &b.hovered
+                } else {
+                    &b.normal
+                }
+            });
+            if let Some(look) = look {
+                self.look(look, at, hovered);
+            }
+            let target = now.list.get(n as usize - 1).filter(|name| !name.is_empty());
+            if let Some(layers) = target.and_then(|name| gui.target_icons.get(name)) {
+                let icon_at = [at[0] + SLOT_INSET * self.s, at[1] + SLOT_INSET * self.s];
+                self.ui.icon(self.out, layers, icon_at, self.s, 1.0);
+            }
+        }
+        if let Some(check) = gui.checkbox.as_ref() {
+            let text = words.ui("gui-turret", "priority-ignore-unlisted");
+            self.checkbox(check, Part::IgnoreUnlisted, top + TARGET_BOX_MIDDLE, text, now.ignore);
+        }
     }
 }
 
@@ -1108,6 +1330,82 @@ mod tests {
         assert_eq!(s.filter(1), Some("gear"));
         assert_eq!(s.filter(2), None);
         assert_eq!(set_filter(&s, 2, 2, "gear"), None, "no second slot");
+    }
+
+    fn targets(list: &[&str], ignore: bool) -> TurretTargets {
+        TurretTargets { list: list.iter().map(|s| s.to_string()).collect(), ignore }
+    }
+
+    #[test]
+    fn a_turret_has_a_slot_per_target_and_one_empty_one_and_its_checkbox() {
+        let w = Widths { ignore_unlisted: 100.0, ..Default::default() };
+        let s = Settings::Turret { top: 196.0, now: targets(&["small-biter", "medium-biter"], true), widths: w };
+        assert_eq!(rect_of(&s, Part::Target(1)), [12.0, 224.0, 40.0, 40.0]);
+        assert_eq!(rect_of(&s, Part::Target(3)), [92.0, 224.0, 40.0, 40.0], "the empty slot after the two");
+        assert_eq!(part_rect(&s, Part::Target(4)), None, "no slot past the empty one");
+        assert_eq!(rect_of(&s, Part::IgnoreUnlisted), [12.0, 273.0, 122.0, 20.0]);
+        let full = Settings::Turret {
+            top: 196.0,
+            now: TurretTargets { list: vec!["a".into(); 10], ignore: false },
+            widths: w,
+        };
+        assert_eq!(part_rect(&full, Part::Target(11)), None, "ten at most");
+        assert_eq!(full.target(10), Some("a"));
+        assert_eq!(s.target(2), Some("medium-biter"));
+        assert_eq!(s.target(3), None, "the empty slot has no target");
+    }
+
+    #[test]
+    fn a_turret_s_targets_are_set_removed_and_swapped_by_their_slots() {
+        let now = targets(&["a", "b"], false);
+        let appended =
+            Command::SetTargets { unit: 2, list: Some(vec!["a".into(), "b".into(), "c".into()]), ignore: None };
+        assert_eq!(set_target(&now, 2, 3, "c"), Some(appended));
+        assert_eq!(
+            set_target(&now, 2, 1, "c"),
+            Some(Command::SetTargets { unit: 2, list: Some(vec!["c".into(), "b".into()]), ignore: None })
+        );
+        assert_eq!(set_target(&now, 2, 2, "a"), None, "listed in another slot");
+        assert_eq!(set_target(&now, 2, 4, "c"), None, "past the first empty slot");
+        assert_eq!(
+            remove_target(&now, 2, 1),
+            Some(Command::SetTargets { unit: 2, list: Some(vec!["b".into()]), ignore: None })
+        );
+        assert_eq!(remove_target(&now, 2, 3), None, "an empty slot");
+        assert_eq!(
+            swap_targets(&now, 2, 1, 2),
+            Some(Command::SetTargets { unit: 2, list: Some(vec!["b".into(), "a".into()]), ignore: None })
+        );
+        assert_eq!(swap_targets(&now, 2, 1, 3), None, "only two listed targets swap");
+        assert_eq!(swap_targets(&now, 2, 2, 2), None, "the same slot");
+        assert_eq!(
+            log_line(&Command::SetTargets { unit: 1, list: Some(vec!["a".into(), "b".into()]), ignore: Some(true) })
+                .as_deref(),
+            Some("window: turret set l=[a,b] ign=1")
+        );
+    }
+
+    #[test]
+    fn a_turret_press_picks_on_the_release_removes_on_a_right_press_and_sends_its_checkbox() {
+        let now = targets(&["a", "b"], false);
+        let s = Settings::Turret { top: 196.0, now: now.clone(), widths: widths() };
+        assert_eq!(press(&s, 4, Part::Target(3), Button::Left, Modifiers::None, None), Action::PickOnRelease(3));
+        assert_eq!(
+            press(&s, 4, Part::Target(1), Button::Left, Modifiers::None, Some("gear")),
+            Action::Nothing,
+            "a hand item"
+        );
+        let removed = Command::SetTargets { unit: 4, list: Some(vec!["b".into()]), ignore: None };
+        assert_eq!(press(&s, 4, Part::Target(1), Button::Right, Modifiers::None, None), Action::Send(removed.clone()));
+        assert_eq!(press(&s, 4, Part::Target(1), Button::Right, Modifiers::Shift, None), Action::Send(removed));
+        assert_eq!(press(&s, 4, Part::Target(3), Button::Right, Modifiers::None, None), Action::Nothing, "no target");
+        assert_eq!(press(&s, 4, Part::Target(1), Button::Middle, Modifiers::None, None), Action::Nothing);
+        assert_eq!(press(&s, 4, Part::Target(1), Button::Left, Modifiers::Ctrl, None), Action::Nothing);
+        let ignore = Command::SetTargets { unit: 4, list: None, ignore: Some(true) };
+        assert_eq!(press(&s, 4, Part::IgnoreUnlisted, Button::Left, Modifiers::None, None), Action::Send(ignore));
+        assert_eq!(s.chosen(Source::Targets, 2), Some("b"));
+        assert_eq!(s.taken(Source::Targets, 2), vec!["a".to_string()]);
+        assert!(s.can_pick(Source::Targets, 3) && !s.can_pick(Source::Targets, 4));
     }
 
     #[test]

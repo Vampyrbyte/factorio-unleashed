@@ -2371,16 +2371,31 @@ local function splitter_settings(e)
   }
 end
 
+-- A turret's targets: the names of its priority targets, in order, and whether it ignores the unlisted ones. Each read
+-- by pcall, as a version may not have them.
+local function turret_settings(e)
+  local list = {}
+  local okp, targets = pcall(function() return e.priority_targets end)
+  for _, proto in ipairs(okp and targets or {}) do
+    list[#list + 1] = type(proto) == "string" and proto or proto.name
+  end
+  local oki, ignore = pcall(function() return e.ignore_unprioritised_targets end)
+  return { targets = list, ignore = oki and ignore == true }
+end
+
+-- The turret types: the ammo, electric and fluid turrets. An electric or fluid turret has no inventories of its own.
+local TURRET_TYPES = { ["ammo-turret"] = true, ["electric-turret"] = true, ["fluid-turret"] = true }
+
 -- The machine at [dx, dy] of the request, as its places: {role: {"N": [NAME, COUNT]}} for input, output, fuel, burnt
 -- and modules (a place with nothing is left out), and its recipe's name ("" for none). Each inventory is read by pcall,
--- as a type may not have it. An inserter's or a splitter's settings are its third value (see the two readers above),
--- else nil. Nil when there is no entity there.
+-- as a type may not have it. An inserter's, a splitter's or a turret's settings are its third value (see the readers
+-- above), else nil. Nil when there is no entity there.
 local function machine_state(surface, x, y)
   local found = surface.find_entities_filtered {
     area = { { x, y }, { x + 1, y + 1 } },
     type = {
-      "assembling-machine", "furnace", "lab", "mining-drill", "boiler", "reactor", "ammo-turret", "car", "inserter",
-      "splitter", "lane-splitter",
+      "assembling-machine", "furnace", "lab", "mining-drill", "boiler", "reactor", "ammo-turret", "electric-turret",
+      "fluid-turret", "car", "inserter", "splitter", "lane-splitter",
     },
   }
   local e = found[1]
@@ -2416,13 +2431,15 @@ local function machine_state(surface, x, y)
     boiler = {},
     reactor = {},
     ["ammo-turret"] = { turret_ammo = { "turret_ammo" } },
+    ["electric-turret"] = {},
+    ["fluid-turret"] = {},
     car = { car_ammo = { "car_ammo" }, trunk = { "car_trunk" } },
     inserter = {},
     splitter = {},
     ["lane-splitter"] = {},
   })[e.type]
   -- An ammo turret's ammo is the inventory number of its fuel, so it has no fuel or burnt slots of its own.
-  local turret = e.type == "ammo-turret"
+  local turret = TURRET_TYPES[e.type] and e.type == "ammo-turret"
   local slots = {
     input = places(names.input),
     output = places(names.output),
@@ -2439,6 +2456,8 @@ local function machine_state(surface, x, y)
     settings = inserter_settings(e)
   elseif e.type == "splitter" or e.type == "lane-splitter" then
     settings = splitter_settings(e)
+  elseif TURRET_TYPES[e.type] then
+    settings = turret_settings(e)
   end
   return slots, (okr and recipe) and recipe.name or "", settings
 end

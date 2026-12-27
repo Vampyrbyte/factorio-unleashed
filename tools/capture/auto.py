@@ -279,9 +279,10 @@ def judge(case, before, after, log_text):
                     reasons.append(f"machine {role} {number}: {got}, expected {list(want)}")
     if "machine_recipe" in expect and after.get("machine_recipe") != expect["machine_recipe"]:
         reasons.append(f"machine_recipe: {after.get('machine_recipe')!r}, expected {expect['machine_recipe']!r}")
-    # The inserter's or splitter's settings after the script (`machine_settings`): each field named must equal the
-    # reply's (see same_setting). An inserter's are filters ({"N": NAME}, the set ones), use, mode and size; a
-    # splitter's are input, output and filter ("" for none). Any other field is not looked at.
+    # The inserter's, splitter's or turret's settings after the script (`machine_settings`): each field named must equal
+    # the reply's (see same_setting). An inserter's are filters ({"N": NAME}, the set ones), use, mode and size; a
+    # splitter's are input, output and filter ("" for none); a turret's are targets (the names, in order) and ignore.
+    # Any other field is not looked at.
     if "machine_settings" in expect:
         got_settings = after.get("machine_settings") or {}
         for field, want in expect["machine_settings"].items():
@@ -592,6 +593,14 @@ def self_test():
     assert judge(spl, reply(), dict(reply(), machine_settings={"input": "left", "output": "left", "filter": ""}),
                  started) != []
     assert same_setting({}, []) and same_setting(None, {}) and not same_setting(None, {"1": "gear"})
+    tgt = {"expect": {"machine": [0, 0], "machine_settings": {"targets": ["small-biter"], "ignore": True}}}
+    tgt_got = {"targets": ["small-biter"], "ignore": True}
+    assert judge(tgt, reply(), dict(reply(), machine_settings=tgt_got), started) == []
+    longer = dict(tgt_got, targets=["small-biter", "medium-biter"])
+    assert judge(tgt, reply(), dict(reply(), machine_settings=longer), started) != [], "the list is compared whole"
+    assert judge(tgt, reply(), dict(reply(), machine_settings=dict(tgt_got, ignore=False)), started) != []
+    no_targets = {"expect": {"machine": [0, 0], "machine_settings": {"targets": [], "ignore": False}}}
+    assert judge(no_targets, reply(), dict(reply(), machine_settings={"targets": {}, "ignore": False}), started) == []
     gear_in = {"expect": {"machine": [0, 0], "machine_slots": {"input": {"1": ["iron-plate", 10]}}}}
     assert judge(gear_in, reply(), dict(reply(), machine_slots={"input": {"1": ["iron-plate", 10]}}), started) == []
     assert judge(gear_in, reply(), dict(reply(), machine_slots={"input": {"1": ["iron-plate", 9]}}), started) != []

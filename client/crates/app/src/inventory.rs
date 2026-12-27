@@ -290,9 +290,10 @@ pub fn hand_count(hand: &Hand, main: &[Slot]) -> u32 {
 /// The grid of the crafting panel for `layout`, from the pages: the open page's rows, and the first row in view.
 pub fn crafting_grid(layout: &Layout, pages: &[Page], panel: &crafting::Panel) -> crafting::Grid {
     let rows: Vec<usize> = panel.page(pages).map(|i| pages[i].rows.iter().map(Vec::len).collect()).unwrap_or_default();
-    let scroll = panel.scroll(rows.len());
+    let scroll = panel.scroll(rows.len(), crafting::VISIBLE_ROWS);
     let disabled = pages.iter().map(|page| page.rows.is_empty()).collect();
-    crafting::Grid::new(layout.crafting(), layout.scale(), pages.len(), &rows, scroll).disabled(disabled)
+    let shape = crafting::Shape::full(pages.len());
+    crafting::Grid::new(layout.crafting(), layout.scale(), shape, pages.len(), &rows, scroll).disabled(disabled)
 }
 
 /// What the window shows, read from the world and the hand at one frame.
@@ -693,7 +694,7 @@ fn draw(
     }
     let grid = crafting_grid(layout, pages, &key.crafting);
     let open = key.crafting.page(pages);
-    let scroll = open.map_or(0, |i| key.crafting.scroll(pages[i].rows.len()));
+    let scroll = open.map_or(0, |i| key.crafting.scroll(pages[i].rows.len(), crafting::VISIBLE_ROWS));
     let hovered = match key.hit {
         Some(Hit::Crafting(hit)) => Some(hit),
         _ => None,
@@ -711,6 +712,7 @@ fn draw(
         |name| Some(key.craftable.get(name).copied().unwrap_or(0)),
         &gui.recipe_icons,
         None,
+        &[],
         s,
         out,
         &mut glow,
@@ -769,10 +771,11 @@ pub fn cell_look(hovered: Option<crafting::Hit>, cell: crafting::Hit, chosen: bo
     (is_hovered || chosen, is_hovered || (chosen && hovered.is_none()))
 }
 
-/// The crafting grid's tabs and recipe cells, drawn the same in the character window and the recipe chooser: `grid`
-/// (its places), the `pages` with the open one `open` and its first row in view `scroll`, the hovered place
-/// `hovered`, and each recipe's icon from `recipes`. `count` gives a recipe's count (its icon is faint at 0); None
-/// draws the icon alone, with the normal look. The "nothing found" band is the caller's.
+/// The crafting grid's tabs and recipe cells, drawn the same in the character window, the recipe chooser and the item
+/// picker: `grid` (its places), the `pages` with the open one `open` and its first row in view `scroll`, the hovered
+/// place `hovered`, and each recipe's icon from `recipes` (`icons` by name). `count` gives a recipe's count (its icon is
+/// faint at 0); None draws the icon alone, with the normal look. The chosen cell is drawn hovered. A cell named in
+/// `taken` has the red look and never the hovered one or a glow. The "nothing found" band is the caller's.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_crafting<'a>(
     ui: &mut Ui,
@@ -787,6 +790,7 @@ pub fn draw_crafting<'a>(
     count: impl Fn(&str) -> Option<u32>,
     icons: &HashMap<String, Vec<Layer>>,
     chosen: Option<&str>,
+    taken: &[String],
     s: f64,
     out: &mut Vec<UiQuad>,
     glow: &mut Option<(&'a Look, [f64; 4])>,
@@ -798,8 +802,12 @@ pub fn draw_crafting<'a>(
     // The open tab takes the game's dark grey look, the selected base of its tab style (filter_group_tab).
     let open_look = gui.buttons.get("filter_group_tab").map(|style| &style.selected);
     let slot_style = gui.buttons.get("slot");
+    let red = gui.buttons.get("red_slot_button");
     for style in [tab_style, slot_style].into_iter().flatten() {
         ui.prepare(&style.hovered);
+    }
+    if let Some(style) = red {
+        ui.prepare(&style.normal);
     }
     if let Some(style) = tab_style {
         ui.prepare(&style.selected);
@@ -807,7 +815,7 @@ pub fn draw_crafting<'a>(
     if let Some(look) = open_look {
         ui.prepare(look);
     }
-    for (n, page) in pages.iter().enumerate() {
+    for (n, page) in pages.iter().enumerate().take(grid.tab_count()) {
         let rect = grid.tab(n);
         let hovered = hovered == Some(crafting::Hit::Tab(n));
         let disabled = grid.is_disabled(n);
@@ -833,14 +841,18 @@ pub fn draw_crafting<'a>(
     }
     let Some(i) = open else { return };
     let page = &pages[i];
-    let visible = page.rows.iter().enumerate().skip(scroll).take(crafting::VISIBLE_ROWS);
+    let visible = page.rows.iter().enumerate().skip(scroll).take(grid.rows());
     for (row, cells) in visible {
         for (col, &index) in cells.iter().enumerate() {
             let Some(recipe) = recipes.get(index) else { continue };
             let rect = grid.cell(row, col);
             let cell = crafting::Hit::Recipe { row, col };
-            let (lit, glowing) = cell_look(hovered, cell, chosen == Some(recipe.name.as_str()));
-            if let Some(style) = slot_style {
+            if taken.contains(&recipe.name) {
+                if let Some(style) = red {
+                    ui.slot_look(out, glow, &style.normal, rect, s, false);
+                }
+            } else if let Some(style) = slot_style {
+                let (lit, glowing) = cell_look(hovered, cell, chosen == Some(recipe.name.as_str()));
                 let look = if lit { &style.hovered } else { &style.normal };
                 let glows = glowing && (glow.is_none() || hovered == Some(cell));
                 ui.slot_look(out, glow, look, rect, s, glows);
@@ -1333,7 +1345,7 @@ mod tests {
     #[test]
     fn the_hit_test_finds_slots_the_close_button_and_the_frame() {
         let l = Layout::new((1856, 1016), 1.0, 80, 20, 96.0, 2);
-        let grid = crafting::Grid::new(l.crafting(), l.scale(), 2, &[10, 10], 0);
+        let grid = crafting::Grid::new(l.crafting(), l.scale(), crafting::Shape::full(2), 2, &[10, 10], 0);
         let centre = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
         let hit = |p: (f64, f64)| l.hit(p, &grid, false);
         assert_eq!(hit(centre(l.slot(Role::Main, 1))), Some(Hit::Slot { role: Role::Main, slot: 1 }));
@@ -1348,7 +1360,7 @@ mod tests {
         assert_eq!(hit(centre(grid.cell(0, 10 - 1))), Some(Hit::Crafting(crafting::Hit::Recipe { row: 0, col: 9 })));
         // A slot number past the inventory's is not a slot.
         let small = Layout::new((1856, 1016), 1.0, 5, 0, 96.0, 1);
-        let none = crafting::Grid::new(small.crafting(), small.scale(), 0, &[], 0);
+        let none = crafting::Grid::new(small.crafting(), small.scale(), crafting::Shape::full(0), 0, &[], 0);
         assert_eq!(
             small.hit(centre(small.slot(Role::Main, 6)), &none, false),
             Some(Hit::Window),
@@ -1359,7 +1371,7 @@ mod tests {
     #[test]
     fn the_search_button_is_left_of_the_close_button_and_the_field_left_of_that() {
         let l = Layout::new((1856, 1016), 1.0, 80, 20, 96.0, 2);
-        let grid = crafting::Grid::new(l.crafting(), l.scale(), 2, &[10, 10], 0);
+        let grid = crafting::Grid::new(l.crafting(), l.scale(), crafting::Shape::full(2), 2, &[10, 10], 0);
         let centre = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
         let (button, field) = (l.search_button(), l.field());
         assert_eq!(l.close()[0] - (button[0] + button[2]), SEARCH_GAP, "8 between the button and the close button");

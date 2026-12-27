@@ -10,7 +10,7 @@ use unleashed_protocol::{GuiState, Recipe};
 use unleashed_render::{Renderer, UiQuad};
 use unleashed_world::sort_recipes;
 
-use crate::crafting::{self, Page, Panel};
+use crate::crafting::{self, Page, Panel, Shape};
 use crate::inventory::{self, Modifiers};
 use crate::machine::Kind;
 use crate::quickbar::Button;
@@ -97,28 +97,32 @@ impl Pages {
     }
 }
 
-/// The tab rows of the chooser's groups (at least one).
-fn rows(pages: &[Page]) -> usize {
-    crafting::tab_rows(pages.len())
+/// The chooser's shape: its tab rows for its groups, and the ten rows in view.
+fn shape(pages: &[Page]) -> Shape {
+    Shape::full(pages.len())
 }
 
-/// The height added by the tab rows past the first, at scale `scale`.
-pub fn extra(rows: usize, scale: f64) -> f64 {
-    crafting::TAB_H * (rows as f64 - 1.0) * scale
+/// The height of a window of `shape` at interface scale 1 (px): the chooser's, with each tab row past the first 72 more
+/// (or less, with none), and each row past the ten in view 40 more (or less).
+pub fn height(shape: Shape) -> f64 {
+    HEIGHT
+        + crafting::TAB_H * (shape.tab_rows as f64 - 1.0)
+        + crafting::CELL * (shape.rows as f64 - crafting::VISIBLE_ROWS as f64)
 }
 
-/// The window's rectangle (x, y, width, height) in window pixels, at window scale `scale`, with `rows` tab rows, in a
-/// `window` of pixels above a bar `bar_height` high: centred in the space above the bar.
-pub fn window(window: (u32, u32), scale: f64, bar_height: f64, rows: usize) -> [f64; 4] {
-    let (w, h) = (WIDTH * scale, HEIGHT * scale + extra(rows, scale));
+/// The window's rectangle (x, y, width, height) in window pixels, at window scale `scale`, with `shape`, in a `window`
+/// of pixels above a bar `bar_height` high: centred in the space above the bar.
+pub fn window(window: (u32, u32), scale: f64, bar_height: f64, shape: Shape) -> [f64; 4] {
+    let (w, h) = (WIDTH * scale, height(shape) * scale);
     let x = ((f64::from(window.0) - w) / 2.0).floor();
     let y = ((f64::from(window.1) - bar_height - h) / 2.0).floor();
     [x, y, w, h]
 }
 
-/// The panel's rectangle in window pixels, inside the chooser `window`, with `rows` tab rows.
-pub fn panel(window: [f64; 4], scale: f64, rows: usize) -> [f64; 4] {
-    [window[0] + INSET * scale, window[1] + TITLE * scale, PANEL_W * scale, PANEL_H * scale + extra(rows, scale)]
+/// The panel's rectangle in window pixels, inside the chooser `window`, with `shape`.
+pub fn panel(window: [f64; 4], scale: f64, shape: Shape) -> [f64; 4] {
+    let h = PANEL_H + height(shape) - HEIGHT;
+    [window[0] + INSET * scale, window[1] + TITLE * scale, PANEL_W * scale, h * scale]
 }
 
 /// The close button's rectangle: its right edge at the panel's right, its middle on the title line's.
@@ -129,12 +133,13 @@ pub fn close(window: [f64; 4], scale: f64) -> [f64; 4] {
 
 /// The crafting grid of the chooser's panel in `window`, for the groups `pages` and the open one in `panel_state`.
 /// Every group has a tab; a group with nothing to show is disabled.
-pub fn grid(window: [f64; 4], scale: f64, pages: &[Page], panel_state: &Panel) -> crafting::Grid {
+pub fn grid(window: [f64; 4], scale: f64, pages: &[Page], panel_state: &Panel, shape: Shape) -> crafting::Grid {
     let rows_of_page: Vec<usize> =
         panel_state.page(pages).map(|i| pages[i].rows.iter().map(Vec::len).collect()).unwrap_or_default();
-    let scroll = panel_state.scroll(rows_of_page.len());
+    let scroll = panel_state.scroll(rows_of_page.len(), shape.rows);
     let disabled = pages.iter().map(|page| page.rows.is_empty()).collect();
-    crafting::Grid::new(panel(window, scale, rows(pages)), scale, pages.len(), &rows_of_page, scroll).disabled(disabled)
+    let panel_rect = panel(window, scale, shape);
+    crafting::Grid::new(panel_rect, scale, shape, pages.len(), &rows_of_page, scroll).disabled(disabled)
 }
 
 /// What the point is over in the chooser `window_rect` (at `scale`, with `grid` its crafting grid): the close button,
@@ -209,9 +214,9 @@ impl Window {
             self.quads.clear();
             return changed;
         };
-        let rows = rows(view.pages.pages());
-        let window_rect = window(view.window, view.scale, view.bar_height, rows);
-        let grid = grid(window_rect, view.scale, view.pages.pages(), view.panel);
+        let shape = shape(view.pages.pages());
+        let window_rect = window(view.window, view.scale, view.bar_height, shape);
+        let grid = grid(window_rect, view.scale, view.pages.pages(), view.panel, shape);
         let key = Key {
             window: view.window,
             scale: view.scale,
@@ -249,9 +254,9 @@ fn draw(
     out: &mut Vec<UiQuad>,
 ) {
     let s = view.scale;
-    let rows = rows(view.pages.pages());
-    let window_rect = window(view.window, s, view.bar_height, rows);
-    inventory::frame(ui, out, gui, window_rect, &[panel(window_rect, s, rows)], s);
+    let shape = shape(view.pages.pages());
+    let window_rect = window(view.window, s, view.bar_height, shape);
+    inventory::frame(ui, out, gui, window_rect, &[panel(window_rect, s, shape)], s);
     if let Some(font) = gui.fonts.get("heading-1") {
         let at = [window_rect[0] + INSET * s, window_rect[1] + TITLE_MIDDLE * s];
         inventory::label(ui, renderer, out, font, at, view.title, inventory::TITLE_COLOUR, s);
@@ -260,7 +265,7 @@ fn draw(
     let hovered_close = key.hit == Some(Hit::Close);
     inventory::close_button(ui, out, gui, &mut glow, close(window_rect, s), hovered_close, s);
     let open = key.panel.page(view.pages.pages());
-    let scroll = open.map_or(0, |i| key.panel.scroll(view.pages.pages()[i].rows.len()));
+    let scroll = open.map_or(0, |i| key.panel.scroll(view.pages.pages()[i].rows.len(), shape.rows));
     let hovered = match key.hit {
         Some(Hit::Crafting(hit)) => Some(hit),
         _ => None,
@@ -278,6 +283,7 @@ fn draw(
         |_| None,
         &gui.recipe_icons,
         None,
+        &[],
         s,
         out,
         &mut glow,
@@ -318,24 +324,36 @@ mod tests {
 
     #[test]
     fn the_places_are_centred_above_the_bar_with_one_panel_inside() {
-        let w = window((1856, 1016), 1.0, 96.0, 1);
+        let w = window((1856, 1016), 1.0, 96.0, Shape { tab_rows: 1, rows: crafting::VISIBLE_ROWS });
         assert_eq!(w, [704.0, 186.0, 448.0, 548.0], "the measured place at 1856 by 1016 with a bar of 96");
-        assert_eq!(panel(w, 1.0, 1), [716.0, 226.0, 424.0, 496.0], "12 in from the sides, 40 below the top");
-        assert_eq!(panel(w, 1.0, 1)[1] + 496.0 + 12.0, w[1] + 548.0, "and 12 above the bottom");
+        assert_eq!(
+            panel(w, 1.0, Shape { tab_rows: 1, rows: crafting::VISIBLE_ROWS }),
+            [716.0, 226.0, 424.0, 496.0],
+            "12 in from the sides, 40 below the top"
+        );
+        assert_eq!(
+            panel(w, 1.0, Shape { tab_rows: 1, rows: crafting::VISIBLE_ROWS })[1] + 496.0 + 12.0,
+            w[1] + 548.0,
+            "and 12 above the bottom"
+        );
         let close = close(w, 1.0);
         assert_eq!(close[0] + close[2], 716.0 + 424.0, "the close button's right edge is the panel's");
     }
 
     #[test]
     fn each_tab_row_past_the_first_makes_the_window_and_panel_72_higher() {
-        let one = window((1856, 1016), 1.0, 96.0, 1);
-        let two = window((1856, 1016), 1.0, 96.0, 2);
+        let one = window((1856, 1016), 1.0, 96.0, Shape { tab_rows: 1, rows: crafting::VISIBLE_ROWS });
+        let two = window((1856, 1016), 1.0, 96.0, Shape { tab_rows: 2, rows: crafting::VISIBLE_ROWS });
         assert_eq!(two[3], one[3] + 72.0, "the window grows by one tab row");
-        assert_eq!(panel(two, 1.0, 2)[3], panel(one, 1.0, 1)[3] + 72.0, "and so does the panel");
+        assert_eq!(
+            panel(two, 1.0, Shape { tab_rows: 2, rows: crafting::VISIBLE_ROWS })[3],
+            panel(one, 1.0, Shape { tab_rows: 1, rows: crafting::VISIBLE_ROWS })[3] + 72.0,
+            "and so does the panel"
+        );
         // Seven groups need two rows of six: the window is 72 higher.
         let groups: Vec<Recipe> = (0..7).map(|i| recipe(&format!("r{i}"), &format!("g{i}"))).collect();
         let pages = pages_of(groups);
-        assert_eq!(rows(pages.pages()), 2);
+        assert_eq!(crafting::tab_rows(pages.pages().len()), 2);
     }
 
     #[test]
@@ -399,11 +417,11 @@ mod tests {
 
     #[test]
     fn the_chooser_has_the_mouse_over_its_close_button_grid_and_frame_only() {
-        let w = window((1856, 1016), 1.0, 96.0, 1);
+        let w = window((1856, 1016), 1.0, 96.0, Shape { tab_rows: 1, rows: crafting::VISIBLE_ROWS });
         let pages = pages_of(vec![recipe("gear", "intermediate")]);
         let mut panel_state = Panel::default();
         panel_state.open("intermediate");
-        let grid = grid(w, 1.0, pages.pages(), &panel_state);
+        let grid = grid(w, 1.0, pages.pages(), &panel_state, Shape { tab_rows: 1, rows: crafting::VISIBLE_ROWS });
         let centre = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
         assert_eq!(hit(centre(close(w, 1.0)), w, 1.0, &grid), Some(Hit::Close));
         assert_eq!(
