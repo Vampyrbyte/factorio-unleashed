@@ -20,7 +20,7 @@ use crate::inventory::{
 use crate::inventory::{inside, shown};
 use crate::machine::{self, BarKind, Class, Machine, Tone};
 use crate::settings::{self, Part};
-use crate::ui::{ICON, PictureLayer, Ui, WHITE, count_text};
+use crate::ui::{BLACK, ICON, PictureLayer, Ui, WHITE, count_text};
 
 // The window's measures at interface scale 1 (px), as the game has them.
 
@@ -39,6 +39,8 @@ const PREVIEW_H: f64 = 152.0;
 const PREVIEW_FILL: f64 = 0.8;
 /// A tile's size in pixels at scale 1.
 const TILE_PX: f64 = 32.0;
+/// The equipment button's picture, in pixels (its button is a cell of 40).
+const EQUIPMENT_PICTURE: f64 = 20.0;
 /// The status lamp's size, its middle's x in the right panel, and the status text's x there.
 const LAMP: f64 = 16.0;
 const LAMP_X: f64 = 20.0;
@@ -69,6 +71,8 @@ pub enum Hit {
     Fluid(usize),
     /// A part of an inserter's or a splitter's settings (see `settings::Part`).
     Setting(Part),
+    /// A vehicle's equipment button, after its guns and ammo: the equipment window opens (see `equipment.rs`).
+    Equipment,
 }
 
 /// What a press on the limit button, or on a chest slot while aiming, is.
@@ -159,6 +163,8 @@ pub struct Layout {
     limit: bool,
     /// Whether the window has the right panel only, without the character's (see [`Layout::sized`]).
     alone: bool,
+    /// The right panel's width (`PANEL_W` for a chest or a machine; an equipment grid's is its own).
+    right_w: f64,
 }
 
 impl Layout {
@@ -186,12 +192,41 @@ impl Layout {
         bar_height: f64,
         alone: bool,
     ) -> Self {
+        Self::sized_right(window, scale, character, below, chest, limit, bar_height, alone, PANEL_W)
+    }
+
+    /// The equipment window: the character's panel and the right panel `right_w` wide (see `equipment::panel_width`),
+    /// with no chest and no limit, as tall as the taller content `below` the right panel's top.
+    pub fn equipment(
+        window: (u32, u32),
+        scale: f64,
+        character: u32,
+        below: f64,
+        right_w: f64,
+        bar_height: f64,
+    ) -> Self {
+        Self::sized_right(window, scale, character, below, 0, false, bar_height, false, right_w)
+    }
+
+    /// As [`Layout::sized`], with the right panel `right_w` wide.
+    #[allow(clippy::too_many_arguments)]
+    fn sized_right(
+        window: (u32, u32),
+        scale: f64,
+        character: u32,
+        below: f64,
+        chest: u32,
+        limit: bool,
+        bar_height: f64,
+        alone: bool,
+        right_w: f64,
+    ) -> Self {
         // A panel is as tall as its taller content: the character's rows, or the right panel's. Alone, the character's
         // rows are none.
         let character = if alone { 0 } else { character };
         let left = TOP + SLOT * f64::from(character.div_ceil(COLUMNS));
         let panel_h = left.max(below) + BELOW;
-        let w = if alone { 2.0 * EDGE + PANEL_W } else { 2.0 * EDGE + 2.0 * PANEL_W + GAP };
+        let w = if alone { 2.0 * EDGE + right_w } else { 2.0 * EDGE + PANEL_W + GAP + right_w };
         let h = TITLE + panel_h + EDGE;
         let (width, height) = (f64::from(window.0), f64::from(window.1));
         let room = (height - bar_height).max(0.0);
@@ -207,12 +242,18 @@ impl Layout {
             chest,
             limit,
             alone,
+            right_w,
         }
     }
 
     /// Whether the window has the right panel only, without the character's.
     pub fn alone(&self) -> bool {
         self.alone
+    }
+
+    /// The width of panel `panel` (0 the character's, 1 the right panel's).
+    fn panel_w(&self, panel: u32) -> f64 {
+        if panel == 0 && !self.alone { PANEL_W } else { self.right_w }
     }
 
     /// The window scale the window is laid out at.
@@ -245,7 +286,7 @@ impl Layout {
 
     /// Panel `panel`'s rectangle (0 the character's, 1 the chest's).
     pub fn panel(&self, panel: u32) -> [f64; 4] {
-        self.at(self.panel_x(panel), TITLE, PANEL_W, self.panel_h)
+        self.at(self.panel_x(panel), TITLE, self.panel_w(panel), self.panel_h)
     }
 
     /// The title, the entity's name: the character panel's left edge (the window's edge when alone), on the title line's
@@ -308,7 +349,7 @@ impl Layout {
 
     /// The close button: its right edge at the chest panel's right, its middle on the title line's.
     pub fn close(&self) -> [f64; 4] {
-        let right = self.panel_x(1) + PANEL_W;
+        let right = self.panel_x(1) + self.panel_w(1);
         self.at(right - CLOSE, TITLE_MIDDLE - CLOSE / 2.0, CLOSE, CLOSE)
     }
 
@@ -688,6 +729,8 @@ pub struct Geometry {
     pub fluids: Vec<FluidCell>,
     /// An inserter's or a splitter's settings parts, with their rectangles (window pixels).
     pub settings: Vec<(Part, [f64; 4])>,
+    /// A vehicle's equipment button's rectangle (window pixels), when it has one.
+    pub equipment: Option<[f64; 4]>,
 }
 
 impl Geometry {
@@ -738,7 +781,8 @@ impl Geometry {
         let settings = machine.and_then(|m| m.settings.as_ref()).map_or_else(Vec::new, |s| {
             s.parts().into_iter().map(|(part, [x, y, w, h])| (part, layout.right_at(x, y, w, h))).collect()
         });
-        Self { layout, rects, recipe, fluids, settings }
+        let equipment = machine.and_then(|m| m.grid_button).map(|[x, y, w, h]| layout.right_at(x, y, w, h));
+        Self { layout, rects, recipe, fluids, settings, equipment }
     }
 
     /// The window pixels' point in the right panel's coordinates (interface pixels from its top left): the inverse of
@@ -761,6 +805,9 @@ impl Geometry {
     pub fn hit(&self, point: (f64, f64)) -> Option<Hit> {
         if self.recipe.is_some_and(|rect| inside(rect, point)) {
             return Some(Hit::Recipe);
+        }
+        if self.equipment.is_some_and(|rect| inside(rect, point)) {
+            return Some(Hit::Equipment);
         }
         match self.layout.hit(point, &self.rects) {
             Some(Hit::Window) => {
@@ -1016,6 +1063,20 @@ fn draw_machine(
             }
         }
     }
+    // A vehicle's equipment button: its grid picture, black, on the button's normal or hovered look.
+    if let Some(r) = machine.grid_button {
+        let rect = layout.right_at(r[0], r[1], r[2], r[3]);
+        let hovered = key.hit == Some(Hit::Equipment);
+        if let Some(style) = gui.buttons.get("button") {
+            let look = if hovered { &style.hovered } else { &style.normal };
+            ui.slot_look(out, &mut glow, look, rect, s, hovered);
+        }
+        if let Some(picture) = gui.sprites.get("equipment_grid") {
+            let mut picture = inventory::fit(picture, EQUIPMENT_PICTURE);
+            picture.tint = BLACK;
+            inventory::centred(ui, out, &picture, rect, s, 1.0);
+        }
+    }
     if let Some(research) = &machine.research {
         let top = research.top;
         if let Some(style) = gui.buttons.get("lab_research_info_button") {
@@ -1160,6 +1221,16 @@ pub(crate) const EMPTY_ALPHA: f32 = 0.25;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_equipment_window_has_the_character_panel_and_a_right_panel_of_its_own_width() {
+        let l = Layout::equipment((1856, 1016), 1.0, 80, 300.0, 264.0, 0.0);
+        assert_eq!(l.panel(0)[2], PANEL_W, "the character's panel is the usual width");
+        assert_eq!(l.panel(1)[2], 264.0, "the right panel takes the grid's width");
+        assert_eq!(l.window()[2], 2.0 * EDGE + PANEL_W + GAP + 264.0);
+        let alone = Layout::sized_right((1856, 1016), 1.0, 0, 300.0, 0, false, 0.0, true, 264.0);
+        assert_eq!(alone.window()[2], 2.0 * EDGE + 264.0, "alone, the right panel is the window's width");
+    }
 
     /// Window pixels of a window of `layout`, from its top left, for a rectangle (x, y, width, height).
     fn rel(layout: &Layout, r: [f64; 4]) -> [f64; 4] {

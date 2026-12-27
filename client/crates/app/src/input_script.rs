@@ -146,6 +146,13 @@ pub enum Step {
     Machine(Role, u32),
     /// Puts the mouse over the open machine window's change-recipe button. As `Chest`.
     ChangeRecipe,
+    /// Puts the mouse over the open vehicle window's equipment button. As `ChangeRecipe`.
+    EquipmentButton,
+    /// Puts the mouse over the middle of cell (X, Y) of the open equipment window's grid (from 0, 0). Does nothing, with
+    /// an error in the log, while the equipment window is not shown.
+    Equipment(u32, u32),
+    /// Puts the mouse over the equipment window's logistics checkbox.
+    EquipmentLogistics,
     /// Puts the mouse over a part of the open inserter's or splitter's window, or over a size's place on its slider. Does
     /// nothing, with an error in the log, while no such window is open or it has no such part.
     Setting(SettingSpot),
@@ -195,6 +202,9 @@ impl fmt::Display for Step {
             Step::Limit => write!(f, "limit"),
             Step::Machine(role, slot) => write!(f, "machine {} {slot}", role.name()),
             Step::ChangeRecipe => write!(f, "change_recipe"),
+            Step::EquipmentButton => write!(f, "equipment_button"),
+            Step::Equipment(x, y) => write!(f, "equipment {x} {y}"),
+            Step::EquipmentLogistics => write!(f, "equipment_logistics"),
             Step::Setting(spot) => write!(f, "setting {spot}"),
             Step::Recipe(name) => write!(f, "recipe {name}"),
             Step::Pick(name) => write!(f, "pick {name}"),
@@ -407,6 +417,18 @@ fn parse_step(v: &Value) -> Result<Step> {
                 bail!("change_recipe needs true");
             }
             Step::ChangeRecipe
+        }
+        "equipment_button" | "equipment_logistics" => {
+            if value.as_bool() != Some(true) {
+                bail!("equipment_button and equipment_logistics need true");
+            }
+            if key == "equipment_button" { Step::EquipmentButton } else { Step::EquipmentLogistics }
+        }
+        "equipment" => {
+            let pair = value.as_array().filter(|a| a.len() == 2).context("equipment needs [X, Y]")?;
+            let cell =
+                |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok()).context("equipment needs [X, Y] from 0");
+            Step::Equipment(cell(&pair[0])?, cell(&pair[1])?)
         }
         "setting" => Step::Setting(setting_spot(value)?),
         "recipe" => Step::Recipe(name_of(value, "recipe")?),
@@ -725,6 +747,25 @@ mod tests {
         }
         assert_eq!(Step::Chest(4).to_string(), "chest 4");
         assert_eq!(Step::Limit.to_string(), "limit");
+    }
+
+    #[test]
+    fn the_equipment_steps_are_a_button_a_cell_and_the_logistics_switch() {
+        let text = r#"{"steps": [{"equipment_button": true}, {"equipment": [1, 0]}, {"equipment_logistics": true}]}"#;
+        let script = Script::parse(text).unwrap();
+        assert_eq!(script.steps, vec![Step::EquipmentButton, Step::Equipment(1, 0), Step::EquipmentLogistics]);
+        for bad in [
+            r#"{"equipment_button": false}"#,
+            r#"{"equipment_logistics": 1}"#,
+            r#"{"equipment": [1]}"#,
+            r#"{"equipment": [-1, 0]}"#,
+            r#"{"equipment": "1,0"}"#,
+        ] {
+            let text = format!(r#"{{"steps": [{bad}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} should be refused");
+        }
+        assert_eq!(Step::Equipment(2, 3).to_string(), "equipment 2 3");
+        assert_eq!(Step::EquipmentButton.to_string(), "equipment_button");
     }
 
     #[test]

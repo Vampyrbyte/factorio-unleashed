@@ -226,6 +226,8 @@ pub struct Machine {
     pub alone: bool,
     /// An inserter's or a splitter's settings rows (None when the screen sent none).
     pub settings: Option<Settings>,
+    /// A vehicle's equipment button, in the right panel's coordinates, after its last ammo cell (None without a grid).
+    pub grid_button: Option<[f64; 4]>,
 }
 
 /// Whether the screen has a role (the bridge sends the roles an entity has).
@@ -390,6 +392,7 @@ impl Machine {
             trunk_label: None,
             alone: false,
             settings: None,
+            grid_button: None,
         };
         let mut rows = Rows { dividers: Vec::new(), bottom: TOP };
         match kind {
@@ -589,7 +592,7 @@ impl Machine {
             let top = part_top(rows, end);
             end = Some(self.fuel_row(gui, rows, top));
         }
-        if has(gui, "car_ammo") {
+        if has(gui, "car_ammo") || gui.has_grid {
             let top = part_top(rows, end);
             end = Some(self.gun_row(gui, rows, top));
         }
@@ -600,7 +603,8 @@ impl Machine {
     }
 
     /// The gun part at `top`: each gun's icon over its ammo cell (the cells from the left, the guns for as many of them
-    /// as there are guns), 72 high. Returns the part's end.
+    /// as there are guns), 72 high, and the equipment button after the last ammo cell when the vehicle has a grid.
+    /// Returns the part's end.
     fn gun_row(&mut self, gui: &GuiState, rows: &mut Rows, top: f64) -> f64 {
         let ammo = role_len(gui, "car_ammo");
         for (i, item) in gui.guns.iter().take(ammo as usize).enumerate() {
@@ -610,6 +614,9 @@ impl Machine {
         for i in 0..ammo {
             let rect = [LEFT + CELL * i as f64, top + ICON, CELL, CELL];
             self.cells.push(Cell::plain(rect, Class::Ammo, Some((Role::CarAmmo, i + 1))));
+        }
+        if gui.has_grid {
+            self.grid_button = Some([LEFT + CELL * ammo as f64, top + ICON, CELL, CELL]);
         }
         rows.end(top, GUN_PART_H)
     }
@@ -1147,6 +1154,23 @@ mod tests {
         let last = m.cells.iter().find(|c| c.slot == Some((Role::Trunk, 80))).unwrap();
         assert_eq!(last.rect, [372.0, 656.0, 40.0, 40.0], "the eighth row, the tenth cell");
         assert_eq!(m.bottom, 696.0);
+    }
+
+    #[test]
+    fn a_vehicle_with_a_grid_has_its_button_after_the_last_ammo_cell() {
+        let gui = GuiState {
+            slots: vec![slots("car_ammo", 2), slots("trunk", 10)],
+            guns: vec!["pistol".into()],
+            has_grid: true,
+            ..Default::default()
+        };
+        let m = Machine::new(&gui, Kind::Vehicle, 0.0, None, &[], None, &Widths::default());
+        let button = m.grid_button.expect("a vehicle with a grid has its button");
+        let ammo = m.cells.iter().find(|c| c.class == Class::Ammo).unwrap();
+        assert_eq!(button, [12.0 + 2.0 * 40.0, ammo.rect[1], 40.0, 40.0], "after the two ammo cells, on their row");
+        let plain = GuiState { slots: vec![slots("trunk", 10)], ..Default::default() };
+        let m = Machine::new(&plain, Kind::Vehicle, 0.0, None, &[], None, &Widths::default());
+        assert_eq!(m.grid_button, None, "no grid, no button");
     }
 
     #[test]

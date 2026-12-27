@@ -1938,6 +1938,20 @@ end
 
 -- Builds one entity entry of a setup's `place` list relative to the tile (cx, cy). An entry that doesn't
 -- build is added to `missing`. A ghost entry builds a ghost of the entity instead.
+-- Puts a `place` entry's equipment into a vehicle's grid, each piece at its cell. A piece the grid refuses is added to
+-- `missing` as "equipment NAME".
+local function grid_items(e, list, missing)
+  local okg, grid = pcall(function() return e.grid end)
+  for _, entry in ipairs(list) do
+    local name = tostring(entry[1])
+    local at = { x = math.floor(tonumber(entry[2]) or 0), y = math.floor(tonumber(entry[3]) or 0) }
+    local ok, got = pcall(function() return okg and grid and grid.put { name = name, position = at } end)
+    if not ok or not got then
+      missing[#missing + 1] = "equipment " .. name
+    end
+  end
+end
+
 local function place_entity(surface, cx, cy, p, missing)
   local args = {
     name = tostring(p.name),
@@ -1969,6 +1983,10 @@ local function place_entity(surface, cx, cy, p, missing)
     end
     if p.ghost ~= true then
       insert_items(e, p.insert, missing)
+    end
+    -- A vehicle's equipment, each piece at its cell: "grid": [[NAME, X, Y], ...] (a ghost has no grid).
+    if type(p.grid) == "table" and p.ghost ~= true then
+      grid_items(e, p.grid, missing)
     end
     -- Its health, a fraction of its full health, once it's built (a ghost has none).
     if tonumber(p.health) and p.ghost ~= true then
@@ -2423,6 +2441,21 @@ local TURRET_TYPES = { ["ammo-turret"] = true, ["electric-turret"] = true, ["flu
 -- and modules (a place with nothing is left out), and its recipe's name ("" for none). Each inventory is read by pcall,
 -- as a type may not have it. An inserter's, a splitter's, a turret's or a pump's settings are its third value (see the
 -- readers above), else nil. Nil when there is no entity there.
+-- A vehicle's equipment as a list of [NAME, X, Y] (each piece's top left cell), by row and then by column. A grid
+-- with no pieces is an empty list.
+local function vehicle_grid(e)
+  local list = {}
+  local ok, pieces = pcall(function() return e.grid.equipment end)
+  for _, piece in ipairs(ok and pieces or {}) do
+    list[#list + 1] = { piece.name, math.floor(piece.position.x), math.floor(piece.position.y) }
+  end
+  table.sort(list, function(a, b)
+    if a[3] ~= b[3] then return a[3] < b[3] end
+    return a[2] < b[2]
+  end)
+  return list
+end
+
 local function machine_state(surface, x, y)
   local found = surface.find_entities_filtered {
     area = { { x, y }, { x + 1, y + 1 } },
@@ -2500,7 +2533,17 @@ local function machine_state(surface, x, y)
   elseif e.type == "storage-tank" or e.type == "pipe" or e.type == "pipe-to-ground" then
     settings = tank_settings(e)
   end
-  return slots, (okr and recipe) and recipe.name or "", settings
+  -- A vehicle's grid (its pieces, see vehicle_grid) and whether its logistics run while it moves (in the settings).
+  -- A thing with no grid gives nil for both.
+  local okg, has_grid = pcall(function() return e.grid ~= nil end)
+  local grid
+  if okg and has_grid then
+    grid = vehicle_grid(e)
+    settings = settings or {}
+    local okl, on = pcall(function() return e.enable_logistics_while_moving end)
+    settings.logistics = okl and on == true
+  end
+  return slots, (okr and recipe) and recipe.name or "", settings, grid
 end
 
 local function state(msg)
@@ -2588,14 +2631,15 @@ local function state(msg)
       cy + math.floor(tonumber(msg.chest[2]) or 0))
   end
   -- The machine at [dx, dy] of the request, when it is asked for: its places and its recipe.
-  local machine_slots, machine_recipe, machine_settings
+  local machine_slots, machine_recipe, machine_settings, machine_grid
   if type(msg.machine) == "table" then
-    machine_slots, machine_recipe, machine_settings = machine_state(player.surface,
+    machine_slots, machine_recipe, machine_settings, machine_grid = machine_state(player.surface,
       cx + math.floor(tonumber(msg.machine[1]) or 0), cy + math.floor(tonumber(msg.machine[2]) or 0))
   end
   return {
     t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
     machine_slots = machine_slots, machine_recipe = machine_recipe, machine_settings = machine_settings,
+    machine_grid = machine_grid,
     character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages, trash = trash, slots = slots,
     filters = filters, queue = queue_state(character), chest_slots = chest_slots, chest_bar = chest_bar,
     -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.

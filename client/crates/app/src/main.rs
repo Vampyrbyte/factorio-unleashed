@@ -14,6 +14,7 @@ mod craft_queue;
 mod crafting;
 mod death_screen;
 mod effects;
+mod equipment;
 mod floor_brush;
 mod game;
 mod graphics;
@@ -56,7 +57,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use glam::DVec2;
 use unleashed_assets::DeathWords;
-use unleashed_protocol::{Command, Role, Target};
+use unleashed_protocol::{Amount, Command, Grid, Role, Target};
 use unleashed_render::{Lighting, PresentMode, Renderer};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -423,6 +424,13 @@ struct App {
     /// Whether the chest's limit is being aimed (the button was pressed with no limit set): the slots from the hovered
     /// one to the last are drawn as over the limit.
     chest_aiming: bool,
+    /// The vehicle whose equipment window is open, by its unit (see `equipment.rs`). Shown while its screen is open.
+    equipment_unit: Option<u64>,
+    /// The drag of puts from the hand into the equipment window, while the left button is held.
+    equipment_drag: Option<equipment::Drag>,
+    /// The equipment window's drawing, and the width of its checkbox's words.
+    equipment_window: equipment::Window,
+    equipment_widths: equipment::Widths,
     /// The mouse buttons the window took on a press: their releases are its too, wherever the cursor is then.
     inventory_held: quickbar::Held<Input>,
     /// The crafting queue at the bottom left, as it was last drawn.
@@ -486,6 +494,10 @@ impl App {
             target_press: None,
             flush_press: None,
             chest_aiming: false,
+            equipment_unit: None,
+            equipment_drag: None,
+            equipment_window: equipment::Window::default(),
+            equipment_widths: equipment::Widths::default(),
             inventory_held: quickbar::Held::default(),
             craft_queue: craft_queue::Queue::default(),
             hand_item: quickbar::HandItem::default(),
@@ -715,6 +727,9 @@ impl App {
             Step::Limit => self.script_limit(),
             Step::Machine(role, slot) => self.script_machine(role, slot),
             Step::ChangeRecipe => self.script_change_recipe(),
+            Step::EquipmentButton => self.script_equipment_button(),
+            Step::Equipment(x, y) => self.script_equipment(x, y),
+            Step::EquipmentLogistics => self.script_equipment_logistics(),
             Step::Setting(spot) => self.script_setting(spot),
             Step::Recipe(name) => self.script_recipe(&name),
             Step::Pick(name) => self.script_pick(&name),
@@ -853,6 +868,40 @@ impl App {
             return;
         };
         self.script_at(rect);
+    }
+
+    /// Puts the script's mouse over the open vehicle window's equipment button. As [`App::script_change_recipe`].
+    fn script_equipment_button(&mut self) {
+        let Some(rect) = self.chest_layout().and_then(|layout| layout.equipment) else {
+            log::info!("script: error: no vehicle window with an equipment button is open");
+            return;
+        };
+        self.script_at(rect);
+    }
+
+    /// The equipment window's geometry now, while it is shown (see [`App::equipment_geometry`]).
+    fn equipment_shown_geometry(&self) -> Option<equipment::Geometry> {
+        let grid = self.equipment_grid()?;
+        self.equipment_geometry(self.game.as_ref()?, &grid)
+    }
+
+    /// Puts the script's mouse over the middle of cell (`x`, `y`) of the equipment window's grid. Only while the window
+    /// is shown and the cell is in its grid; otherwise it logs an error and the mouse stays.
+    fn script_equipment(&mut self, x: u32, y: u32) {
+        let Some(geometry) = self.equipment_shown_geometry().filter(|g| x < g.w && y < g.h) else {
+            log::info!("script: error: no equipment cell {x},{y} is shown");
+            return;
+        };
+        self.script_at(geometry.cell(x, y));
+    }
+
+    /// Puts the script's mouse over the equipment window's logistics checkbox, while it has one.
+    fn script_equipment_logistics(&mut self) {
+        let Some(geometry) = self.equipment_shown_geometry().filter(|g| g.logistics.is_some()) else {
+            log::info!("script: error: no equipment window with a logistics switch is shown");
+            return;
+        };
+        self.script_at(geometry.logistics_rect());
     }
 
     /// Puts the script's mouse over the open machine window's limit button. Only while the window is shown and has a
@@ -1280,7 +1329,8 @@ impl App {
         // The character window takes its keys and the mouse over it, then the quickbar takes the mouse and the wheel
         // over it: nothing else of the world hears them.
         // The chest window comes first: it is shown only with the character window shut.
-        if self.chest_input(input, pressed, mods)
+        if self.equipment_input(input, pressed, mods)
+            || self.chest_input(input, pressed, mods)
             || self.inventory_keys(input, pressed, mods)
             || self.window_input(input, pressed)
         {
@@ -1547,6 +1597,13 @@ impl App {
         if let Some(v) = viewport {
             self.apply_script(v, Instant::now());
         }
+        // The equipment window goes when its vehicle's screen goes; a drag of puts goes on while the button is held.
+        if let Some(unit) = self.equipment_unit
+            && self.chest_session.open_unit() != Some(unit)
+        {
+            self.equipment_forget();
+        }
+        self.equipment_drag_step();
         // Over the bar nothing in the world is hovered, previewed or acted on (the held actions wait).
         let over_ui = self.interface_hit();
         let window_open = self.window_covers();
@@ -1686,6 +1743,15 @@ impl App {
                 {
                     self.setting_widths = settings::Widths::measure(ui, db, words);
                 }
+                // The equipment window stands in for the vehicle's window while its grid is shown (see `equipment_grid`).
+                let equipment_grid = self
+                    .equipment_unit
+                    .filter(|&unit| shown && self.chest_session.open_unit() == Some(unit))
+                    .and_then(|unit| game.world.vehicle_grid.clone().filter(|g| g.unit == unit));
+                let equipment_on = equipment_grid.is_some();
+                if equipment_on && let (Some(db), Some(words)) = (game.gui_db(), game.words()) {
+                    self.equipment_widths = equipment::Widths::measure(ui, db, words);
+                }
                 let chest_machine = screen.and_then(|s| machine_rows(game, s, elapsed, &self.setting_widths));
                 let chest_parts = screen.map(Parts::of).unwrap_or_default();
                 // A crafter waiting for its chooser shows neither its window nor its slots (the chooser takes the mouse).
@@ -1695,7 +1761,7 @@ impl App {
                 // While the picker is open, nothing of the chest window is under the mouse.
                 let chest_mouse =
                     (picker_slot.is_none() && self.cursor_inside).then_some((self.cursor.x, self.cursor.y));
-                let chest_view = screen.filter(|_| !waiting).map(|s| chest::View {
+                let chest_view = screen.filter(|_| !waiting && !equipment_on).map(|s| chest::View {
                     window: renderer.size(),
                     scale: window.scale_factor(),
                     bar_height: quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows)
@@ -1722,6 +1788,34 @@ impl App {
                     pressed: self.flush_press.as_ref().map(|p| p.part),
                 });
                 changed |= self.chest.update(ui, renderer, game.gui_db(), chest_view.as_ref());
+                let equipment_lines = equipment_grid.as_ref().map(|g| equipment_lines(game, g)).unwrap_or_default();
+                let equipment_title = game.words().map_or_else(String::new, |w| {
+                    w.ui("gui", "entity-equipment-grid").replace("__1__", w.entity(&name))
+                });
+                let equipment_view = match (equipment_grid.as_ref(), game.gui_db(), game.words()) {
+                    (Some(grid), Some(db), Some(words)) => Some(equipment::View {
+                        window: renderer.size(),
+                        scale: window.scale_factor(),
+                        bar_height: quickbar::Layout::new(
+                            renderer.size(),
+                            window.scale_factor(),
+                            self.opts.quickbar_rows,
+                        )
+                        .bar()[3],
+                        main: &game.world.main_slots,
+                        filters: &game.world.main_filters,
+                        hand: &game.hand,
+                        cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
+                        grid,
+                        title: &equipment_title,
+                        lines: &equipment_lines,
+                        logistics_w: self.equipment_widths.logistics,
+                        style: &db.equipment_style,
+                        words,
+                    }),
+                    _ => None,
+                };
+                changed |= self.equipment_window.update(ui, renderer, game.gui_db(), equipment_view.as_ref());
                 // The recipe chooser over a crafter with no recipe. Its pages follow the screen's list, and its panel
                 // starts anew each time it appears (after a change-recipe button too).
                 if let Some(s) = screen.filter(|_| chooser_on || waiting) {
@@ -1784,6 +1878,7 @@ impl App {
                     let quads = [
                         self.inventory.quads(),
                         self.chest.quads(),
+                        self.equipment_window.quads(),
                         self.chooser.quads(),
                         self.picker_window.quads(),
                         self.bar.quads(),
@@ -2000,6 +2095,43 @@ impl App {
 enum GateHit {
     Bar(quickbar::Hit),
     Queue(usize),
+}
+
+/// What an input does in the equipment window, decided before anything changes (see `App::equipment_work`).
+enum Work {
+    Nothing,
+    /// The window closes.
+    Forget,
+    /// A command to send, and its log line.
+    Send(Command, String),
+    /// A put of the hand's equipment: the command, its log line, the item, the piece's size, its place, and how many
+    /// the hand shows after this put.
+    Put {
+        command: Command,
+        log: String,
+        item: String,
+        size: (u32, u32),
+        at: (u32, u32),
+        left: u32,
+    },
+    /// A take into the hand: the command, its log line, the item, and the main slot it lands in.
+    TakeHand {
+        command: Command,
+        log: String,
+        item: String,
+        slot: u32,
+    },
+    /// The hand takes this item from the inventory (Q over a piece).
+    Hand(String),
+}
+
+/// The info lines of a vehicle's `grid`, with the game's `description` words and the energy units' symbols.
+fn equipment_lines(game: &Game, grid: &Grid) -> Vec<equipment::Line> {
+    let (Some(gui), Some(words)) = (game.gui_db(), game.words()) else { return Vec::new() };
+    let text = |key: &str| words.ui("description", key).to_string();
+    let joule = words.ui("", "si-unit-symbol-joule");
+    let watt = words.ui("", "si-unit-symbol-watt");
+    equipment::info_lines(grid, equipment::has_movement(grid, &gui.equipment), &text, joule, watt)
 }
 
 /// The interface's button for a mouse button: the left, right and middle ones, and any other as `Other`.
@@ -2264,10 +2396,39 @@ impl App {
                 _ => None,
             };
         }
+        // The equipment window stands in for the vehicle's: its pieces have their items' boxes, and nothing else does.
+        if let Some(grid) = self.equipment_grid() {
+            let geometry = self.equipment_geometry(game, &grid)?;
+            return match geometry.hit(mouse)? {
+                equipment::Hit::Cell(i, j) => {
+                    let piece = equipment::piece_at(&grid, i, j)?;
+                    let item = game.gui_db()?.equipment.get(&piece.name)?.item.clone()?;
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Item(item),
+                        anchor: geometry.cell(i, j),
+                        shift: 0.0,
+                    })
+                }
+                equipment::Hit::Slot(n) => {
+                    let (name, _) = game.world.main_slots.get(n as usize - 1)?.as_ref()?;
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Item(name.clone()),
+                        anchor: geometry.layout.slot(Role::Main, n),
+                        shift: 0.0,
+                    })
+                }
+                _ => None,
+            };
+        }
         // The chest window is over the character's (it is shown only with the character window shut).
         if let Some(layout) = self.chest_layout() {
             self.chest_screen()?;
             return match layout.hit(mouse)? {
+                chest::Hit::Equipment => Some(tooltip::Target {
+                    subject: tooltip::Subject::Title(game.words()?.ui("gui", "open-equipment-grid").to_string()),
+                    anchor: layout.equipment?,
+                    shift: 0.0,
+                }),
                 chest::Hit::Slot { role: Role::Chest, slot } => {
                     let subject = match game.world.screen_slots.get(slot as usize - 1)? {
                         Some((name, _)) => tooltip::Subject::Item(name.clone()),
@@ -2605,7 +2766,8 @@ impl App {
 
     /// The chest window's hit at the cursor, while it is shown.
     fn chest_point(&self) -> Option<chest::Hit> {
-        if !self.cursor_inside {
+        // The vehicle's window is neither hit nor hovered while the equipment window stands in for it.
+        if !self.cursor_inside || self.equipment_grid().is_some() {
             return None;
         }
         self.chest_layout()?.hit((self.cursor.x, self.cursor.y))
@@ -2736,6 +2898,7 @@ impl App {
             Some(chest::Hit::Close) if left => self.close_chest(),
             Some(chest::Hit::Limit) => self.chest_bar(chest::BarTarget::Button, left),
             Some(chest::Hit::Recipe) if left => self.change_recipe(),
+            Some(chest::Hit::Equipment) if left => self.equipment_open(),
             // A fluid's cell does nothing with any button or modifier, and leaves an aim as it is.
             Some(chest::Hit::Fluid(_)) => {}
             // While aiming, a plain left or right press on a chest slot sets the limit; Shift and Ctrl clicks are the
@@ -2767,6 +2930,278 @@ impl App {
     /// Asks the bridge to open the chest under the cursor, when the open-gui control is pressed with no window open,
     /// the cursor on a container, and the hand doing nothing on a click (so the press is the chest's). The window opens
     /// with the screen the bridge sends back (see `chest::Session`). True when the press asked.
+    /// The vehicle whose equipment window is shown: its unit, while its screen is the open window with the character's
+    /// window shut. None otherwise.
+    fn equipment_active(&self) -> Option<u64> {
+        let unit = self.equipment_unit?;
+        let open = self.window_shown() && !self.inventory.is_open() && self.chest_session.open_unit() == Some(unit);
+        open.then_some(unit)
+    }
+
+    /// The grid of the vehicle whose equipment window is shown (see [`App::equipment_active`]), None when the window
+    /// is not shown or the vehicle has no grid.
+    fn equipment_grid(&self) -> Option<Grid> {
+        let unit = self.equipment_active()?;
+        self.game.as_ref()?.world.vehicle_grid.clone().filter(|g| g.unit == unit)
+    }
+
+    /// The equipment window's geometry now, for `grid` (see [`equipment::Geometry`]). None without a window to size.
+    fn equipment_geometry(&self, game: &Game, grid: &Grid) -> Option<equipment::Geometry> {
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let scale = window.scale_factor();
+        let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows).bar();
+        let lines = equipment_lines(game, grid);
+        Some(equipment::Geometry::new(
+            renderer.size(),
+            scale,
+            game.world.main_slots.len() as u32,
+            bar[3],
+            grid,
+            lines.len(),
+            self.equipment_widths.logistics,
+        ))
+    }
+
+    /// Opens the equipment window of the open vehicle, from its grid button. A stack held from the trunk goes home
+    /// first, as at a closing.
+    fn equipment_open(&mut self) {
+        let Some(unit) = self.chest_session.open_unit() else { return };
+        if let Some(game) = self.game.as_mut() {
+            chest_stack_home(game, unit);
+        }
+        self.equipment_unit = Some(unit);
+        self.equipment_drag = None;
+        log::info!("window: equipment tank open");
+    }
+
+    /// Forgets the equipment window: its screen closed or changed, or E, Escape or its close button. Logs the close when
+    /// it was open. Nothing is sent to the bridge; the screen stays open.
+    fn equipment_forget(&mut self) {
+        self.equipment_drag = None;
+        if self.equipment_unit.take().is_some() {
+            log::info!("window: equipment closed");
+        }
+    }
+
+    /// The equipment window's share of an input, while it is shown. It has the mouse and the wheel over the whole screen
+    /// (the wheel does nothing), E and Escape close it and nothing else, and a key Q over a piece takes its item into the
+    /// hand. The presses do what [`equipment::click`] and [`App::equipment_work`] say. True when the window took it.
+    fn equipment_input(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
+        let Some(grid) = self.equipment_grid() else { return false };
+        let button = match input {
+            Input::Mouse(button) => {
+                if !pressed {
+                    if button == MouseButton::Left {
+                        self.equipment_drag = None;
+                    }
+                    return false;
+                }
+                Some(button)
+            }
+            Input::WheelUp | Input::WheelDown => return true,
+            Input::Key(_) => None,
+        };
+        if !pressed {
+            return false;
+        }
+        if matches!(input, Input::Key(KeyCode::Escape)) || self.keybinds.pressed(Control::OpenCharacter, input, mods) {
+            self.equipment_forget();
+            return true;
+        }
+        match self.equipment_work(&grid, input, button, mods) {
+            Work::Nothing => return button.is_some(),
+            Work::Forget => self.equipment_forget(),
+            Work::Send(command, log) => {
+                if let Some(game) = self.game.as_mut() {
+                    game.send(command);
+                    game.forget_hand_left();
+                }
+                log::info!("{log}");
+            }
+            Work::Put { command, log, item, size, at, left } => {
+                if let Some(game) = self.game.as_mut() {
+                    game.send(command);
+                    game.forget_hand_left();
+                }
+                log::info!("{log}");
+                self.equipment_drag = Some(equipment::Drag {
+                    unit: grid.unit,
+                    item,
+                    size,
+                    placed: vec![(at.0, at.1, size.0, size.1)],
+                    left,
+                });
+            }
+            Work::TakeHand { command, log, item, slot } => {
+                if let Some(game) = self.game.as_mut() {
+                    game.send(command);
+                    let mut after = game.hand.clone();
+                    after.take(Some(item), None);
+                    after.stack = Some(hand::HandStack::new(Role::Main, slot, 1));
+                    game.hand_pending = Some(hand::Pending::new(after, Instant::now(), true, None));
+                    game.forget_hand_left();
+                }
+                log::info!("{log}");
+            }
+            Work::Hand(item) => {
+                if let Some(game) = self.game.as_mut() {
+                    game.hand.take(Some(item), None);
+                    game.cancel_hand_wait();
+                    game.forget_hand_left();
+                }
+            }
+        }
+        true
+    }
+
+    /// What an input does in the equipment window, decided from its state now, with nothing changed. A key does only Q
+    /// over a piece with the hand empty; a press does what [`equipment::click`] says, and Shift or Ctrl on a character
+    /// slot whose item is equipment puts it (see the brief's table).
+    fn equipment_work(&self, grid: &Grid, input: Input, button: Option<MouseButton>, mods: Mods) -> Work {
+        let Some(game) = self.game.as_ref() else { return Work::Nothing };
+        let Some(gui) = game.gui_db() else { return Work::Nothing };
+        let Some(geometry) = self.equipment_geometry(game, grid) else { return Work::Nothing };
+        let point = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
+        let hit = point.and_then(|p| geometry.hit(p));
+        let unit = grid.unit;
+        let main = &game.world.main_slots;
+        let Some(button) = button else {
+            if game.hand.item.is_some() || !self.keybinds.pressed(Control::ClearCursor, input, mods) {
+                return Work::Nothing;
+            }
+            let Some(equipment::Hit::Cell(i, j)) = hit else { return Work::Nothing };
+            let Some(item) = equipment::piece_at(grid, i, j).and_then(|p| gui.equipment.get(&p.name)?.item.clone())
+            else {
+                return Work::Nothing;
+            };
+            return if count(main, &item) > 0 { Work::Hand(item) } else { Work::Nothing };
+        };
+        let Some(with) = self.window_modifiers() else { return Work::Nothing };
+        if let Some(equipment::Hit::Slot(n)) = hit
+            && !matches!(with, inventory::Modifiers::None)
+        {
+            let item = main.get(n as usize - 1).and_then(|s| s.as_ref()).map(|(name, _)| name.clone());
+            let how = match (with, button) {
+                (inventory::Modifiers::Shift, MouseButton::Left) => (Amount::Stack, "stack"),
+                (inventory::Modifiers::Shift, MouseButton::Right) => (Amount::HalfStack, "half-stack"),
+                (inventory::Modifiers::Ctrl, MouseButton::Left) => (Amount::All, "all"),
+                (inventory::Modifiers::Ctrl, MouseButton::Right) => (Amount::Half, "half"),
+                _ => return Work::Nothing,
+            };
+            return match item {
+                Some(item) if equipment::equipment_of(gui, &item).is_some() => Work::Send(
+                    Command::EquipPut { unit, slot: n, item: item.clone(), at: None, how: how.0 },
+                    format!("window: equipment put {item} {}", how.1),
+                ),
+                _ => Work::Nothing,
+            };
+        }
+        let hand_item = game.hand.item.clone();
+        let hand = equipment::hand_of(gui, hand_item.as_deref());
+        let cells = point.map_or((0.0, 0.0), |p| geometry.cells_under(p));
+        let action = equipment::click(&equipment::Press {
+            hit,
+            button: quickbar_button(button),
+            with,
+            hand,
+            grid,
+            cells,
+            logistics: grid.logistics == Some(true),
+        });
+        match action {
+            equipment::Action::Nothing => Work::Nothing,
+            equipment::Action::Close => Work::Forget,
+            equipment::Action::Logistics(on) => Work::Send(
+                Command::EquipToggle { unit, on },
+                format!("window: equipment logistics {}", if on { "on" } else { "off" }),
+            ),
+            equipment::Action::Put { at } => {
+                let equipment::InHand::Equipment { item, w, h } = hand else { return Work::Nothing };
+                let slot = hand::slot_of(&game.hand, main, item).unwrap_or(0);
+                let left = game.hand.shown_stack(main).map_or(0, |s| s.n).saturating_sub(1);
+                Work::Put {
+                    command: Command::EquipPut { unit, slot, item: item.to_string(), at: Some(at), how: Amount::One },
+                    log: format!("window: equipment put {item} at {},{}", at.0, at.1),
+                    item: item.to_string(),
+                    size: (w, h),
+                    at,
+                    left,
+                }
+            }
+            equipment::Action::Take { at, how, into_hand: false } => {
+                let name = equipment::piece_at(grid, at.0, at.1).map_or_else(String::new, |p| p.name.clone());
+                let word = match how {
+                    Amount::All => "all",
+                    Amount::Half => "half",
+                    _ => "one",
+                };
+                Work::Send(
+                    Command::EquipTake { unit, at, to: None, how },
+                    format!("window: equipment take {name} {word}"),
+                )
+            }
+            equipment::Action::Take { at, into_hand: true, .. } => {
+                if game.hand_pending.is_some() {
+                    return Work::Nothing;
+                }
+                let Some(piece) = equipment::piece_at(grid, at.0, at.1) else { return Work::Nothing };
+                let Some(item) = gui.equipment.get(&piece.name).and_then(|l| l.item.clone()) else {
+                    return Work::Nothing;
+                };
+                // The first empty main slot that no other item is filtered to.
+                let free = (1..=main.len() as u32).find(|&slot| {
+                    main[slot as usize - 1].is_none()
+                        && game.world.main_filters.iter().all(|(f, name)| *f != slot || *name == item)
+                });
+                match free {
+                    Some(slot) => Work::TakeHand {
+                        command: Command::EquipTake { unit, at, to: Some(slot), how: Amount::One },
+                        log: format!("window: equipment take {} hand", piece.name),
+                        item,
+                        slot,
+                    },
+                    None => Work::Nothing,
+                }
+            }
+        }
+    }
+
+    /// The drag of puts (see [`equipment::Drag`]): while the left button is held, each new free place under the cursor
+    /// gets a put of the hand's equipment, until the hand shows none left. The drag ends when the hand's item changes or
+    /// the window goes; a release ends it in [`App::equipment_input`].
+    fn equipment_drag_step(&mut self) {
+        let Some(drag) = self.equipment_drag.clone() else { return };
+        let Some(grid) = self.equipment_grid() else {
+            self.equipment_drag = None;
+            return;
+        };
+        let Some(game) = self.game.as_ref() else { return };
+        if game.hand.item.as_deref() != Some(drag.item.as_str()) || drag.left == 0 {
+            self.equipment_drag = None;
+            return;
+        }
+        if game.hand_pending.is_some() || !self.cursor_inside {
+            return;
+        }
+        let Some(geometry) = self.equipment_geometry(game, &grid) else { return };
+        let cells = geometry.cells_under((self.cursor.x, self.cursor.y));
+        let Some(at) = equipment::drag_place(&grid, cells, drag.size, &drag.placed) else { return };
+        let slot = hand::slot_of(&game.hand, &game.world.main_slots, &drag.item).unwrap_or(0);
+        let command =
+            Command::EquipPut { unit: grid.unit, slot, item: drag.item.clone(), at: Some(at), how: Amount::One };
+        let log = format!("window: equipment put {} at {},{}", drag.item, at.0, at.1);
+        if let Some(game) = self.game.as_mut() {
+            game.send(command);
+            game.forget_hand_left();
+        }
+        log::info!("{log}");
+        if let Some(drag) = self.equipment_drag.as_mut() {
+            drag.placed.push((at.0, at.1, drag.size.0, drag.size.1));
+            drag.left -= 1;
+        }
+    }
+
     /// Sends the change-recipe button of the open machine: a stack of the machine's from the hand goes home first (as
     /// at a closing), then the recipe is cleared. The chooser comes with the next `gui`.
     fn change_recipe(&mut self) {

@@ -90,7 +90,8 @@ def state_request(case, x, y, r):
     if "chest" in expect and ("chest_slots" in expect or "chest_bar" in expect):
         request["chest"] = list(expect["chest"])
     # A machine is asked for by its spot too, `machine` = [dx, dy], when the expect names its slots, recipe or settings.
-    if "machine" in expect and ("machine_slots" in expect or "machine_recipe" in expect or "machine_settings" in expect):
+    machine_keys = ("machine_slots", "machine_recipe", "machine_settings", "machine_grid")
+    if "machine" in expect and any(k in expect for k in machine_keys):
         request["machine"] = list(expect["machine"])
     return request
 
@@ -279,6 +280,12 @@ def judge(case, before, after, log_text):
                     reasons.append(f"machine {role} {number}: {got}, expected {list(want)}")
     if "machine_recipe" in expect and after.get("machine_recipe") != expect["machine_recipe"]:
         reasons.append(f"machine_recipe: {after.get('machine_recipe')!r}, expected {expect['machine_recipe']!r}")
+    # A vehicle's equipment (`machine_grid`): each piece as [NAME, X, Y], by row and then column. An empty grid is none.
+    if "machine_grid" in expect:
+        got_grid = [list(piece) for piece in (after.get("machine_grid") or [])]
+        want_grid = [list(piece) for piece in expect["machine_grid"]]
+        if got_grid != want_grid:
+            reasons.append(f"machine_grid: {got_grid!r}, expected {want_grid!r}")
     # The inserter's, splitter's or turret's settings after the script (`machine_settings`): each field named must equal
     # the reply's (see same_setting). An inserter's are filters ({"N": NAME}, the set ones), use, mode and size; a
     # splitter's are input, output and filter ("" for none); a turret's are targets (the names, in order) and ignore;
@@ -619,6 +626,14 @@ def self_test():
     empty_out = {"expect": {"machine_slots": {"output": {"1": None}}, "machine_recipe": None}}
     assert judge(empty_out, reply(), dict(reply(), machine_slots={"output": {}}, machine_recipe=""), started) != []
     assert judge({"expect": {"machine_recipe": ""}}, reply(), dict(reply(), machine_recipe=""), started) == []
+    # A vehicle's grid is compared piece by piece, in the order the reply sends (row, then column); {} is none.
+    grid = {"expect": {"machine": [0, 0], "machine_grid": [["solar-panel-equipment", 0, 0], ["battery", 2, 0]]}}
+    grid_got = [["solar-panel-equipment", 0, 0], ["battery", 2, 0]]
+    assert judge(grid, reply(), dict(reply(), machine_grid=grid_got), started) == []
+    assert judge(grid, reply(), dict(reply(), machine_grid=grid_got[:1]), started) != []
+    assert judge(grid, reply(), dict(reply(), machine_grid=[["battery", 2, 0], grid_got[0]]), started) != []
+    assert judge({"expect": {"machine": [0, 0], "machine_grid": []}}, reply(), dict(reply(), machine_grid={}),
+                 started) == [], "an empty grid is {} in the reply"
     # Without recipe in the entry, the entity's recipe is not looked at.
     assert judge({"expect": {"entities": [machine_want]}}, reply(), reply([machine]), started) == []
     # marked is compared where the entry gives it; a reply without it counts as not marked.
