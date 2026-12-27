@@ -68,6 +68,9 @@ pub struct Graphics {
     /// The picture each entity layer last drew, by (entity x, entity y, layer index). Drawn again
     /// while the newer picture loads, so sprites don't flicker away. With its size and whether it was mirrored.
     last_drawn: HashMap<(i64, i64, u16), KeptPicture>,
+    /// The water effects turned on, by name, in the order the renderer has them (a tile's water
+    /// effect is its place here). Empty: water is drawn as pictures.
+    pub water_effects: Vec<String>,
 }
 
 /// A picture drawn for an entity layer: its rectangle, the size it was drawn at, and whether it was mirrored.
@@ -408,6 +411,7 @@ impl Graphics {
             extra_pictures: HashMap::new(),
             item_layers: HashMap::new(),
             last_drawn: HashMap::new(),
+            water_effects: Vec::new(),
         }
     }
 
@@ -497,29 +501,49 @@ impl Graphics {
         }
     }
 
-    /// Turns on the game's water shader in `renderer`, from the database's `water` tile effect
-    /// and the shader pair in the install. Logs and leaves water as pictures when it can't.
-    pub fn enable_water(&self, renderer: &mut Renderer) {
-        let result = (|| -> anyhow::Result<()> {
+    /// Turns on the game's water shader in `renderer`: one pass for each plain water effect of the
+    /// database (see `TileEffect::is_plain_water`), sorted by name, with the shader pair in the
+    /// install. An effect without a readable noise texture is left out. Logs and leaves water as
+    /// pictures when none is left.
+    pub fn enable_water(&mut self, renderer: &mut Renderer) {
+        self.water_effects.clear();
+        let result = (|| -> anyhow::Result<Vec<String>> {
             let db = self.db.as_ref().context("no graphics database")?;
-            let effect =
-                db.tile_effects.values().find(|e| e.shader == "water").context("no water tile effect in the data")?;
-            let noise_file = effect.noise_texture().context("the water effect has no noise texture")?;
-            let noise = image::open(self.install.resolve(noise_file)?)?.to_rgba8();
+            let mut plain: Vec<(&String, &unleashed_assets::TileEffect)> =
+                db.tile_effects.iter().filter(|(_, e)| e.is_plain_water()).collect();
+            plain.sort_by(|a, b| a.0.cmp(b.0));
+            // The noise images first, so that the effects can borrow them.
+            let mut loaded = Vec::new();
+            for (name, effect) in plain {
+                let noise = (|| -> anyhow::Result<image::RgbaImage> {
+                    let file = effect.noise_texture().context("no noise texture")?;
+                    Ok(image::open(self.install.resolve(file)?)?.to_rgba8())
+                })();
+                match noise {
+                    Ok(noise) => loaded.push((name.clone(), effect, noise)),
+                    Err(e) => log::warn!("water effect {name} left out: {e:#}"),
+                }
+            }
+            anyhow::ensure!(!loaded.is_empty(), "no water tile effect in the data");
             let shaders = unleashed_assets::shaders::GameShaders::new(&self.install)?;
             let (vert, frag) = shaders.pair("tiles-water-effect", "tiles-water-effect")?;
-            renderer.enable_water(
-                &vert,
-                &frag,
-                &unleashed_render::WaterEffect {
+            let effects: Vec<unleashed_render::WaterEffect> = loaded
+                .iter()
+                .map(|(name, effect, noise)| unleashed_render::WaterEffect {
+                    name,
                     uniforms: effect.uniforms(),
                     tick_scale: effect.tick_scale(),
                     noise: (noise.width(), noise.height(), noise.as_raw()),
-                },
-            )
+                })
+                .collect();
+            renderer.enable_water(&vert, &frag, &effects)?;
+            Ok(loaded.into_iter().map(|(name, _, _)| name).collect())
         })();
         match result {
-            Ok(()) => log::info!("water: the game's water shader"),
+            Ok(names) => {
+                log::info!("water: the game's water shader ({})", names.join(", "));
+                self.water_effects = names;
+            }
             Err(e) => log::warn!("water drawn as pictures: {e:#}"),
         }
     }

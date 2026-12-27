@@ -118,8 +118,9 @@ pub struct Renderer {
     overlay: overlay_pass::OverlayPass,
     /// The lighting for the next frames drawn or captured.
     lighting: Lighting,
-    /// The game's water shader, once [`Renderer::enable_water`] succeeds.
-    water: Option<WaterPass>,
+    /// The game's water shader, one pass per water effect, once [`Renderer::enable_water`] succeeds.
+    /// Empty: water is off.
+    water: Vec<WaterPass>,
     /// The frame-sized target the shoreline effect maps are drawn into, for the water shader.
     water_mask: Option<wgpu::Texture>,
     camera_buffer: wgpu::Buffer,
@@ -284,7 +285,7 @@ impl Renderer {
             lights,
             overlay,
             lighting: Lighting::default(),
-            water: None,
+            water: Vec::new(),
             water_mask: None,
             surface,
             device,
@@ -371,7 +372,7 @@ impl Renderer {
     pub fn remove_chunk(&mut self, chunk: (i32, i32)) {
         self.world.remove_chunk(chunk);
         self.sprites.remove_chunk(chunk);
-        if let Some(w) = &mut self.water {
+        for w in &mut self.water {
             w.remove_chunk(chunk);
         }
     }
@@ -379,28 +380,40 @@ impl Renderer {
     pub fn clear_chunks(&mut self) {
         self.world.clear_chunks();
         self.sprites.clear_chunks();
-        if let Some(w) = &mut self.water {
+        for w in &mut self.water {
             w.clear();
         }
     }
 
-    /// Draws water with the game's own water shader pair (see `water_pass`). On error water stays
-    /// as the tiles' pictures.
+    /// Draws water with the game's own water shader pair (see `water_pass`), one pass for each of
+    /// `effects`, in their order: a tile's `WaterTile::effect` is its effect's place here. When one
+    /// fails, none is kept, water is off and the error is returned: the tiles stay as their pictures.
     pub fn enable_water(
         &mut self,
         vert: &unleashed_assets::shaders::Compiled,
         frag: &unleashed_assets::shaders::Compiled,
-        effect: &WaterEffect,
+        effects: &[WaterEffect],
     ) -> Result<()> {
+        anyhow::ensure!(!effects.is_empty(), "no water effects");
         let format = self.config.format.remove_srgb_suffix();
-        self.water = Some(WaterPass::new(&self.device, &self.queue, vert, frag, format, effect)?);
         self.water_mask = None;
-        self.ensure_water_mask()
+        self.water.clear();
+        self.water = effects
+            .iter()
+            .map(|e| WaterPass::new(&self.device, &self.queue, vert, frag, format, e))
+            .collect::<Result<Vec<WaterPass>>>()?;
+        if let Err(e) = self.ensure_water_mask() {
+            self.water.clear();
+            return Err(e);
+        }
+        Ok(())
     }
 
-    /// (Re)creates the water mask at the frame's size, and binds it to the water shader.
+    /// (Re)creates the water mask at the frame's size, and binds it to every water pass.
     fn ensure_water_mask(&mut self) -> Result<()> {
-        let Some(water) = &mut self.water else { return Ok(()) };
+        if self.water.is_empty() {
+            return Ok(());
+        }
         let (w, h) = (self.config.width, self.config.height);
         if self.water_mask.as_ref().is_some_and(|t| (t.width(), t.height()) == (w, h)) {
             return Ok(());
@@ -419,22 +432,29 @@ impl Renderer {
             format: Some(sprite_pass::WATER_MASK_FORMAT.remove_srgb_suffix()),
             ..Default::default()
         });
-        water.set_water_mask(&self.device, &self.queue, &raw)?;
+        for water in &mut self.water {
+            water.set_water_mask(&self.device, &self.queue, &raw)?;
+        }
         self.water_mask = Some(texture);
         Ok(())
     }
 
     pub fn water_enabled(&self) -> bool {
-        self.water.is_some()
+        !self.water.is_empty()
     }
 
     /// Replaces a chunk's water tiles (drawn by the water shader, over its terrain) and
-    /// shoreline effect maps (drawn into the water mask it reads).
+    /// shoreline effect maps (drawn into the water mask it reads). Each water pass gets the tiles of
+    /// its own effect; a pass without any removes the chunk.
     pub fn set_chunk_water(&mut self, chunk: (i32, i32), tiles: &[WaterTile], effects: &[SpriteInstance]) {
-        if let Some(w) = &mut self.water {
-            w.set_chunk(&self.device, &self.queue, chunk, tiles);
-            self.sprites.set_chunk_effects(&self.device, &self.queue, chunk, effects);
+        if self.water.is_empty() {
+            return;
         }
+        let split = water_pass::split_by_effect(tiles, self.water.len());
+        for (w, own) in self.water.iter_mut().zip(&split) {
+            w.set_chunk(&self.device, &self.queue, chunk, own);
+        }
+        self.sprites.set_chunk_effects(&self.device, &self.queue, chunk, effects);
     }
 
     /// Replaces a chunk's terrain: sprites drawn after its map colours and before everything else,
@@ -635,15 +655,16 @@ impl Renderer {
             log::warn!("water drawn without its mask: {e:#}");
         }
         let world_chunks = self.world.has_chunks();
-        if let Some(w) = self.water.as_mut().filter(|w| w.has_chunks() && world_chunks) {
-            let viewport = (self.config.width, self.config.height);
+        let viewport = (self.config.width, self.config.height);
+        for w in self.water.iter_mut().filter(|w| w.has_chunks() && world_chunks) {
             w.prepare(&self.queue, view.centre, view.pixels_per_tile, viewport, view.ticks);
         }
+        let water_chunks = self.water.iter().any(WaterPass::has_chunks);
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         // The shoreline effect maps into the water mask.
         if let Some(mask) = &self.water_mask
-            && self.water.as_ref().is_some_and(|w| w.has_chunks())
+            && water_chunks
             && world_chunks
         {
             let view = mask.create_view(&Default::default());
@@ -678,16 +699,15 @@ impl Renderer {
         }
         // Water over the terrain (the land's edges show through it near shores, as in the game),
         // through a non-sRGB view: the game's shader writes display values.
-        if let Some(w) = &self.water
-            && w.has_chunks()
-            && self.world.has_chunks()
-        {
+        if water_chunks && world_chunks {
             let raw = drawn.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(drawn.format().remove_srgb_suffix()),
                 ..Default::default()
             });
-            let mut pass = begin(&mut encoder, "water", &raw, false, w.outputs);
-            w.draw(&mut pass, xs, ys);
+            for w in self.water.iter().filter(|w| w.has_chunks()) {
+                let mut pass = begin(&mut encoder, "water", &raw, false, w.outputs);
+                w.draw(&mut pass, xs, ys);
+            }
         }
         // Through a non-sRGB view: the shadows and the lighting are factors on display values.
         let raw = drawn.create_view(&wgpu::TextureViewDescriptor {
