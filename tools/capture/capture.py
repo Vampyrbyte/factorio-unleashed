@@ -218,6 +218,9 @@ def write_config(args, display_index):
     cfg = INSTANCE / "config" / "config.ini"
     cfg.parent.mkdir(parents=True, exist_ok=True)
     cfg.write_text(
+        # English names: the cases type English item and recipe names into the search.
+        "[general]\n"
+        "locale=en\n"
         "[path]\n"
         f"read-data={args.factorio / 'data'}\n"
         f"write-data={INSTANCE / 'write'}\n"
