@@ -2329,13 +2329,59 @@ local function chest_state(surface, x, y)
   return slots, (okb and bar) and bar - 1 or nil
 end
 
+-- A filter's item name: from a string, or a table (or object) whose name is a string or a prototype (its name is
+-- taken). Nil for anything else.
+local function filter_name(filter)
+  if type(filter) == "string" then return filter end
+  local ok, name = pcall(function()
+    local n = filter.name
+    if type(n) == "string" then return n end
+    return n.name
+  end)
+  return ok and type(name) == "string" and name or nil
+end
+
+-- An inserter's settings: its filters ({"N": NAME}, the set ones), whether it uses them, their mode and its hand size.
+-- Each read by pcall, as a version may not have it.
+local function inserter_settings(e)
+  local filters = {}
+  local okc, count = pcall(function() return e.filter_slot_count end)
+  for i = 1, (okc and count or 0) do
+    local okf, filter = pcall(function() return e.get_filter(i) end)
+    local name = okf and filter_name(filter)
+    if name then filters[tostring(i)] = name end
+  end
+  local oku, use = pcall(function() return e.use_filters end)
+  local okm, mode = pcall(function() return e.inserter_filter_mode end)
+  local oks, size = pcall(function() return e.inserter_stack_size_override end)
+  return {
+    filters = filters, use = oku and use == true, mode = okm and mode or "",
+    size = oks and tonumber(size) or 0,
+  }
+end
+
+-- A splitter's settings: its input and output priorities ("none", "left" or "right") and its filter's name ("" for
+-- none). Each read by pcall.
+local function splitter_settings(e)
+  local oki, input = pcall(function() return e.splitter_input_priority end)
+  local oko, output = pcall(function() return e.splitter_output_priority end)
+  local okf, filter = pcall(function() return e.splitter_filter end)
+  return {
+    input = oki and input or "", output = oko and output or "", filter = okf and filter_name(filter) or "",
+  }
+end
+
 -- The machine at [dx, dy] of the request, as its places: {role: {"N": [NAME, COUNT]}} for input, output, fuel, burnt
 -- and modules (a place with nothing is left out), and its recipe's name ("" for none). Each inventory is read by pcall,
--- as a type may not have it. Nil when there is no entity there.
+-- as a type may not have it. An inserter's or a splitter's settings are its third value (see the two readers above),
+-- else nil. Nil when there is no entity there.
 local function machine_state(surface, x, y)
   local found = surface.find_entities_filtered {
     area = { { x, y }, { x + 1, y + 1 } },
-    type = { "assembling-machine", "furnace", "lab", "mining-drill", "boiler", "reactor", "ammo-turret", "car" },
+    type = {
+      "assembling-machine", "furnace", "lab", "mining-drill", "boiler", "reactor", "ammo-turret", "car", "inserter",
+      "splitter",
+    },
   }
   local e = found[1]
   if not e then return nil, nil end
@@ -2371,6 +2417,8 @@ local function machine_state(surface, x, y)
     reactor = {},
     ["ammo-turret"] = { turret_ammo = { "turret_ammo" } },
     car = { car_ammo = { "car_ammo" }, trunk = { "car_trunk" } },
+    inserter = {},
+    splitter = {},
   })[e.type]
   -- An ammo turret's ammo is the inventory number of its fuel, so it has no fuel or burnt slots of its own.
   local turret = e.type == "ammo-turret"
@@ -2385,7 +2433,13 @@ local function machine_state(surface, x, y)
     trunk = places(names.trunk),
   }
   local okr, recipe = pcall(function() return e.get_recipe() end)
-  return slots, (okr and recipe) and recipe.name or ""
+  local settings
+  if e.type == "inserter" then
+    settings = inserter_settings(e)
+  elseif e.type == "splitter" then
+    settings = splitter_settings(e)
+  end
+  return slots, (okr and recipe) and recipe.name or "", settings
 end
 
 local function state(msg)
@@ -2473,14 +2527,14 @@ local function state(msg)
       cy + math.floor(tonumber(msg.chest[2]) or 0))
   end
   -- The machine at [dx, dy] of the request, when it is asked for: its places and its recipe.
-  local machine_slots, machine_recipe
+  local machine_slots, machine_recipe, machine_settings
   if type(msg.machine) == "table" then
-    machine_slots, machine_recipe = machine_state(player.surface, cx + math.floor(tonumber(msg.machine[1]) or 0),
-      cy + math.floor(tonumber(msg.machine[2]) or 0))
+    machine_slots, machine_recipe, machine_settings = machine_state(player.surface,
+      cx + math.floor(tonumber(msg.machine[1]) or 0), cy + math.floor(tonumber(msg.machine[2]) or 0))
   end
   return {
     t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
-    machine_slots = machine_slots, machine_recipe = machine_recipe,
+    machine_slots = machine_slots, machine_recipe = machine_recipe, machine_settings = machine_settings,
     character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages, trash = trash, slots = slots,
     filters = filters, queue = queue_state(character), chest_slots = chest_slots, chest_bar = chest_bar,
     -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.

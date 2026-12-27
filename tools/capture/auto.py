@@ -89,10 +89,18 @@ def state_request(case, x, y, r):
     # A chest is asked for by its spot, `chest` = [dx, dy] in the case's expect, when the expect names its slots or limit.
     if "chest" in expect and ("chest_slots" in expect or "chest_bar" in expect):
         request["chest"] = list(expect["chest"])
-    # A machine is asked for by its spot too, `machine` = [dx, dy], when the expect names its slots or recipe.
-    if "machine" in expect and ("machine_slots" in expect or "machine_recipe" in expect):
+    # A machine is asked for by its spot too, `machine` = [dx, dy], when the expect names its slots, recipe or settings.
+    if "machine" in expect and ("machine_slots" in expect or "machine_recipe" in expect or "machine_settings" in expect):
         request["machine"] = list(expect["machine"])
     return request
+
+
+def same_setting(got, want):
+    """Whether a setting of the state (`machine_settings`) is the expected one. An empty {} or [] is none: it equals
+    an empty value, a missing one, or an empty list or object, whichever the JSON gave."""
+    if isinstance(want, (dict, list)) and not want:
+        return not got
+    return got == want
 
 
 def same_spot(a, b):
@@ -257,7 +265,8 @@ def judge(case, before, after, log_text):
         reasons.append(f"chest_bar: {after.get('chest_bar')}, expected {expect['chest_bar']}")
 
     # The machine's places after the script: each named role's slots, as {"N": [NAME, COUNT]} or null for an empty
-    # place; the places not named are not looked at. The machine's recipe is "" for none.
+    # place; the places not named are not looked at. The machine's recipe is "" for none. (An inserter's or a
+    # splitter's settings are `machine_settings`, judged below.)
     if "machine_slots" in expect:
         got_all = after.get("machine_slots") or {}
         for role, places in expect["machine_slots"].items():
@@ -270,6 +279,15 @@ def judge(case, before, after, log_text):
                     reasons.append(f"machine {role} {number}: {got}, expected {list(want)}")
     if "machine_recipe" in expect and after.get("machine_recipe") != expect["machine_recipe"]:
         reasons.append(f"machine_recipe: {after.get('machine_recipe')!r}, expected {expect['machine_recipe']!r}")
+    # The inserter's or splitter's settings after the script (`machine_settings`): each field named must equal the
+    # reply's (see same_setting). An inserter's are filters ({"N": NAME}, the set ones), use, mode and size; a
+    # splitter's are input, output and filter ("" for none). Any other field is not looked at.
+    if "machine_settings" in expect:
+        got_settings = after.get("machine_settings") or {}
+        for field, want in expect["machine_settings"].items():
+            got = got_settings.get(field)
+            if not same_setting(got, want):
+                reasons.append(f"machine settings {field}: {got!r}, expected {want!r}")
 
     # The main inventory's slot filters after the script: each named slot's item, or null for no filter.
     got_filters = after.get("filters") or {}
@@ -557,6 +575,23 @@ def self_test():
     machine_case = {"expect": {"machine": [-3, -3], "machine_recipe": ""}}
     assert state_request(machine_case, 1.0, 2.0, 5)["machine"] == [-3, -3]
     assert "machine" not in state_request({"expect": {"machine": [-3, -3]}}, 1.0, 2.0, 5)
+    # An inserter's settings: each field named must equal the reply's; an empty one is none.
+    ins = {"expect": {"machine": [0, 0], "machine_settings": {"use": True, "size": 2, "filters": {"1": "iron-plate"}}}}
+    ins_got = {"use": True, "size": 2, "filters": {"1": "iron-plate"}, "mode": "whitelist"}
+    assert state_request(ins, 1.0, 2.0, 5)["machine"] == [0, 0], "asked for by its spot"
+    assert judge(ins, reply(), dict(reply(), machine_settings=ins_got), started) == []
+    assert judge(ins, reply(), dict(reply(), machine_settings=dict(ins_got, size=3)), started) != []
+    assert judge(ins, reply(), dict(reply(), machine_settings=dict(ins_got, filters={"1": "iron-plate", "2": "gear"})),
+                 started) != [], "a filter set that is not expected is wrong"
+    assert judge(ins, reply(), reply(), started) != [], "no settings: the named fields are missing"
+    no_filters = {"expect": {"machine": [0, 0], "machine_settings": {"filters": {}, "use": False}}}
+    assert judge(no_filters, reply(), dict(reply(), machine_settings={"filters": [], "use": False}), started) == []
+    spl = {"expect": {"machine": [0, 0], "machine_settings": {"input": "left", "output": "none", "filter": ""}}}
+    assert judge(spl, reply(), dict(reply(), machine_settings={"input": "left", "output": "none", "filter": ""}),
+                 started) == []
+    assert judge(spl, reply(), dict(reply(), machine_settings={"input": "left", "output": "left", "filter": ""}),
+                 started) != []
+    assert same_setting({}, []) and same_setting(None, {}) and not same_setting(None, {"1": "gear"})
     gear_in = {"expect": {"machine": [0, 0], "machine_slots": {"input": {"1": ["iron-plate", 10]}}}}
     assert judge(gear_in, reply(), dict(reply(), machine_slots={"input": {"1": ["iron-plate", 10]}}), started) == []
     assert judge(gear_in, reply(), dict(reply(), machine_slots={"input": {"1": ["iron-plate", 9]}}), started) != []

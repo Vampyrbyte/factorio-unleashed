@@ -147,6 +147,18 @@ fn knob_x(v: u32, max: u32) -> f64 {
     BAR_LEFT + BAR_SPAN * f64::from(v.max(1) - 1) / f64::from(max - 1)
 }
 
+/// The place of hand size `n` on an inserter's slider, in the right panel's coordinates: the knob's middle, at the bar's
+/// middle. None for a splitter, or a size the slider has no place for (below 1, or over its largest).
+pub fn slider_point(settings: &Settings, n: u32) -> Option<[f64; 2]> {
+    match settings {
+        // The bar is 12 below the row's top, 12 high.
+        Settings::Inserter { size, now, .. } if (1..=now.max).contains(&n) => {
+            Some([knob_x(n, now.max), size + 12.0 + BAR_H / 2.0])
+        }
+        _ => None,
+    }
+}
+
 /// A splitter's side for a priority.
 fn side_of(now: &SplitterSettings, which: Which) -> Side {
     match which {

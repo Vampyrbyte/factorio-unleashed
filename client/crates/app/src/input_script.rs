@@ -9,7 +9,10 @@
 //! top row), `{"inventory": N}` and `{"trash": N}` (the mouse over slot N of the character window's main inventory or
 //! its trash, while the window is open), `{"click": BUTTON}` (BUTTON is `left`, `right` or `middle`; with
 //! `"with": "shift"` or `"with": "ctrl"` added to the same step, that key is held from the press to the release),
-//! `{"recipe": NAME}` (the mouse over that recipe's cell in the crafting panel, its group's tab open and its row in
+//! `{"setting": NAME}` (the mouse over a part of the open inserter's or splitter's window: `use_filters`, `filter_mode`,
+//! `whitelist`, `blacklist`, `hand_size`, `input_priority`, `output_priority`, `input_left`, `input_middle`, `input_right`,
+//! `output_left`, `output_middle` or `output_right`; `["filter", N]` for filter slot N, and `["size", N]` for the place of
+//! size N on its slider), `{"recipe": NAME}` (the mouse over that recipe's cell in the crafting panel, its group's tab open and its row in
 //! view), `{"craft_tab": GROUP}` (the mouse over that group's tab, while the window is open) and `{"queue": N}` (the
 //! mouse over entry N, from 1, of the crafting queue),
 //! `{"type": TEXT}` (the text typed one character at a time into the open search field, as a player's keys would),
@@ -27,15 +30,79 @@ use serde_json::Value;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
-use unleashed_protocol::Role;
+use unleashed_protocol::{Role, Side};
 
 use crate::keybinds::Control;
+use crate::settings::{Part, Which};
 
 /// A key a click's step holds with the button: Shift or Ctrl.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClickKey {
     Shift,
     Ctrl,
+}
+
+/// Where a `setting` step puts the mouse: over a part of an inserter's or a splitter's window, or over the place of a
+/// hand size on its slider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingSpot {
+    Part(Part),
+    Size(u32),
+}
+
+impl fmt::Display for SettingSpot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SettingSpot::Part(Part::Filter(n)) => write!(f, "filter {n}"),
+            SettingSpot::Part(part) => match part_name(*part) {
+                Some(name) => write!(f, "{name}"),
+                None => write!(f, "{part:?}"),
+            },
+            SettingSpot::Size(n) => write!(f, "size {n}"),
+        }
+    }
+}
+
+/// The name a part has in a script (`use_filters`, `input_left`...), None for a part no script names.
+fn part_name(part: Part) -> Option<&'static str> {
+    Some(match part {
+        Part::UseFilters => "use_filters",
+        Part::Mode => "filter_mode",
+        Part::ModeWord { blacklist: false } => "whitelist",
+        Part::ModeWord { blacklist: true } => "blacklist",
+        Part::HandSize => "hand_size",
+        Part::Priority(Which::Input) => "input_priority",
+        Part::Priority(Which::Output) => "output_priority",
+        Part::Switch(which, side) => match (which, side) {
+            (Which::Input, Side::Left) => "input_left",
+            (Which::Input, Side::None) => "input_middle",
+            (Which::Input, Side::Right) => "input_right",
+            (Which::Output, Side::Left) => "output_left",
+            (Which::Output, Side::None) => "output_middle",
+            (Which::Output, Side::Right) => "output_right",
+        },
+        _ => return None,
+    })
+}
+
+/// The part a script's name (see [`part_name`]) gives. None for any other name.
+fn part_named(name: &str) -> Option<Part> {
+    Some(match name {
+        "use_filters" => Part::UseFilters,
+        "filter_mode" => Part::Mode,
+        "whitelist" => Part::ModeWord { blacklist: false },
+        "blacklist" => Part::ModeWord { blacklist: true },
+        "hand_size" => Part::HandSize,
+        "input_priority" => Part::Priority(Which::Input),
+        "output_priority" => Part::Priority(Which::Output),
+        "input_left" => Part::Switch(Which::Input, Side::Left),
+        "input_middle" => Part::Switch(Which::Input, Side::None),
+        "input_right" => Part::Switch(Which::Input, Side::Right),
+        "output_left" => Part::Switch(Which::Output, Side::Left),
+        "output_middle" => Part::Switch(Which::Output, Side::None),
+        "output_right" => Part::Switch(Which::Output, Side::Right),
+        _ => return None,
+    })
 }
 
 /// One step of a script.
@@ -73,6 +140,9 @@ pub enum Step {
     Machine(Role, u32),
     /// Puts the mouse over the open machine window's change-recipe button. As `Chest`.
     ChangeRecipe,
+    /// Puts the mouse over a part of the open inserter's or splitter's window, or over a size's place on its slider. Does
+    /// nothing, with an error in the log, while no such window is open or it has no such part.
+    Setting(SettingSpot),
     /// Puts the mouse over the crafting panel's cell of recipe NAME, as a player's would be. Does nothing, with an error
     /// in the log, unless the window is open, the recipe's group is open and its row is in view.
     Recipe(String),
@@ -116,6 +186,7 @@ impl fmt::Display for Step {
             Step::Limit => write!(f, "limit"),
             Step::Machine(role, slot) => write!(f, "machine {} {slot}", role.name()),
             Step::ChangeRecipe => write!(f, "change_recipe"),
+            Step::Setting(spot) => write!(f, "setting {spot}"),
             Step::Recipe(name) => write!(f, "recipe {name}"),
             Step::CraftTab(group) => write!(f, "craft_tab {group}"),
             Step::Queue(slot) => write!(f, "queue {slot}"),
@@ -327,6 +398,7 @@ fn parse_step(v: &Value) -> Result<Step> {
             }
             Step::ChangeRecipe
         }
+        "setting" => Step::Setting(setting_spot(value)?),
         "recipe" => Step::Recipe(name_of(value, "recipe")?),
         "craft_tab" => Step::CraftTab(name_of(value, "craft_tab")?),
         "queue" => Step::Queue(window_slot(value, "queue")?),
@@ -346,6 +418,24 @@ fn parse_step(v: &Value) -> Result<Step> {
         }
         other => bail!("unknown step {other:?}"),
     })
+}
+
+/// A `setting` step's value: a part's name (see [`part_named`]), or `["filter", N]` or `["size", N]` with N from 1.
+fn setting_spot(value: &Value) -> Result<SettingSpot> {
+    if let Some(pair) = value.as_array() {
+        let [name, n] = pair.as_slice() else {
+            bail!("setting needs a name, or [\"filter\" or \"size\", N]");
+        };
+        let n = window_slot(n, "setting")?;
+        return match name.as_str() {
+            Some("filter") => Ok(SettingSpot::Part(Part::Filter(n))),
+            Some("size") => Ok(SettingSpot::Size(n)),
+            _ => bail!("setting needs filter or size with a number, not {name}"),
+        };
+    }
+    let name = value.as_str().context("setting needs a name, or [\"filter\" or \"size\", N]")?;
+    let part = part_named(name).with_context(|| format!("unknown setting {name:?}"))?;
+    Ok(SettingSpot::Part(part))
 }
 
 /// A screenshot's file name: a plain name ending in `.png`, with a stem, and no folders in it. Anything else is
@@ -368,6 +458,37 @@ mod tests {
         let script = Script::parse(r#"{"steps": [{"shot": "after-shot.png"}]}"#).unwrap();
         assert_eq!(script.steps, vec![Step::Shot("after-shot.png".into())]);
         assert_eq!(Step::Shot("a.png".into()).to_string(), "shot a.png");
+    }
+
+    #[test]
+    fn a_setting_names_a_part_a_filter_or_a_size() {
+        let script = Script::parse(
+            r#"{"steps": [{"setting": "use_filters"}, {"setting": ["filter", 2]}, {"setting": ["size", 3]},
+                {"setting": "input_middle"}, {"setting": "filter_mode"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                Step::Setting(SettingSpot::Part(Part::UseFilters)),
+                Step::Setting(SettingSpot::Part(Part::Filter(2))),
+                Step::Setting(SettingSpot::Size(3)),
+                Step::Setting(SettingSpot::Part(Part::Switch(Which::Input, Side::None))),
+                Step::Setting(SettingSpot::Part(Part::Mode)),
+            ]
+        );
+        assert_eq!(Step::Setting(SettingSpot::Part(Part::Filter(2))).to_string(), "setting filter 2");
+        assert_eq!(Step::Setting(SettingSpot::Size(3)).to_string(), "setting size 3");
+        assert_eq!(Step::Setting(SettingSpot::Part(Part::UseFilters)).to_string(), "setting use_filters");
+    }
+
+    #[test]
+    fn a_bad_setting_is_refused_when_the_script_is_read() {
+        for bad in [r#""nope""#, r#"["filter", 0]"#, r#"["size", 0]"#, r#"["other", 1]"#, "3", r#"["size"]"#] {
+            let text = format!(r#"{{"steps": [{{"setting": {bad}}}]}}"#);
+            let err = Script::parse(&text).err().unwrap_or_else(|| panic!("{bad} should be refused"));
+            assert!(format!("{err:#}").contains("step 0"), "{bad}");
+        }
     }
 
     #[test]

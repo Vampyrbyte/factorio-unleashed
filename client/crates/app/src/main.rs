@@ -75,7 +75,7 @@ use death_screen::{Change, DeathScreen};
 use floor_brush::FloorVerdict;
 use game::{Game, pose_velocity, slots_of};
 use hand::{Hand, Slot, count, footprint};
-use input_script::{ClickKey, Script, Step};
+use input_script::{ClickKey, Script, SettingSpot, Step};
 use keybinds::{Control, Input, Keybinds, Mods};
 use machine::{Accept, Kind, Machine};
 use placement::Preview;
@@ -690,6 +690,7 @@ impl App {
             Step::Limit => self.script_limit(),
             Step::Machine(role, slot) => self.script_machine(role, slot),
             Step::ChangeRecipe => self.script_change_recipe(),
+            Step::Setting(spot) => self.script_setting(spot),
             Step::Recipe(name) => self.script_recipe(&name),
             Step::CraftTab(group) => self.script_craft_tab(&group),
             Step::Queue(slot) => self.script_queue(slot),
@@ -795,6 +796,26 @@ impl App {
         let Some(index) = parts.index(role, slot) else { return };
         let Some(rect) = self.chest_layout().and_then(|layout| layout.slot(Role::Chest, index)) else { return };
         self.script_at(rect);
+    }
+
+    /// Puts the script's mouse over a part of the open inserter's or splitter's window, or over a size's place on its
+    /// slider. Only while such a window is shown and has the part; otherwise it logs an error and the mouse stays.
+    fn script_setting(&mut self, spot: SettingSpot) {
+        let (Some(settings), Some(layout)) = (self.chest_settings(), self.chest_layout()) else {
+            log::info!("script: error: no inserter or splitter window is open, so {spot} isn't under the mouse");
+            return;
+        };
+        let rect = match spot {
+            SettingSpot::Part(part) => layout.setting(part),
+            SettingSpot::Size(n) => settings::slider_point(&settings, n).map(|[x, y]| {
+                let [px, py] = layout.layout.right_point(x, y);
+                [px - 0.5, py - 0.5, 1.0, 1.0]
+            }),
+        };
+        match rect {
+            Some(rect) => self.script_at(rect),
+            None => log::info!("script: error: the window has no {spot}, so it isn't under the mouse"),
+        }
     }
 
     /// Puts the script's mouse over the open machine window's change-recipe button. Only while a machine window with
