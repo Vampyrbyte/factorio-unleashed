@@ -11,8 +11,8 @@ use unleashed_assets::fluid::{self, Flow};
 use unleashed_assets::machines::STATUS_COUNT;
 use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
-    BeltShape, EntityGraphics, GraphicsDb, Install, Layer, LayerKind, ModuleLook, MoverKind, RenderLayer, Selector,
-    SpriteLoader, SpriteRect, Visualisation, WorkingGraphics, pose, resource_stage,
+    BeltShape, BeltUnder, EntityGraphics, GraphicsDb, InserterArm, Install, Layer, LayerKind, ModuleLook, MoverKind,
+    RenderLayer, Selector, SpriteLoader, SpriteRect, Visualisation, WorkingGraphics, pose, resource_stage,
 };
 use unleashed_render::{
     AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISC, SPRITE_DISPLAY, SPRITE_GHOST,
@@ -184,6 +184,64 @@ fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
     let (vx, vy) = (to.0 - from.0, to.1 - from.1);
     let mid = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
     (mid, (vx * vx + vy * vy).sqrt() as f32, vx.atan2(-vy) as f32)
+}
+
+/// The arm of an inserter's preview: the world's arm for a north-facing inserter whose empty hand rests at its pickup
+/// place. First its shadows, on the ground with a straight arm, then the base piece and the hand piece, with the
+/// world's points (`arm_points`, `segment`, `hand_piece`). A north arm has no turn, so its pictures are not turned, and
+/// each piece keeps its picture's own length (a preview layer can't be stretched). The shadows are made ordinary
+/// layers, so the preview draws them.
+fn preview_arm(arm: &InserterArm) -> Vec<Layer> {
+    let base = (0.0, 0.0);
+    let hand = (f64::from(arm.pickup[0]), f64::from(arm.pickup[1]));
+    let reach = [arm.pickup, arm.drop].iter().map(|p| f64::from(p[0]).hypot(f64::from(p[1]))).fold(0.0, f64::max);
+    let points = arm_points(base, ARM_BASE_HEIGHT, hand, ARM_HAND_HEIGHT, reach);
+    let (vx, vy) = (hand.0 - base.0, hand.1 - base.1);
+    let length = vx.hypot(vy).max(1e-6);
+    let at =
+        |l: &Layer, (x, y): (f64, f64)| Layer { shift: [x as f32, y as f32], kind: LayerKind::Normal, ..l.clone() };
+    let mut out = Vec::new();
+    if let Some(l) = &arm.hand_base_shadow {
+        out.push(at(l, segment(base, hand).0));
+    }
+    // The empty hand's shadow keeps its own length: its tip is at the hand and the rest hangs back.
+    if let Some(l) = &arm.hand_open_shadow {
+        let back = l.size_tiles()[1] as f64 / 2.0 / length;
+        out.push(at(l, (hand.0 - vx * back, hand.1 - vy * back)));
+    }
+    out.push(at(&arm.hand_base, segment(points.base, points.elbow).0));
+    let hand_len = arm.hand_open.size_tiles()[1] as f64;
+    out.push(at(&arm.hand_open, hand_piece(points.elbow, points.base, points.hand, hand_len).0));
+    out
+}
+
+/// The belts of a splitter's preview, first frame, as the world draws a lone splitter facing north: on each of its two
+/// tiles the straight belt, then the caps (the start cap on the tile behind, the end cap on the tile ahead, which a lone
+/// splitter's belts have, see `under_caps`). The caps go over the belts, and both lie under the splitter's picture.
+fn preview_splitter_belts(under: &BeltUnder) -> Vec<Layer> {
+    // Places the layers on `tile` (1/256 tiles): their shifts are from the tile.
+    let place = |tile: (i64, i64), layers: Vec<Layer>| -> Vec<Layer> {
+        layers
+            .into_iter()
+            .map(|l| Layer { shift: [tile.0 as f32 / 256.0 + l.shift[0], tile.1 as f32 / 256.0 + l.shift[1]], ..l })
+            .collect()
+    };
+    let lanes = splitter_tiles(0, 0, 0);
+    let mut out = Vec::new();
+    for lane in lanes {
+        let mut straight = Vec::new();
+        under.resolve(0, 0, &mut straight);
+        out.extend(place(lane, straight));
+    }
+    let (sx, sy) = crate::belts::STEP[0];
+    for lane in lanes {
+        for (shape, sign) in [(BeltShape::Start, -1), (BeltShape::End, 1)] {
+            let mut cap = Vec::new();
+            under.resolve_cap(shape, 0, 0, &mut cap);
+            out.extend(place((lane.0 + sign * sx * 256, lane.1 + sign * sy * 256), cap));
+        }
+    }
+    out
 }
 
 /// Sort key for one sprite: pass (ground, shadows, supply areas, objects, display previews, ghost previews,
@@ -539,12 +597,28 @@ impl Graphics {
     }
 
     /// An entity's picture layers for a window (its default pose, direction and variation), cached. None when it has no
-    /// graphics, or they are not read yet. A car's is its running pose: the default pose leaves out its turret.
+    /// graphics, or they are not read yet. A car's is its running pose: the default pose leaves out its turret. An
+    /// inserter's picture has its arm (see `preview_arm`) after its platform; a splitter's has its belts under it (see
+    /// `preview_splitter_belts`).
     pub fn entity_picture(&mut self, name: &str) -> Option<Arc<Vec<Layer>>> {
         let db = self.db.as_ref()?;
         let car = db.entities.get(name)?.mover.as_ref().is_some_and(|m| m.kind == MoverKind::Car);
         let selector = if car { Selector { pose: pose::RUNNING, ..Default::default() } } else { Selector::default() };
-        Self::resolve_layers(db, &mut self.resolved, name, selector)
+        let layers = Self::resolve_layers(db, &mut self.resolved, name, selector)?;
+        let g = db.entities.get(name)?;
+        if let Some(arm) = &g.inserter {
+            let mut out = layers.to_vec();
+            out.extend(preview_arm(arm));
+            return Some(Arc::new(out));
+        }
+        match (&g.structure_anim, &g.belt_under) {
+            (Some(_), Some(under)) => {
+                let mut out = preview_splitter_belts(under);
+                out.extend(layers.iter().cloned());
+                Some(Arc::new(out))
+            }
+            _ => Some(layers),
+        }
     }
 
     /// A prototype's mover animations, if it has any (characters, units, cars).
@@ -3179,6 +3253,53 @@ mod tests {
         assert!(near_point(mid, (0.0, -1.0)));
         assert!((length - 2.0).abs() < 1e-6);
         assert!(rotation.abs() < 1e-6);
+    }
+
+    /// A one-tile picture of `kind` (a 32 by 32 image at scale 1).
+    fn tile_picture(kind: LayerKind) -> Layer {
+        let rect = SpriteRect { file: "p.png".into(), x: 0, y: 0, w: 32, h: 32 };
+        Layer {
+            rect,
+            scale: 1.0,
+            shift: [0.0; 2],
+            kind,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            anim: None,
+            render_layer: None,
+            mirrored: false,
+        }
+    }
+
+    #[test]
+    fn an_inserter_preview_arm_is_its_shadows_then_its_two_pieces_straight_up() {
+        let arm = InserterArm {
+            hand_base: tile_picture(LayerKind::Normal),
+            hand_open: tile_picture(LayerKind::Normal),
+            hand_closed: tile_picture(LayerKind::Normal),
+            hand_base_shadow: Some(tile_picture(LayerKind::Shadow)),
+            hand_open_shadow: Some(tile_picture(LayerKind::Shadow)),
+            hand_closed_shadow: None,
+            pickup: [0.0, -1.0],
+            drop: [0.0, 1.2],
+            rotation_speed: 0.01,
+            extension_speed: 0.03,
+        };
+        let out = preview_arm(&arm);
+        assert_eq!(out.len(), 4, "two shadows, then the base piece and the hand piece");
+        assert!(out.iter().all(|l| l.kind == LayerKind::Normal), "the shadows are drawn by the preview too");
+        // The shadows lie on the ground, from the base (0, 0) to the hand (0, -1): their middles at -0.5.
+        assert_eq!(out[0].shift, [0.0, -0.5]);
+        assert_eq!(out[1].shift, [0.0, -0.5], "the empty hand's shadow ends at the hand");
+        // The pieces rise from the base to the elbow and to the hand, straight up: no turn, so no sideways shift.
+        for piece in &out[2..] {
+            assert!(piece.shift[0].abs() < 1e-6, "a north arm stands straight");
+            assert!(piece.shift[1] < 0.05 && piece.shift[1] > -1.0, "between the base and the hand: {:?}", piece.shift);
+        }
+        let bare = InserterArm { hand_base_shadow: None, hand_open_shadow: None, ..arm };
+        assert_eq!(preview_arm(&bare).len(), 2, "no shadows, no shadow layers");
     }
 
     #[test]
