@@ -112,6 +112,12 @@ impl GameProgram {
                             if let Some((kind, n)) = components(&c.module.types[member.ty].inner) {
                                 m.insert(name.clone(), (member.offset as usize, kind, n));
                             }
+                            if let TypeInner::Array { base, size: naga::ArraySize::Constant(len), stride: 16 } =
+                                &c.module.types[member.ty].inner
+                                && let Some((kind, 4)) = components(&c.module.types[*base].inner)
+                            {
+                                m.insert(name.clone(), (member.offset as usize, kind, 4 * len.get() as usize));
+                            }
                         }
                         let size = (*span as usize).max(16);
                         blocks.push(Block {

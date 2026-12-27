@@ -4,9 +4,10 @@
 //! A prototype's collision layers are its own `collision_mask`, else its type's default from
 //! `utility-constants`. The character's layers are those of the prototype named `character` (or the
 //! type's default); everything else is found by type and layer, so mods work as vanilla does.
-//! Gates are left out (they open for a character walking up to them), and cliffs (their boxes
-//! depend on the cliff's orientation). Moving things (units, vehicles) are in `blocking` too, but
-//! come to the client as movers, not as the static entities collision is checked against.
+//! Gates are left out (they open for a character walking up to them). Cliffs are left out of `blocking`
+//! too: their boxes depend on the cliff's orientation, so each orientation's box is read into `cliffs`
+//! (see `cliff_boxes`). Moving things (units, vehicles) are in `blocking` too, but come to the client
+//! as movers, not as the static entities collision is checked against.
 
 use std::collections::{HashMap, HashSet};
 
@@ -32,6 +33,17 @@ pub struct CharacterMotion {
     pub collision_box: BoxTiles,
 }
 
+/// A cliff orientation's collision box, relative to the cliff's position: turned about its own centre.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CliffBox {
+    /// The box's centre, in tiles from the cliff's position.
+    pub centre: [f64; 2],
+    /// Half its width and height, in tiles.
+    pub half: [f64; 2],
+    /// Clockwise, in turns.
+    pub turn: f64,
+}
+
 /// What blocks a character and how fast it walks on tiles, read from the dump.
 #[derive(Debug, Clone, Default)]
 pub struct CollisionDb {
@@ -39,10 +51,36 @@ pub struct CollisionDb {
     pub characters: HashMap<String, CharacterMotion>,
     /// Entity prototypes that block a character, by name: their north-facing collision box.
     pub blocking: HashMap<String, BoxTiles>,
+    /// Cliff prototypes that block a character, by name, then by orientation name (see `cliff_boxes`).
+    pub cliffs: HashMap<String, HashMap<String, CliffBox>>,
     /// Tiles a character can't walk on, by name.
     pub blocking_tiles: HashSet<String>,
     /// Tiles' walking speed modifiers other than 1, by name.
     pub tile_speed: HashMap<String, f64>,
+}
+
+/// A cliff prototype's boxes by orientation name, from `orientations.<name>.collision_bounding_box`
+/// (`[[x1, y1], [x2, y2], turn]`, the turn in turns, 0 when missing). Orientations without a box, or with
+/// zero width or height, are left out.
+pub fn cliff_boxes(proto: &Value) -> HashMap<String, CliffBox> {
+    let point = |p: &Value| -> Option<[f64; 2]> {
+        let p = p.as_array()?;
+        Some([p.first()?.as_f64()?, p.get(1)?.as_f64()?])
+    };
+    let mut out = HashMap::new();
+    let Some(orientations) = proto.get("orientations").and_then(Value::as_object) else { return out };
+    for (name, orientation) in orientations {
+        let Some(b) = orientation.get("collision_bounding_box").and_then(Value::as_array) else { continue };
+        let (Some(a), Some(c)) = (b.first().and_then(point), b.get(1).and_then(point)) else { continue };
+        let half = [((c[0] - a[0]) / 2.0).abs(), ((c[1] - a[1]) / 2.0).abs()];
+        if half[0] == 0.0 || half[1] == 0.0 {
+            continue;
+        }
+        let centre = [(a[0] + c[0]) / 2.0, (a[1] + c[1]) / 2.0];
+        let turn = b.get(2).and_then(Value::as_f64).unwrap_or(0.0);
+        out.insert(name.clone(), CliffBox { centre, half, turn });
+    }
+    out
 }
 
 /// The names of the collision layers a mask turns on (`layers` entries that are `true`).
@@ -100,7 +138,7 @@ impl CollisionDb {
 
         let Some(types) = dump.as_object() else { return db };
         for (type_name, protos) in types {
-            // Cliffs' boxes depend on their orientation, which isn't sent yet.
+            // Cliffs' boxes depend on their orientation (read below).
             if matches!(type_name.as_str(), "character" | "cliff" | "gate" | "tile") {
                 continue;
             }
@@ -112,6 +150,14 @@ impl CollisionDb {
                 }
                 if !entity_mask(dump, type_name, proto).is_disjoint(&character_layers) {
                     db.blocking.insert(name.clone(), b);
+                }
+            }
+        }
+
+        if let Some(cliffs) = types.get("cliff").and_then(Value::as_object) {
+            for (name, proto) in cliffs {
+                if !entity_mask(dump, "cliff", proto).is_disjoint(&character_layers) {
+                    db.cliffs.insert(name.clone(), cliff_boxes(proto));
                 }
             }
         }
@@ -220,6 +266,40 @@ mod tests {
         dump["container"]["flat"] = json!({"collision_box": [[-0.5, 0.0], [0.5, 0.0]]});
         let db = CollisionDb::from_dump(&dump);
         assert!(!db.blocking.contains_key("flat"));
+    }
+
+    #[test]
+    fn cliff_boxes_read_centre_half_size_and_turn() {
+        let proto = json!({"orientations": {
+            "east_to_south": {"collision_bounding_box": [[-0.2, -0.4], [1.7, 2.9], 0.125]},
+            "west_to_east": {"collision_bounding_box": [[-2.0, -0.5], [2.0, 0.5]]},
+            "flat": {"collision_bounding_box": [[-2.0, 0.0], [2.0, 0.0]]},
+            "no_box": {"pictures": []},
+        }});
+        let boxes = cliff_boxes(&proto);
+        assert_eq!(boxes.len(), 2, "a zero-height box and one without a box are left out");
+        let east = boxes["east_to_south"];
+        assert!((east.centre[0] - 0.75).abs() < 1e-9 && (east.centre[1] - 1.25).abs() < 1e-9);
+        assert!((east.half[0] - 0.95).abs() < 1e-9 && (east.half[1] - 1.65).abs() < 1e-9);
+        assert_eq!(east.turn, 0.125);
+        assert_eq!(boxes["west_to_east"], CliffBox { centre: [0.0, 0.0], half: [2.0, 0.5], turn: 0.0 });
+    }
+
+    #[test]
+    fn only_cliffs_that_collide_with_the_character_are_read() {
+        let mut dump = fixture();
+        dump["cliff"] = json!({
+            "cliff": {"collision_mask": {"layers": {"player": true}}, "orientations": {
+                "west_to_east": {"collision_bounding_box": [[-2.0, -0.5], [2.0, 0.5]]},
+            }},
+            "flat-cliff": {"collision_mask": {"layers": {"ground_tile": true}}, "orientations": {
+                "west_to_east": {"collision_bounding_box": [[-2.0, -0.5], [2.0, 0.5]]},
+            }},
+        });
+        let db = CollisionDb::from_dump(&dump);
+        assert_eq!(db.cliffs.keys().collect::<Vec<_>>(), ["cliff"]);
+        assert_eq!(db.cliffs["cliff"]["west_to_east"].half, [2.0, 0.5]);
+        assert!(!db.blocking.contains_key("cliff"), "cliffs are not in the static blocking boxes");
     }
 
     #[test]

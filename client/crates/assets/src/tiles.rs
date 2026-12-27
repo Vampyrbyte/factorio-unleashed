@@ -179,7 +179,7 @@ pub struct Transition {
 
 #[derive(Clone, Debug)]
 pub struct TileGraphics {
-    /// Factorio's tile layer: lower is drawn first.
+    /// The tile's place in the drawing order, its group's first layer plus its `layer`: lower is drawn first.
     pub layer: i32,
     pub pictures: TilePictures,
     pub transition: Option<Transition>,
@@ -368,6 +368,22 @@ fn transition(tr: &Value) -> Option<Transition> {
     Some(Transition { mask, overlay: piece_set(tr, "overlay"), effect_map: piece_set(tr, "effect_map"), weights })
 }
 
+/// The groups of tile layers, lowest first, with how many layers each has (the prototype documentation's
+/// `TileRenderLayer`): floors that are built lie above every natural ground, whatever their `layer`.
+const LAYER_GROUPS: [(&str, i32); 6] =
+    [("zero", 64), ("water", 16), ("water-overlay", 64), (DEFAULT_GROUP, 256), ("ground-artificial", 128), ("top", 1)];
+/// The group of a tile without a `layer_group`.
+const DEFAULT_GROUP: &str = "ground-natural";
+
+/// Layer `layer` of a group, counted over all groups; past the last one it starts again at the lowest, as documented.
+/// An unknown group counts as the default.
+fn draw_layer(group: &str, layer: i32) -> i32 {
+    let at = |name: &str| LAYER_GROUPS.iter().position(|(n, _)| *n == name);
+    let index = at(group).or_else(|| at(DEFAULT_GROUP)).unwrap_or(0);
+    let size = |groups: &[(&str, i32)]| groups.iter().map(|(_, size)| size).sum::<i32>();
+    (size(&LAYER_GROUPS[..index]) + layer).rem_euclid(size(&LAYER_GROUPS))
+}
+
 fn num(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(Value::as_f64)
 }
@@ -376,7 +392,8 @@ impl TileGraphics {
     /// Reads a tile prototype; `None` when it has no picture this understands.
     pub fn from_prototype(proto: &Value) -> Option<Self> {
         let variants = proto.get("variants")?;
-        let layer = num(proto, "layer").unwrap_or(0.0) as i32;
+        let group = proto.get("layer_group").and_then(Value::as_str).unwrap_or(DEFAULT_GROUP);
+        let layer = draw_layer(group, num(proto, "layer").unwrap_or(0.0) as i32);
         let pictures = Self::pictures(variants)?;
         let empty = variants.get("empty_transitions").and_then(Value::as_bool) == Some(true);
         let special = proto
@@ -450,5 +467,29 @@ impl TileGraphics {
         }
         sizes.sort_by_key(|s| std::cmp::Reverse(s.size));
         Some(TilePictures::Main(sizes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_built_floor_lies_above_natural_ground_with_a_higher_layer() {
+        let tile = |layer: i32, group: Option<&str>| {
+            let mut proto =
+                json!({"layer": layer, "variants": {"main": [{"picture": "a.png", "size": 1, "count": 1}]}});
+            if let Some(g) = group {
+                proto["layer_group"] = json!(g);
+            }
+            TileGraphics::from_prototype(&proto).expect("a tile").layer
+        };
+        let (concrete, grass, water) = (tile(13, Some("ground-artificial")), tile(26, None), tile(3, Some("water")));
+        assert!(water < grass && grass < concrete, "{water} {grass} {concrete}");
+        assert_eq!(grass, tile(26, Some("ground-natural")), "natural is the default");
+        assert_eq!((water, grass, concrete), (67, 170, 413));
+        assert_eq!(tile(5, Some("no such group")), tile(5, None), "an unknown group is the default");
+        assert_eq!((tile(0, Some("top")), tile(1, Some("top"))), (528, 0), "past the top it starts again");
     }
 }

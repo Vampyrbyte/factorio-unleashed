@@ -8,64 +8,64 @@
  },
  "cases": {
   "belt-ends": {
-   "mae": 6.18,
-   "over8": 33.76,
-   "over32": 1.79,
-   "psnr": 28.98
+   "mae": 5.62,
+   "over8": 31.01,
+   "over32": 0.29,
+   "psnr": 30.14
   },
   "belt-seams": {
-   "mae": 5.4,
-   "over8": 28.24,
-   "over32": 1.06,
-   "psnr": 29.68
+   "mae": 5.04,
+   "over8": 25.61,
+   "over32": 0.46,
+   "psnr": 30.39
   },
   "belts": {
-   "mae": 5.42,
-   "over8": 28.44,
-   "over32": 1.16,
-   "psnr": 29.83
+   "mae": 4.98,
+   "over8": 26.05,
+   "over32": 0.25,
+   "psnr": 30.79
   },
   "entities": {
-   "mae": 7.68,
-   "over8": 41.15,
-   "over32": 2.79,
-   "psnr": 26.46
+   "mae": 7.52,
+   "over8": 40.47,
+   "over32": 2.45,
+   "psnr": 26.69
   },
   "ghosts": {
-   "mae": 9.63,
-   "over8": 68.78,
-   "over32": 10.35,
-   "psnr": 24.77
+   "mae": 9.49,
+   "over8": 68.31,
+   "over32": 10.02,
+   "psnr": 24.9
   },
   "inserters": {
-   "mae": 12.65,
-   "over8": 59.27,
-   "over32": 11.1,
-   "psnr": 22.03
+   "mae": 11.96,
+   "over8": 57.53,
+   "over32": 8.88,
+   "psnr": 22.42
   },
   "logistics": {
-   "mae": 10.04,
-   "over8": 48.8,
-   "over32": 6.56,
-   "psnr": 24.01
+   "mae": 10.05,
+   "over8": 48.48,
+   "over32": 6.52,
+   "psnr": 23.9
   },
   "machines": {
-   "mae": 10.42,
-   "over8": 50.28,
-   "over32": 7.23,
-   "psnr": 23.35
+   "mae": 10.31,
+   "over8": 49.94,
+   "over32": 6.9,
+   "psnr": 23.4
   },
   "movers": {
-   "mae": 8.81,
-   "over8": 45.26,
-   "over32": 4.28,
-   "psnr": 25.42
+   "mae": 8.76,
+   "over8": 45.11,
+   "over32": 4.14,
+   "psnr": 25.51
   },
   "natural": {
-   "mae": 13.76,
-   "over8": 65.73,
-   "over32": 14.99,
-   "psnr": 22.02
+   "mae": 13.67,
+   "over8": 65.13,
+   "over32": 14.77,
+   "psnr": 22.0
   },
   "open-water": {
    "mae": 5.12,
@@ -74,10 +74,10 @@
    "psnr": 27.62
   },
   "pipe-ends": {
-   "mae": 11.17,
-   "over8": 76.62,
-   "over32": 16.75,
-   "psnr": 23.87,
+   "mae": 11.04,
+   "over8": 76.32,
+   "over32": 16.4,
+   "psnr": 24.02,
    "tolerance": {
     "over8": 1.5,
     "over32": 1.25
@@ -91,26 +91,26 @@
    "psnr": 27.1
   },
   "small-wires": {
-   "mae": 7.03,
-   "over8": 41.15,
-   "over32": 0.76,
+   "mae": 7.01,
+   "over8": 40.94,
+   "over32": 0.74,
    "psnr": 28.61
   },
   "splitters": {
-   "mae": 13.1,
-   "over8": 58.7,
-   "over32": 11.26,
-   "psnr": 22.09,
+   "mae": 12.89,
+   "over8": 58.33,
+   "over32": 10.98,
+   "psnr": 22.28,
    "tolerance": {
     "over32": 0.75
    },
    "note": "2026-12-24, four runs: >32 varied by 0.44"
   },
   "steam-engine": {
-   "mae": 8.41,
-   "over8": 46.61,
-   "over32": 4.6,
-   "psnr": 25.9,
+   "mae": 8.54,
+   "over8": 46.05,
+   "over32": 5.53,
+   "psnr": 25.77,
    "tolerance": {
     "over32": 1.0
    },
@@ -120,13 +120,13 @@
    "mae": 8.72,
    "over8": 43.94,
    "over32": 5.74,
-   "psnr": 25.54
+   "psnr": 25.53
   },
   "wires": {
-   "mae": 7.02,
-   "over8": 39.34,
-   "over32": 1.5,
-   "psnr": 28.08
+   "mae": 6.99,
+   "over8": 39.29,
+   "over32": 1.44,
+   "psnr": 28.16
   }
  }
 }

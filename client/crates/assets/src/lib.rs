@@ -4,6 +4,8 @@
 pub mod building;
 pub mod collision;
 pub mod cursor;
+pub mod death;
+pub mod effects;
 pub mod fluid;
 pub mod graphics;
 pub mod install;
@@ -20,12 +22,14 @@ pub mod smoke;
 pub mod tiles;
 pub mod wires;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
 
 pub use collision::CollisionDb;
+pub use death::{DeathWords, death_fonts, death_words};
+pub use effects::{AmmoLook, EffectSpawn, ExplosionLook, GunLook, ProjectileLook, ShellSpawn, TrailSmoke};
 pub use graphics::{
     BeltShape, BeltUnder, EntityGraphics, InserterArm, Layer, LayerAnim, LayerKind, RenderLayer, Selector, SpriteRect,
     StructureAnim, resource_stage,
@@ -35,7 +39,7 @@ pub use items::{ItemGraphics, ModuleLook};
 pub use lighting::{DaytimeLut, LampGraphics, LightDef};
 pub use loader::{Loaded, Pixels, SpriteLoader};
 pub use machines::{Visualisation, WorkingGraphics};
-pub use movers::{MoverAnims, MoverKind, pose};
+pub use movers::{GunRow, MoverAnims, MoverKind, pose, running_gun_row};
 pub use particles::{
     Footprint, MovementParticles, ParticleLook, ParticleSpawn, TileTrigger, footprint_for, trigger_for,
 };
@@ -45,6 +49,84 @@ pub use tiles::{
     Transition, pick_weighted,
 };
 pub use wires::{PoleWires, WirePictures, WireStyle};
+
+/// The deconstruction mark's scale when the dump gives none: its 64 px picture is 0.8 tiles wide in the game
+/// (measured at zooms 1, 2 and 4).
+const DECONSTRUCTION_MARK_SCALE: f32 = 0.4;
+
+/// The pictures of a damaged building's health bar (`utility-sprites`): one square per pip, by colour and
+/// grey for the empty ones.
+#[derive(Clone, Debug)]
+pub struct HealthPips {
+    pub green: Layer,
+    pub yellow: Layer,
+    pub red: Layer,
+    pub grey: Layer,
+}
+
+impl HealthPips {
+    /// The four pictures, or None unless all four are in the dump.
+    pub fn from_dump(dump: &Value) -> Option<Self> {
+        Some(Self {
+            green: cursor::utility_layer(dump, "health_bar_green_pip")?,
+            yellow: cursor::utility_layer(dump, "health_bar_yellow_pip")?,
+            red: cursor::utility_layer(dump, "health_bar_red_pip")?,
+            grey: cursor::utility_layer(dump, "bar_gray_pip")?,
+        })
+    }
+}
+
+/// The health bar's colour thresholds (`utility-constants.default.item_health_bar_colors`): the `threshold`
+/// of its second and third entries, 1/3 and 2/3 when the dump gives none.
+pub fn health_thresholds(dump: &Value) -> [f32; 2] {
+    let colours = dump
+        .get("utility-constants")
+        .and_then(|u| u.get("default"))
+        .and_then(|c| c.get("item_health_bar_colors"))
+        .and_then(Value::as_array);
+    let at = |i: usize, default: f32| {
+        colours
+            .and_then(|c| c.get(i))
+            .and_then(|e| e.get("threshold"))
+            .and_then(Value::as_f64)
+            .map_or(default, |t| t as f32)
+    };
+    [at(1, 1.0 / 3.0), at(2, 2.0 / 3.0)]
+}
+
+/// What a capsule item does when used from the hand (`capsule_action`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapsuleLook {
+    /// Used on the character itself (`use-on-self`: a fish), not thrown.
+    pub on_self: bool,
+    /// How far it can be thrown, in tiles (`attack_parameters.range`; 0 for `on_self`).
+    pub range: f64,
+    /// Ticks between two uses (`attack_parameters.cooldown`).
+    pub cooldown: f64,
+}
+
+impl CapsuleLook {
+    /// Reads a prototype's `capsule_action`: `use-on-self`, `throw` and `destroy-cliffs` are kept, any other
+    /// type (remotes) is not. None too without `attack_parameters`. A missing range or cooldown is 0.
+    pub fn from_prototype(proto: &Value) -> Option<Self> {
+        let action = proto.get("capsule_action")?;
+        let on_self = match action.get("type")?.as_str()? {
+            "use-on-self" => true,
+            "throw" | "destroy-cliffs" => false,
+            _ => return None,
+        };
+        let attack = action.get("attack_parameters")?;
+        Some(Self {
+            on_self,
+            range: if on_self { 0.0 } else { graphics::num(attack, "range").unwrap_or(0.0) },
+            cooldown: graphics::num(attack, "cooldown").unwrap_or(0.0),
+        })
+    }
+}
+
+/// The colour of the range circle a thrown capsule shows (`utility-constants.default`, premultiplied), as the
+/// game has it when the dump gives none.
+pub const CAPSULE_RANGE_COLOUR: [f32; 4] = [0.05, 0.1, 0.05, 0.15];
 
 /// Every entity and tile prototype's graphics, by prototype name.
 #[derive(Default)]
@@ -64,6 +146,14 @@ pub struct GraphicsDb {
     pub wires: Option<WireStyle>,
     /// Smoke looks (`trivial-smoke` prototypes), by name.
     pub smokes: HashMap<String, SmokeLook>,
+    /// Explosions (`explosion` prototypes), by name.
+    pub explosions: HashMap<String, ExplosionLook>,
+    /// Projectiles (`projectile` prototypes), by name.
+    pub projectiles: HashMap<String, ProjectileLook>,
+    /// Guns' attack parameters (`gun` prototypes), by name.
+    pub guns: HashMap<String, GunLook>,
+    /// Ammo (`ammo` prototypes), by name.
+    pub ammo: HashMap<String, AmmoLook>,
     /// Entities' smoke sources, by prototype name (entities with at least one).
     pub entity_smoke: HashMap<String, Vec<SmokeSource>>,
     /// Particle looks (`optimized-particle` prototypes), by name.
@@ -77,6 +167,11 @@ pub struct GraphicsDb {
     /// The night colour table (256 x 16 RGBA8): filled by the caller (it reads the install, see
     /// [`lighting::load_lut`]).
     pub night_lut: Option<image::RgbaImage>,
+    /// Capsule items (any prototype with a `capsule_action`), by name: what using them from the hand does.
+    pub capsules: HashMap<String, CapsuleLook>,
+    /// The colour of the range circle a thrown capsule shows (premultiplied). Set by `from_dump`; zero
+    /// without a dump.
+    pub capsule_range_colour: [f32; 4],
     /// Entity prototypes with no drawable picture found, by type (for coverage reports).
     pub missing: BTreeMap<String, Vec<String>>,
     /// What blocks a character, and the tiles' walking speeds (see [`collision`]).
@@ -99,8 +194,19 @@ pub struct GraphicsDb {
     pub indication_line: Option<Layer>,
     /// The red striped square marking a tile that blocks a build (`utility-sprites.buildability_collision`).
     pub buildability_collision: Option<Layer>,
+    /// The red cross on a building marked for deconstruction (`utility-sprites`). The dump gives it no
+    /// scale; the game draws it at `DECONSTRUCTION_MARK_SCALE`.
+    pub deconstruction_mark: Option<Layer>,
+    /// The health bar's pictures (`utility-sprites`), None unless all four are in the dump.
+    pub health_pips: Option<HealthPips>,
+    /// The health bar's colour thresholds: green from the second, yellow from the first (see
+    /// [`health_thresholds`]).
+    pub health_thresholds: [f32; 2],
     /// Electric poles' reach and which entities use electricity, see [`power::PowerDb`].
     pub power: power::PowerDb,
+    /// Each gun's `attack_parameters.movement_slow_down_factor` (0 to 1), by gun name. Guns without one are
+    /// not in it: the walk is not slowed for them.
+    pub gun_slow_down: HashMap<String, f32>,
     /// An entity's fluid box connections, by prototype name, see [`fluid::FluidDb`].
     pub fluid: fluid::FluidDb,
     /// The arrow that shows which way fluid flows (`utility-sprites`).
@@ -147,7 +253,40 @@ impl GraphicsDb {
         db.indication_arrow = cursor::utility_layer(dump, "indication_arrow");
         db.indication_line = cursor::utility_layer(dump, "indication_line");
         db.buildability_collision = cursor::utility_layer(dump, "buildability_collision");
+        db.deconstruction_mark = cursor::utility_layer(dump, "deconstruction_mark").map(|mut mark| {
+            let scaled = dump
+                .get("utility-sprites")
+                .and_then(|s| s.get("default"))
+                .and_then(|s| s.get("deconstruction_mark"))
+                .and_then(|m| m.get("scale"))
+                .is_some();
+            if !scaled {
+                mark.scale = DECONSTRUCTION_MARK_SCALE;
+            }
+            mark
+        });
+        db.capsule_range_colour = dump
+            .get("utility-constants")
+            .and_then(|u| u.get("default"))
+            .and_then(|c| c.get("capsule_range_visualization_color"))
+            .map_or(CAPSULE_RANGE_COLOUR, |c| graphics::colour(Some(c)));
+        db.health_pips = HealthPips::from_dump(dump);
+        db.health_thresholds = health_thresholds(dump);
         db.power = power::PowerDb::from_dump(dump);
+        if let Some(guns) = types.get("gun").and_then(Value::as_object) {
+            for (name, proto) in guns {
+                if let Some(g) = GunLook::from_prototype(proto) {
+                    db.guns.insert(name.clone(), g);
+                }
+                let factor = proto
+                    .get("attack_parameters")
+                    .and_then(|a| a.get("movement_slow_down_factor"))
+                    .and_then(Value::as_f64);
+                if let Some(factor) = factor {
+                    db.gun_slow_down.insert(name.clone(), factor as f32);
+                }
+            }
+        }
         db.fluid = fluid::FluidDb::from_dump(dump);
         db.fluid_arrow = cursor::utility_layer(dump, "fluid_indication_arrow");
         db.fluid_arrow_both = cursor::utility_layer(dump, "fluid_indication_arrow_both_ways");
@@ -179,6 +318,29 @@ impl GraphicsDb {
                 }
             }
         }
+        if let Some(explosions) = types.get("explosion").and_then(Value::as_object) {
+            for (name, proto) in explosions {
+                if let Some(e) = ExplosionLook::from_prototype(proto) {
+                    db.explosions.insert(name.clone(), e);
+                }
+            }
+        }
+        // Projectiles and ammo name the explosions they make, so they are read after them.
+        let explosion_names: HashSet<&str> = db.explosions.keys().map(String::as_str).collect();
+        if let Some(projectiles) = types.get("projectile").and_then(Value::as_object) {
+            for (name, proto) in projectiles {
+                if let Some(p) = ProjectileLook::from_prototype(proto, &explosion_names) {
+                    db.projectiles.insert(name.clone(), p);
+                }
+            }
+        }
+        if let Some(ammo) = types.get("ammo").and_then(Value::as_object) {
+            for (name, proto) in ammo {
+                if let Some(a) = AmmoLook::from_prototype(proto, &explosion_names) {
+                    db.ammo.insert(name.clone(), a);
+                }
+            }
+        }
         if let Some(ps) = types.get("optimized-particle").and_then(Value::as_object) {
             for (name, proto) in ps {
                 if let Some(p) = ParticleLook::from_prototype(proto) {
@@ -202,6 +364,9 @@ impl GraphicsDb {
             for (name, proto) in protos {
                 if let Some(i) = ItemGraphics::from_prototype(proto) {
                     db.items.insert(name.clone(), i);
+                }
+                if let Some(c) = CapsuleLook::from_prototype(proto) {
+                    db.capsules.insert(name.clone(), c);
                 }
             }
         }
@@ -265,6 +430,19 @@ mod tests {
     }
 
     #[test]
+    fn from_dump_reads_the_deconstruction_mark_at_its_measured_size_without_a_scale() {
+        let pic = json!({"filename": "__core__/graphics/utility/deconstruction-mark.png", "width": 64, "height": 64});
+        let dump = json!({"utility-sprites": {"default": {"deconstruction_mark": pic}}});
+        let mark = GraphicsDb::from_dump(&dump).deconstruction_mark.expect("the mark is read");
+        assert_eq!(mark.size_tiles(), [0.8, 0.8]);
+        let mut scaled = dump.clone();
+        scaled["utility-sprites"]["default"]["deconstruction_mark"]["scale"] = json!(1.0);
+        let mark = GraphicsDb::from_dump(&scaled).deconstruction_mark.expect("the mark is read");
+        assert_eq!(mark.size_tiles(), [2.0, 2.0], "a scale in the dump is used");
+        assert!(GraphicsDb::from_dump(&json!({})).deconstruction_mark.is_none());
+    }
+
+    #[test]
     fn from_dump_reads_the_underground_tints_with_their_defaults() {
         let dump = json!({"utility-constants": {"default": {
             "underground_belt_max_distance_tint": [1, 0, 0, 1],
@@ -304,5 +482,84 @@ mod tests {
         assert!(db.indication_line.is_some());
         let bare = GraphicsDb::from_dump(&json!({}));
         assert!(bare.indication_arrow.is_none() && bare.indication_line.is_none());
+    }
+
+    #[test]
+    fn from_dump_reads_the_health_pips_only_when_all_four_are_there() {
+        let pic = |file: &str| json!({"filename": file, "width": 7, "height": 7});
+        let all = json!({"utility-sprites": {"default": {
+            "health_bar_green_pip": pic("__core__/a.png"),
+            "health_bar_yellow_pip": pic("__core__/a.png"),
+            "health_bar_red_pip": pic("__core__/a.png"),
+            "bar_gray_pip": pic("__core__/a.png")}}});
+        let pips = HealthPips::from_dump(&all).expect("all four are read");
+        assert_eq!(pips.grey.rect.w, 7);
+        let mut missing = all.clone();
+        missing["utility-sprites"]["default"].as_object_mut().unwrap().remove("bar_gray_pip");
+        assert!(HealthPips::from_dump(&missing).is_none());
+        assert!(GraphicsDb::from_dump(&json!({})).health_pips.is_none());
+    }
+
+    #[test]
+    fn gun_slow_downs_are_read_from_the_attack_parameters() {
+        let dump = json!({"gun": {
+            "submachine-gun": {"attack_parameters": {"movement_slow_down_factor": 0.7}},
+            "shotgun": {"attack_parameters": {"type": "projectile"}}
+        }});
+        let db = GraphicsDb::from_dump(&dump);
+        assert_eq!(db.gun_slow_down.len(), 1, "a gun without a factor is not kept");
+        assert!((db.gun_slow_down["submachine-gun"] - 0.7).abs() < 1e-6);
+        assert!(GraphicsDb::from_dump(&json!({})).gun_slow_down.is_empty());
+    }
+
+    #[test]
+    fn capsules_are_read_by_their_action_type() {
+        let dump = json!({
+            "capsule": {
+                "grenade": {"capsule_action": {"type": "throw", "attack_parameters": {
+                    "cooldown": 30, "range": 15}}},
+                "cliff-explosives": {"capsule_action": {"type": "destroy-cliffs", "attack_parameters": {
+                    "cooldown": 60, "range": 10}}},
+                "raw-fish": {"capsule_action": {"type": "use-on-self", "attack_parameters": {
+                    "cooldown": 30, "range": 0}}},
+                "remote": {"capsule_action": {"type": "throw-remote"}},
+            },
+            "item": {"no-attack": {"capsule_action": {"type": "throw"}}},
+        });
+        let db = GraphicsDb::from_dump(&dump);
+        assert_eq!(db.capsules["grenade"], CapsuleLook { on_self: false, range: 15.0, cooldown: 30.0 });
+        assert_eq!(db.capsules["cliff-explosives"], CapsuleLook { on_self: false, range: 10.0, cooldown: 60.0 });
+        assert_eq!(db.capsules["raw-fish"], CapsuleLook { on_self: true, range: 0.0, cooldown: 30.0 });
+        assert!(!db.capsules.contains_key("remote"), "an action of another type is not kept");
+        assert!(!db.capsules.contains_key("no-attack"), "an action without attack parameters is not kept");
+        assert_eq!(db.capsules.len(), 3);
+    }
+
+    #[test]
+    fn a_missing_range_or_cooldown_is_zero() {
+        let proto = json!({"capsule_action": {"type": "throw", "attack_parameters": {}}});
+        assert_eq!(
+            CapsuleLook::from_prototype(&proto),
+            Some(CapsuleLook { on_self: false, range: 0.0, cooldown: 0.0 })
+        );
+    }
+
+    #[test]
+    fn the_range_colour_is_the_utility_constant_or_the_documented_default() {
+        let dump = json!({"utility-constants": {"default": {"capsule_range_visualization_color": [0.5, 0.25, 0, 1]}}});
+        assert_eq!(GraphicsDb::from_dump(&dump).capsule_range_colour, [0.5, 0.25, 0.0, 1.0]);
+        assert_eq!(GraphicsDb::from_dump(&json!({})).capsule_range_colour, [0.05, 0.1, 0.05, 0.15]);
+    }
+
+    #[test]
+    fn health_thresholds_are_the_second_and_third_entries_or_the_defaults() {
+        let dump = json!({"utility-constants": {"default": {"item_health_bar_colors": [
+            {"threshold": 0, "color": [0.78, 0, 0]},
+            {"threshold": 0.25, "color": [1, 0.85, 0]},
+            {"threshold": 0.75, "color": [0, 0.78, 0]}]}}});
+        assert_eq!(health_thresholds(&dump), [0.25, 0.75]);
+        let bare = health_thresholds(&json!({}));
+        assert!((bare[0] - 1.0 / 3.0).abs() < 1e-6 && (bare[1] - 2.0 / 3.0).abs() < 1e-6);
+        assert_eq!(GraphicsDb::from_dump(&dump).health_thresholds, [0.25, 0.75]);
     }
 }

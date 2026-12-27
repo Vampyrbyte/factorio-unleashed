@@ -88,16 +88,28 @@ pub fn turned(p: [f64; 2], orientation: f64) -> [f64; 2] {
 }
 
 /// Whether a foot came down while a character's running frame (1-based, of `count`) went from `prev` to
-/// `now`: Some(false) for the left foot, Some(true) for the right. A foot frame in `(prev, now]` counts, going
-/// round the cycle when `now` is behind `prev`; the later foot wins. None when no foot did, or `prev` is unknown.
-pub fn foot_event(prev: Option<u32>, now: u32, count: u32, left: &[f32], right: &[f32]) -> Option<bool> {
+/// `now`: Some(false) for the left foot, Some(true) for the right. Going forwards, the frames entered are
+/// `(prev, now]`; going backwards (a row the game plays in reverse), they are `[now, prev)`. Each wraps round
+/// the cycle when `now` is on the other side of it. The later foot wins. None when no foot did, or `prev` is unknown.
+pub fn foot_event(
+    prev: Option<u32>,
+    now: u32,
+    count: u32,
+    backwards: bool,
+    left: &[f32],
+    right: &[f32],
+) -> Option<bool> {
     let prev = prev?;
     if prev == now {
         return None;
     }
     let is = |list: &[f32], f: u32| list.iter().any(|x| (*x - f as f32).abs() < 0.5);
-    let frames: Vec<u32> =
-        if now > prev { (prev + 1..=now).collect() } else { (prev + 1..=count).chain(1..=now).collect() };
+    let frames: Vec<u32> = match (backwards, now > prev) {
+        (false, true) => (prev + 1..=now).collect(),
+        (false, false) => (prev + 1..=count).chain(1..=now).collect(),
+        (true, false) => (now..prev).collect(),
+        (true, true) => (1..prev).chain(now..=count).collect(),
+    };
     let mut found = None;
     for f in frames {
         if is(left, f) {
@@ -110,9 +122,9 @@ pub fn foot_event(prev: Option<u32>, now: u32, count: u32, left: &[f32], right: 
     found
 }
 
-/// How much stronger than its picture a footprint is drawn: the picture is faint (black, at most
-/// 27% opaque) and the game's prints look darker (seen side by side). Ours, not the game's.
-const FOOTPRINT_STRENGTH: f32 = 2.0;
+/// How much stronger than its picture a footprint is drawn. The sprites blend in display values now (as the
+/// game's do), so the picture is drawn as it is: its black at most 27% opaque.
+const FOOTPRINT_STRENGTH: f32 = 1.0;
 
 /// A footprint's effect: just the particle (the rest is the effect's defaults).
 pub fn footprint_spawn(particle: &Arc<str>) -> ParticleSpawn {
@@ -347,11 +359,35 @@ mod tests {
     #[test]
     fn a_foot_fires_when_the_frame_arrives_at_its_frame() {
         let (left, right) = ([5.0], [11.0]);
-        assert_eq!(foot_event(Some(4), 5, 22, &left, &right), Some(false));
-        assert_eq!(foot_event(Some(5), 5, 22, &left, &right), None);
-        assert_eq!(foot_event(Some(10), 11, 22, &left, &right), Some(true));
-        assert_eq!(foot_event(Some(5), 6, 22, &left, &right), None);
-        assert_eq!(foot_event(None, 5, 22, &left, &right), None);
+        assert_eq!(foot_event(Some(4), 5, 22, false, &left, &right), Some(false));
+        assert_eq!(foot_event(Some(5), 5, 22, false, &left, &right), None);
+        assert_eq!(foot_event(Some(10), 11, 22, false, &left, &right), Some(true));
+        assert_eq!(foot_event(Some(5), 6, 22, false, &left, &right), None);
+        assert_eq!(foot_event(None, 5, 22, false, &left, &right), None);
+    }
+
+    #[test]
+    fn a_backwards_row_fires_its_feet_as_the_frames_run_down() {
+        let (left, right) = ([5.0], [11.0]);
+        // Down from 6 to 4: frames 4 and 5 are entered, the left foot's 5 among them.
+        assert_eq!(foot_event(Some(6), 4, 22, true, &left, &right), Some(false));
+        // Down from 12 to 10: frames 10 and 11 are entered, the right foot's 11 among them.
+        assert_eq!(foot_event(Some(12), 10, 22, true, &left, &right), Some(true));
+        // Forwards from 4 to 6 enters 5 and 6, the left foot's 5.
+        assert_eq!(foot_event(Some(4), 6, 22, false, &left, &right), Some(false));
+        // Backwards from 4 to 6 goes round the cycle the long way: 3, 2, 1, 22 ... 6 are entered, the right
+        // foot's 11 among them.
+        assert_eq!(foot_event(Some(4), 6, 22, true, &left, &right), Some(true));
+    }
+
+    #[test]
+    fn a_backwards_row_wraps_round_the_cycle_downwards() {
+        // Down from 2 to 21 of 22: frames 1, then 22, then 21 are entered, so the feet at 22 and 21 fire.
+        assert_eq!(foot_event(Some(2), 21, 22, true, &[22.0], &[10.0]), Some(false));
+        assert_eq!(foot_event(Some(2), 21, 22, true, &[10.0], &[21.0]), Some(true));
+        assert_eq!(foot_event(Some(2), 21, 22, true, &[10.0], &[15.0]), None);
+        // The same move forwards is the long way round: 3 to 21 enters 4 to 21 only.
+        assert_eq!(foot_event(Some(3), 21, 22, false, &[10.0], &[15.0]), Some(true));
     }
 
     #[test]
@@ -362,10 +398,10 @@ mod tests {
 
     #[test]
     fn a_foot_frame_skipped_over_still_fires() {
-        assert_eq!(foot_event(Some(4), 6, 22, &[5.0], &[11.0]), Some(false));
+        assert_eq!(foot_event(Some(4), 6, 22, false, &[5.0], &[11.0]), Some(false));
         // Round the cycle's end; the later foot wins.
-        assert_eq!(foot_event(Some(20), 1, 21, &[5.0, 16.0], &[10.0, 21.0]), Some(true));
-        assert_eq!(foot_event(Some(20), 6, 21, &[5.0], &[21.0]), Some(false));
+        assert_eq!(foot_event(Some(20), 1, 21, false, &[5.0, 16.0], &[10.0, 21.0]), Some(true));
+        assert_eq!(foot_event(Some(20), 6, 21, false, &[5.0], &[21.0]), Some(false));
     }
 
     fn looks() -> HashMap<String, ParticleLook> {

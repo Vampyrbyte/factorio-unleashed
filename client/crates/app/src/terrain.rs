@@ -78,7 +78,7 @@ impl<'a> Cell<'a> {
 }
 
 /// The picture of tile `g` at world tile `(wx, wy)`, one tile's worth.
-fn one_tile_picture(g: &TileGraphics, wx: i64, wy: i64) -> Option<SpriteRect> {
+pub(crate) fn one_tile_picture(g: &TileGraphics, wx: i64, wy: i64) -> Option<SpriteRect> {
     match &g.pictures {
         TilePictures::Main(sizes) => {
             let pics: &MainPictures = sizes.iter().find(|p| p.size == 1).or(sizes.last())?;

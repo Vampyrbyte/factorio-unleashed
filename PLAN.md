@@ -640,7 +640,8 @@ unleashed-bridge 0.1.0 test save. Re-run with `tools/measure-bridge.sh` (headles
   - Cost at 2560x1440 (`--auto-pan 1600`, immediate present): ~2510 fps by day, ~2260 at night
     (~0.04 ms a frame).
   - Known differences: the game's light pools have a stepped, lighter patch at their top edge
-    (the character's light?); lit lamp cores ~13% larger than the game's.
+    (the character's light: at night the game lights the player's surroundings and a cone the way they face, and the
+    client doesn't yet; seen 2026-12-24); lit lamp cores ~13% larger than the game's.
 
 - **Machines and belts v1 (2026-11-29)** (`.claude/briefs/machines.md`), checked with the capture
   mod's new `machines` scene (`harness.py`: `machines` 10.33, `steam-engine` 8.79, no baselines yet;

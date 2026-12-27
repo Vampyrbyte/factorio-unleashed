@@ -31,12 +31,57 @@ impl Rect {
     }
 }
 
+/// A box turned about its own centre, in tiles (a cliff's collision box).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnedBox {
+    pub centre: [f64; 2],
+    /// Half its width and height, before the turn.
+    pub half: [f64; 2],
+    /// Clockwise, in turns.
+    pub turn: f64,
+}
+
+impl TurnedBox {
+    /// Whether it overlaps `r` with some area (touching doesn't count). Two boxes overlap when neither has
+    /// an axis that separates them: the upright ones' axes, then the turned box's own. The turned box's
+    /// own axes need a 1/256 tile more than touching, as the game's grid does: a contact there is no overlap.
+    pub fn overlaps(&self, r: &Rect) -> bool {
+        const SLACK: f64 = 1.0 / 256.0;
+        let angle = self.turn * TAU;
+        let (s, c) = (angle.sin(), angle.cos());
+        let (abs_s, abs_c) = (s.abs(), c.abs());
+        let d = [(r.min[0] + r.max[0]) / 2.0 - self.centre[0], (r.min[1] + r.max[1]) / 2.0 - self.centre[1]];
+        let h = [(r.max[0] - r.min[0]) / 2.0, (r.max[1] - r.min[1]) / 2.0];
+        let b = self.half;
+        d[0].abs() < h[0] + b[0] * abs_c + b[1] * abs_s
+            && d[1].abs() < h[1] + b[0] * abs_s + b[1] * abs_c
+            && (d[0] * c + d[1] * s).abs() < b[0] + h[0] * abs_c + h[1] * abs_s - SLACK
+            && (-d[0] * s + d[1] * c).abs() < b[1] + h[0] * abs_s + h[1] * abs_c - SLACK
+    }
+
+    /// The smallest upright box round it.
+    pub fn bounds(&self) -> Rect {
+        let angle = self.turn * TAU;
+        let (abs_s, abs_c) = (angle.sin().abs(), angle.cos().abs());
+        let ext = [self.half[0] * abs_c + self.half[1] * abs_s, self.half[0] * abs_s + self.half[1] * abs_c];
+        Rect {
+            min: [self.centre[0] - ext[0], self.centre[1] - ext[1]],
+            max: [self.centre[0] + ext[0], self.centre[1] + ext[1]],
+        }
+    }
+}
+
 /// What the character walks on and into.
 pub trait Ground {
     /// Whether the box hits something that blocks a character (a building, a tree, water...).
     fn blocked(&self, r: &Rect) -> bool;
     /// The walking speed modifier of the tile at `pos` (1 for most).
     fn speed_modifier(&self, pos: [f64; 2]) -> f64;
+    /// The turn of a turned box (a cliff's) that `r` overlaps, in turns; None when it overlaps none, or only
+    /// upright ones. A character that walks into a slope slides along it (see `step`).
+    fn slope(&self, _r: &Rect) -> Option<f64> {
+        None
+    }
 }
 
 /// The walking character: its speed before the tile's modifier (tiles per tick: the prototype's
@@ -61,7 +106,9 @@ fn box_at(p: [f64; 2], w: &Walker) -> Rect {
 
 /// The character's position after one tick walking in 16-way direction `dir` (None: standing).
 ///
-/// Straight on if the way is free, else along each axis in turn (sliding along what it walks into).
+/// Straight on if the way is free, else along each axis in turn (sliding along what it walks into). Where a
+/// slope (a cliff's turned box) is still in the way, the step goes along the slope's own axes instead, by
+/// its projection on each.
 pub fn step(pos: [f64; 2], dir: Option<u8>, w: &Walker, g: &impl Ground) -> [f64; 2] {
     let Some(dir) = dir else { return pos };
     if w.speed <= 0.0 {
@@ -88,6 +135,25 @@ pub fn step(pos: [f64; 2], dir: Option<u8>, w: &Walker, g: &impl Ground) -> [f64
         let t = snap(t);
         if !g.blocked(&box_at(t, w)) {
             return t;
+        }
+    }
+    // Still refused, and a slope is in the way: slide along the slope's own axes, the one the step
+    // projects longer on first (`[c, s]` when they are equal), each by its projection.
+    if let Some(turn) = g.slope(&box_at([pos[0] + v[0], pos[1] + v[1]], w)) {
+        let angle = turn * TAU;
+        let (s, c) = (angle.sin(), angle.cos());
+        let axes = [[c, s], [-s, c]];
+        let dots = axes.map(|u| v[0] * u[0] + v[1] * u[1]);
+        let order = if dots[1].abs() > dots[0].abs() + 1e-9 { [1, 0] } else { [0, 1] };
+        for i in order {
+            let (u, d) = (axes[i], dots[i]);
+            if d.abs() <= 1e-6 {
+                continue;
+            }
+            let t = snap([pos[0] + d * u[0], pos[1] + d * u[1]]);
+            if !g.blocked(&box_at(t, w)) {
+                return t;
+            }
         }
     }
     pos
@@ -268,6 +334,8 @@ impl WalkPredictor {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::FRAC_1_SQRT_2;
+
     use super::*;
 
     struct Test {
@@ -333,6 +401,115 @@ mod tests {
         let c = Rect { min: [0.5, 0.5], max: [2.0, 2.0] };
         assert!(!a.overlaps(&b));
         assert!(a.overlaps(&c));
+    }
+
+    #[test]
+    fn turned_box_overlaps_a_turned_box_by_its_own_axes() {
+        // An east-to-south cliff at the origin, turned 45 degrees.
+        let cliff = TurnedBox { centre: [0.75, 1.25], half: [FRAC_1_SQRT_2, 1.7678], turn: 0.125 };
+        let probe = |x: f64, y: f64| cliff.overlaps(&Rect { min: [x - 0.2, y - 0.2], max: [x + 0.2, y + 0.2] });
+        assert!(probe(1.5, 0.5));
+        assert!(probe(0.0, 2.0));
+        assert!(!probe(0.0, 0.0));
+        assert!(!probe(2.0, 2.5));
+    }
+
+    #[test]
+    fn unturned_turned_box_is_an_upright_box() {
+        let b = TurnedBox { centre: [0.0, 0.0], half: [1.0, 1.0], turn: 0.0 };
+        let r = |min: [f64; 2], max: [f64; 2]| Rect { min, max };
+        assert!(!b.overlaps(&r([1.0, 0.0], [2.0, 1.0])), "touching doesn't count");
+        assert!(b.overlaps(&r([0.5, 0.5], [1.5, 1.5])));
+        assert!(!b.overlaps(&r([2.0, 2.0], [3.0, 3.0])));
+    }
+
+    #[test]
+    fn bounds_of_a_turned_box_enclose_it() {
+        let cliff = TurnedBox { centre: [0.75, 1.25], half: [FRAC_1_SQRT_2, 1.7678], turn: 0.125 };
+        let bounds = cliff.bounds();
+        // Half the extent each way: 0.7071 x 0.7071 + 1.7678 x 0.7071 (about 1.75), on both axes.
+        assert!((bounds.min[0] - (0.75 - 1.75)).abs() < 0.01 && (bounds.max[0] - (0.75 + 1.75)).abs() < 0.01);
+        assert!((bounds.min[1] - (1.25 - 1.75)).abs() < 0.01 && (bounds.max[1] - (1.25 + 1.75)).abs() < 0.01);
+        let flat = TurnedBox { centre: [2.0, 2.0], half: [1.0, 0.5], turn: 0.0 };
+        assert_eq!(flat.bounds(), Rect { min: [1.0, 1.5], max: [3.0, 2.5] });
+    }
+
+    /// Only an east-to-south cliff blocks, and it is a slope for the step to slide along.
+    struct Slope {
+        cliff: TurnedBox,
+    }
+
+    impl Ground for Slope {
+        fn blocked(&self, r: &Rect) -> bool {
+            self.cliff.overlaps(r)
+        }
+        fn speed_modifier(&self, _: [f64; 2]) -> f64 {
+            1.0
+        }
+        fn slope(&self, r: &Rect) -> Option<f64> {
+            (self.cliff.turn != 0.0 && self.cliff.overlaps(r)).then_some(self.cliff.turn)
+        }
+    }
+
+    fn slope_ground() -> Slope {
+        Slope { cliff: TurnedBox { centre: [0.75, 1.25], half: [FRAC_1_SQRT_2, 1.76776695], turn: 0.125 } }
+    }
+
+    fn walker() -> Walker {
+        Walker { speed: 0.15, collision_box: [[-0.2, -0.2], [0.2, 0.2]] }
+    }
+
+    #[test]
+    fn walking_east_into_a_slope_slides_along_it() {
+        let (g, w) = (slope_ground(), walker());
+        let first = step([-0.78515625, 1.3203125], Some(4), &w, &g);
+        assert_eq!(first, [-0.7109375, 1.24609375]);
+        assert_eq!(step(first, Some(4), &w, &g), [-0.63671875, 1.171875]);
+    }
+
+    #[test]
+    fn walking_north_into_a_slope_slides_along_it() {
+        let (g, w) = (slope_ground(), walker());
+        let first = step([1.02734375, 2.390625], Some(0), &w, &g);
+        assert_eq!(first, [1.1015625, 2.31640625]);
+        assert_eq!(step(first, Some(0), &w, &g), [1.17578125, 2.2421875]);
+    }
+
+    #[test]
+    fn walking_into_the_face_of_a_slope_stays() {
+        let (g, w) = (slope_ground(), walker());
+        assert_eq!(step([-0.59375, 2.8046875], Some(2), &w, &g), [-0.59375, 2.8046875]);
+    }
+
+    #[test]
+    fn an_upright_box_in_the_way_still_stops_the_step() {
+        struct Wall(Rect);
+        impl Ground for Wall {
+            fn blocked(&self, r: &Rect) -> bool {
+                self.0.overlaps(r)
+            }
+            fn speed_modifier(&self, _: [f64; 2]) -> f64 {
+                1.0
+            }
+        }
+        let g = Wall(Rect { min: [0.3, -10.0], max: [10.0, 10.0] });
+        assert_eq!(step([0.0, 0.0], Some(4), &walker(), &g), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_contact_on_the_slope_axes_is_not_an_overlap() {
+        // A unit box turned 45 degrees, and a small box put along its own axis so that they touch: a
+        // projection 1/256 tile short of the touching point is still a contact, a bit more is an overlap.
+        let b = TurnedBox { centre: [0.0, 0.0], half: [1.0, 1.0], turn: 0.125 };
+        let angle = 0.125 * TAU;
+        let (s, c) = (angle.sin(), angle.cos());
+        let reach = 1.0 + 0.25 * (s.abs() + c.abs());
+        let at = |short: f64| {
+            let d = [(reach - short) * c, (reach - short) * s];
+            Rect { min: [d[0] - 0.25, d[1] - 0.25], max: [d[0] + 0.25, d[1] + 0.25] }
+        };
+        assert!(!b.overlaps(&at(0.002)), "a contact on the grid");
+        assert!(b.overlaps(&at(0.01)));
     }
 
     fn walking_east() -> WalkPredictor {

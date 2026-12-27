@@ -9,7 +9,8 @@ struct Camera {
     frac: vec2<f32>,
     // Physical pixels per tile (32 at Factorio's zoom 1).
     pixels_per_tile: f32,
-    _pad: f32,
+    // Game time in ticks (unused here).
+    ticks: f32,
     // Render target size in physical pixels.
     viewport: vec2<f32>,
 }

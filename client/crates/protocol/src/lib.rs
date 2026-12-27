@@ -57,6 +57,18 @@ pub struct Target {
     pub y: i64,
 }
 
+/// The hand's stack a fast transfer puts in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldStack {
+    pub item: String,
+    /// The main inventory slot (1-based) it is in.
+    pub slot: u32,
+    /// Names the drag: the bridge counts the stack down over its entities.
+    pub drag: u32,
+    /// How many the hand holds, on a drag's first entity only.
+    pub count: Option<u32>,
+}
+
 /// What the caller asks the network thread to send.
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -88,9 +100,11 @@ pub enum Command {
     },
     /// Mine `target` (None: nothing named, the bridge mines what is at the point), the cursor being
     /// `offset` tiles from the character as the client draws it. Repeat every ~150 ms while held.
+    /// `press`: the mine key press it belongs to (`a`, from 1; 0 sends none). See `Command::Build`.
     Mine {
         target: Option<Target>,
         offset: [f64; 2],
+        press: u32,
     },
     MineStop,
     /// Pick up items in reach (Factorio's pick-items held). Repeat every ~150 ms while held.
@@ -101,6 +115,12 @@ pub enum Command {
         target: Target,
         reverse: bool,
     },
+    /// Flip the entity as the game does (`vertical`: top to bottom, else left to right): the direction
+    /// reflected, and mirrored where its prototype mirrors.
+    Flip {
+        target: Target,
+        vertical: bool,
+    },
     /// Build one `item` at `x`, `y` (1/256 tile; the bridge snaps it) facing `dir` (16-way).
     /// `ghost`: an entity ghost instead; `super_forced`: a super-forced ghost; `mirror`: flipped;
     /// `slot`: the main inventory slot (1-based) the hand takes it from.
@@ -110,6 +130,8 @@ pub enum Command {
     /// whatever lies behind it (`ex` 1 / 0); None lets the bridge pick from what is behind it (no `ex`).
     /// `take_belt`: a real transport belt on the build's tile is taken back into the character first (`tb`);
     /// a belt drag sends it with the ghost underground pair it puts round an obstacle.
+    /// `press`: the build key press it belongs to (`a`, from 1): one press's builds share it, so the bridge
+    /// makes them one undo. 0 sends none.
     Build {
         item: String,
         x: i64,
@@ -122,6 +144,7 @@ pub enum Command {
         replace_exit: Option<(i64, i64)>,
         exit: Option<bool>,
         take_belt: bool,
+        press: u32,
     },
     /// Ask which poles an electric pole `item` would wire to at `x`, `y` (1/256 tile; the bridge
     /// snaps it). `id` is echoed back in the answer (`pwr`).
@@ -131,6 +154,92 @@ pub enum Command {
         y: i64,
         id: u32,
     },
+    /// Drop one `item` of the hand's stack on the spot `x`, `y` (1/256 tile, as the build's). The bridge
+    /// puts it into the entity there if it takes it, else on a belt or on the ground. `slot`: the main
+    /// inventory slot (1-based) the hand holds it from (`hs`).
+    Drop {
+        item: String,
+        x: i64,
+        y: i64,
+        slot: Option<u32>,
+    },
+    /// Use the hand's `item` (a capsule) on the spot `x`, `y` (tiles, sent as 1/256 tile): thrown there, or
+    /// eaten when it is used on the character (the bridge decides). `slot`: the main inventory slot (1-based)
+    /// the hand holds it from (`hs`).
+    Throw {
+        item: String,
+        x: f64,
+        y: f64,
+        slot: Option<u32>,
+    },
+    /// Ctrl + click: put the hand's stack into `target` (`held`), or take what it has out (`held` None).
+    /// `half`: half the stack (the split control). `held` is sent with the hand's stack and its drag
+    /// (see `HeldStack`).
+    Fast {
+        target: Target,
+        half: bool,
+        held: Option<HeldStack>,
+    },
+    /// Paste the settings `source` has (the copied entity) onto `target`: the bridge copies what the two
+    /// have in common, as the game does. `source` is sent as `f` (unit, proto, x, y).
+    PasteSettings {
+        source: Target,
+        target: Target,
+    },
+    /// Undo the action the bridge remembers as `id` (`hist`), or redo it (`Redo`).
+    Undo {
+        id: u32,
+    },
+    Redo {
+        id: u32,
+    },
+    /// Repair with the repair tool `item` (held: its `slot` in the main inventory, `hs`) the building at `target`,
+    /// held with the build key; `None` stops the repair (`{"t":"repair"}`). See PROTOCOL.md's `repair`.
+    Repair {
+        target: Option<Target>,
+        item: String,
+        slot: Option<u32>,
+    },
+    /// Lay the floor `item` on the `n` by `n` brush centred at `x`, `y` (1/256 tile). `turned`: the item's
+    /// other tile (`r`). `slot`: the main inventory slot (1-based) the hand takes it from (`hs`).
+    LayFloor {
+        item: String,
+        x: i64,
+        y: i64,
+        n: u32,
+        turned: bool,
+        slot: Option<u32>,
+    },
+    /// Take up the floors under the `n` by `n` brush centred at `x`, `y` (1/256 tile), as the mine key does
+    /// with a floor in the hand.
+    MineFloor {
+        x: i64,
+        y: i64,
+        n: u32,
+    },
+    /// Shoot with the character's gun (`shoot`): at the enemies near it (the game picks the target),
+    /// at the aim point `x`, `y` (tiles, sent as 1/256 tile), or stop (`mode` None). Repeat every ~150 ms
+    /// while held: the bridge stops after 0.5 s without one.
+    Shoot {
+        mode: Option<ShootMode>,
+        x: f64,
+        y: f64,
+    },
+    /// Use the character's gun slot `slot` (1-based, `gun`).
+    Gun {
+        slot: u32,
+    },
+    /// Ask for the dead character's respawn (`respawn`): the bridge starts the game's own respawn.
+    Respawn,
+}
+
+/// What a `shoot` command aims at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShootMode {
+    /// The enemies near the character (Space): the game picks the target.
+    Enemies,
+    /// The aim point (the shoot-selected control).
+    Aim,
 }
 
 pub struct Connection {
@@ -142,8 +251,9 @@ pub struct Connection {
 
 impl Connection {
     /// Binds the first free client port and starts the network thread. With `binary`, asks the
-    /// bridge for binary frames (cheaper for the game to write) instead of JSON text.
-    pub fn start(bridge_port: u16, binary: bool) -> Result<Self> {
+    /// bridge for binary frames (cheaper for the game to write) instead of JSON text. With `rs`, says in
+    /// `hello` that this client has a Respawn button (see `Session::hello`).
+    pub fn start(bridge_port: u16, binary: bool, rs: bool) -> Result<Self> {
         let socket = CLIENT_PORTS
             .clone()
             .find_map(|p| UdpSocket::bind((Ipv4Addr::LOCALHOST, p)).ok())
@@ -155,7 +265,7 @@ impl Connection {
         let (commands, command_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("net".into())
-            .spawn(move || Session::new(socket, bridge, binary, event_tx, command_rx).run())?;
+            .spawn(move || Session::new(socket, bridge, binary, rs, event_tx, command_rx).run())?;
         Ok(Self { events, commands, thread: Some(thread), local_port })
     }
 
@@ -194,6 +304,9 @@ struct Session {
     sid: String,
     /// Ask for binary frames (`bin` in hello) rather than JSON text.
     binary: bool,
+    /// Says in hello (`rs`: 1) that this client has a Respawn button, so the bridge leaves a dead character's
+    /// respawn to it.
+    rs: bool,
     welcomed: bool,
     last_hello: Option<Instant>,
     last_datagram: Instant,
@@ -213,6 +326,7 @@ impl Session {
         socket: UdpSocket,
         bridge: SocketAddr,
         binary: bool,
+        rs: bool,
         events: Sender<NetEvent>,
         commands: Receiver<Command>,
     ) -> Self {
@@ -223,6 +337,7 @@ impl Session {
             events,
             commands,
             binary,
+            rs,
             sid: format!("unleashed-{}-{:x}", std::process::id(), nanos),
             welcomed: false,
             last_hello: None,
@@ -283,6 +398,9 @@ impl Session {
         if self.binary {
             m["bin"] = json!(binary::WIRE_VERSION);
         }
+        if self.rs {
+            m["rs"] = json!(1);
+        }
         hello_fields(&mut m);
         m
     }
@@ -315,8 +433,21 @@ impl Session {
             | Command::Pickup
             | Command::PickupStop
             | Command::Rotate { .. }
+            | Command::Flip { .. }
             | Command::Build { .. }
-            | Command::PoleWires { .. }) => command_json(&c),
+            | Command::PoleWires { .. }
+            | Command::Fast { .. }
+            | Command::Drop { .. }
+            | Command::Throw { .. }
+            | Command::PasteSettings { .. }
+            | Command::LayFloor { .. }
+            | Command::MineFloor { .. }
+            | Command::Repair { .. }
+            | Command::Undo { .. }
+            | Command::Redo { .. }
+            | Command::Shoot { .. }
+            | Command::Gun { .. }
+            | Command::Respawn) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -430,22 +561,25 @@ fn hint_ask_messages(sides: &[(u64, u8)]) -> Vec<Value> {
 }
 
 /// The message for each of the play commands (`walk`, `mine`, `mine_stop`, `pickup`,
-/// `pickup_stop`, `rotate`, `build`, `pole_wires`). Any other command gives no message here (see
-/// `Session::command`).
+/// `pickup_stop`, `rotate`, `build`, `pole_wires`, `fast`, `drop`, `paste_settings`, `repair`). Any other
+/// command gives no message here (see `Session::command`).
 fn command_json(c: &Command) -> Vec<Value> {
     let target = |t: &Target| json!({"u": t.unit, "p": t.proto, "x": t.x, "y": t.y});
     let fixed = |v: f64| (v * FIXED_ONE).round() as i64;
     let m = match c {
         Command::Walk { dir } => json!({"t": "walk", "d": dir.map_or(-1, i64::from)}),
-        Command::Mine { target: Some(t), offset } => {
+        Command::Mine { target: Some(t), offset, press } => {
             let mut m = json!({"t": "mine"});
             m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
             m["ox"] = json!(fixed(offset[0]));
             m["oy"] = json!(fixed(offset[1]));
+            with_press(&mut m, *press);
             m
         }
-        Command::Mine { target: None, offset } => {
-            json!({"t": "mine", "n": 1, "ox": fixed(offset[0]), "oy": fixed(offset[1])})
+        Command::Mine { target: None, offset, press } => {
+            let mut m = json!({"t": "mine", "n": 1, "ox": fixed(offset[0]), "oy": fixed(offset[1])});
+            with_press(&mut m, *press);
+            m
         }
         Command::MineStop => json!({"t": "mine_stop"}),
         Command::Pickup => json!({"t": "pickup"}),
@@ -456,8 +590,15 @@ fn command_json(c: &Command) -> Vec<Value> {
             m["rev"] = json!(u8::from(*reverse));
             m
         }
-        Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt } => {
+        Command::Flip { target: t, vertical } => {
+            let mut m = json!({"t": "flip"});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            m["v"] = json!(u8::from(*vertical));
+            m
+        }
+        Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt, press } => {
             let mut m = json!({"t": "build", "item": item, "x": x, "y": y, "d": dir});
+            with_press(&mut m, *press);
             if *ghost {
                 m["ghost"] = json!(1);
             }
@@ -485,9 +626,81 @@ fn command_json(c: &Command) -> Vec<Value> {
         Command::PoleWires { item, x, y, id } => {
             json!({"t": "pole_wires", "item": item, "x": x, "y": y, "i": id})
         }
+        Command::Fast { target: t, half, held } => {
+            let mut m = json!({"t": "fast"});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            m["half"] = json!(u8::from(*half));
+            if let Some(h) = held {
+                m["item"] = json!(h.item);
+                m["hs"] = json!(h.slot);
+                m["g"] = json!(h.drag);
+                if let Some(n) = h.count {
+                    m["n"] = json!(n);
+                }
+            }
+            m
+        }
+        Command::Drop { item, x, y, slot } => {
+            let mut m = json!({"t": "drop", "item": item, "x": x, "y": y});
+            if let Some(slot) = slot {
+                m["hs"] = json!(slot);
+            }
+            m
+        }
+        Command::Throw { item, x, y, slot } => {
+            let mut m = json!({"t": "throw", "item": item, "x": fixed(*x), "y": fixed(*y)});
+            if let Some(slot) = slot {
+                m["hs"] = json!(slot);
+            }
+            m
+        }
+        Command::PasteSettings { source, target: t } => {
+            let mut m = json!({"t": "paste_settings", "f": [source.unit, source.proto, source.x, source.y]});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            m
+        }
+        Command::Repair { target: Some(t), item, slot } => {
+            let mut m = json!({"t": "repair", "item": item});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            if let Some(slot) = slot {
+                m["hs"] = json!(slot);
+            }
+            m
+        }
+        Command::Repair { target: None, .. } => json!({"t": "repair"}),
+        Command::Undo { id } => json!({"t": "undo", "h": id}),
+        Command::Redo { id } => json!({"t": "redo", "h": id}),
+        Command::LayFloor { item, x, y, n, turned, slot } => {
+            let mut m = json!({"t": "tile", "item": item, "x": x, "y": y, "n": n});
+            if *turned {
+                m["r"] = json!(1);
+            }
+            if let Some(slot) = slot {
+                m["hs"] = json!(slot);
+            }
+            m
+        }
+        Command::MineFloor { x, y, n } => json!({"t": "tile_mine", "x": x, "y": y, "n": n}),
+        Command::Shoot { mode, x, y } => {
+            let m = match mode {
+                Some(ShootMode::Enemies) => 0,
+                Some(ShootMode::Aim) => 1,
+                None => -1,
+            };
+            json!({"t": "shoot", "m": m, "x": fixed(*x), "y": fixed(*y)})
+        }
+        Command::Gun { slot } => json!({"t": "gun", "i": slot}),
+        Command::Respawn => json!({"t": "respawn"}),
         _ => return Vec::new(),
     };
     vec![m]
+}
+
+/// Sets the `a` of a build or mine command to its key press, when it has one (0 has none).
+fn with_press(m: &mut Value, press: u32) {
+    if press != 0 {
+        m["a"] = json!(press);
+    }
 }
 
 /// The streams this client asks for in `hello`: decoratives, the belt simulation, inserter events,
@@ -505,6 +718,21 @@ fn hello_fields(m: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session that sends nothing, for its hello.
+    fn session(rs: bool) -> Session {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let bridge = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let (events, _) = mpsc::channel();
+        let (_, commands) = mpsc::channel();
+        Session::new(socket, bridge, false, rs, events, commands)
+    }
+
+    #[test]
+    fn hello_says_rs_only_when_the_client_has_a_respawn_button() {
+        assert_eq!(session(true).hello()["rs"], 1);
+        assert!(session(false).hello().get("rs").is_none(), "left out when false");
+    }
 
     #[test]
     fn hello_asks_for_the_new_streams() {
@@ -541,15 +769,64 @@ mod tests {
 
     #[test]
     fn mine_without_a_target_names_nothing_and_gives_the_offset_in_fixed_point() {
-        let c = Command::Mine { target: None, offset: [1.5, -0.25] };
+        let c = Command::Mine { target: None, offset: [1.5, -0.25], press: 0 };
         assert_eq!(command_json(&c), [json!({"t": "mine", "n": 1, "ox": 384, "oy": -64})]);
+    }
+
+    #[test]
+    fn mine_says_its_key_press_only_when_it_has_one() {
+        let c = Command::Mine { target: None, offset: [0.0, 0.0], press: 4 };
+        assert_eq!(command_json(&c)[0]["a"], 4);
+        let target = Target { unit: 7, proto: 3, x: 256, y: -128 };
+        let c = Command::Mine { target: Some(target), offset: [0.0, 1.0], press: 0 };
+        assert!(command_json(&c)[0].get("a").is_none());
     }
 
     #[test]
     fn mine_with_a_target_names_its_identity() {
         let target = Target { unit: 7, proto: 3, x: 256, y: -128 };
-        let c = Command::Mine { target: Some(target), offset: [0.0, 1.0] };
+        let c = Command::Mine { target: Some(target), offset: [0.0, 1.0], press: 0 };
         assert_eq!(command_json(&c), [json!({"t": "mine", "u": 7, "p": 3, "x": 256, "y": -128, "ox": 0, "oy": 256})]);
+    }
+
+    #[test]
+    fn build_says_its_key_press_only_when_it_has_one() {
+        let build = |press| Command::Build {
+            item: "transport-belt".into(),
+            x: 0,
+            y: 0,
+            dir: 0,
+            ghost: false,
+            super_forced: false,
+            mirror: false,
+            slot: None,
+            replace_exit: None,
+            exit: None,
+            take_belt: false,
+            press,
+        };
+        assert_eq!(command_json(&build(3))[0]["a"], 3);
+        assert!(command_json(&build(0))[0].get("a").is_none());
+    }
+
+    #[test]
+    fn undo_and_redo_say_which_action() {
+        assert_eq!(command_json(&Command::Undo { id: 12 }), [json!({"t": "undo", "h": 12})]);
+        assert_eq!(command_json(&Command::Redo { id: 12 }), [json!({"t": "redo", "h": 12})]);
+    }
+
+    #[test]
+    fn repair_names_the_target_and_the_tool_or_stops() {
+        let target = Target { unit: 7, proto: 3, x: 256, y: -128 };
+        let c = Command::Repair { target: Some(target), item: "repair-pack".into(), slot: Some(4) };
+        assert_eq!(
+            command_json(&c),
+            [json!({"t": "repair", "u": 7, "p": 3, "x": 256, "y": -128, "item": "repair-pack", "hs": 4})]
+        );
+        let c = Command::Repair { target: Some(target), item: "repair-pack".into(), slot: None };
+        assert!(command_json(&c)[0].get("hs").is_none());
+        let stop = Command::Repair { target: None, item: String::new(), slot: None };
+        assert_eq!(command_json(&stop), [json!({"t": "repair"})]);
     }
 
     #[test]
@@ -559,6 +836,15 @@ mod tests {
         assert_eq!(command_json(&c), [json!({"t": "rotate", "u": 7, "p": 3, "x": 256, "y": -128, "rev": 1})]);
         let c = Command::Rotate { target, reverse: false };
         assert_eq!(command_json(&c)[0]["rev"], 0);
+    }
+
+    #[test]
+    fn flip_says_which_way() {
+        let target = Target { unit: 7, proto: 3, x: 256, y: -128 };
+        let c = Command::Flip { target, vertical: true };
+        assert_eq!(command_json(&c), [json!({"t": "flip", "u": 7, "p": 3, "x": 256, "y": -128, "v": 1})]);
+        let c = Command::Flip { target, vertical: false };
+        assert_eq!(command_json(&c)[0]["v"], 0);
     }
 
     #[test]
@@ -575,6 +861,7 @@ mod tests {
             replace_exit: None,
             exit: None,
             take_belt: false,
+            press: 0,
         };
         assert_eq!(
             command_json(&c),
@@ -596,6 +883,7 @@ mod tests {
             replace_exit: Some((1280, 128)),
             exit: None,
             take_belt: false,
+            press: 0,
         };
         let m = &command_json(&c)[0];
         assert_eq!((m["rx"].as_i64(), m["ry"].as_i64()), (Some(1280), Some(128)));
@@ -616,6 +904,7 @@ mod tests {
             replace_exit: None,
             exit: Some(true),
             take_belt: false,
+            press: 0,
         };
         assert_eq!(command_json(&c)[0]["ex"], 1);
     }
@@ -634,6 +923,7 @@ mod tests {
             replace_exit: None,
             exit: Some(false),
             take_belt: false,
+            press: 0,
         };
         assert_eq!(command_json(&c)[0]["ex"], 0);
     }
@@ -652,6 +942,7 @@ mod tests {
             replace_exit: None,
             exit: None,
             take_belt,
+            press: 0,
         };
         let m = &command_json(&build(true))[0];
         assert_eq!((m["tb"].as_u64(), m["ghost"].as_u64()), (Some(1), Some(1)));
@@ -672,6 +963,7 @@ mod tests {
             replace_exit: None,
             exit: None,
             take_belt: false,
+            press: 0,
         };
         let m = &command_json(&c)[0];
         assert_eq!((m["ghost"].as_u64(), m["sf"].as_u64(), m["m"].as_u64()), (Some(1), Some(1), Some(1)));
@@ -690,9 +982,96 @@ mod tests {
     }
 
     #[test]
+    fn fast_says_the_target_and_half_and_the_held_stack_only_when_given() {
+        let target = Target { unit: 7, proto: 3, x: 512, y: -256 };
+        let bare = Command::Fast { target, half: true, held: None };
+        assert_eq!(command_json(&bare), [json!({"t": "fast", "u": 7, "p": 3, "x": 512, "y": -256, "half": 1})]);
+        let held = |count| Command::Fast {
+            target,
+            half: false,
+            held: Some(HeldStack { item: "explosives".into(), slot: 4, drag: 2, count }),
+        };
+        assert_eq!(
+            command_json(&held(Some(50))),
+            [json!({"t": "fast", "u": 7, "p": 3, "x": 512, "y": -256, "half": 0,
+                "item": "explosives", "hs": 4, "g": 2, "n": 50})]
+        );
+        let later = &command_json(&held(None))[0];
+        assert_eq!((later["g"].as_u64(), later.get("n")), (Some(2), None));
+    }
+
+    #[test]
+    fn drop_says_what_where_and_which_slot_only_when_given() {
+        let drop = |slot| Command::Drop { item: "explosives".into(), x: -51200, y: -71680, slot };
+        assert_eq!(
+            command_json(&drop(Some(3))),
+            [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680, "hs": 3})]
+        );
+        assert_eq!(command_json(&drop(None)), [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680})]);
+    }
+
+    #[test]
+    fn throw_says_what_where_in_fixed_point_and_which_slot_only_when_given() {
+        let throw = |slot| Command::Throw { item: "grenade".into(), x: -8.5, y: 0.25, slot };
+        assert_eq!(
+            command_json(&throw(Some(3))),
+            [json!({"t": "throw", "item": "grenade", "x": -2176, "y": 64, "hs": 3})]
+        );
+        assert_eq!(command_json(&throw(None)), [json!({"t": "throw", "item": "grenade", "x": -2176, "y": 64})]);
+    }
+
+    #[test]
+    fn paste_settings_says_the_source_then_the_target() {
+        let source = Target { unit: 7, proto: 3, x: 512, y: -256 };
+        let target = Target { unit: 8, proto: 3, x: 1280, y: -256 };
+        let c = Command::PasteSettings { source, target };
+        assert_eq!(
+            command_json(&c),
+            [json!({"t": "paste_settings", "f": [7, 3, 512, -256], "u": 8, "p": 3, "x": 1280, "y": -256})]
+        );
+    }
+
+    #[test]
+    fn lay_floor_says_what_where_size_and_slot_and_the_turn_only_when_set() {
+        let lay = |turned, slot| Command::LayFloor { item: "concrete".into(), x: -50688, y: 1024, n: 2, turned, slot };
+        assert_eq!(
+            command_json(&lay(false, None)),
+            [json!({"t": "tile", "item": "concrete", "x": -50688, "y": 1024, "n": 2})]
+        );
+        assert_eq!(
+            command_json(&lay(true, Some(4))),
+            [json!({"t": "tile", "item": "concrete", "x": -50688, "y": 1024, "n": 2, "r": 1, "hs": 4})]
+        );
+    }
+
+    #[test]
+    fn mine_floor_says_the_brush() {
+        let c = Command::MineFloor { x: 256, y: -512, n: 3 };
+        assert_eq!(command_json(&c), [json!({"t": "tile_mine", "x": 256, "y": -512, "n": 3})]);
+    }
+
+    #[test]
     fn the_hold_and_stop_commands_are_bare() {
         assert_eq!(command_json(&Command::MineStop), [json!({"t": "mine_stop"})]);
         assert_eq!(command_json(&Command::Pickup), [json!({"t": "pickup"})]);
         assert_eq!(command_json(&Command::PickupStop), [json!({"t": "pickup_stop"})]);
+    }
+
+    #[test]
+    fn shoot_says_its_mode_and_aim_point_or_stops() {
+        let at = |mode| Command::Shoot { mode, x: -8.5, y: 0.25 };
+        assert_eq!(command_json(&at(Some(ShootMode::Enemies))), [json!({"t": "shoot", "m": 0, "x": -2176, "y": 64})]);
+        assert_eq!(command_json(&at(Some(ShootMode::Aim))), [json!({"t": "shoot", "m": 1, "x": -2176, "y": 64})]);
+        assert_eq!(command_json(&at(None)), [json!({"t": "shoot", "m": -1, "x": -2176, "y": 64})]);
+    }
+
+    #[test]
+    fn gun_says_its_slot() {
+        assert_eq!(command_json(&Command::Gun { slot: 2 }), [json!({"t": "gun", "i": 2})]);
+    }
+
+    #[test]
+    fn respawn_is_a_bare_command() {
+        assert_eq!(command_json(&Command::Respawn), [json!({"t": "respawn"})]);
     }
 }

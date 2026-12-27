@@ -18,7 +18,14 @@ use unleashed_assets::shaders::GameShaders;
 use unleashed_render::game_shader::GameProgram;
 
 fn floats(s: &str) -> Vec<f64> {
-    s.split(',').filter(|x| !x.is_empty()).map(|x| x.trim().parse().unwrap_or(0.0)).collect()
+    if let Some(file) = s.strip_prefix('@') {
+        let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{file}: {e}"));
+        return floats(&text);
+    }
+    s.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|x| !x.is_empty())
+        .map(|x| x.trim().parse().unwrap_or(0.0))
+        .collect()
 }
 
 fn main() -> Result<()> {
