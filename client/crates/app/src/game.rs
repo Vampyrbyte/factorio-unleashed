@@ -681,6 +681,7 @@ impl Game {
             return;
         }
         let db = g.db.take().expect("ready");
+        let names = g.water_effects.clone();
         let keys: Vec<_> = self.terrain_dirty.iter().copied().collect();
         for key in keys {
             let Some(chunk) = self.world.chunks.get(&key).filter(|c| !c.tiles.is_empty()) else {
@@ -693,6 +694,7 @@ impl Game {
             let water = renderer.water_enabled().then_some(crate::terrain::WaterOut {
                 tiles: &mut self.water_scratch,
                 effects: &mut self.effect_scratch,
+                names: &names,
             });
             let chunks = &self.world.chunks;
             let tile_at = |wx: i64, wy: i64| {
