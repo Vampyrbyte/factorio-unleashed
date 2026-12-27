@@ -761,6 +761,15 @@ fn field_text(
     }
 }
 
+/// How a crafting cell `cell` is drawn: whether it has the hovered look, and whether that look glows. The cell is lit when
+/// it is hovered or it is `chosen` (a picker's slot holds its item). The chosen cell glows only while no other recipe
+/// cell is hovered, and a hovered cell always glows.
+pub fn cell_look(hovered: Option<crafting::Hit>, cell: crafting::Hit, chosen: bool) -> (bool, bool) {
+    let is_hovered = hovered == Some(cell);
+    let other_hovered = matches!(hovered, Some(crafting::Hit::Recipe { .. })) && !is_hovered;
+    (is_hovered || chosen, is_hovered || (chosen && !other_hovered))
+}
+
 /// The crafting grid's tabs and recipe cells, drawn the same in the character window and the recipe chooser: `grid`
 /// (its places), the `pages` with the open one `open` and its first row in view `scroll`, the hovered place
 /// `hovered`, and each recipe's icon from `recipes`. `count` gives a recipe's count (its icon is faint at 0); None
@@ -830,11 +839,11 @@ pub fn draw_crafting<'a>(
         for (col, &index) in cells.iter().enumerate() {
             let Some(recipe) = recipes.get(index) else { continue };
             let rect = grid.cell(row, col);
-            // The hovered cell and the chosen one (the slot's item, in a picker) are drawn with the hovered look.
-            let hovered = hovered == Some(crafting::Hit::Recipe { row, col }) || chosen == Some(recipe.name.as_str());
+            let (lit, glowing) =
+                cell_look(hovered, crafting::Hit::Recipe { row, col }, chosen == Some(recipe.name.as_str()));
             if let Some(style) = slot_style {
-                let look = if hovered { &style.hovered } else { &style.normal };
-                ui.slot_look(out, glow, look, rect, s, hovered);
+                let look = if lit { &style.hovered } else { &style.normal };
+                ui.slot_look(out, glow, look, rect, s, glowing);
             }
             if let Some(layers) = icons.get(&recipe.name) {
                 match count(&recipe.name) {
@@ -1227,6 +1236,19 @@ pub fn click_line(at: (Role, u32), button: Button, with: Modifiers, click: &Clic
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_chosen_cell_is_lit_and_glows_only_while_no_other_cell_is_hovered() {
+        let cell = crafting::Hit::Recipe { row: 1, col: 2 };
+        let other = Some(crafting::Hit::Recipe { row: 0, col: 0 });
+        assert_eq!(cell_look(None, cell, false), (false, false), "an ordinary cell");
+        assert_eq!(cell_look(Some(cell), cell, false), (true, true), "a hovered cell");
+        assert_eq!(cell_look(None, cell, true), (true, true), "the chosen cell, nothing hovered");
+        assert_eq!(cell_look(other, cell, true), (true, false), "the chosen cell, another cell hovered");
+        assert_eq!(cell_look(other, cell, false), (false, false), "another cell hovered is not lit");
+        let tab = Some(crafting::Hit::Tab(2));
+        assert_eq!(cell_look(tab, cell, true), (true, true), "a tab is not another cell");
+    }
+
     use super::*;
 
     fn near(a: [f64; 4], b: [f64; 4]) -> bool {

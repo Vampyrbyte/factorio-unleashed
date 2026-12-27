@@ -186,19 +186,6 @@ impl Settings {
         }
     }
 
-    /// The rectangle of `part`, if the window has it. The chest geometry keeps its own rectangles, so this is for the
-    /// settings' own checks.
-    #[allow(dead_code)]
-    pub fn part(&self, part: Part) -> Option<[f64; 4]> {
-        self.parts().into_iter().find(|(p, _)| *p == part).map(|(_, r)| r)
-    }
-
-    /// The part at `point` (right panel coordinates), if any. The chest geometry does its own hit test (see `part`).
-    #[allow(dead_code)]
-    pub fn hit(&self, point: [f64; 2]) -> Option<Part> {
-        self.parts().into_iter().find(|(_, r)| crate::inventory::inside(*r, (point[0], point[1]))).map(|(p, _)| p)
-    }
-
     /// The item of filter slot `n` (from 1), if it has one.
     pub fn filter(&self, n: u32) -> Option<&str> {
         let item = match self {
@@ -268,7 +255,7 @@ pub enum Action {
     Nothing,
     /// Send this command to the bridge.
     Send(Command),
-    /// Open the item picker for filter slot `n` (the picker is S2's; nothing happens yet).
+    /// Open the item picker for filter slot `n` (see `picker`).
     Pick(u32),
     /// Start sliding the hand size: the caller sends the size at the pointer, and again as it changes.
     Slide,
@@ -320,6 +307,28 @@ pub fn set_filter(settings: &Settings, unit: u64, n: u32, item: &str) -> Option<
             Some(Command::SetSplitter { unit, input: None, output, filter: Some(item.to_string()) })
         }
     }
+}
+
+/// The command that sets the hand size of the inserter `unit` to `size` (a place on its slider).
+pub fn size_command(unit: u64, size: u32) -> Command {
+    Command::SetInserter { unit, filters: None, blacklist: None, use_filters: None, size: Some(size) }
+}
+
+/// One step of a slide. `sliding` is the size the slide last sent (None when it is not sliding), and `at` the open
+/// slider's unit and the size at the pointer (None when no slider is on). Returns the sliding state after the step, and
+/// the command to send: the size at the pointer, when it differs from the last one sent.
+pub fn slide_step(sliding: Option<u32>, at: Option<(u64, u32)>) -> (Option<u32>, Option<Command>) {
+    match (sliding, at) {
+        (Some(last), Some((unit, size))) if size != last => (Some(size), Some(size_command(unit, size))),
+        (Some(last), Some(_)) => (Some(last), None),
+        _ => (None, None),
+    }
+}
+
+/// The rectangle a frame's outer border goes round, so that the border lies over `rect`: `rect` shrunk by the border's
+/// width `edge` on each side. A frame style's outer border is drawn outside the rectangle it is given.
+pub fn inside_border(rect: [f64; 4], edge: f64) -> [f64; 4] {
+    [rect[0] + edge, rect[1] + edge, rect[2] - 2.0 * edge, rect[3] - 2.0 * edge]
 }
 
 /// What a press on `part` does, for the open inserter or splitter `unit`: `button` and the modifiers `with` (see
@@ -593,8 +602,10 @@ impl<'a> Painter<'a, '_> {
             && !filters.is_empty()
             && let Some(style) = gui.frames.get("slot_button_deep_frame")
         {
-            let at = self.rect([SLOTS_END - SLOT * count, top + 2.0, SLOT * count, SLOT]);
-            self.ui.look(self.out, &style.look, at, self.s);
+            // The frame's outer border lies outside the rectangle it is drawn in, so the rectangle is shrunk by it.
+            let edge = style.look.base.as_ref().map_or(0.0, |b| f64::from(b.corner) * f64::from(b.scale) * self.s);
+            let rect = self.rect([SLOTS_END - SLOT * count, top + 2.0, SLOT * count, SLOT]);
+            self.ui.look(self.out, &style.look, inside_border(rect, edge), self.s);
         }
         for (i, item) in filters.iter().enumerate() {
             let n = i as u32 + 1;
@@ -602,7 +613,7 @@ impl<'a> Painter<'a, '_> {
             let at = self.rect([SLOTS_END - SLOT * (count - i as f64), top + 2.0, SLOT, SLOT]);
             let hovered = enabled && self.hovered == Some(part);
             let look = if !enabled {
-                gui.buttons.get("yellow_slot_button").map(|b| &b.disabled)
+                gui.buttons.get("slot_button").map(|b| &b.disabled)
             } else {
                 gui.buttons.get("slot_button").map(|b| {
                     if self.picking == Some(n) {
@@ -777,8 +788,18 @@ mod tests {
         Settings::Inserter { hand: 196.0, filters: Some(256.0), size: 320.0, now, widths: w }
     }
 
+    /// The rectangle of `part` in the window's parts, if it has it.
+    fn part_rect(settings: &Settings, part: Part) -> Option<[f64; 4]> {
+        settings.parts().into_iter().find(|(p, _)| *p == part).map(|(_, r)| r)
+    }
+
+    /// The part whose rectangle has `point`, if any.
+    fn hit_at(settings: &Settings, point: [f64; 2]) -> Option<Part> {
+        settings.parts().into_iter().find(|(_, r)| crate::inventory::inside(*r, (point[0], point[1]))).map(|(p, _)| p)
+    }
+
     fn rect_of(settings: &Settings, part: Part) -> [f64; 4] {
-        settings.part(part).unwrap_or_else(|| panic!("no part {part:?}"))
+        part_rect(settings, part).unwrap_or_else(|| panic!("no part {part:?}"))
     }
 
     #[test]
@@ -818,9 +839,9 @@ mod tests {
             now: inserter(0, false, false, 0, 1),
             widths: widths(),
         };
-        assert_eq!(s.part(Part::Mode), None);
-        assert_eq!(s.part(Part::Filter(1)), None);
-        assert!(s.part(Part::HandSize).is_some());
+        assert_eq!(part_rect(&s, Part::Mode), None);
+        assert_eq!(part_rect(&s, Part::Filter(1)), None);
+        assert!(part_rect(&s, Part::HandSize).is_some());
     }
 
     #[test]
@@ -844,12 +865,35 @@ mod tests {
     }
 
     #[test]
+    fn a_slide_sends_the_size_at_the_pointer_when_it_changes_and_ends_with_no_slider() {
+        // Not sliding: nothing.
+        assert_eq!(slide_step(None, Some((4, 2))), (None, None));
+        // Sliding, the size changed: sent, and kept as the last one.
+        assert_eq!(slide_step(Some(2), Some((4, 3))), (Some(3), Some(size_command(4, 3))));
+        // The same size: nothing sent, still sliding.
+        assert_eq!(slide_step(Some(3), Some((4, 3))), (Some(3), None));
+        // No slider on (the window shut, or its override off): the slide ends.
+        assert_eq!(slide_step(Some(3), None), (None, None));
+        assert_eq!(
+            size_command(4, 3),
+            Command::SetInserter { unit: 4, filters: None, blacklist: None, use_filters: None, size: Some(3) }
+        );
+    }
+
+    #[test]
+    fn a_frame_s_border_lies_over_the_rectangle_it_is_given() {
+        // The outer border of 4 is drawn outside: the rectangle given is the border's outer edge.
+        assert_eq!(inside_border([292.0, 258.0, 120.0, 40.0], 4.0), [296.0, 262.0, 112.0, 32.0]);
+        assert_eq!(inside_border([292.0, 258.0, 120.0, 40.0], 0.0), [292.0, 258.0, 120.0, 40.0]);
+    }
+
+    #[test]
     fn the_part_at_a_point_is_found_and_the_filter_of_a_slot_is_its_item() {
         let mut now = inserter(2, true, false, 0, 1);
         now.filters[1] = "iron-plate".into();
         let s = inserter_rows(now, widths());
-        assert_eq!(s.hit([20.0, 260.0]), Some(Part::UseFilters));
-        assert_eq!(s.hit([400.0, 330.0]), None, "nothing there");
+        assert_eq!(hit_at(&s, [20.0, 260.0]), Some(Part::UseFilters));
+        assert_eq!(hit_at(&s, [400.0, 330.0]), None, "nothing there");
         assert_eq!(s.filter(1), None);
         assert_eq!(s.filter(2), Some("iron-plate"));
         assert_eq!(s.filter(3), None, "no such slot");

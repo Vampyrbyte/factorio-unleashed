@@ -731,6 +731,11 @@ mod tests {
         (role.to_string(), vec![None; n])
     }
 
+    /// The rectangle of `part` in the settings' parts, if the window has it.
+    fn part_of(settings: &settings::Settings, part: settings::Part) -> Option<[f64; 4]> {
+        settings.parts().into_iter().find(|(p, _)| *p == part).map(|(_, r)| r)
+    }
+
     #[test]
     fn the_kinds_are_read_from_the_prototype_type() {
         assert_eq!(Kind::of("assembling-machine"), Some(Kind::Crafter));
@@ -1100,8 +1105,8 @@ mod tests {
         assert_eq!(m.bottom, 348.0);
         assert!(!m.alone);
         let s = m.settings.as_ref().expect("the settings rows");
-        assert_eq!(s.part(settings::Part::Filter(1)), Some([212.0, 258.0, 40.0, 40.0]));
-        assert_eq!(s.part(settings::Part::Slider), Some([164.0, 324.0, 160.0, 20.0]));
+        assert_eq!(part_of(s, settings::Part::Filter(1)), Some([212.0, 258.0, 40.0, 40.0]));
+        assert_eq!(part_of(s, settings::Part::Slider), Some([164.0, 324.0, 160.0, 20.0]));
     }
 
     #[test]
@@ -1121,7 +1126,7 @@ mod tests {
         assert!(m.cells.iter().any(|c| c.class == Class::Fuel && c.rect[1] == 256.0), "the fuel row at 256");
         assert_eq!(m.bottom, 408.0);
         let s = m.settings.as_ref().expect("the settings rows");
-        assert_eq!(s.part(settings::Part::Filter(1)).map(|r| r[1]), Some(318.0), "the filters at 316 plus 2");
+        assert_eq!(part_of(s, settings::Part::Filter(1)).map(|r| r[1]), Some(318.0), "the filters at 316 plus 2");
         assert_eq!(s.size_at(244.0), Some(2), "the override is on at 2");
     }
 
@@ -1135,7 +1140,7 @@ mod tests {
         assert_eq!(m.dividers, [244.0]);
         assert_eq!(m.bottom, 284.0);
         let s = m.settings.as_ref().expect("the settings rows");
-        assert_eq!(s.part(settings::Part::Mode), None, "no filter row, no mode");
+        assert_eq!(part_of(s, settings::Part::Mode), None, "no filter row, no mode");
     }
 
     #[test]
@@ -1150,14 +1155,14 @@ mod tests {
         assert_eq!(m.bottom, 276.0);
         let s = m.settings.as_ref().expect("the settings rows");
         assert_eq!(
-            s.part(settings::Part::Switch(settings::Which::Input, Side::Left)),
+            part_of(s, settings::Part::Switch(settings::Which::Input, Side::Left)),
             Some([163.0, 198.0, 11.0, 16.0])
         );
         assert_eq!(
-            s.part(settings::Part::Switch(settings::Which::Output, Side::Right)),
+            part_of(s, settings::Part::Switch(settings::Which::Output, Side::Right)),
             Some([184.0, 248.0, 11.0, 16.0])
         );
-        assert_eq!(s.part(settings::Part::Filter(1)), Some([372.0, 236.0, 40.0, 40.0]));
+        assert_eq!(part_of(s, settings::Part::Filter(1)), Some([372.0, 236.0, 40.0, 40.0]));
     }
 
     #[test]

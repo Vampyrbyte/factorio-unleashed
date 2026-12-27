@@ -2380,7 +2380,7 @@ local function machine_state(surface, x, y)
     area = { { x, y }, { x + 1, y + 1 } },
     type = {
       "assembling-machine", "furnace", "lab", "mining-drill", "boiler", "reactor", "ammo-turret", "car", "inserter",
-      "splitter",
+      "splitter", "lane-splitter",
     },
   }
   local e = found[1]
@@ -2419,6 +2419,7 @@ local function machine_state(surface, x, y)
     car = { car_ammo = { "car_ammo" }, trunk = { "car_trunk" } },
     inserter = {},
     splitter = {},
+    ["lane-splitter"] = {},
   })[e.type]
   -- An ammo turret's ammo is the inventory number of its fuel, so it has no fuel or burnt slots of its own.
   local turret = e.type == "ammo-turret"
@@ -2436,7 +2437,7 @@ local function machine_state(surface, x, y)
   local settings
   if e.type == "inserter" then
     settings = inserter_settings(e)
-  elseif e.type == "splitter" then
+  elseif e.type == "splitter" or e.type == "lane-splitter" then
     settings = splitter_settings(e)
   end
   return slots, (okr and recipe) and recipe.name or "", settings

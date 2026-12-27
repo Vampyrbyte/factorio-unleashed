@@ -882,9 +882,11 @@ impl App {
     fn picker_geometry(&self) -> Option<([f64; 4], f64)> {
         let slot = self.picker_slot()?;
         let renderer = self.renderer.as_ref()?;
-        let scale = self.window.as_ref()?.scale_factor();
+        let window = self.window.as_ref()?;
+        let scale = window.scale_factor();
+        let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows).bar()[3];
         let rows = crafting::tab_rows(self.picker_items.pages().len());
-        Some((picker::window(slot, renderer.size(), scale, rows), scale))
+        Some(picker::window(slot, renderer.size(), scale, bar, rows))
     }
 
     /// The picker's hit at the cursor, while it is open. None outside its window (or with the cursor off the window).
@@ -932,19 +934,21 @@ impl App {
                 true
             }
             Input::Mouse(button) => {
-                let button = match button {
-                    MouseButton::Left => quickbar::Button::Left,
-                    MouseButton::Right => quickbar::Button::Right,
-                    MouseButton::Middle => quickbar::Button::Middle,
-                    _ => quickbar::Button::Other,
-                };
-                let with = self.window_modifiers().unwrap_or(inventory::Modifiers::None);
-                let plain = button == quickbar::Button::Left && with == inventory::Modifiers::None;
+                let button = quickbar_button(button);
                 match point {
+                    // Outside it, it closes, with any modifiers.
                     None => self.picker = None,
-                    Some(chooser::Hit::Close) if plain => self.picker = None,
-                    Some(chooser::Hit::Crafting(hit)) => self.picker_click(button, with, hit),
-                    Some(_) => {}
+                    // Inside, a press with Alt, or with Shift and Ctrl, is taken and does nothing.
+                    Some(hit) => {
+                        if let Some(with) = self.window_modifiers() {
+                            let plain = button == quickbar::Button::Left && with == inventory::Modifiers::None;
+                            match hit {
+                                chooser::Hit::Close if plain => self.picker = None,
+                                chooser::Hit::Crafting(hit) => self.picker_click(button, with, hit),
+                                _ => {}
+                            }
+                        }
+                    }
                 }
                 true
             }
@@ -971,9 +975,9 @@ impl App {
 
     /// The info box of the item picker under the mouse: an item's cell (its name) or a group's tab, placed as the
     /// chooser's are. Nothing else has one while the picker is open.
-    fn picker_target(&self, mouse: (f64, f64), scale: f64) -> Option<tooltip::Target> {
+    fn picker_target(&self, mouse: (f64, f64)) -> Option<tooltip::Target> {
         let open = self.picker.as_ref()?;
-        let (rect, _) = self.picker_geometry()?;
+        let (rect, scale) = self.picker_geometry()?;
         let pages = self.picker_items.pages();
         let grid = chooser::grid(rect, scale, pages, &open.panel);
         match self.picker_point()? {
@@ -1674,6 +1678,12 @@ impl App {
                     (Some(open), Some(slot)) => Some(picker::View {
                         size: renderer.size(),
                         scale: window.scale_factor(),
+                        bar_height: quickbar::Layout::new(
+                            renderer.size(),
+                            window.scale_factor(),
+                            self.opts.quickbar_rows,
+                        )
+                        .bar()[3],
                         slot,
                         items: &self.picker_items,
                         panel: &open.panel,
@@ -1921,6 +1931,16 @@ enum GateHit {
     Queue(usize),
 }
 
+/// The interface's button for a mouse button: the left, right and middle ones, and any other as `Other`.
+fn quickbar_button(button: MouseButton) -> quickbar::Button {
+    match button {
+        MouseButton::Left => quickbar::Button::Left,
+        MouseButton::Right => quickbar::Button::Right,
+        MouseButton::Middle => quickbar::Button::Middle,
+        _ => quickbar::Button::Other,
+    }
+}
+
 /// The open screen, when the chest window is shown: the screen of the unit the window opened for, with a chest, while
 /// `shown` (the character's window is shut and can be seen).
 fn shown_chest<'a>(game: &'a Game, session: &chest::Session, shown: bool) -> Option<&'a unleashed_protocol::GuiState> {
@@ -2147,7 +2167,7 @@ impl App {
         let mouse = (self.cursor.x, self.cursor.y);
         // While the item picker is open, only its items and groups have boxes.
         if self.picker.is_some() {
-            return self.picker_target(mouse, scale);
+            return self.picker_target(mouse);
         }
         // The recipe chooser's cells and tabs have the crafting panel's boxes (see `chooser_point`).
         if let Some((rect, _)) = self.chooser_geometry() {
@@ -2383,18 +2403,13 @@ impl App {
         }
     }
 
-    /// A setting's press (see `settings::press`): sends its command, starts a slide, or does nothing (the picker is
-    /// S2's). Alt, or Shift with Ctrl, makes no click.
+    /// A setting's press (see `settings::press`): sends its command, starts a slide, or opens the picker. Alt, or Shift
+    /// with Ctrl, makes no click.
     fn setting_click(&mut self, part: settings::Part, button: MouseButton) {
         let Some(with) = self.window_modifiers() else { return };
         let (Some(settings), Some(screen)) = (self.chest_settings(), self.chest_screen()) else { return };
         let unit = screen.unit;
-        let button = match button {
-            MouseButton::Left => quickbar::Button::Left,
-            MouseButton::Right => quickbar::Button::Right,
-            MouseButton::Middle => quickbar::Button::Middle,
-            _ => quickbar::Button::Other,
-        };
+        let button = quickbar_button(button);
         let held = self.game.as_ref().and_then(|game| game.hand.item.clone());
         match settings::press(&settings, unit, part, button, with, held.as_deref()) {
             settings::Action::Nothing => {}
@@ -2403,13 +2418,7 @@ impl App {
             settings::Action::Slide => {
                 if let Some((unit, size)) = self.slider_size() {
                     self.sliding = Some(size);
-                    self.send_setting(Command::SetInserter {
-                        unit,
-                        filters: None,
-                        blacklist: None,
-                        use_filters: None,
-                        size: Some(size),
-                    });
+                    self.send_setting(settings::size_command(unit, size));
                 }
             }
         }
@@ -2418,20 +2427,13 @@ impl App {
     /// While the left button is held on an inserter's slider, sends the size under the pointer whenever it changes. Ends
     /// when there is no slider that is on (the window is shut, or its override is off).
     fn slide_frame(&mut self) {
-        let Some(last) = self.sliding else { return };
-        match self.slider_size() {
-            Some((unit, size)) if size != last => {
-                self.sliding = Some(size);
-                self.send_setting(Command::SetInserter {
-                    unit,
-                    filters: None,
-                    blacklist: None,
-                    use_filters: None,
-                    size: Some(size),
-                });
-            }
-            Some(_) => {}
-            None => self.sliding = None,
+        if self.sliding.is_none() {
+            return;
+        }
+        let (sliding, command) = settings::slide_step(self.sliding, self.slider_size());
+        self.sliding = sliding;
+        if let Some(command) = command {
+            self.send_setting(command);
         }
     }
 
@@ -2505,13 +2507,9 @@ impl App {
                 }
             }
             Input::Mouse(button) => {
-                let button = match button {
-                    MouseButton::Left => quickbar::Button::Left,
-                    MouseButton::Right => quickbar::Button::Right,
-                    MouseButton::Middle => quickbar::Button::Middle,
-                    _ => quickbar::Button::Other,
-                };
-                let with = self.window_modifiers().unwrap_or(inventory::Modifiers::None);
+                let button = quickbar_button(button);
+                // A press inside the chooser with Alt, or with Shift and Ctrl, is taken and does nothing.
+                let Some(with) = self.window_modifiers() else { return true };
                 match point {
                     Some(chooser::Hit::Close) if button == quickbar::Button::Left => self.close_chest(),
                     Some(chooser::Hit::Crafting(hit)) => {
@@ -2537,6 +2535,8 @@ impl App {
     fn chest_input(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
         if !pressed && matches!(input, Input::Mouse(_)) {
             if input == Input::Mouse(MouseButton::Left) {
+                // The last place of a slide is sent before the slide ends.
+                self.slide_frame();
                 self.sliding = None;
             }
             return self.chest_held.release(&input);
@@ -2827,12 +2827,7 @@ impl App {
     /// click table says (`crafting::click`), unless nothing can be made of it: `Craft` is sent, and the hand and the
     /// slots stay as they are until the bridge's answers.
     fn crafting_press(&mut self, button: MouseButton, hit: crafting::Hit) {
-        let button = match button {
-            MouseButton::Left => quickbar::Button::Left,
-            MouseButton::Right => quickbar::Button::Right,
-            MouseButton::Middle => quickbar::Button::Middle,
-            _ => quickbar::Button::Other,
-        };
+        let button = quickbar_button(button);
         let Some(with) = self.window_modifiers() else { return };
         let Some(game) = self.game.as_ref() else { return };
         let pages = self.inventory.crafting_pages();
@@ -2869,12 +2864,7 @@ impl App {
     /// Ctrl held. A click that sends a command leaves the hand as it is until the bridge's `slots` come (or for a
     /// second, then not at all); a click that sends nothing changes the hand at once, and ends such a wait.
     fn window_slot(&mut self, button: MouseButton, at: (Role, u32)) {
-        let button = match button {
-            MouseButton::Left => quickbar::Button::Left,
-            MouseButton::Right => quickbar::Button::Right,
-            MouseButton::Middle => quickbar::Button::Middle,
-            _ => quickbar::Button::Other,
-        };
+        let button = quickbar_button(button);
         let Some(with) = self.window_modifiers() else { return };
         // The open chest's screen, while its window is shown: its slots, its unit and its limit.
         let chest = self.chest_screen();

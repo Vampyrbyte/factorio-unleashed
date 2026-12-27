@@ -121,14 +121,18 @@ impl Open {
     }
 }
 
-/// The picker's window over `slot` (its rectangle in window pixels), inside a window of `size` pixels at window scale
-/// `scale`, with `tab_rows` tab rows. It is the chooser's size, placed with its top left at the slot's and moved up by
-/// its height and in from the right edge, so that it stays on the window; at least 0 on each side.
-pub fn window(slot: [f64; 4], size: (u32, u32), scale: f64, tab_rows: usize) -> [f64; 4] {
-    let (w, h) = (chooser::WIDTH * scale, chooser::HEIGHT * scale + chooser::extra(tab_rows, scale));
+/// The picker's window over `slot` (its rectangle in window pixels), inside a window of `size` pixels with a quickbar
+/// `bar_height` high at the bottom, at window scale `scale`, with `tab_rows` tab rows. Returns the window's rectangle and
+/// the scale it is drawn at: the window's scale, or less when the chooser's size doesn't fit (its width in the window, its
+/// height above the bar). It is placed with its top left at the slot's and moved up by its height and in from the right
+/// edge, so that it stays on the window; at least 0 on each side.
+pub fn window(slot: [f64; 4], size: (u32, u32), scale: f64, bar_height: f64, tab_rows: usize) -> ([f64; 4], f64) {
+    let height = chooser::HEIGHT + chooser::extra(tab_rows, 1.0);
+    let fit = scale.min(f64::from(size.0) / chooser::WIDTH).min((f64::from(size.1) - bar_height) / height);
+    let (w, h) = (chooser::WIDTH * fit, height * fit);
     let x = slot[0].min(f64::from(size.0) - w).max(0.0);
     let y = (slot[1] - h).max(0.0);
-    [x, y, w, h]
+    ([x, y, w, h], fit)
 }
 
 /// What the picker shows at one frame: the window's size and scale, the slot it is over (window pixels), the items, the
@@ -136,6 +140,8 @@ pub fn window(slot: [f64; 4], size: (u32, u32), scale: f64, tab_rows: usize) -> 
 pub struct View<'a> {
     pub size: (u32, u32),
     pub scale: f64,
+    /// The quickbar's height at the bottom of the window (px): the picker stays above it.
+    pub bar_height: f64,
     /// The slot it was opened for, in window pixels.
     pub slot: [f64; 4],
     pub items: &'a Items,
@@ -152,6 +158,7 @@ pub struct View<'a> {
 struct Key {
     size: (u32, u32),
     scale: f64,
+    bar_height: f64,
     slot: [f64; 4],
     hit: Option<chooser::Hit>,
     panel: Panel,
@@ -178,13 +185,14 @@ impl Window {
             return changed;
         };
         let rows = crafting::tab_rows(view.items.pages().len());
-        let rect = window(view.slot, view.size, view.scale, rows);
-        let grid = chooser::grid(rect, view.scale, view.items.pages(), view.panel);
+        let (rect, scale) = window(view.slot, view.size, view.scale, view.bar_height, rows);
+        let grid = chooser::grid(rect, scale, view.items.pages(), view.panel);
         let key = Key {
             size: view.size,
             scale: view.scale,
+            bar_height: view.bar_height,
             slot: view.slot,
-            hit: view.cursor.and_then(|p| chooser::hit(p, rect, view.scale, &grid)),
+            hit: view.cursor.and_then(|p| chooser::hit(p, rect, scale, &grid)),
             panel: view.panel.clone(),
             count: view.items.list().len(),
             chosen: view.chosen.map(String::from),
@@ -217,9 +225,8 @@ fn draw(
     grid: &crafting::Grid,
     out: &mut Vec<UiQuad>,
 ) {
-    let s = view.scale;
     let rows = crafting::tab_rows(view.items.pages().len());
-    let rect = window(view.slot, view.size, s, rows);
+    let (rect, s) = window(view.slot, view.size, view.scale, view.bar_height, rows);
     inventory::frame(ui, out, gui, rect, &[chooser::panel(rect, s, rows)], s);
     if let Some(font) = gui.fonts.get("heading-1") {
         let at = [rect[0] + chooser::INSET * s, rect[1] + chooser::TITLE_MIDDLE * s];
@@ -334,14 +341,26 @@ mod tests {
 
     #[test]
     fn the_window_is_the_chooser_s_size_above_the_slot_and_on_the_window() {
-        assert_eq!(window([1088.0, 566.0, 40.0, 40.0], (1856, 1016), 1.0, 1), [1088.0, 18.0, 448.0, 548.0]);
-        assert_eq!(window([1146.0, 528.0, 40.0, 40.0], (1856, 1016), 1.0, 1)[1], 0.0, "no higher than the top");
-        assert_eq!(
-            window([1700.0, 566.0, 40.0, 40.0], (1856, 1016), 1.0, 1)[0],
-            1408.0,
-            "no further right than the edge"
-        );
-        assert_eq!(window([1088.0, 566.0, 40.0, 40.0], (1856, 1016), 1.0, 2)[3], 620.0, "each tab row adds 72");
+        let at = |slot: [f64; 4], rows| window(slot, (1856, 1016), 1.0, 96.0, rows);
+        assert_eq!(at([1088.0, 566.0, 40.0, 40.0], 1), ([1088.0, 18.0, 448.0, 548.0], 1.0));
+        assert_eq!(at([1146.0, 528.0, 40.0, 40.0], 1).0[1], 0.0, "no higher than the top");
+        assert_eq!(at([1700.0, 566.0, 40.0, 40.0], 1).0[0], 1408.0, "no further right than the edge");
+        assert_eq!(at([1088.0, 566.0, 40.0, 40.0], 2).0[3], 620.0, "each tab row adds 72");
+    }
+
+    #[test]
+    fn the_window_shrinks_to_fit_above_the_quickbar_and_within_the_width() {
+        // 800 by 600 with a bar of 96: the height is the limit (504 of the 548), and the window is at the top.
+        let (rect, scale) = window([100.0, 300.0, 40.0, 40.0], (800, 600), 1.0, 96.0, 1);
+        assert!((scale - 504.0 / 548.0).abs() < 1e-9);
+        assert_eq!(rect[1], 0.0, "from the top");
+        assert!((rect[1] + rect[3] - 504.0).abs() < 1e-9, "its bottom is the quickbar's top");
+        assert!((rect[2] - 448.0 * scale).abs() < 1e-9, "and as wide as its scale");
+        // A narrow window: the width is the limit.
+        let (_, narrow) = window([10.0, 500.0, 40.0, 40.0], (400, 1016), 1.0, 96.0, 1);
+        assert!((narrow - 400.0 / 448.0).abs() < 1e-9);
+        // The window's own scale is the most it is drawn at.
+        assert_eq!(window([1088.0, 566.0, 40.0, 40.0], (1856, 1016), 0.5, 96.0, 1).1, 0.5);
     }
 
     #[test]
