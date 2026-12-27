@@ -14,7 +14,7 @@ All places and clicks were measured in the game (hidden game, 1856x1016, interfa
 | the fluid's name, or "No fluid" (`gui-fluidbox` / `no-fluid`), plain label font | from x 52, middle T+10 |
 | the percent, `49%`, same font | right edge at 412, middle T+10 |
 | bar, `progressbar`'s background, its filled part in the fluid's `base_color` | `[52, T+24, 360, 8]` |
-| "Temperature:" (`gui-fluidbox` has none; use `gui-infinity-pipe` / `temperature` plus ":"), `default-semibold` | from x 12, middle T+54 |
+| "Temperature:" (`gui-infinity-pipe` / `temperature` plus ":"), `default-semibold` | from x 12, middle T+54 |
 | its value, plain | 8 after the label's end |
 | "Storage tank contents:" (`gui-fluidbox` / `this-contents` with the entity's name for `__1__`, plus ":"), semibold | from x 12, middle T+90 |
 | its value `12346 of 25000`, plain | 8 after the label |
@@ -30,9 +30,9 @@ All places and clicks were measured in the game (hidden game, 1856x1016, interfa
 
 **Texts.** The game cuts its fixed-point amounts down a little, so a value that isn't a sum of powers of two reads just below itself: 12000 of 25000 is 47 %, 33.3 is "33.2" on a slot, 25000 of 25000 is 100 %, 50 of 100 is 50 %. With `cut(x) = floor(x * 65536) / 65536`:
 - *Percent:* `floor(cut(amount / capacity) * 100)`; 0 with no capacity. The bar is filled by `amount / capacity`.
-- *Contents:* `A of C`. "of" is the word the game uses in `gui-fluidbox`'s neighbours if the locale has one, else the literal "of". A is `cut(amount)` rounded: two decimals below 10 ("0.49", "0.00"), one below 100 ("50.0", "87.7", "69.1"), none from 100 ("100", "123", "12346"). C is a whole number.
+- *Contents:* `A of C`. The text is `description` / `of` (`__1__ of __2__`). A is `cut(amount)` rounded: two decimals below 10 ("0.49", "0.00"), one below 100 ("50.0", "87.7", "69.1"), none from 100 ("100", "123", "12346"). C is a whole number.
 - *Slot amounts:* `cut(amount)` cut off: below 100 one decimal with ".0" dropped ("33.2", "0.5", "50", "77"), from 100 `ui::short_count` of the whole part.
-- *Temperature:* in tenths of a degree with ".0" dropped: "15 °C", "165.4 °C"; "N/A" with no fluid (use the game's word if the locale has one).
+- *Temperature:* in tenths of a degree with ".0" dropped: "15 °C", "165.4 °C"; "N/A" with no fluid (`gui` / `not-available`).
 
 **An empty pipeline with a filter** (a pipe on a boiler's water side) shows the filter's fluid, its icon and name, 0 % and N/A.
 
