@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
     CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, FloorItem,
-    GroundItem, GuiState, Guns, NamedProtos, PickedUp, QueueEntry, Recipe, ServerMsg, Sky, States,
+    Grid, GroundItem, GuiState, Guns, NamedProtos, PickedUp, QueueEntry, Recipe, ServerMsg, Sky, States,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -296,6 +296,9 @@ pub struct World {
     pub player_state: PlayerState,
     /// The character tab, once the bridge sent it.
     pub char_info: Option<CharInfo>,
+    /// The grid of the vehicle the character has open or sits in (`eq` with kind "veh"); None without a grid. The
+    /// character's own armour grid is not kept here.
+    pub vehicle_grid: Option<Grid>,
     /// Ticks between mover updates (`mv`'s `p`), from the latest complete round. 2 until one comes.
     pub mover_period: u32,
     /// The tick of the latest complete `mv` round (the tick its last part was sent at).
@@ -390,6 +393,7 @@ impl Default for World {
             wind: None,
             player_state: PlayerState::default(),
             char_info: None,
+            vehicle_grid: None,
             mover_period: 2,
             movers_tick: 0,
             ground_items: Vec::new(),
@@ -546,6 +550,11 @@ impl World {
                 self.player_state = PlayerState::default();
             }
             ServerMsg::CharInfo(c) => self.char_info = Some(*c),
+            ServerMsg::Equipment(g) => {
+                if g.vehicle {
+                    self.vehicle_grid = (g.w > 0).then(|| g.clone());
+                }
+            }
             ServerMsg::Movers { part, parts, period, movers } => {
                 if *part == 1 {
                     self.mv_round.clear();
@@ -1815,6 +1824,17 @@ mod tests {
         // One sent after it brings the character back.
         apply_line(&mut w, r#"{"t":"me","k":25,"u":5,"x":256,"y":0}"#);
         assert_eq!((w.player, w.dead), (Some((5, [1.0, 0.0])), None));
+    }
+
+    #[test]
+    fn the_vehicle_grid_is_kept_and_the_characters_is_not() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"eq","kind":"char","u":3,"w":10,"h":10,"l":{}}"#);
+        assert_eq!(w.vehicle_grid, None, "the character's armour grid is not the vehicle's");
+        apply_line(&mut w, r#"{"t":"eq","kind":"veh","u":7,"w":6,"h":8,"l":{}}"#);
+        assert_eq!(w.vehicle_grid.as_ref().map(|g| (g.unit, g.w, g.h)), Some((7, 6, 8)));
+        apply_line(&mut w, r#"{"t":"eq","kind":"veh","u":0,"w":0,"h":0,"l":{}}"#);
+        assert_eq!(w.vehicle_grid, None, "a vehicle with no grid, or none open, has none");
     }
 
     #[test]

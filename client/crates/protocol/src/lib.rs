@@ -325,6 +325,61 @@ pub enum Command {
         unit: u64,
         what: Flush,
     },
+    /// Put equipment from the vehicle's inventory into its grid (`eq_put`): from slot `slot` (0: none known, the
+    /// bridge finds `item`), at `at` (the first place it fits when none), `how` much.
+    EquipPut {
+        unit: u64,
+        slot: u32,
+        item: String,
+        at: Option<(u32, u32)>,
+        how: Amount,
+    },
+    /// Take equipment out of the vehicle's grid (`eq_take`): the piece over cell `at`, `how` much, into inventory slot
+    /// `to` when it is empty (else wherever it fits).
+    EquipTake {
+        unit: u64,
+        at: (u32, u32),
+        to: Option<u32>,
+        how: Amount,
+    },
+    /// Turn the vehicle's logistics while moving on or off (`eq_toggle`, "logistics").
+    EquipToggle {
+        unit: u64,
+        on: bool,
+    },
+}
+
+/// How much an equipment command moves. A put takes one piece, the slot's stack, half of it, all of its item in the
+/// inventory or half of those; a take takes one piece, every piece of its name, or half of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Amount {
+    One,
+    Stack,
+    HalfStack,
+    All,
+    Half,
+}
+
+impl Amount {
+    /// The bridge's `m` for a put: 1 one, 2 the stack, 3 half of it, 4 all of the item, 5 half of those.
+    pub fn put_code(self) -> u32 {
+        match self {
+            Amount::One => 1,
+            Amount::Stack => 2,
+            Amount::HalfStack => 3,
+            Amount::All => 4,
+            Amount::Half => 5,
+        }
+    }
+
+    /// The bridge's `m` for a take: 1 one, 2 every piece of its name, 3 half of them. The stack amounts are no take.
+    pub fn take_code(self) -> u32 {
+        match self {
+            Amount::All => 2,
+            Amount::Half => 3,
+            _ => 1,
+        }
+    }
 }
 
 /// What a flush button empties: the entity's own fluid, its pipeline, or the whole fluid system (of one fluid when
@@ -633,7 +688,10 @@ impl Session {
             | Command::SetSplitter { .. }
             | Command::SetTargets { .. }
             | Command::SetPump { .. }
-            | Command::Flush { .. }) => command_json(&c),
+            | Command::Flush { .. }
+            | Command::EquipPut { .. }
+            | Command::EquipTake { .. }
+            | Command::EquipToggle { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -950,6 +1008,24 @@ fn command_json(c: &Command) -> Vec<Value> {
                 m["f"] = json!(fluid);
             }
             m
+        }
+        Command::EquipPut { unit, slot, item, at, how } => {
+            let mut m = json!({"t": "eq_put", "kind": "veh", "u": unit, "fi": slot, "i": item, "m": how.put_code()});
+            if let Some((x, y)) = at {
+                m["x"] = json!(x);
+                m["y"] = json!(y);
+            }
+            m
+        }
+        Command::EquipTake { unit, at, to, how } => {
+            let mut m = json!({"t": "eq_take", "kind": "veh", "u": unit, "x": at.0, "y": at.1, "m": how.take_code()});
+            if let Some(to) = to {
+                m["ti"] = json!(to);
+            }
+            m
+        }
+        Command::EquipToggle { unit, on } => {
+            json!({"t": "eq_toggle", "kind": "veh", "u": unit, "what": "logistics", "on": u8::from(*on)})
         }
         Command::SetTargets { unit, list, ignore } => {
             let mut m = json!({"t": "set_targets", "u": unit});
@@ -1455,6 +1531,44 @@ mod tests {
         assert_eq!(command_json(&all), [json!({"t": "flush", "u": 2, "pipe": 2})]);
         let row = Command::Flush { unit: 2, what: Flush::System(Some("water".into())) };
         assert_eq!(command_json(&row), [json!({"t": "flush", "u": 2, "pipe": 2, "f": "water"})]);
+    }
+
+    #[test]
+    fn equipment_commands_send_the_slot_the_place_and_the_amount() {
+        let put = Command::EquipPut {
+            unit: 9,
+            slot: 14,
+            item: "battery-equipment".into(),
+            at: Some((2, 3)),
+            how: Amount::Half,
+        };
+        assert_eq!(
+            command_json(&put),
+            [json!({"t": "eq_put", "kind": "veh", "u": 9, "fi": 14, "i": "battery-equipment", "m": 5, "x": 2, "y": 3})]
+        );
+        let stack =
+            Command::EquipPut { unit: 9, slot: 0, item: "battery-equipment".into(), at: None, how: Amount::Stack };
+        assert_eq!(
+            command_json(&stack),
+            [json!({"t": "eq_put", "kind": "veh", "u": 9, "fi": 0, "i": "battery-equipment", "m": 2})],
+            "no place: the first that fits; no slot known: the bridge finds the item"
+        );
+        let take = Command::EquipTake { unit: 9, at: (4, 5), to: Some(20), how: Amount::One };
+        assert_eq!(
+            command_json(&take),
+            [json!({"t": "eq_take", "kind": "veh", "u": 9, "x": 4, "y": 5, "m": 1, "ti": 20})]
+        );
+        let all = Command::EquipTake { unit: 9, at: (4, 5), to: None, how: Amount::All };
+        assert_eq!(command_json(&all), [json!({"t": "eq_take", "kind": "veh", "u": 9, "x": 4, "y": 5, "m": 2})]);
+        let logistics = Command::EquipToggle { unit: 9, on: false };
+        assert_eq!(
+            command_json(&logistics),
+            [json!({"t": "eq_toggle", "kind": "veh", "u": 9, "what": "logistics", "on": 0})]
+        );
+        assert_eq!(
+            [Amount::One, Amount::Stack, Amount::HalfStack, Amount::All, Amount::Half].map(Amount::put_code),
+            [1, 2, 3, 4, 5]
+        );
     }
 
     #[test]

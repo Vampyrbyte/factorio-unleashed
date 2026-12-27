@@ -207,6 +207,13 @@ pub struct GuiDb {
     pub fluid_icons: HashMap<String, Vec<Layer>>,
     /// Each fluid's `base_color` (RGB, 0-1), by fluid name: a storage tank's or pipe's bar is drawn in it.
     pub fluid_colours: HashMap<String, [f32; 3]>,
+    /// Each equipment prototype's look, by name (see [`EquipmentLook`]): the types ending in `-equipment` whose shape
+    /// is a full rectangle.
+    pub equipment: HashMap<String, EquipmentLook>,
+    /// Each item that places a piece of equipment, by item name: the equipment's name.
+    pub equips: HashMap<String, String>,
+    /// The equipment colours from `utility-constants` (see [`EquipmentStyle`]).
+    pub equipment_style: EquipmentStyle,
     /// Each resource's icon, drawn as an item's icon is, by resource name.
     pub resource_icons: HashMap<String, Vec<Layer>>,
     /// The empty fuel slot's picture: `burner-usage` `fuel`'s `empty_slot_sprite`.
@@ -219,6 +226,70 @@ pub struct GuiDb {
     pub switch: Option<SwitchStyle>,
     /// The `notched_slider` style, when it can be read.
     pub slider: Option<SliderStyle>,
+}
+
+/// An equipment prototype's look in a grid: its type, its size in cells, its sprite (with its scale) and its two
+/// background colours (premultiplied RGBA): the normal one, and the one it is drawn over when held over a grid. A
+/// colour is None when neither the prototype nor `utility-constants` gives one. `item` is what taking the piece out
+/// gives: its `take_result`, else the first item by name that places it (None when no item does).
+#[derive(Debug, Clone)]
+pub struct EquipmentLook {
+    pub kind: String,
+    pub w: u32,
+    pub h: u32,
+    pub sprite: Option<Layer>,
+    pub background: Option<[f32; 4]>,
+    pub grabbed: Option<[f32; 4]>,
+    pub item: Option<String>,
+}
+
+/// The equipment colours from `utility-constants`: the backgrounds a prototype without its own takes, and the tints
+/// a switched-off roboport or exoskeleton is drawn with. Each is None when the dump gives none.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EquipmentStyle {
+    pub background: Option<[f32; 4]>,
+    pub grabbed: Option<[f32; 4]>,
+    /// Tints a switched-off piece's sprite (RGBA).
+    pub disabled_tint: Option<[f32; 4]>,
+    /// Tints a switched-off piece's background (RGB).
+    pub disabled_background_tint: Option<[f32; 3]>,
+}
+
+/// A prototype name the dump gives either as a string or as an object with a `name`.
+fn proto_name(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Object(o) => o.get("name")?.as_str().map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// An equipment prototype's look (see [`EquipmentLook`]). None without a shape, or with one that is not a full
+/// rectangle (`type` other than `full`).
+fn equipment_look(
+    kind: &str,
+    name: &str,
+    proto: &Value,
+    equips: &HashMap<String, String>,
+    style: &EquipmentStyle,
+) -> Option<EquipmentLook> {
+    let shape = proto.get("shape")?;
+    if shape.get("type").and_then(Value::as_str).is_some_and(|t| t != "full") {
+        return None;
+    }
+    let cells = |k: &str| shape.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    let item = proto.get("take_result").and_then(proto_name).or_else(|| {
+        equips.iter().filter(|(_, equipment)| equipment.as_str() == name).map(|(item, _)| item.clone()).min()
+    });
+    Some(EquipmentLook {
+        kind: kind.to_string(),
+        w: cells("width")?,
+        h: cells("height")?,
+        sprite: proto.get("sprite").and_then(sprite_layer),
+        background: proto.get("background_color").and_then(colour).or(style.background),
+        grabbed: proto.get("grabbed_background_color").and_then(colour).or(style.grabbed),
+        item,
+    })
 }
 
 /// What a heat bar runs from and to, in degrees.
@@ -988,6 +1059,31 @@ impl GuiDb {
                 db.resource_icons.insert(name.clone(), layers);
             }
         }
+        for protos in dump.as_object().into_iter().flat_map(|types| types.values()) {
+            for (name, proto) in protos.as_object().into_iter().flatten() {
+                if let Some(equipment) = proto.get("place_as_equipment_result").and_then(proto_name) {
+                    db.equips.insert(name.clone(), equipment);
+                }
+            }
+        }
+        let constants = dump.get("utility-constants").and_then(|u| u.get("default"));
+        let constant = |k: &str| constants.and_then(|c| c.get(k)).and_then(colour);
+        db.equipment_style = EquipmentStyle {
+            background: constant("equipment_default_background_color"),
+            grabbed: constant("equipment_default_grabbed_background_color"),
+            disabled_tint: constant("equipment_disabled_tint"),
+            disabled_background_tint: constant("equipment_disabled_background_tint").map(|c| [c[0], c[1], c[2]]),
+        };
+        for (kind, protos) in dump.as_object().into_iter().flatten() {
+            if !kind.ends_with("-equipment") {
+                continue;
+            }
+            for (name, proto) in protos.as_object().into_iter().flatten() {
+                if let Some(look) = equipment_look(kind, name, proto, &db.equips, &db.equipment_style) {
+                    db.equipment.insert(name.clone(), look);
+                }
+            }
+        }
         for (name, proto) in dump.get("technology").and_then(Value::as_object).into_iter().flatten() {
             let icon = icon_layers(proto).unwrap_or_default();
             db.technologies.insert(name.clone(), Technology { icon, packs: technology_packs(proto) });
@@ -1441,6 +1537,77 @@ mod tests {
             (water.group.as_str(), water.subgroup.as_str(), water.order.as_str()),
             ("fluids", "fluid", "a[water]")
         );
+    }
+
+    #[test]
+    fn equipment_reads_its_grid_sprite_colours_and_item() {
+        let dump = json!({
+            "utility-constants": {"default": {
+                "equipment_default_background_color": [0.1, 0.2, 0.3, 0.4],
+                "equipment_default_grabbed_background_color": [0.5, 0.6, 0.7, 0.8],
+                "equipment_disabled_tint": [0.3, 0.3, 0.3, 1.0],
+                "equipment_disabled_background_tint": {"r": 0.5, "g": 0.5, "b": 0.5, "a": 1.0}
+            }},
+            "utility-sprites": {"default": {
+                "equipment_slot": {"filename": "__core__/graphics/equipment.png", "width": 40, "height": 40},
+                "equipment_grid": {"filename": "__core__/graphics/equipment.png", "size": 20}
+            }},
+            "battery-equipment": {
+                "battery": {
+                    "shape": {"width": 1, "height": 2},
+                    "sprite": {"filename": "__base__/graphics/equipment/battery.png", "width": 64, "height": 128, "scale": 0.5},
+                    "background_color": {"r": 0.2, "g": 0.3, "b": 0.4, "a": 0.5},
+                    "take_result": "battery-item"
+                },
+                "partial": {"shape": {"width": 2, "height": 2, "type": "partial"}}
+            },
+            "solar-panel-equipment": {
+                "solar": {"shape": {"width": 1, "height": 1}, "sprite": {"filename": "__base__/s.png", "width": 32, "height": 32}}
+            },
+            "item": {
+                "battery-item": {"place_as_equipment_result": "battery", "stack_size": 20},
+                "solar-panel-equipment": {"place_as_equipment_result": {"name": "solar", "type": "equipment"}, "stack_size": 50},
+                "aa-solar-kit": {"place_as_equipment_result": "solar", "stack_size": 50},
+                "iron-plate": {"stack_size": 100}
+            }
+        });
+        let db = GuiDb::from_dump(&dump);
+        assert_eq!(db.equips.get("battery-item").map(String::as_str), Some("battery"));
+        assert_eq!(
+            db.equips.get("solar-panel-equipment").map(String::as_str),
+            Some("solar"),
+            "a name in an object too"
+        );
+        assert!(!db.equips.contains_key("iron-plate"), "an item that places nothing is left out");
+        let battery = &db.equipment["battery"];
+        assert_eq!((battery.kind.as_str(), battery.w, battery.h), ("battery-equipment", 1, 2));
+        assert_eq!(battery.background, Some([0.2, 0.3, 0.4, 0.5]), "its own colour");
+        assert_eq!(battery.grabbed, Some([0.5, 0.6, 0.7, 0.8]), "the default when it has none");
+        assert_eq!(battery.item.as_deref(), Some("battery-item"), "its take_result");
+        assert_eq!(
+            battery.sprite.as_ref().map(|s| (s.scale, s.rect.h)),
+            Some((0.5, 128)),
+            "the sprite keeps its scale"
+        );
+        let solar = &db.equipment["solar"];
+        assert_eq!(solar.background, Some([0.1, 0.2, 0.3, 0.4]), "the default background");
+        assert_eq!(
+            solar.item.as_deref(),
+            Some("aa-solar-kit"),
+            "without a take_result, the first item by name that places it"
+        );
+        assert!(!db.equipment.contains_key("partial"), "a shape that is not a full rectangle is left out");
+        assert_eq!(db.equipment_style.disabled_tint, Some([0.3, 0.3, 0.3, 1.0]));
+        assert_eq!(db.equipment_style.disabled_background_tint, Some([0.5, 0.5, 0.5]));
+        assert!(db.sprites.contains_key("equipment_slot") && db.sprites.contains_key("equipment_grid"));
+    }
+
+    #[test]
+    fn equipment_without_constants_has_no_colours_of_its_own() {
+        let dump = json!({"solar-panel-equipment": {"solar": {"shape": {"width": 1, "height": 1}}}});
+        let db = GuiDb::from_dump(&dump);
+        assert_eq!(db.equipment_style, EquipmentStyle::default());
+        assert_eq!((db.equipment["solar"].background, db.equipment["solar"].item.clone()), (None, None));
     }
 
     #[test]

@@ -298,6 +298,8 @@ pub struct GuiState {
     pub pump_filter: Option<String>,
     /// A storage tank's or pipe's fluid and pipeline (`tk`), for its window.
     pub tank: Option<TankState>,
+    /// Whether a vehicle has an equipment grid (`veh`'s `grid`): its window has the equipment button.
+    pub has_grid: bool,
 }
 
 /// A storage tank's or pipe's fluid (`tk`): the fluid its window shows and the amount in the entity and its pipeline.
@@ -312,6 +314,50 @@ pub struct TankState {
     pub pipeline: u64,
     pub pipeline_capacity: u64,
     pub system: Option<Vec<(String, u64)>>,
+}
+
+/// An equipment grid (`eq`): a vehicle's (`vehicle`, `kind` "veh") or the character's armour's. `w` and `h` are 0
+/// without a grid. Amounts are in whole units (`battery` in joules, `solar` in watts, `movement` in thousandths).
+/// `logistics` is the owner's logistics-while-moving switch (absent when it has none), `roboport_on` the personal
+/// roboports' (absent when the owner can't have them) and `roboport` the owner's robots and charging spots (absent
+/// without a roboport and a logistic cell).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Grid {
+    pub vehicle: bool,
+    pub unit: u64,
+    pub w: u32,
+    pub h: u32,
+    pub list: Vec<Equipped>,
+    pub max_shield: u64,
+    pub battery: u64,
+    pub solar: u64,
+    pub movement: i64,
+    pub movement_on: bool,
+    pub logistics: Option<bool>,
+    pub roboport_on: Option<bool>,
+    pub roboport: Option<Roboport>,
+}
+
+/// One piece of equipment in a grid (`l`): its name, its top left cell and its size in cells. A ghost is planned,
+/// not there yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Equipped {
+    pub name: String,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub ghost: bool,
+}
+
+/// A grid's roboports (`rp`): the robots out and their limit, the charging spots and the construction area's side
+/// in tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Roboport {
+    pub out: u32,
+    pub limit: u32,
+    pub spots: u32,
+    pub side: u32,
 }
 
 /// A machine's recipe as its window shows it (`rd`): the ingredients and products (averaged, as `rdet`'s are) and the
@@ -742,6 +788,8 @@ pub enum ServerMsg {
     },
     /// `cinfo`: the character tab (speed multipliers, reach).
     CharInfo(CharInfo),
+    /// `eq`: an equipment grid, the vehicle's or the character's (see [`Grid`]).
+    Equipment(Grid),
     /// `mv`: one part of a round of movers. `period` is the ticks between rounds (`p`, 2 when
     /// absent or 0).
     Movers {
@@ -949,6 +997,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                 },
             },
             "cinfo" => ServerMsg::CharInfo(serde_json::from_value(v)?),
+            "eq" => ServerMsg::Equipment(grid(&v)),
             "qb" => {
                 let page = v.get("p").and_then(Value::as_u64).map_or(1, |p| p as u32);
                 let listed: Vec<u32> = array(&v, "pg").iter().filter_map(Value::as_u64).map(|p| p as u32).collect();
@@ -1347,6 +1396,45 @@ fn gui(v: &Value) -> GuiState {
         targets: v.get("tgt").and_then(turret_targets),
         pump_filter: text("pf"),
         tank: v.get("tk").and_then(tank_state),
+        has_grid: v.get("veh").and_then(|veh| veh.get("grid")).and_then(Value::as_u64).is_some_and(|g| g != 0),
+    }
+}
+
+/// `eq`: an equipment grid. `l` is the pieces, each `[name, x, y, w, h, quality, energy, max energy, shield, max
+/// shield, ghost]` (`{}` for none); `rp` is `{out, limit, spots, side}`, see [`Roboport`].
+fn grid(v: &Value) -> Grid {
+    let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let on = |k: &str| v.get(k).and_then(Value::as_u64).map(|x| x != 0);
+    let piece = |row: &Value| {
+        let a = row.as_array()?;
+        let int = |i: usize| a.get(i).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+        Some(Equipped {
+            name: a.first()?.as_str()?.to_string(),
+            x: int(1)?,
+            y: int(2)?,
+            w: int(3)?,
+            h: int(4)?,
+            ghost: a.get(10).and_then(Value::as_u64).is_some_and(|g| g != 0),
+        })
+    };
+    let roboport = v.get("rp").and_then(|rp| {
+        let n = |k: &str| rp.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+        Some(Roboport { out: n("out")?, limit: n("limit")?, spots: n("spots")?, side: n("side")? })
+    });
+    Grid {
+        vehicle: v.get("kind").and_then(Value::as_str) == Some("veh"),
+        unit: num("u"),
+        w: num("w") as u32,
+        h: num("h") as u32,
+        list: list(v, "l").unwrap_or(&[]).iter().filter_map(piece).collect(),
+        max_shield: num("msh"),
+        battery: num("mbat"),
+        solar: num("sol"),
+        movement: v.get("mv").and_then(Value::as_i64).unwrap_or(0),
+        movement_on: on("mvon").unwrap_or(true),
+        logistics: on("lm"),
+        roboport_on: on("rb"),
+        roboport,
     }
 }
 
@@ -2212,6 +2300,37 @@ mod tests {
         let chest = r#"{"t":"gui","u":5,"kind":"container","slots":{"chest":[]}}"#;
         let ServerMsg::Gui(gui) = parse_line(chest).unwrap().msg else { panic!("not gui") };
         assert_eq!((gui.inserter, gui.splitter), (None, None));
+    }
+
+    #[test]
+    fn eq_reads_a_grid_with_its_pieces_and_switches() {
+        let line = r#"{"t":"eq","kind":"veh","u":7,"w":6,"h":8,"l":[["roboport-equipment",0,0,2,2,"normal",0,0,0,0,0],["solar-panel-equipment",2,0,1,1,"normal",0,0,0,0,1]],"sol":60000,"msh":50,"mbat":20000000,"mv":300,"mvon":1,"lm":0,"rb":1,"rp":{"out":57,"limit":50,"spots":6,"side":50}}"#;
+        let ServerMsg::Equipment(g) = parse_line(line).unwrap().msg else { panic!("not eq") };
+        assert!(g.vehicle && g.unit == 7 && (g.w, g.h) == (6, 8));
+        assert_eq!(g.list[0], Equipped { name: "roboport-equipment".into(), x: 0, y: 0, w: 2, h: 2, ghost: false });
+        assert!(g.list[1].ghost, "the last number is 1 for a ghost");
+        assert_eq!((g.solar, g.max_shield, g.battery, g.movement), (60000, 50, 20000000, 300));
+        assert!(g.movement_on);
+        assert_eq!((g.logistics, g.roboport_on), (Some(false), Some(true)));
+        assert_eq!(g.roboport, Some(Roboport { out: 57, limit: 50, spots: 6, side: 50 }));
+        let empty = r#"{"t":"eq","kind":"char","u":3,"w":10,"h":10,"l":{}}"#;
+        let ServerMsg::Equipment(g) = parse_line(empty).unwrap().msg else { panic!("not eq") };
+        assert!(
+            !g.vehicle && g.list.is_empty() && g.logistics.is_none() && g.roboport.is_none() && g.roboport_on.is_none()
+        );
+        let none = r#"{"t":"eq","kind":"veh","u":0,"w":0,"h":0,"l":{}}"#;
+        let ServerMsg::Equipment(g) = parse_line(none).unwrap().msg else { panic!("not eq") };
+        assert_eq!((g.w, g.h, g.unit), (0, 0, 0));
+    }
+
+    #[test]
+    fn gui_reads_whether_a_vehicle_has_a_grid() {
+        let with = r#"{"t":"gui","u":4,"kind":"veh","veh":{"grid":1,"lbl":"","at":[0,0]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(with).unwrap().msg else { panic!("not gui") };
+        assert!(gui.has_grid);
+        let without = r#"{"t":"gui","u":4,"kind":"veh","veh":{"grid":0}}"#;
+        let ServerMsg::Gui(gui) = parse_line(without).unwrap().msg else { panic!("not gui") };
+        assert!(!gui.has_grid);
     }
 
     #[test]
