@@ -292,6 +292,8 @@ pub struct GuiState {
     pub inserter: Option<InserterSettings>,
     /// A splitter's settings (`spl`), for its window.
     pub splitter: Option<SplitterSettings>,
+    /// A turret's priority targets and whether it shoots only at those (`tgt`), for its window.
+    pub targets: Option<TurretTargets>,
 }
 
 /// A machine's recipe as its window shows it (`rd`): the ingredients and products (averaged, as `rdet`'s are) and the
@@ -353,6 +355,14 @@ pub struct SplitterSettings {
     pub input: Side,
     pub output: Side,
     pub filter: String,
+}
+
+/// A turret's priority targets (`tgt`): the entity names it shoots first, in order, and whether it shoots only at
+/// those (`ignore`: the unlisted targets are ignored).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurretTargets {
+    pub list: Vec<String>,
+    pub ignore: bool,
 }
 
 /// A moving entity (`mv`): `[unit, proto, x, y, orientation?]`.
@@ -1316,7 +1326,15 @@ fn gui(v: &Value) -> GuiState {
         guns: array(v, "guns").iter().filter_map(|g| g.as_str().map(str::to_owned)).collect(),
         inserter: v.get("ins").and_then(inserter_settings),
         splitter: v.get("spl").and_then(splitter_settings),
+        targets: v.get("tgt").and_then(turret_targets),
     }
+}
+
+/// `tgt`: a turret's priority targets. `l` is the list of entity names (`{}` for none) and `ign` 1 when the unlisted
+/// targets are ignored. A `tgt` without a list is none.
+fn turret_targets(v: &Value) -> Option<TurretTargets> {
+    let list = list(v, "l")?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    Some(TurretTargets { list, ignore: v.get("ign").and_then(Value::as_u64).is_some_and(|i| i != 0) })
 }
 
 /// `ins`: an inserter's settings. The filters are cut or filled with `""` to `n`; `max` missing or 0 is 1; `h` is the
@@ -2151,6 +2169,20 @@ mod tests {
         let chest = r#"{"t":"gui","u":5,"kind":"container","slots":{"chest":[]}}"#;
         let ServerMsg::Gui(gui) = parse_line(chest).unwrap().msg else { panic!("not gui") };
         assert_eq!((gui.inserter, gui.splitter), (None, None));
+    }
+
+    #[test]
+    fn gui_reads_a_turret_s_targets_with_an_empty_list_and_without_any() {
+        let line = r#"{"t":"gui","u":8,"kind":"turret","tgt":{"l":["small-biter","medium-biter"],"ign":1}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        let want = TurretTargets { list: vec!["small-biter".into(), "medium-biter".into()], ignore: true };
+        assert_eq!(gui.targets, Some(want));
+        let empty = r#"{"t":"gui","u":8,"kind":"turret","tgt":{"l":{},"ign":0}}"#;
+        let ServerMsg::Gui(gui) = parse_line(empty).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.targets, Some(TurretTargets { list: Vec::new(), ignore: false }), "{{}} is an empty list");
+        let none = r#"{"t":"gui","u":8,"kind":"turret","slots":{"turret_ammo":[]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(none).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.targets, None, "no tgt: no targets");
     }
 
     #[test]

@@ -186,6 +186,11 @@ pub struct GuiDb {
     pub stack_sizes: HashMap<String, u32>,
     /// The items a player can choose (the picker's), in no set order: see [`item_place`].
     pub items: Vec<ItemPlace>,
+    /// The entities a turret can list as a priority target, in no set order: see [`target_place`]. Ones with no
+    /// readable icon are left out.
+    pub targets: Vec<ItemPlace>,
+    /// Each target's icon (see `targets`), by entity name.
+    pub target_icons: HashMap<String, Vec<Layer>>,
     /// The names of the module items (the prototypes of the `module` type): what a machine's module slot takes.
     pub modules: HashSet<String>,
     /// Each recipe's icon (see [`recipe_icon`]), by recipe name. Recipes with no readable icon are left out.
@@ -751,6 +756,90 @@ fn item_place(name: &str, proto: &Value, dump: &Value) -> Option<ItemPlace> {
     })
 }
 
+/// The entity types that are military targets when their prototype has no `is_military_target` of its own.
+const TARGET_TYPES: [&str; 15] = [
+    "ammo-turret",
+    "electric-turret",
+    "fluid-turret",
+    "artillery-turret",
+    "turret",
+    "unit",
+    "unit-spawner",
+    "character",
+    "car",
+    "spider-vehicle",
+    "combat-robot",
+    "construction-robot",
+    "logistic-robot",
+    "land-mine",
+    "simple-entity-with-force",
+];
+
+/// The train cars, which a turret always lists as targets.
+const CAR_TYPES: [&str; 4] = ["locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon"];
+
+/// Whether an entity of `proto_type` (its prototype `proto`) is a military target: its own `is_military_target` when it
+/// has one, else by its type. Train cars always are.
+fn is_military_target(proto_type: &str, proto: &Value) -> bool {
+    if CAR_TYPES.contains(&proto_type) {
+        return true;
+    }
+    match proto.get("is_military_target").and_then(Value::as_bool) {
+        Some(flag) => flag,
+        None => TARGET_TYPES.contains(&proto_type),
+    }
+}
+
+/// The item that places each entity, by the entity's name: the first item by name whose `place_result` it is.
+fn placing_items(dump: &Value) -> HashMap<String, &Value> {
+    let mut placed: HashMap<String, (&str, &Value)> = HashMap::new();
+    for (item, proto) in
+        dump.as_object().into_iter().flat_map(|types| types.values()).flat_map(|protos| {
+            protos.as_object().into_iter().flatten().filter(|(_, p)| p.get("place_result").is_some())
+        })
+    {
+        let Some(target) = proto.get("place_result").and_then(Value::as_str) else { continue };
+        let earlier = placed.get(target).is_some_and(|(name, _)| *name <= item.as_str());
+        if !earlier {
+            placed.insert(target.to_string(), (item.as_str(), proto));
+        }
+    }
+    placed.into_iter().map(|(entity, (_, proto))| (entity, proto)).collect()
+}
+
+/// A turret target's place in the picker's lists, or None when it is hidden or a parameter. Its subgroup is its own,
+/// else that of the item that places it, else `other`. Its order is its own, else `z-` and the placing item's order,
+/// else empty. Its group and orders come from its subgroup, as an item's do.
+fn target_place(name: &str, proto: &Value, dump: &Value, placed_by: Option<&Value>) -> Option<ItemPlace> {
+    let flag = |key: &str| {
+        proto.get(key).and_then(Value::as_bool) == Some(true)
+            || proto.get("flags").and_then(Value::as_array).is_some_and(|f| f.iter().any(|x| x.as_str() == Some(key)))
+    };
+    if flag("hidden") || flag("parameter") {
+        return None;
+    }
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let subgroup = match proto.get("subgroup").and_then(Value::as_str) {
+        Some(sub) => sub.to_string(),
+        None => placed_by.and_then(|i| i.get("subgroup")).and_then(Value::as_str).unwrap_or("other").to_string(),
+    };
+    let sub = dump.get("item-subgroup")?.get(&subgroup)?;
+    let group = text(sub, "group");
+    let group_proto = dump.get("item-group")?.get(&group)?;
+    let order = match proto.get("order").and_then(Value::as_str) {
+        Some(order) => order.to_string(),
+        None => placed_by.map_or(String::new(), |i| format!("z-{}", text(i, "order"))),
+    };
+    Some(ItemPlace {
+        name: name.to_string(),
+        group_order: text(group_proto, "order"),
+        group,
+        subgroup,
+        subgroup_order: text(sub, "order"),
+        order,
+    })
+}
+
 impl GuiDb {
     /// The interface's styles, fonts and icons from the dump. Styles or icons that can't be read are left out,
     /// and each kind is logged once.
@@ -831,6 +920,20 @@ impl GuiDb {
         }
         if no_icon > 0 {
             log::warn!("gui: {no_icon} items left out: no readable icon");
+        }
+        let placed = placing_items(dump);
+        for protos in dump.as_object().into_iter().flat_map(|types| types.values()) {
+            for (name, proto) in protos.as_object().into_iter().flatten() {
+                let Some(kind) = proto.get("type").and_then(Value::as_str) else { continue };
+                if !is_military_target(kind, proto) {
+                    continue;
+                }
+                let Some(layers) = icon_layers(proto) else { continue };
+                if let Some(place) = target_place(name, proto, dump, placed.get(name).copied()) {
+                    db.targets.push(place);
+                    db.target_icons.insert(name.clone(), layers);
+                }
+            }
         }
         let (mut no_group, mut no_recipe) = (0, 0);
         for (name, proto) in dump.get("item-group").and_then(Value::as_object).into_iter().flatten() {
@@ -1245,6 +1348,53 @@ mod tests {
     }
 
     #[test]
+    fn the_turret_targets_are_listed_with_their_places_and_icons() {
+        let dump = json!({
+            "item-group": {"combat": {"order": "e"}, "logistics": {"order": "a"}, "enemies": {"order": "h"}},
+            "item-subgroup": {
+                "turret": {"group": "combat", "order": "i"},
+                "train-transport": {"group": "logistics", "order": "e"},
+                "enemies": {"group": "enemies", "order": "a"}
+            },
+            "item": {
+                "gun-turret": {"stack_size": 50, "subgroup": "turret", "order": "b", "place_result": "gun-turret",
+                    "icon": "g.png"},
+                "locomotive": {"stack_size": 1, "subgroup": "train-transport", "order": "c",
+                    "place_result": "locomotive", "icon": "l.png"}
+            },
+            "ammo-turret": {
+                "gun-turret": {"type": "ammo-turret", "icon": "g.png"},
+                "flagged": {"type": "ammo-turret", "is_military_target": false, "icon": "f.png"},
+                "hidden-turret": {"type": "ammo-turret", "flags": ["hidden"], "icon": "h.png"},
+                "no-icon": {"type": "ammo-turret"}
+            },
+            "locomotive": {"locomotive": {"type": "locomotive", "icon": "l.png"}},
+            "logistic-robot": {"logistic-robot": {"type": "logistic-robot", "is_military_target": false, "icon": "r.png"}},
+            "wall": {"stone-wall": {"type": "wall", "icon": "w.png"}},
+            "unit": {"big-biter": {"type": "unit", "subgroup": "enemies", "order": "a", "icon": "b.png"}}
+        });
+        let db = GuiDb::from_dump(&dump);
+        let mut names: Vec<&str> = db.targets.iter().map(|p| p.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["big-biter", "gun-turret", "locomotive"], "the flag, the type's default and a car");
+        assert_eq!(db.target_icons.len(), 3, "a target with an icon has one in both");
+        let gun = db.targets.iter().find(|p| p.name == "gun-turret").unwrap();
+        let expected = ItemPlace {
+            name: "gun-turret".into(),
+            group: "combat".into(),
+            group_order: "e".into(),
+            subgroup: "turret".into(),
+            subgroup_order: "i".into(),
+            order: "z-b".into(),
+        };
+        assert_eq!(gun, &expected, "the item's subgroup, and z- and the item's order");
+        let big = db.targets.iter().find(|p| p.name == "big-biter").unwrap();
+        assert_eq!((big.subgroup.as_str(), big.order.as_str()), ("enemies", "a"), "its own subgroup and order");
+        let loco = db.targets.iter().find(|p| p.name == "locomotive").unwrap();
+        assert_eq!((loco.group.as_str(), loco.order.as_str()), ("logistics", "z-c"));
+    }
+
+    #[test]
     fn the_db_reads_styles_fonts_and_icons_and_leaves_out_what_it_cannot() {
         let dump = json!({
             "gui-style": {"default": {
@@ -1549,6 +1699,27 @@ mod tests {
             !db.items.iter().any(|p| p.name == "red-wire" || p.name == "parameter-0"),
             "no hidden item, no parameter"
         );
+        // The turret targets: four groups in their order, the flagged and the hidden ones out, cars and robots in.
+        let mut targets = db.targets.clone();
+        targets.sort_by(|a, b| {
+            (&a.group_order, &a.subgroup_order, &a.order, &a.name).cmp(&(
+                &b.group_order,
+                &b.subgroup_order,
+                &b.order,
+                &b.name,
+            ))
+        });
+        let mut groups: Vec<&str> = targets.iter().map(|p| p.group.as_str()).collect();
+        groups.dedup();
+        assert_eq!(groups, ["logistics", "combat", "enemies", "environment"]);
+        let listed = |name: &str| db.targets.iter().any(|p| p.name == name);
+        for name in ["logistic-robot", "radar", "stone-wall"] {
+            assert!(!listed(name), "{name} is no target");
+        }
+        for name in ["construction-robot", "cargo-wagon", "character"] {
+            assert!(listed(name), "{name} is a target");
+        }
+        assert_eq!(db.target_icons.len(), db.targets.len(), "every target has its icon");
         // An item of another type (a locomotive is item-with-entity-data) has its icon, and so does its recipe.
         assert!(db.icons.contains_key("locomotive"), "an item-with-entity-data's icon");
         assert!(db.recipe_icons.contains_key("locomotive"), "the locomotive's recipe has an icon");

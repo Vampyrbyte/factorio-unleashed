@@ -308,6 +308,13 @@ pub enum Command {
         output: Option<Side>,
         filter: Option<String>,
     },
+    /// Change the open turret's priority targets (`set_targets`): `list` is the whole new list of entity names, and
+    /// `ignore` whether the unlisted targets are ignored. Only the fields given are changed.
+    SetTargets {
+        unit: u64,
+        list: Option<Vec<String>>,
+        ignore: Option<bool>,
+    },
 }
 
 /// An inventory the window shows: a character's main inventory or trash slots, or an open screen's slots.
@@ -604,7 +611,8 @@ impl Session {
             | Command::CancelCraft { .. }
             | Command::SetRecipe { .. }
             | Command::SetInserter { .. }
-            | Command::SetSplitter { .. }) => command_json(&c),
+            | Command::SetSplitter { .. }
+            | Command::SetTargets { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -906,6 +914,16 @@ fn command_json(c: &Command) -> Vec<Value> {
             }
             if let Some(filter) = filter {
                 m["f"] = json!(filter);
+            }
+            m
+        }
+        Command::SetTargets { unit, list, ignore } => {
+            let mut m = json!({"t": "set_targets", "u": unit});
+            if let Some(list) = list {
+                m["l"] = json!(list);
+            }
+            if let Some(ignore) = ignore {
+                m["ign"] = json!(u8::from(*ignore));
             }
             m
         }
@@ -1381,6 +1399,16 @@ mod tests {
             filter: Some(String::new()),
         };
         assert_eq!(command_json(&all), [json!({"t": "set_splitter", "u": 5, "i": "right", "o": "left", "f": ""})]);
+    }
+
+    #[test]
+    fn set_targets_sends_the_list_and_the_ignore_flag_given() {
+        let list = Command::SetTargets { unit: 6, list: Some(vec!["small-biter".into()]), ignore: None };
+        assert_eq!(command_json(&list), [json!({"t": "set_targets", "u": 6, "l": ["small-biter"]})]);
+        let ignore = Command::SetTargets { unit: 6, list: None, ignore: Some(true) };
+        assert_eq!(command_json(&ignore), [json!({"t": "set_targets", "u": 6, "ign": 1})]);
+        let empty = Command::SetTargets { unit: 6, list: Some(Vec::new()), ignore: Some(false) };
+        assert_eq!(command_json(&empty), [json!({"t": "set_targets", "u": 6, "l": [], "ign": 0})]);
     }
 
     #[test]
