@@ -403,9 +403,9 @@ pub fn set_chosen(settings: &Settings, source: Source, unit: u64, n: u32, name: 
     }
 }
 
-/// The command that puts `item` ("" clears) in filter slot `n` (from 1) of the open `unit` (an inserter, splitter or pump). None
-/// when nothing changes hands: the filters are off, or there is no such slot. A filter set while the output priority is
-/// none also sets that priority to left, in the same command.
+/// The command that puts `item` ("" clears) in filter slot `n` (from 1) of the open `unit` (an inserter, splitter or
+/// pump). None when nothing changes hands: the filters are off, or there is no such slot. A filter set while the
+/// output priority is none also sets that priority to left, in the same command.
 pub fn set_filter(settings: &Settings, unit: u64, n: u32, item: &str) -> Option<Command> {
     if !filter_allowed(settings, n) {
         return None;

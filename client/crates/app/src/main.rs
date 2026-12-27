@@ -811,8 +811,9 @@ impl App {
         self.script_at(rect);
     }
 
-    /// Puts the script's mouse over a part of the open settings window (an inserter's, splitter's, turret's or pump's), or over a size's place on its
-    /// slider. Only while such a window is shown and has the part; otherwise it logs an error and the mouse stays.
+    /// Puts the script's mouse over a part of the open settings window (an inserter's, splitter's, turret's or
+    /// pump's), or over a size's place on its slider. Only while such a window is shown and has the part; otherwise
+    /// it logs an error and the mouse stays.
     fn script_setting(&mut self, spot: SettingSpot) {
         let (Some(settings), Some(layout)) = (self.chest_settings(), self.chest_layout()) else {
             log::info!("script: error: no window with settings is open, so {spot} isn't under the mouse");
