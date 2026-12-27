@@ -104,6 +104,8 @@ fn ghost_runtime_tint(own: [f32; 4]) -> [f32; 4] {
 /// an upward offset; tuned against the game's screenshots).
 const ARM_BASE_HEIGHT: f64 = -0.05;
 const ARM_HAND_HEIGHT: f64 = 0.0;
+/// How dark a shadow picture is drawn: `STRENGTH` in the renderer's `shadow.wgsl`.
+const SHADOW_STRENGTH: f32 = 0.46;
 /// How high the hand is lifted half way through a swing, in tiles (the game's held stack rises about
 /// 0.5 to 0.65 tiles there, measured with `held_stack_position`).
 const ARM_HAND_LIFT: f64 = 0.6;
@@ -188,10 +190,11 @@ fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
 }
 
 /// The arm of an inserter's preview: the world's arm for a north-facing inserter whose empty hand rests at its pickup
-/// place. First its shadows, on the ground with a straight arm, then the base piece and the hand piece, with the
+/// place: its shadows, on the ground with a straight arm, and then its base piece and hand piece, with the
 /// world's points and lengths (`arm_points`, `segment`, `hand_piece`). A north arm has no turn, so its pictures are not
-/// turned. The shadows are made ordinary layers, so the preview draws them.
-fn preview_arm(arm: &InserterArm) -> Vec<PictureLayer> {
+/// turned. The shadows (they go under the platform) are made ordinary layers as dark as the world's, so the preview
+/// draws them.
+fn preview_arm(arm: &InserterArm) -> (Vec<PictureLayer>, Vec<PictureLayer>) {
     let base = (0.0, 0.0);
     let hand = (f64::from(arm.pickup[0]), f64::from(arm.pickup[1]));
     let reach = [arm.pickup, arm.drop].iter().map(|p| f64::from(p[0]).hypot(f64::from(p[1]))).fold(0.0, f64::max);
@@ -202,22 +205,23 @@ fn preview_arm(arm: &InserterArm) -> Vec<PictureLayer> {
         layer: Layer { shift: [x as f32, y as f32], kind: LayerKind::Normal, ..l.clone() },
         height,
     };
-    let mut out = Vec::new();
+    let shadow =
+        |l: &Layer| Layer { tint: [l.tint[0], l.tint[1], l.tint[2], l.tint[3] * SHADOW_STRENGTH], ..l.clone() };
+    let mut shadows = Vec::new();
     if let Some(l) = &arm.hand_base_shadow {
         let (mid, len, _) = segment(base, hand);
-        out.push(at(l, mid, Some(len)));
+        shadows.push(at(&shadow(l), mid, Some(len)));
     }
     // The empty hand's shadow keeps its own length: its tip is at the hand and the rest hangs back.
     if let Some(l) = &arm.hand_open_shadow {
         let back = l.size_tiles()[1] as f64 / 2.0 / length;
-        out.push(at(l, (hand.0 - vx * back, hand.1 - vy * back), None));
+        shadows.push(at(&shadow(l), (hand.0 - vx * back, hand.1 - vy * back), None));
     }
     let (mid, len, _) = segment(points.base, points.elbow);
-    out.push(at(&arm.hand_base, mid, Some(len)));
+    let base_piece = at(&arm.hand_base, mid, Some(len));
     let hand_len = arm.hand_open.size_tiles()[1] as f64;
     let (mid, len, _) = hand_piece(points.elbow, points.base, points.hand, hand_len);
-    out.push(at(&arm.hand_open, mid, Some(len)));
-    out
+    (shadows, vec![base_piece, at(&arm.hand_open, mid, Some(len))])
 }
 
 /// The belts of a splitter's preview, first frame, as the world draws a lone splitter facing north: on each of its two
@@ -603,7 +607,7 @@ impl Graphics {
 
     /// An entity's picture layers for a window (its default pose, direction and variation), cached. None when it has no
     /// graphics, or they are not read yet. A car's is its running pose: the default pose leaves out its turret. An
-    /// inserter's picture has its arm (see `preview_arm`) after its platform; a splitter's has its belts under it (see
+    /// inserter's picture has its arm (see `preview_arm`) over its platform; a splitter's (not a lane splitter's) has its belts under it (see
     /// `preview_splitter_belts`).
     pub fn entity_picture(&mut self, name: &str) -> Option<Vec<PictureLayer>> {
         let db = self.db.as_ref()?;
@@ -614,10 +618,12 @@ impl Graphics {
         let layers = Self::resolve_layers(db, &mut self.resolved, name, selector)?;
         let own = layers.iter().cloned().map(PictureLayer::from);
         if let Some(arm) = &g.inserter {
-            return Some(own.chain(preview_arm(arm)).collect());
+            let (shadows, pieces) = preview_arm(arm);
+            return Some(shadows.into_iter().chain(own).chain(pieces).collect());
         }
-        match (&g.structure_anim, &g.belt_under) {
-            (Some(_), Some(under)) => {
+        let splitter = db.building.entities.get(name).is_some_and(|b| b.kind == "splitter");
+        match &g.belt_under {
+            Some(under) if splitter => {
                 Some(preview_splitter_belts(under).into_iter().map(PictureLayer::from).chain(own).collect())
             }
             _ => Some(own.collect()),
@@ -3290,8 +3296,10 @@ mod tests {
             rotation_speed: 0.01,
             extension_speed: 0.03,
         };
-        let out = preview_arm(&arm);
-        assert_eq!(out.len(), 4, "two shadows, then the base piece and the hand piece");
+        let (shadows, pieces) = preview_arm(&arm);
+        assert_eq!((shadows.len(), pieces.len()), (2, 2), "two shadows; the base piece and the hand piece");
+        assert!(shadows.iter().all(|l| l.layer.tint == [1.0, 1.0, 1.0, SHADOW_STRENGTH]), "as dark as in the world");
+        let out = [shadows, pieces].concat();
         assert!(out.iter().all(|l| l.layer.kind == LayerKind::Normal), "the shadows are drawn by the preview too");
         // The shadows lie on the ground, from the base (0, 0) to the hand (0, -1): their middles at -0.5.
         assert_eq!(out[0].layer.shift, [0.0, -0.5]);
@@ -3307,7 +3315,7 @@ mod tests {
         let tip = hand.layer.shift[1] - hand.height.unwrap() / 2.0;
         assert!((tip + 1.0).abs() < 1e-6, "the hand's tip is at the pickup place: {tip}");
         let bare = InserterArm { hand_base_shadow: None, hand_open_shadow: None, ..arm };
-        assert_eq!(preview_arm(&bare).len(), 2, "no shadows, no shadow layers");
+        assert!(preview_arm(&bare).0.is_empty(), "no shadows, no shadow layers");
     }
 
     #[test]

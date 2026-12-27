@@ -762,12 +762,11 @@ fn field_text(
 }
 
 /// How a crafting cell `cell` is drawn: whether it has the hovered look, and whether that look glows. The cell is lit when
-/// it is hovered or it is `chosen` (a picker's slot holds its item). The chosen cell glows only while no other recipe
-/// cell is hovered, and a hovered cell always glows.
+/// it is hovered or it is `chosen` (a picker's slot holds its item). A hovered cell always glows, the chosen one only
+/// while no other cell or tab is hovered (the caller keeps a glow that is already there, as the close button's).
 pub fn cell_look(hovered: Option<crafting::Hit>, cell: crafting::Hit, chosen: bool) -> (bool, bool) {
     let is_hovered = hovered == Some(cell);
-    let other_hovered = matches!(hovered, Some(crafting::Hit::Recipe { .. })) && !is_hovered;
-    (is_hovered || chosen, is_hovered || (chosen && !other_hovered))
+    (is_hovered || chosen, is_hovered || (chosen && hovered.is_none()))
 }
 
 /// The crafting grid's tabs and recipe cells, drawn the same in the character window and the recipe chooser: `grid`
@@ -839,11 +838,12 @@ pub fn draw_crafting<'a>(
         for (col, &index) in cells.iter().enumerate() {
             let Some(recipe) = recipes.get(index) else { continue };
             let rect = grid.cell(row, col);
-            let (lit, glowing) =
-                cell_look(hovered, crafting::Hit::Recipe { row, col }, chosen == Some(recipe.name.as_str()));
+            let cell = crafting::Hit::Recipe { row, col };
+            let (lit, glowing) = cell_look(hovered, cell, chosen == Some(recipe.name.as_str()));
             if let Some(style) = slot_style {
                 let look = if lit { &style.hovered } else { &style.normal };
-                ui.slot_look(out, glow, look, rect, s, glowing);
+                let glows = glowing && (glow.is_none() || hovered == Some(cell));
+                ui.slot_look(out, glow, look, rect, s, glows);
             }
             if let Some(layers) = icons.get(&recipe.name) {
                 match count(&recipe.name) {
@@ -1246,7 +1246,7 @@ mod tests {
         assert_eq!(cell_look(other, cell, true), (true, false), "the chosen cell, another cell hovered");
         assert_eq!(cell_look(other, cell, false), (false, false), "another cell hovered is not lit");
         let tab = Some(crafting::Hit::Tab(2));
-        assert_eq!(cell_look(tab, cell, true), (true, true), "a tab is not another cell");
+        assert_eq!(cell_look(tab, cell, true), (true, false), "the chosen cell, a tab hovered");
     }
 
     use super::*;
