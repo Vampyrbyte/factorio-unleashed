@@ -10,7 +10,8 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 
 const PAGE: u32 = 4096;
-const PAD: u32 = 1;
+/// The edge pixels a picture is extruded by in the atlas (see [`extrude`]).
+pub(crate) const PAD: u32 = 1;
 
 /// Where a sprite sits in the atlas.
 #[derive(Clone, Copy, Debug)]
@@ -72,23 +73,25 @@ struct Shelf {
     x: u32,
 }
 
+/// One square page of an atlas layer, filled in shelves (rows of one height, left to right).
 #[derive(Default)]
-struct Page {
+pub(crate) struct Page {
     shelves: Vec<Shelf>,
     next_y: u32,
 }
 
 impl Page {
-    fn place(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+    /// Room for a `w` by `h` picture in a `page` square page: its top left corner, or None when the page is full.
+    pub(crate) fn place(&mut self, page: u32, w: u32, h: u32) -> Option<(u32, u32)> {
         // The first shelf tall enough but not much taller, with room left.
         for s in &mut self.shelves {
-            if h <= s.h && h * 4 >= s.h * 3 && s.x + w <= PAGE {
+            if h <= s.h && h * 4 >= s.h * 3 && s.x + w <= page {
                 let at = (s.x, s.y);
                 s.x += w;
                 return Some(at);
             }
         }
-        if self.next_y + h > PAGE || w > PAGE {
+        if self.next_y + h > page || w > page {
             return None;
         }
         let y = self.next_y;
@@ -96,6 +99,23 @@ impl Page {
         self.shelves.push(Shelf { y, h, x: w });
         Some((0, y))
     }
+}
+
+/// A `w` by `h` picture's straight-alpha RGBA8 pixels with each edge repeated `PAD` pixels out, so linear
+/// filtering at its border reads its own edge. The result is `(w + 2 PAD)` by `(h + 2 PAD)`.
+pub(crate) fn extrude(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let (pw, ph) = (w + 2 * PAD, h + 2 * PAD);
+    let mut padded = vec![0u8; (pw * ph * 4) as usize];
+    for py in 0..ph {
+        let sy = (py as i64 - PAD as i64).clamp(0, h as i64 - 1) as u32;
+        for px in 0..pw {
+            let sx = (px as i64 - PAD as i64).clamp(0, w as i64 - 1) as u32;
+            let s = ((sy * w + sx) * 4) as usize;
+            let d = ((py * pw + px) * 4) as usize;
+            padded[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
+        }
+    }
+    padded
 }
 
 pub(crate) struct SpritePass {
@@ -462,7 +482,8 @@ impl SpritePass {
             return None;
         }
         let (layer, (x, y)) = loop {
-            if let Some(found) = self.pages.iter_mut().enumerate().find_map(|(i, p)| p.place(pw, ph).map(|at| (i, at)))
+            if let Some(found) =
+                self.pages.iter_mut().enumerate().find_map(|(i, p)| p.place(PAGE, pw, ph).map(|at| (i, at)))
             {
                 break found;
             }
@@ -470,17 +491,7 @@ impl SpritePass {
                 return None;
             }
         };
-        // Extrude the edges by PAD pixels.
-        let mut padded = vec![0u8; (pw * ph * 4) as usize];
-        for py in 0..ph {
-            let sy = (py as i64 - PAD as i64).clamp(0, h as i64 - 1) as u32;
-            for px in 0..pw {
-                let sx = (px as i64 - PAD as i64).clamp(0, w as i64 - 1) as u32;
-                let s = ((sy * w + sx) * 4) as usize;
-                let d = ((py * pw + px) * 4) as usize;
-                padded[d..d + 4].copy_from_slice(&rgba[s..s + 4]);
-            }
-        }
+        let padded = extrude(rgba, w, h);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,

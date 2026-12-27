@@ -4,13 +4,15 @@
 //! the latest message. No prediction (PLAN.md, "Presentation first").
 
 pub mod motion;
+pub mod screen;
+pub use screen::{Parts, screen_slots};
 pub mod walk;
 
 use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
     CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, FloorItem,
-    GroundItem, Guns, NamedProtos, PickedUp, ServerMsg, Sky, States,
+    GroundItem, GuiState, Guns, NamedProtos, PickedUp, QueueEntry, Recipe, ServerMsg, Sky, States,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -313,12 +315,45 @@ pub struct World {
     health_round: Vec<(u64, f32)>,
     /// The quickbar's 100 slots (`qb`), "" for empty; empty until the bridge sends it.
     pub quickbar: Vec<String>,
-    /// The quickbar's active page, 1-10 (1 until the bridge says).
+    /// The quickbar's active page, 1-10 (1 until the bridge says): the top row's.
     pub quickbar_page: u32,
+    /// Each quickbar row's page, the top row first (`[quickbar_page]` until the bridge says more).
+    pub quickbar_pages: Vec<u32>,
     /// The main inventory's slots (`slots`), None for an empty one.
     pub main_slots: Vec<Option<(String, u32)>>,
+    /// The trash slots (`slots`' `trash`), None for an empty one; empty when the character has none.
+    pub trash_slots: Vec<Option<(String, u32)>>,
+    /// The main inventory's slot filters (`slots`' `fl`): (slot 1-based, item).
+    pub main_filters: Vec<(u32, String)>,
     /// The character's guns and their ammo (`guns`); None until the bridge sends them, and after a new session.
     pub guns: Option<Guns>,
+    /// The open machine screen (`gui`), the last one the bridge sent; None when none is open. A `closed` for its
+    /// unit clears it, and so does a new session.
+    pub screen: Option<GuiState>,
+    /// The hand-craftable recipes (`rdet`), sorted by group, subgroup and order, then name. Replaced only when a
+    /// whole list has come (see [`World::recipe_part`]).
+    pub recipes: Vec<Recipe>,
+    /// Counts every complete recipe list, and a new session, so that a cache of the recipes knows when to work again.
+    pub recipes_rev: u64,
+    /// The parts of a recipe list still coming (`rdet`), when one has started.
+    recipe_round: Option<RecipeRound>,
+    /// How many of each recipe the character could craft now (`craftable`, non-zero only).
+    pub craftable: HashMap<String, u32>,
+    /// The crafting queue (`cq`), the entry being made first.
+    pub craft_queue: Vec<QueueEntry>,
+    /// The progress of the queue's first entry, in thousandths (`cq`'s `pr`).
+    pub craft_progress: u32,
+    /// The technology being researched and its progress in thousandths (`rs`); None when none is.
+    pub research: Option<(String, u32)>,
+    /// The open screen's joined slot list (see [`screen_slots`]); empty when no screen is open.
+    pub screen_slots: Vec<Option<(String, u32)>>,
+}
+
+/// A recipe list being collected from its parts: how many parts it has, the last part that came, and the recipes so far.
+struct RecipeRound {
+    parts: u32,
+    last: u32,
+    list: Vec<Recipe>,
 }
 
 impl Default for World {
@@ -364,8 +399,20 @@ impl Default for World {
             health_round: Vec::new(),
             quickbar: Vec::new(),
             quickbar_page: 1,
+            quickbar_pages: vec![1],
             main_slots: Vec::new(),
+            trash_slots: Vec::new(),
+            main_filters: Vec::new(),
             guns: None,
+            screen: None,
+            recipes: Vec::new(),
+            recipes_rev: 0,
+            recipe_round: None,
+            craftable: HashMap::new(),
+            craft_queue: Vec::new(),
+            craft_progress: 0,
+            research: None,
+            screen_slots: Vec::new(),
         }
     }
 }
@@ -389,6 +436,15 @@ impl World {
                 self.wind = None;
                 self.char_info = None;
                 self.guns = None;
+                self.screen = None;
+                self.screen_slots.clear();
+                self.recipes.clear();
+                self.recipe_round = None;
+                self.recipes_rev += 1;
+                self.craftable.clear();
+                self.craft_queue.clear();
+                self.craft_progress = 0;
+                self.research = None;
                 self.clear_world();
                 // A welcome with a character brings it back. One without (`u` 0) keeps a `dead` we had, with its tick
                 // reset: a new session's ticks may be lower than the old one's.
@@ -534,13 +590,51 @@ impl World {
             ServerMsg::Statuses(l) => self.statuses.extend(l.iter().copied()),
             ServerMsg::Modules(l) => self.modules.extend(l.iter().cloned()),
             ServerMsg::Wind { speed, orientation } => self.wind = Some((*speed, *orientation)),
-            ServerMsg::Quickbar { page, items } => {
+            ServerMsg::Quickbar { page, pages, items } => {
                 self.quickbar = items.clone();
                 self.quickbar_page = *page;
+                self.quickbar_pages = pages.clone();
             }
-            ServerMsg::Slots { main: Some(main) } => self.main_slots = main.clone(),
-            ServerMsg::Slots { main: None } => {}
+            // The filters come with the main inventory, and replace the old ones whenever it is there (none sent: none).
+            ServerMsg::Slots { main, trash, filters } => {
+                if let Some(main) = main {
+                    self.main_slots = main.clone();
+                    self.main_filters = filters.clone();
+                }
+                if let Some(trash) = trash {
+                    self.trash_slots = trash.clone();
+                }
+            }
             ServerMsg::Guns(g) => self.guns = Some(g.clone()),
+            // The last screen replaces the one before. Its closing ends the screen only when it is the same unit's.
+            ServerMsg::Gui(gui) if gui.closed => {
+                if self.screen.as_ref().is_some_and(|s| s.unit == gui.unit) {
+                    self.screen = None;
+                    self.screen_slots.clear();
+                }
+            }
+            ServerMsg::Gui(gui) => {
+                let mut next = (**gui).clone();
+                // The recipe list and a lab's packs come only now and then: the same unit's last ones stay until then.
+                if let Some(old) = self.screen.as_ref().filter(|s| s.unit == gui.unit) {
+                    next.recipes = next.recipes.or_else(|| old.recipes.clone());
+                    next.lab = next.lab.or_else(|| old.lab.clone());
+                }
+                if let Some(list) = next.recipes.as_mut() {
+                    sort_recipes(list);
+                }
+                self.screen_slots = screen_slots(&next);
+                self.screen = Some(next);
+            }
+            ServerMsg::Research { current, progress } => {
+                self.research = current.as_ref().map(|name| (name.clone(), *progress));
+            }
+            ServerMsg::RecipeDetails { part, parts, recipes } => self.recipe_part(*part, *parts, recipes),
+            ServerMsg::Craftable(list) => self.craftable = list.iter().cloned().collect(),
+            ServerMsg::CraftQueue { progress, entries } => {
+                self.craft_progress = *progress;
+                self.craft_queue = entries.clone();
+            }
             // The client doesn't take these in yet (the app does).
             ServerMsg::HandEvents(_)
             | ServerMsg::BeltSim(_)
@@ -596,6 +690,29 @@ impl World {
                 self.ground_items.remove(at);
                 self.gi_tick = self.gi_tick.max(p.tick);
             }
+        }
+    }
+
+    /// One part of a recipe list (`rdet`). Part 1 starts a new list; each part must follow the last one of the same
+    /// list, else the unfinished list is dropped. The list replaces `recipes` (sorted) when its last part has come,
+    /// and until then `recipes` stays as it was.
+    fn recipe_part(&mut self, part: u32, parts: u32, recipes: &[Recipe]) {
+        let fits = (1..=parts).contains(&part);
+        let round = match self.recipe_round.take() {
+            _ if !fits => None,
+            _ if part == 1 => Some(RecipeRound { parts, last: 0, list: Vec::new() }),
+            Some(r) if r.parts == parts && part == r.last + 1 => Some(r),
+            _ => None,
+        };
+        let Some(mut round) = round else { return };
+        round.last = part;
+        round.list.extend(recipes.iter().cloned());
+        if part == parts {
+            sort_recipes(&mut round.list);
+            self.recipes = round.list;
+            self.recipes_rev += 1;
+        } else {
+            self.recipe_round = Some(round);
         }
     }
 
@@ -802,11 +919,37 @@ impl World {
     }
 }
 
+/// The sort key of a recipe: its group's order and name, its subgroup's, then its own order and name.
+fn order_key(r: &Recipe) -> [&str; 6] {
+    [&r.group_order, &r.group, &r.subgroup_order, &r.subgroup, &r.order, &r.name]
+}
+
+/// Sorts recipes by group, subgroup and order, then name (byte order): the order the crafting panel and the
+/// recipe chooser show them in.
+pub fn sort_recipes(list: &mut [Recipe]) {
+    list.sort_by(|a, b| order_key(a).cmp(&order_key(b)));
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A recipe row as `rdet` sends it, with the group and order given and no parts.
+    fn recipe_line(name: &str, group: &str, group_order: &str, subgroup: &str, order: &str) -> String {
+        format!(r#"["{name}",1,["crafting"],"{group}","{group_order}","{subgroup}","a","{order}",{{}},[]]"#)
+    }
+
+    /// Applies an `rdet` with the given rows as part `part` of `parts`.
+    fn rdet(w: &mut World, part: u32, parts: u32, rows: &[String]) {
+        let line = format!(r#"{{"t":"rdet","part":{part},"parts":{parts},"l":[{}]}}"#, rows.join(","));
+        apply_line(w, &line);
+    }
+
+    fn names(w: &World) -> Vec<&str> {
+        w.recipes.iter().map(|r| r.name.as_str()).collect()
+    }
 
     fn record(extra: Option<serde_json::Value>) -> EntityRecord {
         EntityRecord { unit: 1, proto: 2, x: 0, y: 0, dir: 0, extra }
@@ -1405,6 +1548,15 @@ mod tests {
     }
 
     #[test]
+    fn quickbar_keeps_each_rows_page_and_the_top_rows_as_the_page() {
+        let mut w = World::default();
+        assert_eq!(w.quickbar_pages, [1]);
+        let qb = unleashed_protocol::parse_line(r#"{"t":"qb","p":3,"pg":[3,1,2,4],"l":[]}"#).unwrap();
+        w.apply(qb.tick, &qb.msg);
+        assert_eq!((w.quickbar_page, w.quickbar_pages.as_slice()), (3, [3, 1, 2, 4].as_slice()));
+    }
+
+    #[test]
     fn quickbar_and_main_inventory_are_kept_and_an_absent_main_keeps_the_old() {
         let mut w = World::default();
         assert_eq!(w.quickbar_page, 1);
@@ -1418,6 +1570,80 @@ mod tests {
         let none = unleashed_protocol::parse_line(r#"{"t":"slots","l":{}}"#).unwrap();
         w.apply(none.tick, &none.msg);
         assert_eq!(w.main_slots.len(), 2);
+    }
+
+    #[test]
+    fn trash_and_filters_follow_the_slots_message() {
+        let mut w = World::default();
+        let first = unleashed_protocol::parse_line(
+            r#"{"t":"slots","l":{"main":[["iron-plate",50]],"trash":[["stone",3]]},"fl":[[1,"iron-plate"]]}"#,
+        )
+        .unwrap();
+        w.apply(first.tick, &first.msg);
+        assert_eq!(w.trash_slots, vec![Some(("stone".to_string(), 3))]);
+        assert_eq!(w.main_filters, [(1, "iron-plate".to_string())]);
+        // A message with only the trash keeps the main inventory and its filters.
+        let trash = unleashed_protocol::parse_line(r#"{"t":"slots","l":{"trash":[0]}}"#).unwrap();
+        w.apply(trash.tick, &trash.msg);
+        assert_eq!((w.trash_slots.clone(), w.main_slots.len()), (vec![None], 1));
+        assert_eq!(w.main_filters.len(), 1, "no main, so the filters stay");
+        // A main inventory with no filters clears them, as the bridge sends none when there are none.
+        let cleared = unleashed_protocol::parse_line(r#"{"t":"slots","l":{"main":[0]}}"#).unwrap();
+        w.apply(cleared.tick, &cleared.msg);
+        assert!(w.main_filters.is_empty());
+    }
+
+    #[test]
+    fn the_open_screen_is_the_last_gui_until_its_unit_closes_or_a_new_session() {
+        let mut w = World::default();
+        let open = unleashed_protocol::parse_line(r#"{"t":"gui","u":5,"p":3,"kind":"container","bar":4}"#).unwrap();
+        w.apply(open.tick, &open.msg);
+        assert_eq!(w.screen.as_ref().map(|s| (s.unit, s.bar)), Some((5, Some(4))));
+        let other = unleashed_protocol::parse_line(r#"{"t":"gui","u":9,"closed":true}"#).unwrap();
+        w.apply(other.tick, &other.msg);
+        assert!(w.screen.is_some(), "another unit's closing keeps it");
+        let closed = unleashed_protocol::parse_line(r#"{"t":"gui","u":5,"closed":true}"#).unwrap();
+        w.apply(closed.tick, &closed.msg);
+        assert!(w.screen.is_none(), "the same unit's closing clears it");
+        w.apply(open.tick, &open.msg);
+        w.apply(None, &welcome_message());
+        assert!(w.screen.is_none(), "a new session clears it");
+    }
+
+    #[test]
+    fn a_screen_keeps_the_last_recipes_and_packs_of_its_unit_until_new_ones_come() {
+        let mut w = World::default();
+        let list = unleashed_protocol::parse_line(
+            r#"{"t":"gui","u":5,"kind":"crafter","rl":["b","a"],"rg":[["g","1","s","1"],["g","1","s","1"]]}"#,
+        )
+        .unwrap();
+        w.apply(list.tick, &list.msg);
+        let sorted: Vec<&str> =
+            w.screen.as_ref().unwrap().recipes.as_ref().unwrap().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(sorted, ["a", "b"], "the list is sorted as rdet's is");
+        let plain = unleashed_protocol::parse_line(r#"{"t":"gui","u":5,"kind":"crafter","pr":10}"#).unwrap();
+        w.apply(plain.tick, &plain.msg);
+        assert_eq!(w.screen.as_ref().unwrap().recipes.as_ref().map(Vec::len), Some(2), "kept without rl");
+        let other = unleashed_protocol::parse_line(r#"{"t":"gui","u":6,"kind":"lab","li":["x"]}"#).unwrap();
+        w.apply(other.tick, &other.msg);
+        assert_eq!(w.screen.as_ref().unwrap().recipes, None, "another unit's list is not kept");
+        let lab = unleashed_protocol::parse_line(r#"{"t":"gui","u":6,"kind":"lab"}"#).unwrap();
+        w.apply(lab.tick, &lab.msg);
+        assert_eq!(w.screen.as_ref().unwrap().lab, Some(vec!["x".to_string()]), "kept without li");
+    }
+
+    #[test]
+    fn research_is_the_current_technology_and_its_progress_until_a_new_session() {
+        let mut w = World::default();
+        let rs = unleashed_protocol::parse_line(r#"{"t":"rs","cur":"automation-2","pr":420}"#).unwrap();
+        w.apply(rs.tick, &rs.msg);
+        assert_eq!(w.research, Some(("automation-2".to_string(), 420)));
+        let none = unleashed_protocol::parse_line(r#"{"t":"rs","cur":"","pr":0}"#).unwrap();
+        w.apply(none.tick, &none.msg);
+        assert_eq!(w.research, None);
+        w.apply(rs.tick, &rs.msg);
+        w.apply(None, &welcome_message());
+        assert_eq!(w.research, None, "a new session clears it");
     }
 
     #[test]
@@ -1630,5 +1856,106 @@ mod tests {
         assert_eq!(w.player_state.health, None, "an unknown maximum is no bar");
         apply_line(&mut w, r#"{"t":"me","u":5,"x":0,"y":0}"#);
         assert_eq!(w.player_state.health, None);
+    }
+
+    #[test]
+    fn a_recipe_list_comes_in_parts_and_is_sorted_when_it_is_whole() {
+        let mut w = World::default();
+        let rows = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        rdet(&mut w, 1, 2, &rows(&[&recipe_line("gear", "intermediate", "b", "x", "b")]));
+        assert!(w.recipes.is_empty(), "not whole yet");
+        assert_eq!(w.recipes_rev, 0);
+        rdet(&mut w, 2, 2, &rows(&[&recipe_line("chest", "logistics", "a", "s", "a")]));
+        assert_eq!(names(&w), ["chest", "gear"], "by group order, then subgroup, then order");
+        assert_eq!(w.recipes_rev, 1);
+    }
+
+    #[test]
+    fn recipes_order_by_group_then_subgroup_then_order_then_name() {
+        let mut w = World::default();
+        let rows = [
+            recipe_line("c", "g2", "b", "s", "a"),
+            recipe_line("b", "g1", "a", "s2", "a"),
+            recipe_line("a2", "g1", "a", "s1", "b"),
+            recipe_line("a1", "g1", "a", "s1", "b"),
+            recipe_line("z", "g1", "a", "s1", "a"),
+        ];
+        rdet(&mut w, 1, 1, &rows);
+        assert_eq!(names(&w), ["z", "a1", "a2", "b", "c"]);
+    }
+
+    #[test]
+    fn a_part_that_does_not_follow_drops_the_unfinished_list() {
+        let mut w = World::default();
+        let one = [recipe_line("first", "g", "a", "s", "a")];
+        rdet(&mut w, 1, 3, &one);
+        rdet(&mut w, 3, 3, &one);
+        rdet(&mut w, 2, 3, &one);
+        assert!(w.recipes.is_empty(), "the list was dropped at part 3, so part 2 starts nothing");
+        assert_eq!(w.recipes_rev, 0);
+        rdet(&mut w, 1, 1, &[recipe_line("only", "g", "a", "s", "a")]);
+        assert_eq!(names(&w), ["only"]);
+    }
+
+    #[test]
+    fn a_part_of_another_list_size_or_out_of_range_is_dropped() {
+        let mut w = World::default();
+        rdet(&mut w, 1, 2, &[recipe_line("a", "g", "a", "s", "a")]);
+        rdet(&mut w, 2, 3, &[recipe_line("b", "g", "a", "s", "a")]);
+        rdet(&mut w, 5, 2, &[recipe_line("c", "g", "a", "s", "a")]);
+        assert!(w.recipes.is_empty());
+        rdet(&mut w, 1, 1, &[recipe_line("d", "g", "a", "s", "a")]);
+        assert_eq!(names(&w), ["d"]);
+    }
+
+    #[test]
+    fn a_new_list_keeps_the_old_one_until_it_is_whole() {
+        let mut w = World::default();
+        rdet(&mut w, 1, 1, &[recipe_line("old", "g", "a", "s", "a")]);
+        rdet(&mut w, 1, 2, &[recipe_line("new", "g", "a", "s", "a")]);
+        assert_eq!(names(&w), ["old"], "the old list stays while the new one comes");
+        assert_eq!(w.recipes_rev, 1);
+        rdet(&mut w, 2, 2, &[]);
+        assert_eq!(names(&w), ["new"]);
+        assert_eq!(w.recipes_rev, 2);
+    }
+
+    #[test]
+    fn a_new_session_empties_the_recipes_and_the_queue_but_a_surface_change_keeps_them() {
+        let mut w = World::default();
+        rdet(&mut w, 1, 1, &[recipe_line("a", "g", "a", "s", "a")]);
+        apply_line(&mut w, r#"{"t":"craftable","l":[["a",3]]}"#);
+        apply_line(&mut w, r#"{"t":"cq","pr":500,"l":[[1,"a",2,0]]}"#);
+        w.clear_world();
+        assert_eq!((names(&w), w.craftable.len(), w.craft_queue.len()), (vec!["a"], 1, 1));
+        let rev = w.recipes_rev;
+        w.apply(None, &welcome_message());
+        assert!(w.recipes.is_empty());
+        assert!(w.craftable.is_empty() && w.craft_queue.is_empty());
+        assert_eq!(w.craft_progress, 0);
+        assert_eq!(w.recipes_rev, rev + 1);
+    }
+
+    #[test]
+    fn a_new_session_drops_an_unfinished_list() {
+        let mut w = World::default();
+        rdet(&mut w, 1, 2, &[recipe_line("a", "g", "a", "s", "a")]);
+        w.apply(None, &welcome_message());
+        rdet(&mut w, 2, 2, &[]);
+        assert!(w.recipes.is_empty());
+    }
+
+    #[test]
+    fn craftable_and_the_queue_are_replaced_each_time() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"craftable","l":[["a",3],["b",1]]}"#);
+        apply_line(&mut w, r#"{"t":"craftable","l":[["b",2]]}"#);
+        assert_eq!(w.craftable.len(), 1);
+        assert_eq!(w.craftable.get("b"), Some(&2));
+        apply_line(&mut w, r#"{"t":"cq","pr":250,"l":[[3,"a",6,0],[4,"g",2,1]]}"#);
+        assert_eq!((w.craft_progress, w.craft_queue.len()), (250, 2));
+        assert_eq!((w.craft_queue[1].index, w.craft_queue[1].prerequisite), (4, true));
+        apply_line(&mut w, r#"{"t":"cq","l":{}}"#);
+        assert_eq!((w.craft_progress, w.craft_queue.is_empty()), (0, true));
     }
 }

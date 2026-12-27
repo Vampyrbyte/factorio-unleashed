@@ -23,7 +23,7 @@ use unleashed_world::{CHUNK_SIZE, Chunk, Entity, EntityProto, PlayerState, World
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
-use crate::control::FastDrag;
+use crate::control::{FastDrag, same_entity};
 use crate::effects::{DrawnExplosion, DrawnProjectile, Effects, PROJECTILE_LAG};
 use crate::floor_brush::{self, FloorVerdict};
 use crate::graphics::{
@@ -31,7 +31,7 @@ use crate::graphics::{
     position_variation, splitter_tiles, stack_offsets,
 };
 use crate::ground::{NearGround, blocking_ids};
-use crate::hand::{Hand, Pipette, Slot, count, held_slot};
+use crate::hand::{Hand, Pipette, Slot, Slots, count};
 use crate::health_bar;
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
@@ -40,7 +40,7 @@ use crate::lighting::{self, LitLamp};
 use crate::machines::{MachineLook, gate_frame};
 use crate::movers::{Aim, GunPose, MoverLook, aim_orientation, gun_pose, mover_look};
 use crate::particles::{DrawnParticle, Particles, SpawnAt, foot_event, footprint_spawn, particle_seed, turned};
-use crate::pick::{self, Picked};
+use crate::pick::{self, DrawnCar, Picked};
 use crate::place_spots;
 use crate::placement::{self, Builder, Preview, Verdict};
 use crate::smoke::{DrawnPuff, Emitter, Smoke};
@@ -198,6 +198,10 @@ pub struct Game {
     pub hovered: Option<Picked>,
     /// What the hand holds to build with (the quickbar, pipette, rotate and flip; see `hand`).
     pub hand: Hand,
+    /// A click of the character window waiting for the bridge's `slots` (see `hand::Pending`).
+    pub hand_pending: Option<crate::hand::Pending>,
+    /// The `gui` messages applied since the caller last took them, with when they came (see `take_screen_events`).
+    screen_events: Vec<(std::time::Instant, unleashed_protocol::GuiState)>,
     /// The hand's item and its inventory count when `hand_ran_out` last looked.
     hand_seen: Option<(String, u32)>,
     /// The number of the last fast transfer drag (see `fast_command`).
@@ -207,10 +211,13 @@ pub struct Game {
     /// The item the hand holds and how many of it are left, as the bridge counted them after a fast
     /// transfer (None: not known). Only a fast drag's number is known: see `fast_command`.
     hand_left: Option<(String, u32)>,
-    /// A fast transfer emptied the hand: taken once by `take_hand_given_away`.
+    /// The hand emptied (a fast transfer, or the window's slots using up its last items): taken once by
+    /// `take_hand_given_away`, which stops building.
     hand_given_away: bool,
     /// The entity whose settings were copied (see `copy_settings`), for a paste to take them from.
     copied: Option<Target>,
+    /// The cars as the last `scene` drew them, for picking them where they are seen (see `pick::pick_with_cars`).
+    drawn_cars: Vec<DrawnCar>,
     /// The underground belt entrance last built from the hand: (entity name, tile, dir 0..3). A held
     /// underground pairs only with it (the game ignores entrances already on the map). Cleared when an
     /// exit is built.
@@ -319,12 +326,15 @@ impl Game {
             playing: true,
             hovered: None,
             hand: Hand::default(),
+            hand_pending: None,
+            screen_events: Vec::new(),
             hand_seen: None,
             fast_drag: 0,
             fast_item: None,
             hand_left: None,
             hand_given_away: false,
             copied: None,
+            drawn_cars: Vec::new(),
             last_entrance: None,
             undo_order: UndoOrder::default(),
             preview: None,
@@ -431,6 +441,29 @@ impl Game {
                         matches!(env.msg, ServerMsg::Guns(_)).then(|| selected_gun_name(self.world.guns.as_ref()));
                     let was_dead = self.world.dead.is_some();
                     self.world.apply(env.tick, &env.msg);
+                    if let ServerMsg::Gui(gui) = &env.msg {
+                        self.screen_events.push((std::time::Instant::now(), (**gui).clone()));
+                    }
+                    // A window click's hand waits for the slots; they then settle the window's stack.
+                    if matches!(env.msg, ServerMsg::Slots { .. }) {
+                        let had_item = self.hand.item.is_some();
+                        crate::hand::answered(
+                            &mut self.hand,
+                            &mut self.hand_pending,
+                            &slots_of(&self.world),
+                            crate::hand::Answer::Slots,
+                            std::time::Instant::now(),
+                        );
+                        // The window stack's last item went: the hand is empty, and building stops (as a fast
+                        // transfer's emptying does, see `take_hand_given_away`).
+                        if had_item && self.hand.item.is_none() {
+                            self.hand_given_away = true;
+                        }
+                        // After a fast transfer the bridge has said what is left: that holds, not the slots' falls.
+                        if let Some((item, left)) = &self.hand_left {
+                            self.hand.left_by_drag(item, *left);
+                        }
+                    }
                     // The character was alive before this message and is dead after it.
                     let newly_dead = !was_dead && self.world.dead.is_some();
                     if let Some(before) = gun_before {
@@ -465,8 +498,9 @@ impl Game {
                             self.tracks.clear();
                             self.predicted.clear();
                             self.walk.clear();
-                            // The copied entity belongs to the old session or surface.
+                            // The copied entity belongs to the old session or surface, and so do the cars drawn.
                             self.copied = None;
+                            self.drawn_cars.clear();
                             // Smoke and wind belong to the old surface.
                             self.smoke.clear();
                             // So do the particles, explosions and projectiles, and the shots and flying not yet drawn.
@@ -710,6 +744,26 @@ impl Game {
         self.graphics.as_ref().is_none_or(|g| g.ready())
     }
 
+    /// The install the graphics were read from (None without one): the interface's pictures come from it too.
+    pub fn interface_install(&self) -> Option<std::sync::Arc<unleashed_assets::Install>> {
+        self.graphics.as_ref().map(|g| g.install())
+    }
+
+    /// The interface's styles, once the graphics data is read (None until then, and without an install).
+    pub fn gui_db(&self) -> Option<&unleashed_assets::gui::GuiDb> {
+        self.graphics.as_ref()?.db.as_ref().map(|db| &db.gui)
+    }
+
+    /// The words in the player's language, once the graphics data is read (None until then, and without an install).
+    pub fn words(&self) -> Option<&unleashed_assets::Words> {
+        self.graphics.as_ref()?.db.as_ref().map(|db| &db.words)
+    }
+
+    /// An entity's picture layers for a window, once the graphics data is read (None until then, and without an install).
+    pub fn entity_picture(&mut self, name: &str) -> Option<Vec<crate::ui::PictureLayer>> {
+        self.graphics.as_mut()?.entity_picture(name)
+    }
+
     /// Sprites requested and still loading.
     pub fn pending_sprites(&self) -> usize {
         self.graphics.as_ref().map_or(0, |g| g.pending())
@@ -767,9 +821,9 @@ impl Game {
         self.conn.send(c);
     }
 
-    /// The static entity under `p` (tiles).
+    /// The entity under `p` (tiles): a static entity, or a car as the last scene drew it.
     pub fn pick(&self, p: [f64; 2]) -> Option<Picked> {
-        pick::pick(&self.world, p)
+        pick::pick_with_cars(&self.world, p, &self.drawn_cars)
     }
 
     /// The preview for the cursor at `at` (tiles): None without an item that builds something, without
@@ -968,7 +1022,7 @@ impl Game {
             ghost,
             super_forced,
             mirror: false,
-            slot: if ghost { None } else { held_slot(&self.world.main_slots, item) },
+            slot: if ghost { None } else { crate::hand::slot_of(&self.hand, &self.world.main_slots, item) },
             replace_exit: None,
             exit: None,
             take_belt: false,
@@ -1110,6 +1164,11 @@ impl Game {
     /// last call with the same item in the hand. The hand is then emptied (the game empties it rather
     /// than leaving a ghost of it). A hand that took an item there are none of (it builds ghosts) stays.
     pub fn hand_ran_out(&mut self) -> bool {
+        // A stack the window took is settled by its slots (`hand::settle`) instead.
+        if self.hand.stack.is_some() {
+            self.hand_seen = None;
+            return false;
+        }
         let now = self.hand.item.as_ref().map(|item| (item.clone(), count(&self.world.main_slots, item)));
         let before = std::mem::replace(&mut self.hand_seen, now.clone());
         let ran_out = ran_out(before.as_ref(), now.as_ref());
@@ -1120,22 +1179,53 @@ impl Game {
         ran_out
     }
 
+    /// The main inventory slot the hand's item is taken from in a command (the `hs`): the window stack's slot while it
+    /// holds the item, else the first slot with it. None with an empty hand.
+    pub fn hand_hs(&self) -> Option<u32> {
+        let item = self.hand.item.as_deref()?;
+        crate::hand::slot_of(&self.hand, &self.world.main_slots, item)
+    }
+
+    /// Drops a waiting window click whose `slots` did not come in time (see `hand::expire_pending`).
+    pub fn expire_hand_pending(&mut self, now: std::time::Instant) {
+        crate::hand::expire_pending(&mut self.hand_pending, now);
+    }
+
     /// The `fst` answer: what the bridge says is left of the hand's stack after drag `drag` (see
     /// `fast_left`). Empty: the hand is emptied, as the game does, and `take_hand_given_away` says so.
     fn apply_fast_left(&mut self, drag: u32, left: u32) {
         match fast_left(self.hand.item.as_deref(), self.fast_item.as_deref(), drag, self.fast_drag, left) {
             FastLeft::Ignore => {}
-            FastLeft::Keep(n) => self.hand_left = self.hand.item.clone().map(|item| (item, n)),
+            FastLeft::Keep(n) => {
+                if let Some(item) = self.hand.item.clone() {
+                    self.hand.left_by_drag(&item, n);
+                    self.hand.forget_counts();
+                    self.hand_left = Some((item, n));
+                }
+                self.cancel_hand_wait();
+            }
             FastLeft::Empty => {
                 self.hand.clear();
                 self.hand_left = None;
                 self.hand_seen = None;
                 self.hand_given_away = true;
+                self.cancel_hand_wait();
             }
         }
     }
 
-    /// Whether a fast transfer emptied the hand since the last call. Taken once.
+    /// Drops a waiting window click, as the hand changed another way: its `after` is out of date.
+    pub fn cancel_hand_wait(&mut self) {
+        crate::hand::cancel_pending(&mut self.hand_pending);
+    }
+
+    /// Takes the counts of the window stack from the slots as they are now (see `Hand::remember_counts`).
+    pub fn hand_counts_taken(&mut self) {
+        self.hand.remember_slots(&slots_of(&self.world));
+    }
+
+    /// Whether the hand emptied since the last call (a fast transfer, or the window's slots used up its last
+    /// items). Taken once; the caller stops building.
     pub fn take_hand_given_away(&mut self) -> bool {
         std::mem::take(&mut self.hand_given_away)
     }
@@ -1164,8 +1254,8 @@ impl Game {
     /// The `paste_settings` command that pastes the copied entity's settings onto `target`. None without a
     /// copied entity, or when `target` is that entity itself.
     pub fn paste_command(&self, target: Target) -> Option<Command> {
-        let source = self.copied?;
-        (source != target).then_some(Command::PasteSettings { source, target })
+        let source = paste_source(&self.world, self.copied?, target)?;
+        Some(Command::PasteSettings { source, target })
     }
 
     /// The `fast` command for `drag` at `target`. A drag that began with an item puts the hand's stack in
@@ -1180,7 +1270,7 @@ impl Game {
                 if self.hand.item.as_deref() != Some(item) {
                     return None;
                 }
-                let slot = held_slot(&self.world.main_slots, item)?;
+                let slot = crate::hand::slot_of(&self.hand, &self.world.main_slots, item)?;
                 let in_slot = self.world.main_slots.get(slot as usize - 1).and_then(Option::as_ref).map_or(0, |s| s.1);
                 Some((item.to_string(), slot, in_slot))
             }
@@ -1189,8 +1279,13 @@ impl Game {
             self.fast_drag += 1;
             self.fast_item = drag.item.clone();
         }
+        // A window stack's count is what the hand's stack holds, as far as its slot has it; else what is known.
+        let window = self.hand.stack;
         let held = stack.map(|(item, slot, in_slot)| HeldStack {
-            count: first.then(|| drag_count(self.hand_left.as_ref(), &item, in_slot)),
+            count: first.then(|| match window {
+                Some(s) => crate::hand::window_drag_count(&s, in_slot),
+                None => drag_count(self.hand_left.as_ref(), &item, in_slot),
+            }),
             item,
             slot,
             drag: self.fast_drag,
@@ -1203,10 +1298,30 @@ impl Game {
     /// hold is forgotten: the bridge may refuse the drop and doesn't say how many are left.
     pub fn drop_command(&mut self, at: [f64; 2]) -> Option<Command> {
         let item = self.hand.item.clone()?;
-        let slot = held_slot(&self.world.main_slots, &item)?;
+        let slot = self.hand_hs()?;
         self.forget_hand_left();
         let [x, y] = fixed_spot(at);
         Some(Command::Drop { item, x, y, slot: Some(slot) })
+    }
+
+    /// The `gui` messages applied since the last call, in order, with when each came. The chest window takes them.
+    pub fn take_screen_events(&mut self) -> Vec<(std::time::Instant, unleashed_protocol::GuiState)> {
+        std::mem::take(&mut self.screen_events)
+    }
+
+    /// Whether a left click with the hand does nothing: the hand is empty, or its item lays no entity, no floor, repairs
+    /// nothing and is no capsule (so that a click on a chest may open it).
+    pub fn hand_click_is_nothing(&self) -> bool {
+        let Some(item) = self.hand.item.as_deref() else { return true };
+        let builds = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .is_some_and(|db| db.building.item_entity(item).is_some());
+        !builds
+            && !self.world.floor_items.contains_key(item)
+            && !self.world.repair_tools.contains(item)
+            && self.held_capsule().is_none()
     }
 
     /// What the hand's item does as a capsule (see `CapsuleLook`). None with an empty hand, an item that
@@ -1238,7 +1353,44 @@ impl Game {
         if building_of(self.graphics.as_ref()).is_none() {
             return;
         }
+        let before = self.hand.clone();
         self.hand.quickbar(n, self.world.quickbar_page, &self.world.quickbar);
+        self.cancel_hand_pending_if_moved(&before);
+    }
+
+    /// Cancels a waiting window click when the hand's item, stack or quickbar slot is no longer `before`'s: the change
+    /// came from another key or click, so the click's `after` must not overwrite it when the `slots` arrive. A turn or
+    /// a flip is not such a change.
+    fn cancel_hand_pending_if_moved(&mut self, before: &Hand) {
+        let moved =
+            self.hand.item != before.item || self.hand.stack != before.stack || self.hand.from_slot != before.from_slot;
+        if moved {
+            self.cancel_hand_wait();
+        }
+    }
+
+    /// Does the quickbar's actions (see `quickbar::click`): the hand's item changes at once, the slots are sent to
+    /// the bridge (`qb_set`), which sends the quickbar back.
+    pub fn apply_bar(&mut self, actions: &[crate::quickbar::Action]) {
+        use crate::quickbar::Action;
+        let before = self.hand.clone();
+        for action in actions {
+            match action {
+                Action::Take { item, from } => self.hand.take(Some(item.clone()), *from),
+                Action::EmptyHand => self.hand.clear(),
+                Action::SetSlot { slot, item } => self.send(Command::QuickbarSet { slot: *slot, item: item.clone() }),
+                Action::ClearSlot { slot } => self.send(Command::QuickbarSet { slot: *slot, item: String::new() }),
+            }
+        }
+        self.cancel_hand_pending_if_moved(&before);
+    }
+
+    /// X: turns the shown rows (`rows`) to the next pages: each row takes the page of the row below, and the last
+    /// takes the top row's. Nothing with one row.
+    pub fn rotate_quickbar_pages(&mut self, rows: u32) {
+        for (row, page) in crate::quickbar::turned_pages(&self.world.quickbar_pages, rows) {
+            self.send(Command::QuickbarPage { row, page });
+        }
     }
 
     /// C: asks the bridge for the next gun slot after the selected one (round to the first) that has a gun
@@ -1255,6 +1407,13 @@ impl Game {
     /// its item (a ghost: the entity it stands for), facing as it does.
     /// Does nothing without build data.
     pub fn clear_or_pipette(&mut self, clear: bool, pipette: bool) {
+        let before = self.hand.clone();
+        self.clear_or_pipette_now(clear, pipette);
+        self.cancel_hand_pending_if_moved(&before);
+    }
+
+    /// The hand's part of `clear_or_pipette`, without the cancel of a waiting click.
+    fn clear_or_pipette_now(&mut self, clear: bool, pipette: bool) {
         let Some(db) = building_of(self.graphics.as_ref()) else { return };
         if clear && self.hand.item.is_some() {
             self.hand.clear();
@@ -1447,6 +1606,16 @@ impl Game {
                 let look =
                     look_of(self.graphics.as_ref(), &self.world.entity_protos, m.proto, &pose, mt, None, None, None);
                 (m.proto, *u, pose, look.map(|l| MoverLook { unit: *u, ..l }))
+            })
+            .collect();
+        // The cars as they are drawn, for picking them (see `pick`).
+        self.drawn_cars = mover_poses
+            .iter()
+            .filter(|(proto, ..)| self.world.entity_protos.get(proto).is_some_and(|p| p.kind == "car"))
+            .map(|(_, unit, pose, _)| DrawnCar {
+                unit: *unit,
+                pos: pose.pos,
+                orientation: (pose.orientation.rem_euclid(1.0) * 1000.0).round() as u32 % 1000,
             })
             .collect();
         // The controlled character's look, from its predicted pose. Its prototype is the one it's drawn with.
@@ -2718,17 +2887,54 @@ fn ghost_belt_in(
     })
 }
 
+/// The entity a paste takes its settings from: `source`, with the place it has in `world.movers` when it is a mover (a car
+/// moves). None when `source` is `target` itself (the same entity, see `same_entity`).
+pub fn paste_source(world: &World, source: Target, target: Target) -> Option<Target> {
+    if same_entity(&source, &target) {
+        return None;
+    }
+    Some(match world.movers.get(&source.unit) {
+        Some(mover) => Target { x: mover.x, y: mover.y, ..source },
+        None => source,
+    })
+}
+
+/// The prototype of the car (kind `car`) that the mover `unit` is, None for any other mover or unit.
+fn car_proto(world: &World, unit: u64) -> Option<&EntityProto> {
+    let mover = world.movers.get(&unit)?;
+    world.entity_protos.get(&mover.proto).filter(|p| p.kind == "car")
+}
+
 /// The entity a hovered target is: its prototype's name and facing, found by `find_hovered`. A ghost
-/// is the entity it stands for.
+/// is the entity it stands for. A car is its prototype's name, facing north.
 fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
+    if let Some(car) = car_proto(world, t.unit) {
+        return Some((car.name.clone(), 0));
+    }
     let (e, _) = highlight::find_hovered(world, t)?;
     let proto = world.entity_protos.get(&e.ghost.unwrap_or(e.proto))?;
     Some((proto.name.clone(), e.dir))
 }
 
+/// The slots a hand stack can be in now: the character's main inventory and trash, and the chest of the world's screen
+/// (none when the screen has no chest). A machine's screen gives its joined slots instead (see `Slots::machine`).
+pub fn slots_of(world: &World) -> Slots<'_> {
+    let machine = world.screen.as_ref().is_some_and(|s| {
+        world.entity_protos.get(&s.proto).is_some_and(|p| crate::machine::Kind::of(&p.kind).is_some())
+    });
+    let chest = match &world.screen {
+        Some(_) if machine => world.screen_slots.as_slice(),
+        screen => screen.as_ref().and_then(crate::chest::chest_slots).unwrap_or(&[]),
+    };
+    Slots { main: &world.main_slots, trash: &world.trash_slots, chest, machine }
+}
+
 /// Whether the entity under `t` is something built, or a corpse with items, as far as its type says: not for
-/// what grows or lies on the map, nor for a ghost. A fast transfer drag and a paste pass over those.
+/// what grows or lies on the map, nor for a ghost. A car is built. A fast transfer drag and a paste pass over those.
 fn is_building(world: &World, t: &Target) -> bool {
+    if car_proto(world, t.unit).is_some() {
+        return true;
+    }
     highlight::find_hovered(world, t).is_some_and(|(e, proto)| {
         // (A dead character's corpse does hold items: its type is `character-corpse`.)
         let without =
@@ -2749,7 +2955,7 @@ fn build_json_of(p: &Preview, hand: &Hand, mirrors: bool, slots: &[Slot], super_
         ghost: p.ghost,
         super_forced,
         mirror: hand.mirror && mirrors,
-        slot: if p.ghost { None } else { held_slot(slots, &p.item) },
+        slot: if p.ghost { None } else { crate::hand::slot_of(hand, slots, &p.item) },
         replace_exit: None,
         exit: None,
         take_belt: false,
@@ -3914,7 +4120,7 @@ mod tests {
     #[test]
     fn a_build_command_takes_the_spot_facing_and_slot_of_the_preview() {
         let slots = [None, Some(("transport-belt".to_string(), 9))];
-        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
+        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false, from_slot: None, stack: None };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, false);
         let Command::Build {
             item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt, ..
@@ -3940,7 +4146,7 @@ mod tests {
     #[test]
     fn a_ghost_build_is_super_forced_when_asked_and_takes_no_slot() {
         let slots = [None, Some(("transport-belt".to_string(), 9))];
-        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
+        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false, from_slot: None, stack: None };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, true);
         let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, .. } =
             build_json_of(&p, &hand, false, &slots, true)
@@ -3956,7 +4162,7 @@ mod tests {
     #[test]
     fn a_flipped_hand_mirrors_only_an_entity_that_mirrors() {
         let slots: [Slot; 0] = [];
-        let hand = Hand { item: Some("pump".into()), dir: 0, mirror: true };
+        let hand = Hand { item: Some("pump".into()), dir: 0, mirror: true, from_slot: None, stack: None };
         let p = preview("pump", "pump", [0.5, 0.5], 0, false);
         let mirrored = |mirrors| match build_json_of(&p, &hand, mirrors, &slots, false) {
             Command::Build { mirror, .. } => mirror,
@@ -4036,6 +4242,35 @@ mod tests {
         assert!(!is_building(&w, &target(99, 3, 12.0, 12.0)), "nothing there");
         w.entity_protos.get_mut(&3).unwrap().kind = "tree".into();
         assert!(!is_building(&w, &target(7, 3, 12.0, 12.0)), "a tree");
+    }
+
+    #[test]
+    fn a_car_is_built_and_named_facing_north_and_another_mover_is_not() {
+        let mut w = chest_world();
+        w.entity_protos.insert(5, proto("car", "car"));
+        w.entity_protos.insert(6, proto("character", "character"));
+        w.movers.insert(40, unleashed_world::Mover { proto: 5, x: 2560, y: 2560, orientation: Some(250) });
+        w.movers.insert(41, unleashed_world::Mover { proto: 6, x: 2560, y: 2560, orientation: None });
+        assert!(is_building(&w, &target(40, 5, 10.0, 10.0)), "a car");
+        assert_eq!(
+            target_entity(&w, &target(40, 5, 10.0, 10.0)),
+            Some(("car".into(), 0)),
+            "facing north, whatever its turn"
+        );
+        assert!(!is_building(&w, &target(41, 6, 10.0, 10.0)), "a character is not built");
+    }
+
+    #[test]
+    fn a_paste_from_a_moved_car_takes_its_place_and_is_not_onto_itself() {
+        let mut w = chest_world();
+        w.entity_protos.insert(5, proto("car", "car"));
+        w.movers.insert(40, unleashed_world::Mover { proto: 5, x: 3000, y: 2000, orientation: None });
+        let copied = target(40, 5, 10.0, 10.0);
+        let got = paste_source(&w, copied, target(7, 3, 12.0, 12.0)).expect("another entity");
+        assert_eq!((got.unit, got.x, got.y), (40, 3000, 2000), "the car's current place, not where it was copied");
+        assert_eq!(paste_source(&w, copied, target(40, 5, 12.0, 12.0)), None, "the car itself, moved or not");
+        let chest = target(7, 3, 12.0, 12.0);
+        assert_eq!(paste_source(&w, chest, target(8, 9, 20.0, 12.0)), Some(chest), "a building keeps its place");
     }
 
     #[test]
