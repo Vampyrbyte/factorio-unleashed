@@ -811,11 +811,11 @@ impl App {
         self.script_at(rect);
     }
 
-    /// Puts the script's mouse over a part of the open inserter's or splitter's window, or over a size's place on its
+    /// Puts the script's mouse over a part of the open settings window (an inserter's, splitter's, turret's or pump's), or over a size's place on its
     /// slider. Only while such a window is shown and has the part; otherwise it logs an error and the mouse stays.
     fn script_setting(&mut self, spot: SettingSpot) {
         let (Some(settings), Some(layout)) = (self.chest_settings(), self.chest_layout()) else {
-            log::info!("script: error: no inserter or splitter window is open, so {spot} isn't under the mouse");
+            log::info!("script: error: no window with settings is open, so {spot} isn't under the mouse");
             return;
         };
         let rect = match spot {
@@ -1722,7 +1722,7 @@ impl App {
                     title: game.words().map_or("", |w| w.ui("gui-assembling-machine", "select-recipe")),
                 });
                 changed |= self.chooser.update(ui, renderer, game.gui_db(), chooser_view.as_ref());
-                // The item picker over a filter slot of an inserter or a splitter, drawn after the chooser's quads.
+                // The picker over a filter or target slot, drawn after the chooser's quads.
                 let picker_view = match (self.picker.as_ref(), picker_slot, game.gui_db()) {
                     (Some(open), Some(slot), Some(gui)) => Some(picker::View {
                         size: renderer.size(),
@@ -2449,7 +2449,7 @@ impl App {
         machine_rows(game, screen, 0.0, &self.setting_widths)?.cells.into_iter().find(|cell| cell.slot == Some(place))
     }
 
-    /// The settings of the open inserter or splitter's window, while it is shown.
+    /// The settings of the open window (an inserter's, splitter's, turret's or pump's), while it is shown.
     fn chest_settings(&self) -> Option<settings::Settings> {
         let game = self.game.as_ref()?;
         let screen = self.chest_screen()?;
@@ -2671,7 +2671,7 @@ impl App {
                 }
                 self.window_slot(button, (role, slot));
             }
-            // A setting of an inserter or a splitter: what it sends, as the table says (see `settings::press`).
+            // A setting of the window: what it sends, as the table says (see `settings::press`).
             Some(chest::Hit::Setting(part)) => {
                 if plain {
                     self.chest_aiming = false;
@@ -3244,6 +3244,7 @@ impl ApplicationHandler for App {
                 self.inventory_held.forget();
                 self.chest_held.forget();
                 self.sliding = None;
+                self.target_press = None;
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 // A wheel's notch is one step (at least one, for a fraction of one); a touchpad's pixels

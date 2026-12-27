@@ -403,7 +403,7 @@ pub fn set_chosen(settings: &Settings, source: Source, unit: u64, n: u32, name: 
     }
 }
 
-/// The command that puts `item` ("" clears) in filter slot `n` (from 1) of the open inserter or splitter `unit`. None
+/// The command that puts `item` ("" clears) in filter slot `n` (from 1) of the open `unit` (an inserter, splitter or pump). None
 /// when nothing changes hands: the filters are off, or there is no such slot. A filter set while the output priority is
 /// none also sets that priority to left, in the same command.
 pub fn set_filter(settings: &Settings, unit: u64, n: u32, item: &str) -> Option<Command> {
@@ -491,7 +491,7 @@ pub fn inside_border(rect: [f64; 4], edge: f64) -> [f64; 4] {
     [rect[0] + edge, rect[1] + edge, rect[2] - 2.0 * edge, rect[3] - 2.0 * edge]
 }
 
-/// What a press on `part` does, for the open inserter or splitter `unit`: `button` and the modifiers `with` (see
+/// What a press on `part` does, for the open `unit`: `button` and the modifiers `with` (see
 /// `inventory::Modifiers`) and the item in the hand (`held`). A plain left press is the click; a right press on a filter
 /// slot (plain or with Shift) clears it. Nothing else is sent (the table in the brief): a filter's slot is for the
 /// filters being on, a word for its priority being on, and no press counts with Ctrl, Alt or Shift (other than a

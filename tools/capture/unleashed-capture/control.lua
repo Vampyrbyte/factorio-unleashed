@@ -2446,7 +2446,7 @@ local function machine_state(surface, x, y)
     pump = {},
   })[e.type]
   -- An ammo turret's ammo is the inventory number of its fuel, so it has no fuel or burnt slots of its own.
-  local turret = TURRET_TYPES[e.type] and e.type == "ammo-turret"
+  local turret = e.type == "ammo-turret"
   local slots = {
     input = places(names.input),
     output = places(names.output),
