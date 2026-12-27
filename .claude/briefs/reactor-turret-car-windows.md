@@ -35,7 +35,7 @@ y is from the right panel's top, x from its left. Rows start at 196; the content
 
 ## V1: The windows' rows
 
-**Files:** `client/crates/protocol/src/lib.rs`, `client/crates/protocol/src/messages.rs`, `client/crates/world/src/screen.rs`, `client/crates/assets/src/gui.rs`, `client/crates/app/src/{machine,chest,inventory,hand,main,input_script}.rs`.
+**Files:** `client/crates/protocol/src/lib.rs`, `client/crates/protocol/src/messages.rs`, `client/crates/world/src/screen.rs`, `client/crates/assets/src/gui.rs`, `client/crates/app/src/{machine,chest,inventory,hand,main,input_script,graphics}.rs`.
 
 **Interfaces**
 ```rust
@@ -79,10 +79,11 @@ pub fn temperature_text(word: &str, unit: &str, hundredths: u32) -> String
 
 // app chest.rs
 // Layout: + field `alone: bool`; Layout::sized takes `alone: bool` as its last parameter; Layout::new passes false.
+// It then has eight parameters: give it `#[allow(clippy::too_many_arguments)]`, as Geometry::new has.
 ```
 
 **Steps**
-1. **Roles.** Add the three to `Role` and `Role::name`. In `hand.rs` and `inventory.rs`, and in `Geometry::slot`, put them in the arms that list the machine roles (empty list, `None`). In `input_script.rs`, `machine` also takes `turret_ammo`, `car_ammo` and `trunk`; add them to its error text.
+1. **Roles.** Add the three to `Role` and `Role::name`. In `hand.rs` and `inventory.rs`, in `Geometry::slot`, and in `main.rs`'s two matches that list every role (near lines 730 and 1951), put them in the arms that list the machine roles (empty list, `None`, 0). In `input_script.rs`, `machine` also takes `turret_ammo`, `car_ammo` and `trunk`; add them to its error text.
 2. **Decoding.** In `gui()`: `temperature: num("tc")`, and `guns` from the array's strings (missing or `{}`: empty).
 3. **`GuiDb::heat`.** For each `reactor`: from its `heat_buffer`. For each `boiler` whose `energy_source.type` is `heat`: from its `energy_source`. `start` is `default_temperature`, 15 when missing; `max` is `max_temperature`; a prototype without `max_temperature`, or with `max <= start`, is left out.
 4. **`Machine::new`.** With the existing `Rows::end` and `Rows::next`:
@@ -101,7 +102,8 @@ pub fn temperature_text(word: &str, unit: &str, hundredths: u32) -> String
    - `Class::Ammo` empty: `gui.sprites.get("empty_ammo_slot")` at `EMPTY_ALPHA`.
    - The guns: `gui.icons` by name, drawn with `ui.icon` at the rectangle's top left, opacity 1.
    - The trunk's label: `words.ui("gui-car", "trunk")`, font `default`, white, at (`LEFT`, `trunk_label`), as the other labels.
-10. `cell_subject` in `tooltip.rs` needs no change (an empty ammo or trunk cell has no box).
+10. **The preview of a car.** `Graphics::entity_picture` resolves the default selector, which leaves out a car's turret. For an entity whose `mover` is of `MoverKind::Car`, resolve with `pose: pose::RUNNING` (the pose the world draws cars with; the rest of the selector stays default: north, first frame). Other entities as now.
+11. `cell_subject` in `tooltip.rs` needs no change (an empty ammo or trunk cell has no box).
 
 **Tests** (each a unit test beside the code)
 - `Role` names, and the round trip of `Parts` over a car: `fuel` 1, `car_ammo` 1, `trunk` 80 gives places 1, 2, 3 to 82; `wire` turns a joined `Move` from place 3 into `Role::Trunk`, slot 1.
@@ -113,14 +115,14 @@ pub fn temperature_text(word: &str, unit: &str, hundredths: u32) -> String
 - Car with `fuel` 1, `car_ammo` 1, `trunk` 80, one gun: dividers `[244, 336]`, gun `[16, 256, 32, 32]`, ammo cell `[12, 288, 40, 40]`, `trunk_label` 358, first trunk cell `[12, 376, 40, 40]`, trunk cell 80 at `[372, 656, 40, 40]`, bottom 696.
 - A car without fuel and guns: no dividers, `trunk_label` 206, first trunk cell at y 224.
 - `temperature_text("Temperature", "°C", 12973)` is `Temperature: 129.73 °C`, and 1500 gives `15.00`.
-- Layout alone with content bottom 220 at (1856, 1016), scale 1, bar height 96: window `[704, 318, 448, 284]`; `panel(1)` `[716, 358, 424, 232]`; the title at x 716; the close button's right at 1140; a point over where the character's slots would be hits nothing but the window or is outside; `Geometry::slot(Role::Main, 1)` is `None`.
+- Layout alone with content bottom 220 at (1856, 1016), scale 1, bar height 96: window `[704, 318, 448, 284]`; `panel(1)` `[716, 358, 424, 232]`; the title at x 716; the close button's right at 1140; `hit((748.0, 414.0), &[])` is `Some(Hit::Window)` (a character's slot would be there); `Geometry::slot(Role::Main, 1)` is `None`.
 - `input_script` reads `{"machine": ["trunk", 3]}`.
 
 ---
 
 ## V2: Cars under the cursor, and the checks' state
 
-**Files:** `client/crates/app/src/{pick,game,highlight}.rs`, `tools/capture/unleashed-capture/control.lua`.
+**Files:** `client/crates/app/src/{pick,game,highlight,control}.rs`, `tools/capture/unleashed-capture/control.lua`.
 
 **Why:** `pick::pick` looks only at the chunks' entities, so a car can't be hovered, opened, filled by Ctrl+click or mined.
 
@@ -130,11 +132,13 @@ pub fn temperature_text(word: &str, unit: &str, hundredths: u32) -> String
    Mention the cars in the function's comment.
 2. **`is_building`** in `game.rs`: also true when `t.unit` is in `world.movers` and that mover's prototype is of kind `car`.
 3. **`target_entity`** in `game.rs`: a car's mover gives its prototype's name and direction 0 (so Q over a car takes the car's item).
-4. **`highlight::secondary`** needs no change: `find_hovered` finds no entity for a car, so it has no marks. Say so in its comment only if a reader would wonder.
-5. **`machine_state`** in `control.lua` (what the automatic checks read back): add the types `reactor`, `ammo-turret` and `car`, and three slot lists: `turret_ammo` from the inventory `turret_ammo`, `car_ammo` from `car_ammo`, `trunk` from `car_trunk`. An entity type without one gives an empty list, as now.
+4. **`highlight.rs`** needs no code: a hovered car has no marks (`find_hovered` finds no entity). An inserter's pickup or drop box round a car standing there is now drawn, which is intended.
+5. **A moving car is one entity.** `Target` holds the position, so a driving car would count as a new entity at each message, and a held Ctrl+click or paste would act again and again. In `control.rs` add `fn same_entity(a: &Target, b: &Target) -> bool`: the same non-zero `unit`, else equal in full. Use it in `EachEntity::due` and `RepairHold::due` instead of `==`; both still return the newest target.
+6. **`machine_state`** in `control.lua` (what the automatic checks read back): add the types `reactor`, `ammo-turret` and `car` to its search, and to its table by type: `reactor = {}`, `["ammo-turret"] = { turret_ammo = { "turret_ammo" } }`, `car = { car_ammo = { "car_ammo" }, trunk = { "car_trunk" } }`. The slots gain `turret_ammo`, `car_ammo` and `trunk`, each `places(names.<the same>)`. `fuel` and `burnt` are `{}` for an `ammo-turret` (its ammo has the same inventory number as fuel).
 
 **Tests**
 - `pick`: a car facing north (box -0.7, -1, 0.7, 1 at 10, 10) is picked at (10.6, 10.9) and not at (10.9, 10.6); with orientation 250 the other way round, and `sel` is `[9, 9.3, 11, 10.7]` within 0.001; a `character` mover is never picked; a chest under the same point that is smaller wins.
+- `EachEntity`: a target with the same unit at another place isn't due again; one with unit 0 at another place is.
 - `is_building` is true for a car's target and false for a unit in `movers` of another kind.
 - `target_entity` for a car gives its name and 0.
 
