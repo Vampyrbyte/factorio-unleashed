@@ -13,7 +13,8 @@
 //! `{"setting": NAME}` (the mouse over a part of the open inserter's or splitter's window: `use_filters`, `filter_mode`,
 //! `whitelist`, `blacklist`, `hand_size`, `input_priority`, `output_priority`, `input_left`, `input_middle`, `input_right`,
 //! `output_left`, `output_middle` or `output_right`; `["filter", N]` for filter slot N, `["size", N]` for the place of
-//! size N on its slider, `["target", N]` for target slot N of an open turret, and `ignore-unlisted` for its
+//! size N on its slider, `["target", N]` for target slot N of an open turret, `["flush", N]` for flush button N (1 to 3)
+//! of an open storage tank or pipe, `["system", N]` for row N of its fluid system, and `ignore-unlisted` for its
 //! "Ignore unlisted targets" box), `{"recipe": NAME}` (the mouse over that recipe's cell in the crafting panel, its group's tab open and its row in
 //! view), `{"craft_tab": GROUP}` (the mouse over that group's tab, while the window is open) and `{"queue": N}` (the
 //! mouse over entry N, from 1, of the crafting queue),
@@ -430,22 +431,26 @@ fn parse_step(v: &Value) -> Result<Step> {
     })
 }
 
-/// A `setting` step's value: a part's name (see [`part_named`]), or `["filter", N]`, `["size", N]` or `["target", N]` with
-/// N from 1.
+/// A `setting` step's value: a part's name (see [`part_named`]), or `["filter", N]`, `["size", N]`, `["target", N]`,
+/// `["flush", N]` (N from 1 to 3) or `["system", N]` with N from 1.
 fn setting_spot(value: &Value) -> Result<SettingSpot> {
     if let Some(pair) = value.as_array() {
         let [name, n] = pair.as_slice() else {
-            bail!("setting needs a name, or [\"filter\", \"size\" or \"target\", N]");
+            bail!("setting needs a name, or [\"filter\", \"size\", \"target\", \"flush\" or \"system\", N]");
         };
         let n = window_slot(n, "setting")?;
         return match name.as_str() {
             Some("filter") => Ok(SettingSpot::Part(Part::Filter(n))),
             Some("size") => Ok(SettingSpot::Size(n)),
             Some("target") => Ok(SettingSpot::Part(Part::Target(n))),
-            _ => bail!("setting needs filter, size or target with a number, not {name}"),
+            Some("flush") if (1..=3).contains(&n) => Ok(SettingSpot::Part(Part::Flush(n))),
+            Some("system") => Ok(SettingSpot::Part(Part::SystemFluid(n))),
+            _ => bail!("setting needs filter, size, target, flush (1 to 3) or system with a number, not {name}"),
         };
     }
-    let name = value.as_str().context("setting needs a name, or [\"filter\", \"size\" or \"target\", N]")?;
+    let name = value
+        .as_str()
+        .context("setting needs a name, or [\"filter\", \"size\", \"target\", \"flush\" or \"system\", N]")?;
     let part = part_named(name).with_context(|| format!("unknown setting {name:?}"))?;
     Ok(SettingSpot::Part(part))
 }
@@ -509,6 +514,22 @@ mod tests {
         assert_eq!(Step::Setting(SettingSpot::Part(Part::IgnoreUnlisted)).to_string(), "setting ignore-unlisted");
         let err = Script::parse(r#"{"steps": [{"setting": ["target", 0]}]}"#).err();
         assert!(err.is_some(), "a target from 1");
+    }
+
+    #[test]
+    fn a_setting_names_a_tank_s_flush_button_or_system_row() {
+        let script = Script::parse(r#"{"steps": [{"setting": ["flush", 2]}, {"setting": ["system", 4]}]}"#).unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                Step::Setting(SettingSpot::Part(Part::Flush(2))),
+                Step::Setting(SettingSpot::Part(Part::SystemFluid(4))),
+            ]
+        );
+        for bad in [r#"["flush", 4]"#, r#"["flush", 0]"#, r#"["system", 0]"#] {
+            let text = format!(r#"{{"steps": [{{"setting": {bad}}}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} is refused");
+        }
     }
 
     #[test]

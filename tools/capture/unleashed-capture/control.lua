@@ -1987,6 +1987,7 @@ local function place_entity(surface, cx, cy, p, missing)
       table.insert(storage.blasts, { tick = game.tick + tonumber(p.blast_after), surface = surface.index, position = e.position })
     end
   end
+  return ok and e or nil
 end
 
 -- Lays one item on the ground at the entry's spot (one with "stack", the item's name; see play_setup).
@@ -2003,14 +2004,23 @@ end
 -- Builds each entry of a setup's `place` list: an entity, a tile entry (one with "tile", see place_floor), or an
 -- item on the ground (one with "stack", see place_item_on_ground).
 local function place_entities(surface, cx, cy, list, missing)
+  local fluids = {}
   for _, p in ipairs(list or {}) do
     if p.tile ~= nil then
       place_floor(surface, cx, cy, p, missing)
     elseif p.stack ~= nil then
       place_item_on_ground(surface, cx, cy, p, missing)
     else
-      place_entity(surface, cx, cy, p, missing)
+      local e = place_entity(surface, cx, cy, p, missing)
+      if e and type(p.fluid) == "table" then
+        fluids[#fluids + 1] = { e = e, name = tostring(p.fluid[1]), amount = tonumber(p.fluid[2]) or 0 }
+      end
     end
+  end
+  -- A fluid is set once every entity is in place: a pipeline's share is the box it is set in.
+  for _, f in ipairs(fluids) do
+    local ok = pcall(function() f.e.set_fluid(1, { name = f.name, amount = f.amount }) end)
+    if not ok then missing[#missing + 1] = "fluid " .. f.name end
   end
 end
 
@@ -2116,6 +2126,8 @@ end
 -- keeps the crafts from finishing while the case runs.
 -- It also calms the enemies within 200 tiles of the spot (calm_enemies), so no attack disturbs the case.
 -- A `place` entity may have "force": "enemy", built for the enemy force instead of the player's.
+-- A `place` entity may have "fluid": [NAME, AMOUNT]: after every entry is placed, its box 1 (its share of its pipeline)
+-- is set to that fluid with set_fluid (one that can't be set is added to `missing` as "fluid NAME").
 -- "guns": [[GUN, AMMO, COUNT], ...] sets the character's guns (see set_guns). "fight": true turns the cease-fires
 -- between the player and the enemy off after calm_enemies, and sets the player's bullet and grenade
 -- modifiers to 0 (fight_enemies).
@@ -2389,6 +2401,21 @@ local function pump_settings(e)
   return { filter = okf and filter_name(filter) or "" }
 end
 
+-- A storage tank's or pipe's fluid: the entity's own (its box 1), else its pipeline's, and their amounts in whole units
+-- (rounded): `amount` the entity's own and `pipeline` its pipeline's. Read by pcall.
+local function tank_settings(e)
+  local okf, own = pcall(function() return e.get_fluid(1) end)
+  local okp, pipe = pcall(function() return e.has_fluid_segment(1) and e.get_fluid_segment_fluid(1) or nil end)
+  own = okf and own or nil
+  pipe = okp and pipe or nil
+  local src = own or pipe
+  return {
+    fluid = src and src.name or "",
+    amount = math.floor(((own and own.amount) or 0) + 0.5),
+    pipeline = math.floor(((pipe and pipe.amount) or 0) + 0.5),
+  }
+end
+
 -- The turret types: the ammo, electric and fluid turrets. An electric or fluid turret has no inventories of its own.
 local TURRET_TYPES = { ["ammo-turret"] = true, ["electric-turret"] = true, ["fluid-turret"] = true }
 
@@ -2401,7 +2428,7 @@ local function machine_state(surface, x, y)
     area = { { x, y }, { x + 1, y + 1 } },
     type = {
       "assembling-machine", "furnace", "lab", "mining-drill", "boiler", "reactor", "ammo-turret", "electric-turret",
-      "fluid-turret", "car", "inserter", "splitter", "lane-splitter", "pump",
+      "fluid-turret", "car", "inserter", "splitter", "lane-splitter", "pump", "storage-tank", "pipe", "pipe-to-ground",
     },
   }
   local e = found[1]
@@ -2444,6 +2471,9 @@ local function machine_state(surface, x, y)
     splitter = {},
     ["lane-splitter"] = {},
     pump = {},
+    ["storage-tank"] = {},
+    pipe = {},
+    ["pipe-to-ground"] = {},
   })[e.type]
   -- An ammo turret's ammo is the inventory number of its fuel, so it has no fuel or burnt slots of its own.
   local turret = e.type == "ammo-turret"
@@ -2467,6 +2497,8 @@ local function machine_state(surface, x, y)
     settings = turret_settings(e)
   elseif e.type == "pump" then
     settings = pump_settings(e)
+  elseif e.type == "storage-tank" or e.type == "pipe" or e.type == "pipe-to-ground" then
+    settings = tank_settings(e)
   end
   return slots, (okr and recipe) and recipe.name or "", settings
 end

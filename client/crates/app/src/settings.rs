@@ -1,19 +1,20 @@
-//! The settings of an open inserter or splitter, as its window shows them below the preview: an inserter's hand, its
-//! filters with their mode, and its hand size; a splitter's input and output priorities and its filter. The rows'
+//! The settings of an open inserter, splitter, turret, pump, storage tank or pipe, as its window shows them below the
+//! preview: an inserter's hand, its filters with their mode, and its hand size; a splitter's input and output
+//! priorities and its filter; a tank's fluid, pipeline and system with their flush buttons. The rows'
 //! rectangles, what the mouse is over and what a click sends are pure ([`Settings::parts`], [`press`], [`set_filter`]);
 //! [`draw_settings`] draws the rows through `ui`. Positions are the game's, at interface scale 1, from the right panel's
 //! top left (a row's `top` is its top, as `machine.rs` lays them out).
 
 use unleashed_assets::Words;
 use unleashed_assets::gui::{CheckStyle, FontStyle, GuiDb, Look, SwitchStyle};
-use unleashed_protocol::{Command, InserterSettings, Side, SplitterSettings, TurretTargets};
+use unleashed_protocol::{Command, Flush, InserterSettings, Side, SplitterSettings, TankState, TurretTargets};
 use unleashed_render::{Renderer, UiQuad};
 
 use crate::chest::{EMPTY_ALPHA, Layout};
 use crate::inventory::{self, Modifiers};
 use crate::picker::Source;
 use crate::quickbar::Button;
-use crate::ui::{BLACK, ICON, SLOT_INSET, Ui, WHITE};
+use crate::ui::{BLACK, FAINT, ICON, SLOT_INSET, Ui, WHITE};
 
 /// A checkbox's box, its text's x, and the space from the box's right edge to the text's (the box's width is 22 with
 /// the text's space, so the checkbox is 22 plus the text's width).
@@ -63,6 +64,22 @@ const TARGET_FRAME_W: f64 = 400.0;
 pub const TARGETS_H: f64 = 97.0;
 /// A pump's rows: the filter row's height (the "Select filter" word, then the slot 27 below the top).
 pub const PUMP_H: f64 = 67.0;
+/// A tank's rows, from its top: the flush buttons' place (x, their size and their tops), and the system's slots (ten a
+/// row, from `TANK_SLOTS_TOP`).
+const TANK_FLUSH_X: f64 = 384.0;
+const TANK_FLUSH_SIZE: f64 = 28.0;
+const TANK_FLUSH_TOPS: [f64; 3] = [76.0, 124.0, 172.0];
+const TANK_SLOTS_TOP: f64 = 208.0;
+const TANK_SLOTS_PER_ROW: usize = 10;
+/// The fluid's icon's size, the "No fluid"/name's x, the percent's right edge, the bar's place (x, y, w, h), and the
+/// size of a tank's flush icon (the trash can).
+const TANK_ICON: f64 = 32.0;
+const TANK_NAME_X: f64 = 52.0;
+const TANK_PERCENT_END: f64 = 412.0;
+const TANK_BAR: [f64; 4] = [52.0, 24.0, 360.0, 8.0];
+const TANK_TRASH: f64 = 20.0;
+/// The gap between a label and its value.
+const VALUE_GAP: f64 = 8.0;
 
 /// The widths of the words the places depend on, in interface pixels, rounded up. Each is 0 when its font or style is
 /// missing.
@@ -138,6 +155,10 @@ pub enum Part {
     Target(u32),
     /// A turret's "Ignore unlisted targets" box or text.
     IgnoreUnlisted,
+    /// A storage tank's or pipe's flush button, from 1 (its own share), 2 (the pipeline) and 3 (the fluid system).
+    Flush(u32),
+    /// A row of the fluid system's contents, from 1 (the fluid of that row is flushed from the system).
+    SystemFluid(u32),
 }
 
 /// The settings' rows of a window: their tops, and what they show.
@@ -152,6 +173,8 @@ pub enum Settings {
     Turret { top: f64, now: TurretTargets, widths: Widths },
     /// A pump: its filter's row's top, the fluid it filters ("" for none) and the widths.
     Pump { top: f64, filter: String, widths: Widths },
+    /// A storage tank or pipe: its rows' top and what it holds (its fluid, pipeline and system).
+    Tank { top: f64, now: TankState },
 }
 
 /// The hand size the slider has at `x` (right panel pixels) for the largest size `max`, from 1 to `max`.
@@ -207,6 +230,7 @@ impl Settings {
             Settings::Splitter { input, output, widths, .. } => splitter_parts(*input, *output, widths),
             Settings::Turret { top, now, widths } => turret_parts(*top, now, widths),
             Settings::Pump { top, .. } => pump_parts(*top),
+            Settings::Tank { top, now } => tank_parts(*top, now),
         }
     }
 
@@ -267,7 +291,7 @@ impl Settings {
         let item = match self {
             Settings::Inserter { now, .. } => now.filters.get((n as usize).checked_sub(1)?)?.as_str(),
             Settings::Splitter { now, .. } => (n == 1).then_some(now.filter.as_str())?,
-            Settings::Turret { .. } => return None,
+            Settings::Turret { .. } | Settings::Tank { .. } => return None,
             Settings::Pump { filter, .. } => (n == 1).then_some(filter.as_str())?,
         };
         (!item.is_empty()).then_some(item)
@@ -313,6 +337,28 @@ fn pump_parts(top: f64) -> Vec<(Part, [f64; 4])> {
     vec![(Part::Filter(1), [LEFT, top + 27.0, SLOT, SLOT])]
 }
 
+/// A tank's parts: its three flush buttons (the system's only with a system) and the system's slots, one a fluid.
+fn tank_parts(top: f64, now: &TankState) -> Vec<(Part, [f64; 4])> {
+    let mut out = Vec::new();
+    for (i, y) in TANK_FLUSH_TOPS.iter().enumerate() {
+        let n = i as u32 + 1;
+        if n < 3 || now.system.is_some() {
+            out.push((Part::Flush(n), [TANK_FLUSH_X, top + y, TANK_FLUSH_SIZE, TANK_FLUSH_SIZE]));
+        }
+    }
+    for n in 1..=now.system.as_ref().map_or(0, Vec::len) {
+        let (col, row) = ((n - 1) % TANK_SLOTS_PER_ROW, (n - 1) / TANK_SLOTS_PER_ROW);
+        let at = [LEFT + SLOT * col as f64, top + TANK_SLOTS_TOP + SLOT * row as f64, SLOT, SLOT];
+        out.push((Part::SystemFluid(n as u32), at));
+    }
+    out
+}
+
+/// The rectangle of a tank's flush button `index` (0 to 2) at `top`.
+fn flush_rect(top: f64, index: usize) -> [f64; 4] {
+    [TANK_FLUSH_X, top + TANK_FLUSH_TOPS[index], TANK_FLUSH_SIZE, TANK_FLUSH_SIZE]
+}
+
 /// A turret's parts: its target slots (the listed ones and the empty one after them, ten at most) and its checkbox.
 fn turret_parts(top: f64, now: &TurretTargets, w: &Widths) -> Vec<(Part, [f64; 4])> {
     let mut out = Vec::new();
@@ -356,6 +402,9 @@ pub enum Action {
     /// A plain left press on a turret's target slot with an empty hand: the picker opens for it when the button is let go
     /// on the same slot (the caller decides, see `App`).
     PickOnRelease(u32),
+    /// A left press on an enabled flush button or system row: the flush is sent when the button is let go on the same
+    /// part (see [`flush_command`]).
+    FlushOnRelease(Part),
 }
 
 /// Whether the filters of the window are in use: an inserter's "Use filters" is on, a splitter's filter always is.
@@ -363,7 +412,7 @@ fn filters_on(settings: &Settings) -> bool {
     match settings {
         Settings::Inserter { now, .. } => now.use_filters,
         Settings::Splitter { .. } | Settings::Pump { .. } => true,
-        Settings::Turret { .. } => false,
+        Settings::Turret { .. } | Settings::Tank { .. } => false,
     }
 }
 
@@ -372,7 +421,7 @@ fn slot_count(settings: &Settings) -> u32 {
     match settings {
         Settings::Inserter { now, .. } => now.filters.len() as u32,
         Settings::Splitter { .. } | Settings::Pump { .. } => 1,
-        Settings::Turret { .. } => 0,
+        Settings::Turret { .. } | Settings::Tank { .. } => 0,
     }
 }
 
@@ -421,7 +470,7 @@ pub fn set_filter(settings: &Settings, unit: u64, n: u32, item: &str) -> Option<
             Some(Command::SetSplitter { unit, input: None, output, filter: Some(item.to_string()) })
         }
         Settings::Pump { .. } => Some(Command::SetPump { unit, fluid: item.to_string() }),
-        Settings::Turret { .. } => None,
+        Settings::Turret { .. } | Settings::Tank { .. } => None,
     }
 }
 
@@ -539,6 +588,12 @@ pub fn press(
             let ignore = Some(!now.ignore);
             Action::Send(Command::SetTargets { unit, list: None, ignore })
         }
+        // Any modifiers and whatever is in the hand: only the button and the part being enabled count.
+        (Settings::Tank { now, .. }, Part::Flush(_) | Part::SystemFluid(_))
+            if button == Button::Left && flush_on(now, part) =>
+        {
+            Action::FlushOnRelease(part)
+        }
         _ => Action::Nothing,
     }
 }
@@ -616,6 +671,15 @@ pub fn log_line(command: &Command) -> Option<String> {
             Some(format!("window: splitter set {}", fields.join(" ")).trim_end().to_string())
         }
         Command::SetPump { fluid, .. } => Some(format!("window: pump set f={fluid}")),
+        Command::Flush { what, .. } => {
+            let (pipe, fluid) = match what {
+                Flush::This => (0, None),
+                Flush::Pipeline => (1, None),
+                Flush::System(fluid) => (2, fluid.as_ref()),
+            };
+            let f = fluid.map(|f| format!(" f={f}")).unwrap_or_default();
+            Some(format!("window: tank flush pipe={pipe}{f}"))
+        }
         Command::SetTargets { list, ignore, .. } => {
             let mut fields = Vec::new();
             if let Some(list) = list {
@@ -628,6 +692,91 @@ pub fn log_line(command: &Command) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Whether a tank's flush part is enabled: button 1 with fluid in the entity, 2 with fluid in the pipeline, 3 with a
+/// system, and a system row when the system has that row.
+fn flush_on(now: &TankState, part: Part) -> bool {
+    match part {
+        Part::Flush(1) => now.amount > 0,
+        Part::Flush(2) => now.pipeline > 0,
+        Part::Flush(3) => now.system.as_ref().is_some_and(|s| !s.is_empty()),
+        Part::SystemFluid(n) => now.system.as_ref().is_some_and(|s| (n as usize) >= 1 && (n as usize) <= s.len()),
+        _ => false,
+    }
+}
+
+/// The fluid of a tank's system row `n` (from 1), if the row is there.
+pub fn system_fluid(settings: &Settings, n: u32) -> Option<&str> {
+    match settings {
+        Settings::Tank { now, .. } => now.system.as_ref()?.get((n as usize).checked_sub(1)?).map(|(f, _)| f.as_str()),
+        _ => None,
+    }
+}
+
+/// The command a tank's flush part sends when it is let go: button 1 empties the entity's share, 2 the pipeline, 3 the
+/// fluid system, and a system row the fluid of that row (from the system as shown now). None when the part is not
+/// enabled.
+pub fn flush_command(settings: &Settings, unit: u64, part: Part) -> Option<Command> {
+    let Settings::Tank { now, .. } = settings else { return None };
+    if !flush_on(now, part) {
+        return None;
+    }
+    let what = match part {
+        Part::Flush(1) => Flush::This,
+        Part::Flush(2) => Flush::Pipeline,
+        Part::Flush(3) => Flush::System(None),
+        Part::SystemFluid(n) => Flush::System(Some(system_fluid(settings, n)?.to_string())),
+        _ => return None,
+    };
+    Some(Command::Flush { unit, what })
+}
+
+/// Cuts `x` down to Factorio's fixed-point steps (1/65536), as its amounts are: a value that isn't a sum of powers of two
+/// reads just below itself.
+fn cut(x: f64) -> f64 {
+    (x * 65536.0).floor() / 65536.0
+}
+
+/// A tank's or pipe's percent: `amount` of `capacity` (both in whole units) cut down to a whole percent; 0 with no
+/// capacity.
+pub fn percent_text(amount: f64, capacity: f64) -> String {
+    if capacity <= 0.0 {
+        return "0%".to_string();
+    }
+    format!("{}%", (cut(amount / capacity) * 100.0).floor() as u64)
+}
+
+/// The contents text `A of C`: `amount` (whole units) cut and rounded, with two decimals below 10, one below 100 and
+/// none from 100; and the capacity, whole.
+pub fn contents_text(amount: f64, capacity: u64) -> String {
+    let a = cut(amount);
+    let a = if a < 10.0 {
+        format!("{a:.2}")
+    } else if a < 100.0 {
+        format!("{a:.1}")
+    } else {
+        format!("{a:.0}")
+    };
+    format!("{a} of {capacity}")
+}
+
+/// A fluid system row's amount: `amount` (whole units) cut, then cut off: below 100 one decimal with ".0" dropped, from
+/// 100 the whole part as a count (`ui::short_count`).
+pub fn slot_text(amount: f64) -> String {
+    let c = cut(amount);
+    if c >= 100.0 {
+        return crate::ui::short_count(c.floor() as u32);
+    }
+    let tenths = (c * 10.0).floor() as u64;
+    if tenths.is_multiple_of(10) { (tenths / 10).to_string() } else { format!("{}.{}", tenths / 10, tenths % 10) }
+}
+
+/// A temperature in tenths of a degree as text: "15 °C", "165.4 °C" (".0" dropped).
+pub fn temperature_text(tenths: i32) -> String {
+    let sign = if tenths < 0 { "-" } else { "" };
+    let a = tenths.unsigned_abs();
+    if a.is_multiple_of(10) { format!("{sign}{} °C", a / 10) } else { format!("{sign}{}.{} °C", a / 10, a % 10) }
 }
 
 /// Asks for the pictures of the looks the settings draw, so that they show at once.
@@ -645,6 +794,15 @@ fn prepare(ui: &mut Ui, gui: &GuiDb) {
     }
     if let Some(b) = gui.buttons.get("red_slot_button") {
         looks.push(&b.normal);
+    }
+    if let Some(b) = gui.buttons.get("tool_button_flush_fluid") {
+        looks.extend([&b.normal, &b.hovered, &b.clicked, &b.disabled]);
+    }
+    if let Some(b) = gui.buttons.get("inventory_slot") {
+        looks.extend([&b.normal, &b.hovered, &b.clicked]);
+    }
+    if let Some(bar) = gui.bars.get("progressbar") {
+        looks.extend([&bar.background, &bar.bar]);
     }
     if let Some(b) = gui.buttons.get("slot_button") {
         looks.extend([&b.normal, &b.hovered, &b.selected]);
@@ -664,8 +822,9 @@ fn prepare(ui: &mut Ui, gui: &GuiDb) {
 }
 
 /// Draws a settings window's rows (see [`Settings`]) below its dividers: the hand, the filters and their mode, or the
-/// priorities and the filter, and the hand size's slider and number. `hovered` is the part the mouse is over, `picking`
-/// the filter slot whose picker is open. The hovered part's glow is kept in `glow`, to be drawn last by the caller.
+/// priorities and the filter, and the hand size's slider and number; a tank's fluid rows. `hovered` is the part the
+/// mouse is over, `pressed` the part a left press is held on, `picking` the filter slot whose picker is open, and `name`
+/// the entity's prototype name. The hovered part's glow is kept in `glow`, to be drawn last by the caller.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_settings<'a>(
     ui: &mut Ui,
@@ -674,14 +833,14 @@ pub fn draw_settings<'a>(
     words: &Words,
     settings: &Settings,
     layout: &Layout,
-    hovered: Option<Part>,
-    picking: Option<u32>,
+    view: SettingsView,
     out: &mut Vec<UiQuad>,
     glow: &mut Option<(&'a Look, [f64; 4])>,
 ) {
     prepare(ui, gui);
     let s = layout.scale();
-    let mut p = Painter { ui, renderer, gui, layout, out, glow, s, hovered, picking };
+    let SettingsView { hovered, pressed, picking, name } = view;
+    let mut p = Painter { ui, renderer, gui, layout, out, glow, s, hovered, picking, pressed };
     match settings {
         Settings::Inserter { hand, filters, size, now, widths } => {
             p.inserter(words, *hand, *filters, *size, now, widths);
@@ -691,7 +850,18 @@ pub fn draw_settings<'a>(
         }
         Settings::Turret { top, now, .. } => p.turret(words, *top, now),
         Settings::Pump { top, filter, .. } => p.pump(words, *top, filter),
+        Settings::Tank { top, now } => p.tank(words, name, *top, now),
     }
+}
+
+/// What the settings window shows of the mouse and the entity: the part the mouse is over, the part a left press is
+/// held on, the filter slot whose picker is open and the entity's prototype name.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SettingsView<'a> {
+    pub hovered: Option<Part>,
+    pub pressed: Option<Part>,
+    pub picking: Option<u32>,
+    pub name: &'a str,
 }
 
 /// What the window's drawing needs: the parts' interface, the layout and the glow kept for the end.
@@ -705,6 +875,7 @@ struct Painter<'a, 'b> {
     s: f64,
     hovered: Option<Part>,
     picking: Option<u32>,
+    pressed: Option<Part>,
 }
 
 impl<'a> Painter<'a, '_> {
@@ -990,6 +1161,145 @@ impl<'a> Painter<'a, '_> {
         if let Some(layers) = gui.fluid_icons.get(filter).filter(|_| !filter.is_empty()) {
             let icon_at = [at[0] + SLOT_INSET * self.s, at[1] + SLOT_INSET * self.s];
             self.ui.icon(self.out, layers, icon_at, self.s, 1.0);
+        }
+    }
+
+    /// The width of `text` in `font` in right panel units (0 without the font).
+    fn text_w(&mut self, font: Option<&FontStyle>, text: &str) -> f64 {
+        font.map_or(0.0, |f| f64::from(self.ui.text_width(f, f.size * self.s as f32, text))) / self.s
+    }
+
+    /// `text` in `font` with its right edge at `right` on `middle` (right panel coordinates), in `colour`.
+    fn text_right(&mut self, font: Option<&FontStyle>, right: f64, middle: f64, text: &str, colour: [f32; 4]) {
+        let x = right - self.text_w(font, text);
+        self.text(font, x, middle, text, colour);
+    }
+
+    /// A flush button at `part`'s rectangle: its look (disabled unless enabled, clicked while a press is held on it,
+    /// hovered under the mouse) and the trash can in its middle (faint when disabled).
+    fn flush_button(&mut self, part: Part, rect: [f64; 4], enabled: bool) {
+        let gui = self.gui;
+        let at = self.rect(rect);
+        let hovered = enabled && self.hovered == Some(part);
+        let pressed = enabled && self.pressed == Some(part) && hovered;
+        let Some(b) = gui.buttons.get("tool_button_flush_fluid") else { return };
+        let look = if !enabled {
+            &b.disabled
+        } else if pressed {
+            &b.clicked
+        } else if hovered {
+            &b.hovered
+        } else {
+            &b.normal
+        };
+        self.look(look, at, hovered);
+        if let Some(picture) = gui.sprites.get("trash") {
+            let fitted = inventory::fit(picture, TANK_TRASH);
+            let alpha = if enabled { 1.0 } else { FAINT };
+            inventory::centred(self.ui, self.out, &fitted, at, self.s, alpha);
+        }
+    }
+
+    /// A storage tank's or pipe's rows at `top`: the fluid's icon and name (or "No fluid"), its percent and bar, the
+    /// temperature, the entity's contents, the pipeline's contents, and with a system, the system's contents and its
+    /// fluids' slots; each with its flush button.
+    fn tank(&mut self, words: &Words, name: &str, top: f64, now: &TankState) {
+        let gui = self.gui;
+        let plain = gui.fonts.get("default");
+        let semibold = gui.fonts.get("default-semibold");
+        let units = |x: u64| x as f64 / 1000.0;
+        // The fluid: its icon, name and percent, and its bar in its colour.
+        if let Some(layers) = gui.fluid_icons.get(&now.fluid).filter(|_| !now.fluid.is_empty()) {
+            let at = self.rect([LEFT, top, TANK_ICON, TANK_ICON]);
+            self.ui.icon(self.out, layers, [at[0], at[1]], self.s, 1.0);
+        }
+        let fluid_name = if now.fluid.is_empty() {
+            words.ui("gui-fluidbox", "no-fluid").to_string()
+        } else {
+            words.fluid(&now.fluid).to_string()
+        };
+        self.text(plain, TANK_NAME_X, top + 10.0, &fluid_name, WHITE);
+        let percent = percent_text(units(now.amount), now.capacity as f64);
+        self.text_right(plain, TANK_PERCENT_END, top + 10.0, &percent, WHITE);
+        if let Some(bar) = gui.bars.get("progressbar") {
+            let at = self.rect([TANK_BAR[0], top + TANK_BAR[1], TANK_BAR[2], TANK_BAR[3]]);
+            self.ui.look(self.out, &bar.background, at, self.s);
+            let fill = if now.capacity > 0 { units(now.amount) / now.capacity as f64 } else { 0.0 };
+            if let Some(filled) = crate::chest::bar_fill(at, fill.clamp(0.0, 1.0)) {
+                let [r, g, b] = gui.fluid_colours.get(&now.fluid).copied().unwrap_or([1.0; 3]);
+                self.ui.look_tinted(self.out, &bar.bar, filled, self.s, [r, g, b, 1.0]);
+            }
+        }
+        let temperature = match now.temperature {
+            Some(t) => temperature_text(t),
+            None => words.ui("gui", "not-available").to_string(),
+        };
+        let temperature_label = format!("{}:", words.ui("gui-infinity-pipe", "temperature"));
+        self.label_value(top + 54.0, &temperature_label, &temperature);
+        let entity = words.entity(name);
+        let contents_label = format!("{}:", words.ui("gui-fluidbox", "this-contents").replace("__1__", entity));
+        let contents = contents_text(units(now.amount), now.capacity);
+        self.contents_row(top, now, &contents_label, &contents);
+        let pipeline_label = format!("{}:", words.ui("gui-fluidbox", "pipeline-contents"));
+        let pipeline = contents_text(units(now.pipeline), now.pipeline_capacity);
+        self.pipeline_value(top, now, &pipeline_label, &pipeline);
+        if let Some(system) = &now.system {
+            let label = format!("{}:", words.ui("gui-fluidbox", "fluid-system-contents"));
+            self.text(semibold, LEFT, top + 186.0, &label, WHITE);
+            self.flush_button(Part::Flush(3), flush_rect(top, 2), flush_on(now, Part::Flush(3)));
+            self.system_slots(top, system);
+        }
+    }
+
+    /// A label in semibold from x 12 on `middle` with its value in the plain font 8 after its end.
+    fn label_value(&mut self, middle: f64, label: &str, value: &str) {
+        let semibold = self.gui.fonts.get("default-semibold");
+        let plain = self.gui.fonts.get("default");
+        self.text(semibold, LEFT, middle, label, WHITE);
+        let end = LEFT + self.text_w(semibold, label) + VALUE_GAP;
+        self.text(plain, end, middle, value, WHITE);
+    }
+
+    /// The entity's contents row at `top` (its label, value and flush button 1 beside it).
+    fn contents_row(&mut self, top: f64, now: &TankState, label: &str, value: &str) {
+        self.label_value(top + 90.0, label, value);
+        self.flush_button(Part::Flush(1), flush_rect(top, 0), flush_on(now, Part::Flush(1)));
+    }
+
+    /// The pipeline's contents row at `top`, with flush button 2 beside it.
+    fn pipeline_value(&mut self, top: f64, now: &TankState, label: &str, value: &str) {
+        self.label_value(top + 138.0, label, value);
+        self.flush_button(Part::Flush(2), flush_rect(top, 1), flush_on(now, Part::Flush(2)));
+    }
+
+    /// The fluid system's slots at `top`: one `inventory_slot` a fluid, ten a row, with the fluid's icon and its amount
+    /// (cut off, see [`slot_text`]) at the bottom right, and the slot's look hovered or clicked as the mouse and a press
+    /// are on it.
+    fn system_slots(&mut self, top: f64, system: &[(String, u64)]) {
+        let gui = self.gui;
+        for (i, (fluid, amount)) in system.iter().enumerate() {
+            let part = Part::SystemFluid(i as u32 + 1);
+            let (col, row) = (i % TANK_SLOTS_PER_ROW, i / TANK_SLOTS_PER_ROW);
+            let rect = [LEFT + SLOT * col as f64, top + TANK_SLOTS_TOP + SLOT * row as f64, SLOT, SLOT];
+            let at = self.rect(rect);
+            let hovered = self.hovered == Some(part);
+            let pressed = self.pressed == Some(part) && hovered;
+            if let Some(b) = gui.buttons.get("inventory_slot") {
+                let look = if pressed {
+                    &b.clicked
+                } else if hovered {
+                    &b.hovered
+                } else {
+                    &b.normal
+                };
+                self.look(look, at, hovered);
+            }
+            if let Some(layers) = gui.fluid_icons.get(fluid) {
+                let icon_at = [at[0] + SLOT_INSET * self.s, at[1] + SLOT_INSET * self.s];
+                self.ui.icon(self.out, layers, icon_at, self.s, 1.0);
+                let text = slot_text(*amount as f64 / 1000.0);
+                crate::ui::count_text(self.ui, self.renderer, gui, self.out, icon_at, self.s, &text);
+            }
         }
     }
 
@@ -1480,6 +1790,107 @@ mod tests {
         );
         let rect = s.parts().into_iter().find(|(p, _)| *p == Part::Filter(1)).map(|(_, r)| r);
         assert_eq!(rect, Some([12.0, 223.0, 40.0, 40.0]));
+    }
+
+    fn tank(amount: u64, pipeline: u64, system: Option<Vec<(&str, u64)>>) -> TankState {
+        TankState {
+            fluid: "water".into(),
+            amount,
+            capacity: 25000,
+            temperature: Some(150),
+            pipeline,
+            pipeline_capacity: 25000,
+            system: system.map(|rows| rows.into_iter().map(|(f, a)| (f.to_string(), a)).collect()),
+        }
+    }
+
+    #[test]
+    fn the_percent_and_the_contents_are_cut_down_as_the_game_has_them() {
+        assert_eq!(percent_text(12000.0, 25000.0), "47%", "0.48 is just under");
+        assert_eq!(percent_text(25000.0, 25000.0), "100%");
+        assert_eq!(percent_text(50.0, 100.0), "50%");
+        assert_eq!(percent_text(12345.678, 25000.0), "49%");
+        assert_eq!(percent_text(5.0, 0.0), "0%", "no capacity");
+        assert_eq!(contents_text(12345.678, 25000), "12346 of 25000");
+        assert_eq!(contents_text(0.49, 100), "0.49 of 100");
+        assert_eq!(contents_text(0.0, 25000), "0.00 of 25000");
+        assert_eq!(contents_text(50.0, 100), "50.0 of 100");
+        assert_eq!(contents_text(87.7, 100), "87.7 of 100");
+        assert_eq!(contents_text(69.1, 100), "69.1 of 100");
+        assert_eq!(contents_text(100.0, 100), "100 of 100");
+        assert_eq!(contents_text(123.4, 200), "123 of 200");
+    }
+
+    #[test]
+    fn a_system_slot_s_amount_is_cut_off_to_a_tenth_and_counted_from_100() {
+        assert_eq!(slot_text(33.3), "33.2", "cut off, not rounded");
+        assert_eq!(slot_text(0.5), "0.5");
+        assert_eq!(slot_text(50.0), "50");
+        assert_eq!(slot_text(77.0), "77");
+        assert_eq!(slot_text(1049.0), "1.0k");
+        assert_eq!(slot_text(12345.0), "12k");
+    }
+
+    #[test]
+    fn a_temperature_is_in_tenths_with_point_zero_dropped() {
+        assert_eq!(temperature_text(150), "15 °C");
+        assert_eq!(temperature_text(1654), "165.4 °C");
+        assert_eq!(temperature_text(0), "0 °C");
+        assert_eq!(temperature_text(-50), "-5 °C");
+    }
+
+    #[test]
+    fn a_tank_s_parts_are_its_flush_buttons_and_its_system_slots_where_the_game_has_them() {
+        let with = Settings::Tank { top: 196.0, now: tank(12345, 0, Some(vec![("water", 40000)])) };
+        let rect = |s: &Settings, part: Part| s.parts().into_iter().find(|(p, _)| *p == part).map(|(_, r)| r);
+        assert_eq!(rect(&with, Part::Flush(1)), Some([384.0, 272.0, 28.0, 28.0]));
+        assert_eq!(rect(&with, Part::Flush(2)), Some([384.0, 320.0, 28.0, 28.0]));
+        assert_eq!(rect(&with, Part::Flush(3)), Some([384.0, 368.0, 28.0, 28.0]));
+        assert_eq!(rect(&with, Part::SystemFluid(1)), Some([12.0, 404.0, 40.0, 40.0]));
+        let eleven: Vec<(&str, u64)> = (0..11).map(|_| ("water", 1)).collect();
+        let many = Settings::Tank { top: 196.0, now: tank(12345, 0, Some(eleven)) };
+        assert_eq!(rect(&many, Part::SystemFluid(10)), Some([372.0, 404.0, 40.0, 40.0]));
+        assert_eq!(rect(&many, Part::SystemFluid(11)), Some([12.0, 444.0, 40.0, 40.0]), "the second row");
+        let without = Settings::Tank { top: 196.0, now: tank(12345, 0, None) };
+        assert_eq!(rect(&without, Part::Flush(3)), None, "no system, no third button");
+        assert_eq!(rect(&without, Part::SystemFluid(1)), None);
+        assert_eq!(rect(&without, Part::Flush(2)), Some([384.0, 320.0, 28.0, 28.0]));
+    }
+
+    #[test]
+    fn a_flush_press_is_sent_on_its_release_when_its_part_is_enabled_whatever_the_modifiers() {
+        let s = Settings::Tank { top: 196.0, now: tank(12345, 0, Some(vec![("water", 40000), ("crude-oil", 3000)])) };
+        assert_eq!(
+            press(&s, 3, Part::Flush(1), Button::Left, Modifiers::Ctrl, Some("gear")),
+            Action::FlushOnRelease(Part::Flush(1)),
+            "a modifier and an item in the hand change nothing"
+        );
+        assert_eq!(press(&s, 3, Part::Flush(2), Button::Left, Modifiers::None, None), Action::Nothing, "no pipeline");
+        assert_eq!(press(&s, 3, Part::Flush(1), Button::Right, Modifiers::None, None), Action::Nothing);
+        assert_eq!(
+            press(&s, 3, Part::SystemFluid(2), Button::Left, Modifiers::Shift, None),
+            Action::FlushOnRelease(Part::SystemFluid(2))
+        );
+        assert_eq!(press(&s, 3, Part::SystemFluid(3), Button::Left, Modifiers::None, None), Action::Nothing);
+        assert_eq!(system_fluid(&s, 2), Some("crude-oil"));
+        assert_eq!(flush_command(&s, 3, Part::Flush(1)), Some(Command::Flush { unit: 3, what: Flush::This }));
+        assert_eq!(flush_command(&s, 3, Part::Flush(3)), Some(Command::Flush { unit: 3, what: Flush::System(None) }));
+        assert_eq!(
+            flush_command(&s, 3, Part::SystemFluid(2)),
+            Some(Command::Flush { unit: 3, what: Flush::System(Some("crude-oil".into())) })
+        );
+        assert_eq!(flush_command(&s, 3, Part::Flush(2)), None, "no pipeline to flush");
+        let pipe = Settings::Tank { top: 196.0, now: tank(0, 500, None) };
+        assert_eq!(flush_command(&pipe, 3, Part::Flush(2)), Some(Command::Flush { unit: 3, what: Flush::Pipeline }));
+        assert_eq!(flush_command(&pipe, 3, Part::Flush(1)), None, "the entity is empty");
+        assert_eq!(
+            log_line(&Command::Flush { unit: 3, what: Flush::System(Some("water".into())) }).as_deref(),
+            Some("window: tank flush pipe=2 f=water")
+        );
+        assert_eq!(
+            log_line(&Command::Flush { unit: 3, what: Flush::Pipeline }).as_deref(),
+            Some("window: tank flush pipe=1")
+        );
     }
 
     #[test]

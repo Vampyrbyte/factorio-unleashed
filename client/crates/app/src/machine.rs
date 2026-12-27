@@ -1,5 +1,5 @@
 //! The machine window's rows: what a machine's screen shows below its preview, for a crafter, a furnace, a lab, a
-//! drill, a boiler, a reactor, an ammo turret and a car. Pure: [`Machine::new`] makes the rows' cells, bars, dividers
+//! drill, a boiler, a reactor, an ammo turret, a car, a storage tank and a pipe. Pure: [`Machine::new`] makes the rows' cells, bars, dividers
 //! and lines from the screen, and `chest.rs` draws them. Positions are the game's, at interface scale 1, from the right
 //! panel's top left (the first row is at 196, below the preview).
 
@@ -51,6 +51,14 @@ const TRUNK_LABEL: f64 = 10.0;
 const TRUNK_CELLS: f64 = 28.0;
 /// The trunk's cells to a row.
 const TRUNK_ROW: u32 = 10;
+/// A storage tank's or pipe's rows, from its top (see `settings`): the dividers' tops, the bottom without a system and
+/// with one (of its first row of slots), the slots' row height and the slots a row.
+const TANK_DIVIDER_1: f64 = 112.0;
+const TANK_DIVIDER_2: f64 = 160.0;
+const TANK_BOTTOM: f64 = 152.0;
+const TANK_BOTTOM_SYSTEM: f64 = 248.0;
+const TANK_SLOT_ROW: f64 = 40.0;
+const TANK_SLOTS_ROW: usize = 10;
 
 /// What kind of machine a screen is, from its prototype's type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +74,7 @@ pub enum Kind {
     Inserter,
     Splitter,
     Pump,
+    Tank,
 }
 
 impl Kind {
@@ -83,6 +92,7 @@ impl Kind {
             "inserter" => Some(Kind::Inserter),
             "splitter" | "lane-splitter" => Some(Kind::Splitter),
             "pump" => Some(Kind::Pump),
+            "storage-tank" | "pipe" | "pipe-to-ground" => Some(Kind::Tank),
             _ => None,
         }
     }
@@ -525,6 +535,23 @@ impl Machine {
                 if let Some(filter) = gui.pump_filter.clone() {
                     rows.end(TOP, settings::PUMP_H);
                     m.settings = Some(Settings::Pump { top: TOP, filter, widths: *widths });
+                }
+            }
+            Kind::Tank => {
+                // A storage tank's or pipe's window is its own panel alone, with its rows when the screen sent `tk`.
+                m.alone = true;
+                if let Some(now) = gui.tank.clone() {
+                    rows.dividers.push(TOP + TANK_DIVIDER_1);
+                    match now.system.as_ref().map(|system| system.len().div_ceil(TANK_SLOTS_ROW).max(1)) {
+                        Some(slot_rows) => {
+                            rows.dividers.push(TOP + TANK_DIVIDER_2);
+                            rows.end(TOP, TANK_BOTTOM_SYSTEM + TANK_SLOT_ROW * (slot_rows - 1) as f64);
+                        }
+                        None => {
+                            rows.end(TOP, TANK_BOTTOM);
+                        }
+                    }
+                    m.settings = Some(Settings::Tank { top: TOP, now });
                 }
             }
             Kind::Splitter => {
@@ -1208,6 +1235,39 @@ mod tests {
             Some([184.0, 248.0, 11.0, 16.0])
         );
         assert_eq!(part_of(s, settings::Part::Filter(1)), Some([372.0, 236.0, 40.0, 40.0]));
+    }
+
+    #[test]
+    fn a_storage_tank_or_pipe_is_its_own_panel_with_its_flush_rows_and_dividers() {
+        use unleashed_protocol::TankState;
+        let tank = |system: Option<usize>| TankState {
+            fluid: "water".into(),
+            amount: 12345678,
+            capacity: 25000,
+            temperature: Some(150),
+            pipeline: 12345678,
+            pipeline_capacity: 25000,
+            system: system.map(|n| vec![("water".to_string(), 1000); n]),
+        };
+        assert_eq!(Kind::of("storage-tank"), Some(Kind::Tank));
+        assert_eq!(Kind::of("pipe"), Some(Kind::Tank));
+        assert_eq!(Kind::of("pipe-to-ground"), Some(Kind::Tank));
+        let without = GuiState { tank: Some(tank(None)), ..Default::default() };
+        let m = Machine::new(&without, Kind::Tank, 0.0, None, &[], None, &Widths::default());
+        assert!(m.alone && m.cells.is_empty(), "no slots of its own");
+        assert_eq!(m.dividers, [308.0], "the divider under the entity's contents");
+        assert_eq!(m.bottom, 348.0, "T+152 without a system");
+        assert!(matches!(m.settings, Some(Settings::Tank { top, .. }) if top == TOP));
+        let with = GuiState { tank: Some(tank(Some(11))), ..Default::default() };
+        let m = Machine::new(&with, Kind::Tank, 0.0, None, &[], None, &Widths::default());
+        assert_eq!(m.dividers, [308.0, 356.0], "and the one above the system");
+        assert_eq!(m.bottom, 484.0, "T+248, and 40 more for the second row of slots");
+        let empty = GuiState { tank: Some(tank(Some(0))), ..Default::default() };
+        let m = Machine::new(&empty, Kind::Tank, 0.0, None, &[], None, &Widths::default());
+        assert_eq!(m.bottom, 444.0, "one row of slots, empty");
+        let bare = Machine::new(&GuiState::default(), Kind::Tank, 0.0, None, &[], None, &Widths::default());
+        assert!(bare.alone && bare.settings.is_none() && bare.dividers.is_empty(), "no tk: no rows");
+        assert_eq!(bare.bottom, TOP);
     }
 
     #[test]

@@ -282,7 +282,8 @@ def judge(case, before, after, log_text):
     # The inserter's, splitter's or turret's settings after the script (`machine_settings`): each field named must equal
     # the reply's (see same_setting). An inserter's are filters ({"N": NAME}, the set ones), use, mode and size; a
     # splitter's are input, output and filter ("" for none); a turret's are targets (the names, in order) and ignore;
-    # a pump's is filter ("" for none). Any other field is not looked at.
+    # a pump's is filter ("" for none); a storage tank's or pipe's are fluid ("" for none), amount and pipeline (whole
+    # units). Any other field is not looked at.
     if "machine_settings" in expect:
         got_settings = after.get("machine_settings") or {}
         for field, want in expect["machine_settings"].items():
@@ -604,6 +605,13 @@ def self_test():
     pump = {"expect": {"machine": [0, 0], "machine_settings": {"filter": "water"}}}
     assert judge(pump, reply(), dict(reply(), machine_settings={"filter": "water"}), started) == []
     assert judge(pump, reply(), dict(reply(), machine_settings={"filter": ""}), started) != []
+    tank = {"expect": {"machine": [0, 0], "machine_settings": {"fluid": "water", "amount": 12, "pipeline": 0}}}
+    assert judge(tank, reply(), dict(reply(), machine_settings={"fluid": "water", "amount": 12, "pipeline": 0}),
+                 started) == []
+    assert judge(tank, reply(), dict(reply(), machine_settings={"fluid": "water", "amount": 11, "pipeline": 0}),
+                 started) != [], "an amount that is not the expected one"
+    assert judge(tank, reply(), dict(reply(), machine_settings={"fluid": "", "amount": 12, "pipeline": 0}),
+                 started) != [], "a fluid that is not there"
     gear_in = {"expect": {"machine": [0, 0], "machine_slots": {"input": {"1": ["iron-plate", 10]}}}}
     assert judge(gear_in, reply(), dict(reply(), machine_slots={"input": {"1": ["iron-plate", 10]}}), started) == []
     assert judge(gear_in, reply(), dict(reply(), machine_slots={"input": {"1": ["iron-plate", 9]}}), started) != []

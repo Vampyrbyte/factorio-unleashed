@@ -325,6 +325,15 @@ fn vsync_interval(window: &Window, renderer: &Renderer) -> Option<f64> {
     (mhz > 0).then(|| 1000.0 / mhz as f64)
 }
 
+/// A press on a storage tank's or pipe's flush part: its window's unit, the part and, for a system row, the fluid the row
+/// showed when it was pressed.
+#[derive(Clone, Debug, PartialEq)]
+struct FlushPress {
+    unit: u64,
+    part: settings::Part,
+    fluid: Option<String>,
+}
+
 struct App {
     opts: Options,
     window: Option<Arc<Window>>,
@@ -408,6 +417,9 @@ struct App {
     picker: Option<picker::Open>,
     /// The turret's target slot a left press is on, with the turret's unit, until the button is let go.
     target_press: Option<(u64, u32)>,
+    /// The storage tank's or pipe's flush part a left press is on (with its unit and, for a system row, the fluid it
+    /// shows), until the button is let go.
+    flush_press: Option<FlushPress>,
     /// Whether the chest's limit is being aimed (the button was pressed with no limit set): the slots from the hovered
     /// one to the last are drawn as over the limit.
     chest_aiming: bool,
@@ -472,6 +484,7 @@ impl App {
             picker_window: picker::Window::default(),
             picker: None,
             target_press: None,
+            flush_press: None,
             chest_aiming: false,
             inventory_held: quickbar::Held::default(),
             craft_queue: craft_queue::Queue::default(),
@@ -869,6 +882,11 @@ impl App {
             && self.chest_screen().is_none_or(|screen| screen.unit != unit)
         {
             self.target_press = None;
+        }
+        if let Some(unit) = self.flush_press.as_ref().map(|p| p.unit)
+            && self.chest_screen().is_none_or(|screen| screen.unit != unit)
+        {
+            self.flush_press = None;
         }
         let Some(open) = self.picker.as_ref() else { return };
         let (unit, slot, source) = (open.unit, open.slot, open.source);
@@ -1701,6 +1719,7 @@ impl App {
                     words: game.words().unwrap_or(&no_words),
                     aim: chest_aim,
                     picking: picker_slot.and(self.picker.as_ref()).map(|p| p.slot),
+                    pressed: self.flush_press.as_ref().map(|p| p.part),
                 });
                 changed |= self.chest.update(ui, renderer, game.gui_db(), chest_view.as_ref());
                 // The recipe chooser over a crafter with no recipe. Its pages follow the screen's list, and its panel
@@ -2310,6 +2329,10 @@ impl App {
                         shift: 0.0,
                     })
                 }
+                chest::Hit::Setting(part @ (settings::Part::Flush(_) | settings::Part::SystemFluid(_))) => {
+                    let subject = self.flush_subject(game, part)?;
+                    Some(tooltip::Target { subject, anchor: layout.setting(part)?, shift: 0.0 })
+                }
                 _ => None,
             };
         }
@@ -2477,9 +2500,12 @@ impl App {
     }
 
     /// A setting's press (see `settings::press`): sends its command, starts a slide, or opens the picker. Alt, or Shift
-    /// with Ctrl, makes no click.
+    /// with Ctrl, makes no click. A tank's flush parts take any modifiers and whatever is in the hand.
     fn setting_click(&mut self, part: settings::Part, button: MouseButton) {
-        let Some(with) = self.window_modifiers() else { return };
+        let flush = matches!(part, settings::Part::Flush(_) | settings::Part::SystemFluid(_));
+        let Some(with) = (if flush { Some(inventory::Modifiers::None) } else { self.window_modifiers() }) else {
+            return;
+        };
         let (Some(settings), Some(screen)) = (self.chest_settings(), self.chest_screen()) else { return };
         let unit = screen.unit;
         let button = quickbar_button(button);
@@ -2488,6 +2514,13 @@ impl App {
             settings::Action::Nothing => {}
             settings::Action::Pick(slot) => self.open_picker(settings.filter_source(), slot),
             settings::Action::PickOnRelease(slot) => self.target_press = Some((unit, slot)),
+            settings::Action::FlushOnRelease(part) => {
+                let fluid = match part {
+                    settings::Part::SystemFluid(n) => settings::system_fluid(&settings, n).map(str::to_string),
+                    _ => None,
+                };
+                self.flush_press = Some(FlushPress { unit, part, fluid });
+            }
             settings::Action::Send(command) => self.send_setting(command),
             settings::Action::Slide => {
                 if let Some((unit, size)) = self.slider_size() {
@@ -2523,6 +2556,51 @@ impl App {
         } else if let Some(command) = settings::swap_targets(&now, unit, from, to) {
             self.send_setting(command);
         }
+    }
+
+    /// A tank's flush part is let go: when the mouse is still on the part it was pressed on, and it is still enabled
+    /// (a system row still shows the fluid it showed), its flush is sent. The press is forgotten either way.
+    fn flush_release(&mut self) {
+        let Some(press) = self.flush_press.take() else { return };
+        let Some(chest::Hit::Setting(part)) = self.chest_point() else { return };
+        if part != press.part {
+            return;
+        }
+        let Some(settings) = self.chest_settings() else { return };
+        // A system row sends only while it still shows the fluid that was pressed.
+        if let settings::Part::SystemFluid(n) = part
+            && settings::system_fluid(&settings, n) != press.fluid.as_deref()
+        {
+            return;
+        }
+        if let Some(command) = settings::flush_command(&settings, press.unit, part) {
+            self.send_setting(command);
+        }
+    }
+
+    /// The box of a storage tank's flush part, while it is enabled: button 1 flushes the fluid from the entity, 2 from
+    /// the pipeline, 3 from the system, and a system row shows the fluid's name. The game's words, with the fluid and
+    /// the entity's names for the parameters.
+    fn flush_subject(&self, game: &Game, part: settings::Part) -> Option<tooltip::Subject> {
+        let settings = self.chest_settings()?;
+        let settings::Settings::Tank { now, .. } = &settings else { return None };
+        settings::flush_command(&settings, 0, part)?;
+        let words = game.words()?;
+        let fluid = |name: &str| words.fluid(name).to_string();
+        let text = match part {
+            settings::Part::Flush(1) => {
+                let proto = game.world.entity_protos.get(&self.chest_screen()?.proto)?;
+                let entity = words.entity(&proto.name).to_string();
+                words.ui("gui-fluidbox", "flush-this").replace("__1__", &fluid(&now.fluid)).replace("__2__", &entity)
+            }
+            settings::Part::Flush(2) => words.ui("gui-fluidbox", "flush-pipeline").replace("__1__", &fluid(&now.fluid)),
+            settings::Part::Flush(_) => words.ui("gui-fluidbox", "flush-all-system").to_string(),
+            settings::Part::SystemFluid(n) => {
+                return Some(tooltip::Subject::Title(fluid(settings::system_fluid(&settings, n)?)));
+            }
+            _ => return None,
+        };
+        Some(tooltip::Subject::Text(text))
     }
 
     /// The chest window's hit at the cursor, while it is shown.
@@ -2628,6 +2706,7 @@ impl App {
                 self.slide_frame();
                 self.sliding = None;
                 self.target_release();
+                self.flush_release();
             }
             return self.chest_held.release(&input);
         }
@@ -3245,6 +3324,7 @@ impl ApplicationHandler for App {
                 self.chest_held.forget();
                 self.sliding = None;
                 self.target_press = None;
+                self.flush_press = None;
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 // A wheel's notch is one step (at least one, for a fraction of one); a touchpad's pixels

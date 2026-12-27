@@ -560,6 +560,8 @@ struct Key {
     picture: bool,
     /// The filter slot whose item picker is open (see `View::picking`).
     picking: Option<u32>,
+    /// The settings part a left press is held on (see `View::pressed`).
+    pressed: Option<Part>,
     /// The interface's pictures that have arrived (a picture arriving changes the drawing).
     arrivals: u64,
     /// The machine's rows, with its bars' fill rounded to whole pixels (so that a bar drawn moves the drawing only
@@ -605,6 +607,9 @@ pub struct View<'a> {
     pub parts: &'a Parts,
     /// The filter slot whose item picker is open, if any (the picker's own window is drawn by its module).
     pub picking: Option<u32>,
+    /// The settings part a left press is held on (a tank's flush button or system row, drawn clicked while the mouse is
+    /// on it), if any.
+    pub pressed: Option<Part>,
 }
 
 impl Window {
@@ -644,6 +649,7 @@ impl Window {
             title: view.words.entity(view.name).to_string(),
             picture: view.picture.is_some(),
             picking: view.picking,
+            pressed: view.pressed,
             arrivals: ui.arrivals,
             machine: view.machine.map(|m| quantised(m, layout.scale())),
         };
@@ -965,7 +971,8 @@ fn draw_machine(
             Some(Hit::Setting(part)) => Some(part),
             _ => None,
         };
-        settings::draw_settings(ui, renderer, gui, view.words, settings, layout, hovered, key.picking, out, &mut glow);
+        let shown = settings::SettingsView { hovered, pressed: key.pressed, picking: key.picking, name: view.name };
+        settings::draw_settings(ui, renderer, gui, view.words, settings, layout, shown, out, &mut glow);
     }
     let font_default = gui.fonts.get("default");
     if let Some(line) = &machine.recipe {
