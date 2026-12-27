@@ -209,8 +209,8 @@ pub struct Game {
     /// The item the hand holds and how many of it are left, as the bridge counted them after a fast
     /// transfer (None: not known). Only a fast drag's number is known: see `fast_command`.
     hand_left: Option<(String, u32)>,
-    /// A fast transfer emptied the hand: taken once by `take_hand_given_away`.
-    hand_given_away: bool,
+    /// The current fast drag's stack has all gone in: the drag does nothing more.
+    fast_spent: bool,
     /// The entity whose settings were copied (see `copy_settings`), for a paste to take them from.
     copied: Option<Target>,
     /// The underground belt entrance last built from the hand: (entity name, tile, dir 0..3). A held
@@ -325,7 +325,7 @@ impl Game {
             fast_drag: 0,
             fast_item: None,
             hand_left: None,
-            hand_given_away: false,
+            fast_spent: false,
             copied: None,
             last_entrance: None,
             undo_order: UndoOrder::default(),
@@ -487,6 +487,7 @@ impl Game {
                             // Another inventory, maybe: how much of its stack the hand held is of the old one.
                             self.hand_left = None;
                             self.fast_item = None;
+                            self.fast_spent = false;
                             // The bridge's undo list is its own, per session.
                             self.undo_order.clear();
                             self.belt_sim = Default::default();
@@ -1123,23 +1124,17 @@ impl Game {
     }
 
     /// The `fst` answer: what the bridge says is left of the hand's stack after drag `drag` (see
-    /// `fast_left`). Empty: the hand is emptied, as the game does, and `take_hand_given_away` says so.
+    /// `fast_left`). Empty: the whole stack has gone in, so the drag does nothing more. The hand keeps its
+    /// item: it takes up the next stack from the inventory, and `hand_ran_out` empties it once none is left.
     fn apply_fast_left(&mut self, drag: u32, left: u32) {
         match fast_left(self.hand.item.as_deref(), self.fast_item.as_deref(), drag, self.fast_drag, left) {
             FastLeft::Ignore => {}
             FastLeft::Keep(n) => self.hand_left = self.hand.item.clone().map(|item| (item, n)),
             FastLeft::Empty => {
-                self.hand.clear();
                 self.hand_left = None;
-                self.hand_seen = None;
-                self.hand_given_away = true;
+                self.fast_spent = true;
             }
         }
-    }
-
-    /// Whether a fast transfer emptied the hand since the last call. Taken once.
-    pub fn take_hand_given_away(&mut self) -> bool {
-        std::mem::take(&mut self.hand_given_away)
     }
 
     /// Forgets how many of the hand's stack are left (building refills the hand from the inventory, so
@@ -1171,7 +1166,8 @@ impl Game {
     }
 
     /// The `fast` command for `drag` at `target`. A drag that began with an item puts the hand's stack in
-    /// (`held`), and gives None once the hand holds none of it. A drag that began with an empty hand takes
+    /// (`held`), and gives None once the stack has all gone in (see `fast_goes_on`): a later entity then gets
+    /// nothing, though the hand may hold a refilled stack. A drag that began with an empty hand takes
     /// items out (`held` None). The first entity of a drag starts its number, and names the stack's size
     /// (its count). The caller sets `drag.started` when it sends the command.
     pub fn fast_command(&mut self, drag: &FastDrag, target: Target) -> Option<Command> {
@@ -1182,6 +1178,9 @@ impl Game {
                 if self.hand.item.as_deref() != Some(item) {
                     return None;
                 }
+                if !fast_goes_on(first, true, self.fast_spent) {
+                    return None;
+                }
                 let slot = held_slot(&self.world.main_slots, item)?;
                 let in_slot = self.world.main_slots.get(slot as usize - 1).and_then(Option::as_ref).map_or(0, |s| s.1);
                 Some((item.to_string(), slot, in_slot))
@@ -1190,6 +1189,7 @@ impl Game {
         if first {
             self.fast_drag += 1;
             self.fast_item = drag.item.clone();
+            self.fast_spent = false;
         }
         let held = stack.map(|(item, slot, in_slot)| HeldStack {
             count: first.then(|| drag_count(self.hand_left.as_ref(), &item, in_slot)),
@@ -2767,6 +2767,13 @@ fn ran_out(before: Option<&(String, u32)>, now: Option<&(String, u32)>) -> bool 
     matches!((before, now), (Some((a, n)), Some((b, 0))) if a == b && *n > 0)
 }
 
+/// Whether a fast drag sends `first`'s entity or a later one. A drag that puts items in (`puts_in`) stops
+/// once its stack has all gone in (`spent`); the first entity always goes on, and a drag that takes items
+/// out is not stopped by it.
+fn fast_goes_on(first: bool, puts_in: bool, spent: bool) -> bool {
+    first || !puts_in || !spent
+}
+
 /// What the bridge's count of a fast transfer's stack leaves to do with the hand.
 #[derive(Debug, PartialEq, Eq)]
 enum FastLeft {
@@ -2774,13 +2781,13 @@ enum FastLeft {
     Ignore,
     /// This many of the hand's item are left.
     Keep(u32),
-    /// None left: the hand is empty.
+    /// None left: the stack has all gone in.
     Empty,
 }
 
 /// What the bridge's count of the stack left after a fast transfer does to the hand: nothing when it is
 /// about an earlier drag (`drag` is not `current`), or the hand holds another item by now (`hand` is not
-/// `sent`, the item that drag put in) or none. `left` 0 empties the hand.
+/// `sent`, the item that drag put in) or none. `left` 0 spends the stack (see `fast_goes_on`).
 fn fast_left(hand: Option<&str>, sent: Option<&str>, drag: u32, current: u32, left: u32) -> FastLeft {
     let about_the_hand = drag == current && hand.is_some() && hand == sent;
     match (about_the_hand, left) {
@@ -3433,9 +3440,18 @@ mod tests {
     }
 
     #[test]
-    fn a_fast_transfer_count_of_none_left_empties_the_hand() {
+    fn a_fast_transfer_count_of_none_left_spends_the_stack() {
         assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 0), FastLeft::Empty);
         assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 5), FastLeft::Keep(5));
+    }
+
+    #[test]
+    fn a_fast_drag_goes_on_to_later_entities_only_while_its_stack_is_not_spent() {
+        assert!(fast_goes_on(true, true, true), "a first entity always goes on");
+        assert!(fast_goes_on(true, true, false), "a first entity always goes on");
+        assert!(!fast_goes_on(false, true, true), "a later entity once the stack is spent");
+        assert!(fast_goes_on(false, true, false), "a later entity while the stack is not spent");
+        assert!(fast_goes_on(false, false, true), "a drag that takes items out is not stopped");
     }
 
     #[test]

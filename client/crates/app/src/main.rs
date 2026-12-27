@@ -958,11 +958,9 @@ impl App {
                 // is read each frame, so letting go of it mid-drag makes real builds again.
                 let shift = ghost_builds(self.controls.build, self.modifiers.shift_key());
                 // Using up the hand's last item empties the hand and stops building, as in the game
-                // (not a ghost of it). A fast transfer that put the hand's last items in does the same.
-                // Both are asked, so neither is skipped.
-                let ran_out = game.hand_ran_out();
-                let given_away = game.take_hand_given_away();
-                if ran_out || given_away {
+                // (not a ghost of it). A fast transfer that took the hand's last items leaves the hand
+                // with none, so it is seen here too.
+                if game.hand_ran_out() {
                     self.controls.stop_building();
                     log::info!("hand: empty");
                 }
