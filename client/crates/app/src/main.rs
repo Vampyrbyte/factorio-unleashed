@@ -1812,8 +1812,7 @@ impl App {
                 // is read each frame, so letting go of it mid-drag makes real builds again.
                 let shift = ghost_builds(self.controls.build, self.modifiers.shift_key());
                 // Using up the hand's last item empties the hand and stops building, as in the game
-                // (not a ghost of it). A fast transfer that put the hand's last items in does the same.
-                // Both are asked, so neither is skipped.
+                // (not a ghost of it). Both are asked, so neither is skipped.
                 // A waiting window click gives up when no slots came in time. While the window is open the hand's item
                 // has its stack in the window (the first main slot with it), which its clicks need.
                 game.expire_hand_pending(Instant::now());
@@ -1828,7 +1827,7 @@ impl App {
                 }
                 let hidden = self.controls.map || over_ui;
                 game.preview = if hidden { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
-                game.floor = if hidden { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos)) };
+                game.floor = if hidden { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos), shift) };
                 // The bar cuts a floor drag off; the bar's own frames don't end it as "no floor in the hand".
                 self.controls.bar_cuts_floor(held_over_ui);
                 if game.floor.is_none() && !held_over_ui {
@@ -3471,7 +3470,7 @@ fn lay_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, shift:
     let slot = hand::slot_of(&game.hand, &game.world.main_slots, &floor.item);
     // Each brush's verdicts come from the preview's own code, at the brush's centre, as the cursor there would give.
     let brushes = floor_brush::laid(c.floor_drag, floor.origin, floor.n, pressed, laying && slot.is_some(), |brush| {
-        game.floor_preview(floor_brush::centre_at(brush, floor.n), me)
+        game.floor_preview(floor_brush::centre_at(brush, floor.n), me, false)
             .is_some_and(|p| p.tiles.iter().any(|(_, v)| *v == FloorVerdict::Buildable))
     });
     for brush in brushes {

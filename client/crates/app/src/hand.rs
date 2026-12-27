@@ -1592,4 +1592,33 @@ mod tests {
             "the bridge gets the fuel slot"
         );
     }
+
+    #[test]
+    fn a_refilled_hand_keeps_its_item_once_its_window_stack_is_forgotten() {
+        // Two stacks of 50 explosives. A fast transfer put slot 1's whole stack in and left 0: the hand forgets the
+        // window stack, and the window (still open) takes the old slots' first stack before the `slots` come.
+        let old = [slot("explosives", 50), slot("explosives", 50)];
+        let mut hand = Hand { item: Some("explosives".into()), ..Hand::default() };
+        hand.stack = Some(HandStack::new(Role::Main, 1, 50));
+        hand.remember_counts(&old, &[]);
+        hand.stack = None;
+        hand.fix_stack(&old);
+        // The `slots` now: slot 1 empty, slot 2 holding the other stack. The hand refills from it.
+        let now = [None, slot("explosives", 50)];
+        let slots = Slots { main: &now, trash: &[], chest: &[], machine: false };
+        answered(&mut hand, &mut None, &slots, Answer::Slots, Instant::now());
+        assert_eq!(hand.item.as_deref(), Some("explosives"), "the hand refills from slot 2");
+        assert_eq!(slot_of(&hand, &now, "explosives"), Some(2));
+
+        // The same, with no other stack: the hand is emptied.
+        let mut hand = Hand { item: Some("explosives".into()), ..Hand::default() };
+        hand.stack = Some(HandStack::new(Role::Main, 1, 50));
+        hand.remember_counts(&old[..1], &[]);
+        hand.stack = None;
+        hand.fix_stack(&old[..1]);
+        let none = [None, None];
+        let slots = Slots { main: &none, trash: &[], chest: &[], machine: false };
+        answered(&mut hand, &mut None, &slots, Answer::Slots, Instant::now());
+        assert_eq!(hand.item, None, "no stack left: the hand is empty");
+    }
 }

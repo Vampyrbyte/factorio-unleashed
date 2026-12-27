@@ -101,6 +101,8 @@ pub struct FloorPreview {
     pub n: u32,
     /// The brush's north-west tile.
     pub origin: [i64; 2],
+    /// The builds are ghosts: nothing is out of reach.
+    pub ghost: bool,
     /// Each tile under the brush with its verdict. A tile the client doesn't know (its chunk isn't loaded) is
     /// left out.
     pub tiles: Vec<([i64; 2], FloorVerdict)>,
@@ -211,9 +213,11 @@ pub struct Game {
     /// The item the hand holds and how many of it are left, as the bridge counted them after a fast
     /// transfer (None: not known). Only a fast drag's number is known: see `fast_command`.
     hand_left: Option<(String, u32)>,
-    /// The hand emptied (a fast transfer, or the window's slots using up its last items): taken once by
+    /// The hand emptied because the window's slots used up its last items: taken once by
     /// `take_hand_given_away`, which stops building.
     hand_given_away: bool,
+    /// The current fast drag's stack has all gone in: the drag does nothing more.
+    fast_spent: bool,
     /// The entity whose settings were copied (see `copy_settings`), for a paste to take them from.
     copied: Option<Target>,
     /// The cars as the last `scene` drew them, for picking them where they are seen (see `pick::pick_with_cars`).
@@ -333,6 +337,7 @@ impl Game {
             fast_item: None,
             hand_left: None,
             hand_given_away: false,
+            fast_spent: false,
             copied: None,
             drawn_cars: Vec::new(),
             last_entrance: None,
@@ -454,8 +459,8 @@ impl Game {
                             crate::hand::Answer::Slots,
                             std::time::Instant::now(),
                         );
-                        // The window stack's last item went: the hand is empty, and building stops (as a fast
-                        // transfer's emptying does, see `take_hand_given_away`).
+                        // The window stack's last item went: the hand is empty, and building stops (see
+                        // `take_hand_given_away`).
                         if had_item && self.hand.item.is_none() {
                             self.hand_given_away = true;
                         }
@@ -519,6 +524,7 @@ impl Game {
                             // Another inventory, maybe: how much of its stack the hand held is of the old one.
                             self.hand_left = None;
                             self.fast_item = None;
+                            self.fast_spent = false;
                             // The bridge's undo list is its own, per session.
                             self.undo_order.clear();
                             self.belt_sim = Default::default();
@@ -1192,7 +1198,8 @@ impl Game {
     }
 
     /// The `fst` answer: what the bridge says is left of the hand's stack after drag `drag` (see
-    /// `fast_left`). Empty: the hand is emptied, as the game does, and `take_hand_given_away` says so.
+    /// `fast_left`). Empty: the whole stack has gone in, so the drag does nothing more. The hand keeps its
+    /// item: it takes up the next stack from the inventory, and `hand_ran_out` empties it once none is left.
     fn apply_fast_left(&mut self, drag: u32, left: u32) {
         match fast_left(self.hand.item.as_deref(), self.fast_item.as_deref(), drag, self.fast_drag, left) {
             FastLeft::Ignore => {}
@@ -1205,10 +1212,12 @@ impl Game {
                 self.cancel_hand_wait();
             }
             FastLeft::Empty => {
-                self.hand.clear();
                 self.hand_left = None;
-                self.hand_seen = None;
-                self.hand_given_away = true;
+                self.hand_left = None;
+                // The window stack named the slot the bridge has now emptied: the item refills from the first main
+                // slot with it (see `hand::slot_of`), once the window's slots settle.
+                self.hand.stack = None;
+                self.fast_spent = true;
                 self.cancel_hand_wait();
             }
         }
@@ -1224,8 +1233,8 @@ impl Game {
         self.hand.remember_slots(&slots_of(&self.world));
     }
 
-    /// Whether the hand emptied since the last call (a fast transfer, or the window's slots used up its last
-    /// items). Taken once; the caller stops building.
+    /// Whether the hand emptied since the last call: the window's slots used up its last items. Taken once; the
+    /// caller stops building.
     pub fn take_hand_given_away(&mut self) -> bool {
         std::mem::take(&mut self.hand_given_away)
     }
@@ -1259,7 +1268,8 @@ impl Game {
     }
 
     /// The `fast` command for `drag` at `target`. A drag that began with an item puts the hand's stack in
-    /// (`held`), and gives None once the hand holds none of it. A drag that began with an empty hand takes
+    /// (`held`), and gives None once the stack has all gone in (see `fast_goes_on`): a later entity then gets
+    /// nothing, though the hand may hold a refilled stack. A drag that began with an empty hand takes
     /// items out (`held` None). The first entity of a drag starts its number, and names the stack's size
     /// (its count). The caller sets `drag.started` when it sends the command.
     pub fn fast_command(&mut self, drag: &FastDrag, target: Target) -> Option<Command> {
@@ -1270,6 +1280,9 @@ impl Game {
                 if self.hand.item.as_deref() != Some(item) {
                     return None;
                 }
+                if !fast_goes_on(first, true, self.fast_spent) {
+                    return None;
+                }
                 let slot = crate::hand::slot_of(&self.hand, &self.world.main_slots, item)?;
                 let in_slot = self.world.main_slots.get(slot as usize - 1).and_then(Option::as_ref).map_or(0, |s| s.1);
                 Some((item.to_string(), slot, in_slot))
@@ -1278,6 +1291,7 @@ impl Game {
         if first {
             self.fast_drag += 1;
             self.fast_item = drag.item.clone();
+            self.fast_spent = false;
         }
         // A window stack's count is what the hand's stack holds, as far as its slot has it; else what is known.
         let window = self.hand.stack;
@@ -1448,7 +1462,9 @@ impl Game {
 
     /// The floor brush for the cursor at `at` (tiles), with the hand's floor: None unless the hand holds a
     /// floor item. `me`: the character's position, for the reach (None: no character, nothing out of reach).
-    pub fn floor_preview(&self, at: [f64; 2], me: Option<[f64; 2]>) -> Option<FloorPreview> {
+    /// `shift`: Shift held, so the builds are ghosts (as in `work_out_preview`); so is an item the inventory
+    /// has none of. The tiles' verdicts are the same either way.
+    pub fn floor_preview(&self, at: [f64; 2], me: Option<[f64; 2]>, shift: bool) -> Option<FloorPreview> {
         let item = self.hand.item.as_deref()?;
         let floor = self.world.floor_items.get(item)?;
         let turned = self.floor_turned && floor.other.is_some();
@@ -1458,6 +1474,7 @@ impl Game {
         };
         let n = self.floor_size;
         let origin = floor_brush::origin(at, n);
+        let ghost = shift || count(&self.world.main_slots, item) == 0;
         let reach = self.world.build_reach();
         let size = i64::from(n);
         let tiles = (0..size)
@@ -1469,7 +1486,7 @@ impl Game {
                 Some((t, floor_brush::verdict(floor, &tile, id, name, distance, reach)))
             })
             .collect();
-        Some(FloorPreview { item: item.to_string(), tile, turned, n, origin, tiles })
+        Some(FloorPreview { item: item.to_string(), tile, turned, n, origin, ghost, tiles })
     }
 
     /// Rotate with an item in the hand: true when the hand took it (see `Hand::rotate`). False
@@ -2577,12 +2594,7 @@ impl Game {
             // The floor brush: each tile under it in the tint of what the floor can do there.
             if let (Some(f), Some(t)) = (&self.floor, tints) {
                 for (tile, verdict) in &f.tiles {
-                    let tint = match verdict {
-                        FloorVerdict::Buildable => t.floor_buildable,
-                        FloorVerdict::Blocked => t.floor_not_buildable,
-                        FloorVerdict::TooFar => t.floor_too_far,
-                        FloorVerdict::Same => t.floor_same,
-                    };
+                    let tint = floor_tint(*verdict, f.ghost, &t);
                     g.place_floor_tile(&f.tile, *tile, tint, &mut self.sorted);
                 }
             }
@@ -2619,7 +2631,6 @@ impl Game {
                     _ => Fluid::Preview { mirror: self.hand.mirror && mirrors },
                 };
                 let mut placed = Placed {
-                    ghost: look.ghost,
                     fluid,
                     piece,
                     wall,
@@ -2655,7 +2666,7 @@ impl Game {
                             shape,
                             placed.frame,
                             Some(look.tint),
-                            look.ghost,
+                            false,
                             true,
                             &mut self.sorted,
                         );
@@ -2974,6 +2985,13 @@ fn ran_out(before: Option<&(String, u32)>, now: Option<&(String, u32)>) -> bool 
     matches!((before, now), (Some((a, n)), Some((b, 0))) if a == b && *n > 0)
 }
 
+/// Whether a fast drag sends `first`'s entity or a later one. A drag that puts items in (`puts_in`) stops
+/// once its stack has all gone in (`spent`); the first entity always goes on, and a drag that takes items
+/// out is not stopped by it.
+fn fast_goes_on(first: bool, puts_in: bool, spent: bool) -> bool {
+    first || !puts_in || !spent
+}
+
 /// What the bridge's count of a fast transfer's stack leaves to do with the hand.
 #[derive(Debug, PartialEq, Eq)]
 enum FastLeft {
@@ -2981,13 +2999,13 @@ enum FastLeft {
     Ignore,
     /// This many of the hand's item are left.
     Keep(u32),
-    /// None left: the hand is empty.
+    /// None left: the stack has all gone in.
     Empty,
 }
 
 /// What the bridge's count of the stack left after a fast transfer does to the hand: nothing when it is
 /// about an earlier drag (`drag` is not `current`), or the hand holds another item by now (`hand` is not
-/// `sent`, the item that drag put in) or none. `left` 0 empties the hand.
+/// `sent`, the item that drag put in) or none. `left` 0 spends the stack (see `fast_goes_on`).
 fn fast_left(hand: Option<&str>, sent: Option<&str>, drag: u32, current: u32, left: u32) -> FastLeft {
     let about_the_hand = drag == current && hand.is_some() && hand == sent;
     match (about_the_hand, left) {
@@ -3017,8 +3035,6 @@ fn head_turn_ghost(turn_ghost: bool, head_real: bool) -> bool {
 struct PreviewLook {
     /// The colour the picture is multiplied by.
     tint: [f32; 4],
-    /// Drawn in the ghost pass (a ghost build).
-    ghost: bool,
     /// A belt animates, as it would once placed.
     animated: bool,
     /// Its blocked tiles get the collision mark.
@@ -3028,20 +3044,26 @@ struct PreviewLook {
 }
 
 /// The look of a build preview for the check's verdict and whether it is a ghost build. Blocked is
-/// red whether or not it is a ghost (and marked); out of reach is the game's too-far tint, animated, not
-/// a ghost, and blended in display values; a ghost is the game's ghost blue; else buildable, green and animated.
+/// red whether or not it is a ghost (and marked). Out of reach is the game's too-far tint, animated and
+/// blended in display values, unless it is a ghost build: a ghost build's preview is the buildable look
+/// (green, animated) whatever the reach, as the game draws it. Else buildable, green and animated.
 fn preview_look(v: Verdict, ghost_build: bool, t: &PreviewTints) -> PreviewLook {
     match (v, ghost_build) {
-        (Verdict::Blocked, _) => {
-            PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true, display: false }
-        }
-        (Verdict::TooFar, false) => {
-            PreviewLook { tint: t.too_far, ghost: false, animated: true, marks: false, display: true }
-        }
-        (Verdict::Buildable, false) => {
-            PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false, display: false }
-        }
-        (_, true) => PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false, display: false },
+        (Verdict::Blocked, _) => PreviewLook { tint: t.not_buildable, animated: true, marks: true, display: false },
+        (Verdict::TooFar, false) => PreviewLook { tint: t.too_far, animated: true, marks: false, display: true },
+        _ => PreviewLook { tint: t.buildable, animated: true, marks: false, display: false },
+    }
+}
+
+/// The tint of one floor tile's preview: what the floor can do there. Out of reach it is the too-far
+/// tint, unless the builds are ghosts (nothing is out of reach for them): then the buildable tint.
+fn floor_tint(v: FloorVerdict, ghost: bool, t: &PreviewTints) -> [f32; 4] {
+    match v {
+        FloorVerdict::Buildable => t.floor_buildable,
+        FloorVerdict::Blocked => t.floor_not_buildable,
+        FloorVerdict::TooFar if ghost => t.floor_buildable,
+        FloorVerdict::TooFar => t.floor_too_far,
+        FloorVerdict::Same => t.floor_same,
     }
 }
 
@@ -3636,9 +3658,18 @@ mod tests {
     }
 
     #[test]
-    fn a_fast_transfer_count_of_none_left_empties_the_hand() {
+    fn a_fast_transfer_count_of_none_left_spends_the_stack() {
         assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 0), FastLeft::Empty);
         assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 5), FastLeft::Keep(5));
+    }
+
+    #[test]
+    fn a_fast_drag_goes_on_to_later_entities_only_while_its_stack_is_not_spent() {
+        assert!(fast_goes_on(true, true, true), "a first entity always goes on");
+        assert!(fast_goes_on(true, true, false), "a first entity always goes on");
+        assert!(!fast_goes_on(false, true, true), "a later entity once the stack is spent");
+        assert!(fast_goes_on(false, true, false), "a later entity while the stack is not spent");
+        assert!(fast_goes_on(false, false, true), "a drag that takes items out is not stopped");
     }
 
     #[test]
@@ -4036,16 +4067,30 @@ mod tests {
     #[test]
     fn the_preview_look_follows_the_verdict_and_ghosts() {
         let t = PreviewTints::default();
-        let buildable = PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false, display: false };
-        let blocked = PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true, display: false };
-        let too_far = PreviewLook { tint: t.too_far, ghost: false, animated: true, marks: false, display: true };
-        let ghost = PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false, display: false };
+        let buildable = PreviewLook { tint: t.buildable, animated: true, marks: false, display: false };
+        let blocked = PreviewLook { tint: t.not_buildable, animated: true, marks: true, display: false };
+        let too_far = PreviewLook { tint: t.too_far, animated: true, marks: false, display: true };
         assert_eq!(preview_look(Verdict::Buildable, false, &t), buildable);
         assert_eq!(preview_look(Verdict::Blocked, false, &t), blocked);
-        // A blocked ghost build is drawn as blocked: red, not a ghost, marked.
-        assert_eq!(preview_look(Verdict::Blocked, true, &t), blocked);
         assert_eq!(preview_look(Verdict::TooFar, false, &t), too_far);
-        assert_eq!(preview_look(Verdict::Buildable, true, &t), ghost);
+        // A ghost build is drawn as a buildable preview, in reach or not: the game's ghost blue is only for
+        // ghosts already placed.
+        assert_eq!(preview_look(Verdict::Buildable, true, &t), buildable);
+        assert_eq!(preview_look(Verdict::TooFar, true, &t), buildable);
+        // A blocked ghost build is drawn as blocked: red, marked.
+        assert_eq!(preview_look(Verdict::Blocked, true, &t), blocked);
+    }
+
+    #[test]
+    fn a_floor_out_of_reach_as_a_ghost_is_drawn_buildable() {
+        let t = PreviewTints::default();
+        assert_eq!(floor_tint(FloorVerdict::TooFar, true, &t), t.floor_buildable);
+        assert_eq!(floor_tint(FloorVerdict::TooFar, false, &t), t.floor_too_far);
+        assert_eq!(floor_tint(FloorVerdict::Blocked, true, &t), t.floor_not_buildable);
+        assert_eq!(floor_tint(FloorVerdict::Blocked, false, &t), t.floor_not_buildable);
+        assert_eq!(floor_tint(FloorVerdict::Same, true, &t), t.floor_same);
+        assert_eq!(floor_tint(FloorVerdict::Same, false, &t), t.floor_same);
+        assert_eq!(floor_tint(FloorVerdict::Buildable, true, &t), t.floor_buildable);
     }
 
     #[test]
