@@ -716,7 +716,11 @@ impl App {
                 log::info!("script: error: the chest window has no {name} slot {slot}");
                 return;
             }
-            let Some(rect) = self.chest_layout().and_then(|layout| layout.slot(Role::Main, slot)) else { return };
+            // No slot is shown where the window has no character's slots (a heat exchanger's window).
+            let Some(rect) = self.chest_layout().and_then(|layout| layout.slot(Role::Main, slot)) else {
+                log::info!("script: error: the chest window shows no {name} slot {slot}");
+                return;
+            };
             self.script_at(rect);
             return;
         }
@@ -1417,6 +1421,11 @@ impl App {
                     status: s.status.as_deref(),
                     bar: s.bar,
                     name: &name,
+                    size: game
+                        .world
+                        .entity_protos
+                        .get(&s.proto)
+                        .map_or([1.0, 1.0], |p| chest::selection_size(p.selection)),
                     picture: picture.as_deref().map(Vec::as_slice),
                     words: game.words().unwrap_or(&no_words),
                     aim: chest_aim,

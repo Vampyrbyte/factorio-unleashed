@@ -300,8 +300,9 @@ pub enum Role {
     /// The open machine screen's chest (`gui`'s `chest` role).
     Chest,
     /// A machine's ingredient slots (`input`), its product slots (`output`), its fuel (`fuel`), its burnt results
-    /// (`burnt`) and its module slots (`modules`). These are for the wire only: the client's slot lists treat
-    /// them as empty (see the machine window's joined list).
+    /// (`burnt`), its module slots (`modules`), an ammo turret's ammo (`turret_ammo`), a car's gun ammo (`car_ammo`)
+    /// and its trunk (`trunk`). These are for the wire only: the client's slot lists treat them as empty (see the
+    /// machine window's joined list).
     Input,
     Output,
     Fuel,

@@ -34,6 +34,10 @@ const BELOW: f64 = 12.0;
 /// The preview's size.
 const PREVIEW_W: f64 = 400.0;
 const PREVIEW_H: f64 = 152.0;
+/// The most of the preview an entity takes (its picture and its floor are drawn smaller when it would take more).
+const PREVIEW_FILL: f64 = 0.8;
+/// A tile's size in pixels at scale 1.
+const TILE_PX: f64 = 32.0;
 /// The status lamp's size, its middle's x in the right panel, and the status text's x there.
 const LAMP: f64 = 16.0;
 const LAMP_X: f64 = 20.0;
@@ -241,9 +245,10 @@ impl Layout {
         self.at(self.panel_x(panel), TITLE, PANEL_W, self.panel_h)
     }
 
-    /// The title, the entity's name: the left panel's edge (the chest's, when alone), on the title line's middle.
+    /// The title, the entity's name: the character panel's left edge (the window's edge when alone), on the title line's
+    /// middle.
     pub fn title(&self) -> [f64; 2] {
-        self.point(self.panel_x(if self.alone { 1 } else { 0 }), TITLE_MIDDLE)
+        self.point(self.panel_x(0), TITLE_MIDDLE)
     }
 
     /// The "Character" label: the character panel's inner left, on the line under its top.
@@ -518,10 +523,27 @@ fn chest_look(gui: &GuiDb, over: bool, hovered: bool, selected: bool) -> Option<
     inventory::character_look(gui, false, hovered, selected)
 }
 
+/// The zoom of the preview for an entity whose selection box is `size` tiles wide and high: 1 for one that fits (at most
+/// 80% of the preview's width and height), else the zoom that makes it 80% of the preview's height or width, whichever
+/// is the tighter. A 5 by 5 entity is drawn at 0.76.
+pub fn preview_zoom(size: [f64; 2]) -> f64 {
+    let [w, h] = size;
+    (PREVIEW_FILL * PREVIEW_W / (w * TILE_PX)).min(PREVIEW_FILL * PREVIEW_H / (h * TILE_PX)).min(1.0)
+}
+
+/// An entity's selection box as its size in tiles (`[width, height]`): a box with no area counts as one tile.
+pub fn selection_size(selection: [f32; 4]) -> [f64; 2] {
+    let w = f64::from(selection[2] - selection[0]);
+    let h = f64::from(selection[3] - selection[1]);
+    [if w > 0.0 { w } else { 1.0 }, if h > 0.0 { h } else { 1.0 }]
+}
+
 /// What the chest window was last drawn from: drawing again only when one of these has changed.
 #[derive(Clone, Debug, PartialEq)]
 struct Key {
     layout: Layout,
+    /// The preview's zoom (see [`preview_zoom`]): the picture and the floor are drawn at it.
+    zoom: f64,
     hit: Option<Hit>,
     stack: Option<HandStack>,
     main: Vec<Slot>,
@@ -563,8 +585,10 @@ pub struct View<'a> {
     pub chest: &'a [Slot],
     pub status: Option<&'a str>,
     pub bar: Option<u32>,
-    /// The entity's prototype name (empty when unknown), and its picture's layers once they are read.
+    /// The entity's prototype name (empty when unknown), its selection box's size in tiles (see [`selection_size`]), and
+    /// its picture's layers once they are read.
     pub name: &'a str,
+    pub size: [f64; 2],
     pub picture: Option<&'a [Layer]>,
     /// The words the title and the status are shown in.
     pub words: &'a Words,
@@ -600,6 +624,7 @@ impl Window {
         let layout = geometry.layout;
         let key = Key {
             layout,
+            zoom: preview_zoom(view.size),
             hit: view.cursor.and_then(|p| geometry.hit(p)),
             stack: view.hand.shown_stack(view.main),
             main: view.main.to_vec(),
@@ -830,13 +855,15 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
         }
     }
     let preview = layout.preview();
+    // The floor's squares and the picture are drawn at the preview's zoom (an entity too big for it is drawn smaller).
+    let zoomed = s * key.zoom;
     if let Some(white) = ui.white(renderer) {
-        for square in floor(preview, s) {
+        for square in floor(preview, zoomed) {
             Ui::fill(out, square.rect, white, grey(square.grey));
         }
     }
     if let Some(layers) = view.picture {
-        ui.picture(out, layers, [preview[0] + preview[2] / 2.0, preview[1] + preview[3] / 2.0], s);
+        ui.picture(out, layers, [preview[0] + preview[2] / 2.0, preview[1] + preview[3] / 2.0], zoomed);
     }
     if let Some(picture) = gui.sprites.get(lamp_picture(&key.status)) {
         inventory::centred(ui, out, &inventory::fit(picture, LAMP), layout.lamp(), s, 1.0);
@@ -1237,6 +1264,24 @@ mod tests {
         let area: f64 = small.iter().map(|s| s.rect[2] * s.rect[3]).sum();
         assert!((area - 400.0 * 152.0).abs() < 1e-6, "the small squares tile the preview too");
         assert!(small.iter().all(|s| s.rect[2] <= 16.0 && s.rect[3] <= 4.0));
+    }
+
+    #[test]
+    fn a_big_entity_is_zoomed_out_to_four_fifths_of_the_preview_and_a_small_one_is_not() {
+        assert!((preview_zoom([5.0, 5.0]) - 0.76).abs() < 0.001, "5 by 5 is 0.8 of the 152 height");
+        assert_eq!(preview_zoom([3.0, 3.0]), 1.0, "3 by 3 and below are not zoomed");
+        assert!((preview_zoom([9.0, 9.0]) - 0.4222).abs() < 0.001);
+        assert_eq!(preview_zoom([1.0, 1.0]), 1.0);
+        assert_eq!(selection_size([-0.7, -1.0, 0.7, 1.0]).map(|v| (v * 10.0).round()), [14.0, 20.0]);
+        assert_eq!(selection_size([0.0; 4]), [1.0, 1.0], "an empty box is one tile");
+    }
+
+    #[test]
+    fn a_zoomed_floor_still_covers_the_preview() {
+        let preview = [460.0, 76.0, 400.0, 152.0];
+        let zoom = preview_zoom([5.0, 5.0]);
+        let area: f64 = floor(preview, zoom).iter().map(|s| s.rect[2] * s.rect[3]).sum();
+        assert!((area - 400.0 * 152.0).abs() < 1e-6, "the smaller squares still tile the preview");
     }
 
     #[test]

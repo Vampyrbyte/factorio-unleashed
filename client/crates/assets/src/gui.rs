@@ -1195,8 +1195,6 @@ mod tests {
         assert!(GuiDb::from_dump(&Value::Null).sprites.is_empty());
     }
 
-    /// The real dump's quickbar styles, icons and leftovers. Reads the dump named by the environment variable
-    /// `UNLEASHED_DUMP` (a file of the game's data), and does nothing without it: run with `--ignored --nocapture`.
     #[test]
     fn a_reactor_and_a_heat_boiler_have_their_heat_range_and_a_burner_boiler_none() {
         let dump = serde_json::json!({
@@ -1233,6 +1231,8 @@ mod tests {
         assert!(GuiDb::from_dump(&Value::Null).modules.is_empty());
     }
 
+    /// The real dump's quickbar styles, icons and leftovers. Reads the dump named by the environment variable
+    /// `UNLEASHED_DUMP` (a file of the game's data), and does nothing without it: run with `--ignored --nocapture`.
     #[test]
     #[ignore = "needs the real dump: set UNLEASHED_DUMP"]
     fn the_real_dump_gives_the_quickbar_its_styles() {

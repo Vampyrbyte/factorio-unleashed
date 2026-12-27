@@ -68,8 +68,8 @@ pub enum Step {
     /// Puts the mouse over the open chest window's limit button. As `Chest`.
     Limit,
     /// Puts the mouse over slot N (from 1) of the open machine window's joined place of role ROLE (`input`, `output`,
-    /// `fuel`, `burnt`, `modules`, `turret_ammo`, `car_ammo` or `trunk`). As `Chest`: an error in the log while no machine window is open or the place is
-    /// not one of its own.
+    /// `fuel`, `burnt`, `modules`, `turret_ammo`, `car_ammo` or `trunk`). As `Chest`: an error in the log while no
+    /// machine window is open or the place is not one of its own.
     Machine(Role, u32),
     /// Puts the mouse over the open machine window's change-recipe button. As `Chest`.
     ChangeRecipe,
