@@ -765,8 +765,13 @@ impl App {
                 log::info!("script: error: the chest window has no {name} slot {slot}");
                 return;
             }
-            // No slot is shown where the window has no character's slots (a heat exchanger's window).
-            let Some(rect) = self.chest_layout().and_then(|layout| layout.slot(Role::Main, slot)) else {
+            // The equipment window has its own places for them. No slot is shown where the window has no character's
+            // slots (a heat exchanger's window).
+            let rect = match self.equipment_shown_geometry() {
+                Some(geometry) => geometry.slot(slot),
+                None => self.chest_layout().and_then(|layout| layout.slot(Role::Main, slot)),
+            };
+            let Some(rect) = rect else {
                 log::info!("script: error: the chest window shows no {name} slot {slot}");
                 return;
             };
@@ -2123,6 +2128,11 @@ enum Work {
     },
     /// The hand takes this item from the inventory (Q over a piece).
     Hand(String),
+    /// A plain press on a character's main slot: the window's own click there (see `window_slot`).
+    Slot {
+        button: MouseButton,
+        slot: u32,
+    },
 }
 
 /// The info lines of a vehicle's `grid`, with the game's `description` words and the energy units' symbols.
@@ -2972,7 +2982,12 @@ impl App {
         }
         self.equipment_unit = Some(unit);
         self.equipment_drag = None;
-        log::info!("window: equipment tank open");
+        let name = self
+            .game
+            .as_ref()
+            .and_then(|game| game.world.screen.as_ref().and_then(|s| game.world.entity_protos.get(&s.proto)))
+            .map_or("", |p| p.name.as_str());
+        log::info!("window: equipment {name} open");
     }
 
     /// Forgets the equipment window: its screen closed or changed, or E, Escape or its close button. Logs the close when
@@ -2997,9 +3012,13 @@ impl App {
                     }
                     return false;
                 }
+                // The quickbar and the crafting queue take their presses and wheel notches (see `gate_hit`).
+                if self.gate_hit().is_some() {
+                    return false;
+                }
                 Some(button)
             }
-            Input::WheelUp | Input::WheelDown => return true,
+            Input::WheelUp | Input::WheelDown => return self.gate_hit().is_none(),
             Input::Key(_) => None,
         };
         if !pressed {
@@ -3051,6 +3070,12 @@ impl App {
                     game.forget_hand_left();
                 }
             }
+            Work::Slot { button, slot } => {
+                // The press is held for its release, and ends an aim, as a press on a slot does in `chest_input`.
+                self.chest_held.press(input);
+                self.chest_aiming = false;
+                self.window_slot(button, (Role::Main, slot));
+            }
         }
         true
     }
@@ -3096,6 +3121,10 @@ impl App {
                 ),
                 _ => Work::Nothing,
             };
+        }
+        // Any other press on a character's slot (no Shift or Ctrl, which the block above has taken) is the slot's.
+        if let Some(equipment::Hit::Slot(slot)) = hit {
+            return Work::Slot { button, slot };
         }
         let hand_item = game.hand.item.clone();
         let hand = equipment::hand_of(gui, hand_item.as_deref());
@@ -3752,6 +3781,7 @@ impl ApplicationHandler for App {
                 self.controls.release_all();
                 self.camera.keys = PanKeys::default();
                 self.dragging = false;
+                self.equipment_drag = None;
                 self.modifiers = ModifiersState::empty();
                 // The bar and the window forget the buttons they took: their releases may never come.
                 self.bar_held.forget();

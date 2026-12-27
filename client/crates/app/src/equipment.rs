@@ -3,7 +3,10 @@
 //! `main.rs`). The layout, the hit test, where a piece goes, the info lines and the clicks are pure; the drawing goes
 //! through `ui` with the interface's styles, as `chest.rs` draws.
 
+use std::collections::HashMap;
+
 use unleashed_assets::Words;
+use unleashed_assets::graphics::Layer;
 use unleashed_assets::gui::{EquipmentLook, EquipmentStyle, GuiDb, Look};
 use unleashed_protocol::{Amount, Equipped, Grid, Role};
 use unleashed_render::{Renderer, UiQuad};
@@ -101,6 +104,11 @@ impl Geometry {
         self.layout.right_at(LEFT + CELL * f64::from(i), GRID_TOP + CELL * f64::from(j), CELL, CELL)
     }
 
+    /// The rectangle of the character's main slot `slot` (1-based) in window pixels, None when there is no such slot.
+    pub fn slot(&self, slot: u32) -> Option<[f64; 4]> {
+        (1..=self.character).contains(&slot).then(|| self.layout.slot(Role::Main, slot))
+    }
+
     /// The logistics checkbox's rectangle (its box and its text) in window pixels.
     pub fn logistics_rect(&self) -> [f64; 4] {
         self.layout.right_at(LEFT, CHECK_MIDDLE - WORD_H / 2.0, CHECK_W + self.logistics_w, WORD_H)
@@ -182,14 +190,22 @@ pub fn place(cells: (f64, f64), size: (u32, u32), grid: (u32, u32)) -> Option<(u
     Some((axis(cells.0, size.0, grid.0), axis(cells.1, size.1, grid.1)))
 }
 
-/// The top left cell a drag puts its next piece at: the place under the mouse when its cells are free and no piece put
-/// by this drag (`placed`, as x, y, w, h) covers any of them. None otherwise.
+/// Whether the point in cells (from the grid's top left) is over the grid itself: 0 up to its width and height.
+fn over_grid(grid: &Grid, cells: (f64, f64)) -> bool {
+    cells.0 >= 0.0 && cells.1 >= 0.0 && cells.0 < f64::from(grid.w) && cells.1 < f64::from(grid.h)
+}
+
+/// The top left cell a drag puts its next piece at: the place under the mouse when the mouse is over the grid, its cells
+/// are free and no piece put by this drag (`placed`, as x, y, w, h) covers any of them. None otherwise.
 pub fn drag_place(
     grid: &Grid,
     cells: (f64, f64),
     size: (u32, u32),
     placed: &[(u32, u32, u32, u32)],
 ) -> Option<(u32, u32)> {
+    if !over_grid(grid, cells) {
+        return None;
+    }
     let (x, y) = place(cells, size, (grid.w, grid.h))?;
     let overlaps =
         placed.iter().any(|&(px, py, pw, ph)| x < px + pw && px < x + size.0 && y < py + ph && py < y + size.1);
@@ -247,7 +263,8 @@ pub struct Line {
 }
 
 /// The info lines of a grid, in order: the size, the battery's capacity (with any), the shields, the solar panels'
-/// output (with any), the movement bonus (with a movement bonus piece), and the roboports' lines (with a roboport).
+/// output (with any), the movement bonus (see below), and the roboports' lines (with a roboport). `movement` says the grid
+/// has a movement bonus piece.
 /// `text` gives a `description` word by its key; `joule` and `watt` are the units' symbols.
 pub fn info_lines(grid: &Grid, movement: bool, text: &dyn Fn(&str) -> String, joule: &str, watt: &str) -> Vec<Line> {
     let colon = |key: &str| format!("{}:", text(key));
@@ -264,7 +281,10 @@ pub fn info_lines(grid: &Grid, movement: bool, text: &dyn Fn(&str) -> String, jo
     if grid.solar > 0 {
         lines.push(Line { label: colon("solar-panel-power"), value: Some(si(grid.solar as f64, watt)), heading: true });
     }
-    if movement {
+    // With its exoskeletons on, the line shows only a bonus (no power gives none); switched off, it shows while the grid
+    // has a movement bonus piece.
+    let moving = if grid.movement_on { grid.movement > 0 } else { movement };
+    if moving {
         let value = if grid.movement_on {
             format!("+{}%", (grid.movement as f64 / 10.0).round() as i64)
         } else {
@@ -420,6 +440,9 @@ pub struct Placing {
 /// the grid and the piece is no larger than the grid.
 pub fn placing(grid: &Grid, hand: InHand, cells: (f64, f64)) -> Option<Placing> {
     let InHand::Equipment { w, h, .. } = hand else { return None };
+    if !over_grid(grid, cells) {
+        return None;
+    }
     let (x, y) = place(cells, (w, h), (grid.w, grid.h))?;
     Some(Placing { x, y, w, h, free: free(grid, x, y, w, h) })
 }
@@ -607,8 +630,95 @@ fn count_of(item: &Slot) -> u32 {
     item.as_ref().map_or(0, |(_, n)| *n)
 }
 
-/// The grid: each cell's slot picture, then each piece's background and picture (switched-off ones grey), then the
-/// hand's preview over them.
+/// A rectangle in window pixels: x, y, width, height.
+type Rect = [f64; 4];
+
+/// One thing the grid draws, in order (see [`grid_steps`]).
+#[derive(Debug)]
+enum Step<'a> {
+    /// The empty cell's picture, over the cell.
+    Cell(Rect),
+    /// A colour over a rectangle, in straight alpha: a piece's background, or the held piece's grabbed one.
+    Fill(Rect, [f32; 4]),
+    /// A piece's picture over its rectangle, grey when switched off.
+    Picture { rect: Rect, look: &'a EquipmentLook, off: bool },
+    /// The collision picture over a cell the held piece would cover.
+    Collision(Rect),
+}
+
+/// A premultiplied colour (the game's, `colour + (1 - alpha) * below`) as the interface's quads take it: in straight
+/// alpha, which gives the same result. A colour with no alpha is left as it is.
+fn straight(colour: [f32; 4]) -> [f32; 4] {
+    let a = colour[3];
+    if a <= 0.0 {
+        return colour;
+    }
+    [(colour[0] / a).min(1.0), (colour[1] / a).min(1.0), (colour[2] / a).min(1.0), a]
+}
+
+/// The grid's steps in drawing order: each cell's picture, then each piece's background and picture (switched-off ones
+/// grey), then the held piece's preview (`held`: its placing and its look), which is its grabbed background, the
+/// collision pictures over the cells other equipment covers, and its picture.
+fn grid_steps<'a>(
+    grid: &Grid,
+    layout: &chest::Layout,
+    looks: &'a HashMap<String, EquipmentLook>,
+    style: &EquipmentStyle,
+    held: Option<(Placing, &'a EquipmentLook)>,
+) -> Vec<Step<'a>> {
+    let rect =
+        |x: f64, y: f64, w: f64, h: f64| layout.right_at(LEFT + CELL * x, GRID_TOP + CELL * y, CELL * w, CELL * h);
+    let mut steps = Vec::new();
+    for j in 0..grid.h {
+        for i in 0..grid.w {
+            steps.push(Step::Cell(rect(f64::from(i), f64::from(j), 1.0, 1.0)));
+        }
+    }
+    for piece in grid.list.iter().filter(|p| !p.ghost) {
+        let Some(look) = looks.get(&piece.name) else { continue };
+        let at = rect(f64::from(piece.x), f64::from(piece.y), f64::from(piece.w), f64::from(piece.h));
+        let off = disabled(&look.kind, grid);
+        if let Some(background) = look.background.or(style.background) {
+            let tint = match (off, style.disabled_background_tint) {
+                (true, Some(t)) => [background[0] * t[0], background[1] * t[1], background[2] * t[2], background[3]],
+                _ => background,
+            };
+            steps.push(Step::Fill(inset(at), straight(tint)));
+        }
+        steps.push(Step::Picture { rect: at, look, off });
+    }
+    if let Some((p, look)) = held {
+        let at = rect(f64::from(p.x), f64::from(p.y), f64::from(p.w), f64::from(p.h));
+        if let Some(grabbed) = look.grabbed.or(style.grabbed) {
+            steps.push(Step::Fill(inset(at), straight(grabbed)));
+        }
+        for j in p.y..p.y + p.h {
+            for i in p.x..p.x + p.w {
+                if piece_at(grid, i, j).is_some() {
+                    steps.push(Step::Collision(rect(f64::from(i), f64::from(j), 1.0, 1.0)));
+                }
+            }
+        }
+        steps.push(Step::Picture { rect: at, look, off: false });
+    }
+    steps
+}
+
+/// Where a picture of `layer` lies centred in `rect` at interface scale `s`: its own width and height, as its sprite's
+/// and its scale give them (a tall sprite is tall, not square).
+fn picture_at(layer: &Layer, rect: Rect, s: f64) -> Rect {
+    let w = f64::from(layer.rect.w) * f64::from(layer.scale) * s;
+    let h = f64::from(layer.rect.h) * f64::from(layer.scale) * s;
+    [rect[0] + (rect[2] - w) / 2.0, rect[1] + (rect[3] - h) / 2.0, w, h]
+}
+
+/// A picture of `layer` centred in `rect` at interface scale `s`, see [`picture_at`].
+fn picture(ui: &mut Ui, out: &mut Vec<UiQuad>, layer: &Layer, rect: Rect, s: f64) {
+    let [x, y, _, _] = picture_at(layer, rect, s);
+    ui.icon(out, std::slice::from_ref(layer), [x, y], s, 1.0);
+}
+
+/// The grid: the steps of [`grid_steps`], each drawn as its picture or fill.
 fn draw_grid(
     ui: &mut Ui,
     renderer: &mut Renderer,
@@ -620,67 +730,38 @@ fn draw_grid(
 ) {
     let layout = &geometry.layout;
     let s = layout.scale();
-    let grid = view.grid;
-    if let Some(picture) = gui.sprites.get("equipment_slot") {
-        let picture = inventory::fit(picture, CELL);
-        for j in 0..grid.h {
-            for i in 0..grid.w {
-                inventory::centred(ui, out, &picture, geometry.cell(i, j), s, 1.0);
-            }
-        }
-    }
+    let held = key.placing.and_then(|p| equipment_of(gui, view.hand.item.as_deref()?).map(|look| (p, look)));
     let white = ui.white(renderer);
-    for piece in grid.list.iter().filter(|p| !p.ghost) {
-        let rect = layout.right_at(
-            LEFT + CELL * f64::from(piece.x),
-            GRID_TOP + CELL * f64::from(piece.y),
-            CELL * f64::from(piece.w),
-            CELL * f64::from(piece.h),
-        );
-        let Some(look) = gui.equipment.get(&piece.name) else { continue };
-        let off = disabled(&look.kind, grid);
-        if let (Some(white), Some(background)) = (white, look.background.or(view.style.background)) {
-            let tint = match (off, view.style.disabled_background_tint) {
-                (true, Some(t)) => [background[0] * t[0], background[1] * t[1], background[2] * t[2], background[3]],
-                _ => background,
-            };
-            Ui::fill(out, inset(rect), white, tint);
-        }
-        if let Some(sprite) = &look.sprite {
-            let mut sprite = sprite.clone();
-            if let (true, Some(t)) = (off, view.style.disabled_tint) {
-                for (c, m) in sprite.tint.iter_mut().zip(t) {
-                    *c *= m;
+    let slot = gui.sprites.get("equipment_slot").map(|p| inventory::fit(p, CELL));
+    let collision = gui.sprites.get("equipment_collision").map(|p| inventory::fit(p, CELL));
+    for step in grid_steps(view.grid, layout, &gui.equipment, view.style, held) {
+        match step {
+            Step::Cell(rect) => {
+                if let Some(picture_layer) = &slot {
+                    picture(ui, out, picture_layer, rect, s);
                 }
             }
-            inventory::centred(ui, out, &sprite, rect, s, 1.0);
-        }
-    }
-    if let Some(p) = key.placing {
-        let hand = view.hand.item.as_deref().and_then(|item| equipment_of(gui, item));
-        let covered = |i: u32, j: u32| piece_at(grid, i, j).is_some();
-        let rect = layout.right_at(
-            LEFT + CELL * f64::from(p.x),
-            GRID_TOP + CELL * f64::from(p.y),
-            CELL * f64::from(p.w),
-            CELL * f64::from(p.h),
-        );
-        let grabbed = hand.and_then(|l| l.grabbed).or(view.style.grabbed);
-        if let (Some(white), Some(colour)) = (white, grabbed) {
-            Ui::fill(out, inset(rect), white, colour);
-        }
-        if let Some(picture) = gui.sprites.get("equipment_collision") {
-            let picture = inventory::fit(picture, CELL);
-            for j in p.y..p.y + p.h {
-                for i in p.x..p.x + p.w {
-                    if covered(i, j) {
-                        inventory::centred(ui, out, &picture, geometry.cell(i, j), s, 1.0);
+            Step::Fill(rect, colour) => {
+                if let Some(white) = white {
+                    Ui::fill(out, rect, white, colour);
+                }
+            }
+            Step::Collision(rect) => {
+                if let Some(picture_layer) = &collision {
+                    picture(ui, out, picture_layer, rect, s);
+                }
+            }
+            Step::Picture { rect, look, off } => {
+                if let Some(sprite) = &look.sprite {
+                    let mut sprite = sprite.clone();
+                    if let (true, Some(t)) = (off, view.style.disabled_tint) {
+                        for (c, m) in sprite.tint.iter_mut().zip(t) {
+                            *c *= m;
+                        }
                     }
+                    picture(ui, out, &sprite, rect, s);
                 }
             }
-        }
-        if let Some(sprite) = hand.and_then(|l| l.sprite.as_ref()) {
-            inventory::centred(ui, out, sprite, rect, s, 1.0);
         }
     }
 }
@@ -806,6 +887,7 @@ mod tests {
         let mut g = grid(6, 8, vec![]);
         g.battery = 80_000_000;
         g.solar = 180_000;
+        g.movement = 300;
         g.roboport = Some(Roboport { out: 0, limit: 35, spots: 6, side: 50 });
         let lines = info_lines(&g, true, &key, "J", "W");
         let labels: Vec<&str> = lines.iter().map(|l| l.label.as_str()).collect();
@@ -855,6 +937,21 @@ mod tests {
     }
 
     #[test]
+    fn the_movement_line_is_left_out_while_the_exoskeletons_have_no_power() {
+        let labels = |g: &Grid, movement: bool| {
+            info_lines(g, movement, &key, "J", "W").iter().map(|l| l.label.clone()).collect::<Vec<String>>()
+        };
+        let mut g = grid(6, 8, vec![]);
+        g.movement = 0;
+        assert!(!labels(&g, true).contains(&"movement-speed-bonus:".to_string()), "on, no power: no line");
+        g.movement_on = false;
+        let off = info_lines(&g, true, &key, "J", "W");
+        let line = off.iter().find(|l| l.label == "movement-speed-bonus:").expect("off, with a piece: a line");
+        assert_eq!(line.value.as_deref(), Some("movement-speed-bonus-disabled"));
+        assert!(!labels(&g, false).contains(&"movement-speed-bonus:".to_string()), "no piece: no line");
+    }
+
+    #[test]
     fn switched_off_roboports_and_exoskeletons_are_disabled_by_type() {
         let mut g = grid(6, 8, vec![]);
         g.roboport_on = Some(false);
@@ -878,6 +975,16 @@ mod tests {
         assert_eq!(geometry.hit(centre(geometry.cell(5, 7))), Some(Hit::Cell(5, 7)));
         assert_eq!(geometry.hit(centre(geometry.layout.slot(Role::Main, 1))), Some(Hit::Slot(1)));
         assert_eq!(geometry.hit((-5.0, -5.0)), None, "outside the window");
+    }
+
+    #[test]
+    fn the_character_slots_are_the_chests_places_and_only_those_exist() {
+        let g = grid(6, 8, vec![]);
+        let geometry = Geometry::new((1000, 800), 1.0, 4, 0.0, &g, 1, 80.0);
+        assert_eq!(geometry.slot(1), Some(geometry.layout.slot(Role::Main, 1)));
+        assert_eq!(geometry.slot(4), Some(geometry.layout.slot(Role::Main, 4)));
+        assert_eq!(geometry.slot(0), None, "slots start at 1");
+        assert_eq!(geometry.slot(5), None, "only the character's four");
     }
 
     #[test]
@@ -939,6 +1046,117 @@ mod tests {
         assert_eq!(click(&press(Some(Hit::Logistics), false)), Action::Logistics(true));
         assert_eq!(click(&press(Some(Hit::Close), false)), Action::Close);
         assert_eq!(click(&press(Some(Hit::Window), false)), Action::Nothing);
+    }
+
+    #[test]
+    fn nothing_is_previewed_or_put_with_the_mouse_outside_the_grid() {
+        let g = grid(6, 8, vec![]);
+        let hand = InHand::Equipment { item: "solar-panel", w: 1, h: 1 };
+        for cells in [(-0.5, 2.0), (2.0, -0.5), (6.0, 2.0), (2.0, 8.0), (7.9, 0.1)] {
+            assert_eq!(placing(&g, hand, cells), None, "no preview at {cells:?}");
+            assert_eq!(drag_place(&g, cells, (1, 1), &[]), None, "no put at {cells:?}");
+        }
+        assert_eq!(placing(&g, hand, (5.5, 7.5)).map(|p| (p.x, p.y)), Some((5, 7)), "the last cell is over the grid");
+        assert_eq!(drag_place(&g, (5.5, 7.5), (1, 1), &[]), Some((5, 7)));
+    }
+
+    /// A sprite of `w` by `h` pixels at `scale`, as the dump's sprites read.
+    fn sprite(w: u32, h: u32, scale: f32) -> Layer {
+        use unleashed_assets::graphics::{LayerKind, SpriteRect};
+        Layer {
+            rect: SpriteRect { file: "picture.png".into(), x: 0, y: 0, w, h },
+            scale,
+            shift: [0.0; 2],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            anim: None,
+            render_layer: None,
+            mirrored: false,
+        }
+    }
+
+    /// Whether two colours are the same to within rounding.
+    fn near(a: [f32; 4], b: [f32; 4]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+    }
+
+    #[test]
+    fn a_tall_sprite_keeps_its_height_and_is_centred_in_its_cells() {
+        // A battery: 64 by 128 pixels at scale 0.5 over one by two cells (40 by 80): 32 by 64, centred.
+        assert_eq!(picture_at(&sprite(64, 128, 0.5), [0.0, 0.0, 40.0, 80.0], 1.0), [4.0, 8.0, 32.0, 64.0]);
+        // A 64 by 128 picture at scale 1 over two by four cells (80 by 160), at interface scale 1.
+        assert_eq!(picture_at(&sprite(64, 128, 1.0), [10.0, 20.0, 80.0, 160.0], 1.0), [18.0, 36.0, 64.0, 128.0]);
+    }
+
+    #[test]
+    fn a_premultiplied_background_is_drawn_as_the_game_draws_it() {
+        // The game's background (rgb 0.235, alpha 0.3) over the slot's 37: 60 + 0.7 * 37 = 86 of 255.
+        let game = [0.235_294_12_f32, 0.235_294_12, 0.235_294_12, 0.3];
+        let below = 37.0 / 255.0;
+        let s = straight(game);
+        let drawn = s[0] * s[3] + (1.0 - s[3]) * below;
+        assert!((drawn * 255.0 - 86.0).abs() < 0.1, "drawn {}", drawn * 255.0);
+        assert_eq!(straight([0.0; 4]), [0.0; 4], "no alpha: as it is");
+    }
+
+    #[test]
+    fn the_grid_draws_its_cells_then_each_piece_background_then_its_picture() {
+        let mut battery = look("battery-equipment", 1, 2, None);
+        battery.sprite = Some(sprite(64, 128, 0.5));
+        let looks: HashMap<String, EquipmentLook> = [("battery".to_string(), battery)].into();
+        let style =
+            EquipmentStyle { background: Some([0.235_294_12, 0.235_294_12, 0.235_294_12, 0.3]), ..Default::default() };
+        let g = grid(3, 2, vec![piece("battery", 0, 0, 1, 2)]);
+        let geometry = Geometry::new((1000, 800), 1.0, 4, 0.0, &g, 2, 80.0);
+        let steps = grid_steps(&g, &geometry.layout, &looks, &style, None);
+        let kinds: Vec<&str> = steps
+            .iter()
+            .map(|s| match s {
+                Step::Cell(_) => "cell",
+                Step::Fill(..) => "fill",
+                Step::Picture { .. } => "picture",
+                Step::Collision(_) => "collision",
+            })
+            .collect();
+        let mut expected = vec!["cell"; 6];
+        expected.extend(["fill", "picture"]);
+        assert_eq!(kinds, expected, "six cells, then the battery's background and picture");
+        assert!(matches!(steps[0], Step::Cell(r) if r == geometry.cell(0, 0)));
+        let Step::Fill(rect, colour) = &steps[6] else { panic!("the background") };
+        assert_eq!(*rect, inset(geometry.layout.right_at(LEFT, GRID_TOP, CELL, 2.0 * CELL)), "its cells, a pixel in");
+        assert!(near(*colour, straight([0.235_294_12, 0.235_294_12, 0.235_294_12, 0.3])), "premultiplied, straight");
+    }
+
+    #[test]
+    fn the_held_piece_is_drawn_over_the_grid_after_the_pieces() {
+        let mut solar = look("solar-panel-equipment", 2, 2, None);
+        solar.grabbed = Some([0.3, 0.3, 0.3, 0.3]);
+        solar.sprite = Some(sprite(64, 64, 0.5));
+        // A battery covers two cells of the two by two place the solar panel is held over.
+        let g = grid(3, 2, vec![piece("battery", 0, 0, 1, 2)]);
+        let geometry = Geometry::new((1000, 800), 1.0, 4, 0.0, &g, 2, 80.0);
+        let placing = Placing { x: 0, y: 0, w: 2, h: 2, free: false };
+        let looks = HashMap::new();
+        let steps = grid_steps(&g, &geometry.layout, &looks, &EquipmentStyle::default(), Some((placing, &solar)));
+        let tail: Vec<&str> = steps[6..]
+            .iter()
+            .map(|s| match s {
+                Step::Fill(..) => "fill",
+                Step::Collision(_) => "collision",
+                Step::Picture { .. } => "picture",
+                Step::Cell(_) => "cell",
+            })
+            .collect();
+        assert_eq!(
+            tail,
+            ["fill", "collision", "collision", "picture"],
+            "its grabbed background, the red cells, its picture"
+        );
+        let Step::Fill(_, colour) = &steps[6] else { panic!("the grabbed background") };
+        assert!(near(*colour, [1.0, 1.0, 1.0, 0.3]), "0.3 premultiplied is white at 0.3 straight");
     }
 
     #[test]

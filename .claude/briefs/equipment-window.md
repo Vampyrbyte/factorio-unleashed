@@ -68,7 +68,7 @@ Each goes to the first place it fits, row by row from the top left; what has no 
 | `battery-capacity` | `mbat` > 0 | energy, "80.0 MJ" |
 | `shield-capacity` | always | whole number, "0", "150" |
 | `solar-panel-power` | `sol` > 0 | power, "90.0 kW", "180 kW" |
-| `movement-speed-bonus` | there is a `movement-bonus-equipment` | "+30%", or `movement-speed-bonus-disabled` while `mvon` is 0 |
+| `movement-speed-bonus` | `mvon` is 1 and `movement` > 0, or `mvon` is 0 and there is a `movement-bonus-equipment` | "+30%" while `mvon` is 1, else `movement-speed-bonus-disabled` (shown as "Disabled") |
 | `personal-roboport-summary` | `rp` is there | no value |
 | `personal-roboport-status` | `rp` | `personal-roboport-status-enabled` or `-disabled`, by `rb` |
 | `personal-roboport-max-robots` | `rp` | `0 / 35`: robots out, limit |

@@ -358,10 +358,12 @@ impl Ui {
             let Some(region) = self.region(&layer.rect) else { continue };
             let x = at[0] + f64::from(layer.shift[0]) * ICON * scale;
             let y = at[1] + f64::from(layer.shift[1]) * ICON * scale;
-            let size = f64::from(layer.rect.w) * f64::from(layer.scale) * scale;
+            // Each layer keeps its own width and height (an icon is square; a tall sprite is not).
+            let w = f64::from(layer.rect.w) * f64::from(layer.scale) * scale;
+            let h = f64::from(layer.rect.h) * f64::from(layer.scale) * scale;
             let mut tint = layer.tint;
             tint[3] *= alpha;
-            out.push(quad([x, y, size, size], region, tint));
+            out.push(quad([x, y, w, h], region, tint));
         }
     }
 
