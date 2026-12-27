@@ -294,6 +294,8 @@ pub struct GuiState {
     pub splitter: Option<SplitterSettings>,
     /// A turret's priority targets and whether it shoots only at those (`tgt`), for its window.
     pub targets: Option<TurretTargets>,
+    /// A pump's fluid filter (`pf`: the fluid's name, "" for none), for its window.
+    pub pump_filter: Option<String>,
 }
 
 /// A machine's recipe as its window shows it (`rd`): the ingredients and products (averaged, as `rdet`'s are) and the
@@ -1327,6 +1329,7 @@ fn gui(v: &Value) -> GuiState {
         inserter: v.get("ins").and_then(inserter_settings),
         splitter: v.get("spl").and_then(splitter_settings),
         targets: v.get("tgt").and_then(turret_targets),
+        pump_filter: text("pf"),
     }
 }
 
@@ -2169,6 +2172,19 @@ mod tests {
         let chest = r#"{"t":"gui","u":5,"kind":"container","slots":{"chest":[]}}"#;
         let ServerMsg::Gui(gui) = parse_line(chest).unwrap().msg else { panic!("not gui") };
         assert_eq!((gui.inserter, gui.splitter), (None, None));
+    }
+
+    #[test]
+    fn gui_reads_a_pump_s_filter_and_an_empty_one() {
+        let line = r#"{"t":"gui","u":9,"kind":"other","pf":"water"}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.pump_filter.as_deref(), Some("water"));
+        let none = r#"{"t":"gui","u":9,"kind":"other","pf":""}"#;
+        let ServerMsg::Gui(gui) = parse_line(none).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.pump_filter.as_deref(), Some(""), "an empty name is no filter");
+        let missing = r#"{"t":"gui","u":9,"kind":"other"}"#;
+        let ServerMsg::Gui(gui) = parse_line(missing).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.pump_filter, None);
     }
 
     #[test]

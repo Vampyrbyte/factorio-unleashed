@@ -2022,7 +2022,7 @@ fn machine_rows(
 /// Whether the screen is an inserter's or a splitter's, whose window has settings rows (see `settings`).
 fn settings_screen(game: &Game, screen: &unleashed_protocol::GuiState) -> bool {
     let kind = game.world.entity_protos.get(&screen.proto).and_then(|p| Kind::of(&p.kind));
-    matches!(kind, Some(Kind::Inserter | Kind::Splitter | Kind::Turret))
+    matches!(kind, Some(Kind::Inserter | Kind::Splitter | Kind::Turret | Kind::Pump))
 }
 
 /// Closes the chest window in `game` from the client's side: sends `close` to the bridge, forgets the screen and logs
@@ -2280,6 +2280,18 @@ impl App {
                     anchor: layout.limit_button()?,
                     shift: 0.0,
                 }),
+                // A pump's slot shows its fluid's name, as a fluid cell does.
+                chest::Hit::Setting(part @ settings::Part::Filter(1))
+                    if game.hand.item.is_none()
+                        && matches!(self.chest_settings()?, settings::Settings::Pump { .. }) =>
+                {
+                    let fluid = self.chest_settings()?.filter(1)?.to_string();
+                    Some(tooltip::Target {
+                        subject: tooltip::Subject::Title(game.words()?.fluid(&fluid).to_string()),
+                        anchor: layout.setting(part)?,
+                        shift: 0.0,
+                    })
+                }
                 // A filter slot with an item shows its item, while the hand is empty.
                 chest::Hit::Setting(part @ settings::Part::Filter(n)) if game.hand.item.is_none() => {
                     let item = self.chest_settings()?.filter(n)?.to_string();

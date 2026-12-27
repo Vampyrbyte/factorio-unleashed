@@ -2383,19 +2383,25 @@ local function turret_settings(e)
   return { targets = list, ignore = oki and ignore == true }
 end
 
+-- A pump's filter: the name of its fluid filter ("" for none). Read by pcall.
+local function pump_settings(e)
+  local okf, filter = pcall(function() return e.get_fluid_filter(1) end)
+  return { filter = okf and filter_name(filter) or "" }
+end
+
 -- The turret types: the ammo, electric and fluid turrets. An electric or fluid turret has no inventories of its own.
 local TURRET_TYPES = { ["ammo-turret"] = true, ["electric-turret"] = true, ["fluid-turret"] = true }
 
 -- The machine at [dx, dy] of the request, as its places: {role: {"N": [NAME, COUNT]}} for input, output, fuel, burnt
 -- and modules (a place with nothing is left out), and its recipe's name ("" for none). Each inventory is read by pcall,
--- as a type may not have it. An inserter's, a splitter's or a turret's settings are its third value (see the readers
--- above), else nil. Nil when there is no entity there.
+-- as a type may not have it. An inserter's, a splitter's, a turret's or a pump's settings are its third value (see the
+-- readers above), else nil. Nil when there is no entity there.
 local function machine_state(surface, x, y)
   local found = surface.find_entities_filtered {
     area = { { x, y }, { x + 1, y + 1 } },
     type = {
       "assembling-machine", "furnace", "lab", "mining-drill", "boiler", "reactor", "ammo-turret", "electric-turret",
-      "fluid-turret", "car", "inserter", "splitter", "lane-splitter",
+      "fluid-turret", "car", "inserter", "splitter", "lane-splitter", "pump",
     },
   }
   local e = found[1]
@@ -2437,6 +2443,7 @@ local function machine_state(surface, x, y)
     inserter = {},
     splitter = {},
     ["lane-splitter"] = {},
+    pump = {},
   })[e.type]
   -- An ammo turret's ammo is the inventory number of its fuel, so it has no fuel or burnt slots of its own.
   local turret = TURRET_TYPES[e.type] and e.type == "ammo-turret"
@@ -2458,6 +2465,8 @@ local function machine_state(surface, x, y)
     settings = splitter_settings(e)
   elseif TURRET_TYPES[e.type] then
     settings = turret_settings(e)
+  elseif e.type == "pump" then
+    settings = pump_settings(e)
   end
   return slots, (okr and recipe) and recipe.name or "", settings
 end

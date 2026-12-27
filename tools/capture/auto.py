@@ -281,8 +281,8 @@ def judge(case, before, after, log_text):
         reasons.append(f"machine_recipe: {after.get('machine_recipe')!r}, expected {expect['machine_recipe']!r}")
     # The inserter's, splitter's or turret's settings after the script (`machine_settings`): each field named must equal
     # the reply's (see same_setting). An inserter's are filters ({"N": NAME}, the set ones), use, mode and size; a
-    # splitter's are input, output and filter ("" for none); a turret's are targets (the names, in order) and ignore.
-    # Any other field is not looked at.
+    # splitter's are input, output and filter ("" for none); a turret's are targets (the names, in order) and ignore;
+    # a pump's is filter ("" for none). Any other field is not looked at.
     if "machine_settings" in expect:
         got_settings = after.get("machine_settings") or {}
         for field, want in expect["machine_settings"].items():
@@ -601,6 +601,9 @@ def self_test():
     assert judge(tgt, reply(), dict(reply(), machine_settings=dict(tgt_got, ignore=False)), started) != []
     no_targets = {"expect": {"machine": [0, 0], "machine_settings": {"targets": [], "ignore": False}}}
     assert judge(no_targets, reply(), dict(reply(), machine_settings={"targets": {}, "ignore": False}), started) == []
+    pump = {"expect": {"machine": [0, 0], "machine_settings": {"filter": "water"}}}
+    assert judge(pump, reply(), dict(reply(), machine_settings={"filter": "water"}), started) == []
+    assert judge(pump, reply(), dict(reply(), machine_settings={"filter": ""}), started) != []
     gear_in = {"expect": {"machine": [0, 0], "machine_slots": {"input": {"1": ["iron-plate", 10]}}}}
     assert judge(gear_in, reply(), dict(reply(), machine_slots={"input": {"1": ["iron-plate", 10]}}), started) == []
     assert judge(gear_in, reply(), dict(reply(), machine_slots={"input": {"1": ["iron-plate", 9]}}), started) != []

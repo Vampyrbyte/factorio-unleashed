@@ -61,6 +61,8 @@ const TARGET_BOX_MIDDLE: f64 = 87.0;
 const TARGET_FRAME_W: f64 = 400.0;
 /// A turret's targets' block: its height (the row block is 97 high).
 pub const TARGETS_H: f64 = 97.0;
+/// A pump's rows: the filter row's height (the "Select filter" word, then the slot 27 below the top).
+pub const PUMP_H: f64 = 67.0;
 
 /// The widths of the words the places depend on, in interface pixels, rounded up. Each is 0 when its font or style is
 /// missing.
@@ -148,6 +150,8 @@ pub enum Settings {
     Splitter { input: f64, output: f64, now: SplitterSettings, widths: Widths },
     /// A turret: its targets' row's top (the slots and the checkbox are in it), what it targets and the widths.
     Turret { top: f64, now: TurretTargets, widths: Widths },
+    /// A pump: its filter's row's top, the fluid it filters ("" for none) and the widths.
+    Pump { top: f64, filter: String, widths: Widths },
 }
 
 /// The hand size the slider has at `x` (right panel pixels) for the largest size `max`, from 1 to `max`.
@@ -202,6 +206,7 @@ impl Settings {
             Settings::Inserter { filters, size, now, widths, .. } => inserter_parts(*filters, *size, now, widths),
             Settings::Splitter { input, output, widths, .. } => splitter_parts(*input, *output, widths),
             Settings::Turret { top, now, widths } => turret_parts(*top, now, widths),
+            Settings::Pump { top, .. } => pump_parts(*top),
         }
     }
 
@@ -247,9 +252,11 @@ impl Settings {
         }
     }
 
-    /// The source of the picker a filter slot opens: a pump's fluids, else the items.
+    /// The source of the picker a filter slot opens: a pump's fluids, a turret's targets (never opened from its
+    /// filter slot), else the items.
     pub fn filter_source(&self) -> Source {
         match self {
+            Settings::Pump { .. } => Source::Fluids,
             Settings::Turret { .. } => Source::Targets,
             _ => Source::Items,
         }
@@ -261,6 +268,7 @@ impl Settings {
             Settings::Inserter { now, .. } => now.filters.get((n as usize).checked_sub(1)?)?.as_str(),
             Settings::Splitter { now, .. } => (n == 1).then_some(now.filter.as_str())?,
             Settings::Turret { .. } => return None,
+            Settings::Pump { filter, .. } => (n == 1).then_some(filter.as_str())?,
         };
         (!item.is_empty()).then_some(item)
     }
@@ -298,6 +306,11 @@ fn inserter_parts(filters: Option<f64>, size: f64, now: &InserterSettings, w: &W
     out.push((Part::HandSize, checkbox_rect(size + 14.0, w.hand_size)));
     out.push((Part::Slider, [BAR_X, size + 4.0, BAR_W, WORD_H]));
     out
+}
+
+/// A pump's parts: its one filter slot, under the "Select filter" word.
+fn pump_parts(top: f64) -> Vec<(Part, [f64; 4])> {
+    vec![(Part::Filter(1), [LEFT, top + 27.0, SLOT, SLOT])]
 }
 
 /// A turret's parts: its target slots (the listed ones and the empty one after them, ten at most) and its checkbox.
@@ -349,7 +362,7 @@ pub enum Action {
 fn filters_on(settings: &Settings) -> bool {
     match settings {
         Settings::Inserter { now, .. } => now.use_filters,
-        Settings::Splitter { .. } => true,
+        Settings::Splitter { .. } | Settings::Pump { .. } => true,
         Settings::Turret { .. } => false,
     }
 }
@@ -358,7 +371,7 @@ fn filters_on(settings: &Settings) -> bool {
 fn slot_count(settings: &Settings) -> u32 {
     match settings {
         Settings::Inserter { now, .. } => now.filters.len() as u32,
-        Settings::Splitter { .. } => 1,
+        Settings::Splitter { .. } | Settings::Pump { .. } => 1,
         Settings::Turret { .. } => 0,
     }
 }
@@ -407,6 +420,7 @@ pub fn set_filter(settings: &Settings, unit: u64, n: u32, item: &str) -> Option<
             let output = (!item.is_empty() && now.output == Side::None).then_some(Side::Left);
             Some(Command::SetSplitter { unit, input: None, output, filter: Some(item.to_string()) })
         }
+        Settings::Pump { .. } => Some(Command::SetPump { unit, fluid: item.to_string() }),
         Settings::Turret { .. } => None,
     }
 }
@@ -557,6 +571,10 @@ fn filter_press(settings: &Settings, unit: u64, n: u32, button: Button, with: Mo
     if button != Button::Left || with != Modifiers::None {
         return Action::Nothing;
     }
+    // A pump's filter takes no item from the hand: its slot only opens the picker.
+    if matches!(settings, Settings::Pump { .. }) {
+        return Action::Pick(n);
+    }
     match held.filter(|item| !item.is_empty()) {
         Some(item) => set_filter(settings, unit, n, item).map_or(Action::Nothing, Action::Send),
         None => Action::Pick(n),
@@ -597,6 +615,7 @@ pub fn log_line(command: &Command) -> Option<String> {
             }
             Some(format!("window: splitter set {}", fields.join(" ")).trim_end().to_string())
         }
+        Command::SetPump { fluid, .. } => Some(format!("window: pump set f={fluid}")),
         Command::SetTargets { list, ignore, .. } => {
             let mut fields = Vec::new();
             if let Some(list) = list {
@@ -671,6 +690,7 @@ pub fn draw_settings<'a>(
             p.splitter(words, *input, *output, now, widths);
         }
         Settings::Turret { top, now, .. } => p.turret(words, *top, now),
+        Settings::Pump { top, filter, .. } => p.pump(words, *top, filter),
     }
 }
 
@@ -946,6 +966,31 @@ impl<'a> Painter<'a, '_> {
         self.filter_slots(output, std::slice::from_ref(&now.filter), true, false);
         let font = gui.fonts.get("default");
         self.text(font, FILTER_END - w.filter, output + 20.0, words.ui("gui-inserter", "filter"), WHITE);
+    }
+
+    /// A pump's row at `top`: "Select filter" and its slot, with the fluid's icon when it has one.
+    fn pump(&mut self, words: &Words, top: f64, filter: &str) {
+        let gui = self.gui;
+        let font = gui.fonts.get("default");
+        self.text(font, LEFT, top + 10.0, words.ui("gui", "select-filter"), WHITE);
+        let at = self.rect([LEFT, top + 27.0, SLOT, SLOT]);
+        let hovered = self.hovered == Some(Part::Filter(1));
+        let look = gui.buttons.get("slot_button").map(|b| {
+            if self.picking == Some(1) {
+                &b.selected
+            } else if hovered {
+                &b.hovered
+            } else {
+                &b.normal
+            }
+        });
+        if let Some(look) = look {
+            self.look(look, at, hovered);
+        }
+        if let Some(layers) = gui.fluid_icons.get(filter).filter(|_| !filter.is_empty()) {
+            let icon_at = [at[0] + SLOT_INSET * self.s, at[1] + SLOT_INSET * self.s];
+            self.ui.icon(self.out, layers, icon_at, self.s, 1.0);
+        }
     }
 
     /// A turret's rows at `top`: "Target priorities", the frame over ten slots, the targets' slots with their entities'
@@ -1406,6 +1451,35 @@ mod tests {
         assert_eq!(s.chosen(Source::Targets, 2), Some("b"));
         assert_eq!(s.taken(Source::Targets, 2), vec!["a".to_string()]);
         assert!(s.can_pick(Source::Targets, 3) && !s.can_pick(Source::Targets, 4));
+    }
+
+    #[test]
+    fn a_pump_s_filter_is_its_one_slot_and_sends_its_fluid_or_none() {
+        let s = Settings::Pump { top: 196.0, filter: "water".into(), widths: widths() };
+        assert_eq!(s.filter(1), Some("water"));
+        assert_eq!(s.filter(2), None);
+        assert_eq!(s.chosen(Source::Fluids, 1), Some("water"));
+        assert_eq!(s.filter_source(), Source::Fluids);
+        let set = Command::SetPump { unit: 6, fluid: "steam".into() };
+        assert_eq!(
+            press(&s, 6, Part::Filter(1), Button::Left, Modifiers::None, Some("gear")),
+            Action::Pick(1),
+            "no item sent"
+        );
+        assert_eq!(press(&s, 6, Part::Filter(1), Button::Left, Modifiers::None, None), Action::Pick(1));
+        assert_eq!(press(&s, 6, Part::Filter(1), Button::Left, Modifiers::Shift, None), Action::Nothing);
+        let cleared = Command::SetPump { unit: 6, fluid: String::new() };
+        assert_eq!(press(&s, 6, Part::Filter(1), Button::Right, Modifiers::None, None), Action::Send(cleared.clone()));
+        assert_eq!(press(&s, 6, Part::Filter(1), Button::Right, Modifiers::Shift, None), Action::Send(cleared));
+        assert_eq!(set_filter(&s, 6, 1, "steam"), Some(set));
+        assert_eq!(set_filter(&s, 6, 2, "steam"), None, "one slot");
+        assert!(s.can_pick(Source::Fluids, 1) && !s.can_pick(Source::Targets, 1));
+        assert_eq!(
+            log_line(&Command::SetPump { unit: 1, fluid: "water".into() }).as_deref(),
+            Some("window: pump set f=water")
+        );
+        let rect = s.parts().into_iter().find(|(p, _)| *p == Part::Filter(1)).map(|(_, r)| r);
+        assert_eq!(rect, Some([12.0, 223.0, 40.0, 40.0]));
     }
 
     #[test]

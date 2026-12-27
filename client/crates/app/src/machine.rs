@@ -65,6 +65,7 @@ pub enum Kind {
     Vehicle,
     Inserter,
     Splitter,
+    Pump,
 }
 
 impl Kind {
@@ -81,6 +82,7 @@ impl Kind {
             "car" => Some(Kind::Vehicle),
             "inserter" => Some(Kind::Inserter),
             "splitter" | "lane-splitter" => Some(Kind::Splitter),
+            "pump" => Some(Kind::Pump),
             _ => None,
         }
     }
@@ -515,6 +517,14 @@ impl Machine {
                     let size = rows.next(end, true);
                     rows.end(size, SIZE_H);
                     m.settings = Some(Settings::Inserter { hand: TOP, filters, size, now, widths: *widths });
+                }
+            }
+            Kind::Pump => {
+                // A pump's window is its own panel alone, with or without its filter's row.
+                m.alone = true;
+                if let Some(filter) = gui.pump_filter.clone() {
+                    rows.end(TOP, settings::PUMP_H);
+                    m.settings = Some(Settings::Pump { top: TOP, filter, widths: *widths });
                 }
             }
             Kind::Splitter => {
@@ -1198,6 +1208,19 @@ mod tests {
             Some([184.0, 248.0, 11.0, 16.0])
         );
         assert_eq!(part_of(s, settings::Part::Filter(1)), Some([372.0, 236.0, 40.0, 40.0]));
+    }
+
+    #[test]
+    fn a_pump_has_its_filter_row_alone_at_67_high() {
+        let gui = GuiState { pump_filter: Some("water".into()), ..Default::default() };
+        let m = Machine::new(&gui, Kind::Pump, 0.0, None, &[], None, &Widths::default());
+        assert!(m.alone && m.dividers.is_empty());
+        assert_eq!(m.bottom, 263.0, "from 196, 67 high");
+        let s = m.settings.as_ref().expect("the filter row");
+        assert_eq!(part_of(s, settings::Part::Filter(1)), Some([12.0, 223.0, 40.0, 40.0]));
+        assert_eq!(Kind::of("pump"), Some(Kind::Pump));
+        let bare = Machine::new(&GuiState::default(), Kind::Pump, 0.0, None, &[], None, &Widths::default());
+        assert!(bare.alone && bare.settings.is_none(), "no pf: no filter row, still alone");
     }
 
     #[test]

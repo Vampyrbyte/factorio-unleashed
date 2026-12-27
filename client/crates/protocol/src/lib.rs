@@ -315,6 +315,11 @@ pub enum Command {
         list: Option<Vec<String>>,
         ignore: Option<bool>,
     },
+    /// Set the open pump's fluid filter (`set_pump`): the fluid's name, "" for none.
+    SetPump {
+        unit: u64,
+        fluid: String,
+    },
 }
 
 /// An inventory the window shows: a character's main inventory or trash slots, or an open screen's slots.
@@ -612,7 +617,8 @@ impl Session {
             | Command::SetRecipe { .. }
             | Command::SetInserter { .. }
             | Command::SetSplitter { .. }
-            | Command::SetTargets { .. }) => command_json(&c),
+            | Command::SetTargets { .. }
+            | Command::SetPump { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -917,6 +923,7 @@ fn command_json(c: &Command) -> Vec<Value> {
             }
             m
         }
+        Command::SetPump { unit, fluid } => json!({"t": "set_pump", "u": unit, "f": fluid}),
         Command::SetTargets { unit, list, ignore } => {
             let mut m = json!({"t": "set_targets", "u": unit});
             if let Some(list) = list {
@@ -1409,6 +1416,14 @@ mod tests {
         assert_eq!(command_json(&ignore), [json!({"t": "set_targets", "u": 6, "ign": 1})]);
         let empty = Command::SetTargets { unit: 6, list: Some(Vec::new()), ignore: Some(false) };
         assert_eq!(command_json(&empty), [json!({"t": "set_targets", "u": 6, "l": [], "ign": 0})]);
+    }
+
+    #[test]
+    fn set_pump_sends_the_fluid_or_an_empty_name_for_none() {
+        let set = Command::SetPump { unit: 3, fluid: "water".into() };
+        assert_eq!(command_json(&set), [json!({"t": "set_pump", "u": 3, "f": "water"})]);
+        let clear = Command::SetPump { unit: 3, fluid: String::new() };
+        assert_eq!(command_json(&clear), [json!({"t": "set_pump", "u": 3, "f": ""})]);
     }
 
     #[test]
