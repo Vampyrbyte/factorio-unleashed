@@ -13,6 +13,7 @@ mod light_pass;
 mod overlay_pass;
 mod shadow_pass;
 mod sprite_pass;
+mod ui_pass;
 mod water_pass;
 mod world_pass;
 
@@ -27,6 +28,7 @@ pub use sprite_pass::{
     AtlasRegion, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISC, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_PLACED,
     SPRITE_LIGHT, SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance,
 };
+pub use ui_pass::{UiQuad, UiRegion};
 pub use water_pass::{WaterEffect, WaterTile};
 pub use wgpu::PresentMode;
 pub use world_pass::BoxInstance;
@@ -116,10 +118,13 @@ pub struct Renderer {
     ghosts: GhostPass,
     lights: LightPass,
     overlay: overlay_pass::OverlayPass,
+    /// The interface's pictures and their quads (see [`Renderer::set_ui`]).
+    ui: ui_pass::UiPass,
     /// The lighting for the next frames drawn or captured.
     lighting: Lighting,
-    /// The game's water shader, once [`Renderer::enable_water`] succeeds.
-    water: Option<WaterPass>,
+    /// The game's water shader, one pass per water effect, once [`Renderer::enable_water`] succeeds.
+    /// Empty: water is off.
+    water: Vec<WaterPass>,
     /// The frame-sized target the shoreline effect maps are drawn into, for the water shader.
     water_mask: Option<wgpu::Texture>,
     camera_buffer: wgpu::Buffer,
@@ -275,6 +280,7 @@ impl Renderer {
         let ghosts = GhostPass::new(&device, config.format);
         let lights = LightPass::new(&device, &queue, config.format.remove_srgb_suffix());
         let overlay = overlay_pass::OverlayPass::new(&device, config.format.remove_srgb_suffix());
+        let ui = ui_pass::UiPass::new(&device, config.format.remove_srgb_suffix());
 
         Self {
             world,
@@ -283,8 +289,9 @@ impl Renderer {
             ghosts,
             lights,
             overlay,
+            ui,
             lighting: Lighting::default(),
-            water: None,
+            water: Vec::new(),
             water_mask: None,
             surface,
             device,
@@ -307,6 +314,19 @@ impl Renderer {
     /// kept until the next call.
     pub fn set_overlay(&mut self, overlay: Option<&Overlay>) {
         self.overlay.set(&self.device, &self.queue, overlay);
+    }
+
+    /// Adds an interface picture (straight-alpha sRGB RGBA8, `w` by `h`) to the interface atlas, and returns where
+    /// it is: the region its quads draw. Kept for the renderer's life, so it is added once. None for an empty
+    /// picture, one too big for a page (2048 pixels), or when the device has no room for another page.
+    pub fn add_ui_picture(&mut self, w: u32, h: u32, rgba: &[u8]) -> Option<UiRegion> {
+        self.ui.add(&self.device, &self.queue, w, h, rgba)
+    }
+
+    /// Sets the interface's quads, drawn over the lit scene from now on in the order given (later ones over earlier
+    /// ones), and under the overlay. Kept until the next call; an empty list draws nothing.
+    pub fn set_ui(&mut self, quads: &[UiQuad]) {
+        self.ui.set(&self.device, &self.queue, quads);
     }
 
     /// Sets the night colour table: 256 x 16 RGBA8, as in the game's files (the pixel at (x, y) is
@@ -371,7 +391,7 @@ impl Renderer {
     pub fn remove_chunk(&mut self, chunk: (i32, i32)) {
         self.world.remove_chunk(chunk);
         self.sprites.remove_chunk(chunk);
-        if let Some(w) = &mut self.water {
+        for w in &mut self.water {
             w.remove_chunk(chunk);
         }
     }
@@ -379,28 +399,40 @@ impl Renderer {
     pub fn clear_chunks(&mut self) {
         self.world.clear_chunks();
         self.sprites.clear_chunks();
-        if let Some(w) = &mut self.water {
+        for w in &mut self.water {
             w.clear();
         }
     }
 
-    /// Draws water with the game's own water shader pair (see `water_pass`). On error water stays
-    /// as the tiles' pictures.
+    /// Draws water with the game's own water shader pair (see `water_pass`), one pass for each of
+    /// `effects`, in their order: a tile's `WaterTile::effect` is its effect's place here. When one
+    /// fails, none is kept, water is off and the error is returned: the tiles stay as their pictures.
     pub fn enable_water(
         &mut self,
         vert: &unleashed_assets::shaders::Compiled,
         frag: &unleashed_assets::shaders::Compiled,
-        effect: &WaterEffect,
+        effects: &[WaterEffect],
     ) -> Result<()> {
+        anyhow::ensure!(!effects.is_empty(), "no water effects");
         let format = self.config.format.remove_srgb_suffix();
-        self.water = Some(WaterPass::new(&self.device, &self.queue, vert, frag, format, effect)?);
         self.water_mask = None;
-        self.ensure_water_mask()
+        self.water.clear();
+        self.water = effects
+            .iter()
+            .map(|e| WaterPass::new(&self.device, &self.queue, vert, frag, format, e))
+            .collect::<Result<Vec<WaterPass>>>()?;
+        if let Err(e) = self.ensure_water_mask() {
+            self.water.clear();
+            return Err(e);
+        }
+        Ok(())
     }
 
-    /// (Re)creates the water mask at the frame's size, and binds it to the water shader.
+    /// (Re)creates the water mask at the frame's size, and binds it to every water pass.
     fn ensure_water_mask(&mut self) -> Result<()> {
-        let Some(water) = &mut self.water else { return Ok(()) };
+        if self.water.is_empty() {
+            return Ok(());
+        }
         let (w, h) = (self.config.width, self.config.height);
         if self.water_mask.as_ref().is_some_and(|t| (t.width(), t.height()) == (w, h)) {
             return Ok(());
@@ -419,22 +451,29 @@ impl Renderer {
             format: Some(sprite_pass::WATER_MASK_FORMAT.remove_srgb_suffix()),
             ..Default::default()
         });
-        water.set_water_mask(&self.device, &self.queue, &raw)?;
+        for water in &mut self.water {
+            water.set_water_mask(&self.device, &self.queue, &raw)?;
+        }
         self.water_mask = Some(texture);
         Ok(())
     }
 
     pub fn water_enabled(&self) -> bool {
-        self.water.is_some()
+        !self.water.is_empty()
     }
 
     /// Replaces a chunk's water tiles (drawn by the water shader, over its terrain) and
-    /// shoreline effect maps (drawn into the water mask it reads).
+    /// shoreline effect maps (drawn into the water mask it reads). Each water pass gets the tiles of
+    /// its own effect; a pass without any removes the chunk.
     pub fn set_chunk_water(&mut self, chunk: (i32, i32), tiles: &[WaterTile], effects: &[SpriteInstance]) {
-        if let Some(w) = &mut self.water {
-            w.set_chunk(&self.device, &self.queue, chunk, tiles);
-            self.sprites.set_chunk_effects(&self.device, &self.queue, chunk, effects);
+        if self.water.is_empty() {
+            return;
         }
+        let split = water_pass::split_by_effect(tiles, self.water.len());
+        for (w, own) in self.water.iter_mut().zip(&split) {
+            w.set_chunk(&self.device, &self.queue, chunk, own);
+        }
+        self.sprites.set_chunk_effects(&self.device, &self.queue, chunk, effects);
     }
 
     /// Replaces a chunk's terrain: sprites drawn after its map colours and before everything else,
@@ -635,15 +674,16 @@ impl Renderer {
             log::warn!("water drawn without its mask: {e:#}");
         }
         let world_chunks = self.world.has_chunks();
-        if let Some(w) = self.water.as_mut().filter(|w| w.has_chunks() && world_chunks) {
-            let viewport = (self.config.width, self.config.height);
+        let viewport = (self.config.width, self.config.height);
+        for w in self.water.iter_mut().filter(|w| w.has_chunks() && world_chunks) {
             w.prepare(&self.queue, view.centre, view.pixels_per_tile, viewport, view.ticks);
         }
+        let water_chunks = self.water.iter().any(WaterPass::has_chunks);
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         // The shoreline effect maps into the water mask.
         if let Some(mask) = &self.water_mask
-            && self.water.as_ref().is_some_and(|w| w.has_chunks())
+            && water_chunks
             && world_chunks
         {
             let view = mask.create_view(&Default::default());
@@ -678,16 +718,15 @@ impl Renderer {
         }
         // Water over the terrain (the land's edges show through it near shores, as in the game),
         // through a non-sRGB view: the game's shader writes display values.
-        if let Some(w) = &self.water
-            && w.has_chunks()
-            && self.world.has_chunks()
-        {
+        if water_chunks && world_chunks {
             let raw = drawn.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(drawn.format().remove_srgb_suffix()),
                 ..Default::default()
             });
-            let mut pass = begin(&mut encoder, "water", &raw, false, w.outputs);
-            w.draw(&mut pass, xs, ys);
+            for w in self.water.iter().filter(|w| w.has_chunks()) {
+                let mut pass = begin(&mut encoder, "water", &raw, false, w.outputs);
+                w.draw(&mut pass, xs, ys);
+            }
         }
         // Through a non-sRGB view: the shadows and the lighting are factors on display values.
         let raw = drawn.create_view(&wgpu::TextureViewDescriptor {
@@ -782,6 +821,14 @@ impl Renderer {
             });
             let mut pass = begin(&mut encoder, "lighting", &frame_raw, false, 1);
             self.lights.apply(&self.device, &mut pass);
+        }
+        // The interface's quads over the lit scene and under the overlay, in display values.
+        {
+            let frame_raw = frame.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(frame.format().remove_srgb_suffix()),
+                ..Default::default()
+            });
+            self.ui.draw(&self.queue, &mut encoder, &frame_raw, size);
         }
         // The overlay over the finished frame, after the night's lighting, in display values.
         if self.overlay.is_set() {
@@ -968,7 +1015,7 @@ mod tests {
 
     /// The identity table strip, 256 x 16: pixel (x, y) is the colour that input `(x % 16, y, x / 16)`
     /// maps to.
-    fn identity_strip() -> Vec<u8> {
+    pub(crate) fn identity_strip() -> Vec<u8> {
         (0..256 * 16)
             .flat_map(|i| {
                 let (x, y) = (i % 256, i / 256);
