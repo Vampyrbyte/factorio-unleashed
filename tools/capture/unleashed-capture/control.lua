@@ -1952,7 +1952,7 @@ local function filter_name(filter)
   return ok and type(name) == "string" and name or nil
 end
 
--- A filter as the cases name it (an inserter's or a splitter's, which have a comparator): "name" for normal with "=",
+-- A filter as the cases name it (an inserter's, a splitter's or a vehicle's request): "name" for normal with "=",
 -- "name (quality)" for another quality, "name (> quality)" for another comparator, and "name (any)" for a filter with
 -- no quality (nil or ""). A filter with no item is "(quality)" or "(> quality)", "(normal)" for normal with "=". A bare
 -- name counts as normal with "=", as the bridge reads it. Nil for a slot with no item and no quality (empty).
