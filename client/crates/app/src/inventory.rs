@@ -748,18 +748,36 @@ pub(crate) fn field_text(
     typing: bool,
     s: f64,
 ) {
+    field_text_in(ui, renderer, font, out, rect, text, typing, s, false, BLACK);
+}
+
+/// [`field_text`] with its text centred in the field when `centred` is set, and in `colour`. The caret follows the
+/// text.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn field_text_in(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    font: &FontStyle,
+    out: &mut Vec<UiQuad>,
+    rect: [f64; 4],
+    text: &str,
+    typing: bool,
+    s: f64,
+    centred: bool,
+    colour: [f32; 4],
+) {
     let em = font.size * s as f32;
     let avail = rect[2] - 2.0 * FIELD_INSET * s;
     let starts = text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len()));
     let shown = starts.map(|i| &text[i..]).find(|t| f64::from(ui.text_width(font, em, t)) <= avail).unwrap_or("");
-    let x = rect[0] + FIELD_INSET * s;
+    let width = f64::from(ui.text_width(font, em, shown));
+    let x = if centred { rect[0] + (rect[2] - width) / 2.0 } else { rect[0] + FIELD_INSET * s };
     let middle = rect[1] + rect[3] / 2.0;
     if !shown.is_empty() {
         let at = TextAt { x, y: middle, align: Align::Left, middle: true };
-        ui.text(renderer, out, font, em, shown, at, BLACK, 0.0);
+        ui.text(renderer, out, font, em, shown, at, colour, 0.0);
     }
     if typing && let Some(white) = ui.white(renderer) {
-        let width = f64::from(ui.text_width(font, em, shown));
         Ui::fill(out, [x + width, rect[1] + 4.0 * s, s, rect[3] - 8.0 * s], white, BLACK);
     }
 }

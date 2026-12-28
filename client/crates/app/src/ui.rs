@@ -260,7 +260,7 @@ impl Ui {
     /// A look over the rectangle `at` (window pixels: x, y, width, height) at interface scale `scale`: its
     /// shadow, then its base. Its glow is [`Ui::glow`], drawn after the neighbours it falls on.
     pub fn look(&mut self, out: &mut Vec<UiQuad>, look: &Look, at: [f64; 4], scale: f64) {
-        for piece in [&look.shadow, &look.base].into_iter().flatten() {
+        for piece in look_order(look) {
             self.piece(out, piece, at, scale);
         }
     }
@@ -268,7 +268,7 @@ impl Ui {
     /// The same look as [`Ui::look`], with each picture's tint multiplied by `colour` (a bar's fill, for the game's
     /// progress bar look).
     pub fn look_tinted(&mut self, out: &mut Vec<UiQuad>, look: &Look, at: [f64; 4], scale: f64, colour: [f32; 4]) {
-        for piece in [&look.shadow, &look.base].into_iter().flatten() {
+        for piece in look_order(look) {
             let mut tinted = piece.clone();
             for (channel, c) in tinted.tint.iter_mut().zip(colour) {
                 *channel *= c;
@@ -569,11 +569,24 @@ fn quad(rect: [f64; 4], region: UiRegion, tint: [f32; 4]) -> UiQuad {
 }
 
 /// The three parts of an axis: the start, the middle, the end, each as (sheet start, sheet length) in pixels.
-/// `edge` is the length of each end (0 for a centre only), `total` the whole length of the sheet's piece from
-/// `start`, and `middle` the sheet's own middle (`center`) when it gives one.
-fn split(start: u32, edge: u32, total: u32, middle: Option<(u32, u32)>) -> [(u32, u32); 3] {
-    let middle = middle.unwrap_or((start + edge, total.saturating_sub(2 * edge)));
-    [(start, edge), middle, (start + total.saturating_sub(edge), edge)]
+/// `edge` is the length of each end (0 for a centre only), and `total` the whole length of the sheet's piece from
+/// `start`. The middle is what is left between the ends.
+fn split(start: u32, edge: u32, total: u32) -> [(u32, u32); 3] {
+    [(start, edge), (start + edge, total.saturating_sub(2 * edge)), (start + total.saturating_sub(edge), edge)]
+}
+
+/// The pictures of a look in the order they are drawn: an outer or default shadow, then the base, then an inner shadow
+/// (drawn over the base's middle, so the base can't hide it).
+fn look_order(look: &Look) -> Vec<&Piece> {
+    let mut order = Vec::new();
+    if let Some(shadow) = look.shadow.as_ref().filter(|s| !s.inner) {
+        order.push(shadow);
+    }
+    order.extend(look.base.as_ref());
+    if let Some(shadow) = look.shadow.as_ref().filter(|s| s.inner) {
+        order.push(shadow);
+    }
+    order
 }
 
 /// The parts of an outer piece over `at` at window scale `scale`: its corners and sides, drawn outside the
@@ -606,15 +619,14 @@ pub fn text_px(em: f32, ascent: f32, descent: f32, units_per_em: f32) -> f32 {
 /// middle when `skip_middle` is set.
 pub fn nine_parts(p: &Piece, dst: [f64; 4], k: f64, skip_middle: bool) -> Vec<([u32; 4], [f64; 4])> {
     let (x, y, c) = (p.x, p.y, p.corner);
-    let mid_x = p.centre.map(|r| (r[0], r[2]));
-    let mid_y = p.centre.map(|r| (r[1], r[3]));
+    // The edges come from the piece's own columns and rows; only the middle cell takes the centre's rectangle.
     let (cols, rows) = match p.size {
-        Some([w, h]) => (split(x, c, w, mid_x), split(y, c, h, mid_y)),
-        None if c > 0 => (split(x, c, 2 * c + 1, mid_x), split(y, c, 2 * c + 1, mid_y)),
+        Some([w, h]) => (split(x, c, w), split(y, c, h)),
+        None if c > 0 => (split(x, c, 2 * c + 1), split(y, c, 2 * c + 1)),
         None => {
             let (cx, cy) = p.centre.map_or((x, y), |r| (r[0], r[1]));
             let (cw, ch) = p.centre.map_or((0, 0), |r| (r[2], r[3]));
-            (split(cx, 0, cw, Some((cx, cw))), split(cy, 0, ch, Some((cy, ch))))
+            (split(cx, 0, cw), split(cy, 0, ch))
         }
     };
     // The ends on screen are their sheet lengths times k; the middle takes what is left.
@@ -626,8 +638,12 @@ pub fn nine_parts(p: &Piece, dst: [f64; 4], k: f64, skip_middle: bool) -> Vec<([
     for (i, col) in cols.iter().enumerate() {
         for (j, row) in rows.iter().enumerate() {
             let middle = i == 1 && j == 1;
-            if col.1 > 0 && row.1 > 0 && widths[i] > 0.0 && heights[j] > 0.0 && !(skip_middle && middle) {
-                parts.push(([col.0, row.0, col.1, row.1], [xs[i], ys[j], widths[i], heights[j]]));
+            let src = match p.centre {
+                Some(r) if middle => r,
+                _ => [col.0, row.0, col.1, row.1],
+            };
+            if src[2] > 0 && src[3] > 0 && widths[i] > 0.0 && heights[j] > 0.0 && !(skip_middle && middle) {
+                parts.push((src, [xs[i], ys[j], widths[i], heights[j]]));
             }
         }
     }
@@ -741,8 +757,35 @@ mod tests {
             scale: 0.5,
             tint: [1.0; 4],
             outer: false,
+            inner: false,
             shift: [0.0; 4],
         }
+    }
+
+    #[test]
+    fn an_inner_shadow_is_drawn_after_the_base_and_the_others_before_it() {
+        let mut inner = piece(0, 0, 4, None, None);
+        inner.inner = true;
+        let shadow = piece(8, 8, 4, None, None);
+        let base = piece(16, 16, 4, None, None);
+        let with_inner = Look { base: Some(base.clone()), shadow: Some(inner.clone()), glow: None };
+        assert_eq!(look_order(&with_inner), vec![&base, &inner], "the inner shadow is over the base");
+        let with_shadow = Look { base: Some(base.clone()), shadow: Some(shadow.clone()), glow: None };
+        assert_eq!(look_order(&with_shadow), vec![&shadow, &base], "an ordinary shadow is under it");
+        let none = Look { base: None, shadow: None, glow: None };
+        assert_eq!(look_order(&none), Vec::<&Piece>::new());
+    }
+
+    #[test]
+    fn an_edge_is_sampled_from_the_piece_column_not_from_the_centre() {
+        // A frame like the game's: 8 sheet pixels at each edge, the centre (76, 8) well away from the edge columns.
+        let mut p = piece(17, 0, 8, Some([64, 32]), Some([76, 8, 20, 16]));
+        p.scale = 1.0;
+        let parts = nine_parts(&p, [0.0, 0.0, 100.0, 40.0], 1.0, false);
+        let top = parts.iter().find(|(_, dst)| dst[1] == 0.0 && dst[0] == 8.0).expect("the top edge");
+        assert_eq!(top.0, [25, 0, 48, 8], "the top edge's sheet column is the piece's own, at x 17 + 8");
+        let middle = parts.iter().find(|(_, dst)| dst[0] == 8.0 && dst[1] == 8.0).expect("the middle");
+        assert_eq!(middle.0, [76, 8, 20, 16], "the middle cell takes the centre's rectangle");
     }
 
     #[test]

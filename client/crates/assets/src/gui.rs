@@ -41,6 +41,8 @@ pub struct Piece {
     pub tint: [f32; 4],
     /// Drawn outside the rectangle (`draw_type` `outer`).
     pub outer: bool,
+    /// Drawn inside the rectangle, over the look's middle (`draw_type` `inner`, a shadow's).
+    pub inner: bool,
     /// The four `*_outer_border_shift` values, in top, right, bottom and left order. They are screen
     /// pixels at interface scale 1, whatever `scale` is, added to that edge's coordinate (a plus is down or right).
     pub shift: [f32; 4],
@@ -104,6 +106,10 @@ pub struct FieldStyle {
     pub default: Look,
     pub active: Look,
     pub disabled: Look,
+    /// Whether the text is centred (`horizontal_align` `center`) rather than at the left.
+    pub centred: bool,
+    /// The text's colour when the field is disabled (`disabled_font_color`), when the style gives one.
+    pub disabled_font: Option<[f32; 4]>,
 }
 
 /// A checkbox's style (`checkbox`): its font's prototype name, its look when it is off and hovered, when it is on
@@ -412,6 +418,7 @@ fn piece(v: &Value, sheet: &Sheet) -> Option<Piece> {
         scale: num(v, "scale").or(centre_only.and_then(|c| num(c, "scale"))).map_or(sheet.scale, |s| s as f32),
         tint,
         outer: v.get("draw_type").and_then(Value::as_str) == Some("outer"),
+        inner: v.get("draw_type").and_then(Value::as_str) == Some("inner"),
         shift: [
             edge("top_outer_border_shift"),
             edge("right_outer_border_shift"),
@@ -578,6 +585,8 @@ fn merged(styles: &Map<String, Value>, name: &str) -> Map<String, Value> {
                     Some("frame_style") => "frame",
                     Some("textbox_style") => "textbox",
                     Some("progressbar_style") => "progressbar",
+                    Some("double_slider_style") => "double_slider",
+                    Some("slider_style") => "slider",
                     _ => break,
                 };
             }
@@ -628,6 +637,8 @@ impl FieldStyle {
             default: look(m.get("default_background"), sheet),
             active: look(m.get("active_background"), sheet),
             disabled: look(m.get("disabled_background"), sheet),
+            centred: m.get("horizontal_align").and_then(Value::as_str) == Some("center"),
+            disabled_font: m.get("disabled_font_color").and_then(colour),
         })
     }
 }
@@ -1211,6 +1222,34 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_style_without_a_parent_inherits_the_slider_root_and_an_inner_shadow_and_centred_text_are_read() {
+        let all = json!({
+            "slider": {"type": "slider_style", "font": "x"},
+            "notched": {"type": "slider_style", "draw_notches": true},
+            "short_number_textfield": {"type": "textbox_style", "font": "default"},
+            "slider_value_textfield": {
+                "type": "textbox_style", "parent": "short_number_textfield",
+                "horizontal_align": "center", "disabled_font_color": [0.5, 0.5, 0.5]
+            }
+        });
+        let all = all.as_object().expect("an object");
+        assert_eq!(merged(all, "notched").get("font").and_then(Value::as_str), Some("x"), "the slider root's font");
+        let field = FieldStyle::from_merged(&merged(all, "slider_value_textfield"), &sheet()).expect("the field");
+        assert!(field.centred, "centred by its own align");
+        assert!(near(field.disabled_font.expect("its disabled colour"), [0.5, 0.5, 0.5, 1.0]));
+        let s = sheet();
+        let l = look(
+            Some(&json!({
+                "base": {"position": [0, 0], "corner_size": 4},
+                "shadow": {"position": [8, 8], "corner_size": 4, "draw_type": "inner"}
+            })),
+            &s,
+        );
+        assert!(l.shadow.as_ref().is_some_and(|p| p.inner), "an inner shadow");
+        assert!(l.base.as_ref().is_some_and(|p| !p.inner), "the base is not");
+    }
 
     fn sheet() -> Sheet {
         Sheet { tileset: Some("__core__/gui.png".into()), scale: 0.5 }
@@ -1970,7 +2009,7 @@ mod tests {
                     },
                     "notch": {"base": {"position": [138, 200], "size": [4, 16]}}
                 },
-                "notched_double_slider": {"type": "double_slider_style", "parent": "double_slider", "draw_notches": true}
+                "notched_double_slider": {"type": "double_slider_style", "draw_notches": true}
             }}
         });
         let db = GuiDb::from_dump(&dump);

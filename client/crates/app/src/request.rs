@@ -16,7 +16,7 @@ use crate::inventory::{self, Modifiers};
 use crate::picker::{self, Items, Source};
 use crate::quickbar::Button;
 use crate::text_field::{Allowed, Count, TextField};
-use crate::ui::Ui;
+use crate::ui::{BLACK, Ui};
 
 /// The extra height under the picker's grid, for the bottom part (the window is `H0 + 64` high).
 pub const EXTRA: f64 = 64.0;
@@ -36,14 +36,23 @@ const MAX_X: f64 = 308.0;
 const GREEN_X: f64 = 396.0;
 const GREEN: f64 = 28.0;
 /// The slider's track runs from x 112 to 300; the low handle's left edge is at `112 + step * p`, the high one's at
-/// `132 + step * p`. Each handle is 20 wide (and 24 high, the knob's height here).
+/// `132 + step * p`. Each handle is 20 wide and 12 high, its middle `SLIDER_DROP` below the row's middle.
 const TRACK_LEFT: f64 = 112.0;
 const TRACK_RIGHT: f64 = 300.0;
 const TRACK_H: f64 = 12.0;
 const LOW_LEFT: f64 = 112.0;
 const HIGH_LEFT: f64 = 132.0;
 const HANDLE_W: f64 = 20.0;
-const HANDLE_H: f64 = 24.0;
+const HANDLE_H: f64 = 12.0;
+/// The slider's bars, handles and empty line sit this far below the row's middle (interface pixels).
+const SLIDER_DROP: f64 = 3.5;
+/// The empty bar's line is 4 high, and its end caps 4 wide.
+const LINE_H: f64 = 4.0;
+const CAP_W: f64 = 4.0;
+/// A mark is 2 wide and 8 high, from 10 above the row's middle to 2 above it.
+const MARK_W: f64 = 2.0;
+const MARK_H: f64 = 8.0;
+const MARK_TOP: f64 = 10.0;
 /// The positions run 0 to 11 (`SLIDER_STEPS` steps of `TRACK_SPAN / SLIDER_STEPS` each).
 const SLIDER_STEPS: f64 = 11.0;
 const TRACK_SPAN: f64 = 148.0;
@@ -551,20 +560,23 @@ impl Geometry {
 
     /// The slider's track: x 112 to 300, 12 high, on the row's middle.
     pub fn track(&self) -> [f64; 4] {
-        let mid = self.row_middle();
+        let mid = self.row_middle() + SLIDER_DROP;
         self.area([TRACK_LEFT, mid - TRACK_H / 2.0, TRACK_RIGHT - TRACK_LEFT, TRACK_H])
     }
 
-    /// A handle at position `p`: 20 wide, 24 high, on the row's middle.
+    /// A handle at position `p`: 20 wide, 12 high, its middle `SLIDER_DROP` below the row's middle.
     pub fn handle(&self, low: bool, p: u32) -> [f64; 4] {
-        let mid = self.row_middle();
+        let mid = self.row_middle() + SLIDER_DROP;
         self.area([handle_left(low, p), mid - HANDLE_H / 2.0, HANDLE_W, HANDLE_H])
     }
 
-    /// The twelve marks' rectangles above the track: 4 wide, 16 high, the first at x 122 (its middle).
+    /// The twelve marks' rectangles above the track: 2 wide, 8 high, from 10 above the row's middle; the first's middle
+    /// is at x 122.
     pub fn marks(&self) -> Vec<[f64; 4]> {
-        let top = self.row_middle() - 22.0;
-        (0..MARKS).map(|i| self.area([MARK_FIRST + MARK_GAP * f64::from(i) - 2.0, top, 4.0, 16.0])).collect()
+        let top = self.row_middle() - MARK_TOP;
+        (0..MARKS)
+            .map(|i| self.area([MARK_FIRST + MARK_GAP * f64::from(i) - MARK_W / 2.0, top, MARK_W, MARK_H]))
+            .collect()
     }
 
     /// The picker's grid for `items` and `panel`, in this window.
@@ -599,12 +611,15 @@ pub fn draw_bottom(
         let bar = |x: f64, w: f64| [x, track[1], w, track[3]];
         let (empty, full) =
             if enabled { (&slider.empty, &slider.full) } else { (&slider.empty_disabled, &slider.full_disabled) };
-        let cap = 8.0 * s;
+        // The empty bar is a line through the track's middle, with its caps at the ends.
+        let middle_y = track[1] + track[3] / 2.0;
+        let line = |x: f64, w: f64| [x, middle_y - LINE_H * s / 2.0, w, LINE_H * s];
+        let cap = CAP_W * s;
         let left = track[0];
         let right = track[0] + track[2];
-        ui.look(out, &empty[0], bar(left, cap), s);
-        ui.look(out, &empty[1], bar(left + cap, track[2] - 2.0 * cap), s);
-        ui.look(out, &empty[2], bar(right - cap, cap), s);
+        ui.look(out, &empty[0], line(left, cap), s);
+        ui.look(out, &empty[1], line(left + cap, track[2] - 2.0 * cap), s);
+        ui.look(out, &empty[2], line(right - cap, cap), s);
         // The bar between the two handles is the full one.
         let from = geo.handle(true, open.min_at)[0] + HANDLE_W * s;
         let to = geo.handle(false, open.max_at)[0];
@@ -627,7 +642,7 @@ pub fn draw_bottom(
             ui.look(out, look, geo.handle(low, at), s);
         }
     }
-    if let Some(field_style) = gui.fields.get("short_number_textfield")
+    if let Some(field_style) = gui.fields.get("slider_value_textfield")
         && let Some(font) = gui.fonts.get(&field_style.font)
     {
         for (field, rect, text) in
@@ -642,7 +657,9 @@ pub fn draw_bottom(
             };
             ui.look(out, look, rect, s);
             let typing = enabled && open.focus == Some(field);
-            inventory::field_text(ui, renderer, font, out, rect, text, typing, s);
+            // The text is centred, and a disabled field's text takes the style's disabled colour.
+            let colour = if enabled { BLACK } else { field_style.disabled_font.unwrap_or(BLACK) };
+            inventory::field_text_in(ui, renderer, font, out, rect, text, typing, s, field_style.centred, colour);
         }
     }
     if let Some(style) = gui.buttons.get("green_button") {
@@ -722,7 +739,7 @@ mod tests {
         assert_eq!(g.min_box(), [x + 24.0, y + 12.0, 80.0, 28.0]);
         assert_eq!(g.max_box(), [x + 308.0, y + 12.0, 80.0, 28.0]);
         assert_eq!(g.green_box(), [x + 396.0, y + 12.0, 28.0, 28.0]);
-        assert_eq!(g.track(), [x + 112.0, y + 26.0 - 6.0, 188.0, 12.0], "x 112 to 300, on the middle");
+        assert_eq!(g.track(), [x + 112.0, y + 29.5 - 6.0, 188.0, 12.0], "x 112 to 300, 3.5 below the middle");
         assert_eq!(g.handle(true, 0)[2], 20.0, "a handle is 20 wide");
     }
 
@@ -741,8 +758,8 @@ mod tests {
         let marks = g.marks();
         assert_eq!(marks.len(), 12);
         // The first mark's middle is at x 122 (its left edge at 120), the last at 122 + 11 * 15.3.
-        assert!((marks[0][0] - g.rect[0] - 120.0).abs() < 1e-9);
-        assert!((marks[11][0] - g.rect[0] - (120.0 + 11.0 * 15.3)).abs() < 1e-9);
+        assert!((marks[0][0] - g.rect[0] - 121.0).abs() < 1e-9, "2 wide, its middle at 122");
+        assert!((marks[11][0] - g.rect[0] - (121.0 + 11.0 * 15.3)).abs() < 1e-9);
     }
 
     #[test]
@@ -995,6 +1012,28 @@ mod tests {
         assert_eq!(o.enter(), Outcome::Nothing);
         let chosen = open(None, Some("wood"));
         assert_eq!(chosen.enter(), Outcome::Nothing, "Return outside a field does nothing");
+    }
+
+    #[test]
+    fn a_disabled_field_handle_and_button_take_no_click_without_an_item() {
+        let g = geo(Shape { tab_rows: 1, rows: 3 });
+        let it = items();
+        let stack = |_: &str| 100;
+        let ctx = Context { items: &it, requests: &[], stack_of: &stack };
+        let now = Instant::now();
+        let mut o = open(None, None);
+        let centre = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        for point in [centre(g.min_box()), centre(g.max_box()), centre(g.handle(true, 0)), centre(g.handle(false, 0))] {
+            assert_eq!(o.press(&g, point, true, now, &ctx), Outcome::Nothing, "a click does nothing");
+        }
+        assert_eq!(
+            o.press(&g, centre(g.green_box()), true, now, &ctx),
+            Outcome::Nothing,
+            "the green button does nothing"
+        );
+        assert_eq!(o.focus, None, "no field took the keyboard");
+        assert!(o.drag.is_none(), "no handle is dragged");
+        assert_eq!((o.min_at, o.max_at), (1, NONE), "the handles stay where they were");
     }
 
     #[test]
