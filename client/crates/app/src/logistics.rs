@@ -423,7 +423,7 @@ pub fn tip(
             let request = request_in(&state.sections, section, slot)?;
             let multiplier = state.sections.iter().find(|s| s.index == section)?.multiplier;
             let subject = tooltip::Subject::Request {
-                item: request.item.clone(),
+                item: ItemId::new(&request.item, &request.quality),
                 held: in_trunk(trunk, &request.item, &request.quality),
                 needed: (f64::from(request.min) * multiplier).ceil() as u32,
             };
@@ -666,7 +666,7 @@ pub fn draw(
         match view.trash.get(n as usize - 1).and_then(Option::as_ref) {
             Some((name, count)) => {
                 if let Some(layers) = gui.icons.get(name.name()) {
-                    ui.item_in_slot(renderer, out, gui, layers, rect, scale, *count);
+                    ui.item_in_slot(renderer, out, gui, layers, rect, scale, *count, name.quality());
                 }
             }
             None => {
@@ -712,6 +712,7 @@ fn draw_request(
     let icon_at = [rect[0] + SLOT_INSET * scale, rect[1] + SLOT_INSET * scale];
     let (alpha, colour) = if on { (1.0, WHITE) } else { (0.5, [0.5; 4]) };
     ui.icon(out, layers, icon_at, scale, alpha);
+    ui.quality_mark(out, gui, Some(request.quality.as_str()), icon_at, scale, 0.0, alpha);
     let Some(font) = gui.fonts.get("count-font") else { return };
     let outline = if font.border { scale as f32 } else { 0.0 };
     let size = font.size * scale as f32;

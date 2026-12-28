@@ -12,7 +12,7 @@ use unleashed_assets::{
     BeltShape, CapsuleLook, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose,
 };
 use unleashed_protocol::{
-    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, Flying, GunSlot, Guns, HeldStack, ItemId, NetEvent,
+    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, Flying, GunSlot, Guns, HeldStack, ItemId, NetEvent, Role,
     ServerMsg, Shot, Target,
 };
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
@@ -31,7 +31,7 @@ use crate::graphics::{
     position_variation, splitter_tiles, stack_offsets,
 };
 use crate::ground::{NearGround, blocking_ids};
-use crate::hand::{Hand, Pipette, Slot, Slots, count};
+use crate::hand::{Hand, HandStack, Pipette, Slot, Slots, count};
 use crate::health_bar;
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
@@ -1394,10 +1394,16 @@ impl Game {
         let before = self.hand.clone();
         for action in actions {
             match action {
-                Action::Take { item, from } => self.hand.take(Some(ItemId::normal(item)), *from),
+                Action::Take { item, from } => self.hand.take(Some(item.clone()), *from),
                 Action::EmptyHand => self.hand.clear(),
-                Action::SetSlot { slot, item } => self.send(Command::QuickbarSet { slot: *slot, item: item.clone() }),
-                Action::ClearSlot { slot } => self.send(Command::QuickbarSet { slot: *slot, item: String::new() }),
+                Action::SetSlot { slot, item } => self.send(Command::QuickbarSet {
+                    slot: *slot,
+                    item: item.name().to_string(),
+                    quality: item.quality().map(str::to_string),
+                }),
+                Action::ClearSlot { slot } => {
+                    self.send(Command::QuickbarSet { slot: *slot, item: String::new(), quality: None })
+                }
             }
         }
         self.cancel_hand_pending_if_moved(&before);
@@ -1409,6 +1415,21 @@ impl Game {
         for (row, page) in crate::quickbar::turned_pages(&self.world.quickbar_pages, rows) {
             self.send(Command::QuickbarPage { row, page });
         }
+    }
+
+    /// Alt + wheel: the held item takes the next higher (`up`) or lower quality of its name that the main inventory
+    /// holds, as a click on that slot would (see [`quality_step`]). Nothing with an empty hand, without the quality
+    /// data, or when no such quality is held. No wrap.
+    pub fn cycle_quality(&mut self, up: bool) {
+        let Some(item) = self.hand.item.clone() else { return };
+        let Some(qualities) = self.gui_db().map(|gui| &gui.qualities) else { return };
+        let rank = |q: &str| qualities.get(q).map(|d| (d.level, d.order.clone()));
+        let Some(index) = quality_step(&item, &self.world.main_slots, rank, up) else { return };
+        let Some((found, n)) = self.world.main_slots.get(index).cloned().flatten() else { return };
+        let before = self.hand.clone();
+        self.hand.hold(found, HandStack::new(Role::Main, index as u32 + 1, n));
+        self.cancel_hand_pending_if_moved(&before);
+        self.forget_hand_left();
     }
 
     /// C: asks the bridge for the next gun slot after the selected one (round to the first) that has a gun
@@ -3612,6 +3633,29 @@ fn message_jump(msg: &ServerMsg, newly_dead: bool, playing: bool, player: Option
     }
 }
 
+/// The index in `main` of the first slot holding the quality the held item steps to: the next higher quality with `up`
+/// (else the next lower) among the qualities the main inventory holds of the item's name. `rank` gives a quality's
+/// (level, order); a quality it doesn't know is never stepped to or from. No wrap: None at the top or bottom.
+fn quality_step(held: &ItemId, main: &[Slot], rank: impl Fn(&str) -> Option<(u32, String)>, up: bool) -> Option<usize> {
+    let current = rank(held.quality().unwrap_or("normal"))?;
+    let options: Vec<(usize, &str, (u32, String))> = main
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| {
+            let (item, _) = slot.as_ref()?;
+            if item.name() != held.name() {
+                return None;
+            }
+            let quality = item.quality().unwrap_or("normal");
+            Some((i, quality, rank(quality)?))
+        })
+        .collect();
+    let steps = options.iter().filter(|(_, _, r)| if up { *r > current } else { *r < current });
+    let next = if up { steps.min_by(|a, b| a.2.cmp(&b.2)) } else { steps.max_by(|a, b| a.2.cmp(&b.2)) }?;
+    let quality = next.1;
+    options.iter().find(|(_, q, _)| *q == quality).map(|(i, _, _)| *i)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -4540,5 +4584,62 @@ mod tests {
         assert_eq!(range_circle(true, Some(grenade), None), None, "no character");
         let no_range = CapsuleLook { on_self: false, range: 0.0, cooldown: 0.0 };
         assert_eq!(range_circle(true, Some(no_range), me), None, "a capsule with no range");
+    }
+
+    /// The ranks the tests give qualities: normal, uncommon and rare by level; anything else is unknown.
+    fn rank(q: &str) -> Option<(u32, String)> {
+        match q {
+            "normal" => Some((0, "a".into())),
+            "uncommon" => Some((1, "b".into())),
+            "rare" => Some((2, "c".into())),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_quality_steps_to_the_next_held_one_up_or_down_and_stops_at_the_ends() {
+        let main = vec![
+            Some((ItemId::normal("gear"), 5)),
+            Some((ItemId::new("gear", "rare"), 2)),
+            None,
+            Some((ItemId::new("gear", "uncommon"), 1)),
+        ];
+        let uncommon = ItemId::new("gear", "uncommon");
+        assert_eq!(quality_step(&ItemId::normal("gear"), &main, rank, true), Some(3), "the uncommon one");
+        assert_eq!(quality_step(&uncommon, &main, rank, true), Some(1), "the rare one");
+        assert_eq!(quality_step(&uncommon, &main, rank, false), Some(0), "the normal one");
+        assert_eq!(quality_step(&ItemId::new("gear", "rare"), &main, rank, true), None, "no wrap at the top");
+        assert_eq!(quality_step(&ItemId::normal("gear"), &main, rank, false), None, "no wrap at the bottom");
+    }
+
+    #[test]
+    fn the_quality_only_counts_the_same_item_and_known_qualities() {
+        let main = vec![
+            Some((ItemId::new("gear", "rare"), 2)),
+            Some((ItemId::new("plate", "uncommon"), 3)),
+            Some((ItemId::new("gear", "mystery"), 1)),
+        ];
+        assert_eq!(
+            quality_step(&ItemId::normal("gear"), &main, rank, true),
+            Some(0),
+            "the plate and the mystery aren't"
+        );
+        assert_eq!(quality_step(&ItemId::new("plate", "uncommon"), &main, rank, true), None, "no higher plate");
+        assert_eq!(quality_step(&ItemId::normal("plate"), &main, rank, true), Some(1), "the uncommon plate is higher");
+        assert_eq!(quality_step(&ItemId::new("gear", "mystery"), &main, rank, false), None, "unknown: never stepped");
+    }
+
+    #[test]
+    fn the_quality_takes_the_first_slot_of_that_quality_and_an_item_from_a_chest_steps_from_the_inventory() {
+        let main = vec![
+            None,
+            Some((ItemId::new("gear", "rare"), 1)),
+            Some((ItemId::new("gear", "rare"), 9)),
+            Some((ItemId::normal("gear"), 5)),
+        ];
+        assert_eq!(quality_step(&ItemId::normal("gear"), &main, rank, true), Some(1), "the first rare slot");
+        let from_chest = ItemId::new("gear", "uncommon");
+        assert_eq!(quality_step(&from_chest, &main, rank, true), Some(1), "the inventory's rare is above it");
+        assert_eq!(quality_step(&from_chest, &main, rank, false), Some(3), "and its normal is below");
     }
 }

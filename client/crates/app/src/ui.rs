@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont};
 use anyhow::anyhow;
-use unleashed_assets::gui::{FontStyle, GuiDb, Look, Piece, font_files};
+use unleashed_assets::gui::{FontStyle, GuiDb, Look, Piece, Quality, font_files};
 use unleashed_assets::{Install, Layer, LayerKind, SpriteLoader, SpriteRect};
 use unleashed_render::{Renderer, UiQuad, UiRegion};
 
@@ -27,6 +27,12 @@ pub const SLOT_INSET: f64 = 4.0;
 /// The text colours the interface uses.
 pub const WHITE: [f32; 4] = [1.0; 4];
 pub const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+/// The quality mark's square, a third of an icon's 32 pixel box (measured: 10.67 pixels at scale 1).
+pub const MARK_SIDE: f64 = ICON / 3.0;
+/// The top left of a quality mark in an icon's box, in pixels at scale 1 (measured: 1.25 right, 19.33 down).
+const MARK_AT: [f64; 2] = [1.25, 19.33];
+/// How far a filter's mark moves right when its comparator is not "=", in pixels at scale 1 (measured).
+pub const MARK_SHIFT: f64 = 10.0;
 
 /// How a line of text is placed on its `x`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,8 +301,8 @@ impl Ui {
     }
 
     /// An item in a slot at `at` (window pixels) at interface scale `scale`: its icon `layers` in the slot's 32 pixel
-    /// box, [`SLOT_INSET`] in from the top left, faint when `count` is 0 (the character has none of it), and the
-    /// count when there is one.
+    /// box, [`SLOT_INSET`] in from the top left, faint when `count` is 0 (the character has none of it), the quality
+    /// mark of `quality` (see [`mark_quality`]) over the icon, and the count when there is one.
     #[allow(clippy::too_many_arguments)]
     pub fn item_in_slot(
         &mut self,
@@ -307,13 +313,60 @@ impl Ui {
         at: [f64; 4],
         scale: f64,
         count: u32,
+        quality: Option<&str>,
     ) {
         let icon_at = [at[0] + SLOT_INSET * scale, at[1] + SLOT_INSET * scale];
         let alpha = if count == 0 { FAINT } else { 1.0 };
         self.icon(out, layers, icon_at, scale, alpha);
+        self.quality_mark(out, gui, quality, icon_at, scale, 0.0, alpha);
         if count > 0 {
             count_text(self, renderer, gui, out, icon_at, scale, &short_count(count));
         }
+    }
+
+    /// A filter's icon at `icon_at` (the 32 pixel box's top left, window pixels, at interface scale `s`). `spec` is the
+    /// filter's quality and comparator: None, or any quality (`""`), shows the icon alone; "=" shows the quality's
+    /// mark; another comparator shows its sign at the bottom left and the mark [`MARK_SHIFT`] further right.
+    #[allow(clippy::too_many_arguments)]
+    pub fn filter_icon(
+        &mut self,
+        renderer: &mut Renderer,
+        out: &mut Vec<UiQuad>,
+        gui: &GuiDb,
+        layers: &[Layer],
+        icon_at: [f64; 2],
+        s: f64,
+        alpha: f32,
+        spec: Option<(&str, &str)>,
+    ) {
+        self.icon(out, layers, icon_at, s, alpha);
+        let Some((quality, comparator)) = spec.filter(|(quality, _)| !quality.is_empty()) else { return };
+        if comparator == "=" {
+            self.quality_mark(out, gui, Some(quality), icon_at, s, 0.0, alpha);
+            return;
+        }
+        let at = TextAt { x: icon_at[0] + s, y: icon_at[1] + (ICON - 2.0) * s, align: Align::Left, middle: false };
+        count_font_text(self, renderer, gui, out, at, s, comparator, WHITE);
+        self.quality_mark(out, gui, Some(quality), icon_at, s, MARK_SHIFT, alpha);
+    }
+
+    /// The quality mark of `quality` over an icon whose 32 pixel box has its top left at `icon_at`, moved right by
+    /// `shift` pixels at scale 1: the quality's own icon at a third of its size. Nothing when the quality is unknown or
+    /// its prototype draws no mark (the normal quality; see [`mark_quality`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn quality_mark(
+        &mut self,
+        out: &mut Vec<UiQuad>,
+        gui: &GuiDb,
+        quality: Option<&str>,
+        icon_at: [f64; 2],
+        s: f64,
+        shift: f64,
+        alpha: f32,
+    ) {
+        let Some(mark) = mark_quality(gui, quality) else { return };
+        let [x, y, _, _] = mark_rect(icon_at, s, shift);
+        self.icon(out, &mark.icon, [x, y], s / 3.0, alpha);
     }
 
     /// An item's icon alone in a slot at `at` (no count, no faintness), as the recipe chooser's cells have it.
@@ -523,10 +576,38 @@ pub fn count_text(
     s: f64,
     text: &str,
 ) {
-    let Some(font) = gui.fonts.get("count-font") else { return };
     let at = TextAt { x: icon_at[0] + ICON * s, y: icon_at[1] + (ICON - 2.0) * s, align: Align::Right, middle: false };
+    count_font_text(ui, renderer, gui, out, at, s, text, WHITE);
+}
+
+/// Text in the count's font and outline (the count-font's own border, at interface scale `s`), at `at`.
+#[allow(clippy::too_many_arguments)]
+fn count_font_text(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    out: &mut Vec<unleashed_render::UiQuad>,
+    at: TextAt,
+    s: f64,
+    text: &str,
+    colour: [f32; 4],
+) {
+    let Some(font) = gui.fonts.get("count-font") else { return };
     let outline = if font.border { s as f32 } else { 0.0 };
-    ui.text(renderer, out, font, font.size * s as f32, text, at, WHITE, outline);
+    ui.text(renderer, out, font, font.size * s as f32, text, at, colour, outline);
+}
+
+/// The square a quality mark fills, over an icon whose 32 pixel box has its top left at `icon_at` (window pixels, at
+/// interface scale `s`), moved right by `shift` pixels at scale 1: [x, y, side, side].
+pub fn mark_rect(icon_at: [f64; 2], s: f64, shift: f64) -> [f64; 4] {
+    let side = MARK_SIDE * s;
+    [icon_at[0] + (MARK_AT[0] + shift) * s, icon_at[1] + MARK_AT[1] * s, side, side]
+}
+
+/// The quality whose mark is drawn for `quality` (a quality's name; None for none): the quality when the game knows it
+/// and its prototype draws a mark (`draw_sprite_by_default`), else None.
+pub fn mark_quality<'a>(gui: &'a GuiDb, quality: Option<&str>) -> Option<&'a Quality> {
+    gui.qualities.get(quality?).filter(|q| q.draws_mark)
 }
 
 /// The eight neighbours, in steps of the outline's width: where a text's dark outline is drawn.
@@ -725,6 +806,15 @@ pub fn draw_notice(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn the_quality_mark_is_a_third_of_the_icon_at_its_measured_place() {
+        let [x, y, w, h] = mark_rect([100.0, 50.0], 1.0, 0.0);
+        assert!((x - 101.25).abs() < 0.01 && (y - 69.33).abs() < 0.01, "top left at (1.25, 19.33) of the box");
+        assert!((w - 10.67).abs() < 0.01 && (h - 10.67).abs() < 0.01, "a side of 32/3");
+        let [x2, _, _, _] = mark_rect([100.0, 50.0], 2.0, MARK_SHIFT);
+        assert!((x2 - (100.0 + 2.0 * (1.25 + 10.0))).abs() < 0.01, "scaled, and moved 10 further right");
+    }
 
     #[test]
     fn a_notice_is_24_above_the_mouse_rises_30_in_two_seconds_and_fades_in_the_last_half_second() {

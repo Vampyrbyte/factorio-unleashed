@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use unleashed_assets::Words;
-use unleashed_assets::gui::GuiDb;
+use unleashed_assets::gui::{GuiDb, Quality};
 use unleashed_protocol::{ItemId, Part as Ingredient, Recipe};
 use unleashed_render::{Renderer, UiQuad};
 
@@ -71,8 +71,8 @@ pub enum RowColour {
 /// One part of an info box. Labels are given without their colon: the box adds it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Part {
-    /// The box's title, on its own band above the body.
-    Title(String),
+    /// The box's title, on its own band above the body, in the colour given (a quality's) or black.
+    Title(String, Option<[f32; 4]>),
     /// A dark box's one line of text, in the default face: a crafting group's tab. Such a box has no body.
     Name(String),
     /// A text, wrapped at 356 pixels.
@@ -103,7 +103,7 @@ pub enum Subject {
     Item(ItemId),
     /// A vehicle's logistic request for an item: what its trunk holds (`held`) against what it needs (`needed`).
     Request {
-        item: String,
+        item: ItemId,
         held: u32,
         needed: u32,
     },
@@ -124,9 +124,26 @@ pub struct Target {
     pub shift: f64,
 }
 
-/// The box of an item: its name, its description when it has one, and its stack size.
-pub fn item_tip(name: &str, words: &Words, stack_sizes: &HashMap<String, u32>) -> Tip {
-    let mut parts = vec![Part::Title(words.item(name).to_string())];
+/// An item's title: its name, and its quality's name in brackets with the quality's colour when the game knows that
+/// quality (`qualities`). A normal item, or one of an unknown quality, has its name alone.
+fn item_title(item: &ItemId, words: &Words, qualities: &HashMap<String, Quality>) -> (String, Option<[f32; 4]>) {
+    let name = words.item(item.name());
+    match item.quality().and_then(|q| qualities.get(q).map(|quality| (q, quality))) {
+        Some((q, quality)) => (format!("{name} ({})", words.quality(q)), Some(quality.colour)),
+        None => (name.to_string(), None),
+    }
+}
+
+/// The box of an item: its name (with its quality), its description when it has one, and its stack size.
+pub fn item_tip(
+    item: &ItemId,
+    words: &Words,
+    stack_sizes: &HashMap<String, u32>,
+    qualities: &HashMap<String, Quality>,
+) -> Tip {
+    let name = item.name();
+    let (title, colour) = item_title(item, words, qualities);
+    let mut parts = vec![Part::Title(title, colour)];
     let description = words.items.get(name).map_or("", |word| word.description.as_str());
     if !description.is_empty() {
         parts.push(Part::Text(description.to_string()));
@@ -139,13 +156,21 @@ pub fn item_tip(name: &str, words: &Words, stack_sizes: &HashMap<String, u32>) -
 
 /// The box of a vehicle's logistic request: the item's name with "description" / "logistic-request" in brackets, the
 /// satisfaction line ("Satisfaction: held/needed"), then the item's own lines.
-pub fn request_tip(name: &str, held: u32, needed: u32, words: &Words, stack_sizes: &HashMap<String, u32>) -> Tip {
-    let item = item_tip(name, words, stack_sizes);
-    let title = format!("{} ({})", words.item(name), words.ui("description", "logistic-request"));
+pub fn request_tip(
+    item: &ItemId,
+    held: u32,
+    needed: u32,
+    words: &Words,
+    stack_sizes: &HashMap<String, u32>,
+    qualities: &HashMap<String, Quality>,
+) -> Tip {
+    let own = item_tip(item, words, stack_sizes, qualities);
+    let (name, colour) = item_title(item, words, qualities);
+    let title = format!("{name} ({})", words.ui("description", "logistic-request"));
     let label = words.ui("description", "logistic-request-tooltip-satisfaction");
     let satisfaction = format!("{label}: {held}/{needed}");
-    let mut parts = vec![Part::Title(title), Part::Text(satisfaction)];
-    parts.extend(item.parts.into_iter().skip(1));
+    let mut parts = vec![Part::Title(title, colour), Part::Text(satisfaction)];
+    parts.extend(own.parts.into_iter().skip(1));
     Tip { parts }
 }
 
@@ -153,7 +178,7 @@ pub fn request_tip(name: &str, held: u32, needed: u32, words: &Words, stack_size
 /// its crafting time and its products. `recipes` are the hand-craftable ones, which can make what is missing.
 pub fn recipe_tip(recipe: &Recipe, recipes: &[Recipe], words: &Words, counts: &HashMap<String, f64>) -> Tip {
     let title = format!("{} ({})", words.recipe(&recipe.name), words.ui("description", "recipe"));
-    let mut parts = vec![Part::Title(title)];
+    let mut parts = vec![Part::Title(title, None)];
     if !recipe.ingredients.is_empty() {
         parts.push(Part::Heading(words.ui("description", "ingredients").to_string()));
         let states = ingredient_state(recipe, recipes, counts);
@@ -474,7 +499,7 @@ impl Laid {
 fn height_of(part: &Part, lines: usize) -> f64 {
     match part {
         Part::Text(_) => LINE_H * lines as f64,
-        Part::Title(_) | Part::Pair { .. } | Part::Heading(_) | Part::Time(_) => LINE_H,
+        Part::Title(..) | Part::Pair { .. } | Part::Heading(_) | Part::Time(_) => LINE_H,
         Part::Name(_) => NAME_H,
         Part::Row { .. } => ROW_H,
         Part::Line | Part::Rule => LINE_PART_H,
@@ -484,7 +509,7 @@ fn height_of(part: &Part, lines: usize) -> f64 {
 /// The width a part's text needs, from the indent for a row, the time and the rule. Without the box's padding.
 fn content_width(part: &Part, lines: &[String], m: &mut impl Measure) -> f64 {
     match part {
-        Part::Title(text) => m.width(Face::Bold, text),
+        Part::Title(text, _) => m.width(Face::Bold, text),
         Part::Text(_) => lines.iter().map(|line| m.width(Face::Plain, line)).fold(0.0, f64::max),
         Part::Pair { label, value } => {
             m.width(Face::Semibold, &format!("{label}:")) + m.width(Face::Plain, &format!(" {value}"))
@@ -527,7 +552,7 @@ pub fn lay_out(tip: &Tip, m: &mut impl Measure) -> Laid {
     let mut title_h = 0.0;
     let mut first = 0;
     match tip.parts.first() {
-        Some(Part::Title(text)) => {
+        Some(Part::Title(text, _)) => {
             width = width.max(m.width(Face::Bold, text));
             title_h = TITLE_H;
             first = 1;
@@ -645,21 +670,23 @@ fn tips_for(
     counts: &HashMap<String, f64>,
 ) -> Vec<Tip> {
     match subject {
-        Subject::Item(item) => vec![item_tip(item.name(), words, &gui.stack_sizes)],
-        Subject::Request { item, held, needed } => vec![request_tip(item, *held, *needed, words, &gui.stack_sizes)],
+        Subject::Item(item) => vec![item_tip(item, words, &gui.stack_sizes, &gui.qualities)],
+        Subject::Request { item, held, needed } => {
+            vec![request_tip(item, *held, *needed, words, &gui.stack_sizes, &gui.qualities)]
+        }
         Subject::Group(group) => vec![group_tip(group, words)],
         Subject::Text(text) => vec![Tip { parts: vec![Part::Name(text.clone())] }],
-        Subject::Title(text) => vec![Tip { parts: vec![Part::Title(text.clone())] }],
+        Subject::Title(text) => vec![Tip { parts: vec![Part::Title(text.clone(), None)] }],
         // A recipe the world doesn't list (a machine's, say) has no ingredients to show: its name alone.
         Subject::Recipe(name) => {
             let Some(recipe) = recipes.iter().find(|r| &r.name == name) else {
-                return vec![Tip { parts: vec![Part::Title(words.recipe(name).to_string())] }];
+                return vec![Tip { parts: vec![Part::Title(words.recipe(name).to_string(), None)] }];
             };
             let mut tips = vec![recipe_tip(recipe, recipes, words, counts)];
             if let [product] = recipe.products.as_slice()
                 && !product.fluid
             {
-                tips.push(item_tip(&product.name, words, &gui.stack_sizes));
+                tips.push(item_tip(&ItemId::normal(&product.name), words, &gui.stack_sizes, &gui.qualities));
             }
             tips
         }
@@ -791,7 +818,9 @@ fn draw_tip(
         ui.look(out, &frame.look, [x, y + laid.title_h * s, width, laid.body_h * s], s);
     }
     match tip.parts.first().filter(|_| laid.title_h > 0.0) {
-        Some(Part::Title(text)) => put(ui, renderer, gui, out, Face::Bold, text, (SIDE, 14.0), BLACK, s, at),
+        Some(Part::Title(text, colour)) => {
+            put(ui, renderer, gui, out, Face::Bold, text, (SIDE, 14.0), colour.unwrap_or(BLACK), s, at)
+        }
         Some(Part::Name(text)) => put(ui, renderer, gui, out, Face::Plain, text, (SIDE, NAME_H / 2.0), WHITE, s, at),
         _ => {}
     }
@@ -853,7 +882,7 @@ fn draw_tip(
                 let w = width - (INDENT + SIDE) * s;
                 fill(ui, renderer, out, [left, y + (top + 3.0) * s, w, s], RULE);
             }
-            Part::Title(_) | Part::Name(_) => {}
+            Part::Title(..) | Part::Name(_) => {}
         }
     }
 }
@@ -918,11 +947,11 @@ mod tests {
         words.ui.insert(("description".into(), "logistic-request-tooltip-satisfaction".into()), "Satisfaction".into());
         words.ui.insert(("description".into(), "logistic-request".into()), "Logistic request".into());
         words.items.get_mut("iron-plate").unwrap().description = "A plate.".into();
-        let tip = request_tip("iron-plate", 60, 50, &words, &HashMap::new());
+        let tip = request_tip(&ItemId::normal("iron-plate"), 60, 50, &words, &HashMap::new(), &HashMap::new());
         assert_eq!(
             tip.parts,
             vec![
-                Part::Title("Iron plate (Logistic request)".into()),
+                Part::Title("Iron plate (Logistic request)".into(), None),
                 Part::Text("Satisfaction: 60/50".into()),
                 Part::Text("A plate.".into()),
             ]
@@ -999,12 +1028,12 @@ mod tests {
             unleashed_assets::words::Word { name: "Made-up recipe".into(), description: String::new() },
         );
         let tips = tips_for(&Subject::Recipe("made-up-recipe".into()), &words, &GuiDb::default(), &[], &HashMap::new());
-        assert_eq!(tips, vec![Tip { parts: vec![Part::Title("Made-up recipe".into())] }]);
+        assert_eq!(tips, vec![Tip { parts: vec![Part::Title("Made-up recipe".into(), None)] }]);
     }
 
     #[test]
     fn a_title_only_box_has_its_title_band_and_no_body() {
-        let tip = Tip { parts: vec![Part::Title("Made-up".into())] };
+        let tip = Tip { parts: vec![Part::Title("Made-up".into(), None)] };
         let laid = lay_out(&tip, &mut Fake);
         assert_eq!(laid.title_h, TITLE_H);
         assert_eq!(laid.body_h, 0.0, "nothing under the title");
@@ -1037,7 +1066,10 @@ mod tests {
     #[test]
     fn a_title_and_a_pair_make_the_bands_and_the_padding_round_them() {
         let tip = Tip {
-            parts: vec![Part::Title("Iron".into()), Part::Pair { label: "Stack size".into(), value: "100".into() }],
+            parts: vec![
+                Part::Title("Iron".into(), None),
+                Part::Pair { label: "Stack size".into(), value: "100".into() },
+            ],
         };
         let laid = lay_out(&tip, &mut Fake);
         // The title band is 30; the pair is 34 to 54 and the body ends 2 below it, at 56: 26 under the band.
@@ -1052,7 +1084,7 @@ mod tests {
     #[test]
     fn a_text_wraps_at_356_and_each_line_is_20_high() {
         let long = "word ".repeat(100);
-        let tip = Tip { parts: vec![Part::Title("T".into()), Part::Text(long.trim().to_string())] };
+        let tip = Tip { parts: vec![Part::Title("T".into(), None), Part::Text(long.trim().to_string())] };
         let laid = lay_out(&tip, &mut Fake);
         let lines = &laid.parts[0].lines;
         assert!(lines.len() > 1, "a long text wraps");
@@ -1095,19 +1127,19 @@ mod tests {
         let mut words = words(&[("plate", "Iron plate")]);
         words.items.get_mut("plate").unwrap().description = "A plate.".into();
         let sizes = HashMap::from([("plate".to_string(), 100)]);
-        let tip = item_tip("plate", &words, &sizes);
+        let tip = item_tip(&ItemId::normal("plate"), &words, &sizes, &HashMap::new());
         assert_eq!(
             tip.parts,
             [
-                Part::Title("Iron plate".into()),
+                Part::Title("Iron plate".into(), None),
                 Part::Text("A plate.".into()),
                 Part::Pair { label: "stack-size".into(), value: "100".into() },
             ],
             "no words for the label: its key"
         );
         // Without a description, and without a stack size, the item has its title alone.
-        let bare = item_tip("gear", &words, &HashMap::new());
-        assert_eq!(bare.parts, [Part::Title("gear".into())]);
+        let bare = item_tip(&ItemId::normal("gear"), &words, &HashMap::new(), &HashMap::new());
+        assert_eq!(bare.parts, [Part::Title("gear".into(), None)]);
     }
 
     #[test]
@@ -1142,7 +1174,7 @@ mod tests {
     #[test]
     fn a_text_ends_13_below_its_last_line_and_a_row_2_below_its_bottom() {
         // A one-line text at 34 (the band 30 and the 4 above): its middle at 44, so the body ends 13 below, at 57.
-        let text = Tip { parts: vec![Part::Title("T".into()), Part::Text("a".into())] };
+        let text = Tip { parts: vec![Part::Title("T".into(), None), Part::Text("a".into())] };
         assert_eq!(lay_out(&text, &mut Fake).body_h, 57.0 - 30.0);
         // A row at 34 is 36 high, so its bottom is 70 and the body ends 2 below it, at 72.
         let row = Part::Row {
@@ -1151,7 +1183,7 @@ mod tests {
             name: "n".into(),
             colour: RowColour::White,
         };
-        assert_eq!(lay_out(&Tip { parts: vec![Part::Title("T".into()), row] }, &mut Fake).body_h, 72.0 - 30.0);
+        assert_eq!(lay_out(&Tip { parts: vec![Part::Title("T".into(), None), row] }, &mut Fake).body_h, 72.0 - 30.0);
     }
 
     #[test]
@@ -1160,7 +1192,7 @@ mod tests {
         let rec = recipe("gear-r", 0.5, &[("plate", 2.0)], &[("gear", 1.0)]);
         let mut laid = [
             lay_out(&recipe_tip(&rec, &[], &words, &HashMap::new()), &mut Fake),
-            lay_out(&item_tip("gear", &words, &HashMap::new()), &mut Fake),
+            lay_out(&item_tip(&ItemId::normal("gear"), &words, &HashMap::new(), &HashMap::new()), &mut Fake),
         ];
         assert_ne!(laid[0].width, laid[1].width, "the two boxes differ before");
         let wider = laid[0].width.max(laid[1].width);
@@ -1238,7 +1270,7 @@ mod tests {
         let recipes = [recipe("gear", 0.5, &[("iron-plate", 2.0)], &[("gear", 1.0)]), belt.clone()];
         let counts = have(&[("iron-plate", 2.0)]);
         let tip = recipe_tip(&belt, &recipes, &Words::default(), &counts);
-        assert_eq!(tip.parts[0], Part::Title("belt (recipe)".into()));
+        assert_eq!(tip.parts[0], Part::Title("belt (recipe)".into(), None));
         assert_eq!(tip.parts[1], Part::Heading("ingredients".into()));
         assert_eq!(
             tip.parts[2],
@@ -1337,5 +1369,19 @@ mod tests {
             Some((ItemId::new("plate", "rare"), 100)),
         ];
         assert_eq!(counts_of(&main).get("plate"), Some(&158));
+    }
+
+    #[test]
+    fn a_quality_item_s_title_names_its_quality_in_the_quality_s_colour() {
+        let words = words(&[]);
+        let rare =
+            Quality { icon: Vec::new(), colour: [0.1, 0.6, 0.2, 1.0], level: 1, order: "b".into(), draws_mark: true };
+        let qualities = HashMap::from([("uncommon".to_string(), rare)]);
+        let tip = item_tip(&ItemId::new("plate", "uncommon"), &words, &HashMap::new(), &qualities);
+        assert_eq!(tip.parts[0], Part::Title("plate (uncommon)".into(), Some([0.1, 0.6, 0.2, 1.0])));
+        let unknown = item_tip(&ItemId::new("plate", "mystery"), &words, &HashMap::new(), &qualities);
+        assert_eq!(unknown.parts[0], Part::Title("plate".into(), None), "a quality the game doesn't know is not named");
+        let normal = item_tip(&ItemId::normal("plate"), &words, &HashMap::new(), &qualities);
+        assert_eq!(normal.parts[0], Part::Title("plate".into(), None), "a normal item's title is unchanged");
     }
 }

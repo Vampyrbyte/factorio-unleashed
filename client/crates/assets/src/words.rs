@@ -37,6 +37,8 @@ pub struct Words {
     pub entities: HashMap<String, Word>,
     /// Technologies' names (the `technology` kind of the dump).
     pub technologies: HashMap<String, Word>,
+    /// Quality prototypes' names (the `quality` kind of the dump).
+    pub qualities: HashMap<String, Word>,
     pub ui: HashMap<(String, String), String>,
 }
 
@@ -90,6 +92,7 @@ impl Words {
             groups: kind_words(value, "item-group", &linked),
             entities: kind_words(value, "entity", &linked),
             technologies: kind_words(value, "technology", &linked),
+            qualities: kind_words(value, "quality", &linked),
             ui: HashMap::new(),
         }
     }
@@ -124,6 +127,10 @@ impl Words {
         self.technologies.get(name).map_or(name, |w| w.name.as_str())
     }
 
+    /// A quality's name in the language, or `name` itself when there is none.
+    pub fn quality<'a>(&'a self, name: &'a str) -> &'a str {
+        self.qualities.get(name).map_or(name, |w| w.name.as_str())
+    }
     /// The interface's string `key` in `[section]`, or `key` itself when the install gives none.
     pub fn ui<'a>(&'a self, section: &'a str, key: &'a str) -> &'a str {
         self.ui.get(&(section.to_string(), key.to_string())).map_or(key, String::as_str)

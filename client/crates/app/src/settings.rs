@@ -7,7 +7,9 @@
 
 use unleashed_assets::Words;
 use unleashed_assets::gui::{CheckStyle, FontStyle, GuiDb, Look, SwitchStyle};
-use unleashed_protocol::{Command, Flush, InserterSettings, Side, SplitterSettings, TankState, TurretTargets};
+use unleashed_protocol::{
+    Command, Filter, Flush, InserterSettings, ItemId, Side, SplitterSettings, TankState, TurretTargets,
+};
 use unleashed_render::{Renderer, UiQuad};
 
 use crate::chest::{EMPTY_ALPHA, Layout};
@@ -310,6 +312,11 @@ impl Settings {
 }
 
 /// An inserter's parts: its filter slots and mode (when it has a filter row), its hand size and its slider.
+/// A filter's quality and comparator borrowed as the drawing takes them.
+fn spec_ref(spec: Option<&(String, String)>) -> Option<(&str, &str)> {
+    spec.map(|(quality, comparator)| (quality.as_str(), comparator.as_str()))
+}
+
 fn inserter_parts(filters: Option<f64>, size: f64, now: &InserterSettings, w: &Widths) -> Vec<(Part, [f64; 4])> {
     let mut out = Vec::new();
     if let Some(top) = filters {
@@ -438,7 +445,7 @@ fn set_side(unit: u64, which: Which, side: Side) -> Command {
     match which {
         Which::Input => Command::SetSplitter { unit, input: Some(side), output: None, filter: None },
         Which::Output if side == Side::None => {
-            Command::SetSplitter { unit, input: None, output: Some(side), filter: Some(String::new()) }
+            Command::SetSplitter { unit, input: None, output: Some(side), filter: Some(Filter::bare("")) }
         }
         Which::Output => Command::SetSplitter { unit, input: None, output: Some(side), filter: None },
     }
@@ -450,28 +457,36 @@ pub fn set_chosen(settings: &Settings, source: Source, unit: u64, n: u32, name: 
     match (settings, source) {
         (Settings::Turret { now, .. }, Source::Targets) => set_target(now, unit, n, name),
         (_, Source::Targets) => None,
-        _ => set_filter(settings, unit, n, name),
+        _ => set_filter(settings, unit, n, Filter::bare(name)),
     }
 }
 
-/// The command that puts `item` ("" clears) in filter slot `n` (from 1) of the open `unit` (an inserter, splitter or
-/// pump). None when nothing changes hands: the filters are off, or there is no such slot. A filter set while the
-/// output priority is none also sets that priority to left, in the same command.
-pub fn set_filter(settings: &Settings, unit: u64, n: u32, item: &str) -> Option<Command> {
+/// The filter an item in the hand sets: its name with its quality, and "=" (a normal item is "normal").
+pub fn hand_filter(item: &ItemId) -> Filter {
+    Filter { item: item.name().to_string(), spec: Some((item.quality().unwrap_or("normal").to_string(), "=".into())) }
+}
+
+/// The command that puts `filter` (an empty item clears it) in filter slot `n` (from 1) of the open `unit` (an
+/// inserter, splitter or pump). The other filter slots of an inserter keep their quality. None when nothing changes
+/// hands: the filters are off, or there is no such slot. A filter set while the output priority is none also sets
+/// that priority to left, in the same command.
+pub fn set_filter(settings: &Settings, unit: u64, n: u32, filter: Filter) -> Option<Command> {
     if !filter_allowed(settings, n) {
         return None;
     }
     match settings {
         Settings::Inserter { now, .. } => {
-            let mut list = now.filters.clone();
-            list[n as usize - 1] = item.to_string();
+            let mut list: Vec<Filter> = (0..now.filters.len())
+                .map(|i| Filter { item: now.filters[i].clone(), spec: now.filter_quality.get(i).cloned().flatten() })
+                .collect();
+            list[n as usize - 1] = filter;
             Some(Command::SetInserter { unit, filters: Some(list), blacklist: None, use_filters: None, size: None })
         }
         Settings::Splitter { now, .. } => {
-            let output = (!item.is_empty() && now.output == Side::None).then_some(Side::Left);
-            Some(Command::SetSplitter { unit, input: None, output, filter: Some(item.to_string()) })
+            let output = (!filter.item.is_empty() && now.output == Side::None).then_some(Side::Left);
+            Some(Command::SetSplitter { unit, input: None, output, filter: Some(filter) })
         }
-        Settings::Pump { .. } => Some(Command::SetPump { unit, fluid: item.to_string() }),
+        Settings::Pump { .. } => Some(Command::SetPump { unit, fluid: filter.item }),
         Settings::Turret { .. } | Settings::Tank { .. } => None,
     }
 }
@@ -553,7 +568,7 @@ pub fn press(
     part: Part,
     button: Button,
     with: Modifiers,
-    held: Option<&str>,
+    held: Option<&ItemId>,
 ) -> Action {
     let plain = button == Button::Left && with == Modifiers::None;
     match (settings, part) {
@@ -602,8 +617,15 @@ pub fn press(
 
 /// A press on target slot `n` of a turret: with an item in the hand nothing; a plain left press opens the picker (on
 /// the release, see [`Action::PickOnRelease`]); a right press, plain or with Shift, removes the target there.
-fn target_press(now: &TurretTargets, unit: u64, n: u32, button: Button, with: Modifiers, held: Option<&str>) -> Action {
-    if held.is_some_and(|item| !item.is_empty()) {
+fn target_press(
+    now: &TurretTargets,
+    unit: u64,
+    n: u32,
+    button: Button,
+    with: Modifiers,
+    held: Option<&ItemId>,
+) -> Action {
+    if held.is_some() {
         return Action::Nothing;
     }
     match (button, with) {
@@ -618,12 +640,19 @@ fn target_press(now: &TurretTargets, unit: u64, n: u32, button: Button, with: Mo
 /// A press on filter slot `n`: a right press (plain or with Shift) clears it; a plain left press with an item in the
 /// hand sets the item, and with an empty hand opens the picker. Nothing while the filters are off, or for any other
 /// press.
-fn filter_press(settings: &Settings, unit: u64, n: u32, button: Button, with: Modifiers, held: Option<&str>) -> Action {
+fn filter_press(
+    settings: &Settings,
+    unit: u64,
+    n: u32,
+    button: Button,
+    with: Modifiers,
+    held: Option<&ItemId>,
+) -> Action {
     if !filter_allowed(settings, n) {
         return Action::Nothing;
     }
     if button == Button::Right && matches!(with, Modifiers::None | Modifiers::Shift) {
-        return set_filter(settings, unit, n, "").map_or(Action::Nothing, Action::Send);
+        return set_filter(settings, unit, n, Filter::bare("")).map_or(Action::Nothing, Action::Send);
     }
     if button != Button::Left || with != Modifiers::None {
         return Action::Nothing;
@@ -632,8 +661,8 @@ fn filter_press(settings: &Settings, unit: u64, n: u32, button: Button, with: Mo
     if matches!(settings, Settings::Pump { .. }) {
         return Action::Pick(n);
     }
-    match held.filter(|item| !item.is_empty()) {
-        Some(item) => set_filter(settings, unit, n, item).map_or(Action::Nothing, Action::Send),
+    match held {
+        Some(item) => set_filter(settings, unit, n, hand_filter(item)).map_or(Action::Nothing, Action::Send),
         None => Action::Pick(n),
     }
 }
@@ -646,7 +675,8 @@ pub fn log_line(command: &Command) -> Option<String> {
         Command::SetInserter { filters, blacklist, use_filters, size, .. } => {
             let mut fields = Vec::new();
             if let Some(list) = filters {
-                fields.push(format!("f=[{}]", list.join(",")));
+                let names: Vec<String> = list.iter().map(Filter::to_string).collect();
+                fields.push(format!("f=[{}]", names.join(",")));
             }
             if let Some(blacklist) = blacklist {
                 fields.push(format!("m={}", if *blacklist { "blacklist" } else { "whitelist" }));
@@ -954,7 +984,7 @@ impl<'a> Painter<'a, '_> {
         match hand {
             Some((item, count)) => {
                 if let Some(layers) = gui.icons.get(item) {
-                    self.ui.item_in_slot(self.renderer, self.out, gui, layers, at, self.s, *count);
+                    self.ui.item_in_slot(self.renderer, self.out, gui, layers, at, self.s, *count, None);
                 }
             }
             None => {
@@ -969,7 +999,7 @@ impl<'a> Painter<'a, '_> {
     /// The filter slots at `top`, from the right edge: each with its item's picture (faint and at half opacity when the
     /// filters are off), its look (the picker's selected one, else hovered or normal; the disabled look when off), and
     /// the frame over all of them when `frame`.
-    fn filter_slots(&mut self, top: f64, filters: &[String], enabled: bool, frame: bool) {
+    fn filter_slots(&mut self, top: f64, filters: &[(&str, Option<(&str, &str)>)], enabled: bool, frame: bool) {
         let gui = self.gui;
         let count = filters.len() as f64;
         if frame
@@ -981,7 +1011,7 @@ impl<'a> Painter<'a, '_> {
             let rect = self.rect([SLOTS_END - SLOT * count, top + 2.0, SLOT * count, SLOT]);
             self.ui.look(self.out, &style.look, inside_border(rect, edge), self.s);
         }
-        for (i, item) in filters.iter().enumerate() {
+        for (i, &(item, spec)) in filters.iter().enumerate() {
             let n = i as u32 + 1;
             let part = Part::Filter(n);
             let at = self.rect([SLOTS_END - SLOT * (count - i as f64), top + 2.0, SLOT, SLOT]);
@@ -1005,7 +1035,7 @@ impl<'a> Painter<'a, '_> {
             if let Some(layers) = gui.icons.get(item).filter(|_| !item.is_empty()) {
                 let alpha = if enabled { 1.0 } else { 0.5 };
                 let icon_at = [at[0] + SLOT_INSET * self.s, at[1] + SLOT_INSET * self.s];
-                self.ui.icon(self.out, layers, icon_at, self.s, alpha);
+                self.ui.filter_icon(self.renderer, self.out, gui, layers, icon_at, self.s, alpha, spec);
             }
         }
     }
@@ -1039,7 +1069,13 @@ impl<'a> Painter<'a, '_> {
             let blacklist = words.ui("gui-inserter", "blacklist");
             self.switch_word(switch, LEFT, middle, whitelist, !now.blacklist, dim);
             self.switch_word(switch, switch_x + SWITCH_W + GAP, middle, blacklist, now.blacklist, dim);
-            self.filter_slots(top, &now.filters, now.use_filters, true);
+            let filters: Vec<(&str, Option<(&str, &str)>)> = now
+                .filters
+                .iter()
+                .enumerate()
+                .map(|(i, item)| (item.as_str(), spec_ref(now.filter_quality.get(i).and_then(Option::as_ref))))
+                .collect();
+            self.filter_slots(top, &filters, now.use_filters, true);
         }
         if let Some(check) = gui.checkbox.as_ref() {
             let on = now.size > 0;
@@ -1136,7 +1172,8 @@ impl<'a> Painter<'a, '_> {
             self.switch_word(switch, side_x, middle, left, side == Side::Left, false);
             self.switch_word(switch, switch_x + SWITCH_W + GAP, middle, right, side == Side::Right, false);
         }
-        self.filter_slots(output, std::slice::from_ref(&now.filter), true, false);
+        let filter = [(now.filter.as_str(), spec_ref(now.filter_quality.as_ref()))];
+        self.filter_slots(output, &filter, true, false);
         let font = gui.fonts.get("default");
         self.text(font, FILTER_END - w.filter, output + 20.0, words.ui("gui-inserter", "filter"), WHITE);
     }
@@ -1353,11 +1390,19 @@ mod tests {
     use super::*;
 
     fn inserter(filters: usize, use_filters: bool, blacklist: bool, size: u32, max: u32) -> InserterSettings {
-        InserterSettings { hand: None, filters: vec![String::new(); filters], use_filters, blacklist, size, max }
+        InserterSettings {
+            hand: None,
+            filters: vec![String::new(); filters],
+            filter_quality: vec![None; filters],
+            use_filters,
+            blacklist,
+            size,
+            max,
+        }
     }
 
     fn splitter(input: Side, output: Side, filter: &str) -> SplitterSettings {
-        SplitterSettings { input, output, filter: filter.into() }
+        SplitterSettings { input, output, filter: filter.into(), filter_quality: None }
     }
 
     fn widths() -> Widths {
@@ -1551,7 +1596,7 @@ mod tests {
             Action::Send(input_on)
         );
         let output_off =
-            Command::SetSplitter { unit: 5, input: None, output: Some(Side::None), filter: Some(String::new()) };
+            Command::SetSplitter { unit: 5, input: None, output: Some(Side::None), filter: Some(Filter::bare("")) };
         assert_eq!(
             press(&s, 5, Part::Priority(Which::Output), Button::Left, Modifiers::None, None),
             Action::Send(output_off)
@@ -1583,7 +1628,7 @@ mod tests {
             Action::Send(right)
         );
         let middle =
-            Command::SetSplitter { unit: 5, input: None, output: Some(Side::None), filter: Some(String::new()) };
+            Command::SetSplitter { unit: 5, input: None, output: Some(Side::None), filter: Some(Filter::bare("")) };
         assert_eq!(
             press(&s, 5, Part::Switch(Which::Output, Side::None), Button::Left, Modifiers::None, None),
             Action::Send(middle)
@@ -1616,12 +1661,21 @@ mod tests {
         let s = inserter_rows(inserter(5, true, false, 0, 1), widths());
         let set = Command::SetInserter {
             unit: 3,
-            filters: Some(vec![String::new(), String::new(), "iron-plate".into(), String::new(), String::new()]),
+            filters: Some(vec![
+                Filter::bare(""),
+                Filter::bare(""),
+                Filter { item: "iron-plate".into(), spec: Some(("normal".into(), "=".into())) },
+                Filter::bare(""),
+                Filter::bare(""),
+            ]),
             blacklist: None,
             use_filters: None,
             size: None,
         };
-        assert_eq!(press(&s, 3, Part::Filter(3), Button::Left, Modifiers::None, Some("iron-plate")), Action::Send(set));
+        assert_eq!(
+            press(&s, 3, Part::Filter(3), Button::Left, Modifiers::None, Some(&ItemId::normal("iron-plate"))),
+            Action::Send(set)
+        );
         assert_eq!(press(&s, 3, Part::Filter(3), Button::Left, Modifiers::None, None), Action::Pick(3));
         assert_eq!(
             press(&s, 3, Part::Filter(3), Button::Left, Modifiers::Shift, None),
@@ -1637,7 +1691,7 @@ mod tests {
         let s = inserter_rows(now, widths());
         let cleared = Command::SetInserter {
             unit: 3,
-            filters: Some(vec![String::new(), String::new()]),
+            filters: Some(vec![Filter::bare(""), Filter::bare("")]),
             blacklist: None,
             use_filters: None,
             size: None,
@@ -1650,9 +1704,12 @@ mod tests {
     #[test]
     fn no_filter_is_touched_while_the_filters_are_off() {
         let s = inserter_rows(inserter(2, false, false, 0, 1), widths());
-        assert_eq!(press(&s, 3, Part::Filter(1), Button::Left, Modifiers::None, Some("gear")), Action::Nothing);
+        assert_eq!(
+            press(&s, 3, Part::Filter(1), Button::Left, Modifiers::None, Some(&ItemId::normal("gear"))),
+            Action::Nothing
+        );
         assert_eq!(press(&s, 3, Part::Filter(1), Button::Right, Modifiers::None, None), Action::Nothing);
-        assert_eq!(set_filter(&s, 3, 1, "gear"), None);
+        assert_eq!(set_filter(&s, 3, 1, Filter::bare("gear")), None);
     }
 
     #[test]
@@ -1663,18 +1720,22 @@ mod tests {
             now: splitter(Side::None, Side::None, ""),
             widths: widths(),
         };
-        let set = Command::SetSplitter { unit: 2, input: None, output: Some(Side::Left), filter: Some("gear".into()) };
-        assert_eq!(press(&s, 2, Part::Filter(1), Button::Left, Modifiers::None, Some("gear")), Action::Send(set));
+        let gear = Filter { item: "gear".into(), spec: Some(("normal".into(), "=".into())) };
+        let set = Command::SetSplitter { unit: 2, input: None, output: Some(Side::Left), filter: Some(gear) };
+        assert_eq!(
+            press(&s, 2, Part::Filter(1), Button::Left, Modifiers::None, Some(&ItemId::normal("gear"))),
+            Action::Send(set)
+        );
         let kept = Settings::Splitter {
             input: 196.0,
             output: 236.0,
             now: splitter(Side::None, Side::Right, ""),
             widths: widths(),
         };
-        let only = Command::SetSplitter { unit: 2, input: None, output: None, filter: Some("gear".into()) };
-        assert_eq!(set_filter(&kept, 2, 1, "gear"), Some(only));
-        let cleared = Command::SetSplitter { unit: 2, input: None, output: None, filter: Some(String::new()) };
-        assert_eq!(set_filter(&s, 2, 1, ""), Some(cleared), "clearing leaves the priority");
+        let only = Command::SetSplitter { unit: 2, input: None, output: None, filter: Some(Filter::bare("gear")) };
+        assert_eq!(set_filter(&kept, 2, 1, Filter::bare("gear")), Some(only));
+        let cleared = Command::SetSplitter { unit: 2, input: None, output: None, filter: Some(Filter::bare("")) };
+        assert_eq!(set_filter(&s, 2, 1, Filter::bare("")), Some(cleared), "clearing leaves the priority");
     }
 
     #[test]
@@ -1687,7 +1748,7 @@ mod tests {
         };
         assert_eq!(s.filter(1), Some("gear"));
         assert_eq!(s.filter(2), None);
-        assert_eq!(set_filter(&s, 2, 2, "gear"), None, "no second slot");
+        assert_eq!(set_filter(&s, 2, 2, Filter::bare("gear")), None, "no second slot");
     }
 
     fn targets(list: &[&str], ignore: bool) -> TurretTargets {
@@ -1749,7 +1810,7 @@ mod tests {
         let s = Settings::Turret { top: 196.0, now: now.clone(), widths: widths() };
         assert_eq!(press(&s, 4, Part::Target(3), Button::Left, Modifiers::None, None), Action::PickOnRelease(3));
         assert_eq!(
-            press(&s, 4, Part::Target(1), Button::Left, Modifiers::None, Some("gear")),
+            press(&s, 4, Part::Target(1), Button::Left, Modifiers::None, Some(&ItemId::normal("gear"))),
             Action::Nothing,
             "a hand item"
         );
@@ -1775,7 +1836,7 @@ mod tests {
         assert_eq!(s.filter_source(), Source::Fluids);
         let set = Command::SetPump { unit: 6, fluid: "steam".into() };
         assert_eq!(
-            press(&s, 6, Part::Filter(1), Button::Left, Modifiers::None, Some("gear")),
+            press(&s, 6, Part::Filter(1), Button::Left, Modifiers::None, Some(&ItemId::normal("gear"))),
             Action::Pick(1),
             "no item sent"
         );
@@ -1784,8 +1845,8 @@ mod tests {
         let cleared = Command::SetPump { unit: 6, fluid: String::new() };
         assert_eq!(press(&s, 6, Part::Filter(1), Button::Right, Modifiers::None, None), Action::Send(cleared.clone()));
         assert_eq!(press(&s, 6, Part::Filter(1), Button::Right, Modifiers::Shift, None), Action::Send(cleared));
-        assert_eq!(set_filter(&s, 6, 1, "steam"), Some(set));
-        assert_eq!(set_filter(&s, 6, 2, "steam"), None, "one slot");
+        assert_eq!(set_filter(&s, 6, 1, Filter::bare("steam")), Some(set));
+        assert_eq!(set_filter(&s, 6, 2, Filter::bare("steam")), None, "one slot");
         assert!(s.can_pick(Source::Fluids, 1) && !s.can_pick(Source::Targets, 1));
         assert_eq!(
             log_line(&Command::SetPump { unit: 1, fluid: "water".into() }).as_deref(),
@@ -1864,7 +1925,7 @@ mod tests {
     fn a_flush_press_is_sent_on_its_release_when_its_part_is_enabled_whatever_the_modifiers() {
         let s = Settings::Tank { top: 196.0, now: tank(12345, 0, Some(vec![("water", 40000), ("crude-oil", 3000)])) };
         assert_eq!(
-            press(&s, 3, Part::Flush(1), Button::Left, Modifiers::Ctrl, Some("gear")),
+            press(&s, 3, Part::Flush(1), Button::Left, Modifiers::Ctrl, Some(&ItemId::normal("gear"))),
             Action::FlushOnRelease(Part::Flush(1)),
             "a modifier and an item in the hand change nothing"
         );
@@ -1902,7 +1963,7 @@ mod tests {
             Command::SetInserter { unit: 1, filters: None, blacklist: None, use_filters: Some(true), size: Some(2) };
         assert_eq!(log_line(&inserter).as_deref(), Some("window: inserter set use=1 st=2"));
         let splitter =
-            Command::SetSplitter { unit: 1, input: Some(Side::Left), output: None, filter: Some(String::new()) };
+            Command::SetSplitter { unit: 1, input: Some(Side::Left), output: None, filter: Some(Filter::bare("")) };
         assert_eq!(log_line(&splitter).as_deref(), Some("window: splitter set i=left f="));
         assert_eq!(log_line(&Command::CloseScreen), None);
     }
@@ -1914,5 +1975,28 @@ mod tests {
         assert_eq!(knob_x(2, 3), 244.0);
         assert_eq!(knob_x(1, 1), 170.0, "one size: the bar's start");
         assert_eq!(size_at_x(knob_x(2, 3), 3), 2, "a knob's own middle is its size");
+    }
+
+    #[test]
+    fn an_item_in_the_hand_sets_its_quality_and_the_other_slots_keep_theirs() {
+        let mut now = inserter(2, true, false, 0, 1);
+        now.filters[0] = "gear".into();
+        now.filter_quality[0] = Some(("rare".into(), "=".into()));
+        let s = inserter_rows(now, widths());
+        let set = set_filter(&s, 3, 2, hand_filter(&ItemId::new("plate", "rare")));
+        let rare = Some(("rare".to_string(), "=".to_string()));
+        let filters =
+            vec![Filter { item: "gear".into(), spec: rare.clone() }, Filter { item: "plate".into(), spec: rare }];
+        assert_eq!(
+            set,
+            Some(Command::SetInserter {
+                unit: 3,
+                filters: Some(filters),
+                blacklist: None,
+                use_filters: None,
+                size: None
+            })
+        );
+        assert_eq!(hand_filter(&ItemId::normal("gear")).to_string(), "[gear,normal,=]", "a normal item is 'normal'");
     }
 }

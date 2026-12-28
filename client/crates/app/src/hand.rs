@@ -89,15 +89,14 @@ pub struct Hand {
 }
 
 impl Hand {
-    /// Quickbar key `key` (1-10) on page `page` (1-10) of `bar` (100 names): the slot's item, or an
-    /// empty hand when the slot is empty, missing or holds the item already in the hand. A new item
-    /// starts unflipped; the direction is kept. The item remembers its slot.
-    pub fn quickbar(&mut self, key: u8, page: u32, bar: &[String]) {
+    /// Quickbar key `key` (1-10) on page `page` (1-10) of `bar` (100 slots): the slot's item, or an
+    /// empty hand when the slot is empty, missing or holds the item already in the hand (the same quality
+    /// too). A new item starts unflipped; the direction is kept. The item remembers its slot.
+    pub fn quickbar(&mut self, key: u8, page: u32, bar: &[Option<ItemId>]) {
         let index = (page.clamp(1, 10) - 1) as usize * 10 + (key.clamp(1, 10) - 1) as usize;
         match bar.get(index) {
-            // The quickbar gives normal items only, so an item of another quality in the hand is taken over.
-            Some(name) if !name.is_empty() && self.item.as_ref() != Some(&ItemId::normal(name)) => {
-                self.item = Some(ItemId::normal(name));
+            Some(Some(item)) if self.item.as_ref() != Some(item) => {
+                self.item = Some(item.clone());
                 self.mirror = false;
                 self.from_slot = Some(index as u32 + 1);
                 self.stack = None;
@@ -756,7 +755,7 @@ mod tests {
 
     #[test]
     fn an_item_remembers_its_quickbar_slot_until_it_is_taken_another_way() {
-        let bar: Vec<String> = (0..100).map(|i| if i == 12 { "belt".to_string() } else { String::new() }).collect();
+        let bar: Vec<Option<ItemId>> = (0..100).map(|i| (i == 12).then(|| ItemId::normal("belt"))).collect();
         let mut hand = Hand::default();
         // Slot 13 is key 3 of page 2.
         hand.quickbar(3, 2, &bar);
@@ -774,8 +773,8 @@ mod tests {
 
     #[test]
     fn quickbar_picks_clears_and_keeps_direction() {
-        let mut bar = vec![String::new(); 100];
-        bar[12] = "belt-item".into();
+        let mut bar = vec![None; 100];
+        bar[12] = Some(ItemId::normal("belt-item"));
         let mut hand = Hand { dir: 8, mirror: true, ..Hand::default() };
 
         hand.quickbar(3, 2, &bar);

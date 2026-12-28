@@ -1570,6 +1570,20 @@ impl App {
         if self.dialog_input(input, pressed, mods) {
             return;
         }
+        // Alt + wheel takes the next quality of the held item, before the windows. The notch is used up even when no
+        // other quality is held. Nothing while spectating, or with an empty hand.
+        if pressed
+            && !self.opts.spectate
+            && let Some(game) = self.game.as_mut()
+            && game.hand.item.is_some()
+        {
+            let up = self.keybinds.pressed(Control::CycleQualityUp, input, mods);
+            let down = self.keybinds.pressed(Control::CycleQualityDown, input, mods);
+            if up || down {
+                game.cycle_quality(up);
+                return;
+            }
+        }
         // The character window takes its keys and the mouse over it, then the quickbar takes the mouse and the wheel
         // over it: nothing else of the world hears them.
         // The chest window comes first: it is shown only with the character window shut.
@@ -1741,7 +1755,7 @@ impl App {
             _ => None,
         };
         // The quickbar slot under the cursor, when it holds something: the pipette key over it is the Q rule there.
-        let over_slot = self.bar_slot().filter(|(_, item, _)| !item.is_empty());
+        let over_slot = self.bar_slot().filter(|(_, item, _)| item.is_some());
         let Some(game) = self.game.as_mut() else { return };
         let before = game.hand.clone();
         for n in 1..=10 {
@@ -1753,8 +1767,8 @@ impl App {
             (kb.pressed(Control::ClearCursor, input, mods), kb.pressed(Control::Pipette, input, mods));
         match over_slot.as_ref() {
             Some((slot, item, count)) if pipette => {
-                let target = quickbar::Target { slot: *slot, item, count: *count };
-                let actions = quickbar::q_over(game.hand.item.as_ref().map(ItemId::name), target);
+                let target = quickbar::Target { slot: *slot, item: item.as_ref(), count: *count };
+                let actions = quickbar::q_over(game.hand.item.as_ref(), target);
                 game.apply_bar(&actions);
             }
             _ if clear || pipette => game.clear_or_pipette(clear, pipette),
@@ -1956,7 +1970,7 @@ impl App {
                     items: &game.world.quickbar,
                     pages: &game.world.quickbar_pages,
                     main: &game.world.main_slots,
-                    hand: game.hand.item.as_ref().map(ItemId::name),
+                    hand: game.hand.item.as_ref(),
                     cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
                 };
                 let show = !self.opts.spectate && dead.is_none() && game.playing;
@@ -2196,8 +2210,8 @@ impl App {
                 changed |= dialog_was || !self.request_quads.is_empty() || !self.dialog_quads.is_empty();
                 // The item in the hand hangs at the mouse while the mouse is over the interface.
                 let held_item = game.hand.item.as_ref().zip(over_ui.then_some([self.cursor.x, self.cursor.y]));
-                let shown = held_item
-                    .map(|(item, at)| (item.name(), inventory::hand_count(&game.hand, &game.world.main_slots), at));
+                let shown =
+                    held_item.map(|(item, at)| (item, inventory::hand_count(&game.hand, &game.world.main_slots), at));
                 changed |= self.hand_item.update(ui, renderer, game.gui_db(), shown, window.scale_factor());
                 let tip_view = tooltip::View {
                     window: renderer.size(),
@@ -2921,13 +2935,9 @@ impl App {
         }
         let quickbar::Hit::Slot { row, col } = self.bar_point()? else { return None };
         let index = quickbar::slot_index(&game.world.quickbar_pages, row, col);
-        let name = game.world.quickbar.get(index).filter(|name| !name.is_empty())?;
+        let item = game.world.quickbar.get(index).and_then(Option::as_ref)?;
         let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows);
-        Some(tooltip::Target {
-            subject: tooltip::Subject::Item(ItemId::normal(name)),
-            anchor: bar.slot(row, col),
-            shift: 0.0,
-        })
+        Some(tooltip::Target { subject: tooltip::Subject::Item(item.clone()), anchor: bar.slot(row, col), shift: 0.0 })
     }
 
     /// Whether the character window is open and can be seen: then it has the mouse everywhere.
@@ -3044,7 +3054,7 @@ impl App {
         let unit = screen.unit;
         let button = quickbar_button(button);
         let held = self.game.as_ref().and_then(|game| game.hand.item.clone());
-        match settings::press(&settings, unit, part, button, with, held.as_ref().map(ItemId::name)) {
+        match settings::press(&settings, unit, part, button, with, held.as_ref()) {
             settings::Action::Nothing => {}
             settings::Action::Pick(slot) => self.open_picker(settings.filter_source(), slot),
             settings::Action::PickOnRelease(slot) => self.target_press = Some((unit, slot)),
@@ -4500,13 +4510,13 @@ impl App {
     }
 
     /// The quickbar slot under the cursor, when the cursor is over a slot of the shown bar: its number (1 to 100),
-    /// its item ("" when empty) and how many of the item the main inventory holds.
-    fn bar_slot(&self) -> Option<(u32, String, u32)> {
+    /// its item (None when empty) and how many of the item the main inventory holds.
+    fn bar_slot(&self) -> Option<(u32, Option<ItemId>, u32)> {
         let GateHit::Bar(quickbar::Hit::Slot { row, col }) = self.gate_hit()? else { return None };
         let game = self.game.as_ref()?;
         let index = quickbar::slot_index(&game.world.quickbar_pages, row, col);
-        let item = game.world.quickbar.get(index).cloned().unwrap_or_default();
-        let count = hand::count(&game.world.main_slots, &ItemId::normal(&item));
+        let item = game.world.quickbar.get(index).cloned().flatten();
+        let count = item.as_ref().map_or(0, |item| hand::count(&game.world.main_slots, item));
         Some((index as u32 + 1, item, count))
     }
 
@@ -4539,16 +4549,15 @@ impl App {
         if let Some((slot, item, count)) = self.bar_slot()
             && let Some(game) = self.game.as_mut()
         {
-            let target = quickbar::Target { slot, item: &item, count };
+            let target = quickbar::Target { slot, item: item.as_ref(), count };
             // The item the hand's source slot holds now (the game window may have changed it since).
-            let from_now =
-                game.hand.from_slot.and_then(|s| game.world.quickbar.get(s as usize - 1).cloned()).unwrap_or_default();
+            let from_now = game.hand.from_slot.and_then(|s| game.world.quickbar.get(s as usize - 1).cloned().flatten());
             let actions = quickbar::click(
                 button,
                 modified,
-                game.hand.item.as_ref().map(ItemId::name),
+                game.hand.item.as_ref(),
                 game.hand.from_slot,
-                &from_now,
+                from_now.as_ref(),
                 target,
             );
             let before = game.hand.clone();

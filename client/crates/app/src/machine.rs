@@ -1189,6 +1189,7 @@ mod tests {
         let now = InserterSettings {
             hand: None,
             filters: vec![String::new(); 5],
+            filter_quality: vec![None; 5],
             use_filters: false,
             blacklist: false,
             size: 0,
@@ -1211,6 +1212,7 @@ mod tests {
         let now = InserterSettings {
             hand: Some(("iron-plate".into(), 2)),
             filters: vec![String::new(); 5],
+            filter_quality: vec![None; 5],
             use_filters: true,
             blacklist: true,
             size: 2,
@@ -1229,8 +1231,15 @@ mod tests {
     #[test]
     fn an_inserter_without_filter_slots_has_no_filter_row_and_its_size_row_under_the_hand() {
         use unleashed_protocol::InserterSettings;
-        let now =
-            InserterSettings { hand: None, filters: Vec::new(), use_filters: false, blacklist: false, size: 0, max: 1 };
+        let now = InserterSettings {
+            hand: None,
+            filters: Vec::new(),
+            filter_quality: Vec::new(),
+            use_filters: false,
+            blacklist: false,
+            size: 0,
+            max: 1,
+        };
         let gui = GuiState { inserter: Some(now), ..Default::default() };
         let m = Machine::new(&gui, Kind::Inserter, 0.0, None, &[], None, &Widths::default());
         assert_eq!(m.dividers, [244.0]);
@@ -1242,7 +1251,8 @@ mod tests {
     #[test]
     fn a_splitter_has_its_two_rows_with_a_divider_and_is_alone() {
         use unleashed_protocol::{Side, SplitterSettings};
-        let now = SplitterSettings { input: Side::Left, output: Side::None, filter: String::new() };
+        let now =
+            SplitterSettings { input: Side::Left, output: Side::None, filter: String::new(), filter_quality: None };
         let gui = GuiState { splitter: Some(now), ..Default::default() };
         let widths = Widths { input: 74.0, output: 85.0, left: 24.0, ..Default::default() };
         let m = Machine::new(&gui, Kind::Splitter, 0.0, None, &[], None, &widths);

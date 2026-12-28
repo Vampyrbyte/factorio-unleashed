@@ -89,6 +89,18 @@ pub struct BarStyle {
     pub filled_font_colour: [f32; 4],
 }
 
+/// A quality: its icon (one tile, as an item's), its colour (the title of a box), its level and order (the next
+/// quality up or down is by these) and whether its icon is drawn over an item's (`draw_sprite_by_default`; the
+/// normal quality has none).
+#[derive(Debug, Clone)]
+pub struct Quality {
+    pub icon: Vec<Layer>,
+    pub colour: [f32; 4],
+    pub level: u32,
+    pub order: String,
+    pub draws_mark: bool,
+}
+
 /// A technology: its icon (one tile, as an item's) and the names of the packs its research takes (`unit`'s
 /// ingredients; empty without a unit).
 #[derive(Debug, Clone, Default)]
@@ -232,6 +244,8 @@ pub struct GuiDb {
     pub bars: HashMap<String, BarStyle>,
     /// Each technology's icon and packs, by name.
     pub technologies: HashMap<String, Technology>,
+    /// Each quality prototype's look, by quality name (see [`Quality`]).
+    pub qualities: HashMap<String, Quality>,
     /// Each fluid's icon, drawn as an item's icon is (one tile at scale 1), by fluid name.
     pub fluid_icons: HashMap<String, Vec<Layer>>,
     /// Each fluid's `base_color` (RGB, 0-1), by fluid name: a storage tank's or pipe's bar is drawn in it.
@@ -1152,6 +1166,9 @@ impl GuiDb {
             let icon = icon_layers(proto).unwrap_or_default();
             db.technologies.insert(name.clone(), Technology { icon, packs: technology_packs(proto) });
         }
+        for (name, proto) in dump.get("quality").and_then(Value::as_object).into_iter().flatten() {
+            db.qualities.insert(name.clone(), quality_of(proto));
+        }
         for (name, proto) in dump.get("reactor").and_then(Value::as_object).into_iter().flatten() {
             if let Some(range) = proto.get("heat_buffer").and_then(heat_range) {
                 db.heat.insert(name.clone(), range);
@@ -1215,6 +1232,18 @@ pub fn font_files(install: &Install, language: &str, from: &str) -> Result<Vec<P
 /// from `en`'s text. Most languages' files have no `font` part at all, so `en`'s is the usual one.
 pub fn font_list(language_info: Option<&str>, en_info: &str, from: &str) -> Result<Vec<String>> {
     language_info.and_then(|text| fonts_from_info(text, from).ok()).map_or_else(|| fonts_from_info(en_info, from), Ok)
+}
+
+/// A quality prototype's look (see [`Quality`]). The colour is the dump's `color`; a missing level is 0 and a missing
+/// `draw_sprite_by_default` is true.
+fn quality_of(proto: &Value) -> Quality {
+    Quality {
+        icon: icon_layers(proto).unwrap_or_default(),
+        colour: crate::graphics::colour(proto.get("color")),
+        level: proto.get("level").and_then(Value::as_u64).unwrap_or(0) as u32,
+        order: proto.get("order").and_then(Value::as_str).unwrap_or_default().to_string(),
+        draws_mark: proto.get("draw_sprite_by_default").and_then(Value::as_bool).unwrap_or(true),
+    }
 }
 
 #[cfg(test)]
@@ -1816,6 +1845,27 @@ mod tests {
         assert!(bonus.background.base.is_some());
         assert_eq!(db.bars["plain_bar"].colour, [0.0, 1.0, 0.0, 1.0], "no colour of its own: progressbar's");
         assert_eq!(bonus.filled_font_colour, [0.0, 0.0, 0.0, 1.0], "no filled font colour is black");
+    }
+
+    #[test]
+    fn a_quality_has_its_icon_colour_level_and_mark_rule() {
+        let dump = json!({
+            "quality": {
+                "normal": {"icon": "n.png", "icon_size": 64, "color": {"r": 178.5, "g": 178.5, "b": 178.5},
+                    "level": 0, "order": "a", "draw_sprite_by_default": false},
+                "rare": {"icon": "r.png", "icon_size": 64, "color": [25, 104, 178], "level": 2, "order": "c"}
+            }
+        });
+        let db = GuiDb::from_dump(&dump);
+        let normal = &db.qualities["normal"];
+        assert!(!normal.draws_mark, "the normal quality draws no mark");
+        assert_eq!((normal.level, normal.order.as_str()), (0, "a"));
+        assert_eq!(normal.icon.len(), 1);
+        let rare = &db.qualities["rare"];
+        assert!(rare.draws_mark, "the default is to draw the mark");
+        assert_eq!(rare.level, 2);
+        assert!((rare.colour[2] - 178.0 / 255.0).abs() < 1e-4, "0-255 colours are scaled");
+        assert_eq!(rare.colour[3], 1.0);
     }
 
     #[test]

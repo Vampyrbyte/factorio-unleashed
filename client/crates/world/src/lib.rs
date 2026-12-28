@@ -316,8 +316,9 @@ pub struct World {
     pub health: HashMap<u64, f32>,
     /// Entities seen in the `hp` round being collected, across its parts.
     health_round: Vec<(u64, f32)>,
-    /// The quickbar's 100 slots (`qb`), "" for empty; empty until the bridge sends it.
-    pub quickbar: Vec<String>,
+    /// The quickbar's 100 slots (`qb`): each item with its quality, None for an empty slot; empty until the bridge sends
+    /// it.
+    pub quickbar: Vec<Option<ItemId>>,
     /// The quickbar's active page, 1-10 (1 until the bridge says): the top row's.
     pub quickbar_page: u32,
     /// Each quickbar row's page, the top row first (`[quickbar_page]` until the bridge says more).
@@ -1576,7 +1577,7 @@ mod tests {
         let qb = unleashed_protocol::parse_line(r#"{"t":"qb","p":2,"l":["iron-chest","",""]}"#).unwrap();
         w.apply(qb.tick, &qb.msg);
         assert_eq!((w.quickbar_page, w.quickbar.len()), (2, 3));
-        assert_eq!(w.quickbar[0], "iron-chest");
+        assert_eq!(w.quickbar[0], Some(ItemId::normal("iron-chest")));
         let slots = unleashed_protocol::parse_line(r#"{"t":"slots","l":{"main":[["iron-plate",50],0]}}"#).unwrap();
         w.apply(slots.tick, &slots.msg);
         assert_eq!(w.main_slots, vec![Some((ItemId::normal("iron-plate"), 50)), None]);

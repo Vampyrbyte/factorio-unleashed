@@ -57,6 +57,40 @@ pub struct Target {
     pub y: i64,
 }
 
+/// A filter to set (`set_inserter`'s `f` entries, `set_splitter`'s `f`). `spec` None is a bare name: the bridge keeps a
+/// slot's filter as it is when it has the item already, else gives the item in normal quality with "=". `spec`
+/// `(quality, comparator)` sets both; `("", "")` is any quality. An empty item clears the filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filter {
+    pub item: String,
+    pub spec: Option<(String, String)>,
+}
+
+impl Filter {
+    /// A bare name: the item, with no quality or comparator given (`""` clears).
+    pub fn bare(item: &str) -> Self {
+        Self { item: item.to_string(), spec: None }
+    }
+
+    /// The wire form: the bare name, or `[item, quality, comparator]`.
+    fn wire(&self) -> Value {
+        match &self.spec {
+            None => json!(self.item),
+            Some((quality, comparator)) => json!([self.item, quality, comparator]),
+        }
+    }
+}
+
+impl std::fmt::Display for Filter {
+    /// The item's name, or `[item,quality,comparator]` for a filter with a quality or comparator.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.spec {
+            None => write!(f, "{}", self.item),
+            Some((quality, comparator)) => write!(f, "[{},{quality},{comparator}]", self.item),
+        }
+    }
+}
+
 /// The hand's stack a fast transfer puts in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldStack {
@@ -238,9 +272,11 @@ pub enum Command {
     /// Ask for the dead character's respawn (`respawn`): the bridge starts the game's own respawn.
     Respawn,
     /// Put `item` in the quickbar's slot `slot` (1 to 100, page-major; "" clears it) (`qb_set`).
+    /// `quality` is the item's quality when it isn't normal (`q`); None for normal.
     QuickbarSet {
         slot: u32,
         item: String,
+        quality: Option<String>,
     },
     /// Turn quickbar row `row` (1 to 4, the top first) to page `page` (1 to 10) (`qb_page`).
     QuickbarPage {
@@ -277,9 +313,11 @@ pub enum Command {
         n: u32,
     },
     /// Set the main inventory slot `slot`'s filter (1-based) to `item`; "" clears it (`inv_filter`).
+    /// `quality` is the stack's quality when it isn't normal (`q`), so that the filter takes that quality only.
     InventoryFilter {
         slot: u32,
         item: String,
+        quality: Option<String>,
     },
     /// Craft `n` of `recipe` by hand (`craft`): as many as can be made when `n` is more (the bridge caps it).
     Craft {
@@ -301,7 +339,7 @@ pub enum Command {
     /// size override (0 for none).
     SetInserter {
         unit: u64,
-        filters: Option<Vec<String>>,
+        filters: Option<Vec<Filter>>,
         blacklist: Option<bool>,
         use_filters: Option<bool>,
         size: Option<u32>,
@@ -312,7 +350,7 @@ pub enum Command {
         unit: u64,
         input: Option<Side>,
         output: Option<Side>,
-        filter: Option<String>,
+        filter: Option<Filter>,
     },
     /// Change the open turret's priority targets (`set_targets`): `list` is the whole new list of entity names, and
     /// `ignore` whether the unlisted targets are ignored. Only the fields given are changed.
@@ -1014,7 +1052,11 @@ fn command_json(c: &Command) -> Vec<Value> {
         }
         Command::Gun { slot } => json!({"t": "gun", "i": slot}),
         Command::Respawn => json!({"t": "respawn"}),
-        Command::QuickbarSet { slot, item } => json!({"t": "qb_set", "i": slot, "item": item}),
+        Command::QuickbarSet { slot, item, quality } => {
+            let mut m = json!({"t": "qb_set", "i": slot, "item": item});
+            with_quality(&mut m, quality.as_deref());
+            m
+        }
         Command::QuickbarPage { row, page } => json!({"t": "qb_page", "r": row, "p": page}),
         Command::Move { from, fi, to, ti, n, unit } => {
             let mut m = json!({"t": "move", "from": from.name(), "fi": fi, "to": to.name(), "ti": ti});
@@ -1040,7 +1082,11 @@ fn command_json(c: &Command) -> Vec<Value> {
         }
         Command::CloseScreen => json!({"t": "close"}),
         Command::SetBar { unit, n } => json!({"t": "set_bar", "u": unit, "n": n}),
-        Command::InventoryFilter { slot, item } => json!({"t": "inv_filter", "i": slot, "item": item}),
+        Command::InventoryFilter { slot, item, quality } => {
+            let mut m = json!({"t": "inv_filter", "i": slot, "item": item});
+            with_quality(&mut m, quality.as_deref());
+            m
+        }
         Command::Craft { recipe, n } => json!({"t": "craft", "recipe": recipe, "n": n}),
         Command::CancelCraft { i, n } => json!({"t": "cancel_craft", "i": i, "n": n}),
         Command::SetRecipe { unit, recipe } => {
@@ -1049,7 +1095,7 @@ fn command_json(c: &Command) -> Vec<Value> {
         Command::SetInserter { unit, filters, blacklist, use_filters, size } => {
             let mut m = json!({"t": "set_inserter", "u": unit});
             if let Some(filters) = filters {
-                m["f"] = json!(filters);
+                m["f"] = json!(filters.iter().map(Filter::wire).collect::<Vec<_>>());
             }
             if let Some(blacklist) = blacklist {
                 m["m"] = json!(if *blacklist { "blacklist" } else { "whitelist" });
@@ -1071,7 +1117,7 @@ fn command_json(c: &Command) -> Vec<Value> {
                 m["o"] = json!(output.name());
             }
             if let Some(filter) = filter {
-                m["f"] = json!(filter);
+                m["f"] = filter.wire();
             }
             m
         }
@@ -1586,9 +1632,11 @@ mod tests {
 
     #[test]
     fn the_quickbar_commands_say_their_slot_item_row_and_page() {
-        let set = Command::QuickbarSet { slot: 13, item: "iron-chest".into() };
+        let set = Command::QuickbarSet { slot: 13, item: "iron-chest".into(), quality: None };
         assert_eq!(command_json(&set), [json!({"t": "qb_set", "i": 13, "item": "iron-chest"})]);
-        let clear = Command::QuickbarSet { slot: 1, item: String::new() };
+        let rare = Command::QuickbarSet { slot: 13, item: "iron-chest".into(), quality: Some("rare".into()) };
+        assert_eq!(command_json(&rare)[0]["q"], "rare");
+        let clear = Command::QuickbarSet { slot: 1, item: String::new(), quality: None };
         assert_eq!(command_json(&clear), [json!({"t": "qb_set", "i": 1, "item": ""})]);
         assert_eq!(command_json(&Command::QuickbarPage { row: 2, page: 7 }), [json!({"t": "qb_page", "r": 2, "p": 7})]);
     }
@@ -1642,7 +1690,7 @@ mod tests {
         assert_eq!(command_json(&one), [json!({"t": "set_inserter", "u": 4, "st": 2})]);
         let all = Command::SetInserter {
             unit: 4,
-            filters: Some(vec!["iron-plate".into(), String::new()]),
+            filters: Some(vec![Filter::bare("iron-plate"), Filter::bare("")]),
             blacklist: Some(true),
             use_filters: Some(true),
             size: Some(0),
@@ -1650,6 +1698,23 @@ mod tests {
         assert_eq!(
             command_json(&all),
             [json!({"t": "set_inserter", "u": 4, "f": ["iron-plate", ""], "m": "blacklist", "use": 1, "st": 0})]
+        );
+        let triples = Command::SetInserter {
+            unit: 4,
+            filters: Some(vec![
+                Filter { item: "plate".into(), spec: Some(("rare".into(), "=".into())) },
+                Filter { item: "plate".into(), spec: Some((String::new(), String::new())) },
+                Filter { item: "gear".into(), spec: Some(("normal".into(), ">".into())) },
+            ]),
+            blacklist: None,
+            use_filters: None,
+            size: None,
+        };
+        assert_eq!(
+            command_json(&triples),
+            [
+                json!({"t": "set_inserter", "u": 4, "f": [["plate", "rare", "="], ["plate", "", ""], ["gear", "normal", ">"]]})
+            ]
         );
         let off = Command::SetInserter {
             unit: 4,
@@ -1669,9 +1734,16 @@ mod tests {
             unit: 5,
             input: Some(Side::Right),
             output: Some(Side::Left),
-            filter: Some(String::new()),
+            filter: Some(Filter::bare("")),
         };
         assert_eq!(command_json(&all), [json!({"t": "set_splitter", "u": 5, "i": "right", "o": "left", "f": ""})]);
+        let spec = Command::SetSplitter {
+            unit: 5,
+            input: None,
+            output: None,
+            filter: Some(Filter { item: "plate".into(), spec: Some(("uncommon".into(), "≥".into())) }),
+        };
+        assert_eq!(command_json(&spec), [json!({"t": "set_splitter", "u": 5, "f": ["plate", "uncommon", "≥"]})]);
     }
 
     #[test]
@@ -1803,9 +1875,11 @@ mod tests {
 
     #[test]
     fn the_inventory_filters_say_their_slot_and_item() {
-        let set = Command::InventoryFilter { slot: 5, item: "iron-plate".into() };
+        let set = Command::InventoryFilter { slot: 5, item: "iron-plate".into(), quality: None };
         assert_eq!(command_json(&set), [json!({"t": "inv_filter", "i": 5, "item": "iron-plate"})]);
-        let clear = Command::InventoryFilter { slot: 5, item: String::new() };
+        let rare = Command::InventoryFilter { slot: 5, item: "iron-plate".into(), quality: Some("rare".into()) };
+        assert_eq!(command_json(&rare)[0]["q"], "rare");
+        let clear = Command::InventoryFilter { slot: 5, item: String::new(), quality: None };
         assert_eq!(command_json(&clear), [json!({"t": "inv_filter", "i": 5, "item": ""})]);
     }
 

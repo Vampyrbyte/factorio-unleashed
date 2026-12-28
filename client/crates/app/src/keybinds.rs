@@ -33,6 +33,10 @@ pub enum Control {
     Pipette,
     FlipHorizontal,
     FlipVertical,
+    /// Take the next higher quality of the held item, by level then order (Alt + wheel up by default).
+    CycleQualityUp,
+    /// Take the next lower quality of the held item (Alt + wheel down by default).
+    CycleQualityDown,
     /// Put the held stack into the entity (Ctrl + left click by default).
     FastTransfer,
     /// The same with half the stack (Ctrl + right click by default).
@@ -89,7 +93,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 45] = [
+    pub const ALL: [Control; 47] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -108,6 +112,8 @@ impl Control {
         Control::Pipette,
         Control::FlipHorizontal,
         Control::FlipVertical,
+        Control::CycleQualityUp,
+        Control::CycleQualityDown,
         Control::FastTransfer,
         Control::FastSplit,
         Control::DropCursor,
@@ -158,6 +164,8 @@ impl Control {
             Control::Pipette => "pipette",
             Control::FlipHorizontal => "flip-horizontal",
             Control::FlipVertical => "flip-vertical",
+            Control::CycleQualityUp => "cycle-quality-up",
+            Control::CycleQualityDown => "cycle-quality-down",
             Control::FastTransfer => "fast-entity-transfer",
             Control::FastSplit => "fast-entity-split",
             Control::DropCursor => "drop-cursor",
@@ -384,7 +392,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 45] = [
+const DEFAULTS: [(&str, &str, &str); 47] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -403,6 +411,8 @@ const DEFAULTS: [(&str, &str, &str); 45] = [
     ("pipette", "Q", ""),
     ("flip-horizontal", "H", ""),
     ("flip-vertical", "V", ""),
+    ("cycle-quality-up", "ALT + mouse-wheel-up", ""),
+    ("cycle-quality-down", "ALT + mouse-wheel-down", ""),
     ("fast-entity-transfer", "CONTROL + mouse-button-1", ""),
     ("fast-entity-split", "CONTROL + mouse-button-2", ""),
     ("drop-cursor", "Z", ""),

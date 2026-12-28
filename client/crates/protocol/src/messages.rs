@@ -495,6 +495,9 @@ pub struct InserterSettings {
     pub hand: Option<(String, u32)>,
     /// The filter items, one for each filter slot (`""` for none).
     pub filters: Vec<String>,
+    /// Each filter's quality and comparator (`fq`), one for each filter slot; None for normal with "=", and for no
+    /// filter. `("", "")` is any quality.
+    pub filter_quality: Vec<Option<(String, String)>>,
     pub use_filters: bool,
     pub blacklist: bool,
     /// The hand size override (`st`): 0 when it is off.
@@ -509,6 +512,17 @@ pub struct SplitterSettings {
     pub input: Side,
     pub output: Side,
     pub filter: String,
+    /// The filter's quality and comparator (`fq`): None for normal with "=", and for no filter.
+    pub filter_quality: Option<(String, String)>,
+}
+
+/// A filter's quality and comparator as the wire has them (`[quality, comparator]`, as `fq` gives per slot). None for
+/// the normal quality with "=", for a 0 (no filter) and for anything malformed.
+fn filter_spec(v: &Value) -> Option<(String, String)> {
+    let a = v.as_array()?;
+    let quality = a.first()?.as_str()?.to_string();
+    let comparator = a.get(1)?.as_str()?.to_string();
+    (quality != "normal" || comparator != "=").then_some((quality, comparator))
 }
 
 /// A turret's priority targets (`tgt`): the entity names it shoots first, in order, and whether it shoots only at
@@ -940,10 +954,11 @@ pub enum ServerMsg {
     /// `qb`: the quickbar: the active page (1-10) and its 100 slots' item names ("" empty). `pages` is each
     /// row's page (1-10, the top row first, four rows); a row the bridge doesn't give is the page after the one
     /// above, from `p` for the top row.
+    /// `qb`: the page, each row's page, and each slot's item (None for an empty slot), with the quality from `lq`.
     Quickbar {
         page: u32,
         pages: Vec<u32>,
-        items: Vec<String>,
+        items: Vec<Option<ItemId>>,
     },
     /// `slots`: the main inventory's slots in order (None empty), when the message has `main`; the trash slots
     /// the same when it has `trash`; and the main inventory's slot filters (`fl`: slot, item and quality), empty when
@@ -1096,11 +1111,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                 let pages = (0..4u32)
                     .map(|row| listed.get(row as usize).copied().unwrap_or((page.clamp(1, 10) - 1 + row) % 10 + 1))
                     .collect();
-                ServerMsg::Quickbar {
-                    page,
-                    pages,
-                    items: array(&v, "l").iter().map(|item| item.as_str().unwrap_or_default().to_string()).collect(),
-                }
+                ServerMsg::Quickbar { page, pages, items: quickbar_items(&v) }
             }
             "slots" => ServerMsg::Slots {
                 main: main_slots(&v, "main"),
@@ -1269,6 +1280,28 @@ fn item_id(row: &[Value]) -> Option<ItemId> {
     let name = row.first()?.as_str()?;
     let quality = row.get(2).and_then(Value::as_str).unwrap_or("");
     Some(ItemId::new(name, quality))
+}
+
+/// The quickbar's slots (`qb`): each name in `l` with its quality from `lq` (`[slot, quality]`, slot 1-based; normal
+/// when it is not listed). An empty name is an empty slot (None).
+fn quickbar_items(v: &Value) -> Vec<Option<ItemId>> {
+    let qualities: Vec<(usize, String)> = array(v, "lq")
+        .iter()
+        .filter_map(|e| {
+            let a = e.as_array()?;
+            let slot = usize::try_from(a.first()?.as_u64()?).ok()?;
+            Some((slot, a.get(1)?.as_str()?.to_string()))
+        })
+        .collect();
+    array(v, "l")
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let name = name.as_str().unwrap_or_default();
+            let quality = qualities.iter().find(|(slot, _)| *slot == i + 1).map_or("", |(_, q)| q.as_str());
+            (!name.is_empty()).then(|| ItemId::new(name, quality))
+        })
+        .collect()
 }
 
 /// `slots`' filters `fl`: each `[slot, item, quality]` (slot 1-based; the quality left out for normal) as
@@ -1623,6 +1656,8 @@ fn inserter_settings(v: &Value) -> Option<InserterSettings> {
     let n = v.get("n").and_then(Value::as_u64).unwrap_or(0) as usize;
     let listed = list(v, "f").unwrap_or(&[]);
     let filters = (0..n).map(|i| listed.get(i).and_then(Value::as_str).unwrap_or_default().to_string()).collect();
+    let listed_quality = list(v, "fq").unwrap_or(&[]);
+    let filter_quality = (0..n).map(|i| listed_quality.get(i).and_then(filter_spec)).collect();
     let hand = v.get("h").and_then(Value::as_array).and_then(|h| match h.as_slice() {
         [item, count] => Some((item.as_str()?.to_string(), u32::try_from(count.as_u64()?).ok()?)),
         _ => None,
@@ -1631,6 +1666,7 @@ fn inserter_settings(v: &Value) -> Option<InserterSettings> {
     Some(InserterSettings {
         hand,
         filters,
+        filter_quality,
         use_filters: v.get("use").and_then(Value::as_u64).is_some_and(|u| u != 0),
         blacklist: v.get("m").and_then(Value::as_str) == Some("blacklist"),
         size: v.get("st").and_then(Value::as_u64).unwrap_or(0) as u32,
@@ -1645,6 +1681,7 @@ fn splitter_settings(v: &Value) -> Option<SplitterSettings> {
         input: side("i"),
         output: side("o"),
         filter: v.get("f").and_then(Value::as_str).unwrap_or_default().to_string(),
+        filter_quality: v.get("fq").and_then(filter_spec),
     })
 }
 
@@ -2296,9 +2333,35 @@ mod tests {
         let ServerMsg::Quickbar { page, pages, items } = env.msg else { panic!("not qb") };
         assert_eq!(page, 2);
         assert_eq!(pages, [2, 3, 4, 5], "no pg: each row is the page after the one above");
-        assert_eq!(items, ["iron-chest", "", ""]);
+        assert_eq!(items, [Some(ItemId::normal("iron-chest")), None, None]);
         let env = parse_line(r#"{"t":"qb","l":[]}"#).unwrap();
         assert!(matches!(env.msg, ServerMsg::Quickbar { page: 1, .. }));
+    }
+
+    #[test]
+    fn qb_gives_each_slot_its_quality_from_lq() {
+        let env = parse_line(r#"{"t":"qb","l":["inserter","belt",""],"lq":[[2,"rare"],[3,"normal"]]}"#).unwrap();
+        let ServerMsg::Quickbar { items, .. } = env.msg else { panic!("not qb") };
+        assert_eq!(items, [Some(ItemId::normal("inserter")), Some(ItemId::new("belt", "rare")), None]);
+    }
+
+    #[test]
+    fn inserter_and_splitter_read_their_filter_qualities() {
+        let line = r#"{"t":"gui","u":4,"kind":"inserter","ins":{"n":3,"f":["plate","gear",""],
+            "fq":[[ "rare","="],0,["","" ]]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        let settings = gui.inserter.unwrap();
+        assert_eq!(
+            settings.filter_quality,
+            [Some(("rare".to_string(), "=".to_string())), None, Some((String::new(), String::new()))],
+            "a 0 is no filter; normal with = is none too"
+        );
+        let line = r#"{"t":"gui","u":4,"kind":"inserter","ins":{"n":2,"f":["plate"],"fq":[["normal",">"]]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.inserter.unwrap().filter_quality, [Some(("normal".to_string(), ">".to_string())), None]);
+        let line = r#"{"t":"gui","u":6,"kind":"splitter","spl":{"i":"left","f":"plate","fq":["uncommon","≠"]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.splitter.unwrap().filter_quality, Some(("uncommon".to_string(), "≠".to_string())));
     }
 
     #[test]
@@ -2472,6 +2535,7 @@ mod tests {
         let want = InserterSettings {
             hand: Some(("iron-plate".into(), 2)),
             filters: vec!["iron-plate".into(), String::new(), String::new(), String::new(), String::new()],
+            filter_quality: vec![None; 5],
             use_filters: true,
             blacklist: true,
             size: 2,
@@ -2492,7 +2556,12 @@ mod tests {
     fn gui_reads_a_splitter_s_sides_and_filter_and_a_chest_has_neither() {
         let line = r#"{"t":"gui","u":6,"kind":"splitter","spl":{"i":"left","o":"none","f":"iron-plate"}}"#;
         let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
-        let want = SplitterSettings { input: Side::Left, output: Side::None, filter: "iron-plate".into() };
+        let want = SplitterSettings {
+            input: Side::Left,
+            output: Side::None,
+            filter: "iron-plate".into(),
+            filter_quality: None,
+        };
         assert_eq!(gui.splitter, Some(want));
         assert_eq!(gui.inserter, None);
         let odd = r#"{"t":"gui","u":6,"kind":"splitter","spl":{"i":"up","f":""}}"#;

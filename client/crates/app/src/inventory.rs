@@ -609,13 +609,13 @@ pub fn slot_cell<'a>(
     match (cell.item, cell.filter) {
         (Some((name, _)), _) => {
             if let Some(layers) = gui.icons.get(name.name()) {
-                ui.item_in_slot(renderer, out, gui, layers, cell.rect, s, cell.held.count);
+                ui.item_in_slot(renderer, out, gui, layers, cell.rect, s, cell.held.count, name.quality());
             }
         }
         // A filter on an empty slot shows its item faint, as the quickbar does for items you have none of.
         (None, Some(name)) => {
             if let Some(layers) = gui.icons.get(name.name()) {
-                ui.item_in_slot(renderer, out, gui, layers, cell.rect, s, 0);
+                ui.item_in_slot(renderer, out, gui, layers, cell.rect, s, 0, name.quality());
             }
         }
         (None, None) if cell.role == Role::Trash => {
@@ -878,7 +878,7 @@ pub fn draw_crafting<'a>(
             }
             if let Some(layers) = icons.get(&recipe.name) {
                 match count(&recipe.name) {
-                    Some(can) => ui.item_in_slot(renderer, out, gui, layers, rect, s, can),
+                    Some(can) => ui.item_in_slot(renderer, out, gui, layers, rect, s, can, None),
                     None => ui.icon_in_slot(out, layers, rect, s),
                 }
             }
@@ -1093,12 +1093,12 @@ fn middle(f: &Facts) -> Option<Click> {
     if f.role != Role::Main {
         return None;
     }
-    let item = match (f.filter, f.here) {
-        (Some(_), _) => String::new(),
-        (None, Some((item, _))) => item.name().to_string(),
+    let (item, quality) = match (f.filter, f.here) {
+        (Some(_), _) => (String::new(), None),
+        (None, Some((item, _))) => (item.name().to_string(), item.quality().map(str::to_string)),
         (None, None) => return None,
     };
-    sends(Command::InventoryFilter { slot: f.slot, item }, HandAfter::Same)
+    sends(Command::InventoryFilter { slot: f.slot, item, quality }, HandAfter::Same)
 }
 
 /// A Shift or Ctrl click: the stack goes to the other inventory (`xfer`), and the hand stays. Nothing on an empty slot,
@@ -1771,13 +1771,13 @@ mod tests {
         // Slot 1 is filled and unfiltered: its item. Slot 3 has a filter (stone) and is empty: cleared.
         assert_eq!(
             main_click(Button::Middle, &hand_from("iron-plate", 2, 5), 1, &main),
-            Some(("InventoryFilter { slot: 1, item: \"stone\" }".into(), HandAfter::Same)),
+            Some(("InventoryFilter { slot: 1, item: \"stone\", quality: None }".into(), HandAfter::Same)),
             "the slot's item, not the hand's"
         );
         assert_eq!(main_click(Button::Middle, &Hand::default(), 2, &main), None, "an empty slot: nothing");
         assert_eq!(
             main_click(Button::Middle, &Hand::default(), 3, &main),
-            Some(("InventoryFilter { slot: 3, item: \"\" }".into(), HandAfter::Same))
+            Some(("InventoryFilter { slot: 3, item: \"\", quality: None }".into(), HandAfter::Same))
         );
         let trash = [item("stone", 3)];
         assert_eq!(run(Button::Middle, Modifiers::None, &Hand::default(), (Role::Trash, 1), &[], &trash), None);
@@ -1843,7 +1843,7 @@ mod tests {
         assert_eq!(main_click(Button::Left, &ghost, 2, &main), None, "an empty slot: nothing");
         assert_eq!(
             main_click(Button::Middle, &ghost, 1, &main),
-            Some(("InventoryFilter { slot: 1, item: \"stone\" }".into(), HandAfter::Same))
+            Some(("InventoryFilter { slot: 1, item: \"stone\", quality: None }".into(), HandAfter::Same))
         );
     }
 
