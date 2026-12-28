@@ -396,6 +396,18 @@ def client_hand(lines):
     return hand
 
 
+def setup_verdict(case, reply, outcome):
+    """What a case comes to when its `setup_done` reply says it can't go on, else None. What it needs goes first: in a
+    game without the quality mod the setup of a quality case is always missing something."""
+    need = missing_need(case, reply)
+    if need:
+        return skipped(need)
+    # A scene that isn't as the case says proves nothing.
+    if reply.get("missing"):
+        return outcome([f"error: setup missing: {', '.join(map(str, reply['missing']))}"])
+    return None
+
+
 def missing_need(case, reply):
     """The `needs` of a case that the reply says aren't there, or None. `needs` is "quality" for a case that needs the
     quality mod: the setup and state replies carry "quality": 1 when it is active."""
@@ -429,12 +441,9 @@ def run_case(args, case, folder):
         reply = capture.request(args, setup_request(setup, x, y), ("setup_done", "shot_error"))
         if reply["t"] == "shot_error":
             return outcome([f"error: setup failed: {reply.get('error')}"])
-        # A scene that isn't as the case says proves nothing.
-        if reply.get("missing"):
-            return outcome([f"error: setup missing: {', '.join(map(str, reply['missing']))}"])
-        need = missing_need(case, reply)
-        if need:
-            return skipped(need)
+        verdict = setup_verdict(case, reply, outcome)
+        if verdict:
+            return verdict
     time.sleep(0.5)  # the bridge sends the new entities
 
     before = capture.request(args, state_request(case, x, y, r), ("state", "shot_error"))
@@ -836,6 +845,10 @@ def self_test():
     assert missing_need(needy, reply()) == "quality"
     assert missing_need(needy, dict(reply(), quality=1)) is None
     assert missing_need({"expect": {}}, reply()) is None, "a case without needs is never skipped"
+    short = {"missing": ["iron-plate (uncommon)"]}
+    assert setup_verdict(needy, short, list)["status"] == "skipped", "a missing need comes before a missing item"
+    assert setup_verdict(needy, dict(short, quality=1), list) == ["error: setup missing: iron-plate (uncommon)"]
+    assert setup_verdict(needy, {"quality": 1}, list) is None
     assert skipped("quality") == {"pass": True, "status": "skipped", "reasons": [], "needs": "quality"}
     print("self-test passed")
 

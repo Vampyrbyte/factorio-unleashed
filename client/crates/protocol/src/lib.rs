@@ -170,7 +170,7 @@ pub enum Command {
     /// makes them one undo. 0 sends none.
     Build {
         item: String,
-        /// The item's quality when it isn't normal (`q`); None for normal. Ghosts too.
+        /// The item's quality (`q`), None for normal; always sent. Ghosts too.
         quality: Option<String>,
         x: i64,
         y: i64,
@@ -194,9 +194,10 @@ pub enum Command {
     },
     /// Drop one `item` of the hand's stack on the spot `x`, `y` (1/256 tile, as the build's). The bridge
     /// puts it into the entity there if it takes it, else on a belt or on the ground. `slot`: the main
-    /// inventory slot (1-based) the hand holds it from (`hs`).
+    /// inventory slot (1-based) the hand holds it from (`hs`). `quality`: the item's (`q`), None for normal; always sent.
     Drop {
         item: String,
+        quality: Option<String>,
         x: i64,
         y: i64,
         slot: Option<u32>,
@@ -411,7 +412,7 @@ pub enum Command {
     },
     /// Put equipment from the vehicle's inventory into its grid (`eq_put`): from slot `slot` (0: none known, the
     /// bridge finds `item`), at `at` (the first place it fits when none), `how` much. `quality` is the item's quality
-    /// when it isn't normal (`q`); the bridge takes that quality only.
+    /// (`q`), None for normal; always sent, and the bridge takes that quality only.
     EquipPut {
         unit: u64,
         slot: u32,
@@ -909,6 +910,12 @@ fn with_quality(m: &mut Value, quality: Option<&str>) {
     }
 }
 
+/// Names the quality `q` of what the command uses, "normal" too: without it the bridge goes by the main slot the
+/// command names, which may hold another stack by the time it arrives.
+fn name_quality(m: &mut Value, quality: Option<&str>) {
+    m["q"] = json!(quality.unwrap_or("normal"));
+}
+
 fn command_json(c: &Command) -> Vec<Value> {
     let target = |t: &Target| json!({"u": t.unit, "p": t.proto, "x": t.x, "y": t.y});
     let fixed = |v: f64| (v * FIXED_ONE).round() as i64;
@@ -959,7 +966,7 @@ fn command_json(c: &Command) -> Vec<Value> {
         } => {
             let mut m = json!({"t": "build", "item": item, "x": x, "y": y, "d": dir});
             with_press(&mut m, *press);
-            with_quality(&mut m, quality.as_deref());
+            name_quality(&mut m, quality.as_deref());
             if *ghost {
                 m["ghost"] = json!(1);
             }
@@ -1002,8 +1009,9 @@ fn command_json(c: &Command) -> Vec<Value> {
             }
             m
         }
-        Command::Drop { item, x, y, slot } => {
+        Command::Drop { item, quality, x, y, slot } => {
             let mut m = json!({"t": "drop", "item": item, "x": x, "y": y});
+            name_quality(&mut m, quality.as_deref());
             if let Some(slot) = slot {
                 m["hs"] = json!(slot);
             }
@@ -1179,7 +1187,7 @@ fn command_json(c: &Command) -> Vec<Value> {
         }
         Command::EquipPut { unit, slot, item, quality, at, how } => {
             let mut m = json!({"t": "eq_put", "kind": "veh", "u": unit, "fi": slot, "i": item, "m": how.put_code()});
-            with_quality(&mut m, quality.as_deref());
+            name_quality(&mut m, quality.as_deref());
             if let Some((x, y)) = at {
                 m["x"] = json!(x);
                 m["y"] = json!(y);
@@ -1382,7 +1390,7 @@ mod tests {
         };
         assert_eq!(
             command_json(&c),
-            [json!({"t": "build", "item": "transport-belt", "x": 384, "y": -128, "d": 4, "hs": 3})]
+            [json!({"t": "build", "item": "transport-belt", "x": 384, "y": -128, "d": 4, "q": "normal", "hs": 3})]
         );
     }
 
@@ -1504,7 +1512,7 @@ mod tests {
     }
 
     #[test]
-    fn build_and_held_stacks_say_their_quality_only_when_it_is_not_normal() {
+    fn builds_always_say_their_quality_and_held_stacks_only_when_it_is_not_normal() {
         let build = |quality: Option<&str>| Command::Build {
             item: "plate".into(),
             quality: quality.map(String::from),
@@ -1521,8 +1529,8 @@ mod tests {
             press: 0,
         };
         assert_eq!(command_json(&build(Some("uncommon")))[0]["q"], "uncommon");
-        assert!(command_json(&build(Some("normal")))[0].get("q").is_none());
-        assert!(command_json(&build(None))[0].get("q").is_none());
+        assert_eq!(command_json(&build(Some("normal")))[0]["q"], "normal");
+        assert_eq!(command_json(&build(None))[0]["q"], "normal");
         let target = Target { unit: 7, proto: 3, x: 512, y: -256 };
         let held = Command::Fast {
             target,
@@ -1559,13 +1567,15 @@ mod tests {
     }
 
     #[test]
-    fn drop_says_what_where_and_which_slot_only_when_given() {
-        let drop = |slot| Command::Drop { item: "explosives".into(), x: -51200, y: -71680, slot };
+    fn drop_says_what_quality_and_where_and_which_slot_only_when_given() {
+        let drop = |slot| Command::Drop { item: "explosives".into(), quality: None, x: -51200, y: -71680, slot };
         assert_eq!(
             command_json(&drop(Some(3))),
-            [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680, "hs": 3})]
+            [json!({"t": "drop", "item": "explosives", "q": "normal", "x": -51200, "y": -71680, "hs": 3})]
         );
-        assert_eq!(command_json(&drop(None)), [json!({"t": "drop", "item": "explosives", "x": -51200, "y": -71680})]);
+        assert_eq!(command_json(&drop(None))[0].get("hs"), None);
+        let rare = Command::Drop { item: "explosives".into(), quality: Some("rare".into()), x: 0, y: 0, slot: None };
+        assert_eq!(command_json(&rare)[0]["q"], "rare");
     }
 
     #[test]
@@ -1783,8 +1793,10 @@ mod tests {
         };
         assert_eq!(
             command_json(&put),
-            [json!({"t": "eq_put", "kind": "veh", "u": 9, "fi": 14, "i": "battery-equipment", "m": 5, "x": 2, "y": 3})],
-            "normal: no q"
+            [
+                json!({"t": "eq_put", "kind": "veh", "u": 9, "fi": 14, "i": "battery-equipment", "q": "normal", "m": 5, "x": 2, "y": 3})
+            ],
+            "normal is named too"
         );
         let stack = Command::EquipPut {
             unit: 9,
@@ -1796,7 +1808,7 @@ mod tests {
         };
         assert_eq!(
             command_json(&stack),
-            [json!({"t": "eq_put", "kind": "veh", "u": 9, "fi": 0, "i": "battery-equipment", "m": 2})],
+            [json!({"t": "eq_put", "kind": "veh", "u": 9, "fi": 0, "i": "battery-equipment", "q": "normal", "m": 2})],
             "no place: the first that fits; no slot known: the bridge finds the item"
         );
         let rare = Command::EquipPut {

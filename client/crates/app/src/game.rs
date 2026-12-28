@@ -1331,7 +1331,13 @@ impl Game {
         let slot = self.hand_hs()?;
         self.forget_hand_left();
         let [x, y] = fixed_spot(at);
-        Some(Command::Drop { item: item.name().to_string(), x, y, slot: Some(slot) })
+        Some(Command::Drop {
+            item: item.name().to_string(),
+            quality: item.quality().map(String::from),
+            x,
+            y,
+            slot: Some(slot),
+        })
     }
 
     /// The `gui` messages applied since the last call, in order, with when each came. The chest window takes them.
