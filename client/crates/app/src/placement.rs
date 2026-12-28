@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use unleashed_assets::CollisionDb;
 use unleashed_assets::building::{BuildDb, BuildProto, TileRule};
-use unleashed_protocol::FIXED_ONE;
+use unleashed_protocol::{FIXED_ONE, ItemId};
 use unleashed_world::walk::Rect;
 use unleashed_world::{CHUNK_SIZE, Entity, World};
 
@@ -38,7 +38,7 @@ pub struct Builder<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Preview {
     /// The item in the hand.
-    pub item: String,
+    pub item: ItemId,
     /// The entity it builds.
     pub entity: String,
     /// Snapped, tiles.

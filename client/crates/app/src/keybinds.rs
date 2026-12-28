@@ -33,6 +33,10 @@ pub enum Control {
     Pipette,
     FlipHorizontal,
     FlipVertical,
+    /// Take the next higher quality of the held item, by level then order (Alt + wheel up by default).
+    CycleQualityUp,
+    /// Take the next lower quality of the held item (Alt + wheel down by default).
+    CycleQualityDown,
     /// Put the held stack into the entity (Ctrl + left click by default).
     FastTransfer,
     /// The same with half the stack (Ctrl + right click by default).
@@ -57,8 +61,18 @@ pub enum Control {
     ShootSelected,
     /// Switch to the next gun (C by default).
     NextWeapon,
+    /// Turn the quickbar's shown rows to the next pages (X by default): each row takes the page of the row below,
+    /// and the last takes the top row's.
+    RotateQuickBars,
+    /// Open or close the character window (E by default).
+    OpenCharacter,
+    /// Open the chest of the entity under the cursor, when it is a chest and the hand does nothing on a click (left
+    /// mouse button by default).
+    OpenGui,
     /// Use the item in the hand: throw a capsule, or eat a fish (right mouse button by default, as mine).
     UseItem,
+    /// Put the keyboard into the character window's search field (Ctrl + F by default), while the window is open.
+    FocusSearch,
     /// quick-bar-button-1 to 10: the number (1-10).
     QuickBar(u8),
 }
@@ -79,7 +93,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 41] = [
+    pub const ALL: [Control; 47] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -98,6 +112,8 @@ impl Control {
         Control::Pipette,
         Control::FlipHorizontal,
         Control::FlipVertical,
+        Control::CycleQualityUp,
+        Control::CycleQualityDown,
         Control::FastTransfer,
         Control::FastSplit,
         Control::DropCursor,
@@ -110,7 +126,11 @@ impl Control {
         Control::ShootEnemy,
         Control::ShootSelected,
         Control::NextWeapon,
+        Control::RotateQuickBars,
+        Control::OpenCharacter,
+        Control::OpenGui,
         Control::UseItem,
+        Control::FocusSearch,
         Control::QuickBar(1),
         Control::QuickBar(2),
         Control::QuickBar(3),
@@ -144,6 +164,8 @@ impl Control {
             Control::Pipette => "pipette",
             Control::FlipHorizontal => "flip-horizontal",
             Control::FlipVertical => "flip-vertical",
+            Control::CycleQualityUp => "cycle-quality-up",
+            Control::CycleQualityDown => "cycle-quality-down",
             Control::FastTransfer => "fast-entity-transfer",
             Control::FastSplit => "fast-entity-split",
             Control::DropCursor => "drop-cursor",
@@ -156,7 +178,11 @@ impl Control {
             Control::ShootEnemy => "shoot-enemy",
             Control::ShootSelected => "shoot-selected",
             Control::NextWeapon => "next-weapon",
+            Control::RotateQuickBars => "rotate-active-quick-bars",
+            Control::OpenCharacter => "open-character-gui",
+            Control::OpenGui => "open-gui",
             Control::UseItem => "use-item",
+            Control::FocusSearch => "focus-search",
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
@@ -366,7 +392,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 41] = [
+const DEFAULTS: [(&str, &str, &str); 47] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -385,6 +411,8 @@ const DEFAULTS: [(&str, &str, &str); 41] = [
     ("pipette", "Q", ""),
     ("flip-horizontal", "H", ""),
     ("flip-vertical", "V", ""),
+    ("cycle-quality-up", "ALT + mouse-wheel-up", ""),
+    ("cycle-quality-down", "ALT + mouse-wheel-down", ""),
     ("fast-entity-transfer", "CONTROL + mouse-button-1", ""),
     ("fast-entity-split", "CONTROL + mouse-button-2", ""),
     ("drop-cursor", "Z", ""),
@@ -397,7 +425,11 @@ const DEFAULTS: [(&str, &str, &str); 41] = [
     ("shoot-enemy", "SPACE", ""),
     ("shoot-selected", "SHIFT + SPACE", ""),
     ("next-weapon", "C", ""),
+    ("rotate-active-quick-bars", "X", ""),
+    ("open-character-gui", "E", ""),
+    ("open-gui", "mouse-button-1", ""),
     ("use-item", "mouse-button-2", ""),
+    ("focus-search", "CONTROL + F", ""),
     ("quick-bar-button-1", "1", ""),
     ("quick-bar-button-2", "2", ""),
     ("quick-bar-button-3", "3", ""),
@@ -543,6 +575,14 @@ mod tests {
 
     fn shift() -> Mods {
         Mods { shift: true, ..Mods::default() }
+    }
+
+    #[test]
+    fn focus_search_is_ctrl_f_by_default() {
+        let kb = Keybinds::parse("");
+        let ctrl = Mods { control: true, ..Mods::default() };
+        assert_eq!(kb.bindings(Control::FocusSearch), &[Binding { mods: ctrl, input: key(KeyCode::KeyF) }]);
+        assert_eq!(Control::from_name("focus-search"), Some(Control::FocusSearch));
     }
 
     #[test]
