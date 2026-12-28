@@ -70,6 +70,17 @@ pub struct ButtonStyle {
     /// The colour of the progress pie drawn over the button (`pie_progress_color`), RGBA 0-1; None when the style
     /// gives none.
     pub pie: Option<[f32; 4]>,
+    /// The text colours of the states (`default_font_color` and the others), each None where the style gives none.
+    pub font_colours: ButtonFontColours,
+}
+
+/// A button style's text colours by state: the default, hovered, selected and disabled ones.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ButtonFontColours {
+    pub normal: Option<[f32; 4]>,
+    pub hovered: Option<[f32; 4]>,
+    pub selected: Option<[f32; 4]>,
+    pub disabled: Option<[f32; 4]>,
 }
 
 /// A frame style: its padding (top, right, bottom and left, in pixels) and its look.
@@ -636,6 +647,12 @@ impl ButtonStyle {
             disabled: look(m.get("disabled_graphical_set"), sheet),
             selected: look(m.get("selected_graphical_set"), sheet),
             pie: m.get("pie_progress_color").and_then(colour),
+            font_colours: ButtonFontColours {
+                normal: m.get("default_font_color").and_then(colour),
+                hovered: m.get("hovered_font_color").and_then(colour),
+                selected: m.get("selected_font_color").and_then(colour),
+                disabled: m.get("disabled_font_color").and_then(colour),
+            },
         })
     }
 }
@@ -1904,6 +1921,23 @@ mod tests {
         assert_eq!(db.buttons["slot"].pie, Some([0.98, 0.66, 0.22, 0.5]));
         assert_eq!(db.buttons["child"].pie, Some([0.98, 0.66, 0.22, 0.5]), "inherited through the parent");
         assert_eq!(db.buttons["plain"].pie, None);
+    }
+
+    #[test]
+    fn a_button_style_has_its_font_colours_by_state() {
+        let dump = json!({
+            "gui-style": {"default": {
+                "drop": {"type": "button_style", "size": 28,
+                    "default_font_color": [1, 1, 1], "selected_font_color": [0, 0, 0]},
+                "plain": {"type": "button_style", "size": 28}
+            }}
+        });
+        let db = GuiDb::from_dump(&dump);
+        let colours = &db.buttons["drop"].font_colours;
+        assert_eq!(colours.normal, Some([1.0, 1.0, 1.0, 1.0]), "a colour of three numbers is opaque");
+        assert_eq!(colours.selected, Some([0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(colours.hovered, None, "a state the style gives no colour for");
+        assert_eq!(db.buttons["plain"].font_colours, ButtonFontColours::default());
     }
 
     #[test]

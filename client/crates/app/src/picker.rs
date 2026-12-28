@@ -4,16 +4,18 @@
 //! sits over the slot it was opened for, and its places are the chooser's, so it draws with the chooser's helpers.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use unleashed_assets::Layer;
 use unleashed_assets::gui::{GuiDb, ItemPlace};
-use unleashed_protocol::Recipe;
+use unleashed_protocol::{QualityInfo, Recipe};
 use unleashed_render::{Renderer, UiQuad};
 use unleashed_world::sort_recipes;
 
 use crate::chooser;
 use crate::crafting::{self, Page, Panel, Shape, VISIBLE_ROWS};
 use crate::inventory::{self, Modifiers};
+use crate::quality_bar::{self, Bar};
 use crate::quickbar::Button;
 use crate::ui::Ui;
 
@@ -144,17 +146,22 @@ pub fn scroll_to(panel: &mut Panel, row: usize, visible: usize) {
 }
 
 /// An open picker: the source of its cells, the screen's unit, the slot it was opened for (from 1), and its panel (the
-/// open tab and the scroll).
+/// open tab and the scroll). With a quality bar, also the item chosen (orange, the slot's item at first), the bar's
+/// state and the last item clicked (for a double click).
 pub struct Open {
     pub source: Source,
     pub unit: u64,
     pub slot: u32,
     pub panel: Panel,
+    pub chosen: Option<String>,
+    pub bar: Option<Bar>,
+    pub last: Option<(String, Instant)>,
 }
 
 impl Open {
     /// The picker of `source` for slot `slot` of `unit`, with the item the slot holds (`item`) shown in its group's tab,
-    /// scrolled to its row. Without one, or when the item is not listed, the first tab is open at the top.
+    /// scrolled to its row. Without one, or when the item is not listed, the first tab is open at the top. The item is
+    /// the one chosen; the picker has no bar until one is set.
     pub fn new(source: Source, unit: u64, slot: u32, item: Option<&str>, items: &Items) -> Self {
         let mut panel = Panel::default();
         let rows = shape(source, items.pages()).rows;
@@ -169,7 +176,7 @@ impl Open {
                 }
             }
         }
-        Self { source, unit, slot, panel }
+        Self { source, unit, slot, panel, chosen: item.map(String::from), bar: None, last: None }
     }
 }
 
@@ -219,8 +226,15 @@ pub struct View<'a> {
     pub cursor: Option<(f64, f64)>,
     /// The title's words (`set-filter`).
     pub title: &'a str,
-    /// Interface pixels more height under the grid (see [`window`]): 0 for the pickers.
+    /// Interface pixels more height under the grid (see [`window`]): the bar's height with a bar, else 0 (the request
+    /// dialog's own bottom).
     pub extra: f64,
+    /// The quality bar, when the picker has one.
+    pub bar: Option<&'a Bar>,
+    /// The game's qualities, lowest level first (the bar's buttons).
+    pub qualities: &'a [QualityInfo],
+    /// What the mouse is over in the bar (see [`quality_bar::Layout::hit`]).
+    pub bar_hit: Option<quality_bar::Hit>,
 }
 
 /// What a drawing of the picker depends on: when it differs from the last, the picker is drawn again.
@@ -239,6 +253,10 @@ struct Key {
     taken: Vec<String>,
     title: String,
     extra: f64,
+    bar: Option<Bar>,
+    bar_hit: Option<quality_bar::Hit>,
+    /// The names of the qualities the bar's buttons are for.
+    qualities: Vec<String>,
     /// The pictures that have come (`Ui::arrivals`): cells drawn without theirs are drawn again.
     arrivals: u64,
 }
@@ -275,6 +293,9 @@ impl Window {
             taken: view.taken.to_vec(),
             title: view.title.to_string(),
             extra: view.extra,
+            bar: view.bar.cloned(),
+            bar_hit: view.bar_hit,
+            qualities: view.qualities.iter().map(|q| q.name.clone()).collect(),
             arrivals: ui.arrivals,
         };
         if self.drawn.as_ref() == Some(&key) {
@@ -338,9 +359,16 @@ fn draw(
         out,
         &mut glow,
     );
-    // The hovered button's glow falls on its neighbours, so it is drawn last.
+    // The hovered button's glow falls on its neighbours, so it is drawn last of the grid's parts.
     if let Some((look, at)) = glow {
         ui.glow(out, look, at, s);
+    }
+    // The quality bar is under the grid, and its open list is over everything, so the list is drawn last.
+    if let Some(bar) = view.bar {
+        let layout = quality_bar::Layout::new(rect, s, chooser::height(shape), true);
+        let chosen = key.chosen.is_some();
+        quality_bar::draw_bar(ui, renderer, gui, &layout, bar, view.qualities, chosen, key.bar_hit, out);
+        quality_bar::draw_list(ui, renderer, gui, &layout, bar, key.bar_hit, out);
     }
 }
 
@@ -504,6 +532,16 @@ mod tests {
         let two = items_of(vec![place("a", "g", "s", "a"), place("b", "h", "s", "a")]);
         assert_eq!(shape(Source::Targets, two.pages()), Shape { tab_rows: 1, rows: 1 });
         assert_eq!(shape(Source::Fluids, two.pages()), Shape { tab_rows: 0, rows: 5 }, "at least five");
+    }
+
+    #[test]
+    fn a_picker_starts_with_the_slot_s_item_chosen_and_no_bar() {
+        let items = items_of(vec![place("a", "ga", "s", "a"), place("b", "gb", "s", "a")]);
+        let open = Open::new(Source::Items, 1, 1, Some("b"), &items);
+        assert_eq!(open.chosen.as_deref(), Some("b"));
+        assert!(open.bar.is_none(), "a picker has a bar only when one is set");
+        assert!(open.last.is_none());
+        assert_eq!(Open::new(Source::Items, 1, 1, None, &items).chosen, None, "an empty slot chooses nothing");
     }
 
     #[test]

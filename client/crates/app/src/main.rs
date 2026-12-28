@@ -41,6 +41,7 @@ mod picker;
 mod place_spots;
 mod placement;
 mod pole_drag;
+mod quality_bar;
 mod quickbar;
 mod request;
 mod settings;
@@ -61,7 +62,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use glam::DVec2;
 use unleashed_assets::DeathWords;
-use unleashed_protocol::{Amount, Command, Grid, ItemId, Role, Target};
+use unleashed_protocol::{Amount, Command, Filter, Grid, ItemId, QualityInfo, Role, Target};
 use unleashed_render::{Lighting, PresentMode, Renderer, UiQuad};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -1195,9 +1196,13 @@ impl App {
         self.chest_layout()?.setting(self.picker_part()?)
     }
 
-    /// The name the picker's slot holds, if any.
+    /// The name the picker shows as chosen: with a quality bar, the item it has chosen (which may differ from the slot's
+    /// until it is confirmed); else the name the slot holds, if any.
     fn picker_chosen(&self) -> Option<String> {
         let open = self.picker.as_ref()?;
+        if open.bar.is_some() {
+            return open.chosen.clone();
+        }
         self.chest_settings()?.chosen(open.source, open.slot).map(String::from)
     }
 
@@ -1219,7 +1224,45 @@ impl App {
         let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows).bar()[3];
         let items = &self.picker_items[open.source.index()];
         let shape = picker::shape(open.source, items.pages());
-        Some(picker::window(slot, renderer.size(), scale, bar, shape, 0.0))
+        Some(picker::window(slot, renderer.size(), scale, bar, shape, self.picker_extra()))
+    }
+
+    /// The height the picker has under its grid for its quality bar: the bar's, while the picker has one, else none.
+    fn picker_extra(&self) -> f64 {
+        match self.picker.as_ref().and_then(|open| open.bar.as_ref()) {
+            Some(_) => quality_bar::HEIGHT,
+            None => 0.0,
+        }
+    }
+
+    /// The game's qualities, lowest level first (the quality bar's buttons). None until the game is there.
+    fn qualities(&self) -> &[QualityInfo] {
+        match self.game.as_ref() {
+            Some(game) => &game.world.qualities,
+            None => &[],
+        }
+    }
+
+    /// The quality bar of the open picker over its window: its places, while the picker has a bar and its window is shown.
+    fn picker_bar_layout(&self) -> Option<quality_bar::Layout> {
+        let open = self.picker.as_ref()?;
+        open.bar.as_ref()?;
+        let (rect, scale) = self.picker_geometry()?;
+        let items = &self.picker_items[open.source.index()];
+        let h0 = chooser::height(picker::shape(open.source, items.pages()));
+        Some(quality_bar::Layout::new(rect, scale, h0, true))
+    }
+
+    /// What the mouse is over in the open picker's quality bar (its open list first, wherever it is). None without a bar,
+    /// or with the cursor off the window.
+    fn picker_bar_point(&self) -> Option<quality_bar::Hit> {
+        if !self.cursor_inside {
+            return None;
+        }
+        let open = self.picker.as_ref()?;
+        let bar = open.bar.as_ref()?;
+        let layout = self.picker_bar_layout()?;
+        layout.hit((self.cursor.x, self.cursor.y), bar, self.qualities().len())
     }
 
     /// The picker's window rectangle, its scale and its crafting grid, while it is open over a slot that is shown.
@@ -1232,9 +1275,10 @@ impl App {
         Some((rect, scale, grid))
     }
 
-    /// The picker's hit at the cursor, while it is open. None outside its window (or with the cursor off the window).
+    /// The picker's hit at the cursor, while it is open. None outside its window (or with the cursor off the window), and
+    /// over its quality bar, whose parts are the bar's own.
     fn picker_point(&self) -> Option<chooser::Hit> {
-        if !self.cursor_inside {
+        if !self.cursor_inside || self.picker_bar_point().is_some() {
             return None;
         }
         let (rect, scale, grid) = self.picker_grid()?;
@@ -1242,12 +1286,20 @@ impl App {
     }
 
     /// Opens the picker of `source` for slot `slot` of the open inserter, turret or pump, with the name the slot holds.
+    /// An inserter's or a splitter's item filter gets the quality bar, once a quality besides normal is unlocked; it
+    /// starts from the slot's quality and comparator (any quality for an empty slot).
     fn open_picker(&mut self, source: picker::Source, slot: u32) {
         let (Some(unit), Some(settings)) = (self.chest_screen().map(|s| s.unit), self.chest_settings()) else {
             return;
         };
         let items = &self.picker_items[source.index()];
-        self.picker = Some(picker::Open::new(source, unit, slot, settings.chosen(source, slot), items));
+        let mut open = picker::Open::new(source, unit, slot, settings.chosen(source, slot), items);
+        let filters = matches!(settings, settings::Settings::Inserter { .. } | settings::Settings::Splitter { .. });
+        if source == picker::Source::Items && filters && quality_bar::shown(self.qualities()) {
+            let spec = quality_bar::opened(settings.filter(slot), settings.filter_spec(slot).as_ref());
+            open.bar = Some(quality_bar::Bar::new(spec));
+        }
+        self.picker = Some(open);
     }
 
     /// The picker's share of an input, while it is open: it has the mouse and the wheel, and no other key. Escape and
@@ -1257,8 +1309,20 @@ impl App {
         if matches!(input, Input::Mouse(_)) {
             self.chest_held.press(input);
         }
-        if matches!(input, Input::Key(KeyCode::Escape)) || self.keybinds.pressed(Control::OpenCharacter, input, mods) {
-            self.picker = None;
+        if matches!(input, Input::Key(KeyCode::Escape)) {
+            // Escape closes the quality bar's open list first, then the picker.
+            match self.picker.as_mut().and_then(|open| open.bar.as_mut()) {
+                Some(bar) if bar.open => bar.open = false,
+                _ => self.picker = None,
+            }
+            return true;
+        }
+        if self.keybinds.pressed(Control::OpenCharacter, input, mods) {
+            // The character key confirms a picker with a quality bar when it has something to confirm, and closes it
+            // otherwise.
+            if !self.picker_confirm() {
+                self.picker = None;
+            }
             return true;
         }
         let point = self.picker_point();
@@ -1278,6 +1342,9 @@ impl App {
             }
             Input::Mouse(button) => {
                 let button = quickbar_button(button);
+                if self.picker_bar_press(button) {
+                    return true;
+                }
                 match point {
                     // Outside it, it closes, with any modifiers.
                     None => self.picker = None,
@@ -1309,6 +1376,10 @@ impl App {
             chooser::Action::Nothing => {}
             chooser::Action::Open(group) => open.panel.open(&group),
             chooser::Action::Choose(name) => {
+                if open.bar.is_some() {
+                    self.picker_choose(name);
+                    return;
+                }
                 let (unit, slot, source) = (open.unit, open.slot, open.source);
                 self.picker = None;
                 if let Some(command) =
@@ -1320,6 +1391,91 @@ impl App {
         }
     }
 
+    /// Chooses `name` in the picker with a quality bar: the item is chosen (orange) and the bar takes it, and the picker
+    /// stays open. A second click on the same item within the double-click time confirms, as the green button does.
+    fn picker_choose(&mut self, name: String) {
+        let now = Instant::now();
+        let Some(slot) = self.picker.as_ref().map(|open| open.slot) else { return };
+        let slot_empty = self.chest_settings().is_some_and(|s| s.filter(slot).is_none());
+        let Some(open) = self.picker.as_mut() else { return };
+        let double = request::is_double(open.last.as_ref().map(|(n, at)| (n.as_str(), *at)), &name, now);
+        let nothing_chosen = open.chosen.is_none();
+        if let Some(bar) = open.bar.as_mut() {
+            bar.item(nothing_chosen, slot_empty);
+        }
+        open.chosen = Some(name.clone());
+        open.last = Some((name, now));
+        if double {
+            self.picker_confirm();
+        }
+    }
+
+    /// Confirms the picker with its quality bar: the slot is set to the chosen item (none for a quality alone) with the
+    /// bar's quality and comparator, and the picker closes. False, and nothing changes, when the bar has nothing to
+    /// confirm (no item and any quality) or the picker has no bar.
+    fn picker_confirm(&mut self) -> bool {
+        let Some(open) = self.picker.as_ref() else { return false };
+        let Some(bar) = open.bar.as_ref() else { return false };
+        if !bar.confirms(open.chosen.is_some()) {
+            return false;
+        }
+        let filter = Filter { item: open.chosen.clone().unwrap_or_default(), spec: Some(bar.spec.to_wire()) };
+        let (unit, slot) = (open.unit, open.slot);
+        self.picker = None;
+        if let Some(command) = self.chest_settings().and_then(|s| settings::set_filter(&s, unit, slot, filter)) {
+            self.send_setting(command);
+        }
+        true
+    }
+
+    /// The quality bar's share of a press in the open picker, true when the bar takes it. While its list is open, a left
+    /// press on a row chooses that row, and any other press closes the list only. Otherwise the drop-down opens the list,
+    /// a quality's button chooses that quality and the green button confirms; the bar's frame takes a press and does
+    /// nothing. Off the bar, false.
+    fn picker_bar_press(&mut self, button: quickbar::Button) -> bool {
+        let Some(bar) = self.picker.as_ref().and_then(|open| open.bar.as_ref()) else { return false };
+        let list_open = bar.open;
+        let hit = self.picker_bar_point();
+        let left = button == quickbar::Button::Left;
+        if list_open {
+            let row = match hit {
+                Some(quality_bar::Hit::Row(row)) if left => Some(row),
+                _ => None,
+            };
+            if let Some(bar) = self.picker.as_mut().and_then(|open| open.bar.as_mut()) {
+                if let Some(row) = row {
+                    bar.row(row);
+                }
+                bar.open = false;
+            }
+            return true;
+        }
+        let Some(hit) = hit else { return false };
+        if !left {
+            return true;
+        }
+        match hit {
+            quality_bar::Hit::Dropdown => {
+                if let Some(bar) = self.picker.as_mut().and_then(|open| open.bar.as_mut()) {
+                    bar.open = true;
+                }
+            }
+            quality_bar::Hit::Quality(k) => {
+                let name = self.qualities().get(k).map(|q| q.name.clone());
+                if let Some(name) = name
+                    && let Some(bar) = self.picker.as_mut().and_then(|open| open.bar.as_mut())
+                {
+                    bar.quality(&name);
+                }
+            }
+            quality_bar::Hit::Green => {
+                self.picker_confirm();
+            }
+            quality_bar::Hit::Row(_) | quality_bar::Hit::Frame => {}
+        }
+        true
+    }
+
     /// The info box of the item picker under the mouse: a cell's name (an item's, an entity's or a fluid's) or a group's
     /// tab, placed as the chooser's are. Nothing else has one while the picker is open.
     fn picker_target(&self, mouse: (f64, f64)) -> Option<tooltip::Target> {
@@ -1328,6 +1484,17 @@ impl App {
         let items = &self.picker_items[open.source.index()];
         let pages = items.pages();
         let words = self.game.as_ref()?.words()?;
+        if let Some(quality_bar::Hit::Quality(k)) = self.picker_bar_point() {
+            // A quality's button has its name in a plain line, placed as a cell's box is.
+            let name = self.qualities().get(k)?.name.as_str();
+            let text = words.ui("", "quality-selection-tooltip").replace("__1__", words.quality(name));
+            let anchor = self.picker_bar_layout()?.quality(k);
+            return Some(tooltip::Target {
+                subject: tooltip::Subject::Title(text),
+                anchor,
+                shift: tooltip::SLOT_SHIFT * scale,
+            });
+        }
         match self.picker_point()? {
             chooser::Hit::Crafting(crafting::Hit::Recipe { row, col }) => {
                 let page = open.panel.page(pages)?;
@@ -1901,6 +2068,8 @@ impl App {
         let picker_slot = self.picker_slot();
         let picker_chosen = self.picker_chosen();
         let picker_taken = self.picker_taken();
+        let picker_bar_hit = self.picker_bar_point();
+        let picker_extra = self.picker_extra();
         // The dialogs' places and names, taken before the frame is drawn (the drawing borrows the interface).
         self.dialogs_frame();
         let request_view = self.request.as_ref().and_then(|open| {
@@ -2172,7 +2341,10 @@ impl App {
                         taken: &picker_taken,
                         cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
                         title: game.words().map_or("", |w| w.ui("gui", "set-filter")),
-                        extra: 0.0,
+                        extra: picker_extra,
+                        bar: open.bar.as_ref(),
+                        qualities: &game.world.qualities,
+                        bar_hit: picker_bar_hit,
                     }),
                     _ => None,
                 };
@@ -2203,6 +2375,9 @@ impl App {
                         cursor,
                         title: game.words().map_or("", |w| w.ui("gui-logistic", "set-request")),
                         extra: request::EXTRA,
+                        bar: None,
+                        qualities: &[],
+                        bar_hit: None,
                     }),
                     _ => None,
                 };
