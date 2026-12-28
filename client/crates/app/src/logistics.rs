@@ -377,6 +377,12 @@ pub fn press(unit: u64, hit: Hit, left: bool, logistics: &Logistics) -> Option<C
     }
 }
 
+/// Whether a press of `hit` starts a drag of a request: a left press on a slot of an editable (manual) section. A
+/// slot of a section that can't be edited does nothing.
+pub fn starts_drag(hit: Hit, left: bool, logistics: &Logistics) -> bool {
+    matches!(hit, Hit::Request { section, .. } if left && logistics.sections.iter().any(|s| s.index == section && s.manual))
+}
+
 /// What a drag's release does: from a used slot to another slot of the same section, the two requests swap (a gap
 /// moves too). None when the drag stayed in its slot, the section can't be edited, or the source is empty.
 pub fn release(unit: u64, from: Hit, to: Option<u32>, logistics: &Logistics) -> Option<Command> {
@@ -482,6 +488,8 @@ pub struct View<'a> {
     pub trash: &'a [Slot],
     /// The mouse's hit in the panel, if any.
     pub hit: Option<Hit>,
+    /// The section and slot whose "Set request" dialog is open, drawn in the selected look (as the picker's slot is).
+    pub editing: Option<(u32, u32)>,
     /// The words of the panel's labels, and the header's name for an empty group.
     pub words: &'a Words,
 }
@@ -609,13 +617,15 @@ pub fn draw(
             }
             let request = section.requests.iter().find(|r| r.slot == slot);
             let hovered = view.hit == Some(Hit::Request { section: band.index, slot });
+            // The slot whose dialog is open is lit, as a picker's chosen slot is.
+            let lit = hovered || view.editing == Some((band.index, slot));
             // Red while the trunk is short; off (section or logistics) gives a darker slot and no red.
             let red =
                 on_side && request.is_some_and(|r| short(in_trunk(view.trunk, &r.item), r.min, section.multiplier));
             let style = if red { gui.buttons.get("red_slot_button") } else { gui.buttons.get("slot_button") };
             if let Some(style) = style {
-                let look = if hovered { &style.hovered } else { &style.normal };
-                let colour = if on_side || hovered { WHITE } else { OFF_SLOT };
+                let look = if lit { &style.hovered } else { &style.normal };
+                let colour = if on_side || lit { WHITE } else { OFF_SLOT };
                 ui.look_tinted(out, look, place(cell), scale, colour);
             }
             if let Some(r) = request {
@@ -949,6 +959,21 @@ mod tests {
         assert_eq!(press(7, Hit::Logistics, false, &s), None);
         assert_eq!(press(7, Hit::Active(2), true, &s), None, "a non-manual section's checkbox does nothing");
         assert_eq!(press(7, Hit::Bin(2), true, &s), None, "and it has no bin");
+    }
+
+    #[test]
+    fn a_slot_of_a_section_that_is_not_manual_neither_drags_nor_clears() {
+        let locked = Section { manual: false, ..section(2, vec![request(1, "wood", 5, None)]) };
+        let s = state(vec![section(1, vec![request(1, "wood", 5, None)]), locked]);
+        assert!(starts_drag(Hit::Request { section: 1, slot: 1 }, true, &s), "an editable slot starts a drag");
+        assert!(!starts_drag(Hit::Request { section: 2, slot: 1 }, true, &s), "a locked slot does not");
+        assert!(!starts_drag(Hit::Request { section: 1, slot: 1 }, false, &s), "a right press does not start a drag");
+        assert_eq!(
+            press(7, Hit::Request { section: 2, slot: 1 }, false, &s),
+            None,
+            "a right press does not clear a locked slot"
+        );
+        assert!(press(7, Hit::Request { section: 1, slot: 1 }, false, &s).is_some(), "but it clears an editable one");
     }
 
     #[test]

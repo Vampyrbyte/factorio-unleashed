@@ -411,6 +411,8 @@ struct App {
     chest_session: chest::Session,
     /// The mouse buttons the chest window took on a press: their releases are its too.
     chest_held: quickbar::Held<Input>,
+    /// The mouse buttons whose presses the open dialogs took (their releases end there, see [`dialog_route`]).
+    dialog_held: quickbar::Held<Input>,
     /// The widths of an inserter's or a splitter's window words, measured while its screen is open.
     setting_widths: settings::Widths,
     /// The hand size a slider drag sent last, while the left button is held on the slider (None: not sliding).
@@ -468,6 +470,29 @@ struct App {
     error: Option<anyhow::Error>,
 }
 
+/// Where an input goes, with the dialogs as they are. A press, a wheel turn or a key press goes to an open dialog. A
+/// release of a press the dialog took (`taken`) ends there, even once the dialog has closed, so that it never acts on
+/// what lies behind. Anything else goes on to the window under the dialogs.
+#[derive(Debug, PartialEq, Eq)]
+enum DialogRoute {
+    /// The window (or the rest of the input path) gets it.
+    Window,
+    /// The open dialog takes it.
+    Dialog,
+    /// A release of a press the dialog took: nothing else hears it.
+    Drop,
+}
+
+/// The route of an input (see [`DialogRoute`]): `open` is whether a dialog is open, `pressed` the input's state, and
+/// `taken` whether its release ends a press the dialog took.
+fn dialog_route(open: bool, input: Input, pressed: bool, taken: bool) -> DialogRoute {
+    if taken {
+        return DialogRoute::Drop;
+    }
+    let press = pressed && matches!(input, Input::Mouse(_) | Input::WheelUp | Input::WheelDown | Input::Key(_));
+    if open && press { DialogRoute::Dialog } else { DialogRoute::Window }
+}
+
 impl App {
     fn new(opts: Options, script: Option<Script>) -> Self {
         // The script's folder (the current one for a bare file name), where its screenshots go.
@@ -504,6 +529,7 @@ impl App {
             chooser_was_shown: false,
             chest_session: chest::Session::default(),
             chest_held: quickbar::Held::default(),
+            dialog_held: quickbar::Held::default(),
             setting_widths: settings::Widths::default(),
             sliding: None,
             picker_items: Default::default(),
@@ -1849,6 +1875,11 @@ impl App {
                 .collect::<Vec<String>>();
             Some((geometry, slot, taken))
         });
+        // The list may have shrunk (a group deleted): its scroll is kept within its rows.
+        let group_rows = self.force_groups().len() + 1;
+        if let Some(open) = self.group.as_mut() {
+            open.fit(group_rows);
+        }
         let group_view = self.group.as_ref().map(|_| {
             let empty = self
                 .game
@@ -2026,6 +2057,7 @@ impl App {
                     picking: picker_slot.and(self.picker.as_ref()).map(|p| p.slot),
                     pressed: self.flush_press.as_ref().map(|p| p.part),
                     logistics: s.logistics.as_ref(),
+                    logistics_editing: self.request.as_ref().map(|r| (r.section, r.slot)),
                     logistics_scroll: self.logistics_scroll,
                 });
                 // The list's scroll is forgotten when the screen closes, as the window does.
@@ -3134,7 +3166,7 @@ impl App {
     fn logistics_press(&mut self, hit: logistics::Hit, left: bool) {
         let Some(unit) = self.chest_session.open_unit() else { return };
         let Some(state) = self.chest_screen().and_then(|s| s.logistics.clone()) else { return };
-        if left && matches!(hit, logistics::Hit::Request { .. }) {
+        if logistics::starts_drag(hit, left, &state) {
             self.logistics_drag = Some(hit);
             return;
         }
@@ -3362,6 +3394,7 @@ impl App {
         let Some(mut open) = self.group.take() else { return };
         let point = (self.cursor.x, self.cursor.y);
         let groups = self.force_groups();
+        open.fit(groups.len() + 1);
         let outcome = if button == MouseButton::Left {
             open.press(point, &groups)
         } else if open.hit(point, groups.len() + 1).is_none() {
@@ -3404,27 +3437,40 @@ impl App {
             || self.group.as_ref().is_some_and(|g| g.focus.is_some())
     }
 
-    /// The open dialogs' share of a mouse button, wheel or key press: while one is open it has the mouse and the wheel,
-    /// and the keys (Escape closes, Return and E confirm the "Set request", Backspace is the field's). Releases are the
-    /// chest's, so they go on. True when the dialog took the input.
+    /// The open dialogs' share of a mouse button, wheel or key (see [`dialog_route`]). While a dialog is open it has the
+    /// presses, the wheel and the keys. A release of a press the dialog took ends here too, so it never acts on what lies
+    /// behind. True when the dialog took the input.
     fn dialog_input(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
-        if !self.dialog_open() {
-            return false;
-        }
-        match input {
-            Input::Mouse(button) => {
-                if pressed {
-                    if self.request.is_some() {
-                        self.request_press(button);
-                    } else {
-                        self.group_press(button);
-                    }
-                } else if button == MouseButton::Left
-                    && let Some(open) = self.request.as_mut()
-                {
+        let mouse = matches!(input, Input::Mouse(_));
+        let taken = !pressed && mouse && self.dialog_held.release(&input);
+        match dialog_route(self.dialog_open(), input, pressed, taken) {
+            DialogRoute::Window => false,
+            DialogRoute::Drop => {
+                if let Some(open) = self.request.as_mut() {
                     open.release();
                 }
-                !pressed
+                true
+            }
+            DialogRoute::Dialog => {
+                if mouse {
+                    self.dialog_held.press(input);
+                }
+                self.dialog_take(input, mods);
+                true
+            }
+        }
+    }
+
+    /// Does an input the open dialogs take: a press (a click outside a dialog closes it), a wheel turn over the list, or
+    /// a key. Escape closes; Return, and the open-character key for the "Set request", confirm. Backspace is `dialog_typed`'s.
+    fn dialog_take(&mut self, input: Input, mods: Mods) {
+        match input {
+            Input::Mouse(button) => {
+                if self.request.is_some() {
+                    self.request_press(button);
+                } else {
+                    self.group_press(button);
+                }
             }
             Input::WheelUp | Input::WheelDown => {
                 let steps = request::notch(input == Input::WheelDown);
@@ -3439,41 +3485,29 @@ impl App {
                     open.wheel(point, rows, steps);
                     self.group = Some(open);
                 }
-                true
             }
-            Input::Key(code) if pressed => {
-                match code {
-                    KeyCode::Escape => {
-                        self.request = None;
-                        self.group = None;
-                    }
-                    KeyCode::Enter | KeyCode::NumpadEnter => {
-                        if let Some(open) = self.request.take() {
-                            let outcome = open.enter();
-                            self.request_outcome(open, outcome);
-                        } else if let Some(open) = self.group.take() {
-                            let outcome = open.confirm();
-                            self.group_outcome(open, outcome);
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        if let Some(open) = self.request.as_mut() {
-                            open.backspace();
-                        } else if let Some(open) = self.group.as_mut() {
-                            open.backspace();
-                        }
-                    }
-                    _ if self.request.is_some() && self.keybinds.pressed(Control::OpenCharacter, input, mods) => {
-                        if let Some(open) = self.request.take() {
-                            let outcome = open.confirm();
-                            self.request_outcome(open, outcome);
-                        }
-                    }
-                    _ => {}
+            Input::Key(code) => match code {
+                KeyCode::Escape => {
+                    self.request = None;
+                    self.group = None;
                 }
-                true
-            }
-            _ => false,
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    if let Some(open) = self.request.take() {
+                        let outcome = open.enter();
+                        self.request_outcome(open, outcome);
+                    } else if let Some(open) = self.group.take() {
+                        let outcome = open.confirm();
+                        self.group_outcome(open, outcome);
+                    }
+                }
+                _ if self.request.is_some() && self.keybinds.pressed(Control::OpenCharacter, input, mods) => {
+                    if let Some(open) = self.request.take() {
+                        let outcome = open.confirm();
+                        self.request_outcome(open, outcome);
+                    }
+                }
+                _ => {}
+            },
         }
     }
 
@@ -3482,6 +3516,15 @@ impl App {
     fn dialog_typed(&mut self, code: Option<KeyCode>, text: Option<&str>) -> bool {
         if !self.dialog_open() {
             return false;
+        }
+        // Backspace goes to the field, and a held one repeats, as in the crafting search.
+        if code == Some(KeyCode::Backspace) {
+            if let Some(open) = self.request.as_mut() {
+                open.backspace();
+            } else if let Some(open) = self.group.as_mut() {
+                open.backspace();
+            }
+            return true;
         }
         if let Some(code) = code
             && self.request.is_some()
@@ -4557,6 +4600,10 @@ impl ApplicationHandler for App {
                 self.bar_held.forget();
                 self.inventory_held.forget();
                 self.chest_held.forget();
+                self.dialog_held.forget();
+                if let Some(open) = self.request.as_mut() {
+                    open.release();
+                }
                 self.sliding = None;
                 self.target_press = None;
                 self.flush_press = None;
@@ -4968,6 +5015,23 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_a_dialog_open_its_presses_wheel_and_keys_are_its_and_its_releases_go_on() {
+        let left = Input::Mouse(MouseButton::Left);
+        // Open: a press, a wheel turn and a key press are the dialog's; a release goes on to the window.
+        assert_eq!(dialog_route(true, left, true, false), DialogRoute::Dialog, "a press");
+        assert_eq!(dialog_route(true, Input::WheelUp, true, false), DialogRoute::Dialog, "a wheel turn");
+        assert_eq!(dialog_route(true, Input::Key(KeyCode::KeyE), true, false), DialogRoute::Dialog, "a key press");
+        assert_eq!(dialog_route(true, left, false, false), DialogRoute::Window, "a release it did not take");
+        assert_eq!(dialog_route(true, Input::Key(KeyCode::KeyE), false, false), DialogRoute::Window, "a key release");
+        // Closed: everything is the window's.
+        assert_eq!(dialog_route(false, left, true, false), DialogRoute::Window, "a press with no dialog");
+        assert_eq!(dialog_route(false, Input::WheelDown, true, false), DialogRoute::Window, "a wheel with no dialog");
+        // A release of a press the dialog took ends there, even after the dialog closed.
+        assert_eq!(dialog_route(false, left, false, true), DialogRoute::Drop, "a taken release, dialog closed");
+        assert_eq!(dialog_route(true, left, false, true), DialogRoute::Drop, "a taken release, dialog open");
+    }
 
     #[test]
     fn a_tip_line_names_the_kind_and_the_data_name_or_none() {

@@ -314,6 +314,12 @@ impl Open {
             self.scroll = scrolled(self.scroll, rows, steps);
         }
     }
+
+    /// Keeps the list's scroll within its largest for `rows` rows. Called whenever the list's groups change, so that a
+    /// deleted group can't leave the list scrolled past its end.
+    pub fn fit(&mut self, rows: usize) {
+        self.scroll = self.scroll.min(scroll_max(rows));
+    }
 }
 
 /// Whether a point (window pixels) is inside a rectangle, its left and top edges included.
@@ -442,6 +448,17 @@ mod tests {
         assert_eq!(o.row_box(1), Some([114.0, 305.0, 296.0, 28.0]), "row 1 at 77 + 28");
         assert_eq!(o.bin_box(1), Some([100.0 + 284.0, 305.0 + 0.5, 27.0, 27.0]), "a group's bin at 284");
         assert_eq!(o.bin_box(0), None, "the empty group has no bin");
+    }
+
+    #[test]
+    fn a_list_that_shrinks_is_scrolled_back_within_its_rows() {
+        let mut o = Open::new(1, 2, "", 1.0, (0.0, 0.0), (1856, 1016), 1.0);
+        o.wheel((LIST[0] + 1.0, LIST[1] + 1.0), 10, 5);
+        assert_eq!(o.scroll, 5.0 * SCROLL_STEP);
+        o.fit(5);
+        assert_eq!(o.scroll, scroll_max(5), "clamped to the five rows' largest scroll");
+        o.fit(2);
+        assert_eq!(o.scroll, 0.0, "with all rows shown there is no scroll");
     }
 
     #[test]

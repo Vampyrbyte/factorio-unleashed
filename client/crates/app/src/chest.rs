@@ -735,6 +735,8 @@ pub struct View<'a> {
     /// The vehicle's logistics (its panel is drawn when given) and the scroll of its list.
     pub logistics: Option<&'a Logistics>,
     pub logistics_scroll: f64,
+    /// The section and slot whose "Set request" dialog is open, if any (see `logistics::View::editing`).
+    pub logistics_editing: Option<(u32, u32)>,
 }
 
 impl Window {
@@ -1052,7 +1054,14 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
             }
             _ => None,
         };
-        let state = logistics::View { logistics: state, trunk: &trunk, trash: &trash, hit, words: view.words };
+        let state = logistics::View {
+            logistics: state,
+            trunk: &trunk,
+            trash: &trash,
+            hit,
+            editing: view.logistics_editing,
+            words: view.words,
+        };
         logistics::draw(ui, renderer, gui, &state, panel, &|r| layout.third_at(r[0], r[1], r[2], r[3]), s, out);
     }
     if let Some(font) = gui.fonts.get("heading-1") {

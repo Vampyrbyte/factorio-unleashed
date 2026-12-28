@@ -89,12 +89,12 @@ pub fn max_position(max: Option<u32>, stack: u32) -> u32 {
 
 /// The minimum at position `p`: `p` stacks, up to ten.
 pub fn min_of(p: u32, stack: u32) -> u32 {
-    p.min(CAP) * stack
+    p.min(CAP).saturating_mul(stack)
 }
 
 /// The maximum at position `p`: `p` stacks, and none at 11.
 pub fn max_of(p: u32, stack: u32) -> Option<u32> {
-    (p < NONE).then(|| p * stack)
+    (p < NONE).then(|| p.saturating_mul(stack))
 }
 
 /// The position a dragged handle is at, when the mouse is at `mouse` and the handle was pressed `grab` into it: the
@@ -249,15 +249,15 @@ impl Open {
     fn choose(&mut self, name: &str, stack: u32) {
         self.item = Some(name.to_string());
         self.stack = stack.max(1);
-        set_text(&mut self.min, self.stack.to_string());
-        set_text(&mut self.max, NONE_TEXT.to_string());
+        self.set_text(Field::Min, self.stack.to_string());
+        self.set_text(Field::Max, NONE_TEXT.to_string());
         self.min_at = position_of(self.stack, self.stack);
         self.max_at = NONE;
     }
 
     /// The text of the minimum after a drag or a choice: the number of the position `p`.
     fn min_text(&mut self, p: u32) {
-        set_text(&mut self.min, min_of(p, self.stack).to_string());
+        self.set_text(Field::Min, min_of(p, self.stack).to_string());
     }
 
     /// Puts the keyboard in `field` with its text selected (a click on it). Nothing without a chosen item.
@@ -267,6 +267,15 @@ impl Open {
         }
         self.focus = Some(field);
         self.field_mut(field).focus();
+    }
+
+    /// Sets a field's text after a choice, a drag or a push. The text is selected only while the keyboard is in the
+    /// field, so a typed digit replaces it and never appends to "inf." or to a number.
+    fn set_text(&mut self, field: Field, text: String) {
+        let focused = self.focus == Some(field);
+        let f = self.field_mut(field);
+        f.text = text;
+        f.selected = focused;
     }
 
     /// The field the keyboard is in, as the field itself.
@@ -289,9 +298,14 @@ impl Open {
     /// Backspace in the field the keyboard is in. True when there is one.
     pub fn backspace(&mut self) -> bool {
         let Some(field) = self.focus else { return false };
-        if self.field_mut(field).backspace() {
+        if self.field_mut(field).text == NONE_TEXT {
+            // "inf." is not a number: Backspace empties it whole.
+            self.set_text(field, String::new());
+        } else if self.field_mut(field).backspace() {
             self.synced(field);
+            return true;
         }
+        self.synced(field);
         true
     }
 
@@ -303,7 +317,7 @@ impl Open {
                 let v = number(&self.min.text);
                 self.min_at = position_of(v, self.stack);
                 if max_value(&self.max.text).is_some_and(|m| v > m) {
-                    set_text(&mut self.max, v.to_string());
+                    self.set_text(Field::Max, v.to_string());
                     self.max_at = position_of(v, self.stack);
                 }
             }
@@ -333,12 +347,12 @@ impl Open {
             }
             if p > self.max_at {
                 self.max_at = p;
-                set_text(&mut self.max, max_text(max_of(p, self.stack)));
+                self.set_text(Field::Max, max_text(max_of(p, self.stack)));
             }
         } else {
             if p != self.max_at {
                 self.max_at = p;
-                set_text(&mut self.max, max_text(max_of(p, self.stack)));
+                self.set_text(Field::Max, max_text(max_of(p, self.stack)));
             }
             if p < self.min_at {
                 self.min_at = p;
@@ -470,12 +484,6 @@ impl Open {
 /// the first key typed, after a click).
 fn field(text: String) -> TextField {
     TextField::with_text(text, MAX_DIGITS, Count::Chars, Allowed::Digits)
-}
-
-/// Sets a field's text, unselected.
-fn set_text(field: &mut TextField, text: String) {
-    field.text = text;
-    field.selected = false;
 }
 
 /// Whether a point (window pixels) is inside a rectangle, its left and top edges included.
@@ -864,6 +872,70 @@ mod tests {
         assert_eq!(conflict_slot(&others, "wood", 2), None, "its own slot is not another");
         assert_eq!(o.choose_name("wood", Instant::now(), &ctx), Outcome::Conflict(2));
         assert_eq!(o.item, None, "nothing was chosen");
+    }
+
+    #[test]
+    fn a_field_rewritten_while_the_keyboard_is_in_it_stays_selected_so_a_digit_replaces_it() {
+        let mut o = open(Some(&request(3, "wood", 5, Some(20))), None);
+        o.click_field(Field::Max);
+        o.choose("wood", 100);
+        assert_eq!(o.max.text, "inf.", "the choice sets no maximum");
+        assert!(o.max.selected, "the field with the keyboard keeps its text selected");
+        assert!(o.typed("300"));
+        assert_eq!(o.max.text, "300", "the digits replace 'inf.', never append to it");
+    }
+
+    #[test]
+    fn a_drag_into_a_minimum_with_the_keyboard_in_it_is_replaced_by_a_typed_digit() {
+        let mut o = open(Some(&request(3, "wood", 100, Some(200))), None);
+        o.click_field(Field::Min);
+        o.press_handle(true, handle_left(true, 1) + 1.0);
+        o.drag_to(handle_left(true, 9) + 1.0);
+        assert_eq!(o.min.text, "900", "the drag rewrote the minimum");
+        assert!(o.min.selected, "and it stays selected");
+        assert!(o.typed("5"));
+        assert_eq!(o.min.text, "5", "a typed 5 does not make 9005");
+    }
+
+    #[test]
+    fn a_pushed_maximum_without_the_keyboard_is_not_selected() {
+        let mut o = open(Some(&request(3, "wood", 100, Some(200))), None);
+        o.click_field(Field::Min);
+        o.press_handle(true, handle_left(true, 1) + 1.0);
+        o.drag_to(handle_left(true, 9) + 1.0);
+        assert_eq!(o.max.text, "900", "the maximum is pushed along");
+        assert!(!o.max.selected, "a field without the keyboard is not selected");
+    }
+
+    #[test]
+    fn backspace_on_inf_empties_it_and_a_digit_typed_after_is_the_only_text() {
+        let mut o = open(Some(&request(3, "wood", 5, None)), None);
+        o.click_field(Field::Max);
+        assert_eq!(o.max.text, "inf.");
+        assert!(o.backspace());
+        assert_eq!(o.max.text, "", "backspace on inf. empties it");
+        assert!(o.typed("3"));
+        assert_eq!(o.max.text, "3");
+        // Unselected "inf." (no selection) also empties on Backspace.
+        o.max.text = "inf.".to_string();
+        o.max.selected = false;
+        assert!(o.backspace());
+        assert_eq!(o.max.text, "", "and without a selection too");
+    }
+
+    #[test]
+    fn a_typed_number_over_inf_replaces_it_when_the_keyboard_is_in_the_maximum() {
+        let mut o = open(Some(&request(3, "wood", 5, None)), None);
+        o.click_field(Field::Max);
+        assert!(o.typed("300"));
+        assert_eq!(o.max.text, "300", "not inf.300");
+    }
+
+    #[test]
+    fn the_position_arithmetic_saturates_and_never_overflows() {
+        assert_eq!(min_of(10, u32::MAX), u32::MAX);
+        assert_eq!(max_of(5, u32::MAX), Some(u32::MAX));
+        assert_eq!(max_of(11, u32::MAX), None, "11 is none");
     }
 
     #[test]
