@@ -2,7 +2,7 @@
 //! `output`, `fuel`, `burnt` and `modules` slots one after another. The client's hand and clicks know that one list
 //! as `Role::Chest`, and [`Parts`] turns a place in it into the bridge's role and slot, and back.
 
-use unleashed_protocol::{Command, GuiState, Role, SlotList};
+use unleashed_protocol::{Command, GuiState, ItemId, Role, SlotList};
 
 /// The roles of a screen's joined list, in order.
 pub const JOINED_ROLES: [Role; 10] = [
@@ -30,7 +30,7 @@ pub fn screen_slots(screen: &GuiState) -> SlotList {
 }
 
 /// The slot list of `role` in `screen`, None when the screen has no such role.
-fn role_list(screen: &GuiState, role: Role) -> Option<&[Option<(String, u32)>]> {
+fn role_list(screen: &GuiState, role: Role) -> Option<&[Option<(ItemId, u32)>]> {
     screen.slots.iter().find(|(name, _)| name == key(role)).map(|(_, list)| list.as_slice())
 }
 
@@ -122,7 +122,9 @@ mod tests {
     fn screen(roles: Vec<(&str, usize)>) -> GuiState {
         let slots = roles
             .into_iter()
-            .map(|(name, n)| (name.to_string(), (0..n).map(|i| Some((format!("{name}{i}"), 1))).collect()))
+            .map(|(name, n)| {
+                (name.to_string(), (0..n).map(|i| Some((ItemId::normal(&format!("{name}{i}")), 1))).collect())
+            })
             .collect();
         GuiState { slots, ..Default::default() }
     }
@@ -132,7 +134,7 @@ mod tests {
         let chest = screen(vec![("chest", 3)]);
         assert_eq!(screen_slots(&chest).len(), 3);
         let machine = screen(vec![("modules", 1), ("input", 2), ("output", 1), ("fuel", 1)]);
-        let names: Vec<String> = screen_slots(&machine).into_iter().flatten().map(|(n, _)| n).collect();
+        let names: Vec<String> = screen_slots(&machine).into_iter().flatten().map(|(n, _)| n.to_string()).collect();
         assert_eq!(names, ["input0", "input1", "output0", "fuel0", "modules0"], "input, output, fuel, burnt, modules");
     }
 

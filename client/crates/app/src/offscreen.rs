@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use glam::DVec2;
+use unleashed_protocol::ItemId;
 use unleashed_render::Renderer;
 use unleashed_world::CHUNK_SIZE;
 
@@ -85,7 +86,7 @@ pub fn run(req: Request) -> Result<()> {
     // Captures compare against the game's own frame of the same tick: movers are drawn at the tick.
     game.glide_movers = false;
     game.playing = false;
-    game.hand.item = req.hand.clone();
+    game.hand.item = req.hand.as_deref().map(ItemId::normal);
 
     let mut camera = Camera::new();
     camera.centre = req.at;

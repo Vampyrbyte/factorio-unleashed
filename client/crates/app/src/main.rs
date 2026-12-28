@@ -61,7 +61,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use glam::DVec2;
 use unleashed_assets::DeathWords;
-use unleashed_protocol::{Amount, Command, Grid, Role, Target};
+use unleashed_protocol::{Amount, Command, Grid, ItemId, Role, Target};
 use unleashed_render::{Lighting, PresentMode, Renderer, UiQuad};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -1313,7 +1313,7 @@ impl App {
                 let index = *pages[page].rows.get(row)?.get(col)?;
                 let name = items.list().get(index)?.name.as_str();
                 let subject = match open.source {
-                    picker::Source::Items => tooltip::Subject::Item(name.to_string()),
+                    picker::Source::Items => tooltip::Subject::Item(ItemId::normal(name)),
                     picker::Source::Targets => tooltip::Subject::Title(words.entity(name).to_string()),
                     picker::Source::Fluids => tooltip::Subject::Title(words.fluid(name).to_string()),
                 };
@@ -1754,7 +1754,7 @@ impl App {
         match over_slot.as_ref() {
             Some((slot, item, count)) if pipette => {
                 let target = quickbar::Target { slot: *slot, item, count: *count };
-                let actions = quickbar::q_over(game.hand.item.as_deref(), target);
+                let actions = quickbar::q_over(game.hand.item.as_ref().map(ItemId::name), target);
                 game.apply_bar(&actions);
             }
             _ if clear || pipette => game.clear_or_pipette(clear, pipette),
@@ -1956,7 +1956,7 @@ impl App {
                     items: &game.world.quickbar,
                     pages: &game.world.quickbar_pages,
                     main: &game.world.main_slots,
-                    hand: game.hand.item.as_deref(),
+                    hand: game.hand.item.as_ref().map(ItemId::name),
                     cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
                 };
                 let show = !self.opts.spectate && dead.is_none() && game.playing;
@@ -2195,9 +2195,9 @@ impl App {
                 }
                 changed |= dialog_was || !self.request_quads.is_empty() || !self.dialog_quads.is_empty();
                 // The item in the hand hangs at the mouse while the mouse is over the interface.
-                let held_item = game.hand.item.as_deref().zip(over_ui.then_some([self.cursor.x, self.cursor.y]));
-                let shown =
-                    held_item.map(|(item, at)| (item, inventory::hand_count(&game.hand, &game.world.main_slots), at));
+                let held_item = game.hand.item.as_ref().zip(over_ui.then_some([self.cursor.x, self.cursor.y]));
+                let shown = held_item
+                    .map(|(item, at)| (item.name(), inventory::hand_count(&game.hand, &game.world.main_slots), at));
                 changed |= self.hand_item.update(ui, renderer, game.gui_db(), shown, window.scale_factor());
                 let tip_view = tooltip::View {
                     window: renderer.size(),
@@ -2446,7 +2446,7 @@ enum Work {
     Put {
         command: Command,
         log: String,
-        item: String,
+        item: ItemId,
         size: (u32, u32),
         at: (u32, u32),
         left: u32,
@@ -2455,11 +2455,11 @@ enum Work {
     TakeHand {
         command: Command,
         log: String,
-        item: String,
+        item: ItemId,
         slot: u32,
     },
     /// The hand takes this item from the inventory (Q over a piece).
-    Hand(String),
+    Hand(ItemId),
     /// A plain press on a character's main slot: the window's own click there (see `window_slot`).
     Slot {
         button: MouseButton,
@@ -2751,7 +2751,7 @@ impl App {
                     let piece = equipment::piece_at(&grid, i, j)?;
                     let item = game.gui_db()?.equipment.get(&piece.name)?.item.clone()?;
                     Some(tooltip::Target {
-                        subject: tooltip::Subject::Item(item),
+                        subject: tooltip::Subject::Item(ItemId::normal(&item)),
                         anchor: geometry.cell(i, j),
                         shift: 0.0,
                     })
@@ -2840,7 +2840,7 @@ impl App {
                 chest::Hit::Setting(part @ settings::Part::Filter(n)) if game.hand.item.is_none() => {
                     let item = self.chest_settings()?.filter(n)?.to_string();
                     Some(tooltip::Target {
-                        subject: tooltip::Subject::Item(item),
+                        subject: tooltip::Subject::Item(ItemId::normal(&item)),
                         anchor: layout.setting(part)?,
                         shift: 0.0,
                     })
@@ -2923,7 +2923,11 @@ impl App {
         let index = quickbar::slot_index(&game.world.quickbar_pages, row, col);
         let name = game.world.quickbar.get(index).filter(|name| !name.is_empty())?;
         let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows);
-        Some(tooltip::Target { subject: tooltip::Subject::Item(name.clone()), anchor: bar.slot(row, col), shift: 0.0 })
+        Some(tooltip::Target {
+            subject: tooltip::Subject::Item(ItemId::normal(name)),
+            anchor: bar.slot(row, col),
+            shift: 0.0,
+        })
     }
 
     /// Whether the character window is open and can be seen: then it has the mouse everywhere.
@@ -3040,7 +3044,7 @@ impl App {
         let unit = screen.unit;
         let button = quickbar_button(button);
         let held = self.game.as_ref().and_then(|game| game.hand.item.clone());
-        match settings::press(&settings, unit, part, button, with, held.as_deref()) {
+        match settings::press(&settings, unit, part, button, with, held.as_ref().map(ItemId::name)) {
             settings::Action::Nothing => {}
             settings::Action::Pick(slot) => self.open_picker(settings.filter_source(), slot),
             settings::Action::PickOnRelease(slot) => self.target_press = Some((unit, slot)),
@@ -3258,7 +3262,7 @@ impl App {
             None => self.game.as_ref().and_then(|g| g.hand.item.clone()),
         };
         let requests = self.section_requests(section);
-        if let Some(other) = hand.as_deref().and_then(|name| request::conflict_slot(&requests, name, slot)) {
+        if let Some(other) = hand.as_ref().and_then(|item| request::conflict_slot(&requests, item.name(), slot)) {
             self.conflict(other);
             return;
         }
@@ -3270,7 +3274,7 @@ impl App {
                 section,
                 slot,
                 current.as_ref(),
-                hand.as_deref(),
+                hand.as_ref().map(ItemId::name),
                 &self.picker_items[picker::Source::Items.index()],
                 &stack_of,
             )
@@ -3898,7 +3902,8 @@ impl App {
                 return Work::Nothing;
             }
             let Some(equipment::Hit::Cell(i, j)) = hit else { return Work::Nothing };
-            let Some(item) = equipment::piece_at(grid, i, j).and_then(|p| gui.equipment.get(&p.name)?.item.clone())
+            let Some(item) = equipment::piece_at(grid, i, j)
+                .and_then(|p| Some(ItemId::new(&gui.equipment.get(&p.name)?.item.clone()?, &p.quality)))
             else {
                 return Work::Nothing;
             };
@@ -3908,7 +3913,7 @@ impl App {
         if let Some(equipment::Hit::Slot(n)) = hit
             && !matches!(with, inventory::Modifiers::None)
         {
-            let item = main.get(n as usize - 1).and_then(|s| s.as_ref()).map(|(name, _)| name.clone());
+            let item = main.get(n as usize - 1).and_then(|s| s.as_ref()).map(|(item, _)| item.clone());
             let how = match (with, button) {
                 (inventory::Modifiers::Shift, MouseButton::Left) => (Amount::Stack, "stack"),
                 (inventory::Modifiers::Shift, MouseButton::Right) => (Amount::HalfStack, "half-stack"),
@@ -3917,8 +3922,8 @@ impl App {
                 _ => return Work::Nothing,
             };
             return match item {
-                Some(item) if equipment::equipment_of(gui, &item).is_some() => Work::Send(
-                    Command::EquipPut { unit, slot: n, item: item.clone(), at: None, how: how.0 },
+                Some(item) if equipment::equipment_of(gui, item.name()).is_some() => Work::Send(
+                    Command::EquipPut { unit, slot: n, item: item.name().to_string(), at: None, how: how.0 },
                     format!("window: equipment put {item} {}", how.1),
                 ),
                 _ => Work::Nothing,
@@ -3929,7 +3934,7 @@ impl App {
             return Work::Slot { button, slot };
         }
         let hand_item = game.hand.item.clone();
-        let hand = equipment::hand_of(gui, hand_item.as_deref());
+        let hand = equipment::hand_of(gui, hand_item.as_ref());
         let cells = point.map_or((0.0, 0.0), |p| geometry.cells_under(p));
         let action = equipment::click(&equipment::Press {
             hit,
@@ -3949,12 +3954,18 @@ impl App {
             ),
             equipment::Action::Put { at } => {
                 let equipment::InHand::Equipment { item, w, h } = hand else { return Work::Nothing };
-                let slot = hand::slot_of(&game.hand, main, item).unwrap_or(0);
+                let Some(slot) = hand::command_slot(&game.hand, main, item) else { return Work::Nothing };
                 let left = game.hand.shown_stack(main).map_or(0, |s| s.n).saturating_sub(1);
                 Work::Put {
-                    command: Command::EquipPut { unit, slot, item: item.to_string(), at: Some(at), how: Amount::One },
+                    command: Command::EquipPut {
+                        unit,
+                        slot,
+                        item: item.name().to_string(),
+                        at: Some(at),
+                        how: Amount::One,
+                    },
                     log: format!("window: equipment put {item} at {},{}", at.0, at.1),
-                    item: item.to_string(),
+                    item: item.clone(),
                     size: (w, h),
                     at,
                     left,
@@ -3980,6 +3991,7 @@ impl App {
                 let Some(item) = gui.equipment.get(&piece.name).and_then(|l| l.item.clone()) else {
                     return Work::Nothing;
                 };
+                let item = ItemId::new(&item, &piece.quality);
                 // The first empty main slot that no other item is filtered to.
                 let free = (1..=main.len() as u32).find(|&slot| {
                     main[slot as usize - 1].is_none()
@@ -4008,7 +4020,7 @@ impl App {
             return;
         };
         let Some(game) = self.game.as_ref() else { return };
-        if game.hand.item.as_deref() != Some(drag.item.as_str()) || drag.left == 0 {
+        if game.hand.item.as_ref() != Some(&drag.item) || drag.left == 0 {
             self.equipment_drag = None;
             return;
         }
@@ -4018,9 +4030,14 @@ impl App {
         let Some(geometry) = self.equipment_geometry(game, &grid) else { return };
         let cells = geometry.cells_under((self.cursor.x, self.cursor.y));
         let Some(at) = equipment::drag_place(&grid, cells, drag.size, &drag.placed) else { return };
-        let slot = hand::slot_of(&game.hand, &game.world.main_slots, &drag.item).unwrap_or(0);
-        let command =
-            Command::EquipPut { unit: grid.unit, slot, item: drag.item.clone(), at: Some(at), how: Amount::One };
+        let Some(slot) = hand::command_slot(&game.hand, &game.world.main_slots, &drag.item) else { return };
+        let command = Command::EquipPut {
+            unit: grid.unit,
+            slot,
+            item: drag.item.name().to_string(),
+            at: Some(at),
+            how: Amount::One,
+        };
         let log = format!("window: equipment put {} at {},{}", drag.item, at.0, at.1);
         if let Some(game) = self.game.as_mut() {
             game.send(command);
@@ -4489,7 +4506,7 @@ impl App {
         let game = self.game.as_ref()?;
         let index = quickbar::slot_index(&game.world.quickbar_pages, row, col);
         let item = game.world.quickbar.get(index).cloned().unwrap_or_default();
-        let count = hand::count(&game.world.main_slots, &item);
+        let count = hand::count(&game.world.main_slots, &ItemId::normal(&item));
         Some((index as u32 + 1, item, count))
     }
 
@@ -4526,8 +4543,14 @@ impl App {
             // The item the hand's source slot holds now (the game window may have changed it since).
             let from_now =
                 game.hand.from_slot.and_then(|s| game.world.quickbar.get(s as usize - 1).cloned()).unwrap_or_default();
-            let actions =
-                quickbar::click(button, modified, game.hand.item.as_deref(), game.hand.from_slot, &from_now, target);
+            let actions = quickbar::click(
+                button,
+                modified,
+                game.hand.item.as_ref().map(ItemId::name),
+                game.hand.from_slot,
+                &from_now,
+                target,
+            );
             let before = game.hand.clone();
             game.apply_bar(&actions);
             // As the keys do: the count a fast transfer left is forgotten once the hand's item changes.
@@ -4700,8 +4723,8 @@ fn drop_one(game: &mut Game, at: [f64; 2]) {
 /// damaged building under the cursor is repaired, and letting go stops it. A repair tool has no preview, so
 /// `build_with_hand` builds nothing with it.
 fn repair_with_hand(game: &mut Game, c: &mut Controls, now: Instant) {
-    let target = match game.hand.item.as_deref() {
-        Some(item) if c.build.is_some() && game.world.repair_tools.contains(item) => {
+    let target = match game.hand.item.as_ref() {
+        Some(item) if c.build.is_some() && game.world.repair_tools.contains(item.name()) => {
             game.building_target().filter(|t| game.world.health.contains_key(&t.unit))
         }
         _ => None,
@@ -4709,11 +4732,18 @@ fn repair_with_hand(game: &mut Game, c: &mut Controls, now: Instant) {
     let Some(due) = c.repair.due(now, target) else { return };
     let command = match due {
         Some(target) => {
-            let item = game.hand.item.clone().unwrap_or_default();
+            let (item, quality) = match &game.hand.item {
+                Some(item) => (item.name().to_string(), item.quality().map(String::from)),
+                None => (String::new(), None),
+            };
             let slot = game.hand_hs();
-            Command::Repair { target: Some(target), item, slot }
+            // Another quality's tool with no slot can't be found by the bridge: nothing is sent.
+            if slot.is_none() && quality.is_some() {
+                return;
+            }
+            Command::Repair { target: Some(target), item, quality, slot }
         }
-        None => Command::Repair { target: None, item: String::new(), slot: None },
+        None => Command::Repair { target: None, item: String::new(), quality: None, slot: None },
     };
     game.send(command);
 }
@@ -4734,11 +4764,15 @@ fn throw_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, at: 
     if !c.use_hold.due(now, capsule, distance) {
         return;
     }
-    let item = game.hand.item.clone().unwrap_or_default();
+    let Some(item) = game.hand.item.clone() else { return };
     let slot = game.hand_hs();
+    // Another quality's capsule with no slot can't be found by the bridge: nothing is thrown.
+    if slot.is_none() && !item.is_normal() {
+        return;
+    }
     let spot = if capsule.on_self { me } else { at };
     log::info!("used {item}");
-    game.send(Command::Throw { item, x: spot[0], y: spot[1], slot });
+    game.send(Command::Throw { item: item.name().to_string(), x: spot[0], y: spot[1], slot });
     game.forget_hand_left();
 }
 
@@ -4812,7 +4846,7 @@ fn lay_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, shift:
         return;
     }
     let laying = !ghost_builds(c.build, shift);
-    let slot = hand::slot_of(&game.hand, &game.world.main_slots, &floor.item);
+    let slot = game.hand_hs();
     // Each brush's verdicts come from the preview's own code, at the brush's centre, as the cursor there would give.
     let brushes = floor_brush::laid(c.floor_drag, floor.origin, floor.n, pressed, laying && slot.is_some(), |brush| {
         game.floor_preview(floor_brush::centre_at(brush, floor.n), me, false)
@@ -4820,7 +4854,14 @@ fn lay_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>, shift:
     });
     for brush in brushes {
         let [x, y] = floor_brush::centre(brush, floor.n);
-        game.send(Command::LayFloor { item: floor.item.clone(), x, y, n: floor.n, turned: floor.turned, slot });
+        game.send(Command::LayFloor {
+            item: floor.item.name().to_string(),
+            x,
+            y,
+            n: floor.n,
+            turned: floor.turned,
+            slot,
+        });
     }
     c.floor_drag = Some(floor.origin);
 }
@@ -5014,6 +5055,8 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use unleashed_protocol::ItemId;
+
     use super::*;
 
     #[test]
@@ -5035,7 +5078,7 @@ mod tests {
 
     #[test]
     fn a_tip_line_names_the_kind_and_the_data_name_or_none() {
-        assert_eq!(tip_name(Some(&tooltip::Subject::Item("iron-plate".into()))), "item iron-plate");
+        assert_eq!(tip_name(Some(&tooltip::Subject::Item(ItemId::normal("iron-plate")))), "item iron-plate");
         assert_eq!(tip_name(Some(&tooltip::Subject::Recipe("transport-belt".into()))), "recipe transport-belt");
         assert_eq!(tip_name(Some(&tooltip::Subject::Group("combat".into()))), "group combat");
         assert_eq!(tip_name(None), "none");
@@ -5050,7 +5093,7 @@ mod tests {
     }
 
     fn slots() -> Vec<Slot> {
-        vec![Some(("transport-belt".into(), 30)), None, Some(("transport-belt".into(), 7))]
+        vec![Some((ItemId::normal("transport-belt"), 30)), None, Some((ItemId::normal("transport-belt"), 7))]
     }
 
     #[test]
@@ -5076,14 +5119,14 @@ mod tests {
     #[test]
     fn the_log_names_the_hands_item_and_how_many_are_held() {
         let empty = Hand::default();
-        let belt = Hand { item: Some("transport-belt".into()), ..Hand::default() };
+        let belt = Hand { item: Some(ItemId::normal("transport-belt")), ..Hand::default() };
         assert_eq!(hand_line(&empty, &belt, &slots()).as_deref(), Some("hand: transport-belt (37 in the inventory)"));
         assert_eq!(hand_line(&belt, &empty, &slots()).as_deref(), Some("hand: empty"));
     }
 
     #[test]
     fn the_log_says_when_the_hand_flips_and_nothing_else_changes() {
-        let plain = Hand { item: Some("pump-item".into()), ..Hand::default() };
+        let plain = Hand { item: Some(ItemId::normal("pump-item")), ..Hand::default() };
         let flipped = Hand { mirror: true, ..plain.clone() };
         assert_eq!(hand_line(&plain, &flipped, &[]).as_deref(), Some("hand: flipped"));
         assert_eq!(hand_line(&flipped, &plain, &[]).as_deref(), Some("hand: unflipped"));

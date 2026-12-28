@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use unleashed_assets::Words;
 use unleashed_assets::gui::{BarStyle, GuiDb, Look};
-use unleashed_protocol::{GuiState, Logistics, Role};
+use unleashed_protocol::{GuiState, ItemId, Logistics, Role};
 use unleashed_render::{Renderer, UiQuad};
 use unleashed_world::Parts;
 
@@ -672,7 +672,7 @@ struct Key {
     hit: Option<Hit>,
     stack: Option<HandStack>,
     main: Vec<Slot>,
-    filters: Vec<(u32, String)>,
+    filters: Vec<(u32, ItemId)>,
     chest: Vec<Slot>,
     status: String,
     bar: Option<u32>,
@@ -708,7 +708,7 @@ pub struct View<'a> {
     pub bar_height: f64,
     /// The character's main inventory and its filters.
     pub main: &'a [Slot],
-    pub filters: &'a [(u32, String)],
+    pub filters: &'a [(u32, ItemId)],
     pub hand: &'a Hand,
     /// The mouse in window pixels, None when it is outside the window.
     pub cursor: Option<(f64, f64)>,
@@ -1094,7 +1094,7 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
     inventory::close_button(ui, out, gui, &mut glow, layout.close(), key.hit == Some(Hit::Close), s);
     for (i, item) in view.main.iter().enumerate().filter(|_| !layout.alone()) {
         let slot = i as u32 + 1;
-        let filter = view.filters.iter().find(|(f, _)| *f == slot).map(|(_, item)| item.as_str());
+        let filter = view.filters.iter().find(|(f, _)| *f == slot).map(|(_, item)| item);
         let hovered = key.hit == Some(Hit::Slot { role: Role::Main, slot });
         let held = shown(key.stack, Role::Main, slot, count_of(item));
         let look = inventory::character_look(gui, filter.is_some(), hovered, held.selected);
@@ -1415,6 +1415,8 @@ pub(crate) const EMPTY_ALPHA: f32 = 0.25;
 
 #[cfg(test)]
 mod tests {
+    use unleashed_protocol::ItemId;
+
     use super::*;
 
     #[test]
@@ -1684,11 +1686,11 @@ mod tests {
             proto: 3,
             kind: "container".into(),
             status: None,
-            slots: vec![("trash".into(), vec![]), ("chest".into(), vec![Some(("stone".into(), 3)), None])],
+            slots: vec![("trash".into(), vec![]), ("chest".into(), vec![Some((ItemId::normal("stone"), 3)), None])],
             bar: None,
             ..Default::default()
         };
-        assert_eq!(chest_slots(&screen), Some(&[Some(("stone".to_string(), 3)), None][..]));
+        assert_eq!(chest_slots(&screen), Some(&[Some((ItemId::normal("stone"), 3)), None][..]));
         let none = GuiState { slots: vec![("trash".into(), vec![])], ..screen };
         assert_eq!(chest_slots(&none), None);
     }

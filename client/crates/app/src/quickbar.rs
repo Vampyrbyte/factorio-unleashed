@@ -3,6 +3,7 @@
 //! goes through `ui` with the interface's styles, and is made again only when what it shows has changed.
 
 use unleashed_assets::gui::GuiDb;
+use unleashed_protocol::ItemId;
 use unleashed_render::{Renderer, UiQuad};
 
 use crate::hand::{Slot, count};
@@ -335,7 +336,11 @@ impl Bar {
         };
         let layout = Layout::new(view.window, view.scale, view.rows);
         let hit = view.cursor.and_then(|p| layout.hit(p));
-        let counts = view.items.iter().map(|name| if name.is_empty() { 0 } else { count(view.main, name) }).collect();
+        let counts = view
+            .items
+            .iter()
+            .map(|name| if name.is_empty() { 0 } else { count(view.main, &ItemId::normal(name)) })
+            .collect();
         let key = Key {
             window: view.window,
             scale: view.scale,

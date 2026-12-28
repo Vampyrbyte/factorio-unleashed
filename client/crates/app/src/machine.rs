@@ -771,13 +771,13 @@ fn part_cell(
 mod tests {
     use super::*;
     use crate::settings;
-    use unleashed_protocol::Craft;
+    use unleashed_protocol::{Craft, ItemId};
 
     fn part(name: &str, amount: f64) -> Part {
         Part { fluid: false, name: name.into(), amount }
     }
 
-    fn slots(role: &str, n: usize) -> (String, Vec<Option<(String, u32)>>) {
+    fn slots(role: &str, n: usize) -> (String, Vec<Option<(ItemId, u32)>>) {
         (role.to_string(), vec![None; n])
     }
 

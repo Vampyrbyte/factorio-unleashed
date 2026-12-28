@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
     CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, FloorItem,
-    Grid, GroundItem, GuiState, Guns, NamedProtos, PickedUp, QueueEntry, Recipe, ServerMsg, Sky, States,
+    Grid, GroundItem, GuiState, Guns, ItemId, NamedProtos, PickedUp, QueueEntry, Recipe, ServerMsg, Sky, States,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -323,11 +323,11 @@ pub struct World {
     /// Each quickbar row's page, the top row first (`[quickbar_page]` until the bridge says more).
     pub quickbar_pages: Vec<u32>,
     /// The main inventory's slots (`slots`), None for an empty one.
-    pub main_slots: Vec<Option<(String, u32)>>,
+    pub main_slots: Vec<Option<(ItemId, u32)>>,
     /// The trash slots (`slots`' `trash`), None for an empty one; empty when the character has none.
-    pub trash_slots: Vec<Option<(String, u32)>>,
-    /// The main inventory's slot filters (`slots`' `fl`): (slot 1-based, item).
-    pub main_filters: Vec<(u32, String)>,
+    pub trash_slots: Vec<Option<(ItemId, u32)>>,
+    /// The main inventory's slot filters (`slots`' `fl`): (slot 1-based, item and quality).
+    pub main_filters: Vec<(u32, ItemId)>,
     /// The character's guns and their ammo (`guns`); None until the bridge sends them, and after a new session.
     pub guns: Option<Guns>,
     /// The open machine screen (`gui`), the last one the bridge sent; None when none is open. A `closed` for its
@@ -349,7 +349,7 @@ pub struct World {
     /// The technology being researched and its progress in thousandths (`rs`); None when none is.
     pub research: Option<(String, u32)>,
     /// The open screen's joined slot list (see [`screen_slots`]); empty when no screen is open.
-    pub screen_slots: Vec<Option<(String, u32)>>,
+    pub screen_slots: Vec<Option<(ItemId, u32)>>,
 }
 
 /// A recipe list being collected from its parts: how many parts it has, the last part that came, and the recipes so far.
@@ -1579,7 +1579,7 @@ mod tests {
         assert_eq!(w.quickbar[0], "iron-chest");
         let slots = unleashed_protocol::parse_line(r#"{"t":"slots","l":{"main":[["iron-plate",50],0]}}"#).unwrap();
         w.apply(slots.tick, &slots.msg);
-        assert_eq!(w.main_slots, vec![Some(("iron-plate".to_string(), 50)), None]);
+        assert_eq!(w.main_slots, vec![Some((ItemId::normal("iron-plate"), 50)), None]);
         let none = unleashed_protocol::parse_line(r#"{"t":"slots","l":{}}"#).unwrap();
         w.apply(none.tick, &none.msg);
         assert_eq!(w.main_slots.len(), 2);
@@ -1593,8 +1593,8 @@ mod tests {
         )
         .unwrap();
         w.apply(first.tick, &first.msg);
-        assert_eq!(w.trash_slots, vec![Some(("stone".to_string(), 3))]);
-        assert_eq!(w.main_filters, [(1, "iron-plate".to_string())]);
+        assert_eq!(w.trash_slots, vec![Some((ItemId::normal("stone"), 3))]);
+        assert_eq!(w.main_filters, [(1, ItemId::normal("iron-plate"))]);
         // A message with only the trash keeps the main inventory and its filters.
         let trash = unleashed_protocol::parse_line(r#"{"t":"slots","l":{"trash":[0]}}"#).unwrap();
         w.apply(trash.tick, &trash.msg);

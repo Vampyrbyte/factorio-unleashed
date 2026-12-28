@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use unleashed_assets::gui::GuiDb;
-use unleashed_protocol::{Command, Request};
+use unleashed_protocol::{Command, Request, is_normal_quality};
 use unleashed_render::{Renderer, UiQuad};
 
 use crate::chooser;
@@ -126,8 +126,14 @@ pub fn max_value(text: &str) -> Option<u32> {
 }
 
 /// The slot of the section (other than `slot`) that already asks for `item`, if one does.
+///
+/// The pick is normal, so it conflicts with a request of normal quality and with one of any quality (`""`), not with
+/// another quality's.
 pub fn conflict_slot(requests: &[Request], item: &str, slot: u32) -> Option<u32> {
-    requests.iter().find(|r| r.item == item && r.slot != slot).map(|r| r.slot)
+    requests
+        .iter()
+        .find(|r| r.item == item && r.slot != slot && (r.quality.is_empty() || is_normal_quality(&r.quality)))
+        .map(|r| r.slot)
 }
 
 /// Whether the click on `name` is the second one of a double click: the last choice was the same name less than 0.4 s
@@ -1070,5 +1076,23 @@ mod tests {
         let mut o = open(None, None);
         o.wheel(&g, (g.rect[0] + 20.0, g.rect[1] + 20.0), 1, &items);
         assert_eq!(o.panel.scroll(0, 3), 0);
+    }
+
+    #[test]
+    fn a_normal_pick_conflicts_with_normal_and_any_quality_only() {
+        let normal = request(2, "wood", 5, None);
+        let any = Request { quality: String::new(), ..request(3, "wood", 5, None) };
+        let uncommon = Request { quality: "uncommon".into(), ..request(4, "wood", 5, None) };
+        assert_eq!(conflict_slot(std::slice::from_ref(&normal), "wood", 9), Some(2));
+        assert_eq!(
+            conflict_slot(std::slice::from_ref(&any), "wood", 9),
+            Some(3),
+            "any quality conflicts with every one"
+        );
+        assert_eq!(
+            conflict_slot(std::slice::from_ref(&uncommon), "wood", 9),
+            None,
+            "an uncommon request is no conflict"
+        );
     }
 }

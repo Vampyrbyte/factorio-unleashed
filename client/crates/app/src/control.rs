@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use unleashed_assets::CapsuleLook;
-use unleashed_protocol::{Command, ShootMode, Target};
+use unleashed_protocol::{Command, ItemId, ShootMode, Target};
 
 use crate::belt_drag::BeltDrag;
 use crate::hand::Drag;
@@ -86,7 +86,7 @@ impl RepairHold {
 pub struct FastDrag {
     pub half: bool,
     /// The item the hand held at the press: it is put in. None: the hand was empty, and items are taken out.
-    pub item: Option<String>,
+    pub item: Option<ItemId>,
     /// Whether an entity was sent yet: the first one names the stack's size.
     pub started: bool,
     /// The entities sent, so each is sent once as the cursor comes to it.
@@ -95,7 +95,7 @@ pub struct FastDrag {
 
 impl FastDrag {
     /// A drag that has sent nothing yet.
-    pub fn start(half: bool, item: Option<String>) -> Self {
+    pub fn start(half: bool, item: Option<ItemId>) -> Self {
         Self { half, item, started: false, each: EachEntity::default() }
     }
 
@@ -595,7 +595,7 @@ mod tests {
 
     #[test]
     fn a_fast_drag_sends_each_entity_once_as_the_cursor_comes_to_it() {
-        let mut d = FastDrag::start(false, Some("explosives".into()));
+        let mut d = FastDrag::start(false, Some(ItemId::normal("explosives")));
         assert_eq!(d.due(Some(tgt(1))), Some(tgt(1)));
         assert_eq!(d.due(Some(tgt(1))), None, "still on the same entity");
         assert_eq!(d.due(None), None, "over nothing changes nothing");

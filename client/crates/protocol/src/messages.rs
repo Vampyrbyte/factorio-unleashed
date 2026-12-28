@@ -243,8 +243,59 @@ pub struct GunSlot {
     pub magazine_size: u32,
 }
 
+/// What a stack holds: its item's prototype name and its quality. A stack is the same as another only when both
+/// are the same. `None` quality is normal, the game's default: the bridge sends `""` or `"normal"` for it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ItemId {
+    name: String,
+    quality: Option<String>,
+}
+
+impl ItemId {
+    /// The item `name` of quality `quality` (`""` and `"normal"` both mean normal).
+    pub fn new(name: &str, quality: &str) -> Self {
+        let quality = (!is_normal_quality(quality)).then(|| quality.to_string());
+        Self { name: name.to_string(), quality }
+    }
+
+    /// The item `name` of normal quality.
+    pub fn normal(name: &str) -> Self {
+        Self { name: name.to_string(), quality: None }
+    }
+
+    /// The item's prototype name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the item is of normal quality.
+    pub fn is_normal(&self) -> bool {
+        self.quality.is_none()
+    }
+
+    /// The quality's name, None for normal.
+    pub fn quality(&self) -> Option<&str> {
+        self.quality.as_deref()
+    }
+}
+
+impl std::fmt::Display for ItemId {
+    /// The name, and `name (quality)` when the item is not normal.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.quality {
+            Some(quality) => write!(f, "{} ({quality})", self.name),
+            None => f.write_str(&self.name),
+        }
+    }
+}
+
+/// Whether a quality name on the wire means normal (`""` or `"normal"`).
+pub fn is_normal_quality(quality: &str) -> bool {
+    quality.is_empty() || quality == "normal"
+}
+
 /// One inventory's slots as `slots` gives them: `Some((item, count))` for a stack, None for an empty slot.
-pub type SlotList = Vec<Option<(String, u32)>>;
+pub type SlotList = Vec<Option<(ItemId, u32)>>;
 
 /// The open machine screen (`gui`): the entity's unit, prototype id and kind (`container` for a chest...), its
 /// status (`status`, None when the bridge gives none), its inventories by role (`slots`, each as `slots` gives its
@@ -375,8 +426,8 @@ pub struct Grid {
     pub roboport: Option<Roboport>,
 }
 
-/// One piece of equipment in a grid (`l`): its name, its top left cell and its size in cells. A ghost is planned,
-/// not there yet.
+/// One piece of equipment in a grid (`l`): its name, its top left cell, its size in cells and its quality. A ghost
+/// is planned, not there yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Equipped {
     pub name: String,
@@ -384,6 +435,8 @@ pub struct Equipped {
     pub y: u32,
     pub w: u32,
     pub h: u32,
+    /// The piece's quality name as the bridge sends it (`normal` for normal).
+    pub quality: String,
     pub ghost: bool,
 }
 
@@ -893,11 +946,12 @@ pub enum ServerMsg {
         items: Vec<String>,
     },
     /// `slots`: the main inventory's slots in order (None empty), when the message has `main`; the trash slots
-    /// the same when it has `trash`; and the main inventory's slot filters (`fl`: slot, item), empty when there are none.
+    /// the same when it has `trash`; and the main inventory's slot filters (`fl`: slot, item and quality), empty when
+    /// there are none.
     Slots {
-        main: Option<Vec<Option<(String, u32)>>>,
-        trash: Option<Vec<Option<(String, u32)>>>,
-        filters: Vec<(u32, String)>,
+        main: Option<Vec<Option<(ItemId, u32)>>>,
+        trash: Option<Vec<Option<(ItemId, u32)>>>,
+        filters: Vec<(u32, ItemId)>,
     },
     /// `rdet`: one part of the hand-craftable recipes, `part` counting from 1 of `parts`.
     RecipeDetails {
@@ -1192,32 +1246,41 @@ fn entity_ref(v: &Value) -> Result<EntityRef> {
 
 /// `slots`' inventory `role` (`l.main` or `l.trash`): each `[item, count, ...]` as `Some((item, count))`, anything
 /// else (an empty slot's `0`, a malformed entry) as `None`. `None` when there is no such list.
-fn main_slots(v: &Value, role: &str) -> Option<Vec<Option<(String, u32)>>> {
+fn main_slots(v: &Value, role: &str) -> Option<Vec<Option<(ItemId, u32)>>> {
     let list = v.get("l")?.get(role)?.as_array()?;
     Some(slot_list(list))
 }
 
-/// One inventory's slot list, as `slots` gives it: each `[item, count, ...]` as `Some((item, count))`, anything
-/// else (an empty slot's `0`, a malformed entry) as `None`.
+/// One inventory's slot list, as `slots` gives it: each `[item, count, quality]` (the quality left out for
+/// normal) as `Some((item, count))`, anything else (an empty slot's `0`, a malformed entry) as `None`.
 fn slot_list(list: &[Value]) -> SlotList {
     list.iter()
         .map(|slot| {
             let a = slot.as_array()?;
-            let item = a.first()?.as_str()?.to_string();
+            let item = item_id(a)?;
             let count = u32::try_from(a.get(1)?.as_u64()?).ok()?;
             Some((item, count))
         })
         .collect()
 }
 
-/// `slots`' filters `fl`: each `[slot, item]` (slot 1-based) as `(slot, item)`; malformed entries are left out.
-fn slot_filters(v: &Value) -> Vec<(u32, String)> {
+/// The item of a stack's row `[item, count, quality]`: its name at 0 and its quality at 2 (normal when there is none).
+fn item_id(row: &[Value]) -> Option<ItemId> {
+    let name = row.first()?.as_str()?;
+    let quality = row.get(2).and_then(Value::as_str).unwrap_or("");
+    Some(ItemId::new(name, quality))
+}
+
+/// `slots`' filters `fl`: each `[slot, item, quality]` (slot 1-based; the quality left out for normal) as
+/// `(slot, item)`; malformed entries are left out.
+fn slot_filters(v: &Value) -> Vec<(u32, ItemId)> {
     array(v, "fl")
         .iter()
         .filter_map(|f| {
             let a = f.as_array()?;
             let slot = u32::try_from(a.first()?.as_u64()?).ok().filter(|slot| *slot >= 1)?;
-            Some((slot, a.get(1)?.as_str()?.to_string()))
+            let item = ItemId::new(a.get(1)?.as_str()?, a.get(2).and_then(Value::as_str).unwrap_or(""));
+            Some((slot, item))
         })
         .collect()
 }
@@ -1499,6 +1562,7 @@ fn grid(v: &Value) -> Grid {
             y: int(2)?,
             w: int(3)?,
             h: int(4)?,
+            quality: a.get(5).and_then(Value::as_str).unwrap_or("").to_string(),
             ghost: a.get(10).and_then(Value::as_u64).is_some_and(|g| g != 0),
         })
     };
@@ -2319,7 +2383,7 @@ mod tests {
             parse_line(r#"{"t":"slots","l":{"main":[["iron-plate",50],0,["copper-cable",7,"rare"]],"guns":[0]}}"#)
                 .unwrap();
         let ServerMsg::Slots { main, trash, filters } = env.msg else { panic!("not slots") };
-        let want = vec![Some(("iron-plate".to_string(), 50)), None, Some(("copper-cable".to_string(), 7))];
+        let want = vec![Some((ItemId::normal("iron-plate"), 50)), None, Some((ItemId::new("copper-cable", "rare"), 7))];
         assert_eq!((main, trash, filters.len()), (Some(want), None, 0));
         let env = parse_line(r#"{"t":"slots","l":{}}"#).unwrap();
         assert!(matches!(env.msg, ServerMsg::Slots { main: None, trash: None, .. }));
@@ -2331,7 +2395,7 @@ mod tests {
         let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
         assert_eq!((gui.unit, gui.proto, gui.kind.as_str()), (5, 12, "container"));
         assert_eq!((gui.status.as_deref(), gui.bar, gui.closed), (Some("normal"), Some(1), false));
-        let chest = vec![Some(("iron-plate".to_string(), 50)), None];
+        let chest = vec![Some((ItemId::normal("iron-plate"), 50)), None];
         assert!(gui.slots.contains(&("chest".to_string(), chest)), "the chest's slots by role");
         assert!(gui.slots.contains(&("trash".to_string(), Vec::new())), "an empty list is kept");
     }
@@ -2445,7 +2509,18 @@ mod tests {
         let line = r#"{"t":"eq","kind":"veh","u":7,"w":6,"h":8,"l":[["roboport-equipment",0,0,2,2,"normal",0,0,0,0,0],["solar-panel-equipment",2,0,1,1,"normal",0,0,0,0,1]],"sol":60000,"msh":50,"mbat":20000000,"mv":300,"mvon":1,"lm":0,"rb":1,"rp":{"out":57,"limit":50,"spots":6,"side":50}}"#;
         let ServerMsg::Equipment(g) = parse_line(line).unwrap().msg else { panic!("not eq") };
         assert!(g.vehicle && g.unit == 7 && (g.w, g.h) == (6, 8));
-        assert_eq!(g.list[0], Equipped { name: "roboport-equipment".into(), x: 0, y: 0, w: 2, h: 2, ghost: false });
+        assert_eq!(
+            g.list[0],
+            Equipped {
+                name: "roboport-equipment".into(),
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 2,
+                quality: "normal".into(),
+                ghost: false
+            }
+        );
         assert!(g.list[1].ghost, "the last number is 1 for a ghost");
         assert_eq!((g.solar, g.max_shield, g.battery, g.movement), (60000, 50, 20000000, 300));
         assert!(g.movement_on);
@@ -2545,8 +2620,37 @@ mod tests {
         let line = r#"{"t":"slots","l":{"main":[0],"trash":[["stone",20],0]},"fl":[[1,"iron-plate"],[4,"coal"],"bad",[0,"x"]]}"#;
         let ServerMsg::Slots { main, trash, filters } = parse_line(line).unwrap().msg else { panic!("not slots") };
         assert_eq!(main, Some(vec![None]));
-        assert_eq!(trash, Some(vec![Some(("stone".to_string(), 20)), None]));
-        assert_eq!(filters, [(1, "iron-plate".to_string()), (4, "coal".to_string())], "malformed entries are left out");
+        assert_eq!(trash, Some(vec![Some((ItemId::normal("stone"), 20)), None]));
+        assert_eq!(
+            filters,
+            [(1, ItemId::normal("iron-plate")), (4, ItemId::normal("coal"))],
+            "malformed entries are left out"
+        );
+    }
+
+    #[test]
+    fn a_stack_and_a_filter_carry_their_quality_when_it_is_not_normal() {
+        let line = r#"{"t":"slots","l":{"main":[["plate",5,"uncommon"],["plate",5,"normal"],["plate",3]]},"fl":[[2,"plate","rare"],[3,"plate","normal"]]}"#;
+        let ServerMsg::Slots { main, filters, .. } = parse_line(line).unwrap().msg else { panic!("not slots") };
+        assert_eq!(
+            main,
+            Some(vec![
+                Some((ItemId::new("plate", "uncommon"), 5)),
+                Some((ItemId::normal("plate"), 5)),
+                Some((ItemId::normal("plate"), 3)),
+            ])
+        );
+        assert_eq!(filters, [(2, ItemId::new("plate", "rare")), (3, ItemId::normal("plate"))]);
+    }
+
+    #[test]
+    fn item_id_is_name_and_quality_and_shows_the_quality_when_not_normal() {
+        assert_eq!(ItemId::new("plate", ""), ItemId::new("plate", "normal"));
+        assert_ne!(ItemId::normal("plate"), ItemId::new("plate", "rare"));
+        assert_eq!(ItemId::new("plate", "rare").quality(), Some("rare"));
+        assert!(ItemId::new("plate", "normal").is_normal());
+        assert_eq!(ItemId::normal("plate").to_string(), "plate");
+        assert_eq!(ItemId::new("plate", "uncommon").to_string(), "plate (uncommon)");
     }
 
     #[test]

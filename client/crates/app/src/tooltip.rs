@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use unleashed_assets::Words;
 use unleashed_assets::gui::GuiDb;
-use unleashed_protocol::{Part as Ingredient, Recipe};
+use unleashed_protocol::{ItemId, Part as Ingredient, Recipe};
 use unleashed_render::{Renderer, UiQuad};
 
 use crate::hand::Slot;
@@ -100,7 +100,7 @@ pub struct Tip {
 /// What a box is about, as the mouse sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Subject {
-    Item(String),
+    Item(ItemId),
     /// A vehicle's logistic request for an item: what its trunk holds (`held`) against what it needs (`needed`).
     Request {
         item: String,
@@ -192,7 +192,7 @@ pub fn cell_subject(cell: &Cell, words: &Words) -> Option<Subject> {
         return Some(Subject::Title(words.ui("gui", "module").to_string()));
     }
     match &cell.want {
-        Some(want) if !want.fluid => Some(Subject::Item(want.name.clone())),
+        Some(want) if !want.fluid => Some(Subject::Item(ItemId::normal(&want.name))),
         _ => None,
     }
 }
@@ -595,8 +595,9 @@ pub struct View<'a> {
 /// The inventory's contents by item name, for the recipes' rows.
 fn counts_of(main: &[Slot]) -> BTreeMap<String, u32> {
     let mut counts = BTreeMap::new();
-    for (name, n) in main.iter().flatten() {
-        *counts.entry(name.clone()).or_insert(0) += n;
+    // Crafting counts only the normal items: the other qualities are not used in the recipes yet.
+    for (item, n) in main.iter().flatten().filter(|(item, _)| item.is_normal()) {
+        *counts.entry(item.name().to_string()).or_insert(0) += n;
     }
     counts
 }
@@ -644,7 +645,7 @@ fn tips_for(
     counts: &HashMap<String, f64>,
 ) -> Vec<Tip> {
     match subject {
-        Subject::Item(name) => vec![item_tip(name, words, &gui.stack_sizes)],
+        Subject::Item(item) => vec![item_tip(item.name(), words, &gui.stack_sizes)],
         Subject::Request { item, held, needed } => vec![request_tip(item, *held, *needed, words, &gui.stack_sizes)],
         Subject::Group(group) => vec![group_tip(group, words)],
         Subject::Text(text) => vec![Tip { parts: vec![Part::Name(text.clone())] }],
@@ -944,11 +945,11 @@ mod tests {
     #[test]
     fn an_empty_ingredient_product_or_pack_cell_has_its_items_box() {
         let plate = cell(Class::Ingredient, Some(("iron-plate", false)), None);
-        assert_eq!(cell_subject(&plate, &words(&[])), Some(Subject::Item("iron-plate".into())));
+        assert_eq!(cell_subject(&plate, &words(&[])), Some(Subject::Item(ItemId::normal("iron-plate"))));
         let gear = cell(Class::Product, Some(("iron-gear-wheel", false)), None);
-        assert_eq!(cell_subject(&gear, &words(&[])), Some(Subject::Item("iron-gear-wheel".into())));
+        assert_eq!(cell_subject(&gear, &words(&[])), Some(Subject::Item(ItemId::normal("iron-gear-wheel"))));
         let pack = cell(Class::Pack, Some(("automation-science-pack", false)), None);
-        assert_eq!(cell_subject(&pack, &words(&[])), Some(Subject::Item("automation-science-pack".into())));
+        assert_eq!(cell_subject(&pack, &words(&[])), Some(Subject::Item(ItemId::normal("automation-science-pack"))));
     }
 
     #[test]
@@ -1326,5 +1327,15 @@ mod tests {
         assert_eq!(tips.len(), 1, "two products: none");
         let missing = tips_for(&Subject::Recipe("missing".into()), &words, &gui, &recipes, &HashMap::new());
         assert_eq!(missing.len(), 1, "a recipe the world doesn't list: its name alone, no product box");
+    }
+
+    #[test]
+    fn crafting_counts_only_the_normal_items() {
+        let main: Vec<Slot> = vec![
+            Some((ItemId::normal("plate"), 158)),
+            Some((ItemId::new("plate", "uncommon"), 120)),
+            Some((ItemId::new("plate", "rare"), 100)),
+        ];
+        assert_eq!(counts_of(&main).get("plate"), Some(&158));
     }
 }

@@ -5,10 +5,10 @@
 use std::time::{Duration, Instant};
 
 use unleashed_assets::building::{BuildDb, BuildProto};
-use unleashed_protocol::{Command, Role};
+use unleashed_protocol::{Command, ItemId, Role};
 
 /// A main inventory slot as the world keeps it.
-pub type Slot = Option<(String, u32)>;
+pub type Slot = Option<(ItemId, u32)>;
 
 /// The slots a hand stack can be in: the character's main inventory and trash, and the open chest (`chest` empty when
 /// no chest window is open).
@@ -75,8 +75,8 @@ impl Eq for HandStack {}
 /// What the hand holds.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Hand {
-    /// The item in the hand (None: empty).
-    pub item: Option<String>,
+    /// The item in the hand, its name and quality (None: empty).
+    pub item: Option<ItemId>,
     /// The way the hand's entity faces, 16-way.
     pub dir: u8,
     /// Flipped (the build's `m`).
@@ -95,8 +95,9 @@ impl Hand {
     pub fn quickbar(&mut self, key: u8, page: u32, bar: &[String]) {
         let index = (page.clamp(1, 10) - 1) as usize * 10 + (key.clamp(1, 10) - 1) as usize;
         match bar.get(index) {
-            Some(name) if !name.is_empty() && self.item.as_deref() != Some(name.as_str()) => {
-                self.item = Some(name.clone());
+            // The quickbar gives normal items only, so an item of another quality in the hand is taken over.
+            Some(name) if !name.is_empty() && self.item.as_ref() != Some(&ItemId::normal(name)) => {
+                self.item = Some(ItemId::normal(name));
                 self.mirror = false;
                 self.from_slot = Some(index as u32 + 1);
                 self.stack = None;
@@ -113,10 +114,10 @@ impl Hand {
             return Pipette::NothingBuildsIt;
         };
         let items = &db.placed_by[entity];
-        let Some(item) = items.iter().find(|item| count(slots, item) > 0) else {
+        let Some(item) = items.iter().find(|item| count(slots, &ItemId::normal(item)) > 0) else {
             return Pipette::NoneHeld(first.clone());
         };
-        self.item = Some(item.clone());
+        self.item = Some(ItemId::normal(item));
         self.dir = dir;
         self.mirror = mirror && db.entities.get(entity).is_some_and(|p| p.mirrors);
         self.from_slot = None;
@@ -126,7 +127,7 @@ impl Hand {
 
     /// Takes `item` (None empties the hand) from quickbar slot `from` (1 to 100), or from nowhere. A new item
     /// starts unflipped; the same item keeps its flip, and the direction is kept.
-    pub fn take(&mut self, item: Option<String>, from: Option<u32>) {
+    pub fn take(&mut self, item: Option<ItemId>, from: Option<u32>) {
         if item.is_some() && self.item != item {
             self.mirror = false;
         }
@@ -152,7 +153,7 @@ impl Hand {
         if self.stack.is_some() {
             return self.stack;
         }
-        let item = self.item.as_deref()?;
+        let item = self.item.as_ref()?;
         let index = main.iter().position(|slot| matches!(slot, Some((name, n)) if name == item && *n > 0))?;
         let n = main[index].as_ref().map_or(0, |(_, n)| *n);
         Some(HandStack::new(Role::Main, index as u32 + 1, n))
@@ -160,7 +161,7 @@ impl Hand {
 
     /// Holds `item` taken from a slot of the character window: `stack` is where it came from and how much of it.
     /// Taking it forgets the quickbar slot it came from, as any take does.
-    pub fn hold(&mut self, item: String, stack: HandStack) {
+    pub fn hold(&mut self, item: ItemId, stack: HandStack) {
         self.take(Some(item), None);
         self.stack = Some(stack);
     }
@@ -175,8 +176,8 @@ impl Hand {
     }
 
     /// The window stack after a fast transfer: `left` of `item` remain of it, as the bridge says.
-    pub fn left_by_drag(&mut self, item: &str, left: u32) {
-        if self.item.as_deref() == Some(item)
+    pub fn left_by_drag(&mut self, item: &ItemId, left: u32) {
+        if self.item.as_ref() == Some(item)
             && let Some(stack) = self.stack.as_mut()
         {
             stack.n = left;
@@ -200,9 +201,9 @@ impl Hand {
 
     /// As `remember_counts`, with the open chest's slots too.
     pub fn remember_slots(&mut self, slots: &Slots) {
-        let (Some(stack), Some(item)) = (self.stack, self.item.as_deref()) else { return };
+        let (Some(stack), Some(item)) = (self.stack, self.item.clone()) else { return };
         let own = slots.get(stack.role);
-        self.stack = Some(HandStack { held: count_at(own, stack.slot, item), total: count(own, item), ..stack });
+        self.stack = Some(HandStack { held: count_at(own, stack.slot, &item), total: count(own, &item), ..stack });
     }
 
     /// Sets the direction (16ths), as a belt drag turns it towards the cursor.
@@ -215,7 +216,7 @@ impl Hand {
     /// is the hand's), false when empty (the caller rotates the hovered entity).
     pub fn rotate(&mut self, reverse: bool, db: &BuildDb) -> bool {
         let Some(item) = &self.item else { return false };
-        let step = db.item_entity(item).map_or(0, |(_, proto)| proto.rotation);
+        let step = db.item_entity(item.name()).map_or(0, |(_, proto)| proto.rotation);
         if step > 0 {
             self.dir = if reverse { (self.dir + 16 - step) % 16 } else { (self.dir + step) % 16 };
         }
@@ -229,7 +230,7 @@ impl Hand {
     /// (also one that builds nothing, where nothing changes); false when it is empty.
     pub fn flip(&mut self, vertical: bool, db: &BuildDb) -> bool {
         let Some(item) = &self.item else { return false };
-        let Some((_, proto)) = db.item_entity(item) else { return true };
+        let Some((_, proto)) = db.item_entity(item.name()) else { return true };
         if proto.mirrors {
             self.mirror = !self.mirror;
         }
@@ -272,17 +273,17 @@ pub enum Pipette {
 }
 
 /// How many of `item` the slots hold.
-pub fn count(slots: &[Slot], item: &str) -> u32 {
-    slots.iter().flatten().filter(|(name, _)| name.as_str() == item).map(|(_, n)| *n).sum()
+pub fn count(slots: &[Slot], item: &ItemId) -> u32 {
+    slots.iter().flatten().filter(|(name, _)| name == item).map(|(_, n)| *n).sum()
 }
 
 /// The first slot (1-based) holding `item`: the stack the hand takes from (the build's `hs`).
-pub fn held_slot(slots: &[Slot], item: &str) -> Option<u32> {
-    slots.iter().position(|slot| matches!(slot, Some((name, _)) if name.as_str() == item)).map(|i| i as u32 + 1)
+pub fn held_slot(slots: &[Slot], item: &ItemId) -> Option<u32> {
+    slots.iter().position(|slot| matches!(slot, Some((name, _)) if name == item)).map(|i| i as u32 + 1)
 }
 
 /// How many of `item` the slot `slot` (1-based) of `slots` holds: 0 when it holds another item, or there is no slot.
-fn count_at(slots: &[Slot], slot: u32, item: &str) -> u32 {
+fn count_at(slots: &[Slot], slot: u32, item: &ItemId) -> u32 {
     slot.checked_sub(1)
         .and_then(|i| slots.get(i as usize))
         .and_then(Option::as_ref)
@@ -293,12 +294,12 @@ fn count_at(slots: &[Slot], slot: u32, item: &str) -> u32 {
 /// The main inventory slot (1-based) a build or drop of the item `item` takes from (the `hs` of the command). When
 /// `item` is the hand's, the window stack's slot counts, as long as that slot still holds the item; else the first
 /// slot holding `item`.
-pub fn slot_of(hand: &Hand, slots: &[Slot], item: &str) -> Option<u32> {
+pub fn slot_of(hand: &Hand, slots: &[Slot], item: &ItemId) -> Option<u32> {
     match hand.stack {
         // A chest's stack names no main slot: the build takes the item from where the bridge finds it.
-        Some(stack) if hand.item.as_deref() == Some(item) && stack.role == Role::Chest => None,
+        Some(stack) if hand.item.as_ref() == Some(item) && stack.role == Role::Chest => None,
         Some(stack)
-            if hand.item.as_deref() == Some(item)
+            if hand.item.as_ref() == Some(item)
                 && stack.role == Role::Main
                 && count_at(slots, stack.slot, item) > 0 =>
         {
@@ -308,12 +309,18 @@ pub fn slot_of(hand: &Hand, slots: &[Slot], item: &str) -> Option<u32> {
     }
 }
 
+/// The slot a command names for `item` (see `slot_of`), or 0 for a normal item with none: the bridge then finds it by
+/// name. None for another quality with no slot, as the bridge can't find that one: the command is not sent.
+pub fn command_slot(hand: &Hand, slots: &[Slot], item: &ItemId) -> Option<u32> {
+    slot_of(hand, slots, item).or_else(|| item.is_normal().then_some(0))
+}
+
 /// The main slot (1-based) a chest stack goes to when the chest window closes with it in the hand: the first empty
 /// slot that has no filter, or whose filter is the hand's item. None when there is none.
-pub fn home_slot(hand: &Hand, main: &[Slot], filters: &[(u32, String)]) -> Option<u32> {
-    let item = hand.item.as_deref()?;
+pub fn home_slot(hand: &Hand, main: &[Slot], filters: &[(u32, ItemId)]) -> Option<u32> {
+    let item = hand.item.as_ref()?;
     (1..=main.len() as u32).find(|&slot| {
-        let filter = filters.iter().find(|(s, _)| *s == slot).map(|(_, name)| name.as_str());
+        let filter = filters.iter().find(|(s, _)| *s == slot).map(|(_, name)| name);
         slot_empty(main, slot) && filter.is_none_or(|name| name == item)
     })
 }
@@ -338,7 +345,7 @@ pub fn chest_home(
     waiting: Option<&Pending>,
     hand: &Hand,
     main: &[Slot],
-    filters: &[(u32, String)],
+    filters: &[(u32, ItemId)],
     unit: u64,
     now: Instant,
 ) -> HomePlan {
@@ -400,7 +407,7 @@ pub struct Pending {
     pub chest_slot: Option<u32>,
     /// The item the named chest slot must hold for the list to answer (a module put of the hand's item). None: any
     /// change of the named slot answers.
-    pub want_item: Option<String>,
+    pub want_item: Option<ItemId>,
     slots_came: bool,
     chest_came: bool,
 }
@@ -428,7 +435,7 @@ impl Pending {
     }
 
     /// The same wait, where the list answers only once the named slot holds `item` (see `want_item`).
-    pub fn wanting(mut self, item: Option<String>) -> Self {
+    pub fn wanting(mut self, item: Option<ItemId>) -> Self {
         self.want_item = item;
         self
     }
@@ -464,10 +471,10 @@ fn entry(slots: &[Slot], slot: u32) -> Option<&Slot> {
 /// How many of the hand's items the stack used up since the slots it remembers: the smaller of the fall of its slot's
 /// count and the fall of the item's total in its role, when both fell. The stack's own slot must still hold the item,
 /// or be empty now: a stack that a re-sort moved is no use. None otherwise.
-fn used_since(stack: HandStack, own: &[Slot], item: &str) -> Option<u32> {
+fn used_since(stack: HandStack, own: &[Slot], item: &ItemId) -> Option<u32> {
     let kept = match entry(own, stack.slot)? {
         None => true,
-        Some((name, _)) => name.as_str() == item,
+        Some((name, _)) => name == item,
     };
     let held_now = count_at(own, stack.slot, item);
     let total_now = count(own, item);
@@ -477,9 +484,9 @@ fn used_since(stack: HandStack, own: &[Slot], item: &str) -> Option<u32> {
 }
 
 /// The first main slot with `item`, the whole of its count: the stack the hand refills with.
-fn first_whole(main: &[Slot], item: &str) -> Option<HandStack> {
+fn first_whole(main: &[Slot], item: &ItemId) -> Option<HandStack> {
     main.iter().enumerate().find_map(|(i, slot)| match slot {
-        Some((name, c)) if name.as_str() == item && *c > 0 => Some(HandStack::new(Role::Main, i as u32 + 1, *c)),
+        Some((name, c)) if name == item && *c > 0 => Some(HandStack::new(Role::Main, i as u32 + 1, *c)),
         _ => None,
     })
 }
@@ -582,7 +589,7 @@ pub fn answered(hand: &mut Hand, pending: &mut Option<Pending>, slots: &Slots, a
             Answer::Slots => p.slots_came = true,
             Answer::Chest(list) => {
                 let holds = |list: &[Slot]| {
-                    p.want_item.as_deref().is_none_or(|want| {
+                    p.want_item.as_ref().is_none_or(|want| {
                         entry(list, p.chest_slot.unwrap_or(0))
                             .is_some_and(|s| s.as_ref().is_some_and(|(n, _)| n == want))
                     })
@@ -627,7 +634,7 @@ pub fn cancel_pending(pending: &mut Option<Pending>) {
 /// the window stack it named, so that it refills from the first main slot with the item (see `slot_of`). `seen` is
 /// set to the item's count in `main` as they are now (at least 1), so that `ran_out_step` sees the count fall to 0
 /// once the slots show it, even when they come in the same update.
-pub fn fast_emptied(hand: &mut Hand, seen: &mut Option<(String, u32)>, main: &[Slot]) {
+pub fn fast_emptied(hand: &mut Hand, seen: &mut Option<(ItemId, u32)>, main: &[Slot]) {
     hand.stack = None;
     *seen = hand.item.clone().map(|item| {
         let n = count(main, &item).max(1);
@@ -638,7 +645,7 @@ pub fn fast_emptied(hand: &mut Hand, seen: &mut Option<(String, u32)>, main: &[S
 /// Whether the hand's item has just run out, and the step that looks for it (see `Game::hand_ran_out`). A stack the
 /// window took is settled by its slots (`settle_slots`) instead. Else the hand's item and its count in `main` are
 /// compared with `seen`, which is then set to them; the hand empties when the count fell from some to none.
-pub fn ran_out_step(hand: &mut Hand, seen: &mut Option<(String, u32)>, main: &[Slot]) -> bool {
+pub fn ran_out_step(hand: &mut Hand, seen: &mut Option<(ItemId, u32)>, main: &[Slot]) -> bool {
     if hand.stack.is_some() {
         *seen = None;
         return false;
@@ -655,7 +662,7 @@ pub fn ran_out_step(hand: &mut Hand, seen: &mut Option<(String, u32)>, main: &[S
 
 /// Whether the hand's item ran out between two looks (item and inventory count): the same item, some
 /// before and none now.
-fn ran_out(before: Option<&(String, u32)>, now: Option<&(String, u32)>) -> bool {
+fn ran_out(before: Option<&(ItemId, u32)>, now: Option<&(ItemId, u32)>) -> bool {
     matches!((before, now), (Some((a, n)), Some((b, 0))) if a == b && *n > 0)
 }
 
@@ -697,6 +704,8 @@ impl Drag {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+
+    use unleashed_protocol::ItemId;
 
     use super::*;
 
@@ -742,7 +751,7 @@ mod tests {
     }
 
     fn slot(name: &str, n: u32) -> Slot {
-        Some((name.into(), n))
+        Some((ItemId::normal(name), n))
     }
 
     #[test]
@@ -751,15 +760,15 @@ mod tests {
         let mut hand = Hand::default();
         // Slot 13 is key 3 of page 2.
         hand.quickbar(3, 2, &bar);
-        assert_eq!((hand.item.as_deref(), hand.from_slot), (Some("belt"), Some(13)));
-        hand.take(Some("belt".into()), None);
+        assert_eq!((hand.item.as_ref().map(ItemId::name), hand.from_slot), (Some("belt"), Some(13)));
+        hand.take(Some(ItemId::normal("belt")), None);
         assert_eq!(hand.from_slot, None, "a take with no slot (Q) forgets it");
         hand.clear();
         hand.quickbar(3, 2, &bar);
         hand.clear();
         assert_eq!(hand.from_slot, None, "clearing forgets it");
         hand.quickbar(3, 2, &bar);
-        hand.take(Some("belt".into()), Some(13));
+        hand.take(Some(ItemId::normal("belt")), Some(13));
         assert_eq!(hand.from_slot, Some(13), "a take from a slot keeps it");
     }
 
@@ -770,7 +779,7 @@ mod tests {
         let mut hand = Hand { dir: 8, mirror: true, ..Hand::default() };
 
         hand.quickbar(3, 2, &bar);
-        assert_eq!(hand.item.as_deref(), Some("belt-item"));
+        assert_eq!(hand.item.as_ref().map(ItemId::name), Some("belt-item"));
         assert!(!hand.mirror, "a new item starts unflipped");
         assert_eq!(hand.dir, 8, "the direction is kept");
 
@@ -784,15 +793,15 @@ mod tests {
     #[test]
     fn rotate_turns_by_the_entity_step() {
         let db = db();
-        let mut hand = Hand { item: Some("belt-item".into()), ..Hand::default() };
+        let mut hand = Hand { item: Some(ItemId::normal("belt-item")), ..Hand::default() };
         assert!(hand.rotate(false, &db));
         assert_eq!(hand.dir, 4);
 
-        let mut hand = Hand { item: Some("belt-item".into()), ..Hand::default() };
+        let mut hand = Hand { item: Some(ItemId::normal("belt-item")), ..Hand::default() };
         assert!(hand.rotate(true, &db));
         assert_eq!(hand.dir, 12);
 
-        let mut hand = Hand { item: Some("chest-item".into()), ..Hand::default() };
+        let mut hand = Hand { item: Some(ItemId::normal("chest-item")), ..Hand::default() };
         assert!(hand.rotate(false, &db));
         assert_eq!(hand.dir, 0, "an entity that doesn't rotate keeps its direction");
 
@@ -803,7 +812,7 @@ mod tests {
     /// One flip of `item` facing `dir` from an unflipped hand: (direction, mirror) after it.
     fn after_flip(item: &str, dir: u8, vertical: bool) -> (u8, bool) {
         let db = db();
-        let mut hand = Hand { item: Some(item.into()), dir, mirror: false, from_slot: None, stack: None };
+        let mut hand = Hand { item: Some(ItemId::normal(item)), dir, mirror: false, from_slot: None, stack: None };
         assert!(hand.flip(vertical, &db));
         (hand.dir, hand.mirror)
     }
@@ -820,7 +829,8 @@ mod tests {
         assert_eq!(after_flip("chem-item", 12, false), (4, true));
         // Mirror toggles at every flip.
         let db = db();
-        let mut hand = Hand { item: Some("chem-item".into()), dir: 4, mirror: false, from_slot: None, stack: None };
+        let mut hand =
+            Hand { item: Some(ItemId::normal("chem-item")), dir: 4, mirror: false, from_slot: None, stack: None };
         hand.flip(false, &db);
         assert!(hand.mirror);
         hand.flip(true, &db);
@@ -857,9 +867,13 @@ mod tests {
         let mut hand = Hand { item: None, dir: 4, mirror: false, from_slot: None, stack: None };
         assert!(!hand.flip(true, &db), "an empty hand doesn't flip");
         assert_eq!(hand, Hand { item: None, dir: 4, mirror: false, from_slot: None, stack: None });
-        let mut hand = Hand { item: Some("iron-plate".into()), dir: 4, mirror: false, from_slot: None, stack: None };
+        let mut hand =
+            Hand { item: Some(ItemId::normal("iron-plate")), dir: 4, mirror: false, from_slot: None, stack: None };
         assert!(hand.flip(true, &db), "any item in the hand counts");
-        assert_eq!(hand, Hand { item: Some("iron-plate".into()), dir: 4, mirror: false, from_slot: None, stack: None });
+        assert_eq!(
+            hand,
+            Hand { item: Some(ItemId::normal("iron-plate")), dir: 4, mirror: false, from_slot: None, stack: None }
+        );
     }
 
     #[test]
@@ -867,18 +881,18 @@ mod tests {
         let db = db();
         let mut hand = Hand::default();
         assert_eq!(hand.pipette("belt", 8, false, &db, &[None, slot("belt-item", 5)]), Pipette::Took);
-        assert_eq!(hand.item.as_deref(), Some("belt-item"));
+        assert_eq!(hand.item.as_ref().map(ItemId::name), Some("belt-item"));
         assert_eq!(hand.dir, 8);
         assert!(!hand.mirror);
 
         // None in the inventory: refused, the hand as it was.
-        let mut hand = Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None, stack: None };
+        let mut hand = Hand { item: Some(ItemId::normal("x")), dir: 2, mirror: true, from_slot: None, stack: None };
         assert_eq!(hand.pipette("belt", 8, false, &db, &[]), Pipette::NoneHeld("belt-a".into()));
-        assert_eq!(hand, Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None, stack: None });
+        assert_eq!(hand, Hand { item: Some(ItemId::normal("x")), dir: 2, mirror: true, from_slot: None, stack: None });
 
-        let mut hand = Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None, stack: None };
+        let mut hand = Hand { item: Some(ItemId::normal("x")), dir: 2, mirror: true, from_slot: None, stack: None };
         assert_eq!(hand.pipette("tree", 8, false, &db, &[]), Pipette::NothingBuildsIt);
-        assert_eq!(hand, Hand { item: Some("x".into()), dir: 2, mirror: true, from_slot: None, stack: None });
+        assert_eq!(hand, Hand { item: Some(ItemId::normal("x")), dir: 2, mirror: true, from_slot: None, stack: None });
     }
 
     #[test]
@@ -898,10 +912,10 @@ mod tests {
     #[test]
     fn counts_and_finds_stacks() {
         let slots = [slot("a", 5), None, slot("a", 7)];
-        assert_eq!(count(&slots, "a"), 12);
-        assert_eq!(held_slot(&slots, "a"), Some(1));
-        assert_eq!(count(&slots, "b"), 0);
-        assert_eq!(held_slot(&slots, "b"), None);
+        assert_eq!(count(&slots, &ItemId::normal("a")), 12);
+        assert_eq!(held_slot(&slots, &ItemId::normal("a")), Some(1));
+        assert_eq!(count(&slots, &ItemId::normal("b")), 0);
+        assert_eq!(held_slot(&slots, &ItemId::normal("b")), None);
     }
 
     #[test]
@@ -933,7 +947,7 @@ mod tests {
     #[test]
     fn a_held_pump_keeps_its_fitted_facing() {
         let pump = BuildProto { kind: "offshore-pump".into(), ..proto(4, false, false) };
-        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false, from_slot: None, stack: None };
+        let mut hand = Hand { item: Some(ItemId::normal("p")), dir: 4, mirror: false, from_slot: None, stack: None };
         hand.keep_fitted(&pump, 0);
         assert_eq!(hand.dir, 0);
     }
@@ -941,26 +955,27 @@ mod tests {
     #[test]
     fn a_pump_that_did_not_turn_keeps_its_facing() {
         let pump = BuildProto { kind: "offshore-pump".into(), ..proto(4, false, false) };
-        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false, from_slot: None, stack: None };
+        let mut hand = Hand { item: Some(ItemId::normal("p")), dir: 4, mirror: false, from_slot: None, stack: None };
         hand.keep_fitted(&pump, 4);
         assert_eq!(hand.dir, 4);
     }
 
     #[test]
     fn other_entities_do_not_keep_a_fitted_facing() {
-        let mut hand = Hand { item: Some("p".into()), dir: 4, mirror: false, from_slot: None, stack: None };
+        let mut hand = Hand { item: Some(ItemId::normal("p")), dir: 4, mirror: false, from_slot: None, stack: None };
         hand.keep_fitted(&proto(4, false, false), 0);
         assert_eq!(hand.dir, 4);
     }
 
     #[test]
     fn the_shown_stack_is_the_first_slot_with_the_item_and_its_whole_count() {
-        let main: Vec<Slot> = vec![None, Some(("iron-plate".into(), 30)), Some(("iron-plate".into(), 50))];
-        let mut hand = Hand { item: Some("iron-plate".into()), ..Hand::default() };
+        let main: Vec<Slot> =
+            vec![None, Some((ItemId::normal("iron-plate"), 30)), Some((ItemId::normal("iron-plate"), 50))];
+        let mut hand = Hand { item: Some(ItemId::normal("iron-plate")), ..Hand::default() };
         assert_eq!(hand.shown_stack(&main), Some(HandStack::new(Role::Main, 2, 30)));
         hand.stack = Some(HandStack::new(Role::Main, 3, 7));
         assert_eq!(hand.shown_stack(&main), Some(HandStack::new(Role::Main, 3, 7)), "a set stack is kept");
-        hand.item = Some("copper-plate".into());
+        hand.item = Some(ItemId::normal("copper-plate"));
         hand.stack = None;
         assert_eq!(hand.shown_stack(&main), None, "an item the character has none of");
         hand.item = None;
@@ -969,9 +984,12 @@ mod tests {
 
     #[test]
     fn taking_from_anywhere_else_forgets_the_window_stack() {
-        let mut hand =
-            Hand { item: Some("iron-plate".into()), stack: Some(HandStack::new(Role::Trash, 1, 5)), ..Hand::default() };
-        hand.take(Some("stone".into()), None);
+        let mut hand = Hand {
+            item: Some(ItemId::normal("iron-plate")),
+            stack: Some(HandStack::new(Role::Trash, 1, 5)),
+            ..Hand::default()
+        };
+        hand.take(Some(ItemId::normal("stone")), None);
         assert_eq!(hand.stack, None);
         hand.stack = Some(HandStack::new(Role::Main, 4, 1));
         hand.clear();
@@ -979,7 +997,7 @@ mod tests {
     }
 
     fn held(item: &str, slot: u32, n: u32) -> Hand {
-        Hand { item: Some(item.into()), stack: Some(HandStack::new(Role::Main, slot, n)), ..Hand::default() }
+        Hand { item: Some(ItemId::normal(item)), stack: Some(HandStack::new(Role::Main, slot, n)), ..Hand::default() }
     }
 
     #[test]
@@ -1019,7 +1037,7 @@ mod tests {
         // The trash slot is gone, the item is in the main inventory.
         let main = [None, slot("a", 3)];
         let mut hand =
-            Hand { item: Some("a".into()), stack: Some(HandStack::new(Role::Trash, 1, 5)), ..Hand::default() };
+            Hand { item: Some(ItemId::normal("a")), stack: Some(HandStack::new(Role::Trash, 1, 5)), ..Hand::default() };
         settle(&mut hand, &main, &[None]);
         assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 2, 3)));
         // Nothing holds the item any more: the hand empties.
@@ -1031,27 +1049,31 @@ mod tests {
 
     #[test]
     fn settling_without_a_stack_changes_nothing() {
-        let mut hand = Hand { item: Some("a".into()), ..Hand::default() };
+        let mut hand = Hand { item: Some(ItemId::normal("a")), ..Hand::default() };
         settle(&mut hand, &[slot("a", 5)], &[]);
-        assert_eq!(hand, Hand { item: Some("a".into()), ..Hand::default() });
+        assert_eq!(hand, Hand { item: Some(ItemId::normal("a")), ..Hand::default() });
     }
 
     #[test]
     fn the_hand_s_slot_is_the_window_stack_s_while_it_holds_the_item() {
         let main = [slot("b", 1), slot("a", 4), slot("a", 9)];
         let hand = held("a", 3, 9);
-        assert_eq!(slot_of(&hand, &main, "a"), Some(3), "the stack's slot holds the item");
+        assert_eq!(slot_of(&hand, &main, &ItemId::normal("a")), Some(3), "the stack's slot holds the item");
         let gone = held("a", 1, 9);
-        assert_eq!(slot_of(&gone, &main, "a"), Some(2), "its slot holds another item: the first with the item");
-        assert_eq!(slot_of(&hand, &main, "b"), Some(1), "another item: the first slot with it");
-        let no_stack = Hand { item: Some("a".into()), ..Hand::default() };
-        assert_eq!(slot_of(&no_stack, &main, "a"), Some(2));
+        assert_eq!(
+            slot_of(&gone, &main, &ItemId::normal("a")),
+            Some(2),
+            "its slot holds another item: the first with the item"
+        );
+        assert_eq!(slot_of(&hand, &main, &ItemId::normal("b")), Some(1), "another item: the first slot with it");
+        let no_stack = Hand { item: Some(ItemId::normal("a")), ..Hand::default() };
+        assert_eq!(slot_of(&no_stack, &main, &ItemId::normal("a")), Some(2));
     }
 
     #[test]
     fn holding_from_the_window_forgets_the_quickbar_slot() {
-        let mut hand = Hand { item: Some("a".into()), from_slot: Some(4), ..Hand::default() };
-        hand.hold("a".into(), HandStack::new(Role::Main, 2, 6));
+        let mut hand = Hand { item: Some(ItemId::normal("a")), from_slot: Some(4), ..Hand::default() };
+        hand.hold(ItemId::normal("a"), HandStack::new(Role::Main, 2, 6));
         assert_eq!(hand.from_slot, None);
         assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 2, 6)));
     }
@@ -1059,10 +1081,10 @@ mod tests {
     #[test]
     fn fixing_the_stack_takes_the_first_main_slot_of_the_item_only_when_there_is_one() {
         let main = [None, slot("a", 12), slot("a", 3)];
-        let mut hand = Hand { item: Some("a".into()), ..Hand::default() };
+        let mut hand = Hand { item: Some(ItemId::normal("a")), ..Hand::default() };
         hand.fix_stack(&main);
         assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 2, 12)));
-        let mut hand = Hand { item: Some("z".into()), ..Hand::default() };
+        let mut hand = Hand { item: Some(ItemId::normal("z")), ..Hand::default() };
         hand.fix_stack(&main);
         assert_eq!(hand.stack, None, "an item the character has none of stays without a stack");
     }
@@ -1085,7 +1107,7 @@ mod tests {
         let chest = [slot("a", 2)];
         let main = [slot("a", 10)];
         let mut hand =
-            Hand { item: Some("a".into()), stack: Some(HandStack::new(Role::Chest, 1, 4)), ..Hand::default() };
+            Hand { item: Some(ItemId::normal("a")), stack: Some(HandStack::new(Role::Chest, 1, 4)), ..Hand::default() };
         settle_slots(&mut hand, &Slots { main: &main, trash: &[], chest: &chest, machine: false });
         assert_eq!(hand.stack.map(|s| (s.role, s.slot, s.n)), Some((Role::Main, 1, 4)));
     }
@@ -1093,7 +1115,8 @@ mod tests {
     #[test]
     fn a_click_into_the_chest_waits_for_the_slots_and_the_chests_list_whichever_comes_first() {
         let t0 = Instant::now();
-        let after = Hand { item: Some("a".into()), stack: Some(HandStack::new(Role::Chest, 1, 4)), ..Hand::default() };
+        let after =
+            Hand { item: Some(ItemId::normal("a")), stack: Some(HandStack::new(Role::Chest, 1, 4)), ..Hand::default() };
         let before = [slot("a", 4)];
         let changed = [slot("a", 2)];
         let main = [slot("a", 6)];
@@ -1114,7 +1137,7 @@ mod tests {
         assert!(pending.is_some() && hand.item.is_none(), "the slots came, the chest's list hasn't");
         answered(&mut hand, &mut pending, &window(&main, &changed), Answer::Chest(&changed), at(200));
         assert!(pending.is_none(), "both came");
-        assert_eq!(hand.item.as_deref(), Some("a"));
+        assert_eq!(hand.item.as_ref().map(ItemId::name), Some("a"));
         // The changed list first, then the slots: the same result.
         let mut hand = Hand::default();
         let mut pending = Some(Pending::new(after, t0, true, Some(before.to_vec())));
@@ -1122,17 +1145,21 @@ mod tests {
         assert!(pending.is_some(), "the list came, the slots haven't");
         answered(&mut hand, &mut pending, &window(&main, &changed), Answer::Slots, at(200));
         assert!(pending.is_none());
-        assert_eq!(hand.item.as_deref(), Some("a"));
+        assert_eq!(hand.item.as_ref().map(ItemId::name), Some("a"));
     }
 
     #[test]
     fn closing_after_a_swap_moves_the_chest_stack_home_by_its_own_count_and_waits_for_the_slots() {
         let t0 = Instant::now();
         let main = [slot("c", 4), None];
-        let old = Hand { item: Some("c".into()), stack: Some(HandStack::new(Role::Main, 1, 4)), ..Hand::default() };
+        let old =
+            Hand { item: Some(ItemId::normal("c")), stack: Some(HandStack::new(Role::Main, 1, 4)), ..Hand::default() };
         // The swap left the chest's 30 iron in the hand: they go to the first empty slot, 2, and the hand waits for it.
-        let after =
-            Hand { item: Some("iron".into()), stack: Some(HandStack::new(Role::Chest, 1, 30)), ..Hand::default() };
+        let after = Hand {
+            item: Some(ItemId::normal("iron")),
+            stack: Some(HandStack::new(Role::Chest, 1, 30)),
+            ..Hand::default()
+        };
         let waiting = Pending::new(after, t0, true, Some(vec![slot("iron", 30), None]));
         let plan = chest_home(Some(&waiting), &old, &main, &[], 7, t0);
         assert_eq!(
@@ -1150,8 +1177,11 @@ mod tests {
         let t0 = Instant::now();
         let main = [None, None];
         let old = Hand::default();
-        let after =
-            Hand { item: Some("iron".into()), stack: Some(HandStack::new(Role::Main, 1, 20)), ..Hand::default() };
+        let after = Hand {
+            item: Some(ItemId::normal("iron")),
+            stack: Some(HandStack::new(Role::Main, 1, 20)),
+            ..Hand::default()
+        };
         let waiting = Pending::new(after.clone(), t0, true, Some(vec![slot("iron", 20)]));
         let plan = chest_home(Some(&waiting), &old, &main, &[], 7, t0);
         assert!(plan.send.is_none(), "a main stack goes nowhere on the close");
@@ -1165,11 +1195,13 @@ mod tests {
     fn closing_with_a_main_stack_in_the_hand_and_nothing_waiting_changes_nothing() {
         let t0 = Instant::now();
         let main = [slot("c", 4), None];
-        let hand = Hand { item: Some("c".into()), stack: Some(HandStack::new(Role::Main, 1, 4)), ..Hand::default() };
+        let hand =
+            Hand { item: Some(ItemId::normal("c")), stack: Some(HandStack::new(Role::Main, 1, 4)), ..Hand::default() };
         let plan = chest_home(None, &hand, &main, &[], 7, t0);
         assert!(plan.send.is_none() && plan.hand == hand && plan.pending.is_none());
         // A wait that touched no character slot (a chest-only click) hands over its hand at once.
-        let after = Hand { item: Some("c".into()), stack: Some(HandStack::new(Role::Main, 1, 4)), ..Hand::default() };
+        let after =
+            Hand { item: Some(ItemId::normal("c")), stack: Some(HandStack::new(Role::Main, 1, 4)), ..Hand::default() };
         let waiting = Pending::new(after.clone(), t0, false, Some(vec![None]));
         let plan = chest_home(Some(&waiting), &hand, &main, &[], 7, t0);
         assert!(plan.send.is_none() && plan.hand == after && plan.pending.is_none());
@@ -1185,8 +1217,11 @@ mod tests {
     fn closing_with_no_free_main_slot_empties_the_chest_stack_out_of_the_hand() {
         let t0 = Instant::now();
         let main = [slot("c", 4)];
-        let hand =
-            Hand { item: Some("iron".into()), stack: Some(HandStack::new(Role::Chest, 1, 30)), ..Hand::default() };
+        let hand = Hand {
+            item: Some(ItemId::normal("iron")),
+            stack: Some(HandStack::new(Role::Chest, 1, 30)),
+            ..Hand::default()
+        };
         let plan = chest_home(None, &hand, &main, &[], 7, t0);
         assert!(plan.send.is_none());
         assert!(plan.hand.item.is_none() && plan.pending.is_none());
@@ -1200,8 +1235,11 @@ mod tests {
         let other_changed = [slot("iron", 4), None];
         let named_changed = [slot("iron", 10), slot("copper", 1)];
         let main = [slot("a", 1)];
-        let after =
-            Hand { item: Some("copper".into()), stack: Some(HandStack::new(Role::Chest, 2, 1)), ..Hand::default() };
+        let after = Hand {
+            item: Some(ItemId::normal("copper")),
+            stack: Some(HandStack::new(Role::Chest, 2, 1)),
+            ..Hand::default()
+        };
         let mut hand = Hand::default();
         let mut pending = Some(Pending::new(after, t0, false, Some(before.to_vec())).naming(Some(2)));
         answered(
@@ -1220,21 +1258,21 @@ mod tests {
             t0,
         );
         assert!(pending.is_none(), "the named slot changed: answered");
-        assert_eq!(hand.item.as_deref(), Some("copper"));
+        assert_eq!(hand.item.as_ref().map(ItemId::name), Some("copper"));
     }
 
     #[test]
     fn a_home_slot_is_the_first_empty_slot_with_no_filter_or_the_items_filter() {
-        let held = Hand { item: Some("a".into()), ..Hand::default() };
+        let held = Hand { item: Some(ItemId::normal("a")), ..Hand::default() };
         let main = [slot("b", 1), None, None];
         // Slot 2 is empty but filtered to another item: the first empty slot without a filter is slot 3.
-        assert_eq!(home_slot(&held, &main, &[(2, "c".into())]), Some(3));
+        assert_eq!(home_slot(&held, &main, &[(2, ItemId::normal("c"))]), Some(3));
         // A filter to the hand's item makes slot 2 the home.
-        assert_eq!(home_slot(&held, &main, &[(2, "a".into())]), Some(2));
+        assert_eq!(home_slot(&held, &main, &[(2, ItemId::normal("a"))]), Some(2));
         assert_eq!(home_slot(&held, &[slot("b", 1)], &[]), None, "no empty slot: none");
         // A chest stack's slot names no main slot to build from.
         let chest = Hand { stack: Some(HandStack::new(Role::Chest, 1, 4)), ..held };
-        assert_eq!(slot_of(&chest, &main, "a"), None);
+        assert_eq!(slot_of(&chest, &main, &ItemId::normal("a")), None);
     }
 
     #[test]
@@ -1265,12 +1303,12 @@ mod tests {
         let t0 = Instant::now();
         // A window click left the hand empty and waits; a number key then takes another item into the hand.
         let mut pending = Some(Pending::new(Hand::default(), t0, true, None));
-        let mut hand = Hand { item: Some("b".into()), ..Hand::default() };
+        let mut hand = Hand { item: Some(ItemId::normal("b")), ..Hand::default() };
         cancel_pending(&mut pending);
         assert_eq!(pending, None);
         // The slots that come in time find the newer hand and keep it; the old `after` is gone.
         slots_arrived(&mut hand, &mut pending, &[slot("b", 4)], &[], t0 + Duration::from_millis(200));
-        assert_eq!(hand.item.as_deref(), Some("b"));
+        assert_eq!(hand.item.as_ref().map(ItemId::name), Some("b"));
         assert_eq!(hand.stack, None, "the newer hand had no stack, and none is made up from the old one");
     }
 
@@ -1288,7 +1326,7 @@ mod tests {
     /// A hand holding `n` of the item from slot `slot`, having seen `held` in that slot and `total` in all.
     fn seen(item: &str, slot: u32, n: u32, held: u32, total: u32) -> Hand {
         let stack = HandStack { held, total, ..HandStack::new(Role::Main, slot, n) };
-        Hand { item: Some(item.into()), stack: Some(stack), ..Hand::default() }
+        Hand { item: Some(ItemId::normal(item)), stack: Some(stack), ..Hand::default() }
     }
 
     #[test]
@@ -1328,7 +1366,7 @@ mod tests {
         let main = [None, slot("a", 50), slot("a", 50)];
         settle(&mut hand, &main, &[]);
         assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 2, 50)));
-        assert_eq!(hand.item.as_deref(), Some("a"));
+        assert_eq!(hand.item.as_ref().map(ItemId::name), Some("a"));
     }
 
     #[test]
@@ -1350,11 +1388,11 @@ mod tests {
             let mut hand = seen("a", 1, 25, 50, 50);
             for (left, in_slot) in [(15, 40), (10, 35)] {
                 if !slots_first {
-                    hand.left_by_drag("a", left);
+                    hand.left_by_drag(&ItemId::normal("a"), left);
                     hand.forget_counts();
                 }
                 settle(&mut hand, &[slot("a", in_slot)], &[]);
-                hand.left_by_drag("a", left);
+                hand.left_by_drag(&ItemId::normal("a"), left);
                 assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 1, left)), "slots first: {slots_first}");
             }
             // What is used in the world afterwards comes off that.
@@ -1367,7 +1405,7 @@ mod tests {
     fn a_drag_that_uses_most_of_the_held_part_stays_at_its_own_slot() {
         // 25 of slot 2's 50 are held, slot 1 has 30 more. A chest takes 15: the answer comes before the slots.
         let mut hand = seen("a", 2, 25, 50, 80);
-        hand.left_by_drag("a", 10);
+        hand.left_by_drag(&ItemId::normal("a"), 10);
         hand.forget_counts();
         settle(&mut hand, &[slot("a", 30), slot("a", 35)], &[]);
         assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 2, 10)), "no jump to slot 1");
@@ -1379,7 +1417,7 @@ mod tests {
     #[test]
     fn what_a_drag_left_of_another_item_says_nothing_about_the_hand() {
         let mut hand = seen("a", 1, 25, 50, 50);
-        hand.left_by_drag("b", 3);
+        hand.left_by_drag(&ItemId::normal("b"), 3);
         assert_eq!(hand.stack.map(|s| s.n), Some(25));
     }
 
@@ -1397,10 +1435,11 @@ mod tests {
         let mut hand = held("a", 1, 5);
         hand.dir = 6;
         hand.mirror = true;
-        let after = Hand { item: Some("b".into()), stack: Some(HandStack::new(Role::Main, 2, 3)), ..Hand::default() };
+        let after =
+            Hand { item: Some(ItemId::normal("b")), stack: Some(HandStack::new(Role::Main, 2, 3)), ..Hand::default() };
         let mut pending = Some(Pending::new(after, t0, true, None));
         slots_arrived(&mut hand, &mut pending, &[None, slot("b", 3)], &[], t0 + Duration::from_millis(200));
-        assert_eq!(hand.item.as_deref(), Some("b"));
+        assert_eq!(hand.item.as_ref().map(ItemId::name), Some("b"));
         assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 2, 3)));
         assert_eq!(hand.dir, 6, "the turn made while waiting is the hand's own");
         assert!(hand.mirror, "a flip made while waiting stays too");
@@ -1412,7 +1451,8 @@ mod tests {
         // the move itself, not a second use.
         let t0 = Instant::now();
         let mut hand = seen("a", 1, 50, 50, 50);
-        let after = Hand { item: Some("a".into()), stack: Some(HandStack::new(Role::Main, 1, 49)), ..Hand::default() };
+        let after =
+            Hand { item: Some(ItemId::normal("a")), stack: Some(HandStack::new(Role::Main, 1, 49)), ..Hand::default() };
         let mut pending = Some(Pending::new(after, t0, true, None));
         slots_arrived(&mut hand, &mut pending, &[slot("a", 49)], &[], t0 + Duration::from_millis(200));
         assert_eq!(hand.stack, Some(HandStack::new(Role::Main, 1, 49)));
@@ -1424,7 +1464,7 @@ mod tests {
     fn a_machine_stack_stays_on_its_own_slot_and_empties_when_that_slot_is_empty() {
         let main = [slot("iron-plate", 50)];
         let mut hand = Hand {
-            item: Some("iron-plate".into()),
+            item: Some(ItemId::normal("iron-plate")),
             stack: Some(HandStack::new(Role::Chest, 2, 10)),
             ..Hand::default()
         };
@@ -1450,16 +1490,18 @@ mod tests {
     fn a_module_swap_waits_until_the_list_shows_the_item_it_puts_in() {
         let t0 = Instant::now();
         let after = Hand {
-            item: Some("speed-module".into()),
+            item: Some(ItemId::normal("speed-module")),
             stack: Some(HandStack::new(Role::Main, 1, 2)),
             ..Hand::default()
         };
         let before = [slot("productivity-module", 1), None];
         let mut pending = Some(
-            Pending::new(after, t0, false, Some(before.to_vec())).naming(Some(1)).wanting(Some("speed-module".into())),
+            Pending::new(after, t0, false, Some(before.to_vec()))
+                .naming(Some(1))
+                .wanting(Some(ItemId::normal("speed-module"))),
         );
         let mut hand = Hand {
-            item: Some("speed-module".into()),
+            item: Some(ItemId::normal("speed-module")),
             stack: Some(HandStack::new(Role::Main, 1, 3)),
             ..Hand::default()
         };
@@ -1484,7 +1526,7 @@ mod tests {
     fn a_module_swap_ends_with_either_message_last() {
         let t0 = Instant::now();
         let after = Hand {
-            item: Some("speed-module".into()),
+            item: Some(ItemId::normal("speed-module")),
             stack: Some(HandStack::new(Role::Main, 1, 2)),
             ..Hand::default()
         };
@@ -1496,11 +1538,11 @@ mod tests {
             Some(
                 Pending::new(after.clone(), t0, true, Some(before.to_vec()))
                     .naming(Some(1))
-                    .wanting(Some("speed-module".into())),
+                    .wanting(Some(ItemId::normal("speed-module"))),
             )
         };
         let held = || Hand {
-            item: Some("speed-module".into()),
+            item: Some(ItemId::normal("speed-module")),
             stack: Some(HandStack::new(Role::Main, 1, 3)),
             ..Hand::default()
         };
@@ -1531,12 +1573,12 @@ mod tests {
         let t0 = Instant::now();
         let before = [slot("speed-module", 1), slot("productivity-module", 1)];
         let after = Hand {
-            item: Some("productivity-module".into()),
+            item: Some(ItemId::normal("productivity-module")),
             stack: Some(HandStack::new(Role::Chest, 2, 1)),
             ..Hand::default()
         };
         let mut hand = Hand {
-            item: Some("speed-module".into()),
+            item: Some(ItemId::normal("speed-module")),
             stack: Some(HandStack::new(Role::Chest, 1, 1)),
             ..Hand::default()
         };
@@ -1544,7 +1586,7 @@ mod tests {
         let stale = Slots { main: &[], trash: &[], chest: &before, machine: true };
         answered(&mut hand, &mut pending, &stale, Answer::Chest(&before), t0);
         assert!(pending.is_some(), "the stale list does not end the wait");
-        assert_eq!(hand.item.as_deref(), Some("speed-module"), "and the hand keeps its module");
+        assert_eq!(hand.item.as_ref().map(ItemId::name), Some("speed-module"), "and the hand keeps its module");
         let moved = [None, slot("speed-module", 1)];
         let changed = Slots { main: &[], trash: &[], chest: &moved, machine: true };
         answered(&mut hand, &mut pending, &changed, Answer::Chest(&moved), t0);
@@ -1557,16 +1599,18 @@ mod tests {
     fn a_swap_in_four_messages_settles_once_with_the_last_gui() {
         let t0 = Instant::now();
         let after = Hand {
-            item: Some("speed-module".into()),
+            item: Some(ItemId::normal("speed-module")),
             stack: Some(HandStack::new(Role::Main, 1, 2)),
             ..Hand::default()
         };
         let before = [slot("productivity-module", 1), None];
         let mut pending = Some(
-            Pending::new(after, t0, true, Some(before.to_vec())).naming(Some(1)).wanting(Some("speed-module".into())),
+            Pending::new(after, t0, true, Some(before.to_vec()))
+                .naming(Some(1))
+                .wanting(Some(ItemId::normal("speed-module"))),
         );
         let mut hand = Hand {
-            item: Some("speed-module".into()),
+            item: Some(ItemId::normal("speed-module")),
             stack: Some(HandStack::new(Role::Main, 1, 3)),
             ..Hand::default()
         };
@@ -1617,8 +1661,11 @@ mod tests {
         use unleashed_protocol::{Command, GuiState, Role};
         use unleashed_world::Parts;
         let screen = GuiState { slots: vec![("fuel".into(), vec![slot("coal", 5)])], ..Default::default() };
-        let mut hand =
-            Hand { item: Some("coal".into()), stack: Some(HandStack::new(Role::Chest, 1, 5)), ..Hand::default() };
+        let mut hand = Hand {
+            item: Some(ItemId::normal("coal")),
+            stack: Some(HandStack::new(Role::Chest, 1, 5)),
+            ..Hand::default()
+        };
         hand.remember_slots(&Slots { main: &[], trash: &[], chest: &[], machine: false });
         let plan = chest_home(None, &hand, &[None], &[], 7, Instant::now());
         let send = plan.send.expect("the stack goes home");
@@ -1634,21 +1681,21 @@ mod tests {
     /// A hand holding the window stack of `old`'s first slot (of 50 explosives), as a click on that slot leaves it.
     fn window_stack_hand(old: &[Slot]) -> Hand {
         let mut hand = Hand::default();
-        hand.hold("explosives".into(), HandStack::new(Role::Main, 1, 50));
+        hand.hold(ItemId::normal("explosives"), HandStack::new(Role::Main, 1, 50));
         hand.remember_counts(old, &[]);
         hand
     }
 
     #[test]
     fn the_hand_runs_out_only_when_its_count_drops_to_none() {
-        let belt = |n: u32| Some(("transport-belt".to_string(), n));
+        let belt = |n: u32| Some((ItemId::normal("transport-belt"), n));
         assert!(ran_out(belt(1).as_ref(), belt(0).as_ref()));
         assert!(!ran_out(belt(2).as_ref(), belt(1).as_ref()));
         // Taken with none to hand (a ghost cursor): it stays.
         assert!(!ran_out(belt(0).as_ref(), belt(0).as_ref()));
         assert!(!ran_out(None, belt(0).as_ref()));
         // Another item with none of it isn't this one running out.
-        assert!(!ran_out(Some(("inserter".to_string(), 3)).as_ref(), belt(0).as_ref()));
+        assert!(!ran_out(Some((ItemId::normal("inserter"), 3)).as_ref(), belt(0).as_ref()));
     }
 
     #[test]
@@ -1667,8 +1714,8 @@ mod tests {
             Instant::now(),
         );
         assert!(!ran_out_step(&mut hand, &mut seen, &now));
-        assert_eq!(hand.item.as_deref(), Some("explosives"), "the hand refills from slot 2");
-        assert_eq!(slot_of(&hand, &now, "explosives"), Some(2));
+        assert_eq!(hand.item.as_ref().map(ItemId::name), Some("explosives"), "the hand refills from slot 2");
+        assert_eq!(slot_of(&hand, &now, &ItemId::normal("explosives")), Some(2));
 
         let old = [slot("explosives", 50)];
         let mut hand = window_stack_hand(&old);
@@ -1704,8 +1751,8 @@ mod tests {
             Instant::now(),
         );
         assert!(!ran_out_step(&mut hand, &mut seen, &now));
-        assert_eq!(hand.item.as_deref(), Some("explosives"), "the hand refills from slot 2");
-        assert_eq!(slot_of(&hand, &now, "explosives"), Some(2));
+        assert_eq!(hand.item.as_ref().map(ItemId::name), Some("explosives"), "the hand refills from slot 2");
+        assert_eq!(slot_of(&hand, &now, &ItemId::normal("explosives")), Some(2));
 
         let old = [slot("explosives", 50)];
         let mut hand = window_stack_hand(&old);
@@ -1742,7 +1789,7 @@ mod tests {
             Instant::now(),
         );
         assert!(!ran_out_step(&mut hand, &mut seen, &now));
-        assert_eq!(hand.item.as_deref(), Some("explosives"), "the hand keeps the item from slot 2");
+        assert_eq!(hand.item.as_ref().map(ItemId::name), Some("explosives"), "the hand keeps the item from slot 2");
 
         let old = [slot("explosives", 50)];
         let mut hand = window_stack_hand(&old);
@@ -1759,5 +1806,58 @@ mod tests {
         );
         assert!(ran_out_step(&mut hand, &mut seen, &none), "the count fell from 50 to none: the hand empties");
         assert_eq!(hand.item, None);
+    }
+
+    #[test]
+    fn two_qualities_are_two_items_in_counts_slots_and_the_hand() {
+        let normal = ItemId::normal("plate");
+        let uncommon = ItemId::new("plate", "uncommon");
+        let main = [Some((normal.clone(), 5)), Some((uncommon.clone(), 7)), Some((uncommon.clone(), 3))];
+        assert_eq!(count(&main, &normal), 5);
+        assert_eq!(count(&main, &uncommon), 10);
+        assert_eq!(held_slot(&main, &uncommon), Some(2), "the first slot of its own quality");
+        let hand = Hand { item: Some(uncommon.clone()), ..Hand::default() };
+        assert_eq!(slot_of(&hand, &main, &uncommon), Some(2));
+        let held =
+            Hand { item: Some(uncommon.clone()), stack: Some(HandStack::new(Role::Main, 3, 3)), ..Hand::default() };
+        assert_eq!(slot_of(&held, &main, &uncommon), Some(3), "the stack's slot holds this quality");
+    }
+
+    #[test]
+    fn a_home_slot_filter_takes_only_its_own_quality() {
+        let normal = ItemId::normal("plate");
+        let uncommon = ItemId::new("plate", "uncommon");
+        let main = [None, None, None];
+        let filters = [(1, uncommon.clone()), (2, normal.clone())];
+        let held_uncommon = Hand { item: Some(uncommon), ..Hand::default() };
+        assert_eq!(home_slot(&held_uncommon, &main, &filters), Some(1));
+        let held_normal = Hand { item: Some(normal), ..Hand::default() };
+        assert_eq!(home_slot(&held_normal, &main, &filters), Some(2));
+        let rare = Hand { item: Some(ItemId::new("plate", "rare")), ..Hand::default() };
+        assert_eq!(home_slot(&rare, &main, &filters), Some(3), "a filter of another quality is no home");
+    }
+
+    #[test]
+    fn a_hand_runs_out_of_one_quality_while_the_other_is_left() {
+        let normal = ItemId::normal("plate");
+        let uncommon = ItemId::new("plate", "uncommon");
+        let main = [Some((uncommon.clone(), 9))];
+        let mut hand = Hand { item: Some(normal.clone()), ..Hand::default() };
+        let mut seen = Some((normal, 5));
+        assert!(ran_out_step(&mut hand, &mut seen, &main), "the normal plates ran out");
+        assert_eq!(hand.item, None);
+        let mut hand = Hand { item: Some(uncommon.clone()), ..Hand::default() };
+        let mut seen = Some((uncommon, 9));
+        assert!(!ran_out_step(&mut hand, &mut seen, &main), "the uncommon ones are all still there");
+        assert!(hand.item.is_some());
+    }
+
+    #[test]
+    fn a_refill_takes_the_first_slot_of_the_same_quality() {
+        let uncommon = ItemId::new("plate", "uncommon");
+        let main = [Some((ItemId::normal("plate"), 50)), Some((uncommon.clone(), 30))];
+        let mut hand = Hand { item: Some(uncommon), ..Hand::default() };
+        hand.fix_stack(&main);
+        assert_eq!(hand.stack.map(|s| (s.slot, s.n)), Some((2, 30)));
     }
 }

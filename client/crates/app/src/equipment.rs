@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use unleashed_assets::Words;
 use unleashed_assets::graphics::Layer;
 use unleashed_assets::gui::{EquipmentLook, EquipmentStyle, GuiDb, Look};
-use unleashed_protocol::{Amount, Equipped, Grid, Role};
+use unleashed_protocol::{Amount, Equipped, Grid, ItemId, Role};
 use unleashed_render::{Renderer, UiQuad};
 
 use crate::chest;
@@ -333,14 +333,14 @@ pub enum InHand<'a> {
     /// An item that places no equipment.
     Other,
     /// An item that places equipment: its name, and the piece's size in cells.
-    Equipment { item: &'a str, w: u32, h: u32 },
+    Equipment { item: &'a ItemId, w: u32, h: u32 },
 }
 
 /// What the hand holds (`item`) as an [`InHand`], by the game's data.
-pub fn hand_of<'a>(gui: &GuiDb, item: Option<&'a str>) -> InHand<'a> {
+pub fn hand_of<'a>(gui: &GuiDb, item: Option<&'a ItemId>) -> InHand<'a> {
     match item {
         None => InHand::Empty,
-        Some(item) => match equipment_of(gui, item) {
+        Some(item) => match equipment_of(gui, item.name()) {
             Some(look) => InHand::Equipment { item, w: look.w, h: look.h },
             None => InHand::Other,
         },
@@ -384,7 +384,7 @@ pub struct Press<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Drag {
     pub unit: u64,
-    pub item: String,
+    pub item: ItemId,
     pub size: (u32, u32),
     /// The cells (x, y, w, h) of this drag's puts.
     pub placed: Vec<(u32, u32, u32, u32)>,
@@ -455,7 +455,7 @@ struct Key {
     hit: Option<Hit>,
     stack: Option<crate::hand::HandStack>,
     main: Vec<Slot>,
-    filters: Vec<(u32, String)>,
+    filters: Vec<(u32, ItemId)>,
     grid: Grid,
     title: String,
     lines: Vec<Line>,
@@ -479,7 +479,7 @@ pub struct View<'a> {
     pub bar_height: f64,
     /// The character's main inventory and its filters, and the hand.
     pub main: &'a [Slot],
-    pub filters: &'a [(u32, String)],
+    pub filters: &'a [(u32, ItemId)],
     pub hand: &'a Hand,
     /// The mouse in window pixels, None when it is outside the window.
     pub cursor: Option<(f64, f64)>,
@@ -516,7 +516,7 @@ impl Window {
         );
         let placing = view.cursor.and_then(|p| {
             let cells = geometry.cells_under(p);
-            placing(view.grid, hand_of(gui, view.hand.item.as_deref()), cells)
+            placing(view.grid, hand_of(gui, view.hand.item.as_ref()), cells)
         });
         let key = Key {
             layout: geometry.layout,
@@ -598,7 +598,7 @@ fn draw(
     inventory::close_button(ui, out, gui, &mut glow, layout.close(), key.hit == Some(Hit::Close), s);
     for (i, item) in view.main.iter().enumerate() {
         let slot = i as u32 + 1;
-        let filter = view.filters.iter().find(|(f, _)| *f == slot).map(|(_, item)| item.as_str());
+        let filter = view.filters.iter().find(|(f, _)| *f == slot).map(|(_, item)| item);
         let hovered = key.hit == Some(Hit::Slot(slot));
         let held = shown(key.stack, Role::Main, slot, count_of(item));
         let look = inventory::character_look(gui, filter.is_some(), hovered, held.selected);
@@ -730,7 +730,7 @@ fn draw_grid(
 ) {
     let layout = &geometry.layout;
     let s = layout.scale();
-    let held = key.placing.and_then(|p| equipment_of(gui, view.hand.item.as_deref()?).map(|look| (p, look)));
+    let held = key.placing.and_then(|p| equipment_of(gui, view.hand.item.as_ref()?.name()).map(|look| (p, look)));
     // The grid stands in a deep frame, whose dark ground shows between the cells.
     if let Some(frame) = gui.frames.get("deep_frame_in_shallow_frame") {
         let ground = layout.right_at(LEFT, GRID_TOP, CELL * f64::from(geometry.w), CELL * f64::from(geometry.h));
@@ -814,7 +814,7 @@ mod tests {
 
     /// A piece of `name` at (`x`, `y`), `w` by `h` cells.
     fn piece(name: &str, x: u32, y: u32, w: u32, h: u32) -> Equipped {
-        Equipped { name: name.into(), x, y, w, h, ghost: false }
+        Equipped { name: name.into(), x, y, w, h, quality: "normal".into(), ghost: false }
     }
 
     /// The text of a key, as the tests' words give it: the key itself.
@@ -881,7 +881,7 @@ mod tests {
     #[test]
     fn the_hand_preview_is_over_the_grid_and_says_whether_it_fits() {
         let g = grid(6, 8, vec![piece("solar", 0, 0, 2, 2)]);
-        let hand = InHand::Equipment { item: "solar-panel", w: 2, h: 2 };
+        let hand = InHand::Equipment { item: &ItemId::normal("solar-panel"), w: 2, h: 2 };
         assert_eq!(placing(&g, hand, (3.5, 5.5)), Some(Placing { x: 3, y: 5, w: 2, h: 2, free: true }));
         assert_eq!(placing(&g, hand, (0.5, 0.5)).map(|p| p.free), Some(false));
         assert_eq!(placing(&g, InHand::Other, (3.5, 5.5)), None, "an item that places no equipment");
@@ -1020,7 +1020,7 @@ mod tests {
     #[test]
     fn a_click_with_equipment_in_the_hand_puts_it_where_it_fits_and_does_nothing_else() {
         let g = grid(6, 8, vec![piece("solar", 0, 0, 2, 2)]);
-        let hand = InHand::Equipment { item: "solar-panel", w: 1, h: 1 };
+        let hand = InHand::Equipment { item: &ItemId::normal("solar-panel"), w: 1, h: 1 };
         let press = |hit, cells, hand| Press {
             hit,
             button: Button::Left,
@@ -1056,7 +1056,7 @@ mod tests {
     #[test]
     fn nothing_is_previewed_or_put_with_the_mouse_outside_the_grid() {
         let g = grid(6, 8, vec![]);
-        let hand = InHand::Equipment { item: "solar-panel", w: 1, h: 1 };
+        let hand = InHand::Equipment { item: &ItemId::normal("solar-panel"), w: 1, h: 1 };
         for cells in [(-0.5, 2.0), (2.0, -0.5), (6.0, 2.0), (2.0, 8.0), (7.9, 0.1)] {
             assert_eq!(placing(&g, hand, cells), None, "no preview at {cells:?}");
             assert_eq!(drag_place(&g, cells, (1, 1), &[]), None, "no put at {cells:?}");
@@ -1170,8 +1170,11 @@ mod tests {
         gui.equips.insert("solar-panel".into(), "solar-panel-equipment".into());
         gui.equipment.insert("solar-panel-equipment".into(), look("solar-panel-equipment", 2, 2, Some("solar-panel")));
         assert_eq!(hand_of(&gui, None), InHand::Empty);
-        assert_eq!(hand_of(&gui, Some("iron-plate")), InHand::Other);
-        assert_eq!(hand_of(&gui, Some("solar-panel")), InHand::Equipment { item: "solar-panel", w: 2, h: 2 });
+        assert_eq!(hand_of(&gui, Some(&ItemId::normal("iron-plate"))), InHand::Other);
+        assert_eq!(
+            hand_of(&gui, Some(&ItemId::normal("solar-panel"))),
+            InHand::Equipment { item: &ItemId::normal("solar-panel"), w: 2, h: 2 }
+        );
     }
 
     #[test]

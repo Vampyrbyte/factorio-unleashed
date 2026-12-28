@@ -5,7 +5,7 @@
 
 use unleashed_assets::Words;
 use unleashed_assets::gui::{GuiDb, Look};
-use unleashed_protocol::{Command, Logistics, Request, Section};
+use unleashed_protocol::{Command, ItemId, Logistics, Request, Section};
 use unleashed_render::{Renderer, UiQuad};
 
 use crate::hand::Slot;
@@ -424,7 +424,7 @@ pub fn tip(
             let multiplier = state.sections.iter().find(|s| s.index == section)?.multiplier;
             let subject = tooltip::Subject::Request {
                 item: request.item.clone(),
-                held: in_trunk(trunk, &request.item),
+                held: in_trunk(trunk, &request.item, &request.quality),
                 needed: (f64::from(request.min) * multiplier).ceil() as u32,
             };
             Some((subject, Geometry::slot(band, slot)))
@@ -439,9 +439,14 @@ pub fn short(in_trunk: u32, min: u32, multiplier: f64) -> bool {
     f64::from(in_trunk) < f64::from(min) * multiplier
 }
 
-/// The count of `item` in the trunk slots.
-pub fn in_trunk(trunk: &[Slot], item: &str) -> u32 {
-    trunk.iter().flatten().filter(|(name, _)| name == item).map(|(_, n)| *n).sum()
+/// The count of `item` of `quality` in the trunk slots: `""` for any quality, which counts every one of the item.
+pub fn in_trunk(trunk: &[Slot], item: &str, quality: &str) -> u32 {
+    trunk
+        .iter()
+        .flatten()
+        .filter(|(stack, _)| stack.name() == item && (quality.is_empty() || *stack == ItemId::new(item, quality)))
+        .map(|(_, n)| *n)
+        .sum()
 }
 
 /// The log line for a command this panel sends (`window: ...`), or None when it logs nothing.
@@ -620,8 +625,8 @@ pub fn draw(
             // The slot whose dialog is open is lit, as a picker's chosen slot is.
             let lit = hovered || view.editing == Some((band.index, slot));
             // Red while the trunk is short; off (section or logistics) gives a darker slot and no red.
-            let red =
-                on_side && request.is_some_and(|r| short(in_trunk(view.trunk, &r.item), r.min, section.multiplier));
+            let red = on_side
+                && request.is_some_and(|r| short(in_trunk(view.trunk, &r.item, &r.quality), r.min, section.multiplier));
             let style = if red { gui.buttons.get("red_slot_button") } else { gui.buttons.get("slot_button") };
             if let Some(style) = style {
                 let look = if lit { &style.hovered } else { &style.normal };
@@ -660,7 +665,7 @@ pub fn draw(
         let rect = place(cell);
         match view.trash.get(n as usize - 1).and_then(Option::as_ref) {
             Some((name, count)) => {
-                if let Some(layers) = gui.icons.get(name) {
+                if let Some(layers) = gui.icons.get(name.name()) {
                     ui.item_in_slot(renderer, out, gui, layers, rect, scale, *count);
                 }
             }
@@ -1012,10 +1017,15 @@ mod tests {
 
     #[test]
     fn the_trunk_counts_only_its_item() {
-        let trunk: Vec<Slot> =
-            vec![Some(("wood".into(), 4)), None, Some(("iron-plate".into(), 3)), Some(("wood".into(), 6))];
-        assert_eq!(in_trunk(&trunk, "wood"), 10);
-        assert_eq!(in_trunk(&trunk, "stone"), 0);
+        let trunk: Vec<Slot> = vec![
+            Some((ItemId::normal("wood"), 4)),
+            None,
+            Some((ItemId::normal("iron-plate"), 3)),
+            Some((ItemId::normal("wood"), 6)),
+        ];
+        assert_eq!(in_trunk(&trunk, "wood", "normal"), 10);
+        assert_eq!(in_trunk(&trunk, "wood", ""), 10);
+        assert_eq!(in_trunk(&trunk, "stone", "normal"), 0);
     }
 
     #[test]
@@ -1133,5 +1143,14 @@ mod tests {
         let g = Geometry::new(&[tall, below], 10, 100.0, 350.0, 0.0);
         assert!(72.0 + g.list < g.bands[1].top, "the list ends above the second header");
         assert_eq!(g.group_pencil(2, 60.0), None, "its header is not in the list");
+    }
+
+    #[test]
+    fn a_request_counts_its_own_quality_or_any_quality() {
+        let trunk: Vec<Slot> = vec![Some((ItemId::normal("wood"), 4)), Some((ItemId::new("wood", "rare"), 6))];
+        assert_eq!(in_trunk(&trunk, "wood", "normal"), 4, "normal wood only");
+        assert_eq!(in_trunk(&trunk, "wood", "rare"), 6, "rare wood only");
+        assert_eq!(in_trunk(&trunk, "wood", "uncommon"), 0);
+        assert_eq!(in_trunk(&trunk, "wood", ""), 10, "any quality counts all");
     }
 }

@@ -12,8 +12,8 @@ use unleashed_assets::{
     BeltShape, CapsuleLook, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose,
 };
 use unleashed_protocol::{
-    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, Flying, GunSlot, Guns, HeldStack, NetEvent, ServerMsg, Shot,
-    Target,
+    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, Flying, GunSlot, Guns, HeldStack, ItemId, NetEvent,
+    ServerMsg, Shot, Target,
 };
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
@@ -93,7 +93,7 @@ type SpotCache = (String, [i64; 4], u64, Vec<[f64; 2]>);
 #[derive(Debug, Clone, PartialEq)]
 pub struct FloorPreview {
     /// The item in the hand.
-    pub item: String,
+    pub item: ItemId,
     /// The tile it lays: the other one when turned.
     pub tile: String,
     pub turned: bool,
@@ -205,14 +205,14 @@ pub struct Game {
     /// The `gui` messages applied since the caller last took them, with when they came (see `take_screen_events`).
     screen_events: Vec<(std::time::Instant, unleashed_protocol::GuiState)>,
     /// The hand's item and its inventory count when `hand_ran_out` last looked.
-    hand_seen: Option<(String, u32)>,
+    hand_seen: Option<(ItemId, u32)>,
     /// The number of the last fast transfer drag (see `fast_command`).
     fast_drag: u32,
     /// The item the last fast drag put in (None for a drag that took items, or none yet).
-    fast_item: Option<String>,
+    fast_item: Option<ItemId>,
     /// The item the hand holds and how many of it are left, as the bridge counted them after a fast
     /// transfer (None: not known). Only a fast drag's number is known: see `fast_command`.
-    hand_left: Option<(String, u32)>,
+    hand_left: Option<(ItemId, u32)>,
     /// The hand emptied because the window's slots used up its last items: taken once by
     /// `take_hand_given_away`, which stops building.
     hand_given_away: bool,
@@ -244,9 +244,9 @@ pub struct Game {
     pose_cache: Option<(f64, Option<Pose>)>,
     /// The last answer to a pole question (`pwr`): the item and spot it is for (1/256 tiles) and the
     /// units the pole there would wire to (see `ask_pole_wires`).
-    pole_probe: Option<(String, [i64; 2], Vec<u64>)>,
+    pole_probe: Option<(ItemId, [i64; 2], Vec<u64>)>,
     /// The last question: the item, the spot (1/256 tiles) and the frame it was asked on.
-    pole_asked: Option<(String, [i64; 2], u64)>,
+    pole_asked: Option<(ItemId, [i64; 2], u64)>,
     /// The frames the scene has been drawn for (counts for `pole_asked`).
     frame: u64,
     /// The placement spots of the hand's entity in view (see `place_spots`): the entity's name, the
@@ -841,7 +841,7 @@ impl Game {
         if !self.playing {
             return None;
         }
-        let item = self.hand.item.as_deref()?;
+        let item = self.hand.item.as_ref()?;
         let ghost = shift || count(&self.world.main_slots, item) == 0;
         self.preview_as(at, me, ghost)
     }
@@ -851,8 +851,8 @@ impl Game {
     /// real preview of the cursor's item, which its own inventory need not hold.
     pub fn preview_as(&self, at: [f64; 2], me: Option<[f64; 2]>, ghost: bool) -> Option<Preview> {
         let db = building_of(self.graphics.as_ref())?;
-        let item = self.hand.item.as_deref()?;
-        let (entity, proto) = db.item_entity(item)?;
+        let item = self.hand.item.as_ref()?;
+        let (entity, proto) = db.item_entity(item.name())?;
         let mut dir = self.hand.build_dir(proto);
         // By type, as the game does: a held offshore pump turns to face the water.
         if proto.kind == "offshore-pump" {
@@ -872,7 +872,7 @@ impl Game {
         };
         let pair = self.underground_pair(entity, proto, pos, dir);
         Some(Preview {
-            item: item.to_string(),
+            item: item.clone(),
             entity: entity.to_string(),
             pos,
             dir,
@@ -888,7 +888,7 @@ impl Game {
     pub fn keep_fitted_dir(&mut self) {
         let Some(p) = &self.preview else { return };
         let Some(db) = building_of(self.graphics.as_ref()) else { return };
-        let Some((_, proto)) = db.item_entity(&p.item) else { return };
+        let Some((_, proto)) = db.item_entity(p.item.name()) else { return };
         let (proto, dir) = (proto.clone(), p.dir);
         self.hand.keep_fitted(&proto, dir);
     }
@@ -934,8 +934,8 @@ impl Game {
             self.spot_cache = None;
             return;
         };
-        let hit = self.hand.item.as_deref().and_then(|item| {
-            let (name, proto) = gdb.building.item_entity(item)?;
+        let hit = self.hand.item.as_ref().and_then(|item| {
+            let (name, proto) = gdb.building.item_entity(item.name())?;
             gdb.placeable_spot.contains_key(name).then_some((name, proto))
         });
         let Some((name, proto)) = hit else {
@@ -1008,7 +1008,12 @@ impl Game {
         let (item, spot) = (p.item.clone(), fixed_spot(p.pos));
         if ask_due(self.pole_asked.as_ref(), &item, spot, self.frame) {
             self.pole_asked = Some((item.clone(), spot, self.frame));
-            self.send(Command::PoleWires { item, x: spot[0], y: spot[1], id: self.frame as u32 });
+            self.send(Command::PoleWires {
+                item: item.name().to_string(),
+                x: spot[0],
+                y: spot[1],
+                id: self.frame as u32,
+            });
         }
     }
 
@@ -1020,10 +1025,11 @@ impl Game {
     }
 
     /// One drag build: `item` on `tile` facing `dir` (0 north .. 3 west), a ghost or not.
-    fn drag_build(&self, item: &str, tile: [i64; 2], dir: u8, ghost: bool, super_forced: bool) -> Command {
+    fn drag_build(&self, item: &ItemId, tile: [i64; 2], dir: u8, ghost: bool, super_forced: bool) -> Command {
         let (x, y) = tile_centre_fixed(tile);
         Command::Build {
-            item: item.to_string(),
+            item: item.name().to_string(),
+            quality: item.quality().map(String::from),
             x,
             y,
             dir: dir * 4,
@@ -1083,8 +1089,14 @@ impl Game {
         let Some(db) = building_of(self.graphics.as_ref()) else { return Vec::new() };
         let Some(belt) = db.entities.get(&p.entity) else { return Vec::new() };
         let dir = drag.dir();
-        let under_item = belt.related_underground.as_ref().and_then(|u| db.placed_by.get(u)?.first());
-        let under = belt.related_underground.as_ref().zip(under_item).and_then(|(u, item)| {
+        // The underground pair is of the belt's quality, so that a drag of uncommon belts takes uncommon undergrounds.
+        let quality = p.item.quality().unwrap_or("");
+        let under_item = belt
+            .related_underground
+            .as_ref()
+            .and_then(|u| db.placed_by.get(u)?.first())
+            .map(|name| ItemId::new(name, quality));
+        let under = belt.related_underground.as_ref().zip(under_item.as_ref()).and_then(|(u, item)| {
             let max_distance = db.entities.get(u)?.max_distance;
             let have = if p.ghost { u32::MAX } else { count(&self.world.main_slots, item) };
             Some(Under { max_distance, have })
@@ -1104,10 +1116,12 @@ impl Game {
             .into_iter()
             .filter_map(|step| match step {
                 Step::Belt { tile, dir } => Some(self.drag_build(&p.item, tile, dir, p.ghost, super_forced)),
-                Step::Underground { tile, dir } => Some(self.drag_build(under_item?, tile, dir, p.ghost, super_forced)),
+                Step::Underground { tile, dir } => {
+                    Some(self.drag_build(under_item.as_ref()?, tile, dir, p.ghost, super_forced))
+                }
                 // A ghost pair round an obstacle: the real belt on the entrance tile is taken back.
                 Step::GhostUnderground { tile, dir } => {
-                    let mut build = self.drag_build(under_item?, tile, dir, true, super_forced);
+                    let mut build = self.drag_build(under_item.as_ref()?, tile, dir, true, super_forced);
                     if let Command::Build { take_belt, .. } = &mut build {
                         *take_belt = true;
                     }
@@ -1115,7 +1129,7 @@ impl Game {
                 }
                 // The new exit goes on the tile, taking the old one (at `from`) back first.
                 Step::MoveExit { from, tile, dir } => {
-                    let mut build = self.drag_build(under_item?, tile, dir, p.ghost, super_forced);
+                    let mut build = self.drag_build(under_item.as_ref()?, tile, dir, p.ghost, super_forced);
                     if let Command::Build { replace_exit, .. } = &mut build {
                         *replace_exit = Some(tile_centre_fixed(from));
                     }
@@ -1128,8 +1142,8 @@ impl Game {
     /// Whether the hand holds an item whose entity is a transport belt (by type).
     pub fn hand_holds_belt(&self) -> bool {
         let Some(db) = building_of(self.graphics.as_ref()) else { return false };
-        let Some(item) = self.hand.item.as_deref() else { return false };
-        db.item_entity(item).is_some_and(|(_, proto)| proto.kind == "transport-belt")
+        let Some(item) = self.hand.item.as_ref() else { return false };
+        db.item_entity(item.name()).is_some_and(|(_, proto)| proto.kind == "transport-belt")
     }
 
     /// Rotate or reverse-rotate mid-drag with belts in the hand: the drag and the hand turn towards
@@ -1178,7 +1192,7 @@ impl Game {
     /// The main inventory slot the hand's item is taken from in a command (the `hs`): the window stack's slot while it
     /// holds the item, else the first slot with it. None with an empty hand.
     pub fn hand_hs(&self) -> Option<u32> {
-        let item = self.hand.item.as_deref()?;
+        let item = self.hand.item.as_ref()?;
         crate::hand::slot_of(&self.hand, &self.world.main_slots, item)
     }
 
@@ -1191,7 +1205,7 @@ impl Game {
     /// `fast_left`). Empty: the whole stack has gone in, so the drag does nothing more. The hand keeps its
     /// item: it takes up the next stack from the inventory, and `hand_ran_out` empties it once none is left.
     fn apply_fast_left(&mut self, drag: u32, left: u32) {
-        match fast_left(self.hand.item.as_deref(), self.fast_item.as_deref(), drag, self.fast_drag, left) {
+        match fast_left(self.hand.item.as_ref(), self.fast_item.as_ref(), drag, self.fast_drag, left) {
             FastLeft::Ignore => {}
             FastLeft::Keep(n) => {
                 if let Some(item) = self.hand.item.clone() {
@@ -1263,10 +1277,10 @@ impl Game {
     /// (its count). The caller sets `drag.started` when it sends the command.
     pub fn fast_command(&mut self, drag: &FastDrag, target: Target) -> Option<Command> {
         let first = !drag.started;
-        let stack = match drag.item.as_deref() {
+        let stack = match drag.item.as_ref() {
             None => None,
             Some(item) => {
-                if self.hand.item.as_deref() != Some(item) {
+                if self.hand.item.as_ref() != Some(item) {
                     return None;
                 }
                 if !fast_goes_on(first, true, self.fast_spent) {
@@ -1274,7 +1288,7 @@ impl Game {
                 }
                 let slot = crate::hand::slot_of(&self.hand, &self.world.main_slots, item)?;
                 let in_slot = self.world.main_slots.get(slot as usize - 1).and_then(Option::as_ref).map_or(0, |s| s.1);
-                Some((item.to_string(), slot, in_slot))
+                Some((item.clone(), slot, in_slot))
             }
         };
         if first {
@@ -1289,7 +1303,8 @@ impl Game {
                 Some(s) => crate::hand::window_drag_count(&s, in_slot),
                 None => drag_count(self.hand_left.as_ref(), &item, in_slot),
             }),
-            item,
+            item: item.name().to_string(),
+            quality: item.quality().map(String::from),
             slot,
             drag: self.fast_drag,
         });
@@ -1304,7 +1319,7 @@ impl Game {
         let slot = self.hand_hs()?;
         self.forget_hand_left();
         let [x, y] = fixed_spot(at);
-        Some(Command::Drop { item, x, y, slot: Some(slot) })
+        Some(Command::Drop { item: item.name().to_string(), x, y, slot: Some(slot) })
     }
 
     /// The `gui` messages applied since the last call, in order, with when each came. The chest window takes them.
@@ -1315,23 +1330,23 @@ impl Game {
     /// Whether a left click with the hand does nothing: the hand is empty, or its item lays no entity, no floor, repairs
     /// nothing and is no capsule (so that a click on a chest may open it).
     pub fn hand_click_is_nothing(&self) -> bool {
-        let Some(item) = self.hand.item.as_deref() else { return true };
+        let Some(item) = self.hand.item.as_ref() else { return true };
         let builds = self
             .graphics
             .as_ref()
             .and_then(|g| g.db.as_ref())
-            .is_some_and(|db| db.building.item_entity(item).is_some());
+            .is_some_and(|db| db.building.item_entity(item.name()).is_some());
         !builds
-            && !self.world.floor_items.contains_key(item)
-            && !self.world.repair_tools.contains(item)
+            && !self.world.floor_items.contains_key(item.name())
+            && !self.world.repair_tools.contains(item.name())
             && self.held_capsule().is_none()
     }
 
     /// What the hand's item does as a capsule (see `CapsuleLook`). None with an empty hand, an item that
     /// isn't a capsule, or no graphics.
     pub fn held_capsule(&self) -> Option<CapsuleLook> {
-        let item = self.hand.item.as_deref()?;
-        self.graphics.as_ref()?.db.as_ref()?.capsules.get(item).copied()
+        let item = self.hand.item.as_ref()?;
+        self.graphics.as_ref()?.db.as_ref()?.capsules.get(item.name()).copied()
     }
 
     /// Undoes the newest action the bridge remembers (Ctrl + Z). Logs when there is none.
@@ -1379,7 +1394,7 @@ impl Game {
         let before = self.hand.clone();
         for action in actions {
             match action {
-                Action::Take { item, from } => self.hand.take(Some(item.clone()), *from),
+                Action::Take { item, from } => self.hand.take(Some(ItemId::normal(item)), *from),
                 Action::EmptyHand => self.hand.clear(),
                 Action::SetSlot { slot, item } => self.send(Command::QuickbarSet { slot: *slot, item: item.clone() }),
                 Action::ClearSlot { slot } => self.send(Command::QuickbarSet { slot: *slot, item: String::new() }),
@@ -1437,7 +1452,7 @@ impl Game {
 
     /// The floor item in the hand, if it lays a floor (see `World::floor_items`).
     fn hand_floor(&self) -> Option<&FloorItem> {
-        self.world.floor_items.get(self.hand.item.as_deref()?)
+        self.world.floor_items.get(self.hand.item.as_ref()?.name())
     }
 
     /// The floor brush one tile larger (`larger`) or smaller, kept in 1..=MAX_BRUSH. Only with a floor item
@@ -1454,8 +1469,8 @@ impl Game {
     /// `shift`: Shift held, so the builds are ghosts (as in `work_out_preview`); so is an item the inventory
     /// has none of. The tiles' verdicts are the same either way.
     pub fn floor_preview(&self, at: [f64; 2], me: Option<[f64; 2]>, shift: bool) -> Option<FloorPreview> {
-        let item = self.hand.item.as_deref()?;
-        let floor = self.world.floor_items.get(item)?;
+        let item = self.hand.item.as_ref()?;
+        let floor = self.world.floor_items.get(item.name())?;
         let turned = self.floor_turned && floor.other.is_some();
         let tile = match (turned, &floor.other) {
             (true, Some(other)) => other.clone(),
@@ -1475,7 +1490,7 @@ impl Game {
                 Some((t, floor_brush::verdict(floor, &tile, id, name, distance, reach)))
             })
             .collect();
-        Some(FloorPreview { item: item.to_string(), tile, turned, n, origin, ghost, tiles })
+        Some(FloorPreview { item: item.clone(), tile, turned, n, origin, ghost, tiles })
     }
 
     /// Rotate with an item in the hand: true when the hand took it (see `Hand::rotate`). False
@@ -2802,7 +2817,7 @@ fn fixed_spot(pos: [f64; 2]) -> [i64; 2] {
 
 /// Whether a pole question must be asked now: none was asked for this item and spot, or the last one was
 /// `POLE_ASK_FRAMES` or more frames ago. `asked`: the last question (item, spot, frame).
-fn ask_due(asked: Option<&(String, [i64; 2], u64)>, item: &str, spot: [i64; 2], frame: u64) -> bool {
+fn ask_due(asked: Option<&(ItemId, [i64; 2], u64)>, item: &ItemId, spot: [i64; 2], frame: u64) -> bool {
     match asked {
         Some((a_item, a_spot, at)) => a_item != item || *a_spot != spot || frame - at >= POLE_ASK_FRAMES,
         None => true,
@@ -2811,7 +2826,11 @@ fn ask_due(asked: Option<&(String, [i64; 2], u64)>, item: &str, spot: [i64; 2], 
 
 /// The units of the answer, when it is for this item at this spot (an answer for another item or spot
 /// draws nothing).
-fn probe_units<'a>(probe: Option<&'a (String, [i64; 2], Vec<u64>)>, item: &str, spot: [i64; 2]) -> Option<&'a [u64]> {
+fn probe_units<'a>(
+    probe: Option<&'a (ItemId, [i64; 2], Vec<u64>)>,
+    item: &ItemId,
+    spot: [i64; 2],
+) -> Option<&'a [u64]> {
     let (p_item, p_spot, units) = probe?;
     (p_item == item && *p_spot == spot).then_some(units.as_slice())
 }
@@ -2948,7 +2967,8 @@ fn is_building(world: &World, t: &Target) -> bool {
 /// slots; a built entity takes its item from the first slot holding it.
 fn build_json_of(p: &Preview, hand: &Hand, mirrors: bool, slots: &[Slot], super_forced: bool) -> Command {
     Command::Build {
-        item: p.item.clone(),
+        item: p.item.name().to_string(),
+        quality: p.item.quality().map(String::from),
         x: (p.pos[0] * FIXED_ONE).round() as i64,
         y: (p.pos[1] * FIXED_ONE).round() as i64,
         dir: p.dir,
@@ -2989,7 +3009,7 @@ enum FastLeft {
 /// What the bridge's count of the stack left after a fast transfer does to the hand: nothing when it is
 /// about an earlier drag (`drag` is not `current`), or the hand holds another item by now (`hand` is not
 /// `sent`, the item that drag put in) or none. `left` 0 spends the stack (see `fast_goes_on`).
-fn fast_left(hand: Option<&str>, sent: Option<&str>, drag: u32, current: u32, left: u32) -> FastLeft {
+fn fast_left(hand: Option<&ItemId>, sent: Option<&ItemId>, drag: u32, current: u32, left: u32) -> FastLeft {
     let about_the_hand = drag == current && hand.is_some() && hand == sent;
     match (about_the_hand, left) {
         (false, _) => FastLeft::Ignore,
@@ -3000,7 +3020,7 @@ fn fast_left(hand: Option<&str>, sent: Option<&str>, drag: u32, current: u32, le
 
 /// How many a new fast drag starts with: what the hand is known to hold of `item` (`hand_left`), else
 /// the count of its slot (`slot_count`).
-fn drag_count(hand_left: Option<&(String, u32)>, item: &str, slot_count: u32) -> u32 {
+fn drag_count(hand_left: Option<&(ItemId, u32)>, item: &ItemId, slot_count: u32) -> u32 {
     match hand_left {
         Some((known, n)) if known == item => *n,
         _ => slot_count,
@@ -3598,6 +3618,8 @@ mod tests {
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
     use unleashed_world::{Chunk, Entity};
 
+    use unleashed_protocol::ItemId;
+
     use super::*;
     use crate::joints::{E, N, W};
 
@@ -3642,8 +3664,14 @@ mod tests {
 
     #[test]
     fn a_fast_transfer_count_of_none_left_spends_the_stack() {
-        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 0), FastLeft::Empty);
-        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 5), FastLeft::Keep(5));
+        assert_eq!(
+            fast_left(Some(&ItemId::normal("steel-plate")), Some(&ItemId::normal("steel-plate")), 2, 2, 0),
+            FastLeft::Empty
+        );
+        assert_eq!(
+            fast_left(Some(&ItemId::normal("steel-plate")), Some(&ItemId::normal("steel-plate")), 2, 2, 5),
+            FastLeft::Keep(5)
+        );
     }
 
     #[test]
@@ -3657,18 +3685,34 @@ mod tests {
 
     #[test]
     fn a_fast_transfer_count_about_another_drag_or_hand_is_ignored() {
-        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 1, 2, 0), FastLeft::Ignore, "an earlier drag");
-        assert_eq!(fast_left(None, Some("steel-plate"), 2, 2, 3), FastLeft::Ignore, "the hand is empty");
-        assert_eq!(fast_left(Some("coal"), Some("steel-plate"), 2, 2, 3), FastLeft::Ignore, "another item now");
-        assert_eq!(fast_left(Some("steel-plate"), None, 2, 2, 3), FastLeft::Ignore, "a drag that took items");
+        assert_eq!(
+            fast_left(Some(&ItemId::normal("steel-plate")), Some(&ItemId::normal("steel-plate")), 1, 2, 0),
+            FastLeft::Ignore,
+            "an earlier drag"
+        );
+        assert_eq!(
+            fast_left(None, Some(&ItemId::normal("steel-plate")), 2, 2, 3),
+            FastLeft::Ignore,
+            "the hand is empty"
+        );
+        assert_eq!(
+            fast_left(Some(&ItemId::normal("coal")), Some(&ItemId::normal("steel-plate")), 2, 2, 3),
+            FastLeft::Ignore,
+            "another item now"
+        );
+        assert_eq!(
+            fast_left(Some(&ItemId::normal("steel-plate")), None, 2, 2, 3),
+            FastLeft::Ignore,
+            "a drag that took items"
+        );
     }
 
     #[test]
     fn a_new_drag_starts_with_the_known_count_or_the_slot_count() {
-        let known = ("steel-plate".to_string(), 13);
-        assert_eq!(drag_count(Some(&known), "steel-plate", 50), 13);
-        assert_eq!(drag_count(Some(&known), "explosives", 50), 50, "another item is known");
-        assert_eq!(drag_count(None, "steel-plate", 50), 50, "nothing is known");
+        let known = (ItemId::normal("steel-plate"), 13);
+        assert_eq!(drag_count(Some(&known), &ItemId::normal("steel-plate"), 50), 13);
+        assert_eq!(drag_count(Some(&known), &ItemId::normal("explosives"), 50), 50, "another item is known");
+        assert_eq!(drag_count(None, &ItemId::normal("steel-plate"), 50), 50, "nothing is known");
     }
 
     #[test]
@@ -3919,7 +3963,7 @@ mod tests {
     /// A preview of `entity` at `pos` facing `dir`, not a ghost, buildable.
     fn preview(item: &str, entity: &str, pos: [f64; 2], dir: u8, ghost: bool) -> Preview {
         Preview {
-            item: item.into(),
+            item: ItemId::normal(item),
             entity: entity.into(),
             pos,
             dir,
@@ -4017,24 +4061,27 @@ mod tests {
 
     #[test]
     fn a_pole_question_is_asked_once_per_item_and_spot_and_again_after_sixty_frames() {
-        let asked = ("small-electric-pole".to_string(), [256, 512], 10);
+        let asked = (ItemId::normal("small-electric-pole"), [256, 512], 10);
         let same = Some(&asked);
-        assert!(!ask_due(same, "small-electric-pole", [256, 512], 11));
-        assert!(!ask_due(same, "small-electric-pole", [256, 512], 69));
-        assert!(ask_due(same, "small-electric-pole", [256, 512], 70), "60 frames on");
-        assert!(ask_due(same, "small-electric-pole", [512, 512], 11), "another spot");
-        assert!(ask_due(same, "medium-electric-pole", [256, 512], 11), "another item at the same spot");
-        assert!(ask_due(None, "small-electric-pole", [256, 512], 0));
+        assert!(!ask_due(same, &ItemId::normal("small-electric-pole"), [256, 512], 11));
+        assert!(!ask_due(same, &ItemId::normal("small-electric-pole"), [256, 512], 69));
+        assert!(ask_due(same, &ItemId::normal("small-electric-pole"), [256, 512], 70), "60 frames on");
+        assert!(ask_due(same, &ItemId::normal("small-electric-pole"), [512, 512], 11), "another spot");
+        assert!(
+            ask_due(same, &ItemId::normal("medium-electric-pole"), [256, 512], 11),
+            "another item at the same spot"
+        );
+        assert!(ask_due(None, &ItemId::normal("small-electric-pole"), [256, 512], 0));
     }
 
     #[test]
     fn an_answer_draws_only_for_its_item_and_spot() {
-        let probe = ("small-electric-pole".to_string(), [256, 512], vec![7, 9]);
+        let probe = (ItemId::normal("small-electric-pole"), [256, 512], vec![7, 9]);
         let some = Some(&probe);
-        assert_eq!(probe_units(some, "small-electric-pole", [256, 512]), Some(&[7, 9][..]));
-        assert_eq!(probe_units(some, "medium-electric-pole", [256, 512]), None);
-        assert_eq!(probe_units(some, "small-electric-pole", [0, 0]), None);
-        assert_eq!(probe_units(None, "small-electric-pole", [256, 512]), None);
+        assert_eq!(probe_units(some, &ItemId::normal("small-electric-pole"), [256, 512]), Some(&[7, 9][..]));
+        assert_eq!(probe_units(some, &ItemId::normal("medium-electric-pole"), [256, 512]), None);
+        assert_eq!(probe_units(some, &ItemId::normal("small-electric-pole"), [0, 0]), None);
+        assert_eq!(probe_units(None, &ItemId::normal("small-electric-pole"), [256, 512]), None);
     }
 
     #[test]
@@ -4147,8 +4194,9 @@ mod tests {
 
     #[test]
     fn a_build_command_takes_the_spot_facing_and_slot_of_the_preview() {
-        let slots = [None, Some(("transport-belt".to_string(), 9))];
-        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false, from_slot: None, stack: None };
+        let slots = [None, Some((ItemId::normal("transport-belt"), 9))];
+        let hand =
+            Hand { item: Some(ItemId::normal("transport-belt")), dir: 4, mirror: false, from_slot: None, stack: None };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, false);
         let Command::Build {
             item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt, ..
@@ -4173,8 +4221,9 @@ mod tests {
 
     #[test]
     fn a_ghost_build_is_super_forced_when_asked_and_takes_no_slot() {
-        let slots = [None, Some(("transport-belt".to_string(), 9))];
-        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false, from_slot: None, stack: None };
+        let slots = [None, Some((ItemId::normal("transport-belt"), 9))];
+        let hand =
+            Hand { item: Some(ItemId::normal("transport-belt")), dir: 4, mirror: false, from_slot: None, stack: None };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, true);
         let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, .. } =
             build_json_of(&p, &hand, false, &slots, true)
@@ -4190,7 +4239,7 @@ mod tests {
     #[test]
     fn a_flipped_hand_mirrors_only_an_entity_that_mirrors() {
         let slots: [Slot; 0] = [];
-        let hand = Hand { item: Some("pump".into()), dir: 0, mirror: true, from_slot: None, stack: None };
+        let hand = Hand { item: Some(ItemId::normal("pump")), dir: 0, mirror: true, from_slot: None, stack: None };
         let p = preview("pump", "pump", [0.5, 0.5], 0, false);
         let mirrored = |mirrors| match build_json_of(&p, &hand, mirrors, &slots, false) {
             Command::Build { mirror, .. } => mirror,

@@ -61,6 +61,8 @@ pub struct Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldStack {
     pub item: String,
+    /// The stack's quality when it isn't normal (`q`).
+    pub quality: Option<String>,
     /// The main inventory slot (1-based) it is in.
     pub slot: u32,
     /// Names the drag: the bridge counts the stack down over its entities.
@@ -134,6 +136,8 @@ pub enum Command {
     /// makes them one undo. 0 sends none.
     Build {
         item: String,
+        /// The item's quality when it isn't normal (`q`); None for normal. Ghosts too.
+        quality: Option<String>,
         x: i64,
         y: i64,
         dir: u8,
@@ -198,6 +202,8 @@ pub enum Command {
     Repair {
         target: Option<Target>,
         item: String,
+        /// The tool's quality when it isn't normal (`q`); None for normal.
+        quality: Option<String>,
         slot: Option<u32>,
     },
     /// Lay the floor `item` on the `n` by `n` brush centred at `x`, `y` (1/256 tile). `turned`: the item's
@@ -856,6 +862,13 @@ fn hint_ask_messages(sides: &[(u64, u8)]) -> Vec<Value> {
 /// The message for each of the play commands (`walk`, `mine`, `mine_stop`, `pickup`,
 /// `pickup_stop`, `rotate`, `build`, `pole_wires`, `fast`, `drop`, `paste_settings`, `repair`). Any other
 /// command gives no message here (see `Session::command`).
+/// Adds the quality `q` to a command when it isn't normal (normal is left out, as the bridge takes it as normal).
+fn with_quality(m: &mut Value, quality: Option<&str>) {
+    if let Some(q) = quality.filter(|q| !is_normal_quality(q)) {
+        m["q"] = json!(q);
+    }
+}
+
 fn command_json(c: &Command) -> Vec<Value> {
     let target = |t: &Target| json!({"u": t.unit, "p": t.proto, "x": t.x, "y": t.y});
     let fixed = |v: f64| (v * FIXED_ONE).round() as i64;
@@ -889,9 +902,24 @@ fn command_json(c: &Command) -> Vec<Value> {
             m["v"] = json!(u8::from(*vertical));
             m
         }
-        Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt, press } => {
+        Command::Build {
+            item,
+            quality,
+            x,
+            y,
+            dir,
+            ghost,
+            super_forced,
+            mirror,
+            slot,
+            replace_exit,
+            exit,
+            take_belt,
+            press,
+        } => {
             let mut m = json!({"t": "build", "item": item, "x": x, "y": y, "d": dir});
             with_press(&mut m, *press);
+            with_quality(&mut m, quality.as_deref());
             if *ghost {
                 m["ghost"] = json!(1);
             }
@@ -925,6 +953,7 @@ fn command_json(c: &Command) -> Vec<Value> {
             m["half"] = json!(u8::from(*half));
             if let Some(h) = held {
                 m["item"] = json!(h.item);
+                with_quality(&mut m, h.quality.as_deref());
                 m["hs"] = json!(h.slot);
                 m["g"] = json!(h.drag);
                 if let Some(n) = h.count {
@@ -952,9 +981,10 @@ fn command_json(c: &Command) -> Vec<Value> {
             m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
             m
         }
-        Command::Repair { target: Some(t), item, slot } => {
+        Command::Repair { target: Some(t), item, quality, slot } => {
             let mut m = json!({"t": "repair", "item": item});
             m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            with_quality(&mut m, quality.as_deref());
             if let Some(slot) = slot {
                 m["hs"] = json!(slot);
             }
@@ -1229,6 +1259,7 @@ mod tests {
     fn build_says_its_key_press_only_when_it_has_one() {
         let build = |press| Command::Build {
             item: "transport-belt".into(),
+            quality: None,
             x: 0,
             y: 0,
             dir: 0,
@@ -1254,14 +1285,14 @@ mod tests {
     #[test]
     fn repair_names_the_target_and_the_tool_or_stops() {
         let target = Target { unit: 7, proto: 3, x: 256, y: -128 };
-        let c = Command::Repair { target: Some(target), item: "repair-pack".into(), slot: Some(4) };
+        let c = Command::Repair { target: Some(target), item: "repair-pack".into(), quality: None, slot: Some(4) };
         assert_eq!(
             command_json(&c),
             [json!({"t": "repair", "u": 7, "p": 3, "x": 256, "y": -128, "item": "repair-pack", "hs": 4})]
         );
-        let c = Command::Repair { target: Some(target), item: "repair-pack".into(), slot: None };
+        let c = Command::Repair { target: Some(target), item: "repair-pack".into(), quality: None, slot: None };
         assert!(command_json(&c)[0].get("hs").is_none());
-        let stop = Command::Repair { target: None, item: String::new(), slot: None };
+        let stop = Command::Repair { target: None, item: String::new(), quality: None, slot: None };
         assert_eq!(command_json(&stop), [json!({"t": "repair"})]);
     }
 
@@ -1287,6 +1318,7 @@ mod tests {
     fn build_says_what_where_and_which_slot() {
         let c = Command::Build {
             item: "transport-belt".into(),
+            quality: None,
             x: 384,
             y: -128,
             dir: 4,
@@ -1309,6 +1341,7 @@ mod tests {
     fn build_says_which_exit_it_replaces() {
         let c = Command::Build {
             item: "underground-belt".into(),
+            quality: None,
             x: 1792,
             y: 128,
             dir: 4,
@@ -1330,6 +1363,7 @@ mod tests {
     fn build_says_when_an_exit_is_forced() {
         let c = Command::Build {
             item: "underground-belt".into(),
+            quality: None,
             x: 1792,
             y: 128,
             dir: 4,
@@ -1349,6 +1383,7 @@ mod tests {
     fn build_says_when_an_entrance_is_forced() {
         let c = Command::Build {
             item: "underground-belt".into(),
+            quality: None,
             x: 1792,
             y: 128,
             dir: 4,
@@ -1368,6 +1403,7 @@ mod tests {
     fn build_take_belt_sends_tb() {
         let build = |take_belt| Command::Build {
             item: "underground-belt".into(),
+            quality: None,
             x: 0,
             y: 0,
             dir: 4,
@@ -1389,6 +1425,7 @@ mod tests {
     fn build_flags_are_sent_only_when_set() {
         let c = Command::Build {
             item: "stone-wall".into(),
+            quality: None,
             x: 0,
             y: 0,
             dir: 0,
@@ -1418,6 +1455,42 @@ mod tests {
     }
 
     #[test]
+    fn build_and_held_stacks_say_their_quality_only_when_it_is_not_normal() {
+        let build = |quality: Option<&str>| Command::Build {
+            item: "plate".into(),
+            quality: quality.map(String::from),
+            x: 0,
+            y: 0,
+            dir: 0,
+            ghost: true,
+            super_forced: false,
+            mirror: false,
+            slot: None,
+            replace_exit: None,
+            exit: None,
+            take_belt: false,
+            press: 0,
+        };
+        assert_eq!(command_json(&build(Some("uncommon")))[0]["q"], "uncommon");
+        assert!(command_json(&build(Some("normal")))[0].get("q").is_none());
+        assert!(command_json(&build(None))[0].get("q").is_none());
+        let target = Target { unit: 7, proto: 3, x: 512, y: -256 };
+        let held = Command::Fast {
+            target,
+            half: false,
+            held: Some(HeldStack { item: "plate".into(), quality: Some("rare".into()), slot: 4, drag: 2, count: None }),
+        };
+        assert_eq!(command_json(&held)[0]["q"], "rare");
+        let repair = Command::Repair {
+            target: Some(target),
+            item: "repair-pack".into(),
+            quality: Some("epic".into()),
+            slot: None,
+        };
+        assert_eq!(command_json(&repair)[0]["q"], "epic");
+    }
+
+    #[test]
     fn fast_says_the_target_and_half_and_the_held_stack_only_when_given() {
         let target = Target { unit: 7, proto: 3, x: 512, y: -256 };
         let bare = Command::Fast { target, half: true, held: None };
@@ -1425,7 +1498,7 @@ mod tests {
         let held = |count| Command::Fast {
             target,
             half: false,
-            held: Some(HeldStack { item: "explosives".into(), slot: 4, drag: 2, count }),
+            held: Some(HeldStack { item: "explosives".into(), quality: None, slot: 4, drag: 2, count }),
         };
         assert_eq!(
             command_json(&held(Some(50))),
