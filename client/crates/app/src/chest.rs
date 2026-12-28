@@ -682,6 +682,8 @@ struct Key {
     picture: bool,
     /// The filter slot whose item picker is open (see `View::picking`).
     picking: Option<u32>,
+    /// The request slot whose "Set request" is open (see `View::logistics_editing`).
+    logistics_editing: Option<(u32, u32)>,
     /// The settings part a left press is held on (see `View::pressed`).
     pressed: Option<Part>,
     /// The interface's pictures that have arrived (a picture arriving changes the drawing).
@@ -782,6 +784,7 @@ impl Window {
             title: view.words.entity(view.name).to_string(),
             picture: view.picture.is_some(),
             picking: view.picking,
+            logistics_editing: view.logistics_editing,
             pressed: view.pressed,
             arrivals: ui.arrivals,
             machine: view.machine.map(|m| quantised(m, layout.scale())),
