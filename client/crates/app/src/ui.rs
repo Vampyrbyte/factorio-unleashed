@@ -348,7 +348,7 @@ impl Ui {
             FilterMark::Quality { quality, sign: Some(sign) } => {
                 let at =
                     TextAt { x: icon_at[0] + s, y: icon_at[1] + (ICON - 2.0) * s, align: Align::Left, middle: false };
-                count_font_text(self, renderer, gui, out, at, s, sign, WHITE);
+                count_font_text(self, renderer, gui, out, at, s, sign, [1.0, 1.0, 1.0, alpha]);
                 self.quality_mark(out, gui, Some(quality), icon_at, s, MARK_SHIFT, alpha);
             }
         }
