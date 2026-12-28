@@ -3085,13 +3085,13 @@ impl App {
                 }
                 self.setting_click(part, button);
             }
-            // A press on the vehicle's logistics panel (its trash slots are chest slots, above).
-            Some(chest::Hit::Logistics(hit)) => {
-                if plain {
-                    self.chest_aiming = false;
-                }
+            // A plain left or right press on the vehicle's logistics panel (its trash slots are chest slots, above).
+            // With Shift, Ctrl or Alt, or another button, the panel's own parts do nothing.
+            Some(chest::Hit::Logistics(hit)) if plain && matches!(button, MouseButton::Left | MouseButton::Right) => {
+                self.chest_aiming = false;
                 self.logistics_press(hit, left);
             }
+            Some(chest::Hit::Logistics(_)) => {}
             // A press elsewhere ends the aim, but a Shift or Ctrl press doesn't.
             _ if plain => self.chest_aiming = false,
             _ => {}

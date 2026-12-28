@@ -117,10 +117,11 @@ pub fn list_height(content: f64, other: f64, rows: u32) -> f64 {
     (content + SLOT).max(other - 188.0 + 80.0 - SLOT * f64::from(rows))
 }
 
-/// The list's height when the window is `over` interface pixels too tall for the screen: at least 200 (only then does
-/// the window shrink). `over` at or below 0 keeps `list`.
+/// The list's height when the window is `over` interface pixels too tall for the screen: `list` less `over`, rounded
+/// down to whole rows (40 pixels), and at least 200 (only then does the window shrink). Whole rows mean no row is cut
+/// at the list's edge. `over` at or below 0 keeps `list`.
 pub fn fit_height(list: f64, over: f64) -> f64 {
-    if over > 0.0 { (list - over).max(MIN_LIST) } else { list }
+    if over > 0.0 { (((list - over) / SLOT).floor() * SLOT).max(MIN_LIST) } else { list }
 }
 
 /// The bottom of the panel's content (panel pixels) for a content of `content` with `trash` trash slots, the other
@@ -190,9 +191,9 @@ impl Geometry {
         [LIST_X, TRASH_MIDDLE - BOX / 2.0, LIST_W, BOX]
     }
 
-    /// The "Add section" button: below the sections (`content` + 79 in the panel's coordinates, as the game has it).
+    /// The "Add section" button: below the sections (`content` + 79, less the scroll, in the panel's coordinates).
     pub fn add_button(&self) -> [f64; 4] {
-        [ADD_X, self.content + ADD_BELOW, ADD_W, ADD_H]
+        [ADD_X, self.content + ADD_BELOW - self.scroll, ADD_W, ADD_H]
     }
 
     /// The "Trash slots" label's middle, and the trash cell `n` (1-based) rectangle.
@@ -240,27 +241,34 @@ impl Geometry {
         if let Some(n) = (1..=self.trash).find(|n| inside(self.trash_cell(*n), point)) {
             return Some(Hit::Trash(n));
         }
-        // The add button is in the panel's own coordinates, below the sections, not in the list.
-        if inside(self.add_button(), point) {
+        // The add button is below the sections, and is hit only where it is shown in the list.
+        if self.shown(self.add_button()) && inside(self.add_button(), point) {
             return Some(Hit::Add);
         }
         if !inside(self.list_box(), point) {
             return None;
         }
         for band in &self.bands {
-            if band.manual && inside(Self::bin(band), point) {
+            if band.manual && self.shown(Self::bin(band)) && inside(Self::bin(band), point) {
                 return Some(Hit::Bin(band.index));
             }
-            if inside(Self::checkbox(band), point) {
+            if self.shown(Self::checkbox(band)) && inside(Self::checkbox(band), point) {
                 return Some(Hit::Active(band.index));
             }
             for slot in 1..=band.rows * COLUMNS {
-                if inside(Self::slot(band, slot), point) {
+                let rect = Self::slot(band, slot);
+                if self.shown(rect) && inside(rect, point) {
                     return Some(Hit::Request { section: band.index, slot });
                 }
             }
         }
         None
+    }
+
+    /// Whether a part (in the panel's coordinates) lies wholly in the list, where it is drawn and hit. A part cut at
+    /// the edge is neither: the one test for both.
+    pub fn shown(&self, rect: [f64; 4]) -> bool {
+        visible(rect, self.list_box())
     }
 
     /// The checkbox of section `index`, in the panel's coordinates, if it is shown.
@@ -508,9 +516,13 @@ pub fn draw(
         let Some(section) = logistics.sections.iter().find(|s| s.index == band.index) else { continue };
         let on_side = section.active && logistics.on;
         let head = [CHECK_X, band.top, WIDTH - CHECK_X * 2.0, SECTION_HEAD];
-        if visible(head, list) {
+        // A part cut at the list's edge is neither drawn nor hit (see `Geometry::shown`).
+        let check = Geometry::checkbox(band);
+        if geometry.shown(check) {
             let hovered = view.hit == Some(Hit::Active(band.index));
-            checkbox(ui, out, gui, place(Geometry::checkbox(band)), section.active, hovered, scale);
+            checkbox(ui, out, gui, place(check), section.active, hovered, scale);
+        }
+        if visible(head, list) {
             let name = header_text(section, &section.group, empty);
             if let Some(font) = bold {
                 label(
@@ -531,12 +543,12 @@ pub fn draw(
                     inventory::centred(ui, out, &inventory::fit(picture, PENCIL), place(pencil), scale, 1.0);
                 }
                 let bin = Geometry::bin(band);
-                let style = gui.buttons.get("tool_button_red");
+                let style = gui.buttons.get("tool_button_red").filter(|_| geometry.shown(bin));
                 if let Some(style) = style {
                     let look = if view.hit == Some(Hit::Bin(band.index)) { &style.hovered } else { &style.normal };
                     ui.look(out, look, place(bin), scale);
                 }
-                if let Some(picture) = gui.sprites.get("trash") {
+                if let Some(picture) = gui.sprites.get("trash").filter(|_| geometry.shown(bin)) {
                     inventory::centred(ui, out, &inventory::fit(picture, BIN - 8.0), place(bin), scale, 1.0);
                 }
             }
@@ -567,11 +579,12 @@ pub fn draw(
     }
     // The "Add section" button, below the sections (in the panel's coordinates, not the list's).
     let add = geometry.add_button();
-    if let Some(style) = gui.buttons.get("button") {
+    let shown_add = geometry.shown(add);
+    if let Some(style) = gui.buttons.get("button").filter(|_| shown_add) {
         let look = if view.hit == Some(Hit::Add) { &style.hovered } else { &style.normal };
         ui.look(out, look, place(add), scale);
     }
-    if let Some(font) = plain {
+    if let Some(font) = plain.filter(|_| shown_add) {
         let text = view.words.ui("gui-logistic", "add-section");
         let at = point(add[0] + add[2] / 2.0 - 40.0, add[1] + add[3] / 2.0);
         label(ui, renderer, out, font, at, text, WHITE, scale);
@@ -698,7 +711,8 @@ mod tests {
     #[test]
     fn a_window_too_tall_shrinks_the_list_to_200_first() {
         assert_eq!(fit_height(312.0, 0.0), 312.0, "fits: no change");
-        assert_eq!(fit_height(312.0, 50.0), 262.0, "over by 50: the list is 50 shorter");
+        assert_eq!(fit_height(312.0, 50.0), 240.0, "over by 50: 262, rounded down to whole rows");
+        assert_eq!(fit_height(400.0, 80.0), 320.0, "whole rows already: 320");
         assert_eq!(fit_height(312.0, 500.0), 200.0, "never shorter than 200");
     }
 
@@ -781,6 +795,47 @@ mod tests {
         assert_eq!(g.hit((20.0, 66.0)), None);
         // Row 4 of section 1 (y 72 to 112) is shown: slot 41 is its first.
         assert_eq!(g.hit((20.0, 75.0)), Some(Hit::Request { section: 1, slot: 41 }));
+    }
+
+    /// Every part that is hit is drawn, and at the greatest scroll the add button and the last section's last row are
+    /// shown: for several contents, windows that are too tall and scrolls.
+    #[test]
+    fn every_part_that_is_hit_is_drawn_and_the_last_row_and_the_button_are_reachable() {
+        let long = |n: u32| section(1, (1..=n).map(|s| request(s, "a", 1, None)).collect());
+        let contents = [
+            vec![section(1, vec![]), section(2, vec![request(3, "a", 1, None)])],
+            vec![long(30), section(2, vec![request(12, "b", 1, None)])],
+            vec![long(25), long(14), section(3, vec![])],
+        ];
+        let centre = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        for sections in &contents {
+            for over in [0.0, 30.0, 70.0, 350.0] {
+                for steps in 0..=12 {
+                    let g = Geometry::new(sections, 10, 300.0, over, f64::from(steps) * SCROLL_STEP);
+                    for band in &g.bands {
+                        let check = Geometry::checkbox(band);
+                        assert_eq!(g.hit(centre(check)) == Some(Hit::Active(band.index)), g.shown(check));
+                        for slot in 1..=band.rows * COLUMNS {
+                            let rect = Geometry::slot(band, slot);
+                            let hit = g.hit(centre(rect)) == Some(Hit::Request { section: band.index, slot });
+                            assert_eq!(hit, g.shown(rect), "slot {slot} of section {}", band.index);
+                        }
+                    }
+                    let add = g.add_button();
+                    assert_eq!(g.hit(centre(add)) == Some(Hit::Add), g.shown(add));
+                }
+                // At the greatest scroll the button and the last row of the last section are reachable.
+                let end = Geometry::new(sections, 10, 300.0, over, 1e9);
+                let band = end.bands.last().unwrap();
+                let last = Geometry::slot(band, (band.rows - 1) * COLUMNS + 1);
+                assert!(end.shown(end.add_button()), "the button, at the greatest scroll");
+                assert!(end.shown(last), "the last row, at the greatest scroll");
+                assert_eq!(
+                    end.hit(centre(last)),
+                    Some(Hit::Request { section: band.index, slot: (band.rows - 1) * COLUMNS + 1 })
+                );
+            }
+        }
     }
 
     #[test]
