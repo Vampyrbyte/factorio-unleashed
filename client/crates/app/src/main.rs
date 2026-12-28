@@ -2365,6 +2365,17 @@ impl App {
                 self.request_list.clear();
                 self.dialog_quads.clear();
                 let cursor = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
+                // The dialog's quality bar takes the mouse before the picker under it (its open list is over the grid).
+                let request_bar_hit = match (self.request.as_ref(), request_view.as_ref(), cursor) {
+                    (Some(open), Some((geometry, _, _)), Some(p)) => {
+                        let items = &self.picker_items[picker::Source::Items.index()];
+                        match open.hit(geometry, p, items, &game.world.qualities) {
+                            Some(request::Hit::Bar(part)) => Some(part),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
                 let request_picker = match (self.request.as_ref(), request_view.as_ref(), game.gui_db()) {
                     (Some(open), Some((_, slot, taken)), Some(gui)) => Some(picker::View {
                         size: renderer.size(),
@@ -2387,7 +2398,7 @@ impl App {
                         extra: request::extra(open.bar.is_some()),
                         bar: None,
                         qualities: &[],
-                        bar_hit: None,
+                        bar_hit: request_bar_hit,
                     }),
                     _ => None,
                 };

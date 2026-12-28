@@ -237,6 +237,15 @@ pub struct View<'a> {
     pub bar_hit: Option<quality_bar::Hit>,
 }
 
+/// The grid's hit at the view's cursor. None while the quality bar has the mouse (its parts, and its open list over
+/// the grid, are the bar's own), so that the cell under them is not drawn hovered.
+pub fn grid_hit(view: &View, rect: [f64; 4], scale: f64, grid: &crafting::Grid) -> Option<chooser::Hit> {
+    if view.bar_hit.is_some() {
+        return None;
+    }
+    view.cursor.and_then(|p| chooser::hit(p, rect, scale, grid))
+}
+
 /// What a drawing of the picker depends on: when it differs from the last, the picker is drawn again.
 #[derive(Clone, Debug, PartialEq)]
 struct Key {
@@ -289,7 +298,7 @@ impl Window {
             slot: view.slot,
             source: view.source,
             shape,
-            hit: view.cursor.and_then(|p| chooser::hit(p, rect, scale, &grid)),
+            hit: grid_hit(view, rect, scale, &grid),
             panel: view.panel.clone(),
             count: view.items.list().len(),
             chosen: view.chosen.map(String::from),
@@ -606,5 +615,41 @@ mod tests {
             click(Button::Left, Modifiers::None, second, &items, &panel, &taken),
             chooser::Action::Choose("b".into())
         );
+    }
+
+    #[test]
+    fn the_grid_is_not_hovered_while_the_quality_bar_has_the_mouse() {
+        let items = items_of(vec![place("a", "ga", "s", "a"), place("b", "ga", "t", "a")]);
+        let mut panel = Panel::default();
+        panel.open("ga");
+        let slot = [946.0, 554.0, 40.0, 40.0];
+        let shape = shape(Source::Items, items.pages());
+        let (rect, scale) = window(slot, (1856, 1016), 1.0, 96.0, shape, 0.0);
+        let grid = chooser::grid(rect, scale, items.pages(), &panel, shape);
+        let cell = grid.cell(0, 0);
+        let at = (cell[0] + cell[2] / 2.0, cell[1] + cell[3] / 2.0);
+        let icons = HashMap::new();
+        let view = |bar_hit| View {
+            size: (1856, 1016),
+            scale: 1.0,
+            bar_height: 96.0,
+            slot,
+            source: Source::Items,
+            items: &items,
+            icons: &icons,
+            panel: &panel,
+            chosen: None,
+            taken: &[],
+            cursor: Some(at),
+            title: "",
+            extra: 0.0,
+            bar: None,
+            qualities: &[],
+            bar_hit,
+        };
+        let cell_hit = Some(chooser::Hit::Crafting(crafting::Hit::Recipe { row: 0, col: 0 }));
+        assert_eq!(grid_hit(&view(None), rect, scale, &grid), cell_hit, "the cell under the mouse");
+        assert_eq!(grid_hit(&view(Some(quality_bar::Hit::Quality(0))), rect, scale, &grid), None);
+        assert_eq!(grid_hit(&view(Some(quality_bar::Hit::Row(3))), rect, scale, &grid), None, "an open list's row");
     }
 }

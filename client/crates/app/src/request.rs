@@ -1542,4 +1542,40 @@ mod tests {
         // The bar is under the grid: its frame starts 12 above H0.
         assert_eq!(barred_geo.bar_layout().frame()[1], barred_geo.rect[1] + (h0 - 12.0));
     }
+
+    #[test]
+    fn at_scale_1_5_the_bar_is_36_interface_pixels_higher_and_the_slider_drags_where_it_is_drawn() {
+        let shape = Shape { tab_rows: 1, rows: 3 };
+        let slot = [946.0, 554.0, 40.0, 40.0];
+        let plain = Geometry::new(slot, (1856, 1016), 1.5, 96.0, shape, false);
+        let barred_geo = Geometry::new(slot, (1856, 1016), 1.5, 96.0, shape, true);
+        let h0 = chooser::height(shape);
+        let k = quality_bar::HEIGHT * 1.5;
+        assert_eq!(barred_geo.scale, 1.5, "the window is drawn at its scale");
+        assert_eq!(barred_geo.rect[3] - plain.rect[3], k, "54 window pixels taller");
+        // Rows are compared from each window's top, as the window may move to stay on the screen.
+        let from_top = |g: &Geometry, r: [f64; 4]| r[1] - g.rect[1];
+        let lower = |r: fn(&Geometry) -> [f64; 4]| from_top(&barred_geo, r(&barred_geo)) - from_top(&plain, r(&plain));
+        assert_eq!(lower(|g| g.min_box()), k, "the number row is 54 lower");
+        assert_eq!(lower(|g| g.green_box()), k);
+        assert_eq!(lower(|g| g.bottom()), k);
+        assert_eq!(lower(|g| g.handle(false, 4)), k, "the slider is 54 lower too");
+        assert_eq!(barred_geo.bar_layout().frame()[1], barred_geo.rect[1] + (h0 - 12.0) * 1.5);
+        // A press on the high handle where it is drawn, and a drag of 3 stacks, take the maximum to 7.
+        let items = items();
+        let qs = qualities();
+        let mut o = barred(Some(&request(3, "wood", 200, Some(400))), None);
+        let at = o.max_at;
+        assert_eq!(at, 4);
+        let h = barred_geo.handle(false, at);
+        let grab = (h[0] + h[2] / 2.0, h[1] + h[3] / 2.0);
+        assert_eq!(o.hit(&barred_geo, grab, &items, &qs), Some(Hit::Handle(false)), "the handle is under the mouse");
+        let x = barred_geo.to_interface_x(grab.0);
+        o.press_handle(false, x);
+        o.drag_to(x + 3.0 * step());
+        o.release();
+        assert_eq!(o.max_at, at + 3, "the handle moved by 3 places");
+        assert_eq!(o.max.text, "700", "and the field follows it");
+        assert_eq!(o.min.text, "200", "the minimum is left alone");
+    }
 }
