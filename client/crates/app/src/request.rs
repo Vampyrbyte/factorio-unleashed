@@ -7,19 +7,25 @@
 use std::time::{Duration, Instant};
 
 use unleashed_assets::gui::GuiDb;
-use unleashed_protocol::{Command, Request, is_normal_quality};
+use unleashed_protocol::{Command, ItemId, QualityInfo, Request};
 use unleashed_render::{Renderer, UiQuad};
 
 use crate::chooser;
 use crate::crafting::{self, Panel, Shape};
 use crate::inventory::{self, Modifiers};
 use crate::picker::{self, Items, Source};
+use crate::quality_bar::{self, Bar, Spec};
 use crate::quickbar::Button;
 use crate::text_field::{Allowed, Count, TextField};
 use crate::ui::{BLACK, Ui};
 
-/// The extra height under the picker's grid, for the bottom part (the window is `H0 + 64` high).
+/// The extra height under the picker's grid, for the bottom part (the window is `H0 + 64` high). With a quality bar the
+/// window is `EXTRA` plus the bar's height taller (see [`extra`]).
 pub const EXTRA: f64 = 64.0;
+/// The height under the picker's grid: `EXTRA`, plus the quality bar's height with a bar.
+pub fn extra(bar: bool) -> f64 {
+    if bar { EXTRA + quality_bar::HEIGHT } else { EXTRA }
+}
 /// The bottom frame: x 12, width 424, height 52, below the picker's height `H0`.
 const FRAME_X: f64 = 12.0;
 const FRAME_W: f64 = 424.0;
@@ -125,15 +131,46 @@ pub fn max_value(text: &str) -> Option<u32> {
     if text == NONE_TEXT { None } else { Some(number(text)) }
 }
 
-/// The slot of the section (other than `slot`) that already asks for `item`, if one does.
-///
-/// The pick is normal, so it conflicts with a request of normal quality and with one of any quality (`""`), not with
-/// another quality's.
-pub fn conflict_slot(requests: &[Request], item: &str, slot: u32) -> Option<u32> {
+/// A request's spec: its quality and comparator, any quality for `""`.
+pub fn request_spec(r: &Request) -> Spec {
+    Spec::from_wire(Some(&(r.quality.clone(), r.comparator.clone())))
+}
+
+/// The slot of the section (other than `slot`) that already asks for `item` in a quality `spec` also takes, if one does.
+/// Without a bar the pick is normal with "=", so it conflicts with normal and any quality, not with another quality.
+pub fn conflict_slot(
+    requests: &[Request],
+    item: &str,
+    slot: u32,
+    spec: &Spec,
+    qualities: &[QualityInfo],
+) -> Option<u32> {
     requests
         .iter()
-        .find(|r| r.item == item && r.slot != slot && (r.quality.is_empty() || is_normal_quality(&r.quality)))
+        .find(|r| r.item == item && r.slot != slot && quality_bar::overlap(spec, &request_spec(r), qualities))
         .map(|r| r.slot)
+}
+
+/// The names "Set request" draws red for the section's other slots: without a bar, every other slot's item; with one,
+/// the items whose requests the bar's state also takes, without the chosen one (which stays orange).
+pub fn red_items(
+    requests: &[Request],
+    slot: u32,
+    chosen: Option<&str>,
+    bar: Option<&Bar>,
+    qualities: &[QualityInfo],
+) -> Vec<String> {
+    requests
+        .iter()
+        .filter(|r| r.slot != slot)
+        .filter(|r| match bar {
+            None => true,
+            Some(bar) => {
+                chosen != Some(r.item.as_str()) && quality_bar::overlap(&bar.spec, &request_spec(r), qualities)
+            }
+        })
+        .map(|r| r.item.clone())
+        .collect()
 }
 
 /// Whether the click on `name` is the second one of a double click: the last choice was the same name less than 0.4 s
@@ -166,6 +203,8 @@ pub struct Drag {
 pub enum Hit {
     /// The picker's own parts: its close button, a tab or a cell, or its frame.
     Picker(chooser::Hit),
+    /// The quality bar's parts (its open list first).
+    Bar(quality_bar::Hit),
     /// The minimum or maximum field.
     Field(Field),
     /// A handle of the slider (low or high).
@@ -185,16 +224,18 @@ pub enum Outcome {
     Close,
     /// The dialog closes with this command (the green button, Return in a field, E, or a double click).
     Confirm(Command),
-    /// The item is the one another slot of the section has: a message, naming that slot. The dialog stays.
+    /// The item is the one another slot of the section has in a quality the bar takes: a message, naming that slot. The
+    /// dialog stays.
     Conflict(u32),
 }
 
 /// What the dialog needs from the rest of the client for a press or a key: the picker's lists, the section's other
-/// requests (for the conflicts) and the stack sizes of the items.
+/// requests (for the conflicts), the stack sizes of the items and the game's qualities (for the bar).
 pub struct Context<'a> {
     pub items: &'a Items,
     pub requests: &'a [Request],
     pub stack_of: &'a dyn Fn(&str) -> u32,
+    pub qualities: &'a [QualityInfo],
 }
 
 /// The state of an open "Set request" dialog: the vehicle (`unit`), the section and slot it edits, the chosen item (none
@@ -215,27 +256,38 @@ pub struct Open {
     pub panel: Panel,
     pub drag: Option<Drag>,
     pub focus: Option<Field>,
+    /// The quality bar, when the game has a quality besides normal unlocked (see `quality_bar::shown`).
+    pub bar: Option<Bar>,
     last: Option<(String, Instant)>,
 }
 
 impl Open {
     /// The dialog for slot `slot` of section `section` of `unit`. A used slot opens with its request. An empty one opens
-    /// with `hand` chosen when the hand holds an item (the minimum one stack, no maximum), else with nothing chosen (the
-    /// minimum 1, no maximum). The picker's tab is the chosen item's, scrolled to its row.
+    /// with the hand's item chosen when the hand holds one (the minimum one stack, no maximum, the item's own quality
+    /// with "="), else with nothing chosen (the minimum 1, no maximum). The picker's tab is the chosen item's, scrolled
+    /// to its row. With `shown` the dialog has a quality bar, which opens on the request's filter (any quality for an
+    /// empty slot). A bar with a minimum that is not free sets the minimum to 0.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         unit: u64,
         section: u32,
         slot: u32,
         current: Option<&Request>,
-        hand: Option<&str>,
+        hand: Option<&ItemId>,
+        shown: bool,
         items: &Items,
         stack_of: &dyn Fn(&str) -> u32,
     ) -> Self {
-        let (item, min, max) = match (current, hand) {
-            (Some(r), _) => (Some(r.item.clone()), r.min, r.max),
-            (None, Some(name)) => (Some(name.to_string()), stack_of(name), None),
-            (None, None) => (None, 1, None),
+        let (item, min, max, wire) = match (current, hand) {
+            (Some(r), _) => (Some(r.item.clone()), r.min, r.max, Some((r.quality.clone(), r.comparator.clone()))),
+            (None, Some(h)) => {
+                let quality = h.quality().unwrap_or("normal");
+                (Some(h.name().to_string()), stack_of(h.name()), None, Some((quality.to_string(), "=".to_string())))
+            }
+            (None, None) => (None, 1, None, None),
         };
+        let bar = shown.then(|| Bar::new(quality_bar::opened(item.as_deref(), wire.as_ref())));
+        let min = if bar.as_ref().is_some_and(|b| !b.spec.free_minimum()) { 0 } else { min };
         let stack = item.as_deref().map_or(1, |name| stack_of(name).max(1));
         let panel = picker::Open::new(Source::Items, unit, slot, item.as_deref(), items).panel;
         Self {
@@ -251,6 +303,7 @@ impl Open {
             panel,
             drag: None,
             focus: None,
+            bar,
             last: None,
             item,
         }
@@ -261,24 +314,59 @@ impl Open {
         self.item.is_some()
     }
 
-    /// Chooses `name`: its minimum is one stack, its maximum none.
+    /// Whether the minimum can be set: the item is chosen and the bar (if any) leaves the minimum free. Otherwise the
+    /// minimum is 0 and its field and handle are disabled.
+    pub fn min_on(&self) -> bool {
+        self.chosen() && self.min_free()
+    }
+
+    /// Whether the bar leaves the minimum free (always, without a bar).
+    fn min_free(&self) -> bool {
+        self.bar.as_ref().is_none_or(|b| b.spec.free_minimum())
+    }
+
+    /// The spec the dialog asks for: the bar's, or normal with "=" without a bar.
+    pub fn spec(&self) -> Spec {
+        self.bar.as_ref().map_or_else(|| Spec::from_wire(None), |b| b.spec.clone())
+    }
+
+    /// Changes the bar with `change`, then the minimum follows its rule: a comparator other than "=" or any quality sets
+    /// it to 0 and disables it; "=" leaves it at 0 until it is set again.
+    fn with_bar(&mut self, change: impl FnOnce(&mut Bar)) {
+        if let Some(bar) = self.bar.as_mut() {
+            change(bar);
+        }
+        if !self.min_free() {
+            self.focus = self.focus.filter(|f| *f != Field::Min);
+            self.min_at = 0;
+            self.set_text(Field::Min, "0".to_string());
+        }
+    }
+
+    /// Chooses `name`: its minimum is one stack (0 when the bar leaves no free minimum), its maximum none. A choice with
+    /// nothing chosen in an empty slot makes a bar of any quality normal with "=" (see `Bar::item`).
     fn choose(&mut self, name: &str, stack: u32) {
+        if self.item.is_none() {
+            self.with_bar(|bar| bar.item(true, true));
+        }
         self.item = Some(name.to_string());
         self.stack = stack.max(1);
-        self.set_text(Field::Min, self.stack.to_string());
+        let min = if self.min_free() { self.stack } else { 0 };
+        self.set_text(Field::Min, min.to_string());
+        self.min_at = position_of(min, self.stack);
         self.set_text(Field::Max, NONE_TEXT.to_string());
-        self.min_at = position_of(self.stack, self.stack);
         self.max_at = NONE;
     }
 
-    /// The text of the minimum after a drag or a choice: the number of the position `p`.
+    /// The text of the minimum after a drag: the number of the position `p`.
     fn min_text(&mut self, p: u32) {
         self.set_text(Field::Min, min_of(p, self.stack).to_string());
     }
 
-    /// Puts the keyboard in `field` with its text selected (a click on it). Nothing without a chosen item.
+    /// Puts the keyboard in `field` with its text selected (a click on it). Nothing without a chosen item, and nothing in
+    /// a minimum the bar leaves disabled.
     pub fn click_field(&mut self, field: Field) {
-        if !self.chosen() {
+        if !self.chosen() || (field == Field::Min && !self.min_free()) {
             return;
         }
         self.focus = Some(field);
@@ -341,9 +429,10 @@ impl Open {
         }
     }
 
-    /// Presses a handle: a drag starts (nothing changes until it moves). Nothing without a chosen item.
+    /// Presses a handle: a drag starts (nothing changes until it moves). Nothing without a chosen item, and nothing for
+    /// the minimum's handle while the bar leaves it disabled.
     pub fn press_handle(&mut self, low: bool, x: f64) {
-        if !self.chosen() {
+        if !self.chosen() || (low && !self.min_free()) {
             return;
         }
         let at = if low { self.min_at } else { self.max_at };
@@ -382,12 +471,13 @@ impl Open {
         self.drag = None;
     }
 
-    /// The request the dialog confirms: the chosen item, the minimum (lowered to the maximum when it is above it) and the
-    /// maximum. None without a chosen item.
+    /// The request the dialog confirms: the chosen item, the minimum (lowered to the maximum when it is above it; 0 while
+    /// the bar leaves no free minimum) and the maximum, with the bar's quality and comparator when there is a bar. None
+    /// without a chosen item.
     pub fn command(&self, unit: u64) -> Option<Command> {
         let item = self.item.clone()?;
         let max = max_value(&self.max.text);
-        let min = number(&self.min.text);
+        let min = if self.min_free() { number(&self.min.text) } else { 0 };
         let min = max.map_or(min, |m| min.min(m));
         Some(Command::SetRequest {
             unit,
@@ -396,23 +486,55 @@ impl Open {
             item: Some(item),
             min,
             max,
-            quality: None,
+            quality: self.bar.as_ref().map(|b| b.spec.to_wire()),
         })
     }
 
-    /// The green button, Return in a field, or E: the dialog confirms when an item is chosen, else nothing.
-    pub fn confirm(&self) -> Outcome {
+    /// The green button, Return in a field, E, or a double click: the dialog confirms when an item is chosen, else
+    /// nothing. With a bar, an item that another slot asks for in a quality the bar's state takes is a conflict, as
+    /// it is when it is chosen.
+    pub fn confirm(&self, ctx: &Context) -> Outcome {
+        if self.bar.is_some()
+            && let Some(slot) = self.conflict(ctx.requests, ctx.qualities)
+        {
+            return Outcome::Conflict(slot);
+        }
         self.command(self.unit).map_or(Outcome::Nothing, Outcome::Confirm)
     }
 
-    /// Return: confirms while the keyboard is in a field, and does nothing otherwise.
-    pub fn enter(&self) -> Outcome {
-        if self.focus.is_some() { self.confirm() } else { Outcome::Nothing }
+    /// The slot of the section (other than this one) that asks for the chosen item in a quality the dialog's spec takes,
+    /// if one does. None without a chosen item.
+    pub fn conflict(&self, requests: &[Request], qualities: &[QualityInfo]) -> Option<u32> {
+        let item = self.item.as_deref()?;
+        conflict_slot(requests, item, self.slot, &self.spec(), qualities)
     }
 
-    /// What is over the point (window pixels): the picker's parts, the fields, the handles, the green button or the
-    /// bottom's frame. None outside the window.
-    pub fn hit(&self, geo: &Geometry, point: (f64, f64), items: &Items) -> Option<Hit> {
+    /// Whether the bar's open list is up.
+    pub fn list_open(&self) -> bool {
+        self.bar.as_ref().is_some_and(|b| b.open)
+    }
+
+    /// Closes the bar's open list, and nothing else.
+    pub fn close_list(&mut self) {
+        if let Some(bar) = self.bar.as_mut() {
+            bar.open = false;
+        }
+    }
+
+    /// Return: confirms while the keyboard is in a field, and does nothing otherwise.
+    pub fn enter(&self, ctx: &Context) -> Outcome {
+        if self.focus.is_some() { self.confirm(ctx) } else { Outcome::Nothing }
+    }
+
+    /// What is over the point (window pixels): the quality bar's parts (its open list first, wherever it is), the picker's
+    /// parts, the fields, the handles, the green button or the bottom's frame. None outside the window, unless the open
+    /// list is under the point.
+    pub fn hit(&self, geo: &Geometry, point: (f64, f64), items: &Items, qualities: &[QualityInfo]) -> Option<Hit> {
+        if let Some(bar) = self.bar.as_ref()
+            && let Some(part) = geo.bar_layout().hit(point, bar, qualities.len())
+        {
+            return Some(Hit::Bar(part));
+        }
         let grid = geo.grid(items, &self.panel);
         let hit = geo.picker_hit(point, &grid)?;
         if hit != chooser::Hit::Window {
@@ -429,6 +551,9 @@ impl Open {
         }
         if self.chosen() {
             let near = |low: bool| {
+                if low && !self.min_free() {
+                    return None;
+                }
                 let at = if low { self.min_at } else { self.max_at };
                 let r = geo.handle(low, at);
                 inside(r, point).then(|| (point.0 - (r[0] + r[2] / 2.0)).abs())
@@ -444,14 +569,42 @@ impl Open {
     }
 
     /// A press with the left button (`left`) or the right one at `point`, at `now`. Outside the window it closes the
-    /// dialog. The picker's cells choose an item (a taken one gives the conflict); the fields, handles and the green
-    /// button do their parts. Only the left button does anything.
+    /// dialog. While the bar's open list is up, a left press on a row chooses that row, and any press closes the list
+    /// only. Otherwise the bar's drop-down opens the list and a quality's button chooses that quality. The picker's cells
+    /// choose an item (a taken one gives the conflict); the fields, handles and the green button do their parts. Only the
+    /// left button does anything.
     pub fn press(&mut self, geo: &Geometry, point: (f64, f64), left: bool, now: Instant, ctx: &Context) -> Outcome {
-        let Some(hit) = self.hit(geo, point, ctx.items) else { return Outcome::Close };
+        if self.bar.as_ref().is_some_and(|b| b.open) {
+            let row = self.bar.as_ref().and_then(|bar| match geo.bar_layout().hit(point, bar, ctx.qualities.len()) {
+                Some(quality_bar::Hit::Row(row)) if left => Some(row),
+                _ => None,
+            });
+            if let Some(row) = row {
+                self.with_bar(|bar| bar.row(row));
+            }
+            if let Some(bar) = self.bar.as_mut() {
+                bar.open = false;
+            }
+            return Outcome::Nothing;
+        }
+        let Some(hit) = self.hit(geo, point, ctx.items, ctx.qualities) else { return Outcome::Close };
         if !left {
             return Outcome::Nothing;
         }
         match hit {
+            Hit::Bar(quality_bar::Hit::Dropdown) => {
+                if let Some(bar) = self.bar.as_mut() {
+                    bar.open = true;
+                }
+                Outcome::Nothing
+            }
+            Hit::Bar(quality_bar::Hit::Quality(k)) => {
+                if let Some(name) = ctx.qualities.get(k).map(|q| q.name.clone()) {
+                    self.with_bar(|bar| bar.quality(&name));
+                }
+                Outcome::Nothing
+            }
+            Hit::Bar(_) => Outcome::Nothing,
             Hit::Picker(chooser::Hit::Close) => Outcome::Close,
             Hit::Picker(chooser::Hit::Crafting(cell)) => {
                 match picker::click(Button::Left, Modifiers::None, cell, ctx.items, &self.panel, &[]) {
@@ -471,21 +624,21 @@ impl Open {
                 self.press_handle(low, geo.to_interface_x(point.0));
                 Outcome::Nothing
             }
-            Hit::Green => self.confirm(),
+            Hit::Green => self.confirm(ctx),
             Hit::Picker(_) | Hit::Bottom => Outcome::Nothing,
         }
     }
 
-    /// A click on an item's cell: a taken name is the conflict, a second click on the chosen item confirms, and any other
-    /// click chooses it.
+    /// A click on an item's cell: a taken name (in a quality the bar's state takes) is the conflict, a second click on the
+    /// chosen item confirms, and any other click chooses it.
     fn choose_name(&mut self, name: &str, now: Instant, ctx: &Context) -> Outcome {
-        if let Some(slot) = conflict_slot(ctx.requests, name, self.slot) {
+        if let Some(slot) = conflict_slot(ctx.requests, name, self.slot, &self.spec(), ctx.qualities) {
             return Outcome::Conflict(slot);
         }
         if is_double(self.last.as_ref().map(|(n, at)| (n.as_str(), *at)), name, now)
             && self.item.as_deref() == Some(name)
         {
-            return self.confirm();
+            return self.confirm(ctx);
         }
         self.choose(name, (ctx.stack_of)(name));
         self.last = Some((name.to_string(), now));
@@ -493,8 +646,11 @@ impl Open {
     }
 
     /// The wheel by `steps` (positive: down) over the picker's grid or frame, scrolls its list. Nothing elsewhere.
-    pub fn wheel(&mut self, geo: &Geometry, point: (f64, f64), steps: i32, items: &Items) {
-        if matches!(self.hit(geo, point, items), Some(Hit::Picker(chooser::Hit::Crafting(_) | chooser::Hit::Window))) {
+    pub fn wheel(&mut self, geo: &Geometry, point: (f64, f64), steps: i32, items: &Items, qualities: &[QualityInfo]) {
+        if matches!(
+            self.hit(geo, point, items, qualities),
+            Some(Hit::Picker(chooser::Hit::Crafting(_) | chooser::Hit::Window))
+        ) {
             let pages = items.pages();
             if let Some(page) = self.panel.page(pages) {
                 let rows = geo.shape.rows;
@@ -524,18 +680,33 @@ pub struct Geometry {
     /// The scale the window is drawn at (interface pixels to window pixels).
     pub scale: f64,
     pub shape: Shape,
+    /// Whether the dialog has a quality bar under its grid: the bottom part is then `HEIGHT` lower.
+    pub bar: bool,
+    /// The screen's height in window pixels (the bar's open list goes upwards when it doesn't fit below).
+    pub screen: f64,
 }
 
 impl Geometry {
-    /// The dialog's window over `slot` (window pixels), as the picker's is (see `picker::window`) with its extra height.
-    pub fn new(slot: [f64; 4], size: (u32, u32), scale: f64, bar_height: f64, shape: Shape) -> Self {
-        let (rect, fit) = picker::window(slot, size, scale, bar_height, shape, EXTRA);
-        Self { rect, scale: fit, shape }
+    /// The dialog's window over `slot` (window pixels), as the picker's is (see `picker::window`) with its extra height,
+    /// which has the bar's height with a bar.
+    pub fn new(slot: [f64; 4], size: (u32, u32), scale: f64, bar_height: f64, shape: Shape, bar: bool) -> Self {
+        let (rect, fit) = picker::window(slot, size, scale, bar_height, shape, extra(bar));
+        Self { rect, scale: fit, shape, bar, screen: f64::from(size.1) }
     }
 
-    /// The picker's height `H0` (interface pixels): where the bottom part starts.
+    /// The picker's height `H0` (interface pixels): where the grid ends.
     pub fn height(&self) -> f64 {
         chooser::height(self.shape)
+    }
+
+    /// Where the bottom part starts (interface pixels): `H0`, or the bar's height lower with a bar.
+    pub fn bottom_top(&self) -> f64 {
+        self.height() + if self.bar { quality_bar::HEIGHT } else { 0.0 }
+    }
+
+    /// The quality bar's places in this window (with no green button: the dialog's green button is its own).
+    pub fn bar_layout(&self) -> quality_bar::Layout {
+        quality_bar::Layout::new(self.rect, self.scale, self.height(), false, self.screen)
     }
 
     /// A window x (window pixels) as the interface x the slider's measures use (from the window's left edge).
@@ -550,27 +721,27 @@ impl Geometry {
 
     /// The bottom frame: `[12, H0, 424, 52]`.
     pub fn bottom(&self) -> [f64; 4] {
-        self.area([FRAME_X, self.height(), FRAME_W, FRAME_H])
+        self.area([FRAME_X, self.bottom_top(), FRAME_W, FRAME_H])
     }
 
     /// The middle of the bottom row, in interface pixels from the top (`H0 + 26`).
     pub fn row_middle(&self) -> f64 {
-        self.height() + ROW_MIDDLE
+        self.bottom_top() + ROW_MIDDLE
     }
 
     /// The minimum field: `[24, H0 + 12, 80, 28]`.
     pub fn min_box(&self) -> [f64; 4] {
-        self.area([MIN_X, self.height() + FIELD_TOP, FIELD_W, FIELD_H])
+        self.area([MIN_X, self.bottom_top() + FIELD_TOP, FIELD_W, FIELD_H])
     }
 
     /// The maximum field: `[308, H0 + 12, 80, 28]`.
     pub fn max_box(&self) -> [f64; 4] {
-        self.area([MAX_X, self.height() + FIELD_TOP, FIELD_W, FIELD_H])
+        self.area([MAX_X, self.bottom_top() + FIELD_TOP, FIELD_W, FIELD_H])
     }
 
     /// The green button: `[396, H0 + 12, 28, 28]`.
     pub fn green_box(&self) -> [f64; 4] {
-        self.area([GREEN_X, self.height() + FIELD_TOP, GREEN, GREEN])
+        self.area([GREEN_X, self.bottom_top() + FIELD_TOP, GREEN, GREEN])
     }
 
     /// The slider's track: x 112 to 300, 12 high, on the row's middle.
@@ -605,8 +776,10 @@ impl Geometry {
     }
 }
 
-/// Draws the dialog's bottom part: its frame, the slider (its bars, marks and handles), the two number fields and the
-/// green button. Nothing is drawn without the styles (the gui lacks one).
+/// Draws the dialog's quality bar (with its open list, which goes to `list`) and its bottom part: the frame, the slider
+/// (its bars, marks and handles), the two number fields and the green button. Nothing is drawn without the styles (the
+/// gui lacks one).
+#[allow(clippy::too_many_arguments)]
 pub fn draw_bottom(
     ui: &mut Ui,
     renderer: &mut Renderer,
@@ -614,10 +787,21 @@ pub fn draw_bottom(
     geo: &Geometry,
     open: &Open,
     hit: Option<Hit>,
+    qualities: &[QualityInfo],
     out: &mut Vec<UiQuad>,
+    list: &mut Vec<UiQuad>,
 ) {
     let s = geo.scale;
     let enabled = open.chosen();
+    if let Some(bar) = open.bar.as_ref() {
+        let part = match hit {
+            Some(Hit::Bar(part)) => Some(part),
+            _ => None,
+        };
+        let layout = geo.bar_layout();
+        quality_bar::draw_bar(ui, renderer, gui, &layout, bar, qualities, enabled, part, out);
+        quality_bar::draw_list(ui, renderer, gui, &layout, bar, part, list);
+    }
     if let Some(frame) = gui.frames.get("inside_shallow_frame") {
         ui.look(out, &frame.look, geo.bottom(), s);
     }
@@ -647,7 +831,8 @@ pub fn draw_bottom(
         for low in [true, false] {
             let knob = if low { &slider.low } else { &slider.high };
             let at = if low { open.min_at } else { open.max_at };
-            let look = if !enabled {
+            let on = if low { open.min_on() } else { enabled };
+            let look = if !on {
                 &knob.disabled
             } else if hit == Some(Hit::Handle(low)) || open.drag.is_some_and(|d| d.low == low) {
                 &knob.hovered
@@ -663,7 +848,8 @@ pub fn draw_bottom(
         for (field, rect, text) in
             [(Field::Min, geo.min_box(), open.min.text.as_str()), (Field::Max, geo.max_box(), open.max.text.as_str())]
         {
-            let look = if !enabled {
+            let on = if field == Field::Min { open.min_on() } else { enabled };
+            let look = if !on {
                 &field_style.disabled
             } else if open.focus == Some(field) {
                 &field_style.active
@@ -671,9 +857,9 @@ pub fn draw_bottom(
                 &field_style.default
             };
             ui.look(out, look, rect, s);
-            let typing = enabled && open.focus == Some(field);
+            let typing = on && open.focus == Some(field);
             // The text is centred, and a disabled field's text takes the style's disabled colour.
-            let colour = if enabled { BLACK } else { field_style.disabled_font.unwrap_or(BLACK) };
+            let colour = if on { BLACK } else { field_style.disabled_font.unwrap_or(BLACK) };
             inventory::field_text_in(ui, renderer, font, out, rect, text, typing, s, field_style.centred, colour);
         }
     }
@@ -728,12 +914,26 @@ mod tests {
 
     /// A geometry for the picker with `shape` over a slot at (946, 554), in a 1856 by 1016 window above a 96 bar.
     fn geo(shape: Shape) -> Geometry {
-        Geometry::new([946.0, 554.0, 40.0, 40.0], (1856, 1016), 1.0, 96.0, shape)
+        Geometry::new([946.0, 554.0, 40.0, 40.0], (1856, 1016), 1.0, 96.0, shape, false)
     }
 
-    /// A dialog for an empty slot with `item` in the hand (or none), over an empty section.
+    /// A dialog for an empty slot with `item` in the hand (or none), over an empty section, without a bar.
     fn open(current: Option<&Request>, hand: Option<&str>) -> Open {
-        Open::new(7, 1, 3, current, hand, &items(), &hundred)
+        Open::new(7, 1, 3, current, hand.map(ItemId::normal).as_ref(), false, &items(), &hundred)
+    }
+
+    /// The game's qualities of the tests: normal, uncommon, rare and epic, all unlocked.
+    fn qualities() -> Vec<QualityInfo> {
+        ["normal", "uncommon", "rare", "epic"]
+            .iter()
+            .enumerate()
+            .map(|(level, name)| QualityInfo { name: name.to_string(), level: level as u32, unlocked: true })
+            .collect()
+    }
+
+    /// A context over `requests` with the test items and qualities.
+    fn ctx_of<'a>(items: &'a Items, requests: &'a [Request], qualities: &'a [QualityInfo]) -> Context<'a> {
+        Context { items, requests, stack_of: &hundred, qualities }
     }
 
     #[test]
@@ -866,7 +1066,8 @@ mod tests {
         let items = items();
         let mut o = open(Some(&request(3, "wood", 5, Some(20))), None);
         let t0 = Instant::now();
-        let ctx = Context { items: &items, requests: &[request(3, "wood", 5, Some(20))], stack_of: &hundred };
+        let requests = [request(3, "wood", 5, Some(20))];
+        let ctx = ctx_of(&items, &requests, &[]);
         // A choice of another item: its minimum one stack, its maximum none.
         assert_eq!(o.choose_name("stone", t0, &ctx), Outcome::Nothing);
         assert_eq!((o.item.as_deref(), o.min.text.as_str(), o.max.text.as_str()), (Some("stone"), "100", "inf."));
@@ -900,9 +1101,10 @@ mod tests {
         let items = items();
         let mut o = open(None, None);
         let others = [request(2, "wood", 5, None)];
-        let ctx = Context { items: &items, requests: &others, stack_of: &hundred };
-        assert_eq!(conflict_slot(&others, "wood", 3), Some(2), "the other slot names the conflict");
-        assert_eq!(conflict_slot(&others, "wood", 2), None, "its own slot is not another");
+        let ctx = ctx_of(&items, &others, &[]);
+        let normal = Spec::from_wire(None);
+        assert_eq!(conflict_slot(&others, "wood", 3, &normal, &[]), Some(2), "the other slot names the conflict");
+        assert_eq!(conflict_slot(&others, "wood", 2, &normal, &[]), None, "its own slot is not another");
         assert_eq!(o.choose_name("wood", Instant::now(), &ctx), Outcome::Conflict(2));
         assert_eq!(o.item, None, "nothing was chosen");
     }
@@ -1023,20 +1225,21 @@ mod tests {
     #[test]
     fn without_a_chosen_item_the_green_button_and_return_do_nothing_and_the_fields_do_not_take_the_keyboard() {
         let mut o = open(None, None);
-        assert_eq!(o.confirm(), Outcome::Nothing);
+        let it = items();
+        let ctx = ctx_of(&it, &[], &[]);
+        assert_eq!(o.confirm(&ctx), Outcome::Nothing);
         o.click_field(Field::Min);
         assert_eq!(o.focus, None, "no field takes the keyboard without an item");
-        assert_eq!(o.enter(), Outcome::Nothing);
+        assert_eq!(o.enter(&ctx), Outcome::Nothing);
         let chosen = open(None, Some("wood"));
-        assert_eq!(chosen.enter(), Outcome::Nothing, "Return outside a field does nothing");
+        assert_eq!(chosen.enter(&ctx), Outcome::Nothing, "Return outside a field does nothing");
     }
 
     #[test]
     fn a_disabled_field_handle_and_button_take_no_click_without_an_item() {
         let g = geo(Shape { tab_rows: 1, rows: 3 });
         let it = items();
-        let stack = |_: &str| 100;
-        let ctx = Context { items: &it, requests: &[], stack_of: &stack };
+        let ctx = ctx_of(&it, &[], &[]);
         let now = Instant::now();
         let mut o = open(None, None);
         let centre = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
@@ -1059,8 +1262,8 @@ mod tests {
         let items = items();
         let mut o = open(Some(&request(3, "wood", 5, Some(20))), None);
         o.click_field(Field::Min);
-        assert!(matches!(o.enter(), Outcome::Confirm(_)));
-        let ctx = Context { items: &items, requests: &[], stack_of: &hundred };
+        let ctx = ctx_of(&items, &[], &[]);
+        assert!(matches!(o.enter(&ctx), Outcome::Confirm(_)));
         assert_eq!(o.press(&g, (5.0, 5.0), true, Instant::now(), &ctx), Outcome::Close, "outside the window");
     }
 
@@ -1069,10 +1272,10 @@ mod tests {
         let g = geo(Shape { tab_rows: 1, rows: 3 });
         let items = items();
         let mut o = open(Some(&request(3, "wood", 5, Some(20))), None);
-        let ctx = Context { items: &items, requests: &[], stack_of: &hundred };
+        let ctx = ctx_of(&items, &[], &[]);
         let at = g.green_box();
         let point = (at[0] + 14.0, at[1] + 14.0);
-        assert_eq!(o.hit(&g, point, &items), Some(Hit::Green));
+        assert_eq!(o.hit(&g, point, &items, &[]), Some(Hit::Green));
         assert!(matches!(o.press(&g, point, true, Instant::now(), &ctx), Outcome::Confirm(_)));
     }
 
@@ -1084,25 +1287,259 @@ mod tests {
         let g = geo(Shape { tab_rows: 1, rows: 3 });
         let items = items();
         let mut o = open(None, None);
-        o.wheel(&g, (g.rect[0] + 20.0, g.rect[1] + 20.0), 1, &items);
+        o.wheel(&g, (g.rect[0] + 20.0, g.rect[1] + 20.0), 1, &items, &[]);
         assert_eq!(o.panel.scroll(0, 3), 0);
     }
 
     #[test]
     fn a_normal_pick_conflicts_with_normal_and_any_quality_only() {
+        let list = qualities();
+        let pick = Spec::from_wire(None);
         let normal = request(2, "wood", 5, None);
         let any = Request { quality: String::new(), ..request(3, "wood", 5, None) };
         let uncommon = Request { quality: "uncommon".into(), ..request(4, "wood", 5, None) };
-        assert_eq!(conflict_slot(std::slice::from_ref(&normal), "wood", 9), Some(2));
+        assert_eq!(conflict_slot(std::slice::from_ref(&normal), "wood", 9, &pick, &list), Some(2));
         assert_eq!(
-            conflict_slot(std::slice::from_ref(&any), "wood", 9),
+            conflict_slot(std::slice::from_ref(&any), "wood", 9, &pick, &list),
             Some(3),
             "any quality conflicts with every one"
         );
         assert_eq!(
-            conflict_slot(std::slice::from_ref(&uncommon), "wood", 9),
+            conflict_slot(std::slice::from_ref(&uncommon), "wood", 9, &pick, &list),
             None,
             "an uncommon request is no conflict"
         );
+    }
+
+    /// An open dialog with a quality bar (shown) over an empty section, or over `current`, with `hand` in the hand.
+    fn barred(current: Option<&Request>, hand: Option<&ItemId>) -> Open {
+        Open::new(7, 1, 3, current, hand, true, &items(), &hundred)
+    }
+
+    /// Sets the bar of `o` to `spec`, as the bar's clicks do (through its own change).
+    fn set_spec(o: &mut Open, spec: &Spec) {
+        let spec = spec.clone();
+        o.with_bar(|bar| bar.spec = spec);
+    }
+
+    #[test]
+    fn a_bar_opens_on_the_request_and_a_minimum_that_is_not_free_is_0() {
+        let plain = barred(Some(&request(3, "wood", 100, Some(200))), None);
+        assert_eq!(
+            plain.bar.as_ref().map(|b| b.spec.clone()),
+            Some(Spec::from_wire(Some(&("normal".into(), "=".into()))))
+        );
+        assert_eq!(plain.min.text, "100", "an equal minimum is kept");
+        let greater = Request { comparator: ">".into(), ..request(3, "wood", 100, Some(200)) };
+        let o = barred(Some(&greater), None);
+        assert_eq!(o.min.text, "0", "a request with > has no minimum");
+        assert!(!o.min_on(), "and its minimum is disabled");
+        assert_eq!(o.min_at, 0);
+    }
+
+    #[test]
+    fn a_minimum_is_0_and_disabled_for_any_quality_and_comes_back_at_0_for_equal() {
+        let mut o = barred(Some(&request(3, "wood", 100, Some(200))), None);
+        set_spec(&mut o, &Spec::Any);
+        assert_eq!(o.min.text, "0", "any quality sets the minimum to 0");
+        assert!(!o.min_on());
+        set_spec(&mut o, &Spec::from_wire(Some(&("rare".into(), "=".into()))));
+        assert!(o.min_on(), "= enables the minimum again");
+        assert_eq!(o.min.text, "0", "and the minimum stays 0");
+        assert_eq!(o.min_at, 0);
+    }
+
+    #[test]
+    fn a_plain_equal_minimum_changed_to_greater_and_back_is_0_not_100() {
+        let mut o = barred(Some(&request(3, "wood", 100, Some(200))), None);
+        let rare_equal = Spec::from_wire(Some(&("rare".into(), "=".into())));
+        set_spec(&mut o, &Spec::Is { quality: "rare".into(), comparator: ">".into() });
+        assert_eq!(o.min.text, "0");
+        set_spec(&mut o, &rare_equal);
+        assert_eq!(o.min.text, "0", "not 100 again");
+    }
+
+    #[test]
+    fn a_maximum_drag_and_a_typed_maximum_leave_a_locked_minimum_alone() {
+        let mut o = barred(Some(&request(3, "wood", 0, Some(200))), None);
+        set_spec(&mut o, &Spec::Any);
+        o.press_handle(false, handle_left(false, o.max_at));
+        o.drag_to(handle_left(false, 6) + 3.0);
+        assert_eq!(o.min.text, "0", "the maximum drag does not push the minimum");
+        assert_eq!(o.min_at, 0);
+        o.click_field(Field::Max);
+        assert!(o.typed("500"));
+        assert_eq!(o.min.text, "0", "a typed maximum leaves the minimum");
+        let mut p = barred(Some(&request(3, "wood", 0, Some(200))), None);
+        set_spec(&mut p, &Spec::Any);
+        p.click_field(Field::Min);
+        assert_eq!(p.focus, None, "the minimum's field takes no keyboard");
+        p.press_handle(true, handle_left(true, 0) + 1.0);
+        assert!(p.drag.is_none(), "nor its handle a drag");
+    }
+
+    #[test]
+    fn the_command_sends_the_bar_s_quality_and_comparator_and_a_locked_minimum_as_0() {
+        let mut o = barred(Some(&request(3, "wood", 500, Some(900))), None);
+        assert_eq!(
+            o.command(7),
+            Some(Command::SetRequest {
+                unit: 7,
+                section: 1,
+                slot: 3,
+                item: Some("wood".into()),
+                min: 500,
+                max: Some(900),
+                quality: Some(("normal".into(), "=".into())),
+            })
+        );
+        set_spec(&mut o, &Spec::Any);
+        assert!(
+            matches!(
+                o.command(7),
+                Some(Command::SetRequest { min: 0, quality: Some((ref q, ref c)), .. }) if q.is_empty() && c.is_empty()
+            ),
+            "any quality: minimum 0 and no quality or comparator"
+        );
+        set_spec(&mut o, &Spec::Is { quality: "rare".into(), comparator: "≥".into() });
+        assert!(
+            matches!(o.command(7), Some(Command::SetRequest { min: 0, quality: Some((_, ref c)), .. }) if c.as_str() == "≥")
+        );
+    }
+
+    #[test]
+    fn a_hand_item_opens_with_its_own_quality_and_equal_and_no_bar_without_shown() {
+        let rare = ItemId::new("iron-plate", "rare");
+        let with = barred(None, Some(&rare));
+        assert_eq!(with.item.as_deref(), Some("iron-plate"));
+        assert_eq!(
+            with.bar.as_ref().map(|b| b.spec.clone()),
+            Some(Spec::Is { quality: "rare".into(), comparator: "=".into() })
+        );
+        assert_eq!(with.min.text, "100", "one stack");
+        let without = Open::new(7, 1, 3, None, Some(&rare), false, &items(), &hundred);
+        assert!(without.bar.is_none(), "no bar without shown");
+    }
+
+    #[test]
+    fn an_empty_slot_with_a_bar_opens_on_any_quality_and_the_first_item_makes_it_normal_equal() {
+        let mut o = barred(None, None);
+        assert_eq!(o.bar.as_ref().map(|b| b.spec.clone()), Some(Spec::Any));
+        assert!(!o.chosen(), "nothing chosen: the number row is disabled");
+        o.choose("iron-plate", 100);
+        assert_eq!(o.bar.as_ref().map(|b| b.spec.clone()), Some(Spec::from_wire(None)), "normal with =");
+        assert_eq!(o.min.text, "100", "and the minimum one stack");
+    }
+
+    #[test]
+    fn red_items_are_the_others_the_bar_takes_without_the_chosen_one() {
+        let requests = [request(1, "iron", 5, None), request(2, "copper", 5, None)];
+        let requests = [
+            Request { quality: "rare".into(), comparator: "=".into(), ..requests[0].clone() },
+            Request { quality: "normal".into(), comparator: "=".into(), ..requests[1].clone() },
+        ];
+        let list = qualities();
+        let bar = |spec: Spec| Bar::new(spec);
+        let any = bar(Spec::Any);
+        assert_eq!(red_items(&requests, 3, None, Some(&any), &list), ["iron", "copper"], "any makes both red");
+        let rare = bar(Spec::Is { quality: "rare".into(), comparator: "=".into() });
+        assert_eq!(red_items(&requests, 3, None, Some(&rare), &list), ["iron"], "rare only the iron");
+        let normal = bar(Spec::Is { quality: "normal".into(), comparator: "=".into() });
+        assert_eq!(red_items(&requests, 3, None, Some(&normal), &list), ["copper"], "normal only the copper");
+        assert_eq!(red_items(&requests, 3, Some("iron"), Some(&any), &list), ["copper"], "the chosen one is orange");
+        assert_eq!(red_items(&requests, 1, None, Some(&any), &list), ["copper"], "its own slot is not another");
+        assert_eq!(red_items(&requests, 3, None, None, &list), ["iron", "copper"], "without a bar, every other");
+    }
+
+    #[test]
+    fn an_item_chosen_before_a_bar_change_that_conflicts_gives_the_conflict_on_confirm() {
+        let it = items();
+        let requests = [Request { quality: "rare".into(), comparator: "=".into(), ..request(1, "iron", 5, None) }];
+        let list = qualities();
+        let ctx = ctx_of(&it, &requests, &list);
+        let mut o = barred(None, None);
+        o.choose("iron", 100);
+        assert!(matches!(o.confirm(&ctx), Outcome::Confirm(_)), "normal beside rare is no conflict");
+        set_spec(&mut o, &Spec::Is { quality: "rare".into(), comparator: "=".into() });
+        assert_eq!(o.item.as_deref(), Some("iron"), "the item stays chosen");
+        assert_eq!(o.confirm(&ctx), Outcome::Conflict(1), "every way of confirming names the conflict");
+        assert_eq!(o.enter(&ctx), Outcome::Nothing, "Return outside a field does nothing");
+        o.click_field(Field::Max);
+        assert_eq!(o.enter(&ctx), Outcome::Conflict(1));
+    }
+
+    #[test]
+    fn a_bar_list_press_chooses_a_row_and_any_other_press_closes_the_list_only() {
+        let g = geo(Shape { tab_rows: 1, rows: 3 });
+        let it = items();
+        let list = qualities();
+        let ctx = ctx_of(&it, &[], &list);
+        let mut o = barred(Some(&request(3, "wood", 5, Some(20))), None);
+        if let Some(b) = o.bar.as_mut() {
+            b.open = true;
+        }
+        // Row 0 (any quality) is below the grid: a left press on it chooses it and closes the list.
+        let row = g.bar_layout().row(0);
+        let at = (row[0] + row[2] / 2.0, row[1] + row[3] / 2.0);
+        assert_eq!(o.press(&g, at, true, Instant::now(), &ctx), Outcome::Nothing);
+        assert_eq!(o.bar.as_ref().map(|b| b.spec.clone()), Some(Spec::Any));
+        assert!(!o.bar.as_ref().is_some_and(|b| b.open), "the list is closed");
+        // A press outside the window with the list open closes the list only: the dialog stays.
+        if let Some(b) = o.bar.as_mut() {
+            b.open = true;
+        }
+        assert_eq!(o.press(&g, (5.0, 5.0), true, Instant::now(), &ctx), Outcome::Nothing, "not a close");
+        assert!(!o.bar.as_ref().is_some_and(|b| b.open));
+        // A right press on the list's row closes it without a change.
+        if let Some(b) = o.bar.as_mut() {
+            b.open = true;
+        }
+        assert_eq!(o.press(&g, at, false, Instant::now(), &ctx), Outcome::Nothing);
+        assert_eq!(o.bar.as_ref().map(|b| b.spec.clone()), Some(Spec::Any), "unchanged");
+    }
+
+    #[test]
+    fn a_quality_button_chooses_its_quality_and_the_drop_down_opens_the_list() {
+        let g = geo(Shape { tab_rows: 1, rows: 3 });
+        let it = items();
+        let list = qualities();
+        let ctx = ctx_of(&it, &[], &list);
+        let mut o = barred(Some(&request(3, "wood", 5, Some(20))), None);
+        let rect = g.bar_layout().quality(2);
+        let at = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        assert_eq!(o.press(&g, at, true, Instant::now(), &ctx), Outcome::Nothing);
+        assert_eq!(
+            o.bar.as_ref().map(|b| b.spec.clone()),
+            Some(Spec::Is { quality: "rare".into(), comparator: "=".into() })
+        );
+        let drop = g.bar_layout().dropdown();
+        let at = (drop[0] + drop[2] / 2.0, drop[1] + drop[3] / 2.0);
+        o.press(&g, at, true, Instant::now(), &ctx);
+        assert!(o.bar.as_ref().is_some_and(|b| b.open), "the drop-down opens the list");
+    }
+
+    #[test]
+    fn a_dialog_with_a_bar_is_36_higher_and_its_number_row_is_36_lower() {
+        let shape = Shape { tab_rows: 1, rows: 3 };
+        let plain = geo(shape);
+        let barred_geo = Geometry::new([946.0, 554.0, 40.0, 40.0], (1856, 1016), 1.0, 96.0, shape, true);
+        let h0 = chooser::height(shape);
+        assert_eq!(barred_geo.rect[3], h0 + 100.0, "H0 + 36 + 64");
+        assert_eq!(barred_geo.rect[3] - plain.rect[3], quality_bar::HEIGHT);
+        // The window itself may move (it doesn't fit under the slot), so the rows are compared from the window's top.
+        let from_top = |g: &Geometry, r: [f64; 4]| r[1] - g.rect[1];
+        assert_eq!(
+            from_top(&barred_geo, barred_geo.min_box()) - from_top(&plain, plain.min_box()),
+            quality_bar::HEIGHT,
+            "the number row is 36 lower"
+        );
+        assert_eq!(
+            from_top(&barred_geo, barred_geo.green_box()) - from_top(&plain, plain.green_box()),
+            quality_bar::HEIGHT
+        );
+        assert_eq!(from_top(&barred_geo, barred_geo.bottom()) - from_top(&plain, plain.bottom()), quality_bar::HEIGHT);
+        assert_eq!(extra(true) - extra(false), quality_bar::HEIGHT);
+        // The bar is under the grid: its frame starts 12 above H0.
+        assert_eq!(barred_geo.bar_layout().frame()[1], barred_geo.rect[1] + (h0 - 12.0));
     }
 }

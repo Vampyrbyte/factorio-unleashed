@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use unleashed_assets::Words;
 use unleashed_assets::gui::{BarStyle, GuiDb, Look};
-use unleashed_protocol::{GuiState, ItemId, Logistics, Role};
+use unleashed_protocol::{GuiState, ItemId, Logistics, QualityInfo, Role};
 use unleashed_render::{Renderer, UiQuad};
 use unleashed_world::Parts;
 
@@ -723,6 +723,8 @@ pub struct View<'a> {
     pub picture: Option<&'a [PictureLayer]>,
     /// The words the title and the status are shown in.
     pub words: &'a Words,
+    /// The game's qualities, for the logistics panel's counts.
+    pub qualities: &'a [QualityInfo],
     pub aim: Aim,
     /// The machine's rows, for a machine's screen (its `chest` slots are then its joined list, see `parts`); None for a
     /// chest.
@@ -1061,6 +1063,7 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
             logistics: state,
             trunk: &trunk,
             trash: &trash,
+            qualities: view.qualities,
             hit,
             editing: view.logistics_editing,
             words: view.words,

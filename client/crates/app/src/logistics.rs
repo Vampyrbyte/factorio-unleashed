@@ -5,11 +5,13 @@
 
 use unleashed_assets::Words;
 use unleashed_assets::gui::{GuiDb, Look};
-use unleashed_protocol::{Command, ItemId, Logistics, Request, Section};
+use unleashed_protocol::{Command, ItemId, Logistics, QualityInfo, Request, Section};
 use unleashed_render::{Renderer, UiQuad};
 
 use crate::hand::Slot;
 use crate::inventory::{self, SLOT, TITLE_COLOUR, label};
+use crate::quality_bar::{self, Spec};
+use crate::request::request_spec;
 use crate::tooltip;
 use crate::ui::{Align, BLACK, ICON, SLOT_INSET, TextAt, Ui, WHITE, short_count};
 
@@ -402,6 +404,7 @@ pub fn tip(
     hit: Hit,
     state: &Logistics,
     trunk: &[Slot],
+    qualities: &[QualityInfo],
     words: &Words,
 ) -> Option<(tooltip::Subject, [f64; 4])> {
     match hit {
@@ -424,7 +427,7 @@ pub fn tip(
             let multiplier = state.sections.iter().find(|s| s.index == section)?.multiplier;
             let subject = tooltip::Subject::Request {
                 item: ItemId::new(&request.item, &request.quality),
-                held: in_trunk(trunk, &request.item, &request.quality),
+                held: in_trunk(trunk, &request.item, &request_spec(request), qualities),
                 needed: (f64::from(request.min) * multiplier).ceil() as u32,
             };
             Some((subject, Geometry::slot(band, slot)))
@@ -439,14 +442,24 @@ pub fn short(in_trunk: u32, min: u32, multiplier: f64) -> bool {
     f64::from(in_trunk) < f64::from(min) * multiplier
 }
 
-/// The count of `item` of `quality` in the trunk slots: `""` for any quality, which counts every one of the item.
-pub fn in_trunk(trunk: &[Slot], item: &str, quality: &str) -> u32 {
+/// The count of `item` in the trunk slots whose quality `spec` covers: a request counts every quality it covers (any
+/// quality counts all of the item). A stack's quality the list doesn't have is not covered, unless the spec is any.
+pub fn in_trunk(trunk: &[Slot], item: &str, spec: &Spec, qualities: &[QualityInfo]) -> u32 {
     trunk
         .iter()
         .flatten()
-        .filter(|(stack, _)| stack.name() == item && (quality.is_empty() || *stack == ItemId::new(item, quality)))
+        .filter(|(stack, _)| stack.name() == item && covered(spec, stack, qualities))
         .map(|(_, n)| *n)
         .sum()
+}
+
+/// Whether `spec` covers the quality of `stack` (normal when it has none).
+fn covered(spec: &Spec, stack: &ItemId, qualities: &[QualityInfo]) -> bool {
+    match spec {
+        Spec::Any => true,
+        Spec::Is { .. } => quality_bar::level_of(stack.quality().unwrap_or("normal"), qualities)
+            .is_some_and(|level| quality_bar::covers(spec, level, qualities)),
+    }
 }
 
 /// The log line for a command this panel sends (`window: ...`), or None when it logs nothing.
@@ -491,6 +504,8 @@ pub struct View<'a> {
     /// The vehicle's trunk (its items' counts for the red slots) and its trash slots.
     pub trunk: &'a [Slot],
     pub trash: &'a [Slot],
+    /// The game's qualities (a request's count covers the qualities it takes).
+    pub qualities: &'a [QualityInfo],
     /// The mouse's hit in the panel, if any.
     pub hit: Option<Hit>,
     /// The section and slot whose "Set request" dialog is open, drawn in the selected look (as the picker's slot is).
@@ -626,7 +641,9 @@ pub fn draw(
             let lit = hovered || view.editing == Some((band.index, slot));
             // Red while the trunk is short; off (section or logistics) gives a darker slot and no red.
             let red = on_side
-                && request.is_some_and(|r| short(in_trunk(view.trunk, &r.item, &r.quality), r.min, section.multiplier));
+                && request.is_some_and(|r| {
+                    short(in_trunk(view.trunk, &r.item, &request_spec(r), view.qualities), r.min, section.multiplier)
+                });
             let style = if red { gui.buttons.get("red_slot_button") } else { gui.buttons.get("slot_button") };
             if let Some(style) = style {
                 let look = if lit { &style.hovered } else { &style.normal };
@@ -737,6 +754,34 @@ fn visible(rect: [f64; 4], list: [f64; 4]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A spec of one quality with "=".
+    fn equal(quality: &str) -> Spec {
+        Spec::Is { quality: quality.into(), comparator: "=".into() }
+    }
+
+    /// The game's qualities of the tests: normal, uncommon and rare, all unlocked.
+    fn game_qualities() -> Vec<QualityInfo> {
+        [("normal", 0), ("uncommon", 1), ("rare", 2)]
+            .into_iter()
+            .map(|(name, level)| QualityInfo { name: name.into(), level, unlocked: true })
+            .collect()
+    }
+
+    #[test]
+    fn a_request_counts_every_quality_its_comparator_covers() {
+        let trunk: Vec<Slot> = vec![
+            Some((ItemId::normal("wood"), 4)),
+            Some((ItemId::new("wood", "uncommon"), 3)),
+            Some((ItemId::new("wood", "rare"), 6)),
+        ];
+        let at_least_uncommon = Spec::Is { quality: "uncommon".into(), comparator: "≥".into() };
+        assert_eq!(in_trunk(&trunk, "wood", &at_least_uncommon, &game_qualities()), 9, "uncommon and rare");
+        let above_normal = Spec::Is { quality: "normal".into(), comparator: ">".into() };
+        assert_eq!(in_trunk(&trunk, "wood", &above_normal, &game_qualities()), 9);
+        assert_eq!(in_trunk(&trunk, "wood", &equal("rare"), &[]), 0, "a quality the list doesn't have counts none");
+        assert_eq!(in_trunk(&trunk, "wood", &Spec::Any, &[]), 13, "any quality counts all, even without a list");
+    }
 
     /// A request in slot `slot` of an item, between `min` and `max`.
     fn request(slot: u32, item: &str, min: u32, max: Option<u32>) -> Request {
@@ -1024,9 +1069,9 @@ mod tests {
             Some((ItemId::normal("iron-plate"), 3)),
             Some((ItemId::normal("wood"), 6)),
         ];
-        assert_eq!(in_trunk(&trunk, "wood", "normal"), 10);
-        assert_eq!(in_trunk(&trunk, "wood", ""), 10);
-        assert_eq!(in_trunk(&trunk, "stone", "normal"), 0);
+        assert_eq!(in_trunk(&trunk, "wood", &equal("normal"), &game_qualities()), 10);
+        assert_eq!(in_trunk(&trunk, "wood", &quality_bar::Spec::Any, &game_qualities()), 10);
+        assert_eq!(in_trunk(&trunk, "stone", &equal("normal"), &game_qualities()), 0);
     }
 
     #[test]
@@ -1151,9 +1196,9 @@ mod tests {
     #[test]
     fn a_request_counts_its_own_quality_or_any_quality() {
         let trunk: Vec<Slot> = vec![Some((ItemId::normal("wood"), 4)), Some((ItemId::new("wood", "rare"), 6))];
-        assert_eq!(in_trunk(&trunk, "wood", "normal"), 4, "normal wood only");
-        assert_eq!(in_trunk(&trunk, "wood", "rare"), 6, "rare wood only");
-        assert_eq!(in_trunk(&trunk, "wood", "uncommon"), 0);
-        assert_eq!(in_trunk(&trunk, "wood", ""), 10, "any quality counts all");
+        assert_eq!(in_trunk(&trunk, "wood", &equal("normal"), &game_qualities()), 4, "normal wood only");
+        assert_eq!(in_trunk(&trunk, "wood", &equal("rare"), &game_qualities()), 6, "rare wood only");
+        assert_eq!(in_trunk(&trunk, "wood", &equal("uncommon"), &game_qualities()), 0);
+        assert_eq!(in_trunk(&trunk, "wood", &quality_bar::Spec::Any, &game_qualities()), 10, "any quality counts all");
     }
 }

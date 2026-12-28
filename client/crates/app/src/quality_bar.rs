@@ -58,6 +58,12 @@ impl Spec {
         }
     }
 
+    /// Whether the minimum of a request is free with this spec: only a quality with "=" leaves it. Any quality and the
+    /// other comparators set it to 0.
+    pub fn free_minimum(&self) -> bool {
+        matches!(self, Spec::Is { comparator, .. } if comparator == EQUAL)
+    }
+
     /// The comparator's sign, or None for any quality (the drop-down then shows the any-quality sprite).
     pub fn sign(&self) -> Option<&str> {
         match self {
@@ -65,6 +71,51 @@ impl Spec {
             Spec::Is { comparator, .. } => Some(comparator),
         }
     }
+}
+
+/// The level of quality `name` in `qualities`, or None when the list doesn't have it. Normal is 0 when the list leaves it
+/// out (the game's lowest quality is always there, as the bridge's list has it).
+pub fn level_of(name: &str, qualities: &[QualityInfo]) -> Option<u32> {
+    qualities.iter().find(|q| q.name == name).map(|q| q.level).or((name == NORMAL).then_some(0))
+}
+
+/// Whether the comparator `sign` takes a quality of level `level` against a reference level. An unknown sign takes none.
+fn compares(sign: &str, level: u32, reference: u32) -> bool {
+    match sign {
+        "=" => level == reference,
+        ">" => level > reference,
+        "<" => level < reference,
+        "≥" => level >= reference,
+        "≤" => level <= reference,
+        "≠" => level != reference,
+        _ => false,
+    }
+}
+
+/// Whether `spec` takes a quality of `level` (its level in the list). Any quality takes all; a quality takes those its
+/// comparator takes against its own level. A quality the list doesn't have takes none.
+pub fn covers(spec: &Spec, level: u32, qualities: &[QualityInfo]) -> bool {
+    match spec {
+        Spec::Any => true,
+        Spec::Is { quality, comparator } => {
+            level_of(quality, qualities).is_some_and(|reference| compares(comparator, level, reference))
+        }
+    }
+}
+
+/// Whether two specs for one item both take some quality: a conflict. The list is the qualities that aren't hidden,
+/// with normal always among them. Without a list (no quality mod: every quality is hidden) they always overlap, so two
+/// requests for one item conflict there.
+pub fn overlap(a: &Spec, b: &Spec, qualities: &[QualityInfo]) -> bool {
+    if qualities.is_empty() {
+        return true;
+    }
+    let normal = (!qualities.iter().any(|q| q.name == NORMAL)).then_some(0);
+    qualities
+        .iter()
+        .map(|q| q.level)
+        .chain(normal)
+        .any(|level| covers(a, level, qualities) && covers(b, level, qualities))
 }
 
 /// The state a bar opens with: a slot with no item and no quality is "any quality", else the slot's spec (an item with
@@ -625,6 +676,56 @@ mod tests {
         let open = Bar { spec: Spec::Any, open: true };
         let centre = (128.5 + 42.0, 968.0 + 21.0);
         assert_eq!(up.hit(centre, &open, 3), Some(Hit::Row(6)), "the last row over the grid, at scale 1.5");
+    }
+
+    #[test]
+    fn the_levels_of_the_list_and_normal_at_zero_when_the_list_leaves_it_out() {
+        let list = [quality("normal", 0, true), quality("rare", 2, true)];
+        assert_eq!(level_of("rare", &list), Some(2));
+        assert_eq!(level_of("epic", &list), None, "a quality the list doesn't have");
+        assert_eq!(level_of("normal", &[quality("rare", 2, true)]), Some(0), "normal is 0 without it in the list");
+    }
+
+    #[test]
+    fn a_spec_covers_the_qualities_its_comparator_takes() {
+        let list = [quality("normal", 0, true), quality("uncommon", 1, true), quality("rare", 2, true)];
+        assert!(covers(&Spec::Any, 1, &list), "any quality takes all");
+        assert!(covers(&is("rare", "="), 2, &list));
+        assert!(!covers(&is("rare", "="), 1, &list));
+        assert!(covers(&is("uncommon", "≥"), 2, &list), "a minimum takes the higher ones too");
+        assert!(!covers(&is("uncommon", "≥"), 0, &list));
+        assert!(covers(&is("rare", "≠"), 0, &list));
+        assert!(!covers(&is("epic", "="), 2, &list), "a quality the list doesn't have takes none");
+    }
+
+    #[test]
+    fn the_overlaps_of_the_bridge_s_examples() {
+        let list = [quality("normal", 0, true), quality("uncommon", 1, true), quality("rare", 2, true)];
+        let normal = is("normal", "=");
+        let rare = is("rare", "=");
+        assert!(overlap(&rare, &is("normal", ">"), &list), "rare beside > normal: refused");
+        assert!(!overlap(&rare, &normal, &list), "rare beside normal: taken");
+        assert!(overlap(&Spec::Any, &rare, &list), "any beside rare: refused");
+        assert!(overlap(&normal, &normal, &list), "normal beside normal");
+        assert!(!overlap(&is("rare", "<"), &rare, &list), "< rare beside rare: taken");
+        assert!(!overlap(&is("uncommon", ">"), &is("rare", "<"), &list), "> uncommon beside < rare: taken");
+        assert!(overlap(&is("rare", "<"), &normal, &list), "< rare takes normal too, beside normal: refused");
+    }
+
+    #[test]
+    fn without_a_list_every_two_specs_overlap_and_without_normal_in_it_normal_is_still_a_quality() {
+        assert!(overlap(&is("normal", "="), &is("normal", "="), &[]), "no list: two normal requests conflict");
+        assert!(overlap(&is("rare", "="), &is("normal", "="), &[]), "no list: a conflict too");
+        let only_rare = [quality("rare", 2, true)];
+        assert!(overlap(&is("normal", "="), &is("normal", "="), &only_rare), "normal with it left out");
+        assert!(!overlap(&is("rare", "="), &is("normal", "="), &only_rare), "rare and normal are apart");
+    }
+
+    #[test]
+    fn only_a_quality_with_equal_takes_a_free_minimum() {
+        assert!(is("rare", "=").free_minimum());
+        assert!(!is("rare", ">").free_minimum(), "another comparator sets the minimum to 0");
+        assert!(!Spec::Any.free_minimum(), "any quality sets it to 0");
     }
 
     #[test]

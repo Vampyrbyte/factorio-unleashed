@@ -441,6 +441,8 @@ struct App {
     request: Option<request::Open>,
     request_window: picker::Window,
     request_quads: Vec<UiQuad>,
+    /// The open list of the "Set request" dialog's quality bar, drawn over the quickbar and the crafting queue.
+    request_list: Vec<UiQuad>,
     /// The "Change logistic group" dialog, when it is open over a section's pencil, and its quads.
     group: Option<group::Open>,
     /// The quads of the open dialogs' other parts (the group dialog and the conflict message).
@@ -549,6 +551,7 @@ impl App {
             request: None,
             request_window: picker::Window::default(),
             request_quads: Vec::new(),
+            request_list: Vec::new(),
             group: None,
             dialog_quads: Vec::new(),
             notice: None,
@@ -2077,12 +2080,14 @@ impl App {
         let request_view = self.request.as_ref().and_then(|open| {
             let geometry = self.request_geometry(open)?;
             let slot = self.request_slot(open.section, open.slot)?;
-            let taken = self
-                .section_requests(open.section)
-                .iter()
-                .filter(|r| r.slot != open.slot)
-                .map(|r| r.item.clone())
-                .collect::<Vec<String>>();
+            // The items the other slots ask for in a quality the bar's state takes (every other one without a bar).
+            let taken = request::red_items(
+                &self.section_requests(open.section),
+                open.slot,
+                open.item.as_deref(),
+                open.bar.as_ref(),
+                self.qualities(),
+            );
             Some((geometry, slot, taken))
         });
         // The list may have shrunk (a group deleted): its scroll is kept within its rows.
@@ -2263,6 +2268,7 @@ impl App {
                         .map_or([1.0, 1.0], |p| chest::selection_size(p.selection)),
                     picture: picture.as_deref(),
                     words: game.words().unwrap_or(&no_words),
+                    qualities: &game.world.qualities,
                     aim: chest_aim,
                     picking: picker_slot.and(self.picker.as_ref()).map(|p| p.slot),
                     pressed: self.flush_press.as_ref().map(|p| p.part),
@@ -2353,8 +2359,10 @@ impl App {
                 changed |= self.picker_window.update(ui, renderer, game.gui_db(), picker_view.as_ref());
                 // The "Set request" dialog: its picker (with its own window), then its bottom part. The group dialog and
                 // the conflict message are drawn after them. These are drawn again each frame while they show.
-                let dialog_was = !self.request_quads.is_empty() || !self.dialog_quads.is_empty();
+                let dialog_was =
+                    !self.request_quads.is_empty() || !self.request_list.is_empty() || !self.dialog_quads.is_empty();
                 self.request_quads.clear();
+                self.request_list.clear();
                 self.dialog_quads.clear();
                 let cursor = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
                 let request_picker = match (self.request.as_ref(), request_view.as_ref(), game.gui_db()) {
@@ -2376,7 +2384,7 @@ impl App {
                         taken,
                         cursor,
                         title: game.words().map_or("", |w| w.ui("gui-logistic", "set-request")),
-                        extra: request::EXTRA,
+                        extra: request::extra(open.bar.is_some()),
                         bar: None,
                         qualities: &[],
                         bar_hit: None,
@@ -2387,9 +2395,20 @@ impl App {
                 if let (Some(open), Some((geometry, _, _)), Some(gui)) =
                     (self.request.as_ref(), request_view.as_ref(), game.gui_db())
                 {
-                    let hit =
-                        cursor.and_then(|p| open.hit(geometry, p, &self.picker_items[picker::Source::Items.index()]));
-                    request::draw_bottom(ui, renderer, gui, geometry, open, hit, &mut self.request_quads);
+                    let items = &self.picker_items[picker::Source::Items.index()];
+                    let qualities = &game.world.qualities;
+                    let hit = cursor.and_then(|p| open.hit(geometry, p, items, qualities));
+                    request::draw_bottom(
+                        ui,
+                        renderer,
+                        gui,
+                        geometry,
+                        open,
+                        hit,
+                        qualities,
+                        &mut self.request_quads,
+                        &mut self.request_list,
+                    );
                 }
                 if let (Some(open), Some((groups, empty)), Some(gui)) =
                     (self.group.as_ref(), group_view.as_ref(), game.gui_db())
@@ -2409,7 +2428,10 @@ impl App {
                         window.scale_factor(),
                     );
                 }
-                changed |= dialog_was || !self.request_quads.is_empty() || !self.dialog_quads.is_empty();
+                changed |= dialog_was
+                    || !self.request_quads.is_empty()
+                    || !self.request_list.is_empty()
+                    || !self.dialog_quads.is_empty();
                 // The item in the hand hangs at the mouse while the mouse is over the interface.
                 let held_item = game.hand.item.as_ref().zip(over_ui.then_some([self.cursor.x, self.cursor.y]));
                 let shown =
@@ -2437,6 +2459,7 @@ impl App {
                         self.bar.quads(),
                         self.craft_queue.quads(),
                         self.picker_window.list_quads(),
+                        self.request_list.as_slice(),
                         self.hand_item.quads(),
                         self.tooltip.quads(),
                     ]
@@ -2998,7 +3021,8 @@ impl App {
                         .filter(|i| matches!(parts.place(*i), Some((Role::Trunk, _))))
                         .filter_map(|i| screen.get(i as usize - 1).cloned())
                         .collect();
-                    let (subject, [x, y, w, h]) = logistics::tip(panel, part, state, &trunk, game.words()?)?;
+                    let qualities = self.qualities();
+                    let (subject, [x, y, w, h]) = logistics::tip(panel, part, state, &trunk, qualities, game.words()?)?;
                     Some(tooltip::Target { subject, anchor: layout.layout.third_at(x, y, w, h), shift: 0.0 })
                 }
                 chest::Hit::Equipment => Some(tooltip::Target {
@@ -3441,7 +3465,7 @@ impl App {
         let scale = window.scale_factor();
         let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows).bar()[3];
         let shape = picker::shape(picker::Source::Items, self.picker_items[0].pages());
-        Some(request::Geometry::new(slot, renderer.size(), scale, bar, shape))
+        Some(request::Geometry::new(slot, renderer.size(), scale, bar, shape, open.bar.is_some()))
     }
 
     /// The rectangle of slot `slot` of section `section` of the open vehicle's logistics panel, in window pixels.
@@ -3475,10 +3499,7 @@ impl App {
             None => self.game.as_ref().and_then(|g| g.hand.item.clone()),
         };
         let requests = self.section_requests(section);
-        if let Some(other) = hand.as_ref().and_then(|item| request::conflict_slot(&requests, item.name(), slot)) {
-            self.conflict(other);
-            return;
-        }
+        let shown = quality_bar::shown(self.qualities());
         let open = {
             let Some(gui) = self.game.as_ref().and_then(|g| g.gui_db()) else { return };
             let stack_of = |name: &str| gui.stack_sizes.get(name).copied().unwrap_or(1);
@@ -3487,11 +3508,19 @@ impl App {
                 section,
                 slot,
                 current.as_ref(),
-                hand.as_ref().map(ItemId::name),
+                hand.as_ref(),
+                shown,
                 &self.picker_items[picker::Source::Items.index()],
                 &stack_of,
             )
         };
+        // A held item that another slot asks for (in a quality the bar takes) is the conflict, and nothing opens.
+        if hand.is_some()
+            && let Some(other) = open.conflict(&requests, self.qualities())
+        {
+            self.conflict(other);
+            return;
+        }
         self.request = Some(open);
     }
 
@@ -3508,21 +3537,28 @@ impl App {
     fn request_press(&mut self, button: MouseButton) {
         let Some(mut open) = self.request.take() else { return };
         let point = (self.cursor.x, self.cursor.y);
-        let requests = self.section_requests(open.section);
-        let geometry = self.request_geometry(&open);
-        let outcome = match (geometry, self.game.as_ref().and_then(|g| g.gui_db())) {
-            (Some(geometry), Some(gui)) => {
-                let stack_of = |name: &str| gui.stack_sizes.get(name).copied().unwrap_or(1);
-                let ctx = request::Context {
-                    items: &self.picker_items[picker::Source::Items.index()],
-                    requests: &requests,
-                    stack_of: &stack_of,
-                };
-                open.press(&geometry, point, button == MouseButton::Left, Instant::now(), &ctx)
-            }
-            _ => request::Outcome::Close,
+        let outcome = match self.request_geometry(&open) {
+            Some(geometry) => self.with_request_context(open.section, |ctx| {
+                open.press(&geometry, point, button == MouseButton::Left, Instant::now(), ctx)
+            }),
+            None => request::Outcome::Close,
         };
         self.request_outcome(open, outcome);
+    }
+
+    /// Runs `f` with the context of a "Set request" dialog of section `section`: the picker's lists, the section's
+    /// requests (for the conflicts), the stack sizes of the items and the game's qualities.
+    fn with_request_context<T>(&self, section: u32, f: impl FnOnce(&request::Context) -> T) -> T {
+        let requests = self.section_requests(section);
+        let gui = self.game.as_ref().and_then(|g| g.gui_db());
+        let stack_of = |name: &str| gui.and_then(|g| g.stack_sizes.get(name).copied()).unwrap_or(1);
+        let ctx = request::Context {
+            items: &self.picker_items[picker::Source::Items.index()],
+            requests: &requests,
+            stack_of: &stack_of,
+            qualities: self.qualities(),
+        };
+        f(&ctx)
     }
 
     /// Acts on what the "Set request" dialog's `outcome` says: it stays (`open` again) for nothing or a conflict, and
@@ -3694,7 +3730,8 @@ impl App {
                 let point = (self.cursor.x, self.cursor.y);
                 if let Some(mut open) = self.request.take() {
                     if let Some(geometry) = self.request_geometry(&open) {
-                        open.wheel(&geometry, point, steps, &self.picker_items[picker::Source::Items.index()]);
+                        let items = &self.picker_items[picker::Source::Items.index()];
+                        open.wheel(&geometry, point, steps, items, self.qualities());
                     }
                     self.request = Some(open);
                 } else if let Some(mut open) = self.group.take() {
@@ -3704,13 +3741,17 @@ impl App {
                 }
             }
             Input::Key(code) => match code {
-                KeyCode::Escape => {
-                    self.request = None;
-                    self.group = None;
-                }
+                KeyCode::Escape => match self.request.as_mut() {
+                    // Escape closes the quality bar's open list first, then the dialog.
+                    Some(open) if open.list_open() => open.close_list(),
+                    _ => {
+                        self.request = None;
+                        self.group = None;
+                    }
+                },
                 KeyCode::Enter | KeyCode::NumpadEnter => {
                     if let Some(open) = self.request.take() {
-                        let outcome = open.enter();
+                        let outcome = self.with_request_context(open.section, |ctx| open.enter(ctx));
                         self.request_outcome(open, outcome);
                     } else if let Some(open) = self.group.take() {
                         let outcome = open.confirm();
@@ -3719,7 +3760,7 @@ impl App {
                 }
                 _ if self.request.is_some() && self.keybinds.pressed(Control::OpenCharacter, input, mods) => {
                     if let Some(open) = self.request.take() {
-                        let outcome = open.confirm();
+                        let outcome = self.with_request_context(open.section, |ctx| open.confirm(ctx));
                         self.request_outcome(open, outcome);
                     }
                 }
