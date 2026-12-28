@@ -366,7 +366,8 @@ pub enum Command {
         fluid: String,
     },
     /// Set one slot of a section of the open requester chest or vehicle (`set_request`): `item` None clears the slot,
-    /// else it asks for `item` from `min` to `max` (None: no maximum). `section` and `slot` are 1-based.
+    /// else it asks for `item` from `min` to `max` (None: no maximum). `section` and `slot` are 1-based. `quality` is
+    /// the quality and comparator the slot asks for (`""` any quality), sent as `q` and `c`; None sends neither.
     SetRequest {
         unit: u64,
         section: u32,
@@ -374,6 +375,7 @@ pub enum Command {
         item: Option<String>,
         min: u32,
         max: Option<u32>,
+        quality: Option<(String, String)>,
     },
     /// Exchange two slots of a section of the open requester chest or vehicle (`swap_requests`).
     SwapRequests {
@@ -1132,13 +1134,17 @@ fn command_json(c: &Command) -> Vec<Value> {
             m
         }
         Command::SetPump { unit, fluid } => json!({"t": "set_pump", "u": unit, "f": fluid}),
-        Command::SetRequest { unit, section, slot, item, min, max } => {
+        Command::SetRequest { unit, section, slot, item, min, max, quality } => {
             let mut m = json!({"t": "set_request", "u": unit, "i": section, "s": slot});
             if let Some(item) = item {
                 m["item"] = json!(item);
                 m["min"] = json!(min);
                 if let Some(max) = max {
                     m["max"] = json!(max);
+                }
+                if let Some((q, c)) = quality {
+                    m["q"] = json!(q);
+                    m["c"] = json!(c);
                 }
             }
             m
@@ -1760,6 +1766,26 @@ mod tests {
     }
 
     #[test]
+    fn an_item_less_filter_is_sent_as_its_quality_and_comparator_and_a_bare_empty_one_clears() {
+        let quality = Filter { item: String::new(), spec: Some(("rare".into(), ">".into())) };
+        let normal = Filter { item: String::new(), spec: Some(("normal".into(), "=".into())) };
+        let inserter = Command::SetInserter {
+            unit: 4,
+            filters: Some(vec![quality.clone(), Filter::bare(""), normal.clone()]),
+            blacklist: None,
+            use_filters: None,
+            size: None,
+        };
+        assert_eq!(
+            command_json(&inserter),
+            [json!({"t": "set_inserter", "u": 4, "f": [["", "rare", ">"], "", ["", "normal", "="]]})]
+        );
+        let splitter = Command::SetSplitter { unit: 5, input: None, output: None, filter: Some(normal) };
+        assert_eq!(command_json(&splitter), [json!({"t": "set_splitter", "u": 5, "f": ["", "normal", "="]})]);
+        assert_eq!(quality.to_string(), "[,rare,>]", "the display keeps the empty name");
+    }
+
+    #[test]
     fn set_targets_sends_the_list_and_the_ignore_flag_given() {
         let list = Command::SetTargets { unit: 6, list: Some(vec!["small-biter".into()]), ignore: None };
         assert_eq!(command_json(&list), [json!({"t": "set_targets", "u": 6, "l": ["small-biter"]})]);
@@ -1844,20 +1870,62 @@ mod tests {
 
     #[test]
     fn slot_commands_send_the_fields_given() {
-        let set =
-            Command::SetRequest { unit: 4, section: 1, slot: 2, item: Some("iron-plate".into()), min: 50, max: None };
+        let set = Command::SetRequest {
+            unit: 4,
+            section: 1,
+            slot: 2,
+            item: Some("iron-plate".into()),
+            min: 50,
+            max: None,
+            quality: None,
+        };
         assert_eq!(
             command_json(&set),
             [json!({"t": "set_request", "u": 4, "i": 1, "s": 2, "item": "iron-plate", "min": 50})]
         );
-        let capped =
-            Command::SetRequest { unit: 4, section: 1, slot: 2, item: Some("wood".into()), min: 5, max: Some(20) };
+        let capped = Command::SetRequest {
+            unit: 4,
+            section: 1,
+            slot: 2,
+            item: Some("wood".into()),
+            min: 5,
+            max: Some(20),
+            quality: None,
+        };
         assert_eq!(
             command_json(&capped),
             [json!({"t": "set_request", "u": 4, "i": 1, "s": 2, "item": "wood", "min": 5, "max": 20})]
         );
-        let clear = Command::SetRequest { unit: 4, section: 1, slot: 2, item: None, min: 0, max: None };
+        let clear = Command::SetRequest { unit: 4, section: 1, slot: 2, item: None, min: 0, max: None, quality: None };
         assert_eq!(command_json(&clear), [json!({"t": "set_request", "u": 4, "i": 1, "s": 2})]);
+        let rare = Command::SetRequest {
+            unit: 4,
+            section: 1,
+            slot: 2,
+            item: Some("plate".into()),
+            min: 0,
+            max: Some(9),
+            quality: Some(("rare".into(), "≥".into())),
+        };
+        assert_eq!(
+            command_json(&rare),
+            [
+                json!({"t": "set_request", "u": 4, "i": 1, "s": 2, "item": "plate", "min": 0, "max": 9, "q": "rare", "c": "≥"})
+            ]
+        );
+        let any = Command::SetRequest {
+            unit: 4,
+            section: 1,
+            slot: 2,
+            item: Some("plate".into()),
+            min: 0,
+            max: None,
+            quality: Some((String::new(), "=".into())),
+        };
+        assert_eq!(
+            command_json(&any),
+            [json!({"t": "set_request", "u": 4, "i": 1, "s": 2, "item": "plate", "min": 0, "q": "", "c": "="})]
+        );
         let swap = Command::SwapRequests { unit: 4, section: 1, a: 1, b: 3 };
         assert_eq!(command_json(&swap), [json!({"t": "swap_requests", "u": 4, "i": 1, "a": 1, "b": 3})]);
     }

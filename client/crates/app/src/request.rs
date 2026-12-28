@@ -389,7 +389,15 @@ impl Open {
         let max = max_value(&self.max.text);
         let min = number(&self.min.text);
         let min = max.map_or(min, |m| min.min(m));
-        Some(Command::SetRequest { unit, section: self.section, slot: self.slot, item: Some(item), min, max })
+        Some(Command::SetRequest {
+            unit,
+            section: self.section,
+            slot: self.slot,
+            item: Some(item),
+            min,
+            max,
+            quality: None,
+        })
     }
 
     /// The green button, Return in a field, or E: the dialog confirms when an item is chosen, else nothing.
@@ -702,7 +710,7 @@ mod tests {
 
     /// A request in slot `slot` of `item`, between `min` and `max`.
     fn request(slot: u32, item: &str, min: u32, max: Option<u32>) -> Request {
-        Request { slot, item: item.into(), quality: "normal".into(), min, max }
+        Request { slot, item: item.into(), quality: "normal".into(), comparator: "=".into(), min, max }
     }
 
     /// The stack sizes of the test: 100 for every item.
@@ -872,7 +880,8 @@ mod tests {
                 slot: 3,
                 item: Some("stone".into()),
                 min: 100,
-                max: None
+                max: None,
+                quality: None
             })
         );
     }
@@ -999,7 +1008,8 @@ mod tests {
                 slot: 3,
                 item: Some("wood".into()),
                 min: 20,
-                max: Some(20)
+                max: Some(20),
+                quality: None
             })
         );
         let mut e = open(Some(&request(3, "wood", 50, Some(100))), None);

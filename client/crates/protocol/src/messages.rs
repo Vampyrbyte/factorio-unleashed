@@ -379,15 +379,25 @@ pub struct Section {
     pub requests: Vec<Request>,
 }
 
-/// One request of a section (`f`): the slot it is in (1-based), its item and quality, its minimum and its maximum
-/// (None: no maximum).
+/// One request of a section (`f`): the slot it is in (1-based), its item, its quality (`""` for any quality), its
+/// comparator (`"="` when the row has none), its minimum and its maximum (None: no maximum).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub slot: u32,
     pub item: String,
     pub quality: String,
+    pub comparator: String,
     pub min: u32,
     pub max: Option<u32>,
+}
+
+/// A quality of the game (`quals`): its name, its level (the lowest is first in the list) and whether the force has
+/// unlocked it. Hidden qualities are not sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualityInfo {
+    pub name: String,
+    pub level: u32,
+    pub unlocked: bool,
 }
 
 /// A storage tank's or pipe's fluid (`tk`): the fluid its window shows and the amount in the entity and its pipeline.
@@ -516,13 +526,15 @@ pub struct SplitterSettings {
     pub filter_quality: Option<(String, String)>,
 }
 
-/// A filter's quality and comparator as the wire has them (`[quality, comparator]`, as `fq` gives per slot). None for
-/// the normal quality with "=", for a 0 (no filter) and for anything malformed.
-fn filter_spec(v: &Value) -> Option<(String, String)> {
+/// A filter's quality and comparator as the wire has them (`[quality, comparator]`, as `fq` gives per slot), for the
+/// filter whose item is `item`. None for a 0 (no filter), for anything malformed, and for the normal quality with "="
+/// when the filter has an item. A filter with no item is its quality alone, so the normal quality with "=" is kept
+/// for it.
+fn filter_spec(v: &Value, item: &str) -> Option<(String, String)> {
     let a = v.as_array()?;
     let quality = a.first()?.as_str()?.to_string();
     let comparator = a.get(1)?.as_str()?.to_string();
-    (quality != "normal" || comparator != "=").then_some((quality, comparator))
+    (item.is_empty() || quality != "normal" || comparator != "=").then_some((quality, comparator))
 }
 
 /// A turret's priority targets (`tgt`): the entity names it shoots first, in order, and whether it shoots only at
@@ -905,6 +917,8 @@ pub enum ServerMsg {
     Surface(SurfaceMsg),
     Sky(Sky),
     Planet(DayCycle),
+    /// `quals`: the qualities, lowest level first (hidden ones left out).
+    Qualities(Vec<QualityInfo>),
     States(States),
     /// `u.sp`: crafting machines' current crafting speed (modules and beacons included), as
     /// `(unit, speed)`.
@@ -1146,6 +1160,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                 })
             }
             "planet" => ServerMsg::Planet(DayCycle::parse(&v)),
+            "quals" => ServerMsg::Qualities(qualities(&v)),
             "st" => ServerMsg::States(States::parse(&v)),
             "u.sp" => {
                 let list = v.get("l").and_then(Value::as_array).context("u.sp: no `l`")?;
@@ -1567,18 +1582,33 @@ fn section(v: &Value) -> Option<Section> {
     })
 }
 
-/// One filter of a section (`[item, quality, min, max (-1 none), import from, minimum delivery, slot]`); None when a
-/// part is missing or the slot is not a slot number.
+/// One filter of a section (`[item, quality ("" any), min, max (-1 none), import from, minimum delivery, slot,
+/// comparator (only when it isn't "=")]`); None when a part is missing or the slot is not a slot number.
 fn request(v: &Value) -> Option<Request> {
     let a = v.as_array()?;
-    let quality = a.get(1)?.as_str().filter(|q| !q.is_empty()).unwrap_or("normal");
     Some(Request {
         slot: u32::try_from(a.get(6)?.as_u64()?).ok()?,
         item: a.first()?.as_str()?.to_owned(),
-        quality: quality.to_owned(),
+        quality: a.get(1)?.as_str()?.to_owned(),
+        comparator: a.get(7).and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or("=").to_owned(),
         min: u32::try_from(a.get(2)?.as_u64()?).ok()?,
         max: u32::try_from(a.get(3)?.as_i64()?).ok(),
     })
+}
+
+/// `quals`: each row `[name, level, unlocked (0/1), colour]` as a [`QualityInfo`]; a malformed row is left out.
+fn qualities(v: &Value) -> Vec<QualityInfo> {
+    array(v, "l")
+        .iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            Some(QualityInfo {
+                name: a.first()?.as_str()?.to_owned(),
+                level: u32::try_from(a.get(1)?.as_u64()?).ok()?,
+                unlocked: a.get(2).and_then(Value::as_u64).is_some_and(|u| u != 0),
+            })
+        })
+        .collect()
 }
 
 /// `eq`: an equipment grid. `l` is the pieces, each `[name, x, y, w, h, quality, energy, max energy, shield, max
@@ -1655,9 +1685,10 @@ fn turret_targets(v: &Value) -> Option<TurretTargets> {
 fn inserter_settings(v: &Value) -> Option<InserterSettings> {
     let n = v.get("n").and_then(Value::as_u64).unwrap_or(0) as usize;
     let listed = list(v, "f").unwrap_or(&[]);
-    let filters = (0..n).map(|i| listed.get(i).and_then(Value::as_str).unwrap_or_default().to_string()).collect();
+    let filters: Vec<String> =
+        (0..n).map(|i| listed.get(i).and_then(Value::as_str).unwrap_or_default().to_string()).collect();
     let listed_quality = list(v, "fq").unwrap_or(&[]);
-    let filter_quality = (0..n).map(|i| listed_quality.get(i).and_then(filter_spec)).collect();
+    let filter_quality = (0..n).map(|i| listed_quality.get(i).and_then(|q| filter_spec(q, &filters[i]))).collect();
     let hand = v.get("h").and_then(Value::as_array).and_then(|h| match h.as_slice() {
         [item, count] => Some((item.as_str()?.to_string(), u32::try_from(count.as_u64()?).ok()?)),
         _ => None,
@@ -1677,11 +1708,12 @@ fn inserter_settings(v: &Value) -> Option<InserterSettings> {
 /// `spl`: a splitter's settings. A missing or unknown side is none; the filter is `""` when missing.
 fn splitter_settings(v: &Value) -> Option<SplitterSettings> {
     let side = |k: &str| v.get(k).and_then(Value::as_str).map_or(Side::None, Side::of);
+    let filter = v.get("f").and_then(Value::as_str).unwrap_or_default().to_string();
     Some(SplitterSettings {
         input: side("i"),
         output: side("o"),
-        filter: v.get("f").and_then(Value::as_str).unwrap_or_default().to_string(),
-        filter_quality: v.get("fq").and_then(filter_spec),
+        filter_quality: v.get("fq").and_then(|q| filter_spec(q, &filter)),
+        filter,
     })
 }
 
@@ -2365,6 +2397,57 @@ mod tests {
     }
 
     #[test]
+    fn an_item_less_filter_keeps_normal_with_equal_and_an_item_does_not() {
+        let line = r#"{"t":"gui","u":4,"kind":"inserter","ins":{"n":3,"f":["plate","",""],
+            "fq":[["normal","="],["normal","="],["rare",">"]]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(
+            gui.inserter.unwrap().filter_quality,
+            [None, Some(("normal".to_string(), "=".to_string())), Some(("rare".to_string(), ">".to_string()))],
+            "an item's normal with = is none; an item-less filter is its quality alone"
+        );
+        let line = r#"{"t":"gui","u":6,"kind":"splitter","spl":{"i":"left","f":"","fq":["normal","="]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.splitter.unwrap().filter_quality, Some(("normal".to_string(), "=".to_string())));
+        let line = r#"{"t":"gui","u":6,"kind":"splitter","spl":{"i":"left","f":"plate","fq":["normal","="]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.splitter.unwrap().filter_quality, None, "with an item, normal with = is none");
+    }
+
+    #[test]
+    fn a_request_keeps_any_quality_as_empty_and_reads_its_comparator() {
+        let line = r#"{"t":"gui","u":8,"kind":"car","lc":{"tu":1,"on":0,"sec":[{"i":1,"g":"","on":1,"m":1,"man":1,
+            "f":[["plate","",0,-1,"",-1,1],["plate","rare",0,-1,"",-1,2,"≥"],["plate","normal",5,9,"",-1,3]]}],"gr":[]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        let requests = &gui.logistics.unwrap().sections[0].requests;
+        let got: Vec<(&str, &str, &str)> =
+            requests.iter().map(|r| (r.quality.as_str(), r.comparator.as_str(), r.item.as_str())).collect();
+        assert_eq!(
+            got,
+            [("", "=", "plate"), ("rare", "≥", "plate"), ("normal", "=", "plate")],
+            "any quality is \"\"; the comparator is \"=\" when the row has none"
+        );
+    }
+
+    #[test]
+    fn quals_reads_each_quality_with_its_level_and_unlocked_flag_in_order() {
+        let line = r#"{"t":"quals","l":[["normal",0,1,"ffffff"],["uncommon",1,0,"1eff00"],["bad"]]}"#;
+        let ServerMsg::Qualities(list) = parse_line(line).unwrap().msg else { panic!("not qualities") };
+        assert_eq!(
+            list,
+            [
+                QualityInfo { name: "normal".into(), level: 0, unlocked: true },
+                QualityInfo { name: "uncommon".into(), level: 1, unlocked: false },
+            ],
+            "a row without a level is left out"
+        );
+        let ServerMsg::Qualities(none) = parse_line(r#"{"t":"quals","l":[]}"#).unwrap().msg else {
+            panic!("not qualities")
+        };
+        assert!(none.is_empty());
+    }
+
+    #[test]
     fn a_vehicle_s_logistics_are_read_and_a_chest_s_lc_is_not() {
         // A car's lc: its sections (empty `f` as `{}`, slot numbers kept), its groups, trash unrequested.
         let line = r#"{"t":"gui","u":8,"kind":"car","lc":{"tu":1,"on":0,"sec":[{"i":1,"g":"Ammo","on":1,"m":2.0,"man":1,"f":[["iron-plate","",50,200,"",-1,3],["wood","normal",5,-1,"",-1,1]]},{"i":2,"g":"","on":0,"m":1,"man":1,"f":{}}],"gr":[["Ammo",1],["Bus",0]]}}"#;
@@ -2385,11 +2468,19 @@ mod tests {
                             Request {
                                 slot: 3,
                                 item: "iron-plate".into(),
-                                quality: "normal".into(),
+                                quality: String::new(),
+                                comparator: "=".into(),
                                 min: 50,
                                 max: Some(200)
                             },
-                            Request { slot: 1, item: "wood".into(), quality: "normal".into(), min: 5, max: None },
+                            Request {
+                                slot: 1,
+                                item: "wood".into(),
+                                quality: "normal".into(),
+                                comparator: "=".into(),
+                                min: 5,
+                                max: None
+                            },
                         ],
                     },
                     Section {

@@ -324,9 +324,8 @@ impl Ui {
         }
     }
 
-    /// A filter's icon at `icon_at` (the 32 pixel box's top left, window pixels, at interface scale `s`). `spec` is the
-    /// filter's quality and comparator: None, or any quality (`""`), shows the icon alone; "=" shows the quality's
-    /// mark; another comparator shows its sign at the bottom left and the mark [`MARK_SHIFT`] further right.
+    /// A filter's icon at `icon_at` (the 32 pixel box's top left, window pixels, at interface scale `s`), with what
+    /// its quality and comparator draw (see [`filter_mark`]). `layers` is empty for a filter with no item.
     #[allow(clippy::too_many_arguments)]
     pub fn filter_icon(
         &mut self,
@@ -340,14 +339,38 @@ impl Ui {
         spec: Option<(&str, &str)>,
     ) {
         self.icon(out, layers, icon_at, s, alpha);
-        let Some((quality, comparator)) = spec.filter(|(quality, _)| !quality.is_empty()) else { return };
-        if comparator == "=" {
-            self.quality_mark(out, gui, Some(quality), icon_at, s, 0.0, alpha);
-            return;
+        match filter_mark(spec) {
+            FilterMark::Nothing => {}
+            FilterMark::Any => self.any_quality_mark(out, gui, icon_at, s, 0.0, alpha),
+            FilterMark::Quality { quality, sign: None } => {
+                self.quality_mark(out, gui, Some(quality), icon_at, s, 0.0, alpha);
+            }
+            FilterMark::Quality { quality, sign: Some(sign) } => {
+                let at =
+                    TextAt { x: icon_at[0] + s, y: icon_at[1] + (ICON - 2.0) * s, align: Align::Left, middle: false };
+                count_font_text(self, renderer, gui, out, at, s, sign, WHITE);
+                self.quality_mark(out, gui, Some(quality), icon_at, s, MARK_SHIFT, alpha);
+            }
         }
-        let at = TextAt { x: icon_at[0] + s, y: icon_at[1] + (ICON - 2.0) * s, align: Align::Left, middle: false };
-        count_font_text(self, renderer, gui, out, at, s, comparator, WHITE);
-        self.quality_mark(out, gui, Some(quality), icon_at, s, MARK_SHIFT, alpha);
+    }
+
+    /// The any-quality sprite over an icon whose 32 pixel box has its top left at `icon_at`, moved right by `shift`
+    /// pixels at scale 1: drawn in the square a quality's mark takes, whatever the sprite's own scale. Nothing when the
+    /// game has no such sprite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn any_quality_mark(
+        &mut self,
+        out: &mut Vec<UiQuad>,
+        gui: &GuiDb,
+        icon_at: [f64; 2],
+        s: f64,
+        shift: f64,
+        alpha: f32,
+    ) {
+        let Some(layer) = gui.any_quality.first() else { return };
+        let [x, y, _, _] = mark_rect(icon_at, s, shift);
+        let fitted = crate::inventory::fit(layer, MARK_SIDE * s);
+        self.icon(out, std::slice::from_ref(&fitted), [x, y], 1.0, alpha);
     }
 
     /// The quality mark of `quality` over an icon whose 32 pixel box has its top left at `icon_at`, moved right by
@@ -610,6 +633,27 @@ pub fn mark_quality<'a>(gui: &'a GuiDb, quality: Option<&str>) -> Option<&'a Qua
     gui.qualities.get(quality?).filter(|q| q.draws_mark)
 }
 
+/// What a filter's or request's quality and comparator draw over its icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterMark<'a> {
+    /// No quality at all (no filter): the icon alone.
+    Nothing,
+    /// Any quality (`""`): the any-quality sprite.
+    Any,
+    /// A quality's mark (none when its prototype draws none, as normal's), and the comparator's sign when it is not "=".
+    Quality { quality: &'a str, sign: Option<&'a str> },
+}
+
+/// The mark for a filter's or request's spec (its quality and comparator): None is no quality, `""` any quality, and
+/// a comparator other than "=" is its sign.
+pub fn filter_mark<'a>(spec: Option<(&'a str, &'a str)>) -> FilterMark<'a> {
+    match spec {
+        None => FilterMark::Nothing,
+        Some(("", _)) => FilterMark::Any,
+        Some((quality, comparator)) => FilterMark::Quality { quality, sign: (comparator != "=").then_some(comparator) },
+    }
+}
+
 /// The eight neighbours, in steps of the outline's width: where a text's dark outline is drawn.
 const OUTLINE: [(f32, f32); 8] =
     [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)];
@@ -814,6 +858,32 @@ mod tests {
         assert!((w - 10.67).abs() < 0.01 && (h - 10.67).abs() < 0.01, "a side of 32/3");
         let [x2, _, _, _] = mark_rect([100.0, 50.0], 2.0, MARK_SHIFT);
         assert!((x2 - (100.0 + 2.0 * (1.25 + 10.0))).abs() < 0.01, "scaled, and moved 10 further right");
+    }
+
+    #[test]
+    fn a_filter_with_no_quality_has_no_mark_and_any_quality_has_the_any_sprite() {
+        assert_eq!(filter_mark(None), FilterMark::Nothing, "no filter: the icon alone");
+        assert_eq!(filter_mark(Some(("", ""))), FilterMark::Any, "any quality: the any-quality sprite");
+        assert_eq!(filter_mark(Some(("", "="))), FilterMark::Any, "any quality ignores the comparator");
+    }
+
+    #[test]
+    fn a_quality_is_marked_with_its_sign_only_when_the_comparator_is_not_equal() {
+        assert_eq!(
+            filter_mark(Some(("rare", "="))),
+            FilterMark::Quality { quality: "rare", sign: None },
+            "= shows the quality's mark alone"
+        );
+        assert_eq!(
+            filter_mark(Some(("normal", "="))),
+            FilterMark::Quality { quality: "normal", sign: None },
+            "normal with = is drawn by its prototype, which gives it no mark"
+        );
+        assert_eq!(
+            filter_mark(Some(("normal", ">"))),
+            FilterMark::Quality { quality: "normal", sign: Some(">") },
+            "another comparator shows its sign too"
+        );
     }
 
     #[test]

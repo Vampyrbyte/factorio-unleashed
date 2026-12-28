@@ -261,6 +261,11 @@ pub struct GuiDb {
     pub resource_icons: HashMap<String, Vec<Layer>>,
     /// The empty fuel slot's picture: `burner-usage` `fuel`'s `empty_slot_sprite`.
     pub empty_fuel: Option<Layer>,
+    /// The any-quality sprite (`any_quality` in the utility sprites), for a filter or request of any quality. Empty
+    /// when the game has none.
+    pub any_quality: Vec<Layer>,
+    /// The drop-down's arrow: the `icon` of the `dropdown` style, when it can be read.
+    pub dropdown_arrow: Option<Layer>,
     /// Each `reactor`'s and heat-driven `boiler`'s temperature range, by entity name.
     pub heat: HashMap<String, HeatRange>,
     /// The `checkbox` style, when it can be read.
@@ -1191,6 +1196,8 @@ impl GuiDb {
             .and_then(|b| b.get("fuel"))
             .and_then(|f| f.get("empty_slot_sprite"))
             .and_then(sprite_layer);
+        db.any_quality = db.sprites.get("any_quality").cloned().into_iter().collect();
+        db.dropdown_arrow = named("dropdown").and_then(|m| m.get("icon").and_then(sprite_layer));
         let bar_names = all
             .iter()
             .filter(|(_, v)| v.get("type").and_then(Value::as_str) == Some("progressbar_style"))
@@ -1922,6 +1929,25 @@ mod tests {
         assert_eq!((trash.rect.w, trash.rect.h, trash.scale), (64, 64, 1.0), "a square size, scale 1 when absent");
         assert_eq!(db.sprites["tinted"].tint, [1.0, 0.0, 0.0, 1.0]);
         assert!(GuiDb::from_dump(&Value::Null).sprites.is_empty());
+    }
+
+    #[test]
+    fn the_any_quality_sprite_and_the_dropdown_arrow_are_read_when_they_are_there() {
+        let dump = json!({
+            "utility-sprites": {"default": {
+                "any_quality": {"type": "sprite", "filename": "a.png", "size": 64}
+            }},
+            "gui-style": {"default": {
+                "dropdown": {"type": "dropdown_style", "icon": {"filename": "d.png", "size": 16}}
+            }}
+        });
+        let db = GuiDb::from_dump(&dump);
+        assert_eq!(db.any_quality.len(), 1, "the utility sprite, as one layer");
+        assert_eq!((db.any_quality[0].rect.w, db.any_quality[0].rect.file.as_ref()), (64, "a.png"));
+        let arrow = db.dropdown_arrow.as_ref().expect("the dropdown's icon");
+        assert_eq!((arrow.rect.w, arrow.rect.h), (16, 16));
+        let bare = GuiDb::from_dump(&json!({"utility-sprites": {"default": {}}}));
+        assert!(bare.any_quality.is_empty() && bare.dropdown_arrow.is_none(), "neither when the game has none");
     }
 
     #[test]

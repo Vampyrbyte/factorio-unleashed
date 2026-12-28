@@ -371,7 +371,7 @@ pub fn press(unit: u64, hit: Hit, left: bool, logistics: &Logistics) -> Option<C
         }),
         Hit::Request { section, slot } if !left && manual(section) => {
             request_in(&logistics.sections, section, slot)?;
-            Some(Command::SetRequest { unit, section, slot, item: None, min: 0, max: None })
+            Some(Command::SetRequest { unit, section, slot, item: None, min: 0, max: None, quality: None })
         }
         _ => None,
     }
@@ -711,8 +711,8 @@ fn draw_request(
     let (max, min) = request_numbers(request);
     let icon_at = [rect[0] + SLOT_INSET * scale, rect[1] + SLOT_INSET * scale];
     let (alpha, colour) = if on { (1.0, WHITE) } else { (0.5, [0.5; 4]) };
-    ui.icon(out, layers, icon_at, scale, alpha);
-    ui.quality_mark(out, gui, Some(request.quality.as_str()), icon_at, scale, 0.0, alpha);
+    let spec = Some((request.quality.as_str(), request.comparator.as_str()));
+    ui.filter_icon(renderer, out, gui, layers, icon_at, scale, alpha, spec);
     let Some(font) = gui.fonts.get("count-font") else { return };
     let outline = if font.border { scale as f32 } else { 0.0 };
     let size = font.size * scale as f32;
@@ -740,7 +740,7 @@ mod tests {
 
     /// A request in slot `slot` of an item, between `min` and `max`.
     fn request(slot: u32, item: &str, min: u32, max: Option<u32>) -> Request {
-        Request { slot, item: item.into(), quality: "normal".into(), min, max }
+        Request { slot, item: item.into(), quality: "normal".into(), comparator: "=".into(), min, max }
     }
 
     /// A section with the given index and requests, active, manual and in no group.
@@ -987,7 +987,7 @@ mod tests {
         let s = state(vec![section(1, vec![request(3, "wood", 5, Some(20))])]);
         assert_eq!(
             press(7, Hit::Request { section: 1, slot: 3 }, false, &s),
-            Some(Command::SetRequest { unit: 7, section: 1, slot: 3, item: None, min: 0, max: None })
+            Some(Command::SetRequest { unit: 7, section: 1, slot: 3, item: None, min: 0, max: None, quality: None })
         );
         assert_eq!(press(7, Hit::Request { section: 1, slot: 3 }, true, &s), None, "a left press waits for LO2");
         assert_eq!(press(7, Hit::Request { section: 1, slot: 4 }, false, &s), None, "an empty slot clears nothing");
@@ -1084,7 +1084,8 @@ mod tests {
             Some("window: section 1 on")
         );
         assert_eq!(
-            line(Command::SetRequest { unit: 1, section: 1, slot: 4, item: None, min: 0, max: None }).as_deref(),
+            line(Command::SetRequest { unit: 1, section: 1, slot: 4, item: None, min: 0, max: None, quality: None })
+                .as_deref(),
             Some("window: request 1/4 cleared")
         );
         assert_eq!(
@@ -1108,6 +1109,7 @@ mod tests {
             item: Some("iron-plate".into()),
             min,
             max,
+            quality: None,
         };
         assert_eq!(line(set(50, Some(200))).as_deref(), Some("window: request 2/3 iron-plate 50-200"));
         assert_eq!(

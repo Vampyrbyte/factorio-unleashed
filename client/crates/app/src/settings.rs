@@ -301,18 +301,22 @@ impl Settings {
         (!item.is_empty()).then_some(item)
     }
 
+    /// The quality and comparator of filter slot `n` (from 1), whether or not it has an item: a filter with no item is
+    /// its quality alone. None for a slot with no filter, and for a normal filter with an item.
+    pub fn filter_spec(&self, n: u32) -> Option<(String, String)> {
+        let index = (n as usize).checked_sub(1)?;
+        match self {
+            Settings::Inserter { now, .. } => now.filter_quality.get(index).cloned().flatten(),
+            Settings::Splitter { now, .. } => (index == 0).then(|| now.filter_quality.clone()).flatten(),
+            Settings::Turret { .. } | Settings::Tank { .. } | Settings::Pump { .. } => None,
+        }
+    }
+
     /// The item of filter slot `n` with the filter's quality, for its box. A filter with no quality, or with any
     /// quality, is normal.
     pub fn filter_item(&self, n: u32) -> Option<ItemId> {
         let item = self.filter(n)?;
-        let spec = match self {
-            Settings::Inserter { now, .. } => {
-                now.filter_quality.get((n as usize).checked_sub(1)?).and_then(Option::as_ref)
-            }
-            Settings::Splitter { now, .. } => now.filter_quality.as_ref(),
-            _ => None,
-        };
-        Some(filter_id(item, spec))
+        Some(filter_id(item, self.filter_spec(n).as_ref()))
     }
 
     /// The size the slider has at `x` (right panel pixels), whether or not the pointer is on it, from 1 to the largest
@@ -497,7 +501,9 @@ pub fn set_filter(settings: &Settings, unit: u64, n: u32, filter: Filter) -> Opt
             Some(Command::SetInserter { unit, filters: Some(list), blacklist: None, use_filters: None, size: None })
         }
         Settings::Splitter { now, .. } => {
-            let output = (!filter.item.is_empty() && now.output == Side::None).then_some(Side::Left);
+            // A filter with no item but a quality counts as a filter too.
+            let filtered = !filter.item.is_empty() || filter.spec.as_ref().is_some_and(|(q, _)| !q.is_empty());
+            let output = (filtered && now.output == Side::None).then_some(Side::Left);
             Some(Command::SetSplitter { unit, input: None, output, filter: Some(filter) })
         }
         Settings::Pump { .. } => Some(Command::SetPump { unit, fluid: filter.item }),
@@ -1046,7 +1052,9 @@ impl<'a> Painter<'a, '_> {
             if let Some(look) = look {
                 self.look(look, at, hovered);
             }
-            if let Some(layers) = gui.icons.get(item).filter(|_| !item.is_empty()) {
+            // A filter with no item is drawn as its quality mark alone; an empty slot is drawn as nothing.
+            let layers = gui.icons.get(item).filter(|_| !item.is_empty()).map_or(&[][..], Vec::as_slice);
+            if !layers.is_empty() || spec.is_some() {
                 let alpha = if enabled { 1.0 } else { 0.5 };
                 let icon_at = [at[0] + SLOT_INSET * self.s, at[1] + SLOT_INSET * self.s];
                 self.ui.filter_icon(self.renderer, self.out, gui, layers, icon_at, self.s, alpha, spec);
@@ -2038,5 +2046,61 @@ mod tests {
             })
         );
         assert_eq!(hand_filter(&ItemId::normal("gear")).to_string(), "[gear,normal,=]", "a normal item is 'normal'");
+    }
+
+    #[test]
+    fn an_item_less_filter_keeps_its_quality_and_is_sent_back_as_it_is_when_another_slot_changes() {
+        let mut now = inserter(3, true, false, 0, 1);
+        now.filters[0] = "gear".into();
+        now.filter_quality[0] = Some(("rare".into(), "=".into()));
+        now.filter_quality[1] = Some(("normal".into(), "=".into()));
+        now.filter_quality[2] = Some(("uncommon".into(), ">".into()));
+        let s = inserter_rows(now, widths());
+        assert_eq!(s.filter_spec(1), Some(("rare".into(), "=".into())));
+        assert_eq!(s.filter_spec(2), Some(("normal".into(), "=".into())), "a slot with no item keeps normal and =");
+        assert_eq!(s.filter_spec(3), Some(("uncommon".into(), ">".into())));
+        assert_eq!(s.filter_spec(4), None, "no such slot");
+        assert_eq!(s.filter(2), None, "and no item");
+        let kept = vec![
+            Filter { item: "gear".into(), spec: Some(("rare".into(), "=".into())) },
+            Filter::bare(""),
+            Filter { item: String::new(), spec: Some(("uncommon".into(), ">".into())) },
+        ];
+        let cleared =
+            Command::SetInserter { unit: 3, filters: Some(kept), blacklist: None, use_filters: None, size: None };
+        assert_eq!(set_filter(&s, 3, 2, Filter::bare("")), Some(cleared), "the other slots keep their quality");
+        let carried = vec![
+            Filter::bare("plate"),
+            Filter { item: String::new(), spec: Some(("normal".into(), "=".into())) },
+            Filter { item: String::new(), spec: Some(("uncommon".into(), ">".into())) },
+        ];
+        let set =
+            Command::SetInserter { unit: 3, filters: Some(carried), blacklist: None, use_filters: None, size: None };
+        assert_eq!(
+            set_filter(&s, 3, 1, Filter::bare("plate")),
+            Some(set),
+            "an item-less normal filter is carried along"
+        );
+    }
+
+    #[test]
+    fn a_splitter_filter_with_only_a_quality_is_a_filter_and_sets_its_output_to_left() {
+        let now = SplitterSettings {
+            input: Side::None,
+            output: Side::None,
+            filter: String::new(),
+            filter_quality: Some(("rare".into(), "=".into())),
+        };
+        let s = Settings::Splitter { input: 196.0, output: 236.0, now, widths: widths() };
+        assert_eq!(s.filter_spec(1), Some(("rare".into(), "=".into())));
+        assert_eq!(s.filter_spec(2), None, "a splitter has one filter");
+        assert_eq!(s.filter(1), None, "and no item");
+        let quality = Filter { item: String::new(), spec: Some(("rare".into(), ">".into())) };
+        let set =
+            Command::SetSplitter { unit: 2, input: None, output: Some(Side::Left), filter: Some(quality.clone()) };
+        assert_eq!(set_filter(&s, 2, 1, quality), Some(set));
+        let any = Filter { item: String::new(), spec: Some((String::new(), String::new())) };
+        let none = Command::SetSplitter { unit: 2, input: None, output: None, filter: Some(any.clone()) };
+        assert_eq!(set_filter(&s, 2, 1, any), Some(none), "any quality with no item is a clear, not a filter");
     }
 }

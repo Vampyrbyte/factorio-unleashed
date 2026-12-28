@@ -12,7 +12,8 @@ use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
     CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, FloorItem,
-    Grid, GroundItem, GuiState, Guns, ItemId, NamedProtos, PickedUp, QueueEntry, Recipe, ServerMsg, Sky, States,
+    Grid, GroundItem, GuiState, Guns, ItemId, NamedProtos, PickedUp, QualityInfo, QueueEntry, Recipe, ServerMsg, Sky,
+    States,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -270,6 +271,8 @@ pub struct World {
     pub sky: Option<Sky>,
     /// The surface's day/night cycle (defaults until a `planet` arrives).
     pub day: DayCycle,
+    /// The game's qualities, lowest level first (`quals`; empty until the bridge sends them).
+    pub qualities: Vec<QualityInfo>,
     /// Entity states by unit number (`st`: 1 working, 0 not, other values for some types).
     pub states: HashMap<u64, i64>,
     /// Lit lamps showing a colour (0-1 RGB, as sent), by unit number.
@@ -382,6 +385,7 @@ impl Default for World {
             mv_round: Vec::new(),
             sky: None,
             day: DayCycle::default(),
+            qualities: Vec::new(),
             states: HashMap::new(),
             lamp_colours: HashMap::new(),
             always_on: HashSet::new(),
@@ -592,6 +596,7 @@ impl World {
             }
             ServerMsg::Sky(sky) => self.sky = Some(*sky),
             ServerMsg::Planet(day) => self.day = day.clone(),
+            ServerMsg::Qualities(list) => self.qualities = list.clone(),
             ServerMsg::States(st) => self.states(st),
             ServerMsg::Speeds(l) => self.speeds.extend(l.iter().copied()),
             ServerMsg::ItemProtos(p) => insert_names(&mut self.item_protos, p),
@@ -2002,5 +2007,17 @@ mod tests {
         assert_eq!((w.craft_queue[1].index, w.craft_queue[1].prerequisite), (4, true));
         apply_line(&mut w, r#"{"t":"cq","l":{}}"#);
         assert_eq!((w.craft_progress, w.craft_queue.is_empty()), (0, true));
+    }
+
+    #[test]
+    fn quals_are_kept_in_the_bridge_s_order_and_replaced_when_sent_again() {
+        let mut w = World::default();
+        assert!(w.qualities.is_empty(), "none until the bridge sends them");
+        apply_line(&mut w, r#"{"t":"quals","l":[["normal",0,1,"ffffff"],["rare",3,0,"ff8000"]]}"#);
+        let names: Vec<(&str, u32, bool)> =
+            w.qualities.iter().map(|q| (q.name.as_str(), q.level, q.unlocked)).collect();
+        assert_eq!(names, [("normal", 0, true), ("rare", 3, false)]);
+        apply_line(&mut w, r#"{"t":"quals","l":[["normal",0,1,"ffffff"]]}"#);
+        assert_eq!(w.qualities.len(), 1, "a later list replaces the earlier one");
     }
 }
