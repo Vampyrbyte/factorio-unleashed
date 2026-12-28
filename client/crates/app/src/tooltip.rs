@@ -101,6 +101,12 @@ pub struct Tip {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Subject {
     Item(String),
+    /// A vehicle's logistic request for an item: what its trunk holds (`held`) against what it needs (`needed`).
+    Request {
+        item: String,
+        held: u32,
+        needed: u32,
+    },
     Recipe(String),
     Group(String),
     /// A line of text in a dark box, as a crafting group's tab has (the chest's limit button).
@@ -128,6 +134,20 @@ pub fn item_tip(name: &str, words: &Words, stack_sizes: &HashMap<String, u32>) -
     if let Some(n) = stack_sizes.get(name) {
         parts.push(Part::Pair { label: words.ui("description", "stack-size").to_string(), value: n.to_string() });
     }
+    Tip { parts }
+}
+
+/// The box of a vehicle's logistic request: the item's name with "description" / "logistic-request" in brackets, the
+/// satisfaction line ("held/needed", the words' `__1__` and `__2__`), then the item's own lines.
+pub fn request_tip(name: &str, held: u32, needed: u32, words: &Words, stack_sizes: &HashMap<String, u32>) -> Tip {
+    let item = item_tip(name, words, stack_sizes);
+    let title = format!("{} [{}]", words.item(name), words.ui("description", "logistic-request"));
+    let satisfaction = words
+        .ui("", "logistic-request-tooltip-satisfaction")
+        .replace("__1__", &held.to_string())
+        .replace("__2__", &needed.to_string());
+    let mut parts = vec![Part::Title(title), Part::Text(satisfaction)];
+    parts.extend(item.parts.into_iter().skip(1));
     Tip { parts }
 }
 
@@ -627,6 +647,7 @@ fn tips_for(
 ) -> Vec<Tip> {
     match subject {
         Subject::Item(name) => vec![item_tip(name, words, &gui.stack_sizes)],
+        Subject::Request { item, held, needed } => vec![request_tip(item, *held, *needed, words, &gui.stack_sizes)],
         Subject::Group(group) => vec![group_tip(group, words)],
         Subject::Text(text) => vec![Tip { parts: vec![Part::Name(text.clone())] }],
         Subject::Title(text) => vec![Tip { parts: vec![Part::Title(text.clone())] }],
@@ -888,6 +909,27 @@ mod tests {
             );
         }
         words
+    }
+
+    /// A request's box: its title is the item's name with the bracketed word, its second line the satisfaction with the
+    /// two numbers filled in, then the item's own description.
+    #[test]
+    fn a_request_s_box_has_its_satisfaction_before_the_item_s_own_lines() {
+        let mut words = words(&[("iron-plate", "Iron plate")]);
+        words
+            .ui
+            .insert(("".into(), "logistic-request-tooltip-satisfaction".into()), "Satisfaction: __1__/__2__".into());
+        words.ui.insert(("description".into(), "logistic-request".into()), "logistic request".into());
+        words.items.get_mut("iron-plate").unwrap().description = "A plate.".into();
+        let tip = request_tip("iron-plate", 60, 50, &words, &HashMap::new());
+        assert_eq!(
+            tip.parts,
+            vec![
+                Part::Title("Iron plate [logistic request]".into()),
+                Part::Text("Satisfaction: 60/50".into()),
+                Part::Text("A plate.".into()),
+            ]
+        );
     }
 
     /// A machine cell with `class`, its want (an item of `name`, when given) and its fluid's amount (a fluid's cell).

@@ -78,6 +78,13 @@ def radius(case):
     return int(case.get("expect", {}).get("r", setup.get("clear", DEFAULT_RADIUS)))
 
 
+def vehicle_slot(slot):
+    """A vehicle's request slot as [SLOT, ITEM, MIN, MAX or None]: the state's object (max left out when none) or a list."""
+    if isinstance(slot, dict):
+        return [slot.get("slot"), slot.get("item"), slot.get("min"), slot.get("max")]
+    return list(slot)
+
+
 def state_request(case, x, y, r):
     """The `state` request for a case: its position and radius, and the floor spots its expect names (`floors`,
     the [dx, dy] of each, left out when there are none)."""
@@ -90,7 +97,7 @@ def state_request(case, x, y, r):
     if "chest" in expect and ("chest_slots" in expect or "chest_bar" in expect):
         request["chest"] = list(expect["chest"])
     # A machine is asked for by its spot too, `machine` = [dx, dy], when the expect names its slots, recipe or settings.
-    machine_keys = ("machine_slots", "machine_recipe", "machine_settings", "machine_grid")
+    machine_keys = ("machine_slots", "machine_recipe", "machine_settings", "machine_grid", "machine_requests")
     if "machine" in expect and any(k in expect for k in machine_keys):
         request["machine"] = list(expect["machine"])
     return request
@@ -278,6 +285,28 @@ def judge(case, before, after, log_text):
                     reasons.append(f"machine {role} {number}: {got}, expected empty")
                 elif want is not None and got != list(want):
                     reasons.append(f"machine {role} {number}: {got}, expected {list(want)}")
+    # A vehicle's logistics (`machine_requests`): the switches named (`on`, `trash_unrequested`), and `requests`, one
+    # entry per section in order. Each entry checks the fields it names (`group` "" for none, `active`, `multiplier`,
+    # `slots`); the slots are [SLOT, ITEM, MIN, MAX or null] each, as the state gives them.
+    if "machine_requests" in expect:
+        want_all = expect["machine_requests"]
+        got_all = after.get("machine_requests") or {}
+        for field in ("on", "trash_unrequested"):
+            if field in want_all and got_all.get(field) != want_all[field]:
+                reasons.append(f"machine_requests {field}: {got_all.get(field)!r}, expected {want_all[field]!r}")
+        if "requests" in want_all:
+            got_list = got_all.get("requests") or []
+            want_list = want_all["requests"]
+            if len(got_list) != len(want_list):
+                reasons.append(f"machine_requests: {len(got_list)} sections, expected {len(want_list)}")
+            for number, (got, want) in enumerate(zip(got_list, want_list), 1):
+                for field, value in want.items():
+                    if field == "slots":
+                        got_slots = [vehicle_slot(s) for s in got.get("slots") or []]
+                        if got_slots != [list(s) for s in value]:
+                            reasons.append(f"machine_requests section {number} slots: {got_slots!r}, expected {value!r}")
+                    elif got.get(field) != value:
+                        reasons.append(f"machine_requests section {number} {field}: {got.get(field)!r}, expected {value!r}")
     if "machine_recipe" in expect and after.get("machine_recipe") != expect["machine_recipe"]:
         reasons.append(f"machine_recipe: {after.get('machine_recipe')!r}, expected {expect['machine_recipe']!r}")
     # A vehicle's equipment (`machine_grid`): each piece as [NAME, X, Y], by row and then column. An empty grid is none.
@@ -580,6 +609,21 @@ def self_test():
     assert state_request(floors, -200.0, -280.0, 12) == {"t": "state", "x": -200.0, "y": -280.0, "r": 12,
                                                          "floors": [[4, -4], [0, -3]]}
     assert state_request({"expect": {}}, -200.0, -280.0, 12) == {"t": "state", "x": -200.0, "y": -280.0, "r": 12}
+    # A vehicle's logistics are judged field by field: its switches, and each section's group, switch, multiplier and
+    # slots (a slot's max is None when the state leaves it out). A trash slot is a machine slot named "vtrash".
+    veh = {"expect": {"machine": [0, 0], "machine_requests": {"on": True, "requests": [
+        {"group": "Ammo", "multiplier": 2, "slots": [[1, "iron-plate", 50, 100], [3, "pipe", 0, None]]}]}}}
+    assert state_request(veh, 1.0, 2.0, 5)["machine"] == [0, 0], "a vehicle's requests ask for its spot"
+    got_veh = {"on": True, "trash_unrequested": False, "requests": [{"group": "Ammo", "active": True, "multiplier": 2.0,
+        "slots": [{"slot": 1, "item": "iron-plate", "min": 50, "max": 100}, {"slot": 3, "item": "pipe", "min": 0}]}]}
+    assert judge(veh, reply(), dict(reply(), machine_requests=got_veh), started) == []
+    assert judge(veh, reply(), dict(reply(), machine_requests=dict(got_veh, on=False)), started) != []
+    assert judge(veh, reply(), dict(reply(), machine_requests=dict(got_veh, requests=[])), started) != []
+    max_off = dict(got_veh, requests=[dict(got_veh["requests"][0], slots=[
+        {"slot": 1, "item": "iron-plate", "min": 50, "max": 99}, {"slot": 3, "item": "pipe", "min": 0}])])
+    assert judge(veh, reply(), dict(reply(), machine_requests=max_off), started) != [], "a maximum is compared"
+    vtrash = {"expect": {"machine_slots": {"vtrash": {"1": ["pipe", 8]}}}}
+    assert judge(vtrash, reply(), dict(reply(), machine_slots={"vtrash": {"1": ["pipe", 8]}}), started) == []
     # A machine is asked for by its spot when the expect names its slots or recipe, and not otherwise.
     machine_case = {"expect": {"machine": [-3, -3], "machine_recipe": ""}}
     assert state_request(machine_case, 1.0, 2.0, 5)["machine"] == [-3, -3]

@@ -2508,7 +2508,14 @@ impl App {
                 chest::Hit::Logistics(part) => {
                     let state = self.chest_screen()?.logistics.as_ref()?;
                     let panel = layout.logistics.as_ref()?;
-                    let (subject, [x, y, w, h]) = logistics::tip(panel, part, state, game.words()?)?;
+                    // The trunk's items, which a request's satisfaction counts.
+                    let parts = Parts::of(self.chest_screen()?);
+                    let screen = &game.world.screen_slots;
+                    let trunk: Vec<_> = (1..=screen.len() as u32)
+                        .filter(|i| matches!(parts.place(*i), Some((Role::Trunk, _))))
+                        .filter_map(|i| screen.get(i as usize - 1).cloned())
+                        .collect();
+                    let (subject, [x, y, w, h]) = logistics::tip(panel, part, state, &trunk, game.words()?)?;
                     Some(tooltip::Target { subject, anchor: layout.layout.third_at(x, y, w, h), shift: 0.0 })
                 }
                 chest::Hit::Equipment => Some(tooltip::Target {
@@ -2519,6 +2526,10 @@ impl App {
                 chest::Hit::Slot { role: Role::Chest, slot } => {
                     let subject = match game.world.screen_slots.get(slot as usize - 1)? {
                         Some((name, _)) => tooltip::Subject::Item(name.clone()),
+                        // An empty vehicle trash slot says what it is for.
+                        None if layout.trash_joined.contains(&slot) => {
+                            tooltip::Subject::Text(game.words()?.ui("gui", "logistic-trash-slots").to_string())
+                        }
                         // An empty machine cell: what it is for, or nothing (a chest's cells, a fuel cell).
                         None => tooltip::cell_subject(&self.machine_cell(slot)?, game.words()?)?,
                     };
@@ -3982,6 +3993,7 @@ fn tip_name(subject: Option<&tooltip::Subject>) -> String {
         Some(tooltip::Subject::Item(name)) => format!("item {name}"),
         Some(tooltip::Subject::Recipe(name)) => format!("recipe {name}"),
         Some(tooltip::Subject::Group(name)) => format!("group {name}"),
+        Some(tooltip::Subject::Request { item, .. }) => format!("request {item}"),
         Some(tooltip::Subject::Text(text)) => format!("text {text}"),
         Some(tooltip::Subject::Title(text)) => format!("title {text}"),
         None => "none".to_string(),

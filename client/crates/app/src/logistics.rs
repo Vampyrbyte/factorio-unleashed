@@ -364,7 +364,13 @@ pub fn release(unit: u64, from: Hit, to: Option<u32>, logistics: &Logistics) -> 
 
 /// What hovering over a part of the panel shows: the subject of its box and the part's rectangle in the panel's
 /// coordinates. None when the part has no box. A request shows its item's box; a checkbox or a bin shows a line of text.
-pub fn tip(geometry: &Geometry, hit: Hit, state: &Logistics, words: &Words) -> Option<(tooltip::Subject, [f64; 4])> {
+pub fn tip(
+    geometry: &Geometry,
+    hit: Hit,
+    state: &Logistics,
+    trunk: &[Slot],
+    words: &Words,
+) -> Option<(tooltip::Subject, [f64; 4])> {
     match hit {
         Hit::Logistics => Some((
             tooltip::Subject::Text(words.ui("gui-character", "personal-logistics-description").to_string()),
@@ -381,8 +387,14 @@ pub fn tip(geometry: &Geometry, hit: Hit, state: &Logistics, words: &Words) -> O
         }
         Hit::Request { section, slot } => {
             let band = geometry.band(section)?;
-            let item = request_in(&state.sections, section, slot)?.item.clone();
-            Some((tooltip::Subject::Item(item), Geometry::slot(band, slot)))
+            let request = request_in(&state.sections, section, slot)?;
+            let multiplier = state.sections.iter().find(|s| s.index == section)?.multiplier;
+            let subject = tooltip::Subject::Request {
+                item: request.item.clone(),
+                held: in_trunk(trunk, &request.item),
+                needed: (f64::from(request.min) * multiplier).ceil() as u32,
+            };
+            Some((subject, Geometry::slot(band, slot)))
         }
         _ => None,
     }

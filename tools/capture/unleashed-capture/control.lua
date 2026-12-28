@@ -1936,6 +1936,114 @@ local function insert_items(e, list, missing)
   end
 end
 
+-- A vehicle's logistic point and trash inventory, by its type: the car's and the spidertron's requester points
+-- (defines.logistic_member_index) and their trash slots (defines.inventory). Another type has none.
+local VEHICLE_LOGISTICS = {
+  car = { member = "car_requester", trash = "car_trash" },
+  ["spider-vehicle"] = { member = "spidertron_requester", trash = "spider_trash" },
+}
+
+-- A vehicle's logistic point, or nil when it has none.
+local function vehicle_point(e)
+  local kind = VEHICLE_LOGISTICS[e.type]
+  if not kind then return nil end
+  local ok, lp = pcall(function()
+    return e.get_logistic_point(defines.logistic_member_index[kind.member])
+  end)
+  if ok then return lp end
+  return nil
+end
+
+-- Deletes the force's logistic groups that a setup's `place` requests name, before any of its sections is made: a
+-- named group outlives a case, so it must not keep the sections of an earlier one.
+local function delete_request_groups(list)
+  local names = {}
+  for _, p in ipairs(list or {}) do
+    for _, r in ipairs(type(p.requests) == "table" and p.requests or {}) do
+      if type(r.group) == "string" then names[r.group] = true end
+    end
+  end
+  for name in pairs(names) do
+    pcall(function() game.forces.player.delete_logistic_group(name) end)
+  end
+end
+
+-- Puts a `place` entry's requests into a vehicle's logistics: the force's vehicle logistics are on, the vehicle's
+-- present sections are removed, then each request {group?, active?, multiplier?, slots: [[SLOT, ITEM, MIN, MAX|null]]}
+-- is a section. A slot the game refuses is added to `missing` as "request NAME".
+local function set_requests(e, list, missing)
+  local lp = vehicle_point(e)
+  if not lp then
+    missing[#missing + 1] = "logistics " .. tostring(e.name)
+    return
+  end
+  pcall(function() e.force.vehicle_logistics = true end)
+  for i = lp.sections_count, 1, -1 do
+    pcall(function() lp.remove_section(i) end)
+  end
+  for _, r in ipairs(list) do
+    local ok, section = pcall(function()
+      if type(r.group) == "string" then return lp.add_section(r.group) end
+      return lp.add_section()
+    end)
+    if not ok or not section then
+      missing[#missing + 1] = "section " .. tostring(r.group or "")
+    else
+      if r.active ~= nil then pcall(function() section.active = r.active == true end) end
+      if tonumber(r.multiplier) then pcall(function() section.multiplier = tonumber(r.multiplier) end) end
+      for _, slot in ipairs(type(r.slots) == "table" and r.slots or {}) do
+        local number, name = tonumber(slot[1]), tostring(slot[2])
+        local filter = {
+          value = { type = "item", name = name, quality = "normal", comparator = "=" },
+          min = tonumber(slot[3]) or 0,
+          max = tonumber(slot[4]),
+        }
+        if not pcall(function() section.set_slot(number, filter) end) then
+          missing[#missing + 1] = "request " .. name
+        end
+      end
+    end
+  end
+end
+
+-- Puts a `place` entry's trash, [[NAME, COUNT], ...], into a vehicle's trash slots. One the trash refuses is added to
+-- `missing` as "trash NAME".
+local function vehicle_trash(e, list, missing)
+  local kind = VEHICLE_LOGISTICS[e.type]
+  if not kind then return end
+  local ok, inv = pcall(function() return e.get_inventory(defines.inventory[kind.trash]) end)
+  for _, entry in ipairs(list) do
+    local name, count = tostring(entry[1]), math.floor(tonumber(entry[2]) or 0)
+    local okk, got = pcall(function() return ok and inv and inv.insert { name = name, count = count } end)
+    if not okk or (got or 0) < count then
+      missing[#missing + 1] = "trash " .. name
+    end
+  end
+end
+
+-- A vehicle's logistics as the state reports them: its switch, its trash-unrequested switch and its sections, each
+-- {group, active, multiplier, slots: [{slot, item, min, max}]} (max left out when there is none). Nil without a point.
+local function vehicle_requests(e)
+  local lp = vehicle_point(e)
+  if not lp then return nil end
+  local okf, on = pcall(function() return e.force.vehicle_logistics end)
+  local okt, tu = pcall(function() return lp.trash_not_requested end)
+  local out = { on = okf and on == true, trash_unrequested = okt and tu == true, requests = {} }
+  for i = 1, lp.sections_count do
+    local section = lp.get_section(i)
+    local slots = {}
+    for number, f in pairs(section.filters) do
+      local slot = { slot = number, item = f.value and f.value.name or "", min = f.min or 0, max = f.max }
+      slots[#slots + 1] = slot
+    end
+    table.sort(slots, function(a, b) return a.slot < b.slot end)
+    out.requests[#out.requests + 1] = {
+      group = section.group or "", active = section.active, multiplier = section.multiplier, slots = slots,
+    }
+  end
+  return out
+end
+
 -- Builds one entity entry of a setup's `place` list relative to the tile (cx, cy). An entry that doesn't
 -- build is added to `missing`. A ghost entry builds a ghost of the entity instead.
 -- Puts a `place` entry's equipment into a vehicle's grid, each piece at its cell. A piece the grid refuses is added to
@@ -1988,6 +2096,13 @@ local function place_entity(surface, cx, cy, p, missing)
     if type(p.grid) == "table" and p.ghost ~= true then
       grid_items(e, p.grid, missing)
     end
+    -- A vehicle's logistics: its requests (sections) and its trash, as the entry says (a ghost has neither).
+    if type(p.requests) == "table" and p.ghost ~= true then
+      set_requests(e, p.requests, missing)
+    end
+    if type(p.trash) == "table" and p.ghost ~= true then
+      vehicle_trash(e, p.trash, missing)
+    end
     -- Its health, a fraction of its full health, once it's built (a ghost has none).
     if tonumber(p.health) and p.ghost ~= true then
       local ok = pcall(function() e.health = tonumber(p.health) * e.max_health end)
@@ -2023,6 +2138,7 @@ end
 -- item on the ground (one with "stack", see place_item_on_ground).
 local function place_entities(surface, cx, cy, list, missing)
   local fluids = {}
+  delete_request_groups(list)
   for _, p in ipairs(list or {}) do
     if p.tile ~= nil then
       place_floor(surface, cx, cy, p, missing)
@@ -2461,7 +2577,7 @@ local function machine_state(surface, x, y)
     area = { { x, y }, { x + 1, y + 1 } },
     type = {
       "assembling-machine", "furnace", "lab", "mining-drill", "boiler", "reactor", "ammo-turret", "electric-turret",
-      "fluid-turret", "car", "inserter", "splitter", "lane-splitter", "pump", "storage-tank", "pipe", "pipe-to-ground",
+      "fluid-turret", "car", "spider-vehicle", "inserter", "splitter", "lane-splitter", "pump", "storage-tank", "pipe", "pipe-to-ground",
     },
   }
   local e = found[1]
@@ -2499,7 +2615,8 @@ local function machine_state(surface, x, y)
     ["ammo-turret"] = { turret_ammo = { "turret_ammo" } },
     ["electric-turret"] = {},
     ["fluid-turret"] = {},
-    car = { car_ammo = { "car_ammo" }, trunk = { "car_trunk" } },
+    car = { car_ammo = { "car_ammo" }, trunk = { "car_trunk" }, vtrash = { "car_trash" } },
+    ["spider-vehicle"] = { car_ammo = { "spider_ammo" }, trunk = { "spider_trunk" }, vtrash = { "spider_trash" } },
     inserter = {},
     splitter = {},
     ["lane-splitter"] = {},
@@ -2519,6 +2636,7 @@ local function machine_state(surface, x, y)
     turret_ammo = places(names.turret_ammo),
     car_ammo = places(names.car_ammo),
     trunk = places(names.trunk),
+    vtrash = places(names.vtrash),
   }
   local okr, recipe = pcall(function() return e.get_recipe() end)
   local settings
@@ -2543,7 +2661,7 @@ local function machine_state(surface, x, y)
     local okl, on = pcall(function() return e.enable_logistics_while_moving end)
     settings.logistics = okl and on == true
   end
-  return slots, (okr and recipe) and recipe.name or "", settings, grid
+  return slots, (okr and recipe) and recipe.name or "", settings, grid, vehicle_requests(e)
 end
 
 local function state(msg)
@@ -2631,15 +2749,15 @@ local function state(msg)
       cy + math.floor(tonumber(msg.chest[2]) or 0))
   end
   -- The machine at [dx, dy] of the request, when it is asked for: its places and its recipe.
-  local machine_slots, machine_recipe, machine_settings, machine_grid
+  local machine_slots, machine_recipe, machine_settings, machine_grid, machine_requests
   if type(msg.machine) == "table" then
-    machine_slots, machine_recipe, machine_settings, machine_grid = machine_state(player.surface,
+    machine_slots, machine_recipe, machine_settings, machine_grid, machine_requests = machine_state(player.surface,
       cx + math.floor(tonumber(msg.machine[1]) or 0), cy + math.floor(tonumber(msg.machine[2]) or 0))
   end
   return {
     t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
     machine_slots = machine_slots, machine_recipe = machine_recipe, machine_settings = machine_settings,
-    machine_grid = machine_grid,
+    machine_grid = machine_grid, machine_requests = machine_requests,
     character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages, trash = trash, slots = slots,
     filters = filters, queue = queue_state(character), chest_slots = chest_slots, chest_bar = chest_bar,
     -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.
