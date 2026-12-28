@@ -296,6 +296,15 @@ impl Geometry {
         self.band(index).map(|band| Self::slot(band, slot))
     }
 
+    /// The pencil of section `index` (its group's change), in the panel's coordinates: after the name, which is
+    /// `name_width` interface pixels long. Only a manual section that is shown has one.
+    pub fn group_pencil(&self, index: u32, name_width: f64) -> Option<[f64; 4]> {
+        let band = self.band(index).filter(|b| b.manual)?;
+        let head = [CHECK_X, band.top, WIDTH - CHECK_X * 2.0, SECTION_HEAD];
+        let rect = Self::pencil(band, NAME_X + name_width + PENCIL_GAP);
+        (self.shown(head) && self.shown(rect)).then_some(rect)
+    }
+
     /// Whether a point (panel interface pixels) is over the list, where the wheel scrolls it.
     pub fn over_list(&self, point: (f64, f64)) -> bool {
         inside(self.list_box(), point)
@@ -446,7 +455,16 @@ pub fn log_line(command: &Command, logistics: &Logistics) -> Option<String> {
         Command::SetRequest { section, slot, item: None, .. } => {
             Some(format!("window: request {section}/{slot} cleared"))
         }
+        Command::SetRequest { section, slot, item: Some(item), min, max, .. } => {
+            let max = max.map_or("inf".to_string(), |m| m.to_string());
+            Some(format!("window: request {section}/{slot} {item} {min}-{max}"))
+        }
         Command::SwapRequests { section, a, b, .. } => Some(format!("window: request {section}/{a} swapped with {b}")),
+        Command::SetSection { section, group: Some(name), multiplier, .. } => Some(match multiplier {
+            Some(m) => format!("window: section {section} group {name} x{}", multiplier_text(*m)),
+            None => format!("window: section {section} group {name}"),
+        }),
+        Command::DeleteGroup { group, .. } => Some(format!("window: group {group} deleted")),
         _ => None,
     }
 }
@@ -556,12 +574,22 @@ pub fn draw(
             if band.manual {
                 let name_w = bold.map_or(0.0, |f| f64::from(ui.text_width(f, f.size * scale as f32, &name)) / scale);
                 let pencil = Geometry::pencil(band, NAME_X + name_w + PENCIL_GAP);
-                // A small button with the look of any button (its style names none of its own).
-                if let Some(style) = gui.buttons.get("button") {
-                    ui.look(out, &style.normal, place(pencil), scale);
-                }
-                if let Some(picture) = gui.sprites.get("rename_icon") {
-                    inventory::centred(ui, out, &inventory::fit(picture, PENCIL_PICTURE), place(pencil), scale, 1.0);
+                // A small button with the look of any button (its style names none of its own). Cut at the list's edge,
+                // it is not drawn (see `Geometry::shown`).
+                if geometry.shown(pencil) {
+                    if let Some(style) = gui.buttons.get("button") {
+                        ui.look(out, &style.normal, place(pencil), scale);
+                    }
+                    if let Some(picture) = gui.sprites.get("rename_icon") {
+                        inventory::centred(
+                            ui,
+                            out,
+                            &inventory::fit(picture, PENCIL_PICTURE),
+                            place(pencil),
+                            scale,
+                            1.0,
+                        );
+                    }
                 }
                 let bin = Geometry::bin(band);
                 let style = gui.buttons.get("tool_button_red").filter(|_| geometry.shown(bin));
@@ -1027,6 +1055,58 @@ mod tests {
             line(Command::SwapRequests { unit: 1, section: 1, a: 2, b: 5 }).as_deref(),
             Some("window: request 1/2 swapped with 5")
         );
-        assert_eq!(line(Command::DeleteGroup { unit: 1, group: "x".into() }), None);
+        assert_eq!(
+            line(Command::DeleteGroup { unit: 1, group: "x".into() }).as_deref(),
+            Some("window: group x deleted")
+        );
+    }
+
+    #[test]
+    fn the_log_lines_of_a_request_a_group_and_a_deleted_group_are_as_the_brief_writes_them() {
+        let s = state(vec![section(1, vec![])]);
+        let line = |c: Command| log_line(&c, &s);
+        let set = |min: u32, max: Option<u32>| Command::SetRequest {
+            unit: 1,
+            section: 2,
+            slot: 3,
+            item: Some("iron-plate".into()),
+            min,
+            max,
+        };
+        assert_eq!(line(set(50, Some(200))).as_deref(), Some("window: request 2/3 iron-plate 50-200"));
+        assert_eq!(
+            line(set(1500, None)).as_deref(),
+            Some("window: request 2/3 iron-plate 1500-inf"),
+            "no maximum: inf"
+        );
+        let group = |multiplier: Option<f64>| Command::SetSection {
+            unit: 1,
+            section: 4,
+            remove: false,
+            group: Some("Ammo".into()),
+            active: None,
+            multiplier,
+        };
+        assert_eq!(line(group(Some(1.5))).as_deref(), Some("window: section 4 group Ammo x1.5"));
+        assert_eq!(line(group(Some(2.0))).as_deref(), Some("window: section 4 group Ammo x2"));
+        assert_eq!(line(group(None)).as_deref(), Some("window: section 4 group Ammo"));
+    }
+
+    #[test]
+    fn a_pencil_is_after_the_name_and_only_for_a_manual_section_shown_in_the_list() {
+        let mut manual = section(1, vec![]);
+        manual.group = "Ammo".into();
+        let g = Geometry::new(&[manual.clone(), Section { manual: false, ..section(2, vec![]) }], 10, 500.0, 0.0, 0.0);
+        // The first section's top is 72; its pencil is 3 after the name (x 46 plus the name's width), middle at 92.
+        assert_eq!(g.group_pencil(1, 60.0), Some([46.0 + 60.0 + 3.0, 72.0 + 20.0 - 8.0, 16.0, 16.0]));
+        assert_eq!(g.group_pencil(2, 60.0), None, "a section that isn't manual has no pencil");
+        assert_eq!(g.group_pencil(9, 60.0), None, "no such section");
+        // A section below a tall one (31 rows, 1280 high) is out of the 200 high list, and has no pencil there.
+        let tall = section(1, vec![request(300, "a", 1, None)]);
+        let mut below = section(2, vec![]);
+        below.group = "Ammo".into();
+        let g = Geometry::new(&[tall, below], 10, 100.0, 350.0, 0.0);
+        assert!(72.0 + g.list < g.bands[1].top, "the list ends above the second header");
+        assert_eq!(g.group_pencil(2, 60.0), None, "its header is not in the list");
     }
 }

@@ -1,0 +1,962 @@
+//! "Set request": the picker of a vehicle's logistic slot, with a taller bottom. Its picker (the same tabs, cells and
+//! wheel) lists the items; the bottom holds a minimum and a maximum number, a double slider between them and a green
+//! button that confirms. The state, the rules and the geometry are pure and tested with the game's measures; the
+//! picker draws its own part (`picker::Window`), and the bottom is drawn here with the styles the gui has.
+//! Measures are interface pixels from the window's top left unless said.
+
+use std::time::{Duration, Instant};
+
+use unleashed_assets::gui::GuiDb;
+use unleashed_protocol::{Command, Request};
+use unleashed_render::{Renderer, UiQuad};
+
+use crate::chooser;
+use crate::crafting::{self, Panel, Shape};
+use crate::inventory::{self, Modifiers};
+use crate::picker::{self, Items, Source};
+use crate::quickbar::Button;
+use crate::text_field::{Allowed, Count, TextField};
+use crate::ui::Ui;
+
+/// The extra height under the picker's grid, for the bottom part (the window is `H0 + 64` high).
+pub const EXTRA: f64 = 64.0;
+/// The bottom frame: x 12, width 424, height 52, below the picker's height `H0`.
+const FRAME_X: f64 = 12.0;
+const FRAME_W: f64 = 424.0;
+const FRAME_H: f64 = 52.0;
+/// The middle of the bottom row, below `H0`.
+const ROW_MIDDLE: f64 = 26.0;
+/// The number fields: 80 by 28, the minimum at x 24, the maximum at x 308, their top 12 below `H0`.
+const FIELD_W: f64 = 80.0;
+const FIELD_H: f64 = 28.0;
+const FIELD_TOP: f64 = 12.0;
+const MIN_X: f64 = 24.0;
+const MAX_X: f64 = 308.0;
+/// The green button: x 396, 28 square, its top 12 below `H0`.
+const GREEN_X: f64 = 396.0;
+const GREEN: f64 = 28.0;
+/// The slider's track runs from x 112 to 300; the low handle's left edge is at `112 + step * p`, the high one's at
+/// `132 + step * p`. Each handle is 20 wide (and 24 high, the knob's height here).
+const TRACK_LEFT: f64 = 112.0;
+const TRACK_RIGHT: f64 = 300.0;
+const TRACK_H: f64 = 12.0;
+const LOW_LEFT: f64 = 112.0;
+const HIGH_LEFT: f64 = 132.0;
+const HANDLE_W: f64 = 20.0;
+const HANDLE_H: f64 = 24.0;
+/// The positions run 0 to 11 (`SLIDER_STEPS` steps of `TRACK_SPAN / SLIDER_STEPS` each).
+const SLIDER_STEPS: f64 = 11.0;
+const TRACK_SPAN: f64 = 148.0;
+/// The most stacks a number is drawn at (position 10); position 11 is "none" for a maximum.
+const CAP: u32 = 10;
+const NONE: u32 = 11;
+/// The twelve marks above the track: the first at x 122, then 15.3 apart.
+const MARKS: u32 = 12;
+const MARK_FIRST: f64 = 122.0;
+const MARK_GAP: f64 = 15.3;
+/// A second click on the item within this time confirms.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// The most digits a number field takes.
+const MAX_DIGITS: usize = 9;
+/// The text of "no maximum".
+const NONE_TEXT: &str = "inf.";
+
+/// The slider's step, in interface pixels.
+pub fn step() -> f64 {
+    TRACK_SPAN / SLIDER_STEPS
+}
+
+/// The left edge of a handle at position `p`: the low handle's from x 112, the high handle's from x 132.
+pub fn handle_left(low: bool, p: u32) -> f64 {
+    let base = if low { LOW_LEFT } else { HIGH_LEFT };
+    base + step() * f64::from(p)
+}
+
+/// The middle of a handle at position `p`, in interface pixels (a handle is 20 wide).
+pub fn handle_centre(low: bool, p: u32) -> f64 {
+    handle_left(low, p) + HANDLE_W / 2.0
+}
+
+/// The position a number is drawn at: `min(10, floor(n / stack))`.
+pub fn position_of(n: u32, stack: u32) -> u32 {
+    (n / stack.max(1)).min(CAP)
+}
+
+/// The position of a maximum: 11 for none, else its number's position.
+pub fn max_position(max: Option<u32>, stack: u32) -> u32 {
+    max.map_or(NONE, |n| position_of(n, stack))
+}
+
+/// The minimum at position `p`: `p` stacks, up to ten.
+pub fn min_of(p: u32, stack: u32) -> u32 {
+    p.min(CAP) * stack
+}
+
+/// The maximum at position `p`: `p` stacks, and none at 11.
+pub fn max_of(p: u32, stack: u32) -> Option<u32> {
+    (p < NONE).then(|| p * stack)
+}
+
+/// The position a dragged handle is at, when the mouse is at `mouse` and the handle was pressed `grab` into it: the
+/// handle's left edge is `mouse - grab`, and its position is `floor((edge - left edge at 0) / step + 1e-6)`, kept
+/// between 0 and 11.
+pub fn dragged(mouse: f64, grab: f64, low: bool) -> u32 {
+    let base = if low { LOW_LEFT } else { HIGH_LEFT };
+    let p = ((mouse - grab - base) / step() + 1e-6).floor();
+    p.clamp(0.0, f64::from(NONE)) as u32
+}
+
+/// A number field's text as a number: digits, and an empty field counts as 0.
+pub fn number(text: &str) -> u32 {
+    text.parse().unwrap_or(0)
+}
+
+/// A maximum field's text as a maximum: "inf." is none, else its number.
+pub fn max_value(text: &str) -> Option<u32> {
+    if text == NONE_TEXT { None } else { Some(number(text)) }
+}
+
+/// The slot of the section (other than `slot`) that already asks for `item`, if one does.
+pub fn conflict_slot(requests: &[Request], item: &str, slot: u32) -> Option<u32> {
+    requests.iter().find(|r| r.item == item && r.slot != slot).map(|r| r.slot)
+}
+
+/// Whether the click on `name` is the second one of a double click: the last choice was the same name less than 0.4 s
+/// before.
+pub fn is_double(last: Option<(&str, Instant)>, name: &str, now: Instant) -> bool {
+    last.is_some_and(|(n, at)| n == name && now.saturating_duration_since(at) < DOUBLE_CLICK)
+}
+
+/// The text of a maximum that is `max`: its number, or "inf." for none.
+fn max_text(max: Option<u32>) -> String {
+    max.map_or(NONE_TEXT.to_string(), |n| n.to_string())
+}
+
+/// Which number field: the minimum or the maximum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Min,
+    Max,
+}
+
+/// A handle being dragged: the low (minimum) one or the high one, and where in it the press was (from its left edge).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Drag {
+    pub low: bool,
+    pub grab: f64,
+}
+
+/// What the mouse is over in the dialog.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    /// The picker's own parts: its close button, a tab or a cell, or its frame.
+    Picker(chooser::Hit),
+    /// The minimum or maximum field.
+    Field(Field),
+    /// A handle of the slider (low or high).
+    Handle(bool),
+    /// The green button.
+    Green,
+    /// The bottom's frame, where nothing is.
+    Bottom,
+}
+
+/// What a press in the dialog does for the rest of the client.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// Nothing changes.
+    Nothing,
+    /// The dialog closes without a change (Escape, its close button, or a press outside).
+    Close,
+    /// The dialog closes with this command (the green button, Return in a field, E, or a double click).
+    Confirm(Command),
+    /// The item is the one another slot of the section has: a message, naming that slot. The dialog stays.
+    Conflict(u32),
+}
+
+/// What the dialog needs from the rest of the client for a press or a key: the picker's lists, the section's other
+/// requests (for the conflicts) and the stack sizes of the items.
+pub struct Context<'a> {
+    pub items: &'a Items,
+    pub requests: &'a [Request],
+    pub stack_of: &'a dyn Fn(&str) -> u32,
+}
+
+/// The state of an open "Set request" dialog: the vehicle (`unit`), the section and slot it edits, the chosen item (none
+/// while nothing is), the two number fields, the handles' positions, the picker's panel, the handle being dragged, the
+/// field the keyboard is in, and the last choice (for a double click).
+pub struct Open {
+    pub unit: u64,
+    pub section: u32,
+    pub slot: u32,
+    pub item: Option<String>,
+    /// The chosen item's stack size (1 while there is none).
+    pub stack: u32,
+    pub min: TextField,
+    pub max: TextField,
+    /// The handles' positions (0 to 11).
+    pub min_at: u32,
+    pub max_at: u32,
+    pub panel: Panel,
+    pub drag: Option<Drag>,
+    pub focus: Option<Field>,
+    last: Option<(String, Instant)>,
+}
+
+impl Open {
+    /// The dialog for slot `slot` of section `section` of `unit`. A used slot opens with its request. An empty one opens
+    /// with `hand` chosen when the hand holds an item (the minimum one stack, no maximum), else with nothing chosen (the
+    /// minimum 1, no maximum). The picker's tab is the chosen item's, scrolled to its row.
+    pub fn new(
+        unit: u64,
+        section: u32,
+        slot: u32,
+        current: Option<&Request>,
+        hand: Option<&str>,
+        items: &Items,
+        stack_of: &dyn Fn(&str) -> u32,
+    ) -> Self {
+        let (item, min, max) = match (current, hand) {
+            (Some(r), _) => (Some(r.item.clone()), r.min, r.max),
+            (None, Some(name)) => (Some(name.to_string()), stack_of(name), None),
+            (None, None) => (None, 1, None),
+        };
+        let stack = item.as_deref().map_or(1, |name| stack_of(name).max(1));
+        let panel = picker::Open::new(Source::Items, unit, slot, item.as_deref(), items).panel;
+        Self {
+            unit,
+            section,
+            slot,
+            item,
+            stack,
+            min: field(min.to_string()),
+            max: field(max_text(max)),
+            min_at: position_of(min, stack),
+            max_at: max_position(max, stack),
+            panel,
+            drag: None,
+            focus: None,
+            last: None,
+        }
+    }
+
+    /// Whether the dialog's item is chosen: without one, the fields, the slider and the green button do nothing.
+    pub fn chosen(&self) -> bool {
+        self.item.is_some()
+    }
+
+    /// Chooses `name`: its minimum is one stack, its maximum none.
+    fn choose(&mut self, name: &str, stack: u32) {
+        self.item = Some(name.to_string());
+        self.stack = stack.max(1);
+        set_text(&mut self.min, self.stack.to_string());
+        set_text(&mut self.max, NONE_TEXT.to_string());
+        self.min_at = position_of(self.stack, self.stack);
+        self.max_at = NONE;
+    }
+
+    /// The text of the minimum after a drag or a choice: the number of the position `p`.
+    fn min_text(&mut self, p: u32) {
+        set_text(&mut self.min, min_of(p, self.stack).to_string());
+    }
+
+    /// Puts the keyboard in `field` with its text selected (a click on it). Nothing without a chosen item.
+    pub fn click_field(&mut self, field: Field) {
+        if !self.chosen() {
+            return;
+        }
+        self.focus = Some(field);
+        self.field_mut(field).focus();
+    }
+
+    /// The field the keyboard is in, as the field itself.
+    fn field_mut(&mut self, field: Field) -> &mut TextField {
+        match field {
+            Field::Min => &mut self.min,
+            Field::Max => &mut self.max,
+        }
+    }
+
+    /// Typed text goes into the field the keyboard is in. True when there is one.
+    pub fn typed(&mut self, text: &str) -> bool {
+        let Some(field) = self.focus else { return false };
+        if self.field_mut(field).type_text(text) {
+            self.synced(field);
+        }
+        true
+    }
+
+    /// Backspace in the field the keyboard is in. True when there is one.
+    pub fn backspace(&mut self) -> bool {
+        let Some(field) = self.focus else { return false };
+        if self.field_mut(field).backspace() {
+            self.synced(field);
+        }
+        true
+    }
+
+    /// The handles follow a changed number. A minimum typed raises a smaller maximum with it at once; a maximum typed
+    /// leaves the minimum, which is lowered at the confirmation.
+    fn synced(&mut self, field: Field) {
+        match field {
+            Field::Min => {
+                let v = number(&self.min.text);
+                self.min_at = position_of(v, self.stack);
+                if max_value(&self.max.text).is_some_and(|m| v > m) {
+                    set_text(&mut self.max, v.to_string());
+                    self.max_at = position_of(v, self.stack);
+                }
+            }
+            Field::Max => self.max_at = max_position(max_value(&self.max.text), self.stack),
+        }
+    }
+
+    /// Presses a handle: a drag starts (nothing changes until it moves). Nothing without a chosen item.
+    pub fn press_handle(&mut self, low: bool, x: f64) {
+        if !self.chosen() {
+            return;
+        }
+        let at = if low { self.min_at } else { self.max_at };
+        self.drag = Some(Drag { low, grab: x - handle_left(low, at) });
+    }
+
+    /// The mouse moves to `x` while a handle is dragged: the handle goes to its position, and a handle pushed past the
+    /// other takes it along (the other gets the same position). The fields follow the positions.
+    pub fn drag_to(&mut self, x: f64) {
+        let Some(drag) = self.drag else { return };
+        let p = dragged(x, drag.grab, drag.low);
+        // A field changes only when its handle moves, so a typed number stays while the mouse moves within a place.
+        if drag.low {
+            if p != self.min_at {
+                self.min_at = p;
+                self.min_text(p);
+            }
+            if p > self.max_at {
+                self.max_at = p;
+                set_text(&mut self.max, max_text(max_of(p, self.stack)));
+            }
+        } else {
+            if p != self.max_at {
+                self.max_at = p;
+                set_text(&mut self.max, max_text(max_of(p, self.stack)));
+            }
+            if p < self.min_at {
+                self.min_at = p;
+                self.min_text(p);
+            }
+        }
+    }
+
+    /// The mouse lets go: a drag ends.
+    pub fn release(&mut self) {
+        self.drag = None;
+    }
+
+    /// The request the dialog confirms: the chosen item, the minimum (lowered to the maximum when it is above it) and the
+    /// maximum. None without a chosen item.
+    pub fn command(&self, unit: u64) -> Option<Command> {
+        let item = self.item.clone()?;
+        let max = max_value(&self.max.text);
+        let min = number(&self.min.text);
+        let min = max.map_or(min, |m| min.min(m));
+        Some(Command::SetRequest { unit, section: self.section, slot: self.slot, item: Some(item), min, max })
+    }
+
+    /// The green button, Return in a field, or E: the dialog confirms when an item is chosen, else nothing.
+    pub fn confirm(&self) -> Outcome {
+        self.command(self.unit).map_or(Outcome::Nothing, Outcome::Confirm)
+    }
+
+    /// Return: confirms while the keyboard is in a field, and does nothing otherwise.
+    pub fn enter(&self) -> Outcome {
+        if self.focus.is_some() { self.confirm() } else { Outcome::Nothing }
+    }
+
+    /// What is over the point (window pixels): the picker's parts, the fields, the handles, the green button or the
+    /// bottom's frame. None outside the window.
+    pub fn hit(&self, geo: &Geometry, point: (f64, f64), items: &Items) -> Option<Hit> {
+        let grid = geo.grid(items, &self.panel);
+        let hit = geo.picker_hit(point, &grid)?;
+        if hit != chooser::Hit::Window {
+            return Some(Hit::Picker(hit));
+        }
+        if inside(geo.min_box(), point) {
+            return Some(Hit::Field(Field::Min));
+        }
+        if inside(geo.max_box(), point) {
+            return Some(Hit::Field(Field::Max));
+        }
+        if inside(geo.green_box(), point) {
+            return Some(Hit::Green);
+        }
+        if self.chosen() {
+            let near = |low: bool| {
+                let at = if low { self.min_at } else { self.max_at };
+                let r = geo.handle(low, at);
+                inside(r, point).then(|| (point.0 - (r[0] + r[2] / 2.0)).abs())
+            };
+            match (near(true), near(false)) {
+                (Some(a), Some(b)) => return Some(Hit::Handle(a <= b)),
+                (Some(_), None) => return Some(Hit::Handle(true)),
+                (None, Some(_)) => return Some(Hit::Handle(false)),
+                (None, None) => {}
+            }
+        }
+        Some(Hit::Bottom)
+    }
+
+    /// A press with the left button (`left`) or the right one at `point`, at `now`. Outside the window it closes the
+    /// dialog. The picker's cells choose an item (a taken one gives the conflict); the fields, handles and the green
+    /// button do their parts. Only the left button does anything.
+    pub fn press(&mut self, geo: &Geometry, point: (f64, f64), left: bool, now: Instant, ctx: &Context) -> Outcome {
+        let Some(hit) = self.hit(geo, point, ctx.items) else { return Outcome::Close };
+        if !left {
+            return Outcome::Nothing;
+        }
+        match hit {
+            Hit::Picker(chooser::Hit::Close) => Outcome::Close,
+            Hit::Picker(chooser::Hit::Crafting(cell)) => {
+                match picker::click(Button::Left, Modifiers::None, cell, ctx.items, &self.panel, &[]) {
+                    chooser::Action::Nothing => Outcome::Nothing,
+                    chooser::Action::Open(group) => {
+                        self.panel.open(&group);
+                        Outcome::Nothing
+                    }
+                    chooser::Action::Choose(name) => self.choose_name(&name, now, ctx),
+                }
+            }
+            Hit::Field(field) => {
+                self.click_field(field);
+                Outcome::Nothing
+            }
+            Hit::Handle(low) => {
+                self.press_handle(low, geo.to_interface_x(point.0));
+                Outcome::Nothing
+            }
+            Hit::Green => self.confirm(),
+            Hit::Picker(_) | Hit::Bottom => Outcome::Nothing,
+        }
+    }
+
+    /// A click on an item's cell: a taken name is the conflict, a second click on the chosen item confirms, and any other
+    /// click chooses it.
+    fn choose_name(&mut self, name: &str, now: Instant, ctx: &Context) -> Outcome {
+        if let Some(slot) = conflict_slot(ctx.requests, name, self.slot) {
+            return Outcome::Conflict(slot);
+        }
+        if is_double(self.last.as_ref().map(|(n, at)| (n.as_str(), *at)), name, now)
+            && self.item.as_deref() == Some(name)
+        {
+            return self.confirm();
+        }
+        self.choose(name, (ctx.stack_of)(name));
+        self.last = Some((name.to_string(), now));
+        Outcome::Nothing
+    }
+
+    /// The wheel by `steps` (positive: down) over the picker's grid or frame, scrolls its list. Nothing elsewhere.
+    pub fn wheel(&mut self, geo: &Geometry, point: (f64, f64), steps: i32, items: &Items) {
+        if matches!(self.hit(geo, point, items), Some(Hit::Picker(chooser::Hit::Crafting(_) | chooser::Hit::Window))) {
+            let pages = items.pages();
+            if let Some(page) = self.panel.page(pages) {
+                let rows = geo.shape.rows;
+                self.panel.scroll_by(steps as isize, pages[page].rows.len(), rows);
+            }
+        }
+    }
+}
+
+/// A number field's state: digits only, at most nine, selected when made as the game's are (its text is replaced by
+/// the first key typed, after a click).
+fn field(text: String) -> TextField {
+    TextField::with_text(text, MAX_DIGITS, Count::Chars, Allowed::Digits)
+}
+
+/// Sets a field's text, unselected.
+fn set_text(field: &mut TextField, text: String) {
+    field.text = text;
+    field.selected = false;
+}
+
+/// Whether a point (window pixels) is inside a rectangle, its left and top edges included.
+fn inside(rect: [f64; 4], point: (f64, f64)) -> bool {
+    point.0 >= rect[0] && point.0 < rect[0] + rect[2] && point.1 >= rect[1] && point.1 < rect[1] + rect[3]
+}
+
+/// The dialog's place in the window: the picker's window (with the extra height) over the slot, at the scale it is
+/// drawn at, with the picker's shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Geometry {
+    /// The window's rectangle in window pixels.
+    pub rect: [f64; 4],
+    /// The scale the window is drawn at (interface pixels to window pixels).
+    pub scale: f64,
+    pub shape: Shape,
+}
+
+impl Geometry {
+    /// The dialog's window over `slot` (window pixels), as the picker's is (see `picker::window`) with its extra height.
+    pub fn new(slot: [f64; 4], size: (u32, u32), scale: f64, bar_height: f64, shape: Shape) -> Self {
+        let (rect, fit) = picker::window(slot, size, scale, bar_height, shape, EXTRA);
+        Self { rect, scale: fit, shape }
+    }
+
+    /// The picker's height `H0` (interface pixels): where the bottom part starts.
+    pub fn height(&self) -> f64 {
+        chooser::height(self.shape)
+    }
+
+    /// A window x (window pixels) as the interface x the slider's measures use (from the window's left edge).
+    pub fn to_interface_x(&self, x: f64) -> f64 {
+        (x - self.rect[0]) / self.scale
+    }
+
+    /// A rectangle given in interface pixels from the window's top left, in window pixels.
+    fn area(&self, [x, y, w, h]: [f64; 4]) -> [f64; 4] {
+        [self.rect[0] + x * self.scale, self.rect[1] + y * self.scale, w * self.scale, h * self.scale]
+    }
+
+    /// The bottom frame: `[12, H0, 424, 52]`.
+    pub fn bottom(&self) -> [f64; 4] {
+        self.area([FRAME_X, self.height(), FRAME_W, FRAME_H])
+    }
+
+    /// The middle of the bottom row, in interface pixels from the top (`H0 + 26`).
+    pub fn row_middle(&self) -> f64 {
+        self.height() + ROW_MIDDLE
+    }
+
+    /// The minimum field: `[24, H0 + 12, 80, 28]`.
+    pub fn min_box(&self) -> [f64; 4] {
+        self.area([MIN_X, self.height() + FIELD_TOP, FIELD_W, FIELD_H])
+    }
+
+    /// The maximum field: `[308, H0 + 12, 80, 28]`.
+    pub fn max_box(&self) -> [f64; 4] {
+        self.area([MAX_X, self.height() + FIELD_TOP, FIELD_W, FIELD_H])
+    }
+
+    /// The green button: `[396, H0 + 12, 28, 28]`.
+    pub fn green_box(&self) -> [f64; 4] {
+        self.area([GREEN_X, self.height() + FIELD_TOP, GREEN, GREEN])
+    }
+
+    /// The slider's track: x 112 to 300, 12 high, on the row's middle.
+    pub fn track(&self) -> [f64; 4] {
+        let mid = self.row_middle();
+        self.area([TRACK_LEFT, mid - TRACK_H / 2.0, TRACK_RIGHT - TRACK_LEFT, TRACK_H])
+    }
+
+    /// A handle at position `p`: 20 wide, 24 high, on the row's middle.
+    pub fn handle(&self, low: bool, p: u32) -> [f64; 4] {
+        let mid = self.row_middle();
+        self.area([handle_left(low, p), mid - HANDLE_H / 2.0, HANDLE_W, HANDLE_H])
+    }
+
+    /// The twelve marks' rectangles above the track: 4 wide, 16 high, the first at x 122 (its middle).
+    pub fn marks(&self) -> Vec<[f64; 4]> {
+        let top = self.row_middle() - 22.0;
+        (0..MARKS).map(|i| self.area([MARK_FIRST + MARK_GAP * f64::from(i) - 2.0, top, 4.0, 16.0])).collect()
+    }
+
+    /// The picker's grid for `items` and `panel`, in this window.
+    pub fn grid(&self, items: &Items, panel: &Panel) -> crafting::Grid {
+        chooser::grid(self.rect, self.scale, items.pages(), panel, self.shape)
+    }
+
+    /// The picker's own hit (its close button, grid or frame) at `point`, or None outside the window.
+    fn picker_hit(&self, point: (f64, f64), grid: &crafting::Grid) -> Option<chooser::Hit> {
+        chooser::hit(point, self.rect, self.scale, grid)
+    }
+}
+
+/// Draws the dialog's bottom part: its frame, the slider (its bars, marks and handles), the two number fields and the
+/// green button. Nothing is drawn without the styles (the gui lacks one).
+pub fn draw_bottom(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    geo: &Geometry,
+    open: &Open,
+    hit: Option<Hit>,
+    out: &mut Vec<UiQuad>,
+) {
+    let s = geo.scale;
+    let enabled = open.chosen();
+    if let Some(frame) = gui.frames.get("inside_shallow_frame") {
+        ui.look(out, &frame.look, geo.bottom(), s);
+    }
+    if let Some(slider) = gui.double_slider.as_ref() {
+        let track = geo.track();
+        let bar = |x: f64, w: f64| [x, track[1], w, track[3]];
+        let (empty, full) =
+            if enabled { (&slider.empty, &slider.full) } else { (&slider.empty_disabled, &slider.full_disabled) };
+        let cap = 8.0 * s;
+        let left = track[0];
+        let right = track[0] + track[2];
+        ui.look(out, &empty[0], bar(left, cap), s);
+        ui.look(out, &empty[1], bar(left + cap, track[2] - 2.0 * cap), s);
+        ui.look(out, &empty[2], bar(right - cap, cap), s);
+        // The bar between the two handles is the full one.
+        let from = geo.handle(true, open.min_at)[0] + HANDLE_W * s;
+        let to = geo.handle(false, open.max_at)[0];
+        if to > from {
+            ui.look(out, full, bar(from, to - from), s);
+        }
+        for mark in geo.marks() {
+            ui.look(out, &slider.notch, mark, s);
+        }
+        for low in [true, false] {
+            let knob = if low { &slider.low } else { &slider.high };
+            let at = if low { open.min_at } else { open.max_at };
+            let look = if !enabled {
+                &knob.disabled
+            } else if hit == Some(Hit::Handle(low)) || open.drag.is_some_and(|d| d.low == low) {
+                &knob.hovered
+            } else {
+                &knob.normal
+            };
+            ui.look(out, look, geo.handle(low, at), s);
+        }
+    }
+    if let Some(field_style) = gui.fields.get("short_number_textfield")
+        && let Some(font) = gui.fonts.get(&field_style.font)
+    {
+        for (field, rect, text) in
+            [(Field::Min, geo.min_box(), open.min.text.as_str()), (Field::Max, geo.max_box(), open.max.text.as_str())]
+        {
+            let look = if !enabled {
+                &field_style.disabled
+            } else if open.focus == Some(field) {
+                &field_style.active
+            } else {
+                &field_style.default
+            };
+            ui.look(out, look, rect, s);
+            let typing = enabled && open.focus == Some(field);
+            inventory::field_text(ui, renderer, font, out, rect, text, typing, s);
+        }
+    }
+    if let Some(style) = gui.buttons.get("green_button") {
+        let look = if !enabled {
+            &style.disabled
+        } else if hit == Some(Hit::Green) {
+            &style.hovered
+        } else {
+            &style.normal
+        };
+        ui.look(out, look, geo.green_box(), s);
+        if let Some(picture) = gui.sprites.get("check_mark") {
+            inventory::centred(
+                ui,
+                out,
+                &inventory::fit(picture, GREEN - 8.0),
+                geo.green_box(),
+                s,
+                if enabled { 1.0 } else { 0.5 },
+            );
+        }
+    }
+}
+
+/// The steps of one wheel notch over the picker's list (positive: down).
+pub fn notch(down: bool) -> i32 {
+    if down { 1 } else { -1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request in slot `slot` of `item`, between `min` and `max`.
+    fn request(slot: u32, item: &str, min: u32, max: Option<u32>) -> Request {
+        Request { slot, item: item.into(), quality: "normal".into(), min, max }
+    }
+
+    /// The stack sizes of the test: 100 for every item.
+    fn hundred(_: &str) -> u32 {
+        100
+    }
+
+    /// Items with no real places: the picker's lists are made from them as the interface's are.
+    fn items() -> Items {
+        let gui = unleashed_assets::gui::GuiDb::default();
+        let mut items = Items::default();
+        items.update(Source::Items, Some(&gui));
+        items
+    }
+
+    /// A geometry for the picker with `shape` over a slot at (946, 554), in a 1856 by 1016 window above a 96 bar.
+    fn geo(shape: Shape) -> Geometry {
+        Geometry::new([946.0, 554.0, 40.0, 40.0], (1856, 1016), 1.0, 96.0, shape)
+    }
+
+    /// A dialog for an empty slot with `item` in the hand (or none), over an empty section.
+    fn open(current: Option<&Request>, hand: Option<&str>) -> Open {
+        Open::new(7, 1, 3, current, hand, &items(), &hundred)
+    }
+
+    #[test]
+    fn the_window_is_the_picker_s_height_plus_64_and_the_bottom_frame_is_at_the_picker_s_bottom() {
+        let shape = Shape { tab_rows: 1, rows: 3 };
+        let g = geo(shape);
+        let h0 = chooser::height(shape);
+        assert_eq!(g.rect[3], h0 + 64.0, "H0 + 64");
+        assert_eq!(g.bottom(), [946.0 + 12.0, g.rect[1] + h0, 424.0, 52.0]);
+        assert_eq!(g.row_middle(), h0 + 26.0, "in interface pixels from the window's top");
+        assert_eq!(g.rect[2], 448.0, "as wide as the picker");
+    }
+
+    #[test]
+    fn the_fields_the_slider_and_the_green_button_are_where_they_are_measured() {
+        let g = geo(Shape { tab_rows: 1, rows: 3 });
+        let (x, y) = (g.rect[0], g.rect[1] + g.height());
+        assert_eq!(g.min_box(), [x + 24.0, y + 12.0, 80.0, 28.0]);
+        assert_eq!(g.max_box(), [x + 308.0, y + 12.0, 80.0, 28.0]);
+        assert_eq!(g.green_box(), [x + 396.0, y + 12.0, 28.0, 28.0]);
+        assert_eq!(g.track(), [x + 112.0, y + 26.0 - 6.0, 188.0, 12.0], "x 112 to 300, on the middle");
+        assert_eq!(g.handle(true, 0)[2], 20.0, "a handle is 20 wide");
+    }
+
+    #[test]
+    fn the_steps_put_the_handles_from_112_and_132_by_148_over_11() {
+        assert!((step() - 148.0 / 11.0).abs() < 1e-12);
+        assert_eq!(handle_left(true, 0), 112.0);
+        assert_eq!(handle_left(false, 0), 132.0);
+        assert!((handle_left(true, 11) - (112.0 + 148.0)).abs() < 1e-9, "the last place ends the track");
+        assert!((handle_left(false, 11) + 20.0 - 300.0).abs() < 1e-9, "the high handle ends at 300");
+    }
+
+    #[test]
+    fn the_marks_are_twelve_from_x_122_15_3_apart() {
+        let g = geo(Shape { tab_rows: 1, rows: 3 });
+        let marks = g.marks();
+        assert_eq!(marks.len(), 12);
+        // The first mark's middle is at x 122 (its left edge at 120), the last at 122 + 11 * 15.3.
+        assert!((marks[0][0] - g.rect[0] - 120.0).abs() < 1e-9);
+        assert!((marks[11][0] - g.rect[0] - (120.0 + 11.0 * 15.3)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_number_is_drawn_at_its_stacks_up_to_ten_and_none_is_11() {
+        assert_eq!(position_of(50, 100), 0);
+        assert_eq!(position_of(600, 100), 6);
+        assert_eq!(position_of(1500, 100), 10, "capped at ten");
+        assert_eq!(max_position(None, 100), 11, "no maximum is position 11");
+        assert_eq!(min_of(11, 100), 1000, "the minimum of 11 is ten stacks");
+        assert_eq!(max_of(11, 100), None, "11 is no maximum");
+        assert_eq!(max_of(6, 100), Some(600));
+    }
+
+    #[test]
+    fn a_drag_goes_to_the_floor_of_the_edge_over_the_step_and_stays_between_0_and_11() {
+        // The low handle from its edge at 112: 58 to the right is 4.31 steps.
+        assert_eq!(dragged(112.0 + 58.0, 0.0, true), 4);
+        assert_eq!(dragged(-500.0, 0.0, true), 0, "not past the start");
+        assert_eq!(dragged(5000.0, 0.0, false), 11, "not past the end");
+        // The grab is held where the press was: the same press without a move gives the same place.
+        let at = handle_left(true, 4) + 9.0;
+        assert_eq!(dragged(at, 9.0, true), 4, "no movement, no change");
+    }
+
+    #[test]
+    fn the_examples_of_the_slider_with_stacks_of_100_from_50_and_100() {
+        // Start: the minimum 50 (position 0), the maximum 100 (position 1). Drag the maximum right by 78: 600.
+        let mut o = open(Some(&request(3, "wood", 50, Some(100))), None);
+        assert_eq!((o.min_at, o.max_at), (0, 1));
+        o.press_handle(false, handle_left(false, 1) + 5.0);
+        o.drag_to(handle_left(false, 1) + 5.0 + 78.0);
+        assert_eq!(o.max.text, "600", "the maximum's handle dragged right by 78 gives 600");
+        assert_eq!(o.max_at, 6);
+        o.release();
+        // Then the minimum by 58: 400.
+        o.press_handle(true, handle_left(true, 0) + 2.0);
+        o.drag_to(handle_left(true, 0) + 2.0 + 58.0);
+        assert_eq!(o.min.text, "400", "the minimum's handle dragged by 58 gives 400");
+        o.release();
+        // Then the minimum by 105 gives 1000 with no maximum: the minimum pushed past the maximum takes it along.
+        o.press_handle(true, handle_left(true, 4) + 1.0);
+        o.drag_to(handle_left(true, 4) + 1.0 + 105.0);
+        assert_eq!(o.min.text, "1000");
+        assert_eq!(o.max.text, "inf.", "the maximum went to none with it");
+        assert_eq!(o.max_at, 11);
+    }
+
+    #[test]
+    fn a_press_on_a_handle_without_a_movement_changes_nothing() {
+        let mut o = open(Some(&request(3, "wood", 250, Some(900))), None);
+        let before = (o.min.text.clone(), o.max.text.clone(), o.min_at, o.max_at);
+        o.press_handle(true, handle_left(true, o.min_at) + 3.0);
+        o.drag_to(handle_left(true, o.min_at) + 3.0);
+        o.release();
+        assert_eq!((o.min.text.clone(), o.max.text.clone(), o.min_at, o.max_at), before);
+    }
+
+    #[test]
+    fn a_handle_pushed_past_the_other_takes_it_along() {
+        let mut o = open(Some(&request(3, "wood", 200, Some(400))), None);
+        // The high handle (at 4) dragged to the left of the low one (at 2), to place 1: the low one gets its position.
+        o.press_handle(false, handle_left(false, 4));
+        o.drag_to(handle_left(false, 1) + 0.5);
+        assert_eq!(o.max_at, 1);
+        assert_eq!((o.min_at, o.min.text.as_str()), (1, "100"), "the minimum gets the same position");
+    }
+
+    #[test]
+    fn a_used_slot_opens_with_its_item_minimum_and_maximum_and_an_empty_one_with_nothing() {
+        let o = open(Some(&request(3, "wood", 5, Some(20))), None);
+        assert_eq!(o.item.as_deref(), Some("wood"));
+        assert_eq!((o.min.text.as_str(), o.max.text.as_str()), ("5", "20"));
+        let empty = open(None, None);
+        assert_eq!(empty.item, None);
+        assert_eq!((empty.min.text.as_str(), empty.max.text.as_str()), ("1", "inf."), "1 and inf. with no item");
+        assert!(!empty.chosen());
+    }
+
+    #[test]
+    fn an_item_in_the_hand_is_chosen_with_one_stack_and_no_maximum() {
+        let o = open(None, Some("iron-plate"));
+        assert_eq!(o.item.as_deref(), Some("iron-plate"));
+        assert_eq!((o.min.text.as_str(), o.max.text.as_str()), ("100", "inf."));
+        assert_eq!((o.min_at, o.max_at), (1, 11));
+    }
+
+    #[test]
+    fn a_choice_sets_one_stack_and_no_maximum_and_a_second_click_within_04_s_confirms() {
+        let items = items();
+        let mut o = open(Some(&request(3, "wood", 5, Some(20))), None);
+        let t0 = Instant::now();
+        let ctx = Context { items: &items, requests: &[request(3, "wood", 5, Some(20))], stack_of: &hundred };
+        // A choice of another item: its minimum one stack, its maximum none.
+        assert_eq!(o.choose_name("stone", t0, &ctx), Outcome::Nothing);
+        assert_eq!((o.item.as_deref(), o.min.text.as_str(), o.max.text.as_str()), (Some("stone"), "100", "inf."));
+        // Its second click, 0.3 s later, confirms with the values as they are.
+        let second = o.choose_name("stone", t0 + Duration::from_millis(300), &ctx);
+        assert_eq!(
+            second,
+            Outcome::Confirm(Command::SetRequest {
+                unit: 7,
+                section: 1,
+                slot: 3,
+                item: Some("stone".into()),
+                min: 100,
+                max: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_second_click_after_04_s_only_chooses_again() {
+        let t0 = Instant::now();
+        assert!(is_double(Some(("x", t0)), "x", t0 + Duration::from_millis(399)));
+        assert!(!is_double(Some(("x", t0)), "x", t0 + Duration::from_millis(400)), "0.4 s is too late");
+        assert!(!is_double(Some(("y", t0)), "x", t0), "another item is not a double click");
+        assert!(!is_double(None, "x", t0));
+    }
+
+    #[test]
+    fn a_taken_item_gives_the_conflict_with_its_slot_and_is_not_chosen() {
+        let items = items();
+        let mut o = open(None, None);
+        let others = [request(2, "wood", 5, None)];
+        let ctx = Context { items: &items, requests: &others, stack_of: &hundred };
+        assert_eq!(conflict_slot(&others, "wood", 3), Some(2), "the other slot names the conflict");
+        assert_eq!(conflict_slot(&others, "wood", 2), None, "its own slot is not another");
+        assert_eq!(o.choose_name("wood", Instant::now(), &ctx), Outcome::Conflict(2));
+        assert_eq!(o.item, None, "nothing was chosen");
+    }
+
+    #[test]
+    fn the_fields_take_digits_only_and_a_click_selects_the_text() {
+        let mut o = open(Some(&request(3, "wood", 5, Some(20))), None);
+        o.click_field(Field::Min);
+        assert!(o.min.selected, "its text is selected");
+        assert!(o.typed("7"));
+        assert_eq!(o.min.text, "7", "the first key replaces the selection");
+        o.typed("x");
+        assert_eq!(o.min.text, "7", "a letter is not typed");
+    }
+
+    #[test]
+    fn a_minimum_typed_raises_a_smaller_maximum_and_a_maximum_leaves_the_minimum() {
+        let mut o = open(Some(&request(3, "wood", 5, Some(20))), None);
+        o.click_field(Field::Min);
+        o.typed("50");
+        assert_eq!(o.max.text, "50", "the smaller maximum goes up with it");
+        let mut p = open(Some(&request(3, "wood", 5, Some(20))), None);
+        p.click_field(Field::Max);
+        p.typed("7");
+        assert_eq!(p.min.text, "5", "the minimum stays");
+        assert!(p.command(7).is_some(), "and the request confirms with its item");
+    }
+
+    #[test]
+    fn a_maximum_is_lowered_under_the_minimum_when_confirmed_and_an_empty_field_counts_as_0() {
+        let mut o = open(Some(&request(3, "wood", 50, Some(100))), None);
+        o.click_field(Field::Max);
+        o.typed("20");
+        assert_eq!(
+            o.command(7),
+            Some(Command::SetRequest {
+                unit: 7,
+                section: 1,
+                slot: 3,
+                item: Some("wood".into()),
+                min: 20,
+                max: Some(20)
+            })
+        );
+        let mut e = open(Some(&request(3, "wood", 50, Some(100))), None);
+        e.click_field(Field::Min);
+        e.backspace();
+        assert_eq!(number(&e.min.text), 0, "an empty field is 0");
+        assert_eq!(max_value("inf."), None);
+        assert_eq!(max_value(""), Some(0), "empty is 0, not none");
+    }
+
+    #[test]
+    fn without_a_chosen_item_the_green_button_and_return_do_nothing_and_the_fields_do_not_take_the_keyboard() {
+        let mut o = open(None, None);
+        assert_eq!(o.confirm(), Outcome::Nothing);
+        o.click_field(Field::Min);
+        assert_eq!(o.focus, None, "no field takes the keyboard without an item");
+        assert_eq!(o.enter(), Outcome::Nothing);
+        let chosen = open(None, Some("wood"));
+        assert_eq!(chosen.enter(), Outcome::Nothing, "Return outside a field does nothing");
+    }
+
+    #[test]
+    fn return_in_a_field_confirms_and_a_press_outside_closes() {
+        let g = geo(Shape { tab_rows: 1, rows: 3 });
+        let items = items();
+        let mut o = open(Some(&request(3, "wood", 5, Some(20))), None);
+        o.click_field(Field::Min);
+        assert!(matches!(o.enter(), Outcome::Confirm(_)));
+        let ctx = Context { items: &items, requests: &[], stack_of: &hundred };
+        assert_eq!(o.press(&g, (5.0, 5.0), true, Instant::now(), &ctx), Outcome::Close, "outside the window");
+    }
+
+    #[test]
+    fn the_green_button_is_at_its_measured_place_and_confirms_with_a_chosen_item() {
+        let g = geo(Shape { tab_rows: 1, rows: 3 });
+        let items = items();
+        let mut o = open(Some(&request(3, "wood", 5, Some(20))), None);
+        let ctx = Context { items: &items, requests: &[], stack_of: &hundred };
+        let at = g.green_box();
+        let point = (at[0] + 14.0, at[1] + 14.0);
+        assert_eq!(o.hit(&g, point, &items), Some(Hit::Green));
+        assert!(matches!(o.press(&g, point, true, Instant::now(), &ctx), Outcome::Confirm(_)));
+    }
+
+    #[test]
+    fn a_wheel_turn_over_the_grid_scrolls_it_and_a_notch_is_one_step() {
+        assert_eq!(notch(true), 1);
+        assert_eq!(notch(false), -1);
+        // Nothing to scroll with no pages: the wheel does nothing and does not fail.
+        let g = geo(Shape { tab_rows: 1, rows: 3 });
+        let items = items();
+        let mut o = open(None, None);
+        o.wheel(&g, (g.rect[0] + 20.0, g.rect[1] + 20.0), 1, &items);
+        assert_eq!(o.panel.scroll(0, 3), 0);
+    }
+}

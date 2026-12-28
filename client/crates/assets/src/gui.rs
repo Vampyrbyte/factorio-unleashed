@@ -147,6 +147,29 @@ pub struct SliderStyle {
     pub knob_disabled: Look,
 }
 
+/// A slider handle's looks: not hovered, hovered, and disabled (a button's graphical sets).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Knob {
+    pub normal: Look,
+    pub hovered: Look,
+    pub disabled: Look,
+}
+
+/// A double slider's style (`notched_double_slider`, with its parent `double_slider`): its full and empty bars (the
+/// empty one's left cap, middle and right cap), each with its disabled form, its notch, and the looks of its two
+/// handles: the low one (`button`) and the high one (`high_button`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DoubleSliderStyle {
+    pub full: Look,
+    pub full_disabled: Look,
+    /// The empty bar's left cap, middle and right cap (the middle has the bar's shadow).
+    pub empty: [Look; 3],
+    pub empty_disabled: [Look; 3],
+    pub notch: Look,
+    pub low: Knob,
+    pub high: Knob,
+}
+
 /// A font prototype: the font file's name in the game's `info.json`, its size, and whether it has a border.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FontStyle {
@@ -226,6 +249,8 @@ pub struct GuiDb {
     pub switch: Option<SwitchStyle>,
     /// The `notched_slider` style, when it can be read.
     pub slider: Option<SliderStyle>,
+    /// The `notched_double_slider` style (the request's slider), when it can be read.
+    pub double_slider: Option<DoubleSliderStyle>,
 }
 
 /// An equipment prototype's look in a grid: its type, its size in cells, its sprite (with its scale) and its two
@@ -678,6 +703,34 @@ impl SliderStyle {
     }
 }
 
+impl DoubleSliderStyle {
+    /// A merged `double_slider` (with its `notched_double_slider` parent's fields). Its two handles are `button` and
+    /// `high_button`, each a `button_style` with a parent (`left_slider_button`, `right_slider_button`): a graphical
+    /// set the handle gives itself wins, else its parent's, read from `all`.
+    fn from_merged(m: &Map<String, Value>, sheet: &Sheet, all: &Map<String, Value>) -> Self {
+        let handle = |field: &str| {
+            let inline = m.get(field);
+            let parent = inline.and_then(|b| b.get("parent")).and_then(Value::as_str).map(|p| merged(all, p));
+            let set =
+                |name: &str| inline.and_then(|b| b.get(name)).or_else(|| parent.as_ref().and_then(|p| p.get(name)));
+            Knob {
+                normal: look(set("default_graphical_set"), sheet),
+                hovered: look(set("hovered_graphical_set"), sheet),
+                disabled: look(set("disabled_graphical_set"), sheet),
+            }
+        };
+        Self {
+            full: look(m.get("full_bar"), sheet),
+            full_disabled: look(m.get("full_bar_disabled"), sheet),
+            empty: bar_ends(m.get("empty_bar"), sheet),
+            empty_disabled: bar_ends(m.get("empty_bar_disabled"), sheet),
+            notch: look(m.get("notch"), sheet),
+            low: handle("button"),
+            high: handle("high_button"),
+        }
+    }
+}
+
 impl FontStyle {
     /// A `font` prototype. None without a `from`.
     fn from_prototype(proto: &Value) -> Option<Self> {
@@ -1104,6 +1157,7 @@ impl GuiDb {
         db.checkbox = named("checkbox").and_then(|m| CheckStyle::from_merged(&m, &sheet));
         db.switch = named("switch").map(|m| SwitchStyle::from_merged(&m, &sheet));
         db.slider = named("notched_slider").map(|m| SliderStyle::from_merged(&m, &sheet));
+        db.double_slider = named("notched_double_slider").map(|m| DoubleSliderStyle::from_merged(&m, &sheet, all));
         db.empty_fuel = dump
             .get("burner-usage")
             .and_then(|b| b.get("fuel"))
@@ -1881,6 +1935,57 @@ mod tests {
         assert!(slider.knob_disabled.base.is_none(), "no disabled knob given");
         let none = GuiDb::from_dump(&json!({"gui-style": {"default": {"default_tileset": "__core__/gui.png"}}}));
         assert!(none.checkbox.is_none() && none.switch.is_none() && none.slider.is_none());
+    }
+
+    #[test]
+    fn the_double_slider_reads_its_handles_from_their_parents_unless_they_give_their_own() {
+        let dump = json!({
+            "gui-style": {"default": {
+                "default_tileset": "__core__/gui.png",
+                "button": {"type": "button_style", "default_graphical_set": {"position": [1, 1], "size": 24}},
+                "slider_button": {"type": "button_style", "parent": "button"},
+                "left_slider_button": {
+                    "type": "button_style", "parent": "slider_button",
+                    "default_graphical_set": {"position": [489, 0], "size": [40, 24]},
+                    "disabled_graphical_set": {"position": [489, 24], "size": [40, 24]}
+                },
+                "right_slider_button": {
+                    "type": "button_style", "parent": "slider_button",
+                    "default_graphical_set": {"position": [529, 0], "size": [40, 24]}
+                },
+                "double_slider": {
+                    "type": "double_slider_style", "height": 12,
+                    "button": {"type": "button_style", "parent": "left_slider_button"},
+                    "high_button": {
+                        "type": "button_style", "parent": "right_slider_button",
+                        "hovered_graphical_set": {"position": [529, 48], "size": [40, 24]}
+                    },
+                    "full_bar": {"base": {"position": [73, 72], "corner_size": 8}},
+                    "empty_bar": {
+                        "base": {
+                            "left": {"position": [56, 72], "size": [8, 8]},
+                            "right": {"position": [65, 72], "size": [8, 8]},
+                            "center": {"position": [64, 72], "size": [1, 8]}
+                        }
+                    },
+                    "notch": {"base": {"position": [138, 200], "size": [4, 16]}}
+                },
+                "notched_double_slider": {"type": "double_slider_style", "parent": "double_slider", "draw_notches": true}
+            }}
+        });
+        let db = GuiDb::from_dump(&dump);
+        let s = db.double_slider.as_ref().expect("the double slider");
+        assert!(s.full.base.is_some(), "the full bar is the parent's");
+        assert!(s.empty[0].base.is_some() && s.empty[2].base.is_some(), "both caps");
+        assert!(s.notch.base.is_some());
+        let low = s.low.normal.base.as_ref().expect("the low handle's look");
+        assert_eq!((low.x, low.y), (489, 0), "from the left slider button, through its parent");
+        assert!(s.low.disabled.base.is_some(), "its disabled set comes too");
+        assert!(s.low.hovered.base.is_none(), "no hovered set anywhere in its chain");
+        let high = s.high.normal.base.as_ref().expect("the high handle's look");
+        assert_eq!((high.x, high.y), (529, 0), "from the right slider button");
+        assert!(s.high.hovered.base.as_ref().is_some_and(|p| p.y == 48), "the high button gives its own hovered set");
+        assert!(GuiDb::from_dump(&json!({"gui-style": {"default": {}}})).double_slider.is_none());
     }
 
     /// The real dump's quickbar styles, icons and leftovers. Reads the dump named by the environment variable

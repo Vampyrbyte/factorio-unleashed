@@ -19,6 +19,7 @@ mod floor_brush;
 mod game;
 mod graphics;
 mod ground;
+mod group;
 mod hand;
 mod hand_trace;
 mod health_bar;
@@ -41,10 +42,12 @@ mod place_spots;
 mod placement;
 mod pole_drag;
 mod quickbar;
+mod request;
 mod settings;
 mod smoke;
 mod stats;
 mod terrain;
+mod text_field;
 mod tooltip;
 mod ui;
 mod underground_drag;
@@ -59,7 +62,7 @@ use anyhow::{Context, Result, bail};
 use glam::DVec2;
 use unleashed_assets::DeathWords;
 use unleashed_protocol::{Amount, Command, Grid, Role, Target};
-use unleashed_render::{Lighting, PresentMode, Renderer};
+use unleashed_render::{Lighting, PresentMode, Renderer, UiQuad};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -426,6 +429,16 @@ struct App {
     logistics_scroll: f64,
     /// The logistics panel's press, while the left button is held on one of its request slots (see `logistics_release`).
     logistics_drag: Option<logistics::Hit>,
+    /// The "Set request" dialog, when it is open over a logistic slot, and its quads (its picker's window is its own).
+    request: Option<request::Open>,
+    request_window: picker::Window,
+    request_quads: Vec<UiQuad>,
+    /// The "Change logistic group" dialog, when it is open over a section's pencil, and its quads.
+    group: Option<group::Open>,
+    /// The quads of the open dialogs' other parts (the group dialog and the conflict message).
+    dialog_quads: Vec<UiQuad>,
+    /// The conflict message, when one shows (see `ui::Notice`).
+    notice: Option<ui::Notice>,
     /// Whether the chest's limit is being aimed (the button was pressed with no limit set): the slots from the hovered
     /// one to the last are drawn as over the limit.
     chest_aiming: bool,
@@ -500,6 +513,12 @@ impl App {
             flush_press: None,
             logistics_scroll: 0.0,
             logistics_drag: None,
+            request: None,
+            request_window: picker::Window::default(),
+            request_quads: Vec::new(),
+            group: None,
+            dialog_quads: Vec::new(),
+            notice: None,
             chest_aiming: false,
             equipment_unit: None,
             equipment_drag: None,
@@ -740,6 +759,10 @@ impl App {
             Step::Logistics(spot) => self.script_logistics(spot),
             Step::Section(index, part) => self.script_section(index, part),
             Step::Request(index, slot) => self.script_request(index, slot),
+            Step::RequestField(spot) => self.script_request_field(spot),
+            Step::RequestSlider { low, position } => self.script_request_slider(low, position),
+            Step::GroupField(spot) => self.script_group_field(spot),
+            Step::Group(name, act) => self.script_group(&name, act),
             Step::Setting(spot) => self.script_setting(spot),
             Step::Recipe(name) => self.script_recipe(&name),
             Step::Pick(name) => self.script_pick(&name),
@@ -954,9 +977,18 @@ impl App {
         self.script_panel_at(rect, "switch");
     }
 
-    /// Puts the script's mouse over a part of a section of the vehicle's logistics panel. A group's pencil is LO2's, so
-    /// it logs an error here.
+    /// Puts the script's mouse over a part of a section of the vehicle's logistics panel: its switch, its bin, or its
+    /// group's pencil (measured with its name, as the panel draws it).
     fn script_section(&mut self, index: u32, part: input_script::SectionPart) {
+        if part == input_script::SectionPart::Group {
+            match self.pencil_rects().into_iter().find(|(i, _)| *i == index) {
+                Some((_, rect)) => self.script_at(rect),
+                None => {
+                    log::info!("script: error: the vehicle's logistics panel shows no group pencil for section {index}")
+                }
+            }
+            return;
+        }
         let rect = self.chest_layout().and_then(|layout| {
             layout.logistics.as_ref().and_then(|panel| match part {
                 input_script::SectionPart::Active => panel.section_box(index),
@@ -972,6 +1004,92 @@ impl App {
         let rect =
             self.chest_layout().and_then(|layout| layout.logistics.as_ref().and_then(|p| p.slot_rect(index, slot)));
         self.script_panel_at(rect, "request slot");
+    }
+
+    /// Puts the script's mouse over a part of the open "Set request" dialog: its minimum or maximum field, or its green
+    /// button. Logs an error, and the mouse stays, while no such dialog is open.
+    fn script_request_field(&mut self, spot: input_script::RequestSpot) {
+        let Some(open) = self.request.as_ref() else {
+            log::info!("script: error: no set request dialog is open, so its field isn't under the mouse");
+            return;
+        };
+        let Some(geometry) = self.request_geometry(open) else { return };
+        let rect = match spot {
+            input_script::RequestSpot::Min => geometry.min_box(),
+            input_script::RequestSpot::Max => geometry.max_box(),
+            input_script::RequestSpot::Confirm => geometry.green_box(),
+        };
+        self.script_at(rect);
+    }
+
+    /// The open "Set request" dialog's slider: with no position the mouse goes over the minimum's or maximum's handle;
+    /// with one, the handle is pressed on its middle, dragged to the middle of that place, and let go there. Needs a
+    /// chosen item (else an error in the log).
+    fn script_request_slider(&mut self, low: bool, position: Option<u32>) {
+        let Some(mut open) = self.request.take() else {
+            log::info!("script: error: no set request dialog is open, so its slider isn't moved");
+            return;
+        };
+        let geometry = self.request_geometry(&open);
+        let (Some(geometry), true) = (geometry, open.chosen()) else {
+            self.request = Some(open);
+            log::info!("script: error: the set request dialog has no item, so its slider isn't moved");
+            return;
+        };
+        let at = if low { open.min_at } else { open.max_at };
+        let handle = geometry.handle(low, at);
+        match position {
+            None => {
+                self.request = Some(open);
+                self.script_at(handle);
+            }
+            Some(place) => {
+                let centre = geometry.to_interface_x(handle[0] + handle[2] / 2.0);
+                open.press_handle(low, centre);
+                open.drag_to(request::handle_centre(low, place));
+                open.release();
+                let rect = geometry.handle(low, place);
+                self.request = Some(open);
+                self.script_at(rect);
+            }
+        }
+    }
+
+    /// Puts the script's mouse over a part of the open "Change logistic group" dialog: its name or multiplier field, or
+    /// its green button. Logs an error, and the mouse stays, while no such dialog is open.
+    fn script_group_field(&mut self, spot: input_script::GroupSpot) {
+        let Some(open) = self.group.as_ref() else {
+            log::info!("script: error: no change logistic group dialog is open, so its field isn't under the mouse");
+            return;
+        };
+        let rect = match spot {
+            input_script::GroupSpot::Name => open.name_box(),
+            input_script::GroupSpot::Multiplier => open.multiplier_box(),
+            input_script::GroupSpot::Confirm => open.enter_box(),
+        };
+        self.script_at(rect);
+    }
+
+    /// Puts the script's mouse over the open group dialog's row or bin for group `name` (the empty name is the empty
+    /// group's row, which has no bin). Logs an error, and the mouse stays, when there is no such row.
+    fn script_group(&mut self, name: &str, act: input_script::GroupAct) {
+        let Some(open) = self.group.as_ref() else {
+            log::info!(
+                "script: error: no change logistic group dialog is open, so group {name:?} isn't under the mouse"
+            );
+            return;
+        };
+        let groups = self.force_groups();
+        // Row 0 is the empty group; the force's groups follow in order.
+        let row = if name.is_empty() { Some(0) } else { groups.iter().position(|(g, _)| g == name).map(|i| i + 1) };
+        let rect = row.and_then(|row| match act {
+            input_script::GroupAct::Row => open.row_box(row),
+            input_script::GroupAct::Delete => open.bin_box(row),
+        });
+        match rect {
+            Some(rect) => self.script_at(rect),
+            None => log::info!("script: error: the group dialog shows no {act:?} for group {name:?}"),
+        }
     }
 
     /// Puts the script's mouse over the open machine window's limit button. Only while the window is shown and has a
@@ -1054,7 +1172,7 @@ impl App {
         let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows).bar()[3];
         let items = &self.picker_items[open.source.index()];
         let shape = picker::shape(open.source, items.pages());
-        Some(picker::window(slot, renderer.size(), scale, bar, shape))
+        Some(picker::window(slot, renderer.size(), scale, bar, shape, 0.0))
     }
 
     /// The picker's window rectangle, its scale and its crafting grid, while it is open over a slot that is shown.
@@ -1187,6 +1305,9 @@ impl App {
     /// Puts the script's mouse over the item picker's cell of item `name`: its group's tab is opened and its row is
     /// scrolled into view first. Otherwise it logs an error and the mouse stays.
     fn script_pick(&mut self, name: &str) {
+        if self.request.is_some() {
+            return self.script_request_pick(name);
+        }
         let Some(source) = self.picker.as_ref().map(|open| open.source) else {
             log::info!("script: error: no item picker is open, so item {name} isn't under the mouse");
             return;
@@ -1203,6 +1324,29 @@ impl App {
         let Some((_, _, grid)) = self.picker_grid() else { return };
         let [x, y, w, h] = grid.cell(row, col);
         self.script_at([x, y, w, h]);
+    }
+
+    /// Puts the script's mouse over the "Set request" dialog's cell of item `name`, its tab open and its row in view, as
+    /// `script_pick` does for the item picker. Logs an error, and the mouse stays, when there is no such item.
+    fn script_request_pick(&mut self, name: &str) {
+        let Some(mut open) = self.request.take() else { return };
+        let items = &self.picker_items[picker::Source::Items.index()];
+        let Some((group, row, col)) = picker::find(items, Some(name)) else {
+            self.request = Some(open);
+            log::info!("script: error: there is no item {name} to pick, so it isn't under the mouse");
+            return;
+        };
+        let visible = picker::shape(picker::Source::Items, items.pages()).rows;
+        open.panel.open(&group);
+        picker::scroll_to(&mut open.panel, row, visible);
+        let cell = self
+            .request_geometry(&open)
+            .map(|geometry| geometry.grid(&self.picker_items[0], &open.panel).cell(row, col));
+        self.request = Some(open);
+        match cell {
+            Some(rect) => self.script_at(rect),
+            None => log::info!("script: error: the set request dialog has no picker to pick {name} in"),
+        }
     }
 
     /// Puts the script's mouse over the recipe `name` in the open recipe chooser: its group's tab is opened first, and
@@ -1298,7 +1442,7 @@ impl App {
     /// Types `text` into the search field, one character at a time, as the keyboard would. Logs an error, and types
     /// nothing, unless the keyboard is in the field.
     fn script_type(&mut self, text: &str) {
-        if !self.character_covers() || !self.inventory.search_typing() {
+        if !self.dialog_typing() && (!self.character_covers() || !self.inventory.search_typing()) {
             log::info!("script: error: nothing is typing, so {text:?} isn't typed");
             return;
         }
@@ -1395,6 +1539,10 @@ impl App {
             if pressed {
                 return;
             }
+        }
+        // An open dialog (the "Set request" or the group one) has the mouse, the wheel and the keys first.
+        if self.dialog_input(input, pressed, mods) {
+            return;
         }
         // The character window takes its keys and the mouse over it, then the quickbar takes the mouse and the wheel
         // over it: nothing else of the world hears them.
@@ -1688,6 +1836,27 @@ impl App {
         let picker_slot = self.picker_slot();
         let picker_chosen = self.picker_chosen();
         let picker_taken = self.picker_taken();
+        // The dialogs' places and names, taken before the frame is drawn (the drawing borrows the interface).
+        self.dialogs_frame();
+        let request_view = self.request.as_ref().and_then(|open| {
+            let geometry = self.request_geometry(open)?;
+            let slot = self.request_slot(open.section, open.slot)?;
+            let taken = self
+                .section_requests(open.section)
+                .iter()
+                .filter(|r| r.slot != open.slot)
+                .map(|r| r.item.clone())
+                .collect::<Vec<String>>();
+            Some((geometry, slot, taken))
+        });
+        let group_view = self.group.as_ref().map(|_| {
+            let empty = self
+                .game
+                .as_ref()
+                .and_then(|g| g.words())
+                .map_or_else(String::new, |w| w.ui("gui-train", "empty-train-group").to_string());
+            (self.force_groups(), empty)
+        });
         // The aim's marks follow the hovered chest slot; read before the renderer and the game are borrowed.
         let chest_aim = self.chest_aim();
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
@@ -1932,10 +2101,67 @@ impl App {
                         taken: &picker_taken,
                         cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
                         title: game.words().map_or("", |w| w.ui("gui", "set-filter")),
+                        extra: 0.0,
                     }),
                     _ => None,
                 };
                 changed |= self.picker_window.update(ui, renderer, game.gui_db(), picker_view.as_ref());
+                // The "Set request" dialog: its picker (with its own window), then its bottom part. The group dialog and
+                // the conflict message are drawn after them. These are drawn again each frame while they show.
+                let dialog_was = !self.request_quads.is_empty() || !self.dialog_quads.is_empty();
+                self.request_quads.clear();
+                self.dialog_quads.clear();
+                let cursor = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
+                let request_picker = match (self.request.as_ref(), request_view.as_ref(), game.gui_db()) {
+                    (Some(open), Some((_, slot, taken)), Some(gui)) => Some(picker::View {
+                        size: renderer.size(),
+                        scale: window.scale_factor(),
+                        bar_height: quickbar::Layout::new(
+                            renderer.size(),
+                            window.scale_factor(),
+                            self.opts.quickbar_rows,
+                        )
+                        .bar()[3],
+                        slot: *slot,
+                        source: picker::Source::Items,
+                        items: &self.picker_items[picker::Source::Items.index()],
+                        icons: picker::icons(picker::Source::Items, gui),
+                        panel: &open.panel,
+                        chosen: open.item.as_deref(),
+                        taken,
+                        cursor,
+                        title: game.words().map_or("", |w| w.ui("gui-logistic", "set-request")),
+                        extra: request::EXTRA,
+                    }),
+                    _ => None,
+                };
+                changed |= self.request_window.update(ui, renderer, game.gui_db(), request_picker.as_ref());
+                if let (Some(open), Some((geometry, _, _)), Some(gui)) =
+                    (self.request.as_ref(), request_view.as_ref(), game.gui_db())
+                {
+                    let hit =
+                        cursor.and_then(|p| open.hit(geometry, p, &self.picker_items[picker::Source::Items.index()]));
+                    request::draw_bottom(ui, renderer, gui, geometry, open, hit, &mut self.request_quads);
+                }
+                if let (Some(open), Some((groups, empty)), Some(gui)) =
+                    (self.group.as_ref(), group_view.as_ref(), game.gui_db())
+                {
+                    let hit = cursor.and_then(|p| open.hit(p, groups.len() + 1));
+                    let title = game.words().map_or("", |w| w.ui("gui-rename", "rename-group"));
+                    group::draw(ui, renderer, gui, open, groups, empty, title, hit, &mut self.dialog_quads);
+                }
+                if let (Some(notice), Some(gui)) = (self.notice.as_ref(), game.gui_db()) {
+                    ui::draw_notice(
+                        ui,
+                        renderer,
+                        gui,
+                        &mut self.dialog_quads,
+                        notice,
+                        Instant::now(),
+                        window.scale_factor(),
+                    );
+                }
+                changed |= dialog_was || !self.request_quads.is_empty() || !self.dialog_quads.is_empty();
                 // The item in the hand hangs at the mouse while the mouse is over the interface.
                 let held_item = game.hand.item.as_deref().zip(over_ui.then_some([self.cursor.x, self.cursor.y]));
                 let shown =
@@ -1957,6 +2183,9 @@ impl App {
                         self.equipment_window.quads(),
                         self.chooser.quads(),
                         self.picker_window.quads(),
+                        self.request_window.quads(),
+                        self.request_quads.as_slice(),
+                        self.dialog_quads.as_slice(),
                         self.bar.quads(),
                         self.craft_queue.quads(),
                         self.hand_item.quads(),
@@ -2450,6 +2679,10 @@ impl App {
         let window = self.window.as_ref()?;
         let scale = window.scale_factor();
         let mouse = (self.cursor.x, self.cursor.y);
+        // An open dialog has no boxes of the window behind it (the picker of the "Set request" dialog has none yet).
+        if self.dialog_open() {
+            return None;
+        }
         // While the item picker is open, only its items and groups have boxes.
         if self.picker.is_some() {
             return self.picker_target(mouse);
@@ -2679,6 +2912,8 @@ impl App {
         self.chest_aiming = false;
         self.logistics_scroll = 0.0;
         self.logistics_drag = None;
+        self.request = None;
+        self.group = None;
         self.chest_session.close();
         if let (Some(unit), Some(game)) = (unit, self.game.as_mut()) {
             chest_stack_home(game, unit);
@@ -2908,10 +3143,23 @@ impl App {
         }
     }
 
-    /// The release of the left button ends a logistics drag: from a request's slot to another slot of its section, the
-    /// two requests swap (the drop is held inside the section's own rows and columns).
+    /// The section's pencil under the cursor (its index and its rectangle in window pixels), if any.
+    fn pencil_at_cursor(&mut self) -> Option<(u32, [f64; 4])> {
+        let point = (self.cursor.x, self.cursor.y);
+        self.pencil_rects().into_iter().find(|(_, rect)| inventory::inside(*rect, point))
+    }
+
+    /// The release of the left button ends a logistics drag. Released on the slot it was pressed on, it is a click, and
+    /// opens the slot's "Set request" dialog; from a request's slot to another slot of its section, the two requests
+    /// swap (the drop is held inside the section's own rows and columns).
     fn logistics_release(&mut self) {
         let Some(from) = self.logistics_drag.take() else { return };
+        if let logistics::Hit::Request { section, slot } = from
+            && self.logistics_at_cursor().is_some_and(|(panel, point)| panel.hit(point) == Some(from))
+        {
+            self.open_request(section, slot);
+            return;
+        }
         let Some(unit) = self.chest_session.open_unit() else { return };
         let Some(state) = self.chest_screen().and_then(|s| s.logistics.clone()) else { return };
         let target = match (from, self.logistics_at_cursor()) {
@@ -2933,6 +3181,345 @@ impl App {
         let steps = if down { 1 } else { -1 };
         self.logistics_scroll = logistics::scrolled(panel.scroll, panel.content, panel.list, steps);
         true
+    }
+
+    /// The "Set request" dialog's window rectangle over logistic slot `section`/`slot` (window pixels), with its
+    /// geometry at the window's scale and the picker's shape, while the slot is in the window.
+    fn request_geometry(&self, open: &request::Open) -> Option<request::Geometry> {
+        let slot = self.request_slot(open.section, open.slot)?;
+        let window = self.window.as_ref()?;
+        let renderer = self.renderer.as_ref()?;
+        let scale = window.scale_factor();
+        let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows).bar()[3];
+        let shape = picker::shape(picker::Source::Items, self.picker_items[0].pages());
+        Some(request::Geometry::new(slot, renderer.size(), scale, bar, shape))
+    }
+
+    /// The rectangle of slot `slot` of section `section` of the open vehicle's logistics panel, in window pixels.
+    fn request_slot(&self, section: u32, slot: u32) -> Option<[f64; 4]> {
+        let layout = self.chest_layout()?;
+        let [x, y, w, h] = layout.logistics.as_ref()?.slot_rect(section, slot)?;
+        Some(layout.layout.third_at(x, y, w, h))
+    }
+
+    /// The requests of section `section` of the open vehicle (none when it has no such section).
+    fn section_requests(&self, section: u32) -> Vec<unleashed_protocol::Request> {
+        self.chest_screen()
+            .and_then(|s| s.logistics.as_ref())
+            .and_then(|l| l.sections.iter().find(|s| s.index == section))
+            .map_or_else(Vec::new, |s| s.requests.clone())
+    }
+
+    /// The group names of the force, with their numbers of sections (`gr`), or none when the bridge has not sent them.
+    fn force_groups(&self) -> Vec<(String, u32)> {
+        self.chest_screen().and_then(|s| s.logistics.as_ref()).and_then(|l| l.groups.clone()).unwrap_or_default()
+    }
+
+    /// Opens the "Set request" dialog for slot `slot` of section `section`, from a click on the slot. With an item in the
+    /// hand and an empty slot, the item is chosen; an item the section already has gives the conflict instead.
+    fn open_request(&mut self, section: u32, slot: u32) {
+        let Some(unit) = self.chest_session.open_unit() else { return };
+        let Some(state) = self.chest_screen().and_then(|s| s.logistics.clone()) else { return };
+        let current = logistics::request_in(&state.sections, section, slot).cloned();
+        let hand = match current {
+            Some(_) => None,
+            None => self.game.as_ref().and_then(|g| g.hand.item.clone()),
+        };
+        let requests = self.section_requests(section);
+        if let Some(other) = hand.as_deref().and_then(|name| request::conflict_slot(&requests, name, slot)) {
+            self.conflict(other);
+            return;
+        }
+        let open = {
+            let Some(gui) = self.game.as_ref().and_then(|g| g.gui_db()) else { return };
+            let stack_of = |name: &str| gui.stack_sizes.get(name).copied().unwrap_or(1);
+            request::Open::new(
+                unit,
+                section,
+                slot,
+                current.as_ref(),
+                hand.as_deref(),
+                &self.picker_items[picker::Source::Items.index()],
+                &stack_of,
+            )
+        };
+        self.request = Some(open);
+    }
+
+    /// The conflict message for another slot `slot` of the section: logged, and shown near the mouse.
+    fn conflict(&mut self, slot: u32) {
+        log::info!("window: request conflict with slot {slot}");
+        let text = self.game.as_ref().and_then(|g| g.words()).map_or_else(String::new, |w| {
+            w.ui("gui-logistic-section", "conflict-error").replace("__1__", &slot.to_string())
+        });
+        self.notice = Some(ui::Notice::new(text, (self.cursor.x, self.cursor.y), Instant::now()));
+    }
+
+    /// A press with `button` while the "Set request" dialog is open: its press, and what it does (see [`request::Open::press`]).
+    fn request_press(&mut self, button: MouseButton) {
+        let Some(mut open) = self.request.take() else { return };
+        let point = (self.cursor.x, self.cursor.y);
+        let requests = self.section_requests(open.section);
+        let geometry = self.request_geometry(&open);
+        let outcome = match (geometry, self.game.as_ref().and_then(|g| g.gui_db())) {
+            (Some(geometry), Some(gui)) => {
+                let stack_of = |name: &str| gui.stack_sizes.get(name).copied().unwrap_or(1);
+                let ctx = request::Context {
+                    items: &self.picker_items[picker::Source::Items.index()],
+                    requests: &requests,
+                    stack_of: &stack_of,
+                };
+                open.press(&geometry, point, button == MouseButton::Left, Instant::now(), &ctx)
+            }
+            _ => request::Outcome::Close,
+        };
+        self.request_outcome(open, outcome);
+    }
+
+    /// Acts on what the "Set request" dialog's `outcome` says: it stays (`open` again) for nothing or a conflict, and
+    /// closes for a confirmation (its command is sent) or a close.
+    fn request_outcome(&mut self, open: request::Open, outcome: request::Outcome) {
+        match outcome {
+            request::Outcome::Nothing => self.request = Some(open),
+            request::Outcome::Close => {}
+            request::Outcome::Confirm(command) => {
+                if let Some(state) = self.chest_screen().and_then(|s| s.logistics.clone()) {
+                    self.send_logistics(command, &state);
+                }
+            }
+            request::Outcome::Conflict(slot) => {
+                self.conflict(slot);
+                self.request = Some(open);
+            }
+        }
+    }
+
+    /// A drag of the "Set request" dialog's handle follows the mouse (no change while no handle is dragged).
+    fn request_drag(&mut self) {
+        let Some(mut open) = self.request.take() else { return };
+        if let Some(geometry) = self.request_geometry(&open) {
+            let x = geometry.to_interface_x(self.cursor.x);
+            open.drag_to(x);
+        }
+        self.request = Some(open);
+    }
+
+    /// The "Change logistic group" dialog's window: the pencil's rectangle (window pixels) of section `index`, where the
+    /// pencil of every manual, shown section is measured with its name. The name's width is the drawing's.
+    fn pencil_rects(&mut self) -> Vec<(u32, [f64; 4])> {
+        let Some(layout) = self.chest_layout() else { return Vec::new() };
+        let Some(panel) = layout.logistics.clone() else { return Vec::new() };
+        let Some(state) = self.chest_screen().and_then(|s| s.logistics.clone()) else { return Vec::new() };
+        let empty = self
+            .game
+            .as_ref()
+            .and_then(|g| g.words())
+            .map_or_else(String::new, |w| w.ui("gui-train", "empty-train-group").to_string());
+        let scale = layout.layout.scale();
+        let (Some(ui), Some(gui)) = (self.ui.as_mut(), self.game.as_ref().and_then(|g| g.gui_db())) else {
+            return Vec::new();
+        };
+        let Some(bold) = gui.fonts.get("default-bold").or_else(|| gui.fonts.get("default-semibold")) else {
+            return Vec::new();
+        };
+        let mut rects = Vec::new();
+        for section in &state.sections {
+            let name = logistics::header_text(section, &section.group, &empty);
+            let width = f64::from(ui.text_width(bold, bold.size * scale as f32, &name)) / scale;
+            if let Some([x, y, w, h]) = panel.group_pencil(section.index, width) {
+                rects.push((section.index, layout.layout.third_at(x, y, w, h)));
+            }
+        }
+        rects
+    }
+
+    /// Opens the "Change logistic group" dialog for section `index`, from its pencil at `rect` (window pixels).
+    fn open_group(&mut self, index: u32, rect: [f64; 4]) {
+        let Some(unit) = self.chest_session.open_unit() else { return };
+        let Some(section) = self
+            .chest_screen()
+            .and_then(|s| s.logistics.as_ref())
+            .and_then(|l| l.sections.iter().find(|s| s.index == index).cloned())
+        else {
+            return;
+        };
+        let (Some(renderer), Some(window)) = (self.renderer.as_ref(), self.window.as_ref()) else { return };
+        let at = (rect[0], rect[1] + rect[3]);
+        self.group = Some(group::Open::new(
+            unit,
+            index,
+            &section.group,
+            section.multiplier,
+            at,
+            renderer.size(),
+            window.scale_factor(),
+        ));
+    }
+
+    /// A press with `button` while the group dialog is open: a row, a field, a bin or the green button, or the dialog
+    /// closes (see [`group::Open::press`]).
+    fn group_press(&mut self, button: MouseButton) {
+        let Some(mut open) = self.group.take() else { return };
+        let point = (self.cursor.x, self.cursor.y);
+        let groups = self.force_groups();
+        let outcome = if button == MouseButton::Left {
+            open.press(point, &groups)
+        } else if open.hit(point, groups.len() + 1).is_none() {
+            // Any button outside the dialog leaves it; inside, only the left button does anything.
+            group::Outcome::Close
+        } else {
+            group::Outcome::Nothing
+        };
+        self.group_outcome(open, outcome);
+    }
+
+    /// Acts on the group dialog's `outcome`: a confirmation sends its command and closes; a deletion sends its command and
+    /// stays; a close leaves; anything else keeps the dialog.
+    fn group_outcome(&mut self, open: group::Open, outcome: group::Outcome) {
+        match outcome {
+            group::Outcome::Nothing => self.group = Some(open),
+            group::Outcome::Close => {}
+            group::Outcome::Confirm(command) => {
+                if let Some(state) = self.chest_screen().and_then(|s| s.logistics.clone()) {
+                    self.send_logistics(command, &state);
+                }
+            }
+            group::Outcome::Delete(command) => {
+                if let Some(state) = self.chest_screen().and_then(|s| s.logistics.clone()) {
+                    self.send_logistics(command, &state);
+                }
+                self.group = Some(open);
+            }
+        }
+    }
+
+    /// Whether a dialog (the "Set request" or the group one) is open.
+    fn dialog_open(&self) -> bool {
+        self.request.is_some() || self.group.is_some()
+    }
+
+    /// Whether an open dialog has a field the keyboard is in, so that typed text goes to it.
+    fn dialog_typing(&self) -> bool {
+        self.request.as_ref().is_some_and(|r| r.focus.is_some())
+            || self.group.as_ref().is_some_and(|g| g.focus.is_some())
+    }
+
+    /// The open dialogs' share of a mouse button, wheel or key press: while one is open it has the mouse and the wheel,
+    /// and the keys (Escape closes, Return and E confirm the "Set request", Backspace is the field's). Releases are the
+    /// chest's, so they go on. True when the dialog took the input.
+    fn dialog_input(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
+        if !self.dialog_open() {
+            return false;
+        }
+        match input {
+            Input::Mouse(button) => {
+                if pressed {
+                    if self.request.is_some() {
+                        self.request_press(button);
+                    } else {
+                        self.group_press(button);
+                    }
+                } else if button == MouseButton::Left
+                    && let Some(open) = self.request.as_mut()
+                {
+                    open.release();
+                }
+                !pressed
+            }
+            Input::WheelUp | Input::WheelDown => {
+                let steps = request::notch(input == Input::WheelDown);
+                let point = (self.cursor.x, self.cursor.y);
+                if let Some(mut open) = self.request.take() {
+                    if let Some(geometry) = self.request_geometry(&open) {
+                        open.wheel(&geometry, point, steps, &self.picker_items[picker::Source::Items.index()]);
+                    }
+                    self.request = Some(open);
+                } else if let Some(mut open) = self.group.take() {
+                    let rows = self.force_groups().len() + 1;
+                    open.wheel(point, rows, steps);
+                    self.group = Some(open);
+                }
+                true
+            }
+            Input::Key(code) if pressed => {
+                match code {
+                    KeyCode::Escape => {
+                        self.request = None;
+                        self.group = None;
+                    }
+                    KeyCode::Enter | KeyCode::NumpadEnter => {
+                        if let Some(open) = self.request.take() {
+                            let outcome = open.enter();
+                            self.request_outcome(open, outcome);
+                        } else if let Some(open) = self.group.take() {
+                            let outcome = open.confirm();
+                            self.group_outcome(open, outcome);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        if let Some(open) = self.request.as_mut() {
+                            open.backspace();
+                        } else if let Some(open) = self.group.as_mut() {
+                            open.backspace();
+                        }
+                    }
+                    _ if self.request.is_some() && self.keybinds.pressed(Control::OpenCharacter, input, mods) => {
+                        if let Some(open) = self.request.take() {
+                            let outcome = open.confirm();
+                            self.request_outcome(open, outcome);
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Typed text (or a key's text) for an open dialog's field: true when it took it. The keys that are the dialog's own
+    /// (E for the "Set request", which confirms) are left to `dialog_input`.
+    fn dialog_typed(&mut self, code: Option<KeyCode>, text: Option<&str>) -> bool {
+        if !self.dialog_open() {
+            return false;
+        }
+        if let Some(code) = code
+            && self.request.is_some()
+            && self.keybinds.pressed(Control::OpenCharacter, Input::Key(code), self.mods())
+        {
+            return false;
+        }
+        let typed = text_field::typed_chars(text, self.modifiers).unwrap_or("");
+        if !typed.chars().any(|c| !c.is_control()) {
+            return false;
+        }
+        if let Some(open) = self.request.as_mut() {
+            return open.typed(typed);
+        }
+        self.group.as_mut().is_some_and(|open| open.typed(typed))
+    }
+
+    /// Drops the dialogs that can't stay: when the window closed or is another vehicle's, or their section is gone. The
+    /// conflict message goes when its time is up.
+    fn dialogs_frame(&mut self) {
+        let screen = self.chest_screen().map(|s| (s.unit, s.logistics.clone()));
+        let section_gone = |section: u32| match &screen {
+            Some((_, Some(l))) => !l.sections.iter().any(|s| s.index == section),
+            _ => true,
+        };
+        if let Some(open) = self.request.as_ref()
+            && (screen.as_ref().is_none_or(|(unit, _)| *unit != open.unit) || section_gone(open.section))
+        {
+            self.request = None;
+        }
+        if let Some(open) = self.group.as_ref()
+            && (screen.as_ref().is_none_or(|(unit, _)| *unit != open.unit) || section_gone(open.section))
+        {
+            self.group = None;
+        }
+        if self.notice.as_ref().is_some_and(|n| !n.shown(Instant::now())) {
+            self.notice = None;
+        }
     }
 
     /// The chest window's share of an input, while it is shown. It has the mouse on the whole screen and takes the
@@ -3060,6 +3647,15 @@ impl App {
         let left = button == MouseButton::Left;
         let plain = matches!(self.window_modifiers(), Some(inventory::Modifiers::None));
         let aim_key = plain && (left || button == MouseButton::Right);
+        // A plain left press on a section's pencil opens its group dialog (the pencil is after the name, so it is measured).
+        if left
+            && plain
+            && let Some((index, rect)) = self.pencil_at_cursor()
+        {
+            self.chest_aiming = false;
+            self.open_group(index, rect);
+            return true;
+        }
         match self.chest_point() {
             Some(chest::Hit::Close) if left => self.close_chest(),
             Some(chest::Hit::Limit) => self.chest_bar(chest::BarTarget::Button, left),
@@ -3564,6 +4160,9 @@ impl App {
     /// focus-search key does nothing. Escape closes the search, Backspace takes the last character off, and the other
     /// presses add their `text` (the control characters aren't added), up to the most a search takes.
     fn typed(&mut self, code: Option<KeyCode>, text: Option<&str>) -> bool {
+        if self.dialog_typed(code, text) {
+            return true;
+        }
         if !self.character_covers() || !self.inventory.search_typing() {
             return false;
         }
@@ -3585,7 +4184,10 @@ impl App {
                 self.set_search_text(next);
             }
             _ => {
-                let next = with_typed(self.inventory.search_text(), typed_chars(text, self.modifiers).unwrap_or(""));
+                let next = text_field::with_typed(
+                    self.inventory.search_text(),
+                    text_field::typed_chars(text, self.modifiers).unwrap_or(""),
+                );
                 self.set_search_text(next);
             }
         }
@@ -3934,6 +4536,10 @@ impl ApplicationHandler for App {
                 }
                 self.cursor = p;
                 self.cursor_inside = true;
+                // A held handle of the "Set request" dialog follows the mouse.
+                if self.request.as_ref().is_some_and(|r| r.drag.is_some()) {
+                    self.request_drag();
+                }
             }
             WindowEvent::CursorEntered { .. } if self.script.is_none() => self.cursor_inside = true,
             WindowEvent::CursorLeft { .. } if self.script.is_none() => self.cursor_inside = false,
@@ -4004,24 +4610,6 @@ fn tip_name(subject: Option<&tooltip::Subject>) -> String {
 /// Whether a press ends the typing in the search field: a mouse press that isn't on the field. A wheel turn doesn't.
 fn ends_typing(input: Input, on_field: bool) -> bool {
     matches!(input, Input::Mouse(_)) && !on_field
-}
-
-/// The text a key press types: none while Ctrl, Alt or Super is held (the press is still the field's).
-fn typed_chars(text: Option<&str>, held: ModifiersState) -> Option<&str> {
-    if held.intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER) { None } else { text }
-}
-
-/// The search text with what was typed added: its characters that aren't control characters, up to the most a
-/// search takes (`crafting::SEARCH_MAX`). What is already there is kept.
-fn with_typed(text: &str, typed: &str) -> String {
-    let mut next = text.to_string();
-    for c in typed.chars().filter(|c| !c.is_control()) {
-        if next.chars().count() >= crafting::SEARCH_MAX {
-            break;
-        }
-        next.push(c);
-    }
-    next
 }
 
 /// Whether the character window can be seen in `game`: the character plays and lives, the interface's styles are read,
@@ -4395,24 +4983,6 @@ mod tests {
         assert!(!ends_typing(Input::Mouse(MouseButton::Left), true), "the field's own press");
         assert!(!ends_typing(Input::WheelUp, false), "a wheel turn");
         assert!(!ends_typing(Input::WheelDown, false), "a wheel turn");
-    }
-
-    #[test]
-    fn no_text_is_typed_with_ctrl_alt_or_super_held() {
-        assert_eq!(typed_chars(Some("e"), ModifiersState::empty()), Some("e"));
-        assert_eq!(typed_chars(Some("e"), ModifiersState::SHIFT), Some("e"), "shift types capitals");
-        assert_eq!(typed_chars(Some("e"), ModifiersState::CONTROL), None);
-        assert_eq!(typed_chars(Some("e"), ModifiersState::ALT), None);
-        assert_eq!(typed_chars(Some("e"), ModifiersState::SUPER), None);
-    }
-
-    #[test]
-    fn typed_text_is_added_without_control_characters_and_up_to_the_limit() {
-        assert_eq!(with_typed("ge", "ar\u{7}"), "gear", "a bell is not a character");
-        assert_eq!(with_typed("", "\u{8}"), "", "nothing typed: nothing added");
-        let long = "x".repeat(crafting::SEARCH_MAX - 1);
-        assert_eq!(with_typed(&long, "yz").chars().count(), crafting::SEARCH_MAX, "at most the limit");
-        assert_eq!(with_typed(&"x".repeat(crafting::SEARCH_MAX), "y").len(), crafting::SEARCH_MAX);
     }
 
     fn slots() -> Vec<Slot> {

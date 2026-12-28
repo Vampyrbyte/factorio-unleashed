@@ -19,7 +19,12 @@
 //! view), `{"craft_tab": GROUP}` (the mouse over that group's tab, while the window is open) and `{"queue": N}` (the
 //! mouse over entry N, from 1, of the crafting queue),
 //! `{"type": TEXT}` (the text typed one character at a time into the open search field, as a player's keys would),
-//! `{"key": "escape"}` (Escape, as a player's key would be), `{"shot": "NAME.png"}` and `{"exit": true}`.
+//! `{"key": "escape"}` or `{"key": "return"}` (the key, as a player's key would be), `{"shot": "NAME.png"}` and
+//! `{"exit": true}`. The "Set request" and "Change logistic group" dialogs (see `request.rs` and `group.rs`) take
+//! `{"request_field": "min"|"max"|"confirm"}`, `{"request_slider": ["min"|"max", POSITION or null]}` (over the handle when
+//! the position is null, else pressed and dragged to that place from 0 to 11), `{"group_field": "name"|"multiplier"|
+//! "confirm"}` and `{"group": [NAME, "row"|"delete"]}` (the mouse over that group's row or bin; "" is the empty group).
+//! `pick`, `type` and `key` work in them too.
 //!
 //! `shot` writes the frame drawn next, as `NAME.png` in the script's folder. NAME is a plain file name ending
 //! in `.png` (no folders), or the script is refused when it is read. The file is written in the background and
@@ -120,13 +125,38 @@ pub enum LogisticsSpot {
     Add,
 }
 
-/// The parts of a section of a vehicle's logistics panel: its checkbox ("active"), its group's pencil ("group", LO2) and
-/// its bin ("remove").
+/// The parts of a section of a vehicle's logistics panel: its checkbox ("active"), its group's pencil ("group") and its
+/// bin ("remove").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SectionPart {
     Active,
     Group,
     Remove,
+}
+
+/// The parts of an open "Set request" dialog a `request_field` step names: its minimum or maximum field, or its green
+/// button ("confirm").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestSpot {
+    Min,
+    Max,
+    Confirm,
+}
+
+/// The parts of an open "Change logistic group" dialog a `group_field` step names: its name or multiplier field, or its
+/// green button ("confirm").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupSpot {
+    Name,
+    Multiplier,
+    Confirm,
+}
+
+/// What a `group` step puts the mouse over: a group's row ("row"), or its bin ("delete").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupAct {
+    Row,
+    Delete,
 }
 
 impl LogisticsSpot {
@@ -199,6 +229,17 @@ pub enum Step {
     Section(u32, SectionPart),
     /// Puts the mouse over slot SLOT of section N of the vehicle's logistics panel.
     Request(u32, u32),
+    /// Puts the mouse over a part of the open "Set request" dialog (see [`RequestSpot`]). Does nothing, with an error in
+    /// the log, while no such dialog is open.
+    RequestField(RequestSpot),
+    /// Moves the open "Set request" dialog's minimum (`low`) or maximum handle: with no position, the mouse goes over the
+    /// handle; with one (0 to 11), the handle is pressed and dragged to that position, and let go there.
+    RequestSlider { low: bool, position: Option<u32> },
+    /// Puts the mouse over a part of the open "Change logistic group" dialog (see [`GroupSpot`]).
+    GroupField(GroupSpot),
+    /// Puts the mouse over a group's row (`row`) or bin (`delete`) in the open group dialog. The group is named NAME: ""
+    /// is the empty group's row, which has no bin.
+    Group(String, GroupAct),
     /// Puts the mouse over a part of the open inserter's or splitter's window, or over a size's place on its slider. Does
     /// nothing, with an error in the log, while no such window is open or it has no such part.
     Setting(SettingSpot),
@@ -260,7 +301,21 @@ impl fmt::Display for Step {
             Step::CraftTab(group) => write!(f, "craft_tab {group}"),
             Step::Queue(slot) => write!(f, "queue {slot}"),
             Step::Type(text) => write!(f, "type {text:?}"),
+            Step::Key(KeyCode::Enter) => write!(f, "key return"),
             Step::Key(_) => write!(f, "key escape"),
+            Step::RequestField(spot) => write!(f, "request_field {}", request_spot_name(*spot)),
+            Step::RequestSlider { low, position } => {
+                let part = if *low { "min" } else { "max" };
+                match position {
+                    Some(p) => write!(f, "request_slider {part} {p}"),
+                    None => write!(f, "request_slider {part} over"),
+                }
+            }
+            Step::GroupField(spot) => write!(f, "group_field {}", group_spot_name(*spot)),
+            Step::Group(name, act) => {
+                let act = if *act == GroupAct::Row { "row" } else { "delete" };
+                write!(f, "group {name:?} {act}")
+            }
             Step::Click(b, key) => write!(f, "click {}{}", button_name(*b), key_suffix(*key)),
             Step::MouseDown(b, key) => write!(f, "press {} mouse button{}", button_name(*b), key_suffix(*key)),
             Step::MouseUp(b) => write!(f, "release {} mouse button", button_name(*b)),
@@ -399,6 +454,44 @@ fn section_part(value: &Value) -> Result<SectionPart> {
     }
 }
 
+/// A `request_field` step's part: "min", "max" or "confirm".
+fn request_spot(value: &Value) -> Result<RequestSpot> {
+    match value.as_str() {
+        Some("min") => Ok(RequestSpot::Min),
+        Some("max") => Ok(RequestSpot::Max),
+        Some("confirm") => Ok(RequestSpot::Confirm),
+        _ => bail!("request_field needs \"min\", \"max\" or \"confirm\""),
+    }
+}
+
+/// A `group_field` step's part: "name", "multiplier" or "confirm".
+fn group_spot(value: &Value) -> Result<GroupSpot> {
+    match value.as_str() {
+        Some("name") => Ok(GroupSpot::Name),
+        Some("multiplier") => Ok(GroupSpot::Multiplier),
+        Some("confirm") => Ok(GroupSpot::Confirm),
+        _ => bail!("group_field needs \"name\", \"multiplier\" or \"confirm\""),
+    }
+}
+
+/// The word a request part is named by in the log.
+fn request_spot_name(spot: RequestSpot) -> &'static str {
+    match spot {
+        RequestSpot::Min => "min",
+        RequestSpot::Max => "max",
+        RequestSpot::Confirm => "confirm",
+    }
+}
+
+/// The word a group part is named by in the log.
+fn group_spot_name(spot: GroupSpot) -> &'static str {
+    match spot {
+        GroupSpot::Name => "name",
+        GroupSpot::Multiplier => "multiplier",
+        GroupSpot::Confirm => "confirm",
+    }
+}
+
 fn window_slot(value: &Value, what: &str) -> Result<u32> {
     value
         .as_u64()
@@ -511,18 +604,50 @@ fn parse_step(v: &Value) -> Result<Step> {
             let pair = value.as_array().filter(|a| a.len() == 2).context("request needs [SECTION, SLOT]")?;
             Step::Request(window_slot(&pair[0], "request")?, window_slot(&pair[1], "request")?)
         }
+        "request_field" => Step::RequestField(request_spot(value)?),
+        "request_slider" => {
+            let pair = value
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .context("request_slider needs [\"min\"|\"max\", POSITION or null]")?;
+            let low = match pair[0].as_str() {
+                Some("min") => true,
+                Some("max") => false,
+                _ => bail!("request_slider needs \"min\" or \"max\""),
+            };
+            let position = match &pair[1] {
+                Value::Null => None,
+                v => Some(
+                    v.as_u64()
+                        .filter(|p| *p <= 11)
+                        .context("request_slider's position is a place from 0 to 11, or null")?
+                        as u32,
+                ),
+            };
+            Step::RequestSlider { low, position }
+        }
+        "group_field" => Step::GroupField(group_spot(value)?),
+        "group" => {
+            let pair = value.as_array().filter(|a| a.len() == 2).context("group needs [NAME, \"row\"|\"delete\"]")?;
+            let name = pair[0].as_str().context("group needs the group's name (\"\" for the empty one)")?;
+            let act = match pair[1].as_str() {
+                Some("row") => GroupAct::Row,
+                Some("delete") => GroupAct::Delete,
+                _ => bail!("group needs \"row\" or \"delete\""),
+            };
+            Step::Group(name.to_string(), act)
+        }
         "setting" => Step::Setting(setting_spot(value)?),
         "recipe" => Step::Recipe(name_of(value, "recipe")?),
         "pick" => Step::Pick(name_of(value, "pick")?),
         "craft_tab" => Step::CraftTab(name_of(value, "craft_tab")?),
         "queue" => Step::Queue(window_slot(value, "queue")?),
         "type" => Step::Type(value.as_str().context("type needs the text to type")?.to_string()),
-        "key" => {
-            if value.as_str() != Some("escape") {
-                bail!("key needs escape, not {value}");
-            }
-            Step::Key(KeyCode::Escape)
-        }
+        "key" => match value.as_str() {
+            Some("escape") => Step::Key(KeyCode::Escape),
+            Some("return") => Step::Key(KeyCode::Enter),
+            _ => bail!("key needs escape or return, not {value}"),
+        },
         "shot" => Step::Shot(png_name(value)?),
         "exit" => {
             if value.as_bool() != Some(true) {
@@ -939,13 +1064,55 @@ mod tests {
     }
 
     #[test]
-    fn a_type_step_is_text_and_a_key_step_is_escape_only() {
-        let script = Script::parse(r#"{"steps": [{"type": "gear"}, {"key": "escape"}]}"#).unwrap();
-        assert_eq!(script.steps, vec![Step::Type("gear".into()), Step::Key(KeyCode::Escape)]);
+    fn a_type_step_is_text_and_a_key_step_is_escape_or_return() {
+        let script = Script::parse(r#"{"steps": [{"type": "gear"}, {"key": "escape"}, {"key": "return"}]}"#).unwrap();
+        assert_eq!(
+            script.steps,
+            vec![Step::Type("gear".into()), Step::Key(KeyCode::Escape), Step::Key(KeyCode::Enter)]
+        );
         assert_eq!(Step::Type("gear".into()).to_string(), "type \"gear\"");
         assert_eq!(Step::Key(KeyCode::Escape).to_string(), "key escape");
-        assert!(Script::parse(r#"{"steps": [{"key": "enter"}]}"#).is_err(), "only escape");
+        assert_eq!(Step::Key(KeyCode::Enter).to_string(), "key return");
+        assert!(Script::parse(r#"{"steps": [{"key": "enter"}]}"#).is_err(), "only escape and return");
         assert!(Script::parse(r#"{"steps": [{"type": 5}]}"#).is_err(), "text needs a string");
+    }
+
+    #[test]
+    fn the_request_and_group_dialog_steps_parse_and_read_as_the_log_names_them() {
+        let text = r#"{"steps": [
+            {"request_field": "min"}, {"request_field": "confirm"},
+            {"request_slider": ["max", 6]}, {"request_slider": ["min", null]},
+            {"group_field": "multiplier"}, {"group": ["Ammo", "row"]}, {"group": ["", "row"]}, {"group": ["Ammo", "delete"]}
+        ]}"#;
+        let script = Script::parse(text).unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                Step::RequestField(RequestSpot::Min),
+                Step::RequestField(RequestSpot::Confirm),
+                Step::RequestSlider { low: false, position: Some(6) },
+                Step::RequestSlider { low: true, position: None },
+                Step::GroupField(GroupSpot::Multiplier),
+                Step::Group("Ammo".into(), GroupAct::Row),
+                Step::Group(String::new(), GroupAct::Row),
+                Step::Group("Ammo".into(), GroupAct::Delete),
+            ]
+        );
+        assert_eq!(Step::RequestSlider { low: false, position: Some(6) }.to_string(), "request_slider max 6");
+        assert_eq!(Step::RequestSlider { low: true, position: None }.to_string(), "request_slider min over");
+        assert_eq!(Step::Group("Ammo".into(), GroupAct::Delete).to_string(), "group \"Ammo\" delete");
+        assert_eq!(Step::GroupField(GroupSpot::Name).to_string(), "group_field name");
+        for bad in [
+            r#"{"steps": [{"request_field": "name"}]}"#,
+            r#"{"steps": [{"request_slider": ["mid", 2]}]}"#,
+            r#"{"steps": [{"request_slider": ["min", 12]}]}"#,
+            r#"{"steps": [{"request_slider": ["min"]}]}"#,
+            r#"{"steps": [{"group_field": "colour"}]}"#,
+            r#"{"steps": [{"group": ["Ammo", "open"]}]}"#,
+            r#"{"steps": [{"group": ["Ammo"]}]}"#,
+        ] {
+            assert!(Script::parse(bad).is_err(), "{bad} is not a step");
+        }
     }
 
     #[test]

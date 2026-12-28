@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont};
 use anyhow::anyhow;
@@ -639,9 +640,95 @@ fn end_sizes(total: f64, parts: [(u32, u32); 3], k: f64) -> [f64; 3] {
     [start, (total - start - end).max(0.0), end]
 }
 
+/// How long a notice shows, in seconds, and how long at its end it fades (its last half second).
+pub const NOTICE_TIME: f64 = 2.0;
+const NOTICE_FADE: f64 = 0.5;
+/// A notice's middle is this far above the mouse (interface pixels), and it rises this far while it shows.
+const NOTICE_ABOVE: f64 = 24.0;
+const NOTICE_RISE: f64 = 30.0;
+
+/// A line of text that shows over the windows for a moment, near the mouse (the logistic slots' conflict message). Only
+/// one shows at a time: a new one replaces it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notice {
+    pub text: String,
+    /// The mouse's place when it was made, in window pixels.
+    pub at: (f64, f64),
+    /// When it was made.
+    pub since: Instant,
+}
+
+impl Notice {
+    /// A notice of `text` made at `at` (window pixels) at `now`.
+    pub fn new(text: String, at: (f64, f64), now: Instant) -> Self {
+        Self { text, at, since: now }
+    }
+
+    /// The seconds it has shown at `now`.
+    fn age(&self, now: Instant) -> f64 {
+        now.saturating_duration_since(self.since).as_secs_f64()
+    }
+
+    /// Whether it still shows at `now`.
+    pub fn shown(&self, now: Instant) -> bool {
+        self.age(now) < NOTICE_TIME
+    }
+
+    /// How far it has risen above its place at `now`, in interface pixels, and its opacity: rising 30 over its time,
+    /// with full opacity until the last half second and then fading.
+    pub fn place(&self, now: Instant) -> (f64, f32) {
+        notice_place(self.age(now))
+    }
+}
+
+/// A notice's rise (interface pixels above its middle's start, 24 above the mouse) and opacity after `age` seconds.
+pub fn notice_place(age: f64) -> (f64, f32) {
+    let rise = NOTICE_ABOVE + NOTICE_RISE * (age / NOTICE_TIME).clamp(0.0, 1.0);
+    let alpha = ((NOTICE_TIME - age) / NOTICE_FADE).clamp(0.0, 1.0);
+    (rise, alpha as f32)
+}
+
+/// Draws a notice at its place (window pixels) at interface scale `s`, in the game's default font and white. Nothing
+/// without the font.
+pub fn draw_notice(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    out: &mut Vec<UiQuad>,
+    notice: &Notice,
+    now: Instant,
+    s: f64,
+) {
+    let Some(font) = gui.fonts.get("default-game") else { return };
+    let (rise, alpha) = notice.place(now);
+    let at = TextAt { x: notice.at.0, y: notice.at.1 - rise * s, align: Align::Centre, middle: true };
+    ui.text(renderer, out, font, font.size * s as f32, &notice.text, at, [1.0, 1.0, 1.0, alpha], 0.0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_notice_is_24_above_the_mouse_rises_30_in_two_seconds_and_fades_in_the_last_half_second() {
+        assert_eq!(notice_place(0.0), (24.0, 1.0), "24 above at the start, fully opaque");
+        assert_eq!(notice_place(1.0), (39.0, 1.0), "half way: 15 risen");
+        assert_eq!(notice_place(2.0), (54.0, 0.0), "30 risen at the end, gone");
+        assert_eq!(notice_place(1.5), (46.5, 1.0), "fully opaque until the last half second starts");
+        assert_eq!(notice_place(1.75).1, 0.5, "half faded a quarter of a second into the fade");
+    }
+
+    #[test]
+    fn a_notice_shows_for_two_seconds_from_its_making() {
+        let start = Instant::now();
+        let n = Notice::new("Conflicts with slot 3".into(), (100.0, 200.0), start);
+        assert!(n.shown(start));
+        assert!(n.shown(start + Duration::from_millis(1999)));
+        assert!(!n.shown(start + Duration::from_millis(2000)), "gone at two seconds");
+        let (rise, alpha) = n.place(start + Duration::from_secs(1));
+        assert_eq!((rise, alpha), (39.0, 1.0));
+    }
 
     fn piece(x: u32, y: u32, corner: u32, size: Option<[u32; 2]>, centre: Option<[u32; 4]>) -> Piece {
         Piece {

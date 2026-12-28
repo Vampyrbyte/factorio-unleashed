@@ -174,13 +174,21 @@ impl Open {
 }
 
 /// The picker's window over `slot` (its rectangle in window pixels), inside a window of `size` pixels with a quickbar
-/// `bar_height` high at the bottom, at window scale `scale`, with the places of `shape`. Returns the window's rectangle
-/// and the scale it is drawn at: the window's scale, or less when the chooser's size doesn't fit (its width in the
-/// window, its height above the bar). Its top left is at the slot's bottom left when the whole height fits between
-/// there and the quickbar's top, else its bottom left is at the slot's top left. Then it is moved in from the right
-/// edge and kept on the window: at least 0 on each side.
-pub fn window(slot: [f64; 4], size: (u32, u32), scale: f64, bar_height: f64, shape: Shape) -> ([f64; 4], f64) {
-    let height = chooser::height(shape);
+/// `bar_height` high at the bottom, at window scale `scale`, with the places of `shape`, and `extra` interface pixels
+/// more height under its grid (the request's bottom part; 0 for the pickers). Returns the window's rectangle and the
+/// scale it is drawn at: the window's scale, or less when the chooser's size doesn't fit (its width in the window, its
+/// height above the bar). Its top left is at the slot's bottom left when the whole height fits between there and the
+/// quickbar's top, else its bottom left is at the slot's top left. Then it is moved in from the right edge and kept on
+/// the window: at least 0 on each side.
+pub fn window(
+    slot: [f64; 4],
+    size: (u32, u32),
+    scale: f64,
+    bar_height: f64,
+    shape: Shape,
+    extra: f64,
+) -> ([f64; 4], f64) {
+    let height = chooser::height(shape) + extra;
     let room = f64::from(size.1) - bar_height;
     let fit = scale.min(f64::from(size.0) / chooser::WIDTH).min(room / height);
     let (w, h) = (chooser::WIDTH * fit, height * fit);
@@ -211,6 +219,8 @@ pub struct View<'a> {
     pub cursor: Option<(f64, f64)>,
     /// The title's words (`set-filter`).
     pub title: &'a str,
+    /// Interface pixels more height under the grid (see [`window`]): 0 for the pickers.
+    pub extra: f64,
 }
 
 /// What a drawing of the picker depends on: when it differs from the last, the picker is drawn again.
@@ -228,6 +238,7 @@ struct Key {
     chosen: Option<String>,
     taken: Vec<String>,
     title: String,
+    extra: f64,
     /// The pictures that have come (`Ui::arrivals`): cells drawn without theirs are drawn again.
     arrivals: u64,
 }
@@ -248,7 +259,7 @@ impl Window {
             return changed;
         };
         let shape = shape(view.source, view.items.pages());
-        let (rect, scale) = window(view.slot, view.size, view.scale, view.bar_height, shape);
+        let (rect, scale) = window(view.slot, view.size, view.scale, view.bar_height, shape, view.extra);
         let grid = chooser::grid(rect, scale, view.items.pages(), view.panel, shape);
         let key = Key {
             size: view.size,
@@ -263,6 +274,7 @@ impl Window {
             chosen: view.chosen.map(String::from),
             taken: view.taken.to_vec(),
             title: view.title.to_string(),
+            extra: view.extra,
             arrivals: ui.arrivals,
         };
         if self.drawn.as_ref() == Some(&key) {
@@ -292,7 +304,7 @@ fn draw(
     out: &mut Vec<UiQuad>,
 ) {
     let shape = key.shape;
-    let (rect, s) = window(view.slot, view.size, view.scale, view.bar_height, shape);
+    let (rect, s) = window(view.slot, view.size, view.scale, view.bar_height, shape, view.extra);
     inventory::frame(ui, out, gui, rect, &[chooser::panel(rect, s, shape)], s);
     if let Some(font) = gui.fonts.get("heading-1") {
         let at = [rect[0] + chooser::INSET * s, rect[1] + chooser::TITLE_MIDDLE * s];
@@ -435,7 +447,7 @@ mod tests {
 
     #[test]
     fn the_window_is_the_chooser_s_size_above_the_slot_and_on_the_window() {
-        let at = |slot: [f64; 4], shape| window(slot, (1856, 1016), 1.0, 96.0, shape);
+        let at = |slot: [f64; 4], shape| window(slot, (1856, 1016), 1.0, 96.0, shape, 0.0);
         assert_eq!(at([1088.0, 566.0, 40.0, 40.0], FULL), ([1088.0, 18.0, 448.0, 548.0], 1.0));
         assert_eq!(at([1146.0, 528.0, 40.0, 40.0], FULL).0[1], 0.0, "no higher than the top");
         assert_eq!(at([1700.0, 566.0, 40.0, 40.0], FULL).0[0], 1408.0, "no further right than the edge");
@@ -446,25 +458,29 @@ mod tests {
     #[test]
     fn the_window_shrinks_to_fit_above_the_quickbar_and_within_the_width() {
         // 800 by 600 with a bar of 96: the height is the limit (504 of the 548), and the window is at the top.
-        let (rect, scale) = window([100.0, 300.0, 40.0, 40.0], (800, 600), 1.0, 96.0, FULL);
+        let (rect, scale) = window([100.0, 300.0, 40.0, 40.0], (800, 600), 1.0, 96.0, FULL, 0.0);
         assert!((scale - 504.0 / 548.0).abs() < 1e-9);
         assert_eq!(rect[1], 0.0, "from the top");
         assert!((rect[1] + rect[3] - 504.0).abs() < 1e-9, "its bottom is the quickbar's top");
         assert!((rect[2] - 448.0 * scale).abs() < 1e-9, "and as wide as its scale");
         // A narrow window: the width is the limit.
-        let (_, narrow) = window([10.0, 500.0, 40.0, 40.0], (400, 1016), 1.0, 96.0, FULL);
+        let (_, narrow) = window([10.0, 500.0, 40.0, 40.0], (400, 1016), 1.0, 96.0, FULL, 0.0);
         assert!((narrow - 400.0 / 448.0).abs() < 1e-9);
         // The window's own scale is the most it is drawn at.
-        assert_eq!(window([1088.0, 566.0, 40.0, 40.0], (1856, 1016), 0.5, 96.0, FULL).1, 0.5);
+        assert_eq!(window([1088.0, 566.0, 40.0, 40.0], (1856, 1016), 0.5, 96.0, FULL, 0.0).1, 0.5);
+        // The request's extra height (64) is added below the grid: the window is 64 taller, and no wider.
+        let (rect, _) = window([1088.0, 566.0, 40.0, 40.0], (1856, 1016), 1.0, 96.0, FULL, 64.0);
+        assert_eq!(rect[3], 548.0 + 64.0, "the chooser's height plus the extra");
+        assert_eq!(rect[2], 448.0);
     }
 
     #[test]
     fn a_window_of_three_rows_and_one_tab_row_is_448_by_268_and_with_no_tabs_276_for_five() {
         let three = Shape { tab_rows: 1, rows: 3 };
-        let (rect, _) = window([946.0, 554.0, 40.0, 40.0], (1856, 1016), 1.0, 96.0, three);
+        let (rect, _) = window([946.0, 554.0, 40.0, 40.0], (1856, 1016), 1.0, 96.0, three, 0.0);
         assert_eq!(rect, [946.0, 594.0, 448.0, 268.0]);
         let fluids = Shape { tab_rows: 0, rows: 5 };
-        let (rect, _) = window([946.0, 554.0, 40.0, 40.0], (1856, 1016), 1.0, 96.0, fluids);
+        let (rect, _) = window([946.0, 554.0, 40.0, 40.0], (1856, 1016), 1.0, 96.0, fluids, 0.0);
         assert_eq!((rect[2], rect[3]), (448.0, 276.0));
     }
 
@@ -474,7 +490,7 @@ mod tests {
         let pages = items.pages();
         let slot = [946.0, 554.0, 40.0, 40.0];
         let offset = |shape: Shape| {
-            let (rect, scale) = window(slot, (1856, 1016), 1.0, 96.0, shape);
+            let (rect, scale) = window(slot, (1856, 1016), 1.0, 96.0, shape, 0.0);
             let grid = chooser::grid(rect, scale, pages, &Panel::default(), shape);
             grid.cell(0, 0)[1] - rect[1]
         };

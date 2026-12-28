@@ -738,7 +738,7 @@ fn draw(
 /// The search field's text, the end of it when it is too wide, and its caret (1 pixel) after it while the keyboard is in
 /// it. `rect` is the field in window pixels.
 #[allow(clippy::too_many_arguments)]
-fn field_text(
+pub(crate) fn field_text(
     ui: &mut Ui,
     renderer: &mut Renderer,
     font: &FontStyle,
