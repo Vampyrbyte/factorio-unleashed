@@ -1938,6 +1938,20 @@ end
 
 -- Builds one entity entry of a setup's `place` list relative to the tile (cx, cy). An entry that doesn't
 -- build is added to `missing`. A ghost entry builds a ghost of the entity instead.
+-- Puts a `place` entry's equipment into a vehicle's grid, each piece at its cell. A piece the grid refuses is added to
+-- `missing` as "equipment NAME".
+local function grid_items(e, list, missing)
+  local okg, grid = pcall(function() return e.grid end)
+  for _, entry in ipairs(list) do
+    local name = tostring(entry[1])
+    local at = { x = math.floor(tonumber(entry[2]) or 0), y = math.floor(tonumber(entry[3]) or 0) }
+    local ok, got = pcall(function() return okg and grid and grid.put { name = name, position = at } end)
+    if not ok or not got then
+      missing[#missing + 1] = "equipment " .. name
+    end
+  end
+end
+
 local function place_entity(surface, cx, cy, p, missing)
   local args = {
     name = tostring(p.name),
@@ -1970,6 +1984,10 @@ local function place_entity(surface, cx, cy, p, missing)
     if p.ghost ~= true then
       insert_items(e, p.insert, missing)
     end
+    -- A vehicle's equipment, each piece at its cell: "grid": [[NAME, X, Y], ...] (a ghost has no grid).
+    if type(p.grid) == "table" and p.ghost ~= true then
+      grid_items(e, p.grid, missing)
+    end
     -- Its health, a fraction of its full health, once it's built (a ghost has none).
     if tonumber(p.health) and p.ghost ~= true then
       local ok = pcall(function() e.health = tonumber(p.health) * e.max_health end)
@@ -1987,6 +2005,7 @@ local function place_entity(surface, cx, cy, p, missing)
       table.insert(storage.blasts, { tick = game.tick + tonumber(p.blast_after), surface = surface.index, position = e.position })
     end
   end
+  return ok and e or nil
 end
 
 -- Lays one item on the ground at the entry's spot (one with "stack", the item's name; see play_setup).
@@ -2003,14 +2022,23 @@ end
 -- Builds each entry of a setup's `place` list: an entity, a tile entry (one with "tile", see place_floor), or an
 -- item on the ground (one with "stack", see place_item_on_ground).
 local function place_entities(surface, cx, cy, list, missing)
+  local fluids = {}
   for _, p in ipairs(list or {}) do
     if p.tile ~= nil then
       place_floor(surface, cx, cy, p, missing)
     elseif p.stack ~= nil then
       place_item_on_ground(surface, cx, cy, p, missing)
     else
-      place_entity(surface, cx, cy, p, missing)
+      local e = place_entity(surface, cx, cy, p, missing)
+      if e and type(p.fluid) == "table" then
+        fluids[#fluids + 1] = { e = e, name = tostring(p.fluid[1]), amount = tonumber(p.fluid[2]) or 0 }
+      end
     end
+  end
+  -- A fluid is set once every entity is in place: a pipeline's share is the box it is set in.
+  for _, f in ipairs(fluids) do
+    local ok = pcall(function() f.e.set_fluid(1, { name = f.name, amount = f.amount }) end)
+    if not ok then missing[#missing + 1] = "fluid " .. f.name end
   end
 end
 
@@ -2062,13 +2090,39 @@ local function keep_health()
   end
 end
 
+-- Cancels everything in the character's crafting queue, from its last entry, as a player's cancel does: the
+-- ingredients go back to the character (and the prerequisites with them). Errors are left out (pcall).
+local function cancel_crafting(character)
+  local ok, queue = pcall(function() return character.crafting_queue end)
+  if not ok or not queue then return end
+  for i = #queue, 1, -1 do
+    pcall(character.cancel_crafting, { index = i, count = queue[i].count })
+  end
+end
+
+-- The character's crafting queue as [[NAME, COUNT, PREREQUISITE], ...] in the queue's order (the entry being made
+-- first). Empty when there is none.
+local function queue_state(character)
+  local out = {}
+  local ok, queue = pcall(function() return character and character.crafting_queue end)
+  if ok and queue then
+    for _, entry in ipairs(queue) do
+      local recipe = type(entry.recipe) == "table" and entry.recipe.name or entry.recipe
+      out[#out + 1] = { tostring(recipe), entry.count, entry.prerequisite and true or false }
+    end
+  end
+  return out
+end
+
 -- {"t":"setup","research":true,"items":[[name, count], ...],"quickbar":[name or "", ...],
 --  "clear":R,"place":[{"name":N,"dx":DX,"dy":DY,"dir":D,"type":T,"ghost":G}, ...],"x":X,"y":Y}: gets player 1
 -- ready for a play case: every technology researched, the items in its character's main inventory, and
--- the quickbar's first slots (page 1 first) set to the names given ("" leaves a slot alone).
+-- the quickbar's first slots (page 1 first) set to the names given ("" leaves a slot alone). A setup with a
+-- "quickbar" key, even [], first clears all 100 quickbar slots and puts rows 1 and 2 on pages 1 and 2.
 -- "clear" (a number R) clears the square of R tiles either side of the tile (X,Y) to grass, and "place"
 -- builds each entity at (X+DX, Y+DY), facing D (defines.direction: 0 north, 4 east, 8 south, 12 west,
--- default 0); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead; M true
+-- default 0); "insert" ([[NAME, COUNT], ...]) puts those items into the entity once it is built (a chest's
+-- contents); T, "input" or "output", is for undergrounds only; G true builds a ghost of N instead; M true
 -- orders the entity's deconstruction (its red cross, as the player's own mark), not for a ghost.
 -- A, a number, sets the amount of a resource such as iron-ore ("amount":A in an entry), and "way" the piece of a
 -- cliff ("west-to-east"), whose spot must be on the cliffs' grid of 4 tiles. "blast_after":N throws a cliff explosive at
@@ -2084,9 +2138,14 @@ end
 -- A `place` entity may have "recipe": NAME, set on it with set_recipe after it is built (a crafting machine's
 -- recipe). One that can't be set is added to `missing` as "recipe NAME".
 -- Each item named in `items` is first taken out of the main inventory altogether, so the count it ends with is the
--- setup's own, not what an earlier case left there.
+-- setup's own, not what an earlier case left there. A setup with `items` also empties the character's trash and
+-- clears the filters of its main inventory's slots. It also cancels the character's crafting queue (cancel_crafting).
+-- Every setup sets the character's crafting speed modifier to its "craft_speed" (a number; 0 when none), so -0.99
+-- keeps the crafts from finishing while the case runs.
 -- It also calms the enemies within 200 tiles of the spot (calm_enemies), so no attack disturbs the case.
 -- A `place` entity may have "force": "enemy", built for the enemy force instead of the player's.
+-- A `place` entity may have "fluid": [NAME, AMOUNT]: after every entry is placed, its box 1 (its share of its pipeline)
+-- is set to that fluid with set_fluid (one that can't be set is added to `missing` as "fluid NAME").
 -- "guns": [[GUN, AMMO, COUNT], ...] sets the character's guns (see set_guns). "fight": true turns the cease-fires
 -- between the player and the enemy off after calm_enemies, and sets the player's bullet and grenade
 -- modifiers to 0 (fight_enemies).
@@ -2125,10 +2184,22 @@ local function play_setup(msg)
   calm_enemies(player.surface, cx, cy)
   if msg.fight then fight_enemies() end
   place_entities(player.surface, cx, cy, msg.place, missing)
+  -- Every setup crafts at the game's speed unless it says otherwise (craft_speed; a case sets -0.99 to keep crafts
+  -- from finishing while it runs). A setup with items first cancels the character's crafting queue, so that the
+  -- ingredients come back before the items are counted.
+  pcall(function() player.character.character_crafting_speed_modifier = tonumber(msg.craft_speed) or 0 end)
+  if msg.items ~= nil then cancel_crafting(player.character) end
   for _, it in ipairs(msg.items or {}) do
     local name = tostring(it[1])
     local had = inventory.get_item_count(name)
     if had > 0 then inventory.remove { name = name, count = had } end
+  end
+  if msg.only_items then
+    -- Nothing but the setup's items: what earlier cases left would shift the sorted slot numbers.
+    for i = 1, #inventory do
+      pcall(inventory.set_filter, i, nil)
+    end
+    inventory.clear()
   end
   for _, it in ipairs(msg.items or {}) do
     local name, count = tostring(it[1]), tonumber(it[2]) or 1
@@ -2136,6 +2207,22 @@ local function play_setup(msg)
     if not ok or got < count then
       missing[#missing + 1] = name
     end
+  end
+  if msg.items ~= nil then
+    -- A setup with items starts the character's trash empty and with no slot filters, as the window's cases need.
+    local trash = player.character and player.character.get_inventory(defines.inventory.character_trash)
+    if trash then trash.clear() end
+    for i = 1, #inventory do
+      pcall(inventory.set_filter, i, nil)
+    end
+  end
+  if msg.quickbar ~= nil then
+    -- A setup with a quickbar starts from an empty one: all 100 slots cleared, rows 1 and 2 on pages 1 and 2.
+    for i = 1, 100 do
+      pcall(player.set_quick_bar_slot, math.ceil(i / 10), (i - 1) % 10 + 1, nil)
+    end
+    pcall(player.set_active_quick_bar_page, 1, 1)
+    pcall(player.set_active_quick_bar_page, 2, 2)
   end
   for i, name in ipairs(msg.quickbar or {}) do
     if name ~= "" then
@@ -2201,6 +2288,264 @@ end
 -- "force" field. "gun" is the name of the character's selected gun, left out when there is none.
 -- "stands" is {"dx","dy"}, the character's position in tiles from the tile's corner, left out without one.
 -- "character" is the character's unit number, 0 when there is none (a respawn gives a new one).
+-- "quickbar" is {"N": NAME} for each filled quickbar slot N (1 to 100: page 1's slots, then page 2's, ...), and
+-- "quickbar_pages" is the pages of rows 1 and 2 (a list). Both are read from the game, as the player has them.
+-- "trash" is {NAME: COUNT} for the character's trash slots; "slots" is {"N": [NAME, COUNT]} for each filled slot N of
+-- the main inventory; "filters" is {"N": NAME} for each main slot with a filter. All are read from the game.
+-- "queue" is the character's crafting queue as [[NAME, COUNT, PREREQUISITE], ...] (see queue_state).
+-- With "chest", a [dx, dy], the reply has "chest_slots" ({"N": [NAME, COUNT]} for the filled slots of the chest at
+-- (X + dx, Y + dy), as "slots" does) and "chest_bar" (the chest's limit as its usable slots: get_bar() - 1). Both are
+-- left out when the request has no "chest", and nil when there is no chest there.
+local function quickbar_state(player)
+  local items = {}
+  for i = 1, 100 do
+    local ok, slot = pcall(player.get_quick_bar_slot, math.ceil(i / 10), (i - 1) % 10 + 1)
+    -- An empty slot answers nil; one with something that isn't an item filter has no name.
+    local okn, name = pcall(function() return slot and slot.filter and slot.filter.name end)
+    if ok and okn and name then items[tostring(i)] = name end
+  end
+  local pages = {}
+  for row = 1, 2 do
+    local ok, page = pcall(player.get_active_quick_bar_page, row)
+    pages[row] = ok and page or row
+  end
+  return items, pages
+end
+
+-- The character's trash contents as {NAME: COUNT}, its main inventory's filled slots as {"N": [NAME, COUNT]}, and the
+-- main inventory's slot filters as {"N": NAME} (filtered slots only). Read by pcall where the game may refuse.
+local function inventory_state(player)
+  local character = player.character
+  local trash, slots, filters = {}, {}, {}
+  local main = character and character.get_main_inventory()
+  if main then
+    for i = 1, #main do
+      local stack = main[i]
+      if stack.valid_for_read then slots[tostring(i)] = { stack.name, stack.count } end
+      local okf, filter = pcall(main.get_filter, i)
+      if okf and filter then
+        local name = type(filter) == "table" and filter.name or filter
+        filters[tostring(i)] = type(name) == "string" and name or name.name
+      end
+    end
+  end
+  local okt, tr = pcall(function() return character and character.get_inventory(defines.inventory.character_trash) end)
+  if okt and tr then
+    for _, it in ipairs(tr.get_contents()) do
+      trash[it.name] = (trash[it.name] or 0) + it.count
+    end
+  end
+  return trash, slots, filters
+end
+
+-- The chest at the tile (x, y) as its filled slots {"N": [NAME, COUNT]} and its limit: get_bar() - 1, the slots that
+-- take items (the whole chest's count when there is no limit). Both nil when no container is there. Read by pcall,
+-- as the other inventories are.
+local function chest_state(surface, x, y)
+  local found = surface.find_entities_filtered {
+    area = { { x, y }, { x + 1, y + 1 } },
+    type = { "container", "logistic-container" },
+  }
+  local e = found[1]
+  if not e then return nil, nil end
+  local slots = {}
+  local okc, inv = pcall(function() return e.get_inventory(defines.inventory.chest) end)
+  if not okc or not inv then return {}, nil end
+  for i = 1, #inv do
+    local stack = inv[i]
+    if stack.valid_for_read then slots[tostring(i)] = { stack.name, stack.count } end
+  end
+  local okb, bar = pcall(function() return inv.get_bar() end)
+  return slots, (okb and bar) and bar - 1 or nil
+end
+
+-- A filter's item name: from a string, or a table (or object) whose name is a string or a prototype (its name is
+-- taken). Nil for anything else.
+local function filter_name(filter)
+  if type(filter) == "string" then return filter end
+  local ok, name = pcall(function()
+    local n = filter.name
+    if type(n) == "string" then return n end
+    return n.name
+  end)
+  return ok and type(name) == "string" and name or nil
+end
+
+-- An inserter's settings: its filters ({"N": NAME}, the set ones), whether it uses them, their mode and its hand size.
+-- Each read by pcall, as a version may not have it.
+local function inserter_settings(e)
+  local filters = {}
+  local okc, count = pcall(function() return e.filter_slot_count end)
+  for i = 1, (okc and count or 0) do
+    local okf, filter = pcall(function() return e.get_filter(i) end)
+    local name = okf and filter_name(filter)
+    if name then filters[tostring(i)] = name end
+  end
+  local oku, use = pcall(function() return e.use_filters end)
+  local okm, mode = pcall(function() return e.inserter_filter_mode end)
+  local oks, size = pcall(function() return e.inserter_stack_size_override end)
+  return {
+    filters = filters, use = oku and use == true, mode = okm and mode or "",
+    size = oks and tonumber(size) or 0,
+  }
+end
+
+-- A splitter's settings: its input and output priorities ("none", "left" or "right") and its filter's name ("" for
+-- none). Each read by pcall.
+local function splitter_settings(e)
+  local oki, input = pcall(function() return e.splitter_input_priority end)
+  local oko, output = pcall(function() return e.splitter_output_priority end)
+  local okf, filter = pcall(function() return e.splitter_filter end)
+  return {
+    input = oki and input or "", output = oko and output or "", filter = okf and filter_name(filter) or "",
+  }
+end
+
+-- A turret's targets: the names of its priority targets, in order, and whether it ignores the unlisted ones. Each read
+-- by pcall, as a version may not have them.
+local function turret_settings(e)
+  local list = {}
+  local okp, targets = pcall(function() return e.priority_targets end)
+  for _, proto in ipairs(okp and targets or {}) do
+    list[#list + 1] = type(proto) == "string" and proto or proto.name
+  end
+  local oki, ignore = pcall(function() return e.ignore_unprioritised_targets end)
+  return { targets = list, ignore = oki and ignore == true }
+end
+
+-- A pump's filter: the name of its fluid filter ("" for none). Read by pcall.
+local function pump_settings(e)
+  local okf, filter = pcall(function() return e.get_fluid_filter(1) end)
+  return { filter = okf and filter_name(filter) or "" }
+end
+
+-- A storage tank's or pipe's fluid: the entity's own (its box 1), else its pipeline's, and their amounts in whole units
+-- (rounded): `amount` the entity's own and `pipeline` its pipeline's. Read by pcall.
+local function tank_settings(e)
+  local okf, own = pcall(function() return e.get_fluid(1) end)
+  local okp, pipe = pcall(function() return e.has_fluid_segment(1) and e.get_fluid_segment_fluid(1) or nil end)
+  own = okf and own or nil
+  pipe = okp and pipe or nil
+  local src = own or pipe
+  return {
+    fluid = src and src.name or "",
+    amount = math.floor(((own and own.amount) or 0) + 0.5),
+    pipeline = math.floor(((pipe and pipe.amount) or 0) + 0.5),
+  }
+end
+
+-- The turret types: the ammo, electric and fluid turrets. An electric or fluid turret has no inventories of its own.
+local TURRET_TYPES = { ["ammo-turret"] = true, ["electric-turret"] = true, ["fluid-turret"] = true }
+
+-- The machine at [dx, dy] of the request, as its places: {role: {"N": [NAME, COUNT]}} for input, output, fuel, burnt
+-- and modules (a place with nothing is left out), and its recipe's name ("" for none). Each inventory is read by pcall,
+-- as a type may not have it. An inserter's, a splitter's, a turret's or a pump's settings are its third value (see the
+-- readers above), else nil. Nil when there is no entity there.
+-- A vehicle's equipment as a list of [NAME, X, Y] (each piece's top left cell), by row and then by column. A grid
+-- with no pieces is an empty list.
+local function vehicle_grid(e)
+  local list = {}
+  local ok, pieces = pcall(function() return e.grid.equipment end)
+  for _, piece in ipairs(ok and pieces or {}) do
+    list[#list + 1] = { piece.name, math.floor(piece.position.x), math.floor(piece.position.y) }
+  end
+  table.sort(list, function(a, b)
+    if a[3] ~= b[3] then return a[3] < b[3] end
+    return a[2] < b[2]
+  end)
+  return list
+end
+
+local function machine_state(surface, x, y)
+  local found = surface.find_entities_filtered {
+    area = { { x, y }, { x + 1, y + 1 } },
+    type = {
+      "assembling-machine", "furnace", "lab", "mining-drill", "boiler", "reactor", "ammo-turret", "electric-turret",
+      "fluid-turret", "car", "inserter", "splitter", "lane-splitter", "pump", "storage-tank", "pipe", "pipe-to-ground",
+    },
+  }
+  local e = found[1]
+  if not e then return nil, nil end
+  -- The slots of the first of these inventories that this version of the game and this entity have.
+  local function places(names)
+    local out = {}
+    for _, name in ipairs(names or {}) do
+      local ok, inv = pcall(function() return e.get_inventory(defines.inventory[name]) end)
+      if ok and inv then
+        for i = 1, #inv do
+          local stack = inv[i]
+          if stack.valid_for_read then out[tostring(i)] = { stack.name, stack.count } end
+        end
+        return out
+      end
+    end
+    return out
+  end
+  local names = ({
+    ["assembling-machine"] = {
+      input = { "crafter_input", "assembling_machine_input" },
+      output = { "crafter_output", "assembling_machine_output" },
+      modules = { "crafter_modules", "assembling_machine_modules" },
+    },
+    furnace = {
+      input = { "crafter_input", "furnace_source" },
+      output = { "crafter_output", "furnace_result" },
+      modules = { "crafter_modules", "furnace_modules" },
+    },
+    lab = { input = { "lab_input" }, modules = { "lab_modules" } },
+    ["mining-drill"] = { modules = { "mining_drill_modules" } },
+    boiler = {},
+    reactor = {},
+    ["ammo-turret"] = { turret_ammo = { "turret_ammo" } },
+    ["electric-turret"] = {},
+    ["fluid-turret"] = {},
+    car = { car_ammo = { "car_ammo" }, trunk = { "car_trunk" } },
+    inserter = {},
+    splitter = {},
+    ["lane-splitter"] = {},
+    pump = {},
+    ["storage-tank"] = {},
+    pipe = {},
+    ["pipe-to-ground"] = {},
+  })[e.type]
+  -- An ammo turret's ammo is the inventory number of its fuel, so it has no fuel or burnt slots of its own.
+  local turret = e.type == "ammo-turret"
+  local slots = {
+    input = places(names.input),
+    output = places(names.output),
+    fuel = turret and {} or places({ "fuel" }),
+    burnt = turret and {} or places({ "burnt_result" }),
+    modules = places(names.modules),
+    turret_ammo = places(names.turret_ammo),
+    car_ammo = places(names.car_ammo),
+    trunk = places(names.trunk),
+  }
+  local okr, recipe = pcall(function() return e.get_recipe() end)
+  local settings
+  if e.type == "inserter" then
+    settings = inserter_settings(e)
+  elseif e.type == "splitter" or e.type == "lane-splitter" then
+    settings = splitter_settings(e)
+  elseif TURRET_TYPES[e.type] then
+    settings = turret_settings(e)
+  elseif e.type == "pump" then
+    settings = pump_settings(e)
+  elseif e.type == "storage-tank" or e.type == "pipe" or e.type == "pipe-to-ground" then
+    settings = tank_settings(e)
+  end
+  -- A vehicle's grid (its pieces, see vehicle_grid) and whether its logistics run while it moves (in the settings).
+  -- A thing with no grid gives nil for both.
+  local okg, has_grid = pcall(function() return e.grid ~= nil end)
+  local grid
+  if okg and has_grid then
+    grid = vehicle_grid(e)
+    settings = settings or {}
+    local okl, on = pcall(function() return e.enable_logistics_while_moving end)
+    settings.logistics = okl and on == true
+  end
+  return slots, (okr and recipe) and recipe.name or "", settings, grid
+end
+
 local function state(msg)
   local player = game.get_player(1)
   if not player then
@@ -2277,9 +2622,26 @@ local function state(msg)
   local slot = guns and index and guns[index]
   if slot and slot.valid_for_read then gun = slot.name end
   local unit = character and character.unit_number or 0
+  local quickbar, quickbar_pages = quickbar_state(player)
+  local trash, slots, filters = inventory_state(player)
+  -- The chest at [dx, dy] of the request, when it is asked for: its slots and its limit.
+  local chest_slots, chest_bar
+  if type(msg.chest) == "table" then
+    chest_slots, chest_bar = chest_state(player.surface, cx + math.floor(tonumber(msg.chest[1]) or 0),
+      cy + math.floor(tonumber(msg.chest[2]) or 0))
+  end
+  -- The machine at [dx, dy] of the request, when it is asked for: its places and its recipe.
+  local machine_slots, machine_recipe, machine_settings, machine_grid
+  if type(msg.machine) == "table" then
+    machine_slots, machine_recipe, machine_settings, machine_grid = machine_state(player.surface,
+      cx + math.floor(tonumber(msg.machine[1]) or 0), cy + math.floor(tonumber(msg.machine[2]) or 0))
+  end
   return {
     t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
-    character = unit,
+    machine_slots = machine_slots, machine_recipe = machine_recipe, machine_settings = machine_settings,
+    machine_grid = machine_grid,
+    character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages, trash = trash, slots = slots,
+    filters = filters, queue = queue_state(character), chest_slots = chest_slots, chest_bar = chest_bar,
     -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.
     stands = character and { dx = round256(character.position.x - cx), dy = round256(character.position.y - cy) } or nil,
   }
