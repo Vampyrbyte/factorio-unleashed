@@ -2396,7 +2396,7 @@ impl App {
         let screen = self.chest_screen()?;
         let bar = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar();
         let machine = machine_rows(game, screen, 0.0, &self.setting_widths);
-        Some(chest::Geometry::new(
+        Some(chest::Geometry::with_logistics(
             renderer.size(),
             window.scale_factor(),
             game.world.main_slots.len() as u32,
@@ -2405,6 +2405,7 @@ impl App {
             &Parts::of(screen),
             game.world.screen_slots.len() as u32,
             screen.bar.is_some(),
+            screen.logistics.as_ref().map(|l| (l, self.logistics_scroll)),
         ))
     }
 

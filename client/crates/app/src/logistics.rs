@@ -11,7 +11,7 @@ use unleashed_render::{Renderer, UiQuad};
 use crate::hand::Slot;
 use crate::inventory::{self, SLOT, TITLE_COLOUR, label};
 use crate::tooltip;
-use crate::ui::{Align, ICON, SLOT_INSET, TextAt, Ui, WHITE, short_count};
+use crate::ui::{Align, BLACK, ICON, SLOT_INSET, TextAt, Ui, WHITE, short_count};
 
 /// The panel's width (the same as the other panels').
 pub const WIDTH: f64 = inventory::PANEL_W;
@@ -39,6 +39,10 @@ const BIN_X: f64 = 380.0;
 const BIN: f64 = 28.0;
 /// The pencil's size, and its gap after the name.
 const PENCIL: f64 = 16.0;
+/// What a slot's look is multiplied by while its section or the logistics are off (measured: 45 becomes 31).
+const OFF_SLOT: [f32; 4] = [0.69, 0.69, 0.69, 1.0];
+/// The pencil's picture in its button.
+const PENCIL_PICTURE: f64 = 10.0;
 const PENCIL_GAP: f64 = 3.0;
 /// The "Add section" button: x 16, width 392, height 28, and its top `ADD_BELOW` below the sections' height.
 const ADD_X: f64 = 16.0;
@@ -117,18 +121,24 @@ pub fn list_height(content: f64, other: f64, rows: u32) -> f64 {
     (content + SLOT).max(other - 188.0 + 80.0 - SLOT * f64::from(rows))
 }
 
-/// The list's height when the window is `over` interface pixels too tall for the screen: `list` less `over`, rounded
-/// down to whole rows (40 pixels), and at least 200 (only then does the window shrink). Whole rows mean no row is cut
-/// at the list's edge. `over` at or below 0 keeps `list`.
-pub fn fit_height(list: f64, over: f64) -> f64 {
-    if over > 0.0 { (((list - over) / SLOT).floor() * SLOT).max(MIN_LIST) } else { list }
+/// The list's height for a content of `content` when the window is `over` interface pixels too tall for the screen: its
+/// own height (see [`list_height`]) less `over`, but not less than what the other panels leave it, as they don't get
+/// shorter. When the content then has to scroll, the height is rounded down to whole rows (40 pixels), so that no row
+/// is cut at the list's edge, and is at least 200 (only then does the window shrink).
+pub fn fit_height(content: f64, other: f64, rows: u32, over: f64) -> f64 {
+    let own = list_height(content, other, rows);
+    if over <= 0.0 {
+        return own;
+    }
+    let list = (own - over).max(list_height(-SLOT, other, rows));
+    if content + SLOT <= list { list } else { ((list / SLOT).floor() * SLOT).max(MIN_LIST) }
 }
 
 /// The bottom of the panel's content (panel pixels) for a content of `content` with `trash` trash slots, the other
 /// panels' bottom `other` and the window's `over` (see [`list_height`] and [`fit_height`]).
 pub fn bottom_for(content: f64, other: f64, trash: u32, over: f64) -> f64 {
     let rows = trash_rows(trash);
-    let list = fit_height(list_height(content, other, rows), over);
+    let list = fit_height(content, other, rows, over);
     LIST_TOP + list + TRASH_LABEL_GAP + SLOT * f64::from(rows)
 }
 
@@ -165,7 +175,7 @@ impl Geometry {
     /// scroll.
     pub fn new(sections: &[Section], trash: u32, other: f64, over: f64, scroll: f64) -> Self {
         let content = content_height(sections);
-        let list = fit_height(list_height(content, other, trash_rows(trash)), over);
+        let list = fit_height(content, other, trash_rows(trash), over);
         let scroll = scroll.clamp(0.0, scroll_max(content, list));
         let mut top = LIST_TOP - scroll;
         let mut bands = Vec::with_capacity(sections.len());
@@ -490,21 +500,28 @@ pub fn draw(
     if let Some(frame) = gui.frames.get("subheader_frame") {
         ui.look(out, &frame.look, place([0.0, 0.0, WIDTH, HEAD]), scale);
     }
-    // The two checkboxes, with their labels in the title colour and bold.
+    // The two checkboxes: the first one's label is in the title colour and bold, the second one's is plain. The second's
+    // words stand before any section of the game's file.
     let switches = [
-        (LOGISTICS_MIDDLE, logistics.on, "vehicle-logistics-and-trash", view.hit == Some(Hit::Logistics)),
+        (
+            LOGISTICS_MIDDLE,
+            logistics.on,
+            ("gui-logistic", "vehicle-logistics-and-trash"),
+            view.hit == Some(Hit::Logistics),
+        ),
         (
             TRASH_MIDDLE,
             logistics.trash_unrequested,
-            "trash-not-requested-items",
+            ("", "trash-not-requested-items"),
             view.hit == Some(Hit::TrashUnrequested),
         ),
     ];
-    for (middle, on, key, hovered) in switches {
+    for (middle, on, (section, key), hovered) in switches {
         checkbox(ui, out, gui, place([12.0, middle - BOX / 2.0, BOX, BOX]), on, hovered, scale);
-        if let Some(font) = bold {
-            let text = view.words.ui("gui-logistic", key);
-            label(ui, renderer, out, font, point(34.0, middle), text, TITLE_COLOUR, scale);
+        let (font, colour) = if section.is_empty() { (plain, WHITE) } else { (bold, TITLE_COLOUR) };
+        if let Some(font) = font {
+            let text = view.words.ui(section, key);
+            label(ui, renderer, out, font, point(34.0, middle), text, colour, scale);
         }
     }
     // The list: a deep frame, and the sections whose rectangles lie wholly in it.
@@ -539,8 +556,12 @@ pub fn draw(
             if band.manual {
                 let name_w = bold.map_or(0.0, |f| f64::from(ui.text_width(f, f.size * scale as f32, &name)) / scale);
                 let pencil = Geometry::pencil(band, NAME_X + name_w + PENCIL_GAP);
+                // A small button with the look of any button (its style names none of its own).
+                if let Some(style) = gui.buttons.get("button") {
+                    ui.look(out, &style.normal, place(pencil), scale);
+                }
                 if let Some(picture) = gui.sprites.get("rename_icon") {
-                    inventory::centred(ui, out, &inventory::fit(picture, PENCIL), place(pencil), scale, 1.0);
+                    inventory::centred(ui, out, &inventory::fit(picture, PENCIL_PICTURE), place(pencil), scale, 1.0);
                 }
                 let bin = Geometry::bin(band);
                 let style = gui.buttons.get("tool_button_red").filter(|_| geometry.shown(bin));
@@ -560,17 +581,14 @@ pub fn draw(
             }
             let request = section.requests.iter().find(|r| r.slot == slot);
             let hovered = view.hit == Some(Hit::Request { section: band.index, slot });
-            // Red while the trunk is short; off (section or logistics) gives the disabled look and no red.
+            // Red while the trunk is short; off (section or logistics) gives a darker slot and no red.
             let red =
                 on_side && request.is_some_and(|r| short(in_trunk(view.trunk, &r.item), r.min, section.multiplier));
             let style = if red { gui.buttons.get("red_slot_button") } else { gui.buttons.get("slot_button") };
-            let look = style.map(|s| match (hovered, on_side) {
-                (true, _) => &s.hovered,
-                (false, false) => &s.disabled,
-                (false, true) => &s.normal,
-            });
-            if let Some(look) = look {
-                ui.look(out, look, place(cell), scale);
+            if let Some(style) = style {
+                let look = if hovered { &style.hovered } else { &style.normal };
+                let colour = if on_side || hovered { WHITE } else { OFF_SLOT };
+                ui.look_tinted(out, look, place(cell), scale, colour);
             }
             if let Some(r) = request {
                 draw_request(ui, renderer, gui, out, r, place(cell), on_side, scale);
@@ -586,13 +604,14 @@ pub fn draw(
     }
     if let Some(font) = plain.filter(|_| shown_add) {
         let text = view.words.ui("gui-logistic", "add-section");
-        let at = point(add[0] + add[2] / 2.0 - 40.0, add[1] + add[3] / 2.0);
-        label(ui, renderer, out, font, at, text, WHITE, scale);
+        let width = f64::from(ui.text_width(font, font.size * scale as f32, text)) / scale;
+        let at = point(add[0] + (add[2] - width) / 2.0, add[1] + add[3] / 2.0);
+        label(ui, renderer, out, font, at, text, BLACK, scale);
     }
     // The trash: its label, then its cells, ten to a row below the list.
     if let Some(font) = bold {
         let text = view.words.ui("gui-logistic", "trash-slots");
-        label(ui, renderer, out, font, point(LIST_X, geometry.trash_label_middle()), text, TITLE_COLOUR, scale);
+        label(ui, renderer, out, font, point(LIST_X, geometry.trash_label_middle()), text, WHITE, scale);
     }
     for n in 1..=geometry.trash {
         let cell = geometry.trash_cell(n);
@@ -657,7 +676,8 @@ fn draw_request(
     let low = TextAt { x: right, y: icon_at[1] + (ICON - 2.0) * scale, align: Align::Right, middle: false };
     ui.text(renderer, out, font, size, &min, low, colour, outline);
     if let Some(max) = max {
-        let high = TextAt { x: right, y: icon_at[1] + scale, align: Align::Right, middle: false };
+        // One line (12) above the minimum, as the game has the two.
+        let high = TextAt { x: right, y: low.y - 12.0 * scale, align: Align::Right, middle: false };
         ui.text(renderer, out, font, size, &max, high, colour, outline);
     }
 }
@@ -710,10 +730,12 @@ mod tests {
 
     #[test]
     fn a_window_too_tall_shrinks_the_list_to_200_first() {
-        assert_eq!(fit_height(312.0, 0.0), 312.0, "fits: no change");
-        assert_eq!(fit_height(312.0, 50.0), 240.0, "over by 50: 262, rounded down to whole rows");
-        assert_eq!(fit_height(400.0, 80.0), 320.0, "whole rows already: 320");
-        assert_eq!(fit_height(312.0, 500.0), 200.0, "never shorter than 200");
+        assert_eq!(fit_height(80.0, 500.0, 2, 0.0), 312.0, "fits: as tall as the other panels leave it");
+        assert_eq!(fit_height(80.0, 500.0, 2, 50.0), 312.0, "too tall, but the other panels are as tall");
+        assert_eq!(fit_height(360.0, 300.0, 2, 80.0), 320.0, "400 less 80");
+        assert_eq!(fit_height(360.0, 300.0, 2, 90.0), 280.0, "310, rounded down to whole rows");
+        assert_eq!(fit_height(360.0, 300.0, 2, 500.0), 200.0, "never shorter than 200");
+        assert_eq!(fit_height(720.0, 696.0, 2, 500.0), 480.0, "508 beside a tank's trunk, in whole rows");
     }
 
     #[test]

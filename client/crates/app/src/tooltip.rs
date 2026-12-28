@@ -138,14 +138,12 @@ pub fn item_tip(name: &str, words: &Words, stack_sizes: &HashMap<String, u32>) -
 }
 
 /// The box of a vehicle's logistic request: the item's name with "description" / "logistic-request" in brackets, the
-/// satisfaction line ("held/needed", the words' `__1__` and `__2__`), then the item's own lines.
+/// satisfaction line ("Satisfaction: held/needed"), then the item's own lines.
 pub fn request_tip(name: &str, held: u32, needed: u32, words: &Words, stack_sizes: &HashMap<String, u32>) -> Tip {
     let item = item_tip(name, words, stack_sizes);
-    let title = format!("{} [{}]", words.item(name), words.ui("description", "logistic-request"));
-    let satisfaction = words
-        .ui("", "logistic-request-tooltip-satisfaction")
-        .replace("__1__", &held.to_string())
-        .replace("__2__", &needed.to_string());
+    let title = format!("{} ({})", words.item(name), words.ui("description", "logistic-request"));
+    let label = words.ui("description", "logistic-request-tooltip-satisfaction");
+    let satisfaction = format!("{label}: {held}/{needed}");
     let mut parts = vec![Part::Title(title), Part::Text(satisfaction)];
     parts.extend(item.parts.into_iter().skip(1));
     Tip { parts }
@@ -916,16 +914,14 @@ mod tests {
     #[test]
     fn a_request_s_box_has_its_satisfaction_before_the_item_s_own_lines() {
         let mut words = words(&[("iron-plate", "Iron plate")]);
-        words
-            .ui
-            .insert(("".into(), "logistic-request-tooltip-satisfaction".into()), "Satisfaction: __1__/__2__".into());
-        words.ui.insert(("description".into(), "logistic-request".into()), "logistic request".into());
+        words.ui.insert(("description".into(), "logistic-request-tooltip-satisfaction".into()), "Satisfaction".into());
+        words.ui.insert(("description".into(), "logistic-request".into()), "Logistic request".into());
         words.items.get_mut("iron-plate").unwrap().description = "A plate.".into();
         let tip = request_tip("iron-plate", 60, 50, &words, &HashMap::new());
         assert_eq!(
             tip.parts,
             vec![
-                Part::Title("Iron plate [logistic request]".into()),
+                Part::Title("Iron plate (Logistic request)".into()),
                 Part::Text("Satisfaction: 60/50".into()),
                 Part::Text("A plate.".into()),
             ]

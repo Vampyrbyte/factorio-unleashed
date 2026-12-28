@@ -286,7 +286,9 @@ impl Layout {
         let bottom_of = |over: f64| third.map(|(content, trash)| logistics::bottom_for(content, other, trash, over));
         let grown = |bottom: Option<f64>| other.max(bottom.unwrap_or(0.0)) + BELOW;
         let h_at = |over: f64| TITLE + grown(bottom_of(over)) + EDGE;
-        let over = if scale > 0.0 { (h_at(0.0) - room / scale).max(0.0) } else { 0.0 };
+        // The scale the window has by its width alone: only what is too tall at that scale is taken off the list.
+        let wide = scale.min(width / w);
+        let over = if wide > 0.0 { (h_at(0.0) - room / wide).max(0.0) } else { 0.0 };
         let third = third.map(|(content, trash)| Third {
             content,
             trash,
@@ -829,6 +831,7 @@ impl Geometry {
     /// The geometry of the window with `character` main slots and `chest` slots of a screen, in a window of `window`
     /// pixels at scale `scale` above a bar `bar_height` high. A machine's rows (`machine`) set the right panel's height
     /// and its cells are the chest's slots; without one the chest's grid is, with the limit button when `limit`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         window: (u32, u32),

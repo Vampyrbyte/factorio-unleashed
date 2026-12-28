@@ -2026,15 +2026,17 @@ end
 local function vehicle_requests(e)
   local lp = vehicle_point(e)
   if not lp then return nil end
-  local okf, on = pcall(function() return e.force.vehicle_logistics end)
+  local okf, on = pcall(function() return lp.enabled end)
   local okt, tu = pcall(function() return lp.trash_not_requested end)
   local out = { on = okf and on == true, trash_unrequested = okt and tu == true, requests = {} }
   for i = 1, lp.sections_count do
     local section = lp.get_section(i)
     local slots = {}
     for number, f in pairs(section.filters) do
-      local slot = { slot = number, item = f.value and f.value.name or "", min = f.min or 0, max = f.max }
-      slots[#slots + 1] = slot
+      -- The gaps before the last used slot come as filters without a value.
+      if f.value then
+        slots[#slots + 1] = { slot = number, item = f.value.name, min = f.min or 0, max = f.max }
+      end
     end
     table.sort(slots, function(a, b) return a.slot < b.slot end)
     out.requests[#out.requests + 1] = {
