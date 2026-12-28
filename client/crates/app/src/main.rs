@@ -1580,7 +1580,11 @@ impl App {
             let up = self.keybinds.pressed(Control::CycleQualityUp, input, mods);
             let down = self.keybinds.pressed(Control::CycleQualityDown, input, mods);
             if up || down {
+                let before = game.hand.clone();
                 game.cycle_quality(up);
+                if let Some(line) = hand_line(&before, &game.hand, &game.world.main_slots) {
+                    log::info!("{line}");
+                }
                 return;
             }
         }
@@ -2765,7 +2769,7 @@ impl App {
                     let piece = equipment::piece_at(&grid, i, j)?;
                     let item = game.gui_db()?.equipment.get(&piece.name)?.item.clone()?;
                     Some(tooltip::Target {
-                        subject: tooltip::Subject::Item(ItemId::normal(&item)),
+                        subject: tooltip::Subject::Item(ItemId::new(&item, &piece.quality)),
                         anchor: geometry.cell(i, j),
                         shift: 0.0,
                     })
@@ -2852,9 +2856,9 @@ impl App {
                 }
                 // A filter slot with an item shows its item, while the hand is empty.
                 chest::Hit::Setting(part @ settings::Part::Filter(n)) if game.hand.item.is_none() => {
-                    let item = self.chest_settings()?.filter(n)?.to_string();
+                    let item = self.chest_settings()?.filter_item(n)?;
                     Some(tooltip::Target {
-                        subject: tooltip::Subject::Item(ItemId::normal(&item)),
+                        subject: tooltip::Subject::Item(item),
                         anchor: layout.setting(part)?,
                         shift: 0.0,
                     })
@@ -3933,7 +3937,14 @@ impl App {
             };
             return match item {
                 Some(item) if equipment::equipment_of(gui, item.name()).is_some() => Work::Send(
-                    Command::EquipPut { unit, slot: n, item: item.name().to_string(), at: None, how: how.0 },
+                    Command::EquipPut {
+                        unit,
+                        slot: n,
+                        item: item.name().to_string(),
+                        quality: item.quality().map(str::to_string),
+                        at: None,
+                        how: how.0,
+                    },
                     format!("window: equipment put {item} {}", how.1),
                 ),
                 _ => Work::Nothing,
@@ -3964,6 +3975,10 @@ impl App {
             ),
             equipment::Action::Put { at } => {
                 let equipment::InHand::Equipment { item, w, h } = hand else { return Work::Nothing };
+                // Nothing goes when the hand's item is no longer in the main inventory: the bridge would not find it.
+                if hand::count(main, item) == 0 {
+                    return Work::Nothing;
+                }
                 let Some(slot) = hand::command_slot(&game.hand, main, item) else { return Work::Nothing };
                 let left = game.hand.shown_stack(main).map_or(0, |s| s.n).saturating_sub(1);
                 Work::Put {
@@ -3971,6 +3986,7 @@ impl App {
                         unit,
                         slot,
                         item: item.name().to_string(),
+                        quality: item.quality().map(str::to_string),
                         at: Some(at),
                         how: Amount::One,
                     },
@@ -4040,11 +4056,15 @@ impl App {
         let Some(geometry) = self.equipment_geometry(game, &grid) else { return };
         let cells = geometry.cells_under((self.cursor.x, self.cursor.y));
         let Some(at) = equipment::drag_place(&grid, cells, drag.size, &drag.placed) else { return };
+        if hand::count(&game.world.main_slots, &drag.item) == 0 {
+            return;
+        }
         let Some(slot) = hand::command_slot(&game.hand, &game.world.main_slots, &drag.item) else { return };
         let command = Command::EquipPut {
             unit: grid.unit,
             slot,
             item: drag.item.name().to_string(),
+            quality: drag.item.quality().map(str::to_string),
             at: Some(at),
             how: Amount::One,
         };

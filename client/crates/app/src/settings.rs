@@ -301,6 +301,20 @@ impl Settings {
         (!item.is_empty()).then_some(item)
     }
 
+    /// The item of filter slot `n` with the filter's quality, for its box. A filter with no quality, or with any
+    /// quality, is normal.
+    pub fn filter_item(&self, n: u32) -> Option<ItemId> {
+        let item = self.filter(n)?;
+        let spec = match self {
+            Settings::Inserter { now, .. } => {
+                now.filter_quality.get((n as usize).checked_sub(1)?).and_then(Option::as_ref)
+            }
+            Settings::Splitter { now, .. } => now.filter_quality.as_ref(),
+            _ => None,
+        };
+        Some(filter_id(item, spec))
+    }
+
     /// The size the slider has at `x` (right panel pixels), whether or not the pointer is on it, from 1 to the largest
     /// size. None for a splitter, and for an inserter whose override is off.
     pub fn size_at(&self, x: f64) -> Option<u32> {
@@ -1385,9 +1399,35 @@ impl<'a> Painter<'a, '_> {
     }
 }
 
+/// The item of a filter with its quality: `spec` is the filter's `(quality, comparator)`, None for normal. A quality of
+/// `""` (any quality) is normal, as the box of an any-quality filter is.
+pub fn filter_id(item: &str, spec: Option<&(String, String)>) -> ItemId {
+    match spec {
+        Some((quality, _)) if !quality.is_empty() => ItemId::new(item, quality),
+        _ => ItemId::normal(item),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filter_box_takes_the_filter_quality_except_for_any() {
+        let rare = ("rare".to_string(), "=".to_string());
+        let greater = ("rare".to_string(), ">".to_string());
+        let any = (String::new(), String::new());
+        assert_eq!(filter_id("iron-plate", Some(&rare)), ItemId::new("iron-plate", "rare"));
+        assert_eq!(
+            filter_id("iron-plate", Some(&greater)),
+            ItemId::new("iron-plate", "rare"),
+            "the comparator isn't the quality"
+        );
+        assert_eq!(filter_id("iron-plate", Some(&any)), ItemId::normal("iron-plate"), "any quality is a normal box");
+        assert_eq!(filter_id("iron-plate", None), ItemId::normal("iron-plate"), "normal with = has no spec");
+        let normal = ("normal".to_string(), "=".to_string());
+        assert_eq!(filter_id("iron-plate", Some(&normal)), ItemId::normal("iron-plate"));
+    }
 
     fn inserter(filters: usize, use_filters: bool, blacklist: bool, size: u32, max: u32) -> InserterSettings {
         InserterSettings {
