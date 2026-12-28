@@ -20,7 +20,7 @@ In the game with Space Age, hidden, 1856x1016, interface scale 1. The scene: a f
 | green button (the picker only; "Set request" keeps the one in its number row) | `[403, H0 - 8, 28, 28]` |
 | the open list, row r (from 0) | `[19, H0 + 20 + 28 r, 56, 28]` |
 
-The list has seven rows in this order: any quality (the utility sprite `any_quality`), `>`, `<`, `=`, `≥`, `≤`, `≠`. It lies over everything, also past the window's bottom. The drop-down shows the current sign, or the `any_quality` sprite. The current row has the look of a selected button, the one under the mouse the hovered look, the others are dark. The drop-down looks selected while its list is open. The chosen quality's button is selected; with "any quality" none is.
+The list has seven rows in this order: any quality (the utility sprite `any_quality`), `>`, `<`, `=`, `≥`, `≤`, `≠`. It lies over everything, the quickbar too, also past the window's bottom. When seven rows don't fit between the drop-down and the screen's bottom, the list opens upwards instead: its last row ends where the drop-down begins (row r at `[19, H0 - 8 - 28 (7 - r), 56, 28]`), over the grid. The drop-down shows the current sign, or the `any_quality` sprite. The current row has the look of a selected button, the one under the mouse the hovered look, the others are dark. The drop-down looks selected while its list is open. The chosen quality's button is selected; with "any quality" none is.
 
 **The bar's state** is "any quality", or a quality and a comparator.
 
@@ -35,6 +35,8 @@ The list has seven rows in this order: any quality (the utility sprite `any_qual
 | a comparator in the list otherwise | the quality stays |
 | an item is clicked while the slot is empty, nothing is chosen and the state is "any" | normal, `=` |
 | an item is clicked otherwise | unchanged |
+
+"Empty" means no item: a slot that holds only a quality counts as empty here (measured: `> rare` alone, then any, then an item gives normal, `=`). The bar's parts work the same with Alt, Shift or Ctrl held, unlike the grid.
 
 Nothing is sent by any of these. Escape with the list open closes only the list.
 
@@ -53,7 +55,7 @@ Nothing is sent by any of these. Escape with the list open closes only the list.
 |---|---|---|
 | drop-down | `dropdown_button`; selected look while open | the sign in `default-dropdown` in the look's font colour, left aligned at x 8, on the middle; or `any_quality`, 19 square at x 8, on the middle; the arrow (`dropdown`'s `icon`, 16 square) with its middle at x 44 |
 | quality button | `tool_button` | the quality's icon, 16 square, on the middle |
-| list row | `list_box_item`: its default, hovered and selected looks (a look it lacks comes from its parent, as for other styles) | the sign in `default-listbox` or `any_quality`, placed as in the drop-down |
+| list row | `list_box_item`: its default, hovered and selected looks (a look it lacks comes from its parent, as for other styles) | the sign in `default-listbox` or `any_quality`, placed as in the drop-down. The signs are black on the drop-down and on the selected and hovered rows, white on the others: a style's empty colour table is black |
 | green button | `green_button`, as in "Set request" | `check_mark` |
 
 **The mark of "any quality".** A filter or request for any quality has the `any_quality` sprite where a quality's mark is. (`quality-stacks.md` says "shows the icon alone"; that was wrong.)
@@ -94,7 +96,7 @@ The game's own `set_slot` refuses by the same rule (it returned the other slot's
    - `Spec { Any, Is { quality: String, comparator: String } }`, `from_wire(Option<&(String, String)>)` (None: normal and `=`; an empty quality: `Any`), `to_wire() -> (String, String)` (`Any`: two empty strings);
    - `Bar { spec: Spec, open: bool }`, one function for each kind of row in the table of states (the item's click takes whether something was chosen and whether the slot was empty);
    - `shown(&[QualityInfo]) -> bool`: some quality other than the first is unlocked;
-   - `HEIGHT = 36.0`, the rectangles, a hit test (`Dropdown`, `Row(usize)`, `Quality(usize)`, `Green`, `Frame`; `Green` only when the bar has it), and the drawing by the table of looks. The open list is drawn last and has the mouse first, also outside the window. A press anywhere else while it is open closes only the list.
+   - `HEIGHT = 36.0`, the rectangles, a hit test (`Dropdown`, `Row(usize)`, `Quality(usize)`, `Green`, `Frame`; `Green` only when the bar has it), and the drawing by the table of looks. The open list is drawn after the quickbar and the crafting queue, under the held item and the boxes, and has the mouse first, also outside the window and over the grid. A press anywhere else while it is open closes only the list.
 2. **The picker.** `picker::Open` gets `chosen: Option<String>`, `bar: Option<Bar>` and the last click for `request::is_double`, which is used, not copied. `bar` is Some only for `Source::Items` over an inserter's or splitter's slot, when `shown`; it starts from `Settings::filter_spec`, `Any` for an empty slot. `window`'s `extra` is `HEIGHT` with a bar. Without a bar nothing changes.
 3. With a bar: a click on an item chooses it; the green button, E, or a double click confirms when there is an item or the state isn't `Any`, through `settings::set_filter` with the full `spec`, and closes. E with nothing to confirm closes the picker. Return does nothing. Escape closes the open list first, then the picker.
 4. **The box** of a quality's button: `words.ui("", "quality-selection-tooltip")` with `__1__` replaced by the quality's name from `Words.qualities`.
