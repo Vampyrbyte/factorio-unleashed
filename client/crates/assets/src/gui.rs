@@ -369,6 +369,15 @@ fn heat_range(part: &Value) -> Option<HeatRange> {
     (max > start).then_some(HeatRange { start, max })
 }
 
+/// A font colour, RGBA 0-1: a colour as `colour` reads it, or black for an empty table (`{}`), which is how the game's
+/// styles give black. None for any other form.
+fn font_colour(v: &Value) -> Option<[f32; 4]> {
+    match v {
+        Value::Object(o) if o.is_empty() => Some([0.0, 0.0, 0.0, 1.0]),
+        _ => colour(v),
+    }
+}
+
 /// A bar colour, RGBA 0-1, from `[r, g, b]` (or with `a`) or an object with any of `r`, `g`, `b` and `a`. A missing
 /// r, g or b is 0 and a missing alpha is 1; when any value is over 1, all are of 255. None for any other form.
 fn bar_colour(v: &Value) -> Option<[f32; 4]> {
@@ -648,10 +657,10 @@ impl ButtonStyle {
             selected: look(m.get("selected_graphical_set"), sheet),
             pie: m.get("pie_progress_color").and_then(colour),
             font_colours: ButtonFontColours {
-                normal: m.get("default_font_color").and_then(colour),
-                hovered: m.get("hovered_font_color").and_then(colour),
-                selected: m.get("selected_font_color").and_then(colour),
-                disabled: m.get("disabled_font_color").and_then(colour),
+                normal: m.get("default_font_color").and_then(font_colour),
+                hovered: m.get("hovered_font_color").and_then(font_colour),
+                selected: m.get("selected_font_color").and_then(font_colour),
+                disabled: m.get("disabled_font_color").and_then(font_colour),
             },
         })
     }
@@ -1938,6 +1947,24 @@ mod tests {
         assert_eq!(colours.selected, Some([0.0, 0.0, 0.0, 1.0]));
         assert_eq!(colours.hovered, None, "a state the style gives no colour for");
         assert_eq!(db.buttons["plain"].font_colours, ButtonFontColours::default());
+    }
+
+    #[test]
+    fn an_empty_font_colour_table_is_black_and_inherited_from_the_parent() {
+        let dump = json!({
+            "gui-style": {"default": {
+                "button": {"type": "button_style", "size": 28,
+                    "default_font_color": {}, "hovered_font_color": [1, 1, 1]},
+                "dropdown": {"type": "button_style", "parent": "button", "size": 28},
+                "other": {"type": "button_style", "parent": "button", "size": 28, "default_font_color": [0.5, 0.5, 0.5]}
+            }}
+        });
+        let db = GuiDb::from_dump(&dump);
+        let inherited = &db.buttons["dropdown"].font_colours;
+        assert_eq!(inherited.normal, Some([0.0, 0.0, 0.0, 1.0]), "{{}} is black, taken from the parent");
+        assert_eq!(inherited.hovered, Some([1.0, 1.0, 1.0, 1.0]), "the parent's other colours come too");
+        assert_eq!(db.buttons["other"].font_colours.normal, Some([0.5, 0.5, 0.5, 1.0]), "its own colour wins");
+        assert_eq!(db.buttons["button"].font_colours.selected, None, "a state no style gives stays None");
     }
 
     #[test]

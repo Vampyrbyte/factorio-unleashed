@@ -17,6 +17,10 @@ pub const HEIGHT: f64 = 36.0;
 pub const COMPARATORS: [&str; 6] = [">", "<", "=", "≥", "≤", "≠"];
 /// The rows of the drop-down's list: "any quality" first, then the comparators.
 pub const ROWS: usize = COMPARATORS.len() + 1;
+/// A row's height in interface pixels.
+const ROW: f64 = 28.0;
+/// Where the list's first row starts below the grid's bottom (the drop-down's bottom edge), in interface pixels.
+const LIST_TOP: f64 = 20.0;
 /// The comparator a quality has when none is given.
 const EQUAL: &str = "=";
 /// The normal quality: the one a comparator takes when the state was "any quality".
@@ -168,19 +172,23 @@ pub enum Hit {
 }
 
 /// The bar's places in a window: its top left and scale, the height `h0` of its grid (the window's height without the
-/// bar, in interface pixels), and whether it has the green button.
+/// bar, in interface pixels), whether it has the green button, and whether the open list goes upwards.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     origin: [f64; 2],
     scale: f64,
     h0: f64,
     with_green: bool,
+    up: bool,
 }
 
 impl Layout {
-    /// The bar under the window `window` (window pixels) drawn at `scale`, whose grid is `h0` interface pixels high.
-    pub fn new(window: [f64; 4], scale: f64, h0: f64, with_green: bool) -> Self {
-        Self { origin: [window[0], window[1]], scale, h0, with_green }
+    /// The bar under the window `window` (window pixels) drawn at `scale`, whose grid is `h0` interface pixels high, on
+    /// a screen `screen` window pixels high. The open list goes upwards when its seven rows don't fit between the
+    /// drop-down and the screen's bottom.
+    pub fn new(window: [f64; 4], scale: f64, h0: f64, with_green: bool, screen: f64) -> Self {
+        let below = window[1] + (h0 + LIST_TOP + ROW * ROWS as f64) * scale;
+        Self { origin: [window[0], window[1]], scale, h0, with_green, up: below > screen }
     }
 
     /// A rectangle in interface pixels, with its `y` from the grid's bottom `H0`, in window pixels.
@@ -209,13 +217,16 @@ impl Layout {
         self.at(403.0, -8.0, 28.0, 28.0)
     }
 
-    /// List row `r` (from 0): x 19, 56 by 28, its top 20 below `H0` and 28 lower for each row.
+    /// List row `r` (from 0): x 19, 56 by 28. Downwards its top is 20 below `H0` and 28 lower for each row; upwards its
+    /// last row ends where the drop-down begins.
     pub fn row(&self, r: usize) -> [f64; 4] {
-        self.at(19.0, 20.0 + 28.0 * r as f64, 56.0, 28.0)
+        let y = if self.up { -8.0 - ROW * (ROWS - r) as f64 } else { LIST_TOP + ROW * r as f64 };
+        self.at(19.0, y, 56.0, 28.0)
     }
 
-    /// What is over `point` (window pixels) with `qualities` buttons. The open list has the mouse first, wherever it is,
-    /// then the drop-down, the quality buttons, the green button and the frame.
+    /// What is over `point` (window pixels) with `qualities` buttons. The open list has the mouse first, wherever it is
+    /// (over the grid too, when it opens upwards), then the drop-down, the quality buttons, the green button and the
+    /// frame.
     pub fn hit(&self, point: (f64, f64), bar: &Bar, qualities: usize) -> Option<Hit> {
         if bar.open
             && let Some(r) = (0..ROWS).find(|&r| inventory::inside(self.row(r), point))
@@ -517,7 +528,7 @@ mod tests {
     #[test]
     fn the_places_at_scale_one() {
         // A window at (100, 200) whose grid is 548 high: the bar's frame is 12 above the grid's bottom.
-        let layout = Layout::new([100.0, 200.0, 448.0, 584.0], 1.0, 548.0, true);
+        let layout = Layout::new([100.0, 200.0, 448.0, 584.0], 1.0, 548.0, true, 1016.0);
         assert!(near(layout.frame(), [112.0, 736.0, 424.0, 36.0]));
         assert!(near(layout.dropdown(), [119.0, 740.0, 56.0, 28.0]));
         assert!(near(layout.quality(0), [183.0, 740.0, 28.0, 28.0]));
@@ -529,7 +540,7 @@ mod tests {
 
     #[test]
     fn the_places_at_scale_one_and_a_half() {
-        let layout = Layout::new([100.0, 200.0, 672.0, 876.0], 1.5, 548.0, true);
+        let layout = Layout::new([100.0, 200.0, 672.0, 876.0], 1.5, 548.0, true, 1400.0);
         assert!(near(layout.frame(), [118.0, 1004.0, 636.0, 54.0]));
         assert!(near(layout.dropdown(), [128.5, 1010.0, 84.0, 42.0]));
         assert!(near(layout.quality(1), [100.0 + 111.0 * 1.5, 1010.0, 42.0, 42.0]));
@@ -539,8 +550,8 @@ mod tests {
 
     #[test]
     fn the_green_button_is_only_there_when_the_bar_has_it() {
-        let with = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, true);
-        let without = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, false);
+        let with = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, true, 1016.0);
+        let without = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, false, 1016.0);
         let bar = Bar::new(Spec::Any);
         let on_green = (415.0, 540.0);
         assert_eq!(with.hit(on_green, &bar, 0), Some(Hit::Green));
@@ -549,7 +560,7 @@ mod tests {
 
     #[test]
     fn the_hit_test_finds_each_part() {
-        let layout = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, true);
+        let layout = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, true, 1016.0);
         let bar = Bar::new(Spec::Any);
         let centre = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
         assert_eq!(layout.hit(centre(layout.dropdown()), &bar, 3), Some(Hit::Dropdown));
@@ -560,19 +571,60 @@ mod tests {
     }
 
     #[test]
-    fn the_open_list_has_the_mouse_first_over_the_grid_and_outside_the_window() {
-        let layout = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, true);
+    fn a_list_that_opens_downwards_lies_below_the_bar_and_has_the_mouse_outside_the_window() {
+        let layout = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, true, 1016.0);
         let closed = Bar::new(Spec::Any);
         let open = Bar { spec: Spec::Any, open: true };
-        // A point on the grid, above the bar: the list is not there.
+        // The first row starts 20 below the grid's bottom, so a point on the grid is not on a row.
+        assert_eq!(layout.row(0), [19.0, 568.0, 56.0, 28.0], "below the drop-down, under the grid");
         assert_eq!(layout.hit((200.0, 300.0), &open, 3), None, "over the grid, the list has no row");
-        // The first row lies over the grid's bottom edge and the frame: the list has the mouse.
+        // The first row is over the window's bottom edge: the list has the mouse there.
         let first = layout.row(0);
         assert_eq!(layout.hit((first[0] + 5.0, first[1] + 5.0), &open, 3), Some(Hit::Row(0)));
-        // A row below the window: the list still has it.
+        // The last row lies below the window, and the list still has it.
         let last = layout.row(6);
         assert_eq!(layout.hit((last[0] + 5.0, last[1] + 5.0), &open, 3), Some(Hit::Row(6)), "outside the window");
         assert_eq!(layout.hit((last[0] + 5.0, last[1] + 5.0), &closed, 3), None, "a closed list has no rows");
+    }
+
+    #[test]
+    fn a_list_that_opens_upwards_ends_at_the_drop_down_and_has_the_mouse_over_the_grid() {
+        // A screen 700 high: seven rows do not fit below the drop-down, so the list is above it.
+        let layout = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, true, 700.0);
+        let open = Bar { spec: Spec::Any, open: true };
+        assert_eq!(layout.row(0), [19.0, 344.0, 56.0, 28.0], "the first row, 196 above the drop-down's top");
+        assert_eq!(layout.row(6), [19.0, 512.0, 56.0, 28.0], "the last row ends where the drop-down begins (540)");
+        // A point over the grid, on the first row: the list has it, not the grid.
+        assert_eq!(layout.hit((24.0, 349.0), &open, 3), Some(Hit::Row(0)), "the list is over the grid");
+        assert_eq!(layout.hit((24.0, 530.0), &open, 3), Some(Hit::Row(6)), "the last row over the grid");
+        // The drop-down is still there, below the last row, and a closed list has no rows over the grid.
+        assert_eq!(layout.hit((24.0, 545.0), &open, 3), Some(Hit::Dropdown));
+        let closed = Bar::new(Spec::Any);
+        assert_eq!(layout.hit((24.0, 349.0), &closed, 3), None, "a closed list is not there");
+    }
+
+    #[test]
+    fn the_list_opens_upwards_only_when_seven_rows_do_not_fit_below_the_drop_down() {
+        // The seven rows end 216 below the grid's bottom: 764 window pixels down from the window's top.
+        let fits = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, true, 764.0);
+        assert_eq!(fits.row(0)[1], 568.0, "exactly fitting: downwards");
+        let short = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, true, 763.0);
+        assert_eq!(short.row(0)[1], 344.0, "one pixel short: upwards");
+    }
+
+    #[test]
+    fn the_rows_at_scale_one_and_a_half_in_both_directions() {
+        // Downwards: the window at (100, 200), its grid 548 high, the screen 1400 high.
+        let down = Layout::new([100.0, 200.0, 672.0, 876.0], 1.5, 548.0, true, 1400.0);
+        assert!(near(down.row(0), [128.5, 1052.0, 84.0, 42.0]), "the first row below the drop-down");
+        // Upwards: the screen 1300 high, so the list is above the drop-down (its top at 1010).
+        let up = Layout::new([100.0, 200.0, 672.0, 876.0], 1.5, 548.0, true, 1300.0);
+        assert!(near(up.row(0), [128.5, 716.0, 84.0, 42.0]), "the first row, 294 above the drop-down's top");
+        assert!(near(up.row(6), [128.5, 968.0, 84.0, 42.0]), "the last row ends at the drop-down's top");
+        assert!(near(up.dropdown(), [128.5, 1010.0, 84.0, 42.0]), "the drop-down stays where it is");
+        let open = Bar { spec: Spec::Any, open: true };
+        let centre = (128.5 + 42.0, 968.0 + 21.0);
+        assert_eq!(up.hit(centre, &open, 3), Some(Hit::Row(6)), "the last row over the grid, at scale 1.5");
     }
 
     #[test]

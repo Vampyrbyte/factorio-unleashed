@@ -1250,7 +1250,8 @@ impl App {
         let (rect, scale) = self.picker_geometry()?;
         let items = &self.picker_items[open.source.index()];
         let h0 = chooser::height(picker::shape(open.source, items.pages()));
-        Some(quality_bar::Layout::new(rect, scale, h0, true))
+        let screen = f64::from(self.renderer.as_ref()?.size().1);
+        Some(quality_bar::Layout::new(rect, scale, h0, true, screen))
     }
 
     /// What the mouse is over in the open picker's quality bar (its open list first, wherever it is). None without a bar,
@@ -1304,7 +1305,8 @@ impl App {
 
     /// The picker's share of an input, while it is open: it has the mouse and the wheel, and no other key. Escape and
     /// the open-character control close it alone. A press on its close button closes it, a tab opens, and a cell sets
-    /// the slot and closes it; a press elsewhere closes it. The wheel scrolls its grid. True when taken.
+    /// the slot and closes it, or with a quality bar only chooses the item (see `picker_choose`). A press elsewhere
+    /// closes it. The wheel scrolls its grid. True when taken.
     fn picker_input(&mut self, input: Input, mods: Mods) -> bool {
         if matches!(input, Input::Mouse(_)) {
             self.chest_held.press(input);
@@ -2434,6 +2436,7 @@ impl App {
                         self.dialog_quads.as_slice(),
                         self.bar.quads(),
                         self.craft_queue.quads(),
+                        self.picker_window.list_quads(),
                         self.hand_item.quads(),
                         self.tooltip.quads(),
                     ]

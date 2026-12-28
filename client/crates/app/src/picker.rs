@@ -261,10 +261,12 @@ struct Key {
     arrivals: u64,
 }
 
-/// The picker's drawn quads, made again only when what it shows has changed.
+/// The picker's drawn quads, made again only when what it shows has changed. The open list of its quality bar is kept
+/// apart, as it is drawn over the quickbar and the crafting queue.
 #[derive(Default)]
 pub struct Window {
     quads: Vec<UiQuad>,
+    list: Vec<UiQuad>,
     drawn: Option<Key>,
 }
 
@@ -274,6 +276,7 @@ impl Window {
         let (Some(gui), Some(view)) = (gui, view) else {
             let changed = self.drawn.take().is_some();
             self.quads.clear();
+            self.list.clear();
             return changed;
         };
         let shape = shape(view.source, view.items.pages());
@@ -302,19 +305,26 @@ impl Window {
             return false;
         }
         self.quads.clear();
-        draw(ui, renderer, gui, view, &key, &grid, &mut self.quads);
+        self.list.clear();
+        draw(ui, renderer, gui, view, &key, &grid, &mut self.quads, &mut self.list);
         self.drawn = Some(key);
         true
     }
 
-    /// The quads as last drawn.
+    /// The quads as last drawn, without the open list of the quality bar.
     pub fn quads(&self) -> &[UiQuad] {
         &self.quads
+    }
+
+    /// The quality bar's open list as last drawn: drawn over the quickbar and the crafting queue.
+    pub fn list_quads(&self) -> &[UiQuad] {
+        &self.list
     }
 }
 
 /// Draws the picker: its frame and panel, its title and close button, and the crafting grid's tabs and cells, the
-/// chosen cell drawn as the hovered one and the taken ones red.
+/// chosen cell drawn as the hovered one and the taken ones red. The quality bar's open list goes to `list`.
+#[allow(clippy::too_many_arguments)]
 fn draw(
     ui: &mut Ui,
     renderer: &mut Renderer,
@@ -323,6 +333,7 @@ fn draw(
     key: &Key,
     grid: &crafting::Grid,
     out: &mut Vec<UiQuad>,
+    list: &mut Vec<UiQuad>,
 ) {
     let shape = key.shape;
     let (rect, s) = window(view.slot, view.size, view.scale, view.bar_height, shape, view.extra);
@@ -363,12 +374,12 @@ fn draw(
     if let Some((look, at)) = glow {
         ui.glow(out, look, at, s);
     }
-    // The quality bar is under the grid, and its open list is over everything, so the list is drawn last.
+    // The quality bar is under the grid. Its open list is drawn to its own quads, over the quickbar too.
     if let Some(bar) = view.bar {
-        let layout = quality_bar::Layout::new(rect, s, chooser::height(shape), true);
+        let layout = quality_bar::Layout::new(rect, s, chooser::height(shape), true, f64::from(view.size.1));
         let chosen = key.chosen.is_some();
         quality_bar::draw_bar(ui, renderer, gui, &layout, bar, view.qualities, chosen, key.bar_hit, out);
-        quality_bar::draw_list(ui, renderer, gui, &layout, bar, key.bar_hit, out);
+        quality_bar::draw_list(ui, renderer, gui, &layout, bar, key.bar_hit, list);
     }
 }
 
