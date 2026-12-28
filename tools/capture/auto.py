@@ -850,6 +850,27 @@ def self_test():
     assert setup_verdict(needy, dict(short, quality=1), list) == ["error: setup missing: iron-plate (uncommon)"]
     assert setup_verdict(needy, {"quality": 1}, list) is None
     assert skipped("quality") == {"pass": True, "status": "skipped", "reasons": [], "needs": "quality"}
+    # A filter with no item is named "(epic)", or "(> epic)" with another comparator; a request names its quality and
+    # comparator in its item: "iron-plate (≥ uncommon)", whose minimum is 0 and maximum none.
+    epic = {"expect": {"machine": [0, 0], "machine_settings": {"use": True, "filters": {"1": "(epic)"}}}}
+    got_epic = {"use": True, "filters": {"1": "(epic)"}, "mode": "whitelist"}
+    assert judge(epic, reply(), dict(reply(), machine_settings=got_epic), started) == []
+    for wrong in ("(normal)", "(> epic)"):
+        got_wrong = dict(got_epic, filters={"1": wrong})
+        assert judge(epic, reply(), dict(reply(), machine_settings=got_wrong), started) != [], wrong
+    ask = {"expect": {"machine": [0, 0], "machine_requests": {"on": True, "requests": [
+        {"slots": [[3, "iron-plate (≥ uncommon)", 0, None]]}]}}}
+    got_ask = {"on": True, "trash_unrequested": False, "requests": [{"group": "", "active": True, "multiplier": 1.0,
+        "slots": [{"slot": 3, "item": "iron-plate (≥ uncommon)", "min": 0}]}]}
+    assert judge(ask, reply(), dict(reply(), machine_requests=got_ask), started) == []
+    raised = {"on": True, "trash_unrequested": False, "requests": [{"group": "", "active": True, "multiplier": 1.0,
+        "slots": [{"slot": 3, "item": "iron-plate (≥ uncommon)", "min": 0, "max": 5}]}]}
+    assert judge(ask, reply(), dict(reply(), machine_requests=raised), started) != [], "a maximum is compared"
+    assert judge(ask, reply(), dict(reply(), machine_requests=dict(got_ask, requests=[dict(
+        got_ask["requests"][0], slots=[{"slot": 3, "item": "iron-plate (≥ uncommon)", "min": 3}])])), started) != []
+    assert judge(ask, reply(), dict(reply(), machine_requests=dict(got_ask, requests=[dict(
+        got_ask["requests"][0], slots=[{"slot": 3, "item": "iron-plate (uncommon)", "min": 0}])])), started) != [], \
+        "a comparator is part of the name"
     print("self-test passed")
 
 

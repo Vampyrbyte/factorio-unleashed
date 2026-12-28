@@ -26,6 +26,11 @@
 //! "confirm"}` and `{"group": [NAME, "row"|"delete"]}` (the mouse over that group's row or bin; "" is the empty group).
 //! `pick`, `type` and `key` work in them too.
 //!
+//! The quality bar of an open item picker (an inserter's or a splitter's filter, with a bar) or of the "Set request"
+//! dialog takes `{"quality": NAME}` (the mouse over that quality's button), `{"comparator": "open"|"any"|SIGN}` (over
+//! the bar's drop-down, or over the row of its open list: "any" is the first row, then the comparators, and the list
+//! must be open) and `{"confirm": true}` (over the green button of the picker with a bar, or of "Set request").
+//!
 //! `shot` writes the frame drawn next, as `NAME.png` in the script's folder. NAME is a plain file name ending
 //! in `.png` (no folders), or the script is refused when it is read. The file is written in the background and
 //! the client waits for the writes before it quits.
@@ -41,6 +46,7 @@ use winit::keyboard::KeyCode;
 use unleashed_protocol::{Role, Side};
 
 use crate::keybinds::Control;
+use crate::quality_bar;
 use crate::settings::{Part, Which};
 
 /// A key a click's step holds with the button: Shift or Ctrl.
@@ -48,6 +54,14 @@ use crate::settings::{Part, Which};
 pub enum ClickKey {
     Shift,
     Ctrl,
+}
+
+/// Where a `comparator` step puts the mouse on a quality bar: its drop-down (`Dropdown`), or a row of its open list
+/// (`Row`, from 0: "any quality" first, then the comparators in the bar's order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComparatorSpot {
+    Dropdown,
+    Row(usize),
 }
 
 /// Where a `setting` step puts the mouse: over a part of an inserter's or a splitter's window, or over the place of a
@@ -240,6 +254,14 @@ pub enum Step {
     /// Puts the mouse over a group's row (`row`) or bin (`delete`) in the open group dialog. The group is named NAME: ""
     /// is the empty group's row, which has no bin.
     Group(String, GroupAct),
+    /// Puts the mouse over quality NAME's button of the open quality bar. Does nothing, with an error in the log, while
+    /// no bar is open or the quality is not in its list.
+    Quality(String),
+    /// Puts the mouse over the quality bar's drop-down or a row of its open list (see [`ComparatorSpot`]). A row needs
+    /// the list open: otherwise an error in the log, and the mouse stays.
+    Comparator(ComparatorSpot),
+    /// Puts the mouse over the green button of the item picker with a quality bar, or of the "Set request" dialog.
+    Confirm,
     /// Puts the mouse over a part of the open inserter's or splitter's window, or over a size's place on its slider. Does
     /// nothing, with an error in the log, while no such window is open or it has no such part.
     Setting(SettingSpot),
@@ -312,6 +334,13 @@ impl fmt::Display for Step {
                 }
             }
             Step::GroupField(spot) => write!(f, "group_field {}", group_spot_name(*spot)),
+            Step::Quality(name) => write!(f, "quality {name}"),
+            Step::Comparator(ComparatorSpot::Dropdown) => write!(f, "comparator open"),
+            Step::Comparator(ComparatorSpot::Row(0)) => write!(f, "comparator any"),
+            Step::Comparator(ComparatorSpot::Row(row)) => {
+                write!(f, "comparator {}", quality_bar::COMPARATORS.get(row - 1).unwrap_or(&"?"))
+            }
+            Step::Confirm => write!(f, "confirm"),
             Step::Group(name, act) => {
                 let act = if *act == GroupAct::Row { "row" } else { "delete" };
                 write!(f, "group {name:?} {act}")
@@ -637,6 +666,14 @@ fn parse_step(v: &Value) -> Result<Step> {
             };
             Step::Group(name.to_string(), act)
         }
+        "quality" => Step::Quality(name_of(value, "quality")?),
+        "comparator" => Step::Comparator(comparator_spot(value)?),
+        "confirm" => {
+            if value.as_bool() != Some(true) {
+                bail!("confirm needs true");
+            }
+            Step::Confirm
+        }
         "setting" => Step::Setting(setting_spot(value)?),
         "recipe" => Step::Recipe(name_of(value, "recipe")?),
         "pick" => Step::Pick(name_of(value, "pick")?),
@@ -657,6 +694,20 @@ fn parse_step(v: &Value) -> Result<Step> {
         }
         other => bail!("unknown step {other:?}"),
     })
+}
+
+/// A `comparator` step's value: "open" (the drop-down), "any" (the list's first row) or one of the comparators' signs.
+/// Any other value is refused when the script is read.
+fn comparator_spot(value: &Value) -> Result<ComparatorSpot> {
+    let text = value.as_str().context("comparator needs open, any or a comparator's sign")?;
+    match text {
+        "open" => Ok(ComparatorSpot::Dropdown),
+        "any" => Ok(ComparatorSpot::Row(0)),
+        _ => match quality_bar::COMPARATORS.iter().position(|sign| *sign == text) {
+            Some(index) => Ok(ComparatorSpot::Row(index + 1)),
+            None => bail!("comparator needs open, any or one of {:?}, not {text:?}", quality_bar::COMPARATORS),
+        },
+    }
 }
 
 /// A `setting` step's value: a part's name (see [`part_named`]), or `["filter", N]`, `["size", N]`, `["target", N]`,
@@ -929,6 +980,46 @@ mod tests {
         assert_eq!(script.steps, vec![Step::Pick("iron-chest".into())]);
         assert!(Script::parse(r#"{"steps": [{"pick": ""}]}"#).is_err());
         assert_eq!(Step::Pick("iron-chest".into()).to_string(), "pick iron-chest");
+    }
+
+    #[test]
+    fn a_quality_bar_step_names_a_quality_a_drop_down_row_or_the_green_button() {
+        let script = Script::parse(
+            r#"{"steps": [{"quality": "epic"}, {"comparator": "open"}, {"comparator": "any"}, {"comparator": "≥"},
+                {"confirm": true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                Step::Quality("epic".into()),
+                Step::Comparator(ComparatorSpot::Dropdown),
+                Step::Comparator(ComparatorSpot::Row(0)),
+                Step::Comparator(ComparatorSpot::Row(4)),
+                Step::Confirm,
+            ]
+        );
+        assert_eq!(Step::Comparator(ComparatorSpot::Row(1)).to_string(), "comparator >");
+        assert_eq!(Step::Comparator(ComparatorSpot::Row(0)).to_string(), "comparator any");
+        assert_eq!(Step::Comparator(ComparatorSpot::Dropdown).to_string(), "comparator open");
+        assert_eq!(Step::Quality("rare".into()).to_string(), "quality rare");
+        assert_eq!(Step::Confirm.to_string(), "confirm");
+    }
+
+    #[test]
+    fn a_bad_quality_bar_step_is_refused_when_read() {
+        for bad in [
+            r#"{"quality": ""}"#,
+            r#"{"quality": 3}"#,
+            r#"{"comparator": "=="}"#,
+            r#"{"comparator": "above"}"#,
+            r#"{"comparator": 1}"#,
+            r#"{"confirm": false}"#,
+            r#"{"confirm": "yes"}"#,
+        ] {
+            let text = format!(r#"{{"steps": [{bad}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} is refused");
+        }
     }
 
     #[test]

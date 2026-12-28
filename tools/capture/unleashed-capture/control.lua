@@ -1954,18 +1954,39 @@ end
 
 -- A filter as the cases name it (an inserter's or a splitter's, which have a comparator): "name" for normal with "=",
 -- "name (quality)" for another quality, "name (> quality)" for another comparator, and "name (any)" for a filter with
--- no quality (nil or ""). A bare name counts as normal with "=", as the bridge reads it.
+-- no quality (nil or ""). A filter with no item is "(quality)" or "(> quality)", "(normal)" for normal with "=". A bare
+-- name counts as normal with "=", as the bridge reads it. Nil for a slot with no item and no quality (empty).
 local function filter_label(filter)
   if type(filter) == "string" then return item_label(filter) end
-  local name = filter_name(filter)
-  if not name then return nil end
+  local name = filter_name(filter) or ""
   local okq, quality = pcall(function() return filter.quality end)
   local okc, comparator = pcall(function() return filter.comparator end)
   quality = okq and quality or nil
   comparator = okc and type(comparator) == "string" and comparator or "="
-  if quality == nil or quality == "" then return name .. " (any)" end
+  if quality == nil or quality == "" then
+    return name ~= "" and name .. " (any)" or nil
+  end
+  if name == "" then
+    local inside = comparator ~= "=" and (comparator .. " " .. quality_name(quality)) or quality_name(quality)
+    return "(" .. inside .. ")"
+  end
   if comparator ~= "=" then return name .. " (" .. comparator .. " " .. quality_name(quality) .. ")" end
   return item_label(name, quality)
+end
+
+-- The comparator signs a label may carry (as the bridge's comparators).
+local COMPARATOR_SIGNS = { [">"] = true, ["<"] = true, ["="] = true, ["≥"] = true, ["≤"] = true, ["≠"] = true }
+
+-- A label back into its parts, for a setup's request: the item's name ("" with no item), its quality ("" for any
+-- quality) and its comparator. "NAME" is normal with "=", "NAME (QUALITY)" and "NAME (> QUALITY)" as filter_label names
+-- them, "NAME (any)" is any quality, and "(QUALITY)" is an item-less filter.
+local function parse_label(label)
+  local name, inside = string.match(label, "^(.-) ?%((.*)%)$")
+  if not name then return label, "normal", "=" end
+  if inside == "any" then return name, "", "=" end
+  local sign, quality = string.match(inside, "^(%S+) (.+)$")
+  if sign and COMPARATOR_SIGNS[sign] then return name, quality, sign end
+  return name, inside, "="
 end
 
 -- 1 when the quality mod is active, else nil: the replies to setup and state carry it, so that a case that `needs`
@@ -2056,7 +2077,8 @@ end
 
 -- Puts a `place` entry's requests into a vehicle's logistics: the force's vehicle logistics are on, the vehicle's
 -- present sections are removed, then each request {group?, active?, multiplier?, slots: [[SLOT, ITEM, MIN, MAX|null]]}
--- is a section. A slot the game refuses is added to `missing` as "request NAME".
+-- is a section. ITEM is named as the state names it (see parse_label). A slot the game refuses is added to `missing`
+-- as "request NAME".
 local function set_requests(e, list, missing)
   local lp = vehicle_point(e)
   if not lp then
@@ -2078,14 +2100,13 @@ local function set_requests(e, list, missing)
       if r.active ~= nil then pcall(function() section.active = r.active == true end) end
       if tonumber(r.multiplier) then pcall(function() section.multiplier = tonumber(r.multiplier) end) end
       for _, slot in ipairs(type(r.slots) == "table" and r.slots or {}) do
-        local number, name = tonumber(slot[1]), tostring(slot[2])
-        local filter = {
-          value = { type = "item", name = name, quality = "normal", comparator = "=" },
-          min = tonumber(slot[3]) or 0,
-          max = tonumber(slot[4]),
-        }
+        local number, label = tonumber(slot[1]), tostring(slot[2])
+        local name, quality, comparator = parse_label(label)
+        local value = { type = "item", name = name, comparator = comparator }
+        if quality ~= "" then value.quality = quality end
+        local filter = { value = value, min = tonumber(slot[3]) or 0, max = tonumber(slot[4]) }
         if not pcall(function() section.set_slot(number, filter) end) then
-          missing[#missing + 1] = "request " .. name
+          missing[#missing + 1] = "request " .. label
         end
       end
     end
@@ -2121,7 +2142,7 @@ local function vehicle_requests(e)
     for number, f in pairs(section.filters) do
       -- The gaps before the last used slot come as filters without a value.
       if f.value then
-        slots[#slots + 1] = { slot = number, item = f.value.name, min = f.min or 0, max = f.max }
+        slots[#slots + 1] = { slot = number, item = filter_label(f.value), min = f.min or 0, max = f.max }
       end
     end
     table.sort(slots, function(a, b) return a.slot < b.slot end)

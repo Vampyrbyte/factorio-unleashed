@@ -82,7 +82,7 @@ use death_screen::{Change, DeathScreen};
 use floor_brush::FloorVerdict;
 use game::{Game, pose_velocity, slots_of};
 use hand::{Hand, Slot, count, footprint};
-use input_script::{ClickKey, Script, SettingSpot, Step};
+use input_script::{ClickKey, ComparatorSpot, Script, SettingSpot, Step};
 use keybinds::{Control, Input, Keybinds, Mods};
 use machine::{Accept, Kind, Machine};
 use placement::Preview;
@@ -815,6 +815,9 @@ impl App {
             Step::GroupField(spot) => self.script_group_field(spot),
             Step::Group(name, act) => self.script_group(&name, act),
             Step::Setting(spot) => self.script_setting(spot),
+            Step::Quality(name) => self.script_quality(&name),
+            Step::Comparator(spot) => self.script_comparator(spot),
+            Step::Confirm => self.script_confirm(),
             Step::Recipe(name) => self.script_recipe(&name),
             Step::Pick(name) => self.script_pick(&name),
             Step::CraftTab(group) => self.script_craft_tab(&group),
@@ -956,6 +959,63 @@ impl App {
         match rect {
             Some(rect) => self.script_at(rect),
             None => log::info!("script: error: the window has no {spot}, so it isn't under the mouse"),
+        }
+    }
+
+    /// The quality bar a script's step acts on: the open "Set request" dialog's (with a bar), else the item picker's
+    /// (with one). Its layout and its state; None when neither has a bar.
+    fn script_bar(&self) -> Option<(quality_bar::Layout, quality_bar::Bar)> {
+        if let Some(open) = self.request.as_ref() {
+            let geometry = self.request_geometry(open)?;
+            return Some((geometry.bar_layout(), open.bar.clone()?));
+        }
+        let bar = self.picker.as_ref()?.bar.clone()?;
+        Some((self.picker_bar_layout()?, bar))
+    }
+
+    /// Puts the script's mouse over quality NAME's button of the open quality bar (see `script_bar`). Logs an error,
+    /// and the mouse stays, when there is no bar or the quality is not in its list.
+    fn script_quality(&mut self, name: &str) {
+        let Some((layout, _)) = self.script_bar() else {
+            log::info!("script: error: no quality bar is open, so quality {name} isn't under the mouse");
+            return;
+        };
+        let Some(index) = self.qualities().iter().position(|q| q.name == name) else {
+            log::info!("script: error: the quality bar has no quality {name}, so it isn't under the mouse");
+            return;
+        };
+        self.script_at(layout.quality(index));
+    }
+
+    /// Puts the script's mouse over the quality bar's drop-down, or over a row of its open list. A row needs the list
+    /// open; otherwise it logs an error and the mouse stays.
+    fn script_comparator(&mut self, spot: ComparatorSpot) {
+        let Some((layout, bar)) = self.script_bar() else {
+            log::info!("script: error: no quality bar is open, so its comparator isn't under the mouse");
+            return;
+        };
+        let rect = match spot {
+            ComparatorSpot::Dropdown => layout.dropdown(),
+            ComparatorSpot::Row(_) if !bar.open => {
+                log::info!("script: error: the comparator list is closed, so its row isn't under the mouse");
+                return;
+            }
+            ComparatorSpot::Row(row) => layout.row(row),
+        };
+        self.script_at(rect);
+    }
+
+    /// Puts the script's mouse over the green button of the open "Set request" dialog, or of the item picker with a
+    /// bar. Logs an error, and the mouse stays, when there is neither.
+    fn script_confirm(&mut self) {
+        if let Some(open) = self.request.as_ref() {
+            let Some(geometry) = self.request_geometry(open) else { return };
+            self.script_at(geometry.green_box());
+            return;
+        }
+        match self.picker_bar_layout() {
+            Some(layout) => self.script_at(layout.green()),
+            None => log::info!("script: error: no green button is open, so it isn't under the mouse"),
         }
     }
 
