@@ -236,16 +236,17 @@ impl Open {
             unit,
             section,
             slot,
-            item,
             stack,
             min: field(min.to_string()),
             max: field(max_text(max)),
-            min_at: position_of(min, stack),
+            // Nothing chosen: the left handle is at the start, though the field shows 1.
+            min_at: if item.is_some() { position_of(min, stack) } else { 0 },
             max_at: max_position(max, stack),
             panel,
             drag: None,
             focus: None,
             last: None,
+            item,
         }
     }
 
@@ -1033,7 +1034,7 @@ mod tests {
         );
         assert_eq!(o.focus, None, "no field took the keyboard");
         assert!(o.drag.is_none(), "no handle is dragged");
-        assert_eq!((o.min_at, o.max_at), (1, NONE), "the handles stay where they were");
+        assert_eq!((o.min_at, o.max_at), (0, NONE), "the handles stay where they were");
     }
 
     #[test]
