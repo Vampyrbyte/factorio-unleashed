@@ -201,6 +201,7 @@ impl Layout {
             Role::Trash => (1, TRASH_TOP),
             // The chest's and the machines' slots have no place in this window (chest.rs lays them out).
             Role::Chest
+            | Role::VehicleTrash
             | Role::Input
             | Role::Output
             | Role::Fuel
@@ -1119,6 +1120,7 @@ pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view
         Role::Trash => view.trash,
         Role::Chest => view.chest,
         Role::Input
+        | Role::VehicleTrash
         | Role::Output
         | Role::Fuel
         | Role::Burnt
@@ -1148,6 +1150,7 @@ pub fn click(button: Button, with: Modifiers, hand: &Hand, at: (Role, u32), view
             Role::Main => view.filters.iter().find(|(s, _)| *s == slot).map(|(_, item)| item.as_str()),
             Role::Trash
             | Role::Chest
+            | Role::VehicleTrash
             | Role::Input
             | Role::Output
             | Role::Fuel

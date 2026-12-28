@@ -300,6 +300,43 @@ pub struct GuiState {
     pub tank: Option<TankState>,
     /// Whether a vehicle has an equipment grid (`veh`'s `grid`): its window has the equipment button.
     pub has_grid: bool,
+    /// A vehicle's logistics (`lc` with `on`): its switch, trash unrequested, sections and the force's groups. Chests'
+    /// `lc` is not read here.
+    pub logistics: Option<Logistics>,
+}
+
+/// A vehicle's logistics (`lc`): whether its requests are on, whether unrequested items go to its trash, its logistic
+/// sections, and the force's logistic groups as `(name, number of sections)`. The groups come only with the lists (every
+/// tenth state and after a command that may change them), so they are None when not sent.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Logistics {
+    pub on: bool,
+    pub trash_unrequested: bool,
+    pub sections: Vec<Section>,
+    pub groups: Option<Vec<(String, u32)>>,
+}
+
+/// One logistic section (`sec`): its index (1-based), its group (`""` for none), whether it is active, its multiplier,
+/// whether it can be edited (`manual`) and its requests.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Section {
+    pub index: u32,
+    pub group: String,
+    pub active: bool,
+    pub multiplier: f64,
+    pub manual: bool,
+    pub requests: Vec<Request>,
+}
+
+/// One request of a section (`f`): the slot it is in (1-based), its item and quality, its minimum and its maximum
+/// (None: no maximum).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub slot: u32,
+    pub item: String,
+    pub quality: String,
+    pub min: u32,
+    pub max: Option<u32>,
 }
 
 /// A storage tank's or pipe's fluid (`tk`): the fluid its window shows and the amount in the entity and its pipeline.
@@ -1397,7 +1434,55 @@ fn gui(v: &Value) -> GuiState {
         pump_filter: text("pf"),
         tank: v.get("tk").and_then(tank_state),
         has_grid: v.get("veh").and_then(|veh| veh.get("grid")).and_then(Value::as_u64).is_some_and(|g| g != 0),
+        logistics: vehicle_logistics(v.get("lc")),
     }
+}
+
+/// A vehicle's `lc` (`{tu, on, sec, gr?}`): read only when it has `on`, which chests' `lc` don't. `sec` is `[{i, g, on,
+/// m, man, f}, ...]` and `gr` is `[[group, sections], ...]` when sent.
+fn vehicle_logistics(value: Option<&Value>) -> Option<Logistics> {
+    let value = value?;
+    let on = value.get("on").and_then(Value::as_u64)?;
+    let groups = list(value, "gr").map(|rows| {
+        rows.iter()
+            .filter_map(|row| {
+                let a = row.as_array()?;
+                Some((a.first()?.as_str()?.to_owned(), u32::try_from(a.get(1)?.as_u64()?).ok()?))
+            })
+            .collect()
+    });
+    Some(Logistics {
+        on: on != 0,
+        trash_unrequested: value.get("tu").and_then(Value::as_u64).is_some_and(|t| t != 0),
+        sections: list(value, "sec").unwrap_or(&[]).iter().filter_map(section).collect(),
+        groups,
+    })
+}
+
+/// One section of a vehicle's `lc` (see [`vehicle_logistics`]); None when its index is missing.
+fn section(v: &Value) -> Option<Section> {
+    Some(Section {
+        index: u32::try_from(v.get("i")?.as_u64()?).ok()?,
+        group: v.get("g").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        active: v.get("on").and_then(Value::as_u64) == Some(1),
+        multiplier: v.get("m").and_then(Value::as_f64).unwrap_or(1.0),
+        manual: v.get("man").and_then(Value::as_u64) == Some(1),
+        requests: list(v, "f").unwrap_or(&[]).iter().filter_map(request).collect(),
+    })
+}
+
+/// One filter of a section (`[item, quality, min, max (-1 none), import from, minimum delivery, slot]`); None when a
+/// part is missing or the slot is not a slot number.
+fn request(v: &Value) -> Option<Request> {
+    let a = v.as_array()?;
+    let quality = a.get(1)?.as_str().filter(|q| !q.is_empty()).unwrap_or("normal");
+    Some(Request {
+        slot: u32::try_from(a.get(6)?.as_u64()?).ok()?,
+        item: a.first()?.as_str()?.to_owned(),
+        quality: quality.to_owned(),
+        min: u32::try_from(a.get(2)?.as_u64()?).ok()?,
+        max: u32::try_from(a.get(3)?.as_i64()?).ok(),
+    })
 }
 
 /// `eq`: an equipment grid. `l` is the pieces, each `[name, x, y, w, h, quality, energy, max energy, shield, max
@@ -2150,6 +2235,59 @@ mod tests {
         assert_eq!(items, ["iron-chest", "", ""]);
         let env = parse_line(r#"{"t":"qb","l":[]}"#).unwrap();
         assert!(matches!(env.msg, ServerMsg::Quickbar { page: 1, .. }));
+    }
+
+    #[test]
+    fn a_vehicle_s_logistics_are_read_and_a_chest_s_lc_is_not() {
+        // A car's lc: its sections (empty `f` as `{}`, slot numbers kept), its groups, trash unrequested.
+        let line = r#"{"t":"gui","u":8,"kind":"car","lc":{"tu":1,"on":0,"sec":[{"i":1,"g":"Ammo","on":1,"m":2.0,"man":1,"f":[["iron-plate","",50,200,"",-1,3],["wood","normal",5,-1,"",-1,1]]},{"i":2,"g":"","on":0,"m":1,"man":1,"f":{}}],"gr":[["Ammo",1],["Bus",0]]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(
+            gui.logistics,
+            Some(Logistics {
+                on: false,
+                trash_unrequested: true,
+                sections: vec![
+                    Section {
+                        index: 1,
+                        group: "Ammo".into(),
+                        active: true,
+                        multiplier: 2.0,
+                        manual: true,
+                        requests: vec![
+                            Request {
+                                slot: 3,
+                                item: "iron-plate".into(),
+                                quality: "normal".into(),
+                                min: 50,
+                                max: Some(200)
+                            },
+                            Request { slot: 1, item: "wood".into(), quality: "normal".into(), min: 5, max: None },
+                        ],
+                    },
+                    Section {
+                        index: 2,
+                        group: String::new(),
+                        active: false,
+                        multiplier: 1.0,
+                        manual: true,
+                        requests: vec![],
+                    },
+                ],
+                groups: Some(vec![("Ammo".into(), 1), ("Bus".into(), 0)]),
+            })
+        );
+        // Without `gr` the groups are not sent (None), and a car's lc with `on` 1 and no sections is on.
+        let line = r#"{"t":"gui","u":8,"kind":"car","lc":{"tu":0,"on":1,"sec":{}}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        let logistics = gui.logistics.expect("a vehicle's lc with on");
+        assert!(
+            logistics.on && !logistics.trash_unrequested && logistics.sections.is_empty() && logistics.groups.is_none()
+        );
+        // A chest's lc has no on: nothing is read.
+        let chest = r#"{"t":"gui","u":4,"kind":"container","lc":{"tu":0,"rb":1,"sec":[]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(chest).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.logistics, None);
     }
 
     #[test]

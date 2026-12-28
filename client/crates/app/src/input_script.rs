@@ -111,6 +111,46 @@ fn part_named(name: &str) -> Option<Part> {
     })
 }
 
+/// The switches of a vehicle's logistics panel: the vehicle logistics checkbox ("on"), the trash unrequested checkbox
+/// ("trash") and the "Add section" button ("add").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogisticsSpot {
+    On,
+    Trash,
+    Add,
+}
+
+/// The parts of a section of a vehicle's logistics panel: its checkbox ("active"), its group's pencil ("group", LO2) and
+/// its bin ("remove").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionPart {
+    Active,
+    Group,
+    Remove,
+}
+
+impl LogisticsSpot {
+    /// The word the step names it by.
+    pub fn name(self) -> &'static str {
+        match self {
+            LogisticsSpot::On => "on",
+            LogisticsSpot::Trash => "trash",
+            LogisticsSpot::Add => "add",
+        }
+    }
+}
+
+impl SectionPart {
+    /// The word the step names it by.
+    pub fn name(self) -> &'static str {
+        match self {
+            SectionPart::Active => "active",
+            SectionPart::Group => "group",
+            SectionPart::Remove => "remove",
+        }
+    }
+}
+
 /// One step of a script.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -153,6 +193,12 @@ pub enum Step {
     Equipment(u32, u32),
     /// Puts the mouse over the equipment window's logistics checkbox.
     EquipmentLogistics,
+    /// Puts the mouse over a switch of a vehicle's logistics panel (see [`LogisticsSpot`]).
+    Logistics(LogisticsSpot),
+    /// Puts the mouse over a part of section N of the vehicle's logistics panel (see [`SectionPart`]).
+    Section(u32, SectionPart),
+    /// Puts the mouse over slot SLOT of section N of the vehicle's logistics panel.
+    Request(u32, u32),
     /// Puts the mouse over a part of the open inserter's or splitter's window, or over a size's place on its slider. Does
     /// nothing, with an error in the log, while no such window is open or it has no such part.
     Setting(SettingSpot),
@@ -205,6 +251,9 @@ impl fmt::Display for Step {
             Step::EquipmentButton => write!(f, "equipment_button"),
             Step::Equipment(x, y) => write!(f, "equipment {x} {y}"),
             Step::EquipmentLogistics => write!(f, "equipment_logistics"),
+            Step::Logistics(spot) => write!(f, "logistics {}", spot.name()),
+            Step::Section(n, part) => write!(f, "section {n} {}", part.name()),
+            Step::Request(n, slot) => write!(f, "request {n} {slot}"),
             Step::Setting(spot) => write!(f, "setting {spot}"),
             Step::Recipe(name) => write!(f, "recipe {name}"),
             Step::Pick(name) => write!(f, "pick {name}"),
@@ -330,6 +379,26 @@ fn parse_click(button: &Value, with: Option<&Value>) -> Result<Step> {
 }
 
 /// A character window slot's number (from 1): the value of an `inventory` or `trash` step.
+/// The switch a `logistics` step names: "on", "trash" or "add".
+fn logistics_spot(value: &Value) -> Result<LogisticsSpot> {
+    match value.as_str() {
+        Some("on") => Ok(LogisticsSpot::On),
+        Some("trash") => Ok(LogisticsSpot::Trash),
+        Some("add") => Ok(LogisticsSpot::Add),
+        _ => bail!("logistics needs \"on\", \"trash\" or \"add\""),
+    }
+}
+
+/// The part a `section` step names: "active", "group" or "remove".
+fn section_part(value: &Value) -> Result<SectionPart> {
+    match value.as_str() {
+        Some("active") => Ok(SectionPart::Active),
+        Some("group") => Ok(SectionPart::Group),
+        Some("remove") => Ok(SectionPart::Remove),
+        _ => bail!("a section's part is \"active\", \"group\" or \"remove\""),
+    }
+}
+
 fn window_slot(value: &Value, what: &str) -> Result<u32> {
     value
         .as_u64()
@@ -429,6 +498,18 @@ fn parse_step(v: &Value) -> Result<Step> {
             let cell =
                 |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok()).context("equipment needs [X, Y] from 0");
             Step::Equipment(cell(&pair[0])?, cell(&pair[1])?)
+        }
+        "logistics" => Step::Logistics(logistics_spot(value)?),
+        "section" => {
+            let pair = value
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .context("section needs [N, \"active\"|\"group\"|\"remove\"]")?;
+            Step::Section(window_slot(&pair[0], "section")?, section_part(&pair[1])?)
+        }
+        "request" => {
+            let pair = value.as_array().filter(|a| a.len() == 2).context("request needs [SECTION, SLOT]")?;
+            Step::Request(window_slot(&pair[0], "request")?, window_slot(&pair[1], "request")?)
         }
         "setting" => Step::Setting(setting_spot(value)?),
         "recipe" => Step::Recipe(name_of(value, "recipe")?),
@@ -747,6 +828,25 @@ mod tests {
         }
         assert_eq!(Step::Chest(4).to_string(), "chest 4");
         assert_eq!(Step::Limit.to_string(), "limit");
+    }
+
+    #[test]
+    fn the_vehicle_logistics_steps_name_a_switch_a_section_s_part_and_a_request() {
+        let text = r#"{"steps": [{"logistics": "add"}, {"section": [2, "remove"]}, {"request": [1, 12]}]}"#;
+        let script = Script::parse(text).unwrap();
+        assert_eq!(
+            script.steps,
+            vec![Step::Logistics(LogisticsSpot::Add), Step::Section(2, SectionPart::Remove), Step::Request(1, 12)]
+        );
+        assert_eq!(Step::Section(3, SectionPart::Active).to_string(), "section 3 active");
+        assert_eq!(Step::Request(1, 12).to_string(), "request 1 12");
+        for bad in [
+            r#"{"steps": [{"logistics": "hub"}]}"#,
+            r#"{"steps": [{"section": [1, "colour"]}]}"#,
+            r#"{"steps": [{"request": [1]}]}"#,
+        ] {
+            assert!(Script::parse(bad).is_err(), "{bad} is not a step");
+        }
     }
 
     #[test]

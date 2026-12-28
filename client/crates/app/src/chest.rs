@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use unleashed_assets::Words;
 use unleashed_assets::gui::{BarStyle, GuiDb, Look};
-use unleashed_protocol::{GuiState, Role};
+use unleashed_protocol::{GuiState, Logistics, Role};
 use unleashed_render::{Renderer, UiQuad};
 use unleashed_world::Parts;
 
@@ -18,6 +18,7 @@ use crate::inventory::{
     self, CLOSE, COLUMNS, EDGE, GAP, INNER, PANEL_W, SLOT, SlotDraw, TITLE, TITLE_COLOUR, TITLE_MIDDLE,
 };
 use crate::inventory::{inside, shown};
+use crate::logistics;
 use crate::machine::{self, BarKind, Class, Machine, Tone};
 use crate::settings::{self, Part};
 use crate::ui::{BLACK, ICON, PictureLayer, Ui, WHITE, count_text};
@@ -73,6 +74,8 @@ pub enum Hit {
     Setting(Part),
     /// A vehicle's equipment button, after its guns and ammo: the equipment window opens (see `equipment.rs`).
     Equipment,
+    /// A part of a vehicle's logistics panel (see `logistics.rs`). Its trash slots are `Slot`s of the chest instead.
+    Logistics(logistics::Hit),
 }
 
 /// What a press on the limit button, or on a chest slot while aiming, is.
@@ -147,10 +150,24 @@ pub fn over_limit(slot: u32, bar: Option<u32>, aim: Aim) -> bool {
     bar.is_some_and(|bar| slot > bar) || aim.marks(slot)
 }
 
+/// A vehicle's logistics panel, the third panel: its content's height, its trash slots, the other panels' bottom
+/// `other`, the window's `over` (how many pixels the list is shorter for the screen) and the panel's `bottom`, all in
+/// interface pixels (see [`logistics::bottom_for`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Third {
+    pub content: f64,
+    pub trash: u32,
+    pub other: f64,
+    pub over: f64,
+    pub bottom: f64,
+}
+
 /// Where things sit in the chest window, at one window size, scale and slot count. Rectangles are (x, y, width, height)
 /// in window pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
+    /// The logistics panel, when the window has one (a vehicle's); it is panel 2, right of the chest's.
+    third: Option<Third>,
     scale: f64,
     x0: f64,
     y0: f64,
@@ -167,15 +184,19 @@ pub struct Layout {
     right_w: f64,
 }
 
+/// The height of a chest's slots (and the limit button) below the preview, from the panel's top.
+fn chest_below(chest: u32, limit: bool) -> f64 {
+    let cells = chest + u32::from(limit);
+    SLOTS_TOP + SLOT * f64::from(cells.div_ceil(COLUMNS))
+}
+
 impl Layout {
     /// The window for `character` main slots and `chest` slots, with the limit button when `limit`, in a `window` of
     /// pixels at window scale `scale`, above a bar that is `bar_height` pixels high at the bottom. It shrinks to fit the
     /// window's width and the space above the bar, and is centred in that space, as the character window is.
     pub fn new(window: (u32, u32), scale: f64, character: u32, chest: u32, limit: bool, bar_height: f64) -> Self {
         // The chest's slots (and the limit button) below the preview.
-        let cells = chest + u32::from(limit);
-        let below = SLOTS_TOP + SLOT * f64::from(cells.div_ceil(COLUMNS));
-        Self::sized(window, scale, character, below, chest, limit, bar_height, false)
+        Self::sized(window, scale, character, chest_below(chest, limit), chest, limit, bar_height, false)
     }
 
     /// The window with the right panel's content `below` the preview as tall as `below` (from the panel's top, as the
@@ -192,7 +213,7 @@ impl Layout {
         bar_height: f64,
         alone: bool,
     ) -> Self {
-        Self::sized_right(window, scale, character, below, chest, limit, bar_height, alone, PANEL_W)
+        Self::sized_right(window, scale, character, below, chest, limit, bar_height, alone, PANEL_W, None)
     }
 
     /// The equipment window: the character's panel and the right panel `right_w` wide (see `equipment::panel_width`),
@@ -205,10 +226,41 @@ impl Layout {
         right_w: f64,
         bar_height: f64,
     ) -> Self {
-        Self::sized_right(window, scale, character, below, 0, false, bar_height, false, right_w)
+        Self::sized_right(window, scale, character, below, 0, false, bar_height, false, right_w, None)
     }
 
-    /// As [`Layout::sized`], with the right panel `right_w` wide.
+    /// As [`Layout::sized`], with a logistics panel of `content` (see [`logistics::bottom_for`]) and `trash` trash slots
+    /// as the third panel, right of the chest's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_logistics(
+        window: (u32, u32),
+        scale: f64,
+        character: u32,
+        below: f64,
+        chest: u32,
+        limit: bool,
+        bar_height: f64,
+        alone: bool,
+        content: f64,
+        trash: u32,
+    ) -> Self {
+        Self::sized_right(
+            window,
+            scale,
+            character,
+            below,
+            chest,
+            limit,
+            bar_height,
+            alone,
+            PANEL_W,
+            Some((content, trash)),
+        )
+    }
+
+    /// As [`Layout::sized`], with the right panel `right_w` wide, and the logistics panel when `third` gives its content
+    /// and trash slots. The panels are as tall as the taller of them; the logistics panel's list shrinks by the window's
+    /// `over`, when the window would be too tall for the room at the wanted scale.
     #[allow(clippy::too_many_arguments)]
     fn sized_right(
         window: (u32, u32),
@@ -220,16 +272,30 @@ impl Layout {
         bar_height: f64,
         alone: bool,
         right_w: f64,
+        third: Option<(f64, u32)>,
     ) -> Self {
         // A panel is as tall as its taller content: the character's rows, or the right panel's. Alone, the character's
         // rows are none.
         let character = if alone { 0 } else { character };
         let left = TOP + SLOT * f64::from(character.div_ceil(COLUMNS));
-        let panel_h = left.max(below) + BELOW;
+        let other = left.max(below);
         let w = if alone { 2.0 * EDGE + right_w } else { 2.0 * EDGE + PANEL_W + GAP + right_w };
-        let h = TITLE + panel_h + EDGE;
+        let w = if third.is_some() { w + PANEL_W + GAP } else { w };
         let (width, height) = (f64::from(window.0), f64::from(window.1));
         let room = (height - bar_height).max(0.0);
+        let bottom_of = |over: f64| third.map(|(content, trash)| logistics::bottom_for(content, other, trash, over));
+        let grown = |bottom: Option<f64>| other.max(bottom.unwrap_or(0.0)) + BELOW;
+        let h_at = |over: f64| TITLE + grown(bottom_of(over)) + EDGE;
+        let over = if scale > 0.0 { (h_at(0.0) - room / scale).max(0.0) } else { 0.0 };
+        let third = third.map(|(content, trash)| Third {
+            content,
+            trash,
+            other,
+            over,
+            bottom: logistics::bottom_for(content, other, trash, over),
+        });
+        let panel_h = grown(third.map(|t| t.bottom));
+        let h = TITLE + panel_h + EDGE;
         let s = scale.min(width / w).min(room / h).max(0.0);
         Self {
             scale: s,
@@ -243,6 +309,7 @@ impl Layout {
             limit,
             alone,
             right_w,
+            third,
         }
     }
 
@@ -251,9 +318,19 @@ impl Layout {
         self.alone
     }
 
-    /// The width of panel `panel` (0 the character's, 1 the right panel's).
+    /// The logistics panel, when the window has one.
+    pub fn third(&self) -> Option<Third> {
+        self.third
+    }
+
+    /// The width of panel `panel` (0 the character's, 1 the right panel's, 2 the logistics panel's).
     fn panel_w(&self, panel: u32) -> f64 {
-        if panel == 0 && !self.alone { PANEL_W } else { self.right_w }
+        if panel == 2 || (panel == 0 && !self.alone) { PANEL_W } else { self.right_w }
+    }
+
+    /// A rectangle given in the logistics panel's coordinates (interface pixels from its top left), in window pixels.
+    pub fn third_at(&self, x: f64, y: f64, w: f64, h: f64) -> [f64; 4] {
+        self.at(self.panel_x(2) + x, TITLE + y, w, h)
     }
 
     /// The window scale the window is laid out at.
@@ -586,6 +663,8 @@ pub fn selection_size(selection: [f32; 4]) -> [f64; 2] {
 #[derive(Clone, Debug, PartialEq)]
 struct Key {
     layout: Layout,
+    /// The vehicle's logistics, its panel's geometry and the joined index of each trash slot, when the window has a panel.
+    logistics: Option<(Logistics, logistics::Geometry, Vec<u32>)>,
     /// The preview's zoom (see [`preview_zoom`]): the picture and the floor are drawn at it.
     zoom: f64,
     hit: Option<Hit>,
@@ -651,6 +730,9 @@ pub struct View<'a> {
     /// The settings part a left press is held on (a tank's flush button or system row, drawn clicked while the mouse is
     /// on it), if any.
     pub pressed: Option<Part>,
+    /// The vehicle's logistics (its panel is drawn when given) and the scroll of its list.
+    pub logistics: Option<&'a Logistics>,
+    pub logistics_scroll: f64,
 }
 
 impl Window {
@@ -664,7 +746,7 @@ impl Window {
             self.quads.clear();
             return true;
         };
-        let geometry = Geometry::new(
+        let geometry = Geometry::with_logistics(
             view.window,
             view.scale,
             view.main.len() as u32,
@@ -673,10 +755,16 @@ impl Window {
             view.parts,
             view.chest.len() as u32,
             view.bar.is_some(),
+            view.logistics.map(|l| (l, view.logistics_scroll)),
         );
         let layout = geometry.layout;
+        let logistics = view
+            .logistics
+            .zip(geometry.logistics.clone())
+            .map(|(state, panel)| (state.clone(), panel, geometry.trash_joined.clone()));
         let key = Key {
             layout,
+            logistics,
             zoom: preview_zoom(view.size),
             hit: view.cursor.and_then(|p| geometry.hit(p)),
             stack: view.hand.shown_stack(view.main),
@@ -731,6 +819,10 @@ pub struct Geometry {
     pub settings: Vec<(Part, [f64; 4])>,
     /// A vehicle's equipment button's rectangle (window pixels), when it has one.
     pub equipment: Option<[f64; 4]>,
+    /// A vehicle's logistics panel, when the window has one (its rectangles are in its own coordinates).
+    pub logistics: Option<logistics::Geometry>,
+    /// The joined index (1-based) of each trash slot of the logistics panel, from the first.
+    pub trash_joined: Vec<u32>,
 }
 
 impl Geometry {
@@ -748,18 +840,57 @@ impl Geometry {
         chest: u32,
         limit: bool,
     ) -> Self {
-        let layout = match machine {
-            Some(m) => Layout::sized(window, scale, character, m.bottom, 0, false, bar_height, m.alone),
-            None => Layout::new(window, scale, character, chest, limit, bar_height),
+        Self::with_logistics(window, scale, character, bar_height, machine, parts, chest, limit, None)
+    }
+
+    /// As [`Geometry::new`], with the logistics panel when `logistics` gives a vehicle's logistics and the scroll of its
+    /// list. Its trash slots are the screen's places of role `VehicleTrash`, which are the chest's slots after the
+    /// trunk's; the trunk's and the rest keep their places.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_logistics(
+        window: (u32, u32),
+        scale: f64,
+        character: u32,
+        bar_height: f64,
+        machine: Option<&Machine>,
+        parts: &Parts,
+        chest: u32,
+        limit: bool,
+        logistics: Option<(&Logistics, f64)>,
+    ) -> Self {
+        let trash = (1..=chest).filter(|i| matches!(parts.place(*i), Some((Role::VehicleTrash, _)))).count() as u32;
+        let content = logistics.map(|(l, _)| logistics::content_height(&l.sections));
+        let layout = match (machine, content) {
+            (Some(m), None) => Layout::sized(window, scale, character, m.bottom, 0, false, bar_height, m.alone),
+            (Some(m), Some(c)) => {
+                Layout::with_logistics(window, scale, character, m.bottom, 0, false, bar_height, m.alone, c, trash)
+            }
+            (None, None) => Layout::new(window, scale, character, chest, limit, bar_height),
+            (None, Some(c)) => {
+                let below = chest_below(chest, limit);
+                Layout::with_logistics(window, scale, character, below, chest, limit, bar_height, false, c, trash)
+            }
         };
+        let panel = logistics
+            .zip(layout.third())
+            .map(|((l, scroll), t)| logistics::Geometry::new(&l.sections, trash, t.other, t.over, scroll));
+        let trash_joined = (1..=trash)
+            .map(|n| (1..=chest).find(|i| parts.place(*i) == Some((Role::VehicleTrash, n))).unwrap_or(0))
+            .collect();
         let rects = (1..=chest)
-            .map(|index| match machine {
-                None => Some(layout.slot(Role::Chest, index)),
-                Some(m) => {
-                    let (role, slot) = parts.place(index)?;
-                    let cell = m.cells.iter().find(|c| c.slot == Some((role, slot)))?;
-                    let [x, y, w, h] = cell.rect;
-                    Some(layout.right_at(x, y, w, h))
+            .map(|index| {
+                if let (Some(panel), Some((Role::VehicleTrash, n))) = (&panel, parts.place(index)) {
+                    let [x, y, w, h] = panel.trash_cell(n);
+                    return Some(layout.third_at(x, y, w, h));
+                }
+                match machine {
+                    None => Some(layout.slot(Role::Chest, index)),
+                    Some(m) => {
+                        let (role, slot) = parts.place(index)?;
+                        let cell = m.cells.iter().find(|c| c.slot == Some((role, slot)))?;
+                        let [x, y, w, h] = cell.rect;
+                        Some(layout.right_at(x, y, w, h))
+                    }
                 }
             })
             .collect();
@@ -782,7 +913,7 @@ impl Geometry {
             s.parts().into_iter().map(|(part, [x, y, w, h])| (part, layout.right_at(x, y, w, h))).collect()
         });
         let equipment = machine.and_then(|m| m.grid_button).map(|[x, y, w, h]| layout.right_at(x, y, w, h));
-        Self { layout, rects, recipe, fluids, settings, equipment }
+        Self { layout, rects, recipe, fluids, settings, equipment, logistics: panel, trash_joined }
     }
 
     /// The window pixels' point in the right panel's coordinates (interface pixels from its top left): the inverse of
@@ -795,6 +926,22 @@ impl Geometry {
         [(point.0 - l.x0) / l.scale - l.panel_x(1), (point.1 - l.y0) / l.scale - TITLE]
     }
 
+    /// The rectangle of a vehicle's logistics trash slot `n` (1-based), in window pixels, when the window has its panel.
+    pub fn trash_rect(&self, n: u32) -> Option<[f64; 4]> {
+        let joined = *self.trash_joined.get((n as usize).checked_sub(1)?)?;
+        self.rects.get((joined as usize).checked_sub(1)?).copied().flatten()
+    }
+
+    /// The window pixels' point in the logistics panel's coordinates (interface pixels from its top left). Zero when the
+    /// window has no scale.
+    pub fn third_point(&self, point: (f64, f64)) -> [f64; 2] {
+        let l = &self.layout;
+        if l.scale <= 0.0 {
+            return [0.0, 0.0];
+        }
+        [(point.0 - l.x0) / l.scale - l.panel_x(2), (point.1 - l.y0) / l.scale - TITLE]
+    }
+
     /// A settings part's rectangle in window pixels, when the window has it.
     pub fn setting(&self, part: Part) -> Option<[f64; 4]> {
         self.settings.iter().find(|(p, _)| *p == part).map(|(_, rect)| *rect)
@@ -803,6 +950,17 @@ impl Geometry {
     /// What the point is over (see [`Layout::hit`]), the recipe button first, then a fluid's cell (the window's own
     /// hit where there is none).
     pub fn hit(&self, point: (f64, f64)) -> Option<Hit> {
+        if let Some(panel) = &self.logistics {
+            let [x, y] = self.third_point(point);
+            if let Some(hit) = panel.hit((x, y)) {
+                return Some(match hit {
+                    logistics::Hit::Trash(n) => {
+                        Hit::Slot { role: Role::Chest, slot: self.trash_joined[n as usize - 1] }
+                    }
+                    other => Hit::Logistics(other),
+                });
+            }
+        }
         if self.recipe.is_some_and(|rect| inside(rect, point)) {
             return Some(Hit::Recipe);
         }
@@ -833,6 +991,7 @@ impl Geometry {
             // The machine's own places are the window's chest cells (see `Parts`); a role the window has no place for
             // is None, not the character's slot.
             Role::Trash
+            | Role::VehicleTrash
             | Role::Input
             | Role::Output
             | Role::Fuel
@@ -869,9 +1028,30 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, view: &View, key: &Ke
     let layout = &key.layout;
     let s = layout.scale();
     // Alone, the chest's panel is the window's only one.
-    let panels: Vec<[f64; 4]> =
+    let mut panels: Vec<[f64; 4]> =
         if layout.alone() { vec![layout.panel(1)] } else { vec![layout.panel(0), layout.panel(1)] };
+    if layout.third().is_some() {
+        panels.push(layout.panel(2));
+    }
     inventory::frame(ui, out, gui, layout.window(), &panels, s);
+    if let Some((state, panel, joined)) = &key.logistics {
+        // The trunk's items (for the red slots) and the trash slots' items, from the joined list.
+        let item = |i: usize| view.chest.get(i.checked_sub(1)?).cloned().flatten();
+        let trunk: Vec<Slot> = (1..=view.chest.len())
+            .filter(|i| matches!(view.parts.place(*i as u32), Some((Role::Trunk, _))))
+            .map(item)
+            .collect();
+        let trash: Vec<Slot> = joined.iter().map(|i| item(*i as usize)).collect();
+        let hit = match key.hit {
+            Some(Hit::Logistics(h)) => Some(h),
+            Some(Hit::Slot { role: Role::Chest, slot }) => {
+                joined.iter().position(|j| *j == slot).map(|n| logistics::Hit::Trash(n as u32 + 1))
+            }
+            _ => None,
+        };
+        let state = logistics::View { logistics: state, trunk: &trunk, trash: &trash, hit, words: view.words };
+        logistics::draw(ui, renderer, gui, &state, panel, &|r| layout.third_at(r[0], r[1], r[2], r[3]), s, out);
+    }
     if let Some(font) = gui.fonts.get("heading-1") {
         inventory::label(ui, renderer, out, font, layout.title(), &key.title, TITLE_COLOUR, s);
     }
@@ -1228,7 +1408,7 @@ mod tests {
         assert_eq!(l.panel(0)[2], PANEL_W, "the character's panel is the usual width");
         assert_eq!(l.panel(1)[2], 264.0, "the right panel takes the grid's width");
         assert_eq!(l.window()[2], 2.0 * EDGE + PANEL_W + GAP + 264.0);
-        let alone = Layout::sized_right((1856, 1016), 1.0, 0, 300.0, 0, false, 0.0, true, 264.0);
+        let alone = Layout::sized_right((1856, 1016), 1.0, 0, 300.0, 0, false, 0.0, true, 264.0, None);
         assert_eq!(alone.window()[2], 2.0 * EDGE + 264.0, "alone, the right panel is the window's width");
     }
 
@@ -1594,6 +1774,21 @@ mod tests {
         assert_eq!(bar_fill(bar, 0.004), None, "less than a pixel is nothing");
         assert_eq!(bar_fill(bar, 0.5), Some([10.0, 20.0, 100.0, 24.0]), "half the width, from the left");
         assert_eq!(bar_fill(bar, 2.0), Some(bar), "a full bar is the whole bar");
+    }
+
+    #[test]
+    fn a_vehicle_s_logistics_panel_is_a_third_panel_right_of_the_chest_s_and_widens_the_window() {
+        let plain = Layout::sized((1856, 1016), 1.0, 0, 220.0, 0, false, 0.0, false);
+        assert!(plain.third().is_none(), "without a logistics panel, nothing changes");
+        // Content 40 with no trash, the other panels' bottom 220: the list is 220 - 188 + 80 = 112, the panel 220.
+        let l = Layout::with_logistics((1856, 1016), 1.0, 0, 220.0, 0, false, 0.0, false, 40.0, 0);
+        assert_eq!(l.third().map(|t| t.bottom), Some(220.0), "the list is as tall as the other panels allow");
+        assert_eq!(l.panel(2)[0], l.panel(1)[0] + PANEL_W + GAP, "the third panel is right of the chest's");
+        assert_eq!(l.panel(2)[2], PANEL_W);
+        assert_eq!(l.window()[2], plain.window()[2] + PANEL_W + GAP, "the window is one panel wider");
+        // The list's top is the panel's top plus 72, at the window's scale.
+        let [_, y, _, _] = l.third_at(12.0, 72.0, 0.0, 0.0);
+        assert_eq!(y, l.panel(2)[1] + 72.0);
     }
 
     #[test]

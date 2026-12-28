@@ -30,6 +30,7 @@ impl<'a> Slots<'a> {
             Role::Chest => self.chest,
             // The machine roles are for the wire only: they have no slots of their own here.
             Role::Input
+            | Role::VehicleTrash
             | Role::Output
             | Role::Fuel
             | Role::Burnt
@@ -549,6 +550,7 @@ fn other_role(role: Role) -> Role {
         Role::Main => Role::Trash,
         Role::Trash
         | Role::Chest
+        | Role::VehicleTrash
         | Role::Input
         | Role::Output
         | Role::Fuel

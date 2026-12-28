@@ -628,6 +628,10 @@ impl World {
                 if let Some(old) = self.screen.as_ref().filter(|s| s.unit == gui.unit) {
                     next.recipes = next.recipes.or_else(|| old.recipes.clone());
                     next.lab = next.lab.or_else(|| old.lab.clone());
+                    // A vehicle's logistic groups come with the lists only, so the same unit's last ones stay.
+                    if let (Some(now), Some(before)) = (next.logistics.as_mut(), old.logistics.as_ref()) {
+                        now.groups = now.groups.clone().or_else(|| before.groups.clone());
+                    }
                 }
                 if let Some(list) = next.recipes.as_mut() {
                     sort_recipes(list);
@@ -1639,6 +1643,26 @@ mod tests {
         let lab = unleashed_protocol::parse_line(r#"{"t":"gui","u":6,"kind":"lab"}"#).unwrap();
         w.apply(lab.tick, &lab.msg);
         assert_eq!(w.screen.as_ref().unwrap().lab, Some(vec!["x".to_string()]), "kept without li");
+    }
+
+    #[test]
+    fn a_vehicle_s_logistic_groups_are_kept_for_its_unit_until_new_ones_come() {
+        let mut w = World::default();
+        let first = unleashed_protocol::parse_line(
+            r#"{"t":"gui","u":5,"kind":"car","lc":{"tu":0,"on":1,"sec":{},"gr":[["Ammo",2]]}}"#,
+        )
+        .unwrap();
+        w.apply(first.tick, &first.msg);
+        let plain =
+            unleashed_protocol::parse_line(r#"{"t":"gui","u":5,"kind":"car","lc":{"tu":1,"on":0,"sec":{}}}"#).unwrap();
+        w.apply(plain.tick, &plain.msg);
+        let logistics = w.screen.as_ref().unwrap().logistics.clone().unwrap();
+        assert_eq!((logistics.trash_unrequested, logistics.on), (true, false), "the new state");
+        assert_eq!(logistics.groups, Some(vec![("Ammo".to_string(), 2)]), "kept without gr");
+        let other =
+            unleashed_protocol::parse_line(r#"{"t":"gui","u":6,"kind":"car","lc":{"tu":0,"on":1,"sec":{}}}"#).unwrap();
+        w.apply(other.tick, &other.msg);
+        assert_eq!(w.screen.as_ref().unwrap().logistics.as_ref().unwrap().groups, None, "another unit's are not kept");
     }
 
     #[test]

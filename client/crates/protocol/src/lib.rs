@@ -320,6 +320,46 @@ pub enum Command {
         unit: u64,
         fluid: String,
     },
+    /// Set one slot of a section of the open requester chest or vehicle (`set_request`): `item` None clears the slot,
+    /// else it asks for `item` from `min` to `max` (None: no maximum). `section` and `slot` are 1-based.
+    SetRequest {
+        unit: u64,
+        section: u32,
+        slot: u32,
+        item: Option<String>,
+        min: u32,
+        max: Option<u32>,
+    },
+    /// Exchange two slots of a section of the open requester chest or vehicle (`swap_requests`).
+    SwapRequests {
+        unit: u64,
+        section: u32,
+        a: u32,
+        b: u32,
+    },
+    /// A logistic section of the open requester chest or vehicle (`set_section`): 0 as `section` adds one (in `group`,
+    /// when given); `remove` deletes it; `group` puts it in a group ("" takes it out); `active` and `multiplier` are
+    /// set. Only the fields given are sent.
+    SetSection {
+        unit: u64,
+        section: u32,
+        remove: bool,
+        group: Option<String>,
+        active: Option<bool>,
+        multiplier: Option<f64>,
+    },
+    /// The open requester chest's or vehicle's "Trash unrequested" (`trash_unrequested`), and a vehicle's logistics
+    /// switch (`on`), as `set_chest_logistics` sends them. Only the fields given are sent.
+    SetLogistics {
+        unit: u64,
+        trash_unrequested: Option<bool>,
+        on: Option<bool>,
+    },
+    /// Deletes a logistic group of the force (`del_group`); its sections keep their requests.
+    DeleteGroup {
+        unit: u64,
+        group: String,
+    },
     /// Press one of a storage tank's or pipe's flush buttons (`flush`).
     Flush {
         unit: u64,
@@ -412,6 +452,9 @@ pub enum Role {
     /// A car's or tank's gun ammo (`car_ammo`) and its trunk (`trunk`).
     CarAmmo,
     Trunk,
+    /// A car's or spidertron's logistic trash slots (`vtrash`). Unlike `Trash`, these are the vehicle's, not the
+    /// character's.
+    VehicleTrash,
 }
 
 impl Role {
@@ -429,6 +472,7 @@ impl Role {
             Role::TurretAmmo => "turret_ammo",
             Role::CarAmmo => "car_ammo",
             Role::Trunk => "trunk",
+            Role::VehicleTrash => "vtrash",
         }
     }
 }
@@ -688,6 +732,11 @@ impl Session {
             | Command::SetSplitter { .. }
             | Command::SetTargets { .. }
             | Command::SetPump { .. }
+            | Command::SetRequest { .. }
+            | Command::SwapRequests { .. }
+            | Command::SetSection { .. }
+            | Command::SetLogistics { .. }
+            | Command::DeleteGroup { .. }
             | Command::Flush { .. }
             | Command::EquipPut { .. }
             | Command::EquipTake { .. }
@@ -997,6 +1046,47 @@ fn command_json(c: &Command) -> Vec<Value> {
             m
         }
         Command::SetPump { unit, fluid } => json!({"t": "set_pump", "u": unit, "f": fluid}),
+        Command::SetRequest { unit, section, slot, item, min, max } => {
+            let mut m = json!({"t": "set_request", "u": unit, "i": section, "s": slot});
+            if let Some(item) = item {
+                m["item"] = json!(item);
+                m["min"] = json!(min);
+                if let Some(max) = max {
+                    m["max"] = json!(max);
+                }
+            }
+            m
+        }
+        Command::SwapRequests { unit, section, a, b } => {
+            json!({"t": "swap_requests", "u": unit, "i": section, "a": a, "b": b})
+        }
+        Command::SetSection { unit, section, remove, group, active, multiplier } => {
+            let mut m = json!({"t": "set_section", "u": unit, "i": section});
+            if *remove {
+                m["del"] = json!(1);
+            }
+            if let Some(group) = group {
+                m["g"] = json!(group);
+            }
+            if let Some(active) = active {
+                m["on"] = json!(u8::from(*active));
+            }
+            if let Some(multiplier) = multiplier {
+                m["m"] = json!(multiplier);
+            }
+            m
+        }
+        Command::SetLogistics { unit, trash_unrequested, on } => {
+            let mut m = json!({"t": "set_chest_logistics", "u": unit});
+            if let Some(tu) = trash_unrequested {
+                m["tu"] = json!(u8::from(*tu));
+            }
+            if let Some(on) = on {
+                m["on"] = json!(u8::from(*on));
+            }
+            m
+        }
+        Command::DeleteGroup { unit, group } => json!({"t": "del_group", "u": unit, "g": group}),
         Command::Flush { unit, what } => {
             let (pipe, fluid) = match what {
                 Flush::This => (0, None),
@@ -1569,6 +1659,57 @@ mod tests {
             [Amount::One, Amount::Stack, Amount::HalfStack, Amount::All, Amount::Half].map(Amount::put_code),
             [1, 2, 3, 4, 5]
         );
+    }
+
+    #[test]
+    fn slot_commands_send_the_fields_given() {
+        let set =
+            Command::SetRequest { unit: 4, section: 1, slot: 2, item: Some("iron-plate".into()), min: 50, max: None };
+        assert_eq!(
+            command_json(&set),
+            [json!({"t": "set_request", "u": 4, "i": 1, "s": 2, "item": "iron-plate", "min": 50})]
+        );
+        let capped =
+            Command::SetRequest { unit: 4, section: 1, slot: 2, item: Some("wood".into()), min: 5, max: Some(20) };
+        assert_eq!(
+            command_json(&capped),
+            [json!({"t": "set_request", "u": 4, "i": 1, "s": 2, "item": "wood", "min": 5, "max": 20})]
+        );
+        let clear = Command::SetRequest { unit: 4, section: 1, slot: 2, item: None, min: 0, max: None };
+        assert_eq!(command_json(&clear), [json!({"t": "set_request", "u": 4, "i": 1, "s": 2})]);
+        let swap = Command::SwapRequests { unit: 4, section: 1, a: 1, b: 3 };
+        assert_eq!(command_json(&swap), [json!({"t": "swap_requests", "u": 4, "i": 1, "a": 1, "b": 3})]);
+    }
+
+    #[test]
+    fn section_logistics_and_group_commands_send_the_fields_given() {
+        let add = Command::SetSection {
+            unit: 4,
+            section: 0,
+            remove: false,
+            group: Some("Ammo".into()),
+            active: None,
+            multiplier: None,
+        };
+        assert_eq!(command_json(&add), [json!({"t": "set_section", "u": 4, "i": 0, "g": "Ammo"})]);
+        let off = Command::SetSection {
+            unit: 4,
+            section: 2,
+            remove: false,
+            group: None,
+            active: Some(false),
+            multiplier: Some(2.0),
+        };
+        assert_eq!(command_json(&off), [json!({"t": "set_section", "u": 4, "i": 2, "on": 0, "m": 2.0})]);
+        let del =
+            Command::SetSection { unit: 4, section: 2, remove: true, group: None, active: None, multiplier: None };
+        assert_eq!(command_json(&del), [json!({"t": "set_section", "u": 4, "i": 2, "del": 1})]);
+        let tu = Command::SetLogistics { unit: 4, trash_unrequested: Some(true), on: None };
+        assert_eq!(command_json(&tu), [json!({"t": "set_chest_logistics", "u": 4, "tu": 1})]);
+        let on = Command::SetLogistics { unit: 4, trash_unrequested: None, on: Some(false) };
+        assert_eq!(command_json(&on), [json!({"t": "set_chest_logistics", "u": 4, "on": 0})]);
+        let group = Command::DeleteGroup { unit: 4, group: "Ammo".into() };
+        assert_eq!(command_json(&group), [json!({"t": "del_group", "u": 4, "g": "Ammo"})]);
     }
 
     #[test]

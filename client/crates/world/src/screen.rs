@@ -5,7 +5,7 @@
 use unleashed_protocol::{Command, GuiState, Role, SlotList};
 
 /// The roles of a screen's joined list, in order.
-pub const JOINED_ROLES: [Role; 9] = [
+pub const JOINED_ROLES: [Role; 10] = [
     Role::Chest,
     Role::Input,
     Role::Output,
@@ -15,6 +15,7 @@ pub const JOINED_ROLES: [Role; 9] = [
     Role::TurretAmmo,
     Role::CarAmmo,
     Role::Trunk,
+    Role::VehicleTrash,
 ];
 
 /// The protocol name of a joined role (`gui`'s `slots` keys).

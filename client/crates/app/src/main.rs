@@ -29,6 +29,7 @@ mod inventory;
 mod joints;
 mod keybinds;
 mod lighting;
+mod logistics;
 mod machine;
 mod machines;
 mod movers;
@@ -421,6 +422,10 @@ struct App {
     /// The storage tank's or pipe's flush part a left press is on (with its unit and, for a system row, the fluid it
     /// shows), until the button is let go.
     flush_press: Option<FlushPress>,
+    /// The vehicle logistics panel's list scroll, in interface pixels; forgotten when the chest window closes.
+    logistics_scroll: f64,
+    /// The logistics panel's press, while the left button is held on one of its request slots (see `logistics_release`).
+    logistics_drag: Option<logistics::Hit>,
     /// Whether the chest's limit is being aimed (the button was pressed with no limit set): the slots from the hovered
     /// one to the last are drawn as over the limit.
     chest_aiming: bool,
@@ -493,6 +498,8 @@ impl App {
             picker: None,
             target_press: None,
             flush_press: None,
+            logistics_scroll: 0.0,
+            logistics_drag: None,
             chest_aiming: false,
             equipment_unit: None,
             equipment_drag: None,
@@ -730,6 +737,9 @@ impl App {
             Step::EquipmentButton => self.script_equipment_button(),
             Step::Equipment(x, y) => self.script_equipment(x, y),
             Step::EquipmentLogistics => self.script_equipment_logistics(),
+            Step::Logistics(spot) => self.script_logistics(spot),
+            Step::Section(index, part) => self.script_section(index, part),
+            Step::Request(index, slot) => self.script_request(index, slot),
             Step::Setting(spot) => self.script_setting(spot),
             Step::Recipe(name) => self.script_recipe(&name),
             Step::Pick(name) => self.script_pick(&name),
@@ -757,6 +767,15 @@ impl App {
     /// Puts the script's mouse over slot `slot` of the character window's `role` (main inventory or trash), at the
     /// slot's centre. Only while the window is open and shown: otherwise it logs an error and the mouse stays.
     fn script_window(&mut self, role: Role, slot: u32) {
+        // With a vehicle's logistics panel shown, the trash slot is the vehicle's.
+        let vehicle_trash = match role {
+            Role::Trash if self.chest_screen().is_some() => self.chest_layout().and_then(|l| l.trash_rect(slot)),
+            _ => None,
+        };
+        if let Some(rect) = vehicle_trash {
+            self.script_at(rect);
+            return;
+        }
         let name = role.name();
         if self.chest_screen().is_some() {
             // The chest window has the character's main inventory on its left, and no trash.
@@ -786,6 +805,7 @@ impl App {
             Role::Main => game.world.main_slots.len(),
             Role::Trash => game.world.trash_slots.len(),
             Role::Chest
+            | Role::VehicleTrash
             | Role::Input
             | Role::Output
             | Role::Fuel
@@ -907,6 +927,51 @@ impl App {
             return;
         };
         self.script_at(geometry.logistics_rect());
+    }
+
+    /// Puts the script's mouse over a rectangle of the vehicle's logistics panel (`rect` in the panel's coordinates), when
+    /// the chest window shows the panel. Otherwise it logs an error and the mouse stays.
+    fn script_panel_at(&mut self, rect: Option<[f64; 4]>, what: &str) {
+        let Some(layout) = self.chest_layout() else {
+            log::info!("script: error: no chest window is open, so the vehicle's {what} isn't under the mouse");
+            return;
+        };
+        match rect {
+            Some([x, y, w, h]) => self.script_at(layout.layout.third_at(x, y, w, h)),
+            None => log::info!("script: error: the vehicle's logistics panel shows no {what}"),
+        }
+    }
+
+    /// Puts the script's mouse over a switch of the vehicle's logistics panel.
+    fn script_logistics(&mut self, spot: input_script::LogisticsSpot) {
+        let rect = self.chest_layout().and_then(|layout| {
+            layout.logistics.as_ref().map(|panel| match spot {
+                input_script::LogisticsSpot::On => panel.logistics_row(),
+                input_script::LogisticsSpot::Trash => panel.trash_row(),
+                input_script::LogisticsSpot::Add => panel.add_button(),
+            })
+        });
+        self.script_panel_at(rect, "switch");
+    }
+
+    /// Puts the script's mouse over a part of a section of the vehicle's logistics panel. A group's pencil is LO2's, so
+    /// it logs an error here.
+    fn script_section(&mut self, index: u32, part: input_script::SectionPart) {
+        let rect = self.chest_layout().and_then(|layout| {
+            layout.logistics.as_ref().and_then(|panel| match part {
+                input_script::SectionPart::Active => panel.section_box(index),
+                input_script::SectionPart::Remove => panel.section_bin(index),
+                input_script::SectionPart::Group => None,
+            })
+        });
+        self.script_panel_at(rect, "section part");
+    }
+
+    /// Puts the script's mouse over slot `slot` of section `index` of the vehicle's logistics panel.
+    fn script_request(&mut self, index: u32, slot: u32) {
+        let rect =
+            self.chest_layout().and_then(|layout| layout.logistics.as_ref().and_then(|p| p.slot_rect(index, slot)));
+        self.script_panel_at(rect, "request slot");
     }
 
     /// Puts the script's mouse over the open machine window's limit button. Only while the window is shown and has a
@@ -1791,7 +1856,13 @@ impl App {
                     aim: chest_aim,
                     picking: picker_slot.and(self.picker.as_ref()).map(|p| p.slot),
                     pressed: self.flush_press.as_ref().map(|p| p.part),
+                    logistics: s.logistics.as_ref(),
+                    logistics_scroll: self.logistics_scroll,
                 });
+                // The list's scroll is forgotten when the screen closes, as the window does.
+                if chest_view.is_none() {
+                    self.logistics_scroll = 0.0;
+                }
                 changed |= self.chest.update(ui, renderer, game.gui_db(), chest_view.as_ref());
                 let equipment_lines = equipment_grid.as_ref().map(|g| equipment_lines(game, g)).unwrap_or_default();
                 let equipment_title = game.words().map_or_else(String::new, |w| {
@@ -2434,6 +2505,12 @@ impl App {
         if let Some(layout) = self.chest_layout() {
             self.chest_screen()?;
             return match layout.hit(mouse)? {
+                chest::Hit::Logistics(part) => {
+                    let state = self.chest_screen()?.logistics.as_ref()?;
+                    let panel = layout.logistics.as_ref()?;
+                    let (subject, [x, y, w, h]) = logistics::tip(panel, part, state, game.words()?)?;
+                    Some(tooltip::Target { subject, anchor: layout.layout.third_at(x, y, w, h), shift: 0.0 })
+                }
                 chest::Hit::Equipment => Some(tooltip::Target {
                     subject: tooltip::Subject::Title(game.words()?.ui("gui", "open-equipment-grid").to_string()),
                     anchor: layout.equipment?,
@@ -2516,6 +2593,7 @@ impl App {
                         Role::Trash => &game.world.trash_slots,
                         // A chest's tooltip comes with its window.
                         Role::Chest
+                        | Role::VehicleTrash
                         | Role::Input
                         | Role::Output
                         | Role::Fuel
@@ -2587,6 +2665,8 @@ impl App {
     fn close_chest(&mut self) {
         let unit = self.chest_session.open_unit();
         self.chest_aiming = false;
+        self.logistics_scroll = 0.0;
+        self.logistics_drag = None;
         self.chest_session.close();
         if let (Some(unit), Some(game)) = (unit, self.game.as_mut()) {
             chest_stack_home(game, unit);
@@ -2783,6 +2863,66 @@ impl App {
         self.chest_layout()?.hit((self.cursor.x, self.cursor.y))
     }
 
+    /// The vehicle logistics panel's geometry (as the chest window has it) and the cursor's point in its coordinates.
+    /// None when the window has no panel.
+    fn logistics_at_cursor(&self) -> Option<(logistics::Geometry, (f64, f64))> {
+        let layout = self.chest_layout()?;
+        let panel = layout.logistics.clone()?;
+        let [x, y] = layout.third_point((self.cursor.x, self.cursor.y));
+        Some((panel, (x, y)))
+    }
+
+    /// Sends a command of the open vehicle's logistics, with its log line (see [`logistics::log_line`]).
+    fn send_logistics(&self, command: Command, state: &unleashed_protocol::Logistics) {
+        if let Some(line) = logistics::log_line(&command, state) {
+            log::info!("{line}");
+        }
+        if let Some(game) = self.game.as_ref() {
+            game.send(command);
+        }
+    }
+
+    /// A press on the logistics panel. A left press on a request's slot starts a drag, which ends in
+    /// [`App::logistics_release`]; any other press is `logistics::press`'s command, if it has one.
+    fn logistics_press(&mut self, hit: logistics::Hit, left: bool) {
+        let Some(unit) = self.chest_session.open_unit() else { return };
+        let Some(state) = self.chest_screen().and_then(|s| s.logistics.clone()) else { return };
+        if left && matches!(hit, logistics::Hit::Request { .. }) {
+            self.logistics_drag = Some(hit);
+            return;
+        }
+        if let Some(command) = logistics::press(unit, hit, left, &state) {
+            self.send_logistics(command, &state);
+        }
+    }
+
+    /// The release of the left button ends a logistics drag: from a request's slot to another slot of its section, the
+    /// two requests swap (the drop is held inside the section's own rows and columns).
+    fn logistics_release(&mut self) {
+        let Some(from) = self.logistics_drag.take() else { return };
+        let Some(unit) = self.chest_session.open_unit() else { return };
+        let Some(state) = self.chest_screen().and_then(|s| s.logistics.clone()) else { return };
+        let target = match (from, self.logistics_at_cursor()) {
+            (logistics::Hit::Request { section, .. }, Some((panel, point))) => panel.drag_target(section, point),
+            _ => None,
+        };
+        if let Some(command) = logistics::release(unit, from, target, &state) {
+            self.send_logistics(command, &state);
+        }
+    }
+
+    /// The wheel over a vehicle's logistics list scrolls it, 40 interface pixels a notch (`down` is positive). True when
+    /// the list took the wheel.
+    fn logistics_wheel(&mut self, down: bool) -> bool {
+        let Some((panel, point)) = self.logistics_at_cursor() else { return false };
+        if !panel.over_list(point) {
+            return false;
+        }
+        let steps = if down { 1 } else { -1 };
+        self.logistics_scroll = logistics::scrolled(panel.scroll, panel.content, panel.list, steps);
+        true
+    }
+
     /// The chest window's share of an input, while it is shown. It has the mouse on the whole screen and takes the
     /// wheel, and does nothing with it; a press on its close button closes it. E and Escape close it too. The bar's
     /// presses are the bar's (`bar_input`), and so are their releases. True when the window took it.
@@ -2879,6 +3019,7 @@ impl App {
                 self.sliding = None;
                 self.target_release();
                 self.flush_release();
+                self.logistics_release();
             }
             return self.chest_held.release(&input);
         }
@@ -2888,6 +3029,9 @@ impl App {
         // An open picker takes the mouse and the wheel first; its own Escape and open-character close it alone.
         if self.picker.is_some() {
             return self.picker_input(input, mods);
+        }
+        if matches!(input, Input::WheelUp | Input::WheelDown) && self.logistics_wheel(input == Input::WheelDown) {
+            return true;
         }
         if matches!(input, Input::Key(KeyCode::Escape)) || self.keybinds.pressed(Control::OpenCharacter, input, mods) {
             self.close_chest();
@@ -2929,6 +3073,13 @@ impl App {
                     self.chest_aiming = false;
                 }
                 self.setting_click(part, button);
+            }
+            // A press on the vehicle's logistics panel (its trash slots are chest slots, above).
+            Some(chest::Hit::Logistics(hit)) => {
+                if plain {
+                    self.chest_aiming = false;
+                }
+                self.logistics_press(hit, left);
             }
             // A press elsewhere ends the aim, but a Shift or Ctrl press doesn't.
             _ if plain => self.chest_aiming = false,
@@ -3782,6 +3933,7 @@ impl ApplicationHandler for App {
                 self.camera.keys = PanKeys::default();
                 self.dragging = false;
                 self.equipment_drag = None;
+                self.logistics_drag = None;
                 self.modifiers = ModifiersState::empty();
                 // The bar and the window forget the buttons they took: their releases may never come.
                 self.bar_held.forget();
