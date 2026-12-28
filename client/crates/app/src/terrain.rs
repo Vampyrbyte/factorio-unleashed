@@ -123,6 +123,8 @@ fn pieces(sides: u8, corners: u8, has_double: bool, out: &mut Vec<(PieceKind, u3
 pub struct WaterOut<'a> {
     pub tiles: &'a mut Vec<WaterTile>,
     pub effects: &'a mut Vec<SpriteInstance>,
+    /// The water effects turned on, by name, in the renderer's order (empty without water).
+    pub names: &'a [String],
 }
 
 /// Builds chunk `key`'s terrain from its tile ids (row by row). `tile_at` gives tiles outside the
@@ -145,8 +147,12 @@ pub fn build_chunk(
     if tiles.len() != N * N {
         return true;
     }
-    let water_effect =
-        |g: &TileGraphics| g.effect.as_ref().and_then(|e| db.tile_effects.get(e)).is_some_and(|e| e.shader == "water");
+    let names: &[String] = water.as_ref().map_or(&[], |w| w.names);
+    // The place of a tile's water effect among `names`, when it is one of them.
+    let place = |g: &TileGraphics| -> Option<u16> {
+        let e = g.effect.as_ref()?;
+        names.iter().position(|n| n == e).map(|p| p as u16)
+    };
     let ox = key.0 as i64 * N as i64;
     let oy = key.1 as i64 * N as i64;
     let graphics: Vec<Option<&TileGraphics>> =
@@ -154,15 +160,16 @@ pub fn build_chunk(
 
     let mut covered = [false; N * N];
     let mut effects = None;
-    if let Some(WaterOut { tiles: w, effects: e }) = water {
+    if let Some(WaterOut { tiles: w, effects: e, .. }) = water {
         effects = Some(e);
         for (i, g) in graphics.iter().enumerate() {
-            if let Some(g) = g.filter(|g| water_effect(g)) {
+            if let Some((g, effect)) = g.and_then(|g| place(g).map(|p| (g, p))) {
                 // Its own picture stays, under the effect (it shows where the water is see-through).
                 w.push(WaterTile {
                     x: (ox + (i % N) as i64) as i32,
                     y: (oy + (i / N) as i64) as i32,
                     color: g.effect_color,
+                    effect,
                 });
             }
         }
@@ -289,7 +296,7 @@ pub fn build_chunk(
                 }
             }
             let (wx, wy) = (ox + tx as i64, oy + ty as i64);
-            let here_water = water_effect(here.g);
+            let here_water = place(here.g).is_some();
             for (n, &(c, sides, corners)) in higher.iter().enumerate() {
                 let Some(tr) = c.spreads_onto(&here) else { continue };
                 let Some(texture) = one_tile_picture(c.g, wx, wy).and_then(|rect| ready(&rect, &mut complete)) else {
@@ -507,5 +514,44 @@ mod tests {
         assert_eq!(masks.get(&[-1, 0]), Some(&(4, 1.0)));
         assert_eq!(masks.get(&[-1, 1]), Some(&(3, 0.0)));
         assert_eq!(masks.len(), 2);
+    }
+
+    /// Two plain water effects and a lava one: each water tile takes its own effect's place, and the
+    /// lava tile is no water tile but drawn as its picture.
+    #[test]
+    fn each_water_tile_takes_its_effects_place() {
+        let with_effect = |file: &str, effect: Option<&str>| {
+            let mut t = main_tile(file);
+            t.effect = effect.map(String::from);
+            t
+        };
+        let mut db = GraphicsDb::default();
+        db.tiles.insert("grass".into(), main_tile("grass"));
+        db.tiles.insert("a".into(), with_effect("a", Some("water-a")));
+        db.tiles.insert("b".into(), with_effect("b", Some("water-b")));
+        db.tiles.insert("lava".into(), with_effect("lava", Some("lava")));
+        let protos: HashMap<u32, TileProto> = [(1, "grass"), (2, "a"), (3, "b"), (4, "lava")]
+            .into_iter()
+            .map(|(id, name)| (id, TileProto { name: name.into(), map_colour: [0; 3] }))
+            .collect();
+        let mut tiles = vec![1; N * N];
+        tiles[0] = 3;
+        tiles[1] = 2;
+        tiles[2] = 4;
+        let names = ["water-a".to_string(), "water-b".to_string()];
+        let mut region = |r: &SpriteRect| {
+            let layer = ["grass", "a", "b", "lava"].iter().position(|f| **f == *r.file).unwrap();
+            TileRegion::Ready(AtlasRegion { layer: layer as u32, uv_min: [0.0; 2], uv_max: [1.0; 2] })
+        };
+        let (mut water, mut effects, mut out) = (Vec::new(), Vec::new(), Vec::new());
+        let wo = WaterOut { tiles: &mut water, effects: &mut effects, names: &names };
+        assert!(build_chunk((0, 0), &tiles, &|_, _| None, &protos, &db, &mut region, &mut out, Some(wo)));
+
+        let place = |x: i32, y: i32| water.iter().find(|t| (t.x, t.y) == (x, y)).map(|t| t.effect);
+        assert_eq!(water.len(), 2, "the lava tile isn't water");
+        assert_eq!(place(0, 0), Some(1), "water-b is the second effect");
+        assert_eq!(place(1, 0), Some(0), "water-a is the first");
+        assert_eq!(place(2, 0), None);
+        assert!(out.iter().any(|s| s.tile == [2, 0] && s.layer == 3), "the lava tile's picture");
     }
 }

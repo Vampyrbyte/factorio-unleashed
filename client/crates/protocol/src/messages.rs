@@ -243,6 +243,229 @@ pub struct GunSlot {
     pub magazine_size: u32,
 }
 
+/// One inventory's slots as `slots` gives them: `Some((item, count))` for a stack, None for an empty slot.
+pub type SlotList = Vec<Option<(String, u32)>>;
+
+/// The open machine screen (`gui`): the entity's unit, prototype id and kind (`container` for a chest...), its
+/// status (`status`, None when the bridge gives none), its inventories by role (`slots`, each as `slots` gives its
+/// list), and the limit on its slots (`bar`: how many machines may use; the slot count when none is set).
+/// `closed` with the unit `u`: the screen of that unit was closed, and the other fields are left out.
+///
+/// The machine fields (every one absent or empty when the bridge doesn't send it): `recipe` (`recipe`, the current
+/// recipe's name), `fixed` (`fixed`: the recipe can't be changed), `craft` (`rd`: the recipe's ingredients,
+/// products and seconds), `previous` (`rp`: a furnace's last recipe while it has none), `progress` (`pr` for a
+/// crafter, else a drill's `mp`, thousandths), `rate` (`ps`: thousandths of a craft a second of game time),
+/// `bonus` (`pb` with `bp`: the productivity bonus and its progress, thousandths), `burning` (`bn`: the fuel left
+/// in the burning item, thousandths), `target` (`mt`: a drill's mined entity), `yield_rate` (`mr`: a fluid
+/// resource's yield, hundredths a second), `fluids` (`fb`: each box's fluid and amount), `packs` (`ld`: each
+/// slot's pack durability left, thousandths), `recipes` (`rl` with `rg`: the recipes the machine can make) and
+/// `lab` (`li`: the packs a lab takes), `temperature` (`tc`: a reactor's or heat boiler's, hundredths of a degree) and
+/// `guns` (a vehicle's gun items, in the order of its ammo slots).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GuiState {
+    pub unit: u64,
+    pub proto: u32,
+    pub kind: String,
+    pub status: Option<String>,
+    pub slots: Vec<(String, SlotList)>,
+    pub bar: Option<u32>,
+    pub closed: bool,
+    pub recipe: Option<String>,
+    pub fixed: bool,
+    pub craft: Option<Craft>,
+    pub previous: Option<String>,
+    pub progress: Option<u32>,
+    pub rate: Option<u32>,
+    pub bonus: Option<(u32, u32)>,
+    pub burning: Option<u32>,
+    pub target: Option<String>,
+    pub yield_rate: Option<u32>,
+    pub fluids: Vec<(String, u32)>,
+    pub packs: Vec<(u32, u32)>,
+    pub recipes: Option<Vec<Recipe>>,
+    pub lab: Option<Vec<String>>,
+    /// The temperature in hundredths of a degree (`tc`): a reactor's or a heat boiler's.
+    pub temperature: Option<u32>,
+    /// A vehicle's gun items, in the order of its ammo slots (`guns`).
+    pub guns: Vec<String>,
+    /// An inserter's settings (`ins`), for its window.
+    pub inserter: Option<InserterSettings>,
+    /// A splitter's settings (`spl`), for its window.
+    pub splitter: Option<SplitterSettings>,
+    /// A turret's priority targets and whether it shoots only at those (`tgt`), for its window.
+    pub targets: Option<TurretTargets>,
+    /// A pump's fluid filter (`pf`: the fluid's name, "" for none), for its window.
+    pub pump_filter: Option<String>,
+    /// A storage tank's or pipe's fluid and pipeline (`tk`), for its window.
+    pub tank: Option<TankState>,
+    /// Whether a vehicle has an equipment grid (`veh`'s `grid`): its window has the equipment button.
+    pub has_grid: bool,
+    /// A vehicle's logistics (`lc` with `on`): its switch, trash unrequested, sections and the force's groups. Chests'
+    /// `lc` is not read here.
+    pub logistics: Option<Logistics>,
+}
+
+/// A vehicle's logistics (`lc`): whether its requests are on, whether unrequested items go to its trash, its logistic
+/// sections, and the force's logistic groups as `(name, number of sections)`. The groups come only with the lists (every
+/// tenth state and after a command that may change them), so they are None when not sent.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Logistics {
+    pub on: bool,
+    pub trash_unrequested: bool,
+    pub sections: Vec<Section>,
+    pub groups: Option<Vec<(String, u32)>>,
+}
+
+/// One logistic section (`sec`): its index (1-based), its group (`""` for none), whether it is active, its multiplier,
+/// whether it can be edited (`manual`) and its requests.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Section {
+    pub index: u32,
+    pub group: String,
+    pub active: bool,
+    pub multiplier: f64,
+    pub manual: bool,
+    pub requests: Vec<Request>,
+}
+
+/// One request of a section (`f`): the slot it is in (1-based), its item and quality, its minimum and its maximum
+/// (None: no maximum).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub slot: u32,
+    pub item: String,
+    pub quality: String,
+    pub min: u32,
+    pub max: Option<u32>,
+}
+
+/// A storage tank's or pipe's fluid (`tk`): the fluid its window shows and the amount in the entity and its pipeline.
+/// Amounts are in thousandths; `temperature` is in tenths of a degree (absent for a filter or none); `system` is the
+/// fluid system's contents, the most first (absent when Factorio's walk gave up).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TankState {
+    pub fluid: String,
+    pub amount: u64,
+    pub capacity: u64,
+    pub temperature: Option<i32>,
+    pub pipeline: u64,
+    pub pipeline_capacity: u64,
+    pub system: Option<Vec<(String, u64)>>,
+}
+
+/// An equipment grid (`eq`): a vehicle's (`vehicle`, `kind` "veh") or the character's armour's. `w` and `h` are 0
+/// without a grid. Amounts are in whole units (`battery` in joules, `solar` in watts, `movement` in thousandths).
+/// `logistics` is the owner's logistics-while-moving switch (absent when it has none), `roboport_on` the personal
+/// roboports' (absent when the owner can't have them) and `roboport` the owner's robots and charging spots (absent
+/// without a roboport and a logistic cell).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Grid {
+    pub vehicle: bool,
+    pub unit: u64,
+    pub w: u32,
+    pub h: u32,
+    pub list: Vec<Equipped>,
+    pub max_shield: u64,
+    pub battery: u64,
+    pub solar: u64,
+    pub movement: i64,
+    pub movement_on: bool,
+    pub logistics: Option<bool>,
+    pub roboport_on: Option<bool>,
+    pub roboport: Option<Roboport>,
+}
+
+/// One piece of equipment in a grid (`l`): its name, its top left cell and its size in cells. A ghost is planned,
+/// not there yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Equipped {
+    pub name: String,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub ghost: bool,
+}
+
+/// A grid's roboports (`rp`): the robots out and their limit, the charging spots and the construction area's side
+/// in tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Roboport {
+    pub out: u32,
+    pub limit: u32,
+    pub spots: u32,
+    pub side: u32,
+}
+
+/// A machine's recipe as its window shows it (`rd`): the ingredients and products (averaged, as `rdet`'s are) and the
+/// crafting time in seconds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Craft {
+    pub ingredients: Vec<Part>,
+    pub products: Vec<Part>,
+    pub seconds: f64,
+}
+
+/// A splitter's or a priority's side: `left`, `none` or `right`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    None,
+    Right,
+}
+
+impl Side {
+    /// The side's protocol name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Side::Left => "left",
+            Side::None => "none",
+            Side::Right => "right",
+        }
+    }
+
+    /// The side of a protocol name. An unknown name is `None`.
+    fn of(text: &str) -> Side {
+        match text {
+            "left" => Side::Left,
+            "right" => Side::Right,
+            _ => Side::None,
+        }
+    }
+}
+
+/// An inserter's settings (`ins`): its hand, its filter slots, whether the filters are used and are a blacklist, its
+/// hand size override and the most it can be set to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InserterSettings {
+    /// What the hand holds: an item and its count (None when empty).
+    pub hand: Option<(String, u32)>,
+    /// The filter items, one for each filter slot (`""` for none).
+    pub filters: Vec<String>,
+    pub use_filters: bool,
+    pub blacklist: bool,
+    /// The hand size override (`st`): 0 when it is off.
+    pub size: u32,
+    /// The largest hand size (at least 1).
+    pub max: u32,
+}
+
+/// A splitter's settings (`spl`): its input and output priorities and its filter item (`""` for none).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplitterSettings {
+    pub input: Side,
+    pub output: Side,
+    pub filter: String,
+}
+
+/// A turret's priority targets (`tgt`): the entity names it shoots first, in order, and whether it shoots only at
+/// those (`ignore`: the unlisted targets are ignored).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurretTargets {
+    pub list: Vec<String>,
+    pub ignore: bool,
+}
+
 /// A moving entity (`mv`): `[unit, proto, x, y, orientation?]`.
 #[derive(Debug, Clone)]
 pub struct Mover {
@@ -526,6 +749,39 @@ pub struct BeltSimMsg {
     pub loaders: Vec<LoaderState>,
 }
 
+/// A hand-craftable recipe (`rdet`): its name, crafting time in seconds, its group, subgroup and order (as the
+/// bridge sends them, text compared in byte order), and its ingredients and products. Its categories are not kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recipe {
+    pub name: String,
+    pub energy: f64,
+    pub group: String,
+    pub group_order: String,
+    pub subgroup: String,
+    pub subgroup_order: String,
+    pub order: String,
+    pub ingredients: Vec<Part>,
+    pub products: Vec<Part>,
+}
+
+/// An ingredient or a product of a recipe (`[type, name, amount]`): a fluid when `fluid`, else an item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub fluid: bool,
+    pub name: String,
+    pub amount: f64,
+}
+
+/// One entry of the crafting queue (`cq`): its index (what a cancel names), the recipe, how many are queued, and
+/// whether it is a prerequisite of a later entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueueEntry {
+    pub index: u32,
+    pub recipe: String,
+    pub count: u32,
+    pub prerequisite: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum ServerMsg {
     Welcome(Welcome),
@@ -569,6 +825,8 @@ pub enum ServerMsg {
     },
     /// `cinfo`: the character tab (speed multipliers, reach).
     CharInfo(CharInfo),
+    /// `eq`: an equipment grid, the vehicle's or the character's (see [`Grid`]).
+    Equipment(Grid),
     /// `mv`: one part of a round of movers. `period` is the ticks between rounds (`p`, 2 when
     /// absent or 0).
     Movers {
@@ -626,17 +884,43 @@ pub enum ServerMsg {
         speed: f32,
         orientation: f32,
     },
-    /// `qb`: the quickbar: the active page (1-10) and its 100 slots' item names ("" empty).
+    /// `qb`: the quickbar: the active page (1-10) and its 100 slots' item names ("" empty). `pages` is each
+    /// row's page (1-10, the top row first, four rows); a row the bridge doesn't give is the page after the one
+    /// above, from `p` for the top row.
     Quickbar {
         page: u32,
+        pages: Vec<u32>,
         items: Vec<String>,
     },
-    /// `slots`: the main inventory's slots in order (None empty), when the message has `main`.
+    /// `slots`: the main inventory's slots in order (None empty), when the message has `main`; the trash slots
+    /// the same when it has `trash`; and the main inventory's slot filters (`fl`: slot, item), empty when there are none.
     Slots {
         main: Option<Vec<Option<(String, u32)>>>,
+        trash: Option<Vec<Option<(String, u32)>>>,
+        filters: Vec<(u32, String)>,
+    },
+    /// `rdet`: one part of the hand-craftable recipes, `part` counting from 1 of `parts`.
+    RecipeDetails {
+        part: u32,
+        parts: u32,
+        recipes: Vec<Recipe>,
+    },
+    /// `craftable`: how many of each recipe the character could craft now (non-zero only), as `(recipe, count)`.
+    Craftable(Vec<(String, u32)>),
+    /// `cq`: the crafting queue, and the progress of its first entry in thousandths.
+    CraftQueue {
+        progress: u32,
+        entries: Vec<QueueEntry>,
+    },
+    /// `rs`: the technology being researched (`cur`, None for `""`) and its progress in thousandths (`pr`).
+    Research {
+        current: Option<String>,
+        progress: u32,
     },
     /// `guns`: the character's guns and their ammo (a vehicle's, when it sits in one).
     Guns(Guns),
+    /// `gui`: the open machine screen, or its closing (see [`GuiState`]).
+    Gui(Box<GuiState>),
     /// `msg`: a line the bridge has for the player (why a mine was refused...).
     Notice(String),
     /// `hist`: the bridge remembers an action (building, mining...) as `id`, for undo and redo (`Command::Undo`).
@@ -750,11 +1034,25 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                 },
             },
             "cinfo" => ServerMsg::CharInfo(serde_json::from_value(v)?),
-            "qb" => ServerMsg::Quickbar {
-                page: v.get("p").and_then(Value::as_u64).map_or(1, |p| p as u32),
-                items: array(&v, "l").iter().map(|item| item.as_str().unwrap_or_default().to_string()).collect(),
+            "eq" => ServerMsg::Equipment(grid(&v)),
+            "qb" => {
+                let page = v.get("p").and_then(Value::as_u64).map_or(1, |p| p as u32);
+                let listed: Vec<u32> = array(&v, "pg").iter().filter_map(Value::as_u64).map(|p| p as u32).collect();
+                // A row the bridge doesn't give is the page after the one above (from `p` for the top row).
+                let pages = (0..4u32)
+                    .map(|row| listed.get(row as usize).copied().unwrap_or((page.clamp(1, 10) - 1 + row) % 10 + 1))
+                    .collect();
+                ServerMsg::Quickbar {
+                    page,
+                    pages,
+                    items: array(&v, "l").iter().map(|item| item.as_str().unwrap_or_default().to_string()).collect(),
+                }
+            }
+            "slots" => ServerMsg::Slots {
+                main: main_slots(&v, "main"),
+                trash: main_slots(&v, "trash"),
+                filters: slot_filters(&v),
             },
-            "slots" => ServerMsg::Slots { main: main_slots(&v) },
             "mv" => {
                 let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(1) as u32;
                 let list = v.get("l").and_then(Value::as_array).context("mv: no `l`")?;
@@ -822,7 +1120,20 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "u.wd" => wind(&v)?,
             "pwr" => pole_wires(&v)?,
             "hist" => ServerMsg::History { id: v.get("h").and_then(Value::as_u64).context("hist: no `h`")? as u32 },
+            "rdet" => {
+                ServerMsg::RecipeDetails { part: count(&v, "part"), parts: count(&v, "parts"), recipes: recipes(&v) }
+            }
+            "craftable" => ServerMsg::Craftable(craftable(&v)),
+            "cq" => ServerMsg::CraftQueue {
+                progress: v.get("pr").and_then(Value::as_u64).unwrap_or(0) as u32,
+                entries: queue_entries(&v),
+            },
+            "rs" => ServerMsg::Research {
+                current: v.get("cur").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_owned),
+                progress: v.get("pr").and_then(Value::as_u64).unwrap_or(0) as u32,
+            },
             "guns" => guns(&v),
+            "gui" => ServerMsg::Gui(Box::new(gui(&v))),
             "shot" => ServerMsg::Shot(shot(&v)?),
             "pj" => ServerMsg::Flying(flying(&v)),
             "msg" => ServerMsg::Notice(v.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
@@ -879,20 +1190,111 @@ fn entity_ref(v: &Value) -> Result<EntityRef> {
     })
 }
 
-/// `slots`' main inventory: `l.main`, each `[item, count, ...]` as `Some((item, count))`, anything
-/// else (an empty slot's `0`, a malformed entry) as `None`. `None` when there is no `main`.
-fn main_slots(v: &Value) -> Option<Vec<Option<(String, u32)>>> {
-    let main = v.get("l")?.get("main")?.as_array()?;
-    Some(
-        main.iter()
-            .map(|slot| {
-                let a = slot.as_array()?;
-                let item = a.first()?.as_str()?.to_string();
-                let count = u32::try_from(a.get(1)?.as_u64()?).ok()?;
-                Some((item, count))
+/// `slots`' inventory `role` (`l.main` or `l.trash`): each `[item, count, ...]` as `Some((item, count))`, anything
+/// else (an empty slot's `0`, a malformed entry) as `None`. `None` when there is no such list.
+fn main_slots(v: &Value, role: &str) -> Option<Vec<Option<(String, u32)>>> {
+    let list = v.get("l")?.get(role)?.as_array()?;
+    Some(slot_list(list))
+}
+
+/// One inventory's slot list, as `slots` gives it: each `[item, count, ...]` as `Some((item, count))`, anything
+/// else (an empty slot's `0`, a malformed entry) as `None`.
+fn slot_list(list: &[Value]) -> SlotList {
+    list.iter()
+        .map(|slot| {
+            let a = slot.as_array()?;
+            let item = a.first()?.as_str()?.to_string();
+            let count = u32::try_from(a.get(1)?.as_u64()?).ok()?;
+            Some((item, count))
+        })
+        .collect()
+}
+
+/// `slots`' filters `fl`: each `[slot, item]` (slot 1-based) as `(slot, item)`; malformed entries are left out.
+fn slot_filters(v: &Value) -> Vec<(u32, String)> {
+    array(v, "fl")
+        .iter()
+        .filter_map(|f| {
+            let a = f.as_array()?;
+            let slot = u32::try_from(a.first()?.as_u64()?).ok().filter(|slot| *slot >= 1)?;
+            Some((slot, a.get(1)?.as_str()?.to_string()))
+        })
+        .collect()
+}
+
+/// `rdet`'s recipes: each row as [`Recipe`]. A malformed row (a missing or wrongly typed field, or a malformed
+/// part) is left out.
+fn recipes(v: &Value) -> Vec<Recipe> {
+    array(v, "l").iter().filter_map(recipe).collect()
+}
+
+/// One `rdet` row: `[name, energy, categories, group, group order, subgroup, subgroup order, order, ingredients,
+/// products]`.
+fn recipe(row: &Value) -> Option<Recipe> {
+    let a = row.as_array()?;
+    let text = |i: usize| a.get(i)?.as_str().map(str::to_string);
+    a.get(2)?.as_array()?;
+    Some(Recipe {
+        name: text(0)?,
+        energy: a.get(1)?.as_f64()?,
+        group: text(3)?,
+        group_order: text(4)?,
+        subgroup: text(5)?,
+        subgroup_order: text(6)?,
+        order: text(7)?,
+        ingredients: parts(a.get(8)?)?,
+        products: parts(a.get(9)?)?,
+    })
+}
+
+/// A list of `[type, name, amount]` parts. An empty list may come as `{}`. None when one part is malformed.
+fn parts(v: &Value) -> Option<Vec<Part>> {
+    if v.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Some(Vec::new());
+    }
+    v.as_array()?
+        .iter()
+        .map(|p| {
+            let a = p.as_array()?;
+            Some(Part {
+                fluid: a.first()?.as_str()? == "fluid",
+                name: a.get(1)?.as_str()?.to_string(),
+                amount: a.get(2)?.as_f64()?,
             })
-            .collect(),
-    )
+        })
+        .collect()
+}
+
+/// `craftable`'s `l`: each `[recipe, count]`; malformed rows are left out.
+fn craftable(v: &Value) -> Vec<(String, u32)> {
+    array(v, "l")
+        .iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            Some((a.first()?.as_str()?.to_string(), u32::try_from(a.get(1)?.as_u64()?).ok()?))
+        })
+        .collect()
+}
+
+/// `cq`'s `l`: each `[index, recipe, count, prerequisite]` with the prerequisite 0 or 1; malformed rows are left out.
+fn queue_entries(v: &Value) -> Vec<QueueEntry> {
+    array(v, "l")
+        .iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            let prerequisite = match a.get(3)?.as_u64()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            Some(QueueEntry {
+                index: u32::try_from(a.first()?.as_u64()?).ok()?,
+                recipe: a.get(1)?.as_str()?.to_string(),
+                count: u32::try_from(a.get(2)?.as_u64()?).ok()?,
+                prerequisite,
+            })
+        })
+        .collect()
 }
 
 /// The array at `k`, or an empty slice when it's missing.
@@ -975,6 +1377,258 @@ fn guns(v: &Value) -> ServerMsg {
         slots,
         vehicle: v.get("v").and_then(Value::as_u64),
     })
+}
+
+/// `gui`: the screen's unit, prototype, kind, status, `slots` (an object from role to a slot list; `{}` or `[]`
+/// for none, and a role whose list is not one is left out), and `bar`. A missing field is 0, "" or None.
+fn gui(v: &Value) -> GuiState {
+    let slots = match v.get("slots").and_then(Value::as_object) {
+        Some(roles) => {
+            roles.iter().filter_map(|(role, list)| Some((role.clone(), slot_list(list.as_array()?)))).collect()
+        }
+        None => Vec::new(),
+    };
+    let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let num = |k: &str| v.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    // A productivity bonus is sent only when above zero; its progress is 0 when not sent.
+    let bonus = num("pb").filter(|pb| *pb > 0).map(|pb| (pb, num("bp").unwrap_or(0)));
+    GuiState {
+        unit: v.get("u").and_then(Value::as_u64).unwrap_or(0),
+        proto: v.get("p").and_then(Value::as_u64).unwrap_or(0) as u32,
+        kind: v.get("kind").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        status: v.get("status").and_then(Value::as_str).map(str::to_owned),
+        slots,
+        bar: num("bar"),
+        closed: v.get("closed").and_then(Value::as_bool).unwrap_or(false),
+        recipe: text("recipe"),
+        fixed: num("fixed").is_some_and(|f| f != 0),
+        craft: v.get("rd").and_then(machine_craft),
+        previous: text("rp"),
+        progress: num("pr").or(num("mp")),
+        rate: num("ps"),
+        bonus,
+        burning: num("bn"),
+        target: text("mt"),
+        yield_rate: num("mr"),
+        fluids: array(v, "fb")
+            .iter()
+            .filter_map(|b| {
+                let a = b.as_array()?;
+                Some((a.first()?.as_str()?.to_string(), u32::try_from(a.get(1)?.as_u64()?).ok()?))
+            })
+            .collect(),
+        packs: array(v, "ld")
+            .iter()
+            .filter_map(|row| {
+                let a = row.as_array()?;
+                Some((u32::try_from(a.first()?.as_u64()?).ok()?, u32::try_from(a.get(1)?.as_u64()?).ok()?))
+            })
+            .collect(),
+        recipes: machine_recipes(v),
+        lab: list(v, "li").map(|l| l.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
+        temperature: num("tc"),
+        guns: array(v, "guns").iter().filter_map(|g| g.as_str().map(str::to_owned)).collect(),
+        inserter: v.get("ins").and_then(inserter_settings),
+        splitter: v.get("spl").and_then(splitter_settings),
+        targets: v.get("tgt").and_then(turret_targets),
+        pump_filter: text("pf"),
+        tank: v.get("tk").and_then(tank_state),
+        has_grid: v.get("veh").and_then(|veh| veh.get("grid")).and_then(Value::as_u64).is_some_and(|g| g != 0),
+        logistics: vehicle_logistics(v.get("lc")),
+    }
+}
+
+/// A vehicle's `lc` (`{tu, on, sec, gr?}`): read only when it has `on`, which chests' `lc` don't. `sec` is `[{i, g, on,
+/// m, man, f}, ...]` and `gr` is `[[group, sections], ...]` when sent.
+fn vehicle_logistics(value: Option<&Value>) -> Option<Logistics> {
+    let value = value?;
+    let on = value.get("on").and_then(Value::as_u64)?;
+    let groups = list(value, "gr").map(|rows| {
+        rows.iter()
+            .filter_map(|row| {
+                let a = row.as_array()?;
+                Some((a.first()?.as_str()?.to_owned(), u32::try_from(a.get(1)?.as_u64()?).ok()?))
+            })
+            .collect()
+    });
+    Some(Logistics {
+        on: on != 0,
+        trash_unrequested: value.get("tu").and_then(Value::as_u64).is_some_and(|t| t != 0),
+        sections: list(value, "sec").unwrap_or(&[]).iter().filter_map(section).collect(),
+        groups,
+    })
+}
+
+/// One section of a vehicle's `lc` (see [`vehicle_logistics`]); None when its index is missing.
+fn section(v: &Value) -> Option<Section> {
+    Some(Section {
+        index: u32::try_from(v.get("i")?.as_u64()?).ok()?,
+        group: v.get("g").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        active: v.get("on").and_then(Value::as_u64) == Some(1),
+        multiplier: v.get("m").and_then(Value::as_f64).unwrap_or(1.0),
+        manual: v.get("man").and_then(Value::as_u64) == Some(1),
+        requests: list(v, "f").unwrap_or(&[]).iter().filter_map(request).collect(),
+    })
+}
+
+/// One filter of a section (`[item, quality, min, max (-1 none), import from, minimum delivery, slot]`); None when a
+/// part is missing or the slot is not a slot number.
+fn request(v: &Value) -> Option<Request> {
+    let a = v.as_array()?;
+    let quality = a.get(1)?.as_str().filter(|q| !q.is_empty()).unwrap_or("normal");
+    Some(Request {
+        slot: u32::try_from(a.get(6)?.as_u64()?).ok()?,
+        item: a.first()?.as_str()?.to_owned(),
+        quality: quality.to_owned(),
+        min: u32::try_from(a.get(2)?.as_u64()?).ok()?,
+        max: u32::try_from(a.get(3)?.as_i64()?).ok(),
+    })
+}
+
+/// `eq`: an equipment grid. `l` is the pieces, each `[name, x, y, w, h, quality, energy, max energy, shield, max
+/// shield, ghost]` (`{}` for none); `rp` is `{out, limit, spots, side}`, see [`Roboport`].
+fn grid(v: &Value) -> Grid {
+    let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let on = |k: &str| v.get(k).and_then(Value::as_u64).map(|x| x != 0);
+    let piece = |row: &Value| {
+        let a = row.as_array()?;
+        let int = |i: usize| a.get(i).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+        Some(Equipped {
+            name: a.first()?.as_str()?.to_string(),
+            x: int(1)?,
+            y: int(2)?,
+            w: int(3)?,
+            h: int(4)?,
+            ghost: a.get(10).and_then(Value::as_u64).is_some_and(|g| g != 0),
+        })
+    };
+    let roboport = v.get("rp").and_then(|rp| {
+        let n = |k: &str| rp.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+        Some(Roboport { out: n("out")?, limit: n("limit")?, spots: n("spots")?, side: n("side")? })
+    });
+    Grid {
+        vehicle: v.get("kind").and_then(Value::as_str) == Some("veh"),
+        unit: num("u"),
+        w: num("w") as u32,
+        h: num("h") as u32,
+        list: list(v, "l").unwrap_or(&[]).iter().filter_map(piece).collect(),
+        max_shield: num("msh"),
+        battery: num("mbat"),
+        solar: num("sol"),
+        movement: v.get("mv").and_then(Value::as_i64).unwrap_or(0),
+        movement_on: on("mvon").unwrap_or(true),
+        logistics: on("lm"),
+        roboport_on: on("rb"),
+        roboport,
+    }
+}
+
+/// `tk`: a storage tank's or pipe's fluid. Missing amounts are 0; `s` is the fluid system's contents as `[fluid,
+/// amount]` pairs, `{}` for none, and absent when there is none to show.
+fn tank_state(v: &Value) -> Option<TankState> {
+    let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let system = list(v, "s").map(|rows| {
+        rows.iter()
+            .filter_map(|row| {
+                let a = row.as_array()?;
+                Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_u64()?))
+            })
+            .collect()
+    });
+    Some(TankState {
+        fluid: v.get("f").and_then(Value::as_str).unwrap_or_default().to_string(),
+        amount: num("a"),
+        capacity: num("c"),
+        temperature: v.get("t").and_then(Value::as_i64).and_then(|t| i32::try_from(t).ok()),
+        pipeline: num("pa"),
+        pipeline_capacity: num("pc"),
+        system,
+    })
+}
+
+/// `tgt`: a turret's priority targets. `l` is the list of entity names (`{}` for none) and `ign` 1 when the unlisted
+/// targets are ignored. A `tgt` without a list is none.
+fn turret_targets(v: &Value) -> Option<TurretTargets> {
+    let list = list(v, "l")?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    Some(TurretTargets { list, ignore: v.get("ign").and_then(Value::as_u64).is_some_and(|i| i != 0) })
+}
+
+/// `ins`: an inserter's settings. The filters are cut or filled with `""` to `n`; `max` missing or 0 is 1; `h` is the
+/// hand's item and count when it holds some. Missing `use` or `m` is off and whitelist.
+fn inserter_settings(v: &Value) -> Option<InserterSettings> {
+    let n = v.get("n").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let listed = list(v, "f").unwrap_or(&[]);
+    let filters = (0..n).map(|i| listed.get(i).and_then(Value::as_str).unwrap_or_default().to_string()).collect();
+    let hand = v.get("h").and_then(Value::as_array).and_then(|h| match h.as_slice() {
+        [item, count] => Some((item.as_str()?.to_string(), u32::try_from(count.as_u64()?).ok()?)),
+        _ => None,
+    });
+    let max = v.get("max").and_then(Value::as_u64).unwrap_or(0).max(1) as u32;
+    Some(InserterSettings {
+        hand,
+        filters,
+        use_filters: v.get("use").and_then(Value::as_u64).is_some_and(|u| u != 0),
+        blacklist: v.get("m").and_then(Value::as_str) == Some("blacklist"),
+        size: v.get("st").and_then(Value::as_u64).unwrap_or(0) as u32,
+        max,
+    })
+}
+
+/// `spl`: a splitter's settings. A missing or unknown side is none; the filter is `""` when missing.
+fn splitter_settings(v: &Value) -> Option<SplitterSettings> {
+    let side = |k: &str| v.get(k).and_then(Value::as_str).map_or(Side::None, Side::of);
+    Some(SplitterSettings {
+        input: side("i"),
+        output: side("o"),
+        filter: v.get("f").and_then(Value::as_str).unwrap_or_default().to_string(),
+    })
+}
+
+/// A list field as its entries: an empty object (`{}`) is an empty list, and a field that is no list is None.
+fn list<'a>(v: &'a Value, key: &str) -> Option<&'a [Value]> {
+    match v.get(key)? {
+        Value::Array(a) => Some(a.as_slice()),
+        Value::Object(o) if o.is_empty() => Some(&[]),
+        _ => None,
+    }
+}
+
+/// `rd`: a machine's recipe, `{i, o, e}` (ingredients, products, seconds). None when `e` is missing or a part is
+/// malformed; a missing `i` or `o` is none of them.
+fn machine_craft(rd: &Value) -> Option<Craft> {
+    let part_list = |k: &str| rd.get(k).map_or(Some(Vec::new()), parts);
+    Some(Craft { ingredients: part_list("i")?, products: part_list("o")?, seconds: rd.get("e")?.as_f64()? })
+}
+
+/// `rl` with `rg`: the names of the recipes a machine can make, and each one's `rg` entry `[group, group order,
+/// subgroup order + " " + subgroup, order]`. Both must come and be as long as each other; a malformed entry or
+/// unequal lists give None. The subgroup's entry is kept whole, in `subgroup` and `subgroup_order` alike.
+fn machine_recipes(v: &Value) -> Option<Vec<Recipe>> {
+    let names = list(v, "rl")?;
+    let groups = list(v, "rg")?;
+    if names.len() != groups.len() {
+        return None;
+    }
+    names
+        .iter()
+        .zip(groups)
+        .map(|(name, group)| {
+            let g = group.as_array()?;
+            let text = |i: usize| Some(g.get(i)?.as_str()?.to_string());
+            let subgroup = text(2)?;
+            Some(Recipe {
+                name: name.as_str()?.to_string(),
+                energy: 0.0,
+                group: text(0)?,
+                group_order: text(1)?,
+                subgroup_order: subgroup.clone(),
+                subgroup,
+                order: text(3)?,
+                ingredients: Vec::new(),
+                products: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 /// The repair tool rows of `iuse`: `[item, "h", speed, durability]`, as the item names. Other rows are left out.
@@ -1575,11 +2229,88 @@ mod tests {
     #[test]
     fn qb_gives_the_page_and_its_item_names() {
         let env = parse_line(r#"{"t":"qb","p":2,"sel":0,"held":"","l":["iron-chest","",5]}"#).unwrap();
-        let ServerMsg::Quickbar { page, items } = env.msg else { panic!("not qb") };
+        let ServerMsg::Quickbar { page, pages, items } = env.msg else { panic!("not qb") };
         assert_eq!(page, 2);
+        assert_eq!(pages, [2, 3, 4, 5], "no pg: each row is the page after the one above");
         assert_eq!(items, ["iron-chest", "", ""]);
         let env = parse_line(r#"{"t":"qb","l":[]}"#).unwrap();
         assert!(matches!(env.msg, ServerMsg::Quickbar { page: 1, .. }));
+    }
+
+    #[test]
+    fn a_vehicle_s_logistics_are_read_and_a_chest_s_lc_is_not() {
+        // A car's lc: its sections (empty `f` as `{}`, slot numbers kept), its groups, trash unrequested.
+        let line = r#"{"t":"gui","u":8,"kind":"car","lc":{"tu":1,"on":0,"sec":[{"i":1,"g":"Ammo","on":1,"m":2.0,"man":1,"f":[["iron-plate","",50,200,"",-1,3],["wood","normal",5,-1,"",-1,1]]},{"i":2,"g":"","on":0,"m":1,"man":1,"f":{}}],"gr":[["Ammo",1],["Bus",0]]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(
+            gui.logistics,
+            Some(Logistics {
+                on: false,
+                trash_unrequested: true,
+                sections: vec![
+                    Section {
+                        index: 1,
+                        group: "Ammo".into(),
+                        active: true,
+                        multiplier: 2.0,
+                        manual: true,
+                        requests: vec![
+                            Request {
+                                slot: 3,
+                                item: "iron-plate".into(),
+                                quality: "normal".into(),
+                                min: 50,
+                                max: Some(200)
+                            },
+                            Request { slot: 1, item: "wood".into(), quality: "normal".into(), min: 5, max: None },
+                        ],
+                    },
+                    Section {
+                        index: 2,
+                        group: String::new(),
+                        active: false,
+                        multiplier: 1.0,
+                        manual: true,
+                        requests: vec![],
+                    },
+                ],
+                groups: Some(vec![("Ammo".into(), 1), ("Bus".into(), 0)]),
+            })
+        );
+        // Without `gr` the groups are not sent (None), and a car's lc with `on` 1 and no sections is on.
+        let line = r#"{"t":"gui","u":8,"kind":"car","lc":{"tu":0,"on":1,"sec":{}}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        let logistics = gui.logistics.expect("a vehicle's lc with on");
+        assert!(
+            logistics.on && !logistics.trash_unrequested && logistics.sections.is_empty() && logistics.groups.is_none()
+        );
+        // A chest's lc has no on: nothing is read.
+        let chest = r#"{"t":"gui","u":4,"kind":"container","lc":{"tu":0,"rb":1,"sec":[]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(chest).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.logistics, None);
+    }
+
+    #[test]
+    fn an_older_bridge_s_rows_are_the_pages_after_each_other_from_the_top_row() {
+        // Page 1 without pg: rows 1 and 2 are pages 1 and 2, not 1 and 1.
+        let env = parse_line(r#"{"t":"qb","p":1,"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!(pages, [1, 2, 3, 4]);
+        // Page 10 wraps to 1 after it.
+        let env = parse_line(r#"{"t":"qb","p":10,"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!(pages, [10, 1, 2, 3]);
+        // A short pg keeps its rows and fills the rest from the top row's page.
+        let env = parse_line(r#"{"t":"qb","p":4,"pg":[7],"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!(pages, [7, 5, 6, 7]);
+    }
+
+    #[test]
+    fn qb_gives_every_rows_page_when_it_has_them() {
+        let env = parse_line(r#"{"t":"qb","p":1,"pg":[1,2,3,4],"l":[]}"#).unwrap();
+        let ServerMsg::Quickbar { page, pages, .. } = env.msg else { panic!("not qb") };
+        assert_eq!((page, pages), (1, vec![1, 2, 3, 4]));
     }
 
     #[test]
@@ -1587,11 +2318,235 @@ mod tests {
         let env =
             parse_line(r#"{"t":"slots","l":{"main":[["iron-plate",50],0,["copper-cable",7,"rare"]],"guns":[0]}}"#)
                 .unwrap();
-        let ServerMsg::Slots { main } = env.msg else { panic!("not slots") };
+        let ServerMsg::Slots { main, trash, filters } = env.msg else { panic!("not slots") };
         let want = vec![Some(("iron-plate".to_string(), 50)), None, Some(("copper-cable".to_string(), 7))];
-        assert_eq!(main, Some(want));
+        assert_eq!((main, trash, filters.len()), (Some(want), None, 0));
         let env = parse_line(r#"{"t":"slots","l":{}}"#).unwrap();
-        assert!(matches!(env.msg, ServerMsg::Slots { main: None }));
+        assert!(matches!(env.msg, ServerMsg::Slots { main: None, trash: None, .. }));
+    }
+
+    #[test]
+    fn gui_gives_the_screen_its_slots_limit_and_status() {
+        let line = r#"{"t":"gui","u":5,"p":12,"kind":"container","status":"normal","inv":{},"slots":{"chest":[["iron-plate",50],0],"trash":[]},"bar":1}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!((gui.unit, gui.proto, gui.kind.as_str()), (5, 12, "container"));
+        assert_eq!((gui.status.as_deref(), gui.bar, gui.closed), (Some("normal"), Some(1), false));
+        let chest = vec![Some(("iron-plate".to_string(), 50)), None];
+        assert!(gui.slots.contains(&("chest".to_string(), chest)), "the chest's slots by role");
+        assert!(gui.slots.contains(&("trash".to_string(), Vec::new())), "an empty list is kept");
+    }
+
+    #[test]
+    fn gui_closed_has_only_its_unit_and_an_empty_slots_object_is_none() {
+        let ServerMsg::Gui(gui) = parse_line(r#"{"t":"gui","u":5,"closed":true}"#).unwrap().msg else {
+            panic!("not gui")
+        };
+        assert_eq!(*gui, GuiState { unit: 5, closed: true, ..Default::default() });
+        let ServerMsg::Gui(gui) = parse_line(r#"{"t":"gui","u":6,"slots":[],"bar":70000000000}"#).unwrap().msg else {
+            panic!("not gui")
+        };
+        assert!(gui.slots.is_empty());
+        assert_eq!(gui.bar, None, "a limit too big for a u32 is none");
+    }
+
+    #[test]
+    fn gui_reads_a_crafter_s_recipe_window_fields() {
+        let line = r#"{"t":"gui","u":3,"p":7,"kind":"crafter","status":"working","recipe":"gear","fixed":1,
+            "rd":{"i":[["item","iron-plate",2]],"o":[["item","iron-gear-wheel",1]],"e":0.5},
+            "pr":250,"ps":1500,"pb":100,"bp":40,"bn":700,"fb":[["water",20,100,15]],
+            "rl":["gear","pipe"],"rg":[["intermediate-products","a","a iron","a"],["intermediate-products","a","a iron","b"]]}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.recipe.as_deref(), Some("gear"));
+        assert!(gui.fixed);
+        let craft = gui.craft.expect("rd is read");
+        assert_eq!(craft.seconds, 0.5);
+        assert_eq!(craft.ingredients[0].name, "iron-plate");
+        assert_eq!(craft.products[0].name, "iron-gear-wheel");
+        assert_eq!(
+            (gui.progress, gui.rate, gui.bonus, gui.burning),
+            (Some(250), Some(1500), Some((100, 40)), Some(700))
+        );
+        assert_eq!(gui.fluids, [("water".to_string(), 20)]);
+        let recipes = gui.recipes.expect("rl with rg");
+        assert_eq!(recipes.len(), 2);
+        assert_eq!(recipes[1].name, "pipe");
+        assert_eq!(recipes[1].order, "b");
+        assert_eq!(recipes[1].subgroup, "a iron", "the subgroup entry is kept whole");
+        assert_eq!(recipes[1].subgroup_order, "a iron");
+    }
+
+    #[test]
+    fn gui_reads_a_temperature_and_a_vehicle_s_guns() {
+        let line = r#"{"t":"gui","u":8,"kind":"car","tc":12973,"guns":["a","b"]}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.temperature, Some(12973));
+        assert_eq!(gui.guns, ["a".to_string(), "b".to_string()]);
+        let plain = r#"{"t":"gui","u":9,"kind":"car","guns":{}}"#;
+        let ServerMsg::Gui(gui) = parse_line(plain).unwrap().msg else { panic!("not gui") };
+        assert_eq!((gui.temperature, gui.guns.is_empty()), (None, true), "without them: none, and empty");
+    }
+
+    #[test]
+    fn gui_reads_a_lab_a_drill_and_unequal_recipe_lists() {
+        let lab = r#"{"t":"gui","u":4,"kind":"lab","li":["automation-science-pack"],"ld":[[1,500]],"rl":{},"rg":{}}"#;
+        let ServerMsg::Gui(gui) = parse_line(lab).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.lab, Some(vec!["automation-science-pack".to_string()]));
+        assert_eq!(gui.packs, [(1, 500)]);
+        assert_eq!(gui.recipes, Some(Vec::new()), "an empty list may come as {{}}");
+        let drill = r#"{"t":"gui","u":5,"kind":"other","mp":300,"mt":"iron-ore","mr":0,"rl":["a"],"rg":[]}"#;
+        let ServerMsg::Gui(gui) = parse_line(drill).unwrap().msg else { panic!("not gui") };
+        assert_eq!((gui.progress, gui.target.as_deref(), gui.yield_rate), (Some(300), Some("iron-ore"), Some(0)));
+        assert_eq!(gui.recipes, None, "unequal lists: no recipes");
+        assert_eq!(gui.packs, [], "no ld: none");
+    }
+
+    #[test]
+    fn gui_reads_an_inserter_s_settings_with_its_filters_cut_or_filled_to_n() {
+        let line = r#"{"t":"gui","u":4,"kind":"inserter","ins":{"n":5,"f":["iron-plate"],"use":1,"m":"blacklist",
+            "st":2,"max":3,"h":["iron-plate",2],"sp":0}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        let want = InserterSettings {
+            hand: Some(("iron-plate".into(), 2)),
+            filters: vec!["iron-plate".into(), String::new(), String::new(), String::new(), String::new()],
+            use_filters: true,
+            blacklist: true,
+            size: 2,
+            max: 3,
+        };
+        assert_eq!(gui.inserter, Some(want), "one filter is filled to five");
+        let cut = r#"{"t":"gui","u":4,"kind":"inserter","ins":{"n":2,"f":["a","b","c"]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(cut).unwrap().msg else { panic!("not gui") };
+        let settings = gui.inserter.unwrap();
+        assert_eq!(settings.filters, ["a", "b"], "three are cut to two");
+        assert_eq!((settings.hand, settings.use_filters, settings.size, settings.max), (None, false, 0, 1));
+        let empty = r#"{"t":"gui","u":4,"kind":"inserter","ins":{"n":5,"f":{}}}"#;
+        let ServerMsg::Gui(gui) = parse_line(empty).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.inserter.unwrap().filters, [""; 5], "an empty object is an empty list");
+    }
+
+    #[test]
+    fn gui_reads_a_splitter_s_sides_and_filter_and_a_chest_has_neither() {
+        let line = r#"{"t":"gui","u":6,"kind":"splitter","spl":{"i":"left","o":"none","f":"iron-plate"}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        let want = SplitterSettings { input: Side::Left, output: Side::None, filter: "iron-plate".into() };
+        assert_eq!(gui.splitter, Some(want));
+        assert_eq!(gui.inserter, None);
+        let odd = r#"{"t":"gui","u":6,"kind":"splitter","spl":{"i":"up","f":""}}"#;
+        let ServerMsg::Gui(gui) = parse_line(odd).unwrap().msg else { panic!("not gui") };
+        let settings = gui.splitter.unwrap();
+        assert_eq!((settings.input, settings.output), (Side::None, Side::None), "an unknown or missing side is none");
+        let chest = r#"{"t":"gui","u":5,"kind":"container","slots":{"chest":[]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(chest).unwrap().msg else { panic!("not gui") };
+        assert_eq!((gui.inserter, gui.splitter), (None, None));
+    }
+
+    #[test]
+    fn eq_reads_a_grid_with_its_pieces_and_switches() {
+        let line = r#"{"t":"eq","kind":"veh","u":7,"w":6,"h":8,"l":[["roboport-equipment",0,0,2,2,"normal",0,0,0,0,0],["solar-panel-equipment",2,0,1,1,"normal",0,0,0,0,1]],"sol":60000,"msh":50,"mbat":20000000,"mv":300,"mvon":1,"lm":0,"rb":1,"rp":{"out":57,"limit":50,"spots":6,"side":50}}"#;
+        let ServerMsg::Equipment(g) = parse_line(line).unwrap().msg else { panic!("not eq") };
+        assert!(g.vehicle && g.unit == 7 && (g.w, g.h) == (6, 8));
+        assert_eq!(g.list[0], Equipped { name: "roboport-equipment".into(), x: 0, y: 0, w: 2, h: 2, ghost: false });
+        assert!(g.list[1].ghost, "the last number is 1 for a ghost");
+        assert_eq!((g.solar, g.max_shield, g.battery, g.movement), (60000, 50, 20000000, 300));
+        assert!(g.movement_on);
+        assert_eq!((g.logistics, g.roboport_on), (Some(false), Some(true)));
+        assert_eq!(g.roboport, Some(Roboport { out: 57, limit: 50, spots: 6, side: 50 }));
+        let empty = r#"{"t":"eq","kind":"char","u":3,"w":10,"h":10,"l":{}}"#;
+        let ServerMsg::Equipment(g) = parse_line(empty).unwrap().msg else { panic!("not eq") };
+        assert!(
+            !g.vehicle && g.list.is_empty() && g.logistics.is_none() && g.roboport.is_none() && g.roboport_on.is_none()
+        );
+        let none = r#"{"t":"eq","kind":"veh","u":0,"w":0,"h":0,"l":{}}"#;
+        let ServerMsg::Equipment(g) = parse_line(none).unwrap().msg else { panic!("not eq") };
+        assert_eq!((g.w, g.h, g.unit), (0, 0, 0));
+    }
+
+    #[test]
+    fn gui_reads_whether_a_vehicle_has_a_grid() {
+        let with = r#"{"t":"gui","u":4,"kind":"veh","veh":{"grid":1,"lbl":"","at":[0,0]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(with).unwrap().msg else { panic!("not gui") };
+        assert!(gui.has_grid);
+        let without = r#"{"t":"gui","u":4,"kind":"veh","veh":{"grid":0}}"#;
+        let ServerMsg::Gui(gui) = parse_line(without).unwrap().msg else { panic!("not gui") };
+        assert!(!gui.has_grid);
+    }
+
+    #[test]
+    fn gui_reads_a_tank_s_fluid_and_its_system() {
+        let line = r#"{"t":"gui","u":4,"kind":"other","tk":{"f":"water","a":12345678,"c":25000,"t":150,"pa":12345678,"pc":25000,"s":[["crude-oil",43000],["water",12500]]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(
+            gui.tank,
+            Some(TankState {
+                fluid: "water".into(),
+                amount: 12345678,
+                capacity: 25000,
+                temperature: Some(150),
+                pipeline: 12345678,
+                pipeline_capacity: 25000,
+                system: Some(vec![("crude-oil".into(), 43000), ("water".into(), 12500)]),
+            })
+        );
+        let empty = r#"{"t":"gui","u":4,"kind":"other","tk":{"f":"","a":0,"c":25000,"pa":0,"pc":25000,"s":{}}}"#;
+        let ServerMsg::Gui(gui) = parse_line(empty).unwrap().msg else { panic!("not gui") };
+        let tank = gui.tank.unwrap();
+        assert_eq!((tank.fluid.as_str(), tank.temperature, tank.system), ("", None, Some(Vec::new())));
+        let no_system = r#"{"t":"gui","u":4,"kind":"other","tk":{"f":"water","a":5,"c":25000,"pa":5,"pc":25000}}"#;
+        let ServerMsg::Gui(gui) = parse_line(no_system).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.tank.map(|t| t.system), Some(None), "without s there is no system to show");
+        let missing = r#"{"t":"gui","u":4,"kind":"other"}"#;
+        let ServerMsg::Gui(gui) = parse_line(missing).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.tank, None);
+    }
+
+    #[test]
+    fn gui_reads_a_pump_s_filter_and_an_empty_one() {
+        let line = r#"{"t":"gui","u":9,"kind":"other","pf":"water"}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.pump_filter.as_deref(), Some("water"));
+        let none = r#"{"t":"gui","u":9,"kind":"other","pf":""}"#;
+        let ServerMsg::Gui(gui) = parse_line(none).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.pump_filter.as_deref(), Some(""), "an empty name is no filter");
+        let missing = r#"{"t":"gui","u":9,"kind":"other"}"#;
+        let ServerMsg::Gui(gui) = parse_line(missing).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.pump_filter, None);
+    }
+
+    #[test]
+    fn gui_reads_a_turret_s_targets_with_an_empty_list_and_without_any() {
+        let line = r#"{"t":"gui","u":8,"kind":"turret","tgt":{"l":["small-biter","medium-biter"],"ign":1}}"#;
+        let ServerMsg::Gui(gui) = parse_line(line).unwrap().msg else { panic!("not gui") };
+        let want = TurretTargets { list: vec!["small-biter".into(), "medium-biter".into()], ignore: true };
+        assert_eq!(gui.targets, Some(want));
+        let empty = r#"{"t":"gui","u":8,"kind":"turret","tgt":{"l":{},"ign":0}}"#;
+        let ServerMsg::Gui(gui) = parse_line(empty).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.targets, Some(TurretTargets { list: Vec::new(), ignore: false }), "{{}} is an empty list");
+        let none = r#"{"t":"gui","u":8,"kind":"turret","slots":{"turret_ammo":[]}}"#;
+        let ServerMsg::Gui(gui) = parse_line(none).unwrap().msg else { panic!("not gui") };
+        assert_eq!(gui.targets, None, "no tgt: no targets");
+    }
+
+    #[test]
+    fn rs_gives_the_research_and_an_empty_name_is_none() {
+        let ServerMsg::Research { current, progress } =
+            parse_line(r#"{"t":"rs","cur":"automation-2","pr":420}"#).unwrap().msg
+        else {
+            panic!("not rs")
+        };
+        assert_eq!((current.as_deref(), progress), (Some("automation-2"), 420));
+        let ServerMsg::Research { current, .. } = parse_line(r#"{"t":"rs","cur":"","pr":0}"#).unwrap().msg else {
+            panic!("not rs")
+        };
+        assert_eq!(current, None);
+    }
+
+    #[test]
+    fn slots_gives_the_trash_and_the_filters_when_they_are_there() {
+        let line = r#"{"t":"slots","l":{"main":[0],"trash":[["stone",20],0]},"fl":[[1,"iron-plate"],[4,"coal"],"bad",[0,"x"]]}"#;
+        let ServerMsg::Slots { main, trash, filters } = parse_line(line).unwrap().msg else { panic!("not slots") };
+        assert_eq!(main, Some(vec![None]));
+        assert_eq!(trash, Some(vec![Some(("stone".to_string(), 20)), None]));
+        assert_eq!(filters, [(1, "iron-plate".to_string()), (4, "coal".to_string())], "malformed entries are left out");
     }
 
     #[test]
@@ -1634,6 +2589,64 @@ mod tests {
         let env = parse_line(r#"{"t":"upd","e":[9,3,256,256,8,{"w":[5]}]}"#).unwrap();
         let ServerMsg::Updated(r) = env.msg else { panic!("not upd: {:?}", env.msg) };
         assert_eq!((r.dir, r.extra.is_some()), (8, true));
+    }
+
+    #[test]
+    fn rdet_gives_the_recipes_and_leaves_out_malformed_rows() {
+        let line = r#"{"t":"rdet","part":2,"parts":3,"l":[
+            ["iron-chest",0.5,["crafting"],"logistics","g","storage","a","a",[["item","iron-plate",8]],[["item","iron-chest",1]]],
+            ["bad",0.5,["crafting"],"logistics","g","storage","a","b",[["item","iron-plate"]],[]],
+            ["oil",5,["oil"],"fluids","a","b","c","d",{},[["fluid","petroleum-gas",45.5]]],
+            ["short",1]
+        ]}"#;
+        let ServerMsg::RecipeDetails { part, parts, recipes } = parse_line(line).unwrap().msg else {
+            panic!("not rdet")
+        };
+        assert_eq!((part, parts, recipes.len()), (2, 3, 2));
+        let chest = &recipes[0];
+        assert_eq!((chest.name.as_str(), chest.energy, chest.group.as_str()), ("iron-chest", 0.5, "logistics"));
+        assert_eq!((chest.subgroup.as_str(), chest.order.as_str()), ("storage", "a"));
+        let want = Part { fluid: false, name: "iron-plate".into(), amount: 8.0 };
+        assert_eq!(chest.ingredients, [want]);
+        assert_eq!(chest.products, [Part { fluid: false, name: "iron-chest".into(), amount: 1.0 }]);
+        let oil = &recipes[1];
+        assert!(oil.ingredients.is_empty(), "an empty list may come as {{}}");
+        assert_eq!(oil.products, [Part { fluid: true, name: "petroleum-gas".into(), amount: 45.5 }]);
+    }
+
+    #[test]
+    fn rdet_without_parts_is_one_part_of_one() {
+        let ServerMsg::RecipeDetails { part, parts, recipes } = parse_line(r#"{"t":"rdet","l":{}}"#).unwrap().msg
+        else {
+            panic!("not rdet")
+        };
+        assert_eq!((part, parts, recipes.is_empty()), (1, 1, true));
+    }
+
+    #[test]
+    fn craftable_gives_the_counts_and_skips_malformed_rows() {
+        let line = r#"{"t":"craftable","l":[["iron-chest",247],["belt",-1],["gear",3],["x"],{}]}"#;
+        let ServerMsg::Craftable(list) = parse_line(line).unwrap().msg else { panic!("not craftable") };
+        assert_eq!(list, [("iron-chest".to_string(), 247), ("gear".to_string(), 3)]);
+        let ServerMsg::Craftable(none) = parse_line(r#"{"t":"craftable","l":{}}"#).unwrap().msg else {
+            panic!("not craftable")
+        };
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn cq_gives_the_progress_and_the_entries() {
+        let line = r#"{"t":"cq","pr":250,"l":[[3,"iron-chest",6,0],[4,"iron-gear-wheel",2,1],[5,"x",1,2],[6,"y"]]}"#;
+        let ServerMsg::CraftQueue { progress, entries } = parse_line(line).unwrap().msg else { panic!("not cq") };
+        let want = [
+            QueueEntry { index: 3, recipe: "iron-chest".into(), count: 6, prerequisite: false },
+            QueueEntry { index: 4, recipe: "iron-gear-wheel".into(), count: 2, prerequisite: true },
+        ];
+        assert_eq!((progress, entries), (250, want.to_vec()), "a prerequisite that is not 0 or 1 is left out");
+        let ServerMsg::CraftQueue { progress, entries } = parse_line(r#"{"t":"cq","l":{}}"#).unwrap().msg else {
+            panic!("not cq")
+        };
+        assert_eq!((progress, entries.is_empty()), (0, true));
     }
 
     #[test]

@@ -70,7 +70,7 @@ pub struct HeldStack {
 }
 
 /// What the caller asks the network thread to send.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Stream the square of chunks around `centre` reaching `radius` chunks out.
     Subscribe {
@@ -231,6 +231,275 @@ pub enum Command {
     },
     /// Ask for the dead character's respawn (`respawn`): the bridge starts the game's own respawn.
     Respawn,
+    /// Put `item` in the quickbar's slot `slot` (1 to 100, page-major; "" clears it) (`qb_set`).
+    QuickbarSet {
+        slot: u32,
+        item: String,
+    },
+    /// Turn quickbar row `row` (1 to 4, the top first) to page `page` (1 to 10) (`qb_page`).
+    QuickbarPage {
+        row: u32,
+        page: u32,
+    },
+    /// Move `n` of the stack in `from`'s slot `fi` (1-based) into `to`'s slot `ti` (1-based): `n` 0 moves the whole
+    /// stack (`move`, no `n` sent then). `unit`: the open screen's entity (sent as `u`) when a role is its `chest`.
+    Move {
+        from: Role,
+        fi: u32,
+        to: Role,
+        ti: u32,
+        n: u32,
+        unit: Option<u64>,
+    },
+    /// Factorio's Shift or Ctrl click on slot `fi` (1-based) of `from` (`xfer`): see `TransferKind`. `unit` as for
+    /// `Move`.
+    Transfer {
+        from: Role,
+        fi: u32,
+        kind: TransferKind,
+        unit: Option<u64>,
+    },
+    /// Open the machine screen of the entity `target` (`open`), within the character's reach.
+    Open {
+        target: Target,
+    },
+    /// Close the open machine screen (`close`).
+    CloseScreen,
+    /// Set the open chest's limit: machines may use its first `n` slots (`set_bar`).
+    SetBar {
+        unit: u64,
+        n: u32,
+    },
+    /// Set the main inventory slot `slot`'s filter (1-based) to `item`; "" clears it (`inv_filter`).
+    InventoryFilter {
+        slot: u32,
+        item: String,
+    },
+    /// Craft `n` of `recipe` by hand (`craft`): as many as can be made when `n` is more (the bridge caps it).
+    Craft {
+        recipe: String,
+        n: u32,
+    },
+    /// Take `n` off the crafting queue's entry `i` (its index in `cq`), and give back what it had used (`cancel_craft`).
+    CancelCraft {
+        i: u32,
+        n: u32,
+    },
+    /// Set the open machine's recipe (`set_recipe`), or clear it with None (sent as `""`). `unit` is the screen's.
+    SetRecipe {
+        unit: u64,
+        recipe: Option<String>,
+    },
+    /// Change the open inserter's settings (`set_inserter`). Only the fields given are changed: `filters` is the whole
+    /// list, `blacklist` the mode (true is a blacklist), `use_filters` whether the filters are used and `size` the hand
+    /// size override (0 for none).
+    SetInserter {
+        unit: u64,
+        filters: Option<Vec<String>>,
+        blacklist: Option<bool>,
+        use_filters: Option<bool>,
+        size: Option<u32>,
+    },
+    /// Change the open splitter's priorities and filter (`set_splitter`). Only the fields given are changed; `filter`
+    /// is `""` for none.
+    SetSplitter {
+        unit: u64,
+        input: Option<Side>,
+        output: Option<Side>,
+        filter: Option<String>,
+    },
+    /// Change the open turret's priority targets (`set_targets`): `list` is the whole new list of entity names, and
+    /// `ignore` whether the unlisted targets are ignored. Only the fields given are changed.
+    SetTargets {
+        unit: u64,
+        list: Option<Vec<String>>,
+        ignore: Option<bool>,
+    },
+    /// Set the open pump's fluid filter (`set_pump`): the fluid's name, "" for none.
+    SetPump {
+        unit: u64,
+        fluid: String,
+    },
+    /// Set one slot of a section of the open requester chest or vehicle (`set_request`): `item` None clears the slot,
+    /// else it asks for `item` from `min` to `max` (None: no maximum). `section` and `slot` are 1-based.
+    SetRequest {
+        unit: u64,
+        section: u32,
+        slot: u32,
+        item: Option<String>,
+        min: u32,
+        max: Option<u32>,
+    },
+    /// Exchange two slots of a section of the open requester chest or vehicle (`swap_requests`).
+    SwapRequests {
+        unit: u64,
+        section: u32,
+        a: u32,
+        b: u32,
+    },
+    /// A logistic section of the open requester chest or vehicle (`set_section`): 0 as `section` adds one (in `group`,
+    /// when given); `remove` deletes it; `group` puts it in a group ("" takes it out); `active` and `multiplier` are
+    /// set. Only the fields given are sent.
+    SetSection {
+        unit: u64,
+        section: u32,
+        remove: bool,
+        group: Option<String>,
+        active: Option<bool>,
+        multiplier: Option<f64>,
+    },
+    /// The open requester chest's or vehicle's "Trash unrequested" (`trash_unrequested`), and a vehicle's logistics
+    /// switch (`on`), as `set_chest_logistics` sends them. Only the fields given are sent.
+    SetLogistics {
+        unit: u64,
+        trash_unrequested: Option<bool>,
+        on: Option<bool>,
+    },
+    /// Deletes a logistic group of the force (`del_group`); its sections keep their requests.
+    DeleteGroup {
+        unit: u64,
+        group: String,
+    },
+    /// Press one of a storage tank's or pipe's flush buttons (`flush`).
+    Flush {
+        unit: u64,
+        what: Flush,
+    },
+    /// Put equipment from the vehicle's inventory into its grid (`eq_put`): from slot `slot` (0: none known, the
+    /// bridge finds `item`), at `at` (the first place it fits when none), `how` much.
+    EquipPut {
+        unit: u64,
+        slot: u32,
+        item: String,
+        at: Option<(u32, u32)>,
+        how: Amount,
+    },
+    /// Take equipment out of the vehicle's grid (`eq_take`): the piece over cell `at`, `how` much, into inventory slot
+    /// `to` when it is empty (else wherever it fits).
+    EquipTake {
+        unit: u64,
+        at: (u32, u32),
+        to: Option<u32>,
+        how: Amount,
+    },
+    /// Turn the vehicle's logistics while moving on or off (`eq_toggle`, "logistics").
+    EquipToggle {
+        unit: u64,
+        on: bool,
+    },
+}
+
+/// How much an equipment command moves. A put takes one piece, the slot's stack, half of it, all of its item in the
+/// inventory or half of those; a take takes one piece, every piece of its name, or half of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Amount {
+    One,
+    Stack,
+    HalfStack,
+    All,
+    Half,
+}
+
+impl Amount {
+    /// The bridge's `m` for a put: 1 one, 2 the stack, 3 half of it, 4 all of the item, 5 half of those.
+    pub fn put_code(self) -> u32 {
+        match self {
+            Amount::One => 1,
+            Amount::Stack => 2,
+            Amount::HalfStack => 3,
+            Amount::All => 4,
+            Amount::Half => 5,
+        }
+    }
+
+    /// The bridge's `m` for a take: 1 one, 2 every piece of its name, 3 half of them. The stack amounts are no take.
+    pub fn take_code(self) -> u32 {
+        match self {
+            Amount::All => 2,
+            Amount::Half => 3,
+            _ => 1,
+        }
+    }
+}
+
+/// What a flush button empties: the entity's own fluid, its pipeline, or the whole fluid system (of one fluid when
+/// the system's row was pressed, else all of it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Flush {
+    This,
+    Pipeline,
+    System(Option<String>),
+}
+
+/// An inventory the window shows: a character's main inventory or trash slots, or an open screen's slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Main,
+    Trash,
+    /// The open machine screen's chest (`gui`'s `chest` role).
+    Chest,
+    /// A machine's ingredient slots (`input`), its product slots (`output`), its fuel (`fuel`), its burnt results
+    /// (`burnt`), its module slots (`modules`), an ammo turret's ammo (`turret_ammo`), a car's gun ammo (`car_ammo`)
+    /// and its trunk (`trunk`). These are for the wire only: the client's slot lists treat them as empty (see the
+    /// machine window's joined list).
+    Input,
+    Output,
+    Fuel,
+    Burnt,
+    Modules,
+    /// An ammo turret's ammo (`turret_ammo`).
+    TurretAmmo,
+    /// A car's or tank's gun ammo (`car_ammo`) and its trunk (`trunk`).
+    CarAmmo,
+    Trunk,
+    /// A car's or spidertron's logistic trash slots (`vtrash`). Unlike `Trash`, these are the vehicle's, not the
+    /// character's.
+    VehicleTrash,
+}
+
+impl Role {
+    /// The role's name in the protocol (`from`, `to`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Main => "main",
+            Role::Trash => "trash",
+            Role::Chest => "chest",
+            Role::Input => "input",
+            Role::Output => "output",
+            Role::Fuel => "fuel",
+            Role::Burnt => "burnt",
+            Role::Modules => "modules",
+            Role::TurretAmmo => "turret_ammo",
+            Role::CarAmmo => "car_ammo",
+            Role::Trunk => "trunk",
+            Role::VehicleTrash => "vtrash",
+        }
+    }
+}
+
+/// What a Shift or Ctrl click on a slot does (`xfer`'s `k`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferKind {
+    /// Shift + left: the whole stack.
+    Stack,
+    /// Shift + right: the smaller half, at least 1.
+    Half,
+    /// Ctrl + left: every stack of that item.
+    All,
+    /// Ctrl + right: the smaller half of each of its stacks.
+    AllHalf,
+}
+
+impl TransferKind {
+    /// The kind's name in the protocol (`k`).
+    pub fn name(self) -> &'static str {
+        match self {
+            TransferKind::Stack => "stack",
+            TransferKind::Half => "half",
+            TransferKind::All => "all",
+            TransferKind::AllHalf => "allhalf",
+        }
+    }
 }
 
 /// What a `shoot` command aims at.
@@ -447,7 +716,31 @@ impl Session {
             | Command::Redo { .. }
             | Command::Shoot { .. }
             | Command::Gun { .. }
-            | Command::Respawn) => command_json(&c),
+            | Command::Respawn
+            | Command::QuickbarSet { .. }
+            | Command::QuickbarPage { .. }
+            | Command::Move { .. }
+            | Command::Transfer { .. }
+            | Command::Open { .. }
+            | Command::CloseScreen
+            | Command::SetBar { .. }
+            | Command::InventoryFilter { .. }
+            | Command::Craft { .. }
+            | Command::CancelCraft { .. }
+            | Command::SetRecipe { .. }
+            | Command::SetInserter { .. }
+            | Command::SetSplitter { .. }
+            | Command::SetTargets { .. }
+            | Command::SetPump { .. }
+            | Command::SetRequest { .. }
+            | Command::SwapRequests { .. }
+            | Command::SetSection { .. }
+            | Command::SetLogistics { .. }
+            | Command::DeleteGroup { .. }
+            | Command::Flush { .. }
+            | Command::EquipPut { .. }
+            | Command::EquipTake { .. }
+            | Command::EquipToggle { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -691,6 +984,149 @@ fn command_json(c: &Command) -> Vec<Value> {
         }
         Command::Gun { slot } => json!({"t": "gun", "i": slot}),
         Command::Respawn => json!({"t": "respawn"}),
+        Command::QuickbarSet { slot, item } => json!({"t": "qb_set", "i": slot, "item": item}),
+        Command::QuickbarPage { row, page } => json!({"t": "qb_page", "r": row, "p": page}),
+        Command::Move { from, fi, to, ti, n, unit } => {
+            let mut m = json!({"t": "move", "from": from.name(), "fi": fi, "to": to.name(), "ti": ti});
+            if *n > 0 {
+                m["n"] = json!(n);
+            }
+            if let Some(unit) = unit {
+                m["u"] = json!(unit);
+            }
+            m
+        }
+        Command::Transfer { from, fi, kind, unit } => {
+            let mut m = json!({"t": "xfer", "from": from.name(), "fi": fi, "k": kind.name()});
+            if let Some(unit) = unit {
+                m["u"] = json!(unit);
+            }
+            m
+        }
+        Command::Open { target: t } => {
+            let mut m = json!({"t": "open"});
+            m.as_object_mut().unwrap().extend(target(t).as_object().unwrap().clone());
+            m
+        }
+        Command::CloseScreen => json!({"t": "close"}),
+        Command::SetBar { unit, n } => json!({"t": "set_bar", "u": unit, "n": n}),
+        Command::InventoryFilter { slot, item } => json!({"t": "inv_filter", "i": slot, "item": item}),
+        Command::Craft { recipe, n } => json!({"t": "craft", "recipe": recipe, "n": n}),
+        Command::CancelCraft { i, n } => json!({"t": "cancel_craft", "i": i, "n": n}),
+        Command::SetRecipe { unit, recipe } => {
+            json!({"t": "set_recipe", "u": unit, "recipe": recipe.clone().unwrap_or_default()})
+        }
+        Command::SetInserter { unit, filters, blacklist, use_filters, size } => {
+            let mut m = json!({"t": "set_inserter", "u": unit});
+            if let Some(filters) = filters {
+                m["f"] = json!(filters);
+            }
+            if let Some(blacklist) = blacklist {
+                m["m"] = json!(if *blacklist { "blacklist" } else { "whitelist" });
+            }
+            if let Some(use_filters) = use_filters {
+                m["use"] = json!(u8::from(*use_filters));
+            }
+            if let Some(size) = size {
+                m["st"] = json!(size);
+            }
+            m
+        }
+        Command::SetSplitter { unit, input, output, filter } => {
+            let mut m = json!({"t": "set_splitter", "u": unit});
+            if let Some(input) = input {
+                m["i"] = json!(input.name());
+            }
+            if let Some(output) = output {
+                m["o"] = json!(output.name());
+            }
+            if let Some(filter) = filter {
+                m["f"] = json!(filter);
+            }
+            m
+        }
+        Command::SetPump { unit, fluid } => json!({"t": "set_pump", "u": unit, "f": fluid}),
+        Command::SetRequest { unit, section, slot, item, min, max } => {
+            let mut m = json!({"t": "set_request", "u": unit, "i": section, "s": slot});
+            if let Some(item) = item {
+                m["item"] = json!(item);
+                m["min"] = json!(min);
+                if let Some(max) = max {
+                    m["max"] = json!(max);
+                }
+            }
+            m
+        }
+        Command::SwapRequests { unit, section, a, b } => {
+            json!({"t": "swap_requests", "u": unit, "i": section, "a": a, "b": b})
+        }
+        Command::SetSection { unit, section, remove, group, active, multiplier } => {
+            let mut m = json!({"t": "set_section", "u": unit, "i": section});
+            if *remove {
+                m["del"] = json!(1);
+            }
+            if let Some(group) = group {
+                m["g"] = json!(group);
+            }
+            if let Some(active) = active {
+                m["on"] = json!(u8::from(*active));
+            }
+            if let Some(multiplier) = multiplier {
+                m["m"] = json!(multiplier);
+            }
+            m
+        }
+        Command::SetLogistics { unit, trash_unrequested, on } => {
+            let mut m = json!({"t": "set_chest_logistics", "u": unit});
+            if let Some(tu) = trash_unrequested {
+                m["tu"] = json!(u8::from(*tu));
+            }
+            if let Some(on) = on {
+                m["on"] = json!(u8::from(*on));
+            }
+            m
+        }
+        Command::DeleteGroup { unit, group } => json!({"t": "del_group", "u": unit, "g": group}),
+        Command::Flush { unit, what } => {
+            let (pipe, fluid) = match what {
+                Flush::This => (0, None),
+                Flush::Pipeline => (1, None),
+                Flush::System(fluid) => (2, fluid.as_deref()),
+            };
+            let mut m = json!({"t": "flush", "u": unit, "pipe": pipe});
+            if let Some(fluid) = fluid {
+                m["f"] = json!(fluid);
+            }
+            m
+        }
+        Command::EquipPut { unit, slot, item, at, how } => {
+            let mut m = json!({"t": "eq_put", "kind": "veh", "u": unit, "fi": slot, "i": item, "m": how.put_code()});
+            if let Some((x, y)) = at {
+                m["x"] = json!(x);
+                m["y"] = json!(y);
+            }
+            m
+        }
+        Command::EquipTake { unit, at, to, how } => {
+            let mut m = json!({"t": "eq_take", "kind": "veh", "u": unit, "x": at.0, "y": at.1, "m": how.take_code()});
+            if let Some(to) = to {
+                m["ti"] = json!(to);
+            }
+            m
+        }
+        Command::EquipToggle { unit, on } => {
+            json!({"t": "eq_toggle", "kind": "veh", "u": unit, "what": "logistics", "on": u8::from(*on)})
+        }
+        Command::SetTargets { unit, list, ignore } => {
+            let mut m = json!({"t": "set_targets", "u": unit});
+            if let Some(list) = list {
+                m["l"] = json!(list);
+            }
+            if let Some(ignore) = ignore {
+                m["ign"] = json!(u8::from(*ignore));
+            }
+            m
+        }
         _ => return Vec::new(),
     };
     vec![m]
@@ -1073,5 +1509,238 @@ mod tests {
     #[test]
     fn respawn_is_a_bare_command() {
         assert_eq!(command_json(&Command::Respawn), [json!({"t": "respawn"})]);
+    }
+
+    #[test]
+    fn the_quickbar_commands_say_their_slot_item_row_and_page() {
+        let set = Command::QuickbarSet { slot: 13, item: "iron-chest".into() };
+        assert_eq!(command_json(&set), [json!({"t": "qb_set", "i": 13, "item": "iron-chest"})]);
+        let clear = Command::QuickbarSet { slot: 1, item: String::new() };
+        assert_eq!(command_json(&clear), [json!({"t": "qb_set", "i": 1, "item": ""})]);
+        assert_eq!(command_json(&Command::QuickbarPage { row: 2, page: 7 }), [json!({"t": "qb_page", "r": 2, "p": 7})]);
+    }
+
+    #[test]
+    fn the_inventory_commands_say_their_roles_slots_and_kinds() {
+        let whole = Command::Move { from: Role::Main, fi: 4, to: Role::Trash, ti: 1, n: 0, unit: None };
+        assert_eq!(command_json(&whole), [json!({"t": "move", "from": "main", "fi": 4, "to": "trash", "ti": 1})]);
+        let one = Command::Move { from: Role::Trash, fi: 2, to: Role::Main, ti: 9, n: 1, unit: None };
+        assert_eq!(command_json(&one), [json!({"t": "move", "from": "trash", "fi": 2, "to": "main", "ti": 9, "n": 1})]);
+        let shift = Command::Transfer { from: Role::Main, fi: 1, kind: TransferKind::Stack, unit: None };
+        assert_eq!(command_json(&shift), [json!({"t": "xfer", "from": "main", "fi": 1, "k": "stack"})]);
+        for (kind, name) in
+            [(TransferKind::Half, "half"), (TransferKind::All, "all"), (TransferKind::AllHalf, "allhalf")]
+        {
+            let c = Command::Transfer { from: Role::Main, fi: 3, kind, unit: None };
+            assert_eq!(command_json(&c), [json!({"t": "xfer", "from": "main", "fi": 3, "k": name})]);
+        }
+        let chest_move = Command::Move { from: Role::Chest, fi: 2, to: Role::Main, ti: 1, n: 0, unit: Some(7) };
+        assert_eq!(
+            command_json(&chest_move),
+            [json!({"t": "move", "from": "chest", "fi": 2, "to": "main", "ti": 1, "u": 7})],
+            "the unit goes with a chest's move"
+        );
+        let chest_shift = Command::Transfer { from: Role::Chest, fi: 4, kind: TransferKind::Half, unit: Some(7) };
+        assert_eq!(command_json(&chest_shift), [json!({"t": "xfer", "from": "chest", "fi": 4, "k": "half", "u": 7})]);
+    }
+
+    #[test]
+    fn the_screen_commands_say_their_target_and_limit() {
+        let target = Target { unit: 7, proto: 3, x: 512, y: -256 };
+        assert_eq!(
+            command_json(&Command::Open { target }),
+            [json!({"t": "open", "u": 7, "p": 3, "x": 512, "y": -256})]
+        );
+        assert_eq!(command_json(&Command::CloseScreen), [json!({"t": "close"})]);
+        assert_eq!(command_json(&Command::SetBar { unit: 7, n: 16 }), [json!({"t": "set_bar", "u": 7, "n": 16})]);
+    }
+
+    #[test]
+    fn set_recipe_sends_the_recipe_or_an_empty_string_for_none() {
+        let set = Command::SetRecipe { unit: 9, recipe: Some("gear".into()) };
+        assert_eq!(command_json(&set), [json!({"t": "set_recipe", "u": 9, "recipe": "gear"})]);
+        let clear = Command::SetRecipe { unit: 9, recipe: None };
+        assert_eq!(command_json(&clear), [json!({"t": "set_recipe", "u": 9, "recipe": ""})]);
+    }
+
+    #[test]
+    fn set_inserter_sends_only_the_fields_given() {
+        let one = Command::SetInserter { unit: 4, filters: None, blacklist: None, use_filters: None, size: Some(2) };
+        assert_eq!(command_json(&one), [json!({"t": "set_inserter", "u": 4, "st": 2})]);
+        let all = Command::SetInserter {
+            unit: 4,
+            filters: Some(vec!["iron-plate".into(), String::new()]),
+            blacklist: Some(true),
+            use_filters: Some(true),
+            size: Some(0),
+        };
+        assert_eq!(
+            command_json(&all),
+            [json!({"t": "set_inserter", "u": 4, "f": ["iron-plate", ""], "m": "blacklist", "use": 1, "st": 0})]
+        );
+        let off = Command::SetInserter {
+            unit: 4,
+            filters: None,
+            blacklist: Some(false),
+            use_filters: Some(false),
+            size: None,
+        };
+        assert_eq!(command_json(&off), [json!({"t": "set_inserter", "u": 4, "m": "whitelist", "use": 0})]);
+    }
+
+    #[test]
+    fn set_splitter_sends_the_sides_and_the_filter_given() {
+        let one = Command::SetSplitter { unit: 5, input: Some(Side::None), output: None, filter: None };
+        assert_eq!(command_json(&one), [json!({"t": "set_splitter", "u": 5, "i": "none"})]);
+        let all = Command::SetSplitter {
+            unit: 5,
+            input: Some(Side::Right),
+            output: Some(Side::Left),
+            filter: Some(String::new()),
+        };
+        assert_eq!(command_json(&all), [json!({"t": "set_splitter", "u": 5, "i": "right", "o": "left", "f": ""})]);
+    }
+
+    #[test]
+    fn set_targets_sends_the_list_and_the_ignore_flag_given() {
+        let list = Command::SetTargets { unit: 6, list: Some(vec!["small-biter".into()]), ignore: None };
+        assert_eq!(command_json(&list), [json!({"t": "set_targets", "u": 6, "l": ["small-biter"]})]);
+        let ignore = Command::SetTargets { unit: 6, list: None, ignore: Some(true) };
+        assert_eq!(command_json(&ignore), [json!({"t": "set_targets", "u": 6, "ign": 1})]);
+        let empty = Command::SetTargets { unit: 6, list: Some(Vec::new()), ignore: Some(false) };
+        assert_eq!(command_json(&empty), [json!({"t": "set_targets", "u": 6, "l": [], "ign": 0})]);
+    }
+
+    #[test]
+    fn flush_sends_the_pipe_and_the_fluid_of_a_system_row() {
+        let this = Command::Flush { unit: 2, what: Flush::This };
+        assert_eq!(command_json(&this), [json!({"t": "flush", "u": 2, "pipe": 0})]);
+        let pipeline = Command::Flush { unit: 2, what: Flush::Pipeline };
+        assert_eq!(command_json(&pipeline), [json!({"t": "flush", "u": 2, "pipe": 1})]);
+        let all = Command::Flush { unit: 2, what: Flush::System(None) };
+        assert_eq!(command_json(&all), [json!({"t": "flush", "u": 2, "pipe": 2})]);
+        let row = Command::Flush { unit: 2, what: Flush::System(Some("water".into())) };
+        assert_eq!(command_json(&row), [json!({"t": "flush", "u": 2, "pipe": 2, "f": "water"})]);
+    }
+
+    #[test]
+    fn equipment_commands_send_the_slot_the_place_and_the_amount() {
+        let put = Command::EquipPut {
+            unit: 9,
+            slot: 14,
+            item: "battery-equipment".into(),
+            at: Some((2, 3)),
+            how: Amount::Half,
+        };
+        assert_eq!(
+            command_json(&put),
+            [json!({"t": "eq_put", "kind": "veh", "u": 9, "fi": 14, "i": "battery-equipment", "m": 5, "x": 2, "y": 3})]
+        );
+        let stack =
+            Command::EquipPut { unit: 9, slot: 0, item: "battery-equipment".into(), at: None, how: Amount::Stack };
+        assert_eq!(
+            command_json(&stack),
+            [json!({"t": "eq_put", "kind": "veh", "u": 9, "fi": 0, "i": "battery-equipment", "m": 2})],
+            "no place: the first that fits; no slot known: the bridge finds the item"
+        );
+        let take = Command::EquipTake { unit: 9, at: (4, 5), to: Some(20), how: Amount::One };
+        assert_eq!(
+            command_json(&take),
+            [json!({"t": "eq_take", "kind": "veh", "u": 9, "x": 4, "y": 5, "m": 1, "ti": 20})]
+        );
+        let all = Command::EquipTake { unit: 9, at: (4, 5), to: None, how: Amount::All };
+        assert_eq!(command_json(&all), [json!({"t": "eq_take", "kind": "veh", "u": 9, "x": 4, "y": 5, "m": 2})]);
+        let logistics = Command::EquipToggle { unit: 9, on: false };
+        assert_eq!(
+            command_json(&logistics),
+            [json!({"t": "eq_toggle", "kind": "veh", "u": 9, "what": "logistics", "on": 0})]
+        );
+        assert_eq!(
+            [Amount::One, Amount::Stack, Amount::HalfStack, Amount::All, Amount::Half].map(Amount::put_code),
+            [1, 2, 3, 4, 5]
+        );
+    }
+
+    #[test]
+    fn slot_commands_send_the_fields_given() {
+        let set =
+            Command::SetRequest { unit: 4, section: 1, slot: 2, item: Some("iron-plate".into()), min: 50, max: None };
+        assert_eq!(
+            command_json(&set),
+            [json!({"t": "set_request", "u": 4, "i": 1, "s": 2, "item": "iron-plate", "min": 50})]
+        );
+        let capped =
+            Command::SetRequest { unit: 4, section: 1, slot: 2, item: Some("wood".into()), min: 5, max: Some(20) };
+        assert_eq!(
+            command_json(&capped),
+            [json!({"t": "set_request", "u": 4, "i": 1, "s": 2, "item": "wood", "min": 5, "max": 20})]
+        );
+        let clear = Command::SetRequest { unit: 4, section: 1, slot: 2, item: None, min: 0, max: None };
+        assert_eq!(command_json(&clear), [json!({"t": "set_request", "u": 4, "i": 1, "s": 2})]);
+        let swap = Command::SwapRequests { unit: 4, section: 1, a: 1, b: 3 };
+        assert_eq!(command_json(&swap), [json!({"t": "swap_requests", "u": 4, "i": 1, "a": 1, "b": 3})]);
+    }
+
+    #[test]
+    fn section_logistics_and_group_commands_send_the_fields_given() {
+        let add = Command::SetSection {
+            unit: 4,
+            section: 0,
+            remove: false,
+            group: Some("Ammo".into()),
+            active: None,
+            multiplier: None,
+        };
+        assert_eq!(command_json(&add), [json!({"t": "set_section", "u": 4, "i": 0, "g": "Ammo"})]);
+        let off = Command::SetSection {
+            unit: 4,
+            section: 2,
+            remove: false,
+            group: None,
+            active: Some(false),
+            multiplier: Some(2.0),
+        };
+        assert_eq!(command_json(&off), [json!({"t": "set_section", "u": 4, "i": 2, "on": 0, "m": 2.0})]);
+        let del =
+            Command::SetSection { unit: 4, section: 2, remove: true, group: None, active: None, multiplier: None };
+        assert_eq!(command_json(&del), [json!({"t": "set_section", "u": 4, "i": 2, "del": 1})]);
+        let tu = Command::SetLogistics { unit: 4, trash_unrequested: Some(true), on: None };
+        assert_eq!(command_json(&tu), [json!({"t": "set_chest_logistics", "u": 4, "tu": 1})]);
+        let on = Command::SetLogistics { unit: 4, trash_unrequested: None, on: Some(false) };
+        assert_eq!(command_json(&on), [json!({"t": "set_chest_logistics", "u": 4, "on": 0})]);
+        let group = Command::DeleteGroup { unit: 4, group: "Ammo".into() };
+        assert_eq!(command_json(&group), [json!({"t": "del_group", "u": 4, "g": "Ammo"})]);
+    }
+
+    #[test]
+    fn set_pump_sends_the_fluid_or_an_empty_name_for_none() {
+        let set = Command::SetPump { unit: 3, fluid: "water".into() };
+        assert_eq!(command_json(&set), [json!({"t": "set_pump", "u": 3, "f": "water"})]);
+        let clear = Command::SetPump { unit: 3, fluid: String::new() };
+        assert_eq!(command_json(&clear), [json!({"t": "set_pump", "u": 3, "f": ""})]);
+    }
+
+    #[test]
+    fn the_machine_roles_have_their_protocol_names() {
+        let names = [Role::Input, Role::Output, Role::Fuel, Role::Burnt, Role::Modules].map(Role::name);
+        assert_eq!(names, ["input", "output", "fuel", "burnt", "modules"]);
+        let vehicles = [Role::TurretAmmo, Role::CarAmmo, Role::Trunk].map(Role::name);
+        assert_eq!(vehicles, ["turret_ammo", "car_ammo", "trunk"]);
+    }
+
+    #[test]
+    fn the_inventory_filters_say_their_slot_and_item() {
+        let set = Command::InventoryFilter { slot: 5, item: "iron-plate".into() };
+        assert_eq!(command_json(&set), [json!({"t": "inv_filter", "i": 5, "item": "iron-plate"})]);
+        let clear = Command::InventoryFilter { slot: 5, item: String::new() };
+        assert_eq!(command_json(&clear), [json!({"t": "inv_filter", "i": 5, "item": ""})]);
+    }
+
+    #[test]
+    fn the_crafting_commands_say_their_recipe_count_and_index() {
+        let craft = Command::Craft { recipe: "iron-chest".into(), n: 5 };
+        assert_eq!(command_json(&craft), [json!({"t": "craft", "recipe": "iron-chest", "n": 5})]);
+        let cancel = Command::CancelCraft { i: 3, n: 1 };
+        assert_eq!(command_json(&cancel), [json!({"t": "cancel_craft", "i": 3, "n": 1})]);
     }
 }
