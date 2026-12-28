@@ -13,6 +13,7 @@ the ones named):
   3. the client runs hidden, playing the case's `auto` script (`--input-script`), with the mouse
      positions in tiles from `at`;
   4. the state is read again (after), and the case is judged against its `expect`.
+A case with `"needs": "quality"` is skipped (SKIP, status "skipped") when the quality mod isn't active in the instance.
 
 Each case goes to OUT/<case>/ (script.json, client.log, state.json); the verdicts go to OUT/results.json.
 The default OUT is ~/.cache/factorio-unleashed/auto/<time>. The client's window is never on the desktop.
@@ -383,21 +384,34 @@ def judge(case, before, after, log_text):
 
 def client_hand(lines):
     """The client's hand at the end, from its last `hand: ITEM (N in the inventory)` or `hand: empty` log line:
-    the item's name, or "" when empty (the client starts empty, so no line means empty too). The client keeps its
-    hand itself, so the game's cursor stays empty."""
+    the item's name ("name (quality)" for an item of another quality), or "" when empty (the client starts empty, so no
+    line means empty too). The client keeps its hand itself, so the game's cursor stays empty."""
     hand = ""
     for line in lines:
         _, sep, rest = line.partition("] hand: ")
         rest = rest.strip()
         if not sep or rest in ("flipped", "unflipped"):
             continue
-        hand = "" if rest == "empty" else rest.split(" (")[0]
+        hand = "" if rest == "empty" else rest.rsplit(" (", 1)[0]
     return hand
+
+
+def missing_need(case, reply):
+    """The `needs` of a case that the reply says aren't there, or None. `needs` is "quality" for a case that needs the
+    quality mod: the setup and state replies carry "quality": 1 when it is active."""
+    if case.get("needs") == "quality" and not reply.get("quality"):
+        return "quality"
+    return None
 
 
 def outcome(reasons):
     """The verdict for results.json."""
     return {"pass": not reasons, "reasons": reasons}
+
+
+def skipped(need):
+    """The verdict of a case whose `needs` aren't there: it neither passes nor fails, and is counted apart."""
+    return {"pass": True, "status": "skipped", "reasons": [], "needs": need}
 
 
 def run_case(args, case, folder):
@@ -418,11 +432,17 @@ def run_case(args, case, folder):
         # A scene that isn't as the case says proves nothing.
         if reply.get("missing"):
             return outcome([f"error: setup missing: {', '.join(map(str, reply['missing']))}"])
+        need = missing_need(case, reply)
+        if need:
+            return skipped(need)
     time.sleep(0.5)  # the bridge sends the new entities
 
     before = capture.request(args, state_request(case, x, y, r), ("state", "shot_error"))
     if before["t"] != "state":
         return outcome([f"error: state failed: {before.get('error')}"])
+    need = missing_need(case, before)
+    if need:
+        return skipped(need)
 
     steps = [{"wait_ms": 1000}] + [in_tiles(s, cx, cy) for s in case["auto"]] + [{"wait_ms": 1500}, {"exit": True}]
     script = folder / "script.json"
@@ -483,7 +503,9 @@ def main():
             capture.log(f"[{i}/{len(chosen)}] {case['name']}")
             results[case["name"]] = run_case(args, case, out / case["name"])
             verdict = results[case["name"]]
-            if verdict["pass"]:
+            if verdict.get("status") == "skipped":
+                print(f"SKIP {case['name']} (needs {verdict['needs']})")
+            elif verdict["pass"]:
                 print(f"PASS {case['name']}")
             else:
                 print(f"FAIL {case['name']}: {'; '.join(verdict['reasons'])}")
@@ -491,7 +513,9 @@ def main():
             (out / "results.json").write_text(json.dumps(results, indent=1) + "\n")
 
     failed = [n for n, v in results.items() if not v["pass"]]
-    print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed; results in {out / 'results.json'}")
+    skips = [n for n, v in results.items() if v.get("status") == "skipped"]
+    print(f"\n{len(results) - len(failed) - len(skips)} passed, {len(failed)} failed, {len(skips)} skipped; "
+          f"results in {out / 'results.json'}")
     sys.exit(1 if failed else 0)
 
 
@@ -797,6 +821,22 @@ def self_test():
     # A screenshot step is the client's own: it passes through unchanged, with its file name.
     assert in_tiles({"shot": "after.png"}, 3, -4) == {"shot": "after.png"}
     assert in_tiles({"mouse": [1, 2]}, 3, -4) == {"mouse": [4.5, -1.5]}
+    # Items of another quality are named "name (quality)": the hand's log cuts at the last " (", so both forms read.
+    assert client_hand([f"{START}", "[t INFO  unleashed] hand: transport-belt (5 in the inventory)"]) == "transport-belt"
+    assert client_hand(["[t INFO  unleashed] hand: transport-belt (uncommon) (5 in the inventory)"]) == \
+        "transport-belt (uncommon)"
+    assert client_hand(["[t INFO  unleashed] hand: transport-belt (uncommon) (5 in the inventory)",
+                        "[t INFO  unleashed] hand: empty"]) == ""
+    # An expected item of another quality is compared as its name reads: the inventory's change by that name.
+    rare_gain = {"expect": {"inventory": {"iron-plate (rare)": 3}}}
+    assert judge(rare_gain, reply(inventory={}), reply(inventory={"iron-plate (rare)": 3}), started) == []
+    assert judge(rare_gain, reply(inventory={}), reply(inventory={"iron-plate": 3}), started) != []
+    # `needs` "quality" skips a case when the reply has no "quality": 1, and never fails it.
+    needy = {"needs": "quality", "expect": {}}
+    assert missing_need(needy, reply()) == "quality"
+    assert missing_need(needy, dict(reply(), quality=1)) is None
+    assert missing_need({"expect": {}}, reply()) is None, "a case without needs is never skipped"
+    assert skipped("quality") == {"pass": True, "status": "skipped", "reasons": [], "needs": "quality"}
     print("self-test passed")
 
 

@@ -66,6 +66,13 @@ enum Reveal {
     Shown,
 }
 
+impl Reveal {
+    /// Whether the first view has been shown.
+    fn shown(&self) -> bool {
+        matches!(self, Reveal::Shown)
+    }
+}
+
 /// The longest the first view is held back.
 const REVEAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The longest the window stays black after the bridge connects, whatever else is ready.
@@ -388,6 +395,11 @@ impl Game {
 
     pub fn connected(&self) -> bool {
         self.connected
+    }
+
+    /// Whether the first view has been shown (the `first view shown` point, see `Reveal`).
+    pub fn first_view_shown(&self) -> bool {
+        self.reveal.shown()
     }
 
     /// Whether the world is drawn yet. Until it is, `main.rs` shows black (see `Reveal`).

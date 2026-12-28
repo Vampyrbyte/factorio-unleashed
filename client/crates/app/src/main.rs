@@ -90,6 +90,9 @@ use stats::{FrameLog, FrameStats};
 use underground_drag::{Piece, UndergroundDrag};
 use unleashed_world::{Parts, screen_slots};
 
+/// The longest an `--input-script` waits for the first view and the quickbar before it starts anyway.
+const SCRIPT_VIEW_WAIT: Duration = Duration::from_secs(60);
+
 const USAGE: &str = "\
 Usage: unleashed [options]
 
@@ -370,6 +373,8 @@ struct App {
     script: Option<Script>,
     /// Whether the script has started (the character is in the world).
     script_started: bool,
+    /// When the script began to wait for the first view (and the quickbar), if it has had to.
+    script_view_since: Option<Instant>,
     /// Whether the script's last step has been handed out and logged.
     script_done: bool,
     /// Script steps were applied and no frame has been drawn since.
@@ -508,6 +513,7 @@ impl App {
             opts,
             script,
             script_started: false,
+            script_view_since: None,
             script_done: false,
             script_undrawn: false,
             script_mouse: None,
@@ -716,6 +722,21 @@ impl App {
         if !self.script_started {
             if !ready {
                 return;
+            }
+            // The script waits for the first view and the quickbar (both come late with Space Age, or with a cache made
+            // anew), for at most SCRIPT_VIEW_WAIT; early keys would be lost. Logged, so the run shows what it waited for.
+            let shown = self.game.as_ref().is_some_and(|g| g.first_view_shown() && !g.world.quickbar.is_empty());
+            if !shown {
+                let since = *self.script_view_since.get_or_insert(now);
+                if now.duration_since(since) < SCRIPT_VIEW_WAIT {
+                    return;
+                }
+                log::info!("script: the first view isn't shown after {} s; going on", SCRIPT_VIEW_WAIT.as_secs());
+            } else if let Some(since) = self.script_view_since {
+                log::info!(
+                    "script: the first view came {} ms after the wait began",
+                    now.duration_since(since).as_millis()
+                );
             }
             log::info!("script: start");
             self.script_started = true;

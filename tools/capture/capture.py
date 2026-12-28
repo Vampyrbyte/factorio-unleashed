@@ -54,6 +54,8 @@ REPO = Path(__file__).resolve().parents[2]
 TOOLS = Path(__file__).resolve().parent
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "factorio-unleashed"
 INSTANCE = CACHE / "capture"
+SPACE_AGE_INSTANCE = CACHE / "capture-sa"  # with --space-age: its own config, mods and saves
+SPACE_AGE_MODS = ["elevated-rails", "quality", "recycler", "space-age"]
 
 # Request ids for the capture mod: each request is resent until answered, so ids must not repeat in a
 # session or a late answer to one could be taken for the next.
@@ -87,6 +89,14 @@ def add_session_args(ap, client_default=REPO / "client" / "target" / "debug" / "
                     help="run Factorio hidden in a headless gamescope (1920x1080, nothing on the desktop) instead of "
                          "on --output; --window-grab then also moves the game's pointer to --cursor. Needs gamescope, "
                          "xwininfo and xprop")
+    ap.add_argument("--space-age", action="store_true",
+                    help="run the instance with Space Age: its own folder (capture-sa), and the mods elevated-rails, "
+                         "quality, recycler and space-age enabled")
+
+
+def instance_dir(args):
+    """The capture instance's folder: capture-sa with --space-age, else capture."""
+    return SPACE_AGE_INSTANCE if getattr(args, "space_age", False) else INSTANCE
 
 
 def parse_place(spec):
@@ -198,7 +208,7 @@ def parse_args():
 
 
 def mods_dir(args):
-    mods = INSTANCE / "write" / "mods"
+    mods = instance_dir(args) / "write" / "mods"
     mods.mkdir(parents=True, exist_ok=True)
     bridge = (args.bridge_mod or (args.factorio / "mods" / "unleashed-bridge")).resolve()
     if not (bridge / "info.json").exists():
@@ -208,14 +218,14 @@ def mods_dir(args):
         if link.is_symlink() or link.exists():
             link.unlink()
         link.symlink_to(target)
-    off = ["elevated-rails", "quality", "recycler", "space-age"]
-    mod_list = [{"name": "base", "enabled": True}] + [{"name": m, "enabled": False} for m in off]
+    space = getattr(args, "space_age", False)
+    mod_list = [{"name": "base", "enabled": True}] + [{"name": m, "enabled": space} for m in SPACE_AGE_MODS]
     mod_list += [{"name": "unleashed-bridge", "enabled": True}, {"name": "unleashed-capture", "enabled": True}]
     (mods / "mod-list.json").write_text(json.dumps({"mods": mod_list}, indent=1))
 
 
 def write_config(args, display_index):
-    cfg = INSTANCE / "config" / "config.ini"
+    cfg = instance_dir(args) / "config" / "config.ini"
     cfg.parent.mkdir(parents=True, exist_ok=True)
     cfg.write_text(
         # English names: the cases type English item and recipe names into the search.
@@ -223,7 +233,7 @@ def write_config(args, display_index):
         "locale=en\n"
         "[path]\n"
         f"read-data={args.factorio / 'data'}\n"
-        f"write-data={INSTANCE / 'write'}\n"
+        f"write-data={instance_dir(args) / 'write'}\n"
         "[graphics]\n"
         f"preferred-display-index={display_index}\n"
         "full-screen=false\n"
@@ -238,7 +248,7 @@ def factorio_bin(args):
 
 
 def default_save(args):
-    save = INSTANCE / "saves" / ("capture-default.zip" if args.seed == 20261127 else f"capture-seed-{args.seed}.zip")
+    save = instance_dir(args) / "saves" / ("capture-default.zip" if args.seed == 20261127 else f"capture-seed-{args.seed}.zip")
     if save.exists():
         return save
     save.parent.mkdir(parents=True, exist_ok=True)
@@ -311,11 +321,11 @@ class Factorio:
         self.proc = None
         self.display = None  # the hidden game's X display, with --nested
         self.factorio_pid = None  # the hidden game's own process id, with --nested
-        self.log_path = INSTANCE / "factorio.out"
+        self.log_path = instance_dir(args) / "factorio.out"
 
     def start(self, display_index):
         cfg = write_config(self.args, display_index)
-        run_save = INSTANCE / "run" / "save.zip"
+        run_save = instance_dir(self.args) / "run" / "save.zip"
         run_save.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(self.save, run_save)
         env = dict(os.environ, SDL_VIDEO_DRIVER="x11")
@@ -421,7 +431,7 @@ def launch(args, save):
         log(f"Factorio is up hidden in gamescope on {game.display} (pid {game.factorio_pid}, process group {game.proc.pid}; stop it with kill -INT {game.factorio_pid}, then kill -TERM -- -{game.proc.pid}), Lua UDP port {args.port}")
         return game
     game = Factorio(args, save)
-    index_file = INSTANCE / "display-index"
+    index_file = instance_dir(args) / "display-index"
     index = int(index_file.read_text()) if index_file.exists() else 1
     for _ in range(2):
         game.start(index)
@@ -586,7 +596,7 @@ def take_screenshot(args, name, at, zoom, size, water_tick=0, daytime=0, hand=No
     x, y = (float(v) for v in at.split(","))
     w, h = (int(v) for v in size.split("x"))
     rel = f"capture/{name}.png"
-    target = INSTANCE / "write" / "script-output" / rel
+    target = instance_dir(args) / "write" / "script-output" / rel
     if target.exists():
         target.unlink()
     msg = {"t": "shot", "x": x, "y": y, "zoom": zoom, "w": w, "h": h, "path": rel,
@@ -616,7 +626,7 @@ def take_burst(args, out):
     """N game screenshots of a view, --every ticks apart, into out/frame-K.png; the ticks go in out/ticks.txt."""
     x, y = (float(v) for v in args.at.split(","))
     w, h = (int(v) for v in args.size.split("x"))
-    folder = INSTANCE / "write" / "script-output" / "capture" / args.name
+    folder = instance_dir(args) / "write" / "script-output" / "capture" / args.name
     shutil.rmtree(folder, ignore_errors=True)
     rel = f"capture/{args.name}/frame-%d.png"
     reply = request(args, {"t": "burst", "x": x, "y": y, "zoom": args.zoom, "w": w, "h": h, "path": rel,
@@ -789,7 +799,7 @@ def take_census(args, out):
 
 def save_game(args):
     """Saves the game as _autosave-NAME.zip (NAME = --save-as) and waits until the file has stopped growing."""
-    path = INSTANCE / "write" / "saves" / f"_autosave-{args.save_as}.zip"
+    path = instance_dir(args) / "write" / "saves" / f"_autosave-{args.save_as}.zip"
     if path.exists():
         path.unlink()  # so the file we wait for is this save, not an old one
     reply = request(args, {"t": "save", "name": args.save_as}, ("saved", "shot_error"))
@@ -821,7 +831,7 @@ def main():
         if args.fast_replace_table:
             x, y = (float(v) for v in args.at.split(","))
             rel = "capture/fast-replace.json"
-            target = INSTANCE / "write" / "script-output" / rel
+            target = instance_dir(args) / "write" / "script-output" / rel
             if target.exists():
                 target.unlink()
             run = f"{os.getpid()}-{time.time_ns()}"  # unique to this run: a repeat of the request is the same run

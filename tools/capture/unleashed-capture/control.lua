@@ -1926,12 +1926,98 @@ end
 
 -- Puts a place entry's "insert" items ([[NAME, COUNT], ...]) into the entity e, as a chest is filled. What doesn't
 -- fit (or can't go in) is added to `missing` as "insert NAME".
+-- The quality's name: a quality given by name, as a prototype (its name is read), or nil for normal.
+local function quality_name(quality)
+  if quality == nil then return "normal" end
+  if type(quality) == "string" then return quality end
+  local ok, name = pcall(function() return quality.name end)
+  return ok and type(name) == "string" and name or "normal"
+end
+
+-- An item's name as the cases and the state name it: the name, and "name (quality)" when the quality isn't normal.
+local function item_label(name, quality)
+  local q = quality_name(quality)
+  return q == "normal" and name or name .. " (" .. q .. ")"
+end
+
+-- A filter's item name: from a string, or a table (or object) whose name is a string or a prototype (its name is
+-- taken). Nil for anything else.
+local function filter_name(filter)
+  if type(filter) == "string" then return filter end
+  local ok, name = pcall(function()
+    local n = filter.name
+    if type(n) == "string" then return n end
+    return n.name
+  end)
+  return ok and type(name) == "string" and name or nil
+end
+
+-- A filter as the cases name it (an inserter's or a splitter's, which have a comparator): "name" for normal with "=",
+-- "name (quality)" for another quality, "name (> quality)" for another comparator, and "name (any)" for a filter with
+-- no quality (nil or ""). A bare name counts as normal with "=", as the bridge reads it.
+local function filter_label(filter)
+  if type(filter) == "string" then return item_label(filter) end
+  local name = filter_name(filter)
+  if not name then return nil end
+  local okq, quality = pcall(function() return filter.quality end)
+  local okc, comparator = pcall(function() return filter.comparator end)
+  quality = okq and quality or nil
+  comparator = okc and type(comparator) == "string" and comparator or "="
+  if quality == nil or quality == "" then return name .. " (any)" end
+  if comparator ~= "=" then return name .. " (" .. comparator .. " " .. quality_name(quality) .. ")" end
+  return item_label(name, quality)
+end
+
+-- 1 when the quality mod is active, else nil: the replies to setup and state carry it, so that a case that `needs`
+-- the quality mod can be skipped without it (auto.py).
+local function quality_flag()
+  return script.active_mods["quality"] and 1 or nil
+end
+
+-- An entry's stack as a setup gives it: [NAME, COUNT] or [NAME, COUNT, QUALITY] (the quality left out when normal).
+local function stack_of(it)
+  local stack = { name = tostring(it[1]), count = tonumber(it[2]) or 1 }
+  if it[3] ~= nil and tostring(it[3]) ~= "normal" then stack.quality = tostring(it[3]) end
+  return stack
+end
+
+-- Takes every quality of the item out of an inventory (the clean-up before a case), as Factorio removes them one
+-- quality at a time.
+local function remove_all_qualities(inventory, name)
+  for _, it in ipairs(inventory.get_contents()) do
+    if it.name == name then
+      inventory.remove { name = name, count = it.count, quality = it.quality and quality_name(it.quality) or nil }
+    end
+  end
+end
+
 local function insert_items(e, list, missing)
   for _, it in ipairs(list or {}) do
-    local name, count = tostring(it[1]), tonumber(it[2]) or 1
-    local ok, got = pcall(function() return e.insert { name = name, count = count } end)
-    if not ok or got < count then
-      missing[#missing + 1] = "insert " .. name
+    local stack = stack_of(it)
+    local ok, got = pcall(function() return e.insert(stack) end)
+    if not ok or got < stack.count then
+      missing[#missing + 1] = "insert " .. item_label(stack.name, stack.quality)
+    end
+  end
+end
+
+-- A place entity's filters (an inserter's): the list, one entry for each filter slot in order: 0 (or nil) for none, a
+-- name (normal, "="), or [NAME, QUALITY, COMPARATOR] (QUALITY "" is any quality). One the inserter refuses is added to
+-- `missing` as "filter NAME".
+local function set_filters(e, list, missing)
+  for i, f in ipairs(list) do
+    local ok
+    if type(f) == "table" then
+      local spec = { name = tostring(f[1]), comparator = tostring(f[3] or "=") }
+      local quality = f[2] ~= nil and tostring(f[2]) or ""
+      if quality ~= "" then spec.quality = quality end
+      ok = pcall(function() e.set_filter(i, spec) end)
+      if not ok then missing[#missing + 1] = "filter " .. spec.name end
+    elseif type(f) == "string" and f ~= "" then
+      ok = pcall(function() e.set_filter(i, { name = f, quality = "normal", comparator = "=" }) end)
+      if not ok then missing[#missing + 1] = "filter " .. f end
+    elseif f == 0 or f == nil or f == "" then
+      pcall(function() e.set_filter(i, nil) end)
     end
   end
 end
@@ -2094,6 +2180,10 @@ local function place_entity(surface, cx, cy, p, missing)
     if p.ghost ~= true then
       insert_items(e, p.insert, missing)
     end
+    -- An inserter's filters, as its entry gives them (see set_filters); a ghost has none set.
+    if type(p.filters) == "table" and p.ghost ~= true then
+      set_filters(e, p.filters, missing)
+    end
     -- A vehicle's equipment, each piece at its cell: "grid": [[NAME, X, Y], ...] (a ghost has no grid).
     if type(p.grid) == "table" and p.ghost ~= true then
       grid_items(e, p.grid, missing)
@@ -2250,13 +2340,17 @@ end
 -- "after":N lays it N ticks later instead.
 -- A `place` entry with "stack" (an item's name) and "dx", "dy" lays one of that item on the ground at (X+DX, Y+DY),
 -- as a dropped item lies; it has no "name".
--- A `place` entity may have "insert": [[NAME, COUNT], ...], put into it after it is built (a chest's contents).
+-- A `place` entity may have "insert": [[NAME, COUNT], ...], put into it after it is built (a chest's contents); an entry
+-- may have a third field, its quality ([NAME, COUNT, QUALITY]).
+-- A `place` inserter may have "filters": a list with one entry for each filter slot in order: 0 for none, a NAME (normal,
+-- "="), or [NAME, QUALITY, COMPARATOR] ("" as the quality is any quality). Set after it is built (see set_filters).
 -- A `place` entity may have "health": F, a fraction (0 to 1) of its full health it's set to after it's built
 -- (a ghost has none).
 -- A `place` entity may have "recipe": NAME, set on it with set_recipe after it is built (a crafting machine's
 -- recipe). One that can't be set is added to `missing` as "recipe NAME".
--- Each item named in `items` is first taken out of the main inventory altogether, so the count it ends with is the
--- setup's own, not what an earlier case left there. A setup with `items` also empties the character's trash and
+-- Each item named in `items` is first taken out of the main inventory altogether (every quality of it), so the count
+-- it ends with is the setup's own, not what an earlier case left there. An `items` or `insert` entry may have a third
+-- field, its quality ([NAME, COUNT, QUALITY]); normal when it is left out. A setup with `items` also empties the character's trash and
 -- clears the filters of its main inventory's slots. It also cancels the character's crafting queue (cancel_crafting).
 -- Every setup sets the character's crafting speed modifier to its "craft_speed" (a number; 0 when none), so -0.99
 -- keeps the crafts from finishing while the case runs.
@@ -2308,9 +2402,7 @@ local function play_setup(msg)
   pcall(function() player.character.character_crafting_speed_modifier = tonumber(msg.craft_speed) or 0 end)
   if msg.items ~= nil then cancel_crafting(player.character) end
   for _, it in ipairs(msg.items or {}) do
-    local name = tostring(it[1])
-    local had = inventory.get_item_count(name)
-    if had > 0 then inventory.remove { name = name, count = had } end
+    remove_all_qualities(inventory, tostring(it[1]))
   end
   if msg.only_items then
     -- Nothing but the setup's items: what earlier cases left would shift the sorted slot numbers.
@@ -2320,10 +2412,10 @@ local function play_setup(msg)
     inventory.clear()
   end
   for _, it in ipairs(msg.items or {}) do
-    local name, count = tostring(it[1]), tonumber(it[2]) or 1
-    local ok, got = pcall(function() return inventory.insert { name = name, count = count } end)
-    if not ok or got < count then
-      missing[#missing + 1] = name
+    local stack = stack_of(it)
+    local ok, got = pcall(function() return inventory.insert(stack) end)
+    if not ok or got < stack.count then
+      missing[#missing + 1] = item_label(stack.name, stack.quality)
     end
   end
   if msg.items ~= nil then
@@ -2362,7 +2454,7 @@ local function play_setup(msg)
       missing[#missing + 1] = "character_health"
     end
   end
-  return { t = "setup_done", id = msg.id, missing = missing }
+  return { t = "setup_done", id = msg.id, missing = missing, quality = quality_flag() }
 end
 
 -- Rounds a number to the nearest 1/256, so that offsets compare cleanly in JSON.
@@ -2370,8 +2462,8 @@ local function round256(v)
   return math.floor(v * 256 + 0.5) / 256
 end
 
--- The items in all of an entity's inventories, as {NAME = COUNT} (quality is left out). An inventory that is
--- nil is skipped. An entity whose inventories can't be read counts as empty.
+-- The items in all of an entity's inventories, as {LABEL = COUNT}: the name, and "name (quality)" for an item of
+-- another quality. An inventory that is nil is skipped. An entity whose inventories can't be read counts as empty.
 local function contents_of(e)
   local contents = {}
   local ok = pcall(function()
@@ -2379,7 +2471,8 @@ local function contents_of(e)
       local inv = e.get_inventory(i)
       if inv then
         for _, it in ipairs(inv.get_contents()) do
-          contents[it.name] = (contents[it.name] or 0) + it.count
+          local label = item_label(it.name, it.quality)
+          contents[label] = (contents[label] or 0) + it.count
         end
       end
     end
@@ -2410,6 +2503,10 @@ end
 -- "quickbar_pages" is the pages of rows 1 and 2 (a list). Both are read from the game, as the player has them.
 -- "trash" is {NAME: COUNT} for the character's trash slots; "slots" is {"N": [NAME, COUNT]} for each filled slot N of
 -- the main inventory; "filters" is {"N": NAME} for each main slot with a filter. All are read from the game.
+-- Every item named here (the inventory, the trash, the slots, the quickbar, the cursor, the entities' contents, the chest
+-- and machine slots) is named by item_label: "NAME (QUALITY)" when the quality isn't normal. The filters are named by
+-- filter_label ("NAME (QUALITY)", "NAME (> QUALITY)" for another comparator, "NAME (any)" for any quality).
+-- "quality": 1 is given when the quality mod is active (quality_flag; setup_done has it too).
 -- "queue" is the character's crafting queue as [[NAME, COUNT, PREREQUISITE], ...] (see queue_state).
 -- With "chest", a [dx, dy], the reply has "chest_slots" ({"N": [NAME, COUNT]} for the filled slots of the chest at
 -- (X + dx, Y + dy), as "slots" does) and "chest_bar" (the chest's limit as its usable slots: get_bar() - 1). Both are
@@ -2420,7 +2517,8 @@ local function quickbar_state(player)
     local ok, slot = pcall(player.get_quick_bar_slot, math.ceil(i / 10), (i - 1) % 10 + 1)
     -- An empty slot answers nil; one with something that isn't an item filter has no name.
     local okn, name = pcall(function() return slot and slot.filter and slot.filter.name end)
-    if ok and okn and name then items[tostring(i)] = name end
+    local okq, quality = pcall(function() return slot.filter.quality end)
+    if ok and okn and name then items[tostring(i)] = item_label(name, okq and quality or nil) end
   end
   local pages = {}
   for row = 1, 2 do
@@ -2430,8 +2528,9 @@ local function quickbar_state(player)
   return items, pages
 end
 
--- The character's trash contents as {NAME: COUNT}, its main inventory's filled slots as {"N": [NAME, COUNT]}, and the
--- main inventory's slot filters as {"N": NAME} (filtered slots only). Read by pcall where the game may refuse.
+-- The character's trash contents as {LABEL: COUNT}, its main inventory's filled slots as {"N": [LABEL, COUNT]}, and the
+-- main inventory's slot filters as {"N": LABEL} (filtered slots only; see item_label). Read by pcall where the game may
+-- refuse.
 local function inventory_state(player)
   local character = player.character
   local trash, slots, filters = {}, {}, {}
@@ -2439,18 +2538,20 @@ local function inventory_state(player)
   if main then
     for i = 1, #main do
       local stack = main[i]
-      if stack.valid_for_read then slots[tostring(i)] = { stack.name, stack.count } end
+      if stack.valid_for_read then slots[tostring(i)] = { item_label(stack.name, stack.quality), stack.count } end
       local okf, filter = pcall(main.get_filter, i)
       if okf and filter then
-        local name = type(filter) == "table" and filter.name or filter
-        filters[tostring(i)] = type(name) == "string" and name or name.name
+        local name = filter_name(filter)
+        local okq, quality = pcall(function() return filter.quality end)
+        if name then filters[tostring(i)] = item_label(name, okq and quality or nil) end
       end
     end
   end
   local okt, tr = pcall(function() return character and character.get_inventory(defines.inventory.character_trash) end)
   if okt and tr then
     for _, it in ipairs(tr.get_contents()) do
-      trash[it.name] = (trash[it.name] or 0) + it.count
+      local label = item_label(it.name, it.quality)
+      trash[label] = (trash[label] or 0) + it.count
     end
   end
   return trash, slots, filters
@@ -2471,22 +2572,10 @@ local function chest_state(surface, x, y)
   if not okc or not inv then return {}, nil end
   for i = 1, #inv do
     local stack = inv[i]
-    if stack.valid_for_read then slots[tostring(i)] = { stack.name, stack.count } end
+    if stack.valid_for_read then slots[tostring(i)] = { item_label(stack.name, stack.quality), stack.count } end
   end
   local okb, bar = pcall(function() return inv.get_bar() end)
   return slots, (okb and bar) and bar - 1 or nil
-end
-
--- A filter's item name: from a string, or a table (or object) whose name is a string or a prototype (its name is
--- taken). Nil for anything else.
-local function filter_name(filter)
-  if type(filter) == "string" then return filter end
-  local ok, name = pcall(function()
-    local n = filter.name
-    if type(n) == "string" then return n end
-    return n.name
-  end)
-  return ok and type(name) == "string" and name or nil
 end
 
 -- An inserter's settings: its filters ({"N": NAME}, the set ones), whether it uses them, their mode and its hand size.
@@ -2496,8 +2585,8 @@ local function inserter_settings(e)
   local okc, count = pcall(function() return e.filter_slot_count end)
   for i = 1, (okc and count or 0) do
     local okf, filter = pcall(function() return e.get_filter(i) end)
-    local name = okf and filter_name(filter)
-    if name then filters[tostring(i)] = name end
+    local label = okf and filter and filter_label(filter)
+    if label then filters[tostring(i)] = label end
   end
   local oku, use = pcall(function() return e.use_filters end)
   local okm, mode = pcall(function() return e.inserter_filter_mode end)
@@ -2515,7 +2604,7 @@ local function splitter_settings(e)
   local oko, output = pcall(function() return e.splitter_output_priority end)
   local okf, filter = pcall(function() return e.splitter_filter end)
   return {
-    input = oki and input or "", output = oko and output or "", filter = okf and filter_name(filter) or "",
+    input = oki and input or "", output = oko and output or "", filter = okf and filter and filter_label(filter) or "",
   }
 end
 
@@ -2592,7 +2681,7 @@ local function machine_state(surface, x, y)
       if ok and inv then
         for i = 1, #inv do
           local stack = inv[i]
-          if stack.valid_for_read then out[tostring(i)] = { stack.name, stack.count } end
+          if stack.valid_for_read then out[tostring(i)] = { item_label(stack.name, stack.quality), stack.count } end
         end
         return out
       end
@@ -2722,11 +2811,12 @@ local function state(msg)
   local main = player.character and player.character.get_main_inventory() or player.get_main_inventory()
   if main then
     for _, it in ipairs(main.get_contents()) do
-      inventory[it.name] = (inventory[it.name] or 0) + it.count
+      local label = item_label(it.name, it.quality)
+      inventory[label] = (inventory[label] or 0) + it.count
     end
   end
   local cs = player.cursor_stack
-  local cursor = (cs and cs.valid_for_read) and cs.name or ""
+  local cursor = (cs and cs.valid_for_read) and item_label(cs.name, cs.quality) or ""
   local floors
   if type(msg.floors) == "table" then
     floors = {}
@@ -2758,6 +2848,7 @@ local function state(msg)
   end
   return {
     t = "state", id = msg.id, entities = entities, inventory = inventory, cursor = cursor, floors = floors, gun = gun,
+    quality = quality_flag(),
     machine_slots = machine_slots, machine_recipe = machine_recipe, machine_settings = machine_settings,
     machine_grid = machine_grid, machine_requests = machine_requests,
     character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages, trash = trash, slots = slots,
