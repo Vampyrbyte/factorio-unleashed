@@ -323,9 +323,6 @@ fn window_background(piece: Option<&str>) -> Option<&'static str> {
 /// How opaque the game draws the deconstruction mark: steady, the same at every zoom (measured, 0.61 to 0.65).
 const DECONSTRUCTION_MARK_ALPHA: f32 = 0.65;
 
-/// The alpha of a ghost's quality mark: paler than a building's (the game's ghosts are see-through).
-pub const GHOST_QUALITY_ALPHA: f32 = 0.6;
-
 /// The side of an upgrade target's quality mark, in tiles (see `upgrade_quality_square`).
 const UPGRADE_QUALITY_SIDE: f64 = 0.3;
 
@@ -333,7 +330,12 @@ const UPGRADE_QUALITY_SIDE: f64 = 0.3;
 const UPGRADE_QUALITY_CORNER: [f64; 2] = [-0.34, -0.36];
 
 /// The side of the target's item icon on an upgrade mark, in tiles.
-const UPGRADE_ICON_SIDE: f32 = 0.5;
+const UPGRADE_ICON_SIDE: f64 = 0.5;
+
+/// The row of the held preview's quality mark: after every sprite of the preview (their rows are the lowest, the
+/// belts' `i64::MIN + 2` and the rest's the tiles), and before the collision marks and cursor boxes (`i64::MAX - 1`
+/// and up). See `order_preview_mark`.
+const PREVIEW_MARK_ROW: i64 = i64::MAX - 2;
 
 /// The sort key's pass for shadows: between the ground (0) and the objects, and drawn into the
 /// renderer's shadow buffer.
@@ -1899,8 +1901,8 @@ impl Graphics {
     }
 
     /// Adds the quality mark of a building named `name` (a prototype's name) with selection box `sel` (tiles), in
-    /// `quality`: the quality's icon filling the square `highlight::quality_mark_square` gives, in `tint`. Nothing
-    /// for a quality that draws no mark (normal), or without the building's data.
+    /// `quality`: the quality's icon, every layer laid out in the square `highlight::quality_mark_square` gives (see
+    /// `icon_squares`), in `tint`. Nothing for a quality that draws no mark (normal), or without the building's data.
     pub fn place_quality_mark(
         &mut self,
         name: &str,
@@ -1911,19 +1913,36 @@ impl Graphics {
         out: &mut Vec<(SortKey, SpriteInstance)>,
     ) {
         let Some(db) = self.db.take() else { return };
-        if let (Some(layer), Some(building)) = (db.quality_marks.get(quality), db.building.entities.get(name)) {
+        if let (Some(layers), Some(building)) = (db.quality_marks.get(quality), db.building.entities.get(name)) {
             let square = quality_mark_square(sel, building.quality_mark);
             let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, (square[0] * 256.0) as i64, sub);
-            self.push_square(&layer.rect, square, tint, key, out);
+            self.push_icon(layers, square, tint, key, out);
         }
         self.db = Some(db);
     }
 
+    /// Adds the held preview's quality mark, as `place_quality_mark` does, then puts it after the preview's own
+    /// sprites (`order_preview_mark`): `display` when the preview is out of reach.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_preview_quality_mark(
+        &mut self,
+        name: &str,
+        quality: &str,
+        sel: [f64; 4],
+        tint: [f32; 4],
+        display: bool,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let start = out.len();
+        self.place_quality_mark(name, quality, sel, tint, 0, out);
+        order_preview_mark(out, start, display);
+    }
+
     /// Adds the upgrade mark of an entity at (`x`, `y`) (1/256 tiles) marked for an upgrade to `target` (its
     /// prototype's name) in `quality` (None: normal), with sort key `sub`. It is the arrow (`upgrade_mark`), the
-    /// target's item icon (of the first item that places it) at `UPGRADE_ICON_SIDE`, both on the entity's position
-    /// plus the arrow's shift, and the target's quality mark when its quality draws one. Each part is left out when
-    /// the database has no picture for it.
+    /// target's item icon (of the first item that places it) in the square `upgrade_icon_square` gives, and the
+    /// target's quality mark when its quality draws one. Without an item there is no icon, and no quality mark: the
+    /// arrow alone. Each part is left out when the database has no picture for it.
     pub fn place_upgrade_mark(
         &mut self,
         x: i64,
@@ -1938,29 +1957,31 @@ impl Graphics {
             let (centre, key) = deconstruction_mark_at(x, y, layer.shift, sub);
             self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, [1.0; 4], key, out);
             let item = target.and_then(|t| db.building.placed_by.get(t)).and_then(|items| items.first());
-            for icon in item.and_then(|i| db.gui.icons.get(i)).into_iter().flatten() {
-                self.push_layer(&icon.rect, centre, [UPGRADE_ICON_SIDE; 2], 0.0, icon.tint, key, out);
-            }
-            if let Some(layer) = quality.and_then(|q| db.quality_marks.get(q)) {
-                let square = upgrade_quality_square(x, y);
-                self.push_square(&layer.rect, square, [1.0; 4], key, out);
+            if let Some(icon) = item.and_then(|i| db.gui.icons.get(i)) {
+                self.push_icon(icon, upgrade_icon_square(x, y, layer.shift), [1.0; 4], key, out);
+                if let Some(marks) = quality.and_then(|q| db.quality_marks.get(q)) {
+                    self.push_icon(marks, upgrade_quality_square(x, y), [1.0; 4], key, out);
+                }
             }
         }
         self.db = Some(db);
     }
 
-    /// Adds a square `square` (x1, y1, x2, y2 in tiles) filled by the picture `rect`, in `tint`.
-    fn push_square(
+    /// Adds an icon's layers in the square `square` (x1, y1, x2, y2 in tiles), each as `icon_squares` lays it out,
+    /// with sort key `key` for all of them (in their order).
+    fn push_icon(
         &mut self,
-        rect: &SpriteRect,
+        layers: &[Layer],
         square: [f64; 4],
         tint: [f32; 4],
         key: SortKey,
         out: &mut Vec<(SortKey, SpriteInstance)>,
     ) {
-        let centre = ((square[0] + square[2]) / 2.0, (square[1] + square[3]) / 2.0);
-        let size = [(square[2] - square[0]) as f32, (square[3] - square[1]) as f32];
-        self.push_layer(rect, centre, size, 0.0, tint, key, out);
+        for (layer, (layer_square, layer_tint)) in layers.iter().zip(icon_squares(layers, square, tint)) {
+            let centre = ((layer_square[0] + layer_square[2]) / 2.0, (layer_square[1] + layer_square[3]) / 2.0);
+            let size = [(layer_square[2] - layer_square[0]) as f32, (layer_square[3] - layer_square[1]) as f32];
+            self.push_layer(&layer.rect, centre, size, 0.0, layer_tint, key, out);
+        }
     }
 
     /// Adds a damaged building's health bar: one pip per entry of `pips`, from `corner` (the bottom left corner
@@ -2365,6 +2386,44 @@ fn upgrade_quality_square(x: i64, y: i64) -> [f64; 4] {
     let x1 = x as f64 / 256.0 + UPGRADE_QUALITY_CORNER[0];
     let y2 = y as f64 / 256.0 + UPGRADE_QUALITY_CORNER[1];
     [x1, y2 - UPGRADE_QUALITY_SIDE, x1 + UPGRADE_QUALITY_SIDE, y2]
+}
+
+/// The square (x1, y1, x2, y2 in tiles) of the item icon of an upgrade target on an entity at (`x`, `y`) (1/256
+/// tiles): `UPGRADE_ICON_SIDE` tiles, centred on the entity's position plus the arrow's `shift`, as the arrow is.
+fn upgrade_icon_square(x: i64, y: i64, shift: [f32; 2]) -> [f64; 4] {
+    let (cx, cy) = (x as f64 / 256.0 + f64::from(shift[0]), y as f64 / 256.0 + f64::from(shift[1]));
+    let half = UPGRADE_ICON_SIDE / 2.0;
+    [cx - half, cy - half, cx + half, cy + half]
+}
+
+/// Each layer of an icon in the square `square` (x1, y1, x2, y2 in tiles), as `Ui::icon` lays it out: the layer's own
+/// square (its top left corner moved by its shift, its size at its own scale, see `Layer::icon_box`) and its tint
+/// times `tint`. In the icon's order.
+fn icon_squares(layers: &[Layer], square: [f64; 4], tint: [f32; 4]) -> Vec<([f64; 4], [f32; 4])> {
+    let side = square[2] - square[0];
+    layers
+        .iter()
+        .map(|layer| {
+            let ([dx, dy], [w, h]) = layer.icon_box(side);
+            let (x1, y1) = (square[0] + dx, square[1] + dy);
+            let layer_tint = std::array::from_fn(|c| layer.tint[c] * tint[c]);
+            ([x1, y1, x1 + w, y1 + h], layer_tint)
+        })
+        .collect()
+}
+
+/// Puts the held preview's quality mark `out[start..]` after the preview's own sprites `out[..start]`: in their pass
+/// and layer, on the row `PREVIEW_MARK_ROW`, so it draws over them and under the collision marks and cursor boxes.
+/// Out of reach (`display`) it blends as the preview does (`display_placed`).
+fn order_preview_mark(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize, display: bool) {
+    for (key, _) in &mut out[start..] {
+        key.0 = OBJECT_PASS;
+        key.1 = RenderLayer::AirObject;
+        key.2 = PREVIEW_MARK_ROW;
+    }
+    if display {
+        display_placed(out, start);
+    }
 }
 
 /// Moves the build preview's sprites `out[start..]` to the display pass: blended in display values after
@@ -4346,5 +4405,111 @@ mod tests {
         let mut out = Vec::new();
         assert!(g.place(&alone, &mut out));
         assert_eq!(fluid_sprites(&out).len(), 1, "the picture only");
+    }
+
+    /// A `Graphics` with the upgrade mark (a 32 pixel arrow with a shift), an iron chest that places an item of the same
+    /// name, and the quality "rare" whose icon has two layers: a whole one, and a small one shifted to the lower left.
+    /// Every picture is loaded.
+    fn upgrade_graphics() -> Graphics {
+        let dump = json!({
+            "utility-sprites": {"default": {"upgrade_mark": {
+                "filename": "upgrade.png", "width": 32, "height": 32, "shift": [0.0, -0.71875]}}},
+            "quality": {"rare": {"color": [1.0, 0.0, 0.0], "level": 3, "icons": [
+                {"icon": "big.png", "icon_size": 32},
+                {"icon": "small.png", "icon_size": 16, "scale": 1.0, "shift": [8, -8], "tint": [1.0, 0.0, 0.0, 1.0]}
+            ]}},
+            "item": {"iron-chest": {"type": "item", "name": "iron-chest", "stack_size": 50,
+                "icon": "chest.png", "icon_size": 32, "place_result": "iron-chest"}},
+        });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
+        let db = GraphicsDb::from_dump(&dump);
+        let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
+        let mut rects = vec![db.upgrade_mark.as_ref().expect("the arrow").rect.clone()];
+        rects.extend(db.gui.icons["iron-chest"].iter().map(|l| l.rect.clone()));
+        rects.extend(db.quality_marks["rare"].iter().map(|l| l.rect.clone()));
+        for r in rects {
+            g.regions.insert(r, Region::Ready(region));
+        }
+        g.db = Some(db);
+        g
+    }
+
+    #[test]
+    fn an_upgrade_mark_is_the_arrow_and_the_items_icon_half_a_tile_on_the_arrows_centre() {
+        let mut g = upgrade_graphics();
+        let mut out = Vec::new();
+        g.place_upgrade_mark(256 * 3, -256 * 2, Some("iron-chest"), None, 0, &mut out);
+        assert_eq!(out.len(), 2, "the arrow and the icon's one layer");
+        let shift = g.db.as_ref().and_then(|db| db.upgrade_mark.as_ref()).expect("the arrow").shift;
+        let (ax, ay) = centre_of(&out[0].1);
+        assert!((ax - 3.0).abs() < 1e-6 && (ay - (-2.0 + f64::from(shift[1]))).abs() < 1e-6, "the arrow at {ax}, {ay}");
+        // The icon is 0.5 tiles square, centred where the arrow is.
+        assert!(out[1].1.size.iter().all(|s| (s - 0.5).abs() < 1e-6), "{:?}", out[1].1.size);
+        let (ix, iy) = centre_of(&out[1].1);
+        assert!((ix - ax).abs() < 1e-6 && (iy - ay).abs() < 1e-6, "the icon at {ix}, {iy}");
+    }
+
+    #[test]
+    fn a_target_without_an_item_shows_the_arrow_alone() {
+        let mut g = upgrade_graphics();
+        for target in [None, Some("no-such-entity")] {
+            let mut out = Vec::new();
+            g.place_upgrade_mark(0, 0, target, Some("rare"), 0, &mut out);
+            assert_eq!(out.len(), 1, "the arrow alone for {target:?}, with no quality mark");
+        }
+    }
+
+    #[test]
+    fn an_upgrade_targets_quality_mark_keeps_each_layer_its_own_size_and_shift() {
+        let mut g = upgrade_graphics();
+        let mut out = Vec::new();
+        g.place_upgrade_mark(0, 0, Some("iron-chest"), Some("rare"), 0, &mut out);
+        // The arrow, the icon, then the two layers of the quality's icon in their order.
+        assert_eq!(out.len(), 4);
+        // The whole layer fills the 0.3 square at (-0.34, -0.66): its centre is (-0.19, -0.51).
+        assert!(out[2].1.size.iter().all(|s| (s - 0.3).abs() < 1e-6), "{:?}", out[2].1.size);
+        let (x, y) = centre_of(&out[2].1);
+        assert!((x + 0.19).abs() < 1e-6 && (y + 0.51).abs() < 1e-6, "the whole layer at {x}, {y}");
+        // The small layer is half the square's size. Its shift is a quarter of the square (0.25 * 0.3 = 0.075): its
+        // top left corner moves to (-0.265, -0.735), so its centre is (-0.19, -0.66).
+        assert!(out[3].1.size.iter().all(|s| (s - 0.15).abs() < 1e-6), "{:?}", out[3].1.size);
+        let (x, y) = centre_of(&out[3].1);
+        assert!((x + 0.19).abs() < 1e-6 && (y + 0.66).abs() < 1e-6, "the small layer at {x}, {y}");
+        assert_eq!(out[3].1.tint, [1.0, 0.0, 0.0, 1.0], "the layer's own tint");
+    }
+
+    #[test]
+    fn the_upgrade_icon_is_half_a_tile_centred_on_the_entity_plus_the_shift() {
+        let square = upgrade_icon_square(256 * 3, -256 * 2, [0.0, -0.71875]);
+        assert!((square[2] - square[0] - 0.5).abs() < 1e-9 && (square[3] - square[1] - 0.5).abs() < 1e-9);
+        assert!(((square[0] + square[2]) / 2.0 - 3.0).abs() < 1e-9);
+        assert!(((square[1] + square[3]) / 2.0 + 2.71875).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_held_preview_mark_sorts_after_the_preview_in_reach_and_out_of_reach() {
+        // A machine's body on the object layer, and a belt's ground piece (the preview moves it to the object pass).
+        let machine = ((OBJECT_PASS, RenderLayer::Object, 3 * 256, 2 * 256, 0), SpriteInstance::default());
+        let belt = ((0, RenderLayer::TransportBeltEndings, 5 * 256, 2 * 256, 0), SpriteInstance::default());
+        for piece in [machine, belt] {
+            for display in [false, true] {
+                let mut out = vec![piece];
+                tint_placed(&mut out, 0, [0.5, 1.0, 0.5, 0.6], Some(RenderLayer::AirObject), true);
+                if display {
+                    display_placed(&mut out, 0);
+                }
+                let mark_start = out.len();
+                out.push(((OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, 0, 0), SpriteInstance::default()));
+                order_preview_mark(&mut out, mark_start, display);
+                let (mark_key, mark_sprite) = out[mark_start];
+                for (key, sprite) in &out[..mark_start] {
+                    assert!(*key < mark_key, "the mark after the preview's {key:?}");
+                    assert_eq!(key.0, mark_key.0, "the same pass");
+                    assert_eq!(key.1, mark_key.1, "the same layer");
+                    assert_eq!((sprite.flags & SPRITE_DISPLAY) != 0, display);
+                }
+                assert_eq!(mark_sprite.flags, if display { SPRITE_DISPLAY } else { 0 }, "the same blending");
+            }
+        }
     }
 }

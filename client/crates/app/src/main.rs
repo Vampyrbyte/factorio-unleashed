@@ -1804,6 +1804,10 @@ impl App {
     }
 
     fn key(&mut self, code: KeyCode, pressed: bool, event_loop: &ActiveEventLoop) {
+        // The window's own keys return below, before `input` (see `is_window_key`): Alt mode's switch hears them here.
+        if is_window_key(code, pressed) {
+            self.alt_step(Input::Key(code), pressed);
+        }
         match code {
             KeyCode::F11 if pressed => return self.toggle_fullscreen(),
             KeyCode::F10 if pressed => return self.next_present_mode(),
@@ -5064,6 +5068,12 @@ fn window_can_show(game: &Game, spectate: bool, offscreen: bool) -> bool {
     !spectate && !offscreen && game.playing && game.world.dead.is_none() && game.gui_db().is_some()
 }
 
+/// Whether a press of `code` is one the window takes for itself before the keybinds (F10 and F11). `key` returns for
+/// these before `input`, so Alt mode must hear them first, as any other key.
+fn is_window_key(code: KeyCode, pressed: bool) -> bool {
+    pressed && matches!(code, KeyCode::F10 | KeyCode::F11)
+}
+
 /// The log line for a change to the hand: its item (with how many the inventory holds) or its flip,
 /// None when neither changed.
 fn hand_line(before: &Hand, after: &Hand, slots: &[Slot]) -> Option<String> {
@@ -5451,6 +5461,14 @@ mod tests {
         // A release of a press the dialog took ends there, even after the dialog closed.
         assert_eq!(dialog_route(false, left, false, true), DialogRoute::Drop, "a taken release, dialog closed");
         assert_eq!(dialog_route(true, left, false, true), DialogRoute::Drop, "a taken release, dialog open");
+    }
+
+    #[test]
+    fn f10_and_f11_presses_are_window_keys_and_their_releases_are_not() {
+        assert!(is_window_key(KeyCode::F11, true));
+        assert!(is_window_key(KeyCode::F10, true));
+        assert!(!is_window_key(KeyCode::F11, false), "a release goes on to the keybinds");
+        assert!(!is_window_key(KeyCode::KeyE, true));
     }
 
     #[test]

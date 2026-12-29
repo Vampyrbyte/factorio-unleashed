@@ -27,8 +27,8 @@ use crate::control::{FastDrag, same_entity};
 use crate::effects::{DrawnExplosion, DrawnProjectile, Effects, PROJECTILE_LAG};
 use crate::floor_brush::{self, FloorVerdict};
 use crate::graphics::{
-    BodySort, BoxKind, Fluid, GHOST_QUALITY_ALPHA, Graphics, Placed, SortKey, WallExtras, WireEnds, body_sort,
-    display_placed, position_variation, splitter_tiles, stack_offsets,
+    BodySort, BoxKind, Fluid, Graphics, Placed, SortKey, WallExtras, WireEnds, body_sort, display_placed,
+    position_variation, splitter_tiles, stack_offsets,
 };
 use crate::ground::{NearGround, blocking_ids};
 use crate::hand::{Hand, HandStack, Pipette, Slot, Slots, count};
@@ -1991,17 +1991,26 @@ impl Game {
         // Entities marked for an upgrade in reach (not also for deconstruction): their position, the target's
         // name and the target's quality (None: normal).
         let mut upgrades: Vec<(i64, i64, Option<&str>, Option<&str>)> = Vec::new();
-        // The quality marks in Alt mode: each one's selection box, prototype name, quality and tint.
+        // The quality marks in Alt mode: each one's selection box, prototype name and quality (all in full colour,
+        // ghosts too).
         let alt = self.alt_mode;
-        let mut qmarks: Vec<([f64; 4], &str, &str, [f32; 4])> = Vec::new();
-        // The held preview's quality mark: its own selection box, in the preview's tint.
+        let mut qmarks: Vec<([f64; 4], &str, &str)> = Vec::new();
+        // The held preview's quality mark: its own selection box, prototype name, quality and the preview's tint. It
+        // is drawn with the preview (see `place_preview_quality_mark`). A held mover has none.
+        let mut preview_mark = None;
+        let held_kind = match (&self.preview, building_of(self.graphics.as_ref())) {
+            (Some(p), Some(db)) => db.entities.get(&p.entity).map(|b| b.kind.as_str()),
+            _ => None,
+        };
         if alt
             && let (Some(p), Some(t)) = (&self.preview, tints)
             && let Some(quality) = p.item.quality()
+            && let Some(kind) = held_kind
+            && !is_mover_type(kind)
             && let Some(proto) = w.entity_protos.values().find(|ep| ep.name == p.entity)
         {
             let sel = highlight::selection_at(proto.selection, p.dir, p.pos);
-            qmarks.push((sel, p.entity.as_str(), quality, preview_look(p.verdict, p.ghost, &t).tint));
+            preview_mark = Some((sel, p.entity.as_str(), quality, preview_look(p.verdict, p.ghost, &t).tint));
         }
         // Health bars in reach: each one's corner (the bottom left of its selection box), width and health ratio.
         let mut bars: Vec<((f64, f64), f64, f32)> = Vec::new();
@@ -2163,8 +2172,7 @@ impl Game {
                         && !(e.unit != 0 && w.movers.contains_key(&e.unit))
                         && let Some(proto) = w.entity_protos.get(&e.ghost.unwrap_or(e.proto))
                     {
-                        let tint = if e.ghost.is_some() { [1.0, 1.0, 1.0, GHOST_QUALITY_ALPHA] } else { [1.0; 4] };
-                        qmarks.push((highlight::selection(e, proto), proto.name.as_str(), quality, tint));
+                        qmarks.push((highlight::selection(e, proto), proto.name.as_str(), quality));
                     }
                     // A damaged building (not a ghost, nor a mover, which is boxed where it is drawn) gets a bar.
                     if !w.health.is_empty()
@@ -2398,9 +2406,9 @@ impl Game {
                 let sub = u16::try_from(marks.len() + j).unwrap_or(u16::MAX);
                 g.place_upgrade_mark(x, y, target, quality, sub, &mut self.sorted);
             }
-            for (k, &(sel, name, quality, tint)) in qmarks.iter().enumerate() {
+            for (k, &(sel, name, quality)) in qmarks.iter().enumerate() {
                 let sub = u16::try_from(marks.len() + upgrades.len() + k).unwrap_or(u16::MAX);
-                g.place_quality_mark(name, quality, sel, tint, sub, &mut self.sorted);
+                g.place_quality_mark(name, quality, sel, [1.0; 4], sub, &mut self.sorted);
             }
         }
         // The health bars, over the entities and the marks (see `place_health_bar`).
@@ -2809,6 +2817,11 @@ impl Game {
                 if look.display {
                     display_placed(&mut self.sorted, preview_start);
                 }
+                // The held preview's quality mark goes over the preview's own sprites, in their pass (see
+                // `place_preview_quality_mark`).
+                if let Some((sel, name, quality, mark_tint)) = preview_mark {
+                    g.place_preview_quality_mark(name, quality, sel, mark_tint, look.display, &mut self.sorted);
+                }
                 // An underground that would pair shows the gap to its partner, the partner's tile boxed.
                 // The gap is the belt's (or pipe's) picture, turned the way the belt runs, and tinted
                 // the max distance's tint at the max distance.
@@ -3202,6 +3215,12 @@ fn preview_look(v: Verdict, ghost_build: bool, t: &PreviewTints) -> PreviewLook 
         (Verdict::TooFar, false) => PreviewLook { tint: t.too_far, animated: true, marks: false, display: true },
         _ => PreviewLook { tint: t.buildable, animated: true, marks: false, display: false },
     }
+}
+
+/// Whether a prototype of type `kind` is a mover (a car or rolling stock, by type). Movers get no quality mark, on the
+/// held preview either (the rest of the world's movers are left out by their unit, see the entity loop).
+fn is_mover_type(kind: &str) -> bool {
+    kind == "car" || ROLLING_STOCK.contains(&kind)
 }
 
 /// The tint of one floor tile's preview: what the floor can do there. Out of reach it is the too-far
@@ -4316,6 +4335,15 @@ mod tests {
         let held = pole_at(s, Some("rare"), &small);
         assert_eq!(spot_pole(&held, &pole_at(s, None, &bare)), SpotPole::Free, "no group, no replacing");
         assert_eq!(spot_pole(&held, &pole_at(s, Some("rare"), &small)), SpotPole::Taken, "alike still takes it");
+    }
+
+    #[test]
+    fn a_car_and_rolling_stock_are_movers_by_type_and_nothing_else_is() {
+        assert!(is_mover_type("car"));
+        assert!(is_mover_type("locomotive"));
+        assert!(is_mover_type("cargo-wagon"));
+        assert!(!is_mover_type("assembling-machine"));
+        assert!(!is_mover_type("transport-belt"));
     }
 
     #[test]

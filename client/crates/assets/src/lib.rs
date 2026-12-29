@@ -203,8 +203,8 @@ pub struct GraphicsDb {
     /// scale; the game draws it at `DECONSTRUCTION_MARK_SCALE`.
     pub deconstruction_mark: Option<Layer>,
     /// The icon drawn as a mark on each building of a quality that draws one (`draw_sprite_by_default`), by
-    /// quality name: the icon's first layer (see [`gui::Quality`]). The normal quality has none.
-    pub quality_marks: HashMap<String, Layer>,
+    /// quality name: all its layers (see [`gui::Quality`]). The normal quality has none.
+    pub quality_marks: HashMap<String, Vec<Layer>>,
     /// The arrow on a building marked for upgrade (`utility-sprites` `upgrade_mark`), at its own scale and shift.
     pub upgrade_mark: Option<Layer>,
     /// The health bar's pictures (`utility-sprites`), None unless all four are in the dump.
@@ -258,8 +258,8 @@ impl GraphicsDb {
             .gui
             .qualities
             .iter()
-            .filter(|(_, q)| q.draws_mark)
-            .filter_map(|(name, q)| Some((name.clone(), q.icon.first()?.clone())))
+            .filter(|(_, q)| q.draws_mark && !q.icon.is_empty())
+            .map(|(name, q)| (name.clone(), q.icon.clone()))
             .collect();
         db.upgrade_mark = cursor::utility_layer(dump, "upgrade_mark");
         db.daytime_lut = DaytimeLut::from_dump(dump);
@@ -462,8 +462,9 @@ mod tests {
         });
         let db = GraphicsDb::from_dump(&dump);
         assert_eq!(db.quality_marks.len(), 1, "only the quality that draws a mark");
-        assert_eq!(db.quality_marks["rare"].rect.file.as_ref(), "rare.png");
-        assert_eq!(db.quality_marks["rare"].rect.w, 64);
+        assert_eq!(db.quality_marks["rare"].len(), 1, "every layer of the icon is kept");
+        assert_eq!(db.quality_marks["rare"][0].rect.file.as_ref(), "rare.png");
+        assert_eq!(db.quality_marks["rare"][0].rect.w, 64);
         assert_eq!(db.upgrade_mark.as_ref().map(|m| m.scale), Some(2.0), "the arrow at its own scale");
         assert!(GraphicsDb::from_dump(&json!({})).quality_marks.is_empty());
     }
