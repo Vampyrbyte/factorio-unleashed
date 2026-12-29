@@ -51,6 +51,16 @@ pub struct AreaHand {
     pub dir: u8,
     pub mirror: bool,
     pub pasting: Option<Pasting>,
+    /// A copy whose parts are still arriving.
+    gathering: Option<Gather>,
+}
+
+/// A copy arriving in parts: the parts so far, the number of the next part expected and how many parts there are.
+#[derive(Debug, Clone)]
+struct Gather {
+    clip: Clip,
+    next: u32,
+    of: u32,
 }
 
 /// The corners of the rectangle between two points, the smaller first: `[x1, y1, x2, y2]`.
@@ -166,18 +176,47 @@ impl AreaHand {
         true
     }
 
-    /// Keeps the bridge's answer to a copy as the copy, with its turn and flip reset. An answer with nothing in it
-    /// changes nothing. The copy is held only while a copy or cut tool is.
-    pub fn answer(&mut self, clip: Clip) {
+    /// Keeps the bridge's answer to a copy as the copy, with its turn and flip reset. A copy in parts counts only
+    /// when all its parts have come. An answer with nothing in it changes nothing. The copy is held only while a copy
+    /// or cut tool is and no drag is going on, so a drag still sends its command.
+    pub fn answer(&mut self, part: Clip) {
+        let Some(clip) = self.gather(part) else { return };
         if clip.entities.is_empty() && clip.tiles.is_empty() {
             return;
         }
         self.clip = Some(clip);
         self.dir = 0;
         self.mirror = false;
-        if matches!(self.held, Some(Held::Tool(Tool::Copy | Tool::Cut))) {
+        if self.drag.is_none() && matches!(self.held, Some(Held::Tool(Tool::Copy | Tool::Cut))) {
             self.held = Some(Held::Clip);
         }
+    }
+
+    /// Adds one part of a copy. Part 1 begins anew, and a part out of order drops what was gathered. Returns the whole
+    /// copy when this part completes it.
+    fn gather(&mut self, part: Clip) -> Option<Clip> {
+        let no = part.part.max(1);
+        if no == 1 {
+            let of = part.parts.max(1);
+            self.gathering = None;
+            if of == 1 {
+                return Some(part);
+            }
+            self.gathering = Some(Gather { clip: part, next: 2, of });
+            return None;
+        }
+        let mut g = self.gathering.take()?;
+        if g.next != no {
+            return None;
+        }
+        g.clip.entities.extend(part.entities);
+        g.clip.tiles.extend(part.tiles);
+        if no == g.of {
+            return Some(g.clip);
+        }
+        g.next += 1;
+        self.gathering = Some(g);
+        None
     }
 
     /// A press with a build key at `at`. With a tool in the hand it begins a drag: a plain press, or Shift with the
@@ -270,7 +309,13 @@ mod tests {
 
     /// A copy of the given entities, with no tiles, `size` tiles across.
     fn clip(entities: Vec<ClipEntity>, size: [u32; 2]) -> Clip {
-        Clip { entities, tiles: Vec::new(), size }
+        Clip { entities, tiles: Vec::new(), size, part: 1, parts: 1 }
+    }
+
+    /// Part `part` of `of` of a copy of one entity `proto` (the footprint in the first part only).
+    fn part_of(part: u32, of: u32, proto: u32) -> Clip {
+        let size = if part == 1 { [1, 1] } else { [0, 0] };
+        Clip { entities: vec![ent(proto, 0, 0, 0)], tiles: Vec::new(), size, part, parts: of }
     }
 
     /// An entity of prototype `proto` at `x`, `y` (1/256) facing `dir`.
@@ -589,5 +634,126 @@ mod tests {
         assert_eq!((hand.dir, hand.mirror), (0, false), "the turns and flips cancel out");
         let c = hand.clip.as_ref().unwrap();
         assert_eq!(turned(c, hand.dir, hand.mirror, |_| false), start.entities);
+    }
+
+    #[test]
+    fn shift_and_ctrl_shift_with_the_copy_or_cut_tool_begin_no_drag() {
+        for tool in [Tool::Copy, Tool::Cut] {
+            let mut hand = AreaHand::default();
+            hand.take(tool);
+            assert_eq!(hand.press([0.0, 0.0], BuildMode::Ghost), None);
+            assert_eq!(hand.press([0.0, 0.0], BuildMode::SuperForced), None);
+            assert_eq!(hand.drag, None, "{tool:?} begins no drag with Shift or Ctrl + Shift");
+            assert_eq!(hand.release([1.0, 1.0]), None);
+        }
+    }
+
+    #[test]
+    fn the_footprint_is_swapped_at_a_quarter_turn_west_as_well_as_east() {
+        let mut hand = AreaHand::default();
+        hand.answer(clip(vec![ent(1, 0, 0, 0)], [2, 1]));
+        hand.take_clip();
+        hand.rotate(true);
+        assert_eq!(hand.dir, 12);
+        // Turned west the copy is 1 by 2, so across it centres on a tile and down on a corner.
+        assert_eq!(
+            hand.press([0.2, 0.2], BuildMode::Normal),
+            Some(Command::Paste { at: [0.5, 0.0], dir: 12, mirror: false, mode: 0 })
+        );
+    }
+
+    #[test]
+    fn put_away_drops_a_drag() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Deconstruct);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        hand.put_away();
+        assert_eq!(hand.drag, None);
+        assert_eq!(hand.release([1.0, 1.0]), None);
+    }
+
+    /// A held paste, begun with the copy in the hand.
+    fn pasting_hand() -> AreaHand {
+        let mut hand = AreaHand::default();
+        hand.answer(clip(vec![ent(1, 0, 0, 0)], [1, 1]));
+        hand.take_clip();
+        hand.press([0.5, 0.5], BuildMode::Normal);
+        assert!(hand.pasting.is_some());
+        hand
+    }
+
+    #[test]
+    fn taking_a_tool_ends_a_held_paste() {
+        let mut hand = pasting_hand();
+        hand.take(Tool::Copy);
+        assert_eq!(hand.pasting, None);
+        assert_eq!(hand.moved([1.5, 0.5]), None);
+    }
+
+    #[test]
+    fn taking_the_copy_ends_a_held_paste() {
+        let mut hand = pasting_hand();
+        hand.put_away();
+        assert!(hand.take_clip());
+        assert_eq!(hand.pasting, None);
+        assert_eq!(hand.moved([1.5, 0.5]), None);
+    }
+
+    #[test]
+    fn putting_away_ends_a_held_paste() {
+        let mut hand = pasting_hand();
+        hand.put_away();
+        assert_eq!(hand.pasting, None);
+        assert_eq!(hand.moved([1.5, 0.5]), None);
+    }
+
+    #[test]
+    fn a_drag_sends_its_command_when_the_copy_arrives_during_it() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Cut);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        assert_eq!(hand.release([1.0, 1.0]), Some(Command::Copy { area: [0.0, 0.0, 1.0, 1.0], cut: true }));
+        hand.press([2.0, 2.0], BuildMode::Normal);
+        hand.answer(clip(vec![ent(1, 0, 0, 0)], [1, 1]));
+        assert_eq!(hand.held, Some(Held::Tool(Tool::Cut)), "the copy is kept, but not held during the drag");
+        assert!(hand.clip.is_some());
+        assert_eq!(hand.release([3.0, 3.0]), Some(Command::Copy { area: [2.0, 2.0, 3.0, 3.0], cut: true }));
+    }
+
+    #[test]
+    fn a_copy_in_parts_counts_only_when_all_its_parts_have_come() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Copy);
+        hand.answer(part_of(1, 3, 1));
+        hand.answer(part_of(2, 3, 2));
+        assert_eq!(hand.clip, None, "not complete yet");
+        hand.answer(part_of(3, 3, 3));
+        let clip = hand.clip.clone().expect("the whole copy");
+        assert_eq!(clip.entities.iter().map(|e| e.proto).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(hand.held, Some(Held::Clip));
+    }
+
+    #[test]
+    fn a_part_out_of_order_drops_what_was_gathered() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Copy);
+        hand.answer(part_of(1, 3, 1));
+        hand.answer(part_of(3, 3, 3));
+        hand.answer(part_of(2, 3, 2));
+        assert_eq!(hand.clip, None, "the first part was dropped, so nothing completes");
+        hand.answer(part_of(1, 2, 4));
+        hand.answer(part_of(2, 2, 5));
+        let clip = hand.clip.clone().expect("a new copy begun at part 1 counts");
+        assert_eq!(clip.entities.iter().map(|e| e.proto).collect::<Vec<_>>(), vec![4, 5]);
+    }
+
+    #[test]
+    fn an_empty_copy_in_parts_changes_nothing() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Copy);
+        hand.answer(Clip { part: 1, parts: 2, ..Clip::default() });
+        hand.answer(Clip { part: 2, parts: 2, ..Clip::default() });
+        assert_eq!(hand.clip, None);
+        assert_eq!(hand.held, Some(Held::Tool(Tool::Copy)));
     }
 }

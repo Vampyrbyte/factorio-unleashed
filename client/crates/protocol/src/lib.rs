@@ -1443,7 +1443,7 @@ mod tests {
     }
 
     #[test]
-    fn an_area_without_width_or_height_gets_a_sixteenth_more() {
+    fn an_area_without_width_or_height_gets_one_256th_more() {
         // A click without a move: both corners are the same spot.
         let click = Command::Decon { area: [1.0, 1.0, 1.0, 1.0], cancel: true };
         assert_eq!(

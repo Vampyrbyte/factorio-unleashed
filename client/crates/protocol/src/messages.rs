@@ -1125,6 +1125,10 @@ pub struct Clip {
     pub entities: Vec<ClipEntity>,
     pub tiles: Vec<ClipTile>,
     pub size: [u32; 2],
+    /// Which part of the copy this message is, from 1 (`p`), and how many parts there are (`n`). A big copy comes in
+    /// several messages; the `size` is in the first.
+    pub part: u32,
+    pub parts: u32,
 }
 
 /// One copied entity: its prototype id, its place in 1/256 tile from the copy's middle, its direction (16-way), and
@@ -1365,14 +1369,16 @@ fn shot(v: &Value) -> Result<Shot> {
     Ok(Shot { unit: int("u")? as u64, gun: name("g"), ammo: name("a"), x: int("x")? as i32, y: int("y")? as i32 })
 }
 
-/// A `clip`: `l` the copied entities, `s` the footprint `[w, h]` and `tl` the copied tiles. Missing fields are empty,
-/// false or 0, and an entry that can't be read is left out.
+/// A `clip`: `l` the copied entities, `s` the footprint `[w, h]` and `tl` the copied tiles, and the part `p` of `n`
+/// parts (1 and 1 when absent). Missing fields are empty, false or 0, and an entry that can't be read is left out.
 fn clip(v: &Value) -> Clip {
     let size = ints::<2>(array(v, "s")).map_or([0, 0], |[w, h]| [w.max(0) as u32, h.max(0) as u32]);
     Clip {
         entities: array(v, "l").iter().filter_map(clip_entity).collect(),
         tiles: array(v, "tl").iter().filter_map(clip_tile).collect(),
         size,
+        part: count(v, "p"),
+        parts: count(v, "n"),
     }
 }
 
@@ -3543,7 +3549,16 @@ mod tests {
     #[test]
     fn an_empty_clip_has_no_size_and_no_entries() {
         let ServerMsg::Clip(clip) = parse_line(r#"{"t":"clip","l":[]}"#).unwrap().msg else { panic!("not clip") };
-        assert_eq!(clip, Clip::default());
+        assert!(clip.entities.is_empty() && clip.tiles.is_empty());
         assert_eq!(clip.size, [0, 0]);
+        assert_eq!((clip.part, clip.parts), (1, 1), "one part when there is no count");
+    }
+
+    #[test]
+    fn clip_says_which_part_of_how_many_it_is() {
+        let line = r#"{"t":"clip","p":2,"n":3,"l":[[7,0,0,0]]}"#;
+        let ServerMsg::Clip(clip) = parse_line(line).unwrap().msg else { panic!("not clip") };
+        assert_eq!((clip.part, clip.parts), (2, 3));
+        assert_eq!(clip.entities.len(), 1);
     }
 }
