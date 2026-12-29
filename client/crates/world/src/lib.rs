@@ -309,6 +309,9 @@ pub struct World {
     /// The electric poles' reaches in the qualities above normal, by prototype id and quality name (`pq`). Empty
     /// until the bridge sends them; a pole in normal quality is not in it (its build data's reaches are).
     pub pole_quality: HashMap<(u32, String), PoleReach>,
+    /// The ids of the poles in `pole_quality`, by prototype name, so a pole's reaches are found without a search of
+    /// `entity_protos`. Made from the prototypes at the `pq` (which comes after them in the handshake).
+    pub pole_ids: HashMap<String, u32>,
     /// Entity states by unit number (`st`: 1 working, 0 not, other values for some types).
     pub states: HashMap<u64, i64>,
     /// Lit lamps showing a colour (0-1 RGB, as sent), by unit number.
@@ -423,6 +426,7 @@ impl Default for World {
             day: DayCycle::default(),
             qualities: Vec::new(),
             pole_quality: HashMap::new(),
+            pole_ids: HashMap::new(),
             states: HashMap::new(),
             lamp_colours: HashMap::new(),
             always_on: HashSet::new(),
@@ -473,6 +477,8 @@ impl World {
                 // A new session: everything about the world comes again.
                 self.surface = Some(w.surface.clone());
                 self.entity_protos.clear();
+                self.pole_quality.clear();
+                self.pole_ids.clear();
                 self.tile_protos.clear();
                 self.floor_items.clear();
                 self.repair_tools.clear();
@@ -634,7 +640,13 @@ impl World {
             ServerMsg::Sky(sky) => self.sky = Some(*sky),
             ServerMsg::Planet(day) => self.day = day.clone(),
             ServerMsg::Qualities(list) => self.qualities = list.clone(),
-            ServerMsg::PoleQualities(list) => self.pole_quality = pole_reaches(list),
+            ServerMsg::PoleQualities(list) => {
+                self.pole_quality = pole_reaches(list);
+                self.pole_ids = list
+                    .iter()
+                    .filter_map(|p| Some((self.entity_protos.get(&p.proto)?.name.clone(), p.proto)))
+                    .collect();
+            }
             ServerMsg::States(st) => self.states(st),
             ServerMsg::Speeds(l) => self.speeds.extend(l.iter().copied()),
             ServerMsg::ItemProtos(p) => insert_names(&mut self.item_protos, p),
@@ -2079,6 +2091,23 @@ mod tests {
         assert_eq!(w.pole_quality.len(), 1, "a later list replaces the earlier one");
         apply_line(&mut w, r#"{"t":"pq","l":[]}"#);
         assert!(w.pole_quality.is_empty(), "an empty list says there are none");
+    }
+
+    #[test]
+    fn pq_names_its_poles_by_their_prototypes_and_welcome_clears_them() {
+        let mut w = World::default();
+        let medium = EntityProto {
+            name: "medium-electric-pole".into(),
+            kind: "electric-pole".into(),
+            selection: [-0.5, -0.5, 0.5, 0.5],
+            map_colour: [0, 0, 0],
+        };
+        w.entity_protos.insert(12, medium);
+        apply_line(&mut w, r#"{"t":"pq","l":[[12,"rare",13,5.5],[99,"rare",11,4.5]]}"#);
+        assert_eq!(w.pole_ids.get("medium-electric-pole"), Some(&12), "the id by the name");
+        assert_eq!(w.pole_ids.len(), 1, "an id without a prototype has no name");
+        w.apply(None, &welcome_message());
+        assert!(w.pole_quality.is_empty() && w.pole_ids.is_empty(), "a welcome clears the pole reaches");
     }
 
     #[test]

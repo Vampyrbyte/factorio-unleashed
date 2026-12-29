@@ -138,6 +138,26 @@ fn shares(a: &HashSet<String>, b: &HashSet<String>) -> bool {
     a.iter().any(|l| b.contains(l))
 }
 
+/// A building on a spot, as the placement rules see it: its name and quality (None: normal), its prototype and its
+/// box there (tiles).
+pub(crate) struct OnSpot<'a> {
+    pub name: &'a str,
+    pub quality: Option<&'a str>,
+    pub proto: &'a BuildProto,
+    pub rect: Rect,
+}
+
+/// Whether two buildings are alike: the same name and quality. An alike one is the same thing, not another tier.
+pub(crate) fn alike(held: &OnSpot, other: &OnSpot) -> bool {
+    held.name == other.name && held.quality == other.quality
+}
+
+/// Whether the held building replaces the one on its spot: not `alike`, and `replaces` (the same fast-replace group,
+/// and the other's box inside the held one's). The rule `obstacles` applies, for the areas and wires of a held pole.
+pub(crate) fn replaced_by(held: &OnSpot, other: &OnSpot) -> bool {
+    !alike(held, other) && replaces(held.proto, &held.rect, other.proto, &other.rect)
+}
+
 /// Whether `proto` (its box `ours`) fast-replaces `other` (its box `theirs`): the same fast-replace group,
 /// and `theirs` lies inside `ours` (1/256 tile slack), as a splitter covers the belts it replaces. Only for a
 /// building that isn't `alike` the held one (the same name and quality); see `obstacles`.

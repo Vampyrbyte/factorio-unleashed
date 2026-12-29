@@ -1768,9 +1768,14 @@ impl Game {
             // The bool is true only for the preview's own pole (its area is the held one).
             let mut areas: Vec<(&str, [f64; 2], f64, bool)> = Vec::new();
             if let Some(db) = db {
-                // The hand's pole: its name, quality and spot (1/256 tiles). A real pole on that spot is replaced
-                // by it, or takes the spot (see `spot_pole`).
-                let held = hand.map(|p| (p.entity.as_str(), p.item.quality(), fixed_spot(p.pos)));
+                // The hand's pole: its building (name, quality, box) and its spot (1/256 tiles). A real pole on that
+                // spot is replaced by it, or takes the spot (see `spot_pole`).
+                let held = hand.and_then(|p| {
+                    let proto = db.building.entities.get(&p.entity)?;
+                    let rect = placement::placed_box(proto.collision_box, p.dir, p.pos);
+                    let building = placement::OnSpot { name: &p.entity, quality: p.item.quality(), proto, rect };
+                    Some((building, fixed_spot(p.pos)))
+                });
                 let mut taken = false;
                 for cy in lo.y as i32 - 1..=hi.y as i32 + 1 {
                     for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
@@ -1781,16 +1786,28 @@ impl Game {
                             }
                             let Some(proto) = w.entity_protos.get(&e.proto) else { continue };
                             let pos = [e.x as f64 / 256.0, e.y as f64 / 256.0];
-                            let on_spot = held.filter(|h| db.poles.contains_key(&proto.name) && fixed_spot(pos) == h.2);
-                            match on_spot.map(|h| spot_pole(&proto.name, e.quality.as_deref(), (h.0, h.1))) {
+                            let on_spot = held
+                                .as_ref()
+                                .filter(|(_, spot)| db.poles.contains_key(&proto.name) && fixed_spot(pos) == *spot);
+                            let verdict = on_spot.and_then(|(building, _)| {
+                                let theirs = db.building.entities.get(&proto.name)?;
+                                let there = placement::OnSpot {
+                                    name: &proto.name,
+                                    quality: e.quality.as_deref(),
+                                    proto: theirs,
+                                    rect: placement::placed_box(theirs.collision_box, e.dir, pos),
+                                };
+                                Some(spot_pole(building, &there))
+                            });
+                            match verdict {
                                 // Replaced by the hand's pole: left out, with its areas and wires.
                                 Some(SpotPole::Replaced) => continue,
                                 Some(SpotPole::Taken) => taken = true,
                                 Some(SpotPole::Free) | None => {}
                             }
-                            if let Some(supply) =
-                                highlight::pole_supply(w, &db.power, &proto.name, e.quality.as_deref())
-                                && hand.is_some()
+                            if hand.is_some()
+                                && let Some(supply) =
+                                    highlight::pole_supply(w, &db.power, &proto.name, e.quality.as_deref())
                             {
                                 areas.push((proto.name.as_str(), pos, supply, false));
                             }
@@ -2907,19 +2924,22 @@ fn probe_units<'a>(
 enum SpotPole {
     /// Nothing: the hand's pole is drawn there as usual.
     Free,
-    /// A pole of the held quality: the hand's pole is not drawn there, the real one keeps its areas and wires.
+    /// A pole alike the hand's (the same name and quality): the hand's pole is not drawn there, the real one keeps its
+    /// areas and wires.
     Taken,
-    /// A pole of the held name in another quality: the hand's pole replaces it, so it is left out.
+    /// A pole the hand's pole replaces (another name or quality, in its group and inside its box): the hand's pole
+    /// stands there instead, so the real one is left out.
     Replaced,
 }
 
-/// What the pole `name` in `quality` (None: normal) on the hand's spot does, against the held pole `held` (its name
-/// and quality). Only a pole of the held quality takes the spot; another quality of the held name is replaced.
-fn spot_pole(name: &str, quality: Option<&str>, held: (&str, Option<&str>)) -> SpotPole {
-    if name == held.0 && quality != held.1 {
-        SpotPole::Replaced
-    } else if quality == held.1 {
+/// What the pole `other` on the hand's spot does, against the held pole `held`, by the placement rules: `Taken` when
+/// it is alike, `Replaced` when the held one replaces it (`placement::replaced_by`), else `Free`. The same rules as the
+/// build's check, so a pole the build would replace is left out whatever its name.
+fn spot_pole(held: &placement::OnSpot, other: &placement::OnSpot) -> SpotPole {
+    if placement::alike(held, other) {
         SpotPole::Taken
+    } else if placement::replaced_by(held, other) {
+        SpotPole::Replaced
     } else {
         SpotPole::Free
     }
@@ -4195,20 +4215,66 @@ mod tests {
         assert_eq!(probe_units(None, &ItemId::normal("small-electric-pole"), [256, 512]), None);
     }
 
+    /// A pole's build data for the spot rules: a square box of half-width `h`, in the group every pole shares.
+    fn pole_proto(h: f64) -> BuildProto {
+        BuildProto {
+            kind: "electric-pole".into(),
+            size: [1, 1],
+            grid: 1,
+            rotation: 0,
+            fast_replace: Some("electric-pole".into()),
+            collision_box: [[-h, -h], [h, h]],
+            layers: HashSet::new(),
+            tiles_only: false,
+            not_self: false,
+            tile_rules: vec![],
+            mirrors: false,
+            chiral_half: false,
+            related_underground: None,
+            max_distance: 0,
+        }
+    }
+
+    /// A pole named `name` in `quality` at the spot (the origin), for `spot_pole`.
+    fn pole_at<'a>(name: &'a str, quality: Option<&'a str>, proto: &'a BuildProto) -> placement::OnSpot<'a> {
+        placement::OnSpot { name, quality, proto, rect: placement::placed_box(proto.collision_box, 0, [0.0, 0.0]) }
+    }
+
     #[test]
-    fn a_pole_of_the_held_quality_on_the_spot_takes_it_and_another_quality_of_its_name_is_replaced() {
-        let held = ("small-electric-pole", Some("rare"));
-        assert_eq!(spot_pole("small-electric-pole", Some("rare"), held), SpotPole::Taken, "the same pole");
-        assert_eq!(spot_pole("small-electric-pole", None, held), SpotPole::Replaced, "a normal one of its name");
-        assert_eq!(
-            spot_pole("medium-electric-pole", Some("rare"), held),
-            SpotPole::Taken,
-            "the held quality, any name"
-        );
-        assert_eq!(spot_pole("medium-electric-pole", None, held), SpotPole::Free, "another name, another quality");
-        let normal = ("small-electric-pole", None);
-        assert_eq!(spot_pole("small-electric-pole", None, normal), SpotPole::Taken, "a normal one takes it");
-        assert_eq!(spot_pole("small-electric-pole", Some("rare"), normal), SpotPole::Replaced);
+    fn a_pole_alike_on_the_spot_takes_it_and_one_the_held_pole_replaces_is_left_out() {
+        let small = pole_proto(0.15);
+        let s = "small-electric-pole";
+        let held = pole_at(s, Some("rare"), &small);
+        assert_eq!(spot_pole(&held, &pole_at(s, Some("rare"), &small)), SpotPole::Taken, "the same pole");
+        assert_eq!(spot_pole(&held, &pole_at(s, None, &small)), SpotPole::Replaced, "a normal one of its name");
+        let normal = pole_at(s, None, &small);
+        assert_eq!(spot_pole(&normal, &pole_at(s, None, &small)), SpotPole::Taken, "a normal one takes it");
+        assert_eq!(spot_pole(&normal, &pole_at(s, Some("rare"), &small)), SpotPole::Replaced);
+    }
+
+    #[test]
+    fn a_medium_pole_replaces_a_small_one_in_any_quality_and_a_small_one_does_not_replace_a_medium() {
+        let (small, medium) = (pole_proto(0.15), pole_proto(0.35));
+        let (s, m) = ("small-electric-pole", "medium-electric-pole");
+        let rare_medium = pole_at(m, Some("rare"), &medium);
+        assert_eq!(spot_pole(&rare_medium, &pole_at(s, None, &small)), SpotPole::Replaced, "rare over normal");
+        assert_eq!(spot_pole(&rare_medium, &pole_at(s, Some("rare"), &small)), SpotPole::Replaced, "rare over rare");
+        let normal_medium = pole_at(m, None, &medium);
+        assert_eq!(spot_pole(&normal_medium, &pole_at(s, None, &small)), SpotPole::Replaced, "normal over normal");
+        let rare_small = pole_at(s, Some("rare"), &small);
+        assert_eq!(spot_pole(&rare_small, &pole_at(m, Some("rare"), &medium)), SpotPole::Free, "a bigger box stays");
+        assert_eq!(spot_pole(&rare_small, &pole_at(m, None, &medium)), SpotPole::Free, "another name, another quality");
+        assert_eq!(spot_pole(&rare_medium, &pole_at(m, Some("rare"), &medium)), SpotPole::Taken, "the same pole");
+    }
+
+    #[test]
+    fn a_pole_with_no_fast_replace_group_replaces_nothing_but_an_alike_one() {
+        let (mut small, bare) = (pole_proto(0.15), pole_proto(0.15));
+        small.fast_replace = None;
+        let s = "small-electric-pole";
+        let held = pole_at(s, Some("rare"), &small);
+        assert_eq!(spot_pole(&held, &pole_at(s, None, &bare)), SpotPole::Free, "no group, no replacing");
+        assert_eq!(spot_pole(&held, &pole_at(s, Some("rare"), &small)), SpotPole::Taken, "alike still takes it");
     }
 
     #[test]

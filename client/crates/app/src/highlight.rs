@@ -37,25 +37,26 @@ impl Facts for GraphicsDb {
 }
 
 /// The reach of the copper wires of pole `name` in `quality` (None: normal), in tiles: the bridge's reach for that
-/// quality when it sent one (`pq`), else the build data's. None for anything that isn't a pole.
+/// quality when it sent one (`pq`), else the build data's. None for anything that isn't a pole in the build data.
 pub fn pole_wire_reach(world: &World, power: &PowerDb, name: &str, quality: Option<&str>) -> Option<f64> {
-    quality_reach(world, name, quality).map(|r| r.wire).or_else(|| power.wire_reach.get(name).copied())
+    let base = power.wire_reach.get(name).copied()?;
+    Some(quality_reach(world, name, quality).map_or(base, |r| r.wire))
 }
 
 /// The supply distance of pole `name` in `quality` (None: normal), in tiles from its centre: the bridge's distance
-/// for that quality when it sent one (`pq`), else the build data's. None for anything that isn't a pole.
+/// for that quality when it sent one (`pq`), else the build data's. None for anything that isn't a pole in the build
+/// data.
 pub fn pole_supply(world: &World, power: &PowerDb, name: &str, quality: Option<&str>) -> Option<f64> {
-    quality_reach(world, name, quality).map(|r| r.supply).or_else(|| power.supply.get(name).copied())
+    let base = power.supply.get(name).copied()?;
+    Some(quality_reach(world, name, quality).map_or(base, |r| r.supply))
 }
 
-/// The bridge's reaches of pole `name` in `quality`, when it sent them. Normal is never in the list.
+/// The bridge's reaches of pole `name` in `quality`, when it sent them. Normal is never in the list. The pole's id is
+/// read from `pole_ids`, so nothing is searched.
 fn quality_reach<'a>(world: &'a World, name: &str, quality: Option<&str>) -> Option<&'a PoleReach> {
     let quality = quality.filter(|q| !is_normal_quality(q))?;
-    if world.pole_quality.is_empty() {
-        return None;
-    }
-    let id = world.entity_protos.iter().find(|(_, p)| p.name == name).map(|(id, _)| *id)?;
-    world.pole_quality.get(&(id, quality.to_string()))
+    let id = world.pole_ids.get(name)?;
+    world.pole_quality.get(&(*id, quality.to_string()))
 }
 
 /// One thing to draw round the hovered entity.
@@ -486,6 +487,7 @@ mod tests {
         };
         w.entity_protos.insert(31, medium);
         w.pole_quality.insert((31, "rare".into()), PoleReach { wire: 13.0, supply: 5.5 });
+        w.pole_ids.insert("medium-electric-pole".into(), 31);
         w
     }
 
@@ -514,5 +516,23 @@ mod tests {
         let (w, p) = (rare_world(), power());
         assert_eq!(pole_wire_reach(&w, &p, "wooden-chest", Some("rare")), None);
         assert_eq!(pole_supply(&w, &p, "wooden-chest", None), None);
+    }
+
+    #[test]
+    fn a_name_the_build_data_has_no_pole_for_has_no_reach_even_with_pq() {
+        let (mut w, p) = (rare_world(), power());
+        w.pole_quality.insert((32, "rare".into()), PoleReach { wire: 13.0, supply: 5.5 });
+        w.pole_ids.insert("ghost-pole".into(), 32);
+        assert_eq!(pole_wire_reach(&w, &p, "ghost-pole", Some("rare")), None, "not in the build data");
+        assert_eq!(pole_supply(&w, &p, "ghost-pole", Some("rare")), None);
+    }
+
+    #[test]
+    fn a_pole_reach_is_found_by_the_name_in_pole_ids() {
+        let (mut w, p) = (rare_world(), power());
+        w.pole_ids.clear();
+        assert_eq!(pole_wire_reach(&w, &p, "medium-electric-pole", Some("rare")), Some(9.0), "no id, no pq reach");
+        w.pole_ids.insert("medium-electric-pole".into(), 31);
+        assert_eq!(pole_supply(&w, &p, "medium-electric-pole", Some("rare")), Some(5.5));
     }
 }
