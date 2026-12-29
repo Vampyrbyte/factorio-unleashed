@@ -1,6 +1,7 @@
 //! Game assets: the user's Factorio install, the prototype data dump, and graphics compiled from
 //! it. Wube's files are read from the install at runtime and never copied into this project.
 
+pub mod alt_icons;
 pub mod building;
 pub mod collision;
 pub mod cursor;
@@ -8,6 +9,7 @@ pub mod death;
 pub mod effects;
 pub mod fluid;
 pub mod graphics;
+pub mod gui;
 pub mod install;
 pub mod items;
 pub mod lighting;
@@ -21,12 +23,14 @@ pub mod shaders;
 pub mod smoke;
 pub mod tiles;
 pub mod wires;
+pub mod words;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
 
+pub use alt_icons::{AltIcons, AltIconsDb};
 pub use collision::CollisionDb;
 pub use death::{DeathWords, death_fonts, death_words};
 pub use effects::{AmmoLook, EffectSpawn, ExplosionLook, GunLook, ProjectileLook, ShellSpawn, TrailSmoke};
@@ -34,7 +38,7 @@ pub use graphics::{
     BeltShape, BeltUnder, EntityGraphics, InserterArm, Layer, LayerAnim, LayerKind, RenderLayer, Selector, SpriteRect,
     StructureAnim, resource_stage,
 };
-pub use install::{Install, cache_dir, ensure_dump, load_dump};
+pub use install::{Install, cache_dir, ensure_dump, ensure_words, load_dump};
 pub use items::{ItemGraphics, ModuleLook};
 pub use lighting::{DaytimeLut, LampGraphics, LightDef};
 pub use loader::{Loaded, Pixels, SpriteLoader};
@@ -49,6 +53,7 @@ pub use tiles::{
     Transition, pick_weighted,
 };
 pub use wires::{PoleWires, WirePictures, WireStyle};
+pub use words::Words;
 
 /// The deconstruction mark's scale when the dump gives none: its 64 px picture is 0.8 tiles wide in the game
 /// (measured at zooms 1, 2 and 4).
@@ -131,6 +136,8 @@ pub const CAPSULE_RANGE_COLOUR: [f32; 4] = [0.05, 0.1, 0.05, 0.15];
 /// Every entity and tile prototype's graphics, by prototype name.
 #[derive(Default)]
 pub struct GraphicsDb {
+    /// The words in the player's language: prototype names and descriptions, and the interface's strings.
+    pub words: Words,
     pub entities: HashMap<String, EntityGraphics>,
     pub tiles: HashMap<String, TileGraphics>,
     /// Items (every prototype with a `stack_size`), by name: how they look on belts and in hands.
@@ -192,11 +199,22 @@ pub struct GraphicsDb {
     pub indication_arrow: Option<Layer>,
     /// An inserter's indication line (`utility-sprites`).
     pub indication_line: Option<Layer>,
+    /// The dark blot behind Alt-mode's icons (`utility-sprites` `entity_info_dark_background`).
+    pub entity_info_dark_background: Option<Layer>,
+    /// The red sign over a blacklist's filters (`utility-sprites` `filter_blacklist`).
+    pub filter_blacklist: Option<Layer>,
+    /// Alt mode's icon settings of each entity prototype (`icon_draw_specification` and the like), see [`alt_icons`].
+    pub alt_icons: AltIconsDb,
     /// The red striped square marking a tile that blocks a build (`utility-sprites.buildability_collision`).
     pub buildability_collision: Option<Layer>,
     /// The red cross on a building marked for deconstruction (`utility-sprites`). The dump gives it no
     /// scale; the game draws it at `DECONSTRUCTION_MARK_SCALE`.
     pub deconstruction_mark: Option<Layer>,
+    /// The icon drawn as a mark on each building of a quality that draws one (`draw_sprite_by_default`), by
+    /// quality name: all its layers (see [`gui::Quality`]). The normal quality has none.
+    pub quality_marks: HashMap<String, Vec<Layer>>,
+    /// The arrow on a building marked for upgrade (`utility-sprites` `upgrade_mark`), at its own scale and shift.
+    pub upgrade_mark: Option<Layer>,
     /// The health bar's pictures (`utility-sprites`), None unless all four are in the dump.
     pub health_pips: Option<HealthPips>,
     /// The health bar's colour thresholds: green from the second, yellow from the first (see
@@ -224,6 +242,8 @@ pub struct GraphicsDb {
     pub underground_sprite: HashMap<String, Layer>,
     /// Entities by name: the picture on each spot they could be placed (`placeable_position_visualization`).
     pub placeable_spot: HashMap<String, Layer>,
+    /// The interface's styles, fonts and item icons (see [`gui`]).
+    pub gui: gui::GuiDb,
 }
 
 /// Prototypes the game places in the world have a selection or collision box.
@@ -241,6 +261,15 @@ impl GraphicsDb {
         let mut db = Self::default();
         let Some(types) = dump.as_object() else { return db };
         db.wire_pictures = WirePictures::from_dump(dump);
+        db.gui = gui::GuiDb::from_dump(dump);
+        db.quality_marks = db
+            .gui
+            .qualities
+            .iter()
+            .filter(|(_, q)| q.draws_mark && !q.icon.is_empty())
+            .map(|(name, q)| (name.clone(), q.icon.clone()))
+            .collect();
+        db.upgrade_mark = cursor::utility_layer(dump, "upgrade_mark");
         db.daytime_lut = DaytimeLut::from_dump(dump);
         db.collision = CollisionDb::from_dump(dump);
         db.building = building::BuildDb::from_dump(dump);
@@ -252,6 +281,9 @@ impl GraphicsDb {
         db.cursor_not_allowed = cursor::CursorBox::from_dump_kind(dump, "not_allowed");
         db.indication_arrow = cursor::utility_layer(dump, "indication_arrow");
         db.indication_line = cursor::utility_layer(dump, "indication_line");
+        db.entity_info_dark_background = cursor::utility_layer(dump, "entity_info_dark_background");
+        db.filter_blacklist = cursor::utility_layer(dump, "filter_blacklist");
+        db.alt_icons = AltIconsDb::from_dump(dump);
         db.buildability_collision = cursor::utility_layer(dump, "buildability_collision");
         db.deconstruction_mark = cursor::utility_layer(dump, "deconstruction_mark").map(|mut mark| {
             let scaled = dump
@@ -427,6 +459,42 @@ mod tests {
         assert_eq!(mark.size_tiles(), [1.0, 1.0]);
         assert_eq!(mark.shift, [0.0, 0.0]);
         assert!(GraphicsDb::from_dump(&json!({})).buildability_collision.is_none());
+    }
+
+    #[test]
+    fn from_dump_reads_the_alt_mode_sprites_and_the_icon_settings_of_the_entities() {
+        let sprite = json!({"filename": "a.png", "width": 32, "height": 32, "scale": 0.5});
+        let dump = json!({
+            "utility-sprites": {"default": {
+                "entity_info_dark_background": sprite,
+                "filter_blacklist": sprite,
+            }},
+            "assembling-machine": {"crafter": {"icon_draw_specification": {"shift": [0, 0.5]}}},
+        });
+        let db = GraphicsDb::from_dump(&dump);
+        assert!(db.entity_info_dark_background.is_some() && db.filter_blacklist.is_some());
+        assert_eq!(db.alt_icons.get("crafter").shift, [0.0, 0.5]);
+        let bare = GraphicsDb::from_dump(&json!({}));
+        assert!(bare.entity_info_dark_background.is_none() && bare.filter_blacklist.is_none());
+    }
+
+    #[test]
+    fn from_dump_reads_the_icons_of_the_qualities_that_draw_a_mark_and_the_upgrade_arrow() {
+        let dump = json!({
+            "quality": {
+                "normal": {"color": [1.0, 1.0, 1.0], "draw_sprite_by_default": false, "icon": "n.png", "icon_size": 64},
+                "rare": {"color": [1.0, 0.0, 0.0], "level": 3, "icon": "rare.png", "icon_size": 64},
+                "hidden": {"color": [0.0, 0.0, 0.0], "draw_sprite_by_default": false, "icon": "h.png", "icon_size": 64}
+            },
+            "utility-sprites": {"default": {"upgrade_mark": {"filename": "u.png", "width": 32, "height": 32, "scale": 2.0}}}
+        });
+        let db = GraphicsDb::from_dump(&dump);
+        assert_eq!(db.quality_marks.len(), 1, "only the quality that draws a mark");
+        assert_eq!(db.quality_marks["rare"].len(), 1, "every layer of the icon is kept");
+        assert_eq!(db.quality_marks["rare"][0].rect.file.as_ref(), "rare.png");
+        assert_eq!(db.quality_marks["rare"][0].rect.w, 64);
+        assert_eq!(db.upgrade_mark.as_ref().map(|m| m.scale), Some(2.0), "the arrow at its own scale");
+        assert!(GraphicsDb::from_dump(&json!({})).quality_marks.is_empty());
     }
 
     #[test]
