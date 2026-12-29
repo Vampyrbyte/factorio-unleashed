@@ -33,7 +33,7 @@ In the game with Space Age, hidden, zoom 1 and 2, buildings of every quality.
 
 - Only in Alt mode. Alt mode is switched when the Alt key is released, if nothing else was pressed or turned while it was held (Alt with the wheel changes the held quality and doesn't switch it).
 - Every building and ghost whose quality draws a mark has it, whoever owns it, at every zoom. Its square has its bottom left corner on the bottom left corner of the selection box (the turned box of a turned building), and grows with the building: side `0.5 * s` tiles, where `s` is the prototype's `quality_indicator_scale`, or without one a third of the building's shorter side in tiles, at least 0.5 and at most 1. (3x3: 0.5 tiles; 2x2: 0.33; 1x1: 0.25; the small and medium poles, with 0.75: 0.375.)
-- The picture is the quality's icon, filling the square. On a ghost it is paler (alpha 0.6); on the held preview it has the preview's tint.
+- The picture is the quality's icon, filling the square. On a ghost it is as bright, a little whiter; on the held preview it has the preview's tint.
 
 **The upgrade mark** is there with and without Alt: the utility sprite `upgrade_mark` with its own scale and shift, on the entity's position. In it the target's item icon, 0.5 tiles square, with its middle at the entity's position plus the sprite's shift. When the target's quality draws a mark, it is 0.3 tiles square, its bottom left corner 0.34 left of and 0.36 above the entity's position.
 
@@ -75,13 +75,13 @@ In the game with Space Age, hidden, zoom 1 and 2, buildings of every quality.
 
 1. `Input::Alt` is either Alt key. `parse_binding` reads `ALT` alone as it, `LALT` and `RALT` as now. `describe` gives "ALT".
 2. **`Control::ShowInfo`** ("show-info", default `ALT`), read from the running game's config like the others. It may be bound to another key.
-3. `Game.alt_mode: bool`, off at the start. A small state of its own (`armed`), handled first in `input()`, before the dialogs, the quality wheel and the windows, and without looking at the modifiers' state: its key going down arms it, any other key, button or wheel notch disarms it, its key going up while armed switches Alt mode. Losing the focus disarms it, and synthetic key events don't count. While a text field has the keys, or spectating, nothing switches. It uses no event up: the others hear it as now. Log lines `alt mode on` and `alt mode off`.
+3. `Game.alt_mode: bool`, off at the start. A small state of its own (`armed`), handled before anything else a key does (F10 and F11 count as other keys), before the dialogs, the quality wheel and the windows, and without looking at the modifiers' state: its key going down arms it, any other key, button or wheel notch disarms it, its key going up while armed switches Alt mode. Losing the focus disarms it, and synthetic key events don't count. While a text field has the keys, or spectating, nothing switches. It uses no event up: the others hear it as now. Log lines `alt mode on` and `alt mode off`.
 4. The script step `{"tap": "show-info"}` sends `Input::Alt` down and up.
 
 ## QW3b: the marks
 
 1. `BuildProto.quality_mark: f64`: the `s` above, from `quality_indicator_scale` or the tile size. `GraphicsDb.quality_marks: HashMap<String, Layer>`: the icon of every quality that draws a mark, read as `GuiDb` reads it. `GraphicsDb.upgrade_mark: Option<Layer>` through `cursor::utility_layer`, at the sprite's own scale and shift.
-2. **The marks** in Alt mode, over the buildings, wires and ghosts, under the health bars, in the order of the entities. A pure function gives the square from the selection box (`highlight::selection`) and `s`. The held preview's has the preview's tint and its turned selection box; none while there is no preview. Movers (vehicles, rolling stock) have none.
+2. **The marks** in Alt mode, over the buildings, wires and ghosts, in the order of the entities. A ghost's is drawn as any other. A pure function gives the square from the selection box (`highlight::selection`) and `s`. The held preview's has the preview's tint and its turned selection box; none while there is no preview. Movers (vehicles, rolling stock) have none, also as the held preview. The preview's mark is drawn right after the preview's own sprites, in their pass, so that it lies over them.
 3. **The upgrade mark**, with and without Alt, where the deconstruction mark is drawn, opaque. The target's icon is that of the first item that places it (`placed_by`); without one the arrow is drawn alone. For an entity at (0, 0): the icon covers x -0.25 to 0.25 and y -0.96875 to -0.46875, the quality's mark x -0.34 to -0.04 and y -0.66 to -0.36. An entity with both marks shows the deconstruction one alone.
 
 ## QW3c: the cases
