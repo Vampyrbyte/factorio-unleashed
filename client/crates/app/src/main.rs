@@ -4,8 +4,6 @@
 //! bridge, drawn as tiles and entity boxes in their map colours (sprites come next).
 
 mod alt_icons;
-// AT1b wires the area tools in; until then only the module's tests use it.
-#[allow(dead_code)]
 mod area;
 mod belt_drag;
 mod belt_sim;
@@ -75,12 +73,13 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
+use area::{Shortcuts, Tool, command_line, is_shortcut};
 use belt_drag::start_due;
 use belts::dir4;
 use camera::{Camera, PanKeys};
 use control::{
-    BuildMode, Controls, EachEntity, FastDrag, RepairHold, build_due, fast_mode, ghost_builds, mines_now, starts_use,
-    turn_ghost,
+    BuildMode, Controls, EachEntity, FastDrag, RepairHold, build_due, build_mode, fast_mode, ghost_builds, mines_now,
+    starts_use, turn_ghost,
 };
 use death_screen::{Change, DeathScreen};
 use floor_brush::FloorVerdict;
@@ -401,6 +400,8 @@ struct App {
     script_exit: bool,
     /// The controlled character was dead when the last frame was drawn (for the `died` and `respawned` logs).
     was_dead: bool,
+    /// The movement keys whose press was an area shortcut, which don't walk until pressed anew (see `Shortcuts`).
+    area_keys: Shortcuts,
     /// The death screen: the picture over the frame while the character is dead, and the Respawn button.
     death: DeathScreen,
     /// The interface's pictures and fonts, once the install is known (the quickbar's pictures come from it).
@@ -534,6 +535,7 @@ impl App {
             script_click_key: None,
             script_exit: false,
             was_dead: false,
+            area_keys: Shortcuts::default(),
             death: DeathScreen::new(DeathWords::default(), None),
             ui: None,
             language: "en".to_string(),
@@ -1881,6 +1883,10 @@ impl App {
                 return;
             }
         }
+        // A release ends a held area tool's drag or paste, whatever the modifiers, and before any window takes it.
+        if !pressed {
+            self.area_release(input);
+        }
         // The character window takes its keys and the mouse over it, then the quickbar takes the mouse and the wheel
         // over it: nothing else of the world hears them.
         // The chest window comes first: it is shown only with the character window shut.
@@ -1894,9 +1900,19 @@ impl App {
         if self.bar_input(input, pressed) {
             return;
         }
+        // With an area tool in the hand, a build press goes to it (and Escape drops a drag).
+        if self.area_press(input, pressed, mods) {
+            return;
+        }
         // Asking for a chest starts nothing else with the press.
         if self.open_chest(input, pressed, mods) {
             return;
+        }
+        // The press of an area shortcut on a movement key (Alt + D walks with D) doesn't walk until pressed anew.
+        if pressed {
+            self.area_keys.pressed(input, is_shortcut(&self.keybinds, input, mods));
+        } else {
+            self.area_keys.let_go(input);
         }
         let spectate = self.opts.spectate;
         let kb = &self.keybinds;
@@ -1908,7 +1924,7 @@ impl App {
             (Control::MoveRight, &mut c.right),
         ] {
             if kb.held(control, input) {
-                *flag = pressed;
+                *flag = pressed && self.area_keys.walks(input);
             }
         }
         // With a capsule in the hand, the use-item control uses it, and that press doesn't mine (the right
@@ -2024,6 +2040,66 @@ impl App {
         }
     }
 
+    /// The cursor's place in the world, in tiles, when the renderer is up.
+    fn cursor_tile(&self) -> Option<[f64; 2]> {
+        let r = self.renderer.as_ref()?;
+        let (w, h) = r.size();
+        Some(self.camera.screen_to_world(self.cursor, DVec2::new(w as f64, h as f64)).into())
+    }
+
+    /// Sends an area command, with its log line.
+    fn send_area(game: &Game, cmd: Command) {
+        if let Some(line) = command_line(&cmd) {
+            log::info!("{line}");
+        }
+        game.send(cmd);
+    }
+
+    /// A release of a build key ends the held area tool's drag or paste, whatever the modifiers are by now. The
+    /// release goes on to the rest as well: the press it answers may have been a window's.
+    fn area_release(&mut self, input: Input) {
+        // Only the release itself: a press of the same key is the press's.
+        let builds = [Control::Build, Control::BuildGhost, Control::SuperForcedBuild];
+        if !builds.into_iter().any(|c| self.keybinds.held(c, input)) {
+            return;
+        }
+        let Some(at) = self.cursor_tile() else { return };
+        let Some(game) = self.game.as_mut() else { return };
+        if game.area.held.is_none() {
+            return;
+        }
+        if let Some(cmd) = game.area.release(at) {
+            Self::send_area(game, cmd);
+        }
+    }
+
+    /// The area tools' presses while one is held: a build key starts a drag or pastes, over the world only. Escape
+    /// drops a drag. Returns whether the press was the tools'.
+    fn area_press(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
+        if !pressed {
+            return false;
+        }
+        let mode = build_mode(&self.keybinds, input, mods);
+        let at = self.cursor_tile();
+        let on_world = self.cursor_inside && !self.interface_point();
+        let Some(game) = self.game.as_mut() else { return false };
+        if game.area.held.is_none() {
+            return false;
+        }
+        if matches!(input, Input::Key(KeyCode::Escape)) && game.area.drag.is_some() {
+            game.area.cancel_drag();
+            return true;
+        }
+        let Some(mode) = mode else { return false };
+        if on_world
+            && let Some(at) = at
+            && let Some(cmd) = game.area.press(at, mode)
+        {
+            Self::send_area(game, cmd);
+        }
+        true
+    }
+
     /// The left button went down or up while the character is dead: the Respawn button asks for the respawn
     /// when let go on it (see `DeathScreen::button`).
     fn death_button(&mut self, pressed: bool) {
@@ -2060,20 +2136,43 @@ impl App {
                 game.quickbar_key(n);
             }
         }
+        // The area tools: a tool key takes its tool (the hand's item goes back first), and the paste key brings the copy.
+        for (control, tool) in
+            [(Control::Copy, Tool::Copy), (Control::Cut, Tool::Cut), (Control::Deconstruct, Tool::Deconstruct)]
+        {
+            if kb.pressed(control, input, mods) {
+                game.area.take(tool);
+                game.hand.clear();
+                game.cancel_hand_wait();
+            }
+        }
+        if kb.pressed(Control::Paste, input, mods) && game.area.take_clip() {
+            game.hand.clear();
+            game.cancel_hand_wait();
+        }
         let (clear, pipette) =
             (kb.pressed(Control::ClearCursor, input, mods), kb.pressed(Control::Pipette, input, mods));
-        match over_slot.as_ref() {
-            Some((slot, item, count)) if pipette => {
-                let target = quickbar::Target { slot: *slot, item: item.as_ref(), count: *count };
-                let actions = quickbar::q_over(game.hand.item.as_ref(), target);
-                game.apply_bar(&actions);
+        if (clear || pipette) && game.area.held.is_some() {
+            // With an area tool held, the clear and pipette keys only put it away.
+            game.area.put_away();
+        } else {
+            match over_slot.as_ref() {
+                Some((slot, item, count)) if pipette => {
+                    let target = quickbar::Target { slot: *slot, item: item.as_ref(), count: *count };
+                    let actions = quickbar::q_over(game.hand.item.as_ref(), target);
+                    game.apply_bar(&actions);
+                }
+                _ if clear || pipette => game.clear_or_pipette(clear, pipette),
+                _ => {}
             }
-            _ if clear || pipette => game.clear_or_pipette(clear, pipette),
-            _ => {}
         }
-        // With an item in the hand it flips (the hand's entity); with an empty hand the hovered entity.
+        // With an item in the hand it flips (the hand's entity); with an empty hand the hovered entity. The copy in
+        // the hand flips first.
         for (control, vertical) in [(Control::FlipHorizontal, false), (Control::FlipVertical, true)] {
             if kb.pressed(control, input, mods) {
+                if game.area.flip(vertical) {
+                    continue;
+                }
                 let hovered = game.hovered.map(|h| h.target);
                 if let Some(command) = flip_command(game.flip_hand(vertical), hovered, vertical) {
                     game.send(command);
@@ -2087,6 +2186,10 @@ impl App {
         }
         for (control, reverse) in [(Control::Rotate, false), (Control::ReverseRotate, true)] {
             if !kb.pressed(control, input, mods) {
+                continue;
+            }
+            // The copy in the hand turns first.
+            if game.area.rotate(reverse) {
                 continue;
             }
             // Mid-drag with belts in the hand, the drag and the hand turn towards the preview's tile
@@ -2605,10 +2708,23 @@ impl App {
                 log::info!("respawned");
             }
             self.was_dead = is_dead;
+            // An area tool's hand ends where the character can't use it (dying, spectating, the map view), and an
+            // item in the hand puts it away.
+            if is_dead || self.opts.spectate || self.controls.map || game.hand.item.is_some() {
+                game.area.put_away();
+            }
             let pose = game.player_pose(ticks);
             if game.playing && game.connected() && !is_dead {
                 let at = self.camera.screen_to_world(self.cursor, viewport);
-                game.hovered = if self.cursor_inside && !over_ui { game.pick(at.into()) } else { None };
+                game.hovered = if self.cursor_inside && !over_ui && game.area.held.is_none() {
+                    game.pick(at.into())
+                } else {
+                    None
+                };
+                // The held area tool follows the cursor, pasting again where the copy moves on.
+                if let Some(cmd) = game.area.moved(at.into()) {
+                    Self::send_area(game, cmd);
+                }
                 let me = pose.map_or(at, |p| DVec2::from(p.pos));
                 // The preview: the hand's item at the cursor, a ghost while builds are ghosts. Shift
                 // is read each frame, so letting go of it mid-drag makes real builds again.
@@ -2627,7 +2743,7 @@ impl App {
                     self.controls.stop_building();
                     log::info!("hand: empty");
                 }
-                let hidden = self.controls.map || over_ui;
+                let hidden = self.controls.map || over_ui || game.area.held.is_some();
                 game.preview = if hidden { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
                 game.floor = if hidden { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos), shift) };
                 // The bar cuts a floor drag off; the bar's own frames don't end it as "no floor in the hand".
@@ -5003,6 +5119,11 @@ impl ApplicationHandler for App {
                 self.dragging = false;
                 self.equipment_drag = None;
                 self.logistics_drag = None;
+                // The area tools' drag and paste go with the focus.
+                if let Some(game) = self.game.as_mut() {
+                    game.area.drag = None;
+                    game.area.pasting = None;
+                }
                 self.modifiers = ModifiersState::empty();
                 // The bar and the window forget the buttons they took: their releases may never come.
                 self.bar_held.forget();

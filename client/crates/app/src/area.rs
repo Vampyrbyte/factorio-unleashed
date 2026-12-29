@@ -5,6 +5,7 @@
 use unleashed_protocol::{Clip, ClipEntity, Command};
 
 use crate::control::BuildMode;
+use crate::keybinds::{Control, Input, Keybinds, Mods};
 
 /// The area tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,18 +71,25 @@ pub fn area(from: [f64; 2], to: [f64; 2]) -> [f64; 4] {
 
 /// Whether a selection box `sel` overlaps `area`. A box that only touches the area's edge doesn't count. An area
 /// with no size (a click) is inside the boxes that hold its point strictly.
+// AT2a draws the boxes of a drag with this; until then only the tests use it.
+#[allow(dead_code)]
 pub fn inside(sel: [f64; 4], area: [f64; 4]) -> bool {
     sel[0] < area[2] && sel[2] > area[0] && sel[1] < area[3] && sel[3] > area[1]
 }
 
 /// Prototype types the copy and cut tools leave alone: cars and rolling stock.
+// AT2a's boxes use `takes`, and these lists with it; until then only the tests use them.
+#[allow(dead_code)]
 const COPY_LEAVES: [&str; 6] = ["car", "spider-vehicle", "locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon"];
 
 /// Prototype types the deconstruction tool leaves alone: cars, the character, resources and items on the ground.
+#[allow(dead_code)]
 const DECON_LEAVES: [&str; 5] = ["car", "spider-vehicle", "character", "resource", "item-entity"];
 
 /// Whether `tool` takes a thing of prototype type `kind` in its area. Ghosts always. The copy and cut tools take
 /// what the player made, the deconstruction tool what can be mined, each but the types they leave alone.
+// AT2a draws the boxes of a drag with this; until then only the tests use it.
+#[allow(dead_code)]
 pub fn takes(tool: Tool, kind: &str, player_made: bool, ghost: bool, minable: bool) -> bool {
     if ghost {
         return true;
@@ -106,12 +114,15 @@ fn snap_axis(v: f64, size: u32) -> f64 {
 /// The copy's entities as a paste puts them: first flipped when `mirror` (x negated, the direction reflected, and
 /// the mirror toggled where `mirrors` says the prototype mirrors), then turned `dir / 4` quarter turns. An entity
 /// with no direction keeps 0; only its place turns.
+// AT2b draws the held copy with this; until then only the tests use it.
+#[allow(dead_code)]
 pub fn turned(clip: &Clip, dir: u8, mirror: bool, mirrors: impl Fn(u32) -> bool) -> Vec<ClipEntity> {
     let dir = dir % 16;
     clip.entities.iter().map(|e| turn_one(e, dir, mirror, mirrors(e.proto))).collect()
 }
 
 /// One entity of [`turned`]; `mirrors` is whether its prototype mirrors.
+#[allow(dead_code)]
 fn turn_one(e: &ClipEntity, dir: u8, mirror: bool, mirrors: bool) -> ClipEntity {
     let mut e = e.clone();
     e.dir %= 16;
@@ -301,9 +312,61 @@ impl AreaHand {
     }
 }
 
+/// Whether an area shortcut takes this press: Copy, Cut, Paste or Deconstruct, with the keys and modifiers the
+/// keybinds say.
+pub fn is_shortcut(kb: &Keybinds, input: Input, mods: Mods) -> bool {
+    [Control::Copy, Control::Cut, Control::Paste, Control::Deconstruct].into_iter().any(|c| kb.pressed(c, input, mods))
+}
+
+/// The movement keys whose press was an area shortcut. Alt + D walks with D, but the D of the shortcut doesn't walk:
+/// the key walks again once it has been let go and pressed anew.
+#[derive(Debug, Clone, Default)]
+pub struct Shortcuts {
+    keys: Vec<Input>,
+}
+
+impl Shortcuts {
+    /// A press of `input`; `shortcut` says whether the press was an area shortcut.
+    pub fn pressed(&mut self, input: Input, shortcut: bool) {
+        if shortcut && !self.keys.contains(&input) {
+            self.keys.push(input);
+        }
+    }
+
+    /// `input` was let go: it may walk when next pressed.
+    pub fn let_go(&mut self, input: Input) {
+        self.keys.retain(|k| *k != input);
+    }
+
+    /// Whether a movement key `input` walks now.
+    pub fn walks(&self, input: Input) -> bool {
+        !self.keys.contains(&input)
+    }
+}
+
+/// One log line for an area command, as the log names the other actions. None for other commands.
+pub fn command_line(c: &Command) -> Option<String> {
+    fn nums(v: &[f64]) -> String {
+        v.iter().map(|n| format!("{n:.2}")).collect::<Vec<_>>().join(", ")
+    }
+    Some(match c {
+        Command::Copy { area, cut } => {
+            format!("area: {} [{}]", if *cut { "cut" } else { "copy" }, nums(area))
+        }
+        Command::Paste { at, dir, mirror, mode } => {
+            format!("area: paste at [{}] dir {dir} flipped {} build mode {mode}", nums(at), u8::from(*mirror))
+        }
+        Command::Decon { area, cancel } => {
+            format!("area: {} [{}]", if *cancel { "unmark" } else { "deconstruct" }, nums(area))
+        }
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use unleashed_protocol::ClipTile;
+    use winit::keyboard::KeyCode;
 
     use super::*;
 
@@ -755,5 +818,41 @@ mod tests {
         hand.answer(Clip { part: 2, parts: 2, ..Clip::default() });
         assert_eq!(hand.clip, None);
         assert_eq!(hand.held, Some(Held::Tool(Tool::Copy)));
+    }
+
+    #[test]
+    fn alt_d_is_a_shortcut_but_ctrl_d_and_plain_d_are_not() {
+        let kb = Keybinds::parse("");
+        let d = Input::Key(KeyCode::KeyD);
+        let alt = Mods { alt: true, ..Mods::default() };
+        let ctrl = Mods { control: true, ..Mods::default() };
+        assert!(is_shortcut(&kb, d, alt));
+        assert!(!is_shortcut(&kb, d, ctrl), "Ctrl + D walks");
+        assert!(!is_shortcut(&kb, d, Mods::default()), "D walks");
+        assert!(is_shortcut(&kb, Input::Key(KeyCode::KeyV), Mods { control: true, ..Mods::default() }));
+    }
+
+    #[test]
+    fn a_shortcut_s_movement_key_walks_again_only_when_pressed_anew() {
+        let d = Input::Key(KeyCode::KeyD);
+        let mut keys = Shortcuts::default();
+        assert!(keys.walks(d));
+        keys.pressed(d, true);
+        assert!(!keys.walks(d), "the D of Alt + D doesn't walk");
+        keys.pressed(d, true);
+        keys.let_go(d);
+        assert!(keys.walks(d), "let go, then pressed anew it walks");
+        keys.pressed(d, false);
+        assert!(keys.walks(d), "a plain press of D walks");
+    }
+
+    #[test]
+    fn an_area_command_has_a_log_line_and_others_none() {
+        let line = command_line(&Command::Copy { area: [0.0, 1.0, 2.5, 3.0], cut: true }).unwrap();
+        assert_eq!(line, "area: cut [0.00, 1.00, 2.50, 3.00]");
+        let paste = Command::Paste { at: [0.5, 0.5], dir: 4, mirror: true, mode: 2 };
+        assert_eq!(command_line(&paste).unwrap(), "area: paste at [0.50, 0.50] dir 4 flipped 1 build mode 2");
+        assert!(command_line(&Command::Decon { area: [0.0; 4], cancel: true }).unwrap().contains("unmark"));
+        assert_eq!(command_line(&Command::Undo { id: 1 }), None);
     }
 }

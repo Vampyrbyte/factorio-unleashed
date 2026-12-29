@@ -21,6 +21,7 @@ use unleashed_world::walk::{WalkPredictor, Walker};
 use unleashed_world::{CHUNK_SIZE, Chunk, Entity, EntityProto, PlayerState, World};
 
 use crate::alt_icons;
+use crate::area::AreaHand;
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
@@ -215,6 +216,8 @@ pub struct Game {
     pub hovered: Option<Picked>,
     /// What the hand holds to build with (the quickbar, pipette, rotate and flip; see `hand`).
     pub hand: Hand,
+    /// The area tools in the hand: a drag, the copy held to paste, and the copy the bridge answered with (see `area`).
+    pub area: AreaHand,
     /// A click of the character window waiting for the bridge's `slots` (see `hand::Pending`).
     pub hand_pending: Option<crate::hand::Pending>,
     /// The `gui` messages applied since the caller last took them, with when they came (see `take_screen_events`).
@@ -348,6 +351,7 @@ impl Game {
             alt_log: alt_icons::CountLog::default(),
             hovered: None,
             hand: Hand::default(),
+            area: AreaHand::default(),
             hand_pending: None,
             screen_events: Vec::new(),
             hand_seen: None,
@@ -522,12 +526,17 @@ impl Game {
                             self.predicted.clear();
                             self.walk.clear();
                         }
+                        ServerMsg::Clip(clip) => self.area.answer(clip.clone()),
                         ServerMsg::Welcome(_) | ServerMsg::Surface(_) => {
                             self.tracks.clear();
                             self.predicted.clear();
                             self.walk.clear();
                             // The copied entity belongs to the old session or surface, and so do the cars drawn.
                             self.copied = None;
+                            // The area copy's prototype ids are the old session's, so it goes.
+                            if matches!(env.msg, ServerMsg::Welcome(_)) {
+                                self.area = AreaHand::default();
+                            }
                             self.drawn_cars.clear();
                             // Smoke and wind belong to the old surface.
                             self.smoke.clear();
