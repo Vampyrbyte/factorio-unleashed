@@ -20,6 +20,9 @@ const FLAG_ADDITIVE: u32 = 8u;
 const FLAG_GHOST_PLACED: u32 = 32u;
 // A disc that touches the quad's sides, in the tint, with no texel (a range circle: `place_disc`).
 const FLAG_DISC: u32 = 256u;
+// Sampled at its uv as it is, not snapped to texel centres: Alt mode's icons, which the game filters when they are
+// drawn larger than their picture (`masked_texel`).
+const FLAG_SMOOTH: u32 = 512u;
 
 // The placed ghosts' wobble. Measured on 2026-12-24 from 120 game screenshots a tick apart, on columns of
 // ghost chests: each thin row of a ghost shifts sideways by its own amount, rows of the world (not the
@@ -172,7 +175,10 @@ fn inside(uv: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
 
 /// The texel, with the mask applied.
 fn masked_texel(in: Out) -> vec4<f32> {
-    var texel = textureSample(atlas, atlas_sampler, inside(sharp(in.uv), in.uv_rect), in.layer);
+    // Both uvs are taken here, before the select, so the derivatives stay in uniform control flow.
+    let snapped = sharp(in.uv);
+    let uv = select(snapped, in.uv, (in.flags & FLAG_SMOOTH) != 0u);
+    var texel = textureSample(atlas, atlas_sampler, inside(uv, in.uv_rect), in.layer);
     // Sampled unconditionally: textureSample must stay in uniform control flow.
     let mask = textureSample(atlas, atlas_sampler, inside(sharp(in.mask_uv), in.mask_rect), in.mask_layer).r;
     if ((in.flags & FLAG_MASKED) != 0u) {

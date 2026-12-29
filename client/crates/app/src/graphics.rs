@@ -16,7 +16,7 @@ use unleashed_assets::{
 };
 use unleashed_render::{
     AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISC, SPRITE_DISPLAY, SPRITE_GHOST,
-    SPRITE_GHOST_PLACED, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
+    SPRITE_GHOST_PLACED, SPRITE_LIGHT, SPRITE_SHADOW, SPRITE_SMOOTH, SpriteInstance,
 };
 
 use crate::alt_icons::{self, Building, Pict, Piece};
@@ -1981,7 +1981,12 @@ impl Graphics {
         for (i, piece) in pieces.iter().enumerate() {
             let key = (OBJECT_PASS, RenderLayer::EntityInfo, b.y, b.x, u16::try_from(i).unwrap_or(u16::MAX));
             let at = [x + piece.centre[0], y + piece.centre[1]];
+            let start = out.len();
             self.place_alt_piece(&db, piece, at, key, out);
+            // The game filters these icons when they are drawn larger than their picture (SPRITE_SMOOTH).
+            for (_, sprite) in &mut out[start..] {
+                sprite.flags |= SPRITE_SMOOTH;
+            }
         }
         self.db = Some(db);
         shown
@@ -2013,7 +2018,11 @@ impl Graphics {
             Pict::Arrow => {
                 if let Some(layer) = &db.indication_arrow {
                     let turn = f32::from(piece.turn) * std::f32::consts::FRAC_PI_2;
-                    self.push_scaled(layer, at, 1.0, turn, key, out);
+                    // The arrow's visible middle is on its place; its sprite is moved forward to make up for its picture.
+                    let height = f64::from(layer.size_tiles()[1]) * side;
+                    let offset = alt_icons::arrow_sprite_offset(piece.turn, height);
+                    let centre = [at[0] + offset[0], at[1] + offset[1]];
+                    self.push_scaled(layer, centre, side, turn, key, out);
                 }
             }
             Pict::Item(name) => {
@@ -2032,8 +2041,9 @@ impl Graphics {
                 }
             }
             Pict::Quality(quality) => {
-                if let Some(layers) = db.quality_marks.get(quality) {
-                    self.push_icon(layers, square, [1.0; 4], key, out);
+                // A quality's own icon, of any quality (normal too), not its mark.
+                if let Some(look) = db.gui.qualities.get(quality) {
+                    self.push_icon(&look.icon, square, [1.0; 4], key, out);
                 }
             }
             Pict::QualityMark(quality) => {
@@ -2042,8 +2052,12 @@ impl Graphics {
                 }
             }
             Pict::AnyQuality => {
+                // The sprite is fitted to 32 pixels first, so that it fills the mark's square.
                 let square = alt_icons::quality_square(at, side);
-                self.push_icon(&db.gui.any_quality, square, [1.0; 4], key, out);
+                if let Some(layer) = db.gui.any_quality.first() {
+                    let fitted = crate::inventory::fit(layer, 32.0);
+                    self.push_icon(std::slice::from_ref(&fitted), square, [1.0; 4], key, out);
+                }
             }
         }
     }
@@ -2686,6 +2700,7 @@ mod tests {
     use serde_json::json;
     use unleashed_assets::machines::{ModulePart, ModuleVisuals};
     use unleashed_assets::wires::{WireLook, WireStyle};
+    use unleashed_protocol::{AltFilter, AltView};
 
     use super::*;
 
@@ -3808,6 +3823,114 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|(key, _)| key.1 == RenderLayer::Object));
         assert_eq!(out[1].1.tint, [1.0, 0.5, 1.0, 1.0]);
+    }
+
+    /// A `Graphics` whose Alt-mode pictures are all loaded: the blot, the sign, the arrow and the any-quality sprite,
+    /// and one 32 pixel picture for every item, recipe, fluid and quality the tests name. Each is a copy of the arrow.
+    fn alt_graphics() -> Graphics {
+        let pic = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let dump = json!({"utility-sprites": {"default": {
+            "entity_info_dark_background": pic("blot.png"), "filter_blacklist": pic("sign.png"),
+            "indication_arrow": pic("arrow.png"),
+        }}});
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
+        let mut db = GraphicsDb::from_dump(&dump);
+        let layer = db.indication_arrow.clone().expect("the arrow");
+        let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
+        let mut rects = vec![layer.rect.clone()];
+        rects.extend(db.entity_info_dark_background.iter().chain(&db.filter_blacklist).map(|l| l.rect.clone()));
+        db.gui.icons.insert("iron-plate".into(), vec![layer.clone()]);
+        db.gui.icons.insert("gear".into(), vec![layer.clone()]);
+        db.gui.recipe_icons.insert("gear".into(), vec![layer.clone()]);
+        db.gui.any_quality = vec![layer.clone()];
+        db.gui.qualities.insert(
+            "normal".into(),
+            unleashed_assets::gui::Quality {
+                icon: vec![layer.clone()],
+                colour: [1.0; 4],
+                level: 0,
+                order: "a".into(),
+                draws_mark: false,
+            },
+        );
+        db.quality_marks.insert("rare".into(), vec![layer.clone()]);
+        for layers in db.gui.icons.values().chain(db.gui.qualities.values().map(|q| &q.icon)) {
+            rects.extend(layers.iter().map(|l| l.rect.clone()));
+        }
+        rects.extend(db.gui.any_quality.iter().map(|l| l.rect.clone()));
+        for r in rects {
+            g.regions.insert(r, Region::Ready(region));
+        }
+        g.db = Some(db);
+        g
+    }
+
+    /// A filter of `name` in `quality` (None: normal), in the comparator `=`.
+    fn filter(name: &str, quality: Option<&str>) -> AltFilter {
+        AltFilter { name: name.into(), quality: quality.map(str::to_owned), comparator: "=".into() }
+    }
+
+    /// A building at the origin facing north, showing `view`, with the sides of its selection box.
+    fn alt_building(view: &AltView) -> alt_icons::Building<'_> {
+        alt_icons::Building {
+            x: 0,
+            y: 0,
+            name: "test-building",
+            dir: 0,
+            sel: [-1.0, -1.0, 1.0, 1.0],
+            view: Some(view),
+            chest: &[],
+            fluid: None,
+            machine: None,
+            rows: &[],
+        }
+    }
+
+    #[test]
+    fn alt_mode_icons_are_smooth_and_nothing_else_is_drawn_with_the_flag() {
+        let mut g = alt_graphics();
+        let view = AltView::Recipe { recipe: "gear".into(), quality: Some("rare".into()) };
+        let mut out = Vec::new();
+        assert!(g.place_alt(&alt_building(&view), &mut out), "a recipe icon is shown");
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|(_, s)| s.flags & SPRITE_SMOOTH != 0), "every Alt-mode sprite is smooth");
+        // A picture of the game's own objects, which is not Alt mode's, is drawn without the flag.
+        let mut plain = Vec::new();
+        let arrow = g.db.as_ref().and_then(|db| db.indication_arrow.clone()).expect("the arrow");
+        let key = (OBJECT_PASS, RenderLayer::Object, 0, 0, 0);
+        g.push_layer(&arrow.rect, (0.0, 0.0), [1.0, 1.0], 0.0, [1.0; 4], key, &mut plain);
+        assert!(!plain.is_empty(), "the picture is drawn");
+        assert!(plain.iter().all(|(_, s)| s.flags & SPRITE_SMOOTH == 0), "another picture is not");
+    }
+
+    #[test]
+    fn an_any_quality_mark_fills_its_square() {
+        let mut g = alt_graphics();
+        let view = AltView::Filters { filters: vec![filter("gear", Some(""))], blacklist: false };
+        let mut out = Vec::new();
+        g.place_alt(&alt_building(&view), &mut out);
+        // The mark is the last sprite: 0.467 of the icon's drawn side (0.9 of 1), so 0.4203 square.
+        let (_, mark) = out.last().expect("the any-quality mark");
+        assert!((mark.size[0] - 0.4203).abs() < 1e-3 && (mark.size[1] - 0.4203).abs() < 1e-3, "{:?}", mark.size);
+    }
+
+    #[test]
+    fn a_normal_quality_alone_is_drawn_with_its_own_picture_at_0_875() {
+        let mut g = alt_graphics();
+        let view = AltView::Filters { filters: vec![filter("", Some("normal"))], blacklist: false };
+        let mut out = Vec::new();
+        assert!(g.place_alt(&alt_building(&view), &mut out), "the quality's icon is shown");
+        let picture = out.iter().find(|(_, s)| (s.size[0] - 0.875).abs() < 1e-3).expect("the quality's picture");
+        assert!((picture.1.size[1] - 0.875).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_building_whose_icons_have_no_picture_is_not_shown() {
+        let mut g = alt_graphics();
+        let view = AltView::Filters { filters: vec![], blacklist: true };
+        let mut out = Vec::new();
+        assert!(!g.place_alt(&alt_building(&view), &mut out), "an empty blacklist shows nothing");
+        assert!(out.is_empty());
     }
 
     /// A `Graphics` with one inserter (plain pictures, 32 pixels square) whose every picture is "loaded".

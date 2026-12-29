@@ -12,12 +12,16 @@ use crate::belts::dir4;
 
 /// Most icons a building shows of its own (its filters, its chest's items).
 const MAX_OWN: usize = 4;
-/// The side of a quality mark, as a share of the icon's side.
-const QUALITY_MARK_SIDE: f64 = 0.42;
-/// How far a quality mark's left and bottom edges are from the icon's middle, as a share of the icon's side.
-const QUALITY_MARK_EDGE: f64 = 0.44;
-/// The side of a quality shown alone (a filter of a quality alone), as a share of the icon's side.
+/// A building's own icon (and its blot) as a share of the place's side: 0.9 of the side `own_places` gives.
+const OWN_ICON_SHARE: f64 = 0.9;
+/// The side of a quality mark, as a share of the drawn icon's side.
+const QUALITY_MARK_SIDE: f64 = 0.467;
+/// How far a quality mark's left and bottom edges are from the icon's middle, as a share of the drawn icon's side.
+const QUALITY_MARK_EDGE: f64 = 0.489;
+/// The side of a quality shown alone (a filter of a quality alone), as a share of the place's side.
 const QUALITY_ALONE_SHARE: f64 = 0.875;
+/// How far an arrow's picture sits below its middle, as a share of its height (3 of its 64 pixels).
+const ARROW_PICTURE_SINK: f64 = 3.0 / 64.0;
 /// How far a splitter's filter sits forward of the splitter's position (tiles).
 const FILTER_FORWARD: f64 = 0.1;
 /// How far a splitter's arrows sit from the splitter's position, forward for the output's and back for the input's.
@@ -64,7 +68,7 @@ pub struct Piece<'a> {
     pub pict: Pict<'a>,
     /// The middle, in tiles from the building's position.
     pub centre: [f64; 2],
-    /// The side of the icon in tiles. Not used by an arrow, which has its own size.
+    /// The side of the picture in tiles. An arrow's is its size relative to its own sprite (see [`arrow_size`]).
     pub side: f64,
     /// Quarter turns clockwise from north (arrows only): the way the splitter faces.
     pub turn: u8,
@@ -145,30 +149,36 @@ pub fn shows_icons(pieces: &[Piece]) -> bool {
     pieces.iter().any(|p| matches!(p.pict.stage(), 1 | 2))
 }
 
-/// An icon a building shows of its own: its picture (None for none), its quality mark, whether a red sign is over it,
-/// and its side as a share of the building's icon side.
+/// An icon a building shows: its picture (None for none), its quality mark, whether a red sign is over it, and the
+/// sides of its picture and its blot as shares of the place's side. The sign is always the place's side.
 #[derive(Debug, Clone, Copy)]
 struct OwnIcon<'a> {
     pict: Option<Pict<'a>>,
     mark: Option<Pict<'a>>,
     sign: bool,
     share: f64,
+    blot: f64,
 }
 
 impl<'a> OwnIcon<'a> {
-    /// A picture with no mark, sign or change of side.
+    /// A building's own picture with no mark or sign: its picture and blot are `OWN_ICON_SHARE` of the place's side.
     fn plain(pict: Pict<'a>) -> Self {
-        Self { pict: Some(pict), mark: None, sign: false, share: 1.0 }
+        Self { pict: Some(pict), mark: None, sign: false, share: OWN_ICON_SHARE, blot: OWN_ICON_SHARE }
     }
 
-    /// A picture in an optional quality: normal has no mark, `Some("")` any quality.
+    /// A building's own picture in an optional quality: normal has no mark, `Some("")` any quality.
     fn new(pict: Pict<'a>, quality: Option<&'a str>) -> Self {
         Self { mark: quality_mark(quality), ..Self::plain(pict) }
     }
 
-    /// The red sign alone, with no picture (a whitelist with nothing in it).
+    /// A picture in a row of a building's inventory: drawn at the row's full side, with its blot.
+    fn row(pict: Pict<'a>, quality: Option<&'a str>) -> Self {
+        Self { share: 1.0, blot: 1.0, ..Self::new(pict, quality) }
+    }
+
+    /// The red sign alone, with no picture (a whitelist with nothing in it): its blot is the own icon's.
     fn sign_alone() -> Self {
-        Self { pict: None, mark: None, sign: true, share: 1.0 }
+        Self { pict: None, mark: None, sign: true, share: 1.0, blot: OWN_ICON_SHARE }
     }
 }
 
@@ -189,8 +199,8 @@ fn filter_icon<'a>(filter: &'a AltFilter, blacklist: bool) -> OwnIcon<'a> {
     } else {
         match filter.quality.as_deref() {
             Some(q) if !q.is_empty() => OwnIcon { share: QUALITY_ALONE_SHARE, ..OwnIcon::plain(Pict::Quality(q)) },
-            // A quality alone that is normal or any: no picture to show.
-            _ => OwnIcon { pict: None, mark: None, sign: false, share: 1.0 },
+            // A quality alone that is any: no picture to show.
+            _ => OwnIcon { pict: None, mark: None, sign: false, share: 1.0, blot: 1.0 },
         }
     };
     icon.sign = blacklist;
@@ -201,29 +211,30 @@ fn filter_icon<'a>(filter: &'a AltFilter, blacklist: bool) -> OwnIcon<'a> {
 fn place_own<'a>(out: &mut Vec<Piece<'a>>, icons: &AltIcons, items: &[OwnIcon<'a>]) {
     let places = own_places(items.len(), icons.shift, icons.scale, icons.scale_for_many);
     for (item, (centre, side)) in items.iter().zip(places) {
-        place_icon(out, icons, item, centre, side * item.share);
+        place_icon(out, icons, item, centre, side);
     }
 }
 
-/// Adds one icon at `centre` of side `side`: its blot (when the building's icons have one), its picture, its red sign
-/// and its quality mark, in that order. An icon with no picture and no sign is nothing.
+/// Adds one icon at `centre` in a place of side `side`: its blot (when the building's icons have one), its picture, its
+/// red sign at the full side and its quality mark, in that order. The picture's and the blot's sides are shares of
+/// `side`. An icon with no picture and no sign is nothing.
 fn place_icon<'a>(out: &mut Vec<Piece<'a>>, icons: &AltIcons, item: &OwnIcon<'a>, centre: [f64; 2], side: f64) {
     if item.pict.is_none() && !item.sign {
         return;
     }
-    let mut add = |pict: Pict<'a>| out.push(Piece { pict, centre, side, turn: 0 });
+    let mut add = |pict: Pict<'a>, side: f64| out.push(Piece { pict, centre, side, turn: 0 });
     // The prototype's setting is about its recipe's icon; every other icon has its blot.
     if icons.draw_background || !matches!(item.pict, Some(Pict::Recipe(_))) {
-        add(Pict::Blot);
+        add(Pict::Blot, side * item.blot);
     }
     if let Some(pict) = item.pict {
-        add(pict);
+        add(pict, side * item.share);
     }
     if item.sign {
-        add(Pict::Sign);
+        add(Pict::Sign, side);
     }
     if let Some(mark) = item.mark {
-        add(mark);
+        add(mark, side * item.share);
     }
 }
 
@@ -245,19 +256,31 @@ fn splitter<'a>(
     match (filter, places.filter, places.output) {
         (Some(filter), Some(at), _) => {
             let icon = filter_icon(filter, false);
-            place_icon(out, icons, &icon, at, icons.scale * icon.share);
+            place_icon(out, icons, &icon, at, icons.scale);
         }
-        (None, _, Some(at)) => arrow(out, at, dir4(b.dir)),
+        (None, _, Some(at)) => arrow(out, at, dir4(b.dir), icons.scale),
         _ => {}
     }
     if let Some(at) = places.input {
-        arrow(out, at, dir4(b.dir));
+        arrow(out, at, dir4(b.dir), icons.scale);
     }
 }
 
-/// Adds a yellow arrow at `at`, turned to `turn` quarter turns.
-fn arrow<'a>(out: &mut Vec<Piece<'a>>, at: [f64; 2], turn: u8) {
-    out.push(Piece { pict: Pict::Arrow, centre: at, side: 1.0, turn });
+/// Adds a yellow arrow at `at`, turned to `turn` quarter turns, of a splitter whose icon `scale` is given.
+fn arrow<'a>(out: &mut Vec<Piece<'a>>, at: [f64; 2], turn: u8, scale: f64) {
+    out.push(Piece { pict: Pict::Arrow, centre: at, side: arrow_size(scale), turn });
+}
+
+/// The side of a splitter's arrow, as a share of its sprite's own size, from the splitter's icon `scale`: `scale` to
+/// the power 2/3 (0.635 for a splitter at 0.5, 0.497 for a lane splitter at 0.35).
+pub fn arrow_size(scale: f64) -> f64 {
+    scale.powf(2.0 / 3.0)
+}
+
+/// How far an arrow's sprite is moved from the arrow's measured middle (tiles): its picture sits below its middle, so
+/// the sprite goes the way the arrow points (turned by `turn`) by that share of its drawn `height`.
+pub fn arrow_sprite_offset(turn: u8, height: f64) -> [f64; 2] {
+    turn_quarters([0.0, -ARROW_PICTURE_SINK * height], turn)
 }
 
 /// The icons of a machine's inventories: its module slots (with quality marks, unless a beacon shows its own), a
@@ -273,7 +296,7 @@ fn machine_rows<'a>(out: &mut Vec<Piece<'a>>, icons: &AltIcons, machine: &'a Alt
         for (slot, place) in slots.iter().zip(row_places(slots.len(), row)) {
             let (Some(item), Some(at)) = (slot, place) else { continue };
             let quality = if marks { item.quality.as_deref() } else { None };
-            let icon = OwnIcon::new(Pict::Item(item.name.as_str()), quality);
+            let icon = OwnIcon::row(Pict::Item(item.name.as_str()), quality);
             place_icon(out, icons, &icon, at, row.scale);
         }
     }
@@ -361,7 +384,7 @@ fn turn_quarters(p: [f64; 2], quarters: u8) -> [f64; 2] {
     (0..quarters % 4).fold(p, |[x, y], _| [-y, x])
 }
 
-/// The square (x1, y1, x2, y2 in tiles) of a quality mark over an icon of side `side` whose middle is `centre`: its
+/// The square (x1, y1, x2, y2 in tiles) of a quality mark over an icon drawn at side `side` whose middle is `centre`: its
 /// left edge `QUALITY_MARK_EDGE` of the side left of the middle, its bottom edge as far below it, and its own side
 /// `QUALITY_MARK_SIDE` of the icon's.
 pub fn quality_square(centre: [f64; 2], side: f64) -> [f64; 4] {
@@ -369,6 +392,13 @@ pub fn quality_square(centre: [f64; 2], side: f64) -> [f64; 4] {
     let bottom = centre[1] + QUALITY_MARK_EDGE * side;
     let mark = QUALITY_MARK_SIDE * side;
     [left, bottom - mark, left + mark, bottom]
+}
+
+/// Whether a building at (`x`, `y`) (1/256 tiles) lies inside the view: its middle within `half` tiles of `centre`.
+/// Only those are counted by the log line.
+pub fn in_view(x: i64, y: i64, centre: [f64; 2], half: [f64; 2]) -> bool {
+    let (bx, by) = (x as f64 / 256.0, y as f64 / 256.0);
+    (bx - centre[0]).abs() <= half[0] && (by - centre[1]).abs() <= half[1]
 }
 
 /// Paces the log line that counts the buildings with icons in Alt mode: one second after Alt mode went on, then
@@ -536,8 +566,62 @@ mod tests {
     #[test]
     fn a_quality_mark_is_in_the_bottom_left_of_its_icon() {
         let square = quality_square([0.0, 0.0], 1.0);
-        let expected = [-0.44, 0.02, -0.02, 0.44];
+        let expected = [-0.489, 0.022, -0.022, 0.489];
         assert!(square.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-3), "{square:?}");
+    }
+
+    #[test]
+    fn an_own_icons_mark_is_where_it_was_and_a_module_mark_grows_with_its_icon() {
+        // The own icon is drawn at 0.9 of the side, so its mark is 0.42 of the full side as it was (0.44 to the edges).
+        let view = AltView::Recipe { recipe: "gear".into(), quality: Some("rare".into()) };
+        let own = pieces(&Building { view: Some(&view), ..building() }, &AltIcons::DEFAULT);
+        let own_mark = own.iter().find(|x| matches!(x.pict, Pict::QualityMark(_))).expect("the mark");
+        let square = quality_square(own_mark.centre, own_mark.side);
+        assert!(near([square[2] - square[0], square[3] - square[1]], [0.42, 0.42]), "{square:?}");
+        assert!(near([square[0], square[3]], [-0.44, 0.44]), "{square:?}");
+        // A module at scale 0.5 in a row: its mark is 0.467 of its side, so it grows with the icon.
+        let machine = AltMachine { modules: vec![Some(item("speed-module", Some("rare")))], others: vec![] };
+        let rows =
+            [AltRow { kind: 'm', shift: [0.0, 0.0], scale: 0.5, per_row: 4, max_rows: 3, separation: 1.0, lift: 0.0 }];
+        let b = Building { machine: Some(&machine), rows: &rows, ..building() };
+        let module = pieces(&b, &AltIcons::DEFAULT);
+        let mark = module.iter().find(|x| matches!(x.pict, Pict::QualityMark(_))).expect("the mark");
+        let square = quality_square(mark.centre, mark.side);
+        assert!(near([square[2] - square[0], square[3] - square[1]], [0.2335, 0.2335]), "{square:?}");
+    }
+
+    #[test]
+    fn an_arrow_is_scale_to_the_power_two_thirds_of_its_sprite() {
+        assert!((arrow_size(0.5) - 0.635).abs() < 0.01, "a splitter: {}", arrow_size(0.5));
+        assert!((arrow_size(0.35) - 0.497).abs() < 0.01, "a lane splitter: {}", arrow_size(0.35));
+    }
+
+    #[test]
+    fn an_arrow_sprite_moves_forward_by_three_sixty_fourths_of_its_drawn_height() {
+        // North: the sprite is moved up (negative y). Turned to east: it is moved right.
+        let north = arrow_sprite_offset(0, 1.0);
+        assert!(near(north, [0.0, -3.0 / 64.0]), "{north:?}");
+        let east = arrow_sprite_offset(1, 1.0);
+        assert!(near(east, [3.0 / 64.0, 0.0]), "{east:?}");
+    }
+
+    #[test]
+    fn a_splitter_arrow_is_drawn_at_its_size_on_the_measured_place() {
+        let view = AltView::Splitter { filter: None, input: Side::Left, output: Side::None };
+        let b = Building { view: Some(&view), sel: [-1.0, -0.5, 1.0, 0.5], ..building() };
+        let p = pieces(&b, &AltIcons { scale: 0.5, ..AltIcons::DEFAULT });
+        assert_eq!(picts(&p), vec![Pict::Arrow]);
+        assert!((p[0].side - arrow_size(0.5)).abs() < 1e-9);
+        assert!(near(p[0].centre, [-0.5, 0.25]), "the input's arrow is the measured place");
+    }
+
+    #[test]
+    fn a_building_outside_the_view_is_not_in_the_count() {
+        // The view is 10 tiles either side of (0, 0). A building at 9.5 is in, one at 10.5 is out.
+        let half = [10.0, 10.0];
+        assert!(in_view((9.5 * 256.0) as i64, 0, [0.0, 0.0], half));
+        assert!(!in_view((10.5 * 256.0) as i64, 0, [0.0, 0.0], half));
+        assert!(!in_view(0, -11 * 256, [0.0, 0.0], half));
     }
 
     #[test]
@@ -546,7 +630,8 @@ mod tests {
         let b = Building { view: Some(&view), ..building() };
         let p = pieces(&b, &AltIcons::DEFAULT);
         assert_eq!(picts(&p), vec![Pict::Blot, Pict::Recipe("gear"), Pict::QualityMark("rare")]);
-        assert!(near(p[1].centre, [0.0, 0.0]) && (p[1].side - 1.0).abs() < 1e-3);
+        assert!(near(p[1].centre, [0.0, 0.0]) && (p[1].side - 0.9).abs() < 1e-3, "an own icon is 0.9 of the side");
+        assert!((p[0].side - 0.9).abs() < 1e-3, "its blot goes by the drawn side");
     }
 
     #[test]
@@ -593,6 +678,8 @@ mod tests {
         let p = pieces(&b, &shift);
         assert_eq!(picts(&p), vec![Pict::Blot, Pict::Sign]);
         assert!(near(p[1].centre, [0.0, 0.5]));
+        assert!((p[0].side - 0.9).abs() < 1e-3, "the blot is 0.9 of the full side");
+        assert!((p[1].side - 1.0).abs() < 1e-3, "the sign is the full side");
         let b = Building { view: Some(&blacklist), ..building() };
         assert!(pieces(&b, &shift).is_empty());
     }
@@ -619,10 +706,19 @@ mod tests {
         let p = pieces(&b, &AltIcons::DEFAULT);
         let icon = p.iter().find(|x| x.pict == Pict::Item("iron-plate")).expect("the filter");
         assert!(near(icon.centre, [0.5, -0.1]), "{:?}", icon.centre);
-        assert!((icon.side - 1.0).abs() < 1e-3, "the building's icon side");
+        assert!((icon.side - 0.9).abs() < 1e-3, "0.9 of the building's icon side");
         let arrows: Vec<&Piece> = p.iter().filter(|x| x.pict == Pict::Arrow).collect();
         assert_eq!(arrows.len(), 1, "the input's arrow alone: no arrow at the output");
         assert!(near(arrows[0].centre, [-0.5, 0.25]));
+    }
+
+    #[test]
+    fn a_normal_quality_alone_is_its_own_picture_at_0_875() {
+        let view = AltView::Filters { filters: vec![filter("", Some("normal"))], blacklist: false };
+        let b = Building { view: Some(&view), ..building() };
+        let p = pieces(&b, &AltIcons::DEFAULT);
+        assert_eq!(picts(&p), vec![Pict::Blot, Pict::Quality("normal")]);
+        assert!((p[1].side - 0.875).abs() < 1e-3);
     }
 
     #[test]
@@ -640,7 +736,7 @@ mod tests {
     fn a_splitter_without_a_filter_has_a_yellow_arrow_at_the_output() {
         let view = AltView::Splitter { filter: None, input: Side::None, output: Side::Left };
         let b = Building { view: Some(&view), sel: [-1.0, -0.5, 1.0, 0.5], ..building() };
-        let p = pieces(&b, &AltIcons::DEFAULT);
+        let p = pieces(&b, &AltIcons { scale: 0.5, ..AltIcons::DEFAULT });
         assert_eq!(picts(&p), vec![Pict::Arrow]);
         assert!(near(p[0].centre, [-0.5, -0.25]), "the output's arrow, a quarter of the width to its side");
         assert_eq!(p[0].turn, 0);

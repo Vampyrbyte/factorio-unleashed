@@ -2124,14 +2124,17 @@ fn alt_item(v: &Value) -> Option<AltItem> {
 /// A filter: an item's name, or `[name, quality, comparator]` (the comparator "=" when left out). None when it names
 /// neither an item nor a quality.
 fn alt_filter(v: &Value) -> Option<AltFilter> {
-    let (name, quality, comparator) = match v {
+    let (name, raw, comparator) = match v {
         Value::String(name) => (name.as_str(), None, "="),
-        Value::Array(a) => (
-            a.first()?.as_str()?,
-            a.get(1).and_then(Value::as_str).and_then(filter_quality),
-            a.get(2).and_then(Value::as_str).unwrap_or("="),
-        ),
+        Value::Array(a) => {
+            (a.first()?.as_str()?, a.get(1).and_then(Value::as_str), a.get(2).and_then(Value::as_str).unwrap_or("="))
+        }
         _ => return None,
+    };
+    // A quality alone that is normal is kept, so that its icon is drawn; with an item, normal is no mark.
+    let quality = match raw {
+        Some("normal") if name.is_empty() => Some("normal".to_owned()),
+        _ => raw.and_then(filter_quality),
     };
     if name.is_empty() && quality.as_deref().is_none_or(str::is_empty) {
         return None;
@@ -3326,6 +3329,19 @@ mod tests {
         assert_eq!(
             view(r#"["f",["iron-plate"],1]"#),
             Some(AltView::Filters { filters: vec![filter("iron-plate", None, "=")], blacklist: true })
+        );
+    }
+
+    #[test]
+    fn a_normal_quality_alone_is_kept_as_normal() {
+        assert_eq!(
+            view(r#"["f",[["","normal","="]]]"#),
+            Some(AltView::Filters { filters: vec![filter("", Some("normal"), "=")], blacklist: false })
+        );
+        assert_eq!(
+            view(r#"["f",[["iron-plate","normal","="]]]"#),
+            Some(AltView::Filters { filters: vec![filter("iron-plate", None, "=")], blacklist: false }),
+            "with an item, normal is no quality"
         );
     }
 

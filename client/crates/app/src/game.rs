@@ -2441,9 +2441,12 @@ impl Game {
                 let sub = u16::try_from(marks.len() + upgrades.len() + k).unwrap_or(u16::MAX);
                 g.place_quality_mark(name, quality, sel, [1.0; 4], sub, &mut self.sorted);
             }
-            // Alt mode's icons over the buildings (see `place_alt`); the count goes to the log below.
+            // Alt mode's icons over the buildings (see `place_alt`); the count goes to the log below, for those in view.
             for b in &alt_list {
-                alt_shown += usize::from(g.place_alt(b, &mut self.sorted));
+                let shown = g.place_alt(b, &mut self.sorted);
+                if alt_icons::in_view(b.x, b.y, centre.to_array(), half_extent.to_array()) {
+                    alt_shown += usize::from(shown);
+                }
             }
         }
         if let Some(n) = self.alt_log.check(std::time::Instant::now(), alt, alt_shown) {

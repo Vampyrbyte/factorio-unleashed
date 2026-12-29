@@ -44,6 +44,9 @@ pub const SPRITE_DISPLAY: u32 = 128;
 /// A disc that touches the quad's sides (uv 0 to 1 over it), in the tint with no texel: a range circle. Drawn by
 /// `fs_sprite` (`FLAG_DISC` in sprite.wgsl), outside the circle transparent.
 pub const SPRITE_DISC: u32 = 256;
+/// Sampled at its uv as it is, not snapped to the texel centres: Alt mode's icons, which the game draws smoothly
+/// when they are larger than their picture (`FLAG_SMOOTH` in sprite.wgsl).
+pub const SPRITE_SMOOTH: u32 = 512;
 
 /// One sprite to draw: `tile` + `offset` is its north-west corner, in tiles.
 #[repr(C)]
@@ -604,6 +607,16 @@ fn upload_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_smooth_flag_is_the_shaders_constant_and_is_read_once() {
+        let source = include_str!("sprite.wgsl");
+        let line = source.lines().find_map(|line| line.strip_prefix("const FLAG_SMOOTH: u32 = "));
+        let value: u32 = line.and_then(|rest| rest.strip_suffix("u;")).expect("FLAG_SMOOTH").parse().unwrap();
+        assert_eq!(value, SPRITE_SMOOTH);
+        assert_eq!(source.matches("FLAG_SMOOTH").count(), 2, "the constant and its one use");
+        validate(source);
+    }
 
     /// Parses and validates a WGSL source, as `ghost_pass` tests do.
     fn validate(source: &str) {
