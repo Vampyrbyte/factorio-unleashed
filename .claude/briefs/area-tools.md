@@ -57,6 +57,15 @@ Everything is there but these. Clients that don't use the new fields get and do 
 4. **The mock server's** `clip` has `s`.
 5. **Tests:** the fake's `build_blueprint` puts the middle of the footprints where the game does (odd: the middle of the tile, even: the nearest corner, for the size as turned), and tests in the older files that had its half tile in them are corrected. For one building, two, a 2 by 3 and a mixed copy, in four directions, flipped and not: each ghost stands at the paste's place plus its `clip` offset, turned as AT1a's `turned` says. A cut of floor marks the floor, of floor ghosts removes them, and beside a building does neither. A flipped drill and chemical plant are mirrored, an assembling machine isn't; a flipped tank swaps. `clip`'s ids are checked by the names in the session's own `protos`, not by `nd`.
 
+### AT0, third commit: after the second review
+
+All parts of `clip` stay in the priority queue: a 200 by 200 floor holds the rest up for 7 ticks, accepted.
+
+1. **`clip`'s byte bound** counts whole rows: for each entity row the length of its quality name plus 60, for each tile row the length of its name plus 30. A part stays under 30,000 by that count. Test: 1,000 buildings of a quality with a 30-letter name give parts whose encoded length is under 60,000; a floor with a 40-letter name ends its parts before 1,000 rows.
+2. **A tank with `two_direction_only`** swaps by `direction % 8` (0 gives 4, 4 gives 0), so one stored at 8 or 12 flips too. The comment there says what the code does with a generator: its direction is reflected as any other's.
+3. **A cut of floor** builds its table of places only when the ghost search found a `tile-ghost`.
+4. **Tests that fail when the rule is taken out:** a flipped generator with `two_direction_only` (add one to the fake world) doesn't swap 0 and 4 as a tank does; an inserter without its own places gets `mirror`, one with them has the places reflected and keeps `mirror`; `clip` goes through `send_reliable_priority`; the four-directions grid compares directions as well, and its flipped cases use a copy that isn't the same mirrored. For each, take the rule out once on a scratch copy and see the test fail.
+
 ## AT1a: keys, wire and rules in the client
 
 1. **Controls** `Copy` ("copy", Ctrl+C), `Cut` ("cut", Ctrl+X), `Paste` ("paste", Ctrl+V) and `Deconstruct` ("give-deconstruction-planner", Alt+D) in `keybinds.rs`: `Control::ALL` and `DEFAULTS` grow by four, in the same order.
