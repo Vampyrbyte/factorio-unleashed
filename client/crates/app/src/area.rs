@@ -318,6 +318,27 @@ pub fn is_shortcut(kb: &Keybinds, input: Input, mods: Mods) -> bool {
     [Control::Copy, Control::Cut, Control::Paste, Control::Deconstruct].into_iter().any(|c| kb.pressed(c, input, mods))
 }
 
+/// The world's controls that a press doesn't reach while an area tool is held: mining, picking up, opening, the
+/// use-item key, fast transfer, the settings' copy and paste, and the drop.
+const WORLD_CONTROLS: [Control; 9] = [
+    Control::Mine,
+    Control::PickItems,
+    Control::OpenGui,
+    Control::UseItem,
+    Control::FastTransfer,
+    Control::FastSplit,
+    Control::CopySettings,
+    Control::PasteSettings,
+    Control::DropCursor,
+];
+
+/// Whether a press stops at the area tool held in the hand: any mouse button, and a key or wheel turn bound to one of
+/// the world's controls. The walking, shooting, zoom, quickbar and tool keys don't stop; nor does a release, which the
+/// caller asks about only for presses.
+pub fn stops_at_tool(kb: &Keybinds, input: Input, mods: Mods) -> bool {
+    matches!(input, Input::Mouse(_)) || WORLD_CONTROLS.into_iter().any(|c| kb.pressed(c, input, mods))
+}
+
 /// The movement keys whose press was an area shortcut. Alt + D walks with D, but the D of the shortcut doesn't walk:
 /// the key walks again once it has been let go and pressed anew.
 #[derive(Debug, Clone, Default)]
@@ -366,6 +387,7 @@ pub fn command_line(c: &Command) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use unleashed_protocol::ClipTile;
+    use winit::event::MouseButton;
     use winit::keyboard::KeyCode;
 
     use super::*;
@@ -844,6 +866,29 @@ mod tests {
         assert!(keys.walks(d), "let go, then pressed anew it walks");
         keys.pressed(d, false);
         assert!(keys.walks(d), "a plain press of D walks");
+    }
+
+    #[test]
+    fn with_a_tool_held_the_world_stops_its_presses_and_the_tools_keys_do_not() {
+        let kb = Keybinds::parse("");
+        let none = Mods::default();
+        let ctrl = Mods { control: true, ..Mods::default() };
+        let shift = Mods { shift: true, ..Mods::default() };
+        let key = Input::Key;
+        assert!(stops_at_tool(&kb, Input::Mouse(MouseButton::Right), none), "mining, and the use-item key");
+        assert!(stops_at_tool(&kb, Input::Mouse(MouseButton::Left), ctrl), "a fast transfer");
+        assert!(stops_at_tool(&kb, Input::Mouse(MouseButton::Right), shift), "copying settings");
+        assert!(stops_at_tool(&kb, Input::Mouse(MouseButton::Middle), none), "a middle press");
+        assert!(stops_at_tool(&kb, key(KeyCode::KeyF), none), "picking up");
+        assert!(!stops_at_tool(&kb, key(KeyCode::KeyW), none), "walking");
+        assert!(!stops_at_tool(&kb, key(KeyCode::Space), none), "shooting");
+        assert!(!stops_at_tool(&kb, Input::WheelUp, none), "zooming");
+        assert!(!stops_at_tool(&kb, key(KeyCode::Digit1), none), "a quickbar key");
+        assert!(!stops_at_tool(&kb, key(KeyCode::KeyQ), none), "clearing the hand");
+        assert!(!stops_at_tool(&kb, key(KeyCode::KeyR), none), "turning");
+        assert!(!stops_at_tool(&kb, key(KeyCode::KeyC), ctrl), "the copy key");
+        assert!(!stops_at_tool(&kb, key(KeyCode::KeyV), ctrl), "the paste key");
+        assert!(!stops_at_tool(&kb, key(KeyCode::KeyE), none), "the character window");
     }
 
     #[test]

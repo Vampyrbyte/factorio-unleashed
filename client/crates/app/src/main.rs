@@ -73,7 +73,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
-use area::{Shortcuts, Tool, command_line, is_shortcut};
+use area::{Shortcuts, Tool, command_line, is_shortcut, stops_at_tool};
 use belt_drag::start_due;
 use belts::dir4;
 use camera::{Camera, PanKeys};
@@ -2090,7 +2090,9 @@ impl App {
             game.area.cancel_drag();
             return true;
         }
-        let Some(mode) = mode else { return false };
+        // Without a build key, the press still stops here when it is the world's (mining, the use-item key, a fast
+        // transfer, ...), and the walking, shooting and tool keys go on.
+        let Some(mode) = mode else { return stops_at_tool(&self.keybinds, input, mods) };
         if on_world
             && let Some(at) = at
             && let Some(cmd) = game.area.press(at, mode)
@@ -2721,8 +2723,12 @@ impl App {
                 } else {
                     None
                 };
-                // The held area tool follows the cursor, pasting again where the copy moves on.
-                if let Some(cmd) = game.area.moved(at.into()) {
+                // The held area tool follows the cursor, pasting again where the copy moves on. Over the interface
+                // or outside the window nothing is pasted; a held paste goes on once the cursor is back in the world.
+                if self.cursor_inside
+                    && !over_ui
+                    && let Some(cmd) = game.area.moved(at.into())
+                {
                     Self::send_area(game, cmd);
                 }
                 let me = pose.map_or(at, |p| DVec2::from(p.pos));
