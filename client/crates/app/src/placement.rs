@@ -1011,6 +1011,39 @@ mod tests {
     }
 
     #[test]
+    fn a_building_of_another_quality_in_its_fast_replace_group_is_replaced_in_every_direction() {
+        // Both ways round: the held one is the other quality, or the placed one is.
+        for (held, placed) in [(None, Some("rare")), (Some("rare"), None)] {
+            let mut w = world();
+            let mut db = db();
+            db.entities.get_mut("chest").unwrap().fast_replace = Some("chest".into());
+            place(&mut w, in_quality_entity(20, 5.5, 5.5, 0, placed));
+            for d in [0, 4, 8, 12] {
+                assert_eq!(in_quality(&w, &db, "chest", [5.5, 5.5], d, held), Verdict::Buildable, "facing {d}");
+                assert!(
+                    blocked_tiles(&w, &db, "chest", &db.entities["chest"], [5.5, 5.5], d, None, held).is_empty(),
+                    "facing {d}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_quality_of_a_fast_replace_group_blocks_unmarked_only_facing_the_same_way() {
+        let mut w = world();
+        let mut db = db();
+        db.entities.get_mut("chest").unwrap().fast_replace = Some("chest".into());
+        place(&mut w, in_quality_entity(20, 5.5, 5.5, 0, Some("rare")));
+        assert_eq!(in_quality(&w, &db, "chest", [5.5, 5.5], 0, Some("rare")), Verdict::Blocked, "the same way");
+        assert!(
+            blocked_tiles(&w, &db, "chest", &db.entities["chest"], [5.5, 5.5], 0, None, Some("rare")).is_empty(),
+            "the same way is not marked"
+        );
+        assert_eq!(in_quality(&w, &db, "chest", [5.5, 5.5], 8, Some("rare")), Verdict::Buildable, "turned");
+        assert_eq!(in_quality(&w, &db, "chest", [5.5, 5.5], 0, None), Verdict::Buildable, "a normal one replaces it");
+    }
+
+    #[test]
     fn a_chest_beside_a_chest_is_buildable() {
         let mut w = world();
         place(&mut w, entity(20, 5.5, 5.5, 0));
