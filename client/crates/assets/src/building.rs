@@ -62,6 +62,8 @@ pub struct BuildProto {
     pub related_underground: Option<String>,
     /// Underground belts: `max_distance` (the farthest exit from the entrance, in tiles); 0 otherwise.
     pub max_distance: u32,
+    /// The scale `s` of its quality mark, whose side is `0.5 * s` tiles (see [`quality_mark_scale`]).
+    pub quality_mark: f64,
 }
 
 /// The game's preview and ghost tints, RGBA 0-1, straight alpha.
@@ -316,7 +318,14 @@ fn build_proto(dump: &Value, kind: &str, proto: &Value) -> Option<BuildProto> {
             .filter(|u| !u.is_empty())
             .map(String::from),
         max_distance: num(proto, "max_distance").map_or(0, |d| d.max(0.0) as u32),
+        quality_mark: quality_mark_scale(proto, size),
     })
+}
+
+/// A building's quality mark scale `s`: its `quality_indicator_scale` when it has one, else a third of the shorter
+/// side of its footprint in tiles, kept from 0.5 to 1.
+fn quality_mark_scale(proto: &Value, size: [u32; 2]) -> f64 {
+    num(proto, "quality_indicator_scale").unwrap_or_else(|| (f64::from(size[0].min(size[1])) / 3.0).clamp(0.5, 1.0))
 }
 
 /// Whether a prototype without `use_mirroring` mirrors (the prototype docs' defaults): inserters and mining
@@ -516,6 +525,18 @@ mod tests {
         let under = entity(&db, "underground-belt");
         assert_eq!(under.related_underground, None);
         assert_eq!(under.max_distance, 5);
+    }
+
+    #[test]
+    fn a_quality_mark_takes_the_prototypes_scale_else_a_third_of_the_shorter_side() {
+        let bare = json!({});
+        assert_eq!(quality_mark_scale(&bare, [3, 3]), 1.0, "a third of 3 is 1");
+        assert!((quality_mark_scale(&bare, [2, 2]) - 2.0 / 3.0).abs() < 1e-9);
+        assert_eq!(quality_mark_scale(&bare, [1, 1]), 0.5, "a third of 1 is kept at least 0.5");
+        assert_eq!(quality_mark_scale(&bare, [4, 4]), 1.0, "and at most 1");
+        assert_eq!(quality_mark_scale(&bare, [2, 1]), 0.5, "the shorter side counts");
+        let scaled = json!({"quality_indicator_scale": 0.75});
+        assert_eq!(quality_mark_scale(&scaled, [1, 1]), 0.75, "the prototype's scale is used as it is");
     }
 
     #[test]

@@ -734,6 +734,7 @@ mod tests {
             chiral_half,
             related_underground: None,
             max_distance: 0,
+            quality_mark: 1.0,
         }
     }
 

@@ -20,6 +20,7 @@ use unleashed_render::{
 };
 
 use crate::health_bar::{PIP, Pip};
+use crate::highlight::quality_mark_square;
 use crate::lighting::LitLamp;
 use crate::machines::MachineLook;
 use crate::ui::PictureLayer;
@@ -321,6 +322,18 @@ fn window_background(piece: Option<&str>) -> Option<&'static str> {
 
 /// How opaque the game draws the deconstruction mark: steady, the same at every zoom (measured, 0.61 to 0.65).
 const DECONSTRUCTION_MARK_ALPHA: f32 = 0.65;
+
+/// The alpha of a ghost's quality mark: paler than a building's (the game's ghosts are see-through).
+pub const GHOST_QUALITY_ALPHA: f32 = 0.6;
+
+/// The side of an upgrade target's quality mark, in tiles (see `upgrade_quality_square`).
+const UPGRADE_QUALITY_SIDE: f64 = 0.3;
+
+/// The bottom left corner of an upgrade target's quality mark, from the entity's position, in tiles.
+const UPGRADE_QUALITY_CORNER: [f64; 2] = [-0.34, -0.36];
+
+/// The side of the target's item icon on an upgrade mark, in tiles.
+const UPGRADE_ICON_SIDE: f32 = 0.5;
 
 /// The sort key's pass for shadows: between the ground (0) and the objects, and drawn into the
 /// renderer's shadow buffer.
@@ -1885,6 +1898,71 @@ impl Graphics {
         self.db = Some(db);
     }
 
+    /// Adds the quality mark of a building named `name` (a prototype's name) with selection box `sel` (tiles), in
+    /// `quality`: the quality's icon filling the square `highlight::quality_mark_square` gives, in `tint`. Nothing
+    /// for a quality that draws no mark (normal), or without the building's data.
+    pub fn place_quality_mark(
+        &mut self,
+        name: &str,
+        quality: &str,
+        sel: [f64; 4],
+        tint: [f32; 4],
+        sub: u16,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let Some(db) = self.db.take() else { return };
+        if let (Some(layer), Some(building)) = (db.quality_marks.get(quality), db.building.entities.get(name)) {
+            let square = quality_mark_square(sel, building.quality_mark);
+            let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, (square[0] * 256.0) as i64, sub);
+            self.push_square(&layer.rect, square, tint, key, out);
+        }
+        self.db = Some(db);
+    }
+
+    /// Adds the upgrade mark of an entity at (`x`, `y`) (1/256 tiles) marked for an upgrade to `target` (its
+    /// prototype's name) in `quality` (None: normal), with sort key `sub`. It is the arrow (`upgrade_mark`), the
+    /// target's item icon (of the first item that places it) at `UPGRADE_ICON_SIDE`, both on the entity's position
+    /// plus the arrow's shift, and the target's quality mark when its quality draws one. Each part is left out when
+    /// the database has no picture for it.
+    pub fn place_upgrade_mark(
+        &mut self,
+        x: i64,
+        y: i64,
+        target: Option<&str>,
+        quality: Option<&str>,
+        sub: u16,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let Some(db) = self.db.take() else { return };
+        if let Some(layer) = &db.upgrade_mark {
+            let (centre, key) = deconstruction_mark_at(x, y, layer.shift, sub);
+            self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, [1.0; 4], key, out);
+            let item = target.and_then(|t| db.building.placed_by.get(t)).and_then(|items| items.first());
+            for icon in item.and_then(|i| db.gui.icons.get(i)).into_iter().flatten() {
+                self.push_layer(&icon.rect, centre, [UPGRADE_ICON_SIDE; 2], 0.0, icon.tint, key, out);
+            }
+            if let Some(layer) = quality.and_then(|q| db.quality_marks.get(q)) {
+                let square = upgrade_quality_square(x, y);
+                self.push_square(&layer.rect, square, [1.0; 4], key, out);
+            }
+        }
+        self.db = Some(db);
+    }
+
+    /// Adds a square `square` (x1, y1, x2, y2 in tiles) filled by the picture `rect`, in `tint`.
+    fn push_square(
+        &mut self,
+        rect: &SpriteRect,
+        square: [f64; 4],
+        tint: [f32; 4],
+        key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let centre = ((square[0] + square[2]) / 2.0, (square[1] + square[3]) / 2.0);
+        let size = [(square[2] - square[0]) as f32, (square[3] - square[1]) as f32];
+        self.push_layer(rect, centre, size, 0.0, tint, key, out);
+    }
+
     /// Adds a damaged building's health bar: one pip per entry of `pips`, from `corner` (the bottom left corner
     /// of its selection box, tiles) going right and down, each a `PIP` square. Over the objects, in the order
     /// given; `sub` is the bar's index in the frame. Nothing without the health pictures.
@@ -2279,6 +2357,14 @@ fn collision_mark_at(tile: [i64; 2], shift: [f32; 2], sub: u16) -> ((f64, f64), 
 fn deconstruction_mark_at(x: i64, y: i64, shift: [f32; 2], sub: u16) -> ((f64, f64), SortKey) {
     let centre = (x as f64 / 256.0 + shift[0] as f64, y as f64 / 256.0 + shift[1] as f64);
     (centre, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, x, sub))
+}
+
+/// The square (x1, y1, x2, y2 in tiles) of the quality mark of an upgrade target on an entity at (`x`, `y`)
+/// (1/256 tiles): see `UPGRADE_QUALITY_CORNER` and `UPGRADE_QUALITY_SIDE`.
+fn upgrade_quality_square(x: i64, y: i64) -> [f64; 4] {
+    let x1 = x as f64 / 256.0 + UPGRADE_QUALITY_CORNER[0];
+    let y2 = y as f64 / 256.0 + UPGRADE_QUALITY_CORNER[1];
+    [x1, y2 - UPGRADE_QUALITY_SIDE, x1 + UPGRADE_QUALITY_SIDE, y2]
 }
 
 /// Moves the build preview's sprites `out[start..]` to the display pass: blended in display values after
@@ -3445,6 +3531,22 @@ mod tests {
         assert_eq!(key, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, 256 * 3 + 128, 4));
         let (centre, _) = deconstruction_mark_at(0, 0, [0.25, -0.5], 0);
         assert_eq!(centre, (0.25, -0.5));
+    }
+
+    #[test]
+    fn an_upgrade_targets_quality_mark_sits_0_34_left_and_0_36_above_the_entity() {
+        let close = |got: [f64; 4], want: [f64; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+        // At (0, 0) the square covers x -0.34 to -0.04 and y -0.66 to -0.36.
+        assert!(close(upgrade_quality_square(0, 0), [-0.34, -0.66, -0.04, -0.36]));
+        // At (3, -2) tiles it moves with the entity.
+        assert!(close(upgrade_quality_square(256 * 3, -256 * 2), [2.66, -2.66, 2.96, -2.36]));
+    }
+
+    #[test]
+    fn an_upgrade_arrow_and_its_icon_sit_on_the_entitys_position_plus_the_arrows_shift() {
+        // The arrow's shift moves both the arrow and the icon, which are centred there.
+        let (centre, _) = deconstruction_mark_at(256 * 4, 256, [0.0, -0.71875], 0);
+        assert_eq!(centre, (4.0, 1.0 - 0.71875));
     }
 
     #[test]

@@ -123,6 +123,7 @@ mod tests {
             chiral_half: false,
             related_underground: None,
             max_distance: 0,
+            quality_mark: 1.0,
         };
         let mut entities = HashMap::new();
         entities.insert("offshore-pump".to_string(), proto);

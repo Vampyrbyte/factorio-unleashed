@@ -27,8 +27,8 @@ use crate::control::{FastDrag, same_entity};
 use crate::effects::{DrawnExplosion, DrawnProjectile, Effects, PROJECTILE_LAG};
 use crate::floor_brush::{self, FloorVerdict};
 use crate::graphics::{
-    BodySort, BoxKind, Fluid, Graphics, Placed, SortKey, WallExtras, WireEnds, body_sort, display_placed,
-    position_variation, splitter_tiles, stack_offsets,
+    BodySort, BoxKind, Fluid, GHOST_QUALITY_ALPHA, Graphics, Placed, SortKey, WallExtras, WireEnds, body_sort,
+    display_placed, position_variation, splitter_tiles, stack_offsets,
 };
 use crate::ground::{NearGround, blocking_ids};
 use crate::hand::{Hand, HandStack, Pipette, Slot, Slots, count};
@@ -1988,6 +1988,21 @@ impl Game {
         let mut ghosts: Vec<(u32, &Entity)> = Vec::new();
         // Entities marked for deconstruction in reach, at their positions (1/256 tiles): ghosts too.
         let mut marks: Vec<(i64, i64)> = Vec::new();
+        // Entities marked for an upgrade in reach (not also for deconstruction): their position, the target's
+        // name and the target's quality (None: normal).
+        let mut upgrades: Vec<(i64, i64, Option<&str>, Option<&str>)> = Vec::new();
+        // The quality marks in Alt mode: each one's selection box, prototype name, quality and tint.
+        let alt = self.alt_mode;
+        let mut qmarks: Vec<([f64; 4], &str, &str, [f32; 4])> = Vec::new();
+        // The held preview's quality mark: its own selection box, in the preview's tint.
+        if alt
+            && let (Some(p), Some(t)) = (&self.preview, tints)
+            && let Some(quality) = p.item.quality()
+            && let Some(proto) = w.entity_protos.values().find(|ep| ep.name == p.entity)
+        {
+            let sel = highlight::selection_at(proto.selection, p.dir, p.pos);
+            qmarks.push((sel, p.entity.as_str(), quality, preview_look(p.verdict, p.ghost, &t).tint));
+        }
         // Health bars in reach: each one's corner (the bottom left of its selection box), width and health ratio.
         let mut bars: Vec<((f64, f64), f64, f32)> = Vec::new();
         // The bars' colour thresholds, read before the graphics are borrowed.
@@ -2138,6 +2153,18 @@ impl Game {
                 for e in &chunk.entities {
                     if e.marked {
                         marks.push((e.x, e.y));
+                    } else if let Some((target, quality)) = &e.upgrade {
+                        let name = w.entity_protos.get(target).map(|p| p.name.as_str());
+                        upgrades.push((e.x, e.y, name, quality.as_deref()));
+                    }
+                    // Alt mode: the quality mark of a building or ghost whose quality draws one (a mover has none).
+                    if alt
+                        && let Some(quality) = e.quality.as_deref()
+                        && !(e.unit != 0 && w.movers.contains_key(&e.unit))
+                        && let Some(proto) = w.entity_protos.get(&e.ghost.unwrap_or(e.proto))
+                    {
+                        let tint = if e.ghost.is_some() { [1.0, 1.0, 1.0, GHOST_QUALITY_ALPHA] } else { [1.0; 4] };
+                        qmarks.push((highlight::selection(e, proto), proto.name.as_str(), quality, tint));
                     }
                     // A damaged building (not a ghost, nor a mover, which is boxed where it is drawn) gets a bar.
                     if !w.health.is_empty()
@@ -2365,6 +2392,15 @@ impl Game {
         if let Some(g) = graphics.as_mut() {
             for (i, &(x, y)) in marks.iter().enumerate() {
                 g.place_deconstruction_mark(x, y, u16::try_from(i).unwrap_or(u16::MAX), &mut self.sorted);
+            }
+            // The upgrade marks after them, then the quality marks (see `place_upgrade_mark`).
+            for (j, &(x, y, target, quality)) in upgrades.iter().enumerate() {
+                let sub = u16::try_from(marks.len() + j).unwrap_or(u16::MAX);
+                g.place_upgrade_mark(x, y, target, quality, sub, &mut self.sorted);
+            }
+            for (k, &(sel, name, quality, tint)) in qmarks.iter().enumerate() {
+                let sub = u16::try_from(marks.len() + upgrades.len() + k).unwrap_or(u16::MAX);
+                g.place_quality_mark(name, quality, sel, tint, sub, &mut self.sorted);
             }
         }
         // The health bars, over the entities and the marks (see `place_health_bar`).
@@ -4236,6 +4272,7 @@ mod tests {
             chiral_half: false,
             related_underground: None,
             max_distance: 0,
+            quality_mark: 1.0,
         }
     }
 

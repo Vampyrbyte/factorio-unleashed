@@ -202,6 +202,11 @@ pub struct GraphicsDb {
     /// The red cross on a building marked for deconstruction (`utility-sprites`). The dump gives it no
     /// scale; the game draws it at `DECONSTRUCTION_MARK_SCALE`.
     pub deconstruction_mark: Option<Layer>,
+    /// The icon drawn as a mark on each building of a quality that draws one (`draw_sprite_by_default`), by
+    /// quality name: the icon's first layer (see [`gui::Quality`]). The normal quality has none.
+    pub quality_marks: HashMap<String, Layer>,
+    /// The arrow on a building marked for upgrade (`utility-sprites` `upgrade_mark`), at its own scale and shift.
+    pub upgrade_mark: Option<Layer>,
     /// The health bar's pictures (`utility-sprites`), None unless all four are in the dump.
     pub health_pips: Option<HealthPips>,
     /// The health bar's colour thresholds: green from the second, yellow from the first (see
@@ -249,6 +254,14 @@ impl GraphicsDb {
         let Some(types) = dump.as_object() else { return db };
         db.wire_pictures = WirePictures::from_dump(dump);
         db.gui = gui::GuiDb::from_dump(dump);
+        db.quality_marks = db
+            .gui
+            .qualities
+            .iter()
+            .filter(|(_, q)| q.draws_mark)
+            .filter_map(|(name, q)| Some((name.clone(), q.icon.first()?.clone())))
+            .collect();
+        db.upgrade_mark = cursor::utility_layer(dump, "upgrade_mark");
         db.daytime_lut = DaytimeLut::from_dump(dump);
         db.collision = CollisionDb::from_dump(dump);
         db.building = building::BuildDb::from_dump(dump);
@@ -435,6 +448,24 @@ mod tests {
         assert_eq!(mark.size_tiles(), [1.0, 1.0]);
         assert_eq!(mark.shift, [0.0, 0.0]);
         assert!(GraphicsDb::from_dump(&json!({})).buildability_collision.is_none());
+    }
+
+    #[test]
+    fn from_dump_reads_the_icons_of_the_qualities_that_draw_a_mark_and_the_upgrade_arrow() {
+        let dump = json!({
+            "quality": {
+                "normal": {"color": [1.0, 1.0, 1.0], "draw_sprite_by_default": false, "icon": "n.png", "icon_size": 64},
+                "rare": {"color": [1.0, 0.0, 0.0], "level": 3, "icon": "rare.png", "icon_size": 64},
+                "hidden": {"color": [0.0, 0.0, 0.0], "draw_sprite_by_default": false, "icon": "h.png", "icon_size": 64}
+            },
+            "utility-sprites": {"default": {"upgrade_mark": {"filename": "u.png", "width": 32, "height": 32, "scale": 2.0}}}
+        });
+        let db = GraphicsDb::from_dump(&dump);
+        assert_eq!(db.quality_marks.len(), 1, "only the quality that draws a mark");
+        assert_eq!(db.quality_marks["rare"].rect.file.as_ref(), "rare.png");
+        assert_eq!(db.quality_marks["rare"].rect.w, 64);
+        assert_eq!(db.upgrade_mark.as_ref().map(|m| m.scale), Some(2.0), "the arrow at its own scale");
+        assert!(GraphicsDb::from_dump(&json!({})).quality_marks.is_empty());
     }
 
     #[test]

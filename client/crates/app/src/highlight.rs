@@ -227,9 +227,22 @@ fn position(e: &Entity) -> [f64; 2] {
 
 /// An entity's selection box in the world, as `pick` finds it.
 pub(crate) fn selection(e: &Entity, proto: &EntityProto) -> [f64; 4] {
-    let b = turn_box(proto.selection.map(f64::from), e.dir);
-    let [x, y] = position(e);
-    [b[0] + x, b[1] + y, b[2] + x, b[3] + y]
+    selection_at(proto.selection, e.dir, position(e))
+}
+
+/// A north-facing selection box `selection` turned to `dir` and moved to `pos` (tiles): where an entity at `pos` facing
+/// `dir` is selected.
+pub(crate) fn selection_at(selection: [f32; 4], dir: u8, pos: [f64; 2]) -> [f64; 4] {
+    let b = turn_box(selection.map(f64::from), dir);
+    [b[0] + pos[0], b[1] + pos[1], b[2] + pos[0], b[3] + pos[1]]
+}
+
+/// The square of a quality mark (x1, y1, x2, y2 in tiles) on a building whose selection box is `sel`: its bottom left
+/// corner is the box's bottom left corner, and its side is `0.5 * s` tiles, where `s` is the building's quality mark
+/// scale (`BuildProto::quality_mark`).
+pub(crate) fn quality_mark_square(sel: [f64; 4], s: f64) -> [f64; 4] {
+    let side = 0.5 * s;
+    [sel[0], sel[3] - side, sel[0] + side, sel[3]]
 }
 
 /// An inserter's pickup and drop points in the world, turned by its direction. None if the
@@ -260,6 +273,29 @@ mod tests {
     use unleashed_world::{Chunk, TILES_PER_CHUNK};
 
     use super::*;
+
+    #[test]
+    fn a_quality_mark_sits_on_the_bottom_left_corner_of_the_box_with_side_half_s() {
+        // A 3x3 building (s 1), 2x2 (s 2/3), 1x1 (s 0.5) and a small pole (s 0.75): sides 0.5, 1/3, 0.25, 0.375.
+        let three = [-1.5, -1.5, 1.5, 1.5];
+        assert_eq!(quality_mark_square(three, 1.0), [-1.5, 1.0, -1.0, 1.5]);
+        let two = [-1.0, -1.0, 1.0, 1.0];
+        let s = quality_mark_square(two, 2.0 / 3.0);
+        assert!((s[2] - s[0] - 1.0 / 3.0).abs() < 1e-9 && s[0] == -1.0 && s[3] == 1.0);
+        assert_eq!(quality_mark_square([0.0, 0.0, 1.0, 1.0], 0.5), [0.0, 0.75, 0.25, 1.0]);
+        assert_eq!(quality_mark_square([0.0, 0.0, 1.0, 1.0], 0.75), [0.0, 0.625, 0.375, 1.0]);
+    }
+
+    #[test]
+    fn a_turned_selection_box_is_moved_to_the_position_and_turned() {
+        // A 2x1 box (x -1..1, y -0.5..0.5) turned to east is 1 wide and 2 high, at (10, 20).
+        let sel = [-1.0, -0.5, 1.0, 0.5];
+        assert_eq!(selection_at(sel, 0, [10.0, 20.0]), [9.0, 19.5, 11.0, 20.5]);
+        assert_eq!(selection_at(sel, 4, [10.0, 20.0]), [9.5, 19.0, 10.5, 21.0]);
+        // A 2x1 turned to east: its square is the turned box's bottom left corner (s 0.5, as a 1-tile side gives).
+        let turned = selection_at(sel, 4, [0.0, 0.0]);
+        assert_eq!(quality_mark_square(turned, 0.5), [-0.5, 0.75, -0.25, 1.0]);
+    }
 
     /// The test prototypes: a chest, an inserter (electric), a pole (supply 2.5) and ore.
     struct TestFacts;
