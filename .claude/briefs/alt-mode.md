@@ -77,6 +77,18 @@ In the game with Space Age, hidden, at zoom 2, 1, 0.5 and 0.3: the icons are the
 4. An item, recipe, fluid or quality the client has no picture of leaves its place empty.
 5. A building marked for deconstruction or upgrade keeps its icons.
 
+## AM2b: sizes measured again
+
+Our pictures beside the game's, the game's with Alt mode on and off, and the icons fitted to their files (tank, gear, chests of one and four, modules). Where this differs from **Measured** and AM2, this holds.
+
+1. **A building's own icons** (one, or several on the grid, a splitter's filter too) are drawn at 0.9 of the side given above: `OWN_ICON_SHARE`. Their middles and the grid's step stay, so `own_places` keeps its values and tests; the share is applied to what is drawn there. **Icons in rows** (modules, packs, ammunition) keep `scale`. A filter of a quality alone stays 0.875 of the full side, the red sign its size times the full side.
+2. **The quality mark** goes by the side the icon is drawn at: 0.467 of it square, its left and bottom edges 0.489 of it from the middle. So an own icon's mark stays where it was (0.42 and 0.44 of the full side), and a module's grows. `quality_square(centre, side)` takes the drawn side: side 1 at 0 gives x -0.489 to -0.022, y 0.022 to 0.489.
+3. **The blot** goes by the drawn side too (its own size times it); behind a red sign alone or a quality alone by 0.9 of the full side.
+4. **A splitter's arrows** are smaller than their sprite's own size: 0.635 of it on a splitter (icon scale 0.5), 0.497 on a lane splitter (0.35). Both are `scale` to the power 2/3; use that (`arrow_size(scale) -> f64`, tested on both to 0.01). The visible arrow has its middle on the measured place; the sprite's picture sits 3 of its 64 pixels below its middle, so move the sprite forward (the way the arrow points) by 3/64 of its drawn side.
+5. **Smooth when enlarged:** the game filters these icons when they are drawn larger than their picture; ours come out in blocks (`sharp` in `sprite.wgsl`). A new flag `SPRITE_SMOOTH = 512`, on every piece of Alt mode's icons and on nothing else, samples at `uv` as it is, still kept `inside` its rectangle. Derivatives stay in uniform control flow.
+
+Tests: the numbers above; a module's mark against an own icon's; the flag on every `place_alt` sprite and on no building's; a shader test like those there are for the other flags, if there are any, showing an enlarged two-texel picture blended between the texels with the flag and not without.
+
 ## AM3: the cases
 
 1. **The capture mod:** a `place` entry may have what the scenes below need and doesn't have yet: `"modules": [[slot, name, quality?], ...]`, `"priority": [input, output]` (`"left"`, `"right"`, `"none"`), `"recipe_quality"`, `"filter_mode"`, `"use_filters": true`. `recipe`, `filters`, `insert`, `quality` and `fluid` are there.
