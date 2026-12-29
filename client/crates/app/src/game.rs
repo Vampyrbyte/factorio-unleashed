@@ -1649,19 +1649,16 @@ impl Game {
         (&self.sprites, &self.boxes)
     }
 
-    /// The boxes of the drag in progress: the things its tool takes in the drag's area, each round its selection box,
-    /// then the floor tiles it takes (one tile each, see `area::floor_boxes`), with the picture the tool draws (the
-    /// copy's green box, the not-allowed one for deconstruction). The things are those of `drag_things`. A floor is
-    /// left out when an entity is taken. None without a drag or without build data.
-    fn drag_boxes(&self) -> Option<(BoxKind, Vec<[f64; 4]>)> {
+    /// The boxes of the drag in progress, drawn for what is in the view (`centre`, `half_extent`): the things its tool
+    /// takes in the drag's area, each round its selection box, then the floor tiles it takes (see `drag_shapes`), with
+    /// the picture the tool draws (the copy's green box, the not-allowed one for deconstruction). None without a drag
+    /// or without build data.
+    fn drag_boxes(&self, centre: DVec2, half_extent: DVec2) -> Option<(BoxKind, Vec<[f64; 4]>)> {
         let drag = self.area.drag_view()?;
         let building = building_of(self.graphics.as_ref())?;
-        let things = drag_things(&self.world, building, &self.drawn_cars, drag.rect);
-        let mut boxes = area::boxes(drag.tool, drag.rect, &things);
-        let floors = drag_floors(&self.world, building, drag.rect);
-        let entity_taken = !boxes.is_empty();
-        boxes.extend(area::floor_boxes(drag.tool, drag.rect, &floors, entity_taken));
-        boxes.truncate(area::MAX_BOXES);
+        let view =
+            [centre.x - half_extent.x, centre.y - half_extent.y, centre.x + half_extent.x, centre.y + half_extent.y];
+        let boxes = drag_shapes(&self.world, building, &self.drawn_cars, drag.tool, drag.rect, view);
         let picture = match drag.tool {
             Tool::Copy | Tool::Cut => BoxKind::Copy,
             Tool::Deconstruct => BoxKind::NotAllowed,
@@ -2787,7 +2784,7 @@ impl Game {
             _ => Vec::new(),
         };
         // The drag's boxes, worked out before the graphics are borrowed.
-        let drag_boxes = self.drag_boxes();
+        let drag_boxes = self.drag_boxes(centre, half_extent);
         // A thrown capsule in the hand shows its reach as a circle round the character (see `range_circle`).
         let capsule_reach = range_circle(self.playing, self.held_capsule(), player_pose.map(|p| p.pos));
         if let Some(g) = self.graphics.as_mut() {
@@ -3098,17 +3095,46 @@ fn drag_chunks(world: &World, area: [f64; 4]) -> Vec<(i32, i32)> {
     keys
 }
 
-/// The floor tiles in a drag's area, as `area::floor_boxes` needs them. The laid tiles of the chunks `drag_chunks`
-/// gives, when their name is a floor the player can mine (see `BuildDb::floors`), and the tile ghosts among their
-/// entities. A ghost is at the tile its position is in.
-fn drag_floors(world: &World, building: &BuildDb, area: [f64; 4]) -> Vec<Floor> {
+/// The boxes of a drag over `area`, drawn for what is in `view` (both `[x1, y1, x2, y2]` tiles): the things its tool
+/// takes in the area and the view, the entities and cars, then the floor tiles it takes in both (see `drag_floors`).
+/// A floor is left out when an entity is taken anywhere in the area, in view or not. At most `area::MAX_BOXES`.
+fn drag_shapes(
+    world: &World,
+    building: &BuildDb,
+    cars: &[DrawnCar],
+    tool: Tool,
+    area: [f64; 4],
+    view: [f64; 4],
+) -> Vec<[f64; 4]> {
+    let things = drag_things(world, building, cars, area);
+    let entity_taken = things
+        .iter()
+        .any(|t| area::takes(tool, t.kind, t.player_made, t.ghost, t.minable) && area::inside(t.sel, area));
+    let shown: Vec<Thing> = things.into_iter().filter(|t| area::inside(t.sel, view)).collect();
+    let mut boxes = area::boxes(tool, area, &shown);
+    let floors = drag_floors(world, building, area, view);
+    boxes.extend(area::floor_boxes(tool, area, &floors, entity_taken));
+    boxes.truncate(area::MAX_BOXES);
+    boxes
+}
+
+/// The floor tiles in a drag's area that are also in its view, as `area::floor_boxes` needs them. Only the chunks
+/// where the area and the view meet are looked at, and each tile is tested against the area and the view: nothing when
+/// they don't meet. The laid tiles are those whose name is a floor the player can mine (see `BuildDb::floors`); the
+/// tile ghosts are the entities of the kind `tile-ghost`, at the tile their position is in.
+fn drag_floors(world: &World, building: &BuildDb, area: [f64; 4], view: [f64; 4]) -> Vec<Floor> {
+    let Some(shown) = area::common(area, view) else { return Vec::new() };
     let size = CHUNK_SIZE as i64;
+    let in_both = |tile: [i64; 2]| {
+        let square = [tile[0] as f64, tile[1] as f64, tile[0] as f64 + 1.0, tile[1] as f64 + 1.0];
+        area::inside(square, area) && area::inside(square, view)
+    };
     let mut floors = Vec::new();
-    for key in drag_chunks(world, area) {
+    for key in drag_chunks(world, shown) {
         let Some(chunk) = world.chunks.get(&key) else { continue };
         for (i, &id) in chunk.tiles.iter().enumerate() {
             let tile = [key.0 as i64 * size + i as i64 % size, key.1 as i64 * size + i as i64 / size];
-            if !area::inside([tile[0] as f64, tile[1] as f64, tile[0] as f64 + 1.0, tile[1] as f64 + 1.0], area) {
+            if !in_both(tile) {
                 continue;
             }
             let Some(name) = world.tile_protos.get(&id).map(|t| &t.name) else { continue };
@@ -3119,7 +3145,9 @@ fn drag_floors(world: &World, building: &BuildDb, area: [f64; 4]) -> Vec<Floor> 
         for e in &chunk.entities {
             if world.entity_protos.get(&e.proto).is_some_and(|p| p.kind == TILE_GHOST) {
                 let tile = [e.x.div_euclid(256), e.y.div_euclid(256)];
-                floors.push(Floor { tile, ghost: true, minable: true, in_blueprint: true });
+                if in_both(tile) {
+                    floors.push(Floor { tile, ghost: true, minable: true, in_blueprint: true });
+                }
             }
         }
     }
@@ -5182,14 +5210,34 @@ mod tests {
     #[test]
     fn a_drag_looks_at_the_chunks_next_to_its_area_in_either_walk() {
         let (mut world, db) = drag_world();
-        // Ten empty chunks more: the area's chunks are fewer than the loaded ones, so the lookup takes the other path.
+        // A chest in the chunk to the west, whose box reaches into the area from its position at (-0.3, 2).
+        world.chunks.insert((-1, 0), Chunk { tiles: vec![], entities: vec![entity_at(10, -0.3, 2.0, None)] });
+        let area = [0.0, 0.0, 8.0, 8.0];
+        // Three loaded chunks against the nine the area's margin asks for: the loaded chunks are walked.
+        assert_eq!(drag_things(&world, &db, &[], area).len(), 4, "walked: the neighbour's chest is found");
+        // Ten empty chunks more: now the chunks are looked up one by one, and the neighbour is still found.
         for x in 0..10 {
             world.chunks.insert((x, 20), Chunk { tiles: vec![], entities: vec![] });
         }
-        let area = [0.0, 0.0, 8.0, 8.0];
-        assert_eq!(drag_things(&world, &db, &[], area).len(), 3, "the chest, its ghost and the tree");
+        assert_eq!(drag_things(&world, &db, &[], area).len(), 4, "looked up: the neighbour's chest is found");
         let far = [100.0, 100.0, 101.0, 101.0];
         assert_eq!(drag_things(&world, &db, &[], far).len(), 1, "the chest far off");
+    }
+
+    #[test]
+    fn a_building_out_of_view_gives_no_box_but_still_keeps_the_laid_floor_out_of_the_copy() {
+        let (mut world, mut db) = drag_world();
+        world.tile_protos.insert(1, TileProto { name: "stone-path".into(), map_colour: [0, 0, 0] });
+        db.floors.insert("stone-path".into(), true);
+        let mut tiles = vec![0u32; TILES_PER_CHUNK];
+        tiles[0] = 1;
+        world.chunks.get_mut(&(0, 0)).expect("the near chunk").tiles = tiles;
+        let area = [0.0, 0.0, 8.0, 8.0];
+        // Only the laid tile at (0, 0) is in view. The chest at (2, 2) is in the area, so the copy takes it and the floor
+        // stays out, though the chest isn't drawn.
+        let view = [0.0, 0.0, 1.0, 1.0];
+        assert!(drag_shapes(&world, &db, &[], Tool::Copy, area, view).is_empty(), "no box, and no floor");
+        assert_eq!(drag_shapes(&world, &db, &[], Tool::Copy, area, area).len(), 2, "in view, the chest and its ghost");
     }
 
     #[test]
@@ -5216,7 +5264,7 @@ mod tests {
         let area = [0.0, 0.0, 8.0, 8.0];
         assert_eq!(drag_things(&world, &db, &[], area).len(), 3, "the tile ghost is no thing");
         assert_eq!(
-            drag_floors(&world, &db, area),
+            drag_floors(&world, &db, area, area),
             vec![
                 Floor { tile: [5, 5], ghost: false, minable: true, in_blueprint: true },
                 Floor { tile: [4, 4], ghost: true, minable: true, in_blueprint: true },

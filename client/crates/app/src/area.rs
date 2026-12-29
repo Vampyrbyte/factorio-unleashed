@@ -87,6 +87,12 @@ pub fn inside(sel: [f64; 4], area: [f64; 4]) -> bool {
     sel[0] < area[2] && sel[2] > area[0] && sel[1] < area[3] && sel[3] > area[1]
 }
 
+/// The part of `a` that is also in `b`, or None when they don't overlap (in the sense of [`inside`]). Where `a` is a
+/// point, it is in `b` only strictly inside it, so a point at an edge gives None.
+pub fn common(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
+    inside(a, b).then(|| [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])])
+}
+
 /// Prototype types the copy and cut tools leave alone: cars and rolling stock.
 const COPY_LEAVES: [&str; 6] = ["car", "spider-vehicle", "locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon"];
 
@@ -414,15 +420,16 @@ pub fn is_shortcut(kb: &Keybinds, input: Input, mods: Mods) -> bool {
     [Control::Copy, Control::Cut, Control::Paste, Control::Deconstruct].into_iter().any(|c| kb.pressed(c, input, mods))
 }
 
-/// The controls an area tool's press passes through to: the tools' own keys, the clear and pipette keys, the turns and
-/// flips, the quickbar (see `stops_at_tool`), walking, shooting and zoom.
-const PASS: [Control; 19] = [
+/// The controls an area tool's press passes through to: the tools' own keys, the clear, pipette and pick-up keys, the
+/// turns and flips, the quickbar (see `stops_at_tool`), walking, shooting and zoom.
+const PASS: [Control; 20] = [
     Control::Copy,
     Control::Cut,
     Control::Paste,
     Control::Deconstruct,
     Control::ClearCursor,
     Control::Pipette,
+    Control::PickItems,
     Control::Rotate,
     Control::ReverseRotate,
     Control::FlipHorizontal,
@@ -1030,6 +1037,8 @@ mod tests {
         assert!(!stops_at_tool(&rotate, back, none), "rotate on the back button passes");
         let clear = Keybinds::parse("[controls]\nclear-cursor=mouse-button-4\n");
         assert!(!stops_at_tool(&clear, back, none), "clear-cursor on the back button passes");
+        let pick = Keybinds::parse("[controls]\npick-items=mouse-button-4\n");
+        assert!(!stops_at_tool(&pick, back, none), "pick-items on the back button passes");
         let kb = Keybinds::parse("");
         assert!(stops_at_tool(&kb, back, none), "an unbound back button stops");
         assert!(stops_at_tool(&rotate, Input::Mouse(MouseButton::Middle), none), "a middle press stops");
@@ -1160,6 +1169,28 @@ mod tests {
     fn floors_outside_the_area_have_no_box() {
         let area = [0.0, 0.0, 4.0, 4.0];
         assert!(floor_boxes(Tool::Copy, area, &[laid(4, 4), ghost(-1, 0)], false).is_empty());
+    }
+
+    #[test]
+    fn the_part_of_an_area_in_a_view_is_none_when_apart_or_touching() {
+        assert_eq!(common([0.0, 0.0, 1.0, 1.0], [2.0, 2.0, 3.0, 3.0]), None, "apart");
+        assert_eq!(common([0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 2.0, 1.0]), None, "touching an edge");
+    }
+
+    #[test]
+    fn a_point_is_in_a_view_only_strictly_inside_it() {
+        let view = [0.0, 0.0, 1.0, 1.0];
+        assert_eq!(common([0.5, 0.5, 0.5, 0.5], view), Some([0.5, 0.5, 0.5, 0.5]), "a point inside");
+        assert_eq!(common([1.0, 0.5, 1.0, 0.5], view), None, "a point on the edge");
+    }
+
+    #[test]
+    fn one_inside_the_other_gives_the_smaller_either_way() {
+        let small = [1.0, 1.0, 2.0, 2.0];
+        let big = [0.0, 0.0, 4.0, 4.0];
+        assert_eq!(common(small, big), Some(small));
+        assert_eq!(common(big, small), Some(small));
+        assert_eq!(common([0.0, 0.0, 2.0, 4.0], [1.0, -1.0, 3.0, 2.0]), Some([1.0, 0.0, 2.0, 2.0]), "partly over");
     }
 
     #[test]
