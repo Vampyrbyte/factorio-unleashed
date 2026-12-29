@@ -83,7 +83,7 @@ use floor_brush::FloorVerdict;
 use game::{Game, pose_velocity, slots_of};
 use hand::{Hand, Slot, count, footprint};
 use input_script::{ClickKey, ComparatorSpot, Script, SettingSpot, Step};
-use keybinds::{Control, Input, Keybinds, Mods};
+use keybinds::{AltKey, Control, Input, Keybinds, Mods, is_bound_input};
 use machine::{Accept, Kind, Machine};
 use placement::Preview;
 use pole_drag::PoleDrag;
@@ -368,6 +368,11 @@ struct App {
     follow: bool,
     /// The user's keybinds.
     keybinds: Keybinds,
+    /// The show-info key's switch of Alt mode (see `AltKey`).
+    alt_key: AltKey,
+    /// The key event being handled is one the window made itself (`is_synthetic`, on a focus change): it doesn't
+    /// count for Alt mode.
+    synthetic_key: bool,
     /// Held input and what was sent for it.
     controls: Controls,
     /// `--input-script`: the steps the client plays, once the game is ready.
@@ -584,6 +589,8 @@ impl App {
             game: None,
             follow: true,
             keybinds: Keybinds::parse(""),
+            alt_key: AltKey::default(),
+            synthetic_key: false,
             controls: Controls::default(),
             error: None,
         }
@@ -1806,8 +1813,32 @@ impl App {
         self.input(Input::Key(code), pressed);
     }
 
+    /// Alt mode's switch, first of all: the show-info key going down arms it, and going up while armed switches
+    /// Alt mode (logged). Any other press disarms it. Nothing switches with a text field taking the keys, while
+    /// spectating, or for a key the window made itself. Modifiers aren't looked at, and nothing is consumed: the
+    /// input goes on to the others as before.
+    fn alt_step(&mut self, input: Input, pressed: bool) {
+        if self.synthetic_key {
+            return;
+        }
+        let blocked =
+            self.opts.spectate || self.dialog_typing() || (self.character_covers() && self.inventory.search_typing());
+        if blocked {
+            self.alt_key.disarm();
+            return;
+        }
+        let its_key = self.keybinds.bindings(Control::ShowInfo).iter().any(|b| is_bound_input(b.input, input));
+        if self.alt_key.step(its_key, pressed)
+            && let Some(game) = self.game.as_mut()
+        {
+            game.alt_mode = !game.alt_mode;
+            log::info!("alt mode {}", if game.alt_mode { "on" } else { "off" });
+        }
+    }
+
     /// Acts on a key, mouse button or wheel turn as the user's keybinds say.
     fn input(&mut self, input: Input, pressed: bool) {
+        self.alt_step(input, pressed);
         let mods = self.mods();
         // While dead, only the Respawn button works (the plain left button, whatever the keybinds); other
         // presses do nothing. Letting go still works.
@@ -3811,6 +3842,8 @@ impl App {
                     self.group = Some(open);
                 }
             }
+            // The Alt key is no press a dialog takes (see `dialog_route`).
+            Input::Alt => {}
             Input::Key(code) => match code {
                 KeyCode::Escape => match self.request.as_mut() {
                     // Escape closes the quality bar's open list first, then the dialog.
@@ -4150,7 +4183,7 @@ impl App {
                 Some(button)
             }
             Input::WheelUp | Input::WheelDown => return self.gate_hit().is_none(),
-            Input::Key(_) => None,
+            Input::Key(_) | Input::Alt => None,
         };
         if !pressed {
             return false;
@@ -4926,12 +4959,14 @@ impl ApplicationHandler for App {
             }
             // With a script, the window's own modifiers, pointer and focus don't disturb it.
             WindowEvent::ModifiersChanged(m) if self.script.is_none() => self.modifiers = m.state(),
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     // A press (a repeat too) goes to the search field first, while the keyboard is in it.
                     let typed = event.state == ElementState::Pressed && self.typed(Some(code), event.text.as_deref());
                     if !typed && !event.repeat {
+                        self.synthetic_key = is_synthetic;
                         self.key(code, event.state == ElementState::Pressed, event_loop);
+                        self.synthetic_key = false;
                     }
                 }
             }
@@ -4953,6 +4988,7 @@ impl ApplicationHandler for App {
             // A script holds its controls whatever the compositor's focus does.
             WindowEvent::Focused(false) if self.script.is_some() => {}
             WindowEvent::Focused(false) => {
+                self.alt_key.disarm();
                 self.controls.release_all();
                 self.camera.keys = PanKeys::default();
                 self.dragging = false;

@@ -73,6 +73,8 @@ pub enum Control {
     UseItem,
     /// Put the keyboard into the character window's search field (Ctrl + F by default), while the window is open.
     FocusSearch,
+    /// Alt mode: tap the key to switch it on or off (Alt by default, either Alt key).
+    ShowInfo,
     /// quick-bar-button-1 to 10: the number (1-10).
     QuickBar(u8),
 }
@@ -93,7 +95,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 47] = [
+    pub const ALL: [Control; 48] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -131,6 +133,7 @@ impl Control {
         Control::OpenGui,
         Control::UseItem,
         Control::FocusSearch,
+        Control::ShowInfo,
         Control::QuickBar(1),
         Control::QuickBar(2),
         Control::QuickBar(3),
@@ -183,6 +186,7 @@ impl Control {
             Control::OpenGui => "open-gui",
             Control::UseItem => "use-item",
             Control::FocusSearch => "focus-search",
+            Control::ShowInfo => "show-info",
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
@@ -208,6 +212,14 @@ pub enum Input {
     Mouse(MouseButton),
     WheelUp,
     WheelDown,
+    /// Either Alt key, as the binding `ALT` names it (a key press of either one is `is_bound_input`'s match).
+    Alt,
+}
+
+/// Whether the input `input` is the one a binding `bound` names: the same input, or either Alt key for the binding
+/// `ALT`. Modifiers are not looked at.
+pub fn is_bound_input(bound: Input, input: Input) -> bool {
+    bound == input || (bound == Input::Alt && matches!(input, Input::Key(KeyCode::AltLeft | KeyCode::AltRight)))
 }
 
 /// One binding: an input with the modifiers that must be held with it.
@@ -253,6 +265,7 @@ pub fn describe(b: &Binding) -> String {
         Input::Mouse(m) => format!("mouse {m:?}"),
         Input::WheelUp => "wheel up".to_string(),
         Input::WheelDown => "wheel down".to_string(),
+        Input::Alt => "ALT".to_string(),
         Input::Key(k) => {
             let name = format!("{k:?}");
             name.strip_prefix("Key").or_else(|| name.strip_prefix("Digit")).unwrap_or(&name).to_string()
@@ -271,6 +284,7 @@ fn parse_input(name: &str) -> Option<Input> {
         "mouse-button-5" => Input::Mouse(MouseButton::Forward),
         "mouse-wheel-up" => Input::WheelUp,
         "mouse-wheel-down" => Input::WheelDown,
+        "ALT" => Input::Alt,
         _ => Input::Key(parse_key(name)?),
     })
 }
@@ -392,7 +406,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 47] = [
+const DEFAULTS: [(&str, &str, &str); 48] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -430,6 +444,7 @@ const DEFAULTS: [(&str, &str, &str); 47] = [
     ("open-gui", "mouse-button-1", ""),
     ("use-item", "mouse-button-2", ""),
     ("focus-search", "CONTROL + F", ""),
+    ("show-info", "ALT", ""),
     ("quick-bar-button-1", "1", ""),
     ("quick-bar-button-2", "2", ""),
     ("quick-bar-button-3", "3", ""),
@@ -562,6 +577,37 @@ impl Keybinds {
     /// reverse-rotate, toggle-map, zoom).
     pub fn pressed(&self, c: Control, input: Input, mods: Mods) -> bool {
         self.bindings(c).iter().any(|b| b.input == input && b.mods == mods)
+    }
+}
+
+/// Alt mode's switch (the show-info control): armed by its key going down, it switches Alt mode when the key goes up
+/// while still armed. A press of anything else (a key, a button or a wheel notch) disarms it, so Alt with a click or
+/// a turn of the wheel does not switch.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AltKey {
+    armed: bool,
+}
+
+impl AltKey {
+    /// One input going down (`pressed`) or up. `its_key`: the input is the show-info key. True when Alt mode switches
+    /// (its key went up while armed).
+    pub fn step(&mut self, its_key: bool, pressed: bool) -> bool {
+        if its_key {
+            if pressed {
+                self.armed = true;
+                return false;
+            }
+            return std::mem::take(&mut self.armed);
+        }
+        if pressed {
+            self.armed = false;
+        }
+        false
+    }
+
+    /// Disarms it: the window lost the focus, or a text field or a spectator has the keys.
+    pub fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
@@ -827,5 +873,72 @@ mod tests {
             assert!(!names[..i].contains(name), "{name} is named twice");
             assert_eq!(DEFAULTS[i].0, *name);
         }
+    }
+
+    #[test]
+    fn alt_is_read_alone_and_either_alt_key_is_read_as_before() {
+        assert_eq!(parse_binding("ALT"), Some(Binding { mods: Mods::default(), input: Input::Alt }));
+        assert_eq!(parse_binding("LALT").map(|b| b.input), Some(key(KeyCode::AltLeft)));
+        assert_eq!(parse_binding("RALT").map(|b| b.input), Some(key(KeyCode::AltRight)));
+        assert_eq!(describe(&parse_binding("ALT").unwrap()), "ALT");
+        assert_eq!(
+            parse_binding("CONTROL + ALT"),
+            Some(Binding { mods: Mods { control: true, ..Mods::default() }, input: Input::Alt })
+        );
+    }
+
+    #[test]
+    fn show_info_is_alt_by_default_and_follows_the_config() {
+        let kb = Keybinds::parse("");
+        assert_eq!(kb.bindings(Control::ShowInfo), &[Binding { mods: Mods::default(), input: Input::Alt }]);
+        assert_eq!(Control::from_name("show-info"), Some(Control::ShowInfo));
+        let rebound = Keybinds::parse("[controls]\nshow-info=F4\n");
+        assert_eq!(rebound.bindings(Control::ShowInfo), &[Binding { mods: Mods::default(), input: key(KeyCode::F4) }]);
+    }
+
+    #[test]
+    fn either_alt_key_is_the_alt_binding_and_nothing_else_is() {
+        assert!(is_bound_input(Input::Alt, key(KeyCode::AltLeft)));
+        assert!(is_bound_input(Input::Alt, key(KeyCode::AltRight)));
+        assert!(is_bound_input(Input::Alt, Input::Alt), "the script's tap");
+        assert!(!is_bound_input(Input::Alt, key(KeyCode::ControlLeft)));
+        assert!(!is_bound_input(Input::Alt, Input::WheelUp));
+        assert!(is_bound_input(key(KeyCode::AltLeft), key(KeyCode::AltLeft)));
+        assert!(!is_bound_input(key(KeyCode::AltLeft), key(KeyCode::AltRight)), "LALT is not RALT");
+    }
+
+    #[test]
+    fn a_tap_of_the_alt_key_switches_and_anything_pressed_while_it_is_down_does_not() {
+        let mut alt = AltKey::default();
+        assert!(!alt.step(true, true), "down arms it");
+        assert!(alt.step(true, false), "up while armed switches");
+        assert!(!alt.step(true, false), "an up when not armed does nothing");
+
+        alt.step(true, true);
+        alt.step(false, true);
+        assert!(!alt.step(true, false), "a key pressed while Alt is down disarms it");
+        alt.step(true, true);
+        assert!(!alt.step(false, false), "letting another key go doesn't disarm");
+        assert!(alt.step(true, false), "and the Alt release still switches");
+    }
+
+    #[test]
+    fn a_click_or_a_wheel_notch_while_alt_is_down_disarms_it() {
+        // The main loop passes a button or a wheel notch as an input that isn't the key: a press of it is `step(false, true)`.
+        let mut alt = AltKey::default();
+        alt.step(true, true);
+        alt.step(false, true);
+        assert!(!alt.step(true, false), "a button press");
+        alt.step(true, true);
+        alt.step(false, true);
+        assert!(!alt.step(true, false), "a wheel notch");
+    }
+
+    #[test]
+    fn losing_the_focus_disarms_the_alt_key() {
+        let mut alt = AltKey::default();
+        alt.step(true, true);
+        alt.disarm();
+        assert!(!alt.step(true, false));
     }
 }

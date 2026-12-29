@@ -203,6 +203,9 @@ pub struct Game {
     walk: WalkPredictor,
     /// The client plays (sends input and predicts): false for `--spectate` and offscreen.
     pub playing: bool,
+    /// Alt mode, switched by the show-info key (see `keybinds::AltKey`). Off at the start. What it shows is drawn by
+    /// the quality marks.
+    pub alt_mode: bool,
     /// The entity the cursor is on, boxed in the scene (set by the app each frame).
     pub hovered: Option<Picked>,
     /// What the hand holds to build with (the quickbar, pipette, rotate and flip; see `hand`).
@@ -335,6 +338,7 @@ impl Game {
             glide_movers: true,
             walk: Default::default(),
             playing: true,
+            alt_mode: false,
             hovered: None,
             hand: Hand::default(),
             hand_pending: None,
