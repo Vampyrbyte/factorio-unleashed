@@ -46,7 +46,7 @@ pub enum Pict<'a> {
     AnyQuality,
     /// The red sign of a blacklist, over its icon.
     Sign,
-    /// A yellow arrow, turned by the piece's `turn`. It is drawn at its own size.
+    /// A yellow arrow, turned by the piece's `turn`. Its size goes by the splitter's icon scale (see [`arrow_size`]).
     Arrow,
 }
 
@@ -239,7 +239,7 @@ fn place_icon<'a>(out: &mut Vec<Piece<'a>>, icons: &AltIcons, item: &OwnIcon<'a>
 }
 
 /// A splitter's own marks: its filter over the output's side, or the output's arrow when it has no filter, and the
-/// input's arrow. The filter's side is the building's icon side.
+/// input's arrow. The filter is drawn as the building's other own icons are.
 fn splitter<'a>(
     out: &mut Vec<Piece<'a>>,
     b: &Building<'a>,

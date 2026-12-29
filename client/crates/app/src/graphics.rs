@@ -3826,7 +3826,8 @@ mod tests {
     }
 
     /// A `Graphics` whose Alt-mode pictures are all loaded: the blot, the sign, the arrow and the any-quality sprite,
-    /// and one 32 pixel picture for every item, recipe, fluid and quality the tests name. Each is a copy of the arrow.
+    /// and one 32 pixel picture for every item, recipe, fluid and quality the tests name. Each is a copy of the arrow;
+    /// the any-quality one has the size and scale of the game's.
     fn alt_graphics() -> Graphics {
         let pic = |file: &str| json!({"filename": file, "width": 32, "height": 32});
         let dump = json!({"utility-sprites": {"default": {
@@ -3842,7 +3843,10 @@ mod tests {
         db.gui.icons.insert("iron-plate".into(), vec![layer.clone()]);
         db.gui.icons.insert("gear".into(), vec![layer.clone()]);
         db.gui.recipe_icons.insert("gear".into(), vec![layer.clone()]);
-        db.gui.any_quality = vec![layer.clone()];
+        // As the game's: 64 pixels at scale 0.25, so half a tile until it is fitted to its square.
+        let mut any = layer.clone();
+        (any.rect.w, any.rect.h, any.scale) = (64, 64, 0.25);
+        db.gui.any_quality = vec![any];
         db.gui.qualities.insert(
             "normal".into(),
             unleashed_assets::gui::Quality {
@@ -3912,6 +3916,32 @@ mod tests {
         // The mark is the last sprite: 0.467 of the icon's drawn side (0.9 of 1), so 0.4203 square.
         let (_, mark) = out.last().expect("the any-quality mark");
         assert!((mark.size[0] - 0.4203).abs() < 1e-3 && (mark.size[1] - 0.4203).abs() < 1e-3, "{:?}", mark.size);
+        // Its left and bottom edges are 0.489 of the drawn side from the icon's middle.
+        let [x, y] = corner_of(mark);
+        assert!((x + 0.4401).abs() < 1e-3 && (y - 0.0198).abs() < 1e-3, "({x}, {y})");
+    }
+
+    /// A sprite's north-west corner in tiles.
+    fn corner_of(s: &SpriteInstance) -> [f32; 2] {
+        [s.tile[0] as f32 + s.offset[0], s.tile[1] as f32 + s.offset[1]]
+    }
+
+    #[test]
+    fn a_splitters_arrow_is_moved_forward_by_its_pictures_sink() {
+        let mut g = alt_graphics();
+        let view = AltView::Splitter {
+            filter: None,
+            input: unleashed_protocol::Side::Left,
+            output: unleashed_protocol::Side::None,
+        };
+        let mut out = Vec::new();
+        assert!(g.place_alt(&alt_building(&view), &mut out), "the input's arrow is shown");
+        assert_eq!(out.len(), 1);
+        let s = &out[0].1;
+        // The building's icon scale is 1, so the arrow is one tile square, with its visible middle at (-0.5, 0.25).
+        assert!((s.size[0] - 1.0).abs() < 1e-4 && (s.size[1] - 1.0).abs() < 1e-4, "{:?}", s.size);
+        let [x, y] = corner_of(s);
+        assert!((x + 1.0).abs() < 1e-4 && (y - (0.25 - 3.0 / 64.0 - 0.5)).abs() < 1e-4, "({x}, {y})");
     }
 
     #[test]
