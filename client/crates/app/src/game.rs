@@ -3217,10 +3217,10 @@ fn preview_look(v: Verdict, ghost_build: bool, t: &PreviewTints) -> PreviewLook 
     }
 }
 
-/// Whether a prototype of type `kind` is a mover (a car or rolling stock, by type). Movers get no quality mark, on the
+/// Whether a prototype of type `kind` is a mover (a car, a spider vehicle or rolling stock, by type). Movers get no quality mark, on the
 /// held preview either (the rest of the world's movers are left out by their unit, see the entity loop).
 fn is_mover_type(kind: &str) -> bool {
-    kind == "car" || ROLLING_STOCK.contains(&kind)
+    matches!(kind, "car" | "spider-vehicle") || ROLLING_STOCK.contains(&kind)
 }
 
 /// The tint of one floor tile's preview: what the floor can do there. Out of reach it is the too-far
@@ -4338,8 +4338,9 @@ mod tests {
     }
 
     #[test]
-    fn a_car_and_rolling_stock_are_movers_by_type_and_nothing_else_is() {
+    fn vehicles_and_rolling_stock_are_movers_by_type_and_nothing_else_is() {
         assert!(is_mover_type("car"));
+        assert!(is_mover_type("spider-vehicle"));
         assert!(is_mover_type("locomotive"));
         assert!(is_mover_type("cargo-wagon"));
         assert!(!is_mover_type("assembling-machine"));
