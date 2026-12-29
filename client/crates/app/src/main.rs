@@ -2242,6 +2242,10 @@ impl App {
         if let Some(line) = hand_line(&before, &game.hand, &game.world.main_slots) {
             log::info!("{line}");
         }
+        // An item the keys put in the hand (a quickbar key) puts the area tool away at once.
+        if game.hand.item.is_some() {
+            game.area.put_away();
+        }
     }
 
     /// Whether `--exit-after` has passed, `now` being after the first frame was presented.
@@ -2360,8 +2364,6 @@ impl App {
         let mut dead = None;
         if let Some(game) = self.game.as_mut() {
             ticks = game.animation_ticks(now);
-            // The area tool's drag corner follows the cursor's place in the world, over the interface too.
-            game.area.corner = self.camera.screen_to_world(self.cursor, viewport).into();
             if let Some(p) = game.update(renderer) {
                 self.camera.jump_to(p);
             }
@@ -2372,6 +2374,8 @@ impl App {
             if self.ui.is_none() {
                 self.ui = game.interface_install().map(|install| ui::Ui::new(install, self.language.clone()));
             }
+            // Whether the interface's quads changed; the area tool's border joins them below, once the camera is final.
+            let mut ui_changed = false;
             if let Some(ui) = self.ui.as_mut() {
                 ui.update(renderer);
                 ui.flush();
@@ -2654,17 +2658,6 @@ impl App {
                     || !self.request_quads.is_empty()
                     || !self.request_list.is_empty()
                     || !self.dialog_quads.is_empty();
-                // A drag's border over the world and under the windows, in its tool's colour.
-                let border = match (game.area.drag_view(), game.area_borders()) {
-                    (Some(view), Some(borders)) => {
-                        let [x1, y1, x2, y2] = view.rect;
-                        let a = self.camera.world_to_screen(DVec2::new(x1, y1), viewport);
-                        let b = self.camera.world_to_screen(DVec2::new(x2, y2), viewport);
-                        Some(([a.x, a.y, b.x, b.y], area::border_colour(&borders, view.tool, view.cancel)))
-                    }
-                    _ => None,
-                };
-                changed |= self.area_border.update(ui, renderer, border, window.scale_factor());
                 // The item in the hand hangs at the mouse while the mouse is over the interface. An area tool held
                 // shows its item by the cursor, over the world too.
                 let held_item = game.hand.item.as_ref().zip(over_ui.then_some([self.cursor.x, self.cursor.y]));
@@ -2686,27 +2679,7 @@ impl App {
                     main: &game.world.main_slots,
                 };
                 changed |= self.tooltip.update(ui, renderer, game.gui_db().zip(game.words()), &tip_view);
-                if changed {
-                    let quads = [
-                        self.area_border.quads(),
-                        self.inventory.quads(),
-                        self.chest.quads(),
-                        self.equipment_window.quads(),
-                        self.chooser.quads(),
-                        self.picker_window.quads(),
-                        self.request_window.quads(),
-                        self.request_quads.as_slice(),
-                        self.dialog_quads.as_slice(),
-                        self.bar.quads(),
-                        self.craft_queue.quads(),
-                        self.picker_window.list_quads(),
-                        self.request_list.as_slice(),
-                        self.hand_item.quads(),
-                        self.tooltip.quads(),
-                    ]
-                    .concat();
-                    renderer.set_ui(&quads);
-                }
+                ui_changed = changed;
             }
             // Dying lets go of the controls, closes the map and empties the hand, once.
             let is_dead = game.world.dead.is_some();
@@ -2841,6 +2814,43 @@ impl App {
                 && let Some(pose) = pose
             {
                 self.camera.follow_now(DVec2::from(pose.pos), pose_velocity(&pose), dt);
+            }
+            // The area tool's drag corner follows the cursor's place in the world, over the interface too. The border
+            // is worked out with the camera the scene is drawn with, so after the camera has followed.
+            game.area.corner = self.camera.screen_to_world(self.cursor, viewport).into();
+            // A drag's border over the world and under the windows, in its tool's colour.
+            let border = match (game.area.drag_view(), game.area_borders()) {
+                (Some(view), Some(borders)) => {
+                    let [x1, y1, x2, y2] = view.rect;
+                    let a = self.camera.world_to_screen(DVec2::new(x1, y1), viewport);
+                    let b = self.camera.world_to_screen(DVec2::new(x2, y2), viewport);
+                    Some(([a.x, a.y, b.x, b.y], area::border_colour(&borders, view.tool, view.cancel)))
+                }
+                _ => None,
+            };
+            if let Some(ui) = self.ui.as_mut() {
+                ui_changed |= self.area_border.update(ui, renderer, border, window.scale_factor());
+                if ui_changed {
+                    let quads = [
+                        self.area_border.quads(),
+                        self.inventory.quads(),
+                        self.chest.quads(),
+                        self.equipment_window.quads(),
+                        self.chooser.quads(),
+                        self.picker_window.quads(),
+                        self.request_window.quads(),
+                        self.request_quads.as_slice(),
+                        self.dialog_quads.as_slice(),
+                        self.bar.quads(),
+                        self.craft_queue.quads(),
+                        self.picker_window.list_quads(),
+                        self.request_list.as_slice(),
+                        self.hand_item.quads(),
+                        self.tooltip.quads(),
+                    ]
+                    .concat();
+                    renderer.set_ui(&quads);
+                }
             }
             game.follow_camera(self.camera.centre, half_extent);
             lighting = game.scene(self.camera.centre, half_extent, ticks).2;
@@ -5150,11 +5160,12 @@ impl ApplicationHandler for App {
                 self.dragging = false;
                 self.equipment_drag = None;
                 self.logistics_drag = None;
-                // The area tools' drag and paste go with the focus.
+                // The area tools' drag and paste go with the focus, and the shortcuts' keys with their releases.
                 if let Some(game) = self.game.as_mut() {
                     game.area.drag = None;
                     game.area.pasting = None;
                 }
+                self.area_keys.clear();
                 self.modifiers = ModifiersState::empty();
                 // The bar and the window forget the buttons they took: their releases may never come.
                 self.bar_held.forget();

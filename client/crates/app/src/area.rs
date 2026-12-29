@@ -383,11 +383,34 @@ pub fn is_shortcut(kb: &Keybinds, input: Input, mods: Mods) -> bool {
     [Control::Copy, Control::Cut, Control::Paste, Control::Deconstruct].into_iter().any(|c| kb.pressed(c, input, mods))
 }
 
-/// The world's controls that a press doesn't reach while an area tool is held: mining, picking up, opening, the
-/// use-item key, fast transfer, the settings' copy and paste, and the drop.
-const WORLD_CONTROLS: [Control; 9] = [
+/// The controls an area tool's press passes through to: the tools' own keys, the clear and pipette keys, the turns and
+/// flips, the quickbar (see `stops_at_tool`), walking, shooting and zoom.
+const PASS: [Control; 19] = [
+    Control::Copy,
+    Control::Cut,
+    Control::Paste,
+    Control::Deconstruct,
+    Control::ClearCursor,
+    Control::Pipette,
+    Control::Rotate,
+    Control::ReverseRotate,
+    Control::FlipHorizontal,
+    Control::FlipVertical,
+    Control::MoveUp,
+    Control::MoveDown,
+    Control::MoveLeft,
+    Control::MoveRight,
+    Control::ShootEnemy,
+    Control::ShootSelected,
+    Control::NextWeapon,
+    Control::ZoomIn,
+    Control::ZoomOut,
+];
+
+/// The world's controls that a press doesn't reach while an area tool is held: mining, opening, the use-item key,
+/// fast transfer, the settings' copy and paste, and the drop. Picking up is not one: F picks up with a tool in the hand.
+const WORLD_CONTROLS: [Control; 8] = [
     Control::Mine,
-    Control::PickItems,
     Control::OpenGui,
     Control::UseItem,
     Control::FastTransfer,
@@ -397,24 +420,31 @@ const WORLD_CONTROLS: [Control; 9] = [
     Control::DropCursor,
 ];
 
-/// Whether a press stops at the area tool held in the hand: any mouse button, and a key or wheel turn bound to one of
-/// the world's controls. The walking, shooting, zoom, quickbar and tool keys don't stop; nor does a release, which the
-/// caller asks about only for presses.
+/// Whether a press stops at the area tool held in the hand. A press bound to one of `PASS` (or a quickbar key) never
+/// stops. Otherwise a mouse button always stops, and a key or wheel turn stops when it is bound to one of the world's
+/// controls. A release is not asked about: the caller asks only for presses.
 pub fn stops_at_tool(kb: &Keybinds, input: Input, mods: Mods) -> bool {
+    let passes = PASS.into_iter().chain((1..=10).map(Control::QuickBar)).any(|c| kb.pressed(c, input, mods));
+    if passes {
+        return false;
+    }
     matches!(input, Input::Mouse(_)) || WORLD_CONTROLS.into_iter().any(|c| kb.pressed(c, input, mods))
 }
 
 /// The movement keys whose press was an area shortcut. Alt + D walks with D, but the D of the shortcut doesn't walk:
-/// the key walks again once it has been let go and pressed anew.
+/// the key walks again once it has been let go and pressed anew, or pressed again without a shortcut.
 #[derive(Debug, Clone, Default)]
 pub struct Shortcuts {
     keys: Vec<Input>,
 }
 
 impl Shortcuts {
-    /// A press of `input`; `shortcut` says whether the press was an area shortcut.
+    /// A press of `input`; `shortcut` says whether the press was an area shortcut. A press that is no shortcut frees
+    /// the key, so it walks again even without a release before it.
     pub fn pressed(&mut self, input: Input, shortcut: bool) {
-        if shortcut && !self.keys.contains(&input) {
+        if !shortcut {
+            self.keys.retain(|k| *k != input);
+        } else if !self.keys.contains(&input) {
             self.keys.push(input);
         }
     }
@@ -422,6 +452,11 @@ impl Shortcuts {
     /// `input` was let go: it may walk when next pressed.
     pub fn let_go(&mut self, input: Input) {
         self.keys.retain(|k| *k != input);
+    }
+
+    /// Frees every key: the window lost its focus, and their releases may never come.
+    pub fn clear(&mut self) {
+        self.keys.clear();
     }
 
     /// Whether a movement key `input` walks now.
@@ -944,7 +979,7 @@ mod tests {
         assert!(stops_at_tool(&kb, Input::Mouse(MouseButton::Left), ctrl), "a fast transfer");
         assert!(stops_at_tool(&kb, Input::Mouse(MouseButton::Right), shift), "copying settings");
         assert!(stops_at_tool(&kb, Input::Mouse(MouseButton::Middle), none), "a middle press");
-        assert!(stops_at_tool(&kb, key(KeyCode::KeyF), none), "picking up");
+        assert!(!stops_at_tool(&kb, key(KeyCode::KeyF), none), "picking up passes: F picks up with a tool in the hand");
         assert!(!stops_at_tool(&kb, key(KeyCode::KeyW), none), "walking");
         assert!(!stops_at_tool(&kb, key(KeyCode::Space), none), "shooting");
         assert!(!stops_at_tool(&kb, Input::WheelUp, none), "zooming");
@@ -954,6 +989,34 @@ mod tests {
         assert!(!stops_at_tool(&kb, key(KeyCode::KeyC), ctrl), "the copy key");
         assert!(!stops_at_tool(&kb, key(KeyCode::KeyV), ctrl), "the paste key");
         assert!(!stops_at_tool(&kb, key(KeyCode::KeyE), none), "the character window");
+    }
+
+    #[test]
+    fn a_mouse_button_bound_to_a_pass_control_is_not_stopped() {
+        let none = Mods::default();
+        let back = Input::Mouse(MouseButton::Back);
+        let rotate = Keybinds::parse("[controls]\nrotate=mouse-button-4\n");
+        assert!(!stops_at_tool(&rotate, back, none), "rotate on the back button passes");
+        let clear = Keybinds::parse("[controls]\nclear-cursor=mouse-button-4\n");
+        assert!(!stops_at_tool(&clear, back, none), "clear-cursor on the back button passes");
+        let kb = Keybinds::parse("");
+        assert!(stops_at_tool(&kb, back, none), "an unbound back button stops");
+        assert!(stops_at_tool(&rotate, Input::Mouse(MouseButton::Middle), none), "a middle press stops");
+        let alt = Mods { alt: true, ..Mods::default() };
+        assert!(stops_at_tool(&kb, Input::Mouse(MouseButton::Right), alt), "Alt + right stops");
+    }
+
+    #[test]
+    fn a_press_that_is_no_shortcut_frees_the_key_without_a_release() {
+        let d = Input::Key(KeyCode::KeyD);
+        let mut keys = Shortcuts::default();
+        keys.pressed(d, true);
+        assert!(!keys.walks(d));
+        keys.pressed(d, false);
+        assert!(keys.walks(d), "a plain press frees it, no release needed");
+        keys.pressed(d, true);
+        keys.clear();
+        assert!(keys.walks(d), "clearing frees every key");
     }
 
     /// A thing of kind `kind` in the box `sel`, with the given flags.

@@ -534,9 +534,13 @@ impl Game {
                             self.walk.clear();
                             // The copied entity belongs to the old session or surface, and so do the cars drawn.
                             self.copied = None;
-                            // The area copy's prototype ids are the old session's, so it goes.
+                            // The area copy's prototype ids are the old session's, so it goes. A new surface drops
+                            // the area drag and held paste, and the copy stays.
                             if matches!(env.msg, ServerMsg::Welcome(_)) {
                                 self.area = AreaHand::default();
+                            } else {
+                                self.area.cancel_drag();
+                                self.area.pasting = None;
                             }
                             self.drawn_cars.clear();
                             // Smoke and wind belong to the old surface.
@@ -1647,45 +1651,11 @@ impl Game {
 
     /// The boxes of the drag in progress: the things its tool takes in the drag's area, each round its selection box,
     /// with the picture the tool draws (the copy's green box, the not-allowed one for deconstruction). The things are
-    /// the entities and ghosts of the chunks in view, and the cars and rolling stock drawn last frame. None without a
-    /// drag.
-    fn drag_boxes(&self, centre: DVec2, half_extent: DVec2) -> Option<(BoxKind, Vec<[f64; 4]>)> {
+    /// those of `drag_things`. None without a drag or without build data.
+    fn drag_boxes(&self) -> Option<(BoxKind, Vec<[f64; 4]>)> {
         let drag = self.area.drag_view()?;
         let building = building_of(self.graphics.as_ref())?;
-        let (x0, y0) = (centre.x - half_extent.x, centre.y - half_extent.y);
-        let (x1, y1) = (centre.x + half_extent.x, centre.y + half_extent.y);
-        let size = CHUNK_SIZE as f64;
-        let mut things = Vec::new();
-        for cx in (x0 / size).floor() as i32..=(x1 / size).floor() as i32 {
-            for cy in (y0 / size).floor() as i32..=(y1 / size).floor() as i32 {
-                let Some(chunk) = self.world.chunks.get(&(cx, cy)) else { continue };
-                for e in &chunk.entities {
-                    let Some(proto) = self.world.entity_protos.get(&e.proto) else { continue };
-                    let Some(sel) = pick::static_sel(&self.world, e) else { continue };
-                    let build = building.entities.get(&proto.name);
-                    things.push(Thing {
-                        sel,
-                        kind: &proto.kind,
-                        player_made: build.is_some_and(|b| b.player_made),
-                        ghost: e.ghost.is_some(),
-                        minable: build.is_some_and(|b| b.minable),
-                    });
-                }
-            }
-        }
-        for car in &self.drawn_cars {
-            let Some(mover) = self.world.movers.get(&car.unit) else { continue };
-            let Some(proto) = self.world.entity_protos.get(&mover.proto) else { continue };
-            let sel = pick::car_box(proto.selection.map(f64::from), car.pos, car.orientation);
-            let build = building.entities.get(&proto.name);
-            things.push(Thing {
-                sel,
-                kind: &proto.kind,
-                player_made: build.is_some_and(|b| b.player_made),
-                ghost: false,
-                minable: build.is_some_and(|b| b.minable),
-            });
-        }
+        let things = drag_things(&self.world, building, &self.drawn_cars, drag.rect);
         let picture = match drag.tool {
             Tool::Copy | Tool::Cut => BoxKind::Copy,
             Tool::Deconstruct => BoxKind::NotAllowed,
@@ -2811,7 +2781,7 @@ impl Game {
             _ => Vec::new(),
         };
         // The drag's boxes, worked out before the graphics are borrowed.
-        let drag_boxes = self.drag_boxes(centre, half_extent);
+        let drag_boxes = self.drag_boxes();
         // A thrown capsule in the hand shows its reach as a circle round the character (see `range_circle`).
         let capsule_reach = range_circle(self.playing, self.held_capsule(), player_pose.map(|p| p.pos));
         if let Some(g) = self.graphics.as_mut() {
@@ -3051,6 +3021,62 @@ fn look_of(
 /// The build data of the graphics database, when it is loaded.
 fn building_of(graphics: Option<&Graphics>) -> Option<&BuildDb> {
     graphics?.db.as_ref().map(|db| &db.building)
+}
+
+/// The things a drag over `area` (`[x1, y1, x2, y2]` tiles) may take, as `area::boxes` needs them: the entities and
+/// ghosts of the chunks the area touches and one chunk more on each side, then the cars and rolling stock drawn last
+/// frame (`cars`). Looks up the chunks it needs when the area covers fewer than the loaded ones, else walks the loaded
+/// chunks.
+pub fn drag_things<'w>(world: &'w World, building: &BuildDb, cars: &[DrawnCar], area: [f64; 4]) -> Vec<Thing<'w>> {
+    let size = CHUNK_SIZE as f64;
+    let (cx1, cy1) = ((area[0] / size).floor() as i32 - 1, (area[1] / size).floor() as i32 - 1);
+    let (cx2, cy2) = ((area[2] / size).floor() as i32 + 1, (area[3] / size).floor() as i32 + 1);
+    let count = (i64::from(cx2) - i64::from(cx1) + 1).saturating_mul(i64::from(cy2) - i64::from(cy1) + 1);
+    let mut keys: Vec<(i32, i32)> = if count <= world.chunks.len() as i64 {
+        (cx1..=cx2)
+            .flat_map(|cx| (cy1..=cy2).map(move |cy| (cx, cy)))
+            .filter(|k| world.chunks.contains_key(k))
+            .collect()
+    } else {
+        world
+            .chunks
+            .keys()
+            .copied()
+            .filter(|&(cx, cy)| (cx1..=cx2).contains(&cx) && (cy1..=cy2).contains(&cy))
+            .collect()
+    };
+    // Sorted, so the boxes come in the same order each time.
+    keys.sort_unstable();
+    let mut things = Vec::new();
+    for key in keys {
+        let Some(chunk) = world.chunks.get(&key) else { continue };
+        for e in &chunk.entities {
+            let Some(proto) = world.entity_protos.get(&e.proto) else { continue };
+            let Some(sel) = pick::static_sel(world, e) else { continue };
+            let build = building.entities.get(&proto.name);
+            things.push(Thing {
+                sel,
+                kind: &proto.kind,
+                player_made: build.is_some_and(|b| b.player_made),
+                ghost: e.ghost.is_some(),
+                minable: build.is_some_and(|b| b.minable),
+            });
+        }
+    }
+    for car in cars {
+        let Some(mover) = world.movers.get(&car.unit) else { continue };
+        let Some(proto) = world.entity_protos.get(&mover.proto) else { continue };
+        let sel = pick::car_box(proto.selection.map(f64::from), car.pos, car.orientation);
+        let build = building.entities.get(&proto.name);
+        things.push(Thing {
+            sel,
+            kind: &proto.kind,
+            player_made: build.is_some_and(|b| b.player_made),
+            ghost: false,
+            minable: build.is_some_and(|b| b.minable),
+        });
+    }
+    things
 }
 
 /// The preview when it builds an electric pole (by its entity's type), else None.
@@ -3948,7 +3974,7 @@ fn quality_step(held: &ItemId, main: &[Slot], rank: impl Fn(&str) -> Option<(u32
 mod tests {
     use serde_json::json;
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
-    use unleashed_world::{Chunk, Entity};
+    use unleashed_world::{Chunk, Entity, Mover};
 
     use unleashed_protocol::ItemId;
 
@@ -5013,5 +5039,109 @@ mod tests {
         let from_chest = ItemId::new("gear", "uncommon");
         assert_eq!(quality_step(&from_chest, &main, rank, true), Some(1), "the inventory's rare is above it");
         assert_eq!(quality_step(&from_chest, &main, rank, false), Some(3), "and its normal is below");
+    }
+
+    /// Build data for an entity prototype with the given flags (the rest as a plain square building).
+    fn build_proto(player_made: bool, minable: bool) -> BuildProto {
+        BuildProto {
+            kind: "test".into(),
+            size: [1, 1],
+            grid: 1,
+            rotation: 4,
+            fast_replace: None,
+            collision_box: [[-0.5, -0.5], [0.5, 0.5]],
+            layers: HashSet::new(),
+            tiles_only: false,
+            not_self: false,
+            tile_rules: vec![],
+            mirrors: false,
+            chiral_half: false,
+            related_underground: None,
+            max_distance: 0,
+            quality_mark: 1.0,
+            player_made,
+            minable,
+        }
+    }
+
+    /// An entity of prototype `proto` at the tile `(x, y)`, as a ghost of `ghost` when given.
+    fn entity_at(proto: u32, x: f64, y: f64, ghost: Option<u32>) -> Entity {
+        Entity {
+            unit: 0,
+            proto,
+            x: (x * 256.0).round() as i64,
+            y: (y * 256.0).round() as i64,
+            dir: 0,
+            copper: vec![],
+            lamp: None,
+            variation: None,
+            tree_colour: None,
+            belt_output: false,
+            amount: None,
+            ghost,
+            fluid_joined: vec![],
+            fluid_open: vec![],
+            mirror: false,
+            joined: 0,
+            heat_joined: 0,
+            cliff: None,
+            marked: false,
+            quality: None,
+            upgrade: None,
+            view: None,
+        }
+    }
+
+    /// A world with a chest (10), a ghost of it (11), a tree (12), a cargo wagon (13, drawn as car unit 7), and the
+    /// build data of the chest, the tree and the wagon. The chest is at (2, 2), its ghost at (3, 3), the tree at
+    /// (1, 1), and a chest far off at (100, 100) in a chunk of its own.
+    fn drag_world() -> (World, BuildDb) {
+        let mut world = World::default();
+        let protos = [
+            (10, "wooden-chest", "container"),
+            (11, "entity-ghost", "entity-ghost"),
+            (12, "tree-01", "tree"),
+            (13, "cargo-wagon", "cargo-wagon"),
+        ];
+        for (id, name, kind) in protos {
+            let selection = [-0.5, -0.5, 0.5, 0.5].map(|v| v as f32);
+            let proto = EntityProto { name: name.into(), kind: kind.into(), selection, map_colour: [0, 0, 0] };
+            world.entity_protos.insert(id, proto);
+        }
+        let mut near = Chunk { tiles: vec![], entities: vec![entity_at(10, 2.0, 2.0, None)] };
+        near.entities.push(entity_at(11, 3.0, 3.0, Some(10)));
+        near.entities.push(entity_at(12, 1.0, 1.0, None));
+        world.chunks.insert((0, 0), near);
+        world.chunks.insert((3, 3), Chunk { tiles: vec![], entities: vec![entity_at(10, 100.0, 100.0, None)] });
+        world.movers.insert(7, Mover { proto: 13, x: 5 * 256, y: 5 * 256, orientation: Some(0) });
+        let mut db = BuildDb::default();
+        db.entities.insert("wooden-chest".into(), build_proto(true, true));
+        db.entities.insert("tree-01".into(), build_proto(false, true));
+        db.entities.insert("cargo-wagon".into(), build_proto(true, true));
+        (world, db)
+    }
+
+    #[test]
+    fn a_drag_takes_the_building_and_ghost_with_the_copy_and_all_four_with_deconstruction() {
+        let (world, db) = drag_world();
+        let cars = [DrawnCar { unit: 7, pos: [5.0, 5.0], orientation: 0 }];
+        let area = [0.0, 0.0, 8.0, 8.0];
+        let things = drag_things(&world, &db, &cars, area);
+        assert_eq!(things.len(), 4, "the chest, its ghost, the tree and the wagon; not the far chest");
+        assert_eq!(area::boxes(Tool::Copy, area, &things).len(), 2, "the copy takes the chest and its ghost");
+        assert_eq!(area::boxes(Tool::Deconstruct, area, &things).len(), 4, "deconstruction takes all four");
+    }
+
+    #[test]
+    fn a_drag_looks_at_the_chunks_next_to_its_area_in_either_walk() {
+        let (mut world, db) = drag_world();
+        // Ten empty chunks more: the area's chunks are fewer than the loaded ones, so the lookup takes the other path.
+        for x in 0..10 {
+            world.chunks.insert((x, 20), Chunk { tiles: vec![], entities: vec![] });
+        }
+        let area = [0.0, 0.0, 8.0, 8.0];
+        assert_eq!(drag_things(&world, &db, &[], area).len(), 3, "the chest, its ghost and the tree");
+        let far = [100.0, 100.0, 101.0, 101.0];
+        assert_eq!(drag_things(&world, &db, &[], far).len(), 1, "the chest far off");
     }
 }
