@@ -31,6 +31,7 @@ In the game without mods, hidden, at zoom 2.
 - **H and V** flip it: places and directions are reflected, and what has `use_mirroring` (chemical plant, refinery, drills, inserters; not assembling machines and furnaces of the base game) is mirrored as well. A storage tank with `two_direction_only` swaps facing north and east instead.
 - **The bridge's paste** (`build_blueprint` from a script) lands exactly where `snap` (AT1a) puts the middle: checked for odd and even sizes on both axes in all four directions.
 - **Floor ghosts** alone in the area are copied as floor, and a cut takes them away. With a building in the area neither happens.
+- **Boxes on floor during a drag** (measured with three floor ghosts, three laid tiles and a chest): without the chest, copy and deconstruct draw one on each laid tile and each ghost, one tile large. With the chest, copy has one on the chest only; deconstruct has them on the chest and the ghosts, not on the laid floor, and on release takes just those.
 - **Left click** pastes when nothing is in the way; one building in the way and nothing at all is pasted. **Shift+click** pastes what fits and marks trees and rocks in the way for deconstruction. **Ctrl+Shift+click** marks buildings in the way as well.
 - **Held down,** the button pastes again at every new spot: a chest moved over five tiles made six ghosts.
 - **Colours,** each building by itself: green (`build_preview_tints.entity.buildable`) where it can go, red (`not_buildable`) where it can't, blue (`ignorable`) where the same building or its ghost already stands the same way. Never the too-far colour: a ghost can be placed anywhere.
@@ -108,7 +109,13 @@ One commit, before AT2b.
 3. **The border** is worked out with the camera the scene is drawn with (after `follow_now`), so that its first corner stays on its place while the character walks; `corner` too.
 4. **An item in the hand** puts the tool away right after the keys as well, not only once a frame. A `Surface` message drops the drag and the held paste; the copy stays.
 5. **`drag_boxes`:** what turns entities, ghosts and drawn vehicles into `Thing`s becomes a function of the world and the list of vehicles, tested with a building, an entity ghost, a tree and a wagon, for the copy and the deconstruction tool.
-6. **Floor ghosts:** which boxes the game draws round them is measured before this is given out (add it here).
+6. **Boxes round floors,** one tile each, in the tool's own picture. A tile is inside by `inside` with its own square. Rules, in `area.rs` with the tests:
+   - Copy and cut: floors and floor ghosts, only when `takes` and `inside` agree on no entity or entity ghost in the area. A `tile-ghost` no longer counts as a ghost in `takes` for these two.
+   - Deconstruct: floor ghosts always; floors only when no entity or entity ghost is taken. Floor ghosts don't stop the floors.
+   - A floor is a tile whose prototype in the dump has `minable` (and for copy and cut not `can_be_part_of_blueprint: false`): a set of names read in the assets crate beside `BuildProto`. Its place comes from the world's chunk tiles, only those both in the area and in view.
+   - A `tile-ghost`'s box is the tile it stands on, whatever `static_sel` says of it.
+   - Whether an entity is in the area is asked of the whole area as far as the client has its chunks, not of the view alone: a building just off the screen decides too. `MAX_BOXES` holds for all together, entities first.
+   - Tests: floor alone, floor ghosts alone, both, both with a building, with a tree (it stops the floor for deconstruct, not for copy), each for the two kinds of tool; a floor that can't be mined has none.
 
 ## AT2b: the held copy
 
