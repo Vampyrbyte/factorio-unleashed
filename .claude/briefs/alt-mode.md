@@ -86,8 +86,11 @@ Our pictures beside the game's, the game's with Alt mode on and off, and the ico
 3. **The blot** goes by the drawn side too (its own size times it); behind a red sign alone or a quality alone by 0.9 of the full side.
 4. **A splitter's arrows** are smaller than their sprite's own size: 0.635 of it on a splitter (icon scale 0.5), 0.497 on a lane splitter (0.35). Both are `scale` to the power 2/3; use that (`arrow_size(scale) -> f64`, tested on both to 0.01). The visible arrow has its middle on the measured place; the sprite's picture sits 3 of its 64 pixels below its middle, so move the sprite forward (the way the arrow points) by 3/64 of its drawn side.
 5. **Smooth when enlarged:** the game filters these icons when they are drawn larger than their picture; ours come out in blocks (`sharp` in `sprite.wgsl`). A new flag `SPRITE_SMOOTH = 512`, on every piece of Alt mode's icons and on nothing else, samples at `uv` as it is, still kept `inside` its rectangle. Derivatives stay in uniform control flow.
+6. **The "any quality" mark** fills its square: its layer goes through `crate::inventory::fit(layer, 32.0)` first, as the windows' `any_quality_mark` does. Now it comes out at half size in the square's top left.
+7. **A filter of the normal quality alone** (`["", "normal", "="]`) is kept: `alt_filter` leaves `Some("normal")` when the name is empty. It is drawn as any quality alone. The picture of a quality alone comes from `db.gui.qualities` (every quality's icon), not `quality_marks`, which has only those that draw a mark. Today such a filter is lost, and a whitelist of it shows the red sign alone.
+8. **The log line** counts only buildings whose position is inside the view.
 
-Tests: the numbers above; a module's mark against an own icon's; the flag on every `place_alt` sprite and on no building's; a shader test like those there are for the other flags, if there are any, showing an enlarged two-texel picture blended between the texels with the flag and not without.
+Tests: the numbers above; a module's mark against an own icon's; the flag on every `place_alt` sprite and on no building's; a shader test like those there are for the other flags, if there are any, showing an enlarged two-texel picture blended between the texels with the flag and not without; the drawn square of an "any quality" mark; a normal quality alone from the wire to its piece and its picture; and `place_alt_piece` and the count for a building outside the view.
 
 ## AM3: the cases
 
