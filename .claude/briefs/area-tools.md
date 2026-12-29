@@ -28,6 +28,9 @@ In the game without mods, hidden, at zoom 2.
 - It stays in the hand after a paste. Q empties the hand; Ctrl+V (`paste`) brings the last copy back.
 - **Where:** the middle of the copied footprints is at the cursor, on each axis by itself: with an odd number of tiles across at the middle of the cursor's tile, with an even number at the nearest tile corner.
 - R turns it a quarter round its middle, each building with it. A building without a direction (chest, pole, lab: `supports_direction` false) stays facing north, its place turns.
+- **H and V** flip it: places and directions are reflected, and what has `use_mirroring` (chemical plant, refinery, drills, inserters; not assembling machines and furnaces of the base game) is mirrored as well. A storage tank with `two_direction_only` swaps facing north and east instead.
+- **The bridge's paste** (`build_blueprint` from a script) lands exactly where `snap` (AT1a) puts the middle: checked for odd and even sizes on both axes in all four directions.
+- **Floor ghosts** alone in the area are copied as floor, and a cut takes them away. With a building in the area neither happens.
 - **Left click** pastes when nothing is in the way; one building in the way and nothing at all is pasted. **Shift+click** pastes what fits and marks trees and rocks in the way for deconstruction. **Ctrl+Shift+click** marks buildings in the way as well.
 - **Held down,** the button pastes again at every new spot: a chest moved over five tiles made six ghosts.
 - **Colours,** each building by itself: green (`build_preview_tints.entity.buildable`) where it can go, red (`not_buildable`) where it can't, blue (`ignorable`) where the same building or its ghost already stands the same way. Never the too-far colour: a ghost can be placed anywhere.
@@ -45,6 +48,14 @@ Everything is there but these. Clients that don't use the new fields get and do 
 7. **A large copy** doesn't fit one datagram: `clip` goes in parts of at most 1,000 rows (`l` first, then `tl`), all reliable and in order, each with `p` (from 1) and `n` when there is more than one; `s` is in the first.
 8. `docs/PROTOCOL.md`, `tools/protocol.py` (it wants exactly four elements in `l` now), and tests in a new `tests/world/25_area_tools.py`: each `bm` arrives as the right build mode, none as forced; a flipped paste; `s` for one building, two side by side, and one turned east whose sides differ; tiles alone; a rare building, an underground's exit, a mirrored machine, a chest's `nd`; a car of the player is neither in `l` nor marked by a cut; a tree in a cut area is unmarked; undoing a cut takes its marks off and leaves one that was there before; an empty copy, then `paste`, pastes the copy from before; 2,500 rows come in three parts.
 
+### AT0, second commit: after the review
+
+1. **A cut of floor alone** also destroys the own force's `tile-ghost` entities at the copied tiles' places, inside `deconstructing`, so their `del`s go out. The fake's `create_blueprint` copies floor ghosts when the area has no building.
+2. **`mirrored`** toggles `mirror` where the prototype's `use_mirroring` is true (read by type: crafting machines, mining drills, inserters), no longer by the two types. An inserter with its own pickup or drop place keeps what is done now: those are reflected and `mirror` stays. A storage tank with `two_direction_only` swaps 0 and 4 in place of the reflected direction. This holds for `blueprint` with `m` too.
+3. **`clip`** goes by `send_reliable_priority`, all parts. A part also ends before 30,000 bytes of names are in it.
+4. **The mock server's** `clip` has `s`.
+5. **Tests:** the fake's `build_blueprint` puts the middle of the footprints where the game does (odd: the middle of the tile, even: the nearest corner, for the size as turned), and tests in the older files that had its half tile in them are corrected. For one building, two, a 2 by 3 and a mixed copy, in four directions, flipped and not: each ghost stands at the paste's place plus its `clip` offset, turned as AT1a's `turned` says. A cut of floor marks the floor, of floor ghosts removes them, and beside a building does neither. A flipped drill and chemical plant are mirrored, an assembling machine isn't; a flipped tank swaps. `clip`'s ids are checked by the names in the session's own `protos`, not by `nd`.
+
 ## AT1a: keys, wire and rules in the client
 
 1. **Controls** `Copy` ("copy", Ctrl+C), `Cut` ("cut", Ctrl+X), `Paste` ("paste", Ctrl+V) and `Deconstruct` ("give-deconstruction-planner", Alt+D) in `keybinds.rs`: `Control::ALL` and `DEFAULTS` grow by four, in the same order.
@@ -57,7 +68,7 @@ Everything is there but these. Clients that don't use the new fields get and do 
    - `fn inside(sel: [f64; 4], area: [f64; 4]) -> bool`: `sel.x1 < area.x2 && sel.x2 > area.x1`, the same for y. So an area without a size, which is a click without a move, is inside a box that has the point strictly inside.
    - `fn takes(tool: Tool, kind: &str, player_made: bool, ghost: bool, minable: bool) -> bool`. Ghosts: always. Copy and cut: `player_made`, but not `car`, `spider-vehicle`, `locomotive`, `cargo-wagon`, `fluid-wagon`, `artillery-wagon`. Deconstruct: `minable`, but not `car`, `spider-vehicle`, `character`, `resource`, `item-entity`.
    - `fn snap(at: [f64; 2], size: [u32; 2]) -> [f64; 2]`: on each axis `floor + 0.5` for an odd size, `(v + 0.5).floor()` for an even one. `size` already turned (swapped for `dir` 4 and 12).
-   - `fn turned(clip: &Clip, dir: u8, mirror: bool, mirrors: impl Fn(u32) -> bool) -> Vec<ClipEntity>`: first, if `mirror`: `x = -x`, `d = (16 - d) % 16`, and `mirror` toggled where `mirrors(proto)` (`BuildProto::mirrors`). Then `dir / 4` times `(x, y) -> (-y, x)` and `d = (d + dir) % 16`. With `no_dir`, `d` stays 0.
+   - `fn turned(clip: &Clip, dir: u8, mirror: bool, mirrors: impl Fn(u32) -> bool) -> Vec<ClipEntity>`: first, if `mirror`: `x = -x`, `d = (16 - d) % 16`, and `mirror` toggled where `mirrors(proto)` (`BuildProto::mirrors`); a tank with `chiral_half` swaps `d` 0 and 4 instead of reflecting it. Then `dir / 4` times `(x, y) -> (-y, x)` and `d = (d + dir) % 16`. With `no_dir`, `d` stays 0.
    - `struct AreaHand { held: Option<Held>, drag: Option<AreaDrag>, clip: Option<Clip>, dir: u8, mirror: bool, pasting: Option<Pasting> }`, `AreaDrag { from: [f64; 2], cancel: bool }`, `Pasting { mode: u8, last: [f64; 2] }`, with:
      - `take(tool)`: held; the drag dropped. `take_clip()`: held when there is a copy, else nothing; `dir` and `mirror` stay as they were.
      - `answer(clip)`: with entities or tiles it is kept, `dir` 0 and no mirror; it is held only while a copy or cut tool is and no drag is going on. An empty one changes nothing. Parts are gathered first: part 1 begins anew, a part out of order drops what was gathered.
@@ -89,6 +100,8 @@ Everything is there but these. Clients that don't use the new fields get and do 
 5. **Tests:** colours in both ways of writing; the border's four edges; a tree has no box with the copy tool and one with the deconstruction tool; a ghost has one with each; a building outside none.
 
 ## AT2b: the held copy
+
+0. **First, in `area.rs`:** `turned` gets the rule for `chiral_half` (AT1a, item 5) with its test; the closure gives both facts of a prototype.
 
 1. **The block in `game.rs` that draws the build preview** becomes a function for one entity, used by the item's preview and by each entity of the copy: joint looks, fluid mirror, belt frame, caps, `display_placed`, quality mark. It gets the graphics, the world, the joints, the ghost belts and the sprite list as separate borrows, and entity, place, direction, exit, mirror, look and quality mark. The underground gap and its boxes, inserter marks, collision marks, ghost boxes and supply areas stay with the caller, for an item only. **An item's preview must not change by a pixel.**
 2. **The copy** is drawn at `snap` of the cursor, each entity of `turned` at its place. All its belts are added to `ghost_belts` before any is drawn, so they join each other and the world's. Quality marks follow the item preview's rule for Alt mode.
