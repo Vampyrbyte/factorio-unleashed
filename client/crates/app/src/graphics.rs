@@ -19,6 +19,7 @@ use unleashed_render::{
     SPRITE_GHOST_PLACED, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
 };
 
+use crate::alt_icons::{self, Building, Pict, Piece};
 use crate::health_bar::{PIP, Pip};
 use crate::highlight::quality_mark_square;
 use crate::lighting::LitLamp;
@@ -1965,6 +1966,102 @@ impl Graphics {
             }
         }
         self.db = Some(db);
+    }
+
+    /// Adds Alt mode's icons of building `b` (see `alt_icons::pieces`): each piece in the `EntityInfo` layer at the
+    /// building's position, in the pieces' order, with the piece's index as the last part of its key. So a building
+    /// further down lies over one behind it, and within it the blots lie under the icons, the signs and arrows over
+    /// those, and the quality marks over all. Returns whether `b` has an icon, sign or arrow to draw, loaded or not.
+    /// Nothing is drawn without the database, and an item without a picture leaves its place empty.
+    pub fn place_alt(&mut self, b: &Building, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
+        let Some(db) = self.db.take() else { return false };
+        let pieces = alt_icons::pieces(b, db.alt_icons.get(b.name));
+        let shown = alt_icons::shows_icons(&pieces);
+        let (x, y) = (b.x as f64 / 256.0, b.y as f64 / 256.0);
+        for (i, piece) in pieces.iter().enumerate() {
+            let key = (OBJECT_PASS, RenderLayer::EntityInfo, b.y, b.x, u16::try_from(i).unwrap_or(u16::MAX));
+            let at = [x + piece.centre[0], y + piece.centre[1]];
+            self.place_alt_piece(&db, piece, at, key, out);
+        }
+        self.db = Some(db);
+        shown
+    }
+
+    /// Adds one piece of Alt mode's icons at `at` (tiles), with sort key `key`. A picture that isn't in the database
+    /// is left out.
+    fn place_alt_piece(
+        &mut self,
+        db: &GraphicsDb,
+        piece: &Piece,
+        at: [f64; 2],
+        key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let side = piece.side;
+        let square = [at[0] - side / 2.0, at[1] - side / 2.0, at[0] + side / 2.0, at[1] + side / 2.0];
+        match piece.pict {
+            Pict::Blot => {
+                if let Some(layer) = &db.entity_info_dark_background {
+                    self.push_scaled(layer, at, side, 0.0, key, out);
+                }
+            }
+            Pict::Sign => {
+                if let Some(layer) = &db.filter_blacklist {
+                    self.push_scaled(layer, at, side, 0.0, key, out);
+                }
+            }
+            Pict::Arrow => {
+                if let Some(layer) = &db.indication_arrow {
+                    let turn = f32::from(piece.turn) * std::f32::consts::FRAC_PI_2;
+                    self.push_scaled(layer, at, 1.0, turn, key, out);
+                }
+            }
+            Pict::Item(name) => {
+                if let Some(layers) = db.gui.icons.get(name) {
+                    self.push_icon(layers, square, [1.0; 4], key, out);
+                }
+            }
+            Pict::Recipe(name) => {
+                if let Some(layers) = db.gui.recipe_icons.get(name) {
+                    self.push_icon(layers, square, [1.0; 4], key, out);
+                }
+            }
+            Pict::Fluid(name) => {
+                if let Some(layers) = db.gui.fluid_icons.get(name) {
+                    self.push_icon(layers, square, [1.0; 4], key, out);
+                }
+            }
+            Pict::Quality(quality) => {
+                if let Some(layers) = db.quality_marks.get(quality) {
+                    self.push_icon(layers, square, [1.0; 4], key, out);
+                }
+            }
+            Pict::QualityMark(quality) => {
+                if let Some(layers) = db.quality_marks.get(quality) {
+                    self.push_icon(layers, alt_icons::quality_square(at, side), [1.0; 4], key, out);
+                }
+            }
+            Pict::AnyQuality => {
+                let square = alt_icons::quality_square(at, side);
+                self.push_icon(&db.gui.any_quality, square, [1.0; 4], key, out);
+            }
+        }
+    }
+
+    /// Adds a picture of `layer` at `at` (tiles, plus its shift), `side` times its own size, turned `rotation` radians
+    /// clockwise. Its size is its sprite's, so `side` 1 draws it as it is.
+    fn push_scaled(
+        &mut self,
+        layer: &Layer,
+        at: [f64; 2],
+        side: f64,
+        rotation: f32,
+        key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let centre = (at[0] + f64::from(layer.shift[0]), at[1] + f64::from(layer.shift[1]));
+        let size = layer.size_tiles().map(|s| s * side as f32);
+        self.push_layer(&layer.rect, centre, size, rotation, layer.tint, key, out);
     }
 
     /// Adds an icon's layers in the square `square` (x1, y1, x2, y2 in tiles), each as `icon_squares` lays it out,

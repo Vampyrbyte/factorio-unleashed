@@ -20,6 +20,7 @@ use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
 use unleashed_world::walk::{WalkPredictor, Walker};
 use unleashed_world::{CHUNK_SIZE, Chunk, Entity, EntityProto, PlayerState, World};
 
+use crate::alt_icons;
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
@@ -208,6 +209,8 @@ pub struct Game {
     pub alt_mode: bool,
     /// How many times Alt mode has been turned on: the `g` the bridge answers with (see [`Game::set_alt_mode`]).
     alt_turnings: u32,
+    /// Paces the log line that counts the buildings with Alt-mode icons (see `alt_icons::CountLog`).
+    alt_log: alt_icons::CountLog,
     /// The entity the cursor is on, boxed in the scene (set by the app each frame).
     pub hovered: Option<Picked>,
     /// What the hand holds to build with (the quickbar, pipette, rotate and flip; see `hand`).
@@ -342,6 +345,7 @@ impl Game {
             playing: true,
             alt_mode: false,
             alt_turnings: 0,
+            alt_log: alt_icons::CountLog::default(),
             hovered: None,
             hand: Hand::default(),
             hand_pending: None,
@@ -2011,6 +2015,10 @@ impl Game {
         // ghosts too).
         let alt = self.alt_mode;
         let mut qmarks: Vec<([f64; 4], &str, &str)> = Vec::new();
+        // The Alt-mode icons of the buildings and ghosts in reach that show any (see `alt_building`): drawn over the
+        // buildings, in the `EntityInfo` layer.
+        let mut alt_list: Vec<alt_icons::Building> = Vec::new();
+        let mut alt_shown = 0usize;
         // The held preview's quality mark: its own selection box, prototype name, quality and the preview's tint. It
         // is drawn with the preview (see `place_preview_quality_mark`). A held mover has none.
         let mut preview_mark = None;
@@ -2189,6 +2197,13 @@ impl Game {
                         && let Some(proto) = w.entity_protos.get(&e.ghost.unwrap_or(e.proto))
                     {
                         qmarks.push((highlight::selection(e, proto), proto.name.as_str(), quality));
+                    }
+                    // Alt mode: the icons of a building or ghost that shows any (a mover shows none).
+                    if alt
+                        && !(e.unit != 0 && w.movers.contains_key(&e.unit))
+                        && let Some(b) = alt_building(w, e)
+                    {
+                        alt_list.push(b);
                     }
                     // A damaged building (not a ghost, nor a mover, which is boxed where it is drawn) gets a bar.
                     if !w.health.is_empty()
@@ -2426,6 +2441,13 @@ impl Game {
                 let sub = u16::try_from(marks.len() + upgrades.len() + k).unwrap_or(u16::MAX);
                 g.place_quality_mark(name, quality, sel, [1.0; 4], sub, &mut self.sorted);
             }
+            // Alt mode's icons over the buildings (see `place_alt`); the count goes to the log below.
+            for b in &alt_list {
+                alt_shown += usize::from(g.place_alt(b, &mut self.sorted));
+            }
+        }
+        if let Some(n) = self.alt_log.check(std::time::Instant::now(), alt, alt_shown) {
+            log::info!("alt: {n} buildings with icons");
         }
         // The health bars, over the entities and the marks (see `place_health_bar`).
         if let (Some(g), Some(thresholds)) = (graphics.as_mut(), health_thresholds) {
@@ -3096,6 +3118,37 @@ pub fn paste_source(world: &World, source: Target, target: Target) -> Option<Tar
 fn car_proto(world: &World, unit: u64) -> Option<&EntityProto> {
     let mover = world.movers.get(&unit)?;
     world.entity_protos.get(&mover.proto).filter(|p| p.kind == "car")
+}
+
+/// What Alt mode shows of entity `e`, as `alt_icons` plans it: its view, and for a building its chest, tank or
+/// machine contents and the rows of its inventories. None when it has none of these, so nothing more is read for it.
+/// A ghost has a view only.
+fn alt_building<'a>(w: &'a World, e: &'a Entity) -> Option<alt_icons::Building<'a>> {
+    let view = e.view.as_deref();
+    let (chest, fluid, machine) = match e.ghost {
+        None if e.unit != 0 => (w.alt.chests.get(&e.unit), w.alt.fluids.get(&e.unit), w.alt.machines.get(&e.unit)),
+        _ => (None, None, None),
+    };
+    if view.is_none() && chest.is_none() && fluid.is_none() && machine.is_none() {
+        return None;
+    }
+    let proto = w.entity_protos.get(&e.ghost.unwrap_or(e.proto))?;
+    let rows = match machine {
+        Some(_) => w.alt_rows.get(&e.proto).map_or(&[][..], Vec::as_slice),
+        None => &[][..],
+    };
+    Some(alt_icons::Building {
+        x: e.x,
+        y: e.y,
+        name: proto.name.as_str(),
+        dir: e.dir,
+        sel: highlight::selection(e, proto),
+        view,
+        chest: chest.map_or(&[][..], Vec::as_slice),
+        fluid: fluid.map(String::as_str),
+        machine,
+        rows,
+    })
 }
 
 /// The entity a hovered target is: its prototype's name, facing and quality (None: normal), found by

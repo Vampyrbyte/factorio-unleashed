@@ -413,6 +413,9 @@ pub enum RenderLayer {
     Explosion,
     /// Projectiles in flight: above the explosions.
     Projectile,
+    /// Alt mode's icons over the buildings: their blots, icons, red signs and arrows (`entity-info-icon`). Under the
+    /// quality marks and the deconstruction and upgrade marks, which are in the air-object layer.
+    EntityInfo,
     AirObject,
 }
 
@@ -435,6 +438,7 @@ impl RenderLayer {
             "wires" | "wires-above" => Self::Wires,
             "explosion" => Self::Explosion,
             "projectile" => Self::Projectile,
+            "entity-info-icon" | "entity-info-icon-above" => Self::EntityInfo,
             "air-object" | "smoke" | "building-smoke" => Self::AirObject,
             _ => return None,
         })
@@ -2031,5 +2035,13 @@ mod tests {
         assert!(RenderLayer::Wires < RenderLayer::Explosion);
         assert!(RenderLayer::Explosion < RenderLayer::Projectile);
         assert!(RenderLayer::Projectile < RenderLayer::AirObject);
+    }
+
+    #[test]
+    fn alt_mode_icons_draw_over_the_buildings_and_under_the_air_objects() {
+        assert_eq!(RenderLayer::parse("entity-info-icon"), Some(RenderLayer::EntityInfo));
+        assert_eq!(RenderLayer::parse("entity-info-icon-above"), Some(RenderLayer::EntityInfo));
+        assert!(RenderLayer::Projectile < RenderLayer::EntityInfo);
+        assert!(RenderLayer::EntityInfo < RenderLayer::AirObject);
     }
 }
