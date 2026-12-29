@@ -137,7 +137,8 @@ def entity_matches(want, got):
     only where the entry gives them. contents (item name to count) must be equal where the entry gives it;
     an entity with no contents counts as {}. recipe (a name) is compared where the entry gives it, and null
     there means no recipe. marked (for deconstruction) is compared where the entry gives it, false when the
-    reply has none. health (a fraction of full health) is compared where the entry gives it, within 0.02 or
+    reply has none. q (the quality) is compared where the entry gives it, "normal" when the reply has none; up (the
+    upgrade mark's target, "NAME" or "NAME (QUALITY)") where the entry gives it, "" when the reply has none. health (a fraction of full health) is compared where the entry gives it, within 0.02 or
     the entry's health_within; a reply without one counts as 1. force (a force's name) is compared where the
     entry gives it; a reply without one counts as "player".
     """
@@ -155,6 +156,10 @@ def entity_matches(want, got):
     if "recipe" in want and want["recipe"] != got.get("recipe"):
         return False
     if "marked" in want and bool(want["marked"]) != bool(got.get("marked", False)):
+        return False
+    if "q" in want and want["q"] != got.get("q", "normal"):
+        return False
+    if "up" in want and want["up"] != got.get("up", ""):
         return False
     if "health" in want:
         tolerance = want.get("health_within", HEALTH_TOLERANCE)
@@ -196,6 +201,10 @@ def describe(e):
         text += f" recipe {e['recipe'] or 'none'}"
     if "marked" in e:
         text += " marked" if e["marked"] else " not marked"
+    if "q" in e:
+        text += f" quality {e['q']}"
+    if "up" in e:
+        text += f" upgrade {e['up'] or 'none'}"
     if "health" in e:
         text += f" health {e['health']}"
     if "force" in e:
@@ -723,6 +732,27 @@ def self_test():
                  started) != []
     assert judge({"expect": {"entities": [chest_want]}}, reply(), reply([marked_chest]), started) == []
     assert describe(marked_chest) == "steel-chest at 0.5,0.5 dir 0 marked"
+    # q is compared where the entry gives it: "normal" is none, and a reply without q is normal.
+    rare_chest = dict(chest, q="rare")
+    assert judge({"expect": {"entities": [dict(chest_want, q="rare")]}}, reply(), reply([rare_chest]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, q="rare")]}}, reply(), reply([chest]), started) != []
+    assert judge({"expect": {"entities": [dict(chest_want, q="normal")]}}, reply(), reply([chest]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, q="normal")]}}, reply(), reply([rare_chest]), started) != []
+    assert judge({"expect": {"entities": [dict(chest_want, q="uncommon")]}}, reply(), reply([rare_chest]),
+                 started) != [], "another quality is wrong"
+    assert judge({"expect": {"entities": [chest_want]}}, reply(), reply([rare_chest]), started) == []
+    # up is compared where the entry gives it: "" is no mark, and the target's name is named with its quality.
+    up_chest = dict(chest, up="steel-chest (rare)")
+    up_want = dict(chest_want, up="steel-chest (rare)")
+    assert judge({"expect": {"entities": [up_want]}}, reply(), reply([up_chest]), started) == []
+    assert judge({"expect": {"entities": [up_want]}}, reply(), reply([chest]), started) != []
+    assert judge({"expect": {"entities": [dict(chest_want, up="steel-chest")]}}, reply(), reply([up_chest]),
+                 started) != [], "the quality of the target is part of it"
+    assert judge({"expect": {"entities": [dict(chest_want, up="")]}}, reply(), reply([chest]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, up="")]}}, reply(), reply([up_chest]), started) != []
+    assert judge({"expect": {"entities": [chest_want]}}, reply(), reply([up_chest]), started) == []
+    assert describe(dict(chest, q="rare", up="steel-chest (rare)")) == (
+        "steel-chest at 0.5,0.5 dir 0 quality rare upgrade steel-chest (rare)")
     # health is compared where the entry gives it, within 0.02; a reply without one counts as 1.
     damaged = dict(chest, health=0.4)
     assert judge({"expect": {"entities": [dict(chest_want, health=0.4)]}}, reply(), reply([damaged]), started) == []

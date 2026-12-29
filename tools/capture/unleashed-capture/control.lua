@@ -2182,6 +2182,9 @@ local function place_entity(surface, cx, cy, p, missing)
   if p.amount ~= nil then
     args.amount = tonumber(p.amount)
   end
+  if p.quality ~= nil and tostring(p.quality) ~= "normal" then
+    args.quality = tostring(p.quality)
+  end
   if p.ghost == true then
     args.name = "entity-ghost"
     args.inner_name = tostring(p.name)
@@ -2365,6 +2368,8 @@ end
 -- may have a third field, its quality ([NAME, COUNT, QUALITY]).
 -- A `place` inserter may have "filters": a list with one entry for each filter slot in order: 0 for none, a NAME (normal,
 -- "="), or [NAME, QUALITY, COMPARATOR] ("" as the quality is any quality). Set after it is built (see set_filters).
+-- A `place` entity may have "quality": NAME, built in that quality (a ghost of it too); "normal" or none is the
+-- game's default.
 -- A `place` entity may have "health": F, a fraction (0 to 1) of its full health it's set to after it's built
 -- (a ghost has none).
 -- A `place` entity may have "recipe": NAME, set on it with set_recipe after it is built (a crafting machine's
@@ -2508,7 +2513,9 @@ end
 -- the tile (X,Y), counts the player's main inventory and names the item on the cursor. Each entity is
 -- {"name","type","ghost","dx","dy","dir"}, with dx and dy from the tile's centre. Undergrounds also get "io"
 -- ("input" or "output"), and "mirror":true is given only for a mirrored entity. "marked":true is given only for
--- an entity marked for deconstruction (to_be_deconstructed). "health":H, its health as a fraction of its full
+-- an entity marked for deconstruction (to_be_deconstructed). "q":NAME is its quality, given only when it isn't normal
+-- (a ghost's too). "up":"NAME" or "NAME (QUALITY)" is the target of an upgrade mark (to_be_upgraded), given only
+-- when there is one. "health":H, its health as a fraction of its full
 -- health to 2 places, is given only for a damaged real entity (not a ghost). A real entity with items in its
 -- inventories has "contents", {NAME: COUNT} over all of them (left out when it has none). An entity with a recipe
 -- (a crafting machine) has "recipe", the recipe's name; left out when it has none (get_recipe raises for an
@@ -2809,6 +2816,15 @@ local function state(msg)
       -- Marked for deconstruction (the red cross). Read by pcall, as the other flags are: a ghost may not answer.
       local okd, marked = pcall(function() return e.to_be_deconstructed() end)
       if okd and marked == true then item.marked = true end
+      -- Its quality, when it isn't normal (a ghost's too). Marked for upgrade: the target's name, with its quality
+      -- when that isn't normal ("NAME" or "NAME (QUALITY)"), as item_label names an item.
+      local okq, quality = pcall(function() return quality_name(e.quality) end)
+      if okq and quality ~= "normal" then item.q = quality end
+      local oku, upgrading = pcall(function() return e.to_be_upgraded() end)
+      if oku and upgrading == true then
+        local okt, target, target_quality = pcall(function() return e.get_upgrade_target() end)
+        if okt and target then item.up = item_label(target.name, target_quality) end
+      end
       if not ghost then
         local contents = contents_of(e)
         if next(contents) ~= nil then item.contents = contents end
