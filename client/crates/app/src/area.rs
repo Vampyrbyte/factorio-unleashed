@@ -105,8 +105,8 @@ pub fn takes(tool: Tool, kind: &str, player_made: bool, ghost: bool, minable: bo
     }
 }
 
-/// Most boxes a drag draws; the rest are left out.
-const MAX_BOXES: usize = 10_000;
+/// Most boxes a drag draws, the entities' and the floors' together; the rest are left out.
+pub const MAX_BOXES: usize = 10_000;
 
 /// A thing a drag may take, as [`boxes`] needs it: its selection box and what [`takes`] asks of it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -128,6 +128,37 @@ pub fn boxes(tool: Tool, area: [f64; 4], things: &[Thing<'_>]) -> Vec<[f64; 4]> 
         .filter(|t| takes(tool, t.kind, t.player_made, t.ghost, t.minable) && inside(t.sel, area))
         .take(MAX_BOXES)
         .map(|t| t.sel)
+        .collect()
+}
+
+/// A floor tile in a drag's area, as [`floor_boxes`] needs it. `tile` is the tile's north-west corner in whole tiles. A
+/// ghost is a floor to be laid: it is both mineable and part of a blueprint.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Floor {
+    pub tile: [i64; 2],
+    pub ghost: bool,
+    /// The floor has a `minable` result.
+    pub minable: bool,
+    /// The floor can be part of a blueprint.
+    pub in_blueprint: bool,
+}
+
+/// The boxes of the floor tiles `tool` takes in `area`, one tile large each. The copy and cut tools take the floors
+/// that can be copied, and none at all when an entity is taken. The deconstruction tool takes the ghosts always, and
+/// the floors that can be mined only when no entity is taken.
+pub fn floor_boxes(tool: Tool, area: [f64; 4], floors: &[Floor], entity_taken: bool) -> Vec<[f64; 4]> {
+    floors
+        .iter()
+        .filter(|f| match tool {
+            Tool::Copy | Tool::Cut => f.in_blueprint && f.minable && !entity_taken,
+            Tool::Deconstruct => f.ghost || (f.minable && !entity_taken),
+        })
+        .map(|f| {
+            let [x, y] = f.tile.map(|v| v as f64);
+            [x, y, x + 1.0, y + 1.0]
+        })
+        .filter(|sel| inside(*sel, area))
+        .take(MAX_BOXES)
         .collect()
 }
 
@@ -1057,6 +1088,78 @@ mod tests {
         let chest = thing("container", [1.0, 1.0, 2.0, 2.0], true, false, true);
         let many = vec![chest; MAX_BOXES + 1];
         assert_eq!(boxes(Tool::Copy, [0.0, 0.0, 4.0, 4.0], &many).len(), MAX_BOXES);
+    }
+
+    /// A laid floor on the tile `(x, y)`, which can be mined and be in a blueprint.
+    fn laid(x: i64, y: i64) -> Floor {
+        Floor { tile: [x, y], ghost: false, minable: true, in_blueprint: true }
+    }
+
+    /// A floor ghost on the tile `(x, y)`.
+    fn ghost(x: i64, y: i64) -> Floor {
+        Floor { tile: [x, y], ghost: true, minable: true, in_blueprint: true }
+    }
+
+    #[test]
+    fn a_laid_floor_alone_gets_a_box_from_each_tool() {
+        let area = [0.0, 0.0, 4.0, 4.0];
+        assert_eq!(floor_boxes(Tool::Copy, area, &[laid(1, 1)], false), vec![[1.0, 1.0, 2.0, 2.0]]);
+        assert_eq!(floor_boxes(Tool::Cut, area, &[laid(1, 1)], false), vec![[1.0, 1.0, 2.0, 2.0]]);
+        assert_eq!(floor_boxes(Tool::Deconstruct, area, &[laid(1, 1)], false), vec![[1.0, 1.0, 2.0, 2.0]]);
+    }
+
+    #[test]
+    fn ghosts_alone_get_a_box_from_each_tool() {
+        let area = [0.0, 0.0, 4.0, 4.0];
+        for tool in [Tool::Copy, Tool::Cut, Tool::Deconstruct] {
+            assert_eq!(floor_boxes(tool, area, &[ghost(2, 2)], false), vec![[2.0, 2.0, 3.0, 3.0]], "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn a_laid_floor_and_a_ghost_both_get_a_box_when_no_entity_is_taken() {
+        let area = [0.0, 0.0, 4.0, 4.0];
+        let floors = [laid(1, 1), ghost(2, 2)];
+        assert_eq!(floor_boxes(Tool::Copy, area, &floors, false).len(), 2);
+        assert_eq!(floor_boxes(Tool::Deconstruct, area, &floors, false).len(), 2);
+    }
+
+    #[test]
+    fn an_entity_taken_leaves_the_copy_no_floor_and_the_deconstruction_only_the_ghosts() {
+        let area = [0.0, 0.0, 4.0, 4.0];
+        let floors = [laid(1, 1), ghost(2, 2)];
+        assert!(floor_boxes(Tool::Copy, area, &floors, true).is_empty(), "the copy takes no floor at all");
+        assert_eq!(floor_boxes(Tool::Deconstruct, area, &floors, true), vec![[2.0, 2.0, 3.0, 3.0]], "ghosts only");
+    }
+
+    #[test]
+    fn a_floor_that_cant_be_mined_or_copied_gets_no_box_where_the_rule_needs_it() {
+        let area = [0.0, 0.0, 4.0, 4.0];
+        let unmined = Floor { minable: false, ..laid(1, 1) };
+        for tool in [Tool::Copy, Tool::Cut, Tool::Deconstruct] {
+            assert!(floor_boxes(tool, area, &[unmined], false).is_empty(), "{tool:?}: nothing to mine");
+        }
+        let not_in_blueprint = Floor { in_blueprint: false, ..laid(1, 1) };
+        assert!(floor_boxes(Tool::Copy, area, &[not_in_blueprint], false).is_empty(), "the copy needs a blueprint");
+        assert_eq!(floor_boxes(Tool::Deconstruct, area, &[not_in_blueprint], false).len(), 1);
+    }
+
+    #[test]
+    fn a_tree_in_the_area_leaves_the_laid_floor_out_of_the_deconstruction_only() {
+        let area = [0.0, 0.0, 4.0, 4.0];
+        let tree = Thing { sel: [0.2, 0.2, 0.8, 0.8], kind: "tree", player_made: false, ghost: false, minable: true };
+        let floors = [laid(1, 1)];
+        let decon_taken = !boxes(Tool::Deconstruct, area, &[tree]).is_empty();
+        assert!(floor_boxes(Tool::Deconstruct, area, &floors, decon_taken).is_empty(), "the tree is taken");
+        let copy_taken = !boxes(Tool::Copy, area, &[tree]).is_empty();
+        assert!(!copy_taken, "the copy leaves a tree");
+        assert_eq!(floor_boxes(Tool::Copy, area, &floors, copy_taken).len(), 1, "so the copy keeps the floor");
+    }
+
+    #[test]
+    fn floors_outside_the_area_have_no_box() {
+        let area = [0.0, 0.0, 4.0, 4.0];
+        assert!(floor_boxes(Tool::Copy, area, &[laid(4, 4), ghost(-1, 0)], false).is_empty());
     }
 
     #[test]

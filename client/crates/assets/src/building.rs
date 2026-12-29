@@ -136,6 +136,9 @@ pub struct BuildDb {
     pub cliffs: HashMap<String, HashMap<String, CliffBox>>,
     /// Tiles' collision layers, by name (empty for a tile without a mask).
     pub tile_layers: HashMap<String, HashSet<String>>,
+    /// The floors a player can mine, by tile name: a tile with a `minable` result. The value is false only for a
+    /// tile that can't be part of a blueprint (`can_be_part_of_blueprint` false). Other tiles aren't in it.
+    pub floors: HashMap<String, bool>,
     /// The preview and ghost tints.
     pub tints: PreviewTints,
 }
@@ -234,6 +237,10 @@ impl BuildDb {
         for (name, proto) in types.get("tile").and_then(Value::as_object).into_iter().flatten() {
             let mask = proto.get("collision_mask").map(layers).unwrap_or_default();
             db.tile_layers.insert(name.clone(), mask);
+            if proto.get("minable").is_some_and(|m| !m.is_null()) {
+                let in_blueprint = proto.get("can_be_part_of_blueprint").and_then(Value::as_bool) != Some(false);
+                db.floors.insert(name.clone(), in_blueprint);
+            }
         }
         for (name, proto) in types.get("cliff").and_then(Value::as_object).into_iter().flatten() {
             db.cliffs.insert(name.clone(), cliff_boxes(proto));
@@ -797,5 +804,19 @@ mod tests {
         assert!(near4(ghost, [15.0 / 255.0, 133.0 / 255.0, 1.0, 1.0]));
         assert_eq!(colour(&json!("red")), None);
         assert_eq!(colour(&json!([1.0, 0.5])), None);
+    }
+
+    #[test]
+    fn floors_are_the_minable_tiles_and_false_when_they_cant_be_in_a_blueprint() {
+        let dump = json!({"tile": {
+            "stone-path": {"minable": {"mining_time": 0.1}},
+            "concrete": {"minable": {"mining_time": 0.1}, "can_be_part_of_blueprint": false},
+            "grass-1": {"minable": null},
+            "water": {}
+        }});
+        let db = BuildDb::from_dump(&dump);
+        assert_eq!(db.floors.get("stone-path"), Some(&true));
+        assert_eq!(db.floors.get("concrete"), Some(&false), "a floor that can't be in a blueprint");
+        assert_eq!(db.floors.len(), 2, "a null minable and no minable at all are not floors");
     }
 }

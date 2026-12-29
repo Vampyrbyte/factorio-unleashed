@@ -21,7 +21,7 @@ use unleashed_world::walk::{WalkPredictor, Walker};
 use unleashed_world::{CHUNK_SIZE, Chunk, Entity, EntityProto, PlayerState, World};
 
 use crate::alt_icons;
-use crate::area::{self, AreaHand, Thing, Tool};
+use crate::area::{self, AreaHand, Floor, Thing, Tool};
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
@@ -1650,17 +1650,23 @@ impl Game {
     }
 
     /// The boxes of the drag in progress: the things its tool takes in the drag's area, each round its selection box,
-    /// with the picture the tool draws (the copy's green box, the not-allowed one for deconstruction). The things are
-    /// those of `drag_things`. None without a drag or without build data.
+    /// then the floor tiles it takes (one tile each, see `area::floor_boxes`), with the picture the tool draws (the
+    /// copy's green box, the not-allowed one for deconstruction). The things are those of `drag_things`. A floor is
+    /// left out when an entity is taken. None without a drag or without build data.
     fn drag_boxes(&self) -> Option<(BoxKind, Vec<[f64; 4]>)> {
         let drag = self.area.drag_view()?;
         let building = building_of(self.graphics.as_ref())?;
         let things = drag_things(&self.world, building, &self.drawn_cars, drag.rect);
+        let mut boxes = area::boxes(drag.tool, drag.rect, &things);
+        let floors = drag_floors(&self.world, building, drag.rect);
+        let entity_taken = !boxes.is_empty();
+        boxes.extend(area::floor_boxes(drag.tool, drag.rect, &floors, entity_taken));
+        boxes.truncate(area::MAX_BOXES);
         let picture = match drag.tool {
             Tool::Copy | Tool::Cut => BoxKind::Copy,
             Tool::Deconstruct => BoxKind::NotAllowed,
         };
-        Some((picture, area::boxes(drag.tool, drag.rect, &things)))
+        Some((picture, boxes))
     }
 
     /// What to draw for the chunks within `half_extent` (tiles) of `centre`: sprites in drawing
@@ -3028,30 +3034,15 @@ fn building_of(graphics: Option<&Graphics>) -> Option<&BuildDb> {
 /// frame (`cars`). Looks up the chunks it needs when the area covers fewer than the loaded ones, else walks the loaded
 /// chunks.
 pub fn drag_things<'w>(world: &'w World, building: &BuildDb, cars: &[DrawnCar], area: [f64; 4]) -> Vec<Thing<'w>> {
-    let size = CHUNK_SIZE as f64;
-    let (cx1, cy1) = ((area[0] / size).floor() as i32 - 1, (area[1] / size).floor() as i32 - 1);
-    let (cx2, cy2) = ((area[2] / size).floor() as i32 + 1, (area[3] / size).floor() as i32 + 1);
-    let count = (i64::from(cx2) - i64::from(cx1) + 1).saturating_mul(i64::from(cy2) - i64::from(cy1) + 1);
-    let mut keys: Vec<(i32, i32)> = if count <= world.chunks.len() as i64 {
-        (cx1..=cx2)
-            .flat_map(|cx| (cy1..=cy2).map(move |cy| (cx, cy)))
-            .filter(|k| world.chunks.contains_key(k))
-            .collect()
-    } else {
-        world
-            .chunks
-            .keys()
-            .copied()
-            .filter(|&(cx, cy)| (cx1..=cx2).contains(&cx) && (cy1..=cy2).contains(&cy))
-            .collect()
-    };
-    // Sorted, so the boxes come in the same order each time.
-    keys.sort_unstable();
     let mut things = Vec::new();
-    for key in keys {
+    for key in drag_chunks(world, area) {
         let Some(chunk) = world.chunks.get(&key) else { continue };
         for e in &chunk.entities {
             let Some(proto) = world.entity_protos.get(&e.proto) else { continue };
+            // A tile ghost is a floor (see `drag_floors`), not a thing.
+            if proto.kind == TILE_GHOST {
+                continue;
+            }
             let Some(sel) = pick::static_sel(world, e) else { continue };
             let build = building.entities.get(&proto.name);
             things.push(Thing {
@@ -3077,6 +3068,62 @@ pub fn drag_things<'w>(world: &'w World, building: &BuildDb, cars: &[DrawnCar], 
         });
     }
     things
+}
+
+/// The entity prototype kind of a floor's ghost: a tile ghost is an entity of this kind, not a thing a drag takes.
+const TILE_GHOST: &str = "tile-ghost";
+
+/// The chunks a drag over `area` looks at: those it touches and one more on each side, sorted. Looks up the chunks it
+/// needs when the area covers fewer than the loaded ones, else walks the loaded chunks.
+fn drag_chunks(world: &World, area: [f64; 4]) -> Vec<(i32, i32)> {
+    let size = CHUNK_SIZE as f64;
+    let (cx1, cy1) = ((area[0] / size).floor() as i32 - 1, (area[1] / size).floor() as i32 - 1);
+    let (cx2, cy2) = ((area[2] / size).floor() as i32 + 1, (area[3] / size).floor() as i32 + 1);
+    let count = (i64::from(cx2) - i64::from(cx1) + 1).saturating_mul(i64::from(cy2) - i64::from(cy1) + 1);
+    let mut keys: Vec<(i32, i32)> = if count <= world.chunks.len() as i64 {
+        (cx1..=cx2)
+            .flat_map(|cx| (cy1..=cy2).map(move |cy| (cx, cy)))
+            .filter(|k| world.chunks.contains_key(k))
+            .collect()
+    } else {
+        world
+            .chunks
+            .keys()
+            .copied()
+            .filter(|&(cx, cy)| (cx1..=cx2).contains(&cx) && (cy1..=cy2).contains(&cy))
+            .collect()
+    };
+    // Sorted, so the boxes come in the same order each time.
+    keys.sort_unstable();
+    keys
+}
+
+/// The floor tiles in a drag's area, as `area::floor_boxes` needs them. The laid tiles of the chunks `drag_chunks`
+/// gives, when their name is a floor the player can mine (see `BuildDb::floors`), and the tile ghosts among their
+/// entities. A ghost is at the tile its position is in.
+fn drag_floors(world: &World, building: &BuildDb, area: [f64; 4]) -> Vec<Floor> {
+    let size = CHUNK_SIZE as i64;
+    let mut floors = Vec::new();
+    for key in drag_chunks(world, area) {
+        let Some(chunk) = world.chunks.get(&key) else { continue };
+        for (i, &id) in chunk.tiles.iter().enumerate() {
+            let tile = [key.0 as i64 * size + i as i64 % size, key.1 as i64 * size + i as i64 / size];
+            if !area::inside([tile[0] as f64, tile[1] as f64, tile[0] as f64 + 1.0, tile[1] as f64 + 1.0], area) {
+                continue;
+            }
+            let Some(name) = world.tile_protos.get(&id).map(|t| &t.name) else { continue };
+            if let Some(&in_blueprint) = building.floors.get(name) {
+                floors.push(Floor { tile, ghost: false, minable: true, in_blueprint });
+            }
+        }
+        for e in &chunk.entities {
+            if world.entity_protos.get(&e.proto).is_some_and(|p| p.kind == TILE_GHOST) {
+                let tile = [e.x.div_euclid(256), e.y.div_euclid(256)];
+                floors.push(Floor { tile, ghost: true, minable: true, in_blueprint: true });
+            }
+        }
+    }
+    floors
 }
 
 /// The preview when it builds an electric pole (by its entity's type), else None.
@@ -3974,7 +4021,7 @@ fn quality_step(held: &ItemId, main: &[Slot], rank: impl Fn(&str) -> Option<(u32
 mod tests {
     use serde_json::json;
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
-    use unleashed_world::{Chunk, Entity, Mover};
+    use unleashed_world::{Chunk, Entity, Mover, TILES_PER_CHUNK, TileProto};
 
     use unleashed_protocol::ItemId;
 
@@ -5143,5 +5190,38 @@ mod tests {
         assert_eq!(drag_things(&world, &db, &[], area).len(), 3, "the chest, its ghost and the tree");
         let far = [100.0, 100.0, 101.0, 101.0];
         assert_eq!(drag_things(&world, &db, &[], far).len(), 1, "the chest far off");
+    }
+
+    #[test]
+    fn a_tile_ghost_is_a_floor_and_no_thing_and_only_a_mineable_laid_tile_is_a_floor() {
+        let (mut world, mut db) = drag_world();
+        world.entity_protos.insert(
+            20,
+            EntityProto {
+                name: "tile-ghost".into(),
+                kind: "tile-ghost".into(),
+                selection: [0.0; 4],
+                map_colour: [0; 3],
+            },
+        );
+        world.tile_protos.insert(1, TileProto { name: "stone-path".into(), map_colour: [0, 0, 0] });
+        world.tile_protos.insert(2, TileProto { name: "water".into(), map_colour: [0, 0, 0] });
+        db.floors.insert("stone-path".into(), true);
+        let mut tiles = vec![0u32; TILES_PER_CHUNK];
+        tiles[(5 * CHUNK_SIZE + 5) as usize] = 1;
+        tiles[(6 * CHUNK_SIZE + 6) as usize] = 2;
+        let near = world.chunks.get_mut(&(0, 0)).expect("the near chunk");
+        near.tiles = tiles;
+        near.entities.push(entity_at(20, 4.5, 4.5, None));
+        let area = [0.0, 0.0, 8.0, 8.0];
+        assert_eq!(drag_things(&world, &db, &[], area).len(), 3, "the tile ghost is no thing");
+        assert_eq!(
+            drag_floors(&world, &db, area),
+            vec![
+                Floor { tile: [5, 5], ghost: false, minable: true, in_blueprint: true },
+                Floor { tile: [4, 4], ghost: true, minable: true, in_blueprint: true },
+            ],
+            "the mineable laid tile and the ghost, not the water"
+        );
     }
 }
