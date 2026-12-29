@@ -995,10 +995,11 @@ impl Game {
             .then(|| BeltDrag::start([p.pos[0].floor() as i64, p.pos[1].floor() as i64], dir4(p.dir)))
     }
 
-    /// How far the copper wires of pole entity `entity` reach (the build data's `PowerDb.wire_reach`);
-    /// None for anything else, or without graphics data.
-    pub fn pole_reach(&self, entity: &str) -> Option<f64> {
-        self.graphics.as_ref()?.db.as_ref()?.power.wire_reach.get(entity).copied()
+    /// How far the copper wires of pole entity `entity` in `quality` (None: normal) reach, in tiles (see
+    /// `highlight::pole_wire_reach`); None for anything else, or without graphics data.
+    pub fn pole_reach(&self, entity: &str, quality: Option<&str>) -> Option<f64> {
+        let db = self.graphics.as_ref()?.db.as_ref()?;
+        highlight::pole_wire_reach(&self.world, &db.power, entity, quality)
     }
 
     /// The max distance of underground belt `entity` (its build data's `max_distance`, by type); None
@@ -1023,6 +1024,7 @@ impl Game {
             self.pole_asked = Some((item.clone(), spot, self.frame));
             self.send(Command::PoleWires {
                 item: item.name().to_string(),
+                quality: item.quality().map(str::to_string),
                 x: spot[0],
                 y: spot[1],
                 id: self.frame as u32,
@@ -1766,6 +1768,10 @@ impl Game {
             // The bool is true only for the preview's own pole (its area is the held one).
             let mut areas: Vec<(&str, [f64; 2], f64, bool)> = Vec::new();
             if let Some(db) = db {
+                // The hand's pole: its name, quality and spot (1/256 tiles). A real pole on that spot is replaced
+                // by it, or takes the spot (see `spot_pole`).
+                let held = hand.map(|p| (p.entity.as_str(), p.item.quality(), fixed_spot(p.pos)));
+                let mut taken = false;
                 for cy in lo.y as i32 - 1..=hi.y as i32 + 1 {
                     for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
                         let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
@@ -1775,7 +1781,15 @@ impl Game {
                             }
                             let Some(proto) = w.entity_protos.get(&e.proto) else { continue };
                             let pos = [e.x as f64 / 256.0, e.y as f64 / 256.0];
-                            if let Some(&supply) = db.power.supply.get(&proto.name)
+                            let on_spot = held.filter(|h| db.poles.contains_key(&proto.name) && fixed_spot(pos) == h.2);
+                            match on_spot.map(|h| spot_pole(&proto.name, e.quality.as_deref(), (h.0, h.1))) {
+                                // Replaced by the hand's pole: left out, with its areas and wires.
+                                Some(SpotPole::Replaced) => continue,
+                                Some(SpotPole::Taken) => taken = true,
+                                Some(SpotPole::Free) | None => {}
+                            }
+                            if let Some(supply) =
+                                highlight::pole_supply(w, &db.power, &proto.name, e.quality.as_deref())
                                 && hand.is_some()
                             {
                                 areas.push((proto.name.as_str(), pos, supply, false));
@@ -1785,11 +1799,13 @@ impl Game {
                         }
                     }
                 }
-                // A real pole already on the preview's spot is drawn with its own areas and wires: no preview.
+                // A real pole of the held quality already on the preview's spot is drawn with its own areas and
+                // wires: no preview.
                 if let Some(p) = hand
-                    && !spot_taken(&poles, fixed_spot(p.pos))
+                    && !taken
                 {
-                    if let Some(&supply) = db.power.supply.get(&p.entity) {
+                    let quality = p.item.quality();
+                    if let Some(supply) = highlight::pole_supply(w, &db.power, &p.entity, quality) {
                         areas.push((p.entity.as_str(), p.pos, supply, true));
                     }
                     // The answer counts only for the preview's own item and spot (1/256 tiles).
@@ -2886,9 +2902,27 @@ fn probe_units<'a>(
     (p_item == item && *p_spot == spot).then_some(units.as_slice())
 }
 
-/// Whether a real pole of `poles` stands at `spot` (1/256 tiles): then the hand's pole is not drawn there.
-fn spot_taken(poles: &[wires::PoleAt], spot: [i64; 2]) -> bool {
-    poles.iter().any(|p| fixed_spot(p.pos) == spot)
+/// What a real pole on the hand's spot does to the hand's pole there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpotPole {
+    /// Nothing: the hand's pole is drawn there as usual.
+    Free,
+    /// A pole of the held quality: the hand's pole is not drawn there, the real one keeps its areas and wires.
+    Taken,
+    /// A pole of the held name in another quality: the hand's pole replaces it, so it is left out.
+    Replaced,
+}
+
+/// What the pole `name` in `quality` (None: normal) on the hand's spot does, against the held pole `held` (its name
+/// and quality). Only a pole of the held quality takes the spot; another quality of the held name is replaced.
+fn spot_pole(name: &str, quality: Option<&str>, held: (&str, Option<&str>)) -> SpotPole {
+    if name == held.0 && quality != held.1 {
+        SpotPole::Replaced
+    } else if quality == held.1 {
+        SpotPole::Taken
+    } else {
+        SpotPole::Free
+    }
 }
 
 /// The farthest an underground named `name` pairs, in tiles: a belt's max distance, or a pipe-to-ground's
@@ -4162,13 +4196,19 @@ mod tests {
     }
 
     #[test]
-    fn a_real_pole_on_the_spot_takes_it() {
-        use unleashed_assets::PoleWires;
-        let ends = PoleWires { ends: Vec::new() };
-        let poles = [wires::PoleAt { unit: 4, pos: [1.0, 2.0], ends: &ends, copper: &[] }];
-        assert!(spot_taken(&poles, [256, 512]));
-        assert!(!spot_taken(&poles, [256, 513]), "a spot beside it is free");
-        assert!(!spot_taken(&[], [256, 512]));
+    fn a_pole_of_the_held_quality_on_the_spot_takes_it_and_another_quality_of_its_name_is_replaced() {
+        let held = ("small-electric-pole", Some("rare"));
+        assert_eq!(spot_pole("small-electric-pole", Some("rare"), held), SpotPole::Taken, "the same pole");
+        assert_eq!(spot_pole("small-electric-pole", None, held), SpotPole::Replaced, "a normal one of its name");
+        assert_eq!(
+            spot_pole("medium-electric-pole", Some("rare"), held),
+            SpotPole::Taken,
+            "the held quality, any name"
+        );
+        assert_eq!(spot_pole("medium-electric-pole", None, held), SpotPole::Free, "another name, another quality");
+        let normal = ("small-electric-pole", None);
+        assert_eq!(spot_pole("small-electric-pole", None, normal), SpotPole::Taken, "a normal one takes it");
+        assert_eq!(spot_pole("small-electric-pole", Some("rare"), normal), SpotPole::Replaced);
     }
 
     #[test]

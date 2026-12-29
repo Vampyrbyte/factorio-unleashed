@@ -4,8 +4,9 @@
 //! Pure: it reads the world and says what to draw; the drawing is in `graphics.rs` and `game.rs`.
 
 use unleashed_assets::GraphicsDb;
-use unleashed_protocol::{FIXED_ONE, Target};
-use unleashed_world::{CHUNK_SIZE, Entity, EntityProto, World};
+use unleashed_assets::power::PowerDb;
+use unleashed_protocol::{FIXED_ONE, Target, is_normal_quality};
+use unleashed_world::{CHUNK_SIZE, Entity, EntityProto, PoleReach, World};
 
 use crate::belts::dir4;
 use crate::pick::{Picked, pick, turn_box};
@@ -14,8 +15,8 @@ use crate::pick::{Picked, pick, turn_box};
 pub trait Facts {
     /// An inserter's north-facing pickup and drop points (tiles from its position); None if not one.
     fn arm(&self, name: &str) -> Option<([f32; 2], [f32; 2])>;
-    /// A pole's supply distance (tiles); None if not a pole.
-    fn supply(&self, name: &str) -> Option<f64>;
+    /// A pole's supply distance (tiles) in `quality` (None: normal), as `pole_supply` gives it; None if not a pole.
+    fn supply(&self, world: &World, name: &str, quality: Option<&str>) -> Option<f64>;
     /// Whether the prototype runs on electricity.
     fn electric(&self, name: &str) -> bool;
 }
@@ -26,13 +27,35 @@ impl Facts for GraphicsDb {
         Some((arm.pickup, arm.drop))
     }
 
-    fn supply(&self, name: &str) -> Option<f64> {
-        self.power.supply.get(name).copied()
+    fn supply(&self, world: &World, name: &str, quality: Option<&str>) -> Option<f64> {
+        pole_supply(world, &self.power, name, quality)
     }
 
     fn electric(&self, name: &str) -> bool {
         self.power.electric.contains(name)
     }
+}
+
+/// The reach of the copper wires of pole `name` in `quality` (None: normal), in tiles: the bridge's reach for that
+/// quality when it sent one (`pq`), else the build data's. None for anything that isn't a pole.
+pub fn pole_wire_reach(world: &World, power: &PowerDb, name: &str, quality: Option<&str>) -> Option<f64> {
+    quality_reach(world, name, quality).map(|r| r.wire).or_else(|| power.wire_reach.get(name).copied())
+}
+
+/// The supply distance of pole `name` in `quality` (None: normal), in tiles from its centre: the bridge's distance
+/// for that quality when it sent one (`pq`), else the build data's. None for anything that isn't a pole.
+pub fn pole_supply(world: &World, power: &PowerDb, name: &str, quality: Option<&str>) -> Option<f64> {
+    quality_reach(world, name, quality).map(|r| r.supply).or_else(|| power.supply.get(name).copied())
+}
+
+/// The bridge's reaches of pole `name` in `quality`, when it sent them. Normal is never in the list.
+fn quality_reach<'a>(world: &'a World, name: &str, quality: Option<&str>) -> Option<&'a PoleReach> {
+    let quality = quality.filter(|q| !is_normal_quality(q))?;
+    if world.pole_quality.is_empty() {
+        return None;
+    }
+    let id = world.entity_protos.iter().find(|(_, p)| p.name == name).map(|(id, _)| *id)?;
+    world.pole_quality.get(&(id, quality.to_string()))
 }
 
 /// One thing to draw round the hovered entity.
@@ -109,11 +132,11 @@ pub fn secondary(world: &World, hovered: &Picked, facts: &impl Facts) -> Vec<Mar
 
     // Poles whose supply square overlaps the hovered entity's box, if it uses electricity and
     // is not a pole itself.
-    let hovered_is_pole = facts.supply(&hp.name).is_some();
+    let hovered_is_pole = facts.supply(world, &hp.name, he.quality.as_deref()).is_some();
     if facts.electric(&hp.name) && !hovered_is_pole {
         for (e, proto) in neighbours(world, chunk) {
             let key = (e.unit, e.x, e.y);
-            let Some(supply) = facts.supply(&proto.name) else { continue };
+            let Some(supply) = facts.supply(world, &proto.name, e.quality.as_deref()) else { continue };
             let [px, py] = position(e);
             if !overlaps([px - supply, py - supply, px + supply, py + supply], hovered.sel) {
                 continue;
@@ -244,7 +267,7 @@ mod tests {
         fn arm(&self, name: &str) -> Option<([f32; 2], [f32; 2])> {
             (name == "inserter").then_some(([0.0, -1.0], [0.0, 1.2]))
         }
-        fn supply(&self, name: &str) -> Option<f64> {
+        fn supply(&self, _world: &World, name: &str, _quality: Option<&str>) -> Option<f64> {
             (name == "small-electric-pole").then_some(2.5)
         }
         fn electric(&self, name: &str) -> bool {
@@ -439,5 +462,57 @@ mod tests {
         let hovered = pick(&w, [0.5, 1.5]).unwrap();
         let got = secondary(&w, &hovered, &TestFacts);
         assert_marks(&got, &[box_of([0.0, 0.0, 1.0, 1.0], false), box_of([2.0, 1.0, 3.0, 2.0], true), arrows_of_i()]);
+    }
+
+    /// The build data of two poles: a medium one (wires 9, supply 3.5) and a small one (7.5, 2.5).
+    fn power() -> PowerDb {
+        let mut p = PowerDb::default();
+        p.wire_reach.insert("medium-electric-pole".into(), 9.0);
+        p.supply.insert("medium-electric-pole".into(), 3.5);
+        p.wire_reach.insert("small-electric-pole".into(), 7.5);
+        p.supply.insert("small-electric-pole".into(), 2.5);
+        p
+    }
+
+    /// The test world with a medium pole (id 31) and its rare reaches, as `pq` sends them.
+    fn rare_world() -> World {
+        let mut w = world();
+        let selection = [-0.5, -0.5, 0.5, 0.5];
+        let medium = EntityProto {
+            name: "medium-electric-pole".into(),
+            kind: "electric-pole".into(),
+            selection,
+            map_colour: [0, 0, 0],
+        };
+        w.entity_protos.insert(31, medium);
+        w.pole_quality.insert((31, "rare".into()), PoleReach { wire: 13.0, supply: 5.5 });
+        w
+    }
+
+    #[test]
+    fn a_rare_pole_reaches_as_the_bridge_says() {
+        let (w, p) = (rare_world(), power());
+        assert_eq!(pole_wire_reach(&w, &p, "medium-electric-pole", Some("rare")), Some(13.0));
+        assert_eq!(pole_supply(&w, &p, "medium-electric-pole", Some("rare")), Some(5.5));
+    }
+
+    #[test]
+    fn a_normal_pole_or_one_without_pq_reaches_as_the_build_data_says() {
+        let (w, p) = (rare_world(), power());
+        assert_eq!(pole_wire_reach(&w, &p, "medium-electric-pole", None), Some(9.0), "normal");
+        assert_eq!(pole_supply(&w, &p, "medium-electric-pole", None), Some(3.5));
+        assert_eq!(pole_supply(&w, &p, "medium-electric-pole", Some("normal")), Some(3.5), "normal by name");
+        assert_eq!(pole_supply(&w, &p, "medium-electric-pole", Some("uncommon")), Some(3.5), "no pq for it");
+        let mut without = rare_world();
+        without.pole_quality.clear();
+        assert_eq!(pole_wire_reach(&without, &p, "medium-electric-pole", Some("rare")), Some(9.0), "without pq");
+        assert_eq!(pole_supply(&without, &p, "medium-electric-pole", Some("rare")), Some(3.5));
+    }
+
+    #[test]
+    fn what_is_no_pole_has_no_reach() {
+        let (w, p) = (rare_world(), power());
+        assert_eq!(pole_wire_reach(&w, &p, "wooden-chest", Some("rare")), None);
+        assert_eq!(pole_supply(&w, &p, "wooden-chest", None), None);
     }
 }

@@ -400,6 +400,16 @@ pub struct QualityInfo {
     pub unlocked: bool,
 }
 
+/// An electric pole in a quality above normal (`pq`): its prototype id, the quality's name, how far its copper
+/// wires reach and how far its supply area reaches (tiles, from its centre).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoleQuality {
+    pub proto: u32,
+    pub quality: String,
+    pub wire: f64,
+    pub supply: f64,
+}
+
 /// A storage tank's or pipe's fluid (`tk`): the fluid its window shows and the amount in the entity and its pipeline.
 /// Amounts are in thousandths; `temperature` is in tenths of a degree (absent for a filter or none); `system` is the
 /// fluid system's contents, the most first (absent when Factorio's walk gave up).
@@ -1018,6 +1028,9 @@ pub enum ServerMsg {
         y: i64,
         units: Vec<u64>,
     },
+    /// `pq`: the electric poles in the qualities above normal, with their wire reach and supply area. Sent once
+    /// per load, after `eprops`; empty without such qualities.
+    PoleQualities(Vec<PoleQuality>),
     /// A message type the client doesn't handle yet.
     Other(String),
 }
@@ -1199,6 +1212,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "u.md" => ServerMsg::Modules(modules(array(&v, "l"))),
             "u.wd" => wind(&v)?,
             "pwr" => pole_wires(&v)?,
+            "pq" => ServerMsg::PoleQualities(pole_qualities(&v)),
             "hist" => ServerMsg::History { id: v.get("h").and_then(Value::as_u64).context("hist: no `h`")? as u32 },
             "rdet" => {
                 ServerMsg::RecipeDetails { part: count(&v, "part"), parts: count(&v, "parts"), recipes: recipes(&v) }
@@ -1924,6 +1938,22 @@ fn pole_wires(v: &Value) -> Result<ServerMsg> {
     Ok(ServerMsg::PoleWires { id: int("i")? as u32, x: int("x")?, y: int("y")?, units })
 }
 
+/// `pq`: `l`: `[[proto id, quality, wire reach, supply area], ...]`. A row short of a field is left out.
+fn pole_qualities(v: &Value) -> Vec<PoleQuality> {
+    array(v, "l")
+        .iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            Some(PoleQuality {
+                proto: u32::try_from(a.first()?.as_u64()?).ok()?,
+                quality: a.get(1)?.as_str()?.to_owned(),
+                wire: a.get(2)?.as_f64()?,
+                supply: a.get(3)?.as_f64()?,
+            })
+        })
+        .collect()
+}
+
 /// `u.wd`: the speed in 1/100000 tiles per tick and the orientation in 1/1000 turn.
 fn wind(v: &Value) -> Result<ServerMsg> {
     let field = |k: &str| v.get(k).and_then(Value::as_f64).with_context(|| format!("u.wd: no `{k}`"));
@@ -2230,6 +2260,21 @@ mod tests {
     #[test]
     fn pole_wires_need_their_spot() {
         assert!(parse_line(r#"{"t":"pwr","i":6,"y":0,"w":[]}"#).is_err());
+    }
+
+    #[test]
+    fn pq_reads_each_pole_quality_with_its_reaches() {
+        let line = r#"{"t":"pq","l":[[12,"rare",13,5.5],[12,"bad"]]}"#;
+        let ServerMsg::PoleQualities(list) = parse_line(line).unwrap().msg else { panic!("not pole qualities") };
+        assert_eq!(
+            list,
+            [PoleQuality { proto: 12, quality: "rare".into(), wire: 13.0, supply: 5.5 }],
+            "a row short of a field is left out"
+        );
+        let ServerMsg::PoleQualities(none) = parse_line(r#"{"t":"pq","l":[]}"#).unwrap().msg else {
+            panic!("not pole qualities")
+        };
+        assert!(none.is_empty());
     }
 
     #[test]

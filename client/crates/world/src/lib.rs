@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
     CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, FloorItem,
-    Grid, GroundItem, GuiState, Guns, ItemId, NamedProtos, PickedUp, QualityInfo, QueueEntry, Recipe, ServerMsg, Sky,
-    States, is_normal_quality,
+    Grid, GroundItem, GuiState, Guns, ItemId, NamedProtos, PickedUp, PoleQuality, QualityInfo, QueueEntry, Recipe,
+    ServerMsg, Sky, States, is_normal_quality,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -121,6 +121,11 @@ pub struct Entity {
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
 fn insert_names(names: &mut HashMap<u32, String>, p: &NamedProtos) {
     names.extend(p.list.iter().map(|(id, name)| (*id, name.clone())));
+}
+
+/// The reaches of a `pq` message's poles, by prototype id and quality name.
+fn pole_reaches(list: &[PoleQuality]) -> HashMap<(u32, String), PoleReach> {
+    list.iter().map(|p| ((p.proto, p.quality.clone()), PoleReach { wire: p.wire, supply: p.supply })).collect()
 }
 
 /// `0xRRGGBB` to 0-1 RGB.
@@ -257,6 +262,14 @@ pub struct Dead {
 /// The bridge's allowance on the build distance (it measures to the entity's centre).
 pub const REACH_SLACK: f64 = 1.5;
 
+/// An electric pole's reaches in one quality above normal (`pq`), in tiles: how far its copper wires reach and how
+/// far its supply area reaches from its centre.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PoleReach {
+    pub wire: f64,
+    pub supply: f64,
+}
+
 pub struct World {
     pub surface: Option<String>,
     pub entity_protos: HashMap<u32, EntityProto>,
@@ -293,6 +306,9 @@ pub struct World {
     pub day: DayCycle,
     /// The game's qualities, lowest level first (`quals`; empty until the bridge sends them).
     pub qualities: Vec<QualityInfo>,
+    /// The electric poles' reaches in the qualities above normal, by prototype id and quality name (`pq`). Empty
+    /// until the bridge sends them; a pole in normal quality is not in it (its build data's reaches are).
+    pub pole_quality: HashMap<(u32, String), PoleReach>,
     /// Entity states by unit number (`st`: 1 working, 0 not, other values for some types).
     pub states: HashMap<u64, i64>,
     /// Lit lamps showing a colour (0-1 RGB, as sent), by unit number.
@@ -406,6 +422,7 @@ impl Default for World {
             sky: None,
             day: DayCycle::default(),
             qualities: Vec::new(),
+            pole_quality: HashMap::new(),
             states: HashMap::new(),
             lamp_colours: HashMap::new(),
             always_on: HashSet::new(),
@@ -617,6 +634,7 @@ impl World {
             ServerMsg::Sky(sky) => self.sky = Some(*sky),
             ServerMsg::Planet(day) => self.day = day.clone(),
             ServerMsg::Qualities(list) => self.qualities = list.clone(),
+            ServerMsg::PoleQualities(list) => self.pole_quality = pole_reaches(list),
             ServerMsg::States(st) => self.states(st),
             ServerMsg::Speeds(l) => self.speeds.extend(l.iter().copied()),
             ServerMsg::ItemProtos(p) => insert_names(&mut self.item_protos, p),
@@ -2048,6 +2066,19 @@ mod tests {
         assert_eq!((w.craft_queue[1].index, w.craft_queue[1].prerequisite), (4, true));
         apply_line(&mut w, r#"{"t":"cq","l":{}}"#);
         assert_eq!((w.craft_progress, w.craft_queue.is_empty()), (0, true));
+    }
+
+    #[test]
+    fn pq_gives_each_pole_quality_its_reaches_and_a_later_list_replaces_them() {
+        let mut w = World::default();
+        assert!(w.pole_quality.is_empty(), "none until the bridge sends them");
+        apply_line(&mut w, r#"{"t":"pq","l":[[12,"rare",13,5.5],[12,"uncommon",11,4.5]]}"#);
+        assert_eq!(w.pole_quality.len(), 2);
+        assert_eq!(w.pole_quality[&(12, "rare".to_string())], PoleReach { wire: 13.0, supply: 5.5 });
+        apply_line(&mut w, r#"{"t":"pq","l":[[12,"rare",13,5.5]]}"#);
+        assert_eq!(w.pole_quality.len(), 1, "a later list replaces the earlier one");
+        apply_line(&mut w, r#"{"t":"pq","l":[]}"#);
+        assert!(w.pole_quality.is_empty(), "an empty list says there are none");
     }
 
     #[test]

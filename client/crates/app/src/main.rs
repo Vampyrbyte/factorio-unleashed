@@ -5241,16 +5241,17 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
     let fp = footprint(p.pos, p.size);
     // Power poles: a press builds, and a drag builds a pole each time the cursor leaves wire reach of
     // the last one (see `PoleDrag`). They never start a belt drag or use the plain drag's spacing.
-    if let Some(reach) = game.pole_reach(&p.entity) {
+    if let Some(reach) = game.pole_reach(&p.entity, p.item.quality()) {
         c.under_drag = None;
-        // A drag of another pole entity (the hand changed mid-drag) starts afresh.
-        if c.pole_drag.as_ref().is_some_and(|d| d.entity() != p.entity) {
+        // A drag of another pole entity or quality (the hand changed mid-drag) starts afresh.
+        let quality = p.item.quality();
+        if c.pole_drag.as_ref().is_some_and(|d| d.entity() != p.entity || d.quality() != quality) {
             c.pole_drag = None;
         }
         let can = start_due(p.verdict, p.ghost);
         if pressed {
             send_build(game, c.build_press, game.build_command(p, super_forced));
-            c.pole_drag = can.then(|| PoleDrag::start(p.pos, reach, &p.entity, p.ghost));
+            c.pole_drag = can.then(|| PoleDrag::start(p.pos, reach, &p.entity, quality, p.ghost));
         } else if let Some(drag) = c.pole_drag.as_mut() {
             drag.set_ghost(p.ghost);
             if let Some(spot) = drag.step(p.pos, can) {
@@ -5259,7 +5260,7 @@ fn build_with_hand(game: &mut Game, c: &mut Controls, me: Option<[f64; 2]>) {
             }
         } else if can {
             send_build(game, c.build_press, game.build_command(p, super_forced));
-            c.pole_drag = Some(PoleDrag::start(p.pos, reach, &p.entity, p.ghost));
+            c.pole_drag = Some(PoleDrag::start(p.pos, reach, &p.entity, quality, p.ghost));
         }
         return;
     }

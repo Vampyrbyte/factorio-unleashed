@@ -185,9 +185,10 @@ pub enum Command {
         press: u32,
     },
     /// Ask which poles an electric pole `item` would wire to at `x`, `y` (1/256 tile; the bridge
-    /// snaps it). `id` is echoed back in the answer (`pwr`).
+    /// snaps it). `id` is echoed back in the answer (`pwr`). `quality`: the pole's (`q`), None for normal.
     PoleWires {
         item: String,
+        quality: Option<String>,
         x: i64,
         y: i64,
         id: u32,
@@ -993,8 +994,10 @@ fn command_json(c: &Command) -> Vec<Value> {
             }
             m
         }
-        Command::PoleWires { item, x, y, id } => {
-            json!({"t": "pole_wires", "item": item, "x": x, "y": y, "i": id})
+        Command::PoleWires { item, quality, x, y, id } => {
+            let mut m = json!({"t": "pole_wires", "item": item, "x": x, "y": y, "i": id});
+            with_quality(&mut m, quality.as_deref());
+            m
         }
         Command::Fast { target: t, half, held } => {
             let mut m = json!({"t": "fast"});
@@ -1510,11 +1513,29 @@ mod tests {
 
     #[test]
     fn pole_wires_says_what_where_and_which_request() {
-        let c = Command::PoleWires { item: "small-electric-pole".into(), x: 1280, y: -512, id: 9 };
+        let c = Command::PoleWires { item: "small-electric-pole".into(), quality: None, x: 1280, y: -512, id: 9 };
         assert_eq!(
             command_json(&c),
             [json!({"t": "pole_wires", "item": "small-electric-pole", "x": 1280, "y": -512, "i": 9})]
         );
+    }
+
+    #[test]
+    fn pole_wires_says_its_quality_only_when_it_is_not_normal() {
+        let rare =
+            Command::PoleWires { item: "medium-electric-pole".into(), quality: Some("rare".into()), x: 0, y: 0, id: 1 };
+        assert_eq!(
+            command_json(&rare),
+            [json!({"t": "pole_wires", "item": "medium-electric-pole", "x": 0, "y": 0, "i": 1, "q": "rare"})]
+        );
+        let normal = Command::PoleWires {
+            item: "medium-electric-pole".into(),
+            quality: Some("normal".into()),
+            x: 0,
+            y: 0,
+            id: 1,
+        };
+        assert!(command_json(&normal)[0].get("q").is_none(), "normal is left out");
     }
 
     #[test]
