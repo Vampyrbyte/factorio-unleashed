@@ -2022,24 +2022,47 @@ local function insert_items(e, list, missing)
   end
 end
 
+-- An item filter as a place entry gives it: a name (normal, "="), or [NAME, QUALITY, COMPARATOR] (QUALITY "" is any
+-- quality). The ItemFilter the game takes, or nil for an entry that is no filter (0, nil or "").
+local function item_filter(f)
+  if type(f) == "table" then
+    local spec = { name = tostring(f[1]), comparator = tostring(f[3] or "=") }
+    local quality = f[2] ~= nil and tostring(f[2]) or ""
+    if quality ~= "" then spec.quality = quality end
+    return spec
+  end
+  if type(f) == "string" and f ~= "" then
+    return { name = f, quality = "normal", comparator = "=" }
+  end
+  return nil
+end
+
 -- A place entity's filters (an inserter's): the list, one entry for each filter slot in order: 0 (or nil) for none, a
 -- name (normal, "="), or [NAME, QUALITY, COMPARATOR] (QUALITY "" is any quality). One the inserter refuses is added to
 -- `missing` as "filter NAME".
 local function set_filters(e, list, missing)
   for i, f in ipairs(list) do
-    local ok
-    if type(f) == "table" then
-      local spec = { name = tostring(f[1]), comparator = tostring(f[3] or "=") }
-      local quality = f[2] ~= nil and tostring(f[2]) or ""
-      if quality ~= "" then spec.quality = quality end
-      ok = pcall(function() e.set_filter(i, spec) end)
+    local spec = item_filter(f)
+    if spec then
+      local ok = pcall(function() e.set_filter(i, spec) end)
       if not ok then missing[#missing + 1] = "filter " .. spec.name end
-    elseif type(f) == "string" and f ~= "" then
-      ok = pcall(function() e.set_filter(i, { name = f, quality = "normal", comparator = "=" }) end)
-      if not ok then missing[#missing + 1] = "filter " .. f end
     elseif f == 0 or f == nil or f == "" then
       pcall(function() e.set_filter(i, nil) end)
     end
+  end
+end
+
+-- A place entity's modules: [[SLOT, NAME, QUALITY?], ...], each put into its module slot (get_module_inventory). A
+-- slot the entity refuses is added to `missing` as "module NAME".
+local function set_modules(e, list, missing)
+  local okm, inventory = pcall(function() return e.get_module_inventory() end)
+  for _, entry in ipairs(list) do
+    local name = tostring(entry[2])
+    local stack = { name = name, count = 1 }
+    if entry[3] ~= nil and tostring(entry[3]) ~= "normal" then stack.quality = tostring(entry[3]) end
+    local slot = math.floor(tonumber(entry[1]) or 0)
+    local ok, set = pcall(function() return okm and inventory and inventory[slot].set_stack(stack) end)
+    if not ok or set ~= true then missing[#missing + 1] = "module " .. name end
   end
 end
 
@@ -2169,6 +2192,50 @@ local function grid_items(e, list, missing)
   end
 end
 
+-- A place entity's settings for an inserter, loader, splitter or pump, as its entry gives them (a ghost has none
+-- set): the filter mode and "use_filters" (an inserter or loader), the splitter's filter and priorities, and the pump's
+-- fluid filter. Each the entity refuses is added to `missing`.
+local function set_place_settings(e, p, missing)
+  -- An inserter's or a loader's filter mode, and an inserter's "use_filters" (filters count only while it is on).
+  -- The mode is by the entity's type: a loader's type starts with "loader".
+  if p.filter_mode ~= nil then
+    local mode = tostring(p.filter_mode)
+    local ok = false
+    if e.type == "inserter" then
+      ok = pcall(function() e.inserter_filter_mode = mode end)
+    elseif string.find(e.type, "^loader") then
+      ok = pcall(function() e.loader_filter_mode = mode end)
+    end
+    if not ok then missing[#missing + 1] = "filter mode " .. mode end
+  end
+  if p.use_filters == true and not pcall(function() e.use_filters = true end) then
+    missing[#missing + 1] = "use filters " .. tostring(p.name)
+  end
+  -- A splitter's filter, as an item filter: a name or [NAME, QUALITY, COMPARATOR] (see item_filter).
+  if p.splitter_filter ~= nil then
+    local spec = item_filter(p.splitter_filter)
+    if spec and not pcall(function() e.splitter_filter = spec end) then
+      missing[#missing + 1] = "splitter filter " .. spec.name
+    end
+  end
+  -- A splitter's input and output priorities, "left", "right" or "none": "priority": [input, output].
+  if type(p.priority) == "table" then
+    if p.priority[1] ~= nil and not pcall(function() e.splitter_input_priority = tostring(p.priority[1]) end) then
+      missing[#missing + 1] = "priority " .. tostring(p.priority[1])
+    end
+    if p.priority[2] ~= nil and not pcall(function() e.splitter_output_priority = tostring(p.priority[2]) end) then
+      missing[#missing + 1] = "priority " .. tostring(p.priority[2])
+    end
+  end
+  -- A pump's filter: the fluid name, as its box 1 filter (amount 1, as the game takes a fluid).
+  if p.fluid_filter ~= nil then
+    local fluid = tostring(p.fluid_filter)
+    if not pcall(function() e.set_fluid_filter(1, { name = fluid, amount = 1 }) end) then
+      missing[#missing + 1] = "fluid filter " .. fluid
+    end
+  end
+end
+
 local function place_entity(surface, cx, cy, p, missing)
   local args = {
     name = tostring(p.name),
@@ -2197,16 +2264,29 @@ local function place_entity(surface, cx, cy, p, missing)
   else
     if p.recipe ~= nil then
       local recipe = tostring(p.recipe)
-      if not pcall(function() e.set_recipe(recipe) end) then
+      -- Its quality too, when the entry names one (normal when it doesn't).
+      local quality = p.recipe_quality ~= nil and tostring(p.recipe_quality) or "normal"
+      local ok
+      if quality == "normal" then
+        ok = pcall(function() e.set_recipe(recipe) end)
+      else
+        ok = pcall(function() e.set_recipe(recipe, quality) end)
+      end
+      if not ok then
         missing[#missing + 1] = "recipe " .. recipe
       end
     end
     if p.ghost ~= true then
       insert_items(e, p.insert, missing)
+      set_place_settings(e, p, missing)
     end
     -- An inserter's filters, as its entry gives them (see set_filters); a ghost has none set.
     if type(p.filters) == "table" and p.ghost ~= true then
       set_filters(e, p.filters, missing)
+    end
+    -- Modules, as "modules": [[SLOT, NAME, QUALITY?], ...] (a ghost has no module inventory to fill).
+    if type(p.modules) == "table" and p.ghost ~= true then
+      set_modules(e, p.modules, missing)
     end
     -- A vehicle's equipment, each piece at its cell: "grid": [[NAME, X, Y], ...] (a ghost has no grid).
     if type(p.grid) == "table" and p.ghost ~= true then
@@ -2373,7 +2453,18 @@ end
 -- A `place` entity may have "health": F, a fraction (0 to 1) of its full health it's set to after it's built
 -- (a ghost has none).
 -- A `place` entity may have "recipe": NAME, set on it with set_recipe after it is built (a crafting machine's
--- recipe). One that can't be set is added to `missing` as "recipe NAME".
+-- recipe). One that can't be set is added to `missing` as "recipe NAME". "recipe_quality": NAME sets the recipe in
+-- that quality (normal when it is left out).
+-- A `place` inserter or loader may have "filter_mode": "whitelist" or "blacklist" (a loader also "none"), set as its
+-- inserter_filter_mode or loader_filter_mode by the entity's type; and an inserter "use_filters": true, which turns
+-- its filters on. A mode the entity refuses is added to `missing` as "filter mode NAME".
+-- A `place` splitter may have "priority": [INPUT, OUTPUT], each "left", "right" or "none", set as its
+-- splitter_input_priority and splitter_output_priority; and "splitter_filter": NAME or [NAME, QUALITY, COMPARATOR] (as
+-- an inserter's filter entry). One refused is added to `missing` ("priority NAME", "splitter filter NAME").
+-- A `place` pump may have "fluid_filter": NAME, its filter (set_fluid_filter on box 1, amount 1); one refused is added
+-- to `missing` as "fluid filter NAME".
+-- A `place` entity may have "modules": [[SLOT, NAME, QUALITY?], ...], each module put in its slot of the module inventory
+-- (get_module_inventory, a set_stack); a ghost has none. One refused is added to `missing` as "module NAME".
 -- Each item named in `items` is first taken out of the main inventory altogether (every quality of it), so the count
 -- it ends with is the setup's own, not what an earlier case left there. An `items` or `insert` entry may have a third
 -- field, its quality ([NAME, COUNT, QUALITY]); normal when it is left out. A setup with `items` also empties the character's trash and
