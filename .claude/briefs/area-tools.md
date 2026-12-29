@@ -8,7 +8,7 @@ Not here: blueprints and planners as items, their windows and filters, books, th
 
 In the game without mods, hidden, at zoom 2.
 
-**The tools.** Ctrl+C (`copy`) puts the copy tool in the hand, Ctrl+X (`cut`) the cut tool, Alt+D (`give-deconstruction-planner`) a deconstruction planner. The hand's item goes back first. Q empties the hand again.
+**The tools.** Ctrl+C (`copy`) puts the copy tool in the hand, Ctrl+X (`cut`) the cut tool, Alt+D (`give-deconstruction-planner`) a deconstruction planner. The hand's item goes back first. The D of Alt+D doesn't walk: a movement key whose press was a shortcut's moves nothing until pressed anew; with a modifier that makes no shortcut it walks (Ctrl+D, Shift+D, Alt+S do). Q empties the hand again.
 
 | tool | drag with | does | border | boxes |
 |---|---|---|---|---|
@@ -19,7 +19,7 @@ In the game without mods, hidden, at zoom 2.
 
 - The right button does nothing with the copy tool.
 - **What is inside:** everything whose selection box overlaps the area; the collision box doesn't matter (a chest from 0.05 tiles in, an assembling machine from 0.1). A press and release on one spot takes the entity under the cursor.
-- **Nothing inside:** the copy tool stays in the hand. The deconstruction planner stays in the hand always, for the next area.
+- **Nothing inside:** the copy tool stays in the hand, and Ctrl+V still brings the copy from before. The deconstruction planner stays in the hand always, for the next area.
 - Copying and cutting take the own buildings, ghosts and rails, and leave trees, rocks, cars and wagons alone: a cut marks none of those. Deconstructing takes trees, rocks and wagons too, but not cars (a spidertron wasn't tried). Floors are copied only when the area has no building.
 - A ghost inside a deconstructed area is gone at once.
 - **During the drag** each entity inside has its box; the area has a thin border, one screen pixel at scale 1.
@@ -41,13 +41,15 @@ Everything is there but these. Clients that don't use the new fields get and do 
 3. **`clip`:** an entry of `l` gets a fifth element, an object, left out when empty: `q` the quality when not normal, `u` `"o"` for an underground belt's output end (the blueprint entity's `type` is `output`), `mr` 1 when it has `mirror`, `nd` 1 when the prototype's `supports_direction` is false. Two new fields: `s` `[w, h]`, the whole footprint in tiles, rounded to whole numbers, left out when nothing was copied; `tl` `[[tile name, x, y], ...]`, left out without any, relative to the same middle in 1/256. A blueprint tile's `position` is its north-west corner, so its middle is half a tile further. With tiles alone the footprint is theirs, one tile each.
 4. **`cut: 1`** marks what was copied and nothing else. `before` is the mapping's entities that are valid, not in `history.VEHICLES` and not marked already. Inside `tracker.deconstructing(surface, area, c.force, fn)` a ghost is destroyed (`destroy()`, without raising: `deconstructing` sends its `del`), anything else gets `order_deconstruction(c.force)`. Then `history.marks(c, before, false, false)`. With tiles alone each copied tile's `surface.get_tile(x, y).order_deconstruction(c.force)`; undo doesn't remember those (follow-up).
 5. **The fake world** (`tests/fake_factorio.lua`): `create_blueprint` returns the mapping `{[entity_number] = entity}`, ghosts and cars included, never trees; with no entity in the area it keeps the player's floor tiles (`position` the corner); `get_blueprint_tiles` gives them, `is_blueprint_setup` is true with tiles alone; `F.stack_blueprint.build_blueprint` records `F.last_build_mode`; `LuaTile.order_deconstruction`. The present tests for cutting in `04_ui_logistics_space.py` keep passing.
-6. `docs/PROTOCOL.md`, `tools/protocol.py` (it wants exactly four elements in `l` now), and tests in a new `tests/world/25_area_tools.py`: each `bm` arrives as the right build mode, none as forced; a flipped paste; `s` for one building, two side by side, and one turned east whose sides differ; tiles alone; a rare building, an underground's exit, a mirrored machine, a chest's `nd`; a car of the player is neither in `l` nor marked by a cut; a tree in a cut area is unmarked; undoing a cut takes its marks off and leaves one that was there before.
+6. **An empty copy** leaves the clipboard as it was: the copy is made in another stack and put into the clipboard only when it has something.
+7. **A large copy** doesn't fit one datagram: `clip` goes in parts of at most 1,000 rows (`l` first, then `tl`), all reliable and in order, each with `p` (from 1) and `n` when there is more than one; `s` is in the first.
+8. `docs/PROTOCOL.md`, `tools/protocol.py` (it wants exactly four elements in `l` now), and tests in a new `tests/world/25_area_tools.py`: each `bm` arrives as the right build mode, none as forced; a flipped paste; `s` for one building, two side by side, and one turned east whose sides differ; tiles alone; a rare building, an underground's exit, a mirrored machine, a chest's `nd`; a car of the player is neither in `l` nor marked by a cut; a tree in a cut area is unmarked; undoing a cut takes its marks off and leaves one that was there before; an empty copy, then `paste`, pastes the copy from before; 2,500 rows come in three parts.
 
 ## AT1a: keys, wire and rules in the client
 
 1. **Controls** `Copy` ("copy", Ctrl+C), `Cut` ("cut", Ctrl+X), `Paste` ("paste", Ctrl+V) and `Deconstruct` ("give-deconstruction-planner", Alt+D) in `keybinds.rs`: `Control::ALL` and `DEFAULTS` grow by four, in the same order.
 2. **Commands** in the protocol crate, positions in tiles, sent in 1/256 as elsewhere: `Copy { area: [f64; 4], cut: bool }` → `copy` `x1 y1 x2 y2 cut bp:0`; `Paste { at: [f64; 2], dir: u8, mirror: bool, mode: u8 }` → `paste` `x y d bm`, `m: 1` only when mirrored; `Decon { area: [f64; 4], cancel: bool }` → `decon` `i:0 x1 y1 x2 y2 cancel`. Both corners are rounded to 1/256; where that leaves no width or height, 1/256 is added to `x2` or `y2`. They go where the other one-time commands are listed (not sent again after a new session).
-3. **`ServerMsg::Clip(Clip)`** in `messages.rs`: `Clip { entities: Vec<ClipEntity>, tiles: Vec<ClipTile>, size: [u32; 2] }`, `ClipEntity { proto: u32, x: i64, y: i64, dir: u8, quality: Option<String>, exit: bool, mirror: bool, no_dir: bool }`, `ClipTile { name: String, x: i64, y: i64 }`. Missing fields are empty, false or 0. An entry that can't be read is left out, the rest is kept.
+3. **`ServerMsg::Clip(Clip)`** in `messages.rs`: `Clip { entities: Vec<ClipEntity>, tiles: Vec<ClipTile>, size: [u32; 2] }`, `ClipEntity { proto: u32, x: i64, y: i64, dir: u8, quality: Option<String>, exit: bool, mirror: bool, no_dir: bool }`, `ClipTile { name: String, x: i64, y: i64 }`. Missing fields are empty, false or 0. An entry that can't be read is left out, the rest is kept. `part` and `parts` from `p` and `n` (1 and 1 without).
 4. **`BuildProto`** gets `player_made` (the flag `player-creation`) and `minable` (it has `minable`); the literals in the tests get them too.
 5. **A new module `area.rs`,** pure, no drawing, no network:
    - `enum Tool { Copy, Cut, Deconstruct }`; `enum Held { Tool(Tool), Clip }`.
@@ -58,7 +60,7 @@ Everything is there but these. Clients that don't use the new fields get and do 
    - `fn turned(clip: &Clip, dir: u8, mirror: bool, mirrors: impl Fn(u32) -> bool) -> Vec<ClipEntity>`: first, if `mirror`: `x = -x`, `d = (16 - d) % 16`, and `mirror` toggled where `mirrors(proto)` (`BuildProto::mirrors`). Then `dir / 4` times `(x, y) -> (-y, x)` and `d = (d + dir) % 16`. With `no_dir`, `d` stays 0.
    - `struct AreaHand { held: Option<Held>, drag: Option<AreaDrag>, clip: Option<Clip>, dir: u8, mirror: bool, pasting: Option<Pasting> }`, `AreaDrag { from: [f64; 2], cancel: bool }`, `Pasting { mode: u8, last: [f64; 2] }`, with:
      - `take(tool)`: held; the drag dropped. `take_clip()`: held when there is a copy, else nothing; `dir` and `mirror` stay as they were.
-     - `answer(clip)`: with entities or tiles it is kept, `dir` 0 and no mirror; it is held only while a copy or cut tool is. An empty one changes nothing.
+     - `answer(clip)`: with entities or tiles it is kept, `dir` 0 and no mirror; it is held only while a copy or cut tool is and no drag is going on. An empty one changes nothing. Parts are gathered first: part 1 begins anew, a part out of order drops what was gathered.
      - `press(at, mode: BuildMode) -> Option<Command>`: a tool begins a drag: every tool with a plain press, Shift only with the deconstruction tool (`cancel`), Ctrl+Shift with none. The copy pastes at `snap` with mode 0, 1 or 2 and keeps `pasting`.
      - `moved(at) -> Option<Command>`: while `pasting`, a paste when the snapped spot differs from `last`, in the mode of the press.
      - `release(at) -> Option<Command>`: the drag's command, once; ends `pasting`.
@@ -73,8 +75,10 @@ Everything is there but these. Clients that don't use the new fields get and do 
 3. **The item wins:** after the keys and once a frame, an item in the hand means `put_away()`. Dying, spectating and the map view put it away too. Losing the window's focus drops the drag and `pasting`.
 4. **Presses:** while something is held, `App::input`, after the windows and the quickbar and before `open_chest`, gives Build, BuildGhost and SuperForcedBuild to `press` and their release to `release`, and returns; mining, opening, fast transfer, copying and pasting settings and building aren't reached. A release counts whatever the modifiers are by then, also over a window. Mind that Shift + left is also `PasteSettings`.
 5. **Each frame** `moved` with the cursor's place in the world, also while walking. `game.hovered` and the item preview are None while something is held.
-6. **The log** has a line for each command, as the other actions do.
-7. **Tests** where the code can be called without a window; the rest is covered by AT3's cases.
+6. **Walking:** a movement key whose press was Copy, Cut, Paste or Deconstruct doesn't walk until it is pressed anew.
+7. **A new session** forgets the copy (its prototype ids are the old session's).
+8. **The log** has a line for each command, as the other actions do.
+9. **Tests** where the code can be called without a window; the rest is covered by AT3's cases.
 
 ## AT2a: border, boxes, icon
 
