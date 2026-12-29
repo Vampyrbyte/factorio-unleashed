@@ -206,6 +206,8 @@ pub struct Game {
     /// Alt mode, switched by the show-info key (see `keybinds::AltKey`). Off at the start. What it shows is drawn by
     /// the quality marks.
     pub alt_mode: bool,
+    /// How many times Alt mode has been turned on: the `g` the bridge answers with (see [`Game::set_alt_mode`]).
+    alt_turnings: u32,
     /// The entity the cursor is on, boxed in the scene (set by the app each frame).
     pub hovered: Option<Picked>,
     /// What the hand holds to build with (the quickbar, pipette, rotate and flip; see `hand`).
@@ -339,6 +341,7 @@ impl Game {
             walk: Default::default(),
             playing: true,
             alt_mode: false,
+            alt_turnings: 0,
             hovered: None,
             hand: Hand::default(),
             hand_pending: None,
@@ -843,6 +846,19 @@ impl Game {
     /// Sends a command to the bridge.
     pub fn send(&self, c: Command) {
         self.conn.send(c);
+    }
+
+    /// Switches Alt mode on or off, and tells the bridge (`altc`) for the chests' and machines' contents. Each turning
+    /// on counts up `g`, from 1; the world keeps no contents of another turning, and nothing is kept while it is off.
+    pub fn set_alt_mode(&mut self, on: bool) {
+        self.alt_mode = on;
+        if on {
+            self.alt_turnings += 1;
+            self.world.alt.turn_on(self.alt_turnings);
+        } else {
+            self.world.alt.turn_off();
+        }
+        self.send(Command::AltContents { on, g: self.alt_turnings });
     }
 
     /// The entity under `p` (tiles): a static entity, or a car as the last scene drew it.
@@ -4187,6 +4203,7 @@ mod tests {
             marked: false,
             quality: None,
             upgrade: None,
+            view: None,
         }
     }
 
@@ -4526,6 +4543,7 @@ mod tests {
             marked: false,
             quality: None,
             upgrade: None,
+            view: None,
         }
     }
 

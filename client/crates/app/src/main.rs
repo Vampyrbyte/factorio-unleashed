@@ -1835,8 +1835,9 @@ impl App {
         if self.alt_key.step(its_key, pressed)
             && let Some(game) = self.game.as_mut()
         {
-            game.alt_mode = !game.alt_mode;
-            log::info!("alt mode {}", if game.alt_mode { "on" } else { "off" });
+            let on = !game.alt_mode;
+            game.set_alt_mode(on);
+            log::info!("alt mode {}", if on { "on" } else { "off" });
         }
     }
 

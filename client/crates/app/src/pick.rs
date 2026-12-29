@@ -181,6 +181,7 @@ mod tests {
             marked: false,
             quality: None,
             upgrade: None,
+            view: None,
         };
         w.chunks.get_mut(&(0, 0)).unwrap().entities.push(e);
     }

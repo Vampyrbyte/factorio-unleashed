@@ -154,6 +154,7 @@ mod tests {
             marked: false,
             quality: None,
             upgrade: None,
+            view: None,
         }
     }
 

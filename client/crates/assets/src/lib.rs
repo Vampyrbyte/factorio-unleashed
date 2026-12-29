@@ -1,6 +1,7 @@
 //! Game assets: the user's Factorio install, the prototype data dump, and graphics compiled from
 //! it. Wube's files are read from the install at runtime and never copied into this project.
 
+pub mod alt_icons;
 pub mod building;
 pub mod collision;
 pub mod cursor;
@@ -29,6 +30,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+pub use alt_icons::{AltIcons, AltIconsDb};
 pub use collision::CollisionDb;
 pub use death::{DeathWords, death_fonts, death_words};
 pub use effects::{AmmoLook, EffectSpawn, ExplosionLook, GunLook, ProjectileLook, ShellSpawn, TrailSmoke};
@@ -197,6 +199,12 @@ pub struct GraphicsDb {
     pub indication_arrow: Option<Layer>,
     /// An inserter's indication line (`utility-sprites`).
     pub indication_line: Option<Layer>,
+    /// The dark blot behind Alt-mode's icons (`utility-sprites` `entity_info_dark_background`).
+    pub entity_info_dark_background: Option<Layer>,
+    /// The red sign over a blacklist's filters (`utility-sprites` `filter_blacklist`).
+    pub filter_blacklist: Option<Layer>,
+    /// Alt mode's icon settings of each entity prototype (`icon_draw_specification` and the like), see [`alt_icons`].
+    pub alt_icons: AltIconsDb,
     /// The red striped square marking a tile that blocks a build (`utility-sprites.buildability_collision`).
     pub buildability_collision: Option<Layer>,
     /// The red cross on a building marked for deconstruction (`utility-sprites`). The dump gives it no
@@ -273,6 +281,9 @@ impl GraphicsDb {
         db.cursor_not_allowed = cursor::CursorBox::from_dump_kind(dump, "not_allowed");
         db.indication_arrow = cursor::utility_layer(dump, "indication_arrow");
         db.indication_line = cursor::utility_layer(dump, "indication_line");
+        db.entity_info_dark_background = cursor::utility_layer(dump, "entity_info_dark_background");
+        db.filter_blacklist = cursor::utility_layer(dump, "filter_blacklist");
+        db.alt_icons = AltIconsDb::from_dump(dump);
         db.buildability_collision = cursor::utility_layer(dump, "buildability_collision");
         db.deconstruction_mark = cursor::utility_layer(dump, "deconstruction_mark").map(|mut mark| {
             let scaled = dump
@@ -448,6 +459,23 @@ mod tests {
         assert_eq!(mark.size_tiles(), [1.0, 1.0]);
         assert_eq!(mark.shift, [0.0, 0.0]);
         assert!(GraphicsDb::from_dump(&json!({})).buildability_collision.is_none());
+    }
+
+    #[test]
+    fn from_dump_reads_the_alt_mode_sprites_and_the_icon_settings_of_the_entities() {
+        let sprite = json!({"filename": "a.png", "width": 32, "height": 32, "scale": 0.5});
+        let dump = json!({
+            "utility-sprites": {"default": {
+                "entity_info_dark_background": sprite,
+                "filter_blacklist": sprite,
+            }},
+            "assembling-machine": {"crafter": {"icon_draw_specification": {"shift": [0, 0.5]}}},
+        });
+        let db = GraphicsDb::from_dump(&dump);
+        assert!(db.entity_info_dark_background.is_some() && db.filter_blacklist.is_some());
+        assert_eq!(db.alt_icons.get("crafter").shift, [0.0, 0.5]);
+        let bare = GraphicsDb::from_dump(&json!({}));
+        assert!(bare.entity_info_dark_background.is_none() && bare.filter_blacklist.is_none());
     }
 
     #[test]

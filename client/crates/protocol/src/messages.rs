@@ -871,6 +871,67 @@ pub struct QueueEntry {
     pub prerequisite: bool,
 }
 
+/// An item in Alt mode's contents (`ac`, `am`, `af`): its name, and its quality when it isn't normal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AltItem {
+    pub name: String,
+    /// The quality's name; None for the normal quality.
+    pub quality: Option<String>,
+}
+
+/// A filter of an inserter, loader or splitter as Alt mode's views give it: an item, a quality alone (`name` ""),
+/// or an item in a quality. `quality` is None for the normal quality (a plain name) and `Some("")` for any quality.
+/// `comparator` is "=" for a plain name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AltFilter {
+    pub name: String,
+    pub quality: Option<String>,
+    pub comparator: String,
+}
+
+/// What a building shows as its own icons in Alt mode (`extra.av`, `avu`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AltView {
+    /// A crafting machine's or furnace's recipe, with its quality when it isn't normal.
+    Recipe { recipe: String, quality: Option<String> },
+    /// An inserter's or loader's filters, a blacklist when `blacklist`. An empty list is a whitelist with none.
+    Filters { filters: Vec<AltFilter>, blacklist: bool },
+    /// A splitter's or lane splitter's filter (None for none) and its input and output priorities (`None` for none).
+    Splitter { filter: Option<AltFilter>, input: Side, output: Side },
+    /// A pump's filter fluid.
+    Pump { fluid: String },
+}
+
+/// One row of small icons Alt mode draws for a building's inventory, from an `eprops` overlay's `isq`. `kind` is
+/// 'm' (modules), 'l' (a lab's packs) or 'a' (an ammo turret's ammunition). The place of the icons is in tiles from
+/// the building's centre (y south): `shift`, `scale` the side of each, `per_row` icons a row and `max_rows` rows,
+/// `separation` the step between icons (a factor of `scale`) and `lift` added to the first row when there are several.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AltRow {
+    pub kind: char,
+    pub shift: [f64; 2],
+    pub scale: f64,
+    pub per_row: u32,
+    pub max_rows: u32,
+    pub separation: f64,
+    pub lift: f64,
+}
+
+/// A machine's inventory as Alt mode draws it (`am`): its module slots and its second list (a lab's packs, an ammo
+/// turret's ammunition), each slot None when empty. Both lists empty when there is nothing to show.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AltMachine {
+    pub modules: Vec<Option<AltItem>>,
+    pub others: Vec<Option<AltItem>>,
+}
+
+impl AltMachine {
+    /// True when no slot holds anything.
+    pub fn is_empty(&self) -> bool {
+        self.modules.iter().chain(&self.others).all(Option::is_none)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ServerMsg {
     Welcome(Welcome),
@@ -1031,6 +1092,26 @@ pub enum ServerMsg {
     /// `pq`: the electric poles in the qualities above normal, with their wire reach and supply area. Sent once
     /// per load, after `eprops`; empty without such qualities.
     PoleQualities(Vec<PoleQuality>),
+    /// `eprops`: the rows of small icons Alt mode draws for each prototype's inventories, by prototype id (only the
+    /// entries whose overlay has an `isq`).
+    EntityProps(Vec<(u32, Vec<AltRow>)>),
+    /// `avu`: Alt mode's views that changed, by unit. None: the building shows none now.
+    AltViews(Vec<(u64, Option<AltView>)>),
+    /// `ac`: each chest's items, most first, of the Alt-mode count `g`. Empty: it has none now.
+    AltChests {
+        g: u32,
+        rows: Vec<(u64, Vec<AltItem>)>,
+    },
+    /// `am`: each machine's module slots and second list, of the Alt-mode count `g`.
+    AltSlots {
+        g: u32,
+        rows: Vec<(u64, AltMachine)>,
+    },
+    /// `af`: each storage tank's fluid, of the Alt-mode count `g`. None: it is empty now.
+    AltFluids {
+        g: u32,
+        rows: Vec<(u64, Option<String>)>,
+    },
     /// A message type the client doesn't handle yet.
     Other(String),
 }
@@ -1213,6 +1294,11 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "u.wd" => wind(&v)?,
             "pwr" => pole_wires(&v)?,
             "pq" => ServerMsg::PoleQualities(pole_qualities(&v)),
+            "eprops" => ServerMsg::EntityProps(entity_props(&v)),
+            "avu" => ServerMsg::AltViews(alt_views(&v)),
+            "ac" => ServerMsg::AltChests { g: alt_count(&v), rows: alt_chests(&v) },
+            "am" => ServerMsg::AltSlots { g: alt_count(&v), rows: alt_machines(&v) },
+            "af" => ServerMsg::AltFluids { g: alt_count(&v), rows: alt_fluids(&v) },
             "hist" => ServerMsg::History { id: v.get("h").and_then(Value::as_u64).context("hist: no `h`")? as u32 },
             "rdet" => {
                 ServerMsg::RecipeDetails { part: count(&v, "part"), parts: count(&v, "parts"), recipes: recipes(&v) }
@@ -1976,6 +2062,208 @@ fn modules(l: &[Value]) -> Vec<(u64, Vec<u32>)> {
         i = start + n;
     }
     out
+}
+
+/// `eprops`: `l`: `[[proto id, reaches..., overlay?], ...]`. The `isq` rows of each entry's overlay are kept (those of
+/// other kinds left out); an entry without any is left out.
+fn entity_props(v: &Value) -> Vec<(u32, Vec<AltRow>)> {
+    array(v, "l")
+        .iter()
+        .filter_map(|entry| {
+            let a = entry.as_array()?;
+            let id = u32::try_from(a.first()?.as_u64()?).ok()?;
+            let rows: Vec<AltRow> = a.get(4)?.get("isq")?.as_array()?.iter().filter_map(alt_row).collect();
+            (!rows.is_empty()).then_some((id, rows))
+        })
+        .collect()
+}
+
+/// One `isq` row: `[kind, shift x, shift y, scale, icons a row, rows, separation, lift]`. None for another kind, or a
+/// row short of a field.
+fn alt_row(v: &Value) -> Option<AltRow> {
+    let a = v.as_array()?;
+    let kind = match a.first()?.as_str()? {
+        "m" => 'm',
+        "l" => 'l',
+        "a" => 'a',
+        _ => return None,
+    };
+    let num = |i: usize| a.get(i)?.as_f64();
+    let whole = |i: usize| u32::try_from(a.get(i)?.as_u64()?).ok();
+    Some(AltRow {
+        kind,
+        shift: [num(1)?, num(2)?],
+        scale: num(3)?,
+        per_row: whole(4)?,
+        max_rows: whole(5)?,
+        separation: num(6)?,
+        lift: num(7)?,
+    })
+}
+
+/// An item's quality as the wire has it: None for the normal quality (`""` or `normal`).
+fn item_quality(quality: &str) -> Option<String> {
+    (!is_normal_quality(quality)).then(|| quality.to_owned())
+}
+
+/// A filter's quality: `""` is any quality, the normal one None, another name itself.
+fn filter_quality(quality: &str) -> Option<String> {
+    if quality.is_empty() { Some(String::new()) } else { item_quality(quality) }
+}
+
+/// An item: its name, or `[name, quality]`. None for an entry with no name.
+fn alt_item(v: &Value) -> Option<AltItem> {
+    let (name, quality) = match v {
+        Value::String(name) => (name.as_str(), None),
+        Value::Array(a) => (a.first()?.as_str()?, a.get(1).and_then(Value::as_str)),
+        _ => return None,
+    };
+    (!name.is_empty()).then(|| AltItem { name: name.to_owned(), quality: quality.and_then(item_quality) })
+}
+
+/// A filter: an item's name, or `[name, quality, comparator]` (the comparator "=" when left out). None when it names
+/// neither an item nor a quality.
+fn alt_filter(v: &Value) -> Option<AltFilter> {
+    let (name, quality, comparator) = match v {
+        Value::String(name) => (name.as_str(), None, "="),
+        Value::Array(a) => (
+            a.first()?.as_str()?,
+            a.get(1).and_then(Value::as_str).and_then(filter_quality),
+            a.get(2).and_then(Value::as_str).unwrap_or("="),
+        ),
+        _ => return None,
+    };
+    if name.is_empty() && quality.as_deref().is_none_or(str::is_empty) {
+        return None;
+    }
+    Some(AltFilter { name: name.to_owned(), quality, comparator: comparator.to_owned() })
+}
+
+/// A filter list: `[...]`, or `{}` for an empty one. None when it is neither.
+fn alt_filters(v: &Value) -> Option<Vec<AltFilter>> {
+    match v {
+        Value::Array(a) => Some(a.iter().filter_map(alt_filter).collect()),
+        Value::Object(o) if o.is_empty() => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+/// A splitter's priority: "l" left, "r" right, and 0 (or anything else) none.
+fn priority(v: &Value) -> Side {
+    match v.as_str() {
+        Some("l") => Side::Left,
+        Some("r") => Side::Right,
+        _ => Side::None,
+    }
+}
+
+/// Alt mode's view of a building (`extra.av` or `avu`): `["r", recipe, quality?]`, `["f", filters, blacklist?]`,
+/// `["s", filter or 0, input, output]` or `["p", fluid]`. None for another form, or a part that can't be read.
+pub fn alt_view(v: &Value) -> Option<AltView> {
+    let a = v.as_array()?;
+    match a.first()?.as_str()? {
+        "r" => Some(AltView::Recipe {
+            recipe: a.get(1)?.as_str().filter(|r| !r.is_empty())?.to_owned(),
+            quality: a.get(2).and_then(Value::as_str).and_then(item_quality),
+        }),
+        "f" => Some(AltView::Filters {
+            filters: alt_filters(a.get(1)?)?,
+            blacklist: a.get(2).and_then(Value::as_u64) == Some(1),
+        }),
+        "s" => Some(AltView::Splitter {
+            filter: match a.get(1)? {
+                Value::Number(_) => None,
+                filter => alt_filter(filter),
+            },
+            input: priority(a.get(2)?),
+            output: priority(a.get(3)?),
+        }),
+        "p" => Some(AltView::Pump { fluid: a.get(1)?.as_str().filter(|f| !f.is_empty())?.to_owned() }),
+        _ => None,
+    }
+}
+
+/// `avu`: `l`: `[[unit, view or 0], ...]`. A row with 0 (or no view) says the building shows none now; a row whose
+/// view can't be read is left out.
+fn alt_views(v: &Value) -> Vec<(u64, Option<AltView>)> {
+    array(v, "l")
+        .iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            let unit = a.first()?.as_u64()?;
+            match a.get(1) {
+                None | Some(Value::Number(_)) => Some((unit, None)),
+                Some(view) => Some((unit, Some(alt_view(view)?))),
+            }
+        })
+        .collect()
+}
+
+/// The `altc` count an Alt-mode message answers (`g`); 0 when missing, which no turning on has.
+fn alt_count(v: &Value) -> u32 {
+    v.get("g").and_then(Value::as_u64).and_then(|g| u32::try_from(g).ok()).unwrap_or(0)
+}
+
+/// `ac`: `l`: `[[unit, item, [more items]?] or [unit], ...]`, items as names or `[name, quality]`. A row with an item
+/// that can't be read is left out.
+fn alt_chests(v: &Value) -> Vec<(u64, Vec<AltItem>)> {
+    array(v, "l")
+        .iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            let unit = a.first()?.as_u64()?;
+            let mut items = Vec::new();
+            if let Some(first) = a.get(1) {
+                items.push(alt_item(first)?);
+            }
+            if let Some(more) = a.get(2) {
+                for item in more.as_array()? {
+                    items.push(alt_item(item)?);
+                }
+            }
+            Some((unit, items))
+        })
+        .collect()
+}
+
+/// A slot list: 0 for none, else one entry per slot, None for an empty one. None when an entry can't be read.
+fn slots(v: &Value) -> Option<Vec<Option<AltItem>>> {
+    match v {
+        Value::Number(_) => Some(Vec::new()),
+        Value::Array(a) => a.iter().map(|s| if s.is_number() { Some(None) } else { alt_item(s).map(Some) }).collect(),
+        _ => None,
+    }
+}
+
+/// `am`: `l`: `[[unit, modules, packs or ammunition?] or [unit], ...]`, each list 0 or a slot per entry (0 an empty
+/// one). A row with a slot that can't be read is left out.
+fn alt_machines(v: &Value) -> Vec<(u64, AltMachine)> {
+    array(v, "l")
+        .iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            let unit = a.first()?.as_u64()?;
+            let modules = a.get(1).map_or(Some(Vec::new()), slots)?;
+            let others = a.get(2).map_or(Some(Vec::new()), slots)?;
+            Some((unit, AltMachine { modules, others }))
+        })
+        .collect()
+}
+
+/// `af`: `l`: `[[unit, fluid] or [unit], ...]`.
+fn alt_fluids(v: &Value) -> Vec<(u64, Option<String>)> {
+    array(v, "l")
+        .iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            let unit = a.first()?.as_u64()?;
+            let fluid = match a.get(1) {
+                None => None,
+                Some(f) => Some(f.as_str().filter(|f| !f.is_empty())?.to_owned()),
+            };
+            Some((unit, fluid))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2962,5 +3250,180 @@ mod tests {
     fn add_and_upd_without_an_entity_are_errors() {
         assert!(parse_line(r#"{"t":"upd"}"#).is_err());
         assert!(parse_line(r#"{"t":"add","e":[9,3]}"#).is_err());
+    }
+
+    fn view(text: &str) -> Option<AltView> {
+        alt_view(&serde_json::from_str(text).unwrap())
+    }
+
+    fn filter(name: &str, quality: Option<&str>, comparator: &str) -> AltFilter {
+        AltFilter { name: name.into(), quality: quality.map(str::to_owned), comparator: comparator.into() }
+    }
+
+    #[test]
+    fn eprops_keeps_the_module_pack_and_ammo_rows_of_each_overlay() {
+        let line = r#"{"t":"eprops","l":[[12,0,0,0,{"isq":[["m",0,0.7,0.5,4,1,1.1,-0.1],["f",0,0.3,0.5,3,1,1,0],["a",0,-0.25,0.5,3,1,1.1,0]]}],[13,4,9,0],[14,0,0,0,{"ip":[0,1]}]]}"#;
+        let ServerMsg::EntityProps(list) = parse_line(line).unwrap().msg else { panic!("not eprops") };
+        assert_eq!(list.len(), 1, "an entry without isq is left out");
+        let (id, rows) = &list[0];
+        assert_eq!(*id, 12);
+        assert_eq!(rows.len(), 2, "the fuel row is skipped");
+        assert_eq!(
+            rows[0],
+            AltRow { kind: 'm', shift: [0.0, 0.7], scale: 0.5, per_row: 4, max_rows: 1, separation: 1.1, lift: -0.1 }
+        );
+        assert_eq!(rows[1].kind, 'a');
+        assert_eq!(rows[1].shift, [0.0, -0.25]);
+    }
+
+    #[test]
+    fn avu_gives_each_view_or_none_and_leaves_out_an_unreadable_row() {
+        let line = r#"{"t":"avu","l":[[5,["r","iron-gear-wheel"]],[6,0],[7,["x"]],[8,["p","water"]]]}"#;
+        let ServerMsg::AltViews(rows) = parse_line(line).unwrap().msg else { panic!("not avu") };
+        assert_eq!(
+            rows,
+            vec![
+                (5, Some(AltView::Recipe { recipe: "iron-gear-wheel".into(), quality: None })),
+                (6, None),
+                (8, Some(AltView::Pump { fluid: "water".into() })),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_recipe_view_keeps_its_quality_when_it_is_not_normal() {
+        assert_eq!(
+            view(r#"["r","concrete","rare"]"#),
+            Some(AltView::Recipe { recipe: "concrete".into(), quality: Some("rare".into()) })
+        );
+        assert_eq!(
+            view(r#"["r","concrete","normal"]"#),
+            Some(AltView::Recipe { recipe: "concrete".into(), quality: None })
+        );
+        assert_eq!(view(r#"["r",""]"#), None, "a recipe needs a name");
+    }
+
+    #[test]
+    fn filter_views_read_plain_names_qualities_and_the_blacklist() {
+        assert_eq!(
+            view(r#"["f",["iron-plate","copper-plate"]]"#),
+            Some(AltView::Filters {
+                filters: vec![filter("iron-plate", None, "="), filter("copper-plate", None, "=")],
+                blacklist: false,
+            })
+        );
+        assert_eq!(
+            view(r#"["f",[["iron-gear-wheel","rare","="],["","rare","="],["copper-plate","","="]]]"#),
+            Some(AltView::Filters {
+                filters: vec![
+                    filter("iron-gear-wheel", Some("rare"), "="),
+                    filter("", Some("rare"), "="),
+                    filter("copper-plate", Some(""), "="),
+                ],
+                blacklist: false,
+            })
+        );
+        assert_eq!(
+            view(r#"["f",["iron-plate"],1]"#),
+            Some(AltView::Filters { filters: vec![filter("iron-plate", None, "=")], blacklist: true })
+        );
+    }
+
+    #[test]
+    fn an_empty_whitelist_is_an_empty_list_or_an_empty_object() {
+        let empty = AltView::Filters { filters: vec![], blacklist: false };
+        assert_eq!(view(r#"["f",[]]"#), Some(empty.clone()));
+        assert_eq!(view(r#"["f",{}]"#), Some(empty));
+        assert_eq!(view(r#"["f",5]"#), None, "neither a list nor an object");
+    }
+
+    #[test]
+    fn a_splitter_view_has_its_filter_and_priorities_and_0_is_none() {
+        assert_eq!(
+            view(r#"["s","iron-plate","l","r"]"#),
+            Some(AltView::Splitter {
+                filter: Some(filter("iron-plate", None, "=")),
+                input: Side::Left,
+                output: Side::Right,
+            })
+        );
+        assert_eq!(
+            view(r#"["s",["iron-plate","rare",">"],0,"l"]"#),
+            Some(AltView::Splitter {
+                filter: Some(filter("iron-plate", Some("rare"), ">")),
+                input: Side::None,
+                output: Side::Left,
+            })
+        );
+        assert_eq!(
+            view(r#"["s",0,0,"l"]"#),
+            Some(AltView::Splitter { filter: None, input: Side::None, output: Side::Left })
+        );
+    }
+
+    #[test]
+    fn a_pump_view_is_its_fluid_and_other_forms_are_none() {
+        assert_eq!(view(r#"["p","water"]"#), Some(AltView::Pump { fluid: "water".into() }));
+        assert_eq!(view(r#"["p",""]"#), None);
+        assert_eq!(view(r#"["z","water"]"#), None);
+    }
+
+    #[test]
+    fn ac_rows_keep_each_kind_with_its_quality_in_order() {
+        let line = r#"{"t":"ac","g":3,"l":[[9,"iron-plate",["copper-plate",["iron-plate","rare"],"iron-ore"]],[10],[11,["gear","uncommon"]],[12,5]]}"#;
+        let ServerMsg::AltChests { g, rows } = parse_line(line).unwrap().msg else { panic!("not ac") };
+        assert_eq!(g, 3);
+        let item =
+            |name: &str, quality: Option<&str>| AltItem { name: name.into(), quality: quality.map(str::to_owned) };
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    9,
+                    vec![
+                        item("iron-plate", None),
+                        item("copper-plate", None),
+                        item("iron-plate", Some("rare")),
+                        item("iron-ore", None)
+                    ]
+                ),
+                (10, vec![]),
+                (11, vec![item("gear", Some("uncommon"))]),
+            ],
+            "the row with an unreadable item is left out"
+        );
+    }
+
+    #[test]
+    fn am_rows_list_every_slot_with_none_for_an_empty_one() {
+        let line = r#"{"t":"am","g":2,"l":[[4,[0,0,"speed-module",0]],[5,0,["automation-science-pack",0]],[6,0,[0]],[7,0,["firearm-magazine"]]]}"#;
+        let ServerMsg::AltSlots { g, rows } = parse_line(line).unwrap().msg else { panic!("not am") };
+        assert_eq!(g, 2);
+        let speed = AltItem { name: "speed-module".into(), quality: None };
+        assert_eq!(
+            rows[0],
+            (4, AltMachine { modules: vec![None, None, Some(speed), None], others: vec![] }),
+            "the third slot stands third"
+        );
+        assert_eq!(
+            rows[1],
+            (
+                5,
+                AltMachine {
+                    modules: vec![],
+                    others: vec![Some(AltItem { name: "automation-science-pack".into(), quality: None }), None],
+                }
+            )
+        );
+        assert!(rows[2].1.is_empty(), "a list that is all empty is left empty");
+        assert_eq!(rows[3].1.others, vec![Some(AltItem { name: "firearm-magazine".into(), quality: None })]);
+    }
+
+    #[test]
+    fn af_rows_give_each_tanks_fluid_or_none() {
+        let line = r#"{"t":"af","g":1,"l":[[20,"water"],[21]]}"#;
+        let ServerMsg::AltFluids { g, rows } = parse_line(line).unwrap().msg else { panic!("not af") };
+        assert_eq!(g, 1);
+        assert_eq!(rows, vec![(20, Some("water".to_string())), (21, None)]);
     }
 }

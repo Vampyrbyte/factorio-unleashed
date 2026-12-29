@@ -11,9 +11,9 @@ pub mod walk;
 use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
-    CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, FloorItem,
-    Grid, GroundItem, GuiState, Guns, ItemId, NamedProtos, PickedUp, PoleQuality, QualityInfo, QueueEntry, Recipe,
-    ServerMsg, Sky, States, is_normal_quality,
+    AltItem, AltMachine, AltRow, AltView, CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord,
+    EntityRef, EntsMsg, FIXED_ONE, FloorItem, Grid, GroundItem, GuiState, Guns, ItemId, NamedProtos, PickedUp,
+    PoleQuality, QualityInfo, QueueEntry, Recipe, ServerMsg, Sky, States, alt_view, is_normal_quality,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -116,6 +116,56 @@ pub struct Entity {
     /// Marked for upgrade (`extra.up`): the prototype id of the target, and the target's quality when it isn't
     /// normal (`extra.uq`). None when it isn't marked.
     pub upgrade: Option<(u32, Option<String>)>,
+    /// What the building or ghost shows as its own icons in Alt mode (`extra.av`, replaced by `avu`). None when it
+    /// shows none.
+    pub view: Option<Box<AltView>>,
+}
+
+/// Alt mode's contents by unit number, from `ac`, `am` and `af`: the chests' items, the machines' slots and the
+/// tanks' fluids. The rows answer one turning on of Alt mode (`g`); the rows of another are dropped.
+#[derive(Debug, Default)]
+pub struct AltContents {
+    /// The count of the turning on Alt mode is on with, None while it is off.
+    pub g: Option<u32>,
+    /// Each chest's items, most first (none for a chest that has none now).
+    pub chests: HashMap<u64, Vec<AltItem>>,
+    /// Each machine's module slots and second list.
+    pub machines: HashMap<u64, AltMachine>,
+    /// Each storage tank's fluid.
+    pub fluids: HashMap<u64, String>,
+}
+
+impl AltContents {
+    /// Alt mode went on with count `g`: rows from now on are for it.
+    pub fn turn_on(&mut self, g: u32) {
+        self.g = Some(g);
+        self.clear_rows();
+    }
+
+    /// Alt mode went off: nothing is kept.
+    pub fn turn_off(&mut self) {
+        self.g = None;
+        self.clear_rows();
+    }
+
+    /// Forgets every row, as a new session or surface does. The count stays: the bridge is told it again.
+    pub fn clear_rows(&mut self) {
+        self.chests.clear();
+        self.machines.clear();
+        self.fluids.clear();
+    }
+
+    /// Forgets what the rows say about `unit`, which has gone.
+    pub fn forget(&mut self, unit: u64) {
+        self.chests.remove(&unit);
+        self.machines.remove(&unit);
+        self.fluids.remove(&unit);
+    }
+
+    /// Whether rows with count `g` are for the turning on Alt mode is on with.
+    pub fn is_current(&self, g: u32) -> bool {
+        self.g == Some(g)
+    }
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
@@ -211,6 +261,7 @@ impl From<&EntityRecord> for Entity {
             marked: extra.and_then(|e| e.get("d")).and_then(|d| d.as_u64()) == Some(1),
             quality: quality_at("q"),
             upgrade,
+            view: extra.and_then(|e| e.get("av")).and_then(alt_view).map(Box::new),
         }
     }
 }
@@ -331,6 +382,11 @@ pub struct World {
     pub statuses: HashMap<u64, u8>,
     /// The modules in each machine's slots by unit number (`u.md`: item ids, 0 an empty slot).
     pub modules: HashMap<u64, Vec<u32>>,
+    /// Alt mode's contents by unit number (`ac`, `am`, `af`), see [`AltContents`].
+    pub alt: AltContents,
+    /// The rows of small icons Alt mode draws for each prototype's inventories, by prototype id (`eprops`). Kept
+    /// until a welcome; a later message for the same prototype replaces its rows.
+    pub alt_rows: HashMap<u32, Vec<AltRow>>,
     /// The wind as `(speed in tiles per tick, orientation in turns)` (`u.wd`). Cleared when the
     /// surface changes and on a new session; the bridge sends it again after either.
     pub wind: Option<(f32, f32)>,
@@ -436,6 +492,8 @@ impl Default for World {
             decoratives: HashMap::new(),
             statuses: HashMap::new(),
             modules: HashMap::new(),
+            alt: AltContents::default(),
+            alt_rows: HashMap::new(),
             wind: None,
             player_state: PlayerState::default(),
             char_info: None,
@@ -479,6 +537,7 @@ impl World {
                 self.entity_protos.clear();
                 self.pole_quality.clear();
                 self.pole_ids.clear();
+                self.alt_rows.clear();
                 self.tile_protos.clear();
                 self.floor_items.clear();
                 self.repair_tools.clear();
@@ -647,6 +706,39 @@ impl World {
                     .filter_map(|p| Some((self.entity_protos.get(&p.proto)?.name.clone(), p.proto)))
                     .collect();
             }
+            ServerMsg::EntityProps(list) => {
+                for (proto, rows) in list {
+                    self.alt_rows.insert(*proto, rows.clone());
+                }
+            }
+            ServerMsg::AltViews(rows) => self.alt_views(rows),
+            ServerMsg::AltChests { g, rows } if self.alt.is_current(*g) => {
+                for (unit, items) in rows {
+                    if items.is_empty() {
+                        self.alt.chests.remove(unit);
+                    } else {
+                        self.alt.chests.insert(*unit, items.clone());
+                    }
+                }
+            }
+            ServerMsg::AltSlots { g, rows } if self.alt.is_current(*g) => {
+                for (unit, machine) in rows {
+                    if machine.is_empty() {
+                        self.alt.machines.remove(unit);
+                    } else {
+                        self.alt.machines.insert(*unit, machine.clone());
+                    }
+                }
+            }
+            ServerMsg::AltFluids { g, rows } if self.alt.is_current(*g) => {
+                for (unit, fluid) in rows {
+                    match fluid {
+                        Some(fluid) => self.alt.fluids.insert(*unit, fluid.clone()),
+                        None => self.alt.fluids.remove(unit),
+                    };
+                }
+            }
+            ServerMsg::AltChests { .. } | ServerMsg::AltSlots { .. } | ServerMsg::AltFluids { .. } => {}
             ServerMsg::States(st) => self.states(st),
             ServerMsg::Speeds(l) => self.speeds.extend(l.iter().copied()),
             ServerMsg::ItemProtos(p) => insert_names(&mut self.item_protos, p),
@@ -798,6 +890,7 @@ impl World {
         self.decoratives.clear();
         self.statuses.clear();
         self.modules.clear();
+        self.alt.clear_rows();
         self.sky = None;
         self.day = DayCycle::default();
         self.chunks.clear();
@@ -905,6 +998,7 @@ impl World {
             self.speeds.remove(&r.unit);
             self.statuses.remove(&r.unit);
             self.modules.remove(&r.unit);
+            self.alt.forget(r.unit);
             self.health.remove(&r.unit);
         }
         removed
@@ -932,6 +1026,21 @@ impl World {
                 chunk.entities.retain(|e| !(e.ghost == Some(r.proto) && e.x == r.x && e.y == r.y));
             }
             chunk.entities.push(entity);
+        }
+    }
+
+    /// `avu`: each unit's view replaces the one on its entity. A unit the world doesn't hold is skipped, and so is
+    /// unit 0 (trees and rocks have no views).
+    fn alt_views(&mut self, rows: &[(u64, Option<AltView>)]) {
+        let wanted: HashMap<u64, &Option<AltView>> =
+            rows.iter().filter(|(unit, _)| *unit != 0).map(|(unit, view)| (*unit, view)).collect();
+        if wanted.is_empty() {
+            return;
+        }
+        for entity in self.chunks.values_mut().flat_map(|chunk| chunk.entities.iter_mut()) {
+            if let Some(view) = wanted.get(&entity.unit) {
+                entity.view = (*view).clone().map(Box::new);
+            }
         }
     }
 
@@ -2120,5 +2229,104 @@ mod tests {
         assert_eq!(names, [("normal", 0, true), ("rare", 3, false)]);
         apply_line(&mut w, r#"{"t":"quals","l":[["normal",0,1,"ffffff"]]}"#);
         assert_eq!(w.qualities.len(), 1, "a later list replaces the earlier one");
+    }
+
+    /// A chunk with a machine (unit 9) whose `av` is a recipe, and a chest (unit 11) with none.
+    fn world_with_alt_entities() -> World {
+        let machine = EntityRecord {
+            unit: 9,
+            proto: 3,
+            x: 256,
+            y: 256,
+            dir: 0,
+            extra: Some(json!({"av": ["r", "iron-gear-wheel"]})),
+        };
+        let chest = EntityRecord { unit: 11, proto: 5, x: 512, y: 512, dir: 0, extra: None };
+        let mut w = World::default();
+        w.apply(None, &ServerMsg::Ents(EntsMsg { cx: 0, cy: 0, part: 1, parts: 1, entities: vec![machine, chest] }));
+        w
+    }
+
+    fn view_of(w: &World, unit: u64) -> Option<AltView> {
+        let entity = w.chunks[&(0, 0)].entities.iter().find(|e| e.unit == unit)?;
+        entity.view.as_deref().cloned()
+    }
+
+    #[test]
+    fn an_entity_reads_its_view_from_extra_av_and_none_without_one() {
+        let w = world_with_alt_entities();
+        assert_eq!(view_of(&w, 9), Some(AltView::Recipe { recipe: "iron-gear-wheel".into(), quality: None }));
+        assert_eq!(view_of(&w, 11), None);
+    }
+
+    #[test]
+    fn avu_replaces_a_view_skips_units_the_world_lacks_and_zero_clears_one() {
+        let mut w = world_with_alt_entities();
+        apply_line(&mut w, r#"{"t":"avu","l":[[9,["f",["iron-plate"],1]],[77,["p","water"]],[11,["p","water"]]]}"#);
+        assert_eq!(view_of(&w, 9), Some(AltView::Filters { filters: vec![filter("iron-plate")], blacklist: true }));
+        assert_eq!(view_of(&w, 11), Some(AltView::Pump { fluid: "water".into() }));
+        apply_line(&mut w, r#"{"t":"avu","l":[[11,0]]}"#);
+        assert_eq!(view_of(&w, 11), None, "0 says it shows none now");
+        assert_eq!(w.chunks[&(0, 0)].entities.len(), 2, "a unit the world lacks adds no entity");
+    }
+
+    fn filter(name: &str) -> unleashed_protocol::AltFilter {
+        unleashed_protocol::AltFilter { name: name.into(), quality: None, comparator: "=".into() }
+    }
+
+    #[test]
+    fn eprops_rows_are_kept_by_prototype_and_a_welcome_clears_them() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"eprops","l":[[12,0,0,0,{"isq":[["m",0,0.7,0.5,4,1,1.1,-0.1]]}]]}"#);
+        apply_line(&mut w, r#"{"t":"eprops","l":[[13,0,0,0,{"isq":[["l",0,0.5,0.5,6,2,1,0]]}]]}"#);
+        assert_eq!(w.alt_rows.len(), 2, "a later message adds to the earlier ones");
+        assert_eq!(w.alt_rows[&12][0].per_row, 4);
+        apply_line(&mut w, r#"{"t":"eprops","l":[[12,0,0,0,{"isq":[["a",0,0,1,2,1,1,0]]}]]}"#);
+        assert_eq!(w.alt_rows[&12][0].kind, 'a', "the same prototype's rows are replaced");
+        w.apply(None, &welcome_message());
+        assert!(w.alt_rows.is_empty());
+    }
+
+    #[test]
+    fn alt_contents_are_kept_only_for_the_turning_they_answer() {
+        let mut w = world_with_alt_entities();
+        apply_line(&mut w, r#"{"t":"ac","g":1,"l":[[11,"iron-plate"]]}"#);
+        assert!(w.alt.chests.is_empty(), "no turning on: nothing is kept");
+        w.alt.turn_on(2);
+        apply_line(&mut w, r#"{"t":"ac","g":1,"l":[[11,"iron-plate"]]}"#);
+        assert!(w.alt.chests.is_empty(), "an answer to another turning is dropped");
+        apply_line(&mut w, r#"{"t":"ac","g":2,"l":[[11,"iron-plate",["copper-plate",["iron-plate","rare"]]]]}"#);
+        assert_eq!(w.alt.chests[&11].len(), 3, "the kinds, with their qualities");
+        apply_line(&mut w, r#"{"t":"ac","g":2,"l":[[11]]}"#);
+        assert!(!w.alt.chests.contains_key(&11), "[unit] says it has none now");
+        w.alt.turn_off();
+        apply_line(&mut w, r#"{"t":"ac","g":2,"l":[[11,"iron-plate"]]}"#);
+        assert!(w.alt.chests.is_empty(), "off keeps nothing");
+    }
+
+    #[test]
+    fn machine_and_tank_rows_go_with_their_unit_and_a_removed_unit_forgets_them() {
+        let mut w = world_with_alt_entities();
+        w.alt.turn_on(3);
+        apply_line(&mut w, r#"{"t":"am","g":3,"l":[[9,["speed-module",0]]]}"#);
+        apply_line(&mut w, r#"{"t":"af","g":3,"l":[[11,"water"]]}"#);
+        assert_eq!(w.alt.machines[&9].modules.len(), 2);
+        assert_eq!(w.alt.fluids[&11], "water");
+        apply_line(&mut w, r#"{"t":"af","g":3,"l":[[11]]}"#);
+        assert!(w.alt.fluids.is_empty(), "[unit] says the tank is empty now");
+        apply_line(&mut w, r#"{"t":"af","g":3,"l":[[11,"water"]]}"#);
+        w.apply(None, &ServerMsg::Removed(EntityRef { unit: 11, proto: 5, x: 512, y: 512 }));
+        assert!(w.alt.fluids.is_empty(), "a tank that went takes its row");
+        assert!(w.alt.machines.contains_key(&9));
+    }
+
+    #[test]
+    fn a_welcome_clears_the_contents_but_keeps_the_turning() {
+        let mut w = world_with_alt_entities();
+        w.alt.turn_on(4);
+        apply_line(&mut w, r#"{"t":"af","g":4,"l":[[11,"water"]]}"#);
+        w.apply(None, &welcome_message());
+        assert!(w.alt.fluids.is_empty());
+        assert_eq!(w.alt.g, Some(4), "the bridge is told the count again after a welcome");
     }
 }

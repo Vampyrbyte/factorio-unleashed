@@ -437,6 +437,12 @@ pub enum Command {
         unit: u64,
         on: bool,
     },
+    /// Alt mode switched on (`on`) or off, for the chests' and machines' contents (`altc`). `g` counts the turnings
+    /// on, from 1; the bridge sends it back with each answer. An on is sent again after each welcome, as `Subscribe`.
+    AltContents {
+        on: bool,
+        g: u32,
+    },
 }
 
 /// How much an equipment command moves. A put takes one piece, the slot's stack, half of it, all of its item in the
@@ -638,6 +644,8 @@ struct Session {
     /// Resent after every `welcome`: a new session starts with no subscriptions.
     last_sub: Option<Value>,
     last_focus: Option<Value>,
+    /// The `altc` that turned Alt mode on, sent again after each welcome (the bridge turns it off then).
+    last_alt: Option<Value>,
 }
 
 impl Session {
@@ -667,6 +675,7 @@ impl Session {
             last_resync: None,
             last_sub: None,
             last_focus: None,
+            last_alt: None,
         }
     }
 
@@ -746,6 +755,11 @@ impl Session {
             }
             Command::Reread { keys } => keys.chunks(REREAD_BATCH).map(|l| json!({"t": "bre", "l": l})).collect(),
             Command::HintAsks { sides } => hint_ask_messages(&sides),
+            Command::AltContents { on, g } => {
+                let m = json!({"t": "altc", "on": u8::from(on), "g": g});
+                self.last_alt = on.then(|| m.clone());
+                vec![m]
+            }
             c @ (Command::Walk { .. }
             | Command::Mine { .. }
             | Command::MineStop
@@ -834,7 +848,7 @@ impl Session {
             self.gap_since = None;
             self.expected_r = env.r.map_or(1, |r| r + 1);
             self.deliver(env);
-            for m in [self.last_sub.clone(), self.last_focus.clone()].into_iter().flatten() {
+            for m in [self.last_sub.clone(), self.last_focus.clone(), self.last_alt.clone()].into_iter().flatten() {
                 self.send(&m);
             }
             return;
@@ -1236,7 +1250,7 @@ fn with_press(m: &mut Value, press: u32) {
 }
 
 /// The streams this client asks for in `hello`: decoratives, the belt simulation, inserter events,
-/// the items inserters have placed and the set-offs of their hands.
+/// the items inserters have placed, the set-offs of their hands and Alt-mode's views.
 fn hello_fields(m: &mut Value) {
     m["dc"] = json!(1);
     m["dd"] = json!(DECORATIVE_DISTANCE);
@@ -1245,6 +1259,7 @@ fn hello_fields(m: &mut Value) {
     m["ho"] = json!(1);
     m["so"] = json!(1);
     m["cv"] = json!(1);
+    m["av"] = json!(1);
 }
 
 #[cfg(test)]
@@ -1277,6 +1292,16 @@ mod tests {
         assert_eq!(m["ho"], 1);
         assert_eq!(m["so"], 1);
         assert_eq!(m["cv"], 1);
+        assert_eq!(m["av"], 1);
+    }
+
+    #[test]
+    fn alt_contents_command_is_kept_for_a_welcome_only_while_alt_mode_is_on() {
+        let mut s = session(false);
+        s.command(Command::AltContents { on: true, g: 2 });
+        assert_eq!(s.last_alt, Some(json!({"t": "altc", "on": 1, "g": 2})));
+        s.command(Command::AltContents { on: false, g: 2 });
+        assert!(s.last_alt.is_none(), "an off is not sent again after a welcome");
     }
 
     #[test]
