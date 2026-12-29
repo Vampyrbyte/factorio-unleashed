@@ -99,6 +99,17 @@ Everything is there but these. Clients that don't use the new fields get and do 
 4. **The icon** of the tool's item by the cursor, where the hand's item is drawn; none with the copy held.
 5. **Tests:** colours in both ways of writing; the border's four edges; a tree has no box with the copy tool and one with the deconstruction tool; a ghost has one with each; a building outside none.
 
+## AT1c: fixes after the review of AT1b and AT2a
+
+One commit, before AT2b.
+
+1. **`stops_at_tool`:** a mouse button is stopped only when the press is bound to one of `WORLD_CONTROLS` and to none of the controls that go on working (tools, clear, pipette, rotate, flip, quickbar, movement, shooting, zoom). `PickItems` leaves the list: F picks up with a tool in the hand. Tests with `rotate` and `clear-cursor` on `mouse-button-4`.
+2. **`Shortcuts::pressed`** with a press that is no shortcut frees the key, also without a release before it; losing the focus frees all. Test without `let_go`.
+3. **The border** is worked out with the camera the scene is drawn with (after `follow_now`), so that its first corner stays on its place while the character walks; `corner` too.
+4. **An item in the hand** puts the tool away right after the keys as well, not only once a frame. A `Surface` message drops the drag and the held paste; the copy stays.
+5. **`drag_boxes`:** what turns entities, ghosts and drawn vehicles into `Thing`s becomes a function of the world and the list of vehicles, tested with a building, an entity ghost, a tree and a wagon, for the copy and the deconstruction tool.
+6. **Floor ghosts:** which boxes the game draws round them is measured before this is given out (add it here).
+
 ## AT2b: the held copy
 
 0. **First, in `area.rs`:** `turned` gets the rule for `chiral_half` (AT1a, item 5) with its test; the closure gives both facts of a prototype.
