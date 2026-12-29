@@ -212,7 +212,8 @@ fn place_icon<'a>(out: &mut Vec<Piece<'a>>, icons: &AltIcons, item: &OwnIcon<'a>
         return;
     }
     let mut add = |pict: Pict<'a>| out.push(Piece { pict, centre, side, turn: 0 });
-    if icons.draw_background {
+    // The prototype's setting is about its recipe's icon; every other icon has its blot.
+    if icons.draw_background || !matches!(item.pict, Some(Pict::Recipe(_))) {
         add(Pict::Blot);
     }
     if let Some(pict) = item.pict {
@@ -236,8 +237,10 @@ fn splitter<'a>(
     input: Side,
     output: Side,
 ) {
-    // Its width across its direction: the selection box's x extent facing north or south, else its y extent.
-    let across = if dir4(b.dir).is_multiple_of(2) { b.sel[2] - b.sel[0] } else { b.sel[3] - b.sel[1] };
+    // The tiles it covers across its direction: the selection box's x extent facing north or south, else its y
+    // extent, up to whole tiles (a splitter's box is a little narrower than its two tiles).
+    let extent = if dir4(b.dir).is_multiple_of(2) { b.sel[2] - b.sel[0] } else { b.sel[3] - b.sel[1] };
+    let across = (extent - 1e-6).ceil();
     let places = splitter_places(dir4(b.dir), across, input, output);
     match (filter, places.filter, places.output) {
         (Some(filter), Some(at), _) => {
@@ -554,6 +557,20 @@ mod tests {
         let b = Building { view: Some(&view), ..building() };
         assert!(pieces(&b, &silo).is_empty(), "a rocket silo has no recipe icon");
         assert_eq!(picts(&pieces(&b, &plain)), vec![Pict::Recipe("gear")]);
+        let pump = AltView::Pump { fluid: "water".into() };
+        let b = Building { view: Some(&pump), ..building() };
+        assert_eq!(picts(&pieces(&b, &plain)), vec![Pict::Blot, Pict::Fluid("water")], "only the recipe's icon");
+    }
+
+    #[test]
+    fn a_splitters_marks_go_by_the_tiles_it_covers_not_by_its_narrower_box() {
+        let view = AltView::Splitter { filter: None, input: Side::None, output: Side::Left };
+        let wide = Building { view: Some(&view), sel: [-0.9, -0.5, 0.9, 0.5], ..building() };
+        assert!(near(pieces(&wide, &AltIcons::DEFAULT)[0].centre, [-0.5, -0.25]));
+        let lane = Building { view: Some(&view), sel: [-0.5, -0.5, 0.5, 0.5], ..building() };
+        assert!(near(pieces(&lane, &AltIcons::DEFAULT)[0].centre, [-0.25, -0.25]));
+        let east = Building { dir: 4, view: Some(&view), sel: [-0.5, -0.9, 0.5, 0.9], ..building() };
+        assert!(near(pieces(&east, &AltIcons::DEFAULT)[0].centre, [0.25, -0.5]));
     }
 
     #[test]
