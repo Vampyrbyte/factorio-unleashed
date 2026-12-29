@@ -105,18 +105,28 @@ impl Hand {
         }
     }
 
-    /// Pipette: the first of `db.placed_by[entity]` the slots hold any of, facing `dir`. It keeps the
-    /// entity's flip (`mirror`) where the entity mirrors, else it is unflipped. Refused (the hand unchanged)
-    /// when the slots hold none of them, as the game refuses it, or when no item builds it.
-    pub fn pipette(&mut self, entity: &str, dir: u8, mirror: bool, db: &BuildDb, slots: &[Slot]) -> Pipette {
+    /// Pipette: the first of `db.placed_by[entity]` the slots hold any of in `quality` (None: normal), facing
+    /// `dir`. The item takes that quality, as the game's pipette does. It keeps the entity's flip (`mirror`)
+    /// where the entity mirrors, else it is unflipped. Refused (the hand unchanged) when the slots hold none of
+    /// them in that quality, as the game refuses it, or when no item builds it.
+    pub fn pipette(
+        &mut self,
+        entity: &str,
+        quality: Option<&str>,
+        dir: u8,
+        mirror: bool,
+        db: &BuildDb,
+        slots: &[Slot],
+    ) -> Pipette {
         let Some(first) = db.placed_by.get(entity).and_then(|items| items.first()) else {
             return Pipette::NothingBuildsIt;
         };
+        let quality = quality.unwrap_or("normal");
         let items = &db.placed_by[entity];
-        let Some(item) = items.iter().find(|item| count(slots, &ItemId::normal(item)) > 0) else {
-            return Pipette::NoneHeld(first.clone());
+        let Some(item) = items.iter().map(|name| ItemId::new(name, quality)).find(|item| count(slots, item) > 0) else {
+            return Pipette::NoneHeld(ItemId::new(first, quality));
         };
-        self.item = Some(ItemId::normal(item));
+        self.item = Some(item);
         self.dir = dir;
         self.mirror = mirror && db.entities.get(entity).is_some_and(|p| p.mirrors);
         self.from_slot = None;
@@ -265,8 +275,8 @@ impl Hand {
 pub enum Pipette {
     /// The hand took the item.
     Took,
-    /// Refused: the inventory holds none of the items that build it (the first of them named).
-    NoneHeld(String),
+    /// Refused: the inventory holds none of the items that build it, in its quality (the first of them named).
+    NoneHeld(ItemId),
     /// Refused: no item builds it (a tree, ore...).
     NothingBuildsIt,
 }
@@ -875,23 +885,53 @@ mod tests {
         );
     }
 
+    /// A slot of `n` of the item `name` in `quality`.
+    fn quality_slot(name: &str, quality: &str, n: u32) -> Slot {
+        Some((ItemId::new(name, quality), n))
+    }
+
     #[test]
     fn pipette_takes_a_held_item_and_refuses_otherwise() {
         let db = db();
         let mut hand = Hand::default();
-        assert_eq!(hand.pipette("belt", 8, false, &db, &[None, slot("belt-item", 5)]), Pipette::Took);
+        assert_eq!(hand.pipette("belt", None, 8, false, &db, &[None, slot("belt-item", 5)]), Pipette::Took);
         assert_eq!(hand.item.as_ref().map(ItemId::name), Some("belt-item"));
         assert_eq!(hand.dir, 8);
         assert!(!hand.mirror);
 
         // None in the inventory: refused, the hand as it was.
         let mut hand = Hand { item: Some(ItemId::normal("x")), dir: 2, mirror: true, from_slot: None, stack: None };
-        assert_eq!(hand.pipette("belt", 8, false, &db, &[]), Pipette::NoneHeld("belt-a".into()));
+        assert_eq!(hand.pipette("belt", None, 8, false, &db, &[]), Pipette::NoneHeld(ItemId::normal("belt-a")));
         assert_eq!(hand, Hand { item: Some(ItemId::normal("x")), dir: 2, mirror: true, from_slot: None, stack: None });
 
         let mut hand = Hand { item: Some(ItemId::normal("x")), dir: 2, mirror: true, from_slot: None, stack: None };
-        assert_eq!(hand.pipette("tree", 8, false, &db, &[]), Pipette::NothingBuildsIt);
+        assert_eq!(hand.pipette("tree", None, 8, false, &db, &[]), Pipette::NothingBuildsIt);
         assert_eq!(hand, Hand { item: Some(ItemId::normal("x")), dir: 2, mirror: true, from_slot: None, stack: None });
+    }
+
+    #[test]
+    fn pipette_takes_the_building_quality_only() {
+        let db = db();
+        let rare_belt = [quality_slot("belt-item", "rare", 3), slot("belt-item", 9)];
+        let mut hand = Hand::default();
+        assert_eq!(hand.pipette("belt", Some("rare"), 4, false, &db, &rare_belt), Pipette::Took);
+        assert_eq!(hand.item, Some(ItemId::new("belt-item", "rare")), "the item takes the building's quality");
+
+        // A normal belt takes the normal item, even with rare ones in the inventory.
+        assert_eq!(hand.pipette("belt", None, 4, false, &db, &rare_belt), Pipette::Took);
+        assert_eq!(hand.item, Some(ItemId::normal("belt-item")));
+
+        // Only normal ones held: a rare belt is refused, the hand unchanged, the log names the rare item.
+        let normal_only = [slot("belt-item", 9)];
+        let mut hand = Hand { item: Some(ItemId::normal("x")), dir: 2, mirror: false, from_slot: None, stack: None };
+        assert_eq!(
+            hand.pipette("belt", Some("rare"), 4, false, &db, &normal_only),
+            Pipette::NoneHeld(ItemId::new("belt-a", "rare"))
+        );
+        assert_eq!(hand.item, Some(ItemId::normal("x")));
+
+        // "normal" is the game's own name for it.
+        assert_eq!(hand.pipette("belt", Some("normal"), 4, false, &db, &normal_only), Pipette::Took);
     }
 
     #[test]
@@ -899,12 +939,12 @@ mod tests {
         let db = db();
         let chem = [slot("chem-item", 1)];
         let mut hand = Hand::default();
-        assert_eq!(hand.pipette("chem", 4, true, &db, &chem), Pipette::Took);
+        assert_eq!(hand.pipette("chem", None, 4, true, &db, &chem), Pipette::Took);
         assert_eq!((hand.dir, hand.mirror), (4, true), "a mirrored chemical plant is pipetted mirrored");
-        assert_eq!(hand.pipette("chem", 4, false, &db, &chem), Pipette::Took);
+        assert_eq!(hand.pipette("chem", None, 4, false, &db, &chem), Pipette::Took);
         assert!(!hand.mirror, "an unflipped one is not");
         let belt = [slot("belt-item", 1)];
-        assert_eq!(hand.pipette("belt", 8, true, &db, &belt), Pipette::Took);
+        assert_eq!(hand.pipette("belt", None, 8, true, &db, &belt), Pipette::Took);
         assert!(!hand.mirror, "a belt never mirrors");
     }
 

@@ -151,6 +151,8 @@ mod tests {
             heat_joined: 0,
             cliff: None,
             marked: false,
+            quality: None,
+            upgrade: None,
         }
     }
 

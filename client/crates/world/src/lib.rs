@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use unleashed_protocol::{
     CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, FloorItem,
     Grid, GroundItem, GuiState, Guns, ItemId, NamedProtos, PickedUp, QualityInfo, QueueEntry, Recipe, ServerMsg, Sky,
-    States,
+    States, is_normal_quality,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -110,6 +110,12 @@ pub struct Entity {
     /// Marked for deconstruction (`extra.d` is 1): the game draws a red cross on it. A record sent again
     /// without `d` is not marked any more.
     pub marked: bool,
+    /// The entity's or ghost's quality (`extra.q`), None for normal: the game's default, also when the bridge
+    /// sends `normal`.
+    pub quality: Option<String>,
+    /// Marked for upgrade (`extra.up`): the prototype id of the target, and the target's quality when it isn't
+    /// normal (`extra.uq`). None when it isn't marked.
+    pub upgrade: Option<(u32, Option<String>)>,
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
@@ -166,6 +172,18 @@ impl From<&EntityRecord> for Entity {
             let name = c.replace('-', "_");
             CLIFF_PIECES.iter().copied().find(|p| *p == name.as_str())
         });
+        // A quality name, None for normal (or a missing or empty one).
+        let quality_at = |key: &str| {
+            extra
+                .and_then(|e| e.get(key))
+                .and_then(|q| q.as_str())
+                .filter(|q| !is_normal_quality(q))
+                .map(str::to_string)
+        };
+        let upgrade = extra
+            .and_then(|e| e.get("up"))
+            .and_then(|u| u32::try_from(u.as_u64()?).ok())
+            .map(|target| (target, quality_at("uq")));
         Self {
             unit: r.unit,
             proto: r.proto,
@@ -186,6 +204,8 @@ impl From<&EntityRecord> for Entity {
             heat_joined: extra.and_then(|e| e.get("hc")).and_then(|h| u32::try_from(h.as_u64()?).ok()).unwrap_or(0),
             cliff,
             marked: extra.and_then(|e| e.get("d")).and_then(|d| d.as_u64()) == Some(1),
+            quality: quality_at("q"),
+            upgrade,
         }
     }
 }
@@ -1225,6 +1245,27 @@ mod tests {
         assert!(!Entity::from(&record(Some(json!({"d": 0})))).marked);
         assert!(!Entity::from(&record(Some(json!({"tv": 2})))).marked, "a record without d is not marked");
         assert!(!Entity::from(&record(None)).marked);
+    }
+
+    #[test]
+    fn quality_comes_from_extra_q_with_normal_as_none() {
+        let quality = |extra| Entity::from(&record(extra)).quality;
+        assert_eq!(quality(Some(json!({"q": "rare"}))), Some("rare".into()));
+        assert_eq!(quality(Some(json!({"q": "normal"}))), None, "normal is no quality");
+        assert_eq!(quality(Some(json!({"q": ""}))), None, "an empty name is normal too");
+        assert_eq!(quality(Some(json!({"tv": 2}))), None, "a record without q is normal");
+        assert_eq!(quality(None), None);
+    }
+
+    #[test]
+    fn upgrade_comes_from_extra_up_and_its_quality_from_uq() {
+        let upgrade = |extra| Entity::from(&record(extra)).upgrade;
+        assert_eq!(upgrade(Some(json!({"up": 7, "uq": "rare"}))), Some((7, Some("rare".into()))));
+        assert_eq!(upgrade(Some(json!({"up": 7}))), Some((7, None)), "a normal target has no uq");
+        assert_eq!(upgrade(Some(json!({"up": 7, "uq": "normal"}))), Some((7, None)));
+        assert_eq!(upgrade(Some(json!({"uq": "rare"}))), None, "uq alone marks nothing");
+        assert_eq!(upgrade(Some(json!({"up": -1}))), None, "not an id");
+        assert_eq!(upgrade(None), None);
     }
 
     #[test]

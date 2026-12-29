@@ -56,7 +56,8 @@ pub struct Preview {
     pub pair: Option<u32>,
 }
 
-/// Whether `proto` (named `name`) can go at `pos` (tiles, already snapped) facing `dir`.
+/// Whether `proto` (named `name`, in `quality`: None for normal) can go at `pos` (tiles, already snapped) facing
+/// `dir`.
 ///
 /// `reach`: None for a ghost (no reach); `me`: the character (None: no character check, no reach).
 #[allow(clippy::too_many_arguments)]
@@ -69,9 +70,10 @@ pub fn check(
     dir: u8,
     me: Option<&Builder>,
     reach: Option<f64>,
+    quality: Option<&str>,
 ) -> Verdict {
     let ours = placed_box(proto.collision_box, dir, pos);
-    let blocked = !obstacles(world, db, name, proto, pos, dir, me, &ours).is_empty()
+    let blocked = !obstacles(world, db, name, proto, pos, dir, me, &ours, quality).is_empty()
         || !tile_failures(world, db, proto, pos, dir, &ours).is_empty();
     if blocked {
         return Verdict::Blocked;
@@ -89,7 +91,7 @@ pub fn check(
 /// a tile whose square overlaps an obstacle's box within our box, a tile whose layers collide with
 /// ours (no rules), or a tile failing a rule (rule areas' tiles, even outside our box). Sorted, no
 /// repeats. Empty when `check` would find nothing blocking. An identical entity at the spot blocks but
-/// marks no tile.
+/// marks no tile. `quality` is the held item's (None: normal), as for `check`.
 #[allow(clippy::too_many_arguments)]
 pub fn blocked_tiles(
     world: &World,
@@ -99,10 +101,11 @@ pub fn blocked_tiles(
     pos: [f64; 2],
     dir: u8,
     me: Option<&Builder>,
+    quality: Option<&str>,
 ) -> Vec<[i64; 2]> {
     let ours = placed_box(proto.collision_box, dir, pos);
     let mut tiles = BTreeSet::new();
-    for (b, marked) in obstacles(world, db, name, proto, pos, dir, me, &ours) {
+    for (b, marked) in obstacles(world, db, name, proto, pos, dir, me, &ours, quality) {
         if !marked {
             continue;
         }
@@ -136,7 +139,8 @@ fn shares(a: &HashSet<String>, b: &HashSet<String>) -> bool {
 }
 
 /// Whether `proto` (its box `ours`) fast-replaces `other` (its box `theirs`): the same fast-replace group,
-/// and `theirs` lies inside `ours` (1/256 tile slack), as a splitter covers the belts it replaces.
+/// and `theirs` lies inside `ours` (1/256 tile slack), as a splitter covers the belts it replaces. Only for a
+/// building that isn't `alike` the held one (the same name and quality); see `obstacles`.
 fn replaces(proto: &BuildProto, ours: &Rect, other: &BuildProto, theirs: &Rect) -> bool {
     const SLACK: f64 = 1.0 / 256.0;
     proto.fast_replace.is_some()
@@ -148,15 +152,14 @@ fn replaces(proto: &BuildProto, ours: &Rect, other: &BuildProto, theirs: &Rect) 
 }
 
 /// The belt family's fast-replace rule (types transport-belt, underground-belt and splitter), from the game's
-/// table (capture.py --fast-replace-table): whether `held` (named `held_name`, facing `dir`) is built over the
-/// placed `other` (named `other_name`, the entity `e`), `at_spot` when their centres are the same. None when
-/// either isn't of the family, or their fast-replace groups differ (or are None). The same underground over
-/// the same underground is never built over (the user, in the game).
+/// table (capture.py --fast-replace-table): whether `held` (facing `dir`) is built over the placed `other` (the
+/// entity `e`), `at_spot` when their centres are the same. `alike`: the same name and quality, else another tier
+/// (the table's other-name rows). None when either isn't of the family, or their fast-replace groups differ (or
+/// are None). The same underground over the same underground is never built over (the user, in the game).
 fn belt_replaces(
-    held_name: &str,
+    alike: bool,
     held: &BuildProto,
     dir: u8,
-    other_name: &str,
     other: &BuildProto,
     e: &Entity,
     at_spot: bool,
@@ -167,12 +170,11 @@ fn belt_replaces(
     let rel = dir.wrapping_sub(e.dir) & 15;
     let same = rel == 0;
     let rev = rel == 8;
-    let named = held_name == other_name;
     match (held.kind.as_str(), other.kind.as_str()) {
-        ("transport-belt", "transport-belt") => Some(!named || !same),
+        ("transport-belt", "transport-belt") => Some(!alike || !same),
         ("transport-belt", "underground-belt") | ("underground-belt", "transport-belt") => Some(same || rev),
         ("underground-belt", "underground-belt") => {
-            if named {
+            if alike {
                 Some(false)
             } else if e.belt_output {
                 Some(rev)
@@ -180,7 +182,7 @@ fn belt_replaces(
                 Some(same)
             }
         }
-        ("splitter", "splitter") => Some(at_spot && if named { rev } else { same || rev }),
+        ("splitter", "splitter") => Some(at_spot && if alike { rev } else { same || rev }),
         ("splitter", "transport-belt" | "underground-belt") | ("transport-belt" | "underground-belt", "splitter") => {
             Some(same)
         }
@@ -194,7 +196,8 @@ fn belt_replaces(
 /// inside our box is replaced (not an obstacle). The same entity facing another way at our spot is
 /// replaced too. The same entity facing the same way at our spot blocks, but is not marked. Belts,
 /// undergrounds and splitters follow the game's own table instead (`belt_replaces`): the same underground
-/// blocks in every facing, unmarked.
+/// blocks in every facing, unmarked. The same name in another quality is another tier: it is replaced only
+/// where the table says so, else it blocks and is marked.
 #[allow(clippy::too_many_arguments)]
 fn obstacles(
     world: &World,
@@ -205,8 +208,9 @@ fn obstacles(
     dir: u8,
     me: Option<&Builder>,
     ours: &Rect,
+    quality: Option<&str>,
 ) -> Vec<(Rect, bool)> {
-    let mut out = entity_obstacles(world, db, name, proto, pos, dir, ours);
+    let mut out = entity_obstacles(world, db, name, proto, pos, dir, ours, quality);
     out.extend(
         me.filter(|m| masks_collide(proto, m.proto, false))
             .map(|m| (character_box(m), true))
@@ -228,6 +232,7 @@ fn entities_round<'w>(world: &'w World, ours: &Rect) -> impl Iterator<Item = &'w
 
 /// The boxes of the static entities in the chunks round `ours` that are in the way, with whether each
 /// is marked (see `obstacles`). A cliff gives one marked tile per tile of `ours` its turned box covers.
+#[allow(clippy::too_many_arguments)]
 fn entity_obstacles(
     world: &World,
     db: &BuildDb,
@@ -236,6 +241,7 @@ fn entity_obstacles(
     pos: [f64; 2],
     dir: u8,
     ours: &Rect,
+    quality: Option<&str>,
 ) -> Vec<(Rect, bool)> {
     let mut out = Vec::new();
     let exact = [(pos[0] * FIXED_ONE).round() as i64, (pos[1] * FIXED_ONE).round() as i64];
@@ -245,10 +251,12 @@ fn entity_obstacles(
         }
         let Some(eproto) = world.entity_protos.get(&e.proto) else { continue };
         let Some(theirs) = db.entities.get(&eproto.name) else { continue };
+        // The masks go by the name alone; the replacing rules by the name and quality (`alike`).
         let same = eproto.name == name;
         if !masks_collide(proto, theirs, same) {
             continue;
         }
+        let alike = same && e.quality.as_deref() == quality;
         // A cliff's box is its piece's, turned, so it blocks the tiles it covers rather than a box of its own.
         if e.cliff.is_some()
             && let Some(boxes) = db.cliffs.get(&eproto.name)
@@ -269,23 +277,23 @@ fn entity_obstacles(
             continue;
         }
         let at_spot = e.x == exact[0] && e.y == exact[1];
-        if let Some(built_over) = belt_replaces(name, proto, dir, &eproto.name, theirs, e, at_spot) {
+        if let Some(built_over) = belt_replaces(alike, proto, dir, theirs, e, at_spot) {
             if !built_over {
                 // Unmarked: the same entity facing the same way at our spot, or the same underground in any facing.
-                let unmarked = same && at_spot && (e.dir == dir || proto.kind == "underground-belt");
+                let unmarked = alike && at_spot && (e.dir == dir || proto.kind == "underground-belt");
                 out.push((b, !unmarked));
             }
             continue;
         }
         // The same entity facing another way at our spot would turn it, so it is replaced.
-        if same && at_spot && e.dir != dir {
+        if alike && at_spot && e.dir != dir {
             continue;
         }
-        if !same && replaces(proto, ours, theirs, &b) {
+        if !alike && replaces(proto, ours, theirs, &b) {
             continue;
         }
         // The same entity facing the same way at our spot blocks, but is not marked: the game shows it red.
-        out.push((b, !(same && at_spot && e.dir == dir)));
+        out.push((b, !(alike && at_spot && e.dir == dir)));
     }
     out
 }
@@ -532,6 +540,8 @@ mod tests {
             heat_joined: 0,
             cliff: None,
             marked: false,
+            quality: None,
+            upgrade: None,
         }
     }
 
@@ -542,7 +552,7 @@ mod tests {
 
     /// The verdict for `name` at `pos` facing north, with no character and no reach.
     fn at(w: &World, db: &BuildDb, name: &str, pos: [f64; 2]) -> Verdict {
-        check(w, db, name, &db.entities[name], pos, 0, None, None)
+        check(w, db, name, &db.entities[name], pos, 0, None, None, None)
     }
 
     #[test]
@@ -566,7 +576,7 @@ mod tests {
         cliff.cliff = Some("east_to_south");
         place(&mut w, cliff);
         assert_eq!(at(&w, &db, "chest", [4.5, 5.5]), Verdict::Blocked);
-        assert_eq!(blocked_tiles(&w, &db, "chest", &db.entities["chest"], [4.5, 5.5], 0, None), vec![[4, 5]]);
+        assert_eq!(blocked_tiles(&w, &db, "chest", &db.entities["chest"], [4.5, 5.5], 0, None, None), vec![[4, 5]]);
         assert_eq!(at(&w, &db, "chest", [3.5, 4.0]), Verdict::Buildable);
     }
 
@@ -594,10 +604,10 @@ mod tests {
         let belt = &db.entities["belt"];
         // The same belt facing the same way changes nothing: the spot is blocked, but not marked (the
         // game shows it red with no mark).
-        assert_eq!(check(&w, &db, "belt", belt, [5.5, 5.5], 4, None, None), Verdict::Blocked);
-        assert!(blocked_tiles(&w, &db, "belt", belt, [5.5, 5.5], 4, None).is_empty());
+        assert_eq!(check(&w, &db, "belt", belt, [5.5, 5.5], 4, None, None, None), Verdict::Blocked);
+        assert!(blocked_tiles(&w, &db, "belt", belt, [5.5, 5.5], 4, None, None).is_empty());
         // The same belt facing another way would turn it, so it is buildable.
-        assert_eq!(check(&w, &db, "belt", belt, [5.5, 5.5], 0, None, None), Verdict::Buildable);
+        assert_eq!(check(&w, &db, "belt", belt, [5.5, 5.5], 0, None, None, None), Verdict::Buildable);
     }
 
     #[test]
@@ -605,7 +615,7 @@ mod tests {
         let mut w = world();
         place(&mut w, entity(21, 5.5, 5.5, 0));
         let db = db();
-        assert_eq!(check(&w, &db, "belt", &db.entities["belt"], [5.5, 5.5], 4, None, None), Verdict::Buildable);
+        assert_eq!(check(&w, &db, "belt", &db.entities["belt"], [5.5, 5.5], 4, None, None, None), Verdict::Buildable);
         assert_eq!(at(&w, &db, "fast-belt", [5.5, 5.5]), Verdict::Buildable);
         assert_eq!(at(&w, &db, "chest", [5.5, 5.5]), Verdict::Blocked);
     }
@@ -633,7 +643,8 @@ mod tests {
         let db = db();
         let character = &db.entities["character"];
         let me = Builder { pos: [5.5, 5.5], proto: character };
-        let check_at = |name: &str, pos: [f64; 2]| check(&w, &db, name, &db.entities[name], pos, 0, Some(&me), None);
+        let check_at =
+            |name: &str, pos: [f64; 2]| check(&w, &db, name, &db.entities[name], pos, 0, Some(&me), None, None);
         assert_eq!(check_at("chest", [5.5, 5.5]), Verdict::Buildable);
         assert_eq!(check_at("box", [5.5, 5.5]), Verdict::Blocked);
         assert_eq!(check_at("box", [7.5, 5.5]), Verdict::Buildable);
@@ -646,7 +657,7 @@ mod tests {
         let character = &db.entities["character"];
         let me = Builder { pos: [0.5, 0.5], proto: character };
         let chest = &db.entities["chest"];
-        let go = |pos: [f64; 2], reach: Option<f64>| check(&w, &db, "chest", chest, pos, 0, Some(&me), reach);
+        let go = |pos: [f64; 2], reach: Option<f64>| check(&w, &db, "chest", chest, pos, 0, Some(&me), reach, None);
         assert_eq!(go([6.5, 0.5], Some(5.0)), Verdict::TooFar);
         assert_eq!(go([4.5, 0.5], Some(5.0)), Verdict::Buildable);
         assert_eq!(go([20.5, 0.5], None), Verdict::Buildable);
@@ -755,7 +766,7 @@ mod tests {
 
     /// The verdict for `name` at `pos` facing `dir`, with no character and no reach.
     fn dir_at(w: &World, db: &BuildDb, name: &str, pos: [f64; 2], dir: u8) -> Verdict {
-        check(w, db, name, &db.entities[name], pos, dir, None, None)
+        check(w, db, name, &db.entities[name], pos, dir, None, None, None)
     }
 
     #[test]
@@ -767,7 +778,7 @@ mod tests {
         assert_eq!(dir_at(&w, &db, "belt", [3.5, 3.5], 0), Verdict::Buildable);
         assert_eq!(dir_at(&w, &db, "belt", [3.5, 3.5], 4), Verdict::Blocked);
         assert_eq!(dir_at(&w, &db, "belt", [3.5, 3.5], 8), Verdict::Blocked);
-        assert_eq!(blocked_tiles(&w, &db, "belt", &db.entities["belt"], [3.5, 3.5], 4, None), vec![[3, 3]]);
+        assert_eq!(blocked_tiles(&w, &db, "belt", &db.entities["belt"], [3.5, 3.5], 4, None, None), vec![[3, 3]]);
     }
 
     #[test]
@@ -825,7 +836,7 @@ mod tests {
             place(&mut w, ug);
             for d in [0, 4, 8, 12] {
                 assert_eq!(dir_at(&w, &db, "ug", [3.5, 3.5], d), Verdict::Blocked);
-                assert!(blocked_tiles(&w, &db, "ug", &db.entities["ug"], [3.5, 3.5], d, None).is_empty());
+                assert!(blocked_tiles(&w, &db, "ug", &db.entities["ug"], [3.5, 3.5], d, None, None).is_empty());
             }
         }
     }
@@ -839,7 +850,7 @@ mod tests {
         entrance.belt_output = false;
         place(&mut w, entrance);
         assert_eq!(dir_at(&w, &db, "fast-ug", [3.5, 3.5], 4), Verdict::Blocked);
-        assert_eq!(blocked_tiles(&w, &db, "fast-ug", &db.entities["fast-ug"], [3.5, 3.5], 4, None), vec![[3, 3]]);
+        assert_eq!(blocked_tiles(&w, &db, "fast-ug", &db.entities["fast-ug"], [3.5, 3.5], 4, None, None), vec![[3, 3]]);
     }
 
     #[test]
@@ -888,7 +899,7 @@ mod tests {
         place(&mut w, entity(42, 4.0, 3.5, 0));
         assert_eq!(dir_at(&w, &db, "splitter", [4.0, 3.5], 8), Verdict::Buildable);
         assert_eq!(dir_at(&w, &db, "splitter", [4.0, 3.5], 0), Verdict::Blocked);
-        assert!(blocked_tiles(&w, &db, "splitter", &db.entities["splitter"], [4.0, 3.5], 0, None).is_empty());
+        assert!(blocked_tiles(&w, &db, "splitter", &db.entities["splitter"], [4.0, 3.5], 0, None, None).is_empty());
         assert_eq!(dir_at(&w, &db, "splitter", [5.0, 3.5], 0), Verdict::Blocked);
         assert_eq!(dir_at(&w, &db, "fast-splitter", [4.0, 3.5], 0), Verdict::Buildable);
         assert_eq!(dir_at(&w, &db, "fast-splitter", [4.0, 3.5], 8), Verdict::Buildable);
@@ -903,6 +914,100 @@ mod tests {
         place(&mut w, entity(21, 3.5, 3.5, 0));
         assert_eq!(dir_at(&w, &db, "fast-belt", [3.5, 3.5], 0), Verdict::Buildable);
         assert_eq!(dir_at(&w, &db, "belt", [3.5, 3.5], 0), Verdict::Blocked);
+    }
+
+    /// The verdict for `name` at `pos` facing `dir`, held in `quality` (None: normal), with no character and no reach.
+    fn in_quality(w: &World, db: &BuildDb, name: &str, pos: [f64; 2], dir: u8, quality: Option<&str>) -> Verdict {
+        check(w, db, name, &db.entities[name], pos, dir, None, None, quality)
+    }
+
+    /// An entity of `proto` at `(x, y)` tiles facing `dir` in `quality` (None: normal).
+    fn in_quality_entity(proto: u32, x: f64, y: f64, dir: u8, quality: Option<&str>) -> Entity {
+        Entity { quality: quality.map(String::from), ..entity(proto, x, y, dir) }
+    }
+
+    #[test]
+    fn a_belt_of_another_quality_is_replaced_in_every_direction() {
+        // Both ways round: the held one is the other quality, or the placed one is.
+        for (held, placed) in [(None, Some("rare")), (Some("rare"), None)] {
+            let mut w = world();
+            let mut db = db();
+            belt_family(&mut w, &mut db);
+            place(&mut w, in_quality_entity(21, 3.5, 3.5, 0, placed));
+            for d in [0, 4, 8, 12] {
+                assert_eq!(in_quality(&w, &db, "belt", [3.5, 3.5], d, held), Verdict::Buildable, "facing {d}");
+                assert!(blocked_tiles(&w, &db, "belt", &db.entities["belt"], [3.5, 3.5], d, None, held).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_quality_keeps_the_belt_rules_of_its_name() {
+        let mut w = world();
+        let mut db = db();
+        belt_family(&mut w, &mut db);
+        place(&mut w, in_quality_entity(21, 3.5, 3.5, 0, Some("rare")));
+        assert_eq!(
+            in_quality(&w, &db, "belt", [3.5, 3.5], 0, Some("rare")),
+            Verdict::Blocked,
+            "the same belt, same way"
+        );
+        assert!(blocked_tiles(&w, &db, "belt", &db.entities["belt"], [3.5, 3.5], 0, None, Some("rare")).is_empty());
+        assert_eq!(in_quality(&w, &db, "belt", [3.5, 3.5], 4, Some("rare")), Verdict::Buildable, "turned");
+        assert_eq!(in_quality(&w, &db, "belt", [3.5, 3.5], 0, None), Verdict::Buildable, "a normal one replaces it");
+    }
+
+    #[test]
+    fn a_splitter_of_another_quality_is_replaced_facing_its_way_or_back_only() {
+        for (held, placed) in [(None, Some("rare")), (Some("rare"), None)] {
+            let mut w = world();
+            let mut db = db();
+            belt_family(&mut w, &mut db);
+            place(&mut w, in_quality_entity(42, 4.0, 3.5, 0, placed));
+            assert_eq!(in_quality(&w, &db, "splitter", [4.0, 3.5], 0, held), Verdict::Buildable, "the same way");
+            assert_eq!(in_quality(&w, &db, "splitter", [4.0, 3.5], 8, held), Verdict::Buildable, "the opposite way");
+            assert_eq!(in_quality(&w, &db, "splitter", [4.0, 3.5], 4, held), Verdict::Blocked, "across: refused");
+            assert!(
+                !blocked_tiles(&w, &db, "splitter", &db.entities["splitter"], [4.0, 3.5], 4, None, held).is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn an_underground_of_another_quality_follows_the_entrance_and_exit_rows() {
+        for (held, placed) in [(None, Some("rare")), (Some("rare"), None)] {
+            // An entrance is replaced facing its way only.
+            let mut w = world();
+            let mut db = db();
+            belt_family(&mut w, &mut db);
+            let mut entrance = in_quality_entity(40, 3.5, 3.5, 0, placed);
+            entrance.belt_output = false;
+            place(&mut w, entrance);
+            assert_eq!(in_quality(&w, &db, "ug", [3.5, 3.5], 0, held), Verdict::Buildable, "entrance, its way");
+            assert_eq!(in_quality(&w, &db, "ug", [3.5, 3.5], 8, held), Verdict::Blocked, "entrance, reversed");
+
+            // An exit is replaced reversed only.
+            let mut w = world();
+            belt_family(&mut w, &mut db);
+            let mut exit = in_quality_entity(40, 3.5, 3.5, 0, placed);
+            exit.belt_output = true;
+            place(&mut w, exit);
+            assert_eq!(in_quality(&w, &db, "ug", [3.5, 3.5], 8, held), Verdict::Buildable, "exit, reversed");
+            assert_eq!(in_quality(&w, &db, "ug", [3.5, 3.5], 0, held), Verdict::Blocked, "exit, its way");
+        }
+    }
+
+    #[test]
+    fn a_building_without_a_fast_replace_group_blocks_and_is_marked_in_another_quality() {
+        for (held, placed) in [(None, Some("rare")), (Some("rare"), None)] {
+            let mut w = world();
+            let db = db();
+            place(&mut w, in_quality_entity(20, 5.5, 5.5, 0, placed));
+            for d in [0, 8] {
+                assert_eq!(in_quality(&w, &db, "chest", [5.5, 5.5], d, held), Verdict::Blocked, "facing {d}");
+            }
+            assert_eq!(blocked_tiles(&w, &db, "chest", &db.entities["chest"], [5.5, 5.5], 0, None, held), vec![[5, 5]]);
+        }
     }
 
     #[test]
@@ -1045,11 +1150,11 @@ mod tests {
         assert_eq!(at(&w, &db, "wide-fast", [15.0, 15.5]), Verdict::Buildable);
         // Facing east the footprint is 1x2 against 2x1: no replacement, and the boxes overlap.
         assert_eq!(
-            check(&w, &db, "wide-fast", &db.entities["wide-fast"], [15.0, 15.5], 4, None, None),
+            check(&w, &db, "wide-fast", &db.entities["wide-fast"], [15.0, 15.5], 4, None, None, None),
             Verdict::Blocked
         );
         // The same name always replaces at the exact spot (the bridge turns it), whatever its footprint.
-        assert_eq!(check(&w, &db, "wide", &db.entities["wide"], [15.0, 15.5], 4, None, None), Verdict::Buildable);
+        assert_eq!(check(&w, &db, "wide", &db.entities["wide"], [15.0, 15.5], 4, None, None, None), Verdict::Buildable);
     }
 
     #[test]
@@ -1062,9 +1167,9 @@ mod tests {
         // [[-1, -2], [1, -1]], is [[-1, 1], [1, 2]].
         // At 10.5, 7.5 the second rule covers x 9.5..11.5, y 8.5..9.5: all water. The first covers
         // x 10.1..10.9, y 7.1..7.9: grass. Buildable.
-        assert_eq!(check(&w, &db, "pump", pump, [10.5, 7.5], 8, None, None), Verdict::Buildable);
+        assert_eq!(check(&w, &db, "pump", pump, [10.5, 7.5], 8, None, None, None), Verdict::Buildable);
         // At 10.5, 6.5 the second rule covers y 7.5..8.5, which includes grass in row 7. Blocked.
-        assert_eq!(check(&w, &db, "pump", pump, [10.5, 6.5], 8, None, None), Verdict::Blocked);
+        assert_eq!(check(&w, &db, "pump", pump, [10.5, 6.5], 8, None, None, None), Verdict::Blocked);
     }
 
     #[test]
@@ -1075,15 +1180,15 @@ mod tests {
         place(&mut w, entity(20, 5.5, 5.5, 0));
         // The assembler at 6.5 spans 5.1..7.9; the chest spans 5.15..5.85, all in tile (5, 5).
         let assembler = &db.entities["assembler"];
-        assert_eq!(check(&w, &db, "assembler", assembler, [6.5, 6.5], 0, None, None), Verdict::Blocked);
-        assert_eq!(blocked_tiles(&w, &db, "assembler", assembler, [6.5, 6.5], 0, None), vec![[5, 5]]);
+        assert_eq!(check(&w, &db, "assembler", assembler, [6.5, 6.5], 0, None, None, None), Verdict::Blocked);
+        assert_eq!(blocked_tiles(&w, &db, "assembler", assembler, [6.5, 6.5], 0, None, None), vec![[5, 5]]);
     }
 
     #[test]
     fn a_belt_on_water_blocks_its_one_water_tile() {
         let w = world();
         let db = db();
-        assert_eq!(blocked_tiles(&w, &db, "belt", &db.entities["belt"], [10.5, 10.5], 0, None), vec![[10, 10]]);
+        assert_eq!(blocked_tiles(&w, &db, "belt", &db.entities["belt"], [10.5, 10.5], 0, None, None), vec![[10, 10]]);
     }
 
     #[test]
@@ -1095,7 +1200,7 @@ mod tests {
         // y 4.45..5.8) doesn't reach row 3, so these tiles are outside it.
         let pump = &db.entities["pump"];
         assert_eq!(
-            blocked_tiles(&w, &db, "pump", pump, [5.5, 5.5], 0, None),
+            blocked_tiles(&w, &db, "pump", pump, [5.5, 5.5], 0, None, None),
             vec![[4, 3], [4, 4], [5, 3], [5, 4], [6, 3], [6, 4]]
         );
     }
@@ -1104,8 +1209,8 @@ mod tests {
     fn a_buildable_spot_has_no_blocked_tiles() {
         let w = world();
         let db = db();
-        assert!(blocked_tiles(&w, &db, "chest", &db.entities["chest"], [2.5, 2.5], 0, None).is_empty());
-        assert!(blocked_tiles(&w, &db, "pump", &db.entities["pump"], [10.5, 12.5], 0, None).is_empty());
+        assert!(blocked_tiles(&w, &db, "chest", &db.entities["chest"], [2.5, 2.5], 0, None, None).is_empty());
+        assert!(blocked_tiles(&w, &db, "pump", &db.entities["pump"], [10.5, 12.5], 0, None, None).is_empty());
     }
 
     #[test]
@@ -1116,11 +1221,11 @@ mod tests {
         place(&mut w, g);
         let db = db();
         // A ghost is no obstacle.
-        assert!(blocked_tiles(&w, &db, "chest", &db.entities["chest"], [5.5, 5.5], 0, None).is_empty());
+        assert!(blocked_tiles(&w, &db, "chest", &db.entities["chest"], [5.5, 5.5], 0, None, None).is_empty());
         // A belt at the exact spot is replaced by a belt.
         let mut w = world();
         place(&mut w, entity(21, 5.5, 5.5, 0));
-        assert!(blocked_tiles(&w, &db, "belt", &db.entities["belt"], [5.5, 5.5], 4, None).is_empty());
+        assert!(blocked_tiles(&w, &db, "belt", &db.entities["belt"], [5.5, 5.5], 4, None, None).is_empty());
     }
 
     #[test]
@@ -1129,7 +1234,7 @@ mod tests {
         let db = db();
         let me = Builder { pos: [5.5, 5.5], proto: &db.entities["character"] };
         // The character's box (x 5.3..5.7) is in tile (5, 5); a box at 5.5 sits on it too.
-        assert_eq!(blocked_tiles(&w, &db, "box", &db.entities["box"], [5.5, 5.5], 0, Some(&me)), vec![[5, 5]]);
-        assert!(blocked_tiles(&w, &db, "box", &db.entities["box"], [7.5, 5.5], 0, Some(&me)).is_empty());
+        assert_eq!(blocked_tiles(&w, &db, "box", &db.entities["box"], [5.5, 5.5], 0, Some(&me), None), vec![[5, 5]]);
+        assert!(blocked_tiles(&w, &db, "box", &db.entities["box"], [7.5, 5.5], 0, Some(&me), None).is_empty());
     }
 }

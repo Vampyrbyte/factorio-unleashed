@@ -291,6 +291,8 @@ mod tests {
             heat_joined: 0,
             cliff: None,
             marked: false,
+            quality: None,
+            upgrade: None,
         };
         w.chunks.get_mut(&(0, 0)).unwrap().entities.push(e);
     }

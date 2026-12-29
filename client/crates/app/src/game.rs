@@ -876,9 +876,10 @@ impl Game {
             _ => None,
         };
         let reach = if ghost { None } else { Some(self.world.build_reach()) };
-        let verdict = placement::check(&self.world, db, entity, proto, pos, dir, builder.as_ref(), reach);
+        let quality = item.quality();
+        let verdict = placement::check(&self.world, db, entity, proto, pos, dir, builder.as_ref(), reach, quality);
         let blocked = if verdict == Verdict::Blocked {
-            placement::blocked_tiles(&self.world, db, entity, proto, pos, dir, builder.as_ref())
+            placement::blocked_tiles(&self.world, db, entity, proto, pos, dir, builder.as_ref(), quality)
         } else {
             Vec::new()
         };
@@ -1056,9 +1057,19 @@ impl Game {
         }
     }
 
-    /// What `tile` is to a belt drag of `belt` (an entity name) going `dir`: see `Spot`. `me` is the
-    /// character's position; `ghost` drags have no reach.
-    fn drag_spot(&self, db: &BuildDb, belt: &str, tile: [i64; 2], dir: u8, me: Option<[f64; 2]>, ghost: bool) -> Spot {
+    /// What `tile` is to a belt drag of `belt` (an entity name, in `quality`: None for normal) going `dir`: see
+    /// `Spot`. `me` is the character's position; `ghost` drags have no reach.
+    #[allow(clippy::too_many_arguments)]
+    fn drag_spot(
+        &self,
+        db: &BuildDb,
+        belt: &str,
+        quality: Option<&str>,
+        tile: [i64; 2],
+        dir: u8,
+        me: Option<[f64; 2]>,
+        ghost: bool,
+    ) -> Spot {
         if let Some(node) = self.belts.node((tile[0], tile[1])) {
             return match (node.dir + 4 - dir) % 4 {
                 0 => Spot::Same,
@@ -1080,7 +1091,7 @@ impl Game {
         };
         let reach = if ghost { None } else { Some(self.world.build_reach()) };
         let pos = [tile[0] as f64 + 0.5, tile[1] as f64 + 0.5];
-        match placement::check(&self.world, db, belt, proto, pos, dir * 4, builder.as_ref(), reach) {
+        match placement::check(&self.world, db, belt, proto, pos, dir * 4, builder.as_ref(), reach, quality) {
             Verdict::Buildable => Spot::Free,
             Verdict::Blocked => Spot::Blocked,
             Verdict::TooFar => Spot::TooFar,
@@ -1113,7 +1124,7 @@ impl Game {
             let have = if p.ghost { u32::MAX } else { count(&self.world.main_slots, item) };
             Some(Under { max_distance, have })
         });
-        let spot = |t| self.drag_spot(db, &p.entity, t, dir, me, p.ghost);
+        let spot = |t| self.drag_spot(db, &p.entity, p.item.quality(), t, dir, me, p.ghost);
         // Ghosts use up no belts, so they don't count against the inventory's limit. A drag that
         // was ghosts so far takes the inventory's count when its builds turn real.
         if !p.ghost && !drag.has_belt_limit() {
@@ -1270,7 +1281,7 @@ impl Game {
     /// takes them from. Nothing changes when the cursor is over nothing that is built.
     pub fn copy_settings(&mut self) {
         let Some(t) = self.building_target() else { return };
-        let Some((name, _)) = target_entity(&self.world, &t) else { return };
+        let Some((name, _, _)) = target_entity(&self.world, &t) else { return };
         log::info!("settings: copied from {name}");
         self.copied = Some(t);
     }
@@ -1481,8 +1492,9 @@ impl Game {
         }
         let Some(hovered) = self.hovered else { return };
         let flipped = highlight::find_hovered(&self.world, &hovered.target).is_some_and(|(e, _)| e.mirror);
-        if let Some((name, dir)) = target_entity(&self.world, &hovered.target)
-            && let Pipette::NoneHeld(item) = self.hand.pipette(&name, dir, flipped, db, &self.world.main_slots)
+        if let Some((name, dir, quality)) = target_entity(&self.world, &hovered.target)
+            && let Pipette::NoneHeld(item) =
+                self.hand.pipette(&name, quality.as_deref(), dir, flipped, db, &self.world.main_slots)
         {
             // The game refuses it with an error sound.
             log::info!("pipette: no {item} in the inventory");
@@ -2963,15 +2975,16 @@ fn car_proto(world: &World, unit: u64) -> Option<&EntityProto> {
     world.entity_protos.get(&mover.proto).filter(|p| p.kind == "car")
 }
 
-/// The entity a hovered target is: its prototype's name and facing, found by `find_hovered`. A ghost
-/// is the entity it stands for. A car is its prototype's name, facing north.
-fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
+/// The entity a hovered target is: its prototype's name, facing and quality (None: normal), found by
+/// `find_hovered`. A ghost is the entity it stands for, in its own quality. A car is its prototype's name,
+/// facing north, and normal.
+fn target_entity(world: &World, t: &Target) -> Option<(String, u8, Option<String>)> {
     if let Some(car) = car_proto(world, t.unit) {
-        return Some((car.name.clone(), 0));
+        return Some((car.name.clone(), 0, None));
     }
     let (e, _) = highlight::find_hovered(world, t)?;
     let proto = world.entity_protos.get(&e.ghost.unwrap_or(e.proto))?;
-    Some((proto.name.clone(), e.dir))
+    Some((proto.name.clone(), e.dir, e.quality.clone()))
 }
 
 /// The slots a hand stack can be in now: the character's main inventory and trash, and the chest of the world's screen
@@ -4059,6 +4072,8 @@ mod tests {
             heat_joined: 0,
             cliff: None,
             marked: false,
+            quality: None,
+            upgrade: None,
         }
     }
 
@@ -4333,6 +4348,8 @@ mod tests {
             heat_joined: 0,
             cliff: None,
             marked: false,
+            quality: None,
+            upgrade: None,
         }
     }
 
@@ -4362,15 +4379,28 @@ mod tests {
     #[test]
     fn a_hovered_entity_resolves_to_its_name_and_facing() {
         let w = chest_world();
-        assert_eq!(target_entity(&w, &target(7, 3, 12.0, 12.0)), Some(("wooden-chest".into(), 0)));
-        assert_eq!(target_entity(&w, &target(9, 3, -10.0, -10.0)), Some(("wooden-chest".into(), 8)));
+        assert_eq!(target_entity(&w, &target(7, 3, 12.0, 12.0)), Some(("wooden-chest".into(), 0, None)));
+        assert_eq!(target_entity(&w, &target(9, 3, -10.0, -10.0)), Some(("wooden-chest".into(), 8, None)));
         assert_eq!(target_entity(&w, &target(99, 3, 12.0, 12.0)), None);
     }
 
     #[test]
     fn a_ghost_resolves_to_the_entity_it_stands_for_with_its_own_facing() {
         let w = chest_world();
-        assert_eq!(target_entity(&w, &target(8, 9, 20.0, 12.0)), Some(("wooden-chest".into(), 4)));
+        assert_eq!(target_entity(&w, &target(8, 9, 20.0, 12.0)), Some(("wooden-chest".into(), 4, None)));
+    }
+
+    #[test]
+    fn a_hovered_building_or_ghost_names_its_quality() {
+        let mut w = chest_world();
+        // The ghost is the second entity of chunk (0, 0): a rare ghost of the chest.
+        w.chunks.get_mut(&(0, 0)).unwrap().entities[1].quality = Some("rare".into());
+        assert_eq!(target_entity(&w, &target(8, 9, 20.0, 12.0)), Some(("wooden-chest".into(), 4, Some("rare".into()))));
+        assert_eq!(
+            target_entity(&w, &target(7, 3, 12.0, 12.0)),
+            Some(("wooden-chest".into(), 0, None)),
+            "a normal chest"
+        );
     }
 
     #[test]
@@ -4393,7 +4423,7 @@ mod tests {
         assert!(is_building(&w, &target(40, 5, 10.0, 10.0)), "a car");
         assert_eq!(
             target_entity(&w, &target(40, 5, 10.0, 10.0)),
-            Some(("car".into(), 0)),
+            Some(("car".into(), 0, None)),
             "facing north, whatever its turn"
         );
         assert!(!is_building(&w, &target(41, 6, 10.0, 10.0)), "a character is not built");
@@ -4415,7 +4445,7 @@ mod tests {
     #[test]
     fn a_unitless_target_is_found_by_prototype_and_position() {
         let w = chest_world();
-        assert_eq!(target_entity(&w, &target(0, 3, 12.0, 12.0)), Some(("wooden-chest".into(), 0)));
+        assert_eq!(target_entity(&w, &target(0, 3, 12.0, 12.0)), Some(("wooden-chest".into(), 0, None)));
         assert_eq!(target_entity(&w, &target(0, 3, 13.0, 12.0)), None);
     }
 
