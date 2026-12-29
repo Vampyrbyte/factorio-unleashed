@@ -2,6 +2,7 @@
 //! and no network. The bridge copies and marks; this decides what a press, a drag or a move asks for, and where a
 //! held copy would go.
 
+use unleashed_assets::cursor::AreaBorders;
 use unleashed_protocol::{Clip, ClipEntity, Command};
 
 use crate::control::BuildMode;
@@ -52,8 +53,19 @@ pub struct AreaHand {
     pub dir: u8,
     pub mirror: bool,
     pub pasting: Option<Pasting>,
+    /// The cursor's place in the world as the frame last had it: a drag's corner, which follows the cursor over the
+    /// interface too.
+    pub corner: [f64; 2],
     /// A copy whose parts are still arriving.
     gathering: Option<Gather>,
+}
+
+/// A drag in progress as the frame draws it: its rectangle (`[x1, y1, x2, y2]` tiles), its tool and whether it unmarks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DragView {
+    pub rect: [f64; 4],
+    pub tool: Tool,
+    pub cancel: bool,
 }
 
 /// A copy arriving in parts: the parts so far, the number of the next part expected and how many parts there are.
@@ -71,25 +83,18 @@ pub fn area(from: [f64; 2], to: [f64; 2]) -> [f64; 4] {
 
 /// Whether a selection box `sel` overlaps `area`. A box that only touches the area's edge doesn't count. An area
 /// with no size (a click) is inside the boxes that hold its point strictly.
-// AT2a draws the boxes of a drag with this; until then only the tests use it.
-#[allow(dead_code)]
 pub fn inside(sel: [f64; 4], area: [f64; 4]) -> bool {
     sel[0] < area[2] && sel[2] > area[0] && sel[1] < area[3] && sel[3] > area[1]
 }
 
 /// Prototype types the copy and cut tools leave alone: cars and rolling stock.
-// AT2a's boxes use `takes`, and these lists with it; until then only the tests use them.
-#[allow(dead_code)]
 const COPY_LEAVES: [&str; 6] = ["car", "spider-vehicle", "locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon"];
 
 /// Prototype types the deconstruction tool leaves alone: cars, the character, resources and items on the ground.
-#[allow(dead_code)]
 const DECON_LEAVES: [&str; 5] = ["car", "spider-vehicle", "character", "resource", "item-entity"];
 
 /// Whether `tool` takes a thing of prototype type `kind` in its area. Ghosts always. The copy and cut tools take
 /// what the player made, the deconstruction tool what can be mined, each but the types they leave alone.
-// AT2a draws the boxes of a drag with this; until then only the tests use it.
-#[allow(dead_code)]
 pub fn takes(tool: Tool, kind: &str, player_made: bool, ghost: bool, minable: bool) -> bool {
     if ghost {
         return true;
@@ -97,6 +102,58 @@ pub fn takes(tool: Tool, kind: &str, player_made: bool, ghost: bool, minable: bo
     match tool {
         Tool::Copy | Tool::Cut => player_made && !COPY_LEAVES.contains(&kind),
         Tool::Deconstruct => minable && !DECON_LEAVES.contains(&kind),
+    }
+}
+
+/// Most boxes a drag draws; the rest are left out.
+const MAX_BOXES: usize = 10_000;
+
+/// A thing a drag may take, as [`boxes`] needs it: its selection box and what [`takes`] asks of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Thing<'a> {
+    /// The selection box, `[x1, y1, x2, y2]` tiles.
+    pub sel: [f64; 4],
+    /// Its prototype type.
+    pub kind: &'a str,
+    pub player_made: bool,
+    pub ghost: bool,
+    pub minable: bool,
+}
+
+/// The selection boxes of the things `tool` takes in `area`, in the order given, at most `MAX_BOXES`. A thing is in
+/// the area when its box overlaps it (see [`inside`]).
+pub fn boxes(tool: Tool, area: [f64; 4], things: &[Thing<'_>]) -> Vec<[f64; 4]> {
+    things
+        .iter()
+        .filter(|t| takes(tool, t.kind, t.player_made, t.ghost, t.minable) && inside(t.sel, area))
+        .take(MAX_BOXES)
+        .map(|t| t.sel)
+        .collect()
+}
+
+/// The four edges of a border `width` pixels wide drawn inside the rectangle `rect` (`[x1, y1, x2, y2]`, pixels): top,
+/// bottom, left and right, each as `[x1, y1, x2, y2]`.
+pub fn border(rect: [f64; 4], width: f64) -> [[f64; 4]; 4] {
+    let [x1, y1, x2, y2] = rect;
+    [[x1, y1, x2, y1 + width], [x1, y2 - width, x2, y2], [x1, y1, x1 + width, y2], [x2 - width, y1, x2, y2]]
+}
+
+/// The border colour of a drag: the tool's, or with Shift the deconstruction tool's unmarking one.
+pub fn border_colour(borders: &AreaBorders, tool: Tool, cancel: bool) -> [f32; 4] {
+    match tool {
+        Tool::Copy => borders.copy,
+        Tool::Cut => borders.cut,
+        Tool::Deconstruct if cancel => borders.unmark,
+        Tool::Deconstruct => borders.deconstruct,
+    }
+}
+
+/// The name of the item a tool is, whose icon the hand shows by the cursor.
+pub fn item_name(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Copy => "copy-paste-tool",
+        Tool::Cut => "cut-paste-tool",
+        Tool::Deconstruct => "deconstruction-planner",
     }
 }
 
@@ -277,6 +334,14 @@ impl AreaHand {
             Tool::Cut => Command::Copy { area: rect, cut: true },
             Tool::Deconstruct => Command::Decon { area: rect, cancel: drag.cancel },
         })
+    }
+
+    /// The drag in progress, its rectangle taken to the corner (see `corner`). None without a drag, or with a copy in
+    /// the hand.
+    pub fn drag_view(&self) -> Option<DragView> {
+        let drag = self.drag?;
+        let Some(Held::Tool(tool)) = self.held else { return None };
+        Some(DragView { rect: area(drag.from, self.corner), tool, cancel: drag.cancel })
     }
 
     /// Drops the drag, without a command (Escape).
@@ -889,6 +954,89 @@ mod tests {
         assert!(!stops_at_tool(&kb, key(KeyCode::KeyC), ctrl), "the copy key");
         assert!(!stops_at_tool(&kb, key(KeyCode::KeyV), ctrl), "the paste key");
         assert!(!stops_at_tool(&kb, key(KeyCode::KeyE), none), "the character window");
+    }
+
+    /// A thing of kind `kind` in the box `sel`, with the given flags.
+    fn thing(kind: &str, sel: [f64; 4], player_made: bool, ghost: bool, minable: bool) -> Thing<'_> {
+        Thing { sel, kind, player_made, ghost, minable }
+    }
+
+    #[test]
+    fn a_tree_has_a_box_only_with_the_deconstruction_tool() {
+        let area = [0.0, 0.0, 4.0, 4.0];
+        let tree = thing("tree", [0.2, 0.2, 0.8, 0.8], false, false, true);
+        assert!(boxes(Tool::Copy, area, &[tree]).is_empty(), "the copy tool leaves a tree");
+        assert!(boxes(Tool::Cut, area, &[tree]).is_empty(), "the cut tool leaves a tree");
+        assert_eq!(boxes(Tool::Deconstruct, area, &[tree]), vec![[0.2, 0.2, 0.8, 0.8]]);
+    }
+
+    #[test]
+    fn a_ghost_has_a_box_with_each_tool() {
+        let area = [0.0, 0.0, 4.0, 4.0];
+        let ghost = thing("entity-ghost", [1.0, 1.0, 2.0, 2.0], false, true, false);
+        for tool in [Tool::Copy, Tool::Cut, Tool::Deconstruct] {
+            assert_eq!(boxes(tool, area, &[ghost]), vec![[1.0, 1.0, 2.0, 2.0]]);
+        }
+    }
+
+    #[test]
+    fn a_building_outside_the_area_has_no_box_and_one_inside_has_one_with_the_copy() {
+        let chest = thing("container", [10.0, 10.0, 11.0, 11.0], true, false, true);
+        assert!(boxes(Tool::Copy, [0.0, 0.0, 4.0, 4.0], &[chest]).is_empty(), "outside");
+        let inside_chest = thing("container", [1.0, 1.0, 2.0, 2.0], true, false, true);
+        assert_eq!(boxes(Tool::Copy, [0.0, 0.0, 4.0, 4.0], &[inside_chest]), vec![[1.0, 1.0, 2.0, 2.0]]);
+        let car = thing("car", [1.0, 1.0, 2.0, 2.0], true, false, true);
+        assert!(boxes(Tool::Copy, [0.0, 0.0, 4.0, 4.0], &[car]).is_empty(), "the copy leaves a car");
+    }
+
+    #[test]
+    fn at_most_ten_thousand_boxes_are_drawn() {
+        let chest = thing("container", [1.0, 1.0, 2.0, 2.0], true, false, true);
+        let many = vec![chest; MAX_BOXES + 1];
+        assert_eq!(boxes(Tool::Copy, [0.0, 0.0, 4.0, 4.0], &many).len(), MAX_BOXES);
+    }
+
+    #[test]
+    fn a_border_has_its_four_edges_inside_the_rectangle() {
+        assert_eq!(
+            border([10.0, 20.0, 50.0, 60.0], 2.0),
+            [[10.0, 20.0, 50.0, 22.0], [10.0, 58.0, 50.0, 60.0], [10.0, 20.0, 12.0, 60.0], [48.0, 20.0, 50.0, 60.0]]
+        );
+    }
+
+    #[test]
+    fn a_drag_is_bordered_in_its_tools_colour_and_shift_takes_the_unmarking_one() {
+        let b = AreaBorders {
+            copy: [1.0; 4],
+            cut: [0.0, 1.0, 0.0, 1.0],
+            deconstruct: [1.0, 0.1, 0.1, 1.0],
+            unmark: [1.0, 0.5, 0.0, 1.0],
+        };
+        assert_eq!(border_colour(&b, Tool::Copy, false), b.copy);
+        assert_eq!(border_colour(&b, Tool::Cut, false), b.cut);
+        assert_eq!(border_colour(&b, Tool::Deconstruct, false), b.deconstruct);
+        assert_eq!(border_colour(&b, Tool::Deconstruct, true), b.unmark);
+    }
+
+    #[test]
+    fn each_tool_has_its_own_item() {
+        let names = [Tool::Copy, Tool::Cut, Tool::Deconstruct].map(item_name);
+        assert_eq!(names, ["copy-paste-tool", "cut-paste-tool", "deconstruction-planner"]);
+    }
+
+    #[test]
+    fn a_drag_view_runs_to_the_corner_and_is_none_without_a_drag() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Deconstruct);
+        assert_eq!(hand.drag_view(), None, "no drag yet");
+        hand.press([1.0, 1.0], BuildMode::Ghost);
+        hand.corner = [3.0, 4.0];
+        let view = hand.drag_view().expect("a drag");
+        assert_eq!(view, DragView { rect: [1.0, 1.0, 3.0, 4.0], tool: Tool::Deconstruct, cancel: true });
+        hand.corner = [0.0, 0.0];
+        assert_eq!(hand.drag_view().map(|v| v.rect), Some([0.0, 0.0, 1.0, 1.0]), "the corner may go past the start");
+        hand.release([0.0, 0.0]);
+        assert_eq!(hand.drag_view(), None, "the drag is over");
     }
 
     #[test]

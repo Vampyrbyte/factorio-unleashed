@@ -286,7 +286,8 @@ type FluidPicture = (Arc<Vec<Layer>>, [f64; 2], bool, Option<(BodySort, bool)>);
 
 /// Which picture a cursor box is drawn with: the regular (yellow) one round the hovered entity, the
 /// white one round what is related to it, the green one round an underground's partner, the blue one for
-/// power, or the orange-red one round the ghosts a build would remove.
+/// power, or the orange-red one round the ghosts a build would remove. The green copy box is round what an area
+/// copy takes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BoxKind {
     Regular,
@@ -295,6 +296,8 @@ pub enum BoxKind {
     Power,
     /// The orange-red one round the ghosts a build would remove.
     NotAllowed,
+    /// The copy box, round each thing an area copy or cut would take.
+    Copy,
 }
 
 /// A held inserter's markers, measured from the game (the data has none): drawn this far nearer the inserter
@@ -1721,6 +1724,7 @@ impl Graphics {
             BoxKind::Pair => db.cursor_pair.as_ref(),
             BoxKind::Power => db.cursor_power.as_ref(),
             BoxKind::NotAllowed => db.cursor_not_allowed.as_ref(),
+            BoxKind::Copy => db.cursor_copy.as_ref(),
         };
         if let Some(cursor) = cursor {
             let [x1, y1, x2, y2] = b;

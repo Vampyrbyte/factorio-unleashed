@@ -6,7 +6,7 @@
 
 use unleashed_assets::CollisionDb;
 use unleashed_protocol::{FIXED_ONE, Target};
-use unleashed_world::{CHUNK_SIZE, World};
+use unleashed_world::{CHUNK_SIZE, Entity, World};
 
 /// A car as the scene drew it: its unit, its drawn position in tiles and its drawn orientation (thousandths of a turn
 /// clockwise from north). Its prototype and place in `World::movers` are looked up by the unit.
@@ -48,16 +48,8 @@ pub fn pick_with_cars(world: &World, p: [f64; 2], cars: &[DrawnCar]) -> Option<P
             for e in &chunk.entities {
                 let Some(proto) = world.entity_protos.get(&e.proto) else { continue };
                 // A ghost is picked by the entity it stands for, and ranks as a building.
-                let (shape, on_ground) = match e.ghost {
-                    Some(stands_for) => match world.entity_protos.get(&stands_for) {
-                        Some(s) => (s, false),
-                        None => continue,
-                    },
-                    None => (proto, matches!(proto.kind.as_str(), "resource" | "tile-ghost")),
-                };
-                let b = turn_box(shape.selection.map(f64::from), e.dir);
-                let (ox, oy) = (e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE);
-                let sel = [b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy];
+                let Some(sel) = static_sel(world, e) else { continue };
+                let on_ground = e.ghost.is_none() && matches!(proto.kind.as_str(), "resource" | "tile-ghost");
                 if p[0] < sel[0] || p[0] > sel[2] || p[1] < sel[1] || p[1] > sel[3] {
                     continue;
                 }
@@ -97,9 +89,21 @@ pub fn pick_with_cars(world: &World, p: [f64; 2], cars: &[DrawnCar]) -> Option<P
     best.map(|(_, p)| p)
 }
 
+/// A static entity's selection box in the world (`[x1, y1, x2, y2]` tiles). A ghost's is the box of the entity it
+/// stands for. None when that prototype is unknown.
+pub fn static_sel(world: &World, e: &Entity) -> Option<[f64; 4]> {
+    let shape = match e.ghost {
+        Some(stands_for) => world.entity_protos.get(&stands_for)?,
+        None => world.entity_protos.get(&e.proto)?,
+    };
+    let b = turn_box(shape.selection.map(f64::from), e.dir);
+    let (ox, oy) = (e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE);
+    Some([b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy])
+}
+
 /// A car's selection box in the world (`[x1, y1, x2, y2]` tiles): its north-facing box turned to the nearest quarter of
 /// its `orientation` (thousandths of a turn clockwise from north), at its position `o`.
-fn car_box(selection: [f64; 4], o: [f64; 2], orientation: u32) -> [f64; 4] {
+pub fn car_box(selection: [f64; 4], o: [f64; 2], orientation: u32) -> [f64; 4] {
     let dir = ((((orientation + 125) / 250) % 4) * 4) as u8;
     let b = turn_box(selection, dir);
     [b[0] + o[0], b[1] + o[1], b[2] + o[0], b[3] + o[1]]

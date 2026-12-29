@@ -5,6 +5,7 @@
 
 mod alt_icons;
 mod area;
+mod area_border;
 mod belt_drag;
 mod belt_sim;
 mod belts;
@@ -475,6 +476,8 @@ struct App {
     craft_queue: craft_queue::Queue,
     /// The item in the hand beside the mouse, as it was last drawn.
     hand_item: quickbar::HandItem,
+    /// The border of an area tool's drag, as it was last drawn (see `area_border`).
+    area_border: area_border::AreaBorder,
     /// The info box of what the mouse is over, drawn over everything.
     tooltip: tooltip::Tooltip,
     /// The thing last logged as hovered (`tip:` lines in the log), for a script's checks.
@@ -574,6 +577,7 @@ impl App {
             inventory_held: quickbar::Held::default(),
             craft_queue: craft_queue::Queue::default(),
             hand_item: quickbar::HandItem::default(),
+            area_border: area_border::AreaBorder::default(),
             tooltip: tooltip::Tooltip::default(),
             tip_logged: None,
             script_shot: Vec::new(),
@@ -2356,6 +2360,8 @@ impl App {
         let mut dead = None;
         if let Some(game) = self.game.as_mut() {
             ticks = game.animation_ticks(now);
+            // The area tool's drag corner follows the cursor's place in the world, over the interface too.
+            game.area.corner = self.camera.screen_to_world(self.cursor, viewport).into();
             if let Some(p) = game.update(renderer) {
                 self.camera.jump_to(p);
             }
@@ -2648,11 +2654,29 @@ impl App {
                     || !self.request_quads.is_empty()
                     || !self.request_list.is_empty()
                     || !self.dialog_quads.is_empty();
-                // The item in the hand hangs at the mouse while the mouse is over the interface.
+                // A drag's border over the world and under the windows, in its tool's colour.
+                let border = match (game.area.drag_view(), game.area_borders()) {
+                    (Some(view), Some(borders)) => {
+                        let [x1, y1, x2, y2] = view.rect;
+                        let a = self.camera.world_to_screen(DVec2::new(x1, y1), viewport);
+                        let b = self.camera.world_to_screen(DVec2::new(x2, y2), viewport);
+                        Some(([a.x, a.y, b.x, b.y], area::border_colour(&borders, view.tool, view.cancel)))
+                    }
+                    _ => None,
+                };
+                changed |= self.area_border.update(ui, renderer, border, window.scale_factor());
+                // The item in the hand hangs at the mouse while the mouse is over the interface. An area tool held
+                // shows its item by the cursor, over the world too.
                 let held_item = game.hand.item.as_ref().zip(over_ui.then_some([self.cursor.x, self.cursor.y]));
                 let shown =
                     held_item.map(|(item, at)| (item, inventory::hand_count(&game.hand, &game.world.main_slots), at));
-                changed |= self.hand_item.update(ui, renderer, game.gui_db(), shown, window.scale_factor());
+                let tool_item = match game.area.held {
+                    Some(area::Held::Tool(tool)) => Some(ItemId::new(area::item_name(tool), "normal")),
+                    _ => None,
+                };
+                let tool_shown = tool_item.as_ref().map(|item| (item, 0, [self.cursor.x, self.cursor.y]));
+                changed |=
+                    self.hand_item.update(ui, renderer, game.gui_db(), shown.or(tool_shown), window.scale_factor());
                 let tip_view = tooltip::View {
                     window: renderer.size(),
                     scale: window.scale_factor(),
@@ -2664,6 +2688,7 @@ impl App {
                 changed |= self.tooltip.update(ui, renderer, game.gui_db().zip(game.words()), &tip_view);
                 if changed {
                     let quads = [
+                        self.area_border.quads(),
                         self.inventory.quads(),
                         self.chest.quads(),
                         self.equipment_window.quads(),

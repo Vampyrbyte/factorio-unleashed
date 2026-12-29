@@ -195,6 +195,10 @@ pub struct GraphicsDb {
     pub cursor_pair: Option<cursor::CursorBox>,
     /// The orange-red cursor box, round the ghosts a held build would remove.
     pub cursor_not_allowed: Option<cursor::CursorBox>,
+    /// The cursor box round what an area copy takes (`utility-sprites` `copy`), see [`cursor::AreaBorders`].
+    pub cursor_copy: Option<cursor::CursorBox>,
+    /// The area tools' border colours (see [`cursor::AreaBorders`]).
+    pub area_borders: cursor::AreaBorders,
     /// An inserter's indication arrow (`utility-sprites`), see [`cursor::utility_layer`].
     pub indication_arrow: Option<Layer>,
     /// An inserter's indication line (`utility-sprites`).
@@ -279,6 +283,8 @@ impl GraphicsDb {
         db.cursor_related = cursor::CursorBox::from_dump_kind(dump, "multiplayer_selection");
         db.cursor_pair = cursor::CursorBox::from_dump_kind(dump, "pair");
         db.cursor_not_allowed = cursor::CursorBox::from_dump_kind(dump, "not_allowed");
+        db.cursor_copy = cursor::CursorBox::from_dump_kind(dump, "copy");
+        db.area_borders = cursor::AreaBorders::from_dump(dump);
         db.indication_arrow = cursor::utility_layer(dump, "indication_arrow");
         db.indication_line = cursor::utility_layer(dump, "indication_line");
         db.entity_info_dark_background = cursor::utility_layer(dump, "entity_info_dark_background");

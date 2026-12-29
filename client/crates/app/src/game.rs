@@ -21,7 +21,7 @@ use unleashed_world::walk::{WalkPredictor, Walker};
 use unleashed_world::{CHUNK_SIZE, Chunk, Entity, EntityProto, PlayerState, World};
 
 use crate::alt_icons;
-use crate::area::AreaHand;
+use crate::area::{self, AreaHand, Thing, Tool};
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
@@ -238,7 +238,8 @@ pub struct Game {
     fast_spent: bool,
     /// The entity whose settings were copied (see `copy_settings`), for a paste to take them from.
     copied: Option<Target>,
-    /// The cars as the last `scene` drew them, for picking them where they are seen (see `pick::pick_with_cars`).
+    /// The cars and rolling stock as the last `scene` drew them, for picking the cars where they are seen (see
+    /// `pick::pick_with_cars`) and for the boxes of a drag (see `drag_boxes`).
     drawn_cars: Vec<DrawnCar>,
     /// The underground belt entrance last built from the hand: (entity name, tile, dir 0..3). A held
     /// underground pairs only with it (the game ignores entrances already on the map). Cleared when an
@@ -792,6 +793,11 @@ impl Game {
     /// The interface's styles, once the graphics data is read (None until then, and without an install).
     pub fn gui_db(&self) -> Option<&unleashed_assets::gui::GuiDb> {
         self.graphics.as_ref()?.db.as_ref().map(|db| &db.gui)
+    }
+
+    /// The area tools' border colours, once the graphics data is read (None until then, and without an install).
+    pub fn area_borders(&self) -> Option<unleashed_assets::cursor::AreaBorders> {
+        self.graphics.as_ref()?.db.as_ref().map(|db| db.area_borders)
     }
 
     /// The words in the player's language, once the graphics data is read (None until then, and without an install).
@@ -1639,6 +1645,54 @@ impl Game {
         (&self.sprites, &self.boxes)
     }
 
+    /// The boxes of the drag in progress: the things its tool takes in the drag's area, each round its selection box,
+    /// with the picture the tool draws (the copy's green box, the not-allowed one for deconstruction). The things are
+    /// the entities and ghosts of the chunks in view, and the cars and rolling stock drawn last frame. None without a
+    /// drag.
+    fn drag_boxes(&self, centre: DVec2, half_extent: DVec2) -> Option<(BoxKind, Vec<[f64; 4]>)> {
+        let drag = self.area.drag_view()?;
+        let building = building_of(self.graphics.as_ref())?;
+        let (x0, y0) = (centre.x - half_extent.x, centre.y - half_extent.y);
+        let (x1, y1) = (centre.x + half_extent.x, centre.y + half_extent.y);
+        let size = CHUNK_SIZE as f64;
+        let mut things = Vec::new();
+        for cx in (x0 / size).floor() as i32..=(x1 / size).floor() as i32 {
+            for cy in (y0 / size).floor() as i32..=(y1 / size).floor() as i32 {
+                let Some(chunk) = self.world.chunks.get(&(cx, cy)) else { continue };
+                for e in &chunk.entities {
+                    let Some(proto) = self.world.entity_protos.get(&e.proto) else { continue };
+                    let Some(sel) = pick::static_sel(&self.world, e) else { continue };
+                    let build = building.entities.get(&proto.name);
+                    things.push(Thing {
+                        sel,
+                        kind: &proto.kind,
+                        player_made: build.is_some_and(|b| b.player_made),
+                        ghost: e.ghost.is_some(),
+                        minable: build.is_some_and(|b| b.minable),
+                    });
+                }
+            }
+        }
+        for car in &self.drawn_cars {
+            let Some(mover) = self.world.movers.get(&car.unit) else { continue };
+            let Some(proto) = self.world.entity_protos.get(&mover.proto) else { continue };
+            let sel = pick::car_box(proto.selection.map(f64::from), car.pos, car.orientation);
+            let build = building.entities.get(&proto.name);
+            things.push(Thing {
+                sel,
+                kind: &proto.kind,
+                player_made: build.is_some_and(|b| b.player_made),
+                ghost: false,
+                minable: build.is_some_and(|b| b.minable),
+            });
+        }
+        let picture = match drag.tool {
+            Tool::Copy | Tool::Cut => BoxKind::Copy,
+            Tool::Deconstruct => BoxKind::NotAllowed,
+        };
+        Some((picture, area::boxes(drag.tool, drag.rect, &things)))
+    }
+
     /// What to draw for the chunks within `half_extent` (tiles) of `centre`: sprites in drawing
     /// order, boxes for entities without a picture, and how the frame is lit. `ticks`: the
     /// animation time (`animation_ticks`; offscreen, the world's tick).
@@ -1718,7 +1772,7 @@ impl Game {
         // The cars as they are drawn, for picking them (see `pick`).
         self.drawn_cars = mover_poses
             .iter()
-            .filter(|(proto, ..)| self.world.entity_protos.get(proto).is_some_and(|p| p.kind == "car"))
+            .filter(|(proto, ..)| self.world.entity_protos.get(proto).is_some_and(|p| is_mover_type(&p.kind)))
             .map(|(_, unit, pose, _)| DrawnCar {
                 unit: *unit,
                 pos: pose.pos,
@@ -2756,6 +2810,8 @@ impl Game {
             (Some(p), Some(db)) => highlight::held_inserter_targets(&self.world, db, &p.entity, p.pos, p.dir),
             _ => Vec::new(),
         };
+        // The drag's boxes, worked out before the graphics are borrowed.
+        let drag_boxes = self.drag_boxes(centre, half_extent);
         // A thrown capsule in the hand shows its reach as a circle round the character (see `range_circle`).
         let capsule_reach = range_circle(self.playing, self.held_capsule(), player_pose.map(|p| p.pos));
         if let Some(g) = self.graphics.as_mut() {
@@ -2914,6 +2970,13 @@ impl Game {
                 // Round each ghost the build would remove, the game's not-allowed box.
                 for (i, b) in ghost_boxes.iter().enumerate() {
                     g.place_cursor_box_kind(BoxKind::NotAllowed, *b, 40 + 4 * i as u16, &mut self.sorted);
+                }
+            }
+            // A drag's boxes: the things its tool takes, each round its selection box (none while a tool is held
+            // without a drag, and the hover is off then).
+            if let Some((picture, boxes)) = &drag_boxes {
+                for (i, b) in boxes.iter().enumerate() {
+                    g.place_cursor_box_kind(*picture, *b, 4 * i as u16, &mut self.sorted);
                 }
             }
             if let Some(h) = hovered {
