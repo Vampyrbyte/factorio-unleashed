@@ -443,6 +443,26 @@ pub enum Command {
         on: bool,
         g: u32,
     },
+    /// Copy the buildings, ghosts and rails in `area` (`x1`, `y1`, `x2`, `y2`, in tiles, sent as 1/256 tile) into the
+    /// bridge's clipboard, which answers with `clip`. `cut`: the copy also marks what it copied for deconstruction
+    /// (`cut`).
+    Copy {
+        area: [f64; 4],
+        cut: bool,
+    },
+    /// Paste the copy at `at` (tiles, sent as 1/256 tile) facing `dir` (16-way), flipped when `mirror`. `mode` is the
+    /// build mode (`bm`): 0 normal, 1 forced (marks trees and rocks in the way), 2 super-forced (marks buildings too).
+    Paste {
+        at: [f64; 2],
+        dir: u8,
+        mirror: bool,
+        mode: u8,
+    },
+    /// Mark the entities in `area` for deconstruction, or unmark them (`cancel`). `area` as for `Copy`.
+    Decon {
+        area: [f64; 4],
+        cancel: bool,
+    },
 }
 
 /// How much an equipment command moves. A put takes one piece, the slot's stack, half of it, all of its item in the
@@ -804,7 +824,10 @@ impl Session {
             | Command::Flush { .. }
             | Command::EquipPut { .. }
             | Command::EquipTake { .. }
-            | Command::EquipToggle { .. }) => command_json(&c),
+            | Command::EquipToggle { .. }
+            | Command::Copy { .. }
+            | Command::Paste { .. }
+            | Command::Decon { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -931,6 +954,19 @@ fn with_quality(m: &mut Value, quality: Option<&str>) {
 /// command names, which may hold another stack by the time it arrives.
 fn name_quality(m: &mut Value, quality: Option<&str>) {
     m["q"] = json!(quality.unwrap_or("normal"));
+}
+
+/// An area's corners in 1/256 tile. Where rounding leaves no width or height, the far corner moves by 1/256, so the
+/// bridge always gets an area with some size.
+fn fixed_area(area: [f64; 4]) -> [i64; 4] {
+    let mut r = area.map(|v| (v * FIXED_ONE).round() as i64);
+    if r[2] <= r[0] {
+        r[2] = r[0] + 1;
+    }
+    if r[3] <= r[1] {
+        r[3] = r[1] + 1;
+    }
+    r
 }
 
 fn command_json(c: &Command) -> Vec<Value> {
@@ -1071,6 +1107,21 @@ fn command_json(c: &Command) -> Vec<Value> {
             m
         }
         Command::MineFloor { x, y, n } => json!({"t": "tile_mine", "x": x, "y": y, "n": n}),
+        Command::Copy { area, cut } => {
+            let [x1, y1, x2, y2] = fixed_area(*area);
+            json!({"t": "copy", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "cut": u8::from(*cut), "bp": 0})
+        }
+        Command::Paste { at, dir, mirror, mode } => {
+            let mut m = json!({"t": "paste", "x": fixed(at[0]), "y": fixed(at[1]), "d": dir, "bm": mode});
+            if *mirror {
+                m["m"] = json!(1);
+            }
+            m
+        }
+        Command::Decon { area, cancel } => {
+            let [x1, y1, x2, y2] = fixed_area(*area);
+            json!({"t": "decon", "i": 0, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "cancel": u8::from(*cancel)})
+        }
         Command::Shoot { mode, x, y } => {
             let m = match mode {
                 Some(ShootMode::Enemies) => 0,
@@ -1371,6 +1422,38 @@ mod tests {
     fn undo_and_redo_say_which_action() {
         assert_eq!(command_json(&Command::Undo { id: 12 }), [json!({"t": "undo", "h": 12})]);
         assert_eq!(command_json(&Command::Redo { id: 12 }), [json!({"t": "redo", "h": 12})]);
+    }
+
+    #[test]
+    fn copy_paste_and_decon_say_their_areas_and_modes() {
+        let copy = Command::Copy { area: [1.0, 2.0, 3.5, 4.0], cut: true };
+        assert_eq!(
+            command_json(&copy),
+            [json!({"t": "copy", "x1": 256, "y1": 512, "x2": 896, "y2": 1024, "cut": 1, "bp": 0})]
+        );
+        let paste = Command::Paste { at: [-0.5, 2.0], dir: 4, mirror: false, mode: 1 };
+        assert_eq!(command_json(&paste), [json!({"t": "paste", "x": -128, "y": 512, "d": 4, "bm": 1})]);
+        let flipped = Command::Paste { at: [0.0, 0.0], dir: 12, mirror: true, mode: 0 };
+        assert_eq!(command_json(&flipped)[0]["m"], 1);
+        let decon = Command::Decon { area: [0.0, 0.0, 1.0, 1.0], cancel: false };
+        assert_eq!(
+            command_json(&decon),
+            [json!({"t": "decon", "i": 0, "x1": 0, "y1": 0, "x2": 256, "y2": 256, "cancel": 0})]
+        );
+    }
+
+    #[test]
+    fn an_area_without_width_or_height_gets_a_sixteenth_more() {
+        // A click without a move: both corners are the same spot.
+        let click = Command::Decon { area: [1.0, 1.0, 1.0, 1.0], cancel: true };
+        assert_eq!(
+            command_json(&click),
+            [json!({"t": "decon", "i": 0, "x1": 256, "y1": 256, "x2": 257, "y2": 257, "cancel": 1})]
+        );
+        // Rounding to 1/256 closes the width of a very thin area.
+        let thin = Command::Copy { area: [0.0, 0.0, 0.001, 2.0], cut: false };
+        assert_eq!(command_json(&thin)[0]["x2"], 1);
+        assert_eq!(command_json(&thin)[0]["y2"], 512);
     }
 
     #[test]

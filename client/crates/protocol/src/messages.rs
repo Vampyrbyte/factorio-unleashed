@@ -1112,8 +1112,41 @@ pub enum ServerMsg {
         g: u32,
         rows: Vec<(u64, Option<String>)>,
     },
+    /// `clip`: what the copy tool copied (the answer to `copy`); empty when nothing was copied.
+    Clip(Clip),
     /// A message type the client doesn't handle yet.
     Other(String),
+}
+
+/// What the copy tool holds (`clip`): the copied entities and tiles, at places relative to the copy's middle, and
+/// the footprint in whole tiles (`[0, 0]` when there is none).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Clip {
+    pub entities: Vec<ClipEntity>,
+    pub tiles: Vec<ClipTile>,
+    pub size: [u32; 2],
+}
+
+/// One copied entity: its prototype id, its place in 1/256 tile from the copy's middle, its direction (16-way), and
+/// what a copy keeps of it: a quality, an underground belt's exit end, a mirror, and no direction (a chest).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClipEntity {
+    pub proto: u32,
+    pub x: i64,
+    pub y: i64,
+    pub dir: u8,
+    pub quality: Option<String>,
+    pub exit: bool,
+    pub mirror: bool,
+    pub no_dir: bool,
+}
+
+/// One copied floor tile: its name and its place in 1/256 tile from the copy's middle.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClipTile {
+    pub name: String,
+    pub x: i64,
+    pub y: i64,
 }
 
 /// One round a character fired (`shot`): the character's unit, the gun and ammo names ("" when unknown)
@@ -1317,6 +1350,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "shot" => ServerMsg::Shot(shot(&v)?),
             "pj" => ServerMsg::Flying(flying(&v)),
             "msg" => ServerMsg::Notice(v.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
+            "clip" => ServerMsg::Clip(clip(&v)),
             _ => ServerMsg::Other(t.clone()),
         })
     };
@@ -1329,6 +1363,45 @@ fn shot(v: &Value) -> Result<Shot> {
     let int = |k: &str| v.get(k).and_then(Value::as_i64).with_context(|| format!("shot: no `{k}`"));
     let name = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     Ok(Shot { unit: int("u")? as u64, gun: name("g"), ammo: name("a"), x: int("x")? as i32, y: int("y")? as i32 })
+}
+
+/// A `clip`: `l` the copied entities, `s` the footprint `[w, h]` and `tl` the copied tiles. Missing fields are empty,
+/// false or 0, and an entry that can't be read is left out.
+fn clip(v: &Value) -> Clip {
+    let size = ints::<2>(array(v, "s")).map_or([0, 0], |[w, h]| [w.max(0) as u32, h.max(0) as u32]);
+    Clip {
+        entities: array(v, "l").iter().filter_map(clip_entity).collect(),
+        tiles: array(v, "tl").iter().filter_map(clip_tile).collect(),
+        size,
+    }
+}
+
+/// A copied entity `[proto, x, y, dir]`, with an optional fifth object: `q` the quality, `u` "o" for an underground
+/// belt's exit, `mr` 1 when mirrored and `nd` 1 when it has no direction.
+fn clip_entity(row: &Value) -> Option<ClipEntity> {
+    let a = row.as_array()?;
+    let [proto, x, y, dir] = ints::<4>(a)?;
+    let o = a.get(4).and_then(Value::as_object);
+    let field = |k: &str| o.and_then(|o| o.get(k));
+    let flag = |k: &str| field(k).and_then(Value::as_u64).is_some_and(|n| n != 0);
+    Some(ClipEntity {
+        proto: u32::try_from(proto).ok()?,
+        x,
+        y,
+        dir: u8::try_from(dir).ok()?,
+        quality: field("q").and_then(Value::as_str).map(str::to_owned),
+        exit: field("u").and_then(Value::as_str) == Some("o"),
+        mirror: flag("mr"),
+        no_dir: flag("nd"),
+    })
+}
+
+/// A copied tile `[name, x, y]`.
+fn clip_tile(row: &Value) -> Option<ClipTile> {
+    let a = row.as_array()?;
+    let name = a.first()?.as_str()?.to_string();
+    let [x, y] = ints::<2>(a.get(1..)?)?;
+    Some(ClipTile { name, x, y })
 }
 
 /// A `pj`: `p` as `[id, name, x, y, ...]`, `x` as `[name, x, y, ...]` and `e` as `[id, x, y, ...]`, flat lists.
@@ -3441,5 +3514,36 @@ mod tests {
         let ServerMsg::AltFluids { g, rows } = parse_line(line).unwrap().msg else { panic!("not af") };
         assert_eq!(g, 1);
         assert_eq!(rows, vec![(20, Some("water".to_string())), (21, None)]);
+    }
+
+    #[test]
+    fn clip_reads_entries_with_and_without_the_new_fields() {
+        // The last two entries of `l` and the second of `tl` can't be read, so they are left out.
+        let line = r#"{"t":"clip","l":[[7,256,-512,4],[9,0,0,12,{"q":"rare","u":"o","mr":1,"nd":1}],[3,1,2],["bad"]],"s":[3,2],"tl":[["stone-path",-128,64],[5]]}"#;
+        let ServerMsg::Clip(clip) = parse_line(line).unwrap().msg else { panic!("not clip") };
+        assert_eq!(clip.size, [3, 2]);
+        assert_eq!(
+            clip.entities,
+            vec![
+                ClipEntity { proto: 7, x: 256, y: -512, dir: 4, ..ClipEntity::default() },
+                ClipEntity {
+                    proto: 9,
+                    dir: 12,
+                    quality: Some("rare".into()),
+                    exit: true,
+                    mirror: true,
+                    no_dir: true,
+                    ..ClipEntity::default()
+                },
+            ]
+        );
+        assert_eq!(clip.tiles, vec![ClipTile { name: "stone-path".into(), x: -128, y: 64 }]);
+    }
+
+    #[test]
+    fn an_empty_clip_has_no_size_and_no_entries() {
+        let ServerMsg::Clip(clip) = parse_line(r#"{"t":"clip","l":[]}"#).unwrap().msg else { panic!("not clip") };
+        assert_eq!(clip, Clip::default());
+        assert_eq!(clip.size, [0, 0]);
     }
 }

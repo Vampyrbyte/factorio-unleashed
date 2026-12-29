@@ -64,6 +64,10 @@ pub struct BuildProto {
     pub max_distance: u32,
     /// The scale `s` of its quality mark, whose side is `0.5 * s` tiles (see [`quality_mark_scale`]).
     pub quality_mark: f64,
+    /// Made by the player (the flag `player-creation`): the copy tool takes it, and the others don't.
+    pub player_made: bool,
+    /// It has a `minable` result: the deconstruction tool can mark it.
+    pub minable: bool,
 }
 
 /// The game's preview and ghost tints, RGBA 0-1, straight alpha.
@@ -319,6 +323,8 @@ fn build_proto(dump: &Value, kind: &str, proto: &Value) -> Option<BuildProto> {
             .map(String::from),
         max_distance: num(proto, "max_distance").map_or(0, |d| d.max(0.0) as u32),
         quality_mark: quality_mark_scale(proto, size),
+        player_made: has("player-creation"),
+        minable: proto.get("minable").is_some_and(|m| !m.is_null()),
     })
 }
 
@@ -537,6 +543,28 @@ mod tests {
         assert_eq!(quality_mark_scale(&bare, [2, 1]), 0.5, "the shorter side counts");
         let scaled = json!({"quality_indicator_scale": 0.75});
         assert_eq!(quality_mark_scale(&scaled, [1, 1]), 0.75, "the prototype's scale is used as it is");
+    }
+
+    #[test]
+    fn player_made_and_minable_come_from_the_flag_and_the_result() {
+        let mut dump = fixture();
+        dump["assembling-machine"]["tree"] = json!({
+            "collision_box": [[-0.4, -0.4], [0.4, 0.4]],
+            "flags": ["placeable-neutral"],
+            "minable": {"mining_time": 0.5}
+        });
+        dump["assembling-machine"]["no-result"] = json!({
+            "collision_box": [[-0.4, -0.4], [0.4, 0.4]],
+            "flags": ["player-creation"],
+            "minable": null
+        });
+        let db = BuildDb::from_dump(&dump);
+        let a = entity(&db, "assembling-machine-1");
+        assert!(a.player_made && !a.minable, "the flag makes it player-made, and no minable means no mining");
+        let tree = entity(&db, "tree");
+        assert!(!tree.player_made && tree.minable);
+        let none = entity(&db, "no-result");
+        assert!(none.player_made && !none.minable, "a null minable is none");
     }
 
     #[test]

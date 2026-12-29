@@ -4,6 +4,9 @@
 //! bridge, drawn as tiles and entity boxes in their map colours (sprites come next).
 
 mod alt_icons;
+// AT1b wires the area tools in; until then only the module's tests use it.
+#[allow(dead_code)]
+mod area;
 mod belt_drag;
 mod belt_sim;
 mod belts;

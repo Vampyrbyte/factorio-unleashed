@@ -75,6 +75,14 @@ pub enum Control {
     FocusSearch,
     /// Alt mode: tap the key to switch it on or off (Alt by default, either Alt key).
     ShowInfo,
+    /// The copy tool: drag out an area to copy it (Ctrl + C by default).
+    Copy,
+    /// The cut tool: drag out an area to copy it and mark it for deconstruction (Ctrl + X by default).
+    Cut,
+    /// Paste the copy held in the hand (Ctrl + V by default).
+    Paste,
+    /// The deconstruction planner, for an area to mark (Alt + D by default).
+    Deconstruct,
     /// quick-bar-button-1 to 10: the number (1-10).
     QuickBar(u8),
 }
@@ -95,7 +103,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 48] = [
+    pub const ALL: [Control; 52] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -134,6 +142,10 @@ impl Control {
         Control::UseItem,
         Control::FocusSearch,
         Control::ShowInfo,
+        Control::Copy,
+        Control::Cut,
+        Control::Paste,
+        Control::Deconstruct,
         Control::QuickBar(1),
         Control::QuickBar(2),
         Control::QuickBar(3),
@@ -187,6 +199,10 @@ impl Control {
             Control::UseItem => "use-item",
             Control::FocusSearch => "focus-search",
             Control::ShowInfo => "show-info",
+            Control::Copy => "copy",
+            Control::Cut => "cut",
+            Control::Paste => "paste",
+            Control::Deconstruct => "give-deconstruction-planner",
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
@@ -406,7 +422,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 48] = [
+const DEFAULTS: [(&str, &str, &str); 52] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -445,6 +461,10 @@ const DEFAULTS: [(&str, &str, &str); 48] = [
     ("use-item", "mouse-button-2", ""),
     ("focus-search", "CONTROL + F", ""),
     ("show-info", "ALT", ""),
+    ("copy", "CONTROL + C", ""),
+    ("cut", "CONTROL + X", ""),
+    ("paste", "CONTROL + V", ""),
+    ("give-deconstruction-planner", "ALT + D", ""),
     ("quick-bar-button-1", "1", ""),
     ("quick-bar-button-2", "2", ""),
     ("quick-bar-button-3", "3", ""),
@@ -754,6 +774,18 @@ mod tests {
         assert_eq!(kb.bindings(Control::QuickBar(2)), &[Binding { mods: Mods::default(), input: key(KeyCode::F2) }]);
         assert!(kb.bindings(Control::Pipette).is_empty());
         assert_eq!(kb.bindings(Control::ClearCursor), &[Binding { mods: Mods::default(), input: key(KeyCode::KeyQ) }]);
+    }
+
+    #[test]
+    fn the_area_tools_have_their_keys_by_default() {
+        let kb = Keybinds::parse("");
+        let ctrl = Mods { control: true, ..Mods::default() };
+        let alt = Mods { alt: true, ..Mods::default() };
+        assert_eq!(kb.bindings(Control::Copy), &[Binding { mods: ctrl, input: key(KeyCode::KeyC) }]);
+        assert_eq!(kb.bindings(Control::Cut), &[Binding { mods: ctrl, input: key(KeyCode::KeyX) }]);
+        assert_eq!(kb.bindings(Control::Paste), &[Binding { mods: ctrl, input: key(KeyCode::KeyV) }]);
+        assert_eq!(kb.bindings(Control::Deconstruct), &[Binding { mods: alt, input: key(KeyCode::KeyD) }]);
+        assert_eq!(Control::from_name("give-deconstruction-planner"), Some(Control::Deconstruct));
     }
 
     #[test]

@@ -463,6 +463,8 @@ mod tests {
             related_underground: None,
             max_distance: 0,
             quality_mark: 1.0,
+            player_made: false,
+            minable: false,
         }
     }
 

@@ -805,6 +805,7 @@ impl World {
             | ServerMsg::History { .. }
             | ServerMsg::Shot(_)
             | ServerMsg::Flying(_)
+            | ServerMsg::Clip(_)
             | ServerMsg::Other(_) => {}
         }
     }

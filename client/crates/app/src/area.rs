@@ -1,0 +1,593 @@
+//! Dragging out an area with the copy, cut and deconstruction tools, and the copy held in the hand. Pure: no drawing
+//! and no network. The bridge copies and marks; this decides what a press, a drag or a move asks for, and where a
+//! held copy would go.
+
+use unleashed_protocol::{Clip, ClipEntity, Command};
+
+use crate::control::BuildMode;
+
+/// The area tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    /// Copies an area, and then holds the copy.
+    Copy,
+    /// Copies an area and marks what it copied for deconstruction.
+    Cut,
+    /// Marks an area for deconstruction (Shift with it unmarks).
+    Deconstruct,
+}
+
+/// What the hand holds for the area tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// One of the tools.
+    Tool(Tool),
+    /// The copy, to paste.
+    Clip,
+}
+
+/// A drag in progress: where it began, and whether it unmarks (Shift with the deconstruction tool).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AreaDrag {
+    pub from: [f64; 2],
+    pub cancel: bool,
+}
+
+/// A paste held down: its build mode, and the spot it last pasted at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pasting {
+    pub mode: u8,
+    pub last: [f64; 2],
+}
+
+/// The area tools' state in the hand.
+#[derive(Debug, Clone, Default)]
+pub struct AreaHand {
+    pub held: Option<Held>,
+    pub drag: Option<AreaDrag>,
+    /// The last copy the bridge answered with. It stays when the hand lets go of it.
+    pub clip: Option<Clip>,
+    /// The copy's quarter turns in 16-way steps (0 to 15), and whether it is flipped.
+    pub dir: u8,
+    pub mirror: bool,
+    pub pasting: Option<Pasting>,
+}
+
+/// The corners of the rectangle between two points, the smaller first: `[x1, y1, x2, y2]`.
+pub fn area(from: [f64; 2], to: [f64; 2]) -> [f64; 4] {
+    [from[0].min(to[0]), from[1].min(to[1]), from[0].max(to[0]), from[1].max(to[1])]
+}
+
+/// Whether a selection box `sel` overlaps `area`. A box that only touches the area's edge doesn't count. An area
+/// with no size (a click) is inside the boxes that hold its point strictly.
+pub fn inside(sel: [f64; 4], area: [f64; 4]) -> bool {
+    sel[0] < area[2] && sel[2] > area[0] && sel[1] < area[3] && sel[3] > area[1]
+}
+
+/// Prototype types the copy and cut tools leave alone: cars and rolling stock.
+const COPY_LEAVES: [&str; 6] = ["car", "spider-vehicle", "locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon"];
+
+/// Prototype types the deconstruction tool leaves alone: cars, the character, resources and items on the ground.
+const DECON_LEAVES: [&str; 5] = ["car", "spider-vehicle", "character", "resource", "item-entity"];
+
+/// Whether `tool` takes a thing of prototype type `kind` in its area. Ghosts always. The copy and cut tools take
+/// what the player made, the deconstruction tool what can be mined, each but the types they leave alone.
+pub fn takes(tool: Tool, kind: &str, player_made: bool, ghost: bool, minable: bool) -> bool {
+    if ghost {
+        return true;
+    }
+    match tool {
+        Tool::Copy | Tool::Cut => player_made && !COPY_LEAVES.contains(&kind),
+        Tool::Deconstruct => minable && !DECON_LEAVES.contains(&kind),
+    }
+}
+
+/// Where a copy's middle goes for a cursor at `at`, on each axis: the middle of a tile for an odd number of tiles
+/// across, a tile corner for an even number. `size` is the footprint as it is turned.
+pub fn snap(at: [f64; 2], size: [u32; 2]) -> [f64; 2] {
+    [snap_axis(at[0], size[0]), snap_axis(at[1], size[1])]
+}
+
+/// One axis of [`snap`].
+fn snap_axis(v: f64, size: u32) -> f64 {
+    if size % 2 == 1 { v.floor() + 0.5 } else { (v + 0.5).floor() }
+}
+
+/// The copy's entities as a paste puts them: first flipped when `mirror` (x negated, the direction reflected, and
+/// the mirror toggled where `mirrors` says the prototype mirrors), then turned `dir / 4` quarter turns. An entity
+/// with no direction keeps 0; only its place turns.
+pub fn turned(clip: &Clip, dir: u8, mirror: bool, mirrors: impl Fn(u32) -> bool) -> Vec<ClipEntity> {
+    let dir = dir % 16;
+    clip.entities.iter().map(|e| turn_one(e, dir, mirror, mirrors(e.proto))).collect()
+}
+
+/// One entity of [`turned`]; `mirrors` is whether its prototype mirrors.
+fn turn_one(e: &ClipEntity, dir: u8, mirror: bool, mirrors: bool) -> ClipEntity {
+    let mut e = e.clone();
+    e.dir %= 16;
+    if mirror {
+        e.x = -e.x;
+        e.dir = (16 - e.dir) % 16;
+        if mirrors {
+            e.mirror = !e.mirror;
+        }
+    }
+    for _ in 0..dir / 4 {
+        (e.x, e.y) = (-e.y, e.x);
+    }
+    e.dir = (e.dir + dir) % 16;
+    if e.no_dir {
+        e.dir = 0;
+    }
+    e
+}
+
+/// The bridge's build mode for a paste: 0 normal, 1 forced (Shift), 2 super-forced (Ctrl + Shift).
+fn paste_mode(mode: BuildMode) -> u8 {
+    match mode {
+        BuildMode::Normal => 0,
+        BuildMode::Ghost => 1,
+        BuildMode::SuperForced => 2,
+    }
+}
+
+impl AreaHand {
+    /// Whether the copy is in the hand.
+    fn holds_clip(&self) -> bool {
+        self.held == Some(Held::Clip)
+    }
+
+    /// The copy's footprint as it is turned now: swapped for a quarter turn east or west.
+    fn footprint(&self) -> Option<[u32; 2]> {
+        let clip = self.clip.as_ref()?;
+        Some(if self.dir == 4 || self.dir == 12 { [clip.size[1], clip.size[0]] } else { clip.size })
+    }
+
+    /// The paste command at `at` in build mode `mode`, with the copy's turn and flip.
+    fn paste(&self, at: [f64; 2], mode: u8) -> Command {
+        Command::Paste { at, dir: self.dir, mirror: self.mirror, mode }
+    }
+
+    /// Takes an area tool into the hand, dropping any drag or paste.
+    pub fn take(&mut self, tool: Tool) {
+        self.held = Some(Held::Tool(tool));
+        self.drag = None;
+        self.pasting = None;
+    }
+
+    /// Takes the copy into the hand, when there is one. Its turn and flip stay as they were. Returns whether it did.
+    pub fn take_clip(&mut self) -> bool {
+        if self.clip.is_none() {
+            return false;
+        }
+        self.held = Some(Held::Clip);
+        self.drag = None;
+        self.pasting = None;
+        true
+    }
+
+    /// Keeps the bridge's answer to a copy as the copy, with its turn and flip reset. An answer with nothing in it
+    /// changes nothing. The copy is held only while a copy or cut tool is.
+    pub fn answer(&mut self, clip: Clip) {
+        if clip.entities.is_empty() && clip.tiles.is_empty() {
+            return;
+        }
+        self.clip = Some(clip);
+        self.dir = 0;
+        self.mirror = false;
+        if matches!(self.held, Some(Held::Tool(Tool::Copy | Tool::Cut))) {
+            self.held = Some(Held::Clip);
+        }
+    }
+
+    /// A press with a build key at `at`. With a tool in the hand it begins a drag: a plain press, or Shift with the
+    /// deconstruction tool (which unmarks). With the copy it pastes there, and keeps pasting while it is held.
+    pub fn press(&mut self, at: [f64; 2], mode: BuildMode) -> Option<Command> {
+        match self.held? {
+            Held::Tool(tool) => {
+                let cancel = match (mode, tool) {
+                    (BuildMode::Normal, _) => false,
+                    (BuildMode::Ghost, Tool::Deconstruct) => true,
+                    _ => return None,
+                };
+                self.drag = Some(AreaDrag { from: at, cancel });
+                None
+            }
+            Held::Clip => {
+                let spot = snap(at, self.footprint()?);
+                let mode = paste_mode(mode);
+                self.pasting = Some(Pasting { mode, last: spot });
+                Some(self.paste(spot, mode))
+            }
+        }
+    }
+
+    /// The cursor moved to `at`. While a paste is held, pastes again when the snapped spot has changed.
+    pub fn moved(&mut self, at: [f64; 2]) -> Option<Command> {
+        let pasting = self.pasting?;
+        if !self.holds_clip() {
+            return None;
+        }
+        let spot = snap(at, self.footprint()?);
+        if spot == pasting.last {
+            return None;
+        }
+        self.pasting = Some(Pasting { last: spot, ..pasting });
+        Some(self.paste(spot, pasting.mode))
+    }
+
+    /// The button let go at `at`: ends a held paste, and gives the drag's command, once.
+    pub fn release(&mut self, at: [f64; 2]) -> Option<Command> {
+        self.pasting = None;
+        let drag = self.drag.take()?;
+        let Some(Held::Tool(tool)) = self.held else { return None };
+        let rect = area(drag.from, at);
+        Some(match tool {
+            Tool::Copy => Command::Copy { area: rect, cut: false },
+            Tool::Cut => Command::Copy { area: rect, cut: true },
+            Tool::Deconstruct => Command::Decon { area: rect, cancel: drag.cancel },
+        })
+    }
+
+    /// Drops the drag, without a command (Escape).
+    pub fn cancel_drag(&mut self) {
+        self.drag = None;
+    }
+
+    /// Puts the hand's area item away: nothing held, no drag. The copy stays for a paste.
+    pub fn put_away(&mut self) {
+        self.held = None;
+        self.drag = None;
+        self.pasting = None;
+    }
+
+    /// Turns the held copy a quarter (`reverse`: the other way). Returns whether there was a copy to turn.
+    pub fn rotate(&mut self, reverse: bool) -> bool {
+        if !self.holds_clip() {
+            return false;
+        }
+        let quarter = if reverse { 12 } else { 4 };
+        self.dir = (self.dir + quarter) % 16;
+        true
+    }
+
+    /// Flips the held copy: left to right, or top to bottom (`vertical`). Returns whether there was a copy to flip.
+    pub fn flip(&mut self, vertical: bool) -> bool {
+        if !self.holds_clip() {
+            return false;
+        }
+        self.mirror = !self.mirror;
+        self.dir = if vertical { (24 - self.dir) % 16 } else { (16 - self.dir) % 16 };
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use unleashed_protocol::ClipTile;
+
+    use super::*;
+
+    /// A copy of the given entities, with no tiles, `size` tiles across.
+    fn clip(entities: Vec<ClipEntity>, size: [u32; 2]) -> Clip {
+        Clip { entities, tiles: Vec::new(), size }
+    }
+
+    /// An entity of prototype `proto` at `x`, `y` (1/256) facing `dir`.
+    fn ent(proto: u32, x: i64, y: i64, dir: u8) -> ClipEntity {
+        ClipEntity { proto, x, y, dir, ..ClipEntity::default() }
+    }
+
+    /// A copy of three entities: a machine facing east, a chest with no direction, and a turned belt.
+    fn three() -> Clip {
+        let chest = ClipEntity { no_dir: true, ..ent(2, 0, -128, 0) };
+        clip(vec![ent(1, 256, 0, 2), chest, ent(3, 384, 512, 10)], [3, 3])
+    }
+
+    /// Mirroring `places` by hand: x negated, the direction reflected, the mirror toggled for mirrored prototypes.
+    fn mirrored(places: &[ClipEntity], mirrors: impl Fn(u32) -> bool) -> Vec<ClipEntity> {
+        places
+            .iter()
+            .map(|e| {
+                let mut e = e.clone();
+                e.x = -e.x;
+                e.dir = (16 - e.dir) % 16;
+                if mirrors(e.proto) {
+                    e.mirror = !e.mirror;
+                }
+                e
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_area_has_its_corners_in_order() {
+        assert_eq!(area([3.0, -1.0], [1.0, 2.0]), [1.0, -1.0, 3.0, 2.0]);
+        assert_eq!(area([0.5, 0.5], [0.5, 0.5]), [0.5, 0.5, 0.5, 0.5], "a click has no size");
+    }
+
+    #[test]
+    fn a_box_inside_or_across_the_area_overlaps_and_one_touching_it_does_not() {
+        assert!(inside([0.0, 0.0, 2.0, 2.0], [1.0, 1.0, 3.0, 3.0]), "a corner in");
+        assert!(inside([0.0, 0.0, 4.0, 4.0], [1.0, 1.0, 2.0, 2.0]), "the area inside the box");
+        assert!(!inside([0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 2.0, 1.0]), "touching the edge is not overlapping");
+        assert!(!inside([0.0, 0.0, 4.0, 1.0], [1.0, 1.0, 2.0, 2.0]), "the same on the other axis");
+    }
+
+    #[test]
+    fn a_click_takes_the_box_holding_its_point_and_not_one_touching_it() {
+        let point = area([0.5, 0.5], [0.5, 0.5]);
+        assert!(inside([0.05, 0.05, 0.95, 0.95], point), "a point strictly inside");
+        assert!(!inside([0.5, 0.0, 1.0, 1.0], point), "a point on the box's edge");
+        assert!(!inside([0.0, 0.0, 0.5, 1.0], point), "a box ending at the point");
+    }
+
+    #[test]
+    fn boxes_at_negative_places_overlap_the_same_way() {
+        assert!(inside([-3.0, -3.0, -1.0, -1.0], [-2.0, -2.0, -1.5, -1.5]));
+        assert!(!inside([-3.0, -3.0, -2.0, -2.0], [-1.5, -1.5, -1.0, -1.0]));
+    }
+
+    #[test]
+    fn the_copy_takes_player_buildings_and_ghosts_but_not_cars_or_trees() {
+        assert!(takes(Tool::Copy, "assembling-machine", true, false, true));
+        assert!(!takes(Tool::Copy, "tree", false, false, true), "a tree isn't the player's");
+        assert!(!takes(Tool::Copy, "car", true, false, true), "a car is left alone");
+        assert!(!takes(Tool::Copy, "cargo-wagon", true, false, true));
+        assert!(takes(Tool::Cut, "chest", true, false, true));
+        assert!(takes(Tool::Copy, "tree", false, true, false), "a ghost is always taken");
+        assert!(takes(Tool::Copy, "car", false, true, false), "even a ghost of a car");
+    }
+
+    #[test]
+    fn deconstruction_takes_what_can_be_mined_but_not_cars_or_the_character() {
+        assert!(takes(Tool::Deconstruct, "tree", false, false, true));
+        assert!(takes(Tool::Deconstruct, "cargo-wagon", false, false, true), "a wagon can be marked");
+        assert!(!takes(Tool::Deconstruct, "car", true, false, true));
+        assert!(!takes(Tool::Deconstruct, "character", false, false, true));
+        assert!(!takes(Tool::Deconstruct, "resource", false, false, true));
+        assert!(!takes(Tool::Deconstruct, "wall", true, false, false), "nothing to mine");
+        assert!(takes(Tool::Deconstruct, "wall", true, true, false), "a ghost is always taken");
+    }
+
+    #[test]
+    fn odd_sizes_centre_on_a_tile_and_even_ones_on_a_corner() {
+        assert_eq!(snap([0.4, 0.6], [1, 1]), [0.5, 0.5]);
+        assert_eq!(snap([-0.4, -0.6], [1, 1]), [-0.5, -0.5], "negative places too");
+        assert_eq!(snap([10.2, 0.4], [3, 2]), [10.5, 0.0]);
+        assert_eq!(snap([0.4, 0.6], [2, 2]), [0.0, 1.0]);
+        assert_eq!(snap([-0.4, -0.6], [2, 2]), [0.0, -1.0]);
+    }
+
+    #[test]
+    fn a_copy_turned_four_times_is_itself() {
+        let start = three();
+        let mut turns = start.clone();
+        for _ in 0..4 {
+            turns = clip(turned(&turns, 4, false, |_| false), start.size);
+        }
+        assert_eq!(turns.entities, start.entities);
+    }
+
+    #[test]
+    fn a_copy_flipped_twice_is_itself() {
+        let start = three();
+        let mut flips = start.clone();
+        for _ in 0..2 {
+            flips = clip(turned(&flips, 0, true, |_| true), start.size);
+        }
+        assert_eq!(flips.entities, start.entities);
+    }
+
+    #[test]
+    fn a_quarter_turn_moves_the_place_and_the_direction() {
+        let c = clip(vec![ent(1, 256, 0, 2), ClipEntity { no_dir: true, ..ent(2, 256, 0, 0) }], [1, 1]);
+        let t = turned(&c, 4, false, |_| false);
+        assert_eq!((t[0].x, t[0].y, t[0].dir), (0, 256, 6));
+        assert_eq!((t[1].x, t[1].y, t[1].dir), (0, 256, 0), "no direction stays 0, its place turns");
+    }
+
+    #[test]
+    fn a_flip_reflects_the_direction_and_toggles_mirrored_prototypes_only() {
+        let c = clip(vec![ent(1, 256, 128, 2), ent(2, 256, 128, 2)], [1, 1]);
+        let t = turned(&c, 0, true, |proto| proto == 1);
+        assert_eq!((t[0].x, t[0].dir, t[0].mirror), (-256, 14, true));
+        assert_eq!((t[1].x, t[1].dir, t[1].mirror), (-256, 14, false));
+    }
+
+    #[test]
+    fn flipping_a_turned_copy_mirrors_its_turned_places() {
+        let c = clip(vec![ent(1, 256, 128, 2)], [1, 1]);
+        let mirrors = |proto: u32| proto == 1;
+        let turned_places = turned(&c, 4, false, mirrors);
+        let flipped = turned(&c, 12, true, mirrors);
+        assert_eq!(flipped, mirrored(&turned_places, mirrors));
+    }
+
+    #[test]
+    fn a_turn_swaps_the_footprint_east_and_west() {
+        let mut hand = AreaHand::default();
+        hand.answer(clip(vec![ent(1, 0, 0, 0)], [2, 1]));
+        assert!(hand.take_clip());
+        assert!(hand.rotate(false));
+        // Turned, the copy is 1 by 2: its middle is on a tile's middle across and a corner down.
+        assert_eq!(
+            hand.press([0.2, 0.2], BuildMode::Normal),
+            Some(Command::Paste { at: [0.5, 0.0], dir: 4, mirror: false, mode: 0 })
+        );
+    }
+
+    #[test]
+    fn a_drag_gives_one_command_and_a_second_release_none() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Copy);
+        assert_eq!(hand.press([0.0, 0.0], BuildMode::Normal), None, "a press only begins the drag");
+        assert_eq!(hand.release([2.0, 3.0]), Some(Command::Copy { area: [0.0, 0.0, 2.0, 3.0], cut: false }));
+        assert_eq!(hand.release([2.0, 3.0]), None);
+    }
+
+    #[test]
+    fn the_cut_and_deconstruction_drags_say_what_they_do() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Cut);
+        hand.press([1.0, 1.0], BuildMode::Normal);
+        assert_eq!(hand.release([0.0, 0.0]), Some(Command::Copy { area: [0.0, 0.0, 1.0, 1.0], cut: true }));
+        hand.take(Tool::Deconstruct);
+        hand.press([0.0, 0.0], BuildMode::Ghost);
+        assert_eq!(hand.release([1.0, 1.0]), Some(Command::Decon { area: [0.0, 0.0, 1.0, 1.0], cancel: true }));
+        hand.press([0.0, 0.0], BuildMode::SuperForced);
+        assert_eq!(hand.release([1.0, 1.0]), None, "Ctrl + Shift begins nothing");
+    }
+
+    #[test]
+    fn a_held_paste_gives_one_command_per_spot() {
+        let mut hand = AreaHand::default();
+        hand.answer(clip(vec![ent(1, 0, 0, 0)], [1, 1]));
+        assert!(hand.take_clip());
+        let paste = |at| Command::Paste { at, dir: 0, mirror: false, mode: 0 };
+        assert_eq!(hand.press([0.5, 0.5], BuildMode::Normal), Some(paste([0.5, 0.5])));
+        assert_eq!(hand.moved([0.9, 0.1]), None, "the same spot gives nothing");
+        assert_eq!(hand.moved([1.5, 0.5]), Some(paste([1.5, 0.5])));
+        assert_eq!(hand.moved([2.5, 0.5]), Some(paste([2.5, 0.5])));
+        hand.release([2.5, 0.5]);
+        assert_eq!(hand.moved([3.5, 0.5]), None, "after the release nothing is pasted");
+    }
+
+    #[test]
+    fn a_paste_with_shift_or_ctrl_and_shift_carries_its_mode() {
+        let mut hand = AreaHand::default();
+        hand.answer(clip(vec![ent(1, 0, 0, 0)], [1, 1]));
+        hand.take_clip();
+        let Some(Command::Paste { mode, .. }) = hand.press([0.5, 0.5], BuildMode::Ghost) else { panic!("no paste") };
+        assert_eq!(mode, 1);
+        assert_eq!(hand.moved([1.5, 0.5]), Some(Command::Paste { at: [1.5, 0.5], dir: 0, mirror: false, mode: 1 }));
+        let Some(Command::Paste { mode, .. }) = hand.press([0.5, 0.5], BuildMode::SuperForced) else { panic!() };
+        assert_eq!(mode, 2);
+    }
+
+    #[test]
+    fn a_tool_taken_in_mid_drag_drops_the_drag() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Copy);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        hand.take(Tool::Deconstruct);
+        assert_eq!(hand.drag, None);
+        assert_eq!(hand.release([1.0, 1.0]), None);
+    }
+
+    #[test]
+    fn a_cancelled_drag_gives_no_command() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Deconstruct);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        hand.cancel_drag();
+        assert_eq!(hand.release([1.0, 1.0]), None);
+    }
+
+    #[test]
+    fn an_empty_answer_keeps_the_tool() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Copy);
+        hand.answer(Clip::default());
+        assert_eq!(hand.held, Some(Held::Tool(Tool::Copy)));
+        assert_eq!(hand.clip, None);
+    }
+
+    #[test]
+    fn an_answer_with_only_tiles_is_a_copy() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Copy);
+        let tiles = Clip { tiles: vec![ClipTile { name: "stone-path".into(), x: 0, y: 0 }], ..Clip::default() };
+        hand.answer(tiles);
+        assert_eq!(hand.held, Some(Held::Clip));
+        assert!(hand.clip.is_some());
+    }
+
+    #[test]
+    fn a_late_answer_after_putting_away_is_kept_and_not_held() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Copy);
+        hand.put_away();
+        hand.answer(clip(vec![ent(1, 0, 0, 0)], [1, 1]));
+        assert_eq!(hand.held, None);
+        assert!(hand.clip.is_some());
+        hand.take(Tool::Deconstruct);
+        hand.answer(clip(vec![ent(1, 0, 0, 0)], [1, 1]));
+        assert_eq!(hand.held, Some(Held::Tool(Tool::Deconstruct)), "a deconstruction tool doesn't hold a copy");
+    }
+
+    #[test]
+    fn the_copy_comes_back_with_its_turn_and_flip_as_they_were() {
+        let mut hand = AreaHand::default();
+        hand.answer(three());
+        assert!(hand.take_clip());
+        hand.rotate(false);
+        hand.flip(false);
+        hand.put_away();
+        assert!(hand.take_clip());
+        assert_eq!((hand.dir, hand.mirror), (12, true), "Q and Ctrl + V keep the turn and flip");
+    }
+
+    #[test]
+    fn with_no_copy_nothing_is_taken_or_turned() {
+        let mut hand = AreaHand::default();
+        assert!(!hand.take_clip());
+        assert!(!hand.rotate(false));
+        assert!(!hand.flip(true));
+        assert_eq!(hand.held, None);
+    }
+
+    #[test]
+    fn a_new_answer_starts_with_no_turn_and_no_flip() {
+        let mut hand = AreaHand::default();
+        hand.answer(three());
+        hand.take_clip();
+        hand.rotate(true);
+        hand.flip(true);
+        hand.answer(three());
+        assert_eq!((hand.dir, hand.mirror), (0, false));
+    }
+
+    #[test]
+    fn rotating_steps_a_quarter_and_wraps() {
+        let mut hand = AreaHand::default();
+        hand.answer(three());
+        hand.take_clip();
+        hand.rotate(false);
+        assert_eq!(hand.dir, 4);
+        hand.rotate(true);
+        assert_eq!(hand.dir, 0, "reverse is three quarters the other way: 4 + 12 wraps to 0");
+        hand.rotate(true);
+        assert_eq!(hand.dir, 12);
+        hand.rotate(false);
+        assert_eq!(hand.dir, 0);
+    }
+
+    #[test]
+    fn flips_reflect_the_direction_one_way_or_the_other() {
+        let mut hand = AreaHand::default();
+        hand.answer(three());
+        hand.take_clip();
+        hand.rotate(false);
+        hand.flip(false);
+        assert_eq!((hand.dir, hand.mirror), (12, true), "east-west takes east to west");
+        hand.flip(true);
+        assert_eq!((hand.dir, hand.mirror), (12, false), "top to bottom keeps west, and un-mirrors");
+    }
+
+    #[test]
+    fn a_copy_turned_four_times_and_flipped_twice_is_itself() {
+        let mut hand = AreaHand::default();
+        let start = three();
+        hand.answer(start.clone());
+        hand.take_clip();
+        for _ in 0..4 {
+            hand.rotate(false);
+        }
+        hand.flip(false);
+        hand.flip(false);
+        assert_eq!((hand.dir, hand.mirror), (0, false), "the turns and flips cancel out");
+        let c = hand.clip.as_ref().unwrap();
+        assert_eq!(turned(c, hand.dir, hand.mirror, |_| false), start.entities);
+    }
+}
