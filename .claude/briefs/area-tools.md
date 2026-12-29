@@ -1,8 +1,8 @@
 # Dragging out an area: copy, cut, paste, deconstruct (phase 4, step 4a)
 
-Four parts, one after the other, one commit each, on `auto/area-tools` (from `auto/alt-mode`): AT0 in the bridge, then in the client AT1 (tools, keys, wire), AT2 (drawing), AT3 (cases).
+Parts, one commit each, on `auto/area-tools` (from `auto/alt-mode`): AT0 in the bridge; in the client, one after the other, AT1a (keys, wire, rules), AT1b (wiring), AT2a (border, boxes, icon), AT2b (the held copy), AT3 (cases). AT0 and AT1a may run side by side.
 
-Not here: blueprints and planners as items, their windows and filters, books, the library, the upgrade planner, the shortcut bar (steps 4b to 4d); Shift+drag with the copy tool (it opens the blueprint window); the item counts under the cursor during a drag; floors in the held copy's picture; wires and supply areas of the held copy; the red marks and "is in the way" texts of single tiles in a held copy; areas in the map view.
+Not here: blueprints and planners as items, their windows and filters, books, the library, the upgrade planner, the shortcut bar (steps 4b to 4d); Shift+drag with the copy tool (it opens the blueprint window); the item counts under the cursor during a drag; floors in the held copy's picture; wires and supply areas of the held copy; the red marks and "is in the way" texts of single tiles in a held copy; areas in the map view; the two-tile grid of a copy with rails (its picture may stand a tile beside where the game puts it), and rails mirrored in that picture.
 
 ## Measured
 
@@ -27,61 +27,70 @@ In the game without mods, hidden, at zoom 2.
 **The copy in the hand:**
 - It stays in the hand after a paste. Q empties the hand; Ctrl+V (`paste`) brings the last copy back.
 - **Where:** the middle of the copied footprints is at the cursor, on each axis by itself: with an odd number of tiles across at the middle of the cursor's tile, with an even number at the nearest tile corner.
-- R turns it a quarter round its middle, each building with it.
+- R turns it a quarter round its middle, each building with it. A building without a direction (chest, pole, lab: `supports_direction` false) stays facing north, its place turns.
 - **Left click** pastes when nothing is in the way; one building in the way and nothing at all is pasted. **Shift+click** pastes what fits and marks trees and rocks in the way for deconstruction. **Ctrl+Shift+click** marks buildings in the way as well.
 - **Held down,** the button pastes again at every new spot: a chest moved over five tiles made six ghosts.
 - **Colours,** each building by itself: green (`build_preview_tints.entity.buildable`) where it can go, red (`not_buildable`) where it can't, blue (`ignorable`) where the same building or its ghost already stands the same way. Never the too-far colour: a ghost can be placed anywhere.
 
 ## AT0: the bridge
 
-Everything is there but these. Clients that don't use the new fields get and do what they did.
+Everything is there but these. Clients that don't use the new fields get and do what they did. Checked in the game: a script's `create_blueprint` takes cars even with `include_trains` false; its mapping has ghosts as their `entity-ghost`; `order_deconstruction` on a ghost removes it; `LuaTile.order_deconstruction(force)` returns the `deconstructible-tile-proxy`; `set_blueprint_entities` keeps the wires and numbers the list anew; `is_blueprint_setup` is false once the list is empty; `deconstruct_area` leaves cars alone.
 
-1. **`paste`** takes `bm` (0 normal, 1 forced, 2 super-forced, as `blueprint` does; without it forced as now) and `m` (1: flipped, as `blueprint` does). Use `build_mode` and `mirrored` of `planners.lua`; make them reachable from `ui_actions.lua` without a copy and without a circular `require`.
-2. **`clip`** has two more fields: `s`, `[w, h]`, the whole footprint in tiles (left out when nothing was copied), and `tl`, `[[tile name, x, y], ...]`, the copied floor tiles, positions as in `l` (left out without any). When there are only tiles, the footprint is theirs, and the middle too. A tile's footprint is the one tile round its middle.
-3. Without `bp` the copy has no rolling stock and no cars (`include_trains` false, and any vehicle taken out of the setup).
-4. An entry of `l` gets a fifth element, its quality, when it isn't normal.
-5. `copy` with `cut: 1` marks **what was copied** and nothing else: the entities `create_blueprint` returns (a table by blueprint entity index), or with only floors the area's floor tiles. Remember the marks for undo as `decon` does (`history.marks`).
-6. `docs/PROTOCOL.md`, `tools/protocol.py`, and tests in a new `tests/world/25_area_tools.py`: each `bm` arrives as the right build mode; a flipped paste; `s` for one building, for two side by side and for one turned east; tiles only; a rare building's quality; a cut leaves the tree alone, and undoing it takes the marks off; a `paste` without `bm` is forced.
+1. **`paste`** takes `bm` (0 normal, 1 forced, 2 super-forced; without it forced as now) and `m` (1: flipped), as `blueprint` does. `planners.lua` already hands functions to `ui_actions` (`ui_actions.blueprint_stack = stack_at`): hand over `build_mode` and `mirrored` in the same way after their definitions. `M.paste` clears the mirrored stack after `history.place`; when `mirrored` gives nil it sends its reason as the message and stops. `build_mode` without `bm` gives forced already.
+2. **Vehicles.** Without `bp`: `create_blueprint` with `include_trains` false, its mapping kept; then every entity whose prototype type is in `history.VEHICLES` is dropped from the list, which is written back dense with `set_blueprint_entities`, and only then the test for an empty copy. Only when something was dropped is it written back. An area with a car and floor alone copies nothing: accepted. With `bp` nothing changes.
+3. **`clip`:** an entry of `l` gets a fifth element, an object, left out when empty: `q` the quality when not normal, `u` `"o"` for an underground belt's output end (the blueprint entity's `type` is `output`), `mr` 1 when it has `mirror`, `nd` 1 when the prototype's `supports_direction` is false. Two new fields: `s` `[w, h]`, the whole footprint in tiles, rounded to whole numbers, left out when nothing was copied; `tl` `[[tile name, x, y], ...]`, left out without any, relative to the same middle in 1/256. A blueprint tile's `position` is its north-west corner, so its middle is half a tile further. With tiles alone the footprint is theirs, one tile each.
+4. **`cut: 1`** marks what was copied and nothing else. `before` is the mapping's entities that are valid, not in `history.VEHICLES` and not marked already. Inside `tracker.deconstructing(surface, area, c.force, fn)` a ghost is destroyed (`destroy()`, without raising: `deconstructing` sends its `del`), anything else gets `order_deconstruction(c.force)`. Then `history.marks(c, before, false, false)`. With tiles alone each copied tile's `surface.get_tile(x, y).order_deconstruction(c.force)`; undo doesn't remember those (follow-up).
+5. **The fake world** (`tests/fake_factorio.lua`): `create_blueprint` returns the mapping `{[entity_number] = entity}`, ghosts and cars included, never trees; with no entity in the area it keeps the player's floor tiles (`position` the corner); `get_blueprint_tiles` gives them, `is_blueprint_setup` is true with tiles alone; `F.stack_blueprint.build_blueprint` records `F.last_build_mode`; `LuaTile.order_deconstruction`. The present tests for cutting in `04_ui_logistics_space.py` keep passing.
+6. `docs/PROTOCOL.md`, `tools/protocol.py` (it wants exactly four elements in `l` now), and tests in a new `tests/world/25_area_tools.py`: each `bm` arrives as the right build mode, none as forced; a flipped paste; `s` for one building, two side by side, and one turned east whose sides differ; tiles alone; a rare building, an underground's exit, a mirrored machine, a chest's `nd`; a car of the player is neither in `l` nor marked by a cut; a tree in a cut area is unmarked; undoing a cut takes its marks off and leaves one that was there before.
 
-## AT1: tools, keys and wire in the client
+## AT1a: keys, wire and rules in the client
 
-1. **Controls** `Copy` ("copy", Ctrl+C), `Cut` ("cut", Ctrl+X), `Paste` ("paste", Ctrl+V) and `Deconstruct` ("give-deconstruction-planner", Alt+D) in `keybinds.rs`, with the defaults of the other controls' table.
-2. **Commands** in the protocol crate: `Copy { area: [f64; 4], cut: bool }` (sent as `copy`), `Paste { at: [f64; 2], dir: u8, mirror: bool, mode: u8 }` (`paste`, always with `bm`), `Decon { area: [f64; 4], cancel: bool }` (`decon` with `i` 0). Tiles as elsewhere, sent in 1/256. The message `clip` is read into `Clip { entities: Vec<ClipEntity>, tiles: Vec<ClipTile>, size: [u32; 2] }`.
-3. **A new module `area.rs`,** pure and tested, no drawing:
-   - `enum Tool { Copy, Cut, Deconstruct }`, and `enum Held { Tool(Tool), Clip }`: what is in the hand instead of an item. `Game` has `area: Option<Held>`, `area_drag: Option<AreaDrag>` (its first corner in tiles and whether Shift was held at the press) and `clip: Option<Clip>` with its direction and mirroring.
-   - `fn area(from: [f64; 2], to: [f64; 2]) -> [f64; 4]`: the corners in order. An area with no width or height is a point and still picks what is under it. For the bridge a point is widened by 1/256 of a tile to the right and down.
-   - `fn inside(sel: [f64; 4], area: [f64; 4]) -> bool`: the boxes overlap, edges that only touch don't count.
-   - `fn takes(tool: Tool, kind: &str, player_made: bool, ghost: bool, minable: bool) -> bool`: copy and cut take ghosts and player-made entities but cars, spider vehicles and rolling stock; deconstruct takes ghosts and anything minable but characters, cars, spider vehicles, resources and items on the ground. `player_made` is the flag `player-creation` of the prototype, `minable` whether it has `minable`; both come from the dump (`BuildProto` gets them). Cliffs: left out.
-   - `fn snap(at: [f64; 2], size: [u32; 2]) -> [f64; 2]`: the rule above for each axis, `size` already turned.
-   - `fn turned(clip: &Clip, dir: u8, mirror: bool) -> Vec<ClipEntity>`: positions and directions of the copy as held: mirrored east-west first, then turned by `dir` (0, 4, 8, 12).
-4. **The hand.** Taking a tool or the copy empties the hand as the clear key does; taking an item puts the tool away. The clear and pipette keys put it away. Ctrl+V without a copy does nothing. After an answer `clip` with entities or tiles to a copy or cut, the copy is held, turned north; an empty one leaves the tool. While something of this is held: no hovered box, no mining, no opening, no building, no item preview; walking, shooting and the windows work as ever.
-5. **Pressing** Build with a tool begins a drag at the cursor; letting go sends the command, once. A window under the cursor takes the press as it does for building. The other corner follows the cursor, also while walking: the first corner is a place in the world. Escape, Q or losing the window's focus drops the drag without a command. BuildGhost (Shift) with the deconstruction tool drags to take marks off; with the copy tools it does nothing.
-6. **Pasting:** Build sends mode 0, BuildGhost 1, SuperForcedBuild 2, at `snap`. Held, it is sent again for each new snapped spot and for no spot twice in a row. R and Shift+R turn, H and V flip as they do for an item (V is H turned by half).
-7. **Tests:** every function above at its edges (odd and even sizes at 0.4 and 0.6 of a tile, negative coordinates, a selection box that only touches); a copy of three buildings turned four times is itself again, and flipped twice too; a drag sends one command; a held paste over three tiles sends three; an item taken in mid-drag drops the drag; an empty `clip` keeps the tool; every new command's JSON.
+1. **Controls** `Copy` ("copy", Ctrl+C), `Cut` ("cut", Ctrl+X), `Paste` ("paste", Ctrl+V) and `Deconstruct` ("give-deconstruction-planner", Alt+D) in `keybinds.rs`: `Control::ALL` and `DEFAULTS` grow by four, in the same order.
+2. **Commands** in the protocol crate, positions in tiles, sent in 1/256 as elsewhere: `Copy { area: [f64; 4], cut: bool }` → `copy` `x1 y1 x2 y2 cut bp:0`; `Paste { at: [f64; 2], dir: u8, mirror: bool, mode: u8 }` → `paste` `x y d bm`, `m: 1` only when mirrored; `Decon { area: [f64; 4], cancel: bool }` → `decon` `i:0 x1 y1 x2 y2 cancel`. Both corners are rounded to 1/256; where that leaves no width or height, 1/256 is added to `x2` or `y2`. They go where the other one-time commands are listed (not sent again after a new session).
+3. **`ServerMsg::Clip(Clip)`** in `messages.rs`: `Clip { entities: Vec<ClipEntity>, tiles: Vec<ClipTile>, size: [u32; 2] }`, `ClipEntity { proto: u32, x: i64, y: i64, dir: u8, quality: Option<String>, exit: bool, mirror: bool, no_dir: bool }`, `ClipTile { name: String, x: i64, y: i64 }`. Missing fields are empty, false or 0. An entry that can't be read is left out, the rest is kept.
+4. **`BuildProto`** gets `player_made` (the flag `player-creation`) and `minable` (it has `minable`); the literals in the tests get them too.
+5. **A new module `area.rs`,** pure, no drawing, no network:
+   - `enum Tool { Copy, Cut, Deconstruct }`; `enum Held { Tool(Tool), Clip }`.
+   - `fn area(from: [f64; 2], to: [f64; 2]) -> [f64; 4]`: the corners in order.
+   - `fn inside(sel: [f64; 4], area: [f64; 4]) -> bool`: `sel.x1 < area.x2 && sel.x2 > area.x1`, the same for y. So an area without a size, which is a click without a move, is inside a box that has the point strictly inside.
+   - `fn takes(tool: Tool, kind: &str, player_made: bool, ghost: bool, minable: bool) -> bool`. Ghosts: always. Copy and cut: `player_made`, but not `car`, `spider-vehicle`, `locomotive`, `cargo-wagon`, `fluid-wagon`, `artillery-wagon`. Deconstruct: `minable`, but not `car`, `spider-vehicle`, `character`, `resource`, `item-entity`.
+   - `fn snap(at: [f64; 2], size: [u32; 2]) -> [f64; 2]`: on each axis `floor + 0.5` for an odd size, `(v + 0.5).floor()` for an even one. `size` already turned (swapped for `dir` 4 and 12).
+   - `fn turned(clip: &Clip, dir: u8, mirror: bool, mirrors: impl Fn(u32) -> bool) -> Vec<ClipEntity>`: first, if `mirror`: `x = -x`, `d = (16 - d) % 16`, and `mirror` toggled where `mirrors(proto)` (`BuildProto::mirrors`). Then `dir / 4` times `(x, y) -> (-y, x)` and `d = (d + dir) % 16`. With `no_dir`, `d` stays 0.
+   - `struct AreaHand { held: Option<Held>, drag: Option<AreaDrag>, clip: Option<Clip>, dir: u8, mirror: bool, pasting: Option<Pasting> }`, `AreaDrag { from: [f64; 2], cancel: bool }`, `Pasting { mode: u8, last: [f64; 2] }`, with:
+     - `take(tool)`: held; the drag dropped. `take_clip()`: held when there is a copy, else nothing; `dir` and `mirror` stay as they were.
+     - `answer(clip)`: with entities or tiles it is kept, `dir` 0 and no mirror; it is held only while a copy or cut tool is. An empty one changes nothing.
+     - `press(at, mode: BuildMode) -> Option<Command>`: a tool begins a drag: every tool with a plain press, Shift only with the deconstruction tool (`cancel`), Ctrl+Shift with none. The copy pastes at `snap` with mode 0, 1 or 2 and keeps `pasting`.
+     - `moved(at) -> Option<Command>`: while `pasting`, a paste when the snapped spot differs from `last`, in the mode of the press.
+     - `release(at) -> Option<Command>`: the drag's command, once; ends `pasting`.
+     - `cancel_drag()`; `put_away()`: nothing held, no drag, the copy kept for Ctrl+V.
+     - `rotate(reverse)`: `dir + 4` or `dir + 12`, mod 16. `flip(vertical)`: `mirror = !mirror`, and `dir = (16 - dir) % 16`, vertical `(24 - dir) % 16`. Both only with the copy held; they say whether they did something.
+6. **Tests:** each function at its edges (sizes odd and even at 0.4 and 0.6 of a tile, negative places, a box that only touches, a point); a copy of three turned four times and flipped twice is itself; a flip east-west of a turned copy equals mirroring the turned places; a drag gives one command and a second release none; a held paste over three tiles gives three; a tool taken in mid-drag drops the drag; an empty answer keeps the tool; a late answer after `put_away` is kept, not held; the JSON of each command; `clip` read with and without the new fields.
 
-## AT2: drawing
+## AT1b: wiring
 
-1. **The border:** the four edges of the area in the tool's colour from the dump (values over 1 are out of 255), one pixel wide at interface scale 1, drawn with the interface's plain fill over the world and under the windows.
-2. **The boxes:** `BoxKind::Copy` from the dump's cursor box `copy`; `place_cursor_box_kind` round the selection box of each entity `takes` and `inside` agree on. Only entities in view are looked at, once a frame. The sort key's `sub` is `u16`: with more than 10,000 boxes the rest is left out.
-3. **The tool's icon** by the cursor, where the hand's item is drawn: `copy-paste-tool`, `cut-paste-tool` or `deconstruction-planner` by its icon in the dump.
-4. **The held copy:** the block in `game.rs` that draws the build preview becomes a function for one entity at a spot with a direction, a mirroring and a look, used by the item's preview and by each entity of the copy. An item's preview must not change by a pixel. The copy's belts are joined among themselves and with the world's belts and ghosts: all of the copy's belts are added to `ghost_belts` before any is drawn. The copy's pipes, walls and heat pipes join as a held one does. Quality marks as for a held item.
-5. **The look** of each: `ignorable` (new in `PreviewTints`, read as its neighbours) when the same prototype, or a ghost of it, stands on the spot with the same direction; else `Verdict` from `placement::check` without a reach and without the character; Blocked is `not_buildable` without tile marks.
-6. **Tests:** the tint read from a dump; the look for the four situations; a copy of two belts end to end draws without a cap between them; the border's four rectangles; no box for a tree with the copy tool, one with the deconstruction tool.
+1. `Game.area: AreaHand`; `ServerMsg::Clip` goes to `answer`.
+2. **Keys** (in the place of the clear and pipette keys, so not while spectating, dead, in the map view or typing in a field): Copy, Cut and Deconstruct take their tool, Paste the copy. Taking one also does `hand.clear()` and cancels a waiting click (`cancel_hand_wait`). The clear and pipette keys with something of this held only put it away. Rotate and flip go to it first. Escape in a drag drops the drag; without a drag it does what it did.
+3. **The item wins:** after the keys and once a frame, an item in the hand means `put_away()`. Dying, spectating and the map view put it away too. Losing the window's focus drops the drag and `pasting`.
+4. **Presses:** while something is held, `App::input`, after the windows and the quickbar and before `open_chest`, gives Build, BuildGhost and SuperForcedBuild to `press` and their release to `release`, and returns; mining, opening, fast transfer, copying and pasting settings and building aren't reached. A release counts whatever the modifiers are by then, also over a window. Mind that Shift + left is also `PasteSettings`.
+5. **Each frame** `moved` with the cursor's place in the world, also while walking. `game.hovered` and the item preview are None while something is held.
+6. **The log** has a line for each command, as the other actions do.
+7. **Tests** where the code can be called without a window; the rest is covered by AT3's cases.
+
+## AT2a: border, boxes, icon
+
+1. **From the dump,** beside the other cursor data in the assets crate: the border colours `copy-paste-tool` / `copy-paste-tool` and `cut-paste-tool` (`select.border_color`), `deconstruction-item` / `deconstruction-planner` (`select` and `alt_select`); a colour with any number over 1 is out of 255. The cursor box `copy` as `cursor_copy`, beside `cursor_not_allowed`. Missing data: white, and no boxes.
+2. **The border:** `area::border(rect: [f64; 4], width: f64) -> [[f64; 4]; 4]`, in screen pixels, `width` one times the interface's scale; drawn with `Ui::fill` over the world and under the windows, only during a drag.
+3. **The boxes:** during a drag, `BoxKind::Copy` for copy and cut, `BoxKind::NotAllowed` for deconstruct, round the selection box of each thing `takes` and `inside` agree on: the entities and ghosts of the chunks in view, and for the deconstruction tool the rolling stock drawn last frame when the client has their places, as picking has the cars'. `area::boxes(...) -> Vec<[f64; 4]>` finds them and has the tests. `sub` is `4 * i`; beyond 10,000 boxes the rest is left out.
+4. **The icon** of the tool's item by the cursor, where the hand's item is drawn; none with the copy held.
+5. **Tests:** colours in both ways of writing; the border's four edges; a tree has no box with the copy tool and one with the deconstruction tool; a ghost has one with each; a building outside none.
+
+## AT2b: the held copy
+
+1. **The block in `game.rs` that draws the build preview** becomes a function for one entity, used by the item's preview and by each entity of the copy: joint looks, fluid mirror, belt frame, caps, `display_placed`, quality mark. It gets the graphics, the world, the joints, the ghost belts and the sprite list as separate borrows, and entity, place, direction, exit, mirror, look and quality mark. The underground gap and its boxes, inserter marks, collision marks, ghost boxes and supply areas stay with the caller, for an item only. **An item's preview must not change by a pixel.**
+2. **The copy** is drawn at `snap` of the cursor, each entity of `turned` at its place. All its belts are added to `ghost_belts` before any is drawn, so they join each other and the world's. Quality marks follow the item preview's rule for Alt mode.
+3. **The look** of each: `ignorable` (new in `PreviewTints`, read from `build_preview_tints.entity.ignorable` as its neighbours are, default `[0.4, 0.4, 1, 1]`) when the same prototype or its ghost stands at the same place (1/256) facing the same way; else by `placement::check` without reach and character: `buildable`, or `not_buildable` without tile marks. A pure function has the tests.
+4. **Tests:** the tint from a dump; the look when the same building stands there, its ghost, nothing, and something else; two belts of a copy end to end have no cap between them.
 
 ## AT3: cases
 
-In `cases.json`, one line each, "needs play test", each with a `shot` during the drag or with the copy in the hand, and the state checked after:
-
-- `play-area-copy-paste`: a machine, an inserter and a chest copied and pasted beside; the ghosts' positions.
-- `play-area-paste-blocked`: a click with a chest in the way pastes nothing.
-- `play-area-paste-shift`: the same with Shift pastes the others.
-- `play-area-paste-turned`: R once; positions and directions.
-- `play-area-paste-drag`: one chest pasted along five tiles.
-- `play-area-paste-again`: Q, then Ctrl+V, then a click.
-- `play-area-cut`: marks on the buildings, none on the tree and the car.
-- `play-area-deconstruct` and `play-area-unmark`.
-- `play-area-one-click`: a click without a drag copies the building under it.
-- `play-area-floor`: only floor in the area; the floor's ghosts.
-- `play-area-undo`: Ctrl+Z after a paste takes all ghosts away with one press.
-
-What the capture mod can't say yet (marks for deconstruction, tile ghosts) gets a key in the state it returns.
+Written after AT2b, when the client can be run: the lines with their places and expected values are added here then. To cover: copy and paste of a machine, an inserter and a chest; one building in the way, with a click and with Shift; a turned copy; a paste dragged along five tiles; Q, Ctrl+V and a click; a cut; deconstructing and taking the marks off; a click without a drag, then a paste; floor alone; Ctrl+Z after a paste. In the capture mod's `state()`, `ghost` becomes true for `tile-ghost` as well (`ghost_name`); `marked` is there already.
