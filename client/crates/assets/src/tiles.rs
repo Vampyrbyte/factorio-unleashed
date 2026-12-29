@@ -276,6 +276,13 @@ impl TileEffect {
     pub fn noise_texture(&self) -> Option<&str> {
         self.params.get("noise_textures")?.as_array()?.first()?.get("filename")?.as_str()
     }
+
+    /// Whether the game's plain water shader draws it: a `water` effect of the `water` variation (the
+    /// default when `shader_variation` is missing). Space Age's lava, wetland and oil effects have
+    /// shaders of their own.
+    pub fn is_plain_water(&self) -> bool {
+        self.shader == "water" && self.params.get("shader_variation").is_none_or(|v| v.as_str() == Some("water"))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -491,5 +498,19 @@ mod tests {
         assert_eq!((water, grass, concrete), (67, 170, 413));
         assert_eq!(tile(5, Some("no such group")), tile(5, None), "an unknown group is the default");
         assert_eq!((tile(0, Some("top")), tile(1, Some("top"))), (528, 0), "past the top it starts again");
+    }
+
+    #[test]
+    fn plain_water_is_the_water_variation_of_the_water_shader() {
+        // A prototype whose shader table holds `params`.
+        let effect = |shader: &str, params: Value| {
+            let mut proto = json!({"shader": shader});
+            proto[shader] = params;
+            TileEffect::from_prototype(&proto).expect("an effect")
+        };
+        assert!(effect("water", json!({"tick_scale": 1.0})).is_plain_water(), "no variation is the water one");
+        assert!(effect("water", json!({"shader_variation": "water"})).is_plain_water());
+        assert!(!effect("water", json!({"shader_variation": "lava"})).is_plain_water());
+        assert!(!effect("puddle", json!({})).is_plain_water());
     }
 }
