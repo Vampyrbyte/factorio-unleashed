@@ -1261,7 +1261,7 @@ mod tests {
 
     /// Checks a panel over a 64 x 64 window: a red sprite, larger than the panel's 32 x 32 rectangle at (16, 16),
     /// shows inside the rectangle only, and the interface quads lie around it: the green quad before the panel
-    /// under it, the blue quad after the panel over it.
+    /// under it, the blue quad after the panel over it. A frame sprite off the window comes first in the buffer.
     fn check_panel(renderer: &mut Renderer) {
         let white = renderer.add_sprite(1, 1, &[255, 255, 255, 255]).expect("room in the atlas");
         let sprite = SpriteInstance {
@@ -1273,6 +1273,8 @@ mod tests {
             tint: [1.0, 0.0, 0.0, 1.0],
             ..Default::default()
         };
+        // A frame sprite of another colour, far off the window: the panel's sprites must follow it in the buffer.
+        let frame = SpriteInstance { tile: [40, 40], tint: [0.0, 1.0, 0.0, 1.0], ..sprite };
         let view = View { centre: glam::DVec2::ZERO, pixels_per_tile: 32.0, ticks: 0.0 };
         let rect = [16.0, 16.0, 32.0, 32.0];
         let panel = Panel { after: 1, rect, centre: glam::DVec2::ZERO, pixels_per_tile: 32.0 };
@@ -1283,9 +1285,9 @@ mod tests {
             quad([24.0, 24.0], [16.0, 16.0], [0.0, 0.0, 1.0, 1.0]),
         ]);
         renderer.set_panel(None, Vec::new());
-        let without = renderer.capture(&view, &[], &[]).expect("a capture without the panel");
+        let without = renderer.capture(&view, &[frame], &[]).expect("a capture without the panel");
         renderer.set_panel(Some(panel), vec![sprite]);
-        let with = renderer.capture(&view, &[], &[]).expect("a capture with the panel");
+        let with = renderer.capture(&view, &[frame], &[]).expect("a capture with the panel");
         renderer.set_panel(None, Vec::new());
         renderer.set_ui(&[]);
         let at = |px: &[u8], x: usize, y: usize| -> [u8; 3] {

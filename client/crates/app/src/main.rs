@@ -525,9 +525,6 @@ struct BlueprintAsk {
     slot: i32,
 }
 
-/// The release of a mouse button that a dialog took the press of: it ends the dialog's record of the press, and the
-/// signal picker's (which the picker records in `chest_held` when the dialog routes its press to it). True when the
-/// dialog had the press, so that the release ends here.
 /// The blueprint window's preview for a frame: the panel over the interface's first `after` quads (those of the
 /// windows under the blueprint window and the window itself), and the sprites of its things. Nothing while no window is
 /// open or it asks. The thing under the pointer is boxed, none while the signal picker is open (`signals`). `screen`
@@ -562,6 +559,9 @@ fn blueprint_panel(
     (Some(panel), game.blueprint_scene(open, hovered))
 }
 
+/// The release of a mouse button that a dialog took the press of: it ends the dialog's record of the press, and the
+/// signal picker's (which the picker records in `chest_held` when the dialog routes its press to it). True when the
+/// dialog had the press, so that the release ends here.
 fn release_taken(dialog: &mut quickbar::Held<Input>, chest: &mut quickbar::Held<Input>, input: &Input) -> bool {
     let taken = dialog.release(input);
     if taken {
