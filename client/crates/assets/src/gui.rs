@@ -46,14 +46,41 @@ pub struct Piece {
     /// The four `*_outer_border_shift` values, in top, right, bottom and left order. They are screen
     /// pixels at interface scale 1, whatever `scale` is, added to that edge's coordinate (a plus is down or right).
     pub shift: [f32; 4],
+    /// The arrow form of a centre-only piece whose set has a point at its right end (see [`Arrow`]). Its `centre`
+    /// is the middle that stretches between the left end and the point.
+    pub arrow: Option<Arrow>,
 }
 
-/// A look of a widget: its pictures for the base, the shadow and the glow (each may be missing).
+/// The parts of an arrow button's set besides its middle: the left end (its top corner, its side and its bottom
+/// corner) and the point at the right end. Each is a sheet rectangle (`x`, `y`, `w`, `h`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Arrow {
+    pub left: [[u32; 4]; 3],
+    pub point: [u32; 4],
+}
+
+/// A frame's border: the eight parts of its picture round its rectangle, with no middle. The corners are square
+/// and the sides are one sheet pixel across; each part is stretched over its place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Border {
+    pub top_left: Piece,
+    pub top_right: Piece,
+    pub bottom_left: Piece,
+    pub bottom_right: Piece,
+    /// Drawn above and below the middle, one sheet row tall (`horizontal_line`).
+    pub horizontal: Piece,
+    /// Drawn left and right of the middle, one sheet column wide (`vertical_line`).
+    pub vertical: Piece,
+}
+
+/// A look of a widget: its pictures for the base, the shadow and the glow (each may be missing), and a frame's
+/// border when its style gives one.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Look {
     pub base: Option<Piece>,
     pub shadow: Option<Piece>,
     pub glow: Option<Piece>,
+    pub border: Option<Border>,
 }
 
 /// A button style: its size in pixels, its font's prototype name and its look in each state.
@@ -473,6 +500,42 @@ fn piece(v: &Value, sheet: &Sheet) -> Option<Piece> {
             edge("bottom_outer_border_shift"),
             edge("left_outer_border_shift"),
         ],
+        arrow: if centre_only.is_some() { arrow_of(v) } else { None },
+    })
+}
+
+/// A layer's rectangle from its `position` and `size` (a square's size may be one number). None when either is missing.
+fn sheet_rect(v: Option<&Value>) -> Option<[u32; 4]> {
+    let v = v?;
+    let p = uint_pair(v.get("position"))?;
+    let s = dims(v.get("size")?)?;
+    Some([p[0], p[1], s[0], s[1]])
+}
+
+/// The arrow form of a layer: a left end (`left_top`, `left`, `left_bottom`) and a point at the right (`right`), the
+/// set of an arrow button. A layer with right corners is not one. None when it has no such parts.
+fn arrow_of(v: &Value) -> Option<Arrow> {
+    if v.get("right_top").is_some() || v.get("right_bottom").is_some() {
+        return None;
+    }
+    Some(Arrow {
+        left: [sheet_rect(v.get("left_top"))?, sheet_rect(v.get("left"))?, sheet_rect(v.get("left_bottom"))?],
+        point: sheet_rect(v.get("right"))?,
+    })
+}
+
+/// A frame's `border` table: its eight pieces by the game's names (the corners and the two lines). None when any of
+/// them is missing.
+fn border_of(v: Option<&Value>, sheet: &Sheet) -> Option<Border> {
+    let v = v?;
+    let part = |key: &str| v.get(key).and_then(|p| piece(p, sheet));
+    Some(Border {
+        top_left: part("top_left_coner")?,
+        top_right: part("top_right_corner")?,
+        bottom_left: part("bottom_left_corner")?,
+        bottom_right: part("bottom_right_corner")?,
+        horizontal: part("horizontal_line")?,
+        vertical: part("vertical_line")?,
     })
 }
 
@@ -492,7 +555,7 @@ fn look(v: Option<&Value>, sheet: &Sheet) -> Look {
     let Some(v) = v else { return Look::default() };
     let part = |key: &str| v.get(key).and_then(|p| piece(p, sheet));
     if ["base", "shadow", "glow"].iter().any(|key| v.get(*key).is_some()) {
-        Look { base: part("base"), shadow: part("shadow"), glow: part("glow") }
+        Look { base: part("base"), shadow: part("shadow"), glow: part("glow"), border: None }
     } else {
         Look { base: piece(v, sheet), ..Look::default() }
     }
@@ -678,7 +741,12 @@ impl ButtonStyle {
 impl FrameStyle {
     /// A merged `frame_style`. None when a padding is not a number.
     fn from_merged(m: &Map<String, Value>, sheet: &Sheet) -> Option<Self> {
-        Some(Self { padding: padding_of(m)?, look: look(m.get("graphical_set"), sheet) })
+        // A frame whose graphical set draws nothing is drawn with its border, when it has one.
+        let mut look = look(m.get("graphical_set"), sheet);
+        if look.base.is_none() {
+            look.border = border_of(m.get("border"), sheet);
+        }
+        Some(Self { padding: padding_of(m)?, look })
     }
 }
 
@@ -2416,5 +2484,63 @@ mod tests {
             Some(picture),
             "the slot window frame takes the frame's picture"
         );
+    }
+
+    #[test]
+    fn a_frame_with_a_border_and_no_picture_reads_its_eight_pieces_and_no_middle() {
+        let border = json!({
+            "top_left_coner": {"position": [40, 40], "size": [8, 8]},
+            "top_right_corner": {"position": [16, 40], "size": [8, 8]},
+            "bottom_left_corner": {"position": [32, 40], "size": [8, 8]},
+            "bottom_right_corner": {"position": [24, 40], "size": [8, 8]},
+            "horizontal_line": {"position": [8, 40], "size": [1, 8]},
+            "vertical_line": {"position": [0, 40], "size": [8, 1]}
+        });
+        let s = styles(json!({"f": {"type": "frame_style", "graphical_set": {}, "border": border.clone()}}));
+        let frame = FrameStyle::from_merged(&merged(&s, "f"), &sheet()).unwrap();
+        let b = frame.look.border.expect("the border");
+        assert_eq!(frame.look.base, None, "no picture of its own");
+        assert_eq!((b.top_left.x, b.top_left.y, b.top_left.size), (40, 40, Some([8, 8])));
+        assert_eq!((b.horizontal.x, b.horizontal.y, b.horizontal.size), (8, 40, Some([1, 8])));
+        assert_eq!((b.vertical.x, b.vertical.y, b.vertical.size), (0, 40, Some([8, 1])));
+        assert_eq!(b.top_left.corner, 0, "stretched whole, with no edges of its own");
+        assert_eq!(b.top_left.centre, None);
+
+        let missing =
+            styles(json!({"f": {"type": "frame_style", "border": {"vertical_line": border["vertical_line"]}}}));
+        let frame = FrameStyle::from_merged(&merged(&missing, "f"), &sheet()).unwrap();
+        assert!(frame.look.border.is_none(), "a border without its pieces is not read");
+    }
+
+    #[test]
+    fn a_frame_that_draws_a_picture_is_read_without_its_border() {
+        let border = json!({"top_left_coner": {"position": [40, 40], "size": [8, 8]}});
+        let s = styles(json!({"f": {"type": "frame_style", "border": border,
+            "graphical_set": {"base": {"position": [0, 0], "corner_size": 8}}}}));
+        let frame = FrameStyle::from_merged(&merged(&s, "f"), &sheet()).unwrap();
+        assert!(frame.look.base.is_some());
+        assert!(frame.look.border.is_none());
+    }
+
+    #[test]
+    fn an_arrow_set_has_its_left_end_and_its_point_at_the_right() {
+        let arrow = json!({
+            "center": {"position": [336, 424], "size": [1, 80]},
+            "left_top": {"position": [200, 128], "size": 8},
+            "left": {"position": [200, 136], "size": [8, 1]},
+            "left_bottom": {"position": [200, 137], "size": 8},
+            "right": {"position": [336, 424], "size": [32, 80]}
+        });
+        let p = piece(&arrow, &sheet()).unwrap();
+        let a = p.arrow.expect("the arrow");
+        assert_eq!(a.left, [[200, 128, 8, 8], [200, 136, 8, 1], [200, 137, 8, 8]]);
+        assert_eq!(a.point, [336, 424, 32, 80]);
+        assert_eq!(p.centre, Some([336, 424, 1, 80]), "the middle is the centre");
+
+        let mut corners = arrow.clone();
+        corners["right_top"] = json!({"position": [1, 1], "size": 8});
+        assert!(piece(&corners, &sheet()).unwrap().arrow.is_none(), "a right corner makes it no arrow");
+        let plain = json!({"position": [312, 744], "corner_size": 8});
+        assert!(piece(&plain, &sheet()).unwrap().arrow.is_none());
     }
 }

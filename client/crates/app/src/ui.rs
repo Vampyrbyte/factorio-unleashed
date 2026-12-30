@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont};
 use anyhow::anyhow;
-use unleashed_assets::gui::{FontStyle, GuiDb, Look, Piece, Quality, font_files};
+use unleashed_assets::gui::{Arrow, Border, FontStyle, GuiDb, Look, Piece, Quality, font_files};
 use unleashed_assets::{Install, Layer, LayerKind, SpriteLoader, SpriteRect};
 use unleashed_render::{Renderer, UiQuad, UiRegion};
 
@@ -269,6 +269,11 @@ impl Ui {
         for piece in look_order(look) {
             self.piece(out, piece, at, scale);
         }
+        if let Some(border) = &look.border {
+            for (piece, src, rect) in border_parts(border, at, scale) {
+                self.part(out, piece, src, rect);
+            }
+        }
     }
 
     /// The same look as [`Ui::look`], with each picture's tint multiplied by `colour` (a bar's fill, for the game's
@@ -417,16 +422,24 @@ impl Ui {
     /// One piece over `at`: each part that has its picture is a quad. An outer piece is drawn round the rectangle
     /// `at` moved by its shifts: its corners and sides lie outside that, and its middle is not drawn.
     fn piece(&mut self, out: &mut Vec<UiQuad>, piece: &Piece, at: [f64; 4], scale: f64) {
-        let parts = if piece.outer {
-            outer_parts(piece, at, scale)
-        } else {
-            nine_parts(piece, at, f64::from(piece.scale) * scale, false)
+        let parts = match &piece.arrow {
+            Some(arrow) => {
+                let body = if piece.outer { outer(at, piece.shift, scale) } else { at };
+                arrow_parts(piece, arrow, body, scale)
+            }
+            None if piece.outer => outer_parts(piece, at, scale),
+            None => nine_parts(piece, at, f64::from(piece.scale) * scale, false),
         };
         for (src, rect) in parts {
-            let sprite = SpriteRect { file: piece.file.clone(), x: src[0], y: src[1], w: src[2], h: src[3] };
-            if let Some(region) = self.region(&sprite) {
-                out.push(quad(rect, region, piece.tint));
-            }
+            self.part(out, piece, src, rect);
+        }
+    }
+
+    /// One sheet rectangle `src` of a piece, drawn over the window rectangle `rect`.
+    fn part(&mut self, out: &mut Vec<UiQuad>, piece: &Piece, src: [u32; 4], rect: [f64; 4]) {
+        let sprite = SpriteRect { file: piece.file.clone(), x: src[0], y: src[1], w: src[2], h: src[3] };
+        if let Some(region) = self.region(&sprite) {
+            out.push(quad(rect, region, piece.tint));
         }
     }
 
@@ -731,6 +744,63 @@ fn outer_parts(p: &Piece, at: [f64; 4], scale: f64) -> Vec<([u32; 4], [f64; 4])>
     parts
 }
 
+/// The parts of an arrow piece over `at` at window scale `scale`: the left end's top corner, side and bottom corner,
+/// the piece's middle stretched between that end and the point, and the point at the right. The end is as wide as
+/// the corner's sheet size times the piece's scale. The point is as wide as its sheet part scaled to the height of
+/// `at`. Each part is its sheet rectangle with its screen rectangle.
+pub fn arrow_parts(p: &Piece, a: &Arrow, at: [f64; 4], scale: f64) -> Vec<([u32; 4], [f64; 4])> {
+    let k = f64::from(p.scale) * scale;
+    let [x, y, w, h] = at;
+    let end = f64::from(a.left[0][2]) * k;
+    let top = f64::from(a.left[0][3]) * k;
+    let bottom = f64::from(a.left[2][3]) * k;
+    let side = (h - top - bottom).max(0.0);
+    let point_w = f64::from(a.point[2]) * h / f64::from(a.point[3].max(1));
+    let mut parts = vec![
+        (a.left[0], [x, y, end, top]),
+        (a.left[1], [x, y + top, end, side]),
+        (a.left[2], [x, y + top + side, end, bottom]),
+        (a.point, [x + w - point_w, y, point_w, h]),
+    ];
+    if let Some(src) = p.centre {
+        let middle = (w - end - point_w).max(0.0);
+        parts.push((src, [x + end, y, middle, h]));
+    }
+    parts.retain(|(src, r)| src[2] > 0 && src[3] > 0 && r[2] > 0.0 && r[3] > 0.0);
+    parts
+}
+
+/// The parts of a frame's border over `at` at window scale `scale`: the four corners at the corners of `at`, the
+/// horizontal lines above and below between them, and the vertical lines at the sides. Each part is its piece with
+/// its sheet rectangle and its screen rectangle. Nothing is drawn in the middle.
+pub fn border_parts(b: &Border, at: [f64; 4], scale: f64) -> Vec<(&Piece, [u32; 4], [f64; 4])> {
+    let [x, y, w, h] = at;
+    // A part's screen size (width, height) from its sheet size, and its sheet rectangle.
+    let size = |p: &Piece| {
+        let [sw, sh] = p.size.unwrap_or([0, 0]);
+        let k = f64::from(p.scale) * scale;
+        (f64::from(sw) * k, f64::from(sh) * k)
+    };
+    let src = |p: &Piece| {
+        let [sw, sh] = p.size.unwrap_or([0, 0]);
+        [p.x, p.y, sw, sh]
+    };
+    let (tl, tr, bl, br) = (size(&b.top_left), size(&b.top_right), size(&b.bottom_left), size(&b.bottom_right));
+    let (hz, vt) = (size(&b.horizontal), size(&b.vertical));
+    let mut parts = vec![
+        (&b.top_left, src(&b.top_left), [x, y, tl.0, tl.1]),
+        (&b.top_right, src(&b.top_right), [x + w - tr.0, y, tr.0, tr.1]),
+        (&b.bottom_left, src(&b.bottom_left), [x, y + h - bl.1, bl.0, bl.1]),
+        (&b.bottom_right, src(&b.bottom_right), [x + w - br.0, y + h - br.1, br.0, br.1]),
+        (&b.horizontal, src(&b.horizontal), [x + tl.0, y, w - tl.0 - tr.0, hz.1]),
+        (&b.horizontal, src(&b.horizontal), [x + bl.0, y + h - hz.1, w - bl.0 - br.0, hz.1]),
+        (&b.vertical, src(&b.vertical), [x, y + tl.1, vt.0, h - tl.1 - bl.1]),
+        (&b.vertical, src(&b.vertical), [x + w - vt.0, y + tr.1, vt.0, h - tr.1 - br.1]),
+    ];
+    parts.retain(|(_, _, r)| r[2] > 0.0 && r[3] > 0.0);
+    parts
+}
+
 /// The pixel size to rasterise a face at, from a font's em size and its metrics. ab_glyph's scale is the height
 /// from the ascent to the descent, so the em is scaled by that height over the units per em.
 pub fn text_px(em: f32, ascent: f32, descent: f32, units_per_em: f32) -> f32 {
@@ -918,6 +988,7 @@ mod tests {
             outer: false,
             inner: false,
             shift: [0.0; 4],
+            arrow: None,
         }
     }
 
@@ -927,11 +998,11 @@ mod tests {
         inner.inner = true;
         let shadow = piece(8, 8, 4, None, None);
         let base = piece(16, 16, 4, None, None);
-        let with_inner = Look { base: Some(base.clone()), shadow: Some(inner.clone()), glow: None };
+        let with_inner = Look { base: Some(base.clone()), shadow: Some(inner.clone()), glow: None, border: None };
         assert_eq!(look_order(&with_inner), vec![&base, &inner], "the inner shadow is over the base");
-        let with_shadow = Look { base: Some(base.clone()), shadow: Some(shadow.clone()), glow: None };
+        let with_shadow = Look { base: Some(base.clone()), shadow: Some(shadow.clone()), glow: None, border: None };
         assert_eq!(look_order(&with_shadow), vec![&shadow, &base], "an ordinary shadow is under it");
-        let none = Look { base: None, shadow: None, glow: None };
+        let none = Look { base: None, shadow: None, glow: None, border: None };
         assert_eq!(look_order(&none), Vec::<&Piece>::new());
     }
 
@@ -945,6 +1016,58 @@ mod tests {
         assert_eq!(top.0, [25, 0, 48, 8], "the top edge's sheet column is the piece's own, at x 17 + 8");
         let middle = parts.iter().find(|(_, dst)| dst[0] == 8.0 && dst[1] == 8.0).expect("the middle");
         assert_eq!(middle.0, [76, 8, 20, 16], "the middle cell takes the centre's rectangle");
+    }
+
+    #[test]
+    fn an_arrow_has_its_point_at_the_right_end_and_its_middle_between_the_end_and_the_point() {
+        let mut p = piece(0, 0, 0, None, Some([8, 0, 1, 64]));
+        p.scale = 1.0;
+        p.arrow = Some(Arrow { left: [[0, 0, 8, 8], [0, 8, 8, 1], [0, 9, 8, 8]], point: [24, 0, 24, 64] });
+        let arrow = p.arrow.clone().unwrap();
+        let parts = arrow_parts(&p, &arrow, [10.0, 20.0, 100.0, 40.0], 1.0);
+        let (src, point) = parts.iter().find(|(src, _)| *src == [24, 0, 24, 64]).expect("the point");
+        assert_eq!(src, &[24, 0, 24, 64]);
+        assert_eq!(point[0] + point[2], 110.0, "the point ends at the right end");
+        assert_eq!((point[1], point[3]), (20.0, 40.0), "the point is the button's height");
+        assert_eq!(point[2], 15.0, "24 wide at 64 high, scaled to 40 high");
+        let (_, middle) = parts.iter().find(|(src, _)| *src == [8, 0, 1, 64]).expect("the middle");
+        assert_eq!(middle[0], 18.0, "the middle starts after the left end");
+        assert_eq!(middle[0] + middle[2], point[0], "and stops where the point starts");
+    }
+
+    #[test]
+    fn a_frame_border_is_eight_parts_round_the_rectangle_and_none_in_the_middle() {
+        let part = |x, y, w, h| {
+            let mut p = piece(x, y, 0, Some([w, h]), None);
+            p.scale = 1.0;
+            p
+        };
+        let border = Border {
+            top_left: part(40, 40, 8, 8),
+            top_right: part(16, 40, 8, 8),
+            bottom_left: part(32, 40, 8, 8),
+            bottom_right: part(24, 40, 8, 8),
+            horizontal: part(8, 40, 1, 8),
+            vertical: part(0, 40, 8, 1),
+        };
+        let parts = border_parts(&border, [0.0, 0.0, 100.0, 50.0], 1.0);
+        let rects: Vec<[f64; 4]> = parts.iter().map(|(_, _, r)| *r).collect();
+        assert_eq!(rects.len(), 8, "four corners and four sides");
+        for want in [
+            [0.0, 0.0, 8.0, 8.0],
+            [92.0, 0.0, 8.0, 8.0],
+            [0.0, 42.0, 8.0, 8.0],
+            [92.0, 42.0, 8.0, 8.0],
+            [8.0, 0.0, 84.0, 8.0],
+            [8.0, 42.0, 84.0, 8.0],
+            [0.0, 8.0, 8.0, 34.0],
+            [92.0, 8.0, 8.0, 34.0],
+        ] {
+            assert!(rects.contains(&want), "{want:?} is drawn");
+        }
+        let inside = |r: &[f64; 4]| r[0] < 50.0 && 50.0 < r[0] + r[2] && r[1] < 25.0 && 25.0 < r[1] + r[3];
+        assert!(!rects.iter().any(inside), "nothing covers the middle");
+        assert_eq!(parts[4].0.x, 8, "the top line is the horizontal line's piece");
     }
 
     #[test]

@@ -1174,8 +1174,15 @@ fn mini_button(gui: &GuiDb) -> Option<&ButtonStyle> {
     gui.buttons.get("mini_button_aligned_to_text_vertically_when_centered").or_else(|| gui.buttons.get("mini_button"))
 }
 
-/// A section's box: the deep frame in the shallow frame's look, at `rect` (interface pixels).
+/// A section's box: the game's bordered frame (no picture of its own, only its border), at `rect` (interface pixels).
 fn section_box(ui: &mut Ui, out: &mut Vec<UiQuad>, gui: &GuiDb, place: Place, rect: [f64; 4]) {
+    if let Some(frame) = gui.frames.get("bordered_frame") {
+        look_at(ui, out, &frame.look, place, rect);
+    }
+}
+
+/// The dark strip behind a row of slots, at `rect` (interface pixels), exactly as large as the slots.
+fn slot_strip(ui: &mut Ui, out: &mut Vec<UiQuad>, gui: &GuiDb, place: Place, rect: [f64; 4]) {
     if let Some(frame) = gui.frames.get("deep_frame_in_shallow_frame") {
         look_at(ui, out, &frame.look, place, rect);
     }
@@ -1442,6 +1449,7 @@ pub fn draw(
             ui.icon(out, layers, [screen(rect)[0], screen(rect)[1]], scale, 1.0);
         }
     }
+    slot_strip(ui, out, gui, place, [ICON_SLOTS_X, ICON_SLOTS_TOP, ICON_SLOT * f64::from(ICONS), ICON_SLOT]);
     for n in 1..=ICONS {
         let slot = icon_slot(n);
         if let Some(style) = gui.buttons.get("inventory_slot") {
@@ -1486,6 +1494,8 @@ pub fn draw(
     );
     let components_title = words.ui("gui-blueprint", "components").to_string();
     section_label(ui, renderer, gui, out, place, [28.0, COMPONENTS_LABEL], &components_title);
+    let strip = [COMPONENTS_SLOTS_X, COMPONENTS_SLOTS_TOP, ICON_SLOT * SLOTS_PER_ROW as f64, ICON_SLOT * rows as f64];
+    slot_strip(ui, out, gui, place, strip);
     for i in 0..rows * SLOTS_PER_ROW {
         let slot = component_slot(i);
         let component = open.components.get(i);
