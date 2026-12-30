@@ -2070,7 +2070,7 @@ impl Game {
             && let Some(proto) = w.entity_protos.values().find(|ep| ep.name == p.entity)
         {
             let sel = highlight::selection_at(proto.selection, p.dir, p.pos);
-            preview_mark = Some((sel, p.entity.as_str(), quality, preview_look(p.verdict, p.ghost, &t).tint));
+            preview_mark = Some((sel, quality, preview_look(p.verdict, p.ghost, &t).tint));
         }
         // Health bars in reach: each one's corner (the bottom left of its selection box), width and health ratio.
         let mut bars: Vec<((f64, f64), f64, f32)> = Vec::new();
@@ -2816,7 +2816,6 @@ impl Game {
             // The build preview: the hand's entity at its spot, tinted by what the check said.
             if let (Some(p), Some(tints)) = (&self.preview, tints) {
                 let look = preview_look(p.verdict, p.ghost, &tints);
-                let preview_start = self.sorted.len();
                 let x = (p.pos[0] * FIXED_ONE).round() as i64;
                 let y = (p.pos[1] * FIXED_ONE).round() as i64;
                 // The preview's kind from the build data. An underground belt that would pair with the
@@ -2824,83 +2823,21 @@ impl Game {
                 let kind = g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).map(|b| b.kind.clone());
                 let kind = kind.unwrap_or_default();
                 let exit = kind == "underground-belt" && p.pair.is_some();
-                // Flipped only when the hand is and the entity mirrors (as `build_json_of` sends it).
-                let mirrors =
-                    g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).is_some_and(|b| b.mirrors);
-                // A held pipe or heat pipe is drawn as the piece it will be once built, joined to the pipes and
-                // connections round it (its neighbours keep their own pieces). A held wall or gate is drawn alone,
-                // and a held gate takes its direction's picture.
-                let held_joint = matches!(kind.as_str(), "pipe" | "infinity-pipe" | "heat-pipe");
-                let (piece, wall) = if held_joint {
-                    let joined = match g.db.as_ref() {
-                        Some(db) => held_joined(&self.world, db, &kind, x, y),
-                        None => 0,
-                    };
-                    joint_looks(&kind, x, y, p.dir, joined, joints)
-                } else {
-                    joint_looks(&kind, x, y, p.dir, 0, &Joints::default())
-                };
-                // A held pipe draws no fluid pictures: its pieces are the whole look.
-                let fluid = match kind.as_str() {
-                    "pipe" | "infinity-pipe" => Fluid::None,
-                    _ => Fluid::Preview { mirror: self.hand.mirror && mirrors },
-                };
-                let mut placed = Placed {
-                    fluid,
-                    piece,
-                    wall,
-                    ..tinted(&p.entity, &kind, x, y, p.dir, exit, look.tint, Some(RenderLayer::AirObject))
-                };
-                // A belt that can go there animates as it would once placed.
-                if look.animated
-                    && let Some((rate, count)) =
-                        g.db.as_ref().and_then(|db| db.entities.get(&p.entity)).and_then(|e| belt_rate(e, &kind))
-                {
-                    placed.frame = belt_frame(rate, count, ticks);
-                }
-                // A belt joins the belts and ghosts round it as it would once placed: shaped as the
-                // ghosts are (`ghost_belts`, rebuilt each frame), with itself in. Its caps are drawn
-                // first, as a placed belt's are.
-                if kind == "transport-belt" {
-                    self.ghost_belts.add(&kind, x, y, crate::belts::dir4(p.dir));
-                    let (shaped, caps) = shape_belt(&self.ghost_belts, placed);
-                    for cap in caps.iter().flatten() {
-                        g.place(cap, &mut self.sorted);
-                    }
-                    placed = shaped;
-                }
-                // A splitter's or underground preview gets the caps its belts would, in the preview's look.
-                if matches!(kind.as_str(), "splitter" | "underground-belt") {
-                    self.ghost_belts.add(&kind, x, y, crate::belts::dir4(p.dir));
-                    let first = self.sorted.len();
-                    for (lane, shape) in under_caps(&self.ghost_belts, &kind, x, y, p.dir, exit) {
-                        g.place_under_cap(
-                            &p.entity,
-                            lane,
-                            p.dir,
-                            shape,
-                            placed.frame,
-                            Some(look.tint),
-                            false,
-                            true,
-                            &mut self.sorted,
-                        );
-                    }
-                    // On the preview's layer, as a held belt's caps are, so nothing beside it covers them.
-                    for (key, _) in &mut self.sorted[first..] {
-                        key.1 = RenderLayer::AirObject;
-                    }
-                }
-                g.place(&placed, &mut self.sorted);
-                // Out of reach, the preview (its caps too) blends in display values, as the game's too-far tint does.
-                if look.display {
-                    display_placed(&mut self.sorted, preview_start);
-                }
-                // The held preview's quality mark goes over the preview's own sprites, in their pass (see
-                // `place_preview_quality_mark`).
-                if let Some((sel, name, quality, mark_tint)) = preview_mark {
-                    g.place_preview_quality_mark(name, quality, sel, mark_tint, look.display, &mut self.sorted);
-                }
+                place_held_entity(
+                    g,
+                    &self.world,
+                    joints,
+                    &mut self.ghost_belts,
+                    &mut self.sorted,
+                    ticks,
+                    &p.entity,
+                    p.pos,
+                    p.dir,
+                    exit,
+                    self.hand.mirror,
+                    look,
+                    preview_mark,
+                );
                 // An underground that would pair shows the gap to its partner, the partner's tile boxed.
                 // The gap is the belt's (or pipe's) picture, turned the way the belt runs, and tinted
                 // the max distance's tint at the max distance.
@@ -3459,6 +3396,100 @@ fn preview_look(v: Verdict, ghost_build: bool, t: &PreviewTints) -> PreviewLook 
         (Verdict::Blocked, _) => PreviewLook { tint: t.not_buildable, animated: true, marks: true, display: false },
         (Verdict::TooFar, false) => PreviewLook { tint: t.too_far, animated: true, marks: false, display: true },
         _ => PreviewLook { tint: t.buildable, animated: true, marks: false, display: false },
+    }
+}
+
+/// Draws the entity `entity` of the hand at `pos` (tiles) as a build preview, facing `dir`, in the look `look`: joined
+/// to the pipes and belts round it as it would be once placed, with its caps. `exit` is an underground's output end,
+/// and `mirror` flips it where the prototype mirrors. `mark` is its quality mark: selection box, quality and tint. The
+/// caller draws the rest of the preview (gaps, inserter marks, collision marks and boxes).
+#[allow(clippy::too_many_arguments)]
+fn place_held_entity(
+    g: &mut Graphics,
+    world: &World,
+    joints: &Joints,
+    ghost_belts: &mut crate::belts::Belts,
+    out: &mut Vec<(SortKey, SpriteInstance)>,
+    ticks: f64,
+    entity: &str,
+    pos: [f64; 2],
+    dir: u8,
+    exit: bool,
+    mirror: bool,
+    look: PreviewLook,
+    mark: Option<([f64; 4], &str, [f32; 4])>,
+) {
+    let preview_start = out.len();
+    let x = (pos[0] * FIXED_ONE).round() as i64;
+    let y = (pos[1] * FIXED_ONE).round() as i64;
+    // The kind from the build data, and whether the entity mirrors (then the hand's flip applies).
+    let (kind, mirrors) = match g.db.as_ref().and_then(|db| db.building.entities.get(entity)) {
+        Some(b) => (b.kind.clone(), b.mirrors),
+        None => (String::new(), false),
+    };
+    // A held pipe or heat pipe is drawn as the piece it will be once built, joined to the pipes and
+    // connections round it (its neighbours keep their own pieces). A held wall or gate is drawn alone,
+    // and a held gate takes its direction's picture.
+    let held_joint = matches!(kind.as_str(), "pipe" | "infinity-pipe" | "heat-pipe");
+    let (piece, wall) = if held_joint {
+        let joined = match g.db.as_ref() {
+            Some(db) => held_joined(world, db, &kind, x, y),
+            None => 0,
+        };
+        joint_looks(&kind, x, y, dir, joined, joints)
+    } else {
+        joint_looks(&kind, x, y, dir, 0, &Joints::default())
+    };
+    // A held pipe draws no fluid pictures: its pieces are the whole look.
+    let fluid = match kind.as_str() {
+        "pipe" | "infinity-pipe" => Fluid::None,
+        _ => Fluid::Preview { mirror: mirror && mirrors },
+    };
+    let mut placed = Placed {
+        fluid,
+        piece,
+        wall,
+        ..tinted(entity, &kind, x, y, dir, exit, look.tint, Some(RenderLayer::AirObject))
+    };
+    // A belt that can go there animates as it would once placed.
+    if look.animated
+        && let Some((rate, count)) =
+            g.db.as_ref().and_then(|db| db.entities.get(entity)).and_then(|e| belt_rate(e, &kind))
+    {
+        placed.frame = belt_frame(rate, count, ticks);
+    }
+    // A belt joins the belts and ghosts round it as it would once placed: shaped as the
+    // ghosts are (`ghost_belts`, rebuilt each frame), with itself in. Its caps are drawn
+    // first, as a placed belt's are.
+    if kind == "transport-belt" {
+        ghost_belts.add(&kind, x, y, crate::belts::dir4(dir));
+        let (shaped, caps) = shape_belt(ghost_belts, placed);
+        for cap in caps.iter().flatten() {
+            g.place(cap, out);
+        }
+        placed = shaped;
+    }
+    // A splitter's or underground preview gets the caps its belts would, in the preview's look.
+    if matches!(kind.as_str(), "splitter" | "underground-belt") {
+        ghost_belts.add(&kind, x, y, crate::belts::dir4(dir));
+        let first = out.len();
+        for (lane, shape) in under_caps(ghost_belts, &kind, x, y, dir, exit) {
+            g.place_under_cap(entity, lane, dir, shape, placed.frame, Some(look.tint), false, true, out);
+        }
+        // On the preview's layer, as a held belt's caps are, so nothing beside it covers them.
+        for (key, _) in &mut out[first..] {
+            key.1 = RenderLayer::AirObject;
+        }
+    }
+    g.place(&placed, out);
+    // Out of reach, the preview (its caps too) blends in display values, as the game's too-far tint does.
+    if look.display {
+        display_placed(out, preview_start);
+    }
+    // The held preview's quality mark goes over the preview's own sprites, in their pass (see
+    // `place_preview_quality_mark`).
+    if let Some((sel, quality, tint)) = mark {
+        g.place_preview_quality_mark(entity, quality, sel, tint, look.display, out);
     }
 }
 
