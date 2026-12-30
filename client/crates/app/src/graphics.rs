@@ -11,17 +11,20 @@ use unleashed_assets::fluid::{self, Flow};
 use unleashed_assets::machines::STATUS_COUNT;
 use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
-    BeltShape, EntityGraphics, GraphicsDb, Install, Layer, LayerKind, ModuleLook, RenderLayer, Selector, SpriteLoader,
-    SpriteRect, Visualisation, WorkingGraphics, resource_stage,
+    BeltShape, BeltUnder, EntityGraphics, GraphicsDb, InserterArm, Install, Layer, LayerKind, ModuleLook, MoverKind,
+    RenderLayer, Selector, SpriteLoader, SpriteRect, Visualisation, WorkingGraphics, pose, resource_stage,
 };
 use unleashed_render::{
     AtlasRegion, Renderer, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISC, SPRITE_DISPLAY, SPRITE_GHOST,
-    SPRITE_GHOST_PLACED, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
+    SPRITE_GHOST_PLACED, SPRITE_LIGHT, SPRITE_SHADOW, SPRITE_SMOOTH, SpriteInstance,
 };
 
+use crate::alt_icons::{self, Building, Pict, Piece};
 use crate::health_bar::{PIP, Pip};
+use crate::highlight::quality_mark_square;
 use crate::lighting::LitLamp;
 use crate::machines::MachineLook;
+use crate::ui::PictureLayer;
 
 enum Region {
     Requested,
@@ -44,6 +47,8 @@ type ExtraLayers = (Arc<Vec<Layer>>, (f64, f64));
 
 pub struct Graphics {
     install: Arc<Install>,
+    /// The language the words are in (the running game's, see `Install::language`).
+    language: String,
     loading: Option<Receiver<Result<GraphicsDb>>>,
     /// The mod set the database was made for.
     mods: Option<BTreeMap<String, String>>,
@@ -68,6 +73,9 @@ pub struct Graphics {
     /// The picture each entity layer last drew, by (entity x, entity y, layer index). Drawn again
     /// while the newer picture loads, so sprites don't flicker away. With its size and whether it was mirrored.
     last_drawn: HashMap<(i64, i64, u16), KeptPicture>,
+    /// The water effects turned on, by name, in the order the renderer has them (a tile's water
+    /// effect is its place here). Empty: water is drawn as pictures.
+    pub water_effects: Vec<String>,
 }
 
 /// A picture drawn for an entity layer: its rectangle, the size it was drawn at, and whether it was mirrored.
@@ -101,6 +109,8 @@ fn ghost_runtime_tint(own: [f32; 4]) -> [f32; 4] {
 /// an upward offset; tuned against the game's screenshots).
 const ARM_BASE_HEIGHT: f64 = -0.05;
 const ARM_HAND_HEIGHT: f64 = 0.0;
+/// How dark a shadow picture is drawn: `STRENGTH` in the renderer's `shadow.wgsl`.
+const SHADOW_STRENGTH: f32 = 0.46;
 /// How high the hand is lifted half way through a swing, in tiles (the game's held stack rises about
 /// 0.5 to 0.65 tiles there, measured with `held_stack_position`).
 const ARM_HAND_LIFT: f64 = 0.6;
@@ -184,6 +194,70 @@ fn segment(from: (f64, f64), to: (f64, f64)) -> ((f64, f64), f32, f32) {
     (mid, (vx * vx + vy * vy).sqrt() as f32, vx.atan2(-vy) as f32)
 }
 
+/// The arm of an inserter's preview: the world's arm for a north-facing inserter whose empty hand rests at its pickup
+/// place: its shadows, on the ground with a straight arm, and then its base piece and hand piece, with the
+/// world's points and lengths (`arm_points`, `segment`, `hand_piece`). A north arm has no turn, so its pictures are not
+/// turned. The shadows (they go under the platform) are made ordinary layers as dark as the world's, so the preview
+/// draws them.
+fn preview_arm(arm: &InserterArm) -> (Vec<PictureLayer>, Vec<PictureLayer>) {
+    let base = (0.0, 0.0);
+    let hand = (f64::from(arm.pickup[0]), f64::from(arm.pickup[1]));
+    let reach = [arm.pickup, arm.drop].iter().map(|p| f64::from(p[0]).hypot(f64::from(p[1]))).fold(0.0, f64::max);
+    let points = arm_points(base, ARM_BASE_HEIGHT, hand, ARM_HAND_HEIGHT, reach);
+    let (vx, vy) = (hand.0 - base.0, hand.1 - base.1);
+    let length = vx.hypot(vy).max(1e-6);
+    let at = |l: &Layer, (x, y): (f64, f64), height: Option<f32>| PictureLayer {
+        layer: Layer { shift: [x as f32, y as f32], kind: LayerKind::Normal, ..l.clone() },
+        height,
+    };
+    let shadow =
+        |l: &Layer| Layer { tint: [l.tint[0], l.tint[1], l.tint[2], l.tint[3] * SHADOW_STRENGTH], ..l.clone() };
+    let mut shadows = Vec::new();
+    if let Some(l) = &arm.hand_base_shadow {
+        let (mid, len, _) = segment(base, hand);
+        shadows.push(at(&shadow(l), mid, Some(len)));
+    }
+    // The empty hand's shadow keeps its own length: its tip is at the hand and the rest hangs back.
+    if let Some(l) = &arm.hand_open_shadow {
+        let back = l.size_tiles()[1] as f64 / 2.0 / length;
+        shadows.push(at(&shadow(l), (hand.0 - vx * back, hand.1 - vy * back), None));
+    }
+    let (mid, len, _) = segment(points.base, points.elbow);
+    let base_piece = at(&arm.hand_base, mid, Some(len));
+    let hand_len = arm.hand_open.size_tiles()[1] as f64;
+    let (mid, len, _) = hand_piece(points.elbow, points.base, points.hand, hand_len);
+    (shadows, vec![base_piece, at(&arm.hand_open, mid, Some(len))])
+}
+
+/// The belts of a splitter's preview, first frame, as the world draws a lone splitter facing north: on each of its two
+/// tiles the straight belt, then the caps (the start cap on the tile behind, the end cap on the tile ahead, which a lone
+/// splitter's belts have, see `under_caps`). The caps go over the belts, and both lie under the splitter's picture.
+fn preview_splitter_belts(under: &BeltUnder) -> Vec<Layer> {
+    // Places the layers on `tile` (1/256 tiles): their shifts are from the tile.
+    let place = |tile: (i64, i64), layers: Vec<Layer>| -> Vec<Layer> {
+        layers
+            .into_iter()
+            .map(|l| Layer { shift: [tile.0 as f32 / 256.0 + l.shift[0], tile.1 as f32 / 256.0 + l.shift[1]], ..l })
+            .collect()
+    };
+    let lanes = splitter_tiles(0, 0, 0);
+    let mut out = Vec::new();
+    for lane in lanes {
+        let mut straight = Vec::new();
+        under.resolve(0, 0, &mut straight);
+        out.extend(place(lane, straight));
+    }
+    let (sx, sy) = crate::belts::STEP[0];
+    for lane in lanes {
+        for (shape, sign) in [(BeltShape::Start, -1), (BeltShape::End, 1)] {
+            let mut cap = Vec::new();
+            under.resolve_cap(shape, 0, 0, &mut cap);
+            out.extend(place((lane.0 + sign * sx * 256, lane.1 + sign * sy * 256), cap));
+        }
+    }
+    out
+}
+
 /// Sort key for one sprite: pass (ground, shadows, supply areas, objects, display previews, ghost previews,
 /// lights), render layer, row, column, and the layer's place in its entity.
 pub type SortKey = (u8, RenderLayer, i64, i64, u16);
@@ -212,7 +286,8 @@ type FluidPicture = (Arc<Vec<Layer>>, [f64; 2], bool, Option<(BodySort, bool)>);
 
 /// Which picture a cursor box is drawn with: the regular (yellow) one round the hovered entity, the
 /// white one round what is related to it, the green one round an underground's partner, the blue one for
-/// power, or the orange-red one round the ghosts a build would remove.
+/// power, or the orange-red one round the ghosts a build would remove. The green copy box is round what an area
+/// copy takes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BoxKind {
     Regular,
@@ -221,6 +296,8 @@ pub enum BoxKind {
     Power,
     /// The orange-red one round the ghosts a build would remove.
     NotAllowed,
+    /// The copy box, round each thing an area copy or cut would take.
+    Copy,
 }
 
 /// A held inserter's markers, measured from the game (the data has none): drawn this far nearer the inserter
@@ -249,6 +326,20 @@ fn window_background(piece: Option<&str>) -> Option<&'static str> {
 
 /// How opaque the game draws the deconstruction mark: steady, the same at every zoom (measured, 0.61 to 0.65).
 const DECONSTRUCTION_MARK_ALPHA: f32 = 0.65;
+
+/// The side of an upgrade target's quality mark, in tiles (see `upgrade_quality_square`).
+const UPGRADE_QUALITY_SIDE: f64 = 0.3;
+
+/// The bottom left corner of an upgrade target's quality mark, from the entity's position, in tiles.
+const UPGRADE_QUALITY_CORNER: [f64; 2] = [-0.34, -0.36];
+
+/// The side of the target's item icon on an upgrade mark, in tiles.
+const UPGRADE_ICON_SIDE: f64 = 0.5;
+
+/// The row of the held preview's quality mark: after every sprite of the preview (their rows are the lowest, the
+/// belts' `i64::MIN + 2` and the rest's the tiles), and before the collision marks and cursor boxes (`i64::MAX - 1`
+/// and up). See `order_preview_mark`.
+const PREVIEW_MARK_ROW: i64 = i64::MAX - 2;
 
 /// The sort key's pass for shadows: between the ground (0) and the objects, and drawn into the
 /// renderer's shadow buffer.
@@ -390,12 +481,14 @@ pub struct WireEnds {
 }
 
 impl Graphics {
-    pub fn new(install: Install) -> Self {
+    /// Graphics read from `install`, with the words in `language`.
+    pub fn new(install: Install, language: String) -> Self {
         let install = Arc::new(install);
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
         Self {
             loader: SpriteLoader::new(install.clone(), workers),
             install,
+            language,
             loading: None,
             mods: None,
             db: None,
@@ -408,6 +501,7 @@ impl Graphics {
             extra_pictures: HashMap::new(),
             item_layers: HashMap::new(),
             last_drawn: HashMap::new(),
+            water_effects: Vec::new(),
         }
     }
 
@@ -425,6 +519,7 @@ impl Graphics {
         self.extra_pictures.clear();
         self.item_layers.clear();
         let install = self.install.clone();
+        let language = self.language.clone();
         let mods = mods.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -434,6 +529,15 @@ impl Graphics {
                     let started = std::time::Instant::now();
                     let dump = unleashed_assets::ensure_dump(&install, &mods)?;
                     let mut db = GraphicsDb::from_dump(&unleashed_assets::load_dump(&dump)?);
+                    // The names are a warning when they can't be made: the prototype names are shown then.
+                    let names = match unleashed_assets::ensure_words(&install, &mods, &language) {
+                        Ok(path) => Some(path),
+                        Err(e) => {
+                            log::warn!("prototype names not made, the prototype names are shown: {e:#}");
+                            None
+                        }
+                    };
+                    db.words = unleashed_assets::Words::load(&install, &language, names.as_deref());
                     if let Some(file) = db.daytime_lut.as_ref().and_then(|l| l.night_file.clone()) {
                         match unleashed_assets::lighting::load_lut(&install, &file) {
                             Ok(img) => db.night_lut = Some(img),
@@ -497,36 +601,86 @@ impl Graphics {
         }
     }
 
-    /// Turns on the game's water shader in `renderer`, from the database's `water` tile effect
-    /// and the shader pair in the install. Logs and leaves water as pictures when it can't.
-    pub fn enable_water(&self, renderer: &mut Renderer) {
-        let result = (|| -> anyhow::Result<()> {
+    /// Turns on the game's water shader in `renderer`: one pass for each plain water effect of the
+    /// database (see `TileEffect::is_plain_water`), sorted by name, with the shader pair in the
+    /// install. An effect without a readable noise texture is left out. Logs and leaves water as
+    /// pictures when none is left.
+    pub fn enable_water(&mut self, renderer: &mut Renderer) {
+        self.water_effects.clear();
+        let result = (|| -> anyhow::Result<Vec<String>> {
             let db = self.db.as_ref().context("no graphics database")?;
-            let effect =
-                db.tile_effects.values().find(|e| e.shader == "water").context("no water tile effect in the data")?;
-            let noise_file = effect.noise_texture().context("the water effect has no noise texture")?;
-            let noise = image::open(self.install.resolve(noise_file)?)?.to_rgba8();
+            let mut plain: Vec<(&String, &unleashed_assets::TileEffect)> =
+                db.tile_effects.iter().filter(|(_, e)| e.is_plain_water()).collect();
+            plain.sort_by(|a, b| a.0.cmp(b.0));
+            // The noise images first, so that the effects can borrow them.
+            let mut loaded = Vec::new();
+            for (name, effect) in plain {
+                let noise = (|| -> anyhow::Result<image::RgbaImage> {
+                    let file = effect.noise_texture().context("no noise texture")?;
+                    Ok(image::open(self.install.resolve(file)?)?.to_rgba8())
+                })();
+                match noise {
+                    Ok(noise) => loaded.push((name.clone(), effect, noise)),
+                    Err(e) => log::warn!("water effect {name} left out: {e:#}"),
+                }
+            }
+            anyhow::ensure!(!loaded.is_empty(), "no water tile effect in the data");
             let shaders = unleashed_assets::shaders::GameShaders::new(&self.install)?;
             let (vert, frag) = shaders.pair("tiles-water-effect", "tiles-water-effect")?;
-            renderer.enable_water(
-                &vert,
-                &frag,
-                &unleashed_render::WaterEffect {
+            let effects: Vec<unleashed_render::WaterEffect> = loaded
+                .iter()
+                .map(|(name, effect, noise)| unleashed_render::WaterEffect {
+                    name,
                     uniforms: effect.uniforms(),
                     tick_scale: effect.tick_scale(),
                     noise: (noise.width(), noise.height(), noise.as_raw()),
-                },
-            )
+                })
+                .collect();
+            renderer.enable_water(&vert, &frag, &effects)?;
+            Ok(loaded.into_iter().map(|(name, _, _)| name).collect())
         })();
         match result {
-            Ok(()) => log::info!("water: the game's water shader"),
+            Ok(names) => {
+                log::info!("water: the game's water shader ({})", names.join(", "));
+                self.water_effects = names;
+            }
             Err(e) => log::warn!("water drawn as pictures: {e:#}"),
+        }
+    }
+
+    /// An entity's picture layers for a window (its default pose, direction and variation), cached. None when it has no
+    /// graphics, or they are not read yet. A car's is its running pose: the default pose leaves out its turret. An
+    /// inserter's picture has its arm (see `preview_arm`) over its platform; a splitter's (not a lane splitter's) has its belts under it (see
+    /// `preview_splitter_belts`).
+    pub fn entity_picture(&mut self, name: &str) -> Option<Vec<PictureLayer>> {
+        let db = self.db.as_ref()?;
+        let g = db.entities.get(name)?;
+        let car = g.mover.as_ref().is_some_and(|m| m.kind == MoverKind::Car);
+        let pose = if car { pose::RUNNING } else { Selector::default().pose };
+        let selector = Selector { pose, dir16: platform_dir16(0, g.inserter.is_some()), ..Default::default() };
+        let layers = Self::resolve_layers(db, &mut self.resolved, name, selector)?;
+        let own = layers.iter().cloned().map(PictureLayer::from);
+        if let Some(arm) = &g.inserter {
+            let (shadows, pieces) = preview_arm(arm);
+            return Some(shadows.into_iter().chain(own).chain(pieces).collect());
+        }
+        let splitter = db.building.entities.get(name).is_some_and(|b| b.kind == "splitter");
+        match &g.belt_under {
+            Some(under) if splitter => {
+                Some(preview_splitter_belts(under).into_iter().map(PictureLayer::from).chain(own).collect())
+            }
+            _ => Some(own.collect()),
         }
     }
 
     /// A prototype's mover animations, if it has any (characters, units, cars).
     pub fn mover_anims(&self, name: &str) -> Option<Arc<unleashed_assets::MoverAnims>> {
         self.db.as_ref()?.entities.get(name)?.mover.clone()
+    }
+
+    /// The install the pictures are read from.
+    pub fn install(&self) -> Arc<Install> {
+        self.install.clone()
     }
 
     pub fn ready(&self) -> bool {
@@ -1570,6 +1724,7 @@ impl Graphics {
             BoxKind::Pair => db.cursor_pair.as_ref(),
             BoxKind::Power => db.cursor_power.as_ref(),
             BoxKind::NotAllowed => db.cursor_not_allowed.as_ref(),
+            BoxKind::Copy => db.cursor_copy.as_ref(),
         };
         if let Some(cursor) = cursor {
             let [x1, y1, x2, y2] = b;
@@ -1748,6 +1903,200 @@ impl Graphics {
             self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, tint, key, out);
         }
         self.db = Some(db);
+    }
+
+    /// Adds the quality mark of a building named `name` (a prototype's name) with selection box `sel` (tiles), in
+    /// `quality`: the quality's icon, every layer laid out in the square `highlight::quality_mark_square` gives (see
+    /// `icon_squares`), in `tint`. Nothing for a quality that draws no mark (normal), or without the building's data.
+    pub fn place_quality_mark(
+        &mut self,
+        name: &str,
+        quality: &str,
+        sel: [f64; 4],
+        tint: [f32; 4],
+        sub: u16,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let Some(db) = self.db.take() else { return };
+        if let (Some(layers), Some(building)) = (db.quality_marks.get(quality), db.building.entities.get(name)) {
+            let square = quality_mark_square(sel, building.quality_mark);
+            let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, (square[0] * 256.0) as i64, sub);
+            self.push_icon(layers, square, tint, key, out);
+        }
+        self.db = Some(db);
+    }
+
+    /// Adds the held preview's quality mark, as `place_quality_mark` does, then puts it after the preview's own
+    /// sprites (`order_preview_mark`): `display` when the preview is out of reach.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_preview_quality_mark(
+        &mut self,
+        name: &str,
+        quality: &str,
+        sel: [f64; 4],
+        tint: [f32; 4],
+        display: bool,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let start = out.len();
+        self.place_quality_mark(name, quality, sel, tint, 0, out);
+        order_preview_mark(out, start, display);
+    }
+
+    /// Adds the upgrade mark of an entity at (`x`, `y`) (1/256 tiles) marked for an upgrade to `target` (its
+    /// prototype's name) in `quality` (None: normal), with sort key `sub`. It is the arrow (`upgrade_mark`), the
+    /// target's item icon (of the first item that places it) in the square `upgrade_icon_square` gives, and the
+    /// target's quality mark when its quality draws one. Without an item there is no icon, and no quality mark: the
+    /// arrow alone. Each part is left out when the database has no picture for it.
+    pub fn place_upgrade_mark(
+        &mut self,
+        x: i64,
+        y: i64,
+        target: Option<&str>,
+        quality: Option<&str>,
+        sub: u16,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let Some(db) = self.db.take() else { return };
+        if let Some(layer) = &db.upgrade_mark {
+            let (centre, key) = deconstruction_mark_at(x, y, layer.shift, sub);
+            self.push_layer(&layer.rect, centre, layer.size_tiles(), 0.0, [1.0; 4], key, out);
+            let item = target.and_then(|t| db.building.placed_by.get(t)).and_then(|items| items.first());
+            if let Some(icon) = item.and_then(|i| db.gui.icons.get(i)) {
+                self.push_icon(icon, upgrade_icon_square(x, y, layer.shift), [1.0; 4], key, out);
+                if let Some(marks) = quality.and_then(|q| db.quality_marks.get(q)) {
+                    self.push_icon(marks, upgrade_quality_square(x, y), [1.0; 4], key, out);
+                }
+            }
+        }
+        self.db = Some(db);
+    }
+
+    /// Adds Alt mode's icons of building `b` (see `alt_icons::pieces`): each piece in the `EntityInfo` layer at the
+    /// building's position, in the pieces' order, with the piece's index as the last part of its key. So a building
+    /// further down lies over one behind it, and within it the blots lie under the icons, the signs and arrows over
+    /// those, and the quality marks over all. Returns whether `b` has an icon, sign or arrow to draw, loaded or not.
+    /// Nothing is drawn without the database, and an item without a picture leaves its place empty.
+    pub fn place_alt(&mut self, b: &Building, out: &mut Vec<(SortKey, SpriteInstance)>) -> bool {
+        let Some(db) = self.db.take() else { return false };
+        let pieces = alt_icons::pieces(b, db.alt_icons.get(b.name));
+        let shown = alt_icons::shows_icons(&pieces);
+        let (x, y) = (b.x as f64 / 256.0, b.y as f64 / 256.0);
+        for (i, piece) in pieces.iter().enumerate() {
+            let key = (OBJECT_PASS, RenderLayer::EntityInfo, b.y, b.x, u16::try_from(i).unwrap_or(u16::MAX));
+            let at = [x + piece.centre[0], y + piece.centre[1]];
+            let start = out.len();
+            self.place_alt_piece(&db, piece, at, key, out);
+            // The game filters these icons when they are drawn larger than their picture (SPRITE_SMOOTH).
+            for (_, sprite) in &mut out[start..] {
+                sprite.flags |= SPRITE_SMOOTH;
+            }
+        }
+        self.db = Some(db);
+        shown
+    }
+
+    /// Adds one piece of Alt mode's icons at `at` (tiles), with sort key `key`. A picture that isn't in the database
+    /// is left out.
+    fn place_alt_piece(
+        &mut self,
+        db: &GraphicsDb,
+        piece: &Piece,
+        at: [f64; 2],
+        key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let side = piece.side;
+        let square = [at[0] - side / 2.0, at[1] - side / 2.0, at[0] + side / 2.0, at[1] + side / 2.0];
+        match piece.pict {
+            Pict::Blot => {
+                if let Some(layer) = &db.entity_info_dark_background {
+                    self.push_scaled(layer, at, side, 0.0, key, out);
+                }
+            }
+            Pict::Sign => {
+                if let Some(layer) = &db.filter_blacklist {
+                    self.push_scaled(layer, at, side, 0.0, key, out);
+                }
+            }
+            Pict::Arrow => {
+                if let Some(layer) = &db.indication_arrow {
+                    let turn = f32::from(piece.turn) * std::f32::consts::FRAC_PI_2;
+                    // The arrow's visible middle is on its place; its sprite is moved forward to make up for its picture.
+                    let height = f64::from(layer.size_tiles()[1]) * side;
+                    let offset = alt_icons::arrow_sprite_offset(piece.turn, height);
+                    let centre = [at[0] + offset[0], at[1] + offset[1]];
+                    self.push_scaled(layer, centre, side, turn, key, out);
+                }
+            }
+            Pict::Item(name) => {
+                if let Some(layers) = db.gui.icons.get(name) {
+                    self.push_icon(layers, square, [1.0; 4], key, out);
+                }
+            }
+            Pict::Recipe(name) => {
+                if let Some(layers) = db.gui.recipe_icons.get(name) {
+                    self.push_icon(layers, square, [1.0; 4], key, out);
+                }
+            }
+            Pict::Fluid(name) => {
+                if let Some(layers) = db.gui.fluid_icons.get(name) {
+                    self.push_icon(layers, square, [1.0; 4], key, out);
+                }
+            }
+            Pict::Quality(quality) => {
+                // A quality's own icon, of any quality (normal too), not its mark.
+                if let Some(look) = db.gui.qualities.get(quality) {
+                    self.push_icon(&look.icon, square, [1.0; 4], key, out);
+                }
+            }
+            Pict::QualityMark(quality) => {
+                if let Some(layers) = db.quality_marks.get(quality) {
+                    self.push_icon(layers, alt_icons::quality_square(at, side), [1.0; 4], key, out);
+                }
+            }
+            Pict::AnyQuality => {
+                // The sprite is fitted to 32 pixels first, so that it fills the mark's square.
+                let square = alt_icons::quality_square(at, side);
+                if let Some(layer) = db.gui.any_quality.first() {
+                    let fitted = crate::inventory::fit(layer, 32.0);
+                    self.push_icon(std::slice::from_ref(&fitted), square, [1.0; 4], key, out);
+                }
+            }
+        }
+    }
+
+    /// Adds a picture of `layer` at `at` (tiles, plus its shift), `side` times its own size, turned `rotation` radians
+    /// clockwise. Its size is its sprite's, so `side` 1 draws it as it is.
+    fn push_scaled(
+        &mut self,
+        layer: &Layer,
+        at: [f64; 2],
+        side: f64,
+        rotation: f32,
+        key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        let centre = (at[0] + f64::from(layer.shift[0]), at[1] + f64::from(layer.shift[1]));
+        let size = layer.size_tiles().map(|s| s * side as f32);
+        self.push_layer(&layer.rect, centre, size, rotation, layer.tint, key, out);
+    }
+
+    /// Adds an icon's layers in the square `square` (x1, y1, x2, y2 in tiles), each as `icon_squares` lays it out,
+    /// with sort key `key` for all of them (in their order).
+    fn push_icon(
+        &mut self,
+        layers: &[Layer],
+        square: [f64; 4],
+        tint: [f32; 4],
+        key: SortKey,
+        out: &mut Vec<(SortKey, SpriteInstance)>,
+    ) {
+        for (layer, (layer_square, layer_tint)) in layers.iter().zip(icon_squares(layers, square, tint)) {
+            let centre = ((layer_square[0] + layer_square[2]) / 2.0, (layer_square[1] + layer_square[3]) / 2.0);
+            let size = [(layer_square[2] - layer_square[0]) as f32, (layer_square[3] - layer_square[1]) as f32];
+            self.push_layer(&layer.rect, centre, size, 0.0, layer_tint, key, out);
+        }
     }
 
     /// Adds a damaged building's health bar: one pip per entry of `pips`, from `corner` (the bottom left corner
@@ -2146,6 +2495,52 @@ fn deconstruction_mark_at(x: i64, y: i64, shift: [f32; 2], sub: u16) -> ((f64, f
     (centre, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, x, sub))
 }
 
+/// The square (x1, y1, x2, y2 in tiles) of the quality mark of an upgrade target on an entity at (`x`, `y`)
+/// (1/256 tiles): see `UPGRADE_QUALITY_CORNER` and `UPGRADE_QUALITY_SIDE`.
+fn upgrade_quality_square(x: i64, y: i64) -> [f64; 4] {
+    let x1 = x as f64 / 256.0 + UPGRADE_QUALITY_CORNER[0];
+    let y2 = y as f64 / 256.0 + UPGRADE_QUALITY_CORNER[1];
+    [x1, y2 - UPGRADE_QUALITY_SIDE, x1 + UPGRADE_QUALITY_SIDE, y2]
+}
+
+/// The square (x1, y1, x2, y2 in tiles) of the item icon of an upgrade target on an entity at (`x`, `y`) (1/256
+/// tiles): `UPGRADE_ICON_SIDE` tiles, centred on the entity's position plus the arrow's `shift`, as the arrow is.
+fn upgrade_icon_square(x: i64, y: i64, shift: [f32; 2]) -> [f64; 4] {
+    let (cx, cy) = (x as f64 / 256.0 + f64::from(shift[0]), y as f64 / 256.0 + f64::from(shift[1]));
+    let half = UPGRADE_ICON_SIDE / 2.0;
+    [cx - half, cy - half, cx + half, cy + half]
+}
+
+/// Each layer of an icon in the square `square` (x1, y1, x2, y2 in tiles), as `Ui::icon` lays it out: the layer's own
+/// square (its top left corner moved by its shift, its size at its own scale, see `Layer::icon_box`) and its tint
+/// times `tint`. In the icon's order.
+fn icon_squares(layers: &[Layer], square: [f64; 4], tint: [f32; 4]) -> Vec<([f64; 4], [f32; 4])> {
+    let side = square[2] - square[0];
+    layers
+        .iter()
+        .map(|layer| {
+            let ([dx, dy], [w, h]) = layer.icon_box(side);
+            let (x1, y1) = (square[0] + dx, square[1] + dy);
+            let layer_tint = std::array::from_fn(|c| layer.tint[c] * tint[c]);
+            ([x1, y1, x1 + w, y1 + h], layer_tint)
+        })
+        .collect()
+}
+
+/// Puts the held preview's quality mark `out[start..]` after the preview's own sprites `out[..start]`: in their pass
+/// and layer, on the row `PREVIEW_MARK_ROW`, so it draws over them and under the collision marks and cursor boxes.
+/// Out of reach (`display`) it blends as the preview does (`display_placed`).
+fn order_preview_mark(out: &mut Vec<(SortKey, SpriteInstance)>, start: usize, display: bool) {
+    for (key, _) in &mut out[start..] {
+        key.0 = OBJECT_PASS;
+        key.1 = RenderLayer::AirObject;
+        key.2 = PREVIEW_MARK_ROW;
+    }
+    if display {
+        display_placed(out, start);
+    }
+}
+
 /// Moves the build preview's sprites `out[start..]` to the display pass: blended in display values after
 /// the objects (the out-of-reach preview, see `SPRITE_DISPLAY`). Its shadows are dropped: a faint preview
 /// casts none.
@@ -2309,6 +2704,7 @@ mod tests {
     use serde_json::json;
     use unleashed_assets::machines::{ModulePart, ModuleVisuals};
     use unleashed_assets::wires::{WireLook, WireStyle};
+    use unleashed_protocol::{AltFilter, AltView};
 
     use super::*;
 
@@ -2332,7 +2728,7 @@ mod tests {
 
     #[test]
     fn a_range_circle_is_a_disc_round_its_centre_in_the_colour_above_the_decals_and_under_the_resources() {
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         let colour = [0.05, 0.1, 0.05, 0.15];
         let mut out = Vec::new();
         g.place_disc([3.5, -2.25], 15.0, colour, &mut out);
@@ -2686,7 +3082,7 @@ mod tests {
                 "wall_patch": tinted("gate-patch.png", [0.25, 0.25, 0.25, 1.0]),
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         g
@@ -2722,7 +3118,7 @@ mod tests {
                 ],
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         g
@@ -2779,7 +3175,7 @@ mod tests {
 
     /// A graphics database with one item `gear` whose variations are the given layer lists, every picture ready.
     fn ground_item_graphics(variations: Vec<Vec<Layer>>) -> Graphics {
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         for layer in variations.iter().flatten() {
             g.regions.insert(
                 layer.rect.clone(),
@@ -2865,7 +3261,7 @@ mod tests {
                 "window_bounding_box": [[-1.0, -2.0], [1.0, 0.0]],
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         g
@@ -2899,7 +3295,7 @@ mod tests {
                 "connection_patches_disconnected": sheet("open.png", [0.3, 0.3, 0.3, 1.0]),
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         ready_variations(&mut g, &dump["reactor"]["reactor"]["connection_patches_connected"], 2);
@@ -2948,7 +3344,7 @@ mod tests {
                 "pictures_lower": [leaf("lower.png")],
             }},
         }}});
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_leaves(&mut g, &dump);
         let mut out = Vec::new();
@@ -3153,6 +3549,60 @@ mod tests {
         assert!(rotation.abs() < 1e-6);
     }
 
+    /// A one-tile picture of `kind` (a 32 by 32 image at scale 1).
+    fn tile_picture(kind: LayerKind) -> Layer {
+        let rect = SpriteRect { file: "p.png".into(), x: 0, y: 0, w: 32, h: 32 };
+        Layer {
+            rect,
+            scale: 1.0,
+            shift: [0.0; 2],
+            kind,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            anim: None,
+            render_layer: None,
+            mirrored: false,
+        }
+    }
+
+    #[test]
+    fn an_inserter_preview_arm_is_its_shadows_then_its_two_pieces_straight_up() {
+        let arm = InserterArm {
+            hand_base: tile_picture(LayerKind::Normal),
+            hand_open: tile_picture(LayerKind::Normal),
+            hand_closed: tile_picture(LayerKind::Normal),
+            hand_base_shadow: Some(tile_picture(LayerKind::Shadow)),
+            hand_open_shadow: Some(tile_picture(LayerKind::Shadow)),
+            hand_closed_shadow: None,
+            pickup: [0.0, -1.0],
+            drop: [0.0, 1.2],
+            rotation_speed: 0.01,
+            extension_speed: 0.03,
+        };
+        let (shadows, pieces) = preview_arm(&arm);
+        assert_eq!((shadows.len(), pieces.len()), (2, 2), "two shadows; the base piece and the hand piece");
+        assert!(shadows.iter().all(|l| l.layer.tint == [1.0, 1.0, 1.0, SHADOW_STRENGTH]), "as dark as in the world");
+        let out = [shadows, pieces].concat();
+        assert!(out.iter().all(|l| l.layer.kind == LayerKind::Normal), "the shadows are drawn by the preview too");
+        // The shadows lie on the ground, from the base (0, 0) to the hand (0, -1): their middles at -0.5.
+        assert_eq!(out[0].layer.shift, [0.0, -0.5]);
+        assert_eq!(out[0].height, Some(1.0), "the straight arm's shadow is as long as the way to the hand");
+        assert_eq!(out[1].layer.shift, [0.0, -0.5], "the empty hand's shadow ends at the hand");
+        // The pieces rise from the base to the elbow and to the hand, straight up: no turn, so no sideways shift.
+        for PictureLayer { layer: piece, .. } in &out[2..] {
+            assert!(piece.shift[0].abs() < 1e-6, "a north arm stands straight");
+            assert!(piece.shift[1] < 0.05 && piece.shift[1] > -1.0, "between the base and the hand: {:?}", piece.shift);
+        }
+        // The hand piece ends at the hand, whatever its picture's length.
+        let hand = &out[3];
+        let tip = hand.layer.shift[1] - hand.height.unwrap() / 2.0;
+        assert!((tip + 1.0).abs() < 1e-6, "the hand's tip is at the pickup place: {tip}");
+        let bare = InserterArm { hand_base_shadow: None, hand_open_shadow: None, ..arm };
+        assert!(preview_arm(&bare).0.is_empty(), "no shadows, no shadow layers");
+    }
+
     #[test]
     fn splitter_belts_lie_across_an_east_facing_splitter() {
         // East (dir16 4): the two tiles are half a tile north and south of its position.
@@ -3256,6 +3706,22 @@ mod tests {
         assert_eq!(key, (OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, 256 * 3 + 128, 4));
         let (centre, _) = deconstruction_mark_at(0, 0, [0.25, -0.5], 0);
         assert_eq!(centre, (0.25, -0.5));
+    }
+
+    #[test]
+    fn an_upgrade_targets_quality_mark_sits_0_34_left_and_0_36_above_the_entity() {
+        let close = |got: [f64; 4], want: [f64; 4]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+        // At (0, 0) the square covers x -0.34 to -0.04 and y -0.66 to -0.36.
+        assert!(close(upgrade_quality_square(0, 0), [-0.34, -0.66, -0.04, -0.36]));
+        // At (3, -2) tiles it moves with the entity.
+        assert!(close(upgrade_quality_square(256 * 3, -256 * 2), [2.66, -2.66, 2.96, -2.36]));
+    }
+
+    #[test]
+    fn an_upgrade_arrow_and_its_icon_sit_on_the_entitys_position_plus_the_arrows_shift() {
+        // The arrow's shift moves both the arrow and the icon, which are centred there.
+        let (centre, _) = deconstruction_mark_at(256 * 4, 256, [0.0, -0.71875], 0);
+        assert_eq!(centre, (4.0, 1.0 - 0.71875));
     }
 
     #[test]
@@ -3363,6 +3829,144 @@ mod tests {
         assert_eq!(out[1].1.tint, [1.0, 0.5, 1.0, 1.0]);
     }
 
+    /// A `Graphics` whose Alt-mode pictures are all loaded: the blot, the sign, the arrow and the any-quality sprite,
+    /// and one 32 pixel picture for every item, recipe, fluid and quality the tests name. Each is a copy of the arrow;
+    /// the any-quality one has the size and scale of the game's.
+    fn alt_graphics() -> Graphics {
+        let pic = |file: &str| json!({"filename": file, "width": 32, "height": 32});
+        let dump = json!({"utility-sprites": {"default": {
+            "entity_info_dark_background": pic("blot.png"), "filter_blacklist": pic("sign.png"),
+            "indication_arrow": pic("arrow.png"),
+        }}});
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
+        let mut db = GraphicsDb::from_dump(&dump);
+        let layer = db.indication_arrow.clone().expect("the arrow");
+        let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
+        let mut rects = vec![layer.rect.clone()];
+        rects.extend(db.entity_info_dark_background.iter().chain(&db.filter_blacklist).map(|l| l.rect.clone()));
+        db.gui.icons.insert("iron-plate".into(), vec![layer.clone()]);
+        db.gui.icons.insert("gear".into(), vec![layer.clone()]);
+        db.gui.recipe_icons.insert("gear".into(), vec![layer.clone()]);
+        // As the game's: 64 pixels at scale 0.25, so half a tile until it is fitted to its square.
+        let mut any = layer.clone();
+        (any.rect.w, any.rect.h, any.scale) = (64, 64, 0.25);
+        db.gui.any_quality = vec![any];
+        db.gui.qualities.insert(
+            "normal".into(),
+            unleashed_assets::gui::Quality {
+                icon: vec![layer.clone()],
+                colour: [1.0; 4],
+                level: 0,
+                order: "a".into(),
+                draws_mark: false,
+            },
+        );
+        db.quality_marks.insert("rare".into(), vec![layer.clone()]);
+        for layers in db.gui.icons.values().chain(db.gui.qualities.values().map(|q| &q.icon)) {
+            rects.extend(layers.iter().map(|l| l.rect.clone()));
+        }
+        rects.extend(db.gui.any_quality.iter().map(|l| l.rect.clone()));
+        for r in rects {
+            g.regions.insert(r, Region::Ready(region));
+        }
+        g.db = Some(db);
+        g
+    }
+
+    /// A filter of `name` in `quality` (None: normal), in the comparator `=`.
+    fn filter(name: &str, quality: Option<&str>) -> AltFilter {
+        AltFilter { name: name.into(), quality: quality.map(str::to_owned), comparator: "=".into() }
+    }
+
+    /// A building at the origin facing north, showing `view`, with the sides of its selection box.
+    fn alt_building(view: &AltView) -> alt_icons::Building<'_> {
+        alt_icons::Building {
+            x: 0,
+            y: 0,
+            name: "test-building",
+            dir: 0,
+            sel: [-1.0, -1.0, 1.0, 1.0],
+            view: Some(view),
+            chest: &[],
+            fluid: None,
+            machine: None,
+            rows: &[],
+        }
+    }
+
+    #[test]
+    fn alt_mode_icons_are_smooth_and_nothing_else_is_drawn_with_the_flag() {
+        let mut g = alt_graphics();
+        let view = AltView::Recipe { recipe: "gear".into(), quality: Some("rare".into()) };
+        let mut out = Vec::new();
+        assert!(g.place_alt(&alt_building(&view), &mut out), "a recipe icon is shown");
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|(_, s)| s.flags & SPRITE_SMOOTH != 0), "every Alt-mode sprite is smooth");
+        // A picture of the game's own objects, which is not Alt mode's, is drawn without the flag.
+        let mut plain = Vec::new();
+        let arrow = g.db.as_ref().and_then(|db| db.indication_arrow.clone()).expect("the arrow");
+        let key = (OBJECT_PASS, RenderLayer::Object, 0, 0, 0);
+        g.push_layer(&arrow.rect, (0.0, 0.0), [1.0, 1.0], 0.0, [1.0; 4], key, &mut plain);
+        assert!(!plain.is_empty(), "the picture is drawn");
+        assert!(plain.iter().all(|(_, s)| s.flags & SPRITE_SMOOTH == 0), "another picture is not");
+    }
+
+    #[test]
+    fn an_any_quality_mark_fills_its_square() {
+        let mut g = alt_graphics();
+        let view = AltView::Filters { filters: vec![filter("gear", Some(""))], blacklist: false };
+        let mut out = Vec::new();
+        g.place_alt(&alt_building(&view), &mut out);
+        // The mark is the last sprite: 0.467 of the icon's drawn side (0.9 of 1), so 0.4203 square.
+        let (_, mark) = out.last().expect("the any-quality mark");
+        assert!((mark.size[0] - 0.4203).abs() < 1e-3 && (mark.size[1] - 0.4203).abs() < 1e-3, "{:?}", mark.size);
+        // Its left and bottom edges are 0.489 of the drawn side from the icon's middle.
+        let [x, y] = corner_of(mark);
+        assert!((x + 0.4401).abs() < 1e-3 && (y - 0.0198).abs() < 1e-3, "({x}, {y})");
+    }
+
+    /// A sprite's north-west corner in tiles.
+    fn corner_of(s: &SpriteInstance) -> [f32; 2] {
+        [s.tile[0] as f32 + s.offset[0], s.tile[1] as f32 + s.offset[1]]
+    }
+
+    #[test]
+    fn a_splitters_arrow_is_moved_forward_by_its_pictures_sink() {
+        let mut g = alt_graphics();
+        let view = AltView::Splitter {
+            filter: None,
+            input: unleashed_protocol::Side::Left,
+            output: unleashed_protocol::Side::None,
+        };
+        let mut out = Vec::new();
+        assert!(g.place_alt(&alt_building(&view), &mut out), "the input's arrow is shown");
+        assert_eq!(out.len(), 1);
+        let s = &out[0].1;
+        // The building's icon scale is 1, so the arrow is one tile square, with its visible middle at (-0.5, 0.25).
+        assert!((s.size[0] - 1.0).abs() < 1e-4 && (s.size[1] - 1.0).abs() < 1e-4, "{:?}", s.size);
+        let [x, y] = corner_of(s);
+        assert!((x + 1.0).abs() < 1e-4 && (y - (0.25 - 3.0 / 64.0 - 0.5)).abs() < 1e-4, "({x}, {y})");
+    }
+
+    #[test]
+    fn a_normal_quality_alone_is_drawn_with_its_own_picture_at_0_875() {
+        let mut g = alt_graphics();
+        let view = AltView::Filters { filters: vec![filter("", Some("normal"))], blacklist: false };
+        let mut out = Vec::new();
+        assert!(g.place_alt(&alt_building(&view), &mut out), "the quality's icon is shown");
+        let picture = out.iter().find(|(_, s)| (s.size[0] - 0.875).abs() < 1e-3).expect("the quality's picture");
+        assert!((picture.1.size[1] - 0.875).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_building_whose_icons_have_no_picture_is_not_shown() {
+        let mut g = alt_graphics();
+        let view = AltView::Filters { filters: vec![], blacklist: true };
+        let mut out = Vec::new();
+        assert!(!g.place_alt(&alt_building(&view), &mut out), "an empty blacklist shows nothing");
+        assert!(out.is_empty());
+    }
+
     /// A `Graphics` with one inserter (plain pictures, 32 pixels square) whose every picture is "loaded".
     fn inserter_graphics() -> Graphics {
         let pic = |file: &str| json!({"filename": file, "width": 32, "height": 32});
@@ -3375,7 +3979,7 @@ mod tests {
         }}, "utility-sprites": {"default": {
             "indication_line": pic("line.png"), "indication_arrow": pic("arrow.png"),
         }}});
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         let db = GraphicsDb::from_dump(&dump);
         let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
         let ent = db.entities.get("inserter").expect("the inserter");
@@ -3470,7 +4074,7 @@ mod tests {
 
     #[test]
     fn a_gap_is_one_picture_per_tile_strictly_between_the_entrance_and_the_partner() {
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         let gap = Layer {
             rect: SpriteRect { file: std::sync::Arc::from("gap.png"), x: 0, y: 0, w: 32, h: 32 },
             scale: 1.0,
@@ -3517,7 +4121,7 @@ mod tests {
             radius_picture: HashMap::from([("pole".to_string(), picture.clone())]),
             ..Default::default()
         };
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.regions
             .insert(picture.rect.clone(), Region::Ready(AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] }));
         g.db = Some(GraphicsDb { power, ..Default::default() });
@@ -3560,7 +4164,7 @@ mod tests {
         };
         let (copper, shadow) = (strip("copper.png"), strip("shadow.png"));
         let look = |strip: &Layer| WireLook { strip: strip.clone(), sag: vec![0.0; 33] };
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         let db = GraphicsDb {
             wires: Some(WireStyle { copper: look(&copper), shadow: look(&shadow) }),
             ..Default::default()
@@ -3781,7 +4385,7 @@ mod tests {
                 "fluid_indication_arrow_both_ways": pic("arrow-both.png"),
             }},
         });
-        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
         g.db = Some(GraphicsDb::from_dump(&dump));
         ready_fluid_pictures(&mut g);
         g
@@ -4055,5 +4659,111 @@ mod tests {
         let mut out = Vec::new();
         assert!(g.place(&alone, &mut out));
         assert_eq!(fluid_sprites(&out).len(), 1, "the picture only");
+    }
+
+    /// A `Graphics` with the upgrade mark (a 32 pixel arrow with a shift), an iron chest that places an item of the same
+    /// name, and the quality "rare" whose icon has two layers: a whole one, and a small one shifted to the lower left.
+    /// Every picture is loaded.
+    fn upgrade_graphics() -> Graphics {
+        let dump = json!({
+            "utility-sprites": {"default": {"upgrade_mark": {
+                "filename": "upgrade.png", "width": 32, "height": 32, "shift": [0.0, -0.71875]}}},
+            "quality": {"rare": {"color": [1.0, 0.0, 0.0], "level": 3, "icons": [
+                {"icon": "big.png", "icon_size": 32},
+                {"icon": "small.png", "icon_size": 16, "scale": 1.0, "shift": [8, -8], "tint": [1.0, 0.0, 0.0, 1.0]}
+            ]}},
+            "item": {"iron-chest": {"type": "item", "name": "iron-chest", "stack_size": 50,
+                "icon": "chest.png", "icon_size": 32, "place_result": "iron-chest"}},
+        });
+        let mut g = Graphics::new(Install { root: std::path::PathBuf::from("/nonexistent") }, "en".to_string());
+        let db = GraphicsDb::from_dump(&dump);
+        let region = AtlasRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
+        let mut rects = vec![db.upgrade_mark.as_ref().expect("the arrow").rect.clone()];
+        rects.extend(db.gui.icons["iron-chest"].iter().map(|l| l.rect.clone()));
+        rects.extend(db.quality_marks["rare"].iter().map(|l| l.rect.clone()));
+        for r in rects {
+            g.regions.insert(r, Region::Ready(region));
+        }
+        g.db = Some(db);
+        g
+    }
+
+    #[test]
+    fn an_upgrade_mark_is_the_arrow_and_the_items_icon_half_a_tile_on_the_arrows_centre() {
+        let mut g = upgrade_graphics();
+        let mut out = Vec::new();
+        g.place_upgrade_mark(256 * 3, -256 * 2, Some("iron-chest"), None, 0, &mut out);
+        assert_eq!(out.len(), 2, "the arrow and the icon's one layer");
+        let shift = g.db.as_ref().and_then(|db| db.upgrade_mark.as_ref()).expect("the arrow").shift;
+        let (ax, ay) = centre_of(&out[0].1);
+        assert!((ax - 3.0).abs() < 1e-6 && (ay - (-2.0 + f64::from(shift[1]))).abs() < 1e-6, "the arrow at {ax}, {ay}");
+        // The icon is 0.5 tiles square, centred where the arrow is.
+        assert!(out[1].1.size.iter().all(|s| (s - 0.5).abs() < 1e-6), "{:?}", out[1].1.size);
+        let (ix, iy) = centre_of(&out[1].1);
+        assert!((ix - ax).abs() < 1e-6 && (iy - ay).abs() < 1e-6, "the icon at {ix}, {iy}");
+    }
+
+    #[test]
+    fn a_target_without_an_item_shows_the_arrow_alone() {
+        let mut g = upgrade_graphics();
+        for target in [None, Some("no-such-entity")] {
+            let mut out = Vec::new();
+            g.place_upgrade_mark(0, 0, target, Some("rare"), 0, &mut out);
+            assert_eq!(out.len(), 1, "the arrow alone for {target:?}, with no quality mark");
+        }
+    }
+
+    #[test]
+    fn an_upgrade_targets_quality_mark_keeps_each_layer_its_own_size_and_shift() {
+        let mut g = upgrade_graphics();
+        let mut out = Vec::new();
+        g.place_upgrade_mark(0, 0, Some("iron-chest"), Some("rare"), 0, &mut out);
+        // The arrow, the icon, then the two layers of the quality's icon in their order.
+        assert_eq!(out.len(), 4);
+        // The whole layer fills the 0.3 square at (-0.34, -0.66): its centre is (-0.19, -0.51).
+        assert!(out[2].1.size.iter().all(|s| (s - 0.3).abs() < 1e-6), "{:?}", out[2].1.size);
+        let (x, y) = centre_of(&out[2].1);
+        assert!((x + 0.19).abs() < 1e-6 && (y + 0.51).abs() < 1e-6, "the whole layer at {x}, {y}");
+        // The small layer is half the square's size. Its shift is a quarter of the square (0.25 * 0.3 = 0.075): its
+        // top left corner moves to (-0.265, -0.735), so its centre is (-0.19, -0.66).
+        assert!(out[3].1.size.iter().all(|s| (s - 0.15).abs() < 1e-6), "{:?}", out[3].1.size);
+        let (x, y) = centre_of(&out[3].1);
+        assert!((x + 0.19).abs() < 1e-6 && (y + 0.66).abs() < 1e-6, "the small layer at {x}, {y}");
+        assert_eq!(out[3].1.tint, [1.0, 0.0, 0.0, 1.0], "the layer's own tint");
+    }
+
+    #[test]
+    fn the_upgrade_icon_is_half_a_tile_centred_on_the_entity_plus_the_shift() {
+        let square = upgrade_icon_square(256 * 3, -256 * 2, [0.0, -0.71875]);
+        assert!((square[2] - square[0] - 0.5).abs() < 1e-9 && (square[3] - square[1] - 0.5).abs() < 1e-9);
+        assert!(((square[0] + square[2]) / 2.0 - 3.0).abs() < 1e-9);
+        assert!(((square[1] + square[3]) / 2.0 + 2.71875).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_held_preview_mark_sorts_after_the_preview_in_reach_and_out_of_reach() {
+        // A machine's body on the object layer, and a belt's ground piece (the preview moves it to the object pass).
+        let machine = ((OBJECT_PASS, RenderLayer::Object, 3 * 256, 2 * 256, 0), SpriteInstance::default());
+        let belt = ((0, RenderLayer::TransportBeltEndings, 5 * 256, 2 * 256, 0), SpriteInstance::default());
+        for piece in [machine, belt] {
+            for display in [false, true] {
+                let mut out = vec![piece];
+                tint_placed(&mut out, 0, [0.5, 1.0, 0.5, 0.6], Some(RenderLayer::AirObject), true);
+                if display {
+                    display_placed(&mut out, 0);
+                }
+                let mark_start = out.len();
+                out.push(((OBJECT_PASS, RenderLayer::AirObject, i64::MIN + 1, 0, 0), SpriteInstance::default()));
+                order_preview_mark(&mut out, mark_start, display);
+                let (mark_key, mark_sprite) = out[mark_start];
+                for (key, sprite) in &out[..mark_start] {
+                    assert!(*key < mark_key, "the mark after the preview's {key:?}");
+                    assert_eq!(key.0, mark_key.0, "the same pass");
+                    assert_eq!(key.1, mark_key.1, "the same layer");
+                    assert_eq!((sprite.flags & SPRITE_DISPLAY) != 0, display);
+                }
+                assert_eq!(mark_sprite.flags, if display { SPRITE_DISPLAY } else { 0 }, "the same blending");
+            }
+        }
     }
 }
