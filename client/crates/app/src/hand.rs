@@ -732,6 +732,7 @@ mod tests {
             tile_rules: Vec::new(),
             mirrors,
             chiral_half,
+            two_directions: chiral_half,
             related_underground: None,
             max_distance: 0,
             quality_mark: 1.0,

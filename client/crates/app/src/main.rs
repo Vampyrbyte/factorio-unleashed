@@ -2176,7 +2176,9 @@ impl App {
         // the hand flips first.
         for (control, vertical) in [(Control::FlipHorizontal, false), (Control::FlipVertical, true)] {
             if kb.pressed(control, input, mods) {
-                if game.area.flip(vertical) {
+                let refused =
+                    |proto: u32| game.world.entity_protos.get(&proto).is_some_and(|p| area::flip_refused(&p.kind));
+                if game.area.flip(vertical, refused) {
                     continue;
                 }
                 let hovered = game.hovered.map(|h| h.target);

@@ -169,10 +169,11 @@ pub fn floor_boxes(tool: Tool, area: [f64; 4], floors: &[Floor], entity_taken: b
 }
 
 /// The four edges of a border `width` pixels wide drawn inside the rectangle `rect` (`[x1, y1, x2, y2]`, pixels): top,
-/// bottom, left and right, each as `[x1, y1, x2, y2]`.
+/// bottom, left and right, each as `[x, y, width, height]` for `Ui::fill`.
 pub fn border(rect: [f64; 4], width: f64) -> [[f64; 4]; 4] {
     let [x1, y1, x2, y2] = rect;
-    [[x1, y1, x2, y1 + width], [x1, y2 - width, x2, y2], [x1, y1, x1 + width, y2], [x2 - width, y1, x2, y2]]
+    let (w, h) = (x2 - x1, y2 - y1);
+    [[x1, y1, w, width], [x1, y2 - width, w, width], [x1, y1, width, h], [x2 - width, y1, width, h]]
 }
 
 /// The border colour of a drag: the tool's, or with Shift the deconstruction tool's unmarking one.
@@ -211,6 +212,16 @@ fn snap_axis(v: f64, size: u32) -> f64 {
 pub struct Flips {
     pub mirrors: bool,
     pub chiral_half: bool,
+}
+
+/// The prototype types a copy can't be flipped with: the game refuses to flip them in a blueprint (a train stop is
+/// measured; the other types are as the brief has them).
+const FLIP_REFUSED: [&str; 7] =
+    ["rail-signal", "rail-chain-signal", "train-stop", "locomotive", "cargo-wagon", "fluid-wagon", "artillery-wagon"];
+
+/// Whether a copy holding a prototype of type `kind` can't be flipped (see `AreaHand::flip`).
+pub fn flip_refused(kind: &str) -> bool {
+    FLIP_REFUSED.contains(&kind)
 }
 
 /// The copy's entities as a paste puts them: first flipped when `mirror` (x negated, the direction reflected, and
@@ -410,10 +421,16 @@ impl AreaHand {
         true
     }
 
-    /// Flips the held copy: left to right, or top to bottom (`vertical`). Returns whether there was a copy to flip.
-    pub fn flip(&mut self, vertical: bool) -> bool {
+    /// Flips the held copy: left to right, or top to bottom (`vertical`). Returns whether there was a copy to flip. A
+    /// copy with a prototype `refused` says can't be flipped stays as it is, with one log line, and still counts as
+    /// flipped, so that nothing behind the key flips either.
+    pub fn flip(&mut self, vertical: bool, refused: impl Fn(u32) -> bool) -> bool {
         if !self.holds_clip() {
             return false;
+        }
+        if self.clip.as_ref().is_some_and(|c| c.entities.iter().any(|e| refused(e.proto))) {
+            log::info!("area: a copy with a train stop or rolling stock in it can't be flipped");
+            return true;
         }
         self.mirror = !self.mirror;
         self.dir = if vertical { (24 - self.dir) % 16 } else { (16 - self.dir) % 16 };
@@ -816,10 +833,24 @@ mod tests {
         hand.answer(three());
         assert!(hand.take_clip());
         hand.rotate(false);
-        hand.flip(false);
+        hand.flip(false, |_| false);
         hand.put_away();
         assert!(hand.take_clip());
         assert_eq!((hand.dir, hand.mirror), (12, true), "Q and Ctrl + V keep the turn and flip");
+    }
+
+    #[test]
+    fn a_copy_with_a_refused_type_is_not_flipped_but_the_key_still_counts() {
+        let mut hand = AreaHand::default();
+        hand.answer(clip(vec![ent(1, 0, 0, 2), ent(5, 256, 0, 0)], [2, 1]));
+        hand.take_clip();
+        let refused = |proto: u32| proto == 5;
+        assert!(hand.flip(false, refused), "the key is taken, so nothing behind it flips");
+        assert_eq!((hand.dir, hand.mirror), (0, false), "the copy stays as it was");
+        assert!(hand.flip(false, |_| false), "a copy without one flips");
+        assert_eq!((hand.dir, hand.mirror), (0, true));
+        assert!(flip_refused("train-stop") && flip_refused("cargo-wagon"));
+        assert!(!flip_refused("assembling-machine") && !flip_refused("chest"));
     }
 
     #[test]
@@ -827,7 +858,7 @@ mod tests {
         let mut hand = AreaHand::default();
         assert!(!hand.take_clip());
         assert!(!hand.rotate(false));
-        assert!(!hand.flip(true));
+        assert!(!hand.flip(true, |_| false));
         assert_eq!(hand.held, None);
     }
 
@@ -837,7 +868,7 @@ mod tests {
         hand.answer(three());
         hand.take_clip();
         hand.rotate(true);
-        hand.flip(true);
+        hand.flip(true, |_| false);
         hand.answer(three());
         assert_eq!((hand.dir, hand.mirror), (0, false));
     }
@@ -863,9 +894,9 @@ mod tests {
         hand.answer(three());
         hand.take_clip();
         hand.rotate(false);
-        hand.flip(false);
+        hand.flip(false, |_| false);
         assert_eq!((hand.dir, hand.mirror), (12, true), "east-west takes east to west");
-        hand.flip(true);
+        hand.flip(true, |_| false);
         assert_eq!((hand.dir, hand.mirror), (12, false), "top to bottom keeps west, and un-mirrors");
     }
 
@@ -878,8 +909,8 @@ mod tests {
         for _ in 0..4 {
             hand.rotate(false);
         }
-        hand.flip(false);
-        hand.flip(false);
+        hand.flip(false, |_| false);
+        hand.flip(false, |_| false);
         assert_eq!((hand.dir, hand.mirror), (0, false), "the turns and flips cancel out");
         let c = hand.clip.as_ref().unwrap();
         assert_eq!(turned(c, hand.dir, hand.mirror, |_| Flips::default()), start.entities);
@@ -1223,7 +1254,7 @@ mod tests {
     fn a_border_has_its_four_edges_inside_the_rectangle() {
         assert_eq!(
             border([10.0, 20.0, 50.0, 60.0], 2.0),
-            [[10.0, 20.0, 50.0, 22.0], [10.0, 58.0, 50.0, 60.0], [10.0, 20.0, 12.0, 60.0], [48.0, 20.0, 50.0, 60.0]]
+            [[10.0, 20.0, 40.0, 2.0], [10.0, 58.0, 40.0, 2.0], [10.0, 20.0, 2.0, 40.0], [48.0, 20.0, 2.0, 40.0]]
         );
     }
 

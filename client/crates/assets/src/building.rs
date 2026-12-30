@@ -58,6 +58,8 @@ pub struct BuildProto {
     pub mirrors: bool,
     /// A storage tank with `two_direction_only`: flipping only moves it between facing north and facing east.
     pub chiral_half: bool,
+    /// Any prototype with `two_direction_only`: it stands the same way half a turn round (its directions go by eighths).
+    pub two_directions: bool,
     /// Transport belts: `related_underground_belt` (the underground a drag crosses obstacles with).
     pub related_underground: Option<String>,
     /// Underground belts: `max_distance` (the farthest exit from the entrance, in tiles); 0 otherwise.
@@ -297,6 +299,7 @@ fn build_proto(dump: &Value, kind: &str, proto: &Value) -> Option<BuildProto> {
     ];
     let mask = mask_value(dump, kind, proto);
     let flag_of = |key: &str| mask.and_then(|m| m.get(key)).and_then(Value::as_bool).unwrap_or(false);
+    let two_direction_only = proto.get("two_direction_only").and_then(Value::as_bool) == Some(true);
     let tile_rules = proto
         .get("tile_buildability_rules")
         .and_then(Value::as_array)
@@ -325,7 +328,8 @@ fn build_proto(dump: &Value, kind: &str, proto: &Value) -> Option<BuildProto> {
         not_self: flag_of("not_colliding_with_itself"),
         tile_rules,
         mirrors: proto.get("use_mirroring").and_then(Value::as_bool).unwrap_or_else(|| mirrors_by_default(kind, proto)),
-        chiral_half: kind == "storage-tank" && proto.get("two_direction_only").and_then(Value::as_bool) == Some(true),
+        chiral_half: kind == "storage-tank" && two_direction_only,
+        two_directions: two_direction_only,
         related_underground: proto
             .get("related_underground_belt")
             .and_then(Value::as_str)
@@ -679,6 +683,8 @@ mod tests {
         assert!(entity(&db, "tank").chiral_half);
         assert!(!entity(&db, "tank-any").chiral_half, "without two_direction_only");
         assert!(!entity(&db, "fake-tank").chiral_half, "only a storage tank");
+        assert!(entity(&db, "fake-tank").two_directions, "any type with two_direction_only");
+        assert!(!entity(&db, "tank-any").two_directions);
         assert!(!entity(&db, "tank").mirrors, "a tank doesn't mirror");
     }
 

@@ -12,8 +12,8 @@ use unleashed_assets::{
     BeltShape, CapsuleLook, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose,
 };
 use unleashed_protocol::{
-    BeltSimMsg, Clip, ClipEntity, Command, Connection, FIXED_ONE, FloorItem, Flying, GunSlot, Guns, HeldStack, ItemId,
-    NetEvent, Role, ServerMsg, Shot, Target,
+    BeltSimMsg, Clip, ClipEntity, Command, Connection, EntityRecord, FIXED_ONE, FloorItem, Flying, GunSlot, Guns,
+    HeldStack, ItemId, NetEvent, Role, ServerMsg, Shot, Target,
 };
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
@@ -37,7 +37,7 @@ use crate::hand::{Hand, HandStack, Pipette, Slot, Slots, count};
 use crate::health_bar;
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
-use crate::joints::{E, Joints, N, S, W, heat_pipe_piece, pipe_piece, sides_led_into, wall_piece};
+use crate::joints::{E, Joints, N, S, W, heat_pipe_piece, pipe_piece, side_towards, sides_led_into, wall_piece};
 use crate::lighting::{self, LitLamp};
 use crate::machines::{MachineLook, gate_frame};
 use crate::movers::{Aim, GunPose, MoverLook, aim_orientation, gun_pose, mover_look};
@@ -2841,6 +2841,7 @@ impl Game {
                     self.hand.mirror,
                     look,
                     preview_mark,
+                    None,
                 );
                 // An underground that would pair shows the gap to its partner, the partner's tile boxed.
                 // The gap is the belt's (or pipe's) picture, turned the way the belt runs, and tinted
@@ -2892,19 +2893,19 @@ impl Game {
                 (Some(at), Some(t), Some(clip), Some(footprint)) if self.area.held == Some(Held::Clip) => {
                     let spot = area::snap(at, footprint);
                     g.db.as_ref()
-                        .map(|d| copy_pieces(&self.world, &d.building, clip, self.area.dir, self.area.mirror, spot, &t))
-                        .map(|pieces| (spot, pieces))
+                        .map(|d| copy_pieces(&self.world, d, clip, self.area.dir, self.area.mirror, spot, &t))
+                        .map(|draw| (spot, draw))
                 }
                 _ => None,
             };
-            if let Some((spot, pieces)) = copy {
-                let (entities, looks): (Vec<ClipEntity>, Vec<PreviewLook>) = pieces.into_iter().unzip();
+            if let Some((spot, draw)) = copy {
                 // The belts go in first, so that each joins the others as well as the world's.
-                add_copy_belts(&mut self.ghost_belts, &self.world, &entities, spot);
-                for (e, look) in entities.iter().zip(looks) {
+                add_copy_belts(&mut self.ghost_belts, &self.world, &draw.entities, spot);
+                for (i, e) in draw.entities.iter().enumerate() {
                     let Some(proto) = self.world.entity_protos.get(&e.proto) else { continue };
                     let (x, y) = copy_place(spot, e);
                     let pos = [x as f64 / FIXED_ONE, y as f64 / FIXED_ONE];
+                    let look = draw.looks[i];
                     // A quality mark as the held item's is, in Alt mode, on everything but movers.
                     let mark = e
                         .quality
@@ -2925,6 +2926,7 @@ impl Game {
                         e.mirror,
                         look,
                         mark,
+                        Some((draw.joined[i], &draw.joints)),
                     );
                 }
             }
@@ -3464,6 +3466,7 @@ fn place_held_entity(
     mirror: bool,
     look: PreviewLook,
     mark: Option<([f64; 4], &str, [f32; 4])>,
+    joins: Option<(u8, &Joints)>,
 ) {
     let preview_start = out.len();
     let x = (pos[0] * FIXED_ONE).round() as i64;
@@ -3477,14 +3480,17 @@ fn place_held_entity(
     // connections round it (its neighbours keep their own pieces). A held wall or gate is drawn alone,
     // and a held gate takes its direction's picture.
     let held_joint = matches!(kind.as_str(), "pipe" | "infinity-pipe" | "heat-pipe");
-    let (piece, wall) = if held_joint {
-        let joined = match g.db.as_ref() {
-            Some(db) => held_joined(world, db, &kind, x, y),
-            None => 0,
-        };
-        joint_looks(&kind, x, y, dir, joined, joints)
-    } else {
-        joint_looks(&kind, x, y, dir, 0, &Joints::default())
+    let (piece, wall) = match joins {
+        // A copy's entity: the sides it joins were worked out for the copy (see `join_copy`).
+        Some((joined, copy_joints)) => joint_looks(&kind, x, y, dir, joined, copy_joints),
+        None if held_joint => {
+            let joined = match g.db.as_ref() {
+                Some(db) => held_joined(world, db, &kind, x, y),
+                None => 0,
+            };
+            joint_looks(&kind, x, y, dir, joined, joints)
+        }
+        None => joint_looks(&kind, x, y, dir, 0, &Joints::default()),
     };
     // A held pipe draws no fluid pictures: its pieces are the whole look.
     let fluid = match kind.as_str() {
@@ -3544,6 +3550,19 @@ fn copy_place(spot: [f64; 2], e: &ClipEntity) -> (i64, i64) {
     ((spot[0] * FIXED_ONE).round() as i64 + e.x, (spot[1] * FIXED_ONE).round() as i64 + e.y)
 }
 
+/// A copy's entity at its drawn place, as the world keeps an entity: `spot` (tiles) is the copy's middle.
+fn copy_entity(e: &ClipEntity, spot: [f64; 2]) -> Entity {
+    let (x, y) = copy_place(spot, e);
+    let record = EntityRecord { unit: 0, proto: e.proto, x, y, dir: e.dir, extra: None };
+    Entity { mirror: e.mirror, belt_output: e.exit, ..Entity::from(&record) }
+}
+
+/// A prototype's name and building data, when the world and the building data both know it.
+fn build_of<'a>(world: &'a World, db: &'a BuildDb, proto: u32) -> Option<(&'a str, &'a BuildProto)> {
+    let name = world.entity_protos.get(&proto)?.name.as_str();
+    Some((name, db.entities.get(name)?))
+}
+
 /// Adds the belts of a held copy to `belts` at `spot` (tiles), each by its kind and direction, so they join one another
 /// and the belts round them as they would once placed. `entities` are the copy's turned entities (see `copy_pieces`).
 fn add_copy_belts(belts: &mut crate::belts::Belts, world: &World, entities: &[ClipEntity], spot: [f64; 2]) {
@@ -3554,14 +3573,20 @@ fn add_copy_belts(belts: &mut crate::belts::Belts, world: &World, entities: &[Cl
     }
 }
 
-/// Whether an entity of prototype `proto` stands at (`x`, `y`) (1/256 tiles) facing `dir`, or a ghost of it does. Only
-/// the chunk of the place is looked at.
-fn stands(world: &World, proto: u32, x: i64, y: i64, dir: u8) -> bool {
+/// Whether an entity of prototype `proto` stands at (`x`, `y`) (1/256 tiles) facing `dir`, or a ghost of it does. An
+/// underground belt counts only at the same end (`exit`), and a prototype with `two_directions` stands the same way
+/// half a turn round (its directions compared by eighths). Only the chunk of the place is looked at.
+fn stands(world: &World, proto: u32, x: i64, y: i64, dir: u8, exit: bool, two_directions: bool) -> bool {
     let size = 256 * CHUNK_SIZE as i64;
     let key = (x.div_euclid(size) as i32, y.div_euclid(size) as i32);
     world.chunks.get(&key).is_some_and(|chunk| {
         chunk.entities.iter().any(|e| {
-            e.x == x && e.y == y && e.dir == dir && ((e.ghost.is_none() && e.proto == proto) || e.ghost == Some(proto))
+            let same_way = if two_directions { e.dir % 8 == dir % 8 } else { e.dir == dir };
+            e.x == x
+                && e.y == y
+                && same_way
+                && e.belt_output == exit
+                && ((e.ghost.is_none() && e.proto == proto) || e.ghost == Some(proto))
         })
     })
 }
@@ -3580,38 +3605,162 @@ fn copy_look(stands: bool, verdict: Verdict, t: &PreviewTints) -> PreviewLook {
 
 /// How a prototype takes a flip of a copy, from the building data (nothing for a prototype it doesn't know).
 fn flips_of(world: &World, db: &BuildDb, proto: u32) -> Flips {
-    world
-        .entity_protos
-        .get(&proto)
-        .and_then(|p| db.entities.get(&p.name))
-        .map(|b| Flips { mirrors: b.mirrors, chiral_half: b.chiral_half })
+    build_of(world, db, proto)
+        .map(|(_, b)| Flips { mirrors: b.mirrors, chiral_half: b.chiral_half })
         .unwrap_or_default()
 }
 
-/// The entities of a held copy that a paste would build at `spot` (tiles): turned and flipped as the hand has them
-/// (one turn of the copy per frame), each with its look (see `copy_look`). Entities whose prototype the world or the
-/// building data doesn't know are left out. Their places stay offsets from the copy's middle (see `copy_place`).
+/// The crafting machines: a copy's pipe doesn't join one, as the use of a copy's machine isn't known.
+const COPY_MACHINES: [&str; 3] = ["assembling-machine", "furnace", "rocket-silo"];
+
+/// A held copy as a frame draws it: the entities a paste would build here (turned and flipped, the ones whose prototype
+/// the world and the building data know), with the look of each, the sides each joins, and the joints those are drawn
+/// with (see `join_copy`). The lists are in the same order. Places are offsets from the copy's middle (`copy_place`).
+struct CopyDraw {
+    entities: Vec<ClipEntity>,
+    looks: Vec<PreviewLook>,
+    joined: Vec<u8>,
+    joints: Joints,
+}
+
+/// The world's entities in the chunks the copy's entities lie in, and one more on each side: what can join them.
+fn chunks_round<'w>(w: &'w World, ents: &[Entity]) -> Vec<&'w Entity> {
+    let (Some(lo), Some(hi)) = (
+        ents.iter().map(|e| [e.x, e.y]).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1])]),
+        ents.iter().map(|e| [e.x, e.y]).reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])]),
+    ) else {
+        return Vec::new();
+    };
+    let size = 256 * CHUNK_SIZE as i64;
+    let (x1, y1) = (lo[0].div_euclid(size) as i32 - 1, lo[1].div_euclid(size) as i32 - 1);
+    let (x2, y2) = (hi[0].div_euclid(size) as i32 + 1, hi[1].div_euclid(size) as i32 + 1);
+    (x1..=x2)
+        .flat_map(|cx| (y1..=y2).map(move |cy| (cx, cy)))
+        .filter_map(|key| w.chunks.get(&key))
+        .flat_map(|chunk| chunk.entities.iter())
+        .collect()
+}
+
+/// The tile (1/256 tiles, as the joints key them) an entity lies in.
+fn tile_of(e: &Entity) -> (i64, i64) {
+    (e.x.div_euclid(256), e.y.div_euclid(256))
+}
+
+/// The sides a copy's wall or gate on tile `t` joins: the copy's walls beside it (the low bits), and its gates beside
+/// it (the high bits), a gate joining on the two sides its line runs across (a vertical gate, the north and south).
+fn copy_wall_joined(walls: &HashSet<(i64, i64)>, gates: &HashMap<(i64, i64), bool>, t: (i64, i64)) -> u8 {
+    [(N, 0, -1, true), (E, 1, 0, false), (S, 0, 1, true), (W, -1, 0, false)].into_iter().fold(
+        0,
+        |mut joined, (side, dx, dy, along_vertical)| {
+            let next = (t.0 + dx, t.1 + dy);
+            if walls.contains(&next) {
+                joined |= side;
+            }
+            if gates.get(&next) == Some(&along_vertical) {
+                joined |= side << 4;
+            }
+            joined
+        },
+    )
+}
+
+/// The prototype kind of an entity, from the world's prototypes ("" for one it doesn't know).
+fn kind_of<'a>(w: &'a World, e: &Entity) -> &'a str {
+    w.entity_protos.get(&e.proto).map_or("", |p| p.kind.as_str())
+}
+
+/// Works out the joins of a held copy's entities at their drawn places (`ents`; each one's `joined` is set), and gives
+/// the joints they are drawn with. A pipe joins the fluid connections that lead into it, from the world and from the
+/// copy (but not a crafting machine's), as a held pipe does (`held_joined`). A wall or gate joins only the copy's walls
+/// and gates. The world's pipes are in the joints too, so a copy's pipe sees the straight pipes beside it.
+fn join_copy(w: &World, db: &GraphicsDb, ents: &mut [Entity]) -> Joints {
+    let world_ents = chunks_round(w, ents);
+    // The fluid ends that lead into each place, for a held pipe and for a held heat pipe.
+    let mut fluid: HashMap<(i64, i64), u8> = HashMap::new();
+    let mut heat: HashMap<(i64, i64), u8> = HashMap::new();
+    let note = |map: &mut HashMap<(i64, i64), u8>, held: &str, e: &Entity, proto: &EntityProto| {
+        for (next, d) in held_ends(db, held, e, proto) {
+            let at = ((next[0] * FIXED_ONE).round() as i64, (next[1] * FIXED_ONE).round() as i64);
+            *map.entry(at).or_insert(0) |= side_towards(d);
+        }
+    };
+    for e in world_ents.iter().copied() {
+        if let Some(proto) = w.entity_protos.get(&e.ghost.unwrap_or(e.proto)) {
+            note(&mut fluid, "pipe", e, proto);
+            note(&mut heat, "heat-pipe", e, proto);
+        }
+    }
+    for e in ents.iter() {
+        let kind = kind_of(w, e);
+        if let Some(proto) = w.entity_protos.get(&e.proto).filter(|_| !COPY_MACHINES.contains(&kind)) {
+            note(&mut fluid, "pipe", e, proto);
+            note(&mut heat, "heat-pipe", e, proto);
+        }
+    }
+    let mut walls = HashSet::new();
+    let mut gates = HashMap::new();
+    for e in ents.iter() {
+        match kind_of(w, e) {
+            "wall" => {
+                walls.insert(tile_of(e));
+            }
+            "gate" => {
+                gates.insert(tile_of(e), matches!(dir4(e.dir), 0 | 2));
+            }
+            _ => {}
+        }
+    }
+    for e in ents.iter_mut() {
+        e.joined = match kind_of(w, e) {
+            "pipe" | "infinity-pipe" => fluid.get(&(e.x, e.y)).copied().unwrap_or(0),
+            "heat-pipe" => heat.get(&(e.x, e.y)).copied().unwrap_or(0),
+            "wall" | "gate" => copy_wall_joined(&walls, &gates, tile_of(e)),
+            _ => 0,
+        };
+    }
+    let mut joints = Joints::default();
+    let states = HashMap::new();
+    for e in world_ents.iter().copied().filter(|e| matches!(kind_of(w, e), "pipe" | "infinity-pipe")) {
+        joints.add_entity(e, &w.entity_protos, &states);
+    }
+    for e in ents.iter() {
+        joints.add_entity(e, &w.entity_protos, &states);
+    }
+    joints
+}
+
+/// The copy as a frame draws it, from the copy's entities turned and flipped as the hand has them, at `spot` (tiles).
+/// The turning is done once a frame (see `CopyDraw`).
 fn copy_pieces(
     world: &World,
-    db: &BuildDb,
+    db: &GraphicsDb,
     clip: &Clip,
     dir: u8,
     mirror: bool,
     spot: [f64; 2],
     t: &PreviewTints,
-) -> Vec<(ClipEntity, PreviewLook)> {
-    area::turned(clip, dir, mirror, |proto| flips_of(world, db, proto))
+) -> CopyDraw {
+    let build = &db.building;
+    let entities: Vec<ClipEntity> = area::turned(clip, dir, mirror, |p| flips_of(world, build, p))
         .into_iter()
-        .filter_map(|e| {
-            let proto = world.entity_protos.get(&e.proto)?;
-            let build = db.entities.get(&proto.name)?;
-            let (x, y) = copy_place(spot, &e);
-            let at = [x as f64 / FIXED_ONE, y as f64 / FIXED_ONE];
-            let verdict = placement::check(world, db, &proto.name, build, at, e.dir, None, None, e.quality.as_deref());
-            let look = copy_look(stands(world, e.proto, x, y, e.dir), verdict, t);
-            Some((e, look))
+        .filter(|e| build_of(world, build, e.proto).is_some())
+        .collect();
+    let mut ents: Vec<Entity> = entities.iter().map(|e| copy_entity(e, spot)).collect();
+    let joints = join_copy(world, db, &mut ents);
+    let looks = entities
+        .iter()
+        .zip(&ents)
+        .map(|(e, ent)| {
+            let Some((name, bp)) = build_of(world, build, e.proto) else {
+                return copy_look(false, Verdict::Blocked, t);
+            };
+            let at = [ent.x as f64 / FIXED_ONE, ent.y as f64 / FIXED_ONE];
+            let verdict = placement::check(world, build, name, bp, at, e.dir, None, None, e.quality.as_deref());
+            let there = stands(world, e.proto, ent.x, ent.y, e.dir, e.exit, bp.two_directions);
+            copy_look(there, verdict, t)
         })
-        .collect()
+        .collect();
+    CopyDraw { entities, looks, joined: ents.iter().map(|e| e.joined).collect(), joints }
 }
 
 /// Whether a prototype of type `kind` is a mover (a car, a spider vehicle or rolling stock, by type). Movers get no quality mark, on the
@@ -4687,6 +4836,7 @@ mod tests {
             tile_rules: vec![],
             mirrors: false,
             chiral_half: false,
+            two_directions: false,
             related_underground: None,
             max_distance: 0,
             quality_mark: 1.0,
@@ -4942,14 +5092,14 @@ mod tests {
         // A ghost is an entity-ghost (9) standing for the building 7.
         let ghost = ent(2, 9, 4.0, 2.0, 4, Some(7));
         world.chunks.insert((0, 0), Chunk { tiles: vec![], entities: vec![chest, ghost] });
-        assert!(stands(&world, 3, 256, 512, 0), "the building itself");
-        assert!(!stands(&world, 3, 256, 512, 4), "facing another way");
-        assert!(!stands(&world, 3, 512, 512, 0), "another place");
-        assert!(!stands(&world, 4, 256, 512, 0), "another building");
-        assert!(stands(&world, 7, 1024, 512, 4), "a ghost of it");
-        assert!(!stands(&world, 7, 1024, 512, 0), "a ghost facing another way");
-        assert!(!stands(&world, 9, 1024, 512, 4), "the ghost's own prototype is not the building");
-        assert!(!stands(&world, 3, 40 * 256, 0, 0), "a chunk with nothing in it");
+        assert!(stands(&world, 3, 256, 512, 0, false, false), "the building itself");
+        assert!(!stands(&world, 3, 256, 512, 4, false, false), "facing another way");
+        assert!(!stands(&world, 3, 512, 512, 0, false, false), "another place");
+        assert!(!stands(&world, 4, 256, 512, 0, false, false), "another building");
+        assert!(stands(&world, 7, 1024, 512, 4, false, false), "a ghost of it");
+        assert!(!stands(&world, 7, 1024, 512, 0, false, false), "a ghost facing another way");
+        assert!(!stands(&world, 9, 1024, 512, 4, false, false), "the ghost's own prototype is not the building");
+        assert!(!stands(&world, 3, 40 * 256, 0, 0, false, false), "a chunk with nothing in it");
     }
 
     #[test]
@@ -4968,6 +5118,63 @@ mod tests {
         assert_eq!(copy_look(false, Verdict::TooFar, &t).tint, t.not_buildable, "never the too-far tint");
         let look = copy_look(false, Verdict::Buildable, &t);
         assert!(look.animated && !look.marks && !look.display);
+    }
+
+    #[test]
+    fn a_copy_underground_stands_only_at_the_same_end_and_a_two_directions_one_half_a_turn_round() {
+        let mut world = World::default();
+        let underground = Entity { belt_output: true, ..ent(1, 5, 1.0, 1.0, 0, None) };
+        let tank = ent(1, 6, 3.0, 1.0, 0, None);
+        world.chunks.insert((0, 0), Chunk { tiles: vec![], entities: vec![underground, tank] });
+        assert!(stands(&world, 5, 256, 256, 0, true, false), "the same end");
+        assert!(!stands(&world, 5, 256, 256, 0, false, false), "the other end");
+        assert!(stands(&world, 6, 768, 256, 8, false, true), "half a turn round, as its eighth");
+        assert!(!stands(&world, 6, 768, 256, 4, false, true), "a quarter turn is another way");
+        assert!(!stands(&world, 6, 768, 256, 8, false, false), "without two_directions, half a turn is another way");
+    }
+
+    /// A copy's entity of prototype `proto` on tile (`tx`, `ty`) facing `dir`, placed as `copy_entity` places it.
+    fn copy_ent(proto: u32, tx: i64, ty: i64, dir: u8) -> Entity {
+        let record = EntityRecord { unit: 0, proto, x: tx * 256 + 128, y: ty * 256 + 128, dir, extra: None };
+        Entity::from(&record)
+    }
+
+    #[test]
+    fn a_copy_of_four_pipes_joins_its_neighbours_and_the_ends_are_one_sided() {
+        let (w, db) = held_world(vec![]);
+        let mut row: Vec<Entity> = (0..4).map(|x| copy_ent(1, x, 0, 0)).collect();
+        join_copy(&w, &db, &mut row);
+        let joined: Vec<u8> = row.iter().map(|e| e.joined).collect();
+        assert_eq!(joined, vec![E, E | W, E | W, W], "two ends, two middles");
+    }
+
+    #[test]
+    fn a_copy_pipe_joins_a_pipe_of_the_world_beside_it() {
+        let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false)]);
+        let mut pipe = vec![copy_ent(1, 0, 0, 0)];
+        join_copy(&w, &db, &mut pipe);
+        assert_eq!(pipe[0].joined, W, "the world's pipe on its west");
+    }
+
+    #[test]
+    fn a_copy_of_walls_joins_each_other_and_a_lone_wall_joins_nothing() {
+        let (mut w, db) = held_world(vec![]);
+        w.entity_protos.insert(6, proto("stone-wall", "wall"));
+        w.entity_protos.insert(7, proto("gate", "gate"));
+        let mut row = vec![copy_ent(6, 0, 0, 0), copy_ent(6, 1, 0, 0), copy_ent(6, 2, 0, 0)];
+        join_copy(&w, &db, &mut row);
+        let joined: Vec<u8> = row.iter().map(|e| e.joined).collect();
+        assert_eq!(joined, vec![E, E | W, W]);
+        assert_eq!(wall_piece(joined[1]), "straight_horizontal");
+        assert_eq!(wall_piece(joined[0]), "ending_right");
+        let mut lone = vec![copy_ent(6, 5, 0, 0)];
+        join_copy(&w, &db, &mut lone);
+        assert_eq!(wall_piece(lone[0].joined), "single");
+        // A vertical gate under a wall: the wall joins it on the south, in the gates' bits, and the gate joins the wall.
+        let mut pair = vec![copy_ent(6, 0, 0, 0), copy_ent(7, 0, 1, 0)];
+        join_copy(&w, &db, &mut pair);
+        assert_eq!(pair[0].joined, S << 4, "the gate on its south, in the high bits");
+        assert_eq!(pair[1].joined, N, "the wall on its north");
     }
 
     #[test]
@@ -5331,6 +5538,7 @@ mod tests {
             tile_rules: vec![],
             mirrors: false,
             chiral_half: false,
+            two_directions: false,
             related_underground: None,
             max_distance: 0,
             quality_mark: 1.0,

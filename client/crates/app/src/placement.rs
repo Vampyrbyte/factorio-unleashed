@@ -460,6 +460,7 @@ mod tests {
             tile_rules: vec![],
             mirrors: false,
             chiral_half: false,
+            two_directions: false,
             related_underground: None,
             max_distance: 0,
             quality_mark: 1.0,
