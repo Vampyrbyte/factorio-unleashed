@@ -132,6 +132,11 @@ Measured with Space Age: the game's right drag with an empty planner marks a nor
 
 In `planners.lua`, `fill_from_prototypes`: for each pair, one mapping for each quality that stands in the area under that name (entities and ghosts; `find_entities_filtered` in place of the two counts), in the order of the qualities' `level` and then name. Stopping at the first mapping refused stays. The planner's own mappings turned round (`reversed`) stay as they are. Test: a normal and an uncommon fast belt, `down` with `i: 0`, and each one's target has its own quality; and the same for a ghost of an uncommon one. The tests' existing downgrade checks still pass.
 
+For step 4b-2, with the upgrade planner's window (that is where a player sets mappings), from the review:
+
+- `reversed()` passes a planner's `to` on as `from` unchanged. With a quality in it there is no `comparator`, which the game refuses, so a right drag with such a planner marks nothing. Measure what the game's own right drag does with it first; then `comparator = "="` for a `to` with a quality, and a test.
+- The order of the qualities in `fill_from_prototypes` has no test that would catch a wrong one: add a rare belt, placed first.
+
 For step 4c, from the last review: `import_into` in the bridge calls `put_away` for `i == -1` even without `lib_keep`, so a refused string loses a temporary blueprint; check `lib_keep` first.
 
 ## Acceptance
