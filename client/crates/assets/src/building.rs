@@ -58,10 +58,18 @@ pub struct BuildProto {
     pub mirrors: bool,
     /// A storage tank with `two_direction_only`: flipping only moves it between facing north and facing east.
     pub chiral_half: bool,
+    /// Any prototype with `two_direction_only`: it stands the same way half a turn round (its directions go by eighths).
+    pub two_directions: bool,
     /// Transport belts: `related_underground_belt` (the underground a drag crosses obstacles with).
     pub related_underground: Option<String>,
     /// Underground belts: `max_distance` (the farthest exit from the entrance, in tiles); 0 otherwise.
     pub max_distance: u32,
+    /// The scale `s` of its quality mark, whose side is `0.5 * s` tiles (see [`quality_mark_scale`]).
+    pub quality_mark: f64,
+    /// Made by the player (the flag `player-creation`): the copy tool takes it, and the others don't.
+    pub player_made: bool,
+    /// It has a `minable` result: the deconstruction tool can mark it.
+    pub minable: bool,
 }
 
 /// The game's preview and ghost tints, RGBA 0-1, straight alpha.
@@ -71,6 +79,8 @@ pub struct PreviewTints {
     pub buildable: [f32; 4],
     /// Drawn where it is blocked.
     pub not_buildable: [f32; 4],
+    /// Drawn where the same building or its ghost already stands the same way (`build_preview_tints.entity.ignorable`).
+    pub ignorable: [f32; 4],
     /// Drawn where it can go but is out of reach: the game's `buildable_too_far`, in straight alpha (see `straight`).
     pub too_far: [f32; 4],
     /// Drawn for a ghost: the game's light ghost blue, with the game's ghost alpha (about 0.63: a placed ghost
@@ -95,6 +105,7 @@ impl Default for PreviewTints {
         Self {
             buildable: [0.4, 1.0, 0.4, 1.0],
             not_buildable: [1.0, 0.4, 0.4, 1.0],
+            ignorable: [0.4, 0.4, 1.0, 1.0],
             too_far: straight([0.6, 0.6, 0.3, 0.1]),
             ghost,
             floor_buildable: straight([0.5, 1.0, 0.5, 0.5]),
@@ -130,6 +141,9 @@ pub struct BuildDb {
     pub cliffs: HashMap<String, HashMap<String, CliffBox>>,
     /// Tiles' collision layers, by name (empty for a tile without a mask).
     pub tile_layers: HashMap<String, HashSet<String>>,
+    /// The floors a player can mine, by tile name: a tile with a `minable` result. The value is false only for a
+    /// tile that can't be part of a blueprint (`can_be_part_of_blueprint` false). Other tiles aren't in it.
+    pub floors: HashMap<String, bool>,
     /// The preview and ghost tints.
     pub tints: PreviewTints,
 }
@@ -228,6 +242,10 @@ impl BuildDb {
         for (name, proto) in types.get("tile").and_then(Value::as_object).into_iter().flatten() {
             let mask = proto.get("collision_mask").map(layers).unwrap_or_default();
             db.tile_layers.insert(name.clone(), mask);
+            if proto.get("minable").is_some_and(|m| !m.is_null()) {
+                let in_blueprint = proto.get("can_be_part_of_blueprint").and_then(Value::as_bool) != Some(false);
+                db.floors.insert(name.clone(), in_blueprint);
+            }
         }
         for (name, proto) in types.get("cliff").and_then(Value::as_object).into_iter().flatten() {
             db.cliffs.insert(name.clone(), cliff_boxes(proto));
@@ -281,6 +299,7 @@ fn build_proto(dump: &Value, kind: &str, proto: &Value) -> Option<BuildProto> {
     ];
     let mask = mask_value(dump, kind, proto);
     let flag_of = |key: &str| mask.and_then(|m| m.get(key)).and_then(Value::as_bool).unwrap_or(false);
+    let two_direction_only = proto.get("two_direction_only").and_then(Value::as_bool) == Some(true);
     let tile_rules = proto
         .get("tile_buildability_rules")
         .and_then(Value::as_array)
@@ -309,14 +328,24 @@ fn build_proto(dump: &Value, kind: &str, proto: &Value) -> Option<BuildProto> {
         not_self: flag_of("not_colliding_with_itself"),
         tile_rules,
         mirrors: proto.get("use_mirroring").and_then(Value::as_bool).unwrap_or_else(|| mirrors_by_default(kind, proto)),
-        chiral_half: kind == "storage-tank" && proto.get("two_direction_only").and_then(Value::as_bool) == Some(true),
+        chiral_half: kind == "storage-tank" && two_direction_only,
+        two_directions: two_direction_only,
         related_underground: proto
             .get("related_underground_belt")
             .and_then(Value::as_str)
             .filter(|u| !u.is_empty())
             .map(String::from),
         max_distance: num(proto, "max_distance").map_or(0, |d| d.max(0.0) as u32),
+        quality_mark: quality_mark_scale(proto, size),
+        player_made: has("player-creation"),
+        minable: proto.get("minable").is_some_and(|m| !m.is_null()),
     })
+}
+
+/// A building's quality mark scale `s`: its `quality_indicator_scale` when it has one, else a third of the shorter
+/// side of its footprint in tiles, kept from 0.5 to 1.
+fn quality_mark_scale(proto: &Value, size: [u32; 2]) -> f64 {
+    num(proto, "quality_indicator_scale").unwrap_or_else(|| (f64::from(size[0].min(size[1])) / 3.0).clamp(0.5, 1.0))
 }
 
 /// Whether a prototype without `use_mirroring` mirrors (the prototype docs' defaults): inserters and mining
@@ -361,6 +390,7 @@ fn tints(dump: &Value) -> PreviewTints {
     };
     read(preview.and_then(|p| p.get("buildable")), &mut t.buildable);
     read(preview.and_then(|p| p.get("not_buildable")), &mut t.not_buildable);
+    read(preview.and_then(|p| p.get("ignorable")), &mut t.ignorable);
     let mut too_far = [0.6, 0.6, 0.3, 0.1];
     read(preview.and_then(|p| p.get("buildable_too_far")), &mut too_far);
     t.too_far = straight(too_far);
@@ -442,7 +472,8 @@ mod tests {
                 "build_preview_tints": {"entity": {
                     "buildable": [0.4, 1, 0.4, 1],
                     "not_buildable": [1, 0.4, 0.4, 1],
-                    "buildable_too_far": [0.6, 0.6, 0.3, 0.1]
+                    "buildable_too_far": [0.6, 0.6, 0.3, 0.1],
+                    "ignorable": [0.1, 0.5, 0.9, 1]
                 }, "tile": {
                     "buildable": [0.2, 0.8, 0.2, 0.5],
                     "ignorable": [0.1, 0.2, 0.9, 0.5]
@@ -516,6 +547,40 @@ mod tests {
         let under = entity(&db, "underground-belt");
         assert_eq!(under.related_underground, None);
         assert_eq!(under.max_distance, 5);
+    }
+
+    #[test]
+    fn a_quality_mark_takes_the_prototypes_scale_else_a_third_of_the_shorter_side() {
+        let bare = json!({});
+        assert_eq!(quality_mark_scale(&bare, [3, 3]), 1.0, "a third of 3 is 1");
+        assert!((quality_mark_scale(&bare, [2, 2]) - 2.0 / 3.0).abs() < 1e-9);
+        assert_eq!(quality_mark_scale(&bare, [1, 1]), 0.5, "a third of 1 is kept at least 0.5");
+        assert_eq!(quality_mark_scale(&bare, [4, 4]), 1.0, "and at most 1");
+        assert_eq!(quality_mark_scale(&bare, [2, 1]), 0.5, "the shorter side counts");
+        let scaled = json!({"quality_indicator_scale": 0.75});
+        assert_eq!(quality_mark_scale(&scaled, [1, 1]), 0.75, "the prototype's scale is used as it is");
+    }
+
+    #[test]
+    fn player_made_and_minable_come_from_the_flag_and_the_result() {
+        let mut dump = fixture();
+        dump["assembling-machine"]["tree"] = json!({
+            "collision_box": [[-0.4, -0.4], [0.4, 0.4]],
+            "flags": ["placeable-neutral"],
+            "minable": {"mining_time": 0.5}
+        });
+        dump["assembling-machine"]["no-result"] = json!({
+            "collision_box": [[-0.4, -0.4], [0.4, 0.4]],
+            "flags": ["player-creation"],
+            "minable": null
+        });
+        let db = BuildDb::from_dump(&dump);
+        let a = entity(&db, "assembling-machine-1");
+        assert!(a.player_made && !a.minable, "the flag makes it player-made, and no minable means no mining");
+        let tree = entity(&db, "tree");
+        assert!(!tree.player_made && tree.minable);
+        let none = entity(&db, "no-result");
+        assert!(none.player_made && !none.minable, "a null minable is none");
     }
 
     #[test]
@@ -618,6 +683,8 @@ mod tests {
         assert!(entity(&db, "tank").chiral_half);
         assert!(!entity(&db, "tank-any").chiral_half, "without two_direction_only");
         assert!(!entity(&db, "fake-tank").chiral_half, "only a storage tank");
+        assert!(entity(&db, "fake-tank").two_directions, "any type with two_direction_only");
+        assert!(!entity(&db, "tank-any").two_directions);
         assert!(!entity(&db, "tank").mirrors, "a tank doesn't mirror");
     }
 
@@ -656,6 +723,7 @@ mod tests {
         // The buildable tint is the preview's, not the plain building's (building_no_tint is white).
         assert!(near4(db.tints.buildable, [0.4, 1.0, 0.4, 1.0]));
         assert!(near4(db.tints.not_buildable, [1.0, 0.4, 0.4, 1.0]));
+        assert!(near4(db.tints.ignorable, [0.1, 0.5, 0.9, 1.0]), "the entity's ignorable, not straight");
         // The ghost is the shader ghost's colour, with the shimmer tint's alpha (0.629 in the game's dump).
         assert!(near4(db.tints.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 0.629]));
         // The preview's too-far tint, its colour taken out of its alpha (unclamped).
@@ -671,6 +739,7 @@ mod tests {
     fn the_default_tints_are_the_games() {
         let t = PreviewTints::default();
         assert!(near4(t.buildable, [0.4, 1.0, 0.4, 1.0]));
+        assert!(near4(t.ignorable, [0.4, 0.4, 1.0, 1.0]));
         assert!(near4(t.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 0.629]));
         assert!(t.too_far.iter().zip([6.0, 6.0, 3.0, 0.1]).all(|(x, y)| (x - y).abs() < 1e-4));
         // The floor defaults are the game's raw values, put through straight.
@@ -748,5 +817,19 @@ mod tests {
         assert!(near4(ghost, [15.0 / 255.0, 133.0 / 255.0, 1.0, 1.0]));
         assert_eq!(colour(&json!("red")), None);
         assert_eq!(colour(&json!([1.0, 0.5])), None);
+    }
+
+    #[test]
+    fn floors_are_the_minable_tiles_and_false_when_they_cant_be_in_a_blueprint() {
+        let dump = json!({"tile": {
+            "stone-path": {"minable": {"mining_time": 0.1}},
+            "concrete": {"minable": {"mining_time": 0.1}, "can_be_part_of_blueprint": false},
+            "grass-1": {"minable": null},
+            "water": {}
+        }});
+        let db = BuildDb::from_dump(&dump);
+        assert_eq!(db.floors.get("stone-path"), Some(&true));
+        assert_eq!(db.floors.get("concrete"), Some(&false), "a floor that can't be in a blueprint");
+        assert_eq!(db.floors.len(), 2, "a null minable and no minable at all are not floors");
     }
 }

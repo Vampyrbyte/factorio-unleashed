@@ -76,6 +76,20 @@ impl Layer {
         [self.rect.w as f32 * self.scale / PIXELS_PER_TILE, self.rect.h as f32 * self.scale / PIXELS_PER_TILE]
     }
 
+    /// Where this layer of an icon goes in a square box of side `side`: the offset of its top left corner from
+    /// the box's top left corner, and its size, in the box's units. An icon is one tile at scale 1, so the box is
+    /// `side` tiles (or `ICON * scale` pixels in a window). The shift moves the layer in steps of the whole box, and
+    /// the size is the picture's own at its scale.
+    pub fn icon_box(&self, side: f64) -> ([f64; 2], [f64; 2]) {
+        let offset = [f64::from(self.shift[0]) * side, f64::from(self.shift[1]) * side];
+        let per_tile = f64::from(PIXELS_PER_TILE);
+        let size = [
+            f64::from(self.rect.w) * f64::from(self.scale) * side / per_tile,
+            f64::from(self.rect.h) * f64::from(self.scale) * side / per_tile,
+        ];
+        (offset, size)
+    }
+
     /// The picture to show after `progress` ticks of animation at speed 1 (the first frame at 0):
     /// frame `floor(progress * speed)`, wrapping round the frames.
     pub fn rect_at(&self, progress: f64) -> &SpriteRect {
@@ -399,6 +413,9 @@ pub enum RenderLayer {
     Explosion,
     /// Projectiles in flight: above the explosions.
     Projectile,
+    /// Alt mode's icons over the buildings: their blots, icons, red signs and arrows (`entity-info-icon`). Under the
+    /// quality marks and the deconstruction and upgrade marks, which are in the air-object layer.
+    EntityInfo,
     AirObject,
 }
 
@@ -421,6 +438,7 @@ impl RenderLayer {
             "wires" | "wires-above" => Self::Wires,
             "explosion" => Self::Explosion,
             "projectile" => Self::Projectile,
+            "entity-info-icon" | "entity-info-icon-above" => Self::EntityInfo,
             "air-object" | "smoke" | "building-smoke" => Self::AirObject,
             _ => return None,
         })
@@ -1215,6 +1233,30 @@ mod tests {
     }
 
     #[test]
+    fn an_icon_layer_is_placed_by_its_shift_and_its_own_size_in_the_box() {
+        // A 16 pixel picture at scale 1 is half a tile; the shift is in whole boxes.
+        let small = Layer {
+            rect: SpriteRect { file: Arc::from("small.png"), x: 0, y: 0, w: 16, h: 16 },
+            scale: 1.0,
+            shift: [0.25, -0.25],
+            kind: LayerKind::Normal,
+            tint: [1.0; 4],
+            additive: false,
+            runtime_tint: false,
+            leaves: false,
+            anim: None,
+            render_layer: None,
+            mirrored: false,
+        };
+        let (offset, size) = small.icon_box(0.3);
+        assert!((offset[0] - 0.075).abs() < 1e-12 && (offset[1] + 0.075).abs() < 1e-12, "{offset:?}");
+        assert!((size[0] - 0.15).abs() < 1e-12 && (size[1] - 0.15).abs() < 1e-12, "{size:?}");
+        // In a 32 pixel box (one icon's pixels) the layer is 16 pixels, with its shift in pixels.
+        let (offset, size) = small.icon_box(32.0);
+        assert_eq!((offset, size), ([8.0, -8.0], [16.0, 16.0]));
+    }
+
+    #[test]
     fn strip_plays_forward_and_wraps() {
         let out = resolve_all(&strip(), Selector::default());
         assert_eq!(out.len(), 1);
@@ -1993,5 +2035,13 @@ mod tests {
         assert!(RenderLayer::Wires < RenderLayer::Explosion);
         assert!(RenderLayer::Explosion < RenderLayer::Projectile);
         assert!(RenderLayer::Projectile < RenderLayer::AirObject);
+    }
+
+    #[test]
+    fn alt_mode_icons_draw_over_the_buildings_and_under_the_air_objects() {
+        assert_eq!(RenderLayer::parse("entity-info-icon"), Some(RenderLayer::EntityInfo));
+        assert_eq!(RenderLayer::parse("entity-info-icon-above"), Some(RenderLayer::EntityInfo));
+        assert!(RenderLayer::Projectile < RenderLayer::EntityInfo);
+        assert!(RenderLayer::EntityInfo < RenderLayer::AirObject);
     }
 }

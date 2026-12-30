@@ -14,20 +14,34 @@ pub struct PoleDrag {
     candidate: Option<[f64; 2]>,
     /// The pole entity being dragged: a drag of another entity starts afresh.
     entity: String,
+    /// The pole's quality (None: normal): a drag of another quality starts afresh too.
+    quality: Option<String>,
     /// Whether the poles are ghosts: a change of it drops the candidate, which was for the other kind.
     ghost: bool,
 }
 
 impl PoleDrag {
-    /// A drag of poles called `entity` (a ghost or not) whose first pole is at `at` (tiles), with
-    /// wires that reach `reach` tiles.
-    pub fn start(at: [f64; 2], reach: f64, entity: &str, ghost: bool) -> Self {
-        Self { last: at, reach, candidate: None, entity: entity.to_string(), ghost }
+    /// A drag of poles called `entity` in `quality` (None: normal; a ghost or not) whose first pole is at `at`
+    /// (tiles), with wires that reach `reach` tiles.
+    pub fn start(at: [f64; 2], reach: f64, entity: &str, quality: Option<&str>, ghost: bool) -> Self {
+        Self {
+            last: at,
+            reach,
+            candidate: None,
+            entity: entity.to_string(),
+            quality: quality.map(str::to_string),
+            ghost,
+        }
     }
 
     /// The pole entity this drag is for.
     pub fn entity(&self) -> &str {
         &self.entity
+    }
+
+    /// The quality of the poles this drag is for (None: normal).
+    pub fn quality(&self) -> Option<&str> {
+        self.quality.as_deref()
     }
 
     /// Whether the drag's poles are ghosts now. A change drops the candidate spot, which was
@@ -69,7 +83,7 @@ mod tests {
 
     /// A drag of real poles called `pole-a`, started at [0.5, 0.5] with a reach of 7.5.
     fn start_drag() -> PoleDrag {
-        PoleDrag::start([0.5, 0.5], 7.5, "pole-a", false)
+        PoleDrag::start([0.5, 0.5], 7.5, "pole-a", None, false)
     }
 
     /// Steps the drag along `xs` (y 0.5) with every spot buildable or not as `buildable` says, and
@@ -80,14 +94,22 @@ mod tests {
 
     #[test]
     fn a_drag_keeps_the_entity_it_started_with() {
-        let drag = PoleDrag::start([0.5, 0.5], 7.5, "pole-a", true);
+        let drag = PoleDrag::start([0.5, 0.5], 7.5, "pole-a", None, true);
         assert_eq!(drag.entity(), "pole-a");
         assert_ne!(drag.entity(), "pole-b", "another entity is a new drag");
     }
 
     #[test]
+    fn a_drag_keeps_the_quality_it_started_with() {
+        let drag = PoleDrag::start([0.5, 0.5], 7.5, "pole-a", Some("rare"), false);
+        assert_eq!(drag.quality(), Some("rare"));
+        assert_ne!(drag.quality(), start_drag().quality(), "a normal pole is another drag");
+        assert_eq!(start_drag().quality(), None, "normal when none is given");
+    }
+
+    #[test]
     fn a_change_of_ghost_drops_the_candidate() {
-        let mut drag = PoleDrag::start([0.5, 0.5], 7.5, "pole-a", true);
+        let mut drag = PoleDrag::start([0.5, 0.5], 7.5, "pole-a", None, true);
         assert_eq!(drag.step([5.5, 0.5], true), None, "a ghost spot within reach");
         drag.set_ghost(false);
         assert_eq!(drag.step([8.5, 0.5], true), None, "the ghost candidate was dropped");
@@ -95,7 +117,7 @@ mod tests {
 
     #[test]
     fn the_same_ghost_flag_keeps_the_candidate() {
-        let mut drag = PoleDrag::start([0.5, 0.5], 7.5, "pole-a", true);
+        let mut drag = PoleDrag::start([0.5, 0.5], 7.5, "pole-a", None, true);
         assert_eq!(drag.step([5.5, 0.5], true), None);
         drag.set_ghost(true);
         assert_eq!(drag.step([8.5, 0.5], true), Some([5.5, 0.5]));
