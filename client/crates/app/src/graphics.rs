@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use anyhow::{Context, Result};
 use unleashed_assets::cursor::corner_places;
 use unleashed_assets::fluid::{self, Flow};
+use unleashed_assets::graphics::PIXELS_PER_TILE;
 use unleashed_assets::machines::STATUS_COUNT;
 use unleashed_assets::wires::{WirePiece, hang, sag_scale};
 use unleashed_assets::{
@@ -299,6 +300,14 @@ pub enum BoxKind {
     /// The copy box, round each thing an area copy or cut would take.
     Copy,
 }
+
+/// The pixels `[x, y, w, h]` of the largest corner's picture that a snap frame's dash is cut from: the top bar of
+/// the top-left corner.
+const SNAP_DASH: [u32; 4] = [16, 0, 36, 12];
+
+/// Most dashes drawn on one side of a snap frame. A side with more dashes than this has none, so a huge grid doesn't
+/// cost thousands of sprites a frame.
+const SNAP_DASHES_PER_SIDE: i64 = 512;
 
 /// A held inserter's markers, measured from the game (the data has none): drawn this far nearer the inserter
 /// than its pickup and drop points, at this share of the sprite's size. The line is inset `HELD_MARK_INSET_LINE`
@@ -1740,6 +1749,60 @@ impl Graphics {
                 for (i, (centre, rotation)) in corner_places(b, corner.shift).into_iter().enumerate() {
                     let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MAX, i64::MAX, sub + i as u16);
                     self.push_layer(&corner.rect, centre, corner.size_tiles(), rotation, corner.tint, key, out);
+                }
+            }
+        }
+        self.db = Some(db);
+    }
+
+    /// Adds the frame of a blueprint's snap to grid cell `b` (`[x1, y1, x2, y2]`, tiles), drawn with the snap box: its
+    /// four corners as [`Graphics::place_cursor_box_kind`] draws them for a box of its shorter side (never the whole-tile
+    /// picture, so a side of one tile has the corners and no dashes), and on each side one dash in the middle of every
+    /// tile but the first and the last. A dash is the bar of the largest corner's picture (`SNAP_DASH`), at its scale,
+    /// along the inside of the side and turned as `corner_places` turns the corners. Sort keys from `sub` on, as the
+    /// cursor boxes'. Nothing when the database has no such box.
+    pub fn place_snap_frame(&mut self, b: [f64; 4], sub: u16, out: &mut Vec<(SortKey, SpriteInstance)>) {
+        // The database is taken out while the sprites are pushed (the pictures are read from it).
+        let Some(db) = self.db.take() else { return };
+        if let Some(cursor) = db.cursor_snap.as_ref() {
+            let [x1, y1, x2, y2] = b;
+            let corner = cursor.corner_for((x2 - x1).min(y2 - y1));
+            let mut k = sub;
+            for (centre, rotation) in corner_places(b, corner.shift) {
+                let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MAX, i64::MAX, k);
+                self.push_layer(&corner.rect, centre, corner.size_tiles(), rotation, corner.tint, key, out);
+                k = k.saturating_add(1);
+            }
+            if let Some((_, large)) = cursor.corners.last() {
+                let [px, py, pw, ph] = SNAP_DASH;
+                let rect = SpriteRect {
+                    file: large.rect.file.clone(),
+                    x: large.rect.x + px,
+                    y: large.rect.y + py,
+                    w: pw,
+                    h: ph,
+                };
+                let dash = [pw as f32 * large.scale / PIXELS_PER_TILE, ph as f32 * large.scale / PIXELS_PER_TILE];
+                let half = f64::from(ph) * f64::from(large.scale) / f64::from(PIXELS_PER_TILE) / 2.0;
+                // Each side from its start, with the tiles along it and the edge's point and inward offset at its
+                // turn k (0 top, 1 right, 2 bottom, 3 left, as `corner_places` turns them).
+                let sides = [(x1, x2, y1), (y1, y2, x2), (x1, x2, y2), (y1, y2, x1)];
+                for (turn, (start, end, edge)) in sides.into_iter().enumerate() {
+                    let tiles = (end - start).round() as i64;
+                    if tiles < 3 || tiles - 2 > SNAP_DASHES_PER_SIDE {
+                        continue;
+                    }
+                    let inward = [[0.0, half], [-half, 0.0], [0.0, -half], [half, 0.0]][turn];
+                    for i in 1..tiles - 1 {
+                        let t = start + i as f64 + 0.5;
+                        // The top and bottom sides run along x, the right and left ones along y.
+                        let point = if turn % 2 == 0 { [t, edge] } else { [edge, t] };
+                        let centre = (point[0] + inward[0], point[1] + inward[1]);
+                        let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MAX, i64::MAX, k);
+                        let rotation = turn as f32 * std::f32::consts::FRAC_PI_2;
+                        self.push_layer(&rect, centre, dash, rotation, large.tint, key, out);
+                        k = k.saturating_add(1);
+                    }
                 }
             }
         }

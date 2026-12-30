@@ -197,6 +197,9 @@ pub struct GraphicsDb {
     pub cursor_not_allowed: Option<cursor::CursorBox>,
     /// The cursor box round what an area copy takes (`utility-sprites` `copy`), see [`cursor::AreaBorders`].
     pub cursor_copy: Option<cursor::CursorBox>,
+    /// The cursor box round a blueprint's snap to grid cell (`utility-sprites` `blueprint_snap_rectangle`): its corners
+    /// and the dashes its sides are drawn with, see [`cursor::CursorBox::from_dump_kind`].
+    pub cursor_snap: Option<cursor::CursorBox>,
     /// The area tools' border colours (see [`cursor::AreaBorders`]).
     pub area_borders: cursor::AreaBorders,
     /// An inserter's indication arrow (`utility-sprites`), see [`cursor::utility_layer`].
@@ -284,6 +287,7 @@ impl GraphicsDb {
         db.cursor_pair = cursor::CursorBox::from_dump_kind(dump, "pair");
         db.cursor_not_allowed = cursor::CursorBox::from_dump_kind(dump, "not_allowed");
         db.cursor_copy = cursor::CursorBox::from_dump_kind(dump, "copy");
+        db.cursor_snap = cursor::CursorBox::from_dump_kind(dump, "blueprint_snap_rectangle");
         db.area_borders = cursor::AreaBorders::from_dump(dump);
         db.indication_arrow = cursor::utility_layer(dump, "indication_arrow");
         db.indication_line = cursor::utility_layer(dump, "indication_line");

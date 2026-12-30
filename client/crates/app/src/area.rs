@@ -59,11 +59,12 @@ pub struct Turn {
     pub mirror: bool,
 }
 
-/// A paste held down: its build mode, and the spot it last pasted at.
+/// A paste held down: its build mode, the spot it last pasted at, and the first spot (a relative grid steps from it).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pasting {
     pub mode: u8,
     pub last: [f64; 2],
+    pub first: [f64; 2],
 }
 
 /// The area tools' state in the hand.
@@ -261,6 +262,60 @@ fn snap_axis(v: f64, size: u32) -> f64 {
     if size % 2 == 1 { v.floor() + 0.5 } else { (v + 0.5).floor() }
 }
 
+/// A footprint turned by `dir`: swapped for a quarter turn east or west (`dir` 4 or 12).
+fn turned_size(size: [u32; 2], dir: u8) -> [u32; 2] {
+    if dir == 4 || dir == 12 { [size[1], size[0]] } else { size }
+}
+
+/// A copy's grid frame, as it is drawn and placed: `[x1, y1, x2, y2]` in tiles from the copy's middle. The frame is the
+/// blueprint's grid cell at its origin, flipped with the copy (x negated when `mirror`) and then turned as [`turned`]
+/// turns places. None without a grid, or with a width or height below 1.
+pub fn frame(clip: &Clip, turn: Turn) -> Option<[f64; 4]> {
+    let grid = clip.grid.as_ref()?;
+    if grid.size.iter().any(|&s| s < 1) {
+        return None;
+    }
+    let x1 = clip.origin[0] as f64 / 256.0;
+    let y1 = clip.origin[1] as f64 / 256.0;
+    let (x2, y2) = (x1 + f64::from(grid.size[0]), y1 + f64::from(grid.size[1]));
+    let corners = [[x1, y1], [x2, y1], [x1, y2], [x2, y2]].map(|[x, y]| {
+        let mut p = if turn.mirror { [-x, y] } else { [x, y] };
+        for _ in 0..(turn.dir % 16) / 4 {
+            p = [-p[1], p[0]];
+        }
+        p
+    });
+    let low = |axis: usize| corners.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
+    let high = |axis: usize| corners.iter().map(|p| p[axis]).fold(f64::NEG_INFINITY, f64::max);
+    Some([low(0), low(1), high(0), high(1)])
+}
+
+/// Where the middle of a copy goes for a cursor at `at`; see [`AreaHand::spot`]. Without a grid it is [`snap`]. With an
+/// absolute grid it is the grid cell under the cursor, less the frame's top left. With a relative one, `first` (the
+/// first spot of a paste) and steps of the grid's size from it; the first spot itself is [`snap`].
+fn spot_for(clip: &Clip, turn: Turn, at: [f64; 2], first: Option<[f64; 2]>) -> [f64; 2] {
+    let footprint = turned_size(clip.size, turn.dir);
+    let (Some(grid), Some(frame)) = (clip.grid.as_ref(), frame(clip, turn)) else {
+        return snap(at, footprint);
+    };
+    let size = [(frame[2] - frame[0]).round(), (frame[3] - frame[1]).round()];
+    if grid.absolute {
+        // The position is never turned or flipped, and 0, 0 when there is none.
+        let pos = grid.position.unwrap_or([0, 0]).map(f64::from);
+        let cell = |v: f64, axis: usize| ((v - pos[axis]) / size[axis]).floor() * size[axis] + pos[axis];
+        return [cell(at[0], 0) - frame[0], cell(at[1], 1) - frame[1]];
+    }
+    let Some(first) = first else {
+        return snap(at, footprint);
+    };
+    // The cell of the first spot, half a grid back from its whole tile: the steps go on from the first spot.
+    let step = |axis: usize| {
+        let cell = first[axis].floor() - (size[axis] / 2.0).floor();
+        first[axis] + ((at[axis] - cell) / size[axis]).floor() * size[axis]
+    };
+    [step(0), step(1)]
+}
+
 /// Whether the release of a button ends the area drag in progress, of `drag` kind (None without one). `right`: the
 /// release is the right button's. `built`: a build key's release, whichever button that is. A downgrade ends with the
 /// right button's release only, and every other drag with a build key's. With no drag, a build key's release is the one
@@ -433,8 +488,15 @@ impl AreaHand {
     /// The held copy's footprint as it is turned now: swapped for a quarter turn east or west.
     pub fn footprint(&self) -> Option<[u32; 2]> {
         let clip = self.held_clip()?;
-        let dir = self.turn().dir;
-        Some(if dir == 4 || dir == 12 { [clip.size[1], clip.size[0]] } else { clip.size })
+        Some(turned_size(clip.size, self.turn().dir))
+    }
+
+    /// Where the held copy's middle goes for a cursor at `at`: the snapped spot without a grid; with the blueprint's
+    /// grid, the cell under the cursor (absolute), or the steps of a paste from its first spot (relative). None without
+    /// a copy in the hand.
+    pub fn spot(&self, at: [f64; 2]) -> Option<[f64; 2]> {
+        let clip = self.held_clip()?;
+        Some(spot_for(clip, self.turn(), at, self.pasting.map(|p| p.first)))
     }
 
     /// The command to place the held copy at `at` in build mode `mode`, with its turn and flip: a paste, or for a
@@ -589,9 +651,9 @@ impl AreaHand {
                 None
             }
             Held::Clip | Held::Blueprint => {
-                let spot = snap(at, self.footprint()?);
+                let spot = spot_for(self.held_clip()?, self.turn(), at, None);
                 let mode = paste_mode(mode);
-                self.pasting = Some(Pasting { mode, last: spot });
+                self.pasting = Some(Pasting { mode, last: spot, first: spot });
                 Some(self.place(spot, mode))
             }
         }
@@ -616,7 +678,7 @@ impl AreaHand {
         if !self.holds_clip() {
             return None;
         }
-        let spot = snap(at, self.footprint()?);
+        let spot = spot_for(self.held_clip()?, self.turn(), at, Some(pasting.first));
         if spot == pasting.last {
             return None;
         }
@@ -896,7 +958,7 @@ pub fn command_line(c: &Command) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use unleashed_protocol::ClipTile;
+    use unleashed_protocol::{BlueprintGrid, ClipTile};
     use winit::event::MouseButton;
     use winit::keyboard::KeyCode;
 
@@ -1098,6 +1160,125 @@ mod tests {
             hand.press([0.2, 0.2], BuildMode::Normal),
             Some(Command::Paste { at: [0.5, 0.0], dir: 4, mirror: false, mode: 0 })
         );
+    }
+
+    /// A blueprint's copy of two chests in its own grid: the chests at (-1, -0.5) and (1, 0.5) tiles from the copy's
+    /// middle, the origin at (-1.5, -1), a footprint of 3 by 2, and a grid of `size` at `position`.
+    fn gridded(size: [i32; 2], absolute: bool, position: Option<[i32; 2]>) -> Clip {
+        Clip {
+            entities: vec![ent(2, -256, -128, 0), ent(2, 256, 128, 0)],
+            size: [3, 2],
+            origin: [-384, -256],
+            grid: Some(BlueprintGrid { size, absolute, position }),
+            ..Clip::default()
+        }
+    }
+
+    /// The same copy with no grid.
+    fn no_grid() -> Clip {
+        Clip { grid: None, ..gridded([1, 1], true, None) }
+    }
+
+    /// Where each chest of `clip` stands for a cursor at `at`, with the copy turned and flipped as `turn`.
+    fn chests(clip: &Clip, turn: Turn, at: [f64; 2], first: Option<[f64; 2]>) -> Vec<[f64; 2]> {
+        let spot = spot_for(clip, turn, at, first);
+        turned(clip, turn.dir, turn.mirror, |_| Flips::default())
+            .iter()
+            .map(|e| [spot[0] + e.x as f64 / 256.0, spot[1] + e.y as f64 / 256.0])
+            .collect()
+    }
+
+    /// The spot of a paste command, or None for another command or none.
+    fn pasted_at(command: Option<Command>) -> Option<[f64; 2]> {
+        match command? {
+            Command::Paste { at, .. } => Some(at),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn an_absolute_grid_puts_the_copy_in_the_cell_under_the_cursor() {
+        let turn = Turn::default();
+        let east = Turn { dir: 4, mirror: false };
+        let flipped = Turn { dir: 0, mirror: true };
+        let rows = [
+            (gridded([4, 3], true, Some([0, 0])), turn, [-200.3, -305.3], vec![[-203.5, -305.5]]),
+            (gridded([4, 3], true, Some([0, 0])), turn, [-196.3, -302.3], vec![[-199.5, -302.5]]),
+            (gridded([4, 3], true, Some([1, 0])), turn, [-199.3, -305.3], vec![[-202.5, -305.5]]),
+            (gridded([4, 3], true, Some([1, 0])), turn, [-198.3, -304.3], vec![[-198.5, -305.5]]),
+            (gridded([4, 3], true, None), turn, [-200.3, -305.3], vec![[-203.5, -305.5]]),
+            (gridded([4, 3], true, Some([1, 0])), east, [-200.3, -305.3], vec![[-200.5, -307.5], [-201.5, -305.5]]),
+            (gridded([4, 3], true, Some([1, 0])), east, [-197.3, -303.3], vec![[-197.5, -303.5]]),
+            (gridded([4, 3], true, Some([1, 0])), flipped, [-198.3, -304.3], vec![[-195.5, -305.5], [-197.5, -304.5]]),
+        ];
+        for (clip, turn, at, want) in rows {
+            let got = chests(&clip, turn, at, None);
+            assert_eq!(&got[..want.len()], &want[..], "cursor {at:?}, turn {turn:?}");
+        }
+    }
+
+    #[test]
+    fn a_relative_grid_steps_from_the_first_spot_by_its_size() {
+        let turn = Turn::default();
+        let six = gridded([6, 6], false, None);
+        let first = spot_for(&six, turn, [-203.3, -305.3], None);
+        assert_eq!(first, [-203.5, -305.0], "the first spot is the snapped one");
+        assert_eq!(spot_for(&six, turn, [-200.3, -305.3], Some(first)), [-197.5, -305.0]);
+        assert_eq!(spot_for(&six, turn, [-201.3, -305.3], Some(first)), first, "the next step needs the cursor in it");
+        let first = spot_for(&six, turn, [-196.3, -305.3], None);
+        assert_eq!(spot_for(&six, turn, [-200.3, -305.3], Some(first)), [-202.5, -305.0]);
+        let first = spot_for(&six, turn, [-200.3, -308.3], None);
+        assert_eq!(first, [-200.5, -308.0]);
+        assert_eq!(spot_for(&six, turn, [-200.3, -304.3], Some(first)), [-200.5, -302.0]);
+        assert_eq!(spot_for(&six, turn, [-200.3, -305.3], Some(first)), first, "no step on the other axis");
+        let two_by_three = gridded([2, 3], false, None);
+        let first = spot_for(&two_by_three, turn, [-203.3, -305.3], None);
+        assert_eq!(spot_for(&two_by_three, turn, [-202.3, -305.3], Some(first)), [-201.5, -305.0]);
+        assert_eq!(spot_for(&two_by_three, turn, [-200.3, -305.3], Some(first)), [-199.5, -305.0]);
+    }
+
+    #[test]
+    fn the_frame_is_the_cell_at_the_origin_turned_and_flipped_with_the_copy() {
+        let clip = gridded([4, 3], true, Some([1, 0]));
+        assert_eq!(frame(&clip, Turn::default()), Some([-1.5, -1.0, 2.5, 2.0]));
+        assert_eq!(frame(&clip, Turn { dir: 4, mirror: false }), Some([-2.0, -1.5, 1.0, 2.5]), "turned east: swapped");
+        assert_eq!(frame(&clip, Turn { dir: 0, mirror: true }), Some([-2.5, -1.0, 1.5, 2.0]), "flipped: x negated");
+        assert_eq!(frame(&gridded([0, 3], true, None), Turn::default()), None, "a width below 1 is no grid");
+        assert_eq!(frame(&no_grid(), Turn::default()), None, "no grid, no frame");
+    }
+
+    #[test]
+    fn a_copy_without_a_grid_is_snapped_whatever_the_first_spot() {
+        let plain = no_grid();
+        assert_eq!(spot_for(&plain, Turn::default(), [-200.3, -305.3], None), [-200.5, -305.0]);
+        assert_eq!(spot_for(&plain, Turn::default(), [-200.3, -305.3], Some([0.0, 0.0])), [-200.5, -305.0]);
+    }
+
+    #[test]
+    fn a_drag_over_an_absolute_grid_gives_one_command_for_each_cell() {
+        let mut hand =
+            AreaHand { held: Some(Held::Clip), clip: Some(gridded([4, 3], true, Some([0, 0]))), ..AreaHand::default() };
+        assert_eq!(pasted_at(hand.press([-200.3, -305.3], BuildMode::Normal)), Some([-202.5, -305.0]));
+        assert_eq!(hand.moved([-202.3, -305.3]), None, "the same cell");
+        assert_eq!(pasted_at(hand.moved([-196.3, -305.3])), Some([-198.5, -305.0]), "the next cell across");
+        assert_eq!(pasted_at(hand.moved([-196.3, -302.3])), Some([-198.5, -302.0]), "the next cell down");
+        assert_eq!(hand.moved([-196.4, -302.4]), None);
+        hand.release([-196.4, -302.4]);
+        assert_eq!(hand.moved([-196.4, -302.4]), None, "a released drag pastes nothing more");
+    }
+
+    #[test]
+    fn a_copy_in_parts_keeps_the_origin_and_grid_of_its_first_part() {
+        let mut hand = AreaHand::default();
+        let first = Clip {
+            origin: [-384, -256],
+            grid: Some(BlueprintGrid { size: [4, 3], absolute: true, position: None }),
+            ..part_of(1, 2, 1)
+        };
+        assert!(hand.gather(first).is_none());
+        let whole = hand.gather(part_of(2, 2, 2)).expect("the second part completes the copy");
+        assert_eq!(whole.origin, [-384, -256]);
+        assert_eq!(whole.grid.as_ref().map(|g| g.size), Some([4, 3]));
     }
 
     #[test]

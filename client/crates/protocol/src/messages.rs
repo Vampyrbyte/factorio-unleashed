@@ -1115,7 +1115,7 @@ pub enum ServerMsg {
         rows: Vec<(u64, Option<String>)>,
     },
     /// `clip`: what the copy tool copied (the answer to `copy`); empty when nothing was copied.
-    Clip(Clip),
+    Clip(Box<Clip>),
     /// `bpw`: the blueprint window's contents, the answer to `bp_open` (see [`BlueprintInfo`]). Boxed: it is large.
     BlueprintInfo(Box<BlueprintInfo>),
     /// `bp_ok`: the answer to a blueprint window's save, copy or new contents (see [`BlueprintOk`]).
@@ -1142,6 +1142,10 @@ pub struct Clip {
     /// tiles (1 based, `tn`) of its tiles, in the order of `tiles`. Empty when the message has none.
     pub numbers: Vec<u32>,
     pub tile_numbers: Vec<u32>,
+    /// The blueprint's origin (`o`, fixed) seen from the middle of its contents, in the first part; `[0, 0]` when
+    /// missing. The grid is the blueprint's snap to grid (`snap`, `abs`, `pos`), in the first part, or None.
+    pub origin: [i64; 2],
+    pub grid: Option<BlueprintGrid>,
 }
 
 /// What the blueprint window shows (`bpw`, the answer to `bp_open`). `missing` (`no`) when the slot holds no blueprint.
@@ -1396,7 +1400,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "shot" => ServerMsg::Shot(shot(&v)?),
             "pj" => ServerMsg::Flying(flying(&v)),
             "msg" => ServerMsg::Notice(v.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
-            "clip" => ServerMsg::Clip(clip(&v)),
+            "clip" => ServerMsg::Clip(Box::new(clip(&v))),
             "bpw" => ServerMsg::BlueprintInfo(Box::new(blueprint_info(&v))),
             "bp_ok" => ServerMsg::BlueprintOk(blueprint_ok(&v)),
             _ => ServerMsg::Other(t.clone()),
@@ -1427,7 +1431,19 @@ fn clip(v: &Value) -> Clip {
         slot: v.get("i").and_then(Value::as_i64).and_then(|i| i32::try_from(i).ok()),
         numbers: whole_numbers(array(v, "en")),
         tile_numbers: whole_numbers(array(v, "tn")),
+        origin: ints::<2>(array(v, "o")).unwrap_or([0, 0]),
+        grid: blueprint_grid(v),
     }
+}
+
+/// A blueprint's grid from `snap` (its size, left out when there is no grid), `abs` (1 when absolute) and `pos`.
+fn blueprint_grid(v: &Value) -> Option<BlueprintGrid> {
+    let flag = |k: &str| v.get(k).and_then(Value::as_u64).is_some_and(|n| n != 0);
+    ints::<2>(array(v, "snap")).map(|[w, h]| BlueprintGrid {
+        size: [w as i32, h as i32],
+        absolute: flag("abs"),
+        position: ints::<2>(array(v, "pos")).map(|[x, y]| [x as i32, y as i32]),
+    })
 }
 
 /// The whole numbers of a list, and the ones that aren't are left out.
@@ -1440,11 +1456,6 @@ fn whole_numbers(list: &[Value]) -> Vec<u32> {
 fn blueprint_info(v: &Value) -> BlueprintInfo {
     let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let flag = |k: &str| v.get(k).and_then(Value::as_u64).is_some_and(|n| n != 0);
-    let grid = ints::<2>(array(v, "snap")).map(|[w, h]| BlueprintGrid {
-        size: [w as i32, h as i32],
-        absolute: flag("abs"),
-        position: ints::<2>(array(v, "pos")).map(|[x, y]| [x as i32, y as i32]),
-    });
     BlueprintInfo {
         q: blueprint_request(v),
         slot: v.get("i").and_then(Value::as_i64).and_then(|i| i32::try_from(i).ok()).unwrap_or(0),
@@ -1452,7 +1463,7 @@ fn blueprint_info(v: &Value) -> BlueprintInfo {
         name: text("name"),
         text: text("text"),
         icons: array(v, "ic").iter().filter_map(blueprint_icon).collect(),
-        grid,
+        grid: blueprint_grid(v),
         entity_items: array(v, "pl").iter().filter_map(entity_item).collect(),
         tile_items: array(v, "tpl").iter().filter_map(tile_item).collect(),
         modules: array(v, "mods").iter().filter_map(module_row).collect(),
@@ -3700,6 +3711,21 @@ mod tests {
         assert_eq!((look.slot, look.part, look.parts), (Some(3), 2, 2), "every part says its slot");
         let ServerMsg::Clip(plain) = parse_line(r#"{"t":"clip","l":[]}"#).unwrap().msg else { panic!() };
         assert_eq!(plain.slot, None, "no i: the clipboard's copy");
+    }
+
+    #[test]
+    fn clip_reads_the_origin_and_the_grid_and_none_when_missing() {
+        let line = r#"{"t":"clip","o":[-256,128],"snap":[4,3],"abs":1,"pos":[1,-2],"l":[]}"#;
+        let ServerMsg::Clip(clip) = parse_line(line).unwrap().msg else { panic!("not clip") };
+        assert_eq!(clip.origin, [-256, 128]);
+        assert_eq!(clip.grid, Some(BlueprintGrid { size: [4, 3], absolute: true, position: Some([1, -2]) }));
+        let ServerMsg::Clip(relative) = parse_line(r#"{"t":"clip","snap":[2,2],"l":[]}"#).unwrap().msg else {
+            panic!()
+        };
+        assert_eq!(relative.origin, [0, 0], "no o: the origin is 0, 0");
+        assert_eq!(relative.grid, Some(BlueprintGrid { size: [2, 2], absolute: false, position: None }));
+        let ServerMsg::Clip(plain) = parse_line(r#"{"t":"clip","l":[]}"#).unwrap().msg else { panic!() };
+        assert_eq!(plain.grid, None, "no snap: no grid");
     }
 
     #[test]

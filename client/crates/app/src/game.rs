@@ -555,7 +555,7 @@ impl Game {
                             self.area.window_clip = None;
                             self.area.ask = None;
                         }
-                        ServerMsg::Clip(clip) => self.area.answer(clip.clone()),
+                        ServerMsg::Clip(clip) => self.area.answer(clip.as_ref().clone()),
                         ServerMsg::Welcome(_) | ServerMsg::Surface(_) => {
                             self.tracks.clear();
                             self.predicted.clear();
@@ -3040,11 +3040,14 @@ impl Game {
                 (Some(at), Some(t), Some(clip), Some(footprint))
                     if matches!(self.area.held, Some(Held::Clip | Held::Blueprint)) =>
                 {
-                    let spot = area::snap(at, footprint);
                     let turn = self.area.turn();
-                    g.db.as_ref()
-                        .map(|d| copy_pieces(&self.world, d, clip, turn.dir, turn.mirror, (spot, footprint), &t, view))
-                        .map(|draw| (spot, draw))
+                    self.area.spot(at).and_then(|spot| {
+                        g.db.as_ref()
+                            .map(|d| {
+                                copy_pieces(&self.world, d, clip, turn.dir, turn.mirror, (spot, footprint), &t, view)
+                            })
+                            .map(|draw| (spot, draw))
+                    })
                 }
                 _ => None,
             };
@@ -3079,6 +3082,16 @@ impl Game {
                         mark,
                         Some((draw.joined[i], &draw.joints)),
                     );
+                }
+                // A blueprint with an absolute grid has its grid cell drawn round the copy (a relative one has none).
+                let frame = self
+                    .area
+                    .held_clip()
+                    .filter(|c| c.grid.as_ref().is_some_and(|grid| grid.absolute))
+                    .and_then(|c| area::frame(c, self.area.turn()));
+                if let Some([x1, y1, x2, y2]) = frame {
+                    let cell = [spot[0] + x1, spot[1] + y1, spot[0] + x2, spot[1] + y2];
+                    g.place_snap_frame(cell, SNAP_FRAME_SUB, &mut self.sorted);
                 }
             }
             // A drag's boxes: the things its tool takes, each round its selection box (none while a tool is held
@@ -3871,6 +3884,10 @@ const COPY_MACHINES: [&str; 3] = ["assembling-machine", "furnace", "rocket-silo"
 
 /// How far beyond the view a copy's entity may be and still be checked and drawn (its joins count all the same).
 const COPY_VIEW_MARGIN: f64 = 16.0;
+
+/// The sort key of the held blueprint's grid cell (`place_snap_frame`), high so that it lies over the other cursor
+/// boxes of the frame.
+const SNAP_FRAME_SUB: u16 = 60_000;
 
 /// A held copy as a frame draws it: the entities a paste would build here (turned and flipped, the ones whose prototype
 /// the world and the building data know), the look of each (None for one out of view, which isn't checked or drawn),
