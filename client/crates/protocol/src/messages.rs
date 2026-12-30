@@ -1118,7 +1118,7 @@ pub enum ServerMsg {
     Clip(Clip),
     /// `bpw`: the blueprint window's contents, the answer to `bp_open` (see [`BlueprintInfo`]). Boxed: it is large.
     BlueprintInfo(Box<BlueprintInfo>),
-    /// `bp_ok`: the answer to a blueprint window's save, copy, delete or new contents (see [`BlueprintOk`]).
+    /// `bp_ok`: the answer to a blueprint window's save, copy or new contents (see [`BlueprintOk`]).
     BlueprintOk(BlueprintOk),
     /// A message type the client doesn't handle yet.
     Other(String),
@@ -1147,7 +1147,7 @@ pub struct Clip {
 /// What the blueprint window shows (`bpw`, the answer to `bp_open`). `missing` (`no`) when the slot holds no blueprint.
 /// `entity_items` are `(prototype id, item, count)` for each entity prototype, `tile_items` `(tile name, item, count)`
 /// for each tile prototype, and `modules` `(entity number, item, count, quality)` for the item requests of each entity.
-/// `cut` (`cut`) when the blueprint is too big, and then the lists are left out.
+/// `cut` (`cut`) when the blueprint is too big for one message, and then only `modules` is left out.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BlueprintInfo {
     pub q: u32,
@@ -1163,7 +1163,7 @@ pub struct BlueprintInfo {
     pub cut: bool,
 }
 
-/// The answer to a blueprint window's save, copy, delete or new contents (`bp_ok`). `refused` (`no`) when nothing was
+/// The answer to a blueprint window's save, copy or new contents (`bp_ok`); a delete gets none. `refused` (`no`) when nothing was
 /// done, and then a notice says why. `new` (`new`) when the blueprint is a new one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlueprintOk {
