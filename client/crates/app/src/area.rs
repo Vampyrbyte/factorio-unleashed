@@ -205,25 +205,32 @@ fn snap_axis(v: f64, size: u32) -> f64 {
     if size % 2 == 1 { v.floor() + 0.5 } else { (v + 0.5).floor() }
 }
 
-/// The copy's entities as a paste puts them: first flipped when `mirror` (x negated, the direction reflected, and
-/// the mirror toggled where `mirrors` says the prototype mirrors), then turned `dir / 4` quarter turns. An entity
-/// with no direction keeps 0; only its place turns.
-// AT2b draws the held copy with this; until then only the tests use it.
-#[allow(dead_code)]
-pub fn turned(clip: &Clip, dir: u8, mirror: bool, mirrors: impl Fn(u32) -> bool) -> Vec<ClipEntity> {
-    let dir = dir % 16;
-    clip.entities.iter().map(|e| turn_one(e, dir, mirror, mirrors(e.proto))).collect()
+/// How a prototype takes a flip of the copy: whether its `mirror` toggles (`mirrors`), and whether its direction swaps
+/// 0 and 4 instead of being reflected (`chiral_half`, a storage tank with two directions only).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Flips {
+    pub mirrors: bool,
+    pub chiral_half: bool,
 }
 
-/// One entity of [`turned`]; `mirrors` is whether its prototype mirrors.
-#[allow(dead_code)]
-fn turn_one(e: &ClipEntity, dir: u8, mirror: bool, mirrors: bool) -> ClipEntity {
+/// The copy's entities as a paste puts them: first flipped when `mirror` (x negated, the direction reflected, and
+/// the mirror toggled where `flips` says the prototype mirrors), then turned `dir / 4` quarter turns. An entity
+/// with no direction keeps 0; only its place turns.
+pub fn turned(clip: &Clip, dir: u8, mirror: bool, flips: impl Fn(u32) -> Flips) -> Vec<ClipEntity> {
+    let dir = dir % 16;
+    clip.entities.iter().map(|e| turn_one(e, dir, mirror, flips(e.proto))).collect()
+}
+
+/// One entity of [`turned`]; `flips` is how its prototype takes a flip.
+fn turn_one(e: &ClipEntity, dir: u8, mirror: bool, flips: Flips) -> ClipEntity {
     let mut e = e.clone();
     e.dir %= 16;
     if mirror {
         e.x = -e.x;
-        e.dir = (16 - e.dir) % 16;
-        if mirrors {
+        // A chiral half (a tank facing north or east only) swaps 0 and 4 and so keeps to the two directions, whatever
+        // the eighth it is stored at. The `% 8` keeps the subtraction from underflowing.
+        e.dir = if flips.chiral_half { (12 - e.dir % 8) % 8 } else { (16 - e.dir) % 16 };
+        if flips.mirrors {
             e.mirror = !e.mirror;
         }
     }
@@ -253,7 +260,7 @@ impl AreaHand {
     }
 
     /// The copy's footprint as it is turned now: swapped for a quarter turn east or west.
-    fn footprint(&self) -> Option<[u32; 2]> {
+    pub fn footprint(&self) -> Option<[u32; 2]> {
         let clip = self.clip.as_ref()?;
         Some(if self.dir == 4 || self.dir == 12 { [clip.size[1], clip.size[0]] } else { clip.size })
     }
@@ -552,15 +559,23 @@ mod tests {
         clip(vec![ent(1, 256, 0, 2), chest, ent(3, 384, 512, 10)], [3, 3])
     }
 
+    /// Flips of a prototype that mirrors, or not.
+    fn mirrors_if(mirrors: bool) -> Flips {
+        Flips { mirrors, chiral_half: false }
+    }
+
+    /// Flips of every prototype that mirrors.
+    const MIRRORS: Flips = Flips { mirrors: true, chiral_half: false };
+
     /// Mirroring `places` by hand: x negated, the direction reflected, the mirror toggled for mirrored prototypes.
-    fn mirrored(places: &[ClipEntity], mirrors: impl Fn(u32) -> bool) -> Vec<ClipEntity> {
+    fn mirrored(places: &[ClipEntity], flips: impl Fn(u32) -> Flips) -> Vec<ClipEntity> {
         places
             .iter()
             .map(|e| {
                 let mut e = e.clone();
                 e.x = -e.x;
                 e.dir = (16 - e.dir) % 16;
-                if mirrors(e.proto) {
+                if flips(e.proto).mirrors {
                     e.mirror = !e.mirror;
                 }
                 e
@@ -632,7 +647,7 @@ mod tests {
         let start = three();
         let mut turns = start.clone();
         for _ in 0..4 {
-            turns = clip(turned(&turns, 4, false, |_| false), start.size);
+            turns = clip(turned(&turns, 4, false, |_| Flips::default()), start.size);
         }
         assert_eq!(turns.entities, start.entities);
     }
@@ -642,7 +657,7 @@ mod tests {
         let start = three();
         let mut flips = start.clone();
         for _ in 0..2 {
-            flips = clip(turned(&flips, 0, true, |_| true), start.size);
+            flips = clip(turned(&flips, 0, true, |_| MIRRORS), start.size);
         }
         assert_eq!(flips.entities, start.entities);
     }
@@ -650,7 +665,7 @@ mod tests {
     #[test]
     fn a_quarter_turn_moves_the_place_and_the_direction() {
         let c = clip(vec![ent(1, 256, 0, 2), ClipEntity { no_dir: true, ..ent(2, 256, 0, 0) }], [1, 1]);
-        let t = turned(&c, 4, false, |_| false);
+        let t = turned(&c, 4, false, |_| Flips::default());
         assert_eq!((t[0].x, t[0].y, t[0].dir), (0, 256, 6));
         assert_eq!((t[1].x, t[1].y, t[1].dir), (0, 256, 0), "no direction stays 0, its place turns");
     }
@@ -658,18 +673,29 @@ mod tests {
     #[test]
     fn a_flip_reflects_the_direction_and_toggles_mirrored_prototypes_only() {
         let c = clip(vec![ent(1, 256, 128, 2), ent(2, 256, 128, 2)], [1, 1]);
-        let t = turned(&c, 0, true, |proto| proto == 1);
+        let t = turned(&c, 0, true, |proto| mirrors_if(proto == 1));
         assert_eq!((t[0].x, t[0].dir, t[0].mirror), (-256, 14, true));
         assert_eq!((t[1].x, t[1].dir, t[1].mirror), (-256, 14, false));
     }
 
     #[test]
+    fn a_chiral_tank_flipped_swaps_north_and_east_instead_of_reflecting() {
+        let tank = |dir: u8| clip(vec![ent(4, 0, 0, dir)], [3, 3]);
+        let chiral = |proto: u32| Flips { mirrors: false, chiral_half: proto == 4 };
+        assert_eq!(turned(&tank(0), 0, true, chiral)[0].dir, 4, "north becomes east");
+        assert_eq!(turned(&tank(4), 0, true, chiral)[0].dir, 0, "east becomes north");
+        assert_eq!(turned(&tank(0), 8, true, chiral)[0].dir, 12, "flipped to east, then turned a half");
+        assert_eq!(turned(&tank(8), 0, true, chiral)[0].dir, 4, "stored at 8, it swaps as 0 does");
+        assert_eq!(turned(&tank(0), 0, false, chiral)[0].dir, 0, "not flipped: unchanged");
+    }
+
+    #[test]
     fn flipping_a_turned_copy_mirrors_its_turned_places() {
         let c = clip(vec![ent(1, 256, 128, 2)], [1, 1]);
-        let mirrors = |proto: u32| proto == 1;
-        let turned_places = turned(&c, 4, false, mirrors);
-        let flipped = turned(&c, 12, true, mirrors);
-        assert_eq!(flipped, mirrored(&turned_places, mirrors));
+        let flips = |proto: u32| mirrors_if(proto == 1);
+        let turned_places = turned(&c, 4, false, flips);
+        let flipped = turned(&c, 12, true, flips);
+        assert_eq!(flipped, mirrored(&turned_places, flips));
     }
 
     #[test]
@@ -856,7 +882,7 @@ mod tests {
         hand.flip(false);
         assert_eq!((hand.dir, hand.mirror), (0, false), "the turns and flips cancel out");
         let c = hand.clip.as_ref().unwrap();
-        assert_eq!(turned(c, hand.dir, hand.mirror, |_| false), start.entities);
+        assert_eq!(turned(c, hand.dir, hand.mirror, |_| Flips::default()), start.entities);
     }
 
     #[test]

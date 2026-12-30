@@ -12,8 +12,8 @@ use unleashed_assets::{
     BeltShape, CapsuleLook, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose,
 };
 use unleashed_protocol::{
-    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, Flying, GunSlot, Guns, HeldStack, ItemId, NetEvent, Role,
-    ServerMsg, Shot, Target,
+    BeltSimMsg, Clip, ClipEntity, Command, Connection, FIXED_ONE, FloorItem, Flying, GunSlot, Guns, HeldStack, ItemId,
+    NetEvent, Role, ServerMsg, Shot, Target,
 };
 use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
@@ -21,7 +21,7 @@ use unleashed_world::walk::{WalkPredictor, Walker};
 use unleashed_world::{CHUNK_SIZE, Chunk, Entity, EntityProto, PlayerState, World};
 
 use crate::alt_icons;
-use crate::area::{self, AreaHand, Floor, Thing, Tool};
+use crate::area::{self, AreaHand, Flips, Floor, Held, Thing, Tool};
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
@@ -249,6 +249,9 @@ pub struct Game {
     undo_order: UndoOrder,
     /// The preview to draw this frame (set by main.rs, drawn by `scene`).
     pub preview: Option<Preview>,
+    /// Where the held copy's middle would go to draw it (set by main.rs, drawn by `scene`): the cursor's place while a
+    /// copy is held and the cursor is in the world, else None.
+    pub copy_at: Option<[f64; 2]>,
     /// The floor brush to draw this frame (set by main.rs, drawn by `scene`), with a floor item in the hand.
     pub floor: Option<FloorPreview>,
     /// The floor brush's size in tiles a side (kept in 1..=MAX_BRUSH) and whether the hand's floor is turned.
@@ -366,6 +369,7 @@ impl Game {
             last_entrance: None,
             undo_order: UndoOrder::default(),
             preview: None,
+            copy_at: None,
             floor: None,
             floor_size: 2,
             floor_turned: false,
@@ -2882,6 +2886,48 @@ impl Game {
                     g.place_cursor_box_kind(BoxKind::NotAllowed, *b, 40 + 4 * i as u16, &mut self.sorted);
                 }
             }
+            // The held copy: each of its entities at the cursor's spot, drawn as the build preview is. The copy is
+            // worked out once a frame, before the graphics are borrowed for the drawing.
+            let copy = match (self.copy_at, tints, self.area.clip.as_ref(), self.area.footprint()) {
+                (Some(at), Some(t), Some(clip), Some(footprint)) if self.area.held == Some(Held::Clip) => {
+                    let spot = area::snap(at, footprint);
+                    g.db.as_ref()
+                        .map(|d| copy_pieces(&self.world, &d.building, clip, self.area.dir, self.area.mirror, spot, &t))
+                        .map(|pieces| (spot, pieces))
+                }
+                _ => None,
+            };
+            if let Some((spot, pieces)) = copy {
+                let (entities, looks): (Vec<ClipEntity>, Vec<PreviewLook>) = pieces.into_iter().unzip();
+                // The belts go in first, so that each joins the others as well as the world's.
+                add_copy_belts(&mut self.ghost_belts, &self.world, &entities, spot);
+                for (e, look) in entities.iter().zip(looks) {
+                    let Some(proto) = self.world.entity_protos.get(&e.proto) else { continue };
+                    let (x, y) = copy_place(spot, e);
+                    let pos = [x as f64 / FIXED_ONE, y as f64 / FIXED_ONE];
+                    // A quality mark as the held item's is, in Alt mode, on everything but movers.
+                    let mark = e
+                        .quality
+                        .as_deref()
+                        .filter(|_| alt && !is_mover_type(&proto.kind))
+                        .map(|quality| (highlight::selection_at(proto.selection, e.dir, pos), quality, look.tint));
+                    place_held_entity(
+                        g,
+                        &self.world,
+                        joints,
+                        &mut self.ghost_belts,
+                        &mut self.sorted,
+                        ticks,
+                        &proto.name,
+                        pos,
+                        e.dir,
+                        e.exit,
+                        e.mirror,
+                        look,
+                        mark,
+                    );
+                }
+            }
             // A drag's boxes: the things its tool takes, each round its selection box (none while a tool is held
             // without a drag, and the hover is off then).
             if let Some((picture, boxes)) = &drag_boxes {
@@ -3491,6 +3537,81 @@ fn place_held_entity(
     if let Some((sel, quality, tint)) = mark {
         g.place_preview_quality_mark(entity, quality, sel, tint, look.display, out);
     }
+}
+
+/// Where an entity of a held copy lies in 1/256 tiles: its place from the copy's middle, which is at `spot` (tiles).
+fn copy_place(spot: [f64; 2], e: &ClipEntity) -> (i64, i64) {
+    ((spot[0] * FIXED_ONE).round() as i64 + e.x, (spot[1] * FIXED_ONE).round() as i64 + e.y)
+}
+
+/// Adds the belts of a held copy to `belts` at `spot` (tiles), each by its kind and direction, so they join one another
+/// and the belts round them as they would once placed. `entities` are the copy's turned entities (see `copy_pieces`).
+fn add_copy_belts(belts: &mut crate::belts::Belts, world: &World, entities: &[ClipEntity], spot: [f64; 2]) {
+    for e in entities {
+        let Some(proto) = world.entity_protos.get(&e.proto) else { continue };
+        let (x, y) = copy_place(spot, e);
+        belts.add(&proto.kind, x, y, dir4(e.dir));
+    }
+}
+
+/// Whether an entity of prototype `proto` stands at (`x`, `y`) (1/256 tiles) facing `dir`, or a ghost of it does. Only
+/// the chunk of the place is looked at.
+fn stands(world: &World, proto: u32, x: i64, y: i64, dir: u8) -> bool {
+    let size = 256 * CHUNK_SIZE as i64;
+    let key = (x.div_euclid(size) as i32, y.div_euclid(size) as i32);
+    world.chunks.get(&key).is_some_and(|chunk| {
+        chunk.entities.iter().any(|e| {
+            e.x == x && e.y == y && e.dir == dir && ((e.ghost.is_none() && e.proto == proto) || e.ghost == Some(proto))
+        })
+    })
+}
+
+/// The look of one entity of a held copy: `ignorable` where the same building or its ghost already stands the same
+/// way, else green where it can go and red where it can't. Never the too-far tint: a ghost can be placed anywhere.
+/// Animated, with no collision marks and no blend.
+fn copy_look(stands: bool, verdict: Verdict, t: &PreviewTints) -> PreviewLook {
+    let tint = match (stands, verdict) {
+        (true, _) => t.ignorable,
+        (false, Verdict::Buildable) => t.buildable,
+        (false, _) => t.not_buildable,
+    };
+    PreviewLook { tint, animated: true, marks: false, display: false }
+}
+
+/// How a prototype takes a flip of a copy, from the building data (nothing for a prototype it doesn't know).
+fn flips_of(world: &World, db: &BuildDb, proto: u32) -> Flips {
+    world
+        .entity_protos
+        .get(&proto)
+        .and_then(|p| db.entities.get(&p.name))
+        .map(|b| Flips { mirrors: b.mirrors, chiral_half: b.chiral_half })
+        .unwrap_or_default()
+}
+
+/// The entities of a held copy that a paste would build at `spot` (tiles): turned and flipped as the hand has them
+/// (one turn of the copy per frame), each with its look (see `copy_look`). Entities whose prototype the world or the
+/// building data doesn't know are left out. Their places stay offsets from the copy's middle (see `copy_place`).
+fn copy_pieces(
+    world: &World,
+    db: &BuildDb,
+    clip: &Clip,
+    dir: u8,
+    mirror: bool,
+    spot: [f64; 2],
+    t: &PreviewTints,
+) -> Vec<(ClipEntity, PreviewLook)> {
+    area::turned(clip, dir, mirror, |proto| flips_of(world, db, proto))
+        .into_iter()
+        .filter_map(|e| {
+            let proto = world.entity_protos.get(&e.proto)?;
+            let build = db.entities.get(&proto.name)?;
+            let (x, y) = copy_place(spot, &e);
+            let at = [x as f64 / FIXED_ONE, y as f64 / FIXED_ONE];
+            let verdict = placement::check(world, db, &proto.name, build, at, e.dir, None, None, e.quality.as_deref());
+            let look = copy_look(stands(world, e.proto, x, y, e.dir), verdict, t);
+            Some((e, look))
+        })
+        .collect()
 }
 
 /// Whether a prototype of type `kind` is a mover (a car, a spider vehicle or rolling stock, by type). Movers get no quality mark, on the
@@ -4812,6 +4933,54 @@ mod tests {
     /// A prototype of `name` and `kind`.
     fn proto(name: &str, kind: &str) -> EntityProto {
         EntityProto { name: name.into(), kind: kind.into(), selection: [0.0; 4], map_colour: [0; 3] }
+    }
+
+    #[test]
+    fn a_copy_finds_the_building_or_its_ghost_standing_the_same_way_in_its_place() {
+        let mut world = World::default();
+        let chest = ent(1, 3, 1.0, 2.0, 0, None);
+        // A ghost is an entity-ghost (9) standing for the building 7.
+        let ghost = ent(2, 9, 4.0, 2.0, 4, Some(7));
+        world.chunks.insert((0, 0), Chunk { tiles: vec![], entities: vec![chest, ghost] });
+        assert!(stands(&world, 3, 256, 512, 0), "the building itself");
+        assert!(!stands(&world, 3, 256, 512, 4), "facing another way");
+        assert!(!stands(&world, 3, 512, 512, 0), "another place");
+        assert!(!stands(&world, 4, 256, 512, 0), "another building");
+        assert!(stands(&world, 7, 1024, 512, 4), "a ghost of it");
+        assert!(!stands(&world, 7, 1024, 512, 0), "a ghost facing another way");
+        assert!(!stands(&world, 9, 1024, 512, 4), "the ghost's own prototype is not the building");
+        assert!(!stands(&world, 3, 40 * 256, 0, 0), "a chunk with nothing in it");
+    }
+
+    #[test]
+    fn a_copy_entity_lies_at_the_spot_plus_its_offset_in_sixteenths_of_a_tile() {
+        let e = ClipEntity { x: -128, y: 256, ..ClipEntity::default() };
+        assert_eq!(copy_place([0.5, 2.0], &e), (0, 768));
+    }
+
+    #[test]
+    fn a_copy_is_ignorable_where_it_stands_and_otherwise_green_or_red_never_too_far() {
+        let t = PreviewTints::default();
+        assert_eq!(copy_look(true, Verdict::Blocked, &t).tint, t.ignorable, "it stands there, whatever the check says");
+        assert_eq!(copy_look(true, Verdict::Buildable, &t).tint, t.ignorable);
+        assert_eq!(copy_look(false, Verdict::Buildable, &t).tint, t.buildable);
+        assert_eq!(copy_look(false, Verdict::Blocked, &t).tint, t.not_buildable);
+        assert_eq!(copy_look(false, Verdict::TooFar, &t).tint, t.not_buildable, "never the too-far tint");
+        let look = copy_look(false, Verdict::Buildable, &t);
+        assert!(look.animated && !look.marks && !look.display);
+    }
+
+    #[test]
+    fn two_belts_of_a_copy_end_to_end_have_no_cap_between_them() {
+        let mut world = World::default();
+        world.entity_protos.insert(3, proto("transport-belt", "transport-belt"));
+        // Two belts facing east, one tile apart, with the copy's middle on a tile's middle.
+        let belt = |x: i64| ClipEntity { proto: 3, x, y: 0, dir: 4, ..ClipEntity::default() };
+        let mut belts = crate::belts::Belts::default();
+        add_copy_belts(&mut belts, &world, &[belt(-128), belt(128)], [0.5, 0.5]);
+        assert!(!belts.pieces((0, 0), 1).end_cap, "the belt ahead takes the end cap's place");
+        assert!(!belts.pieces((1, 0), 1).start_cap, "the belt behind takes the start cap's place");
+        assert!(belts.pieces((5, 5), 1).start_cap && belts.pieces((5, 5), 1).end_cap, "a lone belt has both caps");
     }
 
     /// A target naming `unit`, or a unitless one at prototype `proto` and tile (`x`, `y`).

@@ -77,6 +77,8 @@ pub struct PreviewTints {
     pub buildable: [f32; 4],
     /// Drawn where it is blocked.
     pub not_buildable: [f32; 4],
+    /// Drawn where the same building or its ghost already stands the same way (`build_preview_tints.entity.ignorable`).
+    pub ignorable: [f32; 4],
     /// Drawn where it can go but is out of reach: the game's `buildable_too_far`, in straight alpha (see `straight`).
     pub too_far: [f32; 4],
     /// Drawn for a ghost: the game's light ghost blue, with the game's ghost alpha (about 0.63: a placed ghost
@@ -101,6 +103,7 @@ impl Default for PreviewTints {
         Self {
             buildable: [0.4, 1.0, 0.4, 1.0],
             not_buildable: [1.0, 0.4, 0.4, 1.0],
+            ignorable: [0.4, 0.4, 1.0, 1.0],
             too_far: straight([0.6, 0.6, 0.3, 0.1]),
             ghost,
             floor_buildable: straight([0.5, 1.0, 0.5, 0.5]),
@@ -383,6 +386,7 @@ fn tints(dump: &Value) -> PreviewTints {
     };
     read(preview.and_then(|p| p.get("buildable")), &mut t.buildable);
     read(preview.and_then(|p| p.get("not_buildable")), &mut t.not_buildable);
+    read(preview.and_then(|p| p.get("ignorable")), &mut t.ignorable);
     let mut too_far = [0.6, 0.6, 0.3, 0.1];
     read(preview.and_then(|p| p.get("buildable_too_far")), &mut too_far);
     t.too_far = straight(too_far);
@@ -464,7 +468,8 @@ mod tests {
                 "build_preview_tints": {"entity": {
                     "buildable": [0.4, 1, 0.4, 1],
                     "not_buildable": [1, 0.4, 0.4, 1],
-                    "buildable_too_far": [0.6, 0.6, 0.3, 0.1]
+                    "buildable_too_far": [0.6, 0.6, 0.3, 0.1],
+                    "ignorable": [0.1, 0.5, 0.9, 1]
                 }, "tile": {
                     "buildable": [0.2, 0.8, 0.2, 0.5],
                     "ignorable": [0.1, 0.2, 0.9, 0.5]
@@ -712,6 +717,7 @@ mod tests {
         // The buildable tint is the preview's, not the plain building's (building_no_tint is white).
         assert!(near4(db.tints.buildable, [0.4, 1.0, 0.4, 1.0]));
         assert!(near4(db.tints.not_buildable, [1.0, 0.4, 0.4, 1.0]));
+        assert!(near4(db.tints.ignorable, [0.1, 0.5, 0.9, 1.0]), "the entity's ignorable, not straight");
         // The ghost is the shader ghost's colour, with the shimmer tint's alpha (0.629 in the game's dump).
         assert!(near4(db.tints.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 0.629]));
         // The preview's too-far tint, its colour taken out of its alpha (unclamped).
@@ -727,6 +733,7 @@ mod tests {
     fn the_default_tints_are_the_games() {
         let t = PreviewTints::default();
         assert!(near4(t.buildable, [0.4, 1.0, 0.4, 1.0]));
+        assert!(near4(t.ignorable, [0.4, 0.4, 1.0, 1.0]));
         assert!(near4(t.ghost, [147.0 / 255.0, 168.0 / 255.0, 1.0, 0.629]));
         assert!(t.too_far.iter().zip([6.0, 6.0, 3.0, 0.1]).all(|(x, y)| (x - y).abs() < 1e-4));
         // The floor defaults are the game's raw values, put through straight.

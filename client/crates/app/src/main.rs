@@ -2749,6 +2749,10 @@ impl App {
                 }
                 let hidden = self.controls.map || over_ui || game.area.held.is_some();
                 game.preview = if hidden { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
+                // The held copy's middle follows the cursor over the world only: not over the interface or in the map
+                // view.
+                let copying = matches!(game.area.held, Some(area::Held::Clip));
+                game.copy_at = (copying && self.cursor_inside && !over_ui && !self.controls.map).then(|| at.into());
                 game.floor = if hidden { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos), shift) };
                 // The bar cuts a floor drag off; the bar's own frames don't end it as "no floor in the hand".
                 self.controls.bar_cuts_floor(held_over_ui);
@@ -2799,6 +2803,7 @@ impl App {
             } else {
                 game.hovered = None;
                 game.preview = None;
+                game.copy_at = None;
                 game.floor = None;
                 self.controls.floor_drag = None;
                 self.controls.drop = None;
