@@ -38,6 +38,8 @@ In the game without mods, hidden, at zoom 2.
 - **Colours,** each building by itself: green (`build_preview_tints.entity.buildable`) where it can go, red (`not_buildable`) where it can't, blue (`ignorable`) where the same building or its ghost already stands the same way. Never the too-far colour: a ghost can be placed anywhere.
 - Blue doesn't ask for the mirroring: a flipped chemical plant over the same one unflipped is blue. An underground's entrance over an exit facing the same way is red. A tank and a steam engine turned half round over themselves are blue (`two_direction_only`), a quarter round red.
 - The copy's pipes join each other and the pipes round them, its walls join each other.
+- A copy over its own original turned a quarter: inserter, belt, tank and steam engine are red (the held item of a steam engine is green there). A chemical plant without a recipe is blue: its direction means nothing yet (not built: the client doesn't know a copy's recipes).
+- A copy's pipe joins the copy's underground pipe beside it.
 - With a train stop in the copy, H does nothing but say "Blueprint with Train stop cannot be flipped."
 - The game also draws the inserters' arrows and the brackets on what they reach for (see "Not here").
 
@@ -156,6 +158,13 @@ Two commits: items 1 to 4, then 5 and 6.
 5. **Cost.** Now each entity of the copy goes through every entity of nine chunks: 500 in the hand over a sparse base take 58 ms a frame. Instead, once a frame, an index of the entities (with ghosts) near the copy: `placement::Nearby`, built from the chunks the copy's whole box touches and one more on each side, by cells of 4 tiles, each entity in every cell its placed collision box touches (a cliff: the bounds of its turned box; without build data: left out). `entity_obstacles` takes its entities from an iterator; `placement::check` keeps what it does and says, and `placement::check_near(&Nearby, ...)` does the same from the index. An entity met twice does no harm, as only "blocked or not" is asked. `stands` asks the index too. The ends that pipes join to are collected once for the copy, not once for each pipe. Entities of the copy whose drawn place is well out of view (more than 16 tiles) are neither checked nor drawn, but still count for joins.
    Test: over a mixed world (buildings, ghosts, a cliff, a building across a chunk's edge, one across a cell's edge) `check_near` and `check` agree at every spot of a grid for a small and a large building.
 6. **Timing,** measured in release by an ignored test and reported: 500 and 3,000 in the hand over 0, 100 and 1,000 entities a chunk. Aim: 3,000 over 1,000 a chunk in under 15 ms, 500 over 100 in under 2 ms. When that isn't reached, say where the time goes rather than add a cache.
+
+### AT2c, third commit: after its review
+
+1. **Joins:** for the copy's own entities every fluid connection that isn't underground counts, but those of crafting machines; whether it is in use (`fluid_open`, `fluid_joined`) is asked of the world's entities only. The item's preview stays as it is. Test: a pipe beside a pipe-to-ground, beside a tank's connection, and beside an assembling machine's place for one (no join).
+2. **The same building at the same spot facing another way** is red in a copy (`not_buildable`), directions compared as `stands` does. The item's preview keeps its green. Test: an inserter and a steam engine turned a quarter, a tank turned half round (blue).
+3. **Rails** of a flipped copy take the bridge's directions (`RAIL_MIRROR` in `planners.lua`, by type): `straight-rail` (16 - d) % 8, `half-diagonal-rail` (18 - d) % 8, `curved-rail-a` and `curved-rail-b` (18 - d) % 16, the elevated ones as theirs. `Flips` says which. Test for each.
+4. The log line of a refused flip names signals too.
 
 ## AT3: cases
 
