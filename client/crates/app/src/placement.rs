@@ -73,8 +73,45 @@ pub fn check(
     quality: Option<&str>,
 ) -> Verdict {
     let ours = placed_box(proto.collision_box, dir, pos);
-    let blocked = !obstacles(world, db, name, proto, pos, dir, me, &ours, quality).is_empty()
-        || !tile_failures(world, db, proto, pos, dir, &ours).is_empty();
+    verdict(world, db, name, proto, pos, dir, me, reach, quality, &ours, entities_round(world, &ours))
+}
+
+/// `check` from a `Nearby` index of the entities round the spot: the same verdict, looking at the entities of the cells
+/// the building's box touches rather than at the chunks round it. The index must hold the spot's box.
+#[allow(clippy::too_many_arguments)]
+pub fn check_near(
+    near: &Nearby,
+    world: &World,
+    db: &BuildDb,
+    name: &str,
+    proto: &BuildProto,
+    pos: [f64; 2],
+    dir: u8,
+    me: Option<&Builder>,
+    reach: Option<f64>,
+    quality: Option<&str>,
+) -> Verdict {
+    let ours = placed_box(proto.collision_box, dir, pos);
+    verdict(world, db, name, proto, pos, dir, me, reach, quality, &ours, near.near(ours.min, ours.max))
+}
+
+/// The verdict of a check of `proto` at `pos` (its box `ours`), from the entities `near` that may be in the way.
+#[allow(clippy::too_many_arguments)]
+fn verdict<'a>(
+    world: &World,
+    db: &BuildDb,
+    name: &str,
+    proto: &BuildProto,
+    pos: [f64; 2],
+    dir: u8,
+    me: Option<&Builder>,
+    reach: Option<f64>,
+    quality: Option<&str>,
+    ours: &Rect,
+    near: impl Iterator<Item = &'a Entity>,
+) -> Verdict {
+    let blocked = !obstacles(world, db, name, proto, pos, dir, me, ours, quality, near).is_empty()
+        || !tile_failures(world, db, proto, pos, dir, ours).is_empty();
     if blocked {
         return Verdict::Blocked;
     }
@@ -105,7 +142,7 @@ pub fn blocked_tiles(
 ) -> Vec<[i64; 2]> {
     let ours = placed_box(proto.collision_box, dir, pos);
     let mut tiles = BTreeSet::new();
-    for (b, marked) in obstacles(world, db, name, proto, pos, dir, me, &ours, quality) {
+    for (b, marked) in obstacles(world, db, name, proto, pos, dir, me, &ours, quality, entities_round(world, &ours)) {
         if !marked {
             continue;
         }
@@ -219,7 +256,7 @@ fn belt_replaces(
 /// blocks in every facing, unmarked. The same name in another quality is another tier: it is replaced only
 /// where the table says so, else it blocks and is marked.
 #[allow(clippy::too_many_arguments)]
-fn obstacles(
+fn obstacles<'a>(
     world: &World,
     db: &BuildDb,
     name: &str,
@@ -229,8 +266,9 @@ fn obstacles(
     me: Option<&Builder>,
     ours: &Rect,
     quality: Option<&str>,
+    near: impl Iterator<Item = &'a Entity>,
 ) -> Vec<(Rect, bool)> {
-    let mut out = entity_obstacles(world, db, name, proto, pos, dir, ours, quality);
+    let mut out = entity_obstacles(world, db, name, proto, pos, dir, ours, quality, near);
     out.extend(
         me.filter(|m| masks_collide(proto, m.proto, false))
             .map(|m| (character_box(m), true))
@@ -250,10 +288,120 @@ fn entities_round<'w>(world: &'w World, ours: &Rect) -> impl Iterator<Item = &'w
         .flat_map(|chunk| chunk.entities.iter())
 }
 
-/// The boxes of the static entities in the chunks round `ours` that are in the way, with whether each
-/// is marked (see `obstacles`). A cliff gives one marked tile per tile of `ours` its turned box covers.
+/// The side of a cell of `Nearby`, in tiles.
+pub const CELL: f64 = 4.0;
+
+/// The world's entities round a place, by cells of `CELL` tiles, for many checks round it (a copy's). A check looks at
+/// the entities of the cells its box touches, not at the chunks round it. An entity is in each cell its box touches
+/// (the bounds of a cliff's turned box; none for a ghost or an entity without build data, which is then in its own
+/// place's cell only) and in the cell of its own place, so `at` finds it there. The cells are a dense grid over the
+/// chunks an area touches and one more on each side. What lies beyond the grid is in its edge cells, so a place inside
+/// the area finds everything that reaches it.
+pub struct Nearby<'w> {
+    /// The grid's top left corner, in tiles.
+    origin: [f64; 2],
+    /// The grid's size, in cells.
+    size: [usize; 2],
+    cells: Vec<Vec<&'w Entity>>,
+    /// Every entity in the grid, each once.
+    all: Vec<&'w Entity>,
+}
+
+impl<'w> Nearby<'w> {
+    /// The entities of the chunks `area` (tiles, `min` and `max` corners) touches and one more on each side, in their
+    /// cells. `db` gives the boxes.
+    pub fn new(world: &'w World, db: &BuildDb, area: Rect) -> Self {
+        let size = CHUNK_SIZE as f64;
+        let lo = [(area.min[0] / size).floor() as i32 - 1, (area.min[1] / size).floor() as i32 - 1];
+        let hi = [(area.max[0] / size).floor() as i32 + 1, (area.max[1] / size).floor() as i32 + 1];
+        let cells = [
+            (((hi[0] - lo[0] + 1) as f64 * size) / CELL).ceil() as usize,
+            (((hi[1] - lo[1] + 1) as f64 * size) / CELL).ceil() as usize,
+        ];
+        let mut near = Nearby {
+            origin: [lo[0] as f64 * size, lo[1] as f64 * size],
+            size: cells,
+            cells: vec![Vec::new(); cells[0] * cells[1]],
+            all: Vec::new(),
+        };
+        for cx in lo[0]..=hi[0] {
+            for cy in lo[1]..=hi[1] {
+                let Some(chunk) = world.chunks.get(&(cx, cy)) else { continue };
+                for e in &chunk.entities {
+                    near.add(world, db, e);
+                }
+            }
+        }
+        near
+    }
+
+    /// Puts an entity in the cells its box and its place touch.
+    fn add(&mut self, world: &World, db: &BuildDb, e: &'w Entity) {
+        let at = [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE];
+        let (min, max) = match entity_box(world, db, e) {
+            Some(b) => ([b.min[0].min(at[0]), b.min[1].min(at[1])], [b.max[0].max(at[0]), b.max[1].max(at[1])]),
+            None => (at, at),
+        };
+        let ([x1, y1], [x2, y2]) = self.cell_range(min, max);
+        for cy in y1..=y2 {
+            for cx in x1..=x2 {
+                self.cells[cy * self.size[0] + cx].push(e);
+            }
+        }
+        self.all.push(e);
+    }
+
+    /// The cells (first and last, on each axis, inclusive) that the box `min`..`max` touches, clamped to the grid.
+    fn cell_range(&self, min: [f64; 2], max: [f64; 2]) -> ([usize; 2], [usize; 2]) {
+        let cell = |v: f64, axis: usize| {
+            let c = ((v - self.origin[axis]) / CELL).floor().max(0.0) as usize;
+            c.min(self.size[axis] - 1)
+        };
+        ([cell(min[0], 0), cell(min[1], 1)], [cell(max[0], 0), cell(max[1], 1)])
+    }
+
+    /// The entities that may be in the way of the box `min`..`max` (tiles): those in the cells it touches. An entity
+    /// can come more than once, which a check doesn't mind.
+    pub fn near(&self, min: [f64; 2], max: [f64; 2]) -> impl Iterator<Item = &'w Entity> + '_ {
+        let ([x1, y1], [x2, y2]) = self.cell_range(min, max);
+        (y1..=y2)
+            .flat_map(move |cy| (x1..=x2).map(move |cx| cy * self.size[0] + cx))
+            .flat_map(move |i| self.cells[i].iter().copied())
+    }
+
+    /// The entities at the place (1/256 tiles): those in its cell.
+    pub fn at(&self, x: i64, y: i64) -> impl Iterator<Item = &'w Entity> + '_ {
+        let p = [x as f64 / FIXED_ONE, y as f64 / FIXED_ONE];
+        self.near(p, p)
+    }
+
+    /// Every entity in the grid, each once.
+    pub fn all(&self) -> impl Iterator<Item = &'w Entity> + '_ {
+        self.all.iter().copied()
+    }
+}
+
+/// The box an entity takes in a check, as `entity_obstacles` has it: its placed collision box, or for a cliff the
+/// bounds of its turned box. None for a ghost, and for an entity whose prototype or building data isn't known.
+fn entity_box(world: &World, db: &BuildDb, e: &Entity) -> Option<Rect> {
+    if e.ghost.is_some() {
+        return None;
+    }
+    let eproto = world.entity_protos.get(&e.proto)?;
+    let theirs = db.entities.get(&eproto.name)?;
+    if e.cliff.is_some()
+        && let Some(boxes) = db.cliffs.get(&eproto.name)
+    {
+        return turned_cliff(boxes, e).map(|c| c.bounds());
+    }
+    let (ox, oy) = (e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE);
+    Some(placed_box(theirs.collision_box, e.dir, [ox, oy]))
+}
+
+/// The boxes of the static entities among `near` that are in the way, with whether each is marked (see `obstacles`).
+/// A cliff gives one marked tile per tile of `ours` its turned box covers.
 #[allow(clippy::too_many_arguments)]
-fn entity_obstacles(
+fn entity_obstacles<'a>(
     world: &World,
     db: &BuildDb,
     name: &str,
@@ -262,10 +410,11 @@ fn entity_obstacles(
     dir: u8,
     ours: &Rect,
     quality: Option<&str>,
+    near: impl Iterator<Item = &'a Entity>,
 ) -> Vec<(Rect, bool)> {
     let mut out = Vec::new();
     let exact = [(pos[0] * FIXED_ONE).round() as i64, (pos[1] * FIXED_ONE).round() as i64];
-    for e in entities_round(world, ours) {
+    for e in near {
         if e.ghost.is_some() {
             continue;
         }
@@ -603,6 +752,57 @@ mod tests {
         assert_eq!(at(&w, &db, "chest", [4.5, 5.5]), Verdict::Blocked);
         assert_eq!(blocked_tiles(&w, &db, "chest", &db.entities["chest"], [4.5, 5.5], 0, None, None), vec![[4, 5]]);
         assert_eq!(at(&w, &db, "chest", [3.5, 4.0]), Verdict::Buildable);
+    }
+
+    #[test]
+    fn check_near_agrees_with_check_at_every_spot_of_a_grid_in_a_mixed_world() {
+        let mut w = world();
+        w.chunks.insert((1, 0), Chunk { tiles: vec![1; TILES_PER_CHUNK], entities: vec![] });
+        w.entity_protos.insert(
+            29,
+            EntityProto { name: "large".into(), kind: "large".into(), selection: [0.0; 4], map_colour: [0, 0, 0] },
+        );
+        let dump = json!({
+            "tile": {"grass-1": {"collision_mask": {"layers": {"ground_tile": true}}}},
+            "container": {
+                "chest": {
+                    "collision_box": [[-0.35, -0.35], [0.35, 0.35]],
+                    "collision_mask": {"layers": {"object": true}},
+                },
+                "large": {"collision_box": [[-1.9, -1.9], [1.9, 1.9]], "collision_mask": {"layers": {"object": true}}},
+            },
+            "cliff": {"cliff": {
+                "collision_box": [[-0.99, -0.49], [0.99, 0.49], 0],
+                "collision_mask": {"layers": {"object": true}},
+                "orientations": {"east_to_south": {"collision_bounding_box": [[-0.2, -0.4], [1.7, 2.9], 0.125]}},
+            }},
+        });
+        let db = BuildDb::from_dump(&dump);
+        place(&mut w, entity(20, 6.0, 2.0, 0));
+        place(&mut w, entity(20, 12.5, 6.5, 0));
+        place(&mut w, entity(21, 3.5, 12.5, 4));
+        place(&mut w, Entity { ghost: Some(20), ..entity(27, 9.5, 2.5, 0) });
+        // A large building across a cell's edge (x = 4), and one across the chunk's edge (x = 32, in chunk (1, 0)).
+        place(&mut w, entity(29, 4.2, 20.0, 0));
+        w.chunks.get_mut(&(1, 0)).unwrap().entities.push(entity(29, 31.8, 5.5, 0));
+        let mut cliff = entity(28, 16.0, 16.0, 0);
+        cliff.cliff = Some("east_to_south");
+        place(&mut w, cliff);
+        let near = Nearby::new(&w, &db, Rect { min: [0.0, 0.0], max: [40.0, 40.0] });
+        for name in ["chest", "large"] {
+            let proto = &db.entities[name];
+            for ix in 0..=80 {
+                for iy in 0..=80 {
+                    let pos = [ix as f64 * 0.5, iy as f64 * 0.5];
+                    let want = check(&w, &db, name, proto, pos, 0, None, None, None);
+                    let got = check_near(&near, &w, &db, name, proto, pos, 0, None, None, None);
+                    assert_eq!(got, want, "{name} at {pos:?}");
+                }
+            }
+        }
+        // The grid really had blocked and open spots in it, so the agreement is not trivial.
+        assert_eq!(at(&w, &db, "large", [4.5, 20.0]), Verdict::Blocked);
+        assert_eq!(at(&w, &db, "chest", [20.5, 20.5]), Verdict::Buildable);
     }
 
     #[test]
