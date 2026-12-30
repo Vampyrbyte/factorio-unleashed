@@ -228,4 +228,7 @@ One commit. `pub fn draw(...)` in `blueprint_window.rs` in the manner of `group:
 - **Tooltips:** `tooltip_target` asks the blueprint window before its checks of the hand's item and of `dialog_open()`: with the signal picker open it gives `picker_target(mouse)`, else the window's own: the header buttons `[gui]` `reassign-blueprint`, `copy-this`, `upgrade-blueprint-tooltip`, `parametrise-blueprint-tooltip`, `export-to-string`, `destroy-blueprint` as `Subject::Text`; a component as `Subject::Item`. The labels' info signs come later.
 - While the window is open nothing hangs at the cursor: neither `shown` (the hand's item) nor `tool_shown` (the area tool).
 
+- **Script step (`script_blueprint`), found in the first run in the game:** `back` and `discard` are places in the confirmation, so they go through `confirm_place`, not through `open.window`; as it is, the mouse lands beside the button.
+- In that run `confirm` missed as well, because `button_w` is 0 until this step sets it. Give `name_w` and `button_w` in `blueprint_frame` at opening too, so that a click before the first drawn frame counts.
+
 **Tests:** the runs of a hint with both placeholders, with none, with an unknown one; the lines of a description; everything else is seen in the pictures.
