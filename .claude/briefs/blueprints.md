@@ -106,6 +106,15 @@ Left as it is: a drag, Alt+B again and another drag, all within one round trip, 
 
 A new surface keeps what the hand holds, as the game does: only the drag and a held paste end there, as before BP2 (no `put_away`). A new session still starts with an empty hand.
 
+The same commit fixes the review's findings:
+
+1. **One drag at a time:** while `area.drag` is set, neither `press` nor `press_reverse` starts another; the drag in progress goes on unchanged. The press still counts as taken (`press_reverse` returns true), so nothing is mined, built or opened. What the game does with the second button isn't measured; ignoring it is the choice that marks nothing by mistake.
+2. **Which release ends which drag** is decided by a function in `area.rs` that `App` calls: the left button's ends every drag but `Reverse`, the right button's only `Reverse`. Tests: left drag, right press and release, left release sends the left drag's command over its whole area; the same the other way round.
+3. An empty answer for a slot (`clip.slot > 0`) logs one `log::info!` line.
+4. `planner_slot` returns None when the hand's stack has a role other than `Main` (a planner from a trash slot is held as a plain item). Test: one blueprint in trash, one in the main inventory, the trash one in the hand.
+5. The doc comment of `upgrade_shapes`: a plain drag takes those that have a `next_upgrade`.
+6. The rule that a planner from a slot (`slot > 0`) gets no boxes has a test, if it can be reached without a window; else move that decision into a small pure function and test it.
+
 ## BP3: cases (the planner)
 
 In `tools/capture/cases.json`, "needs play test": new blueprint placed; Shift one gone after Q; kept one in the inventory after Q; a blueprint from a slot placed, turned and flipped; upgrade, its cancel and downgrade; a deconstruction planner from a slot; an undo of an upgrade. Then pictures beside the game's: the drag borders in each colour, the boxes of the upgrade tool, the held blueprint.
