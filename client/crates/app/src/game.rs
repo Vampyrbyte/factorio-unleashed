@@ -2899,19 +2899,9 @@ impl Game {
             let copy = match (self.copy_at, tints, self.area.clip.as_ref(), self.area.footprint()) {
                 (Some(at), Some(t), Some(clip), Some(footprint)) if self.area.held == Some(Held::Clip) => {
                     let spot = area::snap(at, footprint);
+                    let turn = self.area.turn();
                     g.db.as_ref()
-                        .map(|d| {
-                            copy_pieces(
-                                &self.world,
-                                d,
-                                clip,
-                                self.area.dir,
-                                self.area.mirror,
-                                (spot, footprint),
-                                &t,
-                                view,
-                            )
-                        })
+                        .map(|d| copy_pieces(&self.world, d, clip, turn.dir, turn.mirror, (spot, footprint), &t, view))
                         .map(|draw| (spot, draw))
                 }
                 _ => None,
