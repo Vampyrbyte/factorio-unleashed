@@ -252,6 +252,24 @@ fn snap_axis(v: f64, size: u32) -> f64 {
     if size % 2 == 1 { v.floor() + 0.5 } else { (v + 0.5).floor() }
 }
 
+/// Whether the release of a button ends the area drag in progress, of `drag` kind (None without one). `right`: the
+/// release is the right button's. `built`: a build key's release, which is the left button's. A downgrade ends with the
+/// right button's release only, and every other drag with a build key's. With no drag, a build key's release is the one
+/// that ends a held paste.
+pub fn release_ends(drag: Option<DragKind>, right: bool, built: bool) -> bool {
+    match drag {
+        Some(DragKind::Reverse) => right,
+        Some(_) => built && !right,
+        None => built,
+    }
+}
+
+/// Whether a drag with `tool` draws boxes from main slot `slot`. A planner from a slot (slot above 0) may have its own
+/// filters or mappings, which the client doesn't know, so the deconstruction and upgrade tools draw none for it.
+pub fn draws_boxes(tool: Tool, slot: i32) -> bool {
+    !(slot > 0 && matches!(tool, Tool::Deconstruct | Tool::Upgrade))
+}
+
 /// The tool a planner item from a slot is, by its kind.
 pub fn planner_tool(kind: PlannerKind) -> Tool {
     match kind {
@@ -463,6 +481,9 @@ impl AreaHand {
             return;
         }
         if clip.entities.is_empty() && clip.tiles.is_empty() {
+            if let Some(slot) = clip.slot.filter(|s| *s > 0) {
+                log::info!("area: the blueprint in slot {slot} has nothing in it");
+            }
             if clip.slot.is_some() && self.slot == -1 {
                 self.slot = 0;
             }
@@ -518,10 +539,14 @@ impl AreaHand {
     /// deconstruction, upgrade and blueprint tools (which unmark, take the marks off, or make a blueprint that isn't
     /// kept). With the copy, or a blueprint with contents, it places there, and keeps placing while it is held. A
     /// blueprint tool begins no drag unless its slot is 0: a blueprint from a slot that holds nothing or whose copy
-    /// hasn't come, and a new one whose answer is still out, wait for the answer.
+    /// hasn't come, and a new one whose answer is still out, wait for the answer. A drag in progress goes on, and a
+    /// press during it begins nothing.
     pub fn press(&mut self, at: [f64; 2], mode: BuildMode) -> Option<Command> {
         match self.held? {
             Held::Tool(tool) => {
+                if self.drag.is_some() {
+                    return None;
+                }
                 let kind = match (mode, tool) {
                     (BuildMode::Normal, _) => DragKind::Plain,
                     (BuildMode::Ghost, Tool::Deconstruct | Tool::Upgrade | Tool::Blueprint) => DragKind::Shift,
@@ -543,12 +568,15 @@ impl AreaHand {
     }
 
     /// The right button pressed at `at`: with the upgrade planner in the hand it begins a downgrade drag, and returns
-    /// true. With anything else it does nothing and returns false.
+    /// true. A drag in progress goes on, and the press begins nothing more. With anything else it does nothing and
+    /// returns false.
     pub fn press_reverse(&mut self, at: [f64; 2]) -> bool {
         if self.held != Some(Held::Tool(Tool::Upgrade)) {
             return false;
         }
-        self.drag = Some(AreaDrag { from: at, kind: DragKind::Reverse });
+        if self.drag.is_none() {
+            self.drag = Some(AreaDrag { from: at, kind: DragKind::Reverse });
+        }
         true
     }
 
@@ -2031,5 +2059,78 @@ mod tests {
         hand.answer(part(2, 2));
         assert_eq!(hand.print, None, "what was gathered went with it");
         assert_eq!(hand.held, Some(Held::Tool(Tool::Blueprint)));
+    }
+
+    /// A release as the app gives it: a left release is a build key's, and it ends the drag when `release_ends` says.
+    fn release_by(hand: &mut AreaHand, at: [f64; 2], right: bool) -> Option<Command> {
+        if release_ends(hand.drag.map(|d| d.kind), right, !right) { hand.release(at) } else { None }
+    }
+
+    #[test]
+    fn a_press_during_a_drag_begins_nothing_and_still_counts_as_taken() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Upgrade);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        assert!(hand.press_reverse([3.0, 3.0]), "the right button is taken");
+        assert_eq!(hand.drag, Some(AreaDrag { from: [0.0, 0.0], kind: DragKind::Plain }), "the drag goes on");
+        assert_eq!(hand.press([1.0, 1.0], BuildMode::Ghost), None);
+        assert_eq!(hand.drag, Some(AreaDrag { from: [0.0, 0.0], kind: DragKind::Plain }), "Shift begins nothing");
+
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Upgrade);
+        assert!(hand.press_reverse([0.0, 0.0]));
+        hand.press([1.0, 1.0], BuildMode::Normal);
+        assert_eq!(hand.drag, Some(AreaDrag { from: [0.0, 0.0], kind: DragKind::Reverse }), "the downgrade goes on");
+    }
+
+    #[test]
+    fn each_drag_kind_has_its_own_release() {
+        assert!(release_ends(Some(DragKind::Plain), false, true), "a build key ends a plain drag");
+        assert!(release_ends(Some(DragKind::Shift), false, true), "and a shift drag");
+        assert!(!release_ends(Some(DragKind::Plain), true, false), "the right button doesn't end it");
+        assert!(release_ends(Some(DragKind::Reverse), true, false), "the right button ends a downgrade");
+        assert!(!release_ends(Some(DragKind::Reverse), false, true), "a build key doesn't end it");
+        assert!(
+            release_ends(None, false, true) && !release_ends(None, true, false),
+            "with no drag, a build key's release"
+        );
+    }
+
+    #[test]
+    fn a_left_drag_ends_with_the_left_release_through_a_right_press() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Upgrade);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        assert!(hand.press_reverse([2.0, 2.0]));
+        assert_eq!(release_by(&mut hand, [4.0, 5.0], true), None, "the right release ends no plain drag");
+        assert!(hand.drag.is_some());
+        assert_eq!(
+            release_by(&mut hand, [4.0, 5.0], false),
+            Some(Command::Upgrade { slot: 0, area: [0.0, 0.0, 4.0, 5.0], cancel: false, down: false })
+        );
+    }
+
+    #[test]
+    fn a_right_drag_ends_with_the_right_release_through_a_left_press() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Upgrade);
+        assert!(hand.press_reverse([0.0, 0.0]));
+        hand.press([1.0, 1.0], BuildMode::Normal);
+        assert_eq!(release_by(&mut hand, [3.0, 3.0], false), None, "a left release ends no downgrade");
+        assert!(hand.drag.is_some());
+        assert_eq!(
+            release_by(&mut hand, [3.0, 3.0], true),
+            Some(Command::Upgrade { slot: 0, area: [0.0, 0.0, 3.0, 3.0], cancel: false, down: true })
+        );
+    }
+
+    #[test]
+    fn a_planner_from_a_slot_draws_no_boxes_and_the_others_do() {
+        assert!(!draws_boxes(Tool::Upgrade, 3), "its own filters and mappings are unknown");
+        assert!(!draws_boxes(Tool::Deconstruct, 1));
+        assert!(draws_boxes(Tool::Upgrade, 0), "a new planner");
+        assert!(draws_boxes(Tool::Deconstruct, -1), "a planner in the library stack draws them");
+        assert!(draws_boxes(Tool::Copy, 3), "the copy and blueprint tools are not planners");
+        assert!(draws_boxes(Tool::Blueprint, 3));
     }
 }

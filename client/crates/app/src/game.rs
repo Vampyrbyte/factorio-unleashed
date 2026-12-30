@@ -544,16 +544,13 @@ impl Game {
                             // The copied entity belongs to the old session or surface, and so do the cars drawn.
                             self.copied = None;
                             // The area copy's prototype ids are the old session's, so it goes. A new surface drops
-                            // the area drag and held paste, and the copy stays.
-                            // A new session's copy and hand go without a command; a new surface puts the hand away.
+                            // only the area drag and held paste, as the game does: the hand, its copy and its
+                            // planner keep what they hold. A new session's copy and hand go without a command.
                             if matches!(env.msg, ServerMsg::Welcome(_)) {
                                 self.area = AreaHand::default();
                             } else {
                                 self.area.cancel_drag();
                                 self.area.pasting = None;
-                                if let Some(cmd) = self.area.put_away() {
-                                    self.send(cmd);
-                                }
                             }
                             self.drawn_cars.clear();
                             // Smoke and wind belong to the old surface.
@@ -1282,7 +1279,7 @@ impl Game {
     pub fn planner_slot(&self) -> Option<(PlannerKind, i32)> {
         let item = self.hand.item.as_ref()?;
         let kind = *building_of(self.graphics.as_ref())?.planners.get(item.name())?;
-        let slot = i32::try_from(self.hand_hs()?).ok()?;
+        let slot = i32::try_from(crate::hand::planner_main_slot(&self.hand, &self.world.main_slots, item)?).ok()?;
         Some((kind, slot))
     }
 
@@ -1685,7 +1682,7 @@ impl Game {
             Tool::Deconstruct | Tool::Upgrade => BoxKind::NotAllowed,
         };
         // A planner from a slot may have its own filters or mappings, which the client doesn't know: no boxes for it.
-        if matches!(drag.tool, Tool::Deconstruct | Tool::Upgrade) && self.area.slot > 0 {
+        if !area::draws_boxes(drag.tool, self.area.slot) {
             return Some((picture, Vec::new()));
         }
         let boxes = match drag.tool {
@@ -3139,9 +3136,9 @@ fn drag_shapes(
 }
 
 /// The boxes of an upgrade drag over `area`, drawn for what is in `view` (both `[x1, y1, x2, y2]` tiles): the player's
-/// entities and ghosts the drag's kind takes. A plain drag takes those whose name is an upgrade's `next_upgrade`
-/// (`building.upgrades`' keys), a downgrade those that are an upgrade's target (its values), and Shift those marked for
-/// upgrade. No floors. At most `area::MAX_BOXES`.
+/// entities and ghosts the drag's kind takes. A plain drag takes those that have a `next_upgrade` (the keys of
+/// `building.upgrades`), a downgrade those that are some entity's `next_upgrade` (its values), and Shift those marked
+/// for upgrade. No floors. At most `area::MAX_BOXES`.
 fn upgrade_shapes(
     world: &World,
     building: &BuildDb,

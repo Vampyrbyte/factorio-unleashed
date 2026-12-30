@@ -74,7 +74,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
-use area::{DragKind, Shortcuts, SlotRule, Tool, command_line, is_shortcut, slot_rule, stops_at_tool};
+use area::{Shortcuts, SlotRule, Tool, command_line, is_shortcut, release_ends, slot_rule, stops_at_tool};
 use belt_drag::start_due;
 use belts::dir4;
 use camera::{Camera, PanKeys};
@@ -2062,16 +2062,13 @@ impl App {
     /// A release of a build key ends the held area tool's drag or paste, whatever the modifiers are by now. The
     /// release goes on to the rest as well: the press it answers may have been a window's.
     fn area_release(&mut self, input: Input) {
-        // A downgrade drag ends with the right button's release, and no other; the other drags end with a build key's
-        // release (only the release itself: a press of the same key is the press's).
-        let ends = match self.game.as_ref().and_then(|g| g.area.drag) {
-            Some(drag) if drag.kind == DragKind::Reverse => input == Input::Mouse(MouseButton::Right),
-            _ => {
-                let builds = [Control::Build, Control::BuildGhost, Control::SuperForcedBuild];
-                builds.into_iter().any(|c| self.keybinds.held(c, input))
-            }
-        };
-        if !ends {
+        // A downgrade drag ends with the right button's release, and the other drags with a build key's release (only
+        // the release itself: a press of the same key is the press's). See `area::release_ends`.
+        let builds = [Control::Build, Control::BuildGhost, Control::SuperForcedBuild];
+        let built = builds.into_iter().any(|c| self.keybinds.held(c, input));
+        let right = input == Input::Mouse(MouseButton::Right);
+        let drag = self.game.as_ref().and_then(|g| g.area.drag).map(|d| d.kind);
+        if !release_ends(drag, right, built) {
             return;
         }
         let Some(at) = self.cursor_tile() else { return };

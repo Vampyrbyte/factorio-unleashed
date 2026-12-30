@@ -318,6 +318,16 @@ pub fn slot_of(hand: &Hand, slots: &[Slot], item: &ItemId) -> Option<u32> {
     }
 }
 
+/// The main inventory slot (1-based) of a planner item the hand holds, for a planner from a slot (see `slot_of`). Only a
+/// stack taken from the main inventory has one: a planner from trash or a chest is held as a plain item, so None, even
+/// when the main inventory holds the same item too.
+pub fn planner_main_slot(hand: &Hand, slots: &[Slot], item: &ItemId) -> Option<u32> {
+    match hand.stack {
+        Some(stack) if stack.role != Role::Main => None,
+        _ => slot_of(hand, slots, item),
+    }
+}
+
 /// The slot a command names for `item` (see `slot_of`), or 0 for a normal item with none: the bridge then finds it by
 /// name. None for another quality with no slot, as the bridge can't find that one: the command is not sent.
 pub fn command_slot(hand: &Hand, slots: &[Slot], item: &ItemId) -> Option<u32> {
@@ -1037,6 +1047,18 @@ mod tests {
         hand.stack = Some(HandStack::new(Role::Main, 4, 1));
         hand.clear();
         assert_eq!(hand.stack, None);
+    }
+
+    #[test]
+    fn a_planner_from_trash_has_no_main_slot_even_when_the_main_inventory_holds_one() {
+        let main = [slot("blueprint", 1)];
+        let item = ItemId::normal("blueprint");
+        let from_trash =
+            Hand { item: Some(item.clone()), stack: Some(HandStack::new(Role::Trash, 1, 1)), ..Hand::default() };
+        assert_eq!(planner_main_slot(&from_trash, &main, &item), None, "held as a plain item");
+        let from_main =
+            Hand { item: Some(item.clone()), stack: Some(HandStack::new(Role::Main, 1, 1)), ..Hand::default() };
+        assert_eq!(planner_main_slot(&from_main, &main, &item), Some(1));
     }
 
     fn held(item: &str, slot: u32, n: u32) -> Hand {
