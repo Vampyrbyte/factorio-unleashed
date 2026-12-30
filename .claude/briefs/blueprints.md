@@ -68,6 +68,17 @@ Tests: `bp_look` on a blueprint, on an empty one, on a slot with plates, and on 
 
 Tests for each rule above, and the wire forms.
 
+### BP1c: after its review
+
+`area.rs`, one commit before BP2.
+
+1. **Turns of their own:** the copy (`clip`) and the blueprint (`print`) each keep their own `dir` and `mirror` (one small struct `Turn { dir, mirror }`, two fields). `rotate`, `flip`, `footprint`, the paste and the drawing use the held one's, through one accessor. An answer resets only its own. `put_away` leaves the copy's as it was. Tests: the copy turned, a blueprint taken, answered, turned and put away, and the copy comes back with its own turn; a late clipboard answer leaves a held blueprint's turn.
+2. **No second drag while an answer is out:** `press` begins no drag for `Tool::Blueprint` unless `slot == 0`. Q and taking a tool still reset it. Test: a second press after a release begins nothing until the answer is there; after an empty answer it does again.
+3. `gather` drops a part whose `slot` isn't the gathered copy's, and what was gathered with it.
+4. `command_line` gets lines for `BlueprintNew`, `BlueprintPlace`, `BlueprintLook`, `BlueprintPut` and `Upgrade`, in the style of the others.
+
+Left as it is: a drag, Alt+B again and another drag, all within one round trip, takes the first answer for the second's.
+
 ## BP2: wiring and picture
 
 `client/crates/app/src/{main,game}.rs`.
