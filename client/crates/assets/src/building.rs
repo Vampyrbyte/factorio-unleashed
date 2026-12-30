@@ -72,6 +72,17 @@ pub struct BuildProto {
     pub minable: bool,
 }
 
+/// The kind of a planner item the area tools use, by its prototype type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlannerKind {
+    /// A blueprint (`blueprint`).
+    Blueprint,
+    /// A deconstruction planner (`deconstruction-item`).
+    Deconstruction,
+    /// An upgrade planner (`upgrade-item`).
+    Upgrade,
+}
+
 /// The game's preview and ghost tints, RGBA 0-1, straight alpha.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreviewTints {
@@ -144,6 +155,11 @@ pub struct BuildDb {
     /// The floors a player can mine, by tile name: a tile with a `minable` result. The value is false only for a
     /// tile that can't be part of a blueprint (`can_be_part_of_blueprint` false). Other tiles aren't in it.
     pub floors: HashMap<String, bool>,
+    /// The planner items by name, from their prototype type (see [`PlannerKind`]). Other items aren't in it.
+    pub planners: HashMap<String, PlannerKind>,
+    /// Each entity's `next_upgrade` by its name: the entity an upgrade planner turns it into. An entity without one
+    /// isn't in it.
+    pub upgrades: HashMap<String, String>,
     /// The preview and ghost tints.
     pub tints: PreviewTints,
 }
@@ -191,7 +207,22 @@ impl BuildDb {
             for (name, proto) in protos.as_object().into_iter().flatten() {
                 if let Some(b) = build_proto(dump, kind, proto) {
                     db.entities.insert(name.clone(), b);
+                    if let Some(next) = proto.get("next_upgrade").and_then(Value::as_str).filter(|n| !n.is_empty()) {
+                        db.upgrades.insert(name.clone(), next.to_string());
+                    }
                 }
+            }
+        }
+
+        for (kind, protos) in types {
+            let planner = match kind.as_str() {
+                "blueprint" => PlannerKind::Blueprint,
+                "deconstruction-item" => PlannerKind::Deconstruction,
+                "upgrade-item" => PlannerKind::Upgrade,
+                _ => continue,
+            };
+            for name in protos.as_object().into_iter().flat_map(|p| p.keys()) {
+                db.planners.insert(name.clone(), planner);
             }
         }
 
@@ -831,5 +862,36 @@ mod tests {
         assert_eq!(db.floors.get("stone-path"), Some(&true));
         assert_eq!(db.floors.get("concrete"), Some(&false), "a floor that can't be in a blueprint");
         assert_eq!(db.floors.len(), 2, "a null minable and no minable at all are not floors");
+    }
+
+    #[test]
+    fn planners_are_read_by_their_prototype_type() {
+        let dump = json!({
+            "blueprint": {"blueprint": {"stack_size": 1}},
+            "deconstruction-item": {"deconstruction-planner": {"stack_size": 1}},
+            "upgrade-item": {"upgrade-planner": {"stack_size": 1}},
+            "item": {"iron-plate": {"stack_size": 100}},
+        });
+        let db = BuildDb::from_dump(&dump);
+        assert_eq!(db.planners.get("blueprint"), Some(&PlannerKind::Blueprint));
+        assert_eq!(db.planners.get("deconstruction-planner"), Some(&PlannerKind::Deconstruction));
+        assert_eq!(db.planners.get("upgrade-planner"), Some(&PlannerKind::Upgrade));
+        assert_eq!(db.planners.len(), 3, "an ordinary item is not a planner");
+    }
+
+    #[test]
+    fn upgrades_are_each_entitys_next_upgrade_when_it_has_one() {
+        let box_ = json!([[-0.4, -0.4], [0.4, 0.4]]);
+        let dump = json!({
+            "transport-belt": {
+                "belt": {"collision_box": box_, "next_upgrade": "fast-belt"},
+                "fast-belt": {"collision_box": box_, "next_upgrade": ""},
+            },
+            "container": {"iron-chest": {"collision_box": box_}},
+        });
+        let db = BuildDb::from_dump(&dump);
+        assert_eq!(db.upgrades.get("belt").map(String::as_str), Some("fast-belt"));
+        assert!(!db.upgrades.contains_key("fast-belt"), "an empty next_upgrade is none");
+        assert!(!db.upgrades.contains_key("iron-chest"), "no next_upgrade is left out");
     }
 }

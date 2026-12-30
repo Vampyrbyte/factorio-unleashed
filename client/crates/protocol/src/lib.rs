@@ -458,10 +458,43 @@ pub enum Command {
         mirror: bool,
         mode: u8,
     },
-    /// Mark the entities in `area` for deconstruction, or unmark them (`cancel`). `area` as for `Copy`.
+    /// Mark the entities in `area` for deconstruction, or unmark them (`cancel`). `area` as for `Copy`. `slot` is the
+    /// deconstruction planner's main slot (-1 the library stack), or 0 for everything.
     Decon {
         area: [f64; 4],
         cancel: bool,
+        slot: i32,
+    },
+    /// Ask for the copy of the blueprint in `slot` (main slot, or -1 the library stack): answered with `clip`, which
+    /// says its `slot` (`bp_look`).
+    BlueprintLook {
+        slot: i32,
+    },
+    /// The hand lets go of the library stack (`bp_put`): a kept blueprint goes to the main inventory, else it is
+    /// cleared.
+    BlueprintPut,
+    /// Copy `area` into a new blueprint in the library stack (`copy` with `bp`, `to` -1 and `new`), kept in the
+    /// inventory later when `keep`. `area` as for `Copy`.
+    BlueprintNew {
+        area: [f64; 4],
+        keep: bool,
+    },
+    /// Place the blueprint in `slot` (main slot, or -1 the library stack) at `at` facing `dir` (16-way), flipped when
+    /// `mirror`. `mode` is the build mode, as for `Paste` (`blueprint`).
+    BlueprintPlace {
+        slot: i32,
+        at: [f64; 2],
+        dir: u8,
+        mirror: bool,
+        mode: u8,
+    },
+    /// Mark the area for upgrade by the upgrade planner in `slot` (main slot, or -1), or unmark it (`cancel`), or
+    /// downgrade it (`down`). `area` as for `Copy` (`upgrade`).
+    Upgrade {
+        slot: i32,
+        area: [f64; 4],
+        cancel: bool,
+        down: bool,
     },
 }
 
@@ -827,7 +860,12 @@ impl Session {
             | Command::EquipToggle { .. }
             | Command::Copy { .. }
             | Command::Paste { .. }
-            | Command::Decon { .. }) => command_json(&c),
+            | Command::Decon { .. }
+            | Command::BlueprintLook { .. }
+            | Command::BlueprintPut
+            | Command::BlueprintNew { .. }
+            | Command::BlueprintPlace { .. }
+            | Command::Upgrade { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -1118,9 +1156,37 @@ fn command_json(c: &Command) -> Vec<Value> {
             }
             m
         }
-        Command::Decon { area, cancel } => {
+        Command::Decon { area, cancel, slot } => {
             let [x1, y1, x2, y2] = fixed_area(*area);
-            json!({"t": "decon", "i": 0, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "cancel": u8::from(*cancel)})
+            json!({"t": "decon", "i": slot, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "cancel": u8::from(*cancel)})
+        }
+        Command::BlueprintLook { slot } => json!({"t": "bp_look", "i": slot}),
+        Command::BlueprintPut => json!({"t": "bp_put"}),
+        Command::BlueprintNew { area, keep } => {
+            let [x1, y1, x2, y2] = fixed_area(*area);
+            let mut m =
+                json!({"t": "copy", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "cut": 0, "bp": 1, "to": -1, "new": 1});
+            if *keep {
+                m["keep"] = json!(1);
+            }
+            m
+        }
+        Command::BlueprintPlace { slot, at, dir, mirror, mode } => {
+            let mut m =
+                json!({"t": "blueprint", "i": slot, "x": fixed(at[0]), "y": fixed(at[1]), "d": dir, "bm": mode});
+            if *mirror {
+                m["m"] = json!(1);
+            }
+            m
+        }
+        Command::Upgrade { slot, area, cancel, down } => {
+            let [x1, y1, x2, y2] = fixed_area(*area);
+            let mut m =
+                json!({"t": "upgrade", "i": slot, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "cancel": u8::from(*cancel)});
+            if *down {
+                m["down"] = json!(1);
+            }
+            m
         }
         Command::Shoot { mode, x, y } => {
             let m = match mode {
@@ -1435,7 +1501,7 @@ mod tests {
         assert_eq!(command_json(&paste), [json!({"t": "paste", "x": -128, "y": 512, "d": 4, "bm": 1})]);
         let flipped = Command::Paste { at: [0.0, 0.0], dir: 12, mirror: true, mode: 0 };
         assert_eq!(command_json(&flipped)[0]["m"], 1);
-        let decon = Command::Decon { area: [0.0, 0.0, 1.0, 1.0], cancel: false };
+        let decon = Command::Decon { area: [0.0, 0.0, 1.0, 1.0], cancel: false, slot: 0 };
         assert_eq!(
             command_json(&decon),
             [json!({"t": "decon", "i": 0, "x1": 0, "y1": 0, "x2": 256, "y2": 256, "cancel": 0})]
@@ -1443,9 +1509,57 @@ mod tests {
     }
 
     #[test]
+    fn decon_says_the_planners_slot() {
+        let from_slot = Command::Decon { area: [0.0, 0.0, 1.0, 1.0], cancel: true, slot: 4 };
+        assert_eq!(command_json(&from_slot)[0]["i"], 4);
+        let library = Command::Decon { area: [0.0, 0.0, 1.0, 1.0], cancel: false, slot: -1 };
+        assert_eq!(command_json(&library)[0]["i"], -1);
+    }
+
+    #[test]
+    fn the_blueprint_commands_say_their_slots_and_areas() {
+        assert_eq!(command_json(&Command::BlueprintLook { slot: 3 }), [json!({"t": "bp_look", "i": 3})]);
+        assert_eq!(command_json(&Command::BlueprintLook { slot: -1 }), [json!({"t": "bp_look", "i": -1})]);
+        assert_eq!(command_json(&Command::BlueprintPut), [json!({"t": "bp_put"})]);
+        let new = Command::BlueprintNew { area: [1.0, 2.0, 3.0, 4.0], keep: false };
+        assert_eq!(
+            command_json(&new),
+            [json!({"t": "copy", "x1": 256, "y1": 512, "x2": 768, "y2": 1024, "cut": 0, "bp": 1, "to": -1, "new": 1})]
+        );
+        let kept = Command::BlueprintNew { area: [1.0, 2.0, 3.0, 4.0], keep: true };
+        assert_eq!(command_json(&kept)[0]["keep"], 1, "keep says the copy is kept");
+        assert!(command_json(&new)[0].get("keep").is_none(), "without keep, no keep field");
+    }
+
+    #[test]
+    fn a_blueprint_place_says_its_slot_place_turn_flip_and_mode() {
+        let place = Command::BlueprintPlace { slot: 2, at: [-0.5, 2.0], dir: 4, mirror: false, mode: 1 };
+        assert_eq!(command_json(&place), [json!({"t": "blueprint", "i": 2, "x": -128, "y": 512, "d": 4, "bm": 1})]);
+        let flipped = Command::BlueprintPlace { slot: -1, at: [0.0, 0.0], dir: 12, mirror: true, mode: 0 };
+        assert_eq!(command_json(&flipped)[0]["m"], 1);
+        assert_eq!(command_json(&flipped)[0]["i"], -1);
+        assert!(command_json(&place)[0].get("m").is_none(), "unflipped, no m");
+    }
+
+    #[test]
+    fn an_upgrade_says_its_planner_area_cancel_and_downgrade_only_when_set() {
+        let plain = Command::Upgrade { slot: 0, area: [0.0, 0.0, 1.0, 1.0], cancel: false, down: false };
+        assert_eq!(
+            command_json(&plain),
+            [json!({"t": "upgrade", "i": 0, "x1": 0, "y1": 0, "x2": 256, "y2": 256, "cancel": 0})]
+        );
+        let cancel = Command::Upgrade { slot: 5, area: [0.0, 0.0, 1.0, 1.0], cancel: true, down: false };
+        assert_eq!(command_json(&cancel)[0]["cancel"], 1);
+        assert_eq!(command_json(&cancel)[0]["i"], 5);
+        let down = Command::Upgrade { slot: 0, area: [0.0, 0.0, 1.0, 1.0], cancel: false, down: true };
+        assert_eq!(command_json(&down)[0]["down"], 1);
+        assert!(command_json(&plain)[0].get("down").is_none(), "down is sent only when set");
+    }
+
+    #[test]
     fn an_area_without_width_or_height_gets_one_256th_more() {
         // A click without a move: both corners are the same spot.
-        let click = Command::Decon { area: [1.0, 1.0, 1.0, 1.0], cancel: true };
+        let click = Command::Decon { area: [1.0, 1.0, 1.0, 1.0], cancel: true, slot: 0 };
         assert_eq!(
             command_json(&click),
             [json!({"t": "decon", "i": 0, "x1": 256, "y1": 256, "x2": 257, "y2": 257, "cancel": 1})]

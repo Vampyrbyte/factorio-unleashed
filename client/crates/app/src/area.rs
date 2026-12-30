@@ -404,7 +404,7 @@ impl AreaHand {
         Some(match tool {
             Tool::Copy => Command::Copy { area: rect, cut: false },
             Tool::Cut => Command::Copy { area: rect, cut: true },
-            Tool::Deconstruct => Command::Decon { area: rect, cancel: drag.cancel },
+            Tool::Deconstruct => Command::Decon { area: rect, cancel: drag.cancel, slot: 0 },
         })
     }
 
@@ -455,19 +455,23 @@ impl AreaHand {
     }
 }
 
-/// Whether an area shortcut takes this press: Copy, Cut, Paste or Deconstruct, with the keys and modifiers the
-/// keybinds say.
+/// Whether an area shortcut takes this press: Copy, Cut, Paste, Deconstruct, Blueprint or Upgrade, with the keys and
+/// modifiers the keybinds say.
 pub fn is_shortcut(kb: &Keybinds, input: Input, mods: Mods) -> bool {
-    [Control::Copy, Control::Cut, Control::Paste, Control::Deconstruct].into_iter().any(|c| kb.pressed(c, input, mods))
+    [Control::Copy, Control::Cut, Control::Paste, Control::Deconstruct, Control::Blueprint, Control::Upgrade]
+        .into_iter()
+        .any(|c| kb.pressed(c, input, mods))
 }
 
 /// The controls an area tool's press passes through to: the tools' own keys, the clear, pipette and pick-up keys, the
 /// turns and flips, the quickbar (see `stops_at_tool`), walking, shooting and zoom.
-const PASS: [Control; 20] = [
+const PASS: [Control; 22] = [
     Control::Copy,
     Control::Cut,
     Control::Paste,
     Control::Deconstruct,
+    Control::Blueprint,
+    Control::Upgrade,
     Control::ClearCursor,
     Control::Pipette,
     Control::PickItems,
@@ -556,7 +560,7 @@ pub fn command_line(c: &Command) -> Option<String> {
         Command::Paste { at, dir, mirror, mode } => {
             format!("area: paste at [{}] dir {dir} flipped {} build mode {mode}", nums(at), u8::from(*mirror))
         }
-        Command::Decon { area, cancel } => {
+        Command::Decon { area, cancel, .. } => {
             format!("area: {} [{}]", if *cancel { "unmark" } else { "deconstruct" }, nums(area))
         }
         _ => return None,
@@ -573,13 +577,13 @@ mod tests {
 
     /// A copy of the given entities, with no tiles, `size` tiles across.
     fn clip(entities: Vec<ClipEntity>, size: [u32; 2]) -> Clip {
-        Clip { entities, tiles: Vec::new(), size, part: 1, parts: 1 }
+        Clip { entities, tiles: Vec::new(), size, part: 1, parts: 1, slot: None }
     }
 
     /// Part `part` of `of` of a copy of one entity `proto` (the footprint in the first part only).
     fn part_of(part: u32, of: u32, proto: u32) -> Clip {
         let size = if part == 1 { [1, 1] } else { [0, 0] };
-        Clip { entities: vec![ent(proto, 0, 0, 0)], tiles: Vec::new(), size, part, parts: of }
+        Clip { entities: vec![ent(proto, 0, 0, 0)], tiles: Vec::new(), size, part, parts: of, slot: None }
     }
 
     /// An entity of prototype `proto` at `x`, `y` (1/256) facing `dir`.
@@ -778,7 +782,10 @@ mod tests {
         assert_eq!(hand.release([0.0, 0.0]), Some(Command::Copy { area: [0.0, 0.0, 1.0, 1.0], cut: true }));
         hand.take(Tool::Deconstruct);
         hand.press([0.0, 0.0], BuildMode::Ghost);
-        assert_eq!(hand.release([1.0, 1.0]), Some(Command::Decon { area: [0.0, 0.0, 1.0, 1.0], cancel: true }));
+        assert_eq!(
+            hand.release([1.0, 1.0]),
+            Some(Command::Decon { area: [0.0, 0.0, 1.0, 1.0], cancel: true, slot: 0 })
+        );
         hand.press([0.0, 0.0], BuildMode::SuperForced);
         assert_eq!(hand.release([1.0, 1.0]), None, "Ctrl + Shift begins nothing");
     }
@@ -1083,6 +1090,17 @@ mod tests {
     }
 
     #[test]
+    fn alt_b_and_alt_u_are_shortcuts_that_pass_to_the_tool() {
+        let kb = Keybinds::parse("");
+        let alt = Mods { alt: true, ..Mods::default() };
+        for key in [KeyCode::KeyB, KeyCode::KeyU] {
+            assert!(is_shortcut(&kb, Input::Key(key), alt), "{key:?}");
+            assert!(!stops_at_tool(&kb, Input::Key(key), alt), "{key:?} passes to the tool");
+        }
+        assert!(!is_shortcut(&kb, Input::Key(KeyCode::KeyB), Mods::default()), "a plain B is no shortcut");
+    }
+
+    #[test]
     fn a_shortcut_s_movement_key_walks_again_only_when_pressed_anew() {
         let d = Input::Key(KeyCode::KeyD);
         let mut keys = Shortcuts::default();
@@ -1298,6 +1316,7 @@ mod tests {
             cut: [0.0, 1.0, 0.0, 1.0],
             deconstruct: [1.0, 0.1, 0.1, 1.0],
             unmark: [1.0, 0.5, 0.0, 1.0],
+            ..AreaBorders::default()
         };
         assert_eq!(border_colour(&b, Tool::Copy, false), b.copy);
         assert_eq!(border_colour(&b, Tool::Cut, false), b.cut);
@@ -1332,7 +1351,7 @@ mod tests {
         assert_eq!(line, "area: cut [0.00, 1.00, 2.50, 3.00]");
         let paste = Command::Paste { at: [0.5, 0.5], dir: 4, mirror: true, mode: 2 };
         assert_eq!(command_line(&paste).unwrap(), "area: paste at [0.50, 0.50] dir 4 flipped 1 build mode 2");
-        assert!(command_line(&Command::Decon { area: [0.0; 4], cancel: true }).unwrap().contains("unmark"));
+        assert!(command_line(&Command::Decon { area: [0.0; 4], cancel: true, slot: 0 }).unwrap().contains("unmark"));
         assert_eq!(command_line(&Command::Undo { id: 1 }), None);
     }
 }

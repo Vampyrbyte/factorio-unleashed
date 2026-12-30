@@ -1129,6 +1129,9 @@ pub struct Clip {
     /// several messages; the `size` is in the first.
     pub part: u32,
     pub parts: u32,
+    /// The main slot of the blueprint it is a copy of (`i`: -1 the library stack), when it answers a blueprint's
+    /// look or a new blueprint. None for the clipboard's copy.
+    pub slot: Option<i32>,
 }
 
 /// One copied entity: its prototype id, its place in 1/256 tile from the copy's middle, its direction (16-way), and
@@ -1370,7 +1373,8 @@ fn shot(v: &Value) -> Result<Shot> {
 }
 
 /// A `clip`: `l` the copied entities, `s` the footprint `[w, h]` and `tl` the copied tiles, and the part `p` of `n`
-/// parts (1 and 1 when absent). Missing fields are empty, false or 0, and an entry that can't be read is left out.
+/// parts (1 and 1 when absent). `i`, when there is one, is the blueprint's slot. Missing fields are empty, false or 0,
+/// and an entry that can't be read is left out.
 fn clip(v: &Value) -> Clip {
     let size = ints::<2>(array(v, "s")).map_or([0, 0], |[w, h]| [w.max(0) as u32, h.max(0) as u32]);
     Clip {
@@ -1379,6 +1383,7 @@ fn clip(v: &Value) -> Clip {
         size,
         part: count(v, "p"),
         parts: count(v, "n"),
+        slot: v.get("i").and_then(Value::as_i64).and_then(|i| i32::try_from(i).ok()),
     }
 }
 
@@ -3552,6 +3557,18 @@ mod tests {
         assert!(clip.entities.is_empty() && clip.tiles.is_empty());
         assert_eq!(clip.size, [0, 0]);
         assert_eq!((clip.part, clip.parts), (1, 1), "one part when there is no count");
+    }
+
+    #[test]
+    fn clip_says_which_blueprint_slot_it_is_of_and_none_for_the_clipboard() {
+        let ServerMsg::Clip(clip) = parse_line(r#"{"t":"clip","i":-1,"l":[]}"#).unwrap().msg else { panic!() };
+        assert_eq!(clip.slot, Some(-1), "the library stack");
+        let ServerMsg::Clip(look) = parse_line(r#"{"t":"clip","i":3,"p":2,"n":2,"l":[[7,0,0,0]]}"#).unwrap().msg else {
+            panic!()
+        };
+        assert_eq!((look.slot, look.part, look.parts), (Some(3), 2, 2), "every part says its slot");
+        let ServerMsg::Clip(plain) = parse_line(r#"{"t":"clip","l":[]}"#).unwrap().msg else { panic!() };
+        assert_eq!(plain.slot, None, "no i: the clipboard's copy");
     }
 
     #[test]

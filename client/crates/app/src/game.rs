@@ -5352,7 +5352,7 @@ mod tests {
                 ..ClipEntity::default()
             })
             .collect();
-        Clip { entities, tiles: Vec::new(), size: [side as u32, side as u32], part: 1, parts: 1 }
+        Clip { entities, tiles: Vec::new(), size: [side as u32, side as u32], part: 1, parts: 1, slot: None }
     }
 
     /// The timing table of a held copy's frame work (see `copy_pieces`): 500 and 3,000 chests in the hand over 0, 100

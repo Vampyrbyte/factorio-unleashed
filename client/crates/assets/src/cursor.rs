@@ -92,18 +92,39 @@ pub struct AreaBorders {
     pub deconstruct: [f32; 4],
     /// The border with Shift, which unmarks (the planner's `alt_select`).
     pub unmark: [f32; 4],
+    /// The blueprint's border (the blueprint's `select`).
+    pub blueprint: [f32; 4],
+    /// The blueprint's border with Shift (its `alt_select`).
+    pub blueprint_shift: [f32; 4],
+    /// The upgrade planner's border (its `select`).
+    pub upgrade: [f32; 4],
+    /// The upgrade planner's border with Shift, which takes the marks off (its `alt_select`).
+    pub upgrade_cancel: [f32; 4],
+    /// The upgrade planner's border for a downgrade (its `reverse_select`).
+    pub downgrade: [f32; 4],
 }
 
 impl Default for AreaBorders {
     /// White for each, as the game draws a tool whose border the dump doesn't give.
     fn default() -> Self {
-        Self { copy: [1.0; 4], cut: [1.0; 4], deconstruct: [1.0; 4], unmark: [1.0; 4] }
+        Self {
+            copy: [1.0; 4],
+            cut: [1.0; 4],
+            deconstruct: [1.0; 4],
+            unmark: [1.0; 4],
+            blueprint: [1.0; 4],
+            blueprint_shift: [1.0; 4],
+            upgrade: [1.0; 4],
+            upgrade_cancel: [1.0; 4],
+            downgrade: [1.0; 4],
+        }
     }
 }
 
 impl AreaBorders {
-    /// The colours from the dump: `border_color` of each tool's `select` (or `alt_select` for the unmarking one),
-    /// read from its prototype's type and name. A colour that is missing stays white.
+    /// The colours from the dump: `border_color` of each tool's `select` (or `alt_select` for the unmarking one, and
+    /// `reverse_select` for the downgrade), read from its prototype's type and name. A colour that is missing stays
+    /// white.
     pub fn from_dump(dump: &Value) -> Self {
         let border = |kind: &str, name: &str, field: &str| {
             dump.get(kind)
@@ -118,6 +139,11 @@ impl AreaBorders {
             cut: border("copy-paste-tool", "cut-paste-tool", "select").unwrap_or(white.cut),
             deconstruct: border("deconstruction-item", "deconstruction-planner", "select").unwrap_or(white.deconstruct),
             unmark: border("deconstruction-item", "deconstruction-planner", "alt_select").unwrap_or(white.unmark),
+            blueprint: border("blueprint", "blueprint", "select").unwrap_or(white.blueprint),
+            blueprint_shift: border("blueprint", "blueprint", "alt_select").unwrap_or(white.blueprint_shift),
+            upgrade: border("upgrade-item", "upgrade-planner", "select").unwrap_or(white.upgrade),
+            upgrade_cancel: border("upgrade-item", "upgrade-planner", "alt_select").unwrap_or(white.upgrade_cancel),
+            downgrade: border("upgrade-item", "upgrade-planner", "reverse_select").unwrap_or(white.downgrade),
         }
     }
 }
@@ -233,6 +259,28 @@ mod tests {
         assert_eq!(b.cut, [0.0, 0.5, 1.0, 1.0], "a colour of 0 to 1 is kept as it is");
         assert_eq!(b.deconstruct, [1.0, 24.0 / 255.0, 24.0 / 255.0, 1.0]);
         assert_eq!(b.unmark, [1.0, 128.0 / 255.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn planner_borders_read_select_alt_select_and_reverse_select() {
+        let dump = json!({
+            "blueprint": {"blueprint": {
+                "select": {"border_color": [0, 1, 0]},
+                "alt_select": {"border_color": [1, 1, 0]}
+            }},
+            "upgrade-item": {"upgrade-planner": {
+                "select": {"border_color": [0, 1, 0.5]},
+                "alt_select": {"border_color": [255, 0, 0]},
+                "reverse_select": {"border_color": [1, 0.5, 0]}
+            }}
+        });
+        let b = AreaBorders::from_dump(&dump);
+        assert_eq!(b.blueprint, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(b.blueprint_shift, [1.0, 1.0, 0.0, 1.0]);
+        assert_eq!(b.upgrade, [0.0, 1.0, 0.5, 1.0]);
+        assert_eq!(b.upgrade_cancel, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(b.downgrade, [1.0, 0.5, 0.0, 1.0]);
+        assert_eq!(b.copy, [1.0; 4], "the others are as they were");
     }
 
     #[test]

@@ -83,6 +83,10 @@ pub enum Control {
     Paste,
     /// The deconstruction planner, for an area to mark (Alt + D by default).
     Deconstruct,
+    /// A new, empty blueprint in the hand (Alt + B by default).
+    Blueprint,
+    /// A new, empty upgrade planner in the hand (Alt + U by default).
+    Upgrade,
     /// quick-bar-button-1 to 10: the number (1-10).
     QuickBar(u8),
 }
@@ -103,7 +107,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 52] = [
+    pub const ALL: [Control; 54] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -146,6 +150,8 @@ impl Control {
         Control::Cut,
         Control::Paste,
         Control::Deconstruct,
+        Control::Blueprint,
+        Control::Upgrade,
         Control::QuickBar(1),
         Control::QuickBar(2),
         Control::QuickBar(3),
@@ -203,6 +209,8 @@ impl Control {
             Control::Cut => "cut",
             Control::Paste => "paste",
             Control::Deconstruct => "give-deconstruction-planner",
+            Control::Blueprint => "give-blueprint",
+            Control::Upgrade => "give-upgrade-planner",
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
@@ -422,7 +430,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 52] = [
+const DEFAULTS: [(&str, &str, &str); 54] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -465,6 +473,8 @@ const DEFAULTS: [(&str, &str, &str); 52] = [
     ("cut", "CONTROL + X", ""),
     ("paste", "CONTROL + V", ""),
     ("give-deconstruction-planner", "ALT + D", ""),
+    ("give-blueprint", "ALT + B", ""),
+    ("give-upgrade-planner", "ALT + U", ""),
     ("quick-bar-button-1", "1", ""),
     ("quick-bar-button-2", "2", ""),
     ("quick-bar-button-3", "3", ""),
@@ -896,6 +906,16 @@ mod tests {
             kb.bindings(Control::SmallerFloor),
             &[Binding { mods: Mods::default(), input: key(KeyCode::NumpadSubtract) }]
         );
+    }
+
+    #[test]
+    fn the_blueprint_and_upgrade_keys_are_alt_b_and_alt_u() {
+        let kb = Keybinds::parse("");
+        let alt = Mods { alt: true, ..Mods::default() };
+        assert_eq!(kb.bindings(Control::Blueprint), &[Binding { mods: alt, input: key(KeyCode::KeyB) }]);
+        assert_eq!(kb.bindings(Control::Upgrade), &[Binding { mods: alt, input: key(KeyCode::KeyU) }]);
+        assert_eq!(Control::from_name("give-blueprint"), Some(Control::Blueprint));
+        assert_eq!(Control::from_name("give-upgrade-planner"), Some(Control::Upgrade));
     }
 
     #[test]
