@@ -284,3 +284,14 @@ Files: `render/src/lib.rs`, `ui_pass.rs`, `sprite_pass.rs` (BW3a); `app/src/blue
 Acceptance: `cargo fmt --check`, `cargo clippy --workspace --all-targets` without warnings, `cargo test --workspace`, and the GPU tests of the render crate above.
 
 Checks after it (mine): new cases that take one inserter out in the preview and bring it back, and the picture beside the game's.
+
+## BW2d: two looks the first pictures showed wrong
+
+1. **Section boxes.** In the game a section has no ground of its own: it is `bordered_frame`, whose `graphical_set` is empty and whose `border` is a set of 8 by 8 pieces (`top_left_coner` (the game's spelling), `top_right_corner`, `bottom_left_corner`, `bottom_right_corner`) and lines (`horizontal_line` 1 by 8, `vertical_line` 8 by 1). The light panel shows through it.
+   - Style loader (`assets/src/gui.rs`): a frame's `border`, when it is a table with these pieces, becomes the look's nine parts without a middle: the corners, the horizontal line above and below, the vertical line left and right. A frame with a `graphical_set` that draws something is read as now.
+   - `section_box` uses `bordered_frame`. `deep_frame_in_shallow_frame` stays only behind slots: the four icon slots, and the rows of components (both strips are exactly as large as their slots).
+   - Test: a made-up style with a border gives the eight parts and no middle.
+2. **The green button's point.** `confirm_button`'s set has a `right` part 32 wide that is the arrow's point, `left_top`, `left`, `left_bottom` pieces, a `center`, and no right corners. Read and draw it so that the point stands at the right end, as wide as its part scaled to the button's height, and the middle stretches between. The other `arrow_forward` buttons get the same by their set's shape, never by name.
+   - Test: a made-up set of this shape gives the point at the right end.
+
+Files: `assets/src/gui.rs`, `app/src/ui.rs` (if the drawing needs it), `app/src/blueprint_window.rs`. Acceptance: fmt, clippy without warnings, `cargo test --workspace`.
