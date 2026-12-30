@@ -17,7 +17,7 @@ use winit::event::MouseButton;
 
 use crate::input_script::BlueprintSpot;
 use crate::inventory::{self, TITLE_COLOUR};
-use crate::logistics::checkbox;
+use crate::logistics::{check_look, checkbox};
 use crate::text_field::{Allowed, Count, TextField};
 use crate::tooltip::Subject;
 use crate::ui::{Align, BLACK, SLOT_INSET, TextAt, Ui, WHITE, count_text};
@@ -175,6 +175,12 @@ fn grid_tick_rect() -> [f64; 4] {
 fn grid_radio_rect(absolute: bool) -> [f64; 4] {
     let middle = if absolute { GRID_ABSOLUTE_MIDDLE } else { GRID_RELATIVE_MIDDLE };
     [29.0, middle - 9.0, 121.0, 18.0]
+}
+
+/// A radio button's box: 12 by 12 at x 29, its row's middle (see `grid_radio_rect`).
+fn grid_radio_box(absolute: bool) -> [f64; 4] {
+    let middle = if absolute { GRID_ABSOLUTE_MIDDLE } else { GRID_RELATIVE_MIDDLE };
+    [29.0, middle - 6.0, 12.0, 12.0]
 }
 
 /// A grid number field's place: the middle of its row and its column (0 the left one, 1 the right). None for the
@@ -918,6 +924,15 @@ impl Open {
             BlueprintSpot::Confirm => Some(self.confirm_button()),
             BlueprintSpot::Close => Some(CLOSE_BOX),
             BlueprintSpot::Thing(i) => self.thing_rect(i),
+            BlueprintSpot::Grid => Some(grid_tick_rect()),
+            BlueprintSpot::GridWidth => grid_field_rect(Field::GridWidth),
+            BlueprintSpot::GridHeight => grid_field_rect(Field::GridHeight),
+            BlueprintSpot::GridX => grid_field_rect(Field::GridX),
+            BlueprintSpot::GridY => grid_field_rect(Field::GridY),
+            BlueprintSpot::Absolute => Some(grid_radio_rect(true)),
+            BlueprintSpot::Relative => Some(grid_radio_rect(false)),
+            BlueprintSpot::AbsoluteX => grid_field_rect(Field::AbsX),
+            BlueprintSpot::AbsoluteY => grid_field_rect(Field::AbsY),
             BlueprintSpot::Back | BlueprintSpot::Discard => None,
         }
     }
@@ -926,10 +941,41 @@ impl Open {
     fn thing_rect(&self, i: usize) -> Option<[f64; 4]> {
         let thing = self.things.get(i)?;
         let rect = self.preview_rect();
-        let scale = preview_scale(self.clip.size, rect);
+        let (view, scale) = self.view();
         let (middle_x, middle_y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
         let b = thing.sel;
-        Some([middle_x + b[0] * scale, middle_y + b[1] * scale, (b[2] - b[0]) * scale, (b[3] - b[1]) * scale])
+        let (x1, y1) = (middle_x + (b[0] - view[0]) * scale, middle_y + (b[1] - view[1]) * scale);
+        Some([x1, y1, (b[2] - b[0]) * scale, (b[3] - b[1]) * scale])
+    }
+
+    /// The snap to grid frame as the preview draws it, in tiles from the contents' middle: its top left is the contents'
+    /// top left moved by the grid position, and it is the grid's size large. None with the grid off, or with a size
+    /// below 1 on an axis.
+    pub fn frame_tiles(&self) -> Option<[f64; 4]> {
+        if !self.grid.on {
+            return None;
+        }
+        let size = self.grid_size();
+        if size[0] < 1 || size[1] < 1 {
+            return None;
+        }
+        let position = self.grid_position();
+        let x1 = -f64::from(self.clip.size[0]) / 2.0 + f64::from(position[0]);
+        let y1 = -f64::from(self.clip.size[1]) / 2.0 + f64::from(position[1]);
+        Some([x1, y1, x1 + f64::from(size[0]), y1 + f64::from(size[1])])
+    }
+
+    /// The preview's view: the middle (tiles from the contents' middle) and the scale (interface pixels a tile) of the
+    /// common rectangle of the contents and the snap to grid frame. Without the frame it is the contents alone.
+    pub fn view(&self) -> ([f64; 2], f64) {
+        let half = [0, 1].map(|a| f64::from(self.clip.size[a]) / 2.0);
+        let mut rect = [-half[0], -half[1], half[0], half[1]];
+        if let Some(frame) = self.frame_tiles() {
+            rect = [rect[0].min(frame[0]), rect[1].min(frame[1]), rect[2].max(frame[2]), rect[3].max(frame[3])];
+        }
+        let middle = [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0];
+        let size = [rect[2] - rect[0], rect[3] - rect[1]];
+        (middle, preview_scale(size, self.preview_rect()))
     }
 
     /// The preview's ground (interface pixels): the dark rectangle filling the right panel from edge to edge under its
@@ -1183,12 +1229,12 @@ impl Open {
         }
     }
 
-    /// A window point (interface pixels) as the preview's tiles from the copy's middle, at the preview's scale.
+    /// A window point (interface pixels) as the preview's tiles from the contents' middle, at the preview's view.
     fn preview_tiles(&self, p: (f64, f64)) -> [f64; 2] {
         let preview = self.preview_rect();
-        let scale = preview_scale(self.clip.size, preview);
+        let (view, scale) = self.view();
         let (middle_x, middle_y) = (preview[0] + preview[2] / 2.0, preview[1] + preview[3] / 2.0);
-        [(p.0 - middle_x) / scale, (p.1 - middle_y) / scale]
+        [(p.0 - middle_x) / scale + view[0], (p.1 - middle_y) / scale + view[1]]
     }
 
     /// Whether a grid number field takes clicks and keys: with the grid on, and the absolute ones only when absolute.
@@ -1204,6 +1250,20 @@ impl Open {
     /// The layout's counts: the component rows and the filter kinds shown.
     fn layout(&self) -> (usize, usize) {
         (self.comp_rows(), self.kinds().len())
+    }
+
+    /// The field that is `field`.
+    fn field_ref(&self, field: Field) -> &TextField {
+        match field {
+            Field::Name => &self.name,
+            Field::Text => &self.text,
+            Field::GridWidth => &self.grid.w,
+            Field::GridHeight => &self.grid.h,
+            Field::GridX => &self.grid.x,
+            Field::GridY => &self.grid.y,
+            Field::AbsX => &self.grid.ax,
+            Field::AbsY => &self.grid.ay,
+        }
     }
 
     /// The field that is `field`, mutably.
@@ -1280,8 +1340,8 @@ impl Open {
 
 /// The scale of the preview, in interface pixels a tile: 64 (zoom 2) at most, and at most what gives a tile of margin
 /// round the blueprint's `size` (tiles) inside `rect`. A size of 0 counts as 1.
-pub fn preview_scale(size: [u32; 2], rect: [f64; 4]) -> f64 {
-    let tiles = |v: u32| f64::from(v.max(1)) + 2.0;
+pub fn preview_scale(size: [f64; 2], rect: [f64; 4]) -> f64 {
+    let tiles = |v: f64| v.max(1.0) + 2.0;
     64.0f64.min(rect[2] / tiles(size[0])).min(rect[3] / tiles(size[1]))
 }
 
@@ -1361,6 +1421,8 @@ type Place = ([f64; 4], f64);
 
 /// A control's name in a hint is drawn in light blue, as the game draws its keys.
 const CONTROL_COLOUR: [f32; 4] = [0.5, 0.81, 0.94, 1.0];
+/// The words of a row that is off: white at half strength.
+const HALF_WHITE: [f32; 4] = [1.0, 1.0, 1.0, 0.5];
 /// The ground of the preview's panel: plain, until the preview is drawn in it.
 const PREVIEW_GROUND: [f32; 4] = [0.12, 0.12, 0.12, 1.0];
 /// The item icon's box in the icon section (64 pixels), in interface pixels.
@@ -1897,10 +1959,7 @@ pub fn draw(
         }
     }
 
-    // "Snap to grid" is only its section and its label until the grid is drawn.
-    section_box(ui, out, gui, place, SNAP_SECTION);
-    let snap_title = words.ui("gui-blueprint", "snap-to-grid").to_string();
-    section_label(ui, renderer, gui, out, place, [28.0, SNAP_LABEL], &snap_title);
+    draw_grid(ui, renderer, gui, words, open, place, hit, out);
 
     // The green button: the create or the save, in the disabled look while a save is on its way.
     if let Some(style) = gui.buttons.get("confirm_button") {
@@ -1924,6 +1983,114 @@ pub fn draw(
 
     if open.asking {
         draw_confirmation(ui, renderer, gui, words, confirm, hit, out);
+    }
+}
+
+/// The snap to grid section: its tick box and title, the rows of the size and the position with their fields, and the
+/// absolute and relative radio buttons, the absolute row with its two fields. The rows of a grid that is off are at half
+/// strength.
+#[allow(clippy::too_many_arguments)]
+fn draw_grid(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    words: &Words,
+    open: &Open,
+    place: Place,
+    hit: Option<Hit>,
+    out: &mut Vec<UiQuad>,
+) {
+    let s = place.1;
+    section_box(ui, out, gui, place, SNAP_SECTION);
+    let title = words.ui("gui-blueprint", "snap-to-grid").to_string();
+    section_label(ui, renderer, gui, out, place, [50.0, SNAP_LABEL], &title);
+    checkbox(
+        ui,
+        out,
+        gui,
+        to_screen(place, [28.0, SNAP_LABEL - 7.0, 14.0, 14.0]),
+        open.grid.on,
+        hit == Some(Hit::GridTick),
+        s,
+    );
+
+    let colour = if open.grid.on { WHITE } else { HALF_WHITE };
+    let size_word = words.ui("gui-blueprint", "grid-size").to_string();
+    let position_word = words.ui("gui-blueprint", "grid-position").to_string();
+    let absolute_word = words.ui("gui-blueprint", "absolute-snapping").to_string();
+    let relative_word = words.ui("gui-blueprint", "relative-snapping").to_string();
+    let width_label = format!("{}:", words.ui("gui-blueprint", "width"));
+    let height_label = format!("{}:", words.ui("gui-blueprint", "height"));
+    if let Some(font) = gui.fonts.get("default") {
+        let mut say = |at: [f64; 2], align: Align, text: &str| {
+            text_in(ui, renderer, out, font, font.size, place, at, align, colour, text);
+        };
+        say([28.0, GRID_SIZE_MIDDLE], Align::Left, &size_word);
+        say([28.0, GRID_POSITION_MIDDLE], Align::Left, &position_word);
+        say([48.0, GRID_ABSOLUTE_MIDDLE], Align::Left, &absolute_word);
+        say([48.0, GRID_RELATIVE_MIDDLE], Align::Left, &relative_word);
+        // A field's label ends 6 before its field.
+        let label_at = |field: Field| grid_field_rect(field).map(|r| [r[0] - 6.0, r[1] + r[3] / 2.0]);
+        for (field, text) in [
+            (Field::GridWidth, width_label.as_str()),
+            (Field::GridHeight, height_label.as_str()),
+            (Field::GridX, "X:"),
+            (Field::GridY, "Y:"),
+            (Field::AbsX, "X:"),
+            (Field::AbsY, "Y:"),
+        ] {
+            if let Some(at) = label_at(field) {
+                say(at, Align::Right, text);
+            }
+        }
+    }
+    for field in [Field::GridWidth, Field::GridHeight, Field::GridX, Field::GridY, Field::AbsX, Field::AbsY] {
+        if let Some(rect) = grid_field_rect(field) {
+            draw_grid_field(ui, renderer, gui, out, place, open, field, rect);
+        }
+    }
+
+    if let Some(check) = gui.radio.as_ref() {
+        for absolute in [true, false] {
+            let hovered = hit == Some(Hit::Radio(absolute));
+            let on = open.grid.absolute == absolute;
+            check_look(ui, out, check, to_screen(place, grid_radio_box(absolute)), on, hovered, s);
+        }
+    }
+}
+
+/// One grid number field at `rect` (interface pixels): its look (disabled when it takes no clicks, active while it has
+/// the keyboard), its number at the right, 6 from the edge, and the typing cursor after it while it has the keyboard.
+#[allow(clippy::too_many_arguments)]
+fn draw_grid_field(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    out: &mut Vec<UiQuad>,
+    place: Place,
+    open: &Open,
+    field: Field,
+    rect: [f64; 4],
+) {
+    let Some(style) = gui.fields.get("textbox") else { return };
+    let focused = open.focus == Some(field);
+    let look = if !open.grid_field_open(field) {
+        &style.disabled
+    } else if focused {
+        &style.active
+    } else {
+        &style.default
+    };
+    look_at(ui, out, look, place, rect);
+    let Some(font) = gui.fonts.get(&style.font) else { return };
+    let text = open.field_ref(field).text.clone();
+    let right = rect[0] + rect[2] - 6.0;
+    text_in(ui, renderer, out, font, font.size, place, [right, rect[1] + rect[3] / 2.0], Align::Right, BLACK, &text);
+    if focused && let Some(white) = ui.white(renderer) {
+        let r = to_screen(place, rect);
+        let s = place.1;
+        let x = r[0] + r[2] - 6.0 * s;
+        Ui::fill(out, [x, r[1] + 4.0 * s, s, r[3] - 8.0 * s], white, BLACK);
     }
 }
 
@@ -2716,9 +2883,9 @@ mod tests {
     /// The screen point `tiles` from the middle of the preview, for a window open as `open` is.
     fn on_preview(open: &Open, tiles: [f64; 2]) -> (f64, f64) {
         let rect = open.preview_rect();
-        let scale = preview_scale(open.clip.size, rect);
-        let x = rect[0] + rect[2] / 2.0 + tiles[0] * scale;
-        let y = rect[1] + rect[3] / 2.0 + tiles[1] * scale;
+        let (view, scale) = open.view();
+        let x = rect[0] + rect[2] / 2.0 + (tiles[0] - view[0]) * scale;
+        let y = rect[1] + rect[3] / 2.0 + (tiles[1] - view[1]) * scale;
         let shown = to_screen(open.window(SCREEN, 1.0), [x, y, 0.0, 0.0]);
         (shown[0], shown[1])
     }
@@ -2726,9 +2893,47 @@ mod tests {
     #[test]
     fn the_preview_scale_is_zoom_two_at_most_and_leaves_a_tile_of_margin_for_a_big_one() {
         let rect = [457.0, 75.0, 336.0, 536.0];
-        assert_eq!(preview_scale([3, 3], rect), 64.0);
-        assert!((preview_scale([30, 30], rect) - 336.0 / 32.0).abs() < 1e-9);
-        assert_eq!(preview_scale([0, 0], rect), 64.0, "a size of 0 counts as 1");
+        assert_eq!(preview_scale([3.0, 3.0], rect), 64.0);
+        assert!((preview_scale([30.0, 30.0], rect) - 336.0 / 32.0).abs() < 1e-9);
+        assert_eq!(preview_scale([0.0, 0.0], rect), 64.0, "a size of 0 counts as 1");
+    }
+
+    #[test]
+    fn the_view_is_the_contents_and_the_grid_frame_together() {
+        let mut open = with_copy([0, 0], None);
+        tick_grid(&mut open);
+        open.grid.w.text = "5".into();
+        open.grid.h.text = "3".into();
+        open.grid.x.text = "0".into();
+        open.grid.y.text = "0".into();
+        // The brief's ground is 336 wide; its height depends on the window's layout (657 here), and the width limits.
+        let rect = open.preview_rect();
+        assert_eq!(rect[2], 336.0, "the ground's width");
+        assert_eq!(open.frame_tiles(), Some([-1.5, -1.5, 3.5, 1.5]));
+        assert_eq!(open.view(), ([1.0, 0.0], 48.0), "5 by 3 tiles of view, at 48 a tile, middle 1 along");
+    }
+
+    #[test]
+    fn a_frame_below_one_tile_is_not_drawn_and_does_not_count_in_the_view() {
+        let mut open = with_copy([0, 0], None);
+        tick_grid(&mut open);
+        open.grid.w.text = "0".into();
+        assert_eq!(open.frame_tiles(), None);
+        assert_eq!(open.view(), ([0.0, 0.0], 64.0), "the contents alone: 3 by 3 at zoom two");
+        open.grid.w.text = "5".into();
+        open.grid.x.text = "1".into();
+        assert_eq!(open.frame_tiles(), Some([-0.5, -1.5, 4.5, 1.5]), "the position moves its top left");
+        assert_eq!(open.view(), ([1.5, 0.0], 42.0), "6 by 3 tiles of view, at 42 a tile");
+    }
+
+    #[test]
+    fn the_snap_to_grid_parts_are_where_their_controls_are() {
+        let open = with_copy([0, 0], None);
+        assert_eq!(open.part(BlueprintSpot::Grid), Some(grid_tick_rect()));
+        assert_eq!(open.part(BlueprintSpot::Absolute), Some(grid_radio_rect(true)));
+        assert_eq!(open.part(BlueprintSpot::Relative), Some(grid_radio_rect(false)));
+        assert_eq!(open.part(BlueprintSpot::GridX), grid_field_rect(Field::GridX));
+        assert_eq!(open.part(BlueprintSpot::AbsoluteY), grid_field_rect(Field::AbsY));
     }
 
     #[test]

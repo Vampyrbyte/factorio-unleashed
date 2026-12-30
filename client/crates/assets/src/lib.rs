@@ -222,6 +222,9 @@ pub struct GraphicsDb {
     pub quality_marks: HashMap<String, Vec<Layer>>,
     /// The arrow on a building marked for upgrade (`utility-sprites` `upgrade_mark`), at its own scale and shift.
     pub upgrade_mark: Option<Layer>,
+    /// The flag drawn on a blueprint window's preview over the snap to grid frame's middle (`utility-sprites`
+    /// `spawn_flag`), at its own scale.
+    pub spawn_flag: Option<Layer>,
     /// The health bar's pictures (`utility-sprites`), None unless all four are in the dump.
     pub health_pips: Option<HealthPips>,
     /// The health bar's colour thresholds: green from the second, yellow from the first (see
@@ -277,6 +280,7 @@ impl GraphicsDb {
             .map(|(name, q)| (name.clone(), q.icon.clone()))
             .collect();
         db.upgrade_mark = cursor::utility_layer(dump, "upgrade_mark");
+        db.spawn_flag = cursor::utility_layer(dump, "spawn_flag");
         db.daytime_lut = DaytimeLut::from_dump(dump);
         db.collision = CollisionDb::from_dump(dump);
         db.building = building::BuildDb::from_dump(dump);

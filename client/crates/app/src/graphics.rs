@@ -1755,6 +1755,19 @@ impl Graphics {
         self.db = Some(db);
     }
 
+    /// Adds the spawn flag (`spawn_flag`) centred on `centre` (tiles), one tile wide at the picture's own shape, with sort
+    /// key `sub`. Nothing without the database or the picture.
+    pub fn place_spawn_flag(&mut self, centre: [f64; 2], sub: u16, out: &mut Vec<(SortKey, SpriteInstance)>) {
+        let Some(db) = self.db.take() else { return };
+        if let Some(layer) = &db.spawn_flag {
+            let [w, h] = layer.size_tiles();
+            let size = [1.0, if w > 0.0 { h / w } else { 1.0 }];
+            let key = (OBJECT_PASS, RenderLayer::AirObject, i64::MAX, i64::MAX, sub);
+            self.push_layer(&layer.rect, (centre[0], centre[1]), size, 0.0, [1.0; 4], key, out);
+        }
+        self.db = Some(db);
+    }
+
     /// Adds the frame of a blueprint's snap to grid cell `b` (`[x1, y1, x2, y2]`, tiles), drawn with the snap box: its
     /// four corners as [`Graphics::place_cursor_box_kind`] draws them for a box of its shorter side (never the whole-tile
     /// picture, so a side of one tile has the corners and no dashes), and on each side one dash in the middle of every

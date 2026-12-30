@@ -4,7 +4,7 @@
 //! `inventory` and `ui` like the other panels. Measures are interface pixels from the panel's top left unless said.
 
 use unleashed_assets::Words;
-use unleashed_assets::gui::{GuiDb, Look};
+use unleashed_assets::gui::{CheckStyle, GuiDb, Look};
 use unleashed_protocol::{Command, ItemId, Logistics, QualityInfo, Request, Section};
 use unleashed_render::{Renderer, UiQuad};
 
@@ -706,6 +706,20 @@ pub(crate) fn checkbox(
     scale: f64,
 ) {
     let Some(check) = gui.checkbox.as_ref() else { return };
+    check_look(ui, out, check, rect, on, hovered, scale);
+}
+
+/// Draws one check style (a checkbox's, or a radio button's) at `rect` (window pixels): its box, its mark when `on`,
+/// and the hover. [`checkbox`] is this with the checkbox's style.
+pub(crate) fn check_look(
+    ui: &mut Ui,
+    out: &mut Vec<UiQuad>,
+    check: &CheckStyle,
+    rect: [f64; 4],
+    on: bool,
+    hovered: bool,
+    scale: f64,
+) {
     let look: &Look = match (on, hovered) {
         (true, true) => &check.selected_hovered,
         (true, false) => &check.selected,

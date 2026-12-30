@@ -176,6 +176,18 @@ pub enum BlueprintSpot {
     Close,
     Back,
     Discard,
+    /// The snap to grid's tick box.
+    Grid,
+    /// The grid's width, height, X and Y fields, and the absolute X and Y fields.
+    GridWidth,
+    GridHeight,
+    GridX,
+    GridY,
+    /// The absolute and relative radio buttons.
+    Absolute,
+    Relative,
+    AbsoluteX,
+    AbsoluteY,
 }
 
 /// The parts of an open "Change logistic group" dialog a `group_field` step names: its name or multiplier field, or its
@@ -541,9 +553,19 @@ fn blueprint_spot(value: &Value) -> Result<BlueprintSpot> {
         ("close", None) => BlueprintSpot::Close,
         ("back", None) => BlueprintSpot::Back,
         ("discard", None) => BlueprintSpot::Discard,
+        ("grid", None) => BlueprintSpot::Grid,
+        ("grid-width", None) => BlueprintSpot::GridWidth,
+        ("grid-height", None) => BlueprintSpot::GridHeight,
+        ("grid-x", None) => BlueprintSpot::GridX,
+        ("grid-y", None) => BlueprintSpot::GridY,
+        ("absolute", None) => BlueprintSpot::Absolute,
+        ("relative", None) => BlueprintSpot::Relative,
+        ("absolute-x", None) => BlueprintSpot::AbsoluteX,
+        ("absolute-y", None) => BlueprintSpot::AbsoluteY,
         _ => bail!(
             "blueprint needs name, pencil, text, icon N (1 to 4), component N, filter N, thing N, new-contents, copy, \
-             delete, confirm, close, back or discard"
+             delete, confirm, close, back, discard, grid, grid-width, grid-height, grid-x, grid-y, absolute, relative, \
+             absolute-x or absolute-y"
         ),
     })
 }
@@ -565,6 +587,15 @@ fn blueprint_spot_name(spot: BlueprintSpot) -> String {
         BlueprintSpot::Close => "close".into(),
         BlueprintSpot::Back => "back".into(),
         BlueprintSpot::Discard => "discard".into(),
+        BlueprintSpot::Grid => "grid".into(),
+        BlueprintSpot::GridWidth => "grid-width".into(),
+        BlueprintSpot::GridHeight => "grid-height".into(),
+        BlueprintSpot::GridX => "grid-x".into(),
+        BlueprintSpot::GridY => "grid-y".into(),
+        BlueprintSpot::Absolute => "absolute".into(),
+        BlueprintSpot::Relative => "relative".into(),
+        BlueprintSpot::AbsoluteX => "absolute-x".into(),
+        BlueprintSpot::AbsoluteY => "absolute-y".into(),
     }
 }
 
@@ -1287,6 +1318,26 @@ mod tests {
         assert_eq!(Step::Press(Control::Build).to_string(), "press build");
         assert_eq!(Step::Mouse([-60.5, -80.5]).to_string(), "mouse -60.5,-80.5");
         assert_eq!(Step::Shift(false).to_string(), "shift off");
+    }
+
+    #[test]
+    fn the_snap_to_grid_parts_are_named_as_the_script_names_them() {
+        let pairs = [
+            ("grid", BlueprintSpot::Grid),
+            ("grid-width", BlueprintSpot::GridWidth),
+            ("grid-height", BlueprintSpot::GridHeight),
+            ("grid-x", BlueprintSpot::GridX),
+            ("grid-y", BlueprintSpot::GridY),
+            ("absolute", BlueprintSpot::Absolute),
+            ("relative", BlueprintSpot::Relative),
+            ("absolute-x", BlueprintSpot::AbsoluteX),
+            ("absolute-y", BlueprintSpot::AbsoluteY),
+        ];
+        for (name, spot) in pairs {
+            assert_eq!(blueprint_spot(&Value::from(name)).unwrap(), spot, "{name}");
+            assert_eq!(blueprint_spot_name(spot), name);
+        }
+        assert!(blueprint_spot(&Value::from("grid 2")).is_err(), "the grid's parts take no number");
     }
 
     #[test]

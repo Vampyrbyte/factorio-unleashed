@@ -88,7 +88,7 @@ use control::{
 };
 use death_screen::{Change, DeathScreen};
 use floor_brush::FloorVerdict;
-use game::{Game, blueprint_things, pose_velocity, slots_of};
+use game::{Game, blueprint_things, clip_has_rails, pose_velocity, slots_of};
 use hand::{Hand, Slot, count, footprint};
 use input_script::{ClickKey, ComparatorSpot, Script, SettingSpot, Step};
 use keybinds::{AltKey, Control, Input, Keybinds, Mods, is_bound_input};
@@ -549,11 +549,14 @@ fn blueprint_panel(
     let place = open.window(size, scale);
     let ground = open.preview_rect();
     // The preview's tiles are interface pixels at the window's scale, as the window's places are.
-    let per_tile = blueprint_window::preview_scale(open.clip.size, ground) * place.1;
+    let (view, scale) = open.view();
+    let per_tile = scale * place.1;
+    // The view's middle is in tiles from the contents' middle, so it is added to the snapped middle.
+    let contents = area::snap([0.0, 0.0], open.clip.size);
     let panel = Panel {
         after,
         rect: blueprint_window::to_screen(place, ground).map(|v| v as f32),
-        centre: area::snap([0.0, 0.0], open.clip.size).into(),
+        centre: [contents[0] + view[0], contents[1] + view[1]].into(),
         pixels_per_tile: per_tile,
     };
     (Some(panel), game.blueprint_scene(open, hovered))
@@ -4351,6 +4354,7 @@ impl App {
                 let items = self.picker_items[picker::Source::Items.index()].list();
                 let mut open = blueprint_window::Open::new(*info, clip, items, &game.world.qualities);
                 open.things = blueprint_things(&game.world, &open.clip);
+                open.rails = clip_has_rails(&game.world, &open.clip);
                 self.blueprint_ask = None;
                 self.blueprint_show(open);
             }

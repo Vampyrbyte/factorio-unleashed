@@ -317,6 +317,8 @@ pub struct GuiDb {
     pub heat: HashMap<String, HeatRange>,
     /// The `checkbox` style, when it can be read.
     pub checkbox: Option<CheckStyle>,
+    /// The `radiobutton` style (drawn as a checkbox is, see [`CheckStyle`]), when it can be read.
+    pub radio: Option<CheckStyle>,
     /// The `switch` style, when it can be read.
     pub switch: Option<SwitchStyle>,
     /// The `notched_slider` style, when it can be read.
@@ -741,9 +743,9 @@ impl ButtonStyle {
 impl FrameStyle {
     /// A merged `frame_style`. None when a padding is not a number.
     fn from_merged(m: &Map<String, Value>, sheet: &Sheet) -> Option<Self> {
-        // A frame whose graphical set draws nothing is drawn with its border, when it has one.
+        // A frame whose graphical set draws nothing (no base, shadow or glow) is drawn with its border, when it has one.
         let mut look = look(m.get("graphical_set"), sheet);
-        if look.base.is_none() {
+        if look.base.is_none() && look.shadow.is_none() && look.glow.is_none() {
             look.border = border_of(m.get("border"), sheet);
         }
         Some(Self { padding: padding_of(m)?, look })
@@ -1340,6 +1342,7 @@ impl GuiDb {
         // The checkbox, switch and slider styles, each merged with its parents when it has any.
         let named = |name: &str| all.get(name).map(|_| merged(all, name));
         db.checkbox = named("checkbox").and_then(|m| CheckStyle::from_merged(&m, &sheet));
+        db.radio = named("radiobutton").and_then(|m| CheckStyle::from_merged(&m, &sheet));
         db.switch = named("switch").map(|m| SwitchStyle::from_merged(&m, &sheet));
         db.slider = named("notched_slider").map(|m| SliderStyle::from_merged(&m, &sheet));
         db.double_slider = named("notched_double_slider").map(|m| DoubleSliderStyle::from_merged(&m, &sheet, all));
@@ -2252,6 +2255,11 @@ mod tests {
                     "default_graphical_set": {"position": [0, 132], "size": 28},
                     "checkmark": {"position": [112, 132], "size": 28}
                 },
+                "radiobutton": {
+                    "type": "radiobutton_style", "font": "default",
+                    "default_graphical_set": {"position": [0, 160], "size": 24},
+                    "checkmark": {"position": [24, 160], "size": 24}
+                },
                 "switch": {
                     "type": "switch_style",
                     "active_label": {"type": "label_style", "font": "default-bold", "font_color": [241, 190, 100]},
@@ -2291,6 +2299,7 @@ mod tests {
         assert_eq!(check.normal.base.as_ref().map(|p| p.size), Some(Some([28, 28])), "a square piece");
         assert_eq!(check.mark.base.as_ref().map(|p| (p.x, p.y)), Some((112, 132)), "the checkmark is a base");
         assert!(check.hovered.base.is_none(), "no hovered set given");
+        assert!(db.radio.is_some(), "the radio button is read as a check style");
         let switch = db.switch.as_ref().expect("the switch");
         assert_eq!(switch.active_font, "default-bold");
         assert!(near(switch.active_colour, [241.0 / 255.0, 190.0 / 255.0, 100.0 / 255.0, 1.0]));
@@ -2520,6 +2529,20 @@ mod tests {
         let frame = FrameStyle::from_merged(&merged(&s, "f"), &sheet()).unwrap();
         assert!(frame.look.base.is_some());
         assert!(frame.look.border.is_none());
+    }
+
+    #[test]
+    fn a_frame_that_draws_only_a_shadow_or_a_glow_is_read_without_its_border() {
+        let border = json!({"top_left_coner": {"position": [40, 40], "size": [8, 8]}});
+        for part in ["shadow", "glow"] {
+            let set = json!({ part: {"position": [0, 0], "corner_size": 8} });
+            let s = styles(json!({"f": {"type": "frame_style", "border": border.clone(), "graphical_set": set}}));
+            let frame = FrameStyle::from_merged(&merged(&s, "f"), &sheet()).unwrap();
+            assert!(frame.look.base.is_none(), "{part}: no base");
+            let drawn = if part == "shadow" { frame.look.shadow.is_some() } else { frame.look.glow.is_some() };
+            assert!(drawn, "{part}: the piece is read");
+            assert!(frame.look.border.is_none(), "{part}: the border is not drawn over a {part}");
+        }
     }
 
     #[test]

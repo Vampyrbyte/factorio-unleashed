@@ -1782,6 +1782,14 @@ impl Game {
             let sel = [b[0] + spot[0], b[1] + spot[1], b[2] + spot[0], b[3] + spot[1]];
             g.place_cursor_box_kind(BoxKind::Regular, sel, 0, &mut out);
         }
+        // The snap to grid frame and its spawn flag lie over everything, the flag a little right of and above the middle.
+        if let Some([x1, y1, x2, y2]) = open.frame_tiles() {
+            let cell = [spot[0] + x1, spot[1] + y1, spot[0] + x2, spot[1] + y2];
+            g.place_snap_frame(cell, SNAP_FRAME_SUB, &mut out);
+            let flag =
+                [(cell[0] + cell[2]) / 2.0 + SPAWN_FLAG_OFFSET[0], (cell[1] + cell[3]) / 2.0 + SPAWN_FLAG_OFFSET[1]];
+            g.place_spawn_flag(flag, SPAWN_FLAG_SUB, &mut out);
+        }
         out.sort_by_key(|(k, _)| *k);
         let sprites: Vec<SpriteInstance> = out.iter().map(|(_, s)| *s).collect();
         preview_flags(&sprites)
@@ -3889,6 +3897,12 @@ const COPY_VIEW_MARGIN: f64 = 16.0;
 /// boxes of the frame.
 const SNAP_FRAME_SUB: u16 = 60_000;
 
+/// The sort key of the spawn flag over a window's snap to grid frame: above the frame's own keys.
+const SPAWN_FLAG_SUB: u16 = 64_000;
+
+/// Where the spawn flag's middle lies from the frame's middle, in tiles.
+const SPAWN_FLAG_OFFSET: [f64; 2] = [0.27, -0.25];
+
 /// A held copy as a frame draws it: the entities a paste would build here (turned and flipped, the ones whose prototype
 /// the world and the building data know), the look of each (None for one out of view, which isn't checked or drawn),
 /// the sides each joins, and the joints those are drawn with (see `join_copy`). The lists are in the same order. Places
@@ -4025,6 +4039,14 @@ pub(crate) fn blueprint_things(world: &World, clip: &Clip) -> Vec<PreviewThing> 
         Some(PreviewThing { part: Part::Tile, number, sel: [x - 0.5, y - 0.5, x + 0.5, y + 0.5] })
     });
     entities.chain(floors).collect()
+}
+
+/// Whether a blueprint's copy has a rail: an entity whose prototype's type `area::rail_flip` knows. A window's snap to
+/// grid then moves in steps of 2 tiles, as rails stand on every second tile.
+pub(crate) fn clip_has_rails(world: &World, clip: &Clip) -> bool {
+    clip.entities
+        .iter()
+        .any(|e| world.entity_protos.get(&e.proto).is_some_and(|p| area::rail_flip(p.kind.as_str()).is_some()))
 }
 
 /// The sprites of a blueprint's preview with the flags it leaves out: shadows and lights are dropped, and the ghost
@@ -5715,6 +5737,22 @@ mod tests {
             vec![0, unleashed_render::SPRITE_MASKED, 0, unleashed_render::SPRITE_GHOST_PLACED],
             "the shadow and the light are gone, and a placed ghost keeps its flag"
         );
+    }
+
+    #[test]
+    fn a_copy_has_rails_when_one_of_its_entities_is_a_rail_type() {
+        let mut world = World::default();
+        world.entity_protos.insert(1, proto("straight-rail", "straight-rail"));
+        world.entity_protos.insert(2, proto("wooden-chest", "container"));
+        let copy = |proto| Clip {
+            entities: vec![ClipEntity { proto, ..ClipEntity::default() }],
+            size: [1, 1],
+            numbers: vec![1],
+            ..Clip::default()
+        };
+        assert!(clip_has_rails(&world, &copy(1)));
+        assert!(!clip_has_rails(&world, &copy(2)));
+        assert!(!clip_has_rails(&world, &copy(9)), "an unknown prototype is no rail");
     }
 
     #[test]
