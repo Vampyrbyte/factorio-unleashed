@@ -898,6 +898,12 @@ pub fn notice_place(age: f64) -> (f64, f32) {
     (rise, alpha as f32)
 }
 
+/// The middle of a notice `width` wide put at `x`, moved so that all of it is on a screen `screen` wide (its start,
+/// when it is wider than the screen).
+fn notice_x(x: f64, width: f64, screen: f64) -> f64 {
+    x.min(screen - width / 2.0).max(width / 2.0)
+}
+
 /// Draws a notice at its place (window pixels) at interface scale `s`, in the game's default font and white. Nothing
 /// without the font.
 pub fn draw_notice(
@@ -911,14 +917,24 @@ pub fn draw_notice(
 ) {
     let Some(font) = gui.fonts.get("default-game") else { return };
     let (rise, alpha) = notice.place(now);
-    let at = TextAt { x: notice.at.0, y: notice.at.1 - rise * s, align: Align::Centre, middle: true };
-    ui.text(renderer, out, font, font.size * s as f32, &notice.text, at, [1.0, 1.0, 1.0, alpha], 0.0);
+    let size = font.size * s as f32;
+    let x = notice_x(notice.at.0, f64::from(ui.text_width(font, size, &notice.text)), f64::from(renderer.size().0));
+    let at = TextAt { x, y: notice.at.1 - rise * s, align: Align::Centre, middle: true };
+    ui.text(renderer, out, font, size, &notice.text, at, [1.0, 1.0, 1.0, alpha], 0.0);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_notice_near_an_edge_is_moved_onto_the_screen() {
+        assert_eq!(notice_x(400.0, 200.0, 800.0), 400.0, "room on both sides");
+        assert_eq!(notice_x(790.0, 200.0, 800.0), 700.0, "it ends at the right edge");
+        assert_eq!(notice_x(10.0, 200.0, 800.0), 100.0, "it begins at the left edge");
+        assert_eq!(notice_x(400.0, 1000.0, 800.0), 500.0, "too wide: its start is on the screen");
+    }
 
     #[test]
     fn the_quality_mark_is_a_third_of_the_icon_at_its_measured_place() {

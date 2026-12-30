@@ -795,6 +795,10 @@ impl AreaHand {
         let quarter = if reverse { 12 } else { 4 };
         let turn = self.held_turn_mut();
         turn.dir = (turn.dir + quarter) % 16;
+        // A paste held down goes on from its first spot, which the turned footprint may put on another half tile.
+        if let (Some(pasting), Some(footprint)) = (self.pasting, self.footprint()) {
+            self.pasting = Some(Pasting { first: snap(pasting.first, footprint), ..pasting });
+        }
         true
     }
 
@@ -1235,6 +1239,20 @@ mod tests {
         let first = spot_for(&two_by_three, turn, [-203.3, -305.3], None);
         assert_eq!(spot_for(&two_by_three, turn, [-202.3, -305.3], Some(first)), [-201.5, -305.0]);
         assert_eq!(spot_for(&two_by_three, turn, [-200.3, -305.3], Some(first)), [-199.5, -305.0]);
+    }
+
+    #[test]
+    fn a_turn_during_a_relative_paste_keeps_the_copy_on_whole_tiles() {
+        let mut hand = AreaHand {
+            held: Some(Held::Blueprint),
+            print: Some(gridded([6, 6], false, None)),
+            slot: 1,
+            ..AreaHand::default()
+        };
+        hand.press([-203.3, -305.3], BuildMode::Normal);
+        assert!(hand.rotate(false));
+        let spot = hand.spot([-203.3, -305.3]).unwrap();
+        assert_eq!(spot, snap(spot, [2, 3]), "the turned copy is 2 by 3");
     }
 
     #[test]

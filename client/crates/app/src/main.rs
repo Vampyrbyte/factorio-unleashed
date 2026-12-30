@@ -3063,7 +3063,8 @@ impl App {
                     + self.inventory.quads().len()
                     + self.chest.quads().len()
                     + self.equipment_window.quads().len()
-                    + self.chooser.quads().len();
+                    + self.chooser.quads().len()
+                    + self.bar.quads().len();
                 let pointer = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
                 let signals = self.picker.as_ref().is_some_and(|p| p.source == picker::Source::Signals);
                 let (panel, sprites) = blueprint_panel(
@@ -3082,12 +3083,13 @@ impl App {
                         self.chest.quads(),
                         self.equipment_window.quads(),
                         self.chooser.quads(),
+                        // The game's blueprint window covers the quickbar, and so do the dialogs over it.
+                        self.bar.quads(),
                         self.blueprint_quads.as_slice(),
                         self.picker_window.quads(),
                         self.request_window.quads(),
                         self.request_quads.as_slice(),
                         self.dialog_quads.as_slice(),
-                        self.bar.quads(),
                         self.craft_queue.quads(),
                         self.picker_window.list_quads(),
                         self.request_list.as_slice(),

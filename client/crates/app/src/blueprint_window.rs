@@ -681,6 +681,11 @@ impl Open {
         }
     }
 
+    /// Whether the radio button "Absolute" (`absolute`) or "Relative" is the chosen one: neither with the grid off.
+    pub fn radio_on(&self, absolute: bool) -> bool {
+        self.grid.on && self.grid.absolute == absolute
+    }
+
     /// A Shift + click in the preview with the grid on: the grid position becomes the tile clicked, counted from the
     /// contents' top left (`floor(at + size / 2)`), less half the grid's size, on each axis. `at` is in tiles from the
     /// contents' middle. Nothing else changes.
@@ -1128,7 +1133,7 @@ impl Open {
 
     /// A press at `point` (screen pixels), with Shift held or not. A press anywhere but in the field that has the
     /// keyboard ends its focus first. While waiting only the close button works; while asking only the confirmation's
-    /// buttons do. Shift with a left click in the preview moves the grid rather than taking a thing out.
+    /// buttons do. With the grid on, Shift with a left click in the preview moves the grid rather than bringing a thing back.
     pub fn press(
         &mut self,
         point: (f64, f64),
@@ -1216,7 +1221,7 @@ impl Open {
                 Outcome::Nothing
             }
             Some(Hit::Preview(i)) => {
-                if shift && left {
+                if shift && left && self.grid.on {
                     let at = self.preview_tiles(to_window(self.window(screen, ui_scale), point));
                     self.grid_click(at);
                 } else if let Some(i) = i {
@@ -2053,7 +2058,7 @@ fn draw_grid(
     if let Some(check) = gui.radio.as_ref() {
         for absolute in [true, false] {
             let hovered = hit == Some(Hit::Radio(absolute));
-            let on = open.grid.absolute == absolute;
+            let on = open.radio_on(absolute);
             check_look(ui, out, check, to_screen(place, grid_radio_box(absolute)), on, hovered, s);
         }
     }
@@ -3119,6 +3124,9 @@ mod tests {
         open.press(point, MouseButton::Left, SCREEN, 1.0, true);
         assert_eq!(open.current().shift, [196, 311]);
         assert_eq!(open.state.removed, before, "Shift takes nothing out");
+        assert!(open.radio_on(true) && !open.radio_on(false), "ticked, it is absolute");
+        open.grid.on = false;
+        assert!(!open.radio_on(true) && !open.radio_on(false), "with the grid off neither is chosen");
     }
 
     #[test]
