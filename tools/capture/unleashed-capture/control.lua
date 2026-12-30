@@ -2602,7 +2602,7 @@ end
 
 -- {"t":"state","x":X,"y":Y,"r":R}: lists the player force's entities and ghosts within R tiles (default 10) of
 -- the tile (X,Y), counts the player's main inventory and names the item on the cursor. Each entity is
--- {"name","type","ghost","dx","dy","dir"}, with dx and dy from the tile's centre. Undergrounds also get "io"
+-- {"name","type","ghost","dx","dy","dir"}, with dx and dy from the tile's centre. A floor's ghost is one too, named by its tile. Undergrounds also get "io"
 -- ("input" or "output"), and "mirror":true is given only for a mirrored entity. "marked":true is given only for
 -- an entity marked for deconstruction (to_be_deconstructed). "q":NAME is its quality, given only when it isn't normal
 -- (a ghost's too). "up":"NAME" or "NAME (QUALITY)" is the target of an upgrade mark (to_be_upgraded), given only
@@ -2888,7 +2888,7 @@ local function state(msg)
   local entities = {}
   for _, e in pairs(found) do
     if e.type ~= "character" then
-      local ghost = e.type == "entity-ghost"
+      local ghost = e.type == "entity-ghost" or e.type == "tile-ghost"
       local item = {
         name = ghost and e.ghost_name or e.name,
         type = ghost and e.ghost_type or e.type,
