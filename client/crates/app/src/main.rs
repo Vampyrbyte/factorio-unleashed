@@ -470,6 +470,8 @@ struct App {
     blueprint_back: bool,
     /// The quads of the open dialogs' other parts (the group dialog and the conflict message).
     dialog_quads: Vec<UiQuad>,
+    /// The blueprint window's quads, drawn again each frame while it is open (see `blueprint_window::draw`).
+    blueprint_quads: Vec<UiQuad>,
     /// The conflict message, when one shows (see `ui::Notice`).
     notice: Option<ui::Notice>,
     /// Whether the chest's limit is being aimed (the button was pressed with no limit set): the slots from the hovered
@@ -604,6 +606,7 @@ impl App {
             blueprint_next: 1,
             blueprint_back: false,
             dialog_quads: Vec::new(),
+            blueprint_quads: Vec::new(),
             notice: None,
             chest_aiming: false,
             equipment_unit: None,
@@ -1630,6 +1633,28 @@ impl App {
 
     /// The info box of the item picker under the mouse: a cell's name (an item's, an entity's or a fluid's) or a group's
     /// tab, placed as the chooser's are. Nothing else has one while the picker is open.
+    /// The tooltip of the blueprint window's part under the mouse: the signal picker's, while it is open, else the
+    /// window's own (a header button's text or a component's item).
+    fn blueprint_target(&self, mouse: (f64, f64)) -> Option<tooltip::Target> {
+        if self.picker.is_some() {
+            return self.picker_target(mouse);
+        }
+        let open = self.blueprint.as_ref()?;
+        let words = self.game.as_ref()?.words()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let scale = window.scale_factor();
+        let hit = open.hit(mouse, renderer.size(), scale)?;
+        let subject = open.tip_subject(hit, words)?;
+        let rect = open.hit_rect(hit)?;
+        let place = open.window(renderer.size(), scale);
+        Some(tooltip::Target {
+            subject,
+            anchor: blueprint_window::to_screen(place, rect),
+            shift: tooltip::SLOT_SHIFT * scale,
+        })
+    }
+
     fn picker_target(&self, mouse: (f64, f64)) -> Option<tooltip::Target> {
         let open = self.picker.as_ref()?;
         let (_, scale, grid) = self.picker_grid()?;
@@ -2691,6 +2716,9 @@ impl App {
                 self.request_quads.clear();
                 self.request_list.clear();
                 self.dialog_quads.clear();
+                // The blueprint window is drawn again each frame while it is open, so it counts as changed like the dialogs.
+                let blueprint_was = !self.blueprint_quads.is_empty();
+                self.blueprint_quads.clear();
                 let cursor = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
                 // The dialog's quality bar takes the mouse before the picker under it (its open list is over the grid).
                 let request_bar_hit = match (self.request.as_ref(), request_view.as_ref(), cursor) {
@@ -2755,6 +2783,25 @@ impl App {
                     let title = game.words().map_or("", |w| w.ui("gui-rename", "rename-group"));
                     group::draw(ui, renderer, gui, open, groups, empty, title, hit, &mut self.dialog_quads);
                 }
+                if let (Some(open), Some(gui), Some(words)) = (self.blueprint.as_mut(), game.gui_db(), game.words()) {
+                    let size = renderer.size();
+                    let scale = window.scale_factor();
+                    let hit = cursor.and_then(|p| open.hit(p, size, scale));
+                    open.measure(ui, gui, words);
+                    let place = open.window(size, scale);
+                    let confirm = blueprint_window::confirm_place(size, scale);
+                    blueprint_window::draw(
+                        ui,
+                        renderer,
+                        gui,
+                        words,
+                        open,
+                        place,
+                        confirm,
+                        hit,
+                        &mut self.blueprint_quads,
+                    );
+                }
                 if let (Some(notice), Some(gui)) = (self.notice.as_ref(), game.gui_db()) {
                     ui::draw_notice(
                         ui,
@@ -2766,6 +2813,7 @@ impl App {
                         window.scale_factor(),
                     );
                 }
+                changed |= blueprint_was || !self.blueprint_quads.is_empty();
                 changed |= dialog_was
                     || !self.request_quads.is_empty()
                     || !self.request_list.is_empty()
@@ -2776,13 +2824,19 @@ impl App {
                 let from_slot = game.planner_slot().is_some() && game.area.held != Some(area::Held::Blueprint);
                 let held_item =
                     game.hand.item.as_ref().zip((over_ui || from_slot).then_some([self.cursor.x, self.cursor.y]));
-                let shown =
-                    held_item.map(|(item, at)| (item, inventory::hand_count(&game.hand, &game.world.main_slots), at));
+                // Nothing hangs at the cursor while the blueprint window is open.
+                let blueprint_open = self.blueprint.is_some();
+                let shown = held_item
+                    .filter(|_| !blueprint_open)
+                    .map(|(item, at)| (item, inventory::hand_count(&game.hand, &game.world.main_slots), at));
                 let tool_item = match game.area.held {
                     Some(area::Held::Tool(tool)) => Some(ItemId::new(area::item_name(tool), "normal")),
                     _ => None,
                 };
-                let tool_shown = tool_item.as_ref().map(|item| (item, 0, [self.cursor.x, self.cursor.y]));
+                let tool_shown = tool_item
+                    .as_ref()
+                    .filter(|_| !blueprint_open)
+                    .map(|item| (item, 0, [self.cursor.x, self.cursor.y]));
                 changed |=
                     self.hand_item.update(ui, renderer, game.gui_db(), shown.or(tool_shown), window.scale_factor());
                 let tip_view = tooltip::View {
@@ -2975,6 +3029,7 @@ impl App {
                         self.chest.quads(),
                         self.equipment_window.quads(),
                         self.chooser.quads(),
+                        self.blueprint_quads.as_slice(),
                         self.picker_window.quads(),
                         self.request_window.quads(),
                         self.request_quads.as_slice(),
@@ -3349,6 +3404,10 @@ impl App {
     /// What the mouse is over, for its info box: nothing while an item is in the hand. With the character window
     /// open, its slots, recipes and group tabs; else the queue's entries and the bar's filled slots.
     fn tooltip_target(&self) -> Option<tooltip::Target> {
+        // The blueprint window has its own tooltips, asked before the checks for the hand's item and the dialogs.
+        if self.blueprint.is_some() {
+            return if self.cursor_inside { self.blueprint_target((self.cursor.x, self.cursor.y)) } else { None };
+        }
         let game = self.game.as_ref()?;
         if game.hand.item.is_some() || !self.cursor_inside {
             return None;
@@ -4148,6 +4207,14 @@ impl App {
             self.blueprint_answer(ok);
         }
         self.blueprint_open_when_ready();
+        // The name and the green button's word are measured as soon as the window and its fonts are there, so that a
+        // click before the first drawn frame counts (see `Open::measure`).
+        let game = self.game.as_ref();
+        if let (Some(open), Some(ui), Some(gui), Some(words)) =
+            (self.blueprint.as_mut(), self.ui.as_mut(), game.and_then(|g| g.gui_db()), game.and_then(|g| g.words()))
+        {
+            open.measure(ui, gui, words);
+        }
     }
 
     /// One answer to a save, copy, deletion or new contents. A new blueprint that a drag filled opens its window; else
@@ -4425,7 +4492,13 @@ impl App {
             return;
         };
         let (Some(renderer), Some(window)) = (self.renderer.as_ref(), self.window.as_ref()) else { return };
-        let place = open.window(renderer.size(), window.scale_factor());
+        // The confirmation's buttons are in the confirmation's own window, not in the blueprint's.
+        let confirming = matches!(spot, input_script::BlueprintSpot::Back | input_script::BlueprintSpot::Discard);
+        let place = if confirming {
+            blueprint_window::confirm_place(renderer.size(), window.scale_factor())
+        } else {
+            open.window(renderer.size(), window.scale_factor())
+        };
         let Some(rect) = open.part(spot) else {
             log::info!("script: error: the blueprint window has no {spot:?} now");
             return;

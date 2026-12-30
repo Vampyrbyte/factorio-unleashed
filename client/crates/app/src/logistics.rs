@@ -696,7 +696,15 @@ pub fn draw(
 }
 
 /// Draws one checkbox at `rect` (window pixels): its box, its mark when `on`, and the hover.
-fn checkbox(ui: &mut Ui, out: &mut Vec<UiQuad>, gui: &GuiDb, rect: [f64; 4], on: bool, hovered: bool, scale: f64) {
+pub(crate) fn checkbox(
+    ui: &mut Ui,
+    out: &mut Vec<UiQuad>,
+    gui: &GuiDb,
+    rect: [f64; 4],
+    on: bool,
+    hovered: bool,
+    scale: f64,
+) {
     let Some(check) = gui.checkbox.as_ref() else { return };
     let look: &Look = match (on, hovered) {
         (true, true) => &check.selected_hovered,

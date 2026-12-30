@@ -6,13 +6,20 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
+use unleashed_assets::Words;
+use unleashed_assets::gui::{FontStyle, GuiDb, Look, signal_key};
 use unleashed_protocol::{
-    BlueprintIcon, BlueprintInfo, BlueprintOk, BlueprintState, Clip, Command, QualityInfo, Recipe,
+    BlueprintIcon, BlueprintInfo, BlueprintOk, BlueprintState, Clip, Command, ItemId, QualityInfo, Recipe,
 };
+use unleashed_render::{Renderer, UiQuad};
 use winit::event::MouseButton;
 
 use crate::input_script::BlueprintSpot;
+use crate::inventory::{self, TITLE_COLOUR};
+use crate::logistics::checkbox;
 use crate::text_field::{Allowed, Count, TextField};
+use crate::tooltip::Subject;
+use crate::ui::{Align, SLOT_INSET, TextAt, Ui, WHITE, count_text};
 
 /// The window's width, and its height with one row of components and no filters.
 const WIDTH: f64 = 805.0;
@@ -20,20 +27,13 @@ const HEIGHT: f64 = 668.0;
 /// Each further row of components makes the window, both panels and the green button's place 40 lower.
 const ROW_GROWTH: f64 = 40.0;
 /// The panels: their top, their height with one row, and their places across.
-#[allow(dead_code)] // BW2c: the drawing uses it.
 const PANEL_TOP: f64 = 39.0;
-#[allow(dead_code)] // BW2c: the drawing uses it.
 const PANEL_HEIGHT: f64 = 573.0;
-#[allow(dead_code)] // BW2c: the drawing uses it.
 const LEFT_PANEL_X: f64 = 12.0;
-#[allow(dead_code)] // BW2c: the drawing uses it.
 const LEFT_PANEL_WIDTH: f64 = 432.0;
-#[allow(dead_code)] // BW2c: the drawing uses it.
 const RIGHT_PANEL_X: f64 = 456.0;
-#[allow(dead_code)] // BW2c: the drawing uses it.
 const RIGHT_PANEL_WIDTH: f64 = 338.0;
 /// A panel's header is 36 high, at the panel's top.
-#[allow(dead_code)] // BW2c: the drawing uses it.
 const HEADER_HEIGHT: f64 = 36.0;
 /// The header buttons: 28 square, their tops at y 43, the last one's left at x 412, 32 further left than the next.
 const BUTTON: f64 = 28.0;
@@ -59,9 +59,7 @@ const ICON_SLOT: f64 = 40.0;
 const ICON_SLOTS_X: f64 = 100.0;
 const ICON_SLOTS_TOP: f64 = 123.0;
 /// The big picture's icons: one, or two to four in these places in the order of their index.
-#[allow(dead_code)] // BW2c: the drawing uses it.
 const ONE_BIG_ICON: [f64; 4] = [44.0, 128.0, 32.0, 32.0];
-#[allow(dead_code)] // BW2c: the drawing uses it.
 const BIG_ICONS: [[f64; 4]; 4] =
     [[28.0, 112.0, 32.0, 32.0], [60.0, 112.0, 32.0, 32.0], [28.0, 144.0, 32.0, 32.0], [60.0, 144.0, 32.0, 32.0]];
 /// The description's field.
@@ -88,7 +86,6 @@ const CLOSE_BOX: [f64; 4] = [WIDTH - 36.0, 8.0, 24.0, 24.0];
 /// The confirmation: a window of 310 by 132 in the middle of the screen.
 const CONFIRM_WIDTH: f64 = 310.0;
 const CONFIRM_HEIGHT: f64 = 132.0;
-#[allow(dead_code)] // BW2c: the drawing uses it.
 const CONFIRM_PANEL: [f64; 4] = [12.0, 39.0, 286.0, 37.0];
 const CONFIRM_BACK: [f64; 4] = [12.0, 88.0, 112.0, 32.0];
 const CONFIRM_DISCARD: [f64; 4] = [140.0, 88.0, 158.0, 32.0];
@@ -351,7 +348,6 @@ impl Open {
 
     /// The number of the component `k` that is left: what it counts without what is taken out. A module counts only
     /// while its entity is in the blueprint.
-    #[allow(dead_code)] // BW2c: the drawing uses it.
     pub fn count(&self, k: usize) -> u32 {
         let Some(c) = self.components.get(k) else { return 0 };
         self.pieces
@@ -429,7 +425,6 @@ impl Open {
     }
 
     /// The big picture's icons with their places (interface pixels): one icon at its place, two to four in order.
-    #[allow(dead_code)] // BW2c: the drawing uses it.
     pub fn big_icons(&self) -> Vec<([f64; 4], &BlueprintIcon)> {
         match self.state.icons.as_slice() {
             [] => Vec::new(),
@@ -583,14 +578,12 @@ impl Open {
     }
 
     /// The two panels' places: the left one (with its header at its top) and the right one.
-    #[allow(dead_code)] // BW2c: the drawing uses it.
     pub fn panels(&self) -> ([f64; 4], [f64; 4]) {
         let height = PANEL_HEIGHT + extra(self.comp_rows(), self.kinds().len());
         ([LEFT_PANEL_X, PANEL_TOP, LEFT_PANEL_WIDTH, height], [RIGHT_PANEL_X, PANEL_TOP, RIGHT_PANEL_WIDTH, height])
     }
 
     /// The panel headers' places: the left one and the right one (36 high, at the panels' tops).
-    #[allow(dead_code)] // BW2c: the drawing uses it.
     pub fn headers(&self) -> ([f64; 4], [f64; 4]) {
         (
             [LEFT_PANEL_X, PANEL_TOP, LEFT_PANEL_WIDTH, HEADER_HEIGHT],
@@ -641,13 +634,11 @@ impl Open {
     }
 
     /// The description's field (interface pixels).
-    #[allow(dead_code)] // BW2c: the drawing uses it.
     pub fn description_rect(&self) -> [f64; 4] {
         DESCRIPTION
     }
 
     /// The close button's place (interface pixels).
-    #[allow(dead_code)] // BW2c: the drawing uses it.
     pub fn close_box(&self) -> [f64; 4] {
         CLOSE_BOX
     }
@@ -930,9 +921,544 @@ fn components_of(pieces: &[Piece], items: &[Recipe], qualities: &[QualityInfo]) 
     list
 }
 
+/// A window's place as `place` gives it: the origin and size of its rectangle in window pixels, and its scale.
+type Place = ([f64; 4], f64);
+
+/// A control's name in a hint is drawn in light blue, as the game draws its keys.
+const CONTROL_COLOUR: [f32; 4] = [0.5, 0.81, 0.94, 1.0];
+/// The ground of the preview's panel: plain, until the preview is drawn in it.
+const PREVIEW_GROUND: [f32; 4] = [0.12, 0.12, 0.12, 1.0];
+/// The item icon's box in the icon section (64 pixels), in interface pixels.
+const ITEM_ICON: [f64; 4] = [28.0, 112.0, 64.0, 64.0];
+/// The width of the components' section box.
+const SECTION_WIDTH: f64 = 400.0;
+/// The space the description's text and a green button's word keep from their boxes' sides.
+const TEXT_PADDING: f64 = 16.0;
+/// The space the green button's word takes beyond the word itself, in interface pixels.
+const BUTTON_PADDING: f64 = 36.0;
+/// The size of a header button's picture, in interface pixels.
+const PICTURE: f64 = 20.0;
+/// The distance between two lines of a hint, in interface pixels.
+const HINT_STEP: f64 = 14.0;
+/// The space between two lines of text, as a share of their size.
+const LINE_SHARE: f32 = 1.2;
+
+/// One run of a hint: its text, and whether it is a control's name (drawn in light blue).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub text: String,
+    pub control: bool,
+}
+
+/// The `[control-keys]` name of a control's placeholder (`CONTROL_LEFT_CLICK` and the like), if it has one.
+pub fn control_key(name: &str) -> Option<&'static str> {
+    match name {
+        "CONTROL_LEFT_CLICK" => Some("mouse-button-1"),
+        "CONTROL_RIGHT_CLICK" => Some("mouse-button-2"),
+        _ => None,
+    }
+}
+
+/// Splits a hint into runs. A `__NAME__` placeholder that `name` gives a text for becomes a control's run; any other
+/// text, including a placeholder `name` does not know, stays as plain text.
+pub fn hint_runs(text: &str, name: impl Fn(&str) -> Option<String>) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("__") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("__") else { break };
+        match name(&after[..end]) {
+            Some(known) => {
+                push_run(&mut runs, &rest[..start], false);
+                push_run(&mut runs, &known, true);
+            }
+            None => push_run(&mut runs, &rest[..start + 2 + end + 2], false),
+        }
+        rest = &after[end + 2..];
+    }
+    push_run(&mut runs, rest, false);
+    runs
+}
+
+/// Adds `text` to the runs, joining it to the last run when both are of the same kind.
+fn push_run(runs: &mut Vec<Run>, text: &str, control: bool) {
+    if text.is_empty() {
+        return;
+    }
+    match runs.last_mut() {
+        Some(last) if last.control == control => last.text.push_str(text),
+        _ => runs.push(Run { text: text.to_string(), control }),
+    }
+}
+
+/// A word of a hint on its line: its text, whether it is a control's name, and its left edge in interface pixels from
+/// the hint's left.
+#[derive(Debug, Clone, PartialEq)]
+struct Word {
+    text: String,
+    control: bool,
+    x: f64,
+}
+
+/// The hint's runs laid out in lines `width` wide, word by word (a word moves to the next line when it would pass the
+/// width, unless it starts the line).
+fn wrap_runs(ui: &mut Ui, font: &FontStyle, runs: &[Run], width: f64) -> Vec<Vec<Word>> {
+    let mut lines: Vec<Vec<Word>> = vec![Vec::new()];
+    let mut x = 0.0;
+    for run in runs {
+        for word in run.text.split_inclusive(' ') {
+            let w = f64::from(ui.text_width(font, font.size, word));
+            if x > 0.0 && x + w > width {
+                lines.push(Vec::new());
+                x = 0.0;
+            }
+            if let Some(line) = lines.last_mut() {
+                line.push(Word { text: word.to_string(), control: run.control, x });
+            }
+            x += w;
+        }
+    }
+    lines
+}
+
+/// The lines of a description that fit: the text wrapped by `wrap`, with a cursor after its last character while it is
+/// typed, and at most `max` lines.
+pub fn description_lines(text: &str, typing: bool, max: usize, wrap: impl FnOnce(&str) -> Vec<String>) -> Vec<String> {
+    let mut shown = text.to_string();
+    if typing {
+        shown.push('|');
+    }
+    let mut lines = wrap(&shown);
+    lines.truncate(max);
+    lines
+}
+
+/// The header button's style and picture (the game's own names) for `button`.
+fn header_look(button: Button) -> (&'static str, &'static str) {
+    match button {
+        Button::NewContents => ("tool_button_blue", "reassign"),
+        Button::Copy => ("tool_button", "copy"),
+        Button::Upgrade => ("tool_button_green", "upgrade_blueprint"),
+        Button::Parametrise => ("tool_button_green", "parametrise"),
+        Button::Export => ("tool_button", "export"),
+        Button::Delete => ("tool_button_red", "trash"),
+    }
+}
+
+/// The locale key of a header button's tooltip, in the `[gui]` section.
+fn header_tip(button: Button) -> &'static str {
+    match button {
+        Button::NewContents => "reassign-blueprint",
+        Button::Copy => "copy-this",
+        Button::Upgrade => "upgrade-blueprint-tooltip",
+        Button::Parametrise => "parametrise-blueprint-tooltip",
+        Button::Export => "export-to-string",
+        Button::Delete => "destroy-blueprint",
+    }
+}
+
+/// The locale key of a filter's label, in the `[gui]` section.
+fn kind_key(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Modules => "blueprint-include-modules",
+        Kind::Entities => "blueprint-include-entities",
+        Kind::Tiles => "blueprint-include-tiles",
+    }
+}
+
+/// Whether a header button does nothing yet, so its picture is drawn in the disabled look.
+fn header_idle(button: Button) -> bool {
+    matches!(button, Button::Upgrade | Button::Parametrise | Button::Export)
+}
+
+/// The name's font and its size in interface pixels: `heading-2`, or else the dialogs' title font at 15.
+fn name_font(gui: &GuiDb) -> Option<(&FontStyle, f32)> {
+    if let Some(font) = gui.fonts.get("heading-2") {
+        return Some((font, font.size));
+    }
+    gui.fonts.get("heading-1").map(|font| (font, 15.0))
+}
+
+/// Draws `text` in `font` of `size` interface pixels, at `at` (interface pixels), its middle on `at`'s height and
+/// aligned by `align` on its x.
+#[allow(clippy::too_many_arguments)]
+fn text_in(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    out: &mut Vec<UiQuad>,
+    font: &FontStyle,
+    size: f32,
+    place: Place,
+    at: [f64; 2],
+    align: Align,
+    colour: [f32; 4],
+    text: &str,
+) {
+    let p = to_screen(place, [at[0], at[1], 0.0, 0.0]);
+    let em = size * place.1 as f32;
+    ui.text(renderer, out, font, em, text, TextAt { x: p[0], y: p[1], align, middle: true }, colour, 0.0);
+}
+
+/// A section's label: the bold font in the title colour, at `at` (interface pixels).
+fn section_label(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    out: &mut Vec<UiQuad>,
+    place: Place,
+    at: [f64; 2],
+    text: &str,
+) {
+    if let Some(font) = gui.fonts.get("default-bold") {
+        text_in(ui, renderer, out, font, font.size, place, at, Align::Left, TITLE_COLOUR, text);
+    }
+}
+
+/// The look of a rectangle (interface pixels) in a style's look, at the window's place.
+fn look_at(ui: &mut Ui, out: &mut Vec<UiQuad>, look: &Look, place: Place, rect: [f64; 4]) {
+    ui.look(out, look, to_screen(place, rect), place.1);
+}
+
+impl Open {
+    /// The name as it is drawn: the name, or `<Unnamed blueprint>` (the game's words) when it is empty.
+    fn name_text(&self, words: &Words) -> String {
+        if self.name.text.is_empty() {
+            format!("<{}>", words.ui("gui-blueprint", "unnamed-blueprint"))
+        } else {
+            self.name.text.clone()
+        }
+    }
+
+    /// Measures the name's text and the green button's word, into `name_w` and `button_w` (interface pixels). The
+    /// window calls this when it opens and before each drawing, so that a click before the first drawn frame counts.
+    pub fn measure(&mut self, ui: &mut Ui, gui: &GuiDb, words: &Words) {
+        let name = self.name_text(words);
+        self.name_w = name_font(gui).map_or(0.0, |(font, size)| f64::from(ui.text_width(font, size, &name)));
+        let key = if self.is_new() { "create-blueprint" } else { "commit-blueprint" };
+        let word = words.ui("gui-blueprint", key).to_string();
+        let text = gui
+            .buttons
+            .get("confirm_button")
+            .and_then(|style| gui.fonts.get(&style.font))
+            .map_or(0.0, |font| f64::from(ui.text_width(font, font.size, &word)));
+        self.button_w = text + BUTTON_PADDING;
+    }
+
+    /// The place (interface pixels) of a hit's part, for a tooltip's anchor: a header button or a component.
+    pub fn hit_rect(&self, hit: Hit) -> Option<[f64; 4]> {
+        match hit {
+            Hit::Header(button) => self.header_rects().into_iter().find(|(b, _)| *b == button).map(|(_, r)| r),
+            Hit::Component(i) => (i < self.components.len()).then(|| component_slot(i)),
+            _ => None,
+        }
+    }
+
+    /// What a hit's tooltip shows: a header button's text, or a component's item.
+    pub fn tip_subject(&self, hit: Hit, words: &Words) -> Option<Subject> {
+        match hit {
+            Hit::Header(button) => Some(Subject::Text(words.ui("gui", header_tip(button)).to_string())),
+            Hit::Component(i) => {
+                self.components.get(i).map(|c| Subject::Item(ItemId::new(c.item.as_str(), c.quality.as_str())))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Draws the blueprint window, and its confirmation when it asks, into `out`. `place` and `confirm` are the windows'
+/// places (see `place` and `confirm_place`), and `hit` is what the mouse is over.
+#[allow(clippy::too_many_arguments)]
+pub fn draw(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    words: &Words,
+    open: &Open,
+    place: Place,
+    confirm: Place,
+    hit: Option<Hit>,
+    out: &mut Vec<UiQuad>,
+) {
+    let s = place.1;
+    let screen = |rect: [f64; 4]| to_screen(place, rect);
+    let window = screen([0.0, 0.0, WIDTH, HEIGHT]);
+    let (left, right) = open.panels();
+    inventory::frame(ui, out, gui, window, &[screen(left), screen(right)], s);
+    let title_key = if open.is_new() { "new-blueprint" } else { "existing-blueprint" };
+    let title = words.ui("gui-blueprint", title_key).to_string();
+    if let Some(font) = gui.fonts.get("heading-1") {
+        let at = [window[0] + 12.0 * s, window[1] + inventory::TITLE_MIDDLE * s];
+        inventory::label(ui, renderer, out, font, at, &title, TITLE_COLOUR, s);
+    }
+    let mut glow = None;
+    inventory::close_button(ui, out, gui, &mut glow, screen(open.close_box()), hit == Some(Hit::Close), s);
+
+    // The left header: the name (or its field while it is typed in), its pencil, and the header buttons.
+    let (name_box, pencil_box) = open.name_areas();
+    if open.focus == Some(Field::Name) {
+        if let Some(style) = gui.fields.get("search_popup_textfield") {
+            look_at(ui, out, &style.active, place, name_box);
+            if let Some(font) = gui.fonts.get(&style.font) {
+                inventory::field_text(ui, renderer, font, out, screen(name_box), &open.name.text, true, s);
+            }
+        }
+    } else if let Some((font, size)) = name_font(gui) {
+        let at = [name_box[0], name_box[1] + name_box[3] / 2.0];
+        text_in(ui, renderer, out, font, size, place, at, Align::Left, TITLE_COLOUR, &open.name_text(words));
+    }
+    if let Some(picture) = gui.sprites.get("rename_icon") {
+        inventory::centred(ui, out, &inventory::fit(picture, PENCIL), screen(pencil_box), s, 1.0);
+    }
+    for (button, rect) in open.header_rects() {
+        let (style_name, picture) = header_look(button);
+        let Some(style) = gui.buttons.get(style_name) else { continue };
+        let look = if header_idle(button) {
+            &style.disabled
+        } else if hit == Some(Hit::Header(button)) {
+            &style.hovered
+        } else {
+            &style.normal
+        };
+        look_at(ui, out, look, place, rect);
+        if let Some(layer) = gui.sprites.get(picture) {
+            inventory::centred(ui, out, &inventory::fit(layer, PICTURE), screen(rect), s, 1.0);
+        }
+    }
+
+    // The preview: its header, the hint under it (its control names in light blue), and the plain ground below.
+    if let Some((font, size)) = name_font(gui) {
+        let (_, header) = open.headers();
+        let at = [header[0] + 12.0, header[1] + header[3] / 2.0];
+        let text = words.ui("gui", "blueprint-preview").to_string();
+        text_in(ui, renderer, out, font, size, place, at, Align::Left, TITLE_COLOUR, &text);
+    }
+    let hint_top = PANEL_TOP + HEADER_HEIGHT + 12.0;
+    let mut hint_lines = 0;
+    if let Some(font) = gui.fonts.get("default") {
+        let hint = words.ui("gui", "blueprint-preview-hint-generic").to_string();
+        let runs = hint_runs(&hint, |key| control_key(key).map(|k| words.ui("control-keys", k).to_string()));
+        let lines = wrap_runs(ui, font, &runs, RIGHT_PANEL_WIDTH - 24.0);
+        hint_lines = lines.len();
+        for (i, line) in lines.iter().enumerate() {
+            let y = hint_top + HINT_STEP * i as f64 + HINT_STEP / 2.0;
+            for word in line {
+                let colour = if word.control { CONTROL_COLOUR } else { WHITE };
+                let at = [RIGHT_PANEL_X + 12.0 + word.x, y];
+                text_in(ui, renderer, out, font, font.size, place, at, Align::Left, colour, &word.text);
+            }
+        }
+    }
+    let ground_top = hint_top + HINT_STEP * hint_lines as f64 + 12.0;
+    let ground_bottom = right[1] + right[3] - 8.0;
+    if let Some(white) = ui.white(renderer) {
+        Ui::fill(
+            out,
+            screen([RIGHT_PANEL_X + 8.0, ground_top, RIGHT_PANEL_WIDTH - 16.0, ground_bottom - ground_top]),
+            white,
+            PREVIEW_GROUND,
+        );
+    }
+
+    // The icon: the item's own icon at 64, the blueprint's icons over it, and the four slots with their icons.
+    let icon_title = words.ui("gui-blueprint", "icon").to_string();
+    section_label(ui, renderer, gui, out, place, [28.0, 104.0], &icon_title);
+    if let Some(layer) = gui.icons.get("blueprint").and_then(|l| l.first()) {
+        inventory::centred(ui, out, &inventory::fit(layer, ITEM_ICON[2]), screen(ITEM_ICON), s, 1.0);
+    }
+    for (rect, icon) in open.big_icons() {
+        if let Some(layers) = gui.signal_icons.get(&signal_key(&icon.kind, &icon.name)) {
+            ui.icon(out, layers, [screen(rect)[0], screen(rect)[1]], s, 1.0);
+        }
+    }
+    for n in 1..=ICONS {
+        let slot = icon_slot(n);
+        if let Some(style) = gui.buttons.get("inventory_slot") {
+            let look = if hit == Some(Hit::Icon(n)) { &style.hovered } else { &style.normal };
+            look_at(ui, out, look, place, slot);
+        }
+        let icon = open.state.icons.get(n as usize - 1);
+        if let Some(layers) = icon.and_then(|i| gui.signal_icons.get(&signal_key(&i.kind, &i.name))) {
+            ui.icon_in_slot(out, layers, screen(slot), s);
+        }
+    }
+
+    // The description: the text field's look, the text wrapped in it, and the cursor while it is typed in.
+    let description_title = words.ui("gui-blueprint", "description").to_string();
+    section_label(ui, renderer, gui, out, place, [28.0, DESCRIPTION[1] - 16.0], &description_title);
+    if let Some(style) = gui.fields.get("search_popup_textfield") {
+        let focused = open.focus == Some(Field::Text);
+        look_at(ui, out, if focused { &style.active } else { &style.default }, place, open.description_rect());
+        if let Some(font) = gui.fonts.get(&style.font) {
+            let width = (DESCRIPTION[2] - TEXT_PADDING) as f32;
+            let step = f64::from(font.size * LINE_SHARE);
+            let max = ((DESCRIPTION[3] - 8.0) / step).floor().max(0.0) as usize;
+            let lines = description_lines(&open.text.text, focused, max, |t| ui.wrap(font, font.size, t, width));
+            for (i, line) in lines.iter().enumerate() {
+                let at = [DESCRIPTION[0] + 8.0, DESCRIPTION[1] + 8.0 + step * i as f64];
+                text_in(ui, renderer, out, font, font.size, place, at, Align::Left, WHITE, line);
+            }
+        }
+    }
+
+    // The components: the rows of ten slots, empty ones too. A component of count 0 has the red look and shows "0".
+    let rows = open.comp_rows().max(1);
+    let height = COMPONENTS_HEIGHT + ROW_GROWTH * (rows - 1) as f64;
+    if let Some(frame) = gui.frames.get("deep_frame_in_shallow_frame") {
+        look_at(ui, out, &frame.look, place, [16.0, COMPONENTS_TOP, SECTION_WIDTH, height]);
+    }
+    let components_title = words.ui("gui-blueprint", "components").to_string();
+    section_label(ui, renderer, gui, out, place, [28.0, COMPONENTS_TOP + 8.0], &components_title);
+    for i in 0..rows * SLOTS_PER_ROW {
+        let slot = component_slot(i);
+        let component = open.components.get(i);
+        // What is left of the component after the removals (see `count`), not what the blueprint first had.
+        let left = open.count(i);
+        let empty = component.is_some() && left == 0;
+        let look_name = if empty { "red_slot_button" } else { "inventory_slot" };
+        if let Some(style) = gui.buttons.get(look_name) {
+            let look = if hit == Some(Hit::Component(i)) { &style.hovered } else { &style.normal };
+            look_at(ui, out, look, place, slot);
+        }
+        if let Some(c) = component {
+            let layers = gui.icons.get(&c.item).map_or(&[][..], Vec::as_slice);
+            ui.item_in_slot(renderer, out, gui, &c.item, layers, screen(slot), s, left, Some(c.quality.as_str()));
+            if empty {
+                let p = screen(slot);
+                count_text(ui, renderer, gui, out, [p[0] + SLOT_INSET * s, p[1] + SLOT_INSET * s], s, "0");
+            }
+        }
+    }
+
+    // The filters: a tick box and a label for each kind.
+    let filters = filters_top(rows);
+    let filters_title = words.ui("gui-blueprint", "filters").to_string();
+    section_label(ui, renderer, gui, out, place, [28.0, filters + 8.0], &filters_title);
+    for (kind, rect) in open.kind_boxes() {
+        checkbox(ui, out, gui, screen(rect), open.kind_on(kind), hit == Some(Hit::Kind(kind)), s);
+        if let Some(font) = gui.fonts.get("default") {
+            let label = words.ui("gui", kind_key(kind)).to_string();
+            let at = [rect[0] + rect[2] + 6.0, rect[1] + rect[3] / 2.0];
+            text_in(ui, renderer, out, font, font.size, place, at, Align::Left, WHITE, &label);
+        }
+    }
+    // "Snap to grid" is only its label until the grid is drawn.
+    let snap_title = words.ui("gui-blueprint", "snap-to-grid").to_string();
+    section_label(ui, renderer, gui, out, place, [28.0, DESCRIPTION[1] + DESCRIPTION[3] + 8.0], &snap_title);
+
+    // The green button: the create or the save, in the disabled look while a save is on its way.
+    if let Some(style) = gui.buttons.get("confirm_button") {
+        let look = if open.waiting {
+            &style.disabled
+        } else if hit == Some(Hit::Confirm) {
+            &style.hovered
+        } else {
+            &style.normal
+        };
+        let r = open.confirm_button();
+        look_at(ui, out, look, place, r);
+        if let Some(font) = gui.fonts.get(&style.font) {
+            let key = if open.is_new() { "create-blueprint" } else { "commit-blueprint" };
+            let word = words.ui("gui-blueprint", key).to_string();
+            let at = [r[0] + r[2] / 2.0, r[1] + r[3] / 2.0];
+            text_in(ui, renderer, out, font, font.size, place, at, Align::Centre, WHITE, &word);
+        }
+    }
+
+    if open.asking {
+        draw_confirmation(ui, renderer, gui, words, confirm, hit, out);
+    }
+}
+
+/// The confirmation: its frame, its question, and its two buttons (back to the window, or discard the changes).
+fn draw_confirmation(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &GuiDb,
+    words: &Words,
+    confirm: Place,
+    hit: Option<Hit>,
+    out: &mut Vec<UiQuad>,
+) {
+    let s = confirm.1;
+    let window = to_screen(confirm, [0.0, 0.0, CONFIRM_WIDTH, CONFIRM_HEIGHT]);
+    inventory::frame(ui, out, gui, window, &[to_screen(confirm, CONFIRM_PANEL)], s);
+    let title = words.ui("gui", "confirmation").to_string();
+    if let Some(font) = gui.fonts.get("heading-1") {
+        let at = [window[0] + 12.0 * s, window[1] + inventory::TITLE_MIDDLE * s];
+        inventory::label(ui, renderer, out, font, at, &title, TITLE_COLOUR, s);
+    }
+    if let Some(font) = gui.fonts.get("default") {
+        let question = words.ui("", "generic-unconfirmed-changes").to_string();
+        let at = [CONFIRM_PANEL[0] + 8.0, CONFIRM_PANEL[1] + CONFIRM_PANEL[3] / 2.0];
+        text_in(ui, renderer, out, font, font.size, confirm, at, Align::Left, WHITE, &question);
+    }
+    let buttons = [
+        ("back_button", CONFIRM_BACK, Hit::Back, words.ui("gui", "cancel").to_string()),
+        ("red_confirm_button", CONFIRM_DISCARD, Hit::Discard, words.ui("", "discard-changes").to_string()),
+    ];
+    for (style_name, rect, button, word) in buttons {
+        let Some(style) = gui.buttons.get(style_name) else { continue };
+        let look = if hit == Some(button) { &style.hovered } else { &style.normal };
+        look_at(ui, out, look, confirm, rect);
+        if let Some(font) = gui.fonts.get(&style.font) {
+            let at = [rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0];
+            text_in(ui, renderer, out, font, font.size, confirm, at, Align::Centre, WHITE, &word);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stub for the control names: the two mouse buttons, as the game's `[control-keys]` gives them.
+    fn names(key: &str) -> Option<String> {
+        control_key(key).map(|k| format!("[{k}]"))
+    }
+
+    fn run(text: &str, control: bool) -> Run {
+        Run { text: text.to_string(), control }
+    }
+
+    #[test]
+    fn a_hint_with_both_placeholders_splits_into_plain_and_control_runs() {
+        let hint = "__CONTROL_RIGHT_CLICK__ to remove, __CONTROL_LEFT_CLICK__ to restore.";
+        assert_eq!(
+            hint_runs(hint, names),
+            vec![
+                run("[mouse-button-2]", true),
+                run(" to remove, ", false),
+                run("[mouse-button-1]", true),
+                run(" to restore.", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hint_with_no_placeholder_is_one_plain_run() {
+        assert_eq!(hint_runs("Nothing to press.", names), vec![run("Nothing to press.", false)]);
+        assert_eq!(hint_runs("", names), Vec::<Run>::new());
+    }
+
+    #[test]
+    fn an_unknown_placeholder_stays_as_it_is() {
+        assert_eq!(
+            hint_runs("Press __CONTROL_MIDDLE_CLICK__ or __CONTROL_LEFT_CLICK__.", names),
+            vec![run("Press __CONTROL_MIDDLE_CLICK__ or ", false), run("[mouse-button-1]", true), run(".", false),]
+        );
+    }
+
+    #[test]
+    fn a_description_is_cut_to_the_lines_that_fit_with_a_cursor_while_typed() {
+        // A stub wrap: four characters to a line.
+        let wrap = |t: &str| -> Vec<String> {
+            t.chars().collect::<Vec<char>>().chunks(4).map(|c| c.iter().collect()).collect()
+        };
+        assert_eq!(description_lines("abcdefghij", false, 2, wrap), vec!["abcd", "efgh"]);
+        assert_eq!(description_lines("abcdefghij", false, 5, wrap), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(description_lines("abcdefghij", true, 5, wrap), vec!["abcd", "efgh", "ij|"]);
+        assert_eq!(description_lines("", false, 3, wrap), Vec::<String>::new());
+    }
     use unleashed_protocol::{BlueprintGrid, ClipEntity, ClipTile};
 
     /// The screen the window is tested on: the game's 1856 by 1016 at scale 1.
