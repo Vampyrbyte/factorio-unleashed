@@ -46,6 +46,12 @@ In the game without mods, hidden, at zoom 2.
 
 Tests: `bp_look` on a blueprint, on an empty one, on a slot with plates, and on a blueprint of more than one part (every part has `i`); `copy` with `new` leaves the clipboard alone; `keep` then `bp_put` gives a slot with a set-up blueprint; no `keep` then `bp_put` leaves the inventory as it was; a second `copy` with `new` after a kept one keeps both; full inventory; a record put into the library stack after a kept one was moved is not moved by `bp_put`; `upgrade` with `i: 0` plain, `cancel` and `down`, and `down` over an area with only ghosts.
 
+### BP0, second commit: after its review
+
+1. **A downgrade must never upgrade:** `down` over an area with nothing to downgrade leaves the made planner empty, and an empty one upgrades. In the `down` branch `upgrade_area` runs only when `has_complete_mapping(spec.item)`; the scratch stack is cleared either way. Test: `down` over plain belts only marks nothing, with `i: 0` and with a slot planner without a whole mapping.
+2. **A kept blueprint isn't overwritten:** `import_into` with `i == -1` and `lib_keep` set does `put_away(c)` first and refuses the import when that fails ("Inventory full"). Test with a full inventory.
+3. `bp_del` with `i: -1` sets `lib_keep` to nil.
+
 ## BP1: data, wire and rules in the client
 
 `client/crates/assets/src/building.rs`, `client/crates/assets/src/cursor.rs`, `client/crates/protocol/src/{lib,messages}.rs`, `client/crates/app/src/{area,keybinds}.rs`, and the least that keeps `game.rs` and `main.rs` compiling (point 6). Two commits: BP1a points 1 to 4, BP1b points 5 and 6.
@@ -95,6 +101,10 @@ Left as it is: a drag, Alt+B again and another drag, all within one round trip, 
 6. **Picture:** `Held::Blueprint` is drawn by the held copy's code from `held_clip()` (game.rs, where `self.area.clip` is read now, and main.rs's `copying`, which matches both). The border colours by tool and `DragKind`. The tool's item hangs by the cursor (`area::item_name`), and for a planner item from a slot the hand's item itself, over the world too, but not for a `Held::Blueprint`.
 7. **The upgrade tool's boxes** (`BoxKind::NotAllowed`): a new `fn upgrade_shapes(world, building, rect, view, kind) -> Vec<[f64; 4]>` in game.rs, walking the chunks as `drag_things` does: `player_made` entities by the name of `e.ghost.unwrap_or(e.proto)`. Plain: the name is a key of `building.upgrades`. Reverse: it is a value of it. Shift: the entity has its upgrade mark. At most `MAX_BOXES`, no floors.
 8. **A planner from a slot** (upgrade or deconstruction) may have its own filters or mappings, which the client doesn't know yet: `drag_boxes` gives no boxes for `slot > 0` with those two tools, rather than guess. The border is drawn.
+
+### BP2, fix to go with its review
+
+A new surface keeps what the hand holds, as the game does: only the drag and a held paste end there, as before BP2 (no `put_away`). A new session still starts with an empty hand.
 
 ## BP3: cases (the planner)
 
