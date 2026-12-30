@@ -241,14 +241,15 @@ fn copy_whole(from: &Path, path: &Path) -> Result<()> {
 }
 
 /// Whether a cached words file can be used: it parses and has the `entity` kind, which a file made before the
-/// entities were dumped lacks (it is then made again).
+/// entities were dumped lacks, and the others (see [`words_have_entities`]). Such a file is made again.
 fn cached_words_readable(path: &Path) -> bool {
     path.is_file() && load_dump(path).is_ok_and(|words| words_have_entities(&words))
 }
 
-/// Whether a joined words value has the `entity`, `technology` and `quality` kinds (see [`cached_words_readable`]).
+/// Whether a joined words value has the `entity`, `technology`, `quality` and `virtual-signal` kinds (see
+/// [`cached_words_readable`]).
 fn words_have_entities(words: &serde_json::Value) -> bool {
-    words.get("entity").is_some() && words.get("technology").is_some() && words.get("quality").is_some()
+    ["entity", "technology", "quality", "virtual-signal"].iter().all(|kind| words.get(kind).is_some())
 }
 
 /// The data dump for this install and mod set: from the cache, or made now. `mods` is the
@@ -288,7 +289,7 @@ pub fn ensure_words(install: &Install, mods: &BTreeMap<String, String>, language
     }
     log::info!("prototype words: running factorio --dump-prototype-locale in {language}");
     let started = std::time::Instant::now();
-    let kinds = ["item", "recipe", "fluid", "item-group", "entity", "technology", "quality"];
+    let kinds = ["item", "recipe", "fluid", "item-group", "entity", "technology", "quality", "virtual-signal"];
     let files: Vec<String> = kinds.iter().map(|kind| format!("{kind}-locale.json")).collect();
     let joined = run_dump(install, "--dump-prototype-locale", Some(language), &files, |written| {
         let mut joined = serde_json::Map::new();
@@ -321,8 +322,15 @@ mod tests {
         assert!(!words_have_entities(&no_tech), "a cache from before the technologies is made again");
         let no_quality = serde_json::json!({"item": {}, "entity": {}, "technology": {}});
         assert!(!words_have_entities(&no_quality), "a cache from before the qualities is made again");
-        let new =
-            serde_json::json!({"item": {}, "entity": {"names": {"pipe": "Pipe"}}, "technology": {}, "quality": {}});
+        let no_signals = serde_json::json!({"item": {}, "entity": {}, "technology": {}, "quality": {}});
+        assert!(!words_have_entities(&no_signals), "a cache from before the virtual signals is made again");
+        let new = serde_json::json!({
+            "item": {},
+            "entity": {"names": {"pipe": "Pipe"}},
+            "technology": {},
+            "quality": {},
+            "virtual-signal": {}
+        });
         assert!(words_have_entities(&new));
         assert!(!cached_words_readable(Path::new("/nonexistent/words-en.json")));
     }
@@ -389,12 +397,16 @@ mod tests {
         let good = dir.join("good.json");
         let bad = dir.join("bad.json");
         let old = dir.join("old.json");
-        write_whole(&good, br#"{"item": {}, "entity": {}, "technology": {}, "quality": {}}"#).unwrap();
+        write_whole(&good, br#"{"item": {}, "entity": {}, "technology": {}, "quality": {}, "virtual-signal": {}}"#)
+            .unwrap();
         write_whole(&bad, b"{\"item\": ").unwrap();
         write_whole(&old, br#"{"item": {}}"#).unwrap();
         assert!(cached_words_readable(&good));
         assert!(!cached_words_readable(&bad), "a file that doesn't parse is made again");
         assert!(!cached_words_readable(&old), "a file without entities is made again");
+        let no_signals = dir.join("no-signals.json");
+        write_whole(&no_signals, br#"{"item": {}, "entity": {}, "technology": {}, "quality": {}}"#).unwrap();
+        assert!(!cached_words_readable(&no_signals), "a file without virtual signals is made again");
         assert!(!cached_words_readable(&dir.join("missing.json")));
         std::fs::remove_dir_all(&dir).unwrap();
     }

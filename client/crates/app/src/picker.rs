@@ -22,32 +22,36 @@ use crate::ui::Ui;
 /// The fluid picker shows at least this many rows, so that a short list still has room.
 const FLUID_ROWS: usize = 5;
 
-/// What the picker lists: the items (an inserter's or a splitter's filters), a turret's targets, or the fluids (a
-/// pump's filter). A source has its own lists, pictures and places.
+/// What the picker lists: the items (an inserter's or a splitter's filters), a turret's targets, the fluids (a
+/// pump's filter), or the signals (a blueprint window's icons). A source has its own lists, pictures and places.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Items,
     Targets,
     Fluids,
+    Signals,
 }
 
 impl Source {
-    /// The position of the source's lists among the three (see `App`).
+    /// The position of the source's lists among the four (see `App`).
     pub fn index(self) -> usize {
         match self {
             Source::Items => 0,
             Source::Targets => 1,
             Source::Fluids => 2,
+            Source::Signals => 3,
         }
     }
 }
 
-/// The source's pictures by name: its items' icons, the targets' entity icons, or the fluids' icons.
+/// The source's pictures by name: its items' icons, the targets' entity icons, the fluids' icons, or the signals'
+/// icons (by their keys, see `GuiDb::signal_icons`).
 pub fn icons(source: Source, gui: &GuiDb) -> &HashMap<String, Vec<Layer>> {
     match source {
         Source::Items => &gui.icons,
         Source::Targets => &gui.target_icons,
         Source::Fluids => &gui.fluid_icons,
+        Source::Signals => &gui.signal_icons,
     }
 }
 
@@ -57,7 +61,7 @@ pub fn shape(source: Source, pages: &[Page]) -> Shape {
     let rows = pages.iter().map(|page| page.rows.len()).max().unwrap_or(0).min(VISIBLE_ROWS);
     match source {
         Source::Fluids => Shape { tab_rows: 0, rows: rows.max(FLUID_ROWS) },
-        Source::Items | Source::Targets => Shape { tab_rows: crafting::tab_rows(pages.len()), rows },
+        Source::Items | Source::Targets | Source::Signals => Shape { tab_rows: crafting::tab_rows(pages.len()), rows },
     }
 }
 
@@ -79,6 +83,7 @@ impl Items {
                 Source::Items => &gui.items,
                 Source::Targets => &gui.targets,
                 Source::Fluids => &gui.fluids,
+                Source::Signals => &gui.signals,
             },
             None => &[],
         };
@@ -491,6 +496,25 @@ mod tests {
         let mut fluids = Items::default();
         fluids.update(Source::Fluids, Some(&gui));
         assert_eq!(fluids.list().iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["water", "steam"]);
+    }
+
+    #[test]
+    fn the_signals_are_a_source_of_their_own_named_by_their_keys() {
+        let gui = GuiDb {
+            signals: vec![place("item/iron-plate", "g", "s", "a"), place("virtual/signal-A", "signals", "v", "a")],
+            signal_icons: HashMap::from([("virtual/signal-A".to_string(), Vec::new())]),
+            ..Default::default()
+        };
+        let mut signals = Items::default();
+        signals.update(Source::Signals, Some(&gui));
+        let mut names: Vec<&str> = signals.list().iter().map(|r| r.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["item/iron-plate", "virtual/signal-A"]);
+        assert!(icons(Source::Signals, &gui).contains_key("virtual/signal-A"), "its pictures are the signals'");
+        assert_eq!(Source::Signals.index(), 3, "after the other three");
+        let mut items = Items::default();
+        items.update(Source::Items, Some(&gui));
+        assert!(items.list().is_empty(), "the signals are not the items");
     }
 
     #[test]

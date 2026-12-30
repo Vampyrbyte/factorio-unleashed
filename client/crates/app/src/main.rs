@@ -436,7 +436,7 @@ struct App {
     sliding: Option<u32>,
     /// The item picker's lists (one for each source, see `picker::Source::index`) and drawing, and the picker open now
     /// (over a filter or target slot, see `picker`).
-    picker_items: [picker::Items; 3],
+    picker_items: [picker::Items; 4],
     picker_window: picker::Window,
     picker: Option<picker::Open>,
     /// The turret's target slot a left press is on, with the turret's unit, until the button is let go.
@@ -1239,7 +1239,9 @@ impl App {
     /// before the frame is drawn.
     fn picker_frame(&mut self) {
         if let Some(game) = self.game.as_ref() {
-            for source in [picker::Source::Items, picker::Source::Targets, picker::Source::Fluids] {
+            for source in
+                [picker::Source::Items, picker::Source::Targets, picker::Source::Fluids, picker::Source::Signals]
+            {
                 self.picker_items[source.index()].update(source, game.gui_db());
             }
         }
@@ -1586,6 +1588,13 @@ impl App {
                     picker::Source::Items => tooltip::Subject::Item(ItemId::normal(name)),
                     picker::Source::Targets => tooltip::Subject::Title(words.entity(name).to_string()),
                     picker::Source::Fluids => tooltip::Subject::Title(words.fluid(name).to_string()),
+                    picker::Source::Signals => match unleashed_assets::gui::signal_parts(name) {
+                        Some(("item", item)) => tooltip::Subject::Item(ItemId::normal(item)),
+                        Some(("fluid", fluid)) => tooltip::Subject::Title(words.fluid(fluid).to_string()),
+                        // The words don't name virtual signals yet, so the signal's own name is shown.
+                        Some((_, signal)) => tooltip::Subject::Title(signal.to_string()),
+                        None => tooltip::Subject::Title(name.to_string()),
+                    },
                 };
                 Some(tooltip::Target { subject, anchor: grid.cell(row, col), shift: tooltip::SLOT_SHIFT * scale })
             }

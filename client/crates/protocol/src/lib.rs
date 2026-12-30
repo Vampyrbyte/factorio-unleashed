@@ -496,6 +496,80 @@ pub enum Command {
         cancel: bool,
         down: bool,
     },
+    /// Ask for the blueprint in `slot` (main slot, or -1 the library stack) and its window's contents (`bp_open`):
+    /// answered with `bpw` (see [`BlueprintInfo`](crate::BlueprintInfo)), then with its copy. `q` is the request's
+    /// number, echoed back.
+    BlueprintOpen {
+        q: u32,
+        slot: i32,
+    },
+    /// Write the blueprint window's state into the blueprint in `slot` (`bp_save`). `copy`: the copy button, which puts
+    /// the copy in the library stack and keeps the blueprint in `slot` (`to` -1). See [`BlueprintState`].
+    BlueprintSave {
+        q: u32,
+        slot: i32,
+        copy: bool,
+        state: BlueprintState,
+    },
+    /// Destroy the blueprint, book or planner in `slot` (`bp_del`), without asking.
+    BlueprintDelete {
+        slot: i32,
+    },
+    /// Copy `area` into the blueprint in main slot `slot`, which the window's "new contents" fills (`copy` with `bp`
+    /// and `to`). `area` as for `Copy`.
+    BlueprintInto {
+        slot: i32,
+        area: [f64; 4],
+    },
+}
+
+/// The blueprint window's state to write (`bp_save`): the name and description (empty when none), the icons, the grid
+/// settings (None: snap to grid is off), and the numbers of the entities and tiles to take out of the blueprint.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlueprintState {
+    pub name: String,
+    pub text: String,
+    pub icons: Vec<BlueprintIcon>,
+    pub grid: Option<BlueprintGrid>,
+    /// The entity numbers (as the window's preview names them) to take out, in any order.
+    pub removed: Vec<u32>,
+    /// The tile places (as the window's preview names them) to take out, in any order.
+    pub removed_tiles: Vec<u32>,
+}
+
+/// One of a blueprint's icons: its place (1 to 4), its signal's kind (`item`, `fluid` or `virtual`), its name and its
+/// quality ("normal" when it has none).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlueprintIcon {
+    pub index: u32,
+    pub kind: String,
+    pub name: String,
+    pub quality: String,
+}
+
+/// A blueprint's snap to grid: the grid's width and height in tiles, whether the position is absolute, and the
+/// grid position (`[x, y]`) when there is one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlueprintGrid {
+    pub size: [i32; 2],
+    pub absolute: bool,
+    pub position: Option<[i32; 2]>,
+}
+
+/// The sorted, duplicate-free numbers of `numbers` as ranges `[a, b, c, d, ...]` (both ends included, a single number
+/// as `[n, n]`), which is how the bridge reads the numbers to take out.
+pub fn ranges(numbers: &[u32]) -> Vec<u32> {
+    let mut sorted = numbers.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<[u32; 2]> = Vec::new();
+    for n in sorted {
+        match runs.last_mut() {
+            Some(run) if run[1] + 1 == n => run[1] = n,
+            _ => runs.push([n, n]),
+        }
+    }
+    runs.iter().flatten().copied().collect()
 }
 
 /// How much an equipment command moves. A put takes one piece, the slot's stack, half of it, all of its item in the
@@ -865,7 +939,11 @@ impl Session {
             | Command::BlueprintPut
             | Command::BlueprintNew { .. }
             | Command::BlueprintPlace { .. }
-            | Command::Upgrade { .. }) => command_json(&c),
+            | Command::Upgrade { .. }
+            | Command::BlueprintOpen { .. }
+            | Command::BlueprintSave { .. }
+            | Command::BlueprintDelete { .. }
+            | Command::BlueprintInto { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -1005,6 +1083,51 @@ fn fixed_area(area: [f64; 4]) -> [i64; 4] {
         r[3] = r[1] + 1;
     }
     r
+}
+
+/// The `bp_save` message for the window's `state`. The name and description are left out when empty, a normal icon's
+/// quality too, and the grid's `abs` and `pos` only when they are set. `copy` sends `to` -1 (the copy button).
+fn blueprint_save_json(q: u32, slot: i32, copy: bool, state: &BlueprintState) -> Value {
+    let mut m = json!({"t": "bp_save", "q": q, "i": slot});
+    if copy {
+        m["to"] = json!(-1);
+    }
+    if !state.name.is_empty() {
+        m["name"] = json!(state.name);
+    }
+    if !state.text.is_empty() {
+        m["text"] = json!(state.text);
+    }
+    let icons: Vec<Value> = state
+        .icons
+        .iter()
+        .map(|icon| {
+            let mut row = vec![json!(icon.index), json!(icon.kind), json!(icon.name)];
+            if !is_normal_quality(&icon.quality) {
+                row.push(json!(icon.quality));
+            }
+            json!(row)
+        })
+        .collect();
+    m["ic"] = json!(icons);
+    if let Some(grid) = &state.grid {
+        m["snap"] = json!(grid.size);
+        if grid.absolute {
+            m["abs"] = json!(1);
+        }
+        if let Some(pos) = grid.position {
+            m["pos"] = json!(pos);
+        }
+    }
+    let removed = ranges(&state.removed);
+    if !removed.is_empty() {
+        m["re"] = json!(removed);
+    }
+    let removed_tiles = ranges(&state.removed_tiles);
+    if !removed_tiles.is_empty() {
+        m["rt"] = json!(removed_tiles);
+    }
+    m
 }
 
 fn command_json(c: &Command) -> Vec<Value> {
@@ -1187,6 +1310,13 @@ fn command_json(c: &Command) -> Vec<Value> {
                 m["down"] = json!(1);
             }
             m
+        }
+        Command::BlueprintOpen { q, slot } => json!({"t": "bp_open", "q": q, "i": slot}),
+        Command::BlueprintSave { q, slot, copy, state } => blueprint_save_json(*q, *slot, *copy, state),
+        Command::BlueprintDelete { slot } => json!({"t": "bp_del", "i": slot}),
+        Command::BlueprintInto { slot, area } => {
+            let [x1, y1, x2, y2] = fixed_area(*area);
+            json!({"t": "copy", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "cut": 0, "bp": 1, "to": slot})
         }
         Command::Shoot { mode, x, y } => {
             let m = match mode {
@@ -1554,6 +1684,72 @@ mod tests {
         let down = Command::Upgrade { slot: 0, area: [0.0, 0.0, 1.0, 1.0], cancel: false, down: true };
         assert_eq!(command_json(&down)[0]["down"], 1);
         assert!(command_json(&plain)[0].get("down").is_none(), "down is sent only when set");
+    }
+
+    #[test]
+    fn ranges_join_the_sorted_numbers_into_ends() {
+        assert_eq!(ranges(&[]), Vec::<u32>::new());
+        assert_eq!(ranges(&[3]), [3, 3], "a single number is a range of its own");
+        assert_eq!(ranges(&[1, 2, 3, 7, 9, 10]), [1, 3, 7, 7, 9, 10]);
+        assert_eq!(ranges(&[2, 2, 1]), [1, 2], "sorted, and no duplicates");
+    }
+
+    #[test]
+    fn the_blueprint_window_says_its_slots_and_the_copy_into_a_slot() {
+        assert_eq!(command_json(&Command::BlueprintOpen { q: 4, slot: 2 }), [json!({"t": "bp_open", "q": 4, "i": 2})]);
+        assert_eq!(command_json(&Command::BlueprintDelete { slot: -1 }), [json!({"t": "bp_del", "i": -1})]);
+        let into = Command::BlueprintInto { slot: 5, area: [1.0, 2.0, 3.0, 4.0] };
+        assert_eq!(
+            command_json(&into),
+            [json!({"t": "copy", "x1": 256, "y1": 512, "x2": 768, "y2": 1024, "cut": 0, "bp": 1, "to": 5})]
+        );
+    }
+
+    #[test]
+    fn a_save_says_its_name_and_icons_and_leaves_out_what_is_empty() {
+        let icon = BlueprintIcon { index: 1, kind: "item".into(), name: "iron-plate".into(), quality: "normal".into() };
+        let state = BlueprintState { name: "Mine".into(), icons: vec![icon], ..BlueprintState::default() };
+        let save = Command::BlueprintSave { q: 7, slot: 3, copy: false, state };
+        assert_eq!(
+            command_json(&save),
+            [json!({"t": "bp_save", "q": 7, "i": 3, "name": "Mine", "ic": [[1, "item", "iron-plate"]]})],
+            "no to, no text, no snap, no ranges, and a normal quality is not sent"
+        );
+    }
+
+    #[test]
+    fn a_copy_save_says_the_grid_the_ranges_and_the_quality() {
+        let icon =
+            BlueprintIcon { index: 2, kind: "virtual".into(), name: "signal-A".into(), quality: "uncommon".into() };
+        let grid = BlueprintGrid { size: [3, 4], absolute: true, position: Some([1, -2]) };
+        let state = BlueprintState {
+            text: "Hi".into(),
+            icons: vec![icon],
+            grid: Some(grid),
+            removed: vec![5, 4, 3, 9],
+            removed_tiles: vec![7],
+            ..BlueprintState::default()
+        };
+        let save = Command::BlueprintSave { q: 8, slot: -1, copy: true, state };
+        assert_eq!(
+            command_json(&save),
+            [json!({
+                "t": "bp_save", "q": 8, "i": -1, "to": -1, "text": "Hi",
+                "ic": [[2, "virtual", "signal-A", "uncommon"]],
+                "snap": [3, 4], "abs": 1, "pos": [1, -2],
+                "re": [3, 5, 9, 9], "rt": [7, 7]
+            })]
+        );
+    }
+
+    #[test]
+    fn a_relative_grid_says_no_abs_and_no_pos() {
+        let grid = BlueprintGrid { size: [2, 2], absolute: false, position: None };
+        let state = BlueprintState { grid: Some(grid), ..BlueprintState::default() };
+        let value = &command_json(&Command::BlueprintSave { q: 1, slot: 0, copy: false, state })[0];
+        assert_eq!(value["snap"], json!([2, 2]));
+        assert!(value.get("abs").is_none() && value.get("pos").is_none());
+        assert!(value.get("re").is_none() && value.get("rt").is_none(), "no removals, no ranges");
     }
 
     #[test]

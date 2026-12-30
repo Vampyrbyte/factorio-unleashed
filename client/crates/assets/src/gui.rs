@@ -245,6 +245,12 @@ pub struct GuiDb {
     pub target_icons: HashMap<String, Vec<Layer>>,
     /// The fluids a pump's filter can take, in no set order: see [`fluid_place`].
     pub fluids: Vec<ItemPlace>,
+    /// The signals the blueprint window's picker lists, in no set order: every item of `items`, every fluid of
+    /// `fluids` and every virtual signal (see [`virtual_place`]), each named by its [`signal_key`].
+    pub signals: Vec<ItemPlace>,
+    /// Each signal's icon, by its [`signal_key`]: every item, fluid and virtual signal that has one, hidden ones too,
+    /// since a blueprint may already use one.
+    pub signal_icons: HashMap<String, Vec<Layer>>,
     /// The names of the module items (the prototypes of the `module` type): what a machine's module slot takes.
     pub modules: HashSet<String>,
     /// The names of the prototypes whose count is never shown in a slot or at the cursor (blueprints, books,
@@ -934,12 +940,35 @@ fn item_place(name: &str, proto: &Value, dump: &Value) -> Option<ItemPlace> {
 
 /// A fluid's place in the lists, or None when it is hidden or a parameter. A missing subgroup is `fluid`.
 fn fluid_place(name: &str, proto: &Value, dump: &Value) -> Option<ItemPlace> {
+    signal_place(name, proto, dump, "fluid")
+}
+
+/// A virtual signal's place in the signals, or None when it is hidden or a parameter (as for [`fluid_place`]). A
+/// missing subgroup is `virtual-signal`.
+fn virtual_place(name: &str, proto: &Value, dump: &Value) -> Option<ItemPlace> {
+    signal_place(name, proto, dump, "virtual-signal")
+}
+
+/// The place of a fluid or a virtual signal, or None when it is hidden or a parameter. Its subgroup is
+/// `default_subgroup` when it has none.
+fn signal_place(name: &str, proto: &Value, dump: &Value, default_subgroup: &str) -> Option<ItemPlace> {
     let flag = |key: &str| proto.get(key).and_then(Value::as_bool) == Some(true);
     if flag("hidden") || flag("parameter") {
         return None;
     }
-    let subgroup = proto.get("subgroup").and_then(Value::as_str).unwrap_or("fluid");
+    let subgroup = proto.get("subgroup").and_then(Value::as_str).unwrap_or(default_subgroup);
     place_in(name, subgroup, proto, dump)
+}
+
+/// The key of a signal in [`GuiDb::signals`] and [`GuiDb::signal_icons`]: its kind (`item`, `fluid` or `virtual`) and
+/// its name. The kind is in the key because an item and a fluid may share a name.
+pub fn signal_key(kind: &str, name: &str) -> String {
+    format!("{kind}/{name}")
+}
+
+/// Splits a signal's key (see [`signal_key`]) at its first `/`: its kind and its name. None when there is no `/`.
+pub fn signal_parts(key: &str) -> Option<(&str, &str)> {
+    key.split_once('/')
 }
 
 /// The place of `name` (its prototype `proto`) in `subgroup`, with the subgroup's and its group's orders. None when the
@@ -1124,6 +1153,7 @@ impl GuiDb {
                 }
                 match icon_layers(proto) {
                     Some(layers) => {
+                        db.signal_icons.insert(signal_key("item", name), layers.clone());
                         db.icons.insert(name.clone(), layers);
                     }
                     None => no_icon += 1,
@@ -1166,6 +1196,7 @@ impl GuiDb {
         }
         for (name, proto) in dump.get("fluid").and_then(Value::as_object).into_iter().flatten() {
             if let Some(layers) = icon_layers(proto) {
+                db.signal_icons.insert(signal_key("fluid", name), layers.clone());
                 db.fluid_icons.insert(name.clone(), layers);
             }
             if let Some([r, g, b, _]) = proto.get("base_color").and_then(crate::building::colour) {
@@ -1175,6 +1206,21 @@ impl GuiDb {
                 db.fluids.push(place);
             }
         }
+        let mut virtuals = Vec::new();
+        for (name, proto) in dump.get("virtual-signal").and_then(Value::as_object).into_iter().flatten() {
+            if let Some(layers) = icon_layers(proto) {
+                db.signal_icons.insert(signal_key("virtual", name), layers);
+            }
+            if let Some(place) = virtual_place(name, proto, dump) {
+                virtuals.push(place);
+            }
+        }
+        let keyed = |kind: &str, places: &[ItemPlace]| -> Vec<ItemPlace> {
+            places.iter().map(|p| ItemPlace { name: signal_key(kind, &p.name), ..p.clone() }).collect()
+        };
+        db.signals = keyed("item", &db.items);
+        db.signals.extend(keyed("fluid", &db.fluids));
+        db.signals.extend(keyed("virtual", &virtuals));
         for (name, proto) in dump.get("resource").and_then(Value::as_object).into_iter().flatten() {
             if let Some(layers) = icon_layers(proto) {
                 db.resource_icons.insert(name.clone(), layers);
@@ -1704,6 +1750,53 @@ mod tests {
             (water.group.as_str(), water.subgroup.as_str(), water.order.as_str()),
             ("fluids", "fluid", "a[water]")
         );
+    }
+
+    #[test]
+    fn signals_are_keyed_by_kind_and_name_with_their_icons() {
+        let dump = json!({
+            "item-group": {"logistics": {"order": "b"}, "fluids": {"order": "f"}, "signals": {"order": "g"}},
+            "item-subgroup": {
+                "belt": {"group": "logistics", "order": "a"},
+                "fluid": {"group": "fluids", "order": "a"},
+                "virtual-signal": {"group": "signals", "order": "a"}
+            },
+            "item": {
+                "iron": {"stack_size": 100, "subgroup": "belt", "order": "a", "icon": "i.png"},
+                "hidden-iron": {"stack_size": 1, "hidden": true, "subgroup": "belt", "icon": "h.png"}
+            },
+            "fluid": {
+                "iron": {"subgroup": "fluid", "order": "b", "icon": "f.png"},
+                "hidden-fluid": {"hidden": true, "icon": "x.png"}
+            },
+            "virtual-signal": {
+                "signal-A": {"subgroup": "virtual-signal", "order": "a", "icon": "a.png"},
+                "signal-hidden": {"hidden": true, "subgroup": "virtual-signal", "icon": "s.png"},
+                "signal-bare": {"icon": "b.png"}
+            }
+        });
+        let db = GuiDb::from_dump(&dump);
+        let mut names: Vec<&str> = db.signals.iter().map(|p| p.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["fluid/iron", "item/iron", "virtual/signal-A", "virtual/signal-bare"]);
+        let bare = db.signals.iter().find(|p| p.name == "virtual/signal-bare").unwrap();
+        assert_eq!(bare.subgroup, "virtual-signal", "a virtual signal without a subgroup is in its own");
+        for key in ["item/iron", "item/hidden-iron", "fluid/iron", "fluid/hidden-fluid", "virtual/signal-A"] {
+            assert!(db.signal_icons.contains_key(key), "{key} has an icon");
+        }
+        assert!(db.signal_icons.contains_key("virtual/signal-hidden"), "a hidden signal keeps its icon");
+        assert!(!db.signal_icons.contains_key("item/iron-not-there"));
+        assert_eq!(&*db.signal_icons["item/iron"][0].rect.file, "i.png", "an item's icon, not the fluid's");
+        assert_eq!(&*db.signal_icons["fluid/iron"][0].rect.file, "f.png", "a fluid's icon under its own key");
+    }
+
+    #[test]
+    fn a_signal_key_is_its_kind_and_name_split_at_the_first_slash() {
+        assert_eq!(signal_key("fluid", "water"), "fluid/water");
+        assert_eq!(signal_parts("fluid/water"), Some(("fluid", "water")));
+        assert_eq!(signal_parts("virtual/signal-A"), Some(("virtual", "signal-A")));
+        assert_eq!(signal_parts("a/b/c"), Some(("a", "b/c")), "the name keeps its own slashes");
+        assert_eq!(signal_parts("water"), None, "no kind, no signal");
     }
 
     #[test]

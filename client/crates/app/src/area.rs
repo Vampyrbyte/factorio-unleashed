@@ -526,6 +526,8 @@ impl AreaHand {
         }
         g.clip.entities.extend(part.entities);
         g.clip.tiles.extend(part.tiles);
+        g.clip.numbers.extend(part.numbers);
+        g.clip.tile_numbers.extend(part.tile_numbers);
         if no == g.of {
             return Some(g.clip);
         }
@@ -801,6 +803,16 @@ pub fn command_line(c: &Command) -> Option<String> {
             };
             format!("area: {what} from the planner in slot {slot} [{}]", nums(area))
         }
+        Command::BlueprintOpen { slot, .. } => format!("blueprint window: open slot {slot}"),
+        Command::BlueprintSave { slot, copy, .. } => {
+            if *copy {
+                format!("blueprint window: copy of slot {slot}")
+            } else {
+                format!("blueprint window: save slot {slot}")
+            }
+        }
+        Command::BlueprintDelete { slot } => format!("blueprint window: delete slot {slot}"),
+        Command::BlueprintInto { slot, area } => format!("area: new contents of slot {slot} [{}]", nums(area)),
         _ => return None,
     })
 }
@@ -815,13 +827,21 @@ mod tests {
 
     /// A copy of the given entities, with no tiles, `size` tiles across.
     fn clip(entities: Vec<ClipEntity>, size: [u32; 2]) -> Clip {
-        Clip { entities, tiles: Vec::new(), size, part: 1, parts: 1, slot: None }
+        Clip { entities, tiles: Vec::new(), size, part: 1, parts: 1, slot: None, ..Clip::default() }
     }
 
     /// Part `part` of `of` of a copy of one entity `proto` (the footprint in the first part only).
     fn part_of(part: u32, of: u32, proto: u32) -> Clip {
         let size = if part == 1 { [1, 1] } else { [0, 0] };
-        Clip { entities: vec![ent(proto, 0, 0, 0)], tiles: Vec::new(), size, part, parts: of, slot: None }
+        Clip {
+            entities: vec![ent(proto, 0, 0, 0)],
+            tiles: Vec::new(),
+            size,
+            part,
+            parts: of,
+            slot: None,
+            ..Clip::default()
+        }
     }
 
     /// An entity of prototype `proto` at `x`, `y` (1/256) facing `dir`.
@@ -1292,6 +1312,17 @@ mod tests {
     }
 
     #[test]
+    fn the_numbers_of_a_copy_in_parts_are_joined_as_its_rows_are() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Copy);
+        hand.answer(Clip { numbers: vec![4, 5], tile_numbers: vec![1], ..part_of(1, 2, 1) });
+        hand.answer(Clip { numbers: vec![6], tile_numbers: vec![2, 3], ..part_of(2, 2, 2) });
+        let clip = hand.clip.clone().expect("the whole copy");
+        assert_eq!(clip.numbers, [4, 5, 6]);
+        assert_eq!(clip.tile_numbers, [1, 2, 3]);
+    }
+
+    #[test]
     fn a_part_out_of_order_drops_what_was_gathered() {
         let mut hand = AreaHand::default();
         hand.take(Tool::Copy);
@@ -1591,6 +1622,9 @@ mod tests {
         assert_eq!(command_line(&paste).unwrap(), "area: paste at [0.50, 0.50] dir 4 flipped 1 build mode 2");
         assert!(command_line(&Command::Decon { area: [0.0; 4], cancel: true, slot: 0 }).unwrap().contains("unmark"));
         assert_eq!(command_line(&Command::Undo { id: 1 }), None);
+        assert_eq!(command_line(&Command::BlueprintDelete { slot: 3 }).unwrap(), "blueprint window: delete slot 3");
+        let save = Command::BlueprintSave { q: 1, slot: 2, copy: true, state: Default::default() };
+        assert_eq!(command_line(&save).unwrap(), "blueprint window: copy of slot 2");
     }
 
     /// A copy of one entity from a blueprint in `slot` (`clip` with the slot the bridge sends).

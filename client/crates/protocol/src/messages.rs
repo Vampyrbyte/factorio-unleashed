@@ -6,6 +6,8 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::{BlueprintGrid, BlueprintIcon};
+
 /// Positions on the wire are fixed point: 1/256 tile, the engine's own resolution.
 pub const FIXED_ONE: f64 = 256.0;
 
@@ -1114,6 +1116,10 @@ pub enum ServerMsg {
     },
     /// `clip`: what the copy tool copied (the answer to `copy`); empty when nothing was copied.
     Clip(Clip),
+    /// `bpw`: the blueprint window's contents, the answer to `bp_open` (see [`BlueprintInfo`]). Boxed: it is large.
+    BlueprintInfo(Box<BlueprintInfo>),
+    /// `bp_ok`: the answer to a blueprint window's save, copy, delete or new contents (see [`BlueprintOk`]).
+    BlueprintOk(BlueprintOk),
     /// A message type the client doesn't handle yet.
     Other(String),
 }
@@ -1132,6 +1138,39 @@ pub struct Clip {
     /// The main slot of the blueprint it is a copy of (`i`: -1 the library stack), when it answers a blueprint's
     /// look or a new blueprint. None for the clipboard's copy.
     pub slot: Option<i32>,
+    /// The entity numbers of the copy's entities (`en`), in the order of `entities`, and the places in the blueprint's
+    /// tiles (1 based, `tn`) of its tiles, in the order of `tiles`. Empty when the message has none.
+    pub numbers: Vec<u32>,
+    pub tile_numbers: Vec<u32>,
+}
+
+/// What the blueprint window shows (`bpw`, the answer to `bp_open`). `missing` (`no`) when the slot holds no blueprint.
+/// `entity_items` are `(prototype id, item, count)` for each entity prototype, `tile_items` `(tile name, item, count)`
+/// for each tile prototype, and `modules` `(entity number, item, count, quality)` for the item requests of each entity.
+/// `cut` (`cut`) when the blueprint is too big, and then the lists are left out.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BlueprintInfo {
+    pub q: u32,
+    pub slot: i32,
+    pub missing: bool,
+    pub name: String,
+    pub text: String,
+    pub icons: Vec<BlueprintIcon>,
+    pub grid: Option<BlueprintGrid>,
+    pub entity_items: Vec<(u32, String, u32)>,
+    pub tile_items: Vec<(String, String, u32)>,
+    pub modules: Vec<(u32, String, u32, String)>,
+    pub cut: bool,
+}
+
+/// The answer to a blueprint window's save, copy, delete or new contents (`bp_ok`). `refused` (`no`) when nothing was
+/// done, and then a notice says why. `new` (`new`) when the blueprint is a new one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlueprintOk {
+    pub q: u32,
+    pub slot: i32,
+    pub refused: bool,
+    pub new: bool,
 }
 
 /// One copied entity: its prototype id, its place in 1/256 tile from the copy's middle, its direction (16-way), and
@@ -1358,6 +1397,8 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "pj" => ServerMsg::Flying(flying(&v)),
             "msg" => ServerMsg::Notice(v.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
             "clip" => ServerMsg::Clip(clip(&v)),
+            "bpw" => ServerMsg::BlueprintInfo(Box::new(blueprint_info(&v))),
+            "bp_ok" => ServerMsg::BlueprintOk(blueprint_ok(&v)),
             _ => ServerMsg::Other(t.clone()),
         })
     };
@@ -1384,6 +1425,96 @@ fn clip(v: &Value) -> Clip {
         part: count(v, "p"),
         parts: count(v, "n"),
         slot: v.get("i").and_then(Value::as_i64).and_then(|i| i32::try_from(i).ok()),
+        numbers: whole_numbers(array(v, "en")),
+        tile_numbers: whole_numbers(array(v, "tn")),
+    }
+}
+
+/// The whole numbers of a list, and the ones that aren't are left out.
+fn whole_numbers(list: &[Value]) -> Vec<u32> {
+    list.iter().filter_map(|n| u32::try_from(n.as_i64()?).ok()).collect()
+}
+
+/// A `bpw`: the blueprint window's contents. Missing name, description and lists are empty, and the grid is there
+/// only with `snap`. A row that can't be read is left out.
+fn blueprint_info(v: &Value) -> BlueprintInfo {
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let flag = |k: &str| v.get(k).and_then(Value::as_u64).is_some_and(|n| n != 0);
+    let grid = ints::<2>(array(v, "snap")).map(|[w, h]| BlueprintGrid {
+        size: [w as i32, h as i32],
+        absolute: flag("abs"),
+        position: ints::<2>(array(v, "pos")).map(|[x, y]| [x as i32, y as i32]),
+    });
+    BlueprintInfo {
+        q: blueprint_request(v),
+        slot: v.get("i").and_then(Value::as_i64).and_then(|i| i32::try_from(i).ok()).unwrap_or(0),
+        missing: flag("no"),
+        name: text("name"),
+        text: text("text"),
+        icons: array(v, "ic").iter().filter_map(blueprint_icon).collect(),
+        grid,
+        entity_items: array(v, "pl").iter().filter_map(entity_item).collect(),
+        tile_items: array(v, "tpl").iter().filter_map(tile_item).collect(),
+        modules: array(v, "mods").iter().filter_map(module_row).collect(),
+        cut: flag("cut"),
+    }
+}
+
+/// An icon `[index, type, name, quality?]`; its quality is "normal" when it is missing.
+fn blueprint_icon(row: &Value) -> Option<BlueprintIcon> {
+    let a = row.as_array()?;
+    let index = u32::try_from(a.first()?.as_i64()?).ok()?;
+    let kind = a.get(1)?.as_str()?.to_string();
+    let name = a.get(2)?.as_str()?.to_string();
+    let quality = a.get(3).and_then(Value::as_str).filter(|q| !q.is_empty()).unwrap_or("normal").to_string();
+    Some(BlueprintIcon { index, kind, name, quality })
+}
+
+/// An entity prototype's items `[proto id, item, count]` in a `bpw`.
+fn entity_item(row: &Value) -> Option<(u32, String, u32)> {
+    let a = row.as_array()?;
+    let proto = u32::try_from(a.first()?.as_i64()?).ok()?;
+    let (item, count) = item_count(a, 1)?;
+    Some((proto, item, count))
+}
+
+/// A tile prototype's items `[tile name, item, count]` in a `bpw`.
+fn tile_item(row: &Value) -> Option<(String, String, u32)> {
+    let a = row.as_array()?;
+    let tile = a.first()?.as_str()?.to_string();
+    let (item, count) = item_count(a, 1)?;
+    Some((tile, item, count))
+}
+
+/// An entity's item request `[entity number, item, count, quality?]` in a `bpw`; its quality is "normal" when missing.
+fn module_row(row: &Value) -> Option<(u32, String, u32, String)> {
+    let a = row.as_array()?;
+    let entity = u32::try_from(a.first()?.as_i64()?).ok()?;
+    let (item, count) = item_count(a, 1)?;
+    let quality = a.get(3).and_then(Value::as_str).filter(|q| !q.is_empty()).unwrap_or("normal").to_string();
+    Some((entity, item, count, quality))
+}
+
+/// The item name and the count at `at` and `at + 1` of a row.
+fn item_count(row: &[Value], at: usize) -> Option<(String, u32)> {
+    let item = row.get(at)?.as_str()?.to_string();
+    let count = u32::try_from(row.get(at + 1)?.as_i64()?).ok()?;
+    Some((item, count))
+}
+
+/// The request number `q` of a blueprint answer, 0 when missing.
+fn blueprint_request(v: &Value) -> u32 {
+    v.get("q").and_then(Value::as_u64).unwrap_or(0) as u32
+}
+
+/// A `bp_ok`: `q` and `i` (0 when missing), `no` and `new` as flags.
+fn blueprint_ok(v: &Value) -> BlueprintOk {
+    let flag = |k: &str| v.get(k).and_then(Value::as_u64).is_some_and(|n| n != 0);
+    BlueprintOk {
+        q: blueprint_request(v),
+        slot: v.get("i").and_then(Value::as_i64).and_then(|i| i32::try_from(i).ok()).unwrap_or(0),
+        refused: flag("no"),
+        new: flag("new"),
     }
 }
 
@@ -3569,6 +3700,78 @@ mod tests {
         assert_eq!((look.slot, look.part, look.parts), (Some(3), 2, 2), "every part says its slot");
         let ServerMsg::Clip(plain) = parse_line(r#"{"t":"clip","l":[]}"#).unwrap().msg else { panic!() };
         assert_eq!(plain.slot, None, "no i: the clipboard's copy");
+    }
+
+    #[test]
+    fn clip_reads_the_entity_and_tile_numbers_and_none_when_missing() {
+        let line = r#"{"t":"clip","en":[4,5],"tn":[1,2,3],"l":[[7,0,0,0],[8,0,0,0]],"tl":[["stone-path",0,0]]}"#;
+        let ServerMsg::Clip(clip) = parse_line(line).unwrap().msg else { panic!("not clip") };
+        assert_eq!(clip.numbers, [4, 5]);
+        assert_eq!(clip.tile_numbers, [1, 2, 3]);
+        let ServerMsg::Clip(plain) = parse_line(r#"{"t":"clip","en":{},"l":[]}"#).unwrap().msg else { panic!() };
+        assert!(plain.numbers.is_empty() && plain.tile_numbers.is_empty(), "an empty table and no field are empty");
+    }
+
+    #[test]
+    fn bpw_reads_the_blueprint_window_with_its_lists() {
+        let line = r#"{"t":"bpw","q":9,"i":3,"name":"Mine","text":"Hi","ic":[[1,"item","iron-plate"],[2,"virtual","signal-A","rare"],["bad"]],"snap":[3,4],"abs":1,"pos":[1,-2],"pl":[[7,"transport-belt",2],[8,"x"]],"tpl":[["stone-path","stone-path",3]],"mods":[[1,"speed-module",2,"uncommon"],[2,"productivity-module",1]],"cut":0}"#;
+        let ServerMsg::BlueprintInfo(info) = parse_line(line).unwrap().msg else { panic!("not bpw") };
+        assert_eq!((info.q, info.slot, info.missing, info.cut), (9, 3, false, false));
+        assert_eq!((info.name.as_str(), info.text.as_str()), ("Mine", "Hi"));
+        assert_eq!(
+            info.icons,
+            [
+                BlueprintIcon { index: 1, kind: "item".into(), name: "iron-plate".into(), quality: "normal".into() },
+                BlueprintIcon { index: 2, kind: "virtual".into(), name: "signal-A".into(), quality: "rare".into() },
+            ],
+            "a row that can't be read is left out, and a missing quality is normal"
+        );
+        assert_eq!(info.grid, Some(BlueprintGrid { size: [3, 4], absolute: true, position: Some([1, -2]) }));
+        assert_eq!(info.entity_items, [(7, "transport-belt".to_string(), 2)], "a row without its count is left out");
+        assert_eq!(info.tile_items, [("stone-path".to_string(), "stone-path".to_string(), 3)]);
+        assert_eq!(
+            info.modules,
+            [
+                (1, "speed-module".to_string(), 2, "uncommon".to_string()),
+                (2, "productivity-module".to_string(), 1, "normal".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn bpw_without_a_blueprint_or_with_empty_tables_is_empty() {
+        let ServerMsg::BlueprintInfo(gone) = parse_line(r#"{"t":"bpw","q":2,"i":-1,"no":1}"#).unwrap().msg else {
+            panic!("not bpw")
+        };
+        assert!(gone.missing);
+        assert_eq!((gone.q, gone.slot), (2, -1));
+        assert!(gone.name.is_empty() && gone.text.is_empty() && gone.icons.is_empty() && gone.grid.is_none());
+        assert!(gone.entity_items.is_empty() && gone.tile_items.is_empty() && gone.modules.is_empty());
+        let line = r#"{"t":"bpw","q":2,"i":1,"ic":{},"pl":{},"tpl":{},"mods":{},"abs":1,"cut":1}"#;
+        let ServerMsg::BlueprintInfo(info) = parse_line(line).unwrap().msg else { panic!("not bpw") };
+        assert!(!info.missing && info.cut);
+        assert!(info.icons.is_empty() && info.entity_items.is_empty(), "empty tables read as empty");
+        assert!(info.grid.is_none(), "no snap, no grid, whatever abs says");
+    }
+
+    #[test]
+    fn bp_ok_says_whether_it_was_refused_and_whether_it_is_new() {
+        let ServerMsg::BlueprintOk(refused) = parse_line(r#"{"t":"bp_ok","q":5,"i":-1,"item":"","no":1}"#).unwrap().msg
+        else {
+            panic!("not bp_ok")
+        };
+        assert_eq!(refused, BlueprintOk { q: 5, slot: -1, refused: true, new: false });
+        let ServerMsg::BlueprintOk(new) =
+            parse_line(r#"{"t":"bp_ok","q":0,"i":4,"item":"blueprint","new":1}"#).unwrap().msg
+        else {
+            panic!("not bp_ok")
+        };
+        assert_eq!(new, BlueprintOk { q: 0, slot: 4, refused: false, new: true });
+        let ServerMsg::BlueprintOk(plain) = parse_line(r#"{"t":"bp_ok","q":7,"i":2,"item":"blueprint"}"#).unwrap().msg
+        else {
+            panic!("not bp_ok")
+        };
+        assert_eq!(plain, BlueprintOk { q: 7, slot: 2, refused: false, new: false });
     }
 
     #[test]

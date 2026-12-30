@@ -243,6 +243,8 @@ impl Settings {
         match source {
             Source::Targets => self.target(n),
             Source::Items | Source::Fluids => self.filter(n),
+            // The signals are the blueprint window's; no setting has one.
+            Source::Signals => None,
         }
     }
 
@@ -275,7 +277,7 @@ impl Settings {
             (Settings::Turret { now, .. }, Source::Targets) => {
                 n >= 1 && (n as usize) <= (now.list.len() + 1).min(MAX_TARGETS)
             }
-            (Settings::Turret { .. }, _) | (_, Source::Targets) => false,
+            (Settings::Turret { .. }, _) | (_, Source::Targets | Source::Signals) => false,
             _ => filter_allowed(self, n),
         }
     }
@@ -474,7 +476,7 @@ fn set_side(unit: u64, which: Which, side: Side) -> Command {
 pub fn set_chosen(settings: &Settings, source: Source, unit: u64, n: u32, name: &str) -> Option<Command> {
     match (settings, source) {
         (Settings::Turret { now, .. }, Source::Targets) => set_target(now, unit, n, name),
-        (_, Source::Targets) => None,
+        (_, Source::Targets | Source::Signals) => None,
         _ => set_filter(settings, unit, n, Filter::bare(name)),
     }
 }
@@ -1896,6 +1898,9 @@ mod tests {
         assert_eq!(set_filter(&s, 6, 1, Filter::bare("steam")), Some(set));
         assert_eq!(set_filter(&s, 6, 2, Filter::bare("steam")), None, "one slot");
         assert!(s.can_pick(Source::Fluids, 1) && !s.can_pick(Source::Targets, 1));
+        assert!(!s.can_pick(Source::Signals, 1), "a signal is no setting's choice");
+        assert_eq!(s.chosen(Source::Signals, 1), None);
+        assert_eq!(set_chosen(&s, Source::Signals, 6, 1, "item/iron-plate"), None);
         assert_eq!(
             log_line(&Command::SetPump { unit: 1, fluid: "water".into() }).as_deref(),
             Some("window: pump set f=water")
