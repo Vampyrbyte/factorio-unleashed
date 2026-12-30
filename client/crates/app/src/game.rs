@@ -219,6 +219,12 @@ pub struct Game {
     pub hand: Hand,
     /// The area tools in the hand: a drag, the copy held to paste, and the copy the bridge answered with (see `area`).
     pub area: AreaHand,
+    /// The blueprint window's contents (`bpw`) as they came, until its window opens or the request is dropped.
+    pub blueprint_info: Option<Box<unleashed_protocol::BlueprintInfo>>,
+    /// The blueprint window's save, copy and new-contents answers (`bp_ok`), in the order they came.
+    pub blueprint_oks: Vec<unleashed_protocol::BlueprintOk>,
+    /// Set when the blueprint window must go without a command: the character died or a new session began.
+    pub blueprint_gone: bool,
     /// A click of the character window waiting for the bridge's `slots` (see `hand::Pending`).
     pub hand_pending: Option<crate::hand::Pending>,
     /// The `gui` messages applied since the caller last took them, with when they came (see `take_screen_events`).
@@ -357,6 +363,9 @@ impl Game {
             hovered: None,
             hand: Hand::default(),
             area: AreaHand::default(),
+            blueprint_info: None,
+            blueprint_oks: Vec::new(),
+            blueprint_gone: false,
             hand_pending: None,
             screen_events: Vec::new(),
             hand_seen: None,
@@ -535,6 +544,12 @@ impl Game {
                             if let Some(cmd) = self.area.put_away() {
                                 self.send(cmd);
                             }
+                            // The blueprint window goes with the character, and so do its answers and requests.
+                            self.blueprint_gone = true;
+                            self.blueprint_info = None;
+                            self.blueprint_oks.clear();
+                            self.area.window_clip = None;
+                            self.area.ask = None;
                         }
                         ServerMsg::Clip(clip) => self.area.answer(clip.clone()),
                         ServerMsg::Welcome(_) | ServerMsg::Surface(_) => {
@@ -548,6 +563,10 @@ impl Game {
                             // planner keep what they hold. A new session's copy and hand go without a command.
                             if matches!(env.msg, ServerMsg::Welcome(_)) {
                                 self.area = AreaHand::default();
+                                // A new session: the blueprint window goes, with its requests and answers.
+                                self.blueprint_gone = true;
+                                self.blueprint_info = None;
+                                self.blueprint_oks.clear();
                             } else {
                                 self.area.cancel_drag();
                                 self.area.pasting = None;
@@ -591,21 +610,27 @@ impl Game {
                         }
                         ServerMsg::Notice(text) => log::info!("bridge: {text}"),
                         ServerMsg::History { id } => self.undo_order.remember(*id),
-                        // The blueprint window takes these in its own step; until then they are only logged.
-                        ServerMsg::BlueprintInfo(info) => log::debug!(
-                            "bpw: slot {} request {} missing {} cut {}",
-                            info.slot,
-                            info.q,
-                            info.missing,
-                            info.cut
-                        ),
-                        ServerMsg::BlueprintOk(ok) => log::debug!(
-                            "bp_ok: slot {} request {} refused {} new {}",
-                            ok.slot,
-                            ok.q,
-                            ok.refused,
-                            ok.new
-                        ),
+                        // The blueprint window takes these in the app's frame (see `blueprint_frame`).
+                        ServerMsg::BlueprintInfo(info) => {
+                            log::debug!(
+                                "bpw: slot {} request {} missing {} cut {}",
+                                info.slot,
+                                info.q,
+                                info.missing,
+                                info.cut
+                            );
+                            self.blueprint_info = Some(info.clone());
+                        }
+                        ServerMsg::BlueprintOk(ok) => {
+                            log::debug!(
+                                "bp_ok: slot {} request {} refused {} new {}",
+                                ok.slot,
+                                ok.q,
+                                ok.refused,
+                                ok.new
+                            );
+                            self.blueprint_oks.push(ok.clone());
+                        }
                         ServerMsg::PoleWires { id, x, y, units } => {
                             // Only the answer to the last question counts, and it is for that question's item.
                             if let Some((item, spot, frame)) = &self.pole_asked
@@ -1293,9 +1318,14 @@ impl Game {
     /// main slot, when it has one. None for any other item, and for a planner without a slot (a chest's stack).
     pub fn planner_slot(&self) -> Option<(PlannerKind, i32)> {
         let item = self.hand.item.as_ref()?;
-        let kind = *building_of(self.graphics.as_ref())?.planners.get(item.name())?;
+        let kind = self.planner_kind(item)?;
         let slot = i32::try_from(crate::hand::planner_main_slot(&self.hand, &self.world.main_slots, item)?).ok()?;
         Some((kind, slot))
+    }
+
+    /// The planner kind of `item` by `BuildDb::planners`, None for an item that is no planner.
+    pub fn planner_kind(&self, item: &ItemId) -> Option<PlannerKind> {
+        building_of(self.graphics.as_ref())?.planners.get(item.name()).copied()
     }
 
     /// Drops a waiting window click whose `slots` did not come in time (see `hand::expire_pending`).

@@ -64,9 +64,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use blueprint_window::Outcome as BlueprintOutcome;
 use glam::DVec2;
 use unleashed_assets::DeathWords;
-use unleashed_protocol::{Amount, Command, Filter, Grid, ItemId, QualityInfo, Role, Target};
+use unleashed_protocol::{
+    Amount, BlueprintIcon, BlueprintOk, Command, Filter, Grid, ItemId, QualityInfo, Role, Target,
+};
 use unleashed_render::{Lighting, PresentMode, Renderer, UiQuad};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -75,7 +78,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
-use area::{Shortcuts, SlotRule, Tool, command_line, is_shortcut, release_ends, slot_rule, stops_at_tool};
+use area::{Held, Shortcuts, SlotRule, Tool, command_line, is_shortcut, release_ends, slot_rule, stops_at_tool};
 use belt_drag::start_due;
 use belts::dir4;
 use camera::{Camera, PanKeys};
@@ -457,6 +460,14 @@ struct App {
     request_list: Vec<UiQuad>,
     /// The "Change logistic group" dialog, when it is open over a section's pencil, and its quads.
     group: Option<group::Open>,
+    /// The blueprint window, while it is open (see `blueprint_window`).
+    blueprint: Option<blueprint_window::Open>,
+    /// The last blueprint window request sent (`bp_open`): its answer must have its number.
+    blueprint_ask: Option<BlueprintAsk>,
+    /// The number the next blueprint window request gets.
+    blueprint_next: u32,
+    /// Whether the character window is open again when the blueprint window goes (it was open when the window came).
+    blueprint_back: bool,
     /// The quads of the open dialogs' other parts (the group dialog and the conflict message).
     dialog_quads: Vec<UiQuad>,
     /// The conflict message, when one shows (see `ui::Notice`).
@@ -503,6 +514,15 @@ enum DialogRoute {
     Dialog,
     /// A release of a press the dialog took: nothing else hears it.
     Drop,
+}
+
+/// The last blueprint window request sent: its number, the slot asked for, and whether the blueprint is kept (the hand's
+/// `keep` when it was asked).
+#[derive(Debug, Clone, Copy)]
+struct BlueprintAsk {
+    q: u32,
+    slot: i32,
+    keep: bool,
 }
 
 /// The route of an input (see [`DialogRoute`]): `open` is whether a dialog is open, `pressed` the input's state, and
@@ -568,6 +588,10 @@ impl App {
             request_quads: Vec::new(),
             request_list: Vec::new(),
             group: None,
+            blueprint: None,
+            blueprint_ask: None,
+            blueprint_next: 1,
+            blueprint_back: false,
             dialog_quads: Vec::new(),
             notice: None,
             chest_aiming: false,
@@ -830,6 +854,7 @@ impl App {
             Step::Request(index, slot) => self.script_request(index, slot),
             Step::RequestField(spot) => self.script_request_field(spot),
             Step::RequestSlider { low, position } => self.script_request_slider(low, position),
+            Step::Blueprint(spot) => self.script_blueprint(spot),
             Step::GroupField(spot) => self.script_group_field(spot),
             Step::Group(name, act) => self.script_group(&name, act),
             Step::Setting(spot) => self.script_setting(spot),
@@ -1258,8 +1283,13 @@ impl App {
         }
         let Some(open) = self.picker.as_ref() else { return };
         let (unit, slot, source) = (open.unit, open.slot, open.source);
-        let kept = self.chest_screen().is_some_and(|screen| screen.unit == unit)
-            && self.chest_settings().is_some_and(|s| s.can_pick(source, slot));
+        // The signal picker hangs on the blueprint window, and stays while it is open.
+        let kept = if source == picker::Source::Signals {
+            self.blueprint.is_some()
+        } else {
+            self.chest_screen().is_some_and(|screen| screen.unit == unit)
+                && self.chest_settings().is_some_and(|s| s.can_pick(source, slot))
+        };
         if !kept {
             self.picker = None;
         }
@@ -1276,13 +1306,30 @@ impl App {
 
     /// The rectangle of the picker's slot in window pixels, while a picker is open and its window is shown.
     fn picker_slot(&self) -> Option<[f64; 4]> {
+        if let Some(open) = self.picker.as_ref()
+            && open.source == picker::Source::Signals
+        {
+            return self.blueprint_icon_rect(open.slot);
+        }
         self.chest_layout()?.setting(self.picker_part()?)
     }
 
+    /// The rectangle of icon `index` of the open blueprint window, in screen pixels, while the window is open.
+    fn blueprint_icon_rect(&self, index: u32) -> Option<[f64; 4]> {
+        let open = self.blueprint.as_ref()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let place = open.window(renderer.size(), window.scale_factor());
+        Some(blueprint_window::to_screen(place, blueprint_window::icon_slot(index)))
+    }
+
     /// The name the picker shows as chosen: with a quality bar, the item it has chosen (which may differ from the slot's
-    /// until it is confirmed); else the name the slot holds, if any.
+    /// until it is confirmed); else the name the slot holds, if any. A signal picker shows the icon's own signal.
     fn picker_chosen(&self) -> Option<String> {
         let open = self.picker.as_ref()?;
+        if open.source == picker::Source::Signals {
+            return open.chosen.clone();
+        }
         if open.bar.is_some() {
             return open.chosen.clone();
         }
@@ -1291,6 +1338,9 @@ impl App {
 
     /// The names the picker can not take: the targets in the turret's other slots.
     fn picker_taken(&self) -> Vec<String> {
+        if self.picker.as_ref().is_some_and(|open| open.source == picker::Source::Signals) {
+            return Vec::new();
+        }
         match (self.picker.as_ref(), self.chest_settings()) {
             (Some(open), Some(settings)) => settings.taken(open.source, open.slot),
             _ => Vec::new(),
@@ -1461,6 +1511,12 @@ impl App {
             chooser::Action::Nothing => {}
             chooser::Action::Open(group) => open.panel.open(&group),
             chooser::Action::Choose(name) => {
+                if open.source == picker::Source::Signals {
+                    let index = open.slot;
+                    self.picker = None;
+                    self.blueprint_set_signal(index, &name);
+                    return;
+                }
                 if open.bar.is_some() {
                     self.picker_choose(name);
                     return;
@@ -2324,6 +2380,8 @@ impl App {
         self.log_tip(tip_target.as_ref().map(|target| target.subject.clone()));
         // A slider drag sends the size under the pointer, before the window is drawn with it.
         self.slide_frame();
+        // The blueprint window's requests and answers come first: the signal picker hangs on it.
+        self.blueprint_frame();
         // The picker is dropped when its window is gone, and its lists are kept, before the frame is drawn.
         self.picker_frame();
         let picker_slot = self.picker_slot();
@@ -3512,7 +3570,7 @@ impl App {
     /// Whether a window of the interface is open and can be seen (the character's or the chest's): then it has the mouse
     /// everywhere.
     fn window_covers(&self) -> bool {
-        self.character_covers() || self.chest_screen().is_some()
+        self.character_covers() || self.chest_screen().is_some() || self.blueprint.is_some()
     }
 
     /// Closes the chest window from the client's side (its close button, E, Escape, or the screen's silence): sends
@@ -4016,15 +4074,364 @@ impl App {
         }
     }
 
+    /// Asks for the blueprint in `slot` and its window's contents (`bp_open`). The answers come in `blueprint_frame`.
+    fn blueprint_request(&mut self, slot: i32, keep: bool) {
+        let q = self.blueprint_next;
+        self.blueprint_next += 1;
+        self.blueprint_ask = Some(BlueprintAsk { q, slot, keep });
+        if let Some(game) = self.game.as_ref() {
+            game.send(Command::BlueprintOpen { q, slot });
+        }
+    }
+
+    /// Sends a command to the bridge, when there is a game.
+    fn blueprint_send(&self, command: Command) {
+        if let Some(game) = self.game.as_ref() {
+            game.send(command);
+        }
+    }
+
+    /// Shows a notice of the `[gui]` section's `key` at the cursor.
+    fn blueprint_notice(&mut self, key: &str) {
+        let text =
+            self.game.as_ref().and_then(|g| g.words()).map_or_else(String::new, |w| w.ui("gui", key).to_string());
+        self.notice = Some(ui::Notice::new(text, (self.cursor.x, self.cursor.y), Instant::now()));
+    }
+
+    /// The hand's item goes home, as the tool keys do it, before the blueprint tool takes a slot or the library stack.
+    fn hand_home(&mut self) {
+        if let Some(game) = self.game.as_mut() {
+            game.hand.clear();
+            game.cancel_hand_wait();
+        }
+    }
+
+    /// The blueprint window's share of a frame: the hand's requests go out, the answers are taken, and the window opens
+    /// once its request has both its info and its contents. It goes without a command when the character died or a new
+    /// session began.
+    fn blueprint_frame(&mut self) {
+        let gone = self.game.as_mut().is_some_and(|g| {
+            let gone = std::mem::take(&mut g.blueprint_gone) || g.world.dead.is_some();
+            if gone {
+                g.blueprint_info = None;
+                g.blueprint_oks.clear();
+                g.area.window_clip = None;
+                g.area.ask = None;
+            }
+            gone
+        });
+        if gone {
+            self.blueprint_ask = None;
+            self.end_blueprint();
+            return;
+        }
+        let asked = self.game.as_mut().and_then(|g| {
+            let slot = g.area.ask.take()?;
+            Some((slot, g.area.keep))
+        });
+        if let Some((slot, keep)) = asked {
+            self.blueprint_request(slot, keep);
+        }
+        let oks = self.game.as_mut().map(|g| std::mem::take(&mut g.blueprint_oks)).unwrap_or_default();
+        for ok in oks {
+            self.blueprint_answer(ok);
+        }
+        self.blueprint_open_when_ready();
+    }
+
+    /// One answer to a save, copy, deletion or new contents. A new blueprint that a drag filled opens its window; else
+    /// the open window takes it, and with no window a refused copy of the hand's library stack is given up.
+    fn blueprint_answer(&mut self, ok: BlueprintOk) {
+        let filled = self.game.as_ref().is_some_and(|g| ok.new && ok.slot > 0 && g.area.into == Some(ok.slot));
+        if filled {
+            if let Some(game) = self.game.as_mut()
+                && let Some(command) = game.area.put_away()
+            {
+                game.send(command);
+            }
+            self.blueprint_request(ok.slot, false);
+            return;
+        }
+        if let Some(mut open) = self.blueprint.take() {
+            let outcome = open.ok(&ok);
+            self.blueprint_outcome(open, outcome, true);
+            return;
+        }
+        if ok.refused
+            && let Some(game) = self.game.as_mut()
+            && game.area.held == Some(Held::Tool(Tool::Blueprint))
+            && game.area.slot == -1
+            && game.area.print.is_none()
+        {
+            game.area.forget();
+        }
+    }
+
+    /// Opens the blueprint window once its request's info and contents have both come. An info that isn't the request's
+    /// is dropped, and so is one that is missing or empty (its request too); a contents of another slot is dropped.
+    fn blueprint_open_when_ready(&mut self) {
+        let Some(ask) = self.blueprint_ask else { return };
+        let Some(game) = self.game.as_mut() else { return };
+        enum Next {
+            Wait,
+            Other,
+            Missing,
+            Empty,
+            Open,
+        }
+        let next = match game.blueprint_info.as_deref() {
+            None => Next::Wait,
+            Some(info) if info.q != ask.q => Next::Other,
+            Some(info) if info.missing => Next::Missing,
+            Some(info) if info.entity_items.is_empty() && info.tile_items.is_empty() => Next::Empty,
+            Some(_) => {
+                if game.area.window_clip.as_ref().is_some_and(|c| c.slot != Some(ask.slot)) {
+                    game.area.window_clip = None;
+                }
+                if game.area.window_clip.is_some() { Next::Open } else { Next::Wait }
+            }
+        };
+        match next {
+            Next::Wait => {}
+            Next::Other => game.blueprint_info = None,
+            Next::Missing | Next::Empty => {
+                game.blueprint_info = None;
+                if matches!(next, Next::Missing) && ask.slot == -1 {
+                    game.area.forget();
+                }
+                if matches!(next, Next::Empty) {
+                    log::debug!("blueprint window: slot {} holds nothing, so no window", ask.slot);
+                }
+                self.blueprint_ask = None;
+            }
+            Next::Open => {
+                let (Some(info), Some(clip)) = (game.blueprint_info.take(), game.area.window_clip.take()) else {
+                    return;
+                };
+                let items = self.picker_items[picker::Source::Items.index()].list();
+                let open = blueprint_window::Open::new(ask.keep, *info, clip, items, &game.world.qualities);
+                self.blueprint_ask = None;
+                self.blueprint_show(open);
+            }
+        }
+    }
+
+    /// Shows the blueprint window: the character's window and a chest's close first (the character's comes back when the
+    /// window goes, and not after a chest's), the other dialogs go, and the window's components are logged.
+    fn blueprint_show(&mut self, open: blueprint_window::Open) {
+        let parts: Vec<String> = open
+            .components
+            .iter()
+            .map(|c| {
+                let quality = if c.quality == "normal" { String::new() } else { format!(" ({})", c.quality) };
+                format!("{} x{}{quality}", c.item, c.total)
+            })
+            .collect();
+        let items = if parts.is_empty() { String::new() } else { format!(", {}", parts.join(", ")) };
+        log::info!("blueprint window: slot {} {:?}{items}", open.slot, open.info.name);
+        self.blueprint_back = self.inventory.is_open();
+        if self.chest_session.open_unit().is_some() || self.chest_screen().is_some() {
+            self.blueprint_back = false;
+            self.close_chest();
+        }
+        self.close_window();
+        self.request = None;
+        self.group = None;
+        self.picker = None;
+        self.blueprint = Some(open);
+    }
+
+    /// Drops the blueprint window without a command (the character died, or a new session began).
+    fn end_blueprint(&mut self) {
+        if self.blueprint.take().is_some() {
+            log::info!("blueprint window: closed");
+        }
+        if self.picker.as_ref().is_some_and(|p| p.source == picker::Source::Signals) {
+            self.picker = None;
+        }
+    }
+
+    /// Asks the bridge to look at the blueprint in `slot` again, so that it comes into the hand, when the hand holds the
+    /// blueprint tool with that slot (after the window saved it).
+    fn blueprint_look(&self, slot: i32) {
+        if slot <= 0 {
+            return;
+        }
+        let held =
+            self.game.as_ref().is_some_and(|g| g.area.held == Some(Held::Tool(Tool::Blueprint)) && g.area.slot == slot);
+        if held {
+            self.blueprint_send(Command::BlueprintLook { slot });
+        }
+    }
+
+    /// Opens the signal picker for icon `index` of the open window, with the icon's signal chosen.
+    fn blueprint_picker(&mut self, open: &blueprint_window::Open, index: u32) {
+        let chosen = open
+            .state
+            .icons
+            .iter()
+            .find(|i| i.index == index)
+            .map(|i| unleashed_assets::gui::signal_key(&i.kind, &i.name));
+        let items = &self.picker_items[picker::Source::Signals.index()];
+        self.picker = Some(picker::Open::new(picker::Source::Signals, 0, index, chosen.as_deref(), items));
+    }
+
+    /// Sets icon `index` to the signal `key` (`KIND/NAME`). A quality other than normal can't be chosen yet: there is no
+    /// quality bar for signals.
+    // TODO: a quality bar for the signal picker, when the blueprint icons can be of another quality.
+    fn blueprint_set_signal(&mut self, index: u32, key: &str) {
+        let Some((kind, name)) = unleashed_assets::gui::signal_parts(key) else { return };
+        let icon = BlueprintIcon { index, kind: kind.into(), name: name.into(), quality: "normal".into() };
+        if let Some(open) = self.blueprint.as_mut() {
+            open.set_icon(index, Some(icon));
+        }
+    }
+
+    /// What the window does with its outcome (see `blueprint_window::Outcome`). `back` is false only for the window's own
+    /// close button: after the others the character's window comes back when it was open before.
+    fn blueprint_outcome(&mut self, open: blueprint_window::Open, outcome: BlueprintOutcome, back: bool) {
+        match outcome {
+            BlueprintOutcome::Nothing => self.blueprint = Some(open),
+            BlueprintOutcome::Send(command) => {
+                self.blueprint_send(command);
+                self.blueprint = Some(open);
+            }
+            BlueprintOutcome::NoIcon => {
+                self.blueprint_notice("blueprint-icons-empty-error");
+                self.blueprint = Some(open);
+            }
+            BlueprintOutcome::OpenPicker(index) => {
+                self.blueprint_picker(&open, index);
+                self.blueprint = Some(open);
+            }
+            BlueprintOutcome::Close(command) => {
+                let delete = matches!(command, Some(Command::BlueprintDelete { .. }));
+                let copy = matches!(command, Some(Command::BlueprintSave { copy: true, .. }));
+                if copy {
+                    self.hand_home();
+                    let put = self.game.as_mut().and_then(|g| g.area.begin_copy());
+                    if let Some(put) = put {
+                        self.blueprint_send(put);
+                    }
+                }
+                if let Some(command) = command {
+                    self.blueprint_send(command);
+                }
+                if delete && open.is_new() {
+                    if let Some(game) = self.game.as_mut() {
+                        game.area.forget();
+                    }
+                } else if !delete && !copy {
+                    self.blueprint_look(open.slot);
+                }
+                if back && self.blueprint_back {
+                    self.inventory.set_open(true);
+                }
+                log::info!("blueprint window: closed");
+            }
+            BlueprintOutcome::NewContents(command) => {
+                let slot = open.slot;
+                self.hand_home();
+                self.blueprint_send(command);
+                let put = self.game.as_mut().and_then(|g| g.area.begin_into(slot));
+                if let Some(put) = put {
+                    self.blueprint_send(put);
+                }
+                log::info!("blueprint window: closed");
+            }
+        }
+    }
+
+    /// A press in the blueprint window, with `button`: the window's outcome of it.
+    fn blueprint_press(&mut self, button: MouseButton) {
+        let Some(mut open) = self.blueprint.take() else { return };
+        let point = (self.cursor.x, self.cursor.y);
+        let (Some(renderer), Some(window)) = (self.renderer.as_ref(), self.window.as_ref()) else {
+            self.blueprint = Some(open);
+            return;
+        };
+        let (screen, scale) = (renderer.size(), window.scale_factor());
+        let on_close = open.hit(point, screen, scale) == Some(blueprint_window::Hit::Close);
+        let outcome = open.press(point, button, screen, scale);
+        self.blueprint_outcome(open, outcome, !on_close);
+    }
+
+    /// The blueprint window's share of an input, while it is open: the signal picker has everything when it is open;
+    /// else the mouse presses, Escape, Enter and the open-character key (which confirms when no field types).
+    fn blueprint_take(&mut self, input: Input, mods: Mods) {
+        if self.picker.is_some() {
+            self.picker_input(input, mods);
+            return;
+        }
+        match input {
+            Input::Mouse(button) => self.blueprint_press(button),
+            Input::Key(KeyCode::Escape) => {
+                if let Some(mut open) = self.blueprint.take() {
+                    let outcome = open.escape();
+                    self.blueprint_outcome(open, outcome, true);
+                }
+            }
+            Input::Key(KeyCode::Enter | KeyCode::NumpadEnter) => {
+                if let Some(open) = self.blueprint.as_mut() {
+                    open.enter();
+                }
+            }
+            Input::Key(_) if self.keybinds.pressed(Control::OpenCharacter, input, mods) => {
+                if let Some(mut open) = self.blueprint.take() {
+                    let outcome = open.confirm(true);
+                    self.blueprint_outcome(open, outcome, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A right click with an empty hand on the blueprint in main slot `slot` asks for its window (`bp_open`). True when
+    /// the slot holds a blueprint and the hand is empty, so that the click is the window's.
+    fn blueprint_slot_click(&mut self, slot: u32) -> bool {
+        let Some(game) = self.game.as_ref() else { return false };
+        if game.hand.item.is_some() || game.area.held.is_some() {
+            return false;
+        }
+        let item = slot
+            .checked_sub(1)
+            .and_then(|i| game.world.main_slots.get(i as usize))
+            .and_then(Option::as_ref)
+            .map(|(item, _)| item.clone());
+        let Some(item) = item else { return false };
+        if game.planner_kind(&item) != Some(unleashed_assets::building::PlannerKind::Blueprint) {
+            return false;
+        }
+        let Ok(slot) = i32::try_from(slot) else { return false };
+        self.blueprint_request(slot, false);
+        true
+    }
+
+    /// The part of the open blueprint window a script step names, on the screen: its place, else an error logged.
+    fn script_blueprint(&mut self, spot: input_script::BlueprintSpot) {
+        let Some(open) = self.blueprint.as_ref() else {
+            log::info!("script: error: no blueprint window is open, so its part isn't under the mouse");
+            return;
+        };
+        let (Some(renderer), Some(window)) = (self.renderer.as_ref(), self.window.as_ref()) else { return };
+        let place = open.window(renderer.size(), window.scale_factor());
+        let Some(rect) = open.part(spot) else {
+            log::info!("script: error: the blueprint window has no {spot:?} now");
+            return;
+        };
+        self.script_at(blueprint_window::to_screen(place, rect));
+    }
+
     /// Whether a dialog (the "Set request" or the group one) is open.
     fn dialog_open(&self) -> bool {
-        self.request.is_some() || self.group.is_some()
+        self.request.is_some() || self.group.is_some() || self.blueprint.is_some()
     }
 
     /// Whether an open dialog has a field the keyboard is in, so that typed text goes to it.
     fn dialog_typing(&self) -> bool {
         self.request.as_ref().is_some_and(|r| r.focus.is_some())
             || self.group.as_ref().is_some_and(|g| g.focus.is_some())
+            || self.blueprint.as_ref().is_some_and(|b| b.typing())
     }
 
     /// The open dialogs' share of a mouse button, wheel or key (see [`dialog_route`]). While a dialog is open it has the
@@ -4033,6 +4440,10 @@ impl App {
     fn dialog_input(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
         let mouse = matches!(input, Input::Mouse(_));
         let taken = !pressed && mouse && self.dialog_held.release(&input);
+        // The blueprint window has the mouse everywhere: its releases end here too.
+        if self.blueprint.is_some() && mouse && !pressed {
+            return true;
+        }
         match dialog_route(self.dialog_open(), input, pressed, taken) {
             DialogRoute::Window => false,
             DialogRoute::Drop => {
@@ -4054,6 +4465,11 @@ impl App {
     /// Does an input the open dialogs take: a press (a click outside a dialog closes it), a wheel turn over the list, or
     /// a key. Escape closes; Return, and the open-character key for the "Set request", confirm. Backspace is `dialog_typed`'s.
     fn dialog_take(&mut self, input: Input, mods: Mods) {
+        // The blueprint window is asked first; its signal picker has everything while it is open.
+        if self.blueprint.is_some() {
+            self.blueprint_take(input, mods);
+            return;
+        }
         match input {
             Input::Mouse(button) => {
                 if self.request.is_some() {
@@ -4116,7 +4532,9 @@ impl App {
         }
         // Backspace goes to the field, and a held one repeats, as in the crafting search.
         if code == Some(KeyCode::Backspace) {
-            if let Some(open) = self.request.as_mut() {
+            if let Some(open) = self.blueprint.as_mut() {
+                open.backspace();
+            } else if let Some(open) = self.request.as_mut() {
                 open.backspace();
             } else if let Some(open) = self.group.as_mut() {
                 open.backspace();
@@ -4132,6 +4550,10 @@ impl App {
         let typed = text_field::typed_chars(text, self.modifiers).unwrap_or("");
         if !typed.chars().any(|c| !c.is_control()) {
             return false;
+        }
+        // The open-character key is the window's to confirm when no field types: then nothing is typed (its `typed`).
+        if let Some(open) = self.blueprint.as_mut() {
+            return open.typed(typed);
         }
         if let Some(open) = self.request.as_mut() {
             return open.typed(typed);
@@ -4933,6 +5355,13 @@ impl App {
     fn window_slot(&mut self, button: MouseButton, at: (Role, u32)) {
         let button = quickbar_button(button);
         let Some(with) = self.window_modifiers() else { return };
+        // A right click with an empty hand on a blueprint in the main inventory asks for its window instead.
+        if button == quickbar::Button::Right && with == inventory::Modifiers::None && at.0 == Role::Main {
+            let slot = at.1;
+            if self.blueprint_slot_click(slot) {
+                return;
+            }
+        }
         // The open chest's screen, while its window is shown: its slots, its unit and its limit.
         let chest = self.chest_screen();
         let chest_list: Vec<Slot> = match (chest, self.game.as_ref()) {

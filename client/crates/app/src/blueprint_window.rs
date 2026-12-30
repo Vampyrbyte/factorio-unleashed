@@ -3,9 +3,6 @@
 //! part. Places are interface pixels from the window's top left, measured in the game at scale 1, unless said. The
 //! preview (the blueprint's things drawn in the window) is not here yet.
 
-// BW2b draws and wires the window; until then only the tests use these items.
-#![allow(dead_code)]
-
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
@@ -14,6 +11,7 @@ use unleashed_protocol::{
 };
 use winit::event::MouseButton;
 
+use crate::input_script::BlueprintSpot;
 use crate::text_field::{Allowed, Count, TextField};
 
 /// The window's width, and its height with one row of components and no filters.
@@ -22,13 +20,20 @@ const HEIGHT: f64 = 668.0;
 /// Each further row of components makes the window, both panels and the green button's place 40 lower.
 const ROW_GROWTH: f64 = 40.0;
 /// The panels: their top, their height with one row, and their places across.
+#[allow(dead_code)] // BW2c: the drawing uses it.
 const PANEL_TOP: f64 = 39.0;
+#[allow(dead_code)] // BW2c: the drawing uses it.
 const PANEL_HEIGHT: f64 = 573.0;
+#[allow(dead_code)] // BW2c: the drawing uses it.
 const LEFT_PANEL_X: f64 = 12.0;
+#[allow(dead_code)] // BW2c: the drawing uses it.
 const LEFT_PANEL_WIDTH: f64 = 432.0;
+#[allow(dead_code)] // BW2c: the drawing uses it.
 const RIGHT_PANEL_X: f64 = 456.0;
+#[allow(dead_code)] // BW2c: the drawing uses it.
 const RIGHT_PANEL_WIDTH: f64 = 338.0;
 /// A panel's header is 36 high, at the panel's top.
+#[allow(dead_code)] // BW2c: the drawing uses it.
 const HEADER_HEIGHT: f64 = 36.0;
 /// The header buttons: 28 square, their tops at y 43, the last one's left at x 412, 32 further left than the next.
 const BUTTON: f64 = 28.0;
@@ -42,8 +47,10 @@ const NAME_HEIGHT: f64 = 28.0;
 const PENCIL: f64 = 16.0;
 const PENCIL_TOP: f64 = 49.0;
 const PENCIL_GAP: f64 = 4.0;
-/// The name's room: its pencil ends 4 before the first header button, which is 48 right of the name's start.
-const NAME_ROOM: f64 = 48.0;
+/// The name's room: the name's text plus its pencil end 4 before the first header button. The pencil ends at
+/// `NAME_X + name_w + PENCIL_GAP + PENCIL`, so `name_w` may be at most the first button's left less
+/// `NAME_X + PENCIL_GAP + PENCIL + 4`, which is 48.
+const NAME_ROOM: f64 = NAME_X + PENCIL_GAP + PENCIL + 4.0;
 /// The name field while it is typed in, and its pencil.
 const NAME_FIELD: [f64; 4] = [16.0, 44.0, 200.0, 27.0];
 const NAME_FIELD_PENCIL: [f64; 4] = [220.0, 49.0, 16.0, 16.0];
@@ -52,7 +59,9 @@ const ICON_SLOT: f64 = 40.0;
 const ICON_SLOTS_X: f64 = 100.0;
 const ICON_SLOTS_TOP: f64 = 123.0;
 /// The big picture's icons: one, or two to four in these places in the order of their index.
+#[allow(dead_code)] // BW2c: the drawing uses it.
 const ONE_BIG_ICON: [f64; 4] = [44.0, 128.0, 32.0, 32.0];
+#[allow(dead_code)] // BW2c: the drawing uses it.
 const BIG_ICONS: [[f64; 4]; 4] =
     [[28.0, 112.0, 32.0, 32.0], [60.0, 112.0, 32.0, 32.0], [28.0, 144.0, 32.0, 32.0], [60.0, 144.0, 32.0, 32.0]];
 /// The description's field.
@@ -79,6 +88,7 @@ const CLOSE_BOX: [f64; 4] = [WIDTH - 36.0, 8.0, 24.0, 24.0];
 /// The confirmation: a window of 310 by 132 in the middle of the screen.
 const CONFIRM_WIDTH: f64 = 310.0;
 const CONFIRM_HEIGHT: f64 = 132.0;
+#[allow(dead_code)] // BW2c: the drawing uses it.
 const CONFIRM_PANEL: [f64; 4] = [12.0, 39.0, 286.0, 37.0];
 const CONFIRM_BACK: [f64; 4] = [12.0, 88.0, 112.0, 32.0];
 const CONFIRM_DISCARD: [f64; 4] = [140.0, 88.0, 158.0, 32.0];
@@ -150,7 +160,7 @@ fn component_slot(i: usize) -> [f64; 4] {
 }
 
 /// The place of icon slot `index` (1 to 4).
-fn icon_slot(index: u32) -> [f64; 4] {
+pub fn icon_slot(index: u32) -> [f64; 4] {
     [ICON_SLOTS_X + ICON_SLOT * (index - 1) as f64, ICON_SLOTS_TOP, ICON_SLOT, ICON_SLOT]
 }
 
@@ -256,6 +266,7 @@ pub struct Open {
     /// The blueprint's main slot, or -1 for a new one.
     pub slot: i32,
     /// A new one that is kept (Alt+B), not a temporary.
+    #[allow(dead_code)] // BW2c: the drawing's title says it.
     pub keep: bool,
     pub info: BlueprintInfo,
     pub clip: Clip,
@@ -340,6 +351,7 @@ impl Open {
 
     /// The number of the component `k` that is left: what it counts without what is taken out. A module counts only
     /// while its entity is in the blueprint.
+    #[allow(dead_code)] // BW2c: the drawing uses it.
     pub fn count(&self, k: usize) -> u32 {
         let Some(c) = self.components.get(k) else { return 0 };
         self.pieces
@@ -380,21 +392,25 @@ impl Open {
     }
 
     /// Takes the entity `number` out of the blueprint (for the preview).
+    #[allow(dead_code)] // BW3: the preview takes things out and brings them back.
     pub fn remove_entity(&mut self, number: u32) {
         set_listed(&mut self.state.removed, number, true);
     }
 
     /// Brings the entity `number` back.
+    #[allow(dead_code)] // BW3: the preview takes things out and brings them back.
     pub fn restore_entity(&mut self, number: u32) {
         set_listed(&mut self.state.removed, number, false);
     }
 
     /// Takes the floor at `place` (its place in the blueprint's tiles) out.
+    #[allow(dead_code)] // BW3: the preview takes things out and brings them back.
     pub fn remove_tile(&mut self, place: u32) {
         set_listed(&mut self.state.removed_tiles, place, true);
     }
 
     /// Brings the floor at `place` back.
+    #[allow(dead_code)] // BW3: the preview takes things out and brings them back.
     pub fn restore_tile(&mut self, place: u32) {
         set_listed(&mut self.state.removed_tiles, place, false);
     }
@@ -413,6 +429,7 @@ impl Open {
     }
 
     /// The big picture's icons with their places (interface pixels): one icon at its place, two to four in order.
+    #[allow(dead_code)] // BW2c: the drawing uses it.
     pub fn big_icons(&self) -> Vec<([f64; 4], &BlueprintIcon)> {
         match self.state.icons.as_slice() {
             [] => Vec::new(),
@@ -566,12 +583,14 @@ impl Open {
     }
 
     /// The two panels' places: the left one (with its header at its top) and the right one.
+    #[allow(dead_code)] // BW2c: the drawing uses it.
     pub fn panels(&self) -> ([f64; 4], [f64; 4]) {
         let height = PANEL_HEIGHT + extra(self.comp_rows(), self.kinds().len());
         ([LEFT_PANEL_X, PANEL_TOP, LEFT_PANEL_WIDTH, height], [RIGHT_PANEL_X, PANEL_TOP, RIGHT_PANEL_WIDTH, height])
     }
 
     /// The panel headers' places: the left one and the right one (36 high, at the panels' tops).
+    #[allow(dead_code)] // BW2c: the drawing uses it.
     pub fn headers(&self) -> ([f64; 4], [f64; 4]) {
         (
             [LEFT_PANEL_X, PANEL_TOP, LEFT_PANEL_WIDTH, HEADER_HEIGHT],
@@ -594,12 +613,41 @@ impl Open {
         self.name_w.min(first - NAME_ROOM)
     }
 
+    /// The place (interface pixels) of a part a script step names, if the window has it now: the confirmation's buttons
+    /// while it asks, else the window's parts.
+    pub fn part(&self, spot: BlueprintSpot) -> Option<[f64; 4]> {
+        if self.asking {
+            return match spot {
+                BlueprintSpot::Back => Some(CONFIRM_BACK),
+                BlueprintSpot::Discard => Some(CONFIRM_DISCARD),
+                _ => None,
+            };
+        }
+        let header = |button: Button| self.header_rects().into_iter().find(|(b, _)| *b == button).map(|(_, r)| r);
+        match spot {
+            BlueprintSpot::Name => Some(self.name_areas().0),
+            BlueprintSpot::Pencil => Some(self.name_areas().1),
+            BlueprintSpot::Text => Some(DESCRIPTION),
+            BlueprintSpot::Icon(n) => (1..=ICONS).contains(&n).then(|| icon_slot(n)),
+            BlueprintSpot::Component(i) => (i < self.components.len()).then(|| component_slot(i)),
+            BlueprintSpot::Filter(i) => self.kind_boxes().get(i).map(|(_, r)| *r),
+            BlueprintSpot::NewContents => header(Button::NewContents),
+            BlueprintSpot::Copy => header(Button::Copy),
+            BlueprintSpot::Delete => header(Button::Delete),
+            BlueprintSpot::Confirm => Some(self.confirm_button()),
+            BlueprintSpot::Close => Some(CLOSE_BOX),
+            BlueprintSpot::Back | BlueprintSpot::Discard => None,
+        }
+    }
+
     /// The description's field (interface pixels).
+    #[allow(dead_code)] // BW2c: the drawing uses it.
     pub fn description_rect(&self) -> [f64; 4] {
         DESCRIPTION
     }
 
     /// The close button's place (interface pixels).
+    #[allow(dead_code)] // BW2c: the drawing uses it.
     pub fn close_box(&self) -> [f64; 4] {
         CLOSE_BOX
     }
@@ -1465,12 +1513,36 @@ mod tests {
     }
 
     #[test]
-    fn the_green_button_needs_a_click_with_no_field() {
+    fn the_green_button_sends_the_save_and_ends_the_renaming() {
         let mut open = open();
         open.button_w = 100.0;
+        open.name_w = 50.0;
+        // The name is being typed in.
+        let (_, pencil) = open.name_areas();
+        left(&mut open, pencil);
+        assert_eq!(open.focus, Some(Field::Name));
         let expected = save(7, 3, false, open.current());
         let rect = open.confirm_button();
-        assert_eq!(left(&mut open, rect), Outcome::Send(expected));
+        assert_eq!(left(&mut open, rect), Outcome::Send(expected), "the click still sends the save");
+        assert_eq!(open.focus, None, "and the press ends the focus");
+    }
+
+    #[test]
+    fn a_script_step_finds_its_part_only_where_the_window_has_it() {
+        let mut open = open();
+        assert_eq!(open.part(BlueprintSpot::Icon(2)), Some(icon_slot(2)));
+        assert_eq!(open.part(BlueprintSpot::Component(4)), Some(component_slot(4)));
+        assert_eq!(open.part(BlueprintSpot::Component(9)), None, "only five components");
+        assert_eq!(open.part(BlueprintSpot::Filter(0)).map(|r| r[1]), Some(650.0));
+        assert_eq!(open.part(BlueprintSpot::Copy), Some(header_rects_of(&open, Button::Copy)));
+        assert_eq!(open.part(BlueprintSpot::Back), None, "the confirmation has no part now");
+        open.asking = true;
+        assert_eq!(open.part(BlueprintSpot::Back), Some(CONFIRM_BACK));
+        assert_eq!(open.part(BlueprintSpot::Copy), None);
+    }
+
+    fn header_rects_of(open: &Open, button: Button) -> [f64; 4] {
+        open.header_rects().into_iter().find(|(b, _)| *b == button).map(|(_, r)| r).unwrap()
     }
 
     #[test]

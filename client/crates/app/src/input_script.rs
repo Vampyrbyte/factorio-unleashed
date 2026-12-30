@@ -157,6 +157,26 @@ pub enum RequestSpot {
     Confirm,
 }
 
+/// The parts of an open blueprint window a `blueprint` step names: the name or its pencil, the description, the icon
+/// slot N (1 to 4), the component N, the filter N, the header's new contents, copy or delete buttons, the green button,
+/// the close button, and the confirmation's back or discard button. N counts from 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlueprintSpot {
+    Name,
+    Pencil,
+    Text,
+    Icon(u32),
+    Component(usize),
+    Filter(usize),
+    NewContents,
+    Copy,
+    Delete,
+    Confirm,
+    Close,
+    Back,
+    Discard,
+}
+
 /// The parts of an open "Change logistic group" dialog a `group_field` step names: its name or multiplier field, or its
 /// green button ("confirm").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +269,8 @@ pub enum Step {
     /// Moves the open "Set request" dialog's minimum (`low`) or maximum handle: with no position, the mouse goes over the
     /// handle; with one (0 to 11), the handle is pressed and dragged to that position, and let go there.
     RequestSlider { low: bool, position: Option<u32> },
+    /// Puts the mouse over a part of the open blueprint window (see [`BlueprintSpot`]).
+    Blueprint(BlueprintSpot),
     /// Puts the mouse over a part of the open "Change logistic group" dialog (see [`GroupSpot`]).
     GroupField(GroupSpot),
     /// Puts the mouse over a group's row (`row`) or bin (`delete`) in the open group dialog. The group is named NAME: ""
@@ -333,6 +355,7 @@ impl fmt::Display for Step {
                     None => write!(f, "request_slider {part} over"),
                 }
             }
+            Step::Blueprint(spot) => write!(f, "blueprint {}", blueprint_spot_name(*spot)),
             Step::GroupField(spot) => write!(f, "group_field {}", group_spot_name(*spot)),
             Step::Quality(name) => write!(f, "quality {name}"),
             Step::Comparator(ComparatorSpot::Dropdown) => write!(f, "comparator open"),
@@ -490,6 +513,55 @@ fn request_spot(value: &Value) -> Result<RequestSpot> {
         Some("max") => Ok(RequestSpot::Max),
         Some("confirm") => Ok(RequestSpot::Confirm),
         _ => bail!("request_field needs \"min\", \"max\" or \"confirm\""),
+    }
+}
+
+/// A `blueprint` step's part: a word, and for the icon, component and filter a number from 1 after it ("icon 2").
+fn blueprint_spot(value: &Value) -> Result<BlueprintSpot> {
+    let text = value.as_str().context("blueprint needs a part's name")?;
+    let mut words = text.split_whitespace();
+    let word = words.next().unwrap_or("");
+    let number = match words.next() {
+        Some(n) => Some(n.parse::<usize>().ok().filter(|n| *n >= 1).context("blueprint needs a number from 1")?),
+        None => None,
+    };
+    Ok(match (word, number) {
+        ("name", None) => BlueprintSpot::Name,
+        ("pencil", None) => BlueprintSpot::Pencil,
+        ("text", None) => BlueprintSpot::Text,
+        ("icon", Some(n)) if n <= 4 => BlueprintSpot::Icon(n as u32),
+        ("component", Some(n)) => BlueprintSpot::Component(n - 1),
+        ("filter", Some(n)) => BlueprintSpot::Filter(n - 1),
+        ("new-contents", None) => BlueprintSpot::NewContents,
+        ("copy", None) => BlueprintSpot::Copy,
+        ("delete", None) => BlueprintSpot::Delete,
+        ("confirm", None) => BlueprintSpot::Confirm,
+        ("close", None) => BlueprintSpot::Close,
+        ("back", None) => BlueprintSpot::Back,
+        ("discard", None) => BlueprintSpot::Discard,
+        _ => bail!(
+            "blueprint needs name, pencil, text, icon N (1 to 4), component N, filter N, new-contents, copy, delete, \
+             confirm, close, back or discard"
+        ),
+    })
+}
+
+/// The words a blueprint part is named by in the log (its number after it, where it has one).
+fn blueprint_spot_name(spot: BlueprintSpot) -> String {
+    match spot {
+        BlueprintSpot::Name => "name".into(),
+        BlueprintSpot::Pencil => "pencil".into(),
+        BlueprintSpot::Text => "text".into(),
+        BlueprintSpot::Icon(n) => format!("icon {n}"),
+        BlueprintSpot::Component(i) => format!("component {}", i + 1),
+        BlueprintSpot::Filter(i) => format!("filter {}", i + 1),
+        BlueprintSpot::NewContents => "new-contents".into(),
+        BlueprintSpot::Copy => "copy".into(),
+        BlueprintSpot::Delete => "delete".into(),
+        BlueprintSpot::Confirm => "confirm".into(),
+        BlueprintSpot::Close => "close".into(),
+        BlueprintSpot::Back => "back".into(),
+        BlueprintSpot::Discard => "discard".into(),
     }
 }
 
@@ -655,6 +727,7 @@ fn parse_step(v: &Value) -> Result<Step> {
             };
             Step::RequestSlider { low, position }
         }
+        "blueprint" => Step::Blueprint(blueprint_spot(value)?),
         "group_field" => Step::GroupField(group_spot(value)?),
         "group" => {
             let pair = value.as_array().filter(|a| a.len() == 2).context("group needs [NAME, \"row\"|\"delete\"]")?;
@@ -1211,5 +1284,33 @@ mod tests {
         assert_eq!(Step::Press(Control::Build).to_string(), "press build");
         assert_eq!(Step::Mouse([-60.5, -80.5]).to_string(), "mouse -60.5,-80.5");
         assert_eq!(Step::Shift(false).to_string(), "shift off");
+    }
+
+    #[test]
+    fn blueprint_steps_name_their_parts_and_numbers_from_one() {
+        let text = r#"{"steps": [
+            {"blueprint": "name"}, {"blueprint": "icon 2"}, {"blueprint": "component 1"},
+            {"blueprint": "filter 3"}, {"blueprint": "new-contents"}, {"blueprint": "discard"}
+        ]}"#;
+        let script = Script::parse(text).unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                Step::Blueprint(BlueprintSpot::Name),
+                Step::Blueprint(BlueprintSpot::Icon(2)),
+                Step::Blueprint(BlueprintSpot::Component(0)),
+                Step::Blueprint(BlueprintSpot::Filter(2)),
+                Step::Blueprint(BlueprintSpot::NewContents),
+                Step::Blueprint(BlueprintSpot::Discard),
+            ]
+        );
+        assert_eq!(Step::Blueprint(BlueprintSpot::Component(0)).to_string(), "blueprint component 1");
+        for bad in [
+            r#"{"steps": [{"blueprint": "icon 5"}]}"#,
+            r#"{"steps": [{"blueprint": "icon"}]}"#,
+            r#"{"steps": [{"blueprint": "name 1"}]}"#,
+        ] {
+            assert!(Script::parse(bad).is_err(), "{bad}");
+        }
     }
 }
