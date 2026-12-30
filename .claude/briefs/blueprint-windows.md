@@ -77,6 +77,13 @@ The stand-in for the game loses what these tests need: its `get_blueprint_entiti
 
 **Acceptance:** `PYTHON=/usr/bin/python3 tools/run-tests.sh` (about 5 minutes; `lupa` must be on `PYTHONPATH`) passes but for the 18 known failures in `tools/mock_server/test_mock_server.py`. `bp_look`, `copy` and `clip` without the new fields are byte for byte as before.
 
+Measured in the game with these calls: after `set_blueprint_entities(kept, false)` with a pole taken out, the other poles, their renumbered wires, the floors, the name, the description, the icons and the grid are as they should be, and `blueprint_snap_to_grid = nil` turns the grid off.
+
+### BW0, second commit: after its review
+
+1. **Trains:** `stock_connections` of a locomotive or wagon (a `BlueprintRollingStockConnection`: `stock`, `front`, `back`) also holds entity numbers. `renumbered()` maps all three to the new numbers; a neighbour taken out becomes nil. Test: a belt, a locomotive and a wagon joined, the belt taken out: both still name each other by the new numbers; and the wagon taken out: the locomotive has no neighbour.
+2. The mock server's `bp_open` also sends the `clip` after `bpw`, if it has the blueprint's entities at hand as `bp_look` would; else a comment says what is missing, `bp_save` too.
+
 ## BW1: the client's data
 
 `client/crates/assets/src/{gui,install}.rs`, `client/crates/protocol/src/{lib,messages}.rs`, `client/crates/app/src/{picker,area,game,main}.rs` (the last three only as far as they must compile and pass the new parts on). One commit. Nothing on the screen changes.
