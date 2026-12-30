@@ -73,3 +73,28 @@ From step 4b-1: Shift+drag with the copy tool opens the new blueprint's window, 
 **Tests** (slice 03, beside the ones for `bp_look`): `bp_open` on a blueprint with a name, a description, two icons, a grid, an entity with modules and a tile, and on an empty slot; `en` and `tn` match across two parts; `bp_look` has neither; `bp_save` with a new name and icon; with a removed entity in the middle of three wired ones (the wires renumbered, the row of the removed one gone); with everything removed (refused, unchanged); with no icon (refused, unchanged); `to: -1` leaves the slot alone and keeps the copy (`lib_keep`), and with a full inventory and another kept one it is refused; `copy` into a slot keeps the icons; `import_into` with a temporary library stack and a bad string leaves the stack there.
 
 **Acceptance:** `tools/run-tests.sh` passes but for the 18 known failures in `tools/mock_server/test_mock_server.py`. `bp_look`, `copy` and `clip` without the new fields are byte for byte as before.
+
+## BW1: the client's data
+
+`client/crates/assets/src/{gui,install}.rs`, `client/crates/protocol/src/{lib,messages}.rs`, `client/crates/app/src/{picker,area,game,main}.rs` (the last three only as far as they must compile and pass the new parts on). One commit. Nothing on the screen changes.
+
+1. **Signals in `GuiDb`:** `signals: Vec<ItemPlace>` and `signal_icons: HashMap<String, Vec<Layer>>`, both keyed `KIND/NAME` with `KIND` one of `item`, `fluid`, `virtual`, because an item and a fluid may share a name. A `pub fn signal_key(kind: &str, name: &str) -> String` makes the key, and `pub fn signal_parts(key: &str) -> Option<(&str, &str)>` splits it at the first `/`. `signals` holds every item of `items`, every fluid of `fluids`, and every `virtual-signal` prototype by the rules of `fluid_place` (hidden and parameters left out), whose missing subgroup is `virtual-signal`; their `name` is the key. `signal_icons` holds the icons of **all** items, fluids and virtual signals that have one, hidden ones too, since a blueprint may already use one. The game's picker also has tabs for enemies, environment and others; those come later.
+2. **Words:** `virtual-signal` joins the kinds in `ensure_words`. A cached words file without that kind is made again: `cached_words_readable` also asks for it.
+3. **Picker:** `Source::Signals` (index 3), with `signal_icons`, `signals`, and the shape of `Items`. Every array over the sources grows to four.
+4. **Commands** (`protocol/src/lib.rs`), wire forms as in BW0:
+   - `BlueprintOpen { q: u32, slot: i32 }` (`bp_open`);
+   - `BlueprintSave { q: u32, slot: i32, copy: bool, state: BlueprintState }` (`bp_save`; `copy` is `to: -1`);
+   - `BlueprintDelete { slot: i32 }` (`bp_del`);
+   - `BlueprintInto { slot: i32, area: [f64; 4] }` (`copy` with `cut: 0`, `bp: 1`, `to: slot`).
+   - `BlueprintState { name: String, text: String, icons: Vec<BlueprintIcon>, grid: Option<BlueprintGrid>, removed: Vec<u32>, removed_tiles: Vec<u32> }`; `BlueprintIcon { index: u32, kind: String, name: String, quality: String }` ("normal" isn't sent); `BlueprintGrid { size: [i32; 2], absolute: bool, position: Option<[i32; 2]> }`. The two removed lists are sorted and sent as ranges `[a, b, ...]` by a small `pub fn ranges(numbers: &[u32]) -> Vec<u32>` (no duplicates).
+   - Each gets its line in `area::command_line`.
+5. **Messages** (`messages.rs`):
+   - `ServerMsg::BlueprintInfo(BlueprintInfo)` from `bpw`: `q`, `slot`, `missing: bool` (`no`), `name`, `text`, `icons`, `grid`, `entity_items: Vec<(u32, String, u32)>` (`pl`), `tile_items: Vec<(String, String, u32)>` (`tpl`), `modules: Vec<(u32, String, u32, String)>` (`mods`), `cut: bool`;
+   - `ServerMsg::BlueprintOk(BlueprintOk)` from `bp_ok`: `q`, `slot`, `refused: bool` (`no`), `new: bool`;
+   - `Clip` gets `numbers: Vec<u32>` (`en`) and `tile_numbers: Vec<u32>` (`tn`), empty when missing; `area::gather` joins the parts' lists as it joins the rows.
+   - An empty Lua table arrives as `[]` or `{}`: both read as empty, as for the other lists.
+   - `game.rs` logs the two new messages with `log::debug!` and drops them until BW2.
+
+Tests: `signals` and `signal_icons` from a small dump with an item and a fluid of the same name, a hidden virtual signal and one without a subgroup; the key and its parts; the wire form of each command, with and without a grid, name and quality; `ranges` of `[]`, `[3]`, `[1, 2, 3, 7, 9, 10]`; each message read, `no` and the missing fields too; numbers joined over two parts.
+
+**Acceptance:** `cargo fmt --check`, `cargo clippy --workspace --all-targets` without warnings, `cargo test --workspace`.
