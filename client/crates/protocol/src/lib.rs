@@ -535,6 +535,9 @@ pub struct BlueprintState {
     pub removed: Vec<u32>,
     /// The tile places (as the window's preview names them) to take out, in any order.
     pub removed_tiles: Vec<u32>,
+    /// Whole tiles to move the kept things by (`mv`), so that the grid's frame becomes the blueprint's origin. `[0, 0]`
+    /// when nothing moves.
+    pub shift: [i32; 2],
 }
 
 /// One of a blueprint's icons: its place (1 to 4), its signal's kind (`item`, `fluid` or `virtual`), its name and its
@@ -1126,6 +1129,9 @@ fn blueprint_save_json(q: u32, slot: i32, copy: bool, state: &BlueprintState) ->
     let removed_tiles = ranges(&state.removed_tiles);
     if !removed_tiles.is_empty() {
         m["rt"] = json!(removed_tiles);
+    }
+    if state.shift != [0, 0] {
+        m["mv"] = json!(state.shift);
     }
     m
 }
@@ -1740,6 +1746,16 @@ mod tests {
                 "re": [3, 5, 9, 9], "rt": [7, 7]
             })]
         );
+    }
+
+    #[test]
+    fn a_save_moves_the_kept_things_by_its_shift_only_when_there_is_one() {
+        let moved = BlueprintState { shift: [196, -3], ..BlueprintState::default() };
+        let value = &command_json(&Command::BlueprintSave { q: 2, slot: 1, copy: false, state: moved })[0];
+        assert_eq!(value["mv"], json!([196, -3]));
+        let still = BlueprintState::default();
+        let value = &command_json(&Command::BlueprintSave { q: 2, slot: 1, copy: false, state: still })[0];
+        assert!(value.get("mv").is_none(), "a zero shift is left out");
     }
 
     #[test]

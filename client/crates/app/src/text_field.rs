@@ -7,12 +7,14 @@ use winit::keyboard::ModifiersState;
 
 use crate::crafting;
 
-/// Which characters a field takes: any (not control characters), digits, or digits and one point.
+/// Which characters a field takes: any (not control characters), digits, digits and one point, or a whole number:
+/// digits, and a minus sign only as the first character.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Allowed {
     Any,
     Digits,
     DigitsAndPoint,
+    Signed,
 }
 
 /// How a field's limit counts its text: in characters, or in bytes (a group's name is at most 200 bytes).
@@ -84,6 +86,7 @@ impl TextField {
             Allowed::Any => true,
             Allowed::Digits => c.is_ascii_digit(),
             Allowed::DigitsAndPoint => c.is_ascii_digit() || (c == '.' && !text.contains('.')),
+            Allowed::Signed => c.is_ascii_digit() || (c == '-' && text.is_empty()),
         }
     }
 
@@ -132,6 +135,15 @@ mod tests {
         assert_eq!(f.text, "123", "a letter is not typed");
         f.type_text("4567890123");
         assert_eq!(f.text, "123456789", "at most nine");
+    }
+
+    #[test]
+    fn a_whole_number_takes_digits_and_a_minus_sign_only_first() {
+        let mut f = TextField::with_text(String::new(), 5, Count::Chars, Allowed::Signed);
+        f.type_text("-1a2-3");
+        assert_eq!(f.text, "-123", "a minus sign only as the first character, and no letters");
+        f.type_text("4567");
+        assert_eq!(f.text, "-1234", "five characters at most, the sign included");
     }
 
     #[test]

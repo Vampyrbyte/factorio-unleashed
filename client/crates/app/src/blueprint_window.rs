@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use unleashed_assets::Words;
 use unleashed_assets::gui::{ButtonFontColours, ButtonStyle, FontStyle, GuiDb, Look, signal_key};
 use unleashed_protocol::{
-    BlueprintIcon, BlueprintInfo, BlueprintOk, BlueprintState, Clip, Command, ItemId, QualityInfo, Recipe,
+    BlueprintGrid, BlueprintIcon, BlueprintInfo, BlueprintOk, BlueprintState, Clip, Command, ItemId, QualityInfo,
+    Recipe,
 };
 use unleashed_render::{Renderer, UiQuad};
 use winit::event::MouseButton;
@@ -164,6 +165,61 @@ pub fn icon_slot(index: u32) -> [f64; 4] {
     [ICON_SLOTS_X + ICON_SLOT * (index - 1) as f64, ICON_SLOTS_TOP, ICON_SLOT, ICON_SLOT]
 }
 
+/// The tick box's row, "Snap to grid": its box and words take clicks from x 28 to 150, 18 high about the row's middle.
+fn grid_tick_rect() -> [f64; 4] {
+    [28.0, SNAP_LABEL - 9.0, 122.0, 18.0]
+}
+
+/// A radio button's row, absolute or relative: its button and words take clicks from x 29 to 150, 18 high about the
+/// row's middle.
+fn grid_radio_rect(absolute: bool) -> [f64; 4] {
+    let middle = if absolute { GRID_ABSOLUTE_MIDDLE } else { GRID_RELATIVE_MIDDLE };
+    [29.0, middle - 9.0, 121.0, 18.0]
+}
+
+/// A grid number field's place: the middle of its row and its column (0 the left one, 1 the right). None for the
+/// name and the description.
+fn grid_field_place(field: Field) -> Option<(f64, usize)> {
+    match field {
+        Field::GridWidth => Some((GRID_SIZE_MIDDLE, 0)),
+        Field::GridHeight => Some((GRID_SIZE_MIDDLE, 1)),
+        Field::GridX => Some((GRID_POSITION_MIDDLE, 0)),
+        Field::GridY => Some((GRID_POSITION_MIDDLE, 1)),
+        Field::AbsX => Some((GRID_ABSOLUTE_MIDDLE, 0)),
+        Field::AbsY => Some((GRID_ABSOLUTE_MIDDLE, 1)),
+        Field::Name | Field::Text => None,
+    }
+}
+
+/// A grid number field's rectangle (see `grid_field_place`), or None for the name and the description.
+fn grid_field_rect(field: Field) -> Option<[f64; 4]> {
+    let (middle, column) = grid_field_place(field)?;
+    Some([GRID_COLUMNS[column], middle - GRID_FIELD[1] / 2.0, GRID_FIELD[0], GRID_FIELD[1]])
+}
+
+/// A grid number field's number: its text as a whole number, and 0 for a blank one or a lone minus sign.
+fn number(field: &TextField) -> i32 {
+    field.text.parse().unwrap_or(0)
+}
+
+/// Puts `value` into a number field, not selected.
+fn put_number(field: &mut TextField, value: i32) {
+    field.text = value.to_string();
+    field.selected = false;
+}
+
+/// Blanks a field: no text, not selected.
+fn clear_field(field: &mut TextField) {
+    field.text.clear();
+    field.selected = false;
+}
+
+/// The contents' top left in the blueprint's own coordinates, rounded. The blueprint's origin lies `origin / 256` tiles
+/// from the contents' middle (fixed point), so the top left is `-origin / 256` less half the footprint.
+fn corner_of(clip: &Clip) -> [i32; 2] {
+    [0, 1].map(|a| (-(clip.origin[a] as f64) / 256.0 - f64::from(clip.size[a]) / 2.0).round() as i32)
+}
+
 /// The top of the filters' section with `rows` rows of components.
 fn filters_top(rows: usize) -> f64 {
     COMPONENTS_TOP + COMPONENTS_HEIGHT + ROW_GROWTH * rows.saturating_sub(1) as f64 + SECTION_GAP
@@ -180,11 +236,17 @@ pub enum Button {
     Delete,
 }
 
-/// Which text field has the keyboard.
+/// Which text field has the keyboard: the name, the description, or one of the grid's six numbers (see `GridForm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     Name,
     Text,
+    GridWidth,
+    GridHeight,
+    GridX,
+    GridY,
+    AbsX,
+    AbsY,
 }
 
 /// The kinds of the filters section: the modules, the entities and the floors.
@@ -197,7 +259,8 @@ pub enum Kind {
 
 /// What the mouse is over in the window: a button, the name or its pencil, an icon slot (1 to 4), the description,
 /// a component, a filter's tick box, the green button, the preview (with the thing under the mouse, an index into
-/// `Open::things`, if any), or the window elsewhere. In the confirmation, its two buttons or elsewhere in it.
+/// `Open::things`, if any), or the window elsewhere. In the confirmation, its two buttons or elsewhere in it. In the
+/// snap to grid section: its tick box, a radio button (true for absolute), or one of the grid's number fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     Close,
@@ -207,6 +270,9 @@ pub enum Hit {
     Description,
     Component(usize),
     Kind(Kind),
+    GridTick,
+    Radio(bool),
+    Number(Field),
     Preview(Option<usize>),
     Confirm,
     Frame,
@@ -228,6 +294,9 @@ pub enum Outcome {
     NewContents(Command),
     /// The blueprint has no icon: a notice at the cursor, and the window stays.
     NoIcon,
+    /// The snap to grid can't be saved as it is: the notice `key` (with `number` for its `__1__`) at the cursor, and the
+    /// window stays (see `Open::refusal`).
+    Refused { key: &'static str, number: i32 },
     /// Open the signal picker for the icon slot (1 to 4).
     OpenPicker(u32),
 }
@@ -269,8 +338,42 @@ pub struct PreviewThing {
     pub sel: [f64; 4],
 }
 
+/// The snap to grid part of the window: whether the grid is on, whether its snapping is absolute, and the numbers as
+/// they are typed. `w` and `h` are the grid's size, `x` and `y` its grid position (the frame's top left seen from the
+/// contents' top left), and `ax` and `ay` its absolute position (the frame's top left in the blueprint's coordinates,
+/// modulo the size). The absolute position is blank while the snapping is relative.
+#[derive(Debug, Clone)]
+pub struct GridForm {
+    pub on: bool,
+    pub absolute: bool,
+    pub w: TextField,
+    pub h: TextField,
+    pub x: TextField,
+    pub y: TextField,
+    pub ax: TextField,
+    pub ay: TextField,
+}
+
+impl GridForm {
+    /// The form with every number blank and the grid off.
+    fn blank() -> Self {
+        let number = || TextField::with_text(String::new(), GRID_DIGITS, Count::Chars, Allowed::Signed);
+        Self {
+            on: false,
+            absolute: false,
+            w: number(),
+            h: number(),
+            x: number(),
+            y: number(),
+            ax: number(),
+            ay: number(),
+        }
+    }
+}
+
 /// The blueprint window's state. `start` is what was read, `state` what it becomes; the name and the description are
-/// in their fields while the window is open (see `current`). Nothing is written before a save.
+/// in their fields while the window is open, and the grid and its shift come from `grid` (see `current`). Nothing is
+/// written before a save.
 #[derive(Debug, Clone)]
 pub struct Open {
     /// The blueprint's main slot, or -1 for a new one.
@@ -294,6 +397,11 @@ pub struct Open {
     pub button_w: f64,
     /// The things drawn in the preview, set when the window opens (empty until then).
     pub things: Vec<PreviewThing>,
+    /// The snap to grid form (see `GridForm`).
+    pub grid: GridForm,
+    /// Whether the blueprint's things sit on rails (every second tile): ticking the grid then takes its odd steps and
+    /// sizes (see `toggle_grid`). Set when the window opens; false until then.
+    pub rails: bool,
     pieces: Vec<Piece>,
 }
 
@@ -304,17 +412,34 @@ impl Open {
         let mut icons: Vec<BlueprintIcon> =
             info.icons.iter().filter(|i| (1..=ICONS).contains(&i.index)).cloned().collect();
         icons.sort_by_key(|i| i.index);
+        // The grid and the shift are not in `state`: `current` works them out from the grid form.
         let state = BlueprintState {
             name: info.name.clone(),
             text: info.text.clone(),
             icons,
-            grid: info.grid.clone(),
+            grid: None,
             removed: Vec::new(),
             removed_tiles: Vec::new(),
+            shift: [0, 0],
         };
         let pieces = pieces_of(&info, &clip);
         let components = components_of(&pieces, items, qualities);
-        Self {
+        let corner = corner_of(&clip);
+        let mut grid = GridForm::blank();
+        if let Some(read) = &info.grid {
+            grid.on = true;
+            grid.absolute = read.absolute;
+            put_number(&mut grid.w, read.size[0]);
+            put_number(&mut grid.h, read.size[1]);
+            put_number(&mut grid.x, -corner[0]);
+            put_number(&mut grid.y, -corner[1]);
+            if read.absolute {
+                let position = read.position.unwrap_or([0, 0]);
+                put_number(&mut grid.ax, position[0]);
+                put_number(&mut grid.ay, position[1]);
+            }
+        }
+        let mut open = Self {
             slot: info.slot,
             name: TextField::with_text(info.name.clone(), NAME_BYTES, Count::Bytes, Allowed::Any),
             text: TextField::with_text(info.text.clone(), TEXT_BYTES, Count::Bytes, Allowed::Any),
@@ -327,10 +452,15 @@ impl Open {
             name_w: 0.0,
             button_w: 0.0,
             things: Vec::new(),
+            grid,
+            rails: false,
             pieces,
             info,
             clip,
-        }
+        };
+        // What was read, as the window's own state gives it: an untouched window is not changed.
+        open.start = open.current();
+        open
     }
 
     /// Whether the blueprint is a new one (no main slot).
@@ -441,6 +571,145 @@ impl Open {
         }
     }
 
+    /// The contents' top left in the blueprint's coordinates (see `corner_of`).
+    fn corner(&self) -> [i32; 2] {
+        corner_of(&self.clip)
+    }
+
+    /// The grid's size from its fields (0 for a blank one).
+    fn grid_size(&self) -> [i32; 2] {
+        [number(&self.grid.w), number(&self.grid.h)]
+    }
+
+    /// The grid position from its fields.
+    fn grid_position(&self) -> [i32; 2] {
+        [number(&self.grid.x), number(&self.grid.y)]
+    }
+
+    /// The absolute position from its fields.
+    fn absolute_position(&self) -> [i32; 2] {
+        [number(&self.grid.ax), number(&self.grid.ay)]
+    }
+
+    /// The grid as the state holds it: its size, and its absolute position when absolute. None with the grid off.
+    fn grid_now(&self) -> Option<BlueprintGrid> {
+        self.grid.on.then(|| BlueprintGrid {
+            size: self.grid_size(),
+            absolute: self.grid.absolute,
+            position: self.grid.absolute.then(|| self.absolute_position()),
+        })
+    }
+
+    /// The whole tiles the kept things move by on saving: the grid position's frame goes to the blueprint's origin, so
+    /// the contents move by the position less the corner, negated. `[0, 0]` with the grid off.
+    fn shift_now(&self) -> [i32; 2] {
+        if !self.grid.on {
+            return [0, 0];
+        }
+        let (corner, position) = (self.corner(), self.grid_position());
+        [0, 1].map(|a| -position[a] - corner[a])
+    }
+
+    /// Sets the absolute position from the grid position and the size: the frame's top left, the corner plus the
+    /// position, modulo the size (never negative). An axis with a size below 1 gets 0.
+    fn absolute_from_form(&mut self) {
+        let (corner, position, size) = (self.corner(), self.grid_position(), self.grid_size());
+        let at = [0, 1].map(|a| if size[a] < 1 { 0 } else { (corner[a] + position[a]).rem_euclid(size[a]) });
+        put_number(&mut self.grid.ax, at[0]);
+        put_number(&mut self.grid.ay, at[1]);
+    }
+
+    /// Ticks or unticks "Snap to grid". Ticking gives the contents' size, the grid position 0, 0 and absolute snapping.
+    /// With rails, an axis whose corner is odd takes the position -1 and the tile that goes with it, and every size is
+    /// rounded up to an even number. Unticking clears the fields.
+    pub fn toggle_grid(&mut self) {
+        if self.grid.on {
+            self.grid.on = false;
+            self.grid.absolute = false;
+            for field in [
+                &mut self.grid.w,
+                &mut self.grid.h,
+                &mut self.grid.x,
+                &mut self.grid.y,
+                &mut self.grid.ax,
+                &mut self.grid.ay,
+            ] {
+                clear_field(field);
+            }
+            return;
+        }
+        self.grid.on = true;
+        self.grid.absolute = true;
+        let corner = self.corner();
+        let mut sizes = [0; 2];
+        let mut positions = [0; 2];
+        for a in 0..2 {
+            let mut size = self.clip.size[a] as i32;
+            let position = if self.rails && corner[a] % 2 != 0 { -1 } else { 0 };
+            if self.rails {
+                size -= position;
+                size += size % 2;
+            }
+            sizes[a] = size;
+            positions[a] = position;
+        }
+        put_number(&mut self.grid.w, sizes[0]);
+        put_number(&mut self.grid.h, sizes[1]);
+        put_number(&mut self.grid.x, positions[0]);
+        put_number(&mut self.grid.y, positions[1]);
+        self.absolute_from_form();
+    }
+
+    /// Chooses absolute (true) or relative snapping. Nothing when the grid is off or the choice is the one there is.
+    /// Absolute works the absolute position out again; relative blanks it.
+    pub fn set_absolute(&mut self, absolute: bool) {
+        if !self.grid.on || self.grid.absolute == absolute {
+            return;
+        }
+        self.grid.absolute = absolute;
+        if absolute {
+            self.absolute_from_form();
+        } else {
+            clear_field(&mut self.grid.ax);
+            clear_field(&mut self.grid.ay);
+        }
+    }
+
+    /// A Shift + click in the preview with the grid on: the grid position becomes the tile clicked, counted from the
+    /// contents' top left (`floor(at + size / 2)`), less half the grid's size, on each axis. `at` is in tiles from the
+    /// contents' middle. Nothing else changes.
+    pub fn grid_click(&mut self, at: [f64; 2]) {
+        if !self.grid.on {
+            return;
+        }
+        let size = self.grid_size();
+        let position = [0, 1].map(|a| (at[a] + f64::from(self.clip.size[a]) / 2.0).floor() as i32 - size[a] / 2);
+        put_number(&mut self.grid.x, position[0]);
+        put_number(&mut self.grid.y, position[1]);
+    }
+
+    /// Why the save, copy or new contents can't be done with the grid as it is: the notice's key and its number, for
+    /// the first thing wrong, width or x before height or y. A width or height below 1 is refused with its value; with
+    /// rails a size or position that is odd is refused with 2. None with the grid off.
+    pub fn refusal(&self) -> Option<(&'static str, i32)> {
+        if !self.grid.on {
+            return None;
+        }
+        let (size, shift) = (self.grid_size(), self.shift_now());
+        for a in 0..2 {
+            if size[a] < 1 {
+                return Some((INVALID_GRID, size[a]));
+            }
+            if self.rails && size[a] % 2 != 0 {
+                return Some((GRID_SIZE_MULTIPLE, 2));
+            }
+            if self.rails && shift[a] % 2 != 0 {
+                return Some((GRID_POSITION_MULTIPLE, 2));
+            }
+        }
+        None
+    }
+
     /// Whether the window's state differs from what was read.
     pub fn changed(&self) -> bool {
         self.current() != self.start
@@ -474,13 +743,17 @@ impl Open {
     }
 
     /// The green button, or E (`from_key`). Nothing while waiting or asking, and for E while a field types. Without an
-    /// icon it is refused; otherwise the save is sent and the window waits for its answer.
+    /// icon, or with a grid that can't be saved (see `refusal`), it is refused; otherwise the save is sent and the
+    /// window waits for its answer.
     pub fn confirm(&mut self, from_key: bool) -> Outcome {
         if self.waiting || self.asking || (from_key && self.focus.is_some()) {
             return Outcome::Nothing;
         }
         if self.state.icons.is_empty() {
             return Outcome::NoIcon;
+        }
+        if let Some((key, number)) = self.refusal() {
+            return Outcome::Refused { key, number };
         }
         self.waiting = true;
         Outcome::Send(self.command(false))
@@ -528,23 +801,30 @@ impl Open {
         Outcome::Nothing
     }
 
-    /// Enter: ends the renaming. Nothing in the description.
+    /// Enter: ends the renaming and a grid's number. Nothing in the description.
     pub fn enter(&mut self) -> Outcome {
-        if !self.waiting && !self.asking && self.focus == Some(Field::Name) {
+        if !self.waiting && !self.asking && self.focus.is_some_and(|f| f != Field::Text) {
             self.focus = None;
         }
         Outcome::Nothing
     }
 
-    /// A header button. Copy and new contents need an icon; copy keeps the blueprint and closes, new contents sends the
-    /// save and then takes the blueprint tool for the slot. Upgrade, parametrise and export do nothing yet.
+    /// A header button. Copy and new contents need an icon and a grid that can be saved (see `refusal`); copy keeps the
+    /// blueprint and closes, new contents sends the save and then takes the blueprint tool for the slot. Upgrade,
+    /// parametrise and export do nothing yet.
     pub fn button(&self, button: Button) -> Outcome {
         if self.waiting || self.asking {
             return Outcome::Nothing;
         }
+        if matches!(button, Button::Copy | Button::NewContents) {
+            if self.state.icons.is_empty() {
+                return Outcome::NoIcon;
+            }
+            if let Some((key, number)) = self.refusal() {
+                return Outcome::Refused { key, number };
+            }
+        }
         match button {
-            Button::Copy if self.state.icons.is_empty() => Outcome::NoIcon,
-            Button::NewContents if self.state.icons.is_empty() => Outcome::NoIcon,
             Button::Copy => Outcome::Close(Some(self.command(true))),
             Button::NewContents => Outcome::NewContents(self.command(false)),
             Button::Delete => Outcome::Close(Some(Command::BlueprintDelete { slot: self.slot })),
@@ -778,11 +1058,21 @@ impl Open {
         if let Some((kind, _)) = self.kind_boxes().into_iter().find(|(_, r)| inside(*r, p)) {
             return Some(Hit::Kind(kind));
         }
+        if inside(grid_tick_rect(), p) {
+            return Some(Hit::GridTick);
+        }
+        let radio = [true, false].into_iter().find(|&a| self.grid.on && inside(grid_radio_rect(a), p));
+        if let Some(absolute) = radio {
+            return Some(Hit::Radio(absolute));
+        }
+        let numbers = [Field::GridWidth, Field::GridHeight, Field::GridX, Field::GridY, Field::AbsX, Field::AbsY];
+        let on_field = |f: &Field| self.grid_field_open(*f) && grid_field_rect(*f).is_some_and(|r| inside(r, p));
+        if let Some(field) = numbers.into_iter().find(on_field) {
+            return Some(Hit::Number(field));
+        }
         let preview = self.preview_rect();
         if inside(preview, p) {
-            let scale = preview_scale(self.clip.size, preview);
-            let (middle_x, middle_y) = (preview[0] + preview[2] / 2.0, preview[1] + preview[3] / 2.0);
-            return Some(Hit::Preview(self.thing_at([(p.0 - middle_x) / scale, (p.1 - middle_y) / scale])));
+            return Some(Hit::Preview(self.thing_at(self.preview_tiles(p))));
         }
         if inside(self.confirm_button(), p) {
             return Some(Hit::Confirm);
@@ -790,15 +1080,24 @@ impl Open {
         Some(Hit::Frame)
     }
 
-    /// A press at `point` (screen pixels). A press anywhere but in the field that has the keyboard ends its focus first.
-    /// While waiting only the close button works; while asking only the confirmation's buttons do.
-    pub fn press(&mut self, point: (f64, f64), button: MouseButton, screen: (u32, u32), ui_scale: f64) -> Outcome {
+    /// A press at `point` (screen pixels), with Shift held or not. A press anywhere but in the field that has the
+    /// keyboard ends its focus first. While waiting only the close button works; while asking only the confirmation's
+    /// buttons do. Shift with a left click in the preview moves the grid rather than taking a thing out.
+    pub fn press(
+        &mut self,
+        point: (f64, f64),
+        button: MouseButton,
+        screen: (u32, u32),
+        ui_scale: f64,
+        shift: bool,
+    ) -> Outcome {
         let hit = self.hit(point, screen, ui_scale);
         let left = button == MouseButton::Left;
-        let keeps = matches!(
-            (self.focus, hit),
-            (Some(Field::Name), Some(Hit::Name)) | (Some(Field::Text), Some(Hit::Description))
-        );
+        let keeps = match (self.focus, hit) {
+            (Some(Field::Name), Some(Hit::Name)) | (Some(Field::Text), Some(Hit::Description)) => true,
+            (Some(focused), Some(Hit::Number(field))) => focused == field,
+            _ => false,
+        };
         if !keeps {
             self.focus = None;
         }
@@ -855,13 +1154,46 @@ impl Open {
                 self.toggle_kind(kind);
                 Outcome::Nothing
             }
-            Some(Hit::Preview(Some(i))) => {
-                self.preview_take(i, button);
+            Some(Hit::GridTick) if left => {
+                self.toggle_grid();
+                Outcome::Nothing
+            }
+            Some(Hit::Radio(absolute)) if left => {
+                self.set_absolute(absolute);
+                Outcome::Nothing
+            }
+            Some(Hit::Number(field)) => {
+                if left && self.focus != Some(field) {
+                    self.focus = Some(field);
+                    self.field_mut(field).focus();
+                }
+                Outcome::Nothing
+            }
+            Some(Hit::Preview(i)) => {
+                if shift && left {
+                    let at = self.preview_tiles(to_window(self.window(screen, ui_scale), point));
+                    self.grid_click(at);
+                } else if let Some(i) = i {
+                    self.preview_take(i, button);
+                }
                 Outcome::Nothing
             }
             Some(Hit::Confirm) if left => self.confirm(false),
             _ => Outcome::Nothing,
         }
+    }
+
+    /// A window point (interface pixels) as the preview's tiles from the copy's middle, at the preview's scale.
+    fn preview_tiles(&self, p: (f64, f64)) -> [f64; 2] {
+        let preview = self.preview_rect();
+        let scale = preview_scale(self.clip.size, preview);
+        let (middle_x, middle_y) = (preview[0] + preview[2] / 2.0, preview[1] + preview[3] / 2.0);
+        [(p.0 - middle_x) / scale, (p.1 - middle_y) / scale]
+    }
+
+    /// Whether a grid number field takes clicks and keys: with the grid on, and the absolute ones only when absolute.
+    fn grid_field_open(&self, field: Field) -> bool {
+        self.grid.on && (self.grid.absolute || !matches!(field, Field::AbsX | Field::AbsY))
     }
 
     /// The number of component rows: ten to a row, at least one.
@@ -879,12 +1211,24 @@ impl Open {
         match field {
             Field::Name => &mut self.name,
             Field::Text => &mut self.text,
+            Field::GridWidth => &mut self.grid.w,
+            Field::GridHeight => &mut self.grid.h,
+            Field::GridX => &mut self.grid.x,
+            Field::GridY => &mut self.grid.y,
+            Field::AbsX => &mut self.grid.ax,
+            Field::AbsY => &mut self.grid.ay,
         }
     }
 
-    /// The state as the window has it now: the fields' texts put in.
+    /// The state as the window has it now: the fields' texts put in, and the grid and its shift from the grid form.
     fn current(&self) -> BlueprintState {
-        BlueprintState { name: self.name.text.clone(), text: self.text.text.clone(), ..self.state.clone() }
+        BlueprintState {
+            name: self.name.text.clone(),
+            text: self.text.text.clone(),
+            grid: self.grid_now(),
+            shift: self.shift_now(),
+            ..self.state.clone()
+        }
     }
 
     /// The save command for the window's state: a copy (`copy`) or the save itself.
@@ -1031,6 +1375,20 @@ const ICON_LABEL: f64 = 98.0;
 const DESCRIPTION_LABEL: f64 = 210.0;
 const COMPONENTS_LABEL: f64 = 542.0;
 const SNAP_LABEL: f64 = 378.0;
+/// The middles of the snap to grid rows: the grid's size, its position, and the absolute and relative radio buttons.
+const GRID_SIZE_MIDDLE: f64 = 406.0;
+const GRID_POSITION_MIDDLE: f64 = 438.0;
+const GRID_ABSOLUTE_MIDDLE: f64 = 470.0;
+const GRID_RELATIVE_MIDDLE: f64 = 498.0;
+/// A grid number field: 39 by 27, in the left column at x 300 and the right one at x 389.
+const GRID_FIELD: [f64; 2] = [39.0, 27.0];
+const GRID_COLUMNS: [f64; 2] = [300.0, 389.0];
+/// The most characters a grid number takes, its sign included.
+const GRID_DIGITS: usize = 5;
+/// The notices for a grid that can't be saved, by their keys in the locale's top level (see `Outcome::Refused`).
+const INVALID_GRID: &str = "invalid-snap-to-grid-value";
+const GRID_SIZE_MULTIPLE: &str = "snap-to-grid-value-has-to-be-multiple";
+const GRID_POSITION_MULTIPLE: &str = "grid-position-value-has-to-be-multiple";
 /// The middle of the "Filters" label, under the section's top.
 const FILTERS_LABEL: f64 = 17.0;
 /// The space the description's text and a green button's word keep from their boxes' sides.
@@ -1776,7 +2134,7 @@ mod tests {
     /// A press at the centre of a window rectangle (interface pixels).
     fn click(open: &mut Open, rect: [f64; 4], button: MouseButton) -> Outcome {
         let point = at(open, rect);
-        open.press(point, button, SCREEN, 1.0)
+        open.press(point, button, SCREEN, 1.0, false)
     }
 
     fn left(open: &mut Open, rect: [f64; 4]) -> Outcome {
@@ -1789,7 +2147,7 @@ mod tests {
 
     /// A press at a screen point.
     fn tap(open: &mut Open, point: (f64, f64), button: MouseButton) -> Outcome {
-        open.press(point, button, SCREEN, 1.0)
+        open.press(point, button, SCREEN, 1.0, false)
     }
 
     /// The sample with no filters: no modules and no floors.
@@ -2046,6 +2404,7 @@ mod tests {
             grid: None,
             removed: vec![1],
             removed_tiles: Vec::new(),
+            shift: [0, 0],
         };
         assert_eq!(open.confirm(false), Outcome::Send(save(7, 3, false, expected)));
         assert!(open.waiting);
@@ -2450,5 +2809,211 @@ mod tests {
         let at = on_preview(&open, [0.0, 0.0]);
         tap(&mut open, at, MouseButton::Right);
         assert!(open.state.removed.is_empty());
+    }
+
+    /// The sample as a blueprint in slot 3 with one icon: its copy is 3 by 3 tiles with the origin at `origin` (fixed
+    /// point) from its middle, and the grid `grid`. The origin `[50048, 78720]` puts the copy's top left at (-197, -309)
+    /// in the blueprint's coordinates, and `[-384, -384]` at 0, 0.
+    fn with_copy(origin: [i64; 2], grid: Option<BlueprintGrid>) -> Open {
+        let (mut info, mut clip) = sample();
+        info.icons = vec![icon(1, "item", "iron-plate")];
+        info.grid = grid;
+        clip.size = [3, 3];
+        clip.origin = origin;
+        Open::new(info, clip, &items(), &qualities())
+    }
+
+    /// The six grid numbers' texts: width, height, X, Y, the absolute X and the absolute Y.
+    fn grid_texts(open: &Open) -> [&str; 6] {
+        [
+            &open.grid.w.text,
+            &open.grid.h.text,
+            &open.grid.x.text,
+            &open.grid.y.text,
+            &open.grid.ax.text,
+            &open.grid.ay.text,
+        ]
+    }
+
+    /// Ticks "Snap to grid" with a click on its box.
+    fn tick_grid(open: &mut Open) {
+        tap(open, at(open, grid_tick_rect()), MouseButton::Left);
+    }
+
+    #[test]
+    fn an_untouched_grid_is_not_changed_whatever_its_corner() {
+        let absolute = BlueprintGrid { size: [3, 3], absolute: true, position: Some([1, 0]) };
+        assert!(!with_copy([50048, 78720], Some(absolute.clone())).changed());
+        assert!(!with_copy([-384, -384], Some(absolute)).changed());
+        let relative = BlueprintGrid { size: [2, 2], absolute: false, position: None };
+        assert!(!with_copy([-384, -384], Some(relative)).changed());
+        let blank = BlueprintGrid { size: [3, 3], absolute: true, position: None };
+        assert!(!with_copy([-384, -384], Some(blank)).changed(), "an absolute grid without a position reads as 0, 0");
+        assert!(!with_copy([-384, -384], None).changed());
+    }
+
+    #[test]
+    fn ticking_gives_the_contents_size_and_their_corner_modulo_it() {
+        let mut open = with_copy([50048, 78720], None);
+        tick_grid(&mut open);
+        assert_eq!(grid_texts(&open), ["3", "3", "0", "0", "1", "0"]);
+        assert_eq!(open.current().grid, Some(BlueprintGrid { size: [3, 3], absolute: true, position: Some([1, 0]) }));
+        assert_eq!(open.current().shift, [197, 309], "the contents move so that the frame's corner is the origin");
+        open.set_absolute(false);
+        assert_eq!(&grid_texts(&open)[4..], &["", ""], "relative blanks the absolute position");
+        assert_eq!(open.current().grid.and_then(|g| g.position), None, "and sends no position");
+        open.set_absolute(true);
+        assert_eq!(&grid_texts(&open)[4..], &["1", "0"], "absolute works it out again");
+        tick_grid(&mut open);
+        assert!(!open.grid.on && grid_texts(&open).iter().all(|t| t.is_empty()), "unticking clears the fields");
+        assert!(!open.changed());
+    }
+
+    #[test]
+    fn a_grid_position_of_one_nought_moves_the_contents_by_196_309() {
+        let mut open = with_copy([50048, 78720], None);
+        tick_grid(&mut open);
+        open.grid.x.text = "1".into();
+        assert_eq!(open.current().shift, [196, 309]);
+        assert_eq!(open.current().grid.map(|g| g.position), Some(Some([1, 0])), "the absolute position stays");
+    }
+
+    #[test]
+    fn a_grid_number_takes_a_sign_and_five_characters() {
+        let mut open = with_copy([50048, 78720], None);
+        tick_grid(&mut open);
+        open.focus = Some(Field::GridX);
+        open.grid.x.focus();
+        open.typed("-");
+        assert_eq!(number(&open.grid.x), 0, "a lone minus sign is 0");
+        open.typed("12");
+        assert_eq!(open.grid.x.text, "-12");
+        open.typed("3-");
+        assert_eq!(open.grid.x.text, "-123", "a minus sign only comes first");
+        open.typed("4567");
+        assert_eq!(open.grid.x.text, "-1234", "five characters at most");
+        for _ in 0..5 {
+            open.backspace();
+        }
+        assert_eq!(number(&open.grid.x), 0, "a blank is 0");
+    }
+
+    #[test]
+    fn a_shift_click_in_the_preview_moves_the_grid_position_and_takes_nothing() {
+        let mut open = with_copy([50048, 78720], None);
+        tick_grid(&mut open);
+        let before = open.state.removed.clone();
+        // The tile (2, -1) counted from the contents' top left is what the point (0.7, -1.9) is in: the grid position
+        // is that less half the grid's size, (1, -2).
+        open.grid_click([0.7, -1.9]);
+        assert_eq!((open.grid.x.text.as_str(), open.grid.y.text.as_str()), ("1", "-2"));
+        assert_eq!(open.grid.ax.text, "1", "the absolute position doesn't change");
+        open.grid.x.text = "0".into();
+        open.grid.y.text = "0".into();
+        let point = on_preview(&open, [0.7, -1.9]);
+        open.press(point, MouseButton::Left, SCREEN, 1.0, true);
+        assert_eq!(open.current().shift, [196, 311]);
+        assert_eq!(open.state.removed, before, "Shift takes nothing out");
+    }
+
+    #[test]
+    fn the_grid_clicks_follow_the_grid_being_on_and_absolute() {
+        let mut open = with_copy([50048, 78720], None);
+        let width = grid_field_rect(Field::GridWidth).unwrap();
+        assert!(!matches!(open.hit(at(&open, width), SCREEN, 1.0), Some(Hit::Number(_))), "off: no number field");
+        assert!(!matches!(open.hit(at(&open, grid_radio_rect(true)), SCREEN, 1.0), Some(Hit::Radio(_))));
+        assert_eq!(open.hit(at(&open, grid_tick_rect()), SCREEN, 1.0), Some(Hit::GridTick));
+        tick_grid(&mut open);
+        assert_eq!(open.hit(at(&open, width), SCREEN, 1.0), Some(Hit::Number(Field::GridWidth)));
+        assert_eq!(open.hit(at(&open, grid_radio_rect(false)), SCREEN, 1.0), Some(Hit::Radio(false)));
+        let relative = at(&open, grid_radio_rect(false));
+        tap(&mut open, relative, MouseButton::Left);
+        let absolute_x = grid_field_rect(Field::AbsX).unwrap();
+        assert!(
+            !matches!(open.hit(at(&open, absolute_x), SCREEN, 1.0), Some(Hit::Number(_))),
+            "relative: no absolute field"
+        );
+        let width_at = at(&open, width);
+        tap(&mut open, width_at, MouseButton::Left);
+        assert_eq!(open.focus, Some(Field::GridWidth), "a click on a number gives it the keyboard");
+    }
+
+    #[test]
+    fn a_grid_that_cannot_be_saved_is_refused_by_its_first_fault() {
+        let mut open = with_copy([50048, 78720], None);
+        tick_grid(&mut open);
+        assert_eq!(open.refusal(), None);
+        open.grid.w.text = "0".into();
+        assert_eq!(open.refusal(), Some((INVALID_GRID, 0)));
+        open.grid.w.text = "-2".into();
+        open.grid.h.text = "0".into();
+        assert_eq!(open.refusal(), Some((INVALID_GRID, -2)), "the width before the height");
+        assert_eq!(open.confirm(false), Outcome::Refused { key: INVALID_GRID, number: -2 });
+        assert!(!open.waiting, "a refusal sends nothing and waits for nothing");
+        assert_eq!(open.button(Button::Copy), Outcome::Refused { key: INVALID_GRID, number: -2 });
+        assert_eq!(open.button(Button::NewContents), Outcome::Refused { key: INVALID_GRID, number: -2 });
+        assert_eq!(open.button(Button::Export), Outcome::Nothing, "export is not refused");
+        open.grid.w.text = "3".into();
+        open.grid.h.text = "3".into();
+        open.toggle_grid();
+        assert_eq!(open.refusal(), None, "with the grid off nothing is refused");
+    }
+
+    #[test]
+    fn with_no_icon_the_no_icon_notice_comes_before_a_refusal() {
+        let mut open = with_copy([50048, 78720], None);
+        tick_grid(&mut open);
+        open.grid.w.text = "0".into();
+        open.state.icons.clear();
+        assert_eq!(open.confirm(false), Outcome::NoIcon);
+        assert_eq!(open.button(Button::Copy), Outcome::NoIcon);
+        assert_eq!(open.button(Button::NewContents), Outcome::NoIcon);
+    }
+
+    #[test]
+    fn with_rails_a_tick_takes_the_odd_position_and_even_sizes() {
+        let mut open = with_copy([50048, 78720], None);
+        open.rails = true;
+        tick_grid(&mut open);
+        assert_eq!(&grid_texts(&open)[..4], &["4", "4", "-1", "-1"], "odd corners: position -1, the tile added");
+        assert_eq!(open.refusal(), None, "an even size and an even shift are saved");
+        assert_eq!(open.current().shift, [198, 310]);
+        open.grid.w.text = "3".into();
+        assert_eq!(open.refusal(), Some((GRID_SIZE_MULTIPLE, 2)));
+        open.grid.w.text = "4".into();
+        open.grid.x.text = "0".into();
+        assert_eq!(open.refusal(), Some((GRID_POSITION_MULTIPLE, 2)), "an odd shift");
+        let mut even = with_copy([-384, -384], None);
+        even.rails = true;
+        tick_grid(&mut even);
+        assert_eq!(&grid_texts(&even)[..4], &["4", "4", "0", "0"], "an even corner keeps 0 and rounds the size up");
+    }
+
+    #[test]
+    fn enter_and_escape_let_go_of_a_grid_number_and_an_untouched_grid_closes() {
+        let mut open = with_copy([50048, 78720], None);
+        tick_grid(&mut open);
+        open.focus = Some(Field::GridX);
+        open.enter();
+        assert_eq!(open.focus, None);
+        open.focus = Some(Field::Text);
+        open.enter();
+        assert_eq!(open.focus, Some(Field::Text), "Enter keeps the keyboard in the description");
+        open.focus = Some(Field::AbsY);
+        assert_eq!(open.escape(), Outcome::Nothing);
+        assert_eq!(open.focus, None);
+        let mut untouched =
+            with_copy([50048, 78720], Some(BlueprintGrid { size: [3, 3], absolute: true, position: None }));
+        assert_eq!(untouched.start, untouched.current());
+        assert_eq!(untouched.escape(), Outcome::Close(None), "an untouched window closes at once");
+    }
+
+    #[test]
+    fn choosing_the_absolute_radio_again_keeps_the_absolute_position() {
+        let mut open = with_copy([50048, 78720], None);
+        tick_grid(&mut open);
+        open.grid.ax.text = "7".into();
+        open.set_absolute(true);
+        assert_eq!(open.grid.ax.text, "7", "a click on the chosen radio button does nothing");
     }
 }

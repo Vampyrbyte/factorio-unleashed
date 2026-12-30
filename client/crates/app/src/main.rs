@@ -4222,6 +4222,17 @@ impl App {
         self.notice = Some(ui::Notice::new(text, (self.cursor.x, self.cursor.y), Instant::now()));
     }
 
+    /// A notice at the cursor for a grid that can't be saved: the word `key` at the top of the locale, with `number` for
+    /// its `__1__`.
+    fn blueprint_refused(&mut self, key: &str, number: i32) {
+        let text = self
+            .game
+            .as_ref()
+            .and_then(|g| g.words())
+            .map_or_else(String::new, |w| w.ui("", key).to_string().replace("__1__", &number.to_string()));
+        self.notice = Some(ui::Notice::new(text, (self.cursor.x, self.cursor.y), Instant::now()));
+    }
+
     /// The hand's item goes home, as the tool keys do it, before the blueprint tool takes a slot or the library stack.
     fn hand_home(&mut self) {
         if let Some(game) = self.game.as_mut() {
@@ -4430,6 +4441,10 @@ impl App {
                 self.blueprint_notice("blueprint-icons-empty-error");
                 self.blueprint = Some(open);
             }
+            BlueprintOutcome::Refused { key, number } => {
+                self.blueprint_refused(key, number);
+                self.blueprint = Some(open);
+            }
             BlueprintOutcome::OpenPicker(index) => {
                 self.blueprint_picker(&open, index);
                 self.blueprint = Some(open);
@@ -4472,8 +4487,8 @@ impl App {
         }
     }
 
-    /// A press in the blueprint window, with `button`: the window's outcome of it.
-    fn blueprint_press(&mut self, button: MouseButton) {
+    /// A press in the blueprint window, with `button` (and Shift held or not): the window's outcome of it.
+    fn blueprint_press(&mut self, button: MouseButton, shift: bool) {
         let Some(mut open) = self.blueprint.take() else { return };
         let point = (self.cursor.x, self.cursor.y);
         let (Some(renderer), Some(window)) = (self.renderer.as_ref(), self.window.as_ref()) else {
@@ -4482,7 +4497,7 @@ impl App {
         };
         let (screen, scale) = (renderer.size(), window.scale_factor());
         let on_close = open.hit(point, screen, scale) == Some(blueprint_window::Hit::Close);
-        let outcome = open.press(point, button, screen, scale);
+        let outcome = open.press(point, button, screen, scale, shift);
         self.blueprint_outcome(open, outcome, !on_close);
     }
 
@@ -4494,7 +4509,7 @@ impl App {
             return;
         }
         match input {
-            Input::Mouse(button) => self.blueprint_press(button),
+            Input::Mouse(button) => self.blueprint_press(button, mods.shift),
             Input::Key(KeyCode::Escape) => {
                 if let Some(mut open) = self.blueprint.take() {
                     let outcome = open.escape();
