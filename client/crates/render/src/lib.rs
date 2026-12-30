@@ -72,6 +72,51 @@ struct CameraUniform {
     viewport: [f32; 2],
 }
 
+/// A part of the window drawn from a camera of its own: the sprites of the panel show the world around `centre`,
+/// with `pixels_per_tile`, in the middle of `rect`. They are drawn over the interface's first `after` quads, so
+/// the quads from `after` on lie over them. Clipped to `rect`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Panel {
+    /// How many of the interface's quads are drawn before the panel.
+    pub after: usize,
+    /// `[x, y, w, h]` in window pixels.
+    pub rect: [f32; 4],
+    /// The world place at the middle of `rect`, in tiles.
+    pub centre: DVec2,
+    /// Physical pixels per tile in the panel.
+    pub pixels_per_tile: f64,
+}
+
+/// The camera uniform for a view centred on `centre` in a window of `size`, at `ticks` of game time.
+fn camera_uniform(centre: DVec2, pixels_per_tile: f64, ticks: f64, size: (u32, u32)) -> CameraUniform {
+    let tile = centre.floor();
+    CameraUniform {
+        tile: [tile.x as i32, tile.y as i32],
+        frac: [(centre.x - tile.x) as f32, (centre.y - tile.y) as f32],
+        pixels_per_tile: pixels_per_tile as f32,
+        ticks: ticks.rem_euclid(SMEAR_WRAP) as f32,
+        viewport: [size.0 as f32, size.1 as f32],
+    }
+}
+
+/// The centre of a panel's camera, so that its `centre` is drawn at the middle of its rectangle. The camera keeps
+/// the whole window as its viewport.
+fn panel_camera(panel: &Panel, size: (u32, u32)) -> DVec2 {
+    let [x, y, w, h] = panel.rect.map(f64::from);
+    let rect_middle = DVec2::new(x + w / 2.0, y + h / 2.0);
+    let window_middle = DVec2::new(f64::from(size.0), f64::from(size.1)) / 2.0;
+    panel.centre - (rect_middle - window_middle) / panel.pixels_per_tile
+}
+
+/// The scissor rectangle `[x, y, w, h]` of a panel's `rect`: each edge rounded, then clamped to the window. None
+/// when nothing of it is in the window.
+fn panel_scissor(rect: [f32; 4], size: (u32, u32)) -> Option<[u32; 4]> {
+    let edge = |v: f32, max: u32| v.round().clamp(0.0, max as f32) as u32;
+    let (left, top) = (edge(rect[0], size.0), edge(rect[1], size.1));
+    let (right, bottom) = (edge(rect[0] + rect[2], size.0), edge(rect[1] + rect[3], size.1));
+    (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
+}
+
 /// How a frame is lit. All zero by day.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Lighting {
@@ -129,6 +174,12 @@ pub struct Renderer {
     water_mask: Option<wgpu::Texture>,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
+    /// The panel drawn over the interface, if any (see [`Renderer::set_panel`]).
+    panel: Option<Panel>,
+    /// The panel's sprites, drawn with the panel's own camera.
+    panel_sprites: Vec<SpriteInstance>,
+    panel_camera_buffer: wgpu::Buffer,
+    panel_camera_bind_group: wgpu::BindGroup,
 }
 
 impl Renderer {
@@ -247,6 +298,17 @@ impl Renderer {
             layout: &camera_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: camera_buffer.as_entire_binding() }],
         });
+        let panel_camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("panel camera"),
+            size: std::mem::size_of::<CameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let panel_camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("panel camera"),
+            layout: &camera_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: panel_camera_buffer.as_entire_binding() }],
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("grid"),
             bind_group_layouts: &[Some(&camera_layout)],
@@ -302,12 +364,23 @@ impl Renderer {
             grid_pipeline,
             camera_buffer,
             camera_bind_group,
+            panel: None,
+            panel_sprites: Vec::new(),
+            panel_camera_buffer,
+            panel_camera_bind_group,
         }
     }
 
     /// Sets the lighting for the next frames drawn or captured.
     pub fn set_lighting(&mut self, lighting: Lighting) {
         self.lighting = lighting;
+    }
+
+    /// Sets the panel drawn over the interface from now on, with its sprites (None drops the panel and its
+    /// sprites). Kept until the next call.
+    pub fn set_panel(&mut self, panel: Option<Panel>, sprites: Vec<SpriteInstance>) {
+        self.panel_sprites = if panel.is_some() { sprites } else { Vec::new() };
+        self.panel = panel;
     }
 
     /// Sets the overlay drawn over the frames from now on (None: no overlay, and it costs nothing). It is
@@ -654,17 +727,22 @@ impl Renderer {
         let scene = if night { Some(self.lights.scene(&self.device, size, frame.format())) } else { None };
         let drawn = scene.as_ref().unwrap_or(frame);
         let target = drawn.create_view(&wgpu::TextureViewDescriptor::default());
-        let tile = view.centre.floor();
-        let uniform = CameraUniform {
-            tile: [tile.x as i32, tile.y as i32],
-            frac: [(view.centre.x - tile.x) as f32, (view.centre.y - tile.y) as f32],
-            pixels_per_tile: view.pixels_per_tile as f32,
-            ticks: view.ticks.rem_euclid(SMEAR_WRAP) as f32,
-            viewport: [self.config.width as f32, self.config.height as f32],
-        };
+        let uniform = camera_uniform(view.centre, view.pixels_per_tile, view.ticks, size);
         self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
+        let panel = self.panel;
+        if let Some(panel) = panel {
+            let centre = panel_camera(&panel, size);
+            let uniform = camera_uniform(centre, panel.pixels_per_tile, view.ticks, size);
+            self.queue.write_buffer(&self.panel_camera_buffer, 0, bytemuck::bytes_of(&uniform));
+        }
         self.world.prepare(&self.device, &self.queue, boxes);
-        self.sprites.prepare(&self.device, &self.queue, sprites);
+        // The panel's sprites follow the frame's in the instance buffer.
+        if self.panel_sprites.is_empty() {
+            self.sprites.prepare(&self.device, &self.queue, sprites);
+        } else {
+            let all: Vec<SpriteInstance> = sprites.iter().chain(&self.panel_sprites).copied().collect();
+            self.sprites.prepare(&self.device, &self.queue, &all);
+        }
         // Chunks in view (a big tile picture never reaches past its chunk).
         let half = DVec2::new(self.config.width as f64, self.config.height as f64) * 0.5 / view.pixels_per_tile;
         let lo = ((view.centre - half) / CHUNK_TILES).floor();
@@ -828,7 +906,24 @@ impl Renderer {
                 format: Some(frame.format().remove_srgb_suffix()),
                 ..Default::default()
             });
-            self.ui.draw(&self.queue, &mut encoder, &frame_raw, size);
+            self.ui.write_screen(&self.queue, size);
+            let quads = self.ui.len();
+            match panel {
+                None => self.ui.draw(&mut encoder, &frame_raw, 0..quads),
+                Some(panel) => {
+                    // The panel's sprites lie over the quads before it and under the rest.
+                    let after = panel.after.min(quads as usize) as u32;
+                    self.ui.draw(&mut encoder, &frame_raw, 0..after);
+                    if let Some([x, y, w, h]) = panel_scissor(panel.rect, size) {
+                        let mut pass = begin(&mut encoder, "panel", &frame_raw, false, 1);
+                        pass.set_scissor_rect(x, y, w, h);
+                        let first = sprites.len() as u32;
+                        let end = first + self.panel_sprites.len() as u32;
+                        self.sprites.draw(&mut pass, &self.panel_camera_bind_group, first..end);
+                    }
+                    self.ui.draw(&mut encoder, &frame_raw, after..quads);
+                }
+            }
         }
         // The overlay over the finished frame, after the night's lighting, in display values.
         if self.overlay.is_set() {
@@ -1127,5 +1222,94 @@ mod tests {
         renderer.set_night_lut(&identity_strip(), 256, 16).expect("the table size");
         renderer.set_lighting(Lighting { lut_weight: 1.0, grey: 0.0 });
         check_overlay(&mut renderer);
+    }
+
+    fn panel_at(rect: [f32; 4], centre: DVec2, pixels_per_tile: f64) -> Panel {
+        Panel { after: 0, rect, centre, pixels_per_tile }
+    }
+
+    #[test]
+    fn a_panel_centre_in_the_middle_of_the_window_keeps_its_camera() {
+        let centre = DVec2::new(3.0, -2.0);
+        let panel = panel_at([168.0, 118.0, 64.0, 64.0], centre, 64.0);
+        assert_eq!(panel_camera(&panel, (400, 300)), centre);
+    }
+
+    #[test]
+    fn a_panel_64_pixels_right_of_the_middle_is_one_tile_less_in_x() {
+        let centre = DVec2::new(3.0, -2.0);
+        let panel = panel_at([232.0, 118.0, 64.0, 64.0], centre, 64.0);
+        assert_eq!(panel_camera(&panel, (400, 300)), centre - DVec2::new(1.0, 0.0));
+    }
+
+    #[test]
+    fn a_panel_scissor_rounds_its_edges_and_keeps_what_is_inside() {
+        assert_eq!(panel_scissor([10.4, 20.6, 30.0, 40.0], (100, 100)), Some([10, 21, 30, 40]));
+    }
+
+    #[test]
+    fn a_panel_scissor_over_an_edge_is_clamped_to_the_window() {
+        assert_eq!(panel_scissor([-10.0, 80.0, 30.0, 40.0], (100, 100)), Some([0, 80, 20, 20]));
+    }
+
+    #[test]
+    fn a_panel_scissor_wholly_outside_the_window_is_none() {
+        assert_eq!(panel_scissor([120.0, 10.0, 20.0, 20.0], (100, 100)), None);
+        assert_eq!(panel_scissor([-30.0, 10.0, 20.0, 20.0], (100, 100)), None);
+        assert_eq!(panel_scissor([10.0, 10.0, 0.0, 20.0], (100, 100)), None);
+    }
+
+    /// Checks a panel over a 64 x 64 window: a red sprite, larger than the panel's 32 x 32 rectangle at (16, 16),
+    /// shows inside the rectangle only, and the interface quads lie around it: the green quad before the panel
+    /// under it, the blue quad after the panel over it.
+    fn check_panel(renderer: &mut Renderer) {
+        let white = renderer.add_sprite(1, 1, &[255, 255, 255, 255]).expect("room in the atlas");
+        let sprite = SpriteInstance {
+            tile: [-1, -1],
+            size: [2.0, 2.0],
+            uv_min: white.uv_min,
+            uv_max: white.uv_max,
+            layer: white.layer,
+            tint: [1.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        };
+        let view = View { centre: glam::DVec2::ZERO, pixels_per_tile: 32.0, ticks: 0.0 };
+        let rect = [16.0, 16.0, 32.0, 32.0];
+        let panel = Panel { after: 1, rect, centre: glam::DVec2::ZERO, pixels_per_tile: 32.0 };
+        let region = renderer.add_ui_picture(1, 1, &[255, 255, 255, 255]).expect("a picture");
+        let quad = |at: [f32; 2], size: [f32; 2], tint: [f32; 4]| UiQuad { at, size, region, tint };
+        renderer.set_ui(&[
+            quad([0.0, 0.0], [64.0, 64.0], [0.0, 1.0, 0.0, 1.0]),
+            quad([24.0, 24.0], [16.0, 16.0], [0.0, 0.0, 1.0, 1.0]),
+        ]);
+        renderer.set_panel(None, Vec::new());
+        let without = renderer.capture(&view, &[], &[]).expect("a capture without the panel");
+        renderer.set_panel(Some(panel), vec![sprite]);
+        let with = renderer.capture(&view, &[], &[]).expect("a capture with the panel");
+        renderer.set_panel(None, Vec::new());
+        renderer.set_ui(&[]);
+        let at = |px: &[u8], x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 64 + x) * 4;
+            [px[i], px[i + 1], px[i + 2]]
+        };
+        let near = |got: [u8; 3], want: [u8; 3]| got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2);
+        assert!(near(at(&with, 20, 20), [255, 0, 0]), "the sprite over the quad before the panel");
+        assert!(near(at(&with, 32, 32), [0, 0, 255]), "the quad after the panel over the sprite");
+        assert!(near(at(&with, 4, 4), [0, 255, 0]), "outside the panel, the quad only");
+        for y in 0..64 {
+            for x in 0..64 {
+                let inside = (16..48).contains(&x) && (16..48).contains(&y);
+                if !inside {
+                    assert_eq!(at(&with, x, y), at(&without, x, y), "the pixel ({x}, {y}) outside the panel");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_panel_shows_its_sprites_inside_its_rectangle_under_the_later_quads() {
+        let mut renderer = Renderer::new_offscreen((64, 64)).expect("a Vulkan adapter");
+        check_panel(&mut renderer);
     }
 }

@@ -3,6 +3,8 @@
 //! its own: square pages of `PAGE` pixels, Rgba8Unorm (the colours are not decoded), linear filtering, each
 //! picture extruded by a pixel as the sprites are.
 
+use std::ops::Range;
+
 use bytemuck::{Pod, Zeroable};
 
 use crate::sprite_pass::{PAD, Page, extrude};
@@ -322,19 +324,24 @@ impl UiPass {
         self.count = instances.len() as u32;
     }
 
-    /// Draws the quads set last into `target` (the frame's non-sRGB view) of a `size` window. Nothing when none.
-    pub(crate) fn draw(
-        &self,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        size: (u32, u32),
-    ) {
-        if self.count == 0 {
-            return;
-        }
+    /// Writes the window's size, for the quads' positions. Once a frame, before the first [`UiPass::draw`].
+    pub(crate) fn write_screen(&self, queue: &wgpu::Queue, size: (u32, u32)) {
         let screen = Screen { size: [size.0 as f32, size.1 as f32], _pad: [0.0; 2] };
         queue.write_buffer(&self.screen, 0, bytemuck::bytes_of(&screen));
+    }
+
+    /// How many quads the last [`UiPass::set`] gave.
+    pub(crate) fn len(&self) -> u32 {
+        self.count
+    }
+
+    /// Draws the quads in `range` (instance indices, in the order set) into `target` (the frame's non-sRGB
+    /// view). Nothing when none. [`UiPass::write_screen`] must have been called this frame.
+    pub(crate) fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, range: Range<u32>) {
+        let range = range.start..range.end.min(self.count);
+        if range.is_empty() {
+            return;
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("interface"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -348,7 +355,7 @@ impl UiPass {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));
-        pass.draw(0..6, 0..self.count);
+        pass.draw(0..6, range);
     }
 }
 
