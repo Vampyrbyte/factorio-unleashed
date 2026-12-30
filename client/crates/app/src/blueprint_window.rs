@@ -1351,7 +1351,8 @@ pub fn draw(
     }
     for (rect, icon) in open.big_icons() {
         if let Some(layers) = gui.signal_icons.get(&signal_key(&icon.kind, &icon.name)) {
-            ui.icon(out, layers, [screen(rect)[0], screen(rect)[1]], s, 1.0);
+            let scale = s * rect[2] / BIG_ICONS[0][2];
+            ui.icon(out, layers, [screen(rect)[0], screen(rect)[1]], scale, 1.0);
         }
     }
     for n in 1..=ICONS {
