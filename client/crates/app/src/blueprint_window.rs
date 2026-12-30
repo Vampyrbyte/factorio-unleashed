@@ -35,6 +35,9 @@ const RIGHT_PANEL_X: f64 = 456.0;
 const RIGHT_PANEL_WIDTH: f64 = 338.0;
 /// A panel's header is 36 high, at the panel's top.
 const HEADER_HEIGHT: f64 = 36.0;
+/// The thin border round a panel (interface pixels), which the preview's ground is drawn inside. A guess of one
+/// pixel, not measured in the game yet.
+const PANEL_BORDER: f64 = 1.0;
 /// The header buttons: 28 square, their tops at y 43, the last one's left at x 412, 32 further left than the next.
 const BUTTON: f64 = 28.0;
 const BUTTON_TOP: f64 = 43.0;
@@ -649,12 +652,14 @@ impl Open {
         Some([middle_x + b[0] * scale, middle_y + b[1] * scale, (b[2] - b[0]) * scale, (b[3] - b[1]) * scale])
     }
 
-    /// The preview's ground (interface pixels): the dark rectangle in the right panel, directly under its header.
+    /// The preview's ground (interface pixels): the dark rectangle filling the right panel from edge to edge under its
+    /// header, inside the panel's thin border.
     pub fn preview_rect(&self) -> [f64; 4] {
         let (_, right) = self.panels();
         let (_, right_header) = self.headers();
         let top = right_header[1] + right_header[3];
-        [RIGHT_PANEL_X + 8.0, top, RIGHT_PANEL_WIDTH - 16.0, right[1] + right[3] - 8.0 - top]
+        let bottom = right[1] + right[3] - PANEL_BORDER;
+        [RIGHT_PANEL_X + PANEL_BORDER, top, RIGHT_PANEL_WIDTH - 2.0 * PANEL_BORDER, bottom - top]
     }
 
     /// The thing under `at` (tiles from the copy's middle): an entity before a floor. Among those whose box holds `at`,
@@ -2361,15 +2366,15 @@ mod tests {
 
     #[test]
     fn the_preview_scale_is_zoom_two_at_most_and_leaves_a_tile_of_margin_for_a_big_one() {
-        let rect = [464.0, 75.0, 322.0, 529.0];
+        let rect = [457.0, 75.0, 336.0, 536.0];
         assert_eq!(preview_scale([3, 3], rect), 64.0);
-        assert!((preview_scale([30, 30], rect) - 322.0 / 32.0).abs() < 1e-9);
+        assert!((preview_scale([30, 30], rect) - 336.0 / 32.0).abs() < 1e-9);
         assert_eq!(preview_scale([0, 0], rect), 64.0, "a size of 0 counts as 1");
     }
 
     #[test]
     fn the_preview_ground_is_the_right_panel_under_its_header() {
-        assert_eq!(plain().preview_rect(), [464.0, 75.0, 322.0, 529.0]);
+        assert_eq!(plain().preview_rect(), [457.0, 75.0, 336.0, 536.0]);
     }
 
     #[test]

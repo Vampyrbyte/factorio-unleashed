@@ -1740,12 +1740,14 @@ impl Game {
             let (x, y) = copy_place(spot, e);
             let pos = [x as f64 / FIXED_ONE, y as f64 / FIXED_ONE];
             let taken = open.taken(Part::Entity, clip.numbers.get(*index).copied());
+            // A thing taken out is drawn as a placed ghost is: the ghost tint, blended, with the ghost's edge wobble.
             let look = PreviewLook {
-                tint: if taken { tints.ignorable } else { [1.0; 4] },
+                tint: if taken { tints.ghost } else { [1.0; 4] },
                 animated: false,
                 marks: false,
                 display: false,
                 own_layers: true,
+                ghost: taken,
             };
             let joins = Some((ent.joined, &joints));
             place_held_entity(
@@ -1767,6 +1769,7 @@ impl Game {
         }
         for (i, tile) in clip.tiles.iter().enumerate() {
             let taken = open.taken(Part::Tile, clip.tile_numbers.get(i).copied());
+            // The world draws no ghost floors, so a floor taken out keeps the ignorable tint.
             let tint = if taken { tints.ignorable } else { [1.0; 4] };
             let place = [
                 (spot[0] + tile.x as f64 / FIXED_ONE).floor() as i64,
@@ -3628,6 +3631,8 @@ struct PreviewLook {
     /// Drawn on the pictures' own layers, not on the preview's: the blueprint window's preview, where the things
     /// keep their own order. Their flow arrows are not drawn either.
     own_layers: bool,
+    /// Drawn as a placed ghost is (blended, with the ghost's tint), as a thing taken out of a blueprint's preview is.
+    ghost: bool,
 }
 
 /// The look of a build preview for the check's verdict and whether it is a ghost build. Blocked is
@@ -3636,13 +3641,30 @@ struct PreviewLook {
 /// (green, animated) whatever the reach, as the game draws it. Else buildable, green and animated.
 fn preview_look(v: Verdict, ghost_build: bool, t: &PreviewTints) -> PreviewLook {
     match (v, ghost_build) {
-        (Verdict::Blocked, _) => {
-            PreviewLook { tint: t.not_buildable, animated: true, marks: true, display: false, own_layers: false }
-        }
-        (Verdict::TooFar, false) => {
-            PreviewLook { tint: t.too_far, animated: true, marks: false, display: true, own_layers: false }
-        }
-        _ => PreviewLook { tint: t.buildable, animated: true, marks: false, display: false, own_layers: false },
+        (Verdict::Blocked, _) => PreviewLook {
+            tint: t.not_buildable,
+            animated: true,
+            marks: true,
+            display: false,
+            own_layers: false,
+            ghost: false,
+        },
+        (Verdict::TooFar, false) => PreviewLook {
+            tint: t.too_far,
+            animated: true,
+            marks: false,
+            display: true,
+            own_layers: false,
+            ghost: false,
+        },
+        _ => PreviewLook {
+            tint: t.buildable,
+            animated: true,
+            marks: false,
+            display: false,
+            own_layers: false,
+            ghost: false,
+        },
     }
 }
 
@@ -3697,7 +3719,8 @@ fn place_held_entity(
         _ => Fluid::Preview { mirror: mirror && mirrors, arrows: !look.own_layers },
     };
     let layer = (!look.own_layers).then_some(RenderLayer::AirObject);
-    let mut placed = Placed { fluid, piece, wall, ..tinted(entity, &kind, x, y, dir, exit, look.tint, layer) };
+    let mut placed =
+        Placed { fluid, piece, wall, ghost: look.ghost, ..tinted(entity, &kind, x, y, dir, exit, look.tint, layer) };
     // A belt that can go there animates as it would once placed.
     if look.animated
         && let Some((rate, count)) =
@@ -3721,7 +3744,17 @@ fn place_held_entity(
         ghost_belts.add(&kind, x, y, crate::belts::dir4(dir));
         let first = out.len();
         for (lane, shape) in under_caps(ghost_belts, &kind, x, y, dir, exit) {
-            g.place_under_cap(entity, lane, dir, shape, placed.frame, Some(look.tint), false, !look.own_layers, out);
+            g.place_under_cap(
+                entity,
+                lane,
+                dir,
+                shape,
+                placed.frame,
+                Some(look.tint),
+                look.ghost,
+                !look.own_layers,
+                out,
+            );
         }
         // On the preview's layer, as a held belt's caps are, so nothing beside it covers them.
         if !look.own_layers {
@@ -3822,7 +3855,7 @@ fn copy_look(stands: bool, verdict: Verdict, t: &PreviewTints) -> PreviewLook {
         (false, Verdict::Buildable) => t.buildable,
         (false, _) => t.not_buildable,
     };
-    PreviewLook { tint, animated: true, marks: false, display: false, own_layers: false }
+    PreviewLook { tint, animated: true, marks: false, display: false, own_layers: false, ghost: false }
 }
 
 /// How a prototype takes a flip of a copy, from the building data (nothing for a prototype it doesn't know).
@@ -5168,11 +5201,30 @@ mod tests {
     #[test]
     fn the_preview_look_follows_the_verdict_and_ghosts() {
         let t = PreviewTints::default();
-        let buildable =
-            PreviewLook { tint: t.buildable, animated: true, marks: false, display: false, own_layers: false };
-        let blocked =
-            PreviewLook { tint: t.not_buildable, animated: true, marks: true, display: false, own_layers: false };
-        let too_far = PreviewLook { tint: t.too_far, animated: true, marks: false, display: true, own_layers: false };
+        let buildable = PreviewLook {
+            tint: t.buildable,
+            animated: true,
+            marks: false,
+            display: false,
+            own_layers: false,
+            ghost: false,
+        };
+        let blocked = PreviewLook {
+            tint: t.not_buildable,
+            animated: true,
+            marks: true,
+            display: false,
+            own_layers: false,
+            ghost: false,
+        };
+        let too_far = PreviewLook {
+            tint: t.too_far,
+            animated: true,
+            marks: false,
+            display: true,
+            own_layers: false,
+            ghost: false,
+        };
         assert_eq!(preview_look(Verdict::Buildable, false, &t), buildable);
         assert_eq!(preview_look(Verdict::Blocked, false, &t), blocked);
         assert_eq!(preview_look(Verdict::TooFar, false, &t), too_far);
@@ -5638,9 +5690,14 @@ mod tests {
             sprite(SPRITE_LIGHT),
             sprite(SPRITE_GHOST | unleashed_render::SPRITE_MASKED),
             sprite(SPRITE_DISPLAY),
+            sprite(unleashed_render::SPRITE_GHOST_PLACED),
         ]);
         let flags: Vec<u32> = kept.iter().map(|s| s.flags).collect();
-        assert_eq!(flags, vec![0, unleashed_render::SPRITE_MASKED, 0], "the shadow and the light are gone");
+        assert_eq!(
+            flags,
+            vec![0, unleashed_render::SPRITE_MASKED, 0, unleashed_render::SPRITE_GHOST_PLACED],
+            "the shadow and the light are gone, and a placed ghost keeps its flag"
+        );
     }
 
     #[test]
