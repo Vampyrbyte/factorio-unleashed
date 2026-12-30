@@ -683,7 +683,7 @@ pub fn draw(
         match view.trash.get(n as usize - 1).and_then(Option::as_ref) {
             Some((name, count)) => {
                 if let Some(layers) = gui.icons.get(name.name()) {
-                    ui.item_in_slot(renderer, out, gui, layers, rect, scale, *count, name.quality());
+                    ui.item_in_slot(renderer, out, gui, name.name(), layers, rect, scale, *count, name.quality());
                 }
             }
             None => {

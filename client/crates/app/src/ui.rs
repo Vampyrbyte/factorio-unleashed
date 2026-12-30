@@ -302,13 +302,15 @@ impl Ui {
 
     /// An item in a slot at `at` (window pixels) at interface scale `scale`: its icon `layers` in the slot's 32 pixel
     /// box, [`SLOT_INSET`] in from the top left, faint when `count` is 0 (the character has none of it), the quality
-    /// mark of `quality` (see [`mark_quality`]) over the icon, and the count when there is one.
+    /// mark of `quality` (see [`mark_quality`]) over the icon, and the count when there is one. `name` is the item's
+    /// prototype name: an item in `gui.uncounted` (a blueprint or a planner) shows no count.
     #[allow(clippy::too_many_arguments)]
     pub fn item_in_slot(
         &mut self,
         renderer: &mut Renderer,
         out: &mut Vec<UiQuad>,
         gui: &GuiDb,
+        name: &str,
         layers: &[Layer],
         at: [f64; 4],
         scale: f64,
@@ -319,7 +321,7 @@ impl Ui {
         let alpha = if count == 0 { FAINT } else { 1.0 };
         self.icon(out, layers, icon_at, scale, alpha);
         self.quality_mark(out, gui, quality, icon_at, scale, 0.0, alpha);
-        if count > 0 {
+        if count > 0 && !gui.uncounted.contains(name) {
             count_text(self, renderer, gui, out, icon_at, scale, &short_count(count));
         }
     }

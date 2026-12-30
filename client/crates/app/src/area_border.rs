@@ -7,7 +7,7 @@ use unleashed_render::{Renderer, UiQuad, UiRegion};
 use crate::ui::Ui;
 
 /// The border's width in window pixels at window scale 1.
-const WIDTH: f64 = 1.0;
+const WIDTH: f64 = 2.0;
 
 /// The drag's border as it was last drawn: its rectangle (window pixels), its colour and the window scale.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,5 +82,14 @@ mod tests {
         assert_eq!(at, vec![[100.0, 200.0], [100.0, 499.0], [100.0, 200.0], [399.0, 200.0]], "at the corners");
         let thick = edge_quads([0.0, 0.0, 50.0, 50.0], [1.0; 4], 2.0, white);
         assert!(thick.iter().all(|q| q.size[0] <= 50.0 && q.size[1] <= 50.0 && q.size.contains(&2.0)));
+    }
+
+    #[test]
+    fn the_border_is_two_pixels_wide_at_scale_one() {
+        // The game's border is two screen pixels wide at interface scale 1, so the drawn edges use that width.
+        let white = UiRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
+        let quads = edge_quads([100.0, 200.0, 400.0, 500.0], [1.0; 4], WIDTH, white);
+        assert!(quads.iter().all(|q| q.size[0] == 2.0 || q.size[1] == 2.0));
+        assert_eq!(quads.iter().map(|q| q.size[1]).filter(|h| *h == 2.0).count(), 2, "the top and bottom edges");
     }
 }

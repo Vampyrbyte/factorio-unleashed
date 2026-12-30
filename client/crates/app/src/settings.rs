@@ -1004,7 +1004,7 @@ impl<'a> Painter<'a, '_> {
         match hand {
             Some((item, count)) => {
                 if let Some(layers) = gui.icons.get(item) {
-                    self.ui.item_in_slot(self.renderer, self.out, gui, layers, at, self.s, *count, None);
+                    self.ui.item_in_slot(self.renderer, self.out, gui, item, layers, at, self.s, *count, None);
                 }
             }
             None => {

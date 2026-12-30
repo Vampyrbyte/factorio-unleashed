@@ -1381,12 +1381,12 @@ fn draw_machine(
         if let Some((name, amount)) = &cell.fluid
             && let Some(layers) = gui.fluid_icons.get(name)
         {
-            ui.item_in_slot(renderer, out, gui, layers, rect, s, *amount, None);
+            ui.item_in_slot(renderer, out, gui, name, layers, rect, s, *amount, None);
         }
         if let (None, None, Some(want)) = (&cell.fluid, item, &cell.want) {
             let icons = if want.fluid { gui.fluid_icons.get(&want.name) } else { gui.icons.get(&want.name) };
             if let Some(layers) = icons {
-                ui.item_in_slot(renderer, out, gui, layers, rect, s, 0, None);
+                ui.item_in_slot(renderer, out, gui, &want.name, layers, rect, s, 0, None);
             }
         }
         if item.is_none() && cell.fluid.is_none() && cell.want.is_none() {

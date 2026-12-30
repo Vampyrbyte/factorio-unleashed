@@ -609,13 +609,13 @@ pub fn slot_cell<'a>(
     match (cell.item, cell.filter) {
         (Some((name, _)), _) => {
             if let Some(layers) = gui.icons.get(name.name()) {
-                ui.item_in_slot(renderer, out, gui, layers, cell.rect, s, cell.held.count, name.quality());
+                ui.item_in_slot(renderer, out, gui, name.name(), layers, cell.rect, s, cell.held.count, name.quality());
             }
         }
         // A filter on an empty slot shows its item faint, as the quickbar does for items you have none of.
         (None, Some(name)) => {
             if let Some(layers) = gui.icons.get(name.name()) {
-                ui.item_in_slot(renderer, out, gui, layers, cell.rect, s, 0, name.quality());
+                ui.item_in_slot(renderer, out, gui, name.name(), layers, cell.rect, s, 0, name.quality());
             }
         }
         (None, None) if cell.role == Role::Trash => {
@@ -878,7 +878,7 @@ pub fn draw_crafting<'a>(
             }
             if let Some(layers) = icons.get(&recipe.name) {
                 match count(&recipe.name) {
-                    Some(can) => ui.item_in_slot(renderer, out, gui, layers, rect, s, can, None),
+                    Some(can) => ui.item_in_slot(renderer, out, gui, &recipe.name, layers, rect, s, can, None),
                     None => ui.icon_in_slot(out, layers, rect, s),
                 }
             }

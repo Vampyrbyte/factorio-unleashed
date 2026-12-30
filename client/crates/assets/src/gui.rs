@@ -247,6 +247,9 @@ pub struct GuiDb {
     pub fluids: Vec<ItemPlace>,
     /// The names of the module items (the prototypes of the `module` type): what a machine's module slot takes.
     pub modules: HashSet<String>,
+    /// The names of the prototypes whose count is never shown in a slot or at the cursor (blueprints, books,
+    /// deconstruction and upgrade planners), even when they stack to one.
+    pub uncounted: HashSet<String>,
     /// Each recipe's icon (see [`recipe_icon`]), by recipe name. Recipes with no readable icon are left out.
     pub recipe_icons: HashMap<String, Vec<Layer>>,
     /// Each item group's icon (`item-group`), by group name. Groups with no readable icon are left out.
@@ -1040,6 +1043,10 @@ fn target_place(name: &str, proto: &Value, dump: &Value, placed_by: Option<&Valu
     })
 }
 
+/// The prototype types whose items show no count in a slot or at the cursor: the blueprints, the book and the
+/// deconstruction and upgrade planners.
+const UNCOUNTED_TYPES: [&str; 4] = ["blueprint", "blueprint-book", "deconstruction-item", "upgrade-item"];
+
 impl GuiDb {
     /// The interface's styles, fonts and icons from the dump. Styles or icons that can't be read are left out,
     /// and each kind is logged once.
@@ -1101,6 +1108,11 @@ impl GuiDb {
         }
         for name in dump.get("module").and_then(Value::as_object).into_iter().flat_map(|m| m.keys()) {
             db.modules.insert(name.clone());
+        }
+        for kind in UNCOUNTED_TYPES {
+            for name in dump.get(kind).and_then(Value::as_object).into_iter().flat_map(|m| m.keys()) {
+                db.uncounted.insert(name.clone());
+            }
         }
         let mut no_icon = 0;
         for protos in dump.as_object().into_iter().flat_map(|types| types.values()) {
@@ -2045,6 +2057,28 @@ mod tests {
         assert!(db.modules.contains("mod-module"));
         assert!(!db.modules.contains("iron-plate"));
         assert!(GuiDb::from_dump(&Value::Null).modules.is_empty());
+    }
+
+    #[test]
+    fn the_uncounted_set_is_the_planner_and_blueprint_types_whatever_their_stack_size() {
+        // Blueprints and planners show no count; an armour that stacks to one still shows its 1.
+        let dump = serde_json::json!({
+            "blueprint": { "blueprint": { "name": "blueprint", "stack_size": 1 } },
+            "blueprint-book": { "blueprint-book": { "name": "blueprint-book", "stack_size": 1 } },
+            "deconstruction-item": { "deconstruction-planner": { "name": "deconstruction-planner", "stack_size": 1 } },
+            "upgrade-item": { "upgrade-planner": { "name": "upgrade-planner", "stack_size": 1 } },
+            "armor": { "heavy-armor": { "name": "heavy-armor", "stack_size": 1 } },
+            "item": { "iron-plate": { "name": "iron-plate", "stack_size": 100 } }
+        });
+        let db = GuiDb::from_dump(&dump);
+        assert_eq!(db.uncounted.len(), 4);
+        for name in ["blueprint", "blueprint-book", "deconstruction-planner", "upgrade-planner"] {
+            assert!(db.uncounted.contains(name), "{name} shows no count");
+        }
+        assert!(!db.uncounted.contains("heavy-armor"), "an armour of stack size 1 shows its 1");
+        assert!(!db.uncounted.contains("iron-plate"));
+        assert_eq!(db.stack_sizes.get("heavy-armor"), Some(&1));
+        assert!(GuiDb::from_dump(&Value::Null).uncounted.is_empty());
     }
 
     #[test]

@@ -161,7 +161,7 @@ fn draw(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, key: &Key, out: &mut 
             ui.look(out, &style.normal, rect, s);
         }
         if let Some(layers) = gui.recipe_icons.get(&entry.recipe) {
-            ui.item_in_slot(renderer, out, gui, layers, rect, s, entry.count, None);
+            ui.item_in_slot(renderer, out, gui, &entry.recipe, layers, rect, s, entry.count, None);
         }
     }
     let colour = light.and_then(|style| style.pie);

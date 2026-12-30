@@ -428,7 +428,7 @@ fn draw(
             let Some(item) = item else { continue };
             let Some(layers) = gui.icons.get(item.name()) else { continue };
             let count = key.counts.get(index).copied().unwrap_or(0);
-            ui.item_in_slot(renderer, out, gui, layers, rect, s, count, item.quality());
+            ui.item_in_slot(renderer, out, gui, item.name(), layers, rect, s, count, item.quality());
         }
     }
     if let Some((look, rect)) = glow {
@@ -479,7 +479,7 @@ impl HandItem {
         if let Some(layers) = gui.icons.get(item.name()) {
             ui.icon(&mut self.quads, layers, at, scale, 1.0);
             ui.quality_mark(&mut self.quads, gui, item.quality(), at, scale, 0.0, 1.0);
-            if count > 0 {
+            if count > 0 && !gui.uncounted.contains(item.name()) {
                 count_text(ui, renderer, gui, &mut self.quads, at, scale, &short_count(count));
             }
         }
