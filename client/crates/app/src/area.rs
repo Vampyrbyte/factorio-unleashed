@@ -2,6 +2,7 @@
 //! and no network. The bridge copies and marks; this decides what a press, a drag or a move asks for, and where a
 //! held copy would go.
 
+use unleashed_assets::building::PlannerKind;
 use unleashed_assets::cursor::AreaBorders;
 use unleashed_protocol::{Clip, ClipEntity, Command};
 
@@ -251,6 +252,42 @@ fn snap_axis(v: f64, size: u32) -> f64 {
     if size % 2 == 1 { v.floor() + 0.5 } else { (v + 0.5).floor() }
 }
 
+/// The tool a planner item from a slot is, by its kind.
+pub fn planner_tool(kind: PlannerKind) -> Tool {
+    match kind {
+        PlannerKind::Blueprint => Tool::Blueprint,
+        PlannerKind::Deconstruction => Tool::Deconstruct,
+        PlannerKind::Upgrade => Tool::Upgrade,
+    }
+}
+
+/// What the frame does about the planner item in the hand, from its main slot: take it into the hand, put the hand's
+/// slot item away, or nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotRule {
+    /// Take the item in this slot as this tool (`take_slot`).
+    Take(Tool, i32),
+    /// Put the hand's item from a slot away (`put_away`).
+    PutAway,
+    /// Nothing.
+    Nothing,
+}
+
+/// The slot rule of a frame. `usable`: the character may use the hand (not dead, spectating or in the map view).
+/// `planner`: the planner item in the hand and its main slot, when it has one. `held`: the tool and slot the area hand
+/// holds (see `AreaHand::slot_tool`). The item asked for is taken when it isn't held yet, and nothing is asked for
+/// when it is. With no such item, a held item from a slot (slot above 0) is put away; a new one (slot 0 or -1) is
+/// left alone.
+pub fn slot_rule(usable: bool, planner: Option<(PlannerKind, i32)>, held: Option<(Tool, i32)>) -> SlotRule {
+    let want = if usable { planner.map(|(kind, slot)| (planner_tool(kind), slot)) } else { None };
+    match (want, held) {
+        (Some(want), held) if held != Some(want) => SlotRule::Take(want.0, want.1),
+        (Some(_), _) => SlotRule::Nothing,
+        (None, Some((_, slot))) if slot > 0 => SlotRule::PutAway,
+        (None, _) => SlotRule::Nothing,
+    }
+}
+
 /// How a prototype takes a flip of the copy: whether its `mirror` toggles (`mirrors`), and whether its direction swaps
 /// 0 and 4 instead of being reflected (`chiral_half`, a storage tank with two directions only).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -341,6 +378,16 @@ impl AreaHand {
         }
     }
 
+    /// The tool and slot the hand holds from a slot, for the slot rule (see [`slot_rule`]): the tool's own, or Blueprint
+    /// for a held blueprint. None for a copy, or nothing held.
+    pub fn slot_tool(&self) -> Option<(Tool, i32)> {
+        match self.held? {
+            Held::Tool(tool) => Some((tool, self.slot)),
+            Held::Blueprint => Some((Tool::Blueprint, self.slot)),
+            Held::Clip => None,
+        }
+    }
+
     /// The turn of the held copy: the blueprint's when a blueprint is held, else the clipboard's.
     pub fn turn(&self) -> Turn {
         match self.held {
@@ -395,7 +442,6 @@ impl AreaHand {
 
     /// Takes the item in main slot `slot` into the hand as `tool`: the hand's item goes away first, and its command is
     /// returned with the new one. A blueprint asks for its copy (`BlueprintLook`), and holds nothing until it comes.
-    #[allow(dead_code)] // The slot keys call it when they are wired.
     pub fn take_slot(&mut self, tool: Tool, slot: i32) -> Vec<Command> {
         let mut commands: Vec<Command> = self.put_away().into_iter().collect();
         self.held = Some(Held::Tool(tool));
@@ -498,7 +544,6 @@ impl AreaHand {
 
     /// The right button pressed at `at`: with the upgrade planner in the hand it begins a downgrade drag, and returns
     /// true. With anything else it does nothing and returns false.
-    #[allow(dead_code)] // The right button calls it when it is wired.
     pub fn press_reverse(&mut self, at: [f64; 2]) -> bool {
         if self.held != Some(Held::Tool(Tool::Upgrade)) {
             return false;
@@ -1872,6 +1917,54 @@ mod tests {
         assert_eq!(hand.footprint(), Some([2, 1]));
         hand.rotate(false);
         assert_eq!(hand.footprint(), Some([1, 2]));
+    }
+
+    #[test]
+    fn the_slot_rule_takes_the_planner_and_asks_for_nothing_on_the_next_frame() {
+        let planner = Some((PlannerKind::Upgrade, 4));
+        let SlotRule::Take(tool, slot) = slot_rule(true, planner, None) else { panic!("a take") };
+        assert_eq!((tool, slot), (Tool::Upgrade, 4));
+        let mut hand = AreaHand::default();
+        hand.take_slot(tool, slot);
+        assert_eq!(slot_rule(true, planner, hand.slot_tool()), SlotRule::Nothing, "the second frame asks nothing");
+    }
+
+    #[test]
+    fn a_planner_of_another_slot_or_kind_is_taken_and_a_held_blueprint_is_a_blueprint() {
+        let blueprint = |slot| Some((PlannerKind::Blueprint, slot));
+        assert_eq!(slot_rule(true, blueprint(3), Some((Tool::Blueprint, 2))), SlotRule::Take(Tool::Blueprint, 3));
+        let decon = Some((PlannerKind::Deconstruction, 3));
+        assert_eq!(slot_rule(true, decon, Some((Tool::Blueprint, 3))), SlotRule::Take(Tool::Deconstruct, 3));
+        assert_eq!(slot_rule(true, blueprint(3), Some((Tool::Blueprint, 3))), SlotRule::Nothing);
+    }
+
+    #[test]
+    fn an_unusable_hand_puts_an_item_from_a_slot_away_and_takes_nothing() {
+        let blueprint = Some((PlannerKind::Blueprint, 3));
+        assert_eq!(slot_rule(false, blueprint, Some((Tool::Blueprint, 3))), SlotRule::PutAway);
+        assert_eq!(slot_rule(false, blueprint, None), SlotRule::Nothing);
+        assert_eq!(slot_rule(false, blueprint, Some((Tool::Copy, 0))), SlotRule::Nothing);
+    }
+
+    #[test]
+    fn with_no_planner_only_an_item_from_a_slot_is_put_away() {
+        assert_eq!(slot_rule(true, None, Some((Tool::Deconstruct, 4))), SlotRule::PutAway);
+        assert_eq!(slot_rule(true, None, Some((Tool::Blueprint, -1))), SlotRule::Nothing, "the library stack stays");
+        assert_eq!(slot_rule(true, None, Some((Tool::Upgrade, 0))), SlotRule::Nothing, "a new tool stays");
+        assert_eq!(slot_rule(true, None, None), SlotRule::Nothing);
+    }
+
+    #[test]
+    fn the_held_slot_tool_is_the_tools_own_or_blueprint_and_a_copy_has_none() {
+        let mut copy = AreaHand::default();
+        copy.answer(clip(vec![ent(1, 0, 0, 0)], [1, 1]));
+        copy.take_clip();
+        assert_eq!(copy.slot_tool(), None);
+        let mut blueprint = AreaHand::default();
+        blueprint.take_slot(Tool::Blueprint, 2);
+        assert_eq!(blueprint.slot_tool(), Some((Tool::Blueprint, 2)));
+        assert_eq!(planner_tool(PlannerKind::Deconstruction), Tool::Deconstruct);
+        assert_eq!(planner_tool(PlannerKind::Upgrade), Tool::Upgrade);
     }
 
     #[test]

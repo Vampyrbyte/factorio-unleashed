@@ -74,7 +74,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Window, WindowId};
 
-use area::{Shortcuts, Tool, command_line, is_shortcut, stops_at_tool};
+use area::{DragKind, Shortcuts, SlotRule, Tool, command_line, is_shortcut, slot_rule, stops_at_tool};
 use belt_drag::start_due;
 use belts::dir4;
 use camera::{Camera, PanKeys};
@@ -2062,9 +2062,16 @@ impl App {
     /// A release of a build key ends the held area tool's drag or paste, whatever the modifiers are by now. The
     /// release goes on to the rest as well: the press it answers may have been a window's.
     fn area_release(&mut self, input: Input) {
-        // Only the release itself: a press of the same key is the press's.
-        let builds = [Control::Build, Control::BuildGhost, Control::SuperForcedBuild];
-        if !builds.into_iter().any(|c| self.keybinds.held(c, input)) {
+        // A downgrade drag ends with the right button's release, and no other; the other drags end with a build key's
+        // release (only the release itself: a press of the same key is the press's).
+        let ends = match self.game.as_ref().and_then(|g| g.area.drag) {
+            Some(drag) if drag.kind == DragKind::Reverse => input == Input::Mouse(MouseButton::Right),
+            _ => {
+                let builds = [Control::Build, Control::BuildGhost, Control::SuperForcedBuild];
+                builds.into_iter().any(|c| self.keybinds.held(c, input))
+            }
+        };
+        if !ends {
             return;
         }
         let Some(at) = self.cursor_tile() else { return };
@@ -2083,7 +2090,6 @@ impl App {
         if !pressed {
             return false;
         }
-        let mode = build_mode(&self.keybinds, input, mods);
         let at = self.cursor_tile();
         let on_world = self.cursor_inside && !self.interface_point();
         let Some(game) = self.game.as_mut() else { return false };
@@ -2094,6 +2100,15 @@ impl App {
             game.area.cancel_drag();
             return true;
         }
+        // The right button over the world with the upgrade planner begins a downgrade, and mines nothing.
+        if input == Input::Mouse(MouseButton::Right)
+            && on_world
+            && let Some(at) = at
+            && game.area.press_reverse(at)
+        {
+            return true;
+        }
+        let mode = build_mode(&self.keybinds, input, mods);
         // Without a build key, the press still stops here when it is the world's (mining, the use-item key, a fast
         // transfer, ...), and the walking, shooting and tool keys go on.
         let Some(mode) = mode else { return stops_at_tool(&self.keybinds, input, mods) };
@@ -2143,24 +2158,39 @@ impl App {
             }
         }
         // The area tools: a tool key takes its tool (the hand's item goes back first), and the paste key brings the copy.
-        for (control, tool) in
-            [(Control::Copy, Tool::Copy), (Control::Cut, Tool::Cut), (Control::Deconstruct, Tool::Deconstruct)]
-        {
+        for (control, tool) in [
+            (Control::Copy, Tool::Copy),
+            (Control::Cut, Tool::Cut),
+            (Control::Deconstruct, Tool::Deconstruct),
+            (Control::Blueprint, Tool::Blueprint),
+            (Control::Upgrade, Tool::Upgrade),
+        ] {
             if kb.pressed(control, input, mods) {
-                game.area.take(tool);
+                if let Some(cmd) = game.area.take(tool) {
+                    Self::send_area(game, cmd);
+                }
                 game.hand.clear();
                 game.cancel_hand_wait();
             }
         }
-        if kb.pressed(Control::Paste, input, mods) && game.area.take_clip().0 {
-            game.hand.clear();
-            game.cancel_hand_wait();
+        if kb.pressed(Control::Paste, input, mods) {
+            let (taken, command) = game.area.take_clip();
+            if let Some(cmd) = command {
+                Self::send_area(game, cmd);
+            }
+            if taken {
+                game.hand.clear();
+                game.cancel_hand_wait();
+            }
         }
         let (clear, pipette) =
             (kb.pressed(Control::ClearCursor, input, mods), kb.pressed(Control::Pipette, input, mods));
-        if (clear || pipette) && game.area.held.is_some() {
-            // With an area tool held, the clear and pipette keys only put it away.
-            game.area.put_away();
+        // With an area tool held, the clear and pipette keys only put it away, unless its item is from a slot: that
+        // goes on to clear the hand, and the frame puts the tool away.
+        if (clear || pipette) && game.area.held.is_some() && game.area.slot <= 0 {
+            if let Some(cmd) = game.area.put_away() {
+                Self::send_area(game, cmd);
+            }
         } else {
             match over_slot.as_ref() {
                 Some((slot, item, count)) if pipette => {
@@ -2244,9 +2274,13 @@ impl App {
         if let Some(line) = hand_line(&before, &game.hand, &game.world.main_slots) {
             log::info!("{line}");
         }
-        // An item the keys put in the hand (a quickbar key) puts the area tool away at once.
-        if game.hand.item.is_some() {
-            game.area.put_away();
+        // An item the keys put in the hand (a quickbar key) puts the area tool away at once, but a planner from a slot
+        // stays for the frame's slot rule.
+        if game.hand.item.is_some()
+            && game.planner_slot().is_none()
+            && let Some(cmd) = game.area.put_away()
+        {
+            Self::send_area(game, cmd);
         }
     }
 
@@ -2662,7 +2696,10 @@ impl App {
                     || !self.dialog_quads.is_empty();
                 // The item in the hand hangs at the mouse while the mouse is over the interface. An area tool held
                 // shows its item by the cursor, over the world too.
-                let held_item = game.hand.item.as_ref().zip(over_ui.then_some([self.cursor.x, self.cursor.y]));
+                // A planner from a slot hangs at the cursor over the world too, but a held blueprint's picture replaces it.
+                let from_slot = game.planner_slot().is_some() && game.area.held != Some(area::Held::Blueprint);
+                let held_item =
+                    game.hand.item.as_ref().zip((over_ui || from_slot).then_some([self.cursor.x, self.cursor.y]));
                 let shown =
                     held_item.map(|(item, at)| (item, inventory::hand_count(&game.hand, &game.world.main_slots), at));
                 let tool_item = match game.area.held {
@@ -2712,8 +2749,26 @@ impl App {
             self.was_dead = is_dead;
             // An area tool's hand ends where the character can't use it (dying, spectating, the map view), and an
             // item in the hand puts it away.
-            if is_dead || self.opts.spectate || self.controls.map || game.hand.item.is_some() {
-                game.area.put_away();
+            // A planner from a slot is the slot rule's, not the hand's: it stays unless the character can't use it.
+            let usable = !is_dead && !self.opts.spectate && !self.controls.map;
+            if (!usable || (game.hand.item.is_some() && game.planner_slot().is_none()))
+                && let Some(cmd) = game.area.put_away()
+            {
+                Self::send_area(game, cmd);
+            }
+            // The planner item from a slot: taken into the hand as its tool, or put away, once (see `slot_rule`).
+            match slot_rule(usable, game.planner_slot(), game.area.slot_tool()) {
+                SlotRule::Take(tool, slot) => {
+                    for cmd in game.area.take_slot(tool, slot) {
+                        Self::send_area(game, cmd);
+                    }
+                }
+                SlotRule::PutAway => {
+                    if let Some(cmd) = game.area.put_away() {
+                        Self::send_area(game, cmd);
+                    }
+                }
+                SlotRule::Nothing => {}
             }
             let pose = game.player_pose(ticks);
             if game.playing && game.connected() && !is_dead {
@@ -2753,7 +2808,7 @@ impl App {
                 game.preview = if hidden { None } else { game.work_out_preview(at.into(), pose.map(|p| p.pos), shift) };
                 // The held copy's middle follows the cursor over the world only: not over the interface or in the map
                 // view.
-                let copying = matches!(game.area.held, Some(area::Held::Clip));
+                let copying = matches!(game.area.held, Some(area::Held::Clip | area::Held::Blueprint));
                 game.copy_at = (copying && self.cursor_inside && !over_ui && !self.controls.map).then(|| at.into());
                 game.floor = if hidden { None } else { game.floor_preview(at.into(), pose.map(|p| p.pos), shift) };
                 // The bar cuts a floor drag off; the bar's own frames don't end it as "no floor in the hand".

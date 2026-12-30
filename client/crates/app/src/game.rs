@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use glam::DVec2;
-use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints, ROLLING_STOCK};
+use unleashed_assets::building::{BuildDb, BuildProto, PlannerKind, PreviewTints, ROLLING_STOCK};
 use unleashed_assets::collision::BoxTiles;
 use unleashed_assets::{
     BeltShape, CapsuleLook, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose,
@@ -531,6 +531,10 @@ impl Game {
                         ServerMsg::Dead { .. } if newly_dead => {
                             self.predicted.clear();
                             self.walk.clear();
+                            // The area hand goes with the character, and so does a blueprint in the library stack.
+                            if let Some(cmd) = self.area.put_away() {
+                                self.send(cmd);
+                            }
                         }
                         ServerMsg::Clip(clip) => self.area.answer(clip.clone()),
                         ServerMsg::Welcome(_) | ServerMsg::Surface(_) => {
@@ -541,11 +545,15 @@ impl Game {
                             self.copied = None;
                             // The area copy's prototype ids are the old session's, so it goes. A new surface drops
                             // the area drag and held paste, and the copy stays.
+                            // A new session's copy and hand go without a command; a new surface puts the hand away.
                             if matches!(env.msg, ServerMsg::Welcome(_)) {
                                 self.area = AreaHand::default();
                             } else {
                                 self.area.cancel_drag();
                                 self.area.pasting = None;
+                                if let Some(cmd) = self.area.put_away() {
+                                    self.send(cmd);
+                                }
                             }
                             self.drawn_cars.clear();
                             // Smoke and wind belong to the old surface.
@@ -1269,6 +1277,15 @@ impl Game {
         crate::hand::slot_of(&self.hand, &self.world.main_slots, item)
     }
 
+    /// The planner item in the hand (a blueprint, deconstruction or upgrade planner, by `BuildDb::planners`) and its
+    /// main slot, when it has one. None for any other item, and for a planner without a slot (a chest's stack).
+    pub fn planner_slot(&self) -> Option<(PlannerKind, i32)> {
+        let item = self.hand.item.as_ref()?;
+        let kind = *building_of(self.graphics.as_ref())?.planners.get(item.name())?;
+        let slot = i32::try_from(self.hand_hs()?).ok()?;
+        Some((kind, slot))
+    }
+
     /// Drops a waiting window click whose `slots` did not come in time (see `hand::expire_pending`).
     pub fn expire_hand_pending(&mut self, now: std::time::Instant) {
         crate::hand::expire_pending(&mut self.hand_pending, now);
@@ -1663,10 +1680,17 @@ impl Game {
         let building = building_of(self.graphics.as_ref())?;
         let view =
             [centre.x - half_extent.x, centre.y - half_extent.y, centre.x + half_extent.x, centre.y + half_extent.y];
-        let boxes = drag_shapes(&self.world, building, &self.drawn_cars, drag.tool, drag.rect, view);
         let picture = match drag.tool {
             Tool::Copy | Tool::Cut | Tool::Blueprint => BoxKind::Copy,
             Tool::Deconstruct | Tool::Upgrade => BoxKind::NotAllowed,
+        };
+        // A planner from a slot may have its own filters or mappings, which the client doesn't know: no boxes for it.
+        if matches!(drag.tool, Tool::Deconstruct | Tool::Upgrade) && self.area.slot > 0 {
+            return Some((picture, Vec::new()));
+        }
+        let boxes = match drag.tool {
+            Tool::Upgrade => upgrade_shapes(&self.world, building, drag.rect, view, drag.kind),
+            _ => drag_shapes(&self.world, building, &self.drawn_cars, drag.tool, drag.rect, view),
         };
         Some((picture, boxes))
     }
@@ -2896,8 +2920,10 @@ impl Game {
                 centre.x + half_extent.x + COPY_VIEW_MARGIN,
                 centre.y + half_extent.y + COPY_VIEW_MARGIN,
             ];
-            let copy = match (self.copy_at, tints, self.area.clip.as_ref(), self.area.footprint()) {
-                (Some(at), Some(t), Some(clip), Some(footprint)) if self.area.held == Some(Held::Clip) => {
+            let copy = match (self.copy_at, tints, self.area.held_clip(), self.area.footprint()) {
+                (Some(at), Some(t), Some(clip), Some(footprint))
+                    if matches!(self.area.held, Some(Held::Clip | Held::Blueprint)) =>
+                {
                     let spot = area::snap(at, footprint);
                     let turn = self.area.turn();
                     g.db.as_ref()
@@ -3109,6 +3135,50 @@ fn drag_shapes(
     let floors = drag_floors(world, building, area, view);
     boxes.extend(area::floor_boxes(tool, area, &floors, entity_taken));
     boxes.truncate(area::MAX_BOXES);
+    boxes
+}
+
+/// The boxes of an upgrade drag over `area`, drawn for what is in `view` (both `[x1, y1, x2, y2]` tiles): the player's
+/// entities and ghosts the drag's kind takes. A plain drag takes those whose name is an upgrade's `next_upgrade`
+/// (`building.upgrades`' keys), a downgrade those that are an upgrade's target (its values), and Shift those marked for
+/// upgrade. No floors. At most `area::MAX_BOXES`.
+fn upgrade_shapes(
+    world: &World,
+    building: &BuildDb,
+    area: [f64; 4],
+    view: [f64; 4],
+    kind: area::DragKind,
+) -> Vec<[f64; 4]> {
+    let targets: HashSet<&str> = building.upgrades.values().map(String::as_str).collect();
+    let mut boxes = Vec::new();
+    for key in drag_chunks(world, area) {
+        let Some(chunk) = world.chunks.get(&key) else { continue };
+        for e in &chunk.entities {
+            let Some(proto) = world.entity_protos.get(&e.ghost.unwrap_or(e.proto)) else { continue };
+            if proto.kind == TILE_GHOST {
+                continue;
+            }
+            let name = proto.name.as_str();
+            if !building.entities.get(name).is_some_and(|b| b.player_made) {
+                continue;
+            }
+            let takes = match kind {
+                area::DragKind::Plain => building.upgrades.contains_key(name),
+                area::DragKind::Reverse => targets.contains(name),
+                area::DragKind::Shift => e.upgrade.is_some(),
+            };
+            if !takes {
+                continue;
+            }
+            let Some(sel) = pick::static_sel(world, e) else { continue };
+            if area::inside(sel, area) && area::inside(sel, view) {
+                boxes.push(sel);
+            }
+            if boxes.len() >= area::MAX_BOXES {
+                return boxes;
+            }
+        }
+    }
     boxes
 }
 
@@ -5821,6 +5891,25 @@ mod tests {
         assert_eq!(things.len(), 4, "the chest, its ghost, the tree and the wagon; not the far chest");
         assert_eq!(area::boxes(Tool::Copy, area, &things).len(), 2, "the copy takes the chest and its ghost");
         assert_eq!(area::boxes(Tool::Deconstruct, area, &things).len(), 4, "deconstruction takes all four");
+    }
+
+    #[test]
+    fn an_upgrade_drag_boxes_what_upgrades_what_downgrades_and_what_is_marked_in_view() {
+        let (mut world, mut db) = drag_world();
+        let area = [0.0, 0.0, 8.0, 8.0];
+        // Plain: the wooden chests have an upgrade, so the chest and its ghost are boxed.
+        db.upgrades.insert("wooden-chest".into(), "iron-chest".into());
+        assert_eq!(upgrade_shapes(&world, &db, area, area, area::DragKind::Plain).len(), 2);
+        // Reverse: a wooden chest is a target only of a steel chest's upgrade, which there is none of here.
+        assert!(upgrade_shapes(&world, &db, area, area, area::DragKind::Reverse).is_empty());
+        db.upgrades.insert("steel-chest".into(), "wooden-chest".into());
+        assert_eq!(upgrade_shapes(&world, &db, area, area, area::DragKind::Reverse).len(), 2);
+        // Shift: only the entities marked for upgrade.
+        assert!(upgrade_shapes(&world, &db, area, area, area::DragKind::Shift).is_empty());
+        world.chunks.get_mut(&(0, 0)).expect("the near chunk").entities[0].upgrade = Some((5, None));
+        assert_eq!(upgrade_shapes(&world, &db, area, area, area::DragKind::Shift).len(), 1, "the marked chest");
+        // The chests are out of view, so none is boxed.
+        assert_eq!(upgrade_shapes(&world, &db, area, [0.0, 0.0, 1.0, 1.0], area::DragKind::Plain).len(), 0);
     }
 
     #[test]
