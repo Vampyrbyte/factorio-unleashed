@@ -295,3 +295,91 @@ Checks after it (mine): new cases that take one inserter out in the preview and 
    - Test: a made-up set of this shape gives the point at the right end.
 
 Files: `assets/src/gui.rs`, `app/src/ui.rs` (if the drawing needs it), `app/src/blueprint_window.rs`. Acceptance: fmt, clippy without warnings, `cargo test --workspace`.
+
+## BW4: snap to grid
+
+Three commits, in this order: **BW4a** the bridge, **BW4b** placing (client), **BW4c** the window (client).
+
+### Measured for it
+
+In the game, with a chest at (0.5, 0.5) and one at (2.5, 1.5) in the blueprint's own coordinates, and grids of 4 by 3, 6 by 6, 2 by 3 and 1 by 1. The grid's frame in the blueprint's coordinates is always `[0, 0, w, h]`: its top left is the blueprint's **origin**. "Spot" is where the middle of the contents goes, as `area::snap` gives it.
+
+- **Absolute:** the frame covers one cell of a world grid. Its top left is, on each axis, `floor((cursor - pos) / size) * size + pos`, with `pos` the `blueprint_position_relative_to_grid`. For a turned copy `size` is the turned one (swapped for east and west); `pos` is **never** turned or flipped. The contents stand in the frame turned and flipped with it. A drag places once for each cell the cursor comes into.
+- **Relative:** the first one is placed as without a grid. While the button is held the next ones stand at `first + k * size` on each axis, where `k = floor((cursor - cell) / size)` and `cell = floor(first) - size div 2` (whole tiles, `div` rounding down, `size` turned).
+- **The held copy** follows the same rule. With an absolute grid the frame is drawn round the cell too, with a relative one nothing is drawn. There is no flag in the world.
+- `build_blueprint` snaps by itself when the blueprint has an absolute grid. We don't use that: a flipped copy is a stack of its own without a grid, so the client works out the spot and the bridge places exactly there.
+- **The window:** ticking "Snap to grid" gives the contents' size, grid position 0, 0 and "Absolute", whose X, Y are the contents' top left in the blueprint's coordinates modulo the size (never negative). "Relative" empties and darkens the absolute X, Y. Unticked: all fields are empty and dark, the words at half strength, neither radio button chosen.
+- **Grid position** X, Y is the frame's top left, seen from the contents' top left. Saving moves the contents so that the frame's top left is the origin: with grid position 1, 0 the things' coordinates go down by 1 in x. Changing it doesn't change the absolute X, Y.
+- **Fields** take effect while typing. A width of 0 is taken, and saving is then refused with "0 is an invalid snap to grid value." at the cursor.
+- **Shift + left click** in the preview puts the frame's middle tile on the clicked tile.
+- **The preview** fits the contents and the frame together, their common rectangle in the middle.
+
+### BW4a: the bridge
+
+1. `send_clip` (`ui_actions.lua`), first part only, when it has a size: `o = [world.fixed(-cx), world.fixed(-cy)]`, the blueprint's origin seen from the middle of its contents; and for a blueprint with a grid (`bp.blueprint_snap_to_grid` not nil) `snap`, `abs`, `pos` as `grid_state` in `planners.lua` gives them. `planners.lua` requires `ui_actions`, so hand `grid_state` over as `ui_actions.build_mode` is.
+2. `M.place` (`history.lua`): when `bp` has a grid, it is placed from a copy without one: `scratch()`, `set_stack(bp)`, `blueprint_snap_to_grid = nil`; the copy is what is built **and** what is exported for undo, and it is cleared at the end. A `bp` without a grid is used as it is (it may be the scratch stack itself). Read the grid in a `pcall` helper, as `field_of` does.
+3. `M.save` (`planners.lua`): an optional `mv = [dx, dy]`, whole tiles. When it isn't 0, 0 every kept entity's and tile's `position` is moved by it, and both lists are written (`set_blueprint_entities(…, false)`, `set_blueprint_tiles`) even when nothing was taken out. Empty lists aren't written.
+
+Tests in `tests/test_bridge.py` beside the ones for `bp_look` and `bp_save`: the clip's `o`, with and without a grid; a placed blueprint with an absolute grid stands at the sent place and keeps its grid in the slot; `mv` moves entities and tiles and leaves wires alone; no `mv` moves nothing. Extend the fake game only where a call is missing.
+
+### BW4b: placing
+
+- **Protocol:** `Clip` gets `origin: [i64; 2]` (`o`, [0, 0] when missing) and `grid: Option<BlueprintGrid>` (the reading shared with `blueprint_info`). `gather` in `area.rs` keeps the first part's.
+- **`area.rs`**, pure:
+  - `fn frame(clip: &Clip, turn: Turn) -> Option<[f64; 4]>`: the grid's rectangle from the middle of the contents, `[x1, y1, x2, y2]` in tiles: `origin / 256` and `+ size`, then flipped (x negated) when `mirror`, then turned as `turn_one` turns places. None without a grid, or with a size below 1.
+  - `AreaHand::spot(&self, at: [f64; 2]) -> Option<[f64; 2]>`: without a grid `snap(at, footprint)`. Absolute: the cell's top left by the rule above, less the frame's top left. Relative: `snap` when nothing is being pasted, else the rule above from the first spot. `Pasting` gets `first: [f64; 2]`.
+  - `press` and `moved` use it in place of `snap`.
+- **`game.rs`:** the held copy is drawn at `self.area.spot(at)`; with an absolute grid the frame is drawn round it (below).
+- **The frame's picture** (`graphics.rs`): `BoxKind::Snap`, the dump's `cursor_box.blueprint_snap_rectangle` (its loading beside the other kinds). `place_snap_frame(b, sub, out)` draws the four corners as `place_cursor_box_kind` does, and for each side one dash in the middle of every tile but the first and the last. A dash is a piece of the large corner's picture (the last of `corners`): the pixels `[16, 0, 36, 12]` of its 64 by 64, so 36/64 of a tile long and 12/64 wide, along the inside of the edge, a quarter turned for the sides. Never use the whole-tile picture here; a side of one tile has the small corners and no dashes. Sort key as the cursor boxes'.
+
+Tests: absolute with `pos` 0, 0 and 1, 0, at the cursors and results below; turned east; flipped; relative steps to the right, to the left and down; a drag gives one command for each cell; no grid as before. The contents are 3 by 2, `origin` [-1.5, -1] (times 256), the grid 4 by 3, and the spot is the first chest's place plus (1, 0.5), unless it says otherwise. In the turned and flipped rows the chests' places are given.
+
+| grid | cursor | first chest at |
+|---|---|---|
+| absolute 0, 0 | (-200.3, -305.3) | (-203.5, -305.5) |
+| absolute 0, 0 | (-196.3, -302.3) | (-199.5, -302.5) |
+| absolute 1, 0 | (-199.3, -305.3) | (-202.5, -305.5) |
+| absolute 1, 0 | (-198.3, -304.3) | (-198.5, -305.5) |
+| absolute 1, 0, turned east | (-200.3, -305.3) | (-200.5, -307.5), second (-201.5, -305.5) |
+| absolute 1, 0, turned east | (-197.3, -303.3) | (-197.5, -303.5) |
+| absolute 1, 0, flipped | (-198.3, -304.3) | (-195.5, -305.5), second (-197.5, -304.5) |
+| relative 6 by 6, pressed at (-203.3, -305.3) | first (-204.5, -305.5); the next when the cursor is at (-200.3, -305.3), not at (-201.3, -305.3) | (-198.5, -305.5) |
+| relative 6 by 6, pressed at (-196.3, -305.3) | first (-197.5, -305.5); the next at (-200.3, -305.3), not at (-199.3, -305.3) | (-203.5, -305.5) |
+| relative 6 by 6, pressed at (-200.3, -308.3) | first (-201.5, -308.5); the next at (-200.3, -304.3), not at (-200.3, -305.3) | (-201.5, -302.5) |
+| relative 2 by 3, pressed at (-203.3, -305.3) | the next at (-202.3, -305.3), then (-200.3, -305.3) | (-202.5, -305.5), (-200.5, -305.5) |
+
+### BW4c: the window
+
+Places, in the window's interface pixels (section `SNAP_SECTION`, as now):
+
+| part | place |
+|---|---|
+| tick box | `[28, 371, 14, 14]`, its label (the section's title, bold) at x 50, middle y 378 |
+| rows' middles | grid size 406, grid position 438, absolute 470, relative 498 |
+| rows' words | x 28 for `grid-size` and `grid-position`; radio buttons 12 by 12 at x 29, their words `absolute-snapping`, `relative-snapping` at x 48 |
+| fields | 39 by 27: x 300 and x 389, in the middle of their row |
+| fields' labels | ending 6 before their field: `width` and `height` with ":" after them, "X:" and "Y:" for the other two rows |
+
+All words are in `[gui-blueprint]`. The font is `default`, the fields' look `textbox`'s (`active` with the keyboard, `disabled` when off), the number at the right, 6 from the edge, with the typing cursor after it while it has the keyboard. The radio button's style is `radiobutton`, read into a `CheckStyle` as `checkbox` is (`gui.radio`), drawn by a function shared with `checkbox`. Words of an off row are at half strength.
+
+- **State.** The window keeps its own `GridForm`: `on`, `absolute`, and six `TextField`s (`w`, `h`, `x`, `y`, `ax`, `ay`), `Allowed::Signed` (new: digits, and "-" only as the first character), at most 5 characters. `Field` gets one variant for each. A field's number is its text's, 0 for "" or "-". `current()` puts them into `BlueprintState`: `grid` (position only with absolute) and the new `shift: [i32; 2]`, sent as `mv` when it isn't 0, 0 and only with a grid.
+- **From the blueprint:** `corner`, the contents' top left in its coordinates, is `-origin / 256 - size / 2`, rounded. With a grid the grid position is `-corner`. `shift = -(grid position) - corner`: 0, 0 right after opening, so an untouched window isn't `changed()`.
+- **Ticking** sets the values under "Measured". Unticking clears the fields. Choosing "Relative" empties `ax`, `ay`; choosing "Absolute" again gives the corner modulo the size once more (when it was absolute from the start: what was read).
+- **Rails** stand on every second tile. When the contents have an entity whose type `area::rail_flip` knows, everything goes in steps of 2: ticking takes a grid position of -1 on an axis whose corner is odd (else 0) and rounds the size, with that tile, up to an even number. (The game's own values here are unmeasured.)
+- **Saving, copy and new contents** are refused with a notice, and the window stays, in this order: a width or height below 1, `invalid-snap-to-grid-value` with the number for `__1__`; with rails an odd size, `snap-to-grid-value-has-to-be-multiple` with 2; with rails an odd `shift`, `grid-position-value-has-to-be-multiple` with 2. The three words stand at the top of the locale, before any section (`words.ui("", key)`). `Outcome::NoIcon` comes first, as now. The new outcome is `Outcome::Refused { key: &'static str, number: i32 }`.
+- **Input:** a click on a field gives it the keyboard with its text chosen, as the name's; Tab isn't needed; Enter lets go; Escape lets go as from the other fields. Clicks on the tick box, the radio buttons and their words work. While the grid is off, or for `ax`, `ay` while it is relative, a field takes no click.
+- **Shift + left click** in the preview with the grid on: the grid position becomes the clicked tile (whole tiles from the contents' top left, rounded down) less `size div 2` on each axis. It doesn't bring a thing back. `press` gets the state of Shift.
+- **The preview's view:** one function gives the scale and the middle (tiles from the contents' middle) of the common rectangle of contents and frame; `preview_scale` takes that rectangle's size. Every place that now takes `clip.size` and the panel's middle uses it: `hit`, `thing_rect`, `blueprint_panel`. The frame is `[corner of the contents + grid position, + size]`; with a size below 1 it isn't drawn and doesn't count.
+- **Drawn in the preview** over everything: the frame (BW4b's), and the utility sprite `spawn_flag`, one tile wide, its middle at the frame's middle plus (0.27, -0.25).
+- **Script parts:** `grid`, `grid-width`, `grid-height`, `grid-x`, `grid-y`, `absolute`, `relative`, `absolute-x`, `absolute-y`, `tile X Y` isn't needed.
+
+Tests: an untouched window with a grid, and with one whose corner isn't 0, isn't changed; ticking a 3 by 3 with its corner at (-197, -309) gives 3, 3, 0, 0, absolute 1, 0; grid position 1, 0 gives a `shift` of (196, 309) there; typing, "-" and "" ; relative sends no position; the refusals; a Shift click on the tile (2, -1) of a 3 by 3 gives 1, -2; the rails' rule; the view with a frame of 5 by 3 beside contents of 3 by 3.
+
+### Two small points from the last review (in BW4c's commit)
+
+- `assets/src/gui.rs`, where a frame's `border` is used: also require that the set has no shadow and no glow, as its comment says.
+- A test that a taken-out entity's sprites in `blueprint_scene` have the placed ghost's flag and the others' don't, if the existing tests' graphics data allows it; else say so.
+
+Files: bridge `mod/scripts/ui_actions.lua`, `history.lua`, `planners.lua`, `tests/`; client `protocol/src/lib.rs`, `messages.rs`, `assets/src/gui.rs`, `cursor.rs`, `lib.rs`, `app/src/area.rs`, `game.rs`, `graphics.rs`, `blueprint_window.rs`, `text_field.rs`, `input_script.rs`, `main.rs`.
+Acceptance: bridge `tests/test_bridge.py`; client `cargo fmt --check`, `cargo clippy --workspace --all-targets` without warnings, `cargo test --workspace`.
+Checks after it (mine): cases for an absolute and a relative drag, a flipped one, and saving a grid from the window; pictures beside the game's.
