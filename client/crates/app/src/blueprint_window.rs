@@ -1,0 +1,1510 @@
+//! The blueprint window ("Set up new blueprint", "Blueprint item"): what it shows and what its clicks do. The state, the
+//! rules and the places are pure and tested with the game's measures; the drawing and the wiring come with the next
+//! part. Places are interface pixels from the window's top left, measured in the game at scale 1, unless said. The
+//! preview (the blueprint's things drawn in the window) is not here yet.
+
+// BW2b draws and wires the window; until then only the tests use these items.
+#![allow(dead_code)]
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+
+use unleashed_protocol::{
+    BlueprintIcon, BlueprintInfo, BlueprintOk, BlueprintState, Clip, Command, QualityInfo, Recipe,
+};
+use winit::event::MouseButton;
+
+use crate::text_field::{Allowed, Count, TextField};
+
+/// The window's width, and its height with one row of components and no filters.
+const WIDTH: f64 = 805.0;
+const HEIGHT: f64 = 668.0;
+/// Each further row of components makes the window, both panels and the green button's place 40 lower.
+const ROW_GROWTH: f64 = 40.0;
+/// The panels: their top, their height with one row, and their places across.
+const PANEL_TOP: f64 = 39.0;
+const PANEL_HEIGHT: f64 = 573.0;
+const LEFT_PANEL_X: f64 = 12.0;
+const LEFT_PANEL_WIDTH: f64 = 432.0;
+const RIGHT_PANEL_X: f64 = 456.0;
+const RIGHT_PANEL_WIDTH: f64 = 338.0;
+/// A panel's header is 36 high, at the panel's top.
+const HEADER_HEIGHT: f64 = 36.0;
+/// The header buttons: 28 square, their tops at y 43, the last one's left at x 412, 32 further left than the next.
+const BUTTON: f64 = 28.0;
+const BUTTON_TOP: f64 = 43.0;
+const BUTTON_RIGHT: f64 = 412.0;
+const BUTTON_STEP: f64 = 32.0;
+/// The name's text starts at x 24, its middle at y 57. Its pencil is 16 square, 4 after the text, at y 49.
+const NAME_X: f64 = 24.0;
+const NAME_TOP: f64 = 43.0;
+const NAME_HEIGHT: f64 = 28.0;
+const PENCIL: f64 = 16.0;
+const PENCIL_TOP: f64 = 49.0;
+const PENCIL_GAP: f64 = 4.0;
+/// The name's room: its pencil ends 4 before the first header button, which is 48 right of the name's start.
+const NAME_ROOM: f64 = 48.0;
+/// The name field while it is typed in, and its pencil.
+const NAME_FIELD: [f64; 4] = [16.0, 44.0, 200.0, 27.0];
+const NAME_FIELD_PENCIL: [f64; 4] = [220.0, 49.0, 16.0, 16.0];
+/// The icon slots: four of 40 in a row from x 100 at y 123.
+const ICON_SLOT: f64 = 40.0;
+const ICON_SLOTS_X: f64 = 100.0;
+const ICON_SLOTS_TOP: f64 = 123.0;
+/// The big picture's icons: one, or two to four in these places in the order of their index.
+const ONE_BIG_ICON: [f64; 4] = [44.0, 128.0, 32.0, 32.0];
+const BIG_ICONS: [[f64; 4]; 4] =
+    [[28.0, 112.0, 32.0, 32.0], [60.0, 112.0, 32.0, 32.0], [28.0, 144.0, 32.0, 32.0], [60.0, 144.0, 32.0, 32.0]];
+/// The description's field.
+const DESCRIPTION: [f64; 4] = [28.0, 224.0, 400.0, 120.0];
+/// The components: slots of 40, ten in a row, from `[28, 555]`, in a section from y 525 that is 83 high with one row.
+const COMPONENTS_TOP: f64 = 525.0;
+const COMPONENTS_HEIGHT: f64 = 83.0;
+const COMPONENTS_SLOTS_X: f64 = 28.0;
+const COMPONENTS_SLOTS_TOP: f64 = 555.0;
+const SLOTS_PER_ROW: usize = 10;
+/// The gap between a section and the next one, and the filters' head (its label and the first tick box's middle), and
+/// the distance between the tick boxes' middles.
+const SECTION_GAP: f64 = 8.0;
+const FILTERS_HEAD: f64 = 41.0;
+const FILTERS_STEP: f64 = 24.0;
+const TICK: f64 = 14.0;
+const TICK_LEFT: f64 = 28.0;
+/// The green button: its right edge at x 793, its top at y 624 with one row, and 32 high.
+const GREEN_RIGHT: f64 = 793.0;
+const GREEN_TOP: f64 = 624.0;
+const GREEN_HEIGHT: f64 = 32.0;
+/// The close button's place, as in the other windows: 12 from the right edge, 8 from the top, 24 square.
+const CLOSE_BOX: [f64; 4] = [WIDTH - 36.0, 8.0, 24.0, 24.0];
+/// The confirmation: a window of 310 by 132 in the middle of the screen.
+const CONFIRM_WIDTH: f64 = 310.0;
+const CONFIRM_HEIGHT: f64 = 132.0;
+const CONFIRM_PANEL: [f64; 4] = [12.0, 39.0, 286.0, 37.0];
+const CONFIRM_BACK: [f64; 4] = [12.0, 88.0, 112.0, 32.0];
+const CONFIRM_DISCARD: [f64; 4] = [140.0, 88.0, 158.0, 32.0];
+/// The longest name and description, in bytes.
+const NAME_BYTES: usize = 200;
+const TEXT_BYTES: usize = 500;
+/// The blueprint's icons: at most four.
+const ICONS: u32 = 4;
+/// The normal quality's name, which the bridge sends as "normal" or not at all.
+const NORMAL: &str = "normal";
+
+/// The window's place on the screen for a window `width` by `height` (interface pixels) at `scale`: its rectangle and
+/// its scale. The scale is `ui_scale` unless the window would not fit the screen. The window is in the middle, its
+/// top left rounded down.
+fn centred(width: f64, height: f64, screen: (u32, u32), scale: f64) -> ([f64; 4], f64) {
+    let (w, h) = (width * scale, height * scale);
+    let x = ((f64::from(screen.0) - w) / 2.0).floor();
+    let y = ((f64::from(screen.1) - h) / 2.0).floor();
+    ([x, y, w, h], scale)
+}
+
+/// The extra height of the rows of components beyond one, and of the filters' section (none when `kinds` is 0). The
+/// filters' section is 8 under the components and `41 + 24 * kinds` high.
+fn extra(rows: usize, kinds: usize) -> f64 {
+    let filters = if kinds == 0 { 0.0 } else { SECTION_GAP + FILTERS_HEAD + FILTERS_STEP * kinds as f64 };
+    ROW_GROWTH * rows.saturating_sub(1) as f64 + filters
+}
+
+/// The window's place on the screen with `rows` rows of components and `kinds` filter kinds: its rectangle and its
+/// scale. The scale is `ui_scale` unless the window would not fit.
+pub fn place(screen: (u32, u32), ui_scale: f64, rows: usize, kinds: usize) -> ([f64; 4], f64) {
+    let height = HEIGHT + extra(rows, kinds);
+    let scale = ui_scale.min(f64::from(screen.0) / WIDTH).min(f64::from(screen.1) / height);
+    centred(WIDTH, height, screen, scale)
+}
+
+/// The confirmation's place on the screen: its rectangle and its scale.
+pub fn confirm_place(screen: (u32, u32), ui_scale: f64) -> ([f64; 4], f64) {
+    let scale = ui_scale.min(f64::from(screen.0) / CONFIRM_WIDTH).min(f64::from(screen.1) / CONFIRM_HEIGHT);
+    centred(CONFIRM_WIDTH, CONFIRM_HEIGHT, screen, scale)
+}
+
+/// An interface rectangle as the screen shows it, for a window placed by `place` (its rectangle and scale).
+pub fn to_screen(place: ([f64; 4], f64), rect: [f64; 4]) -> [f64; 4] {
+    let (origin, scale) = place;
+    [origin[0] + rect[0] * scale, origin[1] + rect[1] * scale, rect[2] * scale, rect[3] * scale]
+}
+
+/// A screen point as the window's interface pixels, for a window placed at `place`.
+fn to_window(place: ([f64; 4], f64), point: (f64, f64)) -> (f64, f64) {
+    let (origin, scale) = place;
+    ((point.0 - origin[0]) / scale, (point.1 - origin[1]) / scale)
+}
+
+/// Whether `point` is inside `rect` (its left and top edges included).
+fn inside(rect: [f64; 4], point: (f64, f64)) -> bool {
+    point.0 >= rect[0] && point.0 < rect[0] + rect[2] && point.1 >= rect[1] && point.1 < rect[1] + rect[3]
+}
+
+/// The place of a component slot `i` (in the window's order, ten in a row).
+fn component_slot(i: usize) -> [f64; 4] {
+    let (row, column) = (i / SLOTS_PER_ROW, i % SLOTS_PER_ROW);
+    [
+        COMPONENTS_SLOTS_X + ICON_SLOT * column as f64,
+        COMPONENTS_SLOTS_TOP + ICON_SLOT * row as f64,
+        ICON_SLOT,
+        ICON_SLOT,
+    ]
+}
+
+/// The place of icon slot `index` (1 to 4).
+fn icon_slot(index: u32) -> [f64; 4] {
+    [ICON_SLOTS_X + ICON_SLOT * (index - 1) as f64, ICON_SLOTS_TOP, ICON_SLOT, ICON_SLOT]
+}
+
+/// The top of the filters' section with `rows` rows of components.
+fn filters_top(rows: usize) -> f64 {
+    COMPONENTS_TOP + COMPONENTS_HEIGHT + ROW_GROWTH * rows.saturating_sub(1) as f64 + SECTION_GAP
+}
+
+/// The blueprint window's buttons in its header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    NewContents,
+    Copy,
+    Upgrade,
+    Parametrise,
+    Export,
+    Delete,
+}
+
+/// Which text field has the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    Name,
+    Text,
+}
+
+/// The kinds of the filters section: the modules, the entities and the floors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Modules,
+    Entities,
+    Tiles,
+}
+
+/// What the mouse is over in the window: a button, the name or its pencil, an icon slot (1 to 4), the description,
+/// a component, a filter's tick box, the green button, or the window elsewhere. In the confirmation, its two buttons or
+/// elsewhere in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Close,
+    Header(Button),
+    Name,
+    Icon(u32),
+    Description,
+    Component(usize),
+    Kind(Kind),
+    Confirm,
+    Frame,
+    Back,
+    Discard,
+    Confirmation,
+}
+
+/// What a click or key does beyond the window's own state, for the caller to act on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// Nothing for the caller to do.
+    Nothing,
+    /// Close the window, after sending the command when there is one (the close button, Escape, copy, delete).
+    Close(Option<Command>),
+    /// Send the command and wait for its answer (`bp_ok`).
+    Send(Command),
+    /// Send the command, close the window and take the blueprint tool for the slot ("new contents").
+    NewContents(Command),
+    /// The blueprint has no icon: a notice at the cursor, and the window stays.
+    NoIcon,
+    /// Open the signal picker for the icon slot (1 to 4).
+    OpenPicker(u32),
+}
+
+/// One component of the blueprint: an item of one quality, with its count over everything the blueprint holds (the
+/// total), which orders the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Component {
+    pub item: String,
+    pub quality: String,
+    pub total: u32,
+}
+
+/// Where a piece of the blueprint comes from: an entity, a floor tile, or the modules of an entity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    Entity,
+    Tile,
+    Module,
+}
+
+/// One thing the blueprint holds, as the components count it: its item and quality, its count, and its number (the
+/// entity's, or the tile's place; for modules, the number of the entity they are in). None when the bridge sent none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Piece {
+    part: Part,
+    number: Option<u32>,
+    item: String,
+    quality: String,
+    count: u32,
+}
+
+/// The blueprint window's state. `start` is what was read, `state` what it becomes; the name and the description are
+/// in their fields while the window is open (see `current`). Nothing is written before a save.
+#[derive(Debug, Clone)]
+pub struct Open {
+    /// The blueprint's main slot, or -1 for a new one.
+    pub slot: i32,
+    /// A new one that is kept (Alt+B), not a temporary.
+    pub keep: bool,
+    pub info: BlueprintInfo,
+    pub clip: Clip,
+    pub start: BlueprintState,
+    pub state: BlueprintState,
+    pub name: TextField,
+    pub text: TextField,
+    pub focus: Option<Field>,
+    /// The confirmation ("There are unconfirmed changes.") is up.
+    pub asking: bool,
+    /// A save is on its way; the window waits for its answer.
+    pub waiting: bool,
+    /// The components, in their order.
+    pub components: Vec<Component>,
+    /// The width of the name's text and of the green button's word, in interface pixels, set by the drawing (0 until
+    /// then).
+    pub name_w: f64,
+    pub button_w: f64,
+    pieces: Vec<Piece>,
+}
+
+impl Open {
+    /// The window for the blueprint `info` (its slot is `info.slot`), with the copy's `clip` and the game's `items` and
+    /// `qualities`. `keep` for a new one that is kept. Nothing is removed yet.
+    pub fn new(keep: bool, info: BlueprintInfo, clip: Clip, items: &[Recipe], qualities: &[QualityInfo]) -> Self {
+        let mut icons: Vec<BlueprintIcon> =
+            info.icons.iter().filter(|i| (1..=ICONS).contains(&i.index)).cloned().collect();
+        icons.sort_by_key(|i| i.index);
+        let state = BlueprintState {
+            name: info.name.clone(),
+            text: info.text.clone(),
+            icons,
+            grid: info.grid.clone(),
+            removed: Vec::new(),
+            removed_tiles: Vec::new(),
+        };
+        let pieces = pieces_of(&info, &clip);
+        let components = components_of(&pieces, items, qualities);
+        Self {
+            slot: info.slot,
+            keep,
+            name: TextField::with_text(info.name.clone(), NAME_BYTES, Count::Bytes, Allowed::Any),
+            text: TextField::with_text(info.text.clone(), TEXT_BYTES, Count::Bytes, Allowed::Any),
+            start: state.clone(),
+            state,
+            focus: None,
+            asking: false,
+            waiting: false,
+            components,
+            name_w: 0.0,
+            button_w: 0.0,
+            pieces,
+            info,
+            clip,
+        }
+    }
+
+    /// Whether the blueprint is a new one (no main slot).
+    pub fn is_new(&self) -> bool {
+        self.slot == -1
+    }
+
+    /// The filters' kinds the window shows: none unless the blueprint has modules or floors, then those it has.
+    pub fn kinds(&self) -> Vec<Kind> {
+        let modules = !self.info.modules.is_empty();
+        let tiles = !self.clip.tiles.is_empty();
+        if !modules && !tiles {
+            return Vec::new();
+        }
+        let mut kinds = Vec::new();
+        if modules {
+            kinds.push(Kind::Modules);
+        }
+        if self.pieces.iter().any(|p| p.part == Part::Entity) {
+            kinds.push(Kind::Entities);
+        }
+        if tiles {
+            kinds.push(Kind::Tiles);
+        }
+        kinds
+    }
+
+    /// The number of the component `k` that is left: what it counts without what is taken out. A module counts only
+    /// while its entity is in the blueprint.
+    pub fn count(&self, k: usize) -> u32 {
+        let Some(c) = self.components.get(k) else { return 0 };
+        self.pieces
+            .iter()
+            .filter(|p| p.item == c.item && p.quality == c.quality && !self.gone(p))
+            .map(|p| p.count)
+            .sum()
+    }
+
+    /// Takes all of component `k` out: its entities and floors go into the lists. A component of modules only has
+    /// nothing to take out.
+    pub fn remove(&mut self, k: usize) {
+        self.apply(k, true);
+    }
+
+    /// Brings component `k` back: its entities and floors come out of the lists.
+    pub fn restore(&mut self, k: usize) {
+        self.apply(k, false);
+    }
+
+    /// Whether a filter's kind is on: nothing of it is taken out. Modules are always on.
+    pub fn kind_on(&self, kind: Kind) -> bool {
+        let part = match kind {
+            Kind::Modules => return true,
+            Kind::Entities => Part::Entity,
+            Kind::Tiles => Part::Tile,
+        };
+        !self.pieces.iter().any(|p| p.part == part && self.gone(p))
+    }
+
+    /// A click on a filter: an on kind is taken out whole, an off one brought back. Modules do nothing yet.
+    pub fn toggle_kind(&mut self, kind: Kind) {
+        if kind == Kind::Modules {
+            return;
+        }
+        let removing = self.kind_on(kind);
+        self.set_kind(kind, removing);
+    }
+
+    /// Takes the entity `number` out of the blueprint (for the preview).
+    pub fn remove_entity(&mut self, number: u32) {
+        set_listed(&mut self.state.removed, number, true);
+    }
+
+    /// Brings the entity `number` back.
+    pub fn restore_entity(&mut self, number: u32) {
+        set_listed(&mut self.state.removed, number, false);
+    }
+
+    /// Takes the floor at `place` (its place in the blueprint's tiles) out.
+    pub fn remove_tile(&mut self, place: u32) {
+        set_listed(&mut self.state.removed_tiles, place, true);
+    }
+
+    /// Brings the floor at `place` back.
+    pub fn restore_tile(&mut self, place: u32) {
+        set_listed(&mut self.state.removed_tiles, place, false);
+    }
+
+    /// Sets the icon at `index` (1 to 4), or empties it with None. The icons stay sorted by index.
+    pub fn set_icon(&mut self, index: u32, icon: Option<BlueprintIcon>) {
+        if !(1..=ICONS).contains(&index) {
+            return;
+        }
+        self.state.icons.retain(|i| i.index != index);
+        if let Some(mut icon) = icon {
+            icon.index = index;
+            self.state.icons.push(icon);
+        }
+        self.state.icons.sort_by_key(|i| i.index);
+    }
+
+    /// The big picture's icons with their places (interface pixels): one icon at its place, two to four in order.
+    pub fn big_icons(&self) -> Vec<([f64; 4], &BlueprintIcon)> {
+        match self.state.icons.as_slice() {
+            [] => Vec::new(),
+            [one] => vec![(ONE_BIG_ICON, one)],
+            many => many.iter().zip(BIG_ICONS).map(|(icon, rect)| (rect, icon)).collect(),
+        }
+    }
+
+    /// Whether the window's state differs from what was read.
+    pub fn changed(&self) -> bool {
+        self.current() != self.start
+    }
+
+    /// Whether a text field has the keyboard, so that typed keys are its text (never while waiting or asking).
+    pub fn typing(&self) -> bool {
+        self.focus.is_some() && !self.waiting && !self.asking
+    }
+
+    /// Types `text` into the field that has the keyboard. True when a field took it (see `typing`).
+    pub fn typed(&mut self, text: &str) -> bool {
+        if !self.typing() {
+            return false;
+        }
+        if let Some(field) = self.focus {
+            self.field_mut(field).type_text(text);
+        }
+        true
+    }
+
+    /// Backspace in the field that has the keyboard. True when a field took it.
+    pub fn backspace(&mut self) -> bool {
+        if !self.typing() {
+            return false;
+        }
+        if let Some(field) = self.focus {
+            self.field_mut(field).backspace();
+        }
+        true
+    }
+
+    /// The green button, or E (`from_key`). Nothing while waiting or asking, and for E while a field types. Without an
+    /// icon it is refused; otherwise the save is sent and the window waits for its answer.
+    pub fn confirm(&mut self, from_key: bool) -> Outcome {
+        if self.waiting || self.asking || (from_key && self.focus.is_some()) {
+            return Outcome::Nothing;
+        }
+        if self.state.icons.is_empty() {
+            return Outcome::NoIcon;
+        }
+        self.waiting = true;
+        Outcome::Send(self.command(false))
+    }
+
+    /// The answer to a save (`bp_ok`). For this window's own save: a refusal ends the waiting, else the window closes.
+    pub fn ok(&mut self, answer: &BlueprintOk) -> Outcome {
+        if !self.waiting || answer.q != self.info.q {
+            return Outcome::Nothing;
+        }
+        if answer.refused {
+            self.waiting = false;
+            return Outcome::Nothing;
+        }
+        Outcome::Close(None)
+    }
+
+    /// The close button, and "Discard changes": the window closes and a new blueprint is thrown away. While waiting
+    /// the save is on its way, so nothing is thrown away.
+    pub fn close(&self) -> Outcome {
+        if !self.waiting && self.is_new() {
+            Outcome::Close(Some(Command::BlueprintDelete { slot: -1 }))
+        } else {
+            Outcome::Close(None)
+        }
+    }
+
+    /// Escape: a confirmation goes back, a field that has the keyboard lets go, an unchanged window closes, and a
+    /// changed one asks first.
+    pub fn escape(&mut self) -> Outcome {
+        if self.waiting {
+            return Outcome::Nothing;
+        }
+        if self.asking {
+            self.asking = false;
+            return Outcome::Nothing;
+        }
+        if self.focus.take().is_some() {
+            return Outcome::Nothing;
+        }
+        if !self.changed() {
+            return self.close();
+        }
+        self.asking = true;
+        Outcome::Nothing
+    }
+
+    /// Enter: ends the renaming. Nothing in the description.
+    pub fn enter(&mut self) -> Outcome {
+        if !self.waiting && !self.asking && self.focus == Some(Field::Name) {
+            self.focus = None;
+        }
+        Outcome::Nothing
+    }
+
+    /// A header button. Copy and new contents need an icon; copy keeps the blueprint and closes, new contents sends the
+    /// save and then takes the blueprint tool for the slot. Upgrade, parametrise and export do nothing yet.
+    pub fn button(&self, button: Button) -> Outcome {
+        if self.waiting || self.asking {
+            return Outcome::Nothing;
+        }
+        match button {
+            Button::Copy if self.state.icons.is_empty() => Outcome::NoIcon,
+            Button::NewContents if self.state.icons.is_empty() => Outcome::NoIcon,
+            Button::Copy => Outcome::Close(Some(self.command(true))),
+            Button::NewContents => Outcome::NewContents(self.command(false)),
+            Button::Delete => Outcome::Close(Some(Command::BlueprintDelete { slot: self.slot })),
+            Button::Upgrade | Button::Parametrise | Button::Export => Outcome::Nothing,
+        }
+    }
+
+    /// The window's place on the screen with the layout it has now.
+    pub fn window(&self, screen: (u32, u32), ui_scale: f64) -> ([f64; 4], f64) {
+        let (rows, kinds) = self.layout();
+        place(screen, ui_scale, rows, kinds)
+    }
+
+    /// The header buttons, from the left: for a blueprint in a slot, six; for a new one, upgrade, parametrise and export.
+    pub fn header_buttons(&self) -> Vec<Button> {
+        if self.is_new() {
+            vec![Button::Upgrade, Button::Parametrise, Button::Export]
+        } else {
+            vec![
+                Button::NewContents,
+                Button::Copy,
+                Button::Upgrade,
+                Button::Parametrise,
+                Button::Export,
+                Button::Delete,
+            ]
+        }
+    }
+
+    /// The header buttons' places (interface pixels), from the left.
+    pub fn header_rects(&self) -> Vec<(Button, [f64; 4])> {
+        let buttons = self.header_buttons();
+        let n = buttons.len();
+        buttons
+            .into_iter()
+            .enumerate()
+            .map(|(j, b)| (b, [BUTTON_RIGHT - BUTTON_STEP * (n - 1 - j) as f64, BUTTON_TOP, BUTTON, BUTTON]))
+            .collect()
+    }
+
+    /// The two panels' places: the left one (with its header at its top) and the right one.
+    pub fn panels(&self) -> ([f64; 4], [f64; 4]) {
+        let height = PANEL_HEIGHT + extra(self.comp_rows(), self.kinds().len());
+        ([LEFT_PANEL_X, PANEL_TOP, LEFT_PANEL_WIDTH, height], [RIGHT_PANEL_X, PANEL_TOP, RIGHT_PANEL_WIDTH, height])
+    }
+
+    /// The panel headers' places: the left one and the right one (36 high, at the panels' tops).
+    pub fn headers(&self) -> ([f64; 4], [f64; 4]) {
+        (
+            [LEFT_PANEL_X, PANEL_TOP, LEFT_PANEL_WIDTH, HEADER_HEIGHT],
+            [RIGHT_PANEL_X, PANEL_TOP, RIGHT_PANEL_WIDTH, HEADER_HEIGHT],
+        )
+    }
+
+    /// The name's text and its pencil (interface pixels). While the name is typed in, its field and its own pencil.
+    pub fn name_areas(&self) -> ([f64; 4], [f64; 4]) {
+        if self.focus == Some(Field::Name) {
+            return (NAME_FIELD, NAME_FIELD_PENCIL);
+        }
+        let width = self.name_width();
+        ([NAME_X, NAME_TOP, width, NAME_HEIGHT], [NAME_X + width + PENCIL_GAP, PENCIL_TOP, PENCIL, PENCIL])
+    }
+
+    /// The width of the name's text: `name_w`, at most so that the pencil ends 4 before the first header button.
+    pub fn name_width(&self) -> f64 {
+        let first = BUTTON_RIGHT - BUTTON_STEP * (self.header_buttons().len() - 1) as f64;
+        self.name_w.min(first - NAME_ROOM)
+    }
+
+    /// The description's field (interface pixels).
+    pub fn description_rect(&self) -> [f64; 4] {
+        DESCRIPTION
+    }
+
+    /// The close button's place (interface pixels).
+    pub fn close_box(&self) -> [f64; 4] {
+        CLOSE_BOX
+    }
+
+    /// The green button's place (interface pixels), `button_w` wide.
+    pub fn confirm_button(&self) -> [f64; 4] {
+        let (rows, kinds) = self.layout();
+        [GREEN_RIGHT - self.button_w, GREEN_TOP + extra(rows, kinds), self.button_w, GREEN_HEIGHT]
+    }
+
+    /// The filters' tick boxes (interface pixels), with their kinds in the order of `kinds`.
+    pub fn kind_boxes(&self) -> Vec<(Kind, [f64; 4])> {
+        let top = filters_top(self.comp_rows());
+        self.kinds()
+            .into_iter()
+            .enumerate()
+            .map(|(j, kind)| {
+                let middle = top + FILTERS_HEAD + FILTERS_STEP * j as f64;
+                (kind, [TICK_LEFT, middle - TICK / 2.0, TICK, TICK])
+            })
+            .collect()
+    }
+
+    /// What the mouse is over at `point` (screen pixels), for the window as it is placed on `screen` at `ui_scale`.
+    /// With the confirmation up, only its buttons and its frame count.
+    pub fn hit(&self, point: (f64, f64), screen: (u32, u32), ui_scale: f64) -> Option<Hit> {
+        if self.asking {
+            let place = confirm_place(screen, ui_scale);
+            let p = to_window(place, point);
+            if inside(CONFIRM_BACK, p) {
+                return Some(Hit::Back);
+            }
+            if inside(CONFIRM_DISCARD, p) {
+                return Some(Hit::Discard);
+            }
+            return inside([0.0, 0.0, CONFIRM_WIDTH, CONFIRM_HEIGHT], p).then_some(Hit::Confirmation);
+        }
+        let place = self.window(screen, ui_scale);
+        let p = to_window(place, point);
+        let (rows, kinds) = self.layout();
+        if !inside([0.0, 0.0, WIDTH, HEIGHT + extra(rows, kinds)], p) {
+            return None;
+        }
+        if inside(CLOSE_BOX, p) {
+            return Some(Hit::Close);
+        }
+        if let Some((b, _)) = self.header_rects().into_iter().find(|(_, r)| inside(*r, p)) {
+            return Some(Hit::Header(b));
+        }
+        let (text, pencil) = self.name_areas();
+        if inside(text, p) || inside(pencil, p) {
+            return Some(Hit::Name);
+        }
+        if let Some(k) = (1..=ICONS).find(|&k| inside(icon_slot(k), p)) {
+            return Some(Hit::Icon(k));
+        }
+        if inside(DESCRIPTION, p) {
+            return Some(Hit::Description);
+        }
+        if let Some(i) = (0..self.components.len()).find(|&i| inside(component_slot(i), p)) {
+            return Some(Hit::Component(i));
+        }
+        if let Some((kind, _)) = self.kind_boxes().into_iter().find(|(_, r)| inside(*r, p)) {
+            return Some(Hit::Kind(kind));
+        }
+        if inside(self.confirm_button(), p) {
+            return Some(Hit::Confirm);
+        }
+        Some(Hit::Frame)
+    }
+
+    /// A press at `point` (screen pixels). A press anywhere but in the field that has the keyboard ends its focus first.
+    /// While waiting only the close button works; while asking only the confirmation's buttons do.
+    pub fn press(&mut self, point: (f64, f64), button: MouseButton, screen: (u32, u32), ui_scale: f64) -> Outcome {
+        let hit = self.hit(point, screen, ui_scale);
+        let left = button == MouseButton::Left;
+        let keeps = matches!(
+            (self.focus, hit),
+            (Some(Field::Name), Some(Hit::Name)) | (Some(Field::Text), Some(Hit::Description))
+        );
+        if !keeps {
+            self.focus = None;
+        }
+        if self.waiting {
+            return if left && hit == Some(Hit::Close) { self.close() } else { Outcome::Nothing };
+        }
+        if self.asking {
+            return match hit {
+                Some(Hit::Back) if left => {
+                    self.asking = false;
+                    Outcome::Nothing
+                }
+                Some(Hit::Discard) if left => self.close(),
+                _ => Outcome::Nothing,
+            };
+        }
+        match hit {
+            None | Some(Hit::Frame) | Some(Hit::Confirmation) | Some(Hit::Back) | Some(Hit::Discard) => {
+                Outcome::Nothing
+            }
+            Some(Hit::Close) if left => self.close(),
+            Some(Hit::Header(b)) if left => self.button(b),
+            Some(Hit::Name) => {
+                if left && self.focus != Some(Field::Name) {
+                    self.focus = Some(Field::Name);
+                    self.name.focus();
+                }
+                Outcome::Nothing
+            }
+            Some(Hit::Description) => {
+                if left && self.focus != Some(Field::Text) {
+                    self.focus = Some(Field::Text);
+                    self.text.focus();
+                }
+                Outcome::Nothing
+            }
+            Some(Hit::Icon(k)) => match button {
+                MouseButton::Left => Outcome::OpenPicker(k),
+                MouseButton::Right => {
+                    self.set_icon(k, None);
+                    Outcome::Nothing
+                }
+                _ => Outcome::Nothing,
+            },
+            Some(Hit::Component(i)) => {
+                match button {
+                    MouseButton::Left => self.restore(i),
+                    MouseButton::Right => self.remove(i),
+                    _ => {}
+                }
+                Outcome::Nothing
+            }
+            Some(Hit::Kind(kind)) if left => {
+                self.toggle_kind(kind);
+                Outcome::Nothing
+            }
+            Some(Hit::Confirm) if left => self.confirm(false),
+            _ => Outcome::Nothing,
+        }
+    }
+
+    /// The number of component rows: ten to a row, at least one.
+    fn comp_rows(&self) -> usize {
+        self.components.len().div_ceil(SLOTS_PER_ROW).max(1)
+    }
+
+    /// The layout's counts: the component rows and the filter kinds shown.
+    fn layout(&self) -> (usize, usize) {
+        (self.comp_rows(), self.kinds().len())
+    }
+
+    /// The field that is `field`, mutably.
+    fn field_mut(&mut self, field: Field) -> &mut TextField {
+        match field {
+            Field::Name => &mut self.name,
+            Field::Text => &mut self.text,
+        }
+    }
+
+    /// The state as the window has it now: the fields' texts put in.
+    fn current(&self) -> BlueprintState {
+        BlueprintState { name: self.name.text.clone(), text: self.text.text.clone(), ..self.state.clone() }
+    }
+
+    /// The save command for the window's state: a copy (`copy`) or the save itself.
+    fn command(&self, copy: bool) -> Command {
+        Command::BlueprintSave { q: self.info.q, slot: self.slot, copy, state: self.current() }
+    }
+
+    /// Whether a piece is taken out: its number is in the list of its kind (a module, its entity's).
+    fn gone(&self, piece: &Piece) -> bool {
+        let Some(n) = piece.number else { return false };
+        let list = if piece.part == Part::Tile { &self.state.removed_tiles } else { &self.state.removed };
+        list.binary_search(&n).is_ok()
+    }
+
+    /// Takes component `k`'s entities and floors out (`removing`) or brings them back.
+    fn apply(&mut self, k: usize, removing: bool) {
+        let Some(c) = self.components.get(k) else { return };
+        let placed: Vec<(Part, Option<u32>)> = self
+            .pieces
+            .iter()
+            .filter(|p| p.part != Part::Module && p.item == c.item && p.quality == c.quality)
+            .map(|p| (p.part, p.number))
+            .collect();
+        if placed.is_empty() {
+            log::debug!("blueprint window: {} is only modules, so nothing is taken out", c.item);
+            return;
+        }
+        for (part, number) in placed {
+            let Some(n) = number else { continue };
+            let list = if part == Part::Tile { &mut self.state.removed_tiles } else { &mut self.state.removed };
+            set_listed(list, n, removing);
+        }
+    }
+
+    /// Takes all of a filter kind's entities or floors out (`removing`) or brings them back. Modules have none to do.
+    fn set_kind(&mut self, kind: Kind, removing: bool) {
+        let part = match kind {
+            Kind::Modules => return,
+            Kind::Entities => Part::Entity,
+            Kind::Tiles => Part::Tile,
+        };
+        for piece in self.pieces.iter().filter(|p| p.part == part) {
+            let Some(n) = piece.number else { continue };
+            let list = if part == Part::Tile { &mut self.state.removed_tiles } else { &mut self.state.removed };
+            set_listed(list, n, removing);
+        }
+    }
+}
+
+/// Adds `n` to the sorted list when `present`, takes it out when not. The list stays sorted and without doubles.
+fn set_listed(list: &mut Vec<u32>, n: u32, present: bool) {
+    match (list.binary_search(&n), present) {
+        (Err(at), true) => list.insert(at, n),
+        (Ok(at), false) => {
+            list.remove(at);
+        }
+        _ => {}
+    }
+}
+
+/// A quality's name as the window keeps it: "normal" for an empty name or the normal quality.
+fn normal_or(quality: &str) -> String {
+    if quality.is_empty() { NORMAL.to_string() } else { quality.to_string() }
+}
+
+/// The level of a quality, for the order of the components: normal first, an unknown quality last.
+fn quality_level(qualities: &[QualityInfo], quality: &str) -> u32 {
+    let found = qualities.iter().find(|q| q.name == quality).map(|q| q.level);
+    found.unwrap_or(if quality == NORMAL { 0 } else { u32::MAX })
+}
+
+/// Everything the blueprint holds, as pieces: each entity with an item (by its copy's row), each floor with an item,
+/// and each module request.
+fn pieces_of(info: &BlueprintInfo, clip: &Clip) -> Vec<Piece> {
+    let entities = clip.entities.iter().enumerate().filter_map(|(i, entity)| {
+        let (_, item, count) = info.entity_items.iter().find(|(proto, _, _)| *proto == entity.proto)?;
+        Some(Piece {
+            part: Part::Entity,
+            number: clip.numbers.get(i).copied(),
+            item: item.clone(),
+            quality: normal_or(entity.quality.as_deref().unwrap_or("")),
+            count: *count,
+        })
+    });
+    let tiles = clip.tiles.iter().enumerate().filter_map(|(i, tile)| {
+        let (_, item, count) = info.tile_items.iter().find(|(name, _, _)| *name == tile.name)?;
+        Some(Piece {
+            part: Part::Tile,
+            number: clip.tile_numbers.get(i).copied(),
+            item: item.clone(),
+            quality: NORMAL.to_string(),
+            count: *count,
+        })
+    });
+    let modules = info.modules.iter().map(|(number, item, count, quality)| Piece {
+        part: Part::Module,
+        number: Some(*number),
+        item: item.clone(),
+        quality: normal_or(quality),
+        count: *count,
+    });
+    entities.chain(tiles).chain(modules).collect()
+}
+
+/// The components: the pieces added up by item and quality, ordered by their total (the highest first), then by the
+/// item's place in `items` (an item not in it last, by name), then by the quality's level.
+fn components_of(pieces: &[Piece], items: &[Recipe], qualities: &[QualityInfo]) -> Vec<Component> {
+    let mut totals: BTreeMap<(String, String), u32> = BTreeMap::new();
+    for piece in pieces {
+        *totals.entry((piece.item.clone(), piece.quality.clone())).or_default() += piece.count;
+    }
+    let mut list: Vec<Component> =
+        totals.into_iter().map(|((item, quality), total)| Component { item, quality, total }).collect();
+    list.sort_by_cached_key(|c| {
+        let place = items.iter().position(|recipe| recipe.name == c.item).unwrap_or(usize::MAX);
+        (Reverse(c.total), place, c.item.clone(), quality_level(qualities, &c.quality), c.quality.clone())
+    });
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unleashed_protocol::{BlueprintGrid, ClipEntity, ClipTile};
+
+    /// The screen the window is tested on: the game's 1856 by 1016 at scale 1.
+    const SCREEN: (u32, u32) = (1856, 1016);
+
+    fn recipe(name: &str) -> Recipe {
+        Recipe {
+            name: name.into(),
+            energy: 0.0,
+            group: String::new(),
+            group_order: String::new(),
+            subgroup: String::new(),
+            subgroup_order: String::new(),
+            order: String::new(),
+            ingredients: Vec::new(),
+            products: Vec::new(),
+        }
+    }
+
+    fn items() -> Vec<Recipe> {
+        vec![recipe("belt"), recipe("assembler"), recipe("floor-tile")]
+    }
+
+    fn qualities() -> Vec<QualityInfo> {
+        vec![
+            QualityInfo { name: "normal".into(), level: 1, unlocked: true },
+            QualityInfo { name: "uncommon".into(), level: 2, unlocked: true },
+        ]
+    }
+
+    fn icon(index: u32, kind: &str, name: &str) -> BlueprintIcon {
+        BlueprintIcon { index, kind: kind.into(), name: name.into(), quality: "normal".into() }
+    }
+
+    /// A blueprint in slot 3 (save 7): a belt, a belt of uncommon quality, an assembler with two modules and a floor.
+    /// Entities are numbered 1, 2 and 3, the floor 1.
+    fn sample() -> (BlueprintInfo, Clip) {
+        let info = BlueprintInfo {
+            q: 7,
+            slot: 3,
+            name: "Old".into(),
+            entity_items: vec![(1, "belt".into(), 1), (2, "assembler".into(), 1)],
+            tile_items: vec![("stone-path".into(), "floor-tile".into(), 1)],
+            modules: vec![(3, "module".into(), 2, "normal".into())],
+            ..Default::default()
+        };
+        let clip = Clip {
+            entities: vec![
+                ClipEntity { proto: 1, ..Default::default() },
+                ClipEntity { proto: 1, quality: Some("uncommon".into()), ..Default::default() },
+                ClipEntity { proto: 2, ..Default::default() },
+            ],
+            tiles: vec![ClipTile { name: "stone-path".into(), ..Default::default() }],
+            numbers: vec![1, 2, 3],
+            tile_numbers: vec![1],
+            ..Default::default()
+        };
+        (info, clip)
+    }
+
+    /// The sample with one icon, in slot 3, open as a blueprint in a slot.
+    fn open() -> Open {
+        let (mut info, clip) = sample();
+        info.icons = vec![icon(1, "item", "iron-plate")];
+        Open::new(false, info, clip, &items(), &qualities())
+    }
+
+    /// The sample with no icon, as a new blueprint.
+    fn open_new_without_icon() -> Open {
+        let (mut info, clip) = sample();
+        info.slot = -1;
+        Open::new(false, info, clip, &items(), &qualities())
+    }
+
+    /// The centre of an interface rectangle on the screen, for a window open as `open` is.
+    fn at(open: &Open, rect: [f64; 4]) -> (f64, f64) {
+        let shown = to_screen(open.window(SCREEN, 1.0), rect);
+        (shown[0] + shown[2] / 2.0, shown[1] + shown[3] / 2.0)
+    }
+
+    /// The centre of an interface rectangle of the confirmation on the screen.
+    fn at_confirm(rect: [f64; 4]) -> (f64, f64) {
+        let shown = to_screen(confirm_place(SCREEN, 1.0), rect);
+        (shown[0] + shown[2] / 2.0, shown[1] + shown[3] / 2.0)
+    }
+
+    /// A press at the centre of a window rectangle (interface pixels).
+    fn click(open: &mut Open, rect: [f64; 4], button: MouseButton) -> Outcome {
+        let point = at(open, rect);
+        open.press(point, button, SCREEN, 1.0)
+    }
+
+    fn left(open: &mut Open, rect: [f64; 4]) -> Outcome {
+        click(open, rect, MouseButton::Left)
+    }
+
+    fn right(open: &mut Open, rect: [f64; 4]) -> Outcome {
+        click(open, rect, MouseButton::Right)
+    }
+
+    /// A press at a screen point.
+    fn tap(open: &mut Open, point: (f64, f64), button: MouseButton) -> Outcome {
+        open.press(point, button, SCREEN, 1.0)
+    }
+
+    /// The sample with no filters: no modules and no floors.
+    fn plain() -> Open {
+        let (mut info, mut clip) = sample();
+        info.icons = vec![icon(1, "item", "iron-plate")];
+        info.modules.clear();
+        clip.tiles.clear();
+        Open::new(false, info, clip, &items(), &qualities())
+    }
+
+    fn save(q: u32, slot: i32, copy: bool, state: BlueprintState) -> Command {
+        Command::BlueprintSave { q, slot, copy, state }
+    }
+
+    #[test]
+    fn the_window_is_centred_with_one_row() {
+        let (rect, scale) = place(SCREEN, 1.0, 1, 0);
+        assert_eq!(rect, [525.0, 174.0, 805.0, 668.0]);
+        assert_eq!(scale, 1.0);
+    }
+
+    #[test]
+    fn two_rows_and_filters_make_the_window_taller() {
+        assert_eq!(place(SCREEN, 1.0, 2, 0).0, [525.0, 154.0, 805.0, 708.0], "a row is 40 more");
+        // The filters add 8 and 41 + 24 per kind: three kinds make 121 more.
+        assert_eq!(place(SCREEN, 1.0, 1, 3).0, [525.0, 113.0, 805.0, 789.0]);
+    }
+
+    #[test]
+    fn a_small_screen_scales_the_window_to_fit() {
+        let (rect, scale) = place((400, 300), 1.0, 1, 0);
+        assert!((scale - 300.0 / 668.0).abs() < 1e-9, "the height decides: {scale}");
+        assert!(rect[0] >= 0.0 && rect[0] + rect[2] <= 400.0, "{rect:?}");
+        assert!(rect[1] >= 0.0 && rect[1] + rect[3] <= 300.0 + 1e-6, "{rect:?}");
+    }
+
+    #[test]
+    fn the_confirmation_is_centred() {
+        assert_eq!(confirm_place(SCREEN, 1.0), ([773.0, 442.0, 310.0, 132.0], 1.0));
+    }
+
+    #[test]
+    fn header_buttons_sit_from_x_252_in_a_slot_and_from_348_for_a_new_one() {
+        let lefts = |open: &Open| open.header_rects().iter().map(|(_, r)| r[0]).collect::<Vec<_>>();
+        assert_eq!(lefts(&open()), vec![252.0, 284.0, 316.0, 348.0, 380.0, 412.0]);
+        assert_eq!(lefts(&open_new_without_icon()), vec![348.0, 380.0, 412.0]);
+        assert_eq!(open().header_rects()[1], (Button::Copy, [284.0, 43.0, 28.0, 28.0]));
+    }
+
+    #[test]
+    fn the_name_and_its_pencil_follow_the_text_and_stop_before_the_buttons() {
+        let mut open = open();
+        open.name_w = 50.0;
+        assert_eq!(open.name_areas(), ([24.0, 43.0, 50.0, 28.0], [78.0, 49.0, 16.0, 16.0]));
+        open.name_w = 1000.0;
+        let (text, pencil) = open.name_areas();
+        assert_eq!(text[2], 204.0, "the pencil ends 4 before the first button at 252");
+        assert_eq!(pencil[0] + pencil[2], 248.0);
+        open.focus = Some(Field::Name);
+        assert_eq!(open.name_areas(), (NAME_FIELD, NAME_FIELD_PENCIL));
+    }
+
+    #[test]
+    fn the_sections_and_slots_have_the_table_places() {
+        let open = plain();
+        assert_eq!(icon_slot(1), [100.0, 123.0, 40.0, 40.0]);
+        assert_eq!(icon_slot(4), [220.0, 123.0, 40.0, 40.0]);
+        assert_eq!(open.description_rect(), [28.0, 224.0, 400.0, 120.0]);
+        assert_eq!(component_slot(0), [28.0, 555.0, 40.0, 40.0]);
+        assert_eq!(component_slot(10), [28.0, 595.0, 40.0, 40.0], "the eleventh is in the second row");
+        assert_eq!(open.close_box(), [769.0, 8.0, 24.0, 24.0]);
+        assert_eq!(open.panels().0, [12.0, 39.0, 432.0, 573.0]);
+        assert_eq!(open.panels().1, [456.0, 39.0, 338.0, 573.0]);
+        assert_eq!(open.headers().1, [456.0, 39.0, 338.0, 36.0]);
+    }
+
+    #[test]
+    fn the_green_button_and_the_filters_have_their_places() {
+        let mut open = open();
+        open.button_w = 100.0;
+        // The filters add 121 under the green button at 624: 8, then 41 and 24 for each of the three kinds.
+        assert_eq!(open.confirm_button(), [693.0, 745.0, 100.0, 32.0]);
+        // The sample has modules, entities and floors: the filters start 8 under the components at 616.
+        let boxes = open.kind_boxes();
+        assert_eq!(boxes.len(), 3);
+        assert_eq!(boxes[0], (Kind::Modules, [28.0, 650.0, 14.0, 14.0]));
+        assert_eq!(boxes[2], (Kind::Tiles, [28.0, 698.0, 14.0, 14.0]));
+        assert_eq!(open.hit((0.0, 0.0), SCREEN, 1.0), None, "outside the window");
+    }
+
+    #[test]
+    fn the_confirmation_buttons_have_their_places() {
+        let mut open = open();
+        open.asking = true;
+        assert_eq!(open.hit(at_confirm(CONFIRM_BACK), SCREEN, 1.0), Some(Hit::Back));
+        assert_eq!(open.hit(at_confirm(CONFIRM_DISCARD), SCREEN, 1.0), Some(Hit::Discard));
+        assert_eq!(open.hit(at_confirm(CONFIRM_PANEL), SCREEN, 1.0), Some(Hit::Confirmation));
+    }
+
+    #[test]
+    fn the_big_picture_shows_one_icon_or_up_to_four_in_order() {
+        let mut open = open();
+        assert_eq!(open.big_icons()[0].0, [44.0, 128.0, 32.0, 32.0]);
+        open.set_icon(3, Some(icon(3, "item", "gear")));
+        open.set_icon(1, Some(icon(1, "item", "pipe")));
+        let places: Vec<[f64; 4]> = open.big_icons().iter().map(|(r, _)| *r).collect();
+        assert_eq!(places, vec![[28.0, 112.0, 32.0, 32.0], [60.0, 112.0, 32.0, 32.0]], "in the order of the index");
+        assert_eq!(open.big_icons()[1].1.name, "gear");
+    }
+
+    #[test]
+    fn components_are_ordered_by_total_then_item_then_quality() {
+        let open = open();
+        let names: Vec<(&str, &str, u32)> =
+            open.components.iter().map(|c| (c.item.as_str(), c.quality.as_str(), c.total)).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("module", "normal", 2),
+                ("belt", "normal", 1),
+                ("belt", "uncommon", 1),
+                ("assembler", "normal", 1),
+                ("floor-tile", "normal", 1),
+            ]
+        );
+        let counts: Vec<u32> = (0..open.components.len()).map(|k| open.count(k)).collect();
+        assert_eq!(counts, vec![2, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn an_item_not_in_the_list_goes_last_by_name() {
+        let (info, clip) = sample();
+        let open = Open::new(false, info, clip, &[recipe("assembler")], &qualities());
+        let names: Vec<&str> = open.components.iter().map(|c| c.item.as_str()).collect();
+        assert_eq!(names, vec!["module", "assembler", "belt", "belt", "floor-tile"]);
+    }
+
+    #[test]
+    fn removing_a_component_takes_its_entities_and_floors_out() {
+        let mut open = open();
+        open.remove(1); // the normal belt, entity 1
+        assert_eq!(open.state.removed, vec![1]);
+        assert_eq!(open.count(1), 0);
+        assert_eq!(open.count(2), 1, "the other quality stays");
+        open.restore(1);
+        assert_eq!(open.state.removed, Vec::<u32>::new());
+        assert_eq!(open.count(1), 1);
+    }
+
+    #[test]
+    fn a_removed_entity_takes_its_modules_with_it() {
+        let mut open = open();
+        let assembler = open.components.iter().position(|c| c.item == "assembler").unwrap();
+        let module = open.components.iter().position(|c| c.item == "module").unwrap();
+        open.remove(assembler);
+        assert_eq!(open.count(module), 0, "the modules are in the assembler");
+        open.restore(assembler);
+        assert_eq!(open.count(module), 2);
+    }
+
+    #[test]
+    fn a_floor_is_taken_out_by_its_place() {
+        let mut open = open();
+        let floor = open.components.iter().position(|c| c.item == "floor-tile").unwrap();
+        open.remove(floor);
+        assert_eq!(open.state.removed_tiles, vec![1]);
+        assert_eq!(open.count(floor), 0);
+        open.restore(floor);
+        assert_eq!(open.state.removed_tiles, Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_module_only_component_takes_nothing_out() {
+        let mut open = open();
+        open.remove(0);
+        assert_eq!(open.state.removed, Vec::<u32>::new());
+        assert_eq!(open.count(0), 2);
+    }
+
+    #[test]
+    fn the_lists_stay_sorted_and_without_doubles() {
+        let mut open = open();
+        open.remove_entity(3);
+        open.remove_entity(1);
+        open.remove_entity(3);
+        assert_eq!(open.state.removed, vec![1, 3]);
+        open.restore_entity(2);
+        assert_eq!(open.state.removed, vec![1, 3]);
+        open.remove_tile(5);
+        open.restore_tile(5);
+        assert_eq!(open.state.removed_tiles, Vec::<u32>::new());
+    }
+
+    #[test]
+    fn the_filters_show_only_what_the_blueprint_has() {
+        assert_eq!(open().kinds(), vec![Kind::Modules, Kind::Entities, Kind::Tiles]);
+        let (mut info, mut clip) = sample();
+        info.modules.clear();
+        clip.tiles.clear();
+        let plain = Open::new(false, info, clip, &items(), &qualities());
+        assert!(plain.kinds().is_empty(), "no modules and no floors: no section");
+    }
+
+    #[test]
+    fn a_filter_takes_its_whole_kind_out_and_brings_it_back() {
+        let mut open = open();
+        assert!(open.kind_on(Kind::Entities));
+        open.toggle_kind(Kind::Entities);
+        assert_eq!(open.state.removed, vec![1, 2, 3]);
+        assert!(!open.kind_on(Kind::Entities));
+        open.toggle_kind(Kind::Entities);
+        assert_eq!(open.state.removed, Vec::<u32>::new());
+        open.toggle_kind(Kind::Tiles);
+        assert_eq!(open.state.removed_tiles, vec![1]);
+        open.toggle_kind(Kind::Modules);
+        assert!(open.kind_on(Kind::Modules), "modules stay on");
+        assert_eq!(open.state.removed, Vec::<u32>::new());
+    }
+
+    #[test]
+    fn an_icon_set_again_leaves_nothing_changed() {
+        let mut open = open();
+        assert!(!open.changed());
+        open.set_icon(1, None);
+        assert!(open.changed());
+        open.set_icon(1, Some(icon(1, "item", "iron-plate")));
+        assert!(!open.changed());
+    }
+
+    #[test]
+    fn icons_stay_sorted_and_only_four_fit() {
+        let mut open = open();
+        open.set_icon(3, Some(icon(3, "item", "gear")));
+        open.set_icon(2, Some(icon(2, "fluid", "water")));
+        open.set_icon(5, Some(icon(5, "item", "no")));
+        let indices: Vec<u32> = open.state.icons.iter().map(|i| i.index).collect();
+        assert_eq!(indices, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_save_writes_the_name_icons_and_removed_component() {
+        let mut open = open();
+        open.focus = Some(Field::Name);
+        open.name.focus();
+        assert!(open.typed("New"));
+        assert_eq!(open.enter(), Outcome::Nothing);
+        open.set_icon(2, Some(icon(2, "fluid", "water")));
+        open.remove(1);
+        let expected = BlueprintState {
+            name: "New".into(),
+            text: String::new(),
+            icons: vec![icon(1, "item", "iron-plate"), icon(2, "fluid", "water")],
+            grid: None,
+            removed: vec![1],
+            removed_tiles: Vec::new(),
+        };
+        assert_eq!(open.confirm(false), Outcome::Send(save(7, 3, false, expected)));
+        assert!(open.waiting);
+    }
+
+    #[test]
+    fn a_grid_is_kept_as_it_was_read() {
+        let (mut info, clip) = sample();
+        info.icons = vec![icon(1, "item", "iron-plate")];
+        info.grid = Some(BlueprintGrid { size: [2, 3], absolute: true, position: Some([1, 0]) });
+        let open = Open::new(false, info, clip, &items(), &qualities());
+        assert_eq!(open.current().grid, Some(BlueprintGrid { size: [2, 3], absolute: true, position: Some([1, 0]) }));
+    }
+
+    #[test]
+    fn copy_sends_the_changed_name_and_closes() {
+        let mut open = open();
+        open.name.text = "Copy of it".into();
+        let state = BlueprintState {
+            name: "Copy of it".into(),
+            icons: vec![icon(1, "item", "iron-plate")],
+            ..Default::default()
+        };
+        assert_eq!(open.button(Button::Copy), Outcome::Close(Some(save(7, 3, true, state))));
+    }
+
+    #[test]
+    fn new_contents_saves_and_hands_over_the_slot() {
+        let open = open();
+        let Outcome::NewContents(Command::BlueprintSave { slot: 3, copy: false, .. }) =
+            open.button(Button::NewContents)
+        else {
+            panic!("new contents saves the slot");
+        };
+    }
+
+    #[test]
+    fn delete_closes_at_once_and_keeps_the_slot() {
+        assert_eq!(open().button(Button::Delete), Outcome::Close(Some(Command::BlueprintDelete { slot: 3 })));
+        assert_eq!(open().button(Button::Export), Outcome::Nothing);
+    }
+
+    #[test]
+    fn copy_new_contents_and_confirm_refuse_without_an_icon() {
+        let mut open = open_new_without_icon();
+        assert_eq!(open.confirm(false), Outcome::NoIcon);
+        assert!(!open.waiting, "the window stays, not waiting");
+        let mut slotted = open_slot_without_icon();
+        assert_eq!(slotted.button(Button::Copy), Outcome::NoIcon);
+        assert_eq!(slotted.button(Button::NewContents), Outcome::NoIcon);
+        assert_eq!(slotted.confirm(false), Outcome::NoIcon);
+        slotted.set_icon(1, Some(icon(1, "item", "gear")));
+        assert!(matches!(slotted.button(Button::Copy), Outcome::Close(Some(_))));
+    }
+
+    fn open_slot_without_icon() -> Open {
+        let (info, clip) = sample();
+        Open::new(false, info, clip, &items(), &qualities())
+    }
+
+    #[test]
+    fn confirm_from_e_does_nothing_while_a_field_types() {
+        let mut open = open();
+        open.focus = Some(Field::Text);
+        open.text.focus();
+        assert_eq!(open.confirm(true), Outcome::Nothing);
+        assert!(!open.waiting);
+        assert!(matches!(open.confirm(false), Outcome::Send(_)), "the green button still sends");
+    }
+
+    #[test]
+    fn escape_closes_an_unchanged_window_and_throws_away_a_new_one() {
+        let mut open = open();
+        assert_eq!(open.escape(), Outcome::Close(None));
+        let mut new = open_new_without_icon();
+        assert_eq!(new.escape(), Outcome::Close(Some(Command::BlueprintDelete { slot: -1 })));
+    }
+
+    #[test]
+    fn escape_asks_when_changed_and_then_goes_back() {
+        let mut open = open();
+        open.remove(1);
+        assert_eq!(open.escape(), Outcome::Nothing);
+        assert!(open.asking);
+        assert_eq!(open.escape(), Outcome::Nothing);
+        assert!(!open.asking, "a second Escape goes back");
+        assert!(open.changed(), "the changes are still there");
+    }
+
+    #[test]
+    fn escape_leaves_a_field_first() {
+        let mut open = open();
+        open.name.text = "Renamed".into();
+        open.focus = Some(Field::Name);
+        assert_eq!(open.escape(), Outcome::Nothing);
+        assert_eq!(open.focus, None);
+        assert!(!open.asking, "the field goes first, not the question");
+        assert!(open.changed());
+    }
+
+    #[test]
+    fn waiting_blocks_everything_but_the_close_button() {
+        let mut open = open();
+        assert!(matches!(open.confirm(false), Outcome::Send(_)));
+        assert_eq!(open.button(Button::Copy), Outcome::Nothing);
+        assert_eq!(open.escape(), Outcome::Nothing);
+        assert_eq!(open.enter(), Outcome::Nothing);
+        assert!(!open.typed("x"));
+        assert!(!open.backspace());
+        assert_eq!(open.confirm(false), Outcome::Nothing);
+        assert_eq!(left(&mut open, CLOSE_BOX), Outcome::Close(None));
+        assert_eq!(left(&mut open, DESCRIPTION), Outcome::Nothing);
+        assert_eq!(open.focus, None);
+    }
+
+    #[test]
+    fn asking_blocks_everything_but_its_buttons() {
+        let mut open = open();
+        open.remove(1);
+        open.escape();
+        assert!(open.asking);
+        assert_eq!(tap(&mut open, at_confirm(CONFIRM_PANEL), MouseButton::Left), Outcome::Nothing);
+        assert_eq!(left(&mut open, icon_slot(1)), Outcome::Nothing, "the window below is not hit");
+        assert_eq!(open.button(Button::Copy), Outcome::Nothing);
+        assert!(!open.typed("x"));
+        assert_eq!(open.confirm(false), Outcome::Nothing);
+        assert_eq!(tap(&mut open, at_confirm(CONFIRM_BACK), MouseButton::Left), Outcome::Nothing);
+        assert!(!open.asking);
+        open.escape();
+        assert_eq!(tap(&mut open, at_confirm(CONFIRM_DISCARD), MouseButton::Left), Outcome::Close(None));
+    }
+
+    #[test]
+    fn closing_a_new_one_throws_it_away_before_and_not_during_the_waiting() {
+        let mut open = open_new_without_icon();
+        open.set_icon(1, Some(icon(1, "item", "gear")));
+        assert_eq!(open.close(), Outcome::Close(Some(Command::BlueprintDelete { slot: -1 })));
+        assert!(matches!(open.confirm(false), Outcome::Send(_)));
+        assert_eq!(open.close(), Outcome::Close(None), "the save is on its way");
+    }
+
+    #[test]
+    fn a_save_answer_ends_the_waiting_or_closes() {
+        let mut open = open();
+        let answer = |q: u32, refused: bool| BlueprintOk { q, slot: 3, refused, new: false };
+        assert_eq!(open.ok(&answer(7, false)), Outcome::Nothing, "not waiting yet");
+        open.confirm(false);
+        assert_eq!(open.ok(&answer(8, false)), Outcome::Nothing, "another window's answer");
+        assert!(open.waiting);
+        assert_eq!(open.ok(&answer(7, true)), Outcome::Nothing, "refused: the window stays");
+        assert!(!open.waiting);
+        open.confirm(false);
+        assert_eq!(open.ok(&answer(7, false)), Outcome::Close(None));
+    }
+
+    #[test]
+    fn a_press_elsewhere_ends_the_renaming() {
+        let mut open = open();
+        open.name_w = 50.0;
+        let (text, _) = open.name_areas();
+        left(&mut open, text);
+        assert_eq!(open.focus, Some(Field::Name));
+        assert!(open.name.selected, "the text is selected");
+        left(&mut open, [400.0, 600.0, 1.0, 1.0]);
+        assert_eq!(open.focus, None, "a press in the window ends it");
+        left(&mut open, text);
+        tap(&mut open, (5.0, 5.0), MouseButton::Left);
+        assert_eq!(open.focus, None, "and so does a press outside it");
+    }
+
+    #[test]
+    fn renaming_types_over_the_selection_and_enter_ends_it() {
+        let mut open = open();
+        let (_, pencil) = open.name_areas();
+        left(&mut open, pencil);
+        assert!(open.typed("Belts"));
+        assert_eq!(open.name.text, "Belts");
+        assert_eq!(open.enter(), Outcome::Nothing);
+        assert_eq!(open.focus, None);
+        assert!(open.changed());
+    }
+
+    #[test]
+    fn typing_needs_a_field_and_the_description_takes_no_enter() {
+        let mut open = open();
+        assert!(!open.typed("x"), "no field has the keyboard");
+        left(&mut open, DESCRIPTION);
+        assert_eq!(open.focus, Some(Field::Text));
+        open.typed("abc");
+        open.backspace();
+        assert_eq!(open.text.text, "ab");
+        assert_eq!(open.enter(), Outcome::Nothing);
+        assert_eq!(open.focus, Some(Field::Text), "enter does not end the description");
+    }
+
+    #[test]
+    fn the_icon_slots_open_the_picker_or_empty_them() {
+        let mut open = open();
+        assert_eq!(left(&mut open, icon_slot(1)), Outcome::OpenPicker(1));
+        assert_eq!(right(&mut open, icon_slot(1)), Outcome::Nothing);
+        assert!(open.state.icons.is_empty());
+    }
+
+    #[test]
+    fn a_right_click_takes_a_component_out_and_a_left_click_brings_it_back() {
+        let mut open = open();
+        right(&mut open, component_slot(1));
+        assert_eq!(open.state.removed, vec![1]);
+        left(&mut open, component_slot(1));
+        assert_eq!(open.state.removed, Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_click_on_a_filter_toggles_its_kind() {
+        let mut open = open();
+        let entities = open.kind_boxes()[1].1;
+        left(&mut open, entities);
+        assert_eq!(open.state.removed, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn the_green_button_needs_a_click_with_no_field() {
+        let mut open = open();
+        open.button_w = 100.0;
+        let expected = save(7, 3, false, open.current());
+        let rect = open.confirm_button();
+        assert_eq!(left(&mut open, rect), Outcome::Send(expected));
+    }
+
+    #[test]
+    fn hits_follow_the_places() {
+        let open = open();
+        assert_eq!(open.hit(at(&open, [0.0, 0.0, 1.0, 1.0]), SCREEN, 1.0), Some(Hit::Frame));
+        assert_eq!(open.hit(at(&open, CLOSE_BOX), SCREEN, 1.0), Some(Hit::Close));
+        assert_eq!(open.hit(at(&open, icon_slot(2)), SCREEN, 1.0), Some(Hit::Icon(2)));
+        assert_eq!(open.hit(at(&open, component_slot(2)), SCREEN, 1.0), Some(Hit::Component(2)));
+    }
+
+    #[test]
+    fn an_empty_blueprint_has_one_component_row_and_no_components() {
+        let (mut info, mut clip) = sample();
+        info.entity_items.clear();
+        info.tile_items.clear();
+        info.modules.clear();
+        clip.entities.clear();
+        clip.tiles.clear();
+        let open = Open::new(false, info, clip, &items(), &qualities());
+        assert!(open.components.is_empty());
+        assert_eq!(open.comp_rows(), 1);
+    }
+
+    #[test]
+    fn eleven_components_make_a_second_row() {
+        let (info, clip) = sample();
+        let mut open = Open::new(false, info, clip, &items(), &qualities());
+        for i in 0..6 {
+            open.components.push(Component { item: format!("extra-{i}"), quality: "normal".into(), total: 1 });
+        }
+        assert_eq!(open.comp_rows(), 2);
+        open.button_w = 100.0;
+        assert_eq!(open.confirm_button()[1], 785.0, "a row more is 40, and the filters 121");
+        assert_eq!(open.hit(at(&open, component_slot(10)), SCREEN, 1.0), Some(Hit::Component(10)));
+    }
+}

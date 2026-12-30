@@ -9,6 +9,7 @@ mod area_border;
 mod belt_drag;
 mod belt_sim;
 mod belts;
+mod blueprint_window;
 mod camera;
 mod chest;
 mod chooser;
