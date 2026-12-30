@@ -692,6 +692,14 @@ impl AreaHand {
         command
     }
 
+    /// The bridge filled the blueprint a drag was for (`bp_ok` new). The hand stops filling. The empty blueprint from
+    /// slot 0 (see `begin_into`) is let go, with its command returned; the tool from a slot keeps its slot, and the look
+    /// after the window's save brings the filled blueprint into the hand.
+    pub fn filled(&mut self) -> Option<Command> {
+        self.into = None;
+        if self.slot == 0 { self.put_away() } else { None }
+    }
+
     /// Puts the hand's item away without a command: the bridge has thrown the blueprint away itself.
     pub fn forget(&mut self) {
         self.put_away();
@@ -1396,6 +1404,25 @@ mod tests {
         assert_eq!(
             (hand.held, hand.slot, hand.keep, hand.window),
             (Some(Held::Tool(Tool::Blueprint)), -1, true, false)
+        );
+    }
+
+    #[test]
+    fn a_filled_blueprint_from_slot_zero_is_let_go_and_from_its_own_slot_is_kept() {
+        let mut from_zero = AreaHand::default();
+        from_zero.begin_into(4);
+        assert_eq!(from_zero.filled(), None);
+        assert_eq!((from_zero.held, from_zero.into), (None, None), "the tool from slot 0 is put away");
+
+        let mut from_slot = AreaHand::default();
+        from_slot.take_slot(Tool::Blueprint, 4);
+        from_slot.answer(empty_slotted(4));
+        assert_eq!(from_slot.into, Some(4));
+        assert_eq!(from_slot.filled(), None);
+        assert_eq!(
+            (from_slot.held, from_slot.slot, from_slot.into),
+            (Some(Held::Tool(Tool::Blueprint)), 4, None),
+            "the tool stays on its slot until the look brings the blueprint in"
         );
     }
 

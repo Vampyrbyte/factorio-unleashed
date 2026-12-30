@@ -44,6 +44,14 @@ impl Source {
     }
 }
 
+/// The key of the picker's title in `[gui]`: "Select signal" for the signal picker, else the filter's "Set filter".
+pub fn title_key(source: Source) -> &'static str {
+    match source {
+        Source::Signals => "select-signal",
+        Source::Items | Source::Targets | Source::Fluids => "set-filter",
+    }
+}
+
 /// The source's pictures by name: its items' icons, the targets' entity icons, the fluids' icons, or the signals'
 /// icons (by their keys, see `GuiDb::signal_icons`).
 pub fn icons(source: Source, gui: &GuiDb) -> &HashMap<String, Vec<Layer>> {
@@ -430,6 +438,14 @@ pub fn click(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_signal_picker_is_titled_select_signal_and_the_others_set_filter() {
+        assert_eq!(title_key(Source::Signals), "select-signal");
+        for source in [Source::Items, Source::Targets, Source::Fluids] {
+            assert_eq!(title_key(source), "set-filter", "{source:?}");
+        }
+    }
 
     fn place(name: &str, group: &str, subgroup: &str, order: &str) -> ItemPlace {
         ItemPlace {

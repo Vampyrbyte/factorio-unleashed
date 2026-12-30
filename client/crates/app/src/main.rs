@@ -525,6 +525,17 @@ struct BlueprintAsk {
     keep: bool,
 }
 
+/// The release of a mouse button that a dialog took the press of: it ends the dialog's record of the press, and the
+/// signal picker's (which the picker records in `chest_held` when the dialog routes its press to it). True when the
+/// dialog had the press, so that the release ends here.
+fn release_taken(dialog: &mut quickbar::Held<Input>, chest: &mut quickbar::Held<Input>, input: &Input) -> bool {
+    let taken = dialog.release(input);
+    if taken {
+        chest.release(input);
+    }
+    taken
+}
+
 /// The route of an input (see [`DialogRoute`]): `open` is whether a dialog is open, `pressed` the input's state, and
 /// `taken` whether its release ends a press the dialog took.
 fn dialog_route(open: bool, input: Input, pressed: bool, taken: bool) -> DialogRoute {
@@ -2664,7 +2675,7 @@ impl App {
                         chosen: picker_chosen.as_deref(),
                         taken: &picker_taken,
                         cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
-                        title: game.words().map_or("", |w| w.ui("gui", "set-filter")),
+                        title: game.words().map_or("", |w| w.ui("gui", picker::title_key(open.source))),
                         extra: picker_extra,
                         bar: open.bar.as_ref(),
                         qualities: &game.world.qualities,
@@ -4145,7 +4156,7 @@ impl App {
         let filled = self.game.as_ref().is_some_and(|g| ok.new && ok.slot > 0 && g.area.into == Some(ok.slot));
         if filled {
             if let Some(game) = self.game.as_mut()
-                && let Some(command) = game.area.put_away()
+                && let Some(command) = game.area.filled()
             {
                 game.send(command);
             }
@@ -4439,11 +4450,7 @@ impl App {
     /// behind. True when the dialog took the input.
     fn dialog_input(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
         let mouse = matches!(input, Input::Mouse(_));
-        let taken = !pressed && mouse && self.dialog_held.release(&input);
-        // The blueprint window has the mouse everywhere: its releases end here too.
-        if self.blueprint.is_some() && mouse && !pressed {
-            return true;
-        }
+        let taken = !pressed && mouse && release_taken(&mut self.dialog_held, &mut self.chest_held, &input);
         match dialog_route(self.dialog_open(), input, pressed, taken) {
             DialogRoute::Window => false,
             DialogRoute::Drop => {
@@ -6109,6 +6116,19 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use unleashed_protocol::ItemId;
+
+    #[test]
+    fn a_dialog_release_ends_the_pickers_press_too_and_an_untaken_one_does_not() {
+        let left = Input::Mouse(MouseButton::Left);
+        let (mut dialog, mut chest) = (quickbar::Held::default(), quickbar::Held::default());
+        // The signal picker's press: the dialog routes it and both records take it.
+        dialog.press(left);
+        chest.press(left);
+        assert!(release_taken(&mut dialog, &mut chest, &left), "the dialog had the press");
+        assert!(!chest.release(&left), "the picker's record ends with it, so the next release is the world's");
+        // A release of a press the dialog never had is left alone.
+        assert!(!release_taken(&mut dialog, &mut chest, &left));
+    }
 
     use super::*;
 
