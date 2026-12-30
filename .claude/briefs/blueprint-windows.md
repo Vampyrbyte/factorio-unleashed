@@ -81,7 +81,7 @@ Measured in the game with these calls: after `set_blueprint_entities(kept, false
 
 ### BW0, second commit: after its review
 
-1. **Trains:** `stock_connections` of a locomotive or wagon (a `BlueprintRollingStockConnection`: `stock`, `front`, `back`) also holds entity numbers. `renumbered()` maps all three to the new numbers; a neighbour taken out becomes nil. Test: a belt, a locomotive and a wagon joined, the belt taken out: both still name each other by the new numbers; and the wagon taken out: the locomotive has no neighbour.
+1. **Trains:** `stock_connections` of a locomotive or wagon (a `BlueprintRollingStockConnection`: `stock`, `front`, `back`) also holds entity numbers. `renumbered()` maps all three to the new numbers; a neighbour taken out becomes nil. It is **one table, not a list**: measured in the game, `{stock = 3, front = 9}` on locomotive 3 and `{stock = 9, back = 3}` on wagon 9. `stock` is the entity's own number and always stays; without a neighbour left the table keeps only `stock`. Test: a belt, a locomotive and a wagon joined, the belt taken out: both still name each other by the new numbers; and the wagon taken out: the locomotive has no neighbour.
 2. The mock server's `bp_open` also sends the `clip` after `bpw`, if it has the blueprint's entities at hand as `bp_look` would; else a comment says what is missing, `bp_save` too.
 
 ## BW1: the client's data
