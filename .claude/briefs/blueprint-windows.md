@@ -26,6 +26,8 @@ In the game without mods, hidden, 1856x1016, interface scale 1. Places are in sc
 - **Delete** destroys it at once, without asking, and the character's window is open again.
 - **Tooltips:** "Select new contents for the blueprint.", "Create copy of this", "Upgrade items and entities in the blueprint.", "Parametrise/reconfigure the blueprint.", "Export to string", "Destroy blueprint", "Here you can change what icons will represent this blueprint.", "Dimensions of building repetition pattern.", "Shift + Left-click in the preview to change the grid position.", "Right-click to remove all components of that type. Left-click to add all components of that type back.", "Confirm (E)" on the green button. All of them come from the game's locale at runtime; find the keys, never write the words down in the client.
 
+- **Filters:** when the blueprint also has modules or floors, a section "Filters" stands under the components, with a tick box for each kind it has: "Modules", "Entities", "Tiles". Modules and floors count among the components (`cost_to_build` gives the same list). A blueprint of an area holds floors only when it was made with them.
+
 **The planners' windows** are 884 wide and 459 high: the character's inventory at the left, the planner at the right. Its header has the name with a pencil and three buttons: copy, export, delete.
 
 - **Deconstruction planner:** a tick box "Trees/rocks only"; tabs "Entities" and "Tiles"; a switch "Whitelist / Blacklist"; three rows of ten slots.
@@ -33,3 +35,41 @@ In the game without mods, hidden, 1856x1016, interface scale 1. Places are in sc
 - A click on a "From" slot opens "Set the filter", on a "To" slot "Select upgrade": pickers with the tabs that have something, showing only what can be upgraded (chests, belts, inserters, small and medium poles, modules and so on). The slot is orange while its picker is open. A "To" slot can be filled first.
 
 From step 4b-1: Shift+drag with the copy tool opens the new blueprint's window, and what E confirms there is temporary. A plain drag with Alt+B opens it too, and what is confirmed is kept. A drag with an empty blueprint from a slot fills that very item through the window. Escape throws a new one away.
+
+## Order of work for 4b-2a
+
+- **BW0:** the bridge reads and writes everything the window shows. Alone, before the rest.
+- **BW1:** the client's data: virtual signals, the signal picker, the new messages.
+- **BW2:** the window without its preview: opens, edits, saves, closes, asks.
+- **BW3:** the preview: the blueprint's things drawn inside a window, taken out and brought back.
+- **BW4:** snap to grid, in the window and when placing.
+
+## BW0: the bridge
+
+`mod/scripts/planners.lua`, `mod/scripts/ui_actions.lua`, `mod/scripts/session.lua` (the handlers), `tools/protocol.py`, `docs/PROTOCOL.md`, `tests/world/03_research_circuits_map.py` and, as far as the tests need it, `tests/fake_factorio.lua`. One commit.
+
+1. **`bp_open {q, i}`** (`M.open`): `i` a main slot or -1. When `stack_at(c, i)` is nil or not `is_blueprint`: `puppet.message("That isn't a blueprint")` and `bpw {q, i, no = 1}`, so that the client stops waiting. Else first **`bpw`** (reliable), then the contents by `send_clip(stack, i)`, whose parts then also carry the lists of point 2. `bpw`:
+   - `q`, `i`; `name` the label, `text` the description, both left out when empty;
+   - `ic`: `[[index, type, name, quality?], ...]` from `preview_icons`, `type` `"item"` when the signal has none, `quality` left out when normal. A new local `window_icons(stack)`; `icons_of` stays as it is;
+   - `snap`: `[w, h]` from `blueprint_snap_to_grid`, left out when nil; with it `abs: 1` when `blueprint_absolute_snapping`, and `pos: [x, y]` from `blueprint_position_relative_to_grid` when it isn't nil;
+   - `pl`: `[[proto id, item, count], ...]`, one for each entity prototype in the blueprint, from `prototypes.entity[name].items_to_place_this[1]` (`{name, count}`); one with none is left out. Proto ids as in `clip`;
+   - `tpl`: `[[tile name, item, count], ...]` the same for its tiles;
+   - `mods`: `[[entity number, item, count, quality?], ...]`, the item requests of each entity (`items` in `get_blueprint_entities()`: `id.name`, `id.quality`, and as count the sum of `count` or 1 over `items.in_inventory`; `items.grid_count` when there is no `in_inventory`).
+   - More than 40,000 bytes of rows (counted as in `send_clip`: the names' lengths plus 30 for each row) don't fit one message: `mods` is then cut off and `cut: 1` sent.
+2. **`send_clip(bp, i, numbers)`:** with `numbers` true each part has `en`: the entity numbers of its `l` rows, in their order, and `tn`: the 1-based places in `get_blueprint_tiles()` of its `tl` rows. A row's counted size grows by 8. Without `numbers` nothing changes on the wire.
+3. **`bp_save {q, i, to?, name?, text?, ic, snap?, abs?, pos?, re?, rt?}`** (`M.save`): writes the window's state.
+   - `re` and `rt` are ranges of entity numbers and of tile places to take out: `[a, b, a, b, ...]`, both ends included.
+   - Refusals, each with a message and `bp_ok {q, i, no = 1}`, before anything is changed: no blueprint at `i`; `ic` empty ("Blueprint has to have at least one icon"); nothing left after the removals ("Blueprint is empty").
+   - It works on a copy in `history.scratch()`: `set_stack(stack)`; when `re` takes something out, `set_blueprint_entities` with the kept ones, renumbered 1, 2, 3 in order; their `wires` rows (`[number, connector, number, connector]`) follow the new numbers, and a row that names a removed entity is dropped; the same for `rt` with `set_blueprint_tiles`. Then `label` (nil when `name` is missing), `blueprint_description` (`""` when missing), `preview_icons` from `ic` (an unknown name is left out; when that leaves none, the refusal above), `blueprint_snap_to_grid`, `blueprint_absolute_snapping`, `blueprint_position_relative_to_grid` (without `snap`: `blueprint_snap_to_grid = nil` and nothing else of the grid).
+   - Icons and grid are written after the entities, because setting those may reset them.
+   - Without `to`: the copy goes back to the stack at `i`. With `to: -1` and `i` not -1 (the copy button): `put_away(c)` first (refused when it fails), then into the library stack, `lib_keep = true`, the stack at `i` untouched; the contents are sent with `send_clip(stack, -1)`. With `i: -1` and no `to` (a new blueprint confirmed) `lib_keep` stays as it was and the contents are sent the same way.
+   - Then the scratch is cleared, `puppet.send_inventory_now()`, and `bp_ok {q, i, item = "blueprint"}` with `i` the stack written to. The `bp_ok` comes after the clip.
+   - Any Lua error on the way (a `pcall` round the writes on the copy) logs it and answers with the refusal "Can't save this blueprint"; the stack at `i` is only written once the copy is whole.
+4. **`copy` with `to` a slot** ("new contents") also keeps `preview_icons` and the grid, beside label and description: they are read before `slot.set_stack` and written after, each in its own `pcall`; an empty label, description or icon list isn't written, so the game's defaults stay. An **empty** blueprint in the slot (`is_blueprint_setup()` false) counts as one: its defaults are used.
+5. `import_into` in `planners.lua`: `put_away(c)` for `i == -1` only when `storage.f3d.lib_keep` is set (from the last review).
+
+**Not in this step:** the planners' windows, books, strings.
+
+**Tests** (slice 03, beside the ones for `bp_look`): `bp_open` on a blueprint with a name, a description, two icons, a grid, an entity with modules and a tile, and on an empty slot; `en` and `tn` match across two parts; `bp_look` has neither; `bp_save` with a new name and icon; with a removed entity in the middle of three wired ones (the wires renumbered, the row of the removed one gone); with everything removed (refused, unchanged); with no icon (refused, unchanged); `to: -1` leaves the slot alone and keeps the copy (`lib_keep`), and with a full inventory and another kept one it is refused; `copy` into a slot keeps the icons; `import_into` with a temporary library stack and a bad string leaves the stack there.
+
+**Acceptance:** `tools/run-tests.sh` passes but for the 18 known failures in `tools/mock_server/test_mock_server.py`. `bp_look`, `copy` and `clip` without the new fields are byte for byte as before.
