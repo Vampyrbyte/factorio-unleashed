@@ -126,6 +126,12 @@ Measured beside the game: borders, boxes, held blueprint and marks agree, but fo
 1. **The border is two screen pixels wide** at interface scale 1, at zoom 1 and at zoom 2 (the one pixel in the brief for step 4a was wrong). `WIDTH` in `area_border.rs` is 2.0; its tests follow.
 2. **Blueprints and planners show no count**, in a slot or at the cursor. Everything else that stacks to one does show its 1 (rocket silo, nuclear fuel, submachine gun, heavy armour), so the rule is the prototype type, not `stack_size`. `GuiDb` gets `uncounted: HashSet<String>`: the names of all prototypes of the types `blueprint`, `blueprint-book`, `deconstruction-item` and `upgrade-item` (the book isn't measured; it is of the same kind). `Ui::item_in_slot` gets the item's name (`name: &str`, before `layers`) and draws no count for one in `uncounted`; `HandItem::update` does the same. A slot with `count` 0 is still faint. Fluids and recipes that callers pass keep their own name: they are never in the set. Tests: the set from a small dump with one of each type and an armour of stack size 1.
 
+### BP0, third commit: a downgrade keeps the quality
+
+Measured with Space Age: the game's right drag with an empty planner marks a normal, an uncommon and a rare fast belt for a belt of the same quality each. Ours marks all three for a **normal** belt: a mapping whose names have no quality takes every quality and gives normal. With one mapping per quality, `from = {type = "entity", name, quality = Q, comparator = "="}` and `to = {type = "entity", name, quality = Q}`, the game keeps each. A `from` with a quality and no `comparator` is an error.
+
+In `planners.lua`, `fill_from_prototypes`: for each pair, one mapping for each quality that stands in the area under that name (entities and ghosts; `find_entities_filtered` in place of the two counts), in the order of the qualities' `level` and then name. Stopping at the first mapping refused stays. The planner's own mappings turned round (`reversed`) stay as they are. Test: a normal and an uncommon fast belt, `down` with `i: 0`, and each one's target has its own quality; and the same for a ghost of an uncommon one. The tests' existing downgrade checks still pass.
+
 For step 4c, from the last review: `import_into` in the bridge calls `put_away` for `i == -1` even without `lib_keep`, so a refused string loses a temporary blueprint; check `lib_keep` first.
 
 ## Acceptance
