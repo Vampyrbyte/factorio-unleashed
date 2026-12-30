@@ -131,7 +131,7 @@ Interface pixels from the window's top left, measured at scale 1. The window is 
 | Components | label middle y 542; slots of 40, ten in a row, from `[28, 555]` |
 | Filters | a section 8 under the components, `41 + 24 * kinds` high: label middle 17 under its top; a tick box 14 by 14 for each kind it has, in the order modules, entities, floors, at x 28, the k-th's (from 0) middle `41 + 24 * k` under its top |
 | green button | `[793 - button_w, 624, button_w, 32]`, `button_w` measured from its word by the drawing |
-| big picture's icons | one: `[44, 128, 32, 32]`; two to four: 32 by 32 at `[28, 112]`, `[60, 112]`, `[28, 144]`, `[60, 144]`, in the order of their index |
+| big picture's icons | one: `[37, 121, 46, 46]` (measured: 1.40 to 1.44 times the icon in its slot); two to four: 32 by 32 at `[28, 112]`, `[60, 112]`, `[28, 144]`, `[60, 144]`, in the order of their index |
 | confirmation | a window of 310 by 132 in the middle of the screen; panel `[12, 39, 286, 37]`, "Back" `[12, 88, 112, 32]`, "Discard changes" `[140, 88, 158, 32]` |
 
 Each further row of components makes the components' section, both panels and the window 40 higher, and moves the green button down; the filters' section adds its height and 8. `place(screen: (u32, u32), ui_scale: f64) -> ([f64; 4], f64)` gives the rectangle and the scale `min(ui_scale, screen_w / 805, screen_h / h)`, in the middle of the whole screen, x and y rounded down: at 1856 by 1016 and scale 1, 525, 174 with one row. All other places take what `place` gives. (The game's was at y 126, a little higher; it isn't worth a rule.)
@@ -232,3 +232,51 @@ One commit. `pub fn draw(...)` in `blueprint_window.rs` in the manner of `group:
 - In that run `confirm` missed as well, because `button_w` is 0 until this step sets it. Give `name_w` and `button_w` in `blueprint_frame` at opening too, so that a click before the first drawn frame counts.
 
 **Tests:** the runs of a hint with both placeholders, with none, with an unknown one; the lines of a description; everything else is seen in the pictures.
+
+## BW3: the preview
+
+Measured (see "Measured"): the blueprint's things in their own colours in the middle of the right panel, on the dark ground; what is taken out is blue; the hovered thing has the yellow selection box; a right click takes a thing out, a left click brings it back; zoom 2 (64 interface pixels a tile) at most, and about two tiles of margin on each side of a larger one.
+
+Not in this step: the window growing for a large blueprint (the panel keeps its 338 pixels; follow-up), the grid's frame (BW4), shadows, quality marks and Alt icons in the preview, wires, animation (every picture stands still at frame 0).
+
+### BW3a: a world picture inside the interface (`render` crate)
+
+- `pub struct Panel { pub after: usize, pub rect: [f32; 4], pub centre: DVec2, pub pixels_per_tile: f64 }` in `lib.rs`: `after` is how many of the interface's quads are drawn before it, `rect` is `[x, y, w, h]` in window pixels, `centre` the world place in the rectangle's middle.
+- `Renderer::set_panel(&mut self, panel: Option<Panel>, sprites: Vec<SpriteInstance>)` keeps both until the next call. None drops the sprites.
+- Drawing, in `encode`, where the interface is drawn now: with a panel, the quads `0..after` (clamped to the count), then the panel's sprites in one pass over the frame's non-sRGB view, with `SpritePass::draw`, then the rest of the quads. Without a panel, exactly as now (one draw).
+- The camera for the panel has its own uniform buffer and bind group (the same layout). It keeps the whole window as its viewport; a pure function `panel_camera(panel, size: (u32, u32)) -> DVec2` gives the shifted centre: `centre - (rect middle - window middle) / pixels_per_tile`. The uniform is filled from it the way `encode` fills the frame's (one shared helper, no copy).
+- The clip is `set_scissor_rect`, from a pure function `panel_scissor(rect, size) -> Option<[u32; 4]>`: the rectangle rounded to whole pixels and cut to the window; None (nothing is drawn) when it is empty.
+- `SpritePass` has one instance buffer, so `prepare` gets the frame's sprites followed by the panel's. The runs (`light_start` and the others) are worked out from the frame's sprites only, as now; the panel's range starts at their length. Without a panel nothing is copied.
+- `UiPass::draw` gets the range of quads to draw; its uniform is written once a frame.
+
+Tests: `panel_camera` (rectangle in the middle of the window: the same centre; 64 pixels right of it at 64 pixels a tile: one tile less in x), `panel_scissor` (inside, over the edge, wholly outside). A test on the software renderer, in the style of the crate's present ones: a panel over a part of a small window with one sprite larger than the panel changes pixels inside the rectangle only, and a quad after the panel lies over the sprite.
+
+### BW3b: the blueprint's things in it (`app` crate)
+
+**Pure part, `blueprint_window.rs`:**
+
+- `preview_rect(&self) -> [f64; 4]`: the dark ground's rectangle, in interface pixels, the same function `draw` uses for the ground.
+- `preview_scale(size: [u32; 2], rect: [f64; 4]) -> f64`: interface pixels a tile, `min(64, w / (size x + 4), h / (size y + 4))`. A size of 0 counts as 1.
+- `Part` becomes `pub`. `pub struct Thing { pub part: Part, pub number: u32, pub sel: [f64; 4] }`, and `Open::things: Vec<Thing>`, empty until it is set at opening. `number` is the entity's number (`clip.numbers`) or the floor's place (`clip.tile_numbers`); `sel` is the box in tiles from the copy's middle.
+- `thing_at(&self, at: [f64; 2]) -> Option<usize>` (tiles from the middle): entities before floors; among several boxes with the place in them the one whose middle is nearest, and of equal ones the later in the list.
+- `Hit::Preview(Option<usize>)`: a place on the ground, with the thing under it. `press`: right takes it out, left brings it back (`remove_entity` and its three relatives; their `allow(dead_code)` go); None, or while a save is on its way: nothing. The components' counts follow by themselves, as they are worked out from `state`.
+
+**Scene, `game.rs`:**
+
+- `blueprint_things(&self, clip: &Clip) -> Vec<Thing>`: for each entity whose prototype is known, `highlight::selection_at(proto.selection, e.dir, place)`; for each floor its tile. Places in tiles from the middle.
+- `blueprint_scene(&mut self, open: &blueprint_window::Open, hovered: Option<usize>) -> Vec<SpriteInstance>`:
+  - `spot = area::snap([0.0, 0.0], clip.size)`: the middle of an odd copy lies in the middle of a tile, so that the floors come out on whole tiles. The panel's `centre` is this `spot`, and places from the middle are places in the scene less `spot`.
+  - The joins are the copy's own: `join_copy` with a `Nearby` that holds nothing (add `Nearby::empty()`), and `add_copy_belts` into a `Belts::default()` of its own. The world's entities never count. Split what `copy_pieces` and this share into one function instead of writing it twice.
+  - Each entity through `place_held_entity`'s drawing, `animated: false`, no mark, on the things' own layers and not on the preview's (`RenderLayer::AirObject`): a new field `own_layers: bool` on `PreviewLook`, false for all present callers. The tint is `[1.0; 4]`, or the preview tints' `ignorable` (the game's blue) for one that is taken out.
+  - Floors with `place_floor_tile`, tinted the same way.
+  - The hovered thing's box with `place_cursor_box_kind(BoxKind::Regular, ...)`.
+  - Sorted by key as the frame's sprites are; then every sprite with `SPRITE_SHADOW` or `SPRITE_LIGHT` is left out, and `SPRITE_GHOST` and `SPRITE_DISPLAY` are taken off the rest. This filter is a small pure function with a test.
+- It writes to a list of its own, not `self.sorted`.
+
+**`main.rs`:** at opening, `open.things` is set beside `name_w` and `button_w`. While the window is open, each frame sets the panel: `after` is the number of quads up to and with `blueprint_quads` in the order of the quads list (so the picker, tooltip and held item lie over it), the rectangle and the scale through `place`'s scale; with the confirmation dialog open, and with the window closed, the panel is None. The confirmation is part of `blueprint_quads`, so it would lie under the preview otherwise.
+The cursor over the preview has no tooltip.
+Script step `{"blueprint": "thing N"}`: the mouse goes to the middle of `things[N - 1]` (1 based) in the preview, as the other parts' steps do.
+
+Tests: `preview_scale` (3 by 3: 64; 30 by 30 in 338 wide: 338 / 34), `thing_at` (entity over floor, the nearer of two, none), `press` on the preview for an entity and a floor with the component's count before and after, nothing while waiting; `blueprint_things` with an odd and an even copy; joins that ignore a pipe of the world at the same place.
+
+Checks after it (mine): new cases that take one inserter out in the preview and bring it back, and the picture beside the game's.

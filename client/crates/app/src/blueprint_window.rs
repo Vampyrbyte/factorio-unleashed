@@ -59,7 +59,7 @@ const ICON_SLOT: f64 = 40.0;
 const ICON_SLOTS_X: f64 = 100.0;
 const ICON_SLOTS_TOP: f64 = 123.0;
 /// The big picture's icons: one, or two to four in these places in the order of their index.
-const ONE_BIG_ICON: [f64; 4] = [44.0, 128.0, 32.0, 32.0];
+const ONE_BIG_ICON: [f64; 4] = [37.0, 121.0, 46.0, 46.0];
 const BIG_ICONS: [[f64; 4]; 4] =
     [[28.0, 112.0, 32.0, 32.0], [60.0, 112.0, 32.0, 32.0], [28.0, 144.0, 32.0, 32.0], [60.0, 144.0, 32.0, 32.0]];
 /// The description's field.
@@ -1790,7 +1790,7 @@ mod tests {
     #[test]
     fn the_big_picture_shows_one_icon_or_up_to_four_in_order() {
         let mut open = open();
-        assert_eq!(open.big_icons()[0].0, [44.0, 128.0, 32.0, 32.0]);
+        assert_eq!(open.big_icons()[0].0, [37.0, 121.0, 46.0, 46.0]);
         open.set_icon(3, Some(icon(3, "item", "gear")));
         open.set_icon(1, Some(icon(1, "item", "pipe")));
         let places: Vec<[f64; 4]> = open.big_icons().iter().map(|(r, _)| *r).collect();
