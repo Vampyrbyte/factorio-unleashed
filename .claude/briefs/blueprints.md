@@ -119,6 +119,15 @@ The same commit fixes the review's findings:
 
 In `tools/capture/cases.json`, "needs play test": new blueprint placed; Shift one gone after Q; kept one in the inventory after Q; a blueprint from a slot placed, turned and flipped; upgrade, its cancel and downgrade; a deconstruction planner from a slot; an undo of an upgrade. Then pictures beside the game's: the drag borders in each colour, the boxes of the upgrade tool, the held blueprint.
 
+### BP3b: what the pictures showed
+
+Measured beside the game: borders, boxes, held blueprint and marks agree, but for two things.
+
+1. **The border is two screen pixels wide** at interface scale 1, at zoom 1 and at zoom 2 (the one pixel in the brief for step 4a was wrong). `WIDTH` in `area_border.rs` is 2.0; its tests follow.
+2. **Blueprints and planners show no count**, in a slot or at the cursor. Everything else that stacks to one does show its 1 (rocket silo, nuclear fuel, submachine gun, heavy armour), so the rule is the prototype type, not `stack_size`. `GuiDb` gets `uncounted: HashSet<String>`: the names of all prototypes of the types `blueprint`, `blueprint-book`, `deconstruction-item` and `upgrade-item` (the book isn't measured; it is of the same kind). `Ui::item_in_slot` gets the item's name (`name: &str`, before `layers`) and draws no count for one in `uncounted`; `HandItem::update` does the same. A slot with `count` 0 is still faint. Fluids and recipes that callers pass keep their own name: they are never in the set. Tests: the set from a small dump with one of each type and an armour of stack size 1.
+
+For step 4c, from the last review: `import_into` in the bridge calls `put_away` for `i == -1` even without `lib_keep`, so a refused string loses a temporary blueprint; check `lib_keep` first.
+
 ## Acceptance
 
 `cargo fmt --check`, `cargo clippy --all-targets` without warnings, `cargo test --workspace`; the bridge's `tools/run-tests.sh` (18 known failures in `tools/mock_server/test_mock_server.py`). The `play-area-*` cases still pass.
