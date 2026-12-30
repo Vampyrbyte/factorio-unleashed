@@ -108,3 +108,59 @@ Measured in the game with these calls: after `set_blueprint_entities(kept, false
 Tests: `signals` and `signal_icons` from a small dump with an item and a fluid of the same name, a hidden virtual signal and one without a subgroup; the key and its parts; the wire form of each command, with and without a grid, name and quality; `ranges` of `[]`, `[3]`, `[1, 2, 3, 7, 9, 10]`; each message read, `no` and the missing fields too; numbers joined over two parts.
 
 **Acceptance:** `cargo fmt --check`, `cargo clippy --workspace --all-targets` without warnings, `cargo test --workspace`.
+
+## BW2: the window without its preview
+
+Two commits: **BW2a**, a new `client/crates/app/src/blueprint_window.rs` with the state, the places, the rules and their tests (pure, as `group.rs` is; only `mod blueprint_window;` in `main.rs`, with an `allow(dead_code)` that BW2b takes out); **BW2b**, drawing and wiring. BW2b gets its own points when BW2a is reviewed; what it must do is under "For BW2b".
+
+### Places
+
+Interface pixels from the window's top left, measured at scale 1. The window is 805 by 668 with one row of components and no filters, in the middle of the screen.
+
+| part | place |
+|---|---|
+| title | x 12, middle y 19; close button as in the other windows |
+| left panel | `[12, 39, 432, 573]`, right panel `[456, 39, 338, 573]` |
+| panel headers | 36 high, at the panels' tops |
+| name | x 24, middle y 57; the pencil 16 by 16, 4 after the name |
+| name field (editing) | `[16, 44, 200, 27]`, the pencil 4 after it |
+| header buttons | 28 by 28, tops at y 43, the last one's left at x 412, each 32 further left |
+| sections | x 16, 424 wide: Icon y 81 to 185, Description 193 to 353, Snap to grid 361 to 517, Components from 525, 83 high with one row |
+| Icon | label x 28, middle y 98; the big picture `[28, 112, 64, 64]`; four slots of 40 from `[100, 123]` |
+| Description | label middle y 210; the field `[28, 224, 400, 120]` |
+| Components | label middle y 542; slots of 40, ten in a row, from `[28, 555]` |
+| Filters | a section 8 under the components, 113 high with three kinds: label 17 under its top, tick boxes 24 apart from 41 under its top, x 28 |
+| green button | right edge x 793, `[.., 624, .., 32]`, its width by its word |
+
+Each further row of components makes the components' section, both panels and the window 40 higher, and moves the green button down; the filters' section adds its height and 8. When the window would be higher than the screen it is drawn at a smaller scale, as the chooser does.
+
+### BW2a: state and rules
+
+`pub struct Open` holds: `slot: i32` (-1 a new one, else the main slot), `keep: bool` (a new one that is kept), `q: u32`, `info: BlueprintInfo`, `clip: Clip` (with its numbers), `start: BlueprintState` (as it was read) and `state: BlueprintState`; `name: TextField`, `text: TextField`; `focus: Option<Field>` (`Name`, `Text`); `renaming: bool`; `asking: bool` (the confirmation is up); `waiting: Option<u32>` (the `q` of a save sent).
+
+- `Open::new(slot, keep, info, clip)`: `state` from `info`, nothing removed. `is_new()` is `slot == -1`.
+- **Components:** `components(&self) -> Vec<Component { item, quality, count, total }>`: every row of `clip` gives its prototype's item and count from `entity_items` with the row's quality, every floor its `tile_items`, every row of `modules` its own; the same item and quality added up. `count` leaves out what is removed, `total` doesn't. Sorted by `total`, the highest first, then as the inventory sorts items (the sort `crafting`/`picker::Items` use, by the item's place; the bridge's own order is not the window's). The list and its order never change while the window is open.
+- `remove(&mut self, component)`: every entity whose prototype's item and quality it is goes into `state.removed`, every floor of it into `removed_tiles`. `restore` takes them out again. A component that is only modules does nothing yet (the game takes the modules out; not measured, so a log line).
+- `remove_entity(number)`, `restore_entity(number)`, and the same for floors, for BW3.
+- **Filters:** `kinds(&self)`: which of modules, entities and floors it has; the section is there when there are modules or floors. `entities_on`, `tiles_on` tick boxes: off removes all of the kind, on restores all. Modules: the box is drawn but does nothing yet.
+- **Icons:** `set_icon(index 1 to 4, Option<BlueprintIcon>)`; the big picture shows the icons in the order of their index, one alone in the middle at 32 of 64 pixels' worth, two to four in quarters (as the slots' own small icons are drawn by the game; the plan for more than one: top left, top right, bottom left, bottom right).
+- `changed(&self) -> bool`: `state` differs from `start`, the fields' text included.
+- **Outcomes** (`enum Outcome { Nothing, Close, Send(Command), OpenPicker(u32) }`):
+  - confirm (the green button, or E when no field has the keyboard): with no icon it is refused with the words `blueprint-icons-empty-error` as a notice and nothing is sent; else `BlueprintSave { copy: false }` and `waiting`. While `waiting` is set every press but the close button does nothing. `BlueprintOk` with that `q`: `refused` clears `waiting`, else the window closes.
+  - close button: closes at once. A new one is thrown away (`BlueprintDelete { slot: -1 }`).
+  - Escape: ends the renaming or leaves the field first; then closes when nothing changed, else `asking`. With `asking`, "Back" and Escape go back, "Discard changes" closes as the close button does.
+  - copy: `BlueprintSave { copy: true }`, and the window closes. New contents: `BlueprintSave { copy: false }`, then the window closes and the caller takes the blueprint tool for that slot. Delete: `BlueprintDelete`, and the window closes. Export, upgrade and parametrise are drawn switched off.
+  - an icon slot: left `OpenPicker(index)`, right empties it. The pencil or a click on the name starts the renaming; Enter ends it.
+- **Text fields:** the name takes 200 bytes. The description: `Allowed::Any`, 500 bytes, one line for now (`TextField` has no line breaks); a text that has breaks already is kept as it is unless it is typed in.
+- `hit(point) -> Option<Hit>`, `press(point, button)`, `typed`, `backspace`, `key`, in the manner of `group.rs`. A press outside the window does nothing (it doesn't close it; not measured, the choice that loses nothing).
+
+Tests: places at 1856 by 1016 with one and two rows and with filters; components with two qualities, a floor and modules; remove, restore and the counts; the commands' whole state after a rename, an icon, a removed component; no icon refused; every branch of Escape; waiting blocks and ends; a new one thrown away by the close button.
+
+### For BW2b
+
+- **Opening:** a right click with an empty hand on a blueprint in the main inventory sends `BlueprintOpen` in place of taking half the stack (`inventory::right`), in the character's, a chest's and a vehicle's window. The window opens when `BlueprintInfo` and the whole clip with the same slot are there; `missing` drops it. A plain drag with the blueprint tool, and Shift+drag with the copy tool, open it with the library stack (-1); only Shift+drag with the blueprint tool goes straight to the hand, as now. The `play-blueprint-*` cases of step 4b-1 then need an E after a plain drag.
+- An empty blueprint from a slot: a drag sends `BlueprintInto`, and `BlueprintOk` with `new` opens the window for that slot.
+- After saving, copying and deleting, the character's window is open again if it was before; after the close button none is.
+- **Input:** a third dialog beside `request` and `group` in `dialog_open`, `dialog_typing`, `dialog_input`, `dialog_take`, `dialog_typed`; E confirms only without a field that types.
+- **Drawing:** order and helpers as the group dialog; `tool_button_blue`, `tool_button_green`, `tool_button_red`, `confirm_button`, `back_button`, `red_confirm_button` from the styles. A component with `count` 0 has the red slot look.
+- **Words** (`core.cfg`): `[gui-blueprint]` `new-blueprint`, `existing-blueprint`, `create-blueprint`, `commit-blueprint`, `unnamed-blueprint`, `icon`, `icon-tooltip`, `description`, `components`, `components-tooltip`, `filters`; `[gui]` `blueprint-preview`, `blueprint-preview-hint-generic`, `blueprint-icons-empty-error`, `blueprint-include-entities`, `-tiles`, `-modules`, `generic-unconfirmed-changes`, `discard-changes`, `back`, `confirmation`. The placeholders `__CONTROL_LEFT_CLICK__` and so on need the words of `[gui-control]`-like sections; find them first. Which section each key is in must be looked up, not taken from this list.
