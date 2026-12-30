@@ -212,6 +212,19 @@ fn snap_axis(v: f64, size: u32) -> f64 {
 pub struct Flips {
     pub mirrors: bool,
     pub chiral_half: bool,
+    /// A rail's flip: its direction becomes (`.0` - d) mod `.1` (see `rail_flip`).
+    pub rail: Option<(u8, u8)>,
+}
+
+/// A rail's flip by its prototype type, as the bridge's `RAIL_MIRROR` has it: the new direction is (c - d) mod m for
+/// `(c, m)` returned. Elevated rails flip as their ground ones do. None for other types.
+pub fn rail_flip(kind: &str) -> Option<(u8, u8)> {
+    match kind {
+        "straight-rail" | "elevated-straight-rail" => Some((16, 8)),
+        "half-diagonal-rail" | "elevated-half-diagonal-rail" => Some((18, 8)),
+        "curved-rail-a" | "elevated-curved-rail-a" | "curved-rail-b" | "elevated-curved-rail-b" => Some((18, 16)),
+        _ => None,
+    }
 }
 
 /// The prototype types a copy can't be flipped with: the game refuses to flip them in a blueprint (a train stop is
@@ -240,7 +253,11 @@ fn turn_one(e: &ClipEntity, dir: u8, mirror: bool, flips: Flips) -> ClipEntity {
         e.x = -e.x;
         // A chiral half (a tank facing north or east only) swaps 0 and 4 and so keeps to the two directions, whatever
         // the eighth it is stored at. The `% 8` keeps the subtraction from underflowing.
-        e.dir = if flips.chiral_half { (12 - e.dir % 8) % 8 } else { (16 - e.dir) % 16 };
+        e.dir = match (flips.rail, flips.chiral_half) {
+            (Some((c, m)), _) => (c as i32 - e.dir as i32).rem_euclid(m as i32) as u8,
+            (None, true) => (12 - e.dir % 8) % 8,
+            (None, false) => (16 - e.dir) % 16,
+        };
         if flips.mirrors {
             e.mirror = !e.mirror;
         }
@@ -429,7 +446,7 @@ impl AreaHand {
             return false;
         }
         if self.clip.as_ref().is_some_and(|c| c.entities.iter().any(|e| refused(e.proto))) {
-            log::info!("area: a copy with a train stop or rolling stock in it can't be flipped");
+            log::info!("area: a copy with a train stop, a rail signal or rolling stock in it can't be flipped");
             return true;
         }
         self.mirror = !self.mirror;
@@ -578,11 +595,11 @@ mod tests {
 
     /// Flips of a prototype that mirrors, or not.
     fn mirrors_if(mirrors: bool) -> Flips {
-        Flips { mirrors, chiral_half: false }
+        Flips { mirrors, chiral_half: false, ..Flips::default() }
     }
 
     /// Flips of every prototype that mirrors.
-    const MIRRORS: Flips = Flips { mirrors: true, chiral_half: false };
+    const MIRRORS: Flips = Flips { mirrors: true, chiral_half: false, rail: None };
 
     /// Mirroring `places` by hand: x negated, the direction reflected, the mirror toggled for mirrored prototypes.
     fn mirrored(places: &[ClipEntity], flips: impl Fn(u32) -> Flips) -> Vec<ClipEntity> {
@@ -696,9 +713,25 @@ mod tests {
     }
 
     #[test]
+    fn each_rail_kind_flips_by_the_bridges_direction_table() {
+        let rail = |kind: &str, dir: u8| {
+            let flips = |_: u32| Flips { rail: rail_flip(kind), ..Flips::default() };
+            turned(&clip(vec![ent(1, 0, 0, dir)], [1, 1]), 0, true, flips)[0].dir
+        };
+        assert_eq!(rail("straight-rail", 2), 6, "(16 - d) % 8");
+        assert_eq!(rail("half-diagonal-rail", 2), 0, "(18 - d) % 8");
+        assert_eq!(rail("curved-rail-a", 2), 0, "(18 - d) % 16");
+        assert_eq!(rail("curved-rail-b", 4), 14, "(18 - d) % 16 of a curve turned a quarter");
+        assert_eq!(rail("elevated-straight-rail", 2), 6, "an elevated rail as its ground one");
+        assert_eq!(rail("elevated-curved-rail-a", 4), 14);
+        assert_eq!(rail("elevated-half-diagonal-rail", 6), 4, "(18 - 6) % 8");
+        assert_eq!(rail_flip("chest"), None, "other types keep the reflection");
+    }
+
+    #[test]
     fn a_chiral_tank_flipped_swaps_north_and_east_instead_of_reflecting() {
         let tank = |dir: u8| clip(vec![ent(4, 0, 0, dir)], [3, 3]);
-        let chiral = |proto: u32| Flips { mirrors: false, chiral_half: proto == 4 };
+        let chiral = |proto: u32| Flips { mirrors: false, chiral_half: proto == 4, ..Flips::default() };
         assert_eq!(turned(&tank(0), 0, true, chiral)[0].dir, 4, "north becomes east");
         assert_eq!(turned(&tank(4), 0, true, chiral)[0].dir, 0, "east becomes north");
         assert_eq!(turned(&tank(0), 8, true, chiral)[0].dir, 12, "flipped to east, then turned a half");

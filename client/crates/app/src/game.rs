@@ -3597,13 +3597,42 @@ fn add_copy_belts(belts: &mut crate::belts::Belts, world: &World, entities: &[Cl
 /// half a turn round (its directions compared by eighths). Looks at the entities at the place in `near`.
 fn stands(near: &Nearby, proto: u32, x: i64, y: i64, dir: u8, exit: bool, two_directions: bool) -> bool {
     near.at(x, y).any(|e| {
-        let same_way = if two_directions { e.dir % 8 == dir % 8 } else { e.dir == dir };
         e.x == x
             && e.y == y
-            && same_way
+            && same_way(e.dir, dir, two_directions)
             && e.belt_output == exit
             && ((e.ghost.is_none() && e.proto == proto) || e.ghost == Some(proto))
     })
+}
+
+/// Whether two directions are the same way: equal, or equal in eighths for a `two_directions` prototype.
+fn same_way(a: u8, b: u8, two_directions: bool) -> bool {
+    if two_directions { a % 8 == b % 8 } else { a == b }
+}
+
+/// Whether the same building or its ghost stands at (`x`, `y`) facing another way than `dir` (see `same_way`).
+fn faces_other_way(near: &Nearby, proto: u32, x: i64, y: i64, dir: u8, two_directions: bool) -> bool {
+    near.at(x, y).any(|e| {
+        e.x == x
+            && e.y == y
+            && !same_way(e.dir, dir, two_directions)
+            && ((e.ghost.is_none() && e.proto == proto) || e.ghost == Some(proto))
+    })
+}
+
+/// The look of one entity of a held copy at `ent`: `ignorable` where the same building or its ghost already stands
+/// the same way (see `stands`), else red where the same one stands another way, else the verdict's tint.
+fn copy_look_at(
+    near: &Nearby,
+    e: &ClipEntity,
+    ent: &Entity,
+    two_directions: bool,
+    verdict: Verdict,
+    t: &PreviewTints,
+) -> PreviewLook {
+    let there = stands(near, e.proto, ent.x, ent.y, e.dir, e.exit, two_directions);
+    let other_way = !there && faces_other_way(near, e.proto, ent.x, ent.y, e.dir, two_directions);
+    copy_look(there, if other_way { Verdict::Blocked } else { verdict }, t)
 }
 
 /// The look of one entity of a held copy: `ignorable` where the same building or its ghost already stands the same
@@ -3620,8 +3649,9 @@ fn copy_look(stands: bool, verdict: Verdict, t: &PreviewTints) -> PreviewLook {
 
 /// How a prototype takes a flip of a copy, from the building data (nothing for a prototype it doesn't know).
 fn flips_of(world: &World, db: &BuildDb, proto: u32) -> Flips {
+    let kind = world.entity_protos.get(&proto).map_or("", |p| p.kind.as_str());
     build_of(world, db, proto)
-        .map(|(_, b)| Flips { mirrors: b.mirrors, chiral_half: b.chiral_half })
+        .map(|(_, b)| Flips { mirrors: b.mirrors, chiral_half: b.chiral_half, rail: area::rail_flip(kind) })
         .unwrap_or_default()
 }
 
@@ -3679,23 +3709,24 @@ fn join_copy(w: &World, db: &GraphicsDb, near: &Nearby, ents: &mut [Entity]) -> 
     // The fluid ends that lead into each place, for a held pipe and for a held heat pipe. Gathered once for the copy.
     let mut fluid: HashMap<(i64, i64), u8> = HashMap::new();
     let mut heat: HashMap<(i64, i64), u8> = HashMap::new();
-    let note = |map: &mut HashMap<(i64, i64), u8>, held: &str, e: &Entity, proto: &EntityProto| {
-        for (next, d) in held_ends(db, held, e, proto) {
+    // `own` is set for the copy's own entities, whose every fluid connection counts (see `held_ends`).
+    let note = |map: &mut HashMap<(i64, i64), u8>, held: &str, e: &Entity, proto: &EntityProto, own: bool| {
+        for (next, d) in held_ends(db, held, e, proto, own) {
             let at = ((next[0] * FIXED_ONE).round() as i64, (next[1] * FIXED_ONE).round() as i64);
             *map.entry(at).or_insert(0) |= side_towards(d);
         }
     };
     for e in near.all() {
         if let Some(proto) = w.entity_protos.get(&e.ghost.unwrap_or(e.proto)) {
-            note(&mut fluid, "pipe", e, proto);
-            note(&mut heat, "heat-pipe", e, proto);
+            note(&mut fluid, "pipe", e, proto, false);
+            note(&mut heat, "heat-pipe", e, proto, false);
         }
     }
     for e in ents.iter() {
         let kind = kind_of(w, e);
         if let Some(proto) = w.entity_protos.get(&e.proto).filter(|_| !COPY_MACHINES.contains(&kind)) {
-            note(&mut fluid, "pipe", e, proto);
-            note(&mut heat, "heat-pipe", e, proto);
+            note(&mut fluid, "pipe", e, proto, true);
+            note(&mut heat, "heat-pipe", e, proto, true);
         }
     }
     let mut walls = HashSet::new();
@@ -3769,8 +3800,7 @@ fn copy_pieces(
             };
             let verdict =
                 placement::check_near(&near, world, build, name, bp, at, e.dir, None, None, e.quality.as_deref());
-            let there = stands(&near, e.proto, ent.x, ent.y, e.dir, e.exit, bp.two_directions);
-            Some(copy_look(there, verdict, t))
+            Some(copy_look_at(&near, e, ent, bp.two_directions, verdict, t))
         })
         .collect();
     CopyDraw { entities, looks, joined: ents.iter().map(|e| e.joined).collect(), joints }
@@ -4125,7 +4155,7 @@ fn held_joined(w: &World, db: &GraphicsDb, kind: &str, x: i64, y: i64) -> u8 {
                 continue;
             }
             let Some(proto) = w.entity_protos.get(&e.ghost.unwrap_or(e.proto)) else { continue };
-            ends.extend(held_ends(db, kind, e, proto));
+            ends.extend(held_ends(db, kind, e, proto, false));
         }
     }
     sides_led_into([x as f64 / FIXED_ONE, y as f64 / FIXED_ONE], ends)
@@ -4133,8 +4163,9 @@ fn held_joined(w: &World, db: &GraphicsDb, kind: &str, x: i64, y: i64) -> u8 {
 
 /// The ends of one entity's connections that a held pipe or heat pipe of kind `held` could join: a held
 /// heat pipe takes heat connections, a held pipe takes fluid box connections. A fluid connection of an
-/// entity that is not a pipe counts only when the bridge says it is in use (`fluid_open`, `fluid_joined`).
-fn held_ends(db: &GraphicsDb, held: &str, e: &Entity, proto: &EntityProto) -> Vec<([f64; 2], u8)> {
+/// entity that is not a pipe counts only when the bridge says it is in use (`fluid_open`, `fluid_joined`),
+/// unless `own` says it is one of a copy's own entities, where every connection that isn't underground counts.
+fn held_ends(db: &GraphicsDb, held: &str, e: &Entity, proto: &EntityProto, own: bool) -> Vec<([f64; 2], u8)> {
     let pos = [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE];
     if held == "heat-pipe" {
         let Some(graphics) = db.entities.get(&proto.name) else { return Vec::new() };
@@ -4157,7 +4188,7 @@ fn held_ends(db: &GraphicsDb, held: &str, e: &Entity, proto: &EntityProto) -> Ve
             let (_, next, dir) = fluid::placed(c, pos, e.dir, e.mirror);
             let offset =
                 [((next[0] - pos[0]) * FIXED_ONE).round() as i64, ((next[1] - pos[1]) * FIXED_ONE).round() as i64];
-            (pipe || e.fluid_open.contains(&offset) || e.fluid_joined.contains(&offset)).then_some((next, dir))
+            (own || pipe || e.fluid_open.contains(&offset) || e.fluid_joined.contains(&offset)).then_some((next, dir))
         })
         .collect()
 }
@@ -5174,6 +5205,86 @@ mod tests {
         let mut pipe = vec![copy_ent(1, 0, 0, 0)];
         join_copy(&w, &db, &near_round(&w, -2.0, -2.0, 6.0, 2.0), &mut pipe);
         assert_eq!(pipe[0].joined, W, "the world's pipe on its west");
+    }
+
+    /// A world with a pipe (1), a pipe-to-ground (6), a storage tank (7) and an assembler (3), each with one connection
+    /// that leads into its tile from the east or the west: a pipe-to-ground's normal one leads west, its
+    /// underground one east. The entities `list` are in its chunks, and nothing else.
+    fn fluid_world(list: Vec<Entity>) -> (World, GraphicsDb) {
+        let mut w = World::default();
+        w.entity_protos.insert(1, proto("pipe", "pipe"));
+        w.entity_protos.insert(3, proto("assembling-machine-1", "assembling-machine"));
+        w.entity_protos.insert(6, proto("pipe-to-ground", "pipe-to-ground"));
+        w.entity_protos.insert(7, proto("storage-tank", "storage-tank"));
+        w.chunks = chunks_of(list);
+        let dump = json!({
+            "pipe": {"pipe": {"fluid_box": {"pipe_connections": [
+                {"position": [0, 0], "direction": 4}, {"position": [0, 0], "direction": 12},
+            ]}}},
+            "pipe-to-ground": {"pipe-to-ground": {"fluid_box": {"pipe_connections": [
+                {"position": [0, 0], "direction": 12},
+                {"connection_type": "underground", "direction": 4, "position": [0, 0], "max_underground_distance": 10},
+            ]}}},
+            "storage-tank": {"storage-tank": {"fluid_box": {"pipe_connections": [
+                {"position": [0, 0], "direction": 12},
+            ]}}},
+            "assembling-machine": {"assembling-machine-1": {"fluid_box": {"pipe_connections": [
+                {"position": [0, 0], "direction": 4},
+            ]}}},
+        });
+        (w, GraphicsDb::from_dump(&dump))
+    }
+
+    #[test]
+    fn a_copy_pipe_joins_its_own_pipe_to_ground_and_tank_but_not_their_underground_side_or_a_machine() {
+        // A copy pipe at (0, 0) with a pipe-to-ground to its east (its normal connection leads west into it).
+        let (w, db) = fluid_world(vec![]);
+        let near = near_round(&w, -2.0, -2.0, 6.0, 2.0);
+        let mut row = vec![copy_ent(1, 0, 0, 0), copy_ent(6, 1, 0, 0)];
+        join_copy(&w, &db, &near, &mut row);
+        assert_eq!(row[0].joined, E, "a pipe-to-ground's normal connection counts");
+        // The same, with a tank in the place of the pipe-to-ground.
+        let mut row = vec![copy_ent(1, 0, 0, 0), copy_ent(7, 1, 0, 0)];
+        join_copy(&w, &db, &near, &mut row);
+        assert_eq!(row[0].joined, E, "a tank's connection counts");
+        // A pipe-to-ground's underground connection leads east, into the pipe at (2, 0): no join there.
+        let mut row = vec![copy_ent(6, 1, 0, 0), copy_ent(1, 2, 0, 0)];
+        join_copy(&w, &db, &near, &mut row);
+        assert_eq!(row[1].joined, 0, "its underground side doesn't count");
+        // A copy's own assembler is not joined, and neither is a world one that isn't in use.
+        let mut row = vec![copy_ent(1, 0, 0, 0), copy_ent(3, 1, 0, 0)];
+        join_copy(&w, &db, &near, &mut row);
+        assert_eq!(row[0].joined, 0, "a copy's machine is not joined");
+        let (w, db) = fluid_world(vec![under_at(-1, 0, 3, None, false)]);
+        let mut pipe = vec![copy_ent(1, 0, 0, 0)];
+        join_copy(&w, &db, &near_round(&w, -2.0, -2.0, 6.0, 2.0), &mut pipe);
+        assert_eq!(pipe[0].joined, 0, "a world machine not in use is not joined");
+    }
+
+    #[test]
+    fn a_copy_entity_facing_another_way_from_the_same_building_is_red_and_a_half_turn_of_two_directions_is_blue() {
+        let t = PreviewTints::default();
+        let mut w = World::default();
+        // An inserter (1) facing north, and a steam engine (2) and a tank (3) facing north, all on tile (0, 0).
+        let inserter = Entity { dir: 0, ..under_at(0, 0, 1, None, false) };
+        let steam = Entity { dir: 0, ..under_at(0, 0, 2, None, false) };
+        let tank = Entity { dir: 0, ..under_at(0, 0, 3, None, false) };
+        w.chunks = chunks_of(vec![inserter.clone()]);
+        let near = near_round(&w, -2.0, -2.0, 2.0, 2.0);
+        let quarter = |proto, dir| ClipEntity { proto, dir, ..ClipEntity::default() };
+        let at = copy_ent(1, 0, 0, 4);
+        let look = |e: &ClipEntity, ent: &Entity, two: bool| copy_look_at(&near, e, ent, two, Verdict::Buildable, &t);
+        assert_eq!(look(&quarter(1, 4), &at, false).tint, t.not_buildable, "an inserter turned a quarter is red");
+        assert_eq!(look(&quarter(1, 0), &copy_ent(1, 0, 0, 0), false).tint, t.ignorable, "the same way stands");
+        w.chunks = chunks_of(vec![steam.clone()]);
+        let near = near_round(&w, -2.0, -2.0, 2.0, 2.0);
+        let look = |e: &ClipEntity, ent: &Entity, two: bool| copy_look_at(&near, e, ent, two, Verdict::Buildable, &t);
+        assert_eq!(look(&quarter(2, 4), &at, true).tint, t.not_buildable, "a steam engine turned a quarter is red");
+        w.chunks = chunks_of(vec![tank.clone()]);
+        let near = near_round(&w, -2.0, -2.0, 2.0, 2.0);
+        let look = |e: &ClipEntity, ent: &Entity, two: bool| copy_look_at(&near, e, ent, two, Verdict::Buildable, &t);
+        assert_eq!(look(&quarter(3, 8), &at, true).tint, t.ignorable, "a tank turned half round is the same way: blue");
+        assert_eq!(look(&quarter(3, 8), &at, false).tint, t.not_buildable, "without two_directions it is another way");
     }
 
     #[test]
