@@ -162,11 +162,68 @@ Each further row of components makes the components' section, both panels and th
 
 Tests: `place` with one and two rows, with filters, and on a screen too small; the parts' places from the table; components with two qualities, a floor and modules, their order and counts; remove and restore, a removed entity's modules; an icon removed and set again leaves `changed()` false; the whole state in the save's command after a rename, an icon and a removed component; `NoIcon` for confirm, copy and new contents; every branch of `escape`; waiting and asking block the rest; closing a new one, before and during the waiting; a press elsewhere ends the renaming.
 
-### For BW2b
+### BW2b: opening, input, closing (`area.rs`, `game.rs`, `main.rs`, `input_script.rs`)
 
-- **Opening:** a right click with an empty hand on a blueprint in the main inventory sends `BlueprintOpen` in place of taking half the stack (`inventory::right`), in the character's, a chest's and a vehicle's window. The window opens when `BlueprintInfo` and the whole clip with the same slot are there; `missing` drops it. A plain drag with the blueprint tool, and Shift+drag with the copy tool, open it with the library stack (-1); only Shift+drag with the blueprint tool goes straight to the hand, as now. The `play-blueprint-*` cases of step 4b-1 then need an E after a plain drag.
-- An empty blueprint from a slot: a drag sends `BlueprintInto`, and `BlueprintOk` with `new` opens the window for that slot.
-- After saving, copying and deleting, the character's window is open again if it was before; after the close button none is.
-- **Input:** a third dialog beside `request` and `group` in `dialog_open`, `dialog_typing`, `dialog_input`, `dialog_take`, `dialog_typed`; E confirms only without a field that types.
-- **Drawing:** order and helpers as the group dialog; `tool_button_blue`, `tool_button_green`, `tool_button_red`, `confirm_button`, `back_button`, `red_confirm_button` from the styles. A component with `count` 0 has the red slot look.
-- **Words** (`core.cfg`): `[gui-blueprint]` `new-blueprint`, `existing-blueprint`, `create-blueprint`, `commit-blueprint`, `unnamed-blueprint`, `icon`, `icon-tooltip`, `description`, `components`, `components-tooltip`, `filters`; `[gui]` `blueprint-preview`, `blueprint-preview-hint-generic`, `blueprint-icons-empty-error`, `blueprint-include-entities`, `-tiles`, `-modules`, `generic-unconfirmed-changes`, `discard-changes`, `back`, `confirmation`. The placeholders `__CONTROL_LEFT_CLICK__` and so on need the words of `[gui-control]`-like sections; find them first. Which section each key is in must be looked up, not taken from this list.
+One commit. The window works, though nothing of it is drawn yet (BW2c). `blueprint_window::Open` stays as BW2a has it.
+
+**The hand (`AreaHand`), pure and tested there.** Two new fields: `window: bool` (the blueprint made by the last drag opens the window first) and `into: Option<i32>` (a drag fills that main slot). Both go in `put_away`.
+
+1. `release`: the blueprint tool with `into == Some(slot)` gives `BlueprintInto { slot, area }` and leaves the hand as it is (an area with nothing changes nothing, and the next drag tries again). Without `into`, as now, and `window` is true for a plain drag, false with Shift. The copy tool with a Shift drag: the hand becomes `Held::Tool(Tool::Blueprint)`, slot -1, `keep` false, `window` true, and the command is `BlueprintNew { area, keep: false }`. `press` therefore also begins a Shift drag for `Tool::Copy`.
+2. `press`: the blueprint tool begins a drag when its slot is 0 **or** `into` is set.
+3. `answer`: a whole clip with `numbers` or `tile_numbers` is the window's: it goes to `window_clip: Option<Clip>` and changes nothing else. This comes first, before the slot is compared. An **empty** clip for a slot above 0 that the hand holds as the blueprint tool sets `into = Some(slot)`. A clip with contents for slot -1 while `window` is set isn't held: `window` becomes false, `ask: Option<i32>` becomes `Some(-1)`, and `print` stays None. An empty one for -1 clears `window` as well.
+4. `forget()`: as `put_away`, without its command (the bridge has thrown the blueprint away itself).
+5. `begin_into(slot)`: the hand holds `Tool::Blueprint` with slot 0 and `into = Some(slot)`; what it held before is put away and its command returned.
+6. `begin_copy()`: the hand holds `Tool::Blueprint` with slot -1, `keep` true, `window` false, so that the copy's clip is taken as `Held::Blueprint` by `answer`; what it held before is put away and its command returned.
+
+**`Game`:** `blueprint_info: Option<Box<BlueprintInfo>>` and `blueprint_oks: Vec<BlueprintOk>` in place of the two log lines (keep `log::debug!`). `Welcome` and `Dead` clear both, and the hand's `window_clip` and `ask`.
+
+**`App`:** `blueprint: Option<blueprint_window::Open>`, `blueprint_ask: Option<BlueprintAsk { q: u32, slot: i32, keep: bool }>` (the last request sent), a request counter that starts at 1, `blueprint_back: bool`. All below in a new `blueprint_frame(&mut self)`, called beside `dialogs_frame`:
+
+1. `game.area.ask.take()` sends `BlueprintOpen` for that slot (`keep` from the hand).
+2. Each `blueprint_oks`: `new` with a slot above 0: when it is the hand's `into`, `into` is cleared (a tool with slot 0 is put away), and `BlueprintOpen` is sent for the slot. Without `new`, the open window's `ok` decides (see "Outcomes"). `refused` with no window open while the hand waits for a copy (`Tool::Blueprint`, slot -1, no `print`): `forget()`.
+3. When `blueprint_info` has the `q` asked for: `missing` drops the request (and with slot -1 `forget()`); else, once `window_clip` with the same slot is there too, both are taken and the window opens: `Open::new(..)`. A clip of another slot is dropped. A `q` that isn't the one asked for is dropped.
+4. **At opening:** `blueprint_back = self.inventory.is_open()`; the character's window is closed (`close_window`), a chest's or vehicle's too (`close_chest`, and `blueprint_back` is then false), an open picker, request or group dialog goes. A log line: `blueprint window: slot N "NAME", ITEM xCOUNT, ITEM xCOUNT`, with ` (QUALITY)` after an item that isn't normal, in the components' order.
+5. The window goes without a command when the player is dead or the session is new. A log line `blueprint window: closed` whenever it goes, by any way.
+
+**Asking for a blueprint in a slot:** in `window_slot`, before `inventory::click`: a right click, no modifier, on a `Role::Main` slot with an item whose `planners` kind is the blueprint, with an empty hand (`game.hand.item` None and `game.area.held` None): `BlueprintOpen` for the slot, and nothing else happens. The kind comes from `BuildDb::planners`, as in `Game::planner_slot`; give it a small shared function. Main slots only: a blueprint in a chest's slot keeps today's right click.
+
+**Input.** `dialog_open`, `dialog_typing` and the others get the blueprint window as a third dialog, asked first. In `dialog_take`, while it is open:
+- With the signal picker open, `picker_input(input, mods)` has everything.
+- Mouse: `open.press(..)`. Wheel: nothing.
+- Escape: `open.escape()`. Enter: `open.enter()`. The open-character key: `open.confirm(true)`; `dialog_typed` leaves that key alone only while no field has the focus.
+- `window_covers()` is true while the window is open, so that the world has neither the mouse nor held actions.
+
+**Outcomes** (one function, `blueprint_outcome(outcome, back: bool)`; `back` is false only for a press on the window's own close button, true for all others):
+- `Nothing`: stays. `Send(c)`: sent, stays (waiting). `NoIcon`: `self.notice` at the cursor with `[gui] blueprint-icons-empty-error`, stays.
+- `Close(c)`: the command is sent, the window goes. For a new blueprint (slot -1) closed with `BlueprintDelete`: `area.forget()`. With `BlueprintSave { copy: true }`: `begin_copy()` first (its command sent before the save). Then, if `back && blueprint_back`, the character's window opens again.
+- `ok` that closes: the same end with `back` true; when the hand holds the blueprint tool with that slot above 0, `BlueprintLook { slot }` is sent so that the blueprint comes into the hand.
+- A window for a slot above 0 that the hand's own blueprint item filled, closed without saving: `BlueprintLook { slot }` too (the bridge has written the contents already).
+- `NewContents(c)`: sent, the window goes, `begin_into(slot)`; the character's window stays closed.
+- `OpenPicker(index)`: `self.picker = Some(picker::Open::new(Source::Signals, 0, index, chosen key, items))` without a quality bar.
+
+**The picker for signals:** it hangs on the blueprint window, not on a chest's. Where `picker_frame`, `picker_slot`, `picker_chosen`, `picker_taken` and `picker_click` ask the chest's settings, `Source::Signals` asks the open window: it stays while the window is open; its slot is the icon slot's rectangle; chosen is that icon's `signal_key`; none are taken; a choice calls `set_icon(index, Some(BlueprintIcon { index, kind, name, quality: "normal" }))` by `signal_parts` and closes the picker. Its title is `[gui] select-signal`. A quality other than normal can't be chosen yet: a `TODO` line.
+
+**Script steps** (`input_script.rs`, spot steps as `group_field` is: they move the mouse, a `click` step then presses): `{"blueprint": "PART"}` with PART `name`, `pencil`, `text`, `icon N` (1 to 4), `component N` (1 first), `filter N`, `new-contents`, `copy`, `delete`, `confirm`, `close`, `back`, `discard`. A part that isn't there is a `script: error`. The existing `pick` step also works in the signal picker, with the key (`virtual/signal-A`).
+
+**Tests:** `AreaHand`: each point above (a plain drag, a Shift drag, Shift with the copy tool, an empty slot filled, an empty area with `into`, a clip with numbers, `forget`, `begin_into`, `begin_copy`); `slot_rule` with `into` (slot 0 isn't put away); the script steps parsed. What `App` does is put into pure functions where that is easy (which window comes back; whether a right click asks).
+
+**Acceptance:** `cargo fmt --check`, `cargo clippy --workspace --all-targets` without warnings, `cargo test --workspace`.
+
+### BW2c: drawing (`blueprint_window.rs`, `main.rs`, `tooltip.rs`)
+
+One commit. `pub fn draw(...)` in `blueprint_window.rs` in the manner of `group::draw`, into its own `blueprint_quads: Vec<UiQuad>`, which stand **before** `picker_window.quads()` in the list of quads, so that the signal picker is above it. The confirmation goes into the same list, last. Every place is from "Places".
+
+- **Frame:** `inventory::frame` with the two panels; the title `[gui-blueprint] existing-blueprint` or `new-blueprint`; `close_button`. The preview's panel has a darker ground: the look the `blueprint_preview` style or a plain dark fill (0.12 grey) gives, whichever the styles hold. Nothing else is in it until BW3.
+- **Headers:** the name (`unnamed-blueprint` when empty) in `heading-2`'s font or, when there is none, the dialogs' own title font at 15; the pencil with `rename_icon` as the group dialog's or sections' pencil. While renaming the field. At the right panel `[gui] blueprint-preview`, and 12 after it `blueprint-preview-hint-generic` in `default`: `__CONTROL_LEFT_CLICK__` and `__CONTROL_RIGHT_CLICK__` become `[control-keys] mouse-button-1` and `mouse-button-2`, drawn in light blue (0.5, 0.81, 0.94), the rest in white. A pure function splits the text into runs `(text, is_control)`; an unknown `__...__` stays as it is.
+- **Header buttons:** style and sprite: new contents `tool_button_blue`, `reassign`; copy `tool_button`, `copy`; upgrade `tool_button_green`, `upgrade_blueprint`; parametrise `tool_button_green`, `parametrise`; export `tool_button`, `export`; delete `tool_button_red`, `trash`. A picture of 20 pixels in the middle. Upgrade, parametrise and export do nothing yet: drawn with the `disabled` look when the style has one.
+- **Sections:** four boxes with the look the logistics panel's sections or the equipment window's use; labels in the bold font and the title colour. "Snap to grid" has its label only until BW4 (`[gui-blueprint]`, look the key up).
+- **Icon:** the blueprint item's own icon at 64, the `big_icons` over it; four slots with the slot look, the hovered one lit, the icons in them by `signal_icons`.
+- **Description:** the text field's look; the text by `Ui::wrap` to the field's width less 16, as many lines as fit; while typing, the cursor after the last one.
+- **Components:** the rows of ten slots, empty ones too; `item_in_slot` with `count` and the quality; one with `count` 0 has the red slot look (`red_slot_button` or the one the styles have) and shows 0.
+- **Filters:** the tick boxes with `[gui] blueprint-include-modules`, `-entities`, `-tiles`; the private `checkbox` of `logistics.rs` becomes `pub(crate)` and is used, no fourth copy.
+- **Green button:** `confirm_button` (`confirm_button_without_tooltip` is as good), text `create-blueprint` or `commit-blueprint` in its style's font; its width is the text's plus 36, given to `button_w`; `disabled` while waiting. `name_w` is measured likewise, each frame, before the drawing.
+- **Confirmation:** a frame; `[gui] confirmation`; the text (section-less) `generic-unconfirmed-changes` in its panel; `back_button` with `[gui] cancel`, `red_confirm_button` with the section-less `discard-changes`.
+- **Tooltips:** `tooltip_target` answers for the blueprint window while no picker is open: the header buttons `[gui]` `reassign-blueprint`, `copy-this`, `upgrade-blueprint-tooltip`, `parametrise-blueprint-tooltip`, `export-to-string`, `destroy-blueprint` as `Subject::Text`; a component as `Subject::Item`. The labels' info signs come later.
+- The hand's area tool isn't drawn at the cursor while the window is open.
+
+**Tests:** the runs of a hint with both placeholders, with none, with an unknown one; the lines of a description; everything else is seen in the pictures.
