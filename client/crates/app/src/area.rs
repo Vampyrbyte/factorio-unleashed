@@ -253,14 +253,13 @@ fn snap_axis(v: f64, size: u32) -> f64 {
 }
 
 /// Whether the release of a button ends the area drag in progress, of `drag` kind (None without one). `right`: the
-/// release is the right button's. `built`: a build key's release, which is the left button's. A downgrade ends with the
+/// release is the right button's. `built`: a build key's release, whichever button that is. A downgrade ends with the
 /// right button's release only, and every other drag with a build key's. With no drag, a build key's release is the one
 /// that ends a held paste.
 pub fn release_ends(drag: Option<DragKind>, right: bool, built: bool) -> bool {
     match drag {
         Some(DragKind::Reverse) => right,
-        Some(_) => built && !right,
-        None => built,
+        _ => built,
     }
 }
 
@@ -2088,6 +2087,7 @@ mod tests {
         assert!(release_ends(Some(DragKind::Plain), false, true), "a build key ends a plain drag");
         assert!(release_ends(Some(DragKind::Shift), false, true), "and a shift drag");
         assert!(!release_ends(Some(DragKind::Plain), true, false), "the right button doesn't end it");
+        assert!(release_ends(Some(DragKind::Plain), true, true), "unless it is the player's build key");
         assert!(release_ends(Some(DragKind::Reverse), true, false), "the right button ends a downgrade");
         assert!(!release_ends(Some(DragKind::Reverse), false, true), "a build key doesn't end it");
         assert!(
