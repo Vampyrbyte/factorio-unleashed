@@ -308,6 +308,12 @@ pub struct Nearby<'w> {
 }
 
 impl<'w> Nearby<'w> {
+    /// A grid with no entities in it: nothing is near anything, for a copy that stands alone (the blueprint window's
+    /// preview).
+    pub fn empty() -> Self {
+        Nearby { origin: [0.0, 0.0], size: [1, 1], cells: vec![Vec::new()], all: Vec::new() }
+    }
+
     /// The entities of the chunks `area` (tiles, `min` and `max` corners) touches and one more on each side, in their
     /// cells. `db` gives the boxes.
     pub fn new(world: &'w World, db: &BuildDb, area: Rect) -> Self {

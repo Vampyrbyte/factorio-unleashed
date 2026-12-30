@@ -70,7 +70,7 @@ use unleashed_assets::DeathWords;
 use unleashed_protocol::{
     Amount, BlueprintIcon, BlueprintOk, Command, Filter, Grid, ItemId, QualityInfo, Role, Target,
 };
-use unleashed_render::{Lighting, PresentMode, Renderer, UiQuad};
+use unleashed_render::{Lighting, Panel, PresentMode, Renderer, SpriteInstance, UiQuad};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -88,7 +88,7 @@ use control::{
 };
 use death_screen::{Change, DeathScreen};
 use floor_brush::FloorVerdict;
-use game::{Game, pose_velocity, slots_of};
+use game::{Game, blueprint_things, pose_velocity, slots_of};
 use hand::{Hand, Slot, count, footprint};
 use input_script::{ClickKey, ComparatorSpot, Script, SettingSpot, Step};
 use keybinds::{AltKey, Control, Input, Keybinds, Mods, is_bound_input};
@@ -528,6 +528,40 @@ struct BlueprintAsk {
 /// The release of a mouse button that a dialog took the press of: it ends the dialog's record of the press, and the
 /// signal picker's (which the picker records in `chest_held` when the dialog routes its press to it). True when the
 /// dialog had the press, so that the release ends here.
+/// The blueprint window's preview for a frame: the panel over the interface's first `after` quads (those of the
+/// windows under the blueprint window and the window itself), and the sprites of its things. Nothing while no window is
+/// open or it asks. The thing under the pointer is boxed, none while the signal picker is open (`signals`). `screen`
+/// is the window's size and its scale.
+fn blueprint_panel(
+    game: &mut Game,
+    open: Option<&blueprint_window::Open>,
+    after: usize,
+    signals: bool,
+    pointer: Option<(f64, f64)>,
+    screen: ((u32, u32), f64),
+) -> (Option<Panel>, Vec<SpriteInstance>) {
+    let (size, scale) = screen;
+    let Some(open) = open.filter(|o| !o.asking) else { return (None, Vec::new()) };
+    let hovered = match (pointer, signals) {
+        (Some(p), false) => match open.hit(p, size, scale) {
+            Some(blueprint_window::Hit::Preview(i)) => i,
+            _ => None,
+        },
+        _ => None,
+    };
+    let place = open.window(size, scale);
+    let ground = open.preview_rect();
+    // The preview's tiles are interface pixels at the window's scale, as the window's places are.
+    let per_tile = blueprint_window::preview_scale(open.clip.size, ground) * place.1;
+    let panel = Panel {
+        after,
+        rect: blueprint_window::to_screen(place, ground).map(|v| v as f32),
+        centre: area::snap([0.0, 0.0], open.clip.size).into(),
+        pixels_per_tile: per_tile,
+    };
+    (Some(panel), game.blueprint_scene(open, hovered))
+}
+
 fn release_taken(dialog: &mut quickbar::Held<Input>, chest: &mut quickbar::Held<Input>, input: &Input) -> bool {
     let taken = dialog.release(input);
     if taken {
@@ -3020,6 +3054,24 @@ impl App {
             };
             if let Some(ui) = self.ui.as_mut() {
                 ui_changed |= self.area_border.update(ui, renderer, border, window.scale_factor());
+                // The blueprint window's preview: its panel lies over the quads of the windows under it, so the
+                // picker, tooltip and held item lie over the preview.
+                let under = self.area_border.quads().len()
+                    + self.inventory.quads().len()
+                    + self.chest.quads().len()
+                    + self.equipment_window.quads().len()
+                    + self.chooser.quads().len();
+                let pointer = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
+                let signals = self.picker.as_ref().is_some_and(|p| p.source == picker::Source::Signals);
+                let (panel, sprites) = blueprint_panel(
+                    game,
+                    self.blueprint.as_ref(),
+                    under + self.blueprint_quads.len(),
+                    signals,
+                    pointer,
+                    (renderer.size(), window.scale_factor()),
+                );
+                renderer.set_panel(panel, sprites);
                 if ui_changed {
                     let quads = [
                         self.area_border.quads(),
@@ -4286,7 +4338,8 @@ impl App {
                     return;
                 };
                 let items = self.picker_items[picker::Source::Items.index()].list();
-                let open = blueprint_window::Open::new(*info, clip, items, &game.world.qualities);
+                let mut open = blueprint_window::Open::new(*info, clip, items, &game.world.qualities);
+                open.things = blueprint_things(&game.world, &open.clip);
                 self.blueprint_ask = None;
                 self.blueprint_show(open);
             }

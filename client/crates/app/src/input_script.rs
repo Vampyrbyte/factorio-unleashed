@@ -158,8 +158,8 @@ pub enum RequestSpot {
 }
 
 /// The parts of an open blueprint window a `blueprint` step names: the name or its pencil, the description, the icon
-/// slot N (1 to 4), the component N, the filter N, the header's new contents, copy or delete buttons, the green button,
-/// the close button, and the confirmation's back or discard button. N counts from 1.
+/// slot N (1 to 4), the component N, the filter N, the preview's thing N, the header's new contents, copy or delete
+/// buttons, the green button, the close button, and the confirmation's back or discard button. N counts from 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlueprintSpot {
     Name,
@@ -168,6 +168,7 @@ pub enum BlueprintSpot {
     Icon(u32),
     Component(usize),
     Filter(usize),
+    Thing(usize),
     NewContents,
     Copy,
     Delete,
@@ -532,6 +533,7 @@ fn blueprint_spot(value: &Value) -> Result<BlueprintSpot> {
         ("icon", Some(n)) if n <= 4 => BlueprintSpot::Icon(n as u32),
         ("component", Some(n)) => BlueprintSpot::Component(n - 1),
         ("filter", Some(n)) => BlueprintSpot::Filter(n - 1),
+        ("thing", Some(n)) => BlueprintSpot::Thing(n - 1),
         ("new-contents", None) => BlueprintSpot::NewContents,
         ("copy", None) => BlueprintSpot::Copy,
         ("delete", None) => BlueprintSpot::Delete,
@@ -540,8 +542,8 @@ fn blueprint_spot(value: &Value) -> Result<BlueprintSpot> {
         ("back", None) => BlueprintSpot::Back,
         ("discard", None) => BlueprintSpot::Discard,
         _ => bail!(
-            "blueprint needs name, pencil, text, icon N (1 to 4), component N, filter N, new-contents, copy, delete, \
-             confirm, close, back or discard"
+            "blueprint needs name, pencil, text, icon N (1 to 4), component N, filter N, thing N, new-contents, copy, \
+             delete, confirm, close, back or discard"
         ),
     })
 }
@@ -555,6 +557,7 @@ fn blueprint_spot_name(spot: BlueprintSpot) -> String {
         BlueprintSpot::Icon(n) => format!("icon {n}"),
         BlueprintSpot::Component(i) => format!("component {}", i + 1),
         BlueprintSpot::Filter(i) => format!("filter {}", i + 1),
+        BlueprintSpot::Thing(i) => format!("thing {}", i + 1),
         BlueprintSpot::NewContents => "new-contents".into(),
         BlueprintSpot::Copy => "copy".into(),
         BlueprintSpot::Delete => "delete".into(),
@@ -1290,7 +1293,8 @@ mod tests {
     fn blueprint_steps_name_their_parts_and_numbers_from_one() {
         let text = r#"{"steps": [
             {"blueprint": "name"}, {"blueprint": "icon 2"}, {"blueprint": "component 1"},
-            {"blueprint": "filter 3"}, {"blueprint": "new-contents"}, {"blueprint": "discard"}
+            {"blueprint": "filter 3"}, {"blueprint": "thing 2"}, {"blueprint": "new-contents"},
+            {"blueprint": "discard"}
         ]}"#;
         let script = Script::parse(text).unwrap();
         assert_eq!(
@@ -1300,15 +1304,18 @@ mod tests {
                 Step::Blueprint(BlueprintSpot::Icon(2)),
                 Step::Blueprint(BlueprintSpot::Component(0)),
                 Step::Blueprint(BlueprintSpot::Filter(2)),
+                Step::Blueprint(BlueprintSpot::Thing(1)),
                 Step::Blueprint(BlueprintSpot::NewContents),
                 Step::Blueprint(BlueprintSpot::Discard),
             ]
         );
         assert_eq!(Step::Blueprint(BlueprintSpot::Component(0)).to_string(), "blueprint component 1");
+        assert_eq!(Step::Blueprint(BlueprintSpot::Thing(1)).to_string(), "blueprint thing 2");
         for bad in [
             r#"{"steps": [{"blueprint": "icon 5"}]}"#,
             r#"{"steps": [{"blueprint": "icon"}]}"#,
             r#"{"steps": [{"blueprint": "name 1"}]}"#,
+            r#"{"steps": [{"blueprint": "thing"}]}"#,
         ] {
             assert!(Script::parse(bad).is_err(), "{bad}");
         }

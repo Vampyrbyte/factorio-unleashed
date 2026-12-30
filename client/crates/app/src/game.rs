@@ -15,7 +15,10 @@ use unleashed_protocol::{
     BeltSimMsg, Clip, ClipEntity, Command, Connection, EntityRecord, FIXED_ONE, FloorItem, Flying, GunSlot, Guns,
     HeldStack, ItemId, NetEvent, Role, ServerMsg, Shot, Target,
 };
-use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
+use unleashed_render::{
+    BoxInstance, Lighting, Renderer, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
+    WaterTile,
+};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
 use unleashed_world::walk::Rect;
 use unleashed_world::walk::{WalkPredictor, Walker};
@@ -26,6 +29,7 @@ use crate::area::{self, AreaHand, Flips, Floor, Held, Thing, Tool};
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
+use crate::blueprint_window::{self, Part, PreviewThing};
 use crate::control::{FastDrag, same_entity};
 use crate::effects::{DrawnExplosion, DrawnProjectile, Effects, PROJECTILE_LAG};
 use crate::floor_brush::{self, FloorVerdict};
@@ -1711,6 +1715,73 @@ impl Game {
     /// The sprites and boxes the last `scene` built (so they can be taken again after other calls).
     pub fn last_scene(&self) -> (&[SpriteInstance], &[BoxInstance]) {
         (&self.sprites, &self.boxes)
+    }
+
+    /// The sprites of the blueprint window's preview for `open`: its copy's things as a held copy draws them, on their
+    /// own layers, the taken-out ones blue, and the hovered one boxed. The copy's middle is at `area::snap` of the
+    /// origin (the panel is centred there), so the things' places from the middle are added to it. Sorted as the
+    /// frame's sprites are, and without the flags `preview_flags` leaves out. Empty without graphics data.
+    pub fn blueprint_scene(&mut self, open: &blueprint_window::Open, hovered: Option<usize>) -> Vec<SpriteInstance> {
+        let clip = &open.clip;
+        let spot = area::snap([0.0, 0.0], clip.size);
+        let Some(db) = self.graphics.as_ref().and_then(|g| g.db.as_ref()) else { return Vec::new() };
+        let tints = db.building.tints;
+        let turned: Vec<(usize, ClipEntity)> =
+            area::turned(clip, 0, false, |p| flips_of(&self.world, &db.building, p)).into_iter().enumerate().collect();
+        let (kept, ents, joints) = copy_joins(&self.world, db, &Nearby::empty(), turned, spot);
+        let Some(g) = self.graphics.as_mut() else { return Vec::new() };
+        let entities: Vec<ClipEntity> = kept.iter().map(|(_, e)| e.clone()).collect();
+        let mut belts = crate::belts::Belts::default();
+        add_copy_belts(&mut belts, &self.world, &entities, spot);
+        let mut out: Vec<(SortKey, SpriteInstance)> = Vec::new();
+        let world_joints = Joints::default();
+        for ((index, e), ent) in kept.iter().zip(&ents) {
+            let Some(proto) = self.world.entity_protos.get(&e.proto) else { continue };
+            let (x, y) = copy_place(spot, e);
+            let pos = [x as f64 / FIXED_ONE, y as f64 / FIXED_ONE];
+            let taken = open.taken(Part::Entity, clip.numbers.get(*index).copied());
+            let look = PreviewLook {
+                tint: if taken { tints.ignorable } else { [1.0; 4] },
+                animated: false,
+                marks: false,
+                display: false,
+                own_layers: true,
+            };
+            let joins = Some((ent.joined, &joints));
+            place_held_entity(
+                g,
+                &self.world,
+                &world_joints,
+                &mut belts,
+                &mut out,
+                0.0,
+                &proto.name,
+                pos,
+                e.dir,
+                e.exit,
+                e.mirror,
+                look,
+                None,
+                joins,
+            );
+        }
+        for (i, tile) in clip.tiles.iter().enumerate() {
+            let taken = open.taken(Part::Tile, clip.tile_numbers.get(i).copied());
+            let tint = if taken { tints.ignorable } else { [1.0; 4] };
+            let place = [
+                (spot[0] + tile.x as f64 / FIXED_ONE).floor() as i64,
+                (spot[1] + tile.y as f64 / FIXED_ONE).floor() as i64,
+            ];
+            g.place_floor_tile(&tile.name, place, tint, &mut out);
+        }
+        if let Some(thing) = hovered.and_then(|i| open.things.get(i)) {
+            let b = thing.sel;
+            let sel = [b[0] + spot[0], b[1] + spot[1], b[2] + spot[0], b[3] + spot[1]];
+            g.place_cursor_box_kind(BoxKind::Regular, sel, 0, &mut out);
+        }
+        out.sort_by_key(|(k, _)| *k);
+        let sprites: Vec<SpriteInstance> = out.iter().map(|(_, s)| *s).collect();
+        preview_flags(&sprites)
     }
 
     /// The boxes of the drag in progress, drawn for what is in the view (`centre`, `half_extent`): the things its tool
@@ -3554,6 +3625,9 @@ struct PreviewLook {
     marks: bool,
     /// Blended in display values (`display_placed`): out of reach.
     display: bool,
+    /// Drawn on the pictures' own layers, not on the preview's: the blueprint window's preview, where the things
+    /// keep their own order. Their flow arrows are not drawn either.
+    own_layers: bool,
 }
 
 /// The look of a build preview for the check's verdict and whether it is a ghost build. Blocked is
@@ -3562,9 +3636,13 @@ struct PreviewLook {
 /// (green, animated) whatever the reach, as the game draws it. Else buildable, green and animated.
 fn preview_look(v: Verdict, ghost_build: bool, t: &PreviewTints) -> PreviewLook {
     match (v, ghost_build) {
-        (Verdict::Blocked, _) => PreviewLook { tint: t.not_buildable, animated: true, marks: true, display: false },
-        (Verdict::TooFar, false) => PreviewLook { tint: t.too_far, animated: true, marks: false, display: true },
-        _ => PreviewLook { tint: t.buildable, animated: true, marks: false, display: false },
+        (Verdict::Blocked, _) => {
+            PreviewLook { tint: t.not_buildable, animated: true, marks: true, display: false, own_layers: false }
+        }
+        (Verdict::TooFar, false) => {
+            PreviewLook { tint: t.too_far, animated: true, marks: false, display: true, own_layers: false }
+        }
+        _ => PreviewLook { tint: t.buildable, animated: true, marks: false, display: false, own_layers: false },
     }
 }
 
@@ -3616,14 +3694,10 @@ fn place_held_entity(
     // A held pipe draws no fluid pictures: its pieces are the whole look.
     let fluid = match kind.as_str() {
         "pipe" | "infinity-pipe" => Fluid::None,
-        _ => Fluid::Preview { mirror: mirror && mirrors },
+        _ => Fluid::Preview { mirror: mirror && mirrors, arrows: !look.own_layers },
     };
-    let mut placed = Placed {
-        fluid,
-        piece,
-        wall,
-        ..tinted(entity, &kind, x, y, dir, exit, look.tint, Some(RenderLayer::AirObject))
-    };
+    let layer = (!look.own_layers).then_some(RenderLayer::AirObject);
+    let mut placed = Placed { fluid, piece, wall, ..tinted(entity, &kind, x, y, dir, exit, look.tint, layer) };
     // A belt that can go there animates as it would once placed.
     if look.animated
         && let Some((rate, count)) =
@@ -3647,11 +3721,13 @@ fn place_held_entity(
         ghost_belts.add(&kind, x, y, crate::belts::dir4(dir));
         let first = out.len();
         for (lane, shape) in under_caps(ghost_belts, &kind, x, y, dir, exit) {
-            g.place_under_cap(entity, lane, dir, shape, placed.frame, Some(look.tint), false, true, out);
+            g.place_under_cap(entity, lane, dir, shape, placed.frame, Some(look.tint), false, !look.own_layers, out);
         }
         // On the preview's layer, as a held belt's caps are, so nothing beside it covers them.
-        for (key, _) in &mut out[first..] {
-            key.1 = RenderLayer::AirObject;
+        if !look.own_layers {
+            for (key, _) in &mut out[first..] {
+                key.1 = RenderLayer::AirObject;
+            }
         }
     }
     g.place(&placed, out);
@@ -3746,7 +3822,7 @@ fn copy_look(stands: bool, verdict: Verdict, t: &PreviewTints) -> PreviewLook {
         (false, Verdict::Buildable) => t.buildable,
         (false, _) => t.not_buildable,
     };
-    PreviewLook { tint, animated: true, marks: false, display: false }
+    PreviewLook { tint, animated: true, marks: false, display: false, own_layers: false }
 }
 
 /// How a prototype takes a flip of a copy, from the building data (nothing for a prototype it doesn't know).
@@ -3863,6 +3939,54 @@ fn join_copy(w: &World, db: &GraphicsDb, near: &Nearby, ents: &mut [Entity]) -> 
     joints
 }
 
+/// A held copy's entities at their drawn places, with `spot` (tiles) its middle: the entities whose prototype has no
+/// build data are left out. The rest are returned with their place in the clip (so their numbers are still known),
+/// as world entities, and with the joins they are drawn with (see `join_copy`). `near` holds the world's entities
+/// round the copy.
+fn copy_joins(
+    world: &World,
+    db: &GraphicsDb,
+    near: &Nearby,
+    entities: Vec<(usize, ClipEntity)>,
+    spot: [f64; 2],
+) -> (Vec<(usize, ClipEntity)>, Vec<Entity>, Joints) {
+    let build = &db.building;
+    let kept: Vec<(usize, ClipEntity)> =
+        entities.into_iter().filter(|(_, e)| build_of(world, build, e.proto).is_some()).collect();
+    let mut ents: Vec<Entity> = kept.iter().map(|(_, e)| copy_entity(e, spot)).collect();
+    let joints = join_copy(world, db, near, &mut ents);
+    (kept, ents, joints)
+}
+
+/// The things of a blueprint's copy for its window's preview: each entity whose prototype is known, with its selection
+/// box, and each floor, with its tile's box. Their places are from the copy's middle (`x`, `y` in 1/256 tiles). Those
+/// without a number in the clip (`numbers`, `tile_numbers`) are left out.
+pub(crate) fn blueprint_things(world: &World, clip: &Clip) -> Vec<PreviewThing> {
+    let entities = clip.entities.iter().enumerate().filter_map(|(i, e)| {
+        let number = *clip.numbers.get(i)?;
+        let proto = world.entity_protos.get(&e.proto)?;
+        let place = [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE];
+        let sel = highlight::selection_at(proto.selection, e.dir % 16, place);
+        Some(PreviewThing { part: Part::Entity, number, sel })
+    });
+    let floors = clip.tiles.iter().enumerate().filter_map(|(i, t)| {
+        let number = *clip.tile_numbers.get(i)?;
+        let (x, y) = (t.x as f64 / FIXED_ONE, t.y as f64 / FIXED_ONE);
+        Some(PreviewThing { part: Part::Tile, number, sel: [x - 0.5, y - 0.5, x + 0.5, y + 0.5] })
+    });
+    entities.chain(floors).collect()
+}
+
+/// The sprites of a blueprint's preview with the flags it leaves out: shadows and lights are dropped, and the ghost
+/// and display flags are taken off the rest.
+fn preview_flags(sprites: &[SpriteInstance]) -> Vec<SpriteInstance> {
+    sprites
+        .iter()
+        .filter(|s| s.flags & (SPRITE_SHADOW | SPRITE_LIGHT) == 0)
+        .map(|s| SpriteInstance { flags: s.flags & !(SPRITE_GHOST | SPRITE_DISPLAY), ..*s })
+        .collect()
+}
+
 /// The copy as a frame draws it, from the copy's entities turned and flipped as the hand has them, at `spot` (tiles),
 /// with a footprint of `footprint` tiles. `view` is the rectangle (tiles, `[x1, y1, x2, y2]`) an entity must be in,
 /// with `COPY_VIEW_MARGIN`, to be checked and drawn. The turning is done once a frame (see `CopyDraw`), and the world's
@@ -3879,15 +4003,13 @@ fn copy_pieces(
     view: [f64; 4],
 ) -> CopyDraw {
     let build = &db.building;
-    let entities: Vec<ClipEntity> = area::turned(clip, dir, mirror, |p| flips_of(world, build, p))
-        .into_iter()
-        .filter(|e| build_of(world, build, e.proto).is_some())
-        .collect();
+    let turned: Vec<(usize, ClipEntity)> =
+        area::turned(clip, dir, mirror, |p| flips_of(world, build, p)).into_iter().enumerate().collect();
     let half = [footprint[0] as f64 / 2.0, footprint[1] as f64 / 2.0];
     let area = Rect { min: [spot[0] - half[0], spot[1] - half[1]], max: [spot[0] + half[0], spot[1] + half[1]] };
     let near = Nearby::new(world, build, area);
-    let mut ents: Vec<Entity> = entities.iter().map(|e| copy_entity(e, spot)).collect();
-    let joints = join_copy(world, db, &near, &mut ents);
+    let (kept, ents, joints) = copy_joins(world, db, &near, turned, spot);
+    let entities: Vec<ClipEntity> = kept.into_iter().map(|(_, e)| e).collect();
     let looks = entities
         .iter()
         .zip(&ents)
@@ -5046,9 +5168,11 @@ mod tests {
     #[test]
     fn the_preview_look_follows_the_verdict_and_ghosts() {
         let t = PreviewTints::default();
-        let buildable = PreviewLook { tint: t.buildable, animated: true, marks: false, display: false };
-        let blocked = PreviewLook { tint: t.not_buildable, animated: true, marks: true, display: false };
-        let too_far = PreviewLook { tint: t.too_far, animated: true, marks: false, display: true };
+        let buildable =
+            PreviewLook { tint: t.buildable, animated: true, marks: false, display: false, own_layers: false };
+        let blocked =
+            PreviewLook { tint: t.not_buildable, animated: true, marks: true, display: false, own_layers: false };
+        let too_far = PreviewLook { tint: t.too_far, animated: true, marks: false, display: true, own_layers: false };
         assert_eq!(preview_look(Verdict::Buildable, false, &t), buildable);
         assert_eq!(preview_look(Verdict::Blocked, false, &t), blocked);
         assert_eq!(preview_look(Verdict::TooFar, false, &t), too_far);
@@ -5503,6 +5627,75 @@ mod tests {
                 println!("{n:>6} {per:>10} {best:>10.2} {:>10.2}", total / 5.0);
             }
         }
+    }
+
+    #[test]
+    fn the_preview_drops_shadows_and_lights_and_takes_ghost_and_display_off_the_rest() {
+        let sprite = |flags: u32| SpriteInstance { flags, ..Default::default() };
+        let kept = preview_flags(&[
+            sprite(0),
+            sprite(SPRITE_SHADOW),
+            sprite(SPRITE_LIGHT),
+            sprite(SPRITE_GHOST | unleashed_render::SPRITE_MASKED),
+            sprite(SPRITE_DISPLAY),
+        ]);
+        let flags: Vec<u32> = kept.iter().map(|s| s.flags).collect();
+        assert_eq!(flags, vec![0, unleashed_render::SPRITE_MASKED, 0], "the shadow and the light are gone");
+    }
+
+    #[test]
+    fn a_blueprints_things_keep_their_numbers_and_their_boxes_from_the_middle_for_odd_and_even_copies() {
+        let mut world = World::default();
+        let mut chest = proto("wooden-chest", "container");
+        chest.selection = [-0.5, -0.5, 0.5, 0.5];
+        world.entity_protos.insert(3, chest);
+        let copy = |size: u32| Clip {
+            entities: vec![
+                ClipEntity { proto: 3, ..ClipEntity::default() },
+                ClipEntity { proto: 3, x: 128, ..ClipEntity::default() },
+                // Its prototype is unknown: it is not a thing.
+                ClipEntity { proto: 9, y: 128, ..ClipEntity::default() },
+            ],
+            tiles: vec![unleashed_protocol::ClipTile { name: "stone-path".into(), x: -128, y: -128 }],
+            size: [size, size],
+            numbers: vec![4, 5, 6],
+            tile_numbers: vec![2],
+            ..Clip::default()
+        };
+        let odd = blueprint_things(&world, &copy(3));
+        assert_eq!(odd, blueprint_things(&world, &copy(2)), "the boxes do not depend on the copy's size");
+        assert_eq!(
+            odd,
+            vec![
+                PreviewThing { part: Part::Entity, number: 4, sel: [-0.5, -0.5, 0.5, 0.5] },
+                PreviewThing { part: Part::Entity, number: 5, sel: [0.0, -0.5, 1.0, 0.5] },
+                PreviewThing { part: Part::Tile, number: 2, sel: [-1.0, -1.0, 0.0, 0.0] },
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_joins_leaves_out_the_unknown_and_keeps_the_places_in_the_clip() {
+        let (w, db) = held_world(Vec::new());
+        let entities = vec![
+            (0, ClipEntity { proto: 99, ..ClipEntity::default() }),
+            (1, ClipEntity { proto: 1, x: 256, ..ClipEntity::default() }),
+        ];
+        let (kept, ents, _) = copy_joins(&w, &db, &Nearby::empty(), entities, [0.5, 0.5]);
+        assert_eq!(kept.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1]);
+        assert_eq!((ents[0].x, ents[0].y), (384, 128), "the middle at (0.5, 0.5) plus the entity's 1 tile");
+    }
+
+    #[test]
+    fn a_blueprint_copy_joins_no_pipe_of_the_world_beside_it() {
+        let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false)]);
+        let copy = || vec![(0, ClipEntity { proto: 1, ..ClipEntity::default() })];
+        let (_, alone, _) = copy_joins(&w, &db, &Nearby::empty(), copy(), [0.5, 0.5]);
+        assert_eq!(alone[0].joined, 0, "the world's pipe is not in the preview's grid");
+        // The same copy beside the world's pipe does join it.
+        let near = near_round(&w, -2.0, -2.0, 6.0, 2.0);
+        let (_, beside, _) = copy_joins(&w, &db, &near, copy(), [0.5, 0.5]);
+        assert_eq!(beside[0].joined, W, "the world's pipe on its west, as a held copy joins it");
     }
 
     #[test]

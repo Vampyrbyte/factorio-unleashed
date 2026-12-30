@@ -389,7 +389,8 @@ pub enum Fluid<'a> {
     None,
     /// A build preview: every normal connection, joined or not (but no cover or arrow where the
     /// connection hides its info). `mirror`: flipped, so its connections are mirrored before they turn.
-    Preview { mirror: bool },
+    /// `arrows`: its flow arrows are drawn too (not for a copy's things in the blueprint window's preview).
+    Preview { mirror: bool, arrows: bool },
     /// A placed entity: its joined connections (`joined`) get the picture, its open ones (`open`) the
     /// picture and the cover. Both are offsets of the neighbouring tile from the entity (1/256 tiles).
     /// `mirror`: as for `Preview`.
@@ -932,7 +933,7 @@ impl Graphics {
             (None, None) => {}
         }
         // A preview's flow arrows come after its tint: they stay their own colour.
-        if matches!(e.fluid, Fluid::Preview { .. }) {
+        if matches!(e.fluid, Fluid::Preview { arrows: true, .. }) {
             self.place_fluid_arrows(e, out);
         }
         drawn
@@ -974,7 +975,7 @@ impl Graphics {
     fn fluid_layers(&mut self, e: &Placed) -> Vec<FluidPicture> {
         let (mirror, world) = match e.fluid {
             Fluid::None => return Vec::new(),
-            Fluid::Preview { mirror } => (mirror, None),
+            Fluid::Preview { mirror, .. } => (mirror, None),
             Fluid::World { joined, open, mirror } => (mirror, Some((joined, open))),
         };
         let Some(db) = self.db.as_ref() else { return Vec::new() };
@@ -1031,7 +1032,7 @@ impl Graphics {
     /// two-way arrow. Untinted, on the air layer. The arrow is in the object pass, not the ghost pass:
     /// the ghost buffer is laid over the frame translucent and would grey it, and the game keeps it blue.
     fn place_fluid_arrows(&mut self, e: &Placed, out: &mut Vec<(SortKey, SpriteInstance)>) {
-        let Fluid::Preview { mirror } = e.fluid else { return };
+        let Fluid::Preview { mirror, .. } = e.fluid else { return };
         let Some(db) = self.db.as_ref() else { return };
         let Some(boxes) = db.fluid.by_name.get(e.name) else { return };
         // The game shuts these boxes off until a recipe needs fluid, and the hand holds no recipe, so there
@@ -4443,7 +4444,7 @@ mod tests {
         let mut g = fluid_graphics();
         let tint = [0.5, 1.0, 0.5, 0.6];
         let mut out = Vec::new();
-        let preview = Fluid::Preview { mirror: false };
+        let preview = Fluid::Preview { mirror: false, arrows: true };
         assert!(g.place(&fluid_placed("pump", preview, Some(tint)), &mut out));
         let fluid = fluid_sprites(&out);
         assert_eq!(fluid.len(), 2, "the cover and one arrow");
@@ -4462,7 +4463,7 @@ mod tests {
     fn a_preview_of_a_prototype_with_boxes_off_without_a_recipe_draws_no_pipes_and_no_arrows() {
         let mut g = fluid_graphics();
         let mut out = Vec::new();
-        let preview = Fluid::Preview { mirror: false };
+        let preview = Fluid::Preview { mirror: false, arrows: true };
         assert!(g.place(&fluid_placed("shut", preview, None), &mut out));
         // The boxes are off, so the preview has no picture, no cover and no arrow.
         assert!(fluid_sprites(&out).is_empty(), "no picture, cover or arrow");
@@ -4492,7 +4493,7 @@ mod tests {
     fn a_preview_of_a_prototype_that_hides_its_info_draws_no_cover_and_no_arrow() {
         let mut g = fluid_graphics();
         let mut out = Vec::new();
-        let preview = Fluid::Preview { mirror: false };
+        let preview = Fluid::Preview { mirror: false, arrows: true };
         assert!(g.place(&fluid_placed("hidden", preview, Some([0.5; 4])), &mut out));
         assert!(fluid_sprites(&out).is_empty(), "no cover and no arrow");
     }

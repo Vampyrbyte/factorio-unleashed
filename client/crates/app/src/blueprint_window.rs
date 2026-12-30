@@ -1,7 +1,7 @@
 //! The blueprint window ("Set up new blueprint", "Blueprint item"): what it shows and what its clicks do. The state, the
 //! rules and the places are pure and tested with the game's measures; the drawing and the wiring come with the next
 //! part. Places are interface pixels from the window's top left, measured in the game at scale 1, unless said. The
-//! preview (the blueprint's things drawn in the window) is not here yet.
+//! preview's things are drawn by the game's scene (`game.rs`); here they are only found and taken out or brought back.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -193,8 +193,8 @@ pub enum Kind {
 }
 
 /// What the mouse is over in the window: a button, the name or its pencil, an icon slot (1 to 4), the description,
-/// a component, a filter's tick box, the green button, or the window elsewhere. In the confirmation, its two buttons or
-/// elsewhere in it.
+/// a component, a filter's tick box, the green button, the preview (with the thing under the mouse, an index into
+/// `Open::things`, if any), or the window elsewhere. In the confirmation, its two buttons or elsewhere in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     Close,
@@ -204,6 +204,7 @@ pub enum Hit {
     Description,
     Component(usize),
     Kind(Kind),
+    Preview(Option<usize>),
     Confirm,
     Frame,
     Back,
@@ -239,7 +240,7 @@ pub struct Component {
 
 /// Where a piece of the blueprint comes from: an entity, a floor tile, or the modules of an entity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
+pub enum Part {
     Entity,
     Tile,
     Module,
@@ -254,6 +255,15 @@ struct Piece {
     item: String,
     quality: String,
     count: u32,
+}
+
+/// One thing of the blueprint drawn in the preview: an entity or a floor, with its number (the entity's, or the floor's
+/// place) and its selection box `sel` (x1, y1, x2, y2 in tiles from the copy's middle).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewThing {
+    pub part: Part,
+    pub number: u32,
+    pub sel: [f64; 4],
 }
 
 /// The blueprint window's state. `start` is what was read, `state` what it becomes; the name and the description are
@@ -279,6 +289,8 @@ pub struct Open {
     /// then).
     pub name_w: f64,
     pub button_w: f64,
+    /// The things drawn in the preview, set when the window opens (empty until then).
+    pub things: Vec<PreviewThing>,
     pieces: Vec<Piece>,
 }
 
@@ -311,6 +323,7 @@ impl Open {
             components,
             name_w: 0.0,
             button_w: 0.0,
+            things: Vec::new(),
             pieces,
             info,
             clip,
@@ -384,25 +397,21 @@ impl Open {
     }
 
     /// Takes the entity `number` out of the blueprint (for the preview).
-    #[allow(dead_code)] // BW3: the preview takes things out and brings them back.
     pub fn remove_entity(&mut self, number: u32) {
         set_listed(&mut self.state.removed, number, true);
     }
 
     /// Brings the entity `number` back.
-    #[allow(dead_code)] // BW3: the preview takes things out and brings them back.
     pub fn restore_entity(&mut self, number: u32) {
         set_listed(&mut self.state.removed, number, false);
     }
 
     /// Takes the floor at `place` (its place in the blueprint's tiles) out.
-    #[allow(dead_code)] // BW3: the preview takes things out and brings them back.
     pub fn remove_tile(&mut self, place: u32) {
         set_listed(&mut self.state.removed_tiles, place, true);
     }
 
     /// Brings the floor at `place` back.
-    #[allow(dead_code)] // BW3: the preview takes things out and brings them back.
     pub fn restore_tile(&mut self, place: u32) {
         set_listed(&mut self.state.removed_tiles, place, false);
     }
@@ -625,7 +634,71 @@ impl Open {
             BlueprintSpot::Delete => header(Button::Delete),
             BlueprintSpot::Confirm => Some(self.confirm_button()),
             BlueprintSpot::Close => Some(CLOSE_BOX),
+            BlueprintSpot::Thing(i) => self.thing_rect(i),
             BlueprintSpot::Back | BlueprintSpot::Discard => None,
+        }
+    }
+
+    /// The place (interface pixels) of the preview's thing `i`: its selection box at the preview's scale.
+    fn thing_rect(&self, i: usize) -> Option<[f64; 4]> {
+        let thing = self.things.get(i)?;
+        let rect = self.preview_rect();
+        let scale = preview_scale(self.clip.size, rect);
+        let (middle_x, middle_y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        let b = thing.sel;
+        Some([middle_x + b[0] * scale, middle_y + b[1] * scale, (b[2] - b[0]) * scale, (b[3] - b[1]) * scale])
+    }
+
+    /// The preview's ground (interface pixels): the dark rectangle in the right panel, directly under its header.
+    pub fn preview_rect(&self) -> [f64; 4] {
+        let (_, right) = self.panels();
+        let (_, right_header) = self.headers();
+        let top = right_header[1] + right_header[3];
+        [RIGHT_PANEL_X + 8.0, top, RIGHT_PANEL_WIDTH - 16.0, right[1] + right[3] - 8.0 - top]
+    }
+
+    /// The thing under `at` (tiles from the copy's middle): an entity before a floor. Among those whose box holds `at`,
+    /// the one whose middle is nearest; of equal distances the later in the list.
+    pub fn thing_at(&self, at: [f64; 2]) -> Option<usize> {
+        // The best so far: (whether it is an entity, its distance from `at`, its index).
+        let mut best: Option<(bool, f64, usize)> = None;
+        for (i, thing) in self.things.iter().enumerate() {
+            let b = thing.sel;
+            if at[0] < b[0] || at[0] >= b[2] || at[1] < b[1] || at[1] >= b[3] {
+                continue;
+            }
+            let entity = thing.part != Part::Tile;
+            let distance = ((b[0] + b[2]) / 2.0 - at[0]).powi(2) + ((b[1] + b[3]) / 2.0 - at[1]).powi(2);
+            let better = match best {
+                None => true,
+                Some((best_entity, best_distance, _)) => {
+                    (entity && !best_entity) || (entity == best_entity && distance <= best_distance)
+                }
+            };
+            if better {
+                best = Some((entity, distance, i));
+            }
+        }
+        best.map(|(_, _, i)| i)
+    }
+
+    /// Whether a thing of the blueprint is taken out: its number is in the list of its kind.
+    pub fn taken(&self, part: Part, number: Option<u32>) -> bool {
+        let Some(n) = number else { return false };
+        let list = if part == Part::Tile { &self.state.removed_tiles } else { &self.state.removed };
+        list.binary_search(&n).is_ok()
+    }
+
+    /// A click on the preview's thing `i`: a right click takes it out, a left click brings it back.
+    fn preview_take(&mut self, i: usize, button: MouseButton) {
+        let Some(thing) = self.things.get(i) else { return };
+        let (part, n) = (thing.part, thing.number);
+        match (button, part) {
+            (MouseButton::Right, Part::Tile) => self.remove_tile(n),
+            (MouseButton::Left, Part::Tile) => self.restore_tile(n),
+            (MouseButton::Right, _) => self.remove_entity(n),
+            (MouseButton::Left, _) => self.restore_entity(n),
+            _ => {}
         }
     }
 
@@ -700,6 +773,12 @@ impl Open {
         if let Some((kind, _)) = self.kind_boxes().into_iter().find(|(_, r)| inside(*r, p)) {
             return Some(Hit::Kind(kind));
         }
+        let preview = self.preview_rect();
+        if inside(preview, p) {
+            let scale = preview_scale(self.clip.size, preview);
+            let (middle_x, middle_y) = (preview[0] + preview[2] / 2.0, preview[1] + preview[3] / 2.0);
+            return Some(Hit::Preview(self.thing_at([(p.0 - middle_x) / scale, (p.1 - middle_y) / scale])));
+        }
         if inside(self.confirm_button(), p) {
             return Some(Hit::Confirm);
         }
@@ -769,6 +848,10 @@ impl Open {
             }
             Some(Hit::Kind(kind)) if left => {
                 self.toggle_kind(kind);
+                Outcome::Nothing
+            }
+            Some(Hit::Preview(Some(i))) => {
+                self.preview_take(i, button);
                 Outcome::Nothing
             }
             Some(Hit::Confirm) if left => self.confirm(false),
@@ -844,6 +927,13 @@ impl Open {
             set_listed(list, n, removing);
         }
     }
+}
+
+/// The scale of the preview, in interface pixels a tile: 64 (zoom 2) at most, and at most what gives a tile of margin
+/// round the blueprint's `size` (tiles) inside `rect`. A size of 0 counts as 1.
+pub fn preview_scale(size: [u32; 2], rect: [f64; 4]) -> f64 {
+    let tiles = |v: u32| f64::from(v.max(1)) + 2.0;
+    64.0f64.min(rect[2] / tiles(size[0])).min(rect[3] / tiles(size[1]))
 }
 
 /// Adds `n` to the sorted list when `present`, takes it out when not. The list stays sorted and without doubles.
@@ -1320,11 +1410,8 @@ pub fn draw(
     }
 
     // The ground starts directly under the header, so the hint's lines wrapped below go over it.
-    let ground_top = right_header[1] + right_header[3];
-    let ground_bottom = right[1] + right[3] - 8.0;
     if let Some(white) = ui.white(renderer) {
-        let rect = [RIGHT_PANEL_X + 8.0, ground_top, RIGHT_PANEL_WIDTH - 16.0, ground_bottom - ground_top];
-        Ui::fill(out, screen(rect), white, PREVIEW_GROUND);
+        Ui::fill(out, screen(open.preview_rect()), white, PREVIEW_GROUND);
     }
     if let Some(font) = hint_font {
         for (i, line) in hint_lines.iter().enumerate() {
@@ -2230,5 +2317,123 @@ mod tests {
         open.button_w = 100.0;
         assert_eq!(open.confirm_button()[1], 785.0, "a row more is 40, and the filters 121");
         assert_eq!(open.hit(at(&open, component_slot(10)), SCREEN, 1.0), Some(Hit::Component(10)));
+    }
+
+    /// The sample with its floors and no modules, and its preview's things: the belt (number 1) and an assembler (number
+    /// 3) as entities, each one tile, and the floor (place 1) as a floor at tiles 1.5 to 2.5 across.
+    fn with_things() -> Open {
+        let (mut info, clip) = sample();
+        info.icons = vec![icon(1, "item", "iron-plate")];
+        info.modules.clear();
+        let mut open = Open::new(info, clip, &items(), &qualities());
+        open.things = vec![
+            PreviewThing { part: Part::Entity, number: 1, sel: [-0.5, -0.5, 0.5, 0.5] },
+            PreviewThing { part: Part::Entity, number: 3, sel: [0.5, -0.5, 1.5, 0.5] },
+            PreviewThing { part: Part::Tile, number: 1, sel: [1.5, -0.5, 2.5, 0.5] },
+        ];
+        open
+    }
+
+    /// The index of the component of `item` and `quality`.
+    fn component_of(open: &Open, item: &str, quality: &str) -> usize {
+        open.components.iter().position(|c| c.item == item && c.quality == quality).expect("the component")
+    }
+
+    /// The screen point `tiles` from the middle of the preview, for a window open as `open` is.
+    fn on_preview(open: &Open, tiles: [f64; 2]) -> (f64, f64) {
+        let rect = open.preview_rect();
+        let scale = preview_scale(open.clip.size, rect);
+        let x = rect[0] + rect[2] / 2.0 + tiles[0] * scale;
+        let y = rect[1] + rect[3] / 2.0 + tiles[1] * scale;
+        let shown = to_screen(open.window(SCREEN, 1.0), [x, y, 0.0, 0.0]);
+        (shown[0], shown[1])
+    }
+
+    #[test]
+    fn the_preview_scale_is_zoom_two_at_most_and_leaves_a_tile_of_margin_for_a_big_one() {
+        let rect = [464.0, 75.0, 322.0, 529.0];
+        assert_eq!(preview_scale([3, 3], rect), 64.0);
+        assert!((preview_scale([30, 30], rect) - 322.0 / 32.0).abs() < 1e-9);
+        assert_eq!(preview_scale([0, 0], rect), 64.0, "a size of 0 counts as 1");
+    }
+
+    #[test]
+    fn the_preview_ground_is_the_right_panel_under_its_header() {
+        assert_eq!(plain().preview_rect(), [464.0, 75.0, 322.0, 529.0]);
+    }
+
+    #[test]
+    fn a_thing_at_a_place_is_an_entity_before_a_floor_and_the_nearer_of_two_entities() {
+        let mut open = plain();
+        open.things = vec![
+            PreviewThing { part: Part::Tile, number: 1, sel: [-1.0, -1.0, 1.0, 1.0] },
+            PreviewThing { part: Part::Entity, number: 1, sel: [-0.5, -0.5, 0.5, 0.5] },
+            PreviewThing { part: Part::Entity, number: 2, sel: [0.0, -0.5, 1.0, 0.5] },
+        ];
+        assert_eq!(open.thing_at([0.1, 0.0]), Some(1), "only the first entity's middle is near");
+        assert_eq!(open.thing_at([0.4, 0.0]), Some(2), "the second entity's middle is nearer");
+        assert_eq!(open.thing_at([0.9, 0.9]), Some(0), "the floor, where no entity is");
+        assert_eq!(open.thing_at([5.0, 5.0]), None);
+    }
+
+    #[test]
+    fn of_equal_entities_under_a_place_the_later_one_is_under_it() {
+        let mut open = plain();
+        let sel = [-0.5, -0.5, 0.5, 0.5];
+        open.things = vec![
+            PreviewThing { part: Part::Entity, number: 1, sel },
+            PreviewThing { part: Part::Entity, number: 2, sel },
+        ];
+        assert_eq!(open.thing_at([0.0, 0.0]), Some(1));
+    }
+
+    #[test]
+    fn a_things_script_place_is_its_box_at_the_preview_scale() {
+        let open = with_things();
+        let rect = open.preview_rect();
+        let r = open.part(BlueprintSpot::Thing(0)).expect("the belt's place");
+        assert_eq!(
+            [r[0] + r[2] / 2.0, r[1] + r[3] / 2.0],
+            [rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0],
+            "the middle of the preview"
+        );
+        assert_eq!(r[2], 64.0, "one tile at zoom two");
+        assert!(open.part(BlueprintSpot::Thing(3)).is_none(), "no fourth thing");
+    }
+
+    #[test]
+    fn a_right_click_takes_an_entity_out_of_the_preview_and_a_left_click_brings_it_back() {
+        let mut open = with_things();
+        let belt = component_of(&open, "belt", "normal");
+        let before = open.count(belt);
+        let at = on_preview(&open, [0.0, 0.0]);
+        assert_eq!(open.hit(at, SCREEN, 1.0), Some(Hit::Preview(Some(0))));
+        assert_eq!(tap(&mut open, at, MouseButton::Right), Outcome::Nothing);
+        assert_eq!(open.state.removed, vec![1]);
+        assert_eq!(open.count(belt), before - 1, "the component's count drops by one");
+        tap(&mut open, at, MouseButton::Left);
+        assert!(open.state.removed.is_empty());
+        assert_eq!(open.count(belt), before);
+    }
+
+    #[test]
+    fn a_right_click_takes_a_floor_out_of_the_preview() {
+        let mut open = with_things();
+        let floor = component_of(&open, "floor-tile", "normal");
+        let before = open.count(floor);
+        let at = on_preview(&open, [2.0, 0.0]);
+        assert_eq!(open.hit(at, SCREEN, 1.0), Some(Hit::Preview(Some(2))));
+        tap(&mut open, at, MouseButton::Right);
+        assert_eq!(open.state.removed_tiles, vec![1]);
+        assert_eq!(open.count(floor), before - 1);
+    }
+
+    #[test]
+    fn while_a_save_is_on_its_way_the_preview_takes_nothing() {
+        let mut open = with_things();
+        open.waiting = true;
+        let at = on_preview(&open, [0.0, 0.0]);
+        tap(&mut open, at, MouseButton::Right);
+        assert!(open.state.removed.is_empty());
     }
 }
