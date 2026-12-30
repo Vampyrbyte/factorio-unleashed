@@ -518,13 +518,11 @@ enum DialogRoute {
     Drop,
 }
 
-/// The last blueprint window request sent: its number, the slot asked for, and whether the blueprint is kept (the hand's
-/// `keep` when it was asked).
+/// The last blueprint window request sent: its number and the slot asked for.
 #[derive(Debug, Clone, Copy)]
 struct BlueprintAsk {
     q: u32,
     slot: i32,
-    keep: bool,
 }
 
 /// The release of a mouse button that a dialog took the press of: it ends the dialog's record of the press, and the
@@ -1631,8 +1629,6 @@ impl App {
         true
     }
 
-    /// The info box of the item picker under the mouse: a cell's name (an item's, an entity's or a fluid's) or a group's
-    /// tab, placed as the chooser's are. Nothing else has one while the picker is open.
     /// The tooltip of the blueprint window's part under the mouse: the signal picker's, while it is open, else the
     /// window's own (a header button's text or a component's item).
     fn blueprint_target(&self, mouse: (f64, f64)) -> Option<tooltip::Target> {
@@ -1655,6 +1651,8 @@ impl App {
         })
     }
 
+    /// The info box of the item picker under the mouse: a cell's name (an item's, an entity's or a fluid's) or a group's
+    /// tab, placed as the chooser's are. Nothing else has one while the picker is open.
     fn picker_target(&self, mouse: (f64, f64)) -> Option<tooltip::Target> {
         let open = self.picker.as_ref()?;
         let (_, scale, grid) = self.picker_grid()?;
@@ -4145,10 +4143,10 @@ impl App {
     }
 
     /// Asks for the blueprint in `slot` and its window's contents (`bp_open`). The answers come in `blueprint_frame`.
-    fn blueprint_request(&mut self, slot: i32, keep: bool) {
+    fn blueprint_request(&mut self, slot: i32) {
         let q = self.blueprint_next;
         self.blueprint_next += 1;
-        self.blueprint_ask = Some(BlueprintAsk { q, slot, keep });
+        self.blueprint_ask = Some(BlueprintAsk { q, slot });
         if let Some(game) = self.game.as_ref() {
             game.send(Command::BlueprintOpen { q, slot });
         }
@@ -4157,6 +4155,10 @@ impl App {
     /// Sends a command to the bridge, when there is a game.
     fn blueprint_send(&self, command: Command) {
         if let Some(game) = self.game.as_ref() {
+            // Logged once here, as the area's commands are in `send_area`; a command goes through this only.
+            if let Some(line) = command_line(&command) {
+                log::info!("{line}");
+            }
             game.send(command);
         }
     }
@@ -4195,12 +4197,9 @@ impl App {
             self.end_blueprint();
             return;
         }
-        let asked = self.game.as_mut().and_then(|g| {
-            let slot = g.area.ask.take()?;
-            Some((slot, g.area.keep))
-        });
-        if let Some((slot, keep)) = asked {
-            self.blueprint_request(slot, keep);
+        let asked = self.game.as_mut().and_then(|g| g.area.ask.take());
+        if let Some(slot) = asked {
+            self.blueprint_request(slot);
         }
         let oks = self.game.as_mut().map(|g| std::mem::take(&mut g.blueprint_oks)).unwrap_or_default();
         for ok in oks {
@@ -4227,7 +4226,7 @@ impl App {
             {
                 game.send(command);
             }
-            self.blueprint_request(ok.slot, false);
+            self.blueprint_request(ok.slot);
             return;
         }
         if let Some(mut open) = self.blueprint.take() {
@@ -4287,7 +4286,7 @@ impl App {
                     return;
                 };
                 let items = self.picker_items[picker::Source::Items.index()].list();
-                let open = blueprint_window::Open::new(ask.keep, *info, clip, items, &game.world.qualities);
+                let open = blueprint_window::Open::new(*info, clip, items, &game.world.qualities);
                 self.blueprint_ask = None;
                 self.blueprint_show(open);
             }
@@ -4481,7 +4480,7 @@ impl App {
             return false;
         }
         let Ok(slot) = i32::try_from(slot) else { return false };
-        self.blueprint_request(slot, false);
+        self.blueprint_request(slot);
         true
     }
 
