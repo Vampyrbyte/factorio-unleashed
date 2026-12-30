@@ -2152,7 +2152,7 @@ impl App {
                 game.cancel_hand_wait();
             }
         }
-        if kb.pressed(Control::Paste, input, mods) && game.area.take_clip() {
+        if kb.pressed(Control::Paste, input, mods) && game.area.take_clip().0 {
             game.hand.clear();
             game.cancel_hand_wait();
         }
@@ -2831,7 +2831,7 @@ impl App {
                     let [x1, y1, x2, y2] = view.rect;
                     let a = self.camera.world_to_screen(DVec2::new(x1, y1), viewport);
                     let b = self.camera.world_to_screen(DVec2::new(x2, y2), viewport);
-                    Some(([a.x, a.y, b.x, b.y], area::border_colour(&borders, view.tool, view.cancel)))
+                    Some(([a.x, a.y, b.x, b.y], area::border_colour(&borders, view.tool, view.kind)))
                 }
                 _ => None,
             };

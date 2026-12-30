@@ -17,6 +17,10 @@ pub enum Tool {
     Cut,
     /// Marks an area for deconstruction (Shift with it unmarks).
     Deconstruct,
+    /// Copies an area into a new blueprint (Shift: one that isn't kept).
+    Blueprint,
+    /// Marks an area for upgrade (Shift takes the marks off, the right button downgrades).
+    Upgrade,
 }
 
 /// What the hand holds for the area tools.
@@ -26,13 +30,25 @@ pub enum Held {
     Tool(Tool),
     /// The copy, to paste.
     Clip,
+    /// A blueprint with contents, to place: its copy is `AreaHand::print`.
+    Blueprint,
 }
 
-/// A drag in progress: where it began, and whether it unmarks (Shift with the deconstruction tool).
+/// Which drag a button began, which the tool and the modifiers say: a plain one, one with Shift (the deconstruction,
+/// upgrade and blueprint tools' second drag), or the right button's downgrade with the upgrade planner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DragKind {
+    #[default]
+    Plain,
+    Shift,
+    Reverse,
+}
+
+/// A drag in progress: where it began, and which kind it is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AreaDrag {
     pub from: [f64; 2],
-    pub cancel: bool,
+    pub kind: DragKind,
 }
 
 /// A paste held down: its build mode, and the spot it last pasted at.
@@ -49,6 +65,12 @@ pub struct AreaHand {
     pub drag: Option<AreaDrag>,
     /// The last copy the bridge answered with. It stays when the hand lets go of it.
     pub clip: Option<Clip>,
+    /// The copy of the blueprint in the hand, when it is one (`Held::Blueprint`).
+    pub print: Option<Clip>,
+    /// Where the hand's item is: 0 for a new planner or tool, -1 for the library stack, above 0 the main slot.
+    pub slot: i32,
+    /// Whether the blueprint in the library stack is kept (set up in its window, to go to the inventory).
+    pub keep: bool,
     /// The copy's quarter turns in 16-way steps (0 to 15), and whether it is flipped.
     pub dir: u8,
     pub mirror: bool,
@@ -60,12 +82,12 @@ pub struct AreaHand {
     gathering: Option<Gather>,
 }
 
-/// A drag in progress as the frame draws it: its rectangle (`[x1, y1, x2, y2]` tiles), its tool and whether it unmarks.
+/// A drag in progress as the frame draws it: its rectangle (`[x1, y1, x2, y2]` tiles), its tool and its kind.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DragView {
     pub rect: [f64; 4],
     pub tool: Tool,
-    pub cancel: bool,
+    pub kind: DragKind,
 }
 
 /// A copy arriving in parts: the parts so far, the number of the next part expected and how many parts there are.
@@ -99,15 +121,22 @@ const COPY_LEAVES: [&str; 6] = ["car", "spider-vehicle", "locomotive", "cargo-wa
 /// Prototype types the deconstruction tool leaves alone: cars, the character, resources and items on the ground.
 const DECON_LEAVES: [&str; 5] = ["car", "spider-vehicle", "character", "resource", "item-entity"];
 
-/// Whether `tool` takes a thing of prototype type `kind` in its area. Ghosts always. The copy and cut tools take
-/// what the player made, the deconstruction tool what can be mined, each but the types they leave alone.
+/// Whether `tool` takes a thing of prototype type `kind` in its area. Ghosts always, but never for the upgrade tool,
+/// whose boxes need the names (see the game's upgrade shapes). The copy and cut tools take what the player made, the
+/// deconstruction tool what can be mined, each but the types they leave alone. A blueprint takes what the player made,
+/// cars and rolling stock too.
 pub fn takes(tool: Tool, kind: &str, player_made: bool, ghost: bool, minable: bool) -> bool {
+    if tool == Tool::Upgrade {
+        return false;
+    }
     if ghost {
         return true;
     }
     match tool {
         Tool::Copy | Tool::Cut => player_made && !COPY_LEAVES.contains(&kind),
+        Tool::Blueprint => player_made,
         Tool::Deconstruct => minable && !DECON_LEAVES.contains(&kind),
+        Tool::Upgrade => false,
     }
 }
 
@@ -149,15 +178,16 @@ pub struct Floor {
     pub in_blueprint: bool,
 }
 
-/// The boxes of the floor tiles `tool` takes in `area`, one tile large each. The copy and cut tools take the floors
-/// that can be copied, and none at all when an entity is taken. The deconstruction tool takes the ghosts always, and
-/// the floors that can be mined only when no entity is taken.
+/// The boxes of the floor tiles `tool` takes in `area`, one tile large each. The copy, cut and blueprint tools take the
+/// floors that can be copied, and none at all when an entity is taken. The deconstruction tool takes the ghosts always,
+/// and the floors that can be mined only when no entity is taken. The upgrade tool takes no floor.
 pub fn floor_boxes(tool: Tool, area: [f64; 4], floors: &[Floor], entity_taken: bool) -> Vec<[f64; 4]> {
     floors
         .iter()
         .filter(|f| match tool {
-            Tool::Copy | Tool::Cut => f.in_blueprint && f.minable && !entity_taken,
+            Tool::Copy | Tool::Cut | Tool::Blueprint => f.in_blueprint && f.minable && !entity_taken,
             Tool::Deconstruct => f.ghost || (f.minable && !entity_taken),
+            Tool::Upgrade => false,
         })
         .map(|f| {
             let [x, y] = f.tile.map(|v| v as f64);
@@ -176,13 +206,19 @@ pub fn border(rect: [f64; 4], width: f64) -> [[f64; 4]; 4] {
     [[x1, y1, w, width], [x1, y2 - width, w, width], [x1, y1, width, h], [x2 - width, y1, width, h]]
 }
 
-/// The border colour of a drag: the tool's, or with Shift the deconstruction tool's unmarking one.
-pub fn border_colour(borders: &AreaBorders, tool: Tool, cancel: bool) -> [f32; 4] {
-    match tool {
-        Tool::Copy => borders.copy,
-        Tool::Cut => borders.cut,
-        Tool::Deconstruct if cancel => borders.unmark,
-        Tool::Deconstruct => borders.deconstruct,
+/// The border colour of a drag: the tool's, or with Shift the deconstruction tool's unmarking one, and the upgrade
+/// planner's Shift and downgrade ones.
+pub fn border_colour(borders: &AreaBorders, tool: Tool, kind: DragKind) -> [f32; 4] {
+    match (tool, kind) {
+        (Tool::Copy, _) => borders.copy,
+        (Tool::Cut, _) => borders.cut,
+        (Tool::Deconstruct, DragKind::Shift) => borders.unmark,
+        (Tool::Deconstruct, _) => borders.deconstruct,
+        (Tool::Blueprint, DragKind::Shift) => borders.blueprint_shift,
+        (Tool::Blueprint, _) => borders.blueprint,
+        (Tool::Upgrade, DragKind::Shift) => borders.upgrade_cancel,
+        (Tool::Upgrade, DragKind::Reverse) => borders.downgrade,
+        (Tool::Upgrade, DragKind::Plain) => borders.upgrade,
     }
 }
 
@@ -192,6 +228,8 @@ pub fn item_name(tool: Tool) -> &'static str {
         Tool::Copy => "copy-paste-tool",
         Tool::Cut => "cut-paste-tool",
         Tool::Deconstruct => "deconstruction-planner",
+        Tool::Blueprint => "blueprint",
+        Tool::Upgrade => "upgrade-planner",
     }
 }
 
@@ -282,53 +320,100 @@ fn paste_mode(mode: BuildMode) -> u8 {
 }
 
 impl AreaHand {
-    /// Whether the copy is in the hand.
+    /// Whether a copy, or a blueprint with contents, is in the hand.
     fn holds_clip(&self) -> bool {
-        self.held == Some(Held::Clip)
+        matches!(self.held, Some(Held::Clip | Held::Blueprint))
     }
 
-    /// The copy's footprint as it is turned now: swapped for a quarter turn east or west.
+    /// The copy in the hand: the clipboard's when it is held, the blueprint's copy when a blueprint is.
+    pub fn held_clip(&self) -> Option<&Clip> {
+        match self.held? {
+            Held::Clip => self.clip.as_ref(),
+            Held::Blueprint => self.print.as_ref(),
+            Held::Tool(_) => None,
+        }
+    }
+
+    /// The held copy's footprint as it is turned now: swapped for a quarter turn east or west.
     pub fn footprint(&self) -> Option<[u32; 2]> {
-        let clip = self.clip.as_ref()?;
+        let clip = self.held_clip()?;
         Some(if self.dir == 4 || self.dir == 12 { [clip.size[1], clip.size[0]] } else { clip.size })
     }
 
-    /// The paste command at `at` in build mode `mode`, with the copy's turn and flip.
-    fn paste(&self, at: [f64; 2], mode: u8) -> Command {
-        Command::Paste { at, dir: self.dir, mirror: self.mirror, mode }
-    }
-
-    /// Takes an area tool into the hand, dropping any drag or paste.
-    pub fn take(&mut self, tool: Tool) {
-        self.held = Some(Held::Tool(tool));
-        self.drag = None;
-        self.pasting = None;
-    }
-
-    /// Takes the copy into the hand, when there is one. Its turn and flip stay as they were. Returns whether it did.
-    pub fn take_clip(&mut self) -> bool {
-        if self.clip.is_none() {
-            return false;
+    /// The command to place the held copy at `at` in build mode `mode`, with its turn and flip: a paste, or for a
+    /// blueprint in the hand its placing in its slot.
+    fn place(&self, at: [f64; 2], mode: u8) -> Command {
+        match self.held {
+            Some(Held::Blueprint) => {
+                Command::BlueprintPlace { slot: self.slot, at, dir: self.dir, mirror: self.mirror, mode }
+            }
+            _ => Command::Paste { at, dir: self.dir, mirror: self.mirror, mode },
         }
+    }
+
+    /// Takes an area tool into the hand, dropping any drag or paste. Returns the command the hand's item going away
+    /// gives (see `put_away`).
+    pub fn take(&mut self, tool: Tool) -> Option<Command> {
+        let command = self.put_away();
+        self.held = Some(Held::Tool(tool));
+        command
+    }
+
+    /// Takes the copy into the hand, when there is one. Its turn and flip stay as they were. Returns whether it did,
+    /// and the command the hand's item going away gives (when there was a clip to take).
+    pub fn take_clip(&mut self) -> (bool, Option<Command>) {
+        if self.clip.is_none() {
+            return (false, None);
+        }
+        let command = self.put_away();
         self.held = Some(Held::Clip);
-        self.drag = None;
-        self.pasting = None;
-        true
+        (true, command)
+    }
+
+    /// Takes the item in main slot `slot` into the hand as `tool`: the hand's item goes away first, and its command is
+    /// returned with the new one. A blueprint asks for its copy (`BlueprintLook`), and holds nothing until it comes.
+    #[allow(dead_code)] // The slot keys call it when they are wired.
+    pub fn take_slot(&mut self, tool: Tool, slot: i32) -> Vec<Command> {
+        let mut commands: Vec<Command> = self.put_away().into_iter().collect();
+        self.held = Some(Held::Tool(tool));
+        self.slot = slot;
+        if tool == Tool::Blueprint {
+            commands.push(Command::BlueprintLook { slot });
+        }
+        commands
     }
 
     /// Keeps the bridge's answer to a copy as the copy, with its turn and flip reset. A copy in parts counts only
-    /// when all its parts have come. An answer with nothing in it changes nothing. The copy is held only while a copy
-    /// or cut tool is and no drag is going on, so a drag still sends its command.
+    /// when all its parts have come. An answer for a slot other than the hand's is dropped. An empty answer changes
+    /// nothing, except that a new blueprint (slot -1) that found nothing goes back to a new one (slot 0). An answer
+    /// with a slot is a blueprint's copy, held as `print`; one without is the clipboard's, which is held only while a
+    /// copy or cut tool is and no drag is going on, so a drag still sends its command.
     pub fn answer(&mut self, part: Clip) {
         let Some(clip) = self.gather(part) else { return };
-        if clip.entities.is_empty() && clip.tiles.is_empty() {
+        if clip.slot.is_some_and(|s| s != self.slot) {
             return;
         }
-        self.clip = Some(clip);
+        if clip.entities.is_empty() && clip.tiles.is_empty() {
+            if clip.slot.is_some() && self.slot == -1 {
+                self.slot = 0;
+            }
+            return;
+        }
+        let from_slot = clip.slot.is_some();
+        if from_slot {
+            self.print = Some(clip);
+        } else {
+            self.clip = Some(clip);
+        }
         self.dir = 0;
         self.mirror = false;
-        if self.drag.is_none() && matches!(self.held, Some(Held::Tool(Tool::Copy | Tool::Cut))) {
-            self.held = Some(Held::Clip);
+        if self.drag.is_some() {
+            return;
+        }
+        match self.held {
+            Some(Held::Tool(Tool::Blueprint)) if from_slot => self.held = Some(Held::Blueprint),
+            Some(Held::Tool(Tool::Copy | Tool::Cut)) if !from_slot => self.held = Some(Held::Clip),
+            _ => {}
         }
     }
 
@@ -360,25 +445,41 @@ impl AreaHand {
     }
 
     /// A press with a build key at `at`. With a tool in the hand it begins a drag: a plain press, or Shift with the
-    /// deconstruction tool (which unmarks). With the copy it pastes there, and keeps pasting while it is held.
+    /// deconstruction, upgrade and blueprint tools (which unmark, take the marks off, or make a blueprint that isn't
+    /// kept). With the copy, or a blueprint with contents, it places there, and keeps placing while it is held. A
+    /// blueprint from a slot that holds nothing (or whose copy hasn't come) begins no drag.
     pub fn press(&mut self, at: [f64; 2], mode: BuildMode) -> Option<Command> {
         match self.held? {
             Held::Tool(tool) => {
-                let cancel = match (mode, tool) {
-                    (BuildMode::Normal, _) => false,
-                    (BuildMode::Ghost, Tool::Deconstruct) => true,
+                let kind = match (mode, tool) {
+                    (BuildMode::Normal, _) => DragKind::Plain,
+                    (BuildMode::Ghost, Tool::Deconstruct | Tool::Upgrade | Tool::Blueprint) => DragKind::Shift,
                     _ => return None,
                 };
-                self.drag = Some(AreaDrag { from: at, cancel });
+                if tool == Tool::Blueprint && self.slot > 0 {
+                    return None;
+                }
+                self.drag = Some(AreaDrag { from: at, kind });
                 None
             }
-            Held::Clip => {
+            Held::Clip | Held::Blueprint => {
                 let spot = snap(at, self.footprint()?);
                 let mode = paste_mode(mode);
                 self.pasting = Some(Pasting { mode, last: spot });
-                Some(self.paste(spot, mode))
+                Some(self.place(spot, mode))
             }
         }
+    }
+
+    /// The right button pressed at `at`: with the upgrade planner in the hand it begins a downgrade drag, and returns
+    /// true. With anything else it does nothing and returns false.
+    #[allow(dead_code)] // The right button calls it when it is wired.
+    pub fn press_reverse(&mut self, at: [f64; 2]) -> bool {
+        if self.held != Some(Held::Tool(Tool::Upgrade)) {
+            return false;
+        }
+        self.drag = Some(AreaDrag { from: at, kind: DragKind::Reverse });
+        true
     }
 
     /// The cursor moved to `at`. While a paste is held, pastes again when the snapped spot has changed.
@@ -392,10 +493,11 @@ impl AreaHand {
             return None;
         }
         self.pasting = Some(Pasting { last: spot, ..pasting });
-        Some(self.paste(spot, pasting.mode))
+        Some(self.place(spot, pasting.mode))
     }
 
-    /// The button let go at `at`: ends a held paste, and gives the drag's command, once.
+    /// The button let go at `at`: ends a held paste, and gives the drag's command, once. A blueprint tool's drag makes
+    /// a new blueprint in the library stack, which the hand then holds (slot -1, `keep` unless Shift).
     pub fn release(&mut self, at: [f64; 2]) -> Option<Command> {
         self.pasting = None;
         let drag = self.drag.take()?;
@@ -404,7 +506,18 @@ impl AreaHand {
         Some(match tool {
             Tool::Copy => Command::Copy { area: rect, cut: false },
             Tool::Cut => Command::Copy { area: rect, cut: true },
-            Tool::Deconstruct => Command::Decon { area: rect, cancel: drag.cancel, slot: 0 },
+            Tool::Deconstruct => Command::Decon { area: rect, cancel: drag.kind == DragKind::Shift, slot: self.slot },
+            Tool::Blueprint => {
+                self.slot = -1;
+                self.keep = drag.kind == DragKind::Plain;
+                Command::BlueprintNew { area: rect, keep: self.keep }
+            }
+            Tool::Upgrade => Command::Upgrade {
+                slot: self.slot,
+                area: rect,
+                cancel: drag.kind == DragKind::Shift,
+                down: drag.kind == DragKind::Reverse,
+            },
         })
     }
 
@@ -413,7 +526,7 @@ impl AreaHand {
     pub fn drag_view(&self) -> Option<DragView> {
         let drag = self.drag?;
         let Some(Held::Tool(tool)) = self.held else { return None };
-        Some(DragView { rect: area(drag.from, self.corner), tool, cancel: drag.cancel })
+        Some(DragView { rect: area(drag.from, self.corner), tool, kind: drag.kind })
     }
 
     /// Drops the drag, without a command (Escape).
@@ -421,11 +534,18 @@ impl AreaHand {
         self.drag = None;
     }
 
-    /// Puts the hand's area item away: nothing held, no drag. The copy stays for a paste.
-    pub fn put_away(&mut self) {
+    /// Puts the hand's area item away: nothing held, no drag, and the slot, keep and copy of a blueprint forgotten. The
+    /// clipboard's copy stays for a paste. Returns `BlueprintPut` when the blueprint was in the library stack, which the
+    /// hand lets go of.
+    pub fn put_away(&mut self) -> Option<Command> {
+        let command = (self.slot == -1).then_some(Command::BlueprintPut);
         self.held = None;
         self.drag = None;
         self.pasting = None;
+        self.slot = 0;
+        self.keep = false;
+        self.print = None;
+        command
     }
 
     /// Turns the held copy a quarter (`reverse`: the other way). Returns whether there was a copy to turn.
@@ -445,7 +565,7 @@ impl AreaHand {
         if !self.holds_clip() {
             return false;
         }
-        if self.clip.as_ref().is_some_and(|c| c.entities.iter().any(|e| refused(e.proto))) {
+        if self.held_clip().is_some_and(|c| c.entities.iter().any(|e| refused(e.proto))) {
             log::info!("area: a copy with a train stop, a rail signal or rolling stock in it can't be flipped");
             return true;
         }
@@ -756,7 +876,7 @@ mod tests {
     fn a_turn_swaps_the_footprint_east_and_west() {
         let mut hand = AreaHand::default();
         hand.answer(clip(vec![ent(1, 0, 0, 0)], [2, 1]));
-        assert!(hand.take_clip());
+        assert!(hand.take_clip().0);
         assert!(hand.rotate(false));
         // Turned, the copy is 1 by 2: its middle is on a tile's middle across and a corner down.
         assert_eq!(
@@ -794,7 +914,7 @@ mod tests {
     fn a_held_paste_gives_one_command_per_spot() {
         let mut hand = AreaHand::default();
         hand.answer(clip(vec![ent(1, 0, 0, 0)], [1, 1]));
-        assert!(hand.take_clip());
+        assert!(hand.take_clip().0);
         let paste = |at| Command::Paste { at, dir: 0, mirror: false, mode: 0 };
         assert_eq!(hand.press([0.5, 0.5], BuildMode::Normal), Some(paste([0.5, 0.5])));
         assert_eq!(hand.moved([0.9, 0.1]), None, "the same spot gives nothing");
@@ -871,11 +991,11 @@ mod tests {
     fn the_copy_comes_back_with_its_turn_and_flip_as_they_were() {
         let mut hand = AreaHand::default();
         hand.answer(three());
-        assert!(hand.take_clip());
+        assert!(hand.take_clip().0);
         hand.rotate(false);
         hand.flip(false, |_| false);
         hand.put_away();
-        assert!(hand.take_clip());
+        assert!(hand.take_clip().0);
         assert_eq!((hand.dir, hand.mirror), (12, true), "Q and Ctrl + V keep the turn and flip");
     }
 
@@ -896,7 +1016,7 @@ mod tests {
     #[test]
     fn with_no_copy_nothing_is_taken_or_turned() {
         let mut hand = AreaHand::default();
-        assert!(!hand.take_clip());
+        assert!(!hand.take_clip().0);
         assert!(!hand.rotate(false));
         assert!(!hand.flip(true, |_| false));
         assert_eq!(hand.held, None);
@@ -1014,7 +1134,7 @@ mod tests {
     fn taking_the_copy_ends_a_held_paste() {
         let mut hand = pasting_hand();
         hand.put_away();
-        assert!(hand.take_clip());
+        assert!(hand.take_clip().0);
         assert_eq!(hand.pasting, None);
         assert_eq!(hand.moved([1.5, 0.5]), None);
     }
@@ -1318,10 +1438,10 @@ mod tests {
             unmark: [1.0, 0.5, 0.0, 1.0],
             ..AreaBorders::default()
         };
-        assert_eq!(border_colour(&b, Tool::Copy, false), b.copy);
-        assert_eq!(border_colour(&b, Tool::Cut, false), b.cut);
-        assert_eq!(border_colour(&b, Tool::Deconstruct, false), b.deconstruct);
-        assert_eq!(border_colour(&b, Tool::Deconstruct, true), b.unmark);
+        assert_eq!(border_colour(&b, Tool::Copy, DragKind::Plain), b.copy);
+        assert_eq!(border_colour(&b, Tool::Cut, DragKind::Plain), b.cut);
+        assert_eq!(border_colour(&b, Tool::Deconstruct, DragKind::Plain), b.deconstruct);
+        assert_eq!(border_colour(&b, Tool::Deconstruct, DragKind::Shift), b.unmark);
     }
 
     #[test]
@@ -1338,7 +1458,7 @@ mod tests {
         hand.press([1.0, 1.0], BuildMode::Ghost);
         hand.corner = [3.0, 4.0];
         let view = hand.drag_view().expect("a drag");
-        assert_eq!(view, DragView { rect: [1.0, 1.0, 3.0, 4.0], tool: Tool::Deconstruct, cancel: true });
+        assert_eq!(view, DragView { rect: [1.0, 1.0, 3.0, 4.0], tool: Tool::Deconstruct, kind: DragKind::Shift });
         hand.corner = [0.0, 0.0];
         assert_eq!(hand.drag_view().map(|v| v.rect), Some([0.0, 0.0, 1.0, 1.0]), "the corner may go past the start");
         hand.release([0.0, 0.0]);
@@ -1353,5 +1473,329 @@ mod tests {
         assert_eq!(command_line(&paste).unwrap(), "area: paste at [0.50, 0.50] dir 4 flipped 1 build mode 2");
         assert!(command_line(&Command::Decon { area: [0.0; 4], cancel: true, slot: 0 }).unwrap().contains("unmark"));
         assert_eq!(command_line(&Command::Undo { id: 1 }), None);
+    }
+
+    /// A copy of one entity from a blueprint in `slot` (`clip` with the slot the bridge sends).
+    fn slotted(slot: i32, entities: Vec<ClipEntity>) -> Clip {
+        Clip { slot: Some(slot), ..clip(entities, [1, 1]) }
+    }
+
+    /// An empty answer about a blueprint in `slot`.
+    fn empty_slotted(slot: i32) -> Clip {
+        Clip { slot: Some(slot), ..Clip::default() }
+    }
+
+    #[test]
+    fn a_blueprint_takes_what_the_player_made_cars_included_and_the_upgrade_tool_nothing() {
+        assert!(takes(Tool::Blueprint, "car", true, false, true), "cars too, unlike the copy");
+        assert!(takes(Tool::Blueprint, "cargo-wagon", true, false, true));
+        assert!(!takes(Tool::Blueprint, "tree", false, false, true), "a tree isn't the player's");
+        assert!(takes(Tool::Blueprint, "tree", false, true, false), "a ghost is always taken");
+        assert!(!takes(Tool::Upgrade, "transport-belt", true, false, true), "the upgrade tool takes nothing");
+        assert!(!takes(Tool::Upgrade, "entity-ghost", false, true, false), "not even a ghost");
+    }
+
+    #[test]
+    fn a_blueprint_takes_floors_as_the_copy_does_and_the_upgrade_tool_none() {
+        let area = [0.0, 0.0, 4.0, 4.0];
+        let floors = [laid(1, 1), ghost(2, 2)];
+        assert_eq!(floor_boxes(Tool::Blueprint, area, &floors, false), floor_boxes(Tool::Copy, area, &floors, false));
+        assert!(floor_boxes(Tool::Blueprint, area, &floors, true).is_empty(), "an entity taken: no floor");
+        assert!(floor_boxes(Tool::Upgrade, area, &floors, false).is_empty(), "the upgrade tool: no floor");
+    }
+
+    #[test]
+    fn each_drag_kind_has_its_own_border() {
+        let b = AreaBorders {
+            upgrade: [0.0, 1.0, 0.0, 1.0],
+            upgrade_cancel: [1.0, 0.0, 0.0, 1.0],
+            downgrade: [1.0, 0.5, 0.0, 1.0],
+            blueprint: [0.0, 0.0, 1.0, 1.0],
+            blueprint_shift: [0.5, 0.5, 1.0, 1.0],
+            ..AreaBorders::default()
+        };
+        assert_eq!(border_colour(&b, Tool::Upgrade, DragKind::Plain), b.upgrade);
+        assert_eq!(border_colour(&b, Tool::Upgrade, DragKind::Shift), b.upgrade_cancel);
+        assert_eq!(border_colour(&b, Tool::Upgrade, DragKind::Reverse), b.downgrade);
+        assert_eq!(border_colour(&b, Tool::Blueprint, DragKind::Plain), b.blueprint);
+        assert_eq!(border_colour(&b, Tool::Blueprint, DragKind::Shift), b.blueprint_shift);
+    }
+
+    #[test]
+    fn the_new_tools_have_their_items() {
+        assert_eq!(item_name(Tool::Blueprint), "blueprint");
+        assert_eq!(item_name(Tool::Upgrade), "upgrade-planner");
+    }
+
+    #[test]
+    fn the_upgrade_tool_drags_plain_with_shift_and_with_the_right_button_only() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Upgrade);
+        assert_eq!(hand.press([0.0, 0.0], BuildMode::SuperForced), None);
+        assert_eq!(hand.drag, None, "Ctrl + Shift begins nothing");
+        hand.press([0.0, 0.0], BuildMode::Ghost);
+        assert_eq!(hand.drag.map(|d| d.kind), Some(DragKind::Shift));
+        hand.release([1.0, 1.0]);
+        assert!(hand.press_reverse([0.0, 0.0]));
+        assert_eq!(hand.drag.map(|d| d.kind), Some(DragKind::Reverse));
+        assert_eq!(
+            hand.release([1.0, 1.0]),
+            Some(Command::Upgrade { slot: 0, area: [0.0, 0.0, 1.0, 1.0], cancel: false, down: true })
+        );
+    }
+
+    #[test]
+    fn the_upgrade_drags_say_their_cancel_and_downgrade_and_the_planners_slot() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Upgrade);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        assert_eq!(
+            hand.release([2.0, 1.0]),
+            Some(Command::Upgrade { slot: 0, area: [0.0, 0.0, 2.0, 1.0], cancel: false, down: false })
+        );
+        hand.press([0.0, 0.0], BuildMode::Ghost);
+        assert_eq!(
+            hand.release([2.0, 1.0]),
+            Some(Command::Upgrade { slot: 0, area: [0.0, 0.0, 2.0, 1.0], cancel: true, down: false })
+        );
+        hand.take_slot(Tool::Upgrade, 4);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        assert_eq!(
+            hand.release([1.0, 1.0]),
+            Some(Command::Upgrade { slot: 4, area: [0.0, 0.0, 1.0, 1.0], cancel: false, down: false }),
+            "a planner from a slot says its slot"
+        );
+    }
+
+    #[test]
+    fn the_right_button_is_the_upgrade_tools_only() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Deconstruct);
+        assert!(!hand.press_reverse([0.0, 0.0]), "the deconstruction planner doesn't downgrade");
+        assert_eq!(hand.drag, None);
+        let mut none = AreaHand::default();
+        assert!(!none.press_reverse([0.0, 0.0]), "nothing held");
+    }
+
+    #[test]
+    fn the_deconstruction_drag_says_its_planners_slot() {
+        let mut hand = AreaHand::default();
+        hand.take_slot(Tool::Deconstruct, 6);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        assert_eq!(
+            hand.release([1.0, 1.0]),
+            Some(Command::Decon { area: [0.0, 0.0, 1.0, 1.0], cancel: false, slot: 6 })
+        );
+    }
+
+    #[test]
+    fn a_blueprint_drag_makes_a_kept_or_a_temporary_new_one_in_the_library_stack() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Blueprint);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        assert_eq!(hand.release([2.0, 2.0]), Some(Command::BlueprintNew { area: [0.0, 0.0, 2.0, 2.0], keep: true }));
+        assert_eq!((hand.slot, hand.keep), (-1, true));
+        hand.press([0.0, 0.0], BuildMode::Ghost);
+        assert_eq!(
+            hand.release([2.0, 2.0]),
+            Some(Command::BlueprintNew { area: [0.0, 0.0, 2.0, 2.0], keep: false }),
+            "Shift: not kept"
+        );
+        assert_eq!((hand.slot, hand.keep), (-1, false));
+    }
+
+    #[test]
+    fn a_blueprint_from_a_slot_that_holds_nothing_begins_no_drag() {
+        let mut hand = AreaHand::default();
+        hand.take_slot(Tool::Blueprint, 3);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        assert_eq!(hand.drag, None, "the empty blueprint from a slot: no drag");
+        hand.press([0.0, 0.0], BuildMode::Ghost);
+        assert_eq!(hand.drag, None, "nor with Shift");
+        assert_eq!(hand.release([1.0, 1.0]), None);
+        assert_eq!(hand.held, Some(Held::Tool(Tool::Blueprint)), "it stays in the hand");
+    }
+
+    #[test]
+    fn a_new_blueprint_answered_with_a_copy_is_held_as_a_blueprint_and_placed_in_the_library() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Blueprint);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        hand.release([1.0, 1.0]);
+        hand.answer(slotted(-1, vec![ent(1, 0, 0, 0)]));
+        assert_eq!(hand.held, Some(Held::Blueprint));
+        assert!(hand.held_clip().is_some(), "its copy is held");
+        assert_eq!(hand.clip, None, "the clipboard is not changed");
+        assert_eq!(
+            hand.press([0.5, 0.5], BuildMode::Normal),
+            Some(Command::BlueprintPlace { slot: -1, at: [0.5, 0.5], dir: 0, mirror: false, mode: 0 })
+        );
+    }
+
+    #[test]
+    fn an_empty_answer_to_a_new_blueprint_puts_the_new_tool_back_in_the_hand() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Blueprint);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        hand.release([1.0, 1.0]);
+        hand.answer(empty_slotted(-1));
+        assert_eq!(hand.slot, 0, "back to a new one");
+        assert_eq!(hand.held, Some(Held::Tool(Tool::Blueprint)), "the tool stays in the hand");
+        assert_eq!(hand.print, None);
+    }
+
+    #[test]
+    fn a_blueprint_from_a_slot_is_looked_at_and_then_held_and_placed_in_its_slot() {
+        let mut hand = AreaHand::default();
+        let commands = hand.take_slot(Tool::Blueprint, 3);
+        assert_eq!(commands, vec![Command::BlueprintLook { slot: 3 }]);
+        assert_eq!((hand.held, hand.slot), (Some(Held::Tool(Tool::Blueprint)), 3));
+        hand.answer(slotted(3, vec![ent(1, 0, 0, 0)]));
+        assert_eq!(hand.held, Some(Held::Blueprint));
+        assert_eq!(
+            hand.press([0.5, 0.5], BuildMode::Normal),
+            Some(Command::BlueprintPlace { slot: 3, at: [0.5, 0.5], dir: 0, mirror: false, mode: 0 })
+        );
+    }
+
+    #[test]
+    fn a_turned_and_flipped_blueprint_places_turned_and_flipped() {
+        let mut hand = AreaHand::default();
+        hand.take_slot(Tool::Blueprint, 2);
+        hand.answer(slotted(2, vec![ent(1, 0, 0, 0)]));
+        hand.rotate(false);
+        hand.flip(false, |_| false);
+        assert_eq!((hand.dir, hand.mirror), (12, true));
+        assert_eq!(
+            hand.press([0.5, 0.5], BuildMode::Normal),
+            Some(Command::BlueprintPlace { slot: 2, at: [0.5, 0.5], dir: 12, mirror: true, mode: 0 })
+        );
+    }
+
+    #[test]
+    fn an_empty_look_at_a_slot_changes_nothing_but_keeps_the_tool() {
+        let mut hand = AreaHand::default();
+        hand.take_slot(Tool::Blueprint, 3);
+        hand.answer(empty_slotted(3));
+        assert_eq!((hand.held, hand.slot), (Some(Held::Tool(Tool::Blueprint)), 3));
+    }
+
+    #[test]
+    fn an_answer_for_another_slot_is_dropped() {
+        let mut hand = AreaHand::default();
+        hand.take_slot(Tool::Blueprint, 3);
+        hand.answer(slotted(4, vec![ent(1, 0, 0, 0)]));
+        assert_eq!(hand.held, Some(Held::Tool(Tool::Blueprint)));
+        assert_eq!(hand.print, None);
+        hand.answer(empty_slotted(-1));
+        assert_eq!(hand.slot, 3, "an empty answer for another slot doesn't change this one");
+    }
+
+    #[test]
+    fn a_blueprint_answer_in_parts_is_held_once_all_its_parts_have_come() {
+        let mut hand = AreaHand::default();
+        hand.take_slot(Tool::Blueprint, 2);
+        let part = |part: u32, proto: u32| Clip { slot: Some(2), ..part_of(part, 2, proto) };
+        hand.answer(part(1, 1));
+        assert_eq!(hand.held, Some(Held::Tool(Tool::Blueprint)), "not complete yet");
+        hand.answer(part(2, 2));
+        assert_eq!(hand.held, Some(Held::Blueprint));
+        assert_eq!(hand.print.as_ref().map(|c| c.entities.len()), Some(2));
+    }
+
+    #[test]
+    fn a_clip_without_a_slot_leaves_the_blueprints_copy_alone() {
+        let mut hand = AreaHand::default();
+        hand.take_slot(Tool::Blueprint, 2);
+        hand.answer(slotted(2, vec![ent(1, 0, 0, 0)]));
+        let print = hand.print.clone();
+        hand.answer(clip(vec![ent(5, 0, 0, 0)], [1, 1]));
+        assert_eq!(hand.print, print, "print never changes for a clip without a slot");
+        assert!(hand.clip.is_some());
+    }
+
+    #[test]
+    fn put_away_gives_the_library_back_only_from_the_library_stack() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Blueprint);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        hand.release([1.0, 1.0]);
+        hand.answer(slotted(-1, vec![ent(1, 0, 0, 0)]));
+        assert_eq!(hand.put_away(), Some(Command::BlueprintPut));
+        assert_eq!((hand.slot, hand.keep, hand.print.clone(), hand.held), (0, false, None, None));
+
+        let mut from_slot = AreaHand::default();
+        from_slot.take_slot(Tool::Blueprint, 2);
+        assert_eq!(from_slot.put_away(), None, "a slot's blueprint is not the library's");
+        assert_eq!(from_slot.slot, 0);
+        assert_eq!(AreaHand::default().put_away(), None);
+    }
+
+    #[test]
+    fn taking_another_tool_gives_the_library_back_first() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Blueprint);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        hand.release([1.0, 1.0]);
+        assert_eq!(hand.take(Tool::Copy), Some(Command::BlueprintPut), "the library stack goes back first");
+        assert_eq!(hand.held, Some(Held::Tool(Tool::Copy)));
+        assert_eq!(hand.take(Tool::Cut), None, "nothing more to give");
+    }
+
+    #[test]
+    fn taking_the_copy_gives_the_library_back_only_when_there_is_a_copy_to_take() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Blueprint);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        hand.release([1.0, 1.0]);
+        assert_eq!(hand.take_clip(), (false, None), "no copy: nothing taken, nothing put away");
+        assert_eq!(hand.slot, -1, "the library stack stays in the hand");
+        hand.answer(clip(vec![ent(1, 0, 0, 0)], [1, 1]));
+        assert_eq!(hand.take_clip(), (true, Some(Command::BlueprintPut)));
+        assert_eq!(hand.held, Some(Held::Clip));
+    }
+
+    #[test]
+    fn taking_a_slot_gives_the_library_back_and_only_a_blueprint_asks_for_its_copy() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Blueprint);
+        hand.press([0.0, 0.0], BuildMode::Normal);
+        hand.release([1.0, 1.0]);
+        let commands = hand.take_slot(Tool::Upgrade, 4);
+        assert_eq!(commands, vec![Command::BlueprintPut], "the upgrade planner asks for nothing");
+        assert_eq!((hand.slot, hand.held), (4, Some(Held::Tool(Tool::Upgrade))));
+    }
+
+    #[test]
+    fn the_held_copy_is_the_clipboards_or_the_blueprints() {
+        let mut hand = AreaHand::default();
+        hand.answer(clip(vec![ent(1, 0, 0, 0)], [1, 1]));
+        assert_eq!(hand.held_clip(), None, "a tool's hand holds no copy");
+        hand.take_clip();
+        assert_eq!(hand.held_clip().map(|c| c.entities.len()), Some(1));
+        let mut blueprint = AreaHand::default();
+        blueprint.take_slot(Tool::Blueprint, 1);
+        blueprint.answer(slotted(1, vec![ent(1, 0, 0, 0), ent(2, 0, 0, 0)]));
+        assert_eq!(blueprint.held_clip().map(|c| c.entities.len()), Some(2), "the blueprint's copy");
+        assert!(blueprint.rotate(true), "a held blueprint turns like a copy");
+    }
+
+    #[test]
+    fn a_refused_entity_in_a_held_blueprint_keeps_it_from_flipping() {
+        let mut hand = AreaHand::default();
+        hand.take_slot(Tool::Blueprint, 1);
+        hand.answer(slotted(1, vec![ent(5, 0, 0, 0)]));
+        assert!(hand.flip(false, |proto| proto == 5), "the key counts, nothing flips");
+        assert!(!hand.mirror);
+    }
+
+    #[test]
+    fn a_blueprint_footprint_is_its_copys_as_turned() {
+        let mut hand = AreaHand::default();
+        hand.take_slot(Tool::Blueprint, 1);
+        hand.answer(Clip { slot: Some(1), ..clip(vec![ent(1, 0, 0, 0)], [2, 1]) });
+        assert_eq!(hand.footprint(), Some([2, 1]));
+        hand.rotate(false);
+        assert_eq!(hand.footprint(), Some([1, 2]));
     }
 }

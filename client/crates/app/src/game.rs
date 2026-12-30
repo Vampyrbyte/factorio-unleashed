@@ -1665,8 +1665,8 @@ impl Game {
             [centre.x - half_extent.x, centre.y - half_extent.y, centre.x + half_extent.x, centre.y + half_extent.y];
         let boxes = drag_shapes(&self.world, building, &self.drawn_cars, drag.tool, drag.rect, view);
         let picture = match drag.tool {
-            Tool::Copy | Tool::Cut => BoxKind::Copy,
-            Tool::Deconstruct => BoxKind::NotAllowed,
+            Tool::Copy | Tool::Cut | Tool::Blueprint => BoxKind::Copy,
+            Tool::Deconstruct | Tool::Upgrade => BoxKind::NotAllowed,
         };
         Some((picture, boxes))
     }
