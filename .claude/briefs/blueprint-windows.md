@@ -122,39 +122,45 @@ Interface pixels from the window's top left, measured at scale 1. The window is 
 | title | x 12, middle y 19; close button as in the other windows |
 | left panel | `[12, 39, 432, 573]`, right panel `[456, 39, 338, 573]` |
 | panel headers | 36 high, at the panels' tops |
-| name | x 24, middle y 57; the pencil 16 by 16, 4 after the name |
-| name field (editing) | `[16, 44, 200, 27]`, the pencil 4 after it |
-| header buttons | 28 by 28, tops at y 43, the last one's left at x 412, each 32 further left |
+| name | x 24, middle y 57, as wide as its text (`name_w`, at most so that the pencil ends 4 before the first header button); the pencil `[24 + name_w + 4, 49, 16, 16]` |
+| name field (editing) | `[16, 44, 200, 27]`, the pencil `[220, 49, 16, 16]` |
+| header buttons | 28 by 28, tops at y 43, the last one's left at x 412, each 32 further left: for one in a slot new contents, copy, upgrade, parametrise, export, delete (from x 252); for a new one upgrade, parametrise, export (from x 348) |
 | sections | x 16, 424 wide: Icon y 81 to 185, Description 193 to 353, Snap to grid 361 to 517, Components from 525, 83 high with one row |
 | Icon | label x 28, middle y 98; the big picture `[28, 112, 64, 64]`; four slots of 40 from `[100, 123]` |
 | Description | label middle y 210; the field `[28, 224, 400, 120]` |
 | Components | label middle y 542; slots of 40, ten in a row, from `[28, 555]` |
-| Filters | a section 8 under the components, 113 high with three kinds: label 17 under its top, tick boxes 24 apart from 41 under its top, x 28 |
-| green button | right edge x 793, `[.., 624, .., 32]`, its width by its word |
+| Filters | a section 8 under the components, `41 + 24 * kinds` high: label middle 17 under its top; a tick box 14 by 14 for each kind it has, in the order modules, entities, floors, at x 28, the k-th's (from 0) middle `41 + 24 * k` under its top |
+| green button | `[793 - button_w, 624, button_w, 32]`, `button_w` measured from its word by the drawing |
+| big picture's icons | one: `[44, 128, 32, 32]`; two to four: 32 by 32 at `[28, 112]`, `[60, 112]`, `[28, 144]`, `[60, 144]`, in the order of their index |
+| confirmation | a window of 310 by 132 in the middle of the screen; panel `[12, 39, 286, 37]`, "Back" `[12, 88, 112, 32]`, "Discard changes" `[140, 88, 158, 32]` |
 
-Each further row of components makes the components' section, both panels and the window 40 higher, and moves the green button down; the filters' section adds its height and 8. When the window would be higher than the screen it is drawn at a smaller scale, as the chooser does.
+Each further row of components makes the components' section, both panels and the window 40 higher, and moves the green button down; the filters' section adds its height and 8. `place(screen: (u32, u32), ui_scale: f64) -> ([f64; 4], f64)` gives the rectangle and the scale `min(ui_scale, screen_w / 805, screen_h / h)`, in the middle of the whole screen, x and y rounded down: at 1856 by 1016 and scale 1, 525, 174 with one row. All other places take what `place` gives. (The game's was at y 126, a little higher; it isn't worth a rule.)
 
 ### BW2a: state and rules
 
-`pub struct Open` holds: `slot: i32` (-1 a new one, else the main slot), `keep: bool` (a new one that is kept), `q: u32`, `info: BlueprintInfo`, `clip: Clip` (with its numbers), `start: BlueprintState` (as it was read) and `state: BlueprintState`; `name: TextField`, `text: TextField`; `focus: Option<Field>` (`Name`, `Text`); `renaming: bool`; `asking: bool` (the confirmation is up); `waiting: Option<u32>` (the `q` of a save sent).
+`pub struct Open` holds: `slot: i32` (-1 a new one, else the main slot), `keep: bool` (a new one that is kept), `info: BlueprintInfo` (its `q` is also the save's), `clip: Clip` (with its numbers), `start: BlueprintState` (as it was read) and `state: BlueprintState`; `name: TextField`, `text: TextField`; `focus: Option<Field>` (`Name`, `Text`; renaming is `focus == Some(Name)`); `asking: bool` (the confirmation is up); `waiting: bool` (a save is sent); `components: Vec<Component>` (made once by `new`, counts worked out when asked); `name_w`, `button_w` (interface pixels, set by the drawing).
 
-- `Open::new(slot, keep, info, clip)`: `state` from `info`, nothing removed. `is_new()` is `slot == -1`.
-- **Components:** `components(&self) -> Vec<Component { item, quality, count, total }>`: every row of `clip` gives its prototype's item and count from `entity_items` with the row's quality, every floor its `tile_items`, every row of `modules` its own; the same item and quality added up. `count` leaves out what is removed, `total` doesn't. Sorted by `total`, the highest first, then as the inventory sorts items (the sort `crafting`/`picker::Items` use, by the item's place; the bridge's own order is not the window's). The list and its order never change while the window is open.
-- `remove(&mut self, component)`: every entity whose prototype's item and quality it is goes into `state.removed`, every floor of it into `removed_tiles`. `restore` takes them out again. A component that is only modules does nothing yet (the game takes the modules out; not measured, so a log line).
-- `remove_entity(number)`, `restore_entity(number)`, and the same for floors, for BW3.
-- **Filters:** `kinds(&self)`: which of modules, entities and floors it has; the section is there when there are modules or floors. `entities_on`, `tiles_on` tick boxes: off removes all of the kind, on restores all. Modules: the box is drawn but does nothing yet.
-- **Icons:** `set_icon(index 1 to 4, Option<BlueprintIcon>)`; the big picture shows the icons in the order of their index, one alone in the middle at 32 of 64 pixels' worth, two to four in quarters (as the slots' own small icons are drawn by the game; the plan for more than one: top left, top right, bottom left, bottom right).
-- `changed(&self) -> bool`: `state` differs from `start`, the fields' text included.
-- **Outcomes** (`enum Outcome { Nothing, Close, Send(Command), OpenPicker(u32) }`):
-  - confirm (the green button, or E when no field has the keyboard): with no icon it is refused with the words `blueprint-icons-empty-error` as a notice and nothing is sent; else `BlueprintSave { copy: false }` and `waiting`. While `waiting` is set every press but the close button does nothing. `BlueprintOk` with that `q`: `refused` clears `waiting`, else the window closes.
-  - close button: closes at once. A new one is thrown away (`BlueprintDelete { slot: -1 }`).
-  - Escape: ends the renaming or leaves the field first; then closes when nothing changed, else `asking`. With `asking`, "Back" and Escape go back, "Discard changes" closes as the close button does.
-  - copy: `BlueprintSave { copy: true }`, and the window closes. New contents: `BlueprintSave { copy: false }`, then the window closes and the caller takes the blueprint tool for that slot. Delete: `BlueprintDelete`, and the window closes. Export, upgrade and parametrise are drawn switched off.
-  - an icon slot: left `OpenPicker(index)`, right empties it. The pencil or a click on the name starts the renaming; Enter ends it.
-- **Text fields:** the name takes 200 bytes. The description: `Allowed::Any`, 500 bytes, one line for now (`TextField` has no line breaks); a text that has breaks already is kept as it is unless it is typed in.
-- `hit(point) -> Option<Hit>`, `press(point, button)`, `typed`, `backspace`, `key`, in the manner of `group.rs`. A press outside the window does nothing (it doesn't close it; not measured, the choice that loses nothing).
+- `Open::new(keep, info, clip, items: &[Recipe], qualities: &[QualityInfo])`: `items` is the sorted `picker::Items::list()` of `Source::Items`. `state` from `info` with its icons sorted by index, nothing removed. `is_new()` is `slot == -1`.
+- **Components:** `Component { item, quality, total }`; every row of `clip.entities` gives its prototype's item and count from `entity_items` with the row's quality (`None` is `normal`), every floor its `tile_items` as `normal`, every row of `modules` its own; the same item and quality added up. Order: `total`, the highest first; then the place in `items` (not in it: last, by name); then the quality's level. `count(&self, k) -> u32` is the same sum without what is removed; a module row counts only while its entity isn't removed.
+- `remove(&mut self, k)`: every entity whose prototype's item and own quality it is goes into `state.removed`, every floor of it into `removed_tiles`; `restore(k)` takes them out again. Both lists stay sorted and without doubles. A component that is only modules: a log line, nothing else.
+- `remove_entity(number)`, `restore_entity(number)`, `remove_tile`, `restore_tile`, for BW3.
+- **Filters:** `kinds(&self) -> Vec<Kind>` (`Modules`, `Entities`, `Tiles`), those it has; the section is there when it has modules or floors. A kind is on when nothing of it is removed (worked out, not stored); a click on one that is on removes all of the kind, on one that is off restores all. `Modules` is always on and a click does nothing yet.
+- **Icons:** `set_icon(index: u32 (1 to 4), Option<BlueprintIcon>)` keeps `state.icons` sorted by index. `big_icons(&self) -> Vec<([f64; 4], &BlueprintIcon)>` by the table.
+- `changed(&self) -> bool`: `state`, with the fields' text put in, differs from `start`.
+- **`enum Outcome { Nothing, Close(Option<Command>), Send(Command), NewContents(Command), NoIcon, OpenPicker(u32) }`.** `Close` closes the window after sending what it holds; `NewContents` too, and the caller then takes the blueprint tool for that slot; `NoIcon` shows the refusal.
+  - `confirm()` (the green button, and E): `Nothing` when a field has the keyboard and it came from E (`confirm(from_key: bool)`); `NoIcon` without an icon; else `Send(BlueprintSave { copy: false })` and `waiting`.
+  - `ok(&mut self, &BlueprintOk) -> Outcome`: for its own `q` while `waiting`: `refused` ends the waiting, else `Close(None)`.
+  - `close()` (the close button, "Discard changes"): `Close(Some(BlueprintDelete { slot: -1 }))` for a new one, else `Close(None)`. While `waiting` always `Close(None)`: the save is on its way.
+  - `escape()`: with `asking` it goes back; else with a focus it leaves the field; else as `close()` when nothing changed; else `asking`.
+  - `enter()`: ends the renaming; in the description nothing.
+  - Copy: `Close(Some(BlueprintSave { copy: true }))`. New contents: `NewContents(BlueprintSave { copy: false })`. Both `NoIcon` without an icon, and the window stays. Delete: `Close(Some(BlueprintDelete { slot }))`. Export, upgrade, parametrise: `Nothing`.
+  - An icon slot: left `OpenPicker(index)`, right empties it. The pencil or a left click on the name starts the renaming, the text selected.
+  - While `waiting`, everything but the close button is `Nothing`, keys and typing too. While `asking`, everything but its two buttons and Escape is `Nothing`.
+- A press anywhere but in the field that has the keyboard ends its focus first, then does its own work. A press outside the window does nothing else.
+- **Text fields:** the name 200 bytes, the description 500, both `Allowed::Any`. The description is one line for now (`TextField` has no line breaks); one that has breaks is kept as it is unless it is typed in.
+- `hit(point, screen, ui_scale) -> Option<Hit>`, `press(point, button, screen, ui_scale) -> Outcome`, `typed(text) -> bool`, `backspace() -> bool`.
 
-Tests: places at 1856 by 1016 with one and two rows and with filters; components with two qualities, a floor and modules; remove, restore and the counts; the commands' whole state after a rename, an icon, a removed component; no icon refused; every branch of Escape; waiting blocks and ends; a new one thrown away by the close button.
+Tests: `place` with one and two rows, with filters, and on a screen too small; the parts' places from the table; components with two qualities, a floor and modules, their order and counts; remove and restore, a removed entity's modules; an icon removed and set again leaves `changed()` false; the whole state in the save's command after a rename, an icon and a removed component; `NoIcon` for confirm, copy and new contents; every branch of `escape`; waiting and asking block the rest; closing a new one, before and during the waiting; a press elsewhere ends the renaming.
 
 ### For BW2b
 
