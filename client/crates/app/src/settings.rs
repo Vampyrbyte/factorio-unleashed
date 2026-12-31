@@ -331,8 +331,6 @@ impl Settings {
     }
 }
 
-/// An inserter's parts: its filter slots and mode (when it has a filter row), its hand size and its slider.
-/// A filter's quality and comparator borrowed as the drawing takes them.
 /// Draws a switch in `rect` (window pixels; the box is `SWITCH_W` by `SWITCH_H` at interface scale `s`): its background,
 /// and its knob at `side` (the middle when `Side::None`), hovered when `hovered`. The hovered knob's glow is kept in
 /// `glow`, to be drawn last by the caller (see `Ui::slot_look`).
@@ -386,6 +384,8 @@ pub(crate) fn switch_word(
     }
 }
 
+/// An inserter's parts: its filter slots and mode (when it has a filter row), its hand size and its slider.
+/// A filter's quality and comparator borrowed as the drawing takes them.
 fn spec_ref(spec: Option<&(String, String)>) -> Option<(&str, &str)> {
     spec.map(|(quality, comparator)| (quality.as_str(), comparator.as_str()))
 }

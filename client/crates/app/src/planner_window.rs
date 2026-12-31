@@ -900,6 +900,15 @@ impl Open {
     }
 }
 
+/// Whether the character's main slot `slot` (the planner's, 1 and up) still holds an item named `item`. The window
+/// closes when it doesn't: its planner has gone from the slot.
+pub fn slot_holds(main: &[Slot], slot: i32, item: &str) -> bool {
+    slot.checked_sub(1)
+        .and_then(|i| main.get(i as usize))
+        .and_then(Option::as_ref)
+        .is_some_and(|(held, _)| held.name() == item)
+}
+
 /// The window's height for the character's `slots` main slots: 459 with nine rows, 40 more for each further row.
 pub fn frame_height(slots: u32) -> f64 {
     let rows = (slots as usize).div_ceil(SLOTS_PER_ROW).max(CHARACTER_ROWS);
@@ -1568,7 +1577,7 @@ impl<'a> Paint<'a, '_> {
 
 #[cfg(test)]
 mod tests {
-    use unleashed_protocol::{BlueprintIcon, DeconstructionPlan, MapThing, Mapping, PlannerBody, PlannerInfo};
+    use unleashed_protocol::{BlueprintIcon, DeconstructionPlan, ItemId, MapThing, Mapping, PlannerBody, PlannerInfo};
 
     use super::*;
 
@@ -2087,6 +2096,17 @@ mod tests {
         let mut gone = info(PlannerBody::Upgrade(Vec::new()));
         gone.missing = true;
         assert!(!open.answer(gone));
+    }
+
+    #[test]
+    fn the_window_stays_while_its_slot_holds_its_item() {
+        let planner = Some((ItemId::new("deconstruction-planner", "normal"), 1));
+        let main: Vec<Slot> = vec![None, planner.clone(), None];
+        assert!(slot_holds(&main, 2, "deconstruction-planner"));
+        assert!(!slot_holds(&main, 1, "deconstruction-planner"), "an empty slot");
+        assert!(!slot_holds(&main, 2, "upgrade-planner"), "another item");
+        assert!(!slot_holds(&main, 4, "deconstruction-planner"), "past the stacks");
+        assert!(!slot_holds(&main, 0, "deconstruction-planner"), "no slot");
     }
 
     #[test]

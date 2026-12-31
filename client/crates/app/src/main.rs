@@ -4656,6 +4656,13 @@ impl App {
     /// The planner window's share of a frame: an answer (`plw`) for the request opens the window (a missing planner opens
     /// nothing); one for the open window answers it, and a missing planner closes it.
     fn planner_frame(&mut self) {
+        // The window closes by itself when its slot no longer holds its planner (the character's window comes back).
+        if let (Some(open), Some(game)) = (self.planner.as_ref(), self.game.as_ref())
+            && !planner_window::slot_holds(&game.world.main_slots, open.slot, &open.item)
+        {
+            self.planner = None;
+            self.planner_back();
+        }
         let Some(info) = self.game.as_mut().and_then(|g| g.planner_info.take()) else { return };
         if self.planner_ask.as_ref().is_some_and(|ask| ask.q == info.q) {
             let Some(ask) = self.planner_ask.take() else { return };
