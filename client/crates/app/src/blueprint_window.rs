@@ -2998,6 +2998,9 @@ mod tests {
         tap(&mut open, at, MouseButton::Left);
         assert!(open.state.removed.is_empty());
         assert_eq!(open.count(belt), before);
+        tap(&mut open, at, MouseButton::Right);
+        open.press(at, MouseButton::Left, SCREEN, 1.0, true);
+        assert!(open.state.removed.is_empty(), "with the grid off, Shift brings it back too");
     }
 
     #[test]

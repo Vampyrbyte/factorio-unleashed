@@ -305,7 +305,8 @@ fn spot_for(clip: &Clip, turn: Turn, at: [f64; 2], first: Option<[f64; 2]>) -> [
         let cell = |v: f64, axis: usize| ((v - pos[axis]) / size[axis]).floor() * size[axis] + pos[axis];
         return [cell(at[0], 0) - frame[0], cell(at[1], 1) - frame[1]];
     }
-    let Some(first) = first else {
+    // The first spot is the one of the press; a copy turned since then may need another half tile there.
+    let Some(first) = first.map(|first| snap(first, footprint)) else {
         return snap(at, footprint);
     };
     // The cell of the first spot, half a grid back from its whole tile: the steps go on from the first spot.
@@ -795,10 +796,6 @@ impl AreaHand {
         let quarter = if reverse { 12 } else { 4 };
         let turn = self.held_turn_mut();
         turn.dir = (turn.dir + quarter) % 16;
-        // A paste held down goes on from its first spot, which the turned footprint may put on another half tile.
-        if let (Some(pasting), Some(footprint)) = (self.pasting, self.footprint()) {
-            self.pasting = Some(Pasting { first: snap(pasting.first, footprint), ..pasting });
-        }
         true
     }
 
@@ -1253,6 +1250,10 @@ mod tests {
         assert!(hand.rotate(false));
         let spot = hand.spot([-203.3, -305.3]).unwrap();
         assert_eq!(spot, snap(spot, [2, 3]), "the turned copy is 2 by 3");
+        for _ in 0..3 {
+            assert!(hand.rotate(false));
+        }
+        assert_eq!(hand.spot([-203.3, -305.3]), Some([-203.5, -305.0]), "a full turn is back at the first spot");
     }
 
     #[test]
