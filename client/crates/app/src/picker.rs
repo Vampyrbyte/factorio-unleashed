@@ -17,87 +17,139 @@ use crate::crafting::{self, Page, Panel, Shape, VISIBLE_ROWS};
 use crate::inventory::{self, Modifiers};
 use crate::quality_bar::{self, Bar};
 use crate::quickbar::Button;
-use crate::ui::Ui;
+use crate::ui::{Ui, WHITE};
 
 /// The fluid picker shows at least this many rows, so that a short list still has room.
 const FLUID_ROWS: usize = 5;
 
 /// What the picker lists: the items (an inserter's or a splitter's filters), a turret's targets, the fluids (a
-/// pump's filter), or the signals (a blueprint window's icons). A source has its own lists, pictures and places.
+/// pump's filter), or the signals (a blueprint window's icons, or a planner's dialog icons). The planners' sources are
+/// their filters and the two sides of an upgrade; their lists are set when the picker opens (see [`Items::set`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Items,
     Targets,
     Fluids,
     Signals,
+    /// A deconstruction planner's entity filters, keyed `entity/NAME`.
+    PlannerEntities,
+    /// A deconstruction planner's tile filters, keyed `tile/NAME`; one group, with no tab row.
+    PlannerTiles,
+    /// The "From" side of an upgrade planner's mapping, keyed `entity/NAME` or `item/NAME`.
+    UpgradeFrom,
+    /// The "To" side of an upgrade planner's mapping, keyed as the "From" side.
+    UpgradeTo,
 }
 
 impl Source {
-    /// The position of the source's lists among the four (see `App`).
+    /// The position of the source's lists among the eight (see `App`).
     pub fn index(self) -> usize {
         match self {
             Source::Items => 0,
             Source::Targets => 1,
             Source::Fluids => 2,
             Source::Signals => 3,
+            Source::PlannerEntities => 4,
+            Source::PlannerTiles => 5,
+            Source::UpgradeFrom => 6,
+            Source::UpgradeTo => 7,
         }
     }
 }
 
-/// The key of the picker's title in `[gui]`: "Select signal" for the signal picker, else the filter's "Set filter".
+/// The number of the lists `Source::index` gives: one for each source.
+pub const SOURCES: usize = 8;
+
+/// The key of the picker's title in `[gui]`: "Select signal" for the signal picker, "Select upgrade" for an upgrade
+/// planner's "To" side, else the filter's "Set filter".
 pub fn title_key(source: Source) -> &'static str {
     match source {
         Source::Signals => "select-signal",
-        Source::Items | Source::Targets | Source::Fluids => "set-filter",
+        Source::UpgradeTo => "select-upgrade",
+        Source::Items
+        | Source::Targets
+        | Source::Fluids
+        | Source::PlannerEntities
+        | Source::PlannerTiles
+        | Source::UpgradeFrom => "set-filter",
     }
 }
 
-/// The source's pictures by name: its items' icons, the targets' entity icons, the fluids' icons, or the signals'
-/// icons (by their keys, see `GuiDb::signal_icons`).
+/// The source's pictures by name: its items' icons, the targets' entity icons, the fluids' icons, the signals' icons
+/// (by their keys, see `GuiDb::signal_icons`), or the planners' icons (by their keys, see `PlannerDb::icons`).
 pub fn icons(source: Source, gui: &GuiDb) -> &HashMap<String, Vec<Layer>> {
     match source {
         Source::Items => &gui.icons,
         Source::Targets => &gui.target_icons,
         Source::Fluids => &gui.fluid_icons,
         Source::Signals => &gui.signal_icons,
+        Source::PlannerEntities | Source::PlannerTiles | Source::UpgradeFrom | Source::UpgradeTo => &gui.planners.icons,
     }
 }
 
-/// The places of a picker of `source` whose pages are `pages`: the tab rows (none for the fluids, which are one group)
-/// and the rows in view, the most any of its groups has (at most ten; at least five for the fluids).
+/// The places of a picker of `source` whose pages are `pages`: the tab rows (none for the fluids and the tiles, which
+/// are one group, and none for an empty list) and the rows in view, the most any of its groups has (at most ten; at
+/// least five for the fluids, the tiles and an empty list).
 pub fn shape(source: Source, pages: &[Page]) -> Shape {
     let rows = pages.iter().map(|page| page.rows.len()).max().unwrap_or(0).min(VISIBLE_ROWS);
+    if pages.is_empty() {
+        return Shape { tab_rows: 0, rows: FLUID_ROWS };
+    }
     match source {
-        Source::Fluids => Shape { tab_rows: 0, rows: rows.max(FLUID_ROWS) },
-        Source::Items | Source::Targets | Source::Signals => Shape { tab_rows: crafting::tab_rows(pages.len()), rows },
+        Source::Fluids | Source::PlannerTiles => Shape { tab_rows: 0, rows: rows.max(FLUID_ROWS) },
+        Source::Items
+        | Source::Targets
+        | Source::Signals
+        | Source::PlannerEntities
+        | Source::UpgradeFrom
+        | Source::UpgradeTo => Shape { tab_rows: crafting::tab_rows(pages.len()), rows },
     }
 }
 
 /// The items a player can choose, as recipes without parts (their names are the items'), sorted, and their pages. They
-/// are made again only when the number of items changes.
+/// are made again only when the number of items changes, or set once by [`Items::set`], which the planners' lists are.
 #[derive(Default)]
 pub struct Items {
     count: Option<usize>,
     list: Vec<Recipe>,
     pages: Vec<Page>,
+    /// Whether the list was set by [`Items::set`]: then `update` leaves it alone.
+    set: bool,
 }
 
 impl Items {
     /// Makes the lists of `source` from the interface's places for it, when their number is not the one made last.
-    /// Without an interface there are no items.
+    /// Without an interface there are no items. A list that was set is left as it is, and the planners' sources have no
+    /// places of the interface.
     pub fn update(&mut self, source: Source, gui: Option<&GuiDb>) {
+        if self.set {
+            return;
+        }
         let places: &[ItemPlace] = match gui {
             Some(gui) => match source {
                 Source::Items => &gui.items,
                 Source::Targets => &gui.targets,
                 Source::Fluids => &gui.fluids,
                 Source::Signals => &gui.signals,
+                Source::PlannerEntities | Source::PlannerTiles | Source::UpgradeFrom | Source::UpgradeTo => &[],
             },
             None => &[],
         };
         if self.count == Some(places.len()) {
             return;
         }
+        self.make(places);
+    }
+
+    /// Sets the list to `places` (their names are the keys the picker shows and chooses by), whatever it was. Such a list
+    /// is kept by [`Items::update`].
+    pub fn set(&mut self, places: &[ItemPlace]) {
+        self.make(places);
+        self.set = true;
+    }
+
+    /// Makes the list and its pages from `places`, sorted.
+    fn make(&mut self, places: &[ItemPlace]) {
         let mut list: Vec<Recipe> = places.iter().map(recipe_of).collect();
         sort_recipes(&mut list);
         self.pages = crafting::pages(&list, |_| true);
@@ -239,6 +291,8 @@ pub struct View<'a> {
     pub cursor: Option<(f64, f64)>,
     /// The title's words (`set-filter`).
     pub title: &'a str,
+    /// The words shown in the middle of the grid when the list is empty (`nothing-found`).
+    pub empty: &'a str,
     /// Interface pixels more height under the grid (see [`window`]): the bar's height with a bar, else 0 (the request
     /// dialog's own bottom).
     pub extra: f64,
@@ -274,6 +328,7 @@ struct Key {
     chosen: Option<String>,
     taken: Vec<String>,
     title: String,
+    empty: String,
     extra: f64,
     bar: Option<Bar>,
     bar_hit: Option<quality_bar::Hit>,
@@ -317,6 +372,7 @@ impl Window {
             chosen: view.chosen.map(String::from),
             taken: view.taken.to_vec(),
             title: view.title.to_string(),
+            empty: view.empty.to_string(),
             extra: view.extra,
             bar: view.bar.cloned(),
             bar_hit: view.bar_hit,
@@ -392,6 +448,15 @@ fn draw(
         out,
         &mut glow,
     );
+    // An empty list says so in the middle of the grid's panel, where its cells would be.
+    if view.items.list().is_empty()
+        && let Some(font) = gui.fonts.get("default-bold").or_else(|| gui.fonts.get("default"))
+    {
+        let panel = chooser::panel(rect, s, shape);
+        let width = f64::from(ui.text_width(font, font.size * s as f32, view.empty));
+        let at = [panel[0] + (panel[2] - width) / 2.0, panel[1] + panel[3] / 2.0];
+        inventory::label(ui, renderer, out, font, at, view.empty, WHITE, s);
+    }
     // The hovered button's glow falls on its neighbours, so it is drawn last of the grid's parts.
     if let Some((look, at)) = glow {
         ui.glow(out, look, at, s);
@@ -512,6 +577,48 @@ mod tests {
         let mut fluids = Items::default();
         fluids.update(Source::Fluids, Some(&gui));
         assert_eq!(fluids.list().iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["water", "steam"]);
+    }
+
+    #[test]
+    fn the_planners_sources_have_their_own_lists_and_only_the_upgrade_to_is_titled_select_upgrade() {
+        let mut indices = [
+            Source::PlannerEntities,
+            Source::PlannerTiles,
+            Source::UpgradeFrom,
+            Source::UpgradeTo,
+            Source::Items,
+            Source::Targets,
+            Source::Fluids,
+            Source::Signals,
+        ]
+        .map(Source::index);
+        indices.sort_unstable();
+        assert_eq!(indices, [0, 1, 2, 3, 4, 5, 6, 7], "each source has a list of its own");
+        assert_eq!(title_key(Source::UpgradeTo), "select-upgrade");
+        for source in [Source::PlannerEntities, Source::PlannerTiles, Source::UpgradeFrom] {
+            assert_eq!(title_key(source), "set-filter", "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_set_list_is_kept_by_update_and_the_tiles_are_one_group_with_no_tab_row() {
+        let mut items = items_of(vec![place("wooden-chest", "storage", "storage", "a")]);
+        items.set(&[place("tile/concrete", "tiles", "concrete", "a"), place("tile/stone-path", "tiles", "stone", "b")]);
+        let gui = GuiDb { items: vec![place("iron-plate", "intermediate", "plate", "a")], ..Default::default() };
+        items.update(Source::Items, Some(&gui));
+        items.update(Source::PlannerTiles, Some(&gui));
+        assert_eq!(items.list().len(), 2, "the set list is kept");
+        assert_eq!(items.pages().len(), 1, "the tiles are one page");
+        let tiles = shape(Source::PlannerTiles, items.pages());
+        assert_eq!((tiles.tab_rows, tiles.rows), (0, 5), "no tab row, at least five rows");
+    }
+
+    #[test]
+    fn an_empty_list_has_no_tab_row_and_five_rows_and_the_entities_keep_their_tabs() {
+        let empty = shape(Source::PlannerEntities, Items::default().pages());
+        assert_eq!((empty.tab_rows, empty.rows), (0, 5));
+        let entities = items_of(vec![place("wooden-chest", "storage", "storage", "a")]);
+        assert_eq!(shape(Source::PlannerEntities, entities.pages()).tab_rows, 1);
     }
 
     #[test]
@@ -676,6 +783,7 @@ mod tests {
             slot,
             source: Source::Items,
             items: &items,
+            empty: "Nothing found",
             icons: &icons,
             panel: &panel,
             chosen: None,

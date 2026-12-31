@@ -69,6 +69,7 @@ use blueprint_window::Outcome as BlueprintOutcome;
 use glam::DVec2;
 use planner_window::Outcome as PlannerOutcome;
 use unleashed_assets::DeathWords;
+use unleashed_protocol::MapSide;
 use unleashed_protocol::{
     Amount, BlueprintIcon, BlueprintOk, Command, Filter, Grid, ItemId, QualityInfo, Role, Target,
 };
@@ -442,7 +443,7 @@ struct App {
     sliding: Option<u32>,
     /// The item picker's lists (one for each source, see `picker::Source::index`) and drawing, and the picker open now
     /// (over a filter or target slot, see `picker`).
-    picker_items: [picker::Items; 4],
+    picker_items: [picker::Items; picker::SOURCES],
     picker_window: picker::Window,
     picker: Option<picker::Open>,
     /// The turret's target slot a left press is on, with the turret's unit, until the button is let go.
@@ -1350,8 +1351,11 @@ impl App {
         }
         let Some(open) = self.picker.as_ref() else { return };
         let (unit, slot, source) = (open.unit, open.slot, open.source);
-        // The signal picker hangs on the blueprint window, and stays while it is open.
-        let kept = if source == picker::Source::Signals {
+        // A planner's picker hangs on its place (or its dialog's icon) while that is in view.
+        let kept = if self.planner_pick().is_some() {
+            self.planner_pick_screen().is_some()
+        } else if source == picker::Source::Signals {
+            // The signal picker hangs on the blueprint window, and stays while it is open.
             self.blueprint.is_some()
         } else {
             self.chest_screen().is_some_and(|screen| screen.unit == unit)
@@ -1373,6 +1377,9 @@ impl App {
 
     /// The rectangle of the picker's slot in window pixels, while a picker is open and its window is shown.
     fn picker_slot(&self) -> Option<[f64; 4]> {
+        if self.planner_pick().is_some() {
+            return self.planner_pick_screen();
+        }
         if let Some(open) = self.picker.as_ref()
             && open.source == picker::Source::Signals
         {
@@ -1394,7 +1401,7 @@ impl App {
     /// until it is confirmed); else the name the slot holds, if any. A signal picker shows the icon's own signal.
     fn picker_chosen(&self) -> Option<String> {
         let open = self.picker.as_ref()?;
-        if open.source == picker::Source::Signals {
+        if open.source == picker::Source::Signals || self.planner_pick().is_some() {
             return open.chosen.clone();
         }
         if open.bar.is_some() {
@@ -1405,7 +1412,9 @@ impl App {
 
     /// The names the picker can not take: the targets in the turret's other slots.
     fn picker_taken(&self) -> Vec<String> {
-        if self.picker.as_ref().is_some_and(|open| open.source == picker::Source::Signals) {
+        if self.planner_pick().is_some()
+            || self.picker.as_ref().is_some_and(|open| open.source == picker::Source::Signals)
+        {
             return Vec::new();
         }
         match (self.picker.as_ref(), self.chest_settings()) {
@@ -1572,24 +1581,32 @@ impl App {
     /// its cell and closes the picker.
     fn picker_click(&mut self, button: quickbar::Button, with: inventory::Modifiers, hit: crafting::Hit) {
         let taken = self.picker_taken();
+        let planner = self.planner_pick();
         let Some(open) = self.picker.as_mut() else { return };
         let items = &self.picker_items[open.source.index()];
         match picker::click(button, with, hit, items, &open.panel, &taken) {
             chooser::Action::Nothing => {}
             chooser::Action::Open(group) => open.panel.open(&group),
             chooser::Action::Choose(name) => {
-                if open.source == picker::Source::Signals {
-                    let index = open.slot;
+                let (unit, slot, source) = (open.unit, open.slot, open.source);
+                if source == picker::Source::Signals {
                     self.picker = None;
-                    self.blueprint_set_signal(index, &name);
+                    if planner.is_some() {
+                        self.planner_set_icon(slot, &name);
+                    } else {
+                        self.blueprint_set_signal(slot, &name);
+                    }
                     return;
                 }
                 if open.bar.is_some() {
                     self.picker_choose(name);
                     return;
                 }
-                let (unit, slot, source) = (open.unit, open.slot, open.source);
                 self.picker = None;
+                if let Some(pick) = planner {
+                    self.planner_pick_set(pick, &name, None);
+                    return;
+                }
                 if let Some(command) =
                     self.chest_settings().and_then(|s| settings::set_chosen(&s, source, unit, slot, &name))
                 {
@@ -1604,7 +1621,10 @@ impl App {
     fn picker_choose(&mut self, name: String) {
         let now = Instant::now();
         let Some(slot) = self.picker.as_ref().map(|open| open.slot) else { return };
-        let slot_empty = self.chest_settings().is_some_and(|s| s.filter(slot).is_none());
+        let slot_empty = match self.planner_pick() {
+            Some(pick) => self.planner.as_ref().is_some_and(|p| p.choice(pick).0.is_none()),
+            None => self.chest_settings().is_some_and(|s| s.filter(slot).is_none()),
+        };
         let Some(open) = self.picker.as_mut() else { return };
         let double = request::is_double(open.last.as_ref().map(|(n, at)| (n.as_str(), *at)), &name, now);
         let nothing_chosen = open.chosen.is_none();
@@ -1626,6 +1646,13 @@ impl App {
         let Some(bar) = open.bar.as_ref() else { return false };
         if !bar.confirms(open.chosen.is_some()) {
             return false;
+        }
+        if let Some(pick) = self.planner_pick() {
+            // A planner's bar confirms only with its item chosen, so the key is there.
+            let (Some(key), spec) = (open.chosen.clone(), bar.spec.clone()) else { return false };
+            self.picker = None;
+            self.planner_pick_set(pick, &key, Some(&spec));
+            return true;
         }
         let filter = Filter { item: open.chosen.clone().unwrap_or_default(), spec: Some(bar.spec.to_wire()) };
         let (unit, slot) = (open.unit, open.slot);
@@ -1734,7 +1761,11 @@ impl App {
                     picker::Source::Items => tooltip::Subject::Item(ItemId::normal(name)),
                     picker::Source::Targets => tooltip::Subject::Title(words.entity(name).to_string()),
                     picker::Source::Fluids => tooltip::Subject::Title(words.fluid(name).to_string()),
-                    picker::Source::Signals => match unleashed_assets::gui::signal_parts(name) {
+                    picker::Source::Signals
+                    | picker::Source::PlannerEntities
+                    | picker::Source::PlannerTiles
+                    | picker::Source::UpgradeFrom
+                    | picker::Source::UpgradeTo => match unleashed_assets::gui::signal_parts(name) {
                         Some(("item", item)) => tooltip::Subject::Item(ItemId::normal(item)),
                         Some(("fluid", fluid)) => tooltip::Subject::Title(words.fluid(fluid).to_string()),
                         // The words don't name virtual signals yet, so the signal's own name is shown.
@@ -2508,6 +2539,8 @@ impl App {
         });
         // The aim's marks follow the hovered chest slot; read before the renderer and the game are borrowed.
         let chest_aim = self.chest_aim();
+        // The planner window's open pick, which its drawing marks orange.
+        let planner_picking = self.planner_pick();
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
         // Wait for an image first, then gather the newest state: less latency than the other
         // way round (the wait is up to a frame).
@@ -2754,6 +2787,7 @@ impl App {
                         taken: &picker_taken,
                         cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
                         title: game.words().map_or("", |w| w.ui("gui", picker::title_key(open.source))),
+                        empty: game.words().map_or("", |w| w.ui("gui", "nothing-found")),
                         extra: picker_extra,
                         bar: open.bar.as_ref(),
                         qualities: &game.world.qualities,
@@ -2805,6 +2839,7 @@ impl App {
                         taken,
                         cursor,
                         title: game.words().map_or("", |w| w.ui("gui-logistic", "set-request")),
+                        empty: game.words().map_or("", |w| w.ui("gui", "nothing-found")),
                         extra: request::extra(open.bar.is_some()),
                         bar: None,
                         qualities: &[],
@@ -2876,7 +2911,7 @@ impl App {
                         place,
                         edit,
                         hit,
-                        None,
+                        planner_picking,
                         &mut self.planner_quads,
                     );
                 }
@@ -3130,6 +3165,7 @@ impl App {
                         // The game's blueprint window covers the quickbar, and so do the dialogs over it.
                         self.bar.quads(),
                         self.blueprint_quads.as_slice(),
+                        self.planner_quads.as_slice(),
                         self.picker_window.quads(),
                         self.request_window.quads(),
                         self.request_quads.as_slice(),
@@ -4731,7 +4767,11 @@ impl App {
     /// What the planner window does with its outcome (see `planner_window::Outcome`). `button` is the press that made it.
     fn planner_outcome(&mut self, open: planner_window::Open, outcome: PlannerOutcome, button: MouseButton) {
         match outcome {
-            PlannerOutcome::Nothing | PlannerOutcome::Pick(_) => self.planner = Some(open),
+            PlannerOutcome::Nothing => self.planner = Some(open),
+            PlannerOutcome::Pick(pick) => {
+                self.planner = Some(open);
+                self.planner_open_picker(pick);
+            }
             PlannerOutcome::Main(n) => {
                 self.planner = Some(open);
                 self.window_slot(button, (Role::Main, n));
@@ -4763,6 +4803,11 @@ impl App {
     /// The planner window's share of an input, while it is open: the mouse presses, the wheel over it, Escape, Enter and
     /// the open-character key (which closes the window, unless a field types).
     fn planner_take(&mut self, input: Input, mods: Mods) {
+        // An open picker of the planner has everything, as the blueprint window's does.
+        if self.picker.is_some() {
+            self.picker_input(input, mods);
+            return;
+        }
         match input {
             Input::Mouse(button) => self.planner_press(button),
             Input::WheelUp | Input::WheelDown => {
@@ -4803,6 +4848,90 @@ impl App {
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
         open.hit(point, renderer.size(), window.scale_factor())
+    }
+
+    /// The planner's pick the open picker is for: a filter, a side of a mapping, or an icon while the planner's dialog is
+    /// open. None when the picker is not a planner's.
+    fn planner_pick(&self) -> Option<planner_window::Pick> {
+        let open = self.picker.as_ref()?;
+        let planner = self.planner.as_ref()?;
+        planner_window::pick_of(open.source, open.slot)
+            .filter(|pick| !matches!(pick, planner_window::Pick::Icon(_)) || planner.edit.is_some())
+    }
+
+    /// The rectangle of the open planner's pick in screen pixels, while it is in view (an icon's is the dialog's).
+    fn planner_pick_screen(&self) -> Option<[f64; 4]> {
+        let pick = self.planner_pick()?;
+        let open = self.planner.as_ref()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let (size, scale) = (renderer.size(), window.scale_factor());
+        let rect = open.pick_rect(pick)?;
+        let place = match pick {
+            planner_window::Pick::Icon(_) => planner_window::edit_place(size, scale),
+            _ => open.window(size, scale),
+        };
+        Some(blueprint_window::to_screen(place, rect))
+    }
+
+    /// Sets the planner's place for the choice `key` (an entity, a tile or an item, keyed) with the quality `spec` the bar
+    /// chose (none without a bar), as `PlannerSet`. Nothing when the key is of the wrong kind for the pick.
+    fn planner_pick_set(&mut self, pick: planner_window::Pick, key: &str, spec: Option<&quality_bar::Spec>) {
+        let Some(open) = self.planner.as_ref() else { return };
+        let Some(change) = open.chosen(pick, key, spec) else { return };
+        let slot = open.slot;
+        let q = self.next_request();
+        self.blueprint_send(Command::PlannerSet { q, slot, change });
+    }
+
+    /// Sets the planner's dialog icon `index` to the signal `key` (`kind/NAME`), as the blueprint's icons are set.
+    fn planner_set_icon(&mut self, index: u32, key: &str) {
+        let Some((kind, name)) = unleashed_assets::gui::signal_parts(key) else { return };
+        let icon = BlueprintIcon { index, kind: kind.into(), name: name.into(), quality: "normal".into() };
+        if let Some(open) = self.planner.as_mut() {
+            open.set_icon(index, Some(icon));
+        }
+    }
+
+    /// Opens the picker for a planner's `pick`. Its list is the planners' (see `planner_window::places`), set on its
+    /// source, with the item the place holds chosen. A filter or a side has the quality bar when it is shown (the
+    /// upgrade's "To" a plain one, as it has no drop-down); tiles have none. An icon opens the signal picker.
+    fn planner_open_picker(&mut self, pick: planner_window::Pick) {
+        if let planner_window::Pick::Icon(index) = pick {
+            return self.planner_icon_picker(index);
+        }
+        let Some(open) = self.planner.as_ref() else { return };
+        let quality = quality_bar::shown(self.qualities());
+        let (key, spec) = open.choice(pick);
+        let other = match pick {
+            planner_window::Pick::Map(n, MapSide::From) => open.choice(planner_window::Pick::Map(n, MapSide::To)).0,
+            planner_window::Pick::Map(n, MapSide::To) => open.choice(planner_window::Pick::Map(n, MapSide::From)).0,
+            _ => None,
+        };
+        let source = planner_window::source_of(pick);
+        let slot = match pick {
+            planner_window::Pick::Entity(n) | planner_window::Pick::Tile(n) | planner_window::Pick::Map(n, _) => n,
+            planner_window::Pick::Icon(n) => n,
+        };
+        let Some(gui) = self.game.as_ref().and_then(|g| g.gui_db()) else { return };
+        let places = planner_window::places(pick, &gui.planners, other.as_deref(), quality);
+        self.picker_items[source.index()].set(&places);
+        let items = &self.picker_items[source.index()];
+        let mut picker_open = picker::Open::new(source, 0, slot, key.as_deref(), items);
+        if quality && !matches!(pick, planner_window::Pick::Tile(_)) {
+            let plain = matches!(pick, planner_window::Pick::Map(_, MapSide::To));
+            picker_open.bar = Some(quality_bar::Bar::planner(spec.unwrap_or(quality_bar::Spec::Any), plain));
+        }
+        self.picker = Some(picker_open);
+    }
+
+    /// Opens the signal picker for the planner's dialog icon `index`, with the icon's signal chosen.
+    fn planner_icon_picker(&mut self, index: u32) {
+        let Some(open) = self.planner.as_ref() else { return };
+        let chosen = open.choice(planner_window::Pick::Icon(index)).0;
+        let items = &self.picker_items[picker::Source::Signals.index()];
+        let picker_open = picker::Open::new(picker::Source::Signals, 0, index, chosen.as_deref(), items);
+        self.picker = Some(picker_open);
     }
 
     /// Whether a dialog (the "Set request" or the group one) is open.

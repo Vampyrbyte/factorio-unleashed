@@ -3,9 +3,9 @@
 //! game's measures; the drawing is at the end. Places are interface pixels from the window's top left, measured in the
 //! game at scale 1, unless said. The planner's settings come from the bridge (`plw`): an edit shows only when its
 //! answer comes, so nothing here guesses what the game will do with it.
-#![expect(dead_code, reason = "PW2b wires it")]
 
-use unleashed_assets::gui::{FontStyle, GuiDb, Look, signal_key, signal_parts};
+use unleashed_assets::gui::{FontStyle, GuiDb, ItemPlace, Look, signal_key, signal_parts};
+use unleashed_assets::planners::PlannerDb;
 use unleashed_assets::{Layer, Words};
 use unleashed_protocol::{
     BlueprintIcon, DeconstructionPlan, MapSide, MapThing, Mapping, PlannerBody, PlannerChange, PlannerFilter,
@@ -21,6 +21,7 @@ use crate::blueprint_window::{
 use crate::hand::{HandStack, Slot};
 use crate::inventory::{self, SlotDraw, TITLE_COLOUR};
 use crate::logistics::checkbox;
+use crate::picker::Source;
 use crate::quality_bar::Spec;
 use crate::settings::{draw_switch, switch_word};
 use crate::text_field::{Allowed, Count, TextField};
@@ -302,6 +303,16 @@ impl Open {
     /// Whether the planner is an upgrade planner (its body is the mappings).
     pub fn is_upgrade(&self) -> bool {
         matches!(self.info.body, PlannerBody::Upgrade(_))
+    }
+
+    /// The rectangle of what a picker for `pick` is over, in the window's interface pixels (for an icon, the dialog's).
+    /// None when the place is not in view, or for an icon with no dialog open.
+    pub fn pick_rect(&self, pick: Pick) -> Option<[f64; 4]> {
+        match pick {
+            Pick::Entity(n) | Pick::Tile(n) => self.slot_rect(n, None),
+            Pick::Map(n, side) => self.slot_rect(n, Some(side)),
+            Pick::Icon(n) => self.edit.is_some().then(|| edit_icon(n)),
+        }
     }
 
     /// The deconstruction planner's settings, when it is one.
@@ -1017,6 +1028,59 @@ fn entity_spec(spec: Option<&Spec>) -> Option<(String, String)> {
         None => Some((NORMAL.into(), EQUAL.into())),
         Some(Spec::Any) => None,
         Some(Spec::Is { quality, comparator }) => Some((quality.clone(), comparator.clone())),
+    }
+}
+
+/// The group every tile is in: the tiles have no tab row, so their picker is one group.
+const TILES_GROUP: &str = "tiles";
+
+/// The picker source a pick's list is: an entity filter's, a tile filter's, or a side of an upgrade. An icon's is the
+/// signal picker, which the dialog's icons share with the blueprint window.
+pub fn source_of(pick: Pick) -> Source {
+    match pick {
+        Pick::Entity(_) => Source::PlannerEntities,
+        Pick::Tile(_) => Source::PlannerTiles,
+        Pick::Map(_, MapSide::From) => Source::UpgradeFrom,
+        Pick::Map(_, MapSide::To) => Source::UpgradeTo,
+        Pick::Icon(_) => Source::Signals,
+    }
+}
+
+/// The pick a picker of `source` is for, at its slot `slot` (the place, or the icon's number). None for the sources of
+/// the interface (items, targets, fluids).
+pub fn pick_of(source: Source, slot: u32) -> Option<Pick> {
+    match source {
+        Source::PlannerEntities => Some(Pick::Entity(slot)),
+        Source::PlannerTiles => Some(Pick::Tile(slot)),
+        Source::UpgradeFrom => Some(Pick::Map(slot, MapSide::From)),
+        Source::UpgradeTo => Some(Pick::Map(slot, MapSide::To)),
+        Source::Signals => Some(Pick::Icon(slot)),
+        Source::Items | Source::Targets | Source::Fluids => None,
+    }
+}
+
+/// The places a picker for `pick` lists, keyed as it chooses (see [`Open::chosen`]): the entities as `entity/NAME`, the
+/// tiles as `tile/NAME` all in one group, and a side's upgrade choices for `other` (the key of the other side, when it
+/// has one; see [`PlannerDb::upgrade_choices`] and `quality`). Nothing for an icon.
+pub fn places(pick: Pick, db: &PlannerDb, other: Option<&str>, quality: bool) -> Vec<ItemPlace> {
+    match pick {
+        Pick::Entity(_) => db
+            .entities
+            .iter()
+            .map(|place| ItemPlace { name: signal_key("entity", &place.name), ..place.clone() })
+            .collect(),
+        Pick::Tile(_) => db
+            .tiles
+            .iter()
+            .map(|place| ItemPlace {
+                name: signal_key("tile", &place.name),
+                group: TILES_GROUP.into(),
+                group_order: TILES_GROUP.into(),
+                ..place.clone()
+            })
+            .collect(),
+        Pick::Map(..) => db.upgrade_choices(other, quality),
+        Pick::Icon(_) => Vec::new(),
     }
 }
 
@@ -2107,6 +2171,59 @@ mod tests {
         assert!(!slot_holds(&main, 2, "upgrade-planner"), "another item");
         assert!(!slot_holds(&main, 4, "deconstruction-planner"), "past the stacks");
         assert!(!slot_holds(&main, 0, "deconstruction-planner"), "no slot");
+    }
+
+    #[test]
+    fn a_pick_and_the_source_of_its_picker_go_together() {
+        let cases = [
+            (Pick::Entity(4), Source::PlannerEntities),
+            (Pick::Tile(4), Source::PlannerTiles),
+            (Pick::Map(4, MapSide::From), Source::UpgradeFrom),
+            (Pick::Map(4, MapSide::To), Source::UpgradeTo),
+            (Pick::Icon(4), Source::Signals),
+        ];
+        for (pick, source) in cases {
+            assert_eq!(source_of(pick), source, "{pick:?}");
+            assert_eq!(pick_of(source, 4), Some(pick), "{source:?}");
+        }
+        assert_eq!(pick_of(Source::Items, 1), None, "the interface's own lists have no pick");
+        assert_eq!(pick_of(Source::Fluids, 1), None);
+    }
+
+    #[test]
+    fn the_places_of_a_pick_are_keyed_as_it_chooses_and_the_tiles_are_one_group() {
+        let place = |name: &str, group: &str| ItemPlace {
+            name: name.into(),
+            group: group.into(),
+            group_order: group.into(),
+            subgroup: "s".into(),
+            subgroup_order: "s".into(),
+            order: "a".into(),
+        };
+        let mut db = PlannerDb::default();
+        db.entities = vec![place("wooden-chest", "storage")];
+        db.tiles = vec![place("concrete", "terrain")];
+        db.upgrades = vec![place("entity/fast-belt", "logistics"), place("item/speed-module", "intermediate")];
+        let names = |places: Vec<ItemPlace>| places.into_iter().map(|p| p.name).collect::<Vec<_>>();
+        assert_eq!(names(places(Pick::Entity(1), &db, None, false)), ["entity/wooden-chest"]);
+        let tiles = places(Pick::Tile(1), &db, None, false);
+        assert_eq!(names(tiles.clone()), ["tile/concrete"]);
+        assert_eq!((tiles[0].group.as_str(), tiles[0].group_order.as_str()), ("tiles", "tiles"));
+        assert_eq!(
+            names(places(Pick::Map(1, MapSide::From), &db, None, true)),
+            ["entity/fast-belt", "item/speed-module"]
+        );
+        assert!(places(Pick::Icon(1), &db, None, true).is_empty(), "an icon has no list here");
+    }
+
+    #[test]
+    fn a_pick_is_over_its_place_and_an_icon_over_the_dialog_only() {
+        let mut open = upgrade(vec![Mapping { index: 1, from: None, to: None }]);
+        assert_eq!(open.pick_rect(Pick::Map(1, MapSide::To)), Some([500.0, 109.0, 40.0, 40.0]));
+        assert_eq!(open.pick_rect(Pick::Entity(1)), None, "an upgrade has no entity filters");
+        assert_eq!(open.pick_rect(Pick::Icon(2)), None, "no dialog, no icon");
+        open.press(Some(Hit::Pencil), MouseButton::Left);
+        assert_eq!(open.pick_rect(Pick::Icon(2)), Some([135.0, 305.0, 40.0, 40.0]), "the dialog's second icon");
     }
 
     #[test]

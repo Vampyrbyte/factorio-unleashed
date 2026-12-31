@@ -243,8 +243,12 @@ impl Settings {
         match source {
             Source::Targets => self.target(n),
             Source::Items | Source::Fluids => self.filter(n),
-            // The signals are the blueprint window's; no setting has one.
-            Source::Signals => None,
+            // The signals are the blueprint window's and the planners' lists are the planner window's; no setting has one.
+            Source::Signals
+            | Source::PlannerEntities
+            | Source::PlannerTiles
+            | Source::UpgradeFrom
+            | Source::UpgradeTo => None,
         }
     }
 
@@ -277,8 +281,9 @@ impl Settings {
             (Settings::Turret { now, .. }, Source::Targets) => {
                 n >= 1 && (n as usize) <= (now.list.len() + 1).min(MAX_TARGETS)
             }
-            (Settings::Turret { .. }, _) | (_, Source::Targets | Source::Signals) => false,
-            _ => filter_allowed(self, n),
+            (Settings::Turret { .. }, _) => false,
+            (_, Source::Items | Source::Fluids) => filter_allowed(self, n),
+            _ => false,
         }
     }
 
@@ -529,8 +534,8 @@ fn set_side(unit: u64, which: Which, side: Side) -> Command {
 pub fn set_chosen(settings: &Settings, source: Source, unit: u64, n: u32, name: &str) -> Option<Command> {
     match (settings, source) {
         (Settings::Turret { now, .. }, Source::Targets) => set_target(now, unit, n, name),
-        (_, Source::Targets | Source::Signals) => None,
-        _ => set_filter(settings, unit, n, Filter::bare(name)),
+        (_, Source::Items | Source::Fluids) => set_filter(settings, unit, n, Filter::bare(name)),
+        _ => None,
     }
 }
 
@@ -1940,6 +1945,12 @@ mod tests {
         assert!(!s.can_pick(Source::Signals, 1), "a signal is no setting's choice");
         assert_eq!(s.chosen(Source::Signals, 1), None);
         assert_eq!(set_chosen(&s, Source::Signals, 6, 1, "item/iron-plate"), None);
+        // The planners' lists are no setting's choice either, and nothing is filtered for them.
+        for source in [Source::PlannerEntities, Source::PlannerTiles, Source::UpgradeFrom, Source::UpgradeTo] {
+            assert!(!s.can_pick(source, 1), "{source:?}");
+            assert_eq!(s.chosen(source, 1), None, "{source:?}");
+            assert_eq!(set_chosen(&s, source, 6, 1, "entity/wooden-chest"), None, "{source:?}");
+        }
         assert_eq!(
             log_line(&Command::SetPump { unit: 1, fluid: "water".into() }).as_deref(),
             Some("window: pump set f=water")

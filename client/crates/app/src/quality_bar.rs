@@ -138,12 +138,23 @@ pub fn shown(qualities: &[QualityInfo]) -> bool {
 pub struct Bar {
     pub spec: Spec,
     pub open: bool,
+    /// Whether confirming needs an item chosen: a quality alone does not confirm (the planners' bars).
+    pub needs_item: bool,
+    /// A bar with no drop-down, as the upgrade's "To": its quality buttons start where the drop-down is, its
+    /// comparator is always "=", and its list never opens.
+    pub plain: bool,
 }
 
 impl Bar {
-    /// A bar in `spec` with its list closed.
+    /// A bar in `spec` with its list closed. Confirming needs an item or a quality, as the inserters' filters do.
     pub fn new(spec: Spec) -> Self {
-        Self { spec, open: false }
+        Self { spec, open: false, needs_item: false, plain: false }
+    }
+
+    /// A planner's bar in `spec`: its list closed, and confirming needs an item chosen. `plain` is the bar without the
+    /// drop-down (see [`Bar::plain`]).
+    pub fn planner(spec: Spec, plain: bool) -> Self {
+        Self { needs_item: true, plain, ..Self::new(spec) }
     }
 
     /// "Any quality" in the list: the state is any quality.
@@ -152,11 +163,12 @@ impl Bar {
     }
 
     /// A quality's button: while the state is any quality it is that quality with "="; otherwise that quality with the
-    /// comparator it has (the chosen one too).
+    /// comparator it has (the chosen one too). A plain bar always has "=".
     pub fn quality(&mut self, name: &str) {
         let comparator = match &self.spec {
             Spec::Any => EQUAL.to_string(),
-            Spec::Is { comparator, .. } => comparator.clone(),
+            Spec::Is { comparator, .. } if !self.plain => comparator.clone(),
+            Spec::Is { .. } => EQUAL.to_string(),
         };
         self.spec = Spec::Is { quality: name.to_string(), comparator };
     }
@@ -192,9 +204,10 @@ impl Bar {
         }
     }
 
-    /// Whether confirming sets the filter: with an item chosen, or with a quality (any quality alone sets nothing).
+    /// Whether confirming sets the filter: with an item chosen, or with a quality (any quality alone sets nothing). A bar
+    /// that needs an item confirms only with one.
     pub fn confirms(&self, chosen: bool) -> bool {
-        chosen || self.spec != Spec::Any
+        chosen || (!self.needs_item && self.spec != Spec::Any)
     }
 
     /// The row of the list that is the current state: "any quality", or the comparator's row. None when the comparator
@@ -260,7 +273,14 @@ impl Layout {
 
     /// Quality button `k` (from 0): x 83 and 28 further on for each, 28 square, its top 8 above `H0`.
     pub fn quality(&self, k: usize) -> [f64; 4] {
-        self.at(83.0 + 28.0 * k as f64, -8.0, 28.0, 28.0)
+        self.quality_at(k, false)
+    }
+
+    /// Quality button `k` of a bar, with `plain` its bar without the drop-down: then the buttons start at the drop-down's
+    /// x (19), else at 83 (see [`Bar::plain`]).
+    pub fn quality_at(&self, k: usize, plain: bool) -> [f64; 4] {
+        let x = if plain { 19.0 } else { 83.0 };
+        self.at(x + 28.0 * k as f64, -8.0, 28.0, 28.0)
     }
 
     /// The green button: x 403, 28 square, its top 8 above `H0`.
@@ -284,10 +304,10 @@ impl Layout {
         {
             return Some(Hit::Row(r));
         }
-        if inventory::inside(self.dropdown(), point) {
+        if !bar.plain && inventory::inside(self.dropdown(), point) {
             return Some(Hit::Dropdown);
         }
-        if let Some(k) = (0..qualities).find(|&k| inventory::inside(self.quality(k), point)) {
+        if let Some(k) = (0..qualities).find(|&k| inventory::inside(self.quality_at(k, bar.plain), point)) {
             return Some(Hit::Quality(k));
         }
         if self.with_green && inventory::inside(self.green(), point) {
@@ -376,7 +396,7 @@ pub fn draw_bar(
     if let Some(frame) = gui.frames.get("inside_shallow_frame") {
         ui.look(out, &frame.look, layout.frame(), s);
     }
-    if let Some(style) = gui.buttons.get("dropdown_button") {
+    if let Some(style) = gui.buttons.get("dropdown_button").filter(|_| !bar.plain) {
         let state = if bar.open {
             State::Selected
         } else if hit == Some(Hit::Dropdown) {
@@ -395,7 +415,7 @@ pub fn draw_bar(
         }
     }
     for (k, quality) in qualities.iter().enumerate() {
-        let rect = layout.quality(k);
+        let rect = layout.quality_at(k, bar.plain);
         let selected = matches!(&bar.spec, Spec::Is { quality: q, .. } if *q == quality.name);
         let state = if selected {
             State::Selected
@@ -600,6 +620,34 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_bar_has_its_qualities_where_the_drop_down_is_and_no_drop_down() {
+        let layout = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, true, 1016.0);
+        let plain = Bar::planner(Spec::Is { quality: "rare".into(), comparator: "=".into() }, true);
+        let centre = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        assert_eq!(layout.quality_at(0, true), [19.0, 540.0, 28.0, 28.0], "the first quality where the drop-down was");
+        assert_eq!(layout.quality_at(1, true)[0], 47.0, "28 further on for each");
+        assert_eq!(layout.hit(centre(layout.quality_at(0, true)), &plain, 3), Some(Hit::Quality(0)));
+        assert_eq!(layout.hit(centre(layout.quality_at(2, true)), &plain, 3), Some(Hit::Quality(2)));
+        assert_eq!(layout.hit(centre(layout.dropdown()), &plain, 0), Some(Hit::Frame), "no drop-down on a plain bar");
+        let open = Bar { open: true, ..plain.clone() };
+        assert_eq!(layout.hit((200.0, 550.0), &open, 3), Some(Hit::Frame), "its list never has rows");
+    }
+
+    #[test]
+    fn a_plain_bar_sets_the_equal_comparator_and_a_planner_bar_needs_an_item_to_confirm() {
+        let mut plain = Bar::planner(Spec::Is { quality: "normal".into(), comparator: "≥".into() }, true);
+        plain.quality("rare");
+        assert_eq!(plain.spec, Spec::Is { quality: "rare".into(), comparator: "=".into() });
+        assert!(!plain.confirms(false), "a quality alone does not confirm a planner's bar");
+        assert!(plain.confirms(true), "an item chosen confirms");
+        let filter = Bar::planner(Spec::Is { quality: "rare".into(), comparator: "≥".into() }, false);
+        assert!(!filter.confirms(false), "needs an item even with a quality");
+        let inserter = Bar::new(Spec::Is { quality: "rare".into(), comparator: "≥".into() });
+        assert!(inserter.confirms(false), "an inserter's bar confirms with a quality alone");
+        assert!(!Bar::new(Spec::Any).confirms(false), "any quality alone sets nothing");
+    }
+
+    #[test]
     fn the_green_button_is_only_there_when_the_bar_has_it() {
         let with = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, true, 1016.0);
         let without = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, false, 1016.0);
@@ -625,7 +673,7 @@ mod tests {
     fn a_list_that_opens_downwards_lies_below_the_bar_and_has_the_mouse_outside_the_window() {
         let layout = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, true, 1016.0);
         let closed = Bar::new(Spec::Any);
-        let open = Bar { spec: Spec::Any, open: true };
+        let open = Bar { open: true, ..Bar::new(Spec::Any) };
         // The first row starts 20 below the grid's bottom, so a point on the grid is not on a row.
         assert_eq!(layout.row(0), [19.0, 568.0, 56.0, 28.0], "below the drop-down, under the grid");
         assert_eq!(layout.hit((200.0, 300.0), &open, 3), None, "over the grid, the list has no row");
@@ -642,7 +690,7 @@ mod tests {
     fn a_list_that_opens_upwards_ends_at_the_drop_down_and_has_the_mouse_over_the_grid() {
         // A screen 700 high: seven rows do not fit below the drop-down, so the list is above it.
         let layout = Layout::new([0.0, 0.0, 448.0, 584.0], 1.0, 548.0, true, 700.0);
-        let open = Bar { spec: Spec::Any, open: true };
+        let open = Bar { open: true, ..Bar::new(Spec::Any) };
         assert_eq!(layout.row(0), [19.0, 344.0, 56.0, 28.0], "the first row, 196 above the drop-down's top");
         assert_eq!(layout.row(6), [19.0, 512.0, 56.0, 28.0], "the last row ends where the drop-down begins (540)");
         // A point over the grid, on the first row: the list has it, not the grid.
@@ -673,7 +721,7 @@ mod tests {
         assert!(near(up.row(0), [128.5, 716.0, 84.0, 42.0]), "the first row, 294 above the drop-down's top");
         assert!(near(up.row(6), [128.5, 968.0, 84.0, 42.0]), "the last row ends at the drop-down's top");
         assert!(near(up.dropdown(), [128.5, 1010.0, 84.0, 42.0]), "the drop-down stays where it is");
-        let open = Bar { spec: Spec::Any, open: true };
+        let open = Bar { open: true, ..Bar::new(Spec::Any) };
         let centre = (128.5 + 42.0, 968.0 + 21.0);
         assert_eq!(up.hit(centre, &open, 3), Some(Hit::Row(6)), "the last row over the grid, at scale 1.5");
     }

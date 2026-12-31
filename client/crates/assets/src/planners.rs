@@ -28,9 +28,9 @@ pub struct PlannerDb {
     pub entities: Vec<ItemPlace>,
     /// The tiles a tile filter can take: minable, not hidden, and laid by an item or by their own `placeable_by`.
     pub tiles: Vec<ItemPlace>,
-    /// The icons of the entities and tiles, by [`signal_key`] (`entity/...`, `tile/...`): the lists' own, and also the
-    /// hidden ones, the entities with a `deconstruction_alternative` and the tiles no item lays, because a planner may
-    /// hold them already. Modules are not here: their icons are in `GuiDb::signal_icons`.
+    /// The icons by [`signal_key`]: those of the entities and tiles (`entity/...`, `tile/...`), the lists' own and also
+    /// the hidden ones, the entities with a `deconstruction_alternative` and the tiles no item lays, because a planner
+    /// may hold them already; and those of the modules (`item/...`), which the upgrade lists show.
     pub icons: HashMap<String, Vec<Layer>>,
     /// What an upgrade planner can place, sorted by key: the entities a player can place (keyed `entity/...`) and
     /// the modules (keyed `item/...`).
@@ -80,9 +80,8 @@ impl PlannerDb {
             db.upgrades.push(ItemPlace { name: key, ..place });
         }
         for (name, proto) in dump.get("module").and_then(Value::as_object).into_iter().flatten() {
-            if icon_layers(proto).is_none() {
-                continue;
-            }
+            let Some(layers) = icon_layers(proto) else { continue };
+            db.icons.insert(signal_key("item", name), layers);
             if let Some(place) = item_place(name, proto, dump) {
                 db.upgrades.push(ItemPlace { name: signal_key("item", name), ..place });
             }
@@ -415,6 +414,8 @@ mod tests {
             ],
             "no hidden machine, no machine without an icon, no module without an icon, no cliff or recipe"
         );
+        assert!(db.icons.contains_key("item/speed-1"), "a module's icon is in the icons, keyed as its list entry");
+        assert!(!db.icons.contains_key("item/no-icon-module"), "a module without an icon has none");
     }
 
     #[test]
