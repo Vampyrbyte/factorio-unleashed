@@ -3,7 +3,7 @@
 After step 4b-1 (`blueprints.md`): blueprints and planners can be held, placed and dragged. This step gives them their windows. Parts, each with its own commits:
 
 - **4b-2a:** the blueprint's window ("Set up new blueprint", "Blueprint item"): name, icons, description, components, preview, create or save, copy, delete, new contents; snap to grid.
-- **4b-2b:** the planners' windows (deconstruction filters, upgrade mappings), and the notes for 4b-2 in `blueprints.md`.
+- **4b-2b:** the planners' windows (deconstruction filters, upgrade mappings), and the notes for 4b-2 in `blueprints.md`: see `planner-windows.md`.
 - **Later:** export to string (4c), "Upgrade items and entities", "Parametrise".
 
 ## Measured
