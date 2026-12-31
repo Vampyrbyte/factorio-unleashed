@@ -19,7 +19,8 @@ In the game, hidden, 1856x1016, interface scale 1, without mods and with Space A
 - Tabs "Entities" and "Tiles", each with its own "Whitelist / Blacklist" switch and slots, ten to a row. Rows: `max(3, ceil(n / 10) + 1)`, with `n` the last used place (20 filters: 3 rows, 21: 4).
 - "Tiles" also has a drop-down: Normal, Always, Never, Only (0 to 3). On "Never" the tab's switch and slots are greyed.
 - Setting an entity filter while the tile mode is Normal makes it Never; Always stays. The game does this itself, for script calls too. Clearing the filter doesn't turn it back.
-- A left click on a slot opens "Set the filter", a right click empties it (nothing on an empty one). Without quality, a pick closes the picker and is set as normal quality with `=`. With quality the picker has the filter bar (any, comparators, qualities) and a check mark, as the inserters' filters have. The picker for entities has the tabs with everything that can be mined, trees and "other" included; the one for tiles is one group with the floors a player can lay.
+- A left click on a slot opens "Set the filter", a right click empties it (nothing on an empty one). Without quality, a pick closes the picker and is set as normal quality with `=`. With quality the picker has the filter bar (any, comparators, qualities) and a check mark, as the inserters' filters have. The picker for entities has the tabs with everything that can be marked, trees and "other" included; the one for tiles is one group with the floors a player can lay.
+- **What the entity picker lists** (checked against the dump, without Space Age, all tabs but combat and production cell by cell): prototypes with `minable`, and the types `cliff` and `entity-ghost` without it. Left out: `resource`, `logistic-robot` and `construction-robot`, hidden ones, parameters, and every prototype with a `deconstruction_alternative`, which its alternative stands for (one tree for all trees, the straight rail for the curved ones, one rock for two). With Space Age only the first tab was seen; asteroid chunks aren't entities to the game, so they are out.
 
 **Upgrade planner:**
 
@@ -86,3 +87,46 @@ So turned round, the "To" side counts with exactly its quality (`=`), normal whe
 - In `fill_from_prototypes`'s test for qualities: a rare `fast-transport-belt` at 62.5, 80.5, placed before the normal and the uncommon one; the expected text of `area_q` then ends with `;fast-transport-belt/rare=transport-belt/rare`. A wrong order of the mappings is caught by it.
 
 **Acceptance:** `PYTHON=/usr/bin/python3 tools/run-tests.sh` (about 5 minutes; `lupa` must be on `PYTHONPATH`) passes but for the 18 known failures in `tools/mock_server/test_mock_server.py`. `bpw`, `bp_ok`, `clip` and the other messages are byte for byte as before.
+
+## PW1: the client's data
+
+`client/crates/protocol/src/{lib,messages}.rs`, `client/crates/assets/src/planners.rs` (new), `gui.rs`, `lib.rs` of assets, and `client/crates/app/src/{area,game}.rs` for the parts named below. Nothing shows on the screen yet. One commit. Needs nothing of PW0 to build or to pass its tests.
+
+1. **Commands** (`protocol/src/lib.rs`, beside `BlueprintDelete`):
+   - `PlannerOpen { q: u32, slot: i32 }` is `{"t":"pl_open","q":Q,"i":SLOT}`.
+   - `PlannerCopy { q: u32, slot: i32 }` is `{"t":"pl_copy","q":Q,"i":SLOT}`.
+   - `PlannerSet { q: u32, slot: i32, change: PlannerChange }` is `{"t":"pl_set","q":Q,"i":SLOT,"set":...}` with the change's fields added:
+
+   | `PlannerChange` | fields on the wire |
+   |---|---|
+   | `Label { name: String, text: String, icons: Vec<BlueprintIcon> }` | `set` "label", `name`, `text` (each left out when empty), `ic` as `bp_save` writes it (always there, may be `[]`) |
+   | `TreesOnly(bool)`, `EntityBlacklist(bool)`, `TileBlacklist(bool)` | `set` "trees", "em", "tm"; `v` 1 or 0 |
+   | `TileMode(TileMode)` | `set` "ts"; `v` 0 to 3 |
+   | `EntityFilter { index: u32, filter: Option<PlannerFilter> }` | `set` "ef", `n`; with a filter `name`, and `quality` and `cmp` when it has a `spec` |
+   | `TileFilter { index: u32, name: Option<String> }` | `set` "tf", `n`; `name` when there is one |
+   | `Mapping { index: u32, side: MapSide, thing: Option<MapThing> }` | `set` "map", `n`, `side` "from" or "to"; with a thing `type`, `name`, `quality` and `cmp` when it has them |
+
+   - Types, all `Debug, Clone, PartialEq, Eq`: `PlannerFilter { name: String, spec: Option<(String, String)> }` (quality and comparator; None is any quality); `MapThing { kind: String, name: String, quality: Option<String>, comparator: Option<String> }` (`kind` is "item" or "entity"); `MapSide { From, To }` and `TileMode { Normal, Always, Never, Only }` (0 to 3 in this order), both also `Copy`. `bp_save`'s writing of the icons becomes a function both use.
+2. **The answer** (`protocol/src/messages.rs`): `ServerMsg::PlannerInfo(Box<PlannerInfo>)` for `plw`:
+   `PlannerInfo { q: u32, slot: i32, missing: bool, name: String, text: String, icons: Vec<BlueprintIcon>, body: PlannerBody }`, `PlannerBody::Deconstruction(DeconstructionPlan)` for `kind` "d", `PlannerBody::Upgrade(Vec<Mapping>)` for "u". With `no` there is no `kind`: `missing` and an empty `Upgrade`. Another `kind` without `no` is read as `missing` too.
+   `DeconstructionPlan { trees_only: bool, entity_blacklist: bool, tile_blacklist: bool, tile_mode: TileMode, entities: Vec<(u32, PlannerFilter)>, tiles: Vec<(u32, String)> }`. `Mapping { index: u32, from: Option<MapThing>, to: Option<MapThing> }`.
+   `ef` rows are `[index, name, quality?, comparator?]` (a quality without a comparator is "="), `tf` `[index, name]`, `maps` `[index, from, to]` with a side `[type, name, quality?, comparator?]` or `0`. A missing list, or `{}`, is empty; a row that can't be read is left out; a `ts` that isn't 0 to 3 is `Normal`. `to`'s comparator is always None.
+3. **What the pickers list** (`assets/src/planners.rs`), as `GuiDb::planners: PlannerDb`, made by `PlannerDb::from_dump(dump)` in `GuiDb::from_dump`:
+   - `entities: Vec<ItemPlace>`: the entity picker's, by the rule under "Measured". Prototypes with a `stack_size` and the types `tile` and `asteroid-chunk` aren't entities here. Its place is `target_place`'s (own subgroup and order, else the placing item's), its name the bare name.
+   - `tiles: Vec<ItemPlace>`: tiles with `minable`, not hidden, that an item lays: an item's `place_as_tile.result`, or their own `placeable_by`. Their place by `place_in`, with the subgroup `other` when they have none.
+   - `icons: HashMap<String, Vec<Layer>>`: the icon of every entity the rules of `entities` and `upgrades` take, and of every tile with `minable`, hidden ones and the ones with an alternative too (a planner may hold them), when it can be read, keyed `signal_key("entity", name)` and `signal_key("tile", name)`. A prototype without one is left out of the lists.
+   - `upgrades: Vec<ItemPlace>`: what a player can place, keyed `signal_key("entity", name)`: an entity prototype with a `collision_box` (recipes and technologies share entities' names), not hidden, and at least one item that isn't hidden has it as its `place_result`; and the modules (`module` prototypes that `item_place` takes), keyed `signal_key("item", name)`. A private `class: HashMap<String, u32>` gives each entity of the list its class: the same number for the ones that go together by the rule under "Measured". The rule's key is: the `fast_replaceable_group`; the four numbers of `collision_box`; the mask's layers, sorted, and its `not_colliding_with_itself`, `consider_tile_transitions` and `colliding_with_tiles_only` (`mask_value`); and for `transport-belt`, `underground-belt`, `splitter`, `loader` and `loader-1x1` the type, else nothing. An entity without a group is in a class of its own.
+   - `pub fn goes_with(&self, a: &str, b: &str) -> bool` by keys: two modules, or two entities of one class (also `a == b`); false for a key that isn't in `upgrades`.
+   - `pub fn upgrade_choices(&self, other: Option<&str>, quality: bool) -> Vec<ItemPlace>`: with no `other`: all of `upgrades` when `quality`, else the modules and the entities whose class has more than one. With `other`: the ones it goes with; without `quality` an entity `other` itself is left out (a module isn't).
+   - `target_place`, `placing_items`, `item_place`, `place_in` and `icon_layers` become `pub(crate)` where they are. The placing item for a place is `placing_items`'.
+4. **App:** `game.rs` keeps the last `plw` in `planner_info: Option<Box<PlannerInfo>>`, set where `blueprint_info` is, cleared where it is cleared at a new session, with one debug line (`plw: slot S request Q ...`). `area.rs` `command_line` names the three commands: `planner window: open slot S`, `planner window: copy slot S`, `planner window: slot S set WHAT` with `WHAT` the `set` word.
+
+**Tests:**
+
+- Commands: each command and each kind of change, the exact JSON, a label without name and icons, a filter of any quality and one with `≥`, an emptied filter, tile and side.
+- `plw`: one of each kind with every field, `{}` for the lists, a bad row, `no`, an unknown `kind`, a mapping with only a `to`.
+- `PlannerDb` with a small dump: a minable machine, a hidden one, an ore, a robot, a cliff, an `entity-ghost` without `minable`, two trees of which one has the other as alternative; a floor, a tile without an item, a hidden tile; a recipe with a placeable entity's name, which adds nothing. Classes: two belts, an underground of the same group (apart), two chests with the same box and one with another mask (apart), two machines of one group with different boxes (apart), one with its own mask that equals its type's default (together), an entity without a group.
+- `upgrade_choices`: the four cases (with and without `other`, with and without `quality`), a module as `other`, and an `other` that isn't listed (empty).
+- With the real dump, as the test in `gui.rs` that reads one does and skipped as it is: the wooden chest goes with the iron and the steel one, the rail signal with the chain signal, the stone wall has no choices without quality, `transport-belt` has no underground among its choices; `entities` has `tree-01`, `cliff` and `depleted-mining-drill-proxy`, and not `tree-02`, `iron-ore`, `logistic-robot` or `curved-rail-a`.
+
+**Acceptance:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass. Items only PW2 will use may carry `#[expect(dead_code, reason = "PW2 ...")]` in the app crate.
