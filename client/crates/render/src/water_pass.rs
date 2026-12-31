@@ -26,10 +26,14 @@ pub struct WaterTile {
     pub x: i32,
     pub y: i32,
     pub color: [f32; 4],
+    /// The place of the tile's effect in the list the renderer was given (see `Renderer::enable_water`).
+    pub effect: u16,
 }
 
-/// The water effect's inputs from the data: its uniforms by name, time scale and noise texture.
+/// A water effect's inputs from the data: its name, its uniforms by name, time scale and noise texture.
 pub struct WaterEffect<'a> {
+    /// The tile effect's name in the data.
+    pub name: &'a str,
     pub uniforms: Vec<(String, Vec<f64>)>,
     pub tick_scale: f64,
     /// RGBA8 pixels.
@@ -40,6 +44,19 @@ pub struct WaterEffect<'a> {
 /// experiment: green cuts the water away towards land, blue deepens it).
 const WATER_MASK: &str = "waterMaskTexture";
 
+/// Splits a chunk's water tiles by their effect: `passes` lists, each with the tiles whose `effect` is
+/// its place. Tiles of no pass are left out.
+pub(crate) fn split_by_effect(tiles: &[WaterTile], passes: usize) -> Vec<Vec<WaterTile>> {
+    let mut out = vec![Vec::new(); passes];
+    for t in tiles {
+        if let Some(own) = out.get_mut(t.effect as usize) {
+            own.push(*t);
+        }
+    }
+    out
+}
+
+/// The game's water shader for one water effect, drawing its own tiles.
 pub(crate) struct WaterPass {
     program: GameProgram,
     /// Set by [`WaterPass::set_water_mask`].
@@ -290,5 +307,30 @@ impl WaterPass {
                 pass.draw(0..*count, 0..1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tile(x: i32, effect: u16) -> WaterTile {
+        WaterTile { x, y: 0, color: [1.0; 4], effect }
+    }
+
+    #[test]
+    fn each_pass_gets_its_own_tiles() {
+        let tiles = [tile(0, 0), tile(1, 2), tile(2, 0), tile(3, 5)];
+        let split = split_by_effect(&tiles, 3);
+        let xs: Vec<Vec<i32>> = split.iter().map(|v| v.iter().map(|t| t.x).collect()).collect();
+        assert_eq!(xs, [vec![0, 2], vec![], vec![1]]);
+    }
+
+    #[test]
+    fn a_pass_without_tiles_gets_an_empty_list() {
+        let split = split_by_effect(&[tile(0, 1)], 2);
+        assert!(split[0].is_empty());
+        assert_eq!(split[1].len(), 1);
+        assert!(split_by_effect(&[], 2).iter().all(Vec::is_empty));
     }
 }
