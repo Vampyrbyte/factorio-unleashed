@@ -44,6 +44,7 @@ mod pick;
 mod picker;
 mod place_spots;
 mod placement;
+mod planner_window;
 mod pole_drag;
 mod quality_bar;
 mod quickbar;
