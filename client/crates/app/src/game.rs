@@ -227,6 +227,8 @@ pub struct Game {
     pub blueprint_info: Option<Box<unleashed_protocol::BlueprintInfo>>,
     /// The blueprint window's save, copy and new-contents answers (`bp_ok`), in the order they came.
     pub blueprint_oks: Vec<unleashed_protocol::BlueprintOk>,
+    /// The planner window's contents (`plw`) as they came: the answer to the last `pl_open` or `pl_set`.
+    pub planner_info: Option<Box<unleashed_protocol::PlannerInfo>>,
     /// Set when the blueprint window must go without a command: the character died or a new session began.
     pub blueprint_gone: bool,
     /// A click of the character window waiting for the bridge's `slots` (see `hand::Pending`).
@@ -369,6 +371,7 @@ impl Game {
             area: AreaHand::default(),
             blueprint_info: None,
             blueprint_oks: Vec::new(),
+            planner_info: None,
             blueprint_gone: false,
             hand_pending: None,
             screen_events: Vec::new(),
@@ -571,6 +574,7 @@ impl Game {
                                 self.blueprint_gone = true;
                                 self.blueprint_info = None;
                                 self.blueprint_oks.clear();
+                                self.planner_info = None;
                             } else {
                                 self.area.cancel_drag();
                                 self.area.pasting = None;
@@ -634,6 +638,10 @@ impl Game {
                                 ok.new
                             );
                             self.blueprint_oks.push(ok.clone());
+                        }
+                        ServerMsg::PlannerInfo(info) => {
+                            log::debug!("plw: slot {} request {} missing {}", info.slot, info.q, info.missing);
+                            self.planner_info = Some(info.clone());
                         }
                         ServerMsg::PoleWires { id, x, y, units } => {
                             // Only the answer to the last question counts, and it is for that question's item.

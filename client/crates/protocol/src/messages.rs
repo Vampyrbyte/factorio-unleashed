@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{BlueprintGrid, BlueprintIcon};
+use crate::{BlueprintGrid, BlueprintIcon, MapThing, PlannerFilter, TileMode};
 
 /// Positions on the wire are fixed point: 1/256 tile, the engine's own resolution.
 pub const FIXED_ONE: f64 = 256.0;
@@ -1120,6 +1120,9 @@ pub enum ServerMsg {
     BlueprintInfo(Box<BlueprintInfo>),
     /// `bp_ok`: the answer to a blueprint window's save, copy or new contents (see [`BlueprintOk`]).
     BlueprintOk(BlueprintOk),
+    /// `plw`: a planner window's contents, the answer to `pl_open` and to every `pl_set` (see [`PlannerInfo`]).
+    /// Boxed: it is large.
+    PlannerInfo(Box<PlannerInfo>),
     /// A message type the client doesn't handle yet.
     Other(String),
 }
@@ -1175,6 +1178,47 @@ pub struct BlueprintOk {
     pub slot: i32,
     pub refused: bool,
     pub new: bool,
+}
+
+/// What a planner window shows (`plw`, the answer to `pl_open` and `pl_set`). `missing` when the slot holds no planner
+/// of the two kinds (`no`, or a `kind` the client doesn't know); then `body` is an empty upgrade list. `name` and `text`
+/// are the label, and `icons` the planner's icons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannerInfo {
+    pub q: u32,
+    pub slot: i32,
+    pub missing: bool,
+    pub name: String,
+    pub text: String,
+    pub icons: Vec<BlueprintIcon>,
+    pub body: PlannerBody,
+}
+
+/// A planner's settings: a deconstruction planner's (`kind` "d") or an upgrade planner's mappings (`kind` "u").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlannerBody {
+    Deconstruction(DeconstructionPlan),
+    Upgrade(Vec<Mapping>),
+}
+
+/// A deconstruction planner's filters and modes. `entities` and `tiles` hold `(index, filter)` in the wire's order; the
+/// index is the filter's place in the planner, and the places may have gaps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeconstructionPlan {
+    pub trees_only: bool,
+    pub entity_blacklist: bool,
+    pub tile_blacklist: bool,
+    pub tile_mode: TileMode,
+    pub entities: Vec<(u32, PlannerFilter)>,
+    pub tiles: Vec<(u32, String)>,
+}
+
+/// One upgrade mapping at `index`: its "From" and "To" side, each None when empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapping {
+    pub index: u32,
+    pub from: Option<MapThing>,
+    pub to: Option<MapThing>,
 }
 
 /// One copied entity: its prototype id, its place in 1/256 tile from the copy's middle, its direction (16-way), and
@@ -1403,6 +1447,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "clip" => ServerMsg::Clip(Box::new(clip(&v))),
             "bpw" => ServerMsg::BlueprintInfo(Box::new(blueprint_info(&v))),
             "bp_ok" => ServerMsg::BlueprintOk(blueprint_ok(&v)),
+            "plw" => ServerMsg::PlannerInfo(Box::new(planner_info(&v))),
             _ => ServerMsg::Other(t.clone()),
         })
     };
@@ -1527,6 +1572,95 @@ fn blueprint_ok(v: &Value) -> BlueprintOk {
         refused: flag("no"),
         new: flag("new"),
     }
+}
+
+/// A `plw`: a planner window's contents. `no`, or a `kind` other than "d" and "u", makes it missing, with an empty
+/// upgrade list. A missing name or text is "", and a row that can't be read is left out of a list.
+fn planner_info(v: &Value) -> PlannerInfo {
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let no = v.get("no").and_then(Value::as_u64).is_some_and(|n| n != 0);
+    let kind = v.get("kind").and_then(Value::as_str).unwrap_or_default();
+    let body = match kind {
+        "d" if !no => PlannerBody::Deconstruction(deconstruction_plan(v)),
+        "u" if !no => PlannerBody::Upgrade(array(v, "maps").iter().filter_map(planner_mapping).collect()),
+        _ => PlannerBody::Upgrade(Vec::new()),
+    };
+    PlannerInfo {
+        q: blueprint_request(v),
+        slot: v.get("i").and_then(Value::as_i64).and_then(|i| i32::try_from(i).ok()).unwrap_or(0),
+        missing: no || !matches!(kind, "d" | "u"),
+        name: text("name"),
+        text: text("text"),
+        icons: array(v, "ic").iter().filter_map(blueprint_icon).collect(),
+        body,
+    }
+}
+
+/// A deconstruction planner's settings from a `plw`: the flags, the tile mode (0 to 3, else normal), and the lists.
+fn deconstruction_plan(v: &Value) -> DeconstructionPlan {
+    let flag = |k: &str| v.get(k).and_then(Value::as_u64).is_some_and(|n| n != 0);
+    let tile_mode = match v.get("ts").and_then(Value::as_u64) {
+        Some(1) => TileMode::Always,
+        Some(2) => TileMode::Never,
+        Some(3) => TileMode::Only,
+        _ => TileMode::Normal,
+    };
+    DeconstructionPlan {
+        trees_only: flag("trees"),
+        entity_blacklist: flag("em"),
+        tile_blacklist: flag("tm"),
+        tile_mode,
+        entities: array(v, "ef").iter().filter_map(planner_filter_row).collect(),
+        tiles: array(v, "tf").iter().filter_map(planner_tile_row).collect(),
+    }
+}
+
+/// An entity filter `[index, name, quality?, comparator?]`; a quality without a comparator is "=".
+fn planner_filter_row(row: &Value) -> Option<(u32, PlannerFilter)> {
+    let a = row.as_array()?;
+    let index = u32::try_from(a.first()?.as_i64()?).ok()?;
+    let name = a.get(1)?.as_str()?.to_string();
+    Some((index, PlannerFilter { name, spec: quality_spec(a, 2) }))
+}
+
+/// A tile filter `[index, name]`.
+fn planner_tile_row(row: &Value) -> Option<(u32, String)> {
+    let a = row.as_array()?;
+    let index = u32::try_from(a.first()?.as_i64()?).ok()?;
+    Some((index, a.get(1)?.as_str()?.to_string()))
+}
+
+/// A quality and comparator from `at` and `at + 1` of a row. None when there is no quality (any quality); a quality
+/// without a comparator is "=".
+fn quality_spec(a: &[Value], at: usize) -> Option<(String, String)> {
+    let quality = a.get(at)?.as_str()?.to_string();
+    let comparator = a.get(at + 1).and_then(Value::as_str).unwrap_or("=").to_string();
+    Some((quality, comparator))
+}
+
+/// An upgrade mapping `[index, from, to]`; a side that is missing or `0` is None.
+fn planner_mapping(row: &Value) -> Option<Mapping> {
+    let a = row.as_array()?;
+    let index = u32::try_from(a.first()?.as_i64()?).ok()?;
+    Some(Mapping {
+        index,
+        from: a.get(1).and_then(|side| map_thing(side, true)),
+        to: a.get(2).and_then(|side| map_thing(side, false)),
+    })
+}
+
+/// One side of a mapping `[type, name, quality?, comparator?]`. The "From" side keeps its quality and comparator (a
+/// quality without a comparator is "="); the "To" side keeps only its quality, and None there is normal. None for `0`.
+fn map_thing(side: &Value, from: bool) -> Option<MapThing> {
+    let a = side.as_array()?;
+    let kind = a.first()?.as_str()?.to_string();
+    let name = a.get(1)?.as_str()?.to_string();
+    let (quality, comparator) = match quality_spec(a, 2) {
+        Some((quality, comparator)) if from => (Some(quality), Some(comparator)),
+        Some((quality, _)) => (Some(quality), None),
+        None => (None, None),
+    };
+    Some(MapThing { kind, name, quality, comparator })
 }
 
 /// A copied entity `[proto, x, y, dir]`, with an optional fifth object: `q` the quality, `u` "o" for an underground
@@ -3778,6 +3912,92 @@ mod tests {
         assert!(!info.missing && info.cut);
         assert!(info.icons.is_empty() && info.entity_items.is_empty(), "empty tables read as empty");
         assert!(info.grid.is_none(), "no snap, no grid, whatever abs says");
+    }
+
+    fn planner(line: &str) -> PlannerInfo {
+        let ServerMsg::PlannerInfo(info) = parse_line(line).unwrap().msg else { panic!("not plw") };
+        *info
+    }
+
+    #[test]
+    fn plw_reads_a_deconstruction_planner_with_every_field() {
+        let line = r#"{"t":"plw","q":4,"i":2,"kind":"d","name":"Clear","text":"Hi","ic":[[1,"item","iron-plate"]],"trees":1,"em":1,"tm":0,"ts":3,"ef":[[1,"tree-01"],[12,"iron-chest","uncommon","≥"],[13,"wall","rare"],["bad","x"]],"tf":[[2,"concrete"],[3]]}"#;
+        let info = planner(line);
+        assert_eq!((info.q, info.slot, info.missing), (4, 2, false));
+        assert_eq!((info.name.as_str(), info.text.as_str()), ("Clear", "Hi"));
+        assert_eq!(
+            info.icons,
+            [BlueprintIcon { index: 1, kind: "item".into(), name: "iron-plate".into(), quality: "normal".into() }]
+        );
+        let PlannerBody::Deconstruction(plan) = info.body else { panic!("not a deconstruction planner") };
+        assert!(plan.trees_only && plan.entity_blacklist && !plan.tile_blacklist);
+        assert_eq!(plan.tile_mode, TileMode::Only);
+        assert_eq!(
+            plan.entities,
+            [
+                (1, PlannerFilter { name: "tree-01".into(), spec: None }),
+                (12, PlannerFilter { name: "iron-chest".into(), spec: Some(("uncommon".into(), "≥".into())) }),
+                (13, PlannerFilter { name: "wall".into(), spec: Some(("rare".into(), "=".into())) }),
+            ],
+            "a quality without a comparator is =, and a bad row is left out"
+        );
+        assert_eq!(plan.tiles, [(2, "concrete".to_string())], "a bad tile row is left out");
+    }
+
+    #[test]
+    fn plw_reads_the_upgrade_mappings_with_their_sides() {
+        let line = r#"{"t":"plw","q":5,"i":3,"kind":"u","maps":[[1,["item","fast-transport-belt","rare","≥"],["item","transport-belt","uncommon"]],[2,["entity","stone-wall"],["entity","gate","rare","="]],[3,0,["item","speed-module","uncommon"]],[4,["item"],0],["bad"]]}"#;
+        let info = planner(line);
+        assert!(!info.missing);
+        let PlannerBody::Upgrade(maps) = info.body else { panic!("not an upgrade planner") };
+        let thing = |kind: &str, name: &str, quality: Option<&str>, cmp: Option<&str>| MapThing {
+            kind: kind.into(),
+            name: name.into(),
+            quality: quality.map(Into::into),
+            comparator: cmp.map(Into::into),
+        };
+        assert_eq!(maps.len(), 4, "the row that is not a list is left out");
+        assert_eq!(
+            maps[0],
+            Mapping {
+                index: 1,
+                from: Some(thing("item", "fast-transport-belt", Some("rare"), Some("≥"))),
+                to: Some(thing("item", "transport-belt", Some("uncommon"), None)),
+            },
+            "the To side has no comparator"
+        );
+        assert_eq!(
+            maps[1],
+            Mapping {
+                index: 2,
+                from: Some(thing("entity", "stone-wall", None, None)),
+                to: Some(thing("entity", "gate", Some("rare"), None)),
+            }
+        );
+        assert_eq!(maps[2].from, None, "a 0 side is empty");
+        assert_eq!(maps[2].to, Some(thing("item", "speed-module", Some("uncommon"), None)));
+        assert_eq!(maps[3], Mapping { index: 4, from: None, to: None }, "a side without a name is empty");
+    }
+
+    #[test]
+    fn plw_without_a_planner_or_with_an_unknown_kind_is_missing_and_empty() {
+        let gone = planner(r#"{"t":"plw","q":2,"i":-1,"no":1}"#);
+        assert!(gone.missing && gone.name.is_empty() && gone.icons.is_empty());
+        assert_eq!(gone.body, PlannerBody::Upgrade(Vec::new()));
+        let odd = planner(r#"{"t":"plw","q":2,"i":1,"kind":"x","ef":[[1,"a"]]}"#);
+        assert!(odd.missing);
+        assert_eq!(odd.body, PlannerBody::Upgrade(Vec::new()));
+    }
+
+    #[test]
+    fn plw_with_empty_lists_has_no_filters_and_the_defaults() {
+        let info = planner(r#"{"t":"plw","q":6,"i":1,"kind":"d","ef":{},"tf":{},"ts":9}"#);
+        let PlannerBody::Deconstruction(plan) = info.body else { panic!("not a deconstruction planner") };
+        assert!(plan.entities.is_empty() && plan.tiles.is_empty());
+        assert_eq!(plan.tile_mode, TileMode::Normal, "a tile mode that is not 0 to 3 is normal");
+        assert!(!plan.trees_only && !plan.entity_blacklist && !plan.tile_blacklist);
+        let upgrade = planner(r#"{"t":"plw","q":6,"i":1,"kind":"u","maps":{}}"#);
+        assert_eq!(upgrade.body, PlannerBody::Upgrade(Vec::new()));
     }
 
     #[test]

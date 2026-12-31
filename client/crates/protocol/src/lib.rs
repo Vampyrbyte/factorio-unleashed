@@ -515,6 +515,23 @@ pub enum Command {
     BlueprintDelete {
         slot: i32,
     },
+    /// Ask for the deconstruction or upgrade planner in `slot` (main slot, or -1 the library stack) and its window's
+    /// contents (`pl_open`): answered with `plw` (see [`PlannerInfo`](crate::PlannerInfo)). `q` is echoed back.
+    PlannerOpen {
+        q: u32,
+        slot: i32,
+    },
+    /// The planner window's copy button for the planner in main slot `slot` (`pl_copy`): a copy goes to the hand.
+    PlannerCopy {
+        q: u32,
+        slot: i32,
+    },
+    /// Change one setting of the planner in `slot` (`pl_set`). Answered with `plw`, also when it is refused.
+    PlannerSet {
+        q: u32,
+        slot: i32,
+        change: PlannerChange,
+    },
     /// Copy `area` into the blueprint in main slot `slot`, which the window's "new contents" fills (`copy` with `bp`
     /// and `to`). `area` as for `Copy`.
     BlueprintInto {
@@ -557,6 +574,62 @@ pub struct BlueprintGrid {
     pub size: [i32; 2],
     pub absolute: bool,
     pub position: Option<[i32; 2]>,
+}
+
+/// One change to a planner (`pl_set`). Each one is a single setting; the answer is the planner as it now is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlannerChange {
+    /// The planner's name, description and icons (`label`). Empty name or description are not sent.
+    Label { name: String, text: String, icons: Vec<BlueprintIcon> },
+    /// Trees and rocks only (`trees`).
+    TreesOnly(bool),
+    /// The entity filters are a blacklist (`em`), not a whitelist.
+    EntityBlacklist(bool),
+    /// The tile filters are a blacklist (`tm`), not a whitelist.
+    TileBlacklist(bool),
+    /// The tile mode (`ts`).
+    TileMode(TileMode),
+    /// The entity filter at `index`; None empties it (`ef`).
+    EntityFilter { index: u32, filter: Option<PlannerFilter> },
+    /// The tile filter at `index`; None empties it (`tf`).
+    TileFilter { index: u32, name: Option<String> },
+    /// One side of the upgrade mapping at `index`; None empties the side (`map`).
+    Mapping { index: u32, side: MapSide, thing: Option<MapThing> },
+}
+
+/// An entity filter of a deconstruction planner: an entity's name and its quality and comparator (`spec`). None is
+/// any quality.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannerFilter {
+    pub name: String,
+    pub spec: Option<(String, String)>,
+}
+
+/// What a mapping's side takes: an item or an entity (`kind` "item" or "entity"), its name, and its quality and
+/// comparator when it has them. The "To" side has no comparator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapThing {
+    pub kind: String,
+    pub name: String,
+    pub quality: Option<String>,
+    pub comparator: Option<String>,
+}
+
+/// The side of an upgrade mapping: "From" (what is upgraded) or "To" (what it becomes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapSide {
+    From,
+    To,
+}
+
+/// A deconstruction planner's tile mode, in the order of the game's drop-down. The wire number is its position: 0
+/// normal, 1 always, 2 never, 3 only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileMode {
+    Normal,
+    Always,
+    Never,
+    Only,
 }
 
 /// The sorted, duplicate-free numbers of `numbers` as ranges `[a, b, c, d, ...]` (both ends included, a single number
@@ -946,6 +1019,9 @@ impl Session {
             | Command::BlueprintOpen { .. }
             | Command::BlueprintSave { .. }
             | Command::BlueprintDelete { .. }
+            | Command::PlannerOpen { .. }
+            | Command::PlannerCopy { .. }
+            | Command::PlannerSet { .. }
             | Command::BlueprintInto { .. }) => command_json(&c),
         };
         if self.welcomed {
@@ -1088,6 +1164,92 @@ fn fixed_area(area: [f64; 4]) -> [i64; 4] {
     r
 }
 
+/// The icons as the wire has them, `[index, type, name, quality?]` each, the quality left out when it is normal. Used
+/// by `bp_save` and by a planner's label.
+fn icon_rows(icons: &[BlueprintIcon]) -> Vec<Value> {
+    icons
+        .iter()
+        .map(|icon| {
+            let mut row = vec![json!(icon.index), json!(icon.kind), json!(icon.name)];
+            if !is_normal_quality(&icon.quality) {
+                row.push(json!(icon.quality));
+            }
+            json!(row)
+        })
+        .collect()
+}
+
+/// The `pl_set` message for one planner change: `set` names the kind, `n` the filter or mapping's place, and the
+/// rest are the change's fields. Empty names and descriptions are left out, and so is a missing quality or comparator.
+fn planner_set_json(q: u32, slot: i32, change: &PlannerChange) -> Value {
+    let mut m = json!({"t": "pl_set", "q": q, "i": slot});
+    match change {
+        PlannerChange::Label { name, text, icons } => {
+            m["set"] = json!("label");
+            if !name.is_empty() {
+                m["name"] = json!(name);
+            }
+            if !text.is_empty() {
+                m["text"] = json!(text);
+            }
+            m["ic"] = json!(icon_rows(icons));
+        }
+        PlannerChange::TreesOnly(on) => {
+            m["set"] = json!("trees");
+            m["v"] = json!(u8::from(*on));
+        }
+        PlannerChange::EntityBlacklist(on) => {
+            m["set"] = json!("em");
+            m["v"] = json!(u8::from(*on));
+        }
+        PlannerChange::TileBlacklist(on) => {
+            m["set"] = json!("tm");
+            m["v"] = json!(u8::from(*on));
+        }
+        PlannerChange::TileMode(mode) => {
+            m["set"] = json!("ts");
+            m["v"] = json!(*mode as u8);
+        }
+        PlannerChange::EntityFilter { index, filter } => {
+            m["set"] = json!("ef");
+            m["n"] = json!(index);
+            if let Some(filter) = filter {
+                m["name"] = json!(filter.name);
+                if let Some((quality, comparator)) = &filter.spec {
+                    m["quality"] = json!(quality);
+                    m["cmp"] = json!(comparator);
+                }
+            }
+        }
+        PlannerChange::TileFilter { index, name } => {
+            m["set"] = json!("tf");
+            m["n"] = json!(index);
+            if let Some(name) = name {
+                m["name"] = json!(name);
+            }
+        }
+        PlannerChange::Mapping { index, side, thing } => {
+            m["set"] = json!("map");
+            m["n"] = json!(index);
+            m["side"] = json!(match side {
+                MapSide::From => "from",
+                MapSide::To => "to",
+            });
+            if let Some(thing) = thing {
+                m["type"] = json!(thing.kind);
+                m["name"] = json!(thing.name);
+                if let Some(quality) = &thing.quality {
+                    m["quality"] = json!(quality);
+                }
+                if let Some(comparator) = &thing.comparator {
+                    m["cmp"] = json!(comparator);
+                }
+            }
+        }
+    }
+    m
+}
+
 /// The `bp_save` message for the window's `state`. The name and description are left out when empty, a normal icon's
 /// quality too, and the grid's `abs` and `pos` only when they are set. `copy` sends `to` -1 (the copy button).
 fn blueprint_save_json(q: u32, slot: i32, copy: bool, state: &BlueprintState) -> Value {
@@ -1101,18 +1263,7 @@ fn blueprint_save_json(q: u32, slot: i32, copy: bool, state: &BlueprintState) ->
     if !state.text.is_empty() {
         m["text"] = json!(state.text);
     }
-    let icons: Vec<Value> = state
-        .icons
-        .iter()
-        .map(|icon| {
-            let mut row = vec![json!(icon.index), json!(icon.kind), json!(icon.name)];
-            if !is_normal_quality(&icon.quality) {
-                row.push(json!(icon.quality));
-            }
-            json!(row)
-        })
-        .collect();
-    m["ic"] = json!(icons);
+    m["ic"] = json!(icon_rows(&state.icons));
     if let Some(grid) = &state.grid {
         m["snap"] = json!(grid.size);
         if grid.absolute {
@@ -1320,6 +1471,9 @@ fn command_json(c: &Command) -> Vec<Value> {
         Command::BlueprintOpen { q, slot } => json!({"t": "bp_open", "q": q, "i": slot}),
         Command::BlueprintSave { q, slot, copy, state } => blueprint_save_json(*q, *slot, *copy, state),
         Command::BlueprintDelete { slot } => json!({"t": "bp_del", "i": slot}),
+        Command::PlannerOpen { q, slot } => json!({"t": "pl_open", "q": q, "i": slot}),
+        Command::PlannerCopy { q, slot } => json!({"t": "pl_copy", "q": q, "i": slot}),
+        Command::PlannerSet { q, slot, change } => planner_set_json(*q, *slot, change),
         Command::BlueprintInto { slot, area } => {
             let [x1, y1, x2, y2] = fixed_area(*area);
             json!({"t": "copy", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "cut": 0, "bp": 1, "to": slot})
@@ -1746,6 +1900,115 @@ mod tests {
                 "re": [3, 5, 9, 9], "rt": [7, 7]
             })]
         );
+    }
+
+    #[test]
+    fn the_planner_window_says_its_open_and_copy_and_its_slot() {
+        assert_eq!(command_json(&Command::PlannerOpen { q: 3, slot: 4 }), [json!({"t": "pl_open", "q": 3, "i": 4})]);
+        assert_eq!(command_json(&Command::PlannerCopy { q: 3, slot: -1 }), [json!({"t": "pl_copy", "q": 3, "i": -1})]);
+    }
+
+    #[test]
+    fn a_planner_label_says_its_name_text_and_icons_and_leaves_out_what_is_empty() {
+        let icon = BlueprintIcon { index: 1, kind: "item".into(), name: "iron-plate".into(), quality: "normal".into() };
+        let set = |name: &str, text: &str, icons: Vec<BlueprintIcon>| PlannerChange::Label {
+            name: name.into(),
+            text: text.into(),
+            icons,
+        };
+        let bare = Command::PlannerSet { q: 1, slot: 2, change: set("", "", vec![]) };
+        assert_eq!(command_json(&bare), [json!({"t": "pl_set", "q": 1, "i": 2, "set": "label", "ic": []})]);
+        let full = Command::PlannerSet { q: 1, slot: 2, change: set("Clear", "Hi", vec![icon]) };
+        assert_eq!(
+            command_json(&full),
+            [
+                json!({"t": "pl_set", "q": 1, "i": 2, "set": "label", "name": "Clear", "text": "Hi", "ic": [[1, "item", "iron-plate"]]})
+            ]
+        );
+    }
+
+    #[test]
+    fn the_planner_switches_and_the_tile_mode_say_their_numbers() {
+        let set = |change| command_json(&Command::PlannerSet { q: 1, slot: 2, change })[0].clone();
+        assert_eq!(set(PlannerChange::TreesOnly(true)), json!({"t": "pl_set", "q": 1, "i": 2, "set": "trees", "v": 1}));
+        assert_eq!(
+            set(PlannerChange::EntityBlacklist(false)),
+            json!({"t": "pl_set", "q": 1, "i": 2, "set": "em", "v": 0})
+        );
+        assert_eq!(
+            set(PlannerChange::TileBlacklist(true)),
+            json!({"t": "pl_set", "q": 1, "i": 2, "set": "tm", "v": 1})
+        );
+        assert_eq!(
+            set(PlannerChange::TileMode(TileMode::Only)),
+            json!({"t": "pl_set", "q": 1, "i": 2, "set": "ts", "v": 3})
+        );
+        assert_eq!(
+            set(PlannerChange::TileMode(TileMode::Normal)),
+            json!({"t": "pl_set", "q": 1, "i": 2, "set": "ts", "v": 0})
+        );
+    }
+
+    #[test]
+    fn a_planner_filter_says_its_name_and_quality_only_when_it_has_them() {
+        let set = |filter| {
+            command_json(&Command::PlannerSet {
+                q: 1,
+                slot: 2,
+                change: PlannerChange::EntityFilter { index: 12, filter },
+            })[0]
+                .clone()
+        };
+        let any = PlannerFilter { name: "tree-01".into(), spec: None };
+        assert_eq!(set(Some(any)), json!({"t": "pl_set", "q": 1, "i": 2, "set": "ef", "n": 12, "name": "tree-01"}));
+        let at_least = PlannerFilter { name: "wall".into(), spec: Some(("uncommon".into(), "≥".into())) };
+        assert_eq!(
+            set(Some(at_least)),
+            json!({"t": "pl_set", "q": 1, "i": 2, "set": "ef", "n": 12, "name": "wall", "quality": "uncommon", "cmp": "≥"})
+        );
+        assert_eq!(
+            set(None),
+            json!({"t": "pl_set", "q": 1, "i": 2, "set": "ef", "n": 12}),
+            "an emptied filter has no name"
+        );
+        let tile = Command::PlannerSet {
+            q: 1,
+            slot: 2,
+            change: PlannerChange::TileFilter { index: 3, name: Some("concrete".into()) },
+        };
+        assert_eq!(
+            command_json(&tile),
+            [json!({"t": "pl_set", "q": 1, "i": 2, "set": "tf", "n": 3, "name": "concrete"})]
+        );
+        let emptied = Command::PlannerSet { q: 1, slot: 2, change: PlannerChange::TileFilter { index: 3, name: None } };
+        assert_eq!(command_json(&emptied), [json!({"t": "pl_set", "q": 1, "i": 2, "set": "tf", "n": 3})]);
+    }
+
+    #[test]
+    fn a_mapping_says_its_side_and_its_thing_with_what_it_has() {
+        let thing = |quality: Option<&str>, comparator: Option<&str>| MapThing {
+            kind: "item".into(),
+            name: "transport-belt".into(),
+            quality: quality.map(Into::into),
+            comparator: comparator.map(Into::into),
+        };
+        let map = |side, thing| {
+            command_json(&Command::PlannerSet {
+                q: 1,
+                slot: 2,
+                change: PlannerChange::Mapping { index: 5, side, thing },
+            })[0]
+                .clone()
+        };
+        assert_eq!(
+            map(MapSide::From, Some(thing(Some("rare"), Some("≥")))),
+            json!({"t": "pl_set", "q": 1, "i": 2, "set": "map", "n": 5, "side": "from", "type": "item", "name": "transport-belt", "quality": "rare", "cmp": "≥"})
+        );
+        assert_eq!(
+            map(MapSide::To, Some(thing(None, None))),
+            json!({"t": "pl_set", "q": 1, "i": 2, "set": "map", "n": 5, "side": "to", "type": "item", "name": "transport-belt"})
+        );
+        assert_eq!(map(MapSide::To, None), json!({"t": "pl_set", "q": 1, "i": 2, "set": "map", "n": 5, "side": "to"}));
     }
 
     #[test]

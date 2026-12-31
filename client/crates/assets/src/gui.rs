@@ -14,6 +14,7 @@ use crate::Install;
 use crate::building::colour;
 use crate::death::fonts_from_info;
 use crate::graphics::{Layer, LayerKind, SpriteRect, num};
+use crate::planners::PlannerDb;
 
 /// An icon's pixels per tile at scale 1: an icon of `icon_size` pixels is scaled to this many.
 const ICON_PIXELS: f32 = 32.0;
@@ -315,6 +316,8 @@ pub struct GuiDb {
     pub dropdown_arrow: Option<Layer>,
     /// Each `reactor`'s and heat-driven `boiler`'s temperature range, by entity name.
     pub heat: HashMap<String, HeatRange>,
+    /// The lists of the planner windows (see [`PlannerDb`]).
+    pub planners: PlannerDb,
     /// The `checkbox` style, when it can be read.
     pub checkbox: Option<CheckStyle>,
     /// The `radiobutton` style (drawn as a checkbox is, see [`CheckStyle`]), when it can be read.
@@ -936,7 +939,7 @@ fn sprite_layer(e: &Value) -> Option<Layer> {
 
 /// The layers of an item's icon: one per `icons` entry, else its `icon`. None when neither gives a layer
 /// (`pictures` are not used).
-fn icon_layers(proto: &Value) -> Option<Vec<Layer>> {
+pub(crate) fn icon_layers(proto: &Value) -> Option<Vec<Layer>> {
     if let Some(icons) = proto.get("icons").and_then(Value::as_array) {
         let layers: Vec<Layer> = icons.iter().filter_map(icon_layer).collect();
         return (!layers.is_empty()).then_some(layers);
@@ -995,7 +998,7 @@ fn recipe_icon(dump: &Value, items: &HashMap<String, Vec<Layer>>, proto: &Value)
 
 /// An item's place in the item lists, or None when a player can't choose it: it is hidden, a parameter, only in the
 /// cursor, or its subgroup or group is not in the dump. A missing subgroup is `other`, and a missing order is "".
-fn item_place(name: &str, proto: &Value, dump: &Value) -> Option<ItemPlace> {
+pub(crate) fn item_place(name: &str, proto: &Value, dump: &Value) -> Option<ItemPlace> {
     let flag = |key: &str| proto.get(key).and_then(Value::as_bool) == Some(true);
     let cursor_only = proto
         .get("flags")
@@ -1043,7 +1046,7 @@ pub fn signal_parts(key: &str) -> Option<(&str, &str)> {
 
 /// The place of `name` (its prototype `proto`) in `subgroup`, with the subgroup's and its group's orders. None when the
 /// subgroup or its group is not in the dump.
-fn place_in(name: &str, subgroup: &str, proto: &Value, dump: &Value) -> Option<ItemPlace> {
+pub(crate) fn place_in(name: &str, subgroup: &str, proto: &Value, dump: &Value) -> Option<ItemPlace> {
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
     let sub = dump.get("item-subgroup")?.get(subgroup)?;
     let group = text(sub, "group");
@@ -1093,7 +1096,7 @@ fn is_military_target(proto_type: &str, proto: &Value) -> bool {
 }
 
 /// The item that places each entity, by the entity's name: the first item by name whose `place_result` it is.
-fn placing_items(dump: &Value) -> HashMap<String, &Value> {
+pub(crate) fn placing_items(dump: &Value) -> HashMap<String, &Value> {
     let mut placed: HashMap<String, (&str, &Value)> = HashMap::new();
     for (item, proto) in
         dump.as_object().into_iter().flat_map(|types| types.values()).flat_map(|protos| {
@@ -1112,7 +1115,7 @@ fn placing_items(dump: &Value) -> HashMap<String, &Value> {
 /// A turret target's place in the picker's lists, or None when it is hidden or a parameter. Its subgroup is its own,
 /// else that of the item that places it, else `other`. Its order is its own, else `z-` and the placing item's order,
 /// else empty. Its group and orders come from its subgroup, as an item's do.
-fn target_place(name: &str, proto: &Value, dump: &Value, placed_by: Option<&Value>) -> Option<ItemPlace> {
+pub(crate) fn target_place(name: &str, proto: &Value, dump: &Value, placed_by: Option<&Value>) -> Option<ItemPlace> {
     let flag = |key: &str| {
         proto.get(key).and_then(Value::as_bool) == Some(true)
             || proto.get("flags").and_then(Value::as_array).is_some_and(|f| f.iter().any(|x| x.as_str() == Some(key)))
@@ -1360,6 +1363,7 @@ impl GuiDb {
         for name in bar_names {
             db.bars.insert(name.clone(), BarStyle::from_merged(&merged(all, name), &sheet));
         }
+        db.planners = PlannerDb::from_dump(dump);
         if no_group > 0 {
             log::warn!("gui: {no_group} item groups left out: no readable icon");
         }

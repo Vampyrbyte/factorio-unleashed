@@ -808,6 +808,7 @@ impl World {
             | ServerMsg::Clip(_)
             | ServerMsg::BlueprintInfo(_)
             | ServerMsg::BlueprintOk(_)
+            | ServerMsg::PlannerInfo(_)
             | ServerMsg::Other(_) => {}
         }
     }

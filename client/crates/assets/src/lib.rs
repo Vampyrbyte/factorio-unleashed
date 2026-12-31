@@ -17,6 +17,7 @@ pub mod loader;
 pub mod machines;
 mod movers;
 pub mod particles;
+pub mod planners;
 pub mod power;
 pub mod running;
 pub mod shaders;

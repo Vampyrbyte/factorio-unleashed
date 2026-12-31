@@ -4,7 +4,7 @@
 
 use unleashed_assets::building::PlannerKind;
 use unleashed_assets::cursor::AreaBorders;
-use unleashed_protocol::{Clip, ClipEntity, Command};
+use unleashed_protocol::{Clip, ClipEntity, Command, PlannerChange};
 
 use crate::control::BuildMode;
 use crate::keybinds::{Control, Input, Keybinds, Mods};
@@ -952,6 +952,21 @@ pub fn command_line(c: &Command) -> Option<String> {
             }
         }
         Command::BlueprintDelete { slot } => format!("blueprint window: delete slot {slot}"),
+        Command::PlannerOpen { slot, .. } => format!("planner window: open slot {slot}"),
+        Command::PlannerCopy { slot, .. } => format!("planner window: copy slot {slot}"),
+        Command::PlannerSet { slot, change, .. } => {
+            let what = match change {
+                PlannerChange::Label { .. } => "label",
+                PlannerChange::TreesOnly(_) => "trees",
+                PlannerChange::EntityBlacklist(_) => "em",
+                PlannerChange::TileBlacklist(_) => "tm",
+                PlannerChange::TileMode(_) => "ts",
+                PlannerChange::EntityFilter { .. } => "ef",
+                PlannerChange::TileFilter { .. } => "tf",
+                PlannerChange::Mapping { .. } => "map",
+            };
+            format!("planner window: slot {slot} set {what}")
+        }
         Command::BlueprintInto { slot, area } => format!("area: new contents of slot {slot} [{}]", nums(area)),
         _ => return None,
     })
@@ -2041,6 +2056,16 @@ mod tests {
         assert_eq!(command_line(&Command::BlueprintDelete { slot: 3 }).unwrap(), "blueprint window: delete slot 3");
         let save = Command::BlueprintSave { q: 1, slot: 2, copy: true, state: Default::default() };
         assert_eq!(command_line(&save).unwrap(), "blueprint window: copy of slot 2");
+    }
+
+    #[test]
+    fn the_planner_window_says_its_slot_and_what_it_sets() {
+        let open = Command::PlannerOpen { q: 1, slot: 4 };
+        assert_eq!(command_line(&open).unwrap(), "planner window: open slot 4");
+        let copy = Command::PlannerCopy { q: 1, slot: -1 };
+        assert_eq!(command_line(&copy).unwrap(), "planner window: copy slot -1");
+        let set = Command::PlannerSet { q: 1, slot: 4, change: PlannerChange::TreesOnly(true) };
+        assert_eq!(command_line(&set).unwrap(), "planner window: slot 4 set trees");
     }
 
     /// A copy of one entity from a blueprint in `slot` (`clip` with the slot the bridge sends).
