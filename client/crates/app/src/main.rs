@@ -541,6 +541,46 @@ struct PlannerAsk {
     item: String,
 }
 
+/// The hit that is over a planner window's part a script names, as `open` has it now: the dialog's parts while the dialog
+/// is open (and the window's are not there), the current tab's filter, the drop-down's rows only while its list is open,
+/// and a deconstruction planner's parts or an upgrade planner's sides, as the planner has them. None when the window has
+/// no such part now.
+fn planner_spot_hit(open: &planner_window::Open, spot: input_script::PlannerSpot) -> Option<planner_window::Hit> {
+    use input_script::PlannerSpot as Spot;
+    use planner_window::{Hit, Tab};
+    let dialog = open.edit.is_some();
+    let deconstruction = open.plan().is_some();
+    let window = |hit: Hit| (!dialog).then_some(hit);
+    let plan_only = |hit: Hit| window(hit).filter(|_| deconstruction);
+    let upgrade_only = |hit: Hit| window(hit).filter(|_| !deconstruction);
+    match spot {
+        Spot::Close => Some(if dialog { Hit::EditClose } else { Hit::Close }),
+        Spot::Name => Some(if dialog { Hit::EditName } else { Hit::Name }),
+        Spot::Confirm => dialog.then_some(Hit::Confirm),
+        Spot::Text => dialog.then_some(Hit::EditText),
+        Spot::Icon(n) => dialog.then_some(Hit::EditIcon(n)),
+        Spot::Pencil => window(Hit::Pencil),
+        Spot::Copy => window(Hit::Copy),
+        Spot::Delete => window(Hit::Delete),
+        Spot::Main(n) => window(Hit::Main(n)).filter(|_| n <= open.slots),
+        Spot::Trees => plan_only(Hit::Trees),
+        Spot::Entities => plan_only(Hit::Tab(Tab::Entities)),
+        Spot::Tiles => plan_only(Hit::Tab(Tab::Tiles)),
+        Spot::Whitelist => plan_only(Hit::Switch(false)),
+        Spot::Blacklist => plan_only(Hit::Switch(true)),
+        Spot::Mode => plan_only(Hit::Dropdown).filter(|_| open.tab == Tab::Tiles),
+        Spot::ModeRow(k) => {
+            (!dialog && open.list_open && open.tab == Tab::Tiles && deconstruction).then_some(Hit::Row(k as usize))
+        }
+        Spot::Filter(n) => plan_only(match open.tab {
+            Tab::Entities => Hit::Entity(n),
+            Tab::Tiles => Hit::Tile(n),
+        }),
+        Spot::From(n) => upgrade_only(Hit::Map(n, MapSide::From)),
+        Spot::To(n) => upgrade_only(Hit::Map(n, MapSide::To)),
+    }
+}
+
 /// The blueprint window's preview for a frame: the panel over the interface's first `after` quads (those of the
 /// windows under the blueprint window and the window itself), and the sprites of its things. Nothing while no window is
 /// open or it asks. The thing under the pointer is boxed, none while the signal picker is open (`signals`). `screen`
@@ -923,6 +963,7 @@ impl App {
             Step::RequestField(spot) => self.script_request_field(spot),
             Step::RequestSlider { low, position } => self.script_request_slider(low, position),
             Step::Blueprint(spot) => self.script_blueprint(spot),
+            Step::Planner(spot) => self.script_planner(spot),
             Step::GroupField(spot) => self.script_group_field(spot),
             Step::Group(name, act) => self.script_group(&name, act),
             Step::Setting(spot) => self.script_setting(spot),
@@ -1818,7 +1859,18 @@ impl App {
             return;
         };
         let items = &self.picker_items[source.index()];
-        let Some((group, row, col)) = picker::find(items, Some(name)) else {
+        // A planner's list is keyed (`entity/NAME`), so a bare name is the key of its entry with that name.
+        let key = match self.planner_pick() {
+            Some(_) if !name.contains('/') => items
+                .list()
+                .iter()
+                .map(|recipe| recipe.name.as_str())
+                .find(|key| unleashed_assets::gui::signal_parts(key).is_some_and(|(_, bare)| bare == name))
+                .unwrap_or(name)
+                .to_string(),
+            _ => name.to_string(),
+        };
+        let Some((group, row, col)) = picker::find(items, Some(&key)) else {
             log::info!("script: error: there is no item {name} to pick, so it isn't under the mouse");
             return;
         };
@@ -4696,6 +4748,24 @@ impl App {
         self.script_at(blueprint_window::to_screen(place, rect));
     }
 
+    /// Puts the script's mouse over a part of the open planner window (see `input_script::PlannerSpot`): the dialog's part
+    /// while the dialog is open, else the window's. Logs an error, and the mouse stays, when there is no such part now.
+    fn script_planner(&mut self, spot: input_script::PlannerSpot) {
+        let Some(open) = self.planner.as_ref() else {
+            log::info!("script: error: no planner window is open, so its part isn't under the mouse");
+            return;
+        };
+        let (Some(renderer), Some(window)) = (self.renderer.as_ref(), self.window.as_ref()) else { return };
+        let (size, scale) = (renderer.size(), window.scale_factor());
+        let Some((rect, in_dialog)) = planner_spot_hit(open, spot).and_then(|hit| open.part_rect(hit)) else {
+            log::info!("script: error: the planner window has no {spot:?} now, so it isn't under the mouse");
+            return;
+        };
+        let place = if in_dialog { planner_window::edit_place(size, scale) } else { open.window(size, scale) };
+        let screen = blueprint_window::to_screen(place, rect);
+        self.script_at(screen);
+    }
+
     /// Asks the bridge for the window of the planner in `slot` (`pl_open`), whose item is `item`. The window opens with
     /// the answer for the request's number, as the blueprint's does.
     fn planner_request(&mut self, slot: i32, item: String) {
@@ -4723,6 +4793,8 @@ impl App {
             self.planner_back();
         }
         let Some(info) = self.game.as_mut().and_then(|g| g.planner_info.take()) else { return };
+        // The line the window writes for the answer it takes (see `planner_window::log_line`).
+        let line = planner_window::log_line(&info);
         if self.planner_ask.as_ref().is_some_and(|ask| ask.q == info.q) {
             let Some(ask) = self.planner_ask.take() else { return };
             if info.missing {
@@ -4731,11 +4803,15 @@ impl App {
             let slots = self.game.as_ref().map_or(0, |g| g.world.main_slots.len());
             let open = planner_window::Open::new(*info, ask.item, u32::try_from(slots).unwrap_or(0));
             self.planner_show(open);
-        } else if let Some(open) = self.planner.as_mut()
-            && !open.answer(*info)
-        {
-            self.planner = None;
-            self.planner_back();
+            log::info!("{line}");
+        } else if let Some(open) = self.planner.as_mut() {
+            let same_slot = open.slot == info.slot;
+            if !open.answer(*info) {
+                self.planner = None;
+                self.planner_back();
+            } else if same_slot {
+                log::info!("{line}");
+            }
         }
     }
 
@@ -6649,7 +6725,60 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use unleashed_protocol::ItemId;
+    use super::planner_spot_hit;
+    use crate::{input_script, planner_window};
+    use unleashed_protocol::{DeconstructionPlan, ItemId, PlannerBody, PlannerInfo, TileMode};
+
+    /// A deconstruction planner's window with no filters, its dialog shut or open (`dialog`), its tab and list as given.
+    fn planner_open(dialog: bool, tab: planner_window::Tab, list_open: bool) -> planner_window::Open {
+        let plan = DeconstructionPlan {
+            trees_only: false,
+            entity_blacklist: false,
+            tile_blacklist: false,
+            tile_mode: TileMode::Normal,
+            entities: Vec::new(),
+            tiles: Vec::new(),
+        };
+        let info = PlannerInfo {
+            q: 1,
+            slot: 3,
+            missing: false,
+            name: String::new(),
+            text: String::new(),
+            icons: Vec::new(),
+            body: PlannerBody::Deconstruction(plan),
+        };
+        let mut open = planner_window::Open::new(info, "deconstruction-planner".into(), 90);
+        open.tab = tab;
+        open.list_open = list_open;
+        if dialog {
+            open.press(Some(planner_window::Hit::Pencil), winit::event::MouseButton::Left);
+        }
+        open
+    }
+
+    #[test]
+    fn a_planner_script_step_names_the_parts_the_window_has_now() {
+        use input_script::PlannerSpot as Spot;
+        use planner_window::{Hit, Tab};
+        let window = planner_open(false, Tab::Entities, false);
+        assert_eq!(planner_spot_hit(&window, Spot::Pencil), Some(Hit::Pencil));
+        assert_eq!(planner_spot_hit(&window, Spot::Filter(2)), Some(Hit::Entity(2)));
+        assert_eq!(planner_spot_hit(&window, Spot::Mode), None, "the drop-down is on the tiles' tab only");
+        assert_eq!(planner_spot_hit(&window, Spot::From(1)), None, "a deconstruction planner has no mappings");
+        assert_eq!(planner_spot_hit(&window, Spot::Confirm), None, "the dialog is shut");
+        let tiles = planner_open(false, Tab::Tiles, true);
+        assert_eq!(planner_spot_hit(&tiles, Spot::Mode), Some(Hit::Dropdown));
+        assert_eq!(planner_spot_hit(&tiles, Spot::ModeRow(2)), Some(Hit::Row(2)));
+        assert_eq!(planner_spot_hit(&tiles, Spot::Filter(1)), Some(Hit::Tile(1)));
+        let closed = planner_open(false, Tab::Tiles, false);
+        assert_eq!(planner_spot_hit(&closed, Spot::ModeRow(2)), None, "the rows need the list open");
+        let dialog = planner_open(true, Tab::Entities, false);
+        assert_eq!(planner_spot_hit(&dialog, Spot::Name), Some(Hit::EditName));
+        assert_eq!(planner_spot_hit(&dialog, Spot::Icon(4)), Some(Hit::EditIcon(4)));
+        assert_eq!(planner_spot_hit(&dialog, Spot::Pencil), None, "the header is the window's, not the dialog's");
+        assert_eq!(planner_spot_hit(&dialog, Spot::Main(1)), None);
+    }
 
     #[test]
     fn a_dialog_release_ends_the_pickers_press_too_and_an_untaken_one_does_not() {

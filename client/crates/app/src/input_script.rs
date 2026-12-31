@@ -190,6 +190,33 @@ pub enum BlueprintSpot {
     AbsoluteY,
 }
 
+/// The parts of an open planner window a `planner` step names: the header's close, pencil, copy and delete buttons, the
+/// tick box, the tabs, the switches' words and the drop-down, the dialog's name, text and confirm, the current tab's
+/// filter N, a mapping's side N ("from" or "to"), the character's main slot N, and, for the numbered parts, the dialog's
+/// icon N (1 to 4) and the drop-down's row N (0 to 3, the list open). N counts from 1 except for the rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlannerSpot {
+    Close,
+    Pencil,
+    Copy,
+    Delete,
+    Trees,
+    Entities,
+    Tiles,
+    Whitelist,
+    Blacklist,
+    Mode,
+    ModeRow(u32),
+    Confirm,
+    Name,
+    Text,
+    Filter(u32),
+    From(u32),
+    To(u32),
+    Icon(u32),
+    Main(u32),
+}
+
 /// The parts of an open "Change logistic group" dialog a `group_field` step names: its name or multiplier field, or its
 /// green button ("confirm").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +311,9 @@ pub enum Step {
     RequestSlider { low: bool, position: Option<u32> },
     /// Puts the mouse over a part of the open blueprint window (see [`BlueprintSpot`]).
     Blueprint(BlueprintSpot),
+    /// Puts the mouse over a part of the open planner window (see [`PlannerSpot`]). Does nothing, with an error in the log,
+    /// while no such part is there.
+    Planner(PlannerSpot),
     /// Puts the mouse over a part of the open "Change logistic group" dialog (see [`GroupSpot`]).
     GroupField(GroupSpot),
     /// Puts the mouse over a group's row (`row`) or bin (`delete`) in the open group dialog. The group is named NAME: ""
@@ -369,6 +399,7 @@ impl fmt::Display for Step {
                 }
             }
             Step::Blueprint(spot) => write!(f, "blueprint {}", blueprint_spot_name(*spot)),
+            Step::Planner(spot) => write!(f, "planner {}", planner_spot_name(*spot)),
             Step::GroupField(spot) => write!(f, "group_field {}", group_spot_name(*spot)),
             Step::Quality(name) => write!(f, "quality {name}"),
             Step::Comparator(ComparatorSpot::Dropdown) => write!(f, "comparator open"),
@@ -599,6 +630,73 @@ fn blueprint_spot_name(spot: BlueprintSpot) -> String {
     }
 }
 
+/// A `planner` step's part: a word ("close", "pencil", "copy", "delete", "trees", "entities", "tiles", "whitelist",
+/// "blacklist", "mode", "confirm", "name" or "text"), or a pair `["word", N]`: "mode" with the drop-down's row 0 to 3,
+/// "filter", "from", "to" and "main" with a number from 1, and "icon" with 1 to 4.
+fn planner_spot(value: &Value) -> Result<PlannerSpot> {
+    let (word, number) = match value {
+        Value::String(word) => (word.as_str(), None),
+        Value::Array(pair) => match pair.as_slice() {
+            [Value::String(word), n] => {
+                (word.as_str(), Some(n.as_u64().context("planner needs a number after its part's name")?))
+            }
+            _ => bail!("planner's pair is [\"part\", N]"),
+        },
+        _ => bail!("planner needs a part's name"),
+    };
+    Ok(match (word, number) {
+        ("close", None) => PlannerSpot::Close,
+        ("pencil", None) => PlannerSpot::Pencil,
+        ("copy", None) => PlannerSpot::Copy,
+        ("delete", None) => PlannerSpot::Delete,
+        ("trees", None) => PlannerSpot::Trees,
+        ("entities", None) => PlannerSpot::Entities,
+        ("tiles", None) => PlannerSpot::Tiles,
+        ("whitelist", None) => PlannerSpot::Whitelist,
+        ("blacklist", None) => PlannerSpot::Blacklist,
+        ("mode", None) => PlannerSpot::Mode,
+        ("mode", Some(n)) if n <= 3 => PlannerSpot::ModeRow(n as u32),
+        ("confirm", None) => PlannerSpot::Confirm,
+        ("name", None) => PlannerSpot::Name,
+        ("text", None) => PlannerSpot::Text,
+        ("filter", Some(n)) if n >= 1 => PlannerSpot::Filter(n as u32),
+        ("from", Some(n)) if n >= 1 => PlannerSpot::From(n as u32),
+        ("to", Some(n)) if n >= 1 => PlannerSpot::To(n as u32),
+        ("icon", Some(n)) if (1..=4).contains(&n) => PlannerSpot::Icon(n as u32),
+        ("main", Some(n)) if n >= 1 => PlannerSpot::Main(n as u32),
+        _ => bail!(
+            "planner needs close, pencil, copy, delete, trees, entities, tiles, whitelist, blacklist, mode, confirm, \
+             name or text, or [\"mode\", 0 to 3], [\"filter\", N], [\"from\", N], [\"to\", N], [\"icon\", 1 to 4] or \
+             [\"main\", N]"
+        ),
+    })
+}
+
+/// The words a planner part is named by in the log (its number after it, where it has one).
+fn planner_spot_name(spot: PlannerSpot) -> String {
+    match spot {
+        PlannerSpot::Close => "close".into(),
+        PlannerSpot::Pencil => "pencil".into(),
+        PlannerSpot::Copy => "copy".into(),
+        PlannerSpot::Delete => "delete".into(),
+        PlannerSpot::Trees => "trees".into(),
+        PlannerSpot::Entities => "entities".into(),
+        PlannerSpot::Tiles => "tiles".into(),
+        PlannerSpot::Whitelist => "whitelist".into(),
+        PlannerSpot::Blacklist => "blacklist".into(),
+        PlannerSpot::Mode => "mode".into(),
+        PlannerSpot::ModeRow(n) => format!("mode {n}"),
+        PlannerSpot::Confirm => "confirm".into(),
+        PlannerSpot::Name => "name".into(),
+        PlannerSpot::Text => "text".into(),
+        PlannerSpot::Filter(n) => format!("filter {n}"),
+        PlannerSpot::From(n) => format!("from {n}"),
+        PlannerSpot::To(n) => format!("to {n}"),
+        PlannerSpot::Icon(n) => format!("icon {n}"),
+        PlannerSpot::Main(n) => format!("main {n}"),
+    }
+}
+
 /// A `group_field` step's part: "name", "multiplier" or "confirm".
 fn group_spot(value: &Value) -> Result<GroupSpot> {
     match value.as_str() {
@@ -762,6 +860,7 @@ fn parse_step(v: &Value) -> Result<Step> {
             Step::RequestSlider { low, position }
         }
         "blueprint" => Step::Blueprint(blueprint_spot(value)?),
+        "planner" => Step::Planner(planner_spot(value)?),
         "group_field" => Step::GroupField(group_spot(value)?),
         "group" => {
             let pair = value.as_array().filter(|a| a.len() == 2).context("group needs [NAME, \"row\"|\"delete\"]")?;
@@ -1367,6 +1466,44 @@ mod tests {
             r#"{"steps": [{"blueprint": "icon"}]}"#,
             r#"{"steps": [{"blueprint": "name 1"}]}"#,
             r#"{"steps": [{"blueprint": "thing"}]}"#,
+        ] {
+            assert!(Script::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn planner_steps_name_their_parts_and_their_numbers() {
+        let text = r#"{"steps": [
+            {"planner": "pencil"}, {"planner": "whitelist"}, {"planner": "mode"}, {"planner": ["mode", 3]},
+            {"planner": ["filter", 3]}, {"planner": ["from", 1]}, {"planner": ["to", 2]},
+            {"planner": ["icon", 4]}, {"planner": ["main", 10]}, {"planner": "text"}
+        ]}"#;
+        let script = Script::parse(text).unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                Step::Planner(PlannerSpot::Pencil),
+                Step::Planner(PlannerSpot::Whitelist),
+                Step::Planner(PlannerSpot::Mode),
+                Step::Planner(PlannerSpot::ModeRow(3)),
+                Step::Planner(PlannerSpot::Filter(3)),
+                Step::Planner(PlannerSpot::From(1)),
+                Step::Planner(PlannerSpot::To(2)),
+                Step::Planner(PlannerSpot::Icon(4)),
+                Step::Planner(PlannerSpot::Main(10)),
+                Step::Planner(PlannerSpot::Text),
+            ]
+        );
+        assert_eq!(Step::Planner(PlannerSpot::Filter(3)).to_string(), "planner filter 3");
+        assert_eq!(Step::Planner(PlannerSpot::ModeRow(0)).to_string(), "planner mode 0");
+        for bad in [
+            r#"{"steps": [{"planner": "icon 2"}]}"#,
+            r#"{"steps": [{"planner": ["icon", 5]}]}"#,
+            r#"{"steps": [{"planner": ["filter", 0]}]}"#,
+            r#"{"steps": [{"planner": ["mode", 4]}]}"#,
+            r#"{"steps": [{"planner": ["filter"]}]}"#,
+            r#"{"steps": [{"planner": ["filter", "3"]}]}"#,
+            r#"{"steps": [{"planner": "fence"}]}"#,
         ] {
             assert!(Script::parse(bad).is_err(), "{bad}");
         }

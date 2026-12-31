@@ -442,6 +442,32 @@ impl Open {
         }
     }
 
+    /// The rectangle of a part for the script's mouse, with whether it is in the dialog (then in the dialog's pixels, else
+    /// the window's). The dialog's parts are its own; the others are the window's, as [`Open::hit_rect`] has them, and the
+    /// tick box, the tabs, the switches' words and the drop-down are as they are drawn.
+    pub fn part_rect(&self, part: Hit) -> Option<([f64; 4], bool)> {
+        match part {
+            Hit::EditClose => Some((EDIT_CLOSE, true)),
+            Hit::EditName => Some((EDIT_NAME, true)),
+            Hit::EditText => Some((EDIT_TEXT, true)),
+            Hit::EditIcon(n) => Some((edit_icon(n), true)),
+            Hit::Confirm => Some((EDIT_CONFIRM, true)),
+            Hit::Close => Some((CLOSE_BOX, false)),
+            Hit::Pencil => Some((self.pencil_rect(), false)),
+            Hit::Name => Some((self.name_rect(), false)),
+            Hit::Trees => Some((self.trees_rect(), false)),
+            Hit::Tab(tab) => {
+                TABS.iter().find(|(t, _, _)| *t == tab).map(|(_, x, w)| ([*x, TAB_TOP, *w, TAB_HEIGHT], false))
+            }
+            Hit::Switch(blacklist) => {
+                Some((if blacklist { self.blacklist_rect() } else { self.whitelist_rect() }, false))
+            }
+            Hit::Dropdown => Some((DROPDOWN, false)),
+            Hit::Row(k) => Some((Self::list_rect(k), false)),
+            other => self.hit_rect(other).map(|rect| (rect, false)),
+        }
+    }
+
     /// What a hit's tooltip shows: a header button's text, the character's item in a main slot (as the character's window
     /// shows it), a filled place's name by its key (see [`key_subject`]), or a drop-down row's description. `main` is the
     /// character's main slots. None for a place with nothing in it.
@@ -958,6 +984,67 @@ pub fn slot_holds(main: &[Slot], slot: i32, item: &str) -> bool {
         .and_then(|i| main.get(i as usize))
         .and_then(Option::as_ref)
         .is_some_and(|(held, _)| held.name() == item)
+}
+
+/// The line the window writes for each answer it takes (`planner window: slot N d|u ...`), which the cases check: the
+/// planner's settings and its icons, its name. Every field is there, an empty one with nothing after its `=`, and the
+/// lists are in the order of their places, joined by commas. A filter is `N:name`, with `/quality/comparator` when it has
+/// a quality; a tile is `N:name`; a mapping is `N:from>to`, where a side is its name (with `/quality/comparator` for a
+/// "From" with a quality, `/quality` for a "To") and `-` when it is empty.
+pub fn log_line(info: &PlannerInfo) -> String {
+    let body = match &info.body {
+        PlannerBody::Deconstruction(plan) => {
+            let mut entities = plan.entities.clone();
+            entities.sort_by_key(|(n, _)| *n);
+            let mut tiles = plan.tiles.clone();
+            tiles.sort_by_key(|(n, _)| *n);
+            format!(
+                "d trees={} em={} tm={} ts={} ef={} tf={}",
+                u8::from(plan.trees_only),
+                u8::from(plan.entity_blacklist),
+                u8::from(plan.tile_blacklist),
+                TILE_MODES.iter().position(|m| *m == plan.tile_mode).unwrap_or(0),
+                joined(entities.iter().map(|(n, filter)| format!("{n}:{}", filter_text(filter)))),
+                joined(tiles.iter().map(|(n, name)| format!("{n}:{name}"))),
+            )
+        }
+        PlannerBody::Upgrade(maps) => {
+            let mut maps = maps.clone();
+            maps.sort_by_key(|m| m.index);
+            let shown =
+                maps.iter().map(|m| format!("{}:{}>{}", m.index, side_text(m.from.as_ref()), side_text(m.to.as_ref())));
+            format!("u maps={}", joined(shown))
+        }
+    };
+    let mut icons = info.icons.clone();
+    icons.sort_by_key(|i| i.index);
+    let icons = joined(icons.iter().map(|i| format!("{}:{}", i.index, signal_key(&i.kind, &i.name))));
+    format!("planner window: slot {} {body} ic={icons} name={:?}", info.slot, info.name)
+}
+
+/// The list's entries joined by commas, as the log line shows them.
+fn joined(items: impl Iterator<Item = String>) -> String {
+    items.collect::<Vec<_>>().join(",")
+}
+
+/// An entity filter as the log line shows it: its name, with its quality and comparator when it has a quality.
+fn filter_text(filter: &PlannerFilter) -> String {
+    match &filter.spec {
+        None => filter.name.clone(),
+        Some((quality, comparator)) => format!("{}/{quality}/{comparator}", filter.name),
+    }
+}
+
+/// A mapping's side as the log line shows it: `-` when empty, else its name with its quality (and comparator).
+fn side_text(thing: Option<&MapThing>) -> String {
+    match thing {
+        None => "-".into(),
+        Some(thing) => match (&thing.quality, &thing.comparator) {
+            (Some(quality), Some(comparator)) => format!("{}/{quality}/{comparator}", thing.name),
+            (Some(quality), None) => format!("{}/{quality}", thing.name),
+            (None, _) => thing.name.clone(),
+        },
+    }
 }
 
 /// The window's height for the character's `slots` main slots: 459 with nine rows, 40 more for each further row.
@@ -2237,6 +2324,59 @@ mod tests {
         assert!(!slot_holds(&main, 2, "upgrade-planner"), "another item");
         assert!(!slot_holds(&main, 4, "deconstruction-planner"), "past the stacks");
         assert!(!slot_holds(&main, 0, "deconstruction-planner"), "no slot");
+    }
+
+    #[test]
+    fn the_log_line_of_a_deconstruction_planner_has_every_field_in_order() {
+        let mut settings = plan(
+            vec![
+                (4, filter("pipe", Some(("normal", "=")))),
+                (1, filter("wooden-chest", None)),
+                (2, filter("inserter", Some(("rare", "≥")))),
+            ],
+            vec![(1, "concrete")],
+        );
+        settings.entity_blacklist = true;
+        settings.tile_mode = TileMode::Never;
+        let mut planner = info(PlannerBody::Deconstruction(settings));
+        planner.name = "Clear it".into();
+        planner.icons = vec![icon(1, "item", "iron-plate")];
+        assert_eq!(
+            log_line(&planner),
+            r#"planner window: slot 3 d trees=0 em=1 tm=0 ts=2 ef=1:wooden-chest,2:inserter/rare/≥,4:pipe/normal/= tf=1:concrete ic=1:item/iron-plate name="Clear it""#
+        );
+        let empty = info(PlannerBody::Deconstruction(plan(vec![], vec![])));
+        assert_eq!(log_line(&empty), r#"planner window: slot 3 d trees=0 em=0 tm=0 ts=0 ef= tf= ic= name="""#);
+    }
+
+    #[test]
+    fn the_log_line_of_an_upgrade_planner_shows_its_sides_and_an_empty_one_as_a_dash() {
+        let maps = vec![
+            Mapping { index: 6, from: Some(thing("item", "speed-module", None, None)), to: None },
+            Mapping { index: 5, from: None, to: Some(thing("entity", "wooden-chest", None, None)) },
+            Mapping {
+                index: 1,
+                from: Some(thing("entity", "transport-belt", Some("uncommon"), Some("≥"))),
+                to: Some(thing("entity", "fast-transport-belt", Some("rare"), None)),
+            },
+        ];
+        let upgrade = info(PlannerBody::Upgrade(maps));
+        assert_eq!(
+            log_line(&upgrade),
+            r#"planner window: slot 3 u maps=1:transport-belt/uncommon/≥>fast-transport-belt/rare,5:->wooden-chest,6:speed-module>- ic= name="""#
+        );
+    }
+
+    #[test]
+    fn a_part_is_over_its_rectangle_and_the_dialog_s_parts_are_in_the_dialog() {
+        let mut open = deco(plan(vec![], vec![]));
+        assert_eq!(open.part_rect(Hit::Copy), Some(([776.0, 43.0, 28.0, 28.0], false)));
+        assert_eq!(open.part_rect(Hit::Tab(Tab::Tiles)), Some(([545.0, 140.0, 82.0, 36.0], false)));
+        assert_eq!(open.part_rect(Hit::Switch(true)), Some((open.blacklist_rect(), false)));
+        open.press(Some(Hit::Pencil), MouseButton::Left);
+        assert_eq!(open.part_rect(Hit::EditName), Some((EDIT_NAME, true)));
+        assert_eq!(open.part_rect(Hit::Confirm), Some((EDIT_CONFIRM, true)));
+        assert_eq!(open.part_rect(Hit::EditIcon(2)), Some(([135.0, 305.0, 40.0, 40.0], true)));
     }
 
     #[test]
