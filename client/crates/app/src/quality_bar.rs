@@ -271,13 +271,8 @@ impl Layout {
         self.at(19.0, -8.0, 56.0, 28.0)
     }
 
-    /// Quality button `k` (from 0): x 83 and 28 further on for each, 28 square, its top 8 above `H0`.
-    pub fn quality(&self, k: usize) -> [f64; 4] {
-        self.quality_at(k, false)
-    }
-
-    /// Quality button `k` of a bar, with `plain` its bar without the drop-down: then the buttons start at the drop-down's
-    /// x (19), else at 83 (see [`Bar::plain`]).
+    /// Quality button `k` (from 0), 28 square, its top 8 above `H0`, 28 further on for each: the first at x 83, or in a
+    /// `plain` bar, which has no drop-down, at the drop-down's x (19; see [`Bar::plain`]).
     pub fn quality_at(&self, k: usize, plain: bool) -> [f64; 4] {
         let x = if plain { 19.0 } else { 83.0 };
         self.at(x + 28.0 * k as f64, -8.0, 28.0, 28.0)
@@ -602,8 +597,8 @@ mod tests {
         let layout = Layout::new([100.0, 200.0, 448.0, 584.0], 1.0, 548.0, true, 1016.0);
         assert!(near(layout.frame(), [112.0, 736.0, 424.0, 36.0]));
         assert!(near(layout.dropdown(), [119.0, 740.0, 56.0, 28.0]));
-        assert!(near(layout.quality(0), [183.0, 740.0, 28.0, 28.0]));
-        assert!(near(layout.quality(2), [239.0, 740.0, 28.0, 28.0]));
+        assert!(near(layout.quality_at(0, false), [183.0, 740.0, 28.0, 28.0]));
+        assert!(near(layout.quality_at(2, false), [239.0, 740.0, 28.0, 28.0]));
         assert!(near(layout.green(), [503.0, 740.0, 28.0, 28.0]));
         assert!(near(layout.row(0), [119.0, 768.0, 56.0, 28.0]));
         assert!(near(layout.row(6), [119.0, 936.0, 56.0, 28.0]), "the seventh row, 168 lower");
@@ -614,7 +609,7 @@ mod tests {
         let layout = Layout::new([100.0, 200.0, 672.0, 876.0], 1.5, 548.0, true, 1400.0);
         assert!(near(layout.frame(), [118.0, 1004.0, 636.0, 54.0]));
         assert!(near(layout.dropdown(), [128.5, 1010.0, 84.0, 42.0]));
-        assert!(near(layout.quality(1), [100.0 + 111.0 * 1.5, 1010.0, 42.0, 42.0]));
+        assert!(near(layout.quality_at(1, false), [100.0 + 111.0 * 1.5, 1010.0, 42.0, 42.0]));
         assert!(near(layout.green(), [100.0 + 403.0 * 1.5, 1010.0, 42.0, 42.0]));
         assert!(near(layout.row(1), [128.5, 200.0 + 568.0 * 1.5 + 42.0, 84.0, 42.0]));
     }
@@ -663,8 +658,12 @@ mod tests {
         let bar = Bar::new(Spec::Any);
         let centre = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
         assert_eq!(layout.hit(centre(layout.dropdown()), &bar, 3), Some(Hit::Dropdown));
-        assert_eq!(layout.hit(centre(layout.quality(1)), &bar, 3), Some(Hit::Quality(1)));
-        assert_eq!(layout.hit(centre(layout.quality(3)), &bar, 3), Some(Hit::Frame), "no button beyond the qualities");
+        assert_eq!(layout.hit(centre(layout.quality_at(1, false)), &bar, 3), Some(Hit::Quality(1)));
+        assert_eq!(
+            layout.hit(centre(layout.quality_at(3, false)), &bar, 3),
+            Some(Hit::Frame),
+            "no button beyond the qualities"
+        );
         assert_eq!(layout.hit((20.0, 537.0), &bar, 3), Some(Hit::Frame), "the frame where no button is");
         assert_eq!(layout.hit((5.0, 5.0), &bar, 3), None, "outside");
     }

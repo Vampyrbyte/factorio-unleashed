@@ -1128,7 +1128,7 @@ impl App {
     /// Puts the script's mouse over quality NAME's button of the open quality bar (see `script_bar`). Logs an error,
     /// and the mouse stays, when there is no bar or the quality is not in its list.
     fn script_quality(&mut self, name: &str) {
-        let Some((layout, _)) = self.script_bar() else {
+        let Some((layout, bar)) = self.script_bar() else {
             log::info!("script: error: no quality bar is open, so quality {name} isn't under the mouse");
             return;
         };
@@ -1136,7 +1136,7 @@ impl App {
             log::info!("script: error: the quality bar has no quality {name}, so it isn't under the mouse");
             return;
         };
-        self.script_at(layout.quality(index));
+        self.script_at(layout.quality_at(index, bar.plain));
     }
 
     /// Puts the script's mouse over the quality bar's drop-down, or over a row of its open list. A row needs the list
@@ -1774,8 +1774,6 @@ impl App {
         })
     }
 
-    /// The info box of the item picker under the mouse: a cell's name (an item's, an entity's or a fluid's) or a group's
-    /// tab, placed as the chooser's are. Nothing else has one while the picker is open.
     /// The tooltip of the planner window's part under the mouse: its picker's cell, while the picker is open, else the
     /// window's own (see `planner_window::Open::tip_subject`), over the part's rectangle (a main slot as the character's
     /// window shows it, with no shift).
@@ -1790,6 +1788,10 @@ impl App {
         let window = self.window.as_ref()?;
         let (size, scale) = (renderer.size(), window.scale_factor());
         let hit = open.hit(mouse, size, scale)?;
+        // As in the character's window, the slots have no box while the hand holds something.
+        if matches!(hit, planner_window::Hit::Main(_)) && game.hand.item.is_some() {
+            return None;
+        }
         let subject = open.tip_subject(hit, words, &game.world.main_slots)?;
         let rect = open.hit_rect(hit)?;
         let place = open.window(size, scale);
@@ -1797,6 +1799,8 @@ impl App {
         Some(tooltip::Target { subject, anchor: blueprint_window::to_screen(place, rect), shift })
     }
 
+    /// The info box of the item picker under the mouse: a cell's name (an item's, an entity's or a fluid's) or a group's
+    /// tab, placed as the chooser's are. Nothing else has one while the picker is open.
     fn picker_target(&self, mouse: (f64, f64)) -> Option<tooltip::Target> {
         let open = self.picker.as_ref()?;
         let (_, scale, grid) = self.picker_grid()?;
@@ -1807,7 +1811,7 @@ impl App {
             // A quality's button has its name in a plain line, placed as a cell's box is.
             let name = self.qualities().get(k)?.name.as_str();
             let text = words.ui("", "quality-selection-tooltip").replace("__1__", words.quality(name));
-            let anchor = self.picker_bar_layout()?.quality(k);
+            let anchor = self.picker_bar_layout()?.quality_at(k, open.bar.as_ref()?.plain);
             return Some(tooltip::Target {
                 subject: tooltip::Subject::Title(text),
                 anchor,

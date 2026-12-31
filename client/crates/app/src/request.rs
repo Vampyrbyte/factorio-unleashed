@@ -1505,7 +1505,7 @@ mod tests {
         let list = qualities();
         let ctx = ctx_of(&it, &[], &list);
         let mut o = barred(Some(&request(3, "wood", 5, Some(20))), None);
-        let rect = g.bar_layout().quality(2);
+        let rect = g.bar_layout().quality_at(2, false);
         let at = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
         assert_eq!(o.press(&g, at, true, Instant::now(), &ctx), Outcome::Nothing);
         assert_eq!(
