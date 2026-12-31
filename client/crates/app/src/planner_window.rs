@@ -8,7 +8,7 @@ use unleashed_assets::gui::{FontStyle, GuiDb, ItemPlace, Look, signal_key, signa
 use unleashed_assets::planners::PlannerDb;
 use unleashed_assets::{Layer, Words};
 use unleashed_protocol::{
-    BlueprintIcon, DeconstructionPlan, MapSide, MapThing, Mapping, PlannerBody, PlannerChange, PlannerFilter,
+    BlueprintIcon, DeconstructionPlan, ItemId, MapSide, MapThing, Mapping, PlannerBody, PlannerChange, PlannerFilter,
     PlannerInfo, Role, Side, TileMode,
 };
 use unleashed_render::{Renderer, UiQuad};
@@ -25,6 +25,7 @@ use crate::picker::Source;
 use crate::quality_bar::Spec;
 use crate::settings::{draw_switch, switch_word};
 use crate::text_field::{Allowed, Count, TextField};
+use crate::tooltip::Subject;
 use crate::ui::{Align, BLACK, SLOT_INSET, Ui, WHITE};
 
 /// The window's width, and its height with the character's nine rows of slots. Each further row of the character's
@@ -421,6 +422,45 @@ impl Open {
                 }
                 let x = pair_x(pair) + if side == MapSide::To { SLOT } else { 0.0 };
                 Some([x, MAP_SLOTS_TOP + SLOT * (row - self.scroll) as f64, SLOT, SLOT])
+            }
+            _ => None,
+        }
+    }
+
+    /// The rectangle a hit's tooltip is over, in the window's interface pixels: a header button, a main slot, a place, or
+    /// a row of the open drop-down. None for the other hits.
+    pub fn hit_rect(&self, hit: Hit) -> Option<[f64; 4]> {
+        match hit {
+            Hit::Copy => Some([COPY_X, BUTTON_TOP, BUTTON, BUTTON]),
+            Hit::Export => Some([EXPORT_X, BUTTON_TOP, BUTTON, BUTTON]),
+            Hit::Delete => Some([DELETE_X, BUTTON_TOP, BUTTON, BUTTON]),
+            Hit::Main(n) => Some(main_slot(n)),
+            Hit::Entity(n) | Hit::Tile(n) => self.slot_rect(n, None),
+            Hit::Map(n, side) => self.slot_rect(n, Some(side)),
+            Hit::Row(k) => Some(Self::list_rect(k)),
+            _ => None,
+        }
+    }
+
+    /// What a hit's tooltip shows: a header button's text, the character's item in a main slot (as the character's window
+    /// shows it), a filled place's name by its key (see [`key_subject`]), or a drop-down row's description. `main` is the
+    /// character's main slots. None for a place with nothing in it.
+    pub fn tip_subject(&self, hit: Hit, words: &Words, main: &[Slot]) -> Option<Subject> {
+        match hit {
+            Hit::Copy | Hit::Export | Hit::Delete => {
+                header_tip(hit).map(|key| Subject::Text(words.ui("gui", key).to_string()))
+            }
+            Hit::Main(n) => {
+                main.get((n as usize).checked_sub(1)?)?.as_ref().map(|(item, _)| Subject::Item(item.clone()))
+            }
+            Hit::Entity(n) => key_subject(&self.choice(Pick::Entity(n)).0?, words),
+            Hit::Tile(n) => key_subject(&self.choice(Pick::Tile(n)).0?, words),
+            Hit::Map(n, side) => key_subject(&self.choice(Pick::Map(n, side)).0?, words),
+            Hit::Row(k) => {
+                // A missing word comes back as its key, which is then no text.
+                let key = format!("{}-description", mode_key(*TILE_MODES.get(k)?));
+                let text = words.ui("deconstruction-tile-mode", &key);
+                (text != key).then(|| Subject::Text(text.to_string()))
             }
             _ => None,
         }
@@ -1090,15 +1130,41 @@ fn list_icon<'a>(gui: &'a GuiDb, key: &str) -> &'a [Layer] {
     gui.planners.icons.get(key).or_else(|| gui.signal_icons.get(key)).map_or(&[][..], Vec::as_slice)
 }
 
-/// The word of a tile mode, from the game's `[deconstruction-tile-mode]`.
-fn mode_word(words: &Words, mode: TileMode) -> &str {
-    let key = match mode {
+/// The key of a tile mode's word in `[deconstruction-tile-mode]` (its description has `-description` after it).
+fn mode_key(mode: TileMode) -> &'static str {
+    match mode {
         TileMode::Normal => "normal",
         TileMode::Always => "always",
         TileMode::Never => "never",
         TileMode::Only => "only",
-    };
-    words.ui("deconstruction-tile-mode", key)
+    }
+}
+
+/// The word of a tile mode, from the game's `[deconstruction-tile-mode]`.
+fn mode_word(words: &Words, mode: TileMode) -> &str {
+    words.ui("deconstruction-tile-mode", mode_key(mode))
+}
+
+/// The `[gui]` key of a header button's tooltip: the blueprint window's own tooltips for the same buttons.
+fn header_tip(hit: Hit) -> Option<&'static str> {
+    match hit {
+        Hit::Copy => Some("copy-this"),
+        Hit::Export => Some("export-to-string"),
+        Hit::Delete => Some("destroy-blueprint"),
+        _ => None,
+    }
+}
+
+/// What a place holding the key `key` (`item/NAME`, `entity/NAME` or `tile/NAME`) shows in a tooltip: an item's box, or the
+/// name of an entity or a tile in the language. None for another kind.
+pub fn key_subject(key: &str, words: &Words) -> Option<Subject> {
+    let (kind, name) = signal_parts(key)?;
+    match kind {
+        "item" => Some(Subject::Item(ItemId::normal(name))),
+        "entity" => Some(Subject::Title(words.entity(name).to_string())),
+        "tile" => Some(Subject::Title(words.tile(name).to_string())),
+        _ => None,
+    }
 }
 
 /// Draws the planner's window, and its dialog when it is open, into `out`. `place` and `edit` are the windows' places
@@ -2214,6 +2280,40 @@ mod tests {
             ["entity/fast-belt", "item/speed-module"]
         );
         assert!(places(Pick::Icon(1), &db, None, true).is_empty(), "an icon has no list here");
+    }
+
+    #[test]
+    fn the_tooltips_say_the_header_the_slot_the_place_and_the_mode_as_the_game_does() {
+        let mut words = Words::default();
+        words.ui.insert(("gui".into(), "copy-this".into()), "Copy this".into());
+        words.ui.insert(("deconstruction-tile-mode".into(), "always-description".into()), "Always".into());
+        let open = deco(plan(vec![(1, filter("wooden-chest", None))], vec![]));
+        assert_eq!(open.tip_subject(Hit::Copy, &words, &[]), Some(Subject::Text("Copy this".into())));
+        let main = vec![Some((ItemId::normal("iron-plate"), 5))];
+        assert_eq!(open.tip_subject(Hit::Main(1), &words, &main), Some(Subject::Item(ItemId::normal("iron-plate"))));
+        assert_eq!(open.tip_subject(Hit::Main(2), &words, &main), None, "an empty slot");
+        assert_eq!(open.tip_subject(Hit::Entity(1), &words, &[]), Some(Subject::Title("wooden-chest".into())));
+        assert_eq!(open.tip_subject(Hit::Entity(2), &words, &[]), None, "an empty place");
+        assert_eq!(open.hit_rect(Hit::Copy), Some([776.0, 43.0, 28.0, 28.0]));
+        assert_eq!(open.hit_rect(Hit::Main(1)), Some([24.0, 77.0, 40.0, 40.0]));
+        assert_eq!(open.hit_rect(Hit::Entity(1)), Some([460.0, 223.0, 40.0, 40.0]));
+
+        let mut tiles = deco(plan(vec![], vec![(1, "concrete")]));
+        tiles.tab = Tab::Tiles;
+        tiles.list_open = true;
+        assert_eq!(tiles.tip_subject(Hit::Row(1), &words, &[]), Some(Subject::Text("Always".into())));
+        assert_eq!(tiles.tip_subject(Hit::Row(0), &words, &[]), None, "a row with no description");
+        assert_eq!(tiles.tip_subject(Hit::Tile(1), &words, &[]), Some(Subject::Title("concrete".into())));
+    }
+
+    #[test]
+    fn a_key_is_shown_as_its_item_or_its_name_in_the_language() {
+        let words = Words::default();
+        assert_eq!(key_subject("item/iron-plate", &words), Some(Subject::Item(ItemId::normal("iron-plate"))));
+        assert_eq!(key_subject("entity/pipe", &words), Some(Subject::Title("pipe".into())));
+        assert_eq!(key_subject("tile/concrete", &words), Some(Subject::Title("concrete".into())));
+        assert_eq!(key_subject("fluid/water", &words), None, "another kind");
+        assert_eq!(key_subject("pipe", &words), None, "no kind");
     }
 
     #[test]

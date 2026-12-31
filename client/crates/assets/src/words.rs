@@ -39,6 +39,8 @@ pub struct Words {
     pub technologies: HashMap<String, Word>,
     /// Quality prototypes' names (the `quality` kind of the dump).
     pub qualities: HashMap<String, Word>,
+    /// Tile prototypes' names (the `tile` kind of the dump).
+    pub tiles: HashMap<String, Word>,
     pub ui: HashMap<(String, String), String>,
 }
 
@@ -93,6 +95,7 @@ impl Words {
             entities: kind_words(value, "entity", &linked),
             technologies: kind_words(value, "technology", &linked),
             qualities: kind_words(value, "quality", &linked),
+            tiles: kind_words(value, "tile", &linked),
             ui: HashMap::new(),
         }
     }
@@ -120,6 +123,11 @@ impl Words {
     /// An entity prototype's name in the language, or `name` itself when there is none.
     pub fn entity<'a>(&'a self, name: &'a str) -> &'a str {
         self.entities.get(name).map_or(name, |w| w.name.as_str())
+    }
+
+    /// A tile prototype's name in the language, or `name` itself when there is none.
+    pub fn tile<'a>(&'a self, name: &'a str) -> &'a str {
+        self.tiles.get(name).map_or(name, |w| w.name.as_str())
     }
 
     /// A technology's name in the language, or `name` itself when there is none.
@@ -246,7 +254,8 @@ mod tests {
             "fluid": {"names": {"water": "Water"}, "descriptions": {}},
             "item-group": {"names": {"logistics": "Logistics"}, "descriptions": {}},
             "entity": {"names": {"pipe": "Pipe", "chest": 7}, "descriptions": {"chest": "Holds [item=gear]."}},
-            "technology": {"names": {"automation-2": "Automation 2"}, "descriptions": {}}
+            "technology": {"names": {"automation-2": "Automation 2"}, "descriptions": {}},
+            "tile": {"names": {"concrete": "Concrete"}, "descriptions": {}}
         })
     }
 
@@ -268,6 +277,8 @@ mod tests {
         assert_eq!(words.entities["chest"].description, "Holds Gear.");
         assert_eq!(words.technology("automation-2"), "Automation 2");
         assert_eq!(words.technology("pipe"), "pipe", "no technology: the name asked for");
+        assert_eq!(words.tile("concrete"), "Concrete");
+        assert_eq!(words.tile("pipe"), "pipe", "an entity's name is not a tile's");
     }
 
     #[test]

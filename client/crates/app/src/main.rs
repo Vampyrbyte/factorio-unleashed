@@ -1735,6 +1735,27 @@ impl App {
 
     /// The info box of the item picker under the mouse: a cell's name (an item's, an entity's or a fluid's) or a group's
     /// tab, placed as the chooser's are. Nothing else has one while the picker is open.
+    /// The tooltip of the planner window's part under the mouse: its picker's cell, while the picker is open, else the
+    /// window's own (see `planner_window::Open::tip_subject`), over the part's rectangle (a main slot as the character's
+    /// window shows it, with no shift).
+    fn planner_target(&self, mouse: (f64, f64)) -> Option<tooltip::Target> {
+        if self.picker.is_some() {
+            return self.picker_target(mouse);
+        }
+        let open = self.planner.as_ref()?;
+        let game = self.game.as_ref()?;
+        let words = game.words()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let (size, scale) = (renderer.size(), window.scale_factor());
+        let hit = open.hit(mouse, size, scale)?;
+        let subject = open.tip_subject(hit, words, &game.world.main_slots)?;
+        let rect = open.hit_rect(hit)?;
+        let place = open.window(size, scale);
+        let shift = if matches!(hit, planner_window::Hit::Main(_)) { 0.0 } else { tooltip::SLOT_SHIFT * scale };
+        Some(tooltip::Target { subject, anchor: blueprint_window::to_screen(place, rect), shift })
+    }
+
     fn picker_target(&self, mouse: (f64, f64)) -> Option<tooltip::Target> {
         let open = self.picker.as_ref()?;
         let (_, scale, grid) = self.picker_grid()?;
@@ -1761,11 +1782,13 @@ impl App {
                     picker::Source::Items => tooltip::Subject::Item(ItemId::normal(name)),
                     picker::Source::Targets => tooltip::Subject::Title(words.entity(name).to_string()),
                     picker::Source::Fluids => tooltip::Subject::Title(words.fluid(name).to_string()),
-                    picker::Source::Signals
-                    | picker::Source::PlannerEntities
+                    picker::Source::PlannerEntities
                     | picker::Source::PlannerTiles
                     | picker::Source::UpgradeFrom
-                    | picker::Source::UpgradeTo => match unleashed_assets::gui::signal_parts(name) {
+                    | picker::Source::UpgradeTo => {
+                        planner_window::key_subject(name, words).unwrap_or_else(|| tooltip::Subject::Title(name.into()))
+                    }
+                    picker::Source::Signals => match unleashed_assets::gui::signal_parts(name) {
                         Some(("item", item)) => tooltip::Subject::Item(ItemId::normal(item)),
                         Some(("fluid", fluid)) => tooltip::Subject::Title(words.fluid(fluid).to_string()),
                         // The words don't name virtual signals yet, so the signal's own name is shown.
@@ -3543,9 +3566,9 @@ impl App {
         if self.blueprint.is_some() {
             return if self.cursor_inside { self.blueprint_target((self.cursor.x, self.cursor.y)) } else { None };
         }
-        // The planner window's tooltips come with its pickers.
+        // The planner window has its own tooltips, as the blueprint window has.
         if self.planner.is_some() {
-            return None;
+            return if self.cursor_inside { self.planner_target((self.cursor.x, self.cursor.y)) } else { None };
         }
         let game = self.game.as_ref()?;
         if game.hand.item.is_some() || !self.cursor_inside {
