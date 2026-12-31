@@ -28,8 +28,9 @@ pub struct PlannerDb {
     pub entities: Vec<ItemPlace>,
     /// The tiles a tile filter can take: minable, not hidden, and laid by an item or by their own `placeable_by`.
     pub tiles: Vec<ItemPlace>,
-    /// The icon of every entity and tile that the lists use, and of every entity of `upgrades`, by its
-    /// [`signal_key`] (`entity/...`, `tile/...`). Modules are not here: their icons are in `GuiDb::signal_icons`.
+    /// The icons of the entities and tiles, by [`signal_key`] (`entity/...`, `tile/...`): the lists' own, and also the
+    /// hidden ones, the entities with a `deconstruction_alternative` and the tiles no item lays, because a planner may
+    /// hold them already. Modules are not here: their icons are in `GuiDb::signal_icons`.
     pub icons: HashMap<String, Vec<Layer>>,
     /// What an upgrade planner can place, sorted by key: the entities a player can place (keyed `entity/...`) and
     /// the modules (keyed `item/...`).
@@ -274,7 +275,7 @@ mod tests {
                 "am-hidden-item": {"stack_size": 50, "place_result": "am-hidden", "hidden": true},
                 "mach-a-item": {"stack_size": 50, "place_result": "mach-a"},
                 "mach-b-item": {"stack_size": 50, "place_result": "mach-b"},
-                "own-item": {"stack_size": 50, "place_result": "mach-own"},
+                "own-item": {"stack_size": 50, "icon": icon, "place_result": "mach-own"},
                 "default-item": {"stack_size": 50, "place_result": "mach-default"},
                 "no-icon-item": {"stack_size": 50, "place_result": "no-icon"},
                 "chest-a-item": {"stack_size": 50, "place_result": "chest-a"},
@@ -328,7 +329,7 @@ mod tests {
                 "floor": {"minable": {}, "subgroup": "terrain", "order": "a"},
                 "no-item-tile": {"minable": {}, "icon": icon},
                 "hidden-tile": {"minable": {}, "icon": icon, "hidden": true},
-                "own-placed": {"minable": {}, "icon": icon, "placeable_by": {"item": "own-item", "count": 1}}
+                "own-placed": {"minable": {}, "placeable_by": {"item": "own-item", "count": 1}}
             }
         })
     }
@@ -385,6 +386,7 @@ mod tests {
         let floor = db.tiles.iter().find(|p| p.name == "floor").unwrap();
         assert_eq!((floor.subgroup.as_str(), floor.order.as_str()), ("terrain", "a"));
         assert!(db.icons.contains_key("tile/floor"), "a tile with no icon of its own takes its laying item's");
+        assert!(db.icons.contains_key("tile/own-placed"), "its picture is that of the item it names");
         let own = db.tiles.iter().find(|p| p.name == "own-placed").unwrap();
         assert_eq!(own.subgroup, "other", "a tile with no subgroup is other");
         assert!(db.icons.contains_key("tile/no-item-tile"), "a tile in no list keeps its icon");
