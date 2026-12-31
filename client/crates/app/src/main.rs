@@ -67,6 +67,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use blueprint_window::Outcome as BlueprintOutcome;
 use glam::DVec2;
+use planner_window::Outcome as PlannerOutcome;
 use unleashed_assets::DeathWords;
 use unleashed_protocol::{
     Amount, BlueprintIcon, BlueprintOk, Command, Filter, Grid, ItemId, QualityInfo, Role, Target,
@@ -463,6 +464,12 @@ struct App {
     group: Option<group::Open>,
     /// The blueprint window, while it is open (see `blueprint_window`).
     blueprint: Option<blueprint_window::Open>,
+    /// The planner window (a deconstruction or upgrade planner), while it is open (see `planner_window`).
+    planner: Option<planner_window::Open>,
+    /// A planner window's request on its way: its window opens with the answer for its number.
+    planner_ask: Option<PlannerAsk>,
+    /// The planner window's quads, drawn again each frame while it is open.
+    planner_quads: Vec<UiQuad>,
     /// The last blueprint window request sent (`bp_open`): its answer must have its number.
     blueprint_ask: Option<BlueprintAsk>,
     /// The number the next blueprint window request gets.
@@ -524,6 +531,13 @@ enum DialogRoute {
 struct BlueprintAsk {
     q: u32,
     slot: i32,
+}
+
+/// A planner window's request on its way: its number, the planner's main slot and its item's name (the window's title).
+#[derive(Debug, Clone)]
+struct PlannerAsk {
+    q: u32,
+    item: String,
 }
 
 /// The blueprint window's preview for a frame: the panel over the interface's first `after` quads (those of the
@@ -643,6 +657,9 @@ impl App {
             blueprint_back: false,
             dialog_quads: Vec::new(),
             blueprint_quads: Vec::new(),
+            planner: None,
+            planner_ask: None,
+            planner_quads: Vec::new(),
             notice: None,
             chest_aiming: false,
             equipment_unit: None,
@@ -2755,6 +2772,8 @@ impl App {
                 // The blueprint window is drawn again each frame while it is open, so it counts as changed like the dialogs.
                 let blueprint_was = !self.blueprint_quads.is_empty();
                 self.blueprint_quads.clear();
+                let planner_was = !self.planner_quads.is_empty();
+                self.planner_quads.clear();
                 let cursor = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
                 // The dialog's quality bar takes the mouse before the picker under it (its open list is over the grid).
                 let request_bar_hit = match (self.request.as_ref(), request_view.as_ref(), cursor) {
@@ -2838,6 +2857,29 @@ impl App {
                         &mut self.blueprint_quads,
                     );
                 }
+                if let (Some(open), Some(gui), Some(words)) = (self.planner.as_mut(), game.gui_db(), game.words()) {
+                    let size = renderer.size();
+                    let scale = window.scale_factor();
+                    let hit = cursor.and_then(|p| open.hit(p, size, scale));
+                    open.measure(ui, gui, words);
+                    let place = open.window(size, scale);
+                    let edit = planner_window::edit_place(size, scale);
+                    let stack = game.hand.stack;
+                    planner_window::draw(
+                        ui,
+                        renderer,
+                        gui,
+                        words,
+                        open,
+                        &game.world.main_slots,
+                        stack,
+                        place,
+                        edit,
+                        hit,
+                        None,
+                        &mut self.planner_quads,
+                    );
+                }
                 if let (Some(notice), Some(gui)) = (self.notice.as_ref(), game.gui_db()) {
                     ui::draw_notice(
                         ui,
@@ -2850,6 +2892,7 @@ impl App {
                     );
                 }
                 changed |= blueprint_was || !self.blueprint_quads.is_empty();
+                changed |= planner_was || !self.planner_quads.is_empty();
                 changed |= dialog_was
                     || !self.request_quads.is_empty()
                     || !self.request_list.is_empty()
@@ -3464,6 +3507,10 @@ impl App {
         if self.blueprint.is_some() {
             return if self.cursor_inside { self.blueprint_target((self.cursor.x, self.cursor.y)) } else { None };
         }
+        // The planner window's tooltips come with its pickers.
+        if self.planner.is_some() {
+            return None;
+        }
         let game = self.game.as_ref()?;
         if game.hand.item.is_some() || !self.cursor_inside {
             return None;
@@ -3696,7 +3743,7 @@ impl App {
     /// Whether a window of the interface is open and can be seen (the character's or the chest's): then it has the mouse
     /// everywhere.
     fn window_covers(&self) -> bool {
-        self.character_covers() || self.chest_screen().is_some() || self.blueprint.is_some()
+        self.character_covers() || self.chest_screen().is_some() || self.blueprint.is_some() || self.planner.is_some()
     }
 
     /// Closes the chest window from the client's side (its close button, E, Escape, or the screen's silence): sends
@@ -4264,6 +4311,7 @@ impl App {
         if gone {
             self.blueprint_ask = None;
             self.end_blueprint();
+            self.end_planner();
             return;
         }
         let asked = self.game.as_mut().and_then(|g| g.area.ask.take());
@@ -4275,6 +4323,7 @@ impl App {
             self.blueprint_answer(ok);
         }
         self.blueprint_open_when_ready();
+        self.planner_frame();
         // The name and the green button's word are measured as soon as the window and its fonts are there, so that a
         // click before the first drawn frame counts (see `Open::measure`).
         let game = self.game.as_ref();
@@ -4303,9 +4352,10 @@ impl App {
             self.blueprint_outcome(open, outcome, true);
             return;
         }
+        // A refused copy of a planner holds its tool at slot -1 as well (see `planner_outcome`).
         if ok.refused
             && let Some(game) = self.game.as_mut()
-            && game.area.held == Some(Held::Tool(Tool::Blueprint))
+            && matches!(game.area.held, Some(Held::Tool(Tool::Blueprint | Tool::Deconstruct | Tool::Upgrade)))
             && game.area.slot == -1
             && game.area.print.is_none()
         {
@@ -4377,15 +4427,19 @@ impl App {
             .collect();
         let items = if parts.is_empty() { String::new() } else { format!(", {}", parts.join(", ")) };
         log::info!("blueprint window: slot {} {:?}{items}", open.slot, open.info.name);
-        self.blueprint_back = self.inventory.is_open();
-        if self.chest_session.open_unit().is_some() || self.chest_screen().is_some() {
-            self.blueprint_back = false;
-            self.close_chest();
+        // A window that replaces the planner's (or another blueprint's) keeps whether the character's window comes back.
+        if self.blueprint.is_none() && self.planner.is_none() {
+            self.blueprint_back = self.inventory.is_open();
+            if self.chest_session.open_unit().is_some() || self.chest_screen().is_some() {
+                self.blueprint_back = false;
+                self.close_chest();
+            }
+            self.close_window();
         }
-        self.close_window();
         self.request = None;
         self.group = None;
         self.picker = None;
+        self.planner = None;
         self.blueprint = Some(open);
     }
 
@@ -4551,11 +4605,14 @@ impl App {
             .and_then(Option::as_ref)
             .map(|(item, _)| item.clone());
         let Some(item) = item else { return false };
-        if game.planner_kind(&item) != Some(unleashed_assets::building::PlannerKind::Blueprint) {
-            return false;
-        }
+        let Some(kind) = game.planner_kind(&item) else { return false };
+        let name = item.name().to_string();
         let Ok(slot) = i32::try_from(slot) else { return false };
-        self.blueprint_request(slot);
+        if kind == unleashed_assets::building::PlannerKind::Blueprint {
+            self.blueprint_request(slot);
+        } else {
+            self.planner_request(slot, name);
+        }
         true
     }
 
@@ -4580,9 +4637,170 @@ impl App {
         self.script_at(blueprint_window::to_screen(place, rect));
     }
 
+    /// Asks the bridge for the window of the planner in `slot` (`pl_open`), whose item is `item`. The window opens with
+    /// the answer for the request's number, as the blueprint's does.
+    fn planner_request(&mut self, slot: i32, item: String) {
+        let q = self.blueprint_next;
+        self.blueprint_next += 1;
+        self.planner_ask = Some(PlannerAsk { q, item });
+        self.blueprint_send(Command::PlannerOpen { q, slot });
+    }
+
+    /// The next request number, for a command whose answer is not waited for by a window (a change or a copy).
+    fn next_request(&mut self) -> u32 {
+        let q = self.blueprint_next;
+        self.blueprint_next += 1;
+        q
+    }
+
+    /// The planner window's share of a frame: an answer (`plw`) for the request opens the window (a missing planner opens
+    /// nothing); one for the open window answers it, and a missing planner closes it.
+    fn planner_frame(&mut self) {
+        let Some(info) = self.game.as_mut().and_then(|g| g.planner_info.take()) else { return };
+        if self.planner_ask.as_ref().is_some_and(|ask| ask.q == info.q) {
+            let Some(ask) = self.planner_ask.take() else { return };
+            if info.missing {
+                return;
+            }
+            let slots = self.game.as_ref().map_or(0, |g| g.world.main_slots.len());
+            let open = planner_window::Open::new(*info, ask.item, u32::try_from(slots).unwrap_or(0));
+            self.planner_show(open);
+        } else if let Some(open) = self.planner.as_mut()
+            && !open.answer(*info)
+        {
+            self.planner = None;
+            self.planner_back();
+        }
+    }
+
+    /// Shows the planner window: the character's window and a chest's close first, as the blueprint's does (a window
+    /// that replaces another keeps whether the character's comes back), and the other dialogs go.
+    fn planner_show(&mut self, open: planner_window::Open) {
+        if self.blueprint.is_none() && self.planner.is_none() {
+            self.blueprint_back = self.inventory.is_open();
+            if self.chest_session.open_unit().is_some() || self.chest_screen().is_some() {
+                self.blueprint_back = false;
+                self.close_chest();
+            }
+            self.close_window();
+        }
+        self.request = None;
+        self.group = None;
+        self.picker = None;
+        self.blueprint = None;
+        self.planner = Some(open);
+    }
+
+    /// Drops the planner window without a command (the character died, or a new session began).
+    fn end_planner(&mut self) {
+        self.planner_ask = None;
+        if self.planner.take().is_some() {
+            log::info!("planner window: closed");
+        }
+    }
+
+    /// The character's window comes back after the planner window closes, when it was open before.
+    fn planner_back(&mut self) {
+        if self.blueprint_back {
+            self.inventory.set_open(true);
+        }
+        log::info!("planner window: closed");
+    }
+
+    /// A press in the planner window, with `button`: the window's outcome of it.
+    fn planner_press(&mut self, button: MouseButton) {
+        let Some(mut open) = self.planner.take() else { return };
+        let point = (self.cursor.x, self.cursor.y);
+        let (Some(renderer), Some(window)) = (self.renderer.as_ref(), self.window.as_ref()) else {
+            self.planner = Some(open);
+            return;
+        };
+        let (screen, scale) = (renderer.size(), window.scale_factor());
+        let hit = open.hit(point, screen, scale);
+        let outcome = open.press(hit, button);
+        self.planner_outcome(open, outcome, button);
+    }
+
+    /// What the planner window does with its outcome (see `planner_window::Outcome`). `button` is the press that made it.
+    fn planner_outcome(&mut self, open: planner_window::Open, outcome: PlannerOutcome, button: MouseButton) {
+        match outcome {
+            PlannerOutcome::Nothing | PlannerOutcome::Pick(_) => self.planner = Some(open),
+            PlannerOutcome::Main(n) => {
+                self.planner = Some(open);
+                self.window_slot(button, (Role::Main, n));
+            }
+            PlannerOutcome::Set(change) => {
+                let q = self.next_request();
+                self.blueprint_send(Command::PlannerSet { q, slot: open.slot, change });
+                self.planner = Some(open);
+            }
+            PlannerOutcome::Copy => {
+                let tool = if open.is_upgrade() { Tool::Upgrade } else { Tool::Deconstruct };
+                let (q, slot) = (self.next_request(), open.slot);
+                self.hand_home();
+                let put = self.game.as_mut().and_then(|g| g.area.begin_planner_copy(tool));
+                if let Some(put) = put {
+                    self.blueprint_send(put);
+                }
+                self.blueprint_send(Command::PlannerCopy { q, slot });
+                self.planner_back();
+            }
+            PlannerOutcome::Delete => {
+                self.blueprint_send(Command::BlueprintDelete { slot: open.slot });
+                self.planner_back();
+            }
+            PlannerOutcome::Close => self.planner_back(),
+        }
+    }
+
+    /// The planner window's share of an input, while it is open: the mouse presses, the wheel over it, Escape, Enter and
+    /// the open-character key (which closes the window, unless a field types).
+    fn planner_take(&mut self, input: Input, mods: Mods) {
+        match input {
+            Input::Mouse(button) => self.planner_press(button),
+            Input::WheelUp | Input::WheelDown => {
+                // Wheel up is negative for the window's scroll (see `planner_window::Open::wheel`).
+                let steps = -request::notch(input == Input::WheelDown);
+                let point = (self.cursor.x, self.cursor.y);
+                let over = self.planner_hit(point).is_some_and(|hit| !matches!(hit, planner_window::Hit::Main(_)));
+                if let Some(open) = self.planner.as_mut().filter(|_| over) {
+                    open.wheel(steps);
+                }
+            }
+            Input::Key(KeyCode::Escape) => {
+                if let Some(mut open) = self.planner.take() {
+                    let outcome = open.escape();
+                    self.planner_outcome(open, outcome, MouseButton::Left);
+                }
+            }
+            Input::Key(KeyCode::Enter | KeyCode::NumpadEnter) => {
+                if let Some(mut open) = self.planner.take() {
+                    let outcome = open.enter();
+                    self.planner_outcome(open, outcome, MouseButton::Left);
+                }
+            }
+            Input::Key(_)
+                if self.keybinds.pressed(Control::OpenCharacter, input, mods)
+                    && self.planner.as_ref().is_some_and(|open| !open.typing()) =>
+            {
+                self.planner = None;
+                self.planner_back();
+            }
+            _ => {}
+        }
+    }
+
+    /// What the planner window's hit is at a screen point, for the window placed as it is drawn.
+    fn planner_hit(&self, point: (f64, f64)) -> Option<planner_window::Hit> {
+        let open = self.planner.as_ref()?;
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        open.hit(point, renderer.size(), window.scale_factor())
+    }
+
     /// Whether a dialog (the "Set request" or the group one) is open.
     fn dialog_open(&self) -> bool {
-        self.request.is_some() || self.group.is_some() || self.blueprint.is_some()
+        self.request.is_some() || self.group.is_some() || self.blueprint.is_some() || self.planner.is_some()
     }
 
     /// Whether an open dialog has a field the keyboard is in, so that typed text goes to it.
@@ -4590,6 +4808,7 @@ impl App {
         self.request.as_ref().is_some_and(|r| r.focus.is_some())
             || self.group.as_ref().is_some_and(|g| g.focus.is_some())
             || self.blueprint.as_ref().is_some_and(|b| b.typing())
+            || self.planner.as_ref().is_some_and(|p| p.typing())
     }
 
     /// The open dialogs' share of a mouse button, wheel or key (see [`dialog_route`]). While a dialog is open it has the
@@ -4622,6 +4841,10 @@ impl App {
         // The blueprint window is asked first; its signal picker has everything while it is open.
         if self.blueprint.is_some() {
             self.blueprint_take(input, mods);
+            return;
+        }
+        if self.planner.is_some() {
+            self.planner_take(input, mods);
             return;
         }
         match input {
@@ -4688,6 +4911,8 @@ impl App {
         if code == Some(KeyCode::Backspace) {
             if let Some(open) = self.blueprint.as_mut() {
                 open.backspace();
+            } else if let Some(open) = self.planner.as_mut() {
+                open.backspace();
             } else if let Some(open) = self.request.as_mut() {
                 open.backspace();
             } else if let Some(open) = self.group.as_mut() {
@@ -4707,6 +4932,9 @@ impl App {
         }
         // The open-character key is the window's to confirm when no field types: then nothing is typed (its `typed`).
         if let Some(open) = self.blueprint.as_mut() {
+            return open.typed(typed);
+        }
+        if let Some(open) = self.planner.as_mut() {
             return open.typed(typed);
         }
         if let Some(open) = self.request.as_mut() {

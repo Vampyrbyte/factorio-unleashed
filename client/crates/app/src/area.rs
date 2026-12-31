@@ -788,6 +788,16 @@ impl AreaHand {
         command
     }
 
+    /// Holds the copy of a planner as `begin_copy` holds a blueprint's: `tool` is the planner's own tool (deconstruction
+    /// or upgrade), so that the hand shows its picture. The copy comes in with the planner's answer.
+    pub fn begin_planner_copy(&mut self, tool: Tool) -> Option<Command> {
+        let command = self.put_away();
+        self.held = Some(Held::Tool(tool));
+        self.slot = -1;
+        self.keep = true;
+        command
+    }
+
     /// Turns the held copy a quarter (`reverse`: the other way). Returns whether there was a copy to turn.
     pub fn rotate(&mut self, reverse: bool) -> bool {
         if !self.holds_clip() {
@@ -1620,6 +1630,17 @@ mod tests {
             (hand.held, hand.slot, hand.keep, hand.window),
             (Some(Held::Tool(Tool::Blueprint)), -1, true, false)
         );
+    }
+
+    #[test]
+    fn begin_planner_copy_holds_the_planners_own_tool_at_slot_minus_one() {
+        let mut hand = AreaHand::default();
+        hand.forget();
+        assert_eq!(hand.begin_planner_copy(Tool::Upgrade), None);
+        assert_eq!((hand.held, hand.slot, hand.keep), (Some(Held::Tool(Tool::Upgrade)), -1, true));
+        hand.forget();
+        assert_eq!(hand.begin_planner_copy(Tool::Deconstruct), None);
+        assert_eq!(hand.held, Some(Held::Tool(Tool::Deconstruct)));
     }
 
     #[test]
