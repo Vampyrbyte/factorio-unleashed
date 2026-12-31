@@ -79,7 +79,7 @@ const TREES_HIT_TOP: f64 = 85.0;
 const TREES_HIT_HEIGHT: f64 = 18.0;
 /// The dark strip behind the tabs, from y 127 to 176, with the tabs 36 high from y 140: "Entities" at x 460 (83
 /// wide) and "Tiles" at x 545 (82 wide).
-const STRIP: [f64; 4] = [CONTENT_X, 127.0, 400.0, 49.0];
+const STRIP: [f64; 4] = [RIGHT_X, 127.0, PANEL_WIDTH, 49.0];
 const TAB_TOP: f64 = 140.0;
 const TAB_HEIGHT: f64 = 36.0;
 const TABS: [(Tab, f64, f64); 2] = [(Tab::Entities, 460.0, 83.0), (Tab::Tiles, 545.0, 82.0)];
@@ -1469,7 +1469,7 @@ impl<'a> Paint<'a, '_> {
         for (kind, x, w) in TABS {
             let rect = [x, TAB_TOP, w, TAB_HEIGHT];
             let hovered = self.hit == Some(Hit::Tab(kind));
-            if let Some(style) = gui.buttons.get("filter_group_button_tab_slightly_larger") {
+            if let Some(style) = gui.buttons.get("tab") {
                 let look = if kind == tab {
                     &style.selected
                 } else if hovered {
@@ -1480,10 +1480,13 @@ impl<'a> Paint<'a, '_> {
                 self.plain(look, rect);
                 if let Some(font) = gui.fonts.get(&style.font) {
                     let key = if kind == Tab::Entities { "entities" } else { "tiles" };
-                    let at = self.point(x + w / 2.0, TAB_TOP + TAB_HEIGHT / 2.0);
-                    let colour = word_colour(&style.font_colours, false, hovered);
-                    let text = words.ui("gui-deconstruction", key);
-                    inventory::label(self.ui, self.renderer, self.out, font, at, text, colour, s);
+                    let colour = if kind == tab {
+                        style.font_colours.selected.unwrap_or(WHITE)
+                    } else {
+                        word_colour(&style.font_colours, false, hovered)
+                    };
+                    let at = [x + w / 2.0, TAB_TOP + TAB_HEIGHT / 2.0];
+                    self.text(font, at, Align::Centre, colour, words.ui("gui-deconstruction", key));
                 }
             }
         }
@@ -1542,7 +1545,7 @@ impl<'a> Paint<'a, '_> {
             self.text(font, [DROPDOWN[0] + 8.0, SWITCH_MIDDLE], Align::Left, colour, text);
         }
         if let Some(arrow) = gui.dropdown_arrow.as_ref() {
-            let at = self.screen([DROPDOWN[0] + 36.0, DROPDOWN[1], 16.0, DROPDOWN[3]]);
+            let at = self.screen([DROPDOWN[0] + DROPDOWN[2] - 24.0, DROPDOWN[1], 16.0, DROPDOWN[3]]);
             inventory::centred(self.ui, self.out, &inventory::fit(arrow, 16.0), at, self.place.1, 1.0);
         }
     }

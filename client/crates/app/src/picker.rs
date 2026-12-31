@@ -88,14 +88,15 @@ pub fn icons(source: Source, gui: &GuiDb) -> &HashMap<String, Vec<Layer>> {
 }
 
 /// The places of a picker of `source` whose pages are `pages`: the tab rows (none for the fluids and the tiles, which
-/// are one group, and none for an empty list) and the rows in view, the most any of its groups has (at most ten; at
-/// least five for the fluids, the tiles and an empty list).
+/// are one group, for an empty list, and for upgrades that are all in one group) and the rows in view, the most any of
+/// its groups has (at most ten; at least five where there is no tab row).
 pub fn shape(source: Source, pages: &[Page]) -> Shape {
     let rows = pages.iter().map(|page| page.rows.len()).max().unwrap_or(0).min(VISIBLE_ROWS);
     if pages.is_empty() {
         return Shape { tab_rows: 0, rows: FLUID_ROWS };
     }
     match source {
+        Source::UpgradeTo if pages.len() == 1 => Shape { tab_rows: 0, rows: rows.max(FLUID_ROWS) },
         Source::Fluids | Source::PlannerTiles => Shape { tab_rows: 0, rows: rows.max(FLUID_ROWS) },
         Source::Items
         | Source::Targets
@@ -619,6 +620,11 @@ mod tests {
         assert_eq!((empty.tab_rows, empty.rows), (0, 5));
         let entities = items_of(vec![place("wooden-chest", "storage", "storage", "a")]);
         assert_eq!(shape(Source::PlannerEntities, entities.pages()).tab_rows, 1);
+        assert_eq!(
+            shape(Source::UpgradeTo, entities.pages()),
+            Shape { tab_rows: 0, rows: 5 },
+            "one group has no tab row"
+        );
     }
 
     #[test]
