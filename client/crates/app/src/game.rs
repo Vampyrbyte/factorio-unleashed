@@ -6,24 +6,31 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use glam::DVec2;
-use unleashed_assets::building::{BuildDb, BuildProto, PreviewTints, ROLLING_STOCK};
+use unleashed_assets::building::{BuildDb, BuildProto, PlannerKind, PreviewTints, ROLLING_STOCK};
 use unleashed_assets::collision::BoxTiles;
 use unleashed_assets::{
     BeltShape, CapsuleLook, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose,
 };
 use unleashed_protocol::{
-    BeltSimMsg, Command, Connection, FIXED_ONE, FloorItem, Flying, GunSlot, Guns, HeldStack, NetEvent, ServerMsg, Shot,
-    Target,
+    BeltSimMsg, Clip, ClipEntity, Command, Connection, EntityRecord, FIXED_ONE, FloorItem, Flying, GunSlot, Guns,
+    HeldStack, ItemId, NetEvent, Role, ServerMsg, Shot, Target,
 };
-use unleashed_render::{BoxInstance, Lighting, Renderer, SpriteInstance, WaterTile};
+use unleashed_render::{
+    BoxInstance, Lighting, Renderer, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
+    WaterTile,
+};
 use unleashed_world::motion::{Pose, Predicted, Sample, Tracks};
+use unleashed_world::walk::Rect;
 use unleashed_world::walk::{WalkPredictor, Walker};
 use unleashed_world::{CHUNK_SIZE, Chunk, Entity, EntityProto, PlayerState, World};
 
+use crate::alt_icons;
+use crate::area::{self, AreaHand, Flips, Floor, Held, Thing, Tool};
 use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
-use crate::control::FastDrag;
+use crate::blueprint_window::{self, Part, PreviewThing};
+use crate::control::{FastDrag, same_entity};
 use crate::effects::{DrawnExplosion, DrawnProjectile, Effects, PROJECTILE_LAG};
 use crate::floor_brush::{self, FloorVerdict};
 use crate::graphics::{
@@ -31,18 +38,18 @@ use crate::graphics::{
     position_variation, splitter_tiles, stack_offsets,
 };
 use crate::ground::{NearGround, blocking_ids};
-use crate::hand::{Hand, Pipette, Slot, count, held_slot};
+use crate::hand::{Hand, HandStack, Pipette, Slot, Slots, count};
 use crate::health_bar;
 use crate::highlight;
 use crate::inserters::{ArmSpec, Event, HandLook, Hands};
-use crate::joints::{E, Joints, N, S, W, heat_pipe_piece, pipe_piece, sides_led_into, wall_piece};
+use crate::joints::{E, Joints, N, S, W, heat_pipe_piece, pipe_piece, side_towards, sides_led_into, wall_piece};
 use crate::lighting::{self, LitLamp};
 use crate::machines::{MachineLook, gate_frame};
 use crate::movers::{Aim, GunPose, MoverLook, aim_orientation, gun_pose, mover_look};
 use crate::particles::{DrawnParticle, Particles, SpawnAt, foot_event, footprint_spawn, particle_seed, turned};
-use crate::pick::{self, Picked};
+use crate::pick::{self, DrawnCar, Picked};
 use crate::place_spots;
-use crate::placement::{self, Builder, Preview, Verdict};
+use crate::placement::{self, Builder, Nearby, Preview, Verdict};
 use crate::smoke::{DrawnPuff, Emitter, Smoke};
 use crate::underground_hand;
 use crate::undo_order::UndoOrder;
@@ -64,6 +71,13 @@ enum Reveal {
         connected_at: Option<std::time::Instant>,
     },
     Shown,
+}
+
+impl Reveal {
+    /// Whether the first view has been shown.
+    fn shown(&self) -> bool {
+        matches!(self, Reveal::Shown)
+    }
 }
 
 /// The longest the first view is held back.
@@ -93,7 +107,7 @@ type SpotCache = (String, [i64; 4], u64, Vec<[f64; 2]>);
 #[derive(Debug, Clone, PartialEq)]
 pub struct FloorPreview {
     /// The item in the hand.
-    pub item: String,
+    pub item: ItemId,
     /// The tile it lays: the other one when turned.
     pub tile: String,
     pub turned: bool,
@@ -101,6 +115,8 @@ pub struct FloorPreview {
     pub n: u32,
     /// The brush's north-west tile.
     pub origin: [i64; 2],
+    /// The builds are ghosts: nothing is out of reach.
+    pub ghost: bool,
     /// Each tile under the brush with its verdict. A tile the client doesn't know (its chunk isn't loaded) is
     /// left out.
     pub tiles: Vec<([i64; 2], FloorVerdict)>,
@@ -194,23 +210,50 @@ pub struct Game {
     walk: WalkPredictor,
     /// The client plays (sends input and predicts): false for `--spectate` and offscreen.
     pub playing: bool,
+    /// Alt mode, switched by the show-info key (see `keybinds::AltKey`). Off at the start. What it shows is drawn by
+    /// the quality marks.
+    pub alt_mode: bool,
+    /// How many times Alt mode has been turned on: the `g` the bridge answers with (see [`Game::set_alt_mode`]).
+    alt_turnings: u32,
+    /// Paces the log line that counts the buildings with Alt-mode icons (see `alt_icons::CountLog`).
+    alt_log: alt_icons::CountLog,
     /// The entity the cursor is on, boxed in the scene (set by the app each frame).
     pub hovered: Option<Picked>,
     /// What the hand holds to build with (the quickbar, pipette, rotate and flip; see `hand`).
     pub hand: Hand,
+    /// The area tools in the hand: a drag, the copy held to paste, and the copy the bridge answered with (see `area`).
+    pub area: AreaHand,
+    /// The blueprint window's contents (`bpw`) as they came, until its window opens or the request is dropped.
+    pub blueprint_info: Option<Box<unleashed_protocol::BlueprintInfo>>,
+    /// The blueprint window's save, copy and new-contents answers (`bp_ok`), in the order they came.
+    pub blueprint_oks: Vec<unleashed_protocol::BlueprintOk>,
+    /// The planner window's contents (`plw`) as they came: the answer to the last `pl_open` or `pl_set`.
+    pub planner_info: Option<Box<unleashed_protocol::PlannerInfo>>,
+    /// Set when the blueprint window must go without a command: the character died or a new session began.
+    pub blueprint_gone: bool,
+    /// A click of the character window waiting for the bridge's `slots` (see `hand::Pending`).
+    pub hand_pending: Option<crate::hand::Pending>,
+    /// The `gui` messages applied since the caller last took them, with when they came (see `take_screen_events`).
+    screen_events: Vec<(std::time::Instant, unleashed_protocol::GuiState)>,
     /// The hand's item and its inventory count when `hand_ran_out` last looked.
-    hand_seen: Option<(String, u32)>,
+    hand_seen: Option<(ItemId, u32)>,
     /// The number of the last fast transfer drag (see `fast_command`).
     fast_drag: u32,
     /// The item the last fast drag put in (None for a drag that took items, or none yet).
-    fast_item: Option<String>,
+    fast_item: Option<ItemId>,
     /// The item the hand holds and how many of it are left, as the bridge counted them after a fast
     /// transfer (None: not known). Only a fast drag's number is known: see `fast_command`.
-    hand_left: Option<(String, u32)>,
-    /// A fast transfer emptied the hand: taken once by `take_hand_given_away`.
+    hand_left: Option<(ItemId, u32)>,
+    /// The hand emptied because the window's slots used up its last items: taken once by
+    /// `take_hand_given_away`, which stops building.
     hand_given_away: bool,
+    /// The current fast drag's stack has all gone in: the drag does nothing more.
+    fast_spent: bool,
     /// The entity whose settings were copied (see `copy_settings`), for a paste to take them from.
     copied: Option<Target>,
+    /// The cars and rolling stock as the last `scene` drew them, for picking the cars where they are seen (see
+    /// `pick::pick_with_cars`) and for the boxes of a drag (see `drag_boxes`).
+    drawn_cars: Vec<DrawnCar>,
     /// The underground belt entrance last built from the hand: (entity name, tile, dir 0..3). A held
     /// underground pairs only with it (the game ignores entrances already on the map). Cleared when an
     /// exit is built.
@@ -219,6 +262,9 @@ pub struct Game {
     undo_order: UndoOrder,
     /// The preview to draw this frame (set by main.rs, drawn by `scene`).
     pub preview: Option<Preview>,
+    /// Where the held copy's middle would go to draw it (set by main.rs, drawn by `scene`): the cursor's place while a
+    /// copy is held and the cursor is in the world, else None.
+    pub copy_at: Option<[f64; 2]>,
     /// The floor brush to draw this frame (set by main.rs, drawn by `scene`), with a floor item in the hand.
     pub floor: Option<FloorPreview>,
     /// The floor brush's size in tiles a side (kept in 1..=MAX_BRUSH) and whether the hand's floor is turned.
@@ -233,9 +279,9 @@ pub struct Game {
     pose_cache: Option<(f64, Option<Pose>)>,
     /// The last answer to a pole question (`pwr`): the item and spot it is for (1/256 tiles) and the
     /// units the pole there would wire to (see `ask_pole_wires`).
-    pole_probe: Option<(String, [i64; 2], Vec<u64>)>,
+    pole_probe: Option<(ItemId, [i64; 2], Vec<u64>)>,
     /// The last question: the item, the spot (1/256 tiles) and the frame it was asked on.
-    pole_asked: Option<(String, [i64; 2], u64)>,
+    pole_asked: Option<(ItemId, [i64; 2], u64)>,
     /// The frames the scene has been drawn for (counts for `pole_asked`).
     frame: u64,
     /// The placement spots of the hand's entity in view (see `place_spots`): the entity's name, the
@@ -317,17 +363,30 @@ impl Game {
             glide_movers: true,
             walk: Default::default(),
             playing: true,
+            alt_mode: false,
+            alt_turnings: 0,
+            alt_log: alt_icons::CountLog::default(),
             hovered: None,
             hand: Hand::default(),
+            area: AreaHand::default(),
+            blueprint_info: None,
+            blueprint_oks: Vec::new(),
+            planner_info: None,
+            blueprint_gone: false,
+            hand_pending: None,
+            screen_events: Vec::new(),
             hand_seen: None,
             fast_drag: 0,
             fast_item: None,
             hand_left: None,
             hand_given_away: false,
+            fast_spent: false,
             copied: None,
+            drawn_cars: Vec::new(),
             last_entrance: None,
             undo_order: UndoOrder::default(),
             preview: None,
+            copy_at: None,
             floor: None,
             floor_size: 2,
             floor_turned: false,
@@ -373,6 +432,11 @@ impl Game {
 
     pub fn connected(&self) -> bool {
         self.connected
+    }
+
+    /// Whether the first view has been shown (the `first view shown` point, see `Reveal`).
+    pub fn first_view_shown(&self) -> bool {
+        self.reveal.shown()
     }
 
     /// Whether the world is drawn yet. Until it is, `main.rs` shows black (see `Reveal`).
@@ -431,6 +495,29 @@ impl Game {
                         matches!(env.msg, ServerMsg::Guns(_)).then(|| selected_gun_name(self.world.guns.as_ref()));
                     let was_dead = self.world.dead.is_some();
                     self.world.apply(env.tick, &env.msg);
+                    if let ServerMsg::Gui(gui) = &env.msg {
+                        self.screen_events.push((std::time::Instant::now(), (**gui).clone()));
+                    }
+                    // A window click's hand waits for the slots; they then settle the window's stack.
+                    if matches!(env.msg, ServerMsg::Slots { .. }) {
+                        let had_item = self.hand.item.is_some();
+                        crate::hand::answered(
+                            &mut self.hand,
+                            &mut self.hand_pending,
+                            &slots_of(&self.world),
+                            crate::hand::Answer::Slots,
+                            std::time::Instant::now(),
+                        );
+                        // The window stack's last item went: the hand is empty, and building stops (see
+                        // `take_hand_given_away`).
+                        if had_item && self.hand.item.is_none() {
+                            self.hand_given_away = true;
+                        }
+                        // After a fast transfer the bridge has said what is left: that holds, not the slots' falls.
+                        if let Some((item, left)) = &self.hand_left {
+                            self.hand.left_by_drag(item, *left);
+                        }
+                    }
                     // The character was alive before this message and is dead after it.
                     let newly_dead = !was_dead && self.world.dead.is_some();
                     if let Some(before) = gun_before {
@@ -460,13 +547,39 @@ impl Game {
                         ServerMsg::Dead { .. } if newly_dead => {
                             self.predicted.clear();
                             self.walk.clear();
+                            // The area hand goes with the character, and so does a blueprint in the library stack.
+                            if let Some(cmd) = self.area.put_away() {
+                                self.send(cmd);
+                            }
+                            // The blueprint window goes with the character, and so do its answers and requests.
+                            self.blueprint_gone = true;
+                            self.blueprint_info = None;
+                            self.blueprint_oks.clear();
+                            self.area.window_clip = None;
+                            self.area.ask = None;
                         }
+                        ServerMsg::Clip(clip) => self.area.answer(clip.as_ref().clone()),
                         ServerMsg::Welcome(_) | ServerMsg::Surface(_) => {
                             self.tracks.clear();
                             self.predicted.clear();
                             self.walk.clear();
-                            // The copied entity belongs to the old session or surface.
+                            // The copied entity belongs to the old session or surface, and so do the cars drawn.
                             self.copied = None;
+                            // The area copy's prototype ids are the old session's, so it goes. A new surface drops
+                            // only the area drag and held paste, as the game does: the hand, its copy and its
+                            // planner keep what they hold. A new session's copy and hand go without a command.
+                            if matches!(env.msg, ServerMsg::Welcome(_)) {
+                                self.area = AreaHand::default();
+                                // A new session: the blueprint window goes, with its requests and answers.
+                                self.blueprint_gone = true;
+                                self.blueprint_info = None;
+                                self.blueprint_oks.clear();
+                                self.planner_info = None;
+                            } else {
+                                self.area.cancel_drag();
+                                self.area.pasting = None;
+                            }
+                            self.drawn_cars.clear();
                             // Smoke and wind belong to the old surface.
                             self.smoke.clear();
                             // So do the particles, explosions and projectiles, and the shots and flying not yet drawn.
@@ -485,6 +598,7 @@ impl Game {
                             // Another inventory, maybe: how much of its stack the hand held is of the old one.
                             self.hand_left = None;
                             self.fast_item = None;
+                            self.fast_spent = false;
                             // The bridge's undo list is its own, per session.
                             self.undo_order.clear();
                             self.belt_sim = Default::default();
@@ -504,6 +618,31 @@ impl Game {
                         }
                         ServerMsg::Notice(text) => log::info!("bridge: {text}"),
                         ServerMsg::History { id } => self.undo_order.remember(*id),
+                        // The blueprint window takes these in the app's frame (see `blueprint_frame`).
+                        ServerMsg::BlueprintInfo(info) => {
+                            log::debug!(
+                                "bpw: slot {} request {} missing {} cut {}",
+                                info.slot,
+                                info.q,
+                                info.missing,
+                                info.cut
+                            );
+                            self.blueprint_info = Some(info.clone());
+                        }
+                        ServerMsg::BlueprintOk(ok) => {
+                            log::debug!(
+                                "bp_ok: slot {} request {} refused {} new {}",
+                                ok.slot,
+                                ok.q,
+                                ok.refused,
+                                ok.new
+                            );
+                            self.blueprint_oks.push(ok.clone());
+                        }
+                        ServerMsg::PlannerInfo(info) => {
+                            log::debug!("plw: slot {} request {} missing {}", info.slot, info.q, info.missing);
+                            self.planner_info = Some(info.clone());
+                        }
                         ServerMsg::PoleWires { id, x, y, units } => {
                             // Only the answer to the last question counts, and it is for that question's item.
                             if let Some((item, spot, frame)) = &self.pole_asked
@@ -641,6 +780,7 @@ impl Game {
             return;
         }
         let db = g.db.take().expect("ready");
+        let names = g.water_effects.clone();
         let keys: Vec<_> = self.terrain_dirty.iter().copied().collect();
         for key in keys {
             let Some(chunk) = self.world.chunks.get(&key).filter(|c| !c.tiles.is_empty()) else {
@@ -653,6 +793,7 @@ impl Game {
             let water = renderer.water_enabled().then_some(crate::terrain::WaterOut {
                 tiles: &mut self.water_scratch,
                 effects: &mut self.effect_scratch,
+                names: &names,
             });
             let chunks = &self.world.chunks;
             let tile_at = |wx: i64, wy: i64| {
@@ -708,6 +849,31 @@ impl Game {
     /// Whether entity graphics are loaded (always true without a Factorio install: boxes only).
     pub fn graphics_ready(&self) -> bool {
         self.graphics.as_ref().is_none_or(|g| g.ready())
+    }
+
+    /// The install the graphics were read from (None without one): the interface's pictures come from it too.
+    pub fn interface_install(&self) -> Option<std::sync::Arc<unleashed_assets::Install>> {
+        self.graphics.as_ref().map(|g| g.install())
+    }
+
+    /// The interface's styles, once the graphics data is read (None until then, and without an install).
+    pub fn gui_db(&self) -> Option<&unleashed_assets::gui::GuiDb> {
+        self.graphics.as_ref()?.db.as_ref().map(|db| &db.gui)
+    }
+
+    /// The area tools' border colours, once the graphics data is read (None until then, and without an install).
+    pub fn area_borders(&self) -> Option<unleashed_assets::cursor::AreaBorders> {
+        self.graphics.as_ref()?.db.as_ref().map(|db| db.area_borders)
+    }
+
+    /// The words in the player's language, once the graphics data is read (None until then, and without an install).
+    pub fn words(&self) -> Option<&unleashed_assets::Words> {
+        self.graphics.as_ref()?.db.as_ref().map(|db| &db.words)
+    }
+
+    /// An entity's picture layers for a window, once the graphics data is read (None until then, and without an install).
+    pub fn entity_picture(&mut self, name: &str) -> Option<Vec<crate::ui::PictureLayer>> {
+        self.graphics.as_mut()?.entity_picture(name)
     }
 
     /// Sprites requested and still loading.
@@ -767,9 +933,22 @@ impl Game {
         self.conn.send(c);
     }
 
-    /// The static entity under `p` (tiles).
+    /// Switches Alt mode on or off, and tells the bridge (`altc`) for the chests' and machines' contents. Each turning
+    /// on counts up `g`, from 1; the world keeps no contents of another turning, and nothing is kept while it is off.
+    pub fn set_alt_mode(&mut self, on: bool) {
+        self.alt_mode = on;
+        if on {
+            self.alt_turnings += 1;
+            self.world.alt.turn_on(self.alt_turnings);
+        } else {
+            self.world.alt.turn_off();
+        }
+        self.send(Command::AltContents { on, g: self.alt_turnings });
+    }
+
+    /// The entity under `p` (tiles): a static entity, or a car as the last scene drew it.
     pub fn pick(&self, p: [f64; 2]) -> Option<Picked> {
-        pick::pick(&self.world, p)
+        pick::pick_with_cars(&self.world, p, &self.drawn_cars)
     }
 
     /// The preview for the cursor at `at` (tiles): None without an item that builds something, without
@@ -779,7 +958,7 @@ impl Game {
         if !self.playing {
             return None;
         }
-        let item = self.hand.item.as_deref()?;
+        let item = self.hand.item.as_ref()?;
         let ghost = shift || count(&self.world.main_slots, item) == 0;
         self.preview_as(at, me, ghost)
     }
@@ -789,8 +968,8 @@ impl Game {
     /// real preview of the cursor's item, which its own inventory need not hold.
     pub fn preview_as(&self, at: [f64; 2], me: Option<[f64; 2]>, ghost: bool) -> Option<Preview> {
         let db = building_of(self.graphics.as_ref())?;
-        let item = self.hand.item.as_deref()?;
-        let (entity, proto) = db.item_entity(item)?;
+        let item = self.hand.item.as_ref()?;
+        let (entity, proto) = db.item_entity(item.name())?;
         let mut dir = self.hand.build_dir(proto);
         // By type, as the game does: a held offshore pump turns to face the water.
         if proto.kind == "offshore-pump" {
@@ -802,15 +981,16 @@ impl Game {
             _ => None,
         };
         let reach = if ghost { None } else { Some(self.world.build_reach()) };
-        let verdict = placement::check(&self.world, db, entity, proto, pos, dir, builder.as_ref(), reach);
+        let quality = item.quality();
+        let verdict = placement::check(&self.world, db, entity, proto, pos, dir, builder.as_ref(), reach, quality);
         let blocked = if verdict == Verdict::Blocked {
-            placement::blocked_tiles(&self.world, db, entity, proto, pos, dir, builder.as_ref())
+            placement::blocked_tiles(&self.world, db, entity, proto, pos, dir, builder.as_ref(), quality)
         } else {
             Vec::new()
         };
         let pair = self.underground_pair(entity, proto, pos, dir);
         Some(Preview {
-            item: item.to_string(),
+            item: item.clone(),
             entity: entity.to_string(),
             pos,
             dir,
@@ -826,7 +1006,7 @@ impl Game {
     pub fn keep_fitted_dir(&mut self) {
         let Some(p) = &self.preview else { return };
         let Some(db) = building_of(self.graphics.as_ref()) else { return };
-        let Some((_, proto)) = db.item_entity(&p.item) else { return };
+        let Some((_, proto)) = db.item_entity(p.item.name()) else { return };
         let (proto, dir) = (proto.clone(), p.dir);
         self.hand.keep_fitted(&proto, dir);
     }
@@ -872,8 +1052,8 @@ impl Game {
             self.spot_cache = None;
             return;
         };
-        let hit = self.hand.item.as_deref().and_then(|item| {
-            let (name, proto) = gdb.building.item_entity(item)?;
+        let hit = self.hand.item.as_ref().and_then(|item| {
+            let (name, proto) = gdb.building.item_entity(item.name())?;
             gdb.placeable_spot.contains_key(name).then_some((name, proto))
         });
         let Some((name, proto)) = hit else {
@@ -920,10 +1100,11 @@ impl Game {
             .then(|| BeltDrag::start([p.pos[0].floor() as i64, p.pos[1].floor() as i64], dir4(p.dir)))
     }
 
-    /// How far the copper wires of pole entity `entity` reach (the build data's `PowerDb.wire_reach`);
-    /// None for anything else, or without graphics data.
-    pub fn pole_reach(&self, entity: &str) -> Option<f64> {
-        self.graphics.as_ref()?.db.as_ref()?.power.wire_reach.get(entity).copied()
+    /// How far the copper wires of pole entity `entity` in `quality` (None: normal) reach, in tiles (see
+    /// `highlight::pole_wire_reach`); None for anything else, or without graphics data.
+    pub fn pole_reach(&self, entity: &str, quality: Option<&str>) -> Option<f64> {
+        let db = self.graphics.as_ref()?.db.as_ref()?;
+        highlight::pole_wire_reach(&self.world, &db.power, entity, quality)
     }
 
     /// The max distance of underground belt `entity` (its build data's `max_distance`, by type); None
@@ -946,7 +1127,13 @@ impl Game {
         let (item, spot) = (p.item.clone(), fixed_spot(p.pos));
         if ask_due(self.pole_asked.as_ref(), &item, spot, self.frame) {
             self.pole_asked = Some((item.clone(), spot, self.frame));
-            self.send(Command::PoleWires { item, x: spot[0], y: spot[1], id: self.frame as u32 });
+            self.send(Command::PoleWires {
+                item: item.name().to_string(),
+                quality: item.quality().map(str::to_string),
+                x: spot[0],
+                y: spot[1],
+                id: self.frame as u32,
+            });
         }
     }
 
@@ -958,17 +1145,18 @@ impl Game {
     }
 
     /// One drag build: `item` on `tile` facing `dir` (0 north .. 3 west), a ghost or not.
-    fn drag_build(&self, item: &str, tile: [i64; 2], dir: u8, ghost: bool, super_forced: bool) -> Command {
+    fn drag_build(&self, item: &ItemId, tile: [i64; 2], dir: u8, ghost: bool, super_forced: bool) -> Command {
         let (x, y) = tile_centre_fixed(tile);
         Command::Build {
-            item: item.to_string(),
+            item: item.name().to_string(),
+            quality: item.quality().map(String::from),
             x,
             y,
             dir: dir * 4,
             ghost,
             super_forced,
             mirror: false,
-            slot: if ghost { None } else { held_slot(&self.world.main_slots, item) },
+            slot: if ghost { None } else { crate::hand::slot_of(&self.hand, &self.world.main_slots, item) },
             replace_exit: None,
             exit: None,
             take_belt: false,
@@ -976,9 +1164,19 @@ impl Game {
         }
     }
 
-    /// What `tile` is to a belt drag of `belt` (an entity name) going `dir`: see `Spot`. `me` is the
-    /// character's position; `ghost` drags have no reach.
-    fn drag_spot(&self, db: &BuildDb, belt: &str, tile: [i64; 2], dir: u8, me: Option<[f64; 2]>, ghost: bool) -> Spot {
+    /// What `tile` is to a belt drag of `belt` (an entity name, in `quality`: None for normal) going `dir`: see
+    /// `Spot`. `me` is the character's position; `ghost` drags have no reach.
+    #[allow(clippy::too_many_arguments)]
+    fn drag_spot(
+        &self,
+        db: &BuildDb,
+        belt: &str,
+        quality: Option<&str>,
+        tile: [i64; 2],
+        dir: u8,
+        me: Option<[f64; 2]>,
+        ghost: bool,
+    ) -> Spot {
         if let Some(node) = self.belts.node((tile[0], tile[1])) {
             return match (node.dir + 4 - dir) % 4 {
                 0 => Spot::Same,
@@ -1000,7 +1198,7 @@ impl Game {
         };
         let reach = if ghost { None } else { Some(self.world.build_reach()) };
         let pos = [tile[0] as f64 + 0.5, tile[1] as f64 + 0.5];
-        match placement::check(&self.world, db, belt, proto, pos, dir * 4, builder.as_ref(), reach) {
+        match placement::check(&self.world, db, belt, proto, pos, dir * 4, builder.as_ref(), reach, quality) {
             Verdict::Buildable => Spot::Free,
             Verdict::Blocked => Spot::Blocked,
             Verdict::TooFar => Spot::TooFar,
@@ -1021,13 +1219,19 @@ impl Game {
         let Some(db) = building_of(self.graphics.as_ref()) else { return Vec::new() };
         let Some(belt) = db.entities.get(&p.entity) else { return Vec::new() };
         let dir = drag.dir();
-        let under_item = belt.related_underground.as_ref().and_then(|u| db.placed_by.get(u)?.first());
-        let under = belt.related_underground.as_ref().zip(under_item).and_then(|(u, item)| {
+        // The underground pair is of the belt's quality, so that a drag of uncommon belts takes uncommon undergrounds.
+        let quality = p.item.quality().unwrap_or("");
+        let under_item = belt
+            .related_underground
+            .as_ref()
+            .and_then(|u| db.placed_by.get(u)?.first())
+            .map(|name| ItemId::new(name, quality));
+        let under = belt.related_underground.as_ref().zip(under_item.as_ref()).and_then(|(u, item)| {
             let max_distance = db.entities.get(u)?.max_distance;
             let have = if p.ghost { u32::MAX } else { count(&self.world.main_slots, item) };
             Some(Under { max_distance, have })
         });
-        let spot = |t| self.drag_spot(db, &p.entity, t, dir, me, p.ghost);
+        let spot = |t| self.drag_spot(db, &p.entity, p.item.quality(), t, dir, me, p.ghost);
         // Ghosts use up no belts, so they don't count against the inventory's limit. A drag that
         // was ghosts so far takes the inventory's count when its builds turn real.
         if !p.ghost && !drag.has_belt_limit() {
@@ -1042,10 +1246,12 @@ impl Game {
             .into_iter()
             .filter_map(|step| match step {
                 Step::Belt { tile, dir } => Some(self.drag_build(&p.item, tile, dir, p.ghost, super_forced)),
-                Step::Underground { tile, dir } => Some(self.drag_build(under_item?, tile, dir, p.ghost, super_forced)),
+                Step::Underground { tile, dir } => {
+                    Some(self.drag_build(under_item.as_ref()?, tile, dir, p.ghost, super_forced))
+                }
                 // A ghost pair round an obstacle: the real belt on the entrance tile is taken back.
                 Step::GhostUnderground { tile, dir } => {
-                    let mut build = self.drag_build(under_item?, tile, dir, true, super_forced);
+                    let mut build = self.drag_build(under_item.as_ref()?, tile, dir, true, super_forced);
                     if let Command::Build { take_belt, .. } = &mut build {
                         *take_belt = true;
                     }
@@ -1053,7 +1259,7 @@ impl Game {
                 }
                 // The new exit goes on the tile, taking the old one (at `from`) back first.
                 Step::MoveExit { from, tile, dir } => {
-                    let mut build = self.drag_build(under_item?, tile, dir, p.ghost, super_forced);
+                    let mut build = self.drag_build(under_item.as_ref()?, tile, dir, p.ghost, super_forced);
                     if let Command::Build { replace_exit, .. } = &mut build {
                         *replace_exit = Some(tile_centre_fixed(from));
                     }
@@ -1066,8 +1272,8 @@ impl Game {
     /// Whether the hand holds an item whose entity is a transport belt (by type).
     pub fn hand_holds_belt(&self) -> bool {
         let Some(db) = building_of(self.graphics.as_ref()) else { return false };
-        let Some(item) = self.hand.item.as_deref() else { return false };
-        db.item_entity(item).is_some_and(|(_, proto)| proto.kind == "transport-belt")
+        let Some(item) = self.hand.item.as_ref() else { return false };
+        db.item_entity(item.name()).is_some_and(|(_, proto)| proto.kind == "transport-belt")
     }
 
     /// Rotate or reverse-rotate mid-drag with belts in the hand: the drag and the hand turn towards
@@ -1110,32 +1316,72 @@ impl Game {
     /// last call with the same item in the hand. The hand is then emptied (the game empties it rather
     /// than leaving a ghost of it). A hand that took an item there are none of (it builds ghosts) stays.
     pub fn hand_ran_out(&mut self) -> bool {
-        let now = self.hand.item.as_ref().map(|item| (item.clone(), count(&self.world.main_slots, item)));
-        let before = std::mem::replace(&mut self.hand_seen, now.clone());
-        let ran_out = ran_out(before.as_ref(), now.as_ref());
-        if ran_out {
-            self.hand.clear();
-            self.hand_seen = None;
-        }
-        ran_out
+        crate::hand::ran_out_step(&mut self.hand, &mut self.hand_seen, &self.world.main_slots)
+    }
+
+    /// The main inventory slot the hand's item is taken from in a command (the `hs`): the window stack's slot while it
+    /// holds the item, else the first slot with it. None with an empty hand.
+    pub fn hand_hs(&self) -> Option<u32> {
+        let item = self.hand.item.as_ref()?;
+        crate::hand::slot_of(&self.hand, &self.world.main_slots, item)
+    }
+
+    /// The planner item in the hand (a blueprint, deconstruction or upgrade planner, by `BuildDb::planners`) and its
+    /// main slot, when it has one. None for any other item, and for a planner without a slot (a chest's stack).
+    pub fn planner_slot(&self) -> Option<(PlannerKind, i32)> {
+        let item = self.hand.item.as_ref()?;
+        let kind = self.planner_kind(item)?;
+        let slot = i32::try_from(crate::hand::planner_main_slot(&self.hand, &self.world.main_slots, item)?).ok()?;
+        Some((kind, slot))
+    }
+
+    /// The planner kind of `item` by `BuildDb::planners`, None for an item that is no planner.
+    pub fn planner_kind(&self, item: &ItemId) -> Option<PlannerKind> {
+        building_of(self.graphics.as_ref())?.planners.get(item.name()).copied()
+    }
+
+    /// Drops a waiting window click whose `slots` did not come in time (see `hand::expire_pending`).
+    pub fn expire_hand_pending(&mut self, now: std::time::Instant) {
+        crate::hand::expire_pending(&mut self.hand_pending, now);
     }
 
     /// The `fst` answer: what the bridge says is left of the hand's stack after drag `drag` (see
-    /// `fast_left`). Empty: the hand is emptied, as the game does, and `take_hand_given_away` says so.
+    /// `fast_left`). Empty: the whole stack has gone in, so the drag does nothing more. The hand keeps its
+    /// item: it takes up the next stack from the inventory, and `hand_ran_out` empties it once none is left.
     fn apply_fast_left(&mut self, drag: u32, left: u32) {
-        match fast_left(self.hand.item.as_deref(), self.fast_item.as_deref(), drag, self.fast_drag, left) {
+        match fast_left(self.hand.item.as_ref(), self.fast_item.as_ref(), drag, self.fast_drag, left) {
             FastLeft::Ignore => {}
-            FastLeft::Keep(n) => self.hand_left = self.hand.item.clone().map(|item| (item, n)),
+            FastLeft::Keep(n) => {
+                if let Some(item) = self.hand.item.clone() {
+                    self.hand.left_by_drag(&item, n);
+                    self.hand.forget_counts();
+                    self.hand_left = Some((item, n));
+                }
+                self.cancel_hand_wait();
+            }
             FastLeft::Empty => {
-                self.hand.clear();
                 self.hand_left = None;
-                self.hand_seen = None;
-                self.hand_given_away = true;
+                // The window stack named the slot the bridge has now emptied: the item refills from the first main
+                // slot with it (see `hand::fast_emptied`), once the window's slots settle.
+                crate::hand::fast_emptied(&mut self.hand, &mut self.hand_seen, &self.world.main_slots);
+                self.fast_spent = true;
+                self.cancel_hand_wait();
             }
         }
     }
 
-    /// Whether a fast transfer emptied the hand since the last call. Taken once.
+    /// Drops a waiting window click, as the hand changed another way: its `after` is out of date.
+    pub fn cancel_hand_wait(&mut self) {
+        crate::hand::cancel_pending(&mut self.hand_pending);
+    }
+
+    /// Takes the counts of the window stack from the slots as they are now (see `Hand::remember_counts`).
+    pub fn hand_counts_taken(&mut self) {
+        self.hand.remember_slots(&slots_of(&self.world));
+    }
+
+    /// Whether the hand emptied since the last call: the window's slots used up its last items. Taken once; the
+    /// caller stops building.
     pub fn take_hand_given_away(&mut self) -> bool {
         std::mem::take(&mut self.hand_given_away)
     }
@@ -1156,7 +1402,7 @@ impl Game {
     /// takes them from. Nothing changes when the cursor is over nothing that is built.
     pub fn copy_settings(&mut self) {
         let Some(t) = self.building_target() else { return };
-        let Some((name, _)) = target_entity(&self.world, &t) else { return };
+        let Some((name, _, _)) = target_entity(&self.world, &t) else { return };
         log::info!("settings: copied from {name}");
         self.copied = Some(t);
     }
@@ -1164,34 +1410,45 @@ impl Game {
     /// The `paste_settings` command that pastes the copied entity's settings onto `target`. None without a
     /// copied entity, or when `target` is that entity itself.
     pub fn paste_command(&self, target: Target) -> Option<Command> {
-        let source = self.copied?;
-        (source != target).then_some(Command::PasteSettings { source, target })
+        let source = paste_source(&self.world, self.copied?, target)?;
+        Some(Command::PasteSettings { source, target })
     }
 
     /// The `fast` command for `drag` at `target`. A drag that began with an item puts the hand's stack in
-    /// (`held`), and gives None once the hand holds none of it. A drag that began with an empty hand takes
+    /// (`held`), and gives None once the stack has all gone in (see `fast_goes_on`): a later entity then gets
+    /// nothing, though the hand may hold a refilled stack. A drag that began with an empty hand takes
     /// items out (`held` None). The first entity of a drag starts its number, and names the stack's size
     /// (its count). The caller sets `drag.started` when it sends the command.
     pub fn fast_command(&mut self, drag: &FastDrag, target: Target) -> Option<Command> {
         let first = !drag.started;
-        let stack = match drag.item.as_deref() {
+        let stack = match drag.item.as_ref() {
             None => None,
             Some(item) => {
-                if self.hand.item.as_deref() != Some(item) {
+                if self.hand.item.as_ref() != Some(item) {
                     return None;
                 }
-                let slot = held_slot(&self.world.main_slots, item)?;
+                if !fast_goes_on(first, true, self.fast_spent) {
+                    return None;
+                }
+                let slot = crate::hand::slot_of(&self.hand, &self.world.main_slots, item)?;
                 let in_slot = self.world.main_slots.get(slot as usize - 1).and_then(Option::as_ref).map_or(0, |s| s.1);
-                Some((item.to_string(), slot, in_slot))
+                Some((item.clone(), slot, in_slot))
             }
         };
         if first {
             self.fast_drag += 1;
             self.fast_item = drag.item.clone();
+            self.fast_spent = false;
         }
+        // A window stack's count is what the hand's stack holds, as far as its slot has it; else what is known.
+        let window = self.hand.stack;
         let held = stack.map(|(item, slot, in_slot)| HeldStack {
-            count: first.then(|| drag_count(self.hand_left.as_ref(), &item, in_slot)),
-            item,
+            count: first.then(|| match window {
+                Some(s) => crate::hand::window_drag_count(&s, in_slot),
+                None => drag_count(self.hand_left.as_ref(), &item, in_slot),
+            }),
+            item: item.name().to_string(),
+            quality: item.quality().map(String::from),
             slot,
             drag: self.fast_drag,
         });
@@ -1203,17 +1460,43 @@ impl Game {
     /// hold is forgotten: the bridge may refuse the drop and doesn't say how many are left.
     pub fn drop_command(&mut self, at: [f64; 2]) -> Option<Command> {
         let item = self.hand.item.clone()?;
-        let slot = held_slot(&self.world.main_slots, &item)?;
+        let slot = self.hand_hs()?;
         self.forget_hand_left();
         let [x, y] = fixed_spot(at);
-        Some(Command::Drop { item, x, y, slot: Some(slot) })
+        Some(Command::Drop {
+            item: item.name().to_string(),
+            quality: item.quality().map(String::from),
+            x,
+            y,
+            slot: Some(slot),
+        })
+    }
+
+    /// The `gui` messages applied since the last call, in order, with when each came. The chest window takes them.
+    pub fn take_screen_events(&mut self) -> Vec<(std::time::Instant, unleashed_protocol::GuiState)> {
+        std::mem::take(&mut self.screen_events)
+    }
+
+    /// Whether a left click with the hand does nothing: the hand is empty, or its item lays no entity, no floor, repairs
+    /// nothing and is no capsule (so that a click on a chest may open it).
+    pub fn hand_click_is_nothing(&self) -> bool {
+        let Some(item) = self.hand.item.as_ref() else { return true };
+        let builds = self
+            .graphics
+            .as_ref()
+            .and_then(|g| g.db.as_ref())
+            .is_some_and(|db| db.building.item_entity(item.name()).is_some());
+        !builds
+            && !self.world.floor_items.contains_key(item.name())
+            && !self.world.repair_tools.contains(item.name())
+            && self.held_capsule().is_none()
     }
 
     /// What the hand's item does as a capsule (see `CapsuleLook`). None with an empty hand, an item that
     /// isn't a capsule, or no graphics.
     pub fn held_capsule(&self) -> Option<CapsuleLook> {
-        let item = self.hand.item.as_deref()?;
-        self.graphics.as_ref()?.db.as_ref()?.capsules.get(item).copied()
+        let item = self.hand.item.as_ref()?;
+        self.graphics.as_ref()?.db.as_ref()?.capsules.get(item.name()).copied()
     }
 
     /// Undoes the newest action the bridge remembers (Ctrl + Z). Logs when there is none.
@@ -1238,7 +1521,65 @@ impl Game {
         if building_of(self.graphics.as_ref()).is_none() {
             return;
         }
+        let before = self.hand.clone();
         self.hand.quickbar(n, self.world.quickbar_page, &self.world.quickbar);
+        self.cancel_hand_pending_if_moved(&before);
+    }
+
+    /// Cancels a waiting window click when the hand's item, stack or quickbar slot is no longer `before`'s: the change
+    /// came from another key or click, so the click's `after` must not overwrite it when the `slots` arrive. A turn or
+    /// a flip is not such a change.
+    fn cancel_hand_pending_if_moved(&mut self, before: &Hand) {
+        let moved =
+            self.hand.item != before.item || self.hand.stack != before.stack || self.hand.from_slot != before.from_slot;
+        if moved {
+            self.cancel_hand_wait();
+        }
+    }
+
+    /// Does the quickbar's actions (see `quickbar::click`): the hand's item changes at once, the slots are sent to
+    /// the bridge (`qb_set`), which sends the quickbar back.
+    pub fn apply_bar(&mut self, actions: &[crate::quickbar::Action]) {
+        use crate::quickbar::Action;
+        let before = self.hand.clone();
+        for action in actions {
+            match action {
+                Action::Take { item, from } => self.hand.take(Some(item.clone()), *from),
+                Action::EmptyHand => self.hand.clear(),
+                Action::SetSlot { slot, item } => self.send(Command::QuickbarSet {
+                    slot: *slot,
+                    item: item.name().to_string(),
+                    quality: item.quality().map(str::to_string),
+                }),
+                Action::ClearSlot { slot } => {
+                    self.send(Command::QuickbarSet { slot: *slot, item: String::new(), quality: None })
+                }
+            }
+        }
+        self.cancel_hand_pending_if_moved(&before);
+    }
+
+    /// X: turns the shown rows (`rows`) to the next pages: each row takes the page of the row below, and the last
+    /// takes the top row's. Nothing with one row.
+    pub fn rotate_quickbar_pages(&mut self, rows: u32) {
+        for (row, page) in crate::quickbar::turned_pages(&self.world.quickbar_pages, rows) {
+            self.send(Command::QuickbarPage { row, page });
+        }
+    }
+
+    /// Alt + wheel: the held item takes the next higher (`up`) or lower quality of its name that the main inventory
+    /// holds, as a click on that slot would (see [`quality_step`]). Nothing with an empty hand, without the quality
+    /// data, or when no such quality is held. No wrap.
+    pub fn cycle_quality(&mut self, up: bool) {
+        let Some(item) = self.hand.item.clone() else { return };
+        let Some(qualities) = self.gui_db().map(|gui| &gui.qualities) else { return };
+        let rank = |q: &str| qualities.get(q).map(|d| (d.level, d.order.clone()));
+        let Some(index) = quality_step(&item, &self.world.main_slots, rank, up) else { return };
+        let Some((found, n)) = self.world.main_slots.get(index).cloned().flatten() else { return };
+        let before = self.hand.clone();
+        self.hand.hold(found, HandStack::new(Role::Main, index as u32 + 1, n));
+        self.cancel_hand_pending_if_moved(&before);
+        self.forget_hand_left();
     }
 
     /// C: asks the bridge for the next gun slot after the selected one (round to the first) that has a gun
@@ -1255,6 +1596,13 @@ impl Game {
     /// its item (a ghost: the entity it stands for), facing as it does.
     /// Does nothing without build data.
     pub fn clear_or_pipette(&mut self, clear: bool, pipette: bool) {
+        let before = self.hand.clone();
+        self.clear_or_pipette_now(clear, pipette);
+        self.cancel_hand_pending_if_moved(&before);
+    }
+
+    /// The hand's part of `clear_or_pipette`, without the cancel of a waiting click.
+    fn clear_or_pipette_now(&mut self, clear: bool, pipette: bool) {
         let Some(db) = building_of(self.graphics.as_ref()) else { return };
         if clear && self.hand.item.is_some() {
             self.hand.clear();
@@ -1265,8 +1613,9 @@ impl Game {
         }
         let Some(hovered) = self.hovered else { return };
         let flipped = highlight::find_hovered(&self.world, &hovered.target).is_some_and(|(e, _)| e.mirror);
-        if let Some((name, dir)) = target_entity(&self.world, &hovered.target)
-            && let Pipette::NoneHeld(item) = self.hand.pipette(&name, dir, flipped, db, &self.world.main_slots)
+        if let Some((name, dir, quality)) = target_entity(&self.world, &hovered.target)
+            && let Pipette::NoneHeld(item) =
+                self.hand.pipette(&name, quality.as_deref(), dir, flipped, db, &self.world.main_slots)
         {
             // The game refuses it with an error sound.
             log::info!("pipette: no {item} in the inventory");
@@ -1275,7 +1624,7 @@ impl Game {
 
     /// The floor item in the hand, if it lays a floor (see `World::floor_items`).
     fn hand_floor(&self) -> Option<&FloorItem> {
-        self.world.floor_items.get(self.hand.item.as_deref()?)
+        self.world.floor_items.get(self.hand.item.as_ref()?.name())
     }
 
     /// The floor brush one tile larger (`larger`) or smaller, kept in 1..=MAX_BRUSH. Only with a floor item
@@ -1289,9 +1638,11 @@ impl Game {
 
     /// The floor brush for the cursor at `at` (tiles), with the hand's floor: None unless the hand holds a
     /// floor item. `me`: the character's position, for the reach (None: no character, nothing out of reach).
-    pub fn floor_preview(&self, at: [f64; 2], me: Option<[f64; 2]>) -> Option<FloorPreview> {
-        let item = self.hand.item.as_deref()?;
-        let floor = self.world.floor_items.get(item)?;
+    /// `shift`: Shift held, so the builds are ghosts (as in `work_out_preview`); so is an item the inventory
+    /// has none of. The tiles' verdicts are the same either way.
+    pub fn floor_preview(&self, at: [f64; 2], me: Option<[f64; 2]>, shift: bool) -> Option<FloorPreview> {
+        let item = self.hand.item.as_ref()?;
+        let floor = self.world.floor_items.get(item.name())?;
         let turned = self.floor_turned && floor.other.is_some();
         let tile = match (turned, &floor.other) {
             (true, Some(other)) => other.clone(),
@@ -1299,6 +1650,7 @@ impl Game {
         };
         let n = self.floor_size;
         let origin = floor_brush::origin(at, n);
+        let ghost = shift || count(&self.world.main_slots, item) == 0;
         let reach = self.world.build_reach();
         let size = i64::from(n);
         let tiles = (0..size)
@@ -1310,7 +1662,7 @@ impl Game {
                 Some((t, floor_brush::verdict(floor, &tile, id, name, distance, reach)))
             })
             .collect();
-        Some(FloorPreview { item: item.to_string(), tile, turned, n, origin, tiles })
+        Some(FloorPreview { item: item.clone(), tile, turned, n, origin, ghost, tiles })
     }
 
     /// Rotate with an item in the hand: true when the hand took it (see `Hand::rotate`). False
@@ -1371,6 +1723,108 @@ impl Game {
     /// The sprites and boxes the last `scene` built (so they can be taken again after other calls).
     pub fn last_scene(&self) -> (&[SpriteInstance], &[BoxInstance]) {
         (&self.sprites, &self.boxes)
+    }
+
+    /// The sprites of the blueprint window's preview for `open`: its copy's things as a held copy draws them, on their
+    /// own layers, the taken-out ones blue, and the hovered one boxed. The copy's middle is at `area::snap` of the
+    /// origin (the panel is centred there), so the things' places from the middle are added to it. Sorted as the
+    /// frame's sprites are, and without the flags `preview_flags` leaves out. Empty without graphics data.
+    pub fn blueprint_scene(&mut self, open: &blueprint_window::Open, hovered: Option<usize>) -> Vec<SpriteInstance> {
+        let clip = &open.clip;
+        let spot = area::snap([0.0, 0.0], clip.size);
+        let Some(db) = self.graphics.as_ref().and_then(|g| g.db.as_ref()) else { return Vec::new() };
+        let tints = db.building.tints;
+        let turned: Vec<(usize, ClipEntity)> =
+            area::turned(clip, 0, false, |p| flips_of(&self.world, &db.building, p)).into_iter().enumerate().collect();
+        let (kept, ents, joints) = copy_joins(&self.world, db, &Nearby::empty(), turned, spot);
+        let Some(g) = self.graphics.as_mut() else { return Vec::new() };
+        let entities: Vec<ClipEntity> = kept.iter().map(|(_, e)| e.clone()).collect();
+        let mut belts = crate::belts::Belts::default();
+        add_copy_belts(&mut belts, &self.world, &entities, spot);
+        let mut out: Vec<(SortKey, SpriteInstance)> = Vec::new();
+        let world_joints = Joints::default();
+        for ((index, e), ent) in kept.iter().zip(&ents) {
+            let Some(proto) = self.world.entity_protos.get(&e.proto) else { continue };
+            let (x, y) = copy_place(spot, e);
+            let pos = [x as f64 / FIXED_ONE, y as f64 / FIXED_ONE];
+            let taken = open.taken(Part::Entity, clip.numbers.get(*index).copied());
+            // A thing taken out is drawn as a placed ghost is: the ghost tint, blended, with the ghost's edge wobble.
+            let look = PreviewLook {
+                tint: if taken { tints.ghost } else { [1.0; 4] },
+                animated: false,
+                marks: false,
+                display: false,
+                own_layers: true,
+                ghost: taken,
+            };
+            let joins = Some((ent.joined, &joints));
+            place_held_entity(
+                g,
+                &self.world,
+                &world_joints,
+                &mut belts,
+                &mut out,
+                0.0,
+                &proto.name,
+                pos,
+                e.dir,
+                e.exit,
+                e.mirror,
+                look,
+                None,
+                joins,
+            );
+        }
+        for (i, tile) in clip.tiles.iter().enumerate() {
+            let taken = open.taken(Part::Tile, clip.tile_numbers.get(i).copied());
+            // The world draws no ghost floors, so a floor taken out keeps the ignorable tint.
+            let tint = if taken { tints.ignorable } else { [1.0; 4] };
+            let place = [
+                (spot[0] + tile.x as f64 / FIXED_ONE).floor() as i64,
+                (spot[1] + tile.y as f64 / FIXED_ONE).floor() as i64,
+            ];
+            g.place_floor_tile(&tile.name, place, tint, &mut out);
+        }
+        if let Some(thing) = hovered.and_then(|i| open.things.get(i)) {
+            let b = thing.sel;
+            let sel = [b[0] + spot[0], b[1] + spot[1], b[2] + spot[0], b[3] + spot[1]];
+            g.place_cursor_box_kind(BoxKind::Regular, sel, 0, &mut out);
+        }
+        // The snap to grid frame and its spawn flag lie over everything, the flag a little right of and above the middle.
+        if let Some([x1, y1, x2, y2]) = open.frame_tiles() {
+            let cell = [spot[0] + x1, spot[1] + y1, spot[0] + x2, spot[1] + y2];
+            g.place_snap_frame(cell, SNAP_FRAME_SUB, &mut out);
+            let flag =
+                [(cell[0] + cell[2]) / 2.0 + SPAWN_FLAG_OFFSET[0], (cell[1] + cell[3]) / 2.0 + SPAWN_FLAG_OFFSET[1]];
+            g.place_spawn_flag(flag, SPAWN_FLAG_SUB, &mut out);
+        }
+        out.sort_by_key(|(k, _)| *k);
+        let sprites: Vec<SpriteInstance> = out.iter().map(|(_, s)| *s).collect();
+        preview_flags(&sprites)
+    }
+
+    /// The boxes of the drag in progress, drawn for what is in the view (`centre`, `half_extent`): the things its tool
+    /// takes in the drag's area, each round its selection box, then the floor tiles it takes (see `drag_shapes`), with
+    /// the picture the tool draws (the copy's green box, the not-allowed one for deconstruction). None without a drag
+    /// or without build data.
+    fn drag_boxes(&self, centre: DVec2, half_extent: DVec2) -> Option<(BoxKind, Vec<[f64; 4]>)> {
+        let drag = self.area.drag_view()?;
+        let building = building_of(self.graphics.as_ref())?;
+        let view =
+            [centre.x - half_extent.x, centre.y - half_extent.y, centre.x + half_extent.x, centre.y + half_extent.y];
+        let picture = match drag.tool {
+            Tool::Copy | Tool::Cut | Tool::Blueprint => BoxKind::Copy,
+            Tool::Deconstruct | Tool::Upgrade => BoxKind::NotAllowed,
+        };
+        // A planner from a slot may have its own filters or mappings, which the client doesn't know: no boxes for it.
+        if !area::draws_boxes(drag.tool, self.area.slot) {
+            return Some((picture, Vec::new()));
+        }
+        let boxes = match drag.tool {
+            Tool::Upgrade => upgrade_shapes(&self.world, building, drag.rect, view, drag.kind),
+            _ => drag_shapes(&self.world, building, &self.drawn_cars, drag.tool, drag.rect, view),
+        };
+        Some((picture, boxes))
     }
 
     /// What to draw for the chunks within `half_extent` (tiles) of `centre`: sprites in drawing
@@ -1449,6 +1903,16 @@ impl Game {
                 (m.proto, *u, pose, look.map(|l| MoverLook { unit: *u, ..l }))
             })
             .collect();
+        // The cars as they are drawn, for picking them (see `pick`).
+        self.drawn_cars = mover_poses
+            .iter()
+            .filter(|(proto, ..)| self.world.entity_protos.get(proto).is_some_and(|p| is_mover_type(&p.kind)))
+            .map(|(_, unit, pose, _)| DrawnCar {
+                unit: *unit,
+                pos: pose.pos,
+                orientation: (pose.orientation.rem_euclid(1.0) * 1000.0).round() as u32 % 1000,
+            })
+            .collect();
         // The controlled character's look, from its predicted pose. Its prototype is the one it's drawn with.
         let mut player_proto = None;
         // Facing the way the client walks while it asks to walk; else as the game says.
@@ -1525,6 +1989,15 @@ impl Game {
             // The bool is true only for the preview's own pole (its area is the held one).
             let mut areas: Vec<(&str, [f64; 2], f64, bool)> = Vec::new();
             if let Some(db) = db {
+                // The hand's pole: its building (name, quality, box) and its spot (1/256 tiles). A real pole on that
+                // spot is replaced by it, or takes the spot (see `spot_pole`).
+                let held = hand.and_then(|p| {
+                    let proto = db.building.entities.get(&p.entity)?;
+                    let rect = placement::placed_box(proto.collision_box, p.dir, p.pos);
+                    let building = placement::OnSpot { name: &p.entity, quality: p.item.quality(), proto, rect };
+                    Some((building, fixed_spot(p.pos)))
+                });
+                let mut taken = false;
                 for cy in lo.y as i32 - 1..=hi.y as i32 + 1 {
                     for cx in lo.x as i32 - 1..=hi.x as i32 + 1 {
                         let Some(chunk) = w.chunks.get(&(cx, cy)) else { continue };
@@ -1534,8 +2007,28 @@ impl Game {
                             }
                             let Some(proto) = w.entity_protos.get(&e.proto) else { continue };
                             let pos = [e.x as f64 / 256.0, e.y as f64 / 256.0];
-                            if let Some(&supply) = db.power.supply.get(&proto.name)
-                                && hand.is_some()
+                            let on_spot = held
+                                .as_ref()
+                                .filter(|(_, spot)| db.poles.contains_key(&proto.name) && fixed_spot(pos) == *spot);
+                            let verdict = on_spot.and_then(|(building, _)| {
+                                let theirs = db.building.entities.get(&proto.name)?;
+                                let there = placement::OnSpot {
+                                    name: &proto.name,
+                                    quality: e.quality.as_deref(),
+                                    proto: theirs,
+                                    rect: placement::placed_box(theirs.collision_box, e.dir, pos),
+                                };
+                                Some(spot_pole(building, &there))
+                            });
+                            match verdict {
+                                // Replaced by the hand's pole: left out, with its areas and wires.
+                                Some(SpotPole::Replaced) => continue,
+                                Some(SpotPole::Taken) => taken = true,
+                                Some(SpotPole::Free) | None => {}
+                            }
+                            if hand.is_some()
+                                && let Some(supply) =
+                                    highlight::pole_supply(w, &db.power, &proto.name, e.quality.as_deref())
                             {
                                 areas.push((proto.name.as_str(), pos, supply, false));
                             }
@@ -1544,11 +2037,13 @@ impl Game {
                         }
                     }
                 }
-                // A real pole already on the preview's spot is drawn with its own areas and wires: no preview.
+                // A real pole of the held quality already on the preview's spot is drawn with its own areas and
+                // wires: no preview.
                 if let Some(p) = hand
-                    && !spot_taken(&poles, fixed_spot(p.pos))
+                    && !taken
                 {
-                    if let Some(&supply) = db.power.supply.get(&p.entity) {
+                    let quality = p.item.quality();
+                    if let Some(supply) = highlight::pole_supply(w, &db.power, &p.entity, quality) {
                         areas.push((p.entity.as_str(), p.pos, supply, true));
                     }
                     // The answer counts only for the preview's own item and spot (1/256 tiles).
@@ -1710,6 +2205,34 @@ impl Game {
         let mut ghosts: Vec<(u32, &Entity)> = Vec::new();
         // Entities marked for deconstruction in reach, at their positions (1/256 tiles): ghosts too.
         let mut marks: Vec<(i64, i64)> = Vec::new();
+        // Entities marked for an upgrade in reach (not also for deconstruction): their position, the target's
+        // name and the target's quality (None: normal).
+        let mut upgrades: Vec<(i64, i64, Option<&str>, Option<&str>)> = Vec::new();
+        // The quality marks in Alt mode: each one's selection box, prototype name and quality (all in full colour,
+        // ghosts too).
+        let alt = self.alt_mode;
+        let mut qmarks: Vec<([f64; 4], &str, &str)> = Vec::new();
+        // The Alt-mode icons of the buildings and ghosts in reach that show any (see `alt_building`): drawn over the
+        // buildings, in the `EntityInfo` layer.
+        let mut alt_list: Vec<alt_icons::Building> = Vec::new();
+        let mut alt_shown = 0usize;
+        // The held preview's quality mark: its own selection box, prototype name, quality and the preview's tint. It
+        // is drawn with the preview (see `place_preview_quality_mark`). A held mover has none.
+        let mut preview_mark = None;
+        let held_kind = match (&self.preview, building_of(self.graphics.as_ref())) {
+            (Some(p), Some(db)) => db.entities.get(&p.entity).map(|b| b.kind.as_str()),
+            _ => None,
+        };
+        if alt
+            && let (Some(p), Some(t)) = (&self.preview, tints)
+            && let Some(quality) = p.item.quality()
+            && let Some(kind) = held_kind
+            && !is_mover_type(kind)
+            && let Some(proto) = w.entity_protos.values().find(|ep| ep.name == p.entity)
+        {
+            let sel = highlight::selection_at(proto.selection, p.dir, p.pos);
+            preview_mark = Some((sel, quality, preview_look(p.verdict, p.ghost, &t).tint));
+        }
         // Health bars in reach: each one's corner (the bottom left of its selection box), width and health ratio.
         let mut bars: Vec<((f64, f64), f64, f32)> = Vec::new();
         // The bars' colour thresholds, read before the graphics are borrowed.
@@ -1860,6 +2383,24 @@ impl Game {
                 for e in &chunk.entities {
                     if e.marked {
                         marks.push((e.x, e.y));
+                    } else if let Some((target, quality)) = &e.upgrade {
+                        let name = w.entity_protos.get(target).map(|p| p.name.as_str());
+                        upgrades.push((e.x, e.y, name, quality.as_deref()));
+                    }
+                    // Alt mode: the quality mark of a building or ghost whose quality draws one (a mover has none).
+                    if alt
+                        && let Some(quality) = e.quality.as_deref()
+                        && !(e.unit != 0 && w.movers.contains_key(&e.unit))
+                        && let Some(proto) = w.entity_protos.get(&e.ghost.unwrap_or(e.proto))
+                    {
+                        qmarks.push((highlight::selection(e, proto), proto.name.as_str(), quality));
+                    }
+                    // Alt mode: the icons of a building or ghost that shows any (a mover shows none).
+                    if alt
+                        && !(e.unit != 0 && w.movers.contains_key(&e.unit))
+                        && let Some(b) = alt_building(w, e)
+                    {
+                        alt_list.push(b);
                     }
                     // A damaged building (not a ghost, nor a mover, which is boxed where it is drawn) gets a bar.
                     if !w.health.is_empty()
@@ -2088,6 +2629,25 @@ impl Game {
             for (i, &(x, y)) in marks.iter().enumerate() {
                 g.place_deconstruction_mark(x, y, u16::try_from(i).unwrap_or(u16::MAX), &mut self.sorted);
             }
+            // The upgrade marks after them, then the quality marks (see `place_upgrade_mark`).
+            for (j, &(x, y, target, quality)) in upgrades.iter().enumerate() {
+                let sub = u16::try_from(marks.len() + j).unwrap_or(u16::MAX);
+                g.place_upgrade_mark(x, y, target, quality, sub, &mut self.sorted);
+            }
+            for (k, &(sel, name, quality)) in qmarks.iter().enumerate() {
+                let sub = u16::try_from(marks.len() + upgrades.len() + k).unwrap_or(u16::MAX);
+                g.place_quality_mark(name, quality, sel, [1.0; 4], sub, &mut self.sorted);
+            }
+            // Alt mode's icons over the buildings (see `place_alt`); the count goes to the log below, for those in view.
+            for b in &alt_list {
+                let shown = g.place_alt(b, &mut self.sorted);
+                if alt_icons::in_view(b.x, b.y, centre.to_array(), half_extent.to_array()) {
+                    alt_shown += usize::from(shown);
+                }
+            }
+        }
+        if let Some(n) = self.alt_log.check(std::time::Instant::now(), alt, alt_shown) {
+            log::info!("alt: {n} buildings with icons");
         }
         // The health bars, over the entities and the marks (see `place_health_bar`).
         if let (Some(g), Some(thresholds)) = (graphics.as_mut(), health_thresholds) {
@@ -2384,6 +2944,8 @@ impl Game {
             (Some(p), Some(db)) => highlight::held_inserter_targets(&self.world, db, &p.entity, p.pos, p.dir),
             _ => Vec::new(),
         };
+        // The drag's boxes, worked out before the graphics are borrowed.
+        let drag_boxes = self.drag_boxes(centre, half_extent);
         // A thrown capsule in the hand shows its reach as a circle round the character (see `range_circle`).
         let capsule_reach = range_circle(self.playing, self.held_capsule(), player_pose.map(|p| p.pos));
         if let Some(g) = self.graphics.as_mut() {
@@ -2408,19 +2970,13 @@ impl Game {
             // The floor brush: each tile under it in the tint of what the floor can do there.
             if let (Some(f), Some(t)) = (&self.floor, tints) {
                 for (tile, verdict) in &f.tiles {
-                    let tint = match verdict {
-                        FloorVerdict::Buildable => t.floor_buildable,
-                        FloorVerdict::Blocked => t.floor_not_buildable,
-                        FloorVerdict::TooFar => t.floor_too_far,
-                        FloorVerdict::Same => t.floor_same,
-                    };
+                    let tint = floor_tint(*verdict, f.ghost, &t);
                     g.place_floor_tile(&f.tile, *tile, tint, &mut self.sorted);
                 }
             }
             // The build preview: the hand's entity at its spot, tinted by what the check said.
             if let (Some(p), Some(tints)) = (&self.preview, tints) {
                 let look = preview_look(p.verdict, p.ghost, &tints);
-                let preview_start = self.sorted.len();
                 let x = (p.pos[0] * FIXED_ONE).round() as i64;
                 let y = (p.pos[1] * FIXED_ONE).round() as i64;
                 // The preview's kind from the build data. An underground belt that would pair with the
@@ -2428,79 +2984,22 @@ impl Game {
                 let kind = g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).map(|b| b.kind.clone());
                 let kind = kind.unwrap_or_default();
                 let exit = kind == "underground-belt" && p.pair.is_some();
-                // Flipped only when the hand is and the entity mirrors (as `build_json_of` sends it).
-                let mirrors =
-                    g.db.as_ref().and_then(|db| db.building.entities.get(&p.entity)).is_some_and(|b| b.mirrors);
-                // A held pipe or heat pipe is drawn as the piece it will be once built, joined to the pipes and
-                // connections round it (its neighbours keep their own pieces). A held wall or gate is drawn alone,
-                // and a held gate takes its direction's picture.
-                let held_joint = matches!(kind.as_str(), "pipe" | "infinity-pipe" | "heat-pipe");
-                let (piece, wall) = if held_joint {
-                    let joined = match g.db.as_ref() {
-                        Some(db) => held_joined(&self.world, db, &kind, x, y),
-                        None => 0,
-                    };
-                    joint_looks(&kind, x, y, p.dir, joined, joints)
-                } else {
-                    joint_looks(&kind, x, y, p.dir, 0, &Joints::default())
-                };
-                // A held pipe draws no fluid pictures: its pieces are the whole look.
-                let fluid = match kind.as_str() {
-                    "pipe" | "infinity-pipe" => Fluid::None,
-                    _ => Fluid::Preview { mirror: self.hand.mirror && mirrors },
-                };
-                let mut placed = Placed {
-                    ghost: look.ghost,
-                    fluid,
-                    piece,
-                    wall,
-                    ..tinted(&p.entity, &kind, x, y, p.dir, exit, look.tint, Some(RenderLayer::AirObject))
-                };
-                // A belt that can go there animates as it would once placed.
-                if look.animated
-                    && let Some((rate, count)) =
-                        g.db.as_ref().and_then(|db| db.entities.get(&p.entity)).and_then(|e| belt_rate(e, &kind))
-                {
-                    placed.frame = belt_frame(rate, count, ticks);
-                }
-                // A belt joins the belts and ghosts round it as it would once placed: shaped as the
-                // ghosts are (`ghost_belts`, rebuilt each frame), with itself in. Its caps are drawn
-                // first, as a placed belt's are.
-                if kind == "transport-belt" {
-                    self.ghost_belts.add(&kind, x, y, crate::belts::dir4(p.dir));
-                    let (shaped, caps) = shape_belt(&self.ghost_belts, placed);
-                    for cap in caps.iter().flatten() {
-                        g.place(cap, &mut self.sorted);
-                    }
-                    placed = shaped;
-                }
-                // A splitter's or underground preview gets the caps its belts would, in the preview's look.
-                if matches!(kind.as_str(), "splitter" | "underground-belt") {
-                    self.ghost_belts.add(&kind, x, y, crate::belts::dir4(p.dir));
-                    let first = self.sorted.len();
-                    for (lane, shape) in under_caps(&self.ghost_belts, &kind, x, y, p.dir, exit) {
-                        g.place_under_cap(
-                            &p.entity,
-                            lane,
-                            p.dir,
-                            shape,
-                            placed.frame,
-                            Some(look.tint),
-                            look.ghost,
-                            true,
-                            &mut self.sorted,
-                        );
-                    }
-                    // On the preview's layer, as a held belt's caps are, so nothing beside it covers them.
-                    for (key, _) in &mut self.sorted[first..] {
-                        key.1 = RenderLayer::AirObject;
-                    }
-                }
-                g.place(&placed, &mut self.sorted);
-                // Out of reach, the preview (its caps too) blends in display values, as the game's too-far tint does.
-                if look.display {
-                    display_placed(&mut self.sorted, preview_start);
-                }
+                place_held_entity(
+                    g,
+                    &self.world,
+                    joints,
+                    &mut self.ghost_belts,
+                    &mut self.sorted,
+                    ticks,
+                    &p.entity,
+                    p.pos,
+                    p.dir,
+                    exit,
+                    self.hand.mirror,
+                    look,
+                    preview_mark,
+                    None,
+                );
                 // An underground that would pair shows the gap to its partner, the partner's tile boxed.
                 // The gap is the belt's (or pipe's) picture, turned the way the belt runs, and tinted
                 // the max distance's tint at the max distance.
@@ -2543,6 +3042,79 @@ impl Game {
                 // Round each ghost the build would remove, the game's not-allowed box.
                 for (i, b) in ghost_boxes.iter().enumerate() {
                     g.place_cursor_box_kind(BoxKind::NotAllowed, *b, 40 + 4 * i as u16, &mut self.sorted);
+                }
+            }
+            // The held copy: each of its entities at the cursor's spot, drawn as the build preview is. The copy is
+            // worked out once a frame, before the graphics are borrowed for the drawing.
+            let view = [
+                centre.x - half_extent.x - COPY_VIEW_MARGIN,
+                centre.y - half_extent.y - COPY_VIEW_MARGIN,
+                centre.x + half_extent.x + COPY_VIEW_MARGIN,
+                centre.y + half_extent.y + COPY_VIEW_MARGIN,
+            ];
+            let copy = match (self.copy_at, tints, self.area.held_clip(), self.area.footprint()) {
+                (Some(at), Some(t), Some(clip), Some(footprint))
+                    if matches!(self.area.held, Some(Held::Clip | Held::Blueprint)) =>
+                {
+                    let turn = self.area.turn();
+                    self.area.spot(at).and_then(|spot| {
+                        g.db.as_ref()
+                            .map(|d| {
+                                copy_pieces(&self.world, d, clip, turn.dir, turn.mirror, (spot, footprint), &t, view)
+                            })
+                            .map(|draw| (spot, draw))
+                    })
+                }
+                _ => None,
+            };
+            if let Some((spot, draw)) = copy {
+                // The belts go in first, so that each joins the others as well as the world's.
+                add_copy_belts(&mut self.ghost_belts, &self.world, &draw.entities, spot);
+                for (i, e) in draw.entities.iter().enumerate() {
+                    let Some(proto) = self.world.entity_protos.get(&e.proto) else { continue };
+                    let (x, y) = copy_place(spot, e);
+                    let pos = [x as f64 / FIXED_ONE, y as f64 / FIXED_ONE];
+                    // Out of view, the entity is neither checked nor drawn (its joins still count, see `copy_pieces`).
+                    let Some(look) = draw.looks[i] else { continue };
+                    // A quality mark as the held item's is, in Alt mode, on everything but movers.
+                    let mark = e
+                        .quality
+                        .as_deref()
+                        .filter(|_| alt && !is_mover_type(&proto.kind))
+                        .map(|quality| (highlight::selection_at(proto.selection, e.dir, pos), quality, look.tint));
+                    place_held_entity(
+                        g,
+                        &self.world,
+                        joints,
+                        &mut self.ghost_belts,
+                        &mut self.sorted,
+                        ticks,
+                        &proto.name,
+                        pos,
+                        e.dir,
+                        e.exit,
+                        e.mirror,
+                        look,
+                        mark,
+                        Some((draw.joined[i], &draw.joints)),
+                    );
+                }
+                // A blueprint with an absolute grid has its grid cell drawn round the copy (a relative one has none).
+                let frame = self
+                    .area
+                    .held_clip()
+                    .filter(|c| c.grid.as_ref().is_some_and(|grid| grid.absolute))
+                    .and_then(|c| area::frame(c, self.area.turn()));
+                if let Some([x1, y1, x2, y2]) = frame {
+                    let cell = [spot[0] + x1, spot[1] + y1, spot[0] + x2, spot[1] + y2];
+                    g.place_snap_frame(cell, SNAP_FRAME_SUB, &mut self.sorted);
+                }
+            }
+            // A drag's boxes: the things its tool takes, each round its selection box (none while a tool is held
+            // without a drag, and the hover is off then).
+            if let Some((picture, boxes)) = &drag_boxes {
+                for (i, b) in boxes.iter().enumerate() {
+                    g.place_cursor_box_kind(*picture, *b, 4 * i as u16, &mut self.sorted);
                 }
             }
             if let Some(h) = hovered {
@@ -2619,6 +3191,178 @@ fn building_of(graphics: Option<&Graphics>) -> Option<&BuildDb> {
     graphics?.db.as_ref().map(|db| &db.building)
 }
 
+/// The things a drag over `area` (`[x1, y1, x2, y2]` tiles) may take, as `area::boxes` needs them: the entities and
+/// ghosts of the chunks the area touches and one chunk more on each side, then the cars and rolling stock drawn last
+/// frame (`cars`). Looks up the chunks it needs when the area covers fewer than the loaded ones, else walks the loaded
+/// chunks.
+pub fn drag_things<'w>(world: &'w World, building: &BuildDb, cars: &[DrawnCar], area: [f64; 4]) -> Vec<Thing<'w>> {
+    let mut things = Vec::new();
+    for key in drag_chunks(world, area) {
+        let Some(chunk) = world.chunks.get(&key) else { continue };
+        for e in &chunk.entities {
+            let Some(proto) = world.entity_protos.get(&e.proto) else { continue };
+            // A tile ghost is a floor (see `drag_floors`), not a thing.
+            if proto.kind == TILE_GHOST {
+                continue;
+            }
+            let Some(sel) = pick::static_sel(world, e) else { continue };
+            let build = building.entities.get(&proto.name);
+            things.push(Thing {
+                sel,
+                kind: &proto.kind,
+                player_made: build.is_some_and(|b| b.player_made),
+                ghost: e.ghost.is_some(),
+                minable: build.is_some_and(|b| b.minable),
+            });
+        }
+    }
+    for car in cars {
+        let Some(mover) = world.movers.get(&car.unit) else { continue };
+        let Some(proto) = world.entity_protos.get(&mover.proto) else { continue };
+        let sel = pick::car_box(proto.selection.map(f64::from), car.pos, car.orientation);
+        let build = building.entities.get(&proto.name);
+        things.push(Thing {
+            sel,
+            kind: &proto.kind,
+            player_made: build.is_some_and(|b| b.player_made),
+            ghost: false,
+            minable: build.is_some_and(|b| b.minable),
+        });
+    }
+    things
+}
+
+/// The entity prototype kind of a floor's ghost: a tile ghost is an entity of this kind, not a thing a drag takes.
+const TILE_GHOST: &str = "tile-ghost";
+
+/// The chunks a drag over `area` looks at: those it touches and one more on each side, sorted. Looks up the chunks it
+/// needs when the area covers fewer than the loaded ones, else walks the loaded chunks.
+fn drag_chunks(world: &World, area: [f64; 4]) -> Vec<(i32, i32)> {
+    let size = CHUNK_SIZE as f64;
+    let (cx1, cy1) = ((area[0] / size).floor() as i32 - 1, (area[1] / size).floor() as i32 - 1);
+    let (cx2, cy2) = ((area[2] / size).floor() as i32 + 1, (area[3] / size).floor() as i32 + 1);
+    let count = (i64::from(cx2) - i64::from(cx1) + 1).saturating_mul(i64::from(cy2) - i64::from(cy1) + 1);
+    let mut keys: Vec<(i32, i32)> = if count <= world.chunks.len() as i64 {
+        (cx1..=cx2)
+            .flat_map(|cx| (cy1..=cy2).map(move |cy| (cx, cy)))
+            .filter(|k| world.chunks.contains_key(k))
+            .collect()
+    } else {
+        world
+            .chunks
+            .keys()
+            .copied()
+            .filter(|&(cx, cy)| (cx1..=cx2).contains(&cx) && (cy1..=cy2).contains(&cy))
+            .collect()
+    };
+    // Sorted, so the boxes come in the same order each time.
+    keys.sort_unstable();
+    keys
+}
+
+/// The boxes of a drag over `area`, drawn for what is in `view` (both `[x1, y1, x2, y2]` tiles): the things its tool
+/// takes in the area and the view, the entities and cars, then the floor tiles it takes in both (see `drag_floors`).
+/// A floor is left out when an entity is taken anywhere in the area, in view or not. At most `area::MAX_BOXES`.
+fn drag_shapes(
+    world: &World,
+    building: &BuildDb,
+    cars: &[DrawnCar],
+    tool: Tool,
+    area: [f64; 4],
+    view: [f64; 4],
+) -> Vec<[f64; 4]> {
+    let things = drag_things(world, building, cars, area);
+    let entity_taken = things
+        .iter()
+        .any(|t| area::takes(tool, t.kind, t.player_made, t.ghost, t.minable) && area::inside(t.sel, area));
+    let shown: Vec<Thing> = things.into_iter().filter(|t| area::inside(t.sel, view)).collect();
+    let mut boxes = area::boxes(tool, area, &shown);
+    let floors = drag_floors(world, building, area, view);
+    boxes.extend(area::floor_boxes(tool, area, &floors, entity_taken));
+    boxes.truncate(area::MAX_BOXES);
+    boxes
+}
+
+/// The boxes of an upgrade drag over `area`, drawn for what is in `view` (both `[x1, y1, x2, y2]` tiles): the player's
+/// entities and ghosts the drag's kind takes. A plain drag takes those that have a `next_upgrade` (the keys of
+/// `building.upgrades`), a downgrade those that are some entity's `next_upgrade` (its values), and Shift those marked
+/// for upgrade. No floors. At most `area::MAX_BOXES`.
+fn upgrade_shapes(
+    world: &World,
+    building: &BuildDb,
+    area: [f64; 4],
+    view: [f64; 4],
+    kind: area::DragKind,
+) -> Vec<[f64; 4]> {
+    let targets: HashSet<&str> = building.upgrades.values().map(String::as_str).collect();
+    let mut boxes = Vec::new();
+    for key in drag_chunks(world, area) {
+        let Some(chunk) = world.chunks.get(&key) else { continue };
+        for e in &chunk.entities {
+            let Some(proto) = world.entity_protos.get(&e.ghost.unwrap_or(e.proto)) else { continue };
+            if proto.kind == TILE_GHOST {
+                continue;
+            }
+            let name = proto.name.as_str();
+            if !building.entities.get(name).is_some_and(|b| b.player_made) {
+                continue;
+            }
+            let takes = match kind {
+                area::DragKind::Plain => building.upgrades.contains_key(name),
+                area::DragKind::Reverse => targets.contains(name),
+                area::DragKind::Shift => e.upgrade.is_some(),
+            };
+            if !takes {
+                continue;
+            }
+            let Some(sel) = pick::static_sel(world, e) else { continue };
+            if area::inside(sel, area) && area::inside(sel, view) {
+                boxes.push(sel);
+            }
+            if boxes.len() >= area::MAX_BOXES {
+                return boxes;
+            }
+        }
+    }
+    boxes
+}
+
+/// The floor tiles in a drag's area that are also in its view, as `area::floor_boxes` needs them. Only the chunks
+/// where the area and the view meet are looked at, and each tile is tested against the area and the view: nothing when
+/// they don't meet. The laid tiles are those whose name is a floor the player can mine (see `BuildDb::floors`); the
+/// tile ghosts are the entities of the kind `tile-ghost`, at the tile their position is in.
+fn drag_floors(world: &World, building: &BuildDb, area: [f64; 4], view: [f64; 4]) -> Vec<Floor> {
+    let Some(shown) = area::common(area, view) else { return Vec::new() };
+    let size = CHUNK_SIZE as i64;
+    let in_both = |tile: [i64; 2]| {
+        let square = [tile[0] as f64, tile[1] as f64, tile[0] as f64 + 1.0, tile[1] as f64 + 1.0];
+        area::inside(square, area) && area::inside(square, view)
+    };
+    let mut floors = Vec::new();
+    for key in drag_chunks(world, shown) {
+        let Some(chunk) = world.chunks.get(&key) else { continue };
+        for (i, &id) in chunk.tiles.iter().enumerate() {
+            let tile = [key.0 as i64 * size + i as i64 % size, key.1 as i64 * size + i as i64 / size];
+            if !in_both(tile) {
+                continue;
+            }
+            let Some(name) = world.tile_protos.get(&id).map(|t| &t.name) else { continue };
+            if let Some(&in_blueprint) = building.floors.get(name) {
+                floors.push(Floor { tile, ghost: false, minable: true, in_blueprint });
+            }
+        }
+        for e in &chunk.entities {
+            if world.entity_protos.get(&e.proto).is_some_and(|p| p.kind == TILE_GHOST) {
+                let tile = [e.x.div_euclid(256), e.y.div_euclid(256)];
+                if in_both(tile) {
+                    floors.push(Floor { tile, ghost: true, minable: true, in_blueprint: true });
+                }
+            }
+        }
+    }
+    floors
+}
+
 /// The preview when it builds an electric pole (by its entity's type), else None.
 fn pole_preview<'a>(preview: Option<&'a Preview>, graphics: Option<&Graphics>) -> Option<&'a Preview> {
     let p = preview?;
@@ -2633,7 +3377,7 @@ fn fixed_spot(pos: [f64; 2]) -> [i64; 2] {
 
 /// Whether a pole question must be asked now: none was asked for this item and spot, or the last one was
 /// `POLE_ASK_FRAMES` or more frames ago. `asked`: the last question (item, spot, frame).
-fn ask_due(asked: Option<&(String, [i64; 2], u64)>, item: &str, spot: [i64; 2], frame: u64) -> bool {
+fn ask_due(asked: Option<&(ItemId, [i64; 2], u64)>, item: &ItemId, spot: [i64; 2], frame: u64) -> bool {
     match asked {
         Some((a_item, a_spot, at)) => a_item != item || *a_spot != spot || frame - at >= POLE_ASK_FRAMES,
         None => true,
@@ -2642,14 +3386,39 @@ fn ask_due(asked: Option<&(String, [i64; 2], u64)>, item: &str, spot: [i64; 2], 
 
 /// The units of the answer, when it is for this item at this spot (an answer for another item or spot
 /// draws nothing).
-fn probe_units<'a>(probe: Option<&'a (String, [i64; 2], Vec<u64>)>, item: &str, spot: [i64; 2]) -> Option<&'a [u64]> {
+fn probe_units<'a>(
+    probe: Option<&'a (ItemId, [i64; 2], Vec<u64>)>,
+    item: &ItemId,
+    spot: [i64; 2],
+) -> Option<&'a [u64]> {
     let (p_item, p_spot, units) = probe?;
     (p_item == item && *p_spot == spot).then_some(units.as_slice())
 }
 
-/// Whether a real pole of `poles` stands at `spot` (1/256 tiles): then the hand's pole is not drawn there.
-fn spot_taken(poles: &[wires::PoleAt], spot: [i64; 2]) -> bool {
-    poles.iter().any(|p| fixed_spot(p.pos) == spot)
+/// What a real pole on the hand's spot does to the hand's pole there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpotPole {
+    /// Nothing: the hand's pole is drawn there as usual.
+    Free,
+    /// A pole alike the hand's (the same name and quality): the hand's pole is not drawn there, the real one keeps its
+    /// areas and wires.
+    Taken,
+    /// A pole the hand's pole replaces (another name or quality, in its group and inside its box): the hand's pole
+    /// stands there instead, so the real one is left out.
+    Replaced,
+}
+
+/// What the pole `other` on the hand's spot does, against the held pole `held`, by the placement rules: `Taken` when
+/// it is alike, `Replaced` when the held one replaces it (`placement::replaced_by`), else `Free`. The same rules as the
+/// build's check, so a pole the build would replace is left out whatever its name.
+fn spot_pole(held: &placement::OnSpot, other: &placement::OnSpot) -> SpotPole {
+    if placement::alike(held, other) {
+        SpotPole::Taken
+    } else if placement::replaced_by(held, other) {
+        SpotPole::Replaced
+    } else {
+        SpotPole::Free
+    }
 }
 
 /// The farthest an underground named `name` pairs, in tiles: a belt's max distance, or a pipe-to-ground's
@@ -2718,17 +3487,86 @@ fn ghost_belt_in(
     })
 }
 
-/// The entity a hovered target is: its prototype's name and facing, found by `find_hovered`. A ghost
-/// is the entity it stands for.
-fn target_entity(world: &World, t: &Target) -> Option<(String, u8)> {
+/// The entity a paste takes its settings from: `source`, with the place it has in `world.movers` when it is a mover (a car
+/// moves). None when `source` is `target` itself (the same entity, see `same_entity`).
+pub fn paste_source(world: &World, source: Target, target: Target) -> Option<Target> {
+    if same_entity(&source, &target) {
+        return None;
+    }
+    Some(match world.movers.get(&source.unit) {
+        Some(mover) => Target { x: mover.x, y: mover.y, ..source },
+        None => source,
+    })
+}
+
+/// The prototype of the car (kind `car`) that the mover `unit` is, None for any other mover or unit.
+fn car_proto(world: &World, unit: u64) -> Option<&EntityProto> {
+    let mover = world.movers.get(&unit)?;
+    world.entity_protos.get(&mover.proto).filter(|p| p.kind == "car")
+}
+
+/// What Alt mode shows of entity `e`, as `alt_icons` plans it: its view, and for a building its chest, tank or
+/// machine contents and the rows of its inventories. None when it has none of these, so nothing more is read for it.
+/// A ghost has a view only.
+fn alt_building<'a>(w: &'a World, e: &'a Entity) -> Option<alt_icons::Building<'a>> {
+    let view = e.view.as_deref();
+    let (chest, fluid, machine) = match e.ghost {
+        None if e.unit != 0 => (w.alt.chests.get(&e.unit), w.alt.fluids.get(&e.unit), w.alt.machines.get(&e.unit)),
+        _ => (None, None, None),
+    };
+    if view.is_none() && chest.is_none() && fluid.is_none() && machine.is_none() {
+        return None;
+    }
+    let proto = w.entity_protos.get(&e.ghost.unwrap_or(e.proto))?;
+    let rows = match machine {
+        Some(_) => w.alt_rows.get(&e.proto).map_or(&[][..], Vec::as_slice),
+        None => &[][..],
+    };
+    Some(alt_icons::Building {
+        x: e.x,
+        y: e.y,
+        name: proto.name.as_str(),
+        dir: e.dir,
+        sel: highlight::selection(e, proto),
+        view,
+        chest: chest.map_or(&[][..], Vec::as_slice),
+        fluid: fluid.map(String::as_str),
+        machine,
+        rows,
+    })
+}
+
+/// The entity a hovered target is: its prototype's name, facing and quality (None: normal), found by
+/// `find_hovered`. A ghost is the entity it stands for, in its own quality. A car is its prototype's name,
+/// facing north, and normal.
+fn target_entity(world: &World, t: &Target) -> Option<(String, u8, Option<String>)> {
+    if let Some(car) = car_proto(world, t.unit) {
+        return Some((car.name.clone(), 0, None));
+    }
     let (e, _) = highlight::find_hovered(world, t)?;
     let proto = world.entity_protos.get(&e.ghost.unwrap_or(e.proto))?;
-    Some((proto.name.clone(), e.dir))
+    Some((proto.name.clone(), e.dir, e.quality.clone()))
+}
+
+/// The slots a hand stack can be in now: the character's main inventory and trash, and the chest of the world's screen
+/// (none when the screen has no chest). A machine's screen gives its joined slots instead (see `Slots::machine`).
+pub fn slots_of(world: &World) -> Slots<'_> {
+    let machine = world.screen.as_ref().is_some_and(|s| {
+        world.entity_protos.get(&s.proto).is_some_and(|p| crate::machine::Kind::of(&p.kind).is_some())
+    });
+    let chest = match &world.screen {
+        Some(_) if machine => world.screen_slots.as_slice(),
+        screen => screen.as_ref().and_then(crate::chest::chest_slots).unwrap_or(&[]),
+    };
+    Slots { main: &world.main_slots, trash: &world.trash_slots, chest, machine }
 }
 
 /// Whether the entity under `t` is something built, or a corpse with items, as far as its type says: not for
-/// what grows or lies on the map, nor for a ghost. A fast transfer drag and a paste pass over those.
+/// what grows or lies on the map, nor for a ghost. A car is built. A fast transfer drag and a paste pass over those.
 fn is_building(world: &World, t: &Target) -> bool {
+    if car_proto(world, t.unit).is_some() {
+        return true;
+    }
     highlight::find_hovered(world, t).is_some_and(|(e, proto)| {
         // (A dead character's corpse does hold items: its type is `character-corpse`.)
         let without =
@@ -2742,14 +3580,15 @@ fn is_building(world: &World, t: &Target) -> bool {
 /// slots; a built entity takes its item from the first slot holding it.
 fn build_json_of(p: &Preview, hand: &Hand, mirrors: bool, slots: &[Slot], super_forced: bool) -> Command {
     Command::Build {
-        item: p.item.clone(),
+        item: p.item.name().to_string(),
+        quality: p.item.quality().map(String::from),
         x: (p.pos[0] * FIXED_ONE).round() as i64,
         y: (p.pos[1] * FIXED_ONE).round() as i64,
         dir: p.dir,
         ghost: p.ghost,
         super_forced,
         mirror: hand.mirror && mirrors,
-        slot: if p.ghost { None } else { held_slot(slots, &p.item) },
+        slot: if p.ghost { None } else { crate::hand::slot_of(hand, slots, &p.item) },
         replace_exit: None,
         exit: None,
         take_belt: false,
@@ -2762,10 +3601,11 @@ fn tile_centre_fixed(tile: [i64; 2]) -> (i64, i64) {
     (((tile[0] as f64 + 0.5) * FIXED_ONE).round() as i64, ((tile[1] as f64 + 0.5) * FIXED_ONE).round() as i64)
 }
 
-/// Whether the hand's item ran out between two looks (item and inventory count): the same item, some
-/// before and none now.
-fn ran_out(before: Option<&(String, u32)>, now: Option<&(String, u32)>) -> bool {
-    matches!((before, now), (Some((a, n)), Some((b, 0))) if a == b && *n > 0)
+/// Whether a fast drag sends `first`'s entity or a later one. A drag that puts items in (`puts_in`) stops
+/// once its stack has all gone in (`spent`); the first entity always goes on, and a drag that takes items
+/// out is not stopped by it.
+fn fast_goes_on(first: bool, puts_in: bool, spent: bool) -> bool {
+    first || !puts_in || !spent
 }
 
 /// What the bridge's count of a fast transfer's stack leaves to do with the hand.
@@ -2775,14 +3615,14 @@ enum FastLeft {
     Ignore,
     /// This many of the hand's item are left.
     Keep(u32),
-    /// None left: the hand is empty.
+    /// None left: the stack has all gone in.
     Empty,
 }
 
 /// What the bridge's count of the stack left after a fast transfer does to the hand: nothing when it is
 /// about an earlier drag (`drag` is not `current`), or the hand holds another item by now (`hand` is not
-/// `sent`, the item that drag put in) or none. `left` 0 empties the hand.
-fn fast_left(hand: Option<&str>, sent: Option<&str>, drag: u32, current: u32, left: u32) -> FastLeft {
+/// `sent`, the item that drag put in) or none. `left` 0 spends the stack (see `fast_goes_on`).
+fn fast_left(hand: Option<&ItemId>, sent: Option<&ItemId>, drag: u32, current: u32, left: u32) -> FastLeft {
     let about_the_hand = drag == current && hand.is_some() && hand == sent;
     match (about_the_hand, left) {
         (false, _) => FastLeft::Ignore,
@@ -2793,7 +3633,7 @@ fn fast_left(hand: Option<&str>, sent: Option<&str>, drag: u32, current: u32, le
 
 /// How many a new fast drag starts with: what the hand is known to hold of `item` (`hand_left`), else
 /// the count of its slot (`slot_count`).
-fn drag_count(hand_left: Option<&(String, u32)>, item: &str, slot_count: u32) -> u32 {
+fn drag_count(hand_left: Option<&(ItemId, u32)>, item: &ItemId, slot_count: u32) -> u32 {
     match hand_left {
         Some((known, n)) if known == item => *n,
         _ => slot_count,
@@ -2811,31 +3651,480 @@ fn head_turn_ghost(turn_ghost: bool, head_real: bool) -> bool {
 struct PreviewLook {
     /// The colour the picture is multiplied by.
     tint: [f32; 4],
-    /// Drawn in the ghost pass (a ghost build).
-    ghost: bool,
     /// A belt animates, as it would once placed.
     animated: bool,
     /// Its blocked tiles get the collision mark.
     marks: bool,
     /// Blended in display values (`display_placed`): out of reach.
     display: bool,
+    /// Drawn on the pictures' own layers, not on the preview's: the blueprint window's preview, where the things
+    /// keep their own order. Their flow arrows are not drawn either.
+    own_layers: bool,
+    /// Drawn as a placed ghost is (blended, with the ghost's tint), as a thing taken out of a blueprint's preview is.
+    ghost: bool,
 }
 
 /// The look of a build preview for the check's verdict and whether it is a ghost build. Blocked is
-/// red whether or not it is a ghost (and marked); out of reach is the game's too-far tint, animated, not
-/// a ghost, and blended in display values; a ghost is the game's ghost blue; else buildable, green and animated.
+/// red whether or not it is a ghost (and marked). Out of reach is the game's too-far tint, animated and
+/// blended in display values, unless it is a ghost build: a ghost build's preview is the buildable look
+/// (green, animated) whatever the reach, as the game draws it. Else buildable, green and animated.
 fn preview_look(v: Verdict, ghost_build: bool, t: &PreviewTints) -> PreviewLook {
     match (v, ghost_build) {
-        (Verdict::Blocked, _) => {
-            PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true, display: false }
+        (Verdict::Blocked, _) => PreviewLook {
+            tint: t.not_buildable,
+            animated: true,
+            marks: true,
+            display: false,
+            own_layers: false,
+            ghost: false,
+        },
+        (Verdict::TooFar, false) => PreviewLook {
+            tint: t.too_far,
+            animated: true,
+            marks: false,
+            display: true,
+            own_layers: false,
+            ghost: false,
+        },
+        _ => PreviewLook {
+            tint: t.buildable,
+            animated: true,
+            marks: false,
+            display: false,
+            own_layers: false,
+            ghost: false,
+        },
+    }
+}
+
+/// Draws the entity `entity` of the hand at `pos` (tiles) as a build preview, facing `dir`, in the look `look`: joined
+/// to the pipes and belts round it as it would be once placed, with its caps. `exit` is an underground's output end,
+/// and `mirror` flips it where the prototype mirrors. `mark` is its quality mark: selection box, quality and tint. The
+/// caller draws the rest of the preview (gaps, inserter marks, collision marks and boxes).
+#[allow(clippy::too_many_arguments)]
+fn place_held_entity(
+    g: &mut Graphics,
+    world: &World,
+    joints: &Joints,
+    ghost_belts: &mut crate::belts::Belts,
+    out: &mut Vec<(SortKey, SpriteInstance)>,
+    ticks: f64,
+    entity: &str,
+    pos: [f64; 2],
+    dir: u8,
+    exit: bool,
+    mirror: bool,
+    look: PreviewLook,
+    mark: Option<([f64; 4], &str, [f32; 4])>,
+    joins: Option<(u8, &Joints)>,
+) {
+    let preview_start = out.len();
+    let x = (pos[0] * FIXED_ONE).round() as i64;
+    let y = (pos[1] * FIXED_ONE).round() as i64;
+    // The kind from the build data, and whether the entity mirrors (then the hand's flip applies).
+    let (kind, mirrors) = match g.db.as_ref().and_then(|db| db.building.entities.get(entity)) {
+        Some(b) => (b.kind.clone(), b.mirrors),
+        None => (String::new(), false),
+    };
+    // A held pipe or heat pipe is drawn as the piece it will be once built, joined to the pipes and
+    // connections round it (its neighbours keep their own pieces). A held wall or gate is drawn alone,
+    // and a held gate takes its direction's picture.
+    let held_joint = matches!(kind.as_str(), "pipe" | "infinity-pipe" | "heat-pipe");
+    let (piece, wall) = match joins {
+        // A copy's entity: the sides it joins were worked out for the copy (see `join_copy`).
+        Some((joined, copy_joints)) => joint_looks(&kind, x, y, dir, joined, copy_joints),
+        None if held_joint => {
+            let joined = match g.db.as_ref() {
+                Some(db) => held_joined(world, db, &kind, x, y),
+                None => 0,
+            };
+            joint_looks(&kind, x, y, dir, joined, joints)
         }
-        (Verdict::TooFar, false) => {
-            PreviewLook { tint: t.too_far, ghost: false, animated: true, marks: false, display: true }
+        None => joint_looks(&kind, x, y, dir, 0, &Joints::default()),
+    };
+    // A held pipe draws no fluid pictures: its pieces are the whole look.
+    let fluid = match kind.as_str() {
+        "pipe" | "infinity-pipe" => Fluid::None,
+        _ => Fluid::Preview { mirror: mirror && mirrors, arrows: !look.own_layers },
+    };
+    let layer = (!look.own_layers).then_some(RenderLayer::AirObject);
+    let mut placed =
+        Placed { fluid, piece, wall, ghost: look.ghost, ..tinted(entity, &kind, x, y, dir, exit, look.tint, layer) };
+    // A belt that can go there animates as it would once placed.
+    if look.animated
+        && let Some((rate, count)) =
+            g.db.as_ref().and_then(|db| db.entities.get(entity)).and_then(|e| belt_rate(e, &kind))
+    {
+        placed.frame = belt_frame(rate, count, ticks);
+    }
+    // A belt joins the belts and ghosts round it as it would once placed: shaped as the
+    // ghosts are (`ghost_belts`, rebuilt each frame), with itself in. Its caps are drawn
+    // first, as a placed belt's are.
+    if kind == "transport-belt" {
+        ghost_belts.add(&kind, x, y, crate::belts::dir4(dir));
+        let (shaped, caps) = shape_belt(ghost_belts, placed);
+        for cap in caps.iter().flatten() {
+            g.place(cap, out);
         }
-        (Verdict::Buildable, false) => {
-            PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false, display: false }
+        placed = shaped;
+    }
+    // A splitter's or underground preview gets the caps its belts would, in the preview's look.
+    if matches!(kind.as_str(), "splitter" | "underground-belt") {
+        ghost_belts.add(&kind, x, y, crate::belts::dir4(dir));
+        let first = out.len();
+        for (lane, shape) in under_caps(ghost_belts, &kind, x, y, dir, exit) {
+            g.place_under_cap(
+                entity,
+                lane,
+                dir,
+                shape,
+                placed.frame,
+                Some(look.tint),
+                look.ghost,
+                !look.own_layers,
+                out,
+            );
         }
-        (_, true) => PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false, display: false },
+        // On the preview's layer, as a held belt's caps are, so nothing beside it covers them.
+        if !look.own_layers {
+            for (key, _) in &mut out[first..] {
+                key.1 = RenderLayer::AirObject;
+            }
+        }
+    }
+    g.place(&placed, out);
+    // Out of reach, the preview (its caps too) blends in display values, as the game's too-far tint does.
+    if look.display {
+        display_placed(out, preview_start);
+    }
+    // The held preview's quality mark goes over the preview's own sprites, in their pass (see
+    // `place_preview_quality_mark`).
+    if let Some((sel, quality, tint)) = mark {
+        g.place_preview_quality_mark(entity, quality, sel, tint, look.display, out);
+    }
+}
+
+/// Where an entity of a held copy lies in 1/256 tiles: its place from the copy's middle, which is at `spot` (tiles).
+fn copy_place(spot: [f64; 2], e: &ClipEntity) -> (i64, i64) {
+    ((spot[0] * FIXED_ONE).round() as i64 + e.x, (spot[1] * FIXED_ONE).round() as i64 + e.y)
+}
+
+/// A copy's entity at its drawn place, as the world keeps an entity: `spot` (tiles) is the copy's middle.
+fn copy_entity(e: &ClipEntity, spot: [f64; 2]) -> Entity {
+    let (x, y) = copy_place(spot, e);
+    let record = EntityRecord { unit: 0, proto: e.proto, x, y, dir: e.dir, extra: None };
+    Entity { mirror: e.mirror, belt_output: e.exit, ..Entity::from(&record) }
+}
+
+/// A prototype's name and building data, when the world and the building data both know it.
+fn build_of<'a>(world: &'a World, db: &'a BuildDb, proto: u32) -> Option<(&'a str, &'a BuildProto)> {
+    let name = world.entity_protos.get(&proto)?.name.as_str();
+    Some((name, db.entities.get(name)?))
+}
+
+/// Adds the belts of a held copy to `belts` at `spot` (tiles), each by its kind and direction, so they join one another
+/// and the belts round them as they would once placed. `entities` are the copy's turned entities (see `copy_pieces`).
+fn add_copy_belts(belts: &mut crate::belts::Belts, world: &World, entities: &[ClipEntity], spot: [f64; 2]) {
+    for e in entities {
+        let Some(proto) = world.entity_protos.get(&e.proto) else { continue };
+        let (x, y) = copy_place(spot, e);
+        belts.add(&proto.kind, x, y, dir4(e.dir));
+    }
+}
+
+/// Whether an entity of prototype `proto` stands at (`x`, `y`) (1/256 tiles) facing `dir`, or a ghost of it does. An
+/// underground belt counts only at the same end (`exit`), and a prototype with `two_directions` stands the same way
+/// half a turn round (its directions compared by eighths). Looks at the entities at the place in `near`.
+fn stands(near: &Nearby, proto: u32, x: i64, y: i64, dir: u8, exit: bool, two_directions: bool) -> bool {
+    near.at(x, y).any(|e| {
+        e.x == x
+            && e.y == y
+            && same_way(e.dir, dir, two_directions)
+            && e.belt_output == exit
+            && ((e.ghost.is_none() && e.proto == proto) || e.ghost == Some(proto))
+    })
+}
+
+/// Whether two directions are the same way: equal, or equal in eighths for a `two_directions` prototype.
+fn same_way(a: u8, b: u8, two_directions: bool) -> bool {
+    if two_directions { a % 8 == b % 8 } else { a == b }
+}
+
+/// Whether the same building or its ghost stands at (`x`, `y`) facing another way than `dir` (see `same_way`).
+fn faces_other_way(near: &Nearby, proto: u32, x: i64, y: i64, dir: u8, two_directions: bool) -> bool {
+    near.at(x, y).any(|e| {
+        e.x == x
+            && e.y == y
+            && !same_way(e.dir, dir, two_directions)
+            && ((e.ghost.is_none() && e.proto == proto) || e.ghost == Some(proto))
+    })
+}
+
+/// The look of one entity of a held copy at `ent`: `ignorable` where the same building or its ghost already stands
+/// the same way (see `stands`), else red where the same one stands another way, else the verdict's tint.
+fn copy_look_at(
+    near: &Nearby,
+    e: &ClipEntity,
+    ent: &Entity,
+    two_directions: bool,
+    verdict: Verdict,
+    t: &PreviewTints,
+) -> PreviewLook {
+    let there = stands(near, e.proto, ent.x, ent.y, e.dir, e.exit, two_directions);
+    let other_way = !there && faces_other_way(near, e.proto, ent.x, ent.y, e.dir, two_directions);
+    copy_look(there, if other_way { Verdict::Blocked } else { verdict }, t)
+}
+
+/// The look of one entity of a held copy: `ignorable` where the same building or its ghost already stands the same
+/// way, else green where it can go and red where it can't. Never the too-far tint: a ghost can be placed anywhere.
+/// Animated, with no collision marks and no blend.
+fn copy_look(stands: bool, verdict: Verdict, t: &PreviewTints) -> PreviewLook {
+    let tint = match (stands, verdict) {
+        (true, _) => t.ignorable,
+        (false, Verdict::Buildable) => t.buildable,
+        (false, _) => t.not_buildable,
+    };
+    PreviewLook { tint, animated: true, marks: false, display: false, own_layers: false, ghost: false }
+}
+
+/// How a prototype takes a flip of a copy, from the building data (nothing for a prototype it doesn't know).
+fn flips_of(world: &World, db: &BuildDb, proto: u32) -> Flips {
+    let kind = world.entity_protos.get(&proto).map_or("", |p| p.kind.as_str());
+    build_of(world, db, proto)
+        .map(|(_, b)| Flips { mirrors: b.mirrors, chiral_half: b.chiral_half, rail: area::rail_flip(kind) })
+        .unwrap_or_default()
+}
+
+/// The crafting machines: a copy's pipe doesn't join one, as the use of a copy's machine isn't known.
+const COPY_MACHINES: [&str; 3] = ["assembling-machine", "furnace", "rocket-silo"];
+
+/// How far beyond the view a copy's entity may be and still be checked and drawn (its joins count all the same).
+const COPY_VIEW_MARGIN: f64 = 16.0;
+
+/// The sort key of the held blueprint's grid cell (`place_snap_frame`), high so that it lies over the other cursor
+/// boxes of the frame.
+const SNAP_FRAME_SUB: u16 = 60_000;
+
+/// The sort key of the spawn flag over a window's snap to grid frame: above the frame's own keys.
+const SPAWN_FLAG_SUB: u16 = 64_000;
+
+/// Where the spawn flag's middle lies from the frame's middle, in tiles.
+const SPAWN_FLAG_OFFSET: [f64; 2] = [0.27, -0.25];
+
+/// A held copy as a frame draws it: the entities a paste would build here (turned and flipped, the ones whose prototype
+/// the world and the building data know), the look of each (None for one out of view, which isn't checked or drawn),
+/// the sides each joins, and the joints those are drawn with (see `join_copy`). The lists are in the same order. Places
+/// are offsets from the copy's middle (`copy_place`).
+struct CopyDraw {
+    entities: Vec<ClipEntity>,
+    looks: Vec<Option<PreviewLook>>,
+    joined: Vec<u8>,
+    joints: Joints,
+}
+
+/// The prototype kind of an entity, from the world's prototypes ("" for one it doesn't know).
+fn kind_of<'a>(w: &'a World, e: &Entity) -> &'a str {
+    w.entity_protos.get(&e.proto).map_or("", |p| p.kind.as_str())
+}
+
+/// The tile (1/256 tiles, as the joints key them) an entity lies in.
+fn tile_of(e: &Entity) -> (i64, i64) {
+    (e.x.div_euclid(256), e.y.div_euclid(256))
+}
+
+/// The sides a copy's wall or gate on tile `t` joins: the copy's walls beside it (the low bits), and its gates beside
+/// it (the high bits), a gate joining on the two sides its line runs across (a vertical gate, the north and south).
+fn copy_wall_joined(walls: &HashSet<(i64, i64)>, gates: &HashMap<(i64, i64), bool>, t: (i64, i64)) -> u8 {
+    [(N, 0, -1, true), (E, 1, 0, false), (S, 0, 1, true), (W, -1, 0, false)].into_iter().fold(
+        0,
+        |mut joined, (side, dx, dy, along_vertical)| {
+            let next = (t.0 + dx, t.1 + dy);
+            if walls.contains(&next) {
+                joined |= side;
+            }
+            if gates.get(&next) == Some(&along_vertical) {
+                joined |= side << 4;
+            }
+            joined
+        },
+    )
+}
+
+/// Works out the joins of a held copy's entities at their drawn places (`ents`; each one's `joined` is set), and gives
+/// the joints they are drawn with. A pipe joins the fluid connections that lead into it, from the world and from the
+/// copy (but not a crafting machine's), as a held pipe does (`held_joined`). A wall or gate joins only the copy's walls
+/// and gates. The world's pipes are in the joints too, so a copy's pipe sees the straight pipes beside it. `near` holds
+/// the world's entities round the copy (see `copy_pieces`).
+fn join_copy(w: &World, db: &GraphicsDb, near: &Nearby, ents: &mut [Entity]) -> Joints {
+    // The fluid ends that lead into each place, for a held pipe and for a held heat pipe. Gathered once for the copy.
+    let mut fluid: HashMap<(i64, i64), u8> = HashMap::new();
+    let mut heat: HashMap<(i64, i64), u8> = HashMap::new();
+    // `own` is set for the copy's own entities, whose every fluid connection counts (see `held_ends`).
+    let note = |map: &mut HashMap<(i64, i64), u8>, held: &str, e: &Entity, proto: &EntityProto, own: bool| {
+        for (next, d) in held_ends(db, held, e, proto, own) {
+            let at = ((next[0] * FIXED_ONE).round() as i64, (next[1] * FIXED_ONE).round() as i64);
+            *map.entry(at).or_insert(0) |= side_towards(d);
+        }
+    };
+    for e in near.all() {
+        if let Some(proto) = w.entity_protos.get(&e.ghost.unwrap_or(e.proto)) {
+            note(&mut fluid, "pipe", e, proto, false);
+            note(&mut heat, "heat-pipe", e, proto, false);
+        }
+    }
+    for e in ents.iter() {
+        let kind = kind_of(w, e);
+        if let Some(proto) = w.entity_protos.get(&e.proto).filter(|_| !COPY_MACHINES.contains(&kind)) {
+            note(&mut fluid, "pipe", e, proto, true);
+            note(&mut heat, "heat-pipe", e, proto, true);
+        }
+    }
+    let mut walls = HashSet::new();
+    let mut gates = HashMap::new();
+    for e in ents.iter() {
+        match kind_of(w, e) {
+            "wall" => {
+                walls.insert(tile_of(e));
+            }
+            "gate" => {
+                gates.insert(tile_of(e), matches!(dir4(e.dir), 0 | 2));
+            }
+            _ => {}
+        }
+    }
+    for e in ents.iter_mut() {
+        e.joined = match kind_of(w, e) {
+            "pipe" | "infinity-pipe" => fluid.get(&(e.x, e.y)).copied().unwrap_or(0),
+            "heat-pipe" => heat.get(&(e.x, e.y)).copied().unwrap_or(0),
+            "wall" | "gate" => copy_wall_joined(&walls, &gates, tile_of(e)),
+            _ => 0,
+        };
+    }
+    let mut joints = Joints::default();
+    let states = HashMap::new();
+    for e in near.all().filter(|e| matches!(kind_of(w, e), "pipe" | "infinity-pipe")) {
+        joints.add_entity(e, &w.entity_protos, &states);
+    }
+    for e in ents.iter() {
+        joints.add_entity(e, &w.entity_protos, &states);
+    }
+    joints
+}
+
+/// A held copy's entities at their drawn places, with `spot` (tiles) its middle: the entities whose prototype has no
+/// build data are left out. The rest are returned with their place in the clip (so their numbers are still known),
+/// as world entities, and with the joins they are drawn with (see `join_copy`). `near` holds the world's entities
+/// round the copy.
+fn copy_joins(
+    world: &World,
+    db: &GraphicsDb,
+    near: &Nearby,
+    entities: Vec<(usize, ClipEntity)>,
+    spot: [f64; 2],
+) -> (Vec<(usize, ClipEntity)>, Vec<Entity>, Joints) {
+    let build = &db.building;
+    let kept: Vec<(usize, ClipEntity)> =
+        entities.into_iter().filter(|(_, e)| build_of(world, build, e.proto).is_some()).collect();
+    let mut ents: Vec<Entity> = kept.iter().map(|(_, e)| copy_entity(e, spot)).collect();
+    let joints = join_copy(world, db, near, &mut ents);
+    (kept, ents, joints)
+}
+
+/// The things of a blueprint's copy for its window's preview: each entity whose prototype is known, with its selection
+/// box, and each floor, with its tile's box. Their places are from the copy's middle (`x`, `y` in 1/256 tiles). Those
+/// without a number in the clip (`numbers`, `tile_numbers`) are left out.
+pub(crate) fn blueprint_things(world: &World, clip: &Clip) -> Vec<PreviewThing> {
+    let entities = clip.entities.iter().enumerate().filter_map(|(i, e)| {
+        let number = *clip.numbers.get(i)?;
+        let proto = world.entity_protos.get(&e.proto)?;
+        let place = [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE];
+        let sel = highlight::selection_at(proto.selection, e.dir % 16, place);
+        Some(PreviewThing { part: Part::Entity, number, sel })
+    });
+    let floors = clip.tiles.iter().enumerate().filter_map(|(i, t)| {
+        let number = *clip.tile_numbers.get(i)?;
+        let (x, y) = (t.x as f64 / FIXED_ONE, t.y as f64 / FIXED_ONE);
+        Some(PreviewThing { part: Part::Tile, number, sel: [x - 0.5, y - 0.5, x + 0.5, y + 0.5] })
+    });
+    entities.chain(floors).collect()
+}
+
+/// Whether a blueprint's copy has a rail: an entity whose prototype's type `area::rail_flip` knows. A window's snap to
+/// grid then moves in steps of 2 tiles, as rails stand on every second tile.
+pub(crate) fn clip_has_rails(world: &World, clip: &Clip) -> bool {
+    clip.entities
+        .iter()
+        .any(|e| world.entity_protos.get(&e.proto).is_some_and(|p| area::rail_flip(p.kind.as_str()).is_some()))
+}
+
+/// The sprites of a blueprint's preview with the flags it leaves out: shadows and lights are dropped, and the ghost
+/// and display flags are taken off the rest.
+fn preview_flags(sprites: &[SpriteInstance]) -> Vec<SpriteInstance> {
+    sprites
+        .iter()
+        .filter(|s| s.flags & (SPRITE_SHADOW | SPRITE_LIGHT) == 0)
+        .map(|s| SpriteInstance { flags: s.flags & !(SPRITE_GHOST | SPRITE_DISPLAY), ..*s })
+        .collect()
+}
+
+/// The copy as a frame draws it, from the copy's entities turned and flipped as the hand has them, at `spot` (tiles),
+/// with a footprint of `footprint` tiles. `view` is the rectangle (tiles, `[x1, y1, x2, y2]`) an entity must be in,
+/// with `COPY_VIEW_MARGIN`, to be checked and drawn. The turning is done once a frame (see `CopyDraw`), and the world's
+/// entities round the copy are indexed once a frame (`Nearby`).
+#[allow(clippy::too_many_arguments)]
+fn copy_pieces(
+    world: &World,
+    db: &GraphicsDb,
+    clip: &Clip,
+    dir: u8,
+    mirror: bool,
+    (spot, footprint): ([f64; 2], [u32; 2]),
+    t: &PreviewTints,
+    view: [f64; 4],
+) -> CopyDraw {
+    let build = &db.building;
+    let turned: Vec<(usize, ClipEntity)> =
+        area::turned(clip, dir, mirror, |p| flips_of(world, build, p)).into_iter().enumerate().collect();
+    let half = [footprint[0] as f64 / 2.0, footprint[1] as f64 / 2.0];
+    let area = Rect { min: [spot[0] - half[0], spot[1] - half[1]], max: [spot[0] + half[0], spot[1] + half[1]] };
+    let near = Nearby::new(world, build, area);
+    let (kept, ents, joints) = copy_joins(world, db, &near, turned, spot);
+    let entities: Vec<ClipEntity> = kept.into_iter().map(|(_, e)| e).collect();
+    let looks = entities
+        .iter()
+        .zip(&ents)
+        .map(|(e, ent)| {
+            let at = [ent.x as f64 / FIXED_ONE, ent.y as f64 / FIXED_ONE];
+            let out_of_view = at[0] < view[0] || at[1] < view[1] || at[0] > view[2] || at[1] > view[3];
+            if out_of_view {
+                return None;
+            }
+            let Some((name, bp)) = build_of(world, build, e.proto) else {
+                return Some(copy_look(false, Verdict::Blocked, t));
+            };
+            let verdict =
+                placement::check_near(&near, world, build, name, bp, at, e.dir, None, None, e.quality.as_deref());
+            Some(copy_look_at(&near, e, ent, bp.two_directions, verdict, t))
+        })
+        .collect();
+    CopyDraw { entities, looks, joined: ents.iter().map(|e| e.joined).collect(), joints }
+}
+
+/// Whether a prototype of type `kind` is a mover (a car, a spider vehicle or rolling stock, by type). Movers get no quality mark, on the
+/// held preview either (the rest of the world's movers are left out by their unit, see the entity loop).
+fn is_mover_type(kind: &str) -> bool {
+    matches!(kind, "car" | "spider-vehicle") || ROLLING_STOCK.contains(&kind)
+}
+
+/// The tint of one floor tile's preview: what the floor can do there. Out of reach it is the too-far
+/// tint, unless the builds are ghosts (nothing is out of reach for them): then the buildable tint.
+fn floor_tint(v: FloorVerdict, ghost: bool, t: &PreviewTints) -> [f32; 4] {
+    match v {
+        FloorVerdict::Buildable => t.floor_buildable,
+        FloorVerdict::Blocked => t.floor_not_buildable,
+        FloorVerdict::TooFar if ghost => t.floor_buildable,
+        FloorVerdict::TooFar => t.floor_too_far,
+        FloorVerdict::Same => t.floor_same,
     }
 }
 
@@ -3170,7 +4459,7 @@ fn held_joined(w: &World, db: &GraphicsDb, kind: &str, x: i64, y: i64) -> u8 {
                 continue;
             }
             let Some(proto) = w.entity_protos.get(&e.ghost.unwrap_or(e.proto)) else { continue };
-            ends.extend(held_ends(db, kind, e, proto));
+            ends.extend(held_ends(db, kind, e, proto, false));
         }
     }
     sides_led_into([x as f64 / FIXED_ONE, y as f64 / FIXED_ONE], ends)
@@ -3178,8 +4467,9 @@ fn held_joined(w: &World, db: &GraphicsDb, kind: &str, x: i64, y: i64) -> u8 {
 
 /// The ends of one entity's connections that a held pipe or heat pipe of kind `held` could join: a held
 /// heat pipe takes heat connections, a held pipe takes fluid box connections. A fluid connection of an
-/// entity that is not a pipe counts only when the bridge says it is in use (`fluid_open`, `fluid_joined`).
-fn held_ends(db: &GraphicsDb, held: &str, e: &Entity, proto: &EntityProto) -> Vec<([f64; 2], u8)> {
+/// entity that is not a pipe counts only when the bridge says it is in use (`fluid_open`, `fluid_joined`),
+/// unless `own` says it is one of a copy's own entities, where every connection that isn't underground counts.
+fn held_ends(db: &GraphicsDb, held: &str, e: &Entity, proto: &EntityProto, own: bool) -> Vec<([f64; 2], u8)> {
     let pos = [e.x as f64 / FIXED_ONE, e.y as f64 / FIXED_ONE];
     if held == "heat-pipe" {
         let Some(graphics) = db.entities.get(&proto.name) else { return Vec::new() };
@@ -3202,7 +4492,7 @@ fn held_ends(db: &GraphicsDb, held: &str, e: &Entity, proto: &EntityProto) -> Ve
             let (_, next, dir) = fluid::placed(c, pos, e.dir, e.mirror);
             let offset =
                 [((next[0] - pos[0]) * FIXED_ONE).round() as i64, ((next[1] - pos[1]) * FIXED_ONE).round() as i64];
-            (pipe || e.fluid_open.contains(&offset) || e.fluid_joined.contains(&offset)).then_some((next, dir))
+            (own || pipe || e.fluid_open.contains(&offset) || e.fluid_joined.contains(&offset)).then_some((next, dir))
         })
         .collect()
 }
@@ -3381,11 +4671,36 @@ fn message_jump(msg: &ServerMsg, newly_dead: bool, playing: bool, player: Option
     }
 }
 
+/// The index in `main` of the first slot holding the quality the held item steps to: the next higher quality with `up`
+/// (else the next lower) among the qualities the main inventory holds of the item's name. `rank` gives a quality's
+/// (level, order); a quality it doesn't know is never stepped to or from. No wrap: None at the top or bottom.
+fn quality_step(held: &ItemId, main: &[Slot], rank: impl Fn(&str) -> Option<(u32, String)>, up: bool) -> Option<usize> {
+    let current = rank(held.quality().unwrap_or("normal"))?;
+    let options: Vec<(usize, &str, (u32, String))> = main
+        .iter()
+        .enumerate()
+        .filter_map(|(i, slot)| {
+            let (item, _) = slot.as_ref()?;
+            if item.name() != held.name() {
+                return None;
+            }
+            let quality = item.quality().unwrap_or("normal");
+            Some((i, quality, rank(quality)?))
+        })
+        .collect();
+    let steps = options.iter().filter(|(_, _, r)| if up { *r > current } else { *r < current });
+    let next = if up { steps.min_by(|a, b| a.2.cmp(&b.2)) } else { steps.max_by(|a, b| a.2.cmp(&b.2)) }?;
+    let quality = next.1;
+    options.iter().find(|(_, q, _)| *q == quality).map(|(i, _, _)| *i)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
-    use unleashed_world::{Chunk, Entity};
+    use unleashed_world::{Chunk, Entity, Mover, TILES_PER_CHUNK, TileProto};
+
+    use unleashed_protocol::ItemId;
 
     use super::*;
     use crate::joints::{E, N, W};
@@ -3430,25 +4745,56 @@ mod tests {
     }
 
     #[test]
-    fn a_fast_transfer_count_of_none_left_empties_the_hand() {
-        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 0), FastLeft::Empty);
-        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 2, 2, 5), FastLeft::Keep(5));
+    fn a_fast_transfer_count_of_none_left_spends_the_stack() {
+        assert_eq!(
+            fast_left(Some(&ItemId::normal("steel-plate")), Some(&ItemId::normal("steel-plate")), 2, 2, 0),
+            FastLeft::Empty
+        );
+        assert_eq!(
+            fast_left(Some(&ItemId::normal("steel-plate")), Some(&ItemId::normal("steel-plate")), 2, 2, 5),
+            FastLeft::Keep(5)
+        );
+    }
+
+    #[test]
+    fn a_fast_drag_goes_on_to_later_entities_only_while_its_stack_is_not_spent() {
+        assert!(fast_goes_on(true, true, true), "a first entity always goes on");
+        assert!(fast_goes_on(true, true, false), "a first entity always goes on");
+        assert!(!fast_goes_on(false, true, true), "a later entity once the stack is spent");
+        assert!(fast_goes_on(false, true, false), "a later entity while the stack is not spent");
+        assert!(fast_goes_on(false, false, true), "a drag that takes items out is not stopped");
     }
 
     #[test]
     fn a_fast_transfer_count_about_another_drag_or_hand_is_ignored() {
-        assert_eq!(fast_left(Some("steel-plate"), Some("steel-plate"), 1, 2, 0), FastLeft::Ignore, "an earlier drag");
-        assert_eq!(fast_left(None, Some("steel-plate"), 2, 2, 3), FastLeft::Ignore, "the hand is empty");
-        assert_eq!(fast_left(Some("coal"), Some("steel-plate"), 2, 2, 3), FastLeft::Ignore, "another item now");
-        assert_eq!(fast_left(Some("steel-plate"), None, 2, 2, 3), FastLeft::Ignore, "a drag that took items");
+        assert_eq!(
+            fast_left(Some(&ItemId::normal("steel-plate")), Some(&ItemId::normal("steel-plate")), 1, 2, 0),
+            FastLeft::Ignore,
+            "an earlier drag"
+        );
+        assert_eq!(
+            fast_left(None, Some(&ItemId::normal("steel-plate")), 2, 2, 3),
+            FastLeft::Ignore,
+            "the hand is empty"
+        );
+        assert_eq!(
+            fast_left(Some(&ItemId::normal("coal")), Some(&ItemId::normal("steel-plate")), 2, 2, 3),
+            FastLeft::Ignore,
+            "another item now"
+        );
+        assert_eq!(
+            fast_left(Some(&ItemId::normal("steel-plate")), None, 2, 2, 3),
+            FastLeft::Ignore,
+            "a drag that took items"
+        );
     }
 
     #[test]
     fn a_new_drag_starts_with_the_known_count_or_the_slot_count() {
-        let known = ("steel-plate".to_string(), 13);
-        assert_eq!(drag_count(Some(&known), "steel-plate", 50), 13);
-        assert_eq!(drag_count(Some(&known), "explosives", 50), 50, "another item is known");
-        assert_eq!(drag_count(None, "steel-plate", 50), 50, "nothing is known");
+        let known = (ItemId::normal("steel-plate"), 13);
+        assert_eq!(drag_count(Some(&known), &ItemId::normal("steel-plate"), 50), 13);
+        assert_eq!(drag_count(Some(&known), &ItemId::normal("explosives"), 50), 50, "another item is known");
+        assert_eq!(drag_count(None, &ItemId::normal("steel-plate"), 50), 50, "nothing is known");
     }
 
     #[test]
@@ -3699,7 +5045,7 @@ mod tests {
     /// A preview of `entity` at `pos` facing `dir`, not a ghost, buildable.
     fn preview(item: &str, entity: &str, pos: [f64; 2], dir: u8, ghost: bool) -> Preview {
         Preview {
-            item: item.into(),
+            item: ItemId::normal(item),
             entity: entity.into(),
             pos,
             dir,
@@ -3733,6 +5079,9 @@ mod tests {
             heat_joined: 0,
             cliff: None,
             marked: false,
+            quality: None,
+            upgrade: None,
+            view: None,
         }
     }
 
@@ -3797,49 +5146,153 @@ mod tests {
 
     #[test]
     fn a_pole_question_is_asked_once_per_item_and_spot_and_again_after_sixty_frames() {
-        let asked = ("small-electric-pole".to_string(), [256, 512], 10);
+        let asked = (ItemId::normal("small-electric-pole"), [256, 512], 10);
         let same = Some(&asked);
-        assert!(!ask_due(same, "small-electric-pole", [256, 512], 11));
-        assert!(!ask_due(same, "small-electric-pole", [256, 512], 69));
-        assert!(ask_due(same, "small-electric-pole", [256, 512], 70), "60 frames on");
-        assert!(ask_due(same, "small-electric-pole", [512, 512], 11), "another spot");
-        assert!(ask_due(same, "medium-electric-pole", [256, 512], 11), "another item at the same spot");
-        assert!(ask_due(None, "small-electric-pole", [256, 512], 0));
+        assert!(!ask_due(same, &ItemId::normal("small-electric-pole"), [256, 512], 11));
+        assert!(!ask_due(same, &ItemId::normal("small-electric-pole"), [256, 512], 69));
+        assert!(ask_due(same, &ItemId::normal("small-electric-pole"), [256, 512], 70), "60 frames on");
+        assert!(ask_due(same, &ItemId::normal("small-electric-pole"), [512, 512], 11), "another spot");
+        assert!(
+            ask_due(same, &ItemId::normal("medium-electric-pole"), [256, 512], 11),
+            "another item at the same spot"
+        );
+        assert!(ask_due(None, &ItemId::normal("small-electric-pole"), [256, 512], 0));
     }
 
     #[test]
     fn an_answer_draws_only_for_its_item_and_spot() {
-        let probe = ("small-electric-pole".to_string(), [256, 512], vec![7, 9]);
+        let probe = (ItemId::normal("small-electric-pole"), [256, 512], vec![7, 9]);
         let some = Some(&probe);
-        assert_eq!(probe_units(some, "small-electric-pole", [256, 512]), Some(&[7, 9][..]));
-        assert_eq!(probe_units(some, "medium-electric-pole", [256, 512]), None);
-        assert_eq!(probe_units(some, "small-electric-pole", [0, 0]), None);
-        assert_eq!(probe_units(None, "small-electric-pole", [256, 512]), None);
+        assert_eq!(probe_units(some, &ItemId::normal("small-electric-pole"), [256, 512]), Some(&[7, 9][..]));
+        assert_eq!(probe_units(some, &ItemId::normal("medium-electric-pole"), [256, 512]), None);
+        assert_eq!(probe_units(some, &ItemId::normal("small-electric-pole"), [0, 0]), None);
+        assert_eq!(probe_units(None, &ItemId::normal("small-electric-pole"), [256, 512]), None);
+    }
+
+    /// A pole's build data for the spot rules: a square box of half-width `h`, in the group every pole shares.
+    fn pole_proto(h: f64) -> BuildProto {
+        BuildProto {
+            kind: "electric-pole".into(),
+            size: [1, 1],
+            grid: 1,
+            rotation: 0,
+            fast_replace: Some("electric-pole".into()),
+            collision_box: [[-h, -h], [h, h]],
+            layers: HashSet::new(),
+            tiles_only: false,
+            not_self: false,
+            tile_rules: vec![],
+            mirrors: false,
+            chiral_half: false,
+            two_directions: false,
+            related_underground: None,
+            max_distance: 0,
+            quality_mark: 1.0,
+            player_made: false,
+            minable: false,
+        }
+    }
+
+    /// A pole named `name` in `quality` at the spot (the origin), for `spot_pole`.
+    fn pole_at<'a>(name: &'a str, quality: Option<&'a str>, proto: &'a BuildProto) -> placement::OnSpot<'a> {
+        placement::OnSpot { name, quality, proto, rect: placement::placed_box(proto.collision_box, 0, [0.0, 0.0]) }
     }
 
     #[test]
-    fn a_real_pole_on_the_spot_takes_it() {
-        use unleashed_assets::PoleWires;
-        let ends = PoleWires { ends: Vec::new() };
-        let poles = [wires::PoleAt { unit: 4, pos: [1.0, 2.0], ends: &ends, copper: &[] }];
-        assert!(spot_taken(&poles, [256, 512]));
-        assert!(!spot_taken(&poles, [256, 513]), "a spot beside it is free");
-        assert!(!spot_taken(&[], [256, 512]));
+    fn a_pole_alike_on_the_spot_takes_it_and_one_the_held_pole_replaces_is_left_out() {
+        let small = pole_proto(0.15);
+        let s = "small-electric-pole";
+        let held = pole_at(s, Some("rare"), &small);
+        assert_eq!(spot_pole(&held, &pole_at(s, Some("rare"), &small)), SpotPole::Taken, "the same pole");
+        assert_eq!(spot_pole(&held, &pole_at(s, None, &small)), SpotPole::Replaced, "a normal one of its name");
+        let normal = pole_at(s, None, &small);
+        assert_eq!(spot_pole(&normal, &pole_at(s, None, &small)), SpotPole::Taken, "a normal one takes it");
+        assert_eq!(spot_pole(&normal, &pole_at(s, Some("rare"), &small)), SpotPole::Replaced);
+    }
+
+    #[test]
+    fn a_medium_pole_replaces_a_small_one_in_any_quality_and_a_small_one_does_not_replace_a_medium() {
+        let (small, medium) = (pole_proto(0.15), pole_proto(0.35));
+        let (s, m) = ("small-electric-pole", "medium-electric-pole");
+        let rare_medium = pole_at(m, Some("rare"), &medium);
+        assert_eq!(spot_pole(&rare_medium, &pole_at(s, None, &small)), SpotPole::Replaced, "rare over normal");
+        assert_eq!(spot_pole(&rare_medium, &pole_at(s, Some("rare"), &small)), SpotPole::Replaced, "rare over rare");
+        let normal_medium = pole_at(m, None, &medium);
+        assert_eq!(spot_pole(&normal_medium, &pole_at(s, None, &small)), SpotPole::Replaced, "normal over normal");
+        let rare_small = pole_at(s, Some("rare"), &small);
+        assert_eq!(spot_pole(&rare_small, &pole_at(m, Some("rare"), &medium)), SpotPole::Free, "a bigger box stays");
+        assert_eq!(spot_pole(&rare_small, &pole_at(m, None, &medium)), SpotPole::Free, "another name, another quality");
+        assert_eq!(spot_pole(&rare_medium, &pole_at(m, Some("rare"), &medium)), SpotPole::Taken, "the same pole");
+    }
+
+    #[test]
+    fn a_pole_with_no_fast_replace_group_replaces_nothing_but_an_alike_one() {
+        let (mut small, bare) = (pole_proto(0.15), pole_proto(0.15));
+        small.fast_replace = None;
+        let s = "small-electric-pole";
+        let held = pole_at(s, Some("rare"), &small);
+        assert_eq!(spot_pole(&held, &pole_at(s, None, &bare)), SpotPole::Free, "no group, no replacing");
+        assert_eq!(spot_pole(&held, &pole_at(s, Some("rare"), &small)), SpotPole::Taken, "alike still takes it");
+    }
+
+    #[test]
+    fn vehicles_and_rolling_stock_are_movers_by_type_and_nothing_else_is() {
+        assert!(is_mover_type("car"));
+        assert!(is_mover_type("spider-vehicle"));
+        assert!(is_mover_type("locomotive"));
+        assert!(is_mover_type("cargo-wagon"));
+        assert!(!is_mover_type("assembling-machine"));
+        assert!(!is_mover_type("transport-belt"));
     }
 
     #[test]
     fn the_preview_look_follows_the_verdict_and_ghosts() {
         let t = PreviewTints::default();
-        let buildable = PreviewLook { tint: t.buildable, ghost: false, animated: true, marks: false, display: false };
-        let blocked = PreviewLook { tint: t.not_buildable, ghost: false, animated: true, marks: true, display: false };
-        let too_far = PreviewLook { tint: t.too_far, ghost: false, animated: true, marks: false, display: true };
-        let ghost = PreviewLook { tint: t.ghost, ghost: true, animated: false, marks: false, display: false };
+        let buildable = PreviewLook {
+            tint: t.buildable,
+            animated: true,
+            marks: false,
+            display: false,
+            own_layers: false,
+            ghost: false,
+        };
+        let blocked = PreviewLook {
+            tint: t.not_buildable,
+            animated: true,
+            marks: true,
+            display: false,
+            own_layers: false,
+            ghost: false,
+        };
+        let too_far = PreviewLook {
+            tint: t.too_far,
+            animated: true,
+            marks: false,
+            display: true,
+            own_layers: false,
+            ghost: false,
+        };
         assert_eq!(preview_look(Verdict::Buildable, false, &t), buildable);
         assert_eq!(preview_look(Verdict::Blocked, false, &t), blocked);
-        // A blocked ghost build is drawn as blocked: red, not a ghost, marked.
-        assert_eq!(preview_look(Verdict::Blocked, true, &t), blocked);
         assert_eq!(preview_look(Verdict::TooFar, false, &t), too_far);
-        assert_eq!(preview_look(Verdict::Buildable, true, &t), ghost);
+        // A ghost build is drawn as a buildable preview, in reach or not: the game's ghost blue is only for
+        // ghosts already placed.
+        assert_eq!(preview_look(Verdict::Buildable, true, &t), buildable);
+        assert_eq!(preview_look(Verdict::TooFar, true, &t), buildable);
+        // A blocked ghost build is drawn as blocked: red, marked.
+        assert_eq!(preview_look(Verdict::Blocked, true, &t), blocked);
+    }
+
+    #[test]
+    fn a_floor_out_of_reach_as_a_ghost_is_drawn_buildable() {
+        let t = PreviewTints::default();
+        assert_eq!(floor_tint(FloorVerdict::TooFar, true, &t), t.floor_buildable);
+        assert_eq!(floor_tint(FloorVerdict::TooFar, false, &t), t.floor_too_far);
+        assert_eq!(floor_tint(FloorVerdict::Blocked, true, &t), t.floor_not_buildable);
+        assert_eq!(floor_tint(FloorVerdict::Blocked, false, &t), t.floor_not_buildable);
+        assert_eq!(floor_tint(FloorVerdict::Same, true, &t), t.floor_same);
+        assert_eq!(floor_tint(FloorVerdict::Same, false, &t), t.floor_same);
+        assert_eq!(floor_tint(FloorVerdict::Buildable, true, &t), t.floor_buildable);
     }
 
     #[test]
@@ -3913,8 +5366,9 @@ mod tests {
 
     #[test]
     fn a_build_command_takes_the_spot_facing_and_slot_of_the_preview() {
-        let slots = [None, Some(("transport-belt".to_string(), 9))];
-        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
+        let slots = [None, Some((ItemId::normal("transport-belt"), 9))];
+        let hand =
+            Hand { item: Some(ItemId::normal("transport-belt")), dir: 4, mirror: false, from_slot: None, stack: None };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, false);
         let Command::Build {
             item, x, y, dir, ghost, super_forced, mirror, slot, replace_exit, exit, take_belt, ..
@@ -3939,8 +5393,9 @@ mod tests {
 
     #[test]
     fn a_ghost_build_is_super_forced_when_asked_and_takes_no_slot() {
-        let slots = [None, Some(("transport-belt".to_string(), 9))];
-        let hand = Hand { item: Some("transport-belt".into()), dir: 4, mirror: false };
+        let slots = [None, Some((ItemId::normal("transport-belt"), 9))];
+        let hand =
+            Hand { item: Some(ItemId::normal("transport-belt")), dir: 4, mirror: false, from_slot: None, stack: None };
         let p = preview("transport-belt", "transport-belt", [3.5, -0.5], 4, true);
         let Command::Build { item, x, y, dir, ghost, super_forced, mirror, slot, .. } =
             build_json_of(&p, &hand, false, &slots, true)
@@ -3956,7 +5411,7 @@ mod tests {
     #[test]
     fn a_flipped_hand_mirrors_only_an_entity_that_mirrors() {
         let slots: [Slot; 0] = [];
-        let hand = Hand { item: Some("pump".into()), dir: 0, mirror: true };
+        let hand = Hand { item: Some(ItemId::normal("pump")), dir: 0, mirror: true, from_slot: None, stack: None };
         let p = preview("pump", "pump", [0.5, 0.5], 0, false);
         let mirrored = |mirrors| match build_json_of(&p, &hand, mirrors, &slots, false) {
             Command::Build { mirror, .. } => mirror,
@@ -3988,12 +5443,392 @@ mod tests {
             heat_joined: 0,
             cliff: None,
             marked: false,
+            quality: None,
+            upgrade: None,
+            view: None,
         }
     }
 
     /// A prototype of `name` and `kind`.
     fn proto(name: &str, kind: &str) -> EntityProto {
         EntityProto { name: name.into(), kind: kind.into(), selection: [0.0; 4], map_colour: [0; 3] }
+    }
+
+    #[test]
+    fn a_copy_finds_the_building_or_its_ghost_standing_the_same_way_in_its_place() {
+        let mut world = World::default();
+        let chest = ent(1, 3, 1.0, 2.0, 0, None);
+        // A ghost is an entity-ghost (9) standing for the building 7.
+        let ghost = ent(2, 9, 4.0, 2.0, 4, Some(7));
+        world.chunks.insert((0, 0), Chunk { tiles: vec![], entities: vec![chest, ghost] });
+        let near = near_round(&world, 0.0, 0.0, 8.0, 8.0);
+        assert!(stands(&near, 3, 256, 512, 0, false, false), "the building itself");
+        assert!(!stands(&near, 3, 256, 512, 4, false, false), "facing another way");
+        assert!(!stands(&near, 3, 512, 512, 0, false, false), "another place");
+        assert!(!stands(&near, 4, 256, 512, 0, false, false), "another building");
+        assert!(stands(&near, 7, 1024, 512, 4, false, false), "a ghost of it");
+        assert!(!stands(&near, 7, 1024, 512, 0, false, false), "a ghost facing another way");
+        assert!(!stands(&near, 9, 1024, 512, 4, false, false), "the ghost's own prototype is not the building");
+        assert!(!stands(&near, 3, 40 * 256, 0, 0, false, false), "a chunk with nothing in it");
+    }
+
+    #[test]
+    fn a_copy_entity_lies_at_the_spot_plus_its_offset_in_sixteenths_of_a_tile() {
+        let e = ClipEntity { x: -128, y: 256, ..ClipEntity::default() };
+        assert_eq!(copy_place([0.5, 2.0], &e), (0, 768));
+    }
+
+    #[test]
+    fn a_copy_is_ignorable_where_it_stands_and_otherwise_green_or_red_never_too_far() {
+        let t = PreviewTints::default();
+        assert_eq!(copy_look(true, Verdict::Blocked, &t).tint, t.ignorable, "it stands there, whatever the check says");
+        assert_eq!(copy_look(true, Verdict::Buildable, &t).tint, t.ignorable);
+        assert_eq!(copy_look(false, Verdict::Buildable, &t).tint, t.buildable);
+        assert_eq!(copy_look(false, Verdict::Blocked, &t).tint, t.not_buildable);
+        assert_eq!(copy_look(false, Verdict::TooFar, &t).tint, t.not_buildable, "never the too-far tint");
+        let look = copy_look(false, Verdict::Buildable, &t);
+        assert!(look.animated && !look.marks && !look.display);
+    }
+
+    #[test]
+    fn a_copy_underground_stands_only_at_the_same_end_and_a_two_directions_one_half_a_turn_round() {
+        let mut world = World::default();
+        let underground = Entity { belt_output: true, ..ent(1, 5, 1.0, 1.0, 0, None) };
+        let tank = ent(1, 6, 3.0, 1.0, 0, None);
+        world.chunks.insert((0, 0), Chunk { tiles: vec![], entities: vec![underground, tank] });
+        let near = near_round(&world, 0.0, 0.0, 8.0, 8.0);
+        assert!(stands(&near, 5, 256, 256, 0, true, false), "the same end");
+        assert!(!stands(&near, 5, 256, 256, 0, false, false), "the other end");
+        assert!(stands(&near, 6, 768, 256, 8, false, true), "half a turn round, as its eighth");
+        assert!(!stands(&near, 6, 768, 256, 4, false, true), "a quarter turn is another way");
+        assert!(!stands(&near, 6, 768, 256, 8, false, false), "without two_directions, half a turn is another way");
+    }
+
+    /// The index of `w`'s entities round the tiles `x1..x2`, `y1..y2`, with no build data: their places only.
+    fn near_round(w: &World, x1: f64, y1: f64, x2: f64, y2: f64) -> Nearby<'_> {
+        Nearby::new(w, &BuildDb::default(), Rect { min: [x1, y1], max: [x2, y2] })
+    }
+
+    /// A copy's entity of prototype `proto` on tile (`tx`, `ty`) facing `dir`, placed as `copy_entity` places it.
+    fn copy_ent(proto: u32, tx: i64, ty: i64, dir: u8) -> Entity {
+        let record = EntityRecord { unit: 0, proto, x: tx * 256 + 128, y: ty * 256 + 128, dir, extra: None };
+        Entity::from(&record)
+    }
+
+    #[test]
+    fn a_copy_of_four_pipes_joins_its_neighbours_and_the_ends_are_one_sided() {
+        let (w, db) = held_world(vec![]);
+        let mut row: Vec<Entity> = (0..4).map(|x| copy_ent(1, x, 0, 0)).collect();
+        join_copy(&w, &db, &near_round(&w, -2.0, -2.0, 6.0, 2.0), &mut row);
+        let joined: Vec<u8> = row.iter().map(|e| e.joined).collect();
+        assert_eq!(joined, vec![E, E | W, E | W, W], "two ends, two middles");
+    }
+
+    #[test]
+    fn a_copy_pipe_joins_a_pipe_of_the_world_beside_it() {
+        let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false)]);
+        let mut pipe = vec![copy_ent(1, 0, 0, 0)];
+        join_copy(&w, &db, &near_round(&w, -2.0, -2.0, 6.0, 2.0), &mut pipe);
+        assert_eq!(pipe[0].joined, W, "the world's pipe on its west");
+    }
+
+    /// A world with a pipe (1), a pipe-to-ground (6), a storage tank (7) and an assembler (3), each with one connection
+    /// that leads into its tile from the east or the west: a pipe-to-ground's normal one leads west, its
+    /// underground one east. The entities `list` are in its chunks, and nothing else.
+    fn fluid_world(list: Vec<Entity>) -> (World, GraphicsDb) {
+        let mut w = World::default();
+        w.entity_protos.insert(1, proto("pipe", "pipe"));
+        w.entity_protos.insert(3, proto("assembling-machine-1", "assembling-machine"));
+        w.entity_protos.insert(6, proto("pipe-to-ground", "pipe-to-ground"));
+        w.entity_protos.insert(7, proto("storage-tank", "storage-tank"));
+        w.chunks = chunks_of(list);
+        let dump = json!({
+            "pipe": {"pipe": {"fluid_box": {"pipe_connections": [
+                {"position": [0, 0], "direction": 4}, {"position": [0, 0], "direction": 12},
+            ]}}},
+            "pipe-to-ground": {"pipe-to-ground": {"fluid_box": {"pipe_connections": [
+                {"position": [0, 0], "direction": 12},
+                {"connection_type": "underground", "direction": 4, "position": [0, 0], "max_underground_distance": 10},
+            ]}}},
+            "storage-tank": {"storage-tank": {"fluid_box": {"pipe_connections": [
+                {"position": [0, 0], "direction": 12},
+            ]}}},
+            "assembling-machine": {"assembling-machine-1": {"fluid_box": {"pipe_connections": [
+                {"position": [0, 0], "direction": 4},
+            ]}}},
+        });
+        (w, GraphicsDb::from_dump(&dump))
+    }
+
+    #[test]
+    fn a_copy_pipe_joins_its_own_pipe_to_ground_and_tank_but_not_their_underground_side_or_a_machine() {
+        // A copy pipe at (0, 0) with a pipe-to-ground to its east (its normal connection leads west into it).
+        let (w, db) = fluid_world(vec![]);
+        let near = near_round(&w, -2.0, -2.0, 6.0, 2.0);
+        let mut row = vec![copy_ent(1, 0, 0, 0), copy_ent(6, 1, 0, 0)];
+        join_copy(&w, &db, &near, &mut row);
+        assert_eq!(row[0].joined, E, "a pipe-to-ground's normal connection counts");
+        // The same, with a tank in the place of the pipe-to-ground.
+        let mut row = vec![copy_ent(1, 0, 0, 0), copy_ent(7, 1, 0, 0)];
+        join_copy(&w, &db, &near, &mut row);
+        assert_eq!(row[0].joined, E, "a tank's connection counts");
+        // A pipe-to-ground's underground connection leads east, into the pipe at (2, 0): no join there.
+        let mut row = vec![copy_ent(6, 1, 0, 0), copy_ent(1, 2, 0, 0)];
+        join_copy(&w, &db, &near, &mut row);
+        assert_eq!(row[1].joined, 0, "its underground side doesn't count");
+        // A copy's own assembler is not joined, and neither is a world one that isn't in use.
+        let mut row = vec![copy_ent(1, 0, 0, 0), copy_ent(3, 1, 0, 0)];
+        join_copy(&w, &db, &near, &mut row);
+        assert_eq!(row[0].joined, 0, "a copy's machine is not joined");
+        let (w, db) = fluid_world(vec![under_at(-1, 0, 3, None, false)]);
+        let mut pipe = vec![copy_ent(1, 0, 0, 0)];
+        join_copy(&w, &db, &near_round(&w, -2.0, -2.0, 6.0, 2.0), &mut pipe);
+        assert_eq!(pipe[0].joined, 0, "a world machine not in use is not joined");
+    }
+
+    #[test]
+    fn a_copy_entity_facing_another_way_from_the_same_building_is_red_and_a_half_turn_of_two_directions_is_blue() {
+        let t = PreviewTints::default();
+        let mut w = World::default();
+        // An inserter (1) facing north, and a steam engine (2) and a tank (3) facing north, all on tile (0, 0).
+        let inserter = Entity { dir: 0, ..under_at(0, 0, 1, None, false) };
+        let steam = Entity { dir: 0, ..under_at(0, 0, 2, None, false) };
+        let tank = Entity { dir: 0, ..under_at(0, 0, 3, None, false) };
+        w.chunks = chunks_of(vec![inserter.clone()]);
+        let near = near_round(&w, -2.0, -2.0, 2.0, 2.0);
+        let quarter = |proto, dir| ClipEntity { proto, dir, ..ClipEntity::default() };
+        let at = copy_ent(1, 0, 0, 4);
+        let look = |e: &ClipEntity, ent: &Entity, two: bool| copy_look_at(&near, e, ent, two, Verdict::Buildable, &t);
+        assert_eq!(look(&quarter(1, 4), &at, false).tint, t.not_buildable, "an inserter turned a quarter is red");
+        assert_eq!(look(&quarter(1, 0), &copy_ent(1, 0, 0, 0), false).tint, t.ignorable, "the same way stands");
+        w.chunks = chunks_of(vec![steam.clone()]);
+        let near = near_round(&w, -2.0, -2.0, 2.0, 2.0);
+        let look = |e: &ClipEntity, ent: &Entity, two: bool| copy_look_at(&near, e, ent, two, Verdict::Buildable, &t);
+        assert_eq!(look(&quarter(2, 4), &at, true).tint, t.not_buildable, "a steam engine turned a quarter is red");
+        w.chunks = chunks_of(vec![tank.clone()]);
+        let near = near_round(&w, -2.0, -2.0, 2.0, 2.0);
+        let look = |e: &ClipEntity, ent: &Entity, two: bool| copy_look_at(&near, e, ent, two, Verdict::Buildable, &t);
+        assert_eq!(look(&quarter(3, 8), &at, true).tint, t.ignorable, "a tank turned half round is the same way: blue");
+        assert_eq!(look(&quarter(3, 8), &at, false).tint, t.not_buildable, "without two_directions it is another way");
+    }
+
+    #[test]
+    fn a_copy_of_walls_joins_each_other_and_a_lone_wall_joins_nothing() {
+        let (mut w, db) = held_world(vec![]);
+        w.entity_protos.insert(6, proto("stone-wall", "wall"));
+        w.entity_protos.insert(7, proto("gate", "gate"));
+        let mut row = vec![copy_ent(6, 0, 0, 0), copy_ent(6, 1, 0, 0), copy_ent(6, 2, 0, 0)];
+        join_copy(&w, &db, &near_round(&w, -2.0, -2.0, 6.0, 2.0), &mut row);
+        let joined: Vec<u8> = row.iter().map(|e| e.joined).collect();
+        assert_eq!(joined, vec![E, E | W, W]);
+        assert_eq!(wall_piece(joined[1]), "straight_horizontal");
+        assert_eq!(wall_piece(joined[0]), "ending_right");
+        let mut lone = vec![copy_ent(6, 5, 0, 0)];
+        join_copy(&w, &db, &near_round(&w, -2.0, -2.0, 6.0, 2.0), &mut lone);
+        assert_eq!(wall_piece(lone[0].joined), "single");
+        // A vertical gate under a wall: the wall joins it on the south, and the gate joins the wall.
+        let mut pair = vec![copy_ent(6, 0, 0, 0), copy_ent(7, 0, 1, 0)];
+        join_copy(&w, &db, &near_round(&w, -2.0, -2.0, 6.0, 2.0), &mut pair);
+        assert_eq!(pair[0].joined, S << 4, "the gate on its south, in the high bits");
+        assert_eq!(pair[1].joined, N, "the wall on its north");
+    }
+
+    /// A world of chests with `per_chunk` a chunk, in chunks -1 to 3 on each axis, grass everywhere.
+    fn timing_world(per_chunk: usize) -> World {
+        let mut w = World::default();
+        w.entity_protos.insert(1, proto("wooden-chest", "container"));
+        w.tile_protos.insert(1, TileProto { name: "grass-1".into(), map_colour: [0; 3] });
+        let side = (per_chunk as f64).sqrt().ceil() as i64;
+        let step = (CHUNK_SIZE as i64 / side.max(1)).max(1);
+        for cx in -1..=3i64 {
+            for cy in -1..=3i64 {
+                let mut entities = Vec::new();
+                'grid: for j in 0..side {
+                    for i in 0..side {
+                        if entities.len() == per_chunk {
+                            break 'grid;
+                        }
+                        let (tx, ty) = (cx * CHUNK_SIZE as i64 + i * step, cy * CHUNK_SIZE as i64 + j * step);
+                        let record = EntityRecord {
+                            unit: 0,
+                            proto: 1,
+                            x: tx * 256 + 128,
+                            y: ty * 256 + 128,
+                            dir: 0,
+                            extra: None,
+                        };
+                        entities.push(Entity::from(&record));
+                    }
+                }
+                w.chunks.insert((cx as i32, cy as i32), Chunk { tiles: vec![1; TILES_PER_CHUNK], entities });
+            }
+        }
+        w
+    }
+
+    /// A held copy of `n` chests in a square of odd side, with its middle at the spot.
+    fn chest_copy(n: usize) -> Clip {
+        let side = (n as f64).sqrt().ceil() as i64;
+        let entities = (0..n as i64)
+            .map(|i| ClipEntity {
+                proto: 1,
+                x: ((i % side) - side / 2) * 256,
+                y: ((i / side) - side / 2) * 256,
+                ..ClipEntity::default()
+            })
+            .collect();
+        Clip {
+            entities,
+            tiles: Vec::new(),
+            size: [side as u32, side as u32],
+            part: 1,
+            parts: 1,
+            slot: None,
+            ..Clip::default()
+        }
+    }
+
+    /// The timing table of a held copy's frame work (see `copy_pieces`): 500 and 3,000 chests in the hand over 0, 100
+    /// and 1,000 chests a chunk. Prints each time, the best of five runs after one warm-up. Run it in release:
+    /// `cargo test --release -p unleashed -- --ignored --nocapture copy_timing_table`. It checks no time.
+    #[test]
+    #[ignore = "a timing table: run in release with --ignored --nocapture"]
+    fn copy_timing_table() {
+        let t = PreviewTints::default();
+        let db = GraphicsDb::from_dump(&json!({
+            "tile": {"grass-1": {"collision_mask": {"layers": {"ground_tile": true}}}},
+            "container": {"wooden-chest": {
+                "collision_box": [[-0.35, -0.35], [0.35, 0.35]],
+                "collision_mask": {"layers": {"object": true}},
+            }},
+        }));
+        let view = [-1000.0, -1000.0, 1000.0, 1000.0];
+        let spot = [48.5, 48.5];
+        println!("copy_pieces per frame, best of 5 after a warm-up (no drawing):");
+        println!("{:>6} {:>10} {:>10} {:>10}", "copy", "per chunk", "best ms", "mean ms");
+        for n in [500usize, 3000] {
+            let clip = chest_copy(n);
+            let side = clip.size[0];
+            for per in [0usize, 100, 1000] {
+                let w = timing_world(per);
+                let mut best = f64::MAX;
+                let mut total = 0.0;
+                for run in 0..6 {
+                    let start = std::time::Instant::now();
+                    let draw = copy_pieces(&w, &db, &clip, 0, false, (spot, [side, side]), &t, view);
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    std::hint::black_box(&draw);
+                    if run > 0 {
+                        best = best.min(ms);
+                        total += ms;
+                    }
+                }
+                println!("{n:>6} {per:>10} {best:>10.2} {:>10.2}", total / 5.0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_preview_drops_shadows_and_lights_and_takes_ghost_and_display_off_the_rest() {
+        let sprite = |flags: u32| SpriteInstance { flags, ..Default::default() };
+        let kept = preview_flags(&[
+            sprite(0),
+            sprite(SPRITE_SHADOW),
+            sprite(SPRITE_LIGHT),
+            sprite(SPRITE_GHOST | unleashed_render::SPRITE_MASKED),
+            sprite(SPRITE_DISPLAY),
+            sprite(unleashed_render::SPRITE_GHOST_PLACED),
+        ]);
+        let flags: Vec<u32> = kept.iter().map(|s| s.flags).collect();
+        assert_eq!(
+            flags,
+            vec![0, unleashed_render::SPRITE_MASKED, 0, unleashed_render::SPRITE_GHOST_PLACED],
+            "the shadow and the light are gone, and a placed ghost keeps its flag"
+        );
+    }
+
+    #[test]
+    fn a_copy_has_rails_when_one_of_its_entities_is_a_rail_type() {
+        let mut world = World::default();
+        world.entity_protos.insert(1, proto("straight-rail", "straight-rail"));
+        world.entity_protos.insert(2, proto("wooden-chest", "container"));
+        let copy = |proto| Clip {
+            entities: vec![ClipEntity { proto, ..ClipEntity::default() }],
+            size: [1, 1],
+            numbers: vec![1],
+            ..Clip::default()
+        };
+        assert!(clip_has_rails(&world, &copy(1)));
+        assert!(!clip_has_rails(&world, &copy(2)));
+        assert!(!clip_has_rails(&world, &copy(9)), "an unknown prototype is no rail");
+    }
+
+    #[test]
+    fn a_blueprints_things_keep_their_numbers_and_their_boxes_from_the_middle_for_odd_and_even_copies() {
+        let mut world = World::default();
+        let mut chest = proto("wooden-chest", "container");
+        chest.selection = [-0.5, -0.5, 0.5, 0.5];
+        world.entity_protos.insert(3, chest);
+        let copy = |size: u32| Clip {
+            entities: vec![
+                ClipEntity { proto: 3, ..ClipEntity::default() },
+                ClipEntity { proto: 3, x: 128, ..ClipEntity::default() },
+                // Its prototype is unknown: it is not a thing.
+                ClipEntity { proto: 9, y: 128, ..ClipEntity::default() },
+            ],
+            tiles: vec![unleashed_protocol::ClipTile { name: "stone-path".into(), x: -128, y: -128 }],
+            size: [size, size],
+            numbers: vec![4, 5, 6],
+            tile_numbers: vec![2],
+            ..Clip::default()
+        };
+        let odd = blueprint_things(&world, &copy(3));
+        assert_eq!(odd, blueprint_things(&world, &copy(2)), "the boxes do not depend on the copy's size");
+        assert_eq!(
+            odd,
+            vec![
+                PreviewThing { part: Part::Entity, number: 4, sel: [-0.5, -0.5, 0.5, 0.5] },
+                PreviewThing { part: Part::Entity, number: 5, sel: [0.0, -0.5, 1.0, 0.5] },
+                PreviewThing { part: Part::Tile, number: 2, sel: [-1.0, -1.0, 0.0, 0.0] },
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_joins_leaves_out_the_unknown_and_keeps_the_places_in_the_clip() {
+        let (w, db) = held_world(Vec::new());
+        let entities = vec![
+            (0, ClipEntity { proto: 99, ..ClipEntity::default() }),
+            (1, ClipEntity { proto: 1, x: 256, ..ClipEntity::default() }),
+        ];
+        let (kept, ents, _) = copy_joins(&w, &db, &Nearby::empty(), entities, [0.5, 0.5]);
+        assert_eq!(kept.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1]);
+        assert_eq!((ents[0].x, ents[0].y), (384, 128), "the middle at (0.5, 0.5) plus the entity's 1 tile");
+    }
+
+    #[test]
+    fn a_blueprint_copy_joins_no_pipe_of_the_world_beside_it() {
+        let (w, db) = held_world(vec![under_at(-1, 0, 1, None, false)]);
+        let copy = || vec![(0, ClipEntity { proto: 1, ..ClipEntity::default() })];
+        let (_, alone, _) = copy_joins(&w, &db, &Nearby::empty(), copy(), [0.5, 0.5]);
+        assert_eq!(alone[0].joined, 0, "the world's pipe is not in the preview's grid");
+        // The same copy beside the world's pipe does join it.
+        let near = near_round(&w, -2.0, -2.0, 6.0, 2.0);
+        let (_, beside, _) = copy_joins(&w, &db, &near, copy(), [0.5, 0.5]);
+        assert_eq!(beside[0].joined, W, "the world's pipe on its west, as a held copy joins it");
+    }
+
+    #[test]
+    fn two_belts_of_a_copy_end_to_end_have_no_cap_between_them() {
+        let mut world = World::default();
+        world.entity_protos.insert(3, proto("transport-belt", "transport-belt"));
+        // Two belts facing east, one tile apart, with the copy's middle on a tile's middle.
+        let belt = |x: i64| ClipEntity { proto: 3, x, y: 0, dir: 4, ..ClipEntity::default() };
+        let mut belts = crate::belts::Belts::default();
+        add_copy_belts(&mut belts, &world, &[belt(-128), belt(128)], [0.5, 0.5]);
+        assert!(!belts.pieces((0, 0), 1).end_cap, "the belt ahead takes the end cap's place");
+        assert!(!belts.pieces((1, 0), 1).start_cap, "the belt behind takes the start cap's place");
+        assert!(belts.pieces((5, 5), 1).start_cap && belts.pieces((5, 5), 1).end_cap, "a lone belt has both caps");
     }
 
     /// A target naming `unit`, or a unitless one at prototype `proto` and tile (`x`, `y`).
@@ -4017,15 +5852,28 @@ mod tests {
     #[test]
     fn a_hovered_entity_resolves_to_its_name_and_facing() {
         let w = chest_world();
-        assert_eq!(target_entity(&w, &target(7, 3, 12.0, 12.0)), Some(("wooden-chest".into(), 0)));
-        assert_eq!(target_entity(&w, &target(9, 3, -10.0, -10.0)), Some(("wooden-chest".into(), 8)));
+        assert_eq!(target_entity(&w, &target(7, 3, 12.0, 12.0)), Some(("wooden-chest".into(), 0, None)));
+        assert_eq!(target_entity(&w, &target(9, 3, -10.0, -10.0)), Some(("wooden-chest".into(), 8, None)));
         assert_eq!(target_entity(&w, &target(99, 3, 12.0, 12.0)), None);
     }
 
     #[test]
     fn a_ghost_resolves_to_the_entity_it_stands_for_with_its_own_facing() {
         let w = chest_world();
-        assert_eq!(target_entity(&w, &target(8, 9, 20.0, 12.0)), Some(("wooden-chest".into(), 4)));
+        assert_eq!(target_entity(&w, &target(8, 9, 20.0, 12.0)), Some(("wooden-chest".into(), 4, None)));
+    }
+
+    #[test]
+    fn a_hovered_building_or_ghost_names_its_quality() {
+        let mut w = chest_world();
+        // The ghost is the second entity of chunk (0, 0): a rare ghost of the chest.
+        w.chunks.get_mut(&(0, 0)).unwrap().entities[1].quality = Some("rare".into());
+        assert_eq!(target_entity(&w, &target(8, 9, 20.0, 12.0)), Some(("wooden-chest".into(), 4, Some("rare".into()))));
+        assert_eq!(
+            target_entity(&w, &target(7, 3, 12.0, 12.0)),
+            Some(("wooden-chest".into(), 0, None)),
+            "a normal chest"
+        );
     }
 
     #[test]
@@ -4039,9 +5887,38 @@ mod tests {
     }
 
     #[test]
+    fn a_car_is_built_and_named_facing_north_and_another_mover_is_not() {
+        let mut w = chest_world();
+        w.entity_protos.insert(5, proto("car", "car"));
+        w.entity_protos.insert(6, proto("character", "character"));
+        w.movers.insert(40, unleashed_world::Mover { proto: 5, x: 2560, y: 2560, orientation: Some(250) });
+        w.movers.insert(41, unleashed_world::Mover { proto: 6, x: 2560, y: 2560, orientation: None });
+        assert!(is_building(&w, &target(40, 5, 10.0, 10.0)), "a car");
+        assert_eq!(
+            target_entity(&w, &target(40, 5, 10.0, 10.0)),
+            Some(("car".into(), 0, None)),
+            "facing north, whatever its turn"
+        );
+        assert!(!is_building(&w, &target(41, 6, 10.0, 10.0)), "a character is not built");
+    }
+
+    #[test]
+    fn a_paste_from_a_moved_car_takes_its_place_and_is_not_onto_itself() {
+        let mut w = chest_world();
+        w.entity_protos.insert(5, proto("car", "car"));
+        w.movers.insert(40, unleashed_world::Mover { proto: 5, x: 3000, y: 2000, orientation: None });
+        let copied = target(40, 5, 10.0, 10.0);
+        let got = paste_source(&w, copied, target(7, 3, 12.0, 12.0)).expect("another entity");
+        assert_eq!((got.unit, got.x, got.y), (40, 3000, 2000), "the car's current place, not where it was copied");
+        assert_eq!(paste_source(&w, copied, target(40, 5, 12.0, 12.0)), None, "the car itself, moved or not");
+        let chest = target(7, 3, 12.0, 12.0);
+        assert_eq!(paste_source(&w, chest, target(8, 9, 20.0, 12.0)), Some(chest), "a building keeps its place");
+    }
+
+    #[test]
     fn a_unitless_target_is_found_by_prototype_and_position() {
         let w = chest_world();
-        assert_eq!(target_entity(&w, &target(0, 3, 12.0, 12.0)), Some(("wooden-chest".into(), 0)));
+        assert_eq!(target_entity(&w, &target(0, 3, 12.0, 12.0)), Some(("wooden-chest".into(), 0, None)));
         assert_eq!(target_entity(&w, &target(0, 3, 13.0, 12.0)), None);
     }
 
@@ -4068,18 +5945,6 @@ mod tests {
         assert!(!p.splitter);
         assert!(!p.underground);
         assert!(!p.belt_output);
-    }
-
-    #[test]
-    fn the_hand_runs_out_only_when_its_count_drops_to_none() {
-        let belt = |n: u32| Some(("transport-belt".to_string(), n));
-        assert!(ran_out(belt(1).as_ref(), belt(0).as_ref()));
-        assert!(!ran_out(belt(2).as_ref(), belt(1).as_ref()));
-        // Taken with none to hand (a ghost cursor): it stays.
-        assert!(!ran_out(belt(0).as_ref(), belt(0).as_ref()));
-        assert!(!ran_out(None, belt(0).as_ref()));
-        // Another item with none of it isn't this one running out.
-        assert!(!ran_out(Some(("inserter".to_string(), 3)).as_ref(), belt(0).as_ref()));
     }
 
     #[test]
@@ -4240,5 +6105,239 @@ mod tests {
         assert_eq!(range_circle(true, Some(grenade), None), None, "no character");
         let no_range = CapsuleLook { on_self: false, range: 0.0, cooldown: 0.0 };
         assert_eq!(range_circle(true, Some(no_range), me), None, "a capsule with no range");
+    }
+
+    /// The ranks the tests give qualities: normal, uncommon and rare by level; anything else is unknown.
+    fn rank(q: &str) -> Option<(u32, String)> {
+        match q {
+            "normal" => Some((0, "a".into())),
+            "uncommon" => Some((1, "b".into())),
+            "rare" => Some((2, "c".into())),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_quality_steps_to_the_next_held_one_up_or_down_and_stops_at_the_ends() {
+        let main = vec![
+            Some((ItemId::normal("gear"), 5)),
+            Some((ItemId::new("gear", "rare"), 2)),
+            None,
+            Some((ItemId::new("gear", "uncommon"), 1)),
+        ];
+        let uncommon = ItemId::new("gear", "uncommon");
+        assert_eq!(quality_step(&ItemId::normal("gear"), &main, rank, true), Some(3), "the uncommon one");
+        assert_eq!(quality_step(&uncommon, &main, rank, true), Some(1), "the rare one");
+        assert_eq!(quality_step(&uncommon, &main, rank, false), Some(0), "the normal one");
+        assert_eq!(quality_step(&ItemId::new("gear", "rare"), &main, rank, true), None, "no wrap at the top");
+        assert_eq!(quality_step(&ItemId::normal("gear"), &main, rank, false), None, "no wrap at the bottom");
+    }
+
+    #[test]
+    fn the_quality_only_counts_the_same_item_and_known_qualities() {
+        let main = vec![
+            Some((ItemId::new("gear", "rare"), 2)),
+            Some((ItemId::new("plate", "uncommon"), 3)),
+            Some((ItemId::new("gear", "mystery"), 1)),
+        ];
+        assert_eq!(
+            quality_step(&ItemId::normal("gear"), &main, rank, true),
+            Some(0),
+            "the plate and the mystery aren't"
+        );
+        assert_eq!(quality_step(&ItemId::new("plate", "uncommon"), &main, rank, true), None, "no higher plate");
+        assert_eq!(quality_step(&ItemId::normal("plate"), &main, rank, true), Some(1), "the uncommon plate is higher");
+        assert_eq!(quality_step(&ItemId::new("gear", "mystery"), &main, rank, false), None, "unknown: never stepped");
+    }
+
+    #[test]
+    fn the_quality_takes_the_first_slot_of_that_quality_and_an_item_from_a_chest_steps_from_the_inventory() {
+        let main = vec![
+            None,
+            Some((ItemId::new("gear", "rare"), 1)),
+            Some((ItemId::new("gear", "rare"), 9)),
+            Some((ItemId::normal("gear"), 5)),
+        ];
+        assert_eq!(quality_step(&ItemId::normal("gear"), &main, rank, true), Some(1), "the first rare slot");
+        let from_chest = ItemId::new("gear", "uncommon");
+        assert_eq!(quality_step(&from_chest, &main, rank, true), Some(1), "the inventory's rare is above it");
+        assert_eq!(quality_step(&from_chest, &main, rank, false), Some(3), "and its normal is below");
+    }
+
+    /// Build data for an entity prototype with the given flags (the rest as a plain square building).
+    fn build_proto(player_made: bool, minable: bool) -> BuildProto {
+        BuildProto {
+            kind: "test".into(),
+            size: [1, 1],
+            grid: 1,
+            rotation: 4,
+            fast_replace: None,
+            collision_box: [[-0.5, -0.5], [0.5, 0.5]],
+            layers: HashSet::new(),
+            tiles_only: false,
+            not_self: false,
+            tile_rules: vec![],
+            mirrors: false,
+            chiral_half: false,
+            two_directions: false,
+            related_underground: None,
+            max_distance: 0,
+            quality_mark: 1.0,
+            player_made,
+            minable,
+        }
+    }
+
+    /// An entity of prototype `proto` at the tile `(x, y)`, as a ghost of `ghost` when given.
+    fn entity_at(proto: u32, x: f64, y: f64, ghost: Option<u32>) -> Entity {
+        Entity {
+            unit: 0,
+            proto,
+            x: (x * 256.0).round() as i64,
+            y: (y * 256.0).round() as i64,
+            dir: 0,
+            copper: vec![],
+            lamp: None,
+            variation: None,
+            tree_colour: None,
+            belt_output: false,
+            amount: None,
+            ghost,
+            fluid_joined: vec![],
+            fluid_open: vec![],
+            mirror: false,
+            joined: 0,
+            heat_joined: 0,
+            cliff: None,
+            marked: false,
+            quality: None,
+            upgrade: None,
+            view: None,
+        }
+    }
+
+    /// A world with a chest (10), a ghost of it (11), a tree (12), a cargo wagon (13, drawn as car unit 7), and the
+    /// build data of the chest, the tree and the wagon. The chest is at (2, 2), its ghost at (3, 3), the tree at
+    /// (1, 1), and a chest far off at (100, 100) in a chunk of its own.
+    fn drag_world() -> (World, BuildDb) {
+        let mut world = World::default();
+        let protos = [
+            (10, "wooden-chest", "container"),
+            (11, "entity-ghost", "entity-ghost"),
+            (12, "tree-01", "tree"),
+            (13, "cargo-wagon", "cargo-wagon"),
+        ];
+        for (id, name, kind) in protos {
+            let selection = [-0.5, -0.5, 0.5, 0.5].map(|v| v as f32);
+            let proto = EntityProto { name: name.into(), kind: kind.into(), selection, map_colour: [0, 0, 0] };
+            world.entity_protos.insert(id, proto);
+        }
+        let mut near = Chunk { tiles: vec![], entities: vec![entity_at(10, 2.0, 2.0, None)] };
+        near.entities.push(entity_at(11, 3.0, 3.0, Some(10)));
+        near.entities.push(entity_at(12, 1.0, 1.0, None));
+        world.chunks.insert((0, 0), near);
+        world.chunks.insert((3, 3), Chunk { tiles: vec![], entities: vec![entity_at(10, 100.0, 100.0, None)] });
+        world.movers.insert(7, Mover { proto: 13, x: 5 * 256, y: 5 * 256, orientation: Some(0) });
+        let mut db = BuildDb::default();
+        db.entities.insert("wooden-chest".into(), build_proto(true, true));
+        db.entities.insert("tree-01".into(), build_proto(false, true));
+        db.entities.insert("cargo-wagon".into(), build_proto(true, true));
+        (world, db)
+    }
+
+    #[test]
+    fn a_drag_takes_the_building_and_ghost_with_the_copy_and_all_four_with_deconstruction() {
+        let (world, db) = drag_world();
+        let cars = [DrawnCar { unit: 7, pos: [5.0, 5.0], orientation: 0 }];
+        let area = [0.0, 0.0, 8.0, 8.0];
+        let things = drag_things(&world, &db, &cars, area);
+        assert_eq!(things.len(), 4, "the chest, its ghost, the tree and the wagon; not the far chest");
+        assert_eq!(area::boxes(Tool::Copy, area, &things).len(), 2, "the copy takes the chest and its ghost");
+        assert_eq!(area::boxes(Tool::Deconstruct, area, &things).len(), 4, "deconstruction takes all four");
+    }
+
+    #[test]
+    fn an_upgrade_drag_boxes_what_upgrades_what_downgrades_and_what_is_marked_in_view() {
+        let (mut world, mut db) = drag_world();
+        let area = [0.0, 0.0, 8.0, 8.0];
+        // Plain: the wooden chests have an upgrade, so the chest and its ghost are boxed.
+        db.upgrades.insert("wooden-chest".into(), "iron-chest".into());
+        assert_eq!(upgrade_shapes(&world, &db, area, area, area::DragKind::Plain).len(), 2);
+        // Reverse: a wooden chest is a target only of a steel chest's upgrade, which there is none of here.
+        assert!(upgrade_shapes(&world, &db, area, area, area::DragKind::Reverse).is_empty());
+        db.upgrades.insert("steel-chest".into(), "wooden-chest".into());
+        assert_eq!(upgrade_shapes(&world, &db, area, area, area::DragKind::Reverse).len(), 2);
+        // Shift: only the entities marked for upgrade.
+        assert!(upgrade_shapes(&world, &db, area, area, area::DragKind::Shift).is_empty());
+        world.chunks.get_mut(&(0, 0)).expect("the near chunk").entities[0].upgrade = Some((5, None));
+        assert_eq!(upgrade_shapes(&world, &db, area, area, area::DragKind::Shift).len(), 1, "the marked chest");
+        // The chests are out of view, so none is boxed.
+        assert_eq!(upgrade_shapes(&world, &db, area, [0.0, 0.0, 1.0, 1.0], area::DragKind::Plain).len(), 0);
+    }
+
+    #[test]
+    fn a_drag_looks_at_the_chunks_next_to_its_area_in_either_walk() {
+        let (mut world, db) = drag_world();
+        // A chest in the chunk to the west, whose box reaches into the area from its position at (-0.3, 2).
+        world.chunks.insert((-1, 0), Chunk { tiles: vec![], entities: vec![entity_at(10, -0.3, 2.0, None)] });
+        let area = [0.0, 0.0, 8.0, 8.0];
+        // Three loaded chunks against the nine the area's margin asks for: the loaded chunks are walked.
+        assert_eq!(drag_things(&world, &db, &[], area).len(), 4, "walked: the neighbour's chest is found");
+        // Ten empty chunks more: now the chunks are looked up one by one, and the neighbour is still found.
+        for x in 0..10 {
+            world.chunks.insert((x, 20), Chunk { tiles: vec![], entities: vec![] });
+        }
+        assert_eq!(drag_things(&world, &db, &[], area).len(), 4, "looked up: the neighbour's chest is found");
+        let far = [100.0, 100.0, 101.0, 101.0];
+        assert_eq!(drag_things(&world, &db, &[], far).len(), 1, "the chest far off");
+    }
+
+    #[test]
+    fn a_building_out_of_view_gives_no_box_but_still_keeps_the_laid_floor_out_of_the_copy() {
+        let (mut world, mut db) = drag_world();
+        world.tile_protos.insert(1, TileProto { name: "stone-path".into(), map_colour: [0, 0, 0] });
+        db.floors.insert("stone-path".into(), true);
+        let mut tiles = vec![0u32; TILES_PER_CHUNK];
+        tiles[0] = 1;
+        world.chunks.get_mut(&(0, 0)).expect("the near chunk").tiles = tiles;
+        let area = [0.0, 0.0, 8.0, 8.0];
+        // Only the laid tile at (0, 0) is in view. The chest at (2, 2) is in the area, so the copy takes it and the floor
+        // stays out, though the chest isn't drawn.
+        let view = [0.0, 0.0, 1.0, 1.0];
+        assert!(drag_shapes(&world, &db, &[], Tool::Copy, area, view).is_empty(), "no box, and no floor");
+        assert_eq!(drag_shapes(&world, &db, &[], Tool::Copy, area, area).len(), 2, "in view, the chest and its ghost");
+    }
+
+    #[test]
+    fn a_tile_ghost_is_a_floor_and_no_thing_and_only_a_mineable_laid_tile_is_a_floor() {
+        let (mut world, mut db) = drag_world();
+        world.entity_protos.insert(
+            20,
+            EntityProto {
+                name: "tile-ghost".into(),
+                kind: "tile-ghost".into(),
+                selection: [0.0; 4],
+                map_colour: [0; 3],
+            },
+        );
+        world.tile_protos.insert(1, TileProto { name: "stone-path".into(), map_colour: [0, 0, 0] });
+        world.tile_protos.insert(2, TileProto { name: "water".into(), map_colour: [0, 0, 0] });
+        db.floors.insert("stone-path".into(), true);
+        let mut tiles = vec![0u32; TILES_PER_CHUNK];
+        tiles[(5 * CHUNK_SIZE + 5) as usize] = 1;
+        tiles[(6 * CHUNK_SIZE + 6) as usize] = 2;
+        let near = world.chunks.get_mut(&(0, 0)).expect("the near chunk");
+        near.tiles = tiles;
+        near.entities.push(entity_at(20, 4.5, 4.5, None));
+        let area = [0.0, 0.0, 8.0, 8.0];
+        assert_eq!(drag_things(&world, &db, &[], area).len(), 3, "the tile ghost is no thing");
+        assert_eq!(
+            drag_floors(&world, &db, area, area),
+            vec![
+                Floor { tile: [5, 5], ghost: false, minable: true, in_blueprint: true },
+                Floor { tile: [4, 4], ghost: true, minable: true, in_blueprint: true },
+            ],
+            "the mineable laid tile and the ghost, not the water"
+        );
     }
 }

@@ -13,6 +13,7 @@ the ones named):
   3. the client runs hidden, playing the case's `auto` script (`--input-script`), with the mouse
      positions in tiles from `at`;
   4. the state is read again (after), and the case is judged against its `expect`.
+A case with `"needs": "quality"` is skipped (SKIP, status "skipped") when the quality mod isn't active in the instance.
 
 Each case goes to OUT/<case>/ (script.json, client.log, state.json); the verdicts go to OUT/results.json.
 The default OUT is ~/.cache/factorio-unleashed/auto/<time>. The client's window is never on the desktop.
@@ -78,14 +79,37 @@ def radius(case):
     return int(case.get("expect", {}).get("r", setup.get("clear", DEFAULT_RADIUS)))
 
 
+def vehicle_slot(slot):
+    """A vehicle's request slot as [SLOT, ITEM, MIN, MAX or None]: the state's object (max left out when none) or a list."""
+    if isinstance(slot, dict):
+        return [slot.get("slot"), slot.get("item"), slot.get("min"), slot.get("max")]
+    return list(slot)
+
+
 def state_request(case, x, y, r):
     """The `state` request for a case: its position and radius, and the floor spots its expect names (`floors`,
     the [dx, dy] of each, left out when there are none)."""
     request = {"t": "state", "x": x, "y": y, "r": r}
-    spots = [[dx, dy] for dx, dy, _ in case.get("expect", {}).get("floors", [])]
+    expect = case.get("expect", {})
+    spots = [[dx, dy] for dx, dy, _ in expect.get("floors", [])]
     if spots:
         request["floors"] = spots
+    # A chest is asked for by its spot, `chest` = [dx, dy] in the case's expect, when the expect names its slots or limit.
+    if "chest" in expect and ("chest_slots" in expect or "chest_bar" in expect):
+        request["chest"] = list(expect["chest"])
+    # A machine is asked for by its spot too, `machine` = [dx, dy], when the expect names its slots, recipe or settings.
+    machine_keys = ("machine_slots", "machine_recipe", "machine_settings", "machine_grid", "machine_requests")
+    if "machine" in expect and any(k in expect for k in machine_keys):
+        request["machine"] = list(expect["machine"])
     return request
+
+
+def same_setting(got, want):
+    """Whether a setting of the state (`machine_settings`) is the expected one. An empty {} or [] is none: it equals
+    an empty value, a missing one, or an empty list or object, whichever the JSON gave."""
+    if isinstance(want, (dict, list)) and not want:
+        return not got
+    return got == want
 
 
 def same_spot(a, b):
@@ -113,7 +137,8 @@ def entity_matches(want, got):
     only where the entry gives them. contents (item name to count) must be equal where the entry gives it;
     an entity with no contents counts as {}. recipe (a name) is compared where the entry gives it, and null
     there means no recipe. marked (for deconstruction) is compared where the entry gives it, false when the
-    reply has none. health (a fraction of full health) is compared where the entry gives it, within 0.02 or
+    reply has none. q (the quality) is compared where the entry gives it, "normal" when the reply has none; up (the
+    upgrade mark's target, "NAME" or "NAME (QUALITY)") where the entry gives it, "" when the reply has none. health (a fraction of full health) is compared where the entry gives it, within 0.02 or
     the entry's health_within; a reply without one counts as 1. force (a force's name) is compared where the
     entry gives it; a reply without one counts as "player".
     """
@@ -131,6 +156,10 @@ def entity_matches(want, got):
     if "recipe" in want and want["recipe"] != got.get("recipe"):
         return False
     if "marked" in want and bool(want["marked"]) != bool(got.get("marked", False)):
+        return False
+    if "q" in want and want["q"] != got.get("q", "normal"):
+        return False
+    if "up" in want and want["up"] != got.get("up", ""):
         return False
     if "health" in want:
         tolerance = want.get("health_within", HEALTH_TOLERANCE)
@@ -172,6 +201,10 @@ def describe(e):
         text += f" recipe {e['recipe'] or 'none'}"
     if "marked" in e:
         text += " marked" if e["marked"] else " not marked"
+    if "q" in e:
+        text += f" quality {e['q']}"
+    if "up" in e:
+        text += f" upgrade {e['up'] or 'none'}"
     if "health" in e:
         text += f" health {e['health']}"
     if "force" in e:
@@ -209,6 +242,115 @@ def judge(case, before, after, log_text):
         got = after.get("cursor") or ""
         if got != expect["cursor"]:
             reasons.append(f"cursor: {got!r}, expected {expect['cursor']!r}")
+
+    # The quickbar after the script: each named slot (1 to 100) holds the item named, and "" must be empty. The
+    # state's quickbar is {"N": NAME} for the filled slots, and [] when there are none.
+    got_bar = after.get("quickbar") or {}
+    for slot, want in (expect.get("quickbar") or {}).items():
+        got = got_bar.get(str(slot), "")
+        if got != want:
+            reasons.append(f"quickbar {slot}: {got!r}, expected {want!r}")
+    # The pages of rows 1 and 2 after the script, as [row 1's page, row 2's page].
+    if "quickbar_pages" in expect and after.get("quickbar_pages") != expect["quickbar_pages"]:
+        reasons.append(f"quickbar_pages: {after.get('quickbar_pages')}, expected {expect['quickbar_pages']}")
+
+    # The character's trash after the script: the whole content by name ({} when empty; a zero count is no item).
+    if "trash" in expect:
+        got = {k: v for k, v in (after.get("trash") or {}).items() if v}
+        want = {k: v for k, v in expect["trash"].items() if v}
+        if got != want:
+            reasons.append(f"trash: {got}, expected {want}")
+
+    # The main inventory's slots after the script: each named slot N holds [NAME, COUNT], or null when empty. Others
+    # are not looked at. The state's slots are {"N": [NAME, COUNT]} for the filled slots.
+    got_slots = after.get("slots") or {}
+    for slot, want in (expect.get("slots") or {}).items():
+        got = got_slots.get(str(slot))
+        if want is None and got is not None:
+            reasons.append(f"slot {slot}: {got}, expected empty")
+        elif want is not None and got != list(want):
+            reasons.append(f"slot {slot}: {got}, expected {list(want)}")
+
+    # The chest's slots after the script, as `slots` (null for an empty slot), and its limit as its usable slots.
+    got_chest = after.get("chest_slots") or {}
+    for slot, want in (expect.get("chest_slots") or {}).items():
+        got = got_chest.get(str(slot))
+        if want is None and got is not None:
+            reasons.append(f"chest slot {slot}: {got}, expected empty")
+        elif want is not None and got != list(want):
+            reasons.append(f"chest slot {slot}: {got}, expected {list(want)}")
+    if "chest_bar" in expect and after.get("chest_bar") != expect["chest_bar"]:
+        reasons.append(f"chest_bar: {after.get('chest_bar')}, expected {expect['chest_bar']}")
+
+    # The machine's places after the script: each named role's slots, as {"N": [NAME, COUNT]} or null for an empty
+    # place; the places not named are not looked at. The machine's recipe is "" for none. (An inserter's or a
+    # splitter's settings are `machine_settings`, judged below.)
+    if "machine_slots" in expect:
+        got_all = after.get("machine_slots") or {}
+        for role, places in expect["machine_slots"].items():
+            got_role = got_all.get(role) or {}
+            for number, want in places.items():
+                got = got_role.get(number)
+                if want is None and got is not None:
+                    reasons.append(f"machine {role} {number}: {got}, expected empty")
+                elif want is not None and got != list(want):
+                    reasons.append(f"machine {role} {number}: {got}, expected {list(want)}")
+    # A vehicle's logistics (`machine_requests`): the switches named (`on`, `trash_unrequested`), and `requests`, one
+    # entry per section in order. Each entry checks the fields it names (`group` "" for none, `active`, `multiplier`,
+    # `slots`); the slots are [SLOT, ITEM, MIN, MAX or null] each, as the state gives them.
+    if "machine_requests" in expect:
+        want_all = expect["machine_requests"]
+        got_all = after.get("machine_requests") or {}
+        for field in ("on", "trash_unrequested"):
+            if field in want_all and got_all.get(field) != want_all[field]:
+                reasons.append(f"machine_requests {field}: {got_all.get(field)!r}, expected {want_all[field]!r}")
+        if "requests" in want_all:
+            got_list = got_all.get("requests") or []
+            want_list = want_all["requests"]
+            if len(got_list) != len(want_list):
+                reasons.append(f"machine_requests: {len(got_list)} sections, expected {len(want_list)}")
+            for number, (got, want) in enumerate(zip(got_list, want_list), 1):
+                for field, value in want.items():
+                    if field == "slots":
+                        got_slots = [vehicle_slot(s) for s in got.get("slots") or []]
+                        if got_slots != [list(s) for s in value]:
+                            reasons.append(f"machine_requests section {number} slots: {got_slots!r}, expected {value!r}")
+                    elif got.get(field) != value:
+                        reasons.append(f"machine_requests section {number} {field}: {got.get(field)!r}, expected {value!r}")
+    if "machine_recipe" in expect and after.get("machine_recipe") != expect["machine_recipe"]:
+        reasons.append(f"machine_recipe: {after.get('machine_recipe')!r}, expected {expect['machine_recipe']!r}")
+    # A vehicle's equipment (`machine_grid`): each piece as [NAME, X, Y], by row and then column. An empty grid is none.
+    if "machine_grid" in expect:
+        got_grid = [list(piece) for piece in (after.get("machine_grid") or [])]
+        want_grid = [list(piece) for piece in expect["machine_grid"]]
+        if got_grid != want_grid:
+            reasons.append(f"machine_grid: {got_grid!r}, expected {want_grid!r}")
+    # The inserter's, splitter's or turret's settings after the script (`machine_settings`): each field named must equal
+    # the reply's (see same_setting). An inserter's are filters ({"N": NAME}, the set ones), use, mode and size; a
+    # splitter's are input, output and filter ("" for none); a turret's are targets (the names, in order) and ignore;
+    # a pump's is filter ("" for none); a storage tank's or pipe's are fluid ("" for none), amount and pipeline (whole
+    # units). Any other field is not looked at.
+    if "machine_settings" in expect:
+        got_settings = after.get("machine_settings") or {}
+        for field, want in expect["machine_settings"].items():
+            got = got_settings.get(field)
+            if not same_setting(got, want):
+                reasons.append(f"machine settings {field}: {got!r}, expected {want!r}")
+
+    # The main inventory's slot filters after the script: each named slot's item, or null for no filter.
+    got_filters = after.get("filters") or {}
+    for slot, want in (expect.get("filters") or {}).items():
+        got = got_filters.get(str(slot))
+        if got != want:
+            reasons.append(f"filter {slot}: {got!r}, expected {want!r}")
+
+    # The character's crafting queue after the script: the whole list, in order, as [NAME, COUNT, PREREQUISITE]
+    # (the entry being made first). An empty queue arrives as [] or {}.
+    if "queue" in expect:
+        got = [list(entry) for entry in (after.get("queue") or [])]
+        want = [list(entry) for entry in expect["queue"]]
+        if got != want:
+            reasons.append(f"queue: {got}, expected {want}")
 
     # The character's selected gun by name after the script ("" when there is none).
     if "gun" in expect:
@@ -251,21 +393,46 @@ def judge(case, before, after, log_text):
 
 def client_hand(lines):
     """The client's hand at the end, from its last `hand: ITEM (N in the inventory)` or `hand: empty` log line:
-    the item's name, or "" when empty (the client starts empty, so no line means empty too). The client keeps its
-    hand itself, so the game's cursor stays empty."""
+    the item's name ("name (quality)" for an item of another quality), or "" when empty (the client starts empty, so no
+    line means empty too). The client keeps its hand itself, so the game's cursor stays empty."""
     hand = ""
     for line in lines:
         _, sep, rest = line.partition("] hand: ")
         rest = rest.strip()
         if not sep or rest in ("flipped", "unflipped"):
             continue
-        hand = "" if rest == "empty" else rest.split(" (")[0]
+        hand = "" if rest == "empty" else rest.rsplit(" (", 1)[0]
     return hand
+
+
+def setup_verdict(case, reply, outcome):
+    """What a case comes to when its `setup_done` reply says it can't go on, else None. What it needs goes first: in a
+    game without the quality mod the setup of a quality case is always missing something."""
+    need = missing_need(case, reply)
+    if need:
+        return skipped(need)
+    # A scene that isn't as the case says proves nothing.
+    if reply.get("missing"):
+        return outcome([f"error: setup missing: {', '.join(map(str, reply['missing']))}"])
+    return None
+
+
+def missing_need(case, reply):
+    """The `needs` of a case that the reply says aren't there, or None. `needs` is "quality" for a case that needs the
+    quality mod: the setup and state replies carry "quality": 1 when it is active."""
+    if case.get("needs") == "quality" and not reply.get("quality"):
+        return "quality"
+    return None
 
 
 def outcome(reasons):
     """The verdict for results.json."""
     return {"pass": not reasons, "reasons": reasons}
+
+
+def skipped(need):
+    """The verdict of a case whose `needs` aren't there: it neither passes nor fails, and is counted apart."""
+    return {"pass": True, "status": "skipped", "reasons": [], "needs": need}
 
 
 def run_case(args, case, folder):
@@ -280,17 +447,20 @@ def run_case(args, case, folder):
     capture.move_player(args)
     setup = case.get("setup")
     if setup:
-        reply = capture.request(args, dict(setup, t="setup", x=x, y=y), ("setup_done", "shot_error"))
+        reply = capture.request(args, setup_request(setup, x, y), ("setup_done", "shot_error"))
         if reply["t"] == "shot_error":
             return outcome([f"error: setup failed: {reply.get('error')}"])
-        # A scene that isn't as the case says proves nothing.
-        if reply.get("missing"):
-            return outcome([f"error: setup missing: {', '.join(map(str, reply['missing']))}"])
+        verdict = setup_verdict(case, reply, outcome)
+        if verdict:
+            return verdict
     time.sleep(0.5)  # the bridge sends the new entities
 
     before = capture.request(args, state_request(case, x, y, r), ("state", "shot_error"))
     if before["t"] != "state":
         return outcome([f"error: state failed: {before.get('error')}"])
+    need = missing_need(case, before)
+    if need:
+        return skipped(need)
 
     steps = [{"wait_ms": 1000}] + [in_tiles(s, cx, cy) for s in case["auto"]] + [{"wait_ms": 1500}, {"exit": True}]
     script = folder / "script.json"
@@ -351,7 +521,9 @@ def main():
             capture.log(f"[{i}/{len(chosen)}] {case['name']}")
             results[case["name"]] = run_case(args, case, out / case["name"])
             verdict = results[case["name"]]
-            if verdict["pass"]:
+            if verdict.get("status") == "skipped":
+                print(f"SKIP {case['name']} (needs {verdict['needs']})")
+            elif verdict["pass"]:
                 print(f"PASS {case['name']}")
             else:
                 print(f"FAIL {case['name']}: {'; '.join(verdict['reasons'])}")
@@ -359,12 +531,26 @@ def main():
             (out / "results.json").write_text(json.dumps(results, indent=1) + "\n")
 
     failed = [n for n, v in results.items() if not v["pass"]]
-    print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed; results in {out / 'results.json'}")
+    skips = [n for n, v in results.items() if v.get("status") == "skipped"]
+    print(f"\n{len(results) - len(failed) - len(skips)} passed, {len(failed)} failed, {len(skips)} skipped; "
+          f"results in {out / 'results.json'}")
     sys.exit(1 if failed else 0)
+
+
+def setup_request(setup, x, y):
+    """The `setup` request for a case's `setup` at (x, y). Its entries, such as a `place` entry's `insert`, go to the
+    bridge as the case gives them."""
+    return dict(setup, t="setup", x=x, y=y)
 
 
 def self_test():
     """Plain asserts on judge() with small hand-made replies."""
+
+    # A case's place entry with insert reaches the bridge's setup request unchanged, so a chest is filled.
+    place = {"name": "iron-chest", "dx": 1, "dy": 0, "insert": [["iron-plate", 20]]}
+    request = setup_request({"clear": 4, "place": [place]}, 10.0, -3.0)
+    assert request == {"clear": 4, "place": [place], "t": "setup", "x": 10.0, "y": -3.0}, request
+    assert request["place"][0]["insert"] == [["iron-plate", 20]]
 
     def ent(name, dx, dy, dir=0, ghost=False, **extra):
         return dict(name=name, type="entity", ghost=ghost, dx=dx, dy=dy, dir=dir, **extra)
@@ -465,6 +651,75 @@ def self_test():
     assert state_request(floors, -200.0, -280.0, 12) == {"t": "state", "x": -200.0, "y": -280.0, "r": 12,
                                                          "floors": [[4, -4], [0, -3]]}
     assert state_request({"expect": {}}, -200.0, -280.0, 12) == {"t": "state", "x": -200.0, "y": -280.0, "r": 12}
+    # A vehicle's logistics are judged field by field: its switches, and each section's group, switch, multiplier and
+    # slots (a slot's max is None when the state leaves it out). A trash slot is a machine slot named "vtrash".
+    veh = {"expect": {"machine": [0, 0], "machine_requests": {"on": True, "requests": [
+        {"group": "Ammo", "multiplier": 2, "slots": [[1, "iron-plate", 50, 100], [3, "pipe", 0, None]]}]}}}
+    assert state_request(veh, 1.0, 2.0, 5)["machine"] == [0, 0], "a vehicle's requests ask for its spot"
+    got_veh = {"on": True, "trash_unrequested": False, "requests": [{"group": "Ammo", "active": True, "multiplier": 2.0,
+        "slots": [{"slot": 1, "item": "iron-plate", "min": 50, "max": 100}, {"slot": 3, "item": "pipe", "min": 0}]}]}
+    assert judge(veh, reply(), dict(reply(), machine_requests=got_veh), started) == []
+    assert judge(veh, reply(), dict(reply(), machine_requests=dict(got_veh, on=False)), started) != []
+    assert judge(veh, reply(), dict(reply(), machine_requests=dict(got_veh, requests=[])), started) != []
+    max_off = dict(got_veh, requests=[dict(got_veh["requests"][0], slots=[
+        {"slot": 1, "item": "iron-plate", "min": 50, "max": 99}, {"slot": 3, "item": "pipe", "min": 0}])])
+    assert judge(veh, reply(), dict(reply(), machine_requests=max_off), started) != [], "a maximum is compared"
+    vtrash = {"expect": {"machine_slots": {"vtrash": {"1": ["pipe", 8]}}}}
+    assert judge(vtrash, reply(), dict(reply(), machine_slots={"vtrash": {"1": ["pipe", 8]}}), started) == []
+    # A machine is asked for by its spot when the expect names its slots or recipe, and not otherwise.
+    machine_case = {"expect": {"machine": [-3, -3], "machine_recipe": ""}}
+    assert state_request(machine_case, 1.0, 2.0, 5)["machine"] == [-3, -3]
+    assert "machine" not in state_request({"expect": {"machine": [-3, -3]}}, 1.0, 2.0, 5)
+    # An inserter's settings: each field named must equal the reply's; an empty one is none.
+    ins = {"expect": {"machine": [0, 0], "machine_settings": {"use": True, "size": 2, "filters": {"1": "iron-plate"}}}}
+    ins_got = {"use": True, "size": 2, "filters": {"1": "iron-plate"}, "mode": "whitelist"}
+    assert state_request(ins, 1.0, 2.0, 5)["machine"] == [0, 0], "asked for by its spot"
+    assert judge(ins, reply(), dict(reply(), machine_settings=ins_got), started) == []
+    assert judge(ins, reply(), dict(reply(), machine_settings=dict(ins_got, size=3)), started) != []
+    assert judge(ins, reply(), dict(reply(), machine_settings=dict(ins_got, filters={"1": "iron-plate", "2": "gear"})),
+                 started) != [], "a filter set that is not expected is wrong"
+    assert judge(ins, reply(), reply(), started) != [], "no settings: the named fields are missing"
+    no_filters = {"expect": {"machine": [0, 0], "machine_settings": {"filters": {}, "use": False}}}
+    assert judge(no_filters, reply(), dict(reply(), machine_settings={"filters": [], "use": False}), started) == []
+    spl = {"expect": {"machine": [0, 0], "machine_settings": {"input": "left", "output": "none", "filter": ""}}}
+    assert judge(spl, reply(), dict(reply(), machine_settings={"input": "left", "output": "none", "filter": ""}),
+                 started) == []
+    assert judge(spl, reply(), dict(reply(), machine_settings={"input": "left", "output": "left", "filter": ""}),
+                 started) != []
+    assert same_setting({}, []) and same_setting(None, {}) and not same_setting(None, {"1": "gear"})
+    tgt = {"expect": {"machine": [0, 0], "machine_settings": {"targets": ["small-biter"], "ignore": True}}}
+    tgt_got = {"targets": ["small-biter"], "ignore": True}
+    assert judge(tgt, reply(), dict(reply(), machine_settings=tgt_got), started) == []
+    longer = dict(tgt_got, targets=["small-biter", "medium-biter"])
+    assert judge(tgt, reply(), dict(reply(), machine_settings=longer), started) != [], "the list is compared whole"
+    assert judge(tgt, reply(), dict(reply(), machine_settings=dict(tgt_got, ignore=False)), started) != []
+    no_targets = {"expect": {"machine": [0, 0], "machine_settings": {"targets": [], "ignore": False}}}
+    assert judge(no_targets, reply(), dict(reply(), machine_settings={"targets": {}, "ignore": False}), started) == []
+    pump = {"expect": {"machine": [0, 0], "machine_settings": {"filter": "water"}}}
+    assert judge(pump, reply(), dict(reply(), machine_settings={"filter": "water"}), started) == []
+    assert judge(pump, reply(), dict(reply(), machine_settings={"filter": ""}), started) != []
+    tank = {"expect": {"machine": [0, 0], "machine_settings": {"fluid": "water", "amount": 12, "pipeline": 0}}}
+    assert judge(tank, reply(), dict(reply(), machine_settings={"fluid": "water", "amount": 12, "pipeline": 0}),
+                 started) == []
+    assert judge(tank, reply(), dict(reply(), machine_settings={"fluid": "water", "amount": 11, "pipeline": 0}),
+                 started) != [], "an amount that is not the expected one"
+    assert judge(tank, reply(), dict(reply(), machine_settings={"fluid": "", "amount": 12, "pipeline": 0}),
+                 started) != [], "a fluid that is not there"
+    gear_in = {"expect": {"machine": [0, 0], "machine_slots": {"input": {"1": ["iron-plate", 10]}}}}
+    assert judge(gear_in, reply(), dict(reply(), machine_slots={"input": {"1": ["iron-plate", 10]}}), started) == []
+    assert judge(gear_in, reply(), dict(reply(), machine_slots={"input": {"1": ["iron-plate", 9]}}), started) != []
+    assert judge(gear_in, reply(), reply(), started) != [], "a place that is missing is empty, not 10 plates"
+    empty_out = {"expect": {"machine_slots": {"output": {"1": None}}, "machine_recipe": None}}
+    assert judge(empty_out, reply(), dict(reply(), machine_slots={"output": {}}, machine_recipe=""), started) != []
+    assert judge({"expect": {"machine_recipe": ""}}, reply(), dict(reply(), machine_recipe=""), started) == []
+    # A vehicle's grid is compared piece by piece, in the order the reply sends (row, then column); {} is none.
+    grid = {"expect": {"machine": [0, 0], "machine_grid": [["solar-panel-equipment", 0, 0], ["battery", 2, 0]]}}
+    grid_got = [["solar-panel-equipment", 0, 0], ["battery", 2, 0]]
+    assert judge(grid, reply(), dict(reply(), machine_grid=grid_got), started) == []
+    assert judge(grid, reply(), dict(reply(), machine_grid=grid_got[:1]), started) != []
+    assert judge(grid, reply(), dict(reply(), machine_grid=[["battery", 2, 0], grid_got[0]]), started) != []
+    assert judge({"expect": {"machine": [0, 0], "machine_grid": []}}, reply(), dict(reply(), machine_grid={}),
+                 started) == [], "an empty grid is {} in the reply"
     # Without recipe in the entry, the entity's recipe is not looked at.
     assert judge({"expect": {"entities": [machine_want]}}, reply(), reply([machine]), started) == []
     # marked is compared where the entry gives it; a reply without it counts as not marked.
@@ -477,6 +732,27 @@ def self_test():
                  started) != []
     assert judge({"expect": {"entities": [chest_want]}}, reply(), reply([marked_chest]), started) == []
     assert describe(marked_chest) == "steel-chest at 0.5,0.5 dir 0 marked"
+    # q is compared where the entry gives it: "normal" is none, and a reply without q is normal.
+    rare_chest = dict(chest, q="rare")
+    assert judge({"expect": {"entities": [dict(chest_want, q="rare")]}}, reply(), reply([rare_chest]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, q="rare")]}}, reply(), reply([chest]), started) != []
+    assert judge({"expect": {"entities": [dict(chest_want, q="normal")]}}, reply(), reply([chest]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, q="normal")]}}, reply(), reply([rare_chest]), started) != []
+    assert judge({"expect": {"entities": [dict(chest_want, q="uncommon")]}}, reply(), reply([rare_chest]),
+                 started) != [], "another quality is wrong"
+    assert judge({"expect": {"entities": [chest_want]}}, reply(), reply([rare_chest]), started) == []
+    # up is compared where the entry gives it: "" is no mark, and the target's name is named with its quality.
+    up_chest = dict(chest, up="steel-chest (rare)")
+    up_want = dict(chest_want, up="steel-chest (rare)")
+    assert judge({"expect": {"entities": [up_want]}}, reply(), reply([up_chest]), started) == []
+    assert judge({"expect": {"entities": [up_want]}}, reply(), reply([chest]), started) != []
+    assert judge({"expect": {"entities": [dict(chest_want, up="steel-chest")]}}, reply(), reply([up_chest]),
+                 started) != [], "the quality of the target is part of it"
+    assert judge({"expect": {"entities": [dict(chest_want, up="")]}}, reply(), reply([chest]), started) == []
+    assert judge({"expect": {"entities": [dict(chest_want, up="")]}}, reply(), reply([up_chest]), started) != []
+    assert judge({"expect": {"entities": [chest_want]}}, reply(), reply([up_chest]), started) == []
+    assert describe(dict(chest, q="rare", up="steel-chest (rare)")) == (
+        "steel-chest at 0.5,0.5 dir 0 quality rare upgrade steel-chest (rare)")
     # health is compared where the entry gives it, within 0.02; a reply without one counts as 1.
     damaged = dict(chest, health=0.4)
     assert judge({"expect": {"entities": [dict(chest_want, health=0.4)]}}, reply(), reply([damaged]), started) == []
@@ -524,9 +800,107 @@ def self_test():
     assert judge(stands, reply(), dict(reply(), stands={"dx": -3, "dy": 0.2}), started) != []
     assert judge(stands, reply(), reply(), started) != []
     assert judge({"expect": {}}, dict(reply(), character=5), reply(), started) == []
+    # The quickbar: a named slot holds its item, "" must be empty; no quickbar is [] (or none at all).
+    bar = {"expect": {"quickbar": {"1": "", "2": "transport-belt"}}}
+    assert judge(bar, reply(), dict(reply(), quickbar={"1": "transport-belt", "2": "transport-belt"}), started) == [
+        "quickbar 1: 'transport-belt', expected ''"]
+    assert judge(bar, reply(), dict(reply(), quickbar={"2": "transport-belt"}), started) == []
+    assert judge(bar, reply(), dict(reply(), quickbar=[]), started) == ["quickbar 2: '', expected 'transport-belt'"]
+    assert judge(bar, reply(), reply(), started) == ["quickbar 2: '', expected 'transport-belt'"]
+    # The pages of rows 1 and 2 are compared as they are named.
+    pages = {"expect": {"quickbar_pages": [2, 1]}}
+    assert judge(pages, reply(), dict(reply(), quickbar_pages=[2, 1]), started) == []
+    assert judge(pages, reply(), dict(reply(), quickbar_pages=[1, 2]), started) == [
+        "quickbar_pages: [1, 2], expected [2, 1]"]
+    assert judge(pages, reply(), reply(), started) == ["quickbar_pages: None, expected [2, 1]"]
+    # The trash is the whole content by name: a zero count is no item, and an empty trash is {} (or []).
+    trash_want = {"expect": {"trash": {"iron-plate": 120}}}
+    assert judge(trash_want, reply(), dict(reply(), trash={"iron-plate": 120}), started) == []
+    assert judge(trash_want, reply(), dict(reply(), trash={"iron-plate": 100}), started) == [
+        "trash: {'iron-plate': 100}, expected {'iron-plate': 120}"]
+    assert judge(trash_want, reply(), dict(reply(), trash={"iron-plate": 120, "stone": 1}), started) != []
+    assert judge({"expect": {"trash": {}}}, reply(), dict(reply(), trash=[]), started) == []
+    assert judge({"expect": {"trash": {"stone": 0}}}, reply(), dict(reply(), trash=[]), started) == []
+    # Slots: a named slot is [NAME, COUNT], or null for empty; the others are not looked at.
+    slots_want = {"expect": {"slots": {"2": ["inserter", 4], "11": None}}}
+    got_slots = dict(reply(), slots={"2": ["inserter", 4], "1": ["transport-belt", 10]})
+    assert judge(slots_want, reply(), got_slots, started) == []
+    assert judge(slots_want, reply(), dict(reply(), slots={"2": ["inserter", 7]}), started) == [
+        "slot 2: ['inserter', 7], expected ['inserter', 4]"]
+    crowded = dict(reply(), slots={"2": ["inserter", 4], "11": ["inserter", 1]})
+    assert judge(slots_want, reply(), crowded, started) == ["slot 11: ['inserter', 1], expected empty"]
+    assert judge(slots_want, reply(), dict(reply(), slots=[]), started) == ["slot 2: None, expected ['inserter', 4]"]
+    # Filters: the named slot's item, or null for no filter.
+    filters_want = {"expect": {"filters": {"3": "burner-mining-drill", "4": None}}}
+    assert judge(filters_want, reply(), dict(reply(), filters={"3": "burner-mining-drill"}), started) == []
+    wrong_filter = dict(reply(), filters={"3": "burner-mining-drill", "4": "wood"})
+    assert judge(filters_want, reply(), wrong_filter, started) == ["filter 4: 'wood', expected None"]
+    assert judge(filters_want, reply(), dict(reply(), filters=[]), started) == [
+        "filter 3: None, expected 'burner-mining-drill'"]
+    # The crafting queue is the whole list, in order: name, count and prerequisite each count; empty is [] or {}.
+    queue_want = {"expect": {"queue": [["iron-gear-wheel", 1, True], ["transport-belt", 1, False]]}}
+    queue_got = [["iron-gear-wheel", 1, True], ["transport-belt", 1, False]]
+    assert judge(queue_want, reply(), dict(reply(), queue=queue_got), started) == []
+    assert judge(queue_want, reply(), dict(reply(), queue=[["iron-gear-wheel", 2, True], ["transport-belt", 1, False]]),
+                 started) == ["queue: [['iron-gear-wheel', 2, True], ['transport-belt', 1, False]], "
+                              "expected [['iron-gear-wheel', 1, True], ['transport-belt', 1, False]]"]
+    swapped = [["transport-belt", 1, False], ["iron-gear-wheel", 1, True]]
+    assert judge(queue_want, reply(), dict(reply(), queue=swapped), started) != [], "the order counts"
+    assert judge({"expect": {"queue": []}}, reply(), dict(reply(), queue=[]), started) == []
+    assert judge({"expect": {"queue": []}}, reply(), dict(reply(), queue={}), started) == []
+    assert judge({"expect": {"queue": []}}, reply(), dict(reply(), queue=queue_got), started) != []
+    # A chest's state request is asked for by its spot when the expect names its slots or limit; nothing else is.
+    assert state_request({"expect": {"chest": [-3, -3], "chest_slots": {"1": None}}}, 1.0, 2.0, 5)["chest"] == [-3, -3]
+    assert "chest" not in state_request({"expect": {"chest_bar": 3}}, 1.0, 2.0, 5)
+    chest_case = {"expect": {"chest_slots": {"1": ["iron-plate", 60], "2": None}, "chest_bar": 2}}
+    right = dict(reply(), chest_slots={"1": ["iron-plate", 60]}, chest_bar=2)
+    assert judge(chest_case, reply(), right, started) == [], "the chest as expected"
+    assert judge(chest_case, reply(), dict(reply(), chest_slots={}, chest_bar=32), started) == [
+        "chest slot 1: None, expected ['iron-plate', 60]", "chest_bar: 32, expected 2"], "a chest that is empty"
     # A screenshot step is the client's own: it passes through unchanged, with its file name.
     assert in_tiles({"shot": "after.png"}, 3, -4) == {"shot": "after.png"}
     assert in_tiles({"mouse": [1, 2]}, 3, -4) == {"mouse": [4.5, -1.5]}
+    # Items of another quality are named "name (quality)": the hand's log cuts at the last " (", so both forms read.
+    assert client_hand([f"{START}", "[t INFO  unleashed] hand: transport-belt (5 in the inventory)"]) == "transport-belt"
+    assert client_hand(["[t INFO  unleashed] hand: transport-belt (uncommon) (5 in the inventory)"]) == \
+        "transport-belt (uncommon)"
+    assert client_hand(["[t INFO  unleashed] hand: transport-belt (uncommon) (5 in the inventory)",
+                        "[t INFO  unleashed] hand: empty"]) == ""
+    # An expected item of another quality is compared as its name reads: the inventory's change by that name.
+    rare_gain = {"expect": {"inventory": {"iron-plate (rare)": 3}}}
+    assert judge(rare_gain, reply(inventory={}), reply(inventory={"iron-plate (rare)": 3}), started) == []
+    assert judge(rare_gain, reply(inventory={}), reply(inventory={"iron-plate": 3}), started) != []
+    # `needs` "quality" skips a case when the reply has no "quality": 1, and never fails it.
+    needy = {"needs": "quality", "expect": {}}
+    assert missing_need(needy, reply()) == "quality"
+    assert missing_need(needy, dict(reply(), quality=1)) is None
+    assert missing_need({"expect": {}}, reply()) is None, "a case without needs is never skipped"
+    short = {"missing": ["iron-plate (uncommon)"]}
+    assert setup_verdict(needy, short, list)["status"] == "skipped", "a missing need comes before a missing item"
+    assert setup_verdict(needy, dict(short, quality=1), list) == ["error: setup missing: iron-plate (uncommon)"]
+    assert setup_verdict(needy, {"quality": 1}, list) is None
+    assert skipped("quality") == {"pass": True, "status": "skipped", "reasons": [], "needs": "quality"}
+    # A filter with no item is named "(epic)", or "(> epic)" with another comparator; a request names its quality and
+    # comparator in its item: "iron-plate (≥ uncommon)", whose minimum is 0 and maximum none.
+    epic = {"expect": {"machine": [0, 0], "machine_settings": {"use": True, "filters": {"1": "(epic)"}}}}
+    got_epic = {"use": True, "filters": {"1": "(epic)"}, "mode": "whitelist"}
+    assert judge(epic, reply(), dict(reply(), machine_settings=got_epic), started) == []
+    for wrong in ("(normal)", "(> epic)"):
+        got_wrong = dict(got_epic, filters={"1": wrong})
+        assert judge(epic, reply(), dict(reply(), machine_settings=got_wrong), started) != [], wrong
+    ask = {"expect": {"machine": [0, 0], "machine_requests": {"on": True, "requests": [
+        {"slots": [[3, "iron-plate (≥ uncommon)", 0, None]]}]}}}
+    got_ask = {"on": True, "trash_unrequested": False, "requests": [{"group": "", "active": True, "multiplier": 1.0,
+        "slots": [{"slot": 3, "item": "iron-plate (≥ uncommon)", "min": 0}]}]}
+    assert judge(ask, reply(), dict(reply(), machine_requests=got_ask), started) == []
+    raised = {"on": True, "trash_unrequested": False, "requests": [{"group": "", "active": True, "multiplier": 1.0,
+        "slots": [{"slot": 3, "item": "iron-plate (≥ uncommon)", "min": 0, "max": 5}]}]}
+    assert judge(ask, reply(), dict(reply(), machine_requests=raised), started) != [], "a maximum is compared"
+    assert judge(ask, reply(), dict(reply(), machine_requests=dict(got_ask, requests=[dict(
+        got_ask["requests"][0], slots=[{"slot": 3, "item": "iron-plate (≥ uncommon)", "min": 3}])])), started) != []
+    assert judge(ask, reply(), dict(reply(), machine_requests=dict(got_ask, requests=[dict(
+        got_ask["requests"][0], slots=[{"slot": 3, "item": "iron-plate (uncommon)", "min": 0}])])), started) != [], \
+        "a comparator is part of the name"
     print("self-test passed")
 
 
