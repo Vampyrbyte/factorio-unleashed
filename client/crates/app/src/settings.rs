@@ -333,6 +333,59 @@ impl Settings {
 
 /// An inserter's parts: its filter slots and mode (when it has a filter row), its hand size and its slider.
 /// A filter's quality and comparator borrowed as the drawing takes them.
+/// Draws a switch in `rect` (window pixels; the box is `SWITCH_W` by `SWITCH_H` at interface scale `s`): its background,
+/// and its knob at `side` (the middle when `Side::None`), hovered when `hovered`. The hovered knob's glow is kept in
+/// `glow`, to be drawn last by the caller (see `Ui::slot_look`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_switch<'a>(
+    ui: &mut Ui,
+    out: &mut Vec<UiQuad>,
+    glow: &mut Option<(&'a Look, [f64; 4])>,
+    style: &'a SwitchStyle,
+    rect: [f64; 4],
+    s: f64,
+    side: Side,
+    hovered: bool,
+) {
+    let background = if hovered { &style.hover_background } else { &style.background };
+    ui.look(out, background, rect, s);
+    let knob_x = match side {
+        Side::Left => KNOB_X[0],
+        Side::None => KNOB_X[1],
+        Side::Right => KNOB_X[2],
+    };
+    // The knob sits one interface pixel below the switch's top.
+    let knob = [rect[0] + knob_x * s, rect[1] + s, KNOB * s, KNOB * s];
+    let look = if hovered { &style.knob_hovered } else { &style.knob };
+    ui.slot_look(out, glow, look, knob, s, hovered);
+}
+
+/// A switch's word at `at` (window pixels, its middle on `at`'s height): in the active font and colour when `active`,
+/// else the inactive ones; white at half opacity when `dim`. Nothing when the font is missing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn switch_word(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    out: &mut Vec<UiQuad>,
+    gui: &GuiDb,
+    style: &SwitchStyle,
+    at: [f64; 2],
+    s: f64,
+    text: &str,
+    active: bool,
+    dim: bool,
+) {
+    let (font, colour) = if active {
+        (gui.fonts.get(&style.active_font), style.active_colour)
+    } else {
+        (gui.fonts.get(&style.inactive_font), style.inactive_colour)
+    };
+    let colour = if dim { [1.0, 1.0, 1.0, 0.5] } else { colour };
+    if let Some(font) = font {
+        inventory::label(ui, renderer, out, font, at, text, colour, s);
+    }
+}
+
 fn spec_ref(spec: Option<&(String, String)>) -> Option<(&str, &str)> {
     spec.map(|(quality, comparator)| (quality.as_str(), comparator.as_str()))
 }
@@ -971,29 +1024,15 @@ impl<'a> Painter<'a, '_> {
 
     /// A switch on `middle` from x `x`, its knob at `side` (the middle when none), hovered when `hovered`.
     fn switch(&mut self, style: &'a SwitchStyle, x: f64, middle: f64, side: Side, hovered: bool) {
-        let at = self.rect([x, middle - 8.0, SWITCH_W, SWITCH_H]);
-        let background = if hovered { &style.hover_background } else { &style.background };
-        self.ui.look(self.out, background, at, self.s);
-        let knob_x = match side {
-            Side::Left => KNOB_X[0],
-            Side::None => KNOB_X[1],
-            Side::Right => KNOB_X[2],
-        };
-        let knob = self.rect([x + knob_x, middle - 7.0, KNOB, KNOB]);
-        let look = if hovered { &style.knob_hovered } else { &style.knob };
-        self.look(look, knob, hovered);
+        let rect = self.rect([x, middle - 8.0, SWITCH_W, SWITCH_H]);
+        draw_switch(self.ui, self.out, self.glow, style, rect, self.s, side, hovered);
     }
 
     /// A switch's word at `x` on `middle`: in the active font and colour when `active`, else the inactive ones; white at
     /// half opacity when `dim`.
     fn switch_word(&mut self, style: &'a SwitchStyle, x: f64, middle: f64, text: &str, active: bool, dim: bool) {
-        let (font, colour) = if active {
-            (self.gui.fonts.get(&style.active_font), style.active_colour)
-        } else {
-            (self.gui.fonts.get(&style.inactive_font), style.inactive_colour)
-        };
-        let colour = if dim { [1.0, 1.0, 1.0, 0.5] } else { colour };
-        self.text(font, x, middle, text, colour);
+        let at = self.layout.right_point(x, middle);
+        switch_word(self.ui, self.renderer, self.out, self.gui, style, at, self.s, text, active, dim);
     }
 
     /// The hand cell at `top`: its item with its count, else the empty picture, faint. The cell is never hovered.

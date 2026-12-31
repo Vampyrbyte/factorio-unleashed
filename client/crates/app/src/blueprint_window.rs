@@ -104,7 +104,7 @@ const NORMAL: &str = "normal";
 /// The window's place on the screen for a window `width` by `height` (interface pixels) at `scale`: its rectangle and
 /// its scale. The scale is `ui_scale` unless the window would not fit the screen. The window is in the middle, its
 /// top left rounded down.
-fn centred(width: f64, height: f64, screen: (u32, u32), scale: f64) -> ([f64; 4], f64) {
+pub(crate) fn centred(width: f64, height: f64, screen: (u32, u32), scale: f64) -> ([f64; 4], f64) {
     let (w, h) = (width * scale, height * scale);
     let x = ((f64::from(screen.0) - w) / 2.0).floor();
     let y = ((f64::from(screen.1) - h) / 2.0).floor();
@@ -139,13 +139,13 @@ pub fn to_screen(place: ([f64; 4], f64), rect: [f64; 4]) -> [f64; 4] {
 }
 
 /// A screen point as the window's interface pixels, for a window placed at `place`.
-fn to_window(place: ([f64; 4], f64), point: (f64, f64)) -> (f64, f64) {
+pub(crate) fn to_window(place: ([f64; 4], f64), point: (f64, f64)) -> (f64, f64) {
     let (origin, scale) = place;
     ((point.0 - origin[0]) / scale, (point.1 - origin[1]) / scale)
 }
 
 /// Whether `point` is inside `rect` (its left and top edges included).
-fn inside(rect: [f64; 4], point: (f64, f64)) -> bool {
+pub(crate) fn inside(rect: [f64; 4], point: (f64, f64)) -> bool {
     point.0 >= rect[0] && point.0 < rect[0] + rect[2] && point.1 >= rect[1] && point.1 < rect[1] + rect[3]
 }
 
@@ -1422,7 +1422,7 @@ fn components_of(pieces: &[Piece], items: &[Recipe], qualities: &[QualityInfo]) 
 }
 
 /// A window's place as `place` gives it: the origin and size of its rectangle in window pixels, and its scale.
-type Place = ([f64; 4], f64);
+pub(crate) type Place = ([f64; 4], f64);
 
 /// A control's name in a hint is drawn in light blue, as the game draws its keys.
 const CONTROL_COLOUR: [f32; 4] = [0.5, 0.81, 0.94, 1.0];
@@ -1588,7 +1588,7 @@ pub fn icon_in(icons: &[BlueprintIcon], index: u32) -> Option<&BlueprintIcon> {
 }
 
 /// A button word's colour in the state drawn: disabled, hovered, or normal. White where the style gives none.
-fn word_colour(colours: &ButtonFontColours, disabled: bool, hovered: bool) -> [f32; 4] {
+pub(crate) fn word_colour(colours: &ButtonFontColours, disabled: bool, hovered: bool) -> [f32; 4] {
     let colour = if disabled {
         colours.disabled
     } else if hovered {
@@ -1600,19 +1600,19 @@ fn word_colour(colours: &ButtonFontColours, disabled: bool, hovered: bool) -> [f
 }
 
 /// The small button behind the pencil: the game's mini button aligned to the text, else its plain mini button.
-fn mini_button(gui: &GuiDb) -> Option<&ButtonStyle> {
+pub(crate) fn mini_button(gui: &GuiDb) -> Option<&ButtonStyle> {
     gui.buttons.get("mini_button_aligned_to_text_vertically_when_centered").or_else(|| gui.buttons.get("mini_button"))
 }
 
 /// A section's box: the game's bordered frame (no picture of its own, only its border), at `rect` (interface pixels).
-fn section_box(ui: &mut Ui, out: &mut Vec<UiQuad>, gui: &GuiDb, place: Place, rect: [f64; 4]) {
+pub(crate) fn section_box(ui: &mut Ui, out: &mut Vec<UiQuad>, gui: &GuiDb, place: Place, rect: [f64; 4]) {
     if let Some(frame) = gui.frames.get("bordered_frame") {
         look_at(ui, out, &frame.look, place, rect);
     }
 }
 
 /// The dark strip behind a row of slots, at `rect` (interface pixels), exactly as large as the slots.
-fn slot_strip(ui: &mut Ui, out: &mut Vec<UiQuad>, gui: &GuiDb, place: Place, rect: [f64; 4]) {
+pub(crate) fn slot_strip(ui: &mut Ui, out: &mut Vec<UiQuad>, gui: &GuiDb, place: Place, rect: [f64; 4]) {
     if let Some(frame) = gui.frames.get("deep_frame_in_shallow_frame") {
         look_at(ui, out, &frame.look, place, rect);
     }
@@ -1657,7 +1657,7 @@ fn header_idle(button: Button) -> bool {
 }
 
 /// The name's font and its size in interface pixels: `heading-2`, or else the dialogs' title font at 15.
-fn name_font(gui: &GuiDb) -> Option<(&FontStyle, f32)> {
+pub(crate) fn name_font(gui: &GuiDb) -> Option<(&FontStyle, f32)> {
     if let Some(font) = gui.fonts.get("heading-2") {
         return Some((font, font.size));
     }
@@ -1667,7 +1667,7 @@ fn name_font(gui: &GuiDb) -> Option<(&FontStyle, f32)> {
 /// Draws `text` in `font` of `size` interface pixels, at `at` (interface pixels), its middle on `at`'s height and
 /// aligned by `align` on its x.
 #[allow(clippy::too_many_arguments)]
-fn text_in(
+pub(crate) fn text_in(
     ui: &mut Ui,
     renderer: &mut Renderer,
     out: &mut Vec<UiQuad>,
@@ -1685,7 +1685,7 @@ fn text_in(
 }
 
 /// A section's label: the bold font in the title colour, at `at` (interface pixels).
-fn section_label(
+pub(crate) fn section_label(
     ui: &mut Ui,
     renderer: &mut Renderer,
     gui: &GuiDb,
@@ -1700,7 +1700,7 @@ fn section_label(
 }
 
 /// The look of a rectangle (interface pixels) in a style's look, at the window's place.
-fn look_at(ui: &mut Ui, out: &mut Vec<UiQuad>, look: &Look, place: Place, rect: [f64; 4]) {
+pub(crate) fn look_at(ui: &mut Ui, out: &mut Vec<UiQuad>, look: &Look, place: Place, rect: [f64; 4]) {
     ui.look(out, look, to_screen(place, rect), place.1);
 }
 
