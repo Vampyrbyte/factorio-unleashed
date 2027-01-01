@@ -485,6 +485,9 @@ struct App {
     book_view: book_window::View,
     /// The book window's quads, drawn again each frame while it is open.
     book_quads: Vec<UiQuad>,
+    /// A click on the open book's own main slot, with the `slots` count when it was made: the book is asked for again
+    /// once a later `slots` has come (see `book_window::slots_changed`).
+    book_touch: Option<u64>,
     /// The last blueprint window request sent (`bp_open`): its answer must have its number.
     blueprint_ask: Option<BlueprintAsk>,
     /// The number the next blueprint window request gets.
@@ -775,6 +778,7 @@ impl App {
             book_back: None,
             book_view: book_window::View::List,
             book_quads: Vec::new(),
+            book_touch: None,
             notice: None,
             chest_aiming: false,
             equipment_unit: None,
@@ -4960,7 +4964,7 @@ impl App {
         let place = match plane {
             book_window::Plane::Window => open.window(size, scale),
             book_window::Plane::Edit => planner_window::edit_place(size, scale),
-            book_window::Plane::Question => blueprint_window::confirm_place(size, scale),
+            book_window::Plane::Question => open.question_place(size, scale),
         };
         self.script_at(blueprint_window::to_screen(place, rect));
     }
@@ -5348,9 +5352,21 @@ impl App {
         {
             open.hand_from = None;
         }
+        // A `BlueprintPut` sent since the last frame (by any part of the client) and a click on the book's own slot, once
+        // a later `slots` has come, are each followed by the book's request (`BookOpen`), so that the window shows the
+        // book as it is now.
+        let put = self.game.as_ref().is_some_and(|g| g.put_sent.replace(false));
+        let seen = self.game.as_ref().map_or(0, |g| g.slots_seen);
+        let touched = book_window::slots_changed(self.book_touch, seen);
+        if touched {
+            self.book_touch = None;
+        }
         if self.book.as_ref().is_some_and(|open| !self.slot_is_book(open.slot)) {
             self.book_closed();
             return;
+        }
+        if self.book.is_some() && (put || touched) {
+            self.book_refresh();
         }
         let Some(info) = self.game.as_mut().and_then(|g| g.book_info.take()) else { return };
         let Some(pending) = self.book_ask.clone() else { return };
@@ -5359,19 +5375,26 @@ impl App {
         }
         let info = *info;
         let slot = info.slot;
-        if let Some(open) = self.book.as_mut() {
-            let same_slot = open.slot == slot;
-            if !open.answer(info) {
-                self.book_closed();
-                return;
-            }
-            if same_slot {
+        // A window of another book (a book asked for from the inventory while one is open) is replaced by the answer's.
+        let here = self.book.as_ref().is_some_and(|open| {
+            !book_window::replaces_window(open.slot, &open.path, &pending.book) && open.slot == slot
+        });
+        if here {
+            if let Some(open) = self.book.as_mut() {
+                if !open.answer(info) {
+                    self.book_closed();
+                    return;
+                }
                 log::info!("{}", book_window::log_line(&open.info, &open.path, true));
             }
         } else if info.missing {
-            self.book_ask = None;
-            self.book_back = None;
-            self.back_to_character();
+            if self.book.is_some() {
+                self.book_closed();
+            } else {
+                self.book_ask = None;
+                self.book_back = None;
+                self.back_to_character();
+            }
             return;
         } else {
             let slots = self.game.as_ref().map_or(0, |g| g.world.main_slots.len());
@@ -5450,6 +5473,11 @@ impl App {
     /// plain wheel scrolls the places; Escape and Enter go to the window (its dialog or question); E closes the window
     /// (unless a field types); and Q puts the page in the hand back into its place in the book.
     fn book_take(&mut self, input: Input, mods: Mods) {
+        // An open picker of the book's icons has everything, as the planner's and the blueprint's pickers do.
+        if self.picker.is_some() {
+            self.picker_input(input, mods);
+            return;
+        }
         // The cycle keys turn the pages whatever they are bound to (by default, Shift with the wheel).
         let forwards = self.keybinds.pressed(Control::CycleBlueprintForwards, input, mods);
         let backwards = self.keybinds.pressed(Control::CycleBlueprintBackwards, input, mods);
@@ -5493,26 +5521,31 @@ impl App {
         }
     }
 
-    /// Q in the book window: the page in the hand goes back into its place in the book, as the area hand lets go of the
-    /// library stack. The book is shown anew after it.
+    /// Q in the book window, as Q does elsewhere: a page of the library stack goes back into its place in the book (the
+    /// area hand lets go of it), a new tool goes away, and anything else in the hand is cleared. The book is shown anew
+    /// after a put (see `book_frame`).
     fn book_put_away(&mut self) {
         let Some(game) = self.game.as_mut() else { return };
-        if game.area.held.is_none() || game.area.slot > 0 {
-            return;
-        }
-        if let Some(command) = game.area.put_away() {
-            self.blueprint_send(command);
-            self.book_put_sent();
+        match book_window::q_action(game.area.held.is_some(), game.area.slot) {
+            book_window::QAction::Library => {
+                if let Some(command) = game.area.put_away() {
+                    self.blueprint_send(command);
+                    self.book_put_sent();
+                }
+            }
+            book_window::QAction::Tool => {
+                game.area.put_away();
+            }
+            book_window::QAction::Hand => game.clear_or_pipette(true, false),
         }
     }
 
     /// A page went back into a book (or into a main slot) by a command outside the window's own: the window forgets the
-    /// place the hand took it from, and shows its book anew.
+    /// place the hand took it from. The book is asked for again by `book_frame`, which sees the `BlueprintPut` sent.
     fn book_put_sent(&mut self) {
         if let Some(open) = self.book.as_mut() {
             open.hand_from = None;
         }
-        self.book_refresh();
     }
 
     /// A left click on an empty main slot with a kept library stack in the hand puts the stack there (`BlueprintPut` with
@@ -5539,8 +5572,13 @@ impl App {
             BookOutcome::Nothing => self.book = Some(open),
             BookOutcome::Close => self.book_closed(),
             BookOutcome::Main(n) => {
+                let own = book_window::is_own_slot(n, open.slot);
                 self.book = Some(open);
                 self.window_slot(button, (Role::Main, n));
+                // The click may swap the book out of its slot: the book is asked for again after the next `slots`.
+                if own && let Some(game) = self.game.as_ref() {
+                    self.book_touch = Some(game.slots_seen);
+                }
             }
             BookOutcome::MoveIn(n) => {
                 // A blueprint, planner or book from the inventory goes into the book's first empty place; other items stay.
@@ -5565,6 +5603,12 @@ impl App {
             BookOutcome::OpenPage(path, item) => self.book_open_page(open, path, &item),
             BookOutcome::Put { place, from } => {
                 self.book_command(&open, &BookOutcome::Put { place, from });
+                // A page from a main slot: the slot's own contents come into the hand at the next `slots` (see
+                // `Game::book_put_from`), and the area hand lets go of its tool now, so that it takes them again.
+                if let (Some(slot), Some(game)) = (book_window::from_slot(from), self.game.as_mut()) {
+                    game.area.forget();
+                    game.book_put_from = Some(slot);
+                }
                 open.hand_from = None;
                 self.book = Some(open);
             }

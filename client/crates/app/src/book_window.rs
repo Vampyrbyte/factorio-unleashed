@@ -13,13 +13,13 @@ use winit::event::MouseButton;
 use winit::keyboard::ModifiersState;
 
 use crate::blueprint_window::{
-    CONFIRM_BACK, CONFIRM_DISCARD, CONFIRM_HEIGHT, CONFIRM_WIDTH, ITEM_ICON, Place, big_icon_rects, centred,
-    confirm_place, description_lines, draw_question, fit_name, icon_in, inside, mini_button, name_font, text_in,
+    CONFIRM_HEIGHT, CONFIRM_WIDTH, CONTROL_COLOUR, ITEM_ICON, Place, Run, big_icon_rects, centred, confirm_place_width,
+    confirm_rects, description_lines, draw_question, fit_name, icon_in, inside, mini_button, name_font, text_in,
     to_screen, to_window, word_colour,
 };
 use crate::hand::{HandStack, Slot};
 use crate::inventory::{self, SlotDraw, TITLE_COLOUR};
-use crate::keybinds::{Binding, Control, Input, Keybinds};
+use crate::keybinds::{Binding, Control, Input, Keybinds, Mods};
 use crate::planner_window::{
     self, EDIT_CLOSE, EDIT_CONFIRM, EDIT_DESCRIPTION_MIDDLE, EDIT_HEIGHT, EDIT_ICON_MIDDLE, EDIT_LABEL_X, EDIT_NAME,
     EDIT_NAME_MIDDLE, EDIT_PANEL, EDIT_PICTURE, EDIT_TEXT, EDIT_TITLE_MIDDLE, EDIT_WIDTH, Edit, Focus, ICONS,
@@ -33,22 +33,26 @@ use crate::ui::{Align, BLACK, SLOT_INSET, Ui, WHITE};
 const WIDTH: f64 = 984.0;
 const SLOTS_WIDTH: f64 = 884.0;
 /// The panels: their top, the gap from their bottom to the window's, and the left panel's width. The right panel
-/// begins at x 447 and ends 12 before the window's right edge. A header band is 36 high.
+/// begins at x 447 and ends 12 before the window's right edge, and its upper panel ends at y 160. A header band is 36
+/// high. The hint's band is the header band's look, from y 171 to 208, over the right panel's width.
 const PANEL_TOP: f64 = 39.0;
 const PANEL_BOTTOM: f64 = 12.0;
+const PANEL_END: f64 = 160.0;
 const LEFT_X: f64 = 12.0;
 const LEFT_WIDTH: f64 = 424.0;
 const RIGHT_X: f64 = 447.0;
 const RIGHT_MARGIN: f64 = 12.0;
 const HEADER: f64 = 36.0;
+const BAND_TOP: f64 = 171.0;
+const BAND_HEIGHT: f64 = 37.0;
 /// The character's word: x 24, middle y 58 (as the planners' window has it).
 const CHARACTER_X: f64 = 24.0;
 const CHARACTER_MIDDLE: f64 = 58.0;
 /// The right panel's content starts at x 460. The header's title and its buttons have their middles at y 57.
 const CONTENT_X: f64 = 460.0;
 const HEADER_MIDDLE: f64 = 57.0;
-/// The header buttons and the view buttons: 28 square, their middles this far from the window's right edge (copy, upgrade,
-/// export, delete; list, grid, slots).
+/// The header buttons and the view buttons: 28 square, their middles this far from the right panel's right edge (12 in
+/// from the window's: copy, upgrade, export, delete; list, grid, slots).
 const BUTTON: f64 = 28.0;
 const HEADER_BUTTONS: [(Hit, f64); 4] =
     [(Hit::Copy, 115.0), (Hit::Upgrade, 83.0), (Hit::Export, 50.0), (Hit::Delete, 18.0)];
@@ -56,13 +60,15 @@ const VIEW_MIDDLE: f64 = 189.0;
 const VIEWS: [(View, f64); 3] = [(View::List, 83.0), (View::Grid, 50.0), (View::Slots, 18.0)];
 /// The picture on a button.
 const PICTURE: f64 = 20.0;
-/// The book's picture: 64 square from (459, 78).
-const PICTURE_BOX: [f64; 4] = [459.0, 78.0, 64.0, 64.0];
-/// The lines beside the picture: from x 510, the first's middle at y 94, 26 further each, 16 further in each.
-const LINE_X: f64 = 510.0;
+/// The book's picture: about 58 square (x 463 to 519, y 86 to 146 as measured), its middle at (491, 116).
+const PICTURE_BOX: [f64; 4] = [462.0, 87.0, 58.0, 58.0];
+/// The lines beside the picture: their words from x 548, the first's middle at y 94, 26 further each, 20 further in each.
+const LINE_X: f64 = 548.0;
 const LINE_MIDDLE: f64 = 94.0;
 const LINE_STEP: f64 = 26.0;
-const LINE_INDENT: f64 = 16.0;
+const LINE_INDENT: f64 = 20.0;
+/// The delete question's text has 8 either side of it in the panel, which is 12 in from the box on each side.
+const QUESTION_MARGIN: f64 = 40.0;
 /// The pencil after the last line: 16 square, 4 after its text.
 const PENCIL: f64 = 16.0;
 const PENCIL_GAP: f64 = 4.0;
@@ -220,6 +226,9 @@ pub struct Open {
     pub hand_from: Option<u32>,
     /// The width of the last line's name (interface pixels), set by [`Open::measure`].
     pub name_w: f64,
+    /// The width of the delete question: its text's width plus its margins, and at least the blueprint's 310. Set by
+    /// [`Open::measure`] (310 until then).
+    pub question_w: f64,
 }
 
 /// A book as the client asks for it again: its main slot, its path and the names of the books above it (see
@@ -236,19 +245,47 @@ pub struct BookRef {
 pub struct CycleKeys {
     pub forwards: String,
     pub backwards: String,
+    /// When both cycle controls are the mouse wheel with the same modifiers: the modifiers' words and " + " ("Shift + "),
+    /// for the short hint (see [`hint_runs`]). None otherwise.
+    pub wheel: Option<String>,
 }
 
 impl CycleKeys {
     /// The two cycle controls' first bindings from `keybinds`, in the game's words.
     pub fn of(keybinds: &Keybinds, words: &Words) -> Self {
-        let name = |control: Control| {
-            keybinds
-                .bindings(control)
-                .first()
-                .map_or_else(String::new, |b| binding_text(b, |key| words.ui("control-keys", key).to_string()))
+        let word = |key: &str| words.ui("control-keys", key).to_string();
+        let name =
+            |control: Control| keybinds.bindings(control).first().map_or_else(String::new, |b| binding_text(b, word));
+        let first = |control: Control| keybinds.bindings(control).first().copied();
+        let wheel = match (first(Control::CycleBlueprintForwards), first(Control::CycleBlueprintBackwards)) {
+            (Some(f), Some(b)) if is_wheel(f.input) && is_wheel(b.input) && f.mods == b.mods => {
+                Some(modifier_prefix(f.mods, word))
+            }
+            _ => None,
         };
-        Self { forwards: name(Control::CycleBlueprintForwards), backwards: name(Control::CycleBlueprintBackwards) }
+        Self {
+            forwards: name(Control::CycleBlueprintForwards),
+            backwards: name(Control::CycleBlueprintBackwards),
+            wheel,
+        }
     }
+}
+
+/// Whether an input is a turn of the mouse wheel.
+fn is_wheel(input: Input) -> bool {
+    matches!(input, Input::WheelUp | Input::WheelDown)
+}
+
+/// The words of the modifiers held, each followed by " + " ("Shift + "), or nothing when none is held.
+pub fn modifier_prefix(mods: Mods, word: impl Fn(&str) -> String) -> String {
+    let mut text = String::new();
+    for (on, key) in [(mods.shift, "shift"), (mods.control, "control"), (mods.alt, "alt")] {
+        if on {
+            text.push_str(&word(key));
+            text.push_str(" + ");
+        }
+    }
+    text
 }
 
 /// A binding in the game's words, as the hint shows a control's keys: the modifiers, then the input, joined by `+`. The
@@ -312,6 +349,48 @@ pub fn hand_item(library: bool, planner_slot: Option<i32>, hand_holds: bool) -> 
     }
 }
 
+/// Whether the answer for `asked` is for another book than the open window's (its slot or its path differs), so that the
+/// window is built anew from it rather than answered.
+pub fn replaces_window(open_slot: i32, open_path: &[u32], asked: &BookRef) -> bool {
+    open_slot != asked.slot || open_path != asked.path.as_slice()
+}
+
+/// Whether main slot `n` is the open book's own slot.
+pub fn is_own_slot(n: u32, open_slot: i32) -> bool {
+    i32::try_from(n).is_ok_and(|n| n == open_slot)
+}
+
+/// Whether the book must be asked for again after a click on its own slot: the click's `slots` count `touch` (taken at the
+/// click) is not the count `seen` now, so a later `slots` has come and shows what the click did.
+pub fn slots_changed(touch: Option<u64>, seen: u64) -> bool {
+    touch.is_some_and(|t| t != seen)
+}
+
+/// What Q does in the book window: a page of the library stack goes back into its book (`Library`), a new tool from
+/// the area hand is put away (`Tool`), and anything else in the hand is cleared as Q clears it elsewhere (`Hand`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QAction {
+    Library,
+    Tool,
+    Hand,
+}
+
+/// The action of Q in the book window, for whether the area hand holds something (`held`) and in which slot `area_slot`
+/// (-1 for the library stack, 0 for a new tool, above 0 for a tool from a main slot).
+pub fn q_action(held: bool, area_slot: i32) -> QAction {
+    match (held, area_slot) {
+        (true, -1) => QAction::Library,
+        (true, 0) => QAction::Tool,
+        _ => QAction::Hand,
+    }
+}
+
+/// The main slot a page went out of into a book, for a `BookPut` from that slot: None for the library stack (-1) and for
+/// nothing.
+pub fn from_slot(from: i32) -> Option<u32> {
+    u32::try_from(from).ok().filter(|slot| *slot > 0)
+}
+
 /// The bridge command a window's outcome sends, for the request `q` of the book at `slot` and `path` (see [`Outcome`]).
 /// None for the outcomes that send none, and for those the caller sends itself (the page's window, the picker, the
 /// notice, the cycle of the hand, the copy's hand). A page's path is its book's path and its place.
@@ -364,6 +443,7 @@ impl Open {
             asking: false,
             hand_from: None,
             name_w: 0.0,
+            question_w: CONFIRM_WIDTH,
         }
     }
 
@@ -416,10 +496,21 @@ impl Open {
         names
     }
 
-    /// Measures the last line's name into `name_w` (interface pixels). The window calls this before each drawing.
+    /// Measures the last line's name (in the bold font) into `name_w`, and the delete question's width into `question_w`
+    /// (interface pixels). The window calls this before each drawing.
     pub fn measure(&mut self, ui: &mut Ui, gui: &GuiDb, words: &Words) {
         let name = self.last_name(words);
-        self.name_w = name_font(gui).map_or(0.0, |(font, size)| f64::from(ui.text_width(font, size, &name)));
+        self.name_w =
+            gui.fonts.get("default-bold").map_or(0.0, |font| f64::from(ui.text_width(font, font.size, &name)));
+        let question = words.ui("gui-blueprint-book", "confirm-blueprint-book-deletion");
+        self.question_w = gui.fonts.get("default").map_or(CONFIRM_WIDTH, |font| {
+            (f64::from(ui.text_width(font, font.size, question)) + QUESTION_MARGIN).max(CONFIRM_WIDTH)
+        });
+    }
+
+    /// The delete question's place on the screen, for the window's place and scale (see [`Open::question_w`]).
+    pub fn question_place(&self, screen: (u32, u32), ui_scale: f64) -> Place {
+        confirm_place_width(self.question_w, screen, ui_scale)
     }
 
     /// The frame for a screen and an interface scale: its place, its height, and its rows and scroll.
@@ -476,7 +567,7 @@ impl Open {
             return edit_hit(to_window(edit_place(screen, ui_scale), point));
         }
         if self.asking {
-            return question_hit(to_window(confirm_place(screen, ui_scale), point));
+            return question_hit(to_window(self.question_place(screen, ui_scale), point), self.question_w);
         }
         let frame = self.frame(screen, ui_scale);
         self.window_hit(&frame, to_window(frame.place, point))
@@ -604,8 +695,8 @@ impl Open {
             Hit::EditText => (EDIT_TEXT, Plane::Edit),
             Hit::EditIcon(n) => (edit_icon(n), Plane::Edit),
             Hit::Confirm => (EDIT_CONFIRM, Plane::Edit),
-            Hit::Back => (CONFIRM_BACK, Plane::Question),
-            Hit::DeleteBook => (CONFIRM_DISCARD, Plane::Question),
+            Hit::Back => (confirm_rects(self.question_w).1, Plane::Question),
+            Hit::DeleteBook => (confirm_rects(self.question_w).2, Plane::Question),
             Hit::Close => (close_box(width), Plane::Window),
             Hit::Pencil => (self.pencil_rect(), Plane::Window),
             Hit::Name => (self.name_rect(), Plane::Window),
@@ -908,9 +999,10 @@ fn close_box(width: f64) -> [f64; 4] {
     [width - 36.0, 8.0, 24.0, 24.0]
 }
 
-/// A header or view button's rectangle: 28 square, its middle `from_right` from the window's right edge and `middle` down.
+/// A header or view button's rectangle: 28 square, its middle `from_right` from the right panel's right edge (12 in from
+/// the window's) and `middle` down.
 fn button_rect(width: f64, from_right: f64, middle: f64) -> [f64; 4] {
-    [width - from_right - BUTTON / 2.0, middle - BUTTON / 2.0, BUTTON, BUTTON]
+    [width - RIGHT_MARGIN - from_right - BUTTON / 2.0, middle - BUTTON / 2.0, BUTTON, BUTTON]
 }
 
 /// A header button's rectangle, by its hit.
@@ -918,10 +1010,16 @@ fn header_rect(width: f64, hit: Hit) -> Option<[f64; 4]> {
     HEADER_BUTTONS.iter().find(|(h, _)| *h == hit).map(|(_, from_right)| button_rect(width, *from_right, HEADER_MIDDLE))
 }
 
-/// The right panel's rectangle, below its header band.
+/// The right panel's upper rectangle, below its header band and ending at y 160 (the hint's band is below it).
 fn right_panel(frame: &Frame) -> [f64; 4] {
     let width = width_of(frame.view);
-    [RIGHT_X, PANEL_TOP, width - RIGHT_X - RIGHT_MARGIN, frame.height - PANEL_TOP - PANEL_BOTTOM]
+    [RIGHT_X, PANEL_TOP, width - RIGHT_X - RIGHT_MARGIN, PANEL_END - PANEL_TOP]
+}
+
+/// The hint's band, the header band's look, over the right panel's width.
+fn hint_band(frame: &Frame) -> [f64; 4] {
+    let width = width_of(frame.view);
+    [RIGHT_X, BAND_TOP, width - RIGHT_X - RIGHT_MARGIN, BAND_HEIGHT]
 }
 
 /// The left panel's rectangle, the character's, below its header band.
@@ -950,21 +1048,95 @@ fn edit_hit(p: (f64, f64)) -> Option<Hit> {
     inside([0.0, 0.0, EDIT_WIDTH, EDIT_HEIGHT], p).then_some(Hit::EditPanel)
 }
 
-/// The hit in the delete question (its pixels): "Back", "Delete book", or the question elsewhere; None outside it.
-fn question_hit(p: (f64, f64)) -> Option<Hit> {
-    if inside(CONFIRM_BACK, p) {
+/// The hit in the delete question (its pixels, the question being `width` wide): "Back", "Delete book", or the question
+/// elsewhere; None outside it.
+fn question_hit(p: (f64, f64), width: f64) -> Option<Hit> {
+    let (_, back, discard) = confirm_rects(width);
+    if inside(back, p) {
         Some(Hit::Back)
-    } else if inside(CONFIRM_DISCARD, p) {
+    } else if inside(discard, p) {
         Some(Hit::DeleteBook)
     } else {
-        inside([0.0, 0.0, CONFIRM_WIDTH, CONFIRM_HEIGHT], p).then_some(Hit::Question)
+        inside([0.0, 0.0, width, CONFIRM_HEIGHT], p).then_some(Hit::Question)
     }
 }
 
-/// The hint's text: the game's "Use __CONTROL__...__ and __CONTROL__...__ to change active blueprint.", with the two cycle
-/// keys' words in their places (see [`CycleKeys`]).
-pub fn hint_from(raw: &str, keys: &CycleKeys) -> String {
-    raw.replace(FORWARDS_PLACEHOLDER, &keys.forwards).replace(BACKWARDS_PLACEHOLDER, &keys.backwards)
+/// The hint's runs (see [`Run`]). With both cycle controls the mouse wheel with the same modifiers, the short line
+/// `specific` ("Use __1__Mouse wheel to change active blueprint.", with the modifiers' words in `__1__`); else the long
+/// `long` line, with the two cycle keys' words in their places (see [`CycleKeys`]). The control names are control runs.
+pub fn hint_runs(keys: &CycleKeys, long: &str, specific: &str) -> Vec<Run> {
+    match &keys.wheel {
+        Some(modifiers) => style_runs(&specific.replace("__1__", modifiers)),
+        None => placeholder_runs(
+            long,
+            &[(FORWARDS_PLACEHOLDER, keys.forwards.as_str()), (BACKWARDS_PLACEHOLDER, keys.backwards.as_str())],
+        ),
+    }
+}
+
+/// Adds a run to `runs`, unless the text is empty.
+fn push_run(runs: &mut Vec<Run>, text: &str, control: bool) {
+    if !text.is_empty() {
+        runs.push(Run { text: text.to_string(), control });
+    }
+}
+
+/// The runs of a text where each placeholder in `subs` is a control run with its value, the rest plain.
+fn placeholder_runs(text: &str, subs: &[(&str, &str)]) -> Vec<Run> {
+    let mut runs = Vec::new();
+    let mut rest = text;
+    while let Some((at, len, value)) = subs
+        .iter()
+        .filter_map(|(key, value)| rest.find(key).map(|at| (at, key.len(), *value)))
+        .min_by_key(|(at, _, _)| *at)
+    {
+        push_run(&mut runs, &rest[..at], false);
+        push_run(&mut runs, value, true);
+        rest = &rest[at + len..];
+    }
+    push_run(&mut runs, rest, false);
+    runs
+}
+
+/// The runs of a text where the part between `__CONTROL_STYLE_BEGIN__` and `__CONTROL_STYLE_END__` is a control run.
+fn style_runs(text: &str) -> Vec<Run> {
+    const BEGIN: &str = "__CONTROL_STYLE_BEGIN__";
+    const END: &str = "__CONTROL_STYLE_END__";
+    let mut runs = Vec::new();
+    let mut rest = text;
+    while let Some(begin) = rest.find(BEGIN) {
+        push_run(&mut runs, &rest[..begin], false);
+        let after = &rest[begin + BEGIN.len()..];
+        let end = after.find(END).unwrap_or(after.len());
+        push_run(&mut runs, &after[..end], true);
+        rest = after.get(end + END.len()..).unwrap_or("");
+    }
+    push_run(&mut runs, rest, false);
+    runs
+}
+
+/// The runs cut to fit `width`, with `…` at their end when they are cut (as [`cut_with_dots`] cuts a text). `measure`
+/// gives a text's width.
+pub fn cut_runs(runs: &[Run], width: f64, mut measure: impl FnMut(&str) -> f64) -> Vec<Run> {
+    let whole: String = runs.iter().map(|r| r.text.as_str()).collect();
+    if measure(&whole) <= width {
+        return runs.to_vec();
+    }
+    let mut bounds: Vec<usize> = whole.char_indices().map(|(i, _)| i).collect();
+    bounds.push(whole.len());
+    let end = bounds.iter().rev().copied().find(|&i| measure(&format!("{}…", &whole[..i])) <= width).unwrap_or(0);
+    let mut out = Vec::new();
+    let mut from = 0;
+    for run in runs {
+        if from >= end {
+            break;
+        }
+        let keep = (end - from).min(run.text.len());
+        push_run(&mut out, &run.text[..keep], run.control);
+        from += run.text.len();
+    }
+    push_run(&mut out, "…", false);
+    out
 }
 
 /// The part of a text that fits in `width`, with `…` at its end when it is cut. `measure` gives a text's width.
@@ -994,16 +1166,12 @@ fn big_icons_in(rect: [f64; 4], icons: &[BlueprintIcon]) -> Vec<([f64; 4], &Blue
         .collect()
 }
 
-/// The picture of the book and its icons: the book's own icons over the book's picture, else the active page's picture
-/// and its icons, else the book's picture alone.
-fn picture_of<'a>(gui: &'a GuiDb, book: &'a [Layer], info: &'a BookPart) -> (Option<&'a Layer>, &'a [BlueprintIcon]) {
+/// The icons drawn on the book's picture: its own, else the active page's (the picture is always the book item's own).
+fn picture_icons(info: &BookPart) -> &[BlueprintIcon] {
     if !info.icons.is_empty() {
-        return (book.first(), &info.icons);
+        return &info.icons;
     }
-    match info.pages.iter().find(|p| p.place == info.active) {
-        Some(page) => (gui.icons.get(&page.item).and_then(|l| l.first()), &page.icons),
-        None => (book.first(), &[]),
-    }
+    info.pages.iter().find(|p| p.place == info.active).map_or(&[], |page| page.icons.as_slice())
 }
 
 /// The header button's style, its picture and whether it is idle (drawn disabled).
@@ -1107,6 +1275,9 @@ impl<'a> Paint<'a, '_> {
         self.main_slots(open, main, stack);
         self.header(width, &title);
         self.picture(open, book);
+        if let Some(frame_style) = gui.frames.get("subheader_frame") {
+            self.plain(&frame_style.look, hint_band(frame));
+        }
         self.hint(open, width, keys);
         self.places(open, frame);
     }
@@ -1163,12 +1334,12 @@ impl<'a> Paint<'a, '_> {
     fn picture(&mut self, open: &Open, book: &'a [Layer]) {
         let gui = self.gui;
         let s = self.place.1;
-        let (base, icons) = picture_of(gui, book, &open.info);
-        if let Some(layer) = base {
+        // The book item's own picture, whichever page is active; its icons are its own, else the active page's.
+        if let Some(layer) = book.first() {
             let at = self.screen(PICTURE_BOX);
             inventory::centred(self.ui, self.out, &inventory::fit(layer, PICTURE_BOX[2]), at, s, 1.0);
         }
-        for (rect, icon) in big_icons_in(PICTURE_BOX, icons) {
+        for (rect, icon) in big_icons_in(PICTURE_BOX, picture_icons(&open.info)) {
             if let Some(layers) = gui.signal_icons.get(&signal_key(&icon.kind, &icon.name)) {
                 let at = self.screen(rect);
                 self.ui.icon(self.out, layers, [at[0], at[1]], s * rect[2] / ICON_UNITS, 1.0);
@@ -1182,12 +1353,13 @@ impl<'a> Paint<'a, '_> {
             (if name.is_empty() { unnamed.clone() } else { name.to_string() }, false)
         }));
         lines.push((open.last_name(self.words), true));
-        if let Some(font) = gui.fonts.get("default") {
-            for (depth, (text, is_last)) in lines.iter().enumerate() {
-                let at = [LINE_X + LINE_INDENT * depth as f64, LINE_MIDDLE + LINE_STEP * depth as f64];
-                let colour = if *is_last { TITLE_COLOUR } else { WHITE };
-                self.text(font, at, Align::Left, colour, text);
-            }
+        // The last line, this book's, is in the bold font; the others in the plain one.
+        for (depth, (text, is_last)) in lines.iter().enumerate() {
+            let font = if *is_last { gui.fonts.get("default-bold") } else { gui.fonts.get("default") };
+            let Some(font) = font else { continue };
+            let at = [LINE_X + LINE_INDENT * depth as f64, LINE_MIDDLE + LINE_STEP * depth as f64];
+            let colour = if *is_last { TITLE_COLOUR } else { WHITE };
+            self.text(font, at, Align::Left, colour, text);
         }
         if let Some(style) = mini_button(gui) {
             self.plain(&style.normal, open.pencil_rect());
@@ -1202,9 +1374,19 @@ impl<'a> Paint<'a, '_> {
     fn hint(&mut self, open: &Open, width: f64, keys: &CycleKeys) {
         let gui = self.gui;
         if let Some(font) = gui.fonts.get("default") {
-            let raw = self.words.ui("gui-blueprint-book", "scroll-to-change-active");
-            let text = hint_from(raw, keys);
-            self.text(font, [CONTENT_X, VIEW_MIDDLE], Align::Left, WHITE, &text);
+            let long = self.words.ui("gui-blueprint-book", "scroll-to-change-active");
+            let specific = self.words.ui("gui-blueprint-book", "scroll-to-change-active-specific");
+            // The line ends before the view buttons, with 8 to spare.
+            let room = button_rect(width, VIEWS[0].1, VIEW_MIDDLE)[0] - CONTENT_X - 8.0;
+            let runs = hint_runs(keys, long, specific);
+            let ui = &mut *self.ui;
+            let runs = cut_runs(&runs, room, |t| f64::from(ui.text_width(font, font.size, t)));
+            let mut x = CONTENT_X;
+            for run in &runs {
+                let colour = if run.control { CONTROL_COLOUR } else { WHITE };
+                self.text(font, [x, VIEW_MIDDLE], Align::Left, colour, &run.text);
+                x += f64::from(self.ui.text_width(font, font.size, &run.text));
+            }
         }
         for (view, from_right) in VIEWS {
             let rect = button_rect(width, from_right, VIEW_MIDDLE);
@@ -1483,7 +1665,7 @@ pub fn draw<'a>(
         }
     }
     if open.asking {
-        let place = confirm_place(screen, ui_scale);
+        let place = open.question_place(screen, ui_scale);
         let question = words.ui("gui-blueprint-book", "confirm-blueprint-book-deletion");
         let discard = words.ui("gui-blueprint-book", "delete-blueprint-book");
         draw_question(
@@ -1492,6 +1674,7 @@ pub fn draw<'a>(
             gui,
             words,
             place,
+            open.question_w,
             question,
             discard,
             hit == Some(Hit::Back),
@@ -1565,7 +1748,7 @@ mod tests {
 
     /// The hit at a point of the question (its pixels) at scale 1.
     fn question_at(open: &Open, p: [f64; 2]) -> Option<Hit> {
-        let q = to_screen(confirm_place(SCREEN, 1.0), [p[0], p[1], 0.0, 0.0]);
+        let q = to_screen(open.question_place(SCREEN, 1.0), [p[0], p[1], 0.0, 0.0]);
         open.hit((q[0], q[1]), SCREEN, 1.0)
     }
 
@@ -1645,12 +1828,12 @@ mod tests {
         assert_eq!(hit_at(&grid, [461.0 + 10.0, 240.0 + 106.0 * 4.0]), Some(Hit::Place(25)), "the fifth row");
         assert_eq!(hit_at(&grid, [461.0 + 84.0 * 5.0 + 10.0, 240.0 + 106.0 * 4.0]), Some(Hit::Place(30)));
         // Four places: one grid row, and the fifth row is not there.
-        assert_eq!(hit_at(&open(View::Grid), [461.0 + 10.0, 240.0 + 106.0]), Some(Hit::Panel), "no second row");
+        assert_eq!(hit_at(&open(View::Grid), [461.0 + 10.0, 240.0 + 106.0]), None, "no second row, below the panel");
         let slots = open(View::Slots);
         assert_eq!(hit_at(&slots, [460.0 + 5.0, 220.0 + 5.0]), Some(Hit::Place(1)));
         assert_eq!(hit_at(&slots, [460.0 + 40.0 * 2.0 + 5.0, 220.0 + 5.0]), Some(Hit::Place(3)));
         assert_eq!(hit_at(&slots, [460.0 + 40.0 * 3.0 + 5.0, 220.0 + 5.0]), Some(Hit::Place(4)), "the empty place");
-        assert_eq!(hit_at(&slots, [460.0 + 40.0 * 4.0 + 5.0, 220.0 + 5.0]), Some(Hit::Panel), "no fifth place");
+        assert_eq!(hit_at(&slots, [460.0 + 40.0 * 4.0 + 5.0, 220.0 + 5.0]), None, "no fifth place, beside the panel");
     }
 
     #[test]
@@ -1673,13 +1856,13 @@ mod tests {
     fn the_last_line_and_its_pencil_are_hit() {
         let mut open = open(View::List);
         open.name_w = 100.0;
-        // Two lines: the book's name is the second, at x 526 on middle y 120.
-        assert_eq!(hit_at(&open, [540.0, 120.0]), Some(Hit::Name));
-        assert_eq!(hit_at(&open, [526.0 + 100.0 + 4.0 + 8.0, 120.0]), Some(Hit::Pencil));
+        // Two lines: the book's name is the second, at x 568 on middle y 120.
+        assert_eq!(hit_at(&open, [580.0, 120.0]), Some(Hit::Name));
+        assert_eq!(hit_at(&open, [568.0 + 100.0 + 4.0 + 8.0, 120.0]), Some(Hit::Pencil));
         // A path of one: the last line is one further in and one line lower.
         open.path = vec![4];
         open.info.size = 0;
-        assert_eq!(hit_at(&open, [542.0, 146.0]), Some(Hit::Name));
+        assert_eq!(hit_at(&open, [598.0, 146.0]), Some(Hit::Name));
     }
 
     #[test]
@@ -1915,19 +2098,192 @@ mod tests {
         assert_eq!(cut_with_dots("abcdefgh", 10.0, measure), "…");
     }
 
+    /// The text of some runs, joined.
+    fn text_of(runs: &[Run]) -> String {
+        runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    /// A run of the given kind.
+    fn run(text: &str, control: bool) -> Run {
+        Run { text: text.into(), control }
+    }
+
+    const LONG_HINT: &str = "Use __CONTROL__cycle-blueprint-forwards__ and __CONTROL__cycle-blueprint-backwards__ to change active blueprint.";
+    const SPECIFIC_HINT: &str =
+        "Use __CONTROL_STYLE_BEGIN____1__Mouse wheel__CONTROL_STYLE_END__ to change active blueprint.";
+
     #[test]
     fn the_hint_names_the_two_cycle_keys_as_their_bindings_say() {
-        let raw = "Use __CONTROL__cycle-blueprint-forwards__ and __CONTROL__cycle-blueprint-backwards__ to change active blueprint.";
-        let keys =
-            CycleKeys { forwards: "Shift + Mouse wheel down".into(), backwards: "Shift + Mouse wheel up".into() };
+        let keys = CycleKeys {
+            forwards: "Shift + Mouse wheel down".into(),
+            backwards: "Shift + Mouse wheel up".into(),
+            wheel: None,
+        };
+        let runs = hint_runs(&keys, LONG_HINT, SPECIFIC_HINT);
         assert_eq!(
-            hint_from(raw, &keys),
+            text_of(&runs),
             "Use Shift + Mouse wheel down and Shift + Mouse wheel up to change active blueprint."
         );
+        // The two names are control runs, the rest is not.
+        assert_eq!(
+            runs,
+            vec![
+                run("Use ", false),
+                run("Shift + Mouse wheel down", true),
+                run(" and ", false),
+                run("Shift + Mouse wheel up", true),
+                run(" to change active blueprint.", false),
+            ]
+        );
         // A rebound key shows its own words.
-        let ctrl =
-            CycleKeys { forwards: "Control + Mouse wheel down".into(), backwards: "Alt + Mouse wheel up".into() };
-        assert!(hint_from(raw, &ctrl).starts_with("Use Control + Mouse wheel down and Alt + Mouse wheel up"));
+        let ctrl = CycleKeys {
+            forwards: "Control + Mouse wheel down".into(),
+            backwards: "Alt + Mouse wheel up".into(),
+            wheel: None,
+        };
+        assert!(
+            text_of(&hint_runs(&ctrl, LONG_HINT, SPECIFIC_HINT))
+                .starts_with("Use Control + Mouse wheel down and Alt + Mouse wheel up")
+        );
+    }
+
+    #[test]
+    fn both_wheel_keys_with_the_same_modifiers_give_the_short_hint() {
+        let keys = CycleKeys {
+            forwards: "Shift + Mouse wheel down".into(),
+            backwards: "Shift + Mouse wheel up".into(),
+            wheel: Some("Shift + ".into()),
+        };
+        assert_eq!(
+            hint_runs(&keys, LONG_HINT, SPECIFIC_HINT),
+            vec![run("Use ", false), run("Shift + Mouse wheel", true), run(" to change active blueprint.", false)]
+        );
+        // With no modifiers the control is the wheel alone.
+        let plain = CycleKeys { wheel: Some(String::new()), ..keys };
+        assert_eq!(
+            text_of(&hint_runs(&plain, LONG_HINT, SPECIFIC_HINT)),
+            "Use Mouse wheel to change active blueprint."
+        );
+    }
+
+    #[test]
+    fn the_modifiers_of_a_key_are_named_in_the_game_s_order() {
+        let word = |key: &str| match key {
+            "shift" => "Shift".to_string(),
+            "control" => "Control".to_string(),
+            _ => "Alt".to_string(),
+        };
+        let all = Mods { shift: true, control: true, alt: true };
+        assert_eq!(modifier_prefix(all, word), "Shift + Control + Alt + ");
+        assert_eq!(modifier_prefix(Mods { control: true, ..Mods::default() }, word), "Control + ");
+        assert_eq!(modifier_prefix(Mods::default(), word), "");
+    }
+
+    #[test]
+    fn a_hint_cut_before_the_view_buttons_ends_in_dots_and_keeps_its_controls() {
+        let measure = |t: &str| t.chars().count() as f64 * 10.0;
+        let runs = vec![run("Use ", false), run("Shift + Mouse wheel", true), run(" to change.", false)];
+        assert_eq!(cut_runs(&runs, 1000.0, measure), runs, "a line that fits is whole");
+        assert_eq!(
+            cut_runs(&runs, 200.0, measure),
+            vec![run("Use ", false), run("Shift + Mouse w", true), run("…", false)],
+            "19 characters and the dots make 200: the control's run is cut where the line is"
+        );
+        assert_eq!(cut_runs(&runs, 5.0, measure), vec![run("…", false)]);
+    }
+
+    #[test]
+    fn the_book_picture_has_the_book_s_own_icons_else_the_active_page_s() {
+        let mut info = book(vec![page(1, "iron-plate", "")], 1, 1);
+        assert!(picture_icons(&info).is_empty(), "no icons of the book or its page");
+        info.pages[0].icons = vec![icon(1, "iron-gear-wheel")];
+        assert_eq!(picture_icons(&info), &[icon(1, "iron-gear-wheel")], "the active page's");
+        info.icons = vec![icon(2, "copper-cable")];
+        assert_eq!(picture_icons(&info), &[icon(2, "copper-cable")], "the book's own come first");
+        info.active = 9;
+        info.icons.clear();
+        assert!(picture_icons(&info).is_empty(), "no active page with that place");
+    }
+
+    #[test]
+    fn the_header_and_view_buttons_are_12_in_from_the_right_panel_s_edge() {
+        // The delete button's middle is at 954 in the 984 wide window, as measured.
+        let delete = button_rect(WIDTH, 18.0, HEADER_MIDDLE);
+        assert_eq!(delete[0] + delete[2] / 2.0, 954.0);
+        assert_eq!(delete[1] + delete[3] / 2.0, 57.0);
+        let list = button_rect(WIDTH, 83.0, VIEW_MIDDLE);
+        assert_eq!(list[0] + list[2] / 2.0, 889.0, "the list button's middle is 95 from the window's right edge");
+        assert_eq!(list[1] + list[3] / 2.0, 189.0);
+    }
+
+    #[test]
+    fn the_upper_panel_ends_at_160_and_the_hint_band_is_from_171_to_208() {
+        let open = open(View::List);
+        let frame = open.frame(SCREEN, 1.0);
+        let upper = right_panel(&frame);
+        assert_eq!((upper[1], upper[1] + upper[3]), (PANEL_TOP, 160.0));
+        let band = hint_band(&frame);
+        assert_eq!((band[0], band[1], band[1] + band[3]), (RIGHT_X, 171.0, 208.0));
+        assert_eq!(band[2], upper[2], "over the right panel's width");
+        assert!(band[1] < VIEW_MIDDLE && VIEW_MIDDLE < band[1] + band[3], "the view buttons are in the band");
+    }
+
+    #[test]
+    fn the_last_line_is_the_first_line_s_place_twenty_further_in() {
+        let open = open(View::List);
+        assert_eq!(open.last_line(), (568.0, 120.0), "two lines: the second at 548 + 20 and y 94 + 26");
+        let deeper = Open::new(book(Vec::new(), 0, 0), vec![3], vec![String::new()], 90, View::List);
+        assert_eq!(deeper.last_line(), (588.0, 146.0));
+    }
+
+    #[test]
+    fn the_delete_question_is_hit_by_its_buttons_at_its_width() {
+        let open = open(View::List);
+        // At 310 wide the back button is at the left edge and the red one at the right edge (140 to 298).
+        let middle = |r: [f64; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        assert_eq!(question_hit(middle(confirm_rects(310.0).1), 310.0), Some(Hit::Back));
+        assert_eq!(question_hit(middle(confirm_rects(310.0).2), 310.0), Some(Hit::DeleteBook));
+        // A wider question (its text wider than 310) has its red button at its right edge.
+        let wide = 420.0;
+        let red = confirm_rects(wide).2;
+        assert_eq!(red[0] + red[2], wide - 12.0, "the red button ends 12 from the box's right edge");
+        assert_eq!(question_hit(middle(red), wide), Some(Hit::DeleteBook));
+        assert_eq!(question_hit((390.0, 100.0), 310.0), None, "past the 310 box is no question");
+        assert_eq!(question_hit((390.0, 100.0), wide), Some(Hit::DeleteBook), "in the wide box's red button");
+        assert_eq!(question_hit((200.0, 60.0), wide), Some(Hit::Question), "the question's own panel");
+        assert_eq!(open.question_w, CONFIRM_WIDTH);
+    }
+
+    #[test]
+    fn a_click_on_the_open_book_s_own_slot_and_the_requests_after_it_and_a_put() {
+        assert!(is_own_slot(2, 2));
+        assert!(!is_own_slot(3, 2));
+        assert!(!is_own_slot(0, -1), "no slot is -1");
+        // A click on the own slot is followed by a request after the next `slots`, not at once.
+        assert!(!slots_changed(None, 5), "no click");
+        assert!(!slots_changed(Some(5), 5), "the slots have not come yet");
+        assert!(slots_changed(Some(5), 6), "a later slots came");
+        assert_eq!(from_slot(-1), None, "the library stack");
+        assert_eq!(from_slot(0), None);
+        assert_eq!(from_slot(4), Some(4));
+    }
+
+    #[test]
+    fn an_answer_for_another_book_builds_the_window_anew_and_the_same_book_is_answered() {
+        let asked = |slot: i32, path: Vec<u32>| BookRef { slot, path, names: Vec::new() };
+        assert!(!replaces_window(2, &[], &asked(2, Vec::new())), "the same book is answered");
+        assert!(!replaces_window(2, &[3], &asked(2, vec![3])), "the same page's book");
+        assert!(replaces_window(2, &[], &asked(5, Vec::new())), "another slot");
+        assert!(replaces_window(2, &[3], &asked(2, Vec::new())), "the book of the window, not its page");
+        assert!(replaces_window(2, &[3], &asked(2, vec![4])), "another page's book");
+    }
+
+    #[test]
+    fn q_puts_the_library_stack_back_and_otherwise_clears_the_hand_or_the_tool() {
+        assert_eq!(q_action(true, -1), QAction::Library, "a page of the library stack");
+        assert_eq!(q_action(true, 0), QAction::Tool, "a new tool");
+        assert_eq!(q_action(true, 2), QAction::Hand, "a stack from a main slot is cleared as Q does elsewhere");
+        assert_eq!(q_action(false, -1), QAction::Hand, "nothing held");
     }
 
     #[test]
@@ -2076,7 +2432,7 @@ mod tests {
     fn the_parts_of_the_script_are_where_they_are_drawn() {
         let open = open(View::List);
         assert_eq!(open.part_rect(Hit::Close, SCREEN, 1.0), Some((close_box(WIDTH), Plane::Window)));
-        assert_eq!(open.part_rect(Hit::Back, SCREEN, 1.0), Some((CONFIRM_BACK, Plane::Question)));
+        assert_eq!(open.part_rect(Hit::Back, SCREEN, 1.0), Some((confirm_rects(CONFIRM_WIDTH).1, Plane::Question)));
         assert_eq!(open.part_rect(Hit::EditName, SCREEN, 1.0), Some((EDIT_NAME, Plane::Edit)));
         let (rect, plane) = open.part_rect(Hit::Place(1), SCREEN, 1.0).expect("the page is in view");
         assert_eq!((rect, plane), (open.cell_rect(&open.frame(SCREEN, 1.0), 1).unwrap(), Plane::Window));

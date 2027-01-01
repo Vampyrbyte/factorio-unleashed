@@ -128,8 +128,23 @@ pub fn place(screen: (u32, u32), ui_scale: f64, rows: usize, kinds: usize) -> ([
 
 /// The confirmation's place on the screen: its rectangle and its scale.
 pub fn confirm_place(screen: (u32, u32), ui_scale: f64) -> ([f64; 4], f64) {
-    let scale = ui_scale.min(f64::from(screen.0) / CONFIRM_WIDTH).min(f64::from(screen.1) / CONFIRM_HEIGHT);
-    centred(CONFIRM_WIDTH, CONFIRM_HEIGHT, screen, scale)
+    confirm_place_width(CONFIRM_WIDTH, screen, ui_scale)
+}
+
+/// The place of a confirmation `width` wide (the book's delete question is wider than the blueprint's) on the screen.
+pub(crate) fn confirm_place_width(width: f64, screen: (u32, u32), ui_scale: f64) -> ([f64; 4], f64) {
+    let scale = ui_scale.min(f64::from(screen.0) / width).min(f64::from(screen.1) / CONFIRM_HEIGHT);
+    centred(width, CONFIRM_HEIGHT, screen, scale)
+}
+
+/// The rectangles of a confirmation `width` wide: its panel (12 in from each side), its back button at the left edge and
+/// its red button at the right edge. At 310 wide these are the blueprint's own (see `CONFIRM_BACK` and `CONFIRM_DISCARD`).
+pub(crate) fn confirm_rects(width: f64) -> ([f64; 4], [f64; 4], [f64; 4]) {
+    let [px, py, _, ph] = CONFIRM_PANEL;
+    let [_, by, bw, bh] = CONFIRM_DISCARD;
+    let panel = [px, py, width - 2.0 * px, ph];
+    let discard = [width - px - bw, by, bw, bh];
+    (panel, CONFIRM_BACK, discard)
 }
 
 /// An interface rectangle as the screen shows it, for a window placed by `place` (its rectangle and scale).
@@ -1440,7 +1455,7 @@ fn components_of(pieces: &[Piece], items: &[Recipe], qualities: &[QualityInfo]) 
 pub(crate) type Place = ([f64; 4], f64);
 
 /// A control's name in a hint is drawn in light blue, as the game draws its keys.
-const CONTROL_COLOUR: [f32; 4] = [0.5, 0.81, 0.94, 1.0];
+pub(crate) const CONTROL_COLOUR: [f32; 4] = [0.5, 0.81, 0.94, 1.0];
 /// The words of a row that is off: white at half strength.
 const HALF_WHITE: [f32; 4] = [1.0, 1.0, 1.0, 0.5];
 /// The ground of the preview's panel: plain, until the preview is drawn in it.
@@ -2005,7 +2020,7 @@ pub fn draw(
         let question = words.ui("", "generic-unconfirmed-changes");
         let discard = words.ui("", "discard-changes");
         let (back, discard_hit) = (hit == Some(Hit::Back), hit == Some(Hit::Discard));
-        draw_question(ui, renderer, gui, words, confirm, question, discard, back, discard_hit, out);
+        draw_question(ui, renderer, gui, words, confirm, CONFIRM_WIDTH, question, discard, back, discard_hit, out);
     }
 }
 
@@ -2126,6 +2141,7 @@ pub(crate) fn draw_question(
     gui: &GuiDb,
     words: &Words,
     confirm: Place,
+    width: f64,
     question: &str,
     discard: &str,
     back_hovered: bool,
@@ -2133,20 +2149,21 @@ pub(crate) fn draw_question(
     out: &mut Vec<UiQuad>,
 ) {
     let s = confirm.1;
-    let window = to_screen(confirm, [0.0, 0.0, CONFIRM_WIDTH, CONFIRM_HEIGHT]);
-    inventory::frame(ui, out, gui, window, &[to_screen(confirm, CONFIRM_PANEL)], s);
+    let (panel, back, red) = confirm_rects(width);
+    let window = to_screen(confirm, [0.0, 0.0, width, CONFIRM_HEIGHT]);
+    inventory::frame(ui, out, gui, window, &[to_screen(confirm, panel)], s);
     let title = words.ui("gui", "confirmation").to_string();
     if let Some(font) = gui.fonts.get("heading-1") {
         let at = [window[0] + 12.0 * s, window[1] + inventory::TITLE_MIDDLE * s];
         inventory::label(ui, renderer, out, font, at, &title, TITLE_COLOUR, s);
     }
     if let Some(font) = gui.fonts.get("default") {
-        let at = [CONFIRM_PANEL[0] + 8.0, CONFIRM_PANEL[1] + CONFIRM_PANEL[3] / 2.0];
+        let at = [panel[0] + 8.0, panel[1] + panel[3] / 2.0];
         text_in(ui, renderer, out, font, font.size, confirm, at, Align::Left, WHITE, question);
     }
     let buttons = [
-        ("back_button", CONFIRM_BACK, back_hovered, words.ui("gui", "cancel")),
-        ("red_confirm_button", CONFIRM_DISCARD, discard_hovered, discard),
+        ("back_button", back, back_hovered, words.ui("gui", "cancel")),
+        ("red_confirm_button", red, discard_hovered, discard),
     ];
     for (style_name, rect, hovered, word) in buttons {
         let Some(style) = gui.buttons.get(style_name) else { continue };

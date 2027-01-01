@@ -661,6 +661,30 @@ pub fn fast_emptied(hand: &mut Hand, seen: &mut Option<(ItemId, u32)>, main: &[S
     });
 }
 
+/// The hand after a page went out of main slot `slot` into a book (`BookPut` from a slot): the hand holds what the slot
+/// holds then, as its stack of that slot, when it is a planner (`is_planner`); else it is empty. The stack names its
+/// slot, so that `settle` takes nothing from another slot that holds the same item.
+pub fn hold_slot(hand: &mut Hand, main: &[Slot], slot: u32, is_planner: impl Fn(&ItemId) -> bool) {
+    let held = slot
+        .checked_sub(1)
+        .and_then(|i| main.get(i as usize))
+        .and_then(Option::as_ref)
+        .filter(|(item, n)| *n > 0 && is_planner(item))
+        .cloned();
+    match held {
+        Some((item, n)) => {
+            let stack = HandStack {
+                held: count_at(main, slot, &item),
+                total: count(main, &item),
+                ..HandStack::new(Role::Main, slot, n)
+            };
+            hand.item = Some(item);
+            hand.stack = Some(stack);
+        }
+        None => hand.clear(),
+    }
+}
+
 /// Whether the hand's item has just run out, and the step that looks for it (see `Game::hand_ran_out`). A stack the
 /// window took is settled by its slots (`settle_slots`) instead. Else the hand's item and its count in `main` are
 /// compared with `seen`, which is then set to them; the hand empties when the count fell from some to none.
@@ -1924,5 +1948,35 @@ mod tests {
         let mut hand = Hand { item: Some(uncommon), ..Hand::default() };
         hand.fix_stack(&main);
         assert_eq!(hand.stack.map(|s| (s.slot, s.n)), Some((2, 30)));
+    }
+
+    #[test]
+    fn a_page_put_out_of_a_slot_leaves_the_hand_what_the_slot_holds_then() {
+        let book = ItemId::normal("blueprint-book");
+        let planner = |item: &ItemId| item.name() == "blueprint-book";
+        // Slot 2 now holds a book (its page came back), and slot 5 holds another book of the same item.
+        let main = vec![None, Some((book.clone(), 1)), None, None, Some((book.clone(), 1))];
+        let mut hand = Hand { item: Some(ItemId::normal("iron-plate")), ..Hand::default() };
+        hold_slot(&mut hand, &main, 2, planner);
+        assert_eq!(hand.item, Some(book.clone()));
+        let stack = hand.stack.expect("the slot's stack");
+        assert_eq!((stack.role, stack.slot, stack.n), (Role::Main, 2, 1), "the hand's own slot, not slot 5");
+        assert_eq!((stack.held, stack.total), (1, 2));
+    }
+
+    #[test]
+    fn a_page_put_out_of_a_slot_empties_the_hand_for_anything_else_or_an_empty_slot() {
+        let planner = |item: &ItemId| item.name() == "blueprint";
+        let main = vec![Some((ItemId::normal("iron-plate"), 50)), Some((ItemId::normal("blueprint"), 1)), None];
+        for slot in [0, 1, 2, 9] {
+            let mut hand = Hand { item: Some(ItemId::normal("blueprint")), ..Hand::default() };
+            hand.stack = Some(HandStack::new(Role::Main, 2, 1));
+            hold_slot(&mut hand, &main, slot, planner);
+            let expected = if slot == 2 { Some(ItemId::normal("blueprint")) } else { None };
+            assert_eq!(hand.item, expected, "slot {slot}");
+        }
+        let mut hand = Hand { item: Some(ItemId::normal("blueprint")), ..Hand::default() };
+        hold_slot(&mut hand, &main, 1, planner);
+        assert_eq!((hand.item.clone(), hand.stack), (None, None), "an iron plate empties the hand");
     }
 }

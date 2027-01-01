@@ -237,6 +237,14 @@ pub struct Game {
     pub blueprint_gone: bool,
     /// A click of the character window waiting for the bridge's `slots` (see `hand::Pending`).
     pub hand_pending: Option<crate::hand::Pending>,
+    /// The main slot a page went out of into a book (`BookPut` from a slot): the hand holds what it holds at the next
+    /// `slots` (see `hand::hold_slot`).
+    pub book_put_from: Option<u32>,
+    /// Set by `send` for a `BlueprintPut` that went out, and taken by the book window's frame, which asks for its book
+    /// again (see `App::book_frame`).
+    pub put_sent: std::cell::Cell<bool>,
+    /// The number of `slots` messages that came so far: a click's slot change is seen by the next one.
+    pub slots_seen: u64,
     /// The `gui` messages applied since the caller last took them, with when they came (see `take_screen_events`).
     screen_events: Vec<(std::time::Instant, unleashed_protocol::GuiState)>,
     /// The hand's item and its inventory count when `hand_ran_out` last looked.
@@ -379,6 +387,9 @@ impl Game {
             book_info: None,
             book_gather: BookGather::default(),
             blueprint_gone: false,
+            book_put_from: None,
+            put_sent: std::cell::Cell::new(false),
+            slots_seen: 0,
             hand_pending: None,
             screen_events: Vec::new(),
             hand_seen: None,
@@ -507,6 +518,7 @@ impl Game {
                     // A window click's hand waits for the slots; they then settle the window's stack.
                     if matches!(env.msg, ServerMsg::Slots { .. }) {
                         let had_item = self.hand.item.is_some();
+                        self.slots_seen += 1;
                         crate::hand::answered(
                             &mut self.hand,
                             &mut self.hand_pending,
@@ -514,6 +526,14 @@ impl Game {
                             crate::hand::Answer::Slots,
                             std::time::Instant::now(),
                         );
+                        // A page that went out of a main slot into a book: the hand holds what the slot holds now.
+                        if let Some(slot) = self.book_put_from.take() {
+                            let graphics = self.graphics.as_ref();
+                            let planner = |item: &ItemId| {
+                                building_of(graphics).is_some_and(|db| db.planners.contains_key(item.name()))
+                            };
+                            crate::hand::hold_slot(&mut self.hand, &self.world.main_slots, slot, planner);
+                        }
                         // The window stack's last item went: the hand is empty, and building stops (see
                         // `take_hand_given_away`).
                         if had_item && self.hand.item.is_none() {
@@ -954,6 +974,9 @@ impl Game {
 
     /// Sends a command to the bridge.
     pub fn send(&self, c: Command) {
+        if matches!(c, Command::BlueprintPut { .. }) {
+            self.put_sent.set(true);
+        }
         self.conn.send(c);
     }
 
