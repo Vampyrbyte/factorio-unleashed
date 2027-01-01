@@ -511,6 +511,13 @@ impl Game {
                     let gun_before =
                         matches!(env.msg, ServerMsg::Guns(_)).then(|| selected_gun_name(self.world.guns.as_ref()));
                     let was_dead = self.world.dead.is_some();
+                    // The held blueprint, planner or book has its number in the slots as they were.
+                    let held_at = match (&env.msg, self.hand.stack) {
+                        (ServerMsg::Slots { main: Some(_), numbers, .. }, Some(stack)) if stack.role == Role::Main => {
+                            crate::hand::sorted_slot(stack.slot, &self.world.main_numbers, numbers)
+                        }
+                        _ => None,
+                    };
                     self.world.apply(env.tick, &env.msg);
                     if let ServerMsg::Gui(gui) = &env.msg {
                         self.screen_events.push((std::time::Instant::now(), (**gui).clone()));
@@ -519,6 +526,16 @@ impl Game {
                     if matches!(env.msg, ServerMsg::Slots { .. }) {
                         let had_item = self.hand.item.is_some();
                         self.slots_seen += 1;
+                        // The inventory was sorted under the hand (no click of ours is on its way): it stays on its item.
+                        if let Some(slot) =
+                            held_at.filter(|_| self.hand_pending.is_none() && self.book_put_from.is_none())
+                            && let Some(stack) = self.hand.stack.as_mut()
+                        {
+                            if i32::try_from(stack.slot) == Ok(self.area.slot) {
+                                self.area.slot = slot as i32;
+                            }
+                            stack.slot = slot;
+                        }
                         crate::hand::answered(
                             &mut self.hand,
                             &mut self.hand_pending,

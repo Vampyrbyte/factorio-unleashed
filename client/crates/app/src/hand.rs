@@ -328,6 +328,13 @@ pub fn planner_main_slot(hand: &Hand, slots: &[Slot], item: &ItemId) -> Option<u
     }
 }
 
+/// The slot the blueprint, planner or book of main slot `slot` is in after the inventory was sorted: its number in
+/// `before` looked up in `after` (both (slot, number)). None when it has no number, is gone or stayed.
+pub fn sorted_slot(slot: u32, before: &[(u32, u64)], after: &[(u32, u64)]) -> Option<u32> {
+    let (_, number) = before.iter().find(|(s, _)| *s == slot)?;
+    after.iter().find(|(_, n)| n == number).map(|(s, _)| *s).filter(|now| *now != slot)
+}
+
 /// The slot a command names for `item` (see `slot_of`), or 0 for a normal item with none: the bridge then finds it by
 /// name. None for another quality with no slot, as the bridge can't find that one: the command is not sent.
 pub fn command_slot(hand: &Hand, slots: &[Slot], item: &ItemId) -> Option<u32> {
@@ -799,6 +806,15 @@ mod tests {
 
     fn slot(name: &str, n: u32) -> Slot {
         Some((ItemId::normal(name), n))
+    }
+
+    #[test]
+    fn a_held_planner_is_found_again_when_the_inventory_is_sorted() {
+        let before = [(1, 50), (3, 77)];
+        assert_eq!(sorted_slot(3, &before, &[(1, 50), (3, 60), (4, 77)]), Some(4));
+        assert_eq!(sorted_slot(3, &before, &[(1, 50), (3, 77)]), None, "it stayed");
+        assert_eq!(sorted_slot(3, &before, &[(1, 50)]), None, "it is gone");
+        assert_eq!(sorted_slot(2, &before, &[(2, 50)]), None, "an item without a number");
     }
 
     #[test]
