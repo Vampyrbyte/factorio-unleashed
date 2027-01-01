@@ -338,10 +338,11 @@ pub fn release_ends(drag: Option<DragKind>, right: bool, built: bool) -> bool {
     }
 }
 
-/// Whether a drag with `tool` draws boxes from main slot `slot`. A planner from a slot (slot above 0) may have its own
-/// filters or mappings, which the client doesn't know, so the deconstruction and upgrade tools draw none for it.
+/// Whether a drag with `tool` draws boxes from `slot` (see `AreaHand::slot`). A planner from a main slot or in the library
+/// stack (a copy, or a book's page) may have its own filters or mappings, which the client doesn't know, so the
+/// deconstruction and upgrade tools draw boxes only for a new one (slot 0).
 pub fn draws_boxes(tool: Tool, slot: i32) -> bool {
-    !(slot > 0 && matches!(tool, Tool::Deconstruct | Tool::Upgrade))
+    !(slot != 0 && matches!(tool, Tool::Deconstruct | Tool::Upgrade))
 }
 
 /// The tool a planner item from a slot is, by its kind.
@@ -2687,7 +2688,7 @@ mod tests {
         assert!(!draws_boxes(Tool::Upgrade, 3), "its own filters and mappings are unknown");
         assert!(!draws_boxes(Tool::Deconstruct, 1));
         assert!(draws_boxes(Tool::Upgrade, 0), "a new planner");
-        assert!(draws_boxes(Tool::Deconstruct, -1), "a planner in the library stack draws them");
+        assert!(!draws_boxes(Tool::Deconstruct, -1), "a copy or a book's page may have filters too");
         assert!(draws_boxes(Tool::Copy, 3), "the copy and blueprint tools are not planners");
         assert!(draws_boxes(Tool::Blueprint, 3));
     }

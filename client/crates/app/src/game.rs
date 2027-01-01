@@ -234,7 +234,7 @@ pub struct Game {
     pub book_info: Option<Box<unleashed_protocol::BookPart>>,
     /// The parts of a book window's answer still arriving (see `BookGather`).
     pub book_gather: BookGather,
-    /// Set when the blueprint window must go without a command: the character died or a new session began. must go without a command: the character died or a new session began.
+    /// Set when the blueprint window must go without a command: the character died or a new session began.
     pub blueprint_gone: bool,
     /// A click of the character window waiting for the bridge's `slots` (see `hand::Pending`).
     pub hand_pending: Option<crate::hand::Pending>,
