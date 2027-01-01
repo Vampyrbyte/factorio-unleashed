@@ -14,6 +14,7 @@ mod book_window;
 mod camera;
 mod chest;
 mod chooser;
+mod clipboard;
 mod control;
 mod craft_queue;
 mod crafting;
@@ -359,6 +360,8 @@ struct FlushPress {
 
 struct App {
     opts: Options,
+    /// The system's clipboard of the window's display. Declared before the window, so that it is dropped first.
+    clipboard: Option<clipboard::Clipboard>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     camera: Camera,
@@ -797,6 +800,7 @@ impl App {
             script_shot: Vec::new(),
             script_dir,
             script_writes: Vec::new(),
+            clipboard: None,
             window: None,
             renderer: None,
             camera,
@@ -849,6 +853,7 @@ impl App {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
         }
         let window = Arc::new(event_loop.create_window(attrs)?);
+        self.clipboard = clipboard::Clipboard::new(&window);
         let size = window.inner_size();
         let renderer =
             Renderer::new(window.clone(), (size.width, size.height), self.opts.present_mode, self.opts.frame_latency)?;

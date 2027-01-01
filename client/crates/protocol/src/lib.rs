@@ -594,6 +594,21 @@ pub enum Command {
         slot: i32,
         area: [f64; 4],
     },
+    /// Ask for the blueprint, book or planner in `slot` (main slot, or -1 the library stack), or the page at `path` in
+    /// that book, as its exchange string (`bp_get`). `q` is the request's number, echoed back. The answer comes in
+    /// `bp` parts (see [`BlueprintStringPart`]). `path` as for `BlueprintOpen`.
+    StringGet {
+        q: u32,
+        slot: i32,
+        path: Vec<u32>,
+    },
+    /// Import `text`, an exchange string, into the library stack and keep it (`bp_set` with `keep`): the hand lets go
+    /// of what it holds first. The text goes in parts of 8000 characters. Answered with `bp_ok` for `q`: `item` when
+    /// it imported, `no` when it didn't (`no` 2 for a bad string).
+    StringImport {
+        q: u32,
+        text: String,
+    },
 }
 
 /// Where a page taken out of a book goes (`bk_take`'s `k`).
@@ -1094,7 +1109,9 @@ impl Session {
             | Command::BookPage { .. }
             | Command::BookTake { .. }
             | Command::BookPut { .. }
-            | Command::BlueprintInto { .. }) => command_json(&c),
+            | Command::BlueprintInto { .. }
+            | Command::StringGet { .. }
+            | Command::StringImport { .. }) => command_json(&c),
         };
         if self.welcomed {
             for m in &msgs {
@@ -1360,6 +1377,33 @@ fn blueprint_save_json(q: u32, slot: i32, copy: bool, state: &BlueprintState) ->
 }
 
 /// Adds a page's path (`pt`) to a command, when it names one: an empty path is not sent.
+/// The most bytes of a string that go in one `bp_set` part (the bridge refuses longer parts).
+const STRING_PART: usize = 8000;
+
+/// A string import (`bp_set` with `keep`, into the library stack): one message for each part of at most
+/// [`STRING_PART`] bytes, numbered from 1 and all with the request's `id`. A part ends on a character boundary.
+fn string_import(q: u32, text: &str) -> Vec<Value> {
+    let mut parts = Vec::new();
+    let mut from = 0;
+    loop {
+        let mut to = (from + STRING_PART).min(text.len());
+        while !text.is_char_boundary(to) {
+            to -= 1;
+        }
+        parts.push(&text[from..to]);
+        from = to;
+        if from == text.len() {
+            break;
+        }
+    }
+    let n = parts.len();
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(k, d)| json!({"t": "bp_set", "q": q, "i": -1, "keep": 1, "id": q, "part": k + 1, "parts": n, "d": d}))
+        .collect()
+}
+
 fn with_path(mut m: Value, path: &[u32]) -> Value {
     if !path.is_empty() {
         m["pt"] = json!(path);
@@ -1596,6 +1640,8 @@ fn command_json(c: &Command) -> Vec<Value> {
             let [x1, y1, x2, y2] = fixed_area(*area);
             json!({"t": "copy", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "cut": 0, "bp": 1, "to": slot})
         }
+        Command::StringGet { q, slot, path } => with_path(json!({"t": "bp_get", "q": q, "i": slot}), path),
+        Command::StringImport { q, text } => return string_import(*q, text),
         Command::Shoot { mode, x, y } => {
             let m = match mode {
                 Some(ShootMode::Enemies) => 0,
@@ -2922,6 +2968,39 @@ mod tests {
         assert_eq!(take(BookTake::All)["k"], json!(2));
         let put = Command::BookPut { q: 3, slot: 4, path: Vec::new(), place: 5, from: -1 };
         assert_eq!(book(put), json!({"t": "bk_put", "q": 3, "i": 4, "n": 5, "s": -1}));
+    }
+
+    #[test]
+    fn string_get_says_its_slot_and_the_page_it_is_in_a_book_of() {
+        let get = |path: Vec<u32>| command_json(&Command::StringGet { q: 4, slot: -1, path });
+        assert_eq!(get(Vec::new()), [json!({"t": "bp_get", "q": 4, "i": -1})]);
+        assert_eq!(get(vec![2, 1]), [json!({"t": "bp_get", "q": 4, "i": -1, "pt": [2, 1]})]);
+    }
+
+    #[test]
+    fn string_import_goes_in_parts_of_8000_bytes_with_one_id() {
+        let text = "a".repeat(16_001);
+        let msgs = command_json(&Command::StringImport { q: 6, text });
+        let sizes: Vec<usize> = msgs.iter().map(|m| m["d"].as_str().unwrap().len()).collect();
+        assert_eq!(sizes, [8000, 8000, 1]);
+        for (k, m) in msgs.iter().enumerate() {
+            assert_eq!(m["t"], json!("bp_set"));
+            assert_eq!((m["id"].clone(), m["q"].clone()), (json!(6), json!(6)));
+            assert_eq!((m["part"].clone(), m["parts"].clone()), (json!(k + 1), json!(3)));
+            assert_eq!((m["i"].clone(), m["keep"].clone()), (json!(-1), json!(1)));
+        }
+    }
+
+    #[test]
+    fn string_import_parts_join_back_to_the_text_on_character_boundaries() {
+        // After the "a", each "é" (two bytes) starts at an odd byte, so the 8000th byte falls inside one.
+        let text = format!("a{}", "é".repeat(5_000));
+        let msgs = command_json(&Command::StringImport { q: 1, text: text.clone() });
+        assert_eq!(msgs.len(), 2);
+        let joined: String = msgs.iter().map(|m| m["d"].as_str().unwrap()).collect();
+        assert_eq!(joined, text);
+        let empty = command_json(&Command::StringImport { q: 1, text: String::new() });
+        assert_eq!((empty.len(), empty[0]["d"].clone()), (1, json!("")));
     }
 
     /// The JSON of a book command (see `command_json`).

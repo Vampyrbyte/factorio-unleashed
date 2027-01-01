@@ -813,6 +813,7 @@ impl World {
             | ServerMsg::Book(_)
             | ServerMsg::BlueprintInfo(_)
             | ServerMsg::BlueprintOk(_)
+            | ServerMsg::BlueprintString(_)
             | ServerMsg::PlannerInfo(_)
             | ServerMsg::Other(_) => {}
         }

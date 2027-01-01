@@ -2770,7 +2770,7 @@ mod tests {
     #[test]
     fn a_save_answer_ends_the_waiting_or_closes() {
         let mut open = open();
-        let answer = |q: u32, refused: bool| BlueprintOk { q, slot: 3, refused, new: false };
+        let answer = |q: u32, refused: bool| BlueprintOk { q, slot: 3, refused, ..Default::default() };
         assert_eq!(open.ok(&answer(7, false)), Outcome::Nothing, "not waiting yet");
         open.confirm(false);
         assert_eq!(open.ok(&answer(8, false)), Outcome::Nothing, "another window's answer");

@@ -12,8 +12,8 @@ use unleashed_assets::{
     BeltShape, CapsuleLook, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose,
 };
 use unleashed_protocol::{
-    BeltSimMsg, BookPart, Clip, ClipEntity, Command, Connection, EntityRecord, FIXED_ONE, FloorItem, Flying, GunSlot,
-    Guns, HeldStack, ItemId, NetEvent, Role, ServerMsg, Shot, Target,
+    BeltSimMsg, BlueprintStringPart, BookPart, Clip, ClipEntity, Command, Connection, EntityRecord, FIXED_ONE,
+    FloorItem, Flying, GunSlot, Guns, HeldStack, ItemId, NetEvent, Role, ServerMsg, Shot, Target,
 };
 use unleashed_render::{
     BoxInstance, Lighting, Renderer, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
@@ -233,6 +233,10 @@ pub struct Game {
     pub book_info: Option<Box<unleashed_protocol::BookPart>>,
     /// The parts of a book window's answer still arriving (see `BookGather`).
     pub book_gather: BookGather,
+    /// The parts of a `bp_get` answer still arriving (see `StringGather`).
+    string_gather: StringGather,
+    /// The string answer to `bp_get`, joined from its parts, until `take_string` takes it.
+    string_info: Option<StringInfo>,
     /// Set when the blueprint window must go without a command: the character died or a new session began.
     pub blueprint_gone: bool,
     /// A click of the character window waiting for the bridge's `slots` (see `hand::Pending`).
@@ -386,6 +390,8 @@ impl Game {
             planner_info: None,
             book_info: None,
             book_gather: BookGather::default(),
+            string_gather: StringGather::default(),
+            string_info: None,
             blueprint_gone: false,
             book_put_from: None,
             put_sent: std::cell::Cell::new(false),
@@ -702,6 +708,19 @@ impl Game {
                             );
                             if let Some(whole) = self.book_gather.add((**part).clone()) {
                                 self.book_info = Some(Box::new(whole));
+                            }
+                        }
+                        ServerMsg::BlueprintString(part) => {
+                            log::debug!(
+                                "bp: slot {} request {} part {} of {} err {}",
+                                part.slot,
+                                part.q,
+                                part.part,
+                                part.parts,
+                                part.err
+                            );
+                            if let Some(whole) = self.string_gather.add((**part).clone()) {
+                                self.string_info = Some(whole);
                             }
                         }
                         ServerMsg::PoleWires { id, x, y, units } => {
@@ -1449,6 +1468,14 @@ impl Game {
     /// Takes the counts of the window stack from the slots as they are now (see `Hand::remember_counts`).
     pub fn hand_counts_taken(&mut self) {
         self.hand.remember_slots(&slots_of(&self.world));
+    }
+
+    /// Takes the string answer to `bp_get` once all its parts are in. Its window takes it (the export window and the
+    /// import window, ST2a and ST2b).
+    // ST2a and ST2b call it; nothing does yet.
+    #[allow(dead_code)]
+    pub fn take_string(&mut self) -> Option<StringInfo> {
+        self.string_info.take()
     }
 
     /// Whether the hand emptied since the last call: the window's slots used up its last items. Taken once; the
@@ -4765,6 +4792,64 @@ fn quality_step(held: &ItemId, main: &[Slot], rank: impl Fn(&str) -> Option<(u32
     options.iter().find(|(_, q, _)| *q == quality).map(|(i, _, _)| *i)
 }
 
+/// A string answer (`bp_get`) as it came: the question's `q`, the slot asked about and the exchange string, or None
+/// when the bridge answered `err` (nothing there).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StringInfo {
+    pub q: u32,
+    pub slot: i32,
+    pub text: Option<String>,
+}
+
+/// A string answer (`bp`) as its parts come. Part 1 begins anew, and a part out of order or of another question
+/// drops what was gathered, as `BookGather` does. An answer with `err` is whole at once, with no text.
+#[derive(Debug, Default)]
+pub struct StringGather {
+    gathering: Option<StringParts>,
+}
+
+/// The text so far of a string answer in parts, with the number of the next part expected and how many there are.
+#[derive(Debug)]
+struct StringParts {
+    q: u32,
+    slot: i32,
+    text: String,
+    next: u32,
+    of: u32,
+}
+
+impl StringGather {
+    /// Adds one part. Returns the whole answer when this part completes it.
+    pub fn add(&mut self, part: BlueprintStringPart) -> Option<StringInfo> {
+        if part.err {
+            self.gathering = None;
+            return Some(StringInfo { q: part.q, slot: part.slot, text: None });
+        }
+        let no = part.part.max(1);
+        if no == 1 {
+            let of = part.parts.max(1);
+            if of == 1 {
+                self.gathering = None;
+                return Some(StringInfo { q: part.q, slot: part.slot, text: Some(part.text) });
+            }
+            self.gathering = Some(StringParts { q: part.q, slot: part.slot, text: part.text, next: 2, of });
+            return None;
+        }
+        // Taken out first, so that a part that doesn't fit drops the gathering.
+        let mut g = self.gathering.take()?;
+        if g.next != no || part.q != g.q || part.slot != g.slot {
+            return None;
+        }
+        g.text.push_str(&part.text);
+        if no == g.of {
+            return Some(StringInfo { q: g.q, slot: g.slot, text: Some(g.text) });
+        }
+        g.next += 1;
+        self.gathering = Some(g);
+        None
+    }
+}
+
 /// A book window's answer (`bkw`) as its parts come. Part 1 begins anew, and a part out of order drops what was
 /// gathered, as a copy's parts are gathered in `AreaHand`. The parts' pages are joined in order.
 #[derive(Debug, Default)]
@@ -4816,7 +4901,7 @@ mod tests {
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
     use unleashed_world::{Chunk, Entity, Mover, TILES_PER_CHUNK, TileProto};
 
-    use unleashed_protocol::{BookPage, ItemId};
+    use unleashed_protocol::{BlueprintStringPart, BookPage, ItemId};
 
     use super::*;
     use crate::joints::{E, N, W};
@@ -6481,6 +6566,61 @@ mod tests {
         let places: Vec<u32> = whole.pages.iter().map(|p| p.place).collect();
         assert_eq!(places, vec![1, 2, 10, 20, 21]);
         assert!(gather.gathering.is_none(), "nothing is kept after the whole answer");
+    }
+
+    /// One part of a `bp` answer: its question `q`, slot, part number `p` of `n`, and its text.
+    fn string_part(p: u32, n: u32, text: &str) -> BlueprintStringPart {
+        BlueprintStringPart { q: 7, slot: 2, part: p, parts: n, text: text.into(), ..BlueprintStringPart::default() }
+    }
+
+    #[test]
+    fn a_string_answer_in_one_part_is_whole_at_once() {
+        let mut gather = StringGather::default();
+        let whole = gather.add(string_part(1, 1, "0eNq")).expect("one part is the whole");
+        assert_eq!(whole, StringInfo { q: 7, slot: 2, text: Some("0eNq".into()) });
+    }
+
+    #[test]
+    fn a_string_answer_in_parts_is_joined_in_order_and_only_when_complete() {
+        let mut gather = StringGather::default();
+        assert!(gather.add(string_part(1, 3, "0ab")).is_none());
+        assert!(gather.add(string_part(2, 3, "cd")).is_none());
+        let whole = gather.add(string_part(3, 3, "ef")).expect("the third part completes it");
+        assert_eq!(whole.text.as_deref(), Some("0abcdef"));
+        assert!(gather.gathering.is_none(), "nothing is kept after the whole answer");
+    }
+
+    #[test]
+    fn a_string_part_out_of_order_drops_what_was_gathered() {
+        let mut gather = StringGather::default();
+        assert!(gather.add(string_part(1, 3, "a")).is_none());
+        assert!(gather.add(string_part(3, 3, "c")).is_none(), "part 2 is missing");
+        assert!(gather.add(string_part(2, 3, "b")).is_none(), "what was gathered is gone");
+        assert!(gather.add(string_part(3, 3, "c")).is_none());
+    }
+
+    #[test]
+    fn a_string_answer_of_a_newer_question_drops_the_older_one() {
+        let mut gather = StringGather::default();
+        assert!(gather.add(string_part(1, 2, "old")).is_none());
+        let newer = BlueprintStringPart { q: 8, ..string_part(1, 2, "new") };
+        assert!(gather.add(newer).is_none(), "a new first part begins again");
+        let whole =
+            gather.add(BlueprintStringPart { q: 8, ..string_part(2, 2, "er") }).expect("the newer one completes");
+        assert_eq!(whole.text.as_deref(), Some("newer"));
+        assert!(gather.add(string_part(1, 2, "old")).is_none());
+        let stale = BlueprintStringPart { q: 8, ..string_part(2, 2, "!") };
+        assert!(gather.add(stale).is_none(), "another question's part is not joined");
+    }
+
+    #[test]
+    fn an_err_answer_is_whole_at_once_with_no_text() {
+        let mut gather = StringGather::default();
+        assert!(gather.add(string_part(1, 2, "half")).is_none());
+        let err = BlueprintStringPart { err: true, ..string_part(1, 1, "") };
+        let whole = gather.add(err).expect("an err is the whole answer");
+        assert_eq!(whole, StringInfo { q: 7, slot: 2, text: None });
+        assert!(gather.gathering.is_none());
     }
 
     #[test]

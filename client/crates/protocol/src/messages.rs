@@ -1125,6 +1125,8 @@ pub enum ServerMsg {
     BlueprintInfo(Box<BlueprintInfo>),
     /// `bp_ok`: the answer to a blueprint window's save, copy or new contents (see [`BlueprintOk`]).
     BlueprintOk(BlueprintOk),
+    /// `bp`: one part of the exchange string answered to `bp_get` (see [`BlueprintStringPart`]). Boxed: it can be long.
+    BlueprintString(Box<BlueprintStringPart>),
     /// `plw`: a planner window's contents, the answer to `pl_open` and to every `pl_set` (see [`PlannerInfo`]).
     /// Boxed: it is large.
     PlannerInfo(Box<PlannerInfo>),
@@ -1223,13 +1225,32 @@ pub struct BlueprintInfo {
 }
 
 /// The answer to a blueprint window's save, copy or new contents (`bp_ok`); a delete gets none. `refused` (`no`) when nothing was
-/// done, and then a notice says why. `new` (`new`) when the blueprint is a new one.
+/// done, and then a notice says why. `new` (`new`) when the blueprint is a new one. `item` is the item the string
+/// went into (`""` when none). `bad_string` (`no` 2) when a string import didn't import: the bridge sends no notice for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlueprintOk {
     pub q: u32,
     pub slot: i32,
     pub refused: bool,
     pub new: bool,
+    pub item: String,
+    pub bad_string: bool,
+}
+
+/// One part of the exchange string answered to `bp_get` (`bp`). The parts come in order from `part` 1 to `parts`.
+/// `err` when there is nothing to export there: then `text` is empty and the answer is one part. `item` is the stack's
+/// item (`""` for a library record), and `src` and `ix` name a library record (`bp_rec`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlueprintStringPart {
+    pub q: u32,
+    pub slot: i32,
+    pub part: u32,
+    pub parts: u32,
+    pub text: String,
+    pub item: String,
+    pub err: bool,
+    pub src: Option<String>,
+    pub ix: Option<u32>,
 }
 
 /// What a planner window shows (`plw`, the answer to `pl_open` and `pl_set`). `missing` when the slot holds no planner
@@ -1504,6 +1525,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "bkw" => ServerMsg::Book(Box::new(book(&v))),
             "bpw" => ServerMsg::BlueprintInfo(Box::new(blueprint_info(&v))),
             "bp_ok" => ServerMsg::BlueprintOk(blueprint_ok(&v)),
+            "bp" => ServerMsg::BlueprintString(Box::new(blueprint_string(&v))),
             "plw" => ServerMsg::PlannerInfo(Box::new(planner_info(&v))),
             _ => ServerMsg::Other(t.clone()),
         })
@@ -1668,14 +1690,34 @@ fn blueprint_request(v: &Value) -> u32 {
     v.get("q").and_then(Value::as_u64).unwrap_or(0) as u32
 }
 
-/// A `bp_ok`: `q` and `i` (0 when missing), `no` and `new` as flags.
+/// A `bp_ok`: `q` and `i` (0 when missing), `no` (0 when fine; 2 for a string that didn't import) and `new` as flags,
+/// and the `item` ("" when missing).
 fn blueprint_ok(v: &Value) -> BlueprintOk {
-    let flag = |k: &str| v.get(k).and_then(Value::as_u64).is_some_and(|n| n != 0);
+    let no = v.get("no").and_then(Value::as_u64).unwrap_or(0);
     BlueprintOk {
         q: blueprint_request(v),
         slot: v.get("i").and_then(Value::as_i64).and_then(|i| i32::try_from(i).ok()).unwrap_or(0),
-        refused: flag("no"),
-        new: flag("new"),
+        refused: no != 0,
+        new: v.get("new").and_then(Value::as_u64).is_some_and(|n| n != 0),
+        item: v.get("item").and_then(Value::as_str).unwrap_or_default().to_string(),
+        bad_string: no == 2,
+    }
+}
+
+/// A `bp` part of a `bp_get`'s answer: its text (`s`, "" when missing), its item, `err` when it is there, and the
+/// library record's `src` and `ix`.
+fn blueprint_string(v: &Value) -> BlueprintStringPart {
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    BlueprintStringPart {
+        q: blueprint_request(v),
+        slot: v.get("i").and_then(Value::as_i64).and_then(|i| i32::try_from(i).ok()).unwrap_or(0),
+        part: count(v, "part"),
+        parts: count(v, "parts"),
+        text: text("s"),
+        item: text("item"),
+        err: v.get("err").is_some(),
+        src: v.get("src").and_then(Value::as_str).map(str::to_owned),
+        ix: v.get("ix").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()),
     }
 }
 
@@ -4114,18 +4156,63 @@ mod tests {
         else {
             panic!("not bp_ok")
         };
-        assert_eq!(refused, BlueprintOk { q: 5, slot: -1, refused: true, new: false });
+        assert_eq!(refused, BlueprintOk { q: 5, slot: -1, refused: true, ..Default::default() });
         let ServerMsg::BlueprintOk(new) =
             parse_line(r#"{"t":"bp_ok","q":0,"i":4,"item":"blueprint","new":1}"#).unwrap().msg
         else {
             panic!("not bp_ok")
         };
-        assert_eq!(new, BlueprintOk { q: 0, slot: 4, refused: false, new: true });
+        assert_eq!(new, BlueprintOk { q: 0, slot: 4, new: true, item: "blueprint".into(), ..Default::default() });
         let ServerMsg::BlueprintOk(plain) = parse_line(r#"{"t":"bp_ok","q":7,"i":2,"item":"blueprint"}"#).unwrap().msg
         else {
             panic!("not bp_ok")
         };
-        assert_eq!(plain, BlueprintOk { q: 7, slot: 2, refused: false, new: false });
+        assert_eq!(plain, BlueprintOk { q: 7, slot: 2, item: "blueprint".into(), ..Default::default() });
+    }
+
+    #[test]
+    fn bp_ok_says_no_0_is_fine_1_is_refused_and_2_is_a_bad_string() {
+        let answer = |no: u32| {
+            let line = format!(r#"{{"t":"bp_ok","q":3,"i":-1,"item":"","no":{no}}}"#);
+            let ServerMsg::BlueprintOk(ok) = parse_line(&line).unwrap().msg else { panic!("not bp_ok") };
+            ok
+        };
+        assert!(!answer(0).refused && !answer(0).bad_string);
+        assert!(answer(1).refused && !answer(1).bad_string);
+        let bad = answer(2);
+        assert!(bad.refused && bad.bad_string, "a bad string is refused too");
+        let imported = parse_line(r#"{"t":"bp_ok","q":3,"i":-1,"item":"blueprint-book"}"#).unwrap();
+        let ServerMsg::BlueprintOk(ok) = imported.msg else { panic!("not bp_ok") };
+        assert_eq!(ok, BlueprintOk { q: 3, slot: -1, item: "blueprint-book".into(), ..Default::default() });
+    }
+
+    #[test]
+    fn bp_says_its_part_of_how_many_its_text_item_and_record() {
+        let line = r#"{"t":"bp","q":4,"part":2,"parts":3,"s":"0eNq","item":"blueprint","i":5}"#;
+        let ServerMsg::BlueprintString(part) = parse_line(line).unwrap().msg else { panic!("not bp") };
+        assert_eq!(
+            *part,
+            BlueprintStringPart {
+                q: 4,
+                slot: 5,
+                part: 2,
+                parts: 3,
+                text: "0eNq".into(),
+                item: "blueprint".into(),
+                ..Default::default()
+            }
+        );
+        let record = r#"{"t":"bp","q":1,"part":1,"parts":1,"s":"0","item":"","i":0,"src":"game","ix":3}"#;
+        let ServerMsg::BlueprintString(record) = parse_line(record).unwrap().msg else { panic!("not bp") };
+        assert_eq!((record.src.as_deref(), record.ix), (Some("game"), Some(3)));
+    }
+
+    #[test]
+    fn bp_with_err_has_no_text_and_says_so() {
+        let line = r#"{"t":"bp","q":9,"part":1,"parts":1,"s":"","item":"","i":2,"err":"Nothing to export there"}"#;
+        let ServerMsg::BlueprintString(part) = parse_line(line).unwrap().msg else { panic!("not bp") };
+        assert!(part.err && part.text.is_empty());
+        assert_eq!((part.q, part.slot, part.parts), (9, 2, 1));
     }
 
     #[test]
