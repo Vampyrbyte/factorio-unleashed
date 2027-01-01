@@ -121,8 +121,12 @@ mod tests {
             ],
             mirrors: false,
             chiral_half: false,
+            two_directions: false,
             related_underground: None,
             max_distance: 0,
+            quality_mark: 1.0,
+            player_made: false,
+            minable: false,
         };
         let mut entities = HashMap::new();
         entities.insert("offshore-pump".to_string(), proto);
@@ -151,6 +155,9 @@ mod tests {
             heat_joined: 0,
             cliff: None,
             marked: false,
+            quality: None,
+            upgrade: None,
+            view: None,
         }
     }
 
