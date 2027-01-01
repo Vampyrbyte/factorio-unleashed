@@ -958,6 +958,7 @@ impl Open {
             BlueprintSpot::Filter(i) => self.kind_boxes().get(i).map(|(_, r)| *r),
             BlueprintSpot::NewContents => header(Button::NewContents),
             BlueprintSpot::Copy => header(Button::Copy),
+            BlueprintSpot::Export => header(Button::Export),
             BlueprintSpot::Delete => header(Button::Delete),
             BlueprintSpot::Confirm => Some(self.confirm_button()),
             BlueprintSpot::Close => Some(CLOSE_BOX),

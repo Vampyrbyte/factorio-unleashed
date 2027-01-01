@@ -1,9 +1,8 @@
 //! The string window: a blueprint's, book's or planner's export string in a text box, with its "Copy" button (and, in the
 //! import window, its "Paste" and "Import", which come with ST2b). It lies over the window it was opened from. The state,
 //! the line breaks, the scroll and the places are pure and tested; the drawing is at the end. Places are interface pixels
-//! from the window's top left, measured in the game at scale 1, as the label dialog of `book_window` has them. The text
-//! box takes the description field's frame, font and line height (`search_popup_textfield`), and the buttons the dialog's
-//! "Confirm" size.
+//! from the window's top left, measured in the game at scale 1. The text box takes the description field's frame and font
+//! (`search_popup_textfield`), and the buttons the label dialog's "Confirm" size.
 
 use std::collections::HashMap;
 
@@ -15,21 +14,20 @@ use winit::event::MouseButton;
 use crate::blueprint_window::{Place, centred, inside, text_in, to_screen, to_window, word_colour};
 use crate::inventory::{self, TITLE_COLOUR};
 use crate::planner_window::EDIT_TITLE_MIDDLE;
-use crate::ui::{Align, BLACK, Ui, WHITE};
+use crate::ui::{Align, BLACK, Ui};
 
-/// The window's size (660 by 455 as the game has it).
-pub const WIDTH: f64 = 660.0;
-pub const HEIGHT: f64 = 455.0;
-/// The panel under the title: 12 in from each side, from y 38 down to y 405.
-const PANEL: [f64; 4] = [12.0, 38.0, 636.0, 367.0];
-/// The text box: from x 12 and y 44, to 12 before the right side and 56 before the bottom (the box is 636 by 355).
-const TEXT_BOX: [f64; 4] = [12.0, 44.0, 636.0, 355.0];
-/// The text's inset in the box, as the description field has it: 8 on each side and at the top.
-const TEXT_INSET: f64 = 8.0;
+/// The window's size.
+pub const WIDTH: f64 = 664.0;
+pub const HEIGHT: f64 = 456.0;
+/// The text box: 12 from the window's sides, 40 from its top and 56 from its bottom.
+const TEXT_BOX: [f64; 4] = [12.0, 40.0, 640.0, 360.0];
+/// The text's inset in the box: 7 on each side, and 4 at the top.
+const TEXT_INSET: f64 = 7.0;
+const TEXT_TOP: f64 = 4.0;
 /// The text's width in the box: the box less the inset on each side.
-const TEXT_WIDTH: f64 = 620.0;
-/// The line height is the font's size times this, as the description field's lines have it.
-const LINE_HEIGHT: f32 = 1.2;
+const TEXT_WIDTH: f64 = TEXT_BOX[2] - 2.0 * TEXT_INSET;
+/// The distance between the text's lines.
+const LINE_STEP: f64 = 20.0;
 /// The close button: 24 square, 36 from the window's right edge and 8 from its top, as the label dialog has it.
 const CLOSE: [f64; 4] = [WIDTH - 36.0, 8.0, 24.0, 24.0];
 /// The buttons in the band below the box: 112 by 32 (the dialog's "Confirm"), 12 from the bottom and the left.
@@ -38,8 +36,8 @@ const COPY: [f64; 4] = [12.0, HEIGHT - 12.0 - 32.0, 112.0, 32.0];
 const WHEEL_LINES: i64 = 3;
 /// The text box's look and font: the description field's, in the interface's text field styles.
 const FIELD: &str = "search_popup_textfield";
-/// The colour of a selected text's background, behind each line (a guess: not measured yet).
-const SELECTION: [f32; 4] = [0.2, 0.4, 0.7, 1.0];
+/// The colour behind each line of a selected text, as the game's picture has it (the text itself stays black).
+const SELECTION: [f32; 4] = [241.0 / 255.0, 190.0 / 255.0, 100.0 / 255.0, 1.0];
 
 /// What the window shows: the export of a blueprint, a book or a planner (by its kind), or the import window's text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,26 +106,38 @@ pub enum Key {
 }
 
 /// The string window's state: its kind, the text, the line starts (see [`line_starts`], kept so that a frame lays out only
-/// the lines it shows), the line step, and the first line in view.
+/// the lines it shows), the scale they were broken at, and the first line in view.
 #[derive(Debug, Clone)]
 pub struct Open {
     pub kind: Kind,
     pub text: String,
     /// The byte index where each line starts. Line 0 starts at 0, and a line after a `\n` starts after it.
     starts: Vec<usize>,
-    /// The distance between lines (interface pixels).
-    step: f64,
+    /// The window's scale the lines were broken at. A font's widths are those of a whole pixel size, so that they
+    /// don't grow evenly with the scale, and another scale breaks the lines anew (see [`Open::rescale`]).
+    scale: f64,
     /// The first line in view (0 at the top).
     pub scroll: usize,
 }
 
 impl Open {
-    /// The window for `text`, whose characters are measured by `measure` (interface pixels, once for each character that
-    /// occurs) and whose lines are `step` apart. The window opens at the top of the text.
-    pub fn new(kind: Kind, text: String, measure: impl FnMut(char) -> f64, step: f64) -> Self {
+    /// The window for `text`, drawn at `scale`, whose characters are measured by `measure` at that scale (interface
+    /// pixels, once for each character that occurs). The window opens at the top of the text.
+    pub fn new(kind: Kind, text: String, scale: f64, measure: impl FnMut(char) -> f64) -> Self {
         let widths = char_widths(&text, measure);
         let starts = line_starts(&text, TEXT_WIDTH, &widths);
-        Self { kind, text, starts, step, scroll: 0 }
+        Self { kind, text, starts, scale, scroll: 0 }
+    }
+
+    /// Breaks the lines anew when the window is now drawn at another `scale`; `measure` as in [`Open::new`]. The
+    /// scroll stays within the lines.
+    pub fn rescale(&mut self, scale: f64, measure: impl FnMut(char) -> f64) {
+        if scale == self.scale {
+            return;
+        }
+        self.scale = scale;
+        self.starts = line_starts(&self.text, TEXT_WIDTH, &char_widths(&self.text, measure));
+        self.scroll = self.scroll.min(self.max_scroll());
     }
 
     /// The number of lines the text makes in the box.
@@ -135,9 +145,9 @@ impl Open {
         self.starts.len()
     }
 
-    /// The lines the box shows at once: as many as fit under the top inset (the description field's count).
+    /// The lines the box shows at once: as many as fit under the top inset.
     pub fn shown(&self) -> usize {
-        ((TEXT_BOX[3] - TEXT_INSET) / self.step).floor().max(0.0) as usize
+        ((TEXT_BOX[3] - TEXT_TOP) / LINE_STEP) as usize
     }
 
     /// The most the window scrolls: the lines past those in view.
@@ -155,8 +165,7 @@ impl Open {
 
     /// The window's place on the screen: its rectangle and its scale.
     pub fn window(&self, screen: (u32, u32), ui_scale: f64) -> Place {
-        let scale = ui_scale.min(f64::from(screen.0) / WIDTH).min(f64::from(screen.1) / HEIGHT);
-        centred(WIDTH, HEIGHT, screen, scale)
+        window_place(screen, ui_scale)
     }
 
     /// Moves the scroll by `steps` notches, positive up (towards the top), three lines each, not past either end.
@@ -199,6 +208,12 @@ impl Open {
     }
 }
 
+/// The place of a string window on the screen: its rectangle and its scale, smaller where the screen is too small for it.
+pub fn window_place(screen: (u32, u32), ui_scale: f64) -> Place {
+    let scale = ui_scale.min(f64::from(screen.0) / WIDTH).min(f64::from(screen.1) / HEIGHT);
+    centred(WIDTH, HEIGHT, screen, scale)
+}
+
 /// The hit at a point of the window (window pixels): the close button, the Copy button, the text box, the panel, or None
 /// outside the window.
 pub fn hit_at(p: (f64, f64)) -> Option<Hit> {
@@ -221,15 +236,16 @@ pub fn text_font(gui: &GuiDb) -> Option<&FontStyle> {
     gui.fonts.get(&style.font)
 }
 
-/// The line step of a text in `font`: the font's size times 1.2, as the description field has it.
-pub fn line_step(font: &FontStyle) -> f64 {
-    f64::from(font.size * LINE_HEIGHT)
+/// The width of character `c` in `font` (interface pixels), as the text is drawn at `scale`. Used as the `measure` of
+/// [`Open::new`].
+pub fn char_width(ui: &mut Ui, font: &FontStyle, scale: f64, c: char) -> f64 {
+    let mut buf = [0u8; 4];
+    text_width(ui, font, scale, c.encode_utf8(&mut buf))
 }
 
-/// The width of character `c` in `font` (interface pixels), as the text is drawn. Used as the `measure` of [`Open::new`].
-pub fn char_width(ui: &mut Ui, font: &FontStyle, c: char) -> f64 {
-    let mut buf = [0u8; 4];
-    f64::from(ui.text_width(font, font.size, c.encode_utf8(&mut buf)))
+/// The width of `text` in `font` (interface pixels), as it is drawn at `scale`.
+fn text_width(ui: &mut Ui, font: &FontStyle, scale: f64, text: &str) -> f64 {
+    f64::from(ui.text_width(font, (f64::from(font.size) * scale) as f32, text)) / scale
 }
 
 /// The width of each character of `text` that occurs, measured once each. A line break has no width and is not measured.
@@ -295,7 +311,7 @@ pub fn draw(
 ) {
     let s = place.1;
     let window = to_screen(place, [0.0, 0.0, WIDTH, HEIGHT]);
-    inventory::frame(ui, out, gui, window, &[to_screen(place, PANEL)], s);
+    inventory::frame(ui, out, gui, window, &[], s);
     let title = words.ui("gui-blueprint-library", open.kind.title_key());
     if let Some(font) = gui.fonts.get("heading-1") {
         let at = [window[0] + 12.0 * s, window[1] + EDIT_TITLE_MIDDLE * s];
@@ -328,23 +344,21 @@ pub fn draw(
 /// Only those lines are laid out, so that a long text costs what the box shows.
 fn draw_text(ui: &mut Ui, renderer: &mut Renderer, gui: &GuiDb, open: &Open, place: Place, out: &mut Vec<UiQuad>) {
     let Some(font) = text_font(gui) else { return };
-    let step = open.step;
     let selected = open.kind.selected();
-    let colour = if selected { WHITE } else { BLACK };
     let white = ui.white(renderer);
     let x = TEXT_BOX[0] + TEXT_INSET;
     let last = (open.scroll + open.shown()).min(open.lines());
     for i in open.scroll..last {
         let line = open.line(i);
-        let middle = TEXT_BOX[1] + TEXT_INSET + step * (i - open.scroll) as f64;
+        let top = TEXT_BOX[1] + TEXT_TOP + LINE_STEP * (i - open.scroll) as f64;
         if selected
             && !line.is_empty()
             && let Some(white) = white
         {
-            let width = f64::from(ui.text_width(font, font.size, line));
-            Ui::fill(out, to_screen(place, [x, middle - step / 2.0, width, step]), white, SELECTION);
+            let width = text_width(ui, font, place.1, line);
+            Ui::fill(out, to_screen(place, [x, top, width, LINE_STEP]), white, SELECTION);
         }
-        text_in(ui, renderer, out, font, font.size, place, [x, middle], Align::Left, colour, line);
+        text_in(ui, renderer, out, font, font.size, place, [x, top + LINE_STEP / 2.0], Align::Left, BLACK, line);
     }
 }
 
@@ -362,7 +376,7 @@ mod tests {
 
     /// An open window for `text` with every character 1 wide and the lines 20 apart (17 in view).
     fn open(text: &str) -> Open {
-        Open::new(Kind::BlueprintExport, text.to_string(), unit, 20.0)
+        Open::new(Kind::BlueprintExport, text.to_string(), 1.0, unit)
     }
 
     /// `n` lines of "ab" each, with a line break after each.
@@ -415,6 +429,20 @@ mod tests {
     }
 
     #[test]
+    fn another_scale_breaks_the_lines_anew_and_keeps_the_scroll_within_them() {
+        let mut o = open(&"x".repeat(626 * 40));
+        assert_eq!(o.lines(), 40);
+        o.scroll = o.max_scroll();
+        o.rescale(1.0, |_| panic!("the same scale measures nothing"));
+        assert_eq!(o.lines(), 40);
+        o.rescale(1.25, |_| 2.0);
+        assert_eq!(o.lines(), 80, "characters twice as wide");
+        o.scroll = o.max_scroll();
+        o.rescale(2.0, |_| 0.5);
+        assert_eq!((o.lines(), o.scroll), (20, 3), "17 of 20 lines in view");
+    }
+
+    #[test]
     fn a_character_wider_than_the_line_has_a_line_to_itself() {
         let widths = char_widths("aWb", |c| if c == 'W' { 9.0 } else { 1.0 });
         assert_eq!(line_starts("aWb", 5.0, &widths), vec![0, 1, 2]);
@@ -422,24 +450,24 @@ mod tests {
 
     #[test]
     fn the_breaks_of_the_field_width_are_where_the_box_puts_them() {
-        // The box is 620 wide: 620 characters of 1 pixel make one line, the next one makes two.
-        let text = "x".repeat(621);
-        let o = Open::new(Kind::BlueprintExport, text.clone(), unit, 20.0);
+        // The text is 626 wide: 626 characters of 1 pixel make one line, the next one makes two.
+        let text = "x".repeat(627);
+        let o = Open::new(Kind::BlueprintExport, text.clone(), 1.0, unit);
         assert_eq!(o.lines(), 2);
-        assert_eq!(o.line(0).len(), 620);
+        assert_eq!(o.line(0).len(), 626);
         assert_eq!(o.line(1).len(), 1);
     }
 
     #[test]
     fn a_long_text_is_broken_in_time_and_each_line_fits() {
-        // Every character 3 wide: a line of the 620 pixels holds 206 of them (618 pixels). 300,000 characters make 1457
+        // Every character 3 wide: a line of the 626 pixels holds 208 of them (624 pixels). 300,000 characters make 1443
         // lines, the last one holding the 64 left over.
         let text = "ab".repeat(150_000);
-        let o = Open::new(Kind::BlueprintExport, text, |_| 3.0, 20.0);
-        assert_eq!(o.lines(), 1457);
-        assert_eq!(o.line(0).len(), 206);
-        assert_eq!(o.line(1456).len(), 64);
-        assert_eq!(o.line(1457), "", "past the last line there is nothing");
+        let o = Open::new(Kind::BlueprintExport, text, 1.0, |_| 3.0);
+        assert_eq!(o.lines(), 1443);
+        assert_eq!(o.line(0).len(), 208);
+        assert_eq!(o.line(1442).len(), 64);
+        assert_eq!(o.line(1443), "", "past the last line there is nothing");
     }
 
     #[test]
@@ -479,7 +507,7 @@ mod tests {
         assert_eq!(hit_at((CLOSE[0] + 1.0, CLOSE[1] + 1.0)), Some(Hit::Close));
         assert_eq!(hit_at((COPY[0] + 1.0, COPY[1] + 1.0)), Some(Hit::Copy));
         assert_eq!(hit_at((100.0, 100.0)), Some(Hit::Text));
-        assert_eq!(hit_at((100.0, 40.0)), Some(Hit::Panel), "the panel above the box");
+        assert_eq!(hit_at((100.0, 30.0)), Some(Hit::Panel), "the title above the box");
         assert_eq!(hit_at((-1.0, 0.0)), None);
         assert_eq!(hit_at((WIDTH, 0.0)), None);
         // The window's own place on the test screen: its middle, and a point outside it.

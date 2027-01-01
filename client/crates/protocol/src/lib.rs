@@ -1376,7 +1376,6 @@ fn blueprint_save_json(q: u32, slot: i32, copy: bool, state: &BlueprintState) ->
     m
 }
 
-/// Adds a page's path (`pt`) to a command, when it names one: an empty path is not sent.
 /// The most bytes of a string that go in one `bp_set` part (the bridge refuses longer parts).
 const STRING_PART: usize = 8000;
 
@@ -1404,6 +1403,7 @@ fn string_import(q: u32, text: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Adds a page's path (`pt`) to a command, when it names one: an empty path is not sent.
 fn with_path(mut m: Value, path: &[u32]) -> Value {
     if !path.is_empty() {
         m["pt"] = json!(path);

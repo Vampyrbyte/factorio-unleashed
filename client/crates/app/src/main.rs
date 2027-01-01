@@ -626,6 +626,7 @@ fn book_spot_hit(open: &book_window::Open, spot: input_script::BookSpot) -> Opti
         }
         Spot::Pencil => window(Hit::Pencil),
         Spot::Copy => window(Hit::Copy),
+        Spot::Export => window(Hit::Export),
         Spot::List => window(Hit::View(View::List)),
         Spot::Grid => window(Hit::View(View::Grid)),
         Spot::Slots => window(Hit::View(View::Slots)),
@@ -654,6 +655,7 @@ fn planner_spot_hit(open: &planner_window::Open, spot: input_script::PlannerSpot
         Spot::Icon(n) => dialog.then_some(Hit::EditIcon(n)),
         Spot::Pencil => window(Hit::Pencil),
         Spot::Copy => window(Hit::Copy),
+        Spot::Export => window(Hit::Export),
         Spot::Delete => window(Hit::Delete),
         Spot::Main(n) => window(Hit::Main(n)).filter(|_| n <= open.slots),
         Spot::Trees => plan_only(Hit::Trees),
@@ -873,7 +875,6 @@ impl App {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(monitor)));
         }
         let window = Arc::new(event_loop.create_window(attrs)?);
-        self.clipboard = clipboard::Clipboard::new(&window);
         let size = window.inner_size();
         let renderer =
             Renderer::new(window.clone(), (size.width, size.height), self.opts.present_mode, self.opts.frame_latency)?;
@@ -929,6 +930,8 @@ impl App {
             self.game = Some(game);
         }
         self.refresh = vsync_interval(&window, &renderer);
+        // Made only now, when nothing above can fail any more: the clipboard must not outlive the window's display.
+        self.clipboard = clipboard::Clipboard::new(&window);
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.last_tick = Instant::now();
@@ -5492,6 +5495,11 @@ impl App {
         if self.string.is_some() && !self.window_below() {
             self.end_string();
         }
+        let scale = self.screen_scale().map(|(size, ui_scale)| string_window::window_place(size, ui_scale).1);
+        let font = self.game.as_ref().and_then(|g| g.gui_db()).and_then(string_window::text_font);
+        if let (Some(open), Some(ui), Some(font), Some(scale)) = (self.string.as_mut(), self.ui.as_mut(), font, scale) {
+            open.rescale(scale, |c| string_window::char_width(ui, font, scale, c));
+        }
         let Some(info) = self.game.as_mut().and_then(|g| g.take_string()) else { return };
         let Some(ask) = self.string_ask.take() else {
             log::info!("string: answer {} has no request, so no window opens", info.q);
@@ -5511,12 +5519,12 @@ impl App {
             return;
         }
         let font = self.game.as_ref().and_then(|g| g.gui_db()).and_then(string_window::text_font);
-        let (Some(ui), Some(font)) = (self.ui.as_mut(), font) else {
+        let (Some(ui), Some(font), Some(scale)) = (self.ui.as_mut(), font, scale) else {
             log::info!("string: error: the interface isn't ready, so no window opens");
             return;
         };
-        let step = string_window::line_step(font);
-        let open = string_window::Open::new(ask.kind, text, |c| string_window::char_width(ui, font, c), step);
+        let measure = |c| string_window::char_width(ui, font, scale, c);
+        let open = string_window::Open::new(ask.kind, text, scale, measure);
         log::info!("string: opened {}, {} bytes", ask.kind.log_name(), open.text.len());
         self.string = Some(open);
     }

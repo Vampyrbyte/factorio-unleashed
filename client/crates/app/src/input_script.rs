@@ -171,6 +171,7 @@ pub enum BlueprintSpot {
     Thing(usize),
     NewContents,
     Copy,
+    Export,
     Delete,
     Confirm,
     Close,
@@ -190,7 +191,7 @@ pub enum BlueprintSpot {
     AbsoluteY,
 }
 
-/// The parts of an open blueprint book window a `book` step names: the header's close, pencil, copy and delete buttons, the
+/// The parts of an open blueprint book window a `book` step names: the header's close, pencil, copy, export and delete buttons, the
 /// view buttons, the name of the last line, the delete question's back button, the dialog's name, text and confirm, and
 /// the numbered parts: the dialog's icon N (1 to 4), the page N and the character's main slot N (from 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +199,7 @@ pub enum BookSpot {
     Close,
     Pencil,
     Copy,
+    Export,
     Delete,
     Back,
     Confirm,
@@ -218,7 +220,7 @@ pub enum StringSpot {
     Close,
 }
 
-/// The parts of an open planner window a `planner` step names: the header's close, pencil, copy and delete buttons, the
+/// The parts of an open planner window a `planner` step names: the header's close, pencil, copy, export and delete buttons, the
 /// tick box, the tabs, the switches' words and the drop-down, the dialog's name, text and confirm, the current tab's
 /// filter N, a mapping's side N ("from" or "to"), the character's main slot N, and, for the numbered parts, the dialog's
 /// icon N (1 to 4) and the drop-down's row N (0 to 3, the list open). N counts from 1 except for the rows.
@@ -227,6 +229,7 @@ pub enum PlannerSpot {
     Close,
     Pencil,
     Copy,
+    Export,
     Delete,
     Trees,
     Entities,
@@ -619,6 +622,7 @@ fn blueprint_spot(value: &Value) -> Result<BlueprintSpot> {
         ("thing", Some(n)) => BlueprintSpot::Thing(n - 1),
         ("new-contents", None) => BlueprintSpot::NewContents,
         ("copy", None) => BlueprintSpot::Copy,
+        ("export", None) => BlueprintSpot::Export,
         ("delete", None) => BlueprintSpot::Delete,
         ("confirm", None) => BlueprintSpot::Confirm,
         ("close", None) => BlueprintSpot::Close,
@@ -635,7 +639,7 @@ fn blueprint_spot(value: &Value) -> Result<BlueprintSpot> {
         ("absolute-y", None) => BlueprintSpot::AbsoluteY,
         _ => bail!(
             "blueprint needs name, pencil, text, icon N (1 to 4), component N, filter N, thing N, new-contents, copy, \
-             delete, confirm, close, back, discard, grid, grid-width, grid-height, grid-x, grid-y, absolute, relative, \
+             export, delete, confirm, close, back, discard, grid, grid-width, grid-height, grid-x, grid-y, absolute, relative, \
              absolute-x or absolute-y"
         ),
     })
@@ -653,6 +657,7 @@ fn blueprint_spot_name(spot: BlueprintSpot) -> String {
         BlueprintSpot::Thing(i) => format!("thing {}", i + 1),
         BlueprintSpot::NewContents => "new-contents".into(),
         BlueprintSpot::Copy => "copy".into(),
+        BlueprintSpot::Export => "export".into(),
         BlueprintSpot::Delete => "delete".into(),
         BlueprintSpot::Confirm => "confirm".into(),
         BlueprintSpot::Close => "close".into(),
@@ -670,7 +675,7 @@ fn blueprint_spot_name(spot: BlueprintSpot) -> String {
     }
 }
 
-/// A `planner` step's part: a word ("close", "pencil", "copy", "delete", "trees", "entities", "tiles", "whitelist",
+/// A `planner` step's part: a word ("close", "pencil", "copy", "export", "delete", "trees", "entities", "tiles", "whitelist",
 /// "blacklist", "mode", "confirm", "name" or "text"), or a pair `["word", N]`: "mode" with the drop-down's row 0 to 3,
 /// "filter", "from", "to" and "main" with a number from 1, and "icon" with 1 to 4.
 fn planner_spot(value: &Value) -> Result<PlannerSpot> {
@@ -688,6 +693,7 @@ fn planner_spot(value: &Value) -> Result<PlannerSpot> {
         ("close", None) => PlannerSpot::Close,
         ("pencil", None) => PlannerSpot::Pencil,
         ("copy", None) => PlannerSpot::Copy,
+        ("export", None) => PlannerSpot::Export,
         ("delete", None) => PlannerSpot::Delete,
         ("trees", None) => PlannerSpot::Trees,
         ("entities", None) => PlannerSpot::Entities,
@@ -705,7 +711,7 @@ fn planner_spot(value: &Value) -> Result<PlannerSpot> {
         ("icon", Some(n)) if (1..=4).contains(&n) => PlannerSpot::Icon(n as u32),
         ("main", Some(n)) if n >= 1 => PlannerSpot::Main(n as u32),
         _ => bail!(
-            "planner needs close, pencil, copy, delete, trees, entities, tiles, whitelist, blacklist, mode, confirm, \
+            "planner needs close, pencil, copy, export, delete, trees, entities, tiles, whitelist, blacklist, mode, confirm, \
              name or text, or [\"mode\", 0 to 3], [\"filter\", N], [\"from\", N], [\"to\", N], [\"icon\", 1 to 4] or \
              [\"main\", N]"
         ),
@@ -718,6 +724,7 @@ fn planner_spot_name(spot: PlannerSpot) -> String {
         PlannerSpot::Close => "close".into(),
         PlannerSpot::Pencil => "pencil".into(),
         PlannerSpot::Copy => "copy".into(),
+        PlannerSpot::Export => "export".into(),
         PlannerSpot::Delete => "delete".into(),
         PlannerSpot::Trees => "trees".into(),
         PlannerSpot::Entities => "entities".into(),
@@ -737,7 +744,7 @@ fn planner_spot_name(spot: PlannerSpot) -> String {
     }
 }
 
-/// A `book` step's part: a word ("close", "pencil", "copy", "delete", "back", "confirm", "list", "grid", "slots", "name" or
+/// A `book` step's part: a word ("close", "pencil", "copy", "export", "delete", "back", "confirm", "list", "grid", "slots", "name" or
 /// "text"), or a pair `["word", N]`: "icon" with 1 to 4, and "page" and "main" with a number from 1.
 fn book_spot(value: &Value) -> Result<BookSpot> {
     let (word, number) = match value {
@@ -754,6 +761,7 @@ fn book_spot(value: &Value) -> Result<BookSpot> {
         ("close", None) => BookSpot::Close,
         ("pencil", None) => BookSpot::Pencil,
         ("copy", None) => BookSpot::Copy,
+        ("export", None) => BookSpot::Export,
         ("delete", None) => BookSpot::Delete,
         ("back", None) => BookSpot::Back,
         ("confirm", None) => BookSpot::Confirm,
@@ -766,7 +774,7 @@ fn book_spot(value: &Value) -> Result<BookSpot> {
         ("page", Some(n)) if n >= 1 => BookSpot::Page(n as u32),
         ("main", Some(n)) if n >= 1 => BookSpot::Main(n as u32),
         _ => bail!(
-            "book needs close, pencil, copy, delete, back, confirm, list, grid, slots, name or text, or [\"icon\", 1 to 4], \
+            "book needs close, pencil, copy, export, delete, back, confirm, list, grid, slots, name or text, or [\"icon\", 1 to 4], \
              [\"page\", N] or [\"main\", N]"
         ),
     })
@@ -778,6 +786,7 @@ fn book_spot_name(spot: BookSpot) -> String {
         BookSpot::Close => "close".into(),
         BookSpot::Pencil => "pencil".into(),
         BookSpot::Copy => "copy".into(),
+        BookSpot::Export => "export".into(),
         BookSpot::Delete => "delete".into(),
         BookSpot::Back => "back".into(),
         BookSpot::Confirm => "confirm".into(),
@@ -1629,7 +1638,7 @@ mod tests {
         let text = r#"{"steps": [
             {"book": "pencil"}, {"book": "delete"}, {"book": "back"}, {"book": "confirm"},
             {"book": "list"}, {"book": "grid"}, {"book": "slots"}, {"book": "name"}, {"book": "text"},
-            {"book": ["icon", 4]}, {"book": ["page", 3]}, {"book": ["main", 10]}, {"book": "close"}, {"book": "copy"}
+            {"book": ["icon", 4]}, {"book": ["page", 3]}, {"book": ["main", 10]}, {"book": "close"}, {"book": "copy"}, {"book": "export"}
         ]}"#;
         let script = Script::parse(text).unwrap();
         assert_eq!(
@@ -1649,6 +1658,7 @@ mod tests {
                 Step::Book(BookSpot::Main(10)),
                 Step::Book(BookSpot::Close),
                 Step::Book(BookSpot::Copy),
+                Step::Book(BookSpot::Export),
             ]
         );
         assert_eq!(Step::Book(BookSpot::Page(3)).to_string(), "book page 3");
