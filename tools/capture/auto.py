@@ -344,6 +344,14 @@ def judge(case, before, after, log_text):
         if got != want:
             reasons.append(f"filter {slot}: {got!r}, expected {want!r}")
 
+    # The blueprints, planners and books in the main inventory after the script: each named slot's text (the capture
+    # mod's plan_text, a book with its pages), or null for none.
+    got_plans = after.get("plans") or {}
+    for slot, want in (expect.get("plans") or {}).items():
+        got = got_plans.get(str(slot))
+        if got != want:
+            reasons.append(f"plan {slot}: {got!r}, expected {want!r}")
+
     # The character's crafting queue after the script: the whole list, in order, as [NAME, COUNT, PREREQUISITE]
     # (the entry being made first). An empty queue arrives as [] or {}.
     if "queue" in expect:
@@ -837,6 +845,13 @@ def self_test():
     assert judge(filters_want, reply(), wrong_filter, started) == ["filter 4: 'wood', expected None"]
     assert judge(filters_want, reply(), dict(reply(), filters=[]), started) == [
         "filter 3: None, expected 'burner-mining-drill'"]
+    # Plans: the named slot's blueprint, planner or book as text, or null for none.
+    plans_want = {"expect": {"plans": {"1": "blueprint-book[*blueprint:Belts, -, upgrade-planner]", "2": None}}}
+    plans_got = {"1": "blueprint-book[*blueprint:Belts, -, upgrade-planner]"}
+    assert judge(plans_want, reply(), dict(reply(), plans=plans_got), started) == []
+    assert judge(plans_want, reply(), dict(reply(), plans=dict(plans_got, **{"2": "blueprint"})), started) == [
+        "plan 2: 'blueprint', expected None"]
+    assert len(judge(plans_want, reply(), dict(reply(), plans=[]), started)) == 1
     # The crafting queue is the whole list, in order: name, count and prerequisite each count; empty is [] or {}.
     queue_want = {"expect": {"queue": [["iron-gear-wheel", 1, True], ["transport-belt", 1, False]]}}
     queue_got = [["iron-gear-wheel", 1, True], ["transport-belt", 1, False]]

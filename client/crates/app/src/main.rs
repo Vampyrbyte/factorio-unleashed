@@ -481,6 +481,8 @@ struct App {
     /// The book a page window opened from a book goes back to when it closes (see `page_back`). It stays while the
     /// character's window waits for the book, and goes when the book window closes.
     book_back: Option<book_window::BookRef>,
+    /// The main inventory's item the open blueprint, planner or book window shows (see `book_window::follow`).
+    window_item: Option<book_window::Followed>,
     /// The view the book window was last shown in: the next book opens in it.
     book_view: book_window::View,
     /// The book window's quads, drawn again each frame while it is open.
@@ -776,6 +778,7 @@ impl App {
             book: None,
             book_ask: None,
             book_back: None,
+            window_item: None,
             book_view: book_window::View::List,
             book_quads: Vec::new(),
             book_touch: None,
@@ -2682,6 +2685,7 @@ impl App {
         self.log_tip(tip_target.as_ref().map(|target| target.subject.clone()));
         // A slider drag sends the size under the pointer, before the window is drawn with it.
         self.slide_frame();
+        self.window_follow();
         // The blueprint window's requests and answers come first: the signal picker hangs on it.
         self.blueprint_frame();
         // The picker is dropped when its window is gone, and its lists are kept, before the frame is drawn.
@@ -5373,7 +5377,9 @@ impl App {
         if !book_window::answer_taken(Some(pending.q), info.q) {
             return;
         }
-        let info = *info;
+        // The answer is for the slot asked for, which may have moved on since (see `window_follow`).
+        let mut info = *info;
+        info.slot = pending.book.slot;
         let slot = info.slot;
         // A window of another book (a book asked for from the inventory while one is open) is replaced by the answer's.
         let here = self.book.as_ref().is_some_and(|open| {
@@ -5405,6 +5411,34 @@ impl App {
         }
         if self.game.as_ref().is_some_and(|g| g.area.book && g.area.slot == slot) {
             self.blueprint_send(Command::BlueprintLook { slot });
+        }
+    }
+
+    /// Keeps the open blueprint, planner or book window, and the book to go back to, on their item when the inventory is
+    /// sorted under them (see `book_window::follow`).
+    fn window_follow(&mut self) {
+        let slot = (self.book.as_ref().map(|open| open.slot))
+            .or_else(|| self.blueprint.as_ref().map(|open| open.slot))
+            .or_else(|| self.planner.as_ref().map(|open| open.slot))
+            .or_else(|| self.book_back.as_ref().map(|book| book.slot))
+            .filter(|slot| *slot > 0);
+        let (Some(slot), Some(game)) = (slot, self.game.as_ref()) else {
+            self.window_item = None;
+            return;
+        };
+        let now = book_window::follow(&mut self.window_item, slot, &game.world.main_numbers);
+        if now == slot {
+            return;
+        }
+        let slots = [
+            self.book.as_mut().map(|open| &mut open.slot),
+            self.blueprint.as_mut().map(|open| &mut open.slot),
+            self.planner.as_mut().map(|open| &mut open.slot),
+            self.book_back.as_mut().map(|book| &mut book.slot),
+            self.book_ask.as_mut().map(|ask| &mut ask.book.slot),
+        ];
+        for at in slots.into_iter().flatten().filter(|at| **at == slot) {
+            *at = now;
         }
     }
 
@@ -5549,14 +5583,20 @@ impl App {
     }
 
     /// A left click on an empty main slot with a kept library stack in the hand puts the stack there (`BlueprintPut` with
-    /// `to`) and empties the hand. True when the click was that.
+    /// `to`) and empties the hand. On a slot with another blueprint, planner or book the two change places, and the
+    /// answer's clip says what the hand holds then. True when the click was one of these.
     fn library_to_slot(&mut self, slot: u32) -> bool {
         let empty = self.game.as_ref().is_some_and(|g| {
             (slot as usize).checked_sub(1).and_then(|i| g.world.main_slots.get(i)).is_some_and(Option::is_none)
         });
+        let swap = self.main_planner_kind(slot).is_some();
         let Some(game) = self.game.as_mut() else { return false };
-        if !empty || !game.area.keep || game.area.slot != -1 || game.area.held.is_none() {
+        if !(empty || swap) || !game.area.keep || game.area.slot != -1 || game.area.held.is_none() {
             return false;
+        }
+        if swap {
+            self.blueprint_send(Command::BlueprintPut { to: Some(slot) });
+            return true;
         }
         game.area.forget();
         game.hand.clear();

@@ -231,6 +231,32 @@ pub struct Open {
     pub question_w: f64,
 }
 
+/// The item an open blueprint, planner or book window shows, by its main slot and the game's number for it, so that the
+/// window follows it when the inventory is sorted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Followed {
+    slot: i32,
+    number: u64,
+}
+
+/// The slot the window's item is in now: `slot` is where the window has it, `numbers` the main inventory's (slot, number)
+/// pairs. What was followed is kept in `followed`, set anew when the window shows another slot. The slot stays when the
+/// item has no number or isn't in the inventory any more.
+pub fn follow(followed: &mut Option<Followed>, slot: i32, numbers: &[(u32, u64)]) -> i32 {
+    let at = |number: u64| numbers.iter().find(|(_, n)| *n == number).and_then(|(s, _)| i32::try_from(*s).ok());
+    if let Some(was) = followed.filter(|f| f.slot == slot)
+        && let Some(now) = at(was.number)
+    {
+        *followed = Some(Followed { slot: now, number: was.number });
+        return now;
+    }
+    *followed = numbers
+        .iter()
+        .find(|(s, _)| i32::try_from(*s) == Ok(slot))
+        .map(|(_, number)| Followed { slot, number: *number });
+    slot
+}
+
 /// A book as the client asks for it again: its main slot, its path and the names of the books above it (see
 /// [`Open::names`]). A page window goes back to its book with one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1762,6 +1788,21 @@ mod tests {
     fn asking(mut open: Open) -> Open {
         open.asking = true;
         open
+    }
+
+    #[test]
+    fn a_window_follows_its_item_when_the_inventory_is_sorted() {
+        let mut followed = None;
+        assert_eq!(follow(&mut followed, 2, &[(1, 50), (2, 77)]), 2);
+        assert_eq!(follow(&mut followed, 2, &[(1, 50), (2, 60), (3, 77)]), 3, "another one was sorted before it");
+        assert_eq!(follow(&mut followed, 3, &[(1, 77)]), 1);
+        // The item is gone: the slot stays, and what is there now is followed.
+        assert_eq!(follow(&mut followed, 1, &[(1, 90)]), 1);
+        assert_eq!(follow(&mut followed, 1, &[(4, 90)]), 4);
+        // A window of another slot, and one without numbers.
+        assert_eq!(follow(&mut followed, 2, &[(2, 60), (4, 90)]), 2);
+        assert_eq!(follow(&mut followed, 2, &[]), 2);
+        assert_eq!(followed, None);
     }
 
     #[test]

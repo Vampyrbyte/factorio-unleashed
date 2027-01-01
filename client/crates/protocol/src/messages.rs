@@ -1049,11 +1049,13 @@ pub enum ServerMsg {
     },
     /// `slots`: the main inventory's slots in order (None empty), when the message has `main`; the trash slots
     /// the same when it has `trash`; and the main inventory's slot filters (`fl`: slot, item and quality), empty when
-    /// there are none.
+    /// there are none. `numbers` (`num`) has the game's own number of each blueprint, planner and book in the main
+    /// inventory, `(slot 1-based, number)`: it stays the item's when the inventory is sorted.
     Slots {
         main: Option<Vec<Option<(ItemId, u32)>>>,
         trash: Option<Vec<Option<(ItemId, u32)>>>,
         filters: Vec<(u32, ItemId)>,
+        numbers: Vec<(u32, u64)>,
     },
     /// `rdet`: one part of the hand-craftable recipes, `part` counting from 1 of `parts`.
     RecipeDetails {
@@ -1402,6 +1404,10 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
                 main: main_slots(&v, "main"),
                 trash: main_slots(&v, "trash"),
                 filters: slot_filters(&v),
+                numbers: array(&v, "num")
+                    .iter()
+                    .filter_map(|n| Some((u32::try_from(n.get(0)?.as_u64()?).ok()?, n.get(1)?.as_u64()?)))
+                    .collect(),
             },
             "mv" => {
                 let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(1) as u32;
@@ -3331,7 +3337,7 @@ mod tests {
         let env =
             parse_line(r#"{"t":"slots","l":{"main":[["iron-plate",50],0,["copper-cable",7,"rare"]],"guns":[0]}}"#)
                 .unwrap();
-        let ServerMsg::Slots { main, trash, filters } = env.msg else { panic!("not slots") };
+        let ServerMsg::Slots { main, trash, filters, .. } = env.msg else { panic!("not slots") };
         let want = vec![Some((ItemId::normal("iron-plate"), 50)), None, Some((ItemId::new("copper-cable", "rare"), 7))];
         assert_eq!((main, trash, filters.len()), (Some(want), None, 0));
         let env = parse_line(r#"{"t":"slots","l":{}}"#).unwrap();
@@ -3572,8 +3578,11 @@ mod tests {
 
     #[test]
     fn slots_gives_the_trash_and_the_filters_when_they_are_there() {
-        let line = r#"{"t":"slots","l":{"main":[0],"trash":[["stone",20],0]},"fl":[[1,"iron-plate"],[4,"coal"],"bad",[0,"x"]]}"#;
-        let ServerMsg::Slots { main, trash, filters } = parse_line(line).unwrap().msg else { panic!("not slots") };
+        let line = r#"{"t":"slots","l":{"main":[0],"trash":[["stone",20],0]},"fl":[[1,"iron-plate"],[4,"coal"],"bad",[0,"x"]],"num":[[1,77],"bad",[2]]}"#;
+        let ServerMsg::Slots { main, trash, filters, numbers } = parse_line(line).unwrap().msg else {
+            panic!("not slots")
+        };
+        assert_eq!(numbers, [(1, 77)]);
         assert_eq!(main, Some(vec![None]));
         assert_eq!(trash, Some(vec![Some((ItemId::normal("stone"), 20)), None]));
         assert_eq!(

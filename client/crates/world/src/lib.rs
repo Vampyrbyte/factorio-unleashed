@@ -427,6 +427,8 @@ pub struct World {
     pub trash_slots: Vec<Option<(ItemId, u32)>>,
     /// The main inventory's slot filters (`slots`' `fl`): (slot 1-based, item and quality).
     pub main_filters: Vec<(u32, ItemId)>,
+    /// The game's numbers of the main inventory's blueprints, planners and books (`slots`' `num`): (slot 1-based, number).
+    pub main_numbers: Vec<(u32, u64)>,
     /// The character's guns and their ammo (`guns`); None until the bridge sends them, and after a new session.
     pub guns: Option<Guns>,
     /// The open machine screen (`gui`), the last one the bridge sent; None when none is open. A `closed` for its
@@ -511,6 +513,7 @@ impl Default for World {
             main_slots: Vec::new(),
             trash_slots: Vec::new(),
             main_filters: Vec::new(),
+            main_numbers: Vec::new(),
             guns: None,
             screen: None,
             recipes: Vec::new(),
@@ -753,10 +756,11 @@ impl World {
                 self.quickbar_pages = pages.clone();
             }
             // The filters come with the main inventory, and replace the old ones whenever it is there (none sent: none).
-            ServerMsg::Slots { main, trash, filters } => {
+            ServerMsg::Slots { main, trash, filters, numbers } => {
                 if let Some(main) = main {
                     self.main_slots = main.clone();
                     self.main_filters = filters.clone();
+                    self.main_numbers = numbers.clone();
                 }
                 if let Some(trash) = trash {
                     self.trash_slots = trash.clone();

@@ -2012,6 +2012,76 @@ local function remove_all_qualities(inventory, name)
   end
 end
 
+-- The stack one entry of a setup's "plans" describes, written to `stack` (an empty slot). An entry is {"item": NAME} with,
+-- each optional, "label", "entities" ([[NAME, DX, DY, DIR], ...], a blueprint's), "filters" ([NAME, ...], a
+-- deconstruction planner's entities), "maps" ([[FROM, TO], ...], an upgrade planner's) and "pages" (a book's entries, in
+-- order; `false` leaves a place empty). What can't be set is added to `missing` as "plan NAME".
+local function write_plan(stack, plan, missing)
+  local ok = pcall(function()
+    assert(stack.set_stack { name = tostring(plan.item) })
+    if plan.label then stack.label = tostring(plan.label) end
+    if plan.entities then
+      local list = {}
+      for i, b in ipairs(plan.entities) do
+        list[i] = { entity_number = i, name = b[1], position = { b[2], b[3] }, direction = b[4] }
+      end
+      stack.set_blueprint_entities(list)
+    end
+    for i, name in ipairs(plan.filters or {}) do stack.set_entity_filter(i, name) end
+    for i, map in ipairs(plan.maps or {}) do
+      stack.set_mapper(i, "from", { type = "entity", name = map[1] })
+      stack.set_mapper(i, "to", { type = "entity", name = map[2] })
+    end
+  end)
+  if not ok then missing[#missing + 1] = "plan " .. tostring(plan.item) end
+  if not (ok and plan.pages) then return end
+  local pages = stack.get_inventory(defines.inventory.item_main)
+  local one = game.create_inventory(1)
+  local gaps = {}
+  for i, page in ipairs(plan.pages) do
+    one.clear()
+    if page then
+      write_plan(one[1], page, missing)
+    else
+      -- An empty blueprint keeps the place until the later pages are in.
+      one[1].set_stack { name = "blueprint" }
+      gaps[#gaps + 1] = i
+    end
+    if pages.insert(one[1]) ~= 1 then missing[#missing + 1] = "page " .. i end
+  end
+  for _, i in ipairs(gaps) do pages[i].clear() end
+  one.destroy()
+  stack.active_index = 1
+end
+
+-- Puts a setup's "plans" into the first empty slots of the inventory, in order (see write_plan).
+local function add_plans(inventory, plans, missing)
+  for _, plan in ipairs(plans or {}) do
+    local stack = inventory.find_empty_stack()
+    if stack then write_plan(stack, plan, missing) else missing[#missing + 1] = "plan " .. tostring(plan.item) end
+  end
+end
+
+-- A blueprint, planner or book as text: NAME, ":" and its label when it has one, and for a book its pages in "[", "]",
+-- ", " between them, its own icons before them as " +NAME", "-" an empty place and "*" before the active page. Nil for
+-- any other item.
+local function plan_text(stack)
+  if not (stack.is_blueprint or stack.is_blueprint_book or stack.is_deconstruction_item or stack.is_upgrade_item) then
+    return nil
+  end
+  local text = stack.name
+  if stack.label then text = text .. ":" .. stack.label end
+  if not stack.is_blueprint_book then return text end
+  -- A book's own icons only: a blueprint without any gives its contents' ones.
+  for _, icon in ipairs(stack.preview_icons or {}) do text = text .. " +" .. icon.signal.name end
+  local pages, list = stack.get_inventory(defines.inventory.item_main), {}
+  for i = 1, #pages do
+    local page = pages[i].valid_for_read and plan_text(pages[i]) or "-"
+    list[i] = (stack.active_index == i and "*" or "") .. page
+  end
+  return text .. "[" .. table.concat(list, ", ") .. "]"
+end
+
 local function insert_items(e, list, missing)
   for _, it in ipairs(list or {}) do
     local stack = stack_of(it)
@@ -2483,6 +2553,7 @@ end
 -- half a tile of where the setup ran (keep_health). It ends when the character moves, dies or another setup runs.
 -- A setup without a character (an earlier case died) is refused: its respawn is asked for (ticks_to_respawn 1),
 -- and the reply says to run the case again.
+-- "plans": [PLAN, ...] puts blueprints, planners and books into the main inventory after the items (see write_plan).
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   storage.blasts = nil -- an earlier case's explosives that are still to come
@@ -2535,6 +2606,7 @@ local function play_setup(msg)
       missing[#missing + 1] = item_label(stack.name, stack.quality)
     end
   end
+  add_plans(inventory, msg.plans, missing)
   if msg.items ~= nil then
     -- A setup with items starts the character's trash empty and with no slot filters, as the window's cases need.
     local trash = player.character and player.character.get_inventory(defines.inventory.character_trash)
@@ -2648,16 +2720,19 @@ local function quickbar_state(player)
 end
 
 -- The character's trash contents as {LABEL: COUNT}, its main inventory's filled slots as {"N": [LABEL, COUNT]}, and the
--- main inventory's slot filters as {"N": LABEL} (filtered slots only; see item_label). Read by pcall where the game may
--- refuse.
+-- main inventory's slot filters as {"N": LABEL} (filtered slots only; see item_label), and its blueprints, planners and
+-- books as {"N": TEXT} (see plan_text). Read by pcall where the game may refuse.
 local function inventory_state(player)
   local character = player.character
-  local trash, slots, filters = {}, {}, {}
+  local trash, slots, filters, plans = {}, {}, {}, {}
   local main = character and character.get_main_inventory()
   if main then
     for i = 1, #main do
       local stack = main[i]
-      if stack.valid_for_read then slots[tostring(i)] = { item_label(stack.name, stack.quality), stack.count } end
+      if stack.valid_for_read then
+        slots[tostring(i)] = { item_label(stack.name, stack.quality), stack.count }
+        plans[tostring(i)] = plan_text(stack)
+      end
       local okf, filter = pcall(main.get_filter, i)
       if okf and filter then
         local name = filter_name(filter)
@@ -2673,7 +2748,7 @@ local function inventory_state(player)
       trash[label] = (trash[label] or 0) + it.count
     end
   end
-  return trash, slots, filters
+  return trash, slots, filters, plans
 end
 
 -- The chest at the tile (x, y) as its filled slots {"N": [NAME, COUNT]} and its limit: get_bar() - 1, the slots that
@@ -2961,7 +3036,7 @@ local function state(msg)
   if slot and slot.valid_for_read then gun = slot.name end
   local unit = character and character.unit_number or 0
   local quickbar, quickbar_pages = quickbar_state(player)
-  local trash, slots, filters = inventory_state(player)
+  local trash, slots, filters, plans = inventory_state(player)
   -- The chest at [dx, dy] of the request, when it is asked for: its slots and its limit.
   local chest_slots, chest_bar
   if type(msg.chest) == "table" then
@@ -2980,7 +3055,7 @@ local function state(msg)
     machine_slots = machine_slots, machine_recipe = machine_recipe, machine_settings = machine_settings,
     machine_grid = machine_grid, machine_requests = machine_requests,
     character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages, trash = trash, slots = slots,
-    filters = filters, queue = queue_state(character), chest_slots = chest_slots, chest_bar = chest_bar,
+    filters = filters, plans = plans, queue = queue_state(character), chest_slots = chest_slots, chest_bar = chest_bar,
     -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.
     stands = character and { dx = round256(character.position.x - cx), dy = round256(character.position.y - cy) } or nil,
   }
