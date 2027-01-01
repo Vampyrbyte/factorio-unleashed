@@ -54,6 +54,7 @@ mod request;
 mod settings;
 mod smoke;
 mod stats;
+mod string_window;
 mod terrain;
 mod text_field;
 mod tooltip;
@@ -97,7 +98,7 @@ use death_screen::{Change, DeathScreen};
 use floor_brush::FloorVerdict;
 use game::{Game, blueprint_things, clip_has_rails, pose_velocity, slots_of};
 use hand::{Hand, Slot, count, footprint};
-use input_script::{ClickKey, ComparatorSpot, Script, SettingSpot, Step};
+use input_script::{ClickKey, ComparatorSpot, Script, SettingSpot, Step, StringSpot};
 use keybinds::{AltKey, Control, Input, Keybinds, Mods, is_bound_input};
 use machine::{Accept, Kind, Machine};
 use placement::Preview;
@@ -490,6 +491,14 @@ struct App {
     book_view: book_window::View,
     /// The book window's quads, drawn again each frame while it is open.
     book_quads: Vec<UiQuad>,
+    /// The string window (an export's text, see `string_window`), while it is open: over the window it came from.
+    string: Option<string_window::Open>,
+    /// The string window's request on its way: its window opens with the answer for its number.
+    string_ask: Option<StringAsk>,
+    /// The string window's quads, drawn again each frame while it is open.
+    string_quads: Vec<UiQuad>,
+    /// The clipboard of the string windows under a script (the system's is not used while a script runs).
+    script_clipboard: String,
     /// A click on the open book's own main slot, with the `slots` count when it was made: the book is asked for again
     /// once a later `slots` has come (see `book_window::slots_changed`).
     book_touch: Option<u64>,
@@ -571,6 +580,13 @@ struct PlannerAsk {
 struct BookAsk {
     q: u32,
     book: book_window::BookRef,
+}
+
+/// The string window's request on its way: its number and the kind of window it opens (its title and its log word).
+#[derive(Debug, Clone)]
+struct StringAsk {
+    q: u32,
+    kind: string_window::Kind,
 }
 
 /// The hit that is over a book window's part a script names, as `open` has it now: the dialog's parts while the dialog is
@@ -784,6 +800,10 @@ impl App {
             window_item: None,
             book_view: book_window::View::List,
             book_quads: Vec::new(),
+            string: None,
+            string_ask: None,
+            string_quads: Vec::new(),
+            script_clipboard: String::new(),
             book_touch: None,
             notice: None,
             chest_aiming: false,
@@ -1051,6 +1071,8 @@ impl App {
             Step::Blueprint(spot) => self.script_blueprint(spot),
             Step::Planner(spot) => self.script_planner(spot),
             Step::Book(spot) => self.script_book(spot),
+            Step::String(spot) => self.script_string(spot),
+            Step::Clipboard(text) => self.script_clipboard = text,
             Step::GroupField(spot) => self.script_group_field(spot),
             Step::Group(name, act) => self.script_group(&name, act),
             Step::Setting(spot) => self.script_setting(spot),
@@ -3001,6 +3023,8 @@ impl App {
                 self.planner_quads.clear();
                 let book_was = !self.book_quads.is_empty();
                 self.book_quads.clear();
+                let string_was = !self.string_quads.is_empty();
+                self.string_quads.clear();
                 let cursor = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
                 // The dialog's quality bar takes the mouse before the picker under it (its open list is over the grid).
                 let request_bar_hit = match (self.request.as_ref(), request_view.as_ref(), cursor) {
@@ -3134,6 +3158,14 @@ impl App {
                         &mut self.book_quads,
                     );
                 }
+                // The string window lies over the windows it came from, and under the pickers and the notice.
+                if let (Some(open), Some(gui), Some(words)) = (self.string.as_ref(), game.gui_db(), game.words()) {
+                    let size = renderer.size();
+                    let scale = window.scale_factor();
+                    let hit = cursor.and_then(|p| open.hit(p, size, scale));
+                    let place = open.window(size, scale);
+                    string_window::draw(ui, renderer, gui, words, open, place, hit, &mut self.string_quads);
+                }
                 if let (Some(notice), Some(gui)) = (self.notice.as_ref(), game.gui_db()) {
                     ui::draw_notice(
                         ui,
@@ -3148,6 +3180,7 @@ impl App {
                 changed |= blueprint_was || !self.blueprint_quads.is_empty();
                 changed |= planner_was || !self.planner_quads.is_empty();
                 changed |= book_was || !self.book_quads.is_empty();
+                changed |= string_was || !self.string_quads.is_empty();
                 changed |= dialog_was
                     || !self.request_quads.is_empty()
                     || !self.request_list.is_empty()
@@ -3392,6 +3425,7 @@ impl App {
                         self.blueprint_quads.as_slice(),
                         self.planner_quads.as_slice(),
                         self.book_quads.as_slice(),
+                        self.string_quads.as_slice(),
                         self.picker_window.quads(),
                         self.request_window.quads(),
                         self.request_quads.as_slice(),
@@ -3765,6 +3799,10 @@ impl App {
     /// What the mouse is over, for its info box: nothing while an item is in the hand. With the character window
     /// open, its slots, recipes and group tabs; else the queue's entries and the bar's filled slots.
     fn tooltip_target(&self) -> Option<tooltip::Target> {
+        // The string window has none, and the windows under it don't show theirs through it.
+        if self.string.is_some() {
+            return None;
+        }
         // The blueprint window has its own tooltips, asked before the checks for the hand's item and the dialogs.
         if self.blueprint.is_some() {
             return if self.cursor_inside { self.blueprint_target((self.cursor.x, self.cursor.y)) } else { None };
@@ -4585,6 +4623,8 @@ impl App {
         });
         if gone {
             self.blueprint_ask = None;
+            self.string_ask = None;
+            self.end_string();
             self.end_blueprint();
             self.end_planner();
             self.end_book();
@@ -4608,6 +4648,7 @@ impl App {
         self.blueprint_open_when_ready();
         self.planner_frame();
         self.book_frame();
+        self.string_frame();
         // The name and the green button's word are measured as soon as the window and its fonts are there, so that a
         // click before the first drawn frame counts (see `Open::measure`).
         let game = self.game.as_ref();
@@ -4805,6 +4846,10 @@ impl App {
             }
             BlueprintOutcome::OpenPicker(index) => {
                 self.blueprint_picker(&open, index);
+                self.blueprint = Some(open);
+            }
+            BlueprintOutcome::Export => {
+                self.string_request(string_window::Kind::BlueprintExport, open.slot, open.path.clone());
                 self.blueprint = Some(open);
             }
             BlueprintOutcome::Close(command) => {
@@ -5139,6 +5184,15 @@ impl App {
                 self.blueprint_send(Command::BlueprintDelete { slot: open.slot, path: open.path.clone() });
                 self.planner_back();
             }
+            PlannerOutcome::Export => {
+                let kind = if open.is_upgrade() {
+                    string_window::Kind::UpgradeExport
+                } else {
+                    string_window::Kind::DeconstructionExport
+                };
+                self.string_request(kind, open.slot, open.path.clone());
+                self.planner = Some(open);
+            }
             PlannerOutcome::Close => self.planner_back(),
         }
     }
@@ -5419,6 +5473,134 @@ impl App {
         }
     }
 
+    /// Whether a blueprint, planner or book window is open: the string window lies over one of them.
+    fn window_below(&self) -> bool {
+        self.blueprint.is_some() || self.planner.is_some() || self.book.is_some()
+    }
+
+    /// Asks the bridge for the export string of the blueprint, planner or book at `slot` and `path` (`bp_get`, with a new
+    /// request number). The string window of `kind` opens with the answer for that number.
+    fn string_request(&mut self, kind: string_window::Kind, slot: i32, path: Vec<u32>) {
+        let q = self.next_request();
+        self.string_ask = Some(StringAsk { q, kind });
+        self.blueprint_send(Command::StringGet { q, slot, path });
+    }
+
+    /// The string window's share of a frame: it closes with the window it lies over, and an answer (`bp_get`) for its
+    /// request opens it with the text. An answer without a text, or for another request, opens nothing, and the log says so.
+    fn string_frame(&mut self) {
+        if self.string.is_some() && !self.window_below() {
+            self.end_string();
+        }
+        let Some(info) = self.game.as_mut().and_then(|g| g.take_string()) else { return };
+        let Some(ask) = self.string_ask.take() else {
+            log::info!("string: answer {} has no request, so no window opens", info.q);
+            return;
+        };
+        if ask.q != info.q {
+            log::info!("string: answer {} is not the request {}, so it opens nothing", info.q, ask.q);
+            self.string_ask = Some(ask);
+            return;
+        }
+        let Some(text) = info.text else {
+            log::info!("string: error: no string in slot {}, so no window opens", info.slot);
+            return;
+        };
+        if !self.window_below() {
+            log::info!("string: no window is open to lie over, so no window opens");
+            return;
+        }
+        let font = self.game.as_ref().and_then(|g| g.gui_db()).and_then(string_window::text_font);
+        let (Some(ui), Some(font)) = (self.ui.as_mut(), font) else {
+            log::info!("string: error: the interface isn't ready, so no window opens");
+            return;
+        };
+        let step = string_window::line_step(font);
+        let open = string_window::Open::new(ask.kind, text, |c| string_window::char_width(ui, font, c), step);
+        log::info!("string: opened {}, {} bytes", ask.kind.log_name(), open.text.len());
+        self.string = Some(open);
+    }
+
+    /// Copies a string window's text as its Copy does: to the script's clipboard while a script runs, else to the system's
+    /// (when the window has one). Logs the size and the digest of what was copied.
+    fn string_copy(&mut self, text: &str) {
+        if self.script.is_some() {
+            self.script_clipboard = text.to_string();
+        } else if let Some(clipboard) = self.clipboard.as_ref() {
+            clipboard.write(text.to_string());
+        } else {
+            log::info!("string: error: no system clipboard, so nothing is copied");
+            return;
+        }
+        log::info!("string: copied {} bytes, {}", text.len(), string_window::digest(text));
+    }
+
+    /// Closes the string window, when it is open, and logs it. The window below stays.
+    fn end_string(&mut self) {
+        if self.string.take().is_some() {
+            log::info!("string: closed");
+        }
+    }
+
+    /// The string window's share of an input, while it is open: a press goes to its buttons, the wheel scrolls its lines,
+    /// and a key closes it (Escape, or the open-character key) or copies (Ctrl + C). Nothing else hears the input.
+    fn string_take(&mut self, input: Input, mods: Mods) {
+        let Some(mut open) = self.string.take() else { return };
+        let outcome = match input {
+            Input::Mouse(button) => {
+                let point = (self.cursor.x, self.cursor.y);
+                let hit = self.screen_scale().and_then(|(size, scale)| open.hit(point, size, scale));
+                open.press(hit, button)
+            }
+            Input::WheelUp | Input::WheelDown => {
+                // Wheel up is negative for the window's scroll (see `book_take`).
+                open.wheel(-request::notch(input == Input::WheelDown));
+                string_window::Outcome::Nothing
+            }
+            Input::Key(code) => {
+                let key = if code == KeyCode::Escape || self.keybinds.pressed(Control::OpenCharacter, input, mods) {
+                    string_window::Key::Close
+                } else if code == KeyCode::KeyC && mods.control {
+                    string_window::Key::Copy
+                } else {
+                    string_window::Key::Other
+                };
+                open.key(key)
+            }
+            _ => string_window::Outcome::Nothing,
+        };
+        self.string_outcome(open, outcome);
+    }
+
+    /// What the string window does with its outcome: it stays, copies (and stays), or closes (only it).
+    fn string_outcome(&mut self, open: string_window::Open, outcome: string_window::Outcome) {
+        match outcome {
+            string_window::Outcome::Nothing => self.string = Some(open),
+            string_window::Outcome::Copy => {
+                self.string_copy(&open.text);
+                self.string = Some(open);
+            }
+            string_window::Outcome::Close => log::info!("string: closed"),
+        }
+    }
+
+    /// Puts the script's mouse over a part of the open string window (see `input_script::StringSpot`). Logs an error, and the
+    /// mouse stays, when the window is not open.
+    fn script_string(&mut self, spot: StringSpot) {
+        let Some(open) = self.string.as_ref() else {
+            log::info!("script: error: no string window is open, so its part isn't under the mouse");
+            return;
+        };
+        let Some((size, scale)) = self.screen_scale() else { return };
+        let hit = match spot {
+            StringSpot::Copy => string_window::Hit::Copy,
+            StringSpot::Close => string_window::Hit::Close,
+        };
+        let Some(rect) = open.part_rect(hit) else { return };
+        let place = open.window(size, scale);
+        self.script_at(blueprint_window::to_screen(place, rect));
+    }
+
     /// Keeps the open blueprint, planner or book window, and the book to go back to, on their item when the inventory is
     /// sorted under them (see `book_window::follow`).
     fn window_follow(&mut self) {
@@ -5691,6 +5873,10 @@ impl App {
                 self.book_view = view;
                 self.book = Some(open);
             }
+            BookOutcome::Export => {
+                self.string_request(string_window::Kind::BookExport, open.slot, open.path.clone());
+                self.book = Some(open);
+            }
         }
     }
 
@@ -5784,6 +5970,7 @@ impl App {
             || self.blueprint.is_some()
             || self.planner.is_some()
             || self.book.is_some()
+            || self.string.is_some()
     }
 
     /// Whether an open dialog has a field the keyboard is in, so that typed text goes to it.
@@ -5822,7 +6009,12 @@ impl App {
     /// Does an input the open dialogs take: a press (a click outside a dialog closes it), a wheel turn over the list, or
     /// a key. Escape closes; Return, and the open-character key for the "Set request", confirm. Backspace is `dialog_typed`'s.
     fn dialog_take(&mut self, input: Input, mods: Mods) {
-        // The blueprint window is asked first; its signal picker has everything while it is open.
+        // The string window lies over the others, so it is asked first.
+        if self.string.is_some() {
+            self.string_take(input, mods);
+            return;
+        }
+        // The blueprint window is asked next; its signal picker has everything while it is open.
         if self.blueprint.is_some() {
             self.blueprint_take(input, mods);
             return;
@@ -5893,6 +6085,10 @@ impl App {
     /// (E for the "Set request", which confirms) are left to `dialog_input`.
     fn dialog_typed(&mut self, code: Option<KeyCode>, text: Option<&str>) -> bool {
         if !self.dialog_open() {
+            return false;
+        }
+        // The string window's text can't be typed into: its keys go to `string_take`, and not to the windows under it.
+        if self.string.is_some() {
             return false;
         }
         // Backspace goes to the field, and a held one repeats, as in the crafting search.

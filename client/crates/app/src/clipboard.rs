@@ -6,14 +6,10 @@ use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::window::Window;
 
 /// The Wayland clipboard of the window's display. It runs on its own thread, and is dropped before the window.
-// ST2a and ST2b copy and paste through it.
-#[allow(dead_code)]
 pub struct Clipboard {
     inner: smithay_clipboard::Clipboard,
 }
 
-// ST2a and ST2b read and write it, with the string windows' Copy and Paste.
-#[allow(dead_code)]
 impl Clipboard {
     /// The clipboard of the window's Wayland display, or None (and a log line) when the window has no Wayland display.
     pub fn new(window: &Window) -> Option<Self> {
@@ -31,7 +27,8 @@ impl Clipboard {
         Some(Self { inner })
     }
 
-    /// The text on the clipboard, or None (and a log line) when it can't be read.
+    /// The text on the clipboard, or None (and a log line) when it can't be read. The import window's Paste reads it (ST2b).
+    #[allow(dead_code)]
     pub fn read(&self) -> Option<String> {
         match self.inner.load() {
             Ok(text) => Some(text),

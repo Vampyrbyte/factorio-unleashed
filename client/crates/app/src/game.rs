@@ -1470,10 +1470,7 @@ impl Game {
         self.hand.remember_slots(&slots_of(&self.world));
     }
 
-    /// Takes the string answer to `bp_get` once all its parts are in. Its window takes it (the export window and the
-    /// import window, ST2a and ST2b).
-    // ST2a and ST2b call it; nothing does yet.
-    #[allow(dead_code)]
+    /// Takes the string answer to `bp_get` once all its parts are in. The export window takes it.
     pub fn take_string(&mut self) -> Option<StringInfo> {
         self.string_info.take()
     }

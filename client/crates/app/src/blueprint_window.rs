@@ -330,6 +330,8 @@ pub enum Outcome {
     Refused { key: &'static str, number: i32 },
     /// Open the signal picker for the icon slot (1 to 4).
     OpenPicker(u32),
+    /// The export button: the string window of the blueprint opens (see `string_window`).
+    Export,
 }
 
 /// One component of the blueprint: an item of one quality, with its count over everything the blueprint holds (the
@@ -845,8 +847,8 @@ impl Open {
     }
 
     /// A header button. Copy and new contents need an icon and a grid that can be saved (see `refusal`); copy keeps the
-    /// blueprint and closes, new contents sends the save and then takes the blueprint tool for the slot. Upgrade,
-    /// parametrise and export do nothing yet.
+    /// blueprint and closes, new contents sends the save and then takes the blueprint tool for the slot. Export asks for
+    /// the string window. Upgrade and parametrise do nothing yet.
     pub fn button(&self, button: Button) -> Outcome {
         if self.waiting || self.asking {
             return Outcome::Nothing;
@@ -869,7 +871,8 @@ impl Open {
             Button::Delete => {
                 Outcome::Close(Some(Command::BlueprintDelete { slot: self.slot, path: self.path.clone() }))
             }
-            Button::Upgrade | Button::Parametrise | Button::Export => Outcome::Nothing,
+            Button::Export => Outcome::Export,
+            Button::Upgrade | Button::Parametrise => Outcome::Nothing,
         }
     }
 
@@ -1683,7 +1686,7 @@ fn kind_key(kind: Kind) -> &'static str {
 
 /// Whether a header button does nothing yet, so its picture is drawn in the disabled look.
 fn header_idle(button: Button) -> bool {
-    matches!(button, Button::Upgrade | Button::Parametrise | Button::Export)
+    matches!(button, Button::Upgrade | Button::Parametrise)
 }
 
 /// The name's font and its size in interface pixels: `heading-2`, or else the dialogs' title font at 15.
@@ -2665,7 +2668,8 @@ mod tests {
             open().button(Button::Delete),
             Outcome::Close(Some(Command::BlueprintDelete { slot: 3, path: Vec::new() }))
         );
-        assert_eq!(open().button(Button::Export), Outcome::Nothing);
+        assert_eq!(open().button(Button::Export), Outcome::Export, "export asks for the string window");
+        assert_eq!(open().button(Button::Upgrade), Outcome::Nothing);
     }
 
     #[test]
@@ -3217,7 +3221,7 @@ mod tests {
         assert!(!open.waiting, "a refusal sends nothing and waits for nothing");
         assert_eq!(open.button(Button::Copy), Outcome::Refused { key: INVALID_GRID, number: -2 });
         assert_eq!(open.button(Button::NewContents), Outcome::Refused { key: INVALID_GRID, number: -2 });
-        assert_eq!(open.button(Button::Export), Outcome::Nothing, "export is not refused");
+        assert_eq!(open.button(Button::Export), Outcome::Export, "export is not refused");
         open.grid.w.text = "3".into();
         open.grid.h.text = "3".into();
         open.toggle_grid();

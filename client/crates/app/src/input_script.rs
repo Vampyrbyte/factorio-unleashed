@@ -211,6 +211,13 @@ pub enum BookSpot {
     Main(u32),
 }
 
+/// The parts of an open string window a `string` step names: its "Copy" button and its close button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringSpot {
+    Copy,
+    Close,
+}
+
 /// The parts of an open planner window a `planner` step names: the header's close, pencil, copy and delete buttons, the
 /// tick box, the tabs, the switches' words and the drop-down, the dialog's name, text and confirm, the current tab's
 /// filter N, a mapping's side N ("from" or "to"), the character's main slot N, and, for the numbered parts, the dialog's
@@ -338,6 +345,12 @@ pub enum Step {
     /// Puts the mouse over a part of the open blueprint book window (see [`BookSpot`]). Does nothing, with an error in the
     /// log, while no such part is there.
     Book(BookSpot),
+    /// Puts the mouse over a part of the open string window (see [`StringSpot`]). Does nothing, with an error in the log,
+    /// while the window is not open.
+    String(StringSpot),
+    /// Sets the script's clipboard to this text: the string windows' Copy writes it, and their Paste reads it, while a
+    /// script runs (the system's clipboard is not used then).
+    Clipboard(String),
     /// Puts the mouse over a part of the open "Change logistic group" dialog (see [`GroupSpot`]).
     GroupField(GroupSpot),
     /// Puts the mouse over a group's row (`row`) or bin (`delete`) in the open group dialog. The group is named NAME: ""
@@ -425,6 +438,8 @@ impl fmt::Display for Step {
             Step::Blueprint(spot) => write!(f, "blueprint {}", blueprint_spot_name(*spot)),
             Step::Planner(spot) => write!(f, "planner {}", planner_spot_name(*spot)),
             Step::Book(spot) => write!(f, "book {}", book_spot_name(*spot)),
+            Step::String(spot) => write!(f, "string {}", string_spot_name(*spot)),
+            Step::Clipboard(text) => write!(f, "clipboard {text:?}"),
             Step::GroupField(spot) => write!(f, "group_field {}", group_spot_name(*spot)),
             Step::Quality(name) => write!(f, "quality {name}"),
             Step::Comparator(ComparatorSpot::Dropdown) => write!(f, "comparator open"),
@@ -777,6 +792,23 @@ fn book_spot_name(spot: BookSpot) -> String {
     }
 }
 
+/// A `string` step's part: "copy" or "close".
+fn string_spot(value: &Value) -> Result<StringSpot> {
+    Ok(match value.as_str() {
+        Some("copy") => StringSpot::Copy,
+        Some("close") => StringSpot::Close,
+        _ => bail!("string needs copy or close, not {value}"),
+    })
+}
+
+/// The word a string window's part is named by in the log.
+fn string_spot_name(spot: StringSpot) -> &'static str {
+    match spot {
+        StringSpot::Copy => "copy",
+        StringSpot::Close => "close",
+    }
+}
+
 /// A `group_field` step's part: "name", "multiplier" or "confirm".
 fn group_spot(value: &Value) -> Result<GroupSpot> {
     match value.as_str() {
@@ -942,6 +974,8 @@ fn parse_step(v: &Value) -> Result<Step> {
         "blueprint" => Step::Blueprint(blueprint_spot(value)?),
         "planner" => Step::Planner(planner_spot(value)?),
         "book" => Step::Book(book_spot(value)?),
+        "string" => Step::String(string_spot(value)?),
+        "clipboard" => Step::Clipboard(value.as_str().context("clipboard needs the text")?.to_string()),
         "group_field" => Step::GroupField(group_spot(value)?),
         "group" => {
             let pair = value.as_array().filter(|a| a.len() == 2).context("group needs [NAME, \"row\"|\"delete\"]")?;
@@ -1619,6 +1653,18 @@ mod tests {
         );
         assert_eq!(Step::Book(BookSpot::Page(3)).to_string(), "book page 3");
         assert_eq!(Step::Book(BookSpot::Delete).to_string(), "book delete");
+        // The string window's steps, and the script's clipboard.
+        let text = r#"{"steps": [{"string": "copy"}, {"string": "close"}, {"clipboard": "0eNp"}]}"#;
+        let script = Script::parse(text).unwrap();
+        assert_eq!(
+            script.steps,
+            vec![Step::String(StringSpot::Copy), Step::String(StringSpot::Close), Step::Clipboard("0eNp".into()),]
+        );
+        assert_eq!(Step::String(StringSpot::Copy).to_string(), "string copy");
+        assert_eq!(Step::Clipboard("0eNp".into()).to_string(), "clipboard \"0eNp\"");
+        for bad in [r#"{"steps": [{"string": "paste"}]}"#, r#"{"steps": [{"clipboard": 3}]}"#] {
+            assert!(Script::parse(bad).is_err(), "{bad}");
+        }
         for bad in [
             r#"{"steps": [{"book": "icon 2"}]}"#,
             r#"{"steps": [{"book": ["icon", 5]}]}"#,

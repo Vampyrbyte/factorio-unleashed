@@ -188,6 +188,8 @@ pub enum Outcome {
     Page(i32),
     /// The copy button: the book goes into the hand as a copy, and the window closes.
     Copy,
+    /// The export button: the book's string window opens (see `string_window`).
+    Export,
     /// The delete question's "Delete book": the book goes, and the window closes.
     Delete,
     /// "Confirm" of the dialog: the label to save, with its icons.
@@ -777,6 +779,7 @@ impl Open {
                 Outcome::Nothing
             }
             Some(Hit::Copy) if left => Outcome::Copy,
+            Some(Hit::Export) if left => Outcome::Export,
             Some(Hit::Delete) if left => {
                 self.asking = true;
                 Outcome::Nothing
@@ -1205,7 +1208,7 @@ fn header_look(hit: Hit) -> (&'static str, &'static str, bool) {
     match hit {
         Hit::Copy => ("tool_button", "copy", false),
         Hit::Upgrade => ("tool_button_green", "upgrade_blueprint", true),
-        Hit::Export => ("tool_button", "export", true),
+        Hit::Export => ("tool_button", "export", false),
         _ => ("tool_button_red", "trash", false),
     }
 }
@@ -1324,7 +1327,7 @@ impl<'a> Paint<'a, '_> {
         }
     }
 
-    /// The header band: its title and the four buttons (export and upgrade drawn idle).
+    /// The header band: its title and the four buttons (upgrade drawn idle).
     fn header(&mut self, width: f64, title: &str) {
         let gui = self.gui;
         let title_at = [CONTENT_X, HEADER_MIDDLE];
@@ -2035,12 +2038,13 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_button_and_the_close_button_act_and_the_upgrade_and_export_do_nothing() {
+    fn the_copy_export_and_close_buttons_act_and_the_upgrade_does_nothing() {
         let mut open = open(View::List);
         assert_eq!(open.press(Some(Hit::Copy), MouseButton::Left, none(), HandItem::Empty), Outcome::Copy);
         assert_eq!(open.press(Some(Hit::Close), MouseButton::Left, none(), HandItem::Empty), Outcome::Close);
         assert_eq!(open.press(Some(Hit::Upgrade), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
-        assert_eq!(open.press(Some(Hit::Export), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+        assert_eq!(open.press(Some(Hit::Export), MouseButton::Left, none(), HandItem::Empty), Outcome::Export);
+        assert_eq!(open.press(Some(Hit::Export), MouseButton::Right, none(), HandItem::Empty), Outcome::Nothing);
     }
 
     #[test]

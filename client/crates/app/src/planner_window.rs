@@ -242,6 +242,8 @@ pub enum Outcome {
     Pick(Pick),
     /// The copy button: the planner's copy goes into the hand, and the window closes.
     Copy,
+    /// The export button: the planner's string window opens (see `string_window`).
+    Export,
     /// The delete button: the planner goes, and the window closes.
     Delete,
     /// Close the window.
@@ -715,6 +717,7 @@ impl Open {
                 Outcome::Nothing
             }
             Some(Hit::Copy) if left => Outcome::Copy,
+            Some(Hit::Export) if left => Outcome::Export,
             Some(Hit::Delete) if left => Outcome::Delete,
             Some(Hit::Trees) if left => match self.plan() {
                 Some(plan) => Outcome::Set(PlannerChange::TreesOnly(!plan.trees_only)),
@@ -1407,7 +1410,7 @@ impl<'a> Paint<'a, '_> {
         }
     }
 
-    /// The right panel's header: the name with its pencil, and the three header buttons (export drawn idle).
+    /// The right panel's header: the name with its pencil, and the three header buttons.
     fn header(&mut self, open: &Open) {
         let gui = self.gui;
         let words = self.words;
@@ -1429,7 +1432,7 @@ impl<'a> Paint<'a, '_> {
         }
         let buttons = [
             (COPY_X, "tool_button", "copy", Hit::Copy, false),
-            (EXPORT_X, "tool_button", "export", Hit::Export, true),
+            (EXPORT_X, "tool_button", "export", Hit::Export, false),
             (DELETE_X, "tool_button_red", "trash", Hit::Delete, false),
         ];
         for (x, style_name, picture, hit, idle) in buttons {
@@ -2121,7 +2124,8 @@ mod tests {
         assert_eq!(open.press(Some(Hit::Main(3)), MouseButton::Right), Outcome::Main(3));
         assert_eq!(open.press(Some(Hit::Copy), MouseButton::Left), Outcome::Copy);
         assert_eq!(open.press(Some(Hit::Delete), MouseButton::Left), Outcome::Delete);
-        assert_eq!(open.press(Some(Hit::Export), MouseButton::Left), Outcome::Nothing);
+        assert_eq!(open.press(Some(Hit::Export), MouseButton::Left), Outcome::Export);
+        assert_eq!(open.press(Some(Hit::Export), MouseButton::Right), Outcome::Nothing);
         assert_eq!(open.press(Some(Hit::Close), MouseButton::Left), Outcome::Close);
         assert_eq!(open.press(Some(Hit::Close), MouseButton::Right), Outcome::Nothing);
         assert_eq!(open.press(Some(Hit::Pencil), MouseButton::Left), Outcome::Nothing);
